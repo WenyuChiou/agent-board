@@ -2405,6 +2405,8 @@ export const LINES = [
 "      } catch {",
 "        discovered = undefined;",
 "      }",
+"      if (discovered === undefined)",
+"        discovered = findOnPath([\"codex\"], [\".exe\", \".cmd\", \".ps1\"]);",
 "    }",
 "    const executable = flag(\"--codex-bin\") ?? discovered;",
 "    try {",

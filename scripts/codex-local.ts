@@ -7,7 +7,7 @@ import { performance } from 'node:perf_hooks'
 import { pathToFileURL } from 'node:url'
 import { deflateRawSync, inflateRawSync } from 'node:zlib'
 import { installCommand, installContext } from './setup-command.mjs'
-import { isNewer, newestUse } from './setup-discovery.mjs'
+import { findOnPath, isNewer, newestUse } from './setup-discovery.mjs'
 import { blockClaimOf, blockHostOf, boardConfirmedReport, claimText, cleanAntigravityIdentity, codexClaimOf, codexEvent, codexEvents, codexReport, dropCodexBlock, folderProject, isLifecycleStep, limitReport, localAgentLifecycleStep, planReport, hookParentClaim, putCodexBlock, questionSteps, resolveAntigravityIdentity, seenClaimOf, sessionTitle, validateCodexReport } from '../hooks/codex'
 import type { AntigravityIdentity, CodexReport } from '../hooks/codex'
 import { hermesHome } from '../hooks/hermes-home'
@@ -2248,8 +2248,14 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     // plan writes nothing: an unchanged install, where the doctor already started one. With pending changes and no
     // named path there is no read, so the trust step stays: starting a PATH-found program before the person's yes,
     // for a repair, is the round-3 P1 (#1806). An update always names its Codex, so its read is unchanged.
+    // The doctor's discovery accepts only an npm-shaped codex.cmd; an unchanged install reads through any Codex on
+    // PATH, as setup's --codex-bin pass-through did before this change — a plain codex.cmd shim answers the read,
+    // and without the fallback the preview lists the approval and asks again (#1806, Windows CI).
     let discovered: string | undefined
-    if (agent === 'codex' && changes.length === 0) { try { discovered = discoverCodexBinary() } catch { discovered = undefined } }
+    if (agent === 'codex' && changes.length === 0) {
+      try { discovered = discoverCodexBinary() } catch { discovered = undefined }
+      if (discovered === undefined) discovered = findOnPath(['codex'], ['.exe', '.cmd', '.ps1'])
+    }
     const executable = flag('--codex-bin') ?? discovered
     try { trustNow = agent === 'hermes' ? hermesTrust() : executable ? (await trustCodex(executable, config, Object.fromEntries(Object.entries(manifest.groups).filter(([event]) => !removedByPerson.has(event))), false)).hooks.every(hook => hook.trust === 'trusted') : 'unknown' } catch { trustNow = 'unknown' }
   }
