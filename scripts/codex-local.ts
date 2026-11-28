@@ -2210,7 +2210,13 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   // A plan setup skips for a conflict is never asked about: setup did not start Codex for one before.
   const isTrustRead = isUpdate || !remove && agent === 'codex' && args.includes('--read-trust') && conflicts.length === 0
   if (isTrustRead && !args.includes('--apply') && (agent === 'codex' || agent === 'hermes') && initial(manifestFile) !== null) {
-    const executable = flag('--codex-bin')
+    // A preview reads Codex's trust only through a path the person named, or through a Codex found on PATH when the
+    // plan writes nothing: an unchanged install, where the doctor already started one. With pending changes and no
+    // named path there is no read, so the trust step stays: starting a PATH-found program before the person's yes,
+    // for a repair, is the round-3 P1 (#1806). An update always names its Codex, so its read is unchanged.
+    let discovered: string | undefined
+    if (agent === 'codex' && changes.length === 0) { try { discovered = discoverCodexBinary() } catch { discovered = undefined } }
+    const executable = flag('--codex-bin') ?? discovered
     try { trustNow = agent === 'hermes' ? hermesTrust() : executable ? (await trustCodex(executable, config, Object.fromEntries(Object.entries(manifest.groups).filter(([event]) => !removedByPerson.has(event))), false)).hooks.every(hook => hook.trust === 'trusted') : 'unknown' } catch { trustNow = 'unknown' }
   }
   // Whether this board approved the hooks before, so an update tells an approval the person revoked from one never given

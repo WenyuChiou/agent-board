@@ -42,31 +42,31 @@ const installed = (f, { isTrusted, repair = true } = {}) => {
 }
 const config = f => existsSync(configFile(f)) ? readFileSync(configFile(f), 'utf8') : null
 
-test('terminal setup repairing a Codex that trusts the board hooks lists no approval, writes none, and says they are still trusted (#1806)', () => terminal(f => {
+test('terminal setup repairing a Codex that trusts the board hooks lists the approval, writes none, and says they are still trusted (#1806)', () => terminal(f => {
   installed(f, { isTrusted: true })
   const before = config(f)
   const result = invokeChanging(f, ['--agent', 'codex', '--lang', 'en'], keepCalls(f))
   assert.equal(result.status, 0, result.stderr)
-  assert.ok(!listOf(result.stdout).includes(approvalPart), `no approval on the list\n${result.stdout}`)
+  assert.ok(listOf(result.stdout).includes(approvalPart), `the approval is listed: no read before the question\n${result.stdout}`)
   const after = afterOf(result.stdout)
   assert.match(after, /Codex files: done\./, result.stdout)
-  assert.ok(after.includes(held), `the read after the yes says the trust held\n${result.stdout}`)
+  assert.ok(after.includes(held), `the approval step says the trust held\n${result.stdout}`)
   assert.equal(writes(f).length, 0, 'no approval written')
   assert.equal(config(f), before, 'config.toml as before')
 }, ['codex']))
 
-test('terminal setup names the Codex trust step and approves nothing when the trust it read is revoked before the yes (#1806)', () => terminal(f => {
+test('terminal setup lists the Codex approval without a read before the question, and writes it when the trust is revoked before the yes (#1806)', () => terminal(f => {
   installed(f, { isTrusted: true })
   const before = config(f)
   const result = invokeChanging(f, ['--agent', 'codex', '--lang', 'en'], revoke(f))
   assert.equal(result.status, 0, result.stderr)
-  assert.ok(!listOf(result.stdout).includes(approvalPart), result.stdout)
+  assert.ok(listOf(result.stdout).includes(approvalPart), `the approval is listed: no read before the question\n${result.stdout}`)
   const after = afterOf(result.stdout)
   assert.match(after, /Codex files: done\./, result.stdout)
-  assert.ok(!after.includes(held) && !after.includes(`${approvalPart}:`), `no trust claimed and no approval part\n${result.stdout}`)
-  assert.match(nextOf(result.stdout), /Codex: the board's hooks for .* are not trusted\. Approve them: .*--codex-trust/, result.stdout)
-  assert.equal(writes(f).length, 0, 'no approval written')
-  assert.equal(config(f), before, 'config.toml as before')
+  assert.ok(after.includes(`${approvalPart}: done.`), `the listed approval is written once Codex no longer trusts the hooks\n${result.stdout}`)
+  assert.equal(writes(f).length, 1, 'the approval is written')
+  assert.equal(Object.keys(writes(f)[0].params.edits[0].value).length, 7)
+  assert.notEqual(config(f), before, 'config.toml gains the trust')
 }, ['codex']))
 
 test('terminal setup that listed the Codex approval writes none and says the hooks are trusted when they are approved before the yes (#1806)', () => terminal(f => {
@@ -80,20 +80,24 @@ test('terminal setup that listed the Codex approval writes none and says the hoo
   assert.equal(writes(f).length, 0, 'nothing left to approve')
 }, ['codex']))
 
-test('terminal setup asks Codex again after its applies when hooks.json is rewritten while it waits, with the approval listed or not (#1806)', () => {
+test('terminal setup gives the listed Codex approval after its applies when hooks.json is rewritten while it waits (#1806)', () => {
   // Another setup empties the board's hooks from hooks.json while the question waits; in the first run Codex also stops
-  // trusting them.
+  // trusting them. The approval was listed without a read before the question, so after the yes it runs: written
+  // when Codex no longer trusts the hooks, failed when the files part failed.
   const rewrite = f => `fs.writeFileSync(${JSON.stringify(hooksFile(f))}, '{"hooks":{}}\\n')`
   const sevenHooks = f => Object.keys(JSON.parse(readFileSync(hooksFile(f), 'utf8')).hooks).length === 7
   terminal(f => {
     installed(f, { isTrusted: true })
     const result = invokeChanging(f, ['--agent', 'codex', '--lang', 'en'], `${rewrite(f)}; ${revoke(f)}`)
-    assert.ok(!listOf(result.stdout).includes(approvalPart), result.stdout)
+    assert.ok(listOf(result.stdout).includes(approvalPart), result.stdout)
     const after = afterOf(result.stdout)
     assert.ok(/Codex files: done\./.test(after) ? sevenHooks(f) : /Codex files: failed\. Run: /.test(after), `the apply wrote the hooks back or says it failed\n${result.stdout}`)
-    assert.ok(!after.includes(held), `the earlier read no longer counts\n${result.stdout}`)
-    if (/Codex files: done\./.test(after)) assert.match(nextOf(result.stdout), /--codex-trust/, result.stdout)
-    assert.equal(writes(f).length, 0, 'no approval written for the person')
+    assert.ok(!after.includes(held), `no trust claimed without a read\n${result.stdout}`)
+    if (/Codex files: done\./.test(after)) {
+      assert.equal(writes(f).length, 1, 'the listed approval is written')
+      assert.ok(after.includes(`${approvalPart}: done.`), result.stdout)
+      assert.doesNotMatch(nextOf(result.stdout), /--codex-trust/, `no trust step once the approval is written\n${result.stdout}`)
+    } else assert.equal(writes(f).length, 0, 'no approval written when the files failed')
   }, ['codex'])
   terminal(f => {
     installed(f, { isTrusted: false })
@@ -156,17 +160,17 @@ test('terminal setup lists the Codex approval when Codex gives no answer before 
   }, ['codex'])
 })
 
-test('terminal setup claims no Codex approval when Codex stops answering after the yes, with the approval listed or not (#1806)', () => {
+test('terminal setup lists the Codex approval and reports it failed when Codex stops answering after the yes (#1806)', () => {
   terminal(f => {
     installed(f, { isTrusted: true })
     const before = config(f)
     const result = invokeChanging(f, ['--agent', 'codex', '--lang', 'en'], setMode(f, 'exit'))
     assert.equal(result.status, 0, result.stderr)
-    assert.ok(!listOf(result.stdout).includes(approvalPart), result.stdout)
+    assert.ok(listOf(result.stdout).includes(approvalPart), `the approval is listed: no read before the question\n${result.stdout}`)
     const after = afterOf(result.stdout)
     assert.match(after, /Codex files: done\./, result.stdout)
-    assert.ok(!after.includes(held) && !after.includes(`${approvalPart}:`), result.stdout)
-    assert.match(nextOf(result.stdout), /--codex-trust/, result.stdout)
+    assert.match(after, new RegExp(`${approvalPart}: failed\\. Run: .*--codex-trust --apply --codex-bin `), `the listed approval reports Codex giving no answer\n${result.stdout}`)
+    assert.ok(!after.includes(held), result.stdout)
     assert.equal(config(f), before)
   }, ['codex'])
   terminal(f => {
@@ -181,7 +185,7 @@ test('terminal setup claims no Codex approval when Codex stops answering after t
   }, ['codex'])
 })
 
-test('terminal setup answered no writes nothing and keeps the Codex trust step only where Codex does not trust the hooks (#1806)', () => {
+test('terminal setup answered no writes nothing and keeps the Codex trust step in its next steps (#1806)', () => {
   for (const isTrusted of [true, false]) terminal(f => {
     installed(f, { isTrusted })
     const result = invokeChanging(f, ['--agent', 'codex', '--lang', 'en'], keepCalls(f), f.invoke, 'n\n')
@@ -189,8 +193,7 @@ test('terminal setup answered no writes nothing and keeps the Codex trust step o
     assert.equal(writes(f).length, 0, 'no approval written')
     const next = nextOf(result.stdout)
     assert.match(next, /--apply/, result.stdout)
-    if (isTrusted) assert.doesNotMatch(next, /--codex-trust/, `no trust step while Codex trusts the hooks\n${result.stdout}`)
-    else assert.match(next, /--codex-trust/, result.stdout)
+    assert.match(next, /--codex-trust/, `no read before the question, so the trust step stays\n${result.stdout}`)
   }, ['codex'])
 })
 

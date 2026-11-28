@@ -570,16 +570,18 @@ const main = () => {
   const updateCodex = isUpdate ? flag('--codex-bin') || findOnPath(['codex'], ['.exe', '.cmd', '.ps1']) : undefined
   // A plain preview asks Codex whether it trusts the board's hooks now, through the Codex its trust step would name, so its
   // next steps leave that step out when the apply would find the trust still there (#1799). The apply reads it back itself.
-  // A Codex found only on PATH is started here just where setup already started it before (#1806 review): a run whose
-  // agents are all set up already, a repair or a repeat, whose next steps ask the doctor and so Codex anyway. A run that
-  // also sets up a new agent reads only the Codex the person named with --codex-bin.
+  // The read starts a Codex found only on PATH only where the plan writes nothing: an unchanged install, as the doctor
+  // already did. A repair reads only a Codex the person named with --codex-bin, and keeps the trust step without one:
+  // starting a PATH-found program before the person's yes, for files still to write, is the round-3 P1 (#1806). A run that
+  // also sets up a new agent reads only the Codex the person named, as before. The helper tells the two apart by whether
+  // --codex-bin was named, so no PATH-found path is passed on here.
   const isTrustReadBefore = selected.length > 0 && selected.every(agent => touched.includes(agent))
-  const previewCodex = !isRemove && !isUpdate && !apply && !isJson && (flag('--codex-bin') || isTrustReadBefore) ? flag('--codex-bin') || findOnPath(['codex'], ['.exe', '.cmd', '.ps1']) : undefined
+  const readsTrustBefore = !isRemove && !isUpdate && !apply && !isJson && (flag('--codex-bin') !== undefined || isTrustReadBefore)
   const run = (agent, isApplying, extra = []) => {
-    const readsTrust = agent === 'codex' && !isApplying && !!previewCodex
+    const readsTrust = agent === 'codex' && !isApplying && readsTrustBefore
     const runArgs = isRemove ? ['--codex-remove', '--removing', removing.join(','), ...common.filter(arg => arg !== '--remove')]
       : [...common, '--setup-version', newestUse,...(agent === 'codex' && updateCodex && !flag('--codex-bin') ? ['--codex-bin', updateCodex] : []),
-        ...(readsTrust ? ['--read-trust', ...(flag('--codex-bin') ? [] : ['--codex-bin', previewCodex])] : [])]
+        ...(readsTrust ? ['--read-trust'] : [])]
     // A preview taken for an apply checks a conflict again under the install lock, so a copy another setup run is
     // writing stops this command as busy instead of being shown as a file to fix or move (#1694).
     const result = spawnSync(process.execPath, [script, ...runArgs, ...extra, '--json', '--agent', agent, ...(isApplying ? ['--apply'] : apply ? ['--check-conflicts'] : [])], { encoding: 'utf8', windowsHide: true })
