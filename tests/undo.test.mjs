@@ -277,6 +277,41 @@ test('Undo after Archive puts the task back and removes its archive entry', { ti
     const txtMid = readFileSync(repSib.path, 'utf8')
     assert.ok(txtMid.indexOf('### Repeat') < txtMid.indexOf('Middle target') && txtMid.indexOf('Middle target') < txtMid.lastIndexOf('### Repeat'), txtMid)
   } finally { await repSib.close() }
+
+  // Regression Greptile 4728894742: undoing an Archive preserves \n\n\n in earlier archive entries.
+  const archWs = await startBoard(`# Progress\n\n## alpha\n${autoStopped('88dd99ee', 'alpha', 'Fresh archived')}\n`)
+  try {
+    const archFile = join(archWs.dir, archiveName())
+    const seededArch = `# Archived progress\n\n## older · 2026-11-27\n\`\`\`txt\nline 1\n\n\nline 2\n\`\`\`\n`
+    writeFileSync(archFile, seededArch)
+    const rowWs = await archWs.rowOf('Fresh archived')
+    const pWs = await archWs.call('POST', '/api/act', { key: rowWs.key, type: 'archive', fp: rowWs.fp })
+    assert.equal(pWs.status, 200)
+    const uWs = await archWs.call('POST', '/api/undo', { token: pWs.json().undoToken })
+    assert.equal(uWs.status, 200, uWs.body)
+    assert.equal(readFileSync(archFile, 'utf8'), seededArch)
+  } finally { await archWs.close() }
+
+  // Regression Greptile 4728894741: archiving a twin pair puts both twins back and removes both archive entries on Undo.
+  const olderTwin = `<!-- auto session=aa112233 agent=codex resume=tok-twin-1 state=ended updated=2026-10-20T11:45:00Z -->\n### Twin task\n- [x] First twin step\n- [ ] Open twin\n<!-- /auto session=aa112233 -->`
+  const newerTwin = `<!-- auto session=bb445566 agent=codex resume=tok-twin-1 state=ended updated=${RECENT} -->\n### Twin task\n- [x] First twin step\n- [x] Second twin step\n- [ ] Finish twin\n<!-- /auto session=bb445566 -->`
+  const twinBoard = await startBoard(`# Progress\n\n## alpha\n${olderTwin}\n\n## beta\n${newerTwin}\n\n## gamma\n### Keeper\n- [ ] Open gamma\n`)
+  try {
+    const beforeTwin = readFileSync(twinBoard.path, 'utf8')
+    const rowTwin = await twinBoard.rowOf('Twin task')
+    assert.ok(rowTwin && rowTwin.canArchive)
+    const pTwin = await twinBoard.call('POST', '/api/act', { key: rowTwin.key, type: 'archive', fp: rowTwin.fp })
+    assert.equal(pTwin.status, 200, pTwin.body)
+    assert.equal(pTwin.json().canUndo, true)
+    assert.ok(!readFileSync(twinBoard.path, 'utf8').includes('Twin task'))
+    writeFileSync(twinBoard.path, readFileSync(twinBoard.path, 'utf8').replace('- [ ] Open gamma', '- [ ] Edited in gamma'))
+    const uTwin = await twinBoard.call('POST', '/api/undo', { token: pTwin.json().undoToken })
+    assert.equal(uTwin.status, 200, uTwin.body)
+    const afterTwin = readFileSync(twinBoard.path, 'utf8')
+    assert.equal(afterTwin, beforeTwin.replace('- [ ] Open gamma', '- [ ] Edited in gamma'))
+    const archTwin = join(twinBoard.dir, archiveName())
+    assert.ok(!fs.existsSync(archTwin) || !readFileSync(archTwin, 'utf8').includes('Twin task'))
+  } finally { await twinBoard.close() }
 })
 
 test('Undo refuses with the reason when the block changed after the press', { timeout: 30_000 }, async () => {

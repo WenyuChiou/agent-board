@@ -1314,9 +1314,9 @@ const isSymlinkOrNonRegular = (file: string): boolean => {
 // when a file could not be written.
 // Entries are counted with their number: two done blocks with the same title and steps make
 // the same entry text, and both leave (#231).
-type ArchiveCapture = { before: string; after: string; span?: BlockSpan; archiveFile?: string; archiveAfter?: string; entries: string[] }
+type ArchiveCapture = { before: string; after: string; span?: BlockSpan; spans?: readonly BlockSpan[]; archiveFile?: string; archiveAfter?: string; entries: string[] }
 
-const archiveOut = (take: (text: string, isLast: boolean) => { text: string; entries: string[]; span?: BlockSpan } | null | typeof AGAIN, now: number, onReplaced?: () => void, onArchived?: (details: ArchiveCapture) => void): number | null => {
+const archiveOut = (take: (text: string, isLast: boolean) => { text: string; entries: string[]; span?: BlockSpan; spans?: readonly BlockSpan[] } | null | typeof AGAIN, now: number, onReplaced?: () => void, onArchived?: (details: ArchiveCapture) => void): number | null => {
   const archived = new Map<string, number>()
   const pendingFile = pendingArchivePath(path)
   let pending: PendingArchiveRecord[] = []
@@ -1374,7 +1374,7 @@ const archiveOut = (take: (text: string, isLast: boolean) => { text: string; ent
       writtenAll.push(...batchMissing)
       for (const entry of fresh) archived.set(entry, (archived.get(entry) ?? 0) + 1)
     }
-    lastCapture = { before: text, after: taken.text, ...(taken.span === undefined ? {} : { span: taken.span }), ...(archiveFile === undefined ? {} : { archiveFile }), ...(archiveAfter === undefined ? {} : { archiveAfter }), entries: [...writtenAll] }
+    lastCapture = { before: text, after: taken.text, ...(taken.span === undefined ? {} : { span: taken.span }), ...(taken.spans === undefined ? {} : { spans: taken.spans }), ...(archiveFile === undefined ? {} : { archiveFile }), ...(archiveAfter === undefined ? {} : { archiveAfter }), entries: [...writtenAll] }
     return taken.text
   }, () => { onReplaced?.(); if (lastCapture !== null) onArchived?.(lastCapture) })
 
@@ -1578,8 +1578,8 @@ const act = (action: BoardAction, fallback?: { copyText?: string; tone?: 'done' 
     if (count === null) return s.boardWriteFailed
     if (count === 0) return s.archiveGone
     if (captured !== null) {
-      const { before, after, span, archiveFile, archiveAfter, entries } = captured as ArchiveCapture
-      if (span !== undefined) lastUndo = { token: randomUUID(), record: recordUndo(before, after, { kind: 'archive', title: action.title, project: undoProject(before, action.ref.project), session: action.ref.session, start: span.start, end: span.end, ...(archiveFile === undefined ? {} : { archiveFile }), ...(archiveAfter === undefined ? {} : { archiveAfter }), archiveEntries: entries }) }
+      const { before, after, span, spans, archiveFile, archiveAfter, entries } = captured as ArchiveCapture
+      if (span !== undefined) lastUndo = { token: randomUUID(), record: recordUndo(before, after, { kind: 'archive', title: action.title, project: undoProject(before, action.ref.project), session: action.ref.session, start: span.start, end: span.end, ...(spans === undefined ? {} : { spans }), ...(archiveFile === undefined ? {} : { archiveFile }), ...(archiveAfter === undefined ? {} : { archiveAfter }), archiveEntries: entries }) }
     }
     // Not through view(), which may rewrite the question list and throw: a list another process holds
     // for a moment must not change what is said about an archive that has already happened.

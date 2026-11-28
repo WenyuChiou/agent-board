@@ -458,7 +458,7 @@ const dropEmptySections = (lines: string[], touched: ReadonlySet<string>): void 
   }
 }
 
-const removeSpans = (text: string, spans: readonly BlockSpan[]): string => {
+export const removeSpans = (text: string, spans: readonly BlockSpan[]): string => {
   const eol = eolOf(text)
   const lines = linesOf(text)
   for (const span of [...spans].sort((a, b) => b.start - a.start)) {
@@ -498,7 +498,7 @@ export const isArchivable = (span: BlockSpan, now: number, isNow = false): boole
   return age > STOPPED_ARCHIVE_MS
 }
 
-export type Archived = { text: string; entries: string[]; span?: BlockSpan }
+export type Archived = { text: string; entries: string[]; span?: BlockSpan; spans?: readonly BlockSpan[] }
 
 export type ConfirmRef = TaskRef & { expected: string }
 
@@ -818,7 +818,8 @@ export const takeTask = (text: string, ref: TaskRef, now: number, s: Strings = Z
     return {
       text: removeSpans(text, removed),
       entries: removed.map(one => [`## ${one.project || s.uncategorized} · ${day}`, ...lines.slice(one.start + 1, one.end)].join('\n')),
-      ...(removed.length === 1 ? { span } : {}),
+      span,
+      spans: removed,
     }
   }
   const isHeading = (line: string | undefined): boolean => TASK.exec(line ?? '')?.[1] === ref.title
