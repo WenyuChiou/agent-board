@@ -250,8 +250,8 @@ describe('confirmed browser journeys', { concurrency: 1 }, () => {
       await question.getByRole('button', { name: 'Bold', exact: true }).waitFor()
       await question.getByRole('button', { name: 'Copy', exact: true }).waitFor()
       assert.equal(await question.getByRole('button', { name: /^Send/ }).count(), 0)
-      await question.getByRole('button', { name: 'More', exact: true }).click()
-      await question.getByRole('button', { name: 'Already answered, hide', exact: true }).click()
+      const questionDetail = await board.openQuestion('Bold or quiet?')
+      await questionDetail.getByRole('button', { name: 'Already answered, hide', exact: true }).click()
 
       const hidden = page.getByText('1 answered, hidden', { exact: true })
       await hidden.waitFor()
@@ -310,9 +310,8 @@ ${block('a11ce023', 'gemini', 'done', 'Synthetic archive', 'Completed synthetic 
       const board = new BoardPage(page)
       await board.open(await startServer())
 
-      const hiddenCard = board.question('24 hours or 7 days?')
-      await hiddenCard.getByRole('button', { name: 'More', exact: true }).click()
-      await hiddenCard.getByRole('button', { name: 'Already answered, hide', exact: true }).click()
+      const hiddenDetail = await board.openQuestion('24 hours or 7 days?')
+      await hiddenDetail.getByRole('button', { name: 'Already answered, hide', exact: true }).click()
       await page.getByText('1 answered, hidden', { exact: true }).waitFor()
 
       const task = await board.openTask('Check the installation checklist')
@@ -418,7 +417,7 @@ ${block('a11ce023', 'gemini', 'done', 'Synthetic archive', 'Completed synthetic 
       await page.locator('.shelf-head').filter({ hasText: 'Stopped' }).click()
       // The question shows on its Stopped row (the step it stopped at) and in the Older line on the Needs you sheet.
       const stoppedRow = await board.openTask(title)
-      await stoppedRow.locator('.r-meta').getByText(words).waitFor()
+      await board.task(title).locator('.r-meta').getByText(words).waitFor()
       // The press must reach the board and be taken: a lost or refused press fails here, not as a row that never leaves (#1468).
       const pressed = page.waitForResponse(answer => new URL(answer.url()).pathname === '/api/act')
       await stoppedRow.getByRole('button', { name: 'Archive', exact: true }).click()
@@ -444,6 +443,28 @@ ${block('a11ce023', 'gemini', 'done', 'Synthetic archive', 'Completed synthetic 
     })
   })
 
+  test('the page archives an ended session\'s task from its question under Older (#155)', { concurrency: false, timeout: 120_000 }, async () => {
+    await browserFixture('older-question-archive', async ({ root, page, progress, startServer }) => {
+      const words = 'Ship the synthetic ended plan, OK?'
+      const title = 'Synthetic ended plan'
+      writeProgress(progress, block('a155e001', 'codex', 'ended', 'Synthetic ended', title, ['- [x] Synthetic preparation', `- [?] ${words}`]))
+      const board = new BoardPage(page)
+      await board.open(await startServer())
+      await page.getByText('1 older question still unanswered (its chat has stopped)', { exact: true }).waitFor()
+      await page.getByRole('button', { name: 'See all', exact: true }).click()
+      await page.getByText(words, { exact: true }).first().click()
+      const archive = page.getByRole('button', { name: 'Archive', exact: true })
+      await archive.first().waitFor()
+      assert.equal(await page.getByText('Still running; archive after it stops.').count(), 0)
+      const pressed = page.waitForResponse(answer => new URL(answer.url()).pathname === '/api/act')
+      await archive.first().click()
+      assert.equal((await pressed).status(), 200)
+      await waitFor(() => !readFileSync(progress, 'utf8').includes(title))
+      assert.match(monthlyArchive(progress), /Synthetic ended plan/)
+      await assertNoIdentifiers(page, root, ['a155e001'])
+    })
+  })
+
   test('a clipped text or step fold the person closes stays closed when a redraw runs before its toggle event (#1456)', { concurrency: false, timeout: 120_000 }, async () => {
     await browserFixture('details-close-redraw-race', async ({ page, progress, startServer }) => {
       const longStep = 'Review the complete synthetic rollout plan without losing collapsed state across a concurrent board redraw. '.repeat(3).trim()
@@ -464,11 +485,15 @@ ${block('a11ce023', 'gemini', 'done', 'Synthetic archive', 'Completed synthetic 
       }))
       assert.equal(await fold.evaluate(node => node.open), true)
       assert.equal(await clip.evaluate(node => node.open), true)
-      // The race below reads both folds from #board when the next board answer arrives: they are there before it is armed.
-      assert.deepEqual(await Promise.all([fold, clip].map(one => one.evaluate(node => document.getElementById('board').contains(node)))), [true, true])
+      // The race below reads both folds from the open detail container when the next board answer arrives: they are there before it is armed.
+      assert.deepEqual(await Promise.all([fold, clip].map(one => one.evaluate(node => (document.getElementById('detail-rail')?.contains(node) ?? false) || document.getElementById('board').contains(node)))), [true, true])
 
       await page.evaluate(() => {
         const origFetch = window.fetch
+        const detailRoot = () => {
+          const rail = document.getElementById('detail-rail')
+          return rail && !rail.hidden ? rail : document.getElementById('board')
+        }
         window.__race = { armed: true, done: false, toggledBeforeDraw: null, closedSync: null, afterDraw: null }
         window.fetch = async function (...args) {
           const res = await origFetch.apply(this, args)
@@ -480,12 +505,13 @@ ${block('a11ce023', 'gemini', 'done', 'Synthetic archive', 'Completed synthetic 
             if (window.__race.armed && JSON.stringify(data).includes('Synthetic redraw race task')) {
               window.__race.armed = false
               const root = document.getElementById('board')
-              const liveFold = [...root.querySelectorAll('details:not(.clip)')].find(node => node.querySelector('summary')?.textContent === '2 more steps')
-              const liveClip = [...root.querySelectorAll('.steps details.clip')].find(node => node.textContent.includes('Review the complete synthetic rollout plan'))
+              const container = detailRoot()
+              const liveFold = [...container.querySelectorAll('details:not(.clip)')].find(node => node.querySelector('summary')?.textContent === '2 more steps')
+              const liveClip = [...container.querySelectorAll('.steps details.clip')].find(node => node.textContent.includes('Review the complete synthetic rollout plan'))
               // A throw here would make the page drop this answer and draw the task from its next poll, 2 s later,
               // with the race never run (#1728): say what the page held instead, so the failure names its cause.
               if (liveFold === undefined || liveClip === undefined) {
-                window.__race = { ...window.__race, error: 'race found no ' + (liveFold === undefined ? 'fold' : 'clip'), summaries: [...root.querySelectorAll('summary')].map(node => node.textContent.slice(0, 40)) }
+                window.__race = { ...window.__race, error: 'race found no ' + (liveFold === undefined ? 'fold' : 'clip'), summaries: [...container.querySelectorAll('summary')].map(node => node.textContent.slice(0, 40)) }
                 return data
               }
               let toggled = false
@@ -498,8 +524,9 @@ ${block('a11ce023', 'gemini', 'done', 'Synthetic archive', 'Completed synthetic 
               const observer = new MutationObserver(() => {
                 if (!root.textContent.includes('Synthetic redraw race task')) return
                 observer.disconnect()
-                const nextFold = [...root.querySelectorAll('details:not(.clip)')].find(node => node.querySelector('summary')?.textContent === '2 more steps')
-                const nextClip = [...root.querySelectorAll('.steps details.clip')].find(node => node.textContent.includes('Review the complete synthetic rollout plan'))
+                const nextContainer = detailRoot()
+                const nextFold = [...nextContainer.querySelectorAll('details:not(.clip)')].find(node => node.querySelector('summary')?.textContent === '2 more steps')
+                const nextClip = [...nextContainer.querySelectorAll('.steps details.clip')].find(node => node.textContent.includes('Review the complete synthetic rollout plan'))
                 window.__race = {
                   armed: false,
                   done: true,
@@ -680,9 +707,8 @@ process.stdout.write('Redis it is; wiring it up now.\\n')
       await secondRow.locator('[role="status"]').filter({ hasText: 'Sent to Grok Build' }).waitFor()
       // Hide the first question: it leaves a lost result with its own Show again button.
       const firstCard = page.locator('article.card').filter({ hasText: 'Blue or green?' })
-      const more = firstCard.getByRole('button', { name: 'More', exact: true })
-      if (await more.getAttribute('aria-expanded') !== 'true') await more.click()
-      await firstCard.getByRole('button', { name: 'Already answered, hide', exact: true }).click()
+      const firstDetail = await board.openQuestion('Blue or green?')
+      await firstDetail.getByRole('button', { name: 'Already answered, hide', exact: true }).click()
       const notice = page.locator('article.lost > .press-result').filter({ hasText: 'Hidden:' })
       await notice.getByRole('button', { name: 'Show again', exact: true }).waitFor()
       // The lost card keeps the question's words, so the detach wait must name the card, not any article.
@@ -731,5 +757,30 @@ process.stdout.write('Redis it is; wiring it up now.\\n')
 
   test('releasing a press held on a lost-result button across a background reply still fires its click (#1473)', { concurrency: false, timeout: 120_000 }, async () => {
     await heldLostPress('lost-result-press-reply-click', 'click')
+  })
+
+  test("the sidebar footer's bottom equals the window's bottom", { concurrency: false, timeout: 60_000 }, async () => {
+    await browserFixture('sidebar-footer-bottom', async ({ page, progress, startServer }) => {
+      writeProgress(progress, '## Synthetic project\n### Synthetic task\n- [ ] Check sidebar footer\n')
+      const board = new BoardPage(page)
+      await page.setViewportSize({ width: 1280, height: 800 })
+      await board.open(await startServer())
+      await page.locator('#side-foot > #pfoot').waitFor({ state: 'visible' })
+      const desktop = await page.evaluate(() => ({
+        bottom: document.getElementById('side-foot').getBoundingClientRect().bottom,
+        innerHeight: window.innerHeight,
+      }))
+      assert.ok(Math.abs(desktop.bottom - desktop.innerHeight) <= 1, `desktop footer bottom (${desktop.bottom}) did not equal window height (${desktop.innerHeight})`)
+
+      await page.setViewportSize({ width: 375, height: 812 })
+      await page.locator('#drawer-btn').click()
+      await page.locator('#side-foot > #pfoot').waitFor({ state: 'visible' })
+      await page.waitForFunction(() => Math.abs(document.getElementById('side').getBoundingClientRect().left) < 0.5)
+      const phone = await page.evaluate(() => ({
+        bottom: document.getElementById('side-foot').getBoundingClientRect().bottom,
+        innerHeight: window.innerHeight,
+      }))
+      assert.ok(Math.abs(phone.bottom - phone.innerHeight) <= 1, `phone footer bottom (${phone.bottom}) did not equal window height (${phone.innerHeight})`)
+    })
   })
 })
