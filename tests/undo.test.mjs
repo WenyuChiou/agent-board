@@ -330,6 +330,24 @@ test('Undo after Archive puts the task back and removes its archive entry', { ti
     const archLead = join(emptyLeadTwin.dir, archiveName())
     assert.ok(!fs.existsSync(archLead) || !readFileSync(archLead, 'utf8').includes('Twin task'))
   } finally { await emptyLeadTwin.close() }
+
+  // Regression Greptile 4729034204 / Codex 4729031957: empty ## ALPHA before ## alpha keeps ## ALPHA and restores under ## alpha.
+  const caseTwin = await startBoard(`# Progress\n\n## ALPHA\n\n## alpha\n### Alpha keeper\n- [ ] Keep sibling\n\n${autoStopped('cc778899', 'alpha', 'Case target')}\n\n## gamma\n### Keeper\n- [ ] Open gamma\n`)
+  try {
+    const rowCase = await caseTwin.rowOf('Case target')
+    assert.ok(rowCase && rowCase.canArchive)
+    const pCase = await caseTwin.call('POST', '/api/act', { key: rowCase.key, type: 'archive', fp: rowCase.fp })
+    assert.equal(pCase.status, 200, pCase.body)
+    writeFileSync(caseTwin.path, readFileSync(caseTwin.path, 'utf8').replace('- [ ] Open gamma', '- [ ] Edited in gamma'))
+    const uCase = await caseTwin.call('POST', '/api/undo', { token: pCase.json().undoToken })
+    assert.equal(uCase.status, 200, uCase.body)
+    assert.equal(
+      readFileSync(caseTwin.path, 'utf8'),
+      `# Progress\n\n## ALPHA\n\n## alpha\n### Alpha keeper\n- [ ] Keep sibling\n\n${autoStopped('cc778899', 'alpha', 'Case target')}\n## gamma\n### Keeper\n- [ ] Edited in gamma\n`,
+    )
+    const archCase = join(caseTwin.dir, archiveName())
+    assert.ok(!fs.existsSync(archCase) || !readFileSync(archCase, 'utf8').includes('Case target'))
+  } finally { await caseTwin.close() }
 })
 
 test('Undo refuses with the reason when the block changed after the press', { timeout: 30_000 }, async () => {
