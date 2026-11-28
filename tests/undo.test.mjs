@@ -312,6 +312,24 @@ test('Undo after Archive puts the task back and removes its archive entry', { ti
     const archTwin = join(twinBoard.dir, archiveName())
     assert.ok(!fs.existsSync(archTwin) || !readFileSync(archTwin, 'utf8').includes('Twin task'))
   } finally { await twinBoard.close() }
+
+  // Regression Greptile 4728988199: empty ## alpha before two twin ## alpha sections re-locates remaining twin after empty-section removal.
+  const emptyLeadTwin = await startBoard(`# Progress\n\n## alpha\n\n## alpha\n${olderTwin}\n\n## alpha\n${newerTwin}\n\n## gamma\n### Keeper\n- [ ] Open gamma\n`)
+  try {
+    const rowLead = await emptyLeadTwin.rowOf('Twin task')
+    assert.ok(rowLead && rowLead.canArchive)
+    const pLead = await emptyLeadTwin.call('POST', '/api/act', { key: rowLead.key, type: 'archive', fp: rowLead.fp })
+    assert.equal(pLead.status, 200, pLead.body)
+    writeFileSync(emptyLeadTwin.path, readFileSync(emptyLeadTwin.path, 'utf8').replace('- [ ] Open gamma', '- [ ] Edited in gamma'))
+    const uLead = await emptyLeadTwin.call('POST', '/api/undo', { token: pLead.json().undoToken })
+    assert.equal(uLead.status, 200, uLead.body)
+    assert.equal(
+      readFileSync(emptyLeadTwin.path, 'utf8'),
+      `# Progress\n\n## alpha\n${olderTwin}\n\n## alpha\n${newerTwin}\n\n## gamma\n### Keeper\n- [ ] Edited in gamma\n`,
+    )
+    const archLead = join(emptyLeadTwin.dir, archiveName())
+    assert.ok(!fs.existsSync(archLead) || !readFileSync(archLead, 'utf8').includes('Twin task'))
+  } finally { await emptyLeadTwin.close() }
 })
 
 test('Undo refuses with the reason when the block changed after the press', { timeout: 30_000 }, async () => {

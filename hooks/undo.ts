@@ -10,7 +10,7 @@ export type UndoSpan = {
 }
 export type UndoRecord = {
   kind: UndoKind; title: string; project: string; session: string | null; before: string; afterHash: string
-  blockLines: readonly string[]; sectionIdx: number; beforeSections: number; afterSections: number
+  blockLines: readonly string[]; sectionIdx: number; secDropped: boolean; afterSections: number
   afterSessionFps: readonly string[]; afterBlockFp: string | null; occurrence: number; titleCount: number; afterTitleCount: number
   nextProject: string | null; nextProjectIdx: number; nextItemAnchor: string | null; anchorIdx: number; anchorTotal: number
   archiveFile?: string; archiveEntries: readonly string[]; archiveTargets: ReadonlyArray<readonly [number, string]>
@@ -21,10 +21,11 @@ export type ArchiveUndoOutcome = { ok: true; text: string } | { ok: false; reaso
 type Sec = { heading: number; end: number }
 
 const normProj = (p: string): string => p.replace(/<!--|-->/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase()
+const headName = (line: string | undefined): string => PROJECT.exec(line ?? '')?.[1] ?? ''
 const sectionsOf = (seen: readonly string[], project: string): Sec[] => {
   const heads = seen.flatMap((line, i) => PROJECT.test(line) ? [i] : []), want = normProj(project)
   if (project === '') return [{ heading: -1, end: heads[0] ?? seen.length }]
-  return heads.flatMap((h, idx) => normProj(PROJECT.exec(seen[h]!)?.[1] ?? '') === want ? [{ heading: h, end: heads[idx + 1] ?? seen.length }] : [])
+  return heads.flatMap((h, idx) => normProj(headName(seen[h])) === want ? [{ heading: h, end: heads[idx + 1] ?? seen.length }] : [])
 }
 const sectionItemStarts = (lines: readonly string[], seen: readonly string[], sec: Sec): number[] => {
   const spans = scanBlocks(lines), out: number[] = []
@@ -68,11 +69,17 @@ const archiveTargetsOf = (archiveAfter: string | undefined, entries: readonly st
 // safely, refusing if that task, its sibling/section placement, or archive entry changed after.
 export const recordUndo = (before: string, after: string, span: UndoSpan): UndoRecord => {
   if (span.spans !== undefined && span.spans.length > 1) {
+    const bLines = linesOf(before), bBlocks = scanBlocks(bLines)
+    const todo = [...span.spans].sort((a, b) => b.start - a.start).map(one => {
+      const raw = bLines.slice(one.start, one.end + 1).join('\n')
+      return { one, raw, occ: bBlocks.filter(b => b.start < one.start && b.project === one.project && bLines.slice(b.start, b.end + 1).join('\n') === raw).length }
+    })
     let cur = before, chain: UndoRecord | undefined
-    const ordered = [...span.spans].sort((a, b) => b.start - a.start)
-    for (let i = 0; i < ordered.length; i += 1) {
-      const one = ordered[i]!, isLast = i === ordered.length - 1, nextText = isLast ? after : removeSpans(cur, [one])
-      const step = recordUndo(cur, nextText, { kind: 'archive', title: span.title, project: one.project, session: one.session, start: one.start, end: one.end, ...(isLast ? { archiveFile: span.archiveFile, archiveAfter: span.archiveAfter, archiveEntries: span.archiveEntries } : {}) })
+    for (let i = 0; i < todo.length; i += 1) {
+      const { one, raw, occ } = todo[i]!, isLast = i === todo.length - 1, cLines = linesOf(cur)
+      const live = scanBlocks(cLines).filter(b => b.project === one.project && cLines.slice(b.start, b.end + 1).join('\n') === raw)[occ] ?? one
+      const nextText = isLast ? after : removeSpans(cur, [live])
+      const step = recordUndo(cur, nextText, { kind: 'archive', title: span.title, project: live.project, session: live.session, start: live.start, end: live.end, ...(isLast ? { archiveFile: span.archiveFile, archiveAfter: span.archiveAfter, archiveEntries: span.archiveEntries } : {}) })
       chain = chain === undefined ? step : { ...step, twinNext: chain }; cur = nextText
     }
     return chain!
@@ -80,25 +87,32 @@ export const recordUndo = (before: string, after: string, span: UndoSpan): UndoR
   const beforeLines = linesOf(before), beforeSeen = seenOf(beforeLines), afterLines = linesOf(after), afterSeen = seenOf(afterLines)
   const beforeSecs = sectionsOf(beforeSeen, span.project), afterSecs = sectionsOf(afterSeen, span.project)
   const sectionIdx = Math.max(0, beforeSecs.findIndex(s => span.start > s.heading && span.start < s.end))
-  const beforeSec = beforeSecs[sectionIdx], afterSec = afterSecs[sectionIdx], afterSessionFps = span.session === null ? [] : sessionFps(afterLines, span.session)
-  let afterBlockFp: string | null = null, occurrence = 1, titleCount = 1, afterTitleCount = 0
+  const beforeSec = beforeSecs[sectionIdx], afterSessionFps = span.session === null ? [] : sessionFps(afterLines, span.session)
+  let afterBlockFp: string | null = null, occurrence = 1, titleCount = 1, afterTitleCount = 0, secDropped = false, outSectionIdx = sectionIdx
   let nextProject: string | null = null, nextProjectIdx = 0, nextItemAnchor: string | null = null, anchorIdx = 0, anchorTotal = 0
   if (span.kind === 'done') {
+    const afterSec = afterSecs[sectionIdx]
     const list = span.session !== null ? scanBlocks(afterLines).filter(one => one.session === span.session).map(one => ({ start: one.start, end: one.end, ok: one.isClosed, project: one.project })) : manualRangesIn(afterLines, afterSeen, afterSec).filter(one => one.heading === span.title).map(one => ({ start: one.start, end: one.end, ok: true, project: span.project }))
     titleCount = list.length; const idx = list.findIndex(one => one.start === span.start && one.ok); occurrence = idx >= 0 ? idx + 1 : 1
     afterBlockFp = idx >= 0 ? blockFp(list[idx]!.project, afterLines.slice(list[idx]!.start, list[idx]!.end + 1)) : null
   } else {
-    if (span.session === null && afterSecs.length === beforeSecs.length) afterTitleCount = manualRangesIn(afterLines, afterSeen, afterSec).filter(one => one.heading === span.title).length
-    if (beforeSec !== undefined && afterSecs.length < beforeSecs.length && beforeSec.end < beforeSeen.length) {
-      nextProject = beforeSeen[beforeSec.end]!; nextProjectIdx = beforeSeen.slice(0, beforeSec.heading).filter(l => l === nextProject).length
-    } else if (beforeSec !== undefined && afterSec !== undefined && afterSecs.length === beforeSecs.length) {
+    const allHeads = beforeSeen.flatMap((line, i) => PROJECT.test(line) ? [i] : []), want = normProj(span.project)
+    const keptHeads = allHeads.filter((h, idx) => normProj(headName(beforeSeen[h])) !== want || beforeLines.slice(h + 1, allHeads[idx + 1] ?? beforeLines.length).some((l, k) => (h + 1 + k < span.start || h + 1 + k > span.end) && l.trim() !== ''))
+    secDropped = span.project !== '' && (beforeSec === undefined || !keptHeads.includes(beforeSec.heading))
+    outSectionIdx = span.project === '' || secDropped || beforeSec === undefined ? sectionIdx : keptHeads.filter(h => h < beforeSec.heading && normProj(headName(beforeSeen[h])) === want).length
+    const afterSec = afterSecs[outSectionIdx]
+    if (!secDropped && span.session === null) afterTitleCount = manualRangesIn(afterLines, afterSeen, afterSec).filter(one => one.heading === span.title).length
+    if (secDropped && beforeSec !== undefined) {
+      const nextHead = keptHeads.find(h => h >= beforeSec.end)
+      if (nextHead !== undefined) { nextProject = beforeSeen[nextHead]!; nextProjectIdx = keptHeads.filter(h => h < beforeSec.heading && beforeSeen[h] === nextProject).length }
+    } else if (!secDropped && beforeSec !== undefined && afterSec !== undefined) {
       const afterItems = sectionItemStarts(afterLines, afterSeen, afterSec), beforeItems = sectionItemStarts(beforeLines, beforeSeen, beforeSec), next = beforeItems.find(i => i > span.end)
       if (next !== undefined) { nextItemAnchor = beforeLines[next]!; anchorIdx = beforeItems.filter(k => k < span.start && beforeLines[k] === nextItemAnchor).length; anchorTotal = afterItems.filter(k => afterLines[k] === nextItemAnchor).length }
     }
   }
   return {
     kind: span.kind, title: span.title, project: span.project, session: span.session, before, afterHash: sha256(after),
-    blockLines: beforeLines.slice(span.start, span.end + 1), sectionIdx, beforeSections: beforeSecs.length, afterSections: afterSecs.length,
+    blockLines: beforeLines.slice(span.start, span.end + 1), sectionIdx: outSectionIdx, secDropped, afterSections: afterSecs.length,
     afterSessionFps, afterBlockFp, occurrence, titleCount, afterTitleCount, nextProject, nextProjectIdx, nextItemAnchor, anchorIdx, anchorTotal,
     ...(span.archiveFile === undefined ? {} : { archiveFile: span.archiveFile }), archiveEntries: span.archiveEntries ?? [], archiveTargets: archiveTargetsOf(span.archiveAfter, span.archiveEntries ?? []),
     ...(span.journalFile === undefined ? {} : { journalFile: span.journalFile }), journalLines: span.journalLines ?? [],
@@ -112,7 +126,7 @@ const spliceReplaced = (current: string, start: number, end: number, replacement
 
 const insertRestoredBlock = (current: string, record: UndoRecord): string | null => {
   const eol = eolOf(current), lines = linesOf(current), seen = seenOf(lines), block = [...record.blockLines], secs = sectionsOf(seen, record.project)
-  if (record.afterSections === record.beforeSections) {
+  if (!record.secDropped) {
     const sec = secs[record.sectionIdx]; if (sec === undefined) return null
     let at = sec.end; while (at > sec.heading + 1 && (lines[at - 1] ?? '').trim() === '') at -= 1
     if (record.nextItemAnchor !== null) {
@@ -144,7 +158,7 @@ const applySingleUndo = (current: string, record: UndoRecord): UndoOutcome => {
   }
   if (secs.length !== record.afterSections) return { ok: false, reason: 'changed' }
   if (record.session !== null && JSON.stringify(sessionFps(lines, record.session)) !== JSON.stringify(record.afterSessionFps)) return { ok: false, reason: 'changed' }
-  if (record.session === null && record.afterSections === record.beforeSections && manualRangesIn(lines, seen, secs[record.sectionIdx]).filter(one => one.heading === record.title).length !== record.afterTitleCount) return { ok: false, reason: 'changed' }
+  if (record.session === null && !record.secDropped && manualRangesIn(lines, seen, secs[record.sectionIdx]).filter(one => one.heading === record.title).length !== record.afterTitleCount) return { ok: false, reason: 'changed' }
   if (sha256(current) === record.afterHash) return { ok: true, text: record.before }
   const restored = insertRestoredBlock(current, record)
   return restored === null ? { ok: false, reason: 'changed' } : { ok: true, text: restored }
