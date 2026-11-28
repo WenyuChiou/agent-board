@@ -160,14 +160,16 @@ const isLapsed = (time, nowMs) => Number.isFinite(nowMs) && Number.isFinite(time
 // A second claim by the same name on the head does not restart its two hours (owner, 2026-11-12; #1358).
 // Each `Review:` line of a comment is read on its own, so a verdict's head and its reviewer come from one line.
 // The split uses every line end the `m` flag knows (LF, CRLF, CR, U+2028, U+2029), so no chunk holds two lines.
-const headVerdictNames = (body, head) => (body ?? '').split(/\r\n|[\n\r\u2028\u2029]/)
-  .filter(line => matchesHead(head, reviewOf(line)?.sha)).map(verdictFullName).filter(Boolean)
+// Each line is read with its comment's account, as the PR check reads the comment: a bot's or an outside approval is no
+// verdict, so it answers no claim (#1926).
+const headVerdictNames = (comment, head) => (comment?.body ?? '').split(/\r\n|[\n\r\u2028\u2029]/)
+  .filter(line => matchesHead(head, reviewOf({ ...comment, body: line })?.sha)).map(verdictFullName).filter(Boolean)
 const openClaims = (entries, head) => {
   let open = []
   for (const { comment, time } of entries) {
     const claim = claimOf(comment.body)
     if (claim && matchesHead(head, claim.sha) && !open.some(item => item.key === claim.key)) open.push({ ...claim, time })
-    const names = headVerdictNames(comment.body, head)
+    const names = headVerdictNames(comment, head)
     if (names.length) open = open.filter(item => !names.includes(item.key))
   }
   return open
@@ -223,7 +225,7 @@ export const classify = (prs, commentsByNumber, now, reviewers = null, context =
     const comments = entriesOf(commentsFor(commentsByNumber, pr.number))
     const ready = comments.map((entry, index) => ({ ...entry, order: index }))
       .filter(entry => matchesHead(head, readySha(entry.comment.body))).at(-1)
-    const verdicts = comments.map((entry, index) => ({ ...entry, order: index, verdict: reviewOf(entry.comment.body), by: verdictFullName(entry.comment.body) }))
+    const verdicts = comments.map((entry, index) => ({ ...entry, order: index, verdict: reviewOf(entry.comment), by: verdictFullName(entry.comment.body) }))
       .filter(entry => entry.verdict)
     const headVerdicts = verdicts.filter(entry => matchesHead(head, entry.verdict.sha))
     const latestHeadVerdict = headVerdicts.at(-1)

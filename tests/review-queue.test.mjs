@@ -1618,3 +1618,42 @@ test('fetching the milestone reads milestones, issues, comments, timelines and F
   // A milestones list that cannot be read throws, so the caller notes it and lists nothing.
   assert.throws(() => fetchMilestoneRaw({ repo: 'alice/board' }, { run: () => { throw new Error('gh failed') } }), /gh failed/)
 })
+
+test('the queue reads each verdict comment as the PR check reads it: a bot or outside approval is no approval, and the check and the queue agree on every line (#1926)', async () => {
+  const { verdict: prVerdict } = await import('../scripts/pr-check.mjs')
+  const at = '2026-10-20T10:00:00Z'
+  const bot = item => ({ ...item, user: { login: 'review-helper[bot]', type: 'Bot' } })
+  const outside = item => ({ ...item, author_association: 'CONTRIBUTOR', user: { login: 'visitor', type: 'User' } })
+  const team = item => ({ ...item, author_association: 'COLLABORATOR', user: { login: 'carol', type: 'User' } })
+  const cases = [
+    ['team approval', team(verdict('APPROVE', head, at))],
+    ['bot approval', bot(verdict('APPROVE', head, at))],
+    ['outside approval', outside(verdict('APPROVE', head, at))],
+    ['bot request for changes', bot(verdict('REQUEST CHANGES', head, at))],
+    ['outside request for changes', outside(verdict('REQUEST CHANGES', head, at))],
+    ['approval with no reviewer name', team(comment(`Review: APPROVE ${head}`, at))],
+    ['fenced approval', team(comment(`\`\`\`\nReview: APPROVE ${head} by fixture-reviewer\n\`\`\``, at))],
+  ]
+  for (const [name, item] of cases) {
+    const comments = [ready(head, '2026-10-20T08:00:00Z'), item]
+    const queue = classify([pull(1, { body: 'Tier: normal' })], { 1: comments }, now)
+    const isQueueApproved = queue.approved.some(entry => entry.number === 1)
+    const isCheckApproved = prVerdict(comments, head, { number: 1, tier: 'normal' }).problems.length === 0
+    assert.equal(isQueueApproved, isCheckApproved, name)
+  }
+  // The two that #1926 is about, by name: neither a bot's nor an outside approval puts the pull request in Approved.
+  for (const item of [bot(verdict('APPROVE', head, at)), outside(verdict('APPROVE', head, at))]) {
+    const queue = classify([pull(1)], { 1: [ready(head, '2026-10-20T08:00:00Z'), item] }, now)
+    assert.deepEqual(queue.approved, [])
+    assert.deepEqual(queue.needsReviewer.map(entry => entry.number), [1])
+  }
+})
+
+test('a bot\'s verdict line does not answer a Reviewing claim, so the review stays taken (#1926)', () => {
+  const claim = comment(`Reviewing: ${head} by muse, lane AB03`, '2026-10-20T11:00:00Z')
+  const botLine = { ...comment(`Review: APPROVE ${head} by muse, lane AB03`, '2026-10-20T11:30:00Z'), user: { login: 'review-helper[bot]', type: 'Bot' } }
+  const queue = classify([pull(1)], { 1: [ready(head, '2026-10-20T10:00:00Z'), claim, botLine] }, now)
+  assert.equal(queue.needsReviewer[0].takenBy, 'muse, lane AB03')
+  const answered = classify([pull(1)], { 1: [ready(head, '2026-10-20T10:00:00Z'), claim, comment(`Review: REQUEST CHANGES ${head} by muse, lane AB03`, '2026-10-20T11:30:00Z')] }, now)
+  assert.deepEqual(answered.needsReviewer, [])
+})

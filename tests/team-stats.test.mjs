@@ -317,3 +317,15 @@ test('team stats rejects an unknown flag and a malformed date', () => {
     assert.deepEqual(errors, before)
   }
 })
+
+test('team stats review queue reads each verdict comment as the PR check reads it: a bot or outside approval leaves the pull request queued (#1926)', () => {
+  const ready = comment(`Ready for review ${head}`, '2026-10-20T01:00:00Z')
+  const at = '2026-10-20T02:00:00Z'
+  const bot = { ...comment(`Review: APPROVE ${head} by fixture-reviewer`, at), user: { login: 'review-helper[bot]', type: 'Bot' } }
+  const outside = { ...comment(`Review: APPROVE ${head} by fixture-reviewer`, at), author_association: 'CONTRIBUTOR' }
+  for (const item of [bot, outside]) assert.deepEqual(reviewQueue([pull(19, [ready, item])]), [19])
+  // A team approval, and an outside request for changes, take it off the queue, as the PR check reads them.
+  const team = { ...comment(`Review: APPROVE ${head} by fixture-reviewer`, at), author_association: 'COLLABORATOR', user: { login: 'carol', type: 'User' } }
+  const outsideChanges = { ...comment(`Review: REQUEST CHANGES ${head}`, at), author_association: 'CONTRIBUTOR' }
+  for (const item of [team, outsideChanges]) assert.deepEqual(reviewQueue([pull(19, [ready, item])]), [])
+})
