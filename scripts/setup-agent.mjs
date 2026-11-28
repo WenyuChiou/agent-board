@@ -743,14 +743,15 @@ const main = () => {
         return readdirSync(folder, { withFileTypes: true }).flatMap(entry => entry.isDirectory() ? depth > 0 ? filesIn(join(folder, entry.name), depth - 1) : [] : entry.isFile() ? [join(folder, entry.name)] : [])
       } catch { return [] }
     }
-    // The board's files beside progress.md take its name: progress-*.json, -run-cursor.txt and the like (#1244).
+    // The board's files beside progress.md: most keep the fixed progress- name (progress-inbox, progress-page-state.json),
+    // and the run cursor takes the progress file's own name (<name>-run-cursor.txt) (#1244).
     // Nothing else there is named, as that folder can be the home folder.
     const stem = basename(progress).replace(/\.md$/i, '')
     const keptDataFiles = filesIn(progressDir, 0).filter(file => {
       const name = basename(file)
-      return name === basename(progress) || (name.startsWith(`${stem}-`) && /\.(?:json|md|log|txt)$/.test(name))
+      return name === basename(progress) || ([...new Set(['progress', stem])].some(prefix => name.startsWith(`${prefix}-`)) && /\.(?:json|md|log|txt)$/.test(name))
     })
-    try { if (statSync(join(progressDir, `${stem}-inbox`)).isDirectory()) keptDataFiles.push(join(progressDir, `${stem}-inbox`)) } catch {}
+    try { if (statSync(join(progressDir, 'progress-inbox')).isDirectory()) keptDataFiles.push(join(progressDir, 'progress-inbox')) } catch {}
     const keptFiles = keptDataFiles.filter(isKept)
     if (keptFiles.length) {
       keptFiles.sort((a, b) => {

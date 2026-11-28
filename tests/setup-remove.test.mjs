@@ -393,3 +393,20 @@ test('the kept list after a remove names the run cursor, page state and pane fil
   for (const name of names) assert.ok(apply.includes(name), `${name}: ${apply}`)
   assert.ok(!apply.includes('notes.txt'), apply)
 }))
+
+test('with a progress file of another name, the kept list still names progress-inbox, the page state and its own run cursor', () => {
+  const home = mkdtempSync(join(tmpdir(), 'setup-remove-1244-custom-'))
+  try {
+    const env = makeEnv(home)
+    const progress = join(home, 'notes', 'custom.md')
+    const run = (...args) => spawnSync(process.execPath, [installer, '--home', home, '--lang', 'en', '--progress-file', progress, ...args], { cwd: home, env, encoding: 'utf8', windowsHide: true, timeout: 30000 })
+    const install = run('--agent', 'codex', '--apply')
+    assert.equal(install.status, 0, install.stderr)
+    mkdirSync(join(home, 'notes', 'progress-inbox'), { recursive: true })
+    for (const name of ['progress-page-state.json', 'custom-run-cursor.txt', 'custom.md']) writeFileSync(join(home, 'notes', name), 'synthetic\n')
+    const apply = succeededRun(run('--remove', '--apply'))
+    for (const name of ['progress-inbox', 'progress-page-state.json', 'custom-run-cursor.txt']) assert.ok(apply.includes(name), `${name}: ${apply}`)
+  } finally {
+    rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
+  }
+})
