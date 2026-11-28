@@ -1879,10 +1879,10 @@ const PAGE_SCRIPT = String.raw`
     }
   }
   function isSlotHidden(node) {
-    if (!node) return true;
+    if (!node || node.isConnected === false) return true;
     for (var cur = node; cur; cur = cur.parentNode) {
-      if (cur === document.body) return false;
       if (cur.hidden || cur.inert || hasClass(cur, 'gone')) return true;
+      if (cur === document.body || (node.isConnected === undefined && (cur === board || cur.id === 'detail-rail'))) return false;
     }
     return true;
   }
@@ -4978,7 +4978,7 @@ const PAGE_SCRIPT = String.raw`
     drawLostResults();
     // A result with no slot in this update was drawn apart from its card, if at all. It
     // stays for this update, and is dropped when a slot for its card is drawn again.
-    Object.keys(results).forEach(function (key) { if (!resultSlots[key] || isSlotHidden(resultSlots[key].node)) results[key].orphaned = true; });
+    Object.keys(results).forEach(function (key) { if (!resultSlots[key] || (results[key].canUndo && isSlotHidden(resultSlots[key].node))) results[key].orphaned = true; });
     if (railFocus && selectedKey && isWideDetail() && detailRailEl) {
       var nextRailTarget = railFocus.id ? document.getElementById(railFocus.id) : null;
       if (!nextRailTarget && !railFocus.id) {
