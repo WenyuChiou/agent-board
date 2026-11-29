@@ -4,6 +4,7 @@ import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { boardClient } from '../../scripts/message-client.mjs'
+import { EN } from '../../hooks/strings-en.ts'
 import { BoardPage } from './board-page.mjs'
 import { browserFixture, writeProgress } from './fixture.mjs'
 
@@ -50,7 +51,7 @@ const withQuestion = async (name, run) => browserFixture(name, async fixture => 
       // The durable paragraph distinguishes the receipt from the duplicate local status under test.
       await card.locator('p[role="status"]').filter({ hasText: /^Queued · / }).waitFor()
     }
-    await run({ ...fixture, card, detailSurface, countQueued, send, deliveries, receive: () => { canReceive = true }, update: () => writeProgress(progress, block('Updated synthetic receipt context.')) })
+    await run({ ...fixture, card, detailSurface, countQueued, send, deliveries, receive: () => { canReceive = true }, hold: reason => { canReceive = reason }, update: () => writeProgress(progress, block('Updated synthetic receipt context.')) })
     assert.deepEqual(errors, [])
   } finally {
     await receiver.close()
@@ -298,5 +299,51 @@ test('receipt states show distinct >= 4.5:1 colours and icons in both themes and
     } finally {
       await failReceiver.close()
     }
+  })
+})
+
+// A receiver's hold reason, as the card words it (#1511): the route on this fixture's surface is a time only, so the reason replaces it.
+const HOLD_WORDS = { watching: EN.serveHoldWatching('Codex'), busy: EN.serveHoldBusy('Codex'), 'cannot-tell': EN.serveHoldCannotTell('Codex') }
+
+test('a queued receipt on a Codex card names why the receiver holds the message, for each reason', { concurrency: false, timeout: 120_000 }, async () => {
+  await withQuestion('receipt-hold-reason', async ({ card, send, hold, receive, deliveries }) => {
+    hold('watching')
+    await send()
+    const receipt = card.locator('p.receipt[role="status"]')
+    for (const reason of ['watching', 'busy', 'cannot-tell']) {
+      hold(reason)
+      // The receipt line on the rendered card, not only the model: Queued, then this reason's words.
+      await receipt.filter({ hasText: HOLD_WORDS[reason] }).waitFor()
+      const line = await receipt.textContent()
+      assert.match(line, /^Queued · /)
+      assert.ok(line.endsWith(HOLD_WORDS[reason]), line)
+      for (const other of Object.keys(HOLD_WORDS)) if (other !== reason) assert.ok(!line.includes(HOLD_WORDS[other]), line)
+      // The card's route note stays hidden under a receipt, so the receipt is the one place the reason shows.
+      assert.equal(await card.locator('p.note').filter({ hasText: HOLD_WORDS[reason] }).filter({ visible: true }).count(), 0)
+    }
+    receive()
+    await card.getByText('Read · Synthetic reply.', { exact: true }).waitFor()
+    assert.equal(deliveries.length, 1)
+    const text = await card.textContent()
+    for (const words of Object.values(HOLD_WORDS)) assert.ok(!text.includes(words), text)
+  })
+})
+
+test('a Codex card with no receipt shows the hold reason in its route note, and the ordinary line once the receiver takes messages', { concurrency: false, timeout: 120_000 }, async () => {
+  await withQuestion('route-note-hold-reason', async ({ card, detailSurface, hold, receive }) => {
+    await card.getByRole('button', { name: 'Write your own', exact: true }).click()
+    const detail = await detailSurface()
+    const note = detail.locator('p.note').filter({ visible: true })
+    receive()
+    // The receiver takes messages: the card's ordinary line, from the route alone.
+    const ordinary = await note.first().textContent()
+    assert.ok(!Object.values(HOLD_WORDS).some(words => ordinary.includes(words)), ordinary)
+    hold('cannot-tell')
+    await note.filter({ hasText: HOLD_WORDS['cannot-tell'] }).waitFor()
+    assert.equal(await detail.getByText(HOLD_WORDS['cannot-tell']).count(), 1)
+    assert.equal(await card.locator('p.receipt').count(), 0)
+    receive()
+    await note.filter({ hasText: ordinary }).waitFor()
+    assert.equal(await detail.getByText(HOLD_WORDS['cannot-tell']).count(), 0)
   })
 })
