@@ -519,3 +519,69 @@ test('StopWait reports poll-loop turn failure and handOver accept failure to std
     assert.ok(res.stderr.includes(tsMod.EN.localAgentMailboxFailed('ACCEPT_FAIL_TEST')), res.stderr)
   })
 })
+
+// The installed hook worker in front of the bundled board script, for StopWait (#1886). `preload` is CommonJS code that runs
+// first in the worker (`isWorker`), the board script's hook run (`isScript`) and its accept run (`isAccept`).
+const waitWorker = (f, { preload = '', deadline } = {}) => {
+  const script = join(f.home, 'hooked-board.mjs'), worker = join(f.home, 'agent-board-hook.mjs'), file = join(f.home, 'hook-preload.cjs')
+  if (!existsSync(worker)) {
+    writeFileSync(script, `globalThis.AGENT_BOARD = ${JSON.stringify({ hookVersion: tsMod.HOOK_VERSION, path: f.progress, codexRoot: f.root, lang: 'en' })}\n${readFileSync(f.script, 'utf8')}`)
+    writeFileSync(worker, tsMod.hookWorker(f.home, script, 'const isBoardRequest = () => false; const isDeliveryRequest = () => false;', f.root))
+  }
+  writeFileSync(file, `const path = require('node:path'), fs = require('node:fs')
+const same = (a, b) => typeof a === 'string' && path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase()
+const isWorker = same(process.argv[1], ${JSON.stringify(worker)})
+const isAccept = same(process.argv[1], ${JSON.stringify(script)}) && process.argv.includes('--mailbox')
+const isScript = same(process.argv[1], ${JSON.stringify(script)}) && !isAccept
+const probe = ${JSON.stringify(join(f.home, 'hook-probe.txt'))}, store = ${JSON.stringify(join(f.directory, 'messages.json'))}
+${preload}
+`)
+  return spawnSync(process.execPath, [worker, '--hook-version', String(tsMod.HOOK_VERSION), '--hook-event', 'StopWait', ...(deadline === undefined ? [] : ['--hook-deadline', String(deadline)]),
+    '--home', f.home, '--data-dir', f.root, '--progress-file', f.progress, '--agent-status', '--agent', 'antigravity', '--state', 'waiting', '--event', 'StopWait',
+  ], { cwd: f.home, env: { ...f.env, NODE_OPTIONS: `--require ${JSON.stringify(file)}` }, encoding: 'utf8', windowsHide: true, timeout: 40000,
+    input: JSON.stringify({ conversationId: session, hook_event_name: 'Stop', transcriptPath: f.transcript, terminationReason: 'NO_TOOL_CALL', error: '', fullyIdle: true, executionNum: 0 }) })
+}
+// A hook may find the store busy and take nothing, once (#902); the next hook then takes the message.
+const waitWorkerTurn = (f, id, options) => {
+  const result = waitWorker(f, options)
+  return f.one(id).status === 'queued' ? waitWorker(f, options) : result
+}
+
+test('the hook worker accepts an Antigravity wait hand-over only after it wrote the continue decision', () => fixture('antigravity-cli', async f => {
+  f.say('Turn 1 question: Blue or green?')
+  f.seed('msg-worker-wait', 'agy TUI', 'Choose Blue')
+  const res = waitWorkerTurn(f, 'msg-worker-wait', { preload: `if (isWorker) {
+  const write = process.stdout.write.bind(process.stdout)
+  process.stdout.write = (chunk, ...rest) => {
+    if (String(chunk).includes('Choose Blue')) fs.writeFileSync(probe, JSON.parse(fs.readFileSync(store, 'utf8')).messages.find(one => one.id === 'msg-worker-wait').status)
+    return write(chunk, ...rest)
+  }
+}` })
+  assert.equal(res.status, 0, res.stderr)
+  const out = JSON.parse(res.stdout.trim())
+  assert.equal(out.decision, 'continue')
+  assert.match(out.reason, /Choose Blue/)
+  assert.notEqual(readFileSync(join(f.home, 'hook-probe.txt'), 'utf8'), 'accepted', 'the board read Delivered before the worker wrote the continue decision')
+  assert.equal(f.one('msg-worker-wait').status, 'accepted')
+}))
+
+test('a wait hook that timed out or failed after printing continue is forwarded to Antigravity and its claim is not accepted', async () => {
+  for (const [ending, deadline] of [
+    // Stalls after the print until the worker stops it at its deadline.
+    [`process.on('exit', () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000))`, 7000],
+    // Exits non-zero after the print.
+    [`process.on('exit', () => { process.exitCode = 1 })`, undefined],
+  ]) {
+    await fixture('antigravity-cli', async f => {
+      f.say('Turn 1 question: Blue or green?')
+      f.seed('msg-worker-cut', 'agy TUI', 'Choose Green')
+      const res = waitWorkerTurn(f, 'msg-worker-cut', { preload: `if (isScript) ${ending}`, ...(deadline === undefined ? {} : { deadline: Date.now() + deadline }) })
+      assert.equal(res.status, 0, res.stderr)
+      const out = JSON.parse(res.stdout.trim())
+      assert.equal(out.decision, 'continue', ending)
+      assert.match(out.reason, /Choose Green/)
+      const status = f.one('msg-worker-cut').status
+      assert.ok(!['accepted', 'queued'].includes(status), `${ending}: ${status}`)
+    })
+  }
+})

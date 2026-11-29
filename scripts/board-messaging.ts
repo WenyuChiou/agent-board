@@ -422,6 +422,8 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
       }
       return waiters.size
     },
+    // What the connection's last poll said holds it (#1511), so the page server can wake open board requests when it changes.
+    holdReasonOf: (id: unknown): HoldReason | undefined => typeof id === 'string' ? connections.get(id)?.reason : undefined,
     close: (): void => {
       if (isClosed) return
       for (const waiter of waiters.values()) try { waiter.sink.release('BOARD_CLOSED') } catch {}
