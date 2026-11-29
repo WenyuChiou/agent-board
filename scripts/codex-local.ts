@@ -25,7 +25,7 @@ import { antigravityCommand, antigravityHooks, cursorEvent, cursorEvents, hookCo
 import type { LocalAgent } from '../hooks/local-agents'
 import type { AgentClaim } from '../hooks/session-liveness'
 import { deepseekLocalPlugin, deepseekPatch, openclawLocalPlugin } from '../hooks/portable-agents'
-import { BACKGROUND_TURN_ENV, HOOK_SESSION_ENV, HOOK_VERSION, hookWorker, hostHookTimeout } from '../hooks/hook-safety'
+import { BACKGROUND_TURN_ENV, HOOK_ACCEPTS_ENV, HOOK_SESSION_ENV, HOOK_VERSION, hookWorker, hostHookTimeout } from '../hooks/hook-safety'
 import { discoverCodexBinary, inspectCodexConfigToml, trustCodex } from './codex-host'
 import { withLocalLock } from './local-lock'
 import { installControlRoot, withInstallLock } from './install-control'
@@ -796,10 +796,15 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     // open (OpenCode's too) opens or renews the mailbox of a session that is busy, where the plugin takes nothing (#1366).
     // verify (OpenCode's too) answers whether the board accepts its messages file as it is now, and writes nothing (#1366).
     // release (DeepSeek's too) hands a claim back: DeepSeek's plugin gives back what it took for a session that is working (#1870).
-    if (agent !== 'deepseek' && agent !== 'opencode' || session === undefined || !['take', 'accept', 'end', 'release', ...(agent === 'opencode' ? ['ack', 'attempt', 'open', 'verify'] : [])].includes(action ?? '')) throw new Error('INVALID_MAILBOX_CALL')
+    // The hook worker's accept (#1886): a hook agent may only accept, within the deadline the worker passes, with a hook's short waits.
+    const hookDeadline = flag('--hook-deadline')
+    const isHookAccept = ['codex', 'antigravity', 'cursor', 'gemini', 'muse'].includes(agent) && action === 'accept' && hookDeadline !== undefined
+    if (isHookAccept && !Number.isSafeInteger(Number(hookDeadline))) throw new Error('INVALID_HOOK_DEADLINE')
+    if (!isHookAccept && agent !== 'deepseek' && agent !== 'opencode' || session === undefined || !['take', 'accept', 'end', 'release', ...(agent === 'opencode' ? ['ack', 'attempt', 'open', 'verify'] : [])].includes(action ?? '')) throw new Error('INVALID_MAILBOX_CALL')
     const directory = defaultMessagesDirectory(progress, home, process.env, process.platform)
+    if (isHookAccept && Number(hookDeadline) - Date.now() <= 0) { process.stdout.write(`${JSON.stringify({ ok: false, code: 'HOOK_TIMEOUT' })}\n`); return true }
     // This path runs in the plugin's own process with seconds to spare, so it waits for a busy board or store (a turn-start hook cannot).
-    const mailbox = hookMailbox(directory, 5000, 2000, 2000)
+    const mailbox = isHookAccept ? hookMailbox(directory, Number(hookDeadline) - Date.now()) : hookMailbox(directory, 5000, 2000, 2000)
     const answer = (value: unknown): void => { process.stdout.write(`${JSON.stringify(value)}\n`) }
     // A failed call answers ok false with the board's own code, never a bare failure and never ok true.
     const codeOf = (error: unknown): string => error instanceof Error && /^[A-Z][A-Z0-9_]{0,63}$/.test(error.message) ? error.message : 'BOARD_NOT_RUNNING'
@@ -1055,6 +1060,10 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     // Read once and taken out of the environment: no board run started from here names its own copy the same.
     const suppliedQueueId = process.env.AGENT_BOARD_HOOK_QUEUE_ID
     delete process.env.AGENT_BOARD_HOOK_QUEUE_ID
+    // The hook worker writes this run's output to the agent and accepts its hand-over after that write (#1886); read once and
+    // taken out of the environment, so no board run started from here hands its accept to a worker that is not there.
+    const workerAccepts = process.env[HOOK_ACCEPTS_ENV] === '1'
+    delete process.env[HOOK_ACCEPTS_ENV]
     const queueId = typeof suppliedQueueId === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(suppliedQueueId) ? suppliedQueueId : undefined
     const value = flag('--hook-deadline')
     const suppliedDeadline = value === undefined ? Infinity : Number(value)
@@ -1591,7 +1600,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     }
     if (mode === '--agent-status' && agent === 'antigravity' && current?.event === 'StopWait') {
       const delivered = await deliverAntigravityStopWait({
-        session: current.session, raw, progress, home, root, hookDeadline, s, hash, readLocal, atomic, checkDeadline,
+        session: current.session, raw, progress, home, root, hookDeadline, s, workerAccepts, hash, readLocal, atomic, checkDeadline,
       })
       if (!delivered) output({})
       return true
@@ -1713,7 +1722,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       '--progress-file', progress, '--home', home, '--data-dir', root,
     ])) : null
     if (await deliverTurnEvent({
-      mode, agent, event, session, report, raw, folder: current.folder, base, progress, home, root, hookDeadline, s, seq: turnSeq,
+      mode, agent, event, session, report, raw, folder: current.folder, base, progress, home, root, hookDeadline, s, seq: turnSeq, workerAccepts,
       hash, readLocal, atomic, checkDeadline, hereNames,
     })) return true
     if (mode === '--codex-report' && planInput !== undefined) return true
