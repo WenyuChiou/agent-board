@@ -1324,6 +1324,11 @@ test('a file, folder or project option followed by another option stops with the
       ['--lang', 'en', '--progress-file', prior, '--progress-file', '--read-trust', '--tidy'],
       ['--lang', 'en', '--home', '--tidy'],
       ['--lang', 'en', '--data-dir', '--read-trust', '--tidy'],
+      // A hook command's name does not let a board read or a send that runs before it take the default board, and a
+      // setup never takes a known option such as -h as its board (#1776 review, codex_883).
+      ['--lang', 'en', '--progress-file', '--report', '--json'],
+      ['--lang', 'en', '--progress-file', '--report', '--send', 'claude', 'synthetic'],
+      ['--lang', 'en', '--codex-setup', '--progress-file', '-h', '--json'],
     ]
     for (const cliArgs of forms) {
       const res = await runCli(root, cliArgs)
