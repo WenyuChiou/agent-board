@@ -1,4 +1,5 @@
 import { hookRecoverySource } from './hook-recovery.ts'
+import { EN } from './strings-en.ts'
 
 // Milliseconds internally; Gemini stores milliseconds, the other command hosts seconds.
 // Keep the existing per-event host floors until the host descriptors own this table.
@@ -38,8 +39,9 @@ export const hookTimeout = (agent: string, event = ''): number => {
   return policy.events?.[event] ?? policy.timeout
 }
 // What Codex shows while the board's Stop hook runs (#1840), part of the hook's definition, so it is final and the same in every
-// language: a change makes every person trust the board's hooks again. It reads right whether the hook waits or not.
-export const CODEX_STOP_STATUS = 'Agent Board: checking the board for an answer'
+// language: a change makes every person trust the board's hooks again. It reads right whether the hook waits or not. Every
+// string table holds the same English words (`codexStopStatus`).
+export const CODEX_STOP_STATUS = EN.codexStopStatus
 export const hostHookTimeout = (agent: string, event = ''): number => hookTimeout(agent, event) / (agent === 'gemini' ? 1 : 1000)
 export const HOOK_INPUT_TIMEOUT = Math.min(...Object.values(HOOK_TIMEOUTS).map(policy => policy.timeout)) - 1000
 

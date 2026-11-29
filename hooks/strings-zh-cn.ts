@@ -68,6 +68,8 @@ export const ZH_CN: Strings = {
   codexTrustNone: 'Codex：看板的 hooks 已受信任。开始新的 Codex 会话。',
   codexRetrust: (events: string): string => `Codex：这次更新改了看板 ${events} hook 的定义，所以 Codex 会请你再信任一次看板的 hooks。`,
   codexPrivacy: '只保留 session、turn、状态及明确报告的任务摘要。只读这个 session 自己的 Codex 记录文件：第一行，用来判断 Codex 版本和是谁开的 session；看板等回复时你若在 Codex 里打字，再读文件尾，只看 Codex 之后有没有动作。不保存 hook 的 prompt、工具输入或回复，不发送给其他模型。',
+  // Part of the Codex Stop hook's definition (#1840): the same English words in every table, since a change makes every person trust the board's hooks again.
+  codexStopStatus: 'Agent Board: checking the board for an answer',
   codexDoctor: '检查文件、hook 定义与 hook 信任状态，不能证明实际触发；仍须在 CLI 和桌面版分别验收。',
   setupAlreadyGone: (files: string): string => `已不存在：${files}。`,
   localSummary: {
