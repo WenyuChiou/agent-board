@@ -7812,6 +7812,24 @@ test('a daemon that does not unload a thread after its last client is read as no
   } finally { await receiver.close() }
 }))
 
+test('a Codex daemon too old to unload a thread says cannot-tell on every poll while its message stays queued (#1511)', () => codexFixture(async (board, dir) => {
+  // A daemon from before thread_unload_delay_secs: the receiver has no way to tell a person on the thread.
+  const daemon = codexDaemon(dir, { userAgent: 'codex_cli_rs/0.160.0 (synthetic)' })
+  const receiver = codexReceiver(board, daemon)
+  try {
+    const connection = await codexConnection(board)
+    assert.equal(await codexSend(board, connection), 200)
+    // Each poll renews the lease: three renewals in a row, each with the reason said again.
+    const seen = new Set()
+    await waitFor(async () => {
+      const one = await publishedOf(board, connection.id)
+      if (one?.reason === 'cannot-tell') seen.add(one.expires)
+      return seen.size >= 3
+    })
+    assert.deepEqual([(await codexMessage(board, 'AB-CX-001')).status, codexStarts(daemon)], ['queued', 0])
+  } finally { await receiver.close() }
+}))
+
 test('the Codex receiver never contests a session someone else holds, and joins once it is gone', () => codexFixture(async (board, dir) => {
   const daemon = codexDaemon(dir, {})
   const holder = (await board.call('/api/messages/register', { agent: 'codex', session: codexCurrent, surface: SURFACE_IDS.cli, turn: 'session', scope: 'session' })).body
