@@ -1,4 +1,4 @@
-import { isLifecycleStep } from './codex'
+import { isLifecycleStep, isWorkDone } from './lifecycle-steps'
 import { WORKING_MS } from './grouping'
 import { waitsOnYou } from './mirror'
 import { STALE_MS } from './parse'
@@ -95,9 +95,8 @@ export const deriveRowState = (input: RowStateInput): RowState => {
   // else the row holds — including an open ask, which then leaves Needs you
   // by the confirmed-ended rule (M7), not by the unsure rule.
   if (events.hasSessionEnd || auto.state === 'ended') return 'ended'
-  // A claimed process proven gone is ended too: the same fact Phase 1 already
-  // shows as ended through `isStopped`.
-  if (liveness === 'dead') return 'ended'
+  // A claimed process proven gone is ended too (except a task already state=done, #1832).
+  if (liveness === 'dead' && auto.state !== 'done') return 'ended'
   // The configured stale backstop, unchanged in shape: a working or waiting
   // row quiet past staleMs already displays as ended today (`isStale`), and
   // its open ask already leaves Needs you for the Older shelf — so 'ended'
@@ -109,8 +108,12 @@ export const deriveRowState = (input: RowStateInput): RowState => {
   if (mirror !== null && mirror.tasks.some(task => waitsOnYou(mirror, task))) return 'answer'
   if (hasOpenAsk) return 'answer'
   const open = steps.filter(isOpenStep)
-  // Every step done is work to check, not work in progress.
-  if (steps.length > 0 && steps.every(step => step.status === 'done' || step.status === 'cancelled')) return 'toCheck'
+  // Every step done is work to check, not work in progress. The hook's own placeholder does not count: it is
+  // rewritten to open at every turn's end, so waiting on it would keep a finished block waiting (#1839).
+  if (steps.length > 0 && isWorkDone(steps)) return 'toCheck'
+  // A block the session already ended done, holding only its own ticked placeholder, reads toCheck as on main:
+  // isWorkDone drops the placeholder, so without this line it would fall to the unsure/cannotTell branches below.
+  if (auto.state === 'done' && steps.length > 0 && steps.every(step => isLifecycleStep(step.text) && (step.status === 'done' || step.status === 'cancelled'))) return 'toCheck'
   // Only steps that wait on someone else are left: the session waits elsewhere.
   if (open.length > 0 && open.every(step => step.status === 'running')) return 'waitingElsewhere'
   // A turn that ended with real steps left and no ask stopped, not finished.
