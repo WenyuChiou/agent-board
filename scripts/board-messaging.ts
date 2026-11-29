@@ -329,6 +329,8 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
     // The owner record goes out before the page is announced (#1472), so only an announced page keeps a folder this
     // start made: a start whose address file then fails still leaves nothing behind.
     markPublished: (): void => { isPublished = true },
+    // What the connection's last poll said holds it (#1511), so the page server can wake open board requests when it changes.
+    holdReasonOf: (id: unknown): HoldReason | undefined => typeof id === 'string' ? connections.get(id)?.reason : undefined,
     close: (): void => {
       if (isClosed) return
       // Quiesce every store method before releasing the lifetime claim.
