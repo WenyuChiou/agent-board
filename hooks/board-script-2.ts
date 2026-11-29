@@ -3439,6 +3439,7 @@ export const LINES = [
 "    markPublished: () => {",
 "      isPublished = true;",
 "    },",
+"    holdReasonOf: (id) => typeof id === \"string\" ? connections.get(id)?.reason : undefined,",
 "    close: () => {",
 "      if (isClosed)",
 "        return;",
