@@ -1022,9 +1022,13 @@ export const startServer = (o: ServeOptions): void => {
           dropPageSecrets(id)
         } else {
           pages.set(id, { seq: mine, at: now, visible: req.headers['x-board-visible'] !== '0' })
-          // A page that says it has focus keeps saying so on each poll; one that went out of sight lost it.
+          // Each read says whether the page has focus (#1840). A page from before that keeps what it last said, and one that
+          // went out of sight lost it.
+          const isInSight = req.headers['x-board-visible'] !== '0'
+          const saidFocus = req.headers['x-board-focus']
           const shown = focused.get(id)
-          if (shown !== undefined) setFocus(id, shown.isFocused && req.headers['x-board-visible'] !== '0', req.headers['x-board-visible'] !== '0', now)
+          if (saidFocus === '1' || saidFocus === '0') setFocus(id, saidFocus === '1' && isInSight, isInSight, now)
+          else if (shown !== undefined) setFocus(id, shown.isFocused && isInSight, isInSight, now)
           // A newer page: an older one waiting on the board hears now that it was replaced.
           if (mine > activeMaxSeq) { activeMaxSeq = mine; wakeAll() }
           // Any secret bound to an older page is retired once a newer page asks for the board (#1378).
@@ -1432,7 +1436,7 @@ export const startServer = (o: ServeOptions): void => {
               const state = sessionState(o.view(), agent, text(body.session))
               return json(res, 409, { note: routeText(decision.line, false, agent, o.s, state, decision.reason) })
             }
-            const notes: Record<string, string> = { ID_CONFLICT: o.s.messagesConflict, TARGET_BUSY: o.s.messagesBusy, PAIR_BUSY: o.s.messagesBusy, TEXT_REFUSED: o.s.messagesTextRefused, CONTESTED: o.s.messagesContested }
+            const notes: Record<string, string> = { ID_CONFLICT: o.s.messagesConflict, TARGET_BUSY: o.s.messagesBusy, PAIR_BUSY: o.s.messagesBusy, TEXT_REFUSED: o.s.messagesTextRefused, CONTESTED: o.s.messagesContested, TURN_MOVED: o.s.messagesTurnMoved }
             return json(res, 409, { note: error instanceof Error ? notes[error.message] ?? o.s.messagesFailed : o.s.messagesFailed })
           }
         }
@@ -1460,7 +1464,9 @@ export const startServer = (o: ServeOptions): void => {
         if (action.type === 'message') {
           if (isLan) return json(res, 403, {})
           o.dropUndo?.()
-          return sendMessage({ id: body.id, target: action.connection.id, turn: action.connection.turn, text: action.text, ...(action.answers === undefined ? {} : { answers: action.answers }) }, action.connection.agent)
+          // An answer names the turn its card was drawn in (#1840); the board refuses it once the session moved to another.
+          const hostTurn = action.answers !== undefined && typeof body.hostTurn === 'string' && body.hostTurn !== '' ? { hostTurn: body.hostTurn } : {}
+          return sendMessage({ id: body.id, target: action.connection.id, turn: action.connection.turn, text: action.text, ...(action.answers === undefined ? {} : { answers: action.answers }), ...hostTurn }, action.connection.agent)
         }
         if (action.type === 'send') {
           o.dropUndo?.()
