@@ -301,9 +301,10 @@ test('a queued board answer to an older asking of the same task leaves the newer
   expect(world.files.get(FILE) ?? '').toContain('- [?] Blue or green?')
   const first = parseQuestions(world.files.get(questionsPath(FILE)) ?? '')?.records.filter(one => one.isUnresolved === true) ?? []
   expect(first.length).toBe(1)
-  await $.prompt.submit({ text: 'green', origin: { kind: 'composer' }, wait: false })
-  await $.turn.start({ text: 'green', turnId: 't2' })
+  // A turn runs, the board answer to A is queued, and only then does the person type a reply.
+  await $.turn.start({ text: 'keep going', turnId: 't2' })
   queue.push({ id: 'AB-2', nonce: SECOND, prompt: ANSWER, answers: first[0]?.id })
+  await $.prompt.submit({ text: 'green', origin: { kind: 'composer' }, wait: false })
   await $.tool.call({ tool: 'TaskUpdate', taskId: '1', subject: 'Light or dark green?', metadata: { waiting: 'you', why: 'Pick a shade' } })
   await $.turn.complete({ answer: 'Green noted.', durationMs: 1, isAborted: false, turnId: 't2', reason: 'answer' })
   await clock.advance(2100)

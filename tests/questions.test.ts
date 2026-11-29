@@ -1476,8 +1476,9 @@ test('observed questions keep the choices of an options line across block and re
   expect(view(dupDirObserved, duplicateDirBlock, [dupDirObserved.records[0]!.id]).waiting.map(item => item.options)).toEqual([['Red', 'Blue']])
 })
 
-// #2015: the token a board answer names, read from the ledger record's fields that never change: its scope, its source
-// and its producer. Whether the question still waits is the mirror's to say, so no flag of the record is read.
+// #2015: the token a board answer names, read from the ledger record's scope and producer, which never change once written,
+// and the full session id its source names, in own or block form (a pass rewrites the source, and a peer's pass can turn one
+// form into the other). Whether the question still waits is the mirror's to say, so no flag of the record is read.
 const ME = '2be48af2-6193-5040-aacc-e0546d6784f1'
 const OTHER = '2be48af2-ffff-4fff-8fff-ffffffffffff'
 const SHORT_SCOPE = JSON.stringify(['demo', 'claude', '2be48af2'])

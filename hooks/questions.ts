@@ -318,8 +318,9 @@ const isOwnerOf = (source: QuestionSource, session: string | undefined): boolean
 }
 // The token of the asking a board answer names, for a session that holds the record: the record's producer, when its
 // scope is this session's full-id scope, or its short-id scope with a source that names this session's full id (own
-// or block form). Only the fields that never change are read, so a copy of the ledger from any pass is as good as the
-// newest, and whether the question still waits is the mirror's to say. A full id is compared whole, since two
+// or block form). Only the scope, the producer and the full id the source names are read: the first two never change
+// once written, and a later pass can rewrite the source (a peer's pass turns own form into block form). Whether the
+// question still waits is the mirror's to say. A full id is compared whole, since two
 // sessions can share their first eight characters, and a record with no producer names no asking (#2015).
 export const answeredToken = (ledger: QuestionLedger, id: string, mine: ProgressMirror): string | null => {
   const record = ledger.records.find(one => one.id === id)
