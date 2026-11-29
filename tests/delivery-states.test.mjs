@@ -11,7 +11,7 @@ registerHooks({ resolve(specifier, context, next) {
 } })
 
 const { DELIVERY_EVENTS, DELIVERY_STATES, DELIVERY_TABLE, SAMPLE_NOW, SUSPECT_CELLS, applyEvent, observe, observeHolds, rowOf, sampleBinding, sampleOf, shapesOf, stateOf } = await import('../hooks/delivery-states.ts')
-const { FINISHED_KEEP_MS, MAILBOX_LEASE_MS, MAILBOX_REDELIVERIES, MCP_SURFACE, OPEN_LIMIT_MS, claimMessages, disconnectMessages, dismissMessage, isMailboxSurfaceLost, isMailboxTarget, isOpen, messageReceipt, pruneMessages, queueMessage, rebindMessages, shownMessage } = await import('../hooks/messaging.ts')
+const { FINISHED_KEEP_MS, MAILBOX_LEASE_MS, MCP_SURFACE, OPEN_LIMIT_MS, claimMessages, disconnectMessages, dismissMessage, isMailboxSurfaceLost, isMailboxTarget, isOpen, messageReceipt, pruneMessages, queueMessage, rebindMessages, shownMessage } = await import('../hooks/messaging.ts')
 const { releaseMailboxMessage } = await import('../hooks/hook-messages.ts')
 const { restartMessages } = await import('../hooks/messaging.ts')
 const { mailboxAction } = await import('../scripts/board-messaging.ts')
@@ -149,6 +149,95 @@ test('no uncertain receipt sends again a message its host accepted before, in an
   assert.deepEqual(wrong, [], wrong.join('\n'))
 })
 
+test('an uncertain receipt does not make a wake that reads "sent, not confirmed" hold its session again, as a late accept does not (#1553)', () => {
+  const wrong = []
+  for (const shape of shapeNames('unconfirmed')) {
+    const where = label('unconfirmed', shape)
+    const { message, binding, state } = sampleOf('unconfirmed', shape)
+    // The sample frees its session before the receipt, so a hold after it comes from the receipt.
+    assert.equal(stateOf(message), 'unconfirmed', where)
+    for (const event of ['accept', 'unsure', 'timeout']) {
+      const after = applyEvent(state, message, binding, event).state
+      const one = after.messages.find(item => item.id === message.id)
+      if (stateOf(one) !== 'unconfirmed') wrong.push(`${where} x ${event}: reads ${stateOf(one)}`)
+      const at = one.updated + 1000
+      let isBusy = false
+      try {
+        queueMessage(after, { id: 'm2', target: binding.id, turn: binding.turn, text: 'next' }, 'board', binding, at)
+      } catch (error) {
+        if (error.message !== 'PAIR_BUSY') throw error
+        isBusy = true
+      }
+      if (isBusy) wrong.push(`${where} x ${event}: the next message is refused as busy`)
+    }
+  }
+  assert.deepEqual(wrong, [], wrong.join('\n'))
+})
+
+// A wake that reads "sent, not confirmed", then events in order through the binding that holds it (#1553).
+const unconfirmedAfter = (events, shape) => {
+  const { message, binding, state: first } = sampleOf('unconfirmed', shape)
+  assert.equal(stateOf(message), 'unconfirmed')
+  let state = first
+  for (const event of events) state = applyEvent(state, state.messages.find(item => item.id === message.id), binding, event).state
+  return { message, binding, state, one: state.messages.find(item => item.id === message.id) }
+}
+const lateUncertain = { unsure: 'unsure', timeout: 'timeout' }
+
+test('after a late uncertain receipt an unconfirmed wake is not handed out again, its hand-back and attempt change nothing, and the next queued message goes out once (#1553)', () => {
+  for (const event of Object.values(lateUncertain)) {
+    const { message, binding, state, one } = unconfirmedAfter([event])
+    const at = one.updated + 1000
+    const queued = queueMessage(state, { id: 'm2', target: binding.id, turn: binding.turn, text: 'next' }, 'board', binding, at).state
+    const first = claimMessages(queued, binding, at, 'd4e5f6', 'ba9876543210')
+    assert.deepEqual(first.messages.map(item => item.id), ['m2'], event)
+    // m2 may be taken again while nobody marked it (an OpenCode re-take); the unconfirmed wake never is.
+    assert.ok(!claimMessages(first.state, binding, at + 1000, 'a1a1a1', 'cdcdcdcdcdcd').messages.some(item => item.id === message.id), event)
+    for (const next of ['releaseUnsent', 'release']) assert.equal(stateOf(unconfirmedAfter([event, next]).one), 'unconfirmed', `${event} then ${next}`)
+    assert.throws(() => applyEvent(state, one, binding, 'attempt'), { message: 'CLAIM_LOST' }, event)
+    assert.deepEqual(state.messages.find(item => item.id === message.id), message, event)
+  }
+})
+
+test('a late uncertain receipt restarts neither the open limit nor the day an unconfirmed wake keeps its text (#1553)', () => {
+  for (const event of Object.values(lateUncertain)) {
+    const atOpenLimit = unconfirmedAfter([event, 'openLimit']).one
+    assert.equal(stateOf(atOpenLimit), 'unconfirmed', `${event} then openLimit`)
+    assert.ok(atOpenLimit.text.length > 0, `${event} then openLimit keeps the text`)
+    assert.equal(stateOf(unconfirmedAfter([event, 'dayLimit']).one), 'expired', `${event} then dayLimit`)
+    const accepted = unconfirmedAfter([event, 'dayLimit'], 'acceptedBefore')
+    assert.equal(stateOf(accepted.one), 'wakeExpired', `${event} then dayLimit, accepted before`)
+    assert.equal(stateOf(applyEvent(accepted.state, accepted.one, accepted.binding, 'ack').state.messages[0]), 'acknowledged', `${event}, dayLimit, then a late ACK`)
+  }
+})
+
+test('late receipts in either order leave an unconfirmed wake holding nothing, and a later ACK, reject, dismiss or turn-ended receipt still finishes it as before (#1553)', () => {
+  const holdsNothing = ({ one, binding, state }, where) => {
+    assert.equal(stateOf(one), 'unconfirmed', where)
+    assert.doesNotThrow(() => queueMessage(state, { id: 'm2', target: binding.id, turn: binding.turn, text: 'next' }, 'board', binding, one.updated + 1000), where)
+  }
+  for (const order of [['accept', 'unsure'], ['accept', 'timeout'], ['unsure', 'accept'], ['timeout', 'accept']]) {
+    const after = unconfirmedAfter(order)
+    holdsNothing(after, order.join(' then '))
+    assert.equal(after.one.hasAccepted, true, order.join(' then '))
+    assert.equal(after.one.updated, after.message.updated, order.join(' then '))
+  }
+  for (const order of [['timeout', 'unsure'], ['unsure', 'unsure'], ['restart', 'unsure'], ['restart', 'timeout']]) {
+    const after = unconfirmedAfter(order)
+    holdsNothing(after, order.join(' then '))
+    assert.deepEqual(after.one, after.message, order.join(' then '))
+  }
+  for (const shape of [undefined, 'acceptedBefore']) {
+    for (const event of Object.values(lateUncertain)) {
+      const where = `${label('unconfirmed', shape)} x ${event}`
+      assert.equal(stateOf(unconfirmedAfter([event, 'ack'], shape).one), 'acknowledged', `${where} then ack`)
+      assert.equal(stateOf(unconfirmedAfter([event, 'reject'], shape).one), 'rejected', `${where} then reject`)
+      assert.equal(stateOf(unconfirmedAfter([event, 'dismiss'], shape).one), 'dismissed', `${where} then dismiss`)
+    }
+    assert.equal(stateOf(unconfirmedAfter(['fail'], shape).one), 'turnEnded', `${label('unconfirmed', shape)} x fail`)
+  }
+})
+
 test('nothing a hook was handed before a board start goes out after it, whatever receipts its session sends since, in any state of the table (#1407)', () => {
   const wrong = []
   let checked = 0
@@ -188,9 +277,9 @@ test('nothing a hook was handed goes out again after its lease, whatever receipt
   for (const name of DELIVERY_STATES) {
     for (const shape of shapeNames(name)) {
       const { message, binding, state } = sampleOf(name, shape)
-      // A claim a hook holds: a mailbox message with an ACK code, not queued. OpenCode's keep their own rules (#724, #1366),
-      // and DeepSeek's keep the lease rule for now (#1843 answer 3, #1870).
-      if (!isMailboxTarget(message.target) || message.nonce === '' || message.status === 'queued' || /^(opencode|deepseek):/.test(message.to) || !isOpen(message)) continue
+      // A claim a hook holds: a mailbox message with an ACK code, not queued. OpenCode's keep their own rules (#724, #1366);
+      // DeepSeek's follow this one since its plugin gives a claim back while its session works (#1870).
+      if (!isMailboxTarget(message.target) || message.nonce === '' || message.status === 'queued' || message.to.startsWith('opencode:') || !isOpen(message)) continue
       for (const errors of [[undefined], ['TIMEOUT', undefined], ['TURN_ABORTED', undefined]]) {
         // Any write after the lease prunes the store first.
         const lapsed = Math.max(message.claimed, message.updated) + MAILBOX_LEASE_MS
@@ -242,7 +331,11 @@ test('combined flag shapes predict both card and transitions when independent fl
   assert.equal(hookAfterAccept.on.unsure, 'leased')
   assert.equal(observe('turnEnded', 'accept', 'acceptedBefore+onHook'), 'handed')
 
-  assert.equal(rowOf('leased', 'otherSurface+lastRepeat').on.claimLate, 'leased')
+  // DeepSeek's claim, and one an earlier release handed out again, is no longer handed out after its lease (#1870).
+  for (const shape of ['onDeepSeek', 'repeated', 'otherSurface+onDeepSeek', 'acceptedBefore+repeated']) {
+    assert.equal(rowOf('leased', shape).on.claimLate, 'leased', shape)
+    assert.equal(observe('leased', 'claimLate', shape), 'leased', shape)
+  }
   assert.equal(rowOf('inDoubt', 'acceptedBefore+otherError').status, 'unsure')
   assert.equal(rowOf('acceptedLost', 'awaitsAck+otherError').status, 'unsure')
   // Refused after something took it: Unsure, whether it was stopped or refused.
@@ -287,11 +380,11 @@ test('short random event orders never lose a message, never send one twice, neve
     let live = sampleBinding('codex', 'live')
     let state = { messages: [], mailboxes: [codexBox, opencodeBox, deepseekBox] }
     let now = SAMPLE_NOW
-    // Each order sends and takes through some of the receivers: all of them, or one alone, so a DeepSeek claim can lapse to its
-    // last repeat and another hook's claim can read HOLDER_LOST.
+    // Each order sends and takes through some of the receivers: all of them, or one alone, so a hook's claim, DeepSeek's
+    // too (#1870), can read HOLDER_LOST.
     const using = pick([['live', 'codexBox', 'opencodeBox', 'deepseekBox'], ['live', 'codexBox'], ['codexBox'], ['opencodeBox'], ['deepseekBox']])
     const receiver = () => ({ live, codexBox, opencodeBox, deepseekBox })[pick(using)]
-    // Some orders only send, claim and wait, so a DeepSeek claim can lapse to its last repeat.
+    // Some orders only send, claim and wait, so a claim can lapse past its lease.
     const kinds = pick([EVERY_KIND, EVERY_KIND, EVERY_KIND, ['send', 'claim', 'claim', 'tick']])
     const seen = new Map()
     for (let step = 0; step < 40; step++) {
@@ -392,9 +485,8 @@ test('short random event orders never lose a message, never send one twice, neve
           if (earlier.status === 'queued') assert.equal(one.redelivered ?? 0, record.redelivered, `${where}: ${one.id} came back with ${one.redelivered} repeats`)
           else {
             assert.equal(earlier.attempted, undefined, `${where}: ${one.id}, a started wake, went out again`)
-            // Only DeepSeek's and OpenCode's claims are taken again; any other hook's reads HOLDER_LOST after its lease (#1843).
-            assert.ok(/^(opencode|deepseek):/.test(one.to), `${where}: ${one.id}, a hook's claim, went out again after its lease`)
-            if (!one.to.startsWith('opencode:')) assert.ok(one.redelivered === record.redelivered + 1 && one.redelivered <= MAILBOX_REDELIVERIES, `${where}: ${one.id} went out again ${one.redelivered} times`)
+            // Only OpenCode's claims are taken again; any other hook's, DeepSeek's too, reads HOLDER_LOST after its lease (#1843, #1870).
+            assert.ok(one.to.startsWith('opencode:'), `${where}: ${one.id}, a hook's claim, went out again after its lease`)
           }
         }
         // Never started in a running turn: no other message of the session is in a state the table says may still run.
@@ -412,7 +504,8 @@ test('short random event orders never lose a message, never send one twice, neve
       }
     }
   }
-  // The orders reach every state of the table.
-  assert.deepEqual(DELIVERY_STATES.filter(name => !reached.has(name)), [])
+  // The orders reach every state of the table but leaseSpent, which only a store an earlier release saved holds: nothing
+  // hands a claim out again now (#1870).
+  assert.deepEqual(DELIVERY_STATES.filter(name => !reached.has(name)), ['leaseSpent'])
   assert.ok(handOuts > 300, `only ${handOuts} hand-outs`)
 })

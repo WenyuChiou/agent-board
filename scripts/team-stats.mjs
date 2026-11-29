@@ -1,12 +1,15 @@
 import { execFileSync } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
-import { authorKey, reviewOf, stripComments } from './pr-check.mjs'
+import { authorKey, reviewOf, roundsOf, stripComments, verdictsOf } from './pr-check.mjs'
 import { safeLine } from './preflight.mjs'
+import { fetchMilestoneRaw, summarizeMilestoneWork } from './review-queue.mjs'
 
 const usage = 'Usage: node scripts/team-stats.mjs [--week] [--date YYYY-MM-DD] [--repo owner/name] [--help]'
 const day = 24 * 60 * 60 * 1000
 const maxBuffer = 64 * 1024 * 1024
-const byTime = (a, b) => Date.parse(a.created_at) - Date.parse(b.created_at) || a.id - b.id
+// GitHub's REST reviews carry submitted_at where comments carry created_at.
+const timeOf = item => Date.parse(item.created_at ?? item.submitted_at)
+const byTime = (a, b) => timeOf(a) - timeOf(b) || a.id - b.id
 const isOpen = item => item.state === 'open'
 const inWindow = (value, start, end) => value && Date.parse(value) >= start && Date.parse(value) < end
 const weekStart = date => Date.parse(date) - 6 * day
@@ -39,13 +42,14 @@ export const reviewQueue = pullRequests => pullRequests.filter(pr => isOpen(pr) 
     const body = comment.body ?? ''
     const sha = body.match(/^[ \t]*`?Ready for review `?([a-f0-9]{7,40})(?![A-Za-z0-9])`?/i)?.[1]?.toLowerCase()
     if (sha && head.startsWith(sha) && !ready) ready = comment
-    const review = reviewOf(body)
+    // The comment, not its body: a bot's or an outside approval is no verdict, as the PR check reads it (#1926).
+    const review = reviewOf(comment)
     if (review && head.startsWith(review.sha)) ready = undefined
   }
   return { number: pr.number, ready }
 }).filter(item => item.ready).sort((a, b) => byTime(a.ready, b.ready) || a.number - b.number).map(item => item.number)
 
-export const dailyLine = ({ issues, pullRequests }, date) => {
+export const dailyLine = ({ issues, pullRequests, milestoneWork }, date) => {
   const onlyIssues = issues.filter(issue => !issue.pull_request)
   const opened = onlyIssues.filter(issue => inWindow(issue.created_at, Date.parse(date), endOfDate(date))).length
   const closed = onlyIssues.filter(issue => inWindow(issue.closed_at, Date.parse(date), endOfDate(date))).length
@@ -58,7 +62,13 @@ export const dailyLine = ({ issues, pullRequests }, date) => {
   const milestoneText = [...milestones].sort(([a], [b]) => a === 'none' ? 1 : b === 'none' ? -1 : a.localeCompare(b, 'en', { numeric: true }))
     .map(([title, count]) => `${safeLine(title)} ${count}`).join(' · ')
   const queue = reviewQueue(pullRequests)
-  return `${date}: opened ${opened}, closed ${closed}, open ${open.length} (${milestoneText}), pull requests open ${pullRequests.filter(isOpen).length}, review queue ${queue.length ? queue.map(number => `#${number}`).join(' ') : 'empty'}`
+  // The milestone fragment reflects the live queue at generation time, not the --date window: it says how
+  // much of the newest open milestone (not Backlog) is open, ready and really free right now.
+  const milestoneFragment = milestoneWork === null ? ', milestone work uncertain'
+    : milestoneWork?.milestone
+      ? `, milestone ${safeLine(milestoneWork.milestone.title.trim().split(/\s+/)[0])}: open ${milestoneWork.open}, ready ${milestoneWork.ready}, really free ${milestoneWork.reallyFree}${milestoneWork.isUncertain ? ' (uncertain)' : ''}`
+      : ''
+  return `${date}: opened ${opened}, closed ${closed}, open ${open.length} (${milestoneText}), pull requests open ${pullRequests.filter(isOpen).length}, review queue ${queue.length ? queue.map(number => `#${number}`).join(' ') : 'empty'}${milestoneFragment}`
 }
 
 const emptyStats = () => ({ merged: 0, issues: new Set(), approved: 0, reviewed: 0, rounds: 0, regressions: new Set() })
@@ -69,15 +79,18 @@ export const scorecard = ({ issues, pullRequests }, date) => {
   const end = endOfDate(date)
   const agents = new Map()
   const total = emptyStats()
+  const noVerdict = []
   const statsOf = agent => {
     if (!agents.has(agent)) agents.set(agent, emptyStats())
     return agents.get(agent)
   }
   for (const pr of pullRequests.filter(pr => inWindow(pr.merged_at, start, end))) {
     const stats = statsOf(authorOf(pr.body))
-    const comments = [...(pr.comments ?? [])].sort(byTime).map(comment => reviewOf(comment.body)).filter(Boolean)
-    const first = comments[0]
-    const rounds = comments.filter(comment => comment.kind === 'REQUEST CHANGES').length + 1
+    const items = [...(pr.comments ?? []), ...(pr.reviews ?? [])].sort(byTime)
+    const verdicts = verdictsOf(items)
+    const first = verdicts[0]
+    const rounds = roundsOf(items, { includeApprovals: true })
+    if (verdicts.length === 0) noVerdict.push(pr.number)
     const fixes = [...stripComments(pr.body ?? '').matchAll(/\b(?:fixes|closes|resolves)\s+#([1-9]\d*)\b/gi)].map(match => match[1])
     for (const row of [stats, total]) {
       row.merged++
@@ -105,16 +118,22 @@ export const scorecard = ({ issues, pullRequests }, date) => {
     '| --- | ---: | ---: | ---: | ---: | ---: |',
     ...[...agents].sort(([a], [b]) => a.localeCompare(b)).map(([agent, stats]) => rowText(agent, stats)),
     rowText('total', total),
+    ...(noVerdict.length ? [`merged with no review verdict: ${noVerdict.sort((a, b) => a - b).map(number => `#${number}`).join(', ')}`] : []),
   ].join('\n')
 }
 
-const fetchList = (repo, endpoint) => {
+const fetchList = (repo, endpoint, run = execFileSync) => {
   const separator = endpoint.includes('?') ? '&' : '?'
-  const output = execFileSync('gh', ['api', '--paginate', '--jq', '.[] | tojson', `repos/${repo}/${endpoint}${separator}per_page=100`], {
+  const output = run('gh', ['api', '--paginate', '--jq', '.[] | tojson', `repos/${repo}/${endpoint}${separator}per_page=100`], {
     encoding: 'utf8', maxBuffer, stdio: ['ignore', 'pipe', 'pipe'],
   })
   return output.split(/\r?\n/).filter(line => line.trim()).map(line => JSON.parse(line))
 }
+
+const authorFields = item => ({
+  ...(item.author ? { user: { login: item.author.login, type: item.author.__typename } } : {}),
+  ...(item.authorAssociation !== undefined ? { author_association: item.authorAssociation } : {}),
+})
 
 export const fromGraphql = nodes => nodes.map(pr => ({
   number: pr.number,
@@ -123,13 +142,14 @@ export const fromGraphql = nodes => nodes.map(pr => ({
   state: pr.state === 'MERGED' ? 'closed' : pr.state.toLowerCase(),
   draft: pr.isDraft,
   head: { sha: pr.headRefOid },
-  comments: pr.comments.nodes.map(comment => ({ body: comment.body, created_at: comment.createdAt, id: comment.databaseId })),
+  comments: pr.comments.nodes.map(comment => ({ body: comment.body, created_at: comment.createdAt, id: comment.databaseId, ...authorFields(comment) })),
+  reviews: (pr.reviews?.nodes ?? []).map(review => ({ body: review.body, state: review.state, commit_id: review.commit?.oid ?? null, created_at: review.submittedAt, ...authorFields(review) })),
 }))
 
-const fetchStats = ({ repo, date, isWeek }) => {
+export const fetchStats = ({ repo, date, isWeek }, run = execFileSync) => {
   const start = new Date(weekStart(date)).toISOString().slice(0, 10)
-  const issues = fetchList(repo, `issues?state=all${isWeek ? `&since=${start}T00:00:00Z` : ''}`)
-  const pullRequests = fetchList(repo, `pulls?state=${isWeek ? 'all' : 'open'}`)
+  const issues = fetchList(repo, `issues?state=all${isWeek ? `&since=${start}T00:00:00Z` : ''}`, run)
+  const pullRequests = fetchList(repo, `pulls?state=${isWeek ? 'all' : 'open'}`, run)
   if (isWeek) {
     const query = `query($search: String!, $endCursor: String) {
   search(query: $search, type: ISSUE, first: 50, after: $endCursor) {
@@ -143,31 +163,46 @@ const fetchStats = ({ repo, date, isWeek }) => {
         headRefOid
         comments(first: 100) {
           totalCount
-          nodes { body createdAt databaseId }
+          nodes { body createdAt databaseId author { login __typename } authorAssociation }
+        }
+        reviews(first: 100) {
+          totalCount
+          nodes { body state submittedAt commit { oid } author { login __typename } authorAssociation }
         }
       }
     }
     pageInfo { hasNextPage endCursor }
   }
 }`
-    const output = execFileSync('gh', ['api', 'graphql', '--paginate', '-f', `query=${query}`, '-f', `search=repo:${repo} is:pr is:merged merged:${start}..${date}`, '--jq', '.data.search.nodes[] | tojson'], {
+    const output = run('gh', ['api', 'graphql', '--paginate', '-f', `query=${query}`, '-f', `search=repo:${repo} is:pr is:merged merged:${start}..${date}`, '--jq', '.data.search.nodes[] | tojson'], {
       encoding: 'utf8', maxBuffer, stdio: ['ignore', 'pipe', 'pipe'],
     })
     const nodes = output.split(/\r?\n/).filter(line => line.trim()).map(line => JSON.parse(line))
     const byNumber = new Map(pullRequests.map(pr => [pr.number, pr]))
     for (const pr of fromGraphql(nodes)) byNumber.set(pr.number, { ...byNumber.get(pr.number), ...pr })
     for (const node of nodes) {
-      if (node.comments.totalCount > 100) byNumber.get(node.number).comments = fetchList(repo, `issues/${node.number}/comments`)
+      if (node.comments.totalCount > 100) byNumber.get(node.number).comments = fetchList(repo, `issues/${node.number}/comments`, run)
+      if ((node.reviews?.totalCount ?? 0) > 100) byNumber.get(node.number).reviews = fetchList(repo, `pulls/${node.number}/reviews`, run)
     }
     for (const pr of byNumber.values()) {
-      if (inWindow(pr.merged_at, weekStart(date), endOfDate(date)) && !Array.isArray(pr.comments)) pr.comments = fetchList(repo, `issues/${pr.number}/comments`)
+      if (inWindow(pr.merged_at, weekStart(date), endOfDate(date)) && !Array.isArray(pr.comments)) {
+        pr.comments = fetchList(repo, `issues/${pr.number}/comments`, run)
+        pr.reviews = fetchList(repo, `pulls/${pr.number}/reviews`, run)
+      }
     }
     return { issues, pullRequests: [...byNumber.values()] }
   }
   for (const pr of pullRequests) {
-    if (!pr.draft) pr.comments = fetchList(repo, `issues/${pr.number}/comments`)
+    if (!pr.draft) pr.comments = fetchList(repo, `issues/${pr.number}/comments`, run)
   }
-  return { issues, pullRequests }
+  // The milestone fragment is a live read, not part of the --date window: a failure leaves the line
+  // standing with "uncertain" instead of failing the whole run.
+  let milestoneWork
+  try {
+    const raw = fetchMilestoneRaw({ repo }, { run })
+    milestoneWork = raw ? summarizeMilestoneWork(raw, { prs: pullRequests, prListComplete: true, now: new Date() }) : null
+  } catch { milestoneWork = null }
+  return { issues, pullRequests, milestoneWork }
 }
 
 export const main = (argv = process.argv.slice(2), { fetch = fetchStats, log = console.log, error = console.error } = {}) => {

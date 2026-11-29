@@ -41,8 +41,30 @@ const systemLang = env => {
   if (language !== null) return language
   try { return langOf(Intl.DateTimeFormat().resolvedOptions().locale) } catch { return null }
 }
-const langAt = args.indexOf('--lang')
-const language = langOf(langAt < 0 ? undefined : args[langAt + 1]) ?? systemLang(process.env.LANG) ?? 'en'
+// A language the person chose stays until they choose another (#1245), in the board's own order
+// (hooks/board-settings.ts boardLanguage): --lang (auto included), then the page's saved choice beside
+// the progress.md the board reads (localProgressPath in scripts/codex-local.ts), then the language the
+// installed board script was set up in. Automatic follows the system.
+const valueOf = name => { const at = args.indexOf(name); return at < 0 ? undefined : args[at + 1] }
+const chosenLang = script => {
+  let baked = null
+  let saved = null
+  try {
+    const head = JSON.parse(readFileSync(script, 'utf8').split('\n', 1)[0].replace(/^globalThis\.AGENT_BOARD = /, ''))
+    baked = langOf(head?.lang)
+    const progress = valueOf('--progress-file') ?? (process.env.CLAUDE_PROGRESS_FILE || (typeof head?.path === 'string' ? head.path : undefined))
+    if (progress !== undefined) {
+      try {
+        const lang = JSON.parse(readFileSync(`${resolve(progress).replace(/\.md$/i, '')}-settings.json`, 'utf8'))?.lang
+        saved = lang === 'auto' ? 'auto' : langOf(lang)
+      } catch {}
+    }
+  } catch {}
+  return saved ?? baked
+}
+const langFlag = valueOf('--lang') === 'auto' ? 'auto' : langOf(valueOf('--lang'))
+const pickedLang = langFlag ?? chosenLang(join(valueOf('--data-dir') || join(valueOf('--home') || homedir(), '.agent-board'), 'agent-board.mjs'))
+const language = (pickedLang === 'auto' ? null : pickedLang) ?? systemLang(process.env.LANG) ?? 'en'
 const message = (en, tw, cn) => [en, tw, cn][['en', 'zh-TW', 'zh-CN'].indexOf(language)]
 // Bootstrap runs on Node 18 and the npm package has no TypeScript string tables.
 // Keep this copy identical to setupSummary in all three tables.
@@ -95,6 +117,7 @@ const summaries = [
     "sidecarQuestion": "Also write the Antigravity sidecar, so the board can start a turn in an idle conversation? Google's terms may not cover it, and you switch it on yourself in Automations. [y/N] ",
     "filesPart": "{host} files",
     "sidecarPart": "Antigravity sidecar files",
+    "sidecarOptional": "Antigravity sidecar (optional, asked next): {status}",
     "trustPart": "Approve the board's hooks in {host}",
     "installPlugin": "Install the Claude Code plugin",
     "enablePlugin": "Claude Code: the plugin is installed but turned off in your user settings. Run {command} to turn it back on.",
@@ -114,6 +137,8 @@ const summaries = [
     "appliedRemoveOne": "removed {count} setup file",
     "noInstalled": "no installed Agent Board setups to remove",
     "keptData": "Keeps your data and history beside {progress} (answers, questions, journal, archive, sessions):",
+    "keptBoard": "Also keeps the board's session records and queued messages:",
+    "folderIfEmpty": "{folder} (the folder too, if it is left empty)",
     "applyRemove": "Apply this removal: {command}",
     "restartRemove": "Restart each of: {agents} to unload their removed reporting hooks.",
     "restartRemoveOne": "Restart {agents} to unload its removed reporting hooks.",
@@ -179,6 +204,7 @@ const summaries = [
     "sidecarQuestion": "要一併寫入 Antigravity sidecar，讓看板能在閒置的對話裡開始一輪嗎？Google 的條款可能不涵蓋它，而且要由你自己在 Automations 開啟。[y/N] ",
     "filesPart": "{host} 設定檔案",
     "sidecarPart": "Antigravity sidecar 檔案",
+    "sidecarOptional": "Antigravity sidecar（選用，接著會詢問）：{status}",
     "trustPart": "在 {host} 核准看板的 hooks",
     "installPlugin": "安裝 Claude Code 外掛",
     "enablePlugin": "Claude Code：外掛已安裝，但在使用者設定裡被停用了。請執行 {command} 重新啟用。",
@@ -198,6 +224,8 @@ const summaries = [
     "appliedRemoveOne": "已移除 {count} 個設定檔案",
     "noInstalled": "沒有已安裝的 Agent Board 設定可供移除",
     "keptData": "保留 {progress} 旁邊的資料與歷史紀錄（回答、提問、日誌、歸檔、工作階段）：",
+    "keptBoard": "也保留看板的工作階段紀錄與排隊中的訊息：",
+    "folderIfEmpty": "{folder}（資料夾若已清空也一併移除）",
     "applyRemove": "套用此移除變更：{command}",
     "restartRemove": "重新啟動 {agents}，卸載已移除的看板回報 hooks。",
     "restartRemoveOne": "重新啟動 {agents}，卸載已移除的看板回報 hooks。",
@@ -263,6 +291,7 @@ const summaries = [
     "sidecarQuestion": "要一并写入 Antigravity sidecar，让看板能在空闲的对话里开始一轮吗？Google 的条款可能不涵盖它，而且要由你自己在 Automations 开启。[y/N] ",
     "filesPart": "{host} 设置文件",
     "sidecarPart": "Antigravity sidecar 文件",
+    "sidecarOptional": "Antigravity sidecar（可选，接着会询问）：{status}",
     "trustPart": "在 {host} 批准看板的 hooks",
     "installPlugin": "安装 Claude Code 插件",
     "enablePlugin": "Claude Code：插件已安装，但在用户设置里被禁用了。请运行 {command} 重新启用。",
@@ -282,6 +311,8 @@ const summaries = [
     "appliedRemoveOne": "已移除 {count} 个设置文件",
     "noInstalled": "没有已安装的 Agent Board 设置可供移除",
     "keptData": "保留 {progress} 旁的数据与历史记录（回答、提问、日志、归档、会话）：",
+    "keptBoard": "也保留看板的会话记录与排队中的消息：",
+    "folderIfEmpty": "{folder}（文件夹若已清空也一并移除）",
     "applyRemove": "应用此移除更改：{command}",
     "restartRemove": "重新启动 {agents}，卸载已移除的看板报告 hooks。",
     "restartRemoveOne": "重新启动 {agents}，卸载已移除的看板报告 hooks。",
@@ -522,7 +553,8 @@ const main = () => {
   const setupCommand = extra => {
     const at = extra.indexOf('--agent')
     return installCommand({ ...context, program: command || nodeCommand(fileURLToPath(import.meta.url)) }, {
-      target: 'setup', mode: extra.includes('--remove') ? '--remove' : extra.includes('--update') ? '--update' : undefined,
+      // `npx … remove` already names the removal, so its copied command takes no second --remove (#1244).
+      target: 'setup', mode: extra.includes('--remove') ? (/\sremove$/.test(command) ? undefined : '--remove') : extra.includes('--update') ? '--update' : undefined,
       agent: at < 0 ? undefined : extra[at + 1], apply: extra.includes('--apply'),
       extra: [...(args.includes('--antigravity-sidecar') ? ['--antigravity-sidecar'] : []), ...extra],
       // The Codex the person named stays the one the copied command uses (#1356).
@@ -642,7 +674,9 @@ const main = () => {
   const changesFor = (plan, isShared) => plan.changes.filter(change => shared.has(change.file) === isShared)
   const describe = changes => {
     if (isShowingApplied) {
-      if (isRemove) return changes.length ? words(changes.length === 1 ? 'appliedRemoveOne' : 'appliedRemove', { count: changes.length }) : ''
+      // A folder is named beside its files, not counted as one, so the preview's count is the apply's (#1244).
+      const files = changes.filter(change => !change.folder)
+      if (isRemove) return files.length ? words(files.length === 1 ? 'appliedRemoveOne' : 'appliedRemove', { count: files.length }) : ''
       return [['create', 'appliedCreate'], ['update', 'applied'], ['remove', 'appliedRemove']]
         .flatMap(([action, key]) => {
           const count = changes.filter(change => change.action === action).length
@@ -651,12 +685,13 @@ const main = () => {
     }
     return [['create', 'previewCreate'], ['update', 'preview'], ['remove', 'previewRemove']]
       .flatMap(([action, key]) => {
-        const count = changes.filter(change => change.action === action).length
+        const count = changes.filter(change => change.action === action && !change.folder).length
         return count ? [words(count === 1 ? `${key}One` : key, { count })] : []
       }).join('; ')
   }
   const fileLine = (file, changes) => {
     const change = changes.find(one => one.file === file)
+    if (change?.folder) return `  ${words('folderIfEmpty', { folder: shortPath(file) })}`
     return `  ${change?.action === 'remove' && !isRemove && !file.endsWith('.new') ? words('retire', { file: shortPath(file) }) : shortPath(file)}`
   }
   const sharedChanges = [...new Map(results.flatMap(plan => plan.conflicts.length ? [] : changesFor(plan, true)).map(change => [change.file, change])).values()]
@@ -703,23 +738,44 @@ const main = () => {
   if (isRemove && results.length) {
     const progress = results[0]?.progress || join(data, 'progress.md')
     const progressDir = dirname(progress)
-    const keptDataFiles = []
-    try {
-      const names = readdirSync(progressDir)
-      for (const name of names) {
-        if (name === 'progress.md' || /^progress-(?:answered|answers|questions|journal|archive|sessions|seen|settings)(?:-[^.]+)?\.(?:json|md|log)$/.test(name) || name === 'progress-inbox') {
-          keptDataFiles.push(join(progressDir, name))
-        }
-      }
-    } catch {}
-    if (keptDataFiles.length) {
-      keptDataFiles.sort((a, b) => {
-        if (basename(a) === 'progress.md') return -1
-        if (basename(b) === 'progress.md') return 1
+    // What this run removes is not kept; after an apply it is gone, so only what is still there is named.
+    const removed = new Set(results.filter(plan => !plan.conflicts.length).flatMap(plan => plan.changes).filter(change => change.action === 'remove').map(change => resolve(change.file)))
+    const isKept = file => !removed.has(resolve(file)) && existsSync(file)
+    const filesIn = (folder, depth = 1) => {
+      try {
+        return readdirSync(folder, { withFileTypes: true }).flatMap(entry => entry.isDirectory() ? depth > 0 ? filesIn(join(folder, entry.name), depth - 1) : [] : entry.isFile() ? [join(folder, entry.name)] : [])
+      } catch { return [] }
+    }
+    // The board's files beside progress.md: most keep the fixed progress- name (progress-inbox, progress-page-state.json),
+    // and the run cursor takes the progress file's own name (<name>-run-cursor.txt) (#1244).
+    // Nothing else there is named, as that folder can be the home folder.
+    const stem = basename(progress).replace(/\.md$/i, '')
+    const keptDataFiles = filesIn(progressDir, 0).filter(file => {
+      const name = basename(file)
+      return name === basename(progress) || ([...new Set(['progress', stem])].some(prefix => name.startsWith(`${prefix}-`)) && /\.(?:json|md|log|txt)$/.test(name))
+    })
+    try { if (statSync(join(progressDir, 'progress-inbox')).isDirectory()) keptDataFiles.push(join(progressDir, 'progress-inbox')) } catch {}
+    const keptFiles = keptDataFiles.filter(isKept)
+    if (keptFiles.length) {
+      keptFiles.sort((a, b) => {
+        if (basename(a) === basename(progress)) return -1
+        if (basename(b) === basename(progress)) return 1
         return a.localeCompare(b)
       })
       lines.push(words('keptData', { progress: shortPath(progress) }))
-      for (const file of keptDataFiles) lines.push(`  ${shortPath(file)}`)
+      for (const file of keptFiles) lines.push(`  ${shortPath(file)}`)
+    }
+    // The session records in the board's folder and the queued messages in its runtime folders stay too (#1244).
+    const runtime = process.env.XDG_RUNTIME_DIR
+    const runtimeFolders = [join(home, '.cache', 'agent-board'), ...(runtime ? [join(runtime, 'agent-board')] : [])]
+    if (runtime) try { for (const name of readdirSync(runtime)) if (/^agent-board-.*-messages$/.test(name)) runtimeFolders.push(join(runtime, name)) } catch {}
+    const boardFiles = [...new Set([
+      ...[...new Set(results.map(plan => plan.data).filter(Boolean))].flatMap(folder => filesIn(join(folder, 'sessions'), 0).filter(file => file.endsWith('.json'))),
+      ...runtimeFolders.flatMap(folder => filesIn(folder)),
+    ])].filter(isKept).sort((a, b) => a.localeCompare(b))
+    if (boardFiles.length) {
+      lines.push(words('keptBoard'))
+      for (const file of boardFiles) lines.push(`  ${shortPath(file)}`)
     }
   }
   const steps = []
@@ -840,25 +896,68 @@ const main = () => {
     const report = (part, isDone, next) => process.stdout.write(`${words(isDone ? 'partDone' : 'partFailed', { part, command: next })}\n`)
     // The sidecar is a second, separate question that defaults to no. A yes only writes its files (the person
     // switches it on in Antigravity's Automations); with the flag, its files were part of the plan above. It is
-    // asked of an installed Antigravity that has no sidecar yet, whether or not the main question was asked.
-    const offerSidecar = () => {
-      if (args.includes('--antigravity-sidecar') || existsSync(join(home, '.gemini', 'config', 'sidecars', 'agent-board', 'sidecar.json')) || !askYes('sidecarQuestion', false)) return
-      let isDone = true
+    // asked of an installed Antigravity that has no sidecar yet, whether or not the main question was asked. The
+    // preview names every file a yes adds to the plan as an optional part, and the question comes right after the
+    // main yes, before anything is written or called done; a yes writes them after the agents' own files (#1642).
+    const sidecarJson = join(home, '.gemini', 'config', 'sidecars', 'agent-board', 'sidecar.json')
+    const antigravityPlan = plans[selected.indexOf('antigravity')]
+    const isLoneSidecar = !will.length && available.includes('antigravity') && !antigravityPlan.changes.length
+    // On a run with other work, Antigravity has its part line, so the sidecar can follow it: not on a repair that leaves it out.
+    // A plan that already writes a sidecar file (an earlier setup's sidecar.json was deleted) restores it with the main yes.
+    let isSidecarOffered = available.includes('antigravity') && !args.includes('--antigravity-sidecar') && !existsSync(sidecarJson)
+      && !hasSidecar([antigravityPlan])
+      && (will.length ? !(isRepair && !changedAgents.includes('antigravity')) : isLoneSidecar)
+    // What a yes adds: the plan with the sidecar, less the files the main plan already changes. Where the connector manages
+    // Antigravity this includes the sidecar's own install record. A sidecar plan that fails or stops on a conflict offers no
+    // question; the preview says so, with the command that writes the sidecar once the cause is fixed.
+    let sidecarChanges = []
+    let sidecarUnplanned = ''
+    if (isSidecarOffered) {
+      const retry = setupCommand(['--agent', 'antigravity', '--antigravity-sidecar', '--apply'])
       try {
-        const applied = run('antigravity', true, ['--antigravity-sidecar'])
-        isDone = applied.applied === true && !applied.conflicts.length && hasSidecar([applied])
-      } catch { isDone = false }
+        const planned = new Set(antigravityPlan.changes.map(change => change.file))
+        const withSidecar = run('antigravity', false, ['--antigravity-sidecar'])
+        if (withSidecar.conflicts.length) sidecarUnplanned = `${words('sidecarPart')}: ${words('skipped', { files: withSidecar.conflicts.map(shortPath).join(', ') })}\n${words('retry', { command: retry })}`
+        else sidecarChanges = withSidecar.changes.filter(change => !planned.has(change.file))
+      } catch (error) {
+        sidecarUnplanned = `${words('partFailed', { part: words('sidecarPart'), command: retry })}${error?.message ? `\n  ${error.message}` : ''}`
+      }
+      if (!hasSidecar([{ conflicts: [], changes: sidecarChanges }])) isSidecarOffered = false
+      if (sidecarUnplanned) {
+        const at = lines.findIndex(line => line.startsWith('Claude Code: '))
+        lines.splice(at < 0 ? lines.length : at, 0, sidecarUnplanned)
+      }
+    }
+    if (isSidecarOffered) {
+      const optional = words('sidecarOptional', { status: describe(sidecarChanges) })
+      const at = lines.findIndex(line => line.startsWith('Claude Code: '))
+      lines.splice(at < 0 ? lines.length : at, 0, optional, ...sidecarChanges.map(change => `  ${shortPath(change.file)}`))
+      if (will.length) will.push(optional)
+    }
+    // Writes the sidecar a yes asked for, once Antigravity's own part is done; else its part says how to write it later.
+    const writeSidecar = isAntigravityDone => {
+      let isDone = false
+      if (isAntigravityDone) {
+        try {
+          const applied = run('antigravity', true, ['--antigravity-sidecar'])
+          isDone = applied.applied === true && !applied.conflicts.length && hasSidecar([applied])
+        } catch {}
+      }
       if (!isDone) process.exitCode = 1
-      process.stdout.write('\n')
       report(words('sidecarPart'), isDone, setupCommand(['--agent', 'antigravity', '--antigravity-sidecar', '--apply']))
       if (isDone) process.stdout.write(`${words('sidecarTerms')}\n`)
     }
     // With nothing to do there is nothing to ask; the plain preview below says so.
     let hasConsent = false
+    let isSidecarYes = false
     if (will.length) {
       process.stdout.write(`${lines.join('\n')}\n\n${words('thisWill')}\n${will.map(line => `- ${line}`).join('\n')}\n`)
       hasConsent = askYes()
       process.stdout.write('\n')
+      if (hasConsent && isSidecarOffered) {
+        isSidecarYes = askYes('sidecarQuestion', false)
+        process.stdout.write('\n')
+      }
     }
     if (hasConsent) {
       // A folder or a link to nothing is not a file a way can rest on; a link to a file is (#1698).
@@ -927,7 +1026,7 @@ const main = () => {
           }
         }
       }
-      if (completed.includes('antigravity')) offerSidecar()
+      if (isSidecarYes) writeSidecar(completed.includes('antigravity'))
       const next = []
       const sessions = []
       // How each agent opens the board (docs/SETUP.md, After setup): /agent-board, $agent-board in Codex, the skill in
@@ -973,10 +1072,13 @@ const main = () => {
       return
     }
     // Nothing else to do, but an installed Antigravity without the sidecar still gets its question.
-    if (!will.length && available.includes('antigravity') && !plans[selected.indexOf('antigravity')].changes.length) {
+    if (isLoneSidecar) {
       process.stdout.write(`${lines.join('\n')}\n\n`)
       lines.length = 0
-      offerSidecar()
+      if (isSidecarOffered && askYes('sidecarQuestion', false)) {
+        process.stdout.write('\n')
+        writeSidecar(true)
+      }
     }
     // A no: the preview is already on screen, so only the next steps follow.
     if (will.length) lines.length = 0
