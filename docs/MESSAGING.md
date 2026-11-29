@@ -1023,6 +1023,9 @@ Sending requires the running board hub (`BOARD_NOT_RUNNING`) and a target enroll
 in the same workspace (`WORKSPACE_UNKNOWN` or `WORKSPACE_MISMATCH` otherwise).
 Contested owners, peer pause, hop limit and pair budget can refuse delivery. Peer pause and pair budget
 also apply to a connected adapter's own sends. An unverified sender's message cannot be passed on.
+A send with no connection credentials keeps the sender it names only to a mailbox in the workspace it names;
+to a live session, or with `--cross-project`, it is sent as unverified. A contested connection's credentials
+send nothing (`CONTESTED`).
 A message holds its session while it is open (not acknowledged, rejected, expired or dismissed) and
 either uncertain (except an OpenCode wake that reads "sent, not confirmed", which keeps its text and holds nothing), or accepted when a live receiver's connection claimed it last, or accepted when its
 mailbox claimed it last and an ACK is marked as awaited on it. An accept request that carries
