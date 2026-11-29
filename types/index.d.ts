@@ -44,6 +44,12 @@ export type QuestionSource = {
   data: string
 }
 
+// Choices read from a question's own words, bound to the exact question they were read
+// from (#1500): the producer identity of that asking, the raw subject and note shown, and
+// the whole validated list. A binding whose words or producer no longer match the shown
+// question is inert; nothing is ever carried onto different words.
+export type BoundGuess = { producer: string; subject: string; note: string; options: string[] }
+
 export type QuestionRecord = {
   producerRevisions?: string[]
   producerSources?: string[]
@@ -62,6 +68,9 @@ export type QuestionRecord = {
   // An inbox turn carries none, so when the source moves to the matching inbox turn this stays and
   // its card keeps that list or refusal (#1630).
   options?: string[]
+  // Choices guessed from the words of the question this record last showed, stamped fresh on
+  // every observation pass and never carried onto different words (#1500).
+  guessed?: BoundGuess
   isUnresolved?: boolean
   resolvedAt?: number
   isArchived?: boolean
@@ -181,6 +190,10 @@ export type ProgressMirrorTask = {
   options: string[]
   command: string | null
   link: string | null
+  // Choices guessed from this task's own shown words, bound to them by producer and text and
+  // re-stamped whenever the task's question changes (#1500). Never written to the file: the
+  // block's readers stamp the same binding from the step's words on every pass.
+  guessed?: BoundGuess
   blocked: string | null
   blockedBy: string[]
   questionRevision?: string

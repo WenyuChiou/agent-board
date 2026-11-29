@@ -6,6 +6,7 @@ import { withoutProcessIdentity } from './session-liveness'
 import { sha256 } from './sha256'
 import { normalizeTurnOrder } from './inbox'
 import { renewQuestion } from './step-words'
+import { guessBinding } from './ask'
 export { renewQuestion } from './step-words'
 
 // Claude's own task list, mirrored from the calls it makes (TaskCreate, TaskUpdate,
@@ -239,23 +240,34 @@ const askFields = (
 // command: "...", link: "...", blocked: "why" }`; a key set to null clears it, and clearing
 // `waiting` clears what it asked.
 const withMetadata = (task: ProgressMirrorTask, metadata: object | undefined): ProgressMirrorTask => {
-  if (metadata === undefined) return task
+  if (metadata === undefined) return stampGuessed(task)
   const meta = metadata as Record<string, unknown>
   const waiting = waitingOf(meta.waiting, task.waiting)
   const handoffTo = textOr(meta.handoffTo, task.handoffTo ?? null)?.replace(/\s+/g, ' ').slice(0, 120)
-  if (handoffTo) return { ...task, status: 'completed', waiting: null, why: null, ...NO_ASK, blocked: null, handoffTo }
+  if (handoffTo) return stampGuessed({ ...task, status: 'completed', waiting: null, why: null, ...NO_ASK, blocked: null, handoffTo })
 
-  return {
+  return stampGuessed({
     ...task,
     handoffTo: undefined,
     waiting,
     why: whyOf(meta, waiting, task.why ?? null),
     ...askFields(meta, waiting, task),
     blocked: blockedOf(meta.blocked, task.blocked),
-  }
+  })
 }
 
 const NO_ASK = { ask: null, options: [], command: null, link: null }
+
+// The guessed choices bound to a task's own shown words, re-stamped whenever the task is
+// written: a question that stops waiting, or is answered in the agent's own window, carries
+// none, and a re-ask under a new revision gets a fresh binding, never the old one (#1500).
+// The old binding is dropped outright when the words hold no whole list, so no stale list can
+// survive a rewording through this field.
+export const stampGuessed = (task: ProgressMirrorTask): ProgressMirrorTask => {
+  const { guessed: _old, ...kept } = task
+  const binding = task.waiting === 'you' && task.native === undefined ? guessBinding(questionToken(task), task.subject, task.why ?? '') : undefined
+  return binding === undefined ? kept : { ...kept, guessed: binding }
+}
 
 export const questionToken = (task: ProgressMirrorTask): string =>
   /^[1-9]\d*$/.test(task.questionRevision ?? '') ? `${sha256(task.id)}:${task.questionRevision}` : ''
@@ -282,7 +294,7 @@ export const applyTaskCreate = (
     },
     input.metadata,
   )
-  const task = given.waiting === 'you' ? renewQuestion(given, mirror.questionSequence) : given
+  const task = stampGuessed(given.waiting === 'you' ? renewQuestion(given, mirror.questionSequence) : given)
   // Steps summed up from turns give way to the real list the moment Claude starts one.
   const kept = mirror.source === 'turns' ? [] : mirror.tasks
   const tasks = [...kept.filter(one => one.id !== id), task]
@@ -326,7 +338,7 @@ export const applyTaskUpdate = (mirror: ProgressMirror, input: TaskUpdateInput, 
     const updated = withMetadata(done, next.status === 'completed' ? completedMeta : input.metadata)
     // Handoff metadata can close a task that was pending at the start of this
     // update. Only the final open question is a new producer ask.
-    return updated.status !== 'completed' && updated.waiting === 'you' && asksYou(input.metadata) ? renewQuestion(updated, mirror.questionSequence) : updated
+    return updated.status !== 'completed' && updated.waiting === 'you' && asksYou(input.metadata) ? stampGuessed(renewQuestion(updated, mirror.questionSequence)) : updated
   })
   // Claude asking the person again brings the step back, even in the words they answered.
   const updated = tasks.find(task => task.id === input.taskId)

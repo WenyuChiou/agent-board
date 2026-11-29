@@ -1,5 +1,5 @@
 import type { ProgressMirror, ProgressMirrorTask } from '../types'
-import { cleanContext, cleanTitle, clip, markAnswered, renewQuestion, waitsOnYou, withoutMarks } from './mirror'
+import { cleanContext, cleanTitle, clip, markAnswered, renewQuestion, stampGuessed, waitsOnYou, withoutMarks } from './mirror'
 import { answeredStep, oneLine } from './step-words'
 import { ZH_TW } from './i18n'
 import type { Strings } from './i18n'
@@ -311,7 +311,9 @@ export const applyDigest = (mirror: ProgressMirror, given: Digest, now: number, 
     title: digest.title || mirror.title,
     context: digest.context || mirror.context,
     isTitleFinal: mirror.isTitleFinal || digest.title !== '',
-    tasks: [...finished.slice(-KEEP_DONE), ...open],
+    // The ask step's guessed choices are read from its own shown words, never from the reply
+    // the summary came from: a summarizer's different question carries no list from the reply.
+    tasks: [...finished.slice(-KEEP_DONE), ...open.map(step => stampGuessed(step))],
     autoAsk: null,
     updated: now,
   }
@@ -336,12 +338,12 @@ export const markAsked = (mirror: ProgressMirror, question: string, hasRunningTu
     if (matching.length !== 1) return mirror
     const target = matching[0]
     if (target === undefined) return mirror
-    const renewed = renewQuestion(target, mirror.questionSequence)
+    const renewed = stampGuessed(renewQuestion(target, mirror.questionSequence))
     return { ...mirror, questionSequence: renewed.questionRevision, tasks: mirror.tasks.map(one => one.id === target.id ? renewed : one) }
   }
   // Finished work stays finished when the closing reply asks a new question.
   const target = mirror.tasks.find(one => one.status === 'in_progress') ?? mirror.tasks.find(one => one.status === 'pending') ?? task('auto-question', question, 'pending', null)
-  const renewed = renewQuestion({ ...target, waiting: 'you', why: target.id === 'auto-question' ? null : question, ask: null, options: [], command: null, link: null }, mirror.questionSequence)
+  const renewed = stampGuessed(renewQuestion({ ...target, waiting: 'you', why: target.id === 'auto-question' ? null : question, ask: null, options: [], command: null, link: null }, mirror.questionSequence))
 
   return {
     ...mirror,
@@ -377,7 +379,7 @@ export const toolQuestions = (mirror: ProgressMirror, questions: unknown, call: 
     return [{ ...task(`ask:${call}:${index}`, clip(given.question, 120), 'pending', null), waiting: 'you' as const, ask: 'choose' as const, options, native: { agent: 'claude', options } }]
   })
   return added.reduce((current, one) => {
-    const renewed = renewQuestion(one, current.questionSequence)
+    const renewed = stampGuessed(renewQuestion(one, current.questionSequence))
     return { ...current, source: mirror.tasks.length === 0 ? 'turns' : mirror.source, tasks: [...current.tasks.filter(task => task.id !== one.id), renewed], questionSequence: renewed.questionRevision, updated: now }
   }, added.length === 0 ? mirror : settleChatReply(mirror))
 }
@@ -392,7 +394,7 @@ export const markApproval = (mirror: ProgressMirror, step: string): ProgressMirr
   if (mirror.source !== 'tasks' || mirror.tasks.length === 0) return mirror
   const reported = settleChatReply(mirror)
   if (reported.tasks.some(one => one.id !== APPROVAL && waitsOnYou(reported, one))) return mirror
-  const renewed = renewQuestion({ ...task(APPROVAL, step, 'pending', null), waiting: 'you', native: { agent: 'claude', options: [] } }, reported.questionSequence)
+  const renewed = stampGuessed(renewQuestion({ ...task(APPROVAL, step, 'pending', null), waiting: 'you', native: { agent: 'claude', options: [] } }, reported.questionSequence))
 
   return { ...reported, questionSequence: renewed.questionRevision, tasks: [...reported.tasks.filter(one => one.id !== APPROVAL), renewed] }
 }
