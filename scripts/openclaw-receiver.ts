@@ -16,6 +16,7 @@ import { KILL_RESUME_WAIT, MAX_RESUME_WAIT, disallowedPermissionFlag, isFolder, 
 import type { Program } from './background-resume'
 import { boardClient, deliveryPrompt } from './message-client.mjs'
 import { SURFACE_IDS } from '../hooks/messaging'
+import { parseProgress } from '../hooks/parse'
 import type { RowState } from '../hooks/messaging'
 
 // The receiver's record is hooks/receivers/openclaw.ts (the board's route table and the messaging matrix read it there).
@@ -54,7 +55,15 @@ const childEnvironment = (env: NodeJS.ProcessEnv, stateDir: string | undefined):
 const programFor = (executable: string, args: readonly string[]): Program =>
   /\.m?js$/i.test(executable) ? { command: process.execPath, args: [executable, ...args], isShell: false } : { command: executable, args: [...args], isShell: false }
 
-export type OpenclawSession = { id: string; dir: string }
+// dir: the workspace folder a row names. The OpenClaw plugin's reports (putCodexBlock in hooks/codex.ts) name none, and
+// OpenClaw runs a turn in its own configured workspace, so a run without one starts in the OpenClaw state folder.
+export type OpenclawSession = { id: string; dir?: string }
+// The OpenClaw sessions a progress file lists and the board has not read as ended (Codex review, PR #2042).
+export const openclawSessionsIn = (text: string): OpenclawSession[] =>
+  parseProgress(text).flatMap(project => project.tasks.flatMap(task => {
+    const auto = task.auto
+    return auto?.agent === 'openclaw' && auto.state !== 'ended' ? [{ id: auto.resume ?? auto.session, ...(auto.dir ? { dir: auto.dir } : {}) }] : []
+  }))
 type Attached = Awaited<ReturnType<ReturnType<typeof boardClient>['attach']>>
 
 export const startOpenclawReceiver = ({
@@ -63,7 +72,7 @@ export const startOpenclawReceiver = ({
   now = () => performance.now(), env = process.env, tempDir = tmpdir(), giveBackWaitMs = GIVE_BACK_WAIT_MS, onError = () => undefined,
 }: {
   boardUrl: string
-  // The OpenClaw sessions the board lists and has not read as ended, each with its workspace folder.
+  // The OpenClaw sessions the board lists and has not read as ended, with the workspace folder a row names, if any.
   sessions: () => readonly OpenclawSession[]
   // The board's reading of a session now; only `idle` takes a message.
   stateOf: (id: string) => RowState | undefined
@@ -92,7 +101,7 @@ export const startOpenclawReceiver = ({
   const lockedUntil = new Map<string, number>()
   // Connections let go of while a delivery's receipt was still on its way: they count for their session until it is sent.
   const draining = new Map<string, Attached[]>()
-  let listed = new Map<string, string>(), isClosed = false, isTicking = false
+  let listed = new Map<string, string | undefined>(), isClosed = false, isTicking = false
 
   const isWanted = (id: string): boolean => !isClosed && listed.has(id)
   const isSending = (id: string): boolean => attached.get(id)?.isSending?.() === true || (draining.get(id) ?? []).some(one => one.isSending?.() === true)
@@ -120,9 +129,9 @@ export const startOpenclawReceiver = ({
       verify: async () => isKept(id),
       canReceive: async () => isFree(id) && !isSending(id) && now() >= (lockedUntil.get(id) ?? 0),
       deliver: async (message: { id: string; nonce?: string; prompt?: string }, _accept: () => Promise<unknown>, begin: () => void, unsent: () => Promise<unknown>, starting: () => Promise<unknown>) => {
-        const dir = listed.get(id)
+        const dir = listed.get(id) ?? openclawHome
         // Never mid-turn: a session not idle, or with a run of this receiver, gets nothing and the claim goes back.
-        if (!isFree(id) || dir === undefined) return giveBack(unsent)
+        if (!isFree(id) || !listed.has(id)) return giveBack(unsent)
         // A chat turn holds the transcript: nothing is sent, and the message is taken again once the wait is over.
         if (isTranscriptLocked(openclawHome, id)) {
           lockedUntil.set(id, now() + retryMs)
@@ -170,7 +179,7 @@ export const startOpenclawReceiver = ({
     isTicking = true
     try {
       try {
-        listed = new Map(sessions().filter(one => SESSION.test(one.id) && typeof one.dir === 'string' && one.dir !== '').map(one => [one.id, one.dir]))
+        listed = new Map(sessions().filter(one => SESSION.test(one.id)).map(one => [one.id, typeof one.dir === 'string' && one.dir !== '' ? one.dir : undefined]))
       } catch (error) { onError(error); return }
       for (const [id, one] of [...attached]) {
         if (one.isClosed() || !isKept(id)) {

@@ -80,6 +80,7 @@ import { findSessionFile, readSessionFolder, readSessionMeta } from './codex-his
 import { CODEX_APP_ORIGINATOR } from './codex-app-receiver'
 import type { CodexAppSession } from './codex-app-receiver'
 import { onPath } from './background-resume'
+import { openclawSessionsIn } from './openclaw-receiver'
 import type { OpenclawSession } from './openclaw-receiver'
 import { runMcp } from './board-mcp'
 import { createSettingsAgents } from './settings-agents'
@@ -2491,12 +2492,8 @@ const openclawHome = (): string | null => {
   if (given) return resolve(given)
   return process.env.AGENT_BOARD_TEST_PID === undefined ? join(homedir(), '.openclaw') : null
 }
-// The OpenClaw sessions the board has not read as ended, each with the workspace folder its turns run in.
-const openclawSessions = (path: string) => (): OpenclawSession[] =>
-  parseProgress(readFileSync(path, 'utf8')).flatMap(project => project.tasks.flatMap(task => {
-    const auto = task.auto
-    return auto?.agent === 'openclaw' && auto.state !== 'ended' && auto.dir ? [{ id: auto.resume ?? auto.session, dir: auto.dir }] : []
-  }))
+// The OpenClaw sessions the board has not read as ended, as the plugin's reports list them.
+const openclawSessions = (path: string) => (): OpenclawSession[] => openclawSessionsIn(readFileSync(path, 'utf8'))
 const openclawReceiverOptions = (path: string): { sessions: () => OpenclawSession[]; executable: string | null; home: string; stateDir?: string } | undefined => {
   const home = openclawHome()
   if (home === null) return undefined
