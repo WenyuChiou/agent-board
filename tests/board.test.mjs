@@ -6131,6 +6131,76 @@ const isFixtureServerAlive = (pid, {
   catch (error) { return error.code !== 'ENOENT' }
 }
 
+// What a fixture server that outlived the cleanup's wait was doing, for the failure's message (#2036). The CI run that
+// failed could not be reproduced, so the next one names the cause: the server's state, parent and threads, what each
+// close request was answered, how long its address file took to go and whose it is now, and every other process still
+// running from the fixture folder. Read on Linux only; elsewhere the message says the process still answers a signal.
+const fixtureServerState = (pid, { dir, served, closes, fileGoneMs }, {
+  platform = process.platform,
+  read = file => readFileSync(file, 'utf8'),
+  list = folder => readdirSync(folder),
+} = {}) => {
+  const parts = [`pid ${pid}`, `close ${closes.join(', ') || 'none sent'}`, `address file ${fileGoneMs === null ? 'still there after 5 s' : `gone ${fileGoneMs} ms after the close`}`]
+  try { parts.push(`address file now names pid ${JSON.parse(read(served)).pid}`) } catch {}
+  if (platform !== 'linux') return [...parts, 'still answers a signal'].join('; ')
+  const field = (status, name) => new RegExp(`^${name}:\\s*(.*)$`, 'm').exec(status)?.[1]?.trim() ?? '?'
+  const short = text => text.split(dir).join('<fixture>').replace(/\0/g, ' ').trim().slice(0, 160)
+  try {
+    const status = read(`/proc/${pid}/status`)
+    parts.push(`state ${field(status, 'State')}`, `parent ${field(status, 'PPid')}`, `threads ${field(status, 'Threads')}`)
+  } catch (error) { parts.push(`status unreadable (${error.code})`) }
+  try { parts.push(`waiting in ${read(`/proc/${pid}/wchan`) || '-'}`) } catch {}
+  try {
+    // A thread blocked in the kernel keeps the process from exiting, so each thread's state and name is listed.
+    parts.push(`thread states ${list(`/proc/${pid}/task`).map(id => {
+      try { return `${read(`/proc/${pid}/task/${id}/comm`).trim()}:${read(`/proc/${pid}/task/${id}/stat`).replace(/^.*\) /s, '').slice(0, 1)}` } catch { return `${id}:?` }
+    }).join(' ')}`)
+  } catch {}
+  const others = []
+  try {
+    for (const id of list('/proc')) {
+      if (!/^\d+$/.test(id) || Number(id) === pid) continue
+      try {
+        const args = read(`/proc/${id}/cmdline`)
+        if (!args.includes(dir)) continue
+        const status = read(`/proc/${id}/status`)
+        others.push(`${id} ${field(status, 'State')} parent ${field(status, 'PPid')}: ${short(args)}`)
+      } catch {}
+    }
+  } catch {}
+  try { parts.push(`command ${short(read(`/proc/${pid}/cmdline`))}`) } catch {}
+  parts.push(`other fixture processes ${others.length === 0 ? 'none' : others.join(' | ')}`)
+  return parts.join('; ')
+}
+
+test('a fixture server that outlives the cleanup wait is described by its state, threads and the other fixture processes (#2036)', { skip: process.platform !== 'linux' }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-serve-state-'))
+  const served = join(dir, 'served.json')
+  const marker = join(dir, 'held.js')
+  writeFileSync(marker, 'setInterval(() => {}, 1000)\n')
+  const server = spawn(process.execPath, [marker, '--serve-child'], { stdio: 'ignore' })
+  const other = spawn(process.execPath, [marker, '--watch'], { stdio: 'ignore' })
+  try {
+    for (let tries = 0; tries < 50 && !(existsSync(`/proc/${server.pid}/cmdline`) && readFileSync(`/proc/${server.pid}/cmdline`, 'utf8').includes(dir) && readFileSync(`/proc/${other.pid}/cmdline`, 'utf8').includes(dir)); tries++) await delay(100)
+    writeFileSync(served, JSON.stringify({ pid: server.pid }))
+    const text = fixtureServerState(server.pid, { dir, served, closes: ['37569 200'], fileGoneMs: null })
+    assert.match(text, new RegExp(`^pid ${server.pid}; close 37569 200; address file still there after 5 s; address file now names pid ${server.pid}; `))
+    assert.match(text, new RegExp(`; parent ${process.pid}; threads \\d+;`))
+    assert.match(text, /; state [RS] \((running|sleeping)\);/)
+    assert.match(text, /; thread states node:[RS]( \S+:[A-Z])*/)
+    assert.match(text, /; command \S*node <fixture>\/held\.js --serve-child;/)
+    assert.match(text, new RegExp(`; other fixture processes ${other.pid} [RS] \\((running|sleeping)\\) parent ${process.pid}: \\S*node <fixture>/held\\.js --watch$`))
+    assert.doesNotMatch(text, new RegExp(dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+    // Off Linux nothing under /proc is read.
+    const offLinux = fixtureServerState(42, { dir, served: join(dir, 'gone.json'), closes: [], fileGoneMs: 12 }, { platform: 'win32', read: () => { throw new Error('read') } })
+    assert.equal(offLinux, 'pid 42; close none sent; address file gone 12 ms after the close; still answers a signal')
+  } finally {
+    server.kill()
+    other.kill()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('fixture cleanup distinguishes an exited zombie from a running server (#1647)', () => {
   const options = state => ({ platform: 'linux', probe: () => {}, readStat: () => `42 (synthetic ) server) ${state} 1 0 0` })
   assert.equal(isFixtureServerAlive(42, options('Z')), false)
@@ -6234,23 +6304,27 @@ const serveIn = () => {
   const end = async urls => {
     const record = existsSync(served) ? JSON.parse(readFileSync(served, 'utf8')) : null
     const pid = record?.pid ?? null
+    // What each close was answered, for a failure's message (#2036).
+    const closes = []
     for (const url of new Set([...urls, record?.url].filter(Boolean))) {
       const { port, searchParams } = new URL(url)
       await new Promise(done => {
-        const req = request({ host: '127.0.0.1', port, method: 'POST', path: '/api/close', headers: { host: `127.0.0.1:${port}`, 'x-board-token': searchParams.get('t'), 'content-type': 'application/json' } }, res => res.resume().on('end', done))
-        req.on('error', done)
+        const req = request({ host: '127.0.0.1', port, method: 'POST', path: '/api/close', headers: { host: `127.0.0.1:${port}`, 'x-board-token': searchParams.get('t'), 'content-type': 'application/json' } }, res => res.resume().on('end', () => { closes.push(`${port} ${res.statusCode}`); done() }))
+        req.on('error', error => { closes.push(`${port} ${error.code ?? error.message}`); done() })
         // A page that accepted the connection but never answers must not hold every test's cleanup.
         req.setTimeout(5000, () => req.destroy(new Error('the close request timed out')))
         req.end('{}')
       })
     }
+    const closedAt = Date.now()
     for (let tries = 0; existsSync(served) && tries < 50; tries++) await new Promise(done => setTimeout(done, 100))
+    const fileGoneMs = existsSync(served) ? null : Date.now() - closedAt
     // Windows can still hold the process's working folder after its address file is
     // removed. Wait for that owned server to exit before deleting the fixture.
     const alive = () => isFixtureServerAlive(pid)
     if (typeof pid === 'number' && pid !== process.pid) {
       for (let tries = 0; alive() && tries < 50; tries++) await new Promise(done => setTimeout(done, 100))
-      assert.ok(!alive(), 'the fixture server must exit before cleanup')
+      if (alive()) assert.fail(`the fixture server must exit before cleanup: ${fixtureServerState(pid, { dir, served, closes, fileGoneMs })}`)
     }
     await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
   }
