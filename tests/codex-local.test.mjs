@@ -14039,13 +14039,45 @@ test('automatic hook recovery applies a queued Antigravity Stop after the lock i
     assert.equal(source.event, 'Stop')
     assert.doesNotMatch(JSON.stringify(source), /PRIVATE_/)
     unlinkSync(locked.marker)
-    await waitForAutomaticRecovery(() => pendingFiles(f).length === 0 && !existsSync(recovery.lease) && JSON.parse(readFileSync(recovery.record, 'utf8')).state === 'waiting', 'automatic recovery must drain the selected queue, remove its lease and apply waiting')
+    await waitForAutomaticRecovery(() => pendingFiles(f).length === 0 && !existsSync(recovery.lease) && JSON.parse(readFileSync(recovery.record, 'utf8')).state === 'waiting', () => 'automatic recovery must drain the selected queue, remove its lease and apply waiting: ' + recoverySeen(f, recovery)())
     await waitForAutomaticRecovery(() => !isReporterAlive(recoveryPid), 'the owned automatic recovery helper must exit after draining', 3000)
     const saved = JSON.parse(readFileSync(recovery.record, 'utf8'))
     assert.equal(saved.appliedAt, source.at)
     assert.equal(Date.parse(saved.updated), Date.parse(source.now))
     assert.ok(readFileSync(f.progress).includes(foreign), 'the unrelated foreign block bytes must remain exact')
     assert.deepEqual(readFileSync(messages), messageBytes)
+  } finally {
+    rmSync(locked.marker, { force: true })
+    if (Number.isInteger(recoveryPid) && isReporterAlive(recoveryPid)) await stopReporter(recoveryPid)
+  }
+}))
+
+// A loaded Windows runner can take seconds to start a recovery pass. Each pass used to get its time from when the
+// helper spawned it, so a pass that took longer than that to start timed out before it read the queue, and the whole
+// recovery gave up with seconds of its 8 s left (#626).
+test('automatic hook recovery applies a queued Antigravity Stop when each recovery pass takes 2 s to start', { timeout: 30000 }, () => fixture(async f => {
+  assert.equal(f.install('--agent', 'antigravity', '--apply').status, 0)
+  const recovery = automaticRecoveryFixture(f)
+  const started = await fireCommand(f, recovery.hooks.PreInvocation[0].command, recovery.payload)
+  assert.equal(started.status, 0, hookFailure(started))
+  const slowStart = join(f.home, 'slow-recovery-pass.cjs')
+  f.save(slowStart, `if (process.argv.includes('--recover-hooks')) { const until = Date.now() + 2000; while (Date.now() < until) {} }\n`)
+  const locked = lockedProgress(f)
+  const env = { ...f.env, NODE_OPTIONS: `${locked.env.NODE_OPTIONS} --require ${JSON.stringify(recovery.preload)} --require ${JSON.stringify(slowStart)}` }
+  let recoveryPid
+  try {
+    const stopped = await fireCommand({ ...f, env }, recovery.hooks.Stop[0].command, recovery.payload)
+    assert.equal(stopped.status, 0, hookFailure(stopped))
+    await waitForAutomaticRecovery(() => existsSync(recovery.pidFile) && pendingFiles(f).length === 1, () => 'the installed Stop hook must queue once and launch its owned recovery helper: ' + recoverySeen(f, recovery)())
+    recoveryPid = Number(readFileSync(recovery.pidFile, 'utf8'))
+    assert.ok(isReporterAlive(recoveryPid), 'the tracked automatic recovery helper must be live before the lock is released')
+    const [queuedName] = pendingFiles(f)
+    const source = JSON.parse(readFileSync(join(f.root, 'pending', queuedName), 'utf8'))
+    unlinkSync(locked.marker)
+    await waitForAutomaticRecovery(() => pendingFiles(f).length === 0 && !existsSync(recovery.lease) && JSON.parse(readFileSync(recovery.record, 'utf8')).state === 'waiting', () => 'a recovery pass that is slow to start must still drain the queue, remove its lease and apply waiting: ' + recoverySeen(f, recovery)())
+    await waitForAutomaticRecovery(() => !isReporterAlive(recoveryPid), 'the owned automatic recovery helper must exit after draining', 3000)
+    assert.equal(JSON.parse(readFileSync(recovery.record, 'utf8')).appliedAt, source.at)
+    assert.doesNotMatch(hookLog(f), /HOOK_RECOVERY_NEEDED/)
   } finally {
     rmSync(locked.marker, { force: true })
     if (Number.isInteger(recoveryPid) && isReporterAlive(recoveryPid)) await stopReporter(recoveryPid)
