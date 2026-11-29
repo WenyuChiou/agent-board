@@ -1032,9 +1032,13 @@ test('an update of a Codex installed with --codex-dir updates it there without t
   const folder = join(f.home, 'custom', 'codex'), other = emptyFolder(f, 'other-codex')
   await bareSetup(f, ['--agent', 'codex', '--codex-dir', folder, '--apply', '--json'])
   assert.ok(existsSync(join(folder, 'hooks.json')), 'setup wrote the hooks in the folder it was given')
+  // A stand-in Codex that trusts the hooks in the folder it is asked about, so the update asks only about the script.
+  const mock = mockCodexEnv(f)
+  writeFileSync(join(folder, 'mock-codex-state.json'), JSON.stringify({ trusted: true }))
   olderScript(f)
-  const output = checked(await bareUpdate(f, [], { env: { CODEX_HOME: other } }), 'setup --update')
+  const output = checked(await bareUpdate(f, ['--codex-bin', mock.executable], { env: { CODEX_HOME: other } }), 'setup --update')
   assert.ok(output.includes('Agent Board updated to 99.0.0'), output)
+  assert.deepEqual([...new Set(JSON.parse(readFileSync(mock.homesFile, 'utf8')))], [folder], 'Codex was asked about the recorded folder only')
   assert.equal(output.includes('conflict'), false, output)
   assert.equal(readFileSync(f.script, 'utf8').includes('// an earlier build'), false, 'the board script was updated')
   assert.equal(readRecord(f, 'codex').version, newestUse, 'the record names the newest use\'s version')
@@ -1105,9 +1109,13 @@ test('setup writes hostDir, resolved, at install and at each update, for each ho
   // Relative to the world's root, where run() starts, so each folder must be resolved to be recorded.
   await bareSetup(f, ['--agent', Object.keys(hosts).join(','), ...Object.entries(hosts).flatMap(([agent, name]) => [`--${agent}-dir`, join('host', 'dirs', name)]), '--apply', '--json'])
   for (const [agent, name] of Object.entries(hosts)) assert.equal(readRecord(f, agent).hostDir, join(f.home, 'dirs', name), `${agent}: install records the folder`)
-  for (const agent of Object.keys(hosts)) editRecord(f, agent, record => { delete record.hostDir })
+  // As records from before hostDir: the update finds each folder again from the record's config or file paths and records
+  // it. Grok's record keeps its hostDir, since the relative --grok-dir left a relative config that names no folder.
+  for (const agent of Object.keys(hosts).filter(agent => agent !== 'grok')) editRecord(f, agent, record => { delete record.hostDir })
+  const mock = mockCodexEnv(f)
+  writeFileSync(join(f.home, 'dirs', 'codex', 'mock-codex-state.json'), JSON.stringify({ trusted: true }))
   olderScript(f)
-  const output = checked(await bareUpdate(f, ['--codex-dir', join(f.home, 'dirs', 'codex'), '--grok-dir', join(f.home, 'dirs', 'grok'), '--hermes-dir', join(f.home, 'dirs', 'hermes')]), 'setup --update')
+  const output = checked(await bareUpdate(f, ['--codex-bin', mock.executable]), 'setup --update')
   assert.ok(output.includes('Agent Board updated to 99.0.0'), output)
   for (const [agent, name] of Object.entries(hosts)) assert.equal(readRecord(f, agent).hostDir, join(f.home, 'dirs', name), `${agent}: the update records the folder`)
 })
