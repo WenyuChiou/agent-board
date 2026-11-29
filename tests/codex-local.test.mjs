@@ -1492,6 +1492,8 @@ const transcriptItem = payload => JSON.stringify({ timestamp: new Date().toISOSt
 const xmlEscaped = text => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 const hookPromptItem = reason => transcriptItem({ type: 'message', role: 'user', content: [{ type: 'input_text', text: `<hook_prompt hook_run_id="stop:5:synthetic">${xmlEscaped(reason)}</hook_prompt>` }] })
 const modelActedItem = () => transcriptItem({ type: 'function_call', name: 'shell', arguments: '{"command":["echo","synthetic"]}', call_id: 'synthetic-call' })
+// The event line Codex writes right after the hook's prompt, before the model samples: not an item of the turn.
+const itemCompletedEvent = () => JSON.stringify({ timestamp: new Date().toISOString(), type: 'event_msg', payload: { type: 'item_completed', thread_id: 'synthetic-thread', turn_id: H_TURN, item: { type: 'user_message', id: 'synthetic-item', content: [] } } }) + '\n'
 const supersedeNote = result => { try { return JSON.parse(result.stdout).hookSpecificOutput?.additionalContext ?? null } catch { return null } }
 const typedPrompt = (f, turn = 'mailbox-turn') => f.call('codex', 'UserPromptSubmit', { transcript_path: f.transcript, turn_id: turn, prompt: 'Synthetic: use green instead' })
 
@@ -1692,7 +1694,7 @@ const waitedAnswer = async (f, id, turn = H_TURN, answers = 'synthetic-question'
 
 test('a person\'s prompt right after a handed-over answer adds the note and settles the answer Replaced', async () => waitFixture(async f => {
   assert.equal((await f.focus(true)).status, 200)
-  appendFileSync(f.transcript, hookPromptItem(await waitedAnswer(f, 'AB-H-REPLACED')))
+  appendFileSync(f.transcript, hookPromptItem(await waitedAnswer(f, 'AB-H-REPLACED')) + itemCompletedEvent())
   const typed = await typedAsync(f)
   assert.equal(typed.status, 0, typed.stderr)
   assert.equal(supersedeNote(typed), EN.messagesSupersedeNote, typed.stdout)
@@ -1709,6 +1711,18 @@ test('a person\'s prompt after the model has acted on the answer adds no note', 
   assert.equal(supersedeNote(typed), null, typed.stdout)
   // The model had the answer and acted on it: it stays Delivered, and the page says the person also typed later.
   assert.deepEqual([stopMessage(f, 'AB-H-ACTED').status, stopMessage(f, 'AB-H-ACTED').typedLater], ['accepted', true])
+}))
+
+// #2014 review (codex_880): a native tool the model ran on the answer, such as a web search, or an item a later Codex adds, is
+// the model acting. Only a person's, developer's or system message and Codex's own records leave the answer replaceable.
+test('a person\'s prompt after the model ran a native tool on the answer adds no note', async () => waitFixture(async f => {
+  assert.equal((await f.focus(true)).status, 200)
+  const native = transcriptItem({ type: 'web_search_call', id: 'synthetic-search', status: 'completed', action: { type: 'search', query: 'synthetic' } })
+  appendFileSync(f.transcript, hookPromptItem(await waitedAnswer(f, 'AB-H-NATIVE')) + itemCompletedEvent() + native)
+  const typed = await typedAsync(f)
+  assert.equal(typed.status, 0, typed.stderr)
+  assert.equal(supersedeNote(typed), null, typed.stdout)
+  assert.deepEqual([stopMessage(f, 'AB-H-NATIVE').status, stopMessage(f, 'AB-H-NATIVE').error, stopMessage(f, 'AB-H-NATIVE').text, stopMessage(f, 'AB-H-NATIVE').typedLater], ['accepted', '', 'Synthetic AB-H-NATIVE', true])
 }))
 
 test('a queued prompt in the next turn adds no note', async () => waitFixture(async f => {
