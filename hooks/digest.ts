@@ -572,5 +572,5 @@ export const turnTools = (messages: readonly TurnMessage[]): string[] => {
 }
 
 // A turn that changed something: edited a file or ran a command. A turn that only read or
-// answered is not work to track.
-export const isWork = (tools: readonly string[]): boolean => tools.some(tool => /^(?:Edit|MultiEdit|Write|NotebookEdit|Bash)$/.test(tool))
+// answered is not work to track. On Windows Claude Code runs commands with its PowerShell tool.
+export const isWork = (tools: readonly string[]): boolean => tools.some(tool => /^(?:Edit|MultiEdit|Write|NotebookEdit|Bash|PowerShell)$/.test(tool))
