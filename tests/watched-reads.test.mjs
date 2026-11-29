@@ -281,3 +281,23 @@ test('a file written in place while the watch says nothing is found by the turn 
     assert.equal(w.reads.isOn(), false)
   } finally { w.close() }
 })
+
+test('a file written in place before its first turn, while the watch says nothing, is still found', () => {
+  const w = world()
+  const answered = join(w.folder, 'progress-answered.json')
+  writeFileSync(answered, '{"answered":[]}')
+  try {
+    w.reads.check()
+    const readAnswered = () => w.reads.get(answered, 'read', () => readFileSync(answered, 'utf8'))
+    assert.equal(readAnswered(), '{"answered":[]}')
+    // Written in place before any check has stamped it; no event comes.
+    writeFileSync(answered, '{"answered":["q1","q2"]}')
+    let seenNew = false
+    for (let poll = 0; poll < 3 && !seenNew; poll += 1) {
+      w.tick(100)
+      w.reads.check()
+      seenNew = readAnswered() === '{"answered":["q1","q2"]}'
+    }
+    assert.ok(seenNew, 'the stamp kept with the read must show the write on the file\'s first turn')
+  } finally { w.close() }
+})

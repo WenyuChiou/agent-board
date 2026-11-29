@@ -122,17 +122,22 @@ export const watchedReads = (options: { directories: readonly string[]; files: r
     const folder = folders.get(resolve(directory))
     return isOff || folder?.watcher === null ? undefined : folder
   }
-  const kept = <T>(folder: Folder | undefined, name: string, kind: string, look: () => T): T => {
+  // `file` is the kept file's full path, or null for a folder listing.
+  const kept = <T>(folder: Folder | undefined, name: string, file: string | null, kind: string, look: () => T): T => {
     if (folder === undefined) return look()
     const found = folder.files.get(name)?.get(kind)
     if (found !== undefined) {
       if (found.isOk) return found.value as T
       throw found.error
     }
+    // The turn's baseline is stamped before the read, so a write after it moves the stamp on the
+    // file's next turn, even when no event ever comes (Codex P2).
+    const before = file === null ? undefined : stampOf(file).stamp
     const keep = (one: Kept): void => {
       let kinds = folder.files.get(name)
       if (kinds === undefined) { kinds = new Map(); folder.files.set(name, kinds) }
       kinds.set(kind, one)
+      if (file !== null && before !== undefined && !turnStamps.has(file)) turnStamps.set(file, before)
     }
     try {
       const value = look()
@@ -184,8 +189,8 @@ export const watchedReads = (options: { directories: readonly string[]; files: r
       lastStamp = stamp
       eventsAtCheck = events
     },
-    get: (file, kind, look) => kept(folderOf(dirname(file)), basename(file), kind, look),
-    listing: (directory, kind, look) => kept(folderOf(directory), LISTING, kind, look),
+    get: (file, kind, look) => kept(folderOf(dirname(file)), basename(file), resolve(file), kind, look),
+    listing: (directory, kind, look) => kept(folderOf(directory), LISTING, null, kind, look),
     clear,
     isOn: () => !isOff && [...folders.values()].some(folder => folder.watcher !== null),
     close: turnOff,
