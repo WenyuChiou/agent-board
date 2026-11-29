@@ -31,9 +31,7 @@ type Json = Record<string, unknown>
 // `input` says the turn's input was already in the transcript at the hand-over, so its window ends at the next one (#1622).
 // `turn`: the Codex turn a Stop hook handed the message over in, so the prompt hook of that same turn can tell whether the
 // person typed right after it (#1840).
-// `replace`: the prompt hook wrote its note that the person's message replaces this answer, but the board did not take the
-// mark; the next Stop marks it again (#2014 review).
-type AckClaim = { id: string; nonce: string; matched?: true; replace?: true; from?: number; input?: true; turn?: string }
+type AckClaim = { id: string; nonce: string; matched?: true; from?: number; input?: true; turn?: string }
 const ACK_CLAIMS_KEEP = 8
 // A take's failure line; a board started before claims had names took nothing, and only restarting it delivers (#1638).
 const mailboxFailedLine = (s: Strings, code: string): string => code === 'BOARD_OLDER' ? s.localAgentMailboxOlder : s.localAgentMailboxFailed(code)
@@ -46,7 +44,7 @@ const readAckClaimsFile = (file: string, readLocal: (file: string) => string | n
   try {
     const saved = readLocal(file)
     const parsed = saved === null ? null : JSON.parse(saved) as { claims?: unknown }
-    return Array.isArray(parsed?.claims) ? parsed.claims.filter(isAckClaim).map(({ id, nonce, matched, replace, from, input, turn }) => replace === true ? { id, nonce, replace } : matched === true ? { id, nonce, matched }
+    return Array.isArray(parsed?.claims) ? parsed.claims.filter(isAckClaim).map(({ id, nonce, matched, from, input, turn }) => matched === true ? { id, nonce, matched }
       : Number.isSafeInteger(from) && (from as number) >= 0 ? { id, nonce, from, ...(input === true ? { input } : {}) } : { id, nonce, ...(isHostTurn(turn) ? { turn } : {}) }) : []
   } catch { return [] }
 }
@@ -230,16 +228,7 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
         const first = typeof reply === 'string' ? reply.split(/\r?\n/).find(line => line.trim() !== '')?.trim() : undefined
         const kept: AckClaim[] = []
         let isAckFailed = false
-        let isReplaceFailed = false
         for (const claim of claims) {
-          // Its note told Codex to leave the answer: it is marked Replaced, whatever this reply says.
-          if (claim.replace === true) {
-            try {
-              if (mailbox === undefined) throw new Error(setupError ?? 'MAILBOX_FAILED')
-              await mailbox.mark('mailbox-replace', { agent, session, id: claim.id, nonce: claim.nonce }, Date.now())
-            } catch { kept.push(claim); isReplaceFailed = true }
-            continue
-          }
           if (claim.matched !== true && !(first !== undefined && (first === `ACK ${claim.nonce}` || first.startsWith(`ACK ${claim.nonce} `)))) continue
           try {
             if (mailbox === undefined) throw new Error(setupError ?? 'MAILBOX_FAILED')
@@ -250,7 +239,6 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
           if (mailbox?.hasDeferred) process.stderr.write(`${s.localAgentMailboxDeferred}\n`)
           else process.stderr.write(`${s.localAgentMailboxFailed(mailbox?.error ?? setupError ?? 'MAILBOX_FAILED')}\n`)
         }
-        if (isReplaceFailed) process.stderr.write(`${s.localAgentMailboxFailed('REPLACE_UNSAVED')}\n`)
         if (!saveAckClaims(files, kept, atomic, checkDeadline)) process.stderr.write(`${s.localAgentMailboxFailed('ACK_CLAIM_UNSAVED')}\n`)
       }
       // Then one message, only at a Stop no hook has continued yet and with the time to take, print and accept it. This runs
@@ -316,12 +304,12 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
       const hostTurn = agent === 'codex' && isHostTurn(turnId) ? { hostTurn: turnId } : {}
       // Route H (#1840): a prompt the person typed in this window while a Stop hook waited goes into the same turn, right after
       // the board's answer that wait handed over (a message any other Stop hands over names no turn, so this never reads it). When the model has done nothing since that answer, the person's prompt replaces it: the
-      // model is told so and the card reads Replaced. When the model already acted on it, it stays Delivered, and the card says
-      // the person also typed later. A prompt of a later turn (Tab queues one) is the next turn's own and changes nothing.
+      // model is told so. Either way the answer stays Delivered and the card says the person also typed later. A prompt of a
+      // later turn (Tab queues one) is the next turn's own and changes nothing.
       let supersede: string | null = null
-      // The answer the note tells the model to set aside. It is settled Replaced, and its claim spent, only once the note is
-      // written: a hook that stops before, or whose write fails, leaves it Delivered and its claim kept (#2014 review).
-      let replace: { claim: AckClaim; files: string[]; claims: AckClaim[] } | null = null
+      // The answer the note tells the model to set aside. A hook cannot know Codex read the note, so nothing final is marked
+      // (#2014 round cap): it is marked typed later only once the note is written, its text and claim kept.
+      let typedAfterNote: AckClaim | null = null
       if (agent === 'codex' && isHostTurn(turnId) && mailbox !== undefined && !(typeof raw.prompt === 'string' && raw.prompt.includes('<<<AB-'))) {
         const ackFiles = ackClaimsFiles(root, messages, hash(`${agent}:${session}`), 'codex-acks')
         const claims = readAckClaims(ackFiles, readLocal)
@@ -330,7 +318,7 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
         const isAdjacent = claim === undefined || lines === null ? null : isAdjacentToHandover(lines, claim.nonce)
         if (claim !== undefined && isAdjacent === true) {
           supersede = s.messagesSupersedeNote
-          replace = { claim, files: ackFiles, claims }
+          typedAfterNote = claim
         } else if (claim !== undefined && isAdjacent === false) {
           try { await mailbox.mark('mailbox-typed', { agent, session, id: claim.id, nonce: claim.nonce }, Date.now()) } catch {}
         }
@@ -372,18 +360,8 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
             event === 'PreInvocation' && Number.isSafeInteger(raw.invocationNum) && (raw.invocationNum as number) > 0)
         }
         if (hasWritten && message !== null) try { await mailbox?.accept(agent, session, message.id, message.nonce, Date.now()) } catch {}
-        if (hasWritten && replace !== null && mailbox !== undefined) {
-          const { claim, files, claims } = replace
-          try {
-            await mailbox.mark('mailbox-replace', { agent, session, id: claim.id, nonce: claim.nonce }, Date.now())
-            // Its ACK would change nothing now: the claim is spent.
-            if (!saveAckClaims(files, claims.filter(one => one !== claim), atomic, checkDeadline)) process.stderr.write(`${s.localAgentMailboxFailed('ACK_CLAIM_UNSAVED')}\n`)
-          } catch {
-            process.stderr.write(`${s.localAgentMailboxFailed('REPLACE_UNSAVED')}\n`)
-            // Kept for the next Stop to mark, so the board does not go on calling an answer Codex was told to leave Delivered.
-            const kept = claims.map(one => one === claim ? { id: claim.id, nonce: claim.nonce, replace: true as const } : one)
-            if (!saveAckClaims(files, kept, atomic, checkDeadline)) process.stderr.write(`${s.localAgentMailboxFailed('ACK_CLAIM_UNSAVED')}\n`)
-          }
+        if (hasWritten && typedAfterNote !== null && mailbox !== undefined) {
+          try { await mailbox.mark('mailbox-typed', { agent, session, id: typedAfterNote.id, nonce: typedAfterNote.nonce }, Date.now()) } catch {}
         }
         if (hasWritten && pushResult.keys.length > 0) {
           try {

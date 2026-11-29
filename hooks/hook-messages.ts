@@ -1,6 +1,6 @@
 import { ANTIGRAVITY_POLL_MS } from './antigravity-sidecar'
 import { address, claimMessages, disconnectMessages, isAcceptedOnce, isLeaseOver, MAILBOX_LEASE_MS, messageFields, messageId, messageReceipt, SURFACE_IDS } from './messaging'
-import { markPrinted, markTypedLater, replaceMessage } from './messaging'
+import { markPrinted, markTypedLater } from './messaging'
 import type { Connection, Message, MessageState } from './messaging'
 import { sha256 } from './sha256'
 
@@ -158,7 +158,7 @@ export const takeForWait = (state: MessageState, agent: string, session: string,
   return { state: claimed.state, message: claimed.messages[0] ?? null }
 }
 // The waiting hook's own calls on its claim, and the next prompt hook's on an answer handed over in its turn.
-export const waitAction = (state: MessageState, action: string, body: Record<string, unknown>, now: number): MessageState => {
+export const waitAction = (state: MessageState, action: string, body: Record<string, unknown>, _now: number): MessageState => {
   messageFields(body, action === 'mailbox-printed' ? ['agent', 'session', 'id', 'nonce', 'ref'] : ['agent', 'session', 'id', 'nonce'])
   const to = address(messageId(body.agent), messageId(body.session)), id = messageId(body.id)
   if (typeof body.nonce !== 'string' || !/^[0-9a-f]{6}$/.test(body.nonce)) throw new Error('TARGET_MISMATCH')
@@ -166,11 +166,11 @@ export const waitAction = (state: MessageState, action: string, body: Record<str
     if (typeof body.ref !== 'string' || !/^[0-9a-f]{12}$/.test(body.ref)) throw new Error('INVALID_REF')
     return markPrinted(state, to, id, body.nonce, body.ref)
   }
-  if (action === 'mailbox-replace') return replaceMessage(state, to, id, body.nonce, now)
   if (action === 'mailbox-typed') return markTypedLater(state, to, id, body.nonce)
   throw new Error('UNKNOWN_ACTION')
 }
-export const WAIT_ACTIONS: readonly string[] = ['mailbox-printed', 'mailbox-replace', 'mailbox-typed']
+// No hook marks an answer Replaced: a hook cannot know Codex read the note that sets it aside (#2014 round cap, #2031).
+export const WAIT_ACTIONS: readonly string[] = ['mailbox-printed', 'mailbox-typed']
 export const isSessionEnd = (agent: string, event: string): boolean => agent === 'cursor' ? event === 'sessionEnd' : ['codex', 'gemini', 'muse'].includes(agent) && event === 'SessionEnd'
 export const turnStartEnvelope = (agent: string, event: string, text: string, base: string | null = null, session = ''): object => {
   const context = (agent === 'antigravity' || agent === 'codex' && event === 'SessionStart' ? [base, text] : [text]).filter(Boolean).join('\n\n')

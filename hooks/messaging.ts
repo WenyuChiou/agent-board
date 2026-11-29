@@ -652,12 +652,6 @@ const handedOne = (state: MessageState, to: string, id: string, nonce: string): 
   if (one.from !== 'board' || one.answers === undefined) return undefined
   return one.status === 'accepted' || one.status === 'uncertain' && one.error === '' ? one : undefined
 }
-export const replaceMessage = (state: MessageState, to: string, id: string, nonce: string, now: number): MessageState => {
-  const one = handedOne(state, to, id, nonce)
-  if (one === undefined) return state
-  const { ref: _ref, awaitsStart: _awaitsStart, ...rest } = one
-  return { ...state, messages: state.messages.map(message => message === one ? settled({ ...rest, status: 'rejected', error: REPLACED, hasAccepted: true, updated: now }) : message) }
-}
 export const markTypedLater = (state: MessageState, to: string, id: string, nonce: string): MessageState => {
   const one = handedOne(state, to, id, nonce)
   return one === undefined || one.typedLater === true ? state : { ...state, messages: state.messages.map(message => message === one ? { ...one, typedLater: true as const } : message) }
