@@ -1714,6 +1714,28 @@ test('a prompt hook whose note cannot be written leaves the handed-over answer D
   assert.deepEqual(stopClaimFiles(f), [])
 }))
 
+// #2014 review (codex_891): the note is written but the board does not take the Replaced mark. The claim is kept, so the
+// next Stop marks it: the board does not go on calling an answer Codex was told to leave Delivered.
+test('a prompt hook whose Replaced mark the board does not take keeps the claim, and the next Stop marks it', async () => waitFixture(async f => {
+  assert.equal((await f.focus(true)).status, 200)
+  appendFileSync(f.transcript, hookPromptItem(await waitedAnswer(f, 'AB-H-UNMARKED')) + itemCompletedEvent())
+  // The board cannot write its store when the mark comes: a folder stands where its save writes the temp file.
+  const blocker = join(f.directory, `messages.json.${process.pid}.tmp`)
+  mkdirSync(blocker)
+  let typed
+  try { typed = await typedAsync(f) } finally { rmSync(blocker, { recursive: true, force: true }) }
+  assert.equal(supersedeNote(typed), EN.messagesSupersedeNote, typed.stdout)
+  assert.match(typed.stderr, /REPLACE_UNSAVED/)
+  assert.equal(stopMessage(f, 'AB-H-UNMARKED').status, 'accepted')
+  assert.equal(stopClaimFiles(f).length, 1)
+  // The next Stop marks it, whatever its reply says, and spends the claim.
+  assert.equal((await f.focus(false)).status, 200)
+  const stop = await f.stopAsync().done
+  assert.equal(stop.status, 0, stop.stderr)
+  assert.deepEqual([stopMessage(f, 'AB-H-UNMARKED').status, stopMessage(f, 'AB-H-UNMARKED').error], ['rejected', 'REPLACED'])
+  assert.deepEqual(stopClaimFiles(f), [])
+}))
+
 test('a person\'s prompt right after a handed-over answer adds the note and settles the answer Replaced', async () => waitFixture(async f => {
   assert.equal((await f.focus(true)).status, 200)
   appendFileSync(f.transcript, hookPromptItem(await waitedAnswer(f, 'AB-H-REPLACED')) + itemCompletedEvent())

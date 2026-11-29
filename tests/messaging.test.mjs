@@ -887,6 +887,23 @@ test('a newer wait is handed the answer an older wait held, once the older one\'
   assert.equal(hSaved(hub, 'AB-H-HELD', now + 5).status, 'uncertain')
 }))
 
+test('a newer wait is handed the answer an older wait held at the next request when the save at the close failed', () => answerHub((hub, dir) => {
+  const now = Date.now()
+  hTurn(hub, 'turn-1', now)
+  const first = hWait(hub, 'turn-1', now + 1, 'a1b2c3d4e5f6')
+  hPress(hub, 'AB-H-HELD2', 'turn-1', now + 2)
+  const second = hWait(hub, 'turn-1', now + 3, 'b1b2c3d4e5f6')
+  assert.deepEqual(second.delivered, [])
+  const blocker = join(dir, `messages.json.${process.pid}.tmp`)
+  mkdirSync(blocker)
+  assert.throws(() => hub.waitGone(first.waiter, now + 4))
+  assert.deepEqual(second.delivered, [])
+  rmSync(blocker, { recursive: true, force: true })
+  // The next request puts the answer back and hands it to the newer wait in the same save.
+  assert.equal(hSaved(hub, 'AB-H-HELD2', now + 5).status, 'uncertain')
+  assert.deepEqual(second.delivered.map(one => one.id), ['AB-H-HELD2'])
+}))
+
 test('an answer a closed wait held goes back to the queue at the next request when the save at the close failed', () => answerHub((hub, dir) => {
   const now = Date.now()
   hTurn(hub, 'turn-1', now)
