@@ -792,8 +792,12 @@ const main = () => {
     }
   }
   const steps = []
+  // An update keeps the board its install recorded over CLAUDE_PROGRESS_FILE (#1785), and so does the trust step it runs
+  // or prints: the board script reads the variable first, so the step names the record's board when the two differ.
+  const boardFlags = plan => isUpdate && flag('--progress-file') === undefined && process.env.CLAUDE_PROGRESS_FILE && typeof plan.progress === 'string' && resolve(process.env.CLAUDE_PROGRESS_FILE) !== resolve(plan.progress)
+    ? [...context.flags, '--progress-file', plan.progress] : context.flags
   const boardStep = (plan, agent, extra, codexBin) => installCommand({
-    ...context,
+    ...context, flags: boardFlags(plan),
     program: command ? command.replace(/\s+(?:setup|remove)\s*$/, '') : nodeCommand(plan.script ?? join(plan.data, 'agent-board.mjs')),
     dataDir: dirname(resolve(plan.script ?? join(plan.data, 'agent-board.mjs'))) !== resolve(homedir(), '.agent-board') ? dirname(resolve(plan.script ?? join(plan.data, 'agent-board.mjs'))) : undefined,
   }, {

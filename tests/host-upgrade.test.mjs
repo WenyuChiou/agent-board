@@ -1135,6 +1135,21 @@ test("setup --update keeps the record's progress file when CLAUDE_PROGRESS_FILE 
   assert.equal(resolve(boardHead(f).path), resolve(otherBoard), '--progress-file moves the board script')
 })
 
+// #1785, Greptile on #2001: the trust step an update runs reads the board too, so it stays on the record's board as well.
+test("an update that approves Codex's hooks keeps the record's board when CLAUDE_PROGRESS_FILE names another", async () => {
+  const f = fixture(['.codex'])
+  const mock = mockCodex(f)
+  writeFileSync(mock.stateFile, JSON.stringify({ trusted: false }))
+  await apply(f, ['codex'])
+  const otherBoard = join(f.home, 'other', 'progress.md')
+  const output = checked(await update(f, ['--codex-bin', mock.executable], { input: 'y\n', env: { CLAUDE_PROGRESS_FILE: otherBoard } }), 'setup --update')
+  assert.match(output, /Approve the board's hooks in Codex: done\./, output)
+  assert.equal(writesOf(mock), 1, 'the trust step wrote the approval once')
+  assert.equal(resolve(readRecord(f, 'codex').progress), resolve(f.progress), 'the record stays on the first board')
+  assert.equal(readRecord(f, 'codex').approved, true, 'the record says the board approved them')
+  assert.equal(existsSync(otherBoard), false, 'nothing was written for the other board')
+})
+
 test('J11b: a changed hook command asks once and shows the exact commands', async () => {
   const f = fixture(['.codex', '.cursor'])
   const mock = mockCodex(f)
