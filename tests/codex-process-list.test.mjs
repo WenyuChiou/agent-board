@@ -11,6 +11,8 @@ import { createCodexClientsReader, startCodexReceiver } from '../scripts/codex-r
 const standIn = fileURLToPath(new URL('./helpers/powershell-stand-in.mjs', import.meta.url))
 const delay = ms => new Promise(done => setTimeout(done, ms))
 const isAlive = pid => { try { process.kill(pid, 0); return true } catch { return false } }
+// Waits, up to a bound, until the stand-in's log shows what a test needs, so a slow start does not race the test.
+const until = async (check, ms = 10_000) => { const end = Date.now() + ms; while (!check()) { assert.ok(Date.now() < end, 'the stand-in did not get there in time'); await delay(10) } }
 const gone = async pid => { for (let i = 0; i < 100 && isAlive(pid); i++) await delay(20); return !isAlive(pid) }
 
 // A reader on the stand-in, its log, and a cleanup that stops every stand-in it started, even one that ignores SIGTERM.
@@ -105,9 +107,9 @@ test('a helper that cannot start sends each read to a new PowerShell, as today',
   } finally { reader.close() }
 })
 
-test('closing the reader during a read rejects that read and starts no new helper', () => withReader('never', async ({ reader, starts }) => {
+test('closing the reader during a read rejects that read and starts no new helper', () => withReader('never', async ({ reader, starts, queries }) => {
   const first = reader.read(), second = reader.read()
-  await delay(100)
+  await until(() => queries().length === 1)
   reader.close()
   const settled = await Promise.allSettled([first, second])
   assert.deepEqual(settled.map(one => one.status), ['rejected', 'rejected'])
@@ -147,10 +149,10 @@ test('closing the receiver closes the helper and leaves no process of it', () =>
   await assert.rejects(reader.read())
 }))
 
-test('closing the receiver during a process-list read ends the helper and starts no other', () => withReader('never', async ({ reader, starts }) => {
+test('closing the receiver during a process-list read ends the helper and starts no other', () => withReader('never', async ({ reader, starts, queries }) => {
   const receiver = receiverWith(reader)
   const reading = reader.read()
-  await delay(100)
+  await until(() => queries().length === 1)
   const closed = performance.now()
   await receiver.close()
   assert.ok(performance.now() - closed < 1000, 'the close did not wait out the read limit')
