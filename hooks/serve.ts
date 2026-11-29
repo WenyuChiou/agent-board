@@ -60,7 +60,7 @@ const isAppTurnRunning = (one: ShownMessage, connections: readonly Connection[],
   && one.claimed > 0 && one.awaitsStart !== true
   && connections.some(c => c.id === one.target && c.turn === one.turn && !c.contested && c.expires > now)
 // reportedAt: when the card's session last reported, so an answer handed over before it reads Answered.
-export const rowReceipt = (agent: string, session: string | undefined, messages: readonly ShownMessage[], now: number, s: Strings, answers?: string, isSurfaceLost: (one: ShownMessage) => boolean = one => one.isSurfaceLost === true, connections: readonly Connection[] = [], reportedAt?: number): { receipt?: Receipt } => {
+export const rowReceipt = (agent: string, session: string | undefined, messages: readonly ShownMessage[], now: number, s: Strings, answers?: string, isSurfaceLost: (one: ShownMessage) => boolean = one => one.isSurfaceLost === true, connections: readonly Connection[] = [], reportedAt?: number, routeLine = ''): { receipt?: Receipt } => {
   // A kept question (no live session here) is found by the one message the board sent to answer it; a message
   // with no such link is no receipt for it. Only the board sets that link, so the question id alone names the
   // message. On a live question's card, an answer to another question is no receipt for this one (#725), while
@@ -76,8 +76,10 @@ export const rowReceipt = (agent: string, session: string | undefined, messages:
   const said = messageStatus({ ...one, status, isSurfaceLost: isSurfaceLost(one) }, now, s, reportedAt)
   // A message the receiver holds says why beside Queued, since a card with a receipt hides its route line (#1511). Only the
   // live connection it was sent to counts, and only while the receipt reads Queued (not Unsure, nor a wake's own line).
+  // routeLine: the line a task row shows above its receipt; a reason that line already names is not said twice.
   const holder = one.status === 'queued' && said?.state === 'queued' && one.wake === undefined ? connections.find(c => c.id === one.target && !c.contested && c.expires > now) : undefined
-  const shown = said !== null && holder?.reason !== undefined ? { ...said, line: `${said.line} ${holdText(holder.reason, cardName(agent, s), s)}` } : said
+  const held = holder?.reason === undefined ? '' : holdText(holder.reason, cardName(agent, s), s)
+  const shown = said !== null && held !== '' && !routeLine.includes(held) ? { ...said, line: `${said.line} ${held}` } : said
   return { receipt: { id: one.id, status, reply: one.reply, error: one.error, text: one.text, ...(one.line === undefined ? {} : { line: one.line }), ...(one.wake === undefined ? {} : { wake: one.wake }), ...(one.hasAccepted === true ? { hasAccepted: true } : {}), ...(isSurfaceLost(one) ? { isSurfaceLost: true as const } : {}), ...(one.isAfterAppQuit === true ? { isAfterAppQuit: true as const } : {}), isMailbox: isMailboxTarget(one.target), when: relativeTime(one.updated, now, s), ...(shown === null ? {} : { shown: { state: shown.state, line: shown.line, tone: shown.tone } }) } }
 }
 // The person's answer to this question reached its session: the session took it, or replied.
@@ -766,7 +768,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
           ...(row.rowState === undefined ? {} : { rowState: row.rowState }),
         }),
         ...(connection === undefined ? {} : { delivery: { id: connection.id, turn: connection.turn, agent: connection.agent, ...(connection.surface === SURFACE_IDS.codexApp ? { isAfterAppQuit: true as const } : {}) } }),
-        ...(isLan ? {} : rowReceipt(row.agent, row.nativeSession, messaging?.messages ?? [], group?.now ?? 0, s, undefined, isMessageSurfaceLost, messaging?.connections, row.at)),
+        ...(isLan ? {} : rowReceipt(row.agent, row.nativeSession, messaging?.messages ?? [], group?.now ?? 0, s, undefined, isMessageSurfaceLost, messaging?.connections, row.at, lineOf.lineText)),
         key: item.key,
         project: row.project,
         title: row.title,
