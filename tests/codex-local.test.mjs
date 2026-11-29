@@ -1494,66 +1494,20 @@ const modelActedItem = () => transcriptItem({ type: 'function_call', name: 'shel
 const supersedeNote = result => { try { return JSON.parse(result.stdout).hookSpecificOutput?.additionalContext ?? null } catch { return null } }
 const typedPrompt = (f, turn = 'mailbox-turn') => f.call('codex', 'UserPromptSubmit', { transcript_path: f.transcript, turn_id: turn, prompt: 'Synthetic: use green instead' })
 
-test('a person\'s prompt right after a handed-over answer adds the note and settles the answer Replaced', async () => stopFixture(async f => {
-  const reason = handedOver(await stepEndOrDeferred(f))
-  assert.ok(reason)
-  appendFileSync(f.transcript, hookPromptItem(reason))
-  const typed = typedPrompt(f)
-  assert.equal(typed.status, 0, typed.stderr)
-  assert.equal(supersedeNote(typed), EN.messagesSupersedeNote, typed.stdout)
-  assert.deepEqual([stopMessage(f).status, stopMessage(f).error], ['rejected', 'REPLACED'])
-  // Its ACK claim is spent: the next Stop reads nothing for it.
-  assert.deepEqual(stopClaimFiles(f), [])
-}))
-
-test('a person\'s prompt after the model has acted on the answer adds no note', async () => stopFixture(async f => {
-  const reason = handedOver(await stepEndOrDeferred(f))
-  assert.ok(reason)
-  appendFileSync(f.transcript, hookPromptItem(reason) + modelActedItem())
-  const typed = typedPrompt(f)
-  assert.equal(typed.status, 0, typed.stderr)
-  assert.equal(supersedeNote(typed), null, typed.stdout)
-  // The model had the answer and acted on it: it stays Delivered, and the page says the person also typed later.
-  assert.deepEqual([stopMessage(f).status, stopMessage(f).typedLater], ['accepted', true])
-}))
-
-test('a queued prompt in the next turn adds no note', async () => stopFixture(async f => {
-  const reason = handedOver(await stepEndOrDeferred(f))
-  assert.ok(reason)
-  appendFileSync(f.transcript, hookPromptItem(reason))
-  // Tab queues the prompt for the next turn, which starts with a turn id of its own.
-  const queued = typedPrompt(f, 'next-turn')
-  assert.equal(queued.status, 0, queued.stderr)
-  assert.equal(supersedeNote(queued), null, queued.stdout)
-  assert.equal(stopMessage(f).status, 'accepted')
-  assert.equal(stopMessage(f).typedLater, undefined)
-  // The control: in that next turn, a message handed over at its Stop and typed over at once is replaced.
-  await queueStop(f, 'hook-mailbox-next')
-  const next = handedOver(await hookOrDeferred(() => stepEnd(f, { turn_id: 'next-turn' }), result => handedOver(result) !== null))
-  assert.ok(next?.includes('Synthetic hook-mailbox-next'), next)
-  appendFileSync(f.transcript, modelActedItem() + hookPromptItem(next))
-  const typed = typedPrompt(f, 'next-turn')
-  assert.equal(supersedeNote(typed), EN.messagesSupersedeNote, typed.stdout)
-  assert.equal(stopMessage(f, 'hook-mailbox-next').error, 'REPLACED')
-  assert.equal(stopMessage(f).status, 'accepted')
-}))
-
-test('a prompt hook reads only the session\'s own history file, so the same lines under another session\'s name replace nothing', async () => stopFixture(async f => {
-  const reason = handedOver(await stepEndOrDeferred(f))
-  assert.ok(reason)
-  appendFileSync(f.transcript, hookPromptItem(reason))
-  // The same lines in a file named for another session: the hook never opens it, so nothing is replaced.
-  const other = join(dirname(f.transcript), 'rollout-2026-11-26T00-00-00-synthetic-other-session.jsonl')
-  writeFileSync(other, readFileSync(f.transcript, 'utf8'))
-  const elsewhere = f.call('codex', 'UserPromptSubmit', { transcript_path: other, turn_id: 'mailbox-turn', prompt: 'Synthetic: use green instead' })
-  assert.equal(elsewhere.status, 0, elsewhere.stderr)
-  assert.equal(supersedeNote(elsewhere), null, elsewhere.stdout)
-  assert.deepEqual([stopMessage(f).status, stopMessage(f).typedLater], ['accepted', undefined])
-  // The control: the same prompt naming the session's own file replaces the answer.
-  const typed = typedPrompt(f)
-  assert.equal(typed.status, 0, typed.stderr)
-  assert.equal(supersedeNote(typed), EN.messagesSupersedeNote, typed.stdout)
-  assert.equal(stopMessage(f).error, 'REPLACED')
+// Only an answer a Stop hook waited for can be replaced. A message a Stop hands over without waiting, another agent's or a
+// board message that answers no question, stays Delivered when the person types at once, and no note is added.
+test('a message handed over at a Stop that did not wait stays Delivered when the person types at once, with no note', async () => stopFixture(async f => {
+  for (const id of ['hook-mailbox-message', 'hook-mailbox-peer']) {
+    // Queued only now, so the prompt hook below has nothing else to hand over at its turn start.
+    if (id === 'hook-mailbox-peer') await queueStop(f, id, 'claude:synthetic-peer')
+    const reason = handedOver(await stepEndOrDeferred(f))
+    assert.ok(reason?.includes(id === 'hook-mailbox-peer' ? 'Synthetic hook-mailbox-peer' : 'Synthetic mailbox payload'), reason)
+    appendFileSync(f.transcript, hookPromptItem(reason))
+    const typed = typedPrompt(f)
+    assert.equal(typed.status, 0, typed.stderr)
+    assert.equal(supersedeNote(typed), null, typed.stdout)
+    assert.deepEqual([stopMessage(f, id).status, stopMessage(f, id).error, stopMessage(f, id).typedLater], ['accepted', '', undefined], id)
+  }
 }))
 
 // A board in this process: the hook finds it by the messages folder's lock and owner files, as it finds a real one, and the
@@ -1706,6 +1660,85 @@ test('a Stop with a live door, an unlisted Codex version or an older board does 
     writeFileSync(owner, saved)
     await new Promise(done => older.close(done))
   }
+}))
+
+// A Stop hook that has taken its first look at the mailbox: the board renews the mailbox at that take and the wait starts right
+// after, so an answer pressed from here on is handed over by the wait, not by that first take.
+const waitingStop = async (f, input = {}) => {
+  const boxes = () => { try { return JSON.stringify(f.state().mailboxes) } catch { return null } }
+  const before = boxes()
+  const stop = f.stopAsync({}, 60_000, input)
+  const until = Date.now() + 15_000
+  while (boxes() === before && stop.isRunning() && Date.now() < until) await hPause(50)
+  await hPause(300)
+  assert.ok(stop.isRunning(), 'the Stop hook waits')
+  return stop
+}
+// The person's prompt in the same window, by the same hook as a child of this process, so the board here can answer it.
+const typedAsync = (f, turn = H_TURN) => f.stopAsync({}, 60_000, { hook_event_name: 'UserPromptSubmit', turn_id: turn, prompt: 'Synthetic: use green instead' }).done
+// The answer the wait handed over, written into the transcript as Codex writes the hook's prompt.
+const waitedAnswer = async (f, id, turn = H_TURN, answers = 'synthetic-question') => {
+  const stop = await waitingStop(f, turn === H_TURN ? {} : { turn_id: turn })
+  const pressed = await f.post('/api/messages/send', { id, target: f.mailboxId('codex', session), turn: 'session', text: `Synthetic ${id}`, answers, hostTurn: turn })
+  assert.equal(pressed.status, 200, JSON.stringify(pressed.body))
+  const result = await stop.done
+  const reason = handedOver(result)
+  assert.ok(reason?.includes(`Synthetic ${id}`), result.stdout + result.stderr)
+  return reason
+}
+
+test('a person\'s prompt right after a handed-over answer adds the note and settles the answer Replaced', async () => waitFixture(async f => {
+  assert.equal((await f.focus(true)).status, 200)
+  appendFileSync(f.transcript, hookPromptItem(await waitedAnswer(f, 'AB-H-REPLACED')))
+  const typed = await typedAsync(f)
+  assert.equal(typed.status, 0, typed.stderr)
+  assert.equal(supersedeNote(typed), EN.messagesSupersedeNote, typed.stdout)
+  assert.deepEqual([stopMessage(f, 'AB-H-REPLACED').status, stopMessage(f, 'AB-H-REPLACED').error], ['rejected', 'REPLACED'])
+  // Its ACK claim is spent: the next Stop reads nothing for it.
+  assert.deepEqual(stopClaimFiles(f), [])
+}))
+
+test('a person\'s prompt after the model has acted on the answer adds no note', async () => waitFixture(async f => {
+  assert.equal((await f.focus(true)).status, 200)
+  appendFileSync(f.transcript, hookPromptItem(await waitedAnswer(f, 'AB-H-ACTED')) + modelActedItem())
+  const typed = await typedAsync(f)
+  assert.equal(typed.status, 0, typed.stderr)
+  assert.equal(supersedeNote(typed), null, typed.stdout)
+  // The model had the answer and acted on it: it stays Delivered, and the page says the person also typed later.
+  assert.deepEqual([stopMessage(f, 'AB-H-ACTED').status, stopMessage(f, 'AB-H-ACTED').typedLater], ['accepted', true])
+}))
+
+test('a queued prompt in the next turn adds no note', async () => waitFixture(async f => {
+  assert.equal((await f.focus(true)).status, 200)
+  appendFileSync(f.transcript, hookPromptItem(await waitedAnswer(f, 'AB-H-TAB')))
+  // Tab queues the prompt for the next turn, which starts with a turn id of its own.
+  const queued = await typedAsync(f, 'next-turn')
+  assert.equal(queued.status, 0, queued.stderr)
+  assert.equal(supersedeNote(queued), null, queued.stdout)
+  assert.equal(stopMessage(f, 'AB-H-TAB').status, 'accepted')
+  assert.equal(stopMessage(f, 'AB-H-TAB').typedLater, undefined)
+  // The control: in that next turn, an answer its wait handed over and the person typed over at once is replaced.
+  appendFileSync(f.transcript, modelActedItem() + hookPromptItem(await waitedAnswer(f, 'AB-H-NEXT', 'next-turn', 'synthetic-question-2')))
+  const typed = await typedAsync(f, 'next-turn')
+  assert.equal(supersedeNote(typed), EN.messagesSupersedeNote, typed.stdout)
+  assert.equal(stopMessage(f, 'AB-H-NEXT').error, 'REPLACED')
+}))
+
+test('a prompt hook reads only the session\'s own history file, so the same lines under another session\'s name replace nothing', async () => waitFixture(async f => {
+  assert.equal((await f.focus(true)).status, 200)
+  appendFileSync(f.transcript, hookPromptItem(await waitedAnswer(f, 'AB-H-OTHER')))
+  // The same lines in a file named for another session: the hook never opens it, so nothing is replaced.
+  const other = join(dirname(f.transcript), 'rollout-2026-11-28T00-00-00-synthetic-other-session.jsonl')
+  writeFileSync(other, readFileSync(f.transcript, 'utf8'))
+  const elsewhere = await f.stopAsync({}, 60_000, { hook_event_name: 'UserPromptSubmit', transcript_path: other, prompt: 'Synthetic: use green instead' }).done
+  assert.equal(elsewhere.status, 0, elsewhere.stderr)
+  assert.equal(supersedeNote(elsewhere), null, elsewhere.stdout)
+  assert.deepEqual([stopMessage(f, 'AB-H-OTHER').status, stopMessage(f, 'AB-H-OTHER').typedLater], ['accepted', undefined])
+  // The control: the same prompt naming the session's own file replaces the answer.
+  const typed = await typedAsync(f)
+  assert.equal(typed.status, 0, typed.stderr)
+  assert.equal(supersedeNote(typed), EN.messagesSupersedeNote, typed.stdout)
+  assert.equal(stopMessage(f, 'AB-H-OTHER').error, 'REPLACED')
 }))
 
 test('a live hub takes hook mailbox calls over loopback and the hook does not write the store itself', async () => mailboxFixture(async f => {

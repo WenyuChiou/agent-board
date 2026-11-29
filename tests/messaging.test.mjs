@@ -893,6 +893,22 @@ test('a later ACK does not change a Replaced answer', () => answerHub(hub => {
   assert.equal(hStatus(after, now + 9, EN).line, EN.statusReplaced)
 }))
 
+// A wait hands over board answers to questions only, so only those can be replaced. A board message that answers nothing,
+// handed over at a Stop that did not wait, stays Delivered whatever a later prompt hook says.
+test('a replace for a board message that answers no question changes nothing', () => answerHub(hub => {
+  const now = Date.now()
+  hTurn(hub, 'turn-1', now)
+  hub.act('send', { id: 'AB-H-PLAIN', target: mailboxId('codex', 'answer-session'), turn: 'session', text: 'words AB-H-PLAIN' }, now + 1)
+  const taken = hub.act('mailbox-turn', { ...H_AGENT, hostTurn: 'turn-1', stepEnd: true, ref: 'a1b2c3d4e5f6' }, now + 2).message
+  assert.equal(taken?.id, 'AB-H-PLAIN')
+  const owner = { agent: 'codex', session: 'answer-session', id: taken.id, nonce: taken.nonce }
+  hub.act('mailbox-accept', owner, now + 3)
+  hub.act('mailbox-replace', owner, now + 4)
+  hub.act('mailbox-typed', owner, now + 5)
+  const after = hSaved(hub, 'AB-H-PLAIN', now + 6)
+  assert.deepEqual([after.status, after.error, after.typedLater], ['accepted', '', undefined])
+}))
+
 test('an answer handed at turn start refuses a second answer to the same question until the session reports again', () => {
   const now = Date.now()
   // A report from before the hand-out says nothing of the answer.
