@@ -458,7 +458,47 @@ test('an OpenClaw session card offers Send when idle, never while working or end
     const text = routeText('reopen', true, 'openclaw', s, 'idle', undefined, SURFACE_IDS.cli)
     assert.equal(text, s.serveLineReopenOpenClaw)
     assert.notEqual(text, s.serveLineReopen('OpenClaw'))
+    // The owner asked for fewer words and no AI names in these sentences (PR #2042).
+    assert.ok(!text.includes('OpenClaw'), text)
   }
   assert.match(EN.serveLineReopenOpenClaw, /background/)
   assert.match(EN.serveLineReopenOpenClaw, /open/)
+})
+
+// Live run 2026-11-29 (owner, PR #2042): a first OpenClaw turn took about 85 s. While the receiver it said `starting` to
+// still holds the session's connection, that turn is running, so the card reads Delivered past the 20-second clock, not
+// Unsure. A claim it never said `starting` for, a connection that lapsed, or a message on another route keeps the clock.
+test('while the OpenClaw receiver runs a turn past the 20-second clock, the card reads Delivered, not Unsure, until it lets go (#2039)', async () => {
+  const { rowReceipt } = await import('../hooks/serve.ts')
+  const { shownMessages } = await import('../hooks/queued-store.ts')
+  for (const s of [EN, ZH_TW, ZH_CN]) {
+    const now = Date.now()
+    const claimed = now - 25_000
+    const taken = (over = {}) => [{ id: 'AB-OPENCLAW-9', target: 'c-openclaw', turn: 'session', from: 'board', to: `openclaw:${SESSION}`, text: 'Teal', hash: '0'.repeat(64), origin: 'local', status: 'uncertain', updated: claimed, reply: '', error: '', hops: 1, claimed, line: 'reopen', surface: SURFACE_IDS.cli, ...over }]
+    const shown = (messages, expires = now + 60_000) => {
+      const connections = [{ id: 'c-openclaw', agent: 'openclaw', session: SESSION, surface: SURFACE_IDS.cli, turn: 'session', scope: 'session', expires }]
+      return rowReceipt('openclaw', SESSION, shownMessages({ messages, mailboxes: [] }), now, s, undefined, undefined, connections).receipt?.shown
+    }
+    assert.equal(shown(taken())?.state, 'delivered')
+    for (const over of [{ awaitsStart: true }, { line: 'now' }]) assert.equal(shown(taken(over))?.state, 'unsure', JSON.stringify(over))
+    assert.equal(shown(taken(), now - 1)?.state, 'unsure', 'a lapsed connection')
+  }
+})
+
+// Live run 2026-11-29: the queued line said the Codex app's words ("once the app quits") for an OpenClaw session, which has
+// no app to quit. It says the turn runs in the background; a Codex app message keeps its own words.
+test('a queued answer to an OpenClaw session says it runs in the background, and a Codex app one keeps "once the app quits", in every language (#2039)', async () => {
+  const { messageStatus } = await import('../hooks/message-status.ts')
+  for (const s of [EN, ZH_TW, ZH_CN]) {
+    const now = Date.now()
+    const queued = to => messageStatus({ id: 'AB-Q-1', to, target: 'c-1', status: 'queued', updated: now, claimed: 0, reply: '', error: '', line: 'reopen' }, now, s)
+    const openclaw = queued(`openclaw:${SESSION}`)
+    assert.equal(openclaw?.state, 'queued')
+    assert.ok(openclaw.line.includes(s.statusWhenBackground), openclaw.line)
+    assert.ok(!openclaw.line.includes(s.statusWhenReopen), openclaw.line)
+    const codex = queued('codex:11111111-2222-4333-8444-555555555555')
+    assert.ok(codex?.line.includes(s.statusWhenReopen), codex?.line)
+    assert.notEqual(s.statusWhenBackground, s.statusWhenReopen)
+  }
+  assert.match(EN.statusWhenBackground, /background/)
 })
