@@ -5778,7 +5778,9 @@ test("a task's own options survive a re-ask, with or without ask", () => {
   const withEmptyAsk = applyTaskCreate(base, { subject: 'Which storage?', metadata: { waiting: 'you', ask: 'choose', options: [] } }, '1', AT_1277)
   const reAskedEmptyAsk = markAsked(withEmptyAsk, 'Which storage?')
   expect(reAskedEmptyAsk.tasks[0]?.options).toEqual([])
-  expect(upsertAutoBlock('', reAskedEmptyAsk, STRINGS.en)).not.toContain('options=')
+  // The refusal is written as an empty options line (#1500): without it, a reader
+  // without the mirror would guess the choices from the words.
+  expect(upsertAutoBlock('', reAskedEmptyAsk, STRINGS.en)).toContain('<!-- options=[] -->')
 
   const withoutAsk = applyTaskCreate(base, { subject: 'Which database should I use?', metadata: { waiting: 'you', options: ownOpts } }, '1', AT_1277)
   const reAskedNew = markAsked(withoutAsk, 'Which database should I use?')

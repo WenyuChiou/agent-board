@@ -13,6 +13,7 @@ const { emptyQuestions, observeQuestions } = await import('../hooks/questions.ts
 const { parseProgress } = await import('../hooks/parse.ts')
 const { buildView } = await import('../hooks/view.ts')
 const { putCodexBlock } = await import('../hooks/codex.ts')
+const { renderAutoBlock } = await import('../hooks/blocks.ts')
 const { answersOf, boardItems } = await import('../hooks/board.ts')
 const { serveModel } = await import('../hooks/serve.ts')
 const { ZH_TW } = await import('../hooks/i18n.ts')
@@ -126,6 +127,8 @@ test('a guessed list of ten or with a bad entry offers no buttons, not nine (#15
   const badMid = `A, ${'B'.repeat(121)}, C, or D?`
   assert.deepEqual(guessBinding('', badMid, '')?.options, [])
   assert.deepEqual(askOf(badMid, '', { guessed: guessBinding('', badMid, '') }), { kind: 'reply', options: [], command: null, link: null })
+  // A refused list stays refused under a stated confirm kind: no yes and no.
+  assert.deepEqual(askOf(ten, '', { guessed: guessBinding('', ten, ''), ask: 'confirm' }), { kind: 'reply', options: [], command: null, link: null })
 })
 
 test('re-asking the same words under a new revision does not revive old guessed buttons (#1500)', () => {
@@ -262,6 +265,14 @@ test('a TaskCreate with an explicitly empty options list offers no guessed butto
   const mine = view.waiting.find(item => item.key === 'mine::1')
   assert.equal(mine?.kind, 'reply')
   assert.deepEqual(mine?.options, [])
+  // A stated confirm kind does not revive a yes and no over the refusal, in the
+  // gate or on the pane.
+  assert.deepEqual(askOf(task.subject, task.why ?? '', { ask: 'confirm', guessed: task.guessed, producer: questionToken(task) }), { kind: 'reply', options: [], command: null, link: null })
+  const confirmed = applyTaskCreate(emptyMirror('abcdef01', 'demo', NOW), { subject: 'Postgres or SQLite?', metadata: { waiting: 'you', ask: 'confirm', options: [] } }, '1', NOW)
+  const confirmedView = buildView([], [], confirmed, NOW, 0, {}, ZH_TW, [], {}, emptyQuestions(), { retired: [], consumed: [] }, [])
+  const confirmedMine = confirmedView.waiting.find(item => item.key === 'mine::1')
+  assert.equal(confirmedMine?.kind, 'reply')
+  assert.deepEqual(confirmedMine?.options, [])
   // A later update that gives a real list clears the refusal: the list wins.
   const listed = applyTaskUpdate(mirror, { taskId: '1', metadata: { options: ['A', 'B'] } }, NOW)
   const listedView = buildView([], [], listed, NOW, 0, {}, ZH_TW, [], {}, emptyQuestions(), { retired: [], consumed: [] }, [])
@@ -274,4 +285,18 @@ test('an explicit list always suppresses a guessed binding, including a refused 
   const guessed = { producer: '', subject: 'Pick', note: 'Postgres or SQLite?', options: ['Postgres', 'SQLite'] }
   assert.deepEqual(askOf('Pick', 'Postgres or SQLite?', { options: ['A', 'B'], guessed }).options, ['A', 'B'])
   assert.deepEqual(askOf('Pick', 'Postgres or SQLite?', { options: [], guessed }), { kind: 'reply', options: [], command: null, link: null })
+})
+
+test('a refused step written to its block reads back with no guessed buttons (#1500)', () => {
+  const mirror = applyTaskCreate(emptyMirror('abcdef01', 'demo', NOW), { subject: 'Postgres or SQLite?', metadata: { waiting: 'you', options: [] } }, '1', NOW)
+  const text = renderAutoBlock(mirror, ZH_TW).join('\n')
+  // The refusal survives the file: the block carries the empty options line.
+  assert.equal(text.includes('<!-- options=[] -->'), true)
+  // Read back without the own mirror: the file-backed board shows the reply box,
+  // never the words' buttons.
+  const projects = parseProgress(text)
+  const view = buildView(projects, [], null, NOW, 0, {}, ZH_TW, [], {}, emptyQuestions(), { retired: [], consumed: [] }, [])
+  const row = view.waiting.find(item => item.text === 'Postgres or SQLite?')
+  assert.equal(row?.kind, 'reply')
+  assert.deepEqual(row?.options, [])
 })

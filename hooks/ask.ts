@@ -362,7 +362,9 @@ export const askOf = (
   if (isBound) {
     const options = wholeList(guessed.options) ?? []
     const said = kindOf(given.ask)
-    if (said !== null) return { kind: said, options, command, link }
+    // A present-but-empty binding is a refusal: it binds to the reply box whatever
+    // kind the agent stated, never to a yes and no.
+    if (said !== null && options.length >= 2) return { kind: said, options, command, link }
     if (WAIT.test(noteWords) || (noteWords === '' && WAIT.test(subjectWords))) return { kind: 'wait', options: [], command, link }
     return options.length >= 2 ? { kind: 'choose', options, command, link } : { kind: 'reply', options: [], command, link }
   }
