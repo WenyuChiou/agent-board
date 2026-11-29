@@ -14098,8 +14098,8 @@ test('automatic hook recovery gives up within its deadline while the lock is hel
     await waitForAutomaticRecovery(() => existsSync(recovery.pidFile) && pendingFiles(f).length === 1, () => 'the installed Stop hook must launch recovery for its queued metadata: ' + recoverySeen(f, recovery)())
     recoveryPid = Number(readFileSync(recovery.pidFile, 'utf8'))
     await waitForAutomaticRecovery(() => !isReporterAlive(recoveryPid), 'the bounded automatic helper must exit while the synthetic lock remains held')
-    // The helper has one 8 s deadline from the job's creation, gives each attempt up to 2 s and starts none with
-    // less than 0.4 s left (hooks/hook-recovery.ts). On a slow runner, attempts that each meet the held lock can
+    // The helper has one 8 s deadline from the job's creation, each attempt bounds its own work to 1.8 s from its
+    // start, and none starts with less than 0.4 s left (hooks/hook-recovery.ts). On a slow runner, attempts that each meet the held lock can
     // spend it in two (#1745). The promise is at most three, at least one, and then the manual-recovery log line.
     const attempts = readFileSync(recovery.attemptsFile, 'utf8')
     assert.match(attempts, /^(?:1\n){1,3}$/, `attempts made: ${JSON.stringify(attempts)}`)
