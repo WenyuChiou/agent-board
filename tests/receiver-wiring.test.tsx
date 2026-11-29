@@ -174,17 +174,18 @@ test('a reply typed during an unacknowledged board answer settles the question a
   expect(world.files.get(FILE) ?? '').not.toContain('- [?] Blue or green?')
 })
 
-const staysWaiting = (name: string, second: (question: string) => Record<string, unknown>, answer: string, isAborted: boolean) =>
-  test(name, async ($, on) => {
+// Each title is written out in its `test` call, so the case table and fail-first find it by name.
+const staysWaiting = (second: (question: string) => Record<string, unknown>, answer: string, isAborted: boolean) =>
+  async ($: Engine, on: On) => {
     const { world, clock } = await askedOnTheBoard($, on, second)
     await $.turn.complete({ answer, durationMs: 1, isAborted, turnId: 'd2', reason: 'answer' })
     await clock.advance(2100)
     expect(world.files.get(FILE) ?? '').toContain('- [?] Blue or green?')
-  })
-staysWaiting('a board message that answers no question leaves the question waiting after Claude acknowledges it', () => ({ id: 'AB-2', nonce: SECOND, prompt: ANSWER }), `ACK ${SECOND}\nNoted.`, false)
-staysWaiting('a board answer naming a question the ledger does not hold settles nothing', answering(`question:${'0'.repeat(64)}:9`), `ACK ${SECOND}\nNoted.`, false)
-staysWaiting('a board answer whose turn is stopped leaves the question waiting', question => answering(question)(), `ACK ${SECOND}\nBlue`, true)
-staysWaiting('a board answer Claude does not acknowledge leaves the question waiting', question => answering(question)(), 'Blue it is.', false)
+  }
+test('a board message that answers no question leaves the question waiting after Claude acknowledges it', staysWaiting(() => ({ id: 'AB-2', nonce: SECOND, prompt: ANSWER }), `ACK ${SECOND}\nNoted.`, false))
+test('a board answer naming a question the ledger does not hold settles nothing', staysWaiting(answering(`question:${'0'.repeat(64)}:9`), `ACK ${SECOND}\nNoted.`, false))
+test('a board answer whose turn is stopped leaves the question waiting', staysWaiting(question => answering(question)(), `ACK ${SECOND}\nBlue`, true))
+test('a board answer Claude does not acknowledge leaves the question waiting', staysWaiting(question => answering(question)(), 'Blue it is.', false))
 
 test('a busy session keeps its address and does not take a message until its turn ends', async ($, on) => {
   const world: World = { files: new Map(), mtime: 1, hasTasks: false }
