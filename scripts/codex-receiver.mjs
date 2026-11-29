@@ -200,7 +200,9 @@ export const readCodexClients = () => process.platform === 'win32' ? readWindows
 // answer or exit changes nothing. close() stops the helper and every read after it is refused. Linux and macOS read as before.
 const helperArgs = ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', '-']
 export const createCodexClientsReader = ({ platform = process.platform, shell = windowsShell(), args = helperArgs, limitMs = CLIENTS_LIMIT_MS, fallback = readWindowsClients, native = readCodexClients } = {}) => {
-  if (platform !== 'win32') return { read: () => Promise.resolve().then(() => native()), close: () => undefined }
+  // `onSend` is told when this read's query goes out, after the reads before it: a caller's limit counts from there.
+  const sendOf = options => { try { options?.onSend?.() } catch { /* The caller's own. */ } }
+  if (platform !== 'win32') return { read: (why, options) => Promise.resolve().then(() => { sendOf(options); return native() }), close: () => undefined }
   let helper = null, isClosed = false, isBroken = false, queue = Promise.resolve(), count = 0
   // Marks a helper as not heard any more and ends its process; its pending read, if any, is answered by the caller.
   const stop = one => { one.isDead = true; if (helper === one) helper = null; try { one.child.kill() } catch { /* Already gone. */ } }
@@ -251,8 +253,9 @@ export const createCodexClientsReader = ({ platform = process.platform, shell = 
     // A query whose Get-CimInstance fails still ends with its marker, after an AB_ERR line.
     one.child.stdin.write(`try { ${WINDOWS_QUERY} } catch { 'AB_ERR|' + $_ }; '${marker}'\n`)
   })
-  const readOnce = async () => {
+  const readOnce = async options => {
     if (isClosed) throw new Error('CLIENTS_CLOSED')
+    sendOf(options)
     if (isBroken) return fallback()
     for (let attempt = 0; ; attempt++) {
       if (helper === null) {
@@ -265,7 +268,7 @@ export const createCodexClientsReader = ({ platform = process.platform, shell = 
     }
   }
   return {
-    read: () => { const run = queue.then(readOnce, readOnce); queue = run.catch(() => undefined); return run },
+    read: (why, options) => { const once = () => readOnce(options); const run = queue.then(once, once); queue = run.catch(() => undefined); return run },
     close: () => {
       isClosed = true
       const one = helper
@@ -659,9 +662,16 @@ export const startCodexReceiver = ({
   const readClients = async why => {
     try {
       const rows = await new Promise((done, fail) => {
-        const timer = setTimeout(() => fail(new Error('CLIENTS_TIMEOUT')), CLIENTS_ASK_LIMIT_MS)
-        timer.unref?.()
-        Promise.resolve().then(() => readList(why)).then(value => { clearTimeout(timer); done(value) }, error => { clearTimeout(timer); fail(error) })
+        // The kept-open reader answers one read at a time, so a read's limit counts from when its query is sent, not from the
+        // call: one waiting behind a slow read is not given up on while it waits (#1898). Any other reader counts from the call.
+        let timer = null
+        const arm = () => {
+          if (timer !== null) return
+          timer = setTimeout(() => fail(new Error('CLIENTS_TIMEOUT')), CLIENTS_ASK_LIMIT_MS)
+          timer.unref?.()
+        }
+        if (reader === null || readList !== reader.read) arm()
+        Promise.resolve().then(() => readList(why, { onSend: arm })).then(value => { clearTimeout(timer); done(value) }, error => { clearTimeout(timer); fail(error) })
       })
       if (!Array.isArray(rows)) throw new Error('CLIENTS_UNKNOWN')
       const found = terminalClients(rows, platform)
