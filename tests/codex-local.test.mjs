@@ -17,6 +17,7 @@ import { reporterPs1, reporterSh } from '../hooks/hook-reporters.ts'
 import { deliveryText } from '../hooks/messaging.ts'
 import { EN } from '../hooks/strings-en.ts'
 import { ZH_TW } from '../hooks/i18n.ts'
+import { ZH_CN } from '../hooks/strings-zh-cn.ts'
 import { HOOK_INPUT_TIMEOUT, REPORT_TOOL_REPLY, hookBootstrap, hookGuardSource, hookWorker } from '../hooks/hook-safety.ts'
 import { classifierDiagnostic, observeClassifier } from './fixtures/classifier-diagnostic.mjs'
 import { RELEASE_0_20_5 } from './fixtures/released.ts'
@@ -2046,6 +2047,8 @@ test('the Codex hook definitions the installer writes stay exactly as pinned, so
   assert.equal(applied.status, 0, applied.stderr)
   const { hooks } = JSON.parse(readFileSync(f.hooks, 'utf8'))
   assert.deepEqual(Object.keys(hooks), Object.keys(CODEX_HOOK_DEFINITIONS))
+  // The Stop status line is part of the definition, so every language's string table holds the same English words.
+  assert.deepEqual([EN, ZH_TW, ZH_CN].map(table => table.codexStopStatus), Array(3).fill(CODEX_HOOK_DEFINITIONS.Stop.statusMessage))
   const local = text => text.split(f.home).join('<HOME>').replaceAll('\\', '/')
   for (const [event, pinned] of Object.entries(CODEX_HOOK_DEFINITIONS)) {
     const groups = hooks[event]
