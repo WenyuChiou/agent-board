@@ -13,7 +13,7 @@ import type { Strings } from '../hooks/i18n.ts'
 import type { CodexMeta } from '../hooks/runs.ts'
 import { hookMailbox, waitForAnswer } from './board-messaging.ts'
 import { antigravityInputIsIn, antigravityReplyFirstLines, antigravityTranscriptSize } from './antigravity-meta.ts'
-import { readSessionMeta } from './codex-history.ts'
+import { isSessionHistoryFile, readSessionMeta } from './codex-history.ts'
 import { defaultMessagesDirectory } from './runtime-folder.ts'
 
 type Json = Record<string, unknown>
@@ -56,8 +56,9 @@ const readAckClaims = (files: string[], readLocal: (file: string) => string | nu
 // True when the claims were saved (or, with none left, removed); false when neither folder took them.
 // The last part of a Codex transcript, as whole JSONL lines: enough to hold a turn's hand-over and what came after it (#1840).
 const TRANSCRIPT_TAIL_BYTES = 262_144
-const transcriptTail = (path: unknown): string[] | null => {
-  if (typeof path !== 'string' || path === '') return null
+// Only the session's own history file is read, by the name rule its first record's readers use (scripts/codex-history.ts).
+const transcriptTail = (path: unknown, session: string): string[] | null => {
+  if (typeof path !== 'string' || path === '' || !isSessionHistoryFile(path, session)) return null
   let fd: number | undefined
   try {
     fd = openSync(path, 'r')
@@ -307,7 +308,7 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
         const ackFiles = ackClaimsFiles(root, messages, hash(`${agent}:${session}`), 'codex-acks')
         const claims = readAckClaims(ackFiles, readLocal)
         const claim = claims.findLast(one => one.turn === turnId && one.matched !== true)
-        const lines = claim === undefined ? null : transcriptTail(raw.transcript_path)
+        const lines = claim === undefined ? null : transcriptTail(raw.transcript_path, session)
         const isAdjacent = claim === undefined || lines === null ? null : isAdjacentToHandover(lines, claim.nonce)
         if (claim !== undefined && isAdjacent === true) {
           try {

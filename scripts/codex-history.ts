@@ -14,15 +14,21 @@ const object = (value: unknown): Record<string, unknown> => {
 // with exactly this session's id after the time, so another session's file, or any other file a
 // hook names, is never read. The file is read in pieces of 4 KiB until the piece that holds the
 // first line break, so up to 4 KiB after that break is read into memory with it; only the bytes
-// before the break are decoded, and of that record only four fields are kept (readSessionMeta), or only
+// before the break are decoded, and of that record only five fields are kept (readSessionMeta), or only
 // its folder (readSessionFolder): the first record is decoded whole and everything else is dropped, and no text from the rest of the
-// file is ever decoded, looked at or kept. A path that is not the session's history file, or a
+// file is decoded here. The one other reader is the Codex prompt hook's check after a board answer handed over in its turn
+// (#1840, transcriptTail in scripts/hook-delivery.ts): it reads the file's last 256 KiB, under the same name rule, and keeps
+// only whether the model did anything after that answer. A path that is not the session's history file, or a
 // record that is not readable, gives null and the session keeps its default.
 const SESSION_FILE_TIME = /^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-/
+// Whether `path` names this session's own history file: rollout-<time>-<session id>.jsonl, with exactly this session's id.
+export const isSessionHistoryFile = (path: string, session: string): boolean => {
+  const name = basename(path)
+  return SESSION_FILE_TIME.test(name) && name.replace(SESSION_FILE_TIME, '') === `${session}.jsonl`
+}
 // The first record's payload, read as above; only the two readers below look at it, and each keeps only its own fields.
 const firstPayload = (path: string, session: string): Record<string, unknown> | null => {
-  const name = basename(path)
-  if (!SESSION_FILE_TIME.test(name) || name.replace(SESSION_FILE_TIME, '') !== `${session}.jsonl`) return null
+  if (!isSessionHistoryFile(path, session)) return null
   let fd: number | undefined
   try {
     fd = openSync(path, 'r')

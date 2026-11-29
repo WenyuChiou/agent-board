@@ -1536,6 +1536,24 @@ test('a queued prompt in the next turn adds no note', async () => stopFixture(as
   assert.equal(stopMessage(f).status, 'accepted')
 }))
 
+test('a prompt hook reads only the session\'s own history file, so the same lines under another session\'s name replace nothing', async () => stopFixture(async f => {
+  const reason = handedOver(await stepEndOrDeferred(f))
+  assert.ok(reason)
+  appendFileSync(f.transcript, hookPromptItem(reason))
+  // The same lines in a file named for another session: the hook never opens it, so nothing is replaced.
+  const other = join(dirname(f.transcript), 'rollout-2026-11-26T00-00-00-synthetic-other-session.jsonl')
+  writeFileSync(other, readFileSync(f.transcript, 'utf8'))
+  const elsewhere = f.call('codex', 'UserPromptSubmit', { transcript_path: other, turn_id: 'mailbox-turn', prompt: 'Synthetic: use green instead' })
+  assert.equal(elsewhere.status, 0, elsewhere.stderr)
+  assert.equal(supersedeNote(elsewhere), null, elsewhere.stdout)
+  assert.deepEqual([stopMessage(f).status, stopMessage(f).typedLater], ['accepted', undefined])
+  // The control: the same prompt naming the session's own file replaces the answer.
+  const typed = typedPrompt(f)
+  assert.equal(typed.status, 0, typed.stderr)
+  assert.equal(supersedeNote(typed), EN.messagesSupersedeNote, typed.stdout)
+  assert.equal(stopMessage(f).error, 'REPLACED')
+}))
+
 // A board in this process: the hook finds it by the messages folder's lock and owner files, as it finds a real one, and the
 // test plays the page (its focus) and the press. The transcript names Codex CLI 0.167.0, the version the wait was measured on.
 const H_TURN = 'mailbox-turn'
