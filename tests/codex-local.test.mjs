@@ -10843,6 +10843,24 @@ test('#2047 an OpenClaw turn that ends on a question shows that question, and no
   for (const words of ['synthetic-secret-eta', 'synthetic-secret-theta']) assert.ok(!kept().includes(words), words)
 }))
 
+test('#2047 an OpenClaw stop queued behind a busy board keeps only the closing question and replays it', () => fixture(f => {
+  assert.equal(f.install('--agent', 'openclaw', '--apply').status, 0)
+  const id = 'synthetic-openclaw-queued-question'
+  const event = (name, extra = {}, env) => f.command(['--codex-event', '--agent', 'openclaw'], { session_id: id, turn_id: 'queued-run', hook_event_name: name, prompt_submitted: false, ...extra }, env)
+  assert.equal(event('UserPromptSubmit').status, 0)
+  const locked = lockedProgress(f)
+  const queued = event('Stop', { last_assistant_message: 'SYNTHETIC-PRIVATE-QUEUED\n\nKeep this choice?' }, locked.env)
+  assert.equal(queued.status, 0, queued.stderr)
+  const files = pendingFiles(f)
+  assert.equal(files.length, 1)
+  const contents = readFileSync(join(f.root, 'pending', files[0]), 'utf8')
+  assert.equal(JSON.parse(contents).payload.question, 'Keep this choice?')
+  assert.ok(!contents.includes('SYNTHETIC-PRIVATE-QUEUED'))
+  unlinkSync(locked.marker)
+  assert.equal(f.command(['--agent-status', '--agent', 'grok', '--state', 'working'], { sessionId: 'synthetic-grok-other-session' }).status, 0)
+  assert.match(readFileSync(f.progress, 'utf8'), /- \[\?\] Keep this choice\?/)
+}))
+
 test('a report from a folder binds to an openclaw record that holds the folder and refuses one that does not', () => fixture(f => {
   f.install('--agent', 'openclaw', '--apply')
   const cwd = join(f.home, 'demo')
