@@ -26,7 +26,7 @@ import type { LocalAgent } from '../hooks/local-agents'
 import type { AgentClaim } from '../hooks/session-liveness'
 import { deepseekLocalPlugin, deepseekPatch, openclawLocalPlugin } from '../hooks/portable-agents'
 import { BACKGROUND_TURN_ENV, HOOK_ACCEPTS_ENV, HOOK_SESSION_ENV, HOOK_VERSION, hookWorker, hostHookTimeout } from '../hooks/hook-safety'
-import { discoverCodexBinary, inspectCodexConfigToml, trustCodex } from './codex-host'
+import { codexVersionOfError, discoverCodexBinary, inspectCodexConfigToml, trustCodex } from './codex-host'
 import { withLocalLock } from './local-lock'
 import { installControlRoot, withInstallLock } from './install-control'
 import { ConnectTransaction } from './connect-transaction'
@@ -2310,7 +2310,10 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         trustNow = read.hooks.every(hook => hook.trust === 'trusted')
         codexVersion = read.codexVersion
       }
-    } catch { trustNow = 'unknown' }
+    } catch (error) {
+      trustNow = 'unknown'
+      codexVersion = codexVersionOfError(error)
+    }
   }
   // Whether this board approved the hooks before, so an update tells an approval the person revoked from one never given
   // (#1314). A record from before this field says neither, and an update treats that as revoked.
@@ -2435,17 +2438,21 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     const explicitBin = flag('--codex-bin')
     const executable = installed && agent === 'codex' ? (explicitBin ?? discoverCodexBinary()) : undefined
     let host: { hooks: { trust: string }[]; codexVersion: string | null } | null = null
+    // The version Codex named, kept when only its hook check failed afterwards (#2038).
+    let codexVersion: string | null | undefined
     if (executable) {
       if (explicitBin) {
         host = await trustCodex(executable, config, manifest.groups, false)
       } else {
         try {
           host = await trustCodex(executable, config, manifest.groups, false)
-        } catch {
+        } catch (error) {
           host = null
+          codexVersion = codexVersionOfError(error)
         }
       }
     }
+    if (host) codexVersion = host.codexVersion
     let hooksTrusted: boolean | 'unknown' = 'unknown'
     if (agent === 'hermes' && installed) hooksTrusted = hermesTrust()
     if (host) {
@@ -2480,7 +2487,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     const isSkillOnly = reportHook === 'none' && skills.some(file => readLocal(file) !== null)
     const result = { ...plan, installed, ready: installed && lifecycleCapability(agent) !== 'adapter-pending', connected: 'unverified', hooksTrusted, reportHook,
       // What the Codex this check reached names itself, against the version messages from the board need (#2038).
-      ...(host ? { codexVersion: host.codexVersion, codexLeast: CODEX_LEAST_VERSION } : {}), ...(isSkillOnly ? { problem: s.setupAgent(s.agentNames[agent] ?? agent, [s.setupSkillOnly]) } : {}), notice: s.codexDoctor }
+      ...(codexVersion === undefined ? {} : { codexVersion, codexLeast: CODEX_LEAST_VERSION }), ...(isSkillOnly ? { problem: s.setupAgent(s.agentNames[agent] ?? agent, [s.setupSkillOnly]) } : {}), notice: s.codexDoctor }
     if (args.includes('--json')) output(result)
     // Name the Codex this check just reached: on Windows, command -v and where.exe's first line can be an npm shim that cannot start.
     else {

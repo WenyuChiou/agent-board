@@ -6055,7 +6055,7 @@ rl.on('line', line => {
         eventName: item.event,
         command: item.command,
         key: 'hook-' + i,
-        enabled: true,
+        enabled: !(state.disabled && i === 0),
         currentHash: 'sha256:' + 'a'.repeat(64),
         trustStatus: state.trusted ? 'trusted' : 'untrusted'
       }));
@@ -6182,6 +6182,30 @@ test('setup\'s Codex line names the version Codex gives against 0.169.0, and say
       if (lang === 'en') assert.equal(line, `Codex: ${s.setupSummary.ready}; ${said}`)
     }
   }
+}))
+
+// Codex answers initialize, and only its hook check fails (a board hook turned off in /hooks): the doctor and setup still
+// name the version it gave, so an older Codex is still told to update (#2038, Greptile on PR #2043).
+test('the Codex doctor and setup keep the version Codex named when its hook check fails (#2038)', { skip: process.platform === 'win32' && 'the doctor finds Codex on the PATH only as a native .exe or an npm shim on Windows' }, () => fixture(f => {
+  assert.equal(setupAgent(f, '--lang', 'en', '--agent', 'codex', '--apply').status, 0)
+  const bin = join(f.home, 'bin')
+  mkdirSync(bin, { recursive: true })
+  const { stateFile, mockServerScript } = mockCodexServer(f, 'codex_cli_rs/0.167.0 (synthetic)')
+  writeFileSync(join(bin, 'codex'), mockServerScript, { mode: 0o755 })
+  writeFileSync(stateFile, JSON.stringify({ trusted: true, disabled: true }))
+  const pathKey = Object.keys(f.env).find(key => key.toLowerCase() === 'path') ?? 'PATH'
+  const withBinOnPath = { [pathKey]: [bin, f.env[pathKey]].filter(Boolean).join(delimiter) }
+  const old = EN.localSummary.codexVersionOld('0.167.0', '0.169.0')
+  const json = f.command(['--codex-doctor', '--json'], undefined, withBinOnPath)
+  assert.equal(json.status, 0, json.stderr)
+  // The hook check failed, so trust comes from config.toml as before, never true; the version stays.
+  assert.deepEqual([JSON.parse(json.stdout).hooksTrusted === true, JSON.parse(json.stdout).codexVersion], [false, '0.167.0'])
+  const plain = f.command(['--codex-doctor', '--lang', 'en'], undefined, withBinOnPath)
+  assert.ok(plain.stdout.split('\n').includes(old), plain.stdout)
+  const preview = setupAgent(f, '--lang', 'en', '--agent', 'codex', '--codex-bin', join(bin, 'codex'))
+  assert.equal(preview.status, 0, preview.stderr)
+  const said = EN.setupSummary.codexOld.replaceAll('{version}', '0.167.0').replaceAll('{least}', '0.169.0')
+  assert.ok(preview.stdout.split('\n').some(line => line.startsWith('Codex: ') && line.endsWith(`; ${said}`)), preview.stdout)
 }))
 
 test('--codex-doctor auto-discovers Codex on PATH and verifies hook trust', { skip: process.platform === 'win32' && 'Windows discovery requires native .exe' }, () => fixture(async f => {

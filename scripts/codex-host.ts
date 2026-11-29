@@ -8,6 +8,12 @@ type Json = Record<string, unknown>
 // The version a Codex names in its answer to `initialize` (`codex_cli_rs/0.169.0 (…)`), or null when it names none, read as
 // daemonVersionOf in scripts/codex-receiver.mjs reads it (#2038). Kept here so this module does not pull the receiver in.
 const codexVersionOf = (answer: Json): string | null => /\/(\d+\.\d+\.\d+)/.exec(String(answer.userAgent ?? ''))?.[1] ?? null
+// A trust read that fails after Codex answered `initialize` (a hook turned off, a shape this code does not know) carries the
+// version Codex named on its error, so the doctor and setup can still tell an older Codex to update. Undefined: no answer came.
+export const codexVersionOfError = (error: unknown): string | null | undefined => {
+  const version = (error as { codexVersion?: unknown } | null | undefined)?.codexVersion
+  return version === null || typeof version === 'string' ? version : undefined
+}
 type Hook = { key: string; currentHash: string; sourcePath: string; eventName: string; command: string; enabled: boolean; trustStatus: string }
 export type CodexHookIdentity = { event: string; command: string }
 export type CodexTrustObservation = { source: string; sourceHash: string; trusted: boolean; hooks: { event: string; key: string; hash: string; trust: string }[] }
@@ -279,9 +285,10 @@ export const trustCodex = async (executable: string, config: string, groups: Rec
   // Trust is written only for all seven; a read may cover fewer, the groups an update finds still installed (#1314).
   if (apply ? expected.length !== 7 : expected.length === 0 || expected.length > 7) throw new Error('SEVEN_OWNED_HOOKS_REQUIRED')
   const control = client(executable, undefined, undefined, undefined, dirname(resolve(config)))
+  // The version this Codex names, or null: the receiver delivers only from MIN_DAEMON_VERSION on (#2038). Undefined until it answers.
+  let codexVersion: string | null | undefined
   try {
-    // The version this Codex names, or null: the receiver delivers only from MIN_DAEMON_VERSION on (#2038).
-    const codexVersion: string | null = codexVersionOf(await control.initialize())
+    codexVersion = codexVersionOf(await control.initialize())
     const list = async (): Promise<Hook[]> => {
       const response = await control.request('hooks/list', { cwds: [process.cwd()] })
       return matchingHooks(response, config, expected)
@@ -301,5 +308,8 @@ export const trustCodex = async (executable: string, config: string, groups: Rec
     const checked = await list()
     if (checked.some(hook => hook.trustStatus !== 'trusted')) throw new Error('TRUST_NOT_CONFIRMED')
     return { ...plan, applied: true, trusted: checked.length, codexVersion }
+  } catch (error) {
+    if (codexVersion !== undefined && error !== null && typeof error === 'object') Object.assign(error, { codexVersion })
+    throw error
   } finally { control.close() }
 }
