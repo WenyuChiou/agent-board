@@ -1554,11 +1554,12 @@ const waitFixture = fn => mailboxFixture(async f => {
   const focus = (focused, visible = true) => post('/api/page-focus', { focused, visible }, { 'x-board-page': 'p-synthetic' })
   const press = (id, hostTurn = H_TURN) => post('/api/messages/send', { id, target: f.mailboxId('codex', session), turn: 'session', text: `Synthetic ${id}`, answers: 'synthetic-question', hostTurn })
   const children = new Set()
-  const stopAsync = (extra = {}, deadlineMs = 60_000, input = {}) => {
-    const child = spawn(process.execPath, [f.script, '--home', f.home, '--data-dir', f.root, '--progress-file', f.progress, '--agent', 'codex', '--codex-event', '--hook-deadline', String(Date.now() + deadlineMs)], { cwd: f.home, env: f.env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })
+  // `stdout` may be a file descriptor in place of the pipe, for a hook whose output cannot be written.
+  const stopAsync = (extra = {}, deadlineMs = 60_000, input = {}, stdoutTo = 'pipe') => {
+    const child = spawn(process.execPath, [f.script, '--home', f.home, '--data-dir', f.root, '--progress-file', f.progress, '--agent', 'codex', '--codex-event', '--hook-deadline', String(Date.now() + deadlineMs)], { cwd: f.home, env: f.env, windowsHide: true, stdio: ['pipe', stdoutTo, 'pipe'] })
     children.add(child)
     let stdout = '', stderr = ''
-    child.stdout.on('data', chunk => { stdout += chunk })
+    child.stdout?.on('data', chunk => { stdout += chunk })
     child.stderr.on('data', chunk => { stderr += chunk })
     const done = new Promise(resolve => child.once('close', status => { children.delete(child); resolve({ status, stdout, stderr }) }))
     child.stdin.end(JSON.stringify({ session_id: session, hook_event_name: 'Stop', turn_id: H_TURN, stop_hook_active: false, transcript_path: transcript, last_assistant_message: 'Synthetic question: blue or green?', ...extra, ...input }))
@@ -1691,6 +1692,27 @@ const waitedAnswer = async (f, id, turn = H_TURN, answers = 'synthetic-question'
   assert.ok(reason?.includes(`Synthetic ${id}`), result.stdout + result.stderr)
   return reason
 }
+
+// #2014 review (Greptile): the note goes out before the answer is settled Replaced. A prompt hook whose output cannot be
+// written (here a file opened for reading only, which makes the write fail and the hook stop) leaves the answer Delivered and
+// its ACK claim kept, so the board never says Codex was told to follow the typed message when it was not.
+test('a prompt hook whose note cannot be written leaves the handed-over answer Delivered and its claim kept', async () => waitFixture(async f => {
+  assert.equal((await f.focus(true)).status, 200)
+  appendFileSync(f.transcript, hookPromptItem(await waitedAnswer(f, 'AB-H-UNWRITTEN')) + itemCompletedEvent())
+  const readOnly = join(f.home, 'synthetic-read-only-stdout')
+  writeFileSync(readOnly, '')
+  const fd = openSync(readOnly, 'r')
+  try { await f.stopAsync({}, 60_000, { hook_event_name: 'UserPromptSubmit', turn_id: H_TURN, prompt: 'Synthetic: use green instead' }, fd).done }
+  finally { closeSync(fd) }
+  assert.deepEqual([stopMessage(f, 'AB-H-UNWRITTEN').status, stopMessage(f, 'AB-H-UNWRITTEN').error], ['accepted', ''])
+  assert.equal(stopClaimFiles(f).length, 1)
+  // The next prompt hook of the turn writes the note, and the answer is Replaced then.
+  const typed = await typedAsync(f)
+  assert.equal(typed.status, 0, typed.stderr)
+  assert.equal(supersedeNote(typed), EN.messagesSupersedeNote, typed.stdout)
+  assert.deepEqual([stopMessage(f, 'AB-H-UNWRITTEN').status, stopMessage(f, 'AB-H-UNWRITTEN').error], ['rejected', 'REPLACED'])
+  assert.deepEqual(stopClaimFiles(f), [])
+}))
 
 test('a person\'s prompt right after a handed-over answer adds the note and settles the answer Replaced', async () => waitFixture(async f => {
   assert.equal((await f.focus(true)).status, 200)

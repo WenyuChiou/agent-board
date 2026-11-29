@@ -736,7 +736,7 @@ test("a queued mailbox message goes to the hook or to the agent's own pull, whic
 const answerHub = (fn, reportedAt = () => -1) => {
   const dir = mkdtempSync(join(tmpdir(), 'one-answer-'))
   const hub = openTestMessaging(dir, false, { routes: testUnitRoutes, stateOfSession: () => 'idle', reportedAt })
-  try { return fn(hub) } finally { hub.close(); rmSync(dir, { recursive: true, force: true }) }
+  try { return fn(hub, dir) } finally { hub.close(); rmSync(dir, { recursive: true, force: true }) }
 }
 const answerSend = (hub, id, target, answers, now) => hub.act('send', { id, target: target.id, turn: target.turn, text: `words ${id}`, ...(answers === undefined ? {} : { answers }) }, now)
 // What a second answer is refused with; one that is taken fails the test.
@@ -869,6 +869,40 @@ test('a second waiter for one session takes the wait and the first gets nothing'
   // The first one's close, which comes after, changes nothing of what the newest holds.
   hub.waitGone(first.waiter, now + 4)
   assert.equal(hSaved(hub, 'AB-H-NEWEST', now + 5).status, 'uncertain')
+}))
+
+// #2014 review (Greptile): an answer a closed wait held and never printed goes back to the queue, and on to the session's
+// newer wait, which found it claimed and took nothing. When the save at the close fails, the next request makes it.
+test('a newer wait is handed the answer an older wait held, once the older one\'s connection closes before it printed', () => answerHub(hub => {
+  const now = Date.now()
+  hTurn(hub, 'turn-1', now)
+  const first = hWait(hub, 'turn-1', now + 1, 'a1b2c3d4e5f6')
+  hPress(hub, 'AB-H-HELD', 'turn-1', now + 2)
+  assert.deepEqual(first.delivered.map(one => one.id), ['AB-H-HELD'])
+  // A second Stop hook of the session waits before the first one wrote its printed mark: the answer is claimed, so it gets nothing.
+  const second = hWait(hub, 'turn-1', now + 3, 'b1b2c3d4e5f6')
+  assert.deepEqual(second.delivered, [])
+  hub.waitGone(first.waiter, now + 4)
+  assert.deepEqual(second.delivered.map(one => one.id), ['AB-H-HELD'])
+  assert.equal(hSaved(hub, 'AB-H-HELD', now + 5).status, 'uncertain')
+}))
+
+test('an answer a closed wait held goes back to the queue at the next request when the save at the close failed', () => answerHub((hub, dir) => {
+  const now = Date.now()
+  hTurn(hub, 'turn-1', now)
+  const wait = hWait(hub, 'turn-1', now + 1)
+  hPress(hub, 'AB-H-STUCK', 'turn-1', now + 2)
+  assert.deepEqual(wait.delivered.map(one => one.id), ['AB-H-STUCK'])
+  // The store cannot be written when the hook's connection closes: a folder stands where the save writes its temp file.
+  const blocker = join(dir, `messages.json.${process.pid}.tmp`)
+  mkdirSync(blocker)
+  assert.throws(() => hub.waitGone(wait.waiter, now + 3))
+  rmSync(blocker, { recursive: true, force: true })
+  // The next request saves it: the answer is queued again, not left claimed to read Unsure, and the turn's next wait gets it.
+  const left = hSaved(hub, 'AB-H-STUCK', now + 4)
+  assert.equal(left.status, 'queued')
+  const again = hWait(hub, 'turn-1', now + 5, 'b1b2c3d4e5f6')
+  assert.deepEqual(again.delivered.map(one => one.id), ['AB-H-STUCK'])
 }))
 
 test('a later ACK does not change a Replaced answer', () => answerHub(hub => {
