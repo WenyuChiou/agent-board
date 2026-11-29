@@ -10748,6 +10748,64 @@ test('OpenClaw progress_card derives omitted fields from steps and uses the host
   await assert.rejects(tool.execute('bad-title', { title: null, steps: ['- [ ] Continue'] }), /INVALID_TEXT/)
 }))
 
+test('#2047 an OpenClaw turn that ends on a question shows that question, and nothing else of the reply reaches the board', () => fixture(async f => {
+  assert.equal(f.install('--agent', 'openclaw', '--apply').status, 0)
+  const plugin = (await import(pathToFileURL(join(f.root, 'adapters', 'openclaw', 'agent-board-local.mjs')))).default
+  const work = join(f.home, 'work')
+  mkdirSync(work)
+  const hooks = new Map()
+  const subscriptions = []
+  plugin.register({
+    on: (name, fn) => hooks.set(name, fn), config: {}, runtime: { agent: { resolveAgentWorkspaceDir: () => work } },
+    registerTool: () => {},
+    agent: { events: { registerAgentEventSubscription: value => { subscriptions.push(value) } } },
+  })
+  // Still no hook that receives the prompt or the conversation.
+  for (const name of ['before_prompt_build', 'agent_turn_prepare', 'before_model_resolve', 'before_agent_reply', 'llm_input', 'llm_output', 'before_agent_finalize', 'agent_end', 'before_agent_run', 'before_agent_start']) assert.ok(!hooks.has(name), name)
+  const lifecycle = subscriptions.find(one => one.streams?.includes('lifecycle'))
+  const replies = subscriptions.find(one => one.streams?.includes('assistant'))
+  assert.ok(lifecycle, 'the lifecycle subscription')
+  assert.ok(replies, 'a subscription to the assistant stream')
+  // Only the assistant's own text: no tool, item, thinking or other stream.
+  assert.deepEqual(replies.streams, ['assistant'])
+  const recordFile = id => join(f.root, 'sessions', createHash('sha256').update(`openclaw:${id}`).digest('hex') + '.json')
+  const record = id => JSON.parse(readFileSync(recordFile(id), 'utf8'))
+  const turn = async (id, texts, phase = 'end') => {
+    await hooks.get('session_start')({ sessionId: id }, { sessionId: id })
+    await lifecycle.handle({ stream: 'lifecycle', sessionId: id, runId: `${id}-run`, data: { phase: 'start' } })
+    assert.equal(record(id).state, 'working')
+    for (const text of texts) await replies.handle({ stream: 'assistant', sessionId: id, runId: `${id}-run`, data: { text, delta: '' } })
+    await lifecycle.handle({ stream: 'lifecycle', sessionId: id, runId: `${id}-run`, data: { phase } })
+    return record(id)
+  }
+  // The assistant stream carries each message's text so far; the last one is the turn's last reply.
+  const asked = await turn('openclaw-question-session', [
+    'Synthetic earlier message that names synthetic-secret-alpha.',
+    'I checked the synthetic files',
+    'I checked the synthetic files and found synthetic-secret-beta.\n\nShould I keep the synthetic branch?',
+  ])
+  assert.equal(asked.state, 'waiting')
+  assert.equal(asked.steps[asked.asked], '- [?] Should I keep the synthetic branch?')
+  assert.match(readFileSync(f.progress, 'utf8'), /^- \[\?\] Should I keep the synthetic branch\?$/m)
+  // Trimmed to the closing question: the rest of the reply and the earlier messages are kept nowhere.
+  const kept = () => [readFileSync(f.progress, 'utf8'), ...readdirSync(f.root, { recursive: true }).map(name => join(f.root, name)).filter(path => statSync(path).isFile()).map(path => readFileSync(path, 'utf8'))].join('\n')
+  for (const words of ['synthetic-secret-alpha', 'synthetic-secret-beta', 'I checked the synthetic files']) assert.ok(!kept().includes(words), words)
+
+  // A turn whose last reply asks nothing, one that fails, and one with no reply put no question on the card.
+  for (const [id, texts, phase] of [
+    ['openclaw-statement-session', ['Should I start? No: synthetic-secret-gamma is done.', 'Synthetic work is done. Nothing is left to do.']],
+    ['openclaw-error-session', ['Should I try synthetic-secret-delta again?'], 'error'],
+    ['openclaw-silent-session', []],
+  ]) {
+    const ended = await turn(id, texts, phase)
+    assert.equal(ended.state, 'waiting', id)
+    assert.equal(ended.asked, undefined, id)
+    assert.ok(!ended.steps.some(step => step.startsWith('- [?] ')), id)
+  }
+  for (const words of ['synthetic-secret-gamma', 'synthetic-secret-delta', 'Nothing is left to do']) assert.ok(!kept().includes(words), words)
+  assert.ok(!existsSync(join(f.home, '.agent-board', 'hook-errors.log')) || !/openclaw/.test(readFileSync(join(f.home, '.agent-board', 'hook-errors.log'), 'utf8')))
+}))
+
 test('a report from a folder binds to an openclaw record that holds the folder and refuses one that does not', () => fixture(f => {
   f.install('--agent', 'openclaw', '--apply')
   const cwd = join(f.home, 'demo')
