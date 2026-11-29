@@ -64,13 +64,13 @@ test('a helper that does not answer within the limit is stopped and replaced, an
 
 test('an answer a stopped helper writes late is not taken as the next read\'s answer', () => withReader('late', async ({ reader, starts }) => {
   await assert.rejects(reader.read())
+  // The replacement answers only once the stopped helper has written its late answer and exited, or is gone.
   const rows = await reader.read()
   assert.deepEqual(numbers(rows), [2])
-  // The stopped helper answers at 900 ms and exits 30 ms later (where it outlives its stop); both land after this wait starts.
-  await delay(500)
+  await delay(100)
   assert.equal(starts().length, 2, 'the stopped helper\'s exit started no other')
   assert.ok(isAlive(starts()[1]), 'the replacement is still kept open')
-}, { limitMs: 600 }))
+}, { limitMs: 1000 }))
 
 test('two reads at the same time are answered one after the other by the same helper, each with its own answer', () => withReader('answer', async ({ reader, starts, queries }) => {
   const [first, second] = await Promise.all([reader.read(), reader.read()])

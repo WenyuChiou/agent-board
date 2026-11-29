@@ -7,8 +7,19 @@ const [mode, log] = process.argv.slice(2)
 const logged = kind => existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(line => line.startsWith(`${kind} `)).length : 0
 const start = logged('start') + 1
 appendFileSync(log, `start ${process.pid}\n`)
-// In `late` mode the first helper does not stop when asked, so its late answer and exit reach the reader after its replacement.
-if (mode === 'late' && start === 1) process.on('SIGTERM', () => undefined)
+// In `late` mode the first helper does not stop when asked (where a stop can be ignored), and writes its answer late, then exits
+// and logs `late <pid>`. The replacement holds its own answer until that line is logged or the first helper is gone (on Windows a
+// stop ends it at once), so the late answer and exit arrive while the replacement's read is under way.
+if (mode === 'late' && start === 1) {
+  process.on('SIGTERM', () => undefined)
+  process.on('exit', () => appendFileSync(log, `late ${process.pid}\n`))
+}
+const firstPid = () => Number(/^start (\d+)$/m.exec(readFileSync(log, 'utf8'))?.[1])
+const isGone = pid => { try { process.kill(pid, 0); return false } catch { return true } }
+const afterFirst = then => {
+  const look = () => (logged('late') > 0 || isGone(firstPid())) ? setTimeout(then, 20) : setTimeout(look, 10)
+  look()
+}
 const row = n => `${1000 + n}|133000000000000000|codex.exe|codex.exe --n ${n}`
 const answer = query => {
   const marker = /__AB_END_\d+__/.exec(query)?.[0]
@@ -18,7 +29,8 @@ const answer = query => {
   const reply = (text = row(n)) => process.stdout.write(`${text}\r\n${marker}\r\n`)
   if (mode === 'never' || (mode === 'never-first' && start === 1)) return
   if (mode === 'die-always' || (mode === 'exit-first' && start === 1)) process.exit(0)
-  if (mode === 'late') { setTimeout(() => { reply(); if (start === 1) setTimeout(() => process.exit(0), 30) }, start === 1 ? 900 : 50); return }
+  if (mode === 'late' && start === 1) { setTimeout(() => { reply(); setTimeout(() => process.exit(0), 30) }, 1100); return }
+  if (mode === 'late') { afterFirst(() => reply()); return }
   if (mode === 'slow-first' && n === 1) { setTimeout(reply, 400); return }
   if (mode === 'error') { reply('AB_ERR|Get-CimInstance failed'); return }
   if (mode === 'marker-in-row') { process.stdout.write(`${row(n)} ${marker}\r\n`); setTimeout(reply, 50); return }
