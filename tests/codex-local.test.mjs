@@ -10676,8 +10676,8 @@ test('OpenClaw session events carry the session folder and progress_card reports
   for (const name of ['before_prompt_build', 'agent_turn_prepare', 'before_model_resolve', 'before_agent_reply', 'llm_input', 'llm_output', 'before_agent_finalize', 'agent_end', 'before_agent_run', 'before_agent_start']) assert.ok(!hooks.has(name), name)
   assert.equal(tool.name, 'progress_card')
   assert.deepEqual(tool.parameters.required, ['steps'])
-  // The plugin reads no reply text: the tool description and the installed skill both tell the agent
-  // to send a closing question as a [?] step before the turn ends.
+  // The tool description and the installed skill both tell the agent it can send a closing question
+  // as a [?] step before the turn ends; the turn's last reply also reaches the board (#2047).
   assert.match(tool.description, /- \[\?\] <the question>/)
   assert.match(tool.description, /before you end the turn/)
   const skillText = readFileSync(join(f.home, '.openclaw', 'skills', 'agent-board', 'SKILL.md'), 'utf8')
