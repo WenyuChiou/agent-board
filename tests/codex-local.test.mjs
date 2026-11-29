@@ -1485,9 +1485,11 @@ test('a Codex Stop whose progress write is queued hands nothing over', async () 
 
 // Route H on the Codex CLI (#1840). A Codex CLI Stop hook whose turn ends on a question waits on the running board for the
 // answer of that turn, and a prompt the person typed in its window right after the answer replaces it.
-// Codex writes the hand-over into its transcript as the hook's prompt; the hook reads what follows it.
+// Codex writes the hand-over into its transcript as the hook's prompt, XML-escaped inside a <hook_prompt> tag (Codex CLI
+// 0.167.0 stores `<<<AB-` as `&lt;&lt;&lt;AB-`); the hook reads what follows it.
 const transcriptItem = payload => JSON.stringify({ timestamp: new Date().toISOString(), type: 'response_item', payload }) + '\n'
-const hookPromptItem = reason => transcriptItem({ type: 'message', role: 'user', content: [{ type: 'input_text', text: `<hook_prompt>${reason}</hook_prompt>` }] })
+const xmlEscaped = text => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+const hookPromptItem = reason => transcriptItem({ type: 'message', role: 'user', content: [{ type: 'input_text', text: `<hook_prompt hook_run_id="stop:5:synthetic">${xmlEscaped(reason)}</hook_prompt>` }] })
 const modelActedItem = () => transcriptItem({ type: 'function_call', name: 'shell', arguments: '{"command":["echo","synthetic"]}', call_id: 'synthetic-call' })
 const supersedeNote = result => { try { return JSON.parse(result.stdout).hookSpecificOutput?.additionalContext ?? null } catch { return null } }
 const typedPrompt = (f, turn = 'mailbox-turn') => f.call('codex', 'UserPromptSubmit', { transcript_path: f.transcript, turn_id: turn, prompt: 'Synthetic: use green instead' })

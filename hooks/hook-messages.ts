@@ -124,7 +124,8 @@ export const waitRelease = (pages: readonly PageFocus[], startedAt: number, now:
 // Whether the transcript after the hook prompt that carried the answer with ACK code `nonce` holds nothing from the model:
 // no reasoning, tool call, tool output or reply. True means the person's prompt now comes right after the answer, so it can
 // replace it; false that the model already acted; null that the hand-over is not in the lines read (#1840). `lines` are the
-// transcript's JSONL lines, the last part of the file. The adjacency, not a clock, decides (S3b).
+// transcript's JSONL lines, the last part of the file. The adjacency, not a clock, decides (S3b). Codex stores a hook's
+// prompt XML-escaped inside a <hook_prompt> tag, so the answer's fence reads `&lt;&lt;&lt;AB-` there (Codex CLI 0.167.0).
 const MODEL_ITEMS: ReadonlySet<string> = new Set(['reasoning', 'function_call', 'custom_tool_call', 'local_shell_call', 'function_call_output', 'custom_tool_call_output', 'local_shell_call_output'])
 export const isAdjacentToHandover = (lines: readonly string[], nonce: string): boolean | null => {
   if (!/^[0-9a-f]{6}$/.test(nonce)) return null
@@ -136,7 +137,8 @@ export const isAdjacentToHandover = (lines: readonly string[], nonce: string): b
     if (payload === undefined || payload === null || typeof payload !== 'object') continue
     const isMessage = payload.type === 'message'
     const text = isMessage && Array.isArray(payload.content) ? payload.content.map(part => typeof (part as { text?: unknown } | null)?.text === 'string' ? (part as { text: string }).text : '').join('') : ''
-    if (isMessage && payload.role === 'user' && text.includes(`ACK ${nonce}`) && text.includes(`<<<AB-`)) { isSeen = true; after = 0; continue }
+    const isHandover = text.includes(`ACK ${nonce}`) && (text.includes(`<<<AB-${nonce}`) || text.includes(`&lt;&lt;&lt;AB-${nonce}`))
+    if (isMessage && payload.role === 'user' && isHandover) { isSeen = true; after = 0; continue }
     if (isSeen && (MODEL_ITEMS.has(String(payload.type)) || isMessage && payload.role === 'assistant')) after += 1
   }
   return isSeen ? after === 0 : null
