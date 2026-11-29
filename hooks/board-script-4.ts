@@ -4534,7 +4534,7 @@ export const LINES = [
 "      return { status: 409, note: o.s.serveSendFailed(label, o.s.serveFolderGone(basename8(plan.cwd))) };",
 "    const key = sendKey(target);",
 "    if (sending.has(key))",
-"      return { status: 409, note: o.s.serveSendBusy(agentLabel(target.agent, o.s)) };",
+"      return { status: 409, note: o.s.serveSendBusy };",
 "    sending.add(key);",
 "    sending.add(cardSendKey(cardKey));",
 "    replies.delete(key);",

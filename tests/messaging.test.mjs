@@ -920,7 +920,7 @@ test('a queued mailbox message shows busy on the card when a live poller connect
     const page = await pageDom(servePage(EN, 'synthetic'), model, async () => ({ ok: true, json: async () => ({ ok: true }) }))
     page.cards().flatMap(card => page.buttons(card)).find(one => one.textContent === EN.pgWriteOwn).click()
     assert.equal(page.cards().flatMap(card => page.buttons(card)).find(one => one.textContent === EN.serveSend('Codex')).disabled, true)
-    assert.ok(page.text().includes(EN.serveSendBusy('Codex')), page.text())
+    assert.ok(page.text().includes(EN.serveSendBusy), page.text())
 
     // A peer queues a live message behind the mailbox message; the poller takes them in order.
     hub.act('send', { id: 'live-second', target: live.id, turn: 'turn1', text: 'second from peer', source: peer.id, secret: peer.secret }, now + 2)
@@ -1415,11 +1415,11 @@ test('a Cursor mailbox card says the message waits for the chat to open, not for
   assert.equal(model.asks[0].send, 'mailbox')
   const page = await pageDom(servePage(EN, 'synthetic-nonce'), model, async () => ({ ok: true, json: async () => ({ ok: true }) }))
   const labels = page.cards().flatMap(card => page.buttons(card)).map(one => one.textContent)
-  assert.ok(labels.includes(EN.serveQueueNextOpen('Cursor')))
+  assert.ok(labels.includes(EN.serveQueueNextOpen))
   assert.ok(!labels.includes(EN.serveQueueNextTurn('Cursor')))
   page.cards().flatMap(card => page.buttons(card)).find(one => one.textContent === EN.pgWriteOwn).click()
   assert.ok(page.text().includes(EN.serveNextOpenHint))
-  assert.ok(!page.text().includes(EN.serveNextTurnHint('Cursor')))
+  assert.ok(!page.text().includes(EN.serveNextTurnHint))
 })
 
 test('a DeepSeek mailbox card is a plain Send with no Copy, and an answer handed over says so without naming a next turn (#725)', async () => {
@@ -1437,7 +1437,7 @@ test('a DeepSeek mailbox card is a plain Send with no Copy, and an answer handed
   assert.ok(!labels.includes(EN.serveQueueNextTurn('DeepSeek')))
   assert.ok(!labels.includes(EN.pgCopyAnswer))
   page.cards().flatMap(card => page.buttons(card)).find(one => one.textContent === EN.pgWriteOwn).click()
-  assert.ok(!page.text().includes(EN.serveNextTurnHint('DeepSeek')))
+  assert.ok(!page.text().includes(EN.serveNextTurnHint))
   page.inputs(page.cards()[0])[0].value = 'Blue'
   page.cards().flatMap(card => page.buttons(card)).find(one => one.textContent === EN.serveSend('DeepSeek')).click()
   await page.flush()
@@ -1535,7 +1535,7 @@ test('the page offers Queue for next turn beside Copy, prefers a live poller, an
   const queueButton = page.cards().flatMap(card => page.buttons(card)).find(one => one.textContent === EN.serveQueueNextTurn('Codex'))
   assert.ok(page.buttons(queueButton.parentNode).some(one => one.textContent === EN.pgCopyAnswer))
   page.cards().flatMap(card => page.buttons(card)).find(one => one.textContent === EN.pgWriteOwn).click()
-  assert.ok(page.text().includes(EN.serveNextTurnHint('Codex')))
+  assert.ok(page.text().includes(EN.serveNextTurnHint))
   page.inputs(page.cards()[0])[0].value = 'Queue this answer'
   queueButton.click()
   await page.flush()
@@ -1875,7 +1875,7 @@ const cardFor = (model, id) => {
 test('a task row\'s route line follows the reason of each poll, its queued receipt does not say it again, and neither keeps it after a poll without one', async () => fixture(async (board, dir) => {
   const { registered, credentials } = await heldConnection(board, dir)
   const name = 'fixture'
-  const lines = { watching: EN.serveHoldWatching(name), busy: EN.serveHoldBusy(name), 'cannot-tell': EN.serveHoldCannotTell(name) }
+  const lines = { watching: EN.serveHoldWatching, busy: EN.serveHoldBusy, 'cannot-tell': EN.serveHoldCannotTell }
   const card = async () => cardFor((await board.call('/api/board')).body.model, registered.id)
   const ordinary = (await card()).lineText
   assert.ok(ordinary && !Object.values(lines).some(line => ordinary.includes(line)), ordinary)
@@ -6018,7 +6018,7 @@ test('a Codex receiver joins a thread only to deliver, and leaves it once the tu
     const connection = await codexConnection(board)
     // Waiting, it stays out of the thread, and the card keeps its ordinary line once the receiver's first poll has said it can take a message.
     const card = async () => (await board.call('/api/board')).body.model.asks.find(one => one.delivery?.id === connection.id)
-    await waitFor(async () => (await card())?.lineText === EN.serveLineSoon('Codex'))
+    await waitFor(async () => (await card())?.lineText === EN.serveLineSoon)
     assert.ok(!codexMethods(daemon).includes('thread/resume'))
     assert.equal(await codexSend(board, connection), 200)
     await waitFor(async () => codexMethods(daemon).includes('turn/start'))
@@ -7525,7 +7525,7 @@ test('a Codex daemon whose unload delay cannot be read gets no message, and gets
     await pause(2000)
     assert.deepEqual([codexStarts(daemon), (await codexMessage(board, 'AB-CX-001')).status, errors], [0, 'queued', ['UNLOAD_DELAY_UNKNOWN']])
     // Meanwhile the card says the receiver cannot tell when the thread is free, and that the message stays queued (#1506, #1511).
-    assert.equal((await board.call('/api/board')).body.model.asks.find(one => one.delivery?.id === connection.id)?.lineText, `${EN.serveHoldCannotTell('Codex')} ${EN.serveHoldMayJoin}`)
+    assert.equal((await board.call('/api/board')).body.model.asks.find(one => one.delivery?.id === connection.id)?.lineText, `${EN.serveHoldCannotTell} ${EN.serveHoldMayJoin}`)
     // A delay that is not a whole number of seconds is not guessed either.
     writeFileSync(configFaults, 'odd')
     await pause(1000)
@@ -9383,7 +9383,7 @@ test('1486 a Codex card clears sending and accepts another message after a deliv
 
     await rowPage.redraw(rowModel)
     assert.ok(rowPage.text().includes(EN.statusUnsure(EN.statusWhyDelivered)), rowPage.text())
-    assert.ok(!rowPage.text().includes(EN.serveSendBusy('Codex')), `${error} row card must not show serveSendBusy`)
+    assert.ok(!rowPage.text().includes(EN.serveSendBusy), `${error} row card must not show serveSendBusy`)
     const rowCard = rowPage.cards().find(one => rowPage.inputs(one).length)
     const rowSend = rowPage.buttons(rowCard).find(one => one.textContent === EN.serveSend('Codex'))
     assert.equal(rowSend.disabled, false, `${error} row send button must be enabled`)
@@ -9422,7 +9422,7 @@ test('1486 a Codex card clears sending and accepts another message after a deliv
 
     await askPage.redraw(askModel)
     assert.ok(askPage.text().includes(EN.statusUnsure(EN.statusWhyDelivered)), askPage.text())
-    assert.ok(!askPage.text().includes(EN.serveSendBusy('Codex')), `${error} ask card must not show serveSendBusy`)
+    assert.ok(!askPage.text().includes(EN.serveSendBusy), `${error} ask card must not show serveSendBusy`)
     askPage.cards().flatMap(card => askPage.buttons(card)).find(one => one.textContent === EN.pgWriteOwn)?.click()
     const askCard = askPage.cards().find(one => askPage.inputs(one).length)
     askPage.inputs(askCard)[0].value = 'Continue'
@@ -10201,16 +10201,16 @@ const stateFile = (agent, state, session) => {
   const step = state === 'idle' ? '- [?] Continue?' : '- [~] Keep going'
   return `## Synthetic\n<!-- auto session=abcdef01 agent=${agent} resume=${session} state=${auto} updated=${new Date().toISOString()} -->\n### Route table\n${step}\n<!-- /auto session=abcdef01 -->\n`
 }
-const sendLabels = (s, name) => [s.serveSend(name), s.serveQueueNextTurn(name), s.serveQueueNextOpen(name)]
+const sendLabels = (s, name) => [s.serveSend(name), s.serveQueueNextTurn(name), s.serveQueueNextOpen]
 
 test('Copy-only Codex cards use the same honest hint before and after the board starts, in all three languages', async () => {
   const { servePage } = await import('../hooks/serve.ts')
   const { pageDom } = await import('./e2e/lib/surfaces.mjs')
   const session = '11111111-2222-4333-8444-555555555555'
   const words = [
-    [EN, "The board can't send to this Codex conversation yet: copy the message, paste it into Codex, and Codex reads it when you send it there."],
-    [ZH_TW, '看板還不能傳訊息到這個 Codex 對話：請複製訊息、貼到 Codex，你在那裡送出後 Codex 就會讀到。'],
-    [ZH_CN, '看板还不能发消息到这个 Codex 对话：请复制消息、粘贴到 Codex，你在那里发送后 Codex 就会读到。'],
+    [EN, "The board can't send to this conversation yet, so copy this into its chat and send it there."],
+    [ZH_TW, '看板還不能傳到這段對話，請複製後貼到它的對話裡送出。'],
+    [ZH_CN, '看板还不能发到这段对话，请复制后粘贴到它的会话里发出。'],
   ]
   for (const state of ['idle', 'working']) for (const [s, expected] of words) {
     const now = Date.now()
@@ -10270,7 +10270,7 @@ test('every receiver record against idle, working and ended shows its line, with
     if (!canSend && state !== 'ended') assert.ok(labels.includes(s.pgCopyAnswer), label + ' ' + labels.join(' | '))
     if (!isGone) {
       const isCodexCopy = record.agent === 'codex' && line === 'nextTurn' && !canSend
-      const words = { now: record.agent === 'claude' ? s.claudeSendNow : state === 'working' ? s.serveLineNowWorking(name) : s.serveLineNow(name), afterWait: s.serveLineSoon(name), stepEnd: record.agent === 'claude' ? s.claudeSendWorking : s.serveLineStepEnd(name), nextTurn: isCodexCopy ? s.serveCodexCopyHint : s.serveNextTurnHint(name), chatOpen: s.serveNextOpenHint, none: record.agent === 'codex' && state === 'ended' ? s.serveCodexResumePrompt : s.serveLineNone(name) }[line]
+      const words = { now: record.agent === 'claude' ? s.claudeSendNow : state === 'working' ? s.serveLineNowWorking : s.serveLineNow, afterWait: s.serveLineSoon, stepEnd: record.agent === 'claude' ? s.claudeSendWorking : s.serveLineStepEnd, nextTurn: isCodexCopy ? s.serveCodexCopyHint : s.serveNextTurnHint, chatOpen: s.serveNextOpenHint, none: record.agent === 'codex' && state === 'ended' ? s.serveCodexResumePrompt : s.serveLineNone }[line]
       assert.ok(page.text().includes(words), label + ' ' + words)
       assert.equal(page.text().includes(s.serveLineUnrecorded), !canSend && line !== 'none' && !isCodexCopy, label)
     }
@@ -10472,16 +10472,16 @@ test('each route line in the support table agrees with its card words, Codex dae
   const assertLineMatchesCard = (line, text, agent, state, s) => {
     const name = agent === 'claude' ? 'Claude' : agentLabel(agent, s)
     if (line === 'now') {
-      const immediate = agent === 'claude' ? s.claudeSendNow : state === 'working' ? s.serveLineNowWorking(name) : s.serveLineNow(name)
+      const immediate = agent === 'claude' ? s.claudeSendNow : state === 'working' ? s.serveLineNowWorking : s.serveLineNow
       assert.ok(text.startsWith(immediate), `${agent}/${state}: route line 'now' disagreed with card text: ${text}`)
-      assert.ok(!text.includes(s.serveLineSoon(name)), `${agent}/${state}: route line 'now' must not say ~10 minutes: ${text}`)
+      assert.ok(!text.includes(s.serveLineSoon), `${agent}/${state}: route line 'now' must not say ~10 minutes: ${text}`)
     } else if (line === 'afterWait') {
-      assert.ok(text.startsWith(s.serveLineSoon(name)), `${agent}/${state}: route line 'afterWait' must say ~10 minutes: ${text}`)
-      assert.ok(!text.includes(s.serveLineNow(name)), `${agent}/${state}: route line 'afterWait' must not say right away: ${text}`)
+      assert.ok(text.startsWith(s.serveLineSoon), `${agent}/${state}: route line 'afterWait' must say ~10 minutes: ${text}`)
+      assert.ok(!text.includes(s.serveLineNow), `${agent}/${state}: route line 'afterWait' must not say right away: ${text}`)
     }
   }
-  assert.throws(() => assertLineMatchesCard('now', EN.serveLineSoon('Codex'), 'codex', 'idle', EN))
-  assert.throws(() => assertLineMatchesCard('afterWait', EN.serveLineNow('Codex'), 'codex', 'idle', EN))
+  assert.throws(() => assertLineMatchesCard('now', EN.serveLineSoon, 'codex', 'idle', EN))
+  assert.throws(() => assertLineMatchesCard('afterWait', EN.serveLineNow, 'codex', 'idle', EN))
   const records = (await readReceiverRecords(root)).filter(one => one.routes !== undefined)
   for (const record of records) for (const surface of record.surfaces) for (const state of ['idle', 'working', 'ended']) for (const s of [EN, ZH_TW, ZH_CN]) {
     const route = record.routes[state]
@@ -10517,7 +10517,7 @@ test('with the receivers\' own records, a Claude card sends and a Codex card tha
   const asks = (await board.call('/api/board')).body.model.asks
   const cx = asks.find(one => one.agent === 'codex'), cl = asks.find(one => one !== cx)
   assert.equal(cx.canSend, false); assert.equal(cx.send, 'none'); assert.equal(cx.delivery, undefined)
-  assert.equal(cx.lineText, `${EN.serveLineNow('Codex')} ${EN.serveLineUnrecorded}`)
+  assert.equal(cx.lineText, `${EN.serveLineNow} ${EN.serveLineUnrecorded}`)
   assert.equal(cl.canSend, true); assert.equal(cl.send, 'connected'); assert.equal(cl.line, 'now')
   const request = ask => ({ key: ask.key, type: 'message', id: 'AB-ROUTE-' + ask.agent, text: 'Yes', session: ask.session, asked: ask.text, fp: ask.fp })
   const refused = await board.call('/api/act', { ...request(cx), session: codex, connection: codexConnection.id, turn: 'session' })
@@ -10900,13 +10900,58 @@ test('shape 23: every recorded surface and state agrees with the card in three l
     if (!(record.kind === 'mailbox' && state === 'ended')) {
       const name = record.agent === 'claude' ? 'Claude' : agentLabel(record.agent, s)
       const isCodexCopy = record.agent === 'codex' && line === 'nextTurn' && !canSend
-      const words = { now: record.agent === 'claude' ? s.claudeSendNow : state === 'working' ? s.serveLineNowWorking(name) : s.serveLineNow(name), afterWait: s.serveLineSoon(name), stepEnd: record.agent === 'claude' ? s.claudeSendWorking : s.serveLineStepEnd(name), nextTurn: isCodexCopy ? s.serveCodexCopyHint : s.serveNextTurnHint(name), chatOpen: s.serveNextOpenHint, reopen: surface.id === SURFACE_IDS.codexApp ? s.serveLineReopenCodexApp : s.serveLineReopen(name), none: record.agent === 'codex' && state === 'ended' ? s.serveCodexResumePrompt : s.serveLineNone(name) }[line]
+      const words = { now: record.agent === 'claude' ? s.claudeSendNow : state === 'working' ? s.serveLineNowWorking : s.serveLineNow, afterWait: s.serveLineSoon, stepEnd: record.agent === 'claude' ? s.claudeSendWorking : s.serveLineStepEnd, nextTurn: isCodexCopy ? s.serveCodexCopyHint : s.serveNextTurnHint, chatOpen: s.serveNextOpenHint, reopen: surface.id === SURFACE_IDS.codexApp ? s.serveLineReopenCodexApp : s.serveLineReopen, none: record.agent === 'codex' && state === 'ended' ? s.serveCodexResumePrompt : s.serveLineNone }[line]
       assert.equal(card.line, line, `${record.source}/${surface.id}/${state}`)
       assert.ok(card.lineText.includes(words), `${record.source}/${surface.id}/${state}: ${card.lineText}`)
     }
     checked++
   }
   assert.ok(checked > 0)
+})
+
+// #2046: the card already names the AI, so its route line does not: every route line is a plain string (it takes no
+// agent name), names no AI in any language, and reads as one short sentence.
+const ROUTE_LINE_KEYS = [
+  'serveNextTurnHint', 'serveQueuingNextTurn', 'serveQueuedNextTurn', 'serveQueueNextOpen', 'serveNextOpenHint', 'serveQueuingNextOpen', 'serveQueuedNextOpen',
+  'serveLineNow', 'serveLineSoon', 'serveHoldWatching', 'serveHoldCannotTell', 'serveHoldBusy', 'serveHoldMayJoin', 'serveLineNowWorking', 'serveLineStepEnd',
+  'serveLineReopen', 'serveLineReopenCodexApp', 'serveReopenRunning', 'serveReopenWaitingCodexApp', 'serveReopenDone', 'serveLineNone',
+  'serveCodexCopyHint', 'serveCodexResumePrompt', 'serveSendBusy', 'claudeSendNow', 'claudeSendWorking', 'agyMayJoin',
+]
+const aiNames = () => {
+  const names = new Set()
+  for (const s of [EN, ZH_TW, ZH_CN]) for (const label of Object.values(s.agentNames)) {
+    names.add(label)
+    names.add(label.split(' ')[0])
+  }
+  return [...names].filter(name => name.length > 1)
+}
+const sentenceCount = text => text.split(/[.!?](?:\s|$)|[。！？]/).filter(part => part.trim() !== '').length
+
+test('route lines take no agent name, name no AI and are one sentence each, in three languages (#2046)', async () => {
+  const { routeText } = await import('../hooks/serve.ts')
+  const { HOLD_REASONS } = await import('../hooks/messaging.ts')
+  const names = aiNames()
+  assert.ok(names.includes('Codex') && names.includes('Claude') && names.includes('Antigravity'), names.join(', '))
+  for (const s of [EN, ZH_TW, ZH_CN]) {
+    for (const key of ROUTE_LINE_KEYS) {
+      const text = s[key]
+      assert.equal(typeof text, 'string', `${s.pgCopyAnswer} ${key} takes no agent name`)
+      for (const name of names) assert.ok(!text.includes(name), `${s.pgCopyAnswer} ${key} names ${name}: ${text}`)
+      assert.equal(sentenceCount(text), 1, `${s.pgCopyAnswer} ${key} is one sentence: ${text}`)
+    }
+    // What a card shows: every route line, for every receiver's agent, state, surface, refusal and hold.
+    const agents = [...new Set(['claude', 'antigravity', ...RECEIVER_ROUTES.map(one => one.agent), ...Object.keys(s.agentNames)])]
+    let checked = 0
+    for (const agent of agents) for (const line of ['now', 'afterWait', 'stepEnd', 'nextTurn', 'chatOpen', 'reopen', 'none'])
+      for (const state of ['idle', 'working', 'ended']) for (const surface of [undefined, ...Object.values(SURFACE_IDS)])
+        for (const canSend of [true, false]) for (const reason of [undefined, 'STATE_UNKNOWN', 'SHADOWED', 'TURN_RUNNING', 'NO_RECORD'])
+          for (const hold of [undefined, ...HOLD_REASONS]) {
+            const text = routeText(line, canSend, agent, s, state, reason, surface, hold)
+            for (const name of names) assert.ok(!text.includes(name), `${agent}/${line}/${state}/${surface}/${reason}/${hold} names ${name}: ${text}`)
+            checked += 1
+          }
+    assert.ok(checked > 1000, String(checked))
+  }
 })
 test('shape 24: an expiry store lock returns 503 for card and direct sends', async () => {
   const w = await shapeCase({ agent: 'deepseek', kind: 'mailbox', surface: 'Web' })
@@ -11042,7 +11087,7 @@ test('shape 29: an OpenCode card whose OpenCode has quit stops offering Send and
     for (const one of all) {
       assert.notEqual(one.canSend, true, `${minutes} min: no Send`)
       assert.equal(one.delivery, undefined, `${minutes} min: no delivery target`)
-      assert.ok(!JSON.stringify(one).includes(EN.serveLineNow('OpenCode')), `${minutes} min: never "starts on this right away"`)
+      assert.ok(!JSON.stringify(one).includes(EN.serveLineNow), `${minutes} min: never "starts on this right away"`)
     }
     // The Agents list reads a source that is ended as closed, not open.
     assert.ok(model.stopped.some(one => one.agent === 'opencode' && one.auto === 'ended'), `${minutes} min: the row reads ended`)
@@ -11143,7 +11188,7 @@ test('next-turn route explains in plain words in EN, ZH_TW, and ZH_CN, and in-fl
     const group = { now, repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] }
     const makeModel = messages => serveModel(view, [], s, new Set(), false, { connections: [], mailboxes: [mailbox], messages }, false, group)
     const cardText = makeModel([]).asks[0].lineText
-    assert.equal(cardText, s.serveNextTurnHint('Codex'))
+    assert.equal(cardText, s.serveNextTurnHint)
     assert.ok(!cardText.includes('does not wake an idle session'))
     let release
     const page = await pageDom(servePage(s, 'synthetic-nonce'), makeModel([]), () => new Promise(done => { release = done }))
@@ -11266,7 +11311,7 @@ test('a queued Codex CLI message stops waiting forever and offers Copy when a la
       const m0 = realServeModel(buildView(parseProgress(file), [], null, now, 0, {}, s), [], s, new Set(), false, { connections: [], mailboxes: [enrollMailbox({ messages: [] }, 'codex', 'codex-surface-lost', SURFACE_IDS.cli, now, 43_200_000).mailboxes[0]], messages: [] }, false, group, RECEIVER_ROUTES)
       const m1 = realServeModel(buildView(parseProgress(file), [], null, now, 0, {}, s), [], s, new Set(), false, { ...snap, mailboxes: [enrollMailbox({ messages: [] }, 'codex', 'codex-surface-lost', SURFACE_IDS.cli, now, 43_200_000).mailboxes[0]], messages: [{ ...sent, surface: undefined }] }, false, group, RECEIVER_ROUTES)
       const m2 = realServeModel(buildView(parseProgress(file), [], null, now, 0, {}, s), [], s, new Set(), false, snap, false, group, RECEIVER_ROUTES)
-      const page = await pageDom(servePage(s, 'synthetic-nonce'), m0, async () => ({ ok: true, json: async () => ({ ok: true, note: s.serveQueuedNextTurn('Codex'), receipt: m1.asks[0].receipt }) }))
+      const page = await pageDom(servePage(s, 'synthetic-nonce'), m0, async () => ({ ok: true, json: async () => ({ ok: true, note: s.serveQueuedNextTurn, receipt: m1.asks[0].receipt }) }))
       page.cards().flatMap(card => page.buttons(card)).find(btn => btn.textContent === s.pgWriteOwn).click()
       page.inputs(page.cards()[0])[0].value = 'Yes'
       page.cards().flatMap(card => page.buttons(card)).find(btn => btn.textContent.startsWith(s.serveQueueNextTurn('Codex'))).click()
@@ -11275,7 +11320,7 @@ test('a queued Codex CLI message stops waiting forever and offers Copy when a la
       const text = page.text()
       assert.ok(m2.asks[0].receipt.shown.line.includes(s.statusWhySurfaceLost), m2.asks[0].receipt.shown.line)
       assert.ok(text.includes(m2.asks[0].receipt.shown.line), text)
-      assert.ok(!text.includes(s.serveQueuedNextTurn('Codex')), text)
+      assert.ok(!text.includes(s.serveQueuedNextTurn), text)
       const buttons = page.cards().flatMap(card => page.buttons(card)).map(btn => btn.textContent)
       assert.ok(buttons.includes(s.serveCopyMessage), buttons.join())
       assert.ok(buttons.includes(s.messageTakeBack), buttons.join())

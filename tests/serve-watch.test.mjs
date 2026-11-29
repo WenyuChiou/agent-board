@@ -217,7 +217,7 @@ test('serve: a poll that changes its connection\'s hold reason wakes the open bo
     const woken = await settledWithin(waiting, 3000)
     assert.ok(woken !== undefined, 'a poll that changed the hold reason left the open request waiting')
     assert.ok(woken.at - polledAt < 3000)
-    assert.equal(JSON.parse(woken.text).model.asks.find(one => one.session === thread).lineText, EN.serveHoldBusy('Codex'))
+    assert.equal(JSON.parse(woken.text).model.asks.find(one => one.session === thread).lineText, EN.serveHoldBusy)
     // The same reason again changes no words: it builds nothing.
     const again = board.ask(woken.etag)
     await pause(200)
