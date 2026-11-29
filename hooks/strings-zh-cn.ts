@@ -1173,4 +1173,7 @@ export const ZH_CN: Strings = {
   matrixManualChecklist: (path: string): string => `人工检查清单：${path}`,
   matrixNoCli: (binary: string): string => `找不到 ${binary}（请将其加入 PATH 或通过 --cli id=cmd 指定）`,
   matrixStoppedAt: (step: string, reason: string): string => `在步骤 ${step} 停止：${reason}`,
+  matrixReplyTimes: (accepted: string, acknowledged: string, reply: string): string => `${accepted} 后接受，${acknowledged} 后确认（${reply}）`,
+  matrixReplyOverBudget: (accepted: string, budget: string, acknowledged: string, reply: string): string => `${accepted} 后接受，超过 ${budget} 的时间预算；${acknowledged} 后确认（${reply}）`,
+  matrixAcceptedAfter: (accepted: string): string => `（${accepted} 后已接受）`,
 }

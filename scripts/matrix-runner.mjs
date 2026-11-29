@@ -12,6 +12,8 @@ import { setupAgents as SETUP_AGENT_IDS } from './setup-discovery.mjs'
 
 export const SHAPES = ['S', 'P']
 export const CHECKS = ['a', 'b', 'c', 'd']
+// The owner's bar (plan-0.26.0, section 2): a reply on the board starts the AI's turn in about 3 s.
+export const RECEIVE_BUDGET_MS = 3000
 export const DESKTOP_CHECKLIST_PATH = 'docs/validation/matrix-desktop-checklist.md'
 
 const MATRIX_STRINGS = { en: EN, 'zh-TW': ZH_TW, 'zh-CN': ZH_CN }
@@ -382,6 +384,11 @@ const failRemaining = ({ date, version, shape, surface, fromIndex, step, reason,
   return rows
 }
 
+const secondsOf = ms => `${(ms / 1000).toFixed(2)} s`
+
+// A run is a gate: any FAIL cell exits 1; SKIP and CHECKLIST cells do not.
+export const exitCodeOf = rows => (rows.some(row => row.result === 'FAIL') ? 1 : 0)
+
 const findAsk = (asks, question) => (asks ?? []).filter(one => one.text === question || (one.task && question && one.text.includes(question)))
 
 // Runs checks a, b, c, d against an isolated throwaway home and a CLI command (or stand-in script).
@@ -393,6 +400,7 @@ export const runCliJourney = async ({
   date = new Date().toISOString().slice(0, 10),
   lang = 'en',
   timeoutMs = 10_000,
+  budgetMs = RECEIVE_BUDGET_MS,
   pollMs = 40,
   tempBase,
   setupScript = SETUP_AGENT_SCRIPT,
@@ -522,6 +530,7 @@ export const runCliJourney = async ({
 
     // Check c: send reply via POST /api/act and wait for acknowledgement from CLI.
     const messageId = randomUUID()
+    const pressedAt = Date.now()
     try {
       const actRes = await fetch(new URL('/api/act', server.origin), {
         method: 'POST',
@@ -549,13 +558,18 @@ export const runCliJourney = async ({
 
     let finalBoard = null
     let deliveredMessage = null
+    let acceptedAt = null
+    let acknowledgedAt = null
     const deadlineC = Date.now() + timeoutMs
     while (Date.now() < deadlineC) {
       const res = await fetch(new URL('/api/board', server.origin), { headers, signal: AbortSignal.timeout(timeoutMs) }).catch(() => null)
       if (res?.ok) {
         const body = await res.json().catch(() => null)
         const msg = body?.messaging?.messages?.find(one => one.id === messageId)
+        // The first board read that shows accepted is the nearest the board sees to the turn starting.
+        if (acceptedAt === null && (msg?.status === 'accepted' || msg?.status === 'acknowledged' || msg?.hasAccepted)) acceptedAt = Date.now()
         if (msg?.status === 'acknowledged') {
+          acknowledgedAt = Date.now()
           deliveredMessage = msg
           finalBoard = body
           break
@@ -571,16 +585,23 @@ export const runCliJourney = async ({
       const reason = cliChild.exitCode !== null
         ? `CLI exited (${cliChild.exitCode}) without acknowledging reply${cliStderr ? `: ${cliStderr.trim()}` : ''}`
         : `CLI did not receive/acknowledge reply within ${timeoutMs}ms`
-      return failRemaining({ date, version, shape, surface, fromIndex: 2, step: 'c', reason, prior: rows, s })
+      const seen = acceptedAt === null ? '' : s.matrixAcceptedAfter(secondsOf(acceptedAt - pressedAt))
+      return failRemaining({ date, version, shape, surface, fromIndex: 2, step: 'c', reason: `${reason}${seen}`, prior: rows, s })
     }
+    const acceptedMs = acceptedAt - pressedAt
+    const acknowledgedSeconds = secondsOf(acknowledgedAt - pressedAt)
+    const reply = deliveredMessage.reply || 'ACK'
+    const overBudget = acceptedMs > budgetMs
     rows.push({
       date,
       version,
       shape,
       surface: surface.name,
       check: checkLabel('c', s),
-      result: 'PASS',
-      evidence: `acknowledged (${deliveredMessage.reply || 'ACK'})`,
+      result: overBudget ? 'FAIL' : 'PASS',
+      evidence: overBudget
+        ? s.matrixReplyOverBudget(secondsOf(acceptedMs), secondsOf(budgetMs), acknowledgedSeconds, reply)
+        : s.matrixReplyTimes(secondsOf(acceptedMs), acknowledgedSeconds, reply),
     })
 
     // Check d: verify resolved state and accurate status.
@@ -639,6 +660,7 @@ export const runMatrix = async ({
   date = new Date().toISOString().slice(0, 10),
   lang = 'en',
   timeoutMs = 10_000,
+  budgetMs = RECEIVE_BUDGET_MS,
   pollMs = 40,
   tempBase,
   setupScript = SETUP_AGENT_SCRIPT,
@@ -664,7 +686,7 @@ export const runMatrix = async ({
       }
       try {
         const cli = typeof cliFor === 'function' ? await cliFor(surface, shape) : cliFor?.[surface.id] ?? null
-        const resultRows = await runCliJourney({ surface, shape, cli, version, date, lang, timeoutMs, pollMs, tempBase, setupScript, setupTimeoutMs })
+        const resultRows = await runCliJourney({ surface, shape, cli, version, date, lang, timeoutMs, budgetMs, pollMs, tempBase, setupScript, setupTimeoutMs })
         rows.push(...resultRows)
       } catch (error) {
         rows.push(...failRemaining({ date, version, shape, surface, fromIndex: 0, step: 'a', reason: error instanceof Error ? error.message : String(error), prior: [], s }))
@@ -719,5 +741,6 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       timeoutMs: opts.timeoutMs,
     })
     process.stdout.write(opts.json ? `${JSON.stringify(out, null, 2)}\n` : `${out.markdown}\n`)
+    process.exitCode = exitCodeOf(out.rows)
   }
 }
