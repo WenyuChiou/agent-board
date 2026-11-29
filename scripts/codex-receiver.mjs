@@ -59,8 +59,69 @@ const CLIENTS_LIMIT_MS = 10_000
 const CLIENTS_ASK_LIMIT_MS = 11_000
 // A thread with no window found is kept off the short wait for this many ticks, so a waiting message costs one read in that time.
 const HOLD_TICKS = 10
-// A Codex program running as a server, not as a person's window: the command anywhere after the flags.
-const SERVER_COMMAND = /(?:^|[\s"])(?:app|exec|mcp)-server(?=\s|"|$)/
+// A Codex program running as a server, not as a person's window: its command word, after the program and its flags, is one of
+// these. A prompt or a flag's value that names one is not the command, so it is still a window (#1907).
+const SERVER_COMMANDS = new Set(['app-server', 'exec-server', 'mcp-server'])
+// macOS's `ps` joins the arguments with spaces and no quotes, so a flag's value with a space (`-C "/tmp/My Project"`) cannot be
+// told from the command after it: there a server's name anywhere after the program still means a server, the safe side.
+const SERVER_ANYWHERE = /(?:^|[\s"])(?:app|exec|mcp)-server(?=\s|"|$)/
+// Codex's flags that take their value as the next argument (`codex --help`, 0.174); a flag written `--flag=value`, or any other
+// flag, is one argument.
+const VALUE_FLAGS = new Set(['-c', '--config', '--enable', '--disable', '-i', '--image', '-m', '--model', '--local-provider', '-p', '--profile', '-s', '--sandbox', '-a', '--ask-for-approval', '-C', '--cd', '--add-dir'])
+// The arguments of a command line, each with its quotes taken off. On Windows they are read as CommandLineToArgvW reads them: the
+// program runs to the next space, or to its closing quote; after it, a quote opens or closes a quoted part, two quotes inside one
+// are a plain quote that also closes it (`"app-server"""` is `app-server"`), and backslashes count only before a quote (2n of
+// them and a quote: n backslashes, the quote opens or closes; 2n + 1: n backslashes and a plain quote), so `-c k=\"v\"
+// exec-server` is three arguments (#1990 review). The Linux reader writes each argument that holds a space or a quote inside
+// quotes, with its own quotes turned to `'`, so there a quote only opens or closes.
+const argumentsOf = (argv, isWindows) => {
+  const line = String(argv), args = []
+  const isSpace = at => line[at] === ' ' || line[at] === '\t'
+  let at = 0
+  while (isSpace(at)) at += 1
+  if (at >= line.length) return args
+  let program = ''
+  if (line[at] === '"') {
+    at += 1
+    while (at < line.length && line[at] !== '"') program += line[at++]
+    at += 1
+  } else while (at < line.length && !isSpace(at)) program += line[at++]
+  args.push(program)
+  for (;;) {
+    while (isSpace(at)) at += 1
+    if (at >= line.length) return args
+    let one = '', isQuoted = false
+    while (at < line.length && (isQuoted || !isSpace(at))) {
+      if (isWindows && line[at] === '\\') {
+        let count = 0
+        while (line[at] === '\\') { count += 1; at += 1 }
+        if (line[at] !== '"') { one += '\\'.repeat(count); continue }
+        one += '\\'.repeat(count >> 1)
+        if (count % 2 === 1) { one += '"'; at += 1 }
+        continue
+      }
+      if (line[at] === '"') {
+        // Two quotes inside a quoted part are one plain quote, and the quoted part ends there, as CommandLineToArgvW reads them.
+        if (isWindows && isQuoted && line[at + 1] === '"') { one += '"'; at += 2; isQuoted = false; continue }
+        isQuoted = !isQuoted
+        at += 1
+        continue
+      }
+      one += line[at++]
+    }
+    args.push(one)
+  }
+}
+// The command word Codex reads: the first argument after the program that is not a flag or a flag's value, or ''.
+const serverWord = (argv, isWindows) => {
+  const args = argumentsOf(argv, isWindows)
+  for (let at = 1; at < args.length; at += 1) {
+    const one = args[at]
+    if (!one.startsWith('-')) return one
+    if (VALUE_FLAGS.has(one)) at += 1
+  }
+  return ''
+}
 // Codex's commands that run with no window of a person's (`codex --help`, 0.174): a one-shot run (`exec`, `e`, `review`) such as
 // another tool's, the account and setup tools, and the servers. Only the word right after the program is read: Codex reads that
 // word as its command, never as a prompt, so a prompt or a resumed session (`resume`, `fork`) is still a window. A command after
@@ -92,6 +153,7 @@ const RETRY_MAX_MS = 30_000
 // Codex-named row that cannot be read, with no clear window found.
 export const terminalClients = (rows, platform = process.platform) => {
   const isCodex = platform === 'win32' ? name => /^codex\.exe$/i.test(name) : name => name === 'codex'
+  const isServer = platform === 'darwin' ? argv => SERVER_ANYWHERE.test(argv) : argv => SERVER_COMMANDS.has(serverWord(argv, platform === 'win32'))
   const clients = []
   let isUnsure = false
   for (const row of Array.isArray(rows) ? rows : []) {
@@ -99,7 +161,7 @@ export const terminalClients = (rows, platform = process.platform) => {
     const isKnown = typeof row.argv === 'string' && row.argv !== '' && Number.isSafeInteger(row.started) && row.started > 0 && Number.isSafeInteger(row.pid) && row.pid > 0
     if (!isKnown) { isUnsure = true; continue }
     // The app-server, and the servers the Codex desktop app starts (exec-server) or a host starts (mcp-server), are no window.
-    if (SERVER_COMMAND.test(row.argv) || NO_WINDOW_COMMANDS.has(commandWord(row.argv))) continue
+    if (isServer(row.argv) || NO_WINDOW_COMMANDS.has(commandWord(row.argv))) continue
     clients.push(`${row.pid}:${row.started}`)
   }
   return { clients, isUnsure: isUnsure && clients.length === 0 }
@@ -374,6 +436,9 @@ export const startCodexReceiver = ({
   watchTickMs = tickMs,
   // The process list, `async (why) => rows` (why: 'decide', 'join' or 'start'), and the platform its rows are read for (#1652).
   clients = readCodexClients, platform = process.platform,
+  // The wall clock a claim's time is read on, against the board's own claim time. A test holds it, so a runner that pauses cannot
+  // run a claim short or out before the test says so (#1878).
+  claimNow = () => Date.now(),
 }) => {
   if (typeof threads !== 'function' || !isAbsolute(executable ?? '')) throw new Error('EXPLICIT_EXECUTABLE_REQUIRED')
   const client = boardClient(boardUrl)
@@ -437,7 +502,7 @@ export const startCodexReceiver = ({
     if (q.noneEpoch !== q.epoch) { restart(thread); q.noneEpoch = q.epoch }
   }
   const quietOf = thread => {
-    if (!quiet.has(thread)) quiet.set(thread, { since: null, last: null, marker: undefined, epoch: 0, sampling: null, delay: null, isIdle: false, noneEpoch: null })
+    if (!quiet.has(thread)) quiet.set(thread, { since: null, last: null, marker: undefined, epoch: 0, sampling: null, delay: null, isIdle: false, noneEpoch: null, lookedAt: null, looked: null, isLooking: false, peeking: null })
     return quiet.get(thread)
   }
   // Something happened that the stretch cannot span: it starts again at a later look.
@@ -484,6 +549,13 @@ export const startCodexReceiver = ({
   // watching. A look that is answered late starts a new stretch with its own answer. A turn that began and ended between two
   // looks, however far apart, shows only in the thread's `updatedAt`: a changed one ends the stretch, and a thread that reports
   // none never has one. A look that cannot read the thread's unload delay ends it too.
+  // What the short route needs from a look, noted as soon as thread/read answers (#1908): the thread read idle, is not an ephemeral
+  // one, and the receiver is out of it. The unload delay is the long route's alone, so its config/read never holds this.
+  const note = (q, thread, on, seen) => {
+    if (daemon !== on || quiet.get(thread) !== q) return
+    q.lookedAt = now()
+    q.isIdle = seen?.status === 'idle' && seen.isEphemeral !== true && subs.get(thread)?.mayBeSubscribed !== true
+  }
   const sample = thread => {
     const q = quietOf(thread)
     if (q.sampling !== null) return q.sampling
@@ -491,10 +563,13 @@ export const startCodexReceiver = ({
       const on = daemon, sentAt = now()
       if (q.last === null || sentAt - q.last > 2 * watchTickMs) restart(thread)
       // In the thread, or maybe in it, the receiver's own subscription keeps it loaded: nothing read now is about a person.
-      if (subs.get(thread)?.mayBeSubscribed === true) { q.since = null; q.isIdle = false; return }
+      if (subs.get(thread)?.mayBeSubscribed === true) { q.since = null; q.isIdle = false; q.looked = null; return }
       const epoch = q.epoch
       let seen = null, delay = null
-      try { seen = await read(thread) } catch { /* A look that failed saw nothing. */ }
+      q.isLooking = true
+      q.looked = read(thread).then(found => { seen = found }, () => { /* A look that failed saw nothing. */ })
+        .then(() => { q.isLooking = false; note(q, thread, on, seen) })
+      await q.looked
       if (seen?.status === 'idle') delay = await unloadDelay(seen.cwd)
       // The connection it was asked on is gone, and with it everything seen through it.
       if (daemon !== on || quiet.get(thread) !== q) return
@@ -502,16 +577,28 @@ export const startCodexReceiver = ({
       // Asked in time and answered late: what the thread did meanwhile nobody saw, as when it is asked late.
       if (q.last !== null && at - q.last > 2 * watchTickMs) q.since = null
       q.last = at
-      // What the short route needs from a look: the thread read idle, is not an ephemeral one, and the receiver is out of it.
-      q.isIdle = seen?.status === 'idle' && seen.isEphemeral !== true && subs.get(thread)?.mayBeSubscribed !== true
       if (delay !== null) q.delay = Math.max(q.delay ?? 0, delay)
       const hasMarker = typeof seen?.marker === 'number' || typeof seen?.marker === 'string'
       // An ephemeral thread (a short one the daemon closes by itself) is never a person's.
       if (seen?.status !== 'idle' || seen.isEphemeral || delay === null || !hasMarker || q.epoch !== epoch || subs.get(thread)?.mayBeSubscribed === true || !listing.set.has(thread)) { q.since = null; return }
       if (seen.marker !== q.marker) { q.marker = seen.marker; q.since = null }
       if (q.since === null) q.since = at
-    })().finally(() => { q.sampling = null })
+    })().finally(() => { q.sampling = null; q.isLooking = false })
     return q.sampling
+  }
+  // The short route's look: the thread/read of a new sample, answered without waiting for its config/read. While a sample still
+  // waits on config/read (an unanswered one holds it up to its 5 s limit), a look of its own reads the thread, one at a time.
+  const look = thread => {
+    const q = quietOf(thread)
+    if (q.sampling === null) {
+      void sample(thread)
+      return q.looked ?? Promise.resolve()
+    }
+    if (q.isLooking && q.looked !== null) return q.looked
+    if (q.peeking !== null) return q.peeking
+    const on = daemon
+    q.peeking = read(thread).then(found => found, () => null).then(seen => note(q, thread, on, seen)).finally(() => { q.peeking = null })
+    return q.peeking
   }
   // A person's client is on the thread, or left it less than 60 s ago: the receiver is out of it, the stretch is unbroken up to
   // a look and a listing no older than two ticks, and that listing was asked for one wait after the stretch began. With no client
@@ -521,8 +608,8 @@ export const startCodexReceiver = ({
     // The short route (#1652) has no quiet wait: a person's Codex window is told by the process check in `deliver`, so a thread that
     // reads idle in a fresh look and a fresh listing can take a message at the next tick, however recently a turn ended.
     if (holdOf(thread) === null) {
-      return canTell && q !== undefined && q.last !== null && q.isIdle && subs.get(thread)?.mayBeSubscribed !== true && listing.set.has(thread)
-        && at - q.last <= 2 * watchTickMs && at - listing.sentAt <= 2 * watchTickMs
+      return canTell && q !== undefined && q.lookedAt !== null && q.isIdle && subs.get(thread)?.mayBeSubscribed !== true && listing.set.has(thread)
+        && at - q.lookedAt <= 2 * watchTickMs && at - listing.sentAt <= 2 * watchTickMs
     }
     if (!canTell || q === undefined || q.since === null || q.last === null || q.delay === null || subs.get(thread)?.mayBeSubscribed === true || !listing.set.has(thread)) return false
     if (at - q.last > 2 * watchTickMs || at - listing.sentAt > 2 * watchTickMs) return false
@@ -534,7 +621,9 @@ export const startCodexReceiver = ({
   // Whether a message can go to the thread now, from a fresh look and a listing no older than two ticks.
   const isReady = async thread => {
     if (!canTell || subs.get(thread)?.mayBeSubscribed === true) return false
-    await sample(thread)
+    // The short route waits for a look at the thread only; the long route for the whole sample, its unload delay included.
+    if (holdOf(thread) === null) await look(thread)
+    else await sample(thread)
     if (now() - listing.sentAt > 2 * watchTickMs) try { await list() } catch { return false }
     // A thread with no Codex window found is not claimed on the short wait until its hold is over; the 10-minute wait still holds.
     return isPersonAttached(thread, floorOf(thread))
@@ -986,8 +1075,8 @@ export const startCodexReceiver = ({
           // here, or goes back to the board's queue (below). A connection that is lost meanwhile, or a wait past the board's limit, ends this with no
           // receipt: the board settles a claim it lost the connection of (`uncertain`, `DISCONNECTED`) or expired itself.
           // Measured from the board's own claim time, which is what it expires from, so nothing starts for a claim the card already shows as expired.
-          const waitsSince = Number.isFinite(message.claimed) && message.claimed > 0 ? message.claimed : Date.now()
-          const isDone = () => !isHeld() || Date.now() - waitsSince >= ackMs
+          const waitsSince = Number.isFinite(message.claimed) && message.claimed > 0 ? message.claimed : claimNow()
+          const isDone = () => !isHeld() || claimNow() - waitsSince >= ackMs
           // A claim that waits (the thread was busy, or a join was refused or got no answer, and each starts the wait again) goes back
           // to the board's queue, text and all, once too little of its time is left for a whole wait and two ticks: nothing was asked
           // of Codex for it, since turn/start comes only after this loop. The board then hands it out again when the thread reads as a
@@ -1001,7 +1090,7 @@ export const startCodexReceiver = ({
           // turn/start and never asks again: the board hands the message out again if it took the give-back, and expires the claim if
           // it did not.
           let canGiveBack = typeof unsent === 'function', giveBackAt = 0, wasBusy = false
-          const isShort = () => ackMs - (Date.now() - waitsSince) < (holdOf(thread) === null ? 0 : Math.max(unloadMs, (quiet.get(thread)?.delay ?? 0) + unloadMarginMs)) + 2 * tickMs
+          const isShort = () => ackMs - (claimNow() - waitsSince) < (holdOf(thread) === null ? 0 : Math.max(unloadMs, (quiet.get(thread)?.delay ?? 0) + unloadMarginMs)) + 2 * tickMs
           // 'back': the board took it; 'held': the board saved nothing, so the claim is still this delivery's; 'unknown': either may be so.
           const giveBack = async () => {
             if (!canGiveBack || Date.now() < giveBackAt) return 'held'

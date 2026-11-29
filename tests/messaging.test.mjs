@@ -131,47 +131,38 @@ test('claimed mailbox messages transition to accepted after turn-start delivery 
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
-test('a DeepSeek hook claim nobody accepted is still handed out again after the lease, with its ACK code and a repeat line, at most three times, while a Codex claim reads HOLDER_LOST', () => {
+test('a DeepSeek hook claim nobody accepted reads HOLDER_LOST after its lease, as a Codex claim does, and is never handed out again (#1870)', () => {
   const now = Date.now()
-  // DeepSeek's plugin holds a claim while its session works and delivers it at the next idle, so its claims keep the lease
-  // rule until it can give one back (#1843 answer 3, #1870). Every other hook's claim reads HOLDER_LOST instead.
+  // DeepSeek's plugin gives a claim back while its session works (#1870), so its claims follow the rule every hook's do (#1843).
   const seed = agent => enrollMailbox({ messages: [] }, agent, 'mailbox-session', 'CLI', now, 43_200_000)
   const queue = (state, agent, id, from) => queueMessage(state, { id, target: mailboxId(agent, 'mailbox-session'), turn: 'session', text: id }, from, state.mailboxes[0], now).state
-  const codex = pruneMessages(takeMailboxMessage(queue(seed('codex'), 'codex', 'codex-lapsed', 'board'), 'codex', 'mailbox-session', 'CLI', now, 43_200_000, 'abcdef', 'a1b2c3d4e5f6').state, now + MAILBOX_LEASE_MS)
-  assert.equal(codex.messages[0].error, 'HOLDER_LOST')
-  assert.equal(takeMailboxMessage(codex, 'codex', 'mailbox-session', 'CLI', now + MAILBOX_LEASE_MS, 43_200_000, '222222', 'a1b2c3d4e5f6').message, null)
-  let state = queue(queue(seed('deepseek'), 'deepseek', 'mailbox-lapsed', 'board'), 'deepseek', 'mailbox-behind', 'gemini:sender-session')
-  const take = (at, nonce, ref = 'a1b2c3d4e5f6') => takeMailboxMessage(state, 'deepseek', 'mailbox-session', 'CLI', at, 43_200_000, nonce, ref)
-  let taken = take(now, 'abcdef')
-  state = taken.state
-  // Never accepted, so the accepted-once rule (#1407) does not hold it back.
-  assert.equal(isAcceptedOnce(state.messages[0]), false)
-  assert.equal(taken.message.redelivered, undefined)
-  assert.doesNotMatch(deliveryText(taken.message), /Sent again/)
-  // Inside the lease the session waits, and the message behind it does too.
-  assert.equal(take(now + MAILBOX_LEASE_MS - 1, '111111').message, null)
-  // A live poller of the same session cannot take the lapsed claim, so it keeps waiting behind it.
-  const live = { id: 'live1', agent: 'deepseek', session: 'mailbox-session', surface: 'CLI', turn: 'turn1', expires: now + 10 * MAILBOX_LEASE_MS }
-  const withLive = queueMessage(state, { id: 'live-behind', target: live.id, turn: live.turn, text: 'live' }, 'gemini:live-sender', live, now).state
-  assert.deepEqual(claimMessages(withLive, live, now + MAILBOX_LEASE_MS, '666666').messages, [])
-  for (let round = 1; round <= MAILBOX_REDELIVERIES; round++) {
-    // A write's prune leaves a DeepSeek claim as it was.
-    state = pruneMessages(state, now + round * MAILBOX_LEASE_MS)
-    assert.equal(state.messages[0].error, '')
-    taken = take(now + round * MAILBOX_LEASE_MS, '222222')
+  for (const agent of ['codex', 'deepseek']) {
+    let state = queue(queue(seed(agent), agent, 'mailbox-lapsed', 'board'), agent, 'mailbox-behind', 'gemini:sender-session')
+    const take = (at, nonce) => takeMailboxMessage(state, agent, 'mailbox-session', 'CLI', at, 43_200_000, nonce, 'a1b2c3d4e5f6')
+    const taken = take(now, 'abcdef')
     state = taken.state
-    assert.deepEqual([taken.message.id, taken.message.nonce, taken.message.redelivered], ['mailbox-lapsed', 'abcdef', round])
-    assert.match(deliveryText(taken.message), /\nSent again: [^\n]+\nReply first with this line alone: ACK abcdef\n/)
+    assert.equal(taken.message.id, 'mailbox-lapsed')
+    // Never accepted, so the accepted-once rule (#1407) does not hold it back.
+    assert.equal(isAcceptedOnce(state.messages[0]), false)
+    // Inside the lease the session waits, and the message behind it does too.
+    assert.equal(take(now + MAILBOX_LEASE_MS - 1, '111111').message, null, agent)
+    // A take after the lease and before any prune is handed nothing: the claim is not taken again.
+    assert.equal(take(now + MAILBOX_LEASE_MS, '222222').message, null, agent)
+    // A write's prune after the lease makes it Unsure.
+    state = pruneMessages(state, now + MAILBOX_LEASE_MS)
+    assert.deepEqual([state.messages[0].status, state.messages[0].error, state.messages[0].redelivered], ['uncertain', 'HOLDER_LOST', undefined], agent)
+    for (let round = 1; round <= MAILBOX_REDELIVERIES + 1; round++) assert.equal(take(now + round * MAILBOX_LEASE_MS, '333333').message, null, `${agent} round ${round}`)
   }
-  assert.equal(take(now + (MAILBOX_REDELIVERIES + 1) * MAILBOX_LEASE_MS, '333333').message, null)
-  const saved = parseMessageStore(JSON.stringify({ version: 2, ...state }), now)
-  assert.deepEqual([saved.messages[0].ref, saved.messages[0].redelivered], ['a1b2c3d4e5f6', MAILBOX_REDELIVERIES])
+  // A store an earlier release saved with a DeepSeek repeat count still loads, and its message is not handed out again.
+  const repeated = takeMailboxMessage(queue(seed('deepseek'), 'deepseek', 'mailbox-old', 'board'), 'deepseek', 'mailbox-session', 'CLI', now, 43_200_000, 'abcdef', 'a1b2c3d4e5f6').state
+  const old = { ...repeated, messages: [{ ...repeated.messages[0], redelivered: MAILBOX_REDELIVERIES - 1 }] }
+  const saved = parseMessageStore(JSON.stringify({ version: 2, ...old }), now)
+  assert.deepEqual([saved.messages[0].ref, saved.messages[0].redelivered], ['a1b2c3d4e5f6', MAILBOX_REDELIVERIES - 1])
   for (const bad of [{ ref: 'not-a-ref' }, { redelivered: 0 }, { redelivered: MAILBOX_REDELIVERIES + 1 }]) {
-    assert.throws(() => parseMessageStore(JSON.stringify({ version: 2, ...state, messages: [{ ...state.messages[0], ...bad }] }), now), /INVALID_MESSAGE_STORE/)
+    assert.throws(() => parseMessageStore(JSON.stringify({ version: 2, ...old, messages: [{ ...old.messages[0], ...bad }] }), now), /INVALID_MESSAGE_STORE/)
   }
-  // The late accept still lands with the one ACK code, and the next message goes out.
-  state = acceptMailboxMessage(state, 'deepseek', 'mailbox-session', 'mailbox-lapsed', 'abcdef', now + 4 * MAILBOX_LEASE_MS)
-  assert.equal(take(now + 4 * MAILBOX_LEASE_MS, '444444').message.id, 'mailbox-behind')
+  assert.equal(takeMailboxMessage(old, 'deepseek', 'mailbox-session', 'CLI', now + MAILBOX_LEASE_MS, 43_200_000, '444444', 'a1b2c3d4e5f6').message, null)
+  assert.equal(pruneMessages(old, now + MAILBOX_LEASE_MS).messages[0].error, 'HOLDER_LOST')
   // A claim no hook named (board_inbox) is handed over once.
   const inbox = takeMailboxMessage(mailboxQueue(mailboxSeed(now), 'mailbox-once', 'board', now), 'codex', 'mailbox-session', 'CLI', now, 43_200_000, 'abcdef').state
   assert.equal(takeMailboxMessage(inbox, 'codex', 'mailbox-session', 'CLI', now + 10 * MAILBOX_LEASE_MS, '555555', 'a1b2c3d4e5f6').message, null)
@@ -249,35 +240,20 @@ test('a store whose bound turn or mailbox turn is not a turn id is refused', () 
 const mailboxAt = (id, agent = 'codex') => ({ id, target: mailboxId(agent, 'mailbox-session'), turn: 'session', text: id })
 const mailboxBound = (state, id, surface, now, agent = 'codex') => queueMessage(state, mailboxAt(id, agent), 'board', state.mailboxes[0], now, 'local', undefined, undefined, surface).state
 const mailboxHook = (state, surface, at, nonce, agent = 'codex') => takeMailboxMessage(state, agent, 'mailbox-session', surface, at, 43_200_000, nonce, 'a1b2c3d4e5f6')
-// Only DeepSeek's claims are still handed out again after the lease (#1843 answer 3).
-const deepseekSeed = now => enrollMailbox({ messages: [] }, 'deepseek', 'mailbox-session', 'CLI', now, 43_200_000)
-const deepseekQueue = (state, id, from, now) => queueMessage(state, mailboxAt(id, 'deepseek'), from, state.mailboxes[0], now).state
-
-test('a lapsed DeepSeek claim saved for one surface holds back its session for a hook on another, and only a hook on its own surface takes it again', () => {
+test('a lapsed DeepSeek claim saved for one surface is not taken again by a hook on that surface or another (#1870)', () => {
   const now = Date.now()
-  let state = deepseekQueue(mailboxBound(deepseekSeed(now), 'bound-first', SURFACE_IDS.cli, now, 'deepseek'), 'unbound-later', 'gemini:sender-session', now)
+  const seed = enrollMailbox({ messages: [] }, 'deepseek', 'mailbox-session', 'CLI', now, 43_200_000)
+  let state = queueMessage(mailboxBound(seed, 'bound-first', SURFACE_IDS.cli, now, 'deepseek'), mailboxAt('unbound-later', 'deepseek'), 'gemini:sender-session', seed.mailboxes[0], now).state
   let taken = mailboxHook(state, SURFACE_IDS.cli, now, 'abcdef', 'deepseek')
   state = taken.state
   assert.equal(taken.message.id, 'bound-first')
-  // The claim lapses and the next hook reads unknown: it cannot take the claim, and nothing else goes out meanwhile.
-  taken = mailboxHook(state, SURFACE_IDS.unknown, now + MAILBOX_LEASE_MS, '111111', 'deepseek')
-  assert.equal(taken.message, null)
-  state = taken.state
+  // The claim lapses: a hook on another surface and one on its own surface both take nothing, and nothing else goes out meanwhile.
+  for (const surface of [SURFACE_IDS.unknown, SURFACE_IDS.cli]) {
+    taken = mailboxHook(state, surface, now + MAILBOX_LEASE_MS + 1, '222222', 'deepseek')
+    assert.equal(taken.message, null, surface)
+    state = taken.state
+  }
   assert.deepEqual(state.messages.map(one => [one.id, one.status]), [['bound-first', 'uncertain'], ['unbound-later', 'queued']])
-  taken = mailboxHook(state, SURFACE_IDS.cli, now + MAILBOX_LEASE_MS + 1, '222222', 'deepseek')
-  assert.deepEqual([taken.message.id, taken.message.nonce, taken.message.redelivered], ['bound-first', 'abcdef', 1])
-})
-
-test("a DeepSeek hook takes its session's lapsed claim again before a queued message, even one queued earlier", () => {
-  const now = Date.now()
-  let state = deepseekQueue(mailboxBound(deepseekSeed(now), 'bound-queued', SURFACE_IDS.cli, now, 'deepseek'), 'unbound-claimed', 'gemini:sender-session', now)
-  // A hook reading unknown cannot take the bound message, so it takes the unbound one behind it.
-  let taken = mailboxHook(state, SURFACE_IDS.unknown, now, 'abcdef', 'deepseek')
-  state = taken.state
-  assert.equal(taken.message.id, 'unbound-claimed')
-  taken = mailboxHook(state, SURFACE_IDS.cli, now + MAILBOX_LEASE_MS, '222222', 'deepseek')
-  assert.deepEqual([taken.message.id, taken.message.redelivered], ['unbound-claimed', 1])
-  assert.equal(taken.state.messages.find(one => one.id === 'bound-queued').status, 'queued')
 })
 
 test('a mailbox message its host accepted is not handed out again after an uncertain receipt with no error, once the lease has passed', () => {
@@ -1020,29 +996,95 @@ test('a hook that stops waiting after a running board claimed its message hands 
   } finally { if (server) await new Promise(done => server.close(done)); hub?.close(); rmSync(dir, { recursive: true, force: true }) }
 })
 
-test('a hook still takes its mailbox message from a running board started before claims had names', async () => {
+// A board from before #990 refuses the claim's name, as its field check does. A take without a name is recorded, then
+// answered by the store (`answer`), cut (`cut`) or never answered (`hang`); a take must never send one (#1638).
+const olderBoard = async (dir, unnamed) => {
+  const hub = createMessaging(dir)
+  const now = Date.now()
+  hub.act('mailbox-turn', { agent: 'codex', session: 'mailbox-session', surface: 'CLI' }, now)
+  hub.act('send', { id: 'mailbox-old-board', target: mailboxId('codex', 'mailbox-session'), turn: 'session', text: 'old board' }, now)
+  const nameless = []
+  const server = createServer(async (req, res) => {
+    try {
+      let text = ''
+      for await (const chunk of req) text += chunk
+      const body = JSON.parse(text)
+      const action = req.url.split('/').at(-1)
+      if (body.ref !== undefined) throw new Error('UNKNOWN_FIELD')
+      if (action === 'mailbox-turn') {
+        nameless.push(body)
+        if (unnamed === 'cut') { req.socket.destroy(); return }
+        if (unnamed === 'hang') return
+      }
+      res.end(JSON.stringify(hub.act(action, body, Date.now())))
+    } catch (error) { if (!res.destroyed) { res.statusCode = 409; res.end(JSON.stringify({ error: error.message })) } }
+  })
+  await new Promise(done => server.listen(0, '127.0.0.1', done))
+  hub.recordOwner(server.address().port, `http://127.0.0.1:${server.address().port}/?t=synthetic`)
+  const held = () => parseMessageStore(readFileSync(join(dir, 'messages.json'), 'utf8'), Date.now()).messages[0]
+  const close = async () => { server.closeAllConnections(); await new Promise(done => server.close(done)); hub.close() }
+  return { nameless, held, close }
+}
+
+test('a hook take on a board started before claims had names takes nothing and leaves the message queued', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'mailbox-old-board-'))
+  let board
+  try {
+    board = await olderBoard(dir, 'answer')
+    const mailbox = hookMailbox(dir, 2000)
+    assert.equal(await mailbox.turn('codex', 'mailbox-session', 'CLI', Date.now()), null)
+    assert.deepEqual(board.nameless, [])
+    assert.equal(mailbox.error, 'BOARD_OLDER')
+    assert.equal(mailbox.hasHeldClaim, false)
+    const held = board.held()
+    assert.deepEqual([held.status, held.ref, held.claimed], ['queued', undefined, 0])
+  } finally { await board?.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+for (const [unnamed, name] of [['cut', 'a cut take'], ['hang', 'a take that times out']]) {
+  test(`${name} on a board started before claims had names leaves the message queued`, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mailbox-old-board-'))
+    let board
+    try {
+      board = await olderBoard(dir, unnamed)
+      const mailbox = hookMailbox(dir, 1000)
+      assert.equal(await mailbox.turn('codex', 'mailbox-session', 'CLI', Date.now()), null)
+      assert.deepEqual(board.nameless, [])
+      assert.equal(mailbox.hasHeldClaim, false)
+      assert.equal(mailbox.error, 'BOARD_OLDER')
+      const held = board.held()
+      assert.deepEqual([held.status, held.ref, held.claimed], ['queued', undefined, 0])
+    } finally { await board?.close(); rmSync(dir, { recursive: true, force: true }) }
+  })
+}
+
+test('a hook take on a board that knows a claim\'s name but not a turn\'s number or id still takes, with the name', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mailbox-mid-board-'))
   let hub, server
   try {
     const now = Date.now()
     hub = createMessaging(dir)
     hub.act('mailbox-turn', { agent: 'codex', session: 'mailbox-session', surface: 'CLI' }, now)
-    hub.act('send', { id: 'mailbox-old-board', target: mailboxId('codex', 'mailbox-session'), turn: 'session', text: 'old board' }, now)
+    hub.act('send', { id: 'mailbox-mid-board', target: mailboxId('codex', 'mailbox-session'), turn: 'session', text: 'mid board' }, now)
+    const takes = []
     server = createServer(async (req, res) => {
       try {
         let text = ''
         for await (const chunk of req) text += chunk
         const body = JSON.parse(text)
-        // A board from before #990 refuses the claim's name, as its field check does.
-        if (body.ref !== undefined) throw new Error('UNKNOWN_FIELD')
-        res.end(JSON.stringify(hub.act(req.url.split('/').at(-1), body, Date.now())))
+        const action = req.url.split('/').at(-1)
+        if (action === 'mailbox-turn') takes.push(Object.keys(body).sort().join(' '))
+        // A board started after #990 but before Antigravity's turn numbers (#1396) and turn ids (#319) refuses those fields.
+        if (body.seq !== undefined || body.hostTurn !== undefined) throw new Error('UNKNOWN_FIELD')
+        res.end(JSON.stringify(hub.act(action, body, Date.now())))
       } catch (error) { if (!res.destroyed) { res.statusCode = 409; res.end(JSON.stringify({ error: error.message })) } }
     })
     await new Promise(done => server.listen(0, '127.0.0.1', done))
-    const url = `http://127.0.0.1:${server.address().port}`
-    hub.recordOwner(server.address().port, `${url}/?t=synthetic`)
-    const message = await turnOrDeferred(hookMailbox(dir, 2000), ['codex', 'mailbox-session', 'CLI', Date.now()], () => hub.snapshot(Date.now()).messages[0].status)
-    assert.deepEqual([message.id, message.ref], ['mailbox-old-board', undefined])
+    hub.recordOwner(server.address().port, `http://127.0.0.1:${server.address().port}/?t=synthetic`)
+    const message = await turnOrDeferred(hookMailbox(dir, 2000), ['codex', 'mailbox-session', 'CLI', Date.now(), undefined, { seq: 3, hostTurn: 'synthetic-turn' }], () => hub.snapshot(Date.now()).messages[0].status)
+    assert.equal(message.id, 'mailbox-mid-board')
+    assert.match(message.ref, /^[0-9a-f]{12}$/)
+    assert.ok(takes.every(keys => keys.includes('ref')), takes.join(' | '))
   } finally { if (server) await new Promise(done => server.close(done)); hub?.close(); rmSync(dir, { recursive: true, force: true }) }
 })
 
@@ -1875,9 +1917,12 @@ const start = async (dir, fault = '', args = ['--messages-dir', join(dir, 'messa
   const routesFile = join(dir, 'routes.json'); writeFileSync(routesFile, JSON.stringify(routes))
   const child = spawn(process.execPath, ['-r', tracer, ...(fault ? ['-r', preload] : []), script, '--serve-child', ...args], { windowsHide: true, env: { ...process.env, AGENT_BOARD_CODEX_BIN: process.env.AGENT_BOARD_CODEX_BIN ?? '', CLAUDE_PROGRESS_FILE: '', AGENT_BOARD_ROUTES: routesFile, HOME: dir, USERPROFILE: dir, TEMP: dir, TMP: dir, TMPDIR: dir, APPDATA: dir, LOCALAPPDATA: dir, XDG_CONFIG_HOME: dir, XDG_DATA_HOME: dir, XDG_STATE_HOME: dir, XDG_CACHE_HOME: dir, CLAUDE_CONFIG_DIR: dir, HERMES_HOME: dir, CODEX_HOME: dir, GROK_HOME: dir, OPENCLAW_STATE_DIR: dir, XDG_RUNTIME_DIR: runtime, AGENT_BOARD_TEST_START_TRACE: trace, ...(handoff === undefined ? {} : { [RUNTIME_FOLDER_ENV]: handoff }), ...env }, stdio: ['ignore', 'pipe', 'pipe'] })
   const exited = new Promise(done => child.once('exit', done))
+  // The child's stderr, kept for the whole run: a call that cannot reach the board names why it went (#1958).
+  let err = ''
+  child.stderr.on('data', b => { err += b })
   let address
   try { address = await new Promise((done, fail) => {
-    let out = '', err = ''
+    let out = ''
     const report = () => `after ${Math.round(performance.now() - startedAt)} ms${prepared}; stdout ${out.length} bytes; stderr ${JSON.stringify(err.slice(-2000))}; child: ${startTrace(trace)}`
     // The start's time and the phases the child logged, kept for the summary line at the end. Only
     // the first outcome counts: the child exits normally when its test closes the page.
@@ -1888,7 +1933,6 @@ const start = async (dir, fault = '', args = ['--messages-dir', join(dir, 'messa
       startTimes.push({ ms: Math.round(performance.now() - startedAt), ok, phases: startTrace(trace) })
     }
     const timer = setTimeout(() => { note(false); fail(new Error('start timeout ' + report())); child.kill() }, 10000)
-    child.stderr.on('data', b => { err += b })
     child.stdout.on('data', b => {
       out += b
       if (!out.includes('\n')) return
@@ -1900,8 +1944,17 @@ const start = async (dir, fault = '', args = ['--messages-dir', join(dir, 'messa
   })
   } catch (error) { child.kill(); await exited; throw error }
   const url = new URL(address)
+  // A call that cannot reach the board (ECONNREFUSED: the board went) says how the child ended and what it last wrote to
+  // stderr, so a CI failure shows why the board stopped (#1958). A child still running a moment later is said to be.
+  const childReport = async () => {
+    if (child.exitCode === null && child.signalCode === null) await Promise.race([exited, pause(1000)])
+    const state = child.exitCode === null && child.signalCode === null ? 'still running' : `exit code ${child.exitCode}, signal ${child.signalCode}`
+    return `board child ${state}; stderr ${JSON.stringify(err.slice(-2000))}`
+  }
   const call = async (path, body, headers = {}) => {
-    const response = await fetch(new URL(path, url), { method: body === undefined ? 'GET' : 'POST', headers: { 'x-board-token': url.searchParams.get('t'), 'content-type': 'application/json', ...headers }, body: body === undefined ? undefined : JSON.stringify(body) })
+    let response
+    try { response = await fetch(new URL(path, url), { method: body === undefined ? 'GET' : 'POST', headers: { 'x-board-token': url.searchParams.get('t'), 'content-type': 'application/json', ...headers }, body: body === undefined ? undefined : JSON.stringify(body) }) }
+    catch (error) { throw new Error(`${error.message}${error.cause?.code ? ' (' + error.cause.code + ')' : ''} on ${path}; ${await childReport()}`, { cause: error }) }
     return { status: response.status, body: await response.json() }
   }
   const close = async () => {
@@ -1913,7 +1966,7 @@ const start = async (dir, fault = '', args = ['--messages-dir', join(dir, 'messa
     }
     finally { if (child.exitCode === null && child.signalCode === null) child.kill(); await exited }
   }
-  return { address, call, close, exited }
+  return { address, call, close, exited, kill: signal => child.kill(signal) }
 }
 const readFileSyncSafe = file => { try { return readFileSync(file, 'utf8') } catch { return null } }
 // Transport sends need an exact progress row so the board can establish the receiver's state.
@@ -3304,6 +3357,116 @@ test('receiver polls do not keep an idle page open', async () => fixture(async b
   const timer = setInterval(() => { void board.call('/api/messages/poll', { connection: one.id, secret: one.secret, turn: one.turn }).catch(() => undefined) }, 80)
   try { await waitFor(() => isExited) } finally { clearInterval(timer) }
 }, '', ['--idle-minutes', '0.01']))
+
+// #1958: a call to a board that went names how the child ended and what it last wrote to stderr.
+const endOnFlag = `const flag = path.join(directory, 'end-now')
+const check = setInterval(() => { if (!fs.existsSync(flag)) return; clearInterval(check); process.stderr.write('synthetic board end note\\n'); process.exit(7) }, 20)
+check.unref()
+`
+test('a call to a board child that exited on its own names its exit code and stderr (#1958)', async () => fixture(async (board, dir) => {
+  assert.equal((await board.call('/api/ping')).status, 200)
+  writeFileSync(join(dir, 'end-now'), '')
+  await board.exited
+  await assert.rejects(board.call('/api/ping'), error => {
+    assert.match(error.message, /ECONNREFUSED/)
+    assert.match(error.message, /exit code 7, signal null/)
+    assert.match(error.message, /synthetic board end note/)
+    return true
+  })
+}, endOnFlag))
+
+test('a call to a board child ended by a signal names the signal (#1958)', async () => fixture(async board => {
+  assert.equal((await board.call('/api/ping')).status, 200)
+  board.kill('SIGKILL')
+  await board.exited
+  await assert.rejects(board.call('/api/ping'), error => {
+    assert.match(error.message, /exit code null, signal SIGKILL/)
+    return true
+  })
+}))
+
+// #1958: stalls of the board's own event loop, from a preload. Each starts when the board's server listens, the moment its
+// idle timer starts (--idle-minutes 0.03: 1.8 s, checked every 1.8 s). The first busy-waits 2 s from a setImmediate 1.5 s
+// in, so the idle check at 1.8 s runs late, in the timers phase, before the polls queued in the stall are read.
+const stallFault = (stalls = '') => `const http = require('node:http')
+const hold = ms => { const until = Date.now() + ms; while (Date.now() < until) {} }
+let isArmed = false
+const listen = http.Server.prototype.listen
+http.Server.prototype.listen = function (...rest) {
+  if (!isArmed) {
+    isArmed = true
+    this.once('listening', () => setTimeout(() => setImmediate(() => { ${stalls}; hold(2000) }), 1500).unref())
+  }
+  return listen.apply(this, rest)
+}
+`
+const pollEvery100 = async (board, ms) => {
+  let calls = 0
+  for (const until = Date.now() + ms; Date.now() < until; calls++) {
+    assert.equal((await board.call('/api/ping')).status, 200)
+    await pause(100)
+  }
+  return calls
+}
+
+// A ping on a connection of its own (no keep-alive): after a stall the server accepts it in one poll phase and reads it
+// in a later one, so a check that runs between the two must not take the board for idle.
+const freshPing = address => new Promise((done, fail) => {
+  const url = new URL(address)
+  const req = request({ hostname: url.hostname, port: url.port, path: '/api/ping', agent: false, headers: { 'x-board-token': url.searchParams.get('t') } }, res => {
+    res.resume()
+    res.on('end', () => done(res.statusCode))
+  })
+  req.on('error', fail)
+  req.end()
+})
+
+test('a board held 2 s while it is polled every 100 ms answers every call and does not stop as idle (#1958)', async () => fixture(async board => {
+  assert.ok(await pollEvery100(board, 5000) > 10)
+  assert.equal((await board.call('/api/ping')).status, 200)
+}, stallFault(), ['--idle-minutes', '0.03']))
+
+test('a second stall after the idle re-check is set up, in the timers phase and after the poll phase, does not stop a polled board (#1958)', async () => fixture(async board => {
+  // Every poll on a new connection: none is read in the poll phase that accepts it, so only a re-check that saw the
+  // stalls waits for the phase that serves them.
+  let calls = 0
+  for (const until = Date.now() + 7000; Date.now() < until; calls++) {
+    assert.equal(await freshPing(board.address), 200)
+    await pause(100)
+  }
+  assert.ok(calls > 10)
+  assert.equal((await board.call('/api/ping')).status, 200)
+  // The second stall is a timer due after the idle check, so it runs right after it in the same timers phase, once the
+  // re-check is set up; the third is a setImmediate it schedules, which runs after the next poll phase.
+}, stallFault('setTimeout(() => { hold(1000); setImmediate(() => hold(1000)) }, 1000)'), ['--idle-minutes', '0.03']))
+
+test('a short second stall of 80 ms in a callback after the poll phase, once the idle re-check is set up, does not stop a polled board (#1958)', async () => fixture(async board => {
+  // The 80 ms is under any timer's lateness margin, so only a re-check that sees the stall itself waits for the poll
+  // phase that reads the new connections accepted before it.
+  let calls = 0
+  for (const until = Date.now() + 6000; Date.now() < until; calls++) {
+    assert.equal(await freshPing(board.address), 200)
+    await pause(100)
+  }
+  assert.ok(calls > 10)
+  // The second stall is a setImmediate that a timer due after the idle check queues in the same timers phase, so it
+  // runs in the check phase right after the re-check is set up.
+}, stallFault('setTimeout(() => setImmediate(() => hold(80)), 1000)'), ['--idle-minutes', '0.03']))
+
+test('a board closed by a request that waited out a stall, while its idle re-check is pending, stops once and cleanly (#1958)', async () => fixture(async board => {
+  // Sent 2 s after the start, inside the stall (1.5 s to 3.5 s after the server listens): it is read after the idle check
+  // that set up the re-check, so the close and the re-check meet.
+  await pause(2000)
+  assert.equal((await board.call('/api/close', {})).status, 200)
+  const ended = await Promise.race([board.exited.then(code => 'exited ' + code), pause(10000).then(() => 'still running')])
+  assert.equal(ended, 'exited 0')
+  await assert.rejects(board.call('/api/ping'), /exit code 0, signal null; stderr ""/)
+}, stallFault(), ['--idle-minutes', '0.03']))
+
+test('a board held 2 s that nobody polls still stops as idle (#1958)', async () => fixture(async board => {
+  const ended = await Promise.race([board.exited.then(code => 'exited ' + code), pause(15000).then(() => 'still running')])
+  assert.equal(ended, 'exited 0')
+}, stallFault(), ['--idle-minutes', '0.03']))
 
 // The flag file holds an error code and how many renames of the claimed store fail with it.
 const failingRename = `const original = fs.renameSync
@@ -6124,6 +6287,45 @@ test('a delay the daemon will not give does not send a terminal thread to the 10
   await codexAtOnce(board, dir, { daemonConfig: { configFaults } })
 }))
 
+test('an unanswered config/read does not hold the short route while a Codex window is open (#1908)', () => codexFixture(async (board, dir) => {
+  // The daemon never answers config/read (its 5 s limit runs out on every look). With a Codex window open the message is started
+  // from the thread/read look at the next tick: the unload delay is the long route's alone.
+  const muted = join(dir, 'config-muted')
+  writeFileSync(muted, 'mute')
+  const person = join(dir, 'person')
+  writeFileSync(person, '')
+  const daemon = codexDaemon(dir, { person, unloadSecs: 'none', configFaults: muted })
+  const stepped = codexStepped(board, daemon, codexWindow)
+  try {
+    const connection = await codexConnection(board)
+    await stepped.settle(2)
+    // The precondition: config/read was asked, and its answer is still outstanding.
+    assert.ok(daemon.calls().some(one => one.method === 'config/read'), 'config/read was asked')
+    const sentAt = Date.now()
+    assert.equal(await codexSend(board, connection), 200)
+    await waitFor(async () => codexStarts(daemon) === 1)
+    // A board poll and a receiver tick, well inside the 5 s an unanswered config/read would hold each look.
+    assert.ok(Date.now() - sentAt < 4000, `started ${Date.now() - sentAt} ms after the send`)
+    assert.equal(stepped.now(), 0)
+    await waitFor(async () => (await codexMessage(board, 'AB-CX-001'))?.status === 'acknowledged')
+  } finally { await stepped.receiver.close() }
+  // No Codex window found: the long route, which needs the unload delay, still waits for it. While config/read goes unanswered
+  // nothing is started; once it answers, the message goes only after the 10-minute wait, as on main.
+  const second = codexCase(dir, 1, { person, configFaults: muted, unloadSecs: 'none' })
+  const unreadable = codexStepped(board, second.daemon, { clients: async () => [] })
+  try {
+    const connection = await codexConnection(board)
+    assert.equal(await codexSend(board, connection, second.id), 200)
+    await unreadable.advance(20_000, { step: 10_000 })
+    assert.deepEqual([codexStarts(second.daemon), (await codexMessage(board, second.id)).status], [0, 'queued'])
+    unlinkSync(muted)
+    let at = null
+    await unreadable.advance(900_000, { step: 10_000, done: () => { if (codexStarts(second.daemon) > 0) at ??= unreadable.now(); return at !== null } })
+    assert.equal(codexStarts(second.daemon), 1)
+    assert.ok(at >= 605_000, `started at ${Math.round(at / 1000)} s by the receiver's clock`)
+  } finally { await unreadable.receiver.close() }
+}))
+
 test('terminal gone, thread still listed: not started at the next tick, and started only once the 10-minute wait is over (#1652)', () => codexFixture(async (board, dir) => {
   const person = join(dir, 'person')
   writeFileSync(person, '')
@@ -6369,6 +6571,49 @@ test('the Codex desktop app\'s exec-server and an MCP server are not counted as 
   // A terminal window beside them is still found.
   assert.deepEqual(terminalClients([...app, { pid: 33, started: at, name: 'codex.exe', argv: 'codex' }], 'win32'), { clients: [`33:${at}`], isUnsure: false })
   assert.deepEqual(terminalClients([{ pid: 40, started: at, name: 'codex', argv: '/usr/bin/codex exec-server' }], 'linux'), { clients: [], isUnsure: false })
+})
+
+test('a Codex window whose prompt names a server command is still a window (#1907)', async () => {
+  const { terminalClients } = await import('../scripts/codex-receiver.mjs')
+  const at = 1_700_000_000_000
+  // Windows windows whose prompt (or a flag's value) holds a server command's name as a word: each is a person's window.
+  const windows = [
+    { pid: 50, started: at, name: 'codex.exe', argv: 'codex "why does app-server hang"' },
+    { pid: 51, started: at, name: 'codex.exe', argv: '"C:\\Program Files\\Codex\\codex.exe" "explain exec-server"' },
+    { pid: 52, started: at, name: 'codex.exe', argv: 'codex.exe -m synthetic-model "is mcp-server running?"' },
+    { pid: 53, started: at, name: 'codex.exe', argv: 'codex -c "notes=app-server" "read the logs"' },
+    { pid: 54, started: at, name: 'codex.exe', argv: 'codex resume --last "compare app-server and mcp-server"' },
+    { pid: 55, started: at, name: 'codex.exe', argv: 'codex "say \\"app-server\\" twice"' },
+    // Two quotes inside a quoted part: CommandLineToArgvW reads `"app-server"""` as `app-server"` and `"say ""app-server"" twice"`
+    // as `say "app-server` and `twice`, both prompts (#1990 review, codex_859).
+    { pid: 56, started: at, name: 'codex.exe', argv: 'codex.exe "app-server"""' },
+    { pid: 57, started: at, name: 'codex.exe', argv: 'codex.exe "exec-server"""' },
+    { pid: 58, started: at, name: 'codex.exe', argv: 'codex.exe "mcp-server"""' },
+    { pid: 59, started: at, name: 'codex.exe', argv: 'codex.exe "say ""app-server"" twice"' },
+  ]
+  for (const row of windows) assert.deepEqual(terminalClients([row], 'win32'), { clients: [`${row.pid}:${at}`], isUnsure: false }, row.argv)
+  // The same on Linux, whose command line quotes an argument holding a space.
+  assert.deepEqual(terminalClients([{ pid: 60, started: at, name: 'codex', argv: '/usr/bin/codex "why does app-server hang"' }], 'linux'), { clients: [`60:${at}`], isUnsure: false })
+  // The real servers stay no window: the command word right after the program, or after its flags and their values.
+  const servers = [
+    { pid: 70, started: at, name: 'codex.exe', argv: 'codex app-server' },
+    { pid: 71, started: at, name: 'codex.exe', argv: 'codex.exe exec-server --listen stdio' },
+    { pid: 72, started: at, name: 'codex.exe', argv: 'codex mcp-server' },
+    { pid: 73, started: at, name: 'codex.exe', argv: '"C:\\Program Files\\Codex\\codex.exe" app-server proxy' },
+    { pid: 74, started: at, name: 'codex.exe', argv: '"C:\\Program Files\\Codex\\codex.exe" -c features.prefer_mxc=true -c "forced_login_method=\\"chatgpt\\"" exec-server --listen stdio' },
+    { pid: 75, started: at, name: 'codex.exe', argv: 'codex.exe --config=features.x=true --model synthetic-model mcp-server' },
+    // An escaped quote outside a quoted part is a plain quote to Windows, so the value ends at the space (#1990 review, codex_851).
+    { pid: 76, started: at, name: 'codex.exe', argv: 'codex.exe -c forced_login_method=\\"chatgpt\\" exec-server --listen stdio' },
+    { pid: 77, started: at, name: 'codex.exe', argv: 'codex.exe -c x="a b" exec-server' },
+    { pid: 78, started: at, name: 'codex.exe', argv: 'codex.exe -c "k=C:\\dir\\\\" app-server' },
+  ]
+  for (const row of servers) assert.deepEqual(terminalClients([row], 'win32'), { clients: [], isUnsure: false }, row.argv)
+  assert.deepEqual(terminalClients([{ pid: 80, started: at, name: 'codex', argv: '"/opt/My Tools/codex" -c k=v app-server' }], 'linux'), { clients: [], isUnsure: false })
+  // macOS's ps loses the quotes: `codex -C "/tmp/My Project" app-server` reads as `codex -C /tmp/My Project app-server`, so there a
+  // server's name anywhere after the program keeps the row off the windows (Greptile on #1990).
+  const { parsePsClients } = await import('../scripts/codex-receiver.mjs')
+  const ps = ['  901 Thu Nov 26 10:11:12 2026 /usr/local/bin/codex -C /tmp/My Project app-server', '  902 Thu Nov 26 10:11:13 2026 /usr/local/bin/codex -c k=v exec-server --listen stdio', '  903 Thu Nov 26 10:11:14 2026 /usr/local/bin/codex resume abc', ''].join('\n')
+  assert.deepEqual(terminalClients(parsePsClients(ps), 'darwin').clients, [`903:${Date.parse('Thu Nov 26 10:11:14 2026 UTC')}`])
 })
 
 test('a one-shot Codex run (codex exec) and Codex\'s other commands are not counted as a terminal window, while a prompt or a resumed session still is (#1652)', async () => {
@@ -6752,6 +6997,18 @@ test('a reply queued for the app keeps its leave stamp and its limit when the re
   assert.equal(messageIn(disconnectMessages(left, app.id, now + 120_000, true), 'left-one').leftAt, now + 60_000, 'left again, it keeps the first time')
 })
 
+// The clock a give-back test reads a claim's time on (#1878). It stands at 0, a time before any claim, so the claim can neither run
+// short nor run out however long the runner pauses, until the test moves it to a time it counts from the board's own claim time.
+const codexClaimClock = () => { let at = 0; return { now: () => at, set: value => { at = value } } }
+const codexReads = daemon => daemon.calls().filter(one => one.method === 'thread/read').length
+// Waits for the message's status; on a timeout it says what the receiver saw, so a lost or refused give-back names itself.
+const codexWaitStatus = async (board, daemon, status, errors) => {
+  try { return await waitFor(async () => (await codexMessage(board, 'AB-CX-001'))?.status === status) } catch (error) {
+    const message = await codexMessage(board, 'AB-CX-001')
+    const seen = { errors, status: message?.status, error: message?.error, claimed: message?.claimed, sinceClaim: message?.claimed > 0 ? Date.now() - message.claimed : null, methods: codexMethods(daemon).slice(-8) }
+    throw new Error(`${error.message} waiting for ${status}: ${JSON.stringify(seen)}`)
+  }
+}
 // The claim meets the person's turn, which ends right after the receiver leaves again. A whole wait is 2 s here and the claim's time
 // 4 s, so the receiver gives the claim back while it watches the idle thread again (with less than 2.2 s left, about 1.8 s in), and the
 // thread reads as a person's about 2 s after the turn ended, well inside the claim's time.
@@ -6822,13 +7079,18 @@ test("a Codex claim whose give-back met a busy message store (503, nothing saved
 // The person's turn runs on past the first give-back: the turn ends about 1.4 s after it (minute 24 of 30 for real), when a whole
 // wait no longer fits in the claim's time. The first three give-backs meet a busy store (503), a tick apart; the fourth reaches the board.
 test("a Codex claim whose give-back met a busy message store and whose thread stays busy is given back a tick later, and is delivered once after (#1625)", () => codexFixture(async (board, dir) => {
-  const errors = []
-  const { daemon, proxy, close } = await codexGiveBackCase(board, dir, 'unsent-busy-thrice', { onError: error => errors.push(error.message), endTurn: async ({ proxy, daemon }) => {
+  const errors = [], clock = codexClaimClock()
+  const { daemon, proxy, close } = await codexGiveBackCase(board, dir, 'unsent-busy-thrice', { onError: error => errors.push(error.message), receiverOptions: { claimNow: clock.now }, endTurn: async ({ proxy, daemon }) => {
+    // The claim's time stood still until the receiver left; now less than a whole wait and two ticks is left of it (2200 ms of
+    // 4000), and stays so, however long the runner takes over the three busy answers (#1878).
+    clock.set((await codexMessage(board, 'AB-CX-001')).claimed + 1801)
     await waitFor(async () => proxy.faults() > 0)
     // The store was busy and saved nothing; the give-back asked again puts the message back in the queue with its text, before the
     // turn ends. A receiver that held the claim instead would let it run out here.
-    await waitFor(async () => (await codexMessage(board, 'AB-CX-001'))?.status === 'queued')
+    await codexWaitStatus(board, daemon, 'queued', errors)
     assert.equal(codexStarts(daemon), 0)
+    // The next claim has its whole time.
+    clock.set(0)
     await pause(1400)
   } })
   try {
@@ -6897,17 +7159,30 @@ test('a Codex claim that meets a busy thread goes back to the queue with its tex
   writeFileSync(person, '')
   // The person's turn begins as the claim joins, so the receiver leaves again. The claim's own time is 3 s here (30 minutes for
   // real) and a whole wait is 400 ms: with less than that and two ticks left, nothing was sent for the claim, so it goes back.
+  // The claim's time is read on a clock the test holds (#1878): on the wall clock the receiver had to look and get the board's
+  // answer inside a fixed 600 ms, and a runner that paused past it let the claim run out, so the test timed out.
   const daemon = codexDaemon(dir, { readActive: true, endFlag, person })
-  const receiver = codexReceiver(board, daemon, { ackMs: 3000 })
+  const clock = codexClaimClock(), errors = []
+  const receiver = codexReceiver(board, daemon, { ackMs: 3000, claimNow: clock.now, onError: error => errors.push(error.message) })
   try {
     const connection = await codexConnection(board)
     assert.equal(await codexSend(board, connection), 200)
     await waitFor(async () => codexMethods(daemon).includes('thread/unsubscribe'))
-    await waitFor(async () => (await codexMessage(board, 'AB-CX-001'))?.status === 'queued')
+    const { claimed } = await codexMessage(board, 'AB-CX-001')
+    assert.ok(claimed > 0)
+    // A whole wait and two ticks (600 ms) are still left: the claim stays the receiver's over three more looks.
+    clock.set(claimed + 2400)
+    const reads = codexReads(daemon)
+    await waitFor(async () => codexReads(daemon) >= reads + 3)
+    assert.deepEqual([(await codexMessage(board, 'AB-CX-001')).status, codexStarts(daemon)], ['uncertain', 0])
+    // One millisecond less is left: the claim goes back to the queue, with nothing started.
+    clock.set(claimed + 2401)
+    await codexWaitStatus(board, daemon, 'queued', errors)
     assert.equal(codexStarts(daemon), 0)
-    // The turn ends: the message is taken again and started once, with the text it was sent with.
+    // The turn ends: the message is taken again, with its whole time, and started once, with the text it was sent with.
+    clock.set(0)
     writeFileSync(endFlag, '')
-    await waitFor(async () => (await codexMessage(board, 'AB-CX-001'))?.status === 'acknowledged')
+    await codexWaitStatus(board, daemon, 'acknowledged', errors)
     const starts = daemon.calls().filter(one => one.method === 'turn/start')
     assert.equal(starts.length, 1)
     assert.ok(JSON.stringify(starts[0].params).includes('Check the build and tell me what failed.'))
@@ -6934,6 +7209,38 @@ test('a Codex claim that meets a busy thread goes back to the queue with its tex
     assert.equal(starts.length, 1)
     assert.ok(JSON.stringify(starts[0].params).includes('Check the build and tell me what failed.'))
   } finally { await again.close() }
+}))
+
+test('a Codex claim that meets a busy thread still goes back to the queue after a pause longer than the time left for it (#1878)', () => codexFixture(async (board, dir) => {
+  const person = join(dir, 'person'), endFlag = join(dir, 'end-turn'), hold = join(dir, 'read-hold')
+  writeFileSync(person, '')
+  const daemon = codexDaemon(dir, { readActive: true, endFlag, person, readHold: hold })
+  const clock = codexClaimClock(), errors = []
+  const receiver = codexReceiver(board, daemon, { ackMs: 3000, claimNow: clock.now, onError: error => errors.push(error.message) })
+  try {
+    const connection = await codexConnection(board)
+    assert.equal(await codexSend(board, connection), 200)
+    await waitFor(async () => codexMethods(daemon).includes('thread/unsubscribe'))
+    // The claim is still the receiver's here; a claim already given back would leave nothing for the pause to test.
+    const { status, claimed } = await codexMessage(board, 'AB-CX-001')
+    assert.ok(claimed > 0)
+    assert.equal(status, 'uncertain')
+    // A runner's pause: the receiver's looks get no answer until more than the claim's whole 3 s have passed since the board's
+    // claim. On the wall clock the claim ran out meanwhile, nothing was given back, and the message was never delivered.
+    writeFileSync(hold, '')
+    while (Date.now() <= claimed + 3100) await pause(50)
+    unlinkSync(hold)
+    // Still the same claim, held, after the pause: a claim given back before or during it would leave nothing to test.
+    const after = await codexMessage(board, 'AB-CX-001')
+    assert.deepEqual([after.status, after.claimed, codexStarts(daemon)], ['uncertain', claimed, 0])
+    clock.set(claimed + 2401)
+    await codexWaitStatus(board, daemon, 'queued', errors)
+    assert.equal(codexStarts(daemon), 0)
+    clock.set(0)
+    writeFileSync(endFlag, '')
+    await codexWaitStatus(board, daemon, 'acknowledged', errors)
+    assert.equal(codexStarts(daemon), 1)
+  } finally { await receiver.close() }
 }))
 
 test('a Codex daemon whose unload delay cannot be read gets no message, and gets it once the delay is read for the thread\'s folder (#318)', () => codexFixture(async (board, dir) => {
@@ -8297,18 +8604,45 @@ test('a page that stops, is replaced, or reaches idle while a Codex delivery is 
   process.env.AGENT_BOARD_CODEX_BIN = daemon.executable
   process.env.CODEX_MOCK_CONFIG = daemon.env.CODEX_MOCK_CONFIG
   codexShortWait()
+  // The process list reads as unreadable here, so the receiver gives its first claim straight back, and claims the message again
+  // about 2 s later to wait on the thread (#1652). That first claim lasts some 20 ms. The board's give-back request for it is
+  // held until the test has seen that claim, so step 1 meets it on every run and must tell it from the claim held after the join:
+  // only that one comes after a thread/resume (#1956).
+  const unsentHeld = join(dir, 'unsent-held'), unsentGo = join(dir, 'unsent-go'), unsentDone = join(dir, 'unsent-done')
+  const holdFirstGiveBack = `
+const held = ${JSON.stringify(unsentHeld)}, go = ${JSON.stringify(unsentGo)}, done = ${JSON.stringify(unsentDone)}
+const realFetch = globalThis.fetch
+let isHeld = false
+globalThis.fetch = async (url, init) => {
+  if (isHeld || !String(url).includes('/api/messages/receipt') || !String(init?.body).includes('"status":"unsent"')) return realFetch(url, init)
+  isHeld = true
+  fs.writeFileSync(held, '')
+  while (!fs.existsSync(go)) await new Promise(next => setTimeout(next, 10))
+  // The request's own 5 s limit started before the hold; it gets a fresh one, as if it had been sent now.
+  try { return await realFetch(url, { ...init, signal: AbortSignal.timeout(5000) }) } finally { fs.writeFileSync(done, '') }
+}
+`
   let board
   try {
-    board = await start(dir, '', ['--messages-dir', messagesDir, '--codex-send', '--idle-minutes', '0.03'], codexRoutes)
+    board = await start(dir, holdFirstGiveBack, ['--messages-dir', messagesDir, '--codex-send', '--idle-minutes', '0.03'], codexRoutes)
     delete process.env.AGENT_BOARD_CODEX_BIN
     const connection = await codexConnection(board)
     assert.equal(await codexSend(board, connection), 200)
 
-    // 1. Held claim waiting on a busy thread before turn/start.
-    await waitFor(async () => {
+    // 1. Held claim waiting on a busy thread before turn/start: the claim after the join, not the first one given back.
+    let seenFirst = null
+    const givenBack = (async () => {
+      await waitFor(async () => existsSync(unsentHeld) && seenFirst)
+      writeFileSync(unsentGo, '')
+      await waitFor(async () => existsSync(unsentDone))
+    })()
+    const held = await waitFor(async () => {
       const one = await codexMessage(board, 'AB-CX-001')
-      return one?.status === 'uncertain' && one.claimed > 0 && one
+      if (one?.status === 'uncertain' && one.claimed > 0 && existsSync(unsentHeld) && !existsSync(unsentGo)) seenFirst ??= one
+      return one?.status === 'uncertain' && one.claimed > 0 && daemon.calls().some(call => call.method === 'thread/resume') && one
     })
+    await givenBack
+    assert.ok(seenFirst, 'the first, given-back claim was never seen: ' + JSON.stringify(held))
     assert.equal(codexStarts(daemon), 0)
     assert.equal((await board.call('/api/ping')).body.sending, 1)
     assert.equal((await board.call('/api/close', {})).status, 409)

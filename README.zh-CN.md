@@ -32,8 +32,8 @@ npx @wenyuchiou/agent-board@next
 
 ## 你会得到什么
 
-- **提问排最前面。** 不管是哪个 agent 问的，在等你回复的提问都会排到最上面；它给的选项读得出来，就每个选项一个按钮，否则自己输入回复。
-- **每个 agent 留在原来的地方。** agent 继续在自己的终端和 Codex、Antigravity 桌面 app 里运行，登录和计费都不变；看板读的是它们 hooks 的汇报，关掉看板也不会停掉任何 session。
+- **提问排最前面。** 不管是哪个 agent 问的，在等你回复的提问都会排到最上面；每个选项一个按钮：选项来自 agent 交给看板的选项，或一个简短的「A 还是 B？」提问的两边（`24 小时还是 7 天？`）。回复里的编号或列点清单不会变成按钮。你随时都可以自己输入回复。
+- **每个 agent 留在原来的地方。** agent 继续在自己的终端和 Codex、Antigravity 桌面 app 里运行；看板读的是它们 hooks 的汇报，关掉看板也不会停掉任何 session。
 - **在本机、纯文本。** 一个你可以自己看、自己改的 Markdown 文件，只在 127.0.0.1 的网页，看板本身不调用模型。
 - **一个命令装、一个命令卸载。** `setup` 写入前先列出要改什么；`remove` 去掉 setup 写的东西，不动你自己的设置。
 
@@ -87,7 +87,7 @@ npx @wenyuchiou/agent-board@next
 | 在哪里 | 怎么开 |
 |---|---|
 | agent 里 | `/agent-board`（Codex 是 `$agent-board`） |
-| 终端 | `npx @wenyuchiou/agent-board`：在交互式终端里，通过 SSH 连接或在没有显示器的 Linux 上，开终端看板，但那个 shell 若设了 agent 的设置（例如 `HERMES_HOME`、`OPENCODE_CONFIG_DIR`）就开网页；CI 里打印纯文本；其他情况都开网页。在交互式终端加 `--watch` 一定开终端看板 |
+| 终端 | `npx @wenyuchiou/agent-board`：在交互式终端里，通过 SSH 连接或在没有显示器的 Linux 上，开终端看板（个人设置目录变量如 `HERMES_HOME`、`OPENCODE_CONFIG_DIR` 仍开终端看板；在可识别的 agent 会话内，如 Claude Code、Codex、Cursor、OpenCode、Hermes、Grok 或 AGENT_BOARD_AGENT，则开网页）；CI 里打印纯文本；其他情况都开网页。在交互式终端加 `--watch` 一定开终端看板 |
 | 同一个 Wi-Fi 的手机 | `npx @wenyuchiou/agent-board --lan`，扫它打印出的二维码。手机可以看、勾步骤、归档和关闭看板，但不能发送回复（它只显示回复让你复制）。请在信得过的网络使用：链接没有加密，拿到的人都能打开网页 |
 | 让 agent 读看板 | `npx @wenyuchiou/agent-board --json`（[字段说明](docs/BOARD-JSON.md)，英文） |
 
