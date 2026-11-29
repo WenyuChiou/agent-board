@@ -1303,28 +1303,39 @@ test('--send matches same-workspace MCP mailbox alongside a live connection and 
   }
 })
 
-// #1776 review (codex_877): a file, folder or project option followed by another option has no value. The board stops with
-// its usage line instead of falling back to the default board, which `--tidy` would then rewrite.
+// #1776 review (codex_877, codex_881): a file, folder or project option with no value after it, at any of its places, has no
+// value. The board stops with its usage line instead of falling back to the default board, which `--tidy` would then rewrite.
 test('a file, folder or project option followed by another option stops with the usage line and leaves the default board as it was', async () => {
   const root = tempRoot()
   try {
     const board = join(root, 'home', '.claude', 'progress.md')
+    const prior = join(root, 'prior.md')
     mkdirSync(dirname(board), { recursive: true })
-    const text = '## Synthetic project\n### Finished task\n- [x] first step\n- [x] second step\n'
+    // A finished block two days old: --tidy archives it, so a run that reached a board would change it.
+    const block = `<!-- auto session=a1b2c3d4 agent=codex state=done updated=${new Date(Date.now() - 48 * 3600_000).toISOString()} -->\n### Finished task\n- [x] first step\n<!-- /auto session=a1b2c3d4 -->\n`
+    const text = `## Synthetic project\n${block}`
     writeFileSync(board, text)
+    writeFileSync(prior, text)
     const forms = [
       ['--lang', 'en', '--progress-file', '--read-trust', '--tidy'],
       ['--lang', 'en', '--progress-file', '--tidy'],
       ['--lang', 'en', '--messages-dir', '--tidy'],
       ['--lang', 'en', '--json', '--days', '7', '--project', '--read-trust'],
+      ['--lang', 'en', '--progress-file', prior, '--progress-file', '--read-trust', '--tidy'],
+      ['--lang', 'en', '--home', '--tidy'],
+      ['--lang', 'en', '--data-dir', '--read-trust', '--tidy'],
     ]
     for (const cliArgs of forms) {
       const res = await runCli(root, cliArgs)
       assert.equal(res.status, 1, `exit 1 for ${cliArgs.join(' ')}: ${res.stderr}`)
       assert.equal(res.stdout, '', `no output for ${cliArgs.join(' ')}`)
       assert.equal(res.stderr.trim(), EN.boardUsage.trim(), cliArgs.join(' '))
-      assert.equal(readFileSync(board, 'utf8'), text, `${cliArgs.join(' ')} left the default board as it was`)
+      for (const path of [board, prior]) assert.equal(readFileSync(path, 'utf8'), text, `${cliArgs.join(' ')} left ${path} as it was`)
     }
+    // The control: the same board named with its value is tidied.
+    const tidied = await runCli(root, ['--lang', 'en', '--progress-file', prior, '--tidy'])
+    assert.equal(tidied.status, 0, tidied.stderr)
+    assert.notEqual(readFileSync(prior, 'utf8'), text, 'the control tidied the named board')
   } finally {
     rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
   }
