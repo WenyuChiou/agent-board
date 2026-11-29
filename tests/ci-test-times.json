@@ -2075,6 +2075,7 @@
     "tests/message-status.test.mjs": 1722,
     "tests/messaging-matrix.test.mjs": 6957,
     "tests/messaging.test.mjs": 323341,
+    "tests/openclaw-receiver.test.mjs": 13000,
     "tests/opencode-receiver.test.mjs": 37498,
     "tests/page-look.test.mjs": 757,
     "tests/page-one-use-open.test.mjs": 4603,
