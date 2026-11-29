@@ -158,3 +158,15 @@ test('closing the receiver during a process-list read ends the helper and starts
   await delay(100)
   assert.equal(starts().length, 1)
 }, { limitMs: 5000 }))
+
+test('a read waiting behind another is told when its own query is sent, not when it was asked', () => withReader('slow-first', async ({ reader }) => {
+  const asked = Date.now()
+  const sent = []
+  const tell = which => () => sent.push({ which, at: Date.now() - asked })
+  const [first, second] = await Promise.all([reader.read('decide', { onSend: tell(1) }), reader.read('decide', { onSend: tell(2) })])
+  assert.deepEqual(numbers(first), [1])
+  assert.deepEqual(numbers(second), [2])
+  assert.deepEqual(sent.map(one => one.which), [1, 2])
+  assert.ok(sent[0].at < 300, `the first query is sent at once, not at ${sent[0].at} ms`)
+  assert.ok(sent[1].at >= 350, `the second query is sent once the first is answered, not at ${sent[1].at} ms`)
+}))
