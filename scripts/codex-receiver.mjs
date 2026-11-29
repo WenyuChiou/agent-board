@@ -224,10 +224,13 @@ export const createCodexClientsReader = ({ platform = process.platform, shell = 
   const hold = (one, isHeld) => {
     for (const handle of [one.child, one.child.stdout, one.child.stdin]) { try { isHeld ? handle?.ref?.() : handle?.unref?.() } catch { /* Gone. */ } }
   }
+  // A helper that exited, failed to start or whose stdin failed is not heard any more. Its process is ended too: one whose stdin
+  // failed can still be running, and is no longer the helper that close() stops.
   const died = one => {
     if (one.isDead) return
     one.isDead = true
     if (helper === one) helper = null
+    try { one.child.kill() } catch { /* Already gone. */ }
     one.wait?.died()
   }
   const ask = (one, marker) => new Promise((done, fail) => {
