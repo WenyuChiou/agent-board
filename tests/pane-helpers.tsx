@@ -26,6 +26,7 @@ import { emptyQuestions, migrationKey, observeQuestions, questionProofPath, ques
 import { sha256 } from '../hooks/sha256'
 import { RELEASE_0_18_1, RELEASE_0_20_5 } from './fixtures/released'
 import { memoryConnect } from './fixtures/connect-memory'
+import { traceHandlers } from './fixtures/limit-probe'
 import { CONNECT_BOOTSTRAP, CONNECT_EXECUTE } from '../hooks/connect-worker'
 import { SETTINGS_CHANGED, SETTINGS_LOCKED, SETTINGS_LOCK_LEFT, SETTINGS_READ, SETTINGS_UNSAFE, SETTINGS_WRITE } from '../hooks/settings-script'
 import { LEDGER_LINK, LINK_EXISTS, LINK_KEPT_SOURCE, LINK_UNSUPPORTED, PENDING_COMMIT, PENDING_STAGE } from '../hooks/ledger-move'
@@ -196,7 +197,8 @@ const nativeState = (world: World): ConnectState => JSON.parse(world.files.get(c
 let workerStageSequence = 0
 
 // Everything a session's engine answers beneath the plugin, with files kept in memory.
-const engineBeneath = (on: On, world: World): MockClock => {
+const engineBeneath = (rawOn: On, world: World): MockClock => {
+  const on = traceHandlers(rawOn)
   const files = world.files
   Object.defineProperty(files, 'set', { configurable: true, writable: true, value: (path: string, text: string) => {
     // Reinstalling this fixture must not wrap an earlier instance override.
@@ -204,7 +206,7 @@ const engineBeneath = (on: On, world: World): MockClock => {
     if (path !== FILE) (world.mtimes ??= {})[path] = Math.max(world.mtimes?.[path] ?? world.mtime, world.mtime) + 1
     return files
   } })
-  world.setupDone = automaticSetup.has(on) ? new Promise<void>(done => { world.finishSetup = done }) : Promise.resolve()
+  world.setupDone = automaticSetup.has(rawOn) ? new Promise<void>(done => { world.finishSetup = done }) : Promise.resolve()
   // Exercise the hourly archive without thousands of unrelated polls consuming
   // the mock hook's budget. Other tests retain every timer; the archive keeps its
   // native callback and exact interval.
@@ -262,7 +264,7 @@ const engineBeneath = (on: On, world: World): MockClock => {
     on('store.keys', () => ({ value: Object.keys(shared) }))
   }
   on('session.start', ($, e) => {
-    world.setupDone = automaticSetup.has(on) ? new Promise<void>(done => { world.finishSetup = done }) : Promise.resolve()
+    world.setupDone = automaticSetup.has(rawOn) ? new Promise<void>(done => { world.finishSetup = done }) : Promise.resolve()
     return { cwd: e.cwd }
   })
   on('session.end', ($, e) => ({ sessionId: e.sessionId }))
