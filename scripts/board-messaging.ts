@@ -841,12 +841,16 @@ export const hookMailbox = (directory: string, budget: number, boardWait = 150, 
   const access = mailboxAccess(directory, Math.min(boardWait, budget), Math.min(storeWait, budget))
   // The last take failed after the board may have claimed a message, and handing it back did not go through.
   let isHeld = false
+  // The last take's own code where no call holds it: BOARD_OLDER when the board refused the claim's name (#1638).
+  let takeError: string | null = null
+  const older = (): Error => { takeError = 'BOARD_OLDER'; return new Error('BOARD_OLDER') }
   const call = async (action: string, body: Record<string, unknown>, now: number): Promise<Message | null> => {
     try { return (await access.call(action, body, now)).message as Message ?? null } catch { return null }
   }
   // The take itself; a failure is thrown, so a caller that must tell it from an empty mailbox can.
   const takeTurn = async (agent: string, session: string, surface: string, now: number, named?: string, turn: TakeTurn = {}): Promise<Message | null> => {
     isHeld = false
+    takeError = null
     const ref = named ?? randomBytes(6).toString('hex')
     // A plugin that names its claim also marks its wake (attempt) and gives it back as unsent, which a board started before
     // the plugin existed refuses with UNKNOWN_FIELD, so a claim it took could never go back: it waits out 30 minutes and its text
@@ -856,27 +860,26 @@ export const hookMailbox = (directory: string, budget: number, boardWait = 150, 
     // a file in its place or any other failure is a failure, so the plugin logs it.
     if (named !== undefined) {
       try { await access.call('mailbox-open', { agent, session, surface }, now) } catch (error) {
-        if ((error as Error).message === 'UNKNOWN_FIELD') throw new Error('BOARD_OLDER')
+        if ((error as Error).message === 'UNKNOWN_FIELD') throw older()
         if (access.isAbsent()) return null
         throw error
       }
     }
     const marks = { ...(turn.hostTurn === undefined ? {} : { hostTurn: turn.hostTurn }), ...(turn.isStepEnd === true ? { stepEnd: true } : {}) }
-    // A board started before Antigravity's turn numbers (#1396) refuses `seq`, and one started before claims had names
-    // refuses `ref` too, until it restarts: each is asked again without the field it does not know. Except at a step end: a
-    // board that does not know step ends could hand over an answer the conversation moved on from, in a claim with no name
-    // that cannot go back, so nothing is taken there (#319, plan B3.8).
+    // A board started before Antigravity's turn numbers (#1396) refuses `seq` until it restarts, so it is asked again with the
+    // name only. A board that refuses the name too was started before claims had names: a claim with no name cannot be handed
+    // back, so a cut or late answer would hold the message until its lease ran out and its text was cleared. Nothing is taken
+    // there and the board is asked nothing more: the message stays queued until the board restarts (#319, #1638, plan B3.8).
     const seq = turn.seq
-    const bodies: Record<string, unknown>[] = [...(seq === undefined ? [] : [{ agent, session, surface, ref, ...marks, seq }]), { agent, session, surface, ref, ...marks }, ...(turn.isStepEnd === true ? [] : [{ agent, session, surface }])]
+    // A turn start's own mark (`hostTurn`), which a board started before step ends (#319) refuses, is left off last, still
+    // with the name; a step end keeps its mark, so a board that does not know it takes nothing there.
+    const hasMarks = Object.keys(marks).length > 0
+    const bodies: Record<string, unknown>[] = [...(seq === undefined ? [] : [{ agent, session, surface, ref, ...marks, seq }]), { agent, session, surface, ref, ...marks }, ...(hasMarks && turn.isStepEnd !== true ? [{ agent, session, surface, ref }] : [])]
     for (const [index, body] of bodies.entries()) {
       try { return (await access.call('mailbox-turn', body, index === 0 ? now : Date.now())).message as Message ?? null } catch (error) {
         if ((error as Error).message === 'UNKNOWN_FIELD') {
           if (index + 1 < bodies.length && deadline - Date.now() >= boardWait) continue
-          throw error
-        }
-        // A claim with no name cannot be handed back, so one this take may have made stays held (#1631).
-        if (body.ref === undefined) {
-          if (access.isDeferred() || access.isCutOff()) isHeld = true
+          if (index + 1 === bodies.length) throw older()
           throw error
         }
         // The board may have claimed a message after this hook stopped waiting: hand it back (#990).
@@ -893,7 +896,7 @@ export const hookMailbox = (directory: string, budget: number, boardWait = 150, 
   }
   return {
     get hasDeferred() { return access.isDeferred() },
-    get error() { return access.error() },
+    get error() { return takeError ?? access.error() },
     // True when the last call failed on the connection to the board itself (refused, reset or cut): its error is reported,
     // and a caller with time to spare may ask again, as after a deferred take (#1631).
     get hasTransportError() { return access.hasTransportError() },

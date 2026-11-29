@@ -1058,6 +1058,36 @@ for (const [unnamed, name] of [['cut', 'a cut take'], ['hang', 'a take that time
   })
 }
 
+test('a hook take on a board that knows a claim\'s name but not a turn\'s number or id still takes, with the name', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mailbox-mid-board-'))
+  let hub, server
+  try {
+    const now = Date.now()
+    hub = createMessaging(dir)
+    hub.act('mailbox-turn', { agent: 'codex', session: 'mailbox-session', surface: 'CLI' }, now)
+    hub.act('send', { id: 'mailbox-mid-board', target: mailboxId('codex', 'mailbox-session'), turn: 'session', text: 'mid board' }, now)
+    const takes = []
+    server = createServer(async (req, res) => {
+      try {
+        let text = ''
+        for await (const chunk of req) text += chunk
+        const body = JSON.parse(text)
+        const action = req.url.split('/').at(-1)
+        if (action === 'mailbox-turn') takes.push(Object.keys(body).sort().join(' '))
+        // A board started after #990 but before Antigravity's turn numbers (#1396) and turn ids (#319) refuses those fields.
+        if (body.seq !== undefined || body.hostTurn !== undefined) throw new Error('UNKNOWN_FIELD')
+        res.end(JSON.stringify(hub.act(action, body, Date.now())))
+      } catch (error) { if (!res.destroyed) { res.statusCode = 409; res.end(JSON.stringify({ error: error.message })) } }
+    })
+    await new Promise(done => server.listen(0, '127.0.0.1', done))
+    hub.recordOwner(server.address().port, `http://127.0.0.1:${server.address().port}/?t=synthetic`)
+    const message = await turnOrDeferred(hookMailbox(dir, 2000), ['codex', 'mailbox-session', 'CLI', Date.now(), undefined, { seq: 3, hostTurn: 'synthetic-turn' }], () => hub.snapshot(Date.now()).messages[0].status)
+    assert.equal(message.id, 'mailbox-mid-board')
+    assert.match(message.ref, /^[0-9a-f]{12}$/)
+    assert.ok(takes.every(keys => keys.includes('ref')), takes.join(' | '))
+  } finally { if (server) await new Promise(done => server.close(done)); hub?.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+
 test('ending a session rejects queued mailbox messages with DISCONNECTED and frees the open cap', () => {
   const now = Date.now()
   const queued = mailboxQueue(mailboxSeed(now), 'mailbox-ending', 'board', now)

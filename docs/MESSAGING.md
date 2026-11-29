@@ -98,6 +98,14 @@ them it may take, when the mailbox is not contested and its request succeeds. An
 claim left more than 30 minutes without an update expires the next time the store is loaded or saved
 (the board tries a save at every action and snapshot); an expired or dismissed one no longer holds
 the session. A `board_inbox` claim is never handed out again.
+
+Every hook take names its claim, and so does DeepSeek's, so a take cut or answered late can hand it back. A board started
+before claims had names refuses the name (`UNKNOWN_FIELD`); a take never asks it again without one, since a claim with no
+name could not be handed back and would hold the message until it expired with its text cleared. Such a take takes nothing
+and reports `BOARD_OLDER`: the hook's warning line says the running board is older than this install and must be restarted
+(in the pane's language), and DeepSeek's take exits with `BOARD_OLDER` on its error line. The message stays queued, with its
+age, until the board restarts (#1638). A board that knows the name but not Antigravity's turn number (`seq`) or a turn
+start's turn id is asked again without that field, still with the name.
 OpenCode's claims follow the rules below instead of the 30-second hand-out and the 30-minute expiry.
 A receiver that runs inside the host (OpenCode, DeepSeek) waits up to two seconds for a busy board or store, where a
 turn-start hook waits well under a second. A take that still fails is reported as a failure, not as an empty mailbox.
