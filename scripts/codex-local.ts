@@ -499,7 +499,7 @@ const codexVersionLine = (version: string | null, words: Strings['localSummary']
   : isNewer(CODEX_LEAST_VERSION, version) ? words.codexVersionOld(version, CODEX_LEAST_VERSION) : words.codexVersionCurrent(version, CODEX_LEAST_VERSION)
 // The running daemon's version counts when it was reached, since the receiver delivers through it; an older daemon in front of a
 // current program is told to restart, not to update. With no daemon reached, the program's version is what a daemon would start on.
-const codexVersionLines = (result: LocalPlan, words: Strings['localSummary']): string[] => {
+const codexVersionLines = (result: Pick<LocalPlan, 'codexVersion' | 'daemonVersion'>, words: Strings['localSummary']): string[] => {
   const { daemonVersion, codexVersion } = result
   if (daemonVersion !== undefined) return [typeof daemonVersion === 'string' && !isCodexCurrent(daemonVersion) && isCodexCurrent(codexVersion) ? words.codexVersionRestart(daemonVersion, codexVersion, CODEX_LEAST_VERSION) : codexVersionLine(daemonVersion, words)]
   return codexVersion === undefined ? [] : [codexVersionLine(codexVersion, words)]
@@ -2431,7 +2431,13 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     const result = await trustCodex(executable, config, manifest.groups, args.includes('--apply'))
     if (args.includes('--apply')) markApproved()
     if (local) output(result)
-    else process.stdout.write(codexTrustOutput(result, s, args.includes('--json'), home))
+    else if (args.includes('--json')) process.stdout.write(codexTrustOutput(result, s, true, home))
+    else {
+      // The trust step is where a first setup, which reaches no Codex before it (#1806), first hears the version (#2038).
+      const daemonVersion = result.codexVersion === undefined ? undefined : await daemonVersionThrough(executable, dirname(config))
+      const versions = codexVersionLines({ codexVersion: result.codexVersion, daemonVersion }, s.localSummary)
+      process.stdout.write(codexTrustOutput(result, s, false, home) + versions.map(line => `${line}\n`).join(''))
+    }
     return true
   }
   if (mode === '--hermes-trust') {

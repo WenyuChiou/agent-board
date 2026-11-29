@@ -685,32 +685,34 @@ const main = () => {
     if (daemon !== undefined) return typeof daemon === 'string' && !isCurrent(daemon) && isCurrent(version) ? words('codexRestart', { daemon, version, least }) : one(daemon)
     return version === undefined || (version !== null && typeof version !== 'string') ? '' : one(version)
   }
-  // A first setup reads no Codex before the person's yes (#1806), so its version line comes after the apply, read-only
-  // (--codex-version lists no hook, so a hook turned off cannot hide it), through the Codex the person named or the one on
-  // PATH (#2038).
+  // After an apply that read Codex back, or the asking flow's yes, the version line is read again, read-only (--codex-version
+  // lists no hook, so a hook turned off cannot hide it), through the Codex the person named or the one on PATH (#2038).
   const versionReadBack = (plan, codex) => {
     const script = plan.script ?? join(plan.data, 'agent-board.mjs')
     const read = spawnSync(process.execPath, [script, ...common, '--agent', 'codex', '--codex-version', '--codex-bin', codex], { encoding: 'utf8', windowsHide: true })
     try { return read.status === 0 ? codexVersionWords(JSON.parse(read.stdout)) : '' } catch { return '' }
   }
-  const versionAfterApply = []
-  if (apply && !isAsking && !isRemove) {
-    const codex = flag('--codex-bin') || findOnPath(['codex'], ['.exe', '.cmd', '.ps1'])
-    for (const [i, agent] of selected.entries()) {
-      if (agent !== 'codex' || results[i].conflicts.length || !codex) continue
-      const said = versionReadBack(results[i], codex)
-      if (said) versionAfterApply.push(`${names[agent]}: ${said}`)
-    }
-  }
-  const trustAfterApply = new Map()
+  const trustAfterApply = new Map(), trustRead = new Set()
   if (apply && !isAsking && !isRemove) {
     for (const [i, agent] of selected.entries()) {
       if (agent !== 'codex' || results[i].conflicts.length) continue
       if (!results[i].changes.some(change => change.action === 'update')) continue
       const codex = flag('--codex-bin') || findOnPath(['codex'], ['.exe', '.cmd', '.ps1'])
       if (!codex) continue
+      trustRead.add(agent)
       const untrusted = trustReadBack(results[i], codex)
       if (untrusted !== undefined) trustAfterApply.set(agent, untrusted)
+    }
+  }
+  // A plain --apply starts no Codex for its version: it reads it only once the trust read-back above has started Codex. A first
+  // setup reaches no host here, so the trust step it prints names the version (#2038).
+  const versionAfterApply = []
+  if (apply && !isAsking && !isRemove) {
+    const codex = flag('--codex-bin') || findOnPath(['codex'], ['.exe', '.cmd', '.ps1'])
+    for (const [i, agent] of selected.entries()) {
+      if (!trustRead.has(agent)) continue
+      const said = versionReadBack(results[i], codex)
+      if (said) versionAfterApply.push(`${names[agent]}: ${said}`)
     }
   }
   const shortPath = file => {

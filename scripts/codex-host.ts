@@ -248,9 +248,10 @@ const client = (executable: string, timeoutMs = 5000, deadline?: number, initial
   return {
     request,
     // Codex's answer names its version in userAgent, which the doctor and setup report (#2038).
-    initialize: async (): Promise<Json> => {
+    // A read of the version alone sends no `initialized`: it closes on the answer, so nothing it sent is still being handled.
+    initialize: async (isFollowed = true): Promise<Json> => {
       const answer = await request('initialize', { clientInfo: { name: 'agent-board-hook-trust', version: '1' }, capabilities: { experimentalApi: true } }, initializeMs)
-      child.stdin.write(`${JSON.stringify({ method: 'initialized', params: {} })}\n`)
+      if (isFollowed) child.stdin.write(`${JSON.stringify({ method: 'initialized', params: {} })}\n`)
       return answer
     },
     // A grandchild holding the pipes must not keep the connect worker alive after it answered.
@@ -288,7 +289,7 @@ export const readCodexVersion = async (executable: string, codexHome?: string): 
   let control: ReturnType<typeof client> | undefined
   try {
     control = client(executable, 5000, undefined, 5000, codexHome)
-    return codexVersionOf(await control.initialize())
+    return codexVersionOf(await control.initialize(false))
   } catch { return undefined } finally { control?.close() }
 }
 

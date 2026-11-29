@@ -6220,10 +6220,11 @@ test('the Codex doctor and setup keep the version Codex named when its hook chec
   assert.equal(preview.status, 0, preview.stderr)
   const said = EN.setupSummary.codexOld.replaceAll('{version}', '0.167.0').replaceAll('{least}', '0.169.0')
   assert.ok(preview.stdout.split('\n').some(line => line.startsWith('Codex: ') && line.endsWith(`; ${said}`)), preview.stdout)
-  // The line an apply prints reads no hook, so the hook turned off does not hide it there either (Greptile on PR #2043).
-  const applied = setupAgent(f, '--lang', 'en', '--agent', 'codex', '--codex-bin', join(bin, 'codex'), '--apply')
-  assert.equal(applied.status, 0, applied.stderr)
-  assert.ok(applied.stdout.split('\n').includes(`Codex: ${said}`), applied.stdout)
+  // The version an apply prints is read without listing hooks, so the hook turned off does not hide it there either (Greptile on
+  // PR #2043). The read is the one setup makes after an apply that read Codex back.
+  const version = f.command(['--codex-version', '--agent', 'codex', '--codex-bin', join(bin, 'codex')])
+  assert.equal(version.status, 0, version.stderr)
+  assert.equal(JSON.parse(version.stdout).codexVersion, '0.167.0', version.stdout)
 }))
 
 // The receiver delivers through the running daemon, which keeps its version until it restarts: the doctor and setup name the
@@ -6260,7 +6261,7 @@ test('the Codex doctor and setup name the running daemon\'s version, and tell an
 }))
 
 // A first setup starts no Codex before the person's yes (#1806), so it names the version once it has applied (#2038, codex_912).
-test('a first Codex setup names the version Codex gives once it has applied, and its preview starts no Codex (#2038)', () => fixture(f => {
+test('a first Codex setup starts no Codex, and the trust step it prints names the version Codex gives (#2038)', () => fixture(f => {
   // The stand-in Codex needs the hooks setup writes: set up once to learn them, then remove, so the next setup is a first one.
   assert.equal(f.install('--apply').status, 0)
   const executable = join(f.home, 'bin', 'codex-mock.js'), started = join(f.home, 'codex-started.log')
@@ -6277,7 +6278,14 @@ test('a first Codex setup names the version Codex gives once it has applied, and
   assert.equal(existsSync(started), false, 'the preview started Codex')
   const applied = setupAgent(f, '--lang', 'en', '--agent', 'codex', '--codex-bin', executable, '--apply')
   assert.equal(applied.status, 0, applied.stderr)
-  assert.ok(applied.stdout.split('\n').includes(`Codex: ${said}`), applied.stdout)
+  assert.ok(!applied.stdout.includes(said), applied.stdout)
+  assert.equal(existsSync(started), false, 'the files-only apply started Codex')
+  assert.match(applied.stdout, /--codex-trust --codex-bin/)
+  const step = f.command(['--codex-trust', '--agent', 'codex', '--codex-bin', executable, '--lang', 'en'])
+  assert.equal(step.status, 0, step.stderr)
+  assert.ok(step.stdout.split('\n').includes(EN.localSummary.codexVersionOld('0.167.0', '0.169.0')), step.stdout)
+  const json = f.command(['--codex-trust', '--agent', 'codex', '--codex-bin', executable, '--json'])
+  assert.equal(JSON.parse(json.stdout).codexVersion, '0.167.0', json.stdout)
 }))
 
 test('--codex-doctor auto-discovers Codex on PATH and verifies hook trust', { skip: process.platform === 'win32' && 'Windows discovery requires native .exe' }, () => fixture(async f => {
