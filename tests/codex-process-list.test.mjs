@@ -182,8 +182,9 @@ test('a helper whose stdin fails while it is still running is ended before it is
   const start = (...args) => { const child = spawn(...args); children.push(child); return child }
   await withReader('answer', async ({ reader, starts }) => {
     assert.deepEqual(numbers(await reader.read()), [1])
+    // Checked before the failure: the reader ends the helper as the error is told, and on Windows that is at once.
+    assert.ok(isAlive(starts()[0]), 'the first helper is still running before its stdin fails')
     children[0].stdin.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }))
-    assert.ok(isAlive(starts()[0]), 'the first helper is still running after its stdin failed')
     const rows = await reader.read()
     assert.deepEqual(numbers(rows), [2])
     assert.equal(starts().length, 2)
