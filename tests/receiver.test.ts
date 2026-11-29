@@ -405,6 +405,18 @@ test('a new session id ends the old address and registers the new one', async ()
   expect(of(w.sent, 'register').at(-1)?.body.connection).toBeUndefined()
 })
 
+test('a board answer cut off by a new session id names no question when its old turn ends', async () => {
+  const w = world()
+  w.get().queue.push({ ...MESSAGE, answers: 'q1' })
+  const r = w.receiver()
+  await r.tick()
+  await settle()
+  expect(await r.turnStarted(MESSAGE.prompt, 't1')).toBe(true)
+  w.get().session = '99999999-2222-3333-4444-555555555555'
+  await r.tick()
+  expect(await r.turnEnded('t1', `ACK ${NONCE}\nBlue it is.`, false)).toEqual({ isDelivery: false, answers: null })
+})
+
 test('the session ending disconnects', async () => {
   const w = world()
   const r = w.receiver()

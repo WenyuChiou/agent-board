@@ -151,6 +151,29 @@ test('a board answer whose reply asks a new question settles the old one and lea
   expect(board).toContain('- [?] Light or dark blue?')
 })
 
+test('a reply typed during a board answer\'s turn and its ACK settle the question once', async ($, on) => {
+  const { world, clock } = await askedOnTheBoard($, on, question => answering(question)())
+  await $.prompt.submit({ text: 'blue, please', origin: { kind: 'composer' }, wait: false })
+  await $.turn.complete({ answer: `ACK ${SECOND}\nBlue it is.`, durationMs: 1, isAborted: false, turnId: 'd2', reason: 'answer' })
+  await clock.advance(2100)
+  const board = world.files.get(FILE) ?? ''
+  expect(board).not.toContain('- [?] Blue or green?')
+  expect(board.split('- [x] Blue or green?').length).toBe(2)
+})
+
+test('a reply typed during an unacknowledged board answer settles the question at the next report', async ($, on) => {
+  const { world, clock } = await askedOnTheBoard($, on, question => answering(question)())
+  await $.prompt.submit({ text: 'blue, please', origin: { kind: 'composer' }, wait: false })
+  await $.turn.complete({ answer: 'Blue it is.', durationMs: 1, isAborted: false, turnId: 'd2', reason: 'answer' })
+  await clock.advance(2100)
+  expect(world.files.get(FILE) ?? '').toContain('- [?] Blue or green?')
+  await $.turn.start({ text: 'blue, please', turnId: 't3' })
+  await $.tool.call({ tool: 'Edit', file_path: '/synthetic/colour', old_string: 'b', new_string: 'c' })
+  await $.turn.complete({ answer: 'Painted it blue.', durationMs: 1, isAborted: false, turnId: 't3', reason: 'answer' })
+  await clock.advance(2100)
+  expect(world.files.get(FILE) ?? '').not.toContain('- [?] Blue or green?')
+})
+
 const staysWaiting = (name: string, second: (question: string) => Record<string, unknown>, answer: string, isAborted: boolean) =>
   test(name, async ($, on) => {
     const { world, clock } = await askedOnTheBoard($, on, second)
