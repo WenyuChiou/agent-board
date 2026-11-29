@@ -8,6 +8,7 @@ import { messagingReceiver as cursor } from './receivers/hook-mailbox-cursor'
 import { messagingReceiver as grok } from './receivers/hook-mailbox-grok'
 import { messagingReceiver as muse } from './receivers/hook-mailbox-muse'
 import { messagingReceiver as opencode } from './receivers/opencode'
+import { messagingReceiver as openclaw } from './receivers/openclaw'
 import { messagingReceiver as antigravitySidecar } from './receivers/sidecar-antigravity'
 
 // A record module is plain data, so its lines read as strings here; the cast is the one place that trusts them, and a test checks each.
@@ -24,7 +25,7 @@ const fromRecord = (one: RecordShape): ReceiverRoutes => {
 // daemon's idle line is `afterWait`, #1814; the desktop app's idle line is `reopen`, #557). The Antigravity sidecar's entry
 // holds only while its sidecar polls, and there it takes the mailbox's place on the app's surface (#1396). An agent not listed has no route: its card shows Copy.
 export const RECEIVER_ROUTES: readonly ReceiverRoutes[] = [
-  fromRecord(claude), fromRecord(deepseek), fromRecord(antigravity), { ...fromRecord(antigravitySidecar), sidecar: true }, fromRecord(codex), fromRecord(cursor), fromRecord(grok), fromRecord(muse), fromRecord(opencode),
+  fromRecord(claude), fromRecord(deepseek), fromRecord(antigravity), { ...fromRecord(antigravitySidecar), sidecar: true }, fromRecord(codex), fromRecord(cursor), fromRecord(grok), fromRecord(muse), fromRecord(opencode), fromRecord(openclaw),
   { agent: 'codex', kind: 'live', routes: { idle: { line: 'now', record: 'docs/validation/2026-11-13-codex-cli-wake-live.md', surfaces: [SURFACE_IDS.codexDaemon, SURFACE_IDS.codexApp], surfaceRecords: { [SURFACE_IDS.codexApp]: 'docs/validation/2026-11-22-codex-app-reopen-live.md' }, surfaceLines: { [SURFACE_IDS.codexDaemon]: 'afterWait', [SURFACE_IDS.codexApp]: 'reopen' } }, working: { line: 'stepEnd', record: null, surfaces: [] }, ended: { line: 'none', record: null, surfaces: [] } } },
   { agent: 'codex', kind: 'turn', routes: { idle: { line: 'none', record: null, surfaces: [] }, working: { line: 'now', record: 'docs/validation/2026-11-04-codex-cli-proxy-live.md', surfaces: [SURFACE_IDS.codexProxy] }, ended: { line: 'none', record: null, surfaces: [] } } },
   { agent: 'antigravity', kind: 'live', routes: { idle: { line: 'now', record: null, surfaces: [] }, working: { line: 'stepEnd', record: null, surfaces: [] }, ended: { line: 'none', record: null, surfaces: [] } } },
