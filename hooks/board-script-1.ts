@@ -9583,6 +9583,8 @@ export const LINES = [
 "  const one = state.messages.find((message) => message.id === id && message.to === to);",
 "  if (one === undefined || one.nonce === \"\" || one.nonce !== nonce)",
 "    throw new Error(\"TARGET_MISMATCH\");",
+"  if (one.from !== \"board\" || one.answers === undefined)",
+"    return;",
 "  return one.status === \"accepted\" || one.status === \"uncertain\" && one.error === \"\" ? one : undefined;",
 "};",
 "var replaceMessage = (state, to, id, nonce, now) => {",

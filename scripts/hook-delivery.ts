@@ -258,6 +258,8 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
       // Codex versions the wait was measured on. The board lets the wait go when no page has focus, so typing in the terminal
       // ends it; Esc stops this hook, and the closed connection puts back what it held and never printed.
       let close = (): void => {}
+      // Only an answer this wait handed over names its turn on the claim: a person's prompt can replace that one alone (below).
+      let isWaited = false
       if (message === null) {
         const reply = raw.last_assistant_message
         if (!isHostTurn(turnId) || !isWaitVersion(meta?.cli_version) || typeof reply !== 'string' || lastQuestion(reply) === null) return false
@@ -273,6 +275,7 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
         }
         message = waited.message
         close = waited.close
+        isWaited = true
       }
       const handed = message
       // Printed before anything says it was handed over: a write that fails leaves the claim unaccepted, so it reads Unsure
@@ -284,7 +287,7 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
       // A handed-over message holds nothing until its ACK, as every hook's (#319, question 2).
       let isSaved = false
       if (/^[0-9a-f]{6}$/.test(message.nonce)) {
-        try { isSaved = saveAckClaims(files, [...readAckClaims(files, readLocal).filter(one => one.id !== handed.id), { id: handed.id, nonce: handed.nonce, ...(isHostTurn(turnId) ? { turn: turnId } : {}) }].slice(-ACK_CLAIMS_KEEP), atomic, checkDeadline) } catch {}
+        try { isSaved = saveAckClaims(files, [...readAckClaims(files, readLocal).filter(one => one.id !== handed.id), { id: handed.id, nonce: handed.nonce, ...(isWaited && isHostTurn(turnId) ? { turn: turnId } : {}) }].slice(-ACK_CLAIMS_KEEP), atomic, checkDeadline) } catch {}
       }
       if (!isSaved) process.stderr.write(`${s.localAgentMailboxFailed('ACK_CLAIM_UNSAVED')}\n`)
       try { await mailbox.accept(agent, session, handed.id, handed.nonce, Date.now()) } catch {}
@@ -299,8 +302,8 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
       // A Codex turn start names its turn, so an answer the board queues while it runs is bound to it (#319).
       const turnId = raw.turn_id
       const hostTurn = agent === 'codex' && isHostTurn(turnId) ? { hostTurn: turnId } : {}
-      // Route H (#1840): a prompt the person typed in this window during a Stop hook's hand-over goes into the same turn, right
-      // after the board's answer. When the model has done nothing since that answer, the person's prompt replaces it: the
+      // Route H (#1840): a prompt the person typed in this window while a Stop hook waited goes into the same turn, right after
+      // the board's answer that wait handed over (a message any other Stop hands over names no turn, so this never reads it). When the model has done nothing since that answer, the person's prompt replaces it: the
       // model is told so and the card reads Replaced. When the model already acted on it, it stays Delivered, and the card says
       // the person also typed later. A prompt of a later turn (Tab queues one) is the next turn's own and changes nothing.
       let supersede: string | null = null

@@ -639,10 +639,12 @@ export const leaveWait = (state: MessageState, to: string, ref: string, now: num
   return { ...state, messages: state.messages.map(message => message === one ? next : message) }
 }
 // The answer a Stop hook handed over, which the session's next prompt hook found typed over before the model acted: the
-// person's message replaces it. Only one the session's host was handed (accepted, or claimed and never refused).
+// person's message replaces it. Only a board answer to a question, which is all a wait hands over, and only one the session's
+// host was handed (accepted, or claimed and never refused): another agent's message, or a board message that answers nothing, stays.
 const handedOne = (state: MessageState, to: string, id: string, nonce: string): Message | undefined => {
   const one = state.messages.find(message => message.id === id && message.to === to)
   if (one === undefined || one.nonce === '' || one.nonce !== nonce) throw new Error('TARGET_MISMATCH')
+  if (one.from !== 'board' || one.answers === undefined) return undefined
   return one.status === 'accepted' || one.status === 'uncertain' && one.error === '' ? one : undefined
 }
 export const replaceMessage = (state: MessageState, to: string, id: string, nonce: string, now: number): MessageState => {
