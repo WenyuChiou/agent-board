@@ -736,7 +736,7 @@ test("a queued mailbox message goes to the hook or to the agent's own pull, whic
 const answerHub = (fn, reportedAt = () => -1) => {
   const dir = mkdtempSync(join(tmpdir(), 'one-answer-'))
   const hub = openTestMessaging(dir, false, { routes: testUnitRoutes, stateOfSession: () => 'idle', reportedAt })
-  try { return fn(hub) } finally { hub.close(); rmSync(dir, { recursive: true, force: true }) }
+  try { return fn(hub, dir) } finally { hub.close(); rmSync(dir, { recursive: true, force: true }) }
 }
 const answerSend = (hub, id, target, answers, now) => hub.act('send', { id, target: target.id, turn: target.turn, text: `words ${id}`, ...(answers === undefined ? {} : { answers }) }, now)
 // What a second answer is refused with; one that is taken fails the test.
@@ -792,6 +792,167 @@ const answerAtTurnStart = (hub, now) => {
   hub.act('mailbox-accept', { agent: 'codex', session: 'answer-session', id: 'AB-TURN-1', nonce: taken.nonce }, now + 2)
   return mailbox
 }
+
+// Route H on the Codex CLI (#1840): a Codex Stop hook that ends on a question waits on the board for the answer of its own
+// turn. Here the hub's waits are driven directly: a sink stands in for the hook's open connection, and `waitGone` for its close.
+const H_AGENT = { agent: 'codex', session: 'answer-session', surface: 'CLI' }
+const hTurn = (hub, turn, now) => hub.act('mailbox-turn', { ...H_AGENT, hostTurn: turn }, now)
+const hSink = () => {
+  const sink = { delivered: [], released: [] }
+  return { ...sink, deliver: one => sink.delivered.push(one), release: code => sink.released.push(code), sink }
+}
+const hWait = (hub, turn, now, ref = 'a1b2c3d4e5f6') => {
+  const sink = hSink()
+  const waiter = hub.wait({ ...H_AGENT, hostTurn: turn, ref }, now, sink)
+  return { waiter, ...sink.sink }
+}
+const hPress = (hub, id, turn, now) => hub.act('send', { id, target: mailboxId('codex', 'answer-session'), turn: 'session', text: `words ${id}`, answers: 'synthetic-q1', hostTurn: turn }, now)
+const hSaved = (hub, id, now) => hub.snapshot(now).messages.find(one => one.id === id)
+const { messageStatus: hStatus } = await import('../hooks/message-status.ts')
+
+test('an answer pressed for an earlier turn\'s card is refused at the press, not handed to the next turn\'s wait', () => answerHub(hub => {
+  const now = Date.now()
+  hTurn(hub, 'turn-1', now)
+  // Enter and then Esc in the terminal: the question's turn ended and a new turn started, which waits at its own Stop.
+  hTurn(hub, 'turn-2', now + 1)
+  const wait = hWait(hub, 'turn-2', now + 2)
+  assert.throws(() => hPress(hub, 'AB-H-OLD-CARD', 'turn-1', now + 3), /TURN_MOVED/)
+  assert.deepEqual(wait.delivered, [])
+  assert.equal(hSaved(hub, 'AB-H-OLD-CARD', now + 4), undefined)
+  // The card drawn again names the new turn, and that press is handed to the wait.
+  hPress(hub, 'AB-H-NEW-CARD', 'turn-2', now + 5)
+  assert.deepEqual(wait.delivered.map(one => one.id), ['AB-H-NEW-CARD'])
+}))
+
+test('a waiter whose connection closes before it printed leaves the answer queued', () => answerHub(hub => {
+  const now = Date.now()
+  hTurn(hub, 'turn-1', now)
+  const wait = hWait(hub, 'turn-1', now + 1)
+  hPress(hub, 'AB-H-UNSENT', 'turn-1', now + 2)
+  assert.deepEqual(wait.delivered.map(one => one.id), ['AB-H-UNSENT'])
+  // Esc, a quit or a kill: the hook's connection closes before it wrote its mark, so it never printed the answer.
+  hub.waitGone(wait.waiter, now + 3)
+  const left = hSaved(hub, 'AB-H-UNSENT', now + 4)
+  assert.equal(left.status, 'queued')
+  assert.equal(hStatus(left, now + 4, EN).line, EN.statusQueuedWaitLeft)
+  // The turn the person starts after it never gets it with the prompt they typed instead.
+  assert.equal(hub.act('mailbox-turn', { ...H_AGENT, hostTurn: 'turn-2', ref: 'b1b2c3d4e5f6' }, now + 5).message, null)
+  const refused = hSaved(hub, 'AB-H-UNSENT', now + 6)
+  assert.deepEqual([refused.status, refused.error], ['rejected', 'WAIT_LEFT'])
+  assert.equal(hStatus(refused, now + 6, EN).line, EN.statusNotDelivered(EN.statusWhyWaitLeft))
+}))
+
+test('a waiter killed after its printed mark reads Unsure', () => answerHub(hub => {
+  const now = Date.now()
+  hTurn(hub, 'turn-1', now)
+  const wait = hWait(hub, 'turn-1', now + 1)
+  hPress(hub, 'AB-H-PRINTED', 'turn-1', now + 2)
+  const [handed] = wait.delivered
+  hub.act('mailbox-printed', { agent: 'codex', session: 'answer-session', id: handed.id, nonce: handed.nonce, ref: 'a1b2c3d4e5f6' }, now + 3)
+  // Killed after the mark and before its accept: Codex may have read the answer, so it is never handed out again.
+  hub.waitGone(wait.waiter, now + 4)
+  const unsure = hSaved(hub, 'AB-H-PRINTED', now + 5)
+  assert.deepEqual([unsure.status, unsure.error], ['uncertain', 'HOLDER_LOST'])
+  assert.equal(hStatus(unsure, now + 5, EN).state, 'unsure')
+  assert.equal(hub.act('mailbox-turn', { ...H_AGENT, hostTurn: 'turn-1', ref: 'b1b2c3d4e5f6', stepEnd: true }, now + 6).message, null)
+  assert.equal(hub.act('mailbox-turn', { ...H_AGENT, hostTurn: 'turn-2', ref: 'c1b2c3d4e5f6' }, now + 7).message, null)
+}))
+
+test('a second waiter for one session takes the wait and the first gets nothing', () => answerHub(hub => {
+  const now = Date.now()
+  hTurn(hub, 'turn-1', now)
+  const first = hWait(hub, 'turn-1', now + 1, 'a1b2c3d4e5f6')
+  const second = hWait(hub, 'turn-1', now + 2, 'b1b2c3d4e5f6')
+  assert.deepEqual(first.released, ['NEWER_WAITER'])
+  hPress(hub, 'AB-H-NEWEST', 'turn-1', now + 3)
+  assert.deepEqual([first.delivered, second.delivered.map(one => one.id)], [[], ['AB-H-NEWEST']])
+  // The first one's close, which comes after, changes nothing of what the newest holds.
+  hub.waitGone(first.waiter, now + 4)
+  assert.equal(hSaved(hub, 'AB-H-NEWEST', now + 5).status, 'uncertain')
+}))
+
+// #2014 review (Greptile): an answer a closed wait held and never printed goes back to the queue, and on to the session's
+// newer wait, which found it claimed and took nothing. When the save at the close fails, the next request makes it.
+test('a newer wait is handed the answer an older wait held, once the older one\'s connection closes before it printed', () => answerHub(hub => {
+  const now = Date.now()
+  hTurn(hub, 'turn-1', now)
+  const first = hWait(hub, 'turn-1', now + 1, 'a1b2c3d4e5f6')
+  hPress(hub, 'AB-H-HELD', 'turn-1', now + 2)
+  assert.deepEqual(first.delivered.map(one => one.id), ['AB-H-HELD'])
+  // A second Stop hook of the session waits before the first one wrote its printed mark: the answer is claimed, so it gets nothing.
+  const second = hWait(hub, 'turn-1', now + 3, 'b1b2c3d4e5f6')
+  assert.deepEqual(second.delivered, [])
+  hub.waitGone(first.waiter, now + 4)
+  assert.deepEqual(second.delivered.map(one => one.id), ['AB-H-HELD'])
+  assert.equal(hSaved(hub, 'AB-H-HELD', now + 5).status, 'uncertain')
+}))
+
+test('a newer wait is handed the answer an older wait held at the next request when the save at the close failed', () => answerHub((hub, dir) => {
+  const now = Date.now()
+  hTurn(hub, 'turn-1', now)
+  const first = hWait(hub, 'turn-1', now + 1, 'a1b2c3d4e5f6')
+  hPress(hub, 'AB-H-HELD2', 'turn-1', now + 2)
+  const second = hWait(hub, 'turn-1', now + 3, 'b1b2c3d4e5f6')
+  assert.deepEqual(second.delivered, [])
+  const blocker = join(dir, `messages.json.${process.pid}.tmp`)
+  mkdirSync(blocker)
+  assert.throws(() => hub.waitGone(first.waiter, now + 4))
+  assert.deepEqual(second.delivered, [])
+  rmSync(blocker, { recursive: true, force: true })
+  // The next request puts the answer back and hands it to the newer wait in the same save.
+  assert.equal(hSaved(hub, 'AB-H-HELD2', now + 5).status, 'uncertain')
+  assert.deepEqual(second.delivered.map(one => one.id), ['AB-H-HELD2'])
+}))
+
+test('an answer a closed wait held goes back to the queue at the next request when the save at the close failed', () => answerHub((hub, dir) => {
+  const now = Date.now()
+  hTurn(hub, 'turn-1', now)
+  const wait = hWait(hub, 'turn-1', now + 1)
+  hPress(hub, 'AB-H-STUCK', 'turn-1', now + 2)
+  assert.deepEqual(wait.delivered.map(one => one.id), ['AB-H-STUCK'])
+  // The store cannot be written when the hook's connection closes: a folder stands where the save writes its temp file.
+  const blocker = join(dir, `messages.json.${process.pid}.tmp`)
+  mkdirSync(blocker)
+  assert.throws(() => hub.waitGone(wait.waiter, now + 3))
+  rmSync(blocker, { recursive: true, force: true })
+  // The next request saves it: the answer is queued again, not left claimed to read Unsure, and the turn's next wait gets it.
+  const left = hSaved(hub, 'AB-H-STUCK', now + 4)
+  assert.equal(left.status, 'queued')
+  const again = hWait(hub, 'turn-1', now + 5, 'b1b2c3d4e5f6')
+  assert.deepEqual(again.delivered.map(one => one.id), ['AB-H-STUCK'])
+}))
+
+// #2014 round cap: no hook marks an answer Replaced, since a hook cannot know Codex read the note that sets it aside
+// (#2031). The hub refuses the mark, and the answer stays Delivered with its text.
+test('the hub refuses a Replaced mark, so a handed-over answer stays Delivered', () => answerHub(hub => {
+  const now = Date.now()
+  hTurn(hub, 'turn-1', now)
+  const wait = hWait(hub, 'turn-1', now + 1)
+  hPress(hub, 'AB-H-KEPT', 'turn-1', now + 2)
+  const [handed] = wait.delivered
+  const owner = { agent: 'codex', session: 'answer-session', id: handed.id, nonce: handed.nonce }
+  hub.act('mailbox-printed', { ...owner, ref: 'a1b2c3d4e5f6' }, now + 3)
+  hub.act('mailbox-accept', owner, now + 4)
+  hub.waitGone(wait.waiter, now + 5)
+  assert.throws(() => hub.act('mailbox-replace', owner, now + 6))
+  const after = hSaved(hub, 'AB-H-KEPT', now + 7)
+  assert.deepEqual([after.status, after.error, after.text], ['accepted', '', 'words AB-H-KEPT'])
+}))
+
+// A wait hands over board answers to questions only, so only those are marked typed later. A board message that answers
+// nothing, handed over at a Stop that did not wait, stays Delivered whatever a later prompt hook says.
+test('a typed-later mark for a board message that answers no question changes nothing', () => answerHub(hub => {
+  const now = Date.now()
+  hTurn(hub, 'turn-1', now)
+  hub.act('send', { id: 'AB-H-PLAIN', target: mailboxId('codex', 'answer-session'), turn: 'session', text: 'words AB-H-PLAIN' }, now + 1)
+  const taken = hub.act('mailbox-turn', { ...H_AGENT, hostTurn: 'turn-1', stepEnd: true, ref: 'a1b2c3d4e5f6' }, now + 2).message
+  assert.equal(taken?.id, 'AB-H-PLAIN')
+  const owner = { agent: 'codex', session: 'answer-session', id: taken.id, nonce: taken.nonce }
+  hub.act('mailbox-accept', owner, now + 3)
+  hub.act('mailbox-typed', owner, now + 5)
+  const after = hSaved(hub, 'AB-H-PLAIN', now + 6)
+  assert.deepEqual([after.status, after.error, after.typedLater], ['accepted', '', undefined])
+}))
 
 test('an answer handed at turn start refuses a second answer to the same question until the session reports again', () => {
   const now = Date.now()

@@ -4029,6 +4029,8 @@ const pageDom = async (html, first, { post, confirm, messaging, copyAllowed = fa
     resize: next => { win.innerWidth = next; windowEvents.resize?.() },
     leave: event => windowEvents.pagehide?.(event),
     restore: persisted => windowEvents.pageshow?.({ persisted }),
+    // The last listener the page added for a window event (focus, blur), run as the browser would.
+    windowEvent: name => windowEvents[name]?.(),
     sent,
     setNow: value => { clockNow = value },
     pointer: (name, event) => document.events[name]?.(event),
@@ -5296,6 +5298,40 @@ process.stdout.write(servePage(STRINGS.en, 'synthetic'))
   assert.equal(gone[0].keepalive, true, 'the request outlives the closing page')
   assert.equal(gone[0].headers['x-board-token'], 'x')
   assert.equal(gone[0].headers['x-board-page'], named, 'the page that leaves is the one that was polling')
+})
+
+// Route H on the Codex CLI (#1840): a Codex CLI Stop hook waits for an answer only while a board page has focus, and an answer
+// names the turn its card was drawn in, so the board can refuse it once the session moved to another turn.
+test("the board page says on every poll whether it has focus, tells the board when it gains or loses it, and an answer names its card's turn (#1840)", async () => {
+  const { servePage } = await sourceBoard()
+  const html = servePage(EN, 'synthetic')
+  const base = redesignModel()
+  const model = { ...base, asks: [{ ...base.asks[0], key: 'turn-card', agent: 'codex', send: 'mailbox', where: 'mailbox', delivery: { id: 'c1', agent: 'codex', turn: 'session', hostTurn: 'synthetic-turn-a' }, line: 'chatOpen', answers: ['Proceed', 'Skip'], isSending: false }], hidden: [] }
+  const polls = []
+  const dom = await pageDom(html, model, {
+    width: 1000,
+    getBoard: async options => { polls.push(options.headers); return { ok: true, json: async () => ({ model, now: 1 }) } },
+    post: async () => ({ ok: true, json: async () => ({ ok: true, note: 'OK' }) }),
+  })
+  await dom.settle()
+  assert.ok(polls.length > 0 && polls.every(headers => headers['x-board-focus'] === '1'), 'a page in sight says it has focus from its first poll')
+  dom.windowEvent('blur')
+  dom.windowEvent('focus')
+  await dom.settle()
+  assert.deepEqual(dom.requests.filter(one => one.path === '/api/page-focus').map(one => one.body), [{ focused: false, visible: true }, { focused: true, visible: true }])
+  dom.hideTab()
+  await dom.redraw(model)
+  assert.equal(polls.at(-1)['x-board-focus'], '0', 'a hidden page has no focus')
+  dom.showTab()
+  await dom.redraw(model)
+  assert.equal(polls.at(-1)['x-board-focus'], '1')
+  const card = pressWalk(dom.node('board')).find(node => node.getAttribute?.('data-card-key') === 'turn-card')
+  pressWalk(card).find(node => node.tag === 'button' && node.textContent === EN.pgWriteOwn).click()
+  pressWalk(card).find(node => node.tag === 'textarea').value = 'Synthetic reply'
+  pressWalk(card).find(node => node.tag === 'button' && node.textContent === EN.serveQueueNextOpen(EN.agentNames.codex || 'Codex')).click()
+  await dom.settle()
+  const press = dom.requests.find(one => one.path === '/api/act' && one.body.type === 'message')
+  assert.equal(press?.body.hostTurn, 'synthetic-turn-a', JSON.stringify(dom.requests))
 })
 
 test('a page restored from the back/forward cache polls under a new page id (#1028)', async () => {

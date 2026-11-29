@@ -17,6 +17,7 @@ import { reporterPs1, reporterSh } from '../hooks/hook-reporters.ts'
 import { deliveryText } from '../hooks/messaging.ts'
 import { EN } from '../hooks/strings-en.ts'
 import { ZH_TW } from '../hooks/i18n.ts'
+import { ZH_CN } from '../hooks/strings-zh-cn.ts'
 import { HOOK_INPUT_TIMEOUT, REPORT_TOOL_REPLY, hookBootstrap, hookGuardSource, hookWorker } from '../hooks/hook-safety.ts'
 import { classifierDiagnostic, observeClassifier } from './fixtures/classifier-diagnostic.mjs'
 import { RELEASE_0_20_5 } from './fixtures/released.ts'
@@ -1722,6 +1723,323 @@ test('a Codex Stop whose progress write is queued hands nothing over', async () 
   assert.ok(handedOver(await stepEndOrDeferred(f)))
 }))
 
+// Route H on the Codex CLI (#1840). A Codex CLI Stop hook whose turn ends on a question waits on the running board for the
+// answer of that turn, and a prompt the person typed in its window right after the answer replaces it.
+// Codex writes the hand-over into its transcript as the hook's prompt, XML-escaped inside a <hook_prompt> tag (Codex CLI
+// 0.167.0 stores `<<<AB-` as `&lt;&lt;&lt;AB-`); the hook reads what follows it.
+const transcriptItem = payload => JSON.stringify({ timestamp: new Date().toISOString(), type: 'response_item', payload }) + '\n'
+const xmlEscaped = text => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+const hookPromptItem = reason => transcriptItem({ type: 'message', role: 'user', content: [{ type: 'input_text', text: `<hook_prompt hook_run_id="stop:5:synthetic">${xmlEscaped(reason)}</hook_prompt>` }] })
+const modelActedItem = () => transcriptItem({ type: 'function_call', name: 'shell', arguments: '{"command":["echo","synthetic"]}', call_id: 'synthetic-call' })
+// The event line Codex writes right after the hook's prompt, before the model samples: not an item of the turn.
+const itemCompletedEvent = () => JSON.stringify({ timestamp: new Date().toISOString(), type: 'event_msg', payload: { type: 'item_completed', thread_id: 'synthetic-thread', turn_id: H_TURN, item: { type: 'user_message', id: 'synthetic-item', content: [] } } }) + '\n'
+const supersedeNote = result => { try { return JSON.parse(result.stdout).hookSpecificOutput?.additionalContext ?? null } catch { return null } }
+const typedPrompt = (f, turn = 'mailbox-turn') => f.call('codex', 'UserPromptSubmit', { transcript_path: f.transcript, turn_id: turn, prompt: 'Synthetic: use green instead' })
+
+// Only an answer a Stop hook waited for can be replaced. A message a Stop hands over without waiting, another agent's or a
+// board message that answers no question, stays Delivered when the person types at once, and no note is added.
+test('a message handed over at a Stop that did not wait stays Delivered when the person types at once, with no note', async () => stopFixture(async f => {
+  for (const id of ['hook-mailbox-message', 'hook-mailbox-peer']) {
+    // Queued only now, so the prompt hook below has nothing else to hand over at its turn start.
+    if (id === 'hook-mailbox-peer') await queueStop(f, id, 'claude:synthetic-peer')
+    const reason = handedOver(await stepEndOrDeferred(f))
+    assert.ok(reason?.includes(id === 'hook-mailbox-peer' ? 'Synthetic hook-mailbox-peer' : 'Synthetic mailbox payload'), reason)
+    appendFileSync(f.transcript, hookPromptItem(reason))
+    const typed = typedPrompt(f)
+    assert.equal(typed.status, 0, typed.stderr)
+    assert.equal(supersedeNote(typed), null, typed.stdout)
+    assert.deepEqual([stopMessage(f, id).status, stopMessage(f, id).error, stopMessage(f, id).typedLater], ['accepted', '', undefined], id)
+  }
+}))
+
+// A board in this process: the hook finds it by the messages folder's lock and owner files, as it finds a real one, and the
+// test plays the page (its focus) and the press. The transcript names Codex CLI 0.167.0, the version the wait was measured on.
+// No version waits until #2030 lands, so a wait test's Stop hook lists 0.167.0 in AGENT_BOARD_CODEX_WAIT_VERSIONS, the tests'
+// stand-in for the list; `null` runs it with the built-in list.
+const H_TURN = 'mailbox-turn'
+const WAIT_VERSIONS_ENV = 'AGENT_BOARD_CODEX_WAIT_VERSIONS'
+const cliTranscript = (f, version = '0.167.0') => {
+  const history = join(f.home, 'codex-history')
+  mkdirSync(history, { recursive: true })
+  const transcript = join(history, `rollout-2026-11-28T00-00-00-${session}.jsonl`)
+  writeFileSync(transcript, JSON.stringify({ type: 'session_meta', payload: { id: session, originator: 'codex-tui', cli_version: version } }) + '\n')
+  return transcript
+}
+const waitFixture = fn => mailboxFixture(async f => {
+  const transcript = cliTranscript(f)
+  // The session's mailbox, as the board keeps it once Codex has started there; its turn start then names the turn. The
+  // prompt hook runs before the board starts, since a hook run that blocks this process could not reach a board in it.
+  const { enrollMailbox } = await importTs('../hooks/hook-messages.ts')
+  f.save(join(f.directory, 'messages.json'), JSON.stringify({ version: 2, ...enrollMailbox({ messages: [] }, 'codex', session, 'CLI', Date.now(), 43_200_000) }))
+  const started = f.call('codex', 'UserPromptSubmit', { transcript_path: transcript })
+  assert.equal(started.status, 0, started.stderr)
+  const { startServer } = await importTs('../scripts/board-serve.ts')
+  const { parseProgress } = await importTs('../hooks/parse.ts')
+  const { buildView } = await importTs('../hooks/view.ts')
+  const { RECEIVER_ROUTES } = await importTs('../hooks/receiver-routes.ts')
+  let stopped
+  const isStopped = new Promise(done => { stopped = done })
+  const address = await new Promise((resolve, reject) => startServer({
+    // The default folder's board records its owner, which is how a hook finds it.
+    port: 0, messagesDirectory: f.directory, isDefaultMessagesDirectory: true, routes: RECEIVER_ROUTES, s: EN, ping: {},
+    view: () => buildView(parseProgress(readFileSync(f.progress, 'utf8')), [], null, Date.now(), 0, {}, EN),
+    pending: () => [], act: () => '', tidy: () => '', clean: () => '', sweep: () => {}, sweepMs: 60_000,
+    paste: () => ({ isAdded: false, note: '' }), failure: () => null, idleMs: 0,
+    onReady: url => { resolve(url); return true },
+    onStop: () => { stopped(); reject(new Error('stopped before ready')) },
+  }))
+  const url = new URL(address)
+  const origin = `http://127.0.0.1:${url.port}`
+  const post = (path, body, headers = {}) => fetch(new URL(path, origin), { method: 'POST', headers: { 'x-board-token': url.searchParams.get('t'), 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) })
+    .then(async response => ({ status: response.status, body: await response.json().catch(() => null) }))
+  // The page tells the board when it gains or loses focus, or is hidden.
+  const focus = (focused, visible = true) => post('/api/page-focus', { focused, visible }, { 'x-board-page': 'p-synthetic' })
+  const press = (id, hostTurn = H_TURN) => post('/api/messages/send', { id, target: f.mailboxId('codex', session), turn: 'session', text: `Synthetic ${id}`, answers: 'synthetic-question', hostTurn })
+  const children = new Set()
+  // `stdout` may be a file descriptor in place of the pipe, for a hook whose output cannot be written.
+  const stopAsync = (extra = {}, deadlineMs = 60_000, input = {}, stdoutTo = 'pipe', waitVersions = '0.167.0') => {
+    const { [WAIT_VERSIONS_ENV]: _, ...base } = f.env
+    const env = waitVersions === null ? base : { ...base, [WAIT_VERSIONS_ENV]: waitVersions }
+    const child = spawn(process.execPath, [f.script, '--home', f.home, '--data-dir', f.root, '--progress-file', f.progress, '--agent', 'codex', '--codex-event', '--hook-deadline', String(Date.now() + deadlineMs)], { cwd: f.home, env, windowsHide: true, stdio: ['pipe', stdoutTo, 'pipe'] })
+    children.add(child)
+    let stdout = '', stderr = ''
+    child.stdout?.on('data', chunk => { stdout += chunk })
+    child.stderr.on('data', chunk => { stderr += chunk })
+    const done = new Promise(resolve => child.once('close', status => { children.delete(child); resolve({ status, stdout, stderr }) }))
+    child.stdin.end(JSON.stringify({ session_id: session, hook_event_name: 'Stop', turn_id: H_TURN, stop_hook_active: false, transcript_path: transcript, last_assistant_message: 'Synthetic question: blue or green?', ...extra, ...input }))
+    return { child, done, isRunning: () => child.exitCode === null && child.signalCode === null }
+  }
+  try { await fn({ ...f, transcript, origin, post, focus, press, stopAsync }) }
+  finally {
+    for (const child of children) try { child.kill() } catch {}
+    await post('/api/close', {}).catch(() => undefined)
+    await isStopped
+  }
+})
+const hPause = ms => new Promise(done => setTimeout(done, ms))
+
+test('a Stop hook that ends on a question waits and hands over an answer pressed 20 s later in the same turn', async () => waitFixture(async f => {
+  assert.equal((await f.focus(true)).status, 200)
+  const stop = f.stopAsync()
+  await hPause(20_000)
+  assert.ok(stop.isRunning(), 'the Stop hook still waits 20 s into its turn end')
+  const pressed = await f.press('AB-H-WAIT')
+  assert.equal(pressed.status, 200, JSON.stringify(pressed.body))
+  const result = await stop.done
+  assert.equal(result.status, 0, result.stderr)
+  const reason = handedOver(result)
+  assert.ok(reason?.includes('Synthetic AB-H-WAIT'), result.stdout + result.stderr)
+  assert.equal(stopMessage(f, 'AB-H-WAIT').status, 'accepted')
+  // The Stop of the continued turn reads the ACK, as after any step-end hand-over.
+  assert.equal(stopClaimFiles(f).length, 1)
+}))
+
+test('a page that loses focus releases the wait with no output', async () => waitFixture(async f => {
+  assert.equal((await f.focus(true)).status, 200)
+  const stop = f.stopAsync()
+  await hPause(1500)
+  assert.ok(stop.isRunning(), 'waits while the page has focus')
+  const blurredAt = Date.now()
+  await f.focus(false)
+  const result = await stop.done
+  const took = Date.now() - blurredAt
+  assert.equal(result.status, 0, result.stderr)
+  assert.equal(result.stdout, '')
+  assert.ok(took >= 1500 && took < 10_000, `released ${took} ms after the blur`)
+  // Nothing was claimed: a press now waits for the session's next turn.
+  assert.equal((await f.press('AB-H-AFTER-BLUR')).status, 200)
+  assert.equal(stopMessage(f, 'AB-H-AFTER-BLUR').status, 'queued')
+}))
+
+test('a second Stop of a continued turn never waits', async () => waitFixture(async f => {
+  assert.equal((await f.focus(true)).status, 200)
+  // The control: the first Stop of the turn waits.
+  const first = f.stopAsync()
+  await hPause(1500)
+  assert.ok(first.isRunning(), 'the first Stop waits')
+  await f.focus(false)
+  await first.done
+  await f.focus(true)
+  const at = Date.now()
+  const second = await f.stopAsync({ stop_hook_active: true }).done
+  assert.equal(second.status, 0, second.stderr)
+  assert.equal(second.stdout, '')
+  assert.ok(Date.now() - at < 8000, `took ${Date.now() - at} ms`)
+}))
+
+// The #2014 round cap: whether the hook ends when Codex alone is killed during a wait was not checked, so the built-in list
+// names no version until #2030 lands.
+test('no Codex version waits until #2030: a Stop on 0.167.0 that ends on a question lets the turn go with a page in focus', async () => waitFixture(async f => {
+  assert.equal((await f.focus(true)).status, 200)
+  const at = Date.now()
+  const result = await f.stopAsync({}, 20_000, {}, 'pipe', null).done
+  assert.equal(result.status, 0, result.stderr)
+  assert.equal(handedOver(result), null, result.stdout)
+  assert.ok(Date.now() - at < 8000, `took ${Date.now() - at} ms`)
+  // Nothing was claimed: a press now waits for the session's next turn.
+  assert.equal((await f.press('AB-H-NO-LIST')).status, 200)
+  assert.equal(stopMessage(f, 'AB-H-NO-LIST').status, 'queued')
+}))
+
+test('a Stop with a live door, an unlisted Codex version or an older board does not wait', async () => waitFixture(async f => {
+  assert.equal((await f.focus(true)).status, 200)
+  const quick = async (label, extra) => {
+    const at = Date.now()
+    const result = await f.stopAsync(extra).done
+    assert.equal(result.status, 0, `${label}: ${result.stderr}`)
+    assert.equal(handedOver(result), null, `${label}: ${result.stdout}`)
+    assert.ok(Date.now() - at < 8000, `${label} took ${Date.now() - at} ms`)
+  }
+  // The control: the same Stop on 0.167.0 with no door waits.
+  const control = f.stopAsync()
+  await hPause(1500)
+  assert.ok(control.isRunning(), 'the control waits')
+  await f.focus(false)
+  await control.done
+  await f.focus(true)
+  await quick('unlisted version', { transcript_path: cliTranscript(f, '0.168.0') })
+  // A Codex daemon receiver holds the session: its own door answers instead.
+  const door = await f.post('/api/messages/register', { agent: 'codex', session, surface: 'CLI', turn: 'session', scope: 'session', unclaimed: true })
+  assert.equal(door.status, 200, JSON.stringify(door.body))
+  await quick('live door', { transcript_path: cliTranscript(f) })
+  await f.post('/api/messages/disconnect', { connection: door.body.id, secret: door.body.secret, turn: 'session' })
+  // A board from before the wait answers it as an unknown call.
+  const { createServer } = await import('node:http')
+  const older = createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      res.setHeader('content-type', 'application/json')
+      if (req.url.endsWith('/mailbox-wait')) { res.statusCode = 409; return res.end(JSON.stringify({ error: 'UNKNOWN_FIELD' })) }
+      res.end(JSON.stringify(req.url.endsWith('/mailbox-turn') ? { message: null } : { ok: true }))
+    })
+  })
+  await new Promise(done => older.listen(0, '127.0.0.1', done))
+  const owner = join(f.directory, 'server.owner'), saved = readFileSync(owner, 'utf8')
+  try {
+    writeFileSync(owner, JSON.stringify({ pid: process.pid, url: `http://127.0.0.1:${older.address().port}/?t=synthetic-older` }))
+    await quick('older board', {})
+  } finally {
+    writeFileSync(owner, saved)
+    await new Promise(done => older.close(done))
+  }
+}))
+
+// A Stop hook that has taken its first look at the mailbox: the board renews the mailbox at that take and the wait starts right
+// after, so an answer pressed from here on is handed over by the wait, not by that first take.
+const waitingStop = async (f, input = {}) => {
+  const boxes = () => { try { return JSON.stringify(f.state().mailboxes) } catch { return null } }
+  const before = boxes()
+  const stop = f.stopAsync({}, 60_000, input)
+  const until = Date.now() + 15_000
+  while (boxes() === before && stop.isRunning() && Date.now() < until) await hPause(50)
+  // A first take slower than that fails here, with its own cause, not later at the note or the typed-later check.
+  assert.notEqual(boxes(), before, 'the Stop hook took its first look at the mailbox')
+  await hPause(300)
+  assert.ok(stop.isRunning(), 'the Stop hook waits')
+  return stop
+}
+// The person's prompt in the same window, by the same hook as a child of this process, so the board here can answer it.
+const typedAsync = (f, turn = H_TURN) => f.stopAsync({}, 60_000, { hook_event_name: 'UserPromptSubmit', turn_id: turn, prompt: 'Synthetic: use green instead' }).done
+// The answer the wait handed over, written into the transcript as Codex writes the hook's prompt.
+const waitedAnswer = async (f, id, turn = H_TURN, answers = 'synthetic-question') => {
+  const stop = await waitingStop(f, turn === H_TURN ? {} : { turn_id: turn })
+  const pressed = await f.post('/api/messages/send', { id, target: f.mailboxId('codex', session), turn: 'session', text: `Synthetic ${id}`, answers, hostTurn: turn })
+  assert.equal(pressed.status, 200, JSON.stringify(pressed.body))
+  const result = await stop.done
+  const reason = handedOver(result)
+  assert.ok(reason?.includes(`Synthetic ${id}`), result.stdout + result.stderr)
+  return reason
+}
+
+// #2014 review (Greptile) and round cap: a prompt hook whose output cannot be written (here a file opened for reading only,
+// which makes the write fail and the hook stop) leaves the answer Delivered with no typed-later mark and its ACK claim kept;
+// the mark comes only with a note that was written.
+test('a prompt hook whose note cannot be written leaves the handed-over answer Delivered and its claim kept', async () => waitFixture(async f => {
+  assert.equal((await f.focus(true)).status, 200)
+  appendFileSync(f.transcript, hookPromptItem(await waitedAnswer(f, 'AB-H-UNWRITTEN')) + itemCompletedEvent())
+  const readOnly = join(f.home, 'synthetic-read-only-stdout')
+  writeFileSync(readOnly, '')
+  const fd = openSync(readOnly, 'r')
+  try { await f.stopAsync({}, 60_000, { hook_event_name: 'UserPromptSubmit', turn_id: H_TURN, prompt: 'Synthetic: use green instead' }, fd).done }
+  finally { closeSync(fd) }
+  assert.deepEqual([stopMessage(f, 'AB-H-UNWRITTEN').status, stopMessage(f, 'AB-H-UNWRITTEN').error], ['accepted', ''])
+  assert.equal(stopMessage(f, 'AB-H-UNWRITTEN').typedLater, undefined)
+  assert.equal(stopClaimFiles(f).length, 1)
+  // The next prompt hook of the turn writes the note, and the answer is marked typed later then, its claim still kept.
+  const typed = await typedAsync(f)
+  assert.equal(typed.status, 0, typed.stderr)
+  assert.equal(supersedeNote(typed), EN.messagesSupersedeNote, typed.stdout)
+  assert.deepEqual([stopMessage(f, 'AB-H-UNWRITTEN').status, stopMessage(f, 'AB-H-UNWRITTEN').error, stopMessage(f, 'AB-H-UNWRITTEN').typedLater], ['accepted', '', true])
+  assert.equal(stopClaimFiles(f).length, 1)
+}))
+
+// #2014 round cap: a hook cannot know Codex read the note, so the answer is not settled Replaced. It stays Delivered with
+// its text, marked typed later, and its ACK claim is kept for the next Stop.
+test('a person\'s prompt right after a handed-over answer adds the note and keeps the answer Delivered, marked typed later', async () => waitFixture(async f => {
+  assert.equal((await f.focus(true)).status, 200)
+  appendFileSync(f.transcript, hookPromptItem(await waitedAnswer(f, 'AB-H-NOTE')) + itemCompletedEvent())
+  const typed = await typedAsync(f)
+  assert.equal(typed.status, 0, typed.stderr)
+  assert.equal(supersedeNote(typed), EN.messagesSupersedeNote, typed.stdout)
+  assert.deepEqual([stopMessage(f, 'AB-H-NOTE').status, stopMessage(f, 'AB-H-NOTE').error, stopMessage(f, 'AB-H-NOTE').text, stopMessage(f, 'AB-H-NOTE').typedLater], ['accepted', '', 'Synthetic AB-H-NOTE', true])
+  assert.equal(stopClaimFiles(f).length, 1)
+}))
+
+test('a person\'s prompt after the model has acted on the answer adds no note', async () => waitFixture(async f => {
+  assert.equal((await f.focus(true)).status, 200)
+  appendFileSync(f.transcript, hookPromptItem(await waitedAnswer(f, 'AB-H-ACTED')) + modelActedItem())
+  const typed = await typedAsync(f)
+  assert.equal(typed.status, 0, typed.stderr)
+  assert.equal(supersedeNote(typed), null, typed.stdout)
+  // The model had the answer and acted on it: it stays Delivered, and the page says the person also typed later.
+  assert.deepEqual([stopMessage(f, 'AB-H-ACTED').status, stopMessage(f, 'AB-H-ACTED').typedLater], ['accepted', true])
+}))
+
+// #2014 review (codex_880): a native tool the model ran on the answer, such as a web search, or an item a later Codex adds, is
+// the model acting. Only a person's, developer's or system message and Codex's own records leave the answer replaceable.
+test('a person\'s prompt after the model ran a native tool on the answer adds no note', async () => waitFixture(async f => {
+  assert.equal((await f.focus(true)).status, 200)
+  const native = transcriptItem({ type: 'web_search_call', id: 'synthetic-search', status: 'completed', action: { type: 'search', query: 'synthetic' } })
+  appendFileSync(f.transcript, hookPromptItem(await waitedAnswer(f, 'AB-H-NATIVE')) + itemCompletedEvent() + native)
+  const typed = await typedAsync(f)
+  assert.equal(typed.status, 0, typed.stderr)
+  assert.equal(supersedeNote(typed), null, typed.stdout)
+  assert.deepEqual([stopMessage(f, 'AB-H-NATIVE').status, stopMessage(f, 'AB-H-NATIVE').error, stopMessage(f, 'AB-H-NATIVE').text, stopMessage(f, 'AB-H-NATIVE').typedLater], ['accepted', '', 'Synthetic AB-H-NATIVE', true])
+}))
+
+test('a queued prompt in the next turn adds no note', async () => waitFixture(async f => {
+  assert.equal((await f.focus(true)).status, 200)
+  appendFileSync(f.transcript, hookPromptItem(await waitedAnswer(f, 'AB-H-TAB')))
+  // Tab queues the prompt for the next turn, which starts with a turn id of its own.
+  const queued = await typedAsync(f, 'next-turn')
+  assert.equal(queued.status, 0, queued.stderr)
+  assert.equal(supersedeNote(queued), null, queued.stdout)
+  assert.equal(stopMessage(f, 'AB-H-TAB').status, 'accepted')
+  assert.equal(stopMessage(f, 'AB-H-TAB').typedLater, undefined)
+  // The control: in that next turn, an answer its wait handed over and the person typed over at once gets the note.
+  appendFileSync(f.transcript, modelActedItem() + hookPromptItem(await waitedAnswer(f, 'AB-H-NEXT', 'next-turn', 'synthetic-question-2')))
+  const typed = await typedAsync(f, 'next-turn')
+  assert.equal(supersedeNote(typed), EN.messagesSupersedeNote, typed.stdout)
+  assert.equal(stopMessage(f, 'AB-H-NEXT').typedLater, true)
+}))
+
+test('a prompt hook reads only the session\'s own history file, so the same lines under another session\'s name replace nothing', async () => waitFixture(async f => {
+  assert.equal((await f.focus(true)).status, 200)
+  appendFileSync(f.transcript, hookPromptItem(await waitedAnswer(f, 'AB-H-OTHER')))
+  // The same lines in a file named for another session: the hook never opens it, so nothing is replaced.
+  const other = join(dirname(f.transcript), 'rollout-2026-11-28T00-00-00-synthetic-other-session.jsonl')
+  writeFileSync(other, readFileSync(f.transcript, 'utf8'))
+  const elsewhere = await f.stopAsync({}, 60_000, { hook_event_name: 'UserPromptSubmit', transcript_path: other, prompt: 'Synthetic: use green instead' }).done
+  assert.equal(elsewhere.status, 0, elsewhere.stderr)
+  assert.equal(supersedeNote(elsewhere), null, elsewhere.stdout)
+  assert.deepEqual([stopMessage(f, 'AB-H-OTHER').status, stopMessage(f, 'AB-H-OTHER').typedLater], ['accepted', undefined])
+  // The control: the same prompt naming the session's own file gets the note.
+  const typed = await typedAsync(f)
+  assert.equal(typed.status, 0, typed.stderr)
+  assert.equal(supersedeNote(typed), EN.messagesSupersedeNote, typed.stdout)
+  assert.equal(stopMessage(f, 'AB-H-OTHER').typedLater, true)
+}))
+
 test('a live hub takes hook mailbox calls over loopback and the hook does not write the store itself', async () => mailboxFixture(async f => {
   const { createServer } = await import('node:http')
   f.seed()
@@ -1979,6 +2297,93 @@ test('setup accepts a UTF-8 BOM in existing Codex hooks without losing foreign d
   assert.deepEqual(JSON.parse(readFileSync(f.hooks)), { other: { keep: true }, hooks: { Stop: [foreign] } })
   assert.deepEqual(readFileSync(f.progress), progress)
   assert.deepEqual(readFileSync(credentials), credentialBytes)
+}))
+
+// The Codex hook definitions the installer writes, pinned (#1840). Codex asks the person to trust a hook again whenever its
+// definition changes: its command, its timeout or its status line. Changing anything below makes every person who uses the
+// board with Codex trust its hooks once more, so a change here is made on purpose, said in the release notes and in
+// docs/CODEX.md, and never to tune behavior: whether and how long a hook waits belongs in the script the command runs
+// (agent-board-hook.mjs and the board script), which may change freely. The board itself never writes Codex's trust.
+const CODEX_HOOK_DEFINITIONS = {
+  SessionStart: { timeout: 3 },
+  UserPromptSubmit: { timeout: 10 },
+  PermissionRequest: { timeout: 3 },
+  Stop: { timeout: 610, statusMessage: 'Agent Board: checking the board for an answer' },
+  Interrupt: { timeout: 3 },
+  SessionEnd: { timeout: 3 },
+  PostToolUse: { matcher: 'update_plan', timeout: 10 },
+}
+// The inline start-up code every one of those commands carries (hookBootstrap), with the install's home taken out.
+const CODEX_HOOK_BOOTSTRAP_SHA256 = '9062bcb757ef1887641d2f11879eb2772087734f82db862747f7f8ba6f38d3a2'
+// The words of a hook command as its shell reads them: "…" on Windows, '…' with '\'' for a quote elsewhere.
+const commandWords = command => {
+  const words = []
+  let at = 0
+  while (at < command.length) {
+    while (command[at] === ' ') at += 1
+    if (at >= command.length) break
+    let word = ''
+    while (at < command.length && command[at] !== ' ') {
+      const mark = command[at]
+      if (mark === '"' || mark === "'") {
+        const end = command.indexOf(mark, at + 1)
+        assert.ok(end > at, `an unclosed quote in ${command}`)
+        word += command.slice(at + 1, end)
+        at = end + 1
+      } else if (mark === '\\' && command[at + 1] === "'") { word += "'"; at += 2 }
+      else { word += mark; at += 1 }
+    }
+    words.push(word)
+  }
+  return words
+}
+
+test('the Codex hook definitions the installer writes stay exactly as pinned, so no update makes a person trust them again by accident', () => fixture(f => {
+  const applied = f.install('--apply')
+  assert.equal(applied.status, 0, applied.stderr)
+  const { hooks } = JSON.parse(readFileSync(f.hooks, 'utf8'))
+  assert.deepEqual(Object.keys(hooks), Object.keys(CODEX_HOOK_DEFINITIONS))
+  // The Stop status line is part of the definition, so every language's string table holds the same English words.
+  assert.deepEqual([EN, ZH_TW, ZH_CN].map(table => table.codexStopStatus), Array(3).fill(CODEX_HOOK_DEFINITIONS.Stop.statusMessage))
+  const local = text => text.split(f.home).join('<HOME>').replaceAll('\\', '/')
+  for (const [event, pinned] of Object.entries(CODEX_HOOK_DEFINITIONS)) {
+    const groups = hooks[event]
+    assert.equal(groups.length, 1, event)
+    const { matcher, timeout, statusMessage } = pinned
+    const [hook] = groups[0].hooks
+    // Key order too: Codex hashes the definition it reads.
+    assert.deepEqual(JSON.stringify(groups[0]), JSON.stringify({ ...(matcher === undefined ? {} : { matcher }), hooks: [{ type: 'command', command: hook.command, timeout, ...(statusMessage === undefined ? {} : { statusMessage }) }] }), event)
+    const words = commandWords(hook.command)
+    const bootstrap = /^eval\(Buffer\.from\('([A-Za-z0-9+/]+={0,2})','base64'\)\.toString\('utf8'\)\)$/.exec(words[3] ?? '')?.[1]
+    assert.ok(bootstrap, `${event}: ${hook.command}`)
+    const source = Buffer.from(bootstrap, 'base64').toString('utf8').split(JSON.stringify(f.home)).join('"<HOME>"')
+    assert.equal(createHash('sha256').update(source).digest('hex'), CODEX_HOOK_BOOTSTRAP_SHA256, `${event}: the inline start-up code changed`)
+    assert.deepEqual([words[0] === '' ? '' : '<NODE>', ...words.slice(1, 3), '<BOOTSTRAP>', ...words.slice(4).map(local)], [
+      '<NODE>', '--input-type=commonjs', '-e', '<BOOTSTRAP>', '<HOME>/.agent-board/agent-board-hook.mjs', '--hook-version', '1', '--hook-event', event,
+      event === 'PostToolUse' ? '--plan-event' : '--codex-event', '--agent', 'codex', '--progress-file', '<HOME>/.agent-board/progress.md',
+    ], event)
+  }
+}))
+
+// An install from before 0.25.2 trusted a Stop hook with a 10 s timeout and no status line; the update to the final
+// definition makes Codex ask once more, and the setup says why (#1840). The next update changes nothing and says nothing.
+test('an update that changes a Codex hook definition says Codex asks for trust once more, and only that once', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const record = join(f.root, 'install-codex.json')
+  const older = group => ({ hooks: [{ type: 'command', command: group.hooks[0].command, timeout: 10 }] })
+  const config = JSON.parse(readFileSync(f.hooks, 'utf8'))
+  f.save(f.hooks, `${JSON.stringify({ ...config, hooks: { ...config.hooks, Stop: [older(config.hooks.Stop[0])] } }, null, 2)}
+`)
+  const manifest = JSON.parse(readFileSync(record, 'utf8'))
+  f.save(record, `${JSON.stringify({ ...manifest, groups: { ...manifest.groups, Stop: older(manifest.groups.Stop) } }, null, 2)}
+`)
+  const updated = f.install('--apply')
+  assert.equal(updated.status, 0, updated.stderr)
+  assert.ok(updated.stdout.includes(EN.codexRetrust('Stop')), updated.stdout)
+  assert.equal(JSON.parse(readFileSync(f.hooks, 'utf8')).hooks.Stop[0].hooks[0].timeout, 610)
+  const again = f.install('--apply')
+  assert.equal(again.status, 0, again.stderr)
+  assert.ok(!again.stdout.includes(EN.codexRetrust('Stop')), again.stdout)
 }))
 
 test('setup preserves malformed BOM-prefixed Codex hooks when it refuses installation', () => fixture(f => {

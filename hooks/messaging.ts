@@ -67,6 +67,12 @@ export type Message = {
   // When the Codex desktop app first refused this message, with nothing sent, because it held the conversation (#557).
   // Later refusals keep it: from the open limit after it, the message is never handed out or begun, and is refused as not sent.
   heldSince?: number
+  // Route H on the Codex CLI (#1840). typedLater: the person typed in the session's window in the same turn after the model
+  // had already acted on this answer, so it stays delivered and the card says so. waitLeft: when the Stop hook that waited
+  // for this answer went before it printed it; the answer is queued again, and the take of another turn refuses it, since the
+  // person answered in the window instead.
+  typedLater?: true
+  waitLeft?: number
 }
 export type MessageState = { messages: Message[]; mailboxes?: Connection[]; pausePeerMessages?: boolean }
 // When a message from the board reaches an agent, as the receiver's own record states it (#1351). `line`:
@@ -212,6 +218,13 @@ export const HOLDER_LOST = 'HOLDER_LOST'
 // The error the board writes on an answer that a step end of a later turn than its own refused (#319): the conversation
 // moved on from the question it answers. Only the board writes it.
 export const MOVED_ON = 'MOVED_ON'
+// The error the board writes on an answer a Codex CLI Stop hook handed over when the person typed in the window right after
+// it, before the model acted (#1840): the model saw both and was told to follow the person's. Settled; a later receipt,
+// its ACK included, changes nothing. Only the board writes it, when the session's next prompt hook says so.
+export const REPLACED = 'REPLACED'
+// The error the board writes on an answer whose waiting Stop hook went before it printed it, at the take of a later turn
+// (#1840): the person answered in the window, so it is not sent with what they typed. Only the board writes it.
+export const WAIT_LEFT = 'WAIT_LEFT'
 // A named claim whose lease is over and that no rule hands out again: not OpenCode's (#724), not one its host
 // accepted (#1407). An error a receipt wrote does not change it: a later receipt with no error would clear that error.
 export const isLeaseOver = (one: Message, now: number): boolean => one.status === 'uncertain' && one.ref !== undefined && isMailboxTarget(one.target)
@@ -415,8 +428,9 @@ export const dismissMessage = (state: MessageState, id: string, now: number): Me
 }
 
 export const queueMessage = (state: MessageState, input: Record<string, unknown>, from: string, target: Connection | undefined, now: number, origin: Origin = 'local', framingNonce?: string, line?: RouteLine, surface?: string): { state: MessageState; message: Message } => {
-  messageFields(input, ['id', 'target', 'turn', 'text', 'answers'])
+  messageFields(input, ['id', 'target', 'turn', 'text', 'answers', 'hostTurn'])
   if (input.answers !== undefined && !isAnswersId(input.answers)) throw new Error('INVALID_ID')
+  if (input.hostTurn !== undefined && (!isHostTurn(input.hostTurn) || input.answers === undefined || from !== 'board')) throw new Error('INVALID_TURN')
   const answers = from === 'board' ? input.answers : undefined
   const request = { id: messageId(input.id), target: messageId(input.target), turn: messageId(input.turn), from, text: messageText(input.text) }
   if (/^\s*agent board message(?:,| from )/im.test(request.text) || /reply first with this line alone|<<<\s*AB-|AB-[0-9a-f]{6,32}\s*>>>/i.test(request.text)) throw new Error('TEXT_REFUSED')
@@ -439,6 +453,11 @@ export const queueMessage = (state: MessageState, input: Record<string, unknown>
   if (!target || target.expires <= now) throw new Error('OFFLINE')
   if (target.contested) throw new Error('CONTESTED')
   if (target.turn !== request.turn) throw new Error('STALE_TURN')
+  // The card names the turn its question was asked in (#1840): a press drawn for an earlier turn than the one its hook last
+  // named is refused, so the page draws the card again, and is never bound to the turn that came after (E1).
+  const cardTurn = input.hostTurn as string | undefined
+  if (cardTurn !== undefined && target.hostTurn !== undefined && cardTurn !== target.hostTurn) throw new Error('TURN_MOVED')
+  const boundTurn = answers === undefined ? undefined : cardTurn ?? target.hostTurn
   const previous = from === 'board' ? undefined : state.messages.filter(one => one.to === from && one.claimed > 0).reduce<Message | undefined>((latest, one) => !latest || one.claimed >= latest.claimed ? one : latest, undefined)
   // Nothing tells whose turn an unverified sender is in, so its message starts at the limit and cannot be passed on.
   const hops = from === 'unverified' ? HOP_LIMIT : 1 + (previous?.hops ?? 0)
@@ -449,11 +468,12 @@ export const queueMessage = (state: MessageState, input: Record<string, unknown>
   if (open.filter(one => one.from === from).length >= PAIR_OPEN_CAP) throw new Error('PAIR_BUSY')
   // Finished messages the count cannot drop still fill the file, so the file has a ceiling of its own.
   if (state.messages.filter(isOpen).length >= OPEN_CAP || state.messages.length >= OPEN_CAP + FINISHED_KEEP_COUNT) throw new Error('MESSAGE_LIMIT')
-  const message: Message = { ...request, ...(answers === undefined ? {} : { answers }), ...(answers === undefined || target.hostTurn === undefined ? {} : { boundTurn: target.hostTurn }), ...(line === undefined ? {} : { line }), ...(surface === undefined ? {} : { surface }), ...(framingNonce === undefined ? {} : { framingNonce }), hash: textHash(request.text), origin, to, hops, claimed: 0, nonce: '', status: 'queued', updated: now, reply: '', error: '' }
+  const message: Message = { ...request, ...(answers === undefined ? {} : { answers }), ...(boundTurn === undefined ? {} : { boundTurn }), ...(line === undefined ? {} : { line }), ...(surface === undefined ? {} : { surface }), ...(framingNonce === undefined ? {} : { framingNonce }), hash: textHash(request.text), origin, to, hops, claimed: 0, nonce: '', status: 'queued', updated: now, reply: '', error: '' }
   return { state: { ...state, messages: [...state.messages, message] }, message }
 }
 // `stepEndTurn`: the turn a step-end take ends (Codex's Stop hook, #319).
-export const claimMessages = (state: MessageState, target: Connection, now: number, nonce: string, ref?: string, marksStart = false, stepEndTurn?: string): { state: MessageState; messages: Message[] } => {
+// `only`: a take that hands over only messages it names (a waiting Codex Stop hook takes only its own turn's answer, #1840).
+export const claimMessages = (state: MessageState, target: Connection, now: number, nonce: string, ref?: string, marksStart = false, stepEndTurn?: string, only?: (one: Message) => boolean): { state: MessageState; messages: Message[] } => {
   if (target.contested || target.expires <= now) return { state, messages: [] }
   const to = address(target.agent, target.session)
   // A message the board checked a route for goes only to a claimant on that same surface; on any other it stays queued.
@@ -472,9 +492,12 @@ export const claimMessages = (state: MessageState, target: Connection, now: numb
   // is never refused for its turn.
   const moved = held.length === 0 && stepEndTurn !== undefined
     ? state.messages.filter(one => canTake(one) && one.answers !== undefined && one.boundTurn !== undefined && one.boundTurn !== stepEndTurn) : []
-  const current = moved.length === 0 ? state
-    : { ...state, messages: state.messages.map(one => moved.includes(one) ? settled({ ...one, status: 'rejected' as const, error: MOVED_ON, updated: now }) : one) }
-  const pick = held.length === 0 ? current.messages.find(canTake) : held.every(isRetaken) ? held.find(canReach) : undefined
+  // An answer whose waiting Stop hook went before it printed it goes with no later turn (#1840): the person answered in the
+  // window, at a turn start too. The take names the turn it is in through the mailbox (`hostTurn`).
+  const left = state.messages.filter(one => !moved.includes(one) && canTake(one) && one.waitLeft !== undefined && one.boundTurn !== undefined && target.hostTurn !== undefined && one.boundTurn !== target.hostTurn)
+  const current = moved.length === 0 && left.length === 0 ? state
+    : { ...state, messages: state.messages.map(one => moved.includes(one) ? settled({ ...one, status: 'rejected' as const, error: MOVED_ON, updated: now }) : left.includes(one) ? settled({ ...one, status: 'rejected' as const, error: WAIT_LEFT, updated: now }) : one) }
+  const pick = held.length === 0 ? current.messages.find(one => canTake(one) && !left.includes(one) && (only === undefined || only(one))) : held.every(isRetaken) && only === undefined ? held.find(canReach) : undefined
   const messages = pick === undefined ? [] : [pick]
   if (messages.length === 0) return { state: current, messages }
   // A message handed out before keeps its ACK code, so a host that saw it can tell the repeat. Only OpenCode's claims are taken
@@ -495,6 +518,8 @@ export const messageReceipt = (state: MessageState, target: Connection, input: R
   if (one.error === 'DISMISSED') throw new Error('MESSAGE_DISMISSED')
   if (one.status === 'queued') throw new Error('CLAIM_REQUIRED')
   if (!one.nonce || input.nonce !== one.nonce) throw new Error('TARGET_MISMATCH')
+  // A replaced answer stays replaced (#1840): the model may still reply with its ACK line, which is taken and changes nothing.
+  if (one.error === REPLACED) return state
   // OpenCode's 204 answer means the model works in the background and may ack after the open limit: that ack is still taken.
   const isLateAck = input.status === 'acknowledged' && one.status === 'uncertain' && one.hasAccepted === true && one.to.startsWith('opencode:')
   if (one.status === 'uncertain' && one.error === 'EXPIRED' && !isLateAck) throw new Error('MESSAGE_EXPIRED')
@@ -524,7 +549,7 @@ export const messageReceipt = (state: MessageState, target: Connection, input: R
   // These are the board's own states: EXPIRED and DISMISSED it writes at the limit or for the person, "sent, not
   // confirmed" only for an OpenCode wake it started, BOARD_RESTARTED at its start and HOLDER_LOST at a lease's end; a
   // receiver cannot claim them (#1366 review, #1843), nor MOVED_ON, which a step-end take writes (#319).
-  if (error === 'EXPIRED' || error === 'DISMISSED' || error === UNCONFIRMED || error === BOARD_RESTARTED || error === HOLDER_LOST || error === MOVED_ON) throw new Error('INVALID_RECEIPT')
+  if (error === 'EXPIRED' || error === 'DISMISSED' || error === UNCONFIRMED || error === BOARD_RESTARTED || error === HOLDER_LOST || error === MOVED_ON || error === REPLACED || error === WAIT_LEFT) throw new Error('INVALID_RECEIPT')
   if (status === 'acknowledged' && (typeof reply !== 'string' || reply.length > ACK_MAX || /[\r\n]/.test(reply) || reply !== `ACK ${one.nonce}` && !reply.startsWith(`ACK ${one.nonce} `))) throw new Error('ACK_REQUIRED')
   if (typeof reply !== 'string' || reply && messageText(reply) !== reply) throw new Error('INVALID_TEXT')
   if (one.status === 'acknowledged' || one.status === 'rejected') {
@@ -596,4 +621,38 @@ export const rebindMessages = (state: MessageState, target: Connection, isLive: 
   // The app's clock goes with the app: a receiver of another surface that takes the message over starts none (#557, #1578).
   const isClockKept = HELD_CLOCK_SURFACES.includes(target.surface)
   return state.messages.some(isLeft) ? { ...state, messages: state.messages.map(one => { if (!isLeft(one)) return one; const { leftAt: _leftAt, heldSince, ...rest } = one; return { ...rest, ...(isClockKept && heldSince !== undefined ? { heldSince } : {}), target: target.id, turn: target.turn } }) } : state
+}
+// Route H on the Codex CLI (#1840). The message a waiting Stop hook holds under its claim name `ref`, for the session `to`.
+const waitClaim = (state: MessageState, to: string, ref: string): Message | undefined =>
+  state.messages.find(one => one.to === to && one.ref === ref && one.status === 'uncertain' && one.error === '' && !isAcceptedOnce(one))
+// The hook's mark, written right before it prints the answer: from then on Codex may have it.
+export const markPrinted = (state: MessageState, to: string, id: string, nonce: string, ref: string): MessageState => {
+  const one = waitClaim(state, to, ref)
+  if (one === undefined || one.id !== id || one.nonce !== nonce) throw new Error('CLAIM_LOST')
+  if (one.awaitsStart !== true) return state
+  const { awaitsStart: _awaitsStart, ...rest } = one
+  return { ...state, messages: state.messages.map(message => message === one ? rest : message) }
+}
+// The waiting hook's connection closed. What it was handed and never marked was never printed: it goes back to the queue,
+// with no ACK code and a stamp that keeps it from any later turn. One it marked and never accepted may be in Codex: Unsure,
+// never handed out again. One it accepted is delivered, and nothing changes.
+export const leaveWait = (state: MessageState, to: string, ref: string, now: number): MessageState => {
+  const one = waitClaim(state, to, ref)
+  if (one === undefined) return state
+  const { ref: _ref, awaitsStart, ...rest } = one
+  const next: Message = awaitsStart === true ? { ...rest, status: 'queued', nonce: '', claimed: 0, updated: now, waitLeft: now } : { ...rest, error: HOLDER_LOST, updated: now }
+  return { ...state, messages: state.messages.map(message => message === one ? next : message) }
+}
+// The answer a Stop hook handed over, which the session's next prompt hook found typed over before the model acted: the
+// person's message replaces it. Only a board answer to a question, which is all a wait hands over, and only one the session's
+// host was handed (accepted, or claimed and never refused): another agent's message, or a board message that answers nothing, stays.
+const handedOne = (state: MessageState, to: string, id: string, nonce: string): Message | undefined => {
+  const one = state.messages.find(message => message.id === id && message.to === to)
+  if (one === undefined || one.nonce === '' || one.nonce !== nonce) throw new Error('TARGET_MISMATCH')
+  if (one.from !== 'board' || one.answers === undefined) return undefined
+  return one.status === 'accepted' || one.status === 'uncertain' && one.error === '' ? one : undefined
+}
+export const markTypedLater = (state: MessageState, to: string, id: string, nonce: string): MessageState => {
+  const one = handedOne(state, to, id, nonce)
+  return one === undefined || one.typedLater === true ? state : { ...state, messages: state.messages.map(message => message === one ? { ...one, typedLater: true as const } : message) }
 }

@@ -66,7 +66,10 @@ export const ZH_CN: Strings = {
   codexTrustPreview: (n: number, file: string): string => `Codex：将信任看板的 ${n} 个 hooks，在 ${file} 中写入它们的 [hooks.state] 信任项。加上 --apply 再运行同一命令。`,
   codexTrustApplied: (n: number, file: string): string => `Codex：已信任看板的 ${n} 个 hooks，它们的 [hooks.state] 信任项在 ${file} 中。开始新的 Codex 会话。`,
   codexTrustNone: 'Codex：看板的 hooks 已受信任。开始新的 Codex 会话。',
-  codexPrivacy: '只保留 session、turn、状态及明确报告的任务摘要；不读对话记录，不保存 hook 的 prompt、工具输入或回复，不发送给其他模型。',
+  codexRetrust: (events: string): string => `Codex：这次更新改了看板 ${events} hook 的定义，所以 Codex 会请你再信任一次看板的 hooks。`,
+  codexPrivacy: '只保留 session、turn、状态及明确报告的任务摘要。只读这个 session 自己的 Codex 记录文件：第一行，用来判断 Codex 版本和是谁开的 session；看板等回复时你若在 Codex 里打字，再读文件尾，只看 Codex 之后有没有动作。不保存 hook 的 prompt、工具输入或回复，不发送给其他模型。',
+  // Part of the Codex Stop hook's definition (#1840): the same English words in every table, since a change makes every person trust the board's hooks again.
+  codexStopStatus: 'Agent Board: checking the board for an answer',
   codexDoctor: '检查文件、hook 定义与 hook 信任状态，不能证明实际触发；仍须在 CLI 和桌面版分别验收。',
   setupAlreadyGone: (files: string): string => `已不存在：${files}。`,
   localSummary: {
@@ -288,6 +291,14 @@ export const ZH_CN: Strings = {
   statusWhyStopped: '被停止',
   statusWhyAppOpen: '程序一直开着',
   statusWhyMovedOn: '对话已往下进行',
+  // Route H on the Codex CLI (#1840): what came of an answer a waiting Stop hook handed over.
+  statusReplaced: '已取代 · 你在它的窗口回答了；已告诉它照你的做',
+  statusDeliveredTypedLater: '已送达 · 你之后也打了字',
+  statusQueuedWaitLeft: '未发送 · 在这里回答或重发',
+  statusWhyWaitLeft: '你在它的窗口回答了',
+  messagesTurnMoved: '这个问题来自那个对话的上一轮；请再按一次。',
+  // Route H on the Codex CLI (#1840): said to the model, so English in every table.
+  messagesSupersedeNote: "Agent Board: the person typed this message in this window right after the board's answer above, before you acted on it, so it replaces that answer. Follow this message only; do not act on the board's answer.",
   statusWhyTakenBack: '你收回了',
   statusWhySurfaceLost: '它不再读这个界面',
   statusWhyHeldTooLong: '放太久了',

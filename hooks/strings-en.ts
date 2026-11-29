@@ -66,7 +66,10 @@ export const EN: Strings = {
   codexTrustPreview: (n: number, file: string): string => `Codex: would trust the board's ${n} hooks by writing their [hooks.state] entries in ${file}. Run the same command again with --apply.`,
   codexTrustApplied: (n: number, file: string): string => `Codex: trusted the board's ${n} hooks; their [hooks.state] entries are in ${file}. Start a new Codex session.`,
   codexTrustNone: "Codex: the board's hooks are already trusted. Start a new Codex session.",
-  codexPrivacy: 'Keeps only session, turn, state and explicit task summaries. Never reads transcripts, stores hook prompts, tool inputs or replies, or sends content to another model.',
+  codexRetrust: (events: string): string => `Codex: this update changes the definition of the board's ${events} hook, so Codex asks you to trust the board's hooks once more.`,
+  codexPrivacy: 'Keeps only session, turn, state and explicit task summaries. Reads only the Codex history file of its own session: the first line, for the Codex version and who started the session, and, when you type while the board waits for an answer, the last part, only to see whether Codex has acted since. Never stores hook prompts, tool inputs or replies, or sends content to another model.',
+  // Part of the Codex Stop hook's definition (#1840): the same English words in every table, since a change makes every person trust the board's hooks again.
+  codexStopStatus: 'Agent Board: checking the board for an answer',
   codexDoctor: 'Checks files, hook definitions and hook trust, not hook execution. Verify CLI and desktop separately.',
   setupAlreadyGone: (files: string): string => `Already gone: ${files}.`,
   localSummary: {
@@ -288,6 +291,14 @@ export const EN: Strings = {
   statusWhyStopped: 'stopped',
   statusWhyAppOpen: 'the app stayed open',
   statusWhyMovedOn: 'the conversation moved on',
+  // Route H on the Codex CLI (#1840): what came of an answer a waiting Stop hook handed over.
+  statusReplaced: 'Replaced · you answered in its window; it was told to follow yours',
+  statusDeliveredTypedLater: 'Delivered · you also typed later',
+  statusQueuedWaitLeft: 'Not sent · answer here or resend',
+  statusWhyWaitLeft: 'you answered in its window',
+  messagesTurnMoved: 'This question is from an earlier turn of its session; press again.',
+  // Route H on the Codex CLI (#1840): said to the model, so English in every table.
+  messagesSupersedeNote: "Agent Board: the person typed this message in this window right after the board's answer above, before you acted on it, so it replaces that answer. Follow this message only; do not act on the board's answer.",
   statusWhyTakenBack: 'taken back',
   statusWhySurfaceLost: 'its session no longer reads here',
   statusWhyHeldTooLong: 'held too long',

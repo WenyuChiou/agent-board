@@ -35,7 +35,9 @@ import { RECEIVER_ROUTES } from './receiver-routes'
 // that Claude Code session; none: copied, then pasted into the agent's chat.
 export type SendMode = 'send' | 'connected' | 'mailbox' | 'open' | 'claude' | 'none'
 // isAfterAppQuit: the connection is a Codex desktop app conversation, whose message waits for the app to be quit (#557).
-type Delivery = { id: string; turn: string; agent: string; isAfterAppQuit?: true }
+// hostTurn: the turn the session's mailbox named when the card was drawn; an answer pressed on it is bound to that turn and
+// refused once the session has moved to another (#1840).
+type Delivery = { id: string; turn: string; agent: string; isAfterAppQuit?: true; hostTurn?: string }
 // isAfterAppQuit: a message to a Codex desktop app conversation, which runs only once the app has let go of it (#557).
 // wake: what the card says of an Antigravity sidecar wake (shownWake in hooks/hook-messages.ts).
 type ShownMessage = Omit<Message, 'nonce' | 'hash' | 'wake'> & { isSurfaceLost?: boolean; isAfterAppQuit?: boolean; wake?: 'sent' | 'failed' | 'started' | 'off' }
@@ -680,7 +682,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
       const liveSurface = found?.surface ?? (isManual ? undefined : surfaceOf(ask.agent, ask.nativeSession, ask.target))
       asks.push({
         ...(group === undefined ? {} : { ...(ask.at === undefined ? {} : { at: ask.at }), dir: ask.dir ?? null, when: ask.when }),
-        ...(connection === undefined ? {} : { delivery: { id: connection.id, turn: connection.turn, agent: connection.agent, ...(connection.surface === SURFACE_IDS.codexApp ? { isAfterAppQuit: true as const } : {}) } }),
+        ...(connection === undefined ? {} : { delivery: { id: connection.id, turn: connection.turn, agent: connection.agent, ...(connection.surface === SURFACE_IDS.codexApp ? { isAfterAppQuit: true as const } : {}), ...(connection.scope === 'mailbox' && connection.hostTurn !== undefined && ask.questionId !== undefined ? { hostTurn: connection.hostTurn } : {}) } }),
         // A question the board knows gets the receipt of the answer sent to it, not of an earlier message
         // to the same session.
         ...(isLan ? {} : rowReceipt(ask.agent, ask.nativeSession, messaging?.messages ?? [], group?.now ?? 0, s, ask.questionId, isMessageSurfaceLost, messaging?.connections, ask.at)),
@@ -2014,11 +2016,13 @@ const PAGE_SCRIPT = String.raw`
   // Names this page to the board, so it can tell one open page from another (#265).
   function newPageId() { try { return 'p' + crypto.randomUUID(); } catch (error) { return 'p' + String(Math.random()).slice(2, 14); } }
   var pageId = newPageId();
+  // In sight and holding the keyboard focus (#1840).
+  function hasPageFocus() { return !document.hidden && (typeof document.hasFocus === 'function' ? document.hasFocus() : true); }
   // isQuiet: a send that will be tried again does not mark the page offline when one try gets no answer.
   function call(path, body, signal, isNow, isQuiet) {
     if (isUnreachable && body !== undefined) return Promise.reject();
     var requestPage = pageId;
-    var headers = { 'x-board-token': token, 'x-board-page': requestPage, 'x-board-visible': document.hidden ? '0' : '1' };
+    var headers = { 'x-board-token': token, 'x-board-page': requestPage, 'x-board-visible': document.hidden ? '0' : '1', 'x-board-focus': hasPageFocus() ? '1' : '0' };
     if (approveSecret) headers['x-board-approve'] = approveSecret;
     // A page that holds the board asks the server to answer when it changes, instead of at once (#359).
     if (path === '/api/board' && body === undefined && boardEtag) { headers['if-none-match'] = boardEtag; if (!isNow) headers['x-board-wait'] = '1'; }
@@ -2295,6 +2299,8 @@ const PAGE_SCRIPT = String.raw`
     say(w('statusSending'), 'wait', key);
     if (results[key]) results[key].messageId = attempt.id;
     var body = { key: key, type: 'message', id: attempt.id, text: text, connection: delivery.id, turn: delivery.turn, session: session, asked: asked || '', fp: fp };
+    // The turn the card's question belongs to (#1840): the board refuses the answer once the session has moved on.
+    if (delivery.hostTurn) body.hostTurn = delivery.hostTurn;
     // A press made again while its send still tries joins that send: one send per message on this page (#1843, B3.1).
     if (!attempt.sending) attempt.sending = sendTries(attempt, body, function () {
       if (attempt.isStopped || isReceiptShown(key, attempt.id)) return;
@@ -3098,7 +3104,7 @@ const PAGE_SCRIPT = String.raw`
       if (routeNote) add(detailHost, routeNote);
       else if (ask.info) add(detailHost, el('p', 'note', ask.info));
       if (options.length) {
-        var identity = JSON.stringify([ask.session || '', ask.text || '', ask.fp || '', ask.delivery ? [ask.delivery.id, ask.delivery.turn] : '', options]);
+        var identity = JSON.stringify([ask.session || '', ask.text || '', ask.fp || '', ask.delivery ? [ask.delivery.id, ask.delivery.turn, ask.delivery.hostTurn || ''] : '', options]);
         var savedChoice = cardChoices[key];
         var selected = savedChoice && savedChoice.identity === identity ? savedChoice.index : -1;
         var choiceNodes = [];
@@ -5284,6 +5290,16 @@ const PAGE_SCRIPT = String.raw`
       if (isInside && active !== one.toggle) one.toggle.focus();
     });
   });
+  // A Codex CLI Stop hook waits for an answer only while a board page has focus, so typing in the terminal ends its wait
+  // (#1840). Every board read says whether this page has focus (x-board-focus, from load on, and again when it is hidden or
+  // shown); gaining or losing focus is told at once, without ending the board read that waits.
+  function sendFocus(isFocused) {
+    call('/api/page-focus', { focused: isFocused && !document.hidden, visible: !document.hidden }, undefined, false, true).catch(function () {});
+  }
+  if (typeof window.addEventListener === 'function') {
+    window.addEventListener('focus', function () { sendFocus(true); });
+    window.addEventListener('blur', function () { sendFocus(false); });
+  }
   // Going away starts a new away period: the line from before is gone, and the world as
   // it stands now is the snapshot the return is compared with.
   if (typeof document.addEventListener === 'function') document.addEventListener('visibilitychange', function () {

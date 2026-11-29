@@ -303,7 +303,7 @@ export type RunSignal = { origin: RunOrigin; parent?: string; isWeak?: true }
 
 // The few fields of a Codex session's first record (`session_meta`) that say who started it. The
 // reader that opens the file hands over these and nothing else of it.
-export type CodexMeta = { originator?: unknown; source?: unknown; thread_source?: unknown; parent_thread_id?: unknown }
+export type CodexMeta = { originator?: unknown; source?: unknown; thread_source?: unknown; parent_thread_id?: unknown; cli_version?: unknown }
 
 // `codex exec`, the SDK and the MCP server are programs calling Codex; the terminal and the app
 // are people. An originator not listed here is taken for a person: a wrong guess shows a row.

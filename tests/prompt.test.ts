@@ -185,10 +185,12 @@ test('exact pre-prompt Grok OpenCode and OpenClaw files upgrade and remove while
   }
 })
 
-test('the Codex prompt hook has a 10 s timeout matching its Stop hook', () => {
+// #1840: the Stop hook may wait up to 600 s for an answer pressed on the board, so Codex gives it 610 s; the prompt hook keeps 10 s.
+test('the Codex prompt hook has a 10 s timeout, and its Stop hook 610 s for the wait on the board', () => {
   expect(hookTimeout('codex', 'UserPromptSubmit')).toBe(10000)
   expect(hostHookTimeout('codex', 'UserPromptSubmit')).toBe(10)
-  expect(hookTimeout('codex', 'UserPromptSubmit')).toBe(hookTimeout('codex', 'Stop'))
+  expect(hookTimeout('codex', 'Stop')).toBe(610000)
+  expect(hostHookTimeout('codex', 'Stop')).toBe(610)
 
   const hook = agentHooks(CTX).find(one => one.agent === 'codex' && one.label !== '')!
   const config = JSON.parse(String(hook.edit('{}', false)))

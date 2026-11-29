@@ -82,6 +82,19 @@ Codex must review and trust the exact hook definitions before they run. CLI expo
 to count acceptance. Restart or resume as required by that Codex version, and verify
 actual hook execution independently on each surface.
 
+The hooks are trusted once. Codex asks again whenever a hook's definition changes: its command,
+its timeout or its status line. So the seven definitions setup writes are fixed, and whether a hook
+waits, and for how long, is decided by the script its command runs (`~/.agent-board/agent-board-hook.mjs`
+and the board script), which an update may change without asking. A new install is trusted once. An
+install made before the Codex CLI wait for answers (see [MESSAGING.md](MESSAGING.md#next-turn-mailbox))
+is trusted once more after that update, because its `Stop` hook's timeout changes from 10 s to 610 s
+and it gains the status line `Agent Board: checking the board for an answer`; setup's notice names
+the changed hook. That is the last time: the definitions stay as they are from then on
+(`tests/codex-local.test.mjs` pins every one), so a later update asks for no trust. The board never
+writes Codex's trust records itself when it installs or updates; the person trusts the hooks in
+Codex (`/hooks`), or with `--codex-trust` (below), which previews the change and, with `--apply`, has
+Codex record the trust itself.
+
 `SessionStart`, `UserPromptSubmit`, `PermissionRequest`, `Stop`, `Interrupt` and `SessionEnd`
 update activity directly without Claude summarizing an inbox. Turn-scoped events require
 a turn id. Stale turns are rejected and recent repeated events are no-ops. Retired turn
@@ -114,11 +127,16 @@ lines, later prompts or replies other than the closing question is saved. These 
 were checked live on agy 1.5.2 and Antigravity desktop/CLI builds. A Stop the hook wrapper copied raw to its queue has no
 question; one the reporter queued itself keeps its one line. For Codex, what they open from `transcript_path` is the
 first record of the session's own Codex history file (the `rollout-<time>-<session id>.jsonl` file named for the
-session; another session's file is never opened), at a session's start and at each prompt. The
+session; another session's file is never opened), at a session's start, at each prompt and at each step end. The
 file is read in pieces of 4 KiB until the one that holds the first line break, so up to 4 KiB
 after the break is read into memory; only the bytes before the break are decoded, and of that
-record they keep four short fields (`originator`, `source`, `thread_source`,
-`parent_thread_id`) and nothing else. Those fields say whether a person started the session:
+record they keep five short fields (`originator`, `source`, `thread_source`,
+`parent_thread_id` and `cli_version`) and nothing else. `cli_version` says only whether the Codex CLI
+wait for answers runs on that version. When a prompt comes in the same turn as a board answer the
+`Stop` hook handed over, the prompt hook also reads the last 256 KiB of that same file, to see
+whether the model did anything after the answer ([MESSAGING.md](MESSAGING.md#next-turn-mailbox)); it
+looks only at each item's type and role and at whether a message holds the answer's `ACK` code, and keeps only yes or no. The other
+four fields say whether a person started the session:
 a `codex exec` run, a helper thread, a subagent, a non-user `thread_source`, a
 `parent_thread_id`, or a `codex_exec` / `codex_sdk` / `codex_mcp` originator proves a run.
 It keeps its local session record but writes no block, row, run count or question
