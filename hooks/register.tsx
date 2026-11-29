@@ -82,6 +82,7 @@ import {
   markAnswered,
   nameReply,
   noticesOf,
+  questionToken,
   resumeNote,
   stateOf,
   withAgentIdentity,
@@ -103,7 +104,7 @@ import { isQuickAdd, parseQuickAdd, quickAddWords } from './quick'
 import type { Lang, Strings } from './i18n'
 import { RULE_ID, RULES } from './rule'
 import { chosenLang, langOf, plainReadReason, plainReason, resolveLang, STRINGS } from './strings'
-import { answerTurns, applyDigest, applyLateDigest, clearBackgroundJobs, cleanHandoff, finishBackgroundJob, isPersonsAnswer, isWork, lastQuestion, markAsked, needsRefresh, noteChatReply, parseDigest, replyData, requestData, settleChatReply, startBackgroundJob, closeToolQuestions, clearApproval, closeApproval, retainApproval, markApproval, raiseApproval, toolQuestions, turnTools } from './digest'
+import { answerTurns, applyDigest, applyLateDigest, clearBackgroundJobs, cleanHandoff, finishBackgroundJob, isPersonsAnswer, isWork, lastQuestion, markAsked, needsRefresh, noteChatReply, parseDigest, replyData, requestData, settleBoardAnswer, settleChatReply, startBackgroundJob, closeToolQuestions, clearApproval, closeApproval, retainApproval, markApproval, raiseApproval, toolQuestions, turnTools } from './digest'
 import type { Digest } from './digest'
 import { isNodeSupported, isOwnBoard, isSetupState,isWindowsHost, nodeVersionOf, openclawPrinted, openclawSavedBy, openclawTooOld, psQuote, setupLines, setupProblemText, setupSeed } from './connect'
 import type { SetupProblem } from './connect'
@@ -151,7 +152,7 @@ import { withQueuedAnswers } from './board-status'
 import { messagesFolder, queuedMessagingOf } from './queued-store'
 import { agentName, answeredJson, answeredPath, buildView, handKeptSeenAt, isSeenText, keptQuestionCount, mirrorMatchesTask, parseAnswered, parseSeen, seenJson, seenPath, splitNote, statusLine, SWEEP_ARMED_KEY, viewCache, withAnswered, withSeen } from './view'
 import type { StepRef, TaskRef, TaskRow, View, WaitingItem } from './view'
-import { acknowledgementKeys, archiveQuestionsKept, isAnsweredBy, isTurnRecorded, refTasks, captureCovers, captureHashOf, captureJson, capturePath, copiesToKeep, cutOffScopes, emptyQuestions, identitiesToRetire, parseCapture, withCaptures, isAskedBy, isKeptQuestion, isQuestionProof, isQuestionSnapshot, isTornLedger, ledgerLeftovers, migratedAnswered, observeQuestions, ownQuestionsKey, parseQuestions, prunableProofs, questionProofJson, questionProofOf, questionProofPath, questionScope, questionStatsKey, questionWords, questionsJson, questionsPath, resolveQuestion, resolvedQuestionsToRetire, QUESTION_FILES_KEPT } from './questions'
+import { acknowledgementKeys, answeredToken, archiveQuestionsKept, isAnsweredBy, isTurnRecorded, refTasks, captureCovers, captureHashOf, captureJson, capturePath, copiesToKeep, cutOffScopes, emptyQuestions, identitiesToRetire, parseCapture, withCaptures, isAskedBy, isKeptQuestion, isQuestionProof, isQuestionSnapshot, isTornLedger, ledgerLeftovers, migratedAnswered, observeQuestions, ownQuestionsKey, parseQuestions, prunableProofs, questionProofJson, questionProofOf, questionProofPath, questionScope, questionStatsKey, questionWords, questionsJson, questionsPath, resolveQuestion, resolvedQuestionsToRetire, QUESTION_FILES_KEPT } from './questions'
 import type { HeldCapture, HeldProof, QuestionAnswerEvidence, QuestionCapture, QuestionLedger, QuestionProofs, QuestionRecord } from './questions'
 
 const PANE = 'agent-board'
@@ -1787,6 +1788,25 @@ const readText = async ($: EngineInterface, path: string): Promise<string> => {
     if (!(await $.fs.exists(path))) return ''
     throw error
   }
+}
+
+// The producer of the ledger question a board answer names, when the record is this session's own by its full id
+// (`answeredToken`, #2015); null when it is not, or when no copy of the ledger can be read. The copy this session's last
+// pass kept answers first, since the record's scope, words and producer never change once written. Otherwise the disk
+// ledger is read up to three times, a pass of another session may be replacing it, and a ledger that does not parse is
+// unknown, never "not there". Nothing is kept for a later poll: the answer settles at this turn end or not at all.
+const answeredBy = async ($: EngineInterface, id: string, mirror: ProgressMirror): Promise<string | null> => {
+  const kept = await read($, questionLedger)
+  if (kept.records.some(one => one.id === id)) return answeredToken(kept, id, mirror)
+  const path = await progressPath($).then(one => questionsPath(one), () => null)
+  if (path === null) return null
+  for (let tries = 0; tries < 3; tries += 1) {
+    if (tries > 0) await breathe($)
+    const text = await readText($, path).then(one => one, () => null)
+    const ledger = text === null ? null : parseQuestions(text)
+    if (ledger !== null) return answeredToken(ledger, id, mirror)
+  }
+  return null
 }
 
 // The board's settings file as text, read by the guarded script: the host's own read follows a link and waits on a
@@ -4720,7 +4740,8 @@ export const register: Register = (on, options) => {
     if (hasBackgroundActivity) await backgroundChanges
     isTurnRunning = false
     await dropApproval($)
-    const isDelivery = (await receiver?.turnEnded(e.turnId, e.answer, e.isAborted).catch(() => false)) === true
+    const ended = (await receiver?.turnEnded(e.turnId, e.answer, e.isAborted).catch(() => undefined)) ?? undefined
+    const isDelivery = ended?.isDelivery === true
     const mirror = await read($, mine)
     const hasRunningTurnBackgroundJob = (mirror?.backgroundJobIds ?? []).some(id => turnBackgroundJobIds.has(id)) ||
       (turnBackgroundLaunchesWithoutId > 0 && (mirror?.backgroundJobs ?? 0) > (mirror?.backgroundJobIds?.length ?? 0))
@@ -4732,7 +4753,11 @@ export const register: Register = (on, options) => {
     if (mirror !== null && mirror.tasks.length > 0) {
       const branch = await branchName($)
       const hasReport = !isDelivery && !e.isAborted && e.answer.trim() !== ''
-      await saveMine($, one => ({ ...(hasReport ? settleChatReply(one) : one), branch }), true)
+      // A board answer Claude acknowledged settles the one question it answers, as the person's own reply does (#2015),
+      // here and now: before the follow-up question below is recorded, and never at a later poll.
+      const answers = isDelivery && !e.isAborted ? ended?.answers ?? null : null
+      const answered = answers === null ? null : await answeredBy($, answers, mirror)
+      await saveMine($, one => ({ ...(hasReport ? settleChatReply(one) : answered === null ? one : settleBoardAnswer(one, task => questionToken(task) === answered)), branch }), true)
       // A turn that ended on a question waits on the person even if Claude did not mark it.
       if (question !== null && (mirror.source === 'tasks' || isDelivery)) await saveMine($, one => markAsked(one, question, hasRunningTurnBackgroundJob))
       await settle($)
