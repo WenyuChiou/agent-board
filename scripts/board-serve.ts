@@ -1392,6 +1392,7 @@ export const startServer = (o: ServeOptions): void => {
         if (['EPERM', 'EBUSY', 'EAGAIN'].includes(String(code))) return json(res, 503, { error: 'MESSAGE_STORE_BUSY' })
         return json(res, 409, { error: error instanceof Error ? error.message : 'MESSAGE_FAILED' })
       }
+      // A save that fails here is not lost: the answer stays pending and the next request puts it back (waitGone).
       res.on('close', () => { try { messaging.waitGone(waiter, Date.now()) } catch {} })
       res.writeHead(200, { ...HEADERS, 'content-type': 'application/x-ndjson; charset=utf-8' })
       isStarted = true

@@ -307,6 +307,8 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
   }
   // A connection goes only once its messages' new states are on disk.
   const expire = (now: number): void => {
+    // A closed wait's answer that still could not be saved stays pending for the next request; this one goes on.
+    try { returnGone(now) } catch {}
     const gone = [...connections.values()].filter(one => one.expires <= now)
     let next = gone.reduce((sum, one) => disconnectMessages(sum, one.id, now, keepsLeft(one)), state)
     // A message left queued is refused LEFT_MS after the stamp it carries. A later automatic receiver took over (and
@@ -326,6 +328,20 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
     if (taken.message === null) return
     waiter.isHanded = true
     waiter.sink.deliver(taken.message)
+  }
+  // The waits whose hook's connection closed, oldest first, until what each held and never printed is back in the queue: a save
+  // that fails at the close is tried again at the next request, which comes through `expire`, rather than leaving the answer
+  // claimed to read Unsure (#2014 review). The session's newer wait found that answer claimed and took nothing: it is offered it.
+  const gone: Waiter[] = []
+  const returnGone = (now: number): void => {
+    while (gone.length > 0) {
+      const one = gone[0]
+      const key = address(one.agent, one.session)
+      save(leaveWait(state, key, one.ref, now), now)
+      gone.shift()
+      const current = waiters.get(key)
+      if (current !== undefined) offer(current, now)
+    }
   }
   const authenticated = (id: unknown, secret: unknown, now: number): Live => {
     const one = connections.get(messageId(id))
@@ -376,7 +392,9 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
     waitGone: (waiter: Waiter, now: number): void => {
       const key = address(waiter.agent, waiter.session)
       if (waiters.get(key) === waiter) waiters.delete(key)
-      if (!isClosed) save(leaveWait(state, key, waiter.ref, now), now)
+      if (isClosed) return
+      gone.push(waiter)
+      returnGone(now)
     },
     // Lets go each wait not yet handed its answer whose time is up (`releaseOf` names why, or null). Returns how many wait.
     waitCheck: (now: number, releaseOf: (startedAt: number) => string | null): number => {

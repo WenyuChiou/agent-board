@@ -307,6 +307,9 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
       // model is told so and the card reads Replaced. When the model already acted on it, it stays Delivered, and the card says
       // the person also typed later. A prompt of a later turn (Tab queues one) is the next turn's own and changes nothing.
       let supersede: string | null = null
+      // The answer the note tells the model to set aside. It is settled Replaced, and its claim spent, only once the note is
+      // written: a hook that stops before, or whose write fails, leaves it Delivered and its claim kept (#2014 review).
+      let replace: { claim: AckClaim; files: string[]; claims: AckClaim[] } | null = null
       if (agent === 'codex' && isHostTurn(turnId) && mailbox !== undefined && !(typeof raw.prompt === 'string' && raw.prompt.includes('<<<AB-'))) {
         const ackFiles = ackClaimsFiles(root, messages, hash(`${agent}:${session}`), 'codex-acks')
         const claims = readAckClaims(ackFiles, readLocal)
@@ -314,12 +317,8 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
         const lines = claim === undefined ? null : transcriptTail(raw.transcript_path, session)
         const isAdjacent = claim === undefined || lines === null ? null : isAdjacentToHandover(lines, claim.nonce)
         if (claim !== undefined && isAdjacent === true) {
-          try {
-            await mailbox.mark('mailbox-replace', { agent, session, id: claim.id, nonce: claim.nonce }, Date.now())
-            supersede = s.messagesSupersedeNote
-            // Its ACK would change nothing now: the claim is spent.
-            if (!saveAckClaims(ackFiles, claims.filter(one => one !== claim), atomic, checkDeadline)) process.stderr.write(`${s.localAgentMailboxFailed('ACK_CLAIM_UNSAVED')}\n`)
-          } catch {}
+          supersede = s.messagesSupersedeNote
+          replace = { claim, files: ackFiles, claims }
         } else if (claim !== undefined && isAdjacent === false) {
           try { await mailbox.mark('mailbox-typed', { agent, session, id: claim.id, nonce: claim.nonce }, Date.now()) } catch {}
         }
@@ -361,6 +360,14 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
             event === 'PreInvocation' && Number.isSafeInteger(raw.invocationNum) && (raw.invocationNum as number) > 0)
         }
         if (hasWritten && message !== null) try { await mailbox?.accept(agent, session, message.id, message.nonce, Date.now()) } catch {}
+        if (hasWritten && replace !== null && mailbox !== undefined) {
+          const { claim, files, claims } = replace
+          try {
+            await mailbox.mark('mailbox-replace', { agent, session, id: claim.id, nonce: claim.nonce }, Date.now())
+            // Its ACK would change nothing now: the claim is spent.
+            if (!saveAckClaims(files, claims.filter(one => one !== claim), atomic, checkDeadline)) process.stderr.write(`${s.localAgentMailboxFailed('ACK_CLAIM_UNSAVED')}\n`)
+          } catch { process.stderr.write(`${s.localAgentMailboxFailed('REPLACE_UNSAVED')}\n`) }
+        }
         if (hasWritten && pushResult.keys.length > 0) {
           try {
             const saved = readLocal(recordFile)
