@@ -699,6 +699,7 @@ export const EN: Strings = {
   pressPending: 'Working…',
   pressDone: 'Action completed.',
   pressFailed: 'Could not complete this action. Please try again.',
+  codexReceiverReport: (code: string): string => `The Codex receiver reported ${code}.`,
   pressTimedOut: 'The board did not answer in time. It may still have saved this; the page is checking again.',
   settingSaveFailed: 'Couldn\'t save this setting, so it is unchanged. Please try again.',
   pressCopyFallback: 'Could not copy; here is the text to copy by hand.',

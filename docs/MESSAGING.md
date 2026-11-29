@@ -591,6 +591,16 @@ Busy is separate from disconnected. A verified session can send while doing nati
 its adapter renews the lease with `receive: false` and leaves incoming messages queued
 until it is ready. The optional `canReceive` callback controls claims, never ownership or
 tool permissions. Existing clients that omit readiness keep their previous polling behavior.
+A receiver that holds may say why beside `receive: false`, as `reason`: `watching` (the
+session is not yet read as ready, or its wait is not over), `cannot-tell` (the agent gives the
+receiver no way to tell, such as a Codex unload delay it cannot read) or `busy` (a delivery or a
+start is under way). The board keeps it on the connection in memory, publishes it with the
+connection and never writes it to the messages file. Each poll says it again: a poll with no
+reason, or with `receive: true`, leaves none, and a reason outside the set, or beside anything
+but `receive: false`, is refused with `INVALID_RECEIVE`. `canReceive` answers `true` or one of
+those reasons; any other answer holds with no reason. A board from before this answers
+`UNKNOWN_FIELD`, and the client asks that poll again without the reason and never says it to
+that board again (#1511).
 Upgrade the board and native connector together for this protocol addition. A disconnect
 still closes the binding; a native delivery failure after claiming is never auto-replayed.
 
