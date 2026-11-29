@@ -1075,7 +1075,7 @@ else {
     return readFileSync(runs, 'utf8').trim().split('\n').map(line => JSON.parse(line))
   }
   // One well-formed line among other stderr lines is accepted, by a second run of the board script.
-  const accepted = run(['board: mailbox deferred', 'AGENT_BOARD_HOOK_PENDING', claim({})])
+  const accepted = run(['board: mailbox deferred', 'board: mailbox failed (SYNTHETIC_CODE)', claim({})])
   assert.equal(accepted.length, 2)
   const accept = accepted[1]
   const flag = name => accept[accept.indexOf(name) + 1]
