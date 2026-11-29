@@ -5,13 +5,13 @@ import type { World } from './pane-helpers'
 
 const NONCE = 'a1b2c3'
 const WORDS = 'the message text from the board'
-const PROMPT = `Agent Board message\nReply first with this line alone: ACK ${NONCE}\n<<<AB-${NONCE}\n${WORDS}\nAB-${NONCE}>>>`
+const PROMPT = `Agent Board message\nStart your reply with the line ACK ${NONCE}, then carry on.\n<<<AB-${NONCE}\n${WORDS}\nAB-${NONCE}>>>`
 const ADDRESS = `/home/me/.cache/agent-board/${addressFileName(addressKey(FILE) ?? '')}`
 
-const hub = (on: Parameters<Parameters<typeof test>[1]>[1], world: World) => {
+const hub = (on: Parameters<Parameters<typeof test>[1]>[1], world: World, messages: unknown[] = [{ id: 'AB-1', nonce: NONCE, prompt: PROMPT }]) => {
   world.files.set(ADDRESS, JSON.stringify({ pid: 1, port: 4100, url: 'http://127.0.0.1:4100/?t=token1', path: FILE, built: '' }))
   const sent: Array<{ action: string; body: Record<string, unknown>; token: unknown }> = []
-  const queue: unknown[] = [{ id: 'AB-1', nonce: NONCE, prompt: PROMPT }]
+  const queue: unknown[] = [...messages]
   const submitted: Array<Record<string, unknown>> = []
   world.isAddressOwn ??= true
   on('http.fetch', ($, e) => {
@@ -27,7 +27,7 @@ const hub = (on: Parameters<Parameters<typeof test>[1]>[1], world: World) => {
     submitted.push({ ...e })
     return { text: e.text }
   })
-  return { sent, submitted }
+  return { sent, submitted, queue }
 }
 
 test('a board message runs as one turn whose words and reply stay out of the board', async ($, on) => {
@@ -99,6 +99,69 @@ test('a board message whose reply ends on a question waits on you in a session w
   expect(unresolved).toHaveLength(1)
   expect(unresolved[0]?.words).toBe('Should I pick a third name?')
 })
+
+// #2015: an answer pressed on the board names its question (the ledger record the page answered), and only that
+// question settles once Claude acknowledges it, as a reply typed in the session settles it. A board message that
+// names no waiting question, an unacknowledged answer or a stopped turn leaves the question waiting.
+const SECOND = 'd4e5f6'
+const ANSWER = `Agent Board message\nStart your reply with the line ACK ${SECOND}, then carry on.\n<<<AB-${SECOND}\nBlue\nAB-${SECOND}>>>`
+type Engine = Parameters<Parameters<typeof test>[1]>[0]
+type On = Parameters<Parameters<typeof test>[1]>[1]
+const askedOnTheBoard = async ($: Engine, on: On, second: (question: string) => Record<string, unknown>) => {
+  const world: World = { files: new Map(), mtime: 1, hasTasks: false, reply: () => 'TITLE: Pick a colour\nCONTEXT: -\nDONE: Ran the check\nNEXT: -\nASK: -' }
+  const clock = engineBeneath(on, world)
+  outside(on, world)
+  on('tool.call', { tool: 'Edit' }, () => ({ result: 'updated' }))
+  const { sent, submitted, queue } = hub(on, world)
+  await start($, 'pick a colour')
+  await $.tool.call({ tool: 'Edit', file_path: '/synthetic/colour', old_string: 'a', new_string: 'b' })
+  await $.turn.complete({ answer: 'done', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
+  await clock.advance(2100)
+  await $.turn.start({ text: PROMPT, turnId: 'd1' })
+  await $.turn.complete({ answer: `ACK ${NONCE}\nBlue or green?`, durationMs: 1, isAborted: false, turnId: 'd1', reason: 'answer' })
+  await clock.advance(2100)
+  expect(world.files.get(FILE) ?? '').toContain('- [?] Blue or green?')
+  const waiting = parseQuestions(world.files.get(questionsPath(FILE)) ?? '')?.records.filter(one => one.isUnresolved === true) ?? []
+  expect(waiting.length).toBe(1)
+  queue.push(second(waiting[0]?.id ?? ''))
+  await clock.advance(2100)
+  expect(submitted.length).toBe(2)
+  await $.turn.start({ text: ANSWER, turnId: 'd2' })
+  return { world, clock, sent }
+}
+const answering = (answers: string) => (): Record<string, unknown> => ({ id: 'AB-2', nonce: SECOND, prompt: ANSWER, answers })
+
+test('a board answer Claude acknowledges settles the question it answers, as a typed reply does', async ($, on) => {
+  const { world, clock, sent } = await askedOnTheBoard($, on, question => ({ id: 'AB-2', nonce: SECOND, prompt: ANSWER, answers: question }))
+  await $.turn.complete({ answer: `ACK ${SECOND}\nBlue it is.`, durationMs: 1, isAborted: false, turnId: 'd2', reason: 'answer' })
+  await clock.advance(2100)
+  expect(sent.filter(one => one.action === 'receipt' && one.body.id === 'AB-2').map(one => one.body.status)).toEqual(['accepted', 'acknowledged'])
+  const board = world.files.get(FILE) ?? ''
+  expect(board).not.toContain('- [?] Blue or green?')
+  expect(board).toContain('- [x] Blue or green?')
+  for (const leak of ['Blue it is', SECOND, 'ACK']) expect(board).not.toContain(leak)
+})
+
+test('a board answer whose reply asks a new question settles the old one and leaves the new one waiting', async ($, on) => {
+  const { world, clock } = await askedOnTheBoard($, on, question => ({ id: 'AB-2', nonce: SECOND, prompt: ANSWER, answers: question }))
+  await $.turn.complete({ answer: `ACK ${SECOND}\nBlue it is. Light or dark blue?`, durationMs: 1, isAborted: false, turnId: 'd2', reason: 'answer' })
+  await clock.advance(2100)
+  const board = world.files.get(FILE) ?? ''
+  expect(board).not.toContain('- [?] Blue or green?')
+  expect(board).toContain('- [?] Light or dark blue?')
+})
+
+const staysWaiting = (name: string, second: (question: string) => Record<string, unknown>, answer: string, isAborted: boolean) =>
+  test(name, async ($, on) => {
+    const { world, clock } = await askedOnTheBoard($, on, second)
+    await $.turn.complete({ answer, durationMs: 1, isAborted, turnId: 'd2', reason: 'answer' })
+    await clock.advance(2100)
+    expect(world.files.get(FILE) ?? '').toContain('- [?] Blue or green?')
+  })
+staysWaiting('a board message that answers no question leaves the question waiting after Claude acknowledges it', () => ({ id: 'AB-2', nonce: SECOND, prompt: ANSWER }), `ACK ${SECOND}\nNoted.`, false)
+staysWaiting('a board answer naming a question the ledger does not hold settles nothing', answering(`question:${'0'.repeat(64)}:9`), `ACK ${SECOND}\nNoted.`, false)
+staysWaiting('a board answer whose turn is stopped leaves the question waiting', question => answering(question)(), `ACK ${SECOND}\nBlue`, true)
+staysWaiting('a board answer Claude does not acknowledge leaves the question waiting', question => answering(question)(), 'Blue it is.', false)
 
 test('a busy session keeps its address and does not take a message until its turn ends', async ($, on) => {
   const world: World = { files: new Map(), mtime: 1, hasTasks: false }
