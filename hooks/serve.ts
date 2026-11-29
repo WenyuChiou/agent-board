@@ -19,7 +19,7 @@ import { RESUME } from './parse'
 import { isLiveAsk, OLDER_SHOWN, relativeTime, replyHint, rowNeedsYou, wayBackText } from './view'
 import type { RowState as DerivedRowState } from './row-state'
 import type { AgentTarget, StepRef, TaskRef, View, WaitingItem } from './view'
-import type { Connection, Message, ReceiverRoutes, RouteLine, RowState, SendDecision } from './messaging'
+import type { Connection, HoldReason, Message, ReceiverRoutes, RouteLine, RowState, SendDecision } from './messaging'
 import { deliveryTargets } from './hook-messages'
 import { address, ENDED_UNCERTAIN_ERRORS, isEndedUncertain, isMailboxSurfaceLost, isMailboxTarget, isOpen, isRecordedRoute, sendDecision, sidecarRoutes, SURFACE_IDS } from './messaging'
 import { RECEIVER_ROUTES } from './receiver-routes'
@@ -60,7 +60,7 @@ const isAppTurnRunning = (one: ShownMessage, connections: readonly Connection[],
   && one.claimed > 0 && one.awaitsStart !== true
   && connections.some(c => c.id === one.target && c.turn === one.turn && !c.contested && c.expires > now)
 // reportedAt: when the card's session last reported, so an answer handed over before it reads Answered.
-export const rowReceipt = (agent: string, session: string | undefined, messages: readonly ShownMessage[], now: number, s: Strings, answers?: string, isSurfaceLost: (one: ShownMessage) => boolean = one => one.isSurfaceLost === true, connections: readonly Connection[] = [], reportedAt?: number): { receipt?: Receipt } => {
+export const rowReceipt = (agent: string, session: string | undefined, messages: readonly ShownMessage[], now: number, s: Strings, answers?: string, isSurfaceLost: (one: ShownMessage) => boolean = one => one.isSurfaceLost === true, connections: readonly Connection[] = [], reportedAt?: number, routeLine = ''): { receipt?: Receipt } => {
   // A kept question (no live session here) is found by the one message the board sent to answer it; a message
   // with no such link is no receipt for it. Only the board sets that link, so the question id alone names the
   // message. On a live question's card, an answer to another question is no receipt for this one (#725), while
@@ -73,7 +73,13 @@ export const rowReceipt = (agent: string, session: string | undefined, messages:
   // A claim reads from its stored receipt alone, live connection or not (owner, #1843 answer 2); a Codex app turn the
   // receiver still holds is the one reading only the page makes.
   const status = isAppTurnRunning(one, connections, now) ? 'accepted' : one.status
-  const shown = messageStatus({ ...one, status, isSurfaceLost: isSurfaceLost(one) }, now, s, reportedAt)
+  const said = messageStatus({ ...one, status, isSurfaceLost: isSurfaceLost(one) }, now, s, reportedAt)
+  // A message the receiver holds says why beside Queued, since a card with a receipt hides its route line (#1511). Only the
+  // live connection it was sent to counts, and only while the receipt reads Queued (not Unsure, nor a wake's own line).
+  // routeLine: the line a task row shows above its receipt; a reason that line already names is not said twice.
+  const holder = one.status === 'queued' && said?.state === 'queued' && one.wake === undefined ? connections.find(c => c.id === one.target && !c.contested && c.expires > now) : undefined
+  const held = holder?.reason === undefined ? '' : holdText(holder.reason, cardName(agent, s), s)
+  const shown = said !== null && held !== '' && !routeLine.includes(held) ? { ...said, line: `${said.line} ${held}` } : said
   return { receipt: { id: one.id, status, reply: one.reply, error: one.error, text: one.text, ...(one.line === undefined ? {} : { line: one.line }), ...(one.wake === undefined ? {} : { wake: one.wake }), ...(one.hasAccepted === true ? { hasAccepted: true } : {}), ...(isSurfaceLost(one) ? { isSurfaceLost: true as const } : {}), ...(one.isAfterAppQuit === true ? { isAfterAppQuit: true as const } : {}), isMailbox: isMailboxTarget(one.target), when: relativeTime(one.updated, now, s), ...(shown === null ? {} : { shown: { state: shown.state, line: shown.line, tone: shown.tone } }) } }
 }
 // The person's answer to this question reached its session: the session took it, or replied.
@@ -108,13 +114,18 @@ const codexResumeHint = (agent: string, state: RowState | undefined, s: Strings)
 // Enrollment can lag the board opening; Copy-only active Codex cards explain the same next-turn limit either way.
 const codexCopyHint = (agent: string, state: RowState | undefined, s: Strings): string => agent === 'codex' && (state === 'idle' || state === 'working') ? s.serveCodexCopyHint : ''
 
+const cardName = (agent: string, s: Strings): string => isClaudeAgent(agent) ? 'Claude' : agentLabel(agent, s)
+const holdText = (hold: HoldReason, name: string, s: Strings): string => hold === 'busy' ? s.serveHoldBusy(name) : hold === 'cannot-tell' ? s.serveHoldCannotTell(name) : s.serveHoldWatching(name)
 // One honest line for a route: when the message arrives, chosen from the receiver's record (#1351). A route
 // the record has not shown live also says only Copy is offered.
-export const routeText = (line: RouteLine, canSend: boolean, agent: string, s: Strings, state: RowState = 'idle', reason?: Exclude<SendDecision, { canSend: true }>['reason'], surface?: string): string => {
-  const name = isClaudeAgent(agent) ? 'Claude' : agentLabel(agent, s)
+// hold: why the card's receiver says it holds messages (#1511). It names that instead of when a message goes in, on a live
+// route whose line is only a time (now, afterWait); a line that asks for something (step end, next turn, reopen) keeps its words.
+export const routeText = (line: RouteLine, canSend: boolean, agent: string, s: Strings, state: RowState = 'idle', reason?: Exclude<SendDecision, { canSend: true }>['reason'], surface?: string, hold?: HoldReason): string => {
+  const name = cardName(agent, s)
   if (reason === 'STATE_UNKNOWN') return s.serveLineStateUnknown
   if (reason === 'SHADOWED') return s.serveLineShadowed
   if (reason === 'TURN_RUNNING') return s.serveSendBusy(name)
+  if (hold !== undefined && canSend && (line === 'now' || line === 'afterWait')) return line === 'afterWait' ? `${holdText(hold, name, s)} ${s.serveHoldMayJoin}` : holdText(hold, name, s)
   if (!canSend && line === 'nextTurn' && codexCopyHint(agent, state, s)) return s.serveCodexCopyHint
   if (line === 'none' && !canSend && agent === 'codex' && state === 'ended') return codexResumeHint(agent, state, s)
   // Codex's daemon receiver takes `afterWait` on idle because it starts a message within seconds with a Codex window open,
@@ -657,7 +668,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
       const connection = route?.canSend === true ? found : undefined
       const mode = connection ? (connection.scope === 'mailbox' ? 'mailbox' : 'connected') : found ? 'none' : isContested || !allowResume && baseMode === 'send' ? 'open' : baseMode
       const send = onLan(mode)
-      const lineOf = found !== undefined && route !== undefined ? { line: route.line, canSend: route.canSend, lineText: routeText(route.line, route.canSend, ask.agent, s, askState, route.canSend ? undefined : route.reason, found.surface) }
+      const lineOf = found !== undefined && route !== undefined ? { line: route.line, canSend: route.canSend, lineText: routeText(route.line, route.canSend, ask.agent, s, askState, route.canSend ? undefined : route.reason, found.surface, found.reason) }
         : send === 'send' ? { line: 'reopen' as const, canSend: true, lineText: routeText('reopen', true, ask.agent, s) } : { line: 'none' as const, canSend: false, lineText: '' }
       // A phone on the local network gets the id, but neither the command nor its folder.
       const hint = replyHint(ask, s, !isLan, true)
@@ -729,7 +740,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
       const connection = route?.canSend === true ? found : undefined
       const mode = connection ? (connection.scope === 'mailbox' ? 'mailbox' : 'connected') : found ? 'none' : isContested || !allowResume && baseMode === 'send' ? 'open' : baseMode
       const send = onLan(mode)
-      const lineOf = found !== undefined && route !== undefined ? { line: route.line, canSend: route.canSend, lineText: routeText(route.line, route.canSend, row.agent, s, state, route.canSend ? undefined : route.reason, found.surface) }
+      const lineOf = found !== undefined && route !== undefined ? { line: route.line, canSend: route.canSend, lineText: routeText(route.line, route.canSend, row.agent, s, state, route.canSend ? undefined : route.reason, found.surface, found.reason) }
         : send === 'send' ? { line: 'reopen' as const, canSend: true, lineText: routeText('reopen', true, row.agent, s) } : { line: 'none' as const, canSend: false, lineText: isLan && allowResume && baseMode === 'send' ? '' : codexResumeHint(row.agent, state, s) }
       // A Claude session still at work that this board cannot reach: its card says so and copies.
       const isOpenClaude = !isLan && send === 'claude' && row.auto !== 'ended'
@@ -757,7 +768,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
           ...(row.rowState === undefined ? {} : { rowState: row.rowState }),
         }),
         ...(connection === undefined ? {} : { delivery: { id: connection.id, turn: connection.turn, agent: connection.agent, ...(connection.surface === SURFACE_IDS.codexApp ? { isAfterAppQuit: true as const } : {}) } }),
-        ...(isLan ? {} : rowReceipt(row.agent, row.nativeSession, messaging?.messages ?? [], group?.now ?? 0, s, undefined, isMessageSurfaceLost, messaging?.connections, row.at)),
+        ...(isLan ? {} : rowReceipt(row.agent, row.nativeSession, messaging?.messages ?? [], group?.now ?? 0, s, undefined, isMessageSurfaceLost, messaging?.connections, row.at, lineOf.lineText)),
         key: item.key,
         project: row.project,
         title: row.title,

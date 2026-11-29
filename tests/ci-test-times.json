@@ -2040,6 +2040,7 @@
     "tests/backoff-slow-record.test.mjs": 13238,
     "tests/board-dock.test.mjs": 11670,
     "tests/board-entry.test.mjs": 14156,
+    "tests/board-idle.test.mjs": 1103,
     "tests/board-json.test.mjs": 7183,
     "tests/board-status.test.mjs": 6901,
     "tests/board-storage.test.mjs": 15574,
@@ -2054,6 +2055,7 @@
     "tests/codex-late-ack.test.mjs": 16831,
     "tests/codex-local.test.mjs": 141674,
     "tests/codex-may-be-closed.test.mjs": 660,
+    "tests/codex-process-list.test.mjs": 3847,
     "tests/codex-process.test.mjs": 338,
     "tests/codex-project-move.test.mjs": 345,
     "tests/codex-resume-guidance.test.mjs": 518,
@@ -2113,9 +2115,11 @@
     "tests/setup-repair-guidance.test.mjs": 30438,
     "tests/setup-repair-trust.test.mjs": 31644,
     "tests/setup-sidecar.test.mjs": 52085,
+    "tests/setup-terminal-trust.test.mjs": 29137,
     "tests/setup-terminal.test.mjs": 95052,
     "tests/store-0.25.1.test.mjs": 437,
     "tests/tidy.test.mjs": 278,
+    "tests/undo.test.mjs": 25292,
     "tests/view-index-mutation.test.mjs": 403,
     "tests/ws-stdio.test.mjs": 357
   }
