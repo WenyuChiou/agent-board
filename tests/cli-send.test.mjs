@@ -620,6 +620,52 @@ test('peer-send refuses a sender title from the request', async () => {
   }
 })
 
+// #1776 review (codex_890; Codex security review 4690427436 and 4729966277): a send with no connection credentials keeps
+// the sender it names only where main kept it, to a mailbox whose folder digest it names. To a live session, or across
+// projects, it is sent as unverified. The credentials of a contested connection (a second registration of its session) send nothing.
+test('peer-send keeps an unproven sender only for a mailbox in the named folder, and refuses a contested sender', async () => {
+  const root = tempRoot()
+  let hub
+  try {
+    const ws = join(root, 'workspace')
+    mkdirSync(ws, { recursive: true })
+    const now = Date.now()
+    const reports = [
+      { agent: 'codex', session: 'sess-ps-411', updated: now - 10_000, dir: ws, title: 'Sender' },
+      { agent: 'claude', session: 'sess-ps-412', updated: now - 10_000, dir: ws, title: 'Target' },
+    ]
+    hub = await startHub(root, { reportsOf: () => reports })
+    const senderReg = await registerReceiver(hub, { agent: 'codex', session: 'sess-ps-411', dir: ws })
+    // One target per send: a pair has one open message at a time.
+    for (const session of ['sess-ps-412', 'sess-ps-414']) await registerReceiver(hub, { agent: 'claude', session, dir: ws })
+    const digest = workspaceDigestOf(ws)
+    for (const session of ['sess-ps-413', 'sess-ps-415']) hub.store.act('mcp-enroll', { agent: 'cursor', session, surface: 'mcp', owner: '123:start', folderDigest: digest, until: Date.now() + 60_000 }, Date.now())
+    const fromOf = id => hub.store.snapshot(Date.now(), reports).messages.find(one => one.id === id)?.from
+    const forged = (id, agent, session, extra = {}) => hub.post('peer-send', { agent, session, text: 'Hi', id, from: 'codex:sess-ps-411', folderDigest: digest, ...extra })
+    for (const [id, agent, session, extra, from] of [
+      ['forged-live', 'claude', 'sess-ps-412', {}, 'unverified'],
+      ['forged-live-cross', 'claude', 'sess-ps-414', { crossProject: true }, 'unverified'],
+      ['forged-mailbox-cross', 'cursor', 'sess-ps-413', { crossProject: true }, 'unverified'],
+      ['named-mailbox', 'cursor', 'sess-ps-415', {}, 'codex:sess-ps-411'],
+    ]) {
+      const sent = await forged(id, agent, session, extra)
+      assert.equal(sent.status, 200, JSON.stringify(sent.data))
+      assert.equal(fromOf(id), from, id)
+    }
+    // A second registration of the sender's session marks both connections contested: neither one's credentials send.
+    const duplicate = await registerReceiver(hub, { agent: 'codex', session: 'sess-ps-411', dir: ws })
+    for (const [id, reg] of [['contested-first', senderReg], ['contested-second', duplicate]]) {
+      const sent = await hub.post('peer-send', { agent: 'claude', session: 'sess-ps-412', text: 'Hi', id, source: reg.id, secret: reg.secret, folderDigest: digest })
+      assert.equal(sent.status, 409, JSON.stringify(sent.data))
+      assert.equal(sent.data.error, 'CONTESTED')
+      assert.equal(fromOf(id), undefined)
+    }
+  } finally {
+    if (hub) await hub.close()
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+  }
+})
+
 // Case 5
 test('--send stops at the pair budget and says why', async () => {
   const root = tempRoot()
