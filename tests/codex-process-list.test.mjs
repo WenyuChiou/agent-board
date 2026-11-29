@@ -66,10 +66,11 @@ test('an answer a stopped helper writes late is not taken as the next read\'s an
   await assert.rejects(reader.read())
   const rows = await reader.read()
   assert.deepEqual(numbers(rows), [2])
-  await delay(200)
+  // The stopped helper answers at 900 ms and exits 30 ms later (where it outlives its stop); both land after this wait starts.
+  await delay(500)
   assert.equal(starts().length, 2, 'the stopped helper\'s exit started no other')
   assert.ok(isAlive(starts()[1]), 'the replacement is still kept open')
-}, { limitMs: 200 }))
+}, { limitMs: 600 }))
 
 test('two reads at the same time are answered one after the other by the same helper, each with its own answer', () => withReader('answer', async ({ reader, starts, queries }) => {
   const [first, second] = await Promise.all([reader.read(), reader.read()])

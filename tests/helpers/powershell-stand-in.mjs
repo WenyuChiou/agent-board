@@ -18,7 +18,7 @@ const answer = query => {
   const reply = (text = row(n)) => process.stdout.write(`${text}\r\n${marker}\r\n`)
   if (mode === 'never' || (mode === 'never-first' && start === 1)) return
   if (mode === 'die-always' || (mode === 'exit-first' && start === 1)) process.exit(0)
-  if (mode === 'late') { setTimeout(() => { reply(); if (start === 1) setTimeout(() => process.exit(0), 30) }, start === 1 ? 250 : 150); return }
+  if (mode === 'late') { setTimeout(() => { reply(); if (start === 1) setTimeout(() => process.exit(0), 30) }, start === 1 ? 900 : 50); return }
   if (mode === 'slow-first' && n === 1) { setTimeout(reply, 400); return }
   if (mode === 'error') { reply('AB_ERR|Get-CimInstance failed'); return }
   if (mode === 'marker-in-row') { process.stdout.write(`${row(n)} ${marker}\r\n`); setTimeout(reply, 50); return }
