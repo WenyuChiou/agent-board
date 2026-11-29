@@ -1483,6 +1483,206 @@ test('a Codex Stop whose progress write is queued hands nothing over', async () 
   assert.ok(handedOver(await stepEndOrDeferred(f)))
 }))
 
+// Route H on the Codex CLI (#1840). A Codex CLI Stop hook whose turn ends on a question waits on the running board for the
+// answer of that turn, and a prompt the person typed in its window right after the answer replaces it.
+// Codex writes the hand-over into its transcript as the hook's prompt; the hook reads what follows it.
+const transcriptItem = payload => JSON.stringify({ timestamp: new Date().toISOString(), type: 'response_item', payload }) + '\n'
+const hookPromptItem = reason => transcriptItem({ type: 'message', role: 'user', content: [{ type: 'input_text', text: `<hook_prompt>${reason}</hook_prompt>` }] })
+const modelActedItem = () => transcriptItem({ type: 'function_call', name: 'shell', arguments: '{"command":["echo","synthetic"]}', call_id: 'synthetic-call' })
+const supersedeNote = result => { try { return JSON.parse(result.stdout).hookSpecificOutput?.additionalContext ?? null } catch { return null } }
+const typedPrompt = (f, turn = 'mailbox-turn') => f.call('codex', 'UserPromptSubmit', { transcript_path: f.transcript, turn_id: turn, prompt: 'Synthetic: use green instead' })
+
+test('a person\'s prompt right after a handed-over answer adds the note and settles the answer Replaced', async () => stopFixture(async f => {
+  const reason = handedOver(await stepEndOrDeferred(f))
+  assert.ok(reason)
+  appendFileSync(f.transcript, hookPromptItem(reason))
+  const typed = typedPrompt(f)
+  assert.equal(typed.status, 0, typed.stderr)
+  assert.equal(supersedeNote(typed), EN.messagesSupersedeNote, typed.stdout)
+  assert.deepEqual([stopMessage(f).status, stopMessage(f).error], ['rejected', 'REPLACED'])
+  // Its ACK claim is spent: the next Stop reads nothing for it.
+  assert.deepEqual(stopClaimFiles(f), [])
+}))
+
+test('a person\'s prompt after the model has acted on the answer adds no note', async () => stopFixture(async f => {
+  const reason = handedOver(await stepEndOrDeferred(f))
+  assert.ok(reason)
+  appendFileSync(f.transcript, hookPromptItem(reason) + modelActedItem())
+  const typed = typedPrompt(f)
+  assert.equal(typed.status, 0, typed.stderr)
+  assert.equal(supersedeNote(typed), null, typed.stdout)
+  // The model had the answer and acted on it: it stays Delivered, and the page says the person also typed later.
+  assert.deepEqual([stopMessage(f).status, stopMessage(f).typedLater], ['accepted', true])
+}))
+
+test('a queued prompt in the next turn adds no note', async () => stopFixture(async f => {
+  const reason = handedOver(await stepEndOrDeferred(f))
+  assert.ok(reason)
+  appendFileSync(f.transcript, hookPromptItem(reason))
+  // Tab queues the prompt for the next turn, which starts with a turn id of its own.
+  const queued = typedPrompt(f, 'next-turn')
+  assert.equal(queued.status, 0, queued.stderr)
+  assert.equal(supersedeNote(queued), null, queued.stdout)
+  assert.equal(stopMessage(f).status, 'accepted')
+  assert.equal(stopMessage(f).typedLater, undefined)
+  // The control: in that next turn, a message handed over at its Stop and typed over at once is replaced.
+  await queueStop(f, 'hook-mailbox-next')
+  const next = handedOver(await hookOrDeferred(() => stepEnd(f, { turn_id: 'next-turn' }), result => handedOver(result) !== null))
+  assert.ok(next?.includes('Synthetic hook-mailbox-next'), next)
+  appendFileSync(f.transcript, modelActedItem() + hookPromptItem(next))
+  const typed = typedPrompt(f, 'next-turn')
+  assert.equal(supersedeNote(typed), EN.messagesSupersedeNote, typed.stdout)
+  assert.equal(stopMessage(f, 'hook-mailbox-next').error, 'REPLACED')
+  assert.equal(stopMessage(f).status, 'accepted')
+}))
+
+// A board in this process: the hook finds it by the messages folder's lock and owner files, as it finds a real one, and the
+// test plays the page (its focus) and the press. The transcript names Codex CLI 0.167.0, the version the wait was measured on.
+const H_TURN = 'mailbox-turn'
+const cliTranscript = (f, version = '0.167.0') => {
+  const history = join(f.home, 'codex-history')
+  mkdirSync(history, { recursive: true })
+  const transcript = join(history, `rollout-2026-11-28T00-00-00-${session}.jsonl`)
+  writeFileSync(transcript, JSON.stringify({ type: 'session_meta', payload: { id: session, originator: 'codex-tui', cli_version: version } }) + '\n')
+  return transcript
+}
+const waitFixture = fn => mailboxFixture(async f => {
+  const transcript = cliTranscript(f)
+  const started = f.call('codex', 'UserPromptSubmit', { transcript_path: transcript })
+  assert.equal(started.status, 0, started.stderr)
+  const { startServer } = await importTs('../scripts/board-serve.ts')
+  const { parseProgress } = await importTs('../hooks/parse.ts')
+  const { buildView } = await importTs('../hooks/view.ts')
+  const { RECEIVER_ROUTES } = await importTs('../hooks/receiver-routes.ts')
+  let stopped
+  const isStopped = new Promise(done => { stopped = done })
+  const address = await new Promise((resolve, reject) => startServer({
+    port: 0, messagesDirectory: f.directory, routes: RECEIVER_ROUTES, s: EN, ping: {},
+    view: () => buildView(parseProgress(readFileSync(f.progress, 'utf8')), [], null, Date.now(), 0, {}, EN),
+    pending: () => [], act: () => '', tidy: () => '', clean: () => '', sweep: () => {}, sweepMs: 60_000,
+    paste: () => ({ isAdded: false, note: '' }), failure: () => null, idleMs: 0,
+    onReady: url => { resolve(url); return true },
+    onStop: () => { stopped(); reject(new Error('stopped before ready')) },
+  }))
+  const url = new URL(address)
+  const origin = `http://127.0.0.1:${url.port}`
+  const post = (path, body, headers = {}) => fetch(new URL(path, origin), { method: 'POST', headers: { 'x-board-token': url.searchParams.get('t'), 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) })
+    .then(async response => ({ status: response.status, body: await response.json().catch(() => null) }))
+  // The page tells the board when it gains or loses focus, or is hidden.
+  const focus = (focused, visible = true) => post('/api/page-focus', { focused, visible }, { 'x-board-page': 'p-synthetic' })
+  const press = (id, hostTurn = H_TURN) => post('/api/messages/send', { id, target: f.mailboxId('codex', session), turn: 'session', text: `Synthetic ${id}`, answers: 'synthetic-question', hostTurn })
+  const children = new Set()
+  const stopAsync = (extra = {}, deadlineMs = 60_000, input = {}) => {
+    const child = spawn(process.execPath, [f.script, '--home', f.home, '--data-dir', f.root, '--progress-file', f.progress, '--agent', 'codex', '--codex-event', '--hook-deadline', String(Date.now() + deadlineMs)], { cwd: f.home, env: f.env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })
+    children.add(child)
+    let stdout = '', stderr = ''
+    child.stdout.on('data', chunk => { stdout += chunk })
+    child.stderr.on('data', chunk => { stderr += chunk })
+    const done = new Promise(resolve => child.once('close', status => { children.delete(child); resolve({ status, stdout, stderr }) }))
+    child.stdin.end(JSON.stringify({ session_id: session, hook_event_name: 'Stop', turn_id: H_TURN, stop_hook_active: false, transcript_path: transcript, last_assistant_message: 'Synthetic question: blue or green?', ...extra, ...input }))
+    return { child, done, isRunning: () => child.exitCode === null && child.signalCode === null }
+  }
+  try { await fn({ ...f, transcript, origin, post, focus, press, stopAsync }) }
+  finally {
+    for (const child of children) try { child.kill() } catch {}
+    await post('/api/close', {}).catch(() => undefined)
+    await isStopped
+  }
+})
+const hPause = ms => new Promise(done => setTimeout(done, ms))
+
+test('a Stop hook that ends on a question waits and hands over an answer pressed 20 s later in the same turn', async () => waitFixture(async f => {
+  assert.equal((await f.focus(true)).status, 200)
+  const stop = f.stopAsync()
+  await hPause(20_000)
+  assert.ok(stop.isRunning(), 'the Stop hook still waits 20 s into its turn end')
+  const pressed = await f.press('AB-H-WAIT')
+  assert.equal(pressed.status, 200, JSON.stringify(pressed.body))
+  const result = await stop.done
+  assert.equal(result.status, 0, result.stderr)
+  const reason = handedOver(result)
+  assert.ok(reason?.includes('Synthetic AB-H-WAIT'), result.stdout + result.stderr)
+  assert.equal(stopMessage(f, 'AB-H-WAIT').status, 'accepted')
+  // The Stop of the continued turn reads the ACK, as after any step-end hand-over.
+  assert.equal(stopClaimFiles(f).length, 1)
+}))
+
+test('a page that loses focus releases the wait with no output', async () => waitFixture(async f => {
+  assert.equal((await f.focus(true)).status, 200)
+  const stop = f.stopAsync()
+  await hPause(1500)
+  assert.ok(stop.isRunning(), 'waits while the page has focus')
+  const blurredAt = Date.now()
+  await f.focus(false)
+  const result = await stop.done
+  const took = Date.now() - blurredAt
+  assert.equal(result.status, 0, result.stderr)
+  assert.equal(result.stdout, '')
+  assert.ok(took >= 1500 && took < 10_000, `released ${took} ms after the blur`)
+  // Nothing was claimed: a press now waits for the session's next turn.
+  assert.equal((await f.press('AB-H-AFTER-BLUR')).status, 200)
+  assert.equal(stopMessage(f, 'AB-H-AFTER-BLUR').status, 'queued')
+}))
+
+test('a second Stop of a continued turn never waits', async () => waitFixture(async f => {
+  assert.equal((await f.focus(true)).status, 200)
+  // The control: the first Stop of the turn waits.
+  const first = f.stopAsync()
+  await hPause(1500)
+  assert.ok(first.isRunning(), 'the first Stop waits')
+  await f.focus(false)
+  await first.done
+  await f.focus(true)
+  const at = Date.now()
+  const second = await f.stopAsync({ stop_hook_active: true }).done
+  assert.equal(second.status, 0, second.stderr)
+  assert.equal(second.stdout, '')
+  assert.ok(Date.now() - at < 8000, `took ${Date.now() - at} ms`)
+}))
+
+test('a Stop with a live door, an unlisted Codex version or an older board does not wait', async () => waitFixture(async f => {
+  assert.equal((await f.focus(true)).status, 200)
+  const quick = async (label, extra) => {
+    const at = Date.now()
+    const result = await f.stopAsync(extra).done
+    assert.equal(result.status, 0, `${label}: ${result.stderr}`)
+    assert.equal(handedOver(result), null, `${label}: ${result.stdout}`)
+    assert.ok(Date.now() - at < 8000, `${label} took ${Date.now() - at} ms`)
+  }
+  // The control: the same Stop on 0.167.0 with no door waits.
+  const control = f.stopAsync()
+  await hPause(1500)
+  assert.ok(control.isRunning(), 'the control waits')
+  await f.focus(false)
+  await control.done
+  await f.focus(true)
+  await quick('unlisted version', { transcript_path: cliTranscript(f, '0.168.0') })
+  // A Codex daemon receiver holds the session: its own door answers instead.
+  const door = await f.post('/api/messages/register', { agent: 'codex', session, surface: 'CLI', turn: 'session', scope: 'session', unclaimed: true })
+  assert.equal(door.status, 200, JSON.stringify(door.body))
+  await quick('live door', { transcript_path: cliTranscript(f) })
+  await f.post('/api/messages/disconnect', { connection: door.body.id, secret: door.body.secret, turn: 'session' })
+  // A board from before the wait answers it as an unknown call.
+  const { createServer } = await import('node:http')
+  const older = createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      res.setHeader('content-type', 'application/json')
+      if (req.url.endsWith('/mailbox-wait')) { res.statusCode = 409; return res.end(JSON.stringify({ error: 'UNKNOWN_FIELD' })) }
+      res.end(JSON.stringify(req.url.endsWith('/mailbox-turn') ? { message: null } : { ok: true }))
+    })
+  })
+  await new Promise(done => older.listen(0, '127.0.0.1', done))
+  const owner = join(f.directory, 'server.owner'), saved = readFileSync(owner, 'utf8')
+  try {
+    writeFileSync(owner, JSON.stringify({ pid: process.pid, url: `http://127.0.0.1:${older.address().port}/?t=synthetic-older` }))
+    await quick('older board', {})
+  } finally {
+    writeFileSync(owner, saved)
+    await new Promise(done => older.close(done))
+  }
+}))
+
 test('a live hub takes hook mailbox calls over loopback and the hook does not write the store itself', async () => mailboxFixture(async f => {
   const { createServer } = await import('node:http')
   f.seed()
