@@ -347,3 +347,46 @@ test('a Codex card with no receipt shows the hold reason in its route note, and 
     assert.equal(await detail.getByText(HOLD_WORDS['cannot-tell']).count(), 0)
   })
 })
+
+test('an open Codex task row with a queued message names why the receiver holds it once, in its route line', { concurrency: false, timeout: 120_000 }, async () => {
+  await browserFixture('task-row-hold-reason', async ({ page, progress, root, startServer }) => {
+    const session = '88888888-8888-4888-8888-888888888888'
+    const owner = createHash('sha256').update('codex:' + session).digest('hex')
+    writeProgress(progress, `## Synthetic hold row
+<!-- auto session=${owner.slice(0, 8)} agent=codex owner=${owner} state=working updated=${new Date().toISOString()} resume=${session} dir=${root.replaceAll('\\', '/')} -->
+### Draft the synthetic plan
+- [ ] Write the synthetic outline
+<!-- /auto session=${owner.slice(0, 8)} -->
+`)
+    const url = await startServer({ messages: true })
+    let canReceive = 'busy'
+    const errors = []
+    const receiver = await boardClient(url).attach({
+      agent: 'codex', session, turn: 'synthetic-turn', surface: 'Codex local proxy',
+      verify: async () => true, canReceive: () => canReceive,
+      deliver: async message => 'ACK ' + (message.nonce || message.id) + ' Synthetic reply.',
+      onError: error => errors.push(error.message),
+    })
+    try {
+      const board = new BoardPage(page)
+      await board.open(url)
+      const detail = await board.openTask('Draft the synthetic plan')
+      await detail.getByRole('textbox', { name: 'What to tell Codex…', exact: true }).fill('Use the synthetic outline.')
+      await detail.getByRole('button', { name: 'Send to Codex', exact: true }).click()
+      await detail.locator('p.receipt[role="status"]').filter({ hasText: /^Queued · / }).waitFor()
+      for (const reason of ['busy', 'cannot-tell']) {
+        canReceive = reason
+        await detail.getByText(HOLD_WORDS[reason], { exact: false }).first().waitFor()
+        // The route line and the receipt are both in the open row: the reason is in one of them, once.
+        assert.equal(await detail.getByText(HOLD_WORDS[reason], { exact: false }).count(), 1)
+        assert.equal((await detail.textContent()).split(HOLD_WORDS[reason]).length - 1, 1)
+        assert.match(await detail.locator('p.receipt[role="status"]').textContent(), /^Queued · /)
+      }
+      canReceive = true
+      await detail.getByText('Read · Synthetic reply.', { exact: true }).waitFor()
+      assert.deepEqual(errors, [])
+    } finally {
+      await receiver.close()
+    }
+  })
+})

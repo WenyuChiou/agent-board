@@ -447,11 +447,11 @@ test('routeText gives a route not shown live its ordinary Copy-only line, whatev
 })
 
 // A message queued on the Codex daemon's wait, and the connection it was sent to.
-const heldReceipt = (s, connection, message = {}, now = 1_000_000) => {
+const heldReceipt = (s, connection, message = {}, now = 1_000_000, routeLine) => {
   const session = '99999999-9999-4999-8999-999999999999'
   const one = { id: 'AB-HOLD-1', to: `codex:${session}`, target: 'conn-held', status: 'queued', updated: now - 1000, claimed: 0, error: '', reply: '', text: 'Synthetic hold.', line: 'afterWait', ...message }
   const live = { id: 'conn-held', agent: 'codex', session, scope: 'turn', surface: SURFACE_IDS.codexDaemon, turn: 'turn1', expires: now + 10_000, contested: false, ...connection }
-  return rowReceipt('codex', session, [one], now, s, undefined, undefined, [live]).receipt
+  return rowReceipt('codex', session, [one], now, s, undefined, undefined, [live], undefined, routeLine).receipt
 }
 
 test('rowReceipt adds the target connection\'s hold reason after Queued, for each reason', () => {
@@ -474,6 +474,18 @@ test('rowReceipt ignores a hold reason on a connection the message was not sent 
     assert.deepEqual(heldReceipt(EN, { reason, expires: 1_000_000 }), plain, 'expired')
     // The live, uncontested connection it was sent to does give its reason.
     assert.notDeepEqual(heldReceipt(EN, { reason }), plain, 'the target')
+  }
+})
+
+test('rowReceipt does not repeat a hold reason the task row\'s route line already names', () => {
+  const plain = heldReceipt(EN, {})
+  for (const reason of HOLDS) {
+    // A task row shows its route line above the receipt: a line that names the reason leaves the receipt as it is.
+    assert.deepEqual(heldReceipt(EN, { reason }, {}, 1_000_000, `${holdOf(EN, reason)} ${EN.serveHoldMayJoin}`), plain)
+    // A line that names another reason, or none, still leaves the receipt to say this one.
+    const other = HOLDS.find(one => one !== reason)
+    assert.equal(heldReceipt(EN, { reason }, {}, 1_000_000, holdOf(EN, other)).shown.line, `${plain.shown.line} ${holdOf(EN, reason)}`)
+    assert.equal(heldReceipt(EN, { reason }, {}, 1_000_000, EN.serveLineStepEnd('Codex')).shown.line, `${plain.shown.line} ${holdOf(EN, reason)}`)
   }
 })
 
