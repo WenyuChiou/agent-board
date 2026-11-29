@@ -31,7 +31,9 @@ type Json = Record<string, unknown>
 // `input` says the turn's input was already in the transcript at the hand-over, so its window ends at the next one (#1622).
 // `turn`: the Codex turn a Stop hook handed the message over in, so the prompt hook of that same turn can tell whether the
 // person typed right after it (#1840).
-type AckClaim = { id: string; nonce: string; matched?: true; from?: number; input?: true; turn?: string }
+// `replace`: the prompt hook wrote its note that the person's message replaces this answer, but the board did not take the
+// mark; the next Stop marks it again (#2014 review).
+type AckClaim = { id: string; nonce: string; matched?: true; replace?: true; from?: number; input?: true; turn?: string }
 const ACK_CLAIMS_KEEP = 8
 // A take's failure line; a board started before claims had names took nothing, and only restarting it delivers (#1638).
 const mailboxFailedLine = (s: Strings, code: string): string => code === 'BOARD_OLDER' ? s.localAgentMailboxOlder : s.localAgentMailboxFailed(code)
@@ -44,7 +46,7 @@ const readAckClaimsFile = (file: string, readLocal: (file: string) => string | n
   try {
     const saved = readLocal(file)
     const parsed = saved === null ? null : JSON.parse(saved) as { claims?: unknown }
-    return Array.isArray(parsed?.claims) ? parsed.claims.filter(isAckClaim).map(({ id, nonce, matched, from, input, turn }) => matched === true ? { id, nonce, matched }
+    return Array.isArray(parsed?.claims) ? parsed.claims.filter(isAckClaim).map(({ id, nonce, matched, replace, from, input, turn }) => replace === true ? { id, nonce, replace } : matched === true ? { id, nonce, matched }
       : Number.isSafeInteger(from) && (from as number) >= 0 ? { id, nonce, from, ...(input === true ? { input } : {}) } : { id, nonce, ...(isHostTurn(turn) ? { turn } : {}) }) : []
   } catch { return [] }
 }
@@ -228,7 +230,16 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
         const first = typeof reply === 'string' ? reply.split(/\r?\n/).find(line => line.trim() !== '')?.trim() : undefined
         const kept: AckClaim[] = []
         let isAckFailed = false
+        let isReplaceFailed = false
         for (const claim of claims) {
+          // Its note told Codex to leave the answer: it is marked Replaced, whatever this reply says.
+          if (claim.replace === true) {
+            try {
+              if (mailbox === undefined) throw new Error(setupError ?? 'MAILBOX_FAILED')
+              await mailbox.mark('mailbox-replace', { agent, session, id: claim.id, nonce: claim.nonce }, Date.now())
+            } catch { kept.push(claim); isReplaceFailed = true }
+            continue
+          }
           if (claim.matched !== true && !(first !== undefined && (first === `ACK ${claim.nonce}` || first.startsWith(`ACK ${claim.nonce} `)))) continue
           try {
             if (mailbox === undefined) throw new Error(setupError ?? 'MAILBOX_FAILED')
@@ -239,6 +250,7 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
           if (mailbox?.hasDeferred) process.stderr.write(`${s.localAgentMailboxDeferred}\n`)
           else process.stderr.write(`${s.localAgentMailboxFailed(mailbox?.error ?? setupError ?? 'MAILBOX_FAILED')}\n`)
         }
+        if (isReplaceFailed) process.stderr.write(`${s.localAgentMailboxFailed('REPLACE_UNSAVED')}\n`)
         if (!saveAckClaims(files, kept, atomic, checkDeadline)) process.stderr.write(`${s.localAgentMailboxFailed('ACK_CLAIM_UNSAVED')}\n`)
       }
       // Then one message, only at a Stop no hook has continued yet and with the time to take, print and accept it. This runs
@@ -366,7 +378,12 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
             await mailbox.mark('mailbox-replace', { agent, session, id: claim.id, nonce: claim.nonce }, Date.now())
             // Its ACK would change nothing now: the claim is spent.
             if (!saveAckClaims(files, claims.filter(one => one !== claim), atomic, checkDeadline)) process.stderr.write(`${s.localAgentMailboxFailed('ACK_CLAIM_UNSAVED')}\n`)
-          } catch { process.stderr.write(`${s.localAgentMailboxFailed('REPLACE_UNSAVED')}\n`) }
+          } catch {
+            process.stderr.write(`${s.localAgentMailboxFailed('REPLACE_UNSAVED')}\n`)
+            // Kept for the next Stop to mark, so the board does not go on calling an answer Codex was told to leave Delivered.
+            const kept = claims.map(one => one === claim ? { id: claim.id, nonce: claim.nonce, replace: true as const } : one)
+            if (!saveAckClaims(files, kept, atomic, checkDeadline)) process.stderr.write(`${s.localAgentMailboxFailed('ACK_CLAIM_UNSAVED')}\n`)
+          }
         }
         if (hasWritten && pushResult.keys.length > 0) {
           try {

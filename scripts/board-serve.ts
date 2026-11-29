@@ -1393,7 +1393,9 @@ export const startServer = (o: ServeOptions): void => {
         return json(res, 409, { error: error instanceof Error ? error.message : 'MESSAGE_FAILED' })
       }
       // A save that fails here is not lost: the answer stays pending and the next request puts it back (waitGone).
-      res.on('close', () => { try { messaging.waitGone(waiter, Date.now()) } catch {} })
+      res.on('close', () => {
+        try { messaging.waitGone(waiter, Date.now()) } catch (error) { process.stderr.write(`${error instanceof Error ? error.stack : String(error)}\n`) }
+      })
       res.writeHead(200, { ...HEADERS, 'content-type': 'application/x-ndjson; charset=utf-8' })
       isStarted = true
       res.write('{"waiting":true}\n')

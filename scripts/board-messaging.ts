@@ -307,8 +307,12 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
   }
   // A connection goes only once its messages' new states are on disk.
   const expire = (now: number): void => {
-    // A closed wait's answer that still could not be saved stays pending for the next request; this one goes on.
-    try { returnGone(now) } catch {}
+    // A closed wait's answer that still could not be saved stays pending for the next request; this one goes on. The first
+    // failure of a run is reported, not each request's.
+    try { returnGone(now) } catch (error) {
+      if (!isGoneReported) process.stderr.write(`${error instanceof Error ? error.stack : String(error)}\n`)
+      isGoneReported = true
+    }
     const gone = [...connections.values()].filter(one => one.expires <= now)
     let next = gone.reduce((sum, one) => disconnectMessages(sum, one.id, now, keepsLeft(one)), state)
     // A message left queued is refused LEFT_MS after the stamp it carries. A later automatic receiver took over (and
@@ -320,28 +324,39 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
   // Route H on the Codex CLI (#1840): the Stop hooks waiting on this board for the answer of their turn, one per session (the
   // newest). A waiter lives as long as its hook's connection; `isHanded` once it was given its answer.
   const waiters = new Map<string, Waiter>()
+  // What a wait takes from `base`: the state that holds its claim, and the message, or null.
+  const takeFor = (waiter: Waiter, base: MessageState, now: number): { state: MessageState; message: Message | null } =>
+    waiter.isHanded ? { state: base, message: null } : takeForWait(base, waiter.agent, waiter.session, waiter.turn, now, randomBytes(3).toString('hex'), waiter.ref)
+  const handOver = (waiter: Waiter, message: Message | null): void => {
+    if (message === null) return
+    waiter.isHanded = true
+    waiter.sink.deliver(message)
+  }
   const offer = (waiter: Waiter, now: number): void => {
     if (waiter.isHanded) return
-    const taken = takeForWait(state, waiter.agent, waiter.session, waiter.turn, now, randomBytes(3).toString('hex'), waiter.ref)
+    const taken = takeFor(waiter, state, now)
     // A claim reaches disk before the hook can print it.
     save(taken.state, now)
-    if (taken.message === null) return
-    waiter.isHanded = true
-    waiter.sink.deliver(taken.message)
+    handOver(waiter, taken.message)
   }
   // The waits whose hook's connection closed, oldest first, until what each held and never printed is back in the queue: a save
   // that fails at the close is tried again at the next request, which comes through `expire`, rather than leaving the answer
   // claimed to read Unsure (#2014 review). The session's newer wait found that answer claimed and took nothing: it is offered it.
+  // The answer goes back and the newer wait takes it in one save, so a save that fails leaves both to the next request.
   const gone: Waiter[] = []
+  let isGoneReported = false
   const returnGone = (now: number): void => {
     while (gone.length > 0) {
       const one = gone[0]
       const key = address(one.agent, one.session)
-      save(leaveWait(state, key, one.ref, now), now)
-      gone.shift()
       const current = waiters.get(key)
-      if (current !== undefined) offer(current, now)
+      const left = leaveWait(state, key, one.ref, now)
+      const taken = current === undefined ? { state: left, message: null } : takeFor(current, left, now)
+      save(taken.state, now)
+      gone.shift()
+      if (current !== undefined) handOver(current, taken.message)
     }
+    isGoneReported = false
   }
   const authenticated = (id: unknown, secret: unknown, now: number): Live => {
     const one = connections.get(messageId(id))
