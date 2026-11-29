@@ -8317,8 +8317,10 @@ test('a Codex approval command is masked after its white space is made one line,
     assert.ok(!text.includes(secret), JSON.stringify(command))
     assert.ok(text.includes('•••'), JSON.stringify(command))
   }
-  // An ordinary flag with the same letters is left as it was written.
-  for (const command of ['mkdir -p build/out', 'find . -name x -print', 'perl -pi -e s/a/b/ file', 'ssh -p 22 host', 'deploy --target staging']) {
+  // An ordinary flag with the same letters is left as it was written, and so is a
+  // short lowercase unquoted value after -p: the heuristic masks only a value with a
+  // digit or a capital, or six letters or more.
+  for (const command of ['mkdir -p build/out', 'find . -name x -print', 'perl -pi -e s/a/b/ file', 'ssh -p 22 host', 'mysql -pabc db', 'deploy --target staging']) {
     assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
     assert.ok(readFileSync(f.progress, 'utf8').includes(`Codex asks to run a command: ${command}\n`), command)
   }
@@ -8328,16 +8330,21 @@ test('a Codex approval command masks a quoted password whole, in both quote styl
   f.install('--apply')
   assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
   const cases = [
-    ['mysql -p"Alpha1 PrivateSuffix" synthetic_db', 'mysql -p••• synthetic_db'],
-    ["mysql -p'Alpha1 PrivateSuffix' synthetic_db", 'mysql -p••• synthetic_db'],
-    ['curl -uuser:SyntheticPass1 https://example.invalid', 'curl -u••• https://example.invalid'],
-    ['curl -u user:SyntheticPass1 https://example.invalid', 'curl -u ••• https://example.invalid'],
+    ['mysql -p"Alpha1 PrivateSuffix" synthetic_db', 'mysql -p••• synthetic_db', 'PrivateSuffix'],
+    ["mysql -p'Alpha1 PrivateSuffix' synthetic_db", 'mysql -p••• synthetic_db', 'PrivateSuffix'],
+    ['curl -uuser:SyntheticPass1 https://example.invalid', 'curl -u••• https://example.invalid', 'SyntheticPass1'],
+    ['curl -u user:SyntheticPass1 https://example.invalid', 'curl -u ••• https://example.invalid', 'SyntheticPass1'],
+    // A quoted value is masked whatever it holds: quotes mark a value typed on purpose,
+    // so the digit, capital and length heuristic for unquoted values never applies.
+    ["mysql -p'x y' synthetic_db", 'mysql -p••• synthetic_db', 'x y'],
+    ['mysql -p"x y" synthetic_db', 'mysql -p••• synthetic_db', 'x y'],
+    ["mysql -p'a b'c synthetic_db", 'mysql -p••• synthetic_db', 'a b'],
+    ['mysql -p"Alpha1 "c synthetic_db', 'mysql -p••• synthetic_db', 'Alpha1'],
   ]
-  for (const [command, masked] of cases) {
+  for (const [command, masked, leak] of cases) {
     assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
     const text = readFileSync(f.progress, 'utf8')
-    assert.ok(!text.includes('PrivateSuffix'), command)
-    assert.ok(!text.includes('SyntheticPass1'), command)
+    assert.ok(!text.includes(leak), command)
     assert.ok(text.includes(`Codex asks to run a command: ${masked}\n`), command)
   }
 }))

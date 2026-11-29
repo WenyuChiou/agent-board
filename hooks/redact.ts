@@ -84,9 +84,13 @@ const PASS_FLAG = new RegExp(`(--(?:[\\w-]*-)?(?:password|passwd|pwd|pass|token|
 const USER_FLAG = /((?:^|\s)(?:-u|--user|--proxy-user)(?:[= ]+|(?<=-u)))(?:"[^"]*:[^"]*"|'[^']*:[^']*'|[^\s:]*:\S*)/gi
 // sshpass -p X, and an attached -pX with a digit or a capital in it, or six letters or more
 // (mysql takes a bare -p as a prompt; -print, -perm and -pi do not match). A quoted span
-// after -p is one argument, so the whole span is the value, spaces inside it included.
+// after -p is one argument, so the whole span is the value, spaces inside it included, and
+// letters attached to its closing quote are the same word. Quotes mark a value the person
+// typed on purpose, so a quoted span is always masked; the digit, capital and length
+// heuristic is only for an unquoted value, where a short lowercase word is a flag or a
+// prompt, not a password.
 const SSHPASS = new RegExp(`(\\bsshpass\\s+(?:-\\S+\\s+)*-p\\s*)(?:${VALUE})`, 'gi')
-const SHORT_P = /(?<=\s)(-p)("[^"\n]*(?:"|$)|'[^'\n]*(?:'|$)|[^\s=-]\S*)/g
+const SHORT_P = /(?<=\s)(-p)("[^"\n]*(?:"|$)\S*|'[^'\n]*(?:'|$)\S*|[^\s=-]\S*)/g
 
 export const approvalWords = (text: string, home: string, isWindows: boolean, max: number): string => {
   const line = text.replace(CONTROLS, ' ').replace(/\s+/g, ' ').trim().slice(0, 20000)
@@ -96,6 +100,6 @@ export const approvalWords = (text: string, home: string, isWindows: boolean, ma
     .replace(PASS_FLAG, `$1${MASK}`)
     .replace(USER_FLAG, `$1${MASK}`)
     .replace(SSHPASS, `$1${MASK}`)
-    .replace(SHORT_P, (whole, flag: string, value: string) => /[A-Z0-9]/.test(value) || value.length >= 6 ? `${flag}${MASK}` : whole)
+    .replace(SHORT_P, (whole, flag: string, value: string) => value.startsWith('"') || value.startsWith("'") || /[A-Z0-9]/.test(value) || value.length >= 6 ? `${flag}${MASK}` : whole)
     .slice(0, max)
 }
