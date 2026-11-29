@@ -1,0 +1,46 @@
+# Grok Build Stop hold: probe and live check
+
+Date: 2026-11-29. Part of #1404 (owner decision: long hold plus the floor; case table rows 1-20).
+
+## What was checked
+
+A Grok Build turn that ends on a question stays open until the person answers on the board. The hold is a second
+command in Grok's one `Stop` hook list, after the reporter. When an answer arrives it blocks the stop with the answer,
+and Grok goes on in the same turn. An answer that finds no hold waits, with no 20-second clock, and goes in at the
+session's next `end_turn` Stop (the floor).
+
+## Host
+
+- Windows 11, Node 24.14.0, Grok Build 1.0.62, interactive TUI in a pseudo console.
+- An isolated test home (`HOME` and `USERPROFILE` pointed into it), synthetic prompts and answers only. The board
+  script and hooks were installed from the branch build with `agent-board setup --agent grok --apply`; the files it
+  replaced were copied aside first and put back after the run (byte-identical).
+
+## Probe runs (hand-written probe hooks, before the branch build)
+
+| Row | Check | Result |
+|---|---|---|
+| P1 | `-p` and `--single` | Same option (help text). |
+| P2 | A `Stop` hook with `timeout: 3600` | Honoured past 600 s: the hook was alive at 602 s, blocked at 616 s, and the model went on with the answer. |
+| P3 | Two commands in one `Stop` list | Run one at a time, in list order. |
+| P4 | `Stop` input | `hookEventName`, `sessionId`, `cwd`, `workspaceRoot`, `timestamp`, `transcriptPath`, `promptId`, `permissionMode`, `reason`, `stopHookActive`, `lastAssistantMessage`, `backgroundTasks`, `sessionCrons`, with snake_case copies. No continuation count. |
+| P5 | Blocking again and again | The 8th block is honoured, then Grok says the limit is reached and fires no further `Stop` for that turn. |
+| P6 | Typing while a hook holds | Enter queues the typed prompt. Ctrl+C kills the hook; the session lives and the queued prompt runs. |
+| P7 | `/quit` while a hook holds | Runs at once, kills the hook, fires a shutdown `Stop` (also killed) and leaves Grok's active-session list empty. |
+
+## Live runs on the branch build
+
+| Run | Steps | Result |
+|---|---|---|
+| L1 | Grok asks `Cat or dog?`; the hold starts; the person sends `dog` on the board card. | Delivered within 3 s; Grok went on in the same turn with `ACK <nonce>`; the card read Read. **Bug found:** the continuation `Stop` that followed held again, on the question that turn had just answered: until the next prompt the row still shows it. Grok showed its stop hooks running and queued the person's next prompt until Ctrl+C. |
+| Fix | A `Stop` that ends a turn a hold continued (`stopHookActive`) takes an answer already queued, but never holds. | Case table row 7 and its test changed to match. |
+| L2 | After the fix: Grok asks `Tea or coffee?`; the hold starts; the person sends `Tea` on the card. | Grok went on in the same turn with `ACK <nonce>`; the continuation `Stop` let go at once and Grok went idle. Store: `acknowledged`, line `stepEnd`, no error. Card: Read. |
+| L3 | Grok asks `Milk or sugar?`; the hold starts; the person presses Ctrl+C (Grok: turn cancelled); then sends `Milk` on the card. | The card read `Queued · when its step ends` and still did after 30 s (no Unsure). The next prompt (`reply ready`) ended with an `end_turn` Stop that took the answer: Grok went on with `ACK <nonce>` and the store reads `acknowledged`, line `stepEnd`, no error. |
+
+No hook error was logged during the runs.
+
+## Not checked live
+
+Covered by `tests/grok-stop-hold.test.mjs` only: a claim lost to a board restart, a hook killed between the block and
+the acceptance, two holds on one session, the hold's deadline, and the 8-block cap with the hold itself (P5 used a
+probe hook). Rows 21-22 (an ended session) are a later pull request, after #2044.

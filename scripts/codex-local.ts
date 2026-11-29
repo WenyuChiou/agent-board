@@ -37,7 +37,7 @@ import { claimHookRecovery } from './hook-recovery-owner'
 import { findSessionFile, readSessionMeta } from './codex-history'
 import { RELEASED } from '../hooks/released'
 import { deliveryText, SURFACE_IDS } from '../hooks/messaging'
-import { antigravitySurface, deliverAntigravityStopWait, deliverTurnEvent } from './hook-delivery'
+import { antigravitySurface, deliverAntigravityStopWait, deliverGrokStopHold, deliverTurnEvent } from './hook-delivery'
 import { appendTurnStart, appendTurnStop, checkStoreFile, hookMailbox, startSeq, workerTurnMark } from './board-messaging'
 import { isTurnStart } from '../hooks/hook-messages'
 import { defaultMessagesDirectory } from './runtime-folder'
@@ -798,7 +798,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     // release (DeepSeek's too) hands a claim back: DeepSeek's plugin gives back what it took for a session that is working (#1870).
     // The hook worker's accept (#1886): a hook agent may only accept, within the deadline the worker passes, with a hook's short waits.
     const hookDeadline = flag('--hook-deadline')
-    const isHookAccept = ['codex', 'antigravity', 'cursor', 'gemini', 'muse'].includes(agent) && action === 'accept' && hookDeadline !== undefined
+    const isHookAccept = ['codex', 'antigravity', 'cursor', 'gemini', 'grok', 'muse'].includes(agent) && action === 'accept' && hookDeadline !== undefined
     if (isHookAccept && !Number.isSafeInteger(Number(hookDeadline))) throw new Error('INVALID_HOOK_DEADLINE')
     if (!isHookAccept && agent !== 'deepseek' && agent !== 'opencode' || session === undefined || !['take', 'accept', 'end', 'release', ...(agent === 'opencode' ? ['ack', 'attempt', 'open', 'verify'] : [])].includes(action ?? '')) throw new Error('INVALID_MAILBOX_CALL')
     const directory = defaultMessagesDirectory(progress, home, process.env, process.platform)
@@ -1605,6 +1605,11 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       if (!delivered) output({})
       return true
     }
+    // Grok's Stop hold (#1404): a second Stop command of the same hook list; it writes no row, the reporter before it did.
+    if (mode === '--agent-status' && agent === 'grok' && current !== undefined && flag('--event') === 'StopHold') {
+      await deliverGrokStopHold({ session: current.session, raw, progress, home, root, hookDeadline, s, workerAccepts, hash, readLocal, atomic, checkDeadline })
+      return true
+    }
     if (mode === '--agent-status' && agent === 'antigravity' && planInput === undefined && current !== undefined) await bringMarkedReport(current.session)
     let delay = 50
     let processed = 0
@@ -1861,7 +1866,9 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     const eventCommand = isPowerShellHost ? windowsHookCommand(argv, quote, hostNode) : isQuoteFreeHost ? antigravityCommand(argv, true, quote, hostNode) : argv.map(quote).join(' ')
     // The plan mirror's group carries its tool matcher on the group, not on the hook inside it.
     const matcher = planEvents[agent]?.event === event ? planEvents[agent].matcher : undefined
-    const group = agent === 'cursor' ? { command: eventCommand, timeout: hostHookTimeout(agent, event) } : { ...(matcher === undefined ? {} : { matcher }), hooks: [{ type: 'command', command: eventCommand, timeout: hostHookTimeout(agent, event) }] }
+    // Grok's Stop hold (#1404) is a second command in the same Stop list, after the reporter: Grok runs them one at a time, in order.
+    const hold = agent === 'grok' && event === 'Stop' ? [{ type: 'command', command: hookArgs('StopHold', 'waiting').map(quote).join(' '), timeout: hostHookTimeout(agent, 'StopHold') }] : []
+    const group = agent === 'cursor' ? { command: eventCommand, timeout: hostHookTimeout(agent, event) } : { ...(matcher === undefined ? {} : { matcher }), hooks: [{ type: 'command', command: eventCommand, timeout: hostHookTimeout(agent, event) }, ...hold] }
     if (hooks[event] !== undefined && !Array.isArray(hooks[event])) throw new Error('INVALID_HOOK_GROUP')
     const entries = (hooks[event] ?? []) as unknown[]
     const old = manifest.groups[event]

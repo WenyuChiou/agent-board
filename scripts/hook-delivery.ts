@@ -391,13 +391,13 @@ const boardPageAgo = async (messages: string, timeoutMs: number): Promise<number
   })
 }
 
-const hasWaitingQuestion = (progress: string, session: string, readLocal: (file: string) => string | null, hash: (text: string) => string): boolean => {
+const hasWaitingQuestion = (progress: string, session: string, readLocal: (file: string) => string | null, hash: (text: string) => string, agent = 'antigravity'): boolean => {
   try {
     const text = readLocal(progress)
     if (text === null) return false
-    const shortId = hash(`antigravity:${session}`).slice(0, 8)
+    const shortId = hash(`${agent}:${session}`).slice(0, 8)
     return parseProgress(text).some(project => project.tasks.some(task =>
-      task.auto?.agent === 'antigravity' && (task.auto.session === shortId || task.auto.resume === session)
+      task.auto?.agent === agent && (task.auto.session === shortId || task.auto.resume === session)
       && task.auto.state === 'waiting' && task.steps.some(step => step.status === 'waiting')))
   } catch { return false }
 }
@@ -486,4 +486,102 @@ export const deliverAntigravityStopWait = async (
     if (polled !== null && pollBox !== undefined) return await handOver(polled, pollBox)
   }
   return false
+}
+
+// Grok Build's own Stop hold (#1404): a second Stop command, run after the reporter, that keeps a turn that ended on a question
+// open until the person answers on the board, then blocks the stop with the answer, so Grok goes on in the same turn. An answer
+// left queued is taken at the next `end_turn` Stop, question or not (the next-turn floor). The hold takes no claim while it
+// waits, ends with no output when the board stops, and takes nothing once less than STEP_END_MIN_MS is left before its deadline.
+const GROK_HOLD_POLL_MS = 1000
+
+// The board's lock names a live process (loopback board, no ping: a closed page does not end the hold).
+const isBoardRunning = (messages: string): boolean => {
+  try {
+    const lock = readFileSync(join(messages, 'server.lock'), 'utf8')
+    if (!/^[1-9][0-9]*$/.test(lock)) return false
+    try { process.kill(Number(lock), 0) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EPERM') return false }
+    return true
+  } catch { return false }
+}
+
+export const deliverGrokStopHold = async (
+  delivery: Omit<TurnDelivery, 'mode' | 'agent' | 'event' | 'report' | 'folder' | 'base' | 'hereNames'>,
+): Promise<boolean> => {
+  const { session, raw, progress, home, root, hookDeadline, s, workerAccepts, hash, readLocal, atomic, checkDeadline } = delivery
+  // Only a turn that ended by itself: a cancelled turn, a shutdown or a closed channel takes nothing and holds nothing.
+  if (raw.reason !== 'end_turn') return false
+  const messages = defaultMessagesDirectory(progress, home, process.env, process.platform)
+  const files = ackClaimsFiles(root, messages, hash(`grok:${session}`), 'grok-acks')
+  const parent = process.ppid
+  let lastIssue: string | null = null
+  const reportMailbox = (mailbox: ReturnType<typeof hookMailbox> | undefined, setupError: string | null = null): void => {
+    const issue = mailbox?.hasDeferred ? 'DEFERRED' : (mailbox?.error ?? setupError)
+    if (issue === null || issue === lastIssue) return
+    lastIssue = issue
+    process.stderr.write(`${issue === 'DEFERRED' ? s.localAgentMailboxDeferred : mailboxFailedLine(s, issue)}
+`)
+  }
+
+  // The reply of the turn this Stop ends acknowledges a message an earlier hold handed over. A claim is spent at the first Stop
+  // after its hand-over, matched or not; only an acknowledgement the board did not take is kept, as matched.
+  const claims = readAckClaims(files, readLocal)
+  if (claims.length > 0) {
+    const reply = raw.lastAssistantMessage ?? raw.last_assistant_message
+    const lines = typeof reply === 'string' ? reply.split(/\r?\n/).map(line => line.trim()) : []
+    const kept: AckClaim[] = []
+    let ackBox: ReturnType<typeof hookMailbox> | undefined
+    let ackSetup: string | null = null
+    try { ackBox = hookMailbox(messages, Math.max(300, Math.min(1500, hookDeadline - Date.now()))) } catch (error) { ackSetup = error instanceof Error && error.message ? error.message : 'MAILBOX_FAILED' }
+    for (const claim of claims) {
+      if (claim.matched !== true && !lines.some(line => line === `ACK ${claim.nonce}` || line.startsWith(`ACK ${claim.nonce} `))) continue
+      try {
+        if (ackBox === undefined) throw new Error(ackSetup ?? 'MAILBOX_FAILED')
+        await ackBox.ack('grok', session, claim.id, claim.nonce, `ACK ${claim.nonce}`, Date.now())
+      } catch { kept.push({ id: claim.id, nonce: claim.nonce, matched: true }); reportMailbox(ackBox, ackSetup ?? 'MAILBOX_FAILED') }
+    }
+    if (!saveAckClaims(files, kept, atomic, checkDeadline)) process.stderr.write(`${s.localAgentMailboxFailed('ACK_CLAIM_UNSAVED')}
+`)
+  }
+
+  const handOver = async (message: NonNullable<Awaited<ReturnType<ReturnType<typeof hookMailbox>['turn']>>>, mailbox: ReturnType<typeof hookMailbox>): Promise<boolean> => {
+    // Printed before anything says it was handed over: a write that fails leaves the claim unaccepted, so it reads Unsure.
+    try {
+      await new Promise<void>((done, fail) => process.stdout.write(`${JSON.stringify(stepEndEnvelope(deliveryText(message, s)))}
+`, error => error ? fail(error) : done()))
+    } catch { return true }
+    // The code is kept for the next Stop before the acceptance, so a hook killed after Grok has the message still leaves it.
+    let isSaved = false
+    if (/^[0-9a-f]{6}$/.test(message.nonce)) {
+      try { isSaved = saveAckClaims(files, [...readAckClaims(files, readLocal).filter(one => one.id !== message.id), { id: message.id, nonce: message.nonce }].slice(-ACK_CLAIMS_KEEP), atomic, checkDeadline) } catch {}
+    }
+    if (!isSaved) process.stderr.write(`${s.localAgentMailboxFailed('ACK_CLAIM_UNSAVED')}
+`)
+    try { await acceptHandOver(mailbox, workerAccepts, 'grok', session, message) } catch {}
+    return true
+  }
+
+  // A Stop that ends a turn a hold continued takes an answer already queued, but never holds: until the next prompt the row
+  // still shows the question that turn just answered, so holding would keep Grok waiting on an answered question (live, #1404).
+  const isContinuation = raw.stopHookActive === true || raw.stop_hook_active === true
+  for (let isFirst = true; ; isFirst = false) {
+    if (!isFirst) {
+      await new Promise(done => setTimeout(done, Math.min(GROK_HOLD_POLL_MS, Math.max(0, hookDeadline - STEP_END_MIN_MS - Date.now()))))
+      // A hook whose Grok was killed is left with no parent: it must not take a message nobody can receive.
+      try { process.kill(parent, 0) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EPERM') return false }
+      if (!isBoardRunning(messages)) return false
+    }
+    const left = hookDeadline - Date.now()
+    if (left < STEP_END_MIN_MS) return false
+    let box: ReturnType<typeof hookMailbox> | undefined
+    let message = null
+    let error: string | null = null
+    try {
+      box = hookMailbox(messages, Math.min(1500, left))
+      message = await box.turn('grok', session, SURFACE_IDS.cli, Date.now()) ?? null
+    } catch (caught) { error = caught instanceof Error && caught.message ? caught.message : 'MAILBOX_FAILED' }
+    reportMailbox(box, error)
+    if (message !== null && box !== undefined) return await handOver(message, box)
+    // Only a Stop that finds a question waiting, with a board running, holds.
+    if (isFirst && (isContinuation || box === undefined || box.hasNoFolder || !isBoardRunning(messages) || !hasWaitingQuestion(progress, session, readLocal, hash, 'grok'))) return false
+  }
 }

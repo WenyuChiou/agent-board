@@ -28,7 +28,8 @@ export const HOOK_TIMEOUTS: Record<string, { timeout: number; events?: Record<st
   codex: { timeout: 3000, events: { Stop: 10000, UserPromptSubmit: 10000, PostToolUse: 10000 } },
   cursor: { timeout: 3000 },
   gemini: { timeout: 5000, events: { AfterTool: 10000 } },
-  grok: { timeout: 5000, events: { Stop: 10000 } },
+  // StopHold (#1404) keeps a turn that ended on a question open until the person answers: hours, and Grok honours it (live, 3600 s).
+  grok: { timeout: 5000, events: { Stop: 10000, StopHold: 14_400_000 } },
   muse: { timeout: 5000, events: { Stop: 10000 } },
   hermes: { timeout: 10000 },
   antigravity: { timeout: 3000, events: { StopWait: 30000 } },
@@ -229,7 +230,7 @@ ${hookLogSource(home, '__AGENT__', true).replace(JSON.stringify('__AGENT__'), 's
 const isReport = args.includes('--codex-report')
 // The plan mirror (#922) is read as a decision by Codex and Gemini: it never prints and is never queued.
 const isPlan = args.includes('--plan-event')
-const isWait = value('--hook-event') === 'StopWait'
+const isWait = ['StopWait', 'StopHold'].includes(value('--hook-event'))
 const fail = code => { hookError(code); process.exitCode = isReport ? 1 : 0; if (!isReport && !isPlan && ['cursor', 'gemini', 'antigravity'].includes(agent)) process.stdout.write('{}\\n'); return false }
 ${hookRecoverySource(home, script, dataRoot)}
 // Antigravity's turn log (#1396, D2; readTurnLog in scripts/board-messaging.ts) is appended to here, before the board script
@@ -411,7 +412,7 @@ const run = async () => {
     timeout: remaining, killSignal: 'SIGKILL', maxBuffer: 1048576,
   })
   const hasContinue = text => {
-    try { const parsed = JSON.parse(text); return Boolean(parsed && parsed.decision === 'continue' && typeof parsed.reason === 'string') }
+    try { const parsed = JSON.parse(text); return Boolean(parsed && (parsed.decision === 'continue' || agent === 'grok' && parsed.decision === 'block') && typeof parsed.reason === 'string') }
     catch { return false }
   }
   // Writes the script's output to the agent, then accepts the one hand-over the script named, only when the script ended
