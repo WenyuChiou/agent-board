@@ -58,11 +58,13 @@ const programFor = (executable: string, args: readonly string[]): Program =>
 // dir: the workspace folder a row names. The OpenClaw plugin's reports (putCodexBlock in hooks/codex.ts) name none, and
 // OpenClaw runs a turn in its own configured workspace, so a run without one starts in the OpenClaw state folder.
 export type OpenclawSession = { id: string; dir?: string }
-// The OpenClaw sessions a progress file lists and the board has not read as ended (Codex review, PR #2042).
+// The OpenClaw sessions a progress file lists and the board has not read as ended (Codex review, PR #2042). Only a row
+// with the host's own session id (`resume=`, as the plugin's reports carry) is one on this machine: a card imported from
+// another machine has none (scripts/remote-reporter/merge.py), and nothing runs here for it (Greptile review, PR #2042).
 export const openclawSessionsIn = (text: string): OpenclawSession[] =>
   parseProgress(text).flatMap(project => project.tasks.flatMap(task => {
     const auto = task.auto
-    return auto?.agent === 'openclaw' && auto.state !== 'ended' ? [{ id: auto.resume ?? auto.session, ...(auto.dir ? { dir: auto.dir } : {}) }] : []
+    return auto?.agent === 'openclaw' && auto.state !== 'ended' && auto.resume ? [{ id: auto.resume, ...(auto.dir ? { dir: auto.dir } : {}) }] : []
   }))
 type Attached = Awaited<ReturnType<ReturnType<typeof boardClient>['attach']>>
 
