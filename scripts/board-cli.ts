@@ -3819,6 +3819,13 @@ const run = async (): Promise<void> => {
     process.exitCode = 2
     return
   }
+  // A file, folder or project option followed by another option, or by nothing, has no value: the board stops with its usage
+  // line. It never falls back to the default board, which a command such as --tidy would then rewrite (#1776 review).
+  if (['--progress-file', '--messages-dir', '--project'].some(name => hasFlag(name) && flag(name) === undefined)) {
+    process.stderr.write(`${s.boardUsage}\n`)
+    process.exitCode = 1
+    return
+  }
   if (hasAnyFlag(['--version', '-v'])) {
     process.stdout.write(`agent-board ${boardVersion}\n`)
     return
