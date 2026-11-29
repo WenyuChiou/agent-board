@@ -1,4 +1,5 @@
 import { parseQuestions, questionsJson, questionsPath } from '../hooks/questions'
+import type { QuestionRecord } from '../hooks/questions'
 import { addressFileName, addressKey } from '../hooks/receiver'
 import { sha256 } from '../hooks/sha256'
 import { engineBeneath, expect, FILE, outside, SESSION, start, test } from './pane-helpers'
@@ -172,37 +173,149 @@ test('a board answer naming another session\'s question with the same token sett
   expect(world.files.get(FILE) ?? '').toContain('- [?] Blue or green?')
 })
 
-// #2015 review (codex_894): the ledger is there but cannot be read when the acknowledged answer's turn ends. The answer is
-// held, and the question settles at a later poll once the ledger reads.
-test('a board answer whose ledger cannot be read when its turn ends settles its question once the ledger reads again', async ($, on) => {
+// Rows 3, 4 and 8 to 11 of the case table: the ledger record a board answer names, as the session reads it when the
+// turn ends. A record this session's last pass has not held is made here: the waiting record under a new incarnation,
+// changed as the test needs, written to disk only once the answer's turn is running, after the last pass.
+const FIRST_UNHELD = 900
+type Unheld = { id: string; write: () => void }
+const unheld = (world: World, change: (own: QuestionRecord) => QuestionRecord): Unheld => {
+  const ledger = parseQuestions(world.files.get(questionsPath(FILE)) ?? '')
+  const own = ledger?.records.find(one => one.isUnresolved === true)
+  if (own === undefined) throw new Error('no waiting record')
+  const record = change({ ...own, incarnation: 'synthetic-unheld' })
+  const id = `question:${sha256(JSON.stringify([record.scope, record.words, record.occurrence, record.copies, record.incarnation]))}:${FIRST_UNHELD}`
+  return {
+    id,
+    write: () => {
+      const now = parseQuestions(world.files.get(questionsPath(FILE)) ?? '')
+      if (now === null) throw new Error('no ledger')
+      world.files.set(questionsPath(FILE), questionsJson({ ...now, next: Math.max(now.next, FIRST_UNHELD + 1), records: [...now.records, { ...record, id }] }))
+    },
+  }
+}
+const askedWithUnheld = async ($: Engine, on: On, change: (own: QuestionRecord) => QuestionRecord) => {
+  const held: { plan?: Unheld } = {}
+  const asked = await askedOnTheBoard($, on, () => ({ id: 'AB-2', nonce: SECOND, prompt: ANSWER, answers: held.plan?.id ?? '' }), async world => { held.plan = unheld(world, change) })
+  held.plan?.write()
+  return asked
+}
+const blockNaming = (own: QuestionRecord, resume: string | null): QuestionRecord => ({
+  ...own,
+  source: { ...own.source!, kind: 'block', data: JSON.stringify({ auto: { session: own.source!.session, agent: 'claude', state: 'waiting', updated: 1, resume, dir: null, pr: null, ci: null }, steps: ['waiting'] }) },
+})
+const OTHER_SESSION = '2be48af2-ffff-4fff-8fff-ffffffffffff'
+const ACKED = `ACK ${SECOND}\nBlue it is.`
+const finish = async ($: Engine, clock: ReturnType<typeof engineBeneath>, answer = ACKED) => {
+  await $.turn.complete({ answer, durationMs: 1, isAborted: false, turnId: 'd2', reason: 'answer' })
+  await clock.advance(1)
+}
+const isSettled = (world: World): boolean => !(world.files.get(FILE) ?? '').includes('- [?] Blue or green?') && (world.files.get(FILE) ?? '').includes('- [x] Blue or green?')
+
+test('a board answer settles its question after a peer\'s pass rewrote the record\'s source as a block', async ($, on) => {
+  const { world, clock } = await askedWithUnheld($, on, own => blockNaming(own, SESSION))
+  await finish($, clock)
+  expect(isSettled(world)).toBe(true)
+})
+
+test('a board answer naming a record of a session with the same first eight characters settles nothing here', async ($, on) => {
+  const { world, clock } = await askedWithUnheld($, on, own => ({ ...own, source: { ...own.source!, data: JSON.stringify({ ...JSON.parse(own.source!.data) as Record<string, unknown>, sessionId: OTHER_SESSION, resume: OTHER_SESSION }) } }))
+  await finish($, clock)
+  await clock.advance(2100)
+  expect(world.files.get(FILE) ?? '').toContain('- [?] Blue or green?')
+})
+
+// #2015 review (codex_894), rows 7 to 9: the disk ledger cannot be used when the acknowledged answer's turn ends. This
+// session's last pass holds the record, so the question settles at that turn end, with nothing held for a later poll.
+test('a board answer whose ledger cannot be read when its turn ends settles its question from the ledger this session last passed', async ($, on) => {
   const { world, clock } = await askedOnTheBoard($, on, question => answering(question)())
   world.unreadable = new Set([questionsPath(FILE)])
-  await $.turn.complete({ answer: `ACK ${SECOND}\nBlue it is.`, durationMs: 1, isAborted: false, turnId: 'd2', reason: 'answer' })
-  await clock.advance(2100)
+  await finish($, clock)
+  expect(isSettled(world)).toBe(true)
+})
+
+test('a board answer whose ledger file is missing when its turn ends still settles its question', async ($, on) => {
+  const { world, clock } = await askedOnTheBoard($, on, question => answering(question)())
+  world.files.delete(questionsPath(FILE))
+  await finish($, clock)
+  expect(isSettled(world)).toBe(true)
+})
+
+// An engine starts once per test, so the two shapes of a ledger that does not parse are two tests.
+const settlesFromMemory = (text: string) => async ($: Engine, on: On) => {
+  const { world, clock } = await askedOnTheBoard($, on, question => answering(question)())
+  world.files.set(questionsPath(FILE), text)
+  await finish($, clock)
+  expect(isSettled(world)).toBe(true)
+}
+test('a board answer whose ledger is empty or torn when its turn ends still settles its question', settlesFromMemory('{"version":1,"next":'))
+test('a board answer whose ledger is empty when its turn ends still settles its question', settlesFromMemory(''))
+
+test('a board answer whose record this session has not passed settles once a retried read finds it', async ($, on) => {
+  const { world, clock } = await askedWithUnheld($, on, own => own)
+  const ledgerPath = questionsPath(FILE)
+  // The first read of the ledger fails and the next one reads.
+  let reads = 0
+  world.beforeRead = path => {
+    if (path !== ledgerPath) return
+    reads += 1
+    world.unreadable = reads === 1 ? new Set([ledgerPath]) : new Set()
+  }
+  await finish($, clock)
+  expect(reads).toBeGreaterThan(1)
+  expect(isSettled(world)).toBe(true)
+})
+
+test('a board answer whose record cannot be read at all leaves its question waiting and is not tried again', async ($, on) => {
+  const { world, clock } = await askedWithUnheld($, on, own => own)
+  world.unreadable = new Set([questionsPath(FILE)])
+  await finish($, clock)
   expect(world.files.get(FILE) ?? '').toContain('- [?] Blue or green?')
   world.unreadable = new Set()
   await clock.advance(2100)
-  const board = world.files.get(FILE) ?? ''
-  expect(board).not.toContain('- [?] Blue or green?')
-  expect(board).toContain('- [x] Blue or green?')
+  await clock.advance(2100)
+  expect(world.files.get(FILE) ?? '').toContain('- [?] Blue or green?')
+  expect(world.files.get(FILE) ?? '').not.toContain('- [x] Blue or green?')
 })
 
-// #2015 review (codex_894), case row 15: the person answers A by typing, Claude then asks B, and only then a board answer
-// to A, queued meanwhile, is delivered and acknowledged. A's record no longer waits, so B stays waiting.
-test('a queued board answer to a question a typed reply already settled leaves the newer question waiting', async ($, on) => {
-  const { world, clock } = await askedOnTheBoard($, on, question => answering(question)(), async (world, clock) => {
-    world.reply = () => 'TITLE: Pick a colour\nCONTEXT: -\nDONE: Painted it green\nNEXT: -\nASK: Light or dark green?'
-    await $.turn.start({ text: 'green', turnId: 't2' })
-    await $.tool.call({ tool: 'Edit', file_path: '/synthetic/colour', old_string: 'b', new_string: 'c' })
-    await $.turn.complete({ answer: 'Green it is. Light or dark green?', durationMs: 1, isAborted: false, turnId: 't2', reason: 'answer' })
-    await clock.advance(2100)
-    const board = world.files.get(FILE) ?? ''
-    expect(board).not.toContain('- [?] Blue or green?')
-    expect(board).toContain('- [?] Light or dark green?')
-  })
-  await $.turn.complete({ answer: `ACK ${SECOND}\nNoted.`, durationMs: 1, isAborted: false, turnId: 'd2', reason: 'answer' })
+test('a board answer whose ledger cannot be read still records the follow-up question its reply asks', async ($, on) => {
+  const { world, clock } = await askedOnTheBoard($, on, question => answering(question)())
+  world.unreadable = new Set([questionsPath(FILE)])
+  await finish($, clock, `ACK ${SECOND}\nBlue it is. Light or dark blue?`)
+  const board = world.files.get(FILE) ?? ''
+  expect(board).not.toContain('- [?] Blue or green?')
+  expect(board).toContain('- [?] Light or dark blue?')
+})
+
+// Row 15 (#2015 review, codex_894): the board answer to A is queued while a turn runs. The person types a reply, Claude
+// reports it and asks B on the same task (a newer revision), and only then is the queued answer delivered and acknowledged.
+// A's record names the older asking, so B keeps waiting.
+test('a queued board answer to an older asking of the same task leaves the newer question waiting', async ($, on) => {
+  const world: World = { files: new Map(), mtime: 1, hasTasks: true }
+  const clock = engineBeneath(on, world)
+  outside(on, world)
+  const { sent, submitted, queue } = hub(on, world, [])
+  await start($, 'pick a colour')
+  await $.tool.call({ tool: 'TaskCreate', subject: 'Blue or green?', description: '', metadata: { waiting: 'you', why: 'Pick one' } })
+  await $.turn.complete({ answer: 'Waiting for your pick.', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
+  await clock.advance(2100)
+  expect(world.files.get(FILE) ?? '').toContain('- [?] Blue or green?')
+  const first = parseQuestions(world.files.get(questionsPath(FILE)) ?? '')?.records.filter(one => one.isUnresolved === true) ?? []
+  expect(first.length).toBe(1)
+  await $.prompt.submit({ text: 'green', origin: { kind: 'composer' }, wait: false })
+  await $.turn.start({ text: 'green', turnId: 't2' })
+  queue.push({ id: 'AB-2', nonce: SECOND, prompt: ANSWER, answers: first[0]?.id })
+  await $.tool.call({ tool: 'TaskUpdate', taskId: '1', subject: 'Light or dark green?', metadata: { waiting: 'you', why: 'Pick a shade' } })
+  await $.turn.complete({ answer: 'Green noted.', durationMs: 1, isAborted: false, turnId: 't2', reason: 'answer' })
   await clock.advance(2100)
   expect(world.files.get(FILE) ?? '').toContain('- [?] Light or dark green?')
+  expect(submitted.length).toBe(2)
+  await $.turn.start({ text: ANSWER, turnId: 'd2' })
+  await $.turn.complete({ answer: `ACK ${SECOND}\nNoted.`, durationMs: 1, isAborted: false, turnId: 'd2', reason: 'answer' })
+  await clock.advance(2100)
+  expect(sent.filter(one => one.action === 'receipt' && one.body.id === 'AB-2').map(one => one.body.status)).toEqual(['accepted', 'acknowledged'])
+  expect(world.files.get(FILE) ?? '').toContain('- [?] Light or dark green?')
+  const records = parseQuestions(world.files.get(questionsPath(FILE)) ?? '')?.records ?? []
+  expect(records.find(one => one.id === first[0]?.id)?.producer).not.toBe(records.find(one => one.isUnresolved === true)?.producer)
 })
 
 test('a board answer whose reply asks a new question settles the old one and leaves the new one waiting', async ($, on) => {
@@ -249,6 +362,30 @@ test('a board message that answers no question leaves the question waiting after
 test('a board answer naming a question the ledger does not hold settles nothing', staysWaiting(answering(`question:${'0'.repeat(64)}:9`), `ACK ${SECOND}\nNoted.`, false))
 test('a board answer whose turn is stopped leaves the question waiting', staysWaiting(question => answering(question)(), `ACK ${SECOND}\nBlue`, true))
 test('a board answer Claude does not acknowledge leaves the question waiting', staysWaiting(question => answering(question)(), 'Blue it is.', false))
+
+// Row 21: a question a turn summary made carries no revision, so no token names it and a board answer to it settles
+// nothing. The question stays on the board until Claude updates the task or the person's own reply is reported.
+test('a board answer to a question that carries no revision settles nothing', async ($, on) => {
+  const world: World = { files: new Map(), mtime: 1, hasTasks: false, reply: () => 'TITLE: Pick a colour\nCONTEXT: -\nDONE: Ran the check\nNEXT: -\nASK: Blue or green?' }
+  const clock = engineBeneath(on, world)
+  outside(on, world)
+  on('tool.call', { tool: 'Edit' }, () => ({ result: 'updated' }))
+  const { submitted, queue } = hub(on, world, [])
+  await start($, 'pick a colour')
+  await $.tool.call({ tool: 'Edit', file_path: '/synthetic/colour', old_string: 'a', new_string: 'b' })
+  await $.turn.complete({ answer: 'done', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
+  await clock.advance(2100)
+  expect(world.files.get(FILE) ?? '').toContain('- [?] Blue or green?')
+  const waiting = parseQuestions(world.files.get(questionsPath(FILE)) ?? '')?.records.filter(one => one.isUnresolved === true) ?? []
+  expect(waiting.length).toBe(1)
+  queue.push({ id: 'AB-2', nonce: SECOND, prompt: ANSWER, answers: waiting[0]?.id })
+  await clock.advance(2100)
+  expect(submitted.length).toBe(1)
+  await $.turn.start({ text: ANSWER, turnId: 'd2' })
+  await $.turn.complete({ answer: `ACK ${SECOND}\nNoted.`, durationMs: 1, isAborted: false, turnId: 'd2', reason: 'answer' })
+  await clock.advance(2100)
+  expect(world.files.get(FILE) ?? '').toContain('- [?] Blue or green?')
+})
 
 test('a busy session keeps its address and does not take a message until its turn ends', async ($, on) => {
   const world: World = { files: new Map(), mtime: 1, hasTasks: false }
