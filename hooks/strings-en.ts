@@ -67,7 +67,7 @@ export const EN: Strings = {
   codexTrustApplied: (n: number, file: string): string => `Codex: trusted the board's ${n} hooks; their [hooks.state] entries are in ${file}. Start a new Codex session.`,
   codexTrustNone: "Codex: the board's hooks are already trusted. Start a new Codex session.",
   codexRetrust: (events: string): string => `Codex: this update changes the definition of the board's ${events} hook, so Codex asks you to trust the board's hooks once more.`,
-  codexPrivacy: 'Keeps only session, turn, state and explicit task summaries. Never reads transcripts, stores hook prompts, tool inputs or replies, or sends content to another model.',
+  codexPrivacy: 'Keeps only session, turn, state and explicit task summaries. Reads only the Codex history file of its own session: the first line, for the Codex version and who started the session, and, when you type while the board waits for an answer, the last part, only to see whether Codex has acted since. Never stores hook prompts, tool inputs or replies, or sends content to another model.',
   codexDoctor: 'Checks files, hook definitions and hook trust, not hook execution. Verify CLI and desktop separately.',
   setupAlreadyGone: (files: string): string => `Already gone: ${files}.`,
   localSummary: {

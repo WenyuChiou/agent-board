@@ -92,7 +92,8 @@ and it gains the status line `Agent Board: checking the board for an answer`; se
 the changed hook. That is the last time: the definitions stay as they are from then on
 (`tests/codex-local.test.mjs` pins every one), so a later update asks for no trust. The board never
 writes Codex's trust records itself when it installs or updates; the person trusts the hooks in
-Codex (`/hooks`).
+Codex (`/hooks`), or with `--codex-trust` (below), which previews the change and, with `--apply`, has
+Codex record the trust itself.
 
 `SessionStart`, `UserPromptSubmit`, `PermissionRequest`, `Stop`, `Interrupt` and `SessionEnd`
 update activity directly without Claude summarizing an inbox. Turn-scoped events require
