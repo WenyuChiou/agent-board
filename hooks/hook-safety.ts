@@ -18,7 +18,10 @@ export const HOOK_WORKER_GRACE = 500
 export const HOOK_LATE_INPUT_GRACE = 500
 export const HOOK_TIMEOUTS: Record<string, { timeout: number; events?: Record<string, number> }> = {
   // The plan hooks fire only on a plan update and take ~240 ms warm, but a cold Windows start can pass 3 s and would drop that update.
-  codex: { timeout: 3000, events: { Stop: 10000, UserPromptSubmit: 10000, PostToolUse: 10000 } },
+  // Codex's Stop waits up to 600 s for an answer pressed on the board (#1840), so its hook is given 610 s. Codex asks the person
+  // to trust a hook again whenever its definition changes, timeout included (CODEX_STOP_STATUS below): this value is final, and
+  // whether and how long the hook waits is the script's own (STEP_WAIT_MS in hooks/hook-messages.ts), never the definition's.
+  codex: { timeout: 3000, events: { Stop: 610000, UserPromptSubmit: 10000, PostToolUse: 10000 } },
   cursor: { timeout: 3000 },
   gemini: { timeout: 5000, events: { AfterTool: 10000 } },
   grok: { timeout: 5000, events: { Stop: 10000 } },
@@ -34,6 +37,9 @@ export const hookTimeout = (agent: string, event = ''): number => {
   if (!policy) throw new Error('UNSUPPORTED_AGENT')
   return policy.events?.[event] ?? policy.timeout
 }
+// What Codex shows while the board's Stop hook runs (#1840), part of the hook's definition, so it is final and the same in every
+// language: a change makes every person trust the board's hooks again. It reads right whether the hook waits or not.
+export const CODEX_STOP_STATUS = 'Agent Board: checking the board for an answer'
 export const hostHookTimeout = (agent: string, event = ''): number => hookTimeout(agent, event) / (agent === 'gemini' ? 1 : 1000)
 export const HOOK_INPUT_TIMEOUT = Math.min(...Object.values(HOOK_TIMEOUTS).map(policy => policy.timeout)) - 1000
 

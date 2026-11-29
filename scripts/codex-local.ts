@@ -25,7 +25,7 @@ import { antigravityCommand, antigravityHooks, cursorEvent, cursorEvents, hookCo
 import type { LocalAgent } from '../hooks/local-agents'
 import type { AgentClaim } from '../hooks/session-liveness'
 import { deepseekLocalPlugin, deepseekPatch, openclawLocalPlugin } from '../hooks/portable-agents'
-import { BACKGROUND_TURN_ENV, HOOK_SESSION_ENV, HOOK_VERSION, hookWorker, hostHookTimeout } from '../hooks/hook-safety'
+import { BACKGROUND_TURN_ENV, CODEX_STOP_STATUS, HOOK_SESSION_ENV, HOOK_VERSION, hookWorker, hostHookTimeout } from '../hooks/hook-safety'
 import { discoverCodexBinary, inspectCodexConfigToml, trustCodex } from './codex-host'
 import { withLocalLock } from './local-lock'
 import { installControlRoot, withInstallLock } from './install-control'
@@ -1848,7 +1848,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     const eventCommand = isPowerShellHost ? windowsHookCommand(argv, quote, hostNode) : isQuoteFreeHost ? antigravityCommand(argv, true, quote, hostNode) : argv.map(quote).join(' ')
     // The plan mirror's group carries its tool matcher on the group, not on the hook inside it.
     const matcher = planEvents[agent]?.event === event ? planEvents[agent].matcher : undefined
-    const group = agent === 'cursor' ? { command: eventCommand, timeout: hostHookTimeout(agent, event) } : { ...(matcher === undefined ? {} : { matcher }), hooks: [{ type: 'command', command: eventCommand, timeout: hostHookTimeout(agent, event) }] }
+    const group = agent === 'cursor' ? { command: eventCommand, timeout: hostHookTimeout(agent, event) } : { ...(matcher === undefined ? {} : { matcher }), hooks: [{ type: 'command', command: eventCommand, timeout: hostHookTimeout(agent, event), ...(agent === 'codex' && event === 'Stop' ? { statusMessage: CODEX_STOP_STATUS } : {}) }] }
     if (hooks[event] !== undefined && !Array.isArray(hooks[event])) throw new Error('INVALID_HOOK_GROUP')
     const entries = (hooks[event] ?? []) as unknown[]
     const old = manifest.groups[event]
@@ -2303,6 +2303,9 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   const commandsIn = (value: unknown): string[] => typeof value !== 'object' || value === null ? [] : Object.entries(value).flatMap(([key, one]) => key === 'command' && typeof one === 'string' ? [one] : commandsIn(one))
   const hookCommands = (all: Json): Map<string, string[]> => new Map(agent === 'hermes' ? Object.entries(object(all.hooks ?? {})).map(([event, command]) => [event, typeof command === 'string' ? [command] : []]) : Object.entries(all).map(([event, group]) => [event, commandsIn(group)]))
   const wasHooks = hookCommands(manifest.groups), nowHooks = hookCommands(groups)
+  // An update that changes a definition Codex trusted (its command, timeout or status line) makes Codex ask the person once
+  // more (#1840). The board never writes the trust itself; the notice says why Codex asks.
+  const redefined = agent === 'codex' && !remove ? ownEvents.filter(event => manifest.groups[event] !== undefined && groups[event] !== undefined && !removedByPerson.has(event) && !isSame(manifest.groups[event], groups[event])) : []
   const update = !isUpdate ? undefined : {
     version: typeof loaded.version === 'string' ? loaded.version : null, approved: typeof loaded.approved === 'boolean' ? loaded.approved : null,
     ...(trustNow === undefined ? {} : { trust: trustNow }),
@@ -2311,7 +2314,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   }
   const plan = {
     mode: remove ? 'remove' : 'install', agent, progress, data: root, changes, conflicts, ...(update === undefined ? {} : { update }),
-    alreadyGone, ...(keptShared.length ? { keptShared } : {}), ...(keptEdited.length ? { keptEdited } : {}), ...(keptText.length ? { keptText } : {}), ...(keptCode.length ? { keptCode } : {}), ...(keptHeld.length ? { keptHeld } : {}), ...(missingHeld.length ? { missingHeld } : {}), ...(opens === undefined ? {} : { opens }), notice: [agent === 'codex' ? s.codexTrust : s.localHostReview, ...(alreadyGone.length ? [s.setupAlreadyGone(alreadyGone.join(', '))] : [])].join(' '), privacy: s.codexPrivacy,
+    alreadyGone, ...(keptShared.length ? { keptShared } : {}), ...(keptEdited.length ? { keptEdited } : {}), ...(keptText.length ? { keptText } : {}), ...(keptCode.length ? { keptCode } : {}), ...(keptHeld.length ? { keptHeld } : {}), ...(missingHeld.length ? { missingHeld } : {}), ...(opens === undefined ? {} : { opens }), notice: [agent === 'codex' ? s.codexTrust : s.localHostReview, ...(redefined.length ? [s.codexRetrust(redefined.join(', '))] : []), ...(alreadyGone.length ? [s.setupAlreadyGone(alreadyGone.join(', '))] : [])].join(' '), privacy: s.codexPrivacy,
     capabilities: { ui: 'web-and-tui', progress: 'explicit-reports', lifecycle: lifecycleCapability(agent), turnBinding: agent === 'codex' || agent === 'cursor' || agent === 'openclaw' ? 'host-event-id' : 'unavailable-in-status-events', liveReply: false },
   }
   // setup-codex.mjs and its callers still read --codex-setup's JSON, so a person reaches its plain lines through the doctor's --plain.

@@ -66,6 +66,7 @@ export const ZH_CN: Strings = {
   codexTrustPreview: (n: number, file: string): string => `Codex：将信任看板的 ${n} 个 hooks，在 ${file} 中写入它们的 [hooks.state] 信任项。加上 --apply 再运行同一命令。`,
   codexTrustApplied: (n: number, file: string): string => `Codex：已信任看板的 ${n} 个 hooks，它们的 [hooks.state] 信任项在 ${file} 中。开始新的 Codex 会话。`,
   codexTrustNone: 'Codex：看板的 hooks 已受信任。开始新的 Codex 会话。',
+  codexRetrust: (events: string): string => `Codex：这次更新改了看板 ${events} hook 的定义，所以 Codex 会请你再信任一次看板的 hooks。`,
   codexPrivacy: '只保留 session、turn、状态及明确报告的任务摘要；不读对话记录，不保存 hook 的 prompt、工具输入或回复，不发送给其他模型。',
   codexDoctor: '检查文件、hook 定义与 hook 信任状态，不能证明实际触发；仍须在 CLI 和桌面版分别验收。',
   setupAlreadyGone: (files: string): string => `已不存在：${files}。`,

@@ -104,6 +104,7 @@ export const ZH_TW = {
   codexTrustPreview: (n: number, file: string): string => `Codex：將信任看板的 ${n} 個 hooks，在 ${file} 寫入它們的 [hooks.state] 信任項。加上 --apply 再執行同一命令。`,
   codexTrustApplied: (n: number, file: string): string => `Codex：已信任看板的 ${n} 個 hooks，它們的 [hooks.state] 信任項在 ${file}。開始新的 Codex 工作階段。`,
   codexTrustNone: 'Codex：看板的 hooks 已受信任。開始新的 Codex 工作階段。',
+  codexRetrust: (events: string): string => `Codex：這次更新改了看板 ${events} hook 的定義，所以 Codex 會請你再信任一次看板的 hooks。`,
   codexPrivacy: '只保留 session、turn、狀態及明確回報的任務摘要；不讀對話紀錄，不保存 hook 的 prompt、工具輸入或回覆，不傳送給其他模型。',
   codexDoctor: '檢查檔案、hook 定義與 hook 信任狀態，不能證明實際觸發；仍須在 CLI 和桌面版分別驗收。',
   setupAlreadyGone: (files: string): string => `已不存在：${files}。`,

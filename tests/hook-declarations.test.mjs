@@ -111,6 +111,7 @@ export const extractHookDeclarations = (shape, content) => {
           type: h.type,
           ...(h.name !== undefined ? { name: h.name } : {}),
           ...(h.timeout !== undefined ? { timeout: h.timeout } : {}),
+          ...(h.statusMessage !== undefined ? { statusMessage: h.statusMessage } : {}),
           command: h.command,
         })),
       }))
@@ -203,6 +204,20 @@ const assertAntigravityDeclWithStopWait = (label, expectedDecl, actualDecl) => {
   }
   const normalizedGroup = { ...actGroup, Stop: [actGroup.Stop[0]] }
   assertDeclarationsEqual(label, expectedDecl, { ...actualDecl, [key]: normalizedGroup })
+}
+
+// #1840: Codex's Stop hook waits up to 600 s for an answer pressed on the board, so it gets its final definition: a 610 s
+// timeout and a status line. Everything else about it, and every other Codex hook, matches 0.25.1. A change to a Codex hook's
+// definition makes every person trust the board's hooks again (tests/codex-local.test.mjs pins them all).
+const assertCodexDeclWithStopWait = (label, expectedDecl, actualDecl) => {
+  const stops = actualDecl.events?.Stop ?? []
+  const ours = stops.flatMap(group => group.hooks).filter(hook => hook.statusMessage !== undefined)
+  assert.equal(ours.length, 1, `${label}: one Codex Stop hook carries the status line`)
+  assert.equal(ours[0].timeout, 610, `${label}: the Codex Stop hook's timeout`)
+  assert.equal(ours[0].statusMessage, 'Agent Board: checking the board for an answer', `${label}: the Codex Stop hook's status line`)
+  const before = ({ statusMessage: _status, ...hook }) => ({ ...hook, timeout: 10 })
+  const restored = { ...actualDecl, events: { ...actualDecl.events, Stop: stops.map(group => ({ ...group, hooks: group.hooks.map(hook => hook.statusMessage === undefined ? hook : before(hook)) })) } }
+  assertDeclarationsEqual(label, expectedDecl, restored)
 }
 
 const assertDeclarationsEqual = (label, expectedDecl, actualDecl) => {
@@ -329,7 +344,7 @@ test('#1825: 0.25.2 /progress connect generated hook declarations match 0.25.1 a
       // 1) Addition into empty config
       const baseEmpty = b.edit('', false)
       const headEmpty = h.edit('', false)
-      const checkDecl = b.agent === 'antigravity' ? assertAntigravityDeclWithStopWait : assertDeclarationsEqual
+      const checkDecl = b.agent === 'antigravity' ? assertAntigravityDeclWithStopWait : b.agent === 'codex' ? assertCodexDeclWithStopWait : assertDeclarationsEqual
       checkDecl(`${ctx.name}/${b.agent}(${b.file}) empty add`, extractHookDeclarations(shape, baseEmpty), extractHookDeclarations(shape, headEmpty))
 
       // 2) Addition alongside foreign hooks & removal preserving foreign hooks (shared config targets)
@@ -455,7 +470,7 @@ test('#1825: 0.25.2 standalone setup generated hook declarations match 0.25.1 ac
   const headForeign = await runSuite(runCodexLocal, true)
 
   for (const agent of localAgents) {
-    const checkDecl = agent === 'antigravity' ? assertAntigravityDeclWithStopWait : assertDeclarationsEqual
+    const checkDecl = agent === 'antigravity' ? assertAntigravityDeclWithStopWait : agent === 'codex' ? assertCodexDeclWithStopWait : assertDeclarationsEqual
     checkDecl(`local/${agent} empty install`, baseEmpty.installed[agent], headEmpty.installed[agent])
     assertDeclarationsEqual(`local/${agent} empty remove`, baseEmpty.removed[agent], headEmpty.removed[agent])
     checkDecl(`local/${agent} foreign install`, baseForeign.installed[agent], headForeign.installed[agent])

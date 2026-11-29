@@ -632,7 +632,9 @@ describe('L4 time and scale', () => {
       // The budget is the host's own limit (HOOK_TIMEOUTS in hooks/hook-safety.ts), so a change
       // there fails here instead of leaving this check pointing at an old figure.
       assert.equal(HOOK_TIMEOUT_MS, hookTimeout('antigravity'))
-      assert.equal(hookTimeout('codex', 'Stop'), hookTimeout('codex', 'UserPromptSubmit'))
+      // Codex's Stop hook may wait up to 600 s for an answer pressed on the board (#1840), so its limit is the longer one; a
+      // Stop that does not wait, as every one timed here, keeps the same 3 s budget.
+      assert.ok(hookTimeout('codex', 'Stop') >= hookTimeout('codex', 'UserPromptSubmit'))
       const call = (world, event, payload) => hook(world, 'codex', event, { session_id: 'l4-big-file-session', cwd: world.root, ...payload })
       // The first call installs the hooks into the isolated home. It is not what is timed.
       for (const world of [small, big]) {

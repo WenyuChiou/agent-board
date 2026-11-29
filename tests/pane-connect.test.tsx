@@ -88,7 +88,8 @@ test('/progress connect hooks the installed agents into the pane once, keeps the
   expect(first.text).toContain('Gemini CLI 的設定檔讀不懂，沒有動它：/home/me/.gemini/settings.json')
   expect(world.files.get('/home/me/.claude/progress-report.sh')).toContain("dir='/home/me/.claude/progress-inbox'")
   const codex = JSON.parse(world.files.get('/home/me/.codex/hooks.json') ?? '{}')
-  expect(codex.hooks.Stop[0].hooks[0]).toEqual({ type: 'command', command: "sh '/home/me/.claude/progress-report.sh' codex turn || true", timeout: 10 })
+  // #1840: the Stop hook's final definition, a 610 s timeout for the wait on the board and its status line.
+  expect(codex.hooks.Stop[0].hooks[0]).toEqual({ type: 'command', command: "sh '/home/me/.claude/progress-report.sh' codex turn || true", timeout: 610, statusMessage: 'Agent Board: checking the board for an answer' })
   expect(codex.hooks.SessionEnd[0].hooks[0].command).toBe("sh '/home/me/.claude/progress-report.sh' codex end || true")
   expect(world.files.get('/home/me/.codex/AGENTS.md')).toBe(`# Mine\n\nUse tabs.\n\n${section}`)
   expect(world.files.get('/home/me/.gemini/settings.json')).toBe('{ // my comment\n "theme": "dark" }')
@@ -990,7 +991,7 @@ test('a changed hook of ours in Codex is still announced, since Codex asks to ap
   const seen = outside(on, world)
   await $.session.start({ cwd: '/work/persona_framework', surface: 'terminal', isInteractive: true })
   await settledSetup($, world)
-  expect(JSON.parse(world.files.get(ours) ?? '{}').hooks.Stop[0].hooks[0].timeout).toBe(10)
+  expect(JSON.parse(world.files.get(ours) ?? '{}').hooks.Stop[0].hooks[0].timeout).toBe(610)
   expect(seen.notified).toHaveLength(1)
   expect(seen.notified[0]).toContain('已自動接上：Codex。重開它們之後，每個回合都會出現在這裡。')
   expect(seen.notified[0]).toContain('尚未確認目前 Codex hook 的核准狀態。請檢查 /hooks；已有的受管理回報指示會保留。')

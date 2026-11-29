@@ -28,7 +28,8 @@ export const BUILD_VIEW_MS = 50
 export const INBOX_DRAIN_TURNS = 50
 // The plan's budget for one hook run. It equals the host's limit for Antigravity and for Codex's
 // prompt hook (HOOK_TIMEOUTS in hooks/hook-safety.ts). tests/e2e/l4-time.test.mjs asserts that, so
-// a change to the host limit fails there. Codex waits 10 s for its Stop hook. A host that gives up
+// a change to the host limit fails there. Codex waits 610 s for its Stop hook, which may wait for an answer
+// pressed on the board (#1840); a Stop that does not wait keeps this budget. A host that gives up
 // on a hook loses the event (#241).
 export const HOOK_TIMEOUT_MS = 3000
 // #241 (Expected) asks for "under 1 s on a 5 MB file". A loaded runner cannot time 1 s absolutely,

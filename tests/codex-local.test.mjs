@@ -1947,6 +1947,91 @@ test('setup accepts a UTF-8 BOM in existing Codex hooks without losing foreign d
   assert.deepEqual(readFileSync(credentials), credentialBytes)
 }))
 
+// The Codex hook definitions the installer writes, pinned (#1840). Codex asks the person to trust a hook again whenever its
+// definition changes: its command, its timeout or its status line. Changing anything below makes every person who uses the
+// board with Codex trust its hooks once more, so a change here is made on purpose, said in the release notes and in
+// docs/CODEX.md, and never to tune behavior: whether and how long a hook waits belongs in the script the command runs
+// (agent-board-hook.mjs and the board script), which may change freely. The board itself never writes Codex's trust.
+const CODEX_HOOK_DEFINITIONS = {
+  SessionStart: { timeout: 3 },
+  UserPromptSubmit: { timeout: 10 },
+  PermissionRequest: { timeout: 3 },
+  Stop: { timeout: 610, statusMessage: 'Agent Board: checking the board for an answer' },
+  Interrupt: { timeout: 3 },
+  SessionEnd: { timeout: 3 },
+  PostToolUse: { matcher: 'update_plan', timeout: 10 },
+}
+// The inline start-up code every one of those commands carries (hookBootstrap), with the install's home taken out.
+const CODEX_HOOK_BOOTSTRAP_SHA256 = '9062bcb757ef1887641d2f11879eb2772087734f82db862747f7f8ba6f38d3a2'
+// The words of a hook command as its shell reads them: "…" on Windows, '…' with '\'' for a quote elsewhere.
+const commandWords = command => {
+  const words = []
+  let at = 0
+  while (at < command.length) {
+    while (command[at] === ' ') at += 1
+    if (at >= command.length) break
+    let word = ''
+    while (at < command.length && command[at] !== ' ') {
+      const mark = command[at]
+      if (mark === '"' || mark === "'") {
+        const end = command.indexOf(mark, at + 1)
+        assert.ok(end > at, `an unclosed quote in ${command}`)
+        word += command.slice(at + 1, end)
+        at = end + 1
+      } else if (mark === '\\' && command[at + 1] === "'") { word += "'"; at += 2 }
+      else { word += mark; at += 1 }
+    }
+    words.push(word)
+  }
+  return words
+}
+
+test('the Codex hook definitions the installer writes stay exactly as pinned, so no update makes a person trust them again by accident', () => fixture(f => {
+  const applied = f.install('--apply')
+  assert.equal(applied.status, 0, applied.stderr)
+  const { hooks } = JSON.parse(readFileSync(f.hooks, 'utf8'))
+  assert.deepEqual(Object.keys(hooks), Object.keys(CODEX_HOOK_DEFINITIONS))
+  const local = text => text.split(f.home).join('<HOME>').replaceAll('\\', '/')
+  for (const [event, pinned] of Object.entries(CODEX_HOOK_DEFINITIONS)) {
+    const groups = hooks[event]
+    assert.equal(groups.length, 1, event)
+    const { matcher, timeout, statusMessage } = pinned
+    const [hook] = groups[0].hooks
+    // Key order too: Codex hashes the definition it reads.
+    assert.deepEqual(JSON.stringify(groups[0]), JSON.stringify({ ...(matcher === undefined ? {} : { matcher }), hooks: [{ type: 'command', command: hook.command, timeout, ...(statusMessage === undefined ? {} : { statusMessage }) }] }), event)
+    const words = commandWords(hook.command)
+    const bootstrap = /^eval\(Buffer\.from\('([A-Za-z0-9+/]+={0,2})','base64'\)\.toString\('utf8'\)\)$/.exec(words[3] ?? '')?.[1]
+    assert.ok(bootstrap, `${event}: ${hook.command}`)
+    const source = Buffer.from(bootstrap, 'base64').toString('utf8').split(JSON.stringify(f.home)).join('"<HOME>"')
+    assert.equal(createHash('sha256').update(source).digest('hex'), CODEX_HOOK_BOOTSTRAP_SHA256, `${event}: the inline start-up code changed`)
+    assert.deepEqual([words[0] === '' ? '' : '<NODE>', ...words.slice(1, 3), '<BOOTSTRAP>', ...words.slice(4).map(local)], [
+      '<NODE>', '--input-type=commonjs', '-e', '<BOOTSTRAP>', '<HOME>/.agent-board/agent-board-hook.mjs', '--hook-version', '1', '--hook-event', event,
+      event === 'PostToolUse' ? '--plan-event' : '--codex-event', '--agent', 'codex', '--progress-file', '<HOME>/.agent-board/progress.md',
+    ], event)
+  }
+}))
+
+// An install from before 0.25.2 trusted a Stop hook with a 10 s timeout and no status line; the update to the final
+// definition makes Codex ask once more, and the setup says why (#1840). The next update changes nothing and says nothing.
+test('an update that changes a Codex hook definition says Codex asks for trust once more, and only that once', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const record = join(f.root, 'install-codex.json')
+  const older = group => ({ hooks: [{ type: 'command', command: group.hooks[0].command, timeout: 10 }] })
+  const config = JSON.parse(readFileSync(f.hooks, 'utf8'))
+  f.save(f.hooks, `${JSON.stringify({ ...config, hooks: { ...config.hooks, Stop: [older(config.hooks.Stop[0])] } }, null, 2)}
+`)
+  const manifest = JSON.parse(readFileSync(record, 'utf8'))
+  f.save(record, `${JSON.stringify({ ...manifest, groups: { ...manifest.groups, Stop: older(manifest.groups.Stop) } }, null, 2)}
+`)
+  const updated = f.install('--apply')
+  assert.equal(updated.status, 0, updated.stderr)
+  assert.ok(updated.stdout.includes(EN.codexRetrust('Stop')), updated.stdout)
+  assert.equal(JSON.parse(readFileSync(f.hooks, 'utf8')).hooks.Stop[0].hooks[0].timeout, 610)
+  const again = f.install('--apply')
+  assert.equal(again.status, 0, again.stderr)
+  assert.ok(!again.stdout.includes(EN.codexRetrust('Stop')), again.stdout)
+}))
+
 test('setup preserves malformed BOM-prefixed Codex hooks when it refuses installation', () => fixture(f => {
   const original = Buffer.from('\uFEFF{"hooks":\r\n')
   f.save(f.hooks, original)
