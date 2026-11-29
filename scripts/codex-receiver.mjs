@@ -198,8 +198,9 @@ export const readCodexClients = () => process.platform === 'win32' ? readWindows
 // cannot be read; a helper that exits during a read is replaced once and asked again; a helper that cannot start sends this read
 // and every later one to a new PowerShell, as before. A helper that was stopped or replaced is never heard again, so its late
 // answer or exit changes nothing. close() stops the helper and every read after it is refused. Linux and macOS read as before.
+// `start` is how a helper is started (`spawn`); a test passes its own to reach the helper's process.
 const helperArgs = ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', '-']
-export const createCodexClientsReader = ({ platform = process.platform, shell = windowsShell(), args = helperArgs, limitMs = CLIENTS_LIMIT_MS, fallback = readWindowsClients, native = readCodexClients } = {}) => {
+export const createCodexClientsReader = ({ platform = process.platform, shell = windowsShell(), args = helperArgs, limitMs = CLIENTS_LIMIT_MS, fallback = readWindowsClients, native = readCodexClients, start = spawn } = {}) => {
   // `onSend` is told when this read's query goes out, after the reads before it: a caller's limit counts from there.
   const sendOf = options => { try { options?.onSend?.() } catch { /* The caller's own. */ } }
   if (platform !== 'win32') return { read: (why, options) => Promise.resolve().then(() => { sendOf(options); return native() }), close: () => undefined }
@@ -208,7 +209,7 @@ export const createCodexClientsReader = ({ platform = process.platform, shell = 
   const stop = one => { one.isDead = true; if (helper === one) helper = null; try { one.child.kill() } catch { /* Already gone. */ } }
   const begin = () => {
     let child
-    try { child = spawn(shell, args, { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'], env: childEnvironment(process.env) }) } catch { return null }
+    try { child = start(shell, args, { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'], env: childEnvironment(process.env) }) } catch { return null }
     const one = { child, out: '', isDead: false, wait: null }
     child.on('error', () => died(one))
     // A program that is not there has no process id: the reader goes back to a new PowerShell per read.
