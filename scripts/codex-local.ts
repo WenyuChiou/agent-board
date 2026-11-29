@@ -7,7 +7,7 @@ import { performance } from 'node:perf_hooks'
 import { pathToFileURL } from 'node:url'
 import { deflateRawSync, inflateRawSync } from 'node:zlib'
 import { installCommand, installContext } from './setup-command.mjs'
-import { isNewer, newestUse } from './setup-discovery.mjs'
+import { findOnPath, isNewer, newestUse } from './setup-discovery.mjs'
 import { blockClaimOf, blockHostOf, boardConfirmedReport, claimText, cleanAntigravityIdentity, codexClaimOf, codexEvent, codexEvents, codexReport, dropCodexBlock, folderProject, isLifecycleStep, limitReport, localAgentLifecycleStep, planReport, hookParentClaim, putCodexBlock, questionSteps, resolveAntigravityIdentity, seenClaimOf, sessionTitle, validateCodexReport } from '../hooks/codex'
 import type { AntigravityIdentity, CodexReport } from '../hooks/codex'
 import { hermesHome } from '../hooks/hermes-home'
@@ -505,13 +505,13 @@ export const codexDoctorOutput = (result: LocalPlan & {
   if (isPending) lines.push(words.pending)
   if (result.agent === 'codex' && result.installed) lines.push(result.hooksTrusted === true ? words.trusted : result.hooksTrusted === false ? words.untrusted : words.trustUnknown)
   lines.push(s.codexDoctor)
-  if (isCodexMissing && result.agent === 'codex' && result.installed && result.hooksTrusted !== true && !result.conflicts.length && !isPending) lines.push(words.trust)
   lines.push(result.conflicts.length ? words.review(command)
     : !hasHook ? words.setup(command)
     : isOutdated ? words.outdatedNext
     : isPending ? words.skill(host)
-    // --codex-trust works only on an installed Codex, not on one the connector hooked.
-    : result.agent === 'codex' && result.installed && result.hooksTrusted !== true ? trustCommand ? words.trustRun(trustCommand) : words.trust
+    // --codex-trust works only on an installed Codex, not on one the connector hooked. With Codex not found, finding it
+    // and the trust command are one step, on one line (#1800).
+    : result.agent === 'codex' && result.installed && result.hooksTrusted !== true ? trustCommand ? (isCodexMissing ? words.trustMissing(trustCommand, s.setupSummary.codexPath) : words.trustRun(trustCommand)) : words.trust
     : words.verify(host))
   return `${lines.join('\n')}\n`
 }
@@ -948,8 +948,12 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   }, quote, (program, argv, isRunnable) => {
     if (!isRunnable) {
       // A missing-host placeholder stays visible and last even if its context needs code-point quoting.
+      // The part before it reads as words when it can, as a runnable command does (#1800): the code points only for a path that needs them.
       const at = argv.indexOf(nextMode)
-      return `${boardRun(program, argv.slice(0, at))} ${argv.slice(at).map(arg => /^[\w.:=/-]+$/.test(arg) ? arg : quote(arg)).join(' ')}`
+      const head = argv.slice(0, at)
+      const shown = (arg: string): string => /^[\w.:=/-]+$/.test(arg) ? arg : quote(arg)
+      const start = head.some(arg => /["`$%!\\\r\n]/.test(arg)) ? boardRun(program, head) : [boardRun(program), ...head.map(shown)].join(' ')
+      return `${start} ${argv.slice(at).map(shown).join(' ')}`
     }
     const rest = argv
       // A Codex path a person can read: Windows takes forward slashes, and they need no code points.
@@ -2230,6 +2234,21 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     for (let folder = dirname(file); folder !== dirname(folder) && folder !== home && !isBelow(home, folder) && !existsSync(folder); folder = dirname(folder)) createdDirs.add(folder)
   }
   const createdConfig = hasNativeConfig && (initial(nativeConfig) === null || loaded.createdConfig === true)
+  // A new record keeps the newest use's version however it was set up (Settings, or this script's own setup), as setup
+  // writes it, so an update does not ask about a use the install has had from the start. An existing higher record
+  // version stays put (#1812), and an older record without one keeps none.
+  const suppliedVersion = flag('--setup-version')
+  const setupVersion = suppliedVersion !== undefined
+    ? (typeof loaded.version === 'string' && isNewer(loaded.version, suppliedVersion) ? loaded.version : suppliedVersion)
+    : (typeof loaded.version === 'string' ? loaded.version : initial(manifestFile) === null ? newestUse : undefined)
+  // A kept /board file keeps its record entry, so it still goes as setup wrote it once the script is taken (#1698).
+  const manifestText = (approval: { approved?: boolean }): string => `${JSON.stringify({ files: Object.fromEntries([...Object.entries(files).flatMap(([file, text]) => !keptFiles.has(file) ? [[file, hash(text)]] : manifest.files[file] === undefined ? [] : [[file, manifest.files[file]]]), ...keptBoards.flatMap(file => manifest.files[file] === undefined ? [] : [[file, manifest.files[file]]])]), groups, foreignGroups, progress, ...(config === '' ? {} : { config }), ...(createdConfig ? { createdConfig: true } : {}), ...(createdDirs.size ? { createdDirs: [...createdDirs].sort() } : {}), ...(setupVersion === undefined ? {} : { version: setupVersion }), ...approval }, null, 2)}\n`
+  // Whether the record itself is rewritten, decided from the record as the plan found it, before any Codex starts:
+  // an approval an update's trust read adds is the update's own, so it does not count here. A repair that only
+  // rewrites the record — compacted JSON, or a missing final newline — reads no trust through a program found
+  // on PATH, as a repair with other pending changes reads none (round-4 P1, #1806).
+  const approvalBeforeRead = agent !== 'codex' && agent !== 'hermes' ? {} : loaded.approved === true || args.includes('--hooks-approved') ? { approved: true } : loaded.approved === false || initial(manifestFile) === null && flag('--setup-version') !== undefined ? { approved: false } : {}
+  const isRecordRewrite = remove ? initial(manifestFile) !== null : initial(manifestFile) !== manifestText(approvalBeforeRead)
   // Whether the host trusts the board's hooks now, as an update reads it before it asks (#1314): Hermes from its trust
   // file, Codex from Codex itself, never from config.toml. A Codex setup cannot ask is 'unknown', never trusted.
   const hermesTrust = (): boolean | 'unknown' => {
@@ -2239,23 +2258,37 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     return approvals === null ? 'unknown' : recordedHooks.length > 0 && wanted.every(([event, command]) => approvals.list.some(entry => entry.event === event && entry.command === command))
   }
   let trustNow: boolean | 'unknown' | undefined
-  if (isUpdate && !args.includes('--apply') && (agent === 'codex' || agent === 'hermes') && initial(manifestFile) !== null) {
-    const executable = flag('--codex-bin')
+  // A plain setup preview asks the same of Codex (--read-trust, #1799), so its next steps name the trust step only when needed.
+  // A plan setup skips for a conflict is never asked about: setup did not start Codex for one before.
+  const isTrustRead = isUpdate || !remove && agent === 'codex' && args.includes('--read-trust') && conflicts.length === 0
+  if (isTrustRead && !args.includes('--apply') && (agent === 'codex' || agent === 'hermes') && initial(manifestFile) !== null) {
+    // A preview reads Codex's trust only through a path the person named, or through a Codex found on PATH when the
+    // whole plan writes nothing: an unchanged install, where the doctor already started one. A repair that only
+    // rewrites the record counts as writing: the record is added to the plan below, after this read, so the gate
+    // checks it above, before any Codex starts (round-4 P1, #1806). With pending changes and no named path there
+    // is no read, so the trust step stays: starting a PATH-found program before the person's yes, for a repair,
+    // is the round-3 P1 (#1806). An update always names its Codex, so its read is unchanged. The well-known-location
+    // discovery runs only for a plain preview: in an update it would return a trust the approval step cannot run,
+    // since setup never learns the path (round-4 P1, #1806; Greptile, "Update promises an unavailable approval").
+    // The doctor's discovery accepts only an npm-shaped codex.cmd; an unchanged install reads through any Codex on
+    // PATH, as setup's --codex-bin pass-through did before this change — a plain codex.cmd shim answers the read,
+    // and without the fallback the preview lists the approval and asks again (#1806, Windows CI).
+    let discovered: string | undefined
+    if (agent === 'codex' && changes.length === 0 && !isRecordRewrite) {
+      if (!isUpdate) {
+        try { discovered = discoverCodexBinary() } catch { discovered = undefined }
+      }
+      if (discovered === undefined) discovered = findOnPath(['codex'], ['.exe', '.cmd', '.ps1'])
+    }
+    const executable = flag('--codex-bin') ?? discovered
     try { trustNow = agent === 'hermes' ? hermesTrust() : executable ? (await trustCodex(executable, config, Object.fromEntries(Object.entries(manifest.groups).filter(([event]) => !removedByPerson.has(event))), false)).hooks.every(hook => hook.trust === 'trusted') : 'unknown' } catch { trustNow = 'unknown' }
   }
   // Whether this board approved the hooks before, so an update tells an approval the person revoked from one never given
   // (#1314). A record from before this field says neither, and an update treats that as revoked.
-  const isApproved = loaded.approved === true || args.includes('--hooks-approved') || trustNow === true
+  // Only an update records the trust it read; a preview's read changes no record.
+  const isApproved = loaded.approved === true || args.includes('--hooks-approved') || isUpdate && trustNow === true
   const approval = agent !== 'codex' && agent !== 'hermes' ? {} : isApproved ? { approved: true } : loaded.approved === false || initial(manifestFile) === null && flag('--setup-version') !== undefined ? { approved: false } : {}
-  // A new record keeps the newest use's version however it was set up (Settings, or this script's own setup), as setup
-  // writes it, so an update does not ask about a use the install has had from the start. An existing higher record
-  // version stays put (#1812), and an older record without one keeps none.
-  const suppliedVersion = flag('--setup-version')
-  const setupVersion = suppliedVersion !== undefined
-    ? (typeof loaded.version === 'string' && isNewer(loaded.version, suppliedVersion) ? loaded.version : suppliedVersion)
-    : (typeof loaded.version === 'string' ? loaded.version : initial(manifestFile) === null ? newestUse : undefined)
-  // A kept /board file keeps its record entry, so it still goes as setup wrote it once the script is taken (#1698).
-  const nextManifest = `${JSON.stringify({ files: Object.fromEntries([...Object.entries(files).flatMap(([file, text]) => !keptFiles.has(file) ? [[file, hash(text)]] : manifest.files[file] === undefined ? [] : [[file, manifest.files[file]]]), ...keptBoards.flatMap(file => manifest.files[file] === undefined ? [] : [[file, manifest.files[file]]])]), groups, foreignGroups, progress, ...(config === '' ? {} : { config }), ...(createdConfig ? { createdConfig: true } : {}), ...(createdDirs.size ? { createdDirs: [...createdDirs].sort() } : {}), ...(setupVersion === undefined ? {} : { version: setupVersion }), ...approval }, null, 2)}\n`
+  const nextManifest = manifestText(approval)
   if (remove ? initial(manifestFile) !== null : initial(manifestFile) !== nextManifest) changes.push({ file: manifestFile, action: remove ? 'remove' : initial(manifestFile) === null ? 'create' : 'update' })
   if (remove && agent === 'antigravity' && initial(sidecarRecord) !== null) changes.push({ file: sidecarRecord, action: 'remove' })
   if (remove && listOf(ownList) !== null) changes.push({ file: pendingFile(agent), action: 'remove' })
@@ -2309,8 +2342,12 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     hooks: [...new Set([...wasHooks.keys(), ...nowHooks.keys()])].filter(event => !isSame(wasHooks.get(event) ?? [], nowHooks.get(event) ?? [])).map(event => ({ event, before: wasHooks.get(event) ?? [], after: nowHooks.get(event) ?? [] })),
     loaded: changes.filter(change => change.action !== 'remove' && Object.hasOwn(files, change.file) && !isTextFile(change.file) && !change.file.endsWith('.new')).map(change => change.file),
   }
+  // What a plain preview read (#1799): Codex trusts the hooks now and this plan leaves their definitions as they are, so the
+  // trust holds after the apply. A plan that rewrites hooks.json gives Codex definitions it has not seen: that is unknown.
+  const previewTrust = isUpdate || trustNow === undefined ? undefined
+    : trustNow === true ? (changes.some(change => change.file === nativeConfig) ? 'unknown' : 'kept') : trustNow === false ? 'untrusted' : 'unknown'
   const plan = {
-    mode: remove ? 'remove' : 'install', agent, progress, data: root, changes, conflicts, ...(update === undefined ? {} : { update }),
+    mode: remove ? 'remove' : 'install', agent, progress, data: root, changes, conflicts, ...(update === undefined ? {} : { update }), ...(previewTrust === undefined ? {} : { previewTrust }),
     alreadyGone, ...(keptShared.length ? { keptShared } : {}), ...(keptEdited.length ? { keptEdited } : {}), ...(keptText.length ? { keptText } : {}), ...(keptCode.length ? { keptCode } : {}), ...(keptHeld.length ? { keptHeld } : {}), ...(missingHeld.length ? { missingHeld } : {}), ...(opens === undefined ? {} : { opens }), notice: [agent === 'codex' ? s.codexTrust : s.localHostReview, ...(alreadyGone.length ? [s.setupAlreadyGone(alreadyGone.join(', '))] : [])].join(' '), privacy: s.codexPrivacy,
     capabilities: { ui: 'web-and-tui', progress: 'explicit-reports', lifecycle: lifecycleCapability(agent), turnBinding: agent === 'codex' || agent === 'cursor' || agent === 'openclaw' ? 'host-event-id' : 'unavailable-in-status-events', liveReply: false },
   }

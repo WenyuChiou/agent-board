@@ -5075,7 +5075,8 @@ test('a completed prompt survives watchdog cancellation before its trap is ready
     const receipts = readdirSync(inbox)
     assert.equal(receipts.length, 1, 'only the completed receipt remains, not owned temporary files')
     assert.ok(receipts[0].endsWith('.json'))
-    assert.equal(readFileSync(join(inbox, receipts[0]), 'utf8'), payload)
+    // The classifier exited 17, so the turn file is the metadata fallback, not the prompt (#1452).
+    assert.equal(readFileSync(join(inbox, receipts[0]), 'utf8'), JSON.stringify({ session_id: 'synthetic-cancellation' }))
     assert.equal(existsSync(join(f.root, 'hook-errors.log')), false)
   } finally {
     for (const file of [watcherPid, sleeperPid]) if (existsSync(file)) await stopReporter(Number(readFileSync(file, 'utf8')))
@@ -5465,6 +5466,147 @@ for (const [index, { key = 'session_id', payload, kept, isBoard = false }] of ti
     }
   }))
 }
+
+// With no classifier receipt the prompt reporter saves the metadata fallback, never the prompt's words (#1452).
+// Case 0 has no Node on PATH; cases 1 and 2 run the real Node, stopped by a preload before the classifier
+// runs: exit 1, or exit 0 having printed nothing.
+const noReceiptEnv = (f, index) => {
+  const env = { ...f.env }
+  for (const key of Object.keys(env)) if (key.toLowerCase() === 'path') delete env[key]
+  if (index === 0) {
+    if (process.platform === 'win32') env.PATH = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32')
+    else {
+      // PATH as it was, but each folder holding Node is swapped for links to its other programs.
+      env.PATH = (f.env.PATH ?? process.env.PATH ?? '').split(delimiter).map((folder, at) => {
+        if (!existsSync(join(folder, 'node'))) return folder
+        const tools = join(f.home, `tools without node ${at}`)
+        mkdirSync(tools, { recursive: true })
+        for (const name of readdirSync(folder)) if (name !== 'node') symlinkSync(join(folder, name), join(tools, name))
+        return tools
+      }).join(delimiter)
+    }
+    return env
+  }
+  const preload = join(f.home, `no-receipt-${index}.cjs`)
+  f.save(preload, index === 1 ? 'process.exit(1)\n' : 'process.exit(0)\n')
+  return { ...env, PATH: f.env.PATH ?? process.env.PATH, NODE_OPTIONS: `--require ${JSON.stringify(preload.replaceAll('\\', '/'))}` }
+}
+const powershellPath = () => join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+const runWithoutReceipt = async (f, index, payload) => {
+  const isWindows = process.platform === 'win32'
+  const inbox = join(f.root, 'progress-inbox'), script = join(f.root, isWindows ? 'progress-report.ps1' : 'progress-report.sh')
+  f.save(script, isWindows ? reporterPs1() : reporterSh(inbox))
+  rmSync(join(f.root, 'hook-errors.log'), { force: true })
+  const out = await nativeProcess(isWindows ? powershellPath() : '/bin/sh',
+    isWindows ? ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, 'codex', 'prompt'] : [script, 'codex', 'prompt'],
+    noReceiptEnv(f, index), JSON.stringify(payload))
+  assert.equal(out.error, undefined, hookFailure(out))
+  assert.equal(out.status, 0, hookFailure(out))
+  return readdirSync(inbox).filter(name => !name.startsWith('.'))
+}
+for (const [reporter, isWindowsReporter] of [['sh', false], ['PowerShell', true]]) {
+  for (const index of [0, 1, 2]) {
+    test(`the ${reporter} reporter saves the metadata fallback and none of the prompt's words when no Node is found, the classifier exits with an error, or it prints nothing, case ${index}`,
+      { skip: (process.platform === 'win32') !== isWindowsReporter }, () => fixture(async f => {
+        const session = `synthetic-no-receipt-${index}`
+        const files = await runWithoutReceipt(f, index, { session_id: session, cwd: '/synthetic/project', prompt: 'SECRET-PROMPT-WORDS open the board' })
+        assert.equal(files.length, 1, `${files.join(', ')} ${hookLog(f)}`)
+        assert.ok(files[0].endsWith('.json'), files[0])
+        const body = readFileSync(join(f.root, 'progress-inbox', files[0]), 'utf8')
+        assert.doesNotMatch(body, /SECRET-PROMPT-WORDS/)
+        assert.deepEqual(JSON.parse(body), { session_id: session, cwd: '/synthetic/project', board_request: true })
+      }))
+  }
+}
+
+test('a prompt with no session id and no classifier receipt leaves no turn file and logs INCOMPLETE_INPUT', () => fixture(async f => {
+  for (const index of [0, 1, 2]) {
+    const files = await runWithoutReceipt(f, index, { cwd: '/synthetic/project', prompt: 'SECRET-PROMPT-WORDS open the board' })
+    assert.deepEqual(files.filter(name => name.endsWith('.json')), [], `case ${index}`)
+    for (const name of files) assert.doesNotMatch(readFileSync(join(f.root, 'progress-inbox', name), 'utf8'), /SECRET-PROMPT-WORDS/, name)
+    assert.match(hookLog(f), /INCOMPLETE_INPUT/, `case ${index}`)
+  }
+}))
+
+for (const isWindows of [false, true]) test(`the ${isWindows ? 'PowerShell' : 'sh'} reporter logs REPORTER_FAILED and saves no prompt when its no-receipt fallback cannot be saved`, { skip: isWindows !== (process.platform === 'win32') }, () => fixture(async f => {
+  const inbox = join(f.root, 'progress-inbox'), script = join(f.root, isWindows ? 'progress-report.ps1' : 'progress-report.sh')
+  const preload = join(f.home, 'failing-classifier.cjs')
+  f.save(preload, 'process.exit(1)\n')
+  const env = { ...f.env, NODE_OPTIONS: `--require ${JSON.stringify(preload.replaceAll('\\', '/'))}` }
+  let source = isWindows ? reporterPs1() : reporterSh(inbox)
+  if (isWindows) {
+    const anchor = '      # No classifier receipt'
+    assert.equal(source.split(anchor).length, 2, 'no-receipt fallback anchor must be unique')
+    source = source.replace(anchor, () => "      throw 'SYNTHETIC_FALLBACK_FAILURE'\n" + anchor)
+  } else {
+    const mv = spawnSync('/bin/sh', ['-c', 'command -v mv'], { encoding: 'utf8' })
+    assert.equal(mv.status, 0, mv.stderr)
+    const tools = join(f.home, 'tools'), shim = join(tools, 'mv')
+    const quote = value => `'${value.replaceAll("'", "'\\''")}'`
+    f.save(shim, `#!/bin/sh\nfor arg do case "$arg" in *.fallback) exit 1 ;; esac; done\nexec ${quote(mv.stdout.trim())} "$@"\n`)
+    chmodSync(shim, 0o700)
+    env.PATH = `${tools}${delimiter}${env.PATH}`
+  }
+  f.save(script, source)
+  const args = isWindows ? ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, 'codex', 'prompt'] : [script, 'codex', 'prompt']
+  const out = await nativeProcess(isWindows ? powershellPath() : '/bin/sh', args, env, JSON.stringify({ session_id: 'synthetic-failed-no-receipt', prompt: 'SECRET-PROMPT-WORDS' }))
+  assert.equal(out.error, undefined, hookFailure(out))
+  assert.equal(out.status, 0, hookFailure(out))
+  assert.deepEqual(readdirSync(inbox), [])
+  const log = hookLog(f)
+  assert.match(log, /REPORTER_FAILED/)
+  assert.doesNotMatch(log, /SECRET-PROMPT-WORDS|REPORTER_TIMEOUT/)
+}))
+
+// The sh watchdog can fire as a failed classifier exits, or after it exited and before the move: either way one
+// metadata fallback, written once (guards, as on main).
+const failedClassifierAtWatchdog = async (f, patch) => {
+  const inbox = join(f.root, 'progress-inbox'), script = join(f.root, 'progress-report.sh'), tools = join(f.home, 'tools')
+  f.save(script, patch(reporterSh(inbox)))
+  // A stand-in Node marks the reporter's own timeout file, as the watchdog does, and exits 1 without a receipt.
+  f.save(join(tools, 'node'), '#!/bin/sh\nreceipt=$(readlink /proc/$$/fd/1)\n[ -z "$MARK_TIMEOUT" ] || printf 1 > "${receipt%.receipt}.timeout"\nexit 1\n')
+  chmodSync(join(tools, 'node'), 0o700)
+  return { inbox, tools, script }
+}
+test('a classifier that fails as the sh watchdog fires leaves one metadata fallback and one REPORTER_TIMEOUT', { skip: process.platform !== 'linux' }, () => fixture(async f => {
+  const { inbox, tools, script } = await failedClassifierAtWatchdog(f, source => source)
+  const out = await nativeProcess('/bin/sh', [script, 'codex', 'prompt'], { ...f.env, MARK_TIMEOUT: '1', PATH: `${tools}${delimiter}${f.env.PATH}` }, JSON.stringify({ session_id: 'synthetic-watchdog-exit', prompt: 'SECRET-PROMPT-WORDS' }))
+  assert.equal(out.status, 0, hookFailure(out))
+  const files = readdirSync(inbox)
+  assert.equal(files.length, 1, files.join(', '))
+  assert.equal(readFileSync(join(inbox, files[0]), 'utf8'), JSON.stringify({ session_id: 'synthetic-watchdog-exit' }))
+  const log = hookLog(f)
+  assert.equal(log.match(/REPORTER_TIMEOUT/g)?.length, 1, log)
+  assert.doesNotMatch(log, /REPORTER_FAILED|SECRET-PROMPT-WORDS/)
+}))
+test('an sh watchdog signal between a failed classifier and the move still leaves one metadata fallback', { skip: process.platform !== 'linux' }, () => fixture(async f => {
+  const stop = 'kill "$watcher"; wait "$watcher"; watcher=\'\''
+  const { inbox, tools, script } = await failedClassifierAtWatchdog(f, source => {
+    assert.equal(source.split(stop).length, 2, 'watcher stop anchor must be unique')
+    return source.replace(stop, () => `${stop}\nkill -ALRM $$`)
+  })
+  const out = await nativeProcess('/bin/sh', [script, 'codex', 'prompt'], { ...f.env, PATH: `${tools}${delimiter}${f.env.PATH}` }, JSON.stringify({ session_id: 'synthetic-watchdog-late', prompt: 'SECRET-PROMPT-WORDS' }))
+  assert.equal(out.status, 0, hookFailure(out))
+  const files = readdirSync(inbox)
+  assert.equal(files.length, 1, files.join(', '))
+  assert.equal(readFileSync(join(inbox, files[0]), 'utf8'), JSON.stringify({ session_id: 'synthetic-watchdog-late' }))
+  assert.doesNotMatch(hookLog(f), /REPORTER_FAILED|SECRET-PROMPT-WORDS/)
+}))
+test('a PowerShell classifier that fails after the reporter\'s time is used up saves the metadata fallback and logs REPORTER_TIMEOUT', { skip: process.platform !== 'win32' }, () => fixture(async f => {
+  const inbox = join(f.root, 'progress-inbox'), script = join(f.root, 'progress-report.ps1'), preload = join(f.home, 'late-failing-classifier.cjs')
+  f.save(script, reporterPs1())
+  f.save(preload, `setTimeout(() => process.exit(1), ${HOOK_INPUT_TIMEOUT + 500})\n`)
+  const env = { ...f.env, NODE_OPTIONS: `--require ${JSON.stringify(preload.replaceAll('\\', '/'))}` }
+  const out = await nativeProcess(powershellPath(), ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, 'codex', 'prompt'], env,
+    JSON.stringify({ session_id: 'synthetic-late-failure', prompt: 'SECRET-PROMPT-WORDS' }), callback => setTimeout(callback, 30000))
+  assert.equal(out.status, 0, hookFailure(out))
+  const files = readdirSync(inbox).filter(name => name.endsWith('.json'))
+  assert.equal(files.length, 1, files.join(', '))
+  assert.deepEqual(JSON.parse(readFileSync(join(inbox, files[0]), 'utf8')), { session_id: 'synthetic-late-failure' })
+  const log = hookLog(f)
+  assert.match(log, /REPORTER_TIMEOUT/)
+  assert.doesNotMatch(log, /REPORTER_FAILED|SECRET-PROMPT-WORDS/)
+}))
 
 test('a classifier interrupted while publishing its PID marker still proves its owned process exited', { skip: process.platform !== 'win32' }, t => fixture(async f => {
   const script = join(f.root, 'progress-report.ps1'), pidFile = join(f.home, 'classifier.pid')
