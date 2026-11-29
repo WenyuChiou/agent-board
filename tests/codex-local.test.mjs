@@ -1428,6 +1428,49 @@ test('a Codex Stop against an older board claims nothing', async () => stopFixtu
   } finally { await new Promise(done => server.close(done)) }
 }))
 
+test('a hook turn start against a board that refuses a claim\'s name says to restart the board, in each language', async () => mailboxFixture(async f => {
+  const { createServer } = await import('node:http')
+  const nameless = []
+  // A board started before claims had names refuses the name; one that answered a take without it would hand over a claim
+  // that cannot go back (#1638).
+  const server = createServer(async (req, res) => {
+    let body = ''
+    for await (const chunk of req) body += chunk
+    const parsed = JSON.parse(body || '{}')
+    res.setHeader('content-type', 'application/json')
+    if (parsed.ref !== undefined) { res.statusCode = 400; res.end(JSON.stringify({ error: 'UNKNOWN_FIELD' })); return }
+    if (req.url.endsWith('mailbox-turn')) nameless.push(parsed)
+    res.end(JSON.stringify(req.url.endsWith('mailbox-turn') ? { message: { ...f.state().messages[0], nonce: 'abcdef', status: 'uncertain' } } : { ok: true }))
+  })
+  await new Promise(done => server.listen(0, '127.0.0.1', done))
+  try {
+    f.seed()
+    writeFileSync(join(f.directory, 'server.lock'), String(process.pid))
+    writeFileSync(join(f.directory, 'server.owner'), JSON.stringify({ pid: process.pid, url: `http://127.0.0.1:${server.address().port}/?t=synthetic-token` }))
+    const lines = {
+      'en_US.UTF-8': 'board: the running board is older than this install; restart it to receive messages\n',
+      'zh_TW.UTF-8': 'board: 執行中的看板比這次安裝的版本舊；重新啟動看板才能收到訊息\n',
+      'zh_CN.UTF-8': 'board: 运行中的看板比这次安装的版本旧；重新启动看板才能收到消息\n',
+    }
+    for (const [LANG, line] of Object.entries(lines)) {
+      // The board answers in this process, so the hook runs as a child that does not block it.
+      const result = await new Promise(done => {
+        const child = spawn(process.execPath, [f.script, '--home', f.home, '--data-dir', f.root, '--progress-file', f.progress, '--agent', 'codex', '--codex-event'], { cwd: f.home, env: { ...f.env, LANG }, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })
+        let stdout = '', stderr = ''
+        child.stdout.on('data', chunk => { stdout += chunk })
+        child.stderr.on('data', chunk => { stderr += chunk })
+        child.once('close', status => done({ status, stdout, stderr }))
+        child.stdin.end(JSON.stringify({ session_id: session, hook_event_name: 'UserPromptSubmit', turn_id: 'mailbox-turn' }))
+      })
+      assert.equal(result.status, 0, result.stderr)
+      assert.ok(!result.stdout.includes('Synthetic mailbox payload'), LANG)
+      assert.equal(result.stderr, line, LANG)
+      assert.deepEqual(nameless, [], LANG)
+      assert.equal(f.state().messages[0].status, 'queued', LANG)
+    }
+  } finally { await new Promise(done => server.close(done)) }
+}))
+
 test('a Codex Stop whose progress write is queued hands nothing over', async () => stopFixture(async f => {
   const lock = `${f.progress}.agent-board-lock`
   f.save(lock, 'held by another process')
@@ -10949,24 +10992,13 @@ test('a DeepSeek take whose connection to the board is cut asks again within its
   mkdirSync(f.directory, { recursive: true })
   f.save(join(f.directory, 'server.lock'), String(process.pid))
   // cuts: takes cut; isAllCut: every request cut, the hand-back too; isHanging: takes never answered; late: the first cut waits;
-  // isOlder: a board from before named claims (a named take refused, an unnamed one cut); isLong: an answer too long to read.
-  let seen = [], cuts = 0, isAllCut = false, isHanging = false, late = 0, asked = [], isOlder = false, isLong = false
+  // isLong: an answer too long to read.
+  let seen = [], cuts = 0, isAllCut = false, isHanging = false, late = 0, asked = [], isLong = false
   const board = createServer((req, res) => {
     seen.push(req.url.split('?')[0].split('/').at(-1))
     const isTake = req.url.startsWith('/api/messages/mailbox-turn')
     if (isTake) asked.push(Date.now())
     if (isAllCut) { req.socket.destroy(); return }
-    if (isTake && isOlder) {
-      let body = ''
-      req.on('data', chunk => { body += chunk })
-      req.on('end', () => {
-        if (JSON.parse(body).ref === undefined) { req.socket.destroy(); return }
-        res.statusCode = 400
-        res.setHeader('content-type', 'application/json')
-        res.end(JSON.stringify({ error: 'UNKNOWN_FIELD' }))
-      })
-      return
-    }
     if (isTake && isLong) { res.setHeader('content-type', 'application/json'); res.end('x'.repeat(70_000)); return }
     if (isTake && isHanging) return
     if (isTake && cuts > 0) {
@@ -11041,17 +11073,6 @@ test('a DeepSeek take whose connection to the board is cut asks again within its
     assert.match(slow.stderr, /ECONNRESET/)
     assert.ok(asked.length > 1 && asked.at(-1) - asked[0] < 5000, asked.map(at => at - asked[0]).join(' '))
 
-    // A board from before named claims: its unnamed take is cut, and a claim with no name cannot be handed back, so the
-    // error is reported at once, not asked again.
-    seen = []
-    isOlder = true
-    const older = await take()
-    isOlder = false
-    assert.notEqual(older.status, 0)
-    assert.equal(older.stdout, '')
-    assert.match(older.stderr, /ECONNRESET/)
-    assert.deepEqual(seen, ['mailbox-turn', 'mailbox-turn'])
-
     // An answer too long to read is ended by the take itself: deferred, as before #1631, and not asked again.
     seen = []
     isLong = true
@@ -11060,6 +11081,45 @@ test('a DeepSeek take whose connection to the board is cut asks again within its
     assert.equal(long.status, 0, long.stderr)
     assert.deepEqual(JSON.parse(long.stdout.trim().split(/\r?\n/).pop()), { watch: f.directory, message: null, deferred: true })
     assert.deepEqual(seen, ['mailbox-turn', 'mailbox-release'])
+  } finally {
+    board.closeAllConnections()
+    await new Promise(done => board.close(done))
+  }
+}))
+
+test('a DeepSeek take on a board started before claims had names asks once and exits with BOARD_OLDER', () => mailboxFixture(async f => {
+  const { createServer } = await import('node:http')
+  mkdirSync(f.directory, { recursive: true })
+  f.save(join(f.directory, 'server.lock'), String(process.pid))
+  // A board from before named claims refuses the name; a take without one is cut, so a claim it made could not go back (#1638).
+  const seen = []
+  const board = createServer((req, res) => {
+    let body = ''
+    req.on('data', chunk => { body += chunk })
+    req.on('end', () => {
+      const parsed = JSON.parse(body || '{}')
+      seen.push([req.url.split('?')[0].split('/').at(-1), parsed.ref !== undefined])
+      if (parsed.ref === undefined) { req.socket.destroy(); return }
+      res.statusCode = 400
+      res.setHeader('content-type', 'application/json')
+      res.end(JSON.stringify({ error: 'UNKNOWN_FIELD' }))
+    })
+  })
+  try {
+    await new Promise(done => board.listen(0, '127.0.0.1', done))
+    f.save(join(f.directory, 'server.owner'), JSON.stringify({ pid: process.pid, url: `http://127.0.0.1:${board.address().port}/?t=synthetic` }))
+    const older = await new Promise(done => {
+      const child = spawn(process.execPath, [f.script, '--home', f.home, '--data-dir', f.root, '--progress-file', f.progress, '--agent', 'deepseek', '--mailbox', 'take', '--session', 'deepseek-old-session'], { cwd: f.home, env: f.env, windowsHide: true })
+      let stdout = '', stderr = ''
+      child.stdout.on('data', chunk => { stdout += chunk })
+      child.stderr.on('data', chunk => { stderr += chunk })
+      const timer = setTimeout(() => child.kill(), 15000)
+      child.on('close', status => { clearTimeout(timer); done({ status, stdout, stderr }) })
+    })
+    assert.notEqual(older.status, 0)
+    assert.equal(older.stdout, '')
+    assert.match(older.stderr, /BOARD_OLDER/)
+    assert.deepEqual(seen, [['mailbox-turn', true]])
   } finally {
     board.closeAllConnections()
     await new Promise(done => board.close(done))

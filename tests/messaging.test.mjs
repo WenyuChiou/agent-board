@@ -996,31 +996,67 @@ test('a hook that stops waiting after a running board claimed its message hands 
   } finally { if (server) await new Promise(done => server.close(done)); hub?.close(); rmSync(dir, { recursive: true, force: true }) }
 })
 
-test('a hook still takes its mailbox message from a running board started before claims had names', async () => {
+// A board from before #990 refuses the claim's name, as its field check does. A take without a name is recorded, then
+// answered by the store (`answer`), cut (`cut`) or never answered (`hang`); a take must never send one (#1638).
+const olderBoard = async (dir, unnamed) => {
+  const hub = createMessaging(dir)
+  const now = Date.now()
+  hub.act('mailbox-turn', { agent: 'codex', session: 'mailbox-session', surface: 'CLI' }, now)
+  hub.act('send', { id: 'mailbox-old-board', target: mailboxId('codex', 'mailbox-session'), turn: 'session', text: 'old board' }, now)
+  const nameless = []
+  const server = createServer(async (req, res) => {
+    try {
+      let text = ''
+      for await (const chunk of req) text += chunk
+      const body = JSON.parse(text)
+      const action = req.url.split('/').at(-1)
+      if (body.ref !== undefined) throw new Error('UNKNOWN_FIELD')
+      if (action === 'mailbox-turn') {
+        nameless.push(body)
+        if (unnamed === 'cut') { req.socket.destroy(); return }
+        if (unnamed === 'hang') return
+      }
+      res.end(JSON.stringify(hub.act(action, body, Date.now())))
+    } catch (error) { if (!res.destroyed) { res.statusCode = 409; res.end(JSON.stringify({ error: error.message })) } }
+  })
+  await new Promise(done => server.listen(0, '127.0.0.1', done))
+  hub.recordOwner(server.address().port, `http://127.0.0.1:${server.address().port}/?t=synthetic`)
+  const held = () => parseMessageStore(readFileSync(join(dir, 'messages.json'), 'utf8'), Date.now()).messages[0]
+  const close = async () => { server.closeAllConnections(); await new Promise(done => server.close(done)); hub.close() }
+  return { nameless, held, close }
+}
+
+test('a hook take on a board started before claims had names takes nothing and leaves the message queued', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'mailbox-old-board-'))
-  let hub, server
+  let board
   try {
-    const now = Date.now()
-    hub = createMessaging(dir)
-    hub.act('mailbox-turn', { agent: 'codex', session: 'mailbox-session', surface: 'CLI' }, now)
-    hub.act('send', { id: 'mailbox-old-board', target: mailboxId('codex', 'mailbox-session'), turn: 'session', text: 'old board' }, now)
-    server = createServer(async (req, res) => {
-      try {
-        let text = ''
-        for await (const chunk of req) text += chunk
-        const body = JSON.parse(text)
-        // A board from before #990 refuses the claim's name, as its field check does.
-        if (body.ref !== undefined) throw new Error('UNKNOWN_FIELD')
-        res.end(JSON.stringify(hub.act(req.url.split('/').at(-1), body, Date.now())))
-      } catch (error) { if (!res.destroyed) { res.statusCode = 409; res.end(JSON.stringify({ error: error.message })) } }
-    })
-    await new Promise(done => server.listen(0, '127.0.0.1', done))
-    const url = `http://127.0.0.1:${server.address().port}`
-    hub.recordOwner(server.address().port, `${url}/?t=synthetic`)
-    const message = await turnOrDeferred(hookMailbox(dir, 2000), ['codex', 'mailbox-session', 'CLI', Date.now()], () => hub.snapshot(Date.now()).messages[0].status)
-    assert.deepEqual([message.id, message.ref], ['mailbox-old-board', undefined])
-  } finally { if (server) await new Promise(done => server.close(done)); hub?.close(); rmSync(dir, { recursive: true, force: true }) }
+    board = await olderBoard(dir, 'answer')
+    const mailbox = hookMailbox(dir, 2000)
+    assert.equal(await mailbox.turn('codex', 'mailbox-session', 'CLI', Date.now()), null)
+    assert.deepEqual(board.nameless, [])
+    assert.equal(mailbox.error, 'BOARD_OLDER')
+    assert.equal(mailbox.hasHeldClaim, false)
+    const held = board.held()
+    assert.deepEqual([held.status, held.ref, held.claimed], ['queued', undefined, 0])
+  } finally { await board?.close(); rmSync(dir, { recursive: true, force: true }) }
 })
+
+for (const [unnamed, name] of [['cut', 'a cut take'], ['hang', 'a take that times out']]) {
+  test(`${name} on a board started before claims had names leaves the message queued`, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mailbox-old-board-'))
+    let board
+    try {
+      board = await olderBoard(dir, unnamed)
+      const mailbox = hookMailbox(dir, 1000)
+      assert.equal(await mailbox.turn('codex', 'mailbox-session', 'CLI', Date.now()), null)
+      assert.deepEqual(board.nameless, [])
+      assert.equal(mailbox.hasHeldClaim, false)
+      assert.equal(mailbox.error, 'BOARD_OLDER')
+      const held = board.held()
+      assert.deepEqual([held.status, held.ref, held.claimed], ['queued', undefined, 0])
+    } finally { await board?.close(); rmSync(dir, { recursive: true, force: true }) }
+  })
+}
 
 test('ending a session rejects queued mailbox messages with DISCONNECTED and frees the open cap', () => {
   const now = Date.now()
