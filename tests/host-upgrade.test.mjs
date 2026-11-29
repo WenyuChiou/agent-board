@@ -838,6 +838,40 @@ test('a setup preview of an unchanged install reads the trust of a Codex found o
   assert.doesNotMatch(preview, /--codex-trust/, `no trust step while Codex trusts the hooks\n${preview}`)
 })
 
+test('a setup preview of an install whose record only needs rewriting starts no Codex found only on PATH, and keeps the trust step (#1806)', { skip: process.platform === 'win32' && 'POSIX stand-in' }, async () => {
+  const f = fixture(['.codex'])
+  const mock = mockCodex(f)
+  await apply(f, ['codex'])
+  checked(await run(f, [f.script, ...isolatedArgs(f), '--agent', 'codex', '--codex-trust', '--apply', '--json', '--codex-bin', mock.executable], { timeoutMs: 60000 }), 'the board approves its hooks')
+  // The record is current in every field, but its text is not the canonical one: compacted, then without the
+  // final newline. Either way the plan rewrites the record alone, so the preview reads no trust through a
+  // PATH-found Codex before the question (round-4 P1). The mock would answer trusted; no read happens.
+  const record = join(f.home, '.agent-board', 'install-codex.json')
+  const stored = readFileSync(record, 'utf8')
+  const codex = pathCodex(f, mock)
+  for (const rewrite of [JSON.stringify(JSON.parse(stored)), stored.replace(/\n$/, '')]) {
+    writeFileSync(record, rewrite)
+    const preview = await previewWith(f, codex.env)
+    assert.equal(existsSync(codex.log), false, `the preview started no Codex\n${preview}`)
+    assert.match(preview, /--apply/, `the preview names the repair\n${preview}`)
+    assert.match(preview, /--codex-trust/, `the trust step stays without a named Codex\n${preview}`)
+  }
+})
+
+test('an update plan still reads the trust of a Codex found only on PATH, with no named path (#1806)', { skip: process.platform === 'win32' && 'POSIX stand-in' }, async () => {
+  const f = fixture(['.codex'])
+  const mock = mockCodex(f)
+  await apply(f, ['codex'])
+  checked(await run(f, [f.script, ...isolatedArgs(f), '--agent', 'codex', '--codex-trust', '--apply', '--json', '--codex-bin', mock.executable], { timeoutMs: 60000 }), 'the board approves its hooks')
+  // The well-known-location discovery is a plain-preview fallback only (round-4 P1): an update still reads
+  // through a Codex found on PATH, so its question can list the approval it can run.
+  writeFileSync(mock.stateFile, JSON.stringify({ trusted: false }))
+  const codex = pathCodex(f, mock)
+  const plan = JSON.parse(checked(await run(f, [f.script, ...isolatedArgs(f), '--agent', 'codex', '--codex-setup', '--update', '--json', '--lang', 'en'], { timeoutMs: 120000, env: codex.env }), 'update plan'))
+  assert.equal(existsSync(codex.log), true, `the update read the Codex\n${JSON.stringify(plan.update)}`)
+  assert.equal(plan.update.trust, false, `the update reports untrusted hooks\n${JSON.stringify(plan.update)}`)
+})
+
 test('a setup preview that rewrites the board\'s Codex hooks keeps the trust step even while Codex trusts them now (#1799)', async () => {
   const f = fixture(['.codex'])
   const mock = mockCodex(f)

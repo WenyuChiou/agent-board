@@ -2231,6 +2231,21 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     for (let folder = dirname(file); folder !== dirname(folder) && folder !== home && !isBelow(home, folder) && !existsSync(folder); folder = dirname(folder)) createdDirs.add(folder)
   }
   const createdConfig = hasNativeConfig && (initial(nativeConfig) === null || loaded.createdConfig === true)
+  // A new record keeps the newest use's version however it was set up (Settings, or this script's own setup), as setup
+  // writes it, so an update does not ask about a use the install has had from the start. An existing higher record
+  // version stays put (#1812), and an older record without one keeps none.
+  const suppliedVersion = flag('--setup-version')
+  const setupVersion = suppliedVersion !== undefined
+    ? (typeof loaded.version === 'string' && isNewer(loaded.version, suppliedVersion) ? loaded.version : suppliedVersion)
+    : (typeof loaded.version === 'string' ? loaded.version : initial(manifestFile) === null ? newestUse : undefined)
+  // A kept /board file keeps its record entry, so it still goes as setup wrote it once the script is taken (#1698).
+  const manifestText = (approval: { approved?: boolean }): string => `${JSON.stringify({ files: Object.fromEntries([...Object.entries(files).flatMap(([file, text]) => !keptFiles.has(file) ? [[file, hash(text)]] : manifest.files[file] === undefined ? [] : [[file, manifest.files[file]]]), ...keptBoards.flatMap(file => manifest.files[file] === undefined ? [] : [[file, manifest.files[file]]])]), groups, foreignGroups, progress, ...(config === '' ? {} : { config }), ...(createdConfig ? { createdConfig: true } : {}), ...(createdDirs.size ? { createdDirs: [...createdDirs].sort() } : {}), ...(setupVersion === undefined ? {} : { version: setupVersion }), ...approval }, null, 2)}\n`
+  // Whether the record itself is rewritten, decided from the record as the plan found it, before any Codex starts:
+  // an approval an update's trust read adds is the update's own, so it does not count here. A repair that only
+  // rewrites the record — compacted JSON, or a missing final newline — reads no trust through a program found
+  // on PATH, as a repair with other pending changes reads none (round-4 P1, #1806).
+  const approvalBeforeRead = agent !== 'codex' && agent !== 'hermes' ? {} : loaded.approved === true || args.includes('--hooks-approved') ? { approved: true } : loaded.approved === false || initial(manifestFile) === null && flag('--setup-version') !== undefined ? { approved: false } : {}
+  const isRecordRewrite = remove ? initial(manifestFile) !== null : initial(manifestFile) !== manifestText(approvalBeforeRead)
   // Whether the host trusts the board's hooks now, as an update reads it before it asks (#1314): Hermes from its trust
   // file, Codex from Codex itself, never from config.toml. A Codex setup cannot ask is 'unknown', never trusted.
   const hermesTrust = (): boolean | 'unknown' => {
@@ -2245,15 +2260,21 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   const isTrustRead = isUpdate || !remove && agent === 'codex' && args.includes('--read-trust') && conflicts.length === 0
   if (isTrustRead && !args.includes('--apply') && (agent === 'codex' || agent === 'hermes') && initial(manifestFile) !== null) {
     // A preview reads Codex's trust only through a path the person named, or through a Codex found on PATH when the
-    // plan writes nothing: an unchanged install, where the doctor already started one. With pending changes and no
-    // named path there is no read, so the trust step stays: starting a PATH-found program before the person's yes,
-    // for a repair, is the round-3 P1 (#1806). An update always names its Codex, so its read is unchanged.
+    // whole plan writes nothing: an unchanged install, where the doctor already started one. A repair that only
+    // rewrites the record counts as writing: the record is added to the plan below, after this read, so the gate
+    // checks it above, before any Codex starts (round-4 P1, #1806). With pending changes and no named path there
+    // is no read, so the trust step stays: starting a PATH-found program before the person's yes, for a repair,
+    // is the round-3 P1 (#1806). An update always names its Codex, so its read is unchanged. The well-known-location
+    // discovery runs only for a plain preview: in an update it would return a trust the approval step cannot run,
+    // since setup never learns the path (round-4 P1, #1806; Greptile, "Update promises an unavailable approval").
     // The doctor's discovery accepts only an npm-shaped codex.cmd; an unchanged install reads through any Codex on
     // PATH, as setup's --codex-bin pass-through did before this change — a plain codex.cmd shim answers the read,
     // and without the fallback the preview lists the approval and asks again (#1806, Windows CI).
     let discovered: string | undefined
-    if (agent === 'codex' && changes.length === 0) {
-      try { discovered = discoverCodexBinary() } catch { discovered = undefined }
+    if (agent === 'codex' && changes.length === 0 && !isRecordRewrite) {
+      if (!isUpdate) {
+        try { discovered = discoverCodexBinary() } catch { discovered = undefined }
+      }
       if (discovered === undefined) discovered = findOnPath(['codex'], ['.exe', '.cmd', '.ps1'])
     }
     const executable = flag('--codex-bin') ?? discovered
@@ -2264,15 +2285,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   // Only an update records the trust it read; a preview's read changes no record.
   const isApproved = loaded.approved === true || args.includes('--hooks-approved') || isUpdate && trustNow === true
   const approval = agent !== 'codex' && agent !== 'hermes' ? {} : isApproved ? { approved: true } : loaded.approved === false || initial(manifestFile) === null && flag('--setup-version') !== undefined ? { approved: false } : {}
-  // A new record keeps the newest use's version however it was set up (Settings, or this script's own setup), as setup
-  // writes it, so an update does not ask about a use the install has had from the start. An existing higher record
-  // version stays put (#1812), and an older record without one keeps none.
-  const suppliedVersion = flag('--setup-version')
-  const setupVersion = suppliedVersion !== undefined
-    ? (typeof loaded.version === 'string' && isNewer(loaded.version, suppliedVersion) ? loaded.version : suppliedVersion)
-    : (typeof loaded.version === 'string' ? loaded.version : initial(manifestFile) === null ? newestUse : undefined)
-  // A kept /board file keeps its record entry, so it still goes as setup wrote it once the script is taken (#1698).
-  const nextManifest = `${JSON.stringify({ files: Object.fromEntries([...Object.entries(files).flatMap(([file, text]) => !keptFiles.has(file) ? [[file, hash(text)]] : manifest.files[file] === undefined ? [] : [[file, manifest.files[file]]]), ...keptBoards.flatMap(file => manifest.files[file] === undefined ? [] : [[file, manifest.files[file]]])]), groups, foreignGroups, progress, ...(config === '' ? {} : { config }), ...(createdConfig ? { createdConfig: true } : {}), ...(createdDirs.size ? { createdDirs: [...createdDirs].sort() } : {}), ...(setupVersion === undefined ? {} : { version: setupVersion }), ...approval }, null, 2)}\n`
+  const nextManifest = manifestText(approval)
   if (remove ? initial(manifestFile) !== null : initial(manifestFile) !== nextManifest) changes.push({ file: manifestFile, action: remove ? 'remove' : initial(manifestFile) === null ? 'create' : 'update' })
   if (remove && agent === 'antigravity' && initial(sidecarRecord) !== null) changes.push({ file: sidecarRecord, action: 'remove' })
   if (remove && listOf(ownList) !== null) changes.push({ file: pendingFile(agent), action: 'remove' })
