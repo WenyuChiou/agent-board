@@ -673,7 +673,7 @@ Generated from receiver records by `node scripts/messaging-matrix.mjs --write`. 
 | dot / Web Chats | dot | 4 | &#91;P5&#93; | Proposed | Not tested | None | None | None | None |
 | dot / Web Chats | Grok Web | 4 | &#91;P5&#93; | Proposed | Not tested | None | None | None | None |
 | Gemini | Web | 4 | &#91;P5&#93; | Proposed | Not tested | None | None | None | None |
-| Grok Build | CLI | 4 | &#91;P5&#93; | Proposed | Not tested | None | None | None | None |
+| Grok Build | CLI | 3 | Unknown | Verified | [docs/validation/2026-11-29-grok-build-stop-hold-live.md](../docs/validation/2026-11-29-grok-build-stop-hold-live.md) | [hooks/receivers/hook-mailbox-grok.ts](../hooks/receivers/hook-mailbox-grok.ts) | stepEnd · [docs/validation/2026-11-29-grok-build-stop-hold-live.md](../docs/validation/2026-11-29-grok-build-stop-hold-live.md) | stepEnd · [docs/validation/2026-11-29-grok-build-stop-hold-live.md](../docs/validation/2026-11-29-grok-build-stop-hold-live.md) | none · no live note |
 | Hermes Agent | Chat Gateway | 4 | &#91;P5&#93; | Proposed | Not tested | None | None | None | None |
 | Hermes Agent | CLI | 4 | &#91;P5&#93; | Proposed | Not tested | None | None | None | None |
 | Muse Code | CLI | 3 | Unknown | Implemented | Not tested | [hooks/receivers/hook-mailbox-muse.ts](../hooks/receivers/hook-mailbox-muse.ts) | nextTurn · no live note | nextTurn · no live note | none · no live note |
