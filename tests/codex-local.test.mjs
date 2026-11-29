@@ -17,6 +17,7 @@ import { reporterPs1, reporterSh } from '../hooks/hook-reporters.ts'
 import { deliveryText } from '../hooks/messaging.ts'
 import { EN } from '../hooks/strings-en.ts'
 import { ZH_TW } from '../hooks/i18n.ts'
+import { ZH_CN } from '../hooks/strings-zh-cn.ts'
 import { HOOK_INPUT_TIMEOUT, REPORT_TOOL_REPLY, hookBootstrap, hookGuardSource, hookWorker } from '../hooks/hook-safety.ts'
 import { classifierDiagnostic, observeClassifier } from './fixtures/classifier-diagnostic.mjs'
 import { RELEASE_0_20_5 } from './fixtures/released.ts'
@@ -6026,7 +6027,7 @@ test('the installed Codex host grants only seven reviewed hashes and preserves u
   assert.equal(JSON.parse(doctor.stdout).connected, 'unverified')
 }))
 
-const mockCodexServer = f => {
+const mockCodexServer = (f, userAgent) => {
   const hooksJson = join(f.home, '.codex', 'hooks.json')
   const hooksManifest = JSON.parse(readFileSync(hooksJson, 'utf8'))
   const expectedHooks = Object.entries(hooksManifest.hooks).map(([event, list]) => ({
@@ -6045,7 +6046,7 @@ rl.on('line', line => {
   try {
     const msg = JSON.parse(line);
     if (msg.method === 'initialize') {
-      process.stdout.write(JSON.stringify({ id: msg.id, result: { capabilities: {} } }) + '\\n');
+      process.stdout.write(JSON.stringify({ id: msg.id, result: { capabilities: {}, ...(${JSON.stringify(userAgent ?? null)} === null ? {} : { userAgent: ${JSON.stringify(userAgent ?? null)} }) } }) + '\\n');
     } else if (msg.method === 'hooks/list') {
       const state = JSON.parse(fs.readFileSync(${JSON.stringify(stateFile)}, 'utf8'));
       const expected = ${JSON.stringify(expectedHooks)};
@@ -6133,6 +6134,52 @@ test('a doctor that reached Codex prints a trust step that runs', () => fixture(
   const preview = spawnSync(step, { shell: true, cwd: f.home, env: f.env, encoding: 'utf8', windowsHide: true, timeout: 15000 })
   assert.equal(preview.status, 0, preview.stderr)
   assert.ok(preview.stdout.includes('would trust'), preview.stdout)
+}))
+
+// Codex 0.167.0 never gets a message from the board (#2038): the doctor and setup's Codex line name the version Codex gives
+// against the 0.169.0 the receiver needs, and say to update it when it is older or names none.
+const codexVersions = [['codex_cli_rs/0.167.0 (synthetic)', '0.167.0'], ['codex_cli_rs/0.169.0 (synthetic)', '0.169.0'], [undefined, null]]
+const doctorVersionLine = (s, version) => version === null ? s.localSummary.codexVersionUnnamed('0.169.0') : version === '0.167.0' ? s.localSummary.codexVersionOld(version, '0.169.0') : s.localSummary.codexVersionCurrent(version, '0.169.0')
+
+test('the Codex doctor reports the version Codex names against 0.169.0, and says to update an older one or one that names none, in every language (#2038)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const executable = join(f.home, 'bin', 'codex-mock.js')
+  for (const [userAgent, version] of codexVersions) {
+    const { stateFile, mockServerScript } = mockCodexServer(f, userAgent)
+    f.save(executable, mockServerScript)
+    writeFileSync(stateFile, JSON.stringify({ trusted: true }))
+    const json = f.command(['--codex-doctor', '--codex-bin', executable, '--json'])
+    assert.equal(json.status, 0, json.stderr)
+    assert.equal(JSON.parse(json.stdout).codexVersion, version, String(userAgent))
+    for (const [lang, s] of [['en', EN], ['zh-TW', ZH_TW], ['zh-CN', ZH_CN]]) {
+      const plain = f.command(['--codex-doctor', '--codex-bin', executable, '--lang', lang])
+      assert.equal(plain.status, 0, plain.stderr)
+      const line = doctorVersionLine(s, version)
+      assert.ok(line.includes('0.169.0'), line)
+      assert.ok(plain.stdout.split('\n').includes(line), `${lang} ${userAgent}: ${plain.stdout}`)
+      // Only an older Codex, or one that names no version, is told to update.
+      assert.equal(plain.stdout.includes(s.localSummary.codexVersionOld('0.167.0', '0.169.0')) || plain.stdout.includes(s.localSummary.codexVersionUnnamed('0.169.0')), version !== '0.169.0', `${lang} ${userAgent}`)
+    }
+  }
+}))
+
+test('setup\'s Codex line names the version Codex gives against 0.169.0, and says to update an older one or one that names none (#2038)', () => fixture(f => {
+  assert.equal(setupAgent(f, '--lang', 'en', '--agent', 'codex', '--apply').status, 0)
+  const executable = join(f.home, 'bin', 'codex-mock.js')
+  const keys = { '0.167.0': 'codexOld', '0.169.0': 'codexCurrent', null: 'codexUnnamed' }
+  for (const [userAgent, version] of codexVersions) {
+    const { stateFile, mockServerScript } = mockCodexServer(f, userAgent)
+    f.save(executable, mockServerScript)
+    writeFileSync(stateFile, JSON.stringify({ trusted: true }))
+    for (const [lang, s] of [['en', EN], ['zh-TW', ZH_TW], ['zh-CN', ZH_CN]]) {
+      const preview = setupAgent(f, '--lang', lang, '--agent', 'codex', '--codex-bin', executable)
+      assert.equal(preview.status, 0, preview.stderr)
+      const said = s.setupSummary[keys[version]].replaceAll('{version}', String(version)).replaceAll('{least}', '0.169.0')
+      assert.ok(said.includes('0.169.0'), said)
+      const line = preview.stdout.split('\n').find(one => one.startsWith('Codex: ') || one.startsWith('Codex：'))
+      assert.equal(line, `Codex: ${s.setupSummary.ready}; ${said}`, `${lang} ${userAgent}: ${preview.stdout}`)
+    }
+  }
 }))
 
 test('--codex-doctor auto-discovers Codex on PATH and verifies hook trust', { skip: process.platform === 'win32' && 'Windows discovery requires native .exe' }, () => fixture(async f => {
