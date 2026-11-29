@@ -1180,4 +1180,7 @@ export const EN: Strings = {
   matrixManualChecklist: (path: string): string => `Manual checklist: ${path}`,
   matrixNoCli: (binary: string): string => `${binary} not found on PATH (pass --cli id=cmd to run)`,
   matrixStoppedAt: (step: string, reason: string): string => `stopped at ${step}: ${reason}`,
+  matrixReplyTimes: (accepted: string, acknowledged: string, reply: string): string => `accepted after ${accepted}, acknowledged after ${acknowledged} (${reply})`,
+  matrixReplyOverBudget: (accepted: string, budget: string, acknowledged: string, reply: string): string => `accepted after ${accepted}, over the ${budget} budget; acknowledged after ${acknowledged} (${reply})`,
+  matrixAcceptedAfter: (accepted: string): string => ` (accepted after ${accepted})`,
 }

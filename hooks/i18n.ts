@@ -1221,6 +1221,9 @@ export const ZH_TW = {
   matrixManualChecklist: (path: string): string => `人工檢查清單：${path}`,
   matrixNoCli: (binary: string): string => `找不到 ${binary}（請將其加入 PATH 或透過 --cli id=cmd 指定）`,
   matrixStoppedAt: (step: string, reason: string): string => `在步驟 ${step} 停止：${reason}`,
+  matrixReplyTimes: (accepted: string, acknowledged: string, reply: string): string => `${accepted} 後接受，${acknowledged} 後確認（${reply}）`,
+  matrixReplyOverBudget: (accepted: string, budget: string, acknowledged: string, reply: string): string => `${accepted} 後接受，超過 ${budget} 的時間預算；${acknowledged} 後確認（${reply}）`,
+  matrixAcceptedAfter: (accepted: string): string => `（${accepted} 後已接受）`,
 }
 
 export type Strings = typeof ZH_TW

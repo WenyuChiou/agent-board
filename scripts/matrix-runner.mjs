@@ -585,11 +585,12 @@ export const runCliJourney = async ({
       const reason = cliChild.exitCode !== null
         ? `CLI exited (${cliChild.exitCode}) without acknowledging reply${cliStderr ? `: ${cliStderr.trim()}` : ''}`
         : `CLI did not receive/acknowledge reply within ${timeoutMs}ms`
-      const seen = acceptedAt === null ? '' : ` (accepted after ${secondsOf(acceptedAt - pressedAt)})`
+      const seen = acceptedAt === null ? '' : s.matrixAcceptedAfter(secondsOf(acceptedAt - pressedAt))
       return failRemaining({ date, version, shape, surface, fromIndex: 2, step: 'c', reason: `${reason}${seen}`, prior: rows, s })
     }
     const acceptedMs = acceptedAt - pressedAt
-    const acknowledged = `acknowledged after ${secondsOf(acknowledgedAt - pressedAt)} (${deliveredMessage.reply || 'ACK'})`
+    const acknowledgedSeconds = secondsOf(acknowledgedAt - pressedAt)
+    const reply = deliveredMessage.reply || 'ACK'
     const overBudget = acceptedMs > budgetMs
     rows.push({
       date,
@@ -599,8 +600,8 @@ export const runCliJourney = async ({
       check: checkLabel('c', s),
       result: overBudget ? 'FAIL' : 'PASS',
       evidence: overBudget
-        ? `accepted after ${secondsOf(acceptedMs)}, over the ${secondsOf(budgetMs)} budget; ${acknowledged}`
-        : `accepted after ${secondsOf(acceptedMs)}, ${acknowledged}`,
+        ? s.matrixReplyOverBudget(secondsOf(acceptedMs), secondsOf(budgetMs), acknowledgedSeconds, reply)
+        : s.matrixReplyTimes(secondsOf(acceptedMs), acknowledgedSeconds, reply),
     })
 
     // Check d: verify resolved state and accurate status.

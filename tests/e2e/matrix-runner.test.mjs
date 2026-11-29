@@ -523,6 +523,20 @@ test('a cell accepted within its budget stays PASS', { timeout: 60_000 }, async 
   })
   for (const row of run.rows) assert.equal(row.result, 'PASS', `${row.check}: ${row.evidence}`)
   assert.notEqual(secondsIn(run.rows[2].evidence, 'accepted'), null, run.rows[2].evidence)
+
+  // The seconds are written in the run's language.
+  const zhRun = await runMatrix({
+    shapes: ['S'],
+    surfaces: SURFACES.filter(one => one.id === 'claude-cli'),
+    cliFor: () => ({ command: process.execPath, args: [responder] }),
+    version: '0.26.0-test',
+    date: '2026-11-29',
+    lang: 'zh-TW',
+    timeoutMs: 8000,
+    tempBase: makeTempDir('matrix-in-budget-zh-base-'),
+  })
+  assert.equal(zhRun.rows[2].result, 'PASS', zhRun.rows[2].evidence)
+  assert.match(zhRun.rows[2].evidence, /^\d+\.\d+ s 後接受，\d+\.\d+ s 後確認（/, zhRun.rows[2].evidence)
 })
 
 test('the matrix exits 1 when any cell is FAIL and 0 when none is', () => {
