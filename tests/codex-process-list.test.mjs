@@ -173,3 +173,15 @@ test('a read waiting behind another is told when its own query is sent, not when
   assert.ok(sent[0].at < 300, `the first query is sent at once, not at ${sent[0].at} ms`)
   assert.ok(sent[1].at >= 350, `the second query is sent once the first is answered, not at ${sent[1].at} ms`)
 }))
+
+test('a helper whose stdin fails while it is still running is ended before it is replaced, and closing leaves no PowerShell', () => withReader('stdin-gone', async ({ reader, starts }) => {
+  assert.deepEqual(numbers(await reader.read()), [1])
+  await delay(200)
+  assert.ok(isAlive(starts()[0]), 'the first helper is still running with its stdin closed')
+  const rows = await reader.read()
+  assert.deepEqual(numbers(rows), [2])
+  assert.equal(starts().length, 2)
+  assert.ok(await gone(starts()[0]), 'the helper whose stdin failed was ended')
+  reader.close()
+  assert.ok(await gone(starts()[1]), 'closing ended the replacement')
+}))
