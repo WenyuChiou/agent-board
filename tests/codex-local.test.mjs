@@ -1670,6 +1670,8 @@ const waitingStop = async (f, input = {}) => {
   const stop = f.stopAsync({}, 60_000, input)
   const until = Date.now() + 15_000
   while (boxes() === before && stop.isRunning() && Date.now() < until) await hPause(50)
+  // A first take slower than that fails here, with its own cause, not later at the note or the Replaced check.
+  assert.notEqual(boxes(), before, 'the Stop hook took its first look at the mailbox')
   await hPause(300)
   assert.ok(stop.isRunning(), 'the Stop hook waits')
   return stop
