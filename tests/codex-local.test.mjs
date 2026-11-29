@@ -10750,7 +10750,25 @@ test('OpenClaw progress_card derives omitted fields from steps and uses the host
 
 test('#2047 an OpenClaw turn that ends on a question shows that question, and nothing else of the reply reaches the board', () => fixture(async f => {
   assert.equal(f.install('--agent', 'openclaw', '--apply').status, 0)
-  const plugin = (await import(pathToFileURL(join(f.root, 'adapters', 'openclaw', 'agent-board-local.mjs')))).default
+  // The installed plugin, with its report command wrapped by a recorder that logs every report the plugin
+  // sends (arguments and stdin) and then runs the real writer with the same input.
+  const installed = readFileSync(join(f.root, 'adapters', 'openclaw', 'agent-board-local.mjs'), 'utf8')
+  const writer = /spawnSync\("[^"]+", \[("[^"]+")/.exec(installed)?.[1]
+  assert.ok(writer, 'the report command in the installed plugin')
+  const sent = join(f.home, 'openclaw-reports.jsonl'), recorder = join(f.home, 'openclaw-recorder.mjs')
+  writeFileSync(recorder, `import { appendFileSync, readFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+const input = readFileSync(0, 'utf8')
+appendFileSync(${JSON.stringify(sent)}, JSON.stringify({ args: process.argv.slice(2), input: JSON.parse(input) }) + '\\n')
+const result = spawnSync(process.execPath, [${writer}, ...process.argv.slice(2)], { input, encoding: 'utf8', windowsHide: true })
+process.stdout.write(result.stdout ?? '')
+process.stderr.write(result.stderr ?? '')
+process.exit(result.status ?? 1)
+`)
+  const wrapped = join(f.root, 'adapters', 'openclaw', 'agent-board-local-recorded.mjs')
+  writeFileSync(wrapped, installed.replace(`[${writer}`, `[${JSON.stringify(recorder)}`))
+  const plugin = (await import(pathToFileURL(wrapped))).default
+  const reports = () => existsSync(sent) ? readFileSync(sent, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : []
   const work = join(f.home, 'work')
   mkdirSync(work)
   const hooks = new Map()
@@ -10770,54 +10788,84 @@ test('#2047 an OpenClaw turn that ends on a question shows that question, and no
   assert.deepEqual(replies.streams, ['assistant'])
   const recordFile = id => join(f.root, 'sessions', createHash('sha256').update(`openclaw:${id}`).digest('hex') + '.json')
   const record = id => JSON.parse(readFileSync(recordFile(id), 'utf8'))
+  // Every lifecycle report carries metadata only, and a reply only on the Stop of a run that ended.
+  const METADATA = ['session_id', 'turn_id', 'hook_event_name', 'prompt_submitted', 'cwd']
+  const stopOf = (id, run) => {
+    const stops = reports().filter(one => one.input.session_id === id && one.input.turn_id === run && one.input.hook_event_name === 'Stop')
+    assert.equal(stops.length, 1, `one Stop for ${run}`)
+    return stops[0]
+  }
   const turn = async (id, texts, phase = 'end') => {
+    const run = `${id}-run`
     await hooks.get('session_start')({ sessionId: id }, { sessionId: id })
-    await lifecycle.handle({ stream: 'lifecycle', sessionId: id, runId: `${id}-run`, data: { phase: 'start' } })
+    await lifecycle.handle({ stream: 'lifecycle', sessionId: id, runId: run, data: { phase: 'start' } })
+    const before = reports().length
+    // A message's text grows on one item; a second item is a new message.
+    for (const [index, text] of texts.entries()) await replies.handle({ stream: 'assistant', sessionId: id, runId: run, data: typeof text === 'string' ? { itemId: `${run}-item-${index}`, text, delta: text } : text })
+    // While the run works, the assistant events send nothing and the card shows no question.
+    assert.equal(reports().length, before, 'no report from an assistant event')
     assert.equal(record(id).state, 'working')
-    for (const text of texts) await replies.handle({ stream: 'assistant', sessionId: id, runId: `${id}-run`, data: { text, delta: '' } })
-    await lifecycle.handle({ stream: 'lifecycle', sessionId: id, runId: `${id}-run`, data: { phase } })
-    return record(id)
+    assert.equal(record(id).asked, undefined)
+    await lifecycle.handle({ stream: 'lifecycle', sessionId: id, runId: run, data: { phase } })
+    assert.equal(reports().length, before + 1, 'one report at the run end')
+    return { record: record(id), stop: stopOf(id, run).input }
+  }
+  const reply = (stop, expected) => {
+    assert.deepEqual(Object.keys(stop).filter(key => !METADATA.includes(key)), expected === undefined ? [] : ['last_assistant_message'])
+    assert.equal(stop.last_assistant_message, expected)
   }
   // The assistant stream carries each message's text so far; the last one is the turn's last reply.
+  const final = 'I checked the synthetic files and found synthetic-secret-beta.\n\nShould I keep the synthetic branch?'
   const asked = await turn('openclaw-question-session', [
     'Synthetic earlier message that names synthetic-secret-alpha.',
-    'I checked the synthetic files',
-    'I checked the synthetic files and found synthetic-secret-beta.\n\nShould I keep the synthetic branch?',
+    { itemId: 'openclaw-question-session-run-item-1', text: 'I checked the synthetic files', delta: 'I checked the synthetic files' },
+    { itemId: 'openclaw-question-session-run-item-1', text: final, delta: final.slice('I checked the synthetic files'.length) },
   ])
-  assert.equal(asked.state, 'waiting')
-  assert.equal(asked.steps[asked.asked], '- [?] Should I keep the synthetic branch?')
+  assert.equal(asked.record.state, 'waiting')
+  assert.equal(asked.record.steps[asked.record.asked], '- [?] Should I keep the synthetic branch?')
   assert.match(readFileSync(f.progress, 'utf8'), /^- \[\?\] Should I keep the synthetic branch\?$/m)
+  // The Stop sends the last reply alone: no earlier message, prompt or tool output.
+  reply(asked.stop, final)
+  assert.equal(asked.stop.prompt_submitted, false)
   // Trimmed to the closing question: the rest of the reply and the earlier messages are kept nowhere.
-  const kept = () => [readFileSync(f.progress, 'utf8'), ...readdirSync(f.root, { recursive: true }).map(name => join(f.root, name)).filter(path => statSync(path).isFile()).map(path => readFileSync(path, 'utf8'))].join('\n')
+  const kept = () => [readFileSync(f.progress, 'utf8'), ...readdirSync(f.root, { recursive: true }).map(name => join(f.root, name)).filter(path => statSync(path).isFile() && path !== wrapped).map(path => readFileSync(path, 'utf8'))].join('\n')
   for (const words of ['synthetic-secret-alpha', 'synthetic-secret-beta', 'I checked the synthetic files']) assert.ok(!kept().includes(words), words)
+  // Every report of the plugin: a lifecycle event with metadata only, apart from that one reply.
+  for (const { args, input } of reports()) {
+    assert.equal(args[args.indexOf('--agent') + 1], 'openclaw')
+    assert.ok(args.includes('--codex-event'))
+    assert.deepEqual(Object.keys(input).filter(key => !METADATA.includes(key) && key !== 'last_assistant_message'), [])
+  }
 
-  // A turn whose last reply asks nothing, one that fails, and one with no reply put no question on the card.
-  for (const [id, texts, phase] of [
-    ['openclaw-statement-session', ['Should I start? No: synthetic-secret-gamma is done.', 'Synthetic work is done. Nothing is left to do.']],
+  // A reply that asks and then answers on the same line keeps the shared trimmer's result, as Codex's does (#2050).
+  const answered = await turn('openclaw-answered-session', ['Should I start? No, the work is complete.'])
+  reply(answered.stop, 'Should I start? No, the work is complete.')
+  assert.equal(answered.record.steps[answered.record.asked], '- [?] Should I start?')
+
+  // A turn whose last reply asks nothing, one that fails, and one with no reply put no question on the card;
+  // the failed and the silent ones send no text at all.
+  for (const [id, texts, phase, sends] of [
+    ['openclaw-statement-session', ['Should I start? No: synthetic-secret-gamma is done.', 'Synthetic work is done. Nothing is left to do.'], 'end', 'Synthetic work is done. Nothing is left to do.'],
     ['openclaw-error-session', ['Should I try synthetic-secret-delta again?'], 'error'],
     ['openclaw-silent-session', []],
+    ['openclaw-blank-session', ['   \n  ']],
+    ['openclaw-replaced-session', ['Should I keep synthetic-secret-epsilon?', { itemId: 'openclaw-replaced-session-run-item-0', text: '', delta: '', replace: true }]],
+    // An accepted reply that grows past the plugin's size cap is dropped, not sent as its earlier text.
+    ['openclaw-huge-session', ['Should I keep synthetic-secret-iota?', { itemId: 'openclaw-huge-session-run-item-0', text: `Should I keep synthetic-secret-iota? ${'synthetic filler '.repeat(16000)}\n\nShould I keep the huge synthetic reply?`, delta: '' }]],
   ]) {
     const ended = await turn(id, texts, phase)
-    assert.equal(ended.state, 'waiting', id)
-    assert.equal(ended.asked, undefined, id)
-    assert.ok(!ended.steps.some(step => step.startsWith('- [?] ')), id)
-  }
-  // Whitespace only, a reply the host replaced with nothing, and one past the plugin's size cap send no question either.
-  for (const [id, texts] of [
-    ['openclaw-blank-session', ['   \n  ']],
-    ['openclaw-replaced-session', ['Should I keep synthetic-secret-epsilon?', '']],
-    ['openclaw-huge-session', [`${'synthetic filler '.repeat(16000)}\n\nShould I keep the huge synthetic reply?`]],
-  ]) {
-    const ended = await turn(id, texts)
-    assert.equal(ended.asked, undefined, id)
-    assert.ok(!ended.steps.some(step => step.startsWith('- [?] ')), id)
+    assert.equal(ended.record.state, 'waiting', id)
+    assert.equal(ended.record.asked, undefined, id)
+    assert.ok(!ended.record.steps.some(step => step.startsWith('- [?] ')), id)
+    reply(ended.stop, sends)
   }
   // Text that follows a replace is the reply.
-  const after = await turn('openclaw-after-replace-session', ['Should I keep synthetic-secret-zeta?', '', 'Should I open the synthetic page?'])
-  assert.equal(after.steps[after.asked], '- [?] Should I open the synthetic page?')
-  for (const words of ['synthetic-secret-gamma', 'synthetic-secret-delta', 'synthetic-secret-epsilon', 'synthetic-secret-zeta', 'Nothing is left to do', 'synthetic filler']) assert.ok(!kept().includes(words), words)
+  const after = await turn('openclaw-after-replace-session', ['Should I keep synthetic-secret-zeta?', { itemId: 'openclaw-after-replace-session-run-item-0', text: '', delta: '', replace: true }, 'Should I open the synthetic page?'])
+  assert.equal(after.record.steps[after.record.asked], '- [?] Should I open the synthetic page?')
+  reply(after.stop, 'Should I open the synthetic page?')
+  for (const words of ['synthetic-secret-gamma', 'synthetic-secret-delta', 'synthetic-secret-epsilon', 'synthetic-secret-zeta', 'synthetic-secret-iota', 'Nothing is left to do', 'synthetic filler']) assert.ok(!kept().includes(words), words)
 
-  const errors = join(f.home, '.agent-board', 'hook-errors.log')
+  const errors = join(f.root, 'hook-errors.log')
   assert.ok(!existsSync(errors) || !/openclaw/.test(readFileSync(errors, 'utf8')))
 
   // Two runs of one session: a late assistant event of the ended run, or the older run's end, never puts its text on the card.
@@ -10831,14 +10879,28 @@ test('#2047 an OpenClaw turn that ends on a question shows that question, and no
   // The older run's end is stale: the card stays working on the newer run, with no question.
   await event('run-a', 'lifecycle', { phase: 'end' })
   assert.match(readFileSync(errors, 'utf8'), /openclaw REPORTER_FAILED/)
+  assert.ok(!readFileSync(errors, 'utf8').includes('synthetic-secret'))
   assert.equal(record(id).state, 'working')
   assert.equal(record(id).asked, undefined)
   await event('run-b', 'lifecycle', { phase: 'end' })
   assert.equal(record(id).steps[record(id).asked], '- [?] Should I keep the newer synthetic run?')
-  // A late assistant event of the ended run, then a run with no reply: no late text reaches the card.
+  reply(stopOf(id, 'run-b').input, 'Should I keep the newer synthetic run?')
+  // A late assistant event of the ended run sends nothing and is not held: a second end of that run sends no text.
+  const settled = reports().length
   await event('run-b', 'assistant', { text: 'Should I keep synthetic-secret-theta?' })
+  assert.equal(reports().length, settled)
+  await event('run-b', 'lifecycle', { phase: 'end' })
+  const repeated = reports().at(-1).input
+  assert.equal(repeated.turn_id, 'run-b')
+  assert.equal(repeated.last_assistant_message, undefined)
   await event('run-c', 'lifecycle', { phase: 'start' })
   await event('run-c', 'lifecycle', { phase: 'end' })
+  reply(stopOf(id, 'run-c').input, undefined)
+  // A run id the host starts again is a new run: its reply is sent again.
+  await event('run-c', 'lifecycle', { phase: 'start' })
+  await event('run-c', 'assistant', { text: 'Should I reuse the synthetic run id?' })
+  await event('run-c', 'lifecycle', { phase: 'end' })
+  assert.equal(reports().at(-1).input.last_assistant_message, 'Should I reuse the synthetic run id?')
   assert.ok(!record(id).steps.some(step => step.includes('synthetic-secret')))
   for (const words of ['synthetic-secret-eta', 'synthetic-secret-theta']) assert.ok(!kept().includes(words), words)
 }))
