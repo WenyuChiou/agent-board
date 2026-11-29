@@ -8059,6 +8059,35 @@ test('the receiver\'s hold reasons are the board\'s, and the version a Codex dae
   assert.deepEqual(['codex_cli_rs/0.167.0 (synthetic)', 'codex_cli_rs/0.169.0', 'codex_cli_rs', '', undefined].map(userAgent => receiver.daemonVersionOf({ userAgent })), ['0.167.0', '0.169.0', null, null, null])
 })
 
+// The doctor's and setup's daemon read gives up after readyMs in all (#2038, codex_915): a proxy whose handshake and initialize
+// answer each come within it, but not together, is not waited on for both.
+test('the doctor\'s read of the running Codex daemon gives up after its limit in all, not after the limit for each step (#2038)', async () => {
+  const receiver = await import('../scripts/codex-receiver.mjs')
+  const dir = mkdtempSync(join(tmpdir(), 'codex-daemon-limit-'))
+  try {
+    const mock = join(dir, 'slow-proxy.mjs'), pids = join(dir, 'pids.log')
+    const helper = new URL('./helpers/ws-proxy-mock.mjs', import.meta.url).href
+    // Each step waits `step` ms: the upgrade request reaches the proxy late, so its upgrade is late, and initialize is answered late.
+    writeFileSync(mock, `import { appendFileSync } from 'node:fs'
+import { PassThrough } from 'node:stream'
+import { serveWebSocketProxy } from ${JSON.stringify(helper)}
+const step = Number(process.env.SLOW_PROXY_STEP)
+const input = new PassThrough()
+let isFirst = true
+process.stdin.on('data', chunk => { if (isFirst) { isFirst = false; setTimeout(() => input.write(chunk), step) } else input.write(chunk) })
+appendFileSync(${JSON.stringify(pids)}, process.pid + '\\n')
+serveWebSocketProxy({ input, onMessage: (value, emit) => { if (value.method === 'initialize') setTimeout(() => emit({ id: value.id, result: { userAgent: 'codex_cli_rs/0.172.0 (synthetic)' } }), step) } })
+`)
+    const read = step => receiver.readDaemonVersion({ executable: mock, env: { ...process.env, SLOW_PROXY_STEP: String(step) }, readyMs: 1000 })
+    // Steps well within the limit together: the version is read.
+    assert.equal(await read(50), '0.172.0')
+    // Each 650 ms step is within the 1000 ms limit, but the two are not: the read gives up, near the limit, and ends the proxy.
+    assert.equal(await read(650), undefined)
+    const alive = pid => { try { process.kill(pid, 0); return true } catch { return false } }
+    await waitFor(() => readFileSync(pids, 'utf8').split('\n').filter(Boolean).map(Number).every(pid => !alive(pid)))
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
 test('the Codex receiver never contests a session someone else holds, and joins once it is gone', () => codexFixture(async (board, dir) => {
   const daemon = codexDaemon(dir, {})
   const holder = (await board.call('/api/messages/register', { agent: 'codex', session: codexCurrent, surface: SURFACE_IDS.cli, turn: 'session', scope: 'session' })).body
