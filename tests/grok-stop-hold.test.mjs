@@ -141,6 +141,9 @@ test('grok hold ignores a Stop that is not end_turn', () => fixture(async f => {
   }
   assert.equal(board.one('m-kept').status, 'queued')
   assert.equal(board.calls.includes('mailbox-turn'), false)
+  // The answer kept is the one the session's next end_turn Stop takes.
+  const next = await f.run('StopHold')
+  assert.match(JSON.parse(next.stdout.trim()).reason, /Blue please/)
 }))
 
 test('grok hold runs after the reporter in the written hook file', () => fixture(async f => {
@@ -246,9 +249,10 @@ test('grok hold continues with no board page open', () => fixture(async f => {
 
 test('grok hold ends when the board stops', () => fixture(async f => {
   f.writeWaitingBlock()
-  await f.startBoard()
+  const board = await f.startBoard()
   const hold = f.run('StopHold', {}, 9000)
   await sleep(1500)
+  assert.ok(board.calls.includes('mailbox-turn'), 'it was holding')
   rmSync(join(f.directory, 'server.lock'))
   const started = Date.now()
   const res = await hold
@@ -289,11 +293,14 @@ test('grok hold killed before a claim leaves the answer queued', () => fixture(a
   const board = await f.startBoard()
   const hold = f.run('StopHold', {}, 9000)
   await sleep(1500)
+  assert.ok(board.calls.includes('mailbox-turn'), 'it was holding')
   hold.child.kill('SIGKILL')
   await hold
   board.queue('m-after-kill')
   await sleep(1500)
   assert.equal(board.one('m-after-kill').status, 'queued')
+  const floor = await f.run('StopHold', { lastAssistantMessage: 'No question.' })
+  assert.match(JSON.parse(floor.stdout.trim()).reason, /Blue please/)
 }))
 
 const takeWithoutAccept = (board, id) => {
@@ -306,10 +313,17 @@ const takeWithoutAccept = (board, id) => {
 test('grok claim with its hook killed before the block reads Unsure', () => fixture(async f => {
   f.writeWaitingBlock()
   const board = await f.startBoard()
+  // The hold takes through the same leased claim: one it hands over is accepted, then read at the next Stop.
+  board.queue('m-first')
+  const first = await f.run('StopHold')
+  assert.equal(JSON.parse(first.stdout.trim()).decision, 'block')
+  await f.run('StopHold', { stopHookActive: true, lastAssistantMessage: `ACK ${board.one('m-first').nonce}` })
+  assert.equal(board.one('m-first').status, 'acknowledged')
   const taken = takeWithoutAccept(board, 'm-lost')
   assert.equal(taken.message.id, 'm-lost')
   const pruned = tsMod.pruneMessages(board.store, Date.now() + tsMod.MAILBOX_LEASE_MS)
-  assert.deepEqual([pruned.messages[0].status, pruned.messages[0].error], ['uncertain', 'HOLDER_LOST'])
+  const lost = pruned.messages.find(one => one.id === 'm-lost')
+  assert.deepEqual([lost.status, lost.error], ['uncertain', 'HOLDER_LOST'])
   assert.equal(tsMod.takeMailboxMessage(pruned, 'grok', session, 'CLI', Date.now() + 2 * tsMod.MAILBOX_LEASE_MS, 43_200_000, '111111', 'a1b2c3d4e5f6').message, null)
 }))
 
@@ -335,6 +349,8 @@ test('grok prompt hook never claims a message', () => fixture(async f => {
   assert.equal(res.stdout.includes('block'), false)
   assert.equal(board.one('m-prompt').status, 'queued')
   assert.equal(board.calls.includes('mailbox-turn'), false)
+  const stop = await f.run('StopHold')
+  assert.match(JSON.parse(stop.stdout.trim()).reason, /Blue please/)
 }))
 
 test('grok hold stops taking before its deadline', () => fixture(async f => {
@@ -343,6 +359,7 @@ test('grok hold stops taking before its deadline', () => fixture(async f => {
   const started = Date.now()
   const hold = f.run('StopHold', {}, 3200)
   await sleep(1700)
+  assert.ok(board.calls.includes('mailbox-turn'), 'it was holding')
   board.queue('m-too-late')
   const res = await hold
   assert.equal(res.status, 0, res.stderr)
@@ -358,6 +375,8 @@ test('grok session-end Stop keeps a queued answer', () => fixture(async f => {
   const res = await f.run('StopHold', { reason: 'shutdown' })
   assert.equal(res.stdout, '')
   assert.equal(board.one('m-quit').status, 'queued')
+  const next = await f.run('StopHold')
+  assert.match(JSON.parse(next.stdout.trim()).reason, /Blue please/)
 }))
 
 test('two grok holds on one session hand an answer over once', () => fixture(async f => {
