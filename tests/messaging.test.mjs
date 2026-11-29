@@ -11048,6 +11048,20 @@ test('a peer send remains independent of recorded board routes', async () => {
   assert.equal(result.status, 200)
 })
 
+// board_send names a leased caller by its own address (scripts/board-mcp.ts), and main keeps that name to an MCP mailbox in the
+// caller's workspace; the #1776 sender rule must not take it away.
+test('a leased MCP sender keeps its name to an MCP mailbox in its workspace', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'message-leased-sender-'))
+  const hub = createMessaging(dir)
+  try {
+    const now = Date.now(), folderDigest = 'a'.repeat(64)
+    hub.act('mcp-enroll', { agent: 'cursor', session: 'beta', surface: 'mcp', owner: '123:start', folderDigest, until: now + 60_000 }, now)
+    const sent = hub.act('peer-send', { agent: 'cursor', session: 'beta', text: 'hello', id: 'leased-1', from: 'codex:alpha', folderDigest }, now)
+    assert.equal(sent.from, 'codex:alpha')
+    assert.equal(hub.snapshot(now).messages.find(one => one.id === 'leased-1').from, 'codex:alpha')
+  } finally { hub.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+
 test('a question that moved to the reminder list still gives its session a state, and a session whose rows disagree has none (#1351)', async () => {
   const { sessionState } = await import('../hooks/serve.ts')
   const row = (extra = {}) => ({ agent: 'claude', nativeSession: 'sess-1', steps: [], auto: 'waiting', target: null, ...extra })

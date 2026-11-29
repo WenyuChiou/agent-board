@@ -19,7 +19,6 @@ const resolveLocal = (specifier, context, next) => {
 registerHooks({ resolve: resolveLocal })
 
 const { BOARD_SCRIPT } = await import('../hooks/board-script.ts')
-const { asData } = await import('../hooks/mirror.ts')
 const { EN } = await import('../hooks/strings-en.ts')
 const { ZH_CN } = await import('../hooks/strings-zh-cn.ts')
 const { ZH_TW } = await import('../hooks/i18n.ts')
@@ -28,7 +27,6 @@ const {
   address,
   claimMessages,
   deliveryText,
-  HOP_LIMIT,
   PEER_PAIR_BUDGET,
   queueMessage,
   textHash,
@@ -479,187 +477,204 @@ test('--send ignores session values in the environment', async () => {
   }
 })
 
-// Case 3
-test('--send from an authenticated receiver names its task', async () => {
+// #1776 round cap: the hub cannot prove who sends a message, so peer-send names a sender only where main did, and a retry of a
+// saved id never works the sender out again. Each case below runs in a hub of its own; the sessions a case names are reported
+// in one workspace, and a case adds the reports it needs to `reports`.
+const PEER_SENDER = 'codex:sess-ps-s'
+const withPeerHub = async run => {
   const root = tempRoot()
   let hub
   try {
-    const homeDir = join(root, 'home')
-    const ws = join(homeDir, 'workspace')
+    const ws = join(root, 'workspace')
+    mkdirSync(ws, { recursive: true })
+    const reports = []
+    const reported = (agent, session, dir = ws) => reports.push({ agent, session, updated: Date.now() - 10_000, dir, title: 'Synthetic' })
+    // The sender and a live target are the sessions most cases use; a hook mailbox gets its report in the case that needs one.
+    reported('codex', 'sess-ps-s')
+    reported('claude', 'sess-ps-t')
+    hub = await startHub(root, { reportsOf: () => reports })
+    const digest = workspaceDigestOf(ws)
+    const fromOf = id => hub.store.snapshot(Date.now(), reports).messages.find(one => one.id === id)?.from
+    const storedCount = () => hub.store.snapshot(Date.now(), reports).messages.length
+    const enrollMcp = (agent, session) => hub.store.act('mcp-enroll', { agent, session, surface: 'mcp', owner: '123:start', folderDigest: digest, until: Date.now() + 60_000 }, Date.now())
+    const send = (id, agent, session, extra = {}) => hub.post('peer-send', { agent, session, text: 'Hi', id, from: PEER_SENDER, folderDigest: digest, ...extra })
+    await run({ root, ws, hub, digest, reports, reported, fromOf, storedCount, enrollMcp, send })
+  } finally {
+    if (hub) await hub.close()
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+  }
+}
+
+// Rows 1 and 2
+test('peer-send refuses connection credentials and stores nothing', () => withPeerHub(async ({ ws, hub, storedCount, send }) => {
+  const sender = await registerReceiver(hub, { agent: 'codex', session: 'sess-ps-s', dir: ws })
+  await registerReceiver(hub, { agent: 'claude', session: 'sess-ps-t', dir: ws })
+  const credentialed = (id, reg) => send(id, 'claude', 'sess-ps-t', { from: undefined, source: reg.id, secret: reg.secret })
+  const alone = await credentialed('creds-alone', sender)
+  assert.equal(alone.status, 409, JSON.stringify(alone.data))
+  assert.equal(alone.data.error, 'UNKNOWN_FIELD')
+  // A second registration of the session makes both connections contested; neither one's credentials send anything either.
+  const duplicate = await registerReceiver(hub, { agent: 'codex', session: 'sess-ps-s', dir: ws })
+  for (const [id, reg] of [['creds-first', sender], ['creds-second', duplicate]]) {
+    const sent = await credentialed(id, reg)
+    assert.equal(sent.status, 409, JSON.stringify(sent.data))
+    assert.equal(sent.data.error, 'UNKNOWN_FIELD')
+  }
+  assert.equal(storedCount(), 0)
+}))
+
+// Row 3
+test('credentials from registering an unconnected session cannot name it as a peer sender', () => withPeerHub(async ({ root, ws, hub, reported, storedCount, send }) => {
+  const elsewhere = join(root, 'other-project')
+  mkdirSync(elsewhere, { recursive: true })
+  reported('codex', 'sess-ps-x', elsewhere)
+  const registered = await registerReceiver(hub, { agent: 'codex', session: 'sess-ps-x', dir: elsewhere })
+  await registerReceiver(hub, { agent: 'claude', session: 'sess-ps-t', dir: ws })
+  const sent = await send('creds-unconnected', 'claude', 'sess-ps-t', { from: undefined, source: registered.id, secret: registered.secret, crossProject: true })
+  assert.equal(sent.status, 409, JSON.stringify(sent.data))
+  assert.equal(sent.data.error, 'UNKNOWN_FIELD')
+  assert.equal(storedCount(), 0)
+}))
+
+// Row 4
+test('peer-send keeps a named sender only for an MCP mailbox whose own folder digest the caller names', () => withPeerHub(async ({ fromOf, storedCount, enrollMcp, send }) => {
+  enrollMcp('cursor', 'sess-ps-m1')
+  const named = await send('named-mailbox', 'cursor', 'sess-ps-m1')
+  assert.equal(named.status, 200, JSON.stringify(named.data))
+  assert.equal(fromOf('named-mailbox'), PEER_SENDER)
+  // Another folder's digest is refused before anything is stored.
+  const other = await send('other-folder', 'cursor', 'sess-ps-m1', { folderDigest: 'b'.repeat(64) })
+  assert.equal(other.status, 409, JSON.stringify(other.data))
+  assert.equal(other.data.error, 'WORKSPACE_MISMATCH')
+  assert.equal(storedCount(), 1)
+}))
+
+// Row 5
+test('peer-send to a hook mailbox with no folder digest of its own is stored as unverified', () => withPeerHub(async ({ hub, reported, fromOf, send }) => {
+  reported('cursor', 'sess-ps-h1')
+  hub.store.act('mailbox-turn', { agent: 'cursor', session: 'sess-ps-h1', surface: 'hook' }, Date.now())
+  // The folder a report names may let the message in, but it proves nothing about who sent it.
+  const sent = await send('named-hook', 'cursor', 'sess-ps-h1')
+  assert.equal(sent.status, 200, JSON.stringify(sent.data))
+  assert.equal(fromOf('named-hook'), 'unverified')
+}))
+
+// Row 6
+test('peer-send to a mailbox whose workspace nothing records is refused', () => withPeerHub(async ({ hub, storedCount, send }) => {
+  hub.store.act('mailbox-turn', { agent: 'cursor', session: 'sess-ps-h2', surface: 'hook' }, Date.now())
+  const sent = await send('unrecorded-hook', 'cursor', 'sess-ps-h2')
+  assert.equal(sent.status, 409, JSON.stringify(sent.data))
+  assert.equal(sent.data.error, 'WORKSPACE_UNKNOWN')
+  assert.equal(storedCount(), 0)
+}))
+
+// Row 7
+test('peer-send to a live session stores a named sender as unverified', () => withPeerHub(async ({ ws, hub, fromOf, send }) => {
+  await registerReceiver(hub, { agent: 'claude', session: 'sess-ps-t', dir: ws })
+  const sent = await send('named-live', 'claude', 'sess-ps-t')
+  assert.equal(sent.status, 200, JSON.stringify(sent.data))
+  assert.equal(fromOf('named-live'), 'unverified')
+}))
+
+// Row 8
+test('a cross-project peer-send is stored as unverified', () => withPeerHub(async ({ ws, hub, fromOf, enrollMcp, send }) => {
+  await registerReceiver(hub, { agent: 'claude', session: 'sess-ps-t', dir: ws })
+  enrollMcp('cursor', 'sess-ps-m2')
+  // One target per send: a pair has one open message at a time.
+  for (const [id, agent, session] of [['cross-live', 'claude', 'sess-ps-t'], ['cross-mailbox', 'cursor', 'sess-ps-m2']]) {
+    const sent = await send(id, agent, session, { crossProject: true })
+    assert.equal(sent.status, 200, JSON.stringify(sent.data))
+    assert.equal(fromOf(id), 'unverified', id)
+  }
+}))
+
+// Row 10
+test('an exact retry of a saved peer message returns its receipt after the recipient registers', () => withPeerHub(async ({ ws, hub, fromOf, storedCount, enrollMcp, send }) => {
+  enrollMcp('cursor', 'sess-ps-m3')
+  const first = await send('retry-registers', 'cursor', 'sess-ps-m3')
+  assert.equal(first.status, 200, JSON.stringify(first.data))
+  assert.equal(fromOf('retry-registers'), PEER_SENDER)
+  await registerReceiver(hub, { agent: 'cursor', session: 'sess-ps-m3', dir: ws })
+  const retry = await send('retry-registers', 'cursor', 'sess-ps-m3')
+  assert.equal(retry.status, 200, JSON.stringify(retry.data))
+  assert.equal(retry.data.id, 'retry-registers')
+  assert.equal(fromOf('retry-registers'), PEER_SENDER)
+  assert.equal(storedCount(), 1)
+}))
+
+// Row 11
+test('a retry of a saved unverified message stays unverified when the recipient\'s connection has gone', () => withPeerHub(async ({ ws, hub, fromOf, storedCount, enrollMcp, send }) => {
+  enrollMcp('gemini', 'sess-ps-m4')
+  const live = await registerReceiver(hub, { agent: 'gemini', session: 'sess-ps-m4', dir: ws })
+  const first = await send('retry-gone', 'gemini', 'sess-ps-m4')
+  assert.equal(first.status, 200, JSON.stringify(first.data))
+  assert.equal(fromOf('retry-gone'), 'unverified')
+  await pollAndAck(hub, live)
+  const left = await hub.post('disconnect', { connection: live.id, secret: live.secret, turn: live.turn })
+  assert.equal(left.status, 200, JSON.stringify(left.data))
+  // The session's MCP mailbox now stands alone, and would name the sender; the saved message did not.
+  const retry = await send('retry-gone', 'gemini', 'sess-ps-m4')
+  assert.equal(retry.status, 200, JSON.stringify(retry.data))
+  assert.equal(fromOf('retry-gone'), 'unverified')
+  assert.equal(storedCount(), 1)
+}))
+
+// Row 12
+test('a retry of a saved id that names another sender is refused and the saved sender stays', () => withPeerHub(async ({ fromOf, enrollMcp, send }) => {
+  enrollMcp('cursor', 'sess-ps-m5')
+  const first = await send('retry-other', 'cursor', 'sess-ps-m5')
+  assert.equal(first.status, 200, JSON.stringify(first.data))
+  for (const from of ['codex:sess-ps-other', 'unverified']) {
+    const retry = await send('retry-other', 'cursor', 'sess-ps-m5', { from })
+    assert.equal(retry.status, 409, `${from}: ${JSON.stringify(retry.data)}`)
+    assert.equal(retry.data.error, 'ID_CONFLICT')
+    assert.equal(fromOf('retry-other'), PEER_SENDER)
+  }
+}))
+
+// Row 13
+test('a retry of a saved unverified message returns its receipt whatever sender it names', () => withPeerHub(async ({ fromOf, storedCount, enrollMcp, send }) => {
+  enrollMcp('cursor', 'sess-ps-m6')
+  const first = await send('retry-unverified', 'cursor', 'sess-ps-m6', { from: 'unverified' })
+  assert.equal(first.status, 200, JSON.stringify(first.data))
+  for (const from of [PEER_SENDER, 'codex:sess-ps-other', 'unverified']) {
+    const retry = await send('retry-unverified', 'cursor', 'sess-ps-m6', { from })
+    assert.equal(retry.status, 200, `${from}: ${JSON.stringify(retry.data)}`)
+    assert.equal(fromOf('retry-unverified'), 'unverified')
+  }
+  assert.equal(storedCount(), 1)
+}))
+
+// Row 14
+test('--send ignores connection values in the environment', async () => {
+  const root = tempRoot()
+  let hub
+  try {
+    const ws = join(root, 'workspace')
     mkdirSync(ws, { recursive: true })
     const now = Date.now()
     const progressPath = join(root, 'progress.md')
-    const rawSenderTitle = `Fix \`\`\` "${join(homeDir, 'secret', 'file.ts')}"\u0007 now`
     writeFileSync(progressPath, [
-      autoBlock({ agent: 'codex', session: 'sess-auth-301', project: 'AuthProj', title: rawSenderTitle, dir: ws, updatedIso: isoAgo(now) }),
-      autoBlock({ agent: 'claude', session: 'sess-auth-302', project: 'AuthProj', title: 'Run check', dir: ws, updatedIso: isoAgo(now) }),
+      autoBlock({ agent: 'codex', session: 'sess-env-211', project: 'RepoEnv', title: 'Sender task', dir: ws, updatedIso: isoAgo(now) }),
+      autoBlock({ agent: 'claude', session: 'sess-env-212', project: 'RepoEnv', title: 'Review task', dir: ws, updatedIso: isoAgo(now) }),
     ].join('\n'))
+    const reports = [
+      { agent: 'codex', session: 'sess-env-211', updated: now - 60_000, dir: ws, title: 'Sender task' },
+      { agent: 'claude', session: 'sess-env-212', updated: now - 60_000, dir: ws, title: 'Review task' },
+    ]
+    hub = await startHub(root, { progressPath, reportsOf: () => reports })
+    const senderReg = await registerReceiver(hub, { agent: 'codex', session: 'sess-env-211', dir: ws })
+    const targetReg = await registerReceiver(hub, { agent: 'claude', session: 'sess-env-212', dir: ws })
 
-    hub = await startServeHub(root, { progressPath, homeDir })
-    const senderReg = await registerReceiver(hub, { agent: 'codex', session: 'sess-auth-301', dir: ws })
-    const targetReg = await registerReceiver(hub, { agent: 'claude', session: 'sess-auth-302', dir: ws })
-
-    const res = await runCli(root, ['--lang', 'en', '--progress-file', progressPath, '--messages-dir', join(root, 'messages'), '--send', 'claude', 'Authenticated send'], {
+    const res = await runCli(root, ['--lang', 'en', '--progress-file', progressPath, '--messages-dir', join(root, 'messages'), '--send', 'claude', 'Connection check'], {
       cwd: ws,
-      env: { HOME: homeDir, USERPROFILE: homeDir, XDG_RUNTIME_DIR: join(root, 'runtime'), AGENT_BOARD_CONNECTION_ID: senderReg.id, AGENT_BOARD_CONNECTION_SECRET: senderReg.secret },
+      env: { AGENT_BOARD_CONNECTION_ID: senderReg.id, AGENT_BOARD_CONNECTION_SECRET: senderReg.secret },
     })
     assert.equal(res.status, 0, res.stderr)
-
     const polled = await pollAndAck(hub, targetReg)
     assert.equal(polled.length, 1)
-    assert.equal(polled[0].from, 'codex:sess-auth-301')
-    assert.equal(typeof polled[0].senderTitle, 'string')
-    assert.ok(polled[0].senderTitle.includes('Fix'), polled[0].senderTitle)
-    assert.ok(polled[0].senderTitle.includes("'"), polled[0].senderTitle)
-    assert.ok(!polled[0].senderTitle.includes('"'), polled[0].senderTitle)
-    assert.ok(!polled[0].senderTitle.includes(homeDir), polled[0].senderTitle)
-
-    const deliveryEn = deliveryText(polled[0], EN)
-    const deliveryTw = deliveryText(polled[0], ZH_TW)
-    const linesEn = deliveryEn.split('\n')
-    const linesTw = deliveryTw.split('\n')
-    const safeTitle = asData(polled[0].senderTitle, 120)
-    assert.equal(linesEn[0], EN.messagesDeliveryAgent('Codex'))
-    assert.equal(linesTw[0], ZH_TW.messagesDeliveryAgent('Codex'))
-    assert.equal(linesEn[0].includes('Fix'), false)
-    assert.equal(linesEn[2], EN.cliSendNoReplyLoop)
-    assert.deepEqual(linesEn.slice(3, 7), [
-      EN.dataNote,
-      '```text',
-      EN.cliSendSenderWithTitle('Codex', safeTitle),
-      '```',
-    ])
-    assert.deepEqual(linesTw.slice(3, 7), [
-      ZH_TW.dataNote,
-      '```text',
-      ZH_TW.cliSendSenderWithTitle('Codex', safeTitle),
-      '```',
-    ])
-    assert.equal(linesEn[5].includes('```'), false)
-    assert.ok(linesEn.indexOf(EN.cliSendNoReplyLoop) < linesEn.findIndex(line => line.startsWith('<<<AB-')))
-    assert.ok(6 < linesEn.findIndex(line => line.startsWith('<<<AB-')))
-
-    // Receiver credentials supplied while no hub is serving this folder must refuse cleanly.
-    const offlineProgress = join(root, 'offline-progress.md')
-    const offlineMessages = join(root, 'offline-messages')
-    mkdirSync(offlineMessages, { recursive: true })
-    writeFileSync(offlineProgress, autoBlock({ agent: 'claude', session: 'sess-off-303', project: 'AuthProj', title: 'Target', dir: ws, updatedIso: isoAgo(now) }))
-    let offState = { messages: [], mailboxes: [] }
-    offState = enrollMailbox(offState, 'claude', 'sess-off-303', 'cli', now, 600_000)
-    writeFileSync(join(offlineMessages, 'messages.json'), JSON.stringify({ version: 2, ...offState }))
-    const offlineRes = await runCli(root, ['--lang', 'en', '--progress-file', offlineProgress, '--messages-dir', offlineMessages, '--send', 'claude', 'Should fail'], {
-      cwd: ws,
-      env: { HOME: homeDir, USERPROFILE: homeDir, XDG_RUNTIME_DIR: join(root, 'runtime'), AGENT_BOARD_CONNECTION_ID: senderReg.id, AGENT_BOARD_CONNECTION_SECRET: senderReg.secret },
-    })
-    assert.equal(offlineRes.status, 1)
-  } finally {
-    if (hub) await hub.close()
-    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
-  }
-})
-
-// Case 4
-test('peer-send refuses a sender title from the request', async () => {
-  const root = tempRoot()
-  let hub
-  try {
-    const ws = join(root, 'workspace')
-    mkdirSync(ws, { recursive: true })
-    const now = Date.now()
-    const reports = [
-      { agent: 'codex', session: 'sess-ps-401', updated: now - 10_000, dir: ws, title: 'Hub reported title' },
-      { agent: 'claude', session: 'sess-ps-402', updated: now - 10_000, dir: ws, title: 'Target' },
-    ]
-    hub = await startHub(root, { reportsOf: () => reports })
-    const senderReg = await registerReceiver(hub, { agent: 'codex', session: 'sess-ps-401', dir: ws })
-    await registerReceiver(hub, { agent: 'claude', session: 'sess-ps-402', dir: ws })
-    const digest = workspaceDigestOf(ws)
-
-    const authSpoof = await hub.post('peer-send', {
-      agent: 'claude',
-      session: 'sess-ps-402',
-      text: 'Hi',
-      id: 'spoof-auth-1',
-      source: senderReg.id,
-      secret: senderReg.secret,
-      senderTitle: 'Spoofed Title',
-      folderDigest: digest,
-    })
-    assert.equal(authSpoof.status, 409)
-    assert.equal(authSpoof.data.error, 'UNKNOWN_FIELD')
-
-    const unverifiedSpoof = await hub.post('peer-send', {
-      agent: 'claude',
-      session: 'sess-ps-402',
-      text: 'Hi',
-      id: 'spoof-unverified-1',
-      from: 'unverified',
-      senderTitle: 'Spoofed Title',
-      folderDigest: digest,
-    })
-    assert.equal(unverifiedSpoof.status, 409)
-    assert.equal(unverifiedSpoof.data.error, 'UNKNOWN_FIELD')
-
-    const authValid = await hub.post('peer-send', {
-      agent: 'claude',
-      session: 'sess-ps-402',
-      text: 'From hub report',
-      id: 'valid-auth-1',
-      source: senderReg.id,
-      secret: senderReg.secret,
-      folderDigest: digest,
-    })
-    assert.equal(authValid.status, 200)
-    const saved = hub.store.snapshot(Date.now(), reports).messages
-    assert.equal(saved.length, 1)
-    assert.equal(saved[0].from, 'codex:sess-ps-401')
-    assert.equal(saved[0].senderTitle, 'Hub reported title')
-  } finally {
-    if (hub) await hub.close()
-    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
-  }
-})
-
-// #1776 review (codex_890; Codex security review 4690427436 and 4729966277): a send with no connection credentials keeps
-// the sender it names only where main kept it, to a mailbox whose folder digest it names. To a live session, or across
-// projects, it is sent as unverified. The credentials of a contested connection (a second registration of its session) send nothing.
-test('peer-send keeps an unproven sender only for a mailbox in the named folder, and refuses a contested sender', async () => {
-  const root = tempRoot()
-  let hub
-  try {
-    const ws = join(root, 'workspace')
-    mkdirSync(ws, { recursive: true })
-    const now = Date.now()
-    const reports = [
-      { agent: 'codex', session: 'sess-ps-411', updated: now - 10_000, dir: ws, title: 'Sender' },
-      { agent: 'claude', session: 'sess-ps-412', updated: now - 10_000, dir: ws, title: 'Target' },
-    ]
-    hub = await startHub(root, { reportsOf: () => reports })
-    const senderReg = await registerReceiver(hub, { agent: 'codex', session: 'sess-ps-411', dir: ws })
-    // One target per send: a pair has one open message at a time.
-    for (const session of ['sess-ps-412', 'sess-ps-414']) await registerReceiver(hub, { agent: 'claude', session, dir: ws })
-    const digest = workspaceDigestOf(ws)
-    for (const session of ['sess-ps-413', 'sess-ps-415']) hub.store.act('mcp-enroll', { agent: 'cursor', session, surface: 'mcp', owner: '123:start', folderDigest: digest, until: Date.now() + 60_000 }, Date.now())
-    const fromOf = id => hub.store.snapshot(Date.now(), reports).messages.find(one => one.id === id)?.from
-    const forged = (id, agent, session, extra = {}) => hub.post('peer-send', { agent, session, text: 'Hi', id, from: 'codex:sess-ps-411', folderDigest: digest, ...extra })
-    for (const [id, agent, session, extra, from] of [
-      ['forged-live', 'claude', 'sess-ps-412', {}, 'unverified'],
-      ['forged-live-cross', 'claude', 'sess-ps-414', { crossProject: true }, 'unverified'],
-      ['forged-mailbox-cross', 'cursor', 'sess-ps-413', { crossProject: true }, 'unverified'],
-      ['named-mailbox', 'cursor', 'sess-ps-415', {}, 'codex:sess-ps-411'],
-    ]) {
-      const sent = await forged(id, agent, session, extra)
-      assert.equal(sent.status, 200, JSON.stringify(sent.data))
-      assert.equal(fromOf(id), from, id)
-    }
-    // A second registration of the sender's session marks both connections contested: neither one's credentials send.
-    const duplicate = await registerReceiver(hub, { agent: 'codex', session: 'sess-ps-411', dir: ws })
-    for (const [id, reg] of [['contested-first', senderReg], ['contested-second', duplicate]]) {
-      const sent = await hub.post('peer-send', { agent: 'claude', session: 'sess-ps-412', text: 'Hi', id, source: reg.id, secret: reg.secret, folderDigest: digest })
-      assert.equal(sent.status, 409, JSON.stringify(sent.data))
-      assert.equal(sent.data.error, 'CONTESTED')
-      assert.equal(fromOf(id), undefined)
-    }
+    assert.equal(polled[0].from, 'unverified')
+    assert.equal('senderTitle' in polled[0], false)
   } finally {
     if (hub) await hub.close()
     rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
@@ -1090,59 +1105,6 @@ test('--send refuses cross-project agent sends unless --cross-project is given',
     received.push(...(await pollAndAck(hub, targetReg)).map(one => one.text))
 
     assert.deepEqual(received, ['--json', '--json'])
-  } finally {
-    if (hub) await hub.close()
-    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
-  }
-})
-
-// Retained 13
-test('--send stops a reply loop at HOP_LIMIT for an authenticated receiver', async () => {
-  const root = tempRoot()
-  let hub
-  try {
-    const ws = join(root, 'workspace')
-    mkdirSync(ws, { recursive: true })
-    const now = Date.now()
-    const progressPath = join(root, 'progress.md')
-    writeFileSync(progressPath, [
-      autoBlock({ agent: 'codex', session: 'sess-hop-a', project: 'HopRepo', title: 'Agent A', dir: ws, updatedIso: isoAgo(now) }),
-      autoBlock({ agent: 'claude', session: 'sess-hop-b', project: 'HopRepo', title: 'Agent B', dir: ws, updatedIso: isoAgo(now) }),
-    ].join('\n'))
-    const reports = [
-      { agent: 'codex', session: 'sess-hop-a', updated: now - 30_000, dir: ws, title: 'Agent A' },
-      { agent: 'claude', session: 'sess-hop-b', updated: now - 30_000, dir: ws, title: 'Agent B' },
-    ]
-    hub = await startHub(root, { progressPath, reportsOf: () => reports })
-    const regA = await registerReceiver(hub, { agent: 'codex', session: 'sess-hop-a', dir: ws })
-    const regB = await registerReceiver(hub, { agent: 'claude', session: 'sess-hop-b', dir: ws })
-
-    const hop1 = await hub.post('peer-send', {
-      agent: 'claude',
-      session: 'sess-hop-b',
-      text: 'Hop 1',
-      id: 'hop-seed-1',
-      source: regA.id,
-      secret: regA.secret,
-      folderDigest: workspaceDigestOf(ws),
-    })
-    assert.equal(hop1.status, 200, JSON.stringify(hop1.data))
-    await pollAndAck(hub, regB)
-
-    const hop2 = await runCli(root, ['--lang', 'en', '--progress-file', progressPath, '--messages-dir', join(root, 'messages'), '--send', 'codex', 'Hop 2'], {
-      cwd: ws,
-      env: { AGENT_BOARD_CONNECTION_ID: regB.id, AGENT_BOARD_CONNECTION_SECRET: regB.secret },
-    })
-    assert.equal(hop2.status, 0, hop2.stderr)
-    await pollAndAck(hub, regA)
-
-    const hop3 = await runCli(root, ['--lang', 'en', '--progress-file', progressPath, '--messages-dir', join(root, 'messages'), '--send', 'claude', 'Hop 3 blocked'], {
-      cwd: ws,
-      env: { AGENT_BOARD_CONNECTION_ID: regA.id, AGENT_BOARD_CONNECTION_SECRET: regA.secret },
-    })
-    assert.equal(hop3.status, 1)
-    assert.equal(hop3.stderr.trim(), EN.cliSendHopLimit(HOP_LIMIT))
-    assert.equal(hub.store.snapshot(Date.now(), reports).messages.length, HOP_LIMIT)
   } finally {
     if (hub) await hub.close()
     rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
