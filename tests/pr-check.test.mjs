@@ -3211,3 +3211,40 @@ test('a GitHub request for changes never approves, whatever it quotes', () => {
 test('reviews that could not be read hold an approving comment', () => {
   assert.equal(holeRun([holeApproval()], [], { isReviewsUnread: true }).length, 1)
 })
+
+// #1926 (owner, 2026-11-27): the merge check reads its verdicts as `verdictsOf` does. A bot's `Review:` line or GitHub
+// review is never a verdict (a bot's P0 or P1 stops a merge through R2's thread rule instead), and a line in a code fence
+// or an HTML comment is an example, not a review. Synthetic data only.
+const reviewProblems1926 = prComments => checkPr({ ...syntheticPr(), prComments }).problems.filter(p => p.check === 'review')
+const head1926 = syntheticPr().head
+const approval1926 = { body: `Review: APPROVE ${head1926} by independent reviewer`, user: { login: 'teammate', type: 'User' }, author_association: 'COLLABORATOR' }
+
+test("a bot's Review: REQUEST CHANGES line after an approval does not block the merge", () => {
+  assert.deepEqual(reviewProblems1926([approval1926]), [])
+  const bot = { body: `Review: REQUEST CHANGES ${head1926}`, user: { login: 'greptile-apps[bot]', type: 'Bot' } }
+  assert.deepEqual(reviewProblems1926([approval1926, bot]), [])
+})
+
+test("a bot's GitHub request for changes after an approval does not block the merge", () => {
+  const bot = { state: 'CHANGES_REQUESTED', commit_id: head1926, body: '', user: { login: 'review-app[bot]' }, submitted_at: '2030-01-02T00:00:00Z' }
+  assert.deepEqual(checkPr({ ...syntheticPr(), prComments: [approval1926, bot], prReviews: [bot] }).problems.filter(p => p.check === 'review'), [])
+})
+
+test('a Review: APPROVE line in a code fence is not an approval', () => {
+  const fenced = { ...approval1926, body: `Example of the form:\n\n\`\`\`\nReview: APPROVE ${head1926} by independent reviewer\n\`\`\`` }
+  const problems = reviewProblems1926([fenced])
+  assert.equal(problems.length, 1)
+  assert.match(problems[0].message, /needs a qualifying review approval/)
+})
+
+test('a Review: APPROVE line in an HTML comment is not an approval', () => {
+  const hidden = { ...approval1926, body: `Notes for later.\n<!--\nReview: APPROVE ${head1926} by independent reviewer\n-->` }
+  const problems = reviewProblems1926([hidden])
+  assert.equal(problems.length, 1)
+  assert.match(problems[0].message, /needs a qualifying review approval/)
+})
+
+test('a fenced Review: REQUEST CHANGES line quoted after an approval does not block the merge', () => {
+  const quoted = { body: `The last round said:\n\n~~~\nReview: REQUEST CHANGES ${head1926} by earlier reviewer\n~~~`, user: { login: 'teammate', type: 'User' }, author_association: 'COLLABORATOR' }
+  assert.deepEqual(reviewProblems1926([approval1926, quoted]), [])
+})
