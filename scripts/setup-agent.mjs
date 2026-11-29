@@ -685,11 +685,12 @@ const main = () => {
     if (daemon !== undefined) return typeof daemon === 'string' && !isCurrent(daemon) && isCurrent(version) ? words('codexRestart', { daemon, version, least }) : one(daemon)
     return version === undefined || (version !== null && typeof version !== 'string') ? '' : one(version)
   }
-  // A first setup reads no Codex before the person's yes (#1806), so its version line comes after the apply, from the doctor,
-  // read-only, through the Codex the person named or the one on PATH (#2038).
+  // A first setup reads no Codex before the person's yes (#1806), so its version line comes after the apply, read-only
+  // (--codex-version lists no hook, so a hook turned off cannot hide it), through the Codex the person named or the one on
+  // PATH (#2038).
   const versionReadBack = (plan, codex) => {
     const script = plan.script ?? join(plan.data, 'agent-board.mjs')
-    const read = spawnSync(process.execPath, [script, ...common, '--agent', 'codex', '--codex-doctor', '--json', '--codex-bin', codex], { encoding: 'utf8', windowsHide: true })
+    const read = spawnSync(process.execPath, [script, ...common, '--agent', 'codex', '--codex-version', '--codex-bin', codex], { encoding: 'utf8', windowsHide: true })
     try { return read.status === 0 ? codexVersionWords(JSON.parse(read.stdout)) : '' } catch { return '' }
   }
   const versionAfterApply = []

@@ -26,8 +26,8 @@ import type { LocalAgent } from '../hooks/local-agents'
 import type { AgentClaim } from '../hooks/session-liveness'
 import { deepseekLocalPlugin, deepseekPatch, openclawLocalPlugin } from '../hooks/portable-agents'
 import { BACKGROUND_TURN_ENV, HOOK_ACCEPTS_ENV, HOOK_SESSION_ENV, HOOK_VERSION, hookWorker, hostHookTimeout } from '../hooks/hook-safety'
-import { codexVersionOfError, discoverCodexBinary, inspectCodexConfigToml, trustCodex } from './codex-host'
-import { explicitCodexExecutable, readDaemonVersion } from './codex-receiver.mjs'
+import { codexLaunchTarget, codexVersionOfError, discoverCodexBinary, inspectCodexConfigToml, readCodexVersion, trustCodex } from './codex-host'
+import { readDaemonVersion } from './codex-receiver.mjs'
 import { withLocalLock } from './local-lock'
 import { installControlRoot, withInstallLock } from './install-control'
 import { ConnectTransaction } from './connect-transaction'
@@ -504,10 +504,15 @@ const codexVersionLines = (result: LocalPlan, words: Strings['localSummary']): s
   if (daemonVersion !== undefined) return [typeof daemonVersion === 'string' && !isCodexCurrent(daemonVersion) && isCodexCurrent(codexVersion) ? words.codexVersionRestart(daemonVersion, codexVersion, CODEX_LEAST_VERSION) : codexVersionLine(daemonVersion, words)]
   return codexVersion === undefined ? [] : [codexVersionLine(codexVersion, words)]
 }
-// Asks the running daemon for its version through the Codex program at `executable`, as the receiver connects (#2038).
-const daemonVersionThrough = async (executable: string | undefined): Promise<string | null | undefined> => {
-  const target = executable === undefined || !isAbsolute(executable) ? null : explicitCodexExecutable(executable)
-  return target === null ? undefined : readDaemonVersion({ executable: target })
+// Asks the running daemon for its version through the Codex program at `executable`, as the receiver connects (#2038). npm's
+// codex.cmd or codex.ps1 goes through its checked launcher, as the trust read does; CODEX_HOME is the home that read used.
+const daemonVersionThrough = async (executable: string | undefined, codexHome: string): Promise<string | null | undefined> => {
+  let target: string
+  try {
+    if (executable === undefined || !isAbsolute(executable)) return undefined
+    target = codexLaunchTarget(executable)
+  } catch { return undefined }
+  return readDaemonVersion({ executable: target, env: { ...process.env, CODEX_HOME: codexHome } })
 }
 
 export const codexDoctorOutput = (result: LocalPlan & {
@@ -622,7 +627,7 @@ const filesByFolder = (mode: string, agent: string): boolean => mode === '--code
 // runs as --report does and prints nothing, because Codex and Gemini read a hook's stdout as a decision.
 export const runCodexLocal = async (args: string[], boardPath: string, s: Strings, planInput?: Json, local?: { output: (value: unknown) => void; beforeApply?: (plan: LocalPlan) => void }): Promise<boolean> => {
   args = args.map(arg => arg === '--report' ? '--codex-report' : arg === '--remove' ? '--codex-remove' : arg)
-  const mode = ['--recover-hooks', '--codex-setup', '--codex-doctor', '--codex-remove', '--codex-trust', '--hermes-trust', '--codex-report', '--codex-event', '--agent-status', '--plan-event', '--mailbox'].find(one => args.includes(one))
+  const mode = ['--recover-hooks', '--codex-setup', '--codex-doctor', '--codex-version', '--codex-remove', '--codex-trust', '--hermes-trust', '--codex-report', '--codex-event', '--agent-status', '--plan-event', '--mailbox'].find(one => args.includes(one))
   if (!mode) return false
   const flag = (name: string): string | undefined => {
     const index = args.indexOf(name)
@@ -755,7 +760,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   const isAsPlanned = (file: string): boolean => same(take(file), before.get(file) ?? NO_PATH)
   // A board run (a report, a hook event, a status, a hook recovery, the mailbox) only reads where the board is from the
   // install records and writes none of them, so it reads them as main does (#1607).
-  const isInstallRun = mode === '--codex-setup' || mode === '--codex-remove' || mode === '--codex-trust' || mode === '--hermes-trust' || mode === '--codex-doctor'
+  const isInstallRun = mode === '--codex-setup' || mode === '--codex-remove' || mode === '--codex-trust' || mode === '--hermes-trust' || mode === '--codex-doctor' || mode === '--codex-version'
   const jsonInitial = (file: string): Json => {
     try {
       // An install record that is not valid UTF-8 stops setup, removal, trust and doctor, another agent's record too:
@@ -2332,7 +2337,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       codexVersion = codexVersionOfError(error)
     }
     // The running daemon, through the same Codex this read reached (#2038).
-    if (codexVersion !== undefined) daemonVersion = await daemonVersionThrough(executable)
+    if (codexVersion !== undefined) daemonVersion = await daemonVersionThrough(executable, dirname(configs.codex!))
   }
   // Whether this board approved the hooks before, so an update tells an approval the person revoked from one never given
   // (#1314). A record from before this field says neither, and an update treats that as revoked.
@@ -2451,6 +2456,16 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     output({ mode: 'trust', agent, file: allowlistFile, entries: wanted.map(([event, command]) => ({ event, command, trusted: isApplied || !missing.some(one => one[0] === event) })), changes: missing.length, ...(isApplied ? { applied: true } : {}) })
     return true
   }
+  // Only the versions, read-only, for setup's line after it applied (#2038): the program's and the running daemon's. No hook is
+  // listed, so a hook turned off cannot hide them, as it would end the doctor's own read through a named Codex.
+  if (mode === '--codex-version') {
+    const executable = agent === 'codex' ? flag('--codex-bin') ?? discoverCodexBinary() : undefined
+    const codexHome = dirname(configs.codex!)
+    const codexVersion = executable === undefined || !isAbsolute(executable) ? undefined : await readCodexVersion(executable, codexHome)
+    const daemonVersion = codexVersion === undefined ? undefined : await daemonVersionThrough(executable, codexHome)
+    output({ agent, ...(codexVersion === undefined ? {} : { codexVersion, codexLeast: CODEX_LEAST_VERSION }), ...(daemonVersion === undefined ? {} : { daemonVersion }) })
+    return true
+  }
   if (mode === '--codex-doctor') {
     const installed = conflicts.length === 0 && changes.length === 0 && readLocal(manifestFile) !== null
     const configToml = join(dirname(configs.codex!), 'config.toml')
@@ -2473,7 +2488,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     }
     if (host) codexVersion = host.codexVersion
     // The daemon the receiver delivers through, asked only once this check has reached the Codex program (#2038).
-    const daemonVersion = codexVersion === undefined ? undefined : await daemonVersionThrough(executable)
+    const daemonVersion = codexVersion === undefined ? undefined : await daemonVersionThrough(executable, dirname(configs.codex!))
     let hooksTrusted: boolean | 'unknown' = 'unknown'
     if (agent === 'hermes' && installed) hooksTrusted = hermesTrust()
     if (host) {

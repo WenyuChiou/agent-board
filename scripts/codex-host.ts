@@ -200,11 +200,14 @@ const codexShimTarget = (executable: string): string => {
   }
 }
 
+// The program to start for a Codex path: npm's codex.cmd or codex.ps1 on Windows is its checked launcher, never a shell.
+export const codexLaunchTarget = (executable: string): string => process.platform === 'win32' && /\.(cmd|ps1)$/i.test(executable) ? codexShimTarget(executable) : executable
+
 // A control-only app-server process: no thread/read, resume, model call or transcript access.
 // A deadline is on the performance.now() clock, which a change of the wall clock cannot move.
 const client = (executable: string, timeoutMs = 5000, deadline?: number, initializeMs = timeoutMs, codexHome?: string) => {
   if (!isAbsolute(executable)) throw new Error('ABSOLUTE_CODEX_BINARY_REQUIRED')
-  const target = process.platform === 'win32' && /\.(cmd|ps1)$/i.test(executable) ? codexShimTarget(executable) : executable
+  const target = codexLaunchTarget(executable)
   // The app-server reads its home from CODEX_HOME: an explicit --codex-dir names another
   // directory, so the child must see that home or it answers for the inherited one (#1303).
   const env = codexHome === undefined ? process.env : { ...process.env, CODEX_HOME: codexHome }
@@ -277,6 +280,16 @@ export const inspectCodexHooks = async (executable: string, config: string, expe
     const hooks = problem === undefined ? owned : []
     return { source: resolve(config), sourceHash: createHash('sha256').update(before).digest('hex'), trusted: !isNo, hooks: hooks.map(hook => ({ event: hook.eventName, key: hook.key, hash: hook.currentHash, trust: hook.trustStatus })) }
   } finally { control.close() }
+}
+
+// Only the version the Codex program names in its answer to `initialize`, or null when it names none; undefined when it does not
+// answer. No hook is listed, so a hook turned off or a shape this code does not know cannot hide it (#2038).
+export const readCodexVersion = async (executable: string, codexHome?: string): Promise<string | null | undefined> => {
+  let control: ReturnType<typeof client> | undefined
+  try {
+    control = client(executable, 5000, undefined, 5000, codexHome)
+    return codexVersionOf(await control.initialize())
+  } catch { return undefined } finally { control?.close() }
 }
 
 export const trustCodex = async (executable: string, config: string, groups: Record<string, unknown>, apply: boolean) => {

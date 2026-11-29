@@ -3059,10 +3059,15 @@ test('Windows Codex npm shims resolve without a shell and unknown shims give a n
     key: `hook-${i}`, enabled: true, currentHash: `sha256:${'a'.repeat(64)}`, trustStatus: 'untrusted',
   }))
   f.save(join(root, 'package.json'), JSON.stringify({ name: '@openai/codex', type: 'module' }))
+  // The launcher is also the running daemon's `app-server proxy`, the stand-in daemon, so the doctor reads the daemon's version
+  // through each shim too (#2038, Greptile on PR #2043).
+  const daemonConfig = join(f.home, 'daemon.json')
+  writeFileSync(daemonConfig, JSON.stringify({ log: join(f.home, 'daemon.log'), loaded: [], status: 'idle', userAgent: 'codex_cli_rs/0.167.0 (synthetic)' }))
   f.save(launcher, `import { createInterface } from 'node:readline'
-createInterface({ input: process.stdin }).on('line', line => {
+if (process.argv.includes('proxy')) await import(${JSON.stringify(pathToFileURL(resolve('tests/helpers/codex-daemon-mock.mjs')).href)})
+else createInterface({ input: process.stdin }).on('line', line => {
   const request = JSON.parse(line)
-  if (request.method === 'initialize') console.log(JSON.stringify({ id: request.id, result: {} }))
+  if (request.method === 'initialize') console.log(JSON.stringify({ id: request.id, result: { userAgent: 'codex_cli_rs/0.172.0 (synthetic)' } }))
   if (request.method === 'hooks/list') console.log(JSON.stringify({ id: request.id, result: { data: [{ hooks: ${JSON.stringify(entries)}, errors: [] }] } }))
 })
 `)
@@ -3078,6 +3083,9 @@ createInterface({ input: process.stdin }).on('line', line => {
     assert.equal(JSON.parse(result.stdout).hooks.length, 7)
     assert.ok(JSON.parse(result.stdout).hooks.some(hook => hook.event === 'postToolUse'))
     assert.equal(JSON.parse(result.stdout).applied, false)
+    const doctor = f.command(['--codex-doctor', '--codex-bin', shim, '--json'], undefined, { CODEX_MOCK_CONFIG: daemonConfig })
+    assert.equal(doctor.status, 0, doctor.stderr)
+    assert.deepEqual([JSON.parse(doctor.stdout).codexVersion, JSON.parse(doctor.stdout).daemonVersion], ['0.172.0', '0.167.0'], name)
     f.save(shim, 'not an npm shim')
     for (const lang of ['en', 'zh-TW', 'zh-CN']) {
       const installed = f.install('--lang', lang, '--apply')
@@ -6212,6 +6220,10 @@ test('the Codex doctor and setup keep the version Codex named when its hook chec
   assert.equal(preview.status, 0, preview.stderr)
   const said = EN.setupSummary.codexOld.replaceAll('{version}', '0.167.0').replaceAll('{least}', '0.169.0')
   assert.ok(preview.stdout.split('\n').some(line => line.startsWith('Codex: ') && line.endsWith(`; ${said}`)), preview.stdout)
+  // The line an apply prints reads no hook, so the hook turned off does not hide it there either (Greptile on PR #2043).
+  const applied = setupAgent(f, '--lang', 'en', '--agent', 'codex', '--codex-bin', join(bin, 'codex'), '--apply')
+  assert.equal(applied.status, 0, applied.stderr)
+  assert.ok(applied.stdout.split('\n').includes(`Codex: ${said}`), applied.stdout)
 }))
 
 // The receiver delivers through the running daemon, which keeps its version until it restarts: the doctor and setup name the
