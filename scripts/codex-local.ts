@@ -498,11 +498,13 @@ const isCodexCurrent = (version: string | null | undefined): version is string =
 const codexVersionLine = (version: string | null, words: Strings['localSummary']): string => version === null ? words.codexVersionUnnamed(CODEX_LEAST_VERSION)
   : isNewer(CODEX_LEAST_VERSION, version) ? words.codexVersionOld(version, CODEX_LEAST_VERSION) : words.codexVersionCurrent(version, CODEX_LEAST_VERSION)
 // The running daemon's version counts when it was reached, since the receiver delivers through it; an older daemon in front of a
-// current program is told to restart, not to update. With no daemon reached, the program's version is what a daemon would start on.
+// current program is told to restart, not to update. With no daemon reached, the program's version is what a daemon would start on;
+// a current one says the running service was not read.
 const codexVersionLines = (result: Pick<LocalPlan, 'codexVersion' | 'daemonVersion'>, words: Strings['localSummary']): string[] => {
   const { daemonVersion, codexVersion } = result
   if (daemonVersion !== undefined) return [typeof daemonVersion === 'string' && !isCodexCurrent(daemonVersion) && isCodexCurrent(codexVersion) ? words.codexVersionRestart(daemonVersion, codexVersion, CODEX_LEAST_VERSION) : codexVersionLine(daemonVersion, words)]
-  return codexVersion === undefined ? [] : [codexVersionLine(codexVersion, words)]
+  // A current program in front of a daemon the probe could not reach is not called current outright: an older daemon may still run.
+  return codexVersion === undefined ? [] : [isCodexCurrent(codexVersion) ? words.codexVersionCurrentUnread(codexVersion, CODEX_LEAST_VERSION) : codexVersionLine(codexVersion, words)]
 }
 // Asks the running daemon for its version through the Codex program at `executable`, as the receiver connects (#2038). npm's
 // codex.cmd or codex.ps1 goes through its checked launcher, as the trust read does; CODEX_HOME is the home that read used.

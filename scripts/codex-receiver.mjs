@@ -434,9 +434,11 @@ const connectDaemon = async ({ executable, socket, env, onMessage, onClose, read
   const kill = () => { lost(); websocket.close(); child.kill() }
   let info
   try {
-    // readyMs: a caller that only looks (the doctor, setup) gives up on a proxy that never answers, rather than wait for ever.
-    await (readyMs === undefined ? websocket.ready : Promise.race([websocket.ready, new Promise((_, refuse) => setTimeout(() => refuse(new Error('OWNER_TIMEOUT')), readyMs).unref())]))
-    info = await request('initialize', { clientInfo: { name: 'agent-board-codex-receiver', version: '1' } }, readyMs)
+    // readyMs: a caller that only looks (the doctor, setup) gives up on a proxy that never answers, rather than wait for ever. It
+    // bounds the handshake and the initialize answer together, so the read takes no more than readyMs in all.
+    const until = readyMs === undefined ? undefined : performance.now() + readyMs
+    await (until === undefined ? websocket.ready : Promise.race([websocket.ready, new Promise((_, refuse) => setTimeout(() => refuse(new Error('OWNER_TIMEOUT')), readyMs).unref())]))
+    info = await request('initialize', { clientInfo: { name: 'agent-board-codex-receiver', version: '1' } }, until === undefined ? undefined : Math.max(1, until - performance.now()))
     websocket.send(JSON.stringify({ method: 'initialized', params: {} }))
   } catch (error) { kill(); await exited; throw error }
   return { request, info, isOpen: () => isOpen, kill, close: async () => { kill(); await exited } }

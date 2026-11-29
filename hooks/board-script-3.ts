@@ -599,7 +599,7 @@ export const LINES = [
 "  const { daemonVersion, codexVersion } = result;",
 "  if (daemonVersion !== undefined)",
 "    return [typeof daemonVersion === \"string\" && !isCodexCurrent(daemonVersion) && isCodexCurrent(codexVersion) ? words.codexVersionRestart(daemonVersion, codexVersion, CODEX_LEAST_VERSION) : codexVersionLine(daemonVersion, words)];",
-"  return codexVersion === undefined ? [] : [codexVersionLine(codexVersion, words)];",
+"  return codexVersion === undefined ? [] : [isCodexCurrent(codexVersion) ? words.codexVersionCurrentUnread(codexVersion, CODEX_LEAST_VERSION) : codexVersionLine(codexVersion, words)];",
 "};",
 "var daemonVersionThrough = async (executable, codexHome) => {",
 "  let target;",

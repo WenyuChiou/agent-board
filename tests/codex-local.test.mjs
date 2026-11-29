@@ -6151,9 +6151,10 @@ test('a doctor that reached Codex prints a trust step that runs', () => fixture(
 }))
 
 // Codex 0.167.0 never gets a message from the board (#2038): the doctor and setup's Codex line name the version Codex gives
-// against the 0.169.0 the receiver needs, and say to update it when it is older or names none.
+// against the 0.169.0 the receiver needs, and say to update it when it is older or names none. This mock answers no daemon
+// probe, so a current Codex is not vouched for outright: the line says the running service was not read (codex_915).
 const codexVersions = [['codex_cli_rs/0.167.0 (synthetic)', '0.167.0'], ['codex_cli_rs/0.169.0 (synthetic)', '0.169.0'], [undefined, null]]
-const doctorVersionLine = (s, version) => version === null ? s.localSummary.codexVersionUnnamed('0.169.0') : version === '0.167.0' ? s.localSummary.codexVersionOld(version, '0.169.0') : s.localSummary.codexVersionCurrent(version, '0.169.0')
+const doctorVersionLine = (s, version) => version === null ? s.localSummary.codexVersionUnnamed('0.169.0') : version === '0.167.0' ? s.localSummary.codexVersionOld(version, '0.169.0') : s.localSummary.codexVersionCurrentUnread(version, '0.169.0')
 
 test('the Codex doctor reports the version Codex names against 0.169.0, and says to update an older one or one that names none, in every language (#2038)', () => fixture(f => {
   assert.equal(f.install('--apply').status, 0)
@@ -6180,7 +6181,7 @@ test('the Codex doctor reports the version Codex names against 0.169.0, and says
 test('setup\'s Codex line names the version Codex gives against 0.169.0, and says to update an older one or one that names none (#2038)', () => fixture(f => {
   assert.equal(setupAgent(f, '--lang', 'en', '--agent', 'codex', '--apply').status, 0)
   const executable = join(f.home, 'bin', 'codex-mock.js')
-  const keys = { '0.167.0': 'codexOld', '0.169.0': 'codexCurrent', null: 'codexUnnamed' }
+  const keys = { '0.167.0': 'codexOld', '0.169.0': 'codexCurrentUnread', null: 'codexUnnamed' }
   for (const [userAgent, version] of codexVersions) {
     const { stateFile, mockServerScript } = mockCodexServer(f, userAgent)
     f.save(executable, mockServerScript)
@@ -6258,6 +6259,17 @@ test('the Codex doctor and setup name the running daemon\'s version, and tell an
       assert.ok(preview.stdout.split('\n').some(one => one.startsWith('Codex: ') && one.endsWith(`; ${said}`)), preview.stdout)
     } finally { for (const key of Object.keys(f.env)) delete f.env[key]; Object.assign(f.env, saved) }
   }
+  // A daemon the probe cannot reach may still be an old one, so an updated program is not called current outright (codex_915).
+  const unreached = f.command(['--codex-doctor', '--codex-bin', executable, '--json'])
+  assert.deepEqual([JSON.parse(unreached.stdout).codexVersion, JSON.parse(unreached.stdout).daemonVersion], ['0.172.0', undefined])
+  for (const [lang, s] of [['en', EN], ['zh-TW', ZH_TW], ['zh-CN', ZH_CN]]) {
+    const plain = f.command(['--codex-doctor', '--codex-bin', executable, '--lang', lang])
+    assert.ok(plain.stdout.split('\n').includes(s.localSummary.codexVersionCurrentUnread('0.172.0', '0.169.0')), `${lang}: ${plain.stdout}`)
+    assert.ok(!plain.stdout.includes(s.localSummary.codexVersionCurrent('0.172.0', '0.169.0')), plain.stdout)
+  }
+  const preview = setupAgent(f, '--lang', 'en', '--agent', 'codex', '--codex-bin', executable)
+  const unread = EN.setupSummary.codexCurrentUnread.replaceAll('{version}', '0.172.0').replaceAll('{least}', '0.169.0')
+  assert.ok(preview.stdout.split('\n').some(one => one.startsWith('Codex: ') && one.endsWith(`; ${unread}`)), preview.stdout)
 }))
 
 // A first setup starts no Codex before the person's yes (#1806), so it names the version once it has applied (#2038, codex_912).
