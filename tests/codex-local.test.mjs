@@ -1515,7 +1515,10 @@ test('a message handed over at a Stop that did not wait stays Delivered when the
 
 // A board in this process: the hook finds it by the messages folder's lock and owner files, as it finds a real one, and the
 // test plays the page (its focus) and the press. The transcript names Codex CLI 0.167.0, the version the wait was measured on.
+// No version waits until #2030 lands, so a wait test's Stop hook lists 0.167.0 in AGENT_BOARD_CODEX_WAIT_VERSIONS, the tests'
+// stand-in for the list; `null` runs it with the built-in list.
 const H_TURN = 'mailbox-turn'
+const WAIT_VERSIONS_ENV = 'AGENT_BOARD_CODEX_WAIT_VERSIONS'
 const cliTranscript = (f, version = '0.167.0') => {
   const history = join(f.home, 'codex-history')
   mkdirSync(history, { recursive: true })
@@ -1555,8 +1558,10 @@ const waitFixture = fn => mailboxFixture(async f => {
   const press = (id, hostTurn = H_TURN) => post('/api/messages/send', { id, target: f.mailboxId('codex', session), turn: 'session', text: `Synthetic ${id}`, answers: 'synthetic-question', hostTurn })
   const children = new Set()
   // `stdout` may be a file descriptor in place of the pipe, for a hook whose output cannot be written.
-  const stopAsync = (extra = {}, deadlineMs = 60_000, input = {}, stdoutTo = 'pipe') => {
-    const child = spawn(process.execPath, [f.script, '--home', f.home, '--data-dir', f.root, '--progress-file', f.progress, '--agent', 'codex', '--codex-event', '--hook-deadline', String(Date.now() + deadlineMs)], { cwd: f.home, env: f.env, windowsHide: true, stdio: ['pipe', stdoutTo, 'pipe'] })
+  const stopAsync = (extra = {}, deadlineMs = 60_000, input = {}, stdoutTo = 'pipe', waitVersions = '0.167.0') => {
+    const { [WAIT_VERSIONS_ENV]: _, ...base } = f.env
+    const env = waitVersions === null ? base : { ...base, [WAIT_VERSIONS_ENV]: waitVersions }
+    const child = spawn(process.execPath, [f.script, '--home', f.home, '--data-dir', f.root, '--progress-file', f.progress, '--agent', 'codex', '--codex-event', '--hook-deadline', String(Date.now() + deadlineMs)], { cwd: f.home, env, windowsHide: true, stdio: ['pipe', stdoutTo, 'pipe'] })
     children.add(child)
     let stdout = '', stderr = ''
     child.stdout?.on('data', chunk => { stdout += chunk })
@@ -1621,6 +1626,20 @@ test('a second Stop of a continued turn never waits', async () => waitFixture(as
   assert.equal(second.status, 0, second.stderr)
   assert.equal(second.stdout, '')
   assert.ok(Date.now() - at < 8000, `took ${Date.now() - at} ms`)
+}))
+
+// The #2014 round cap: whether the hook ends when Codex alone is killed during a wait was not checked, so the built-in list
+// names no version until #2030 lands.
+test('no Codex version waits until #2030: a Stop on 0.167.0 that ends on a question lets the turn go with a page in focus', async () => waitFixture(async f => {
+  assert.equal((await f.focus(true)).status, 200)
+  const at = Date.now()
+  const result = await f.stopAsync({}, 20_000, {}, 'pipe', null).done
+  assert.equal(result.status, 0, result.stderr)
+  assert.equal(handedOver(result), null, result.stdout)
+  assert.ok(Date.now() - at < 8000, `took ${Date.now() - at} ms`)
+  // Nothing was claimed: a press now waits for the session's next turn.
+  assert.equal((await f.press('AB-H-NO-LIST')).status, 200)
+  assert.equal(stopMessage(f, 'AB-H-NO-LIST').status, 'queued')
 }))
 
 test('a Stop with a live door, an unlisted Codex version or an older board does not wait', async () => waitFixture(async f => {
