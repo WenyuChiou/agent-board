@@ -1096,6 +1096,393 @@ test('a replayed hook event never claims a mailbox message', async () => mailbox
   assert.equal(f.state().messages[0].status, 'queued')
 }))
 
+// #319: Codex's Stop hook hands one queued message over at a step end, as `decision: block` with the delivery text in `reason`,
+// only when no hook has continued the turn yet (`stop_hook_active` false), and reads the ACK line of the reply at the next Stop.
+// The session's turn has started, then one board message is queued for its mailbox.
+// Codex in a terminal: the first record of its history names the codex-tui originator, as a real session's does. Only
+// such a Stop hands a message over.
+const terminalTranscript = f => {
+  const history = join(f.home, 'codex-history')
+  mkdirSync(history, { recursive: true })
+  const transcript = join(history, `rollout-2026-11-26T00-00-00-${session}.jsonl`)
+  writeFileSync(transcript, JSON.stringify({ type: 'session_meta', payload: { id: session, originator: 'codex-tui' } }) + '\n')
+  return transcript
+}
+const stopFixture = fn => mailboxFixture(async f => {
+  const transcript = terminalTranscript(f)
+  const started = f.call('codex', 'UserPromptSubmit', { transcript_path: transcript })
+  assert.equal(started.status, 0, started.stderr)
+  f.seed()
+  await fn({ ...f, transcript })
+})
+const stepEnd = (f, extra = {}, flags = [], env = {}) => f.call('codex', 'Stop', { stop_hook_active: false, ...(f.transcript === undefined ? {} : { transcript_path: f.transcript }), ...extra }, flags, env)
+const handedOver = result => { try { const out = JSON.parse(result.stdout); return out?.decision === 'block' && typeof out.reason === 'string' ? out.reason : null } catch { return null } }
+// A hook may find the store busy and defer, once (#902); the next step end then hands the message over.
+const stepEndOrDeferred = (f, extra, flags, env) => hookOrDeferred(() => stepEnd(f, extra, flags, env), result => handedOver(result) !== null)
+const stopMessage = (f, id = 'hook-mailbox-message') => f.state().messages.find(one => one.id === id)
+const queueStop = async (f, id, from = 'board', extra = {}) => {
+  const { queueMessage } = await importTs('../hooks/messaging.ts')
+  const state = f.state()
+  const box = state.mailboxes.find(one => one.session === session)
+  f.save(join(f.directory, 'messages.json'), JSON.stringify({ ...queueMessage(state, { id, target: box.id, turn: 'session', text: `Synthetic ${id}`, ...extra }, from, box, Date.now()).state, version: 2 }))
+}
+// Where the hook keeps a hand-over's id and ACK code until the next Stop: the board's folder, else beside the message store.
+const stopClaimFiles = f => [join(f.root, 'codex-acks'), `${f.directory}-acks`].flatMap(dir => existsSync(dir) ? readdirSync(dir).filter(name => name.endsWith('.json')).map(name => join(dir, name)) : [])
+// A reply's first line, as Codex passes the turn's last message to the next Stop hook.
+const stopReply = (f, reply) => f.call('codex', 'Stop', { stop_hook_active: true, last_assistant_message: reply })
+
+test('a Codex Stop payload without stop_hook_active === false prints nothing and leaves the message queued', async () => stopFixture(async f => {
+  for (const extra of [{}, { stop_hook_active: 'false' }, { stop_hook_active: 0 }, { stop_hook_active: null }]) {
+    const result = f.call('codex', 'Stop', { transcript_path: f.transcript, ...extra })
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(result.stdout, '', JSON.stringify(extra))
+    assert.equal(stopMessage(f).status, 'queued', JSON.stringify(extra))
+  }
+  // The control: the same Stop with the field false hands it over.
+  assert.ok(handedOver(await stepEndOrDeferred(f))?.includes('Synthetic mailbox payload'))
+}))
+
+test('a Codex Stop that a hook already continued reads the ACK and hands nothing over', async () => stopFixture(async f => {
+  assert.ok(handedOver(await stepEndOrDeferred(f)))
+  const { nonce } = stopMessage(f)
+  await queueStop(f, 'hook-mailbox-second')
+  const result = stopReply(f, `ACK ${nonce}`)
+  assert.equal(result.status, 0, result.stderr)
+  assert.equal(result.stdout, '')
+  assert.equal(stopMessage(f).status, 'acknowledged')
+  assert.equal(stopMessage(f, 'hook-mailbox-second').status, 'queued')
+}))
+
+test('a Stop hook claims one mailbox message within budget and prints decision block with the delivery prompt', async () => stopFixture(async f => {
+  let took = Infinity
+  const result = await hookOrDeferred(() => {
+    const at = Date.now()
+    const one = stepEnd(f)
+    took = Date.now() - at
+    return one
+  }, one => handedOver(one) !== null)
+  const reason = handedOver(result)
+  assert.ok(reason?.includes('Synthetic mailbox payload'), result.stdout + result.stderr)
+  assert.ok(took < 10_000, `Codex gives a Stop hook 10 s; this one took ${took} ms`)
+  assert.equal(stopMessage(f).status, 'accepted')
+}))
+
+test('a Codex Stop hand-over prints one JSON object with only decision and reason', async () => stopFixture(async f => {
+  const result = await stepEndOrDeferred(f)
+  const lines = result.stdout.split(/\r?\n/).filter(line => line !== '')
+  assert.equal(lines.length, 1, result.stdout)
+  const output = JSON.parse(lines[0])
+  assert.deepEqual(Object.keys(output).sort(), ['decision', 'reason'])
+  assert.equal(output.decision, 'block')
+  const { nonce } = stopMessage(f)
+  assert.match(nonce, /^[0-9a-f]{6}$/)
+  assert.ok(output.reason.includes(`<<<AB-${nonce}`) && output.reason.includes(`AB-${nonce}>>>`), output.reason)
+  assert.ok(output.reason.includes(`ACK ${nonce}`), output.reason)
+}))
+
+test('PermissionRequest output stays empty when a mailbox message is queued', async () => stopFixture(async f => {
+  const result = f.call('codex', 'PermissionRequest', { stop_hook_active: false })
+  assert.equal(result.status, 0, result.stderr)
+  assert.equal(result.stdout, '')
+  assert.equal(stopMessage(f).status, 'queued')
+  assert.ok(handedOver(await stepEndOrDeferred(f)))
+}))
+
+test('a Codex Stop hands over one message and leaves the next queued', async () => stopFixture(async f => {
+  await queueStop(f, 'hook-mailbox-peer', 'claude:synthetic-peer')
+  const reason = handedOver(await stepEndOrDeferred(f))
+  assert.ok(reason?.includes('Synthetic mailbox payload'), reason)
+  assert.ok(!reason.includes('Synthetic hook-mailbox-peer'), reason)
+  assert.equal(stopMessage(f).status, 'accepted')
+  assert.equal(stopMessage(f, 'hook-mailbox-peer').status, 'queued')
+}))
+
+test('a Codex Stop with too little time left claims nothing and prints nothing', async () => stopFixture(async f => {
+  // About a second, less the script's start: under the 1.3 s a hand-over needs.
+  const result = stepEnd(f, {}, ['--hook-deadline', String(Date.now() + 1250)])
+  assert.ok(!result.stdout.includes('"decision"'), result.stdout)
+  assert.equal(stopMessage(f).status, 'queued')
+  assert.ok(handedOver(await stepEndOrDeferred(f)))
+}))
+
+test('a Codex Stop that ends before its claim leaves the message queued for the next step end', async () => stopFixture(async f => {
+  const { claimMessageStore } = await importTs('../scripts/message-store-claim.ts')
+  const claim = claimMessageStore(f.directory)
+  const nonce = 'b'.repeat(32)
+  const pending = join(f.directory, `.message-pending-${process.pid}-${nonce}.json`)
+  f.save(pending, JSON.stringify({ version: 1, pid: process.pid, nonce }) + '\n')
+  try {
+    const result = stepEnd(f)
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(result.stdout, '')
+    assert.equal(stopMessage(f).status, 'queued')
+  } finally {
+    claim.release()
+    unlinkSync(pending)
+  }
+  assert.ok(handedOver(await stepEndOrDeferred(f))?.includes('Synthetic mailbox payload'))
+  assert.equal(stopMessage(f).status, 'accepted')
+}))
+
+test('a Stop hook killed after persisting its claim leaves the message uncertain without replay', async () => stopFixture(async f => {
+  // Codex never reads the hand-over: the hook's stdout is closed before it writes.
+  const closedStop = () => new Promise(done => {
+    const child = spawn(process.execPath, [f.script, '--home', f.home, '--data-dir', f.root, '--progress-file', f.progress, '--agent', 'codex', '--codex-event'], { cwd: f.home, env: f.env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })
+    child.stdout.destroy()
+    let stderr = ''
+    child.stderr.on('data', chunk => { stderr += chunk })
+    child.once('close', status => done({ status, stderr }))
+    child.stdin.end(JSON.stringify({ session_id: session, hook_event_name: 'Stop', turn_id: 'mailbox-turn', stop_hook_active: false, transcript_path: f.transcript }))
+  })
+  await closedStop()
+  if (stopMessage(f).status === 'queued') await closedStop()
+  assert.equal(stopMessage(f).status, 'uncertain')
+  // Neither the next step end nor the next turn start hands it over again.
+  const next = stepEnd(f)
+  assert.equal(handedOver(next), null, next.stdout)
+  const start = f.call('codex', 'UserPromptSubmit')
+  assert.ok(!start.stdout.includes('Synthetic mailbox payload'), start.stdout)
+  assert.equal(stopMessage(f).status, 'uncertain')
+}))
+
+test('the Stop after a hand-over records the ACK its first line carries', async () => stopFixture(async f => {
+  assert.ok(handedOver(await stepEndOrDeferred(f)))
+  const { nonce } = stopMessage(f)
+  assert.equal(stopClaimFiles(f).length, 1)
+  const result = stopReply(f, `ACK ${nonce}\nSynthetic answer to the board message.`)
+  assert.equal(result.status, 0, result.stderr)
+  assert.deepEqual([stopMessage(f).status, stopMessage(f).reply], ['acknowledged', `ACK ${nonce}`])
+  assert.deepEqual(stopClaimFiles(f), [])
+}))
+
+test('Stop reads only a first-line ACK nonce from last_assistant_message and retains no assistant text', async () => stopFixture(async f => {
+  assert.ok(handedOver(await stepEndOrDeferred(f)))
+  const { nonce } = stopMessage(f)
+  const result = stopReply(f, `ACK ${nonce} SyntheticPrivateWord on the first line\nSyntheticPrivateWord again, on the second line.`)
+  assert.equal(result.status, 0, result.stderr)
+  assert.deepEqual([stopMessage(f).status, stopMessage(f).reply], ['acknowledged', `ACK ${nonce}`])
+  // Not in the store, the claims, progress.md, the session record, the journal or pending/.
+  const kept = readdirSync(f.home, { recursive: true }).map(name => join(f.home, String(name))).filter(file => statSync(file).isFile() && statSync(file).size < 4_000_000)
+  for (const file of kept) assert.ok(!readFileSync(file, 'utf8').includes('SyntheticPrivateWord'), file)
+}))
+
+test('a reply without the ACK line leaves a handed-over message accepted', async () => stopFixture(async f => {
+  assert.ok(handedOver(await stepEndOrDeferred(f)))
+  assert.equal(stopClaimFiles(f).length, 1)
+  const result = stopReply(f, 'Synthetic answer with no acknowledgement line.')
+  assert.equal(result.status, 0, result.stderr)
+  assert.equal(stopMessage(f).status, 'accepted')
+  // The claim is spent: a later reply that carries the line no longer counts.
+  assert.deepEqual(stopClaimFiles(f), [])
+  stopReply(f, `ACK ${stopMessage(f).nonce}`)
+  assert.equal(stopMessage(f).status, 'accepted')
+}))
+
+test('an ACK that is not the reply\'s first line is not read', async () => stopFixture(async f => {
+  assert.ok(handedOver(await stepEndOrDeferred(f)))
+  const { nonce } = stopMessage(f)
+  const result = stopReply(f, `Synthetic answer first.\nACK ${nonce}`)
+  assert.equal(result.status, 0, result.stderr)
+  assert.equal(stopMessage(f).status, 'accepted')
+}))
+
+test('an ACK the board could not take is read again at the next Stop', async () => stopFixture(async f => {
+  const { claimMessageStore } = await importTs('../scripts/message-store-claim.ts')
+  assert.ok(handedOver(await stepEndOrDeferred(f)))
+  const { nonce } = stopMessage(f)
+  // The store is busy when the reply with the ACK line ends its step.
+  const claim = claimMessageStore(f.directory)
+  const pendingNonce = 'd'.repeat(32)
+  const pending = join(f.directory, `.message-pending-${process.pid}-${pendingNonce}.json`)
+  f.save(pending, JSON.stringify({ version: 1, pid: process.pid, nonce: pendingNonce }) + '\n')
+  try {
+    const busy = stopReply(f, `ACK ${nonce}`)
+    assert.equal(busy.status, 0, busy.stderr)
+    assert.equal(stopMessage(f).status, 'accepted')
+    assert.equal(stopClaimFiles(f).length, 1)
+  } finally {
+    claim.release()
+    unlinkSync(pending)
+  }
+  // The next Stop records the ACK it kept, though its own reply carries none.
+  const next = stopReply(f, 'Synthetic answer with no acknowledgement line.')
+  assert.equal(next.status, 0, next.stderr)
+  assert.deepEqual([stopMessage(f).status, stopMessage(f).reply], ['acknowledged', `ACK ${nonce}`])
+  assert.deepEqual(stopClaimFiles(f), [])
+}))
+
+test('a message that answers no question is handed over at a later turn\'s step end', async () => mailboxFixture(async f => {
+  const { claimMessageStore } = await importTs('../scripts/message-store-claim.ts')
+  // The first turn starts with the mailbox open, and the message is queued while it runs.
+  f.save(join(f.directory, 'messages.json'), JSON.stringify({ version: 2, messages: [] }))
+  await hookOrDeferred(() => f.call('codex', 'UserPromptSubmit', { turn_id: 'first-turn' }), () => f.state().mailboxes?.some(one => one.session === session))
+  await queueStop(f, 'hook-mailbox-message')
+  // The next turn's start finds the store busy, so the message is still queued when that turn ends.
+  const claim = claimMessageStore(f.directory)
+  const nonce = 'c'.repeat(32)
+  const pending = join(f.directory, `.message-pending-${process.pid}-${nonce}.json`)
+  f.save(pending, JSON.stringify({ version: 1, pid: process.pid, nonce }) + '\n')
+  try {
+    const later = f.call('codex', 'UserPromptSubmit', { turn_id: 'later-turn' })
+    assert.equal(later.status, 0, later.stderr)
+    assert.equal(stopMessage(f).status, 'queued')
+  } finally {
+    claim.release()
+    unlinkSync(pending)
+  }
+  const result = await stepEndOrDeferred({ ...f, transcript: terminalTranscript(f) }, { turn_id: 'later-turn' })
+  assert.ok(handedOver(result)?.includes('Synthetic hook-mailbox-message'), result.stdout + result.stderr)
+  assert.equal(stopMessage(f).status, 'accepted')
+}))
+
+test('a Codex Stop takes nothing that was stored for the session\'s daemon connection', async () => stopFixture(async f => {
+  const { queueMessage } = await importTs('../hooks/messaging.ts')
+  const state = f.state()
+  const live = { id: 'live-codex-daemon', agent: 'codex', session, surface: 'CLI', turn: 'session', scope: 'session', expires: Date.now() + 600_000, origin: 'local' }
+  // From another sender: the board keeps one open message per sender and session.
+  const { messages } = queueMessage({ ...state, connections: [live] }, { id: 'daemon-message', target: live.id, turn: 'session', text: 'Synthetic daemon payload' }, 'claude:synthetic-peer', live, Date.now()).state
+  f.save(join(f.directory, 'messages.json'), JSON.stringify({ version: 2, messages, mailboxes: state.mailboxes }))
+  const reason = handedOver(await stepEndOrDeferred(f))
+  // It hands over the mailbox's message, never the daemon's.
+  assert.ok(reason?.includes('Synthetic mailbox payload'), reason)
+  assert.ok(!reason.includes('Synthetic daemon payload'), reason)
+  const daemon = stopMessage(f, 'daemon-message')
+  assert.deepEqual([daemon.claimed, daemon.target], [0, live.id])
+  assert.ok(!['accepted', 'acknowledged'].includes(daemon.status), daemon.status)
+}))
+
+test('a Codex Stop outside the terminal takes no message stored for the CLI', async () => mailboxFixture(async f => {
+  const { queueMessage, SURFACE_IDS } = await importTs('../hooks/messaging.ts')
+  const { enrollMailbox } = await importTs('../hooks/hook-messages.ts')
+  const history = join(f.home, 'codex-history')
+  mkdirSync(history, { recursive: true })
+  const transcript = join(history, `rollout-2026-11-26T00-00-00-${session}.jsonl`)
+  writeFileSync(transcript, JSON.stringify({ type: 'session_meta', payload: { id: session, originator: 'codex-tui' } }) + '\n')
+  const started = f.call('codex', 'UserPromptSubmit', { transcript_path: transcript })
+  assert.equal(started.status, 0, started.stderr)
+  const now = Date.now()
+  const state = enrollMailbox({ messages: [] }, 'codex', session, SURFACE_IDS.cli, now, 43_200_000)
+  const box = state.mailboxes[0]
+  const queued = queueMessage(state, { id: 'hook-mailbox-message', target: box.id, turn: 'session', text: 'Synthetic mailbox payload' }, 'board', box, now, 'local', undefined, undefined, SURFACE_IDS.cli).state
+  f.save(join(f.directory, 'messages.json'), JSON.stringify({ version: 2, ...queued }))
+  // The desktop app's mark, then the Windows background service's.
+  for (const env of [{ CODEX_INTERNAL_ORIGINATOR_OVERRIDE: 'Codex Desktop' }, { CODEX_DAEMON_SHUTDOWN_SOCKET: '1' }]) {
+    const result = stepEnd(f, { transcript_path: transcript }, [], env)
+    assert.equal(handedOver(result), null, `${JSON.stringify(env)}: ${result.stdout}`)
+    assert.equal(stopMessage(f).status, 'queued', JSON.stringify(env))
+  }
+  // The terminal's own Stop hands it over.
+  assert.ok(handedOver(await stepEndOrDeferred(f, { transcript_path: transcript }))?.includes('Synthetic mailbox payload'))
+}))
+
+test('a Codex Stop outside the terminal takes no message that names no surface either', async () => stopFixture(async f => {
+  // A peer's message names no surface, as the board's own does here.
+  await queueStop(f, 'hook-mailbox-peer', 'claude:synthetic-peer')
+  assert.deepEqual([stopMessage(f).surface, stopMessage(f, 'hook-mailbox-peer').surface], [undefined, undefined])
+  // The desktop app's mark, the Windows background service's, and a Stop with no transcript to tell.
+  for (const [where, payload, env] of [['app', f, { CODEX_INTERNAL_ORIGINATOR_OVERRIDE: 'Codex Desktop' }], ['service', f, { CODEX_DAEMON_SHUTDOWN_SOCKET: '1' }], ['no transcript', { ...f, transcript: undefined }, {}]]) {
+    const result = stepEnd(payload, {}, [], env)
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(handedOver(result), null, `${where}: ${result.stdout}`)
+    assert.deepEqual([stopMessage(f).status, stopMessage(f, 'hook-mailbox-peer').status], ['queued', 'queued'], where)
+  }
+  // The terminal's Stop hands one over.
+  assert.ok(handedOver(await stepEndOrDeferred(f)))
+}))
+
+test('a Codex Stop against an older board claims nothing', async () => stopFixture(async f => {
+  const { createServer } = await import('node:http')
+  const calls = []
+  const message = { ...stopMessage(f), nonce: 'abcdef', status: 'uncertain' }
+  // A board started before step-end takes refuses their fields, as it refuses any field it does not know.
+  const server = createServer(async (req, res) => {
+    let body = ''
+    for await (const chunk of req) body += chunk
+    const parsed = JSON.parse(body)
+    calls.push([req.url, parsed])
+    res.setHeader('content-type', 'application/json')
+    const isNew = 'hostTurn' in parsed || 'stepEnd' in parsed
+    res.statusCode = isNew ? 400 : 200
+    res.end(JSON.stringify(isNew ? { error: 'UNKNOWN_FIELD' } : req.url.endsWith('mailbox-turn') ? { message } : { ok: true }))
+  })
+  await new Promise(done => server.listen(0, '127.0.0.1', done))
+  try {
+    writeFileSync(join(f.directory, 'server.lock'), String(process.pid))
+    writeFileSync(join(f.directory, 'server.owner'), JSON.stringify({ pid: process.pid, url: `http://127.0.0.1:${server.address().port}/?t=synthetic-token` }))
+    // The board answers in this process, so the hook runs as a child that does not block it.
+    const result = await new Promise(done => {
+      const child = spawn(process.execPath, [f.script, '--home', f.home, '--data-dir', f.root, '--progress-file', f.progress, '--agent', 'codex', '--codex-event'], { cwd: f.home, env: f.env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })
+      let stdout = '', stderr = ''
+      child.stdout.on('data', chunk => { stdout += chunk })
+      child.stderr.on('data', chunk => { stderr += chunk })
+      child.once('close', status => done({ status, stdout, stderr }))
+      child.stdin.end(JSON.stringify({ session_id: session, hook_event_name: 'Stop', turn_id: 'mailbox-turn', stop_hook_active: false, transcript_path: f.transcript }))
+    })
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(handedOver(result), null, result.stdout)
+    // It asked for a step-end take once and, refused, took nothing: no take without the step-end mark.
+    const takes = calls.filter(([url]) => url.endsWith('/mailbox-turn'))
+    assert.ok(takes.length >= 1, 'the Stop hook asks the board for a step-end take')
+    assert.ok(takes.every(([, body]) => body.stepEnd === true), JSON.stringify(takes))
+    assert.ok(!calls.some(([url]) => url.endsWith('/mailbox-accept')))
+  } finally { await new Promise(done => server.close(done)) }
+}))
+
+test('a hook turn start against a board that refuses a claim\'s name says to restart the board, in each language', async () => mailboxFixture(async f => {
+  const { createServer } = await import('node:http')
+  const nameless = []
+  // A board started before claims had names refuses the name; one that answered a take without it would hand over a claim
+  // that cannot go back (#1638).
+  const server = createServer(async (req, res) => {
+    let body = ''
+    for await (const chunk of req) body += chunk
+    const parsed = JSON.parse(body || '{}')
+    res.setHeader('content-type', 'application/json')
+    if (parsed.ref !== undefined) { res.statusCode = 400; res.end(JSON.stringify({ error: 'UNKNOWN_FIELD' })); return }
+    if (req.url.endsWith('mailbox-turn')) nameless.push(parsed)
+    res.end(JSON.stringify(req.url.endsWith('mailbox-turn') ? { message: { ...f.state().messages[0], nonce: 'abcdef', status: 'uncertain' } } : { ok: true }))
+  })
+  await new Promise(done => server.listen(0, '127.0.0.1', done))
+  try {
+    f.seed()
+    writeFileSync(join(f.directory, 'server.lock'), String(process.pid))
+    writeFileSync(join(f.directory, 'server.owner'), JSON.stringify({ pid: process.pid, url: `http://127.0.0.1:${server.address().port}/?t=synthetic-token` }))
+    const lines = {
+      'en_US.UTF-8': 'board: the running board is older than this install; restart it to receive messages\n',
+      'zh_TW.UTF-8': 'board: 執行中的看板比這次安裝的版本舊；重新啟動看板才能收到訊息\n',
+      'zh_CN.UTF-8': 'board: 运行中的看板比这次安装的版本旧；重新启动看板才能收到消息\n',
+    }
+    for (const [LANG, line] of Object.entries(lines)) {
+      // The board answers in this process, so the hook runs as a child that does not block it.
+      const result = await new Promise(done => {
+        const child = spawn(process.execPath, [f.script, '--home', f.home, '--data-dir', f.root, '--progress-file', f.progress, '--agent', 'codex', '--codex-event'], { cwd: f.home, env: { ...f.env, LANG }, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })
+        let stdout = '', stderr = ''
+        child.stdout.on('data', chunk => { stdout += chunk })
+        child.stderr.on('data', chunk => { stderr += chunk })
+        child.once('close', status => done({ status, stdout, stderr }))
+        child.stdin.end(JSON.stringify({ session_id: session, hook_event_name: 'UserPromptSubmit', turn_id: 'mailbox-turn' }))
+      })
+      assert.equal(result.status, 0, result.stderr)
+      assert.ok(!result.stdout.includes('Synthetic mailbox payload'), LANG)
+      assert.equal(result.stderr, line, LANG)
+      assert.deepEqual(nameless, [], LANG)
+      assert.equal(f.state().messages[0].status, 'queued', LANG)
+    }
+  } finally { await new Promise(done => server.close(done)) }
+}))
+
+test('a Codex Stop whose progress write is queued hands nothing over', async () => stopFixture(async f => {
+  const lock = `${f.progress}.agent-board-lock`
+  f.save(lock, 'held by another process')
+  try {
+    const result = stepEnd(f)
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(handedOver(result), null, result.stdout)
+    assert.equal(stopMessage(f).status, 'queued')
+  } finally { unlinkSync(lock) }
+  assert.ok(handedOver(await stepEndOrDeferred(f)))
+}))
+
 test('a live hub takes hook mailbox calls over loopback and the hook does not write the store itself', async () => mailboxFixture(async f => {
   const { createServer } = await import('node:http')
   f.seed()
@@ -1904,19 +2291,19 @@ test('after setup --lang en --apply on a zh-TW system, a plain setup says alread
       return [file.slice(directory.length), { bytes: readFileSync(file), mtimeMs: statSync(file).mtimeMs }]
     }))
   const before = snapshot(f.home)
-  // Plain setup preview without --lang
+  // Plain setup preview without --lang: it keeps the language setup was given (#1245)
   const preview = setupAgent(zhTw, '--agent', 'codex')
   assert.equal(preview.status, 0, preview.stderr)
   assert.equal(preview.stderr, '')
-  assert.match(preview.stdout, /已設定完成/)
-  assert.doesNotMatch(preview.stdout, /將更新/)
+  assert.match(preview.stdout, /already set up/)
+  assert.doesNotMatch(preview.stdout, /would update|已設定完成/)
   assert.deepEqual(snapshot(f.home), before)
   // Plain setup apply without --lang
   const second = setupAgent(zhTw, '--agent', 'codex', '--apply')
   assert.equal(second.status, 0, second.stderr)
   assert.equal(second.stderr, '')
-  assert.match(second.stdout, /已設定完成/)
-  assert.doesNotMatch(second.stdout, /已更新/)
+  assert.match(second.stdout, /already set up/)
+  assert.doesNotMatch(second.stdout, /updated|已設定完成/)
   assert.deepEqual(snapshot(f.home), before)
   // Explicit --lang zh-TW preview names the updated files
   const langChange = setupAgent(zhTw, '--agent', 'codex', '--lang', 'zh-TW')
@@ -3812,22 +4199,43 @@ test('a hook whose reporter runs past the deadline saves the raw event and the n
     assert.ok(!raw.argv.includes('--home') && !raw.argv.includes('--hook-deadline'))
     assert.match(readFileSync(join(f.root, 'hook-errors.log'), 'utf8'), /REPORTER_QUEUED/)
     f.save(f.script, real)
-    const next = await fireHook(f, JSON.stringify({ session_id: session, hook_event_name: 'UserPromptSubmit', turn_id: 'raw-second' }))
+    // The second hook's reporter is held 2.6 s before it starts, past its 2.4 s cap, as on a slow runner: it may queue both events
+    // and exit 0, so its record is not written yet. The next hook of the same kind applies both, in order (#1956).
+    const slow = join(f.root, 'slow-reporter.cjs'), slowOnce = join(f.root, 'slow-reporter-once')
+    f.save(slow, `const fs = require('node:fs'), path = require('node:path')
+const same = (a, b) => process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b
+if (process.argv[1] && same(path.resolve(process.argv[1]), ${JSON.stringify(resolve(f.script))}) && fs.existsSync(${JSON.stringify(slowOnce)})) {
+  fs.rmSync(${JSON.stringify(slowOnce)})
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2600)
+}
+`)
+    f.save(slowOnce, '')
+    const options = f.env.NODE_OPTIONS
+    f.env.NODE_OPTIONS = [options, `--require ${JSON.stringify(slow)}`].filter(Boolean).join(' ')
+    let next
+    try { next = await fireHook(f, JSON.stringify({ session_id: session, hook_event_name: 'UserPromptSubmit', turn_id: 'raw-second' })) }
+    finally { if (options === undefined) delete f.env.NODE_OPTIONS; else f.env.NODE_OPTIONS = options }
     assert.equal(next.status, 0, hookFailure(next))
-    const record = JSON.parse(readFileSync(join(f.root, 'sessions', `${createHash('sha256').update(`codex:${session}`).digest('hex')}.json`)))
-    assert.equal(record.turn, 'raw-second')
+    assert.equal(existsSync(slowOnce), false, 'the second hook\'s reporter was not held')
+    const last = await fireHook(f, JSON.stringify({ session_id: session, hook_event_name: 'UserPromptSubmit', turn_id: 'raw-third' }))
+    assert.equal(last.status, 0, hookFailure(last))
+    const seen = () => JSON.stringify({ pending: pendingFiles(f), log: existsSync(join(f.root, 'hook-errors.log')) ? readFileSync(join(f.root, 'hook-errors.log'), 'utf8') : null })
+    const recordFile = join(f.root, 'sessions', `${createHash('sha256').update(`codex:${session}`).digest('hex')}.json`)
+    assert.ok(existsSync(recordFile), 'no session record after the next hook: ' + seen())
+    const record = JSON.parse(readFileSync(recordFile))
+    assert.equal(record.turn, 'raw-third', seen())
     assert.equal(record.title, 'raw-folder-project')
     assert.equal(record.project, 'raw-folder-project')
     for (const text of [readFileSync(f.progress, 'utf8'), JSON.stringify(record)]) assert.ok(!text.includes(join(f.root, 'work')), 'only the folder name reaches the board')
-    assert.ok(record.events.indexOf('UserPromptSubmit:raw-first') < record.events.indexOf('UserPromptSubmit:raw-second'))
-    assert.ok(record.events.includes('UserPromptSubmit:raw-first'))
-    assert.deepEqual(pendingFiles(f), [])
+    const order = ['raw-first', 'raw-second', 'raw-third'].map(turn => record.events.indexOf(`UserPromptSubmit:${turn}`))
+    assert.ok(order[0] >= 0 && order[0] < order[1] && order[1] < order[2], JSON.stringify(record.events) + ' ' + seen())
+    assert.deepEqual(pendingFiles(f), [], seen())
     // A late raw event from this very millisecond range cannot reopen an older turn.
     raw.at = record.appliedAt - 1
     raw.payload.turn_id = 'raw-stale'
     f.save(join(f.root, 'pending', `${String(raw.at).padStart(15, '0')}-stale.raw.json`), JSON.stringify(raw))
     assert.equal(f.event('SessionStart', null, { session_id: 'other-replay-session' }).status, 0)
-    assert.equal(JSON.parse(readFileSync(join(f.root, 'sessions', `${createHash('sha256').update(`codex:${session}`).digest('hex')}.json`))).turn, 'raw-second')
+    assert.equal(JSON.parse(readFileSync(recordFile)).turn, 'raw-third')
     assert.deepEqual(pendingFiles(f), [])
   } finally {
     f.save(f.script, real)
@@ -4704,7 +5112,44 @@ test('the PowerShell classifier uses the first Node path when several applicatio
   assert.equal(result.status, 0, classifierDiagnostic(diagnostic))
   const saved = existsSync(inbox) ? readdirSync(inbox).filter(name => name.endsWith('.json')).map(name => ({ body: readFileSync(join(inbox, name), 'utf8') })) : []
   assert.equal(saved.length, 1, classifierDiagnostic(diagnostic))
-  assert.match(classifierDiagnostic(diagnostic), /phase=complete started=1/)
+  assert.match(classifierDiagnostic(diagnostic), / started=1 /)
+  assert.match(classifierDiagnostic(diagnostic), /innerType= innerHresult=0 nativeCode=0 /)
+  assert.deepEqual(JSON.parse(saved[0].body), { session_id: 'synthetic-multiple-node', cwd: '/synthetic/中文', board_request: true })
+  assert.ok(!/[^\x20-\x7e]/.test(saved[0].body))
+}))
+
+test('the PowerShell classifier still picks the first Node path when the caller uses up the reporter time (#1746)', { skip: process.platform !== 'win32' }, () => fixture(async f => {
+  const later = join(f.home, 'later node'), inbox = join(f.root, 'progress-inbox')
+  mkdirSync(later)
+  // A later lookup entry is deliberately not executable: it must never run.
+  writeFileSync(join(later, 'node.exe'), 'synthetic later application must not run')
+  const env = { ...f.env }
+  for (const key of Object.keys(env)) if (key.toLowerCase() === 'path') delete env[key]
+  env.PATH = [dirname(process.execPath), later].join(delimiter)
+  const powershell = join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  // Only bounds a hung process on a slow Windows CI runner; the reporter's own deadline is not timed here.
+  const lookup = spawnSync(powershell, ['-NoProfile', '-Command', '$c = @(Get-Command node -CommandType Application -ErrorAction Stop); $c.Count'], { env, encoding: 'utf8', windowsHide: true, timeout: 30000 })
+  assert.equal(lookup.error, undefined)
+  assert.equal(lookup.status, 0, 'the controlled application lookup must succeed')
+  assert.equal(lookup.stdout.trim(), '2', 'two real node.exe files on PATH, not a mocked lookup')
+  const file = join(f.root, 'progress-report.ps1'), diagnostic = join(f.home, 'classifier-probe.txt')
+  const raw = JSON.stringify({ session_id: 'synthetic-multiple-node', cwd: '/synthetic/中文', prompt: '/board' })
+  const source = reporterPs1()
+  assert.doesNotMatch(source, /Get-Command node/)
+  const callerLine = "      try { $raw = ConvertFrom-Json -InputObject $Payload } catch { throw 'INCOMPLETE_INPUT' }"
+  assert.equal(source.split(callerLine).length, 2, 'the caller block anchor must be unique')
+  // The caller's block runs after Node starts and inside the 2000 ms window, so 2100 ms there always reaches the timeout.
+  const delayedSource = source.replace(callerLine, `      Start-Sleep -Milliseconds 2100\n${callerLine}`)
+  f.save(file, observeClassifier(delayedSource, diagnostic, { isSelectionOnly: true }))
+  // Only bounds a hung process; the reporter's own 2000 ms deadline is what this test reaches on purpose.
+  const result = await nativeProcess(powershell, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', file, 'codex', 'prompt'], env, raw, callback => setTimeout(callback, 30000))
+  assert.equal(result.error, undefined)
+  assert.equal(result.status, 0, classifierDiagnostic(diagnostic))
+  const saved = existsSync(inbox) ? readdirSync(inbox).filter(name => name.endsWith('.json')).map(name => ({ body: readFileSync(join(inbox, name), 'utf8') })) : []
+  assert.equal(saved.length, 1, classifierDiagnostic(diagnostic))
+  assert.match(classifierDiagnostic(diagnostic), / started=1 /)
+  assert.match(classifierDiagnostic(diagnostic), /innerType= innerHresult=0 nativeCode=0 /)
+  assert.match(classifierDiagnostic(diagnostic), /phase=wait /)
   assert.deepEqual(JSON.parse(saved[0].body), { session_id: 'synthetic-multiple-node', cwd: '/synthetic/中文', board_request: true })
   assert.ok(!/[^\x20-\x7e]/.test(saved[0].body))
 }))
@@ -8619,14 +9064,18 @@ test('local status preserves cached session and step validation after owned-slot
 
 test('Antigravity reads only a current closing question from a bounded transcript tail', () => fixture(f => {
   assert.equal(f.install('--agent', 'antigravity', '--apply').status, 0)
-  const file = join(f.home, 'conversation', 'transcript.jsonl')
+  const fileOf = (id, name = 'transcript.jsonl') => join(f.home, '.gemini', 'antigravity', 'brain', id, name)
   const user = { source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Closing question check\nSYNTHETIC-PRIVATE-PROMPT-BODY' }
   const model = content => ({ source: 'MODEL', type: 'PLANNER_RESPONSE', content })
-  const save = entries => f.save(file, entries.map(entry => typeof entry === 'string' ? entry : JSON.stringify(entry)).join('\n') + '\n')
-  const send = (id, state, event, transcriptPath = file) => f.command(['--agent-status', '--agent', 'antigravity', '--state', state, '--event', event], { conversationId: id, transcriptPath })
+  const save = (id, entries, name = 'transcript.jsonl') => {
+    const file = fileOf(id, name)
+    f.save(file, entries.map(entry => typeof entry === 'string' ? entry : JSON.stringify(entry)).join('\n') + '\n')
+    return file
+  }
+  const send = (id, state, event, transcriptPath = fileOf(id)) => f.command(['--agent-status', '--agent', 'antigravity', '--state', state, '--event', event], { conversationId: id, transcriptPath })
   const record = id => JSON.parse(readFileSync(join(f.root, 'sessions', createHash('sha256').update(`antigravity:${id}`).digest('hex') + '.json'), 'utf8'))
   const id = 'synthetic-agy-current-question'
-  save([user, model('SYNTHETIC-PRIVATE-REPLY\n\nReady to proceed?')])
+  save(id, [user, model('SYNTHETIC-PRIVATE-REPLY\n\nReady to proceed?')])
   assert.equal(send(id, 'waiting', 'Stop').status, 0)
   assert.ok(record(id).steps.includes('- [?] Ready to proceed?'))
   assert.match(readFileSync(f.progress, 'utf8'), /- \[\?\] Ready to proceed\?/)
@@ -8634,19 +9083,19 @@ test('Antigravity reads only a current closing question from a bounded transcrip
   assert.ok(record(id).steps.includes('- [x] Ready to proceed?'))
   assert.match(readFileSync(f.progress, 'utf8'), /- \[x\] Ready to proceed\?/)
   assert.ok(!readFileSync(f.progress, 'utf8').includes('SYNTHETIC-PRIVATE'))
-  save([user, model('Old question?'), user])
+  save('synthetic-agy-new-prompt', [user, model('Old question?'), user])
   assert.equal(send('synthetic-agy-new-prompt', 'waiting', 'Stop').status, 0)
   assert.equal(record('synthetic-agy-new-prompt').asked, undefined)
-  save([user, model('No question in this reply.')])
+  save('synthetic-agy-no-question', [user, model('No question in this reply.')])
   assert.equal(send('synthetic-agy-no-question', 'waiting', 'Stop').status, 0)
   assert.equal(record('synthetic-agy-no-question').asked, undefined)
-  save([user, 'not JSON', model('Do not retain this?')])
+  save('synthetic-agy-garbage', [user, 'not JSON', model('Do not retain this?')])
   assert.equal(send('synthetic-agy-garbage', 'waiting', 'Stop').status, 0)
   assert.equal(record('synthetic-agy-garbage').asked, undefined)
-  save([user, 42, model('Invalid shape?')])
+  save('synthetic-agy-bad-shape', [user, 42, model('Invalid shape?')])
   assert.equal(send('synthetic-agy-bad-shape', 'waiting', 'Stop').status, 0)
   assert.equal(record('synthetic-agy-bad-shape').asked, undefined)
-  save([user, model('Old question?'), { source: 'MODEL', type: 'PLANNER_RESPONSE', content: { text: 'Invalid reply shape' } }])
+  save('synthetic-agy-bad-reply', [user, model('Old question?'), { source: 'MODEL', type: 'PLANNER_RESPONSE', content: { text: 'Invalid reply shape' } }])
   assert.equal(send('synthetic-agy-bad-reply', 'waiting', 'Stop').status, 0)
   assert.equal(record('synthetic-agy-bad-reply').asked, undefined)
   const folder = join(f.home, 'directory', 'transcript.jsonl')
@@ -8657,15 +9106,140 @@ test('Antigravity reads only a current closing question from a bounded transcrip
     assert.equal(record(session).state, 'waiting')
     assert.equal(record(session).asked, undefined)
   }
-  save([model('a'.repeat(300000)), user, model('A long transcript.\n\nUse the blue one?')])
-  assert.equal(f.command(['--agent-status', '--agent', 'antigravity', '--state', 'waiting'], { conversationId: 'synthetic-agy-long-tail', transcriptPath: file }).status, 0)
+  const longFile = save('synthetic-agy-long-tail', [model('a'.repeat(300000)), user, model('A long transcript.\n\nUse the blue one?')])
+  assert.equal(f.command(['--agent-status', '--agent', 'antigravity', '--state', 'waiting'], { conversationId: 'synthetic-agy-long-tail', transcriptPath: longFile }).status, 0)
   assert.ok(record('synthetic-agy-long-tail').steps.includes('- [?] Use the blue one?'))
   // agy 1.5.2 hooks name transcript_full.jsonl, with the same line shape.
-  const full = join(f.home, 'conversation', 'transcript_full.jsonl')
-  f.save(full, [user, model('SYNTHETIC-PRIVATE-REPLY\n\nShould I pick a third name?')].map(entry => JSON.stringify(entry)).join('\n') + '\n')
-  assert.equal(send('synthetic-agy-full-transcript', 'waiting', 'Stop', full).status, 0)
-  assert.ok(record('synthetic-agy-full-transcript').steps.includes('- [?] Should I pick a third name?'))
+  const fullId = 'synthetic-agy-full-transcript'
+  const full = save(fullId, [user, model('SYNTHETIC-PRIVATE-REPLY\n\nShould I pick a third name?')], 'transcript_full.jsonl')
+  assert.equal(send(fullId, 'waiting', 'Stop', full).status, 0)
+  assert.ok(record(fullId).steps.includes('- [?] Should I pick a third name?'))
   assert.ok(!readFileSync(f.progress, 'utf8').includes('SYNTHETIC-PRIVATE'))
+}))
+
+test('Antigravity closing question refuses transcripts outside the hook conversation folder (#1467)', () => fixture(f => {
+  assert.equal(f.install('--agent', 'antigravity', '--apply').status, 0)
+  const user = { source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Synthetic question prompt' }
+  const model = content => ({ source: 'MODEL', type: 'PLANNER_RESPONSE', content })
+  const send = (conversationId, transcriptPath) => f.command(
+    ['--agent-status', '--agent', 'antigravity', '--state', 'waiting', '--event', 'Stop'],
+    { conversationId, transcriptPath },
+  )
+  const record = id => JSON.parse(readFileSync(join(f.root, 'sessions', createHash('sha256').update(`antigravity:${id}`).digest('hex') + '.json'), 'utf8'))
+
+  const outside = join(f.home, 'outside', 'transcript.jsonl')
+  f.save(outside, `${JSON.stringify(user)}\n${JSON.stringify(model('Should I leak this outside question?'))}\n`)
+  assert.equal(send('synthetic-outside-q-1467', outside).status, 0)
+  assert.equal(record('synthetic-outside-q-1467').asked, undefined)
+
+  const foreignId = 'synthetic-other-1467'
+  const selfId = 'synthetic-self-1467'
+  const foreign = join(f.home, '.gemini', 'antigravity', 'brain', foreignId, 'transcript.jsonl')
+  f.save(foreign, `${JSON.stringify(user)}\n${JSON.stringify(model('Should I leak a foreign question?'))}\n`)
+  assert.equal(send(selfId, foreign).status, 0)
+  assert.equal(record(selfId).asked, undefined)
+
+  const traversal = join(f.home, '.gemini', 'antigravity', 'brain', selfId, '..', foreignId, 'transcript.jsonl')
+  assert.equal(send(selfId, traversal).status, 0)
+  assert.equal(record(selfId).asked, undefined)
+
+  const symlinkPath = join(f.home, '.gemini', 'antigravity', 'brain', selfId, 'transcript.jsonl')
+  mkdirSync(dirname(symlinkPath), { recursive: true })
+  let symlinked = false
+  try {
+    symlinkSync(foreign, symlinkPath)
+    symlinked = true
+  } catch { /* Windows without symlink privilege */ }
+  if (symlinked) {
+    assert.equal(send(selfId, symlinkPath).status, 0)
+    assert.equal(record(selfId).asked, undefined)
+  }
+
+  const boardAfterRejected = readFileSync(f.progress, 'utf8')
+  assert.ok(!boardAfterRejected.includes('Should I leak this outside question?'))
+  assert.ok(!boardAfterRejected.includes('Should I leak a foreign question?'))
+
+  const ownTranscript = join(f.home, '.gemini', 'antigravity-cli', 'brain', selfId, '.system_generated', 'logs', 'transcript_full.jsonl')
+  f.save(ownTranscript, `${JSON.stringify(user)}\n${JSON.stringify(model('SYNTHETIC-OWN-BODY\n\nOwn session question?'))}\n`)
+  assert.equal(send(selfId, ownTranscript).status, 0)
+  assert.ok(record(selfId).steps.includes('- [?] Own session question?'))
+  assert.match(readFileSync(f.progress, 'utf8'), /- \[\?\] Own session question\?/)
+  assert.ok(!readFileSync(f.progress, 'utf8').includes('SYNTHETIC-OWN-BODY'))
+
+  // Row 1: antigravity-ide/.system_generated/logs/transcript.jsonl is also accepted.
+  const ideId = 'synthetic-ide-1467'
+  const ideTranscript = join(f.home, '.gemini', 'antigravity-ide', 'brain', ideId, '.system_generated', 'logs', 'transcript.jsonl')
+  f.save(ideTranscript, `${JSON.stringify(user)}\n${JSON.stringify(model('IDE folder question?'))}\n`)
+  assert.equal(send(ideId, ideTranscript).status, 0)
+  assert.ok(record(ideId).steps.includes('- [?] IDE folder question?'))
+
+  // Row 3: two concurrent conversations each read only their own transcript question.
+  const convA = 'synthetic-pair-a-1467'
+  const convB = 'synthetic-pair-b-1467'
+  const txA = join(f.home, '.gemini', 'antigravity', 'brain', convA, 'transcript.jsonl')
+  const txB = join(f.home, '.gemini', 'antigravity', 'brain', convB, 'transcript.jsonl')
+  f.save(txA, `${JSON.stringify(user)}\n${JSON.stringify(model('Question for A?'))}\n`)
+  f.save(txB, `${JSON.stringify(user)}\n${JSON.stringify(model('Question for B?'))}\n`)
+  assert.equal(send(convA, txA).status, 0)
+  assert.equal(send(convB, txB).status, 0)
+  assert.ok(record(convA).steps.includes('- [?] Question for A?') && !record(convA).steps.includes('- [?] Question for B?'))
+  assert.ok(record(convB).steps.includes('- [?] Question for B?') && !record(convB).steps.includes('- [?] Question for A?'))
+
+  // Row 5: absent or non-string transcriptPath records waiting with no question and exits 0.
+  assert.equal(send('synthetic-missing-path-1467', undefined).status, 0)
+  assert.equal(record('synthetic-missing-path-1467').asked, undefined)
+  assert.equal(send('synthetic-nonstring-path-1467', 123).status, 0)
+  assert.equal(record('synthetic-nonstring-path-1467').asked, undefined)
+
+  // Row 6: fallback session_id binds to its own brain folder; invalid session_id exits non-zero before any read.
+  const fallbackId = 'synthetic-fallback-id-1467'
+  const fallbackTx = join(f.home, '.gemini', 'antigravity', 'brain', fallbackId, 'transcript.jsonl')
+  f.save(fallbackTx, `${JSON.stringify(user)}\n${JSON.stringify(model('Fallback session question?'))}\n`)
+  assert.equal(f.command(['--agent-status', '--agent', 'antigravity', '--state', 'waiting', '--event', 'Stop'], { session_id: fallbackId, transcriptPath: fallbackTx }).status, 0)
+  assert.ok(record(fallbackId).steps.includes('- [?] Fallback session question?'))
+  assert.equal(f.command(['--agent-status', '--agent', 'antigravity', '--state', 'waiting', '--event', 'Stop'], { session_id: 'synthetic-fallback-other-1467', transcriptPath: fallbackTx }).status, 0)
+  assert.equal(record('synthetic-fallback-other-1467').asked, undefined)
+  assert.notEqual(f.command(['--agent-status', '--agent', 'antigravity', '--state', 'waiting', '--event', 'Stop'], { session_id: '../bad', transcriptPath: foreign }).status, 0)
+
+  // Row 7: another --home with no brain/<id> under it refuses the transcript even if it exists under another home.
+  const otherHome = mkdtempSync(join(tmpdir(), 'agy-other-home-'))
+  try {
+    const otherRes = spawnSync(process.execPath, [f.script, '--home', otherHome, '--data-dir', f.root, '--progress-file', f.progress, '--agent-status', '--agent', 'antigravity', '--state', 'waiting', '--event', 'Stop'], {
+      env: f.env, input: JSON.stringify({ conversationId: 'synthetic-other-home-1467', transcriptPath: fallbackTx }), encoding: 'utf8', windowsHide: true, timeout: 15000,
+    })
+    assert.equal(otherRes.status, 0, otherRes.stderr)
+    assert.equal(record('synthetic-other-home-1467').asked, undefined)
+  } finally {
+    rmSync(otherHome, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
+  }
+
+  // Row 8 (Windows): differently-cased --home still matches realpathSync.native and extracts own question.
+  if (process.platform === 'win32' && /^[A-Za-z]:/.test(f.home)) {
+    const toggledHome = (f.home[0] === f.home[0].toUpperCase() ? f.home[0].toLowerCase() : f.home[0].toUpperCase()) + f.home.slice(1)
+    const winCaseId = 'synthetic-wincase-1467'
+    const winCaseTx = join(f.home, '.gemini', 'antigravity', 'brain', winCaseId, 'transcript.jsonl')
+    f.save(winCaseTx, `${JSON.stringify(user)}\n${JSON.stringify(model('Windows case question?'))}\n`)
+    const winRes = spawnSync(process.execPath, [f.script, '--home', toggledHome, '--data-dir', f.root, '--progress-file', f.progress, '--agent-status', '--agent', 'antigravity', '--state', 'waiting', '--event', 'Stop'], {
+      env: f.env, input: JSON.stringify({ conversationId: winCaseId, transcriptPath: winCaseTx }), encoding: 'utf8', windowsHide: true, timeout: 15000,
+    })
+    assert.equal(winRes.status, 0, winRes.stderr)
+    assert.ok(record(winCaseId).steps.includes('- [?] Windows case question?'))
+  }
+
+  // Row 9: trailing USER_INPUT after an earlier question yields no closing question on Stop.
+  const trailingUserId = 'synthetic-trailing-user-1467'
+  const trailingUserTx = join(f.home, '.gemini', 'antigravity', 'brain', trailingUserId, 'transcript.jsonl')
+  f.save(trailingUserTx, `${JSON.stringify(user)}\n${JSON.stringify(model('Earlier turn question?'))}\n${JSON.stringify(user)}\n`)
+  assert.equal(send(trailingUserId, trailingUserTx).status, 0)
+  assert.equal(record(trailingUserId).asked, undefined)
+
+  // Row 10: StopWait never reads closing questions even from its own bound transcript.
+  const stopWaitId = 'synthetic-stopwait-1467'
+  const stopWaitTx = join(f.home, '.gemini', 'antigravity', 'brain', stopWaitId, 'transcript.jsonl')
+  f.save(stopWaitTx, `${JSON.stringify(user)}\n${JSON.stringify(model('Should StopWait ignore this?'))}\n`)
+  assert.equal(f.command(['--agent-status', '--agent', 'antigravity', '--state', 'waiting', '--event', 'StopWait'], { conversationId: stopWaitId, transcriptPath: stopWaitTx }).status, 0)
+  assert.equal(existsSync(join(f.root, 'sessions', createHash('sha256').update(`antigravity:${stopWaitId}`).digest('hex') + '.json')), false)
+  assert.ok(!readFileSync(f.progress, 'utf8').includes('Should StopWait ignore this?'))
 }))
 
 test('queued Grok status retains only the closing question and replays it', () => fixture(f => {
@@ -9984,12 +10558,13 @@ test('the DeepSeek tool reports by session id, and opens the board detached with
   await assert.rejects(tool.execute({ action: 'report', steps: ['- [x] One'] }, { agent }), { message: 'AGENT_BOARD_REPORT_FAILED: INVALID_STEP' })
   answer = { status: 1, stdout: '', stderr: 'free text\n' }
   await assert.rejects(tool.execute({ action: 'report', steps: ['- [x] One'] }, { agent }), { message: 'AGENT_BOARD_REPORT_FAILED' })
-  // open starts the board's own command detached and returns the one line it prints.
+  // open starts the board's own command detached and returns the one line it prints: a link
+  // only, with no window that the model could not see (#1650).
   const link = 'http://127.0.0.1:43210/?t=synthetic-token'
   const opened = tool.execute({ action: 'open' }, { agent })
   const [child] = children
   assert.equal(child.command, process.execPath)
-  assert.deepEqual(child.args, [board, '--html'])
+  assert.deepEqual(child.args, [board, '--html', '--no-open'])
   assert.equal(child.options.detached, true)
   assert.equal(child.options.windowsHide, true)
   assert.equal(child.options.stdio[0], 'ignore')
@@ -10417,24 +10992,13 @@ test('a DeepSeek take whose connection to the board is cut asks again within its
   mkdirSync(f.directory, { recursive: true })
   f.save(join(f.directory, 'server.lock'), String(process.pid))
   // cuts: takes cut; isAllCut: every request cut, the hand-back too; isHanging: takes never answered; late: the first cut waits;
-  // isOlder: a board from before named claims (a named take refused, an unnamed one cut); isLong: an answer too long to read.
-  let seen = [], cuts = 0, isAllCut = false, isHanging = false, late = 0, asked = [], isOlder = false, isLong = false
+  // isLong: an answer too long to read.
+  let seen = [], cuts = 0, isAllCut = false, isHanging = false, late = 0, asked = [], isLong = false
   const board = createServer((req, res) => {
     seen.push(req.url.split('?')[0].split('/').at(-1))
     const isTake = req.url.startsWith('/api/messages/mailbox-turn')
     if (isTake) asked.push(Date.now())
     if (isAllCut) { req.socket.destroy(); return }
-    if (isTake && isOlder) {
-      let body = ''
-      req.on('data', chunk => { body += chunk })
-      req.on('end', () => {
-        if (JSON.parse(body).ref === undefined) { req.socket.destroy(); return }
-        res.statusCode = 400
-        res.setHeader('content-type', 'application/json')
-        res.end(JSON.stringify({ error: 'UNKNOWN_FIELD' }))
-      })
-      return
-    }
     if (isTake && isLong) { res.setHeader('content-type', 'application/json'); res.end('x'.repeat(70_000)); return }
     if (isTake && isHanging) return
     if (isTake && cuts > 0) {
@@ -10509,17 +11073,6 @@ test('a DeepSeek take whose connection to the board is cut asks again within its
     assert.match(slow.stderr, /ECONNRESET/)
     assert.ok(asked.length > 1 && asked.at(-1) - asked[0] < 5000, asked.map(at => at - asked[0]).join(' '))
 
-    // A board from before named claims: its unnamed take is cut, and a claim with no name cannot be handed back, so the
-    // error is reported at once, not asked again.
-    seen = []
-    isOlder = true
-    const older = await take()
-    isOlder = false
-    assert.notEqual(older.status, 0)
-    assert.equal(older.stdout, '')
-    assert.match(older.stderr, /ECONNRESET/)
-    assert.deepEqual(seen, ['mailbox-turn', 'mailbox-turn'])
-
     // An answer too long to read is ended by the take itself: deferred, as before #1631, and not asked again.
     seen = []
     isLong = true
@@ -10528,6 +11081,45 @@ test('a DeepSeek take whose connection to the board is cut asks again within its
     assert.equal(long.status, 0, long.stderr)
     assert.deepEqual(JSON.parse(long.stdout.trim().split(/\r?\n/).pop()), { watch: f.directory, message: null, deferred: true })
     assert.deepEqual(seen, ['mailbox-turn', 'mailbox-release'])
+  } finally {
+    board.closeAllConnections()
+    await new Promise(done => board.close(done))
+  }
+}))
+
+test('a DeepSeek take on a board started before claims had names asks once and exits with BOARD_OLDER', () => mailboxFixture(async f => {
+  const { createServer } = await import('node:http')
+  mkdirSync(f.directory, { recursive: true })
+  f.save(join(f.directory, 'server.lock'), String(process.pid))
+  // A board from before named claims refuses the name; a take without one is cut, so a claim it made could not go back (#1638).
+  const seen = []
+  const board = createServer((req, res) => {
+    let body = ''
+    req.on('data', chunk => { body += chunk })
+    req.on('end', () => {
+      const parsed = JSON.parse(body || '{}')
+      seen.push([req.url.split('?')[0].split('/').at(-1), parsed.ref !== undefined])
+      if (parsed.ref === undefined) { req.socket.destroy(); return }
+      res.statusCode = 400
+      res.setHeader('content-type', 'application/json')
+      res.end(JSON.stringify({ error: 'UNKNOWN_FIELD' }))
+    })
+  })
+  try {
+    await new Promise(done => board.listen(0, '127.0.0.1', done))
+    f.save(join(f.directory, 'server.owner'), JSON.stringify({ pid: process.pid, url: `http://127.0.0.1:${board.address().port}/?t=synthetic` }))
+    const older = await new Promise(done => {
+      const child = spawn(process.execPath, [f.script, '--home', f.home, '--data-dir', f.root, '--progress-file', f.progress, '--agent', 'deepseek', '--mailbox', 'take', '--session', 'deepseek-old-session'], { cwd: f.home, env: f.env, windowsHide: true })
+      let stdout = '', stderr = ''
+      child.stdout.on('data', chunk => { stdout += chunk })
+      child.stderr.on('data', chunk => { stderr += chunk })
+      const timer = setTimeout(() => child.kill(), 15000)
+      child.on('close', status => { clearTimeout(timer); done({ status, stdout, stderr }) })
+    })
+    assert.notEqual(older.status, 0)
+    assert.equal(older.stdout, '')
+    assert.match(older.stderr, /BOARD_OLDER/)
+    assert.deepEqual(seen, [['mailbox-turn', true]])
   } finally {
     board.closeAllConnections()
     await new Promise(done => board.close(done))
@@ -10946,8 +11538,8 @@ test('generated Codex and Antigravity hook commands reach Node without a PowerSh
   assert.equal(antigravity.status, 0, antigravity.stderr)
   const hooks = JSON.parse(readFileSync(join(f.home, '.gemini', 'config', 'hooks.json'), 'utf8'))['agent-board-local']
   assert.deepEqual(Object.keys(hooks), ['SessionStart', 'PreInvocation', 'PostInvocation', 'Stop'])
-  for (const group of Object.values(hooks)) {
-    assert.equal(group.length, 1)
+  for (const [event, group] of Object.entries(hooks)) {
+    assert.equal(group.length, event === 'Stop' ? 2 : 1)
     for (const { command } of group) {
       if (process.platform === 'win32' && expected === undefined) assert.match(command, /^powershell\.exe /i)
       else {
@@ -10979,8 +11571,8 @@ test('Windows setup rewrites the PowerShell wrapper hook from an older install a
   const file = join(home, '.gemini', 'config', 'hooks.json')
   const config = JSON.parse(readFileSync(file, 'utf8'))
   assert.deepEqual(Object.keys(config['agent-board-local']), ['SessionStart', 'PreInvocation', 'PostInvocation', 'Stop'])
-  for (const group of Object.values(config['agent-board-local'])) {
-    assert.equal(group.length, 1)
+  for (const [event, group] of Object.entries(config['agent-board-local'])) {
+    assert.equal(group.length, event === 'Stop' ? 2 : 1)
     for (const { command } of group) assert.match(command, /^powershell\.exe /i)
   }
   const foreign = { Stop: [{ command: 'user-command' }] }
@@ -11000,10 +11592,12 @@ test('Windows setup rewrites the PowerShell wrapper hook from an older install a
   assert.deepEqual(Object.keys(updated).sort(), ['agent-board-local', 'custom'])
   const hooks = updated['agent-board-local']
   assert.deepEqual(Object.keys(hooks), ['SessionStart', 'PreInvocation', 'PostInvocation', 'Stop'])
-  for (const group of Object.values(hooks)) {
-    assert.equal(group.length, 1)
-    assert.ok(group[0].command.startsWith(`${expected} --input-type=commonjs -e eval(`))
-    assert.doesNotMatch(group[0].command, /powershell/i)
+  for (const [event, group] of Object.entries(hooks)) {
+    assert.equal(group.length, event === 'Stop' ? 2 : 1)
+    for (const { command } of group) {
+      assert.ok(command.startsWith(`${expected} --input-type=commonjs -e eval(`))
+      assert.doesNotMatch(command, /powershell/i)
+    }
   }
   assert.deepEqual(updated.custom, foreign)
   const before = readFileSync(file)
@@ -15806,6 +16400,7 @@ test('asking Antigravity row and working twin with the same title show start tim
   const dom = await pageDom(servePage(STRINGS.en, 'synthetic-nonce'), serveModel(view, [], STRINGS.en, new Set(), false, undefined, false, {
     now: view.now, repoOf: () => null, unreadable: [], versions: { board: 'synthetic', package: null },
   }))
+  for (const btn of dom.buttons(dom.node('board')).filter(b => String(b.className ?? '').split(' ').includes('q-toggle'))) btn.click()
   const visible = dom.visible()
   assert.ok(visible.includes(rAsk.context), visible)
   assert.ok(visible.includes(rWork.context), visible)
@@ -15881,6 +16476,7 @@ test('upgrading a pre-#1401 Antigravity record preserves its legacy start time, 
   })
   assert.equal(model.view?.needs.cards.length, 2)
   const dom = await pageDom(servePage(STRINGS.en, 'synthetic-nonce'), model)
+  for (const btn of dom.buttons(dom.node('board')).filter(b => String(b.className ?? '').split(' ').includes('q-toggle'))) btn.click()
   const visible = dom.visible()
   assert.ok(visible.includes(rOne.context), visible)
   assert.ok(visible.includes(rTwo.context), visible)
@@ -15977,6 +16573,7 @@ test('two asking Antigravity sessions with question notes keep start times visib
   })
   assert.equal(model.view?.needs.cards.length, 2)
   const dom = await pageDom(servePage(STRINGS.en, 'synthetic-nonce'), model)
+  for (const btn of dom.buttons(dom.node('board')).filter(b => String(b.className ?? '').split(' ').includes('q-toggle'))) btn.click()
   const visible = dom.visible()
   assert.ok(visible.includes('should I proceed?'), visible)
   assert.ok(visible.includes(rOne.context), visible)

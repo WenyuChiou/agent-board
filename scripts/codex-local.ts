@@ -7,7 +7,7 @@ import { performance } from 'node:perf_hooks'
 import { pathToFileURL } from 'node:url'
 import { deflateRawSync, inflateRawSync } from 'node:zlib'
 import { installCommand, installContext } from './setup-command.mjs'
-import { newestUse } from './setup-discovery.mjs'
+import { isNewer, newestUse } from './setup-discovery.mjs'
 import { blockClaimOf, blockHostOf, boardConfirmedReport, claimText, cleanAntigravityIdentity, codexClaimOf, codexEvent, codexEvents, codexReport, dropCodexBlock, folderProject, isLifecycleStep, limitReport, localAgentLifecycleStep, planReport, hookParentClaim, putCodexBlock, questionSteps, resolveAntigravityIdentity, seenClaimOf, sessionTitle, validateCodexReport } from '../hooks/codex'
 import type { AntigravityIdentity, CodexReport } from '../hooks/codex'
 import { hermesHome } from '../hooks/hermes-home'
@@ -37,14 +37,15 @@ import { claimHookRecovery } from './hook-recovery-owner'
 import { findSessionFile, readSessionMeta } from './codex-history'
 import { RELEASED } from '../hooks/released'
 import { deliveryText, SURFACE_IDS } from '../hooks/messaging'
-import { antigravitySurface, deliverTurnEvent } from './hook-delivery'
-import { checkStoreFile, hookMailbox } from './board-messaging'
+import { antigravitySurface, deliverAntigravityStopWait, deliverTurnEvent } from './hook-delivery'
+import { appendTurnStart, appendTurnStop, checkStoreFile, hookMailbox, startSeq, workerTurnMark } from './board-messaging'
+import { isTurnStart } from '../hooks/hook-messages'
 import { defaultMessagesDirectory } from './runtime-folder'
 import { folderIdentity, matchesFolderIdentity } from './folder-identity'
 import { appendJournal, journalLine, journalPath } from '../hooks/journal'
 import { currentPart } from '../hooks/retention'
 import { lastQuestion } from '../hooks/digest'
-import { antigravityMarkedLines, antigravityProcessClaim, ANTIGRAVITY_TRANSCRIPTS, MARK_PREFIX, resolveAntigravityTitle } from './antigravity-meta'
+import { antigravityMarkedLines, antigravityProcessClaim, isSessionAntigravityTranscript, MARK_PREFIX, resolveAntigravityTitle } from './antigravity-meta'
 
 type Json = Record<string, unknown>
 type Manifest = { files: Record<string, string>; groups: Record<string, unknown>; foreignGroups: Record<string, unknown> }
@@ -134,8 +135,9 @@ export const isPlain = (bytes: Buffer): boolean => Buffer.from(bytes.toString('u
 
 // Antigravity hooks name their own transcript but do not carry the reply text.
 // agy 1.5.2 names transcript_full.jsonl, which has the same line shape as transcript.jsonl.
-const antigravityQuestion = (path: unknown): string | null => {
-  if (typeof path !== 'string' || !isAbsolute(path) || !ANTIGRAVITY_TRANSCRIPTS.has(basename(path))) return null
+// Bind the read strictly to this hook's own conversation folder (#1467).
+const antigravityQuestion = (path: unknown, conversationId: string, home: string): string | null => {
+  if (!isSessionAntigravityTranscript(path, conversationId, home)) return null
   try {
     if (!lstatSync(path).isFile()) return null
     const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW || 0))
@@ -457,7 +459,7 @@ export const codexTrustOutput = (result: { changes: number; applied: boolean; fi
 export type LocalPlan = {
   agent: string
   progress: string
-  changes: { file: string; action: string }[]
+  changes: { file: string; action: string; folder?: true }[]
   conflicts: string[]
   alreadyGone: string[]
   // Shared files this removal leaves alone, and the other agents still using each one.
@@ -793,7 +795,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     // OpenCode's plugin (#724) also acknowledges for its own session: ack upgrades an accepted message.
     // open (OpenCode's too) opens or renews the mailbox of a session that is busy, where the plugin takes nothing (#1366).
     // verify (OpenCode's too) answers whether the board accepts its messages file as it is now, and writes nothing (#1366).
-    if (agent !== 'deepseek' && agent !== 'opencode' || session === undefined || !['take', 'accept', 'end', ...(agent === 'opencode' ? ['ack', 'release', 'attempt', 'open', 'verify'] : [])].includes(action ?? '')) throw new Error('INVALID_MAILBOX_CALL')
+    // release (DeepSeek's too) hands a claim back: DeepSeek's plugin gives back what it took for a session that is working (#1870).
+    if (agent !== 'deepseek' && agent !== 'opencode' || session === undefined || !['take', 'accept', 'end', 'release', ...(agent === 'opencode' ? ['ack', 'attempt', 'open', 'verify'] : [])].includes(action ?? '')) throw new Error('INVALID_MAILBOX_CALL')
     const directory = defaultMessagesDirectory(progress, home, process.env, process.platform)
     // This path runs in the plugin's own process with seconds to spare, so it waits for a busy board or store (a turn-start hook cannot).
     const mailbox = hookMailbox(directory, 5000, 2000, 2000)
@@ -836,7 +839,9 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       const line = message === null ? '' : message.text.replace(/\s+/g, ' ').trim()
       const summary = line.length > 120 ? `${line.slice(0, 119)}…` : line
       // deferred: the board's store was busy, so null here is "not checked", not "nothing waiting"; the plugin asks again (#1429).
-      answer({ watch: directory, message: message === null ? null : { id: message.id, nonce: message.nonce, text: deliveryText(message, s), summary }, deferred: message === null && taker.hasDeferred })
+      // ref: the name the board gave DeepSeek's claim, which its plugin passes to release when the session is working (#1870).
+      const claim = agent === 'deepseek' && typeof message?.ref === 'string' ? { ref: message.ref } : {}
+      answer({ watch: directory, message: message === null ? null : { id: message.id, nonce: message.nonce, text: deliveryText(message, s), summary, ...claim }, deferred: message === null && taker.hasDeferred })
     } else if (action === 'open') {
       // OpenCode's plugin only. It claims nothing, and the plugin reads the board's file to see whether it worked. The answer
       // names the folder to watch. With no board folder at all no board can queue a message, so nothing is enrolled yet
@@ -856,10 +861,10 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         answer({ ok: false, code: codeOf(error) })
       }
     } else if (action === 'release' || action === 'attempt') {
-      // OpenCode's plugin only. release hands a claim back (--unsent: the host was never called, so even a started wake goes back);
-      // attempt marks the wake it is about to start, and answers CLAIM_LOST when the ref is no longer the claim (#724).
+      // release hands a claim back (--unsent, OpenCode's only: the host was never called, so even a started wake goes back);
+      // attempt, OpenCode's only, marks the wake it is about to start, and answers CLAIM_LOST when the ref is no longer the claim (#724).
       const ref = flag('--ref')
-      if (ref === undefined || !/^[0-9a-f]{12}$/.test(ref)) throw new Error('INVALID_MAILBOX_CALL')
+      if (ref === undefined || !/^[0-9a-f]{12}$/.test(ref) || agent !== 'opencode' && args.includes('--unsent')) throw new Error('INVALID_MAILBOX_CALL')
       try {
         if (action === 'attempt') await mailbox.attempt(agent, session, ref, Date.now())
         else await mailbox.release(agent, session, ref, Date.now(), args.includes('--unsent'))
@@ -1108,7 +1113,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       const status = flag('--state') ?? payload.state
       if (mode === '--agent-status' && !['working', 'waiting', 'ended'].includes(String(status))) throw new Error('INVALID_STATE')
       const event = agent === 'antigravity' && mode === '--agent-status' ? flag('--event') : undefined
-      if (event !== undefined && statusEvents.antigravity?.[event] !== status) throw new Error('INVALID_EVENT_STATE')
+      if (event !== undefined && (event === 'StopWait' ? 'waiting' : statusEvents.antigravity?.[event]) !== status) throw new Error('INVALID_EVENT_STATE')
       // Classify before Cursor's adapter drops prompt text; retain lifecycle
       // ordering without treating a board lookup as an answer to the question.
       const isPromptLike = isPromptEvent(raw) || raw.prompt_submitted === true
@@ -1133,7 +1138,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       const question = mode === '--codex-event' && agent === 'codex' && raw.hook_event_name === 'Stop' ? lastQuestion(String(raw.last_assistant_message ?? ''))
         : mode === '--codex-event' && agent === 'cursor' && raw.hook_event_name === 'afterAgentResponse' ? lastQuestion(String(raw.text ?? ''))
           : mode === '--agent-status' && status === 'waiting' && (agent === 'grok' || agent === 'opencode' || agent === 'hermes') ? lastQuestion(message)
-            : mode === '--agent-status' && status === 'waiting' && agent === 'antigravity' && (event === undefined || event === 'Stop') ? antigravityQuestion(raw.transcriptPath) : null
+            : mode === '--agent-status' && status === 'waiting' && agent === 'antigravity' && (event === undefined || event === 'Stop') ? antigravityQuestion(raw.transcriptPath, session, home) : null
       const antigravityTitle = mode === '--agent-status' && agent === 'antigravity'
         ? resolveAntigravityTitle(session, raw.transcriptPath, raw.artifactDirectoryPath, home)
         : null
@@ -1491,6 +1496,31 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       atomic(file, `${JSON.stringify(current)}\n`, checkDeadline)
       queuedFile = file
     }
+    // Antigravity's turn log (#1396, D2): appended to before the lock below and before any board call, so a lock that stays
+    // busy, a row write that fails or a take that fails each loses one mark at most. A turn start's number also goes with its
+    // take, so a log write that fails still reaches the board. A replayed event writes nothing: no turn counts twice.
+    const turnMark = current?.agent === 'antigravity' && current.mode === '--agent-status' && current.event !== undefined
+      ? isTurnStart('antigravity', current.event) ? 'start' : current.event === 'Stop' ? 'stop' : undefined : undefined
+    let turnSeq: number | undefined
+    // The hook worker usually marked the turn already and handed on what it wrote (hooks/hook-safety.ts), for this
+    // process only.
+    const handed = process.env.AGENT_BOARD_TURN_MARK
+    delete process.env.AGENT_BOARD_TURN_MARK
+    if (current !== undefined && turnMark !== undefined) {
+      const messages = defaultMessagesDirectory(progress, home, process.env, process.platform)
+      const marked = workerTurnMark(handed, messages, 'antigravity', current.session, turnMark)
+      try {
+        if (turnMark === 'start') {
+          // A start the worker could not append is appended here, with the same three tries; its number is the place of its
+          // own line, or, with none, the number of starts plus one.
+          const token = marked?.token ?? appendTurnStart(messages, 'antigravity', current.session)
+          turnSeq = startSeq(messages, 'antigravity', current.session, token)
+        } else if (marked?.token === undefined && marked?.none !== true) {
+          // A Stop the worker did not mark, or could not append, ends the turns before the size it read first.
+          appendTurnStop(messages, 'antigravity', current.session, marked?.size)
+        }
+      } catch {}
+    }
     // A board that refuses writes, for its lock or any file under it, as agy's terminal sandbox does (#1384).
     const isDenied = (error: unknown): boolean => !isBusy(error)
       && (error instanceof Error && error.message === 'LOCK_DENIED' || ['EACCES', 'EPERM', 'EROFS'].includes(String((error as { code?: unknown } | null)?.code)))
@@ -1554,6 +1584,13 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         mkdirSync(dirname(offsetFile), { recursive: true })
         atomic(offsetFile, `${JSON.stringify({ version: 1, file: resolve(path as string), offset: read.end })}\n`, checkDeadline)
       } catch {}
+    }
+    if (mode === '--agent-status' && agent === 'antigravity' && current?.event === 'StopWait') {
+      const delivered = await deliverAntigravityStopWait({
+        session: current.session, raw, progress, home, root, hookDeadline, s, hash, readLocal, atomic, checkDeadline,
+      })
+      if (!delivered) output({})
+      return true
     }
     if (mode === '--agent-status' && agent === 'antigravity' && planInput === undefined && current !== undefined) await bringMarkedReport(current.session)
     let delay = 50
@@ -1672,7 +1709,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       '--progress-file', progress, '--home', home, '--data-dir', root,
     ])) : null
     if (await deliverTurnEvent({
-      mode, agent, event, session, report, raw, folder: current.folder, base, progress, home, root, hookDeadline, s,
+      mode, agent, event, session, report, raw, folder: current.folder, base, progress, home, root, hookDeadline, s, seq: turnSeq,
       hash, readLocal, atomic, checkDeadline, hereNames,
     })) return true
     if (mode === '--codex-report' && planInput !== undefined) return true
@@ -1773,7 +1810,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   // The board's hook groups the person removed, which an update leaves removed and does not read trust for.
   const removedByPerson = new Set<string>()
   const conflicts: string[] = []
-  const changes: { file: string; action: string }[] = []
+  const changes: { file: string; action: string; folder?: true }[] = []
   // Beside the hooks.json it trusts, as the doctor reads it, so --codex-dir finds the same installation.
   const trustConfig = agent === 'codex' ? join(dirname(resolve(config)), 'config.toml') : ''
   let nextTrust: string | undefined
@@ -2211,8 +2248,12 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   const isApproved = loaded.approved === true || args.includes('--hooks-approved') || trustNow === true
   const approval = agent !== 'codex' && agent !== 'hermes' ? {} : isApproved ? { approved: true } : loaded.approved === false || initial(manifestFile) === null && flag('--setup-version') !== undefined ? { approved: false } : {}
   // A new record keeps the newest use's version however it was set up (Settings, or this script's own setup), as setup
-  // writes it, so an update does not ask about a use the install has had from the start. An older record without one keeps none.
-  const setupVersion = flag('--setup-version') ?? (typeof loaded.version === 'string' ? loaded.version : initial(manifestFile) === null ? newestUse : undefined)
+  // writes it, so an update does not ask about a use the install has had from the start. An existing higher record
+  // version stays put (#1812), and an older record without one keeps none.
+  const suppliedVersion = flag('--setup-version')
+  const setupVersion = suppliedVersion !== undefined
+    ? (typeof loaded.version === 'string' && isNewer(loaded.version, suppliedVersion) ? loaded.version : suppliedVersion)
+    : (typeof loaded.version === 'string' ? loaded.version : initial(manifestFile) === null ? newestUse : undefined)
   // A kept /board file keeps its record entry, so it still goes as setup wrote it once the script is taken (#1698).
   const nextManifest = `${JSON.stringify({ files: Object.fromEntries([...Object.entries(files).flatMap(([file, text]) => !keptFiles.has(file) ? [[file, hash(text)]] : manifest.files[file] === undefined ? [] : [[file, manifest.files[file]]]), ...keptBoards.flatMap(file => manifest.files[file] === undefined ? [] : [[file, manifest.files[file]]])]), groups, foreignGroups, progress, ...(config === '' ? {} : { config }), ...(createdConfig ? { createdConfig: true } : {}), ...(createdDirs.size ? { createdDirs: [...createdDirs].sort() } : {}), ...(setupVersion === undefined ? {} : { version: setupVersion }), ...approval }, null, 2)}\n`
   if (remove ? initial(manifestFile) !== null : initial(manifestFile) !== nextManifest) changes.push({ file: manifestFile, action: remove ? 'remove' : initial(manifestFile) === null ? 'create' : 'update' })
@@ -2243,7 +2284,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       try {
         if (readdirSync(folder).every(name => deletedFiles.has(join(folder, name)) || removedDirs.has(join(folder, name)))) {
           removedDirs.add(folder)
-          changes.push({ file: folder, action: 'remove' })
+          // A folder goes only if it is still empty when the removal runs, so it is marked, not counted as a file (#1244).
+          changes.push({ file: folder, action: 'remove', folder: true })
         }
       } catch {}
     }
