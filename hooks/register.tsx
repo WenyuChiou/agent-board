@@ -1284,6 +1284,7 @@ const poll = async ($: EngineInterface, canReplace = false): Promise<void> => {
   try {
     pollStartedAt = await $.clock.now()
     const path = await progressPath($)
+    if (heldBoardAnswers.length > 0) await settleHeldBoardAnswers($).catch(() => undefined)
     const answeredStat = await pollAnswered($, path).catch(() => undefined)
     await pollBarStyle($, path).catch(() => undefined)
     const previous = await read($, snapshot)
@@ -1781,14 +1782,6 @@ const refreshStatus = async ($: EngineInterface): Promise<void> => {
 
 // A file that is not there reads as empty; one that is there and cannot be read (too big,
 // locked) rejects, so nothing is written over it.
-// The producer of the ledger question a board answer names, while that question still waits; null when it is gone,
-// settled, archived or the ledger cannot be read, so the answer settles nothing (#2015).
-const waitingQuestion = async ($: EngineInterface, id: string): Promise<string | null> => {
-  const ledger = await progressPath($).then(path => readText($, questionsPath(path))).then(text => parseQuestions(text), () => null)
-  const record = ledger?.records.find(one => one.id === id)
-  return record !== undefined && record.isUnresolved === true && record.isArchived !== true && (record.producer ?? '') !== '' ? record.producer ?? null : null
-}
-
 const readText = async ($: EngineInterface, path: string): Promise<string> => {
   try {
     return await $.fs.read(path)
@@ -1796,6 +1789,41 @@ const readText = async ($: EngineInterface, path: string): Promise<string> => {
     if (!(await $.fs.exists(path))) return ''
     throw error
   }
+}
+
+// The producer of the ledger question a board answer names, while that question is this session's own and still
+// waits; 'none' when it is gone, settled, archived or another session's (whose task can carry the same question
+// token), and 'unreadable' when the ledger is there but cannot be read, so the answer is held for a later poll (#2015).
+type WaitingQuestion = { producer: string } | 'none' | 'unreadable'
+const waitingQuestion = async ($: EngineInterface, id: string, mirror: ProgressMirror): Promise<WaitingQuestion> => {
+  const text = await progressPath($).then(path => readText($, questionsPath(path))).then(one => one, () => null)
+  if (text === null) return 'unreadable'
+  const record = parseQuestions(text)?.records.find(one => one.id === id)
+  const isMine = record?.source?.kind === 'own' && record.source.session === shortId(mirror.sessionId)
+  const producer = record?.producer ?? ''
+  return record !== undefined && isMine && record.isUnresolved === true && record.isArchived !== true && producer !== '' ? { producer } : 'none'
+}
+
+// Board answers Claude acknowledged while the ledger could not be read: each poll tries them again until it reads,
+// so the question still settles. The most recent few are kept; one whose question has moved on settles nothing.
+let heldBoardAnswers: readonly string[] = []
+const settleHeldBoardAnswers = async ($: EngineInterface): Promise<void> => {
+  const held = heldBoardAnswers
+  const mirror = await read($, mine)
+  if (mirror === null) return
+  const left: string[] = []
+  let hasSettled = false
+  for (const id of held) {
+    const waiting = await waitingQuestion($, id, mirror)
+    if (waiting === 'unreadable') left.push(id)
+    else if (waiting !== 'none') {
+      await saveMine($, one => settleBoardAnswer(one, task => questionToken(task) === waiting.producer), true)
+      hasSettled = true
+    }
+  }
+  // An answer held again while this ran waits for the next poll.
+  heldBoardAnswers = [...left, ...heldBoardAnswers.filter(id => !held.includes(id))]
+  if (hasSettled) await settle($, false)
 }
 
 // The board's settings file as text, read by the guarded script: the host's own read follows a link and waits on a
@@ -4743,7 +4771,10 @@ export const register: Register = (on, options) => {
       const branch = await branchName($)
       const hasReport = !isDelivery && !e.isAborted && e.answer.trim() !== ''
       // A board answer Claude acknowledged settles the one question it answers, as the person's own reply does (#2015).
-      const answered = isDelivery && !e.isAborted && ended?.answers != null ? await waitingQuestion($, ended.answers) : null
+      const answers = isDelivery && !e.isAborted ? ended?.answers ?? null : null
+      const waiting = answers === null ? 'none' : await waitingQuestion($, answers, mirror)
+      if (waiting === 'unreadable' && answers !== null) heldBoardAnswers = [...heldBoardAnswers.filter(id => id !== answers), answers].slice(-8)
+      const answered = typeof waiting === 'object' ? waiting.producer : null
       await saveMine($, one => ({ ...(hasReport ? settleChatReply(one) : answered === null ? one : settleBoardAnswer(one, task => questionToken(task) === answered)), branch }), true)
       // A turn that ended on a question waits on the person even if Claude did not mark it.
       if (question !== null && (mirror.source === 'tasks' || isDelivery)) await saveMine($, one => markAsked(one, question, hasRunningTurnBackgroundJob))
