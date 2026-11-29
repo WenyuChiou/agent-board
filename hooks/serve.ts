@@ -3927,12 +3927,13 @@ const PAGE_SCRIPT = String.raw`
     if (pg.model && pg.model.view) setText(pg.nodes.workingEmpty, quietLine(pg.model.view.quiet, pg.model.view.now));
     reveal(pg.nodes.workingEmpty, count.working === 0 && !isFiltered);
     // The line counts every older question the filters allow, drawn or not. Its words count only those with no answer
-    // handed to their session; answered ones stay on the shelf with their receipt (#1137).
+    // handed to their session; answered ones stay on the shelf with their receipt (#1137). An answer the session took
+    // stays handed once the open limit turns its receipt uncertain (hasAccepted), as isAnswerHanded reads it on the server.
     var olderAnswered = 0;
     if (pg.olderRefs) {
       var olderShown = pg.olderRefs.filter(function (ref) { return matches(agentOf(ref), projectOf(ref), interfaceOf(ref), searchHaystack(ref), tokens); });
       count.older = olderShown.length;
-      olderAnswered = olderShown.filter(function (ref) { var receipt = source(ref).receipt; return !!receipt && (receipt.status === 'accepted' || receipt.status === 'acknowledged'); }).length;
+      olderAnswered = olderShown.filter(function (ref) { var receipt = source(ref).receipt; return !!receipt && (receipt.status === 'accepted' || receipt.status === 'acknowledged' || receipt.status === 'uncertain' && receipt.hasAccepted === true); }).length;
     }
     if (pg.nodes.waitingOthersToggle) setText(pg.nodes.waitingOthersToggle, w('groupWaitOthersCount', count.waitingOthers));
     reveal(pg.nodes.waitingOthersBlock, count.waitingOthers > 0);

@@ -1617,6 +1617,25 @@ test('when every Older question was answered the Older line says so and does not
   assert.ok(text.includes(model.older[1].receipt.shown.line), text)
 })
 
+test('an Older answer the session took still counts as answered on the Older line after the open limit makes its receipt uncertain (#1137)', async () => {
+  const { servePage } = await import('../hooks/serve.ts')
+  const { pageDom } = await import('./e2e/lib/surfaces.mjs')
+  const now = Date.now()
+  const answered = answeredBy(mailboxSeed(now), 'older-expired', 'synthetic-q1', now)
+  const kept = [keptQuestion('synthetic-q1', 'First?')]
+  const page = await pageDom(servePage(EN, 'synthetic-nonce'), keptModel(answered.messages, now, kept), async () => ({ ok: true, json: async () => ({ ok: true }) }))
+  assert.ok(page.text().includes('1 older question already answered from the board (receipt below)'), page.text())
+  const later = now + 2 + OPEN_LIMIT_MS + 1
+  const model = keptModel(pruneMessages(answered, later).messages, later, kept)
+  assert.equal(model.older[0].receipt.status, 'uncertain')
+  assert.equal(model.older[0].receipt.hasAccepted, true)
+  await page.redraw(model)
+  const text = page.text()
+  assert.ok(text.includes('1 older question already answered from the board (receipt below)'), text)
+  assert.ok(!text.includes('unanswered'), text)
+  assert.ok(!text.includes('has stopped'), text)
+})
+
 test('a question kept on the Older shelf shows no delivery line when nothing was sent to its session from the board', async () => {
   const { servePage } = await import('../hooks/serve.ts')
   const { pageDom } = await import('./e2e/lib/surfaces.mjs')
