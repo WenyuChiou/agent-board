@@ -27,7 +27,7 @@ const { SURFACE_IDS, sendDecision } = await import('../hooks/messaging.ts')
 const { RECEIVER_ROUTES } = await import('../hooks/receiver-routes.ts')
 const { routeText } = await import('../hooks/serve.ts')
 const { disallowedPermissionFlag } = await import('../scripts/background-resume.ts')
-const { startOpenclawReceiver } = await import('../scripts/openclaw-receiver.ts')
+const { openclawSessionsIn, startOpenclawReceiver } = await import('../scripts/openclaw-receiver.ts')
 const { messagingReceiver } = await import('../hooks/receivers/openclaw.ts')
 
 const SESSION = '0f1e2d3c-4b5a-4968-8778-695a4b3c2d1e'
@@ -501,4 +501,29 @@ test('a queued answer to an OpenClaw session says it runs in the background, and
     assert.notEqual(s.statusWhenBackground, s.statusWhenReopen)
   }
   assert.match(EN.statusWhenBackground, /background/)
+})
+
+// Codex review (PR #2042): the installed OpenClaw plugin reports through runCodexLocal, whose block writer
+// (putCodexBlock in hooks/codex.ts) records no workspace folder. The board lists the session from that block as it is
+// written, and the run takes the OpenClaw state folder as its working folder, since OpenClaw runs a turn in its own
+// configured workspace.
+test('an OpenClaw session reported through the plugin\'s block writer is listed and answered, though its block names no folder (#2039)', async () => {
+  const { putCodexBlock } = await import('../hooks/codex.ts')
+  const owner = 'a'.repeat(64)
+  const report = (session, state) => ({ agent: 'openclaw', session, turn: null, state, title: 'Synthetic', project: 'Synthetic', steps: ['Pick a colour'], updated: '2026-11-29T00:00:00.000Z' })
+  const OTHER = '1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d'
+  const text = putCodexBlock(putCodexBlock('', report(SESSION, 'waiting'), owner), report(OTHER, 'ended'), 'b'.repeat(64))
+  assert.ok(!/ dir=/.test(text), 'the reporter writes no folder')
+  assert.deepEqual(openclawSessionsIn(text).map(one => one.id), [SESSION], 'listed, and an ended session is not')
+  const w = world([ACKED])
+  const { app, client } = receiver(w, { sessions: openclawSessionsIn(text) })
+  try {
+    await app.tick()
+    const one = client.attached.get(SESSION)
+    assert.ok(one, 'attached, so the card can offer Send')
+    const cb = callbacks()
+    assert.equal(await deliverWith(one, cb), `ACK ${NONCE} Teal it is.`)
+    const [call] = w.calls()
+    assert.equal(call.cwd, w.home, 'run in the OpenClaw state folder')
+  } finally { app.kill(); w.done() }
 })
