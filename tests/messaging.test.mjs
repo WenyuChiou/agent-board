@@ -1860,6 +1860,43 @@ test('a poll\'s reason shows on the published connection and clears on the next 
   assert.equal('reason' in await publishedOf(board, registered.id), false)
 }))
 
+// The board's card for a connection, wherever the model lists it.
+const cardFor = (model, id) => {
+  const found = []
+  const walk = value => {
+    if (value === null || typeof value !== 'object') return
+    if (value.delivery?.id === id) found.push(value)
+    for (const child of Array.isArray(value) ? value : Object.values(value)) walk(child)
+  }
+  walk(model)
+  return found[0]
+}
+
+test('a task row\'s route line follows the reason of each poll, its queued receipt does not say it again, and neither keeps it after a poll without one', async () => fixture(async (board, dir) => {
+  const { registered, credentials } = await heldConnection(board, dir)
+  const name = 'fixture'
+  const lines = { watching: EN.serveHoldWatching(name), busy: EN.serveHoldBusy(name), 'cannot-tell': EN.serveHoldCannotTell(name) }
+  const card = async () => cardFor((await board.call('/api/board')).body.model, registered.id)
+  const ordinary = (await card()).lineText
+  assert.ok(ordinary && !Object.values(lines).some(line => ordinary.includes(line)), ordinary)
+  assert.equal((await board.call('/api/messages/send', { ...input, target: registered.id })).status, 200)
+  const queued = (await card()).receipt.shown.line
+  assert.ok(queued.startsWith('Queued · '), queued)
+  for (const reason of ['watching', 'busy', 'cannot-tell', undefined, 'watching']) {
+    assert.equal((await board.call('/api/messages/poll', { ...credentials, receive: false, ...(reason === undefined ? {} : { reason }) })).status, 200)
+    const now = await card()
+    // Only this poll's reason: never the one before it, and none after a poll that gives none. The row shows its route line
+    // above the receipt, so the receipt keeps its Queued line rather than say the reason twice.
+    assert.equal(now.lineText, reason === undefined ? ordinary : lines[reason], String(reason))
+    assert.equal(now.receipt.shown.line, queued, String(reason))
+  }
+  const taken = await board.call('/api/messages/poll', { ...credentials, receive: true })
+  assert.equal(taken.body.messages.length, 1)
+  const after = await card()
+  assert.equal(after.lineText, ordinary)
+  assert.ok(!Object.values(lines).some(line => JSON.stringify(after).includes(line)))
+}))
+
 test('a poll with receive false and no reason clears the stored reason, and a new reason replaces the old one', async () => fixture(async (board, dir) => {
   const { registered, credentials } = await heldConnection(board, dir)
   await board.call('/api/messages/send', { ...input, target: registered.id })
@@ -7487,8 +7524,8 @@ test('a Codex daemon whose unload delay cannot be read gets no message, and gets
     // config/read is refused: several waits and four board polls pass, and nothing is started.
     await pause(2000)
     assert.deepEqual([codexStarts(daemon), (await codexMessage(board, 'AB-CX-001')).status, errors], [0, 'queued', ['UNLOAD_DELAY_UNKNOWN']])
-    // Meanwhile the card says the start waits on the board seeing the person's Codex, and that the message stays queued (#1506).
-    assert.equal((await board.call('/api/board')).body.model.asks.find(one => one.delivery?.id === connection.id)?.lineText, EN.serveLineSoon('Codex'))
+    // Meanwhile the card says the receiver cannot tell when the thread is free, and that the message stays queued (#1506, #1511).
+    assert.equal((await board.call('/api/board')).body.model.asks.find(one => one.delivery?.id === connection.id)?.lineText, `${EN.serveHoldCannotTell('Codex')} ${EN.serveHoldMayJoin}`)
     // A delay that is not a whole number of seconds is not guessed either.
     writeFileSync(configFaults, 'odd')
     await pause(1000)
