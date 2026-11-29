@@ -501,7 +501,7 @@ export const startCodexReceiver = ({
       const on = daemon, sentAt = now()
       if (q.last === null || sentAt - q.last > 2 * watchTickMs) restart(thread)
       // In the thread, or maybe in it, the receiver's own subscription keeps it loaded: nothing read now is about a person.
-      if (subs.get(thread)?.mayBeSubscribed === true) { q.since = null; q.isIdle = false; q.looked = null; return }
+      if (subs.get(thread)?.mayBeSubscribed === true) { q.since = null; q.isIdle = false; q.looked = null; q.isDelayUnknown = false; return }
       const epoch = q.epoch
       let seen = null, delay = null
       q.isLooking = true
@@ -516,8 +516,9 @@ export const startCodexReceiver = ({
       if (q.last !== null && at - q.last > 2 * watchTickMs) q.since = null
       q.last = at
       if (delay !== null) q.delay = Math.max(q.delay ?? 0, delay)
-      // What the poll says while the message is held (#1511): an idle thread whose unload delay this look could not read.
-      if (seen?.status === 'idle') q.isDelayUnknown = delay === null
+      // What the poll says while the message is held (#1511): this look read the thread idle and could not read its unload delay.
+      // Every look sets it again, so a turn the person starts afterwards reads as watching, not as cannot-tell.
+      q.isDelayUnknown = seen?.status === 'idle' && delay === null
       const hasMarker = typeof seen?.marker === 'number' || typeof seen?.marker === 'string'
       // An ephemeral thread (a short one the daemon closes by itself) is never a person's.
       if (seen?.status !== 'idle' || seen.isEphemeral || delay === null || !hasMarker || q.epoch !== epoch || subs.get(thread)?.mayBeSubscribed === true || !listing.set.has(thread)) { q.since = null; return }

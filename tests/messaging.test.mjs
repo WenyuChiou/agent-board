@@ -7373,6 +7373,24 @@ test('a Codex daemon whose unload delay cannot be read reports cannot-tell on ev
   }
 })
 
+test('a Codex receiver that said cannot-tell says watching once the person starts a turn, and cannot-tell again once it ends', () => codexFixture(async (board, dir) => {
+  const configFaults = join(dir, 'config-faults'), begin = join(dir, 'begin'), end = join(dir, 'end')
+  writeFileSync(configFaults, '')
+  const daemon = codexDaemon(dir, { configFaults, beginFlag: begin, endFlag: end })
+  const receiver = codexReceiver(board, daemon)
+  try {
+    const connection = await codexConnection(board)
+    assert.equal(await codexSend(board, connection), 200)
+    await waitFor(async () => (await publishedOf(board, connection.id))?.reason === 'cannot-tell')
+    // The person's own turn: the thread no longer reads idle, so an unload delay is not what holds the message.
+    writeFileSync(begin, '')
+    await waitFor(async () => (await publishedOf(board, connection.id))?.reason === 'watching')
+    writeFileSync(end, '')
+    await waitFor(async () => (await publishedOf(board, connection.id))?.reason === 'cannot-tell')
+    assert.deepEqual([codexStarts(daemon), (await codexMessage(board, 'AB-CX-001')).status], [0, 'queued'])
+  } finally { await receiver.close() }
+}))
+
 test('a Codex receiver says busy while a delivery is under way and watching while the thread is not read idle', () => codexFixture(async (board, dir) => {
   const daemon = codexDaemon(dir, { status: 'active' })
   const receiver = codexReceiver(board, daemon)
