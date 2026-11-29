@@ -3248,3 +3248,28 @@ test('a fenced Review: REQUEST CHANGES line quoted after an approval does not bl
   const quoted = { body: `The last round said:\n\n~~~\nReview: REQUEST CHANGES ${head1926} by earlier reviewer\n~~~`, user: { login: 'teammate', type: 'User' }, author_association: 'COLLABORATOR' }
   assert.deepEqual(reviewProblems1926([approval1926, quoted]), [])
 })
+
+test("a bot comment that quotes a fenced approval before its own request for changes does not block the merge", () => {
+  const bot = { body: `For reference:\n\n\`\`\`\nReview: APPROVE ${head1926} by example\n\`\`\`\n\nReview: REQUEST CHANGES ${head1926}`, user: { login: 'greptile-apps[bot]', type: 'Bot' } }
+  assert.deepEqual(reviewProblems1926([approval1926, bot]), [])
+})
+
+test('a GitHub approval of the head still counts when a team comment only quotes an approval in a code fence', async t => {
+  const setup = fixture(t)
+  const event = join(setup.directory, 'event.json')
+  setup.put('event.json', JSON.stringify({ repository: { full_name: 'synthetic/example' }, pull_request: { number: 18, title: 'fix: synthetic check', body, draft: false, created_at: '2030-01-01T00:00:00Z', labels: [], head: { ref: branch, sha: setup.head }, base: { sha: setup.base } } }))
+  const originalFetch = globalThis.fetch
+  t.after(() => { globalThis.fetch = originalFetch })
+  const fenced = { body: `The form is:\n\n\`\`\`\nReview: APPROVE ${setup.head} by example reviewer\n\`\`\``, user: { login: 'teammate', type: 'User' }, author_association: 'COLLABORATOR' }
+  const approved = { state: 'APPROVED', commit_id: setup.head, body: '', user: { login: 'teammate', type: 'User' }, author_association: 'COLLABORATOR', submitted_at: '2030-01-02T00:00:00Z' }
+  globalThis.fetch = async url => {
+    const payload = /\/pulls\/\d+$/.test(url.pathname) ? { head: { sha: '0'.repeat(40) } }
+      : url.pathname.endsWith('/issues/18/comments') ? [fenced]
+      : url.pathname.endsWith('/pulls/18/reviews') ? [approved]
+      : url.pathname.endsWith('/issues/42') ? { state: 'open' } : []
+    return { ok: true, status: 200, json: async () => payload, headers: new Headers() }
+  }
+  const run = await runMain(['--event', event, '--repo-dir', setup.directory], { GITHUB_API_URL: 'https://api.example.invalid', GITHUB_TOKEN: 'synthetic-token-value' })
+  assert.doesNotMatch(run.stdout, /FAIL review/, run.stdout)
+  assert.match(run.stdout, /review: APPROVE/, run.stdout)
+})

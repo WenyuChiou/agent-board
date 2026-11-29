@@ -1674,11 +1674,12 @@ export const verdict = (comments, head, options = {}) => {
     // changes, since a bot's P0 or P1 stops a merge through R2's thread rule instead; and a line in a code fence or an
     // HTML comment is an example, not a review. A GitHub review's own state still counts, whatever its body quotes.
     const isBot = typeof comment === 'object' && comment !== null && isBotUser(comment.user)
-    if (isBot && readReview(comment).review) {
+    const { review, ignored } = readReview(shownVerdictItem(comment))
+    if (isBot && review) {
+      // Skipped whatever else the comment quotes: no bot item adds a verdict.
       output.info.push(`review: ignored verdict from ${safeText(String(comment.user?.login ?? 'a bot').replace(/\s+/g, ' ').trim())} (bot); a bot's P0 or P1 holds the merge through its review thread (RULES.md, R2).`)
       continue
     }
-    const { review, ignored } = readReview(shownVerdictItem(comment))
     if (review) {
       reviews.push(review)
       sources.push(comment)
@@ -2269,8 +2270,9 @@ export const main = async (argv = process.argv.slice(2)) => {
       if (data.number === null) data.prComments = []
       else {
         const comments = await api(`issues/${data.number}/comments`, { isList: true })
+        // Read as the verdict reads them (#1926), so a fenced example approval does not keep the GitHub reviews out.
         const hasApproval = (Array.isArray(comments) ? comments : []).some(c => {
-          const r = reviewOf(c)
+          const r = shownReviewOf(c)
           return r && r.kind === 'APPROVE'
         })
         // The verdict reads the reviews only while no comment approves; the round count reads them
