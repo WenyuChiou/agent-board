@@ -459,7 +459,7 @@ process.exit(1)
 })
 
 const secondsIn = (evidence, word) => {
-  const match = new RegExp(`${word} after (\\d+(?:\\.\\d+)?) s`).exec(evidence)
+  const match = evidence.match(new RegExp(`${word} after (\\d+(?:\\.\\d+)?) s`))
   return match ? Number(match[1]) : null
 }
 
