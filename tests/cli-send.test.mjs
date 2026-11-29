@@ -1302,3 +1302,30 @@ test('--send matches same-workspace MCP mailbox alongside a live connection and 
     rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
   }
 })
+
+// #1776 review (codex_877): a file, folder or project option followed by another option has no value. The board stops with
+// its usage line instead of falling back to the default board, which `--tidy` would then rewrite.
+test('a file, folder or project option followed by another option stops with the usage line and leaves the default board as it was', async () => {
+  const root = tempRoot()
+  try {
+    const board = join(root, 'home', '.claude', 'progress.md')
+    mkdirSync(dirname(board), { recursive: true })
+    const text = '## Synthetic project\n### Finished task\n- [x] first step\n- [x] second step\n'
+    writeFileSync(board, text)
+    const forms = [
+      ['--lang', 'en', '--progress-file', '--read-trust', '--tidy'],
+      ['--lang', 'en', '--progress-file', '--tidy'],
+      ['--lang', 'en', '--messages-dir', '--tidy'],
+      ['--lang', 'en', '--json', '--days', '7', '--project', '--read-trust'],
+    ]
+    for (const cliArgs of forms) {
+      const res = await runCli(root, cliArgs)
+      assert.equal(res.status, 1, `exit 1 for ${cliArgs.join(' ')}: ${res.stderr}`)
+      assert.equal(res.stdout, '', `no output for ${cliArgs.join(' ')}`)
+      assert.equal(res.stderr.trim(), EN.boardUsage.trim(), cliArgs.join(' '))
+      assert.equal(readFileSync(board, 'utf8'), text, `${cliArgs.join(' ')} left the default board as it was`)
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+  }
+})
