@@ -57,12 +57,11 @@ export const resolveSendTarget = (
   candidates: readonly SendCandidate[],
   now: number,
   s: Strings,
-  excludeAddress?: string,
 ): TargetResolution => {
   const clean = cleanOneLine(query).toLowerCase()
   if (clean === '') return { kind: 'none' }
   const scored = candidates
-    .filter(one => one.connection.expires > now && address(one.connection.agent, one.connection.session) !== excludeAddress)
+    .filter(one => one.connection.expires > now)
     .map(candidate => ({ candidate, score: candidateScore(clean, candidate, s) }))
     .filter(entry => entry.score > 0)
     .sort((a, b) =>
