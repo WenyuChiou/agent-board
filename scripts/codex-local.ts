@@ -27,6 +27,7 @@ import type { AgentClaim } from '../hooks/session-liveness'
 import { deepseekLocalPlugin, deepseekPatch, openclawLocalPlugin } from '../hooks/portable-agents'
 import { BACKGROUND_TURN_ENV, HOOK_ACCEPTS_ENV, HOOK_SESSION_ENV, HOOK_VERSION, hookWorker, hostHookTimeout } from '../hooks/hook-safety'
 import { codexVersionOfError, discoverCodexBinary, inspectCodexConfigToml, trustCodex } from './codex-host'
+import { explicitCodexExecutable, readDaemonVersion } from './codex-receiver.mjs'
 import { withLocalLock } from './local-lock'
 import { installControlRoot, withInstallLock } from './install-control'
 import { ConnectTransaction } from './connect-transaction'
@@ -480,6 +481,9 @@ export type LocalPlan = {
   // reached. codexLeast is the version messages from the board need (#2038).
   codexVersion?: string | null
   codexLeast?: string
+  // The version the running Codex daemon names, which the receiver delivers through, or null when it names none; absent when it
+  // could not be reached. It can be older than the program until the daemon restarts (#2038).
+  daemonVersion?: string | null
 }
 
 const keptLines = (result: LocalPlan, words: Strings['localSummary']): string[] => [
@@ -490,8 +494,21 @@ const keptLines = (result: LocalPlan, words: Strings['localSummary']): string[] 
 ]
 
 // The line for the version Codex named against the one the receiver delivers from (#2038): null is a Codex that named none.
+const isCodexCurrent = (version: string | null | undefined): version is string => typeof version === 'string' && !isNewer(CODEX_LEAST_VERSION, version)
 const codexVersionLine = (version: string | null, words: Strings['localSummary']): string => version === null ? words.codexVersionUnnamed(CODEX_LEAST_VERSION)
   : isNewer(CODEX_LEAST_VERSION, version) ? words.codexVersionOld(version, CODEX_LEAST_VERSION) : words.codexVersionCurrent(version, CODEX_LEAST_VERSION)
+// The running daemon's version counts when it was reached, since the receiver delivers through it; an older daemon in front of a
+// current program is told to restart, not to update. With no daemon reached, the program's version is what a daemon would start on.
+const codexVersionLines = (result: LocalPlan, words: Strings['localSummary']): string[] => {
+  const { daemonVersion, codexVersion } = result
+  if (daemonVersion !== undefined) return [typeof daemonVersion === 'string' && !isCodexCurrent(daemonVersion) && isCodexCurrent(codexVersion) ? words.codexVersionRestart(daemonVersion, codexVersion, CODEX_LEAST_VERSION) : codexVersionLine(daemonVersion, words)]
+  return codexVersion === undefined ? [] : [codexVersionLine(codexVersion, words)]
+}
+// Asks the running daemon for its version through the Codex program at `executable`, as the receiver connects (#2038).
+const daemonVersionThrough = async (executable: string | undefined): Promise<string | null | undefined> => {
+  const target = executable === undefined || !isAbsolute(executable) ? null : explicitCodexExecutable(executable)
+  return target === null ? undefined : readDaemonVersion({ executable: target })
+}
 
 export const codexDoctorOutput = (result: LocalPlan & {
   installed: boolean
@@ -512,7 +529,7 @@ export const codexDoctorOutput = (result: LocalPlan & {
   const isPending = result.capabilities.lifecycle === 'adapter-pending'
   if (isPending) lines.push(words.pending)
   if (result.agent === 'codex' && result.installed) lines.push(result.hooksTrusted === true ? words.trusted : result.hooksTrusted === false ? words.untrusted : words.trustUnknown)
-  if (result.agent === 'codex' && result.codexVersion !== undefined) lines.push(codexVersionLine(result.codexVersion, words))
+  if (result.agent === 'codex') lines.push(...codexVersionLines(result, words))
   lines.push(s.codexDoctor)
   lines.push(result.conflicts.length ? words.review(command)
     : !hasHook ? words.setup(command)
@@ -550,7 +567,7 @@ export const codexSetupOutput = (result: LocalPlan, s: Strings, command: string,
   const lines = [words.removal(host, isApplied ? words.setupApplied : result.conflicts.length ? words.setupBlocked : result.changes.length ? words.setupPreview : words.setupCurrent)]
   for (const change of result.changes) lines.push(isApplied ? words.setupWritten(change.file) : words.setupFile(change.file))
   lines.push(...keptLines(result, words))
-  if (result.agent === 'codex' && result.codexVersion !== undefined) lines.push(codexVersionLine(result.codexVersion, words))
+  if (result.agent === 'codex') lines.push(...codexVersionLines(result, words))
   for (const file of result.conflicts) lines.push(words.conflict(file))
   lines.push(result.conflicts.length ? words.review(command)
     : isApplied || !result.changes.length ? words.setupCheck(check)
@@ -2278,7 +2295,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   }
   let trustNow: boolean | 'unknown' | undefined
   // The version the Codex that read the trust names, or null when it names none; undefined when no Codex was asked (#2038).
-  let codexVersion: string | null | undefined
+  let codexVersion: string | null | undefined, daemonVersion: string | null | undefined
   // A plain setup preview asks the same of Codex (--read-trust, #1799), so its next steps name the trust step only when needed.
   // A plan setup skips for a conflict is never asked about: setup did not start Codex for one before.
   const isTrustRead = isUpdate || !remove && agent === 'codex' && args.includes('--read-trust') && conflicts.length === 0
@@ -2314,6 +2331,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       trustNow = 'unknown'
       codexVersion = codexVersionOfError(error)
     }
+    // The running daemon, through the same Codex this read reached (#2038).
+    if (codexVersion !== undefined) daemonVersion = await daemonVersionThrough(executable)
   }
   // Whether this board approved the hooks before, so an update tells an approval the person revoked from one never given
   // (#1314). A record from before this field says neither, and an update treats that as revoked.
@@ -2381,7 +2400,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   const plan = {
     mode: remove ? 'remove' : 'install', agent, progress, data: root, changes, conflicts, ...(update === undefined ? {} : { update }), ...(previewTrust === undefined ? {} : { previewTrust }),
     // setup's Codex line names it against the version messages from the board need (#2038).
-    ...(codexVersion === undefined ? {} : { codexVersion, codexLeast: CODEX_LEAST_VERSION }),
+    ...(codexVersion === undefined ? {} : { codexVersion, codexLeast: CODEX_LEAST_VERSION }), ...(daemonVersion === undefined ? {} : { daemonVersion }),
     alreadyGone, ...(keptShared.length ? { keptShared } : {}), ...(keptEdited.length ? { keptEdited } : {}), ...(keptText.length ? { keptText } : {}), ...(keptCode.length ? { keptCode } : {}), ...(keptHeld.length ? { keptHeld } : {}), ...(missingHeld.length ? { missingHeld } : {}), ...(opens === undefined ? {} : { opens }), notice: [agent === 'codex' ? s.codexTrust : s.localHostReview, ...(alreadyGone.length ? [s.setupAlreadyGone(alreadyGone.join(', '))] : [])].join(' '), privacy: s.codexPrivacy,
     capabilities: { ui: 'web-and-tui', progress: 'explicit-reports', lifecycle: lifecycleCapability(agent), turnBinding: agent === 'codex' || agent === 'cursor' || agent === 'openclaw' ? 'host-event-id' : 'unavailable-in-status-events', liveReply: false },
   }
@@ -2453,6 +2472,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       }
     }
     if (host) codexVersion = host.codexVersion
+    // The daemon the receiver delivers through, asked only once this check has reached the Codex program (#2038).
+    const daemonVersion = codexVersion === undefined ? undefined : await daemonVersionThrough(executable)
     let hooksTrusted: boolean | 'unknown' = 'unknown'
     if (agent === 'hermes' && installed) hooksTrusted = hermesTrust()
     if (host) {
@@ -2487,7 +2508,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     const isSkillOnly = reportHook === 'none' && skills.some(file => readLocal(file) !== null)
     const result = { ...plan, installed, ready: installed && lifecycleCapability(agent) !== 'adapter-pending', connected: 'unverified', hooksTrusted, reportHook,
       // What the Codex this check reached names itself, against the version messages from the board need (#2038).
-      ...(codexVersion === undefined ? {} : { codexVersion, codexLeast: CODEX_LEAST_VERSION }), ...(isSkillOnly ? { problem: s.setupAgent(s.agentNames[agent] ?? agent, [s.setupSkillOnly]) } : {}), notice: s.codexDoctor }
+      ...(codexVersion === undefined ? {} : { codexVersion, codexLeast: CODEX_LEAST_VERSION }), ...(daemonVersion === undefined ? {} : { daemonVersion }), ...(isSkillOnly ? { problem: s.setupAgent(s.agentNames[agent] ?? agent, [s.setupSkillOnly]) } : {}), notice: s.codexDoctor }
     if (args.includes('--json')) output(result)
     // Name the Codex this check just reached: on Windows, command -v and where.exe's first line can be an npm shim that cannot start.
     else {

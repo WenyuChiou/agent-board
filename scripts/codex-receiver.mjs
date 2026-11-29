@@ -385,7 +385,7 @@ export const explicitCodexExecutable = (given, { platform = process.platform, ex
 // arguments nor in its environment.
 const childEnvironment = env => Object.fromEntries(Object.entries(env).filter(([name, value]) => typeof value === 'string' && !/^AGENT_BOARD_/i.test(name)))
 
-const connectDaemon = async ({ executable, socket, env, onMessage, onClose }) => {
+const connectDaemon = async ({ executable, socket, env, onMessage, onClose, readyMs }) => {
   if (!isAbsolute(executable)) throw new Error('EXPLICIT_EXECUTABLE_REQUIRED')
   const args = ['app-server', 'proxy', ...(socket ? ['--sock', socket] : [])]
   const options = { windowsHide: true, env: childEnvironment(env) }
@@ -434,11 +434,23 @@ const connectDaemon = async ({ executable, socket, env, onMessage, onClose }) =>
   const kill = () => { lost(); websocket.close(); child.kill() }
   let info
   try {
-    await websocket.ready
-    info = await request('initialize', { clientInfo: { name: 'agent-board-codex-receiver', version: '1' } })
+    // readyMs: a caller that only looks (the doctor, setup) gives up on a proxy that never answers, rather than wait for ever.
+    await (readyMs === undefined ? websocket.ready : Promise.race([websocket.ready, new Promise((_, refuse) => setTimeout(() => refuse(new Error('OWNER_TIMEOUT')), readyMs).unref())]))
+    info = await request('initialize', { clientInfo: { name: 'agent-board-codex-receiver', version: '1' } }, readyMs)
     websocket.send(JSON.stringify({ method: 'initialized', params: {} }))
   } catch (error) { kill(); await exited; throw error }
   return { request, info, isOpen: () => isOpen, kill, close: async () => { kill(); await exited } }
+}
+
+// The version the running daemon names, the one the receiver delivers through, read the way the receiver reads it: through
+// `codex app-server proxy`, then `initialize`, then closed (#2038). Null when it names none; undefined when it cannot be reached
+// within readyMs. The doctor and setup report it, since an updated Codex program leaves an older daemon running until it restarts.
+export const readDaemonVersion = async ({ executable, socket, env = process.env, readyMs = 5000 }) => {
+  let daemon
+  try {
+    daemon = await connectDaemon({ executable, socket, env, readyMs, onMessage: () => undefined, onClose: () => undefined })
+    return daemonVersionOf(daemon.info)
+  } catch { return undefined } finally { await daemon?.close() }
 }
 
 // Every thread the running daemon has loaded. A thread that is not in this list is never resumed, so a

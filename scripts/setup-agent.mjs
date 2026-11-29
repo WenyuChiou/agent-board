@@ -101,6 +101,7 @@ const summaries = [
     "codexOld": "version {version}, older than the {least} that messages from the board need: update Codex to {least} or newer",
     "codexUnnamed": "names no version, so the board reads it as older than the {least} that messages from the board need: update Codex to {least} or newer",
     "codexCurrent": "version {version}, {least} or newer as messages from the board need",
+    "codexRestart": "the running Codex service is {daemon}, older than the {least} that messages from the board need, though Codex itself is {version}: restart Codex's background service so it runs {version}",
     "codexTrustNeeded": "Codex: the board's hooks for {events} are not trusted. Approve them: preview with {command}, then run it again with --apply (in the Codex CLI, /hooks also works).",
     "codexMissing": "Codex: setup could not find Codex. Approving the board's hooks needs its full path: find it with where.exe codex on Windows or command -v codex elsewhere, replace {codex} in this command to preview the approval, then run it again with --apply: {command}",
     "codexPath": "<full path to codex>",
@@ -191,6 +192,7 @@ const summaries = [
     "codexOld": "版本 {version}，比看板訊息需要的 {least} 舊：請把 Codex 更新到 {least} 以上",
     "codexUnnamed": "沒有寫出版本，看板當它比訊息需要的 {least} 舊：請把 Codex 更新到 {least} 以上",
     "codexCurrent": "版本 {version}，已是看板訊息需要的 {least} 以上",
+    "codexRestart": "執行中的 Codex 服務是 {daemon}，比看板訊息需要的 {least} 舊，雖然 Codex 本身已是 {version}：請重新啟動 Codex 的背景服務，讓它跑 {version}",
     "codexTrustNeeded": "Codex：看板在 {events} 的 hooks 尚未受信任。請核准它們：先執行 {command} 預覽，再加上 --apply 重新執行同一命令（在 Codex CLI 中也可以使用 /hooks）。",
     "codexMissing": "Codex：setup 找不到 Codex。核准看板的 hooks 需要它的完整路徑：Windows 用 where.exe codex，其他系統用 command -v codex 找到它，替換這個指令中的 {codex} 先預覽核准，再加上 --apply 重新執行同一指令：{command}",
     "codexPath": "<Codex 的完整路徑>",
@@ -281,6 +283,7 @@ const summaries = [
     "codexOld": "版本 {version}，比看板消息需要的 {least} 旧：请把 Codex 更新到 {least} 以上",
     "codexUnnamed": "没有写出版本，看板当它比消息需要的 {least} 旧：请把 Codex 更新到 {least} 以上",
     "codexCurrent": "版本 {version}，已是看板消息需要的 {least} 以上",
+    "codexRestart": "运行中的 Codex 服务是 {daemon}，比看板消息需要的 {least} 旧，虽然 Codex 本身已是 {version}：请重新启动 Codex 的后台服务，让它跑 {version}",
     "codexTrustNeeded": "Codex：看板在 {events} 的 hooks 尚未受信任。请批准它们：先运行 {command} 预览，再加上 --apply 重新运行同一命令（在 Codex CLI 中也可以使用 /hooks）。",
     "codexMissing": "Codex：setup 找不到 Codex。批准看板的 hooks 需要它的完整路径：Windows 用 where.exe codex，其他系统用 command -v codex 找到它，替换这个命令中的 {codex} 先预览批准，再加上 --apply 重新运行同一命令：{command}",
     "codexPath": "<Codex 的完整路径>",
@@ -671,6 +674,33 @@ const main = () => {
     } catch {}
     return undefined
   }
+  // What the Codex this setup reached names itself (#2038): the running daemon's version when it was reached, since messages
+  // from the board go through it, else the program's. An older daemon in front of a current program is told to restart it.
+  const codexVersionWords = plan => {
+    const least = plan?.codexLeast
+    if (typeof least !== 'string') return ''
+    const isCurrent = version => typeof version === 'string' && !isNewer(least, version)
+    const one = version => version === null ? words('codexUnnamed', { least }) : isCurrent(version) ? words('codexCurrent', { version, least }) : words('codexOld', { version, least })
+    const { daemonVersion: daemon, codexVersion: version } = plan
+    if (daemon !== undefined) return typeof daemon === 'string' && !isCurrent(daemon) && isCurrent(version) ? words('codexRestart', { daemon, version, least }) : one(daemon)
+    return version === undefined || (version !== null && typeof version !== 'string') ? '' : one(version)
+  }
+  // A first setup reads no Codex before the person's yes (#1806), so its version line comes after the apply, from the doctor,
+  // read-only, through the Codex the person named or the one on PATH (#2038).
+  const versionReadBack = (plan, codex) => {
+    const script = plan.script ?? join(plan.data, 'agent-board.mjs')
+    const read = spawnSync(process.execPath, [script, ...common, '--agent', 'codex', '--codex-doctor', '--json', '--codex-bin', codex], { encoding: 'utf8', windowsHide: true })
+    try { return read.status === 0 ? codexVersionWords(JSON.parse(read.stdout)) : '' } catch { return '' }
+  }
+  const versionAfterApply = []
+  if (apply && !isAsking && !isRemove) {
+    const codex = flag('--codex-bin') || findOnPath(['codex'], ['.exe', '.cmd', '.ps1'])
+    for (const [i, agent] of selected.entries()) {
+      if (agent !== 'codex' || results[i].conflicts.length || !codex) continue
+      const said = versionReadBack(results[i], codex)
+      if (said) versionAfterApply.push(`${names[agent]}: ${said}`)
+    }
+  }
   const trustAfterApply = new Map()
   if (apply && !isAsking && !isRemove) {
     for (const [i, agent] of selected.entries()) {
@@ -742,9 +772,8 @@ const main = () => {
       : describe(ownChanges) || (isRemove ? words('noInstalled') : words('ready'))
     const capability = !isRemove && plan.managedBy !== 'connector' && !plan.conflicts.length && plan.capabilities.lifecycle === 'adapter-pending' ? `; ${words('skillOnly')}` : ''
     // The version the Codex this preview reached names, against the one messages from the board need (#2038).
-    const least = plan.codexLeast
-    const codexVersion = isRemove || agent !== 'codex' || plan.codexVersion === undefined || typeof least !== 'string' ? ''
-      : `; ${plan.codexVersion === null ? words('codexUnnamed', { least }) : isNewer(least, plan.codexVersion) ? words('codexOld', { version: plan.codexVersion, least }) : words('codexCurrent', { version: plan.codexVersion, least })}`
+    const versionWords = isRemove || agent !== 'codex' ? '' : codexVersionWords(plan)
+    const codexVersion = versionWords ? `; ${versionWords}` : ''
     // An install plan removes a file only to retire the old /board command (#868), so the preview says so.
     const files = !isShowingApplied && !plan.conflicts.length ? filesByAgent[i].filter(file => !shared.has(file)).map(file => fileLine(file, ownChanges)) : []
     // An old /board file the person edited stays; say so in the preview and after applying.
@@ -766,6 +795,7 @@ const main = () => {
   // The upgrade kept Codex's trust, as the read-back above just confirmed: say so once, so the
   // person does not run the trust command for nothing.
   for (const untrusted of trustAfterApply.values()) if (untrusted.length === 0) lines.push(words('codexTrustHeld'))
+  lines.push(...versionAfterApply)
   if (isRemove && results.length) {
     const progress = results[0]?.progress || join(data, 'progress.md')
     const progressDir = dirname(progress)
@@ -1050,6 +1080,12 @@ const main = () => {
         try { outcome = !result.error && result.status === 0 ? JSON.parse(result.stdout) : {} } catch {}
         if (!result.error && result.status === 0 && agent === 'codex' && outcome.applied === false && outcome.changes === 0) process.stdout.write(`${words('codexTrustHeld')}\n`)
         else report(words('trustPart', { host: names[agent] }), !result.error && result.status === 0, next)
+      }
+      // The version line a first setup could not show before the yes (#2038).
+      // A preview that already named it is not repeated.
+      if (codex && completed.includes('codex') && plans[selected.indexOf('codex')].codexLeast === undefined) {
+        const said = versionReadBack(appliedPlans.codex ?? plans[selected.indexOf('codex')], codex)
+        if (said) process.stdout.write(`${names.codex}: ${said}\n`)
       }
       // A Codex left off the list as kept is asked once more, read-only, after the applies: another setup or a change in
       // Codex while the question waited counts. Nothing is approved for the person; a trust step goes to the next steps.
