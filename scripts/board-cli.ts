@@ -111,6 +111,9 @@ type ParsedCli = {
   positionals: string[]
   sendPair: CliPair
   unknown?: string
+  // Value options written with no value after them at least once, and those whose first place has none.
+  valueless: Set<string>
+  firstValueless: Set<string>
 }
 const parseCliArgs = (argv: readonly string[]): ParsedCli => {
   const optionFlags = new Set<string>()
@@ -118,6 +121,8 @@ const parseCliArgs = (argv: readonly string[]): ParsedCli => {
   const positionals: string[] = []
   let sendPair: CliPair = { first: undefined, second: undefined }
   let unknown: string | undefined
+  const valueless = new Set<string>()
+  const firstValueless = new Set<string>()
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!
     if (arg === '--') { positionals.push(...argv.slice(i + 1)); break }
@@ -139,11 +144,15 @@ const parseCliArgs = (argv: readonly string[]): ParsedCli => {
       continue
     }
     if (VALUE_FLAGS.has(arg)) {
+      const isFirst = !optionFlags.has(arg)
       optionFlags.add(arg)
       const next = argv[i + 1]
       if (next !== undefined && next !== '--' && !BOOL_FLAGS.has(next) && !VALUE_FLAGS.has(next) && next !== '--days' && next !== '--lan') {
         flagValues.set(arg, next)
         i += 1
+      } else {
+        valueless.add(arg)
+        if (isFirst) firstValueless.add(arg)
       }
       continue
     }
@@ -162,7 +171,7 @@ const parseCliArgs = (argv: readonly string[]): ParsedCli => {
     if (!BOOL_FLAGS.has(arg)) { unknown = unknown ?? arg; continue }
     optionFlags.add(arg)
   }
-  return { optionFlags, flagValues, positionals, sendPair, unknown }
+  return { optionFlags, flagValues, positionals, sendPair, unknown, valueless, firstValueless }
 }
 const parsedCli = parseCliArgs(args)
 const hasFlag = (name: string): boolean => parsedCli.optionFlags.has(name)
@@ -3812,6 +3821,10 @@ const runCliSend = async (): Promise<void> => {
   }
 }
 
+// The options that name a file, folder or project, and of those the ones the setup, removal and hook commands read themselves.
+const PATH_FLAGS: readonly string[] = ['--codex-bin', '--codex-dir', '--cwd', '--data-dir', '--deepseek-dir', '--grok-dir', '--hermes-dir', '--home', '--messages-dir', '--openclaw-dir', '--opencode-dir', '--progress-file', '--project', '--ready-file']
+const LOCAL_PATH_FLAGS: readonly string[] = ['--codex-bin', '--codex-dir', '--data-dir', '--deepseek-dir', '--grok-dir', '--hermes-dir', '--home', '--openclaw-dir', '--opencode-dir', '--progress-file']
+const LOCAL_MODES: readonly string[] = ['--recover-hooks', '--codex-setup', '--codex-doctor', '--codex-remove', '--remove', '--codex-trust', '--hermes-trust', '--codex-report', '--report', '--codex-event', '--agent-status', '--plan-event', '--mailbox']
 const run = async (): Promise<void> => {
   const badFlag = parsedCli.unknown
   if (badFlag !== undefined) {
@@ -3819,9 +3832,12 @@ const run = async (): Promise<void> => {
     process.exitCode = 2
     return
   }
-  // A file, folder or project option followed by another option, or by nothing, has no value: the board stops with its usage
-  // line. It never falls back to the default board, which a command such as --tidy would then rewrite (#1776 review).
-  if (['--progress-file', '--messages-dir', '--project'].some(name => hasFlag(name) && flag(name) === undefined)) {
+  // A file, folder or project option followed by another option, or by nothing, at any of its places, has no value: the
+  // board stops with its usage line. It never falls back to the default board or folder, which a command such as --tidy
+  // would then rewrite (#1776 review). Setup, removal and hook commands read their own folders and name the missing value
+  // in their own words when an option's first place has none (MISSING_ARGUMENT), so those cases are left to them.
+  const isLocalMode = hasAnyFlag(LOCAL_MODES)
+  if (PATH_FLAGS.some(name => parsedCli.valueless.has(name) && !(isLocalMode && LOCAL_PATH_FLAGS.includes(name) && parsedCli.firstValueless.has(name)))) {
     process.stderr.write(`${s.boardUsage}\n`)
     process.exitCode = 1
     return
