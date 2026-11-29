@@ -25,6 +25,10 @@ const SESSION = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/
 const TICK_MS = 3000
 // OpenClaw waits 60 s for a transcript lock itself; the receiver looks again a little after that.
 const RETRY_MS = 10_000
+// A give-back the board answered with a busy store saved nothing, so it is asked again, a short wait apart, as the Codex app
+// receiver's is: asking again cannot repeat it. Any other failure may have been saved, and is never asked again.
+const GIVE_BACK_ASKS = 5
+const GIVE_BACK_WAIT_MS = 250
 
 // Whether a chat turn holds the session's transcript: `<state dir>/agents/<agent>/sessions/<id>.jsonl.lock`, whose JSON
 // names the process holding it. A lock whose process is gone, or that cannot be read, is left to OpenClaw, which clears
@@ -56,7 +60,7 @@ type Attached = Awaited<ReturnType<ReturnType<typeof boardClient>['attach']>>
 export const startOpenclawReceiver = ({
   boardUrl, sessions, stateOf, executable, openclawHome, stateDir, client,
   tickMs = TICK_MS, retryMs = RETRY_MS, pollMs = 2000, maxWaitMs = MAX_RESUME_WAIT, killWaitMs = KILL_RESUME_WAIT,
-  now = () => performance.now(), env = process.env, tempDir = tmpdir(), onError = () => undefined,
+  now = () => performance.now(), env = process.env, tempDir = tmpdir(), giveBackWaitMs = GIVE_BACK_WAIT_MS, onError = () => undefined,
 }: {
   boardUrl: string
   // The OpenClaw sessions the board lists and has not read as ended, each with its workspace folder.
@@ -76,6 +80,7 @@ export const startOpenclawReceiver = ({
   now?: () => number
   env?: NodeJS.ProcessEnv
   tempDir?: string
+  giveBackWaitMs?: number
   onError?: (error: unknown) => void
 }) => {
   if (!isAbsolute(executable ?? '')) throw new Error('EXPLICIT_EXECUTABLE_REQUIRED')
@@ -96,6 +101,18 @@ export const startOpenclawReceiver = ({
   }
   const isKept = (id: string): boolean => !isClosed && (running.has(id) || isSending(id)) || isWanted(id)
   const isFree = (id: string): boolean => !running.has(id) && stateOf(id) === 'idle' && isWanted(id)
+  // Gives a claim back: a busy store is asked again; whatever else goes wrong is reported, and the claim is left to the
+  // board's limit, as any claim with no receipt. Never a refusal, which would drop an answer nothing was sent for.
+  const giveBack = async (send: () => Promise<unknown>): Promise<undefined> => {
+    for (let ask = 1; ; ask += 1) {
+      try { await send(); return undefined } catch (error) {
+        const isBusy = (error as { isBusy?: unknown } | null)?.isBusy === true
+        if (!isBusy || ask === 1) onError(error)
+        if (!isBusy || ask >= GIVE_BACK_ASKS) return undefined
+        await new Promise(done => setTimeout(done, giveBackWaitMs))
+      }
+    }
+  }
 
   const attach = async (id: string): Promise<void> => {
     const one = await board.attach({
@@ -105,36 +122,42 @@ export const startOpenclawReceiver = ({
       deliver: async (message: { id: string; nonce?: string; prompt?: string }, _accept: () => Promise<unknown>, begin: () => void, unsent: () => Promise<unknown>, starting: () => Promise<unknown>) => {
         const dir = listed.get(id)
         // Never mid-turn: a session not idle, or with a run of this receiver, gets nothing and the claim goes back.
-        if (!isFree(id) || dir === undefined) return void await unsent()
+        if (!isFree(id) || dir === undefined) return giveBack(unsent)
         // A chat turn holds the transcript: nothing is sent, and the message is taken again once the wait is over.
         if (isTranscriptLocked(openclawHome, id)) {
           lockedUntil.set(id, now() + retryMs)
-          return void await unsent()
+          return giveBack(unsent)
         }
         if (!SESSION.test(id)) throw new Error('INVALID_CONVERSATION')
         if (!isFolder(dir)) throw new Error('FOLDER_GONE')
         const prompt = deliveryPrompt(message)
         running.add(id)
-        const folder = mkdtempSync(join(tempDir, 'agent-board-openclaw-'))
         try {
-          const file = join(folder, 'message.txt')
-          writeFileSync(file, prompt, { mode: 0o600 })
-          const args = ['agent', '--session-id', id, '--message-file', file]
-          if (disallowedPermissionFlag(args) !== null) throw new Error('PERMISSION_MODE_DISALLOWED')
-          // Right before OpenClaw is asked for anything: from then on a lost connection leaves the claim in doubt.
-          try { await starting() } catch (error) { onError(error); return void await unsent() }
-          if (stateOf(id) !== 'idle' || !isWanted(id)) return void await unsent()
-          const result = await runBackgroundProcess(programFor(executable, args), { cwd: dir, maxWaitMs, killWaitMs, env: childEnvironment(env, stateDir) })
-          if (!result.started) throw new Error(result.spawnErrorCode === 'ENOENT' ? 'COMMAND_MISSING' : 'SPAWN_FAILED')
-          // From here the turn may have reached the model: any failure is uncertain, and nothing runs it again.
-          begin()
-          if (result.timedOut) throw new Error('EXIT_TIMEOUT')
-          if (result.exitCode !== 0) throw new Error('EXIT_FAILED')
-          const parsed = parseResumeOutput(result.stdout, message.nonce ?? '')
-          if (!message.nonce || parsed.receiptReply === null) throw new Error('ACK_REQUIRED')
-          return parsed.receiptReply
+          let folder: string | null = null
+          try {
+            folder = mkdtempSync(join(tempDir, 'agent-board-openclaw-'))
+            const file = join(folder, 'message.txt')
+            writeFileSync(file, prompt, { mode: 0o600 })
+            const args = ['agent', '--session-id', id, '--message-file', file]
+            if (disallowedPermissionFlag(args) !== null) throw new Error('PERMISSION_MODE_DISALLOWED')
+            // Right before OpenClaw is asked for anything: from then on a lost connection leaves the claim in doubt.
+            try { await starting() } catch (error) { onError(error); return await giveBack(unsent) }
+            if (stateOf(id) !== 'idle' || !isWanted(id)) return await giveBack(unsent)
+            const result = await runBackgroundProcess(programFor(executable, args), { cwd: dir, maxWaitMs, killWaitMs, env: childEnvironment(env, stateDir) })
+            if (!result.started) throw new Error(result.spawnErrorCode === 'ENOENT' ? 'COMMAND_MISSING' : 'SPAWN_FAILED')
+            // From here the turn may have reached the model: any failure is uncertain, and nothing runs it again.
+            begin()
+            if (result.timedOut) throw new Error('EXIT_TIMEOUT')
+            if (result.exitCode !== 0) throw new Error('EXIT_FAILED')
+            // The ACK line comes first: a long reply keeps it in the output's first part, not in the part kept at the end.
+            const first = parseResumeOutput(result.stdoutHead, message.nonce ?? '')
+            const parsed = first.receiptReply !== null ? first : parseResumeOutput(result.stdout, message.nonce ?? '')
+            if (!message.nonce || parsed.receiptReply === null) throw new Error('ACK_REQUIRED')
+            return parsed.receiptReply
+          } finally {
+            if (folder !== null) try { rmSync(folder, { recursive: true, force: true }) } catch (error) { onError(error) }
+          }
         } finally {
-          rmSync(folder, { recursive: true, force: true })
           running.delete(id)
         }
       },

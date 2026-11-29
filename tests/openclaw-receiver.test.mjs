@@ -116,7 +116,7 @@ const receiver = (w, over = {}) => {
   let listed = over.sessions ?? [{ id: SESSION, dir: w.dir }]
   const app = startOpenclawReceiver({
     boardUrl: 'http://127.0.0.1:9/?t=synthetic', client, executable: over.executable ?? join(w.bin, 'openclaw.mjs'), openclawHome: w.home,
-    tickMs: 60_000, retryMs: 30_000, maxWaitMs: over.maxWaitMs ?? 30_000, killWaitMs: 2_000, tempDir: w.temp,
+    tickMs: 60_000, retryMs: 30_000, maxWaitMs: over.maxWaitMs ?? 30_000, killWaitMs: 2_000, tempDir: over.tempDir ?? w.temp, giveBackWaitMs: 0,
     sessions: () => listed,
     stateOf: id => state.get(id),
     now: () => clock,
@@ -386,6 +386,61 @@ test('an openclaw program that is missing or cannot start is refused before anyt
     await assert.rejects(deliverWith(client.attached.get(SESSION), cb), /COMMAND_MISSING|SPAWN_FAILED/)
     assert.deepEqual(cb.said, ['starting'], 'begin is never reported')
     assert.deepEqual(w.left(), [])
+  } finally { app.kill(); w.done() }
+})
+
+// The board client's own error for a busy store (scripts/message-client.mjs): a 503 MESSAGE_STORE_BUSY saved nothing.
+const busyError = () => Object.assign(new Error('MESSAGE_STORE_BUSY'), { isRetryable: true, isRefused: true, isBusy: true })
+
+test('a give-back the board\'s busy store refuses is asked again, so the answer of a locked session is never dropped (#2039)', async () => {
+  const w = world([ACKED])
+  const errors = []
+  const { app, client } = receiver(w, { onError: error => errors.push(error.message) })
+  try {
+    await app.tick()
+    w.hold()
+    const cb = callbacks()
+    let asks = 0
+    cb.unsent = async () => { asks += 1; cb.said.push('unsent'); if (asks <= 2) throw busyError() }
+    // Given back, not refused: the delivery ends without an error, so the board keeps the answer queued with its text.
+    assert.equal(await deliverWith(client.attached.get(SESSION), cb), undefined)
+    assert.deepEqual(cb.said, ['unsent', 'unsent', 'unsent'], 'asked again while the store was busy')
+    assert.deepEqual(errors, ['MESSAGE_STORE_BUSY'], 'a busy store is reported once')
+    // Another failure is reported and not asked again; the delivery still ends without a refusal.
+    const other = callbacks()
+    other.unsent = async () => { other.said.push('unsent'); throw new Error('BOARD_UNAVAILABLE') }
+    assert.equal(await deliverWith(client.attached.get(SESSION), other), undefined)
+    assert.deepEqual(other.said, ['unsent'])
+    assert.equal(w.calls().length, 0, 'nothing reached OpenClaw')
+  } finally { app.kill(); w.done() }
+})
+
+test('a temporary folder that cannot be made leaves the OpenClaw session free for the next answer (#2039)', async () => {
+  const w = world([ACKED])
+  const { app, client } = receiver(w, { tempDir: join(w.root, 'no-such-folder') })
+  try {
+    await app.tick()
+    const attached = client.attached.get(SESSION)
+    const cb = callbacks()
+    await assert.rejects(deliverWith(attached, cb), /ENOENT/)
+    assert.deepEqual(cb.said, [], 'refused before anything began')
+    assert.equal(w.calls().length, 0)
+    assert.equal(await attached.options.canReceive(), true, 'not left busy')
+    assert.equal(app.sending(), 0)
+  } finally { app.kill(); w.done() }
+})
+
+test('a reply longer than the output a run keeps still settles by the ACK line it put first (#2039)', async () => {
+  const long = 'Teal it is. ' + 'x'.repeat(20_000) + '\n'
+  const w = world([{ out: `ACK ${NONCE}\n${long}` }])
+  const { app, client } = receiver(w)
+  try {
+    await app.tick()
+    const cb = callbacks()
+    const reply = await deliverWith(client.attached.get(SESSION), cb)
+    assert.ok(reply.startsWith(`ACK ${NONCE} Teal it is.`), reply.slice(0, 80))
+    assert.ok(reply.length <= 200, 'the receipt stays within its limit')
+    assert.deepEqual(cb.said, ['starting', 'begin'])
   } finally { app.kill(); w.done() }
 })
 
