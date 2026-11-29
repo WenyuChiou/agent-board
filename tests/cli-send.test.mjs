@@ -557,6 +557,14 @@ test('peer-send to a hook mailbox with no folder digest of its own is stored as 
   const sent = await send('named-hook', 'cursor', 'sess-ps-h1')
   assert.equal(sent.status, 200, JSON.stringify(sent.data))
   assert.equal(fromOf('named-hook'), 'unverified')
+  // The hook's next turn takes the message, and what it hands the agent names no sender.
+  const taken = hub.store.act('mailbox-turn', { agent: 'cursor', session: 'sess-ps-h1', surface: 'hook' }, Date.now()).message
+  assert.equal(taken?.id, 'named-hook')
+  assert.equal(taken.from, 'unverified')
+  assert.equal(deliveryText(taken, EN).split('\n')[0], EN.messagesDeliveryAgent('unverified'))
+  hub.store.act('mailbox-accept', { agent: 'cursor', session: 'sess-ps-h1', id: taken.id, nonce: taken.nonce }, Date.now())
+  const stored = hub.store.snapshot(Date.now()).messages.find(one => one.id === 'named-hook')
+  assert.deepEqual([stored.status, stored.from], ['accepted', 'unverified'])
 }))
 
 // Row 6
@@ -586,6 +594,20 @@ test('a cross-project peer-send is stored as unverified', () => withPeerHub(asyn
     assert.equal(sent.status, 200, JSON.stringify(sent.data))
     assert.equal(fromOf(id), 'unverified', id)
   }
+}))
+
+// Row 9
+test('an exact retry of a saved named peer message before the recipient registers returns its receipt', () => withPeerHub(async ({ fromOf, storedCount, enrollMcp, send }) => {
+  enrollMcp('cursor', 'sess-ps-m7')
+  const first = await send('retry-unregistered', 'cursor', 'sess-ps-m7')
+  assert.equal(first.status, 200, JSON.stringify(first.data))
+  assert.equal(fromOf('retry-unregistered'), PEER_SENDER)
+  // The recipient has its MCP mailbox and no live connection, before the retry and after it.
+  const retry = await send('retry-unregistered', 'cursor', 'sess-ps-m7')
+  assert.equal(retry.status, 200, JSON.stringify(retry.data))
+  assert.equal(retry.data.id, 'retry-unregistered')
+  assert.equal(fromOf('retry-unregistered'), PEER_SENDER)
+  assert.equal(storedCount(), 1)
 }))
 
 // Row 10
