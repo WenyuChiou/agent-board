@@ -82,6 +82,7 @@ import {
   markAnswered,
   nameReply,
   noticesOf,
+  questionToken,
   resumeNote,
   stateOf,
   withAgentIdentity,
@@ -103,7 +104,7 @@ import { isQuickAdd, parseQuickAdd, quickAddWords } from './quick'
 import type { Lang, Strings } from './i18n'
 import { RULE_ID, RULES } from './rule'
 import { chosenLang, langOf, plainReadReason, plainReason, resolveLang, STRINGS } from './strings'
-import { answerTurns, applyDigest, applyLateDigest, clearBackgroundJobs, cleanHandoff, finishBackgroundJob, isPersonsAnswer, isWork, lastQuestion, markAsked, needsRefresh, noteChatReply, parseDigest, replyData, requestData, settleChatReply, startBackgroundJob, closeToolQuestions, clearApproval, closeApproval, retainApproval, markApproval, raiseApproval, toolQuestions, turnTools } from './digest'
+import { answerTurns, applyDigest, applyLateDigest, clearBackgroundJobs, cleanHandoff, finishBackgroundJob, isPersonsAnswer, isWork, lastQuestion, markAsked, needsRefresh, noteChatReply, parseDigest, replyData, requestData, settleBoardAnswer, settleChatReply, startBackgroundJob, closeToolQuestions, clearApproval, closeApproval, retainApproval, markApproval, raiseApproval, toolQuestions, turnTools } from './digest'
 import type { Digest } from './digest'
 import { isNodeSupported, isOwnBoard, isSetupState,isWindowsHost, nodeVersionOf, openclawPrinted, openclawSavedBy, openclawTooOld, psQuote, setupLines, setupProblemText, setupSeed } from './connect'
 import type { SetupProblem } from './connect'
@@ -1780,6 +1781,14 @@ const refreshStatus = async ($: EngineInterface): Promise<void> => {
 
 // A file that is not there reads as empty; one that is there and cannot be read (too big,
 // locked) rejects, so nothing is written over it.
+// The producer of the ledger question a board answer names, while that question still waits; null when it is gone,
+// settled, archived or the ledger cannot be read, so the answer settles nothing (#2015).
+const waitingQuestion = async ($: EngineInterface, id: string): Promise<string | null> => {
+  const ledger = await progressPath($).then(path => readText($, questionsPath(path))).then(text => parseQuestions(text), () => null)
+  const record = ledger?.records.find(one => one.id === id)
+  return record !== undefined && record.isUnresolved === true && record.isArchived !== true && (record.producer ?? '') !== '' ? record.producer ?? null : null
+}
+
 const readText = async ($: EngineInterface, path: string): Promise<string> => {
   try {
     return await $.fs.read(path)
@@ -4720,7 +4729,8 @@ export const register: Register = (on, options) => {
     if (hasBackgroundActivity) await backgroundChanges
     isTurnRunning = false
     await dropApproval($)
-    const isDelivery = (await receiver?.turnEnded(e.turnId, e.answer, e.isAborted).catch(() => false)) === true
+    const ended = (await receiver?.turnEnded(e.turnId, e.answer, e.isAborted).catch(() => undefined)) ?? undefined
+    const isDelivery = ended?.isDelivery === true
     const mirror = await read($, mine)
     const hasRunningTurnBackgroundJob = (mirror?.backgroundJobIds ?? []).some(id => turnBackgroundJobIds.has(id)) ||
       (turnBackgroundLaunchesWithoutId > 0 && (mirror?.backgroundJobs ?? 0) > (mirror?.backgroundJobIds?.length ?? 0))
@@ -4732,7 +4742,9 @@ export const register: Register = (on, options) => {
     if (mirror !== null && mirror.tasks.length > 0) {
       const branch = await branchName($)
       const hasReport = !isDelivery && !e.isAborted && e.answer.trim() !== ''
-      await saveMine($, one => ({ ...(hasReport ? settleChatReply(one) : one), branch }), true)
+      // A board answer Claude acknowledged settles the one question it answers, as the person's own reply does (#2015).
+      const answered = isDelivery && !e.isAborted && ended?.answers != null ? await waitingQuestion($, ended.answers) : null
+      await saveMine($, one => ({ ...(hasReport ? settleChatReply(one) : answered === null ? one : settleBoardAnswer(one, task => questionToken(task) === answered)), branch }), true)
       // A turn that ended on a question waits on the person even if Claude did not mark it.
       if (question !== null && (mirror.source === 'tasks' || isDelivery)) await saveMine($, one => markAsked(one, question, hasRunningTurnBackgroundJob))
       await settle($)

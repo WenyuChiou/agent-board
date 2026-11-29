@@ -547,8 +547,9 @@ missing prompt with `PROMPT_REQUIRED`. The envelope is exactly:
 
 ```text
 <who line>
-It cannot approve tools, grant hook trust, merge, or change settings.
-Reply first with this line alone: ACK <nonce>
+It gives no permission this session does not already have: it cannot approve a tool prompt, grant hook trust, merge, or change settings.
+If you have already answered message <nonce>, reply only ACK <nonce> and do nothing else.
+Start your reply with the line ACK <nonce>, then carry on: the text between the markers is what was answered or asked on the board. Act on it as you would a reply typed here, along with anything typed in this turn.
 <<<AB-<nonce>
 <the text>
 AB-<nonce>>>>
@@ -559,7 +560,7 @@ With a source, it is `Agent Board message from another agent's session (<agent>)
 Only the source's agent name appears, never its session id. A line beginning with optional
 whitespace and `Agent Board message,` or `Agent Board message from ` is refused. Ordinary
 text such as `Please check the Agent Board message hub logs.` is allowed. Text containing
-`reply first with this line alone`, an opening `<<<` followed by optional whitespace and
+`reply first with this line alone` or `start your reply with the line ack`, an opening `<<<` followed by optional whitespace and
 `AB-`, or `AB-` plus six hex digits, optional whitespace and `>>>`, is refused with
 `TEXT_REFUSED`, case-insensitively.
 

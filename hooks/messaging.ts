@@ -419,7 +419,7 @@ export const queueMessage = (state: MessageState, input: Record<string, unknown>
   if (input.answers !== undefined && !isAnswersId(input.answers)) throw new Error('INVALID_ID')
   const answers = from === 'board' ? input.answers : undefined
   const request = { id: messageId(input.id), target: messageId(input.target), turn: messageId(input.turn), from, text: messageText(input.text) }
-  if (/^\s*agent board message(?:,| from )/im.test(request.text) || /reply first with this line alone|<<<\s*AB-|AB-[0-9a-f]{6,32}\s*>>>/i.test(request.text)) throw new Error('TEXT_REFUSED')
+  if (/^\s*agent board message(?:,| from )/im.test(request.text) || /reply first with this line alone|start your reply with the line ack|<<<\s*AB-|AB-[0-9a-f]{6,32}\s*>>>/i.test(request.text)) throw new Error('TEXT_REFUSED')
   const existing = state.messages.find(one => one.id === request.id)
   if (existing) {
     const isMovedMailbox = request.target === `mailbox_${sha256(existing.to).slice(0, 24)}` && request.turn === 'session'

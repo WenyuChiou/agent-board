@@ -471,6 +471,17 @@ export const noteChatReply = (mirror: ProgressMirror, at: number): ProgressMirro
   Number.isFinite(at) && at > (mirror.updated ?? 0) && mirror.tasks.some(one => isChatQuestion(mirror, one))
     ? { ...mirror, replied: at } : mirror
 
+// A board answer Claude acknowledged settles only the question it answers, as a typed reply settles the chat's
+// questions; a reply typed meanwhile still waits for the agent's next report (#2015).
+export const settleBoardAnswer = (mirror: ProgressMirror, isAnswered: (task: ProgressMirrorTask) => boolean): ProgressMirror => {
+  const ids = mirror.tasks.filter(one => isChatQuestion(mirror, one) && isAnswered(one)).map(one => one.id)
+  if (ids.length === 0) return mirror
+  const next = mirror.source === 'turns'
+    ? { ...mirror, tasks: mirror.tasks.map(one => ids.includes(one.id) ? answeredStep(one) : one) }
+    : markAnswered(mirror, ids)
+  return { ...next, autoAsk: ids.includes(mirror.autoAsk ?? '') ? null : mirror.autoAsk }
+}
+
 // Only the agent's next report settles a chat reply. Keep the previous words
 // so the question ledger has proof even when the report asks another question.
 export const settleChatReply = (mirror: ProgressMirror): ProgressMirror => {
