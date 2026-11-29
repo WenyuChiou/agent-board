@@ -287,6 +287,14 @@ export const EN: Strings = {
   statusWhyStopped: 'stopped',
   statusWhyAppOpen: 'the app stayed open',
   statusWhyMovedOn: 'the conversation moved on',
+  // Route H on the Codex CLI (#1840): what came of an answer a waiting Stop hook handed over.
+  statusReplaced: 'Replaced · you answered in its window; it was told to follow yours',
+  statusDeliveredTypedLater: 'Delivered · you also typed later',
+  statusQueuedWaitLeft: 'Not sent · answer here or resend',
+  statusWhyWaitLeft: 'you answered in its window',
+  messagesTurnMoved: 'This question is from an earlier turn of its session; press again.',
+  // Route H on the Codex CLI (#1840): said to the model, so English in every table.
+  messagesSupersedeNote: "Agent Board: the person typed this message in this window right after the board's answer above, before you acted on it, so it replaces that answer. Follow this message only; do not act on the board's answer.",
   statusWhyTakenBack: 'taken back',
   statusWhySurfaceLost: 'its session no longer reads here',
   statusWhyHeldTooLong: 'held too long',

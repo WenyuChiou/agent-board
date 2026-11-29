@@ -11,7 +11,7 @@ import type { IncomingMessage, Server, ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { homedir, networkInterfaces } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
-import { deliveryTargets } from '../hooks/hook-messages'
+import { deliveryTargets, waitRelease, type PageFocus } from '../hooks/hook-messages'
 import { placeOf } from '../hooks/board-dock'
 import type { Rect } from '../hooks/board-dock'
 import { boardItems } from '../hooks/board'
@@ -550,8 +550,31 @@ export const startServer = (o: ServeOptions): void => {
   }
   const isRetiredPage = (id: string): boolean => retired.has(id) || hasOverflow(id)
   let activeMaxSeq = 0
+  // Route H on the Codex CLI (#1840): which open pages have focus, as each says on focus, blur and visibility changes. Kept
+  // apart from `pages`, whose order decides which page is the newest. A Stop hook waits for an answer only while one has it.
+  const focused = new Map<string, PageFocus & { at: number }>()
+  let waitTimer: ReturnType<typeof setInterval> | null = null
+  const focusOf = (now: number): PageFocus[] => [...focused.values()].filter(one => now - one.at < PAGE_STALE_MS)
+  const checkWaits = (): void => {
+    const now = Date.now()
+    const pagesNow = focusOf(now)
+    let count = 0
+    try { count = messaging.waitCheck(now, startedAt => waitRelease(pagesNow, startedAt, now)) } catch {}
+    if (count === 0 && waitTimer !== null) {
+      clearInterval(waitTimer)
+      waitTimer = null
+    }
+  }
+  const watchWaits = (): void => { if (waitTimer === null) waitTimer = setInterval(checkWaits, 500) }
+  const setFocus = (id: string, isFocused: boolean, isVisible: boolean, now: number): void => {
+    const one = focused.get(id)
+    const isSame = one !== undefined && one.isFocused === isFocused && one.isVisible === isVisible
+    focused.set(id, { isFocused, isVisible, changed: isSame ? one.changed : now, at: now })
+    if (focused.size > 32) for (const [other, entry] of focused) if (now - entry.at > PAGE_STALE_MS) focused.delete(other)
+  }
   const retirePage = (id: string): void => {
     if (id === '') return
+    focused.delete(id)
     retired.add(id)
     // A bound on the memory: oldest exact ids move to the fixed Bloom filter once retired passes RETIRED_EXACT_LIMIT.
     while (retired.size > RETIRED_EXACT_LIMIT) {
@@ -732,6 +755,7 @@ export const startServer = (o: ServeOptions): void => {
     approvalWatcher = null
     if (wakeTimer !== null) clearTimeout(wakeTimer)
     for (const one of [...waiters]) one.drop()
+    if (waitTimer !== null) clearInterval(waitTimer)
     if (probeTimer !== null) clearInterval(probeTimer)
     if (fallbackTimer !== null) clearInterval(fallbackTimer)
     clearDeadline()
@@ -998,6 +1022,9 @@ export const startServer = (o: ServeOptions): void => {
           dropPageSecrets(id)
         } else {
           pages.set(id, { seq: mine, at: now, visible: req.headers['x-board-visible'] !== '0' })
+          // A page that says it has focus keeps saying so on each poll; one that went out of sight lost it.
+          const shown = focused.get(id)
+          if (shown !== undefined) setFocus(id, shown.isFocused && req.headers['x-board-visible'] !== '0', req.headers['x-board-visible'] !== '0', now)
           // A newer page: an older one waiting on the board hears now that it was replaced.
           if (mine > activeMaxSeq) { activeMaxSeq = mine; wakeAll() }
           // Any secret bound to an older page is retired once a newer page asks for the board (#1378).
@@ -1119,6 +1146,7 @@ export const startServer = (o: ServeOptions): void => {
       // Its approval secret retires at once so /api/ping asks for a keyed page right away (#1378).
       const gone = pageIdOf(req.headers)
       pages.delete(gone)
+      focused.delete(gone)
       if (gone !== '') {
         retirePage(gone)
         dropPageSecrets(gone)
@@ -1330,6 +1358,44 @@ export const startServer = (o: ServeOptions): void => {
         return json(res, 200, { note: press.behavior === 'allow' ? o.s.approvalAllowed : o.s.approvalDenied })
       }
       return json(res, 404, {})
+    }
+    // A page's focus, for a Codex CLI Stop hook's wait (#1840).
+    if (url.pathname === '/api/page-focus') {
+      const id = pageIdOf(req.headers)
+      if (isLan || id === '' || isRetiredPage(id) || typeof body.focused !== 'boolean' || typeof body.visible !== 'boolean' || Object.keys(body).some(key => key !== 'focused' && key !== 'visible')) return json(res, 400, {})
+      setFocus(id, body.focused && body.visible, body.visible, Date.now())
+      return json(res, 200, {})
+    }
+    // A Codex CLI Stop hook waits here for its turn's answer (#1840). The answer goes down this open response as one JSON line,
+    // or a line naming why the wait was let go; the hook's closing of the connection is how the board learns it went, and
+    // what it held and never printed goes back to the queue. Only the hook, a script on this computer, may wait.
+    if (url.pathname === '/api/messages/mailbox-wait') {
+      if (isLan || !isClientToken || req.headers.origin !== undefined) return json(res, 403, {})
+      let isStarted = false, isEnded = false
+      const early: string[] = []
+      const send = (line: string, isLast: boolean): void => {
+        if (isEnded) return
+        if (isLast) isEnded = true
+        if (!isStarted) { early.push(line); return }
+        if (isLast) res.end(line)
+        else res.write(line)
+      }
+      const sink = { deliver: (message: unknown) => send(`${JSON.stringify({ message })}\n`, false), release: (code: string) => send(`${JSON.stringify({ release: code })}\n`, true) }
+      let waiter: ReturnType<typeof messaging.wait>
+      try { waiter = messaging.wait(body, Date.now(), sink) }
+      catch (error) {
+        const code = (error as { code?: unknown } | null)?.code
+        if (['EPERM', 'EBUSY', 'EAGAIN'].includes(String(code))) return json(res, 503, { error: 'MESSAGE_STORE_BUSY' })
+        return json(res, 409, { error: error instanceof Error ? error.message : 'MESSAGE_FAILED' })
+      }
+      res.on('close', () => { try { messaging.waitGone(waiter, Date.now()) } catch {} })
+      res.writeHead(200, { ...HEADERS, 'content-type': 'application/x-ndjson; charset=utf-8' })
+      isStarted = true
+      res.write('{"waiting":true}\n')
+      for (const line of early) res.write(line)
+      if (isEnded) res.end()
+      watchWaits()
+      return
     }
     if (url.pathname.startsWith('/api/messages/')) {
       if (isLan) return json(res, 403, {})

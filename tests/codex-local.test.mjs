@@ -1548,6 +1548,10 @@ const cliTranscript = (f, version = '0.167.0') => {
 }
 const waitFixture = fn => mailboxFixture(async f => {
   const transcript = cliTranscript(f)
+  // The session's mailbox, as the board keeps it once Codex has started there; its turn start then names the turn. The
+  // prompt hook runs before the board starts, since a hook run that blocks this process could not reach a board in it.
+  const { enrollMailbox } = await importTs('../hooks/hook-messages.ts')
+  f.save(join(f.directory, 'messages.json'), JSON.stringify({ version: 2, ...enrollMailbox({ messages: [] }, 'codex', session, 'CLI', Date.now(), 43_200_000) }))
   const started = f.call('codex', 'UserPromptSubmit', { transcript_path: transcript })
   assert.equal(started.status, 0, started.stderr)
   const { startServer } = await importTs('../scripts/board-serve.ts')
@@ -1557,7 +1561,8 @@ const waitFixture = fn => mailboxFixture(async f => {
   let stopped
   const isStopped = new Promise(done => { stopped = done })
   const address = await new Promise((resolve, reject) => startServer({
-    port: 0, messagesDirectory: f.directory, routes: RECEIVER_ROUTES, s: EN, ping: {},
+    // The default folder's board records its owner, which is how a hook finds it.
+    port: 0, messagesDirectory: f.directory, isDefaultMessagesDirectory: true, routes: RECEIVER_ROUTES, s: EN, ping: {},
     view: () => buildView(parseProgress(readFileSync(f.progress, 'utf8')), [], null, Date.now(), 0, {}, EN),
     pending: () => [], act: () => '', tidy: () => '', clean: () => '', sweep: () => {}, sweepMs: 60_000,
     paste: () => ({ isAdded: false, note: '' }), failure: () => null, idleMs: 0,

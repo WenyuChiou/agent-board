@@ -287,6 +287,14 @@ export const ZH_CN: Strings = {
   statusWhyStopped: '被停止',
   statusWhyAppOpen: '程序一直开着',
   statusWhyMovedOn: '对话已往下进行',
+  // Route H on the Codex CLI (#1840): what came of an answer a waiting Stop hook handed over.
+  statusReplaced: '已取代 · 你在它的窗口回答了；已告诉它照你的做',
+  statusDeliveredTypedLater: '已送达 · 你之后也打了字',
+  statusQueuedWaitLeft: '未发送 · 在这里回答或重发',
+  statusWhyWaitLeft: '你在它的窗口回答了',
+  messagesTurnMoved: '这个问题来自那个对话的上一轮；请再按一次。',
+  // Route H on the Codex CLI (#1840): said to the model, so English in every table.
+  messagesSupersedeNote: "Agent Board: the person typed this message in this window right after the board's answer above, before you acted on it, so it replaces that answer. Follow this message only; do not act on the board's answer.",
   statusWhyTakenBack: '你收回了',
   statusWhySurfaceLost: '它不再读这个界面',
   statusWhyHeldTooLong: '放太久了',

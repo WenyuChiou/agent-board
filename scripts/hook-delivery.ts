@@ -1,15 +1,17 @@
-import { existsSync, readFileSync, unlinkSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, unlinkSync } from 'node:fs'
 import { request } from 'node:http'
 import { join, posix } from 'node:path'
 import { deliveryText, isHostTurn, SURFACE_IDS } from '../hooks/messaging.ts'
-import { isSessionEnd, isStepEnd, isTurnStart, STEP_END_MIN_MS, stepEndEnvelope, turnStartEnvelope } from '../hooks/hook-messages.ts'
+import { isAdjacentToHandover, isSessionEnd, isStepEnd, isTurnStart, isWaitVersion, STEP_END_MIN_MS, STEP_WAIT_MS, stepEndEnvelope, turnStartEnvelope } from '../hooks/hook-messages.ts'
+import { lastQuestion } from '../hooks/digest.ts'
 import { sessionPushNote } from '../hooks/others.ts'
 import { parseProgress } from '../hooks/parse.ts'
 import { STRINGS } from '../hooks/strings.ts'
 import type { CodexReport } from '../hooks/codex.ts'
 import type { Strings } from '../hooks/i18n.ts'
 import type { CodexMeta } from '../hooks/runs.ts'
-import { hookMailbox } from './board-messaging.ts'
+import { hookMailbox, waitForAnswer } from './board-messaging.ts'
 import { antigravityInputIsIn, antigravityReplyFirstLines, antigravityTranscriptSize } from './antigravity-meta.ts'
 import { readSessionMeta } from './codex-history.ts'
 import { defaultMessagesDirectory } from './runtime-folder.ts'
@@ -27,7 +29,9 @@ type Json = Record<string, unknown>
 // The claims live in the board's folder; when that write fails they go beside the message store, a separate folder, so
 // one failed write does not lose an ACK. Both are read; a save writes one and removes the other.
 // `input` says the turn's input was already in the transcript at the hand-over, so its window ends at the next one (#1622).
-type AckClaim = { id: string; nonce: string; matched?: true; from?: number; input?: true }
+// `turn`: the Codex turn a Stop hook handed the message over in, so the prompt hook of that same turn can tell whether the
+// person typed right after it (#1840).
+type AckClaim = { id: string; nonce: string; matched?: true; from?: number; input?: true; turn?: string }
 const ACK_CLAIMS_KEEP = 8
 // A take's failure line; a board started before claims had names took nothing, and only restarting it delivers (#1638).
 const mailboxFailedLine = (s: Strings, code: string): string => code === 'BOARD_OLDER' ? s.localAgentMailboxOlder : s.localAgentMailboxFailed(code)
@@ -40,8 +44,8 @@ const readAckClaimsFile = (file: string, readLocal: (file: string) => string | n
   try {
     const saved = readLocal(file)
     const parsed = saved === null ? null : JSON.parse(saved) as { claims?: unknown }
-    return Array.isArray(parsed?.claims) ? parsed.claims.filter(isAckClaim).map(({ id, nonce, matched, from, input }) => matched === true ? { id, nonce, matched }
-      : Number.isSafeInteger(from) && (from as number) >= 0 ? { id, nonce, from, ...(input === true ? { input } : {}) } : { id, nonce }) : []
+    return Array.isArray(parsed?.claims) ? parsed.claims.filter(isAckClaim).map(({ id, nonce, matched, from, input, turn }) => matched === true ? { id, nonce, matched }
+      : Number.isSafeInteger(from) && (from as number) >= 0 ? { id, nonce, from, ...(input === true ? { input } : {}) } : { id, nonce, ...(isHostTurn(turn) ? { turn } : {}) }) : []
   } catch { return [] }
 }
 const readAckClaims = (files: string[], readLocal: (file: string) => string | null): AckClaim[] => {
@@ -50,6 +54,27 @@ const readAckClaims = (files: string[], readLocal: (file: string) => string | nu
   return claims.slice(-ACK_CLAIMS_KEEP)
 }
 // True when the claims were saved (or, with none left, removed); false when neither folder took them.
+// The last part of a Codex transcript, as whole JSONL lines: enough to hold a turn's hand-over and what came after it (#1840).
+const TRANSCRIPT_TAIL_BYTES = 262_144
+const transcriptTail = (path: unknown): string[] | null => {
+  if (typeof path !== 'string' || path === '') return null
+  let fd: number | undefined
+  try {
+    fd = openSync(path, 'r')
+    const size = fstatSync(fd).size
+    const start = Math.max(0, size - TRANSCRIPT_TAIL_BYTES)
+    const piece = Buffer.alloc(size - start)
+    let read = 0
+    while (read < piece.length) {
+      const got = readSync(fd, piece, read, piece.length - read, start + read)
+      if (got === 0) break
+      read += got
+    }
+    const lines = piece.subarray(0, read).toString('utf8').split(/\r?\n/)
+    // A tail that starts inside a line drops that piece of it.
+    return (start > 0 ? lines.slice(1) : lines).filter(line => line !== '')
+  } catch { return null } finally { if (fd !== undefined) try { closeSync(fd) } catch {} }
+}
 const saveAckClaims = (files: string[], claims: AckClaim[], atomic: TurnDelivery['atomic'], checkDeadline: () => void): boolean => {
   if (claims.length === 0) {
     for (const file of files) try { unlinkSync(file) } catch {}
@@ -219,28 +244,50 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
       // after the progress write, as a turn start does (#319, question 1): a hook stopped before it claims nothing.
       if (!isStepEnd(agent, event, raw) || hookDeadline - Date.now() < STEP_END_MIN_MS || mailbox === undefined) return false
       const transcript = raw.transcript_path
-      const surface = codexSurface(typeof transcript === 'string' && transcript !== '' ? readSessionMeta(transcript, session) : null, process.env[CODEX_CLIENT_VARIABLE], process.env[CODEX_DAEMON_VARIABLE])
+      const meta = typeof transcript === 'string' && transcript !== '' ? readSessionMeta(transcript, session) : null
+      const surface = codexSurface(meta, process.env[CODEX_CLIENT_VARIABLE], process.env[CODEX_DAEMON_VARIABLE])
       // Only Codex in a terminal is shown to continue a turn this way; anywhere else (the desktop app, an editor, the
       // background service, or no transcript to tell) takes nothing, even a message that names no surface.
       if (surface !== SURFACE_IDS.cli) return false
       const turnId = raw.turn_id
-      const message = await mailbox.turn(agent, session, surface, Date.now(), undefined, { ...(isHostTurn(turnId) ? { hostTurn: turnId } : {}), isStepEnd: true })
+      let message = await mailbox.turn(agent, session, surface, Date.now(), undefined, { ...(isHostTurn(turnId) ? { hostTurn: turnId } : {}), isStepEnd: true })
       if (mailbox.hasDeferred) process.stderr.write(`${s.localAgentMailboxDeferred}\n`)
       else if (mailbox.error !== null) process.stderr.write(`${mailboxFailedLine(s, mailbox.error)}\n`)
-      if (message === null) return false
+      // Route H (#1840): a turn that ends on a question waits on the running board for the answer pressed on its card, on the
+      // Codex versions the wait was measured on. The board lets the wait go when no page has focus, so typing in the terminal
+      // ends it; Esc stops this hook, and the closed connection puts back what it held and never printed.
+      let close = (): void => {}
+      if (message === null) {
+        const reply = raw.last_assistant_message
+        if (!isHostTurn(turnId) || !isWaitVersion(meta?.cli_version) || typeof reply !== 'string' || lastQuestion(reply) === null) return false
+        const until = Math.min(Date.now() + STEP_WAIT_MS, hookDeadline - 2000)
+        if (until - Date.now() < STEP_END_MIN_MS) return false
+        const ref = randomBytes(6).toString('hex')
+        const waited = await waitForAnswer(messages, { agent, session, surface, hostTurn: turnId, ref }, until)
+        if (waited === null) return false
+        // The mark comes before the print: from it on, the board reads the answer as possibly in Codex if this hook goes.
+        try { await mailbox.mark('mailbox-printed', { agent, session, id: waited.message.id, nonce: waited.message.nonce, ref }, Date.now()) } catch {
+          waited.close()
+          return false
+        }
+        message = waited.message
+        close = waited.close
+      }
+      const handed = message
       // Printed before anything says it was handed over: a write that fails leaves the claim unaccepted, so it reads Unsure
       // after its lease and is never handed out again, rather than Delivered for a message Codex never got.
       try {
-        await new Promise<void>((done, fail) => process.stdout.write(`${JSON.stringify(stepEndEnvelope(deliveryText(message, s)))}\n`, error => error ? fail(error) : done()))
-      } catch { return true }
+        await new Promise<void>((done, fail) => process.stdout.write(`${JSON.stringify(stepEndEnvelope(deliveryText(handed, s)))}\n`, error => error ? fail(error) : done()))
+      } catch { close(); return true }
       // The code is kept for the next Stop before the acceptance, so a hook stopped after Codex has the message still leaves it.
       // A handed-over message holds nothing until its ACK, as every hook's (#319, question 2).
       let isSaved = false
       if (/^[0-9a-f]{6}$/.test(message.nonce)) {
-        try { isSaved = saveAckClaims(files, [...readAckClaims(files, readLocal).filter(one => one.id !== message.id), { id: message.id, nonce: message.nonce }].slice(-ACK_CLAIMS_KEEP), atomic, checkDeadline) } catch {}
+        try { isSaved = saveAckClaims(files, [...readAckClaims(files, readLocal).filter(one => one.id !== handed.id), { id: handed.id, nonce: handed.nonce, ...(isHostTurn(turnId) ? { turn: turnId } : {}) }].slice(-ACK_CLAIMS_KEEP), atomic, checkDeadline) } catch {}
       }
       if (!isSaved) process.stderr.write(`${s.localAgentMailboxFailed('ACK_CLAIM_UNSAVED')}\n`)
-      try { await mailbox.accept(agent, session, message.id, message.nonce, Date.now()) } catch {}
+      try { await mailbox.accept(agent, session, handed.id, handed.nonce, Date.now()) } catch {}
+      close()
       return true
     } else if (isTurnStart(agent, event)) {
       let message = null
@@ -251,6 +298,28 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
       // A Codex turn start names its turn, so an answer the board queues while it runs is bound to it (#319).
       const turnId = raw.turn_id
       const hostTurn = agent === 'codex' && isHostTurn(turnId) ? { hostTurn: turnId } : {}
+      // Route H (#1840): a prompt the person typed in this window during a Stop hook's hand-over goes into the same turn, right
+      // after the board's answer. When the model has done nothing since that answer, the person's prompt replaces it: the
+      // model is told so and the card reads Replaced. When the model already acted on it, it stays Delivered, and the card says
+      // the person also typed later. A prompt of a later turn (Tab queues one) is the next turn's own and changes nothing.
+      let supersede: string | null = null
+      if (agent === 'codex' && isHostTurn(turnId) && mailbox !== undefined && !(typeof raw.prompt === 'string' && raw.prompt.includes('<<<AB-'))) {
+        const ackFiles = ackClaimsFiles(root, messages, hash(`${agent}:${session}`), 'codex-acks')
+        const claims = readAckClaims(ackFiles, readLocal)
+        const claim = claims.findLast(one => one.turn === turnId && one.matched !== true)
+        const lines = claim === undefined ? null : transcriptTail(raw.transcript_path)
+        const isAdjacent = claim === undefined || lines === null ? null : isAdjacentToHandover(lines, claim.nonce)
+        if (claim !== undefined && isAdjacent === true) {
+          try {
+            await mailbox.mark('mailbox-replace', { agent, session, id: claim.id, nonce: claim.nonce }, Date.now())
+            supersede = s.messagesSupersedeNote
+            // Its ACK would change nothing now: the claim is spent.
+            if (!saveAckClaims(ackFiles, claims.filter(one => one !== claim), atomic, checkDeadline)) process.stderr.write(`${s.localAgentMailboxFailed('ACK_CLAIM_UNSAVED')}\n`)
+          } catch {}
+        } else if (claim !== undefined && isAdjacent === false) {
+          try { await mailbox.mark('mailbox-typed', { agent, session, id: claim.id, nonce: claim.nonce }, Date.now()) } catch {}
+        }
+      }
       try { message = await mailbox?.turn(agent, session, surface, Date.now(), undefined, { ...hostTurn, ...(seq === undefined ? {} : { seq }) }) ?? null } catch {}
       const failed = mailbox?.error ?? setupError
       if (mailbox?.hasDeferred) process.stderr.write(`${s.localAgentMailboxDeferred}\n`)
@@ -275,10 +344,10 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
           }, new Set(pushed), Date.now(), s)
         }
       } catch {}
-      if (message !== null || pushResult.note !== null) {
+      if (message !== null || pushResult.note !== null || supersede !== null) {
         let hasWritten = false
         try {
-          const combined = [message === null ? '' : deliveryText(message, s), pushResult.note ?? ''].filter(Boolean).join('\n\n')
+          const combined = [supersede ?? '', message === null ? '' : deliveryText(message, s), pushResult.note ?? ''].filter(Boolean).join('\n\n')
           const envelope = turnStartEnvelope(agent, event, combined, base, session)
           await new Promise<void>((done, fail) => process.stdout.write(`${JSON.stringify(envelope, null, 2)}\n`, error => error ? fail(error) : done()))
           hasWritten = true

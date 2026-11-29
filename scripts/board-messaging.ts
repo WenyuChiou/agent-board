@@ -2,7 +2,8 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { type BigIntStats, closeSync, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
 import { request } from 'node:http'
 import { dirname, join, resolve } from 'node:path'
-import { acceptMailboxMessage, attemptMailboxMessage, endMailbox, enrollMailbox, enrollMcp, expireMailboxes, MAILBOX_CAP, mailboxId, markBusy, releaseMailboxMessage, shownWake, SIDECAR_ALIVE_MS, startOrdinal, takeMailboxMessage, turnsOfLog, wakeAction, type TurnLog, type TurnsOfSession } from '../hooks/hook-messages'
+import { acceptMailboxMessage, attemptMailboxMessage, endMailbox, enrollMailbox, enrollMcp, expireMailboxes, MAILBOX_CAP, mailboxId, markBusy, releaseMailboxMessage, shownWake, SIDECAR_ALIVE_MS, startOrdinal, takeForWait, takeMailboxMessage, turnsOfLog, WAIT_ACTIONS, waitAction, wakeAction, type TurnLog, type TurnsOfSession } from '../hooks/hook-messages'
+import { leaveWait, SURFACE_IDS } from '../hooks/messaging'
 import { address, claimMessages, deliveryText, disconnectMessages, dismissMessage, FINISHED_KEEP_COUNT, HOP_LIMIT, isAnswersId, isFinished, isHostTurn, isMailboxSurfaceLost, isMailboxTarget, MAILBOX_REDELIVERIES, messageFields, messageId, messageReceipt, messageText, observeSession, OPEN_CAP, openAnswer, originOf, pruneMessages, queueMessage, rebindMessages, restartMessages, ROUTE_LINES, sendDecision, shownMessage, sidecarRoutes, textHash } from '../hooks/messaging'
 import type { TakeTurn } from '../hooks/hook-messages'
 import type { ReceiverRoutes, RouteLine, RowState } from '../hooks/messaging'
@@ -67,6 +68,8 @@ export const mailboxAction = (state: MessageState, action: string, body: Record<
     if (agent !== 'opencode') throw new Error('INVALID_MAILBOX_CALL')
     return { state: attemptMailboxMessage(state, agent, session, body.ref, now), result: { ok: true } }
   }
+  // A Codex CLI Stop hook's mark before it prints a waited answer, and the next prompt hook's word on it (#1840).
+  if (WAIT_ACTIONS.includes(action)) return { state: waitAction(state, action, body, now), result: { ok: true } }
   // OpenCode's plugin takes only while a session is idle, so a busy session opens or renews its mailbox with this, which
   // claims nothing (#1366): the board can then queue a message for it, and a turn longer than the mailbox's life keeps it.
   if (action === 'mailbox-open') {
@@ -92,6 +95,9 @@ const same = (a: string, b: string): boolean => {
   const left = Buffer.from(a), right = Buffer.from(b)
   return left.length === right.length && timingSafeEqual(left, right)
 }
+// A Codex CLI Stop hook waiting on the board (#1840): where its answer goes, or why it was let go.
+export type WaitSink = { deliver: (message: Message) => void; release: (code: string) => void }
+export type Waiter = { agent: string; session: string; turn: string; ref: string; startedAt: number; sink: WaitSink; isHanded: boolean }
 // keepsQueued: an automatic receiver (registered `unclaimed`); its leaving leaves its queued messages queued (#318).
 // marksStart: a receiver that says `starting` right before it asks its host for anything, so a claim it never said that
 // for was never started (#1507).
@@ -309,6 +315,18 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
     save(expireMailboxes(next, now), now)
     for (const one of gone) connections.delete(one.id)
   }
+  // Route H on the Codex CLI (#1840): the Stop hooks waiting on this board for the answer of their turn, one per session (the
+  // newest). A waiter lives as long as its hook's connection; `isHanded` once it was given its answer.
+  const waiters = new Map<string, Waiter>()
+  const offer = (waiter: Waiter, now: number): void => {
+    if (waiter.isHanded) return
+    const taken = takeForWait(state, waiter.agent, waiter.session, waiter.turn, now, randomBytes(3).toString('hex'), waiter.ref)
+    // A claim reaches disk before the hook can print it.
+    save(taken.state, now)
+    if (taken.message === null) return
+    waiter.isHanded = true
+    waiter.sink.deliver(taken.message)
+  }
   const authenticated = (id: unknown, secret: unknown, now: number): Live => {
     const one = connections.get(messageId(id))
     if (!one || typeof secret !== 'string' || !same(one.secret, secret) || one.expires <= now) throw new Error('CONNECTOR_NOT_CONNECTED')
@@ -329,8 +347,52 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
     // The owner record goes out before the page is announced (#1472), so only an announced page keeps a folder this
     // start made: a start whose address file then fails still leaves nothing behind.
     markPublished: (): void => { isPublished = true },
+    // A Codex CLI Stop hook asks to wait for its turn's answer (#1840). Refused unless the session's mailbox still names that
+    // turn and no live connection of the session (the Codex daemon's door) can answer it instead. A newer waiter of the
+    // same session takes the place of an older one, which is let go with nothing.
+    wait: (body: Record<string, unknown>, now: number, sink: WaitSink): Waiter => {
+      expire(now)
+      messageFields(body, ['agent', 'session', 'surface', 'hostTurn', 'ref'])
+      const agent = messageId(body.agent), session = messageId(body.session), surface = messageText(body.surface, 100)
+      if (!isHostTurn(body.hostTurn)) throw new Error('INVALID_TURN')
+      if (!isClaimRef(body.ref)) throw new Error('INVALID_REF')
+      if (agent !== 'codex' || surface !== SURFACE_IDS.cli) throw new Error('WAIT_REFUSED')
+      const box = state.mailboxes?.find(one => one.id === mailboxId(agent, session))
+      if (box === undefined || box.expires <= now || box.contested) throw new Error('OFFLINE')
+      if (box.hostTurn !== body.hostTurn) throw new Error('TURN_MOVED')
+      if ([...connections.values()].some(live => live.agent === agent && live.session === session && live.expires > now)) throw new Error('LIVE_DOOR')
+      const key = address(agent, session)
+      const older = waiters.get(key)
+      if (older !== undefined) {
+        waiters.delete(key)
+        older.sink.release('NEWER_WAITER')
+      }
+      const waiter: Waiter = { agent, session, turn: body.hostTurn, ref: body.ref, startedAt: now, sink, isHanded: false }
+      waiters.set(key, waiter)
+      offer(waiter, now)
+      return waiter
+    },
+    // The hook's connection closed: what it held and never printed goes back to the queue (leaveWait).
+    waitGone: (waiter: Waiter, now: number): void => {
+      const key = address(waiter.agent, waiter.session)
+      if (waiters.get(key) === waiter) waiters.delete(key)
+      if (!isClosed) save(leaveWait(state, key, waiter.ref, now), now)
+    },
+    // Lets go each wait not yet handed its answer whose time is up (`releaseOf` names why, or null). Returns how many wait.
+    waitCheck: (now: number, releaseOf: (startedAt: number) => string | null): number => {
+      for (const [key, waiter] of waiters) {
+        if (waiter.isHanded) continue
+        const code = releaseOf(waiter.startedAt)
+        if (code === null) continue
+        waiters.delete(key)
+        waiter.sink.release(code)
+      }
+      return waiters.size
+    },
     close: (): void => {
       if (isClosed) return
+      for (const waiter of waiters.values()) try { waiter.sink.release('BOARD_CLOSED') } catch {}
+      waiters.clear()
       // Quiesce every store method before releasing the lifetime claim.
       isClosed = true
       try {
@@ -435,7 +497,7 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
         if (source === undefined && secret !== undefined) throw new Error('UNKNOWN_FIELD')
         const sender = source === undefined ? undefined : authenticated(source, secret, now)
         const from = sender === undefined ? 'board' : address(sender.agent, sender.session)
-        messageFields(input, ['id', 'target', 'turn', 'text', 'answers'])
+        messageFields(input, ['id', 'target', 'turn', 'text', 'answers', 'hostTurn'])
         let target = connections.get(String(input.target)) ?? state.mailboxes?.find(one => one.id === input.target)
         let line: RouteLine | undefined, surface: string | undefined
         if (from === 'board' && !state.messages.some(one => one.id === input.id)) {
@@ -456,8 +518,11 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
         }
         const queued = queueMessage(state, input, from, target, now, sender?.origin ?? 'local', undefined, line, surface)
         save(queued.state, now)
+        // An answer for the turn a Stop hook waits on goes to it at once (#1840).
+        const waiter = waiters.get(queued.message.to)
+        if (waiter !== undefined && queued.message.status === 'queued' && queued.message.boundTurn === waiter.turn) offer(waiter, now)
         // The nonce is the receiver's alone; a retried send never learns it.
-        return shownMessage(queued.message)
+        return shownMessage(state.messages.find(one => one.id === queued.message.id) ?? queued.message)
       }
       if (action === 'dismiss') {
         messageFields(body, ['id'])
@@ -489,7 +554,7 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
         }
         return next.result
       }
-      if (['mailbox-turn', 'mailbox-release', 'mailbox-attempt', 'mailbox-open', 'mailbox-accept', 'mailbox-end', 'mailbox-ack', 'mcp-enroll'].includes(action)) {
+      if (['mailbox-turn', 'mailbox-release', 'mailbox-attempt', 'mailbox-open', 'mailbox-accept', 'mailbox-end', 'mailbox-ack', 'mcp-enroll', ...WAIT_ACTIONS].includes(action)) {
         const next = mailboxAction(state, action, body, now)
         save(next.state, now)
         return next.result
@@ -932,7 +997,61 @@ export const hookMailbox = (directory: string, budget: number, boardWait = 150, 
       try { await access.call('mailbox-accept', { agent, session, id, nonce }, now); return true } catch { return false }
     },
     end: (agent: string, session: string, now: number) => call('mailbox-end', { agent, session }, now),
+    // A Codex CLI Stop hook's mark before it prints a waited answer, and the next prompt hook's word on an answer handed over
+    // in its turn (#1840: mailbox-printed, mailbox-replace, mailbox-typed). A refusal is thrown.
+    mark: async (action: string, body: Record<string, unknown>, now: number): Promise<void> => { await access.call(action, body, now) },
     // The same end for a caller that must tell a write that failed from one that worked.
     endOrThrow: async (agent: string, session: string, now: number): Promise<void> => { await access.call('mailbox-end', { agent, session }, now) },
   }
 }
+
+// Route H on the Codex CLI (#1840): a Stop hook's wait on the running board for the answer of its turn. Resolves with the
+// answer and a `close` for the connection, or with null when the board let the wait go, refused it or is not running, or
+// when `until` passed. The connection stays open while the hook marks, prints and accepts the answer: its close is how the
+// board learns the hook went, so `close` comes last. No store is written here: only a running board can wait.
+export const waitForAnswer = (directory: string, body: { agent: string; session: string; surface: string; hostTurn: string; ref: string }, until: number): Promise<{ message: Message; close: () => void } | null> => new Promise(done => {
+  let owner: { pid?: unknown; url?: unknown }
+  try {
+    const root = resolve(directory)
+    const raw = readFileSync(join(root, 'server.lock'), 'utf8')
+    if (!/^[1-9][0-9]*$/.test(raw)) return done(null)
+    try { process.kill(Number(raw), 0) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EPERM') return done(null) }
+    owner = JSON.parse(readFileSync(join(root, 'server.owner'), 'utf8')) as { pid?: unknown; url?: unknown }
+    if (!owner || owner.pid !== Number(raw) || typeof owner.url !== 'string' || !/^http:\/\/127\.0\.0\.1:\d+\/\?t=[\w-]+$/.test(owner.url)) return done(null)
+  } catch { return done(null) }
+  const url = new URL(owner.url as string)
+  let isSettled = false
+  const settle = (value: { message: Message; close: () => void } | null): void => {
+    if (isSettled) return
+    isSettled = true
+    clearTimeout(timer)
+    if (value === null) req.destroy()
+    done(value)
+  }
+  const req = request(new URL('/api/messages/mailbox-wait', url), { method: 'POST', headers: { 'x-board-token': url.searchParams.get('t')!, 'content-type': 'application/json' } }, res => {
+    res.setEncoding('utf8')
+    if (res.statusCode !== 200) { res.resume(); return settle(null) }
+    let text = ''
+    res.on('data', chunk => {
+      text += chunk
+      if (text.length > 1_048_576) return settle(null)
+      for (let end = text.indexOf('\n'); end >= 0; end = text.indexOf('\n')) {
+        const line = text.slice(0, end)
+        text = text.slice(end + 1)
+        let item: { message?: unknown; release?: unknown } | null = null
+        try { item = JSON.parse(line) as typeof item } catch { return settle(null) }
+        if (item?.release !== undefined) return settle(null)
+        const message = item?.message as Message | undefined
+        if (message !== undefined && typeof message === 'object' && typeof message.id === 'string' && typeof message.nonce === 'string' && /^[0-9a-f]{6}$/.test(message.nonce) && typeof message.text === 'string') {
+          return settle({ message, close: () => req.destroy() })
+        }
+      }
+    })
+    res.on('end', () => settle(null))
+    res.on('error', () => settle(null))
+  })
+  const timer = setTimeout(() => settle(null), Math.max(0, until - Date.now()))
+  req.on('error', () => settle(null))
+  req.on('close', () => settle(null))
+  req.end(JSON.stringify(body))
+})

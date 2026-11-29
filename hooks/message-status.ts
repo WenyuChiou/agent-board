@@ -1,6 +1,6 @@
 import { ZH_TW } from './i18n'
 import type { Strings } from './i18n'
-import { BOARD_RESTARTED, HOLDER_LOST, MOVED_ON, UNCONFIRMED, address, isEndedUncertain, isMailboxTarget } from './messaging'
+import { BOARD_RESTARTED, HOLDER_LOST, MOVED_ON, REPLACED, UNCONFIRMED, WAIT_LEFT, address, isEndedUncertain, isMailboxTarget } from './messaging'
 import type { Message } from './messaging'
 import { relativeTime } from './view'
 
@@ -11,7 +11,7 @@ export type StatusState = typeof MESSAGE_STATES[number]
 export type StatusTone = 'wait' | 'done' | 'alert'
 export type MessageStatus = { state: StatusState; line: string; tone: StatusTone; updatedAt: number }
 export type StatusMessage = Pick<Message, 'id' | 'status' | 'error' | 'reply' | 'updated' | 'claimed' | 'target'>
-  & Partial<Pick<Message, 'hasAccepted' | 'line' | 'answers'>> & { isSurfaceLost?: boolean; wake?: 'sent' | 'failed' | 'started' | 'off' }
+  & Partial<Pick<Message, 'hasAccepted' | 'line' | 'answers' | 'typedLater' | 'waitLeft'>> & { isSurfaceLost?: boolean; wake?: 'sent' | 'failed' | 'started' | 'off' }
 
 // A claim, and a message on a route that goes in now, read Unsure this long after their last event. A route that waits
 // for a step's end or a turn has no clock and shows its age (owner, #1843 answers 2 and 3).
@@ -55,20 +55,26 @@ export const messageStatus = (one: StatusMessage, now: number, s: Strings = ZH_T
   const unsure = (why: string): MessageStatus => shown('unsure', s.statusUnsure(why), 'alert')
   const notDelivered = (why: string): MessageStatus => shown('notDelivered', s.statusNotDelivered(why), 'alert')
   if (one.error === 'DISMISSED') return one.status === 'rejected' ? notDelivered(s.statusWhyTakenBack) : null
+  // The person answered in the session's window right after this answer went in, and the model was told to follow theirs (#1840).
+  if (one.status === 'rejected' && one.error === REPLACED) return shown('answered', s.statusReplaced, 'done')
   const isHanded = one.status === 'acknowledged' || one.status === 'accepted' || one.hasAccepted === true
   if (one.answers !== undefined && isHanded && reportedAt !== undefined && reportedAt > one.updated) return shown('answered', s.statusAnswered, 'done')
   if (one.status === 'acknowledged') return shown('read', s.statusRead(replyOf(one)), 'done')
   // Once something took it, it is never said to be undelivered: a refusal after an acceptance reads Unsure (answer 4).
   if (one.status === 'rejected') return one.hasAccepted === true ? unsure(s.statusWhyDelivered)
-    : notDelivered(one.error === 'STOPPED' ? s.statusWhyStopped : one.error === 'APP_STILL_OPEN' ? s.statusWhyAppOpen : one.error === MOVED_ON ? s.statusWhyMovedOn : s.statusWhyRefused)
+    : notDelivered(one.error === 'STOPPED' ? s.statusWhyStopped : one.error === 'APP_STILL_OPEN' ? s.statusWhyAppOpen : one.error === MOVED_ON ? s.statusWhyMovedOn : one.error === WAIT_LEFT ? s.statusWhyWaitLeft : s.statusWhyRefused)
   // A delivered message whose holder went away is never said to be delivered, nor queued again (answer 4).
-  if (one.status === 'accepted') return one.error === '' ? shown('delivered', s.statusDelivered(relativeTime(one.updated, now, s)), 'done') : unsure(s.statusWhyDelivered)
+  if (one.status === 'accepted') return one.error !== '' ? unsure(s.statusWhyDelivered)
+    : shown('delivered', one.typedLater === true ? s.statusDeliveredTypedLater : s.statusDelivered(relativeTime(one.updated, now, s)), 'done')
   // Once something took it, it is never said to be undelivered, even when its mailbox now reads another surface.
   if (one.hasAccepted === true) return unsure(s.statusWhyDelivered)
   if (one.isSurfaceLost === true) return notDelivered(s.statusWhySurfaceLost)
   // Given up at the open limit before anything took it: it never left the board.
   if (one.status === 'uncertain' && one.error === 'EXPIRED' && one.claimed === 0) return notDelivered(s.statusWhyHeldTooLong)
   if (one.status === 'uncertain' && one.error !== '') return unsure(unsureWhy(one, s))
+  // A waiting Stop hook went before it printed this answer (#1840): its turn ended without it, and a later turn of the session
+  // will not take it, so the person answers in the window or sends it again.
+  if (one.status === 'queued' && one.waitLeft !== undefined) return shown('queued', s.statusQueuedWaitLeft, 'alert')
   // A message the Antigravity sidecar wakes is queued until the new turn takes it, so it says how the wake went (#1396). A
   // wake that was sent or started is on a route that goes in now, so it keeps the 20 s clock (#1843); one that failed or
   // has no sidecar waits for the next turn, which has none.

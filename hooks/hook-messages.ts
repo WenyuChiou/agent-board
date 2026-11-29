@@ -1,5 +1,6 @@
 import { ANTIGRAVITY_POLL_MS } from './antigravity-sidecar'
 import { address, claimMessages, disconnectMessages, isAcceptedOnce, isLeaseOver, MAILBOX_LEASE_MS, messageFields, messageId, messageReceipt, SURFACE_IDS } from './messaging'
+import { markPrinted, markTypedLater, replaceMessage } from './messaging'
 import type { Connection, Message, MessageState } from './messaging'
 import { sha256 } from './sha256'
 
@@ -95,6 +96,73 @@ export const isStepEnd = (agent: string, event: string, raw: Record<string, unkn
 export const stepEndEnvelope = (text: string): { decision: 'block'; reason: string } => ({ decision: 'block', reason: text })
 // The least time a Stop hook needs left to take, print and accept one message; with less it takes nothing.
 export const STEP_END_MIN_MS = 1300
+
+// Route H on the Codex CLI (#1840). A Codex CLI Stop hook whose turn ends on a question waits on the running board for the
+// answer of that turn, up to STEP_WAIT_MS, while a board page has focus. A message the person types with Enter during the
+// wait is held by Codex and goes into the same turn right after the board's answer, before the model samples (measured on
+// Codex CLI 0.167.0, docs/validation/2026-11-28-codex-app-stop-wait-live.md); that order is Codex's own and undocumented, so
+// the wait runs only on the versions it was measured on.
+export const STEP_WAIT_MS = 600_000
+export const CODEX_WAIT_VERSIONS: readonly string[] = ['0.167.0']
+export const isWaitVersion = (version: unknown): boolean => typeof version === 'string' && CODEX_WAIT_VERSIONS.includes(version)
+// How long a wait lasts once no board page has focus: a press needs a focused page, and typing in the terminal takes the focus
+// from it, so the wait lets the turn go about 2 s after the page loses it (30 s once it is hidden).
+export const WAIT_BLUR_MS = 2_000
+export const WAIT_HIDDEN_MS = 30_000
+// What the board knows of one open page: whether it has focus and is in sight, and when either last changed.
+export type PageFocus = { isFocused: boolean; isVisible: boolean; changed: number }
+// Why a wait that started at `startedAt` ends now, or null while it goes on. With several pages, the one that keeps it
+// longest counts. With no page open, nobody can press, so it ends at once; a page that lost focus just before the wait
+// began still keeps it WAIT_BLUR_MS from its start, as its blur may still be on its way.
+export const waitRelease = (pages: readonly PageFocus[], startedAt: number, now: number): 'TIMEOUT' | 'BLUR' | null => {
+  if (now - startedAt >= STEP_WAIT_MS) return 'TIMEOUT'
+  if (pages.length === 0) return 'BLUR'
+  if (pages.some(one => one.isFocused && one.isVisible)) return null
+  const until = Math.max(startedAt + WAIT_BLUR_MS, ...pages.map(one => Math.max(one.changed, startedAt) + (one.isVisible ? WAIT_BLUR_MS : WAIT_HIDDEN_MS)))
+  return now >= until ? 'BLUR' : null
+}
+// Whether the transcript after the hook prompt that carried the answer with ACK code `nonce` holds nothing from the model:
+// no reasoning, tool call, tool output or reply. True means the person's prompt now comes right after the answer, so it can
+// replace it; false that the model already acted; null that the hand-over is not in the lines read (#1840). `lines` are the
+// transcript's JSONL lines, the last part of the file. The adjacency, not a clock, decides (S3b).
+const MODEL_ITEMS: ReadonlySet<string> = new Set(['reasoning', 'function_call', 'custom_tool_call', 'local_shell_call', 'function_call_output', 'custom_tool_call_output', 'local_shell_call_output'])
+export const isAdjacentToHandover = (lines: readonly string[], nonce: string): boolean | null => {
+  if (!/^[0-9a-f]{6}$/.test(nonce)) return null
+  let isSeen = false, after = 0
+  for (const line of lines) {
+    let item: unknown
+    try { item = JSON.parse(line) } catch { continue }
+    const payload = (item as { payload?: unknown } | null)?.payload as Record<string, unknown> | undefined
+    if (payload === undefined || payload === null || typeof payload !== 'object') continue
+    const isMessage = payload.type === 'message'
+    const text = isMessage && Array.isArray(payload.content) ? payload.content.map(part => typeof (part as { text?: unknown } | null)?.text === 'string' ? (part as { text: string }).text : '').join('') : ''
+    if (isMessage && payload.role === 'user' && text.includes(`ACK ${nonce}`) && text.includes(`<<<AB-`)) { isSeen = true; after = 0; continue }
+    if (isSeen && (MODEL_ITEMS.has(String(payload.type)) || isMessage && payload.role === 'assistant')) after += 1
+  }
+  return isSeen ? after === 0 : null
+}
+// The answer a waiting Stop hook takes for its turn: only a board answer bound to that turn, on its surface, with the mailbox
+// still naming that turn. Named, and marked as not yet printed (`awaitsStart`), so the hook's going before its mark puts it back.
+export const takeForWait = (state: MessageState, agent: string, session: string, turn: string, now: number, nonce: string, ref: string): { state: MessageState; message: Message | null } => {
+  const box = state.mailboxes?.find(one => one.id === mailboxId(agent, session))
+  if (box === undefined || box.hostTurn !== turn) return { state, message: null }
+  const claimed = claimMessages(state, box, now, nonce, ref, true, turn, one => one.from === 'board' && one.answers !== undefined && one.boundTurn === turn)
+  return { state: claimed.state, message: claimed.messages[0] ?? null }
+}
+// The waiting hook's own calls on its claim, and the next prompt hook's on an answer handed over in its turn.
+export const waitAction = (state: MessageState, action: string, body: Record<string, unknown>, now: number): MessageState => {
+  messageFields(body, action === 'mailbox-printed' ? ['agent', 'session', 'id', 'nonce', 'ref'] : ['agent', 'session', 'id', 'nonce'])
+  const to = address(messageId(body.agent), messageId(body.session)), id = messageId(body.id)
+  if (typeof body.nonce !== 'string' || !/^[0-9a-f]{6}$/.test(body.nonce)) throw new Error('TARGET_MISMATCH')
+  if (action === 'mailbox-printed') {
+    if (typeof body.ref !== 'string' || !/^[0-9a-f]{12}$/.test(body.ref)) throw new Error('INVALID_REF')
+    return markPrinted(state, to, id, body.nonce, body.ref)
+  }
+  if (action === 'mailbox-replace') return replaceMessage(state, to, id, body.nonce, now)
+  if (action === 'mailbox-typed') return markTypedLater(state, to, id, body.nonce)
+  throw new Error('UNKNOWN_ACTION')
+}
+export const WAIT_ACTIONS: readonly string[] = ['mailbox-printed', 'mailbox-replace', 'mailbox-typed']
 export const isSessionEnd = (agent: string, event: string): boolean => agent === 'cursor' ? event === 'sessionEnd' : ['codex', 'gemini', 'muse'].includes(agent) && event === 'SessionEnd'
 export const turnStartEnvelope = (agent: string, event: string, text: string, base: string | null = null, session = ''): object => {
   const context = (agent === 'antigravity' || agent === 'codex' && event === 'SessionStart' ? [base, text] : [text]).filter(Boolean).join('\n\n')

@@ -60,6 +60,8 @@ export const readSessionMeta = (path: string, session: string): CodexMeta | null
       source: typeof source === 'string' ? source.slice(0, 64) : typeof source === 'object' && source !== null && 'subagent' in source ? { subagent: true } : undefined,
       thread_source: typeof meta.thread_source === 'string' ? meta.thread_source.slice(0, 64) : undefined,
       parent_thread_id: typeof meta.parent_thread_id === 'string' ? meta.parent_thread_id.slice(0, 128) : undefined,
+      // The Codex version that wrote the session, for the versions the Stop hook's wait was measured on (#1840).
+      ...(typeof meta.cli_version === 'string' ? { cli_version: meta.cli_version.slice(0, 32) } : {}),
     }
   } catch { return null }
 }
