@@ -34,13 +34,15 @@ const HOOK_MS = 45_000
 // that read and handing those bytes to node:http, the hook touches no disk, starts no process, and reads the body only
 // as its length. Sending the bytes is node:http's work and is not part of the gate.
 export const DISCOVERY_MS = HOOK_MS - ASK_MS
-// What is left of the hook's limit after discovery and the board's 30 s press window (APPROVAL_PRESS_MS).
+// What is left of the hook's limit after discovery and the board's 30 s press window (APPROVAL_PRESS_MS);
+// 1 s of those 5 s is EXIT_ROOM_MS below, leaving 4 s for headers and the round trip before HOOK_END_MS.
 export const SEND_ROOM_MS = ASK_MS - 30_000
 // The most the check of who is listening may add to a request. Windows needs about 0.6 s of it.
 export const LOOKUP_MS = 2_000
 // Every wait for the board counts from one end time, taken when the hook starts, so the headers' 2 s and the 35 s
 // after them never run past the hook's limit together (#1691). This much of the limit is left for node to start
-// before that clock read and to write the answer after it.
+// before that clock read and to write the answer after it; a node start slower than 1 s (for example a Windows
+// machine under an antivirus scan) only gives the result before #1988: Claude Code shows its own prompt, nothing is allowed.
 const EXIT_ROOM_MS = 1_000
 export const HOOK_END_MS = HOOK_MS - EXIT_ROOM_MS
 const INPUT_MS = 5_000
