@@ -316,6 +316,23 @@ const isOwnerOf = (source: QuestionSource, session: string | undefined): boolean
   const canonical = owner === null ? null : canonicalOf(owner)
   return canonical === null || canonical === session
 }
+// The token of the asking a board answer names, for a session that holds the record: the record's producer, when its
+// scope is this session's full-id scope, or its short-id scope with a source that names this session's full id (own
+// or block form). Only the fields that never change are read, so a copy of the ledger from any pass is as good as the
+// newest, and whether the question still waits is the mirror's to say. A full id is compared whole, since two
+// sessions can share their first eight characters, and a record with no producer names no asking (#2015).
+export const answeredToken = (ledger: QuestionLedger, id: string, mine: ProgressMirror): string | null => {
+  const record = ledger.records.find(one => one.id === id)
+  const producer = record?.producer ?? ''
+  if (record === undefined || producer === '') return null
+  const owner = mirrorOwner(mine)
+  const me = canonicalOf(owner)
+  if (me === null) return record.scope === questionScope(mine.project, owner.agent, owner.session) ? producer : null
+  if (record.scope === questionScope(mine.project, owner.agent, me)) return producer
+  if (record.scope !== questionScope(mine.project, owner.agent, owner.session) || record.source === undefined) return null
+  const from = sourceOwner(record.source)
+  return from !== null && canonicalOf(from) === me ? producer : null
+}
 const inboxSession = (source: QuestionSource): string | undefined => {
   const data = parsedJson(source.data)
   return data !== null && typeof data === 'object' && 'session' in data && typeof data.session === 'string' ? data.session : undefined
