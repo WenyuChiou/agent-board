@@ -194,6 +194,10 @@ export type ProgressMirrorTask = {
   // re-stamped whenever the task's question changes (#1500). Never written to the file: the
   // block's readers stamp the same binding from the step's words on every pass.
   guessed?: BoundGuess
+  // The list the agent gave was explicitly empty or held no usable entry, so the panes refuse
+  // it whole (#1277): distinct from no list given, which leaves the words to bind (#1500).
+  // Kept only while the task waits; cleared when the task stops waiting or gains a list.
+  optionsRefused?: boolean
   blocked: string | null
   blockedBy: string[]
   questionRevision?: string

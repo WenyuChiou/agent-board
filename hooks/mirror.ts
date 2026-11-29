@@ -218,21 +218,26 @@ const askFields = (
   meta: Record<string, unknown>,
   waiting: ProgressMirrorTask['waiting'],
   task: ProgressMirrorTask,
-): Pick<ProgressMirrorTask, 'ask' | 'options' | 'command' | 'link'> => {
-  if (waiting === null) return { ask: null, options: [], command: null, link: null }
+): Pick<ProgressMirrorTask, 'ask' | 'options' | 'command' | 'link'> & { optionsRefused: boolean } => {
+  if (waiting === null) return { ask: null, options: [], command: null, link: null, optionsRefused: false }
   // The list is kept whole: an empty or non-text entry stays as an empty one, so the writer and the
   // panes refuse the list whole (#1277) instead of offering what is left of it (#1628).
+  const given = Array.isArray(meta.options) || meta.options === null
   const options = Array.isArray(meta.options)
     ? meta.options.map(one => typeof one === 'string' ? one.trim() : '')
     : meta.options === null
       ? []
       : (task.options ?? [])
+  // A list given as empty, or with no usable entry, is a refusal of its own, distinct from no
+  // list given: with no new list the task keeps whatever refusal it already carried (#1500).
+  const optionsRefused = given ? options.every(one => one === '') : task.optionsRefused === true
 
   return {
     ask: textOr(meta.ask, task.ask ?? null),
     options,
     command: textOr(meta.command, task.command ?? null),
     link: textOr(meta.link, task.link ?? null),
+    optionsRefused,
   }
 }
 
@@ -246,12 +251,15 @@ const withMetadata = (task: ProgressMirrorTask, metadata: object | undefined): P
   const handoffTo = textOr(meta.handoffTo, task.handoffTo ?? null)?.replace(/\s+/g, ' ').slice(0, 120)
   if (handoffTo) return stampGuessed({ ...task, status: 'completed', waiting: null, why: null, ...NO_ASK, blocked: null, handoffTo })
 
+  const { optionsRefused, ...fields } = askFields(meta, waiting, task)
+  const { optionsRefused: _wasRefused, ...keptTask } = task
   return stampGuessed({
-    ...task,
+    ...keptTask,
     handoffTo: undefined,
     waiting,
     why: whyOf(meta, waiting, task.why ?? null),
-    ...askFields(meta, waiting, task),
+    ...fields,
+    ...(optionsRefused ? { optionsRefused: true } : {}),
     blocked: blockedOf(meta.blocked, task.blocked),
   })
 }
@@ -262,10 +270,14 @@ const NO_ASK = { ask: null, options: [], command: null, link: null }
 // written: a question that stops waiting, or is answered in the agent's own window, carries
 // none, and a re-ask under a new revision gets a fresh binding, never the old one (#1500).
 // The old binding is dropped outright when the words hold no whole list, so no stale list can
-// survive a rewording through this field.
+// survive a rewording through this field. A list the agent explicitly refused binds empty to
+// the reply box instead of being guessed from the words, and the refusal is dropped with the
+// wait, so a later ask starts fresh.
 export const stampGuessed = (task: ProgressMirrorTask): ProgressMirrorTask => {
-  const { guessed: _old, ...kept } = task
-  const binding = task.waiting === 'you' && task.native === undefined ? guessBinding(questionToken(task), task.subject, task.why ?? '') : undefined
+  const { guessed: _old, optionsRefused: _refused, ...kept } = task
+  if (task.waiting !== 'you' || task.native !== undefined) return kept
+  if (task.optionsRefused === true) return { ...kept, optionsRefused: true, guessed: { producer: questionToken(task), subject: task.subject, note: task.why ?? '', options: [] } }
+  const binding = guessBinding(questionToken(task), task.subject, task.why ?? '')
   return binding === undefined ? kept : { ...kept, guessed: binding }
 }
 
@@ -401,6 +413,9 @@ const readList = (mirror: ProgressMirror, listed: readonly ListedTask[], now: nu
       blocked: status === 'completed' ? null : (known?.blocked ?? null),
       blockedBy: [...item.blockedBy],
       ...(known?.questionRevision === undefined ? {} : { questionRevision: known.questionRevision }),
+      // An explicitly refused list survives the rebuild with the task, so the re-stamp
+      // below keeps refusing it instead of guessing from the list's words (#1500).
+      ...(known?.optionsRefused === true ? { optionsRefused: true } : {}),
     }
     // The list's words are the file's words: re-stamp the binding from them, so the own
     // pane keeps its buttons under unchanged words and drops them under a hand edit, as

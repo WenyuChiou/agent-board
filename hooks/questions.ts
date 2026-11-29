@@ -698,8 +698,9 @@ const ownObservations = (mine: ProgressMirror, scopeOf: QuestionScopeOf = questi
     const text = stepWords(task).trim()
     // The task's own list, checked whole as it is kept: a refused one is kept as an empty list.
     // A task whose kind is not a choice (`ask: "confirm"`) keeps no valid list, as its block writes
-    // none; a refused one is kept as `[]` whatever the kind.
-    const checked = (task.options ?? []).length > 0 ? validOptions(task.options) ?? [] : undefined
+    // none; a refused one is kept as `[]` whatever the kind. A task with no list at all keeps
+    // none, so its record may bind from its words (#1500).
+    const checked = (task.options ?? []).length > 0 ? validOptions(task.options) ?? [] : task.optionsRefused === true ? [] : undefined
     const options = checked !== undefined && (checked.length === 0 || offersList(task.ask)) ? checked : undefined
     return { scope, session: own, index, text, words: questionWords(text), isWaiting: waitsOnYou(mine, task) && task.blocked === null, producer: questionToken(task), source: { kind: 'own', project: mine.project, task: mine.title, context: mine.context, text, agent: auto.agent, session: own, data: JSON.stringify({ task, title: mine.title, context: mine.context, sessionId: mine.sessionId, resume: mine.resume, ...(options === undefined ? {} : { options }) }) } }
   })
@@ -989,9 +990,11 @@ export const observeQuestions = (
   // A record no current row matches keeps its question in its own stored words: stamp a binding
   // from them, so a kept question whose saved source lost its list still offers the choices its
   // words hold, as on main (#1277). A binding the record already holds is never re-derived, and
-  // a frozen record is left alone. The inbox rule above still governs rows that are present.
+  // a frozen record is left alone. The inbox rule above still governs rows that are present, and
+  // an inbox-only record stays unbound once its turn is gone: its words never derive a binding
+  // of their own, only one inherited on agreement while the turn was present (#1500).
   for (const record of records) {
-    if (!record.isUnresolved || assigned.has(record.id) || record.guessed !== undefined || record.source === undefined || isFrozenQuestion(record, frozen)) continue
+    if (!record.isUnresolved || assigned.has(record.id) || record.guessed !== undefined || record.source === undefined || record.source.kind === 'inbox' || isFrozenQuestion(record, frozen)) continue
     const parts = splitStepText(record.source.text)
     const binding = guessBinding(record.id, parts.text, parts.note)
     if (binding !== undefined) record.guessed = binding
