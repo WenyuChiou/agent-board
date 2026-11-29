@@ -10115,6 +10115,34 @@ test("opencode: an explicit report naming a project moves the session's block", 
   }, { info: { directory: join(tmpdir(), 'synthetic-move-folder') } })
 })
 
+// #2044 helpers. grokCall and hermesTodo are defined further down; they are only called from test bodies.
+const blocksOf = (text, agent) => (text.match(new RegExp(String.raw`<!-- auto session=\S+ agent=${agent} `, 'g')) ?? []).length
+const ownerOf = (agent, session) => createHash('sha256').update(`${agent}:${session}`).digest('hex')
+const folderRecordOf = (f, agent, session) => JSON.parse(readFileSync(join(f.root, 'sessions', ownerOf(agent, session) + '.json'), 'utf8'))
+// The session's own block, its title, and the `## ` heading it sits under.
+const blockOf = (text, agent, session) => text.match(new RegExp(String.raw`<!-- auto session=\S+ [^\n]*owner=${ownerOf(agent, session)}[^\n]*-->[\s\S]*?<!-- /auto session=\S+ -->`))?.[0] ?? ''
+const titleOf = (text, agent, session) => blockOf(text, agent, session).match(/-->\r?\n### ([^\r\n]*)/)?.[1]
+const headingOf = (text, agent, session) => {
+  let heading
+  for (const line of text.split(/\r?\n/)) {
+    if (line.startsWith('## ')) heading = line.slice(3)
+    if (line.includes(`owner=${ownerOf(agent, session)}`)) return heading
+  }
+}
+const ownerCount = (text, agent, session) => (text.match(new RegExp(`owner=${ownerOf(agent, session)}`, 'g')) ?? []).length
+const folderOf = (agent, folder) => agent === 'grok' ? { workspaceRoot: folder } : { cwd: folder }
+const planOf = (agent, session, step, extra = {}) => agent === 'grok'
+  ? grokCall(session, [{ content: step, priority: 'low', status: 'in_progress' }], extra)
+  : hermesTodo(session, [], { tool_input: { merge: false, todos: [{ id: 'a', content: step, status: 'in_progress' }] }, extra: {}, ...extra })
+const statusOf = (f, agent, session, state, extra = {}) => {
+  const ran = f.command(['--agent-status', '--agent', agent, '--state', state], { session_id: session, ...extra })
+  assert.equal(ran.status, 0, ran.stderr)
+}
+const planEventOf = (f, agent, session, step, extra = {}) => {
+  const ran = f.command(['--plan-event', '--agent', agent], planOf(agent, session, step, extra))
+  assert.equal(ran.status, 0, ran.stderr)
+}
+
 test('#2044 a new Grok or Hermes session files under its folder, Gemini and Muse keep their heading, and a block already under the agent heading keeps it', () => fixture(f => {
   assert.equal(f.install('--apply').status, 0)
   const digestOf = folder => createHash('sha256').update(process.platform === 'win32' ? resolve(folder).toLowerCase() : resolve(folder)).digest('hex')
@@ -10149,13 +10177,18 @@ test('#2044 a new Grok or Hermes session files under its folder, Gemini and Muse
   // A session whose block was written under the agent's heading before keeps that heading.
   for (const agent of Object.keys(folders)) {
     const session = `synthetic-${agent}-old-session`
+    // A first event with no folder files under the agent's heading with the fallback title, as before.
     assert.equal(f.command(['--agent-status', '--agent', agent, '--state', 'working'], { session_id: session }).status, 0)
+    const before = readFileSync(f.progress, 'utf8')
+    assert.equal(headingOf(before, agent, session), agent, before)
+    assert.equal(titleOf(before, agent, session), `Local ${agent} task`, before)
     const later = f.command(['--agent-status', '--agent', agent, '--state', 'waiting'], { session_id: session, ...cwdOf(agent, join(tmpdir(), `synthetic-${agent}-later`)) })
     assert.equal(later.status, 0, later.stderr)
-  }
-  const after = readFileSync(f.progress, 'utf8')
-  for (const agent of Object.keys(folders)) {
-    assert.match(after, new RegExp(String.raw`^## ${agent}\r?\n<!-- auto session=\S+ agent=${agent} [^\n]*state=waiting`, 'm'), after)
+    const after = readFileSync(f.progress, 'utf8')
+    assert.equal(headingOf(after, agent, session), agent, after)
+    assert.equal(titleOf(after, agent, session), `Local ${agent} task`, after)
+    assert.match(blockOf(after, agent, session), /state=waiting/)
+    assert.equal(ownerCount(after, agent, session), 1, after)
     assert.ok(!after.includes(`synthetic-${agent}-later`), after)
   }
 }))
@@ -12539,8 +12572,11 @@ test('#2044 a Grok or Hermes event queued while the board was busy files under i
   planEventOf(f, 'grok', session, 'Grok queued step', { workspaceRoot: join(f.home, 'synthetic-grok-queued') })
   assert.deepEqual(pendingFiles(f), [])
   const after = readFileSync(f.progress, 'utf8')
-  assert.match(after, /^## synthetic-grok-queued\r?\n<!-- auto session=\S+ agent=grok [^\n]*-->\r?\n### synthetic-grok-queued\r?$/m, after)
-  assert.equal((after.match(new RegExp(`owner=${createHash('sha256').update(`grok:${session}`).digest('hex')}`, 'g')) ?? []).length, 1, after)
+  assert.equal(headingOf(after, 'grok', session), 'synthetic-grok-queued', after)
+  assert.equal(titleOf(after, 'grok', session), 'synthetic-grok-queued', after)
+  assert.equal(ownerCount(after, 'grok', session), 1, after)
+  // The plan that came after the queued status landed in the block that status opened.
+  assert.match(blockOf(after, 'grok', session), /^- \[~\] Grok queued step\r?$/m, after)
   assert.match(after, /^## hermes\r?\n<!-- auto session=\S+ agent=hermes /m, after)
   assert.ok(!after.includes('synthetic-hermes-queued') && !after.includes(f.home), after)
 }))
@@ -16094,30 +16130,20 @@ test('#2044 a Grok and a Hermes plan event with a folder and no earlier block fi
   const hermes = f.command(['--plan-event', '--agent', 'hermes'], hermesTodo('hermes-plan-folder-1', [], { tool_input: { merge: false, todos: [{ id: 'a', content: 'Hermes step', status: 'in_progress' }] }, extra: {}, cwd: join(f.home, 'synthetic-hermes-plan') }))
   assert.equal(hermes.status, 0, hermes.stderr)
   const text = readFileSync(f.progress, 'utf8')
-  assert.match(text, /^## synthetic-grok-plan\r?\n<!-- auto session=\S+ agent=grok /m, text)
-  assert.match(text, /^## synthetic-hermes-plan\r?\n<!-- auto session=\S+ agent=hermes /m, text)
+  assert.equal(headingOf(text, 'grok', 'grok-plan-folder-1'), 'synthetic-grok-plan', text)
+  assert.equal(headingOf(text, 'hermes', 'hermes-plan-folder-1'), 'synthetic-hermes-plan', text)
+  // A fresh plan block is titled by the plan's current step.
+  assert.equal(titleOf(text, 'grok', 'grok-plan-folder-1'), 'Grok step', text)
+  assert.equal(titleOf(text, 'hermes', 'hermes-plan-folder-1'), 'Hermes step', text)
   assert.ok(!/^## (?:grok|hermes)\r?$/m.test(text) && !text.includes(f.home), text)
-  // A Hermes plan event that names no folder files under the agent's own heading, never Codex's.
-  assert.equal(f.command(['--plan-event', '--agent', 'hermes'], hermesTodo('hermes-plan-nofolder-1', [], { tool_input: { merge: false, todos: [{ id: 'a', content: 'Hermes bare step', status: 'in_progress' }] }, extra: {} })).status, 0)
+  // A Grok or Hermes plan event that names no folder files under the agent's own heading, never Codex's.
+  planEventOf(f, 'grok', 'grok-plan-nofolder-1', 'Grok bare step')
+  planEventOf(f, 'hermes', 'hermes-plan-nofolder-1', 'Hermes bare step')
   const bare = readFileSync(f.progress, 'utf8')
-  assert.match(bare, /^## hermes\r?\n<!-- auto session=\S+ agent=hermes /m, bare)
+  assert.equal(headingOf(bare, 'grok', 'grok-plan-nofolder-1'), 'grok', bare)
+  assert.equal(headingOf(bare, 'hermes', 'hermes-plan-nofolder-1'), 'hermes', bare)
   assert.ok(!bare.includes('## Codex'), bare)
 }))
-
-const blocksOf = (text, agent) => (text.match(new RegExp(String.raw`<!-- auto session=\S+ agent=${agent} `, 'g')) ?? []).length
-const folderRecordOf = (f, agent, session) => JSON.parse(readFileSync(join(f.root, 'sessions', createHash('sha256').update(`${agent}:${session}`).digest('hex') + '.json'), 'utf8'))
-const folderOf = (agent, folder) => agent === 'grok' ? { workspaceRoot: folder } : { cwd: folder }
-const planOf = (agent, session, step, extra = {}) => agent === 'grok'
-  ? grokCall(session, [{ content: step, priority: 'low', status: 'in_progress' }], extra)
-  : hermesTodo(session, [], { tool_input: { merge: false, todos: [{ id: 'a', content: step, status: 'in_progress' }] }, extra: {}, ...extra })
-const statusOf = (f, agent, session, state, extra = {}) => {
-  const ran = f.command(['--agent-status', '--agent', agent, '--state', state], { session_id: session, ...extra })
-  assert.equal(ran.status, 0, ran.stderr)
-}
-const planEventOf = (f, agent, session, step, extra = {}) => {
-  const ran = f.command(['--plan-event', '--agent', agent], planOf(agent, session, step, extra))
-  assert.equal(ran.status, 0, ran.stderr)
-}
 
 test('#2044 a later Grok or Hermes event keeps the heading its block already has, whichever folder it names', () => fixture(f => {
   assert.equal(f.install('--agent', 'grok', '--apply').status, 0)
@@ -16126,25 +16152,37 @@ test('#2044 a later Grok or Hermes event keeps the heading its block already has
   for (const agent of ['grok', 'hermes']) {
     const session = `${agent}-moved-folder-1`
     const first = join(f.home, `synthetic-${agent}-first`), other = join(f.home, `synthetic-${agent}-other`)
+    const name = `synthetic-${agent}-first`
+    const stays = (digest, label) => {
+      const text = readFileSync(f.progress, 'utf8')
+      assert.equal(headingOf(text, agent, session), name, `${label}\n${text}`)
+      assert.equal(titleOf(text, agent, session), name, `${label}\n${text}`)
+      assert.equal(ownerCount(text, agent, session), 1, `${label}\n${text}`)
+      assert.ok(!text.includes(`synthetic-${agent}-other`) && !new RegExp(String.raw`^## ${agent}\r?$`, 'm').test(text), `${label}\n${text}`)
+      assert.equal(folderRecordOf(f, agent, session).folderDigest, digest, label)
+      return text
+    }
     statusOf(f, agent, session, 'working', folderOf(agent, first))
-    assert.match(readFileSync(f.progress, 'utf8'), new RegExp(String.raw`^## synthetic-${agent}-first\r?\n<!-- auto session=\S+ agent=${agent} `, 'm'))
-    // Another folder, then no folder, then a plan in the other folder: the block stays where it is.
-    statusOf(f, agent, session, 'waiting', folderOf(agent, other))
-    assert.equal(folderRecordOf(f, agent, session).folderDigest, digestOf(other))
-    statusOf(f, agent, session, 'working')
-    assert.equal(folderRecordOf(f, agent, session).folderDigest, digestOf(other))
+    stays(digestOf(first), 'status in folder A')
+    // A plan naming folder B moves nothing and, being a report, leaves the folder digest as it was.
     planEventOf(f, agent, session, `${agent} moved step`, folderOf(agent, other))
-    const text = readFileSync(f.progress, 'utf8')
-    assert.equal(blocksOf(text, agent), 1, text)
-    assert.match(text, new RegExp(String.raw`^## synthetic-${agent}-first\r?\n<!-- auto session=\S+ agent=${agent} [^\n]*-->\r?\n### synthetic-${agent}-first\r?$`, 'm'), text)
-    assert.ok(!text.includes(`synthetic-${agent}-other`) && !new RegExp(String.raw`^## ${agent}\r?$`, 'm').test(text), text)
-    // A block written under the agent's heading (no folder at first) keeps it when a plan names a folder.
+    assert.match(stays(digestOf(first), 'plan in folder B'), new RegExp(String.raw`^- \[~\] ${agent} moved step\r?$`, 'm'))
+    // A status naming folder B keeps the heading and title; only the private digest follows the folder.
+    statusOf(f, agent, session, 'waiting', folderOf(agent, other))
+    stays(digestOf(other), 'status in folder B')
+    // A status naming no folder keeps all of it.
+    statusOf(f, agent, session, 'working')
+    stays(digestOf(other), 'status with no folder')
+    // A block written under the agent's heading (no folder at first) keeps it when a plan names a folder;
+    // the plan's step replaces only the fallback title, as for every agent.
     const old = `${agent}-plan-old-1`
     statusOf(f, agent, old, 'working')
+    assert.equal(headingOf(readFileSync(f.progress, 'utf8'), agent, old), agent)
     planEventOf(f, agent, old, `${agent} old step`, folderOf(agent, join(f.home, `synthetic-${agent}-late`)))
     const after = readFileSync(f.progress, 'utf8')
-    assert.match(after, new RegExp(String.raw`^## ${agent}\r?\n<!-- auto session=\S+ agent=${agent} `, 'm'), after)
-    assert.equal(blocksOf(after, agent), 2, after)
+    assert.equal(headingOf(after, agent, old), agent, after)
+    assert.equal(titleOf(after, agent, old), `${agent} old step`, after)
+    assert.equal(ownerCount(after, agent, old), 1, after)
     assert.ok(!after.includes(`synthetic-${agent}-late`), after)
   }
   assert.ok(!readFileSync(f.progress, 'utf8').includes(f.home))
@@ -16162,11 +16200,16 @@ test('#2044 a Grok or Hermes status event and plan event in either order leave o
     const text = readFileSync(f.progress, 'utf8')
     const name = `synthetic-${agent}-order`
     assert.equal(text.split(/\r?\n/).filter(line => line === `## ${name}`).length, 1, text)
-    assert.equal(blocksOf(text, agent), 2, text)
+    for (const session of [`${agent}-status-first-1`, `${agent}-plan-first-1`]) {
+      assert.equal(headingOf(text, agent, session), name, text)
+      assert.equal(ownerCount(text, agent, session), 1, text)
+    }
     // Status first: the folder's name is the title, and the plan does not replace it.
-    assert.match(text, new RegExp(String.raw`<!-- auto session=\S+ agent=${agent} [^\n]*state=working[^\n]*-->\r?\n### ${name}\r?$`, 'm'), text)
-    // Plan first: the plan's step is the title, and the status event keeps it.
-    assert.match(text, new RegExp(String.raw`<!-- auto session=\S+ agent=${agent} [^\n]*state=waiting[^\n]*-->\r?\n### ${agent} plan-first step\r?$`, 'm'), text)
+    assert.equal(titleOf(text, agent, `${agent}-status-first-1`), name, text)
+    assert.match(blockOf(text, agent, `${agent}-status-first-1`), new RegExp(String.raw`^- \[~\] ${agent} status-first step\r?$`, 'm'))
+    // Plan first: the plan's step is the title, the status event keeps it and adds the folder digest.
+    assert.equal(titleOf(text, agent, `${agent}-plan-first-1`), `${agent} plan-first step`, text)
+    assert.match(blockOf(text, agent, `${agent}-plan-first-1`), /state=waiting/)
     assert.ok(typeof folderRecordOf(f, agent, `${agent}-plan-first-1`).folderDigest === 'string')
   }
   assert.ok(!/^## (?:grok|hermes)\r?$/m.test(readFileSync(f.progress, 'utf8')))
@@ -16181,10 +16224,13 @@ test('#2044 two Grok sessions and a Hermes session in one folder share one folde
   statusOf(f, 'hermes', 'hermes-shared-1', 'working', folderOf('hermes', folder))
   const text = readFileSync(f.progress, 'utf8')
   assert.equal(text.split(/\r?\n/).filter(line => line === '## synthetic-shared-project').length, 1, text)
+  for (const [agent, session] of [['grok', 'grok-shared-1'], ['grok', 'grok-shared-2'], ['hermes', 'hermes-shared-1']]) {
+    assert.equal(headingOf(text, agent, session), 'synthetic-shared-project', text)
+    assert.equal(ownerCount(text, agent, session), 1, text)
+  }
   assert.equal(blocksOf(text, 'grok'), 2, text)
   assert.equal(blocksOf(text, 'hermes'), 1, text)
-  assert.ok(text.includes(firstBlock), text)
-  assert.equal(new Set(text.match(/owner=[a-f0-9]{64}/g)).size, 3, text)
+  assert.equal(blockOf(text, 'grok', 'grok-shared-1'), firstBlock, text)
 }))
 
 test('#922 a plan event keeps the project of an existing block', () => fixture(f => {
