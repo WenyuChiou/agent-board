@@ -6503,6 +6503,12 @@ test('a Codex window whose prompt names a server command is still a window (#190
     { pid: 53, started: at, name: 'codex.exe', argv: 'codex -c "notes=app-server" "read the logs"' },
     { pid: 54, started: at, name: 'codex.exe', argv: 'codex resume --last "compare app-server and mcp-server"' },
     { pid: 55, started: at, name: 'codex.exe', argv: 'codex "say \\"app-server\\" twice"' },
+    // Two quotes inside a quoted part: CommandLineToArgvW reads `"app-server"""` as `app-server"` and `"say ""app-server"" twice"`
+    // as `say "app-server` and `twice`, both prompts (#1990 review, codex_859).
+    { pid: 56, started: at, name: 'codex.exe', argv: 'codex.exe "app-server"""' },
+    { pid: 57, started: at, name: 'codex.exe', argv: 'codex.exe "exec-server"""' },
+    { pid: 58, started: at, name: 'codex.exe', argv: 'codex.exe "mcp-server"""' },
+    { pid: 59, started: at, name: 'codex.exe', argv: 'codex.exe "say ""app-server"" twice"' },
   ]
   for (const row of windows) assert.deepEqual(terminalClients([row], 'win32'), { clients: [`${row.pid}:${at}`], isUnsure: false }, row.argv)
   // The same on Linux, whose command line quotes an argument holding a space.

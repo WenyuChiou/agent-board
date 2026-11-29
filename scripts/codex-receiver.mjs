@@ -69,10 +69,11 @@ const SERVER_ANYWHERE = /(?:^|[\s"])(?:app|exec|mcp)-server(?=\s|"|$)/
 // flag, is one argument.
 const VALUE_FLAGS = new Set(['-c', '--config', '--enable', '--disable', '-i', '--image', '-m', '--model', '--local-provider', '-p', '--profile', '-s', '--sandbox', '-a', '--ask-for-approval', '-C', '--cd', '--add-dir'])
 // The arguments of a command line, each with its quotes taken off. On Windows they are read as CommandLineToArgvW reads them: the
-// program runs to the next space, or to its closing quote; after it, a quote opens or closes a quoted part, and backslashes count
-// only before a quote (2n of them and a quote: n backslashes, the quote opens or closes; 2n + 1:
-// n backslashes and a plain quote), so `-c k=\"v\" exec-server` is three arguments (#1990 review). The Linux reader writes each
-// argument that holds a space or a quote inside quotes, with its own quotes turned to `'`, so there a quote only opens or closes.
+// program runs to the next space, or to its closing quote; after it, a quote opens or closes a quoted part, two quotes inside one
+// are a plain quote that also closes it (`"app-server"""` is `app-server"`), and backslashes count only before a quote (2n of
+// them and a quote: n backslashes, the quote opens or closes; 2n + 1: n backslashes and a plain quote), so `-c k=\"v\"
+// exec-server` is three arguments (#1990 review). The Linux reader writes each argument that holds a space or a quote inside
+// quotes, with its own quotes turned to `'`, so there a quote only opens or closes.
 const argumentsOf = (argv, isWindows) => {
   const line = String(argv), args = []
   const isSpace = at => line[at] === ' ' || line[at] === '\t'
@@ -100,6 +101,8 @@ const argumentsOf = (argv, isWindows) => {
         continue
       }
       if (line[at] === '"') {
+        // Two quotes inside a quoted part are one plain quote, and the quoted part ends there, as CommandLineToArgvW reads them.
+        if (isWindows && isQuoted && line[at + 1] === '"') { one += '"'; at += 2; isQuoted = false; continue }
         isQuoted = !isQuoted
         at += 1
         continue
