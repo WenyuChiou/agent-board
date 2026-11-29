@@ -9053,6 +9053,7 @@ export const LINES = [
 "var reporterPs1 = () => powershellReporter(false);",
 "",
 "// hooks/messaging.ts",
+"var HOLD_REASONS = [\"watching\", \"cannot-tell\", \"busy\"];",
 "var ROUTE_LINES = [\"now\", \"afterWait\", \"stepEnd\", \"nextTurn\", \"chatOpen\", \"reopen\", \"none\"];",
 "var STORED_LINE_OF = {",
 "  now: \"now\",",

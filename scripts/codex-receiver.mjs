@@ -440,7 +440,7 @@ export const startCodexReceiver = ({
     if (q.noneEpoch !== q.epoch) { restart(thread); q.noneEpoch = q.epoch }
   }
   const quietOf = thread => {
-    if (!quiet.has(thread)) quiet.set(thread, { since: null, last: null, marker: undefined, epoch: 0, sampling: null, delay: null, isIdle: false, noneEpoch: null, lookedAt: null, looked: null, isLooking: false, peeking: null })
+    if (!quiet.has(thread)) quiet.set(thread, { since: null, last: null, marker: undefined, epoch: 0, sampling: null, delay: null, isIdle: false, noneEpoch: null, lookedAt: null, looked: null, isLooking: false, peeking: null, isDelayUnknown: false })
     return quiet.get(thread)
   }
   // Something happened that the stretch cannot span: it starts again at a later look.
@@ -516,6 +516,8 @@ export const startCodexReceiver = ({
       if (q.last !== null && at - q.last > 2 * watchTickMs) q.since = null
       q.last = at
       if (delay !== null) q.delay = Math.max(q.delay ?? 0, delay)
+      // What the poll says while the message is held (#1511): an idle thread whose unload delay this look could not read.
+      if (seen?.status === 'idle') q.isDelayUnknown = delay === null
       const hasMarker = typeof seen?.marker === 'number' || typeof seen?.marker === 'string'
       // An ephemeral thread (a short one the daemon closes by itself) is never a person's.
       if (seen?.status !== 'idle' || seen.isEphemeral || delay === null || !hasMarker || q.epoch !== epoch || subs.get(thread)?.mayBeSubscribed === true || !listing.set.has(thread)) { q.since = null; return }
@@ -1006,7 +1008,13 @@ export const startCodexReceiver = ({
       one.receiver = await client.attach({
         agent: 'codex', session: thread, scope: 'session', turn: 'session', surface: SURFACE, unclaimed: true, marksStart: true, pollMs, verify, onError,
         // Nobody attached, or busy, is not a refusal: the lease stays alive and the message waits in the board, unclaimed.
-        canReceive: async () => !state.pending && one.deliveries === 0 && !sub.isInUse && await isReady(thread),
+        // Why it holds goes on the poll (#1511): busy while a delivery or a start is under way; cannot-tell when the daemon gives no
+        // unload delay and the long route needs one; watching otherwise (not yet read idle with a person on it, or the wait not over).
+        canReceive: async () => {
+          if (state.pending || one.deliveries !== 0 || sub.isInUse) return 'busy'
+          if (await isReady(thread)) return true
+          return !canTell || holdOf(thread) !== null && quiet.get(thread)?.isDelayUnknown === true ? 'cannot-tell' : 'watching'
+        },
         deliver: async (message, accepted, begin, unsent, starting) => {
           // The claim is held until a person has the thread open and it reads idle: a turn that began after the board's poll, or
           // one this connection has not heard of yet (the thread is read fresh right before the start), keeps the message waiting
