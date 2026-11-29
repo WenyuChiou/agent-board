@@ -139,7 +139,8 @@ export const routeText = (line: RouteLine, canSend: boolean, agent: string, s: S
     : line === 'nextTurn' ? s.serveNextTurnHint(name)
     : line === 'chatOpen' ? s.serveNextOpenHint
     // The Codex desktop app receiver runs the turn only once the app has let go of the conversation (#557): its card says so.
-    : line === 'reopen' ? (agent === 'codex' && surface === SURFACE_IDS.codexApp ? s.serveLineReopenCodexApp : s.serveLineReopen(name))
+    // An OpenClaw chat that is open does not show a background turn until it is opened again (#2039).
+    : line === 'reopen' ? (agent === 'codex' && surface === SURFACE_IDS.codexApp ? s.serveLineReopenCodexApp : agent === 'openclaw' ? s.serveLineReopenOpenClaw : s.serveLineReopen(name))
     : s.serveLineNone(name)
   return canSend || line === 'none' ? text : `${text} ${s.serveLineUnrecorded}`
 }

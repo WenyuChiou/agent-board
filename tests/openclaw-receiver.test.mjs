@@ -249,7 +249,7 @@ test('a session that turns working or leaves the list after the starting receipt
     try {
       await app.tick()
       const cb = callbacks()
-      cb.starting = async () => { cb.said.push('starting'); if (name === 'working') state.set(SESSION, 'working'); else list([]) }
+      cb.starting = async () => { cb.said.push('starting'); if (name === 'working') state.set(SESSION, 'working'); else { list([]); await app.tick() } }
       assert.equal(await deliverWith(client.attached.get(SESSION), cb), undefined, name)
       assert.deepEqual(cb.said, ['starting', 'unsent'], name)
       assert.equal(w.calls().length, 0, name)

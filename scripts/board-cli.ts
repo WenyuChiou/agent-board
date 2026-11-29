@@ -18,7 +18,7 @@ import { appendFileSync, chmodSync, closeSync, existsSync, fstatSync, fsyncSync,
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { workspaceDigest } from './folder-identity'
 import { homedir, tmpdir } from 'node:os'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { HISTORY_DAYS, historyDaysOf, settingsPath, sweepHistory } from '../hooks/history'
 import { boardLanguage, isLanguageOverridden, settingsLangOf, withBoardSettings } from '../hooks/board-settings'
 import type { SettingsLang } from '../hooks/board-settings'
@@ -79,6 +79,8 @@ import { codexSignal, isStrongRun, runLookupId } from '../hooks/runs'
 import { findSessionFile, readSessionFolder, readSessionMeta } from './codex-history'
 import { CODEX_APP_ORIGINATOR } from './codex-app-receiver'
 import type { CodexAppSession } from './codex-app-receiver'
+import { onPath } from './background-resume'
+import type { OpenclawSession } from './openclaw-receiver'
 import { runMcp } from './board-mcp'
 import { createSettingsAgents } from './settings-agents'
 
@@ -2468,6 +2470,38 @@ const codexAppSessions = (path: string): (() => CodexAppSession[]) | undefined =
     }))
   }
 }
+// The OpenClaw terminal receiver (#2039). Its program: AGENT_BOARD_OPENCLAW_BIN when it names one by full path (set to
+// anything else, it turns the receiver off), else the one on PATH. On Windows npm installs a .cmd, which only a shell runs,
+// so the package's own script beside it is run by Node instead. A test run finds none unless it names its own.
+const openclawExecutable = (): string | null => {
+  const given = process.env.AGENT_BOARD_OPENCLAW_BIN
+  if (given !== undefined) return isAbsolute(given) && isRegularFile(given) ? given : null
+  if (process.env.AGENT_BOARD_TEST_PID !== undefined) return null
+  if (process.platform !== 'win32') return onPath('openclaw', [''])
+  const exe = onPath('openclaw', ['.exe'])
+  if (exe !== null) return exe
+  const cmd = onPath('openclaw', ['.cmd'])
+  const script = cmd === null ? null : join(dirname(cmd), 'node_modules', 'openclaw', 'openclaw.mjs')
+  return script !== null && isRegularFile(script) ? script : null
+}
+// The OpenClaw state folder its transcripts are in: `--openclaw-dir`, else OPENCLAW_STATE_DIR, else ~/.openclaw (a test run
+// looks only in one it names). Only a folder `--openclaw-dir` names is handed on to the runs.
+const openclawHome = (): string | null => {
+  const given = flag('--openclaw-dir') ?? process.env.OPENCLAW_STATE_DIR
+  if (given) return resolve(given)
+  return process.env.AGENT_BOARD_TEST_PID === undefined ? join(homedir(), '.openclaw') : null
+}
+// The OpenClaw sessions the board has not read as ended, each with the workspace folder its turns run in.
+const openclawSessions = (path: string) => (): OpenclawSession[] =>
+  parseProgress(readFileSync(path, 'utf8')).flatMap(project => project.tasks.flatMap(task => {
+    const auto = task.auto
+    return auto?.agent === 'openclaw' && auto.state !== 'ended' && auto.dir ? [{ id: auto.resume ?? auto.session, dir: auto.dir }] : []
+  }))
+const openclawReceiverOptions = (path: string): { sessions: () => OpenclawSession[]; executable: string | null; home: string; stateDir?: string } | undefined => {
+  const home = openclawHome()
+  if (home === null) return undefined
+  return { sessions: openclawSessions(path), executable: openclawExecutable(), home, ...(flag('--openclaw-dir') ? { stateDir: resolve(flag('--openclaw-dir') as string) } : {}) }
+}
 // The detached Windows child reports startup failures through a private file too; redirecting
 // its standard handles would make Start-Process inherit the caller's extra pipes again.
 const serveChildError = (message: string): void => {
@@ -2540,6 +2574,7 @@ const serveChild = (): void => {
         // Only a home `--codex-dir` names is handed on: without it the run keeps the CODEX_HOME of this environment, or none.
         ...(flag('--codex-dir') ? { appHome: resolve(flag('--codex-dir') as string) } : {}),
       },
+      ...(() => { const openclaw = openclawReceiverOptions(path); return openclaw === undefined ? {} : { openclaw } })(),
       reports: (isFresh = true) => {
         // A page snapshot follows its synchronous view read. Handoff requests
         // still read current bytes instead of accepting an older page's baseline.

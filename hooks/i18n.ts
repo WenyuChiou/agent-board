@@ -1071,6 +1071,7 @@ export const ZH_TW = {
   serveLineStepEnd: (agent: string): string => `${agent} 正在工作，這一步結束後會收到。`,
   serveLineReopen: (agent: string): string => `傳送會在背景執行這一輪；打開 ${agent} 視窗就能看到。`,
   serveLineReopenCodexApp: 'Codex app 完全結束後（只關視窗不算），傳送會在背景執行這一輪；在那之前回覆會在這裡等。之後在 Codex 打開這段對話就能看到。',
+  serveLineReopenOpenClaw: '傳送會在背景於這個 OpenClaw 對話執行這一輪；重新打開對話後就能看到。',
   serveReopenRunning: (agent: string): string => `正在背景執行這一輪；打開 ${agent} 視窗就能看到。`,
   serveReopenWaitingCodexApp: '在這裡等：Codex app 完全結束後（只關視窗不算），就會在背景執行這一輪。app 一直開著超過 30 分鐘，這則回覆就不會送出。',
   serveReopenDone: (agent: string): string => `已在背景執行這一輪；打開 ${agent} 視窗就能看到。`,

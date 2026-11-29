@@ -1031,6 +1031,7 @@ export const EN: Strings = {
   serveLineStepEnd: (agent: string): string => `${agent} is working. It gets this when this step ends.`,
   serveLineReopen: (agent: string): string => `Sending runs the turn in the background; open ${agent}'s window to see it there.`,
   serveLineReopenCodexApp: 'Sending runs this turn in the background once the Codex app is fully quit (closing its window is not enough); until then the reply waits here. Open the conversation in Codex afterwards to see it.',
+  serveLineReopenOpenClaw: 'Sending runs the turn in the background in this OpenClaw session; it shows in the chat once you open the chat again.',
   serveReopenRunning: (agent: string): string => `Running the turn in the background; open ${agent}'s window to see it there.`,
   serveReopenWaitingCodexApp: 'Waiting here: the turn runs in the background once the Codex app is fully quit (closing its window is not enough). If the app stays open for 30 minutes, the reply is not sent.',
   serveReopenDone: (agent: string): string => `Turn ran in the background; open ${agent}'s window to see it there.`,
