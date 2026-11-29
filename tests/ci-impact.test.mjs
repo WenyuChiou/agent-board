@@ -1602,16 +1602,13 @@ test('every board file\'s budget holds 1.3x its slowest recorded Windows time, b
   // The files over their line when the check came in, each until the issue that finds what made it slower lands. The list
   // only shrinks: a file back under its line fails here until it is taken out, and a file not listed fails when it is over.
   const KNOWN_OVER = {
-    'tests/antigravity-wake.test.mjs': '#1957, no time recorded yet',
-    'tests/approvals.test.mjs': '#1957',
-    'tests/codex-fallback.test.mjs': '#1957',
-    'tests/merge-check.test.mjs': '#1957',
-    'tests/page-one-use-open.test.mjs': '#1957, no time recorded yet',
-    'tests/settings-agents.test.mjs': '#1957',
-    'tests/settings-symlink.test.mjs': '#1957',
-    'tests/setup-guidance.test.mjs': '#1957',
-    'tests/setup-sidecar.test.mjs': '#1957',
-    'tests/setup-terminal.test.mjs': '#1957',
+    'tests/codex-fallback.test.mjs': '#2006',
+    'tests/merge-check.test.mjs': '#2007',
+    'tests/settings-agents.test.mjs': '#2008',
+    'tests/settings-symlink.test.mjs': '#2009',
+    'tests/setup-guidance.test.mjs': '#2010',
+    'tests/setup-sidecar.test.mjs': '#2011',
+    'tests/setup-terminal.test.mjs': '#2012',
   }
   const unlisted = result.errors.filter(error => !(overOf(error) in KNOWN_OVER))
   assert.deepEqual(unlisted, [], 'refresh the slowest times with scripts/ci-test-times.mjs --slowest, then fix what made a file slower:\n' + unlisted.join('\n'))

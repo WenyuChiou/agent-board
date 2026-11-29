@@ -174,7 +174,7 @@ export const BOARD_FILE_BUDGETS_MS = Object.freeze({
   'tests/setup-terminal.test.mjs': 140_000, // slowest 73.4 s
   // Over the 42 s line (70%) of the 60 s default: up to 47.1 s on Windows Node 24 on #1709, which does not touch it, and
   // 42.5 s on main (run 44464805292); main's Node 22 runs report up to 46.0 s (#1715).
-  'tests/approvals.test.mjs': 90_000, // slowest 47.1 s
+  'tests/approvals.test.mjs': 90_000, // slowest 46.6 s after #1957 (run 46104497226)
   // Grew with #1339's lock tests (several wait out the 2 s bounded lock wait): 43.4 s on Windows Node 24 (run 43190652904).
   'tests/settings-symlink.test.mjs': 85_000, // slowest 43.4 s
   // New with #1366 and self-parted since its round 18, so this is one part's share. The whole file took 164.0 s on
