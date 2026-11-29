@@ -34,6 +34,8 @@ import type { IdleWatch } from './board-idle'
 import type { BoardWatch, WatchFn } from './board-watch'
 import { startCodexReceiver } from './codex-receiver.mjs'
 import { startCodexAppReceiver } from './codex-app-receiver'
+import { startOpenclawReceiver } from './openclaw-receiver'
+import type { OpenclawSession } from './openclaw-receiver'
 import type { CodexAppSession } from './codex-app-receiver'
 import { setupAgents } from './setup-discovery.mjs'
 import { repoLookup } from './repo-lookup'
@@ -57,6 +59,9 @@ export type ServeOptions = {
   // receiver that runs their next turn in the background once the app has let go of them (#557); none, no such receiver.
   // appHome: the Codex home `--codex-dir` named, where they were found, which those runs read too.
   codex?: { threads: () => string[]; executable: string | null; unloadMs?: number; clients?: () => Promise<unknown[]>; appSessions?: () => CodexAppSession[]; appHome?: string }
+  // The OpenClaw terminal receiver (#2039): the sessions the board lists, the OpenClaw program by full path (none: no
+  // receiver), the state folder its transcripts are in, and the one to hand its runs when the board was given one.
+  openclaw?: { sessions: () => OpenclawSession[]; executable: string | null; home: string; stateDir?: string }
   reports?: (isFresh?: boolean) => ProgressBinding[]
   s: Strings
   port: number
@@ -711,7 +716,8 @@ export const startServer = (o: ServeOptions): void => {
 
   let codexReceiver: ReturnType<typeof startCodexReceiver> | null = null
   let codexAppReceiver: ReturnType<typeof startCodexAppReceiver> | null = null
-  const isBusySending = (): boolean => sending.size > 0 || (codexReceiver?.sending() ?? 0) > 0 || (codexAppReceiver?.sending() ?? 0) > 0
+  let openclawReceiver: ReturnType<typeof startOpenclawReceiver> | null = null
+  const isBusySending = (): boolean => sending.size > 0 || (codexReceiver?.sending() ?? 0) > 0 || (codexAppReceiver?.sending() ?? 0) > 0 || (openclawReceiver?.sending() ?? 0) > 0
 
   const closeNonServer = (): void => {
     // A lock a scanner holds for a moment must not stop the page from closing; the next start recovers the pid once this process is gone.
@@ -751,6 +757,7 @@ export const startServer = (o: ServeOptions): void => {
     isStopping = true
     // The Codex desktop app receiver lets go of its board connections; a turn it already started runs on in Codex.
     codexAppReceiver?.kill()
+    openclawReceiver?.kill()
     for (const id of [...approvals.keys()]) settleApproval(id, null)
     for (const one of approvals.values()) one.timers.forEach(clearTimeout)
     approvals.clear()
@@ -1104,7 +1111,7 @@ export const startServer = (o: ServeOptions): void => {
       // hidden still can; before any host asked, the page that is open is enough.
       if (url.pathname === '/api/ping' && !isLan) {
         if (!isClientToken) return json(res, 403, {})
-        return json(res, 200, { ...o.ping, sending: [...sending].filter(one => !one.startsWith('card:')).length + (codexReceiver?.sending() ?? 0) + (codexAppReceiver?.sending() ?? 0), pageAgo: pageAgo(Date.now()), wantsKeyedPage: o.open !== undefined && !isApprovalOff && (hasAsked || isUserOff || isSwitchWanted) && !hasLiveSecret(Date.now()) })
+        return json(res, 200, { ...o.ping, sending: [...sending].filter(one => !one.startsWith('card:')).length + (codexReceiver?.sending() ?? 0) + (codexAppReceiver?.sending() ?? 0) + (openclawReceiver?.sending() ?? 0), pageAgo: pageAgo(Date.now()), wantsKeyedPage: o.open !== undefined && !isApprovalOff && (hasAsked || isUserOff || isSwitchWanted) && !hasLiveSecret(Date.now()) })
       }
       return json(res, 404, {})
     }
@@ -1584,6 +1591,14 @@ export const startServer = (o: ServeOptions): void => {
         })
         process.once('exit', () => codexAppReceiver?.kill())
       }
+    }
+    if (o.openclaw?.executable) {
+      const { sessions, executable, home, stateDir } = o.openclaw
+      openclawReceiver = startOpenclawReceiver({
+        boardUrl: url, executable, sessions, openclawHome: home, ...(stateDir === undefined ? {} : { stateDir }),
+        stateOf: id => sessionState(o.view(), 'openclaw', id),
+      })
+      process.once('exit', () => openclawReceiver?.kill())
     }
     // The idle timer starts only once the server is listening: a listen failure
     // throws before this point, and a timer made earlier would keep the failed

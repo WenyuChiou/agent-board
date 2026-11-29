@@ -208,6 +208,7 @@ or calls a vendor API directly:
 | Cursor (`cursor-agent`) | Planned (`#1403`) | Pending vendor terms review, receiver wiring, and dated live record. |
 | Grok Build (`grok`) | Planned (`#1404`) | Pending vendor terms review, receiver wiring, and dated live record (separate from `--allow-resume`). |
 | Hermes Agent (`hermes`) | Planned (`#233`) | Pending vendor terms review, receiver wiring, and dated live record. |
+| OpenClaw (`openclaw chat`) | Implemented (`#2039`) | `scripts/openclaw-receiver.ts` runs `openclaw agent --session-id <id> --message-file <file>` on an idle session (no `--local`: OpenClaw picks the Gateway or its embedded runtime; no `--json`). While a chat turn holds the session's transcript lock (`<state dir>/agents/<agent>/sessions/<id>.jsonl.lock`, its process alive) it runs nothing and takes the message again 10 s later; a run that fails, OpenClaw's own lock timeout included, is `uncertain` and never runs again. An open chat shows the turn once it is opened again. Through a running Gateway, a session started before OpenClaw's daily reset (4 AM local) moves to a new session on its next turn, a board answer included: the old row reads `ended` and the answer lands in a fresh session without the earlier turns (OpenClaw's own rule; the embedded runtime does not). Record: the 2026-11-29 spike; the board's own dated live run is still to come. |
 
 ## Antigravity sidecar (#1396)
 
@@ -677,6 +678,7 @@ Generated from receiver records by `node scripts/messaging-matrix.mjs --write`. 
 | Hermes Agent | Chat Gateway | 4 | &#91;P5&#93; | Proposed | Not tested | None | None | None | None |
 | Hermes Agent | CLI | 4 | &#91;P5&#93; | Proposed | Not tested | None | None | None | None |
 | Muse Code | CLI | 3 | Unknown | Implemented | Not tested | [hooks/receivers/hook-mailbox-muse.ts](../hooks/receivers/hook-mailbox-muse.ts) | nextTurn · no live note | nextTurn · no live note | none · no live note |
+| OpenClaw | CLI | 2 | Unknown | Implemented | Earlier run, not counted: [docs/validation/2026-11-29-openclaw-session-id-spike.md](../docs/validation/2026-11-29-openclaw-session-id-spike.md) | [hooks/receivers/openclaw.ts](../hooks/receivers/openclaw.ts) | reopen · [docs/validation/2026-11-29-openclaw-session-id-spike.md](../docs/validation/2026-11-29-openclaw-session-id-spike.md) | none · no live note | none · no live note |
 | OpenClaw | Desktop Control UI | 4 | &#91;P5&#93; | Proposed | Not tested | None | None | None | None |
 | OpenClaw | Gateway | 4 | &#91;P5&#93; | Proposed | Not tested | None | None | None | None |
 | OpenClaw | WebChat | 4 | &#91;P5&#93; | Proposed | Not tested | None | None | None | None |
