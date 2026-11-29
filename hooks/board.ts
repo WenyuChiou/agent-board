@@ -346,7 +346,6 @@ export const boardText = (view: View, pending: readonly PendingTurn[], s: String
   if (view.details) lines.push(c('quiet', view.details), '')
 
   const asks = asksOf(view, pending, s, project => project, agent => agentLabel(agent, s))
-  const recentQuestions = view.recent.filter(item => (item.questions?.length ?? 0) > 0)
   for (const [title, items] of [[s.sectionQuestionReminders, view.reminder ?? []], [s.sectionOlderQuestions, view.older ?? []]] as const) {
     if (items.length === 0) continue
     const isOpen = o.isIdleOpen || o.isQuestionsOpen
@@ -400,10 +399,10 @@ export const boardText = (view: View, pending: readonly PendingTurn[], s: String
     lines.push('')
   }
 
-  if (recentQuestions.length > 0) {
+  if (view.recent.length > 0) {
     lines.push(c('done', s.sectionRecent))
-    for (const item of recentQuestions) {
-      lines.push(`  ${cut(`${item.project} › ${item.title} · ${item.when}`, o.width - 4)}`)
+    for (const item of view.recent) {
+      lines.push(`  ${cut(`${item.project} › ${item.title}${item.when ? ` · ${item.when}` : ''}`, o.width - 4)}`)
       for (const question of item.questions ?? []) lines.push(`    ${cut(`${question.text}${question.note ? ` — ${question.note}` : ''}`, o.width - 6)}`)
     }
     lines.push('')
@@ -773,6 +772,12 @@ export const guardStep = (ref: StepRef, items: readonly BoardItem[]): StepRef =>
   const lines = [...new Set(items.flatMap(one => one.type === 'row' && one.row.project === ref.project && one.row.stepTask?.expected === expected ? [one.row.stepTask.line >= 0 ? one.row.stepTask.line : one.row.stepLines?.[0] ?? -1] : []))].sort((a, b) => a - b)
   return { ...ref, guard: { task: item.row.stepTask, steps: item.row.stepLines ?? [], lines } }
 }
+
+// The native pane draws from the view itself, not from board items: its press takes the same
+// draw-time proof from the rows it drew, so a queued write refuses a moved step instead of
+// ticking an identical twin now on the drawn line (#1228).
+export const guardViewStep = (ref: StepRef, view: View): StepRef =>
+  guardStep(ref, [...view.due, ...view.active, ...view.groups.flatMap(group => group.rows), ...view.idle, ...view.stopped, ...(view.recentAsking ?? [])].map(row => ({ type: 'row' as const, key: `row:${row.key}`, row })))
 
 // What each key does on the selected line, so the footer lists only keys that do something.
 export const answersOf = (ask: WaitingItem, s: Strings): string[] =>
