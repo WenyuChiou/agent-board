@@ -1713,6 +1713,21 @@ const heldConnection = async (board, dir, session = 'held-session') => {
   return { registered, credentials: { connection: registered.id, secret: registered.secret, turn: 'turn1' } }
 }
 const publishedOf = async (board, id) => (await board.call('/api/board')).body.messaging.connections.find(one => one.id === id)
+// Each renewal of the connection's lease is one poll, known by its new expiry. From the first poll that gives the reason, every
+// later one must give it too, until `count` polls in a row have; a poll with any other reason, or none, fails at once.
+const reasonOnEveryPoll = async (board, id, reason, count = 3) => {
+  const polls = new Map()
+  await waitFor(async () => {
+    const one = await publishedOf(board, id)
+    if (one === undefined) return false
+    if (!polls.has(one.expires)) polls.set(one.expires, one.reason)
+    const said = [...polls.values()], from = said.indexOf(reason)
+    if (from < 0) return false
+    const since = said.slice(from)
+    assert.ok(since.every(each => each === reason), `a poll after the first ${reason} said ${JSON.stringify(since)}`)
+    return since.length >= count
+  })
+}
 
 test('a poll\'s reason shows on the published connection and clears on the next poll with receive true', async () => fixture(async (board, dir) => {
   const { registered, credentials } = await heldConnection(board, dir)
@@ -7356,13 +7371,8 @@ test('a Codex daemon whose unload delay cannot be read reports cannot-tell on ev
     const connection = await codexConnection(board, codexThread)
     // The process list cannot be read, so the message waits on the long route, which needs the unload delay.
     assert.equal(await codexSend(board, connection), 200)
-    // Each poll renews the lease: three renewals in a row, each with the reason said again.
-    const seen = new Set()
-    await waitFor(async () => {
-      const one = await publishedOf(board, connection.id)
-      if (one?.reason === 'cannot-tell') seen.add(one.expires)
-      return seen.size >= 3
-    })
+    // Each poll renews the lease: from the first that says cannot-tell, three renewals in a row, and every one says it again.
+    await reasonOnEveryPoll(board, connection.id, 'cannot-tell')
     assert.deepEqual([codexStarts(daemon), (await codexMessage(board, 'AB-CX-001')).status], [0, 'queued'])
     // The receiver tells the page once per daemon connection, and the page writes it to its log.
     assert.equal(board.stderr().split('UNLOAD_DELAY_UNKNOWN').length - 1, 1)
@@ -7819,13 +7829,8 @@ test('a Codex daemon too old to unload a thread says cannot-tell on every poll w
   try {
     const connection = await codexConnection(board)
     assert.equal(await codexSend(board, connection), 200)
-    // Each poll renews the lease: three renewals in a row, each with the reason said again.
-    const seen = new Set()
-    await waitFor(async () => {
-      const one = await publishedOf(board, connection.id)
-      if (one?.reason === 'cannot-tell') seen.add(one.expires)
-      return seen.size >= 3
-    })
+    // Each poll renews the lease: from the first that says cannot-tell, three renewals in a row, and every one says it again.
+    await reasonOnEveryPoll(board, connection.id, 'cannot-tell')
     assert.deepEqual([(await codexMessage(board, 'AB-CX-001')).status, codexStarts(daemon)], ['queued', 0])
   } finally { await receiver.close() }
 }))
