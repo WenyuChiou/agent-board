@@ -5,6 +5,9 @@ import { closeSync, fstatSync, openSync, readdirSync, readFileSync, readSync, re
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 
 type Json = Record<string, unknown>
+// The version a Codex names in its answer to `initialize` (`codex_cli_rs/0.169.0 (…)`), or null when it names none, read as
+// daemonVersionOf in scripts/codex-receiver.mjs reads it (#2038). Kept here so this module does not pull the receiver in.
+const codexVersionOf = (answer: Json): string | null => /\/(\d+\.\d+\.\d+)/.exec(String(answer.userAgent ?? ''))?.[1] ?? null
 type Hook = { key: string; currentHash: string; sourcePath: string; eventName: string; command: string; enabled: boolean; trustStatus: string }
 export type CodexHookIdentity = { event: string; command: string }
 export type CodexTrustObservation = { source: string; sourceHash: string; trusted: boolean; hooks: { event: string; key: string; hash: string; trust: string }[] }
@@ -235,9 +238,11 @@ const client = (executable: string, timeoutMs = 5000, deadline?: number, initial
   })
   return {
     request,
-    initialize: async () => {
-      await request('initialize', { clientInfo: { name: 'agent-board-hook-trust', version: '1' }, capabilities: { experimentalApi: true } }, initializeMs)
+    // Codex's answer names its version in userAgent, which the doctor and setup report (#2038).
+    initialize: async (): Promise<Json> => {
+      const answer = await request('initialize', { clientInfo: { name: 'agent-board-hook-trust', version: '1' }, capabilities: { experimentalApi: true } }, initializeMs)
       child.stdin.write(`${JSON.stringify({ method: 'initialized', params: {} })}\n`)
+      return answer
     },
     // A grandchild holding the pipes must not keep the connect worker alive after it answered.
     close: () => { killTree(child); fail(); child.stdin.destroy(); child.stdout.destroy(); child.stderr.destroy() },
@@ -275,7 +280,8 @@ export const trustCodex = async (executable: string, config: string, groups: Rec
   if (apply ? expected.length !== 7 : expected.length === 0 || expected.length > 7) throw new Error('SEVEN_OWNED_HOOKS_REQUIRED')
   const control = client(executable, undefined, undefined, undefined, dirname(resolve(config)))
   try {
-    await control.initialize()
+    // The version this Codex names, or null: the receiver delivers only from MIN_DAEMON_VERSION on (#2038).
+    const codexVersion: string | null = codexVersionOf(await control.initialize())
     const list = async (): Promise<Hook[]> => {
       const response = await control.request('hooks/list', { cwds: [process.cwd()] })
       return matchingHooks(response, config, expected)
@@ -287,13 +293,13 @@ export const trustCodex = async (executable: string, config: string, groups: Rec
     // The trust file sits beside the hooks.json this call was asked about, not the
     // inherited home: an explicit --codex-dir names another directory (#1303).
     const plan = { file: join(dirname(resolve(config)), 'config.toml'), hooks: hooks.map(hook => ({ event: hook.eventName, key: hook.key, hash: hook.currentHash, trust: hook.trustStatus })), changes: hooks.filter(hook => hook.trustStatus !== 'trusted').length }
-    if (!apply || plan.changes === 0) return { ...plan, applied: false }
+    if (!apply || plan.changes === 0) return { ...plan, applied: false, codexVersion }
     if (readFileSync(config, 'utf8') !== before || JSON.stringify((await list()).map(hook => [hook.key, hook.currentHash])) !== JSON.stringify(hooks.map(hook => [hook.key, hook.currentHash]))) throw new Error('HOOK_DEFINITION_CHANGED')
     // Codex performs the TOML merge. Only the reviewed declarations receive trust;
     // enabled flags, foreign hooks, comments and unrelated settings stay under its editor.
     await control.request('config/batchWrite', { filePath: plan.file, edits: [{ keyPath: 'hooks.state', value: values, mergeStrategy: 'upsert' }], reloadUserConfig: true })
     const checked = await list()
     if (checked.some(hook => hook.trustStatus !== 'trusted')) throw new Error('TRUST_NOT_CONFIRMED')
-    return { ...plan, applied: true, trusted: checked.length }
+    return { ...plan, applied: true, trusted: checked.length, codexVersion }
   } finally { control.close() }
 }

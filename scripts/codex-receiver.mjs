@@ -35,6 +35,8 @@ const TICK_MS = 3000
 const APPROVAL_LIMIT_MS = 120_000
 // The first daemon whose unload delay the record read and ran live; an older or unnamed one is read as "nobody attached".
 const MIN_DAEMON = [0, 169, 0]
+// The same version as text: the card, the doctor and setup name it, and CODEX_LEAST_VERSION in hooks/messaging.ts is pinned to it by a test.
+export const MIN_DAEMON_VERSION = MIN_DAEMON.join('.')
 // The daemon's unload delay when its config names none (60 s), and the margin added to it for the time a request and its answer
 // take and for two clocks that do not run alike. A person can set the delay (`thread_unload_delay_secs` in Codex's config), so the
 // receiver asks the daemon for the delay of the thread's folder. A delay set for one thread only (`codex -c
@@ -456,12 +458,15 @@ const loadedThreads = async daemon => {
   return loaded
 }
 
+// The version a Codex names in its answer to `initialize` (`codex_cli_rs/0.169.0 (…)`), or null when it names none (#2038).
+export const daemonVersionOf = info => /\/(\d+\.\d+\.\d+)/.exec(String(info?.userAgent ?? ''))?.[1] ?? null
+
 // Whether the daemon unloads a thread 60 s after its last subscriber leaves, the one trace a person's client leaves. It names itself
 // in the answer to `initialize`; one that does not, or an older one, is read as not telling.
 export const hasUnloadDelay = info => {
-  const found = /\/(\d+)\.(\d+)\.(\d+)/.exec(String(info?.userAgent ?? ''))
-  if (found === null) return false
-  const version = found.slice(1).map(Number)
+  const named = daemonVersionOf(info)
+  if (named === null) return false
+  const version = named.split('.').map(Number)
   for (const [i, least] of MIN_DAEMON.entries()) if (version[i] !== least) return (version[i] ?? 0) > least
   return true
 }
@@ -1173,12 +1178,15 @@ export const startCodexReceiver = ({
       one.receiver = await client.attach({
         agent: 'codex', session: thread, scope: 'session', turn: 'session', surface: SURFACE, unclaimed: true, marksStart: true, pollMs, verify, onError,
         // Nobody attached, or busy, is not a refusal: the lease stays alive and the message waits in the board, unclaimed.
-        // Why it holds goes on the poll (#1511): busy while a delivery or a start is under way; cannot-tell when the daemon gives no
-        // unload delay and the long route needs one; watching otherwise (not yet read idle with a person on it, or the wait not over).
+        // Why it holds goes on the poll (#1511): busy while a delivery or a start is under way; needs-update when the daemon is older
+        // than MIN_DAEMON or names no version, so this receiver never delivers until Codex is updated (#2038); cannot-tell when the
+        // daemon gives no unload delay and the long route needs one; watching otherwise (not yet read idle with a person on it, or
+        // the wait not over).
         canReceive: async () => {
           if (state.pending || one.deliveries !== 0 || sub.isInUse) return 'busy'
           if (await isReady(thread)) return true
-          return !canTell || holdOf(thread) !== null && quiet.get(thread)?.isDelayUnknown === true ? 'cannot-tell' : 'watching'
+          if (!canTell) return 'needs-update'
+          return holdOf(thread) !== null && quiet.get(thread)?.isDelayUnknown === true ? 'cannot-tell' : 'watching'
         },
         deliver: async (message, accepted, begin, unsent, starting) => {
           // The claim is held until a person has the thread open and it reads idle: a turn that began after the board's poll, or

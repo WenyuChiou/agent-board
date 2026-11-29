@@ -36,7 +36,7 @@ import { hookProgram, windowsHookNode } from './windows-hook-node'
 import { claimHookRecovery } from './hook-recovery-owner'
 import { findSessionFile, readSessionMeta } from './codex-history'
 import { RELEASED } from '../hooks/released'
-import { deliveryText, SURFACE_IDS } from '../hooks/messaging'
+import { CODEX_LEAST_VERSION, deliveryText, SURFACE_IDS } from '../hooks/messaging'
 import { antigravitySurface, deliverAntigravityStopWait, deliverTurnEvent } from './hook-delivery'
 import { appendTurnStart, appendTurnStop, checkStoreFile, hookMailbox, startSeq, workerTurnMark } from './board-messaging'
 import { isTurnStart } from '../hooks/hook-messages'
@@ -476,6 +476,10 @@ export type LocalPlan = {
   // How the person opens the board in this agent, and the file that way rests on (#1698).
   opens?: { way: string; file: string }
   applied?: boolean
+  // The version the Codex that setup or the doctor reached names, or null when it names none; absent when no Codex was
+  // reached. codexLeast is the version messages from the board need (#2038).
+  codexVersion?: string | null
+  codexLeast?: string
 }
 
 const keptLines = (result: LocalPlan, words: Strings['localSummary']): string[] => [
@@ -484,6 +488,10 @@ const keptLines = (result: LocalPlan, words: Strings['localSummary']): string[] 
   ...(result.keptHeld ?? []).map(one => words.keptHeld(one.file, one.by)),
   ...(result.missingHeld ?? []).map(one => words.heldMissing(one.file, one.by)),
 ]
+
+// The line for the version Codex named against the one the receiver delivers from (#2038): null is a Codex that named none.
+const codexVersionLine = (version: string | null, words: Strings['localSummary']): string => version === null ? words.codexVersionUnnamed(CODEX_LEAST_VERSION)
+  : isNewer(CODEX_LEAST_VERSION, version) ? words.codexVersionOld(version, CODEX_LEAST_VERSION) : words.codexVersionCurrent(version, CODEX_LEAST_VERSION)
 
 export const codexDoctorOutput = (result: LocalPlan & {
   installed: boolean
@@ -504,6 +512,7 @@ export const codexDoctorOutput = (result: LocalPlan & {
   const isPending = result.capabilities.lifecycle === 'adapter-pending'
   if (isPending) lines.push(words.pending)
   if (result.agent === 'codex' && result.installed) lines.push(result.hooksTrusted === true ? words.trusted : result.hooksTrusted === false ? words.untrusted : words.trustUnknown)
+  if (result.agent === 'codex' && result.codexVersion !== undefined) lines.push(codexVersionLine(result.codexVersion, words))
   lines.push(s.codexDoctor)
   lines.push(result.conflicts.length ? words.review(command)
     : !hasHook ? words.setup(command)
@@ -541,6 +550,7 @@ export const codexSetupOutput = (result: LocalPlan, s: Strings, command: string,
   const lines = [words.removal(host, isApplied ? words.setupApplied : result.conflicts.length ? words.setupBlocked : result.changes.length ? words.setupPreview : words.setupCurrent)]
   for (const change of result.changes) lines.push(isApplied ? words.setupWritten(change.file) : words.setupFile(change.file))
   lines.push(...keptLines(result, words))
+  if (result.agent === 'codex' && result.codexVersion !== undefined) lines.push(codexVersionLine(result.codexVersion, words))
   for (const file of result.conflicts) lines.push(words.conflict(file))
   lines.push(result.conflicts.length ? words.review(command)
     : isApplied || !result.changes.length ? words.setupCheck(check)
@@ -2267,6 +2277,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     return approvals === null ? 'unknown' : recordedHooks.length > 0 && wanted.every(([event, command]) => approvals.list.some(entry => entry.event === event && entry.command === command))
   }
   let trustNow: boolean | 'unknown' | undefined
+  // The version the Codex that read the trust names, or null when it names none; undefined when no Codex was asked (#2038).
+  let codexVersion: string | null | undefined
   // A plain setup preview asks the same of Codex (--read-trust, #1799), so its next steps name the trust step only when needed.
   // A plan setup skips for a conflict is never asked about: setup did not start Codex for one before.
   const isTrustRead = isUpdate || !remove && agent === 'codex' && args.includes('--read-trust') && conflicts.length === 0
@@ -2290,7 +2302,15 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       if (discovered === undefined) discovered = findOnPath(['codex'], ['.exe', '.cmd', '.ps1'])
     }
     const executable = flag('--codex-bin') ?? discovered
-    try { trustNow = agent === 'hermes' ? hermesTrust() : executable ? (await trustCodex(executable, config, Object.fromEntries(Object.entries(manifest.groups).filter(([event]) => !removedByPerson.has(event))), false)).hooks.every(hook => hook.trust === 'trusted') : 'unknown' } catch { trustNow = 'unknown' }
+    try {
+      if (agent === 'hermes') trustNow = hermesTrust()
+      else if (!executable) trustNow = 'unknown'
+      else {
+        const read = await trustCodex(executable, config, Object.fromEntries(Object.entries(manifest.groups).filter(([event]) => !removedByPerson.has(event))), false)
+        trustNow = read.hooks.every(hook => hook.trust === 'trusted')
+        codexVersion = read.codexVersion
+      }
+    } catch { trustNow = 'unknown' }
   }
   // Whether this board approved the hooks before, so an update tells an approval the person revoked from one never given
   // (#1314). A record from before this field says neither, and an update treats that as revoked.
@@ -2357,6 +2377,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     : trustNow === true ? (changes.some(change => change.file === nativeConfig) ? 'unknown' : 'kept') : trustNow === false ? 'untrusted' : 'unknown'
   const plan = {
     mode: remove ? 'remove' : 'install', agent, progress, data: root, changes, conflicts, ...(update === undefined ? {} : { update }), ...(previewTrust === undefined ? {} : { previewTrust }),
+    // setup's Codex line names it against the version messages from the board need (#2038).
+    ...(codexVersion === undefined ? {} : { codexVersion, codexLeast: CODEX_LEAST_VERSION }),
     alreadyGone, ...(keptShared.length ? { keptShared } : {}), ...(keptEdited.length ? { keptEdited } : {}), ...(keptText.length ? { keptText } : {}), ...(keptCode.length ? { keptCode } : {}), ...(keptHeld.length ? { keptHeld } : {}), ...(missingHeld.length ? { missingHeld } : {}), ...(opens === undefined ? {} : { opens }), notice: [agent === 'codex' ? s.codexTrust : s.localHostReview, ...(alreadyGone.length ? [s.setupAlreadyGone(alreadyGone.join(', '))] : [])].join(' '), privacy: s.codexPrivacy,
     capabilities: { ui: 'web-and-tui', progress: 'explicit-reports', lifecycle: lifecycleCapability(agent), turnBinding: agent === 'codex' || agent === 'cursor' || agent === 'openclaw' ? 'host-event-id' : 'unavailable-in-status-events', liveReply: false },
   }
@@ -2412,7 +2434,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     const configToml = join(dirname(configs.codex!), 'config.toml')
     const explicitBin = flag('--codex-bin')
     const executable = installed && agent === 'codex' ? (explicitBin ?? discoverCodexBinary()) : undefined
-    let host: { hooks: { trust: string }[] } | null = null
+    let host: { hooks: { trust: string }[]; codexVersion: string | null } | null = null
     if (executable) {
       if (explicitBin) {
         host = await trustCodex(executable, config, manifest.groups, false)
@@ -2456,7 +2478,9 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     const skills = [...Object.keys(files).filter(file => file.endsWith('SKILL.md') && (file !== skill || BOARD_FOR.skills!.includes(agent))), ...connectedHooks.filter(one => one.label === '' && BOARD_FOR[one.agent]?.includes(agent)).map(one => one.file)]
     const reportHook = installed ? 'installer' : hasConnectHook ? 'connect' : 'none'
     const isSkillOnly = reportHook === 'none' && skills.some(file => readLocal(file) !== null)
-    const result = { ...plan, installed, ready: installed && lifecycleCapability(agent) !== 'adapter-pending', connected: 'unverified', hooksTrusted, reportHook, ...(isSkillOnly ? { problem: s.setupAgent(s.agentNames[agent] ?? agent, [s.setupSkillOnly]) } : {}), notice: s.codexDoctor }
+    const result = { ...plan, installed, ready: installed && lifecycleCapability(agent) !== 'adapter-pending', connected: 'unverified', hooksTrusted, reportHook,
+      // What the Codex this check reached names itself, against the version messages from the board need (#2038).
+      ...(host ? { codexVersion: host.codexVersion, codexLeast: CODEX_LEAST_VERSION } : {}), ...(isSkillOnly ? { problem: s.setupAgent(s.agentNames[agent] ?? agent, [s.setupSkillOnly]) } : {}), notice: s.codexDoctor }
     if (args.includes('--json')) output(result)
     // Name the Codex this check just reached: on Windows, command -v and where.exe's first line can be an npm shim that cannot start.
     else {
