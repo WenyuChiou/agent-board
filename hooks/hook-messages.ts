@@ -122,11 +122,16 @@ export const waitRelease = (pages: readonly PageFocus[], startedAt: number, now:
   return now >= until ? 'BLUR' : null
 }
 // Whether the transcript after the hook prompt that carried the answer with ACK code `nonce` holds nothing from the model:
-// no reasoning, tool call, tool output or reply. True means the person's prompt now comes right after the answer, so it can
-// replace it; false that the model already acted; null that the hand-over is not in the lines read (#1840). `lines` are the
-// transcript's JSONL lines, the last part of the file. The adjacency, not a clock, decides (S3b). Codex stores a hook's
-// prompt XML-escaped inside a <hook_prompt> tag, so the answer's fence reads `&lt;&lt;&lt;AB-` there (Codex CLI 0.167.0).
-const MODEL_ITEMS: ReadonlySet<string> = new Set(['reasoning', 'function_call', 'custom_tool_call', 'local_shell_call', 'function_call_output', 'custom_tool_call_output', 'local_shell_call_output'])
+// no reasoning, tool call, native tool (a web search, an image), tool output or reply. True means the person's prompt now
+// comes right after the answer, so it can replace it; false that the model already acted; null that the hand-over is not in
+// the lines read (#1840). `lines` are the transcript's JSONL lines, the last part of the file. The adjacency, not a clock,
+// decides (S3b). Codex stores a hook's prompt XML-escaped inside a <hook_prompt> tag, so the answer's fence reads
+// `&lt;&lt;&lt;AB-` there (Codex CLI 0.167.0).
+// Every transcript item after the answer counts as the model's, except a person's, developer's or system message and Codex's
+// own records, so a native tool or an item a later Codex adds never lets an answer the model acted on be replaced (#2014
+// review). Codex's event lines (`event_msg`, such as `item_completed`) follow the answer before the model samples: not items.
+const NOT_MODEL_ROLES: ReadonlySet<string> = new Set(['user', 'developer', 'system'])
+const NOT_MODEL_ITEMS: ReadonlySet<string> = new Set(['ghost_snapshot', 'compaction'])
 export const isAdjacentToHandover = (lines: readonly string[], nonce: string): boolean | null => {
   if (!/^[0-9a-f]{6}$/.test(nonce)) return null
   let isSeen = false, after = 0
@@ -139,7 +144,8 @@ export const isAdjacentToHandover = (lines: readonly string[], nonce: string): b
     const text = isMessage && Array.isArray(payload.content) ? payload.content.map(part => typeof (part as { text?: unknown } | null)?.text === 'string' ? (part as { text: string }).text : '').join('') : ''
     const isHandover = text.includes(`ACK ${nonce}`) && (text.includes(`<<<AB-${nonce}`) || text.includes(`&lt;&lt;&lt;AB-${nonce}`))
     if (isMessage && payload.role === 'user' && isHandover) { isSeen = true; after = 0; continue }
-    if (isSeen && (MODEL_ITEMS.has(String(payload.type)) || isMessage && payload.role === 'assistant')) after += 1
+    const isItem = (item as { type?: unknown }).type === 'response_item'
+    if (isSeen && isItem && !NOT_MODEL_ITEMS.has(String(payload.type)) && !NOT_MODEL_ROLES.has(String(payload.role))) after += 1
   }
   return isSeen ? after === 0 : null
 }
