@@ -934,7 +934,7 @@ export const startServer = (o: ServeOptions): void => {
       if (!['send', 'dismiss'].includes(action) && (!isClientToken || req.headers.origin !== undefined)) return json(res, 403, {})
       try {
         const heldBefore = action === 'poll' ? messaging.holdReasonOf(payload.connection) : undefined
-        const result = messaging.act(action, payload, Date.now(), action === 'expect' ? o.reports?.() : undefined)
+        const result = messaging.act(action, payload, Date.now(), action === 'expect' || action === 'peer-send' ? o.reports?.() : undefined)
         // A poll that changes why its receiver holds messages changes the card's words, with no store write to wake the page (#1511).
         if (action === 'poll' && (((result as { messages?: unknown[] }).messages?.length ?? 0) > 0 || messaging.holdReasonOf(payload.connection) !== heldBefore)) res.once('finish', wakeAll)
         return json(res, 200, result)

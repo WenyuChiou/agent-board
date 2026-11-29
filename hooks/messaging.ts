@@ -351,11 +351,16 @@ export const pruneMessages = (state: MessageState, now: number): MessageState =>
   return messages.length === state.messages.length && messages.every((one, i) => one === state.messages[i]) ? state : { ...state, messages }
 }
 
+// An unverified sender is named as such: its message says nobody has shown who sent it.
+const deliverySender = (message: Pick<Message, 'from' | 'framingNonce'>): string =>
+  message.from === 'unverified' ? 'unverified' : message.framingNonce ? senderLabel(message.from) : agentOf(message.from)
+
 export const deliveryText = (message: Message, s: Strings = ZH_TW): string => [
   message.from === 'board'
     ? s.messagesDeliveryBoard
-    : s.messagesDeliveryAgent(message.framingNonce ? senderLabel(message.from) : agentOf(message.from)),
+    : s.messagesDeliveryAgent(deliverySender(message)),
   s.messagesDeliveryWarning,
+  ...(message.from === 'board' ? [] : [s.cliSendNoReplyLoop]),
   // A Codex thread has run one message twice (L2), so it is told what to do when it has answered already; a message
   // sent again says that in its own line.
   ...(message.redelivered ? [s.messagesDeliveryRepeat] : agentOf(message.to) === 'codex' ? [s.messagesDeliveryAnswered(message.nonce)] : []),
@@ -367,7 +372,7 @@ export const deliveryText = (message: Message, s: Strings = ZH_TW): string => [
 
 // Observation is not an authorization token. Only an exact, newer progress report
 // satisfies a handoff; a transport acceptance or even an ACK cannot do so.
-export type ProgressBinding = { agent: string; session: string; updated: number }
+export type ProgressBinding = { agent: string; session: string; updated: number; dir?: string | null }
 export type SessionExpectation = {
   id: string; agent: string; session: string; surface: string
   created: number; deadline: number; baseline: number; observed: number | null

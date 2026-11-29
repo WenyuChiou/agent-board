@@ -788,8 +788,8 @@ test('every board option is classified as a view or not, and the view list is pi
   // Not views: data reads, scripted keys, page server behaviour, actions, reports, management and internal flags, the
   // folders setup and the launcher choose, and `--progress-file`, which picks the board.
   const notViews = [
-    '--json', '--days', '--project', '--keys', '--stale-ms', '--allow-resume', '--codex-send', '--no-codex-send', '--cwd', '--home',
-    '--chat', '--status', '--tidy', '--mcp', '--report', '--stop', '--help', '-h', '--version', '-v', '--stopped', '--unsent',
+    '--json', '--days', '--project', '--keys', '--stale-ms', '--allow-resume', '--codex-send', '--no-codex-send', '--cross-project', '--cwd', '--home',
+    '--chat', '--send', '--status', '--tidy', '--mcp', '--report', '--stop', '--help', '-h', '--version', '-v', '--stopped', '--unsent',
     '--agent-status', '--apply', '--awaits-ack', '--check-conflicts', '--remove', '--update', '--antigravity-sidecar', '--hooks-approved',
     '--codex-doctor', '--codex-event', '--codex-remove', '--codex-report', '--codex-setup', '--codex-trust', '--hermes-trust', '--plan-event',
     '--read-trust', '--recover-hooks', '--hook-recovery-parent', '--serve-child',
