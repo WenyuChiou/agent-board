@@ -3,7 +3,7 @@ import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, unl
 import { request } from 'node:http'
 import { join, posix } from 'node:path'
 import { deliveryText, isHostTurn, SURFACE_IDS } from '../hooks/messaging.ts'
-import { isAdjacentToHandover, isSessionEnd, isStepEnd, isTurnStart, isWaitVersion, STEP_END_MIN_MS, STEP_WAIT_MS, stepEndEnvelope, turnStartEnvelope } from '../hooks/hook-messages.ts'
+import { CODEX_WAIT_VERSIONS_VARIABLE, isAdjacentToHandover, isSessionEnd, isStepEnd, isTurnStart, isWaitVersion, STEP_END_MIN_MS, STEP_WAIT_MS, stepEndEnvelope, turnStartEnvelope, waitVersions } from '../hooks/hook-messages.ts'
 import { lastQuestion } from '../hooks/digest.ts'
 import { sessionPushNote } from '../hooks/others.ts'
 import { parseProgress } from '../hooks/parse.ts'
@@ -262,7 +262,7 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
       let isWaited = false
       if (message === null) {
         const reply = raw.last_assistant_message
-        if (!isHostTurn(turnId) || !isWaitVersion(meta?.cli_version) || typeof reply !== 'string' || lastQuestion(reply) === null) return false
+        if (!isHostTurn(turnId) || !isWaitVersion(meta?.cli_version, waitVersions(process.env[CODEX_WAIT_VERSIONS_VARIABLE])) || typeof reply !== 'string' || lastQuestion(reply) === null) return false
         const until = Math.min(Date.now() + STEP_WAIT_MS, hookDeadline - 2000)
         if (until - Date.now() < STEP_END_MIN_MS) return false
         const ref = randomBytes(6).toString('hex')

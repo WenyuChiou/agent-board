@@ -3439,7 +3439,7 @@ export const LINES = [
 "      let isWaited = false;",
 "      if (message === null) {",
 "        const reply = raw.last_assistant_message;",
-"        if (!isHostTurn(turnId) || !isWaitVersion(meta?.cli_version) || typeof reply !== \"string\" || lastQuestion(reply) === null)",
+"        if (!isHostTurn(turnId) || !isWaitVersion(meta?.cli_version, waitVersions(process.env[CODEX_WAIT_VERSIONS_VARIABLE])) || typeof reply !== \"string\" || lastQuestion(reply) === null)",
 "          return false;",
 "        const until = Math.min(Date.now() + STEP_WAIT_MS, hookDeadline - 2000);",
 "        if (until - Date.now() < STEP_END_MIN_MS)",

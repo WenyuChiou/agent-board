@@ -101,10 +101,16 @@ export const STEP_END_MIN_MS = 1300
 // answer of that turn, up to STEP_WAIT_MS, while a board page has focus. A message the person types with Enter during the
 // wait is held by Codex and goes into the same turn right after the board's answer, before the model samples (measured on
 // Codex CLI 0.167.0, docs/validation/2026-11-28-codex-app-stop-wait-live.md); that order is Codex's own and undocumented, so
-// the wait runs only on the versions it was measured on.
+// the wait runs only on the versions it was measured on. The list names none until #2030 lands: whether the hook ends when
+// Codex alone is killed during a wait was not checked (the #2014 round cap). AGENT_BOARD_CODEX_WAIT_VERSIONS, a comma-separated
+// list, replaces it; it is the tests' stand-in, like AGENT_BOARD_ROUTES, not for real use.
 export const STEP_WAIT_MS = 600_000
-export const CODEX_WAIT_VERSIONS: readonly string[] = ['0.167.0']
-export const isWaitVersion = (version: unknown): boolean => typeof version === 'string' && CODEX_WAIT_VERSIONS.includes(version)
+export const CODEX_WAIT_VERSIONS: readonly string[] = []
+export const CODEX_WAIT_VERSIONS_VARIABLE = 'AGENT_BOARD_CODEX_WAIT_VERSIONS'
+export const waitVersions = (listed: string | undefined): readonly string[] =>
+  listed === undefined || listed === '' ? CODEX_WAIT_VERSIONS : listed.split(',').map(one => one.trim()).filter(one => one !== '')
+export const isWaitVersion = (version: unknown, versions: readonly string[] = CODEX_WAIT_VERSIONS): boolean =>
+  typeof version === 'string' && versions.includes(version)
 // How long a wait lasts once no board page has focus: a press needs a focused page, and typing in the terminal takes the focus
 // from it, so the wait lets the turn go about 2 s after the page loses it (30 s once it is hidden).
 export const WAIT_BLUR_MS = 2_000
