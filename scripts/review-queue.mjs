@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { readFileSync, statSync } from 'node:fs'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { approvalGap, authorKey, claimEnd, codexStateOf, isSurfaceNone, reviewOf, tierOf, verdictNameOf } from './pr-check.mjs'
+import { approvalGap, authorKey, claimEnd, codexStateOf, isSurfaceNone, shownBody, shownReviewOf, tierOf, verdictNameOf } from './pr-check.mjs'
 import { bundleSources, safeLine } from './preflight.mjs'
 
 const usage = 'Usage: node scripts/review-queue.mjs [--repo owner/name] [--roadmap N] [--json] [--help]'
@@ -162,8 +162,8 @@ const isLapsed = (time, nowMs) => Number.isFinite(nowMs) && Number.isFinite(time
 // The split uses every line end the `m` flag knows (LF, CRLF, CR, U+2028, U+2029), so no chunk holds two lines.
 // Each line is read with its comment's account, as the PR check reads the comment: a bot's or an outside approval is no
 // verdict, so it answers no claim (#1926).
-const headVerdictNames = (comment, head) => (comment?.body ?? '').split(/\r\n|[\n\r\u2028\u2029]/)
-  .filter(line => matchesHead(head, reviewOf({ ...comment, body: line })?.sha)).map(verdictFullName).filter(Boolean)
+const headVerdictNames = (comment, head) => shownBody(comment?.body).split(/\r\n|[\n\r\u2028\u2029]/)
+  .filter(line => matchesHead(head, shownReviewOf({ ...comment, body: line })?.sha)).map(verdictFullName).filter(Boolean)
 const openClaims = (entries, head) => {
   let open = []
   for (const { comment, time } of entries) {
@@ -225,7 +225,7 @@ export const classify = (prs, commentsByNumber, now, reviewers = null, context =
     const comments = entriesOf(commentsFor(commentsByNumber, pr.number))
     const ready = comments.map((entry, index) => ({ ...entry, order: index }))
       .filter(entry => matchesHead(head, readySha(entry.comment.body))).at(-1)
-    const verdicts = comments.map((entry, index) => ({ ...entry, order: index, verdict: reviewOf(entry.comment), by: verdictFullName(entry.comment.body) }))
+    const verdicts = comments.map((entry, index) => ({ ...entry, order: index, verdict: shownReviewOf(entry.comment), by: verdictFullName(shownBody(entry.comment.body)) }))
       .filter(entry => entry.verdict)
     const headVerdicts = verdicts.filter(entry => matchesHead(head, entry.verdict.sha))
     const latestHeadVerdict = headVerdicts.at(-1)

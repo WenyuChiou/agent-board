@@ -1554,6 +1554,15 @@ export const cases = ({ body = '', title = '', number = null, tier = visibleTier
   return output
 }
 
+// The item with only the lines a reader sees, so a fenced or commented `Review:` line is not read as a verdict.
+const shownVerdictItem = item => typeof item === 'string' ? visibleLines(item).join('\n')
+  : item && typeof item.body === 'string' ? { ...item, body: visibleLines(item.body).join('\n') } : item
+
+// One verdict as the merge check reads it, for the review queue (#1926): a bot's verdict is none, approval or request for
+// changes, and only the lines a reader sees are read.
+export const shownReviewOf = item => (typeof item === 'object' && item !== null && isBotUser(item.user) ? null : reviewOf(shownVerdictItem(item)))
+export const shownBody = body => visibleLines(body ?? '').join('\n')
+
 const isTeamAuthor = item => !isBotUser(item?.user) && !isOutsideAssociation(item?.author_association)
 
 export const verdictsOf = items => {
@@ -1561,8 +1570,7 @@ export const verdictsOf = items => {
   for (const item of items ?? []) {
     if (isBotUser(item?.user)) continue
     // A verdict in a code fence or an HTML comment is an example, not a review.
-    const shown = typeof item === 'string' ? visibleLines(item).join('\n')
-      : item && typeof item.body === 'string' ? { ...item, body: visibleLines(item.body).join('\n') } : item
+    const shown = shownVerdictItem(item)
     // A GitHub review that approves or requests changes is on its own commit, whatever verdict line its body quotes.
     const isStated = item && typeof item === 'object' && ['APPROVED', 'CHANGES_REQUESTED'].includes(item.state) && item.commit_id
     const review = isStated ? reviewOf({ ...shown, body: '' }) : reviewOf(shown)
@@ -1639,15 +1647,15 @@ const approvalHole = (item, comments, head, { prReviews = [], isReviewsUnread = 
   const fix = 'address the request for changes, or post one approval line alone in a new comment: `Review: APPROVE <full head sha> by <reviewer>, lane <lane>`.'
   if (isReviewsUnread) return { message: 'the GitHub reviews of this pull request could not be read, so a request for changes there is not known (RULES.md, R2).', fix: 'run the check again once GitHub answers.' }
   if (typeof item === 'object' && item && item.state === 'CHANGES_REQUESTED') return { message: 'the approving verdict is in a GitHub review that requests changes; a request for changes never approves (RULES.md, R2).', fix }
-  const body = typeof item === 'string' ? item : item?.body ?? ''
+  const body = visibleLines(typeof item === 'string' ? item : item?.body ?? '').join('\n')
   if ((body.match(VERDICT_LINE) ?? []).length > 1) return { message: 'the approving comment has more than one `Review:` line, so its verdict cannot be read as one (RULES.md, R2).', fix }
   const isComment = one => typeof one === 'string' || (typeof one === 'object' && one !== null && one.state === undefined)
-  if (typeof item === 'object' && item && item.state === 'APPROVED' && comments.some(one => one !== item && isComment(one) && isOnHead(reviewOf(one)?.sha, head))) {
+  if (typeof item === 'object' && item && item.state === 'APPROVED' && comments.some(one => one !== item && isComment(one) && !isBotUser(one?.user) && isOnHead(reviewOf(shownVerdictItem(one))?.sha, head))) {
     return { message: 'a GitHub approval does not clear a verdict a comment gave on this head; the comments carry the verdict (RULES.md, R2).', fix }
   }
   const approvedAt = timeOf(item)
   const held = (Array.isArray(prReviews) ? prReviews : []).some(review => {
-    if (!review || review === item || review.state !== 'CHANGES_REQUESTED' || !isOnHead(review.commit_id, head)) return false
+    if (!review || review === item || review.state !== 'CHANGES_REQUESTED' || isBotUser(review.user) || !isOnHead(review.commit_id, head)) return false
     const at = timeOf(review)
     return approvedAt === null || at === null || at >= approvedAt
   })
@@ -1662,7 +1670,16 @@ export const verdict = (comments, head, options = {}) => {
   // The item each verdict was read from, in the same order, for the refusals at the pass point (#1982).
   const sources = []
   for (const comment of comments ?? []) {
-    const { review, ignored } = readReview(comment)
+    // As `verdictsOf` reads them (#1926; owner, 2026-11-27): a bot's verdict never counts, approval or request for
+    // changes, since a bot's P0 or P1 stops a merge through R2's thread rule instead; and a line in a code fence or an
+    // HTML comment is an example, not a review. A GitHub review's own state still counts, whatever its body quotes.
+    const isBot = typeof comment === 'object' && comment !== null && isBotUser(comment.user)
+    const { review, ignored } = readReview(shownVerdictItem(comment))
+    if (isBot && review) {
+      // Skipped whatever else the comment quotes: no bot item adds a verdict.
+      output.info.push(`review: ignored verdict from ${safeText(String(comment.user?.login ?? 'a bot').replace(/\s+/g, ' ').trim())} (bot); a bot's P0 or P1 holds the merge through its review thread (RULES.md, R2).`)
+      continue
+    }
     if (review) {
       reviews.push(review)
       sources.push(comment)
@@ -2253,8 +2270,9 @@ export const main = async (argv = process.argv.slice(2)) => {
       if (data.number === null) data.prComments = []
       else {
         const comments = await api(`issues/${data.number}/comments`, { isList: true })
+        // Read as the verdict reads them (#1926), so a fenced example approval does not keep the GitHub reviews out.
         const hasApproval = (Array.isArray(comments) ? comments : []).some(c => {
-          const r = reviewOf(c)
+          const r = shownReviewOf(c)
           return r && r.kind === 'APPROVE'
         })
         // The verdict reads the reviews only while no comment approves; the round count reads them

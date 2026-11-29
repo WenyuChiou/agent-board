@@ -1657,3 +1657,15 @@ test('a bot\'s verdict line does not answer a Reviewing claim, so the review sta
   const answered = classify([pull(1)], { 1: [ready(head, '2026-10-20T10:00:00Z'), claim, comment(`Review: REQUEST CHANGES ${head} by muse, lane AB03`, '2026-10-20T11:30:00Z')] }, now)
   assert.deepEqual(answered.needsReviewer, [])
 })
+
+test("a fenced approval and a bot's request for changes leave the pull request waiting for a reviewer, as the merge check reads them (#1926)", () => {
+  const at = '2026-10-20T10:00:00Z'
+  const team = item => ({ ...item, author_association: 'COLLABORATOR', user: { login: 'carol', type: 'User' } })
+  const fenced = team(comment(`\`\`\`\nReview: APPROVE ${head} by fixture-reviewer\n\`\`\``, at))
+  const botChanges = { ...verdict('REQUEST CHANGES', head, at), user: { login: 'review-helper[bot]', type: 'Bot' } }
+  for (const item of [fenced, botChanges]) {
+    const queue = classify([pull(1)], { 1: [ready(head, '2026-10-20T08:00:00Z'), item] }, now)
+    assert.deepEqual(queue.approved, [])
+    assert.deepEqual(queue.needsReviewer.map(entry => entry.number), [1])
+  }
+})
