@@ -1703,6 +1703,172 @@ test('receive=false renews an authenticated lease without claiming queued work',
 Date.now = () => originalNow() + (fs.existsSync(path.join(directory, 'message-clock-offset')) ? Number(fs.readFileSync(path.join(directory, 'message-clock-offset'), 'utf8')) : 0)
 `))
 
+// #1511 step 1: a receiver that holds a message says why on its poll, and the board shows that on the connection, in memory only.
+const clockOffset = `const originalNow = Date.now
+Date.now = () => originalNow() + (fs.existsSync(path.join(directory, 'message-clock-offset')) ? Number(fs.readFileSync(path.join(directory, 'message-clock-offset'), 'utf8')) : 0)
+`
+const heldConnection = async (board, dir, session = 'held-session') => {
+  transportRow(dir, 'fixture', session)
+  const registered = (await board.call('/api/messages/register', { agent: 'fixture', session, surface: SURFACE_IDS.cli, turn: 'turn1' })).body
+  return { registered, credentials: { connection: registered.id, secret: registered.secret, turn: 'turn1' } }
+}
+const publishedOf = async (board, id) => (await board.call('/api/board')).body.messaging.connections.find(one => one.id === id)
+
+test('a poll\'s reason shows on the published connection and clears on the next poll with receive true', async () => fixture(async (board, dir) => {
+  const { registered, credentials } = await heldConnection(board, dir)
+  await board.call('/api/messages/send', { ...input, target: registered.id })
+  const held = await board.call('/api/messages/poll', { ...credentials, receive: false, reason: 'watching' })
+  assert.deepEqual([held.status, held.body.messages], [200, []])
+  const shown = await publishedOf(board, registered.id)
+  assert.equal(shown.reason, 'watching')
+  assert.equal(shown.secret, undefined)
+  assert.equal((await board.call('/api/board')).body.messaging.messages[0].status, 'queued')
+  const claimed = await board.call('/api/messages/poll', { ...credentials, receive: true })
+  assert.equal(claimed.body.messages.length, 1)
+  assert.equal('reason' in await publishedOf(board, registered.id), false)
+}))
+
+test('a poll with receive false and no reason clears the stored reason, and a new reason replaces the old one', async () => fixture(async (board, dir) => {
+  const { registered, credentials } = await heldConnection(board, dir)
+  await board.call('/api/messages/send', { ...input, target: registered.id })
+  await board.call('/api/messages/poll', { ...credentials, receive: false, reason: 'watching' })
+  assert.equal((await board.call('/api/messages/poll', { ...credentials, receive: false, reason: 'busy' })).status, 200)
+  assert.equal((await publishedOf(board, registered.id)).reason, 'busy')
+  // An older receiver says only receive false: what an earlier poll said is not shown as if it still held.
+  const bare = await board.call('/api/messages/poll', { ...credentials, receive: false })
+  assert.deepEqual([bare.status, bare.body.messages], [200, []])
+  assert.equal('reason' in await publishedOf(board, registered.id), false)
+  assert.equal((await board.call('/api/board')).body.messaging.messages[0].status, 'queued')
+}))
+
+test('a poll with a reason outside the set is refused and leaves the connection as it was', async () => fixture(async (board, dir) => {
+  const { registered, credentials } = await heldConnection(board, dir)
+  await board.call('/api/messages/send', { ...input, target: registered.id })
+  await board.call('/api/messages/poll', { ...credentials, receive: false, reason: 'watching' })
+  const before = await publishedOf(board, registered.id)
+  for (const reason of ['sleepy', 5, '', null, ['busy']]) {
+    const refused = await board.call('/api/messages/poll', { ...credentials, receive: false, reason })
+    assert.equal(refused.body.error, 'INVALID_RECEIVE', JSON.stringify(reason))
+  }
+  assert.deepEqual(await publishedOf(board, registered.id), before)
+  assert.equal((await board.call('/api/board')).body.messaging.messages[0].status, 'queued')
+}))
+
+test('a poll with a reason beside receive true is refused and claims nothing', async () => fixture(async (board, dir) => {
+  const { registered, credentials } = await heldConnection(board, dir)
+  await board.call('/api/messages/send', { ...input, target: registered.id })
+  for (const body of [{ receive: true, reason: 'busy' }, { reason: 'watching' }]) {
+    const refused = await board.call('/api/messages/poll', { ...credentials, ...body })
+    assert.equal(refused.body.error, 'INVALID_RECEIVE', JSON.stringify(body))
+  }
+  assert.equal('reason' in await publishedOf(board, registered.id), false)
+  assert.equal((await board.call('/api/board')).body.messaging.messages[0].status, 'queued')
+}))
+
+test('a poll with a reason leaves the messages file as it was', async () => fixture(async (board, dir) => {
+  const { registered, credentials } = await heldConnection(board, dir)
+  await board.call('/api/messages/send', { ...input, target: registered.id })
+  const file = join(dir, 'messages', 'messages.json'), bytes = readFileSync(file), modified = statSync(file, { bigint: true }).mtimeNs
+  for (const reason of ['watching', 'cannot-tell', 'busy', 'watching']) {
+    assert.equal((await board.call('/api/messages/poll', { ...credentials, receive: false, reason })).status, 200)
+    assert.equal((await publishedOf(board, registered.id)).reason, reason)
+  }
+  assert.deepEqual(readFileSync(file), bytes)
+  assert.equal(statSync(file, { bigint: true }).mtimeNs, modified)
+}))
+
+test('a poll with a reason after the connection ended or its lease ran out is refused and publishes no connection', async () => fixture(async (board, dir) => {
+  const ended = await heldConnection(board, dir, 'held-ended')
+  await board.call('/api/messages/poll', { ...ended.credentials, receive: false, reason: 'watching' })
+  assert.equal((await board.call('/api/messages/disconnect', ended.credentials)).status, 200)
+  const late = await board.call('/api/messages/poll', { ...ended.credentials, receive: false, reason: 'busy' })
+  assert.equal(late.body.error, 'CONNECTOR_NOT_CONNECTED')
+  assert.equal(await publishedOf(board, ended.registered.id), undefined)
+  const lapsed = await heldConnection(board, dir, 'held-lapsed')
+  await board.call('/api/messages/poll', { ...lapsed.credentials, receive: false, reason: 'cannot-tell' })
+  const file = join(dir, 'messages', 'messages.json'), bytes = readFileSyncSafe(file)
+  // Only this disposable server's clock moves past the lease.
+  writeFileSync(join(dir, 'message-clock-offset'), '60000')
+  const expired = await board.call('/api/messages/poll', { ...lapsed.credentials, receive: false, reason: 'cannot-tell' })
+  assert.equal(expired.body.error, 'CONNECTOR_NOT_CONNECTED')
+  assert.equal(await publishedOf(board, lapsed.registered.id), undefined)
+  assert.equal(readFileSyncSafe(file), bytes)
+}, clockOffset))
+
+test('a connection registered again starts with no reason, and a contested one keeps the reason it polls', async () => fixture(async (board, dir) => {
+  const first = await heldConnection(board, dir)
+  await board.call('/api/messages/poll', { ...first.credentials, receive: false, reason: 'watching' })
+  // The receiver restarts and presents its old connection: the new one has said nothing yet.
+  const again = (await board.call('/api/messages/register', { agent: 'fixture', session: 'held-session', surface: SURFACE_IDS.cli, turn: 'turn1', connection: first.registered.id, secret: first.registered.secret })).body
+  assert.equal(await publishedOf(board, first.registered.id), undefined)
+  assert.equal('reason' in await publishedOf(board, again.id), false)
+  const credentials = { connection: again.id, secret: again.secret, turn: 'turn1' }
+  await board.call('/api/messages/poll', { ...credentials, receive: false, reason: 'busy' })
+  // A second connection for the session contests this one, which still says why it holds.
+  const other = (await board.call('/api/messages/register', { agent: 'fixture', session: 'held-session', surface: SURFACE_IDS.cli, turn: 'turn1' })).body
+  assert.equal((await publishedOf(board, again.id)).reason, 'busy')
+  assert.equal('reason' in await publishedOf(board, other.id), false)
+  const contested = await board.call('/api/messages/poll', { ...credentials, receive: false, reason: 'watching' })
+  assert.deepEqual([contested.body.contested, contested.body.messages], [true, []])
+  assert.equal((await publishedOf(board, again.id)).reason, 'watching')
+}))
+
+test('a canReceive that throws or returns something outside the set polls receive false with no reason and keeps the connection', async () => fixture(async (board, dir) => {
+  transportRow(dir, 'fixture', 'held-client')
+  const errors = []
+  let answer = 'watching'
+  const receiver = await boardClient(board.address).attach({ agent: 'fixture', session: 'held-client', surface: SURFACE_IDS.cli, turn: 'turn1', pollMs: 100, verify: async () => true, onError: error => errors.push(error.message),
+    canReceive: async () => { if (answer === 'throw') throw new Error('SYNTHETIC_CAN_RECEIVE'); return answer },
+    deliver: async message => 'ACK ' + message.nonce })
+  try {
+    await waitFor(async () => (await publishedOf(board, receiver.id))?.reason === 'watching')
+    answer = 'sleepy'
+    await waitFor(async () => { const one = await publishedOf(board, receiver.id); return one !== undefined && !('reason' in one) })
+    answer = 'cannot-tell'
+    await waitFor(async () => (await publishedOf(board, receiver.id))?.reason === 'cannot-tell')
+    answer = 'throw'
+    await waitFor(async () => { const one = await publishedOf(board, receiver.id); return one !== undefined && !('reason' in one) })
+    await pause(300)
+    assert.equal(receiver.isClosed(), false)
+    assert.ok(errors.includes('SYNTHETIC_CAN_RECEIVE'))
+    assert.equal(errors.includes('INVALID_RECEIVE'), false)
+  } finally { await receiver.close() }
+}))
+
+test('a receiver that polls with a reason against a board that refuses the field polls again without it', async () => {
+  // An older board: its poll takes connection, secret, turn and receive only, and answers anything else with UNKNOWN_FIELD.
+  const polls = []
+  const server = createServer((req, res) => {
+    let text = ''
+    req.on('data', b => { text += b })
+    req.on('end', () => {
+      const body = JSON.parse(text || '{}')
+      const reply = (status, value) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(value)) }
+      if (req.url.startsWith('/api/messages/register')) return reply(200, { id: 'older-board-connection', secret: 'synthetic-secret', expires: Date.now() + 15_000, leaseMs: 15_000 })
+      if (req.url.startsWith('/api/messages/disconnect')) return reply(200, { ok: true })
+      if (req.url.startsWith('/api/messages/poll')) {
+        polls.push(body)
+        if (Object.keys(body).some(key => !['connection', 'secret', 'turn', 'receive'].includes(key))) return reply(400, { error: 'UNKNOWN_FIELD' })
+        return reply(200, { messages: [], leaseMs: 15_000, contested: false })
+      }
+      reply(404, { error: 'UNKNOWN_ACTION' })
+    })
+  })
+  await new Promise(done => server.listen(0, '127.0.0.1', done))
+  const errors = []
+  const receiver = await boardClient(`http://127.0.0.1:${server.address().port}/?t=synthetic`).attach({ agent: 'codex', session: 'older-board', surface: SURFACE_IDS.cli, turn: 'session', scope: 'session', pollMs: 100, verify: async () => true, onError: error => errors.push(error.message),
+    canReceive: async () => 'watching', deliver: async () => { throw new Error('NOTHING_TO_DELIVER') } })
+  try {
+    await waitFor(() => polls.filter(one => !('reason' in one)).length >= 3)
+    assert.equal(receiver.isClosed(), false)
+    // The first poll said why; the board refused the field, so the same tick asked again without it, and no later poll says it.
+    assert.equal(polls[0].reason, 'watching')
+    assert.deepEqual(polls[1], { connection: 'older-board-connection', secret: 'synthetic-secret', turn: 'session', receive: false })
+    assert.equal(polls.filter(one => 'reason' in one).length, 1)
+    assert.deepEqual(errors, [])
+  } finally { await receiver.close(); await new Promise(done => server.close(done)) }
+})
+
 for (const agent of ['codex', 'antigravity']) test(`busy native owners remain connected and can send: ${agent}`, async () => fixture(async (board, dir) => {
   const session = '11111111-2222-4333-8444-555555555555'
   transportRow(dir, agent, session, 'working')
@@ -1900,7 +2066,7 @@ const start = async (dir, fault = '', args = ['--messages-dir', join(dir, 'messa
     }
     finally { if (child.exitCode === null && child.signalCode === null) child.kill(); await exited }
   }
-  return { address, call, close, exited, kill: signal => child.kill(signal) }
+  return { address, call, close, exited, kill: signal => child.kill(signal), stderr: () => err }
 }
 const readFileSyncSafe = file => { try { return readFileSync(file, 'utf8') } catch { return null } }
 // Transport sends need an exact progress row so the board can establish the receiver's state.
@@ -7173,6 +7339,57 @@ test('a Codex daemon whose unload delay cannot be read gets no message, and gets
     await waitFor(async () => codexStarts(second.daemon) === 1)
     assert.equal(stepped.now(), 0)
   } finally { await stepped.receiver.close() }
+}))
+
+test('a Codex daemon whose unload delay cannot be read reports cannot-tell on every poll and its error reaches the page log once', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-codex-cannot-tell-'))
+  writeFileSync(join(dir, 'progress.md'), `## Synthetic\n<!-- auto session=abcdef01 agent=codex resume=${codexThread} state=waiting updated=${new Date().toISOString()} -->\n### A Codex task\n- [~] Keep going\n<!-- /auto session=abcdef01 -->\n`)
+  const configFaults = join(dir, 'config-faults')
+  writeFileSync(configFaults, '')
+  const daemon = codexDaemon(dir, { configFaults })
+  process.env.AGENT_BOARD_CODEX_BIN = daemon.executable
+  process.env.CODEX_MOCK_CONFIG = daemon.env.CODEX_MOCK_CONFIG
+  codexShortWait()
+  let board
+  try {
+    board = await start(dir, '', ['--messages-dir', join(dir, 'messages')], codexRoutes)
+    const connection = await codexConnection(board, codexThread)
+    // The process list cannot be read, so the message waits on the long route, which needs the unload delay.
+    assert.equal(await codexSend(board, connection), 200)
+    // Each poll renews the lease: three renewals in a row, each with the reason said again.
+    const seen = new Set()
+    await waitFor(async () => {
+      const one = await publishedOf(board, connection.id)
+      if (one?.reason === 'cannot-tell') seen.add(one.expires)
+      return seen.size >= 3
+    })
+    assert.deepEqual([codexStarts(daemon), (await codexMessage(board, 'AB-CX-001')).status], [0, 'queued'])
+    // The receiver tells the page once per daemon connection, and the page writes it to its log.
+    assert.equal(board.stderr().split('UNLOAD_DELAY_UNKNOWN').length - 1, 1)
+  } finally {
+    delete process.env.AGENT_BOARD_CODEX_BIN; delete process.env.CODEX_MOCK_CONFIG; codexShortWait(false)
+    await board?.close().catch(() => undefined)
+    await removeKilledPageFolder(dir)
+  }
+})
+
+test('a Codex receiver says busy while a delivery is under way and watching while the thread is not read idle', () => codexFixture(async (board, dir) => {
+  const daemon = codexDaemon(dir, { status: 'active' })
+  const receiver = codexReceiver(board, daemon)
+  try {
+    const connection = await codexConnection(board)
+    // A running turn: nothing is claimed, and the connection says the receiver is still watching the thread.
+    await waitFor(async () => (await publishedOf(board, connection.id))?.reason === 'watching')
+  } finally { await receiver.close() }
+  // A delivery turn that never ends, with a Codex window open: from the start on, the receiver says it is busy.
+  const second = codexCase(dir, 1, { start: 'silent' })
+  const busy = codexReceiver(board, second.daemon, { clients: codexOneClient })
+  try {
+    const connection = await codexConnection(board)
+    assert.equal(await codexSend(board, connection, second.id), 200)
+    await waitFor(async () => codexStarts(second.daemon) === 1)
+    await waitFor(async () => (await publishedOf(board, connection.id))?.reason === 'busy')
+  } finally { await busy.close() }
 }))
 
 test('a Codex thread whose reads carry no updatedAt is never read as a person\'s: a turn between two looks could not be seen (#318)', () => codexFixture(async (board, dir) => {
