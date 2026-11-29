@@ -4834,31 +4834,29 @@ test("the terminal board and the board page mark any agent's question answered w
   const items = boardItems(view, [])
   const codex = items.findIndex(item => item.type === 'ask' && item.ask.agent === 'codex')
   const manual = items.findIndex(item => item.type === 'ask' && item.ask.where === 'manual')
-  const codexItem = items.find(item => item.type === 'ask' && item.ask.agent === 'codex')
-  const hideKey = codexItem?.ask.hideKey ?? ''
   const key = 'a1b2c3d4 2 Per-key limit — 100 or 300 a minute?'
-  // h on the terminal board, a button on the page: both name the question by its hide key.
-  expect(boardKey({ ...emptyBoardState, selected: codex }, 'h', items, STRINGS.en).action).toEqual({ type: 'hide', key: hideKey, text: 'Per-key limit' })
+  // h on the terminal board, a button on the page: both name the question by its block's words.
+  expect(boardKey({ ...emptyBoardState, selected: codex }, 'h', items, STRINGS.en).action).toEqual({ type: 'hide', key, text: 'Per-key limit' })
   expect(boardScreen(view, [], { ...emptyBoardState, selected: codex }, STRINGS.en, { width: 200, isColor: false })).toContain('h already answered, hide')
   // A hand-kept question is the person's own: ticking it is the answer.
   expect(boardKey({ ...emptyBoardState, selected: manual }, 'h', items, STRINGS.en).action).toBeNull()
   expect(boardKey(emptyBoardState, 'u', items, STRINGS.en).action).toEqual({ type: 'unhide', key: null })
   const model = serveModel(view, [], STRINGS.en)
   expect(model.asks.find(ask => ask.agent === 'codex')?.canHide).toBe(true)
-  expect(model.asks.find(ask => ask.agent === 'codex')?.unhideKey).toBe(`hidden:${hideKey}`)
+  expect(model.asks.find(ask => ask.agent === 'codex')?.unhideKey).toBe(`hidden:${key}`)
   expect(model.asks.find(ask => ask.project === 'docs-site')?.canHide).toBe(false)
   expect(model.asks.find(ask => ask.project === 'docs-site')?.unhideKey).toBeUndefined()
   const press = (type: string, on: string) => serveAction(items, { key: on, type, text: '', session: '' }, STRINGS.en)
   const codexKey = items[codex]?.key ?? ''
-  expect(press('hide', codexKey)).toEqual({ type: 'hide', key: hideKey, text: 'Per-key limit' })
+  expect(press('hide', codexKey)).toEqual({ type: 'hide', key, text: 'Per-key limit' })
   // A phone on the local network may hide and show again too: only the list beside the file changes.
-  expect(serveAction(items, { key: codexKey, type: 'hide', text: '', session: '' }, STRINGS.en, true)).toEqual({ type: 'hide', key: hideKey, text: 'Per-key limit' })
+  expect(serveAction(items, { key: codexKey, type: 'hide', text: '', session: '' }, STRINGS.en, true)).toEqual({ type: 'hide', key, text: 'Per-key limit' })
   expect(serveAction(items, { key: `hidden:${key}`, type: 'unhide', text: '', session: '' }, STRINGS.en, true)).toEqual({ type: 'unhide', key })
   expect(press('hide', items[manual]?.key ?? '').type).toBe('refuse')
   // Hidden, it is listed apart with a way back, and its quick answers go with it.
   const hidden = serveModel(buildView(parseProgress(SERVE_FILE), [], null, SERVE_NOW, 0, {}, STRINGS.en, [key]), [], STRINGS.en)
   expect(hidden.asks.some(ask => ask.agent === 'codex')).toBe(false)
-  expect(hidden.hidden).toEqual([{ key: `hidden:${hideKey}`, project: 'api-gateway', agent: 'codex', task: 'Rate-limit the public endpoints', text: 'Per-key limit', questionId: hideKey }])
+  expect(hidden.hidden).toEqual([{ key: `hidden:${key}`, project: 'api-gateway', agent: 'codex', task: 'Rate-limit the public endpoints', text: 'Per-key limit' }])
   expect(press('unhide', `hidden:${key}`)).toEqual({ type: 'unhide', key })
   expect(press('unhide', codexKey)).toEqual({ type: 'refuse', note: STRINGS.en.pressNothing })
   // The page's script and words carry the buttons.
@@ -4876,14 +4874,14 @@ test('hiding a question on a state=waiting session reflects answeredWaiting rath
     // 1. Before hide: question is in asks, waiting session is not in Working now
     const beforeView = buildView(parseProgress(SERVE_FILE), [], null, SERVE_NOW, 0, {}, s)
     const beforeItems = boardItems(beforeView, [])
-    const askItem = beforeItems.find(item => item.type === 'ask' && item.ask.text === 'Per-key limit')
+    const askItem = beforeItems.find(item => item.type === 'ask' && item.key.includes('a1b2c3d4'))
     expect(askItem).toBeDefined()
     const beforeModel = serveModel(beforeView, [], s, new Set(), false, undefined, false, { now: SERVE_NOW, repoOf: () => null, versions: { board: '', package: null }, unreadable: [] })
     expect(beforeModel.view.working.some(ref => ref.project === 'api-gateway')).toBe(false)
 
     // 2. Hide through the page hide action
     const acted = serveAction(beforeItems, { key: askItem!.key, type: 'hide', text: '', session: '' }, s)
-    expect(acted).toMatchObject({ type: 'hide', key: askItem!.ask.hideKey })
+    expect(acted).toMatchObject({ type: 'hide', key })
 
     // 3. After hide: question left Needs you, still-waiting session stays out of Working now and its count
     const hiddenView = buildView(parseProgress(SERVE_FILE), [], null, SERVE_NOW, 0, {}, s, [key])

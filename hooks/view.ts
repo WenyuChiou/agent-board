@@ -960,14 +960,17 @@ export const buildView = (
     ...folded.projects.map(p => ({ ...p, tasks: [...p.tasks, ...(extraByProject.get(p.name) ?? [])] })),
     ...[...extraByProject.entries()].filter(([n]) => folded.projects.every(p => p.name !== n)).map(([name, tasks]) => ({ name, tasks })),
   ]
-  // Every surface reads the one record observation builds, whether or not the caller passed
-  // a saved ledger: with none yet, the pass runs over an empty one, so a first board still
-  // offers the choices a question's own words hold, bound to them (#1500).
-  const observed = observe(questions ?? emptyQuestions(), observeProjects, mine, answered, now, false, 'preview', proofs ?? { retired: [], consumed: [] }, pending, [], frozen)
+  const observed = questions === undefined ? null : observe(questions, observeProjects, mine, answered, now, false, 'preview', proofs ?? { retired: [], consumed: [] }, pending, [], frozen)
   const scopeOf = questionScopes(projects, mine, observed?.ledger ?? questions)
   const marked = new Set(proofs === null ? [] : observed?.marked ?? answered)
   const records = observed?.ledger.records ?? []
   const recordsById = new Map(records.map(record => [record.id, record]))
+  // Bindings only: with no saved ledger, one more pass over an empty one supplies the guessed
+  // bindings the ask sites read, and nothing else reads it — keys, counts and the hidden list
+  // keep the ledger-less shape they always had, keyed by the block's own words (#1500).
+  const bound = observed ?? observe(emptyQuestions(), observeProjects, mine, answered, now, false, 'preview', proofs ?? { retired: [], consumed: [] }, pending, [], frozen)
+  const boundById = new Map(bound.ledger.records.map(record => [record.id, record]))
+  const guessedFor = (key: string | undefined) => key === undefined ? undefined : (recordsById.get(key) ?? boundById.get(key))?.guessed
   if (counts !== undefined) counts.indexRecords += records.length
   // The frozen-scope lookup, built once: filtering the whole ledger for every frozen task
   // rescanned the ledger once per task (#192). Scope, like the other record keys, never
@@ -1219,7 +1222,7 @@ export const buildView = (
           ...(lastActive === undefined ? {} : { at: lastActive }),
           dir: effectiveDir,
           ...(taskSteps !== undefined && taskSteps.length > 0 ? { steps: taskSteps } : {}),
-          ...askOf(parts.text, parts.note, step.options === undefined ? { guessed: recordsById.get(observed?.keys[slotAt(index)] ?? '')?.guessed, producer: step.questionToken ?? '' } : { options: optionsGiven(validOptions(step.options)) }),
+          ...askOf(parts.text, parts.note, step.options === undefined ? { guessed: guessedFor(bound.keys[slotAt(index)]), producer: step.questionToken ?? '' } : { options: optionsGiven(validOptions(step.options)) }),
           ...(step.native === undefined ? {} : { native: step.native }),
           where: isManual ? 'manual' : 'other',
           agent: agentOf(task),
@@ -1274,7 +1277,7 @@ export const buildView = (
             const item: WaitingItem = {
               key: `${key}::twin-${loserAuto.session}-${index}`, project: name, task: title, context, ...parts, when: loserWhen,
               ...(loserLastActive === undefined ? {} : { at: loserLastActive }), dir: effectiveDir,
-              ...askOf(parts.text, parts.note, step.options === undefined ? { guessed: recordsById.get(questionId ?? '')?.guessed, producer: step.questionToken ?? '' } : { options: optionsGiven(validOptions(step.options)) }),
+              ...askOf(parts.text, parts.note, step.options === undefined ? { guessed: guessedFor(isLoserFrozen ? undefined : bound.keys[questionSlot(loserScope, index)]), producer: step.questionToken ?? '' } : { options: optionsGiven(validOptions(step.options)) }),
               ...(step.native === undefined ? {} : { native: step.native }), where: 'other', agent: agentOf(task),
               session: loserAuto.agent !== 'claude' && loserAuto.resume !== null ? sessionName(loserAuto.resume) : loserAuto.session,
               sessionId: winnerAuto.resume ?? (winnerAuto.agent === 'claude' && RESUME.test(winnerAuto.session) ? winnerAuto.session : null),
