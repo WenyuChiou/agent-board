@@ -6189,10 +6189,14 @@ test('a fixture server that outlives the cleanup wait is described by its state,
     const text = fixtureServerState(server.pid, { dir, served, closes: ['37569 200'], fileGoneMs: null })
     assert.match(text, new RegExp(`^pid ${server.pid}; close 37569 200; address file still there after 5 s; address file now names pid ${server.pid}; `))
     assert.match(text, new RegExp(`; parent ${process.pid}; threads \\d+;`))
-    assert.match(text, /; state [RS] \((running|sleeping)\);/)
-    assert.match(text, /; thread states node:[RS]( \S+:[A-Z])*/)
+    // A child still loading Node from disk may be in disk sleep (D) for a moment, so that state counts too (#2041 review).
+    const live = '[RSD] \\((running|sleeping|disk sleep)\\)'
+    assert.match(text, new RegExp(`; state ${live};`))
+    // The main thread is named after the program file, which is `nodejs` in some Linux packages (#2041 review).
+    const mainThread = basename(process.execPath).slice(0, 15).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    assert.match(text, new RegExp(`; thread states ${mainThread}:[RSD]( \\S+:[A-Z])*;`))
     assert.match(text, /; command node <fixture>\/held\.js --serve-child;/)
-    assert.match(text, new RegExp(`; other fixture processes ${other.pid} [RS] \\((running|sleeping)\\) parent ${process.pid}: node <fixture>/held\\.js --watch$`))
+    assert.match(text, new RegExp(`; other fixture processes ${other.pid} ${live} parent ${process.pid}: node <fixture>/held\\.js --watch$`))
     // A Node installed under a home folder (nvm) shows neither its path nor the home folder.
     const synthetic = { '/proc/7/status': 'State:\tS (sleeping)\nPPid:\t1\nThreads:\t3\n', '/proc/7/cmdline': '/home/sample/.nvm/versions/node/v24.0.0/bin/node\0/home/sample/tools/x.js\0' }
     const nvm = fixtureServerState(7, { dir, served: join(dir, 'gone.json'), closes: [], fileGoneMs: 3 }, { platform: 'linux', execPath: '/home/sample/.nvm/versions/node/v24.0.0/bin/node', home: '/home/sample', list: () => [], read: file => { if (file in synthetic) return synthetic[file]; throw Object.assign(new Error('none'), { code: 'ENOENT' }) } })
