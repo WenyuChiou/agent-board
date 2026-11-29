@@ -1674,7 +1674,7 @@ const waitingStop = async (f, input = {}) => {
   const stop = f.stopAsync({}, 60_000, input)
   const until = Date.now() + 15_000
   while (boxes() === before && stop.isRunning() && Date.now() < until) await hPause(50)
-  // A first take slower than that fails here, with its own cause, not later at the note or the Replaced check.
+  // A first take slower than that fails here, with its own cause, not later at the note or the typed-later check.
   assert.notEqual(boxes(), before, 'the Stop hook took its first look at the mailbox')
   await hPause(300)
   assert.ok(stop.isRunning(), 'the Stop hook waits')
@@ -1693,9 +1693,9 @@ const waitedAnswer = async (f, id, turn = H_TURN, answers = 'synthetic-question'
   return reason
 }
 
-// #2014 review (Greptile): the note goes out before the answer is settled Replaced. A prompt hook whose output cannot be
-// written (here a file opened for reading only, which makes the write fail and the hook stop) leaves the answer Delivered and
-// its ACK claim kept, so the board never says Codex was told to follow the typed message when it was not.
+// #2014 review (Greptile) and round cap: a prompt hook whose output cannot be written (here a file opened for reading only,
+// which makes the write fail and the hook stop) leaves the answer Delivered with no typed-later mark and its ACK claim kept;
+// the mark comes only with a note that was written.
 test('a prompt hook whose note cannot be written leaves the handed-over answer Delivered and its claim kept', async () => waitFixture(async f => {
   assert.equal((await f.focus(true)).status, 200)
   appendFileSync(f.transcript, hookPromptItem(await waitedAnswer(f, 'AB-H-UNWRITTEN')) + itemCompletedEvent())
@@ -1705,46 +1705,26 @@ test('a prompt hook whose note cannot be written leaves the handed-over answer D
   try { await f.stopAsync({}, 60_000, { hook_event_name: 'UserPromptSubmit', turn_id: H_TURN, prompt: 'Synthetic: use green instead' }, fd).done }
   finally { closeSync(fd) }
   assert.deepEqual([stopMessage(f, 'AB-H-UNWRITTEN').status, stopMessage(f, 'AB-H-UNWRITTEN').error], ['accepted', ''])
+  assert.equal(stopMessage(f, 'AB-H-UNWRITTEN').typedLater, undefined)
   assert.equal(stopClaimFiles(f).length, 1)
-  // The next prompt hook of the turn writes the note, and the answer is Replaced then.
+  // The next prompt hook of the turn writes the note, and the answer is marked typed later then, its claim still kept.
   const typed = await typedAsync(f)
   assert.equal(typed.status, 0, typed.stderr)
   assert.equal(supersedeNote(typed), EN.messagesSupersedeNote, typed.stdout)
-  assert.deepEqual([stopMessage(f, 'AB-H-UNWRITTEN').status, stopMessage(f, 'AB-H-UNWRITTEN').error], ['rejected', 'REPLACED'])
-  assert.deepEqual(stopClaimFiles(f), [])
-}))
-
-// #2014 review (codex_891): the note is written but the board does not take the Replaced mark. The claim is kept, so the
-// next Stop marks it: the board does not go on calling an answer Codex was told to leave Delivered.
-test('a prompt hook whose Replaced mark the board does not take keeps the claim, and the next Stop marks it', async () => waitFixture(async f => {
-  assert.equal((await f.focus(true)).status, 200)
-  appendFileSync(f.transcript, hookPromptItem(await waitedAnswer(f, 'AB-H-UNMARKED')) + itemCompletedEvent())
-  // The board cannot write its store when the mark comes: a folder stands where its save writes the temp file.
-  const blocker = join(f.directory, `messages.json.${process.pid}.tmp`)
-  mkdirSync(blocker)
-  let typed
-  try { typed = await typedAsync(f) } finally { rmSync(blocker, { recursive: true, force: true }) }
-  assert.equal(supersedeNote(typed), EN.messagesSupersedeNote, typed.stdout)
-  assert.match(typed.stderr, /REPLACE_UNSAVED/)
-  assert.equal(stopMessage(f, 'AB-H-UNMARKED').status, 'accepted')
+  assert.deepEqual([stopMessage(f, 'AB-H-UNWRITTEN').status, stopMessage(f, 'AB-H-UNWRITTEN').error, stopMessage(f, 'AB-H-UNWRITTEN').typedLater], ['accepted', '', true])
   assert.equal(stopClaimFiles(f).length, 1)
-  // The next Stop marks it, whatever its reply says, and spends the claim.
-  assert.equal((await f.focus(false)).status, 200)
-  const stop = await f.stopAsync().done
-  assert.equal(stop.status, 0, stop.stderr)
-  assert.deepEqual([stopMessage(f, 'AB-H-UNMARKED').status, stopMessage(f, 'AB-H-UNMARKED').error], ['rejected', 'REPLACED'])
-  assert.deepEqual(stopClaimFiles(f), [])
 }))
 
-test('a person\'s prompt right after a handed-over answer adds the note and settles the answer Replaced', async () => waitFixture(async f => {
+// #2014 round cap: a hook cannot know Codex read the note, so the answer is not settled Replaced. It stays Delivered with
+// its text, marked typed later, and its ACK claim is kept for the next Stop.
+test('a person\'s prompt right after a handed-over answer adds the note and keeps the answer Delivered, marked typed later', async () => waitFixture(async f => {
   assert.equal((await f.focus(true)).status, 200)
-  appendFileSync(f.transcript, hookPromptItem(await waitedAnswer(f, 'AB-H-REPLACED')) + itemCompletedEvent())
+  appendFileSync(f.transcript, hookPromptItem(await waitedAnswer(f, 'AB-H-NOTE')) + itemCompletedEvent())
   const typed = await typedAsync(f)
   assert.equal(typed.status, 0, typed.stderr)
   assert.equal(supersedeNote(typed), EN.messagesSupersedeNote, typed.stdout)
-  assert.deepEqual([stopMessage(f, 'AB-H-REPLACED').status, stopMessage(f, 'AB-H-REPLACED').error], ['rejected', 'REPLACED'])
-  // Its ACK claim is spent: the next Stop reads nothing for it.
-  assert.deepEqual(stopClaimFiles(f), [])
+  assert.deepEqual([stopMessage(f, 'AB-H-NOTE').status, stopMessage(f, 'AB-H-NOTE').error, stopMessage(f, 'AB-H-NOTE').text, stopMessage(f, 'AB-H-NOTE').typedLater], ['accepted', '', 'Synthetic AB-H-NOTE', true])
+  assert.equal(stopClaimFiles(f).length, 1)
 }))
 
 test('a person\'s prompt after the model has acted on the answer adds no note', async () => waitFixture(async f => {
@@ -1778,11 +1758,11 @@ test('a queued prompt in the next turn adds no note', async () => waitFixture(as
   assert.equal(supersedeNote(queued), null, queued.stdout)
   assert.equal(stopMessage(f, 'AB-H-TAB').status, 'accepted')
   assert.equal(stopMessage(f, 'AB-H-TAB').typedLater, undefined)
-  // The control: in that next turn, an answer its wait handed over and the person typed over at once is replaced.
+  // The control: in that next turn, an answer its wait handed over and the person typed over at once gets the note.
   appendFileSync(f.transcript, modelActedItem() + hookPromptItem(await waitedAnswer(f, 'AB-H-NEXT', 'next-turn', 'synthetic-question-2')))
   const typed = await typedAsync(f, 'next-turn')
   assert.equal(supersedeNote(typed), EN.messagesSupersedeNote, typed.stdout)
-  assert.equal(stopMessage(f, 'AB-H-NEXT').error, 'REPLACED')
+  assert.equal(stopMessage(f, 'AB-H-NEXT').typedLater, true)
 }))
 
 test('a prompt hook reads only the session\'s own history file, so the same lines under another session\'s name replace nothing', async () => waitFixture(async f => {
@@ -1795,11 +1775,11 @@ test('a prompt hook reads only the session\'s own history file, so the same line
   assert.equal(elsewhere.status, 0, elsewhere.stderr)
   assert.equal(supersedeNote(elsewhere), null, elsewhere.stdout)
   assert.deepEqual([stopMessage(f, 'AB-H-OTHER').status, stopMessage(f, 'AB-H-OTHER').typedLater], ['accepted', undefined])
-  // The control: the same prompt naming the session's own file replaces the answer.
+  // The control: the same prompt naming the session's own file gets the note.
   const typed = await typedAsync(f)
   assert.equal(typed.status, 0, typed.stderr)
   assert.equal(supersedeNote(typed), EN.messagesSupersedeNote, typed.stdout)
-  assert.equal(stopMessage(f, 'AB-H-OTHER').error, 'REPLACED')
+  assert.equal(stopMessage(f, 'AB-H-OTHER').typedLater, true)
 }))
 
 test('a live hub takes hook mailbox calls over loopback and the hook does not write the store itself', async () => mailboxFixture(async f => {

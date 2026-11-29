@@ -922,31 +922,26 @@ test('an answer a closed wait held goes back to the queue at the next request wh
   assert.deepEqual(again.delivered.map(one => one.id), ['AB-H-STUCK'])
 }))
 
-test('a later ACK does not change a Replaced answer', () => answerHub(hub => {
+// #2014 round cap: no hook marks an answer Replaced, since a hook cannot know Codex read the note that sets it aside
+// (#2031). The hub refuses the mark, and the answer stays Delivered with its text.
+test('the hub refuses a Replaced mark, so a handed-over answer stays Delivered', () => answerHub(hub => {
   const now = Date.now()
   hTurn(hub, 'turn-1', now)
   const wait = hWait(hub, 'turn-1', now + 1)
-  hPress(hub, 'AB-H-REPLACED', 'turn-1', now + 2)
+  hPress(hub, 'AB-H-KEPT', 'turn-1', now + 2)
   const [handed] = wait.delivered
   const owner = { agent: 'codex', session: 'answer-session', id: handed.id, nonce: handed.nonce }
   hub.act('mailbox-printed', { ...owner, ref: 'a1b2c3d4e5f6' }, now + 3)
   hub.act('mailbox-accept', owner, now + 4)
   hub.waitGone(wait.waiter, now + 5)
-  // The person typed in its window while the answer waited: the hook said so, and the model was told to follow theirs.
-  hub.act('mailbox-replace', owner, now + 6)
-  const replaced = hSaved(hub, 'AB-H-REPLACED', now + 7)
-  assert.deepEqual([replaced.status, replaced.error], ['rejected', 'REPLACED'])
-  assert.equal(hStatus(replaced, now + 7, EN).line, EN.statusReplaced)
-  // The model answered the board's message after all: its ACK line is taken and changes nothing.
-  hub.act('mailbox-ack', { ...owner, reply: `ACK ${handed.nonce}` }, now + 8)
-  const after = hSaved(hub, 'AB-H-REPLACED', now + 9)
-  assert.deepEqual([after.status, after.error], ['rejected', 'REPLACED'])
-  assert.equal(hStatus(after, now + 9, EN).line, EN.statusReplaced)
+  assert.throws(() => hub.act('mailbox-replace', owner, now + 6))
+  const after = hSaved(hub, 'AB-H-KEPT', now + 7)
+  assert.deepEqual([after.status, after.error, after.text], ['accepted', '', 'words AB-H-KEPT'])
 }))
 
-// A wait hands over board answers to questions only, so only those can be replaced. A board message that answers nothing,
-// handed over at a Stop that did not wait, stays Delivered whatever a later prompt hook says.
-test('a replace for a board message that answers no question changes nothing', () => answerHub(hub => {
+// A wait hands over board answers to questions only, so only those are marked typed later. A board message that answers
+// nothing, handed over at a Stop that did not wait, stays Delivered whatever a later prompt hook says.
+test('a typed-later mark for a board message that answers no question changes nothing', () => answerHub(hub => {
   const now = Date.now()
   hTurn(hub, 'turn-1', now)
   hub.act('send', { id: 'AB-H-PLAIN', target: mailboxId('codex', 'answer-session'), turn: 'session', text: 'words AB-H-PLAIN' }, now + 1)
@@ -954,7 +949,6 @@ test('a replace for a board message that answers no question changes nothing', (
   assert.equal(taken?.id, 'AB-H-PLAIN')
   const owner = { agent: 'codex', session: 'answer-session', id: taken.id, nonce: taken.nonce }
   hub.act('mailbox-accept', owner, now + 3)
-  hub.act('mailbox-replace', owner, now + 4)
   hub.act('mailbox-typed', owner, now + 5)
   const after = hSaved(hub, 'AB-H-PLAIN', now + 6)
   assert.deepEqual([after.status, after.error, after.typedLater], ['accepted', '', undefined])
