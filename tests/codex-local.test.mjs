@@ -864,6 +864,229 @@ test('turn-start hooks deliver queued mailbox messages for Codex, Antigravity, G
   }
 }))
 
+// The installed hook worker in front of the bundled board script, as a host runs a hook (#1886). `preload` is CommonJS code
+// that runs first in every process the hook starts; it tells them apart with `isWorker`, `isScript` (the board script's hook
+// run) and `isAccept` (the board script run again to accept), and may leave what it saw in `probe`. `store` is messages.json.
+const hookedBoard = f => {
+  const script = join(f.home, 'hooked-board.mjs'), worker = join(f.home, 'agent-board-hook.mjs')
+  if (!existsSync(worker)) {
+    f.save(script, `globalThis.AGENT_BOARD = ${JSON.stringify({ hookVersion: 1, path: f.progress, codexRoot: f.root, lang: 'en' })}\n${readFileSync(f.script, 'utf8')}`)
+    f.save(worker, hookWorker(f.home, script, 'const isBoardRequest = () => false; const isDeliveryRequest = () => false', f.root))
+    holdAutomaticRecovery(f)
+  }
+  return { script, worker }
+}
+const hookProbe = f => join(f.home, 'hook-probe.json')
+const hookArgs = (f, agent, event) => ['--home', f.home, '--data-dir', f.root, '--progress-file', f.progress, '--agent', agent,
+  ...(['codex', 'cursor'].includes(agent) ? ['--codex-event'] : ['--agent-status', '--state', event === 'Stop' ? 'waiting' : 'working']), ...(agent === 'antigravity' ? ['--event', event] : [])]
+const hookInput = (event, extra) => JSON.stringify({ session_id: session, conversation_id: session, conversationId: session, hook_event_name: event, turn_id: 'mailbox-turn', generation_id: 'mailbox-turn', ...extra })
+const workerHook = (f, agent, event, extra = {}, { preload = '', deadline } = {}) => {
+  const { script, worker } = hookedBoard(f)
+  const file = join(f.home, 'hook-preload.cjs')
+  f.save(file, `const path = require('node:path'), fs = require('node:fs')
+const same = (a, b) => typeof a === 'string' && path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase()
+const isWorker = same(process.argv[1], ${JSON.stringify(worker)})
+const isAccept = same(process.argv[1], ${JSON.stringify(script)}) && process.argv.includes('--mailbox')
+const isScript = same(process.argv[1], ${JSON.stringify(script)}) && !isAccept
+const probe = ${JSON.stringify(hookProbe(f))}, store = ${JSON.stringify(join(f.directory, 'messages.json'))}
+${preload}
+`)
+  return spawnSync(process.execPath, [worker, '--hook-version', '1', '--hook-event', event, ...(deadline === undefined ? [] : ['--hook-deadline', String(deadline)]), ...hookArgs(f, agent, event)], {
+    cwd: f.home, env: { ...f.env, NODE_OPTIONS: `--require ${JSON.stringify(file)}` }, input: hookInput(event, extra), encoding: 'utf8', windowsHide: true, timeout: 20000,
+  })
+}
+// A hook may find the store busy and take nothing, once (#902); the next hook then takes the message.
+const workerTurn = (f, agent, event, extra, options, id = 'hook-mailbox-message') => {
+  const status = () => f.state().messages.find(one => one.id === id).status
+  const result = workerHook(f, agent, event, extra, options)
+  return status() === 'queued' ? workerHook(f, agent, event, extra, options) : result
+}
+const hookErrors = f => { try { return readFileSync(join(f.home, '.agent-board', 'hook-errors.log'), 'utf8') } catch { return '' } }
+
+test('the hook worker accepts a turn-start hand-over only after its own write to the agent succeeds, and a second hook meanwhile is handed nothing', async () => mailboxFixture(async f => {
+  f.seed('codex')
+  // At the worker's write, the board must not say Delivered yet; a second hook that runs then must find nothing to take.
+  const second = JSON.stringify([f.script, ...hookArgs(f, 'codex', 'UserPromptSubmit')])
+  const result = workerTurn(f, 'codex', 'UserPromptSubmit', {}, { preload: `if (isWorker) {
+  const write = process.stdout.write.bind(process.stdout)
+  process.stdout.write = (chunk, ...rest) => {
+    if (String(chunk).includes('Synthetic mailbox payload')) {
+      const status = JSON.parse(fs.readFileSync(store, 'utf8')).messages[0].status
+      const env = { ...process.env }
+      delete env.NODE_OPTIONS
+      const again = require('node:child_process').spawnSync(process.execPath, ${second}, { input: ${JSON.stringify(hookInput('UserPromptSubmit', {}))}, env, encoding: 'utf8', windowsHide: true })
+      fs.writeFileSync(probe, JSON.stringify({ status, second: again.stdout }))
+    }
+    return write(chunk, ...rest)
+  }
+}` })
+  assert.equal(result.status, 0, result.stderr)
+  assert.ok(result.stdout.includes('Synthetic mailbox payload'), result.stdout)
+  const seen = JSON.parse(readFileSync(hookProbe(f), 'utf8'))
+  assert.notEqual(seen.status, 'accepted', 'the board read Delivered before the worker wrote to the agent')
+  assert.ok(!seen.second.includes('Synthetic mailbox payload'), 'a second hook was handed the message the first one holds')
+  assert.equal(f.state().messages[0].status, 'accepted')
+  assert.equal(hookErrors(f), '')
+}))
+
+test('a board script killed or failing after it printed a hand-over leaves the claim unaccepted, the worker forwards nothing, and the next hook is handed nothing', async () => {
+  for (const ending of [
+    // Stopped by a signal after the print, before the script exits.
+    `process.on('exit', () => process.kill(process.pid, 'SIGKILL'))`,
+    // Exits non-zero after the print.
+    `process.on('exit', () => { process.exitCode = 1 })`,
+  ]) {
+    await mailboxFixture(async f => {
+      f.seed('codex')
+      const result = workerTurn(f, 'codex', 'UserPromptSubmit', {}, { preload: `if (isScript) ${ending}` })
+      assert.equal(result.status, 0, result.stderr)
+      assert.ok(!result.stdout.includes('Synthetic mailbox payload'), ending)
+      const message = f.state().messages[0]
+      assert.ok(!['accepted', 'queued'].includes(message.status), `${ending}: ${message.status}`)
+      const next = workerHook(f, 'codex', 'UserPromptSubmit')
+      assert.equal(next.status, 0, next.stderr)
+      assert.ok(!next.stdout.includes('Synthetic mailbox payload'), ending)
+      assert.notEqual(f.state().messages[0].status, 'accepted', ending)
+    })
+  }
+  // A script whose own print failed claims the message but writes no claim line, so nothing accepts it.
+  await mailboxFixture(async f => {
+    f.seed('codex')
+    const result = workerTurn(f, 'codex', 'UserPromptSubmit', {}, { preload: `if (isScript) {
+  process.stdout.write = (chunk, ...rest) => { const done = rest.find(one => typeof one === 'function'); process.nextTick(() => done?.(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }))); return false }
+  process.on('exit', () => { process.exitCode = 1 })
+}` })
+    assert.equal(result.status, 0, result.stderr)
+    assert.ok(!['accepted', 'queued'].includes(f.state().messages[0].status))
+  })
+})
+
+test('a board script that outlives the worker deadline after printing a hand-over is queued and its claim is not accepted', async () => mailboxFixture(async f => {
+  f.seed('codex')
+  const started = Date.now()
+  const result = workerTurn(f, 'codex', 'UserPromptSubmit', {}, { deadline: started + 6000, preload: `if (isScript) process.on('exit', () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20000))` })
+  assert.equal(result.status, 0, result.stderr)
+  assert.ok(!result.stdout.includes('Synthetic mailbox payload'))
+  assert.ok(!['accepted', 'queued'].includes(f.state().messages[0].status), f.state().messages[0].status)
+  assert.match(hookErrors(f), /REPORTER_QUEUED/)
+  // The queued copy and the next hook hand nothing out again.
+  const next = workerHook(f, 'codex', 'UserPromptSubmit')
+  assert.equal(next.status, 0, next.stderr)
+  assert.ok(!next.stdout.includes('Synthetic mailbox payload'))
+  assert.notEqual(f.state().messages[0].status, 'accepted')
+}))
+
+test('a hook worker whose write to the agent fails does not accept the hand-over, and the agent\'s later ACK still reads it', async () => mailboxFixture(async f => {
+  f.seed('codex')
+  const result = workerTurn(f, 'codex', 'UserPromptSubmit', {}, { preload: `if (isWorker) process.stdout.write = (chunk, ...rest) => { const done = rest.find(one => typeof one === 'function'); process.nextTick(() => done?.(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }))); return false }` })
+  assert.equal(result.status, 0, result.stderr)
+  const message = f.state().messages[0]
+  assert.ok(!['accepted', 'queued'].includes(message.status), message.status)
+  const { hookMailbox } = await importTs('../scripts/board-messaging.ts')
+  await hookMailbox(f.directory, 5000, 2000, 2000).ack('codex', session, message.id, message.nonce, `ACK ${message.nonce}`, Date.now())
+  assert.equal(f.state().messages[0].status, 'acknowledged')
+}))
+
+test('a hook worker whose write to the agent ends at or after its deadline does not start the accept', async () => mailboxFixture(async f => {
+  f.seed('codex')
+  const deadline = Date.now() + 8000
+  const result = workerTurn(f, 'codex', 'UserPromptSubmit', {}, { deadline, preload: `if (isWorker) {
+  const write = process.stdout.write.bind(process.stdout)
+  process.stdout.write = (chunk, ...rest) => { Date.now = () => ${deadline}; return write(chunk, ...rest) }
+}
+if (isAccept) fs.writeFileSync(probe, 'accept ran')` })
+  assert.equal(result.status, 0, result.stderr)
+  assert.ok(result.stdout.includes('Synthetic mailbox payload'))
+  assert.ok(!['accepted', 'queued'].includes(f.state().messages[0].status))
+  assert.equal(existsSync(hookProbe(f)), false, 'the worker started an accept after its deadline')
+}))
+
+test('a hand-over the agent got stays unaccepted when the worker\'s accept is refused or the board is busy', async () => mailboxFixture(async f => {
+  f.seed('codex')
+  // A lock no board writes makes every store call defer, as a busy store does.
+  const result = workerTurn(f, 'codex', 'UserPromptSubmit', {}, { preload: `if (isWorker) {
+  const write = process.stdout.write.bind(process.stdout)
+  process.stdout.write = (chunk, ...rest) => { if (String(chunk).includes('Synthetic mailbox payload')) fs.writeFileSync(path.join(path.dirname(store), 'server.lock'), 'busy'); return write(chunk, ...rest) }
+}` })
+  assert.equal(result.status, 0, result.stderr)
+  assert.ok(result.stdout.includes('Synthetic mailbox payload'))
+  assert.ok(!['accepted', 'queued'].includes(f.state().messages[0].status))
+  assert.match(hookErrors(f), /HOOK_ACCEPT_FAILED/)
+}))
+
+test('an accept the hook worker started is stopped at the worker deadline and the hook still returns in time', async () => mailboxFixture(async f => {
+  f.seed('codex')
+  const started = Date.now(), deadline = started + 7000
+  const result = workerTurn(f, 'codex', 'UserPromptSubmit', {}, { deadline, preload: `if (isAccept) { fs.writeFileSync(probe, 'accept ran'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20000) }` })
+  assert.equal(result.status, 0, result.stderr)
+  assert.ok(result.stdout.includes('Synthetic mailbox payload'))
+  assert.equal(readFileSync(hookProbe(f), 'utf8'), 'accept ran')
+  assert.ok(Date.now() < deadline + 2000, `the hook returned ${Date.now() - deadline} ms after its deadline`)
+  assert.ok(!['accepted', 'queued'].includes(f.state().messages[0].status))
+  assert.match(hookErrors(f), /HOOK_ACCEPT_FAILED/)
+}))
+
+test('a board script writes a claim line only for a message it printed and only when its worker accepts, and otherwise accepts itself as before', async () => {
+  await mailboxFixture(async f => {
+    f.seed('codex')
+    const handed = await hookOrDeferred(() => f.call('codex', 'UserPromptSubmit', {}, [], { AGENT_BOARD_HOOK_ACCEPTS: '1' }), result => result.stdout.includes('Synthetic mailbox payload'))
+    const message = f.state().messages[0]
+    assert.ok(!['accepted', 'queued'].includes(message.status), message.status)
+    const claims = handed.stderr.split(/\r?\n/).filter(line => line.startsWith('AGENT_BOARD_HOOK_CLAIM '))
+    assert.equal(claims.length, 1, handed.stderr)
+    assert.deepEqual(JSON.parse(claims[0].slice('AGENT_BOARD_HOOK_CLAIM '.length)), { agent: 'codex', session, id: message.id, nonce: message.nonce })
+    // Nothing waits now: a turn start that prints nothing claimed writes no claim line.
+    const empty = f.call('codex', 'UserPromptSubmit', {}, [], { AGENT_BOARD_HOOK_ACCEPTS: '1' })
+    assert.equal(empty.status, 0, empty.stderr)
+    assert.ok(!empty.stderr.includes('AGENT_BOARD_HOOK_CLAIM'), empty.stderr)
+  })
+  // Without the worker's word (an older worker, or a direct call) the script accepts itself and writes no claim line.
+  await mailboxFixture(async f => {
+    f.seed('codex')
+    const handed = await hookOrDeferred(() => f.call('codex', 'UserPromptSubmit'), result => result.stdout.includes('Synthetic mailbox payload'))
+    assert.equal(f.state().messages[0].status, 'accepted')
+    assert.ok(!handed.stderr.includes('AGENT_BOARD_HOOK_CLAIM'), handed.stderr)
+  })
+})
+
+test('the hook worker accepts only one well-formed claim line for its own agent and forwards the output as before otherwise', () => fixture(f => {
+  const progress = join(f.home, 'claim-progress.md'), runs = join(f.home, 'claim-runs.log'), lines = join(f.home, 'claim-lines.json')
+  f.save(progress, '')
+  const script = join(f.home, 'claim-board.mjs'), worker = join(f.home, 'claim-hook.mjs')
+  const envelope = JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: 'Synthetic envelope' } })
+  // A stand-in board script: a hook run prints the envelope and the claim lines it is given; an accept run records its arguments.
+  f.save(script, `globalThis.AGENT_BOARD = {"hookVersion":1,"x":1}
+import fs from 'node:fs'
+fs.appendFileSync(${JSON.stringify(runs)}, JSON.stringify(process.argv.slice(2)) + '\\n')
+if (process.argv.includes('--mailbox')) process.stdout.write(JSON.stringify({ ok: true }) + '\\n')
+else {
+  process.stdout.write(${JSON.stringify(envelope + '\n')})
+  for (const line of JSON.parse(fs.readFileSync(${JSON.stringify(lines)}, 'utf8'))) process.stderr.write(line + '\\n')
+}
+`)
+  f.save(worker, hookWorker(f.home, script, 'const isBoardRequest = () => false; const isDeliveryRequest = () => false', f.root))
+  const claim = fields => 'AGENT_BOARD_HOOK_CLAIM ' + JSON.stringify({ agent: 'codex', session, id: 'claim-message', nonce: 'a1b2c3', ...fields })
+  const run = stderrLines => {
+    f.save(lines, JSON.stringify(stderrLines))
+    rmSync(runs, { force: true })
+    const result = spawnSync(process.execPath, [worker, '--hook-version', '1', '--hook-event', 'UserPromptSubmit', '--codex-event', '--agent', 'codex', '--progress-file', progress], { env: f.env, input: JSON.stringify({ session_id: session, hook_event_name: 'UserPromptSubmit' }), encoding: 'utf8', windowsHide: true, timeout: 15000 })
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(result.stdout, envelope + '\n', JSON.stringify(stderrLines))
+    return readFileSync(runs, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  }
+  // One well-formed line among other stderr lines is accepted, by a second run of the board script.
+  const accepted = run(['board: mailbox deferred', 'AGENT_BOARD_HOOK_PENDING', claim({})])
+  assert.equal(accepted.length, 2)
+  const accept = accepted[1]
+  const flag = name => accept[accept.indexOf(name) + 1]
+  assert.deepEqual([flag('--mailbox'), flag('--agent'), flag('--session'), flag('--id'), flag('--nonce'), flag('--progress-file')], ['accept', 'codex', session, 'claim-message', 'a1b2c3', progress])
+  assert.ok(Number(flag('--hook-deadline')) > Date.now() - 60000)
+  // No claim line (an older board script), a malformed one, one for another agent, and two lines run no accept.
+  for (const stderrLines of [[], ['AGENT_BOARD_HOOK_CLAIM {not json'], [claim({ nonce: 'XYZ' })], [claim({ id: '' })], [claim({ agent: 'gemini' })], [claim({}), claim({ id: 'other-message' })]]) {
+    assert.equal(run(stderrLines).length, 1, JSON.stringify(stderrLines))
+  }
+}))
+
 test('a Codex hook mailbox is the CLI only when its history file names the terminal and no other client or background service marks the hook, so a session the app, the editor or the background service marks gets no Queue (#826)', async () => mailboxFixture(async f => {
   const { sendDecision } = await importTs('../hooks/messaging.ts')
   const { RECEIVER_ROUTES } = await importTs('../hooks/receiver-routes.ts')
@@ -1140,6 +1363,22 @@ test('a Codex Stop payload without stop_hook_active === false prints nothing and
   }
   // The control: the same Stop with the field false hands it over.
   assert.ok(handedOver(await stepEndOrDeferred(f))?.includes('Synthetic mailbox payload'))
+}))
+
+test('the hook worker accepts a Codex step-end hand-over only after it wrote the envelope to Codex', async () => stopFixture(async f => {
+  const result = workerTurn(f, 'codex', 'Stop', { stop_hook_active: false, transcript_path: f.transcript }, { preload: `if (isWorker) {
+  const write = process.stdout.write.bind(process.stdout)
+  process.stdout.write = (chunk, ...rest) => {
+    if (String(chunk).includes('Synthetic mailbox payload')) fs.writeFileSync(probe, JSON.parse(fs.readFileSync(store, 'utf8')).messages.find(one => one.id === 'hook-mailbox-message').status)
+    return write(chunk, ...rest)
+  }
+}` })
+  assert.equal(result.status, 0, result.stderr)
+  assert.ok(handedOver(result)?.includes('Synthetic mailbox payload'), result.stdout)
+  assert.notEqual(readFileSync(hookProbe(f), 'utf8'), 'accepted', 'the board read Delivered before the worker wrote to Codex')
+  assert.equal(stopMessage(f).status, 'accepted')
+  // The ACK code is still kept for the next Stop.
+  assert.equal(stopClaimFiles(f).length, 1)
 }))
 
 test('a Codex Stop that a hook already continued reads the ACK and hands nothing over', async () => stopFixture(async f => {
