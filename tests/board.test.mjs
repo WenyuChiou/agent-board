@@ -6,7 +6,7 @@ import { EventEmitter } from 'node:events'
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { createServer, request } from 'node:http'
 import { createServer as createNetServer } from 'node:net'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { registerHooks } from 'node:module'
 import { basename, join, resolve, sep } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -6139,12 +6139,15 @@ const fixtureServerState = (pid, { dir, served, closes, fileGoneMs }, {
   platform = process.platform,
   read = file => readFileSync(file, 'utf8'),
   list = folder => readdirSync(folder),
+  execPath = process.execPath,
+  home = homedir(),
 } = {}) => {
   const parts = [`pid ${pid}`, `close ${closes.join(', ') || 'none sent'}`, `address file ${fileGoneMs === null ? 'still there after 5 s' : `gone ${fileGoneMs} ms after the close`}`]
   try { parts.push(`address file now names pid ${JSON.parse(read(served)).pid}`) } catch {}
   if (platform !== 'linux') return [...parts, 'still answers a signal'].join('; ')
   const field = (status, name) => new RegExp(`^${name}:\\s*(.*)$`, 'm').exec(status)?.[1]?.trim() ?? '?'
-  const short = text => text.split(dir).join('<fixture>').replace(/\0/g, ' ').trim().slice(0, 160)
+  // No real path reaches a log: the fixture folder, the Node binary and the home folder are named, not printed.
+  const short = text => [[dir, '<fixture>'], [execPath, 'node'], [home, '~']].reduce((one, [from, to]) => from && from.length > 1 ? one.split(from).join(to) : one, text).replace(/\0/g, ' ').trim().slice(0, 160)
   try {
     const status = read(`/proc/${pid}/status`)
     parts.push(`state ${field(status, 'State')}`, `parent ${field(status, 'PPid')}`, `threads ${field(status, 'Threads')}`)
@@ -6188,8 +6191,13 @@ test('a fixture server that outlives the cleanup wait is described by its state,
     assert.match(text, new RegExp(`; parent ${process.pid}; threads \\d+;`))
     assert.match(text, /; state [RS] \((running|sleeping)\);/)
     assert.match(text, /; thread states node:[RS]( \S+:[A-Z])*/)
-    assert.match(text, /; command \S*node <fixture>\/held\.js --serve-child;/)
-    assert.match(text, new RegExp(`; other fixture processes ${other.pid} [RS] \\((running|sleeping)\\) parent ${process.pid}: \\S*node <fixture>/held\\.js --watch$`))
+    assert.match(text, /; command node <fixture>\/held\.js --serve-child;/)
+    assert.match(text, new RegExp(`; other fixture processes ${other.pid} [RS] \\((running|sleeping)\\) parent ${process.pid}: node <fixture>/held\\.js --watch$`))
+    // A Node installed under a home folder (nvm) shows neither its path nor the home folder.
+    const synthetic = { '/proc/7/status': 'State:\tS (sleeping)\nPPid:\t1\nThreads:\t3\n', '/proc/7/cmdline': '/home/sample/.nvm/versions/node/v24.0.0/bin/node\0/home/sample/tools/x.js\0' }
+    const nvm = fixtureServerState(7, { dir, served: join(dir, 'gone.json'), closes: [], fileGoneMs: 3 }, { platform: 'linux', execPath: '/home/sample/.nvm/versions/node/v24.0.0/bin/node', home: '/home/sample', list: () => [], read: file => { if (file in synthetic) return synthetic[file]; throw Object.assign(new Error('none'), { code: 'ENOENT' }) } })
+    assert.match(nvm, /; command node ~\/tools\/x\.js;/)
+    assert.doesNotMatch(nvm, /\/home\/sample/)
     assert.doesNotMatch(text, new RegExp(dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
     // Off Linux nothing under /proc is read.
     const offLinux = fixtureServerState(42, { dir, served: join(dir, 'gone.json'), closes: [], fileGoneMs: 12 }, { platform: 'win32', read: () => { throw new Error('read') } })
