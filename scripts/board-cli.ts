@@ -111,7 +111,8 @@ type ParsedCli = {
   positionals: string[]
   sendPair: CliPair
   unknown?: string
-  // Value options written with no value after them at least once, and those whose first place has none.
+  // Value options written with no value after them at least once, and those whose first place has nothing after it or
+  // an option starting with `--`: the only values the setup and hook commands refuse themselves (codex-local.ts, `flag`).
   valueless: Set<string>
   firstValueless: Set<string>
 }
@@ -152,7 +153,7 @@ const parseCliArgs = (argv: readonly string[]): ParsedCli => {
         i += 1
       } else {
         valueless.add(arg)
-        if (isFirst) firstValueless.add(arg)
+        if (isFirst && (next === undefined || next.startsWith('--'))) firstValueless.add(arg)
       }
       continue
     }
@@ -3835,8 +3836,10 @@ const run = async (): Promise<void> => {
   // A file, folder or project option followed by another option, or by nothing, at any of its places, has no value: the
   // board stops with its usage line. It never falls back to the default board or folder, which a command such as --tidy
   // would then rewrite (#1776 review). Setup, removal and hook commands read their own folders and name the missing value
-  // in their own words when an option's first place has none (MISSING_ARGUMENT), so those cases are left to them.
-  const isLocalMode = hasAnyFlag(LOCAL_MODES)
+  // in their own words when an option's first place has none (MISSING_ARGUMENT), so those cases are left to them, but
+  // only when the command reaches them: --json, --mcp, --send, --status and --legacy-connect-request run first and
+  // would read the default board (#1776 review).
+  const isLocalMode = hasAnyFlag(LOCAL_MODES) && !isJsonBoard && !hasAnyFlag(['--mcp', '--send', '--status', '--legacy-connect-request'])
   if (PATH_FLAGS.some(name => parsedCli.valueless.has(name) && !(isLocalMode && LOCAL_PATH_FLAGS.includes(name) && parsedCli.firstValueless.has(name)))) {
     process.stderr.write(`${s.boardUsage}\n`)
     process.exitCode = 1
