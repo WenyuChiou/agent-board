@@ -3731,7 +3731,7 @@ export const LINES = [
 "var programFor2 = (executable, args) => /\\.m?js$/i.test(executable) ? { command: process.execPath, args: [executable, ...args], isShell: false } : { command: executable, args: [...args], isShell: false };",
 "var openclawSessionsIn = (text) => parseProgress(text).flatMap((project) => project.tasks.flatMap((task) => {",
 "  const auto = task.auto;",
-"  return auto?.agent === \"openclaw\" && auto.state !== \"ended\" ? [{ id: auto.resume ?? auto.session, ...auto.dir ? { dir: auto.dir } : {} }] : [];",
+"  return auto?.agent === \"openclaw\" && auto.state !== \"ended\" && auto.resume ? [{ id: auto.resume, ...auto.dir ? { dir: auto.dir } : {} }] : [];",
 "}));",
 "var startOpenclawReceiver = ({",
 "  boardUrl,",
