@@ -388,8 +388,12 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
         if (body.crossProject !== undefined && typeof body.crossProject !== 'boolean') throw new Error('INVALID_CROSS_PROJECT')
         let from: string
         let senderTitle: string | undefined
+        const live = [...connections.values()].filter(one => one.agent === agent && one.session === session && one.expires > now)
+        const mailbox = state.mailboxes?.find(one => one.agent === agent && one.session === session)
         if (body.source !== undefined || body.secret !== undefined) {
           const sender = authenticated(body.source, body.secret, now)
+          // A second registration of the session makes both connections contested: neither proves which one is the sender.
+          if (sender.contested) throw new Error('CONTESTED')
           from = address(sender.agent, sender.session)
           if (body.from !== undefined && body.from !== from) throw new Error('INVALID_SENDER')
           const senderReport = reports
@@ -400,10 +404,11 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
             ? sanitizeSenderTitle(senderReport.title, text => redact(text, home, process.platform === 'win32')) || undefined
             : undefined
         } else {
-          from = peerSender(body.from)
+          // With no credentials the sender it names is kept only where it was before (#1776 review): to a mailbox, whose folder
+          // digest the caller names. To a live session, or across projects, anyone with the board's address could name anyone.
+          const named = peerSender(body.from)
+          from = live.length === 0 && mailbox !== undefined && body.crossProject !== true ? named : 'unverified'
         }
-        const live = [...connections.values()].filter(one => one.agent === agent && one.session === session && one.expires > now)
-        const mailbox = state.mailboxes?.find(one => one.agent === agent && one.session === session)
         const target = live.length > 1 ? { ...live[0]!, contested: true } : live[0] ?? mailbox
         const existing = state.messages.find(one => one.id === body.id)
         if (existing && existing.to !== address(agent, session)) throw new Error('ID_CONFLICT')
