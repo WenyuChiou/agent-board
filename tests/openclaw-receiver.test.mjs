@@ -527,3 +527,13 @@ test('an OpenClaw session reported through the plugin\'s block writer is listed 
     assert.equal(call.cwd, w.home, 'run in the OpenClaw state folder')
   } finally { app.kill(); w.done() }
 })
+
+// Greptile review (PR #2042): a card imported from another machine (scripts/remote-reporter/merge.py strips `resume=` and
+// `dir=`) names no session OpenClaw on this machine knows. It is never listed, so Send never runs a turn here for it; only a
+// row carrying the host's own session id (`resume=`, as the plugin's reports do) is.
+test('an OpenClaw card imported from another machine, with no resume id, is not listed, so nothing runs here for it (#2039)', () => {
+  const imported = `## Synthetic\n<!-- auto session=abcdef01 agent=openclaw source=openclaw-remote owner=${'c'.repeat(64)} state=waiting updated=2026-11-29T00:00:00.000Z -->\n### Remote\n- [?] Orange or teal?\n<!-- /auto session=abcdef01 -->\n`
+  assert.deepEqual(openclawSessionsIn(imported), [])
+  const local = imported.replace('state=waiting', `state=waiting resume=${SESSION}`)
+  assert.deepEqual(openclawSessionsIn(local).map(one => one.id), [SESSION], 'the same row with its host id is listed')
+})
