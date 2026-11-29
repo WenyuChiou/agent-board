@@ -386,7 +386,7 @@ const readList = (mirror: ProgressMirror, listed: readonly ListedTask[], now: nu
     const handoffTo = known?.handoffTo && known.subject === item.subject ? known.handoffTo : undefined
     const status = handoffTo ? 'completed' : item.status
 
-    return {
+    const rebuilt: ProgressMirrorTask = {
       id: item.id,
       subject: item.subject,
       status,
@@ -402,6 +402,11 @@ const readList = (mirror: ProgressMirror, listed: readonly ListedTask[], now: nu
       blockedBy: [...item.blockedBy],
       ...(known?.questionRevision === undefined ? {} : { questionRevision: known.questionRevision }),
     }
+    // The list's words are the file's words: re-stamp the binding from them, so the own
+    // pane keeps its buttons under unchanged words and drops them under a hand edit, as
+    // the ledger-backed views already do (#1500). A step answered in its own window
+    // carries no binding, as before.
+    return known?.native === undefined ? stampGuessed(rebuilt) : rebuilt
   }),
   updated: now,
 })

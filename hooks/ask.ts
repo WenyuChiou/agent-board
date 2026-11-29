@@ -218,6 +218,9 @@ const listBefore = (before: string): string[] | typeof UNCLEAR_AMOUNTS | null =>
   } else items[0] = first
   const isItem = (one: string): boolean => one !== '' && one.length <= 40 && one.split(/\s+/).length <= 4 && !CLAUSE_OPENING.test(one)
   const isList = isListed || items.length >= 3 || isSerial || isAsked
+  // A list-shaped run with a bad entry is refused whole: falling through to the pairing
+  // below would salvage a shorter list from the valid remainder (#1500).
+  if (isList && items.length >= 2 && !items.every(isItem)) return UNCLEAR_AMOUNTS
   return isList && items.length >= 2 && items.every(isItem) ? items : null
 }
 

@@ -4490,6 +4490,8 @@ export const LINES = [
 "    items[0] = first;",
 "  const isItem = (one) => one !== \"\" && one.length <= 40 && one.split(/\\s+/).length <= 4 && !CLAUSE_OPENING.test(one);",
 "  const isList = isListed || items.length >= 3 || isSerial || isAsked;",
+"  if (isList && items.length >= 2 && !items.every(isItem))",
+"    return UNCLEAR_AMOUNTS;",
 "  return isList && items.length >= 2 && items.every(isItem) ? items : null;",
 "};",
 "var optionsOf2 = (text) => {",
