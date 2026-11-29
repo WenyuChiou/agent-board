@@ -29,12 +29,6 @@ const MESSAGE_LABEL: Record<Message['status'], (s: Strings) => string> = {
 const cleanOneLine = (text: string): string =>
   text.replace(/[\r\n\t\0]+/g, ' ').replace(/\s+/g, ' ').trim()
 
-export const sanitizeSenderTitle = (title: string, scrub: (text: string) => string = text => text): string =>
-  cleanOneLine(scrub(title)
-    .replace(/^\s*agent board message\b|reply first with this line alone|<<<\s*AB-|AB-[0-9a-f]{6,32}\s*>>>/gi, ' ')
-    .replace(/"/g, "'"))
-    .slice(0, 120)
-
 const tokenize = (text: string): string[] =>
   text.toLowerCase().split(/[^a-z0-9\u4e00-\u9fff]+/i).filter(Boolean)
 

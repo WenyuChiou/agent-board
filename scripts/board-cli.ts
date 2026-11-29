@@ -3645,12 +3645,6 @@ const fetchHubTargets = async (serverUrl: string): Promise<{ connections: Connec
   }
 }
 
-const receiverCredentials = (): { source: string; secret: string } | null => {
-  const source = process.env.AGENT_BOARD_CONNECTION_ID
-  const secret = process.env.AGENT_BOARD_CONNECTION_SECRET
-  return source && secret ? { source, secret } : null
-}
-
 const peerSendFailureNote = (code: string): string =>
   code === 'HOP_LIMIT' ? s.cliSendHopLimit(HOP_LIMIT)
     : code === 'PEER_PAUSED' ? s.cliSendPaused
@@ -3724,11 +3718,8 @@ const runCliSend = async (): Promise<void> => {
     const liveConnections = hubTargets?.connections ?? []
     const liveMailboxes = hubTargets?.mailboxes ?? state.mailboxes ?? []
     const pool = mergedConnections(liveConnections, liveMailboxes, meta, now)
-    const creds = receiverCredentials()
-    if (creds !== null && serverUrl === null) throw new Error('CONNECTOR_NOT_CONNECTED')
-    const matchedSender = creds === null ? undefined : liveConnections.find(box => box.id === creds.source && box.expires > now)
-    const senderAddress = matchedSender ? address(matchedSender.agent, matchedSender.session) : undefined
-    const senderDigest = (): string | undefined => matchedSender?.folderDigest ?? workspaceDigest(process.cwd())
+    // The hub cannot tell who runs this command, so a send from here is always unverified, whatever the environment holds (#1776).
+    const senderDigest = (): string | undefined => workspaceDigest(process.cwd())
     const text = rawBody.trim()
     const sendViaHub = async (candidate: SendCandidate): Promise<void> => {
       const sent = await postMessageAction(serverUrl!, 'peer-send', {
@@ -3736,7 +3727,7 @@ const runCliSend = async (): Promise<void> => {
         session: candidate.connection.session,
         text,
         id,
-        ...(creds !== null ? { source: creds.source, secret: creds.secret } : { from: 'unverified' }),
+        from: 'unverified',
         folderDigest: senderDigest() ?? '',
         ...(isCrossProject ? { crossProject: true } : {}),
       })
@@ -3755,7 +3746,7 @@ const runCliSend = async (): Promise<void> => {
     const saved = rawId === undefined ? undefined : state.messages.find(one => one.id === id)
     if (saved !== undefined) {
       const candidate = savedRecipient(saved, meta, now)
-      if (candidate === null || resolveSendTarget(targetQuery, [candidate], now, s, senderAddress).kind !== 'unique') throw new Error('ID_CONFLICT')
+      if (candidate === null || resolveSendTarget(targetQuery, [candidate], now, s).kind !== 'unique') throw new Error('ID_CONFLICT')
       if (serverUrl !== null) {
         await sendViaHub(candidate)
         return
@@ -3765,7 +3756,7 @@ const runCliSend = async (): Promise<void> => {
       process.stdout.write(`${s.cliSendSent(formatSendCandidate(candidate, now, s, scrubCli))}\n`)
       return
     }
-    const resolution = resolveSendTarget(targetQuery, targetCandidates(pool, meta, now), now, s, senderAddress)
+    const resolution = resolveSendTarget(targetQuery, targetCandidates(pool, meta, now), now, s)
     if (resolution.kind === 'none') {
       process.stderr.write(`${s.cliSendOffline}\n`)
       process.exitCode = 1

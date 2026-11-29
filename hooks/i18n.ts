@@ -69,7 +69,6 @@ export const ZH_TW = {
   cliSendRefused: (reason: string): string => `未送出（${reason}）。`,
   cliSendUncertain: (id: string): string => `無法確認訊息是否已送達；看板可能已經保存。請使用 --id ${id} 重試，避免重複送出。`,
   cliSendSent: (target: string): string => `已排入傳送給 ${target}。`,
-  cliSendSenderWithTitle: (agent: string, title: string): string => `${agent}（任務「${title}」）`,
   cliSendNoReplyLoop: '除非使用者明確要求，請勿主動回傳訊息給發送端。',
   messagesDeliveryBoard: 'Agent Board message, sent from the board page on this computer (not typed in this window). The board cannot confirm who pressed Send.',
   messagesDeliveryAgent: (agent: string): string => `Agent Board message from another agent's session (${agent}), not from the person, sent through Agent Board.`,

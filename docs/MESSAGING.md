@@ -1023,9 +1023,13 @@ Sending requires the running board hub (`BOARD_NOT_RUNNING`) and a target enroll
 in the same workspace (`WORKSPACE_UNKNOWN` or `WORKSPACE_MISMATCH` otherwise).
 Contested owners, peer pause, hop limit and pair budget can refuse delivery. Peer pause and pair budget
 also apply to a connected adapter's own sends. An unverified sender's message cannot be passed on.
-A send with no connection credentials keeps the sender it names only to a mailbox in the workspace it names;
-to a live session, or with `--cross-project`, it is sent as unverified. A contested connection's credentials
-send nothing (`CONTESTED`).
+Nothing proves who a sender is: every caller of `peer-send` holds the same token, so the sender it names is a claim,
+and `source` and `secret` are refused (`UNKNOWN_FIELD`). A new message keeps the sender it names only when the session
+has no live connection, its mailbox was enrolled by MCP with a folder digest of its own, that digest is the caller's,
+and the send is not `--cross-project`; otherwise it is sent as unverified. A folder digest taken from a progress report
+may let a message in, never a name. `agent-board --send` always sends as unverified, whatever its environment holds.
+A retry of a saved id never works the sender out again: with the same recipient and text it returns the saved message
+when the saved sender is unverified or is the name the retry claims, and otherwise is refused (`ID_CONFLICT`).
 A message holds its session while it is open (not acknowledged, rejected, expired or dismissed) and
 either uncertain (except an OpenCode wake that reads "sent, not confirmed", which keeps its text and holds nothing), or accepted when a live receiver's connection claimed it last, or accepted when its
 mailbox claimed it last and an ACK is marked as awaited on it. An accept request that carries

@@ -31,7 +31,6 @@ export const ZH_CN: Strings = {
   cliSendRefused: (reason: string): string => `未发送（${reason}）。`,
   cliSendUncertain: (id: string): string => `无法确认消息是否已送达；看板可能已经保存。请使用 --id ${id} 重试，避免重复发送。`,
   cliSendSent: (target: string): string => `已排队发送给 ${target}。`,
-  cliSendSenderWithTitle: (agent: string, title: string): string => `${agent}（任务“${title}”）`,
   cliSendNoReplyLoop: '除非用户明确要求，请勿主动回传消息给发送端。',
   messagesDeliveryBoard: 'Agent Board message, sent from the board page on this computer (not typed in this window). The board cannot confirm who pressed Send.',
   messagesDeliveryAgent: (agent: string): string => `Agent Board message from another agent's session (${agent}), not from the person, sent through Agent Board.`,

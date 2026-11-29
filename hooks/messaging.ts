@@ -1,5 +1,4 @@
 import { type Strings, ZH_TW } from './i18n.ts'
-import { asData, dataBlock } from './data-block.ts'
 import { sha256 } from './sha256.ts'
 
 // Where a connection or a message comes from. Only this computer for now; the field is kept so
@@ -19,7 +18,6 @@ export type Message = {
   turn: string
   from: string
   to: string
-  senderTitle?: string
   // Empty once the message is finished; the hash stays, so a retry is still told from a reused id.
   text: string
   hash: string
@@ -353,36 +351,24 @@ export const pruneMessages = (state: MessageState, now: number): MessageState =>
   return messages.length === state.messages.length && messages.every((one, i) => one === state.messages[i]) ? state : { ...state, messages }
 }
 
-const deliveryAgentName = (agent: string, s: Strings): string => {
-  if (agent === '') return ''
-  const key = Object.hasOwn(s.agentNames, agent) ? agent : agent.toLowerCase()
-  return Object.hasOwn(s.agentNames, key) ? s.agentNames[key] ?? agent : agent
-}
+// An unverified sender is named as such: its message says nobody has shown who sent it.
+const deliverySender = (message: Pick<Message, 'from' | 'framingNonce'>): string =>
+  message.from === 'unverified' ? 'unverified' : message.framingNonce ? senderLabel(message.from) : agentOf(message.from)
 
-const deliverySender = (message: Pick<Message, 'from' | 'framingNonce' | 'senderTitle'>, s: Strings): string => {
-  if (message.from === 'unverified') return 'unverified'
-  if (message.senderTitle) return deliveryAgentName(agentOf(message.from), s)
-  return message.framingNonce ? senderLabel(message.from) : agentOf(message.from)
-}
-
-export const deliveryText = (message: Message, s: Strings = ZH_TW): string => {
-  const title = message.from !== 'board' && message.from !== 'unverified' && message.senderTitle ? asData(message.senderTitle, 120) : ''
-  return [
-    message.from === 'board'
-      ? s.messagesDeliveryBoard
-      : s.messagesDeliveryAgent(deliverySender(message, s)),
-    s.messagesDeliveryWarning,
-    ...(message.from === 'board' ? [] : [s.cliSendNoReplyLoop]),
-    ...(title === '' ? [] : dataBlock([s.cliSendSenderWithTitle(deliveryAgentName(agentOf(message.from), s), title)], s)),
-    // A Codex thread has run one message twice (L2), so it is told what to do when it has answered already; a message
-    // sent again says that in its own line.
-    ...(message.redelivered ? [s.messagesDeliveryRepeat] : agentOf(message.to) === 'codex' ? [s.messagesDeliveryAnswered(message.nonce)] : []),
-    s.messagesDeliveryAck(message.nonce),
-    `<<<AB-${message.framingNonce ?? message.nonce}`,
-    message.text,
-    `AB-${message.framingNonce ?? message.nonce}>>>`,
-  ].join('\n')
-}
+export const deliveryText = (message: Message, s: Strings = ZH_TW): string => [
+  message.from === 'board'
+    ? s.messagesDeliveryBoard
+    : s.messagesDeliveryAgent(deliverySender(message)),
+  s.messagesDeliveryWarning,
+  ...(message.from === 'board' ? [] : [s.cliSendNoReplyLoop]),
+  // A Codex thread has run one message twice (L2), so it is told what to do when it has answered already; a message
+  // sent again says that in its own line.
+  ...(message.redelivered ? [s.messagesDeliveryRepeat] : agentOf(message.to) === 'codex' ? [s.messagesDeliveryAnswered(message.nonce)] : []),
+  s.messagesDeliveryAck(message.nonce),
+  `<<<AB-${message.framingNonce ?? message.nonce}`,
+  message.text,
+  `AB-${message.framingNonce ?? message.nonce}>>>`,
+].join('\n')
 
 // Observation is not an authorization token. Only an exact, newer progress report
 // satisfies a handoff; a transport acceptance or even an ACK cannot do so.
@@ -433,7 +419,7 @@ export const dismissMessage = (state: MessageState, id: string, now: number): Me
   }) : message) }
 }
 
-export const queueMessage = (state: MessageState, input: Record<string, unknown>, from: string, target: Connection | undefined, now: number, origin: Origin = 'local', framingNonce?: string, line?: RouteLine, surface?: string, senderTitle?: string): { state: MessageState; message: Message } => {
+export const queueMessage = (state: MessageState, input: Record<string, unknown>, from: string, target: Connection | undefined, now: number, origin: Origin = 'local', framingNonce?: string, line?: RouteLine, surface?: string): { state: MessageState; message: Message } => {
   messageFields(input, ['id', 'target', 'turn', 'text', 'answers'])
   if (input.answers !== undefined && !isAnswersId(input.answers)) throw new Error('INVALID_ID')
   const answers = from === 'board' ? input.answers : undefined
@@ -468,10 +454,7 @@ export const queueMessage = (state: MessageState, input: Record<string, unknown>
   if (open.filter(one => one.from === from).length >= PAIR_OPEN_CAP) throw new Error('PAIR_BUSY')
   // Finished messages the count cannot drop still fill the file, so the file has a ceiling of its own.
   if (state.messages.filter(isOpen).length >= OPEN_CAP || state.messages.length >= OPEN_CAP + FINISHED_KEEP_COUNT) throw new Error('MESSAGE_LIMIT')
-  const cleanTitle = from !== 'board' && from !== 'unverified' && typeof senderTitle === 'string'
-    ? senderTitle.replace(/[\r\n\t\0]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120)
-    : ''
-  const message: Message = { ...request, ...(cleanTitle === '' ? {} : { senderTitle: cleanTitle }), ...(answers === undefined ? {} : { answers }), ...(answers === undefined || target.hostTurn === undefined ? {} : { boundTurn: target.hostTurn }), ...(line === undefined ? {} : { line }), ...(surface === undefined ? {} : { surface }), ...(framingNonce === undefined ? {} : { framingNonce }), hash: textHash(request.text), origin, to, hops, claimed: 0, nonce: '', status: 'queued', updated: now, reply: '', error: '' }
+  const message: Message = { ...request, ...(answers === undefined ? {} : { answers }), ...(answers === undefined || target.hostTurn === undefined ? {} : { boundTurn: target.hostTurn }), ...(line === undefined ? {} : { line }), ...(surface === undefined ? {} : { surface }), ...(framingNonce === undefined ? {} : { framingNonce }), hash: textHash(request.text), origin, to, hops, claimed: 0, nonce: '', status: 'queued', updated: now, reply: '', error: '' }
   return { state: { ...state, messages: [...state.messages, message] }, message }
 }
 // `stepEndTurn`: the turn a step-end take ends (Codex's Stop hook, #319).

@@ -1,7 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { type BigIntStats, closeSync, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
 import { request } from 'node:http'
-import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { acceptMailboxMessage, attemptMailboxMessage, endMailbox, enrollMailbox, enrollMcp, expireMailboxes, MAILBOX_CAP, mailboxId, markBusy, releaseMailboxMessage, shownWake, SIDECAR_ALIVE_MS, startOrdinal, takeMailboxMessage, turnsOfLog, wakeAction, type TurnLog, type TurnsOfSession } from '../hooks/hook-messages'
 import { address, claimMessages, deliveryText, disconnectMessages, dismissMessage, FINISHED_KEEP_COUNT, HOLD_REASONS, HOP_LIMIT, isAnswersId, isFinished, isHostTurn, isMailboxSurfaceLost, isMailboxTarget, MAILBOX_REDELIVERIES, messageFields, messageId, messageReceipt, messageText, observeSession, OPEN_CAP, openAnswer, originOf, pruneMessages, queueMessage, rebindMessages, restartMessages, ROUTE_LINES, sendDecision, shownMessage, sidecarRoutes, textHash } from '../hooks/messaging'
@@ -10,8 +9,6 @@ import type { ReceiverRoutes, RouteLine, RowState } from '../hooks/messaging'
 import type { Connection, HoldReason, Message, MessageState, ProgressBinding, SessionExpectation } from '../hooks/messaging'
 import { STALE_MS } from '../hooks/parse'
 import { isClaimRef, isTurnNumber, parseMessageStore, queuedMessagingOf, shownMessages, storedMessageState } from '../hooks/queued-store'
-import { redact } from '../hooks/board'
-import { sanitizeSenderTitle } from '../hooks/cli-send'
 import { isTimeout, privateFolder, takePrivateFolderHandoff } from './private-folder'
 import { workspaceDigest } from './folder-identity'
 import { claimMessageStore } from './message-store-claim'
@@ -383,42 +380,33 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
         }
       }
       if (action === 'peer-send') {
-        messageFields(body, ['agent', 'session', 'text', 'id', 'from', 'source', 'secret', 'folderDigest', 'crossProject'])
+        messageFields(body, ['agent', 'session', 'text', 'id', 'from', 'folderDigest', 'crossProject'])
         const agent = messageId(body.agent), session = messageId(body.session)
         if (body.crossProject !== undefined && typeof body.crossProject !== 'boolean') throw new Error('INVALID_CROSS_PROJECT')
-        let from: string
-        let senderTitle: string | undefined
         const live = [...connections.values()].filter(one => one.agent === agent && one.session === session && one.expires > now)
         const mailbox = state.mailboxes?.find(one => one.agent === agent && one.session === session)
-        if (body.source !== undefined || body.secret !== undefined) {
-          const sender = authenticated(body.source, body.secret, now)
-          // A second registration of the session makes both connections contested: neither proves which one is the sender.
-          if (sender.contested) throw new Error('CONTESTED')
-          from = address(sender.agent, sender.session)
-          if (body.from !== undefined && body.from !== from) throw new Error('INVALID_SENDER')
-          const senderReport = reports
-            .filter(report => report.agent === sender.agent && report.session === sender.session && typeof report.title === 'string' && report.title.trim() !== '')
-            .sort((a, b) => b.updated - a.updated)[0]
-          const home = (() => { try { return homedir() } catch { return '' } })()
-          senderTitle = senderReport?.title
-            ? sanitizeSenderTitle(senderReport.title, text => redact(text, home, process.platform === 'win32')) || undefined
-            : undefined
-        } else {
-          // With no credentials the sender it names is kept only where it was before (#1776 review): to a mailbox, whose folder
-          // digest the caller names. To a live session, or across projects, anyone with the board's address could name anyone.
-          const named = peerSender(body.from)
-          from = live.length === 0 && mailbox !== undefined && body.crossProject !== true ? named : 'unverified'
-        }
+        const named = peerSender(body.from)
         const target = live.length > 1 ? { ...live[0]!, contested: true } : live[0] ?? mailbox
         const existing = state.messages.find(one => one.id === body.id)
         if (existing && existing.to !== address(agent, session)) throw new Error('ID_CONFLICT')
-        if (!existing && body.crossProject !== true) {
-          const boundDir = reports.find(report => report.agent === agent && report.session === session && typeof report.dir === 'string' && report.dir !== '')?.dir
-          const targetDigest = target?.folderDigest ?? mailbox?.folderDigest ?? (boundDir ? workspaceDigest(boundDir) : undefined)
-          if (!targetDigest) throw new Error('WORKSPACE_UNKNOWN')
-          if (targetDigest !== body.folderDigest) throw new Error('WORKSPACE_MISMATCH')
+        // Nothing here proves who a sender is: every caller holds the same token, so `from` is a claim. A name is kept only where main
+        // kept it (#1776): to an MCP mailbox whose own folder digest the caller names, with no live connection to the session and no
+        // `crossProject`. A digest taken from a report may let the message in, never a name.
+        let from: string
+        if (existing) {
+          // A retry never works the sender out again: the target may have changed since, and so would the answer.
+          if (existing.from !== 'unverified' && existing.from !== named) throw new Error('ID_CONFLICT')
+          from = existing.from
+        } else {
+          if (body.crossProject !== true) {
+            const boundDir = reports.find(report => report.agent === agent && report.session === session && typeof report.dir === 'string' && report.dir !== '')?.dir
+            const targetDigest = target?.folderDigest ?? mailbox?.folderDigest ?? (boundDir ? workspaceDigest(boundDir) : undefined)
+            if (!targetDigest) throw new Error('WORKSPACE_UNKNOWN')
+            if (targetDigest !== body.folderDigest) throw new Error('WORKSPACE_MISMATCH')
+          }
+          from = live.length === 0 && mailbox?.folderDigest !== undefined && mailbox.folderDigest === body.folderDigest && body.crossProject !== true ? named : 'unverified'
         }
-        const queued = queueMessage(state, { id: body.id, text: body.text, target: existing?.target ?? target?.id, turn: existing?.turn ?? target?.turn }, from, target, now, 'local', randomBytes(16).toString('hex'), undefined, undefined, senderTitle)
+        const queued = queueMessage(state, { id: body.id, text: body.text, target: existing?.target ?? target?.id, turn: existing?.turn ?? target?.turn }, from, target, now, 'local', randomBytes(16).toString('hex'))
         save(queued.state, now)
         return shownMessage(queued.message)
       }

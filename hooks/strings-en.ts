@@ -31,7 +31,6 @@ export const EN: Strings = {
   cliSendRefused: (reason: string): string => `Not sent (${reason}).`,
   cliSendUncertain: (id: string): string => `Delivery could not be confirmed; the hub may have saved it. Retry with --id ${id} to check without sending twice.`,
   cliSendSent: (target: string): string => `Sent to ${target}.`,
-  cliSendSenderWithTitle: (agent: string, title: string): string => `${agent}, task "${title}"`,
   cliSendNoReplyLoop: 'Do not message the sender back unless the person explicitly asked.',
   messagesDeliveryBoard: 'Agent Board message, sent from the board page on this computer (not typed in this window). The board cannot confirm who pressed Send.',
   messagesDeliveryAgent: (agent: string): string => `Agent Board message from another agent's session (${agent}), not from the person, sent through Agent Board.`,
