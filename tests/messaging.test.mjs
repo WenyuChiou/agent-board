@@ -6502,6 +6502,7 @@ test('a Codex window whose prompt names a server command is still a window (#190
     { pid: 52, started: at, name: 'codex.exe', argv: 'codex.exe -m synthetic-model "is mcp-server running?"' },
     { pid: 53, started: at, name: 'codex.exe', argv: 'codex -c "notes=app-server" "read the logs"' },
     { pid: 54, started: at, name: 'codex.exe', argv: 'codex resume --last "compare app-server and mcp-server"' },
+    { pid: 55, started: at, name: 'codex.exe', argv: 'codex "say \\"app-server\\" twice"' },
   ]
   for (const row of windows) assert.deepEqual(terminalClients([row], 'win32'), { clients: [`${row.pid}:${at}`], isUnsure: false }, row.argv)
   // The same on Linux, whose command line quotes an argument holding a space.
@@ -6514,6 +6515,10 @@ test('a Codex window whose prompt names a server command is still a window (#190
     { pid: 73, started: at, name: 'codex.exe', argv: '"C:\\Program Files\\Codex\\codex.exe" app-server proxy' },
     { pid: 74, started: at, name: 'codex.exe', argv: '"C:\\Program Files\\Codex\\codex.exe" -c features.prefer_mxc=true -c "forced_login_method=\\"chatgpt\\"" exec-server --listen stdio' },
     { pid: 75, started: at, name: 'codex.exe', argv: 'codex.exe --config=features.x=true --model synthetic-model mcp-server' },
+    // An escaped quote outside a quoted part is a plain quote to Windows, so the value ends at the space (#1990 review, codex_851).
+    { pid: 76, started: at, name: 'codex.exe', argv: 'codex.exe -c forced_login_method=\\"chatgpt\\" exec-server --listen stdio' },
+    { pid: 77, started: at, name: 'codex.exe', argv: 'codex.exe -c x="a b" exec-server' },
+    { pid: 78, started: at, name: 'codex.exe', argv: 'codex.exe -c "k=C:\\dir\\\\" app-server' },
   ]
   for (const row of servers) assert.deepEqual(terminalClients([row], 'win32'), { clients: [], isUnsure: false }, row.argv)
   assert.deepEqual(terminalClients([{ pid: 80, started: at, name: 'codex', argv: '"/opt/My Tools/codex" -c k=v app-server' }], 'linux'), { clients: [], isUnsure: false })
