@@ -1,7 +1,7 @@
 // A stand-in for the kept-open PowerShell of the Codex receiver's process-list reader (#1898). It reads one query per line and
 // answers each with one Windows row and the end marker the query names, so no Windows is needed. Its first argument is a mode,
 // its second a log file where it writes `start <pid>` once and `query <pid>` for each query; the row of query n names `--n n`.
-import { appendFileSync, closeSync, existsSync, readFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 
 const [mode, log] = process.argv.slice(2)
 const logged = kind => existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(line => line.startsWith(`${kind} `)).length : 0
@@ -34,8 +34,6 @@ const answer = query => {
   if (mode === 'slow-first' && n === 1) { setTimeout(reply, 400); return }
   if (mode === 'error') { reply('AB_ERR|Get-CimInstance failed'); return }
   if (mode === 'marker-in-row') { process.stdout.write(`${row(n)} ${marker}\r\n`); setTimeout(reply, 50); return }
-  // The first helper answers, then closes its end of stdin and keeps running, so the reader's next write fails (EPIPE).
-  if (mode === 'stdin-gone' && start === 1) { reply(); setTimeout(() => { process.stdin.destroy(); try { closeSync(0) } catch { /* Closed already. */ } setInterval(() => undefined, 60_000) }, 20); return }
   if (mode === 'exit-after') { reply(); setTimeout(() => process.exit(0), 20); return }
   reply()
 }

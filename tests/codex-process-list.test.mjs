@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { spawn } from 'node:child_process'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { createCodexClientsReader, startCodexReceiver } from '../scripts/codex-receiver.mjs'
@@ -174,14 +175,20 @@ test('a read waiting behind another is told when its own query is sent, not when
   assert.ok(sent[1].at >= 350, `the second query is sent once the first is answered, not at ${sent[1].at} ms`)
 }))
 
-test('a helper whose stdin fails while it is still running is ended before it is replaced, and closing leaves no PowerShell', () => withReader('stdin-gone', async ({ reader, starts }) => {
-  assert.deepEqual(numbers(await reader.read()), [1])
-  await delay(200)
-  assert.ok(isAlive(starts()[0]), 'the first helper is still running with its stdin closed')
-  const rows = await reader.read()
-  assert.deepEqual(numbers(rows), [2])
-  assert.equal(starts().length, 2)
-  assert.ok(await gone(starts()[0]), 'the helper whose stdin failed was ended')
-  reader.close()
-  assert.ok(await gone(starts()[1]), 'closing ended the replacement')
-}))
+// The helper's stdin fails (EPIPE) while its process keeps running. A stand-in cannot make that happen the same way on every
+// platform, so the test starts the stand-ins itself and fails the first one's stdin by hand.
+test('a helper whose stdin fails while it is still running is ended before it is replaced, and closing leaves no PowerShell', async () => {
+  const children = []
+  const start = (...args) => { const child = spawn(...args); children.push(child); return child }
+  await withReader('answer', async ({ reader, starts }) => {
+    assert.deepEqual(numbers(await reader.read()), [1])
+    children[0].stdin.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }))
+    assert.ok(isAlive(starts()[0]), 'the first helper is still running after its stdin failed')
+    const rows = await reader.read()
+    assert.deepEqual(numbers(rows), [2])
+    assert.equal(starts().length, 2)
+    assert.ok(await gone(starts()[0]), 'the helper whose stdin failed was ended')
+    reader.close()
+    assert.ok(await gone(starts()[1]), 'closing ended the replacement')
+  }, { start })
+})
