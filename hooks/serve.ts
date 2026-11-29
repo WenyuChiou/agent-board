@@ -21,7 +21,7 @@ import type { RowState as DerivedRowState } from './row-state'
 import type { AgentTarget, StepRef, TaskRef, View, WaitingItem } from './view'
 import type { Connection, HoldReason, Message, ReceiverRoutes, RouteLine, RowState, SendDecision } from './messaging'
 import { deliveryTargets } from './hook-messages'
-import { address, ENDED_UNCERTAIN_ERRORS, isEndedUncertain, isMailboxSurfaceLost, isMailboxTarget, isOpen, isRecordedRoute, sendDecision, sidecarRoutes, SURFACE_IDS } from './messaging'
+import { address, agentOf, ENDED_UNCERTAIN_ERRORS, isEndedUncertain, isMailboxSurfaceLost, isMailboxTarget, isOpen, isRecordedRoute, sendDecision, sidecarRoutes, SURFACE_IDS } from './messaging'
 import { RECEIVER_ROUTES } from './receiver-routes'
 
 // The board's page: what `agent-board` shows in a browser for agents other than
@@ -53,10 +53,12 @@ const reachable = (agent: string, session: string | undefined, target: AgentTarg
   const found = liveTarget(agent, session, targets)
   return found?.scope === 'mailbox' && target?.isClosed === true ? undefined : found
 }
-// A Codex desktop app turn the receiver said `starting` for runs in the background for as long as the model takes, and the
-// receiver keeps its connection until the receipt is in: while it does, the turn is running, not unconfirmed (#557).
+// A Codex desktop app turn (#557), or an OpenClaw session turn (#2039), the receiver said `starting` for runs in the
+// background for as long as the model takes, and the receiver keeps its connection until the receipt is in: while it
+// does, the turn is running, not unconfirmed.
+const isBackgroundTurn = (one: ShownMessage): boolean => one.isAfterAppQuit === true || one.line === 'reopen' && agentOf(one.to) === 'openclaw'
 const isAppTurnRunning = (one: ShownMessage, connections: readonly Connection[], now: number): boolean =>
-  one.isAfterAppQuit === true && one.status === 'uncertain' && one.error === '' && one.hasAccepted !== true && one.reply === ''
+  isBackgroundTurn(one) && one.status === 'uncertain' && one.error === '' && one.hasAccepted !== true && one.reply === ''
   && one.claimed > 0 && one.awaitsStart !== true
   && connections.some(c => c.id === one.target && c.turn === one.turn && !c.contested && c.expires > now)
 // reportedAt: when the card's session last reported, so an answer handed over before it reads Answered.

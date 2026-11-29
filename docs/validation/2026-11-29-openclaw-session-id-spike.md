@@ -27,6 +27,18 @@ not the board's own live run, which is still to come (below).
   the reply, ACK line first.
 - The card says the turn runs in the background and shows in the chat once the chat is opened again.
 
+## The owner's prototype run, 2026-11-29 (PR #2042 comment)
+
+A local prototype of the same design, run through the board (OpenClaw 2026.6.35, gpt-5.4-nano, Windows 11, synthetic text,
+7 sends with the chat closed, a Gateway on and off), found what this head now does:
+
+- A first turn took about 85 s (embedded runtime, first start). While the receiver it said `starting` to still holds the
+  session's connection, the card reads Delivered, not Unsure on the 20-second clock.
+- A queued answer says it runs in the background, not the Codex app's "once the app quits".
+- **Gateway daily reset, OpenClaw's own rule.** Through a running Gateway, a session started before OpenClaw's daily reset
+  (4 AM local) moves to a new session on its next turn, a board answer included: the old row reads `ended`, and the answer
+  goes to a fresh session that knows none of the earlier turns. The embedded runtime did not do this.
+
 ## Still to run (Done when of #2039)
 
 - The board's own live run: an OpenClaw session asks, the person answers on the board's Send box, the answer arrives as a
