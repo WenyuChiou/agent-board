@@ -10802,8 +10802,45 @@ test('#2047 an OpenClaw turn that ends on a question shows that question, and no
     assert.equal(ended.asked, undefined, id)
     assert.ok(!ended.steps.some(step => step.startsWith('- [?] ')), id)
   }
-  for (const words of ['synthetic-secret-gamma', 'synthetic-secret-delta', 'Nothing is left to do']) assert.ok(!kept().includes(words), words)
-  assert.ok(!existsSync(join(f.home, '.agent-board', 'hook-errors.log')) || !/openclaw/.test(readFileSync(join(f.home, '.agent-board', 'hook-errors.log'), 'utf8')))
+  // Whitespace only, a reply the host replaced with nothing, and one past the plugin's size cap send no question either.
+  for (const [id, texts] of [
+    ['openclaw-blank-session', ['   \n  ']],
+    ['openclaw-replaced-session', ['Should I keep synthetic-secret-epsilon?', '']],
+    ['openclaw-huge-session', [`${'synthetic filler '.repeat(16000)}\n\nShould I keep the huge synthetic reply?`]],
+  ]) {
+    const ended = await turn(id, texts)
+    assert.equal(ended.asked, undefined, id)
+    assert.ok(!ended.steps.some(step => step.startsWith('- [?] ')), id)
+  }
+  // Text that follows a replace is the reply.
+  const after = await turn('openclaw-after-replace-session', ['Should I keep synthetic-secret-zeta?', '', 'Should I open the synthetic page?'])
+  assert.equal(after.steps[after.asked], '- [?] Should I open the synthetic page?')
+  for (const words of ['synthetic-secret-gamma', 'synthetic-secret-delta', 'synthetic-secret-epsilon', 'synthetic-secret-zeta', 'Nothing is left to do', 'synthetic filler']) assert.ok(!kept().includes(words), words)
+
+  const errors = join(f.home, '.agent-board', 'hook-errors.log')
+  assert.ok(!existsSync(errors) || !/openclaw/.test(readFileSync(errors, 'utf8')))
+
+  // Two runs of one session: a late assistant event of the ended run, or the older run's end, never puts its text on the card.
+  const id = 'openclaw-two-runs-session'
+  const event = (runId, stream, data) => (stream === 'assistant' ? replies : lifecycle).handle({ stream, sessionId: id, runId, data })
+  await hooks.get('session_start')({ sessionId: id }, { sessionId: id })
+  await event('run-a', 'lifecycle', { phase: 'start' })
+  await event('run-a', 'assistant', { text: 'Should I keep synthetic-secret-eta?' })
+  await event('run-b', 'lifecycle', { phase: 'start' })
+  await event('run-b', 'assistant', { text: 'Should I keep the newer synthetic run?' })
+  // The older run's end is stale: the card stays working on the newer run, with no question.
+  await event('run-a', 'lifecycle', { phase: 'end' })
+  assert.match(readFileSync(errors, 'utf8'), /openclaw REPORTER_FAILED/)
+  assert.equal(record(id).state, 'working')
+  assert.equal(record(id).asked, undefined)
+  await event('run-b', 'lifecycle', { phase: 'end' })
+  assert.equal(record(id).steps[record(id).asked], '- [?] Should I keep the newer synthetic run?')
+  // A late assistant event of the ended run, then a run with no reply: no late text reaches the card.
+  await event('run-b', 'assistant', { text: 'Should I keep synthetic-secret-theta?' })
+  await event('run-c', 'lifecycle', { phase: 'start' })
+  await event('run-c', 'lifecycle', { phase: 'end' })
+  assert.ok(!record(id).steps.some(step => step.includes('synthetic-secret')))
+  for (const words of ['synthetic-secret-eta', 'synthetic-secret-theta']) assert.ok(!kept().includes(words), words)
 }))
 
 test('a report from a folder binds to an openclaw record that holds the folder and refuses one that does not', () => fixture(f => {

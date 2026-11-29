@@ -119,12 +119,13 @@ export default {
     }, { names: ['progress_card'] })
     // Each assistant event carries its message's text so far, so the latest one of a run is that run's
     // last reply. No prompt, tool, thinking or other stream is subscribed to.
-    const replies = new Map()
+    // A late event of a run that already ended is dropped, so no text is held for a run that is over.
+    const replies = new Map(), ended = new Set()
     api.agent.events.registerAgentEventSubscription({
       id: 'agent-board-local-reply', streams: ['assistant'], payload: 'full',
       handle: event => {
         const text = event?.data?.text
-        if (event?.stream !== 'assistant' || typeof event.runId !== 'string' || typeof text !== 'string') return
+        if (event?.stream !== 'assistant' || typeof event.runId !== 'string' || typeof text !== 'string' || ended.has(event.runId)) return
         replies.delete(event.runId)
         if (text.length > 262144) return
         replies.set(event.runId, text)
@@ -139,6 +140,10 @@ export default {
         if (!['start', 'end', 'error'].includes(phase)) return
         const reply = phase === 'end' ? replies.get(event.runId) : undefined
         replies.delete(event.runId)
+        if (phase !== 'start') {
+          ended.add(event.runId)
+          if (ended.size > 256) ended.delete(ended.values().next().value)
+        }
         report('--codex-event', { session_id: event.sessionId, turn_id: event.runId, hook_event_name: phase === 'start' ? 'UserPromptSubmit' : 'Stop', prompt_submitted: false, ...where(event.sessionId), ...(typeof reply === 'string' && reply.trim() !== '' ? { last_assistant_message: reply } : {}) }, deadline)
       }),
     })
