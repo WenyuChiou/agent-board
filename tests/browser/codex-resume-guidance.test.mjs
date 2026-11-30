@@ -47,7 +47,7 @@ test('a stopped Codex card shows the reconnect prompt beside its resume action i
           const detail = width >= 1440 ? page.locator('#detail-rail') : row
           await detail.getByText(s.serveCodexResumePrompt, { exact: true }).waitFor({ state: 'visible' })
           await detail.getByRole('button', { name: s.serveCopyResume, exact: true }).waitFor({ state: 'visible' })
-          for (const name of [s.serveSend('Codex'), s.serveQueueNextTurn('Codex'), s.serveQueueNextOpen('Codex')]) {
+          for (const name of [s.serveSend('Codex'), s.serveQueueNextTurn('Codex'), s.serveQueueNextOpen]) {
             assert.equal(await detail.getByRole('button', { name, exact: true }).count(), 0, 'an ended task does not offer an unverified send action')
           }
           await detail.getByRole('button', { name: s.pgCopyAnswer, exact: true }).waitFor({ state: 'visible' })

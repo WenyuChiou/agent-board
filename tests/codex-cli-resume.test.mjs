@@ -154,7 +154,7 @@ test('codex-cli-resume: the card says the answer waits and runs once the Codex w
     const text = routeText('reopen', true, 'codex', s, 'idle', undefined, SURFACE_IDS.codexCli)
     assert.equal(text, s.serveLineReopenCodexCli)
     assert.notEqual(text, s.serveLineReopenCodexApp)
-    assert.notEqual(text, s.serveLineReopen('Codex'))
+    assert.notEqual(text, s.serveLineReopen)
   }
   assert.match(EN.serveLineReopenCodexCli, /waits here/)
   assert.match(EN.serveLineReopenCodexCli, /no time limit/)

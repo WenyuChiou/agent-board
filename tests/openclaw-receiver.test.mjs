@@ -457,7 +457,7 @@ test('an OpenClaw session card offers Send when idle, never while working or end
   for (const s of [EN, ZH_TW, ZH_CN]) {
     const text = routeText('reopen', true, 'openclaw', s, 'idle', undefined, SURFACE_IDS.cli)
     assert.equal(text, s.serveLineReopenOpenClaw)
-    assert.notEqual(text, s.serveLineReopen('OpenClaw'))
+    assert.notEqual(text, s.serveLineReopen)
     // The owner asked for fewer words and no AI names in these sentences (PR #2042).
     assert.ok(!text.includes('OpenClaw'), text)
   }
