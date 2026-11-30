@@ -978,6 +978,11 @@ test('J11a: a 0.25.0 to this release upgrade in an explicit Codex directory asks
   writeFileSync(config, configBytes)
   const output = checked(await upgradeIn(f, alt, mock), 'setup --apply')
   assert.ok(output.includes("Codex: the board's hooks are still trusted."), `the upgrade says trust held\n${output}`)
+  // The apply read Codex back for trust, so it then names the version Codex gives (this stand-in names none), after the trust
+  // line: the version read follows the trust read-back (#2038).
+  const lines = output.split('\n')
+  const versionLine = lines.findIndex(line => line.startsWith('Codex: names no version, so the board reads it as older than the 0.169.0'))
+  assert.ok(versionLine > lines.indexOf("Codex: the board's hooks are still trusted."), `the version line follows the trust line\n${output}`)
   assert.doesNotMatch(output, /--codex-trust/, `no trust command after an upgrade that kept trust\n${output}`)
   assert.equal(upgradeSteps(output), 1, 'one step: the upgrade command')
   assertReadBackHome(mock, alt)

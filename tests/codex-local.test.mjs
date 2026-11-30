@@ -17,6 +17,7 @@ import { reporterPs1, reporterSh } from '../hooks/hook-reporters.ts'
 import { deliveryText } from '../hooks/messaging.ts'
 import { EN } from '../hooks/strings-en.ts'
 import { ZH_TW } from '../hooks/i18n.ts'
+import { ZH_CN } from '../hooks/strings-zh-cn.ts'
 import { HOOK_INPUT_TIMEOUT, REPORT_TOOL_REPLY, hookBootstrap, hookGuardSource, hookWorker } from '../hooks/hook-safety.ts'
 import { classifierDiagnostic, observeClassifier } from './fixtures/classifier-diagnostic.mjs'
 import { RELEASE_0_20_5 } from './fixtures/released.ts'
@@ -3058,10 +3059,15 @@ test('Windows Codex npm shims resolve without a shell and unknown shims give a n
     key: `hook-${i}`, enabled: true, currentHash: `sha256:${'a'.repeat(64)}`, trustStatus: 'untrusted',
   }))
   f.save(join(root, 'package.json'), JSON.stringify({ name: '@openai/codex', type: 'module' }))
+  // The launcher is also the running daemon's `app-server proxy`, the stand-in daemon, so the doctor reads the daemon's version
+  // through each shim too (#2038, Greptile on PR #2043).
+  const daemonConfig = join(f.home, 'daemon.json')
+  writeFileSync(daemonConfig, JSON.stringify({ log: join(f.home, 'daemon.log'), loaded: [], status: 'idle', userAgent: 'codex_cli_rs/0.167.0 (synthetic)' }))
   f.save(launcher, `import { createInterface } from 'node:readline'
-createInterface({ input: process.stdin }).on('line', line => {
+if (process.argv.includes('proxy')) await import(${JSON.stringify(pathToFileURL(resolve('tests/helpers/codex-daemon-mock.mjs')).href)})
+else createInterface({ input: process.stdin }).on('line', line => {
   const request = JSON.parse(line)
-  if (request.method === 'initialize') console.log(JSON.stringify({ id: request.id, result: {} }))
+  if (request.method === 'initialize') console.log(JSON.stringify({ id: request.id, result: { userAgent: 'codex_cli_rs/0.172.0 (synthetic)' } }))
   if (request.method === 'hooks/list') console.log(JSON.stringify({ id: request.id, result: { data: [{ hooks: ${JSON.stringify(entries)}, errors: [] }] } }))
 })
 `)
@@ -3077,6 +3083,9 @@ createInterface({ input: process.stdin }).on('line', line => {
     assert.equal(JSON.parse(result.stdout).hooks.length, 7)
     assert.ok(JSON.parse(result.stdout).hooks.some(hook => hook.event === 'postToolUse'))
     assert.equal(JSON.parse(result.stdout).applied, false)
+    const doctor = f.command(['--codex-doctor', '--codex-bin', shim, '--json'], undefined, { CODEX_MOCK_CONFIG: daemonConfig })
+    assert.equal(doctor.status, 0, doctor.stderr)
+    assert.deepEqual([JSON.parse(doctor.stdout).codexVersion, JSON.parse(doctor.stdout).daemonVersion], ['0.172.0', '0.167.0'], name)
     f.save(shim, 'not an npm shim')
     for (const lang of ['en', 'zh-TW', 'zh-CN']) {
       const installed = f.install('--lang', lang, '--apply')
@@ -6026,7 +6035,7 @@ test('the installed Codex host grants only seven reviewed hashes and preserves u
   assert.equal(JSON.parse(doctor.stdout).connected, 'unverified')
 }))
 
-const mockCodexServer = f => {
+const mockCodexServer = (f, userAgent) => {
   const hooksJson = join(f.home, '.codex', 'hooks.json')
   const hooksManifest = JSON.parse(readFileSync(hooksJson, 'utf8'))
   const expectedHooks = Object.entries(hooksManifest.hooks).map(([event, list]) => ({
@@ -6037,7 +6046,12 @@ const mockCodexServer = f => {
   const stateFile = join(f.home, 'mock-codex-state.json')
   writeFileSync(stateFile, JSON.stringify({ trusted: true }))
 
+  // `app-server proxy` is the running daemon (#2038): the stand-in daemon when CODEX_MOCK_CONFIG names its config, else none.
   const mockServerScript = `#!/usr/bin/env node
+if (process.argv.includes('proxy')) {
+  if (process.env.CODEX_MOCK_CONFIG) import(${JSON.stringify(pathToFileURL(resolve('tests/helpers/codex-daemon-mock.mjs')).href)});
+  else process.exit(1);
+} else {
 const fs = require('fs');
 const readline = require('readline');
 const rl = readline.createInterface({ input: process.stdin });
@@ -6045,7 +6059,7 @@ rl.on('line', line => {
   try {
     const msg = JSON.parse(line);
     if (msg.method === 'initialize') {
-      process.stdout.write(JSON.stringify({ id: msg.id, result: { capabilities: {} } }) + '\\n');
+      process.stdout.write(JSON.stringify({ id: msg.id, result: { capabilities: {}, ...(${JSON.stringify(userAgent ?? null)} === null ? {} : { userAgent: ${JSON.stringify(userAgent ?? null)} }) } }) + '\\n');
     } else if (msg.method === 'hooks/list') {
       const state = JSON.parse(fs.readFileSync(${JSON.stringify(stateFile)}, 'utf8'));
       const expected = ${JSON.stringify(expectedHooks)};
@@ -6054,7 +6068,7 @@ rl.on('line', line => {
         eventName: item.event,
         command: item.command,
         key: 'hook-' + i,
-        enabled: true,
+        enabled: !(state.disabled && i === 0),
         currentHash: 'sha256:' + 'a'.repeat(64),
         trustStatus: state.trusted ? 'trusted' : 'untrusted'
       }));
@@ -6062,6 +6076,7 @@ rl.on('line', line => {
     }
   } catch {}
 });
+}
 `
   return { stateFile, mockServerScript }
 }
@@ -6133,6 +6148,156 @@ test('a doctor that reached Codex prints a trust step that runs', () => fixture(
   const preview = spawnSync(step, { shell: true, cwd: f.home, env: f.env, encoding: 'utf8', windowsHide: true, timeout: 15000 })
   assert.equal(preview.status, 0, preview.stderr)
   assert.ok(preview.stdout.includes('would trust'), preview.stdout)
+}))
+
+// Codex 0.167.0 never gets a message from the board (#2038): the doctor and setup's Codex line name the version Codex gives
+// against the 0.169.0 the receiver needs, and say to update it when it is older or names none. This mock answers no daemon
+// probe, so a current Codex is not vouched for outright: the line says the running service was not read (codex_915).
+const codexVersions = [['codex_cli_rs/0.167.0 (synthetic)', '0.167.0'], ['codex_cli_rs/0.169.0 (synthetic)', '0.169.0'], [undefined, null]]
+const doctorVersionLine = (s, version) => version === null ? s.localSummary.codexVersionUnnamed('0.169.0') : version === '0.167.0' ? s.localSummary.codexVersionOld(version, '0.169.0') : s.localSummary.codexVersionCurrentUnread(version, '0.169.0')
+
+test('the Codex doctor reports the version Codex names against 0.169.0, and says to update an older one or one that names none, in every language (#2038)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const executable = join(f.home, 'bin', 'codex-mock.js')
+  for (const [userAgent, version] of codexVersions) {
+    const { stateFile, mockServerScript } = mockCodexServer(f, userAgent)
+    f.save(executable, mockServerScript)
+    writeFileSync(stateFile, JSON.stringify({ trusted: true }))
+    const json = f.command(['--codex-doctor', '--codex-bin', executable, '--json'])
+    assert.equal(json.status, 0, json.stderr)
+    assert.equal(JSON.parse(json.stdout).codexVersion, version, String(userAgent))
+    for (const [lang, s] of [['en', EN], ['zh-TW', ZH_TW], ['zh-CN', ZH_CN]]) {
+      const plain = f.command(['--codex-doctor', '--codex-bin', executable, '--lang', lang])
+      assert.equal(plain.status, 0, plain.stderr)
+      const line = doctorVersionLine(s, version)
+      assert.ok(line.includes('0.169.0'), line)
+      assert.ok(plain.stdout.split('\n').includes(line), `${lang} ${userAgent}: ${plain.stdout}`)
+      // Only an older Codex, or one that names no version, is told to update.
+      assert.equal(plain.stdout.includes(s.localSummary.codexVersionOld('0.167.0', '0.169.0')) || plain.stdout.includes(s.localSummary.codexVersionUnnamed('0.169.0')), version !== '0.169.0', `${lang} ${userAgent}`)
+    }
+  }
+}))
+
+test('setup\'s Codex line names the version Codex gives against 0.169.0, and says to update an older one or one that names none (#2038)', () => fixture(f => {
+  assert.equal(setupAgent(f, '--lang', 'en', '--agent', 'codex', '--apply').status, 0)
+  const executable = join(f.home, 'bin', 'codex-mock.js')
+  const keys = { '0.167.0': 'codexOld', '0.169.0': 'codexCurrentUnread', null: 'codexUnnamed' }
+  for (const [userAgent, version] of codexVersions) {
+    const { stateFile, mockServerScript } = mockCodexServer(f, userAgent)
+    f.save(executable, mockServerScript)
+    writeFileSync(stateFile, JSON.stringify({ trusted: true }))
+    for (const [lang, s] of [['en', EN], ['zh-TW', ZH_TW], ['zh-CN', ZH_CN]]) {
+      const preview = setupAgent(f, '--lang', lang, '--agent', 'codex', '--codex-bin', executable)
+      assert.equal(preview.status, 0, preview.stderr)
+      const said = s.setupSummary[keys[version]].replaceAll('{version}', String(version)).replaceAll('{least}', '0.169.0')
+      assert.ok(said.includes('0.169.0'), said)
+      // The line's status before the version differs by language: a board set up in English rewrites its files for another.
+      const line = preview.stdout.split('\n').find(one => one.startsWith('Codex: '))
+      assert.ok(line?.endsWith(`; ${said}`), `${lang} ${userAgent}: ${preview.stdout}`)
+      if (lang === 'en') assert.equal(line, `Codex: ${s.setupSummary.ready}; ${said}`)
+    }
+  }
+}))
+
+// Codex answers initialize, and only its hook check fails (a board hook turned off in /hooks): the doctor and setup still
+// name the version it gave, so an older Codex is still told to update (#2038, Greptile on PR #2043).
+test('the Codex doctor and setup keep the version Codex named when its hook check fails (#2038)', { skip: process.platform === 'win32' && 'the doctor finds Codex on the PATH only as a native .exe or an npm shim on Windows' }, () => fixture(f => {
+  assert.equal(setupAgent(f, '--lang', 'en', '--agent', 'codex', '--apply').status, 0)
+  const bin = join(f.home, 'bin')
+  mkdirSync(bin, { recursive: true })
+  const { stateFile, mockServerScript } = mockCodexServer(f, 'codex_cli_rs/0.167.0 (synthetic)')
+  writeFileSync(join(bin, 'codex'), mockServerScript, { mode: 0o755 })
+  writeFileSync(stateFile, JSON.stringify({ trusted: true, disabled: true }))
+  const pathKey = Object.keys(f.env).find(key => key.toLowerCase() === 'path') ?? 'PATH'
+  const withBinOnPath = { [pathKey]: [bin, f.env[pathKey]].filter(Boolean).join(delimiter) }
+  const old = EN.localSummary.codexVersionOld('0.167.0', '0.169.0')
+  const json = f.command(['--codex-doctor', '--json'], undefined, withBinOnPath)
+  assert.equal(json.status, 0, json.stderr)
+  // The hook check failed, so trust comes from config.toml as before, never true; the version stays.
+  assert.deepEqual([JSON.parse(json.stdout).hooksTrusted === true, JSON.parse(json.stdout).codexVersion], [false, '0.167.0'])
+  const plain = f.command(['--codex-doctor', '--lang', 'en'], undefined, withBinOnPath)
+  assert.ok(plain.stdout.split('\n').includes(old), plain.stdout)
+  const preview = setupAgent(f, '--lang', 'en', '--agent', 'codex', '--codex-bin', join(bin, 'codex'))
+  assert.equal(preview.status, 0, preview.stderr)
+  const said = EN.setupSummary.codexOld.replaceAll('{version}', '0.167.0').replaceAll('{least}', '0.169.0')
+  assert.ok(preview.stdout.split('\n').some(line => line.startsWith('Codex: ') && line.endsWith(`; ${said}`)), preview.stdout)
+  // The version an apply prints is read without listing hooks, so the hook turned off does not hide it there either (Greptile on
+  // PR #2043). The read is the one setup makes after an apply that read Codex back.
+  const version = f.command(['--codex-version', '--agent', 'codex', '--codex-bin', join(bin, 'codex')])
+  assert.equal(version.status, 0, version.stderr)
+  assert.equal(JSON.parse(version.stdout).codexVersion, '0.167.0', version.stdout)
+}))
+
+// The receiver delivers through the running daemon, which keeps its version until it restarts: the doctor and setup name the
+// daemon's version when they reach it, and an older daemon in front of an updated program is told to restart (#2038, codex_912).
+test('the Codex doctor and setup name the running daemon\'s version, and tell an older daemon in front of an updated Codex to restart (#2038)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const executable = join(f.home, 'bin', 'codex-mock.js')
+  const { stateFile, mockServerScript } = mockCodexServer(f, 'codex_cli_rs/0.172.0 (synthetic)')
+  f.save(executable, mockServerScript)
+  writeFileSync(stateFile, JSON.stringify({ trusted: true }))
+  for (const [daemonAgent, daemon] of [['codex_cli_rs/0.167.0 (synthetic)', '0.167.0'], ['codex_cli_rs/0.169.0 (synthetic)', '0.169.0']]) {
+    const config = join(f.home, `daemon-${daemon}.json`)
+    writeFileSync(config, JSON.stringify({ log: join(f.home, `daemon-${daemon}.log`), loaded: [], status: 'idle', userAgent: daemonAgent }))
+    const env = { CODEX_MOCK_CONFIG: config }
+    const json = f.command(['--codex-doctor', '--codex-bin', executable, '--json'], undefined, env)
+    assert.equal(json.status, 0, json.stderr)
+    assert.deepEqual([JSON.parse(json.stdout).codexVersion, JSON.parse(json.stdout).daemonVersion], ['0.172.0', daemon])
+    for (const [lang, s] of [['en', EN], ['zh-TW', ZH_TW], ['zh-CN', ZH_CN]]) {
+      const plain = f.command(['--codex-doctor', '--codex-bin', executable, '--lang', lang], undefined, env)
+      const line = daemon === '0.167.0' ? s.localSummary.codexVersionRestart('0.167.0', '0.172.0', '0.169.0') : s.localSummary.codexVersionCurrent('0.169.0', '0.169.0')
+      assert.ok(line.includes('0.169.0'), line)
+      assert.ok(plain.stdout.split('\n').includes(line), `${lang} ${daemon}: ${plain.stdout}`)
+    }
+    const saved = { ...f.env }
+    Object.assign(f.env, env)
+    try {
+      const preview = setupAgent(f, '--lang', 'en', '--agent', 'codex', '--codex-bin', executable)
+      assert.equal(preview.status, 0, preview.stderr)
+      const said = daemon === '0.167.0' ? EN.setupSummary.codexRestart.replaceAll('{daemon}', '0.167.0').replaceAll('{version}', '0.172.0').replaceAll('{least}', '0.169.0')
+        : EN.setupSummary.codexCurrent.replaceAll('{version}', '0.169.0').replaceAll('{least}', '0.169.0')
+      assert.ok(preview.stdout.split('\n').some(one => one.startsWith('Codex: ') && one.endsWith(`; ${said}`)), preview.stdout)
+    } finally { for (const key of Object.keys(f.env)) delete f.env[key]; Object.assign(f.env, saved) }
+  }
+  // A daemon the probe cannot reach may still be an old one, so an updated program is not called current outright (codex_915).
+  const unreached = f.command(['--codex-doctor', '--codex-bin', executable, '--json'])
+  assert.deepEqual([JSON.parse(unreached.stdout).codexVersion, JSON.parse(unreached.stdout).daemonVersion], ['0.172.0', undefined])
+  for (const [lang, s] of [['en', EN], ['zh-TW', ZH_TW], ['zh-CN', ZH_CN]]) {
+    const plain = f.command(['--codex-doctor', '--codex-bin', executable, '--lang', lang])
+    assert.ok(plain.stdout.split('\n').includes(s.localSummary.codexVersionCurrentUnread('0.172.0', '0.169.0')), `${lang}: ${plain.stdout}`)
+    assert.ok(!plain.stdout.includes(s.localSummary.codexVersionCurrent('0.172.0', '0.169.0')), plain.stdout)
+  }
+  const preview = setupAgent(f, '--lang', 'en', '--agent', 'codex', '--codex-bin', executable)
+  const unread = EN.setupSummary.codexCurrentUnread.replaceAll('{version}', '0.172.0').replaceAll('{least}', '0.169.0')
+  assert.ok(preview.stdout.split('\n').some(one => one.startsWith('Codex: ') && one.endsWith(`; ${unread}`)), preview.stdout)
+}))
+
+// A first setup starts no Codex before the person's yes (#1806), so it names the version once it has applied (#2038, codex_912).
+test('a first Codex setup starts no Codex, and the trust step it prints names the version Codex gives (#2038)', () => fixture(f => {
+  // The stand-in Codex needs the hooks setup writes: set up once to learn them, then remove, so the next setup is a first one.
+  assert.equal(f.install('--apply').status, 0)
+  const executable = join(f.home, 'bin', 'codex-mock.js'), started = join(f.home, 'codex-started.log')
+  const { stateFile, mockServerScript } = mockCodexServer(f, 'codex_cli_rs/0.167.0 (synthetic)')
+  const [shebang, ...rest] = mockServerScript.split('\n')
+  f.save(executable, [shebang, `require('fs').appendFileSync(${JSON.stringify(started)}, process.argv.slice(2).join(' ') + '\\n');`, ...rest].join('\n'))
+  writeFileSync(stateFile, JSON.stringify({ trusted: false }))
+  assert.equal(f.command(['--codex-remove', '--agent', 'codex', '--json', '--apply']).status, 0)
+  assert.equal(existsSync(join(f.root, 'install-codex.json')), false)
+  const said = EN.setupSummary.codexOld.replaceAll('{version}', '0.167.0').replaceAll('{least}', '0.169.0')
+  const preview = setupAgent(f, '--lang', 'en', '--agent', 'codex', '--codex-bin', executable)
+  assert.equal(preview.status, 0, preview.stderr)
+  assert.ok(!preview.stdout.includes(said), preview.stdout)
+  assert.equal(existsSync(started), false, 'the preview started Codex')
+  const applied = setupAgent(f, '--lang', 'en', '--agent', 'codex', '--codex-bin', executable, '--apply')
+  assert.equal(applied.status, 0, applied.stderr)
+  assert.ok(!applied.stdout.includes(said), applied.stdout)
+  assert.equal(existsSync(started), false, 'the files-only apply started Codex')
+  assert.match(applied.stdout, /--codex-trust --codex-bin/)
+  const step = f.command(['--codex-trust', '--agent', 'codex', '--codex-bin', executable, '--lang', 'en'])
+  assert.equal(step.status, 0, step.stderr)
+  assert.ok(step.stdout.split('\n').includes(EN.localSummary.codexVersionOld('0.167.0', '0.169.0')), step.stdout)
+  const json = f.command(['--codex-trust', '--agent', 'codex', '--codex-bin', executable, '--json'])
+  assert.equal(JSON.parse(json.stdout).codexVersion, '0.167.0', json.stdout)
 }))
 
 test('--codex-doctor auto-discovers Codex on PATH and verifies hook trust', { skip: process.platform === 'win32' && 'Windows discovery requires native .exe' }, () => fixture(async f => {
@@ -10676,8 +10841,8 @@ test('OpenClaw session events carry the session folder and progress_card reports
   for (const name of ['before_prompt_build', 'agent_turn_prepare', 'before_model_resolve', 'before_agent_reply', 'llm_input', 'llm_output', 'before_agent_finalize', 'agent_end', 'before_agent_run', 'before_agent_start']) assert.ok(!hooks.has(name), name)
   assert.equal(tool.name, 'progress_card')
   assert.deepEqual(tool.parameters.required, ['steps'])
-  // The plugin reads no reply text: the tool description and the installed skill both tell the agent
-  // to send a closing question as a [?] step before the turn ends.
+  // The tool description and the installed skill both tell the agent it can send a closing question
+  // as a [?] step before the turn ends; the turn's last reply also reaches the board (#2047).
   assert.match(tool.description, /- \[\?\] <the question>/)
   assert.match(tool.description, /before you end the turn/)
   const skillText = readFileSync(join(f.home, '.openclaw', 'skills', 'agent-board', 'SKILL.md'), 'utf8')
@@ -10746,6 +10911,197 @@ test('OpenClaw progress_card derives omitted fields from steps and uses the host
   assert.equal(existsSync(recordOf(injected)), false)
   await assert.rejects(tool.execute('bad-state', { state: 'missing', steps: ['- [ ] Continue'] }), /INVALID_STATE/)
   await assert.rejects(tool.execute('bad-title', { title: null, steps: ['- [ ] Continue'] }), /INVALID_TEXT/)
+}))
+
+test('#2047 an OpenClaw turn that ends on a question shows that question, and nothing else of the reply reaches the board', () => fixture(async f => {
+  assert.equal(f.install('--agent', 'openclaw', '--apply').status, 0)
+  // The installed plugin, with its report command wrapped by a recorder that logs every report the plugin
+  // sends (arguments and stdin) and then runs the real writer with the same input.
+  const installed = readFileSync(join(f.root, 'adapters', 'openclaw', 'agent-board-local.mjs'), 'utf8')
+  const writer = /spawnSync\("[^"]+", \[("[^"]+")/.exec(installed)?.[1]
+  assert.ok(writer, 'the report command in the installed plugin')
+  const sent = join(f.home, 'openclaw-reports.jsonl'), recorder = join(f.home, 'openclaw-recorder.mjs')
+  writeFileSync(recorder, `import { appendFileSync, readFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+const input = readFileSync(0, 'utf8')
+appendFileSync(${JSON.stringify(sent)}, JSON.stringify({ args: process.argv.slice(2), input: JSON.parse(input) }) + '\\n')
+const result = spawnSync(process.execPath, [${writer}, ...process.argv.slice(2)], { input, encoding: 'utf8', windowsHide: true })
+process.stdout.write(result.stdout ?? '')
+process.stderr.write(result.stderr ?? '')
+process.exit(result.status ?? 1)
+`)
+  const wrapped = join(f.root, 'adapters', 'openclaw', 'agent-board-local-recorded.mjs')
+  writeFileSync(wrapped, installed.replace(`[${writer}`, `[${JSON.stringify(recorder)}`))
+  const plugin = (await import(pathToFileURL(wrapped))).default
+  const reports = () => existsSync(sent) ? readFileSync(sent, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : []
+  const work = join(f.home, 'work')
+  mkdirSync(work)
+  const hooks = new Map()
+  const subscriptions = []
+  plugin.register({
+    on: (name, fn) => hooks.set(name, fn), config: {}, runtime: { agent: { resolveAgentWorkspaceDir: () => work } },
+    registerTool: () => {},
+    agent: { events: { registerAgentEventSubscription: value => { subscriptions.push(value) } } },
+  })
+  // Still no hook that receives the prompt or the conversation.
+  for (const name of ['before_prompt_build', 'agent_turn_prepare', 'before_model_resolve', 'before_agent_reply', 'llm_input', 'llm_output', 'before_agent_finalize', 'agent_end', 'before_agent_run', 'before_agent_start']) assert.ok(!hooks.has(name), name)
+  const lifecycle = subscriptions.find(one => one.streams?.includes('lifecycle'))
+  const replies = subscriptions.find(one => one.streams?.includes('assistant'))
+  assert.ok(lifecycle, 'the lifecycle subscription')
+  assert.ok(replies, 'a subscription to the assistant stream')
+  // Only the assistant's own text: no tool, item, thinking or other stream.
+  assert.deepEqual(replies.streams, ['assistant'])
+  const recordFile = id => join(f.root, 'sessions', createHash('sha256').update(`openclaw:${id}`).digest('hex') + '.json')
+  const record = id => JSON.parse(readFileSync(recordFile(id), 'utf8'))
+  // Every lifecycle report carries metadata only, and a reply only on the Stop of a run that ended.
+  const METADATA = ['session_id', 'turn_id', 'hook_event_name', 'prompt_submitted', 'cwd']
+  const stopOf = (id, run) => {
+    const stops = reports().filter(one => one.input.session_id === id && one.input.turn_id === run && one.input.hook_event_name === 'Stop')
+    assert.equal(stops.length, 1, `one Stop for ${run}`)
+    return stops[0]
+  }
+  const turn = async (id, texts, phase = 'end') => {
+    const run = `${id}-run`
+    await hooks.get('session_start')({ sessionId: id }, { sessionId: id })
+    await lifecycle.handle({ stream: 'lifecycle', sessionId: id, runId: run, data: { phase: 'start' } })
+    const before = reports().length
+    // A message's text grows on one item; a second item is a new message.
+    for (const [index, text] of texts.entries()) await replies.handle({ stream: 'assistant', sessionId: id, runId: run, data: typeof text === 'string' ? { itemId: `${run}-item-${index}`, text, delta: text } : text })
+    // While the run works, the assistant events send nothing and the card shows no question.
+    assert.equal(reports().length, before, 'no report from an assistant event')
+    assert.equal(record(id).state, 'working')
+    assert.equal(record(id).asked, undefined)
+    await lifecycle.handle({ stream: 'lifecycle', sessionId: id, runId: run, data: { phase } })
+    assert.equal(reports().length, before + 1, 'one report at the run end')
+    return { record: record(id), stop: stopOf(id, run).input }
+  }
+  const reply = (stop, expected) => {
+    assert.deepEqual(Object.keys(stop).filter(key => !METADATA.includes(key)), expected === undefined ? [] : ['last_assistant_message'])
+    assert.equal(stop.last_assistant_message, expected)
+  }
+  // The assistant stream carries each message's text so far; the last one is the turn's last reply.
+  const final = 'I checked the synthetic files and found synthetic-secret-beta.\n\nShould I keep the synthetic branch?'
+  const asked = await turn('openclaw-question-session', [
+    'Synthetic earlier message that names synthetic-secret-alpha.',
+    { itemId: 'openclaw-question-session-run-item-1', text: 'I checked the synthetic files', delta: 'I checked the synthetic files' },
+    { itemId: 'openclaw-question-session-run-item-1', text: final, delta: final.slice('I checked the synthetic files'.length) },
+  ])
+  assert.equal(asked.record.state, 'waiting')
+  assert.equal(asked.record.steps[asked.record.asked], '- [?] Should I keep the synthetic branch?')
+  assert.match(readFileSync(f.progress, 'utf8'), /^- \[\?\] Should I keep the synthetic branch\?$/m)
+  // The Stop sends the last reply alone: no earlier message, prompt or tool output.
+  reply(asked.stop, final)
+  assert.equal(asked.stop.prompt_submitted, false)
+  // Trimmed to the closing question: the rest of the reply and the earlier messages are kept nowhere.
+  const kept = () => [readFileSync(f.progress, 'utf8'), ...readdirSync(f.root, { recursive: true }).map(name => join(f.root, name)).filter(path => statSync(path).isFile() && path !== wrapped).map(path => readFileSync(path, 'utf8'))].join('\n')
+  for (const words of ['synthetic-secret-alpha', 'synthetic-secret-beta', 'I checked the synthetic files']) assert.ok(!kept().includes(words), words)
+  // Every report of the plugin is a lifecycle event with metadata only; a reply rides only on a run's Stop.
+  const everyReport = () => {
+    for (const { args, input } of reports()) {
+      assert.equal(args[args.indexOf('--agent') + 1], 'openclaw')
+      assert.ok(args.includes('--codex-event'))
+      assert.deepEqual(Object.keys(input).filter(key => !METADATA.includes(key) && !(input.hook_event_name === 'Stop' && key === 'last_assistant_message')), [], `${input.hook_event_name} of ${input.session_id}`)
+    }
+  }
+  everyReport()
+  // The reports one step adds: exactly one Stop of that session and run.
+  const onlyStop = async (id, run, step) => {
+    const from = reports().length
+    await step()
+    const added = reports().slice(from).map(one => one.input)
+    assert.equal(added.length, 1, `one report for ${run}`)
+    assert.equal(added[0].hook_event_name, 'Stop')
+    assert.equal(added[0].session_id, id)
+    assert.equal(added[0].turn_id, run)
+    return added[0]
+  }
+
+  // A reply that asks and then answers on the same line keeps the shared trimmer's result, as Codex's does (#2050).
+  const answered = await turn('openclaw-answered-session', ['Should I start? No, the work is complete.'])
+  reply(answered.stop, 'Should I start? No, the work is complete.')
+  assert.equal(answered.record.steps[answered.record.asked], '- [?] Should I start?')
+
+  // A turn whose last reply asks nothing, one that fails, and one with no reply put no question on the card;
+  // the failed and the silent ones send no text at all.
+  for (const [id, texts, phase, sends] of [
+    ['openclaw-statement-session', ['Should I start? No: synthetic-secret-gamma is done.', 'Synthetic work is done. Nothing is left to do.'], 'end', 'Synthetic work is done. Nothing is left to do.'],
+    ['openclaw-error-session', ['Should I try synthetic-secret-delta again?'], 'error'],
+    ['openclaw-silent-session', []],
+    ['openclaw-blank-session', ['   \n  ']],
+    ['openclaw-replaced-session', ['Should I keep synthetic-secret-epsilon?', { itemId: 'openclaw-replaced-session-run-item-0', text: '', delta: '', replace: true }]],
+    // An accepted reply that grows past the plugin's size cap is dropped, not sent as its earlier text.
+    ['openclaw-huge-session', ['Should I keep synthetic-secret-iota?', { itemId: 'openclaw-huge-session-run-item-0', text: `Should I keep synthetic-secret-iota? ${'synthetic filler '.repeat(16000)}\n\nShould I keep the huge synthetic reply?`, delta: '' }]],
+  ]) {
+    const ended = await turn(id, texts, phase)
+    assert.equal(ended.record.state, 'waiting', id)
+    assert.equal(ended.record.asked, undefined, id)
+    assert.ok(!ended.record.steps.some(step => step.startsWith('- [?] ')), id)
+    reply(ended.stop, sends)
+    // A failed run holds no reply: a later end of the same run, with no new start, sends no text.
+    if (phase === 'error') reply(await onlyStop(id, `${id}-run`, () => lifecycle.handle({ stream: 'lifecycle', sessionId: id, runId: `${id}-run`, data: { phase: 'end' } })), undefined)
+  }
+  // Text that follows a replace is the reply.
+  const after = await turn('openclaw-after-replace-session', ['Should I keep synthetic-secret-zeta?', { itemId: 'openclaw-after-replace-session-run-item-0', text: '', delta: '', replace: true }, 'Should I open the synthetic page?'])
+  assert.equal(after.record.steps[after.record.asked], '- [?] Should I open the synthetic page?')
+  reply(after.stop, 'Should I open the synthetic page?')
+  for (const words of ['synthetic-secret-gamma', 'synthetic-secret-delta', 'synthetic-secret-epsilon', 'synthetic-secret-zeta', 'synthetic-secret-iota', 'Nothing is left to do', 'synthetic filler']) assert.ok(!kept().includes(words), words)
+
+  const errors = join(f.root, 'hook-errors.log')
+  assert.ok(!existsSync(errors) || !/openclaw/.test(readFileSync(errors, 'utf8')))
+
+  // Two runs of one session: a late assistant event of the ended run, or the older run's end, never puts its text on the card.
+  const id = 'openclaw-two-runs-session'
+  const event = (runId, stream, data) => (stream === 'assistant' ? replies : lifecycle).handle({ stream, sessionId: id, runId, data })
+  await hooks.get('session_start')({ sessionId: id }, { sessionId: id })
+  await event('run-a', 'lifecycle', { phase: 'start' })
+  await event('run-a', 'assistant', { text: 'Should I keep synthetic-secret-eta?' })
+  await event('run-b', 'lifecycle', { phase: 'start' })
+  await event('run-b', 'assistant', { text: 'Should I keep the newer synthetic run?' })
+  // The older run's end is stale: the card stays working on the newer run, with no question.
+  await event('run-a', 'lifecycle', { phase: 'end' })
+  assert.match(readFileSync(errors, 'utf8'), /openclaw REPORTER_FAILED/)
+  assert.ok(!readFileSync(errors, 'utf8').includes('synthetic-secret'))
+  assert.equal(record(id).state, 'working')
+  assert.equal(record(id).asked, undefined)
+  await event('run-b', 'lifecycle', { phase: 'end' })
+  assert.equal(record(id).steps[record(id).asked], '- [?] Should I keep the newer synthetic run?')
+  reply(stopOf(id, 'run-b').input, 'Should I keep the newer synthetic run?')
+  // A late assistant event of the ended run sends nothing and is not held: a second end of that run sends no text.
+  const settled = reports().length
+  await event('run-b', 'assistant', { text: 'Should I keep synthetic-secret-theta?' })
+  assert.equal(reports().length, settled)
+  reply(await onlyStop(id, 'run-b', () => event('run-b', 'lifecycle', { phase: 'end' })), undefined)
+  await event('run-c', 'lifecycle', { phase: 'start' })
+  await event('run-c', 'lifecycle', { phase: 'end' })
+  reply(stopOf(id, 'run-c').input, undefined)
+  // A run id the host starts again is a new run: its reply is sent again.
+  await event('run-c', 'lifecycle', { phase: 'start' })
+  const reused = reports().length
+  await event('run-c', 'assistant', { text: 'Should I reuse the synthetic run id?' })
+  assert.equal(reports().length, reused, 'no report from an assistant event')
+  reply(await onlyStop(id, 'run-c', () => event('run-c', 'lifecycle', { phase: 'end' })), 'Should I reuse the synthetic run id?')
+  assert.ok(!record(id).steps.some(step => step.includes('synthetic-secret')))
+  for (const words of ['synthetic-secret-eta', 'synthetic-secret-theta']) assert.ok(!kept().includes(words), words)
+  // Across every scenario above: no report but a Stop carries any text of the reply.
+  everyReport()
+}))
+
+test('#2047 an OpenClaw stop queued behind a busy board keeps only the closing question and replays it', () => fixture(f => {
+  assert.equal(f.install('--agent', 'openclaw', '--apply').status, 0)
+  const id = 'synthetic-openclaw-queued-question'
+  const event = (name, extra = {}, env) => f.command(['--codex-event', '--agent', 'openclaw'], { session_id: id, turn_id: 'queued-run', hook_event_name: name, prompt_submitted: false, ...extra }, env)
+  assert.equal(event('UserPromptSubmit').status, 0)
+  const locked = lockedProgress(f)
+  const queued = event('Stop', { last_assistant_message: 'SYNTHETIC-PRIVATE-QUEUED\n\nKeep this choice?' }, locked.env)
+  assert.equal(queued.status, 0, queued.stderr)
+  const files = pendingFiles(f)
+  assert.equal(files.length, 1)
+  const contents = readFileSync(join(f.root, 'pending', files[0]), 'utf8')
+  assert.equal(JSON.parse(contents).payload.question, 'Keep this choice?')
+  assert.ok(!contents.includes('SYNTHETIC-PRIVATE-QUEUED'))
+  unlinkSync(locked.marker)
+  assert.equal(f.command(['--agent-status', '--agent', 'grok', '--state', 'working'], { sessionId: 'synthetic-grok-other-session' }).status, 0)
+  assert.match(readFileSync(f.progress, 'utf8'), /- \[\?\] Keep this choice\?/)
 }))
 
 test('a report from a folder binds to an openclaw record that holds the folder and refuses one that does not', () => fixture(f => {

@@ -8,8 +8,11 @@ export type Origin = 'local'
 // busySeq: the highest turn number an Antigravity mailbox's turn-start hook sent with its take (#1396).
 // Why a live receiver holds its messages, as its last poll said (#1511): watching (the thread is not yet read idle with a person
 // on it, or its wait is not over), cannot-tell (the agent gives the receiver no way to tell, such as an unload delay it cannot
-// read) or busy (a delivery or a start is under way). Kept in memory with the connection only, never in the messages file.
-export const HOLD_REASONS = ['watching', 'cannot-tell', 'busy'] as const
+// read), busy (a delivery or a start is under way) or needs-update (a Codex older than CODEX_LEAST_VERSION, or one that names no
+// version, which the receiver never delivers to; #2038). Kept in memory with the connection only, never in the messages file.
+export const HOLD_REASONS = ['watching', 'cannot-tell', 'busy', 'needs-update'] as const
+// The oldest Codex whose daemon the receiver delivers to (MIN_DAEMON in scripts/codex-receiver.mjs; a test pins the two together).
+export const CODEX_LEAST_VERSION = '0.169.0'
 export type HoldReason = typeof HOLD_REASONS[number]
 export type Connection = { id: string; agent: string; session: string; surface: string; turn: string; scope?: 'turn' | 'session' | 'mailbox'; expires: number; contested?: boolean; origin?: Origin; folderDigest?: string; mcpOwner?: string; mcpLeaseUntil?: number; hostTurn?: string; busySeq?: number; reason?: HoldReason }
 export type Message = {
@@ -88,7 +91,7 @@ export const STORED_LINE_OF: Readonly<Record<RouteLine, StoredRouteLine>> = {
 export type RowState = 'idle' | 'working' | 'ended'
 export type RouteKind = 'live' | 'mailbox' | 'turn'
 export const SURFACE_IDS = {
-  claude: 'Claude Code', codexProxy: 'Codex local proxy', codexSession: 'Codex owned session', codexDaemon: 'Codex daemon', codexApp: 'Codex desktop app',
+  claude: 'Claude Code', codexProxy: 'Codex local proxy', codexSession: 'Codex owned session', codexDaemon: 'Codex daemon', codexApp: 'Codex desktop app', codexCli: 'Codex CLI resume',
   antigravityStream: 'Antigravity owned CLI stream', antigravityTui: 'agy TUI', antigravityIde: 'IDE',
   cursor: 'IDE (Composer)', cli: 'CLI', web: 'Web', tui: 'TUI', unknown: 'unknown',
 } as const
@@ -592,13 +595,21 @@ export const restartMessages = (state: MessageState, now: number): MessageState 
     return one.error === '' ? { ...rest, error: BOARD_RESTARTED } : rest
   }) }
 }
+// One Codex terminal session is reached by the daemon while its window is open and by a background resume once it has closed
+// (#2037): a queued answer moves between the two with the window, taking the line of the surface it moves to, the one the
+// board's routes give it (hooks/receiver-routes.ts; a test pins the two together). Nothing claimed ever moves.
+export const CODEX_TERMINAL_LINES: Readonly<Record<string, RouteLine>> = { [SURFACE_IDS.codexDaemon]: 'afterWait', [SURFACE_IDS.codexCli]: 'reopen' }
+const isCodexTerminal = (surface: string | undefined): boolean => surface !== undefined && Object.hasOwn(CODEX_TERMINAL_LINES, surface)
 // The next automatic receiver of the same session takes over what an earlier one left queued: a message for a
-// connection that is gone (`isLive` false), on this connection's surface or on none. The takeover clears the leave stamp.
+// connection that is gone (`isLive` false), on this connection's surface or on none, or on the other Codex terminal surface.
+// The takeover clears the leave stamp.
 export const rebindMessages = (state: MessageState, target: Connection, isLive: (id: string) => boolean): MessageState => {
   const to = address(target.agent, target.session)
+  const isMoved = (one: Message): boolean => one.surface !== undefined && one.surface !== target.surface && isCodexTerminal(one.surface) && isCodexTerminal(target.surface)
   const isLeft = (one: Message): boolean => one.status === 'queued' && one.to === to && !isMailboxTarget(one.target) && !isLive(one.target)
-    && (one.surface === undefined || one.surface === target.surface)
+    && (one.surface === undefined || one.surface === target.surface || isMoved(one))
   // The app's clock goes with the app: a receiver of another surface that takes the message over starts none (#557, #1578).
   const isClockKept = HELD_CLOCK_SURFACES.includes(target.surface)
-  return state.messages.some(isLeft) ? { ...state, messages: state.messages.map(one => { if (!isLeft(one)) return one; const { leftAt: _leftAt, heldSince, ...rest } = one; return { ...rest, ...(isClockKept && heldSince !== undefined ? { heldSince } : {}), target: target.id, turn: target.turn } }) } : state
+  const moved = (one: Message): Partial<Message> => isMoved(one) ? { surface: target.surface, line: CODEX_TERMINAL_LINES[target.surface] } : {}
+  return state.messages.some(isLeft) ? { ...state, messages: state.messages.map(one => { if (!isLeft(one)) return one; const { leftAt: _leftAt, heldSince, ...rest } = one; return { ...rest, ...(isClockKept && heldSince !== undefined ? { heldSince } : {}), ...moved(one), target: target.id, turn: target.turn } }) } : state
 }
