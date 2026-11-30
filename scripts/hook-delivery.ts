@@ -511,8 +511,9 @@ const GROK_SHELL_ALLOWANCE_MS = 60_000
 // A read of Grok's window list, the board's lock or progress.md can fail while another program replaces the file: a poll with
 // any read that failed takes nothing, and this many such polls in a row end the hold.
 const GROK_HOLD_MISSES = 3
-// The shell's row is read once, before anything touches the mailbox; a read that takes longer reads as unknown, so nothing is
-// taken. Live on Windows it took 2.2 to 3.8 s (#1404).
+// The shell's row is read once, before anything touches the mailbox; each read is given this long, and one that takes longer
+// reads as unknown, so nothing is taken (outside Windows the shell and its parent are two reads). Live on Windows it took 2.2 to
+// 3.8 s (#1404).
 const GROK_ROW_TIMEOUT_MS = 10_000
 
 type MailboxMessage = NonNullable<Awaited<ReturnType<ReturnType<typeof hookMailbox>['turn']>>>
@@ -525,8 +526,9 @@ const isAlive = (pid: number): boolean => {
 // neither parent ends with Grok. Grok's own list of open windows (active_sessions.json: session_id and pid, live) names its
 // process; a run with no window (`-p`) is not on it. Returns the live processes listed for the session, or null when the list
 // could not be read: that includes an entry for the session whose pid is not a positive whole number and an entry with no
-// readable session id, since an entry that cannot be read may be the open window. Another session's entry is ignored whatever
-// else it holds, and an entry whose process has ended is dropped.
+// readable session id (not a string, empty, or with white space at either end: ids are compared exactly), since an entry that
+// cannot be read may be the open window. Another session's entry is ignored whatever else it holds, and an entry whose process
+// has ended is dropped.
 const grokWindows = (session: string, home: string, readLocal: (file: string) => string | null): number[] | null => {
   try {
     const saved = readLocal(join(process.env.GROK_HOME || join(home, '.grok'), 'active_sessions.json'))
@@ -535,8 +537,10 @@ const grokWindows = (session: string, home: string, readLocal: (file: string) =>
     if (!Array.isArray(list)) return null
     const pids: number[] = []
     for (const one of list) {
-      if (typeof one !== 'object' || one === null || typeof (one as Json).session_id !== 'string') return null
-      if ((one as Json).session_id !== session) continue
+      if (typeof one !== 'object' || one === null) return null
+      const id = (one as Json).session_id
+      if (typeof id !== 'string' || id === '' || id !== id.trim()) return null
+      if (id !== session) continue
       const pid = (one as Json).pid
       if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0) return null
       if (isAlive(pid)) pids.push(pid)
