@@ -11,7 +11,7 @@ It follows [the first live check of the same day](2026-11-30-codex-cli-closed-wi
 | Codex CLI | 0.172.0 |
 | Daemon | 0.172.0, the copy the CLI installs under the test home, started by the first terminal session itself (`daemon_auto_start = true`) as its child process |
 | Board | `main` at `7715546c`, default routes (no `AGENT_BOARD_ROUTES`) |
-| Model | a local stand-in that answers "ok"; six user turns in all |
+| Model | a local stand-in that answers "ok"; one user turn per session |
 | Window | a pseudo console (`CreatePseudoConsole`) running `cmd.exe /k codex "Reply with ok."`; nothing was typed into the person's own windows |
 | System | Windows 11 10.0.26200, Node 22.23.2 |
 
@@ -44,7 +44,7 @@ The same in all five:
 | Above the daemon | the terminal session that started the daemon, already gone in every case. While that first window was open its hooks showed it; the other sessions' hooks never showed their own window, open or not |
 | Environment | the same names in every daemon-run hook (`SessionStart`, `UserPromptSubmit`, `Stop` and `SessionEnd` of every session); `CODEX_*` values the same; no `AGENT_BOARD_*`. The daemon's environment is a copy of the first terminal's |
 
-The only difference for case 1 is in the daemon's own log, a dropped connection instead of `thread/unsubscribe`, and the hook is not given it. It would not be a sound sign anyway: a terminal that crashes or is killed after `/exit` drops its connection the same way. Only `/archive` ended a session at once, and its hook input is the same too.
+The only difference for case 1 is in the daemon's own log, a dropped connection instead of `thread/unsubscribe`, and the hook is not given it. It is likely not a sound sign anyway: a terminal that crashes or is killed would most likely drop its connection the same way (not tested here). Only `/archive` ended a session at once, and its hook input is the same too.
 
 ## The board's daemon connection
 
@@ -57,12 +57,13 @@ The maintainer asked whether the board's daemon connection must stay open while 
 ## Also seen
 
 - **Without the daemon.** Two sessions started first from a process job that forbids background processes could not start the daemon, and Codex ran its app server in process instead. There `/exit` ran `SessionEnd` at once (`reason` `other`), and closing the window ran **no** `SessionEnd`: the row stayed waiting. These two were not counted as cases.
-- **Caution for later test-home runs.** This computer's user environment sets `CODEX_SQLITE_HOME` to the person's own Codex folder. Pointing `CODEX_HOME` into a test home does not change it, so Codex's sqlite state goes to the real folder unless `CODEX_SQLITE_HOME` is set too. Here it was set into the test home for every counted case; one throwaway session before them, and most likely the first run of the day, did not have it set.
+- **Caution for later test-home runs.** This computer's user environment sets `CODEX_SQLITE_HOME` to the person's own Codex folder. Pointing `CODEX_HOME` into a test home does not change it, so Codex's sqlite state may go to the real folder unless `CODEX_SQLITE_HOME` is set too. Here it was set into the test home for every counted case; one throwaway session before them, and most likely the first run of the day, did not have it set. Whether Codex wrote to the real folder then was not checked, so the first record's "no real Codex home was written" is not verified; the person's own folder is theirs to check.
 - Codex 0.172.0's own commands that stop or replace a session: `/exit` and `/quit`, `/new`, `/clear`, `/archive`, `/delete`, `/fork`, `/resume`.
 
 ## Not covered
 
 - A real terminal window closed with its close button (a pseudo console was closed here), and a real model.
 - `/quit`, `/clear`, `/delete`, archiving outside the terminal (`codex archive`, the agent command center), and a daemon started by something other than a terminal session.
+- Events on the board's own daemon connection (for example a thread unsubscribed or archived): only the hook's input, its process chain, its environment and the daemon's log were read.
 - A daemon idle for longer than about 6 minutes.
 - Linux and macOS.
