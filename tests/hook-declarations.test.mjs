@@ -205,6 +205,20 @@ const assertAntigravityDeclWithStopWait = (label, expectedDecl, actualDecl) => {
   assertDeclarationsEqual(label, expectedDecl, { ...actualDecl, [key]: normalizedGroup })
 }
 
+// #1404 adds a second command, the Stop hold (timeout: 14400 s), after the reporter in Grok's one `Stop` group; every other
+// event, and the reporter itself, stay identical to 0.25.1.
+const assertGrokDeclWithStopHold = (label, expectedDecl, actualDecl) => {
+  const group = actualDecl.events?.Stop?.[0]
+  assert.ok(group && Array.isArray(group.hooks), `${label}: missing grok Stop group`)
+  assert.equal(group.hooks.length, 2, `${label}: Stop must hold the reporter, then the hold`)
+  assert.equal(group.hooks[1].type, 'command')
+  assert.equal(group.hooks[1].timeout, 14400)
+  assert.match(group.hooks[1].command, /--hook-event.{1,4}StopHold/)
+  assert.match(group.hooks[1].command, /--event.{1,4}StopHold/)
+  const stops = actualDecl.events.Stop.map((one, index) => index === 0 ? { ...one, hooks: [one.hooks[0]] } : one)
+  assertDeclarationsEqual(label, expectedDecl, { ...actualDecl, events: { ...actualDecl.events, Stop: stops } })
+}
+
 const assertDeclarationsEqual = (label, expectedDecl, actualDecl) => {
   const diffs = compareHookDeclarations(label, expectedDecl, actualDecl)
   assert.deepStrictEqual(diffs, [], `${label} changed vs ${BASE_VERSION}:\n${diffs.join('\n')}`)
@@ -455,7 +469,7 @@ test('#1825: 0.25.2 standalone setup generated hook declarations match 0.25.1 ac
   const headForeign = await runSuite(runCodexLocal, true)
 
   for (const agent of localAgents) {
-    const checkDecl = agent === 'antigravity' ? assertAntigravityDeclWithStopWait : assertDeclarationsEqual
+    const checkDecl = agent === 'antigravity' ? assertAntigravityDeclWithStopWait : agent === 'grok' ? assertGrokDeclWithStopHold : assertDeclarationsEqual
     checkDecl(`local/${agent} empty install`, baseEmpty.installed[agent], headEmpty.installed[agent])
     assertDeclarationsEqual(`local/${agent} empty remove`, baseEmpty.removed[agent], headEmpty.removed[agent])
     checkDecl(`local/${agent} foreign install`, baseForeign.installed[agent], headForeign.installed[agent])

@@ -873,6 +873,7 @@ export const hookMailbox = (directory: string, budget: number, boardWait = 150, 
   let isHeld = false
   // The last take's own code where no call holds it: BOARD_OLDER when the board refused the claim's name (#1638).
   let takeError: string | null = null
+  let lastRef: string | null = null
   const older = (): Error => { takeError = 'BOARD_OLDER'; return new Error('BOARD_OLDER') }
   const call = async (action: string, body: Record<string, unknown>, now: number): Promise<Message | null> => {
     try { return (await access.call(action, body, now)).message as Message ?? null } catch { return null }
@@ -882,6 +883,7 @@ export const hookMailbox = (directory: string, budget: number, boardWait = 150, 
     isHeld = false
     takeError = null
     const ref = named ?? randomBytes(6).toString('hex')
+    lastRef = ref
     // A plugin that names its claim also marks its wake (attempt) and gives it back as unsent, which a board started before
     // the plugin existed refuses with UNKNOWN_FIELD, so a claim it took could never go back: it waits out 30 minutes and its text
     // is cleared. Such a board is told by open, which claims nothing, so nothing is taken there (#1366 review). An open that
@@ -935,6 +937,8 @@ export const hookMailbox = (directory: string, budget: number, boardWait = 150, 
     get hasHeldClaim() { return isHeld },
     // True only when the last call found nothing at the messages folder's path.
     get hasNoFolder() { return access.isAbsent() },
+    // The name of the last take's claim, so a hook that took a message it can no longer hand over gives it back with release.
+    get lastRef() { return lastRef },
     // An in-process plugin may name the claim (a 12-hex ref), so it can hand the claim back with release.
     // `turn.seq`: Antigravity's turn number for this start, which the board keeps (#1396). A hook also names its turn, and Codex's
     // Stop hook marks its take as a step end (#319).

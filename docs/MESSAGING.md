@@ -675,7 +675,7 @@ Generated from receiver records by `node scripts/messaging-matrix.mjs --write`. 
 | dot / Web Chats | dot | 4 | &#91;P5&#93; | Proposed | Not tested | None | None | None | None |
 | dot / Web Chats | Grok Web | 4 | &#91;P5&#93; | Proposed | Not tested | None | None | None | None |
 | Gemini | Web | 4 | &#91;P5&#93; | Proposed | Not tested | None | None | None | None |
-| Grok Build | CLI | 4 | &#91;P5&#93; | Proposed | Not tested | None | None | None | None |
+| Grok Build | CLI | 3 | Unknown | Verified | [docs/validation/2026-11-29-grok-build-stop-hold-live.md](../docs/validation/2026-11-29-grok-build-stop-hold-live.md) | [hooks/receivers/hook-mailbox-grok.ts](../hooks/receivers/hook-mailbox-grok.ts) | stepEnd · [docs/validation/2026-11-29-grok-build-stop-hold-live.md](../docs/validation/2026-11-29-grok-build-stop-hold-live.md) | stepEnd · [docs/validation/2026-11-29-grok-build-stop-hold-live.md](../docs/validation/2026-11-29-grok-build-stop-hold-live.md) | none · no live note |
 | Hermes Agent | Chat Gateway | 4 | &#91;P5&#93; | Proposed | Not tested | None | None | None | None |
 | Hermes Agent | CLI | 4 | &#91;P5&#93; | Proposed | Not tested | None | None | None | None |
 | Muse Code | CLI | 3 | Unknown | Implemented | Not tested | [hooks/receivers/hook-mailbox-muse.ts](../hooks/receivers/hook-mailbox-muse.ts) | nextTurn · no live note | nextTurn · no live note | none · no live note |
@@ -703,7 +703,7 @@ This table is written by hand and covers progress reporting too. Its runs have n
 | Gemini CLI (retired) | No longer offered by setup; Google's CLI is Antigravity CLI. An install from an earlier release still reports | The board no longer routes messages to it; its card offers Copy |
 | OpenCode | Independent setup, session-context progress tool and plugin events | Its plugin receives in the session (#724). The later terminal run of a board send has its own record, in the matrix above |
 | OpenClaw | Independent metadata lifecycle plugin and native skill; separate optional Claude reporter | Its native session tools are not yet integrated into this hub; no real bidirectional acceptance |
-| Grok Build | Existing reporter hooks; optional legacy resume requires `--allow-resume` | No live receiving adapter acceptance |
+| Grok Build | Existing reporter hooks and the Stop hold (`#1404`); optional legacy resume requires `--allow-resume` | The CLI's Stop hold has its own record, in the matrix above; the resume of an ended session is not built yet |
 | DeepSeek Harness | Independent Cordis lifecycle plugin and native skill | Generic client contract checked; no DeepSeek-native receiver or model ACK acceptance |
 | dot / other UIs | Explicit progress relay where documented | No native receiving connector or real ACK established |
 
