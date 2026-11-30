@@ -7,7 +7,8 @@ import { join } from 'node:path'
 import { bundleFromDir } from '../../scripts/bundle-text.mjs'
 
 // Grok Build's Stop hold (#1404): synthetic sessions, the built board script and an in-process stand-in board, for
-// tests/grok-stop-hold.test.mjs and tests/grok-stop-hold-faults.test.mjs (two files keep each under its CI time budget).
+// tests/grok-stop-hold.test.mjs and tests/grok-stop-hold-faults.test.mjs (two files keep each under its CI time budget). A test
+// process may shorten the hold's poll (AGENT_BOARD_GROK_HOLD_POLL_MS): these tests poll every 250 ms unless one asks otherwise.
 export const session = 'synthetic-grok-hold-session'
 
 const importTs = async path => {
@@ -28,6 +29,25 @@ export const tsMod = {
   ...await importTs('../../hooks/sha256.ts'),
 }
 export const sleep = ms => new Promise(done => setTimeout(done, ms))
+// A stand-in for the shell Grok starts each hook in: it starts the worker with its own stdio and waits for it.
+const SHELL = "const c = require('node:child_process').spawn(process.execPath, JSON.parse(process.env.AGENT_BOARD_TEST_ARGV), { stdio: 'inherit', windowsHide: true }); c.on('exit', code => process.exit(code ?? 1))"
+// A process that has ended, for a pid that names nothing alive.
+export const endedPid = async () => {
+  const child = spawn(process.execPath, ['-e', ''], { stdio: 'ignore', windowsHide: true })
+  await new Promise(done => child.once('exit', done))
+  return child.pid
+}
+// A stand-in Grok that lives until the fixture ends.
+export const standIn = async f => {
+  const grok = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true })
+  f.children.add(grok)
+  await new Promise(done => grok.once('spawn', done))
+  return grok
+}
+export const killed = async child => {
+  child.kill('SIGKILL')
+  await new Promise(done => child.exitCode !== null || child.signalCode !== null ? done() : child.once('exit', done))
+}
 
 export const fixture = async fn => {
   const home = mkdtempSync(join(tmpdir(), 'grok-hold-'))
@@ -42,7 +62,7 @@ export const fixture = async fn => {
     const env = {
       ...process.env, HOME: home, USERPROFILE: home, LANG: 'en', CI: '1', NO_COLOR: '1', AGENT_BOARD_SETUP_COMMAND: '',
       XDG_RUNTIME_DIR: join(home, 'runtime'), LOCALAPPDATA: join(home, 'AppData', 'Local'), APPDATA: join(home, 'AppData', 'Roaming'),
-      GROK_HOME: join(home, '.grok'),
+      GROK_HOME: join(home, '.grok'), AGENT_BOARD_TEST_PID: String(process.pid), AGENT_BOARD_GROK_HOLD_POLL_MS: '250',
     }
     // Grok's list of open windows, as Grok writes it (live): by default this test process stands in for Grok; one entry per
     // pid given, none for null.
@@ -55,10 +75,35 @@ export const fixture = async fn => {
     const directory = tsMod.defaultMessagesDirectory(progress, home, env, process.platform)
     const ownerHash = tsMod.sha256(`grok:${session}`)
     const input = fields => JSON.stringify({ sessionId: session, hook_event_name: 'Stop', reason: 'end_turn', stopHookActive: false, lastAssistantMessage: 'Blue or green?', cwd: home, ...fields })
-    const argsFor = (event, deadlineMs) => [script, '--home', home, '--data-dir', root, '--progress-file', progress, '--agent', 'grok', '--agent-status',
-      '--state', event === 'UserPromptSubmit' ? 'working' : 'waiting', ...(event === 'StopHold' ? ['--event', 'StopHold'] : []), '--hook-deadline', String(Date.now() + deadlineMs)]
-    const run = (event, fields = {}, deadlineMs = 6000, extraEnv = {}) => {
-      const child = spawn(process.execPath, argsFor(event, deadlineMs), { cwd: home, env: { ...env, ...extraEnv }, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+    const boardArgs = event => ['--home', home, '--data-dir', root, '--progress-file', progress, '--agent', 'grok', '--agent-status',
+      '--state', event === 'UserPromptSubmit' ? 'working' : 'waiting', ...(event === 'StopHold' ? ['--event', 'StopHold'] : [])]
+    // The hold as setup installs it (#1886): the hook worker in front of the board script, which writes the block to Grok and
+    // only then accepts it. `preload` is CommonJS code run first in the worker (`isWorker`) and the board script (`isScript`).
+    const hooked = join(root, 'hooked-board.mjs'), worker = join(root, 'agent-board-hook.mjs'), preloadFile = join(home, 'hook-preload.cjs')
+    const workerArgs = (event, deadlineMs, preload) => {
+      if (!existsSync(worker)) {
+        writeFileSync(hooked, `globalThis.AGENT_BOARD = ${JSON.stringify({ hookVersion: tsMod.HOOK_VERSION, path: progress, codexRoot: root, lang: 'en' })}
+${readFileSync(script, 'utf8')}`)
+        writeFileSync(worker, tsMod.hookWorker(home, hooked, 'const isBoardRequest = () => false; const isDeliveryRequest = () => false;', root))
+      }
+      writeFileSync(preloadFile, `const path = require('node:path'), fs = require('node:fs')
+const same = (a, b) => typeof a === 'string' && path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase()
+const isWorker = same(process.argv[1], ${JSON.stringify(worker)})
+const isScript = same(process.argv[1], ${JSON.stringify(hooked)}) && !process.argv.includes('--mailbox')
+${preload}
+`)
+      return [worker, '--hook-version', String(tsMod.HOOK_VERSION), '--hook-event', event, '--hook-deadline', String(Date.now() + deadlineMs), ...boardArgs(event)]
+    }
+    // `how`: { worker: true } runs it through the hook worker; { shell: true } also starts the worker from a stand-in for the
+    // shell Grok runs each hook in, which the test can kill (`child`); `started` is the --hook-started a slow start passes.
+    const run = (event, fields = {}, deadlineMs = 6000, extraEnv = {}, how = {}) => {
+      const isWorker = how.worker === true || how.shell === true
+      const argv = isWorker ? workerArgs(event, deadlineMs, how.preload ?? '')
+        : [script, ...boardArgs(event), '--hook-deadline', String(Date.now() + deadlineMs), ...(how.started === undefined ? [] : ['--hook-started', String(how.started)])]
+      const options = [extraEnv.NODE_OPTIONS ?? process.env.NODE_OPTIONS ?? '', isWorker ? `--require ${JSON.stringify(preloadFile)}` : ''].join(' ').trim()
+      const runEnv = { ...env, ...extraEnv, ...(options === '' ? {} : { NODE_OPTIONS: options }), AGENT_BOARD_TEST_ARGV: JSON.stringify(argv) }
+      const top = how.shell === true ? ['-e', SHELL] : argv
+      const child = spawn(process.execPath, top, { cwd: home, env: runEnv, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
       children.add(child)
       const done = new Promise((resolve, reject) => {
         let stdout = '', stderr = ''
@@ -131,11 +176,12 @@ export const unlinkFails = file => ({
 })
 export const claimsFile = f => join(f.root, 'grok-acks', `${f.ownerHash}.json`)
 export const savedClaims = f => existsSync(claimsFile(f)) ? JSON.parse(readFileSync(claimsFile(f), 'utf8')).claims : []
-// Waits until a hold has looked at the mailbox twice more: it is waiting, with nothing claimed.
-export const holding = async (board, timeout = 6000) => {
+// Waits until a hold has looked at the mailbox twice more (`more` times in all, for several holds): it is waiting, with
+// nothing claimed.
+export const holding = async (board, timeout = 6000, more = 2) => {
   const count = () => board.calls.filter(one => one === 'mailbox-turn').length
   const start = count(), until = Date.now() + timeout
-  while (count() < start + 2) {
+  while (count() < start + more) {
     if (Date.now() > until) throw new Error('the hold never waited')
     await sleep(50)
   }

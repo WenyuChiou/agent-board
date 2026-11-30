@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { session, sleep, fixture, savedClaims, holding } from './helpers/grok-stop-hold.mjs'
+import { sleep, fixture, savedClaims, holding, endedPid } from './helpers/grok-stop-hold.mjs'
 
-// Grok Build's Stop hold (#1404): the hold, the continuation and the floor. Faults: tests/grok-stop-hold-faults.test.mjs.
+// Grok Build's Stop hold (#1404): the hold, the continuation, the floor and the board's side (its page, its lock, the row the
+// hold waits on). Faults, Grok's windows, /quit and a late start: tests/grok-stop-hold-faults.test.mjs.
 
 test('grok hold waits without holding a claim', () => fixture(async f => {
   f.writeWaitingBlock()
@@ -54,7 +55,8 @@ test('grok hold blocks with one answer and accepts it', () => fixture(async f =>
   f.writeWaitingBlock()
   let savedAtAccept = null
   const board = await f.startBoard({ onAction: action => { if (action === 'mailbox-accept') savedAtAccept = savedClaims(f).map(one => one.id) } })
-  const hold = f.run('StopHold', {}, 9000)
+  // As setup installs it: the hook worker writes the block to Grok, and only then accepts it (#1886).
+  const hold = f.run('StopHold', {}, 9000, {}, { worker: true })
   await holding(board)
   assert.equal(board.store.messages.length, 0)
   board.queue('m-one', 'Choose Blue')
@@ -140,41 +142,6 @@ test('grok answer queued after the continuation limit waits for the floor', () =
   assert.match(JSON.parse(floor.stdout.trim()).reason, /Late answer/)
 }))
 
-test('grok hold continues with no board page open', () => fixture(async f => {
-  f.writeWaitingBlock()
-  const board = await f.startBoard()
-  const hold = f.run('StopHold', {}, 9000)
-  await sleep(2500)
-  board.point()
-  board.queue('m-reopened', 'After reopening')
-  assert.match(JSON.parse((await hold).stdout.trim()).reason, /After reopening/)
-}))
-
-test('grok hold ends when the board stops', () => fixture(async f => {
-  f.writeWaitingBlock()
-  const board = await f.startBoard()
-  const hold = f.run('StopHold', {}, 9000)
-  await holding(board)
-  rmSync(join(f.directory, 'server.lock'))
-  const started = Date.now()
-  const res = await hold
-  assert.equal(res.status, 0, res.stderr)
-  assert.equal(res.stdout, '')
-  assert.ok(Date.now() - started < 3500)
-}))
-
-test('grok hold survives a board restart with nothing claimed', () => fixture(async f => {
-  f.writeWaitingBlock()
-  const first = await f.startBoard()
-  const hold = f.run('StopHold', {}, 10000)
-  await holding(first)
-  const second = await f.startBoard({ store: first.store })
-  second.queue('m-after-restart', 'After restart')
-  const out = JSON.parse((await hold).stdout.trim())
-  assert.match(out.reason, /After restart/)
-  assert.equal(second.one('m-after-restart').status, 'accepted')
-}))
-
 test('grok prompt hook never claims a message', () => fixture(async f => {
   f.writeWaitingBlock()
   const board = await f.startBoard()
@@ -194,31 +161,16 @@ test('grok hold stops taking before its deadline', () => fixture(async f => {
   f.writeWaitingBlock()
   const board = await f.startBoard()
   const started = Date.now()
-  const hold = f.run('StopHold', {}, 5000)
+  const hold = f.run('StopHold', {}, 3500)
   await holding(board)
   // About 1.1 s left: under STEP_END_MIN_MS, so the hold no longer takes and the answer waits for a later Stop.
-  await sleep(Math.max(0, started + 3900 - Date.now()))
+  await sleep(Math.max(0, started + 2400 - Date.now()))
   board.queue('m-too-late')
   const res = await hold
   assert.equal(res.status, 0, res.stderr)
   assert.equal(res.stdout, '')
   assert.equal(board.one('m-too-late').status, 'queued')
-  assert.ok(Date.now() - started < 5000)
-}))
-
-test('grok run with no open window takes a queued answer but never holds', () => fixture(async f => {
-  // A `-p` run is not on Grok's window list.
-  f.writeWaitingBlock()
-  f.openWindow(null)
-  const board = await f.startBoard()
-  board.queue('m-single', 'Answer for a single run')
-  const taken = await f.run('StopHold')
-  assert.match(JSON.parse(taken.stdout.trim()).reason, /Answer for a single run/)
-  const started = Date.now()
-  const idle = await f.run('StopHold', {}, 9000)
-  assert.equal(idle.status, 0, idle.stderr)
-  assert.equal(idle.stdout, '')
-  assert.ok(Date.now() - started < 3000, 'no hold')
+  assert.ok(Date.now() - started < 3500)
 }))
 
 test('grok end_turn Stop delivers an answer left queued', () => fixture(async f => {
@@ -233,4 +185,76 @@ test('grok end_turn Stop delivers an answer left queued', () => fixture(async f 
   await f.run('StopHold', { stopHookActive: true, lastAssistantMessage: `ACK ${nonce}\nok` })
   assert.equal(board.one('m-floor').status, 'acknowledged')
   assert.equal(readdirSync(f.root).includes('grok-acks'), true)
+}))
+
+test('grok hold continues with no board page open', () => fixture(async f => {
+  f.writeWaitingBlock()
+  const board = await f.startBoard()
+  const hold = f.run('StopHold', {}, 9000)
+  await holding(board)
+  board.point()
+  board.queue('m-reopened', 'After reopening')
+  assert.match(JSON.parse((await hold).stdout.trim()).reason, /After reopening/)
+}))
+
+test('grok hold survives a board restart with nothing claimed', () => fixture(async f => {
+  f.writeWaitingBlock()
+  const first = await f.startBoard()
+  // The real one-second poll: the gap below is shorter than three of them.
+  const hold = f.run('StopHold', {}, 12000, { AGENT_BOARD_GROK_HOLD_POLL_MS: '1000' })
+  await holding(first)
+  // Between one board's stop and the next one's start there is no lock for a poll or two; the hold goes on.
+  rmSync(join(f.directory, 'server.lock'))
+  await sleep(1500)
+  const second = await f.startBoard({ store: first.store })
+  second.queue('m-after-restart', 'After restart')
+  const out = JSON.parse((await hold).stdout.trim())
+  assert.match(out.reason, /After restart/)
+  assert.equal(second.one('m-after-restart').status, 'accepted')
+}))
+
+test('grok hold ends once its row no longer waits on the person', () => fixture(async f => {
+  f.writeWaitingBlock()
+  const board = await f.startBoard()
+  const hold = f.run('StopHold', {}, 9000)
+  await holding(board)
+  // The question was settled in Grok itself and the row went back to working: the hold reads the row again every fifth poll.
+  writeFileSync(f.progress, readFileSync(f.progress, 'utf8').replace('state=waiting', 'state=working').replace('- [?] Blue or green?', '- [~] Blue chosen'))
+  const started = Date.now()
+  const res = await hold
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.stdout, '')
+  assert.ok(Date.now() - started < 5000)
+  board.queue('m-settled')
+  await sleep(300)
+  assert.equal(board.one('m-settled').status, 'queued')
+}))
+
+test('grok hold ends when the board stops', () => fixture(async f => {
+  f.writeWaitingBlock()
+  const board = await f.startBoard()
+  // A 600 ms poll, so three polls in a row (at least 1.2 s) are told from one by the time they take.
+  const hold = f.run('StopHold', {}, 12000, { AGENT_BOARD_GROK_HOLD_POLL_MS: '600' })
+  await holding(board)
+  // The lock is gone: the hold ends after three polls in a row that cannot read it, not at the first.
+  rmSync(join(f.directory, 'server.lock'))
+  const started = Date.now()
+  const res = await hold
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.stdout, '')
+  const took = Date.now() - started
+  assert.ok(took >= 1100 && took < 7000, `ended after ${took} ms`)
+  // A lock that names a process that has ended: the board has stopped, and the hold ends at its next check.
+  board.point()
+  const second = f.run('StopHold', {}, 12000)
+  await holding(board)
+  writeFileSync(join(f.directory, 'server.lock'), String(await endedPid()))
+  const at = Date.now()
+  assert.equal((await second).stdout, '')
+  assert.ok(Date.now() - at < 3500)
+  // A Stop that finds the question waiting and no board holds nothing, and says why.
+  const declined = await f.run('StopHold')
+  assert.equal(declined.status, 0, declined.stderr)
+  assert.equal(declined.stdout, '')
+  assert.match(declined.stderr, /GROK_HOLD_NO_BOARD/)
 }))
