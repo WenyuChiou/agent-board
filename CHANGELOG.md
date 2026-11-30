@@ -2,6 +2,11 @@
 
 What changed for the person using Agent Board, one line per change, newest version first. How a change was built and tested is in its pull request. Entries up to 0.24.0 were shortened to this form on 2026-11-02; their full text is in `git show ddbef2a:CHANGELOG.md`.
 
+## Unreleased
+
+- A board answer reaches an idle OpenClaw chat session as a background turn (#2039).
+  Tests: `an answer to an idle OpenClaw session runs one openclaw agent turn in that session, and its ACK settles the card (#2039)`, `an answer that waited for the transcript lock runs once after the lock is free, never twice (#2039)`.
+
 ## 0.25.1 — 2026-11-24
 
 - Opening the board in a terminal through an older install runs setup --update first (#1783).
