@@ -1,5 +1,6 @@
 import type { ProgressMirror, ProgressMirrorTask } from '../types'
-import { cleanContext, cleanTitle, clip, markAnswered, renewQuestion, stampGuessed, waitsOnYou, withoutMarks } from './mirror'
+import { cleanContext, cleanTitle, clip, markAnswered, questionToken, renewQuestion, stampGuessed, waitsOnYou, withoutMarks } from './mirror'
+import { guessBinding } from './ask'
 import { answeredStep, oneLine } from './step-words'
 import { ZH_TW } from './i18n'
 import type { Strings } from './i18n'
@@ -352,7 +353,14 @@ export const markAsked = (mirror: ProgressMirror, question: string, hasRunningTu
   // new words, or the block writer would publish it for a question that never
   // refused anything (#1500). A still-waiting re-ask above keeps its own refusal.
   const { optionsRefused: _staleRefusal, guessed: _staleGuess, ...fresh } = target
-  const renewed = stampGuessed(renewQuestion({ ...fresh, waiting: 'you', why: target.id === 'auto-question' ? null : question, ask: null, options: [], command: null, link: null }, mirror.questionSequence))
+  const renewed = renewQuestion({ ...fresh, waiting: 'you', why: target.id === 'auto-question' ? null : question, ask: null, options: [], command: null, link: null }, mirror.questionSequence)
+  // The fresh ask binds from the closing question's own words: the carried step's
+  // subject may hold an older list, and those buttons would answer the answered
+  // question, not the new one. The stored triple still names the shown words, so
+  // the gate accepts it; a question with no list of its own leaves no binding, so
+  // no stale list survives. A step answered in its own window keeps none.
+  const asked = renewed.native === undefined ? guessBinding(questionToken(renewed), question, question) : undefined
+  const stamped = asked === undefined ? renewed : { ...renewed, guessed: { producer: asked.producer, subject: renewed.subject, note: renewed.why ?? '', options: asked.options } }
 
   return {
     ...mirror,
@@ -361,7 +369,7 @@ export const markAsked = (mirror: ProgressMirror, question: string, hasRunningTu
     // Asked again, even in the words the person answered: it waits on them again, as a plain
     // question. The kind, options, command and link Claude set were for the one they answered.
     answered: withoutMarks(mirror, [target.id]),
-    tasks: mirror.tasks.some(one => one.id === target.id) ? mirror.tasks.map(one => (one.id === target.id ? renewed : one)) : [...mirror.tasks, renewed],
+    tasks: mirror.tasks.some(one => one.id === target.id) ? mirror.tasks.map(one => (one.id === target.id ? stamped : one)) : [...mirror.tasks, stamped],
   }
 }
 

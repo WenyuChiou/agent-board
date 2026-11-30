@@ -351,17 +351,22 @@ test('clearing an options list keeps a confirmation instead of refusing it (#150
 test('a fresh closing question drops the previous question\'s refusal (#1500)', () => {
   // One pending task whose explicitly empty list was already answered: the next
   // closing reply asks a new question, which starts fresh — no stale refusal, and
-  // the binding is derived anew from the step's words, not an empty refusal.
+  // the fresh ask binds from the new question's own words, never from the
+  // answered subject's older list.
   let mirror = applyTaskCreate(emptyMirror('abcdef01', 'demo', NOW), { subject: 'Postgres or SQLite?', metadata: { waiting: 'you', options: [] } }, '1', NOW)
   assert.equal(mirror.tasks[0]?.optionsRefused, true)
   mirror = markAnswered(mirror)
   const fresh = markAsked(mirror, 'MySQL or MariaDB?')
   const task = fresh.tasks.find(one => one.id === '1')
   assert.equal(task?.optionsRefused, undefined)
-  assert.deepEqual(task?.guessed, { producer: questionToken(task), subject: 'Postgres or SQLite?', note: 'MySQL or MariaDB?', options: ['Postgres', 'SQLite'] })
-  assert.deepEqual(askOf(task.subject, task.why ?? '', { guessed: task.guessed, producer: questionToken(task) }), { kind: 'choose', options: ['Postgres', 'SQLite'], command: null, link: null })
+  assert.deepEqual(task?.guessed, { producer: questionToken(task), subject: 'Postgres or SQLite?', note: 'MySQL or MariaDB?', options: ['MySQL', 'MariaDB'] })
+  assert.deepEqual(askOf(task.subject, task.why ?? '', { guessed: task.guessed, producer: questionToken(task) }), { kind: 'choose', options: ['MySQL', 'MariaDB'], command: null, link: null })
   // The written block carries no stale refusal for the fresh question.
   assert.equal(renderAutoBlock(fresh, ZH_TW).join('\n').includes('<!-- options=[] -->'), false)
+  // A fresh question with no list of its own leaves no binding: the answered
+  // subject's list never survives onto it either.
+  const choiceless = markAsked(mirror, 'When will it land?')
+  assert.equal(choiceless.tasks.find(one => one.id === '1')?.guessed, undefined)
   // A still-waiting re-ask of the same words keeps its own refusal.
   const waiting = applyTaskCreate(emptyMirror('abcdef01', 'demo', NOW), { subject: 'Postgres or SQLite?', metadata: { waiting: 'you', options: [] } }, '1', NOW)
   const reAsked = markAsked(waiting, 'Postgres or SQLite?')
