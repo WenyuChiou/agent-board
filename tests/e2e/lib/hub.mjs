@@ -14,8 +14,8 @@ import { noMachineIds, noSilentPress, seenWithin } from './expect.mjs'
 import { PAGE_MS, RECEIPT_SLACK_MS } from './budget.mjs'
 import { receiptTrace } from './receipt-trace.mjs'
 import { EN } from '../../../hooks/strings-en.ts'
+import { pause } from '../../helpers/wait.mjs'
 
-const pause = ms => new Promise(done => setTimeout(done, ms))
 const ownedProxies = new Set()
 process.once('exit', () => { for (const child of ownedProxies) if (child.exitCode === null && child.signalCode === null) child.kill() })
 const promptParts = prompt => {

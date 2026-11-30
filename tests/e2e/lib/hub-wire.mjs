@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { pause } from '../../helpers/wait.mjs'
 
-const pause = ms => new Promise(done => setTimeout(done, ms))
 const isAlive = pid => {
   try { process.kill(pid, 0); return true } catch { return false }
 }

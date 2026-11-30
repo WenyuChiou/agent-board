@@ -11,6 +11,7 @@ import { registerHooks } from 'node:module'
 import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { PAGE_EVENT_MS, PAGE_FALLBACK_MS } from './e2e/lib/budget.mjs'
+import { pause } from './helpers/wait.mjs'
 
 registerHooks({ resolve(specifier, context, next) {
   try { return next(specifier, context) } catch (error) {
@@ -24,7 +25,6 @@ const { buildView } = await import('../hooks/view.ts')
 const { EN } = await import('../hooks/strings-en.ts')
 const { SURFACE_IDS } = await import('../hooks/messaging.ts')
 
-const pause = ms => new Promise(done => setTimeout(done, ms))
 const roots = []
 const boards = []
 after(async () => {

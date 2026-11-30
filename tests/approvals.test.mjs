@@ -12,6 +12,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { after, test } from 'node:test'
 import { runInNewContext } from 'node:vm'
 import assert from 'node:assert/strict'
+import { pause } from './helpers/wait.mjs'
 
 // The server and page modules use the host's extensionless imports; resolve only those local
 // paths, as tests/messaging.test.mjs does.
@@ -37,7 +38,6 @@ const hook = await import('../scripts/claude-approval.mjs')
 
 const HOOK = fileURLToPath(new URL('../scripts/claude-approval.mjs', import.meta.url))
 const isWindows = process.platform === 'win32'
-const pause = ms => new Promise(done => setTimeout(done, ms))
 const roots = []
 const boards = []
 after(async () => {
