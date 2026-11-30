@@ -835,11 +835,12 @@ const view = (source = read(path), now = Date.now()) => {
   try { return readBoardView(source, now) } finally { isViewQuestionRead = false }
 }
 
-// The page server's poll: the only view that reads what idleReads kept (#254).
-const freshView = () => {
+// The board as it is now. Only the page server's poll (`isPoll`) reads what idleReads kept (#254):
+// a press, a send or a lookup that decides one reads the files fresh.
+const freshView = (isPoll = false) => {
   const before = writes
-  idleReads?.check()
-  isPollRead = true
+  if (isPoll) idleReads?.check()
+  isPollRead = isPoll
   let shown: ReturnType<typeof view>
   try { shown = view() } finally { isPollRead = false }
   writes -= before

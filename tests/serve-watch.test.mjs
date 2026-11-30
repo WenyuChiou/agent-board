@@ -48,12 +48,14 @@ const startBoard = async ({ fs, holdMs, idleMs = 0, name = 'progress.md', text =
   const messages = join(root, 'messages')
   mkdirSync(messages)
   let reads = 0
+  // Whether each read of the board was the page's poll, which may use what the idle poll kept (#254).
+  const looks = []
   let stopped
   const isStopped = new Promise(done => { stopped = done })
   const address = await new Promise((resolve, reject) => {
     startServer({
       port: 0, messagesDirectory: messages, routes, s: EN, ping: {},
-      view: () => { reads += 1; return buildView(parseProgress(readFileSync(progress, 'utf8')), [], null, Date.now(), 0, {}, EN) },
+      view: isPoll => { reads += 1; looks.push(isPoll === true); return buildView(parseProgress(readFileSync(progress, 'utf8')), [], null, Date.now(), 0, {}, EN) },
       pending: () => [], act: () => '', tidy: () => '', clean: () => '', sweep: () => {}, sweepMs: 60_000,
       paste: () => ({ isAdded: false, note: '' }), failure: () => null, idleMs,
       watch: { progress, inbox, ...(fs === undefined ? {} : { fs }) },
@@ -75,7 +77,7 @@ const startBoard = async ({ fs, holdMs, idleMs = 0, name = 'progress.md', text =
   const post = (path, body) => fetch(new URL(path, origin), { method: 'POST', headers: { 'x-board-token': token, 'content-type': 'application/json' }, body: JSON.stringify(body) }).then(async response => ({ status: response.status, text: await response.text() }))
   let isClosed = false
   const board = {
-    root, claude, progress, inbox, ask, post, ping, isStopped, get reads() { return reads },
+    root, claude, progress, inbox, ask, post, ping, isStopped, looks, get reads() { return reads },
     // A board written the way the board itself and the hooks write it: a new file renamed over the old one.
     replace: title => {
       const temporary = `${progress}.${process.pid}.tmp`
@@ -500,4 +502,17 @@ test('serve: a waiting page is answered when a message passes its 20 s, with no 
     assert.deepEqual(receiptOf(), stored)
     assert.ok((await board.ask()).text.includes(unsure))
   } finally { await board.close() }
+})
+
+test('serve: only the page\'s board request may read the kept idle-poll view; a press reads the board fresh (#254)', async () => {
+  const board = await startBoard()
+  const first = await board.ask()
+  assert.equal(first.status, 200)
+  assert.ok(board.looks.length > 0 && board.looks.every(Boolean), `the board request read ${JSON.stringify(board.looks)}`)
+  board.looks.length = 0
+  // A reply to a question another pane hid in place, before any watch event: the press must not
+  // decide it from the poll's kept copy.
+  await board.post('/api/act', { key: 'ask:codex:abcd1234', type: 'send', text: 'yes', session: 'abcd1234' })
+  assert.ok(board.looks.length > 0, 'the press never read the board')
+  assert.ok(board.looks.every(isPoll => !isPoll), `a press read the kept view: ${JSON.stringify(board.looks)}`)
 })

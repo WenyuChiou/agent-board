@@ -16,6 +16,8 @@ export const RECEIPT_SLACK_MS = 2000
 // progress.md, the answered file, the settings file, the seen file, the ledger and the folder,
 // and the inbox listing. The page server's check shares the number and stays under it.
 export const IDLE_POLL_FILE_OPS = 7
+// The page server's own ceiling, #254's: six per idle poll at D24's scale, one under the pane's.
+export const PAGE_IDLE_POLL_FILE_OPS = 6
 // D24, the plan's scale budget: 100 live sessions, 300 blocks, 1,000 question records.
 export const LIVE_SESSIONS = 100
 export const BLOCKS = 300
