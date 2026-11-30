@@ -524,15 +524,24 @@ const isAlive = (pid: number): boolean => {
 // Grok runs each hook through a shell (powershell.exe on Windows, live #1404) and the board's hook worker starts this script, so
 // neither parent ends with Grok. Grok's own list of open windows (active_sessions.json: session_id and pid, live) names its
 // process; a run with no window (`-p`) is not on it. Returns the live processes listed for the session, or null when the list
-// could not be read.
+// could not be read: that includes an entry for the session whose pid is not a positive whole number and an entry with no
+// readable session id, since an entry that cannot be read may be the open window. Another session's entry is ignored whatever
+// else it holds, and an entry whose process has ended is dropped.
 const grokWindows = (session: string, home: string, readLocal: (file: string) => string | null): number[] | null => {
   try {
     const saved = readLocal(join(process.env.GROK_HOME || join(home, '.grok'), 'active_sessions.json'))
     if (saved === null) return null
     const list = JSON.parse(saved) as unknown
     if (!Array.isArray(list)) return null
-    return list.filter(one => typeof one === 'object' && one !== null && (one as Json).session_id === session).map(one => (one as Json).pid)
-      .filter((pid): pid is number => typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0 && isAlive(pid))
+    const pids: number[] = []
+    for (const one of list) {
+      if (typeof one !== 'object' || one === null || typeof (one as Json).session_id !== 'string') return null
+      if ((one as Json).session_id !== session) continue
+      const pid = (one as Json).pid
+      if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0) return null
+      if (isAlive(pid)) pids.push(pid)
+    }
+    return pids
   } catch { return null }
 }
 
@@ -581,18 +590,24 @@ const shellRow = (shellPid: number): ShellRow | null => {
 
 // Who may take for this Stop, decided before anything touches the mailbox (#1404). Every Grok on a session has the same session
 // id, so the one fact that tells them apart is the process: `owner` when the shell's own parent is a window Grok lists for the
-// session and started no later than the shell (a reused pid started later); `windowless` when no window is listed, a plain
-// `-p` run that may take an answer already queued but never holds; `notOwner` for any other Grok, a `-p --resume` of the
-// session started while its window is open included; `unknown` when the list or the row could not be read, or the hook worker
-// names no shell. Only `owner` and `windowless` take.
+// session and started no later than the shell (a reused pid started later); `windowless` when no live window is listed and the
+// shell's parent is alive and started no later than the shell, a plain `-p` run that may take an answer already queued but never
+// holds (a parent that has ended is `notOwner`); `notOwner` for any other Grok, a `-p --resume` of the session started while its
+// window is open included; `unknown` when the list or the shell's row, or a start the check needs, could not be read, or the hook
+// worker names no shell. The row is read before any branch. Only `owner` and `windowless` take.
 type GrokGate = { kind: 'owner'; pid: number; shellStarted: number } | { kind: 'windowless' | 'notOwner' | 'unknown' }
 export const grokGate = (session: string, home: string, readLocal: (file: string) => string | null, shellPid: number): GrokGate => {
   if (!Number.isSafeInteger(shellPid) || shellPid <= 1) return { kind: 'unknown' }
   const listed = grokWindows(session, home, readLocal)
   if (listed === null) return { kind: 'unknown' }
-  if (listed.length === 0) return { kind: 'windowless' }
   const row = shellRow(shellPid)
   if (row === null) return { kind: 'unknown' }
+  if (listed.length === 0) {
+    if (!(row.ppid > 1)) return { kind: 'unknown' }
+    if (!isAlive(row.ppid)) return { kind: 'notOwner' }
+    if (row.started === null || row.parentStarted === null) return { kind: 'unknown' }
+    return row.parentStarted > row.started ? { kind: 'notOwner' } : { kind: 'windowless' }
+  }
   if (!listed.includes(row.ppid)) return { kind: 'notOwner' }
   if (row.started === null || row.parentStarted === null) return { kind: 'unknown' }
   if (row.parentStarted > row.started) return { kind: 'notOwner' }
