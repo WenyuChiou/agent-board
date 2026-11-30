@@ -53,8 +53,10 @@ const readAckClaims = (files: string[], readLocal: (file: string) => string | nu
 // True when the claims were saved (or, with none left, removed); false when neither folder took them.
 const saveAckClaims = (files: string[], claims: AckClaim[], atomic: TurnDelivery['atomic'], checkDeadline: () => void): boolean => {
   if (claims.length === 0) {
-    for (const file of files) try { unlinkSync(file) } catch {}
-    return true
+    // Only a file that is not there counts as removed: one left behind would hand its spent codes to a later Stop.
+    let isRemoved = true
+    for (const file of files) try { unlinkSync(file) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') isRemoved = false }
+    return isRemoved
   }
   for (const file of files) {
     try { atomic(file, `${JSON.stringify({ version: 1, claims })}\n`, checkDeadline, true) } catch { continue }
@@ -494,6 +496,22 @@ export const deliverAntigravityStopWait = async (
 // waits, ends with no output when the board stops, and takes nothing once less than STEP_END_MIN_MS is left before its deadline.
 const GROK_HOLD_POLL_MS = 1000
 
+// Grok runs each hook through a shell (powershell.exe on Windows, live #1404) and the board's hook worker starts this script, so
+// neither parent ends with Grok. Grok's own list of open windows (active_sessions.json: session_id and pid, live) names its
+// process; a run with no window (`-p`) is not on it. A hold waits only while that entry is there and its process lives, so it
+// never takes an answer nobody can receive.
+const isGrokOpen = (session: string, home: string, readLocal: (file: string) => string | null): boolean => {
+  try {
+    const saved = readLocal(join(process.env.GROK_HOME || join(home, '.grok'), 'active_sessions.json'))
+    const list = saved === null ? null : JSON.parse(saved) as unknown
+    const entry = Array.isArray(list) ? list.find(one => typeof one === 'object' && one !== null && (one as Json).session_id === session) as Json | undefined : undefined
+    const pid = entry?.pid
+    if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0) return false
+    try { process.kill(pid, 0) } catch (error) { return (error as NodeJS.ErrnoException).code === 'EPERM' }
+    return true
+  } catch { return false }
+}
+
 // The board's lock names a live process (loopback board, no ping: a closed page does not end the hold).
 const isBoardRunning = (messages: string): boolean => {
   try {
@@ -539,7 +557,10 @@ export const deliverGrokStopHold = async (
         await ackBox.ack('grok', session, claim.id, claim.nonce, `ACK ${claim.nonce}`, Date.now())
       } catch { kept.push({ id: claim.id, nonce: claim.nonce, matched: true }); reportMailbox(ackBox, ackSetup ?? 'MAILBOX_FAILED') }
     }
-    if (!saveAckClaims(files, kept, atomic, checkDeadline)) process.stderr.write(`${s.localAgentMailboxFailed('ACK_CLAIM_UNSAVED')}
+    // Read again before saving: another window's hold may have saved a new code while this one waited on the board.
+    const handled = new Set(claims.map(one => one.id))
+    const latest = readAckClaims(files, readLocal).filter(one => !handled.has(one.id))
+    if (!saveAckClaims(files, [...latest, ...kept].slice(-ACK_CLAIMS_KEEP), atomic, checkDeadline)) process.stderr.write(`${s.localAgentMailboxFailed('ACK_CLAIM_UNSAVED')}
 `)
   }
 
@@ -566,9 +587,9 @@ export const deliverGrokStopHold = async (
   for (let isFirst = true; ; isFirst = false) {
     if (!isFirst) {
       await new Promise(done => setTimeout(done, Math.min(GROK_HOLD_POLL_MS, Math.max(0, hookDeadline - STEP_END_MIN_MS - Date.now()))))
-      // A hook whose Grok was killed is left with no parent: it must not take a message nobody can receive.
+      // A hook killed with its worker, or a Grok that has gone, must not take a message nobody can receive.
       try { process.kill(parent, 0) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EPERM') return false }
-      if (!isBoardRunning(messages)) return false
+      if (!isGrokOpen(session, home, readLocal) || !isBoardRunning(messages)) return false
     }
     const left = hookDeadline - Date.now()
     if (left < STEP_END_MIN_MS) return false
@@ -581,7 +602,7 @@ export const deliverGrokStopHold = async (
     } catch (caught) { error = caught instanceof Error && caught.message ? caught.message : 'MAILBOX_FAILED' }
     reportMailbox(box, error)
     if (message !== null && box !== undefined) return await handOver(message, box)
-    // Only a Stop that finds a question waiting, with a board running, holds.
-    if (isFirst && (isContinuation || box === undefined || box.hasNoFolder || !isBoardRunning(messages) || !hasWaitingQuestion(progress, session, readLocal, hash, 'grok'))) return false
+    // Only a Stop that finds a question waiting, with a board running and Grok's window open, holds.
+    if (isFirst && (isContinuation || box === undefined || box.hasNoFolder || !isBoardRunning(messages) || !isGrokOpen(session, home, readLocal) || !hasWaitingQuestion(progress, session, readLocal, hash, 'grok'))) return false
   }
 }
