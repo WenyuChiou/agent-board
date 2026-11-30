@@ -70,7 +70,7 @@ const fixture = async (folder, fn) => {
     const spawnAsync = (event, fields = {}, opts = {}) => new Promise((resolve, reject) => {
       const child = spawn(process.execPath, [script, '--home', home, '--data-dir', root, '--progress-file', progress,
         '--agent', 'antigravity', '--agent-status', '--state', 'waiting', '--event', event,
-        '--hook-deadline', String(Date.now() + (opts.deadlineMs ?? 6000)),
+        '--hook-deadline', String(opts.deadline ?? Date.now() + (opts.deadlineMs ?? 6000)),
       ], { cwd: home, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
       children.add(child)
       let stdout = '', stderr = ''
@@ -79,7 +79,10 @@ const fixture = async (folder, fn) => {
       child.stderr.on('data', d => { stderr += d })
       child.on('error', err => { children.delete(child); reject(err) })
       child.on('close', (status, signal) => { children.delete(child); resolve({ status, signal, stdout, stderr }) })
-      child.stdin.end(JSON.stringify({ conversationId: session, hook_event_name: 'Stop', transcriptPath: transcript, terminationReason: 'NO_TOOL_CALL', error: '', fullyIdle: true, executionNum: 0, ...fields }))
+      // `stdinAt`: the hook starts its work when its input ends, so a test that sends it late knows when the hold starts.
+      const sendInput = () => child.stdin.end(JSON.stringify({ conversationId: session, hook_event_name: 'Stop', transcriptPath: transcript, terminationReason: 'NO_TOOL_CALL', error: '', fullyIdle: true, executionNum: 0, ...fields }))
+      if (opts.stdinAt === undefined) sendInput()
+      else setTimeout(sendInput, Math.max(0, opts.stdinAt - Date.now()))
     })
 
     const state = () => JSON.parse(readFileSync(join(directory, 'messages.json'), 'utf8'))
@@ -134,8 +137,11 @@ const fixture = async (folder, fn) => {
           pingEnds.push(req.headers['x-board-hold-end'])
           // A send the board decided just before it read the hold's last word: it lands while the end ping is answered.
           if (req.headers['x-board-hold-end'] === '1') opts.onHoldEnd?.()
-          res.writeHead(200, { 'content-type': 'application/json' })
-          return res.end(JSON.stringify({ pageAgo }))
+          // A slow board: the ping is read on arrival, as the hub does, and answered at `pingAt` (when given).
+          const sendAt = opts.pingAt?.(req.headers)
+          const reply = () => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ pageAgo })) }
+          if (sendAt === undefined) return reply()
+          return void setTimeout(reply, Math.max(0, sendAt - Date.now()))
         }
         if (req.url?.startsWith('/api/messages/') && req.method === 'POST') {
           if (req.headers['x-board-token'] !== token) { res.writeHead(403); return res.end('{}') }
@@ -688,6 +694,47 @@ test('agy hold that reaches its cap says it ended, then takes an answer sent whi
   assert.match(out.reason, /Green please/)
   assert.notEqual(srv.storeState().messages.find(one => one.id === 'msg-at-end').status, 'queued')
   assert.equal(srv.mailboxTurnCalls.at(-1).hasMessage, true)
+}))
+
+test('agy hold near the hook deadline stops waiting while it still has time to say it ended and look once more', () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  // A slow board answers each look 240 ms late. The hold's input is sent once node has started, and the board holds its
+  // first look until `loopAt`, so the wait starts there: its fifth poll, which also looks at the board, is its last before
+  // its cap, 1000 ms before the hook deadline.
+  const stdinAt = Date.now() + 1500
+  const loopAt = stdinAt + 550
+  const deadline = loopAt + 2830
+  let srv
+  let isHoldSeen = false
+  srv = await f.startStandInServer(100, {
+    onHoldEnd: () => srv.queueReply('msg-at-deadline', 'Green at the deadline'),
+    pingAt: headers => {
+      if (headers['x-board-hold'] !== undefined && headers['x-board-hold-end'] === undefined && !isHoldSeen) { isHoldSeen = true; return loopAt }
+      return Date.now() + 240
+    },
+  })
+  const res = await f.spawnAsync('StopWait', {}, { deadline, stdinAt })
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(srv.pingEnds.filter(one => one === '1').length, 1)
+  // The answer the board stamped `now` before it read the end is handed over in this turn, slow looks and all.
+  const out = JSON.parse(res.stdout.trim() || '{}')
+  assert.equal(out.decision, 'continue')
+  assert.match(out.reason, /Green at the deadline/)
+  assert.notEqual(srv.storeState().messages.find(one => one.id === 'msg-at-deadline').status, 'queued')
+}))
+
+test('agy hold with too little time before the hook deadline to end it does not tell the board it is looking', () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  // The hook starts its work with under a second left: enough to look at the mailbox, not to hold, end and look again.
+  const stdinAt = Date.now() + 1500
+  const srv = await f.startStandInServer(100)
+  const res = await f.spawnAsync('StopWait', {}, { deadline: stdinAt + 900, stdinAt })
+  assert.equal(res.status, 0, res.stderr)
+  assert.deepEqual(srv.pingHolds.filter(one => one !== undefined), [])
+  assert.deepEqual(srv.pingEnds.filter(one => one !== undefined), [])
+  assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
 }))
 
 test('agy card goes back to nextTurn at once when the hold says it ended', () => holdWorld(w => {
