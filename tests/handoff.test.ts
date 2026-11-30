@@ -62,6 +62,46 @@ for (const s of Object.values(STRINGS)) test(`mixed handoff and ask metadata kee
   expect(askedAgain.answered?.['2']).toBe(before.answered?.['2'])
 })
 
+test('a waiting task whose question words change gets a new question revision, and nothing else renews it', () => {
+  let before = applyTaskCreate(emptyMirror('source-a', 'demo', NOW), { subject: 'Blue or green?', metadata: { waiting: 'you', why: 'Pick one' } }, '1', NOW)
+  before = applyTaskCreate(before, { subject: 'Review docs' }, '2', NOW)
+  const revision = before.tasks[0]!.questionRevision
+  const sequence = before.questionSequence
+  expect(revision).toBe(sequence)
+  const listed = (mirror: typeof before, subject: string) =>
+    fromTaskList(mirror, mirror.tasks.map(task => ({ id: task.id, subject: task.id === '1' ? subject : task.subject, status: task.status, blockedBy: [] })), NOW + 9)
+  // A heartbeat, a reload with the same words and other metadata keep the revision.
+  const kept = [
+    applyTaskUpdate(before, { taskId: '1', status: 'in_progress' }, NOW + 1),
+    applyTaskUpdate(before, { taskId: '1', subject: 'Blue or green?', metadata: { why: 'Pick one' } }, NOW + 1),
+    applyTaskUpdate(before, { taskId: '1', activeForm: 'Picking', metadata: { blocked: 'paint' } }, NOW + 1),
+    applyTaskUpdate(before, { taskId: '2', subject: 'Review the docs' }, NOW + 1),
+    listed(before, 'Blue or green?'),
+  ]
+  for (const mirror of kept) {
+    expect(mirror.tasks[0]?.questionRevision).toBe(revision)
+    expect(mirror.questionSequence).toBe(sequence)
+  }
+  // A new subject, a new why, or a reload that lists a new subject asks something new.
+  const renewed = [
+    applyTaskUpdate(before, { taskId: '1', subject: 'Light or dark green?' }, NOW + 1),
+    applyTaskUpdate(before, { taskId: '1', metadata: { why: 'Pick a shade' } }, NOW + 1),
+    applyTaskUpdate(before, { taskId: '1', subject: 'Light or dark green?', metadata: { why: 'Pick a shade' } }, NOW + 1),
+    listed(before, 'Light or dark green?'),
+  ]
+  for (const mirror of renewed) {
+    expect(mirror.tasks[0]?.waiting).toBe('you')
+    expect(BigInt(mirror.tasks[0]!.questionRevision!)).toBe(BigInt(sequence!) + 1n)
+    expect(mirror.questionSequence).toBe(mirror.tasks[0]!.questionRevision)
+    expect(questionToken(mirror.tasks[0]!)).not.toBe(questionToken(before.tasks[0]!))
+    expect(mirror.tasks[1]?.questionRevision).toBe(before.tasks[1]?.questionRevision)
+  }
+  // A task that does not wait on the person keeps its revision when its words change.
+  const done = applyTaskUpdate(before, { taskId: '1', status: 'completed' }, NOW + 1)
+  expect(applyTaskUpdate(done, { taskId: '1', subject: 'Something else' }, NOW + 2).tasks[0]?.questionRevision).toBe(revision)
+  expect(listed(done, 'Something else').tasks[0]?.questionRevision).toBe(revision)
+})
+
 test('turn digests retain an explicit handoff as a cancelled pointer without treating proposals as transfers', () => {
   const digest = parseDigest('TITLE: Export fixes\nDONE: Fixed issue 10\nNEXT: Finish issue 11\nASK: -\nHANDOFF: Export session')
   expect(digest?.handoffTo).toBe('Export session')
