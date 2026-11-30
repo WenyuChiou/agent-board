@@ -506,6 +506,26 @@ ${block('d0123456', 'codex', 'waiting', 'Deploy', `- [ ] Waiting for the next in
   }
 })
 
+test('a Codex approval command holding another language\'s heading keeps no command words on the page on the local network (#1798)', () => {
+  const heads = Object.values(STRINGS).map(words => words.codexApprovalCommand('', ''))
+  for (const s of Object.values(STRINGS)) {
+    // The command names every language's heading, so whichever is checked first sits inside the command.
+    const command = `echo private-marker; ${heads.map(head => `echo '${head}synthetic'`).join('; ')}`
+    const source = `## synthetic-api
+${block('d0123456', 'codex', 'waiting', 'Deploy', `- [ ] Waiting for the next instruction\n- [?] ${s.codexApprovalCommand(command, 'Print the synthetic words')}\n<!-- native=codex -->`, NOW - MINUTE)}
+`
+    const view = viewOf(source, s)
+    const options = groupOptions(NOW)
+    const lan = serveModel(view, [], s, new Set(), true, undefined, false, options)
+    const drawn = JSON.stringify(lan)
+    assert.ok(!drawn.includes('private-marker'), `the local network page keeps no command words (${s.codexApprovalStep})`)
+    assert.ok(drawn.includes(s.codexApprovalStep), 'it carries the plain line')
+    // A press on the phone's key still finds the card on this computer.
+    const press = serveAction(boardItems(view, [], true, false), { key: lan.asks[0].key, type: 'hide', text: '', session: '' }, s, true)
+    assert.notEqual(press.type, 'refuse')
+  }
+})
+
 test('a hidden Codex approval card is shown again from the page on the local network, whose key hashes its command (#1798)', () => {
   const s = STRINGS.en
   const source = `## synthetic-api

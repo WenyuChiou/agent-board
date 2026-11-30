@@ -937,12 +937,12 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
 // the local network gets the plain line. A key is built from the step's words and a press names it, so a key keeps a short
 // hash of what was cut, and `lanKey` gives the same key from the computer's side to find the item the press names.
 const APPROVAL_HEADS = Object.values(STRINGS).map(words => ({ head: words.codexApprovalCommand('', '').split('')[0]!, plain: words.codexApprovalStep }))
+// The earliest heading in any language is the step's own: the command after it may hold another language's heading, and
+// cutting at that one would keep the command words before it (#1805).
 const lanWords = (text: string, isKey: boolean): string => {
-  for (const { head, plain } of APPROVAL_HEADS) {
-    const at = text.indexOf(head)
-    if (at >= 0) return `${text.slice(0, at)}${plain}${isKey ? `#${sha256(text.slice(at + head.length)).slice(0, 8)}` : ''}`
-  }
-  return text
+  const found = APPROVAL_HEADS.map(one => ({ ...one, at: text.indexOf(one.head) })).filter(one => one.at >= 0).sort((a, b) => a.at - b.at)[0]
+  if (found === undefined) return text
+  return `${text.slice(0, found.at)}${found.plain}${isKey ? `#${sha256(text.slice(found.at + found.head.length)).slice(0, 8)}` : ''}`
 }
 const LAN_KEYS = new Set(['key', 'unhideKey', 'hideKey', 'questionId'])
 const lanApprovals = (value: unknown): void => {
