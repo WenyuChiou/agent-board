@@ -4588,6 +4588,8 @@ export const LINES = [
 "  if (isBound) {",
 "    const options = wholeList(guessed.options) ?? [];",
 "    const said = kindOf(given.ask);",
+"    if (options.length === 0)",
+"      return { kind: \"reply\", options: [], command, link };",
 "    if (said !== null && options.length >= 2)",
 "      return { kind: said, options, command, link };",
 "    if (WAIT.test(noteWords) || noteWords === \"\" && WAIT.test(subjectWords))",

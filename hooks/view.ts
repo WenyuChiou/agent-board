@@ -682,7 +682,9 @@ const ownWaiting = (mine: ProgressMirror, stable?: Readonly<Record<string, strin
         ask: task.ask ?? undefined,
         // A list the task gave and the board refuses is its own state: `askOf` then offers no
         // answer buttons, neither choices nor a yes and no read from the question's words (#1277).
-        options: (task.options ?? []).length > 0 ? optionsGiven(validOptions(task.options)) : undefined,
+        // An explicitly refused list routes through the same refusal, so the gate never falls
+        // through to a wait action for a refused "Wait for…" subject (#1500).
+        options: task.optionsRefused === true ? optionsGiven([]) : (task.options ?? []).length > 0 ? optionsGiven(validOptions(task.options)) : undefined,
         command: task.command ?? undefined,
         link: task.link ?? undefined,
         // Choices guessed from the task's own words, bound to them: without the binding the

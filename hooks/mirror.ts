@@ -222,15 +222,18 @@ const askFields = (
   if (waiting === null) return { ask: null, options: [], command: null, link: null, optionsRefused: false }
   // The list is kept whole: an empty or non-text entry stays as an empty one, so the writer and the
   // panes refuse the list whole (#1277) instead of offering what is left of it (#1628).
-  const given = Array.isArray(meta.options) || meta.options === null
+  // A null list clears the list — and the refusal with it — while an explicitly empty list
+  // refuses: with no new list the task keeps whatever refusal it already carried (#1500).
+  const cleared = meta.options === null
+  const given = Array.isArray(meta.options)
   const options = Array.isArray(meta.options)
     ? meta.options.map(one => typeof one === 'string' ? one.trim() : '')
-    : meta.options === null
+    : cleared
       ? []
       : (task.options ?? [])
   // A list given as empty, or with no usable entry, is a refusal of its own, distinct from no
   // list given: with no new list the task keeps whatever refusal it already carried (#1500).
-  const optionsRefused = given ? options.every(one => one === '') : task.optionsRefused === true
+  const optionsRefused = cleared ? false : given ? options.every(one => one === '') : task.optionsRefused === true
 
   return {
     ask: textOr(meta.ask, task.ask ?? null),

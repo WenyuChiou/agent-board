@@ -4573,7 +4573,7 @@ export const LINES = [
 "    when: \"\",",
 "    ...askOf(task.subject, task.why ?? \"\", {",
 "      ask: task.ask ?? undefined,",
-"      options: (task.options ?? []).length > 0 ? optionsGiven(validOptions(task.options)) : undefined,",
+"      options: task.optionsRefused === true ? optionsGiven([]) : (task.options ?? []).length > 0 ? optionsGiven(validOptions(task.options)) : undefined,",
 "      command: task.command ?? undefined,",
 "      link: task.link ?? undefined,",
 "      guessed: task.guessed,",

@@ -51,6 +51,11 @@ export const parseDigest = (answer: string): Digest | null => {
   }
 }
 
+// The reply's closing question fills a summary that names none: when the summary
+// names its own question, the reply's choices never transfer onto it (#1500).
+export const withReplyQuestion = (digest: Digest, question: string | null): Digest =>
+  digest.ask === '' && question !== null ? { ...digest, ask: clip(question, 48), why: question } : digest
+
 // The fences the digest prompt quotes a turn in. No quoted text keeps a tag that could close
 // its own fence early or open another.
 const FENCE_TAG = /<\/?\s*(?:reply|request)\b[^>]*>/gi
@@ -343,7 +348,11 @@ export const markAsked = (mirror: ProgressMirror, question: string, hasRunningTu
   }
   // Finished work stays finished when the closing reply asks a new question.
   const target = mirror.tasks.find(one => one.status === 'in_progress') ?? mirror.tasks.find(one => one.status === 'pending') ?? task('auto-question', question, 'pending', null)
-  const renewed = stampGuessed(renewQuestion({ ...target, waiting: 'you', why: target.id === 'auto-question' ? null : question, ask: null, options: [], command: null, link: null }, mirror.questionSequence))
+  // A fresh question starts fresh: the previous question's refusal does not carry onto
+  // new words, or the block writer would publish it for a question that never
+  // refused anything (#1500). A still-waiting re-ask above keeps its own refusal.
+  const { optionsRefused: _staleRefusal, guessed: _staleGuess, ...fresh } = target
+  const renewed = stampGuessed(renewQuestion({ ...fresh, waiting: 'you', why: target.id === 'auto-question' ? null : question, ask: null, options: [], command: null, link: null }, mirror.questionSequence))
 
   return {
     ...mirror,

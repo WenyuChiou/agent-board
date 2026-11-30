@@ -7,8 +7,8 @@ const loader = registerHooks({ resolve(specifier, context, next) {
   return next(specifier, context)
 } })
 const { askOf, guessBinding } = await import('../hooks/ask.ts')
-const { applyTaskCreate, applyTaskUpdate, applyTodoWrite, emptyMirror, fromTaskList, questionToken } = await import('../hooks/mirror.ts')
-const { applyDigest, lastQuestion, markAsked, parseDigest } = await import('../hooks/digest.ts')
+const { applyTaskCreate, applyTaskUpdate, applyTodoWrite, emptyMirror, fromTaskList, markAnswered, questionToken } = await import('../hooks/mirror.ts')
+const { applyDigest, lastQuestion, markAsked, parseDigest, withReplyQuestion } = await import('../hooks/digest.ts')
 const { emptyQuestions, observeQuestions } = await import('../hooks/questions.ts')
 const { parseProgress } = await import('../hooks/parse.ts')
 const { buildView } = await import('../hooks/view.ts')
@@ -50,16 +50,16 @@ test('asking a second waiting step leaves the first step\'s guessed buttons unto
 
 test('a digest ask step never carries the reply\'s choices onto the summarizer\'s different question (#1500)', () => {
   // The turn ends on the database question, listing its choices; the summarizer's ASK
-  // field names a different question. Both enter the transition the way summarize
-  // joins them: the reply's question fills the digest only when the summary names
-  // none. Here the summary names one, so the reply's choices must not transfer.
+  // field names a different question. Both enter the production transition: the reply's
+  // question fills the digest only when the summary names none. Here the summary names
+  // one, so the reply's choices must not transfer.
   const reply = 'I compared both engines. Postgres or SQLite?'
   const question = lastQuestion(reply)
   assert.equal(question, 'Postgres or SQLite?')
   const parsed = parseDigest('TITLE: Cache check\nCONTEXT: demo\nDONE: compared the engines\nNEXT: store the choice\nASK: memory or disk?')
   assert.notEqual(parsed, null)
-  const digest = { title: '', context: '', done: '', next: '', ask: '', why: '', ...parsed }
-  if (digest.ask === '' && question !== null) { digest.ask = question; digest.why = question }
+  const digest = withReplyQuestion({ title: '', context: '', done: '', next: '', ask: '', why: '', ...parsed }, question)
+  assert.equal(digest.ask, 'memory or disk?')
   const mirror = applyDigest(emptyMirror('abcdef01', 'demo', NOW), digest, NOW)
   const step = mirror.tasks.find(task => task.waiting === 'you')
   assert.deepEqual(step?.guessed, { producer: '', subject: 'memory or disk?', note: 'memory or disk?', options: ['memory', 'disk'] })
@@ -70,14 +70,19 @@ test('a digest ask step never carries the reply\'s choices onto the summarizer\'
   assert.deepEqual(mine?.options, ['memory', 'disk'])
   assert.equal(view.waiting.some(item => JSON.stringify(item.options ?? []) === JSON.stringify(['Postgres', 'SQLite'])), false)
   // And when the summary names no question, the reply's own question is the step:
-  // the fallback fills the digest from the reply, and its buttons are the step's own.
+  // the production fallback fills the digest from the reply, and its buttons are the
+  // step's own, rendered too.
   const silent = parseDigest('TITLE: Cache check\nCONTEXT: demo\nDONE: compared the engines\nNEXT: store the choice')
   assert.notEqual(silent, null)
-  const fallback = { title: '', context: '', done: '', next: '', ask: '', why: '', ...silent }
-  if (fallback.ask === '' && question !== null) { fallback.ask = question; fallback.why = question }
+  const fallback = withReplyQuestion({ title: '', context: '', done: '', next: '', ask: '', why: '', ...silent }, question)
+  assert.equal(fallback.ask, 'Postgres or SQLite?')
   const fallbackMirror = applyDigest(emptyMirror('abcdef01', 'demo', NOW), fallback, NOW)
   const fallbackStep = fallbackMirror.tasks.find(task => task.waiting === 'you')
   assert.deepEqual(fallbackStep?.guessed?.options, ['Postgres', 'SQLite'])
+  const fallbackView = buildView([], [], fallbackMirror, NOW, 0, {}, ZH_TW, [], {}, emptyQuestions(), { retired: [], consumed: [] }, [])
+  const fallbackMine = fallbackView.waiting.find(item => item.key === `mine::${fallbackStep?.id}`)
+  assert.equal(fallbackMine?.kind, 'choose')
+  assert.deepEqual(fallbackMine?.options, ['Postgres', 'SQLite'])
 })
 
 test('an inbox preview with no bound record offers no guessed buttons (#1500)', () => {
@@ -129,6 +134,9 @@ test('a guessed list of ten or with a bad entry offers no buttons, not nine (#15
   assert.deepEqual(askOf(badMid, '', { guessed: guessBinding('', badMid, '') }), { kind: 'reply', options: [], command: null, link: null })
   // A refused list stays refused under a stated confirm kind: no yes and no.
   assert.deepEqual(askOf(ten, '', { guessed: guessBinding('', ten, ''), ask: 'confirm' }), { kind: 'reply', options: [], command: null, link: null })
+  // And under a wait subject: a refused list never offers the wait action either.
+  const waitTen = 'Wait for A1, B2, C3, D4, E5, F6, G7, H8, I9, or J10?'
+  assert.deepEqual(askOf(waitTen, '', { guessed: guessBinding('', waitTen, '') }), { kind: 'reply', options: [], command: null, link: null })
 })
 
 test('re-asking the same words under a new revision does not revive old guessed buttons (#1500)', () => {
@@ -190,39 +198,48 @@ test('a TaskList reload keeps guessed buttons under unchanged words, and drops t
 })
 
 test('every surface reads the same bound record for one question (#1500)', () => {
-  const block = text => parseProgress(`## demo\n<!-- auto session=a1b2c3d4 agent=codex state=waiting updated=${new Date(NOW).toISOString()} -->\n### T\n- [?] ${text}\n<!-- /auto session=a1b2c3d4 -->`)
-  const projects = block('Postgres or SQLite?')
-  const ledger = observeQuestions(emptyQuestions(), projects, null, [], NOW, true, 'preview').ledger
-  assert.deepEqual(ledger.records[0]?.guessed?.options, ['Postgres', 'SQLite'])
-  // The block's own row.
-  const filed = buildView(projects, [], null, NOW, 0, {}, ZH_TW, [], {}, ledger, { retired: [], consumed: [] }, [])
-  const row = filed.waiting.find(item => item.key === 'demo::T::0')
-  assert.equal(row?.kind, 'choose')
-  assert.deepEqual(row?.options, ['Postgres', 'SQLite'])
-  // The retained card once the block is gone.
-  const kept = buildView([], [], null, NOW, 0, {}, ZH_TW, [], {}, ledger, { retired: [], consumed: [] }, [])
-  const retained = kept.waiting.find(item => item.key.startsWith('retained::'))
-  assert.equal(retained?.kind, 'choose')
-  assert.deepEqual(retained?.options, ['Postgres', 'SQLite'])
-  // The own pane.
+  // One producer: the task's own binding, written to its block, read back into the
+  // ledger, and rendered everywhere from that same record — never re-derived per
+  // surface from a separate fixture.
   const mirror = asked(emptyMirror('abcdef01', 'demo', NOW), '1', 'Postgres or SQLite?')
+  const task = mirror.tasks[0]
+  assert.deepEqual(task?.guessed, { producer: questionToken(task), subject: 'Postgres or SQLite?', note: '', options: ['Postgres', 'SQLite'] })
+  // The own pane reads the task's binding.
   const own = buildView([], [], mirror, NOW, 0, {}, ZH_TW, [], {}, emptyQuestions(), { retired: [], consumed: [] }, [])
   const mine = own.waiting.find(item => item.key === 'mine::1')
   assert.equal(mine?.kind, 'choose')
   assert.deepEqual(mine?.options, ['Postgres', 'SQLite'])
+  // The written block carries the same binding: the ledger record stamped from the
+  // block's own words is the task's binding whole, same producer and words.
+  const text = `## demo\n${renderAutoBlock(mirror, ZH_TW).join('\n')}`
+  const projects = parseProgress(text)
+  const ledger = observeQuestions(emptyQuestions(), projects, null, [], NOW, true, 'preview').ledger
+  assert.deepEqual(ledger.records[0]?.guessed, task?.guessed)
+  assert.equal(mine?.questionId, ledger.records[0]?.id)
+  // The block's own row, from the same record.
+  const filed = buildView(projects, [], null, NOW, 0, {}, ZH_TW, [], {}, ledger, { retired: [], consumed: [] }, [])
+  const row = filed.waiting.find(item => item.questionId === ledger.records[0]?.id)
+  assert.equal(row?.kind, 'choose')
+  assert.deepEqual(row?.options, ['Postgres', 'SQLite'])
+  // The retained card once the block is gone: the same record id, same buttons.
+  const kept = buildView([], [], null, NOW, 0, {}, ZH_TW, [], {}, ledger, { retired: [], consumed: [] }, [])
+  const retained = kept.waiting.find(item => item.key.startsWith('retained::'))
+  assert.equal(retained?.questionId, ledger.records[0]?.id)
+  assert.equal(retained?.kind, 'choose')
+  assert.deepEqual(retained?.options, ['Postgres', 'SQLite'])
   // The terminal board and the page read the same waiting item.
   const item = boardItems(filed, []).find(one => one.key.startsWith('ask:'))
   assert.deepEqual(answersOf(item.ask ?? item, ZH_TW), ['Postgres', 'SQLite'])
   assert.deepEqual(serveModel(filed, [], ZH_TW).asks[0]?.answers, ['Postgres', 'SQLite'])
-  // The inbox preview, once the block is gone: the same ledger record, reached
-  // through the turn that carries the same words in the same session, shows the
-  // same bound buttons — the preview is bound, not a fresh guess.
-  const turn = { id: 'a1b2c3d4', session: 'a1b2c3d4', agent: 'codex', project: 'demo', text: 'Postgres or SQLite?', isQuestion: true, at: NOW, sourceAt: NOW }
-  const preview = buildView([], [], null, NOW, 0, {}, ZH_TW, [], {}, ledger, { retired: [], consumed: [] }, [turn])
-  const inbox = preview.waiting.find(one => one.key === `inbox::${ledger.records[0]?.id}`)
-  assert.equal(inbox?.questionId, row?.questionId)
+  // The inbox preview, once the block is gone: the turn carries the same words in
+  // the same session, and the record it inherits holds the same binding whole.
+  const turn = { id: 'abcdef01', session: 'abcdef01', agent: 'claude', project: 'demo', text: 'Postgres or SQLite?', isQuestion: true, at: NOW, sourceAt: NOW }
+  const previewed = observeQuestions(ledger, [], null, [], NOW, false, 'preview', { retired: [], consumed: [] }, [turn])
+  const preview = buildView([], [], null, NOW, 0, {}, ZH_TW, [], {}, previewed.ledger, { retired: [], consumed: [] }, [turn])
+  const inbox = preview.waiting.find(one => one.key.startsWith('inbox::'))
   assert.equal(inbox?.kind, 'choose')
   assert.deepEqual(inbox?.options, ['Postgres', 'SQLite'])
+  assert.deepEqual(previewed.ledger.records.find(one => one.id === inbox?.questionId)?.guessed, task?.guessed)
 })
 
 test('a Codex block binds guessed buttons only through observation (#1500)', () => {
@@ -279,6 +296,13 @@ test('a TaskCreate with an explicitly empty options list offers no guessed butto
   const listedMine = listedView.waiting.find(item => item.key === 'mine::1')
   assert.equal(listedMine?.kind, 'choose')
   assert.deepEqual(listedMine?.options, ['A', 'B'])
+  // A refused list under a wait subject offers the reply box in the own pane too,
+  // never the wait action: the refusal routes through the gate on every surface.
+  const waiting = applyTaskCreate(emptyMirror('abcdef01', 'demo', NOW), { subject: 'Wait for Postgres or SQLite?', metadata: { waiting: 'you', ask: 'confirm', options: [] } }, '1', NOW)
+  const waitingView = buildView([], [], waiting, NOW, 0, {}, ZH_TW, [], {}, emptyQuestions(), { retired: [], consumed: [] }, [])
+  const waitingMine = waitingView.waiting.find(item => item.key === 'mine::1')
+  assert.equal(waitingMine?.kind, 'reply')
+  assert.deepEqual(waitingMine?.options, [])
 })
 
 test('an explicit list always suppresses a guessed binding, including a refused one', () => {
@@ -299,4 +323,48 @@ test('a refused step written to its block reads back with no guessed buttons (#1
   const row = view.waiting.find(item => item.text === 'Postgres or SQLite?')
   assert.equal(row?.kind, 'reply')
   assert.deepEqual(row?.options, [])
+})
+
+test('clearing an options list keeps a confirmation instead of refusing it (#1500)', () => {
+  // A null list clears the list: the confirmation the task stated stays a
+  // confirmation, and no refusal is stamped from the cleared list.
+  const mirror = applyTaskCreate(emptyMirror('abcdef01', 'demo', NOW), { subject: 'Ready to proceed?', metadata: { waiting: 'you', ask: 'confirm', options: ['Yes', 'No'] } }, '1', NOW)
+  const cleared = applyTaskUpdate(mirror, { taskId: '1', metadata: { options: null } }, NOW)
+  const task = cleared.tasks[0]
+  assert.deepEqual(task?.options, [])
+  assert.equal(task?.optionsRefused, undefined)
+  assert.equal(task?.ask, 'confirm')
+  assert.deepEqual(askOf(task.subject, task.why ?? '', { ask: task.ask, guessed: task.guessed, producer: questionToken(task) }).kind, 'confirm')
+  const view = buildView([], [], cleared, NOW, 0, {}, ZH_TW, [], {}, emptyQuestions(), { retired: [], consumed: [] }, [])
+  assert.equal(view.waiting.find(item => item.key === 'mine::1')?.kind, 'confirm')
+  // Clearing a refusal clears the refusal too: the words guess again.
+  const refused = applyTaskCreate(emptyMirror('abcdef01', 'demo', NOW), { subject: 'Postgres or SQLite?', metadata: { waiting: 'you', options: [] } }, '1', NOW)
+  const unrefused = applyTaskUpdate(refused, { taskId: '1', metadata: { options: null } }, NOW)
+  const freed = unrefused.tasks[0]
+  assert.equal(freed?.optionsRefused, undefined)
+  assert.deepEqual(freed?.guessed?.options, ['Postgres', 'SQLite'])
+  // An explicitly empty list still refuses: null clears, [] refuses.
+  const kept = applyTaskUpdate(mirror, { taskId: '1', metadata: { options: [] } }, NOW)
+  assert.equal(kept.tasks[0]?.optionsRefused, true)
+})
+
+test('a fresh closing question drops the previous question\'s refusal (#1500)', () => {
+  // One pending task whose explicitly empty list was already answered: the next
+  // closing reply asks a new question, which starts fresh — no stale refusal, and
+  // the binding is derived anew from the step's words, not an empty refusal.
+  let mirror = applyTaskCreate(emptyMirror('abcdef01', 'demo', NOW), { subject: 'Postgres or SQLite?', metadata: { waiting: 'you', options: [] } }, '1', NOW)
+  assert.equal(mirror.tasks[0]?.optionsRefused, true)
+  mirror = markAnswered(mirror)
+  const fresh = markAsked(mirror, 'MySQL or MariaDB?')
+  const task = fresh.tasks.find(one => one.id === '1')
+  assert.equal(task?.optionsRefused, undefined)
+  assert.deepEqual(task?.guessed, { producer: questionToken(task), subject: 'Postgres or SQLite?', note: 'MySQL or MariaDB?', options: ['Postgres', 'SQLite'] })
+  assert.deepEqual(askOf(task.subject, task.why ?? '', { guessed: task.guessed, producer: questionToken(task) }), { kind: 'choose', options: ['Postgres', 'SQLite'], command: null, link: null })
+  // The written block carries no stale refusal for the fresh question.
+  assert.equal(renderAutoBlock(fresh, ZH_TW).join('\n').includes('<!-- options=[] -->'), false)
+  // A still-waiting re-ask of the same words keeps its own refusal.
+  const waiting = applyTaskCreate(emptyMirror('abcdef01', 'demo', NOW), { subject: 'Postgres or SQLite?', metadata: { waiting: 'you', options: [] } }, '1', NOW)
+  const reAsked = markAsked(waiting, 'Postgres or SQLite?')
+  assert.equal(reAsked.tasks[0]?.optionsRefused, true)
+  assert.deepEqual(reAsked.tasks[0]?.guessed?.options, [])
 })
