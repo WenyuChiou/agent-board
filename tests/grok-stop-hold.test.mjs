@@ -147,13 +147,20 @@ test('grok prompt hook never claims a message', () => fixture(async f => {
   const board = await f.startBoard()
   const hold = f.run('StopHold', {}, 9000)
   await holding(board)
-  // A prompt typed during the hold waits in Grok's queue and its hook runs; the board's answer still goes in first.
-  const prompt = f.run('UserPromptSubmit', {})
-  board.queue('m-prompt')
-  const [typed, held] = await Promise.all([prompt, hold])
+  // A prompt typed during the hold runs its hook: the row turns working, so the hold lets go with nothing taken.
+  const typed = await f.run('UserPromptSubmit', {})
   assert.equal(typed.status, 0, typed.stderr)
   assert.equal(typed.stdout.includes('block'), false)
-  assert.match(JSON.parse(held.stdout.trim()).reason, /Blue please/)
+  assert.equal((await hold).stdout.trim(), '')
+  // An answer sent now waits: the prompt hook of the next typed turn does not take it either.
+  board.queue('m-prompt')
+  const again = await f.run('UserPromptSubmit', {})
+  assert.equal(again.status, 0, again.stderr)
+  assert.equal(again.stdout.includes('block'), false)
+  assert.equal(board.one('m-prompt').status, 'queued')
+  // That turn's end takes it.
+  const floor = await f.run('StopHold', { lastAssistantMessage: 'No question.' })
+  assert.match(JSON.parse(floor.stdout.trim()).reason, /Blue please/)
   assert.equal(board.one('m-prompt').status, 'accepted')
 }))
 
