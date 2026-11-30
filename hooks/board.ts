@@ -2,6 +2,7 @@ import { ZH_TW } from './i18n'
 import type { Strings } from './i18n'
 import { boardCounts } from './board-status'
 import type { QueuedMessaging } from './board-status'
+import { formatMessageStatus, latestRowMessage } from './cli-send'
 import { lastQuestionInProse, normalizeReply } from './digest'
 import { latestMessage, messageStatus } from './message-status'
 import type { StatusTone } from './message-status'
@@ -286,6 +287,8 @@ const rowLines = (view: View, row: TaskRow, s: Strings, o: BoardOptions, isShelv
   if (message !== null) lines.push(message)
   if (row.runs) lines.push(`    ${c('quiet', cut(row.runs, o.width - 6))}`)
   if (row.context) lines.push(`    ${c('quiet', cut(row.context, o.width - 6))}`)
+  const latestMessage = o.messaging === undefined ? undefined : latestRowMessage(o.messaging.messages, row)
+  if (latestMessage !== undefined) lines.push(`    ${c('quiet', cut(formatMessageStatus(latestMessage, view.now, s), o.width - 6))}`)
   for (const step of row.steps) {
     const tone = step.status === 'waiting' ? 'waiting' : step.status === 'blocked' ? 'alert' : step.isCurrent ? 'accent' : step.status === 'done' ? 'quiet' : null
     const line = cut(stepLine(step), o.width - 6)
@@ -347,7 +350,6 @@ export const boardText = (view: View, pending: readonly PendingTurn[], s: String
   if (view.details) lines.push(c('quiet', view.details), '')
 
   const asks = asksOf(view, pending, s, project => project, agent => agentLabel(agent, s))
-  const recentQuestions = view.recent.filter(item => (item.questions?.length ?? 0) > 0)
   for (const [title, items] of [[s.sectionQuestionReminders, view.reminder ?? []], [s.sectionOlderQuestions, view.older ?? []]] as const) {
     if (items.length === 0) continue
     const isOpen = o.isIdleOpen || o.isQuestionsOpen
@@ -401,10 +403,10 @@ export const boardText = (view: View, pending: readonly PendingTurn[], s: String
     lines.push('')
   }
 
-  if (recentQuestions.length > 0) {
+  if (view.recent.length > 0) {
     lines.push(c('done', s.sectionRecent))
-    for (const item of recentQuestions) {
-      lines.push(`  ${cut(`${item.project} › ${item.title} · ${item.when}`, o.width - 4)}`)
+    for (const item of view.recent) {
+      lines.push(`  ${cut(`${item.project} › ${item.title}${item.when ? ` · ${item.when}` : ''}`, o.width - 4)}`)
       for (const question of item.questions ?? []) lines.push(`    ${cut(`${question.text}${question.note ? ` — ${question.note}` : ''}`, o.width - 6)}`)
     }
     lines.push('')
@@ -545,7 +547,9 @@ export const chatText = (
     const next = (row.steps.find(step => step.isCurrent && isNext(step)) ?? row.steps.find(isNext))?.text
     const status = row.isChatReplied === true && row.status === s.answeredWaiting ? ` · ${row.status}` : ''
     const words = `${mark} ${isSameName(row.project, row.title) ? named(row.project) : `${named(row.project)} › ${row.title}`}${row.hasFutureTime ? ` · ${row.when}` : ''}${row.due === null ? '' : ` · ${row.due.left}`}${status}${next === undefined ? '' : ` — ${s.reportNext(next)}`}${row.runs ? ` · ${row.runs}` : ''}`
-    items.push(`${index === 0 ? '\n' : ''}${line(words)}`)
+    const latestMessage = messaging === undefined ? undefined : latestRowMessage(messaging.messages, row)
+    const messageLine = latestMessage === undefined ? '' : `\n${line(formatMessageStatus(latestMessage, now ?? view.now, s), 4)}`
+    items.push(`${index === 0 ? '\n' : ''}${line(words)}${messageLine}`)
   })
   if (asks.length === 0 && rows.length === 0 && news.length === 0 && view.idle.length === 0 && view.stopped.length === 0 && recentQuestions.length === 0) items.push(s.empty)
   // Each starts with its project (`project · task: step`).
@@ -1052,6 +1056,8 @@ export const boardLayout = (view: View, pending: readonly PendingTurn[], state: 
       const message = messageLine(view, row, s, o)
       if (message !== null) lines.push(message)
       if (row.runs) lines.push(`    ${c('quiet', cut(row.runs, o.width - 6))}`)
+      const latestMessage = o.messaging === undefined ? undefined : latestRowMessage(o.messaging.messages, row)
+      if (latestMessage !== undefined) lines.push(`    ${c('quiet', cut(formatMessageStatus(latestMessage, view.now, s), o.width - 6))}`)
       if (!isOpen && row.context && (titleCounts.get(row.title) ?? 0) > 1) lines.push(`    ${c('quiet', cut(row.context, o.width - 6))}`)
       if (isOpen) rowDetails(row)
       return

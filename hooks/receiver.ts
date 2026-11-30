@@ -83,16 +83,21 @@ export const ackLine = (answer: string, nonce: string): string | null => {
   return line.length > ACK_ROOM ? ack : line
 }
 
+export type TurnEnd = { isDelivery: boolean; answers: string | null }
+const NOT_DELIVERY: TurnEnd = { isDelivery: false, answers: null }
+
 export type Receiver = {
   tick: () => Promise<void>
   // True when this turn is the delivery's: its text and answer stay out of the board's records.
   turnStarted: (text: string, turnId: string) => Promise<boolean>
   stepAnswered: (turnId: string, answer: string) => Promise<void>
-  turnEnded: (turnId: string, answer: string, isAborted: boolean) => Promise<boolean>
+  // isDelivery: the turn was the delivery's. answers: the question ledger record a board answer named, once Claude
+  // acknowledged it, so that one question settles as the person's own reply settles it (#2015); null otherwise.
+  turnEnded: (turnId: string, answer: string, isAborted: boolean) => Promise<TurnEnd>
   end: () => Promise<void>
 }
 
-const isMessage = (one: unknown): one is { id: string; nonce: string; prompt: string } => {
+const isMessage = (one: unknown): one is { id: string; nonce: string; prompt: string; answers?: unknown } => {
   const message = one as { id?: unknown; nonce?: unknown; prompt?: unknown } | null
   return typeof message?.id === 'string' && typeof message.nonce === 'string' && typeof message.prompt === 'string' && message.prompt !== ''
 }
@@ -196,7 +201,8 @@ export const createReceiver = (deps: ReceiverDeps): Receiver => {
     const message = Array.isArray(polled.messages) ? polled.messages[0] : undefined
     if (message === undefined) return
     if (!isMessage(message)) return
-    await set({ pending: { id: message.id, nonce: message.nonce, prompt: message.prompt, phase: 'claimed' } })
+    const answers = typeof message.answers === 'string' && message.answers !== '' ? { answers: message.answers } : {}
+    await set({ pending: { id: message.id, nonce: message.nonce, prompt: message.prompt, ...answers, phase: 'claimed' } })
   }
 
   return {
@@ -255,14 +261,14 @@ export const createReceiver = (deps: ReceiverDeps): Receiver => {
         const line = isAborted ? null : late.ack ?? ackLine(answer, late.nonce)
         if (line !== null) await receipt(late, 'acknowledged', { reply: line })
         await set({ late: null })
-        return true
+        return { isDelivery: true, answers: line === null ? null : late.answers ?? null }
       }
-      if (pending === null || pending.phase !== 'running' || pending.turnId !== turnId) return false
+      if (pending === null || pending.phase !== 'running' || pending.turnId !== turnId) return NOT_DELIVERY
       const line = isAborted ? null : pending.ack ?? ackLine(answer, pending.nonce)
       if (line !== null) await receipt(pending, 'acknowledged', { reply: line })
       else await receipt(pending, 'uncertain', { error: isAborted ? 'TURN_ABORTED' : 'ACK_MISSING' })
       await finish()
-      return true
+      return { isDelivery: true, answers: line === null ? null : pending.answers ?? null }
     },
     end: async () => {
       const { connection, secret } = await state()

@@ -7,6 +7,8 @@ export type ReceiverPending = {
   id: string
   nonce: string
   prompt: string
+  // The question this board message answers, when it answers one: its acknowledged turn settles it (#2015).
+  answers?: string
   // claimed: ours, not yet handed to the engine. submitted: handed over. running: its turn began.
   phase: 'claimed' | 'submitted' | 'running'
   submittedAt?: number
@@ -131,6 +133,8 @@ export type ProgressAuto = {
   parent?: string
   // Timestamp when a prompt replied to a waiting question in chat before the next report (#401).
   replied?: number
+  // Writer source attribute (`source=turns`, `source=codex-local`, etc.) when present on the start marker.
+  source?: string
 }
 
 export type ProgressTask = {

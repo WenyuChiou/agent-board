@@ -42,7 +42,8 @@ export const reviewQueue = pullRequests => pullRequests.filter(pr => isOpen(pr) 
     const body = comment.body ?? ''
     const sha = body.match(/^[ \t]*`?Ready for review `?([a-f0-9]{7,40})(?![A-Za-z0-9])`?/i)?.[1]?.toLowerCase()
     if (sha && head.startsWith(sha) && !ready) ready = comment
-    const review = reviewOf(body)
+    // The comment, not its body: a bot's or an outside approval is no verdict, as the PR check reads it (#1926).
+    const review = reviewOf(comment)
     if (review && head.startsWith(review.sha)) ready = undefined
   }
   return { number: pr.number, ready }

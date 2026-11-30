@@ -6,7 +6,15 @@ import { sha256 } from './sha256.ts'
 export type Origin = 'local'
 // A connected session is a live lease from a host adapter, never a name in progress.md.
 // busySeq: the highest turn number an Antigravity mailbox's turn-start hook sent with its take (#1396).
-export type Connection = { id: string; agent: string; session: string; surface: string; turn: string; scope?: 'turn' | 'session' | 'mailbox'; expires: number; contested?: boolean; origin?: Origin; folderDigest?: string; mcpOwner?: string; mcpLeaseUntil?: number; hostTurn?: string; busySeq?: number }
+// Why a live receiver holds its messages, as its last poll said (#1511): watching (the thread is not yet read idle with a person
+// on it, or its wait is not over), cannot-tell (the agent gives the receiver no way to tell, such as an unload delay it cannot
+// read), busy (a delivery or a start is under way) or needs-update (a Codex older than CODEX_LEAST_VERSION, or one that names no
+// version, which the receiver never delivers to; #2038). Kept in memory with the connection only, never in the messages file.
+export const HOLD_REASONS = ['watching', 'cannot-tell', 'busy', 'needs-update'] as const
+// The oldest Codex whose daemon the receiver delivers to (MIN_DAEMON in scripts/codex-receiver.mjs; a test pins the two together).
+export const CODEX_LEAST_VERSION = '0.169.0'
+export type HoldReason = typeof HOLD_REASONS[number]
+export type Connection = { id: string; agent: string; session: string; surface: string; turn: string; scope?: 'turn' | 'session' | 'mailbox'; expires: number; contested?: boolean; origin?: Origin; folderDigest?: string; mcpOwner?: string; mcpLeaseUntil?: number; hostTurn?: string; busySeq?: number; reason?: HoldReason }
 export type Message = {
   id: string
   target: string
@@ -83,7 +91,7 @@ export const STORED_LINE_OF: Readonly<Record<RouteLine, StoredRouteLine>> = {
 export type RowState = 'idle' | 'working' | 'ended'
 export type RouteKind = 'live' | 'mailbox' | 'turn'
 export const SURFACE_IDS = {
-  claude: 'Claude Code', codexProxy: 'Codex local proxy', codexSession: 'Codex owned session', codexDaemon: 'Codex daemon', codexApp: 'Codex desktop app',
+  claude: 'Claude Code', codexProxy: 'Codex local proxy', codexSession: 'Codex owned session', codexDaemon: 'Codex daemon', codexApp: 'Codex desktop app', codexCli: 'Codex CLI resume',
   antigravityStream: 'Antigravity owned CLI stream', antigravityTui: 'agy TUI', antigravityIde: 'IDE',
   cursor: 'IDE (Composer)', cli: 'CLI', web: 'Web', tui: 'TUI', unknown: 'unknown',
 } as const
@@ -180,10 +188,11 @@ export const routeKind = (scope: Connection['scope']): RouteKind => scope === 'm
 export const isMailboxTarget = (id: string): boolean => /^mailbox_[0-9a-f]{24}$/.test(id)
 const isHookDelivered = (one: Message): boolean => one.status === 'accepted' && isMailboxTarget(one.target) && !one.awaitsAck
 // A hook can stop waiting after the board has claimed a message for it, and then nobody accepts it. A claim a hook
-// named and nobody accepted in its lease reads Unsure with HOLDER_LOST (below) and is never handed out again (#1843).
-// DeepSeek's plugin holds a claim while its session works and delivers it at the next idle, so until it can give a held
-// claim back (#1870) its claims are still handed out again once the lease has passed, a few times at most, with the same
-// ACK code and a line saying it may be a repeat (#990). A claim with no name (board_inbox, a live receiver) is handed over once.
+// named and nobody accepted in its lease reads Unsure with HOLDER_LOST (below) and is never handed out again (#1843),
+// DeepSeek's too: its plugin gives a claim back when its take lands on a working session, so no lease runs out on a message
+// only the plugin holds (#1870). A claim with no name (board_inbox, a live receiver) is handed over once.
+// MAILBOX_REDELIVERIES is how many times an earlier release handed a DeepSeek claim out again (#990), kept so a store
+// saved then still loads; nothing counts a repeat now.
 export const MAILBOX_LEASE_MS = 30_000
 export const MAILBOX_REDELIVERIES = 3
 // The error a started wake carries once 30 minutes passed with no receipt: the card says "sent, not confirmed".
@@ -206,13 +215,13 @@ export const HOLDER_LOST = 'HOLDER_LOST'
 // The error the board writes on an answer that a step end of a later turn than its own refused (#319): the conversation
 // moved on from the question it answers. Only the board writes it.
 export const MOVED_ON = 'MOVED_ON'
-const isLeaseKept = (one: Pick<Message, 'to'>): boolean => one.to.startsWith('deepseek:')
-// A named claim whose lease is over and that no rule hands out again: not OpenCode's (#724), not DeepSeek's, not one its host
+// A named claim whose lease is over and that no rule hands out again: not OpenCode's (#724), not one its host
 // accepted (#1407). An error a receipt wrote does not change it: a later receipt with no error would clear that error.
 export const isLeaseOver = (one: Message, now: number): boolean => one.status === 'uncertain' && one.ref !== undefined && isMailboxTarget(one.target)
-  && !isAtMostOnce(one) && !isLeaseKept(one) && !isAcceptedOnce(one) && now - one.claimed >= MAILBOX_LEASE_MS
+  && !isAtMostOnce(one) && !isAcceptedOnce(one) && now - one.claimed >= MAILBOX_LEASE_MS
 const isLeasePassed = (one: Message, now: number): boolean => one.status === 'uncertain' && one.error === '' && one.ref !== undefined && isMailboxTarget(one.target) && now - one.claimed >= MAILBOX_LEASE_MS
-const isLapsed = (one: Message, now: number): boolean => isLeasePassed(one, now) && !isAcceptedOnce(one) && (isAtMostOnce(one) ? one.attempted === undefined : isLeaseKept(one) && (one.redelivered ?? 0) < MAILBOX_REDELIVERIES)
+// Only an OpenCode claim nobody marked as a wake goes back once its lease has passed (#724).
+const isLapsed = (one: Message, now: number): boolean => isLeasePassed(one, now) && !isAcceptedOnce(one) && isAtMostOnce(one) && one.attempted === undefined
 // An OpenCode claim nobody marked: its plugin lost the answer to the take, or gave up before the attempt. The plugin's next take
 // from the same mailbox gets it at once instead of waiting out the lease; the old ref then answers CLAIM_LOST to an attempt.
 const isUnmarked = (one: Message): boolean => isAtMostOnce(one) && one.status === 'uncertain' && one.error === '' && one.attempted === undefined && !isAcceptedOnce(one) && isMailboxTarget(one.target)
@@ -345,11 +354,16 @@ export const pruneMessages = (state: MessageState, now: number): MessageState =>
   return messages.length === state.messages.length && messages.every((one, i) => one === state.messages[i]) ? state : { ...state, messages }
 }
 
+// An unverified sender is named as such: its message says nobody has shown who sent it.
+const deliverySender = (message: Pick<Message, 'from' | 'framingNonce'>): string =>
+  message.from === 'unverified' ? 'unverified' : message.framingNonce ? senderLabel(message.from) : agentOf(message.from)
+
 export const deliveryText = (message: Message, s: Strings = ZH_TW): string => [
   message.from === 'board'
     ? s.messagesDeliveryBoard
-    : s.messagesDeliveryAgent(message.framingNonce ? senderLabel(message.from) : agentOf(message.from)),
+    : s.messagesDeliveryAgent(deliverySender(message)),
   s.messagesDeliveryWarning,
+  ...(message.from === 'board' ? [] : [s.cliSendNoReplyLoop]),
   // A Codex thread has run one message twice (L2), so it is told what to do when it has answered already; a message
   // sent again says that in its own line.
   ...(message.redelivered ? [s.messagesDeliveryRepeat] : agentOf(message.to) === 'codex' ? [s.messagesDeliveryAnswered(message.nonce)] : []),
@@ -361,7 +375,7 @@ export const deliveryText = (message: Message, s: Strings = ZH_TW): string => [
 
 // Observation is not an authorization token. Only an exact, newer progress report
 // satisfies a handoff; a transport acceptance or even an ACK cannot do so.
-export type ProgressBinding = { agent: string; session: string; updated: number }
+export type ProgressBinding = { agent: string; session: string; updated: number; dir?: string | null }
 export type SessionExpectation = {
   id: string; agent: string; session: string; surface: string
   created: number; deadline: number; baseline: number; observed: number | null
@@ -413,7 +427,7 @@ export const queueMessage = (state: MessageState, input: Record<string, unknown>
   if (input.answers !== undefined && !isAnswersId(input.answers)) throw new Error('INVALID_ID')
   const answers = from === 'board' ? input.answers : undefined
   const request = { id: messageId(input.id), target: messageId(input.target), turn: messageId(input.turn), from, text: messageText(input.text) }
-  if (/^\s*agent board message(?:,| from )/im.test(request.text) || /reply first with this line alone|<<<\s*AB-|AB-[0-9a-f]{6,32}\s*>>>/i.test(request.text)) throw new Error('TEXT_REFUSED')
+  if (/^\s*agent board message(?:,| from )/im.test(request.text) || /reply first with this line alone|start your reply with the line ack|<<<\s*AB-|AB-[0-9a-f]{6,32}\s*>>>/i.test(request.text)) throw new Error('TEXT_REFUSED')
   const existing = state.messages.find(one => one.id === request.id)
   if (existing) {
     const isMovedMailbox = request.target === `mailbox_${sha256(existing.to).slice(0, 24)}` && request.turn === 'session'
@@ -471,10 +485,11 @@ export const claimMessages = (state: MessageState, target: Connection, now: numb
   const pick = held.length === 0 ? current.messages.find(canTake) : held.every(isRetaken) ? held.find(canReach) : undefined
   const messages = pick === undefined ? [] : [pick]
   if (messages.length === 0) return { state: current, messages }
-  // A message handed out before keeps its ACK code, so a host that saw it can tell the repeat.
-  const claimed = messages.map(({ ref: previous, ...one }) => ({
+  // A message handed out before keeps its ACK code, so a host that saw it can tell the repeat. Only OpenCode's claims are taken
+  // again (#724), with no repeat count; nothing else is (#1843, #1870).
+  const claimed = messages.map(({ ref: _previous, ...one }) => ({
     ...one, target: target.id, turn: target.turn, status: 'uncertain' as const, claimed: now, nonce: one.nonce || nonce, updated: now,
-    ...(one.status === 'uncertain' && !isAtMostOnce({ to: one.to, ref: previous }) ? { redelivered: (one.redelivered ?? 0) + 1 } : {}), ...(ref === undefined ? {} : { ref }),
+    ...(ref === undefined ? {} : { ref }),
     ...(marksStart ? { awaitsStart: true as const } : {}),
   }))
   return { state: { ...current, messages: current.messages.map(one => claimed.find(message => message.id === one.id) ?? one) }, messages: claimed }
@@ -580,13 +595,21 @@ export const restartMessages = (state: MessageState, now: number): MessageState 
     return one.error === '' ? { ...rest, error: BOARD_RESTARTED } : rest
   }) }
 }
+// One Codex terminal session is reached by the daemon while its window is open and by a background resume once it has closed
+// (#2037): a queued answer moves between the two with the window, taking the line of the surface it moves to, the one the
+// board's routes give it (hooks/receiver-routes.ts; a test pins the two together). Nothing claimed ever moves.
+export const CODEX_TERMINAL_LINES: Readonly<Record<string, RouteLine>> = { [SURFACE_IDS.codexDaemon]: 'afterWait', [SURFACE_IDS.codexCli]: 'reopen' }
+const isCodexTerminal = (surface: string | undefined): boolean => surface !== undefined && Object.hasOwn(CODEX_TERMINAL_LINES, surface)
 // The next automatic receiver of the same session takes over what an earlier one left queued: a message for a
-// connection that is gone (`isLive` false), on this connection's surface or on none. The takeover clears the leave stamp.
+// connection that is gone (`isLive` false), on this connection's surface or on none, or on the other Codex terminal surface.
+// The takeover clears the leave stamp.
 export const rebindMessages = (state: MessageState, target: Connection, isLive: (id: string) => boolean): MessageState => {
   const to = address(target.agent, target.session)
+  const isMoved = (one: Message): boolean => one.surface !== undefined && one.surface !== target.surface && isCodexTerminal(one.surface) && isCodexTerminal(target.surface)
   const isLeft = (one: Message): boolean => one.status === 'queued' && one.to === to && !isMailboxTarget(one.target) && !isLive(one.target)
-    && (one.surface === undefined || one.surface === target.surface)
+    && (one.surface === undefined || one.surface === target.surface || isMoved(one))
   // The app's clock goes with the app: a receiver of another surface that takes the message over starts none (#557, #1578).
   const isClockKept = HELD_CLOCK_SURFACES.includes(target.surface)
-  return state.messages.some(isLeft) ? { ...state, messages: state.messages.map(one => { if (!isLeft(one)) return one; const { leftAt: _leftAt, heldSince, ...rest } = one; return { ...rest, ...(isClockKept && heldSince !== undefined ? { heldSince } : {}), target: target.id, turn: target.turn } }) } : state
+  const moved = (one: Message): Partial<Message> => isMoved(one) ? { surface: target.surface, line: CODEX_TERMINAL_LINES[target.surface] } : {}
+  return state.messages.some(isLeft) ? { ...state, messages: state.messages.map(one => { if (!isLeft(one)) return one; const { leftAt: _leftAt, heldSince, ...rest } = one; return { ...rest, ...(isClockKept && heldSince !== undefined ? { heldSince } : {}), ...moved(one), target: target.id, turn: target.turn } }) } : state
 }
