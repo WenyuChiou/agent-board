@@ -8941,6 +8941,27 @@ test('a Codex approval command masks a quoted password whole, in both quote styl
   }
 }))
 
+test('a Codex approval command masks a -p password that starts with a dash or an equals sign (#1798)', () => fixture(f => {
+  f.install('--apply')
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  for (const [command, leak] of [
+    ['mysql -p-Secret123 synthetic_db', 'Secret123'],
+    ['mysql -p=Secret123 synthetic_db', 'Secret123'],
+    ['mysql -p--Secret123 synthetic_db', 'Secret123'],
+    ['mysql -p-syntheticword synthetic_db', 'syntheticword'],
+  ]) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
+    const text = readFileSync(f.progress, 'utf8')
+    assert.ok(!text.includes(leak), command)
+    assert.ok(text.includes('Codex asks to run a command: mysql -p••• synthetic_db\n'), command)
+  }
+  // The heuristic reads the letters after the dash or the equals sign, so a bare dash and a short lowercase word stay as written.
+  for (const command of ['mysql -p- synthetic_db', 'mysql -p-abc synthetic_db', 'mysql -p=abc synthetic_db']) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
+    assert.ok(readFileSync(f.progress, 'utf8').includes(`Codex asks to run a command: ${command}\n`), command)
+  }
+}))
+
 test('a Codex approval command whose secret is not one plain quoted span is masked to the end of the line (#1798)', () => fixture(f => {
   f.install('--apply')
   assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)

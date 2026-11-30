@@ -526,6 +526,27 @@ ${block('d0123456', 'codex', 'waiting', 'Deploy', `- [ ] Waiting for the next in
   }
 })
 
+test('a Codex approval command read as a choice keeps its words out of the answers on the page on the local network (#1798)', () => {
+  const heads = Object.values(STRINGS).map(words => words.codexApprovalCommand('', ''))
+  for (const s of Object.values(STRINGS)) {
+    // A step with no native note: its words read as a choice, so the answers come from the command (codex_952 on #1805).
+    const command = `echo FIRSTPRIVATE or LASTPRIVATE?; ${heads.map(head => `echo '${head}nested'`).join('; ')}`
+    const source = `## synthetic-api
+${block('d0123456', 'codex', 'waiting', 'Deploy', `- [ ] Waiting for the next instruction\n- [?] ${s.codexApprovalCommand(command, '')}`, NOW - MINUTE)}
+`
+    const view = viewOf(source, s)
+    const options = groupOptions(NOW)
+    const home = serveModel(view, [], s, new Set(), false, undefined, false, options)
+    assert.ok(home.asks[0].answers.some(one => one.includes('PRIVATE')), `the computer's page reads the command as a choice (${s.codexApprovalStep})`)
+    const lan = serveModel(view, [], s, new Set(), true, undefined, false, options)
+    const drawn = JSON.stringify(lan)
+    assert.ok(!drawn.includes('FIRSTPRIVATE') && !drawn.includes('LASTPRIVATE'), `the local network page keeps no command words (${s.codexApprovalStep})`)
+    assert.deepEqual(lan.asks[0].answers, [])
+    const press = serveAction(boardItems(view, [], true, false), { key: lan.asks[0].key, type: 'hide', text: '', session: '' }, s, true)
+    assert.notEqual(press.type, 'refuse')
+  }
+})
+
 test('a hidden Codex approval card is shown again from the page on the local network, whose key hashes its command (#1798)', () => {
   const s = STRINGS.en
   const source = `## synthetic-api

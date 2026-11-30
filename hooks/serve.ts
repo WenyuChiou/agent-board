@@ -951,6 +951,10 @@ const lanApprovals = (value: unknown): void => {
   const isApproval = Object.values(record).some(one => typeof one === 'string' && APPROVAL_HEADS.some(({ head }) => one.includes(head)))
   for (const name of Object.keys(record)) {
     const one = record[name]
+    // The answer choices and the agent's own options are read from the same step's words, one string each and without
+    // the heading, so the network gets none of them (codex_952 on #1805); a phone cannot answer an approval anyway.
+    if (isApproval && name === 'answers' && Array.isArray(one)) { record[name] = []; continue }
+    if (isApproval && name === 'native' && typeof one === 'object' && one !== null) { record[name] = { ...one, options: [] }; continue }
     if (typeof one !== 'string') { lanApprovals(one); continue }
     if (isApproval && (name === 'note' || name === 'noteLine')) record[name] = ''
     else if (isApproval && (name === 'command' || name === 'link')) record[name] = null

@@ -88,9 +88,10 @@ const USER_FLAG = /((?:^|\s)(?:-u|--user|--proxy-user)(?:[= ]+|(?<=-u)))(?:"[^"]
 // letters attached to its closing quote are the same word. Quotes mark a value the person
 // typed on purpose, so a quoted span is always masked; the digit, capital and length
 // heuristic is only for an unquoted value, where a short lowercase word is a flag or a
-// prompt, not a password.
+// prompt, not a password. A password may itself start with a dash or an equals sign (-p-Secret1, -p=Secret1); the
+// heuristic then reads the letters after them, so -p- and -p=abc stay as written (Greptile on #1805).
 const SSHPASS = new RegExp(`(\\bsshpass\\s+(?:-\\S+\\s+)*-p\\s*)(?:${VALUE})`, 'gi')
-const SHORT_P = /(?<=\s)(-p)("[^"\n]*(?:"|$)\S*|'[^'\n]*(?:'|$)\S*|[^\s=-]\S*)/g
+const SHORT_P = /(?<=\s)(-p)("[^"\n]*(?:"|$)\S*|'[^'\n]*(?:'|$)\S*|[-=]*[^\s=-]\S*)/g
 // A secret's value that is not one plain quoted span is masked to the end of the line (#1805's round cap): two spans side by
 // side, a span with an escape in it or a word right after it, a quote inside an unquoted word, an unclosed quote, or an escape
 // (a backslash, or PowerShell's backtick) right before a space, which joins the next word to the secret. A pattern cannot tell
@@ -115,6 +116,6 @@ export const approvalWords = (text: string, home: string, isWindows: boolean, ma
     .replace(PASS_FLAG, `$1${MASK}`)
     .replace(USER_FLAG, `$1${MASK}`)
     .replace(SSHPASS, `$1${MASK}`)
-    .replace(SHORT_P, (whole, flag: string, value: string) => value.startsWith('"') || value.startsWith("'") || /[A-Z0-9]/.test(value) || value.length >= 6 ? `${flag}${MASK}` : whole)
+    .replace(SHORT_P, (whole, flag: string, value: string) => value.startsWith('"') || value.startsWith("'") || /[A-Z0-9]/.test(value) || value.replace(/^[-=]+/, '').length >= 6 ? `${flag}${MASK}` : whole)
     .slice(0, max)
 }
