@@ -354,13 +354,17 @@ export const markAsked = (mirror: ProgressMirror, question: string, hasRunningTu
   // refused anything (#1500). A still-waiting re-ask above keeps its own refusal.
   const { optionsRefused: _staleRefusal, guessed: _staleGuess, ...fresh } = target
   const renewed = renewQuestion({ ...fresh, waiting: 'you', why: target.id === 'auto-question' ? null : question, ask: null, options: [], command: null, link: null }, mirror.questionSequence)
-  // The fresh ask binds from the closing question's own words: the carried step's
-  // subject may hold an older list, and those buttons would answer the answered
-  // question, not the new one. The stored triple still names the shown words, so
-  // the gate accepts it; a question with no list of its own leaves no binding, so
-  // no stale list survives. A step answered in its own window keeps none.
-  const asked = renewed.native === undefined ? guessBinding(questionToken(renewed), question, question) : undefined
-  const stamped = asked === undefined ? renewed : { ...renewed, guessed: { producer: asked.producer, subject: renewed.subject, note: renewed.why ?? '', options: asked.options } }
+  // The fresh ask binds from the shown line's words, never from the closing question
+  // alone: the carried step's subject may hold an older list, and those buttons would
+  // answer the answered question, not the new one. When the line's list differs from
+  // the question's own, the row is stored as refused instead, so no surface re-derives
+  // the older list from the words. A question with no list of its own on a step with
+  // none leaves no binding. A step answered in its own window keeps none.
+  const token = questionToken(renewed)
+  const shown = renewed.native === undefined ? guessBinding(token, renewed.subject, renewed.why ?? '') : undefined
+  const own = renewed.native === undefined ? guessBinding(token, question, question) : undefined
+  const sameList = shown === undefined ? own === undefined : own !== undefined && shown.options.length === own.options.length && shown.options.every((one, index) => one === own.options[index])
+  const stamped = renewed.native !== undefined ? renewed : sameList ? stampGuessed(renewed) : stampGuessed({ ...renewed, optionsRefused: true })
 
   return {
     ...mirror,
@@ -382,7 +386,14 @@ export const clearAsked = (mirror: ProgressMirror): ProgressMirror => {
   return {
     ...mirror,
     autoAsk: null,
-    tasks: mirror.tasks.map(one => one.id !== id || one.waiting !== 'you' ? one : id === 'auto-question' ? { ...one, status: 'completed' as const, waiting: null, why: null } : { ...one, waiting: null, why: null }),
+    // The cleared row passes through the same stamping a fresh write gets: the wait
+    // ends, so the binding and any refusal the fresh question set go with it, and a
+    // later wait re-derives from the step's own words (#1500).
+    tasks: mirror.tasks.map(one => {
+      if (one.id !== id || one.waiting !== 'you') return one
+      const cleared = id === 'auto-question' ? { ...one, status: 'completed' as const, waiting: null, why: null } : { ...one, waiting: null, why: null }
+      return stampGuessed(cleared)
+    }),
   }
 }
 

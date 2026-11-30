@@ -295,8 +295,9 @@ const wholeList = (list: readonly string[]): string[] | null => {
 }
 
 // Choices read from a question's own shown words, bound to them (#1500). The same word rules
-// as before, run once at establishment time; every surface reads the stored binding, and no
-// surface parses words again. Undefined when the words hold no choice at all, or when the note
+// as before, run at establishment time; mirror surfaces read the stored binding, and
+// file-backed readers re-derive the same binding from the step's shown words on every pass.
+// Undefined when the words hold no choice at all, or when the note
 // has a reading of its own (a look, an action, a yes or no): then the kind inference decides.
 // A present binding with no options means the words refused whole — unclear amounts, too many
 // options, a bad entry — and binds to the reply box, never to a shorter list or a yes and no.

@@ -193,8 +193,10 @@ export type ProgressMirrorTask = {
   command: string | null
   link: string | null
   // Choices guessed from this task's own shown words, bound to them by producer and text and
-  // re-stamped whenever the task's question changes (#1500). Never written to the file: the
-  // block's readers stamp the same binding from the step's words on every pass.
+  // re-stamped whenever the task's question changes (#1500). The binding itself is never
+  // written to the file: the block's readers re-derive it from the step's words on every
+  // pass, so a guessed list is only ever what the shown line yields — a question carried
+  // in a reused step's note whose list differs from the line's is stored refused instead.
   guessed?: BoundGuess
   // The list the agent gave was explicitly empty or held no usable entry, so the panes refuse
   // it whole (#1277): distinct from no list given, which leaves the words to bind (#1500).
