@@ -10119,17 +10119,27 @@ test("opencode: an explicit report naming a project moves the session's block", 
 const blocksOf = (text, agent) => (text.match(new RegExp(String.raw`<!-- auto session=\S+ agent=${agent} `, 'g')) ?? []).length
 const ownerOf = (agent, session) => createHash('sha256').update(`${agent}:${session}`).digest('hex')
 const folderRecordOf = (f, agent, session) => JSON.parse(readFileSync(join(f.root, 'sessions', ownerOf(agent, session) + '.json'), 'utf8'))
-// The session's own block, its title, and the `## ` heading it sits under.
-const blockOf = (text, agent, session) => text.match(new RegExp(String.raw`<!-- auto session=\S+ [^\n]*owner=${ownerOf(agent, session)}[^\n]*-->[\s\S]*?<!-- /auto session=\S+ -->`))?.[0] ?? ''
-const titleOf = (text, agent, session) => blockOf(text, agent, session).match(/-->\r?\n### ([^\r\n]*)/)?.[1]
+// The session's own block, its title, and the `## ` heading it sits under, read from the block's opening
+// marker line (its own owner= field), up to the closing marker of the same session.
+const openingOf = (agent, session) => new RegExp(String.raw`^<!-- auto session=(\S+) (?:[^\n]* )?owner=${ownerOf(agent, session)}(?: [^\n]*)? -->\r?$`)
+const linesOf = text => text.split(/\r?\n/)
+const blockLinesOf = (text, agent, session) => {
+  const lines = linesOf(text), opening = openingOf(agent, session)
+  const start = lines.findIndex(line => opening.test(line))
+  if (start < 0) return []
+  const end = lines.indexOf(`<!-- /auto session=${lines[start].match(opening)[1]} -->`, start + 1)
+  return end < 0 ? [] : lines.slice(start, end + 1)
+}
+const blockOf = (text, agent, session) => blockLinesOf(text, agent, session).join('\n')
+const titleOf = (text, agent, session) => blockLinesOf(text, agent, session)[1]?.match(/^### (.*)$/)?.[1]
 const headingOf = (text, agent, session) => {
   let heading
-  for (const line of text.split(/\r?\n/)) {
+  for (const line of linesOf(text)) {
     if (line.startsWith('## ')) heading = line.slice(3)
-    if (line.includes(`owner=${ownerOf(agent, session)}`)) return heading
+    if (openingOf(agent, session).test(line)) return heading
   }
 }
-const ownerCount = (text, agent, session) => (text.match(new RegExp(`owner=${ownerOf(agent, session)}`, 'g')) ?? []).length
+const ownerCount = (text, agent, session) => linesOf(text).filter(line => openingOf(agent, session).test(line)).length
 const folderOf = (agent, folder) => agent === 'grok' ? { workspaceRoot: folder } : { cwd: folder }
 const planOf = (agent, session, step, extra = {}) => agent === 'grok'
   ? grokCall(session, [{ content: step, priority: 'low', status: 'in_progress' }], extra)
@@ -16125,16 +16135,20 @@ test('#922 a Gemini and a Grok plan event with no earlier block file under their
 test('#2044 a Grok and a Hermes plan event with a folder and no earlier block file under the folder name', () => fixture(f => {
   assert.equal(f.install('--agent', 'grok', '--apply').status, 0)
   assert.equal(f.install('--agent', 'hermes', '--apply').status, 0)
+  // Each fresh plan block is read right after its own event: under the folder's name, titled by the plan's current step.
   const grok = f.command(['--plan-event', '--agent', 'grok'], grokCall('grok-plan-folder-1', [{ content: 'Grok step', priority: 'low', status: 'in_progress' }], { workspaceRoot: join(f.home, 'synthetic-grok-plan') }))
   assert.equal(grok.status, 0, grok.stderr)
+  const afterGrok = readFileSync(f.progress, 'utf8')
+  assert.equal(headingOf(afterGrok, 'grok', 'grok-plan-folder-1'), 'synthetic-grok-plan', afterGrok)
+  assert.equal(titleOf(afterGrok, 'grok', 'grok-plan-folder-1'), 'Grok step', afterGrok)
+  assert.match(blockOf(afterGrok, 'grok', 'grok-plan-folder-1'), /^- \[~\] Grok step$/m)
+  assert.ok(!/^## grok\r?$/m.test(afterGrok) && !afterGrok.includes(f.home), afterGrok)
   const hermes = f.command(['--plan-event', '--agent', 'hermes'], hermesTodo('hermes-plan-folder-1', [], { tool_input: { merge: false, todos: [{ id: 'a', content: 'Hermes step', status: 'in_progress' }] }, extra: {}, cwd: join(f.home, 'synthetic-hermes-plan') }))
   assert.equal(hermes.status, 0, hermes.stderr)
   const text = readFileSync(f.progress, 'utf8')
-  assert.equal(headingOf(text, 'grok', 'grok-plan-folder-1'), 'synthetic-grok-plan', text)
   assert.equal(headingOf(text, 'hermes', 'hermes-plan-folder-1'), 'synthetic-hermes-plan', text)
-  // A fresh plan block is titled by the plan's current step.
-  assert.equal(titleOf(text, 'grok', 'grok-plan-folder-1'), 'Grok step', text)
   assert.equal(titleOf(text, 'hermes', 'hermes-plan-folder-1'), 'Hermes step', text)
+  assert.match(blockOf(text, 'hermes', 'hermes-plan-folder-1'), /^- \[~\] Hermes step$/m)
   assert.ok(!/^## (?:grok|hermes)\r?$/m.test(text) && !text.includes(f.home), text)
   // A Grok or Hermes plan event that names no folder files under the agent's own heading, never Codex's.
   planEventOf(f, 'grok', 'grok-plan-nofolder-1', 'Grok bare step')
@@ -16166,7 +16180,7 @@ test('#2044 a later Grok or Hermes event keeps the heading its block already has
     stays(digestOf(first), 'status in folder A')
     // A plan naming folder B moves nothing and, being a report, leaves the folder digest as it was.
     planEventOf(f, agent, session, `${agent} moved step`, folderOf(agent, other))
-    assert.match(stays(digestOf(first), 'plan in folder B'), new RegExp(String.raw`^- \[~\] ${agent} moved step\r?$`, 'm'))
+    assert.match(blockOf(stays(digestOf(first), 'plan in folder B'), agent, session), new RegExp(String.raw`^- \[~\] ${agent} moved step$`, 'm'))
     // A status naming folder B keeps the heading and title; only the private digest follows the folder.
     statusOf(f, agent, session, 'waiting', folderOf(agent, other))
     stays(digestOf(other), 'status in folder B')
