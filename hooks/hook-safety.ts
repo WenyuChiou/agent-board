@@ -19,6 +19,12 @@ export const HOOK_SESSION_ENV: Record<string, string[]> = {
 // an older script does nothing more.
 export const HOOK_ACCEPTS_ENV = 'AGENT_BOARD_HOOK_ACCEPTS'
 export const HOOK_CLAIM = 'AGENT_BOARD_HOOK_CLAIM'
+// Grok's Stop hold says why it took nothing, or what it could not save, on a stderr line of its own that starts with HOOK_CODE;
+// the worker keeps only a code from this fixed set in the hook log, so no other text from the script reaches it (#1404).
+export const HOOK_CODE = 'AGENT_BOARD_HOOK_CODE'
+export const GROK_HOLD_CODES = ['GROK_NOT_OWNER', 'GROK_OWNER_UNKNOWN', 'GROK_HOLD_NO_BOARD', 'GROK_MAILBOX_FAILED', 'GROK_ACCEPT_FAILED',
+  'BOARD_OLDER', 'ACK_CLAIM_UNSAVED'] as const
+export type GrokHoldCode = typeof GROK_HOLD_CODES[number]
 // Let the worker reap its reporter before an SDK caller applies its outer backstop.
 export const HOOK_WORKER_GRACE = 500
 // A worker that starts after its host's stop line still reads its input this long, then queues it.
@@ -412,8 +418,8 @@ const run = async () => {
     input: JSON.stringify(payload), encoding: 'utf8', windowsHide: true, env: childEnv,
     timeout: remaining, killSignal: 'SIGKILL', maxBuffer: 1048576,
   })
-  // Grok's Stop hold says on stderr why it did not hold, or what it could not save: keep those fixed codes in the hook log (#1404).
-  if (agent === 'grok' && isWait) for (const code of [...new Set([...(result.stderr ?? '').matchAll(/[(（]([A-Z][A-Z0-9_]{2,63})[)）]/g)].map(match => match[1]))].slice(0, 3)) hookError(code)
+  // Grok's Stop hold says on stderr why it took nothing, or what it could not save: keep those fixed codes in the hook log (#1404).
+  if (agent === 'grok' && isWait) for (const code of [...new Set((result.stderr ?? '').split(/\\r?\\n/).filter(line => line.startsWith(${JSON.stringify(HOOK_CODE + ' ')})).map(line => line.slice(${HOOK_CODE.length + 1}).trim()).filter(code => ${JSON.stringify(GROK_HOLD_CODES)}.includes(code)))].slice(0, 3)) hookError(code)
   const hasContinue = text => {
     try { const parsed = JSON.parse(text); return Boolean(parsed && (parsed.decision === 'continue' || agent === 'grok' && parsed.decision === 'block') && typeof parsed.reason === 'string') }
     catch { return false }
