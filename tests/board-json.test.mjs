@@ -547,6 +547,26 @@ ${block('d0123456', 'codex', 'waiting', 'Deploy', `- [ ] Waiting for the next in
   }
 })
 
+test('a Codex approval command with a native note keeps its words out of the native options on the page on the local network (#1798)', () => {
+  const heads = Object.values(STRINGS).map(words => words.codexApprovalCommand('', ''))
+  for (const s of Object.values(STRINGS)) {
+    // The agent's own options are written beside the step, one string each and without the heading, so they can repeat the
+    // command's words (codex_956 on #1805).
+    const command = `echo FIRSTPRIVATE; ${heads.map(head => `echo '${head}nested'`).join('; ')}`
+    const source = `## synthetic-api
+${block('d0123456', 'codex', 'waiting', 'Deploy', `- [ ] Waiting for the next instruction\n- [?] ${s.codexApprovalCommand(command, '')}\n<!-- native=codex options=["Run echo FIRSTPRIVATE","Skip LASTPRIVATE"] -->`, NOW - MINUTE)}
+`
+    const view = viewOf(source, s)
+    const options = groupOptions(NOW)
+    const home = serveModel(view, [], s, new Set(), false, undefined, false, options)
+    assert.ok(home.asks[0].native?.options.some(one => one.includes('PRIVATE')), `the computer's page lists the agent's own options (${s.codexApprovalStep})`)
+    const lan = serveModel(view, [], s, new Set(), true, undefined, false, options)
+    const drawn = JSON.stringify(lan)
+    assert.ok(!drawn.includes('FIRSTPRIVATE') && !drawn.includes('LASTPRIVATE'), `the local network page keeps no command words (${s.codexApprovalStep})`)
+    assert.deepEqual(lan.asks[0].native?.options, [])
+  }
+})
+
 test('a hidden Codex approval card is shown again from the page on the local network, whose key hashes its command (#1798)', () => {
   const s = STRINGS.en
   const source = `## synthetic-api
