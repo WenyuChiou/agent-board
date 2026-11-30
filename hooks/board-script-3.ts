@@ -5520,7 +5520,7 @@ export const LINES = [
 "  return messages.filter((one) => one.to === to && (answers === undefined || one.answers === undefined || one.answers === answers)).at(-1);",
 "};",
 "var isNowRoute = (one) => one.line === \"now\" || one.line === undefined && !isMailboxTarget(one.target);",
-"var whenOf = (one, s) => one.line === \"stepEnd\" ? s.statusWhenStepEnd : one.line === \"afterWait\" ? s.statusWhenAfterWait : one.line === \"chatOpen\" ? s.statusWhenChatOpen : one.line === \"reopen\" ? one.to !== undefined && agentOf(one.to) === \"openclaw\" ? s.statusWhenBackground : s.statusWhenReopen : s.statusWhenNextTurn;",
+"var whenOf = (one, s) => one.line === \"stepEnd\" ? s.statusWhenStepEnd : one.line === \"afterWait\" ? s.statusWhenAfterWait : one.line === \"chatOpen\" ? s.statusWhenChatOpen : one.line === \"reopen\" ? one.isCliResume === true || one.to !== undefined && agentOf(one.to) === \"openclaw\" ? s.statusWhenBackground : s.statusWhenReopen : s.statusWhenNextTurn;",
 "var replyOf = (one) => {",
 "  const ack = `ACK ${one.id}`;",
 "  return (one.reply.startsWith(ack) && (one.reply.length === ack.length || /\\s/.test(one.reply.charAt(ack.length))) ? one.reply.slice(ack.length) : one.reply).replace(/\\s+/g, \" \").trim();",
