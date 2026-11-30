@@ -843,7 +843,7 @@
       "a board script edited between the preview and the apply is held with its hooks (#1302)": 931,
       "a board script edited between the preview and the apply keeps the /board file (#1698)": 756,
       "a board script killed or failing after it printed a hand-over leaves the claim unaccepted, the worker forwards nothing, and the next hook is handed nothing": 1361,
-      "a board script that outlives the worker deadline after printing a hand-over is queued and its claim is not accepted": 6169,
+      "a board script that outlives the worker deadline after printing a hand-over is queued and its claim is not accepted": 6290,
       "a board script writes a claim line only for a message it printed and only when its worker accepts, and otherwise accepts itself as before": 623,
       "a board setup did not record keeps no marked line (#1384)": 3328,
       "a busy board leaves the marked line for the next hook (#1384)": 5140,
