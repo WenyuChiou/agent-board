@@ -91,7 +91,7 @@ const BAKED = (globalThis as { AGENT_BOARD?: { path?: string; lang?: string; cod
 const args = process.argv.slice(2)
 const BOOL_FLAGS = new Set([
   '--all', '--allow-resume', '--antigravity-sidecar', '--agent-status', '--apply', '--awaits-ack', '--chat', '--check-conflicts', '--codex-doctor',
-  '--codex-event', '--codex-remove', '--codex-report', '--codex-send', '--codex-setup', '--codex-trust',
+  '--codex-event', '--codex-version', '--codex-remove', '--codex-report', '--codex-send', '--codex-setup', '--codex-trust',
   '--cross-project', '--no-codex-send',
   '--help', '-h', '--hermes-trust', '--hook-recovery-parent', '--hooks-approved', '--html', '--json', '--mcp',
   '--no-color', '--no-open', '--plain', '--plan-event', '--print', '--quiet-board',
@@ -181,7 +181,7 @@ const parsedCli = parseCliArgs(args)
 const hasFlag = (name: string): boolean => parsedCli.optionFlags.has(name)
 const hasAnyFlag = (names: readonly string[]): boolean => names.some(name => parsedCli.optionFlags.has(name))
 const flag = (name: string): string | undefined => parsedCli.flagValues.get(name)
-const isJsonBoard = hasFlag('--json') && !hasAnyFlag(['--recover-hooks', '--codex-setup', '--codex-doctor', '--codex-remove', '--remove', '--codex-trust', '--hermes-trust'])
+const isJsonBoard = hasFlag('--json') && !hasAnyFlag(['--recover-hooks', '--codex-setup', '--codex-doctor', '--codex-version', '--codex-remove', '--remove', '--codex-trust', '--hermes-trust'])
 const idleMs = (): number => {
   const value = flag('--idle-minutes')
   if (hasFlag('--idle-minutes') && value === undefined) throw new Error('INVALID_IDLE_MINUTES')
@@ -3848,7 +3848,7 @@ const runCliSend = async (): Promise<void> => {
 // The options that name a file, folder or project, and of those the ones the setup, removal and hook commands read themselves.
 const PATH_FLAGS: readonly string[] = ['--codex-bin', '--codex-dir', '--cwd', '--data-dir', '--deepseek-dir', '--grok-dir', '--hermes-dir', '--home', '--messages-dir', '--openclaw-dir', '--opencode-dir', '--progress-file', '--project', '--ready-file']
 const LOCAL_PATH_FLAGS: readonly string[] = ['--codex-bin', '--codex-dir', '--data-dir', '--deepseek-dir', '--grok-dir', '--hermes-dir', '--home', '--openclaw-dir', '--opencode-dir', '--progress-file']
-const LOCAL_MODES: readonly string[] = ['--recover-hooks', '--codex-setup', '--codex-doctor', '--codex-remove', '--remove', '--codex-trust', '--hermes-trust', '--codex-report', '--report', '--codex-event', '--agent-status', '--plan-event', '--mailbox']
+const LOCAL_MODES: readonly string[] = ['--recover-hooks', '--codex-setup', '--codex-doctor', '--codex-version', '--codex-remove', '--remove', '--codex-trust', '--hermes-trust', '--codex-report', '--report', '--codex-event', '--agent-status', '--plan-event', '--mailbox']
 const run = async (): Promise<void> => {
   const badFlag = parsedCli.unknown
   if (badFlag !== undefined) {
@@ -4057,7 +4057,7 @@ try {
     if (reason === 'INVALID_STEP' && typeof step === 'string' && hasAnyFlag(['--codex-report', '--report'])) {
       process.stderr.write(`AGENT_BOARD_DETAIL ${JSON.stringify(s.reporterInvalidStep(step))}\n`)
     }
-  } else if (hasAnyFlag(['--codex-setup', '--codex-doctor', '--codex-remove', '--remove', '--codex-trust', '--hermes-trust'])) {
+  } else if (hasAnyFlag(['--codex-setup', '--codex-doctor', '--codex-version', '--codex-remove', '--remove', '--codex-trust', '--hermes-trust'])) {
     process.exitCode = 1
     const failure = setupFailure(error, flag('--agent') ?? 'codex', s)
     process.stderr.write(`${hasFlag('--json') ? JSON.stringify({ error: failure }) : failure.message}\n`)

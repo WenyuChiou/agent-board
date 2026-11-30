@@ -17,6 +17,7 @@ import { reporterPs1, reporterSh } from '../hooks/hook-reporters.ts'
 import { deliveryText } from '../hooks/messaging.ts'
 import { EN } from '../hooks/strings-en.ts'
 import { ZH_TW } from '../hooks/i18n.ts'
+import { ZH_CN } from '../hooks/strings-zh-cn.ts'
 import { HOOK_INPUT_TIMEOUT, REPORT_TOOL_REPLY, hookBootstrap, hookGuardSource, hookWorker } from '../hooks/hook-safety.ts'
 import { classifierDiagnostic, observeClassifier } from './fixtures/classifier-diagnostic.mjs'
 import { RELEASE_0_20_5 } from './fixtures/released.ts'
@@ -3058,10 +3059,15 @@ test('Windows Codex npm shims resolve without a shell and unknown shims give a n
     key: `hook-${i}`, enabled: true, currentHash: `sha256:${'a'.repeat(64)}`, trustStatus: 'untrusted',
   }))
   f.save(join(root, 'package.json'), JSON.stringify({ name: '@openai/codex', type: 'module' }))
+  // The launcher is also the running daemon's `app-server proxy`, the stand-in daemon, so the doctor reads the daemon's version
+  // through each shim too (#2038, Greptile on PR #2043).
+  const daemonConfig = join(f.home, 'daemon.json')
+  writeFileSync(daemonConfig, JSON.stringify({ log: join(f.home, 'daemon.log'), loaded: [], status: 'idle', userAgent: 'codex_cli_rs/0.167.0 (synthetic)' }))
   f.save(launcher, `import { createInterface } from 'node:readline'
-createInterface({ input: process.stdin }).on('line', line => {
+if (process.argv.includes('proxy')) await import(${JSON.stringify(pathToFileURL(resolve('tests/helpers/codex-daemon-mock.mjs')).href)})
+else createInterface({ input: process.stdin }).on('line', line => {
   const request = JSON.parse(line)
-  if (request.method === 'initialize') console.log(JSON.stringify({ id: request.id, result: {} }))
+  if (request.method === 'initialize') console.log(JSON.stringify({ id: request.id, result: { userAgent: 'codex_cli_rs/0.172.0 (synthetic)' } }))
   if (request.method === 'hooks/list') console.log(JSON.stringify({ id: request.id, result: { data: [{ hooks: ${JSON.stringify(entries)}, errors: [] }] } }))
 })
 `)
@@ -3077,6 +3083,9 @@ createInterface({ input: process.stdin }).on('line', line => {
     assert.equal(JSON.parse(result.stdout).hooks.length, 7)
     assert.ok(JSON.parse(result.stdout).hooks.some(hook => hook.event === 'postToolUse'))
     assert.equal(JSON.parse(result.stdout).applied, false)
+    const doctor = f.command(['--codex-doctor', '--codex-bin', shim, '--json'], undefined, { CODEX_MOCK_CONFIG: daemonConfig })
+    assert.equal(doctor.status, 0, doctor.stderr)
+    assert.deepEqual([JSON.parse(doctor.stdout).codexVersion, JSON.parse(doctor.stdout).daemonVersion], ['0.172.0', '0.167.0'], name)
     f.save(shim, 'not an npm shim')
     for (const lang of ['en', 'zh-TW', 'zh-CN']) {
       const installed = f.install('--lang', lang, '--apply')
@@ -6026,7 +6035,7 @@ test('the installed Codex host grants only seven reviewed hashes and preserves u
   assert.equal(JSON.parse(doctor.stdout).connected, 'unverified')
 }))
 
-const mockCodexServer = f => {
+const mockCodexServer = (f, userAgent) => {
   const hooksJson = join(f.home, '.codex', 'hooks.json')
   const hooksManifest = JSON.parse(readFileSync(hooksJson, 'utf8'))
   const expectedHooks = Object.entries(hooksManifest.hooks).map(([event, list]) => ({
@@ -6037,7 +6046,12 @@ const mockCodexServer = f => {
   const stateFile = join(f.home, 'mock-codex-state.json')
   writeFileSync(stateFile, JSON.stringify({ trusted: true }))
 
+  // `app-server proxy` is the running daemon (#2038): the stand-in daemon when CODEX_MOCK_CONFIG names its config, else none.
   const mockServerScript = `#!/usr/bin/env node
+if (process.argv.includes('proxy')) {
+  if (process.env.CODEX_MOCK_CONFIG) import(${JSON.stringify(pathToFileURL(resolve('tests/helpers/codex-daemon-mock.mjs')).href)});
+  else process.exit(1);
+} else {
 const fs = require('fs');
 const readline = require('readline');
 const rl = readline.createInterface({ input: process.stdin });
@@ -6045,7 +6059,7 @@ rl.on('line', line => {
   try {
     const msg = JSON.parse(line);
     if (msg.method === 'initialize') {
-      process.stdout.write(JSON.stringify({ id: msg.id, result: { capabilities: {} } }) + '\\n');
+      process.stdout.write(JSON.stringify({ id: msg.id, result: { capabilities: {}, ...(${JSON.stringify(userAgent ?? null)} === null ? {} : { userAgent: ${JSON.stringify(userAgent ?? null)} }) } }) + '\\n');
     } else if (msg.method === 'hooks/list') {
       const state = JSON.parse(fs.readFileSync(${JSON.stringify(stateFile)}, 'utf8'));
       const expected = ${JSON.stringify(expectedHooks)};
@@ -6054,7 +6068,7 @@ rl.on('line', line => {
         eventName: item.event,
         command: item.command,
         key: 'hook-' + i,
-        enabled: true,
+        enabled: !(state.disabled && i === 0),
         currentHash: 'sha256:' + 'a'.repeat(64),
         trustStatus: state.trusted ? 'trusted' : 'untrusted'
       }));
@@ -6062,6 +6076,7 @@ rl.on('line', line => {
     }
   } catch {}
 });
+}
 `
   return { stateFile, mockServerScript }
 }
@@ -6133,6 +6148,156 @@ test('a doctor that reached Codex prints a trust step that runs', () => fixture(
   const preview = spawnSync(step, { shell: true, cwd: f.home, env: f.env, encoding: 'utf8', windowsHide: true, timeout: 15000 })
   assert.equal(preview.status, 0, preview.stderr)
   assert.ok(preview.stdout.includes('would trust'), preview.stdout)
+}))
+
+// Codex 0.167.0 never gets a message from the board (#2038): the doctor and setup's Codex line name the version Codex gives
+// against the 0.169.0 the receiver needs, and say to update it when it is older or names none. This mock answers no daemon
+// probe, so a current Codex is not vouched for outright: the line says the running service was not read (codex_915).
+const codexVersions = [['codex_cli_rs/0.167.0 (synthetic)', '0.167.0'], ['codex_cli_rs/0.169.0 (synthetic)', '0.169.0'], [undefined, null]]
+const doctorVersionLine = (s, version) => version === null ? s.localSummary.codexVersionUnnamed('0.169.0') : version === '0.167.0' ? s.localSummary.codexVersionOld(version, '0.169.0') : s.localSummary.codexVersionCurrentUnread(version, '0.169.0')
+
+test('the Codex doctor reports the version Codex names against 0.169.0, and says to update an older one or one that names none, in every language (#2038)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const executable = join(f.home, 'bin', 'codex-mock.js')
+  for (const [userAgent, version] of codexVersions) {
+    const { stateFile, mockServerScript } = mockCodexServer(f, userAgent)
+    f.save(executable, mockServerScript)
+    writeFileSync(stateFile, JSON.stringify({ trusted: true }))
+    const json = f.command(['--codex-doctor', '--codex-bin', executable, '--json'])
+    assert.equal(json.status, 0, json.stderr)
+    assert.equal(JSON.parse(json.stdout).codexVersion, version, String(userAgent))
+    for (const [lang, s] of [['en', EN], ['zh-TW', ZH_TW], ['zh-CN', ZH_CN]]) {
+      const plain = f.command(['--codex-doctor', '--codex-bin', executable, '--lang', lang])
+      assert.equal(plain.status, 0, plain.stderr)
+      const line = doctorVersionLine(s, version)
+      assert.ok(line.includes('0.169.0'), line)
+      assert.ok(plain.stdout.split('\n').includes(line), `${lang} ${userAgent}: ${plain.stdout}`)
+      // Only an older Codex, or one that names no version, is told to update.
+      assert.equal(plain.stdout.includes(s.localSummary.codexVersionOld('0.167.0', '0.169.0')) || plain.stdout.includes(s.localSummary.codexVersionUnnamed('0.169.0')), version !== '0.169.0', `${lang} ${userAgent}`)
+    }
+  }
+}))
+
+test('setup\'s Codex line names the version Codex gives against 0.169.0, and says to update an older one or one that names none (#2038)', () => fixture(f => {
+  assert.equal(setupAgent(f, '--lang', 'en', '--agent', 'codex', '--apply').status, 0)
+  const executable = join(f.home, 'bin', 'codex-mock.js')
+  const keys = { '0.167.0': 'codexOld', '0.169.0': 'codexCurrentUnread', null: 'codexUnnamed' }
+  for (const [userAgent, version] of codexVersions) {
+    const { stateFile, mockServerScript } = mockCodexServer(f, userAgent)
+    f.save(executable, mockServerScript)
+    writeFileSync(stateFile, JSON.stringify({ trusted: true }))
+    for (const [lang, s] of [['en', EN], ['zh-TW', ZH_TW], ['zh-CN', ZH_CN]]) {
+      const preview = setupAgent(f, '--lang', lang, '--agent', 'codex', '--codex-bin', executable)
+      assert.equal(preview.status, 0, preview.stderr)
+      const said = s.setupSummary[keys[version]].replaceAll('{version}', String(version)).replaceAll('{least}', '0.169.0')
+      assert.ok(said.includes('0.169.0'), said)
+      // The line's status before the version differs by language: a board set up in English rewrites its files for another.
+      const line = preview.stdout.split('\n').find(one => one.startsWith('Codex: '))
+      assert.ok(line?.endsWith(`; ${said}`), `${lang} ${userAgent}: ${preview.stdout}`)
+      if (lang === 'en') assert.equal(line, `Codex: ${s.setupSummary.ready}; ${said}`)
+    }
+  }
+}))
+
+// Codex answers initialize, and only its hook check fails (a board hook turned off in /hooks): the doctor and setup still
+// name the version it gave, so an older Codex is still told to update (#2038, Greptile on PR #2043).
+test('the Codex doctor and setup keep the version Codex named when its hook check fails (#2038)', { skip: process.platform === 'win32' && 'the doctor finds Codex on the PATH only as a native .exe or an npm shim on Windows' }, () => fixture(f => {
+  assert.equal(setupAgent(f, '--lang', 'en', '--agent', 'codex', '--apply').status, 0)
+  const bin = join(f.home, 'bin')
+  mkdirSync(bin, { recursive: true })
+  const { stateFile, mockServerScript } = mockCodexServer(f, 'codex_cli_rs/0.167.0 (synthetic)')
+  writeFileSync(join(bin, 'codex'), mockServerScript, { mode: 0o755 })
+  writeFileSync(stateFile, JSON.stringify({ trusted: true, disabled: true }))
+  const pathKey = Object.keys(f.env).find(key => key.toLowerCase() === 'path') ?? 'PATH'
+  const withBinOnPath = { [pathKey]: [bin, f.env[pathKey]].filter(Boolean).join(delimiter) }
+  const old = EN.localSummary.codexVersionOld('0.167.0', '0.169.0')
+  const json = f.command(['--codex-doctor', '--json'], undefined, withBinOnPath)
+  assert.equal(json.status, 0, json.stderr)
+  // The hook check failed, so trust comes from config.toml as before, never true; the version stays.
+  assert.deepEqual([JSON.parse(json.stdout).hooksTrusted === true, JSON.parse(json.stdout).codexVersion], [false, '0.167.0'])
+  const plain = f.command(['--codex-doctor', '--lang', 'en'], undefined, withBinOnPath)
+  assert.ok(plain.stdout.split('\n').includes(old), plain.stdout)
+  const preview = setupAgent(f, '--lang', 'en', '--agent', 'codex', '--codex-bin', join(bin, 'codex'))
+  assert.equal(preview.status, 0, preview.stderr)
+  const said = EN.setupSummary.codexOld.replaceAll('{version}', '0.167.0').replaceAll('{least}', '0.169.0')
+  assert.ok(preview.stdout.split('\n').some(line => line.startsWith('Codex: ') && line.endsWith(`; ${said}`)), preview.stdout)
+  // The version an apply prints is read without listing hooks, so the hook turned off does not hide it there either (Greptile on
+  // PR #2043). The read is the one setup makes after an apply that read Codex back.
+  const version = f.command(['--codex-version', '--agent', 'codex', '--codex-bin', join(bin, 'codex')])
+  assert.equal(version.status, 0, version.stderr)
+  assert.equal(JSON.parse(version.stdout).codexVersion, '0.167.0', version.stdout)
+}))
+
+// The receiver delivers through the running daemon, which keeps its version until it restarts: the doctor and setup name the
+// daemon's version when they reach it, and an older daemon in front of an updated program is told to restart (#2038, codex_912).
+test('the Codex doctor and setup name the running daemon\'s version, and tell an older daemon in front of an updated Codex to restart (#2038)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const executable = join(f.home, 'bin', 'codex-mock.js')
+  const { stateFile, mockServerScript } = mockCodexServer(f, 'codex_cli_rs/0.172.0 (synthetic)')
+  f.save(executable, mockServerScript)
+  writeFileSync(stateFile, JSON.stringify({ trusted: true }))
+  for (const [daemonAgent, daemon] of [['codex_cli_rs/0.167.0 (synthetic)', '0.167.0'], ['codex_cli_rs/0.169.0 (synthetic)', '0.169.0']]) {
+    const config = join(f.home, `daemon-${daemon}.json`)
+    writeFileSync(config, JSON.stringify({ log: join(f.home, `daemon-${daemon}.log`), loaded: [], status: 'idle', userAgent: daemonAgent }))
+    const env = { CODEX_MOCK_CONFIG: config }
+    const json = f.command(['--codex-doctor', '--codex-bin', executable, '--json'], undefined, env)
+    assert.equal(json.status, 0, json.stderr)
+    assert.deepEqual([JSON.parse(json.stdout).codexVersion, JSON.parse(json.stdout).daemonVersion], ['0.172.0', daemon])
+    for (const [lang, s] of [['en', EN], ['zh-TW', ZH_TW], ['zh-CN', ZH_CN]]) {
+      const plain = f.command(['--codex-doctor', '--codex-bin', executable, '--lang', lang], undefined, env)
+      const line = daemon === '0.167.0' ? s.localSummary.codexVersionRestart('0.167.0', '0.172.0', '0.169.0') : s.localSummary.codexVersionCurrent('0.169.0', '0.169.0')
+      assert.ok(line.includes('0.169.0'), line)
+      assert.ok(plain.stdout.split('\n').includes(line), `${lang} ${daemon}: ${plain.stdout}`)
+    }
+    const saved = { ...f.env }
+    Object.assign(f.env, env)
+    try {
+      const preview = setupAgent(f, '--lang', 'en', '--agent', 'codex', '--codex-bin', executable)
+      assert.equal(preview.status, 0, preview.stderr)
+      const said = daemon === '0.167.0' ? EN.setupSummary.codexRestart.replaceAll('{daemon}', '0.167.0').replaceAll('{version}', '0.172.0').replaceAll('{least}', '0.169.0')
+        : EN.setupSummary.codexCurrent.replaceAll('{version}', '0.169.0').replaceAll('{least}', '0.169.0')
+      assert.ok(preview.stdout.split('\n').some(one => one.startsWith('Codex: ') && one.endsWith(`; ${said}`)), preview.stdout)
+    } finally { for (const key of Object.keys(f.env)) delete f.env[key]; Object.assign(f.env, saved) }
+  }
+  // A daemon the probe cannot reach may still be an old one, so an updated program is not called current outright (codex_915).
+  const unreached = f.command(['--codex-doctor', '--codex-bin', executable, '--json'])
+  assert.deepEqual([JSON.parse(unreached.stdout).codexVersion, JSON.parse(unreached.stdout).daemonVersion], ['0.172.0', undefined])
+  for (const [lang, s] of [['en', EN], ['zh-TW', ZH_TW], ['zh-CN', ZH_CN]]) {
+    const plain = f.command(['--codex-doctor', '--codex-bin', executable, '--lang', lang])
+    assert.ok(plain.stdout.split('\n').includes(s.localSummary.codexVersionCurrentUnread('0.172.0', '0.169.0')), `${lang}: ${plain.stdout}`)
+    assert.ok(!plain.stdout.includes(s.localSummary.codexVersionCurrent('0.172.0', '0.169.0')), plain.stdout)
+  }
+  const preview = setupAgent(f, '--lang', 'en', '--agent', 'codex', '--codex-bin', executable)
+  const unread = EN.setupSummary.codexCurrentUnread.replaceAll('{version}', '0.172.0').replaceAll('{least}', '0.169.0')
+  assert.ok(preview.stdout.split('\n').some(one => one.startsWith('Codex: ') && one.endsWith(`; ${unread}`)), preview.stdout)
+}))
+
+// A first setup starts no Codex before the person's yes (#1806), so it names the version once it has applied (#2038, codex_912).
+test('a first Codex setup starts no Codex, and the trust step it prints names the version Codex gives (#2038)', () => fixture(f => {
+  // The stand-in Codex needs the hooks setup writes: set up once to learn them, then remove, so the next setup is a first one.
+  assert.equal(f.install('--apply').status, 0)
+  const executable = join(f.home, 'bin', 'codex-mock.js'), started = join(f.home, 'codex-started.log')
+  const { stateFile, mockServerScript } = mockCodexServer(f, 'codex_cli_rs/0.167.0 (synthetic)')
+  const [shebang, ...rest] = mockServerScript.split('\n')
+  f.save(executable, [shebang, `require('fs').appendFileSync(${JSON.stringify(started)}, process.argv.slice(2).join(' ') + '\\n');`, ...rest].join('\n'))
+  writeFileSync(stateFile, JSON.stringify({ trusted: false }))
+  assert.equal(f.command(['--codex-remove', '--agent', 'codex', '--json', '--apply']).status, 0)
+  assert.equal(existsSync(join(f.root, 'install-codex.json')), false)
+  const said = EN.setupSummary.codexOld.replaceAll('{version}', '0.167.0').replaceAll('{least}', '0.169.0')
+  const preview = setupAgent(f, '--lang', 'en', '--agent', 'codex', '--codex-bin', executable)
+  assert.equal(preview.status, 0, preview.stderr)
+  assert.ok(!preview.stdout.includes(said), preview.stdout)
+  assert.equal(existsSync(started), false, 'the preview started Codex')
+  const applied = setupAgent(f, '--lang', 'en', '--agent', 'codex', '--codex-bin', executable, '--apply')
+  assert.equal(applied.status, 0, applied.stderr)
+  assert.ok(!applied.stdout.includes(said), applied.stdout)
+  assert.equal(existsSync(started), false, 'the files-only apply started Codex')
+  assert.match(applied.stdout, /--codex-trust --codex-bin/)
+  const step = f.command(['--codex-trust', '--agent', 'codex', '--codex-bin', executable, '--lang', 'en'])
+  assert.equal(step.status, 0, step.stderr)
+  assert.ok(step.stdout.split('\n').includes(EN.localSummary.codexVersionOld('0.167.0', '0.169.0')), step.stdout)
+  const json = f.command(['--codex-trust', '--agent', 'codex', '--codex-bin', executable, '--json'])
+  assert.equal(JSON.parse(json.stdout).codexVersion, '0.167.0', json.stdout)
 }))
 
 test('--codex-doctor auto-discovers Codex on PATH and verifies hook trust', { skip: process.platform === 'win32' && 'Windows discovery requires native .exe' }, () => fixture(async f => {
