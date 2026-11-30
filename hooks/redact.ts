@@ -93,42 +93,67 @@ const USER_FLAG = /((?:^|\s)(?:-u|--user|--proxy-user)(?:[= ]+|(?<=-u)))(?:"[^"]
 // heuristic then reads the letters after them, so -p- and -p=abc stay as written (Greptile on #1805).
 const SSHPASS = new RegExp(`(\\bsshpass\\s+(?:-\\S+\\s+)*-p\\s*)(?:${VALUE})`, 'gi')
 const SHORT_P = /(?<=\s)(-p)("[^"\n]*(?:"|$)\S*|'[^'\n]*(?:'|$)\S*|[-=]*[^\s=-]\S*)/g
+// `approvalWords` turns each run of characters a shell may not split at into a mark while the patterns run: SPLIT_MARK where
+// PowerShell splits and a POSIX shell does not (a no-break space, a carriage return, the other kinds of white space), MARK
+// where neither does (a zero-width space, a bidi or other control mark). A mark may also stand between a secret's name and
+// its value.
+const MARK = '\ufffd'
+const SPLIT_MARK = '\ufffc'
+const ANY_MARK = '[\\ufffc\\ufffd]'
 // A secret's value that is not one plain quoted span is masked to the end of the line (#1805's round cap): two spans side by
 // side, a span with an escape in it or a word right after it, a quote inside an unquoted word, an unclosed quote, or an escape
 // (a backslash, or PowerShell's backtick) right before a space, which joins the next word to the secret. A pattern cannot tell
 // where a shell argument like that ends, so the card gives up the rest of the command instead. After a flag the quote or the
 // escaped space must be in its value's word; after `key:` or `password=` any later quote counts, since such a pair often sits
-// inside a quoted header or JSON, and an escaped space counts in the value's word. So does a mark (`approvalWords`) in the
-// value's word: a shell keeps it in the word, PowerShell may split there, so where the secret ends is not known either (#1805).
+// inside a quoted header or JSON, and an escaped space counts in the value's word. So does a mark in the value's word: one
+// shell keeps it in the word and another may split there, so where the secret ends is not known either (#1805).
 // The words after the secret could be kept by reading one shell argument whole (#2055).
 const PLAIN_SPAN = `(?:"[^"\\\\\`\\n]*"|'[^'\\\\\\n]*')(?:\\s|$)`
-const FLAG_START = `--(?:[\\w-]*-)?(?:password|passwd|pwd|pass|token|secret|api-?key|access-?key|private-?key|auth|credentials?|key)[= ]+|(?:^|(?<=\\s))(?:-u|--user|--proxy-user)(?:[= ]+|(?<=-u))|\\bsshpass\\s+(?:-\\S+\\s+)*-p\\s*|(?<=\\s)-p`
-const KEY_START = `[\\w-]{0,40}(?:key|secret|token|pass(?:word|wd)?|pwd|credentials?)["']?[ \\t]*[:=][ \\t]*`
+const SEPARATOR = `(?:[= ]|${ANY_MARK})+`
+const FLAG_START = `--(?:[\\w-]*-)?(?:password|passwd|pwd|pass|token|secret|api-?key|access-?key|private-?key|auth|credentials?|key)${SEPARATOR}|(?:^|(?<=\\s|${ANY_MARK}))(?:-u|--user|--proxy-user)(?:${SEPARATOR}|(?<=-u))|\\bsshpass(?:\\s|${ANY_MARK})+(?:-[^\\s\\ufffc\\ufffd]+(?:\\s|${ANY_MARK})+)*-p(?:\\s|${ANY_MARK})*|(?<=\\s|${ANY_MARK})-p`
+const KEY_START = `[\\w-]{0,40}(?:key|secret|token|pass(?:word|wd)?|pwd|credentials?)["']?(?:[ \\t]|${ANY_MARK})*[:=](?:[ \\t]|${ANY_MARK})*`
 // One word's characters up to its end: anything but white space, a quote or an escape, or an escape that is not before a space.
 const WORD_PART = `(?:[^\\s"'\\\\\`]|[\\\\\`](?!\\s))*`
 const ESCAPED_SPACE = `[\\\\\`]\\s`
-const MARK = '�'
-const UNCLEAR_SECRET = new RegExp(`(${FLAG_START})(?!${PLAIN_SPAN})(?=${WORD_PART}(?:["']|${ESCAPED_SPACE}|${MARK})).*$|(${KEY_START})(?!${PLAIN_SPAN})(?=.*["']|${WORD_PART}(?:${ESCAPED_SPACE}|${MARK})).*$`, 'i')
+const UNCLEAR_SECRET = new RegExp(`(${FLAG_START})(?!${PLAIN_SPAN})(?=${WORD_PART}(?:["']|${ESCAPED_SPACE}|${ANY_MARK})).*$|(${KEY_START})(?!${PLAIN_SPAN})(?=.*["']|${WORD_PART}(?:${ESCAPED_SPACE}|${ANY_MARK})).*$`, 'i')
+
+// A link's password (`scheme://user:password@host`) in a quoted span may hold a space, where `redact` stops: here it runs to
+// the last @ before the span's closing quote (QUOTED_LINK). Where that span holds an escape, never closes, or has a word right
+// after its closing quote, or where an unquoted link's user or password holds an escaped space or a quote, where the password
+// ends is not known, so when an @ follows, the card gives up the rest of the line (UNCLEAR_LINK_*), as for a secret above.
+const LINK = '\\b[a-z][a-z0-9+.-]{0,30}:\\/\\/'
+const IN_SPAN = '(?:(?!\\1)[^\\n])'
+const QUOTED_LINK = new RegExp(`(["'])(${IN_SPAN}*?${LINK}(?:(?!\\1)[^/?#@:\\n])*:)${IN_SPAN}*@`, 'gi')
+const UNCLEAR_LINK_QUOTED = new RegExp(`(["'])(${IN_SPAN}*?${LINK}(?:(?!\\1)[^/?#@:\\n])*:)(?=${IN_SPAN}*(?:[\\\\\`]|\\1\\S|$))(?=.*@).*$`, 'i')
+const UNCLEAR_LINK_BARE = new RegExp(`(?<!["'])(${LINK})(?=(?:[^\\s/?#@:"'\\\\\`]|[\\\\\`]\\s)*(?:[\\\\\`]\\s|:[^\\s@]*(?:[\\\\\`]\\s|["'])))(?=.*@).*$`, 'i')
 
 const maskCommand = (line: string, home: string, isWindows: boolean): string =>
-  redact(line.replace(UNCLEAR_SECRET, (_whole, flag: string | undefined, key: string | undefined) => `${flag ?? key ?? ''}${MASK}`), home, isWindows)
+  redact(line.replace(UNCLEAR_SECRET, (_whole, flag: string | undefined, key: string | undefined) => `${flag ?? key ?? ''}${MASK}`)
+    .replace(UNCLEAR_LINK_QUOTED, `$1$2${MASK}`)
+    .replace(UNCLEAR_LINK_BARE, `$1${MASK}`)
+    .replace(QUOTED_LINK, `$1$2${MASK}@`), home, isWindows)
     .replace(PASS_FLAG, `$1${MASK}`)
     .replace(USER_FLAG, `$1${MASK}`)
     .replace(SSHPASS, `$1${MASK}`)
     .replace(SHORT_P, (whole, flag: string, value: string) => value.startsWith('"') || value.startsWith("'") || /[A-Z0-9]/.test(value) || value.replace(/^[-=]+/, '').length >= 6 ? `${flag}${MASK}` : whole)
 
-// A shell splits a command at a space, a tab or a line break, and nowhere else: a control mark or any other kind of white
-// space (a zero-width or no-break space, a carriage return) is part of the word it sits in. Each run of them stays one mark
-// while the patterns run, so a secret that holds one is masked whole, or to the end of the line (#1805). A word of marks
-// alone (the carriage return of a Windows line break) is white space. PowerShell does split at a no-break space, so while a
-// mark is left, the card shows it as a space and the patterns run once more, and a secret after one is masked too.
-const MARKS = /�+/g
+// A POSIX shell splits a command at a space, a tab or a line break, and nowhere else. PowerShell also splits at a no-break
+// space, a carriage return, a form feed and the other kinds of white space, but not at a zero-width space or a control mark.
+// So the patterns run on each shell's reading: first with every mark inside its word, then with each SPLIT_MARK as a space,
+// then once more with every mark left as a space, which is how the card shows it. Each run only masks more, and a secret that
+// holds a mark is masked whole, or to the end of the line (#1805). A word of marks alone (the carriage return of a Windows line
+// break) is white space; a mark character already in the command counts as a MARK.
+const PS_SPACES = /[\r\v\f\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/g
+const SPLIT_MARKS = /\ufffc+/g
+const ANY_MARKS = /[\ufffc\ufffd]+/g
+const asSpaces = (line: string, marks: RegExp): string => line.replace(marks, ' ').replace(/ +/g, ' ').trim()
 
 export const approvalWords = (text: string, home: string, isWindows: boolean, max: number): string => {
-  const line = text.replace(/[\t\n]+/g, ' ').replace(CONTROLS, MARK).replace(/[^\S ]+/g, MARK).replace(/(?<=^| )�+(?= |$)/g, '')
-    .replace(/ +/g, ' ').trim().slice(0, 20000)
-  const masked = maskCommand(line, home, isWindows)
-  const shown = masked.includes(MARK) ? maskCommand(masked.replace(MARKS, ' ').replace(/ +/g, ' ').trim(), home, isWindows) : masked
+  const line = text.replace(/[\ufffc\ufffd]/g, MARK).replace(/[\t\n]+/g, ' ').replace(PS_SPACES, SPLIT_MARK).replace(CONTROLS, MARK)
+    .replace(/[^\S ]+/g, MARK).replace(/(?<=^| )[\ufffc\ufffd]+(?= |$)/g, '').replace(/ +/g, ' ').trim().slice(0, 20000)
+  const posix = maskCommand(line, home, isWindows)
+  const power = posix.includes(SPLIT_MARK) ? maskCommand(asSpaces(posix, SPLIT_MARKS), home, isWindows) : posix
+  const shown = power.includes(MARK) ? maskCommand(asSpaces(power, ANY_MARKS), home, isWindows) : power
 
   // The cut to `max` comes last, so a secret is never half cut into a shape the patterns no longer know.
   return shown.slice(0, max)

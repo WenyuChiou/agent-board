@@ -8988,6 +8988,40 @@ test('a Codex approval command masks a password that holds a zero-width or a no-
   assert.ok(readFileSync(f.progress, 'utf8').includes('Codex asks to run a command: mkdir -p build out\n'))
 }))
 
+test('a Codex approval command masks a password PowerShell reads between a no-break and a zero-width space, and a link password that holds a space (#1805)', () => fixture(f => {
+  f.install('--apply')
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  const zero = '\u200b'
+  const noBreak = '\u00a0'
+  // PowerShell splits at a no-break space and not at a zero-width space, a POSIX shell at neither, so each reading is masked.
+  // A link's password in quotes may hold a space; where its quoted span holds an escape or a word right after it, or an
+  // unquoted one holds an escaped space, where it ends is not known, so the card gives up the rest of the line.
+  for (const [command, leak, shown] of [
+    [`mysql --password${noBreak}Ab${zero}TailSecret937 synthetic_db`, 'TailSecret937', 'mysql --password •••'],
+    [`mysql --password${zero}Ab${noBreak}TailSecret937 synthetic_db`, 'TailSecret937', 'mysql --password •••'],
+    [`sshpass${zero}-p${zero}Ab9${zero}TailSecret937 ssh synthetic-host`, 'TailSecret937', 'sshpass -p •••'],
+    ['curl "https://synthetic:Pa1 PrivTail@example.test/x"', 'PrivTail', 'curl "https://•••@example.test/x"'],
+    ["curl 'https://synthetic:Pa1 PrivTail@example.test/x'", 'PrivTail', "curl 'https://•••@example.test/x'"],
+    ['curl "https://synthetic:Pa1\\" PrivTail@example.test/x"', 'PrivTail', 'curl "https://synthetic:•••'],
+    ["curl 'https://synthetic:Pa1'' PrivTail@example.test/x'", 'PrivTail', "curl 'https://synthetic:•••"],
+    ['curl "https://synthetic:Pa1 Priv"Tail@example.test/x', 'Priv', 'curl "https://synthetic:•••'],
+    ['curl https://synthetic:Pa1\\ PrivTail@example.test/x', 'PrivTail', 'curl https://•••'],
+  ]) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
+    const text = readFileSync(f.progress, 'utf8')
+    assert.ok(!text.includes(leak), command)
+    assert.ok(text.includes(`Codex asks to run a command: ${shown}\n`), command)
+  }
+  // A quoted link with no password, and one with a plain password, show as before.
+  for (const [command, shown] of [
+    ['curl "http://localhost:3000/api" -d mail=synthetic@example.test', 'curl "http://localhost:3000/api" -d mail=synthetic@example.test'],
+    ['curl "https://synthetic:Pa1@example.test/x"', 'curl "https://•••@example.test/x"'],
+  ]) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
+    assert.ok(readFileSync(f.progress, 'utf8').includes(`Codex asks to run a command: ${shown}\n`), command)
+  }
+}))
+
 test('a Codex approval command whose secret is not one plain quoted span is masked to the end of the line (#1798)', () => fixture(f => {
   f.install('--apply')
   assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
