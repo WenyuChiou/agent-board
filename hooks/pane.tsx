@@ -19,6 +19,7 @@ import type { Palette } from './palette'
 import { isLiveAsk, OLDER_SHOWN, questionHead, replyHint } from './view'
 import { latestMessage, messageStatus } from './message-status'
 import type { StatusMessage, StatusTone } from './message-status'
+import type { Message } from './messaging'
 import { barPieces, barRole, DEFAULT_BAR_STYLE } from './progress-bar'
 import type { BarStyle, Cell } from './progress-bar'
 import type { Focus, PrView, StepRef, TaskRow, Tone, View, ViewStep, WaitingItem } from './view'
@@ -105,7 +106,7 @@ export type PaneModel = {
   // The progress bar's style, from the board's settings file (#1085); absent means Ink.
   barStyle?: BarStyle
   // The messages the board sent, from the page's message store as the last look read it (#232); absent with no store.
-  messages?: readonly StatusMessage[]
+  messages?: readonly (StatusMessage & Pick<Message, 'to'>)[]
   s: Strings
 }
 
