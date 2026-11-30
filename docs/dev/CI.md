@@ -73,7 +73,9 @@ per-file times, so the file check only applies to serial parts.
 How many parts a job starts (#1917). The counts above (board 3 on Ubuntu and 13 on Windows, local exchange 2
 and 3, journeys 1 and 3) are the most a run starts, on every Node line. The planner writes the board, local
 exchange and journeys matrices itself (`partMatrices` in `scripts/ci-impact.mjs`), for the (system, Node)
-pairs the workflow gives it, so a part with no test file is never started. A full plan keeps every count. For
+pairs the workflow gives it, so a part with no test file is never started. A full plan keeps every count: test.yml
+takes its own lists then, not the base planner's matrices, so a pull request that changes a count runs with its own
+count at once (#1912). For
 each pair, a selection that includes a self-parted file keeps the count, since that file deals its tests into
 those parts; so does a selection with a file that has no time of its own in `tests/ci-test-times.json`, since
 its weight is only a guess. Otherwise the count is the smallest whose heaviest part, dealing the selected files

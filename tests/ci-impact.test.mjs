@@ -1269,16 +1269,18 @@ test('a pull request runs Node 22 on Ubuntu and Node 24 on Windows, and main, th
   // On a pull request the planner picks the plugin systems; an empty planner output falls through to both.
   assert.ok(text.includes(`plugin_os: \${{ ${onPr} && steps.plan.outputs.plugin_os || '["ubuntu-latest","windows-latest"]' }}`))
   assert.match(text, /plugin_os:'\["ubuntu-latest","windows-latest"\]'/)
+  // A full plan takes these lists as they are, not the base planner's matrices, so a pull request that changes a count
+  // runs with its own count at once (#1912).
   // The board job and the journeys take the same pairs, with the Windows sets in serial parts so each
   // keeps ten minutes: the board in thirteen (#1059, #1718, #1762, #1912), the journeys in three (#910, #1722). The Ubuntu board set runs in three
   // parts, since a part lasts about as long as its share of codex-local (#1130, #1764).
   const parts = (node, n, os = 'windows-latest') => Array.from({ length: n }, (_, i) => `{"os":"${os}","node":${node},"part":"${i + 1}/${n}"}`).join(',')
   const ubuntu = '{"os":"ubuntu-latest","node":22,"part":"1/1"}', ubuntu24 = '{"os":"ubuntu-latest","node":24,"part":"1/1"}'
-  assert.ok(text.includes(`board_matrix: \${{ steps.plan.outputs.board_matrix || (${onPr} && '[${parts(22, 3, 'ubuntu-latest')},${parts(24, 13)}]' || '[${parts(22, 3, 'ubuntu-latest')},${parts(24, 3, 'ubuntu-latest')},${parts(22, 13)},${parts(24, 13)}]') }}`))
-  assert.ok(text.includes(`journeys_matrix: \${{ steps.plan.outputs.journeys_matrix || (${onPr} && '[${ubuntu},${parts(24, 3)}]' || '[${ubuntu},${ubuntu24},${parts(22, 3)},${parts(24, 3)}]') }}`))
+  assert.ok(text.includes(`board_matrix: \${{ (steps.plan.outputs.full != 'true' && steps.plan.outputs.board_matrix) || (${onPr} && '[${parts(22, 3, 'ubuntu-latest')},${parts(24, 13)}]' || '[${parts(22, 3, 'ubuntu-latest')},${parts(24, 3, 'ubuntu-latest')},${parts(22, 13)},${parts(24, 13)}]') }}`))
+  assert.ok(text.includes(`journeys_matrix: \${{ (steps.plan.outputs.full != 'true' && steps.plan.outputs.journeys_matrix) || (${onPr} && '[${ubuntu},${parts(24, 3)}]' || '[${ubuntu},${ubuntu24},${parts(22, 3)},${parts(24, 3)}]') }}`))
   // The local exchange job runs in two parts on Ubuntu and three on Windows: with the Codex delivery tests the whole
   // Ubuntu run took 92-94% of ten minutes and each Windows part of two up to 67% on main (#1445).
-  assert.ok(text.includes(`messaging_matrix: \${{ steps.plan.outputs.messaging_matrix || (${onPr} && '[${parts(22, 2, 'ubuntu-latest')},${parts(24, 3)}]' || '[${parts(22, 2, 'ubuntu-latest')},${parts(24, 2, 'ubuntu-latest')},${parts(22, 3)},${parts(24, 3)}]') }}`))
+  assert.ok(text.includes(`messaging_matrix: \${{ (steps.plan.outputs.full != 'true' && steps.plan.outputs.messaging_matrix) || (${onPr} && '[${parts(22, 2, 'ubuntu-latest')},${parts(24, 3)}]' || '[${parts(22, 2, 'ubuntu-latest')},${parts(24, 2, 'ubuntu-latest')},${parts(22, 3)},${parts(24, 3)}]') }}`))
   for (const group of ['board', 'messaging', 'tooling', 'npm', 'journeys']) {
     const block = text.split('\n  ' + group + ':\n')[1]?.split(/\n  [\w-]+:\n/)[0]
     assert.ok(block, group)
@@ -1515,8 +1517,9 @@ test('a full plan starts today\'s parts, the same matrices test.yml keeps when t
     const full = selection(tests.board, { full: true, messaging: tests.messaging, journeys: tests.journeys })
     assert.deepEqual(partMatrices(full, tests, prPairs)[group], onPr, group)
     assert.deepEqual(partMatrices(full, tests, allPairs)[group], onMain, group)
-    // The planner's matrix comes first, and today's stand when it names none.
-    assert.ok(line.includes(`\${{ steps.plan.outputs.${group}_matrix || (`), group)
+    // The planner's matrix comes first on a selection, and today's stand on a full plan or when it names none, so a pull
+    // request that changes a count runs with its own count at once (#1912).
+    assert.ok(line.includes(`\${{ (steps.plan.outputs.full != 'true' && steps.plan.outputs.${group}_matrix) || (`), group)
   }
   // The planner is given the same pairs the other Node jobs run.
   const pairs = line => line.slice(line.indexOf('${{'))
