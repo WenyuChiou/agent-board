@@ -29,7 +29,7 @@ const FIVE_MB = 5 * 1024 * 1024
 
 // The age words the board uses (hooks/view.ts relativeTime), as one pattern and as minutes. The
 // pattern is built from the string table, so a reworded age changes this check with it and a
-// known failure here can only keep failing for hold:ask-list-at-scale (#347).
+// known failure here can only keep failing for #2071.
 const countOf = (say, sample) => say(sample).replace(String(sample), '\\d+')
 const AGE = new RegExp(`\\b(?:${[EN.justNow, EN.yesterday, countOf(EN.minutesAgo, 0), countOf(EN.hoursAgo, 0), countOf(EN.daysAgo, 1), countOf(EN.daysAgo, 2)].join('|')})(?![\\w-])`, 'g')
 const minutesOf = phrase => {
@@ -645,12 +645,12 @@ describe('L4 time and scale', () => {
       assert.equal(listed.length, waitingAsks)
       // The plain print, read before the holds: a missing "Waiting on you" fails plainly.
       const capped = section(shown)
-      // #269 (closed, folded into #347) expected all of these. They share one hold until it is built.
-      await knownFailure('hold:ask-list-at-scale', () => {
+      // #2071 (the waiting list at scale) expects all of these; they share its marker until it is built.
+      await knownFailure(2071, () => {
         const ages = everyone.join('\n').match(AGE) ?? []
         assert.ok(ages.length >= waitingAsks, `the waiting list shows ${ages.length} ages for ${waitingAsks} asks`)
       })
-      await knownFailure('hold:ask-list-at-scale', () => {
+      await knownFailure(2071, () => {
         // Newest batch first: the batch number never goes up from one ask to the next.
         const rounds = listed.map(ask => ask.round)
         assert.ok(rounds.every((round, at) => at === 0 || rounds[at - 1] >= round), `asks are not newest first (batch numbers in print order: ${rounds.slice(0, 12).join(' ')} ...)`)
@@ -659,8 +659,8 @@ describe('L4 time and scale', () => {
         assert.ok(minutes.every((one, at) => at === 0 || minutes[at - 1] <= one), `ages do not run from newest to oldest: ${minutes.join(' ')}`)
       })
       // The plain print stops at the cap, and says how to see the rest.
-      await knownFailure('hold:ask-list-at-scale', () => assert.ok(asksIn(capped).length <= ASK_LIST_CAP, `${asksIn(capped).length} asks printed under "${EN.sectionWaiting}", the cap is ${ASK_LIST_CAP}`))
-      await knownFailure('hold:ask-list-at-scale', () => assert.match(capped.join('\n'), /--all|show all/i, 'no "show all" in the waiting list'))
+      await knownFailure(2071, () => assert.ok(asksIn(capped).length <= ASK_LIST_CAP, `${asksIn(capped).length} asks printed under "${EN.sectionWaiting}", the cap is ${ASK_LIST_CAP}`))
+      await knownFailure(2071, () => assert.match(capped.join('\n'), /--all|show all/i, 'no "show all" in the waiting list'))
     } finally { await world.close() }
   })
 
