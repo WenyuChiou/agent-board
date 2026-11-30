@@ -300,8 +300,10 @@ test('the fold names a squash merge with no type before its number as unreadable
     // Each is named by its own number at the end, not by an issue its subject names first, so the two stay apart.
     { subject: 'Keep answers for #186 (#825)', paths: ['src/d.ts'] },
     { subject: 'Keep answers for #186 (#826)', paths: ['src/e.ts'] },
+    // A merge commit keeps the number after 'Merge pull request', though its branch name ends in brackets.
+    { subject: 'Merge pull request #596 from synthetic/feature(#123)', paths: ['src/f.ts'] },
   ]
-  assert.deepEqual(unreadableMerges(commits), ['#2042', '#7', '#825', '#826'])
+  assert.deepEqual(unreadableMerges(commits), ['#2042', '#7', '#825', '#826', '#596'])
 })
 
 test('the fold updates an existing version heading when run a second time after a late merge and folds late fragments', () => {

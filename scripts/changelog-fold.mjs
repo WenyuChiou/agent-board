@@ -105,8 +105,9 @@ export const unreadableMerges = (commits = []) => {
     // #2068), may be a fix or a feature the fold cannot see, so it is named too.
     const isUntyped = /\(#[1-9]\d*\)\s*$/.test(subject) && !typedSubject.test(subject)
     if (isFixOrFeat || isUntyped) {
-      // A squash merge's own number is the one in brackets at the end; its subject may name an issue before it (#2073).
-      const prMatch = subject.match(/\(#([1-9]\d*)\)\s*$/) ?? subject.match(/#([1-9]\d*)\b/)
+      // A merge commit's own number follows 'Merge pull request', and its branch name may end in '(#N)'; a squash merge's is
+      // the one in brackets at the end, after any issue its subject names (#2073).
+      const prMatch = subject.match(/^Merge\s+pull\s+request\s+#([1-9]\d*)\b/i) ?? subject.match(/\(#([1-9]\d*)\)\s*$/) ?? subject.match(/#([1-9]\d*)\b/)
       unreadable.push(prMatch ? `#${prMatch[1]}` : subject.trim())
     }
   }
