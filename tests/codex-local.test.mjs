@@ -8994,17 +8994,20 @@ test('a Codex approval command masks a password PowerShell reads between a no-br
   const zero = '\u200b'
   const noBreak = '\u00a0'
   // PowerShell splits at a no-break space and not at a zero-width space, a POSIX shell at neither, so each reading is masked.
-  // A link's password in quotes may hold a space; where its quoted span holds an escape or a word right after it, or an
-  // unquoted one holds an escaped space, where it ends is not known, so the card gives up the rest of the line.
+  // A link's password in quotes may hold a space. Where the part after `://` also holds a quote, an escape or white space
+  // elsewhere (quoted pieces side by side, an escaped or doubled quote, a word after the closing quote, an escaped space),
+  // or the scheme is long, the card gives up the rest of the line from `://` on.
   for (const [command, leak, shown] of [
     [`mysql --password${noBreak}Ab${zero}TailSecret937 synthetic_db`, 'TailSecret937', 'mysql --password •••'],
     [`mysql --password${zero}Ab${noBreak}TailSecret937 synthetic_db`, 'TailSecret937', 'mysql --password •••'],
     [`sshpass${zero}-p${zero}Ab9${zero}TailSecret937 ssh synthetic-host`, 'TailSecret937', 'sshpass -p •••'],
     ['curl "https://synthetic:Pa1 PrivTail@example.test/x"', 'PrivTail', 'curl "https://•••@example.test/x"'],
     ["curl 'https://synthetic:Pa1 PrivTail@example.test/x'", 'PrivTail', "curl 'https://•••@example.test/x'"],
-    ['curl "https://synthetic:Pa1\\" PrivTail@example.test/x"', 'PrivTail', 'curl "https://synthetic:•••'],
-    ["curl 'https://synthetic:Pa1'' PrivTail@example.test/x'", 'PrivTail', "curl 'https://synthetic:•••"],
-    ['curl "https://synthetic:Pa1 Priv"Tail@example.test/x', 'Priv', 'curl "https://synthetic:•••'],
+    ['curl "https://synthetic:Pa1\\" PrivTail@example.test/x"', 'PrivTail', 'curl "https://•••'],
+    ["curl 'https://synthetic:Pa1'' PrivTail@example.test/x'", 'PrivTail', "curl 'https://•••"],
+    ['curl "https://synthetic:Pa1 Priv"Tail@example.test/x', 'Priv', 'curl "https://•••'],
+    ['curl "https://u"ser":Head9 Tail9@example.test/x"', 'Tail9', 'curl "https://•••'],
+    ['client "abcdefghijklmnopqrstuvwxyz123456://u:Head9 Tail9@example.test/x"', 'Tail9', 'client "abcdefghijklmnopqrstuvwxyz123456://•••'],
     ['curl https://synthetic:Pa1\\ PrivTail@example.test/x', 'PrivTail', 'curl https://•••'],
   ]) {
     assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)

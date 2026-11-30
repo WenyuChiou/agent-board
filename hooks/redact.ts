@@ -117,21 +117,21 @@ const WORD_PART = `(?:[^\\s"'\\\\\`]|[\\\\\`](?!\\s))*`
 const ESCAPED_SPACE = `[\\\\\`]\\s`
 const UNCLEAR_SECRET = new RegExp(`(${FLAG_START})(?!${PLAIN_SPAN})(?=${WORD_PART}(?:["']|${ESCAPED_SPACE}|${ANY_MARK})).*$|(${KEY_START})(?!${PLAIN_SPAN})(?=.*["']|${WORD_PART}(?:${ESCAPED_SPACE}|${ANY_MARK})).*$`, 'i')
 
-// A link's password (`scheme://user:password@host`) in a quoted span may hold a space, where `redact` stops: here it runs to
-// the last @ before the span's closing quote (QUOTED_LINK). Where that span holds an escape, never closes, or has a word right
-// after its closing quote, or where an unquoted link's user or password holds an escaped space or a quote, where the password
-// ends is not known, so when an @ follows, the card gives up the rest of the line (UNCLEAR_LINK_*), as for a secret above.
+// A link's user and password (`scheme://user:password@host`) run, as curl reads a link, to the last @ before its first `/`,
+// `?` or `#`. In one quoted span the password may hold a space, where `redact` stops: QUOTED_LINK masks it up to the last @
+// before the span's closing quote. Where the part after `://` holds a colon, and a quote, an escape, white space or a mark
+// before an @, a shell may join or split the link in ways a pattern cannot follow (quoted pieces side by side, an escaped
+// quote, a word after a closing quote), so the card gives up the rest of the line from `://` on (UNCLEAR_LINK), as for a
+// secret above. It reads `://` alone, so a scheme of any length counts, and each lookahead reads the part once.
 const LINK = '\\b[a-z][a-z0-9+.-]{0,30}:\\/\\/'
 const IN_SPAN = '(?:(?!\\1)[^\\n])'
 const QUOTED_LINK = new RegExp(`(["'])(${IN_SPAN}*?${LINK}(?:(?!\\1)[^/?#@:\\n])*:)${IN_SPAN}*@`, 'gi')
-const UNCLEAR_LINK_QUOTED = new RegExp(`(["'])(${IN_SPAN}*?${LINK}(?:(?!\\1)[^/?#@:\\n])*:)(?=${IN_SPAN}*(?:[\\\\\`]|\\1\\S|$))(?=.*@).*$`, 'i')
-const UNCLEAR_LINK_BARE = new RegExp(`(?<!["'])(${LINK})(?=(?:[^\\s/?#@:"'\\\\\`]|[\\\\\`]\\s)*(?:[\\\\\`]\\s|:[^\\s@]*(?:[\\\\\`]\\s|["'])))(?=.*@).*$`, 'i')
+const UNCLEAR_LINK = new RegExp(`(:\\/\\/)(?=[^/?#:\\n]*:)(?=[^/?#\\n"'\\\\\`\\s\\ufffc\\ufffd]*["'\\\\\`\\s\\ufffc\\ufffd][^/?#\\n]*@).*$`)
 
 const maskCommand = (line: string, home: string, isWindows: boolean): string =>
   redact(line.replace(UNCLEAR_SECRET, (_whole, flag: string | undefined, key: string | undefined) => `${flag ?? key ?? ''}${MASK}`)
-    .replace(UNCLEAR_LINK_QUOTED, `$1$2${MASK}`)
-    .replace(UNCLEAR_LINK_BARE, `$1${MASK}`)
-    .replace(QUOTED_LINK, `$1$2${MASK}@`), home, isWindows)
+    .replace(QUOTED_LINK, `$1$2${MASK}@`)
+    .replace(UNCLEAR_LINK, `$1${MASK}`), home, isWindows)
     .replace(PASS_FLAG, `$1${MASK}`)
     .replace(USER_FLAG, `$1${MASK}`)
     .replace(SSHPASS, `$1${MASK}`)
