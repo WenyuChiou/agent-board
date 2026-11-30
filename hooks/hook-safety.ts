@@ -412,6 +412,8 @@ const run = async () => {
     input: JSON.stringify(payload), encoding: 'utf8', windowsHide: true, env: childEnv,
     timeout: remaining, killSignal: 'SIGKILL', maxBuffer: 1048576,
   })
+  // Grok's Stop hold says on stderr why it did not hold, or what it could not save: keep those fixed codes in the hook log (#1404).
+  if (agent === 'grok' && isWait) for (const code of [...new Set([...(result.stderr ?? '').matchAll(/[(（]([A-Z][A-Z0-9_]{2,63})[)）]/g)].map(match => match[1]))].slice(0, 3)) hookError(code)
   const hasContinue = text => {
     try { const parsed = JSON.parse(text); return Boolean(parsed && (parsed.decision === 'continue' || agent === 'grok' && parsed.decision === 'block') && typeof parsed.reason === 'string') }
     catch { return false }

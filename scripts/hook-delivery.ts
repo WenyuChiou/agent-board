@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync, unlinkSync } from 'node:fs'
 import { request } from 'node:http'
 import { join, posix } from 'node:path'
@@ -503,12 +504,14 @@ const GROK_HOLD_POLL_MS = 1000
 // Only a test process may shorten the poll, so a test that waits several polls runs in a fraction of the time.
 const grokHoldPollMs = (): number => process.env.AGENT_BOARD_TEST_PID && Number(process.env.AGENT_BOARD_GROK_HOLD_POLL_MS) > 0
   ? Math.min(Number(process.env.AGENT_BOARD_GROK_HOLD_POLL_MS), GROK_HOLD_POLL_MS) : GROK_HOLD_POLL_MS
-// Grok counts the hook's timeout from when it started the hook's shell; the worker counts from the start of the shell it runs
-// in, or its own, which a slow start can put later (#1404). The hold so ends this much before the worker's own count says.
+// Grok counts the hook's timeout from when it started the hook's shell; the hold reads that start from the process table, and
+// ends this much before Grok's count says, for the table's whole seconds and the last write (#1404).
 const GROK_SHELL_ALLOWANCE_MS = 60_000
 // A read of Grok's window list, the board's lock or progress.md can fail while another program replaces the file: the hold ends
 // only once this many polls in a row could not read one of them, and takes nothing in a poll that could not.
 const GROK_HOLD_MISSES = 3
+// The process table is read once, when a hold is about to start; a read that takes longer means no hold this Stop.
+const GROK_TABLE_TIMEOUT_MS = 10_000
 
 type MailboxMessage = NonNullable<Awaited<ReturnType<ReturnType<typeof hookMailbox>['turn']>>>
 
@@ -531,6 +534,64 @@ const grokWindows = (session: string, home: string, readLocal: (file: string) =>
   } catch { return null }
 }
 
+// Each process's parent and start time (ms, or null), read once when a hold is about to start; null when it could not be read.
+// A test process may give a file of `pid ppid startMs` lines instead, so a test pays no system read.
+type ProcessRow = { ppid: number; started: number | null }
+const processTable = (): Map<number, ProcessRow> | null => {
+  const rows = new Map<number, ProcessRow>()
+  const add = (pid: number, ppid: number, started: number | null): void => {
+    if (Number.isSafeInteger(pid) && pid > 0 && Number.isSafeInteger(ppid) && ppid >= 0) rows.set(pid, { ppid, started })
+  }
+  const options = { encoding: 'utf8' as const, timeout: GROK_TABLE_TIMEOUT_MS, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] as ['ignore', 'pipe', 'ignore'] }
+  try {
+    const seam = process.env.AGENT_BOARD_TEST_PID ? process.env.AGENT_BOARD_TEST_PROCESS_TABLE : undefined
+    if (seam) {
+      for (const line of readFileSync(seam, 'utf8').split(/\r?\n/)) {
+        const [pid, ppid, started] = line.trim().split(/\s+/).map(Number)
+        add(pid, ppid, Number.isFinite(started) ? started : null)
+      }
+    } else if (process.platform === 'win32') {
+      const shell = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+      const out = execFileSync(shell, ['-NoProfile', '-NonInteractive', '-Command',
+        'Get-CimInstance Win32_Process -ErrorAction Stop | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId) $(if ($_.CreationDate) { $_.CreationDate.ToFileTimeUtc() })" }'], options)
+      for (const line of out.split(/\r?\n/)) {
+        const [pid, ppid, filetime = ''] = line.trim().split(/\s+/)
+        add(Number(pid), Number(ppid), /^\d+$/.test(filetime) ? Number(BigInt(filetime) / 10000n - 11644473600000n) : null)
+      }
+    } else {
+      // Whole seconds since each start, so a start is taken a second early.
+      const now = Date.now()
+      const out = execFileSync('/bin/ps', ['-A', '-o', 'pid=,ppid=,etime='], { ...options, env: { ...process.env, LC_ALL: 'C' } })
+      for (const line of out.split('\n')) {
+        const [pid, ppid, etime = ''] = line.trim().split(/\s+/)
+        const at = /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/.exec(etime)
+        add(Number(pid), Number(ppid), at ? now - (((Number(at[1] ?? 0) * 24 + Number(at[2] ?? 0)) * 60 + Number(at[3])) * 60 + Number(at[4]) + 1) * 1000 : null)
+      }
+    }
+  } catch { return null }
+  return rows
+}
+
+// The window that started this hook: the first process above it, on the chain board script → hook worker → shell → Grok, that
+// Grok lists for the session, and the start of that process's child on the chain, the shell Grok started, which Grok counts its
+// timeout from. A hook cannot tell windows on one session apart by the list, but its own Grok is above it. On Windows each
+// parent must have started no later than its child, so a pid a later process reused ends the walk.
+const grokOwner = (listed: number[], table: Map<number, ProcessRow> | null): { pid: number; shellStarted: number | null } | null => {
+  const known = new Map<number, number>([[process.pid, process.ppid]])
+  const shellPid = Number(process.env.AGENT_BOARD_HOOK_PARENT)
+  if (Number.isSafeInteger(shellPid) && shellPid > 1) known.set(process.ppid, shellPid)
+  let child = process.pid
+  for (let step = 0; step < 8; step++) {
+    const parent = known.get(child) ?? table?.get(child)?.ppid
+    if (parent === undefined || !Number.isSafeInteger(parent) || parent <= 1) return null
+    const parentStarted = table?.get(parent)?.started, childStarted = table?.get(child)?.started
+    if (process.platform === 'win32' && parentStarted != null && childStarted != null && parentStarted > childStarted) return null
+    if (listed.includes(parent)) return { pid: parent, shellStarted: childStarted ?? (child === process.pid ? Math.floor(performance.timeOrigin) : null) }
+    child = parent
+  }
+  return null
+}
+
 // Whether the board's lock names a live process (loopback board, no ping: a closed page does not end the hold); null when the
 // lock could not be read, as between one board's stop and the next one's start.
 const boardState = (messages: string): boolean | null => {
@@ -549,7 +610,7 @@ export const deliverGrokStopHold = async (
   const files = ackClaimsFiles(root, messages, hash(`grok:${session}`), 'grok-acks')
   // The hook worker, and the shell Grok started it in, which the worker names (one older than this names none).
   const parents = [process.ppid, Number(process.env.AGENT_BOARD_HOOK_PARENT)].filter(pid => Number.isSafeInteger(pid) && pid > 1)
-  const end = Math.min(hookDeadline, (hookStarted ?? Date.now()) + hookTimeout('grok', 'StopHold') - GROK_SHELL_ALLOWANCE_MS)
+  let end = Math.min(hookDeadline, (hookStarted ?? Date.now()) + hookTimeout('grok', 'StopHold') - GROK_SHELL_ALLOWANCE_MS)
   let lastIssue: string | null = null
   const reportMailbox = (mailbox: ReturnType<typeof hookMailbox> | undefined, setupError: string | null = null, dedupe = true): void => {
     const issue = mailbox?.hasDeferred ? 'DEFERRED' : (mailbox?.error ?? setupError)
@@ -615,38 +676,41 @@ export const deliverGrokStopHold = async (
   }
 
   if (end - Date.now() < STEP_END_MIN_MS) return false
+  // A hook whose shell or worker has gone must not take a message nobody can receive.
+  if (!parents.every(isAlive)) return false
   const first = await take()
   if (first.message !== null && first.box !== undefined) return await handOver(first.message, first.box)
   // A Stop that ends a turn a hold continued takes an answer already queued, but never holds: until the next prompt the row
   // still shows the question that turn just answered, so holding would keep Grok waiting on an answered question (live, #1404).
-  if (raw.stopHookActive === true || raw.stop_hook_active === true || first.box === undefined || first.box.hasNoFolder) return false
+  if (raw.stopHookActive === true || raw.stop_hook_active === true) return false
   if (questionState(progress, session, readLocal, hash, 'grok') !== true) return false
-  // Only a Stop that finds a question waiting, with a board running and Grok's window open, holds. The windows listed for the
-  // session now are the ones it holds for: a hook cannot tell which of two windows on one session started it, so the hold ends
-  // once any of them has left the list or ended, and never waits on another window's process after its own has gone.
-  const isBoardUp = boardState(messages) === true
-  const windows = grokWindows(session, home, readLocal) ?? []
-  if (!isBoardUp || windows.length === 0) {
-    // A question waits and nothing holds it, so the answer waits for the session's next end_turn Stop: say why.
-    process.stderr.write(`${s.localAgentMailboxFailed(isBoardUp ? 'GROK_HOLD_NO_WINDOW' : 'GROK_HOLD_NO_BOARD')}\n`)
-    return false
-  }
+  // Only a Stop that finds a question waiting, with a board running and its own Grok window open, holds; one that does not says
+  // why (the hook worker keeps the code in the hook log).
+  const decline = (code: string): false => { process.stderr.write(`${s.localAgentMailboxFailed(code)}\n`); return false }
+  if (first.box === undefined || first.box.hasNoFolder || boardState(messages) !== true) return decline('GROK_HOLD_NO_BOARD')
+  const owner = grokOwner(grokWindows(session, home, readLocal) ?? [], processTable())
+  if (owner === null) return decline('GROK_HOLD_NO_WINDOW')
+  if (owner.shellStarted !== null) end = Math.min(end, owner.shellStarted + hookTimeout('grok', 'StopHold') - GROK_SHELL_ALLOWANCE_MS)
   const pollMs = grokHoldPollMs()
-  for (let poll = 1, misses = 0; ; poll++) {
+  for (let poll = 1, misses = 0, rowMisses = 0; ; poll++) {
     await new Promise(done => setTimeout(done, Math.min(pollMs, Math.max(0, end - STEP_END_MIN_MS - Date.now()))))
     if (end - Date.now() < STEP_END_MIN_MS) return false
-    // A hook killed with its worker or its shell must not take a message nobody can receive.
-    if (!parents.every(isAlive)) return false
+    // A hook killed with its worker or its shell, or whose Grok has gone, must not take a message nobody can receive.
+    if (!parents.every(isAlive) || !isAlive(owner.pid)) return false
     const listed = grokWindows(session, home, readLocal)
     const board = boardState(messages)
-    // Every fifth poll: a row no longer waiting on the person (answered in Grok itself, say) ends the hold.
-    const question = poll % 5 === 0 ? questionState(progress, session, readLocal, hash, 'grok') : true
-    if ((listed !== null && !windows.every(pid => listed.includes(pid))) || board === false || question === false) return false
-    if (listed === null || board === null || question === null) {
+    // Every fifth poll, and every poll after one that could not read it: a row no longer waiting on the person (answered in Grok
+    // itself, say) ends the hold, and so do three unreadable reads in a row.
+    const isRowRead = poll % 5 === 0 || rowMisses > 0
+    const question = isRowRead ? questionState(progress, session, readLocal, hash, 'grok') : true
+    if ((listed !== null && !listed.includes(owner.pid)) || board === false || question === false) return false
+    if (question === null) { if (++rowMisses >= GROK_HOLD_MISSES) return false } else if (isRowRead) rowMisses = 0
+    if (listed === null || board === null) {
       if (++misses >= GROK_HOLD_MISSES) return false
       continue
     }
     misses = 0
+    if (question === null) continue
     const next = await take()
     if (next.message !== null && next.box !== undefined) return await handOver(next.message, next.box)
   }
