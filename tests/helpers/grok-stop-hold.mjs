@@ -32,7 +32,8 @@ export const sleep = ms => new Promise(done => setTimeout(done, ms))
 // A stand-in for the shell Grok starts each hook in: it starts the worker with its own stdio and waits for it.
 const SHELL = "const c = require('node:child_process').spawn(process.execPath, JSON.parse(process.env.AGENT_BOARD_TEST_ARGV), { stdio: 'inherit', windowsHide: true }); c.on('exit', code => process.exit(code ?? 1))"
 // A stand-in Grok that starts the shell stand-in, so the chain Grok → shell → hook worker → board script is real.
-const GROK = "const c = require('node:child_process').spawn(process.execPath, ['-e', process.env.AGENT_BOARD_TEST_SHELL], { stdio: 'inherit', windowsHide: true }); c.on('exit', code => process.exit(code ?? 1))"
+// It enters its shell's row itself (`shellPid grokPid start`), from its own spawn, so the row is a record of who started the shell.
+const GROK = "const c = require('node:child_process').spawn(process.execPath, ['-e', process.env.AGENT_BOARD_TEST_SHELL], { stdio: 'inherit', windowsHide: true }); const t = process.env.AGENT_BOARD_TEST_PROCESS_TABLE; if (t) require('node:fs').appendFileSync(t, c.pid + ' ' + process.pid + ' ' + Date.now() + '\\n'); c.on('exit', code => process.exit(code ?? 1))"
 // A process that has ended, for a pid that names nothing alive.
 export const endedPid = async () => {
   const child = spawn(process.execPath, ['-e', ''], { stdio: 'ignore', windowsHide: true })
@@ -76,12 +77,31 @@ export const fixture = async fn => {
     addProcess(process.pid, process.pid)
     // Grok's list of open windows, as Grok writes it (live): by default this test process stands in for Grok; one entry per
     // pid given, none for null.
-    const openWindow = (...pids) => {
+    let windows = []
+    const writeWindows = () => {
       mkdirSync(env.GROK_HOME, { recursive: true })
-      const listed = pids.length === 0 ? [process.pid] : pids.filter(pid => pid !== null)
-      writeFileSync(join(env.GROK_HOME, 'active_sessions.json'), JSON.stringify(listed.map(pid => ({ session_id: session, pid, cwd: home, opened_at: new Date().toISOString() }))))
+      writeFileSync(join(env.GROK_HOME, 'active_sessions.json'), JSON.stringify(windows.map(pid => ({ session_id: session, pid, cwd: home, opened_at: new Date().toISOString() }))))
     }
+    const openWindow = (...pids) => {
+      windows = pids.length === 0 ? [process.pid] : pids.filter(pid => pid !== null)
+      writeWindows()
+    }
+    // One more window on the list, the others kept.
+    const addWindow = pid => { windows = [...windows, pid]; writeWindows() }
     openWindow()
+    // Waits until a stand-in Grok has entered the row of the shell it started, and returns that shell's pid.
+    const shellOf = async grok => {
+      const until = Date.now() + 10000
+      for (;;) {
+        const row = readFileSync(env.AGENT_BOARD_TEST_PROCESS_TABLE, 'utf8').split(/\r?\n/).map(line => line.trim().split(/\s+/).map(Number)).find(([pid, ppid]) => ppid === grok.pid && pid !== grok.pid)
+        if (row) return row[0]
+        if (Date.now() > until) throw new Error('the stand-in Grok never entered its shell')
+        await sleep(20)
+      }
+    }
+    // The file a gated worker waits for before it runs the board script (F5): lets a test end a Grok before the gate runs.
+    const goFile = join(home, 'go')
+    const go = () => writeFileSync(goFile, '')
     const directory = tsMod.defaultMessagesDirectory(progress, home, env, process.platform)
     const ownerHash = tsMod.sha256(`grok:${session}`)
     const input = fields => JSON.stringify({ sessionId: session, hook_event_name: 'Stop', reason: 'end_turn', stopHookActive: false, lastAssistantMessage: 'Blue or green?', cwd: home, ...fields })
@@ -90,7 +110,7 @@ export const fixture = async fn => {
     // The hold as setup installs it (#1886): the hook worker in front of the board script, which writes the block to Grok and
     // only then accepts it. `preload` is CommonJS code run first in the worker (`isWorker`) and the board script (`isScript`).
     const hooked = join(root, 'hooked-board.mjs'), worker = join(root, 'agent-board-hook.mjs'), preloadFile = join(home, 'hook-preload.cjs')
-    const workerArgs = (event, deadlineMs, preload) => {
+    const workerArgs = (event, deadlineMs, preload, gated) => {
       if (!existsSync(worker)) {
         writeFileSync(hooked, `globalThis.AGENT_BOARD = ${JSON.stringify({ hookVersion: tsMod.HOOK_VERSION, path: progress, codexRoot: root, lang: 'en' })}
 ${readFileSync(script, 'utf8')}`)
@@ -101,17 +121,18 @@ const same = (a, b) => typeof a === 'string' && path.resolve(a).toLowerCase() ==
 const isWorker = same(process.argv[1], ${JSON.stringify(worker)})
 const isScript = same(process.argv[1], ${JSON.stringify(hooked)}) && !process.argv.includes('--mailbox')
 ${preload}
+${gated ? `if (isScript) { const wait = new Int32Array(new SharedArrayBuffer(4)); while (!fs.existsSync(${JSON.stringify(goFile)})) Atomics.wait(wait, 0, 0, 20) }` : ''}
 `)
       return [worker, '--hook-version', String(tsMod.HOOK_VERSION), '--hook-event', event, '--hook-deadline', String(Date.now() + deadlineMs), ...boardArgs(event)]
     }
     // `how`: { worker: true } runs it through the hook worker; { shell: true } also starts the worker from a stand-in for the
     // shell Grok runs each hook in, which the test can kill (`child`), and enters that shell's row under `shellParent` (this test
     // process unless given) with its start (`shellStarted`), or no row with `row: false`; { grok: true } starts the shell from a
-    // stand-in Grok (`child`), which it lists as the session's window. A run straight to the board script names this test
+    // stand-in Grok (`child`), which enters its shell's row itself and which it adds to the session's window list unless `listed: false` (a headless Grok); `gated: true` makes the board script wait for `f.go()`. A run straight to the board script names this test
     // process as its shell, unless `extraEnv` names another (or '' for none, as a worker older than #1404 does).
     const run = (event, fields = {}, deadlineMs = 6000, extraEnv = {}, how = {}) => {
       const isWorker = how.worker === true || how.shell === true || how.grok === true
-      const argv = isWorker ? workerArgs(event, deadlineMs, how.preload ?? '')
+      const argv = isWorker ? workerArgs(event, deadlineMs, how.preload ?? '', how.gated === true)
         : [script, ...boardArgs(event), '--hook-deadline', String(Date.now() + deadlineMs)]
       const options = [extraEnv.NODE_OPTIONS ?? process.env.NODE_OPTIONS ?? '', isWorker ? `--require ${JSON.stringify(preloadFile)}` : ''].join(' ').trim()
       const runEnv = { ...env, ...(isWorker ? {} : { AGENT_BOARD_HOOK_PARENT: String(process.pid) }), ...extraEnv, ...(options === '' ? {} : { NODE_OPTIONS: options }), AGENT_BOARD_TEST_ARGV: JSON.stringify(argv), AGENT_BOARD_TEST_SHELL: SHELL }
@@ -120,7 +141,11 @@ ${preload}
       children.add(child)
       // Written before the started process has loaded, so the hold, three processes further down, reads it.
       if (how.shell === true && how.row !== false) addProcess(child.pid, how.shellParent ?? process.pid, how.shellStarted)
-      if (how.grok === true) openWindow(child.pid)
+      if (how.grok === true) {
+        // The stand-in Grok's own row; its shell's row is entered by the stand-in itself. Real rows (a table named '') are the system's.
+        if (runEnv.AGENT_BOARD_TEST_PROCESS_TABLE === env.AGENT_BOARD_TEST_PROCESS_TABLE) addProcess(child.pid, process.pid)
+        if (how.listed !== false) addWindow(child.pid)
+      }
       const done = new Promise((resolve, reject) => {
         let stdout = '', stderr = ''
         child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8')
@@ -139,27 +164,46 @@ ${preload}
     const startBoard = async (opts = {}) => {
       const token = `synth-token-${servers.length}`
       let store = tsMod.enrollMailbox(opts.store ?? { messages: [] }, 'grok', session, 'CLI', Date.now(), 43_200_000)
-      const calls = []
+      const calls = [], requests = [], log = [], looking = []
+      let busy = Promise.resolve()
+      const handle = async (req, res, text, gone) => {
+        const action = req.url.slice('/api/messages/'.length)
+        try {
+          const body = JSON.parse(text || '{}')
+          calls.push(action)
+          const entry = { action, askedAt: Date.now(), actedAt: null, repliedAt: null, askerGone: null }
+          log.push(entry)
+          const override = await opts.onAction?.(action, body)
+          if (override) { res.writeHead(override.status, { 'content-type': 'application/json' }); return res.end(JSON.stringify(override.body)) }
+          // A test's function run inside the board's handling of the next look at the mailbox (F6).
+          if (action === 'mailbox-turn') await looking.shift()?.()
+          // A busy board: the act itself comes this many ms after the request is taken up (F4).
+          const slow = opts.actDelay?.(action) ?? 0
+          if (slow > 0) await new Promise(done => setTimeout(done, slow))
+          const out = tsMod.mailboxAction(store, action, body, Date.now())
+          store = out.state
+          entry.actedAt = Date.now()
+          // Runs after the board acted and before it answers: where a hook can be killed with the board's change made.
+          opts.beforeReply?.(action, out.result)
+          // A board slow to answer: the change is made, and the reply comes this many ms later.
+          const late = opts.replyDelay?.(action, out.result) ?? 0
+          if (late > 0) await new Promise(done => setTimeout(done, late))
+          entry.repliedAt = Date.now()
+          entry.askerGone = gone() || res.socket?.destroyed === true
+          res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(out.result))
+        } catch (error) { try { res.writeHead(409, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: error.message })) } catch {} }
+      }
       const server = createServer((req, res) => {
+        requests.push({ path: req.url, at: Date.now() })
         if (req.headers['x-board-token'] !== token) { res.writeHead(403); return res.end('{}') }
-        const action = req.url?.slice('/api/messages/'.length) ?? ''
-        let text = ''
+        if (!req.url?.startsWith('/api/messages/')) { res.writeHead(404); return res.end('{}') }
+        let text = '', gone = false
+        req.socket.on('close', () => { gone = true })
         req.on('data', chunk => { text += chunk })
-        req.on('end', async () => {
-          try {
-            const body = JSON.parse(text || '{}')
-            calls.push(action)
-            const override = await opts.onAction?.(action, body)
-            if (override) { res.writeHead(override.status, { 'content-type': 'application/json' }); return res.end(JSON.stringify(override.body)) }
-            const out = tsMod.mailboxAction(store, action, body, Date.now())
-            store = out.state
-            // Runs after the board acted and before it answers: where a hook can be killed with the board's change made.
-            opts.beforeReply?.(action, out.result)
-            // A board slow to answer: the change is made, and the reply comes this many ms later.
-            const late = opts.replyDelay?.(action, out.result) ?? 0
-            if (late > 0) await new Promise(done => setTimeout(done, late))
-            res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(out.result))
-          } catch (error) { try { res.writeHead(409, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: error.message })) } catch {} }
+        req.on('end', () => {
+          // `serial`: one request at a time, in the order they came.
+          if (opts.serial === true) busy = busy.then(() => handle(req, res, text, () => gone))
+          else handle(req, res, text, () => gone)
         })
       })
       await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
@@ -170,8 +214,16 @@ ${preload}
         writeFileSync(join(directory, 'server.owner'), JSON.stringify({ pid: process.pid, url: `http://127.0.0.1:${server.address().port}/?t=${token}` }))
       }
       point()
+      // F2: the board stops: its server closes and its lock and owner files go; the store stays for `queue` and the next board.
+      const stop = async () => {
+        await new Promise(resolve => { server.close(resolve); server.closeAllConnections?.() })
+        rmSync(join(directory, 'server.lock'), { force: true })
+        rmSync(join(directory, 'server.owner'), { force: true })
+      }
+      // F6: runs `fn` inside the board's handling of the next `mailbox-turn`; resolves once it has run.
+      const atLook = fn => new Promise(resolve => { looking.push(async () => { await fn(); resolve() }) })
       return {
-        point, calls,
+        point, calls, requests, log, stop, atLook,
         get store() { return store },
         set store(next) { store = next },
         queue: (id, text = 'Blue please') => {
@@ -181,7 +233,7 @@ ${preload}
         one: id => store.messages.find(message => message.id === id),
       }
     }
-    await fn({ home, root, script, progress, directory, env, ownerHash, run, writeWaitingBlock, startBoard, input, openWindow, children, addProcess })
+    await fn({ home, root, script, progress, directory, env, ownerHash, run, writeWaitingBlock, startBoard, input, openWindow, addWindow, shellOf, go, children, addProcess })
   } finally {
     for (const child of children) { try { child.kill('SIGKILL') } catch {} }
     for (const server of servers) { try { await new Promise(resolve => { server.close(resolve); server.closeAllConnections?.() }) } catch {} }
