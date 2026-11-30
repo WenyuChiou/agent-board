@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { session, tsMod, sleep, fixture, claimsFile, savedClaims, holding, unlinkFails, endedPid, standIn, killed } from './helpers/grok-stop-hold.mjs'
+import { session, tsMod, sleep, fixture, claimsFile, savedClaims, holding, unlinkFails, endedPid, standIn, killed, hookLog, looks } from './helpers/grok-stop-hold.mjs'
 
 // Grok Build's Stop hold (#1404): restarts, killed hooks, a refused acceptance, saved ACK codes, and where a hold ends: Grok's
 // list of open windows, a Grok that has gone, /quit and a late start.
@@ -125,10 +125,11 @@ test('grok spent code that cannot be removed is reported', () => fixture(async f
   assert.equal(JSON.parse((await f.run('StopHold')).stdout.trim()).decision, 'block')
   const saved = readFileSync(claimsFile(f), 'utf8')
   assert.equal(JSON.parse(saved).claims.length, 1)
-  // Removing the file that holds the spent code fails (the outside fault, injected), so the code is still there.
-  const res = await f.run('StopHold', { stopHookActive: true, lastAssistantMessage: 'No acknowledgement.' }, 6000, unlinkFails(claimsFile(f)))
+  // Removing the file that holds the spent code fails (the outside fault, injected), so the code is still there; the hook worker
+  // keeps the code in the hook log.
+  const res = await f.run('StopHold', { stopHookActive: true, lastAssistantMessage: 'No acknowledgement.' }, 6000, unlinkFails(claimsFile(f)), { worker: true })
   assert.equal(res.status, 0, res.stderr)
-  assert.match(res.stderr, /ACK_CLAIM_UNSAVED/)
+  assert.match(hookLog(f), /ACK_CLAIM_UNSAVED/)
   assert.equal(readFileSync(claimsFile(f), 'utf8'), saved)
 }))
 
@@ -154,11 +155,11 @@ test('grok acceptance the board refuses is reported', () => fixture(async f => {
   f.writeWaitingBlock()
   const board = await f.startBoard({ onAction: action => action === 'mailbox-accept' ? { status: 500, body: { error: 'ACCEPT_FAIL_TEST' } } : undefined })
   board.queue('m-refused', 'Refused acceptance')
-  const res = await f.run('StopHold')
+  const res = await f.run('StopHold', {}, 6000, {}, { worker: true })
   assert.equal(res.status, 0, res.stderr)
   assert.match(JSON.parse(res.stdout.trim()).reason, /Refused acceptance/)
-  // Grok has the answer but the board did not record the hand-over, so it reads Unsure after its lease: the hook says why.
-  assert.match(res.stderr, /mailbox failed \(ACCEPT_FAIL_TEST\)/)
+  // Grok has the answer but the board did not record the hand-over, so it reads Unsure after its lease: the worker logs why.
+  assert.match(hookLog(f), /HOOK_ACCEPT_FAILED/)
   assert.notEqual(board.one('m-refused').status, 'accepted')
 }))
 
@@ -188,63 +189,52 @@ test('grok session-end Stop keeps a queued answer', () => fixture(async f => {
 test('grok hold ends when Grok is gone and its hook worker lives', () => fixture(async f => {
   f.writeWaitingBlock()
   const board = await f.startBoard()
-  // A stand-in Grok, named by the window list; this test process plays the hook worker, which lives on.
-  const grok = await standIn(f)
-  f.openWindow(grok.pid)
-  const first = f.run('StopHold', {}, 9000)
-  await holding(board)
+  // The chain as Grok runs it, a stand-in Grok → shell → hook worker → board script, and the system's own process table: the
+  // hold finds its Grok above it.
+  const real = { AGENT_BOARD_TEST_PROCESS_TABLE: '' }
+  const first = f.run('StopHold', {}, 15000, real, { grok: true })
+  await holding(board, 12000)
   board.queue('m-alive', 'While Grok runs')
   assert.match(JSON.parse((await first).stdout.trim()).reason, /While Grok runs/)
-  const hold = f.run('StopHold', {}, 9000)
-  await holding(board)
-  await killed(grok)
+  // Grok goes; its shell and the hook worker live on, and the hold ends at its next check.
+  const hold = f.run('StopHold', {}, 15000, real, { grok: true })
+  await holding(board, 12000)
+  await killed(hold.child)
   const started = Date.now()
   const res = await hold
-  assert.equal(res.status, 0, res.stderr)
   assert.equal(res.stdout, '')
-  assert.ok(Date.now() - started < 3500)
+  assert.ok(Date.now() - started < 4000)
   board.queue('m-gone')
   await sleep(300)
   assert.equal(board.one('m-gone').status, 'queued')
 }))
 
-test('grok hold with two windows listed for its session ends when one Grok has gone', () => fixture(async f => {
+test('grok hold whose own Grok has gone never holds for another window on its session', () => fixture(async f => {
   f.writeWaitingBlock()
   const board = await f.startBoard()
-  // Two windows on one session: this test process stands in for the first, a stand-in Grok for the second. A hook cannot tell
-  // which window started it, so the hook of the second must not go on waiting on the first window's live process.
-  const grok = await standIn(f)
-  f.openWindow(process.pid, grok.pid)
-  const hold = f.run('StopHold', {}, 9000)
-  await holding(board)
-  await killed(grok)
-  const started = Date.now()
-  const res = await hold
-  assert.equal(res.status, 0, res.stderr)
+  // Two windows on one session: the one whose shell runs this hook has ended (its entry left behind), the other lives.
+  const gone = await endedPid(), other = await standIn(f)
+  f.openWindow(gone, other.pid)
+  const before = looks(board)
+  const res = await f.run('StopHold', {}, 9000, {}, { shell: true, shellParent: gone })
   assert.equal(res.stdout, '')
-  assert.ok(Date.now() - started < 3500)
-  board.queue('m-other-window')
-  await sleep(300)
-  assert.equal(board.one('m-other-window').status, 'queued')
+  // It looked once, held for nobody, and logged why.
+  assert.equal(looks(board) - before, 1)
+  assert.match(hookLog(f), /GROK_HOLD_NO_WINDOW/)
 }))
 
-test('grok hold ends when a window it holds for leaves the list while another stays', () => fixture(async f => {
+test('grok hold goes on when another window on its session leaves the list', () => fixture(async f => {
   f.writeWaitingBlock()
   const board = await f.startBoard()
-  const grok = await standIn(f)
-  f.openWindow(process.pid, grok.pid)
+  const other = await standIn(f)
+  f.openWindow(process.pid, other.pid)
   const hold = f.run('StopHold', {}, 9000)
   await holding(board)
-  // One of the two windows is closed and Grok takes it off its list; the other stays open, and both processes live.
-  f.openWindow(grok.pid)
-  const started = Date.now()
-  const res = await hold
-  assert.equal(res.status, 0, res.stderr)
-  assert.equal(res.stdout, '')
-  assert.ok(Date.now() - started < 3500)
-  board.queue('m-left')
-  await sleep(300)
-  assert.equal(board.one('m-left').status, 'queued')
+  // The other window is closed and Grok takes it off its list; the hold's own window stays.
+  f.openWindow(process.pid)
+  await holding(board)
+  board.queue('m-stays', 'Own window stays')
+  assert.match(JSON.parse((await hold).stdout.trim()).reason, /Own window stays/)
 }))
 
 test('grok hold is not stopped by the entry of a window that has ended', () => fixture(async f => {
@@ -267,29 +257,44 @@ test('grok run with no open window takes a queued answer but never holds', () =>
   const taken = await f.run('StopHold')
   assert.match(JSON.parse(taken.stdout.trim()).reason, /Answer for a single run/)
   // A hold looks at the mailbox every poll until its deadline; this run looks once and leaves.
-  const looks = () => board.calls.filter(one => one === 'mailbox-turn').length
-  const before = looks()
-  const idle = await f.run('StopHold', {}, 9000)
+  const before = looks(board)
+  const idle = await f.run('StopHold', {}, 9000, {}, { worker: true })
   assert.equal(idle.status, 0, idle.stderr)
   assert.equal(idle.stdout, '')
-  assert.equal(looks() - before, 1, 'no hold')
-  // The question waits and nothing holds it: the hook says why.
-  assert.match(idle.stderr, /GROK_HOLD_NO_WINDOW/)
+  assert.equal(looks(board) - before, 1, 'no hold')
+  // The question waits and nothing holds it: the hook log says why.
+  assert.match(hookLog(f), /GROK_HOLD_NO_WINDOW/)
 }))
 
 test('grok hold whose shell started late ends before Grok stops it', () => fixture(async f => {
   f.writeWaitingBlock()
   const board = await f.startBoard()
-  // Grok counts its timeout from when it started the hook's shell, which a slow start passes on as --hook-started. Counted
-  // from there, Grok's timeout is about 4 s away, while the deadline the hold was given is 20 s away.
+  // Grok counts its timeout from when it started the hook's shell, which the hold reads from the process table; the hook worker
+  // starts later and stamps its own start. Counted from the shell, Grok's timeout is about 4.5 s away, while the deadline the
+  // hold was given is 20 s away.
   const started = Date.now()
-  const hold = f.run('StopHold', {}, 20000, {}, { started: started - tsMod.hookTimeout('grok', 'StopHold') + 60_000 + 4000 })
+  const hold = f.run('StopHold', {}, 20000, {}, { shell: true, shellStarted: started - tsMod.hookTimeout('grok', 'StopHold') + 60_000 + 4500 })
   const res = await hold
   assert.equal(res.status, 0, res.stderr)
   assert.equal(res.stdout, '')
   assert.ok(board.calls.filter(one => one === 'mailbox-turn').length >= 2, 'it held')
-  assert.ok(Date.now() - started < 7000, 'ended by the shell start, not by the deadline it was given')
+  assert.ok(Date.now() - started < 8000, 'ended by the shell start, not by the deadline it was given')
   board.queue('m-late-start')
   await sleep(300)
   assert.equal(board.one('m-late-start').status, 'queued')
+}))
+
+test('grok hold ends after three reads of its row that fail', () => fixture(async f => {
+  f.writeWaitingBlock()
+  const board = await f.startBoard()
+  const hold = f.run('StopHold', {}, 12000)
+  await holding(board)
+  // progress.md cannot be read (a folder stands where it was): the hold reads the row at each check from the first miss on.
+  rmSync(f.progress)
+  mkdirSync(f.progress)
+  const started = Date.now()
+  const res = await hold
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.stdout, '')
+  assert.ok(Date.now() - started < 7000, 'ended by the misses, not by the deadline')
 }))

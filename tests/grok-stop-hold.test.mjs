@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process'
 import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { sleep, fixture, savedClaims, holding, endedPid } from './helpers/grok-stop-hold.mjs'
+import { sleep, fixture, savedClaims, holding, endedPid, hookLog } from './helpers/grok-stop-hold.mjs'
 
 // Grok Build's Stop hold (#1404): the hold, the continuation, the floor and the board's side (its page, its lock, the row the
 // hold waits on). Faults, Grok's windows, /quit and a late start: tests/grok-stop-hold-faults.test.mjs.
@@ -232,6 +232,9 @@ test('grok hold ends once its row no longer waits on the person', () => fixture(
 
 test('grok hold ends when the board stops', () => fixture(async f => {
   f.writeWaitingBlock()
+  // No board has run yet (no messages folder): a Stop with the question waiting holds nothing, and the hook log says why.
+  assert.equal((await f.run('StopHold', {}, 6000, {}, { worker: true })).stdout, '')
+  assert.match(hookLog(f), /GROK_HOLD_NO_BOARD/)
   const board = await f.startBoard()
   // A 600 ms poll, so three polls in a row (at least 1.2 s) are told from one by the time they take.
   const hold = f.run('StopHold', {}, 12000, { AGENT_BOARD_GROK_HOLD_POLL_MS: '600' })

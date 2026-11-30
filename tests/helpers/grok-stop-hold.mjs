@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { registerHooks } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -31,6 +31,8 @@ export const tsMod = {
 export const sleep = ms => new Promise(done => setTimeout(done, ms))
 // A stand-in for the shell Grok starts each hook in: it starts the worker with its own stdio and waits for it.
 const SHELL = "const c = require('node:child_process').spawn(process.execPath, JSON.parse(process.env.AGENT_BOARD_TEST_ARGV), { stdio: 'inherit', windowsHide: true }); c.on('exit', code => process.exit(code ?? 1))"
+// A stand-in Grok that starts the shell stand-in, so the chain Grok → shell → hook worker → board script is real.
+const GROK = "const c = require('node:child_process').spawn(process.execPath, ['-e', process.env.AGENT_BOARD_TEST_SHELL], { stdio: 'inherit', windowsHide: true }); c.on('exit', code => process.exit(code ?? 1))"
 // A process that has ended, for a pid that names nothing alive.
 export const endedPid = async () => {
   const child = spawn(process.execPath, ['-e', ''], { stdio: 'ignore', windowsHide: true })
@@ -63,7 +65,12 @@ export const fixture = async fn => {
       ...process.env, HOME: home, USERPROFILE: home, LANG: 'en', CI: '1', NO_COLOR: '1', AGENT_BOARD_SETUP_COMMAND: '',
       XDG_RUNTIME_DIR: join(home, 'runtime'), LOCALAPPDATA: join(home, 'AppData', 'Local'), APPDATA: join(home, 'AppData', 'Roaming'),
       GROK_HOME: join(home, '.grok'), AGENT_BOARD_TEST_PID: String(process.pid), AGENT_BOARD_GROK_HOLD_POLL_MS: '250',
+      // The process table the hold walks up to find its own Grok: lines of `pid ppid startMs` this fixture writes, so no test pays
+      // the system read; a test that sets it to '' gets the real one.
+      AGENT_BOARD_TEST_PROCESS_TABLE: join(home, 'process-table.txt'),
     }
+    writeFileSync(env.AGENT_BOARD_TEST_PROCESS_TABLE, '')
+    const addProcess = (pid, ppid, started = Date.now()) => appendFileSync(env.AGENT_BOARD_TEST_PROCESS_TABLE, `${pid} ${ppid} ${started}\n`)
     // Grok's list of open windows, as Grok writes it (live): by default this test process stands in for Grok; one entry per
     // pid given, none for null.
     const openWindow = (...pids) => {
@@ -95,16 +102,21 @@ ${preload}
       return [worker, '--hook-version', String(tsMod.HOOK_VERSION), '--hook-event', event, '--hook-deadline', String(Date.now() + deadlineMs), ...boardArgs(event)]
     }
     // `how`: { worker: true } runs it through the hook worker; { shell: true } also starts the worker from a stand-in for the
-    // shell Grok runs each hook in, which the test can kill (`child`); `started` is the --hook-started a slow start passes.
+    // shell Grok runs each hook in, which the test can kill (`child`), and enters that shell in the process table under
+    // `shellParent` (this test process unless given) with its start (`shellStarted`); { grok: true } starts the shell from a
+    // stand-in Grok (`child`), which it lists as the session's window.
     const run = (event, fields = {}, deadlineMs = 6000, extraEnv = {}, how = {}) => {
-      const isWorker = how.worker === true || how.shell === true
+      const isWorker = how.worker === true || how.shell === true || how.grok === true
       const argv = isWorker ? workerArgs(event, deadlineMs, how.preload ?? '')
-        : [script, ...boardArgs(event), '--hook-deadline', String(Date.now() + deadlineMs), ...(how.started === undefined ? [] : ['--hook-started', String(how.started)])]
+        : [script, ...boardArgs(event), '--hook-deadline', String(Date.now() + deadlineMs)]
       const options = [extraEnv.NODE_OPTIONS ?? process.env.NODE_OPTIONS ?? '', isWorker ? `--require ${JSON.stringify(preloadFile)}` : ''].join(' ').trim()
-      const runEnv = { ...env, ...extraEnv, ...(options === '' ? {} : { NODE_OPTIONS: options }), AGENT_BOARD_TEST_ARGV: JSON.stringify(argv) }
-      const top = how.shell === true ? ['-e', SHELL] : argv
+      const runEnv = { ...env, ...extraEnv, ...(options === '' ? {} : { NODE_OPTIONS: options }), AGENT_BOARD_TEST_ARGV: JSON.stringify(argv), AGENT_BOARD_TEST_SHELL: SHELL }
+      const top = how.grok === true ? ['-e', GROK] : how.shell === true ? ['-e', SHELL] : argv
       const child = spawn(process.execPath, top, { cwd: home, env: runEnv, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
       children.add(child)
+      // Written before the started process has loaded, so the hold, three processes further down, reads it.
+      if (how.shell === true) addProcess(child.pid, how.shellParent ?? process.pid, how.shellStarted)
+      if (how.grok === true) openWindow(child.pid)
       const done = new Promise((resolve, reject) => {
         let stdout = '', stderr = ''
         child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8')
@@ -162,7 +174,7 @@ ${preload}
         one: id => store.messages.find(message => message.id === id),
       }
     }
-    await fn({ home, root, script, progress, directory, env, ownerHash, run, writeWaitingBlock, startBoard, input, openWindow, children })
+    await fn({ home, root, script, progress, directory, env, ownerHash, run, writeWaitingBlock, startBoard, input, openWindow, children, addProcess })
   } finally {
     for (const child of children) { try { child.kill('SIGKILL') } catch {} }
     for (const server of servers) { try { await new Promise(resolve => { server.close(resolve); server.closeAllConnections?.() }) } catch {} }
@@ -175,6 +187,10 @@ export const unlinkFails = file => ({
   AGENT_BOARD_TEST_UNLINK_FAILS: file,
 })
 export const claimsFile = f => join(f.root, 'grok-acks', `${f.ownerHash}.json`)
+// The hook log the installed hook worker writes (only fixed codes).
+export const hookLog = f => existsSync(join(f.root, 'hook-errors.log')) ? readFileSync(join(f.root, 'hook-errors.log'), 'utf8') : ''
+// How many times the board was asked for the session's next message.
+export const looks = board => board.calls.filter(one => one === 'mailbox-turn').length
 export const savedClaims = f => existsSync(claimsFile(f)) ? JSON.parse(readFileSync(claimsFile(f), 'utf8')).claims : []
 // Waits until a hold has looked at the mailbox twice more (`more` times in all, for several holds): it is waiting, with
 // nothing claimed.
