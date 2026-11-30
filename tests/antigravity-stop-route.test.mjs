@@ -33,6 +33,10 @@ const tsMod = await (async () => ({
   ...await importTs('../scripts/board-messaging.ts'),
   ...await importTs('../hooks/strings-en.ts'),
   ...await importTs('../hooks/sha256.ts'),
+  ...await importTs('../hooks/receiver-routes.ts'),
+  ...await importTs('../hooks/serve.ts'),
+  ...await importTs('../hooks/parse.ts'),
+  ...await importTs('../hooks/view.ts'),
 }))()
 
 const fixture = async (folder, fn) => {
@@ -117,6 +121,8 @@ const fixture = async (folder, fn) => {
       const mailboxTurnCalls = []
       const actionCounts = new Map()
       let pingCount = 0
+      const pingHolds = []
+      const pingEnds = []
       const now = Date.now()
       const enrolled = tsMod.enrollMailbox(store, 'antigravity', session, 'agy TUI', now, 43_200_000)
       store = enrolled
@@ -124,6 +130,8 @@ const fixture = async (folder, fn) => {
         if (req.url === '/api/ping' && req.method === 'GET') {
           if (req.headers['x-board-token'] !== token) { res.writeHead(403); return res.end('{}') }
           pingCount += 1
+          pingHolds.push(req.headers['x-board-hold'])
+          pingEnds.push(req.headers['x-board-hold-end'])
           res.writeHead(200, { 'content-type': 'application/json' })
           return res.end(JSON.stringify({ pageAgo }))
         }
@@ -172,6 +180,8 @@ const fixture = async (folder, fn) => {
         storeState: () => store,
         mailboxTurnCalls,
         get pingCount() { return pingCount },
+        pingHolds,
+        pingEnds,
       }
     }
 
@@ -585,3 +595,93 @@ test('a wait hook that timed out or failed after printing continue is forwarded 
     })
   }
 })
+
+// Rows 1-3 of #2045: while an agy TUI turn-end hold keeps looking at the board, the board's route for that session reads
+// `now` on the card and in the send decision; once the looks stop, or for any other session, it reads `nextTurn`.
+const T = Date.UTC(2026, 10, 30, 12)
+const holdWorld = async fn => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-hold-card-'))
+  const hub = tsMod.createMessaging(join(dir, 'messages'), false, { routes: tsMod.RECEIVER_ROUTES, stateOfSession: () => 'idle' })
+  const idOf = name => tsMod.mailboxId('antigravity', name)
+  const enroll = (name, surface, now) => hub.act('mailbox-turn', { agent: 'antigravity', session: name, surface }, now)
+  const file = name => `## Synthetic\n<!-- auto session=abcdef01 agent=antigravity resume=${name} state=waiting updated=${new Date(T - 20_000).toISOString()} -->\n### Hold card\n- [?] Pick one?\n<!-- /auto session=abcdef01 -->\n`
+  const cardLine = (name, now) => {
+    const view = tsMod.buildView(tsMod.parseProgress(file(name)), [], null, T, 0, {}, tsMod.EN)
+    const group = { now, repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] }
+    return tsMod.serveModel(view, [], tsMod.EN, new Set(), false, hub.snapshot(now), false, group, tsMod.RECEIVER_ROUTES).asks[0].line
+  }
+  const sendLine = (name, id, now) => hub.act('send', { id, target: idOf(name), turn: 'session', text: `Synthetic note ${id}` }, now).line
+  try { await fn({ hub, idOf, enroll, cardLine, sendLine }) } finally { hub.close(); rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 }) }
+}
+
+test('agy hold that is live makes the card read now', () => holdWorld(w => {
+  w.enroll('synthetic-hold-a', 'agy TUI', T)
+  assert.equal(w.cardLine('synthetic-hold-a', T + 100), 'nextTurn')
+  assert.equal(w.hub.holdLook(w.idOf('synthetic-hold-a'), T + 200), true)
+  assert.deepEqual(w.hub.snapshot(T + 300).holds, [w.idOf('synthetic-hold-a')])
+  assert.equal(w.cardLine('synthetic-hold-a', T + 300), 'now')
+  // The send decision uses the same line, and the hold takes no claim: the message waits for the hold's next look.
+  assert.equal(w.sendLine('synthetic-hold-a', 'm-held', T + 300), 'now')
+  assert.equal(w.hub.snapshot(T + 300).messages.find(one => one.id === 'm-held').status, 'queued')
+  // Each look keeps the hold alive.
+  w.hub.holdLook(w.idOf('synthetic-hold-a'), T + 300 + tsMod.HOLD_ALIVE_MS)
+  assert.equal(w.cardLine('synthetic-hold-a', T + 300 + 2 * tsMod.HOLD_ALIVE_MS - 1), 'now')
+}))
+
+test('agy card goes back to nextTurn when the hold\'s looks stop', () => holdWorld(w => {
+  w.enroll('synthetic-hold-a', 'agy TUI', T)
+  w.hub.holdLook(w.idOf('synthetic-hold-a'), T)
+  assert.equal(w.cardLine('synthetic-hold-a', T + tsMod.HOLD_ALIVE_MS), 'now')
+  assert.equal(w.cardLine('synthetic-hold-a', T + tsMod.HOLD_ALIVE_MS + 1), 'nextTurn')
+  assert.deepEqual(w.hub.snapshot(T + tsMod.HOLD_ALIVE_MS + 1).holds, [])
+  assert.equal(w.sendLine('synthetic-hold-a', 'm-stopped', T + tsMod.HOLD_ALIVE_MS + 1), 'nextTurn')
+}))
+
+test('agy hold of one session does not change another session\'s line', () => holdWorld(w => {
+  w.enroll('synthetic-hold-a', 'agy TUI', T)
+  w.enroll('synthetic-hold-b', 'agy TUI', T)
+  w.enroll('synthetic-hold-ide', 'IDE', T)
+  assert.equal(w.hub.holdLook(w.idOf('synthetic-hold-a'), T + 100), true)
+  assert.equal(w.cardLine('synthetic-hold-b', T + 200), 'nextTurn')
+  assert.equal(w.sendLine('synthetic-hold-b', 'm-other', T + 200), 'nextTurn')
+  // A look for an IDE mailbox, an unknown mailbox or a malformed id is ignored, and the IDE surface never reads now from it.
+  for (const id of [w.idOf('synthetic-hold-ide'), w.idOf('synthetic-hold-unknown'), 'not-a-mailbox', '']) assert.equal(w.hub.holdLook(id, T + 200), false, id)
+  assert.equal(w.cardLine('synthetic-hold-ide', T + 200), 'nextTurn')
+  assert.deepEqual(w.hub.snapshot(T + 200).holds, [w.idOf('synthetic-hold-a')])
+  // No look at all, as on a board that never heard one: today's line.
+  assert.equal(w.cardLine('synthetic-hold-a', T + 100 + tsMod.HOLD_ALIVE_MS + 1), 'nextTurn')
+}))
+
+test('agy hold sends its session\'s mailbox id with each look at the board', () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  const srv = await f.startStandInServer(100)
+  const pendingHook = f.spawnAsync('StopWait', {}, { deadlineMs: 8000 })
+  await new Promise(r => setTimeout(r, 350))
+  srv.queueReply('msg-header', 'Blue please')
+  const res = await pendingHook
+  assert.equal(res.status, 0, res.stderr)
+  // Each visibility check is followed by a look that names the session's mailbox; the first look is made at the hold's start.
+  assert.equal(srv.pingHolds[0], undefined)
+  assert.equal(srv.pingHolds[1], tsMod.mailboxId('antigravity', session))
+  assert.deepEqual([...new Set(srv.pingHolds.filter(one => one !== undefined))], [tsMod.mailboxId('antigravity', session)])
+  // The hold's last look, after it handed the answer over, says it ended; no earlier look does.
+  assert.equal(srv.pingEnds.at(-1), '1')
+  assert.equal(srv.pingHolds.at(-1), tsMod.mailboxId('antigravity', session))
+  assert.deepEqual(srv.pingEnds.slice(0, -1).filter(one => one !== undefined), [])
+}))
+
+test('agy card goes back to nextTurn at once when the hold says it ended', () => holdWorld(w => {
+  w.enroll('synthetic-hold-a', 'agy TUI', T)
+  w.enroll('synthetic-hold-b', 'agy TUI', T)
+  w.hub.holdLook(w.idOf('synthetic-hold-a'), T)
+  w.hub.holdLook(w.idOf('synthetic-hold-b'), T)
+  assert.equal(w.cardLine('synthetic-hold-a', T + 100), 'now')
+  assert.equal(w.hub.holdEnd(w.idOf('synthetic-hold-a')), true)
+  assert.equal(w.cardLine('synthetic-hold-a', T + 200), 'nextTurn')
+  assert.equal(w.sendLine('synthetic-hold-a', 'm-ended', T + 200), 'nextTurn')
+  // Only that session's hold ends; another session's live hold keeps its line, and an unknown or malformed end changes nothing.
+  assert.equal(w.cardLine('synthetic-hold-b', T + 200), 'now')
+  for (const id of [w.idOf('synthetic-hold-unknown'), 'not-a-mailbox', 7]) assert.equal(w.hub.holdEnd(id), false, String(id))
+  assert.deepEqual(w.hub.snapshot(T + 200).holds, [w.idOf('synthetic-hold-b')])
+}))

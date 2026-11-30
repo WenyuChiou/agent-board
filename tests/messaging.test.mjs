@@ -10305,8 +10305,8 @@ test('every receiver record against idle, working and ended shows its line, with
     const view = buildView(parseProgress(stateFile(record.agent, state, session)), [], null, now, 0, {}, s)
     const group = { now, repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] }
     const surface = route.surfaces?.[0] ?? 'Synthetic'
-    // The Antigravity sidecar's entry holds only while its sidecar polls (#1396), so its card is drawn with the sidecar on.
-    const live = record.kind === 'mailbox' ? { connections: [], mailboxes: enrollMailbox({ messages: [] }, record.agent, session, surface, now, 43_200_000).mailboxes, messages: [], sidecar: record.sidecar === true }
+    // The Antigravity sidecar's entry holds only while its sidecar polls (#1396), so its card is drawn with the sidecar on. The agy TUI hold's entry holds only for a session whose hold looks at the board (#2045), so its card is drawn with that hold.
+    const live = record.kind === 'mailbox' ? { connections: [], mailboxes: enrollMailbox({ messages: [] }, record.agent, session, surface, now, 43_200_000).mailboxes, messages: [], sidecar: record.sidecar === true, holds: record.hold === true ? [mailboxId(record.agent, session)] : [] }
       : { connections: [{ id: 'table-receiver', agent: record.agent, session, surface, turn: record.kind === 'turn' ? 'turn1' : 'session', scope: record.kind === 'turn' ? 'turn' : 'session', expires: now + 60_000 }], messages: [] }
     const model = realServeModel(view, [], s, new Set(), false, live, false, group, RECEIVER_ROUTES)
     const card = state === 'idle' ? model.asks[0] : [...model.idle, ...model.stopped, ...model.groups.flatMap(one => one.rows)].find(one => one.title === 'Route table')
@@ -10496,7 +10496,7 @@ test('each receiver record names a validation note that exists, and the table th
       const surfaces = route.surfaces.filter(id => ids.includes(id))
       return { surfaces, each: surfaces.map(id => [id, routeLine(route, id), routeRecord(route, id)]) }
     }
-    const shipped = RECEIVER_ROUTES.filter(one => one.agent === record.agent && one.kind === record.kind && (one.sidecar === true) === (record.sidecar === true))
+    const shipped = RECEIVER_ROUTES.filter(one => one.agent === record.agent && one.kind === record.kind && (one.sidecar === true) === (record.sidecar === true) && (one.hold === true) === (record.hold === true))
     assert.equal(shipped.length, 1, `${record.source}: one shipped entry`)
     assert.deepEqual(Object.fromEntries(states.map(state => [state, own(shipped[0].routes[state])])), Object.fromEntries(states.map(state => [state, own(record.routes[state])])), `${record.source} differs from hooks/receiver-routes.ts`)
     // A state no surface of the record covers still names the same line, the one its card shows without a note.
@@ -10643,6 +10643,21 @@ test('the real Antigravity sidecar runs a stand-in agentapi\'s send-message once
   await sidecar()
   assert.equal(calls().length, 1)
   assert.equal((await hook(2)).text, 'Synthetic wake text')
+}, '', [], RECEIVER_ROUTES))
+
+test('a ping that names an agy TUI mailbox makes the card of that session read now, and a ping with no name or a name that is no agy TUI mailbox changes nothing (#2045)', () => fixture(async (board, dir) => {
+  const conversation = '5e8f1a2b-6c3d-4e7f-9a0b-1c2d3e4f5a6b'
+  writeFileSync(join(dir, 'progress.md'), `# Progress\n\n## Synthetic\n<!-- auto session=abcdef03 agent=antigravity resume=${conversation} state=waiting updated=${new Date(Date.now() - 20_000).toISOString()} -->\n### Hold card\n- [?] Pick one?\n<!-- /auto session=abcdef03 -->\n`)
+  await board.call('/api/messages/mailbox-turn', { agent: 'antigravity', session: conversation, surface: 'agy TUI' })
+  const card = async () => (await board.call('/api/board')).body.model.asks.find(one => one.agent === 'antigravity')
+  assert.equal((await card()).line, 'nextTurn')
+  for (const name of ['', 'not-a-mailbox', mailboxId('antigravity', 'synthetic-unknown-conversation')]) {
+    assert.equal((await board.call('/api/ping', undefined, name === '' ? {} : { 'x-board-hold': name })).status, 200)
+    assert.equal((await card()).line, 'nextTurn', name)
+  }
+  assert.equal((await board.call('/api/ping', undefined, { 'x-board-hold': mailboxId('antigravity', conversation) })).status, 200)
+  assert.equal((await card()).line, 'now')
+  assert.deepEqual((await board.call('/api/board')).body.messaging.holds, [mailboxId('antigravity', conversation)])
 }, '', [], RECEIVER_ROUTES))
 
 // Live run 2026-11-22 (#557): a Codex app conversation's message waits for the app to be quit, so the press says so, not "running".
@@ -10945,7 +10960,7 @@ test('shape 23: every recorded surface and state agrees with the card in three l
     assert.equal(typeof surface.id, 'string', `${record.source}: ${surface.name} needs a registered id`)
     const route = record.routes[state], now = Date.now(), session = '11111111-2222-4333-8444-999999999999'
     const view = buildView(parseProgress(stateFile(record.agent, state, session)), [], null, now, 0, {}, s)
-    const target = record.kind === 'mailbox' ? { connections: [], mailboxes: enrollMailbox({ messages: [] }, record.agent, session, surface.id, now, 43_200_000).mailboxes, messages: [], sidecar: record.sidecar === true }
+    const target = record.kind === 'mailbox' ? { connections: [], mailboxes: enrollMailbox({ messages: [] }, record.agent, session, surface.id, now, 43_200_000).mailboxes, messages: [], sidecar: record.sidecar === true, holds: record.hold === true ? [mailboxId(record.agent, session)] : [] }
       : { connections: [{ id: 'surface-matrix', agent: record.agent, session, surface: surface.id, turn: record.kind === 'turn' ? 'turn1' : 'session', scope: record.kind === 'turn' ? 'turn' : 'session', expires: now + 60_000 }], messages: [] }
     const group = { now, repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] }
     const model = realServeModel(view, [], s, new Set(), false, target, false, group, RECEIVER_ROUTES)
