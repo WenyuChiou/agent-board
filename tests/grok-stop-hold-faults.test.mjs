@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { test } from 'node:test'
-import { session, tsMod, sleep, fixture, claimsFile, savedClaims, holding } from './helpers/grok-stop-hold.mjs'
+import { session, tsMod, sleep, fixture, claimsFile, savedClaims, holding, unlinkFails } from './helpers/grok-stop-hold.mjs'
 
 // Grok Build's Stop hold (#1404): restarts, killed hooks, a Grok that has gone and saved ACK codes.
 
@@ -65,33 +65,32 @@ test('grok claim with its hook killed before the block reads Unsure', () => fixt
 
 test('grok hook killed after the block is never sent twice', () => fixture(async f => {
   f.writeWaitingBlock()
-  let hold
-  // The hook is killed after it wrote the block, while the board has not taken the acceptance.
-  const board = await f.startBoard({ onAction: action => {
-    if (action !== 'mailbox-accept') return undefined
-    hold.child.kill('SIGKILL')
-    return { status: 409, body: { error: 'HOLDER_GONE' } }
-  } })
-  hold = f.run('StopHold', {}, 9000)
+  const board = await f.startBoard()
+  // As installed, the hook worker forwards the block to Grok and only then accepts it (#1886): here the worker dies in between.
+  const worker = { AGENT_BOARD_HOOK_ACCEPTS: '1' }
+  let hold = f.run('StopHold', {}, 9000, worker)
   await holding(board)
   board.queue('m-printed')
   const res = await hold
   assert.equal(JSON.parse(res.stdout.trim()).decision, 'block')
+  assert.match(res.stderr, /AGENT_BOARD_HOOK_CLAIM .*"id":"m-printed"/)
+  assert.equal(board.calls.includes('mailbox-accept'), false, 'the worker accepts, not the hook')
   const nonce = board.one('m-printed').nonce
   // Code saved: the next Stop that shows the ACK reads it.
   assert.deepEqual(savedClaims(f).map(one => one.nonce), [nonce])
-  const next = await f.run('StopHold', { stopHookActive: true, lastAssistantMessage: `ACK ${nonce}\nBlue.` })
+  const next = await f.run('StopHold', { stopHookActive: true, lastAssistantMessage: `ACK ${nonce}\nBlue.` }, 6000, worker)
   assert.equal(next.stdout, '', 'never sent again')
   assert.equal(board.one('m-printed').status, 'acknowledged')
   // Code not saved (both of its files blocked): Unsure once the lease runs out, never sent again.
   mkdirSync(claimsFile(f), { recursive: true })
   mkdirSync(join(`${f.directory}-acks`, `${f.ownerHash}.json`), { recursive: true })
-  hold = f.run('StopHold', {}, 9000)
+  hold = f.run('StopHold', {}, 9000, worker)
   await holding(board)
   board.queue('m-unsaved')
   const cut = await hold
   assert.equal(JSON.parse(cut.stdout.trim()).decision, 'block')
   assert.match(cut.stderr, /ACK_CLAIM_UNSAVED/)
+  assert.equal(board.calls.includes('mailbox-accept'), false)
   const pruned = tsMod.pruneMessages(board.store, Date.now() + tsMod.MAILBOX_LEASE_MS)
   const unsaved = pruned.messages.find(one => one.id === 'm-unsaved')
   assert.deepEqual([unsaved.status, unsaved.error], ['uncertain', 'HOLDER_LOST'])
@@ -145,6 +144,28 @@ test('grok hold ends when Grok is gone and its hook worker lives', () => fixture
   assert.equal(board.one('m-gone').status, 'queued')
 }))
 
+test('grok hold with two windows listed for its session ends when one Grok has gone', () => fixture(async f => {
+  f.writeWaitingBlock()
+  const board = await f.startBoard()
+  // Two windows on one session: this test process stands in for the first, a stand-in Grok for the second. A hook cannot tell
+  // which window started it, so the hook of the second must not go on waiting on the first window's live process.
+  const grok = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true })
+  f.children.add(grok)
+  await new Promise(done => grok.once('spawn', done))
+  f.openWindow(process.pid, grok.pid)
+  const hold = f.run('StopHold', {}, 9000)
+  await holding(board)
+  grok.kill('SIGKILL')
+  await new Promise(done => grok.exitCode !== null || grok.signalCode !== null ? done() : grok.once('exit', done))
+  const started = Date.now()
+  const res = await hold
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.stdout, '')
+  assert.ok(Date.now() - started < 3500)
+  board.queue('m-other-window')
+  await sleep(300)
+  assert.equal(board.one('m-other-window').status, 'queued')
+}))
 test('grok ACK pass keeps a code another hold saved meanwhile', () => fixture(async f => {
   f.writeWaitingBlock()
   // While this Stop waits on the board's ACK, another window's hold saves the code of the next answer it handed over.
@@ -165,15 +186,13 @@ test('grok spent code that cannot be removed is reported', () => fixture(async f
   const board = await f.startBoard()
   board.queue('m-spent')
   assert.equal(JSON.parse((await f.run('StopHold')).stdout.trim()).decision, 'block')
-  // The code sits in the board's own folder and a folder blocks the first file, so removing the spent code fails.
-  const second = join(`${f.directory}-acks`, `${f.ownerHash}.json`)
-  mkdirSync(dirname(second), { recursive: true })
-  writeFileSync(second, readFileSync(claimsFile(f)))
-  rmSync(claimsFile(f))
-  mkdirSync(claimsFile(f))
-  const res = await f.run('StopHold', { stopHookActive: true, lastAssistantMessage: 'No acknowledgement.' })
+  const saved = readFileSync(claimsFile(f), 'utf8')
+  assert.equal(JSON.parse(saved).claims.length, 1)
+  // Removing the file that holds the spent code fails (the outside fault, injected), so the code is still there.
+  const res = await f.run('StopHold', { stopHookActive: true, lastAssistantMessage: 'No acknowledgement.' }, 6000, unlinkFails(claimsFile(f)))
   assert.equal(res.status, 0, res.stderr)
   assert.match(res.stderr, /ACK_CLAIM_UNSAVED/)
+  assert.equal(readFileSync(claimsFile(f), 'utf8'), saved)
 }))
 
 test('two grok holds on one session hand an answer over once', () => fixture(async f => {

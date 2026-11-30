@@ -44,10 +44,12 @@ export const fixture = async fn => {
       XDG_RUNTIME_DIR: join(home, 'runtime'), LOCALAPPDATA: join(home, 'AppData', 'Local'), APPDATA: join(home, 'AppData', 'Roaming'),
       GROK_HOME: join(home, '.grok'),
     }
-    // Grok's list of open windows, as Grok writes it (live): by default this test process stands in for Grok.
-    const openWindow = (pid = process.pid) => {
+    // Grok's list of open windows, as Grok writes it (live): by default this test process stands in for Grok; one entry per
+    // pid given, none for null.
+    const openWindow = (...pids) => {
       mkdirSync(env.GROK_HOME, { recursive: true })
-      writeFileSync(join(env.GROK_HOME, 'active_sessions.json'), JSON.stringify(pid === null ? [] : [{ session_id: session, pid, cwd: home, opened_at: new Date().toISOString() }]))
+      const listed = pids.length === 0 ? [process.pid] : pids.filter(pid => pid !== null)
+      writeFileSync(join(env.GROK_HOME, 'active_sessions.json'), JSON.stringify(listed.map(pid => ({ session_id: session, pid, cwd: home, opened_at: new Date().toISOString() }))))
     }
     openWindow()
     const directory = tsMod.defaultMessagesDirectory(progress, home, env, process.platform)
@@ -55,8 +57,8 @@ export const fixture = async fn => {
     const input = fields => JSON.stringify({ sessionId: session, hook_event_name: 'Stop', reason: 'end_turn', stopHookActive: false, lastAssistantMessage: 'Blue or green?', cwd: home, ...fields })
     const argsFor = (event, deadlineMs) => [script, '--home', home, '--data-dir', root, '--progress-file', progress, '--agent', 'grok', '--agent-status',
       '--state', event === 'UserPromptSubmit' ? 'working' : 'waiting', ...(event === 'StopHold' ? ['--event', 'StopHold'] : []), '--hook-deadline', String(Date.now() + deadlineMs)]
-    const run = (event, fields = {}, deadlineMs = 6000) => {
-      const child = spawn(process.execPath, argsFor(event, deadlineMs), { cwd: home, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+    const run = (event, fields = {}, deadlineMs = 6000, extraEnv = {}) => {
+      const child = spawn(process.execPath, argsFor(event, deadlineMs), { cwd: home, env: { ...env, ...extraEnv }, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
       children.add(child)
       const done = new Promise((resolve, reject) => {
         let stdout = '', stderr = ''
@@ -122,6 +124,11 @@ export const fixture = async fn => {
     try { rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 }) } catch {}
   }
 }
+// The env for f.run that makes removing one file fail in the board script (tests/helpers/unlink-fails.mjs).
+export const unlinkFails = file => ({
+  NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import="${new URL('./unlink-fails.mjs', import.meta.url).href}"`.trim(),
+  AGENT_BOARD_TEST_UNLINK_FAILS: file,
+})
 export const claimsFile = f => join(f.root, 'grok-acks', `${f.ownerHash}.json`)
 export const savedClaims = f => existsSync(claimsFile(f)) ? JSON.parse(readFileSync(claimsFile(f), 'utf8')).claims : []
 // Waits until a hold has looked at the mailbox twice more: it is waiting, with nothing claimed.
