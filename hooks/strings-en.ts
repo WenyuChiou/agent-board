@@ -1042,7 +1042,7 @@ export const EN: Strings = {
   serveLineNowWorking: 'It is working, and this goes into the current turn right away.',
   serveLineStepEnd: 'It is working and gets this when this step ends.',
   serveLineReopen: 'Sending runs the turn in the background; open its window to see it.',
-  serveLineReopenCodexApp: 'This waits here until the app is fully quit (closing its window is not enough), then runs in the background; reopen the chat to see it.',
+  serveLineReopenCodexApp: 'Sending runs this turn in the background once the app is fully quit (closing its window is not enough), and the reply waits here until then; reopen the chat to see it.',
   serveLineReopenCodexCli: 'Its window is closed, so sending runs this turn in the background, and while the conversation is still held the reply waits here and retries with no time limit; reopen the chat to see it.',
   serveLineReopenOpenClaw: 'Sending runs the turn in the background; reopen the chat to see it.',
   serveReopenRunning: 'Running the turn in the background; open its window to see it.',

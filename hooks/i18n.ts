@@ -1082,7 +1082,7 @@ export const ZH_TW = {
   serveLineNowWorking: '它正在工作，這則會馬上加進目前這一輪。',
   serveLineStepEnd: '它正在工作，這一步結束後會收到。',
   serveLineReopen: '傳送會在背景執行這一輪；打開它的視窗就能看到。',
-  serveLineReopenCodexApp: '這則會在這裡等到 app 完全結束（只關視窗不算），再於背景執行；之後打開這段對話就能看到。',
+  serveLineReopenCodexApp: '傳送後會等 app 完全結束（只關視窗不算）再於背景執行這一輪，在那之前回覆會在這裡等；之後打開這段對話就能看到。',
   serveLineReopenCodexCli: '它的視窗已關閉，傳送會在背景執行這一輪；對話還被占著時回覆會在這裡等並再試，沒有時間上限，之後打開這段對話就能看到。',
   serveLineReopenOpenClaw: '傳送會在背景執行這一輪；重新打開對話就能看到。',
   serveReopenRunning: '正在背景執行這一輪；打開它的視窗就能看到。',
