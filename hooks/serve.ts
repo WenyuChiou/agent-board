@@ -37,8 +37,9 @@ export type SendMode = 'send' | 'connected' | 'mailbox' | 'open' | 'claude' | 'n
 // isAfterAppQuit: the connection is a Codex desktop app conversation, whose message waits for the app to be quit (#557).
 type Delivery = { id: string; turn: string; agent: string; isAfterAppQuit?: true }
 // isAfterAppQuit: a message to a Codex desktop app conversation, which runs only once the app has let go of it (#557).
+// isCliResume: a message to a closed Codex terminal session, whose resume runs in the background until the receipt (#2037).
 // wake: what the card says of an Antigravity sidecar wake (shownWake in hooks/hook-messages.ts).
-type ShownMessage = Omit<Message, 'nonce' | 'hash' | 'wake'> & { isSurfaceLost?: boolean; isAfterAppQuit?: boolean; wake?: 'sent' | 'failed' | 'started' | 'off' }
+type ShownMessage = Omit<Message, 'nonce' | 'hash' | 'wake'> & { isSurfaceLost?: boolean; isAfterAppQuit?: boolean; isCliResume?: boolean; wake?: 'sent' | 'failed' | 'started' | 'off' }
 // shown: the card's one status line, from hooks/message-status.ts (#1843); none for a message taken back after it was handed out.
 type Receipt = Pick<Message, 'id' | 'status' | 'reply' | 'error' | 'text' | 'hasAccepted' | 'line'> & { when: string; isMailbox: boolean; isSurfaceLost?: true; isAfterAppQuit?: true; wake?: ShownMessage['wake']; shown?: { state: StatusState; line: string; tone: StatusTone } }
 // sidecar: whether the Antigravity sidecar polls the board now (#1396).
@@ -53,10 +54,10 @@ const reachable = (agent: string, session: string | undefined, target: AgentTarg
   const found = liveTarget(agent, session, targets)
   return found?.scope === 'mailbox' && target?.isClosed === true ? undefined : found
 }
-// A Codex desktop app turn (#557), or an OpenClaw session turn (#2039), the receiver said `starting` for runs in the
+// A Codex desktop app turn (#557), a closed Codex terminal session's resume (#2037), or an OpenClaw session turn (#2039), the receiver said `starting` for runs in the
 // background for as long as the model takes, and the receiver keeps its connection until the receipt is in: while it
 // does, the turn is running, not unconfirmed.
-const isBackgroundTurn = (one: ShownMessage): boolean => one.isAfterAppQuit === true || one.line === 'reopen' && agentOf(one.to) === 'openclaw'
+const isBackgroundTurn = (one: ShownMessage): boolean => one.isAfterAppQuit === true || one.isCliResume === true || one.line === 'reopen' && agentOf(one.to) === 'openclaw'
 const isAppTurnRunning = (one: ShownMessage, connections: readonly Connection[], now: number): boolean =>
   isBackgroundTurn(one) && one.status === 'uncertain' && one.error === '' && one.hasAccepted !== true && one.reply === ''
   && one.claimed > 0 && one.awaitsStart !== true

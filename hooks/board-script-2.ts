@@ -4113,7 +4113,7 @@ export const LINES = [
 "var shownMessages = (state, isSidecarOn) => state.messages.map((one) => {",
 "  const { wake: _wake, ...shown } = shownMessage(one);",
 "  const wake = shownWake(one, isSidecarOn);",
-"  return { ...shown, ...wake === undefined ? {} : { wake }, ...isMailboxSurfaceLost(one, state.mailboxes) ? { isSurfaceLost: true } : {}, ...one.surface === SURFACE_IDS.codexApp ? { isAfterAppQuit: true } : {} };",
+"  return { ...shown, ...wake === undefined ? {} : { wake }, ...isMailboxSurfaceLost(one, state.mailboxes) ? { isSurfaceLost: true } : {}, ...one.surface === SURFACE_IDS.codexApp ? { isAfterAppQuit: true } : {}, ...one.surface === SURFACE_IDS.codexCli ? { isCliResume: true } : {} };",
 "});",
 "var queuedMessagingOf = (text, now) => {",
 "  const state = expireMailboxes(parseMessageStore(text, now), now);",

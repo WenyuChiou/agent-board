@@ -5708,7 +5708,7 @@ export const LINES = [
 "  const found = liveTarget(agent, session, targets);",
 "  return found?.scope === \"mailbox\" && target?.isClosed === true ? undefined : found;",
 "};",
-"var isBackgroundTurn = (one) => one.isAfterAppQuit === true || one.line === \"reopen\" && agentOf(one.to) === \"openclaw\";",
+"var isBackgroundTurn = (one) => one.isAfterAppQuit === true || one.isCliResume === true || one.line === \"reopen\" && agentOf(one.to) === \"openclaw\";",
 "var isAppTurnRunning = (one, connections, now) => isBackgroundTurn(one) && one.status === \"uncertain\" && one.error === \"\" && one.hasAccepted !== true && one.reply === \"\" && one.claimed > 0 && one.awaitsStart !== true && connections.some((c) => c.id === one.target && c.turn === one.turn && !c.contested && c.expires > now);",
 "var rowReceipt = (agent, session, messages, now, s, answers, isSurfaceLost = (one) => one.isSurfaceLost === true, connections = [], reportedAt, routeLine = \"\") => {",
 "  const to = session === undefined ? undefined : address(agent || \"claude\", session);",

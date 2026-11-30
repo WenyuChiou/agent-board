@@ -74,12 +74,13 @@ export const parseMessageStore = (text: string, now: number): MessageState => {
 // running page has those), the mailboxes still open at `now`, and each message as anyone but its receiver sees it.
 // The surface itself stays off the page; a message to a Codex desktop app conversation is marked, since it runs only once the
 // app has let go of the conversation and the page says so while it waits (#557).
+// A message to a closed Codex terminal session is marked too: its resume runs in the background until the receipt (#2037).
 // isSidecarOn: whether the Antigravity sidecar polls now, which only the page's server knows.
 export const shownMessages = (state: Pick<MessageState, 'messages' | 'mailboxes'>, isSidecarOn?: boolean) =>
   state.messages.map(one => {
     const { wake: _wake, ...shown } = shownMessage(one)
     const wake = shownWake(one, isSidecarOn)
-    return { ...shown, ...(wake === undefined ? {} : { wake }), ...(isMailboxSurfaceLost(one, state.mailboxes) ? { isSurfaceLost: true as const } : {}), ...(one.surface === SURFACE_IDS.codexApp ? { isAfterAppQuit: true as const } : {}) }
+    return { ...shown, ...(wake === undefined ? {} : { wake }), ...(isMailboxSurfaceLost(one, state.mailboxes) ? { isSurfaceLost: true as const } : {}), ...(one.surface === SURFACE_IDS.codexApp ? { isAfterAppQuit: true as const } : {}), ...(one.surface === SURFACE_IDS.codexCli ? { isCliResume: true as const } : {}) }
   })
 export const queuedMessagingOf = (text: string, now: number) => {
   const state = expireMailboxes(parseMessageStore(text, now), now)
