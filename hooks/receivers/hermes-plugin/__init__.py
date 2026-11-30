@@ -32,8 +32,7 @@ DEFERRED_ASKS = 20
 TICK = 60.0
 # An injection whose turn never started (Hermes did not run it) stops holding the plugin after this long.
 NEVER_STARTED = 600.0
-# An owed ACK is asked again until the board's open limit from its take (OPEN_LIMIT_MS); by then the board has called the
-# card unsure and freed the session's next answer, so the plugin drops it and sends nothing.
+# An owed ACK is asked again until the board's open limit from its take (OPEN_LIMIT_MS), when the board frees the next answer.
 OPEN_LIMIT = 1800.0
 # The ack codes that are the board's decision (hooks/messaging.ts messageReceipt, messageId): asking again cannot change
 # them. Every other code (BOARD_NOT_RUNNING, a busy store or lock, OFFLINE, an older board) is asked again.
