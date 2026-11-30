@@ -3589,7 +3589,7 @@ test('with explicit legacy opt-in a reply goes into a closed Grok session once, 
     assert.equal((await rows()).find(row => row.key === key)?.isSending, true)
     const second = await call('POST', '/api/act', { body: { key, type: 'send', text: 'Memcached', session: 'b2c3d4e5', asked: 'Redis or Memcached?', fp } })
     assert.equal(second.status, 409)
-    assert.equal(second.json().note, 'Another message is on its way to this Grok Build session; send again once it replies.')
+    assert.equal(second.json().note, 'Another message is on its way to this session, so send again once it replies.')
     // Closing now would cut the agent off halfway.
     const busy = await call('POST', '/api/close', { body: {} })
     assert.equal(busy.status, 409)
@@ -6192,8 +6192,9 @@ test('a fixture server that outlives the cleanup wait is described by its state,
     // A child still loading Node from disk may be in disk sleep (D) for a moment, so that state counts too (#2041 review).
     const live = '[RSD] \\((running|sleeping|disk sleep)\\)'
     assert.match(text, new RegExp(`; state ${live};`))
-    // The main thread is named after the program file, which is `nodejs` in some Linux packages (#2041 review).
-    const mainThread = basename(process.execPath).slice(0, 15).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    // The main thread is named after the program file, which is `nodejs` in some Linux packages (#2041 review), or
+    // `MainThread` where Node names it itself, as Node 24 on CI's Ubuntu runners does.
+    const mainThread = '(?:' + basename(process.execPath).slice(0, 15).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '|MainThread)'
     assert.match(text, new RegExp(`; thread states ${mainThread}:[RSD]( \\S+:[A-Z])*;`))
     assert.match(text, /; command node <fixture>\/held\.js --serve-child;/)
     assert.match(text, new RegExp(`; other fixture processes ${other.pid} ${live} parent ${process.pid}: node <fixture>/held\\.js --watch$`))
@@ -16246,7 +16247,7 @@ test('#1363: a waiting card keeps one hide button named answeredHide across Copy
     for (const variant of [
       { key: 'copy-card', send: 'copy', where: 'none', delivery: undefined, line: undefined, action: 'copy', submitLabel: s.pgCopyAnswer },
       { key: 'send-card', send: 'send', where: 'pane-1', delivery: undefined, line: undefined, action: 'send', submitLabel: s.serveSend(agentLabel) },
-      { key: 'queue-card', send: 'mailbox', where: 'mailbox', delivery: { id: 'c1', agent: 'codex', turn: 't1' }, line: 'chatOpen', action: 'queue', submitLabel: s.serveQueueNextOpen(agentLabel) },
+      { key: 'queue-card', send: 'mailbox', where: 'mailbox', delivery: { id: 'c1', agent: 'codex', turn: 't1' }, line: 'chatOpen', action: 'queue', submitLabel: s.serveQueueNextOpen },
     ]) {
       const model = {
         ...base,
@@ -16470,7 +16471,7 @@ test('busy or connected card shows one honest message status after Send instead 
       send: 'connected',
       where: 'in Codex',
       line: 'stepEnd',
-      lineText: s.serveLineStepEnd(codexName),
+      lineText: s.serveLineStepEnd,
       delivery: { id: 'c-codex', turn: 't1', agent: 'codex' },
       canHide: true,
       isSending: false,
@@ -16489,7 +16490,7 @@ test('busy or connected card shows one honest message status after Send instead 
     const codexAfterSend = shownWords(findCard(codexDom, codexAsk.key))
     // One status after Send, the board's note; the route's own hint is not drawn beside it.
     assert.equal(countMatches(codexAfterSend, s.statusQueued(`${s.statusWhenStepEnd} · ${s.justNow}`)), 1, `busy codex after Send (${codexAfterSend})`)
-    assert.equal(codexAfterSend.includes(s.serveLineStepEnd(codexName)), false, `no route hint beside the note (${codexAfterSend})`)
+    assert.equal(codexAfterSend.includes(s.serveLineStepEnd), false, `no route hint beside the note (${codexAfterSend})`)
     assert.equal(codexAfterSend.includes(s.pgSentTo(codexName, 'Ship it')), false, 'never pgSentTo on busy stepEnd codex card')
     assert.equal(codexAfterSend.split(s.statusQueued(`${s.statusWhenStepEnd} · ${s.justNow}`)).join('').includes(s.messagesQueued), false, 'no redundant Queued line beside the note')
 

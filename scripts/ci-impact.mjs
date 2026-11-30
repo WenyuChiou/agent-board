@@ -578,7 +578,7 @@ export const partLoads = (files, total) => {
 // Today's number of parts of each split job on each system, on every Node line (#1917): the counts test.yml falls back to
 // when the planner names no matrices, and the most a pull request's selection ever gets.
 export const PART_COUNTS = Object.freeze({
-  board: Object.freeze({ 'ubuntu-latest': 3, 'windows-latest': 10 }),
+  board: Object.freeze({ 'ubuntu-latest': 3, 'windows-latest': 13 }),
   messaging: Object.freeze({ 'ubuntu-latest': 2, 'windows-latest': 3 }),
   journeys: Object.freeze({ 'ubuntu-latest': 1, 'windows-latest': 3 }),
 })
