@@ -32,6 +32,15 @@ DEFERRED_ASKS = 20
 TICK = 60.0
 # An injection whose turn never started (Hermes did not run it) stops holding the plugin after this long.
 NEVER_STARTED = 600.0
+# An owed ACK is asked again until the board's open limit from its take (OPEN_LIMIT_MS); by then the board has called the
+# card unsure and freed the session's next answer, so the plugin drops it and sends nothing.
+OPEN_LIMIT = 1800.0
+# The ack codes that are the board's decision (hooks/messaging.ts messageReceipt, messageId): asking again cannot change
+# them. Every other code (BOARD_NOT_RUNNING, a busy store or lock, OFFLINE, an older board) is asked again.
+ACK_ENDS = frozenset({'MESSAGE_DISMISSED', 'MESSAGE_EXPIRED', 'TARGET_MISMATCH', 'CLAIM_REQUIRED', 'RECEIPT_CONFLICT',
+                      'ACK_REQUIRED', 'INVALID_TEXT', 'INVALID_ID'})
+# Exit waits this long for a take under way: give-back, take and release calls together (5 + 15 + 5 s), with room.
+CLOSE_WAIT = 30.0
 
 _logger = logging.getLogger('agent_board')
 
@@ -68,7 +77,7 @@ class Receiver:
         self.running = False
         self.pending = None   # the injected answer waiting for its turn's ACK
         self.kept = None      # a claim whose give-back failed: {'message', 'session', 'at'}
-        self.owed = None      # an ACK the board did not save yet: (pending, line), asked again at each tick
+        self.owed = []        # ACKs the board did not save yet: (pending, line), asked again at each tick
         self.taking = False
         self.taker = None
         self.close_owed = False
@@ -135,7 +144,6 @@ class Receiver:
                     self.pending = None  # its turn ended without telling the plugin
 
     def post_llm_call(self, session_id=None, user_message=None, assistant_response=None, **_):
-        settle = None
         with self.lock:
             self.switch(session_id)
             self.running = False
@@ -144,27 +152,32 @@ class Receiver:
                 self.pending = None
                 line = ack_line(assistant_response or '', pending['nonce'])
                 if line is not None:
-                    settle = (pending, line)
-        if settle is not None:
-            self.owed = settle
+                    self.owed.append((pending, line))
         self.deliver()
 
     def settle(self):
-        """Saves an owed ACK. A call that failed or got no answer is asked again at the next tick; an answer that refuses it
-        (the board no longer holds the message, as after a dismissal) ends it, since asking again cannot change that."""
-        owed = self.owed
-        if owed is None:
-            return True
-        pending, line = owed
-        summary = base64.b64encode(line[len('ACK ' + pending['nonce']):].strip().encode('utf8')).decode('ascii')
-        answer = self.call('ack', pending['session'], ['--id', pending['id'], '--nonce', pending['nonce'], *(['--summary-b64', summary] if summary else [])])
-        if isinstance(answer, dict):
-            self.owed = None
-            if answer.get('ok') is not True:
-                self.once('ACK_REFUSED')
-            return True
-        self.once('ACK_FAILED')
-        return False
+        """Saves the owed ACKs. Saved, or a code in ACK_ENDS (logged once): done. Anything else, no answer included, stays
+        owed for the next tick, until OPEN_LIMIT from its take: then it is dropped, logged once, with nothing sent."""
+        with self.lock:
+            owed = list(self.owed)
+        done = []
+        for one in owed:
+            pending, line = one
+            if self.clock() - pending['at'] >= OPEN_LIMIT:
+                self.once('ACK_DROPPED')
+                done.append(one)
+                continue
+            summary = base64.b64encode(line[len('ACK ' + pending['nonce']):].strip().encode('utf8')).decode('ascii')
+            answer = self.call('ack', pending['session'], ['--id', pending['id'], '--nonce', pending['nonce'], *(['--summary-b64', summary] if summary else [])])
+            code = answer.get('code') if isinstance(answer, dict) else None
+            if isinstance(answer, dict) and answer.get('ok') is True or code in ACK_ENDS:
+                if code in ACK_ENDS:
+                    self.once('ACK_REFUSED')
+                done.append(one)
+            else:
+                self.once('ACK_FAILED')
+        with self.lock:
+            self.owed = [one for one in self.owed if not any(one is finished for finished in done)]
 
     def on_session_end(self, session_id=None, interrupted=False, failed=False, **_):
         with self.lock:
@@ -203,14 +216,15 @@ class Receiver:
             self.taking, self.taker = True, threading.get_ident()
             self.idle.clear()
         try:
-            # An owed ACK goes first: the board holds the session's next answer until that one is settled.
-            if self.settle():
-                with self.lock:
-                    if self.pending is not None and not self.pending['started'] and self.clock() - self.pending['at'] >= NEVER_STARTED:
-                        self.pending = None
-                    session = None if self.closed or self.running or self.pending is not None else self.session
-                if session is not None:
-                    self.take(session)
+            # Owed ACKs go first, but hold no take back: the board itself keeps the session's next answer until one
+            # is settled or past its open limit, and a take reopens a mailbox an ACK found gone (OFFLINE).
+            self.settle()
+            with self.lock:
+                if self.pending is not None and not self.pending['started'] and self.clock() - self.pending['at'] >= NEVER_STARTED:
+                    self.pending = None
+                session = None if self.closed or self.running or self.pending is not None else self.session
+            if session is not None:
+                self.take(session)
         finally:
             with self.lock:
                 self.taking, self.taker = False, None
@@ -297,7 +311,7 @@ class Receiver:
                 # Called from inside the take itself (a hook it set off): the take's own end finishes the close.
                 self.close_owed = True
                 return
-        self.idle.wait(20)
+        self.idle.wait(CLOSE_WAIT)
         self.finish_close()
 
     def finish_close(self):
