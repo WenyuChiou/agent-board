@@ -180,6 +180,28 @@ test('grok hold stops taking before its deadline', () => fixture(async f => {
   assert.ok(Date.now() - started < 3500)
 }))
 
+test('grok hold whose take the board answers late hands the claim back and takes nothing', () => fixture(async f => {
+  f.writeWaitingBlock()
+  // The board claims the answer at once but answers the take 1.5 s later; the hook waits at most 150 ms for that reply.
+  const turns = [], releases = []
+  const board = await f.startBoard({
+    onAction: action => { if (action === 'mailbox-turn') turns.push(Date.now()); if (action === 'mailbox-release') releases.push(Date.now()) },
+    replyDelay: (action, result) => action === 'mailbox-turn' && result?.message ? 1500 : 0,
+  })
+  const started = Date.now()
+  const hold = f.run('StopHold', {}, 4000)
+  await holding(board)
+  board.queue('m-slow')
+  const res = await hold
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.stdout, '')
+  assert.ok(Date.now() - started < 4000, 'it ended by its own deadline')
+  // Each claim went back long before the board's late reply: the hook stopped waiting, and handed it back.
+  assert.ok(releases.length >= 1, 'the late claim was handed back')
+  for (const at of releases) assert.ok(at - Math.max(...turns.filter(one => one <= at)) < 1000, 'handed back before the late reply')
+  assert.equal(board.one('m-slow').status, 'queued')
+}))
+
 test('grok end_turn Stop delivers an answer left queued', () => fixture(async f => {
   // No question waiting and no hold: the floor still takes it before any question check.
   const board = await f.startBoard()

@@ -136,10 +136,15 @@ test('grok spent code that cannot be removed is reported', () => fixture(async f
 test('two grok holds on one session hand an answer over once', () => fixture(async f => {
   f.writeWaitingBlock()
   const board = await f.startBoard()
-  // Two windows on one session, so Grok lists the session twice: this test process and a stand-in Grok.
-  f.openWindow(process.pid, (await standIn(f)).pid)
-  const holds = [f.run('StopHold', {}, 9000), f.run('StopHold', {}, 9000)]
+  // Two windows on one session, so Grok lists the session twice: this test process and a stand-in Grok, each the owner of
+  // its own hold, the second through a shell the stand-in started.
+  const other = await standIn(f)
+  f.addProcess(other.pid, process.pid, Date.now() - 5000)
+  f.openWindow(process.pid, other.pid)
+  const holds = [f.run('StopHold', {}, 9000), f.run('StopHold', {}, 9000, {}, { shell: true, shellParent: other.pid })]
   await holding(board, 6000, 4)
+  // A hold that is not its window's owner takes once and exits: both are still holding.
+  assert.deepEqual(holds.map(hold => hold.child.exitCode), [null, null])
   board.queue('m-twice')
   // One hold takes it and exits; the other goes on holding with nothing to take, and is stopped here once a poll more has passed.
   const first = await Promise.race(holds)
@@ -300,8 +305,17 @@ test('grok hold ends after three reads of its row that fail', () => fixture(asyn
   rmSync(f.progress)
   mkdirSync(f.progress)
   const started = Date.now()
+  // An answer sent during the misses, once a poll has passed since the row went: a poll that cannot read the row takes nothing.
+  await sleep(300)
+  board.queue('m-miss')
+  const takes = board.calls.filter(one => one === 'mailbox-turn').length
   const res = await hold
+  const took = Date.now() - started
   assert.equal(res.status, 0, res.stderr)
   assert.equal(res.stdout, '')
-  assert.ok(Date.now() - started < 7000, 'ended by the misses, not by the deadline')
+  assert.equal(board.calls.filter(one => one === 'mailbox-turn').length, takes, 'no take while the row cannot be read')
+  assert.equal(board.one('m-miss').status, 'queued')
+  // Polls 250 ms apart: three misses take two intervals at least after the first, so one miss alone does not end it.
+  assert.ok(took >= 480, `ended ${took} ms after the row went, before a third miss`)
+  assert.ok(took < 7000, 'ended by the misses, not by the deadline')
 }))

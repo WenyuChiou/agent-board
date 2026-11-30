@@ -155,6 +155,9 @@ ${preload}
             store = out.state
             // Runs after the board acted and before it answers: where a hook can be killed with the board's change made.
             opts.beforeReply?.(action, out.result)
+            // A board slow to answer: the change is made, and the reply comes this many ms later.
+            const late = opts.replyDelay?.(action, out.result) ?? 0
+            if (late > 0) await new Promise(done => setTimeout(done, late))
             res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(out.result))
           } catch (error) { try { res.writeHead(409, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: error.message })) } catch {} }
         })
