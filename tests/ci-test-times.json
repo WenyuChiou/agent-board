@@ -2091,6 +2091,7 @@
     "tests/preflight-lock-policy.test.mjs": 177,
     "tests/prompt-hooks.test.mjs": 65612,
     "tests/question-clarity.test.mjs": 421,
+    "tests/question-message.test.mjs": 313,
     "tests/queued-count.test.mjs": 4452,
     "tests/readme-codex-trust.test.mjs": 440,
     "tests/report-tail.test.mjs": 215,
