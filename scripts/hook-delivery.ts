@@ -3,7 +3,7 @@ import { existsSync, readFileSync, unlinkSync } from 'node:fs'
 import { request } from 'node:http'
 import { join, posix } from 'node:path'
 import { deliveryText, isHostTurn, SURFACE_IDS } from '../hooks/messaging.ts'
-import { isSessionEnd, isStepEnd, isTurnStart, mailboxId, STEP_END_MIN_MS, stepEndEnvelope, turnStartEnvelope } from '../hooks/hook-messages.ts'
+import { isSessionEnd, isStepEnd, isTurnStart, mailboxId, STEP_END_MIN_MS, stepEndEnvelope, stopWaitStep, turnStartEnvelope } from '../hooks/hook-messages.ts'
 import { sessionPushNote } from '../hooks/others.ts'
 import { parseProgress } from '../hooks/parse.ts'
 import { STRINGS } from '../hooks/strings.ts'
@@ -356,10 +356,42 @@ const STOP_WAIT_VISIBLE_MS = 30_000
 const STOP_WAIT_CAP_MS = 28_000
 const STOP_WAIT_POLL_MS = 400
 const STOP_WAIT_EXECUTION_CAP = 8
-// Kept back for the hold's end whatever its other steps cost (#2078): its end ping (at most 250 ms), then a last mailbox poll
-// (at least 300 ms), with room for the timers. A look at the board takes at most STOP_WAIT_LOOK_MS (two pings of 250 ms).
-const STOP_WAIT_END_MS = 600
-const STOP_WAIT_LOOK_MS = 500
+
+// The hold's wait (#2078), with its clock, its sleep and its board passed in, so a test runs the same loop on a simulated clock.
+export type StopWaitIo = {
+  now: () => number
+  sleep: (ms: number) => Promise<void>
+  hasQuestion: () => boolean
+  look: () => Promise<boolean>
+  poll: (left: number) => Promise<boolean>
+  end: () => Promise<void>
+}
+export const runStopWait = async (hookDeadline: number, io: StopWaitIo): Promise<boolean> => {
+  const waitEnd = Math.min(io.now() + STOP_WAIT_CAP_MS, hookDeadline - 1000)
+  try {
+    for (let iter = 1; io.now() < waitEnd; iter++) {
+      const sleepMs = Math.min(STOP_WAIT_POLL_MS, waitEnd - io.now())
+      if (sleepMs <= 0) break
+      await io.sleep(sleepMs)
+      // Each step runs only if the end still fits after its longest run (stopWaitStep), so the end below always has its time.
+      let step = stopWaitStep(iter, false, io.now(), hookDeadline)
+      if (step.do === 'look') {
+        if (!io.hasQuestion() || !await io.look()) break
+        step = stopWaitStep(iter, true, io.now(), hookDeadline)
+      }
+      if (step.do !== 'poll') break
+      if (await io.poll(step.left)) return true
+    }
+    // An answer sent while the board still read `now` is the hold's to hand over: the hold first says it ended, then looks
+    // once more. The board decides a send's line and queues it in one step, so every send after the end reads `nextTurn`,
+    // and every send before it is in the mailbox by the time the board answers the end.
+    await io.end()
+    const left = hookDeadline - io.now()
+    return left >= 300 ? await io.poll(left) : false
+  } finally {
+    await io.end()
+  }
+}
 
 // Loopback-only ping check for an open visible board page (#1841); never reads any Antigravity port, token, or sign-in.
 // `holdId`: the hold's session mailbox, sent with the look so the board reads this session's route as `now` while the looks keep coming (#2045).
@@ -482,7 +514,7 @@ export const deliverAntigravityStopWait = async (
     return true
   }
   // The hold tells the board it is looking only when it will still have time to say it ended and look once more.
-  if (hookDeadline - Date.now() < STOP_WAIT_LOOK_MS + STOP_WAIT_END_MS) return false
+  if (stopWaitStep(5, false, Date.now(), hookDeadline).do !== 'look') return false
   if (!await isLooking(250)) return false
 
   // One look in the session's mailbox: true once an answer was handed over.
@@ -508,31 +540,14 @@ export const deliverAntigravityStopWait = async (
     const left = hookDeadline - Date.now()
     if (left > 150) await boardPageAgo(messages, Math.min(250, left - 100), holdId, true)
   }
-  const waitEnd = Math.min(Date.now() + STOP_WAIT_CAP_MS, hookDeadline - 1000)
-  try {
-    for (let iter = 1; Date.now() < waitEnd; iter++) {
-      const sleepMs = Math.min(STOP_WAIT_POLL_MS, waitEnd - Date.now())
-      if (sleepMs <= 0) break
-      await new Promise(done => setTimeout(done, sleepMs))
-      // Each step runs only if STOP_WAIT_END_MS is still left after its longest run, so the end below always has its time.
-      if (iter % 5 === 0) {
-        if (!hasWaitingQuestion(progress, session, readLocal, hash)) break
-        if (hookDeadline - Date.now() - STOP_WAIT_END_MS < STOP_WAIT_LOOK_MS) break
-        if (!await isLooking(250)) break
-      }
-      const left = hookDeadline - Date.now() - STOP_WAIT_END_MS
-      if (left < 300) break
-      if (await poll(left)) return true
-    }
-    // An answer sent while the board still read `now` is the hold's to hand over: the hold first says it ended, then looks
-    // once more. The board decides a send's line and queues it in one step, so every send after the end reads `nextTurn`,
-    // and every send before it is in the mailbox by the time the board answers the end.
-    await end()
-    const left = hookDeadline - Date.now()
-    return left >= 300 ? await poll(left) : false
-  } finally {
-    await end()
-  }
+  return await runStopWait(hookDeadline, {
+    now: () => Date.now(),
+    sleep: ms => new Promise(done => setTimeout(done, ms)),
+    hasQuestion: () => hasWaitingQuestion(progress, session, readLocal, hash),
+    look: () => isLooking(250),
+    poll,
+    end,
+  })
 }
 
 // Grok Build's own Stop hold (#1404): a second Stop command, run after the reporter, that keeps a turn that ended on a question
