@@ -6,11 +6,11 @@ import { spawn } from 'node:child_process'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { createCodexClientsReader, startCodexReceiver } from '../scripts/codex-receiver.mjs'
+import { pause as delay } from './helpers/wait.mjs'
 
 // #1898: on Windows the Codex receiver keeps one PowerShell open for the process-list read. A stand-in program takes the
 // PowerShell's place (tests/helpers/powershell-stand-in.mjs), so these run anywhere.
 const standIn = fileURLToPath(new URL('./helpers/powershell-stand-in.mjs', import.meta.url))
-const delay = ms => new Promise(done => setTimeout(done, ms))
 const isAlive = pid => { try { process.kill(pid, 0); return true } catch { return false } }
 // Waits, up to a bound, until the stand-in's log shows what a test needs, so a slow start does not race the test.
 const until = async (check, ms = 10_000) => { const end = Date.now() + ms; while (!check()) { assert.ok(Date.now() < end, 'the stand-in did not get there in time'); await delay(10) } }
