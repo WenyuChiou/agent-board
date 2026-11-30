@@ -1,4 +1,10 @@
 import { boardRun } from '../hooks/board-commands'
+import { mailboxId } from '../hooks/hook-messages'
+import { messageStatus } from '../hooks/message-status'
+import { queueMessage } from '../hooks/messaging'
+import type { Message, MessageState } from '../hooks/messaging'
+import { queuedMessagingOf } from '../hooks/queued-store'
+import { visiblePaneText } from './fixtures/pane-world'
 import { parseQuestions } from '../hooks/questions'
 import {
   ARCHIVE,
@@ -4221,4 +4227,85 @@ test('the pane count row in Chinese waits for its own widest count, two columns 
       }
     } finally { await ui.unmount() }
   }
+})
+
+// #232: the terminal board and --print say under a session what became of the last message the board sent it
+// (hooks/board.ts messageLine, plan-0.26.0.md B4); the Claude pane said nothing. It now reads the same stored receipt
+// and shows the same line. Synthetic data only.
+const RECEIPT_AT = Date.parse('2026-10-16T12:00:00.000Z')
+const RECEIPT_STATES = ['queued', 'delivered', 'read', 'answered', 'unsure', 'notDelivered'] as const
+const receiptSession = (index: number): string => `${String(index + 1).repeat(8)}-2222-4333-8444-555555555555`
+const receiptBoard = `# Progress\n\n${RECEIPT_STATES.map((state, index) => `## Synthetic project ${index + 1}\n<!-- auto session=abcdef0${index + 1} agent=codex resume=${receiptSession(index)} state=waiting updated=2026-10-16T11:59:00Z -->\n### Synthetic task ${state}\n- [?] Blue or green ${index + 1}?\n<!-- /auto session=abcdef0${index + 1} -->\n`).join('\n')}`
+const RECEIPT_STORE = `/home/me/.cache/agent-board/agent-board-${sha256(FILE).slice(0, 16)}-messages/messages.json`
+const receiptId = (state: string): string => `SYNTHETIC-RECEIPT-${state.toUpperCase()}`
+// One message to each session, moved by hand to the receipt its state names, as the page's server leaves it. The
+// answered one answers the board's own question in that session, by the id the board's question ledger gave it.
+const receiptStore = (answers = 'synthetic-question'): string => {
+  const boxes = RECEIPT_STATES.map((_, index) => ({ id: mailboxId('codex', receiptSession(index)), agent: 'codex', session: receiptSession(index), surface: 'CLI', turn: 'session' as const, scope: 'mailbox' as const, expires: RECEIPT_AT + 3_600_000 }))
+  let state: MessageState = { messages: [], mailboxes: boxes }
+  const sent = RECEIPT_AT - 10 * 60_000
+  for (const [index, name] of RECEIPT_STATES.entries()) {
+    const box = boxes[index]!
+    state = queueMessage(state, { id: receiptId(name), text: 'Blue', target: box.id, turn: 'session', ...(name === 'answered' ? { answers } : {}) }, 'board', box, sent).state
+  }
+  const moved: Record<string, Partial<Message>> = {
+    queued: {},
+    delivered: { status: 'accepted', claimed: 1, hasAccepted: true },
+    read: { status: 'acknowledged', claimed: 1, hasAccepted: true, reply: 'Got it' },
+    answered: { status: 'accepted', claimed: 1, hasAccepted: true, updated: RECEIPT_AT - 90_000 },
+    unsure: { status: 'uncertain', claimed: 1, error: 'TIMEOUT' },
+    notDelivered: { status: 'rejected', error: 'STOPPED' },
+  }
+  const messages = state.messages.map(one => ({ ...one, ...moved[RECEIPT_STATES.find(name => receiptId(name) === one.id)!] }))
+  return JSON.stringify({ version: 2, ...state, messages })
+}
+
+test('the pane shows the status of the last message to a session, in each state, with no id or path (#232)', async ($, on) => {
+  const world: World = { files: new Map([[FILE, receiptBoard]]), mtime: 1, hasTasks: true, store: { lang: 'en', autoConnectOff: true, opened: ['waiting'] } }
+  const clock = engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/persona_framework', surface: 'desktop', isInteractive: true })
+  await clock.advance(5100)
+  const asked = (JSON.parse(world.files.get(QUESTIONS) ?? '{"records":[]}') as { records: Array<{ id: string; words: string; firstObserved: number }> }).records
+    .find(record => record.words === `Blue or green ${RECEIPT_STATES.indexOf('answered') + 1}?`)
+  expect(asked).toBeDefined()
+  const store = receiptStore(asked!.id)
+  world.files.set(RECEIPT_STORE, store)
+  await clock.advance(5100)
+  const now = RECEIPT_AT + 10_200
+  const shown = queuedMessagingOf(store, now).messages
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+  try {
+    const drawn = visiblePaneText(await ui.drawn())
+    for (const [index, name] of RECEIPT_STATES.entries()) {
+      const one = shown.find(message => message.id === receiptId(name))!
+      // The words the terminal board gives this message (hooks/board.ts messageLine), for a question first seen at `asked`.
+      const status = messageStatus(one, now, EN, asked!.firstObserved)
+      expect(status?.state).toBe(name)
+      expect(drawn).toContain(status!.line)
+      for (const id of [one.id, one.target, receiptSession(index), asked!.id, RECEIPT_STORE, 'messages.json']) expect(status!.line).not.toContain(id)
+    }
+    for (const id of [...RECEIPT_STATES.map(receiptId), asked!.id, RECEIPT_STORE]) expect(drawn).not.toContain(id)
+  } finally { await ui.unmount() }
+})
+
+test('with no message store the pane renders as it does today (#232)', async ($, on) => {
+  const world: World = { files: new Map([[FILE, receiptBoard]]), mtime: 1, hasTasks: true, store: { lang: 'en', autoConnectOff: true, opened: ['waiting'] } }
+  const clock = engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/persona_framework', surface: 'desktop', isInteractive: true })
+  await clock.advance(5100)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+  try {
+    // Press handles are numbered afresh at each draw: everything else must match.
+    const drawing = async (): Promise<string> => JSON.stringify(await ui.drawn()).replace(/"handle":\d+/g, '"handle":0')
+    const before = await drawing()
+    // With the store, the lines show: the same pane drawn with no store is then a pane without them.
+    world.files.set(RECEIPT_STORE, receiptStore())
+    await clock.advance(5100)
+    const withStore = visiblePaneText(await ui.drawn())
+    expect(withStore).toContain(EN.statusRead('Got it'))
+    world.files.delete(RECEIPT_STORE)
+    await clock.advance(5100)
+    expect(await drawing()).toBe(before)
+    expect(visiblePaneText(await ui.drawn())).not.toContain(EN.statusRead('Got it'))
+  } finally { await ui.unmount() }
 })

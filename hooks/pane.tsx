@@ -17,6 +17,8 @@ import { agentLabel } from './strings'
 import { askColor, stepColor, toneColor } from './palette'
 import type { Palette } from './palette'
 import { isLiveAsk, OLDER_SHOWN, questionHead, replyHint } from './view'
+import { latestMessage, messageStatus } from './message-status'
+import type { StatusMessage, StatusTone } from './message-status'
 import { barPieces, barRole, DEFAULT_BAR_STYLE } from './progress-bar'
 import type { BarStyle, Cell } from './progress-bar'
 import type { Focus, PrView, StepRef, TaskRow, Tone, View, ViewStep, WaitingItem } from './view'
@@ -102,6 +104,8 @@ export type PaneModel = {
   palette: Palette
   // The progress bar's style, from the board's settings file (#1085); absent means Ink.
   barStyle?: BarStyle
+  // The messages the board sent, from the page's message store as the last look read it (#232); absent with no store.
+  messages?: readonly StatusMessage[]
   s: Strings
 }
 
@@ -228,6 +232,22 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
   }
 
   const spacer = () => <Box flexGrow={1} />
+
+  // The status of the last message the board sent to a session, or of the answer to a question, in the words the
+  // terminal board and the page use (#232, plan-0.26.0.md B4): read from the stored receipt alone, with no id or path.
+  // A kept question shows only the answer sent to it, as the terminal board's does: its session has moved on.
+  const statusTone: Readonly<Record<StatusTone, string>> = { wait: palette.muted, done: palette.done, alert: palette.alert }
+  const messageLine = (item: { agent: string; nativeSession?: string; at?: number; questionId?: string; ageStage?: WaitingItem['ageStage'] }, indent = 0) => {
+    if (model.messages === undefined || model.messages.length === 0) return null
+    const isKept = item.ageStage === 'reminder' || item.ageStage === 'older'
+    const one = latestMessage(model.messages, item.agent, isKept ? undefined : item.nativeSession, item.questionId)
+    const status = one === undefined ? null : messageStatus(one, view.now, s, item.at)
+    return status === null ? null : (
+      <Box paddingLeft={indent}>
+        <Text color={statusTone[status.tone]} wrap="wrap">{status.line}</Text>
+      </Box>
+    )
+  }
   const muted = (text: string, wrap: 'wrap' | 'truncate-end' = 'wrap') => (
     <Text color={palette.muted} wrap={wrap}>
       {text}
@@ -583,6 +603,7 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
                 {it.item.text}
               </Text>
             </Box>
+            {messageLine(it.item)}
             {!(model.expanded === it.item.key && (
               isOpen('waiting') && view.waiting.some(item => item.key === it.item.key) ||
               isOpen('reminder') && (view.reminder ?? []).some(item => item.key === it.item.key) ||
@@ -631,6 +652,7 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
             {meta.join(' · ')}
           </Text>
         </Box>
+        {messageLine(row, 2)}
         {row.runs !== undefined && (
           <Box paddingLeft={2}>
             <Text color={palette.muted} wrap="truncate-end">{row.runs}</Text>
@@ -664,6 +686,7 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
         {spacer()}
         <Text color={palette.muted} wrap="truncate-end">{` ${item.project}`}</Text>
       </Box>
+      {messageLine(item, 2)}
       {model.expanded !== item.key && cardResult(item.key)}
       {model.expanded === item.key && <Box paddingLeft={2}>{askDetail(item)}</Box>}
     </Box>

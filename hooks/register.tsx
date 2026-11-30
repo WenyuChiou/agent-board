@@ -1266,6 +1266,14 @@ const withQueued = async ($: EngineInterface, view: View, s: Strings): Promise<V
   return shown
 }
 
+// The messages the board sent, from the store the last look read, for the pane's status lines (#232). Undefined with no
+// store, or one that does not parse: the pane then draws as it did before.
+const storedMessages = async ($: EngineInterface, now: number): Promise<PaneModel['messages']> => {
+  const text = await read($, queuedStore)
+  if (text === null) return undefined
+  try { return queuedMessagingOf(text, now).messages } catch { return undefined }
+}
+
 // Re-reads the file only when its mtime or size moved, so the 2s timer is a stat. Only the 2s
 // timer (`canReplace`) takes a held poll's place: the polls the write queue runs return at once,
 // as before, so no write waits behind a second held read.
@@ -5039,6 +5047,7 @@ export const register: Register = (on, options) => {
       hasQuestionsProblem: await read($, hasQuestionsProblem),
       palette,
       barStyle: await read($, barStyle),
+      messages: await storedMessages($, view.now),
       s,
     }
     const failure = (text: string): PressOutcome => ({ text, tone: 'alert' })
