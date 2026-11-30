@@ -73,9 +73,10 @@ export const redact = (text: string, home: string, isWindows = false): string =>
     .replace(PREFIXED, MASK)
 }
 
-// A command an agent asks to run, as one line of words for a card (#1798). The line is made first (control characters, bidi marks and
-// every kind of white space become one space) and masked after, so a secret split by a tab or two spaces is still one `--flag value`.
-// `redact` runs, then the forms below that a command line has and a sentence does not. A list of forms never names every secret: the
+// A command an agent asks to run, as one line of words for a card (#1798). The line is made first (a run of spaces, tabs and line
+// breaks becomes one space; control characters, bidi marks and other white space become a mark, see `approvalWords`) and masked
+// after, so a secret split by a tab or two spaces is still one `--flag value`. `redact` runs, then the forms below that a command
+// line has and a sentence does not. A list of forms never names every secret: the
 // page on the local network never gets this line, and the board script keeps no more of it than the first 2,000 characters.
 export const CONTROLS = /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb\u034f\ufe00-\ufe0f\u{E0000}-\u{E007F}]+/gu
 const PASS_FLAG = new RegExp(`(--(?:[\\w-]*-)?(?:password|passwd|pwd|pass|token|secret|api-?key|access-?key|private-?key|auth|credentials?|key)(?:[= ]+))(?:${VALUE})`, 'gi')
@@ -97,25 +98,38 @@ const SHORT_P = /(?<=\s)(-p)("[^"\n]*(?:"|$)\S*|'[^'\n]*(?:'|$)\S*|[-=]*[^\s=-]\
 // (a backslash, or PowerShell's backtick) right before a space, which joins the next word to the secret. A pattern cannot tell
 // where a shell argument like that ends, so the card gives up the rest of the command instead. After a flag the quote or the
 // escaped space must be in its value's word; after `key:` or `password=` any later quote counts, since such a pair often sits
-// inside a quoted header or JSON, and an escaped space counts in the value's word. The words after the secret could be kept by
-// reading one shell argument whole (#2055).
+// inside a quoted header or JSON, and an escaped space counts in the value's word. So does a mark (`approvalWords`) in the
+// value's word: a shell keeps it in the word, PowerShell may split there, so where the secret ends is not known either (#1805).
+// The words after the secret could be kept by reading one shell argument whole (#2055).
 const PLAIN_SPAN = `(?:"[^"\\\\\`\\n]*"|'[^'\\\\\\n]*')(?:\\s|$)`
 const FLAG_START = `--(?:[\\w-]*-)?(?:password|passwd|pwd|pass|token|secret|api-?key|access-?key|private-?key|auth|credentials?|key)[= ]+|(?:^|(?<=\\s))(?:-u|--user|--proxy-user)(?:[= ]+|(?<=-u))|\\bsshpass\\s+(?:-\\S+\\s+)*-p\\s*|(?<=\\s)-p`
 const KEY_START = `[\\w-]{0,40}(?:key|secret|token|pass(?:word|wd)?|pwd|credentials?)["']?[ \\t]*[:=][ \\t]*`
 // One word's characters up to its end: anything but white space, a quote or an escape, or an escape that is not before a space.
 const WORD_PART = `(?:[^\\s"'\\\\\`]|[\\\\\`](?!\\s))*`
 const ESCAPED_SPACE = `[\\\\\`]\\s`
-const UNCLEAR_SECRET = new RegExp(`(${FLAG_START})(?!${PLAIN_SPAN})(?=${WORD_PART}(?:["']|${ESCAPED_SPACE})).*$|(${KEY_START})(?!${PLAIN_SPAN})(?=.*["']|${WORD_PART}${ESCAPED_SPACE}).*$`, 'i')
+const MARK = '�'
+const UNCLEAR_SECRET = new RegExp(`(${FLAG_START})(?!${PLAIN_SPAN})(?=${WORD_PART}(?:["']|${ESCAPED_SPACE}|${MARK})).*$|(${KEY_START})(?!${PLAIN_SPAN})(?=.*["']|${WORD_PART}(?:${ESCAPED_SPACE}|${MARK})).*$`, 'i')
 
-export const approvalWords = (text: string, home: string, isWindows: boolean, max: number): string => {
-  const line = text.replace(CONTROLS, ' ').replace(/\s+/g, ' ').trim().slice(0, 20000)
-    .replace(UNCLEAR_SECRET, (_whole, flag: string | undefined, key: string | undefined) => `${flag ?? key ?? ''}${MASK}`)
-
-  // The cut to `max` comes last, so a secret is never half cut into a shape the patterns no longer know.
-  return redact(line, home, isWindows)
+const maskCommand = (line: string, home: string, isWindows: boolean): string =>
+  redact(line.replace(UNCLEAR_SECRET, (_whole, flag: string | undefined, key: string | undefined) => `${flag ?? key ?? ''}${MASK}`), home, isWindows)
     .replace(PASS_FLAG, `$1${MASK}`)
     .replace(USER_FLAG, `$1${MASK}`)
     .replace(SSHPASS, `$1${MASK}`)
     .replace(SHORT_P, (whole, flag: string, value: string) => value.startsWith('"') || value.startsWith("'") || /[A-Z0-9]/.test(value) || value.replace(/^[-=]+/, '').length >= 6 ? `${flag}${MASK}` : whole)
-    .slice(0, max)
+
+// A shell splits a command at a space, a tab or a line break, and nowhere else: a control mark or any other kind of white
+// space (a zero-width or no-break space, a carriage return) is part of the word it sits in. Each run of them stays one mark
+// while the patterns run, so a secret that holds one is masked whole, or to the end of the line (#1805). A word of marks
+// alone (the carriage return of a Windows line break) is white space. PowerShell does split at a no-break space, so while a
+// mark is left, the card shows it as a space and the patterns run once more, and a secret after one is masked too.
+const MARKS = /�+/g
+
+export const approvalWords = (text: string, home: string, isWindows: boolean, max: number): string => {
+  const line = text.replace(/[\t\n]+/g, ' ').replace(CONTROLS, MARK).replace(/[^\S ]+/g, MARK).replace(/(?<=^| )�+(?= |$)/g, '')
+    .replace(/ +/g, ' ').trim().slice(0, 20000)
+  const masked = maskCommand(line, home, isWindows)
+  const shown = masked.includes(MARK) ? maskCommand(masked.replace(MARKS, ' ').replace(/ +/g, ' ').trim(), home, isWindows) : masked
+
+  // The cut to `max` comes last, so a secret is never half cut into a shape the patterns no longer know.
+  return shown.slice(0, max)
 }

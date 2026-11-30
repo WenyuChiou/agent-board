@@ -8962,6 +8962,32 @@ test('a Codex approval command masks a -p password that starts with a dash or an
   }
 }))
 
+test('a Codex approval command masks a password that holds a zero-width or a no-break space to the end of the line, and one after a no-break space (#1805)', () => fixture(f => {
+  f.install('--apply')
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  const zero = '\u200b'
+  const noBreak = '\u00a0'
+  // A shell keeps either mark inside the word and PowerShell may split there, so where a password with one ends is not
+  // known: the card gives up the rest of the line. A password after a no-break space is masked as PowerShell reads it.
+  for (const [command, leak, shown] of [
+    [`mysql --password Synth${zero}eticTail123 synthetic_db`, 'eticTail123', 'mysql --password •••'],
+    [`sshpass -p Ab1${noBreak}SecondHalf ssh synthetic-host`, 'SecondHalf', 'sshpass -p •••'],
+    [`curl -u synthetic:pa${zero}ssTail https://example.test`, 'ssTail', 'curl -u •••'],
+    [`mysql -pAb1${noBreak}TailWord synthetic_db`, 'TailWord', 'mysql -p•••'],
+    [`mysql --password=Synth\retic9 synthetic_db`, 'etic9', 'mysql --password=•••'],
+    [`deploy --password Ab1${noBreak}--token Secret9 synthetic_db`, 'Secret9', 'deploy --password •••'],
+    [`mysql --password${noBreak}Secret99 synthetic_db`, 'Secret99', 'mysql --password ••• synthetic_db'],
+  ]) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
+    const text = readFileSync(f.progress, 'utf8')
+    assert.ok(!text.includes(leak), command)
+    assert.ok(text.includes(`Codex asks to run a command: ${shown}\n`), command)
+  }
+  // A mark that holds no secret shows as a space, as before.
+  assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command: `mkdir -p build${noBreak}out` } }).status, 0)
+  assert.ok(readFileSync(f.progress, 'utf8').includes('Codex asks to run a command: mkdir -p build out\n'))
+}))
+
 test('a Codex approval command whose secret is not one plain quoted span is masked to the end of the line (#1798)', () => fixture(f => {
   f.install('--apply')
   assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
