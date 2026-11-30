@@ -39,6 +39,9 @@ const tsMod = await (async () => ({
   ...await importTs('../hooks/view.ts'),
 }))()
 
+// The hold's loop with its clock and its board passed in (#2078): read through the module, so a missing export fails inside a test.
+const delivery = await importTs('../scripts/hook-delivery.ts')
+
 const fixture = async (folder, fn) => {
   const home = mkdtempSync(join(tmpdir(), 'agy-stop-route-'))
   const servers = []
@@ -750,6 +753,77 @@ test('agy hold with too little time before the hook deadline to end it does not 
   assert.equal(srv.pingCount, 0, 'no look at the board')
   assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
 }))
+
+// The hold's step rule (#2078): each step runs only if the end ping and a last poll still fit after its longest run.
+test('agy hold step: a look round with 990 ms left ends the wait instead of looking', () => {
+  assert.deepEqual(tsMod.stopWaitStep(5, false, 9010, 10_000), { do: 'end' })
+})
+
+test('agy hold step: a look round needs the look and the end time, to the millisecond', () => {
+  assert.deepEqual(tsMod.stopWaitStep(5, false, 8900, 10_000), { do: 'look' })
+  assert.deepEqual(tsMod.stopWaitStep(5, false, 8901, 10_000), { do: 'end' })
+})
+
+test('agy hold step: a poll\'s budget leaves the end its time', () => {
+  assert.deepEqual(tsMod.stopWaitStep(4, false, 9010, 10_000), { do: 'poll', left: 390 })
+  assert.deepEqual(tsMod.stopWaitStep(5, true, 9100, 10_000), { do: 'poll', left: 300 })
+  assert.deepEqual(tsMod.stopWaitStep(5, true, 9101, 10_000), { do: 'end' })
+})
+
+// A simulated clock: the wait starts at 0, a look takes 480 ms (a slow board), a poll 10 ms, the end ping 240 ms; the board
+// stamps an answer `now` just before it reads the end, so only the poll after the end finds it.
+const simulatedHold = ({ deadline, isPageGone = false, answerAtPoll = 0, stallAfterPoll = 0 }) => {
+  const log = []
+  let t = 0
+  let polls = 0
+  let isEnded = false
+  let isQueued = false
+  const io = {
+    now: () => t,
+    sleep: async ms => { t += ms },
+    hasQuestion: () => true,
+    look: async () => { log.push(`look ${t}`); t += 480; return !isPageGone },
+    poll: async left => {
+      polls += 1
+      log.push(`poll ${t} ${left}`)
+      t += 10
+      if (polls === stallAfterPoll) t += 400
+      return isQueued || polls === answerAtPoll
+    },
+    end: async () => {
+      if (isEnded) return
+      isEnded = true
+      log.push(`end ${t}`)
+      isQueued = true
+      t += 240
+    },
+  }
+  return { io, log }
+}
+
+test('agy hold loop: near its deadline with a slow board it ends while the end and a last poll still fit, and takes the answer', async () => {
+  const { io, log } = simulatedHold({ deadline: 2990 })
+  assert.equal(await delivery.runStopWait(2990, io), true)
+  assert.deepEqual(log, ['poll 400 1990', 'poll 810 1580', 'poll 1220 1170', 'poll 1630 760', 'end 1990', 'poll 2230 760'])
+})
+
+test('agy hold loop: a stall after its fourth poll skips the fifth round and still takes the answer', async () => {
+  const { io, log } = simulatedHold({ deadline: 2990, stallAfterPoll: 4 })
+  assert.equal(await delivery.runStopWait(2990, io), true)
+  assert.deepEqual(log, ['poll 400 1990', 'poll 810 1580', 'poll 1220 1170', 'poll 1630 760', 'end 2040', 'poll 2280 710'])
+})
+
+test('agy hold loop: a page gone at the fifth round ends the wait once and looks in the mailbox once more', async () => {
+  const { io, log } = simulatedHold({ deadline: 30_000, isPageGone: true })
+  assert.equal(await delivery.runStopWait(30_000, io), true)
+  assert.deepEqual(log, ['poll 400 29000', 'poll 810 28590', 'poll 1220 28180', 'poll 1630 27770', 'look 2040', 'end 2520', 'poll 2760 27240'])
+})
+
+test('agy hold loop: an answer taken in the wait ends the hold once, with no further poll', async () => {
+  const { io, log } = simulatedHold({ deadline: 30_000, answerAtPoll: 2 })
+  assert.equal(await delivery.runStopWait(30_000, io), true)
+  assert.deepEqual(log, ['poll 400 29000', 'poll 810 28590', 'end 820'])
+})
 
 test('agy card goes back to nextTurn at once when the hold says it ended', () => holdWorld(w => {
   w.enroll('synthetic-hold-a', 'agy TUI', T)
