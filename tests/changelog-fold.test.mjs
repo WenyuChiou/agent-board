@@ -297,8 +297,11 @@ test('the fold names a squash merge with no type before its number as unreadable
     { subject: 'feat: a readable feature (#10)', paths: ['src/c.ts'] },
     // This one wrote its own CHANGELOG line, so the fold has its entry.
     { subject: '$(cat /tmp/synthetic-title.txt) (#11)', paths: ['CHANGELOG.md'] },
+    // Each is named by its own number at the end, not by an issue its subject names first, so the two stay apart.
+    { subject: 'Keep answers for #186 (#825)', paths: ['src/d.ts'] },
+    { subject: 'Keep answers for #186 (#826)', paths: ['src/e.ts'] },
   ]
-  assert.deepEqual(unreadableMerges(commits), ['#2042', '#7'])
+  assert.deepEqual(unreadableMerges(commits), ['#2042', '#7', '#825', '#826'])
 })
 
 test('the fold updates an existing version heading when run a second time after a late merge and folds late fragments', () => {
