@@ -23,7 +23,7 @@ export const HOOK_CLAIM = 'AGENT_BOARD_HOOK_CLAIM'
 // the worker keeps only a code from this fixed set in the hook log, so no other text from the script reaches it (#1404).
 export const HOOK_CODE = 'AGENT_BOARD_HOOK_CODE'
 export const GROK_HOLD_CODES = ['GROK_NOT_OWNER', 'GROK_OWNER_UNKNOWN', 'GROK_HOLD_NO_BOARD', 'GROK_MAILBOX_FAILED', 'GROK_ACCEPT_FAILED',
-  'BOARD_OLDER', 'ACK_CLAIM_UNSAVED'] as const
+  'BOARD_OLDER', 'ACK_CLAIM_UNSAVED', 'GROK_GONE_GIVEN_BACK', 'GROK_GONE_NOT_GIVEN_BACK'] as const
 export type GrokHoldCode = typeof GROK_HOLD_CODES[number]
 // Let the worker reap its reporter before an SDK caller applies its outer backstop.
 export const HOOK_WORKER_GRACE = 500

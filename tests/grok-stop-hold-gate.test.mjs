@@ -246,8 +246,8 @@ test('grok gate decides each combination of list, row and parent', () => fixture
   try {
     const lines = [
       // Decision (a): no live window listed. A run with no window takes only when its shell's parent lives and started no later.
-      ['empty list, parent alive, started before the shell', gate(ok, []), { kind: 'windowless' }],
-      ['empty list, parent alive, started with the shell', gate([[shell, alive, T], [alive, 1, T]], []), { kind: 'windowless' }],
+      ['empty list, parent alive, started before the shell', gate(ok, []), { kind: 'windowless', pid: alive }],
+      ['empty list, parent alive, started with the shell', gate([[shell, alive, T], [alive, 1, T]], []), { kind: 'windowless', pid: alive }],
       ['empty list, parent started after the shell', gate([[shell, alive, T], [alive, 1, T + 1000]], []), { kind: 'notOwner' }],
       ['empty list, parent ended', gate(gone, []), { kind: 'notOwner' }],
       ['empty list, parent start not read', gate([[shell, alive, T], [alive, 1]], []), { kind: 'unknown' }],
@@ -267,9 +267,9 @@ test('grok gate decides each combination of list, row and parent', () => fixture
       ['entry with the session id and a space each side', gate(ok, [{ session_id: ` ${session} `, pid: alive }]), { kind: 'unknown' }],
       ['a blank session id beside the readable entry', gate(ok, [...listed, { session_id: '', pid: alive }]), { kind: 'unknown' }],
       ['an unreadable entry beside the readable one', gate(ok, [...listed, { session_id: session }]), { kind: 'unknown' }],
-      ['another session entry with no pid', gate(ok, [{ session_id: 'another-session' }]), { kind: 'windowless' }],
-      ['another session entry with a text pid', gate(ok, [{ session_id: 'another-session', pid: 'x' }]), { kind: 'windowless' }],
-      ['a good pid whose process ended is dropped', gate(ok, [{ session_id: session, pid: ended }]), { kind: 'windowless' }],
+      ['another session entry with no pid', gate(ok, [{ session_id: 'another-session' }]), { kind: 'windowless', pid: alive }],
+      ['another session entry with a text pid', gate(ok, [{ session_id: 'another-session', pid: 'x' }]), { kind: 'windowless', pid: alive }],
+      ['a good pid whose process ended is dropped', gate(ok, [{ session_id: session, pid: ended }]), { kind: 'windowless', pid: alive }],
       // The rest of the order, as it was.
       ['no shell named', gate(ok, listed, 0), { kind: 'unknown' }],
       ['list unreadable', gate(ok, null), { kind: 'unknown' }],
@@ -284,7 +284,7 @@ test('grok gate decides each combination of list, row and parent', () => fixture
       ['parent not listed, another window listed', gate(gone, listed), { kind: 'notOwner' }],
     ]
     // One line of text per case, so a failure names each case that differs.
-    const text = (label, one) => `${label}: ${one.kind}${one.kind === 'owner' ? ` of ${one.pid}, shell started ${one.shellStarted}` : ''}`
+    const text = (label, one) => `${label}: ${one.kind}${one.kind === 'owner' ? ` of ${one.pid}, shell started ${one.shellStarted}` : one.kind === 'windowless' ? ` of ${one.pid}` : ''}`
     assert.deepEqual(lines.map(([label, got]) => text(label, got)), lines.map(([label, , want]) => text(label, want)))
   } finally {
     for (const key of ['AGENT_BOARD_TEST_PID', 'AGENT_BOARD_TEST_PROCESS_TABLE']) { if (saved[key] === undefined) delete process.env[key]; else process.env[key] = saved[key] }

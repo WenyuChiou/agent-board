@@ -599,7 +599,7 @@ const shellRow = (shellPid: number): ShellRow | null => {
 // holds (a parent that has ended is `notOwner`); `notOwner` for any other Grok, a `-p --resume` of the session started while its
 // window is open included; `unknown` when the list or the shell's row, or a start the check needs, could not be read, or the hook
 // worker names no shell. The row is read before any branch. Only `owner` and `windowless` take.
-type GrokGate = { kind: 'owner'; pid: number; shellStarted: number } | { kind: 'windowless' | 'notOwner' | 'unknown' }
+type GrokGate = { kind: 'owner'; pid: number; shellStarted: number } | { kind: 'windowless'; pid: number } | { kind: 'notOwner' | 'unknown' }
 export const grokGate = (session: string, home: string, readLocal: (file: string) => string | null, shellPid: number): GrokGate => {
   if (!Number.isSafeInteger(shellPid) || shellPid <= 1) return { kind: 'unknown' }
   const listed = grokWindows(session, home, readLocal)
@@ -610,7 +610,7 @@ export const grokGate = (session: string, home: string, readLocal: (file: string
     if (!(row.ppid > 1)) return { kind: 'unknown' }
     if (!isAlive(row.ppid)) return { kind: 'notOwner' }
     if (row.started === null || row.parentStarted === null) return { kind: 'unknown' }
-    return row.parentStarted > row.started ? { kind: 'notOwner' } : { kind: 'windowless' }
+    return row.parentStarted > row.started ? { kind: 'notOwner' } : { kind: 'windowless', pid: row.ppid }
   }
   if (!listed.includes(row.ppid)) return { kind: 'notOwner' }
   if (row.started === null || row.parentStarted === null) return { kind: 'unknown' }
@@ -695,6 +695,16 @@ export const deliverGrokStopHold = async (
   }
 
   const handOver = async (message: MailboxMessage, mailbox: ReturnType<typeof hookMailbox>): Promise<boolean> => {
+    // Grok may have gone while the board answered the take: nothing can receive the block, so the claim goes back and the
+    // answer stays Queued for Grok's next turn, never read as delivered (#2059, Codex review of 39dd5d24).
+    const grokPid = gate.kind === 'owner' || gate.kind === 'windowless' ? gate.pid : null
+    if (!parents.every(isAlive) || grokPid === null || !isAlive(grokPid)) {
+      let isBack = false
+      const ref = mailbox.lastRef
+      if (ref !== null) try { await mailbox.release('grok', session, ref, Date.now()); isBack = true } catch {}
+      code(isBack ? 'GROK_GONE_GIVEN_BACK' : 'GROK_GONE_NOT_GIVEN_BACK')
+      return false
+    }
     // Printed before anything says it was handed over: a write that fails leaves the claim unaccepted, so it reads Unsure.
     try {
       await new Promise<void>((done, fail) => process.stdout.write(`${JSON.stringify(stepEndEnvelope(deliveryText(message, s)))}\n`, error => error ? fail(error) : done()))

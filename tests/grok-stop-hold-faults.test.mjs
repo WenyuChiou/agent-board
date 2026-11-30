@@ -228,6 +228,62 @@ test('grok hold ends when Grok is gone and its hook worker lives', () => fixture
   assert.equal(board.one('m-gone').status, 'queued')
 }))
 
+// Ends a stand-in Grok from inside the board's handling and waits (briefly, the board's reply held) until it is gone, so the
+// hook, which reads the reply well inside its 150 ms wait, finds Grok ended.
+const endNow = child => {
+  child.kill('SIGKILL')
+  for (const until = Date.now() + 80; Date.now() < until;) { try { process.kill(child.pid, 0) } catch { return } }
+}
+
+// Waits for the hook worker to log that it gave a claim back because its Grok had gone (the run itself ends with Grok).
+const goneLogged = async f => {
+  const until = Date.now() + 8000
+  while (!/GROK_GONE_GIVEN_BACK/.test(hookLog(f)) && Date.now() < until) await sleep(50)
+  assert.match(hookLog(f), /GROK_GONE_GIVEN_BACK/)
+}
+
+test('grok hold whose Grok exits while the board hands it an answer gives the claim back: the answer stays queued, never delivered', () => fixture(async f => {
+  f.writeWaitingBlock()
+  // The board claims the answer for the waiting hold, and Grok exits just before the board's reply reaches the hook, whose shell
+  // and worker live on: nothing can receive the block, so the claim goes back. The hook has the answer in hand (a reply it
+  // stopped waiting for is the deferred case, given back anyway).
+  let hold
+  const board = await f.startBoard({
+    beforeReply: (action, result) => { if (action === 'mailbox-turn' && result?.message) endNow(hold.child) },
+  })
+  const real = { AGENT_BOARD_TEST_PROCESS_TABLE: '' }
+  hold = f.run('StopHold', {}, 15000, real, { grok: true })
+  await holding(board, 12000)
+  board.queue('m-mid-take', 'Taken as Grok left')
+  const res = await hold
+  // The run ends with Grok; the hook worker, which lives on, logs why it gave the claim back once its script is done.
+  await goneLogged(f)
+  assert.equal(res.stdout, '', 'no block for a Grok that has gone')
+  assert.ok(board.calls.includes('mailbox-release'), 'the claim was given back')
+  assert.equal(board.calls.includes('mailbox-accept'), false, 'never accepted')
+  assert.equal(board.one('m-mid-take').status, 'queued')
+  assert.equal(board.log.find(one => one.gave === 'm-mid-take').askerGone, false, 'the hook had the answer in hand')
+}))
+
+test('grok run with no window whose Grok exits while the board hands it an answer gives the claim back', () => fixture(async f => {
+  f.writeWaitingBlock()
+  f.openWindow(null)
+  let run
+  const board = await f.startBoard({
+    beforeReply: (action, result) => { if (action === 'mailbox-turn' && result?.message) endNow(run.child) },
+  })
+  board.queue('m-headless-gone', 'Taken as the run left')
+  // A `-p` run is not on Grok's window list: a stand-in Grok that is not listed starts the hook's shell, and exits mid-take.
+  run = f.run('StopHold', {}, 15000, { AGENT_BOARD_TEST_PROCESS_TABLE: '' }, { grok: true, listed: false })
+  const res = await run
+  await goneLogged(f)
+  assert.equal(res.stdout, '', 'no block for a Grok that has gone')
+  assert.ok(board.calls.includes('mailbox-release'), 'the claim was given back')
+  assert.equal(board.calls.includes('mailbox-accept'), false, 'never accepted')
+  assert.equal(board.one('m-headless-gone').status, 'queued')
+  assert.equal(board.log.find(one => one.gave === 'm-headless-gone').askerGone, false, 'the hook had the answer in hand')
+}))
+
 test('grok hold whose own Grok has ended never takes for another window on its session', () => fixture(async f => {
   f.writeWaitingBlock()
   const board = await f.startBoard()
