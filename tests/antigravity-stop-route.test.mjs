@@ -699,23 +699,34 @@ test('agy hold that reaches its cap says it ended, then takes an answer sent whi
 test('agy hold near the hook deadline stops waiting while it still has time to say it ended and look once more', () => fixture('antigravity-cli', async f => {
   f.say('Blue or green?')
   f.writeWaitingBlock()
-  // A slow board answers each look 240 ms late. The hold's input is sent once node has started, and the board holds its
-  // first look until `loopAt`, so the wait starts there: its fifth poll, which also looks at the board, is its last before
-  // its cap, 1000 ms before the hook deadline.
+  // A slow board answers each look 240 ms late. The board answers the hold's first two looks (the page check and the hold's
+  // first word) so that its wait starts at `loopAt`, wherever in the first 500 ms after its input the hook starts. Its cap is
+  // then 1000 ms before the hook deadline and 1990 ms into the wait: the fifth round, where a look at the board would no
+  // longer leave time to say it ended and look once more.
   const stdinAt = Date.now() + 1500
-  const loopAt = stdinAt + 550
-  const deadline = loopAt + 2830
+  const loopAt = stdinAt + 500
+  const deadline = loopAt + 2990
   let srv
-  let isHoldSeen = false
+  let firstLookAt = null
+  let endAt = null
   srv = await f.startStandInServer(100, {
-    onHoldEnd: () => srv.queueReply('msg-at-deadline', 'Green at the deadline'),
+    onHoldEnd: () => { endAt = Date.now(); srv.queueReply('msg-at-deadline', 'Green at the deadline') },
     pingAt: headers => {
-      if (headers['x-board-hold'] !== undefined && headers['x-board-hold-end'] === undefined && !isHoldSeen) { isHoldSeen = true; return loopAt }
-      return Date.now() + 240
+      const now = Date.now()
+      const clamp = at => Math.min(now + 240, Math.max(now, at))
+      if (firstLookAt === null && headers['x-board-hold'] === undefined) return clamp(loopAt - 240)
+      if (firstLookAt === null && headers['x-board-hold-end'] === undefined) { firstLookAt = now; return clamp(loopAt) }
+      return now + 240
     },
   })
   const res = await f.spawnAsync('StopWait', {}, { deadline, stdinAt })
   assert.equal(res.status, 0, res.stderr)
+  // The case holds only if the wait started at `loopAt` and reached its fifth round: the hold's first word came in time,
+  // and its fourth poll in the wait was done before the cap.
+  assert.ok(firstLookAt !== null && firstLookAt <= loopAt, `hold's first look at ${firstLookAt === null ? 'none' : firstLookAt - loopAt} ms from loopAt`)
+  assert.ok(endAt !== null)
+  const waitPolls = srv.mailboxTurnCalls.filter(one => one.at > loopAt && one.at < endAt)
+  assert.ok(waitPolls.length >= 4 && waitPolls[3].at < deadline - 1000, `fourth poll in the wait at ${waitPolls[3] === undefined ? 'none' : waitPolls[3].at - (deadline - 1000)} ms from the cap`)
   assert.equal(srv.pingEnds.filter(one => one === '1').length, 1)
   // The answer the board stamped `now` before it read the end is handed over in this turn, slow looks and all.
   const out = JSON.parse(res.stdout.trim() || '{}')
@@ -732,8 +743,11 @@ test('agy hold with too little time before the hook deadline to end it does not 
   const srv = await f.startStandInServer(100)
   const res = await f.spawnAsync('StopWait', {}, { deadline: stdinAt + 900, stdinAt })
   assert.equal(res.status, 0, res.stderr)
-  assert.deepEqual(srv.pingHolds.filter(one => one !== undefined), [])
-  assert.deepEqual(srv.pingEnds.filter(one => one !== undefined), [])
+  // It looked at the mailbox, found nothing, and did not start a hold: no look at the board at all, so the board never
+  // heard it was looking.
+  assert.ok(srv.mailboxTurnCalls.length >= 1, 'the mailbox was polled')
+  assert.ok(srv.mailboxTurnCalls.every(one => !one.hasMessage))
+  assert.equal(srv.pingCount, 0, 'no look at the board')
   assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
 }))
 
