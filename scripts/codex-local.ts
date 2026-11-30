@@ -621,9 +621,10 @@ const saveReporterTail = (progress: string, fragment: Buffer): string => {
   }
 }
 
-// Codex and Cursor events name the session's folder. Of the status hooks, only OpenCode's plugin
-// (#217) and DeepSeek's (#1118) send one for that; the others keep their agent's heading.
-const filesByFolder = (mode: string, agent: string): boolean => mode === '--codex-event' || mode === '--agent-status' && (agent === 'opencode' || agent === 'deepseek')
+// Codex and Cursor events name the session's folder. Of the status hooks, OpenCode's plugin (#217),
+// DeepSeek's (#1118), Grok's (workspaceRoot) and Hermes's (cwd, #2044) file by it; Gemini (retired)
+// and Muse (frozen) keep their agent's heading.
+const filesByFolder = (mode: string, agent: string): boolean => mode === '--codex-event' || mode === '--agent-status' && (agent === 'opencode' || agent === 'deepseek' || agent === 'grok' || agent === 'hermes')
 
 // `planInput` is a plan the --plan-event step already turned into a report's input: the report then
 // runs as --report does and prints nothing, because Codex and Gemini read a hook's stdout as a decision.
@@ -650,7 +651,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     if (plan === null) return true
     // A plan with no block yet files like this agent's own status events: by the session's folder
     // for the agents that name one, else under the agent's own heading (never Codex's for another agent).
-    const planProject = ['codex', 'cursor', 'opencode'].includes(agent) ? folderProject(rawPlan.cwd) || agent : agent
+    const planProject = ['codex', 'cursor', 'opencode', 'grok', 'hermes'].includes(agent) ? folderProject(rawPlan.cwd || rawPlan.workspaceRoot) || agent : agent
     return runCodexLocal([...args.filter(arg => arg !== '--plan-event'), '--codex-report', '--session', plan.session], boardPath, s, { ...plan.input, planProject })
   }
   const home = resolve(flag('--home') ?? homedir())
