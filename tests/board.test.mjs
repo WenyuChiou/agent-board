@@ -6192,8 +6192,9 @@ test('a fixture server that outlives the cleanup wait is described by its state,
     // A child still loading Node from disk may be in disk sleep (D) for a moment, so that state counts too (#2041 review).
     const live = '[RSD] \\((running|sleeping|disk sleep)\\)'
     assert.match(text, new RegExp(`; state ${live};`))
-    // The main thread is named after the program file, which is `nodejs` in some Linux packages (#2041 review).
-    const mainThread = basename(process.execPath).slice(0, 15).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    // The main thread is named after the program file, which is `nodejs` in some Linux packages (#2041 review), or
+    // `MainThread` where Node names it itself, as Node 24 on CI's Ubuntu runners does.
+    const mainThread = '(?:' + basename(process.execPath).slice(0, 15).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '|MainThread)'
     assert.match(text, new RegExp(`; thread states ${mainThread}:[RSD]( \\S+:[A-Z])*;`))
     assert.match(text, /; command node <fixture>\/held\.js --serve-child;/)
     assert.match(text, new RegExp(`; other fixture processes ${other.pid} ${live} parent ${process.pid}: node <fixture>/held\\.js --watch$`))
