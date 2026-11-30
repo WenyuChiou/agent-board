@@ -781,7 +781,7 @@ test('agy hold step: a poll\'s budget leaves the end its time', () => {
 
 // A simulated clock: the wait starts at 0, a look takes 480 ms (a slow board), a poll 10 ms, the end ping 240 ms; the board
 // stamps an answer `now` just before it reads the end, so only the poll after the end finds it.
-const simulatedHold = ({ deadline, isPageGone = false, answerAtPoll = 0, stallAfterPoll = 0, questionMs = 0 }) => {
+const simulatedHold = ({ deadline, isPageGone = false, answerAtPoll = 0, stallAfterPoll = 0, questionMs = 0, goneAfterPoll = 0 }) => {
   const log = []
   let t = 0
   let polls = 0
@@ -806,6 +806,7 @@ const simulatedHold = ({ deadline, isPageGone = false, answerAtPoll = 0, stallAf
       isQueued = true
       t += 240
     },
+    isGone: () => goneAfterPoll > 0 && polls >= goneAfterPoll,
   }
   return { io, log }
 }
@@ -833,6 +834,14 @@ test('agy hold loop: a slow question check on the look round leaves the end and 
   const { io, log } = simulatedHold({ deadline: 3150, questionMs: 300 })
   assert.equal(await delivery.runStopWait(3150, io), true)
   assert.deepEqual(log, ['poll 400 2150', 'poll 810 1740', 'poll 1220 1330', 'poll 1630 920', 'end 2340', 'poll 2580 570'])
+})
+
+// The person stops agy's turn after the hold's second poll (#2045): the hold ends at the next round and makes no last poll, so an
+// answer queued by the end stays for the next turn.
+test('agy hold loop: a turn stopped in the wait ends the hold at the next round with no last poll', async () => {
+  const { io, log } = simulatedHold({ deadline: 30_000, goneAfterPoll: 2 })
+  assert.equal(await delivery.runStopWait(30_000, io), false)
+  assert.deepEqual(log, ['poll 400 29000', 'poll 810 28590', 'end 1220'])
 })
 
 test('agy hold loop: an answer taken in the wait ends the hold once, with no further poll', async () => {

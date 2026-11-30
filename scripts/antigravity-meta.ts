@@ -192,6 +192,22 @@ export const clientLocationFromPath = (rawPath: unknown): { kind: ClientKind; cl
   return null
 }
 
+// agy's own database of one conversation (`conversations/<id>.db` and its write-ahead log, in the CLI's folder): agy writes it
+// at once when the person stops or replaces a turn (Esc, Ctrl+C, alt+m), and not while a turn-end hook waits (#2045 A2). The
+// mark is each file's size and write time, so any write changes it; null when neither file is there.
+export const antigravityConversationMark = (transcriptPath: unknown, home: string, conversationId: string): string | null => {
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(conversationId)) return null
+  const fromPath = clientLocationFromPath(transcriptPath)
+  const dir = fromPath?.kind === 'antigravity-cli' ? fromPath.clientDir : join(home, '.gemini', 'antigravity-cli')
+  const parts = ['.db', '.db-wal'].map(ext => {
+    try {
+      const stat = lstatSync(join(dir, 'conversations', `${conversationId}${ext}`))
+      return stat.isFile() ? `${stat.size}:${stat.mtimeMs}` : ''
+    } catch { return '' }
+  })
+  return parts.every(part => part === '') ? null : parts.join('|')
+}
+
 const candidateDirs = (transcriptPath: unknown, artifactPath: unknown, home: string): Array<{ kind: ClientKind; dir: string }> => {
   const fromPath = clientLocationFromPath(transcriptPath) ?? clientLocationFromPath(artifactPath)
   const result: Array<{ kind: ClientKind; dir: string }> = []

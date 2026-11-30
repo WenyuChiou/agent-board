@@ -13,7 +13,7 @@ import type { CodexMeta } from '../hooks/runs.ts'
 import { HOOK_CLAIM, HOOK_CODE, hookTimeout } from '../hooks/hook-safety.ts'
 import type { GrokHoldCode } from '../hooks/hook-safety.ts'
 import { hookMailbox } from './board-messaging.ts'
-import { antigravityInputIsIn, antigravityReplyFirstLines, antigravityTranscriptSize } from './antigravity-meta.ts'
+import { antigravityConversationMark, antigravityInputIsIn, antigravityReplyFirstLines, antigravityTranscriptSize } from './antigravity-meta.ts'
 import { readSessionMeta } from './codex-history.ts'
 import { defaultMessagesDirectory } from './runtime-folder.ts'
 
@@ -365,6 +365,8 @@ export type StopWaitIo = {
   look: () => Promise<boolean>
   poll: (left: number) => Promise<boolean>
   end: () => Promise<void>
+  // True once the person stopped agy's turn (#2045): the hold ends at once and makes no last poll.
+  isGone: () => boolean
 }
 export const runStopWait = async (hookDeadline: number, io: StopWaitIo): Promise<boolean> => {
   const waitEnd = Math.min(io.now() + STOP_WAIT_CAP_MS, hookDeadline - 1000)
@@ -373,6 +375,7 @@ export const runStopWait = async (hookDeadline: number, io: StopWaitIo): Promise
       const sleepMs = Math.min(STOP_WAIT_POLL_MS, waitEnd - io.now())
       if (sleepMs <= 0) break
       await io.sleep(sleepMs)
+      if (io.isGone()) break
       // Each step runs only if the end still fits after its longest run (stopWaitStep), so the end below always has its time.
       let step = stopWaitStep(iter, false, io.now(), hookDeadline)
       if (step.do === 'look') {
@@ -390,7 +393,7 @@ export const runStopWait = async (hookDeadline: number, io: StopWaitIo): Promise
     // and every send before it is in the mailbox by the time the board answers the end.
     await io.end()
     const left = hookDeadline - io.now()
-    return left >= 300 ? await io.poll(left) : false
+    return left >= 300 && !io.isGone() ? await io.poll(left) : false
   } finally {
     await io.end()
   }
@@ -508,6 +511,13 @@ export const deliverAntigravityStopWait = async (
   if (immediateBox === undefined || immediateBox.hasNoFolder) return false
 
   if (!hasWaitingQuestion(progress, session, readLocal, hash)) return false
+  // The person can stop agy's turn while the hold waits (Esc, Ctrl+C, alt+m), and agy then drops what the hold prints. agy has
+  // no hook for that, but it writes this conversation's database at once, and not while the hold waits (#2045 A2). The hold
+  // notes the database now and claims nothing once it changed; with no database to watch it does not hold, so an answer waits
+  // for the next turn rather than going to a turn that may be gone.
+  const turnMark = antigravityConversationMark(raw.transcriptPath, home, session)
+  if (turnMark === null) return false
+  const isTurnGone = (): boolean => antigravityConversationMark(raw.transcriptPath, home, session) !== turnMark
   // The hold tells the board it is looking (#2045) only once a page was seen, so a hold that is about to end never makes the board read `now`.
   const holdId = mailboxId('antigravity', session)
   const isLooking = async (timeoutMs: number): Promise<boolean> => {
@@ -532,7 +542,19 @@ export const deliverAntigravityStopWait = async (
       pollError = error instanceof Error && error.message ? error.message : 'MAILBOX_FAILED'
     }
     reportMailbox(pollBox, pollError)
-    return polled !== null && pollBox !== undefined ? await handOver(polled, pollBox) : false
+    if (polled === null || pollBox === undefined) return false
+    // The turn stopped after the hold last looked and before the board answered its claim: the answer goes back to the
+    // queue for the next turn, and nothing is printed.
+    if (isTurnGone()) {
+      const ref = pollBox.lastRef
+      let releaseError: string | null = null
+      try { if (ref !== null) await pollBox.release('antigravity', session, ref, Date.now()) } catch (error) {
+        releaseError = error instanceof Error && error.message ? error.message : 'MAILBOX_FAILED'
+      }
+      if (releaseError !== null) reportMailbox(pollBox, releaseError, false)
+      return false
+    }
+    return await handOver(polled, pollBox)
   }
   // However the hold ends (an answer handed over, its cap, the page gone, the question settled), it says so, so the card
   // goes back to `nextTurn` at once (#2045). A hold that dies without this word is dropped after HOLD_ALIVE_MS.
@@ -550,6 +572,7 @@ export const deliverAntigravityStopWait = async (
     look: () => isLooking(250),
     poll,
     end,
+    isGone: isTurnGone,
   })
 }
 
