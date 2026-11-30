@@ -133,6 +133,21 @@ test('codex-cli-resume: a run the resume receiver still holds reads delivered on
   assert.equal(rowReceipt('codex', 's1', shownMessages({ ...state, messages: [{ ...stored, surface: CLI }] }), SAMPLE_NOW + 60_000, EN, undefined, undefined, []).receipt?.shown?.state, 'unsure')
 })
 
+test('codex-cli-resume: a queued answer on the resume route reads runs in the background, never once the app quits, in every language', async () => {
+  const { sampleOf } = await import('../hooks/delivery-states.ts')
+  const { shownMessages } = await import('../hooks/queued-store.ts')
+  const { messageStatus } = await import('../hooks/message-status.ts')
+  const { state } = sampleOf('queued')
+  const stored = { ...state.messages[0], line: 'reopen', to: `codex:${THREAD}` }
+  const lineOn = (surface, s) => messageStatus(shownMessages({ ...state, messages: [{ ...stored, surface }] })[0], stored.updated, s)?.line
+  for (const s of [EN, ZH_TW, ZH_CN]) {
+    assert.match(lineOn(CLI, s), new RegExp(s.statusWhenBackground))
+    assert.doesNotMatch(lineOn(CLI, s), new RegExp(s.statusWhenReopen))
+    // The Codex desktop app keeps its own words: it runs once the app quits.
+    assert.match(lineOn(SURFACE_IDS.codexApp, s), new RegExp(s.statusWhenReopen))
+  }
+})
+
 test('codex-cli-resume: the card says the answer waits and runs once the Codex window is closed, in every language', () => {
   assert.equal(SURFACE_IDS.codexCli, CLI)
   for (const s of [EN, ZH_TW, ZH_CN]) {
