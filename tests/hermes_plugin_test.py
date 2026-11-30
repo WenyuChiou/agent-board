@@ -76,7 +76,9 @@ class Board:
         self.messages = []
         self.calls = []
         self.fail = set()
-        self.refuse = set()
+        # action -> code: the call answers {ok: false, code}, as the real script answers a failed call (exit 0).
+        self.codes = {}
+        self.enrolled = set()
         self.deferred = 0
         self.during = {}
         self.count = 0
@@ -95,15 +97,23 @@ class Board:
         return one
 
     def expire(self):
-        # As the board, it writes the file only when something changed: an idle poll does not rewrite it.
+        # As the board, it writes the file only when something changed: an idle poll does not rewrite it. An accepted
+        # message with no ACK 30 minutes after its take (OPEN_LIMIT_MS) reads expired and holds the session no longer.
         for one in self.messages:
             if one['status'] == 'uncertain' and one.get('ref') and self.clock() - one['claimed'] >= 30:
                 one['error'] = 'HOLDER_LOST'
                 one.pop('ref')
                 self.save()
+            if one['status'] == 'accepted' and one['error'] == '' and self.clock() - one['claimed'] >= 1800:
+                one['error'] = 'EXPIRED'
+                self.save()
+
+    def dismiss(self, one):
+        next(m for m in self.messages if m['id'] == one['id'])['error'] = 'DISMISSED'
+        self.save()
 
     def holds(self, session):
-        return any(one['to'] == 'hermes:' + session and (one['status'] == 'uncertain' and one['error'] == '' or one['status'] == 'accepted') for one in self.messages)
+        return any(one['to'] == 'hermes:' + session and one['error'] == '' and one['status'] in ('uncertain', 'accepted') for one in self.messages)
 
     def __call__(self, action, session, extra=(), wait=15):
         extra = list(extra)
@@ -113,11 +123,13 @@ class Board:
             hook()
         if action in self.fail:
             return None
-        if action in self.refuse:
-            return {'ok': False, 'code': 'NOT_HELD'}
+        if action in self.codes:
+            return {'ok': False, 'code': self.codes[action]}
         self.expire()
         flag = lambda name: extra[extra.index(name) + 1] if name in extra else None
         if action == 'take':
+            # A take opens the session's mailbox again (enrollMailbox), as the real one does.
+            self.enrolled.add(session)
             if self.deferred > 0:
                 self.deferred -= 1
                 return {'watch': self.folder, 'message': None, 'deferred': True}
@@ -145,12 +157,20 @@ class Board:
             self.save()
             return {'ok': True}
         if action == 'ack':
-            for one in self.messages:
-                if one['id'] == flag('--id') and one['nonce'] == flag('--nonce'):
-                    one.update(status='acknowledged')
+            # The real ack's codes (hooks/board-messaging.ts mailbox-ack, hooks/messaging.ts messageReceipt).
+            if session not in self.enrolled:
+                return {'ok': False, 'code': 'OFFLINE'}
+            one = next((m for m in self.messages if m['id'] == flag('--id') and m['to'] == 'hermes:' + session), None)
+            code = 'TARGET_MISMATCH' if one is None else 'MESSAGE_DISMISSED' if one['error'] == 'DISMISSED' \
+                else 'CLAIM_REQUIRED' if one['status'] == 'queued' else 'TARGET_MISMATCH' if one['nonce'] != flag('--nonce') \
+                else 'MESSAGE_EXPIRED' if one['error'] == 'EXPIRED' else None
+            if code is not None:
+                return {'ok': False, 'code': code}
+            one.update(status='acknowledged')
             self.save()
             return {'ok': True}
         if action == 'end':
+            self.enrolled.discard(session)
             return {'ok': True}
         raise AssertionError('unexpected call ' + action)
 
@@ -422,18 +442,6 @@ class AckOwed(Base):
         self.assertEqual(len(self.ctx.injected), 2)
         self.assertIn('ACK %s' % two['nonce'], self.ctx.injected[1][0])
 
-    def test_refused_ack_is_not_asked_again(self):
-        self.turn('s1')
-        self.board.queue('s1', 'Synthetic board answer')
-        self.receiver.deliver()
-        self.board.refuse.add('ack')
-        self.injected_turn('s1')
-        for _ in range(3):
-            self.clock.now += 61
-            self.receiver.poll()
-        self.assertEqual(len(self.board.actions('ack')), 1)
-        self.assertEqual(len([line for line in self.logged if 'ACK_REFUSED' in line]), 1)
-
     def test_owed_ack_at_exit(self):
         self.turn('s1')
         one = self.board.queue('s1', 'Synthetic board answer')
@@ -443,6 +451,207 @@ class AckOwed(Base):
         self.board.fail.discard('ack')
         self.receiver.close()
         self.assertEqual(self.board.status(one), 'acknowledged')
+
+
+def logged(test, code):
+    return len([line for line in test.logged if code in line])
+
+
+class AckRetry(Base):
+    """An ACK the board could not save yet: the script answers {ok: false} with a code that is not the board's decision."""
+
+    def test_board_not_running_then_ok(self):
+        self.turn('s1')
+        one = self.board.queue('s1', 'Synthetic board answer')
+        self.receiver.deliver()
+        self.board.codes['ack'] = 'BOARD_NOT_RUNNING'
+        self.injected_turn('s1')
+        two = self.board.queue('s1', 'Second synthetic answer')
+        self.clock.now += 61
+        self.receiver.poll()
+        self.assertEqual(self.board.status(one), 'accepted')
+        del self.board.codes['ack']
+        self.clock.now += 61
+        self.receiver.poll()
+        self.assertEqual(self.board.status(one), 'acknowledged')
+        self.assertEqual(len(self.ctx.injected), 2)
+        self.assertIn('ACK %s' % two['nonce'], self.ctx.injected[1][0])
+
+    def test_offline_take_re_enrols(self):
+        self.turn('s1')
+        one = self.board.queue('s1', 'Synthetic board answer')
+        self.receiver.deliver()
+        self.board.enrolled.discard('s1')
+        self.injected_turn('s1')
+        # The ACK answered OFFLINE (no mailbox): the take still runs and opens it again, so the next settle saves.
+        self.assertEqual(self.board.status(one), 'accepted')
+        self.assertIn('s1', self.board.enrolled)
+        self.clock.now += 61
+        self.receiver.poll()
+        self.assertEqual(self.board.status(one), 'acknowledged')
+        self.assertEqual(len(self.ctx.injected), 1)
+
+
+class AckEnds(Base):
+    """An ACK the board decided on (the message gone, another session or nonce) ends after one call."""
+
+    def ended(self, code, change):
+        self.turn('s1')
+        one = self.board.queue('s1', 'Synthetic board answer')
+        self.receiver.deliver()
+        change(one)
+        self.injected_turn('s1')
+        for _ in range(3):
+            self.clock.now += 61
+            self.receiver.poll()
+        self.assertEqual(len(self.board.actions('ack')), 1, code)
+        self.assertEqual(logged(self, 'ACK_REFUSED'), 1, code)
+
+    def test_dismissed(self):
+        self.ended('MESSAGE_DISMISSED', self.board.dismiss)
+
+    def test_expired(self):
+        self.ended('MESSAGE_EXPIRED', lambda one: self.board.codes.__setitem__('ack', 'MESSAGE_EXPIRED'))
+
+    def test_target_mismatch(self):
+        self.ended('TARGET_MISMATCH', lambda one: self.board.codes.__setitem__('ack', 'TARGET_MISMATCH'))
+
+    def test_busy_store_is_not_an_end(self):
+        self.turn('s1')
+        one = self.board.queue('s1', 'Synthetic board answer')
+        self.receiver.deliver()
+        self.board.codes['ack'] = 'MESSAGE_STORE_BUSY'
+        self.injected_turn('s1')
+        self.clock.now += 61
+        self.receiver.poll()
+        del self.board.codes['ack']
+        self.clock.now += 61
+        self.receiver.poll()
+        self.assertEqual(self.board.status(one), 'acknowledged')
+        self.assertEqual(logged(self, 'ACK_REFUSED'), 0)
+
+
+class AckDropped(Base):
+    def test_dropped_after_the_open_limit(self):
+        self.turn('s1')
+        one = self.board.queue('s1', 'Synthetic board answer')
+        self.receiver.deliver()
+        self.board.codes['ack'] = 'BOARD_NOT_RUNNING'
+        self.injected_turn('s1')
+        two = self.board.queue('s1', 'Second synthetic answer')
+        while self.clock.now < 1000 + 1800 - 61:
+            self.clock.now += 61
+            self.receiver.poll()
+        asked = len(self.board.actions('ack'))
+        self.assertGreater(asked, 20)
+        self.assertEqual(len(self.ctx.injected), 1)
+        for _ in range(5):
+            self.clock.now += 61
+            self.receiver.poll()
+        # Dropped at 30 minutes from its take: no more calls, logged once; the board freed the next answer, and the
+        # first is never injected again.
+        self.assertLessEqual(len(self.board.actions('ack')), asked + 1)
+        self.assertEqual(logged(self, 'ACK_DROPPED'), 1)
+        self.assertEqual(len(self.ctx.injected), 2)
+        self.assertIn('ACK %s' % two['nonce'], self.ctx.injected[1][0])
+        self.assertNotIn('ACK %s' % one['nonce'], self.ctx.injected[1][0])
+
+
+class AckOwedElsewhere(Base):
+    def test_new_session_answer_goes_in(self):
+        self.turn('a')
+        one = self.board.queue('a', 'Answer for a')
+        self.receiver.deliver()
+        # The ACK got no answer at all (the call timed out), so it stays owed.
+        self.board.fail.add('ack')
+        self.injected_turn('a')
+        self.board.queue('b', 'Answer for b')
+        self.receiver.on_session_reset(session_id='b')
+        self.assertEqual(len(self.ctx.injected), 2)
+        self.assertIn('Answer for b', self.ctx.injected[1][0])
+        self.assertEqual(self.board.status(one), 'accepted')
+
+    def test_two_owed_both_saved(self):
+        self.turn('a')
+        one = self.board.queue('a', 'Answer for a')
+        self.receiver.deliver()
+        self.board.codes['ack'] = 'BOARD_NOT_RUNNING'
+        self.injected_turn('a')
+        two = self.board.queue('b', 'Answer for b')
+        self.receiver.on_session_reset(session_id='b')
+        self.injected_turn('b')
+        del self.board.codes['ack']
+        self.clock.now += 61
+        self.receiver.poll()
+        self.assertEqual(self.board.status(one), 'acknowledged')
+        self.assertEqual(self.board.status(two), 'acknowledged')
+
+
+class SlowIdle:
+    """Stands in for the plugin's idle event: the take under way ends `takes` seconds after the close starts waiting."""
+
+    def __init__(self, takes, finish):
+        self.takes, self.finish, self.waits = takes, finish, []
+
+    def wait(self, timeout=None):
+        self.waits.append(timeout)
+        if timeout is not None and timeout < self.takes:
+            return False
+        self.finish()
+        return True
+
+    def set(self):
+        pass
+
+    def clear(self):
+        pass
+
+
+class ExitSlowTake(Base):
+    def test_take_of_25_seconds(self):
+        self.turn('s1')
+        one = self.board.queue('s1', 'Synthetic board answer')
+        order = []
+        started, go = threading.Event(), threading.Event()
+        def slow_take():
+            started.set()
+            go.wait(10)
+        self.board.during['take'] = slow_take
+        self.board.during['release'] = lambda: order.append('release')
+        self.board.during['end'] = lambda: order.append('end')
+        worker = threading.Thread(target=self.receiver.deliver)
+        worker.start()
+        self.assertTrue(started.wait(10))
+        self.receiver.idle = SlowIdle(25, lambda: (go.set(), worker.join(10)))
+        self.receiver.close()
+        go.set()
+        worker.join(10)
+        self.assertEqual(order, ['release', 'end'])
+        self.assertEqual(self.ctx.injected, [])
+        self.assertEqual(self.board.status(one), 'queued')
+
+
+class RealCodes(Base):
+    """Run by tests/hermes-plugin.test.mjs with HERMES_PLUGIN_CODES, the codes the real board script answered an ack with."""
+
+    def test_real_codes(self):
+        real = json.loads(os.environ['HERMES_PLUGIN_CODES'])
+        self.assertEqual(real, {'dismissed': 'MESSAGE_DISMISSED', 'offline': 'OFFLINE', 'starting': 'BOARD_NOT_RUNNING'})
+        # The stand-in answers the same codes in the same states.
+        self.turn('s1')
+        one = self.board.queue('s1', 'Synthetic board answer')
+        self.receiver.deliver()
+        flags = ['--id', one['id'], '--nonce', one['nonce']]
+        self.board.dismiss(one)
+        self.assertEqual(self.board('ack', 's1', flags), {'ok': False, 'code': real['dismissed']})
+        self.assertEqual(self.board('ack', 'nobody', flags), {'ok': False, 'code': real['offline']})
+        # And the plugin ends only the first: the other two stay owed and are asked again.
+        for state, code in real.items():
+            receiver = self.plugin.Receiver(Ctx(), lambda *_args, **_kwargs: {'ok': False, 'code': code}, self.folder,
+                                            clock=self.clock, pid=4243, log=self.logged.append)
+            receiver.owed = [({'id': 'm1', 'nonce': 'a00001', 'session': 's1', 'at': self.clock()}, 'ACK a00001')]
+            receiver.settle()
+            self.assertEqual(len(receiver.owed), 0 if state == 'dismissed' else 1, code)
 
 
 class Interrupted(Base):
