@@ -5,7 +5,7 @@ import { test } from 'node:test'
 import { session, tsMod, sleep, fixture, claimsFile, savedClaims, holding, unlinkFails, endedPid, standIn, killed, hookLog, looks } from './helpers/grok-stop-hold.mjs'
 
 // Grok Build's Stop hold (#1404): restarts, killed hooks, a refused acceptance, saved ACK codes, and where a hold ends: Grok's
-// list of open windows, a Grok that has gone, /quit and a late start.
+// list of open windows, a Grok that has gone, /quit and a late start. Which Grok may take at all: tests/grok-stop-hold-gate.test.mjs.
 
 test('grok claim lost to a board restart reads Unsure', () => fixture(async f => {
   f.writeWaitingBlock()
@@ -209,18 +209,21 @@ test('grok hold ends when Grok is gone and its hook worker lives', () => fixture
   assert.equal(board.one('m-gone').status, 'queued')
 }))
 
-test('grok hold whose own Grok has gone never holds for another window on its session', () => fixture(async f => {
+test('grok hold whose own Grok has gone never takes for another window on its session', () => fixture(async f => {
   f.writeWaitingBlock()
   const board = await f.startBoard()
   // Two windows on one session: the one whose shell runs this hook has ended (its entry left behind), the other lives.
   const gone = await endedPid(), other = await standIn(f)
   f.openWindow(gone, other.pid)
+  board.queue('m-for-other', 'For the other window')
   const before = looks(board)
   const res = await f.run('StopHold', {}, 9000, {}, { shell: true, shellParent: gone })
+  assert.equal(res.status, 0, res.stderr)
   assert.equal(res.stdout, '')
-  // It looked once, held for nobody, and logged why.
-  assert.equal(looks(board) - before, 1)
-  assert.match(hookLog(f), /GROK_HOLD_NO_WINDOW/)
+  // It asked the board nothing, so the answer waits for the other window, and the hook log says why.
+  assert.equal(looks(board) - before, 0)
+  assert.equal(board.one('m-for-other').status, 'queued')
+  assert.match(hookLog(f), /GROK_NOT_OWNER/)
 }))
 
 test('grok hold goes on when another window on its session leaves the list', () => fixture(async f => {
@@ -262,18 +265,22 @@ test('grok run with no open window takes a queued answer but never holds', () =>
   assert.equal(idle.status, 0, idle.stderr)
   assert.equal(idle.stdout, '')
   assert.equal(looks(board) - before, 1, 'no hold')
-  // The question waits and nothing holds it: the hook log says why.
-  assert.match(hookLog(f), /GROK_HOLD_NO_WINDOW/)
+  // A run with no window is not a fault: the hook log stays empty.
+  assert.equal(hookLog(f), '')
 }))
 
 test('grok hold whose shell started late ends before Grok stops it', () => fixture(async f => {
   f.writeWaitingBlock()
   const board = await f.startBoard()
-  // Grok counts its timeout from when it started the hook's shell, which the hold reads from the process table; the hook worker
+  // Grok counts its timeout from when it started the hook's shell, which the hold reads from the shell's row; the hook worker
   // starts later and stamps its own start. Counted from the shell, Grok's timeout is about 4.5 s away, while the deadline the
-  // hold was given is 20 s away.
+  // hold was given is 20 s away. The window's Grok started before that shell.
   const started = Date.now()
-  const hold = f.run('StopHold', {}, 20000, {}, { shell: true, shellStarted: started - tsMod.hookTimeout('grok', 'StopHold') + 60_000 + 4500 })
+  const shellStarted = started - tsMod.hookTimeout('grok', 'StopHold') + 60_000 + 4500
+  const grok = await standIn(f)
+  f.addProcess(grok.pid, process.pid, shellStarted - 1000)
+  f.openWindow(grok.pid)
+  const hold = f.run('StopHold', {}, 20000, {}, { shell: true, shellParent: grok.pid, shellStarted })
   const res = await hold
   assert.equal(res.status, 0, res.stderr)
   assert.equal(res.stdout, '')

@@ -218,7 +218,7 @@ test('grok hold ends once its row no longer waits on the person', () => fixture(
   const board = await f.startBoard()
   const hold = f.run('StopHold', {}, 9000)
   await holding(board)
-  // The question was settled in Grok itself and the row went back to working: the hold reads the row again every fifth poll.
+  // The question was settled in Grok itself and the row went back to working: the hold reads the row at every poll.
   writeFileSync(f.progress, readFileSync(f.progress, 'utf8').replace('state=waiting', 'state=working').replace('- [?] Blue or green?', '- [~] Blue chosen'))
   const started = Date.now()
   const res = await hold

@@ -65,12 +65,15 @@ export const fixture = async fn => {
       ...process.env, HOME: home, USERPROFILE: home, LANG: 'en', CI: '1', NO_COLOR: '1', AGENT_BOARD_SETUP_COMMAND: '',
       XDG_RUNTIME_DIR: join(home, 'runtime'), LOCALAPPDATA: join(home, 'AppData', 'Local'), APPDATA: join(home, 'AppData', 'Roaming'),
       GROK_HOME: join(home, '.grok'), AGENT_BOARD_TEST_PID: String(process.pid), AGENT_BOARD_GROK_HOLD_POLL_MS: '250',
-      // The process table the hold walks up to find its own Grok: lines of `pid ppid startMs` this fixture writes, so no test pays
-      // the system read; a test that sets it to '' gets the real one.
+      // The process rows the hold reads for its shell and that shell's parent: lines of `pid ppid startMs` this fixture writes, so
+      // no test pays the system read; a test that sets it to '' gets the real one.
       AGENT_BOARD_TEST_PROCESS_TABLE: join(home, 'process-table.txt'),
     }
     writeFileSync(env.AGENT_BOARD_TEST_PROCESS_TABLE, '')
     const addProcess = (pid, ppid, started = Date.now()) => appendFileSync(env.AGENT_BOARD_TEST_PROCESS_TABLE, `${pid} ${ppid} ${started}\n`)
+    // With no shell stand-in, this test process stands in for Grok and for the shell Grok runs the hook in, so its row names
+    // itself as its parent: a run straight to the board script names it as the shell, as the hook worker started from here does.
+    addProcess(process.pid, process.pid)
     // Grok's list of open windows, as Grok writes it (live): by default this test process stands in for Grok; one entry per
     // pid given, none for null.
     const openWindow = (...pids) => {
@@ -102,20 +105,21 @@ ${preload}
       return [worker, '--hook-version', String(tsMod.HOOK_VERSION), '--hook-event', event, '--hook-deadline', String(Date.now() + deadlineMs), ...boardArgs(event)]
     }
     // `how`: { worker: true } runs it through the hook worker; { shell: true } also starts the worker from a stand-in for the
-    // shell Grok runs each hook in, which the test can kill (`child`), and enters that shell in the process table under
-    // `shellParent` (this test process unless given) with its start (`shellStarted`); { grok: true } starts the shell from a
-    // stand-in Grok (`child`), which it lists as the session's window.
+    // shell Grok runs each hook in, which the test can kill (`child`), and enters that shell's row under `shellParent` (this test
+    // process unless given) with its start (`shellStarted`), or no row with `row: false`; { grok: true } starts the shell from a
+    // stand-in Grok (`child`), which it lists as the session's window. A run straight to the board script names this test
+    // process as its shell, unless `extraEnv` names another (or '' for none, as a worker older than #1404 does).
     const run = (event, fields = {}, deadlineMs = 6000, extraEnv = {}, how = {}) => {
       const isWorker = how.worker === true || how.shell === true || how.grok === true
       const argv = isWorker ? workerArgs(event, deadlineMs, how.preload ?? '')
         : [script, ...boardArgs(event), '--hook-deadline', String(Date.now() + deadlineMs)]
       const options = [extraEnv.NODE_OPTIONS ?? process.env.NODE_OPTIONS ?? '', isWorker ? `--require ${JSON.stringify(preloadFile)}` : ''].join(' ').trim()
-      const runEnv = { ...env, ...extraEnv, ...(options === '' ? {} : { NODE_OPTIONS: options }), AGENT_BOARD_TEST_ARGV: JSON.stringify(argv), AGENT_BOARD_TEST_SHELL: SHELL }
+      const runEnv = { ...env, ...(isWorker ? {} : { AGENT_BOARD_HOOK_PARENT: String(process.pid) }), ...extraEnv, ...(options === '' ? {} : { NODE_OPTIONS: options }), AGENT_BOARD_TEST_ARGV: JSON.stringify(argv), AGENT_BOARD_TEST_SHELL: SHELL }
       const top = how.grok === true ? ['-e', GROK] : how.shell === true ? ['-e', SHELL] : argv
       const child = spawn(process.execPath, top, { cwd: home, env: runEnv, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
       children.add(child)
       // Written before the started process has loaded, so the hold, three processes further down, reads it.
-      if (how.shell === true) addProcess(child.pid, how.shellParent ?? process.pid, how.shellStarted)
+      if (how.shell === true && how.row !== false) addProcess(child.pid, how.shellParent ?? process.pid, how.shellStarted)
       if (how.grok === true) openWindow(child.pid)
       const done = new Promise((resolve, reject) => {
         let stdout = '', stderr = ''
