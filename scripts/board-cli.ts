@@ -276,6 +276,12 @@ const read = (file: string): string => isKept() ? idleReads!.get(file, 'read', (
 const statKept = (file: string): Stats => isKept() ? idleReads!.get(file, 'stat', () => statSync(file)) : statSync(file)
 const isThere = (file: string): boolean => isKept() ? idleReads!.get(file, 'exists', () => existsSync(file)) : existsSync(file)
 const forget = (): void => { idleReads?.clear() }
+// Set while a rewrite works its change out from kept copies (#254). A question proof or capture is
+// a write that outlasts a retried rewrite, so one asked for then stops the change instead
+// (STALE_READ), and the rewrite works it out again from the files themselves first.
+let isKeptChange = false
+const STALE_READ = Symbol('stale read')
+const notKeptChange = (): void => { if (isKeptChange) throw STALE_READ }
 // A folder's identity and names, kept for the idle poll as its files are (#254).
 const lookFolder = (directory: string): { identity: string; names: string[] } => {
   const found = statSync(directory, { bigint: true })
@@ -559,6 +565,7 @@ const proofFiles = immutableQuestionFiles<{ kind: keyof QuestionProofs; hash: st
 })
 let questionProofCache: { files: { kind: keyof QuestionProofs; hash: string }[]; proofs: QuestionProofs } | null = null
 const keepQuestionCapture = (record: QuestionRecord, disposition: QuestionCapture['disposition'], text = captureJson(record, disposition), capture: QuestionCapture = { version: 1, disposition, record }): void => {
+  notKeptChange()
   const file = capturePath(path, sha256(text))
   // The name is the hash of the bytes, so a file whose bytes differ is a
   // partial write from a process killed mid-flush (#921 T6): no valid capture
@@ -616,6 +623,7 @@ const scheduleQuestionCaptureFlush = (): void => {
   })
 }
 const queueQuestionCaptures = (copies: readonly { record: QuestionRecord; disposition: 'unresolved' | 'resolved' }[]): void => {
+  if (copies.length > 0) notKeptChange()
   for (const copy of copies) {
     const capture: QuestionCapture = { version: 1, disposition: copy.disposition, record: copy.record }
     pendingQuestionCaptures.set(captureJson(copy.record, copy.disposition), capture)
@@ -661,6 +669,7 @@ const drainQuestionCaptures = (): void => {
   flushQuestionCaptures(Number.POSITIVE_INFINITY)
 }
 const keepQuestionProof = (kind: keyof QuestionProofs, hash: string): void => {
+  notKeptChange()
   const file = questionProofPath(path, kind, hash)
   pendingQuestionProofs.set(file, { kind, hash })
   const text = questionProofJson(kind, hash)
@@ -1065,7 +1074,15 @@ const rewrite = (file: string, change: (text: string, isLast: boolean) => string
       continue
     }
     const wasMissing = isLedger && before === '' && !existsSync(file)
-    const after = change(before, attempt === REWRITE_TRIES - 1)
+    let after: ReturnType<typeof change>
+    const wasKeptChange = isKeptChange
+    isKeptChange = !isFreshRead
+    try {
+      after = change(before, attempt === REWRITE_TRIES - 1)
+    } catch (error) {
+      if (error !== STALE_READ || isFreshRead) throw error
+      isFreshRead = true; forget(); attempt -= 1; continue
+    } finally { isKeptChange = wasKeptChange }
     if (after === AGAIN) continue
     if (after === null) return null
     if (after === before) return after
