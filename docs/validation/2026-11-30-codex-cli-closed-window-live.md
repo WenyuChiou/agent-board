@@ -1,8 +1,8 @@
 # Codex CLI: a board answer to a closed terminal window, live check, 2026-11-30
 
-For #2037, after #2054 built the Codex CLI resume receiver (off until a route record). Verdict: **FAIL on Codex CLI 0.172.0.** When a Codex terminal window is closed, the daemon unloads the thread about 60 s later and, as it does, runs the board's `SessionEnd` hook: the board marks the session ended, so the resume receiver never takes the answer and `codex exec resume` never runs. The open-window daemon route passed, and an answer waiting while the window was reopened was delivered once, by the daemon route. The route stays off. The question of how to go on is on #2037.
+For #2037, after #2054 built the Codex CLI resume receiver (off until a route record). Verdict: **FAIL on Codex CLI 0.172.0.** When a Codex terminal window's processes end (the window closed), the daemon unloads the thread about 60 s later and, as it does, runs the board's `SessionEnd` hook: the board marks the session ended, so the resume receiver never takes the answer and `codex exec resume` never runs. The open-window daemon route passed, and an answer waiting while the window was reopened was delivered once, by the daemon route. The route stays off. The question of how to go on is on #2037.
 
-The model was a **local stand-in**, not a real model, as in [the 2026-11-26 daemon delivery run](2026-11-26-codex-daemon-delivery-live.md). Codex itself (the CLI, its daemon, closing the window, the daemon's unload, `codex resume`) was the real 0.172.0 binary. No thread ids, nonces, tokens or home-folder paths are written here.
+The model was a **local stand-in**, not a real model, as in [the 2026-11-26 daemon delivery run](2026-11-26-codex-daemon-delivery-live.md). Codex itself (the CLI, its daemon, the daemon's unload, `codex resume`) was the real 0.172.0 binary. The window was closed by ending its processes, not with its own close button (Setup, Closing). No thread ids, nonces, tokens or home-folder paths are written here.
 
 ## Versions and setup
 
@@ -26,13 +26,13 @@ The test home first sat in a long folder: the daemon would not start there ("pat
 | Run | Window | Result |
 |---|---|---|
 | 1 | open, thread listed | **PASS.** The card read that the answer goes out within seconds while the window is open; queued until its current wait ends; claimed 2 s after Send, the stand-in got the board's text once, ACK 9 s after Send. Store: surface `Codex daemon`, line `afterWait`, acknowledged, one hop; card Read. No `codex exec` process |
-| 2 | closed after one turn | **FAIL.** 61 s after the window's processes ended, as the daemon unloaded the thread, the board's `SessionEnd` ran and the row went `ended`; the card moved to Stopped ("resume this Codex conversation on the computer, then send a prompt in Codex to reconnect"), with no message box. The board's daemon connection closed too, since no Codex row was left. No `codex exec resume` ran |
+| 2 | closed after one turn | **FAIL.** 61 s after the window's processes ended, as the daemon unloaded the thread, the board's `SessionEnd` ran and the row went `ended`; the card moved to Stopped (its resume hint: resume the conversation in Codex and submit one prompt there to reconnect), with no message box. At the same moment the board's daemon connection closed; no Codex row was left that was not ended. No `codex exec resume` ran |
 | 3 | closed while an answer waited, then reopened | **PASS, by the daemon route.** Sent with the window closed and the thread still loaded: queued on the daemon surface. When the daemon unloaded the thread, `SessionEnd` ended the row again; the answer stayed queued (left by its connection) and was not handed to the resume surface. `codex resume <id>` alone did not reconnect the row in 40 s; `codex resume <id> "Reply with ok."` did: after that turn the daemon route claimed the answer in 1 s and its ACK came 3 s later. The stand-in log and the session's rollout hold each board answer exactly once. No `codex exec` process |
 
 ## What it shows
 
 - Codex CLI 0.172.0 runs `SessionEnd` when the daemon unloads a closed window's thread. The board reads that as the session's end, which is the moment the resume receiver of #2054 is meant to take over, so it has nothing to take. #2054's case table rested on the opposite (its table writer's question 1, from the 2026-11-26 run 4).
-- With no non-ended Codex row the board closes its daemon connection; the resume receiver then reads every thread as unknown (no fresh listing), which would also keep it from acting.
+- The board's daemon connection closed when the last Codex row ended; with no connection the resume receiver then reads every thread as unknown (no fresh listing), which would also keep it from acting.
 - Reopening never delivered twice.
 - The interactive TUI writes `originator` `codex-tui`; a `codex exec` run writes `codex_exec`.
 - Each first turn also sent the model a title request, not a board message.
