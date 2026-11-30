@@ -22,6 +22,8 @@ export const PAGE_IDLE_POLL_FILE_OPS = 6
 export const LIVE_SESSIONS = 100
 export const BLOCKS = 300
 export const LEDGER_RECORDS = 1000
+// D24's journal, as #254 lists it: 1,000 lines.
+export const JOURNAL_LINES = 1000
 export const BUILD_VIEW_MS = 50
 // #192: the inbox drain scale target — 50 queued turns handled in one pure drain pass,
 // with no model call for the ones that are not questions. The engine's per-poll file cap

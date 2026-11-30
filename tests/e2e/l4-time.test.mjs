@@ -15,7 +15,7 @@ import { json, print, run, serve, terminal } from './lib/surfaces.mjs'
 import { keptHookEvents } from './lib/faults.mjs'
 import { knownFailure } from './lib/known.mjs'
 import { fileOpsPerPoll } from './lib/soak-report.mjs'
-import { BIG_FILE_HOOK_MS, BLOCKS, HOOK_TIMEOUT_MS, LIVE_SESSIONS, PAGE_IDLE_POLL_FILE_OPS } from './lib/budget.mjs'
+import { BIG_FILE_HOOK_MS, BLOCKS, HOOK_TIMEOUT_MS, JOURNAL_LINES, LIVE_SESSIONS, PAGE_IDLE_POLL_FILE_OPS } from './lib/budget.mjs'
 
 // The page's words with their line breaks and runs of spaces folded to one space.
 const squash = text => text.replace(/\s+/g, ' ')
@@ -407,13 +407,12 @@ describe('L4 time and scale', () => {
   test('L4 D24 scale: the page server does at most 6 file operations per idle poll', async () => {
     const world = makeWorld()
     try {
-      // D24's board: BLOCKS tasks, LIVE_SESSIONS of them live, a third of those waiting on an ask.
-      // The ledger holds those asks' records, not D24's 1,000: as in the journey below, a stopped
-      // session's question would add a capture file per record to the first polls, which is not
-      // what an idle poll costs.
+      // #254's D24 board: BLOCKS tasks, LIVE_SESSIONS of them live, two thirds of those (66) waiting
+      // on an ask, and JOURNAL_LINES lines in this month's journal. The ledger holds those asks'
+      // records, as #254's repro does.
       const projects = projectNames(20)
       const tasks = []
-      const asks = Math.floor(LIVE_SESSIONS / 3)
+      const asks = Math.floor(LIVE_SESSIONS * 2 / 3)
       for (let n = 0; n < BLOCKS; n++) {
         const isLive = n < LIVE_SESSIONS
         const state = !isLive ? (n % 2 ? 'ended' : 'done') : n < asks ? 'waiting' : 'working'
@@ -421,6 +420,10 @@ describe('L4 time and scale', () => {
         tasks.push({ project: projects[n % projects.length], text: blockText({ session: (0xa5000000 + n).toString(16), agent: agents[n % agents.length], state, updated: world.now, title: `Idle poll task ${n}`, steps }) })
       }
       world.write('progress.md', fileOf(projects, tasks))
+      const today = new Date(world.now)
+      const pad = value => String(value).padStart(2, '0')
+      const day = `${today.getFullYear()}-${pad(today.getMonth() + 1)}-${pad(today.getDate())}`
+      world.write(`progress-journal-${day.slice(0, 7)}.md`, Array.from({ length: JOURNAL_LINES }, (_, n) => `- ${day} ${pad(Math.floor(n / 60) % 24)}:${pad(n % 60)} · ${projects[n % projects.length]} · Journal task ${n} · Finished step ${n}\n`).join(''))
       // The probe counts the page server's file operations and requests. It leaves out the clock
       // preload's own reads of the clock file.
       const probeDir = join(world.root, 'probe')
@@ -464,7 +467,7 @@ describe('L4 time and scale', () => {
       // #254's ceiling is six, one under the seven the pane is allowed (IDLE_POLL_FILE_OPS). Before it, every
       // poll read the board's files again even when nothing had changed (34 on a board of five
       // tasks); now a folder watch and the stamps say when to read them.
-      assert.ok(idle.perPoll <= PAGE_IDLE_POLL_FILE_OPS, `${idle.perPoll} file operations per idle poll on a board of ${BLOCKS} tasks, ${LIVE_SESSIONS} live and ${asks} asking; the ceiling is ${PAGE_IDLE_POLL_FILE_OPS}`)
+      assert.ok(idle.perPoll <= PAGE_IDLE_POLL_FILE_OPS, `${idle.perPoll} file operations per idle poll on a board of ${BLOCKS} tasks, ${LIVE_SESSIONS} live and ${asks} asking, with ${JOURNAL_LINES} journal lines; the ceiling is ${PAGE_IDLE_POLL_FILE_OPS}`)
     } finally { await world.close() }
   })
 
