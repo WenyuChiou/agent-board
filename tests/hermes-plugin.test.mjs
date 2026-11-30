@@ -77,6 +77,8 @@ test('hermes-plugin: a second answer waits for the first one\'s turn to end and 
 
 test('hermes-plugin: the ACK line of the turn\'s reply settles the card, and no ACK or another nonce settles nothing', () => { run(['Ack']) })
 
+test('hermes-plugin: an ACK the board did not save is asked again at the next tick, and one it refused is not', () => { run(['AckOwed']) })
+
 test('hermes-plugin: an interrupted or failed turn sends no ACK and frees the next idle', () => { run(['Interrupted']) })
 
 test('hermes-plugin: inject_message returning False hands the claim back and injects nothing', () => { run(['Refused']) })
@@ -89,4 +91,4 @@ test('hermes-plugin: a live record left by a crashed process does not stop the n
 
 test('hermes-plugin: a session change with a claim or a pending ACK gives the new session nothing of the old one', () => { run(['SessionChange']) })
 
-test('hermes-plugin: CLI exit during a pending delivery ends the mailbox, removes the record and injects nothing', () => { run(['Exit']) })
+test('hermes-plugin: CLI exit during a pending delivery ends the mailbox, removes the record and injects nothing', () => { run(['Exit', 'ExitDuringTake']) })

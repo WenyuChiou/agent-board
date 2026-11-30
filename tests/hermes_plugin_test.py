@@ -76,6 +76,7 @@ class Board:
         self.messages = []
         self.calls = []
         self.fail = set()
+        self.refuse = set()
         self.deferred = 0
         self.during = {}
         self.count = 0
@@ -112,6 +113,8 @@ class Board:
             hook()
         if action in self.fail:
             return None
+        if action in self.refuse:
+            return {'ok': False, 'code': 'NOT_HELD'}
         self.expire()
         flag = lambda name: extra[extra.index(name) + 1] if name in extra else None
         if action == 'take':
@@ -399,6 +402,49 @@ class Ack(Base):
         self.assertEqual(len(self.ctx.injected), 1)
 
 
+class AckOwed(Base):
+    def test_failed_ack_is_asked_again(self):
+        self.turn('s1')
+        one = self.board.queue('s1', 'Synthetic board answer')
+        self.receiver.deliver()
+        self.board.fail.add('ack')
+        self.injected_turn('s1')
+        self.assertEqual(self.board.status(one), 'accepted')
+        two = self.board.queue('s1', 'Second synthetic answer')
+        self.receiver.deliver()
+        self.assertEqual(len(self.ctx.injected), 1)
+        self.board.fail.discard('ack')
+        self.clock.now += 61
+        self.receiver.poll()
+        self.assertEqual(self.board.status(one), 'acknowledged')
+        self.assertEqual(len(self.board.actions('ack')), 3)
+        # Once the ACK is saved the board hands the next answer out, and the first is never injected again.
+        self.assertEqual(len(self.ctx.injected), 2)
+        self.assertIn('ACK %s' % two['nonce'], self.ctx.injected[1][0])
+
+    def test_refused_ack_is_not_asked_again(self):
+        self.turn('s1')
+        self.board.queue('s1', 'Synthetic board answer')
+        self.receiver.deliver()
+        self.board.refuse.add('ack')
+        self.injected_turn('s1')
+        for _ in range(3):
+            self.clock.now += 61
+            self.receiver.poll()
+        self.assertEqual(len(self.board.actions('ack')), 1)
+        self.assertEqual(len([line for line in self.logged if 'ACK_REFUSED' in line]), 1)
+
+    def test_owed_ack_at_exit(self):
+        self.turn('s1')
+        one = self.board.queue('s1', 'Synthetic board answer')
+        self.receiver.deliver()
+        self.board.fail.add('ack')
+        self.injected_turn('s1')
+        self.board.fail.discard('ack')
+        self.receiver.close()
+        self.assertEqual(self.board.status(one), 'acknowledged')
+
+
 class Interrupted(Base):
     def test_interrupted(self):
         self.turn('s1')
@@ -565,6 +611,49 @@ class Exit(Base):
         self.assertEqual(len(self.board.actions('end')), 1)
         self.assertIsNone(self.record())
         self.assertEqual(len(self.ctx.injected), 1)
+
+
+class ExitDuringTake(Base):
+    def test_close_inside_the_take(self):
+        self.turn('s1')
+        one = self.board.queue('s1', 'Synthetic board answer')
+        order = []
+        self.board.during['take'] = self.receiver.close
+        self.board.during['release'] = lambda: order.append('release')
+        self.board.during['end'] = lambda: order.append(('end', self.record() is not None))
+        self.receiver.deliver()
+        self.assertEqual(self.ctx.injected, [])
+        self.assertEqual(order, ['release', ('end', True)])
+        self.assertEqual(self.board.status(one), 'queued')
+        self.assertIsNone(self.record())
+
+    def test_close_from_another_thread(self):
+        self.turn('s1')
+        one = self.board.queue('s1', 'Synthetic board answer')
+        order = []
+        started, go = threading.Event(), threading.Event()
+        def slow_take():
+            started.set()
+            go.wait(10)
+        self.board.during['take'] = slow_take
+        self.board.during['release'] = lambda: order.append('release')
+        self.board.during['end'] = lambda: order.append('end')
+        worker = threading.Thread(target=self.receiver.deliver)
+        worker.start()
+        self.assertTrue(started.wait(10))
+        closer = threading.Thread(target=self.receiver.close)
+        closer.start()
+        closer.join(0.3)
+        # The close waits for the take under way: the mailbox is not ended while its answer is still on its way.
+        self.assertTrue(closer.is_alive())
+        self.assertEqual(order, [])
+        go.set()
+        worker.join(10)
+        closer.join(10)
+        self.assertEqual(order, ['release', 'end'])
+        self.assertEqual(self.ctx.injected, [])
+        self.assertEqual(self.board.status(one), 'queued')
+        self.assertIsNone(self.record())
 
 
 class Register(Base):

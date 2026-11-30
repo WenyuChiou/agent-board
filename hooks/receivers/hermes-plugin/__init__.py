@@ -68,7 +68,12 @@ class Receiver:
         self.running = False
         self.pending = None   # the injected answer waiting for its turn's ACK
         self.kept = None      # a claim whose give-back failed: {'message', 'session', 'at'}
+        self.owed = None      # an ACK the board did not save yet: (pending, line), asked again at each tick
         self.taking = False
+        self.taker = None
+        self.close_owed = False
+        self.idle = threading.Event()
+        self.idle.set()
         self.again = False
         self.closed = False
         self.failing = set()
@@ -141,12 +146,25 @@ class Receiver:
                 if line is not None:
                     settle = (pending, line)
         if settle is not None:
-            pending, line = settle
-            summary = base64.b64encode(line[len('ACK ' + pending['nonce']):].strip().encode('utf8')).decode('ascii')
-            answer = self.call('ack', pending['session'], ['--id', pending['id'], '--nonce', pending['nonce'], *(['--summary-b64', summary] if summary else [])])
-            if not (isinstance(answer, dict) and answer.get('ok') is True):
-                self.once('ACK_FAILED')
+            self.owed = settle
         self.deliver()
+
+    def settle(self):
+        """Saves an owed ACK. A call that failed or got no answer is asked again at the next tick; an answer that refuses it
+        (the board no longer holds the message, as after a dismissal) ends it, since asking again cannot change that."""
+        owed = self.owed
+        if owed is None:
+            return True
+        pending, line = owed
+        summary = base64.b64encode(line[len('ACK ' + pending['nonce']):].strip().encode('utf8')).decode('ascii')
+        answer = self.call('ack', pending['session'], ['--id', pending['id'], '--nonce', pending['nonce'], *(['--summary-b64', summary] if summary else [])])
+        if isinstance(answer, dict):
+            self.owed = None
+            if answer.get('ok') is not True:
+                self.once('ACK_REFUSED')
+            return True
+        self.once('ACK_FAILED')
+        return False
 
     def on_session_end(self, session_id=None, interrupted=False, failed=False, **_):
         with self.lock:
@@ -180,19 +198,28 @@ class Receiver:
             if self.taking:
                 self.again = True
                 return
-            if self.closed or self.session is None or self.running or self.pending is not None or self.cli() is None:
-                if self.pending is not None and not self.pending['started'] and self.clock() - self.pending['at'] >= NEVER_STARTED:
-                    self.pending = None
+            if self.closed or self.session is None or self.cli() is None:
                 return
-            session = self.session
-            self.taking = True
+            self.taking, self.taker = True, threading.get_ident()
+            self.idle.clear()
         try:
-            self.take(session)
+            # An owed ACK goes first: the board holds the session's next answer until that one is settled.
+            if self.settle():
+                with self.lock:
+                    if self.pending is not None and not self.pending['started'] and self.clock() - self.pending['at'] >= NEVER_STARTED:
+                        self.pending = None
+                    session = None if self.closed or self.running or self.pending is not None else self.session
+                if session is not None:
+                    self.take(session)
         finally:
             with self.lock:
-                self.taking = False
+                self.taking, self.taker = False, None
                 again, self.again = self.again, False
-            if again:
+                owed_close, self.close_owed = self.close_owed, False
+                self.idle.set()
+            if owed_close:
+                self.finish_close()
+            elif again:
                 self.deliver()
 
     def take(self, session):
@@ -260,13 +287,24 @@ class Receiver:
             self.deliver()
 
     def close(self):
-        """At exit: nothing more is injected, a kept claim goes back, the mailbox ends, the record goes last."""
+        """At exit: nothing more is injected; a take under way finishes first and gives its claim back, so ending the
+        mailbox cannot strand it; a kept claim goes back; an owed ACK is asked once more; the mailbox ends; the record goes last."""
         with self.lock:
             if self.closed:
                 return
             self.closed = True
+            if self.taking and self.taker == threading.get_ident():
+                # Called from inside the take itself (a hook it set off): the take's own end finishes the close.
+                self.close_owed = True
+                return
+        self.idle.wait(20)
+        self.finish_close()
+
+    def finish_close(self):
+        with self.lock:
             kept, session = self.kept, self.session
             self.kept = None
+        self.settle()
         if kept is not None:
             self.call('release', kept['session'], ['--ref', kept['message']['ref']], 5)
         if session is not None and self.cli() is not None:
