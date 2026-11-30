@@ -498,16 +498,20 @@ const GROK_HOLD_POLL_MS = 1000
 
 // Grok runs each hook through a shell (powershell.exe on Windows, live #1404) and the board's hook worker starts this script, so
 // neither parent ends with Grok. Grok's own list of open windows (active_sessions.json: session_id and pid, live) names its
-// process; a run with no window (`-p`) is not on it. A hold waits only while that entry is there and its process lives, so it
-// never takes an answer nobody can receive.
+// process; a run with no window (`-p`) is not on it. A hold waits only while the session is listed and its process lives, so
+// it never takes an answer nobody can receive.
 const isGrokOpen = (session: string, home: string, readLocal: (file: string) => string | null): boolean => {
   try {
     const saved = readLocal(join(process.env.GROK_HOME || join(home, '.grok'), 'active_sessions.json'))
     const list = saved === null ? null : JSON.parse(saved) as unknown
-    const entry = Array.isArray(list) ? list.find(one => typeof one === 'object' && one !== null && (one as Json).session_id === session) as Json | undefined : undefined
-    const pid = entry?.pid
-    if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0) return false
-    try { process.kill(pid, 0) } catch (error) { return (error as NodeJS.ErrnoException).code === 'EPERM' }
+    const pids = Array.isArray(list) ? list.filter(one => typeof one === 'object' && one !== null && (one as Json).session_id === session).map(one => (one as Json).pid) : []
+    // Two windows on one session are listed twice, and a hook cannot tell which one started it: every one must live, so the
+    // hook of a window that has gone never waits on another window's process (an entry a crash left behind ends holds too).
+    if (pids.length === 0) return false
+    for (const pid of pids) {
+      if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0) return false
+      try { process.kill(pid, 0) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EPERM') return false }
+    }
     return true
   } catch { return false }
 }
