@@ -2438,25 +2438,27 @@ const codexReceiverExecutable = (): string | null => {
 // else the same record's `cwd`, read by readSessionFolder; nothing else of the file). Each conversation's answer is kept
 // once known; one whose file is not found or not readable is looked up again a minute later. A test run looks only in a
 // Codex home it names, never in the real ~/.codex.
-const appThreads = new Map<string, { isApp: boolean; dir: string | null; at: number }>()
+const appThreads = new Map<string, { isApp: boolean; isRead: boolean; dir: string | null; at: number }>()
 const APP_LOOKUP_AGAIN_MS = 60_000
 const appCodexHome = (): string | null => {
   const given = flag('--codex-dir') ?? process.env.CODEX_HOME
   if (given) return resolve(given)
   return process.env.AGENT_BOARD_TEST_PID === undefined ? join(homedir(), '.codex') : null
 }
-const codexAppThread = (home: string, id: string, now: number): { isApp: boolean; dir: string | null } => {
+const codexAppThread = (home: string, id: string, now: number): { isApp: boolean; isRead: boolean; dir: string | null } => {
   const known = appThreads.get(id)
   if (known !== undefined && (known.at < 0 || now - known.at < APP_LOOKUP_AGAIN_MS)) return known
   const file = findSessionFile(home, id)
   const meta = file === null ? null : readSessionMeta(file, id)
   const isApp = meta?.originator === CODEX_APP_ORIGINATOR
   // A file read whole settles the answer for good (at -1); a missing or unreadable one is asked again later.
-  const found = { isApp, dir: isApp && file !== null ? readSessionFolder(file, id) : null, at: meta === null ? now : -1 }
+  const found = { isApp, isRead: meta !== null, dir: file !== null && meta !== null ? readSessionFolder(file, id) : null, at: meta === null ? now : -1 }
   appThreads.set(id, found)
   return found
 }
-const codexAppSessions = (path: string): (() => CodexAppSession[]) | undefined => {
+// `isApp` false lists the Codex terminal sessions instead (#2037): those whose history file was read and names another origin,
+// for the receiver that resumes one once its window has closed.
+const codexAppSessions = (path: string, isApp = true): (() => CodexAppSession[]) | undefined => {
   const home = appCodexHome()
   if (home === null) return undefined
   return () => {
@@ -2467,7 +2469,7 @@ const codexAppSessions = (path: string): (() => CodexAppSession[]) | undefined =
       const id = auto.resume ?? auto.session
       const found = codexAppThread(home, id, now)
       const dir = auto.dir ?? found.dir
-      return found.isApp && dir ? [{ id, dir }] : []
+      return found.isRead && found.isApp === isApp && dir ? [{ id, dir }] : []
     }))
   }
 }
@@ -2568,6 +2570,7 @@ const serveChild = (): void => {
         unloadMs: testUnloadMs(process.env, process.ppid),
         clients: testClients(process.env, process.ppid),
         appSessions: codexAppSessions(path),
+        cliSessions: codexAppSessions(path, false),
         // Only a home `--codex-dir` names is handed on: without it the run keeps the CODEX_HOME of this environment, or none.
         ...(flag('--codex-dir') ? { appHome: resolve(flag('--codex-dir') as string) } : {}),
       },
