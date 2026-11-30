@@ -266,11 +266,13 @@ test('grok run with no open window takes a queued answer but never holds', () =>
   board.queue('m-single', 'Answer for a single run')
   const taken = await f.run('StopHold')
   assert.match(JSON.parse(taken.stdout.trim()).reason, /Answer for a single run/)
-  const started = Date.now()
+  // A hold looks at the mailbox every poll until its deadline; this run looks once and leaves.
+  const looks = () => board.calls.filter(one => one === 'mailbox-turn').length
+  const before = looks()
   const idle = await f.run('StopHold', {}, 9000)
   assert.equal(idle.status, 0, idle.stderr)
   assert.equal(idle.stdout, '')
-  assert.ok(Date.now() - started < 3000, 'no hold')
+  assert.equal(looks() - before, 1, 'no hold')
   // The question waits and nothing holds it: the hook says why.
   assert.match(idle.stderr, /GROK_HOLD_NO_WINDOW/)
 }))
