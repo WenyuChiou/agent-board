@@ -60,6 +60,13 @@ const fixture = async (folder, fn) => {
     }
     const directory = tsMod.defaultMessagesDirectory(progress, home, env, process.platform)
     const transcript = join(home, '.gemini', folder, 'brain', 'synthetic-conversation', '.system_generated', 'logs', 'transcript.jsonl')
+    // agy's own database of this conversation: agy writes it at once when the person stops the turn (Esc, Ctrl+C, alt+m), and
+    // not while a turn-end hook waits (#2045 A2). A synthetic stand-in, never a real agy file.
+    const conversation = join(home, '.gemini', folder, 'conversations', `${session}.db-wal`)
+    mkdirSync(dirname(conversation), { recursive: true })
+    writeFileSync(conversation, 'synthetic conversation log\n')
+    const stopTurn = () => appendFileSync(conversation, 'synthetic write when the person stops the turn\n')
+    const dropConversation = () => rmSync(dirname(conversation), { recursive: true, force: true })
     const ownerHash = tsMod.sha256(`antigravity:${session}`)
 
     const call = (event, fields = {}, opts = {}) => spawnSync(process.execPath, [script, '--home', home, '--data-dir', root, '--progress-file', progress,
@@ -196,7 +203,7 @@ const fixture = async (folder, fn) => {
       }
     }
 
-    await fn({ home, root, script, progress, directory, transcript, env, call, spawnAsync, seed, state, one, writeWaitingBlock, say, append, startStandInServer })
+    await fn({ home, root, script, progress, directory, transcript, env, call, spawnAsync, seed, state, one, writeWaitingBlock, say, append, startStandInServer, stopTurn, dropConversation })
   } finally {
     for (const child of children) { try { child.kill('SIGKILL') } catch {} }
     for (const server of servers) { try { await new Promise(resolve => server.close(resolve)) } catch {} }
@@ -833,6 +840,71 @@ test('agy hold loop: an answer taken in the wait ends the hold once, with no fur
   assert.equal(await delivery.runStopWait(30_000, io), true)
   assert.deepEqual(log, ['poll 400 29000', 'poll 810 28590', 'end 820'])
 })
+
+const waitFor = async (check, ms = 6000) => {
+  const end = Date.now() + ms
+  while (!check()) {
+    if (Date.now() > end) throw new Error('timed out waiting')
+    await new Promise(done => setTimeout(done, 20))
+  }
+}
+
+test('agy hold stops and claims nothing once the person stops the turn, so a later answer waits for the next turn', () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  const srv = await f.startStandInServer(100)
+  const pending = f.spawnAsync('StopWait', {}, { deadlineMs: 9000 })
+  await waitFor(() => srv.pingHolds.some(one => one !== undefined))
+  // Esc, Ctrl+C or alt+m in agy during the hold: agy writes the conversation's database and drops what the hold prints.
+  f.stopTurn()
+  const stoppedAt = Date.now()
+  await new Promise(done => setTimeout(done, 100))
+  srv.queueReply('msg-after-stop', 'Blue after the stop')
+  const res = await pending
+  assert.equal(res.status, 0, res.stderr)
+  assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
+  assert.ok(Date.now() - stoppedAt < 3000, 'the hold ended soon after the turn stopped')
+  assert.equal(srv.storeState().messages.find(one => one.id === 'msg-after-stop').status, 'queued')
+  assert.ok(srv.mailboxTurnCalls.every(one => !one.hasMessage))
+  assert.equal(srv.pingEnds.filter(one => one === '1').length, 1)
+}))
+
+test('agy hold gives an answer back to the queue when the person stopped the turn as the hold claimed it', () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  let srv
+  let isStopped = false
+  srv = await f.startStandInServer(100, {
+    // The person stops agy's turn after the hold last looked at the database and before the board answers its claim.
+    onAction: action => {
+      if (action === 'mailbox-turn' && !isStopped && srv.storeState().messages.some(one => one.status === 'queued')) { isStopped = true; f.stopTurn() }
+      return null
+    },
+  })
+  const pending = f.spawnAsync('StopWait', {}, { deadlineMs: 9000 })
+  await waitFor(() => srv.pingHolds.some(one => one !== undefined))
+  srv.queueReply('msg-at-stop', 'Blue as the turn stopped')
+  const res = await pending
+  assert.equal(res.status, 0, res.stderr)
+  assert.ok(isStopped)
+  assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
+  assert.ok(srv.mailboxTurnCalls.some(one => one.hasMessage), 'the hold claimed the answer')
+  assert.equal(srv.storeState().messages.find(one => one.id === 'msg-at-stop').status, 'queued')
+}))
+
+test('agy hold does not start when no database of the conversation is found, so it cannot miss a stopped turn', () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  f.dropConversation()
+  const srv = await f.startStandInServer(100)
+  const res = await f.spawnAsync('StopWait', {}, { deadlineMs: 4000 })
+  assert.equal(res.status, 0, res.stderr)
+  assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
+  // It looked at the mailbox once, found nothing, and made no look at the board: the card keeps `nextTurn`.
+  assert.ok(srv.mailboxTurnCalls.length >= 1)
+  assert.ok(srv.mailboxTurnCalls.every(one => !one.hasMessage))
+  assert.equal(srv.pingCount, 0)
+}))
 
 test('agy card goes back to nextTurn at once when the hold says it ended', () => holdWorld(w => {
   w.enroll('synthetic-hold-a', 'agy TUI', T)
