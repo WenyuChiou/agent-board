@@ -5693,7 +5693,7 @@ export const LINES = [
 "  if (line === \"none\" && !canSend && agent === \"codex\" && state === \"ended\")",
 "    return codexResumeHint(agent, state, s);",
 "  const idleNow = agent === \"antigravity\" ? `${s.serveLineNow(name)} ${s.agyMayJoin}` : s.serveLineNow(name);",
-"  const text = line === \"now\" ? isClaudeAgent(agent) ? s.claudeSendNow : state === \"working\" ? s.serveLineNowWorking(name) : idleNow : line === \"afterWait\" ? s.serveLineSoon(name) : line === \"stepEnd\" ? isClaudeAgent(agent) ? s.claudeSendWorking : s.serveLineStepEnd(name) : line === \"nextTurn\" ? s.serveNextTurnHint(name) : line === \"chatOpen\" ? s.serveNextOpenHint : line === \"reopen\" ? agent === \"codex\" && surface === SURFACE_IDS.codexApp ? s.serveLineReopenCodexApp : agent === \"openclaw\" ? s.serveLineReopenOpenClaw : s.serveLineReopen(name) : s.serveLineNone(name);",
+"  const text = line === \"now\" ? isClaudeAgent(agent) ? s.claudeSendNow : state === \"working\" ? s.serveLineNowWorking(name) : idleNow : line === \"afterWait\" ? s.serveLineSoon(name) : line === \"stepEnd\" ? isClaudeAgent(agent) ? s.claudeSendWorking : s.serveLineStepEnd(name) : line === \"nextTurn\" ? s.serveNextTurnHint(name) : line === \"chatOpen\" ? s.serveNextOpenHint : line === \"reopen\" ? agent === \"codex\" && surface === SURFACE_IDS.codexApp ? s.serveLineReopenCodexApp : agent === \"codex\" && surface === SURFACE_IDS.codexCli ? s.serveLineReopenCodexCli : agent === \"openclaw\" ? s.serveLineReopenOpenClaw : s.serveLineReopen(name) : s.serveLineNone(name);",
 "  return canSend || line === \"none\" ? text : `${text} ${s.serveLineUnrecorded}`;",
 "};",
 "var UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;",
