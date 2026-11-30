@@ -8,8 +8,8 @@ import { makeWorld } from './lib/world.mjs'
 import { spawnIsolated } from './lib/spawn.mjs'
 import { processList } from './lib/processes.mjs'
 import { noAddress, readPrintedLink, wordingsOf } from '../helpers/printed-link.mjs'
+import { pause as wait } from '../helpers/wait.mjs'
 
-const wait = ms => new Promise(done => setTimeout(done, ms))
 
 // The barriers only schedule real reads and renames. No filesystem result or
 // receiving transport is replaced, and each reported owner must answer HTTP.
