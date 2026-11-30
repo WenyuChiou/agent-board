@@ -410,6 +410,16 @@ describe('L4 time and scale', () => {
       // #254's D24 board: BLOCKS tasks, LIVE_SESSIONS of them live, two thirds of those (66) waiting
       // on an ask, and JOURNAL_LINES lines in this month's journal. The ledger holds those asks'
       // records, as #254's repro does.
+      // The server names its journal from its own clock at each poll (journalPath), and that clock
+      // runs at real speed. A run that would cross into the next month moves the clock past the
+      // turn first, so every poll reads the month seeded below.
+      const monthOf = at => { const date = new Date(at); return `${date.getFullYear()}-${date.getMonth()}` }
+      const nextMonth = new Date(world.now)
+      nextMonth.setMonth(nextMonth.getMonth() + 1, 1)
+      nextMonth.setHours(0, 0, 0, 0)
+      const left = nextMonth.getTime() - world.now
+      if (left < 2 * 3600000) world.jump(`${Math.ceil(left / 60000) + 1}m`)
+      const seededMonth = monthOf(world.now)
       const projects = projectNames(20)
       const tasks = []
       const asks = Math.floor(LIVE_SESSIONS * 2 / 3)
@@ -459,6 +469,7 @@ describe('L4 time and scale', () => {
       }
       // The server writes its last line when it exits, and the close request is one more request.
       await server.stop()
+      assert.equal(monthOf(world.now), seededMonth, 'every poll must read the seeded month\'s journal')
       const samples = lines()
       assert.ok(samples.length >= 3, `The probe wrote no line when the server exited: ${JSON.stringify(samples)}`)
       const idle = fileOpsPerPoll(samples, samples[1].t, samples.at(-1).t)
