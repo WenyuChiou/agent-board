@@ -16715,3 +16715,61 @@ test('a deferred lost-results rebuild keeps the focused copy field and its selec
   assert.equal(rebuilt.selectionEnd, 8, 'the rebuilt copy field keeps the selection end')
   assert.ok(pageLostResults(dom, '').some(node => node.textContent.includes('Background answer')), 'the deferred rebuild draws the background reply')
 })
+
+test('a page poll writes no question proof from its kept board while another writer has moved on (#254)', { timeout: 60_000 }, async () => {
+  // The poll's kept copies never go stale on their own here: the folder watch is silent and the
+  // stamps are checked once. The ledger is always read fresh, so the poll's question rewrite meets a
+  // ledger written from a newer board than the one it kept: the race of a write landing between
+  // the poll's reads of progress.md and of the ledger.
+  const patched = guard => {
+    let source = BOARD_SCRIPT
+      .replace('watchedReads({ directories:', 'watchedReads({ watch: () => ({ on() {}, close() {}, unref() {} }), directories:')
+      .replace('if (isPoll)\n    idleReads?.check();', 'if (isPoll && !globalThis.ARMED) {\n    globalThis.ARMED = true;\n    idleReads?.check();\n  }')
+      .replace('var read = (file) => isKept() ?', 'var read = (file) => isKept() && !file.endsWith("progress-questions.json") ?')
+    if (!guard) source = source.replace('isKeptChange = !isFreshRead;', 'isKeptChange = false;')
+    assert.ok(source.includes('globalThis.ARMED') && source.includes('!file.endsWith("progress-questions.json")') && (guard || source.includes('isKeptChange = false;')))
+    return source
+  }
+  const run = async guard => {
+    const board = await page('', {}, [], undefined, patched(guard))
+    try {
+      const ledger = () => { try { return readFileSync(join(board.dir, 'progress-questions.json'), 'utf8') } catch { return '' } }
+      const retired = () => readdirSync(board.dir).filter(name => name.startsWith('progress-questions-retired-')).sort()
+      // The first board's ask is recorded, and the poll keeps that board.
+      for (let n = 0; n < 20 && !ledger().includes('Redis or Memcached?'); n += 1) { await board.call('GET', '/api/board'); await delay(300) }
+      assert.ok(ledger().includes('Redis or Memcached?'), ledger())
+      // Polls until one writes nothing, so what the last one read stays kept.
+      for (let n = 0; n < 5; n += 1) { await board.call('GET', '/api/board'); await delay(300) }
+      // Another board process sees a newer board with a second ask and records it.
+      const newer = `${readFileSync(board.path, 'utf8')}\n## Synthetic newer\n<!-- auto session=d4e5f6a7 agent=codex state=waiting updated=${new Date(Date.now() - 60000).toISOString().replace(/\.\d{3}Z$/, 'Z')} -->\n### Newer work\n- [?] Ship the newer gateway?\n<!-- /auto session=d4e5f6a7 -->\n`
+      writeFileSync(board.path, newer)
+      const script = join(board.dir, 'other-board.mjs')
+      writeFileSync(script, `globalThis.AGENT_BOARD = ${JSON.stringify({ path: board.path, lang: 'en' })}\n${BOARD_SCRIPT}`)
+      const otherRun = join(board.dir, 'other-run')
+      mkdirSync(otherRun, { mode: 0o700 })
+      const other = spawn(process.execPath, [script, '--serve-child'], { env: { ...process.env, CLAUDE_PROGRESS_FILE: '', HOME: board.dir, USERPROFILE: board.dir, NO_COLOR: '1', XDG_RUNTIME_DIR: otherRun }, stdio: ['ignore', 'pipe', 'pipe'] })
+      try {
+        const url = await new Promise((done, fail) => {
+          let out = ''
+          other.stdout.setEncoding('utf8')
+          other.stdout.on('data', chunk => { out += chunk; if (out.includes('\n')) done(new URL(out.split('\n')[0].trim())) })
+          other.once('exit', code => fail(new Error(`the other board exited with ${code}`)))
+        })
+        const otherPoll = () => fetch(new URL('/api/board', `http://127.0.0.1:${url.port}`), { headers: { 'x-board-token': url.searchParams.get('t') } }).then(response => response.text())
+        for (let n = 0; n < 20 && !ledger().includes('Ship the newer gateway?'); n += 1) { await otherPoll(); await delay(300) }
+        assert.ok(ledger().includes('Ship the newer gateway?'), ledger())
+      } finally {
+        other.kill()
+        await new Promise(done => other.exitCode !== null ? done() : other.once('exit', done))
+      }
+      const before = retired()
+      await board.call('GET', '/api/board')
+      return { added: retired().filter(name => !before.includes(name)), ledger: ledger() }
+    } finally { await board.close() }
+  }
+  const guarded = await run(true)
+  assert.deepEqual(guarded.added, [], 'a poll must not retire a question of the newer board from its kept copy')
+  // Without the guard the same poll retires the newer board's ask: the case the guard is for.
+  const unguarded = await run(false)
+  assert.ok(unguarded.added.length > 0, `the unguarded poll retired nothing, so this test no longer meets the race: ${unguarded.ledger}`)
+})
