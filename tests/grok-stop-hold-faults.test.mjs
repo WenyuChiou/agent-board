@@ -36,8 +36,7 @@ test('grok hold killed before a claim leaves the answer queued', () => fixture(a
   f.writeWaitingBlock()
   const board = await f.startBoard()
   const hold = f.run('StopHold', {}, 9000)
-  await sleep(1500)
-  assert.ok(board.calls.includes('mailbox-turn'), 'it was holding')
+  await holding(board)
   hold.child.kill('SIGKILL')
   await hold
   board.queue('m-after-kill')
