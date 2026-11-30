@@ -2124,6 +2124,7 @@
     "tests/tidy.test.mjs": 278,
     "tests/undo.test.mjs": 25292,
     "tests/view-index-mutation.test.mjs": 403,
+    "tests/watched-reads.test.mjs": 181,
     "tests/ws-stdio.test.mjs": 357
   }
 }
