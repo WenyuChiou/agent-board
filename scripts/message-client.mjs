@@ -18,6 +18,10 @@
  *   that route live, or null. The board offers Send only on a route with a record.
  */
 
+// Why a receiver holds its messages, said on its poll beside receive false (#1511); the board's own list is HOLD_REASONS in
+// hooks/messaging.ts.
+export const HOLD_REASONS = ['watching', 'cannot-tell', 'busy', 'needs-update']
+
 export const deliveryPrompt = message => {
   if (typeof message.prompt !== 'string' || !message.prompt) throw new Error('PROMPT_REQUIRED')
   return message.prompt
@@ -71,6 +75,7 @@ export const boardClient = address => {
       const registered = await call('register', { agent, session, surface, turn, scope, ...(replaces === undefined ? {} : { connection: replaces.connection, secret: replaces.secret }), ...(unclaimed ? { unclaimed: true } : {}), ...(marksStart ? { marksStart: true } : {}) })
       let credentials = { connection: registered.id, secret: registered.secret }, contestAfter = 0
       let isContested = false, isClosed = false, isPolling = false, isPollDue = false, isRetried = false, inFlight = 0, leaseUntil = registered.expires
+      let saysReason = true
       // ended: the caller read its session as ended. Only then does an automatic receiver's queued message go back refused.
       const close = async ({ ended = false } = {}) => {
         if (isClosed) return
@@ -119,14 +124,31 @@ export const boardClient = address => {
           if (!isOwned || isClosed) { await close(); return }
           // Being busy does not revoke ownership or sending authority. Keep the
           // lease alive while leaving inbound messages durably queued, unclaimed.
-          let receive = true
+          // canReceive answers true, or why it holds: one of HOLD_REASONS, which the poll says beside receive false (#1511). Any
+          // other answer, or a throw, holds with no reason, so a reason the board would refuse never ends the connection.
+          let receive = true, reason
           if (canReceive) {
-            try { receive = await canReceive() === true } catch (error) { receive = false; onError(error) }
+            try {
+              const answer = await canReceive()
+              receive = answer === true
+              if (!receive && HOLD_REASONS.includes(answer)) reason = answer
+            } catch (error) { receive = false; onError(error) }
           }
           try {
             const started = Date.now()
             if (started >= leaseUntil) throw new Error('CONNECTION_EXPIRED')
-            const result = await call('poll', { ...credentials, turn, ...(canReceive ? { receive } : {}) })
+            const asked = { ...credentials, turn, ...(canReceive ? { receive } : {}) }
+            let result
+            if (reason === undefined || !saysReason) result = await call('poll', asked)
+            else {
+              // A board from before #1511 refuses the field: this poll is asked again without it, and later ones never say it.
+              try { result = await call('poll', { ...asked, reason }) }
+              catch (error) {
+                if (error?.message !== 'UNKNOWN_FIELD') throw error
+                saysReason = false
+                result = await call('poll', asked)
+              }
+            }
             if (!Array.isArray(result.messages) || !Number.isFinite(result.leaseMs) || result.leaseMs <= 0) throw new Error('INVALID_POLL_RESPONSE')
             // A delayed response cannot extend the lease beyond the request's
             // start plus its duration. Failed polls never renew this deadline.

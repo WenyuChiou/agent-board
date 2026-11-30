@@ -200,6 +200,38 @@ test('serve: a press wakes the open board request, and a connector poll that han
   await waiting.catch(() => undefined)
 })
 
+test('serve: a poll that changes its connection\'s hold reason wakes the open board request, and one that says the same reason again does not (#1511)', async () => {
+  const thread = '22222222-3333-4444-8555-666666666666'
+  const route = { line: 'now', record: 'docs/validation/synthetic.md', surfaces: [SURFACE_IDS.cli] }
+  const routes = ['live', 'turn'].map(kind => ({ agent: 'codex', kind, routes: { idle: route, working: route, ended: { line: 'none', record: null, surfaces: [] } } }))
+  const text = `## Synthetic hold\n<!-- auto session=bcde2345 agent=codex resume=${thread} state=waiting updated=${new Date().toISOString()} -->\n### Hold fixture\n- [?] Blue or green?\n<!-- /auto session=bcde2345 -->\n`
+  const board = await startBoard({ holdMs: 60_000, text, routes })
+  try {
+    await clearOfMinute(8000)
+    const registered = JSON.parse((await board.post('/api/messages/register', { agent: 'codex', session: thread, turn: 'turn1', surface: SURFACE_IDS.cli })).text)
+    const credentials = { connection: registered.id, secret: registered.secret, turn: 'turn1' }
+    const first = await board.ask()
+    // The reason lives in memory only: no file changes, so only the poll itself can wake the page that waits.
+    const waiting = board.ask(first.etag)
+    await pause(200)
+    const polledAt = performance.now()
+    assert.equal((await board.post('/api/messages/poll', { ...credentials, receive: false, reason: 'busy' })).status, 200)
+    const woken = await settledWithin(waiting, 3000)
+    assert.ok(woken !== undefined, 'a poll that changed the hold reason left the open request waiting')
+    assert.ok(woken.at - polledAt < 3000)
+    assert.equal(JSON.parse(woken.text).model.asks.find(one => one.session === thread).lineText, EN.serveHoldBusy('Codex'))
+    // The same reason again changes no words: it builds nothing.
+    const again = board.ask(woken.etag)
+    await pause(200)
+    const atSame = board.reads
+    assert.equal((await board.post('/api/messages/poll', { ...credentials, receive: false, reason: 'busy' })).status, 200)
+    await pause(300)
+    assert.equal(board.reads, atSame, 'a poll with the same hold reason woke the open request')
+    await board.close()
+    await again.catch(() => undefined)
+  } finally { await board.close() }
+})
+
 test('serve: a board request without the token is refused at once, never held', async () => {
   const board = await startBoard({ holdMs: 60_000 })
   const first = await board.ask()

@@ -189,9 +189,9 @@ if [ -s "$file.tmp" ] && [ "$event" = prompt ]; then
   reader=$!
   wait "$reader"; status=$?; reader=''
   if [ -s "$file.timeout" ]; then timed_out; fi
-  # Missing, failed or empty classifiers keep the compatibility receipt. A
-  # timed-out classifier must never turn its unfinished input into a receipt.
-  if [ "$status" = 0 ] && [ -n "$(cat "$file.receipt")" ]; then ready="$file.receipt"; fi
+  # A timed-out classifier must never turn its unfinished input into a receipt. A missing, failed or
+  # empty one leaves no receipt: the metadata fallback is saved below, never the prompt's words (#1452).
+  if [ "$status" = 0 ] && [ -n "$(cat "$file.receipt")" ]; then ready="$file.receipt"; else ready=''; fi
 fi
 if [ -s "$file.timeout" ]; then timed_out; fi
 printf '1' > "$file.complete" || { log_error REPORTER_FAILED; finish; }
@@ -199,6 +199,8 @@ kill "$watcher"; wait "$watcher"; watcher=''
 if [ -s "$file.timeout" ]; then timed_out; fi
 if [ -s "$ready" ]; then
   mv "$ready" "$file.json" || { log_error REPORTER_FAILED; finish; }
+elif [ -z "$ready" ]; then
+  write_fallback; [ -n "$has_session" ] || log_error INCOMPLETE_INPUT
 else log_error INCOMPLETE_INPUT
 fi
 # Names first, so GNU find need not look at a taken file that another session renames mid-scan.
@@ -404,7 +406,7 @@ try {
   if ($Event -eq 'prompt') {
     $receipt = Read-PromptReceipt $tmp $clock {
       try { $raw = ConvertFrom-Json -InputObject $Payload } catch { throw 'INCOMPLETE_INPUT' }
-      # Only the timeout fallback reads this; a failure here must not lose a prompt the classifier would handle.
+      # Only the fallback (a timeout, or no receipt) reads this; a failure here must not lose a prompt the classifier would handle.
       try {
         $metadata = New-Object Collections.Specialized.OrderedDictionary ([StringComparer]::Ordinal)
         $extra = $raw.PSObject.Properties['extra']
@@ -439,10 +441,18 @@ try {
       Write-Exclusive $receiptTmp $receipt
       $ownsReceipt = $true
       $ready = $receiptTmp
+    } else {
+      # No classifier receipt (no Node, a failed start or exit, no output): the metadata fallback, never the prompt's words (#1452).
+      if ($hasFallbackFailure) { Write-HookError 'REPORTER_FAILED' }
+      if ($fallback -eq '') { throw 'INCOMPLETE_INPUT' }
+      $fallbackTmp = Join-Path $dir ($name + '.fallback')
+      Write-Exclusive $fallbackTmp $fallback
+      $ownsFallback = $true
+      $ready = $fallbackTmp
     }
   } else { try { $null = ConvertFrom-Json -InputObject $Payload } catch { throw 'INCOMPLETE_INPUT' } }
   Move-Item -LiteralPath $ready -Destination (Join-Path $dir ($name + '.json'))
-  if ($ready -eq $tmp) { $ownsTemp = $false } else { $ownsReceipt = $false }
+  if ($ready -eq $tmp) { $ownsTemp = $false } elseif ($ready -eq $fallbackTmp) { $ownsFallback = $false } else { $ownsReceipt = $false }
   # The receipt is saved: a file that cannot be removed is only a cleanup failure, and one another reporter removed first is none.
   try {
     $scratchCutoff = (Get-Date).AddMinutes(-1)
