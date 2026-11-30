@@ -105,7 +105,7 @@ A run may cover only what changed since the last parity record. The rows it does
    | `hooks/register.tsx`, `hooks/pane.tsx`, `hooks/hooks.json`, `.claude-plugin/` | the three Anthropic rows, every check |
    | `hooks/connect*.ts`, `hooks/hook-*.ts`, `hooks/local-agents.ts`, `hooks/portable-agents.ts`, `scripts/legacy-connect.ts`, `scripts/connect-transaction.ts`, `scripts/setup-agent.mjs`, `scripts/setup.*`, `scripts/reporter-tail.ts`, `scripts/claude-md-rule.md`, the last section of `AGENTS.md` (setup copies it into other agents' instructions) | checks a, b and e on every installed row |
    | `hooks/messaging.ts`, `hooks/receiver*.ts`, `scripts/board-messaging.ts`, `scripts/board-serve.ts`, `scripts/message-*`, `scripts/server-runtime.ts` | checks c and e on every installed row |
-   | `hooks/serve.ts`, `hooks/board*.ts`, `hooks/view.ts`, `hooks/parse.ts`, `hooks/blocks.ts`, `hooks/dashboard.ts`, `scripts/board-cli.ts`, `hooks/i18n.ts`, `hooks/strings-*.ts` | checks c, d and f on the shared page and terminal board rows |
+   | `hooks/serve.ts`, `hooks/board*.ts`, `hooks/view.ts`, `hooks/parse.ts`, `hooks/blocks.ts`, `scripts/board-cli.ts`, `hooks/i18n.ts`, `hooks/strings-*.ts` | checks c, d and f on the shared page and terminal board rows |
    | Any other file the release ships, for example `bin/agent-board.mjs` or `hooks/inbox.ts` | a full run |
 
 3. **Always in.** Every row whose host version changed since the last record, because a vendor's update can break a row with no change on our side. Every cell that was FAIL or `needs owner` in the last record. A row for a surface installed since then.

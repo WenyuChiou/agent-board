@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdirSync, readFileSync, readdirSync } from 'node:fs'
 import { hostname } from 'node:os'
 import { join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { performance } from 'node:perf_hooks'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { EN } from '../../hooks/strings-en.ts'
@@ -14,8 +15,7 @@ import { block, hook } from './lib/writers.mjs'
 import { json, print, run, serve, terminal } from './lib/surfaces.mjs'
 import { keptHookEvents } from './lib/faults.mjs'
 import { knownFailure } from './lib/known.mjs'
-import { fileOpsPerPoll } from './lib/soak-report.mjs'
-import { BIG_FILE_HOOK_MS, BLOCKS, HOOK_TIMEOUT_MS, IDLE_POLL_FILE_OPS, LIVE_SESSIONS } from './lib/budget.mjs'
+import { BIG_FILE_HOOK_MS, BLOCKS, HOOK_TIMEOUT_MS, JOURNAL_LINES, LIVE_SESSIONS, PAGE_IDLE_POLL_FILE_OPS } from './lib/budget.mjs'
 
 // The page's words with their line breaks and runs of spaces folded to one space.
 const squash = text => text.replace(/\s+/g, ' ')
@@ -29,7 +29,7 @@ const FIVE_MB = 5 * 1024 * 1024
 
 // The age words the board uses (hooks/view.ts relativeTime), as one pattern and as minutes. The
 // pattern is built from the string table, so a reworded age changes this check with it and a
-// known failure here can only keep failing for hold:ask-list-at-scale (#347).
+// known failure here can only keep failing for #2071.
 const countOf = (say, sample) => say(sample).replace(String(sample), '\\d+')
 const AGE = new RegExp(`\\b(?:${[EN.justNow, EN.yesterday, countOf(EN.minutesAgo, 0), countOf(EN.hoursAgo, 0), countOf(EN.daysAgo, 1), countOf(EN.daysAgo, 2)].join('|')})(?![\\w-])`, 'g')
 const minutesOf = phrase => {
@@ -404,18 +404,44 @@ describe('L4 time and scale', () => {
     } finally { await world.close() }
   })
 
-  test('L4 D24 scale: the page server does at most 6 file operations per idle poll', async () => {
+  test('L4 D24 scale: the page server does at most 6 file operations per idle poll', async t => {
     const world = makeWorld()
     try {
-      // A small board, so the count is the cost of one poll itself and not of a large ledger:
-      // four working tasks and one open ask.
-      for (let n = 0; n < 4; n++) block(world, { session: `a400090${n}`, title: `Idle poll task ${n}`, steps: ['- [x] Check routes', '- [~] Publish the report'] })
-      block(world, { session: 'a4000999', state: 'waiting', title: 'Idle poll ask', steps: ['- [?] Ship the gateway, OK?'] })
-      // The probe counts the page server's file operations and requests. It leaves out the clock
-      // preload's own reads of the clock file.
+      // The number this test checks does not depend on the board: once nothing changes, an idle
+      // poll only stats (#254). So each thing the test says about what it measured has its own
+      // assertion, S1 to S8 below.
+      // S1: #254's D24 board. BLOCKS tasks, LIVE_SESSIONS of them live, two thirds of those waiting
+      // on an ask, JOURNAL_LINES lines in this month's journal, and the page's ceiling.
+      const asks = Math.floor(LIVE_SESSIONS * 2 / 3)
+      assert.deepEqual({ BLOCKS, LIVE_SESSIONS, asks, JOURNAL_LINES, PAGE_IDLE_POLL_FILE_OPS }, { BLOCKS: 300, LIVE_SESSIONS: 100, asks: 66, JOURNAL_LINES: 1000, PAGE_IDLE_POLL_FILE_OPS: 6 })
+      // The server names its journal from its own clock at each poll. Moving the clock to the 15th at
+      // noon keeps every poll, and the board's "today", inside the month and the day seeded below.
+      const noon = new Date(world.now)
+      noon.setDate(15)
+      noon.setHours(12, 0, 0, 0)
+      if (noon.getTime() <= world.now) noon.setMonth(noon.getMonth() + 1, 15)
+      world.jump(`${Math.ceil((noon.getTime() - world.now) / 60000)}m`)
+      const at = new Date(world.now)
+      assert.ok(at.getDate() === 15 && at.getHours() >= 11 && at.getHours() <= 13, `The clock did not move to the 15th at noon: ${at.toString()}`)
+      const projects = projectNames(20)
+      const tasks = []
+      for (let n = 0; n < BLOCKS; n++) {
+        const isLive = n < LIVE_SESSIONS
+        const state = !isLive ? (n % 2 ? 'ended' : 'done') : n < asks ? 'waiting' : 'working'
+        const steps = state === 'waiting' ? [`- [?] Ship gateway ${n}, OK?`] : state === 'working' ? ['- [x] Check routes', '- [~] Publish the report'] : state === 'ended' ? ['- [x] Check routes', '- [ ] Publish the report'] : ['- [x] Check routes', '- [x] Publish the report']
+        tasks.push({ project: projects[n % projects.length], text: blockText({ session: (0xa5000000 + n).toString(16), agent: agents[n % agents.length], state, updated: world.now, title: `Idle poll task ${n}`, steps }) })
+      }
+      world.write('progress.md', fileOf(projects, tasks))
+      const pad = value => String(value).padStart(2, '0')
+      const day = `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}`
+      const journal = `progress-journal-${day.slice(0, 7)}.md`
+      world.write(journal, Array.from({ length: JOURNAL_LINES }, (_, n) => `- ${day} ${pad(Math.floor(n / 60) % 24)}:${pad(n % 60)} · ${projects[n % projects.length]} · Journal task ${n} · Finished step ${n}\n`).join(''))
+      // The probe counts the page server's file operations (by kind, and by file under the board's
+      // folder) and requests, and writes a line every second. It leaves out the clock preload's own
+      // reads of the clock file.
       const probeDir = join(world.root, 'probe')
       mkdirSync(probeDir)
-      world.env.E2E_SOAK_PROBE_DIR = probeDir
+      Object.assign(world.env, { E2E_SOAK_PROBE_DIR: probeDir, E2E_SOAK_PROBE_PATHS: '1', E2E_SOAK_PROBE_EVERY_MS: '1000' })
       world.env.NODE_OPTIONS += ` --import=${pathToFileURL(fileURLToPath(new URL('./lib/soak-probe.mjs', import.meta.url))).href}`
       const server = await serve.start(world)
       const lines = () => readdirSync(probeDir).filter(name => name.startsWith(`serve-${server.pid}.`)).flatMap(name => {
@@ -425,40 +451,95 @@ describe('L4 time and scale', () => {
           try { if (line !== '') rows.push(JSON.parse(line)) } catch {}
         }
         return rows
-      }).map(row => ({ t: row.at, ops: Object.values(row.ops).reduce((sum, count) => sum + count, 0), requests: row.requests })).sort((a, b) => a.t - b.t)
+      }).sort((a, b) => a.at - b.at)
       const pause = ms => new Promise(done => setTimeout(done, ms))
+      // S2: the board on disk is D24's, with the ledger the board keeps for its asks.
+      const disk = () => {
+        const progress = world.read('progress.md')
+        const states = [...progress.matchAll(/<!-- auto session=\S+ agent=\S+ state=(\S+) /g)].map(match => match[1])
+        let records = 'unreadable'
+        try { records = JSON.parse(world.read('progress-questions.json')).records.length } catch {}
+        return {
+          tasks: states.length,
+          live: states.filter(state => state === 'waiting' || state === 'working').length,
+          asks: (progress.match(/^- \[\?\] /gm) ?? []).length,
+          // The board adds its own lines (a task it saw finish); the seeded ones must all be there.
+          journalLines: (world.read(journal).match(/ · Journal task \d+ · Finished step \d+$/gm) ?? []).length,
+          records,
+          sources: world.files().filter(name => /^progress-questions-source-.*\.json$/.test(name)).length,
+        }
+      }
+      const D24_DISK = { tasks: BLOCKS, live: LIVE_SESSIONS, asks, journalLines: JOURNAL_LINES, records: asks, sources: asks }
+      // S3: what the page shows is D24's board, and its "today" counts the seeded journal (a journal
+      // from another month, or none, leaves about a hundred).
+      // A live task is an ask's card or a working row; the others are on the stopped and finished lists.
+      const shown = model => ({
+        waiting: model.counts.waiting,
+        live: model.asks.length + model.groups.flatMap(group => group.rows).length,
+        tasks: model.asks.length + model.groups.flatMap(group => group.rows).length + model.stopped.length + model.finished.length,
+        today: model.counts.today >= JOURNAL_LINES && model.counts.today < JOURNAL_LINES + 300 ? 'the seeded journal' : model.counts.today,
+      })
+      const D24_SHOWN = { waiting: asks, live: LIVE_SESSIONS, tasks: BLOCKS, today: 'the seeded journal' }
+      let lastAnswered = 0
       const poll = async () => {
         const response = await server.get('/api/board')
+        lastAnswered = Date.now()
         assert.equal(response.status, 200)
+        return shown(response.json().model)
       }
-      // The probe writes a line at the start and then every 10 s. The first polls record the ask,
-      // which is not what an idle page costs, so they run until the second line is written. That
-      // line is where the idle stretch starts.
+      // Warm-up: the first polls record the asks and keep their copies, which is not what an idle
+      // page costs. They run until the disk and the page are D24's.
       const began = Date.now()
-      while (lines().length < 2) {
-        assert.ok(Date.now() - began < 60000, `The probe wrote no second line in 60 s: ${JSON.stringify(lines())}`)
-        await poll()
+      for (let page = await poll(); ; page = await poll()) {
+        const now = disk()
+        if (isDeepStrictEqual(now, D24_DISK) && isDeepStrictEqual(page, D24_SHOWN)) break
+        assert.ok(Date.now() - began < 60000, `The board did not settle in 60 s. On disk ${JSON.stringify(now)}, want ${JSON.stringify(D24_DISK)}; on the page ${JSON.stringify(page)}, want ${JSON.stringify(D24_SHOWN)}`)
         await pause(250)
       }
-      for (let n = 0; n < 20; n++) {
-        await poll()
-        await pause(200)
+      // S5: the stretch starts and ends on probe lines written while no request was out, after the
+      // last answer and before the next request.
+      const lineAfter = async since => {
+        for (const waited = Date.now(); Date.now() - waited < 5000; await pause(100)) {
+          const line = lines().find(one => one.at > since)
+          if (line) return line
+        }
+        assert.fail(`The probe wrote no line in 5 s: ${JSON.stringify(lines().at(-1))}`)
       }
-      // The server writes its last line when it exits, and the close request is one more request.
+      const start = await lineAfter(lastAnswered)
+      // S6: the probe counts by file (and, after the stretch, it counted progress.md's stats).
+      assert.ok(start.paths, 'The probe counted no file: E2E_SOAK_PROBE_PATHS is off')
+      // S4: the server has read the seeded journal.
+      const reads = counts => ['open', 'read', 'readFile'].reduce((sum, kind) => sum + (counts?.[kind] ?? 0), 0)
+      assert.ok(reads(start.paths?.[journal]) >= 1, `The server never read ${journal}: ${JSON.stringify(start.paths?.[journal])}`)
+      // S7: #254 times a poll every 3 s, so the approval files' timed looks fall in the stretch.
+      const POLLS = 6
+      for (let n = 0; n < POLLS; n++) {
+        if (n > 0) await pause(3000)
+        assert.deepEqual(await poll(), D24_SHOWN, `Poll ${n + 1} of the stretch did not show the D24 board`)
+      }
+      const end = await lineAfter(lastAnswered)
       await server.stop()
-      const samples = lines()
-      assert.ok(samples.length >= 3, `The probe wrote no line when the server exited: ${JSON.stringify(samples)}`)
-      const idle = fileOpsPerPoll(samples, samples[1].t, samples.at(-1).t)
-      assert.ok(idle !== undefined, JSON.stringify(samples))
-      assert.ok(samples.at(-1).requests - samples[1].requests >= 20, `Too few polls reached the idle stretch: ${JSON.stringify(samples)}`)
-      // The ceiling is outside the marker, so the cost cannot rise further while the budget is
-      // known to fail. It was 29.7 here, and a figure above 35 is a regression.
-      assert.ok(idle.perPoll <= 35, `idle poll cost rose past today's 29.7: ${idle.perPoll}`)
-      // The count does not depend on how busy the machine is, so a pass is a fix and the marker has
-      // no mayPass. Every poll reads the board's files again even when nothing changed, and each
-      // question adds to that. The budget of 6 is #254's, which was reopened after the umbrella #346
-      // closed. It was 29.7 here against that budget.
-      await knownFailure(254, () => assert.ok(idle.perPoll <= IDLE_POLL_FILE_OPS, `${idle.perPoll} file operations per idle poll on a board of 5 tasks and 1 ask, the budget is ${IDLE_POLL_FILE_OPS}`))
+      assert.ok(end.at - start.at >= 15000, `The stretch lasted ${end.at - start.at} ms by the probe's own times, under 15 s`)
+      // S5: only the stretch's polls were served between the two lines.
+      assert.equal(end.requests - start.requests, POLLS, 'requests served between the two probe lines')
+      // S4: no other month's journal was read or looked at. The seeded month's own next part
+      // (progress-journal-YYYY-MM-2.md, which the board looks for) is the same month.
+      const journals = Object.keys(end.paths).filter(name => /^progress-journal-.*\.md$/.test(name) && !name.startsWith(`progress-journal-${day.slice(0, 7)}`))
+      assert.deepEqual(journals, [], `The server looked at another month's journal than ${journal}`)
+      // S6: the probe counted: every idle poll stats progress.md at least once (no count at all would
+      // pass the ceiling).
+      const looks = counts => (counts?.stat ?? 0) + (counts?.lstat ?? 0)
+      const progressLooks = looks(end.paths['progress.md']) - looks(start.paths['progress.md'])
+      assert.ok(progressLooks >= POLLS, `progress.md was stat-ed ${progressLooks} times in ${POLLS} polls: the probe did not count`)
+      // S8: #254's ceiling is six, one under the seven the pane is allowed (IDLE_POLL_FILE_OPS).
+      // Before it, every poll read the board's files again even when nothing had changed; now a
+      // folder watch and the stamps say when to read them.
+      const total = ops => Object.values(ops).reduce((sum, count) => sum + count, 0)
+      const perPoll = (total(end.ops) - total(start.ops)) / POLLS
+      const kinds = Object.fromEntries(Object.keys(end.ops).map(kind => [kind, end.ops[kind] - (start.ops[kind] ?? 0)]).filter(([, count]) => count > 0))
+      const files = Object.fromEntries(Object.keys(end.paths).map(name => [name, total(end.paths[name]) - total(start.paths[name] ?? {})]).filter(([, count]) => count > 0))
+      assert.ok(perPoll <= PAGE_IDLE_POLL_FILE_OPS, `${perPoll} file operations per idle poll on a board of ${BLOCKS} tasks, ${LIVE_SESSIONS} live and ${asks} asking, with ${JOURNAL_LINES} journal lines; the ceiling is ${PAGE_IDLE_POLL_FILE_OPS}. By kind over ${POLLS} polls: ${JSON.stringify(kinds)}; by file: ${JSON.stringify(files)}`)
+      t.diagnostic(`D24 idle poll: ${perPoll} file operations per poll over ${POLLS} polls; by kind ${JSON.stringify(kinds)}; by file ${JSON.stringify(files)}`)
     } finally { await world.close() }
   })
 
@@ -564,12 +645,12 @@ describe('L4 time and scale', () => {
       assert.equal(listed.length, waitingAsks)
       // The plain print, read before the holds: a missing "Waiting on you" fails plainly.
       const capped = section(shown)
-      // #269 (closed, folded into #347) expected all of these. They share one hold until it is built.
-      await knownFailure('hold:ask-list-at-scale', () => {
+      // #2071 (the waiting list at scale) expects all of these; they share its marker until it is built.
+      await knownFailure(2071, () => {
         const ages = everyone.join('\n').match(AGE) ?? []
         assert.ok(ages.length >= waitingAsks, `the waiting list shows ${ages.length} ages for ${waitingAsks} asks`)
       })
-      await knownFailure('hold:ask-list-at-scale', () => {
+      await knownFailure(2071, () => {
         // Newest batch first: the batch number never goes up from one ask to the next.
         const rounds = listed.map(ask => ask.round)
         assert.ok(rounds.every((round, at) => at === 0 || rounds[at - 1] >= round), `asks are not newest first (batch numbers in print order: ${rounds.slice(0, 12).join(' ')} ...)`)
@@ -578,8 +659,8 @@ describe('L4 time and scale', () => {
         assert.ok(minutes.every((one, at) => at === 0 || minutes[at - 1] <= one), `ages do not run from newest to oldest: ${minutes.join(' ')}`)
       })
       // The plain print stops at the cap, and says how to see the rest.
-      await knownFailure('hold:ask-list-at-scale', () => assert.ok(asksIn(capped).length <= ASK_LIST_CAP, `${asksIn(capped).length} asks printed under "${EN.sectionWaiting}", the cap is ${ASK_LIST_CAP}`))
-      await knownFailure('hold:ask-list-at-scale', () => assert.match(capped.join('\n'), /--all|show all/i, 'no "show all" in the waiting list'))
+      await knownFailure(2071, () => assert.ok(asksIn(capped).length <= ASK_LIST_CAP, `${asksIn(capped).length} asks printed under "${EN.sectionWaiting}", the cap is ${ASK_LIST_CAP}`))
+      await knownFailure(2071, () => assert.match(capped.join('\n'), /--all|show all/i, 'no "show all" in the waiting list'))
     } finally { await world.close() }
   })
 

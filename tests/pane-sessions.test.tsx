@@ -488,7 +488,7 @@ test('a closed Claude session question folds into Older unanswered when its sess
   // v1-v4), so no dead-pid staging reaches the pane in this harness — the
   // alive leg cannot be staged either (a fake kill patched in the test's
   // realm never reaches the plugin probe, round 3). The dead-pid probe
-  // path itself is covered by the pure tests (1317-repro, question-aging,
+  // path itself is covered by the pure tests (gone-sessions, question-aging,
   // row-states-surfaces), and the alive status rendering by
   // pane.test.tsx:3074.
   const recentAt = Date.parse('2026-10-16T11:55:00Z')

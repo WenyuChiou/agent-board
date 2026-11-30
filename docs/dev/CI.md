@@ -48,11 +48,11 @@ does `installers_os`. Pushes to main, the weekly run, a manual run and a release
 run Node 22 and 24 on both systems and plugin on both. Browser checks use
 Node 24/Chromium on both systems. Plugin checks keep the pinned offline Claude
 runner. Legacy installers and the Python reporter run without installing Claude.
-Board and messaging have separate ten-minute jobs. On Windows the board set runs in ten parts
+Board and messaging have separate ten-minute jobs. On Windows the board set runs in thirteen parts
 and the journeys in three (#1059: Windows runners vary 1.5-1.9x between jobs of one commit, and
 four parts left `tests/codex-local.test.mjs` too close to its budget; #1718: part 5 of six ran
 past its 480 s with every test passing; #1762: a part of seven ran over its 480 s in 4 of 11 runs, on runners
-up to 1.6x slower; #1722: journeys part 2 of two ran up to 545 s of its ten
+up to 1.6x slower; #1912: part 6 of ten ran 484-501 s in four main runs in a row; #1722: journeys part 2 of two ran up to 545 s of its ten
 minutes and was once cancelled at the limit; `tests/e2e/l3c-message-store-ownership.test.mjs`
 took up to 294.4 s of such a part and now runs in a part of its own). Each Windows part runs its
 files one at a time (`CI_TEST_SERIAL`), and the other Windows jobs run at most two files at once. When
@@ -70,10 +70,12 @@ step 1 of #902 (each file's share of the Windows board logs, x 1.5); the part bu
 from recent main runs, since a 420 s job wall already fails on main. A parallel run records no
 per-file times, so the file check only applies to serial parts.
 
-How many parts a job starts (#1917). The counts above (board 3 on Ubuntu and 10 on Windows, local exchange 2
+How many parts a job starts (#1917). The counts above (board 3 on Ubuntu and 13 on Windows, local exchange 2
 and 3, journeys 1 and 3) are the most a run starts, on every Node line. The planner writes the board, local
 exchange and journeys matrices itself (`partMatrices` in `scripts/ci-impact.mjs`), for the (system, Node)
-pairs the workflow gives it, so a part with no test file is never started. A full plan keeps every count. For
+pairs the workflow gives it, so a part with no test file is never started. A full plan keeps every count: test.yml
+takes its own lists then, not the base planner's matrices, so a pull request that changes a count runs with its own
+count at once (#1912). For
 each pair, a selection that includes a self-parted file keeps the count, since that file deals its tests into
 those parts; so does a selection with a file that has no time of its own in `tests/ci-test-times.json`, since
 its weight is only a guess. Otherwise the count is the smallest whose heaviest part, dealing the selected files

@@ -67,7 +67,9 @@ export type ServeOptions = {
   port: number
   // What the server answers a second `--serve` with, so it can tell it is the same board.
   ping: Record<string, unknown>
-  view: () => View
+  // `isPoll` only for the page's board request: it may answer from what the idle poll kept (#254).
+  // Every press, send and session lookup reads the files fresh, so a kept copy never decides an action.
+  view: (isPoll?: boolean) => View
   pending: (isFresh?: boolean) => PendingTurn[]
   // A tick or an archive, written the way the terminal board writes one: the line to show.
   act: (action: BoardAction) => string
@@ -842,7 +844,7 @@ export const startServer = (o: ServeOptions): void => {
     const label = `${agentLabel(target.agent, o.s)} · ${title}`
     if (plan.cwd !== null && !isFolder(plan.cwd)) return { status: 409, note: o.s.serveSendFailed(label, o.s.serveFolderGone(basename(plan.cwd))) }
     const key = sendKey(target)
-    if (sending.has(key)) return { status: 409, note: o.s.serveSendBusy(agentLabel(target.agent, o.s)) }
+    if (sending.has(key)) return { status: 409, note: o.s.serveSendBusy }
     sending.add(key)
     sending.add(cardSendKey(cardKey))
     replies.delete(key)
@@ -1067,7 +1069,7 @@ export const startServer = (o: ServeOptions): void => {
         const answer = (isLast: boolean): boolean => {
           try {
             const now = Date.now()
-            const view = o.view()
+            const view = o.view(true)
             const state = messaging.snapshot(now, o.reports?.(false))
             const group = { now, repoOf, versions: { board: boardVersion, package: packageVersion }, unreadable: view.unreadable ?? [], ...(olderScript === undefined ? {} : { olderScript }) }
             // The page on the network learns only that an approval waits: no command, no button, no off-switch or refusal.

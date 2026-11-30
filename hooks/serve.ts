@@ -81,7 +81,7 @@ export const rowReceipt = (agent: string, session: string | undefined, messages:
   // live connection it was sent to counts, and only while the receipt reads Queued (not Unsure, nor a wake's own line).
   // routeLine: the line a task row shows above its receipt; a reason that line already names is not said twice.
   const holder = one.status === 'queued' && said?.state === 'queued' && one.wake === undefined ? connections.find(c => c.id === one.target && !c.contested && c.expires > now) : undefined
-  const held = holder?.reason === undefined ? '' : holdText(holder.reason, cardName(agent, s), s)
+  const held = holder?.reason === undefined ? '' : holdText(holder.reason, s)
   const shown = said !== null && held !== '' && !routeLine.includes(held) ? { ...said, line: `${said.line} ${held}` } : said
   return { receipt: { id: one.id, status, reply: one.reply, error: one.error, text: one.text, ...(one.line === undefined ? {} : { line: one.line }), ...(one.wake === undefined ? {} : { wake: one.wake }), ...(one.hasAccepted === true ? { hasAccepted: true } : {}), ...(isSurfaceLost(one) ? { isSurfaceLost: true as const } : {}), ...(one.isAfterAppQuit === true ? { isAfterAppQuit: true as const } : {}), isMailbox: isMailboxTarget(one.target), when: relativeTime(one.updated, now, s), ...(shown === null ? {} : { shown: { state: shown.state, line: shown.line, tone: shown.tone } }) } }
 }
@@ -117,36 +117,34 @@ const codexResumeHint = (agent: string, state: RowState | undefined, s: Strings)
 // Enrollment can lag the board opening; Copy-only active Codex cards explain the same next-turn limit either way.
 const codexCopyHint = (agent: string, state: RowState | undefined, s: Strings): string => agent === 'codex' && (state === 'idle' || state === 'working') ? s.serveCodexCopyHint : ''
 
-const cardName = (agent: string, s: Strings): string => isClaudeAgent(agent) ? 'Claude' : agentLabel(agent, s)
-const holdText = (hold: HoldReason, name: string, s: Strings): string => hold === 'busy' ? s.serveHoldBusy(name) : hold === 'cannot-tell' ? s.serveHoldCannotTell(name) : hold === 'needs-update' ? s.serveHoldNeedsUpdate(name, CODEX_LEAST_VERSION) : s.serveHoldWatching(name)
+const holdText = (hold: HoldReason, s: Strings): string => hold === 'busy' ? s.serveHoldBusy : hold === 'cannot-tell' ? s.serveHoldCannotTell : hold === 'needs-update' ? s.serveHoldNeedsUpdate(CODEX_LEAST_VERSION) : s.serveHoldWatching
 // One honest line for a route: when the message arrives, chosen from the receiver's record (#1351). A route
 // the record has not shown live also says only Copy is offered.
 // hold: why the card's receiver says it holds messages (#1511). It names that instead of when a message goes in, on a live
 // route whose line is only a time (now, afterWait); a line that asks for something (step end, next turn, reopen) keeps its words.
 export const routeText = (line: RouteLine, canSend: boolean, agent: string, s: Strings, state: RowState = 'idle', reason?: Exclude<SendDecision, { canSend: true }>['reason'], surface?: string, hold?: HoldReason): string => {
-  const name = cardName(agent, s)
   if (reason === 'STATE_UNKNOWN') return s.serveLineStateUnknown
   if (reason === 'SHADOWED') return s.serveLineShadowed
-  if (reason === 'TURN_RUNNING') return s.serveSendBusy(name)
+  if (reason === 'TURN_RUNNING') return s.serveSendBusy
   // A Codex that needs an update starts nothing until it is updated, so no turn of the person's can be joined (#2038).
-  if (hold !== undefined && canSend && (line === 'now' || line === 'afterWait')) return line === 'afterWait' && hold !== 'needs-update' ? `${holdText(hold, name, s)} ${s.serveHoldMayJoin}` : holdText(hold, name, s)
+  if (hold !== undefined && canSend && (line === 'now' || line === 'afterWait')) return line === 'afterWait' && hold !== 'needs-update' ? `${holdText(hold, s)} ${s.serveHoldMayJoin}` : holdText(hold, s)
   if (!canSend && line === 'nextTurn' && codexCopyHint(agent, state, s)) return s.serveCodexCopyHint
   if (line === 'none' && !canSend && agent === 'codex' && state === 'ended') return codexResumeHint(agent, state, s)
   // Codex's daemon receiver takes `afterWait` on idle because it starts a message within seconds with a Codex window open,
   // after a watch of up to about 10 minutes without one, before starting a message (#1578, #1814, #1652). Each route line maps cleanly to its own text.
   // The Antigravity app has no "send only if idle": a wake the board hands out just as the person starts a turn may
   // land in that turn, a window the owner accepted on 2026-11-18 on the condition that the card says so (#1396).
-  const idleNow = agent === 'antigravity' ? `${s.serveLineNow(name)} ${s.agyMayJoin}` : s.serveLineNow(name)
-  const text = line === 'now' ? (isClaudeAgent(agent) ? s.claudeSendNow : state === 'working' ? s.serveLineNowWorking(name) : idleNow)
-    : line === 'afterWait' ? s.serveLineSoon(name)
-    : line === 'stepEnd' ? (isClaudeAgent(agent) ? s.claudeSendWorking : s.serveLineStepEnd(name))
-    : line === 'nextTurn' ? s.serveNextTurnHint(name)
+  const idleNow = agent === 'antigravity' ? `${s.serveLineNow} ${s.agyMayJoin}` : s.serveLineNow
+  const text = line === 'now' ? (isClaudeAgent(agent) ? s.claudeSendNow : state === 'working' ? s.serveLineNowWorking : idleNow)
+    : line === 'afterWait' ? s.serveLineSoon
+    : line === 'stepEnd' ? (isClaudeAgent(agent) ? s.claudeSendWorking : s.serveLineStepEnd)
+    : line === 'nextTurn' ? s.serveNextTurnHint
     : line === 'chatOpen' ? s.serveNextOpenHint
     // The Codex desktop app receiver runs the turn only once the app has let go of the conversation (#557): its card says so.
     // An OpenClaw chat that is open does not show a background turn until it is opened again (#2039).
     // A Codex terminal session whose window closed is resumed the same way, and its reply waits while Codex holds it (#2037).
-    : line === 'reopen' ? (agent === 'codex' && surface === SURFACE_IDS.codexApp ? s.serveLineReopenCodexApp : agent === 'codex' && surface === SURFACE_IDS.codexCli ? s.serveLineReopenCodexCli : agent === 'openclaw' ? s.serveLineReopenOpenClaw : s.serveLineReopen(name))
-    : s.serveLineNone(name)
+    : line === 'reopen' ? (agent === 'codex' && surface === SURFACE_IDS.codexApp ? s.serveLineReopenCodexApp : agent === 'codex' && surface === SURFACE_IDS.codexCli ? s.serveLineReopenCodexCli : agent === 'openclaw' ? s.serveLineReopenOpenClaw : s.serveLineReopen)
+    : s.serveLineNone
   return canSend || line === 'none' ? text : `${text} ${s.serveLineUnrecorded}`
 }
 
@@ -1036,7 +1034,7 @@ const actionOf = (items: readonly BoardItem[], request: ServeRequest, s: Strings
     return { type: 'message', connection: { id: connected.id, turn: connected.turn, agent: connected.agent, ...(connected.surface === SURFACE_IDS.codexApp ? { isAfterAppQuit: true as const } : {}) }, text, title, ...(item.type === 'ask' && item.ask.questionId !== undefined ? { answers: item.ask.questionId } : {}) }
   }
   if (connected) return { type: 'refuse', note: s.boardLineChanged }
-  if (item.type === 'row' && item.row.auto === 'working') return { type: 'refuse', note: s.serveSendBusy(agentLabel(agent || 'claude', s)) }
+  if (item.type === 'row' && item.row.auto === 'working') return { type: 'refuse', note: s.serveSendBusy }
   if (mode !== 'send' || target === null) return { type: 'refuse', note: infoOf(mode, agent, title, item.type === 'ask' ? item.ask.session : '', s) }
   if (isLan) return { type: 'refuse', note: s.serveLanSend(agentLabel(agent || 'claude', s)) }
   // A closed progress record is not a live receiver. Resuming a saved session is a
@@ -1115,7 +1113,7 @@ export const requestProblem = (request: PageRequest, hosts: readonly string[], t
 // The words the page's script fills in itself, each with its blanks as \u0001 and \u0002.
 const PAGE_WORDS = [
   'importNoBlock', 'pasteReview',
-  'claudeSendWorking', 'messageTakeBack', 'messageDismiss',
+  'claudeSendWorking', 'messageTakeBack', 'messageDismiss', 'boardQueuedCount',
   'serveLineStepEnd', 'serveReopenRunning', 'serveReopenWaitingCodexApp', 'serveQueueNextTurn', 'serveQueuingNextTurn', 'serveQueuedNextTurn', 'serveQueueNextOpen', 'serveQueuingNextOpen', 'serveQueuedNextOpen', 'pressFailed', 'messagesQueued', 'messagesFailed', 'statusSending', 'statusRetrying', 'statusUnreachable',
   'sessionsTitle', 'sessionsWaiting', 'sessionsTimedOut',
   'questionReviewOnly', 'hiddenCount', 'showAgain', 'answeredHide', 'answeredWaiting', 'rowUnsure', 'windowMayBeClosed',
@@ -1837,6 +1835,8 @@ const PAGE_SCRIPT = String.raw`
   var sentLast = {};
   // The board's answer to a card's last press, its status line and tone, until the board's next read brings the receipt (#1843, B4).
   var pressNotes = {};
+  // The id of the message each card sent last, so its card can tell that message's receipt from an earlier one (#1579).
+  var sentIds = {};
   var agentPresence = {};
   var resultSlots = {};
   var lostResults = [];
@@ -2251,8 +2251,8 @@ const PAGE_SCRIPT = String.raw`
     clearResultSlot(key);
   }
   // A queued background turn: a Codex desktop app conversation waits for the app to be quit; any other starts at once (#557).
-  function reopenQueued(agent, isAfterAppQuit) {
-    return isAfterAppQuit ? w('serveReopenWaitingCodexApp') : w('serveReopenRunning', agentName(agent));
+  function reopenQueued(isAfterAppQuit) {
+    return isAfterAppQuit ? w('serveReopenWaitingCodexApp') : w('serveReopenRunning');
   }
   // A send that gets no answer within 2 s is sent again under the same id, while the earlier tries may still answer: the
   // first answer wins, and the board answers an id it knows with the message it stored, so a lost or late answer never
@@ -2283,7 +2283,9 @@ const PAGE_SCRIPT = String.raw`
       tryOnce();
     });
   }
-  function nativeAct(key, text, delivery, session, asked, fp, go, line) {
+  // isAnswer marks a picked answer: only a message that is not an answer is remembered for the card's reset (#1579),
+  // so a picked answer stays answered while the session works on it.
+  function nativeAct(key, text, delivery, session, asked, fp, go, line, isAnswer) {
     if (isUnreachable) return Promise.resolve(false);
     // One press, one message: the same words to the same question of the same session keep their id, whatever connection
     // or line the card shows by then, so a press made again after the receiver reconnected is the same message (#1843, B3.1).
@@ -2294,7 +2296,6 @@ const PAGE_SCRIPT = String.raw`
       if (attempt) attempt.isStopped = true;
       attempt = messageAttempts[slot] = { id: 'AB-' + crypto.randomUUID(), text: text };
     }
-    var who = agentName(delivery.agent);
     // Until the board answers, the card reads Sending, the same word for every route and agent (#1843, B4). The line it
     // leaves names this message, so the message's stored receipt replaces it on the next read of the board.
     busyOn(go);
@@ -2318,15 +2319,18 @@ const PAGE_SCRIPT = String.raw`
       var fallback = !data.ok
         ? w('messagesFailed')
         : line === 'nextTurn'
-          ? w('serveQueuedNextTurn', who)
+          ? w('serveQueuedNextTurn')
           : line === 'chatOpen'
-            ? w('serveQueuedNextOpen', who)
+            ? w('serveQueuedNextOpen')
             : line === 'reopen'
-              ? reopenQueued(delivery.agent, delivery.isAfterAppQuit === true)
+              ? reopenQueued(delivery.isAfterAppQuit === true)
               : w('messagesQueued');
       var noteText = data.note && !(data.ok && line === 'nextTurn' && data.note === w('messagesQueued')) ? data.note : fallback;
       say(noteText, tone, key, undefined, !data.ok);
-      if (data.ok) pressNotes[key] = { text: noteText, tone: tone };
+      if (data.ok) {
+        pressNotes[key] = { text: noteText, tone: tone };
+        if (!isAnswer) sentIds[key] = attempt.id;
+      }
       if (data.ok && results[key]) {
         results[key].messageId = attempt.id;
         clearEnqueueResult(key, pg.sources[key] && pg.sources[key].receipt);
@@ -2335,8 +2339,9 @@ const PAGE_SCRIPT = String.raw`
       return data.ok;
     }, function () {
       // No answer in 30 s, but a read of the board drew this message's receipt: the board has it and answers, so the
-      // press went in and the page stays online.
-      if (isReceiptShown(key, attempt.id)) { busyOff(go, false); return true; }
+      // press went in and the page stays online. The receipt is this message's, so remember its id when it is not a
+      // picked answer: the card's reset matches it once the receipt is acknowledged, the same as the POST-reply path (#1579).
+      if (isReceiptShown(key, attempt.id)) { if (!isAnswer) sentIds[key] = attempt.id; busyOff(go, false); return true; }
       // No answer in 30 s: the board cannot be reached, the words stay in the box, and the board may still have stored
       // the message, so its receipt replaces this line once the board answers again (owner, #1843 B4).
       say(w('statusUnreachable'), 'alert', key, undefined, true);
@@ -2493,7 +2498,7 @@ const PAGE_SCRIPT = String.raw`
       if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); go.click(); }
     });
     var footer = el('div', 'cf');
-    if (isSending === true && mode !== 'mailbox' && !results[key] && !(mode === 'connected' && isClaudeAgent(agent))) add(box, el('p', 'receipt t-wait', w('serveSendBusy', agentName(agent))));
+    if (isSending === true && mode !== 'mailbox' && !results[key] && !(mode === 'connected' && isClaudeAgent(agent))) add(box, el('p', 'receipt t-wait', w('serveSendBusy')));
     if (where) add(footer, el('div', 'where', where));
     if (extras && extras.onCancel) add(footer, navButton(w('pgCancel'), extras.onCancel));
     add(box, input, add(footer, go));
@@ -2892,13 +2897,13 @@ const PAGE_SCRIPT = String.raw`
     parts.msg.className = isQueuedState ? 'msg' : 'msg ok';
     parts.msg.textContent = pressNote ? pressNote.text : isQueuedState
       ? (parts.line === 'stepEnd'
-          ? (isClaudeAgent(parts.agent) ? w('claudeSendWorking') : w('serveLineStepEnd', agentName(parts.agent)))
+          ? (isClaudeAgent(parts.agent) ? w('claudeSendWorking') : w('serveLineStepEnd'))
           : parts.line === 'nextTurn'
-            ? w('serveQueuedNextTurn', agentName(parts.agent))
+            ? w('serveQueuedNextTurn')
             : parts.line === 'chatOpen'
-              ? w('serveQueuedNextOpen', agentName(parts.agent))
+              ? w('serveQueuedNextOpen')
               : parts.line === 'reopen'
-                ? reopenQueued(parts.agent, parts.isAfterAppQuit)
+                ? reopenQueued(parts.isAfterAppQuit)
                 : w('messagesQueued'))
       : state.mode === 'sent' ? w('pgSentTo', agentName(parts.agent), state.text)
       : parts.canHide ? w(parts.late ? 'pgPasteLater' : 'pgPasteIn', state.text, agentName(parts.agent)) : w('copied');
@@ -3228,6 +3233,14 @@ const PAGE_SCRIPT = String.raw`
     }
     add(body, parts.after);
     if (ask.receipt && (ask.receipt.error === 'DISMISSED' || ask.receipt.isSurfaceLost === true || !isClaudeAgent(ask.agent) && (ask.receipt.status === 'rejected' || isEndedUncertainReceipt(ask.receipt))) && cardState[key] && (cardState[key].mode === 'sent' || cardState[key].mode === 'queued')) delete cardState[key];
+    // The message this card sent was taken and its turn is over, yet the question is still open and the board counts
+    // it as waiting again (#1334, #1296): the card offers its answers again rather than Already answered, hide (#1579).
+    // Only a message that is not a picked answer resets the card: a picked answer stays answered while the session
+    // works on it, and sentIds is recorded for Write your own sends alone.
+    if (ask.receipt && ask.receipt.status === 'acknowledged' && ask.receipt.id === sentIds[key] && !isSent(ref) && cardState[key] && (cardState[key].mode === 'sent' || cardState[key].mode === 'queued')) {
+      delete cardState[key];
+      delete pressNotes[key];
+    }
     var receiptEl = ask.receipt ? receiptLine(ask.receipt, key, ask.agent, !!ask.delivery) : null;
     if (receiptEl) {
       parts.hasReceipt = true;
@@ -3267,7 +3280,7 @@ const PAGE_SCRIPT = String.raw`
     var mode = ask.send;
     if (mode !== 'connected' && mode !== 'mailbox' && mode !== 'send') { copy(answer, key, function () { setMode(key, 'copied', answer); }); return; }
     var run = function () {
-      var sent = mode === 'connected' || mode === 'mailbox' ? nativeAct(key, answer, ask.delivery, ask.session, ask.text, ask.fp, node || el('button'), ask.line) : act(key, 'send', answer, w('serveSending', agentName(ask.agent)), ask.session, ask.text, ask.fp, node);
+      var sent = mode === 'connected' || mode === 'mailbox' ? nativeAct(key, answer, ask.delivery, ask.session, ask.text, ask.fp, node || el('button'), ask.line, true) : act(key, 'send', answer, w('serveSending', agentName(ask.agent)), ask.session, ask.text, ask.fp, node);
       return sent.then(function (ok) { if (ok) setMode(key, mode === 'connected' || mode === 'mailbox' || ask.line === 'stepEnd' ? 'queued' : 'sent', answer); return ok; });
     };
     sentLast[key] = { text: answer, again: run };
@@ -3966,6 +3979,11 @@ const PAGE_SCRIPT = String.raw`
     });
     setText(pg.nodes.needsCount, count.cards);
     if (pg.nodes.needsCount) pg.nodes.needsFlag.setAttribute('data-needs-count', String(count.cards));
+    if (pg.nodes.needsOnWay) {
+      var onWay = count.shown - count.cards;
+      setText(pg.nodes.needsOnWay, onWay > 0 ? w('boardQueuedCount', onWay) : '');
+      pg.nodes.needsOnWay.hidden = onWay <= 0;
+    }
     var isFiltered = hasActiveFilters();
     // A filter that hides every question must not read as "nothing needs you" while some wait elsewhere (#1144).
     var scope = pg.filters.agents.length
@@ -4340,8 +4358,14 @@ const PAGE_SCRIPT = String.raw`
     var flag = el('h2', 'flag', w('pgNeeds'));
     var total = el('b', '', String(Math.max(0, view.needs.n - pg.sentTotal)));
     add(flag, total);
+    // A question whose answer is on its way leaves the count (#1296); the heading says how many, in the status line's
+    // words, so a 0 does not read as the question gone (#1579).
+    var onWay = el('span', 'count', pg.sentTotal ? w('boardQueuedCount', pg.sentTotal) : '');
+    onWay.hidden = !pg.sentTotal;
+    add(flag, onWay);
     flag.setAttribute('data-needs-count', String(Math.max(0, view.needs.n - pg.sentTotal)));
     pg.nodes.needsCount = total;
+    pg.nodes.needsOnWay = onWay;
     pg.nodes.needsFlag = flag;
     var sheet = el('div', 'sheet');
     var list = el('ul', 'cards');
