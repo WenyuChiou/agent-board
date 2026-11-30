@@ -129,7 +129,7 @@ test('grok spent code that cannot be removed is reported', () => fixture(async f
   // keeps the code in the hook log.
   const res = await f.run('StopHold', { stopHookActive: true, lastAssistantMessage: 'No acknowledgement.' }, 6000, unlinkFails(claimsFile(f)), { worker: true })
   assert.equal(res.status, 0, res.stderr)
-  assert.match(hookLog(f), /ACK_CLAIM_UNSAVED/)
+  assert.match(hookLog(f), /^\S+ grok ACK_CLAIM_UNSAVED$/m)
   assert.equal(readFileSync(claimsFile(f), 'utf8'), saved)
 }))
 
@@ -151,13 +151,18 @@ test('two grok holds on one session, each started by its own listed window, hand
   assert.match(first.stdout, /First answer/)
   for (const until = Date.now() + 8000; board.one('m-one').status !== 'accepted' && Date.now() < until;) await sleep(50)
   assert.equal(board.one('m-one').status, 'accepted')
+  assert.equal(board.log.filter(one => one.action === 'mailbox-turn' && one.gave === 'm-one').length, 1, 'the board gave the answer to one hold')
+  assert.equal(board.calls.filter(one => one === 'mailbox-accept').length, 1, 'accepted once')
   const other = holds.find(hold => hold.child.exitCode === null)
   assert.ok(other, 'the other hold is still holding')
+  // Still looking, not only alive: only the other hold is left to look.
+  await holding(board, 6000, 2)
   // A second answer goes in through the other window's hold, which shows that it owns a hold that can take.
   board.queue('m-two', 'Second answer')
   const second = await other
   assert.match(JSON.parse(second.stdout.trim()).reason, /Second answer/)
   assert.equal(board.one('m-two').status, 'accepted')
+  assert.doesNotMatch(hookLog(f), /GROK_/)
 }))
 
 test('grok acceptance the board refuses is reported', () => fixture(async f => {
@@ -229,7 +234,7 @@ test('grok hold whose own Grok has ended never takes for another window on its s
   board.queue('m-for-other', 'For the other window')
   // Two windows on the session: this test process (B, alive) and A, a stand-in Grok that starts the shell and is ended before the
   // board script reads anything. A's entry stays on the list; its shell and worker live on.
-  const before = looks(board)
+  const before = board.calls.length
   const hold = f.run('StopHold', {}, 12000, {}, { grok: true, gated: true })
   await f.shellOf(hold.child)
   await killed(hold.child)
@@ -237,9 +242,10 @@ test('grok hold whose own Grok has ended never takes for another window on its s
   const res = await hold
   assert.equal(res.stdout, '', res.stderr)
   // It asked the board nothing, so the answer waits for the other window, and the hook log says why.
-  assert.equal(looks(board) - before, 0)
+  assert.equal(board.calls.length - before, 0)
   assert.equal(board.one('m-for-other').status, 'queued')
   assert.match(hookLog(f), /GROK_NOT_OWNER/)
+  assert.doesNotMatch(hookLog(f), /GROK_OWNER_UNKNOWN/)
 }))
 
 test('grok hold goes on when another window on its session leaves the list', () => fixture(async f => {
@@ -310,6 +316,12 @@ test('grok hold whose shell started late ends before Grok stops it', () => fixtu
   assert.equal(res.status, 0, res.stderr)
   assert.equal(res.stdout, '')
   assert.ok(looks(board) >= 2, 'it held')
+  // The hold starts no poll with under 1.3 s left, so its last look comes 1.3 s or a little more before its end, counted from the
+  // shell's start (1.5 s locally); the deadline it was given is 20 s away, so a look that late is not the deadline's. The bounds
+  // leave a second for a slow runner either way, and an end counted 2 s off either way falls outside them.
+  const end = shellStarted + tsMod.hookTimeout('grok', 'StopHold') - 60_000
+  const lastLook = board.log.filter(one => one.action === 'mailbox-turn').at(-1).askedAt
+  assert.ok(end - lastLook >= 500 && end - lastLook <= 2500, `the last look came ${end - lastLook} ms before the end counted from the shell's start`)
   assert.ok(Date.now() - started < 10000, 'ended by the shell start, not by the deadline it was given')
   board.queue('m-late-start')
   await sleep(300)
@@ -320,11 +332,12 @@ test('grok hold ends after three polls in a row that cannot read its row', () =>
   f.writeWaitingBlock()
   const board = await f.startBoard()
   const hold = f.run('StopHold', {}, 12000, { AGENT_BOARD_GROK_HOLD_POLL_MS: '700', ...readLog(f) })
+  const ended = hold.then(res => ({ res, at: Date.now() }))
   await holding(board)
   // progress.md cannot be read from the board's next look on (a folder stands where it was): the next polls each miss.
   await board.atLook(() => { rmSync(f.progress); mkdirSync(f.progress) })
   const lookedAt = looks(board)
-  const res = await hold
+  const { res, at } = await ended
   assert.equal(res.status, 0, res.stderr)
   assert.equal(res.stdout, '')
   // Exactly three polls could not read the row, the last three polls there were, and every other poll read it: the hold ended by
@@ -334,6 +347,9 @@ test('grok hold ends after three polls in a row that cannot read its row', () =>
   assert.equal(failed.length, 3)
   assert.deepEqual(all.slice(-3), failed)
   assert.ok(all.slice(0, -3).length >= 1 && all.slice(0, -3).every(one => one.row === 'ok'))
+  const last = all.at(-1)
+  assert.ok(at - last.at >= 0 && at - last.at <= 2500, `ended ${at - last.at} ms after its third missed poll began`)
+  assert.ok(hold.deadline - at >= 2500, `ended ${hold.deadline - at} ms before its deadline`)
   // A poll that cannot read the row takes nothing: no look after the one that found it gone.
   assert.equal(looks(board), lookedAt)
   board.queue('m-miss')

@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { session, tsMod, fixture, savedClaims, endedPid, standIn, killed, hookLog, looks } from './helpers/grok-stop-hold.mjs'
+import { session, tsMod, fixture, claimsFile, savedClaims, endedPid, standIn, killed, hookLog, looks } from './helpers/grok-stop-hold.mjs'
 
 // Grok Build's Stop hold (#1404): which Grok may take at all. Every Grok on a session has the same session id, so the hold reads
 // the row of the shell Grok ran its hook in, before anything touches the mailbox: only the window Grok lists as that shell's
@@ -20,9 +20,10 @@ test('grok run nested in a window session never takes its queued answer', () => 
   const nested = await f.run('StopHold', {}, 9000, {}, { grok: true, listed: false })
   assert.equal(nested.status, 0, nested.stderr)
   assert.equal(nested.stdout, '')
-  assert.equal(looks(board), 0, 'the nested run asks the board nothing')
+  assert.equal(board.calls.length, 0, 'the nested run asks the board nothing')
   assert.equal(board.one('m-nested').status, 'queued')
   assert.match(hookLog(f), /GROK_NOT_OWNER/)
+  assert.doesNotMatch(hookLog(f), /GROK_OWNER_UNKNOWN/)
   // The window's own Stop takes it.
   assert.match(JSON.parse((await f.run('StopHold')).stdout.trim()).reason, /For the window/)
 }))
@@ -56,9 +57,10 @@ test('grok Stop whose shell row cannot be read takes nothing', () => fixture(asy
   const res = await f.run('StopHold', {}, 9000, {}, { shell: true, row: false })
   assert.equal(res.status, 0, res.stderr)
   assert.equal(res.stdout, '')
-  assert.equal(looks(board), 0)
+  assert.equal(board.calls.length, 0)
   assert.equal(board.one('m-no-row').status, 'queued')
   assert.match(hookLog(f), /GROK_OWNER_UNKNOWN/)
+  assert.doesNotMatch(hookLog(f), /GROK_NOT_OWNER/)
 }))
 
 test('grok Stop whose shell has gone takes nothing', () => fixture(async f => {
@@ -83,6 +85,7 @@ test('grok Stop from a hook worker that names no shell takes nothing', () => fix
   assert.equal(looks(board), 0)
   assert.equal(board.one('m-no-shell').status, 'queued')
   assert.match(res.stderr, ownCode)
+  assert.doesNotMatch(res.stderr, /GROK_NOT_OWNER/)
 }))
 
 test('grok Stop whose window started after its shell takes nothing', () => fixture(async f => {
@@ -100,6 +103,7 @@ test('grok Stop whose window started after its shell takes nothing', () => fixtu
   assert.equal(looks(board), 0)
   assert.equal(board.one('m-reused').status, 'queued')
   assert.match(hookLog(f), /GROK_NOT_OWNER/)
+  assert.doesNotMatch(hookLog(f), /GROK_OWNER_UNKNOWN/)
 }))
 
 test('grok hook log keeps only the hold fixed codes when the script exits 0', () => fixture(async f => {
@@ -126,6 +130,7 @@ test('grok Stop with an unreadable window list takes nothing', () => fixture(asy
   assert.equal(looks(board), 0)
   assert.equal(board.one('m-no-list').status, 'queued')
   assert.match(res.stderr, ownCode)
+  assert.doesNotMatch(res.stderr, /GROK_NOT_OWNER/)
 }))
 
 // A queued answer and a saved ACK code: the window's own Stop handed over the first answer, and a second waits.
@@ -148,6 +153,7 @@ test('grok Stop whose Grok ended before the gate takes nothing', () => fixture(a
   // quits while its hook runs; its shell and worker live on.
   f.openWindow(null)
   const before = looks(board)
+  const saved = readFileSync(claimsFile(f), 'utf8')
   const hold = f.run('StopHold', {}, 12000, {}, { grok: true, listed: false, gated: true })
   await f.shellOf(hold.child)
   await killed(hold.child)
@@ -157,6 +163,7 @@ test('grok Stop whose Grok ended before the gate takes nothing', () => fixture(a
   assert.equal(looks(board) - before, 0, 'the board is asked nothing')
   assert.equal(board.one('m-waiting').status, 'queued')
   assert.deepEqual(savedClaims(f).map(one => one.id), ['m-first'])
+  assert.equal(readFileSync(claimsFile(f), 'utf8'), saved, 'the code file is as it was')
   // The Grok that ended is a window that is not the shell's parent (`notOwner`), not a list or a row that could not be read.
   assert.match(hookLog(f), /GROK_NOT_OWNER/)
   assert.doesNotMatch(hookLog(f), /GROK_OWNER_UNKNOWN/)
@@ -173,6 +180,7 @@ test('grok Stop with no window listed and no row for its shell takes nothing', (
   assert.equal(looks(board), 0)
   assert.equal(board.one('m-unknown').status, 'queued')
   assert.match(hookLog(f), /GROK_OWNER_UNKNOWN/)
+  assert.doesNotMatch(hookLog(f), /GROK_NOT_OWNER/)
 }))
 
 test('grok Stop whose session entry has no usable pid takes nothing', () => fixture(async f => {
@@ -180,16 +188,20 @@ test('grok Stop whose session entry has no usable pid takes nothing', () => fixt
   const board = await f.startBoard()
   await withCode(f, board)
   // The entry may be the open window: a headless Grok must not take for it. One with no pid, then one whose pid is text.
-  for (const entry of [{ session_id: session }, { session_id: session, pid: '4242' }]) {
+  for (const [index, entry] of [{ session_id: session }, { session_id: session, pid: '4242' }].entries()) {
     writeList(f, [entry])
-    const before = looks(board)
+    const before = looks(board), saved = readFileSync(claimsFile(f), 'utf8')
     const res = await f.run('StopHold', {}, 9000, {}, { grok: true, listed: false })
     assert.equal(res.status, 0, res.stderr)
     assert.equal(res.stdout, '', JSON.stringify(entry))
     assert.equal(looks(board) - before, 0, `the board is asked nothing for ${JSON.stringify(entry)}`)
     assert.equal(board.one('m-waiting').status, 'queued')
     assert.deepEqual(savedClaims(f).map(one => one.id), ['m-first'])
-    assert.match(hookLog(f), /GROK_OWNER_UNKNOWN/)
+    assert.equal(readFileSync(claimsFile(f), 'utf8'), saved, 'the code file is as it was')
+    // The hook log adds up across the two entries: one code line for each entry so far, and the last is this entry's.
+    const codes = hookLog(f).split('\n').filter(line => line.includes('GROK_'))
+    assert.equal(codes.length, index + 1, `one code for ${JSON.stringify(entry)}`)
+    assert.match(codes[index], /GROK_OWNER_UNKNOWN$/)
   }
 }))
 
@@ -241,6 +253,7 @@ test('grok gate decides each combination of list, row and parent', () => fixture
       ['empty list, parent start not read', gate([[shell, alive, T], [alive, 1]], []), { kind: 'unknown' }],
       ['empty list, shell start not read', gate([[shell, alive], [alive, 1, T]], []), { kind: 'unknown' }],
       ['empty list, shell has no row', gate([[alive, 1, T]], []), { kind: 'unknown' }],
+      ['empty list, the shell parent is pid 1', gate([[shell, 1, T]], []), { kind: 'unknown' }],
       ['only an ended window listed, parent ended', gate(gone, [{ session_id: session, pid: ended }]), { kind: 'notOwner' }],
       // Decision (b): an entry for this session that cannot be read makes the list unreadable; other sessions' entries do not matter.
       ['entry with no pid', gate(ok, [{ session_id: session }]), { kind: 'unknown' }],

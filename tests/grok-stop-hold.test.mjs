@@ -12,10 +12,13 @@ test('grok hold waits without holding a claim', () => fixture(async f => {
   f.writeWaitingBlock()
   const board = await f.startBoard()
   const hold = f.run('StopHold', {}, 8000)
+  let early = ''
+  hold.child.stdout.on('data', chunk => { early += chunk })
   await holding(board)
-  // At least two looks, and no output yet: it is still holding.
+  // At least two looks, and no output yet: it is still holding, and it has printed nothing.
   assert.equal(board.store.messages.length, 0)
   assert.equal(hold.child.exitCode, null)
+  assert.equal(early, '', 'no output while nothing is queued')
   board.queue('m-wait')
   const out = JSON.parse((await hold).stdout.trim())
   assert.equal(out.decision, 'block')
@@ -59,7 +62,7 @@ test('grok hold blocks with one answer and accepts it', () => fixture(async f =>
   // The worker leaves a mark the moment it writes the block to Grok; the board looks for it when the acceptance arrives.
   const marker = join(f.home, 'block-written')
   const board = await f.startBoard({ onAction: action => {
-    if (action === 'mailbox-accept') { savedAtAccept = savedClaims(f).map(one => one.id); wroteBeforeAccept = existsSync(marker) }
+    if (action === 'mailbox-accept') { savedAtAccept = savedClaims(f).map(one => [one.id, one.nonce]); wroteBeforeAccept = existsSync(marker) }
   } })
   // As setup installs it: the hook worker writes the block to Grok, and only then accepts it (#1886).
   const preload = `if (isWorker) {
@@ -77,13 +80,15 @@ test('grok hold blocks with one answer and accepts it', () => fixture(async f =>
   const nonce = board.one('m-one').nonce
   assert.match(out.reason, new RegExp(`ACK ${nonce}`))
   assert.equal(board.one('m-one').status, 'accepted')
+  assert.equal(board.calls.filter(one => one === 'mailbox-accept').length, 1, 'accepted once')
   // The take names its claim (twelve hex characters, the hook's own name for it).
   const claim = board.log.find(one => one.action === 'mailbox-turn' && one.gave === 'm-one')
   assert.match(claim.ref, /^[0-9a-f]{12}$/)
+  assert.equal(claim.before['m-one'], 'queued')
   // The block was written to Grok first, and the acceptance came after it.
   assert.equal(wroteBeforeAccept, true)
   // The code was kept for the next Stop before the board took the acceptance.
-  assert.deepEqual(savedAtAccept, ['m-one'])
+  assert.deepEqual(savedAtAccept, [['m-one', nonce]])
   assert.deepEqual(savedClaims(f).map(one => one.id), ['m-one'])
 }))
 
@@ -115,6 +120,7 @@ test('grok continuation Stop reads the ACK line', () => fixture(async f => {
   assert.equal(board.one('m-ack').status, 'acknowledged')
   board.queue('m-noack')
   await f.run('StopHold', { stopHookActive: true })
+  assert.deepEqual(savedClaims(f).map(one => one.id), ['m-noack'])
   // A reply with no ACK line spends the claim; the card stays Delivered.
   await f.run('StopHold', { stopHookActive: true, lastAssistantMessage: 'No acknowledgement here' })
   assert.equal(board.one('m-noack').status, 'accepted')
@@ -133,6 +139,9 @@ test('grok continuation Stop of a window takes a queued answer and never holds',
   assert.equal(looks(board) - before, 1, 'one look, and it took the answer')
   // With nothing queued and the question still on the row (the turn it answered has not started yet: live L1), a continuation
   // looks exactly once and leaves; a hold would have looked every poll until its deadline.
+  const row = readFileSync(f.progress, 'utf8')
+  assert.match(row, /state=waiting/)
+  assert.match(row, /^- \[\?\] /m)
   const idleFrom = looks(board)
   const idle = await f.run('StopHold', { stopHookActive: true }, 8000)
   assert.equal(idle.status, 0, idle.stderr)
@@ -151,6 +160,7 @@ test('grok prompt hook never claims a message and lets the hold go within two po
   const typed = await f.run('UserPromptSubmit', {})
   const pollsBefore = polls(f).length
   assert.equal(typed.status, 0, typed.stderr)
+  assert.match(readFileSync(f.progress, 'utf8'), /state=working/)
   assert.equal(typed.stdout.includes('block'), false)
   const res = await hold
   assert.equal(res.stdout.trim(), '')
@@ -161,9 +171,11 @@ test('grok prompt hook never claims a message and lets the hold go within two po
   assert.equal(looks(board), after, 'no look after it ended')
   // An answer sent now waits: the prompt hook of the next typed turn does not take it either.
   board.queue('m-prompt')
+  const logged = board.log.length
   const again = await f.run('UserPromptSubmit', {})
   assert.equal(again.status, 0, again.stderr)
   assert.equal(again.stdout.includes('block'), false)
+  assert.ok(board.log.slice(logged).every(one => one.gave === null && one.changed !== true), 'the prompt hook took nothing and changed nothing')
   assert.equal(board.one('m-prompt').status, 'queued')
   // That turn's end takes it.
   const floor = await f.run('StopHold', { lastAssistantMessage: 'No question.' })
@@ -213,6 +225,7 @@ test('grok hold whose claim the board answers late hands it back and takes it at
   // 1. The first take that gave a message claimed it (uncertain after the act), and its reply came 500 ms or more after the act, to an asker that had gone.
   const claim = board.log.find(one => one.action === 'mailbox-turn' && one.gave !== null)
   assert.equal(claim.gave, 'm-slow')
+  assert.match(claim.ref, /^[0-9a-f]{12}$/)
   assert.equal(claim.after['m-slow'], 'uncertain')
   assert.ok(claim.repliedAt - claim.actedAt >= 500, `the reply came ${claim.repliedAt - claim.actedAt} ms after the act`)
   assert.equal(claim.askerGone, true)
@@ -223,8 +236,10 @@ test('grok hold whose claim the board answers late hands it back and takes it at
   assert.equal(handBack.before['m-slow'], 'uncertain')
   assert.equal(handBack.after['m-slow'], 'queued')
   // 3. The hold's next look took it: one block with the answer, one acceptance.
-  const next = board.log.find(one => one.action === 'mailbox-turn' && one.askedAt > handBack.actedAt && one.gave === 'm-slow')
-  assert.ok(next, 'a later look took the answer')
+  // The board's log is in the order it took the requests up, so the first look after the hand-back is the hold's next one.
+  const next = board.log.slice(board.log.indexOf(handBack) + 1).find(one => one.action === 'mailbox-turn')
+  assert.ok(next, 'the hold looked again after the hand-back')
+  assert.equal(next.gave, 'm-slow', 'the first look after the hand-back took the answer')
   assert.equal(res.stdout.trim().split('\n').length, 1, 'one block')
   assert.match(JSON.parse(res.stdout.trim()).reason, /Blue please/)
   assert.equal(board.calls.filter(one => one === 'mailbox-accept').length, 1, 'accepted once')
@@ -323,14 +338,17 @@ test('grok hold goes on through a board that is gone for two polls and takes the
 test('grok hold ends once its row no longer waits on the person', () => fixture(async f => {
   f.writeWaitingBlock()
   const board = await f.startBoard()
-  const hold = f.run('StopHold', {}, 9000)
+  const hold = f.run('StopHold', {}, 9000, readLog(f))
   await holding(board)
   // The question was settled in Grok itself and the row went back to working: the hold reads the row at every poll.
   writeFileSync(f.progress, readFileSync(f.progress, 'utf8').replace('state=waiting', 'state=working').replace('- [?] Blue or green?', '- [~] Blue chosen'))
+  const pollsBefore = polls(f).length
   const started = Date.now()
   const res = await hold
   assert.equal(res.status, 0, res.stderr)
   assert.equal(res.stdout, '')
+  // At most two polls after the change: the one that was under way, and the next, which reads the row.
+  assert.ok(polls(f).length - pollsBefore <= 2, `${polls(f).length - pollsBefore} polls after the row stopped waiting`)
   assert.ok(Date.now() - started < 5000)
   board.queue('m-settled')
   await sleep(300)
@@ -340,6 +358,7 @@ test('grok hold ends once its row no longer waits on the person', () => fixture(
 test('grok Stop that finds the question waiting and no board holds nothing and says why', () => fixture(async f => {
   f.writeWaitingBlock()
   // No board has run yet (no messages folder): through the installed worker, which keeps the code in the hook log.
+  assert.equal(existsSync(f.directory), false)
   const started = Date.now()
   const res = await f.run('StopHold', {}, 6000, {}, { worker: true })
   assert.equal(res.status, 0, res.stderr)
@@ -352,11 +371,12 @@ test('grok hold ends after three polls in a row that cannot read the board lock'
   f.writeWaitingBlock()
   const board = await f.startBoard()
   const hold = f.run('StopHold', {}, 12000, { AGENT_BOARD_GROK_HOLD_POLL_MS: '600', ...readLog(f) })
+  const ended = hold.then(res => ({ res, at: Date.now() }))
   await holding(board)
   // The lock goes during the board's handling of a look, so the next polls are the first to find it missing.
   await board.atLook(() => rmSync(join(f.directory, 'server.lock')))
   const requests = board.requests.length
-  const res = await hold
+  const { res, at } = await ended
   assert.equal(res.status, 0, res.stderr)
   assert.equal(res.stdout, '')
   // Exactly three polls could not read the lock, the last three polls there were, and every other poll read it: the hold ended by
@@ -366,6 +386,10 @@ test('grok hold ends after three polls in a row that cannot read the board lock'
   assert.equal(failed.length, 3)
   assert.deepEqual(all.slice(-3), failed)
   assert.ok(all.slice(0, -3).length >= 1 && all.slice(0, -3).every(one => one.lock === 'ok'))
+  // It ended with that third miss, soon after the poll began, and long before its deadline.
+  const last = all.at(-1)
+  assert.ok(at - last.at >= 0 && at - last.at <= 2500, `ended ${at - last.at} ms after its third missed poll began`)
+  assert.ok(hold.deadline - at >= 2500, `ended ${hold.deadline - at} ms before its deadline`)
   // After the lock went the board was asked nothing.
   assert.equal(board.requests.length, requests)
 }))
@@ -395,6 +419,7 @@ test('grok hold counts a lock, a row and a list that fail in three polls in a ro
   f.writeWaitingBlock()
   const board = await f.startBoard()
   const hold = f.run('StopHold', {}, 12000, { AGENT_BOARD_GROK_HOLD_POLL_MS: '700', ...readLog(f) })
+  const ended = hold.then(res => ({ res, at: Date.now() }))
   await holding(board)
   const lock = join(f.directory, 'server.lock'), list = join(f.env.GROK_HOME, 'active_sessions.json')
   // Each of the next three polls finds exactly one thing it cannot read, a different one each time; the test moves on when the
@@ -410,7 +435,7 @@ test('grok hold counts a lock, a row and a list that fail in three polls in a ro
   f.writeWaitingBlock()
   writeFileSync(list, '{ not json')
   await untilPolls(f, all => all.length > base + 2 && isFull(all[base + 2]))
-  const res = await hold
+  const { res, at } = await ended
   assert.equal(res.status, 0, res.stderr)
   assert.equal(res.stdout, '')
   // Exactly three polls after the lock went: the first could not read the lock, the second the row, the third read all three
@@ -422,6 +447,9 @@ test('grok hold counts a lock, a row and a list that fail in three polls in a ro
   assert.deepEqual([run[1].list, run[1].lock], ['ok', 'ok'])
   assert.notEqual(run[1].row, 'ok')
   assert.deepEqual([run[2].list, run[2].lock, run[2].row], ['ok', 'ok', 'ok'])
+  const last = run[2]
+  assert.ok(at - last.at >= 0 && at - last.at <= 2500, `ended ${at - last.at} ms after its third missed poll began`)
+  assert.ok(hold.deadline - at >= 2500, `ended ${hold.deadline - at} ms before its deadline`)
 }))
 
 test('grok hold starts counting again after a poll that read everything', () => fixture(async f => {
