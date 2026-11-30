@@ -2066,6 +2066,7 @@
     "tests/delivery-states.test.mjs": 1118,
     "tests/folder-identity.test.mjs": 206,
     "tests/folder-watchers.test.mjs": 285,
+    "tests/hermes-plugin.test.mjs": 9000,
     "tests/hook-declarations.test.mjs": 3560,
     "tests/host-upgrade.test.mjs": 36345,
     "tests/legacy-connect.test.mjs": 33475,
