@@ -10830,11 +10830,25 @@ process.exit(result.status ?? 1)
   // Trimmed to the closing question: the rest of the reply and the earlier messages are kept nowhere.
   const kept = () => [readFileSync(f.progress, 'utf8'), ...readdirSync(f.root, { recursive: true }).map(name => join(f.root, name)).filter(path => statSync(path).isFile() && path !== wrapped).map(path => readFileSync(path, 'utf8'))].join('\n')
   for (const words of ['synthetic-secret-alpha', 'synthetic-secret-beta', 'I checked the synthetic files']) assert.ok(!kept().includes(words), words)
-  // Every report of the plugin: a lifecycle event with metadata only, apart from that one reply.
-  for (const { args, input } of reports()) {
-    assert.equal(args[args.indexOf('--agent') + 1], 'openclaw')
-    assert.ok(args.includes('--codex-event'))
-    assert.deepEqual(Object.keys(input).filter(key => !METADATA.includes(key) && key !== 'last_assistant_message'), [])
+  // Every report of the plugin is a lifecycle event with metadata only; a reply rides only on a run's Stop.
+  const everyReport = () => {
+    for (const { args, input } of reports()) {
+      assert.equal(args[args.indexOf('--agent') + 1], 'openclaw')
+      assert.ok(args.includes('--codex-event'))
+      assert.deepEqual(Object.keys(input).filter(key => !METADATA.includes(key) && !(input.hook_event_name === 'Stop' && key === 'last_assistant_message')), [], `${input.hook_event_name} of ${input.session_id}`)
+    }
+  }
+  everyReport()
+  // The reports one step adds: exactly one Stop of that session and run.
+  const onlyStop = async (id, run, step) => {
+    const from = reports().length
+    await step()
+    const added = reports().slice(from).map(one => one.input)
+    assert.equal(added.length, 1, `one report for ${run}`)
+    assert.equal(added[0].hook_event_name, 'Stop')
+    assert.equal(added[0].session_id, id)
+    assert.equal(added[0].turn_id, run)
+    return added[0]
   }
 
   // A reply that asks and then answers on the same line keeps the shared trimmer's result, as Codex's does (#2050).
@@ -10858,6 +10872,8 @@ process.exit(result.status ?? 1)
     assert.equal(ended.record.asked, undefined, id)
     assert.ok(!ended.record.steps.some(step => step.startsWith('- [?] ')), id)
     reply(ended.stop, sends)
+    // A failed run holds no reply: a later end of the same run, with no new start, sends no text.
+    if (phase === 'error') reply(await onlyStop(id, `${id}-run`, () => lifecycle.handle({ stream: 'lifecycle', sessionId: id, runId: `${id}-run`, data: { phase: 'end' } })), undefined)
   }
   // Text that follows a replace is the reply.
   const after = await turn('openclaw-after-replace-session', ['Should I keep synthetic-secret-zeta?', { itemId: 'openclaw-after-replace-session-run-item-0', text: '', delta: '', replace: true }, 'Should I open the synthetic page?'])
@@ -10889,20 +10905,20 @@ process.exit(result.status ?? 1)
   const settled = reports().length
   await event('run-b', 'assistant', { text: 'Should I keep synthetic-secret-theta?' })
   assert.equal(reports().length, settled)
-  await event('run-b', 'lifecycle', { phase: 'end' })
-  const repeated = reports().at(-1).input
-  assert.equal(repeated.turn_id, 'run-b')
-  assert.equal(repeated.last_assistant_message, undefined)
+  reply(await onlyStop(id, 'run-b', () => event('run-b', 'lifecycle', { phase: 'end' })), undefined)
   await event('run-c', 'lifecycle', { phase: 'start' })
   await event('run-c', 'lifecycle', { phase: 'end' })
   reply(stopOf(id, 'run-c').input, undefined)
   // A run id the host starts again is a new run: its reply is sent again.
   await event('run-c', 'lifecycle', { phase: 'start' })
+  const reused = reports().length
   await event('run-c', 'assistant', { text: 'Should I reuse the synthetic run id?' })
-  await event('run-c', 'lifecycle', { phase: 'end' })
-  assert.equal(reports().at(-1).input.last_assistant_message, 'Should I reuse the synthetic run id?')
+  assert.equal(reports().length, reused, 'no report from an assistant event')
+  reply(await onlyStop(id, 'run-c', () => event('run-c', 'lifecycle', { phase: 'end' })), 'Should I reuse the synthetic run id?')
   assert.ok(!record(id).steps.some(step => step.includes('synthetic-secret')))
   for (const words of ['synthetic-secret-eta', 'synthetic-secret-theta']) assert.ok(!kept().includes(words), words)
+  // Across every scenario above: no report but a Stop carries any text of the reply.
+  everyReport()
 }))
 
 test('#2047 an OpenClaw stop queued behind a busy board keeps only the closing question and replays it', () => fixture(f => {
