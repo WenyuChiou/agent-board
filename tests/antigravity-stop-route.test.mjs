@@ -132,6 +132,8 @@ const fixture = async (folder, fn) => {
           pingCount += 1
           pingHolds.push(req.headers['x-board-hold'])
           pingEnds.push(req.headers['x-board-hold-end'])
+          // A send the board decided just before it read the hold's last word: it lands while the end ping is answered.
+          if (req.headers['x-board-hold-end'] === '1') opts.onHoldEnd?.()
           res.writeHead(200, { 'content-type': 'application/json' })
           return res.end(JSON.stringify({ pageAgo }))
         }
@@ -669,6 +671,23 @@ test('agy hold sends its session\'s mailbox id with each look at the board', () 
   assert.equal(srv.pingEnds.at(-1), '1')
   assert.equal(srv.pingHolds.at(-1), tsMod.mailboxId('antigravity', session))
   assert.deepEqual(srv.pingEnds.slice(0, -1).filter(one => one !== undefined), [])
+}))
+
+test('agy hold that reaches its cap says it ended, then takes an answer sent while the board still read now', () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  let srv
+  srv = await f.startStandInServer(100, { onHoldEnd: () => srv.queueReply('msg-at-end', 'Green please') })
+  // A short hook deadline: the hold runs to its cap, polls an empty mailbox to the end, then says it ended.
+  const res = await f.spawnAsync('StopWait', {}, { deadlineMs: 4000 })
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(srv.pingEnds.filter(one => one === '1').length, 1)
+  // The answer the board stamped `now` before it read the end is handed over in this turn, not left for the next one.
+  const out = JSON.parse(res.stdout.trim())
+  assert.equal(out.decision, 'continue')
+  assert.match(out.reason, /Green please/)
+  assert.notEqual(srv.storeState().messages.find(one => one.id === 'msg-at-end').status, 'queued')
+  assert.equal(srv.mailboxTurnCalls.at(-1).hasMessage, true)
 }))
 
 test('agy card goes back to nextTurn at once when the hold says it ended', () => holdWorld(w => {
