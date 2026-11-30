@@ -92,14 +92,19 @@ const USER_FLAG = /((?:^|\s)(?:-u|--user|--proxy-user)(?:[= ]+|(?<=-u)))(?:"[^"]
 const SSHPASS = new RegExp(`(\\bsshpass\\s+(?:-\\S+\\s+)*-p\\s*)(?:${VALUE})`, 'gi')
 const SHORT_P = /(?<=\s)(-p)("[^"\n]*(?:"|$)\S*|'[^'\n]*(?:'|$)\S*|[^\s=-]\S*)/g
 // A secret's value that is not one plain quoted span is masked to the end of the line (#1805's round cap): two spans side by
-// side, a span with an escape in it or a word right after it, a quote inside an unquoted word, or an unclosed quote. A pattern
-// cannot tell where a shell argument like that ends, so the card gives up the rest of the command instead. After a flag the
-// quote must be in its value's word; after `key:` or `password=` any later quote counts, since such a pair often sits inside
-// a quoted header or JSON. The words after the secret could be kept by reading one shell argument whole (#2055).
+// side, a span with an escape in it or a word right after it, a quote inside an unquoted word, an unclosed quote, or an escape
+// (a backslash, or PowerShell's backtick) right before a space, which joins the next word to the secret. A pattern cannot tell
+// where a shell argument like that ends, so the card gives up the rest of the command instead. After a flag the quote or the
+// escaped space must be in its value's word; after `key:` or `password=` any later quote counts, since such a pair often sits
+// inside a quoted header or JSON, and an escaped space counts in the value's word. The words after the secret could be kept by
+// reading one shell argument whole (#2055).
 const PLAIN_SPAN = `(?:"[^"\\\\\`\\n]*"|'[^'\\\\\\n]*')(?:\\s|$)`
 const FLAG_START = `--(?:[\\w-]*-)?(?:password|passwd|pwd|pass|token|secret|api-?key|access-?key|private-?key|auth|credentials?|key)[= ]+|(?:^|(?<=\\s))(?:-u|--user|--proxy-user)(?:[= ]+|(?<=-u))|\\bsshpass\\s+(?:-\\S+\\s+)*-p\\s*|(?<=\\s)-p`
 const KEY_START = `[\\w-]{0,40}(?:key|secret|token|pass(?:word|wd)?|pwd|credentials?)["']?[ \\t]*[:=][ \\t]*`
-const UNCLEAR_SECRET = new RegExp(`(${FLAG_START})(?!${PLAIN_SPAN})(?=[^\\s"']*["']).*$|(${KEY_START})(?!${PLAIN_SPAN})(?=.*["']).*$`, 'i')
+// One word's characters up to its end: anything but white space, a quote or an escape, or an escape that is not before a space.
+const WORD_PART = `(?:[^\\s"'\\\\\`]|[\\\\\`](?!\\s))*`
+const ESCAPED_SPACE = `[\\\\\`]\\s`
+const UNCLEAR_SECRET = new RegExp(`(${FLAG_START})(?!${PLAIN_SPAN})(?=${WORD_PART}(?:["']|${ESCAPED_SPACE})).*$|(${KEY_START})(?!${PLAIN_SPAN})(?=.*["']|${WORD_PART}${ESCAPED_SPACE}).*$`, 'i')
 
 export const approvalWords = (text: string, home: string, isWindows: boolean, max: number): string => {
   const line = text.replace(CONTROLS, ' ').replace(/\s+/g, ' ').trim().slice(0, 20000)

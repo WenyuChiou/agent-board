@@ -8972,6 +8972,32 @@ test('a Codex approval command whose secret is not one plain quoted span is mask
   }
 }))
 
+test('a Codex approval command whose secret has an escaped space is masked to the end of the line (#1798)', () => fixture(f => {
+  f.install('--apply')
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  // A backslash (POSIX shells) or a backtick (PowerShell) before a space joins the next word to the secret's argument, after -p,
+  // a long flag, -u, sshpass and an assignment alike.
+  const cases = [
+    ['mysql -pAlpha1\\ "Private Tail" synthetic_db', 'mysql -p•••'],
+    ['psql --password Alpha1\\ Private synthetic_db', 'psql --password •••'],
+    ['curl -u user:Alpha1\\ Private https://example.invalid', 'curl -u •••'],
+    ['sshpass -p Alpha1\\ Private ssh host', 'sshpass -p •••'],
+    ['mysql -pAlpha1` Private synthetic_db', 'mysql -p•••'],
+    ['PGPASSWORD=Alpha1\\ Private psql synthetic_db', 'PGPASSWORD=•••'],
+  ]
+  for (const [command, masked] of cases) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
+    const text = readFileSync(f.progress, 'utf8')
+    assert.ok(!text.includes('Private'), command)
+    assert.ok(text.includes(`Codex asks to run a command: ${masked}\n`), command)
+  }
+  // An escaped space in a word that is no secret's changes nothing.
+  for (const command of ['mkdir -p my\\ build', 'cp my\\ notes.txt backup', 'find . -path a\\ b -print']) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
+    assert.ok(readFileSync(f.progress, 'utf8').includes(`Codex asks to run a command: ${command}\n`), command)
+  }
+}))
+
 test('a Codex approval command and description lose control characters and bidi marks (#1798)', () => fixture(f => {
   f.install('--apply')
   assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
