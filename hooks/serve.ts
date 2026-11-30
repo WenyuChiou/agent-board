@@ -21,7 +21,7 @@ import type { RowState as DerivedRowState } from './row-state'
 import type { AgentTarget, StepRef, TaskRef, View, WaitingItem } from './view'
 import type { Connection, HoldReason, Message, ReceiverRoutes, RouteLine, RowState, SendDecision } from './messaging'
 import { deliveryTargets } from './hook-messages'
-import { address, agentOf, ENDED_UNCERTAIN_ERRORS, isEndedUncertain, isMailboxSurfaceLost, isMailboxTarget, isOpen, isRecordedRoute, sendDecision, sidecarRoutes, SURFACE_IDS } from './messaging'
+import { address, agentOf, CODEX_LEAST_VERSION, ENDED_UNCERTAIN_ERRORS, isEndedUncertain, isMailboxSurfaceLost, isMailboxTarget, isOpen, isRecordedRoute, sendDecision, sidecarRoutes, SURFACE_IDS } from './messaging'
 import { RECEIVER_ROUTES } from './receiver-routes'
 
 // The board's page: what `agent-board` shows in a browser for agents other than
@@ -117,7 +117,7 @@ const codexResumeHint = (agent: string, state: RowState | undefined, s: Strings)
 const codexCopyHint = (agent: string, state: RowState | undefined, s: Strings): string => agent === 'codex' && (state === 'idle' || state === 'working') ? s.serveCodexCopyHint : ''
 
 const cardName = (agent: string, s: Strings): string => isClaudeAgent(agent) ? 'Claude' : agentLabel(agent, s)
-const holdText = (hold: HoldReason, name: string, s: Strings): string => hold === 'busy' ? s.serveHoldBusy(name) : hold === 'cannot-tell' ? s.serveHoldCannotTell(name) : s.serveHoldWatching(name)
+const holdText = (hold: HoldReason, name: string, s: Strings): string => hold === 'busy' ? s.serveHoldBusy(name) : hold === 'cannot-tell' ? s.serveHoldCannotTell(name) : hold === 'needs-update' ? s.serveHoldNeedsUpdate(name, CODEX_LEAST_VERSION) : s.serveHoldWatching(name)
 // One honest line for a route: when the message arrives, chosen from the receiver's record (#1351). A route
 // the record has not shown live also says only Copy is offered.
 // hold: why the card's receiver says it holds messages (#1511). It names that instead of when a message goes in, on a live
@@ -127,7 +127,8 @@ export const routeText = (line: RouteLine, canSend: boolean, agent: string, s: S
   if (reason === 'STATE_UNKNOWN') return s.serveLineStateUnknown
   if (reason === 'SHADOWED') return s.serveLineShadowed
   if (reason === 'TURN_RUNNING') return s.serveSendBusy(name)
-  if (hold !== undefined && canSend && (line === 'now' || line === 'afterWait')) return line === 'afterWait' ? `${holdText(hold, name, s)} ${s.serveHoldMayJoin}` : holdText(hold, name, s)
+  // A Codex that needs an update starts nothing until it is updated, so no turn of the person's can be joined (#2038).
+  if (hold !== undefined && canSend && (line === 'now' || line === 'afterWait')) return line === 'afterWait' && hold !== 'needs-update' ? `${holdText(hold, name, s)} ${s.serveHoldMayJoin}` : holdText(hold, name, s)
   if (!canSend && line === 'nextTurn' && codexCopyHint(agent, state, s)) return s.serveCodexCopyHint
   if (line === 'none' && !canSend && agent === 'codex' && state === 'ended') return codexResumeHint(agent, state, s)
   // Codex's daemon receiver takes `afterWait` on idle because it starts a message within seconds with a Codex window open,

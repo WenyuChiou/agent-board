@@ -20,7 +20,7 @@
 
 // Why a receiver holds its messages, said on its poll beside receive false (#1511); the board's own list is HOLD_REASONS in
 // hooks/messaging.ts.
-export const HOLD_REASONS = ['watching', 'cannot-tell', 'busy']
+export const HOLD_REASONS = ['watching', 'cannot-tell', 'busy', 'needs-update']
 
 export const deliveryPrompt = message => {
   if (typeof message.prompt !== 'string' || !message.prompt) throw new Error('PROMPT_REQUIRED')
