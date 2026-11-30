@@ -421,7 +421,7 @@
       "counting a CRLF board keeps every remaining line CRLF on Windows": 218,
       "default web and API refuse closed Codex and Grok sessions without starting a process": 1031,
       "each choice button and each listed native option shows its choice as it is sent, so two choices never read the same (#1629)": 30,
-      "each unchanged page poll reads the question ledger once": 1632,
+      "an unchanged page poll does not read the question ledger again": 1632,
       "empty inbox polls list membership once and discover reports that appear later": 4,
       "every card kind on the page carries its agent's mark": 13,
       "every press on a page whose server restarted with a new key shows the offline line at once": 801,
@@ -2242,6 +2242,7 @@
     "tests/tidy.test.mjs": 278,
     "tests/undo.test.mjs": 25292,
     "tests/view-index-mutation.test.mjs": 403,
+    "tests/watched-reads.test.mjs": 181,
     "tests/ws-stdio.test.mjs": 357
   }
 }
