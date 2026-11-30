@@ -116,6 +116,23 @@ const attachedOne = async r => {
   return one
 }
 
+test('codex-cli-resume: a run the resume receiver still holds reads delivered on the card, not unsure', async () => {
+  const { sampleOf, SAMPLE_NOW } = await import('../hooks/delivery-states.ts')
+  const { shownMessages } = await import('../hooks/queued-store.ts')
+  const { rowReceipt } = await import('../hooks/serve.ts')
+  const { state } = sampleOf('claimed')
+  const stored = state.messages[0]
+  const live = { id: stored.target, agent: 'codex', session: 's1', turn: stored.turn, surface: CLI, expires: SAMPLE_NOW + 10 * 60_000 }
+  const stateOn = surface => rowReceipt('codex', 's1', shownMessages({ ...state, messages: [{ ...stored, surface }] }), SAMPLE_NOW + 60_000, EN, undefined, undefined, [{ ...live, surface }]).receipt?.shown?.state
+  // A minute after `starting`, Codex is still running the turn in the background while the receiver holds the connection.
+  assert.equal(stateOn(CLI), 'delivered')
+  assert.equal(stateOn(SURFACE_IDS.codexApp), 'delivered')
+  // The daemon route has no background turn: a minute with no answer is unsure there, as before.
+  assert.equal(stateOn(SURFACE_IDS.codexDaemon), 'unsure')
+  // With the connection gone, nothing holds the run: unsure.
+  assert.equal(rowReceipt('codex', 's1', shownMessages({ ...state, messages: [{ ...stored, surface: CLI }] }), SAMPLE_NOW + 60_000, EN, undefined, undefined, []).receipt?.shown?.state, 'unsure')
+})
+
 test('codex-cli-resume: the card says the answer waits and runs once the Codex window is closed, in every language', () => {
   assert.equal(SURFACE_IDS.codexCli, CLI)
   for (const s of [EN, ZH_TW, ZH_CN]) {
