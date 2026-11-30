@@ -479,6 +479,29 @@ export const deliverAntigravityStopWait = async (
   }
   if (!await isLooking(Math.min(250, Math.max(50, hookDeadline - Date.now())))) return false
 
+  // One look in the session's mailbox: true once an answer was handed over.
+  const poll = async (left: number): Promise<boolean> => {
+    let pollBox: ReturnType<typeof hookMailbox> | undefined
+    let polled = null
+    let pollError: string | null = null
+    try {
+      pollBox = hookMailbox(messages, Math.min(1500, left))
+      polled = await pollBox.turn('antigravity', session, SURFACE_IDS.antigravityTui, Date.now()) ?? null
+    } catch (error) {
+      pollError = error instanceof Error && error.message ? error.message : 'MAILBOX_FAILED'
+    }
+    reportMailbox(pollBox, pollError)
+    return polled !== null && pollBox !== undefined ? await handOver(polled, pollBox) : false
+  }
+  // However the hold ends (an answer handed over, its cap, the page gone, the question settled), it says so, so the card
+  // goes back to `nextTurn` at once (#2045). A hold that dies without this word is dropped after HOLD_ALIVE_MS.
+  let hasEnded = false
+  const end = async (): Promise<void> => {
+    if (hasEnded) return
+    hasEnded = true
+    const left = hookDeadline - Date.now()
+    if (left > 150) await boardPageAgo(messages, Math.min(250, left - 100), holdId, true)
+  }
   const waitEnd = Math.min(Date.now() + STOP_WAIT_CAP_MS, hookDeadline - 1000)
   try {
     for (let iter = 1; Date.now() < waitEnd; iter++) {
@@ -491,24 +514,16 @@ export const deliverAntigravityStopWait = async (
         if (!hasWaitingQuestion(progress, session, readLocal, hash)) break
         if (!await isLooking(Math.min(250, left))) break
       }
-      let pollBox: ReturnType<typeof hookMailbox> | undefined
-      let polled = null
-      let pollError: string | null = null
-      try {
-        pollBox = hookMailbox(messages, Math.min(1500, left))
-        polled = await pollBox.turn('antigravity', session, SURFACE_IDS.antigravityTui, Date.now()) ?? null
-      } catch (error) {
-        pollError = error instanceof Error && error.message ? error.message : 'MAILBOX_FAILED'
-      }
-      reportMailbox(pollBox, pollError)
-      if (polled !== null && pollBox !== undefined) return await handOver(polled, pollBox)
+      if (await poll(left)) return true
     }
-    return false
-  } finally {
-    // However the hold ends (an answer handed over, its cap, the page gone, the question settled), it says so, so the card
-    // goes back to `nextTurn` at once (#2045). A hold that dies without this word is dropped after HOLD_ALIVE_MS.
+    // An answer sent while the board still read `now` is the hold's to hand over: the hold first says it ended, then looks
+    // once more. The board decides a send's line and queues it in one step, so every send after the end reads `nextTurn`,
+    // and every send before it is in the mailbox by the time the board answers the end.
+    await end()
     const left = hookDeadline - Date.now()
-    if (left > 150) await boardPageAgo(messages, Math.min(250, left - 100), holdId, true)
+    return left >= 300 ? await poll(left) : false
+  } finally {
+    await end()
   }
 }
 

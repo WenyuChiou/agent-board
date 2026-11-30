@@ -345,6 +345,11 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
     },
     // A hold that says it ended: its session reads `nextTurn` again at once.
     holdEnd: (id: unknown): boolean => typeof id === 'string' && holdSeen.delete(id),
+    // When a live hold stops reading `now` unless it looks again, or null when it is not live; a hold past its time is forgotten.
+    holdUntil: (id: string, now: number): number | null => {
+      const seen = holdsOn(now).includes(id) ? holdSeen.get(id) : undefined
+      return seen === undefined ? null : seen + HOLD_ALIVE_MS
+    },
     holdReasonOf: (id: unknown): HoldReason | undefined => typeof id === 'string' ? connections.get(id)?.reason : undefined,
     close: (): void => {
       if (isClosed) return
