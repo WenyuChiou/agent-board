@@ -8842,7 +8842,7 @@ test('setup writes Hermes config where --hermes-dir says, ahead of HERMES_HOME (
   assert.equal(existsSync(hermesConfig(f)), false)
 }))
 
-test('Codex lifecycle hooks never retain conversation and approval payloads, and open nothing that is not a Codex history file', () => fixture(f => {
+test('Codex lifecycle hooks never retain conversation text or an approval payload with no command, and open nothing that is not a Codex history file', () => fixture(f => {
   f.install('--apply')
   const secret = 'DO-NOT-STORE-THIS-PRIVATE-TEXT'
   const transcript = join(f.home, 'nonexistent-transcript')
@@ -8855,6 +8855,253 @@ test('Codex lifecycle hooks never retain conversation and approval payloads, and
   const digest = createHash('sha256').update(`codex:${session}`).digest('hex')
   assert.ok(!readFileSync(join(f.root, 'sessions', `${digest}.json`), 'utf8').includes(secret))
   assert.ok(!existsSync(transcript))
+}))
+
+test('a Codex PermissionRequest names its command and description on the approval step, hides secrets in it, and keeps no other tool input (#1798)', () => fixture(f => {
+  f.install('--apply')
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  const other = 'DO-NOT-STORE-THIS-OTHER-FIELD'
+  const asked = f.event('PermissionRequest', 'turn-1', {
+    tool_name: 'Bash',
+    tool_input: { command: 'Remove-Item -Recurse -Force .\\synthetic-build --password hunter2', description: 'Remove the synthetic build folder', other },
+  })
+  assert.equal(asked.status, 0)
+  const text = readFileSync(f.progress, 'utf8')
+  const step = text.match(/- \[\?\] Codex [^\n]*/)?.[0]
+  assert.ok(step, text)
+  assert.ok(step.includes('Remove-Item -Recurse -Force .\\synthetic-build'), step)
+  assert.ok(step.includes('Remove the synthetic build folder'), step)
+  assert.ok(!step.includes('hunter2'), step)
+  assert.ok(!text.includes(other))
+  assert.match(text, /- \[\?\] Codex [^\n]*\n<!-- native=codex -->\n/)
+  // The board's own views read the same line.
+  const json = JSON.parse(f.command(['--json']).stdout)
+  assert.ok(JSON.stringify(json).includes('Remove the synthetic build folder'))
+  assert.equal(f.event('Stop', 'turn-1').status, 0)
+  assert.ok(readFileSync(f.progress, 'utf8').includes(step.replace('[?]', '[x]')))
+}))
+
+test('a Codex approval command is masked after its white space is made one line, for each way a command line writes a secret (#1798)', () => fixture(f => {
+  f.install('--apply')
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  const secret = 'synthetic-private-value'
+  const hidden = [
+    `deploy --token  ${secret}`,
+    `deploy --password\t${secret}`,
+    `deploy --password\n${secret}`,
+    `deploy --password \r\n  ${secret}`,
+    `deploy --access-token ${secret}`,
+    `deploy --passwd ${secret}`,
+    `deploy --api-key=${secret}`,
+    `deploy --client-secret ${secret}`,
+    `sshpass -p ${secret} ssh host`,
+    `mysql -pSynthetic1${secret} db`,
+    `mysql -p${secret}word db`,
+    `curl -u user:${secret} https://example.invalid`,
+    `curl --user=user:${secret} https://example.invalid`,
+    `curl -u "user:${secret}" https://example.invalid`,
+    `curl https://user:${secret}@example.invalid/path`,
+  ]
+  for (const command of hidden) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command, description: `uses ${command.split(/\s/)[0]} --token  ${secret}` } }).status, 0)
+    const text = readFileSync(f.progress, 'utf8')
+    assert.ok(!text.includes(secret), JSON.stringify(command))
+    assert.ok(text.includes('•••'), JSON.stringify(command))
+  }
+  // An ordinary flag with the same letters is left as it was written, and so is a
+  // short lowercase unquoted value after -p: the heuristic masks only a value with a
+  // digit or a capital, or six letters or more.
+  for (const command of ['mkdir -p build/out', 'find . -name x -print', 'perl -pi -e s/a/b/ file', 'ssh -p 22 host', 'mysql -pabc db', 'deploy --target staging']) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
+    assert.ok(readFileSync(f.progress, 'utf8').includes(`Codex asks to run a command: ${command}\n`), command)
+  }
+}))
+
+test('a Codex approval command masks a quoted password whole, in both quote styles, and a password attached to -u (#1798)', () => fixture(f => {
+  f.install('--apply')
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  const cases = [
+    ['mysql -p"Alpha1 PrivateSuffix" synthetic_db', 'mysql -p••• synthetic_db', 'PrivateSuffix'],
+    ["mysql -p'Alpha1 PrivateSuffix' synthetic_db", 'mysql -p••• synthetic_db', 'PrivateSuffix'],
+    ['curl -uuser:SyntheticPass1 https://example.invalid', 'curl -u••• https://example.invalid', 'SyntheticPass1'],
+    ['curl -u user:SyntheticPass1 https://example.invalid', 'curl -u ••• https://example.invalid', 'SyntheticPass1'],
+    // A quoted value is masked whatever it holds: quotes mark a value typed on purpose,
+    // so the digit, capital and length heuristic for unquoted values never applies.
+    ["mysql -p'x y' synthetic_db", 'mysql -p••• synthetic_db', 'x y'],
+    ['mysql -p"x y" synthetic_db', 'mysql -p••• synthetic_db', 'x y'],
+    // A word right after the closing quote is not one plain span, so the rest of the line goes.
+    ["mysql -p'a b'c synthetic_db", 'mysql -p•••', 'a b'],
+    ['mysql -p"Alpha1 "c synthetic_db', 'mysql -p•••', 'Alpha1'],
+  ]
+  for (const [command, masked, leak] of cases) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
+    const text = readFileSync(f.progress, 'utf8')
+    assert.ok(!text.includes(leak), command)
+    assert.ok(text.includes(`Codex asks to run a command: ${masked}\n`), command)
+  }
+}))
+
+test('a Codex approval command masks a -p password that starts with a dash or an equals sign (#1798)', () => fixture(f => {
+  f.install('--apply')
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  for (const [command, leak] of [
+    ['mysql -p-Secret123 synthetic_db', 'Secret123'],
+    ['mysql -p=Secret123 synthetic_db', 'Secret123'],
+    ['mysql -p--Secret123 synthetic_db', 'Secret123'],
+    ['mysql -p-syntheticword synthetic_db', 'syntheticword'],
+  ]) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
+    const text = readFileSync(f.progress, 'utf8')
+    assert.ok(!text.includes(leak), command)
+    assert.ok(text.includes('Codex asks to run a command: mysql -p••• synthetic_db\n'), command)
+  }
+  // The heuristic reads the letters after the dash or the equals sign, so a bare dash and a short lowercase word stay as written.
+  for (const command of ['mysql -p- synthetic_db', 'mysql -p-abc synthetic_db', 'mysql -p=abc synthetic_db']) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
+    assert.ok(readFileSync(f.progress, 'utf8').includes(`Codex asks to run a command: ${command}\n`), command)
+  }
+}))
+
+test('a Codex approval command masks a password that holds a zero-width or a no-break space to the end of the line, and one after a no-break space (#1805)', () => fixture(f => {
+  f.install('--apply')
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  const zero = '\u200b'
+  const noBreak = '\u00a0'
+  // A shell keeps either mark inside the word and PowerShell may split there, so where a password with one ends is not
+  // known: the card gives up the rest of the line. A password after a no-break space is masked as PowerShell reads it.
+  for (const [command, leak, shown] of [
+    [`mysql --password Synth${zero}eticTail123 synthetic_db`, 'eticTail123', 'mysql --password •••'],
+    [`sshpass -p Ab1${noBreak}SecondHalf ssh synthetic-host`, 'SecondHalf', 'sshpass -p •••'],
+    [`curl -u synthetic:pa${zero}ssTail https://example.test`, 'ssTail', 'curl -u •••'],
+    [`mysql -pAb1${noBreak}TailWord synthetic_db`, 'TailWord', 'mysql -p•••'],
+    [`mysql --password=Synth\retic9 synthetic_db`, 'etic9', 'mysql --password=•••'],
+    [`deploy --password Ab1${noBreak}--token Secret9 synthetic_db`, 'Secret9', 'deploy --password •••'],
+    [`mysql --password${noBreak}Secret99 synthetic_db`, 'Secret99', 'mysql --password ••• synthetic_db'],
+  ]) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
+    const text = readFileSync(f.progress, 'utf8')
+    assert.ok(!text.includes(leak), command)
+    assert.ok(text.includes(`Codex asks to run a command: ${shown}\n`), command)
+  }
+  // A mark that holds no secret shows as a space, as before.
+  assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command: `mkdir -p build${noBreak}out` } }).status, 0)
+  assert.ok(readFileSync(f.progress, 'utf8').includes('Codex asks to run a command: mkdir -p build out\n'))
+}))
+
+test('a Codex approval command masks a password PowerShell reads between a no-break and a zero-width space, and a link password that holds a space (#1805)', () => fixture(f => {
+  f.install('--apply')
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  const zero = '\u200b'
+  const noBreak = '\u00a0'
+  // PowerShell splits at a no-break space and not at a zero-width space, a POSIX shell at neither, so each reading is masked.
+  // A link's password in quotes may hold a space. Where the part after `://` also holds a quote, an escape or white space
+  // elsewhere (quoted pieces side by side, an escaped or doubled quote, a word after the closing quote, an escaped space),
+  // or the scheme is long, the card gives up the rest of the line from `://` on.
+  for (const [command, leak, shown] of [
+    [`mysql --password${noBreak}Ab${zero}TailSecret937 synthetic_db`, 'TailSecret937', 'mysql --password •••'],
+    [`mysql --password${zero}Ab${noBreak}TailSecret937 synthetic_db`, 'TailSecret937', 'mysql --password •••'],
+    [`sshpass${zero}-p${zero}Ab9${zero}TailSecret937 ssh synthetic-host`, 'TailSecret937', 'sshpass -p •••'],
+    ['curl "https://synthetic:Pa1 PrivTail@example.test/x"', 'PrivTail', 'curl "https://•••@example.test/x"'],
+    ["curl 'https://synthetic:Pa1 PrivTail@example.test/x'", 'PrivTail', "curl 'https://•••@example.test/x'"],
+    ['curl "https://synthetic:Pa1\\" PrivTail@example.test/x"', 'PrivTail', 'curl "https://•••'],
+    ["curl 'https://synthetic:Pa1'' PrivTail@example.test/x'", 'PrivTail', "curl 'https://•••"],
+    ['curl "https://synthetic:Pa1 Priv"Tail@example.test/x', 'Priv', 'curl "https://•••'],
+    ['curl "https://u"ser":Head9 Tail9@example.test/x"', 'Tail9', 'curl "https://•••'],
+    ['client "abcdefghijklmnopqrstuvwxyz123456://u:Head9 Tail9@example.test/x"', 'Tail9', 'client "abcdefghijklmnopqrstuvwxyz123456://•••'],
+    ['curl https://synthetic:Pa1\\ PrivTail@example.test/x', 'PrivTail', 'curl https://•••'],
+  ]) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
+    const text = readFileSync(f.progress, 'utf8')
+    assert.ok(!text.includes(leak), command)
+    assert.ok(text.includes(`Codex asks to run a command: ${shown}\n`), command)
+  }
+  // A quoted link with no password, and one with a plain password, show as before.
+  for (const [command, shown] of [
+    ['curl "http://localhost:3000/api" -d mail=synthetic@example.test', 'curl "http://localhost:3000/api" -d mail=synthetic@example.test'],
+    ['curl "https://synthetic:Pa1@example.test/x"', 'curl "https://•••@example.test/x"'],
+  ]) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
+    assert.ok(readFileSync(f.progress, 'utf8').includes(`Codex asks to run a command: ${shown}\n`), command)
+  }
+}))
+
+test('a Codex approval command whose secret is not one plain quoted span is masked to the end of the line (#1798)', () => fixture(f => {
+  f.install('--apply')
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  // Round 5's shapes (adjacent spans, mixed quotes, an escaped quote in either shell, a quote inside an unquoted word), the
+  // same shape after a long flag, an assignment, -u and sshpass, and a key inside a quoted header.
+  const cases = [
+    ['mysql -p"Alpha1 ""Private Tail" synthetic_db', 'mysql -p•••'],
+    ["mysql -p'Alpha1 ''Private Tail' synthetic_db", 'mysql -p•••'],
+    ['mysql -p"Alpha1 "\'Private Tail\' synthetic_db', 'mysql -p•••'],
+    ['mysql -p"Alpha1 \\" Private Tail" synthetic_db', 'mysql -p•••'],
+    ['mysql -p"Alpha1 `" Private Tail" synthetic_db', 'mysql -p•••'],
+    ['mysql -pAlpha1"Private Tail" synthetic_db', 'mysql -p•••'],
+    ['psql --password "Alpha1 ""Private Tail" synthetic_db', 'psql --password •••'],
+    ['PGPASSWORD="Alpha1 ""Private Tail" psql synthetic_db', 'PGPASSWORD=•••'],
+    ['curl -u "user:Alpha1 ""Private Tail" https://example.invalid', 'curl -u •••'],
+    ['sshpass -p "Alpha1 ""Private Tail" ssh host', 'sshpass -p •••'],
+    ['curl -H "X-Api-Key: Alpha1 Private" https://example.invalid', 'curl -H "X-Api-Key: •••'],
+  ]
+  for (const [command, masked] of cases) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
+    const text = readFileSync(f.progress, 'utf8')
+    assert.ok(!text.includes('Private'), command)
+    assert.ok(text.includes(`Codex asks to run a command: ${masked}\n`), command)
+  }
+  // A quote elsewhere in a command with an ordinary -p, or a quoted word after a flag that is no secret, changes nothing.
+  for (const command of ['mkdir -p build && echo "done"', 'find . -path "a b" -print', 'git commit -m "fix password reset"']) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
+    assert.ok(readFileSync(f.progress, 'utf8').includes(`Codex asks to run a command: ${command}\n`), command)
+  }
+}))
+
+test('a Codex approval command whose secret has an escaped space is masked to the end of the line (#1798)', () => fixture(f => {
+  f.install('--apply')
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  // A backslash (POSIX shells) or a backtick (PowerShell) before a space joins the next word to the secret's argument, after -p,
+  // a long flag, -u, sshpass and an assignment alike.
+  const cases = [
+    ['mysql -pAlpha1\\ "Private Tail" synthetic_db', 'mysql -p•••'],
+    ['psql --password Alpha1\\ Private synthetic_db', 'psql --password •••'],
+    ['curl -u user:Alpha1\\ Private https://example.invalid', 'curl -u •••'],
+    ['sshpass -p Alpha1\\ Private ssh host', 'sshpass -p •••'],
+    ['mysql -pAlpha1` Private synthetic_db', 'mysql -p•••'],
+    ['PGPASSWORD=Alpha1\\ Private psql synthetic_db', 'PGPASSWORD=•••'],
+  ]
+  for (const [command, masked] of cases) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
+    const text = readFileSync(f.progress, 'utf8')
+    assert.ok(!text.includes('Private'), command)
+    assert.ok(text.includes(`Codex asks to run a command: ${masked}\n`), command)
+  }
+  // An escaped space in a word that is no secret's changes nothing.
+  for (const command of ['mkdir -p my\\ build', 'cp my\\ notes.txt backup', 'find . -path a\\ b -print']) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
+    assert.ok(readFileSync(f.progress, 'utf8').includes(`Codex asks to run a command: ${command}\n`), command)
+  }
+}))
+
+test('a Codex approval command and description lose control characters and bidi marks (#1798)', () => fixture(f => {
+  f.install('--apply')
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  const bad = [...[0, 7, 8, 27, 127, 0x85, 0x202e, 0x2066, 0x200b, 0xfeff].map(code => String.fromCharCode(code)), String.fromCharCode(0x034f, 0xfe0f), String.fromCodePoint(0xE0001)].join('')
+  assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command: `echo a${bad}b${String.fromCharCode(27)}[31mred`, description: `say${bad}hi` } }).status, 0)
+  const step = readFileSync(f.progress, 'utf8').match(/- \[\?\] Codex [^\n]*/)?.[0]
+  assert.equal(step, '- [?] Codex asks to run a command: echo a b [31mred (say hi)')
+}))
+
+test('a long Codex approval command is cut so its description still shows, and a request with no command keeps the plain line (#1798)', () => fixture(f => {
+  f.install('--apply')
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  const long = `powershell -NoProfile -Command ${'Get-ChildItem -Recurse | '.repeat(30)}Remove-Item`
+  assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command: long, description: 'Remove the synthetic build folder' } }).status, 0)
+  const step = readFileSync(f.progress, 'utf8').match(/- \[\?\] Codex [^\n]*/)?.[0]
+  assert.ok(step)
+  assert.ok([...step.slice(6)].length <= 120, step)
+  assert.ok(step.includes('powershell -NoProfile') && step.includes('…') && step.endsWith('(Remove the synthetic build folder)'), step)
+  assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'apply_patch', tool_input: { patch: 'x' } }).status, 0)
+  assert.match(readFileSync(f.progress, 'utf8'), /- \[\?\] Codex asks to run a command\n/)
 }))
 
 test('a Codex PermissionRequest adds a waiting approval step with a native line, and Stop closes it', () => fixture(f => {
