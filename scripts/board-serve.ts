@@ -844,7 +844,7 @@ export const startServer = (o: ServeOptions): void => {
     const label = `${agentLabel(target.agent, o.s)} · ${title}`
     if (plan.cwd !== null && !isFolder(plan.cwd)) return { status: 409, note: o.s.serveSendFailed(label, o.s.serveFolderGone(basename(plan.cwd))) }
     const key = sendKey(target)
-    if (sending.has(key)) return { status: 409, note: o.s.serveSendBusy(agentLabel(target.agent, o.s)) }
+    if (sending.has(key)) return { status: 409, note: o.s.serveSendBusy }
     sending.add(key)
     sending.add(cardSendKey(cardKey))
     replies.delete(key)
