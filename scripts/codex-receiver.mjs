@@ -551,6 +551,9 @@ export const startCodexReceiver = ({
   // The wall clock a claim's time is read on, against the board's own claim time. A test holds it, so a runner that pauses cannot
   // run a claim short or out before the test says so (#1878).
   claimNow = () => Date.now(),
+  // A thread another receiver holds: the background-resume receiver of a closed Codex window (#2037). It is not attached here
+  // while it does, so two connections never contest one card; a later tick attaches it once it is let go.
+  isTaken = () => false,
 }) => {
   if (typeof threads !== 'function' || !isAbsolute(executable ?? '')) throw new Error('EXPLICIT_EXECUTABLE_REQUIRED')
   const client = boardClient(boardUrl)
@@ -634,7 +637,7 @@ export const startCodexReceiver = ({
     if (daemon !== on) throw new Error('OWNER_DISCONNECTED')
     // A thread that any listing leaves out was unloaded, whatever a later one shows.
     for (const thread of quiet.keys()) if (!set.has(thread)) restart(thread)
-    if (sentAt >= listing.sentAt) listing = { set, sentAt }
+    if (sentAt >= listing.sentAt) listing = { set, sentAt, isRead: true }
     return set
   }
   const read = async thread => {
@@ -1511,6 +1514,7 @@ export const startCodexReceiver = ({
         // the receiver's own subscription keeps loaded.
         const sub = subs.get(thread)
         if (sub && (sub.mayBeSubscribed || sub.isInUse)) continue
+        if (isTaken(thread)) continue
         // A session someone else holds (TARGET_CLAIMED) is tried again on a later tick: this receiver never contests it.
         try { await attach(thread) } catch (error) { if (error.message !== 'OWNER_REJECTED' && error.message !== 'TARGET_CLAIMED') onError(error) }
       }
@@ -1528,6 +1532,9 @@ export const startCodexReceiver = ({
   return {
     // The Codex session ids this receiver is attached to now.
     attached: () => [...attached.keys()],
+    // Whether the daemon lists a thread now (#2037): undefined when it cannot say, with no open connection, no listing on it yet,
+    // or a listing older than two ticks. Only false tells another receiver that the window is closed and the thread unloaded.
+    isListed: thread => daemon === null || !daemon.isOpen() || listing.isRead !== true || now() - listing.sentAt > 2 * tickMs ? undefined : listing.set.has(thread),
     // Active Codex deliveries (held claims, turn/start, or running turns) that are not waiting on an approval.
     sending: () => [...attached].filter(([thread, one]) =>
       (one.deliveries > 0 || one.receiver?.isSending?.() === true || subs.get(thread)?.isInUse === true)
