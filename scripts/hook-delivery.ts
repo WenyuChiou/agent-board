@@ -3,7 +3,7 @@ import { existsSync, readFileSync, unlinkSync } from 'node:fs'
 import { request } from 'node:http'
 import { join, posix } from 'node:path'
 import { deliveryText, isHostTurn, SURFACE_IDS } from '../hooks/messaging.ts'
-import { isSessionEnd, isStepEnd, isTurnStart, STEP_END_MIN_MS, stepEndEnvelope, turnStartEnvelope } from '../hooks/hook-messages.ts'
+import { isSessionEnd, isStepEnd, isTurnStart, mailboxId, STEP_END_MIN_MS, stepEndEnvelope, turnStartEnvelope } from '../hooks/hook-messages.ts'
 import { sessionPushNote } from '../hooks/others.ts'
 import { parseProgress } from '../hooks/parse.ts'
 import { STRINGS } from '../hooks/strings.ts'
@@ -358,7 +358,9 @@ const STOP_WAIT_POLL_MS = 400
 const STOP_WAIT_EXECUTION_CAP = 8
 
 // Loopback-only ping check for an open visible board page (#1841); never reads any Antigravity port, token, or sign-in.
-const boardPageAgo = async (messages: string, timeoutMs: number): Promise<number | null> => {
+// `holdId`: the hold's session mailbox, sent with the look so the board reads this session's route as `now` while the looks keep coming (#2045).
+// `isEnd`: the hold's last word, so the board reads the session's route as `nextTurn` again at once rather than after HOLD_ALIVE_MS.
+const boardPageAgo = async (messages: string, timeoutMs: number, holdId?: string, isEnd = false): Promise<number | null> => {
   let owner: { pid?: unknown; url?: unknown }
   try {
     const lockRaw = readFileSync(join(messages, 'server.lock'), 'utf8')
@@ -378,7 +380,7 @@ const boardPageAgo = async (messages: string, timeoutMs: number): Promise<number
   return await new Promise<number | null>(resolve => {
     let settled = false
     const finish = (value: number | null): void => { if (!settled) { settled = true; clearTimeout(timer); resolve(value) } }
-    const req = request(new URL('/api/ping', url), { method: 'GET', headers: { 'x-board-token': token } }, res => {
+    const req = request(new URL('/api/ping', url), { method: 'GET', headers: { 'x-board-token': token, ...(holdId === undefined ? {} : { 'x-board-hold': holdId }), ...(holdId !== undefined && isEnd ? { 'x-board-hold-end': '1' } : {}) } }, res => {
       let text = ''
       res.setEncoding('utf8')
       res.on('data', chunk => { text += chunk; if (text.length > 65_536) { req.destroy(); finish(null) } })
@@ -467,34 +469,47 @@ export const deliverAntigravityStopWait = async (
   if (immediateBox === undefined || immediateBox.hasNoFolder) return false
 
   if (!hasWaitingQuestion(progress, session, readLocal, hash)) return false
-  const initialAgo = await boardPageAgo(messages, Math.min(250, Math.max(50, hookDeadline - Date.now())))
-  if (initialAgo === null || initialAgo > STOP_WAIT_VISIBLE_MS) return false
+  // The hold tells the board it is looking (#2045) only once a page was seen, so a hold that is about to end never makes the board read `now`.
+  const holdId = mailboxId('antigravity', session)
+  const isLooking = async (timeoutMs: number): Promise<boolean> => {
+    const ago = await boardPageAgo(messages, timeoutMs)
+    if (ago === null || ago > STOP_WAIT_VISIBLE_MS) return false
+    await boardPageAgo(messages, timeoutMs, holdId)
+    return true
+  }
+  if (!await isLooking(Math.min(250, Math.max(50, hookDeadline - Date.now())))) return false
 
   const waitEnd = Math.min(Date.now() + STOP_WAIT_CAP_MS, hookDeadline - 1000)
-  for (let iter = 1; Date.now() < waitEnd; iter++) {
-    const sleepMs = Math.min(STOP_WAIT_POLL_MS, waitEnd - Date.now())
-    if (sleepMs <= 0) break
-    await new Promise(done => setTimeout(done, sleepMs))
+  try {
+    for (let iter = 1; Date.now() < waitEnd; iter++) {
+      const sleepMs = Math.min(STOP_WAIT_POLL_MS, waitEnd - Date.now())
+      if (sleepMs <= 0) break
+      await new Promise(done => setTimeout(done, sleepMs))
+      const left = hookDeadline - Date.now()
+      if (left < 300) break
+      if (iter % 5 === 0) {
+        if (!hasWaitingQuestion(progress, session, readLocal, hash)) break
+        if (!await isLooking(Math.min(250, left))) break
+      }
+      let pollBox: ReturnType<typeof hookMailbox> | undefined
+      let polled = null
+      let pollError: string | null = null
+      try {
+        pollBox = hookMailbox(messages, Math.min(1500, left))
+        polled = await pollBox.turn('antigravity', session, SURFACE_IDS.antigravityTui, Date.now()) ?? null
+      } catch (error) {
+        pollError = error instanceof Error && error.message ? error.message : 'MAILBOX_FAILED'
+      }
+      reportMailbox(pollBox, pollError)
+      if (polled !== null && pollBox !== undefined) return await handOver(polled, pollBox)
+    }
+    return false
+  } finally {
+    // However the hold ends (an answer handed over, its cap, the page gone, the question settled), it says so, so the card
+    // goes back to `nextTurn` at once (#2045). A hold that dies without this word is dropped after HOLD_ALIVE_MS.
     const left = hookDeadline - Date.now()
-    if (left < 300) break
-    if (iter % 5 === 0) {
-      if (!hasWaitingQuestion(progress, session, readLocal, hash)) break
-      const ago = await boardPageAgo(messages, Math.min(250, left))
-      if (ago === null || ago > STOP_WAIT_VISIBLE_MS) break
-    }
-    let pollBox: ReturnType<typeof hookMailbox> | undefined
-    let polled = null
-    let pollError: string | null = null
-    try {
-      pollBox = hookMailbox(messages, Math.min(1500, left))
-      polled = await pollBox.turn('antigravity', session, SURFACE_IDS.antigravityTui, Date.now()) ?? null
-    } catch (error) {
-      pollError = error instanceof Error && error.message ? error.message : 'MAILBOX_FAILED'
-    }
-    reportMailbox(pollBox, pollError)
-    if (polled !== null && pollBox !== undefined) return await handOver(polled, pollBox)
+    if (left > 150) await boardPageAgo(messages, Math.min(250, left - 100), holdId, true)
   }
-  return false
 }
 
 // Grok Build's own Stop hold (#1404): a second Stop command, run after the reporter, that keeps a turn that ended on a question

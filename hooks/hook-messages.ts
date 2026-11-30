@@ -107,6 +107,10 @@ export const turnStartEnvelope = (agent: string, event: string, text: string, ba
 // it is alive. After a poll that gets no answer it waits its slow interval, so it counts as on for one slow wait and two fast
 // polls: one lost answer does not take Send away, and a sidecar that stopped is no longer offered within about half a minute.
 export const SIDECAR_ALIVE_MS = ANTIGRAVITY_POLL_MS.slow + 2 * ANTIGRAVITY_POLL_MS.fast
+// An agy TUI turn-end hold (scripts/hook-delivery.ts, #2045) looks at the board about every 2 s while it waits; its session's
+// route reads `now` for three looks' time after the last one, so one lost look does not flip the card, and a hold that ended
+// is no longer offered within about six seconds. Kept in the board's memory only.
+export const HOLD_ALIVE_MS = 6_000
 // The owner's plan: a conversation is woken only once it has been idle this long after its turn's end.
 export const WAKE_IDLE_MS = 10_000
 // Antigravity's own hooks keep one append-only turn log per conversation (#1396, D2): a turn-start hook appends the line

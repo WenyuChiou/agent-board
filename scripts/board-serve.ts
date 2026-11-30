@@ -1115,6 +1115,13 @@ export const startServer = (o: ServeOptions): void => {
       // hidden still can; before any host asked, the page that is open is enough.
       if (url.pathname === '/api/ping' && !isLan) {
         if (!isClientToken) return json(res, 403, {})
+        // An agy TUI turn-end hold names its session's mailbox with each look (#2045); the board remembers it for a few seconds, in memory only,
+        // and forgets it at once when the hold's last look says it ended.
+        const hold = req.headers['x-board-hold']
+        if (typeof hold === 'string') {
+          if (req.headers['x-board-hold-end'] === '1') messaging.holdEnd(hold)
+          else messaging.holdLook(hold, Date.now())
+        }
         return json(res, 200, { ...o.ping, sending: [...sending].filter(one => !one.startsWith('card:')).length + (codexReceiver?.sending() ?? 0) + (codexAppReceiver?.sending() ?? 0) + (codexCliReceiver?.sending() ?? 0) + (openclawReceiver?.sending() ?? 0), pageAgo: pageAgo(Date.now()), wantsKeyedPage: o.open !== undefined && !isApprovalOff && (hasAsked || isUserOff || isSwitchWanted) && !hasLiveSecret(Date.now()) })
       }
       return json(res, 404, {})
