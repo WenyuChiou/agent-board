@@ -93,14 +93,21 @@ export const commitEntries = (commits = []) => {
   return entries
 }
 
+const typedSubject = /^(?:feat|fix|docs|test|refactor|chore|perf|ci|build|style|revert)(?:\([^)]*\))?!?:\s/
+
 export const unreadableMerges = (commits = []) => {
   const unreadable = []
   for (const { subject = '', paths = [] } of commits) {
     if (paths.some(path => path === 'CHANGELOG.md' || isFragmentPath(path))) continue
     if (commitSubject.test(subject)) continue
     const isFixOrFeat = /^(?:fix|feat)[(!:]/i.test(subject) || /^Merge\s+(?:pull\s+request\s+#\d+|.*?\b(?:fix|feat)\b)/i.test(subject)
-    if (isFixOrFeat) {
-      const prMatch = subject.match(/#([1-9]\d*)\b/)
+    // A squash merge with no type before its number, as in '$(cat t.txt) (#2042)' (a subject the shell never expanded,
+    // #2068), may be a fix or a feature the fold cannot see, so it is named too.
+    const isUntyped = /\(#[1-9]\d*\)\s*$/.test(subject) && !typedSubject.test(subject)
+    if (isFixOrFeat || isUntyped) {
+      // A merge commit's own number follows 'Merge pull request', and its branch name may end in '(#N)'; a squash merge's is
+      // the one in brackets at the end, after any issue its subject names (#2073).
+      const prMatch = subject.match(/^Merge\s+pull\s+request\s+#([1-9]\d*)\b/i) ?? subject.match(/\(#([1-9]\d*)\)\s*$/) ?? subject.match(/#([1-9]\d*)\b/)
       unreadable.push(prMatch ? `#${prMatch[1]}` : subject.trim())
     }
   }
