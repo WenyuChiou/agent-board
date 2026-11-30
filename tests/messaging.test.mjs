@@ -10939,6 +10939,10 @@ test('route lines take no agent name, name no AI and are one sentence each, in t
       for (const name of names) assert.ok(!text.includes(name), `${s.pgCopyAnswer} ${key} names ${name}: ${text}`)
       assert.equal(sentenceCount(text), 1, `${s.pgCopyAnswer} ${key} is one sentence: ${text}`)
     }
+    // A line a card shows before anything is sent says what will happen, never that a message is already queued (#2051 review).
+    for (const key of ['serveLineSoon', 'serveHoldWatching', 'serveHoldCannotTell', 'serveHoldBusy', 'serveLineNow', 'serveNextTurnHint']) {
+      assert.doesNotMatch(s[key], /^(Queued|已排入|先在看板|this stays)|\bthis stays queued\b/, `${s.pgCopyAnswer} ${key}: ${s[key]}`)
+    }
     // What a card shows: every route line, for every receiver's agent, state, surface, refusal and hold.
     const agents = [...new Set(['claude', 'antigravity', ...RECEIVER_ROUTES.map(one => one.agent), ...Object.keys(s.agentNames)])]
     let checked = 0

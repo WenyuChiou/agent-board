@@ -377,13 +377,13 @@ test('an idle Codex card says its message goes in within a few seconds while a C
   }
   // The start waits on the receiver reading a person's Codex on the thread, so the line names that, and that the message stays
   // queued until then, in each language (codex_392, codex_393).
-  assert.ok(EN.serveLineSoon.startsWith('Queued here, it goes in within seconds while its window is open or within about 10 minutes otherwise'))
-  assert.ok(ZH_TW.serveLineSoon.startsWith('先在看板排隊'))
+  assert.ok(EN.serveLineSoon.startsWith('A message goes in within seconds while its window is open, or within about 10 minutes otherwise, waiting here until then'))
+  assert.ok(ZH_TW.serveLineSoon.includes('在那之前留在看板排隊'))
   assert.ok(ZH_TW.serveLineSoon.includes('幾秒內'))
   assert.ok(ZH_TW.serveLineSoon.includes('約 10 分鐘'))
   assert.ok(ZH_CN.serveLineSoon.includes('几秒内'))
   assert.ok(ZH_CN.serveLineSoon.includes('约 10 分钟'))
-  assert.ok(ZH_CN.serveLineSoon.startsWith('先在看板排队'))
+  assert.ok(ZH_CN.serveLineSoon.includes('在那之前留在看板排队'))
 })
 
 // The hold reason a receiver's poll gives (#1511): the card names it instead of a time, in each language.
@@ -509,9 +509,9 @@ test('rowReceipt leaves a receipt that is not shown as queued unchanged, whateve
 // Codex has no idle-only turn/start, so a turn the person starts in the same moment can take the message; the owner kept that
 // window (2026-11-18), and the card says so plainly.
 test('a Codex card says a message sent while the person starts a turn may join that turn, in en, zh-TW and zh-CN (#1370)', () => {
-  assert.ok(EN.serveLineSoon.endsWith(', and may join a turn you start just then.'))
-  assert.ok(ZH_TW.serveLineSoon.endsWith('那時你剛好開始的一輪可能會併進來。'))
-  assert.ok(ZH_CN.serveLineSoon.endsWith('那时你刚好开始的一轮可能会并进来。'))
+  assert.ok(EN.serveLineSoon.endsWith(', and may join a turn you start at that moment.'))
+  assert.ok(ZH_TW.serveLineSoon.endsWith('若你剛好在那時開始一輪，訊息可能併進那一輪。'))
+  assert.ok(ZH_CN.serveLineSoon.endsWith('若你刚好在那时开始一轮，消息可能并进那一轮。'))
 })
 
 test('a background-turn card says before sending to open the AI window, then shows the board\'s status line, in EN, ZH_TW, and ZH_CN', async () => {
