@@ -8338,14 +8338,46 @@ test('a Codex approval command masks a quoted password whole, in both quote styl
     // so the digit, capital and length heuristic for unquoted values never applies.
     ["mysql -p'x y' synthetic_db", 'mysql -p••• synthetic_db', 'x y'],
     ['mysql -p"x y" synthetic_db', 'mysql -p••• synthetic_db', 'x y'],
-    ["mysql -p'a b'c synthetic_db", 'mysql -p••• synthetic_db', 'a b'],
-    ['mysql -p"Alpha1 "c synthetic_db', 'mysql -p••• synthetic_db', 'Alpha1'],
+    // A word right after the closing quote is not one plain span, so the rest of the line goes.
+    ["mysql -p'a b'c synthetic_db", 'mysql -p•••', 'a b'],
+    ['mysql -p"Alpha1 "c synthetic_db', 'mysql -p•••', 'Alpha1'],
   ]
   for (const [command, masked, leak] of cases) {
     assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
     const text = readFileSync(f.progress, 'utf8')
     assert.ok(!text.includes(leak), command)
     assert.ok(text.includes(`Codex asks to run a command: ${masked}\n`), command)
+  }
+}))
+
+test('a Codex approval command whose secret is not one plain quoted span is masked to the end of the line (#1798)', () => fixture(f => {
+  f.install('--apply')
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  // Round 5's shapes (adjacent spans, mixed quotes, an escaped quote in either shell, a quote inside an unquoted word), the
+  // same shape after a long flag, an assignment, -u and sshpass, and a key inside a quoted header.
+  const cases = [
+    ['mysql -p"Alpha1 ""Private Tail" synthetic_db', 'mysql -p•••'],
+    ["mysql -p'Alpha1 ''Private Tail' synthetic_db", 'mysql -p•••'],
+    ['mysql -p"Alpha1 "\'Private Tail\' synthetic_db', 'mysql -p•••'],
+    ['mysql -p"Alpha1 \\" Private Tail" synthetic_db', 'mysql -p•••'],
+    ['mysql -p"Alpha1 `" Private Tail" synthetic_db', 'mysql -p•••'],
+    ['mysql -pAlpha1"Private Tail" synthetic_db', 'mysql -p•••'],
+    ['psql --password "Alpha1 ""Private Tail" synthetic_db', 'psql --password •••'],
+    ['PGPASSWORD="Alpha1 ""Private Tail" psql synthetic_db', 'PGPASSWORD=•••'],
+    ['curl -u "user:Alpha1 ""Private Tail" https://example.invalid', 'curl -u •••'],
+    ['sshpass -p "Alpha1 ""Private Tail" ssh host', 'sshpass -p •••'],
+    ['curl -H "X-Api-Key: Alpha1 Private" https://example.invalid', 'curl -H "X-Api-Key: •••'],
+  ]
+  for (const [command, masked] of cases) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
+    const text = readFileSync(f.progress, 'utf8')
+    assert.ok(!text.includes('Private'), command)
+    assert.ok(text.includes(`Codex asks to run a command: ${masked}\n`), command)
+  }
+  // A quote elsewhere in a command with an ordinary -p, or a quoted word after a flag that is no secret, changes nothing.
+  for (const command of ['mkdir -p build && echo "done"', 'find . -path "a b" -print', 'git commit -m "fix password reset"']) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
+    assert.ok(readFileSync(f.progress, 'utf8').includes(`Codex asks to run a command: ${command}\n`), command)
   }
 }))
 
