@@ -15,10 +15,9 @@ test('grok run nested in a window session never takes its queued answer', () => 
   f.writeWaitingBlock()
   const board = await f.startBoard()
   board.queue('m-nested', 'For the window')
-  // A `grok -p --resume` of the session started while its window is open: its shell's parent is that headless Grok, which
-  // Grok does not list.
-  const headless = await standIn(f)
-  const nested = await f.run('StopHold', {}, 9000, {}, { shell: true, shellParent: headless.pid })
+  // The session's window is listed (this test process stands in for it). A `grok -p --resume` of the session starts while it is
+  // open: a headless stand-in Grok, which Grok does not list, starts the hook's shell.
+  const nested = await f.run('StopHold', {}, 9000, {}, { grok: true, listed: false })
   assert.equal(nested.status, 0, nested.stderr)
   assert.equal(nested.stdout, '')
   assert.equal(looks(board), 0, 'the nested run asks the board nothing')
@@ -36,12 +35,12 @@ test('grok run nested in a window session leaves its saved ACK code', () => fixt
   const nonce = board.one('m-acked').nonce
   assert.deepEqual(savedClaims(f).map(one => one.id), ['m-acked'])
   // A nested run's Stop comes before the window's: its reply has no ACK line, and it must not spend the window's code.
-  const headless = await standIn(f)
-  const nested = await f.run('StopHold', { lastAssistantMessage: 'No acknowledgement.' }, 9000, {}, { shell: true, shellParent: headless.pid })
+  const nested = await f.run('StopHold', { lastAssistantMessage: 'No acknowledgement.' }, 9000, {}, { grok: true, listed: false })
   assert.equal(nested.stdout, '')
   assert.deepEqual(savedClaims(f).map(one => one.id), ['m-acked'])
   // The window's continuation Stop then acknowledges it.
-  await f.run('StopHold', { stopHookActive: true, lastAssistantMessage: `ACK ${nonce}\nBlue.` })
+  await f.run('StopHold', { stopHookActive: true, lastAssistantMessage: `ACK ${nonce}
+Blue.` })
   assert.equal(board.one('m-acked').status, 'acknowledged')
 }))
 
@@ -97,8 +96,8 @@ test('grok Stop whose window started after its shell takes nothing', () => fixtu
   assert.match(hookLog(f), /GROK_NOT_OWNER/)
 }))
 
-test('grok hook log keeps only the hold fixed codes', () => fixture(async f => {
-  // The board refuses the take with a code of its own, and the script writes a line that only looks like a code.
+test('grok hook log keeps only the hold fixed codes when the script exits 0', () => fixture(async f => {
+  // The board refuses the take with a code of its own, and the script writes a line that only looks like a code, then exits 0.
   const board = await f.startBoard({ onAction: action => action === 'mailbox-turn' ? { status: 500, body: { error: 'SYNTH_TURN_FAULT' } } : undefined })
   board.queue('m-refused-take')
   const stray = { worker: true, preload: `if (isScript) process.stderr.write('AGENT_BOARD_HOOK_CODE NOT_A_HOLD_CODE\\n(SYNTH_STRAY_CODE)\\n')` }
