@@ -1,6 +1,6 @@
 import { ZH_TW } from './i18n'
 import type { Strings } from './i18n'
-import { BOARD_RESTARTED, HOLDER_LOST, MOVED_ON, UNCONFIRMED, address, isEndedUncertain, isMailboxTarget } from './messaging'
+import { BOARD_RESTARTED, HOLDER_LOST, MOVED_ON, UNCONFIRMED, address, agentOf, isEndedUncertain, isMailboxTarget } from './messaging'
 import type { Message } from './messaging'
 import { relativeTime } from './view'
 
@@ -11,7 +11,7 @@ export type StatusState = typeof MESSAGE_STATES[number]
 export type StatusTone = 'wait' | 'done' | 'alert'
 export type MessageStatus = { state: StatusState; line: string; tone: StatusTone; updatedAt: number }
 export type StatusMessage = Pick<Message, 'id' | 'status' | 'error' | 'reply' | 'updated' | 'claimed' | 'target'>
-  & Partial<Pick<Message, 'hasAccepted' | 'line' | 'answers'>> & { isSurfaceLost?: boolean; wake?: 'sent' | 'failed' | 'started' | 'off' }
+  & Partial<Pick<Message, 'hasAccepted' | 'line' | 'answers' | 'to'>> & { isSurfaceLost?: boolean; isCliResume?: boolean; wake?: 'sent' | 'failed' | 'started' | 'off' }
 
 // A claim, and a message on a route that goes in now, read Unsure this long after their last event. A route that waits
 // for a step's end or a turn has no clock and shows its age (owner, #1843 answers 2 and 3).
@@ -30,7 +30,8 @@ const whenOf = (one: StatusMessage, s: Strings): string =>
   one.line === 'stepEnd' ? s.statusWhenStepEnd
     : one.line === 'afterWait' ? s.statusWhenAfterWait
       : one.line === 'chatOpen' ? s.statusWhenChatOpen
-        : one.line === 'reopen' ? s.statusWhenReopen
+        // An OpenClaw session (#2039) and a closed Codex terminal session (#2037) have no app to quit: the turn runs in the background.
+        : one.line === 'reopen' ? one.isCliResume === true || one.to !== undefined && agentOf(one.to) === 'openclaw' ? s.statusWhenBackground : s.statusWhenReopen
           : s.statusWhenNextTurn
 // The store takes the nonce ACK off a reply; a receipt kept from a version 1 store was acknowledged with the message id.
 // A reply of several lines reads as one.

@@ -2044,6 +2044,14 @@ test('a turn counts as work when it edited a file or ran a command', () => {
   expect(isWork(['Read', 'Bash'])).toBe(true)
 })
 
+test('a turn that ran one PowerShell command counts as work, as one Bash command does', () => {
+  // Claude Code on Windows runs commands with its PowerShell tool, so a turn that ran one command there is tracked too.
+  expect(isWork(['PowerShell'])).toBe(true)
+  expect(isWork(['Read', 'PowerShell'])).toBe(true)
+  expect(isWork(['Bash'])).toBe(true)
+  expect(isWork(['Read'])).toBe(false)
+})
+
 test('turn tools include Bash before a task notification in the same turn', () => {
   const messages = [
     { role: 'assistant' as const, text: '', toolUses: [{ tool: 'Bash', input: { run_in_background: true } }] },

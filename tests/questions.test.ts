@@ -1,8 +1,9 @@
 import { test, expect } from 'claude-code/testing'
 import { parseProgress } from '../hooks/parse'
 import { buildView } from '../hooks/view'
-import { acknowledgementKeys, archiveQuestionsKept, captureCovers, captureJson, compactQuestionsJson, copiesToKeep, emptyQuestions, isAskedBy, isContinuationTurn, isQuestionSnapshot, isTurnRecorded, isTornLedger, ledgerLeftovers, LEDGER_TEMP_MS, migratedAnswered, migrationKey, observeQuestions, ownQuestionsKey, parseCapture, parseQuestions, prunableCaptures, prunableProofs, questionFilesKey, questionStatsKey, questionScope, questionWords, questionsJson, refTasks, resolveQuestion, resolvedQuestionsToRetire, withCaptures } from '../hooks/questions'
-import type { QuestionAnswerEvidence, QuestionLedger } from '../hooks/questions'
+import { acknowledgementKeys, answeredToken, archiveQuestionsKept, captureCovers, captureJson, compactQuestionsJson, copiesToKeep, emptyQuestions, isAskedBy, isContinuationTurn, isQuestionSnapshot, isTurnRecorded, isTornLedger, ledgerLeftovers, LEDGER_TEMP_MS, migratedAnswered, migrationKey, observeQuestions, ownQuestionsKey, parseCapture, parseQuestions, prunableCaptures, prunableProofs, questionFilesKey, questionStatsKey, questionScope, questionWords, questionsJson, refTasks, resolveQuestion, resolvedQuestionsToRetire, withCaptures } from '../hooks/questions'
+import type { QuestionAnswerEvidence, QuestionLedger, QuestionRecord } from '../hooks/questions'
+import type { ProgressMirror } from '../types'
 import { edited, finished, held, ledgerOf, named, proof, question, reopened } from './fixtures/question-files'
 import { STRINGS } from '../hooks/strings'
 import { sha256 } from '../hooks/sha256'
@@ -1473,4 +1474,51 @@ test('observed questions keep the choices of an options line across block and re
   const dupDirObserved = observe(emptyQuestions(), duplicateDirBlock).ledger
   expect(view(dupDirObserved, duplicateDirBlock).waiting.map(item => item.options)).toEqual([['Alpha', 'Beta'], ['Red', 'Blue']])
   expect(view(dupDirObserved, duplicateDirBlock, [dupDirObserved.records[0]!.id]).waiting.map(item => item.options)).toEqual([['Red', 'Blue']])
+})
+
+// #2015: the token a board answer names, read from the ledger record's scope and producer, which never change once written,
+// and the full session id its source names, in own or block form (a pass rewrites the source, and a peer's pass can turn one
+// form into the other). Whether the question still waits is the mirror's to say, so no flag of the record is read.
+const ME = '2be48af2-6193-5040-aacc-e0546d6784f1'
+const OTHER = '2be48af2-ffff-4fff-8fff-ffffffffffff'
+const SHORT_SCOPE = JSON.stringify(['demo', 'claude', '2be48af2'])
+const FULL_SCOPE = JSON.stringify(['demo', 'claude', ME])
+const asSession = (): ProgressMirror => emptyMirror(ME, 'demo', NOW, '/demo', 'claude')
+const blockNaming = (resume: string | null): QuestionRecord['source'] => ({
+  kind: 'block', project: 'demo', task: 'Plan 1', context: '', text: 'Synthetic question 1?', agent: 'claude', session: '2be48af2',
+  data: JSON.stringify({ auto: { session: '2be48af2', agent: 'claude', state: 'waiting', updated: NOW, resume, dir: null, pr: null, ci: null }, steps: ['waiting'] }),
+})
+const ownNaming = (sessionId: string): QuestionRecord['source'] => ({ ...blockNaming(null)!, kind: 'own', data: JSON.stringify({ sessionId }) })
+const tokenOf = (over: Partial<QuestionRecord>, id = 'synthetic-id'): string | null =>
+  answeredToken(ledgerOf(question(1, { id, producer: 'synthetic-token', ...over })), id, asSession())
+
+test("a record under this session's full-id scope gives its token whatever its source holds", () => {
+  expect(tokenOf({ scope: FULL_SCOPE, source: undefined })).toBe('synthetic-token')
+  expect(tokenOf({ scope: FULL_SCOPE, source: blockNaming(OTHER) })).toBe('synthetic-token')
+  expect(tokenOf({ scope: FULL_SCOPE, source: { ...blockNaming(null)!, kind: 'manual', data: '{}' } })).toBe('synthetic-token')
+  expect(tokenOf({ scope: FULL_SCOPE, isUnresolved: false, isArchived: true, isWaiting: false, isPresent: false })).toBe('synthetic-token')
+})
+
+test("a short-scope record whose source names this session's full id, in own or block form, gives its token", () => {
+  expect(tokenOf({ scope: SHORT_SCOPE, source: blockNaming(ME) })).toBe('synthetic-token')
+  expect(tokenOf({ scope: SHORT_SCOPE, source: ownNaming(ME) })).toBe('synthetic-token')
+  expect(tokenOf({ scope: SHORT_SCOPE, source: { ...blockNaming(ME)!, kind: 'inbox' } })).toBeNull()
+})
+
+test('a record of another session whose id shares its first eight characters gives no token', () => {
+  expect(tokenOf({ scope: SHORT_SCOPE, source: blockNaming(OTHER) })).toBeNull()
+  expect(tokenOf({ scope: SHORT_SCOPE, source: ownNaming(OTHER) })).toBeNull()
+  expect(tokenOf({ scope: JSON.stringify(['demo', 'claude', OTHER]), source: blockNaming(OTHER) })).toBeNull()
+  expect(tokenOf({ scope: JSON.stringify(['demo', 'codex', ME]), source: blockNaming(ME) })).toBeNull()
+})
+
+test('a short-scope record whose source names no full id gives no token to a session that has one', () => {
+  expect(tokenOf({ scope: SHORT_SCOPE, source: blockNaming(null) })).toBeNull()
+  expect(tokenOf({ scope: SHORT_SCOPE, source: undefined })).toBeNull()
+})
+
+test('a record with no producer, or one the ledger does not hold, gives no token', () => {
+  expect(tokenOf({ scope: FULL_SCOPE, producer: '' })).toBeNull()
+  expect(tokenOf({ scope: FULL_SCOPE, producer: undefined })).toBeNull()
+  expect(answeredToken(ledgerOf(question(1, { id: 'synthetic-id', scope: FULL_SCOPE, producer: 'synthetic-token' })), 'synthetic-other-id', asSession())).toBeNull()
 })

@@ -9,6 +9,7 @@ import { STRINGS } from '../hooks/strings.ts'
 import type { CodexReport } from '../hooks/codex.ts'
 import type { Strings } from '../hooks/i18n.ts'
 import type { CodexMeta } from '../hooks/runs.ts'
+import { HOOK_CLAIM } from '../hooks/hook-safety.ts'
 import { hookMailbox } from './board-messaging.ts'
 import { antigravityInputIsIn, antigravityReplyFirstLines, antigravityTranscriptSize } from './antigravity-meta.ts'
 import { readSessionMeta } from './codex-history.ts'
@@ -129,6 +130,8 @@ export type TurnDelivery = {
   s: Strings
   // Antigravity's turn number for a turn start, from its turn log, sent with the take (#1396).
   seq?: number
+  // The hook worker accepts this run's hand-over after its own write to the agent (HOOK_ACCEPTS_ENV, #1886).
+  workerAccepts?: boolean
   // These stay in codex-local.ts, which owns the file lock, the deadline and the hash scheme;
   // importing them back would make the two files import each other.
   hash: (text: string) => string
@@ -138,11 +141,23 @@ export type TurnDelivery = {
   hereNames: (cwd: unknown) => string[]
 }
 
+// After the print: a worker that writes this run's output to the agent accepts the hand-over itself once that write
+// succeeded, so the run names the claim on stderr for it; without one, the run accepts here as before (#1886). True when the
+// acceptance was saved or handed to the worker.
+const acceptHandOver = async (mailbox: ReturnType<typeof hookMailbox>, workerAccepts: boolean | undefined, agent: string, session: string, message: { id: string; nonce: string }): Promise<boolean> => {
+  if (workerAccepts !== true) return mailbox.accept(agent, session, message.id, message.nonce, Date.now())
+  const line = `${HOOK_CLAIM} ${JSON.stringify({ agent, session, id: message.id, nonce: message.nonce })}\n`
+  try {
+    await new Promise<void>((done, fail) => process.stderr.write(line, error => error ? fail(error) : done()))
+    return true
+  } catch { return false }
+}
+
 // The live turn-start hand-over, moved out of codex-local.ts unchanged. Returns true when the
 // hook has already answered on stdout, so the caller must stop; false lets the caller carry on
 // with its own output.
 export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean> => {
-  const { mode, agent, event, session, report, raw, folder, base, progress, home, root, hookDeadline, s, seq, hash, readLocal, atomic, checkDeadline, hereNames } = delivery
+  const { mode, agent, event, session, report, raw, folder, base, progress, home, root, hookDeadline, s, seq, workerAccepts, hash, readLocal, atomic, checkDeadline, hereNames } = delivery
   // Only the live event has a host reading stdout. A queued event and recovery never claim.
   if (mode !== '--codex-report' && report !== undefined && hookDeadline - Date.now() >= 300) {
     let mailbox: ReturnType<typeof hookMailbox> | undefined
@@ -240,7 +255,7 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
         try { isSaved = saveAckClaims(files, [...readAckClaims(files, readLocal).filter(one => one.id !== message.id), { id: message.id, nonce: message.nonce }].slice(-ACK_CLAIMS_KEEP), atomic, checkDeadline) } catch {}
       }
       if (!isSaved) process.stderr.write(`${s.localAgentMailboxFailed('ACK_CLAIM_UNSAVED')}\n`)
-      try { await mailbox.accept(agent, session, message.id, message.nonce, Date.now()) } catch {}
+      try { await acceptHandOver(mailbox, workerAccepts, agent, session, message) } catch {}
       return true
     } else if (isTurnStart(agent, event)) {
       let message = null
@@ -287,7 +302,7 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
           saveAntigravityAckClaim(root, messages, owner, raw.transcriptPath, message.id, message.nonce, readLocal, atomic, checkDeadline, s,
             event === 'PreInvocation' && Number.isSafeInteger(raw.invocationNum) && (raw.invocationNum as number) > 0)
         }
-        if (hasWritten && message !== null) try { await mailbox?.accept(agent, session, message.id, message.nonce, Date.now()) } catch {}
+        if (hasWritten && message !== null && mailbox !== undefined) try { await acceptHandOver(mailbox, workerAccepts, agent, session, message) } catch {}
         if (hasWritten && pushResult.keys.length > 0) {
           try {
             const saved = readLocal(recordFile)
@@ -393,7 +408,7 @@ const hasWaitingQuestion = (progress: string, session: string, readLocal: (file:
 export const deliverAntigravityStopWait = async (
   delivery: Omit<TurnDelivery, 'mode' | 'agent' | 'event' | 'report' | 'folder' | 'base' | 'hereNames'>,
 ): Promise<boolean> => {
-  const { session, raw, progress, home, root, hookDeadline, s, hash, readLocal, atomic, checkDeadline } = delivery
+  const { session, raw, progress, home, root, hookDeadline, s, workerAccepts, hash, readLocal, atomic, checkDeadline } = delivery
   if (antigravitySurface(raw.transcriptPath, raw.artifactDirectoryPath) !== SURFACE_IDS.antigravityTui) return false
   const termination = raw.terminationReason
   if (termination !== undefined && termination !== '' && termination !== 'NO_TOOL_CALL') return false
@@ -422,7 +437,7 @@ export const deliverAntigravityStopWait = async (
     if (/^[0-9a-f]{6}$/.test(message.nonce)) saveAntigravityAckClaim(root, messages, owner, raw.transcriptPath, message.id, message.nonce, readLocal, atomic, checkDeadline, s)
     let isAccepted = false
     let acceptError: string | null = null
-    try { isAccepted = await mailbox.accept('antigravity', session, message.id, message.nonce, Date.now()) } catch (error) {
+    try { isAccepted = await acceptHandOver(mailbox, workerAccepts, 'antigravity', session, message) } catch (error) {
       acceptError = error instanceof Error && error.message ? error.message : 'MAILBOX_FAILED'
     }
     if (!isAccepted) reportMailbox(mailbox, acceptError ?? 'MAILBOX_FAILED', false)

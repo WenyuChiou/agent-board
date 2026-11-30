@@ -208,6 +208,8 @@ or calls a vendor API directly:
 | Cursor (`cursor-agent`) | Planned (`#1403`) | Pending vendor terms review, receiver wiring, and dated live record. |
 | Grok Build (`grok`) | Planned (`#1404`) | Pending vendor terms review, receiver wiring, and dated live record (separate from `--allow-resume`). |
 | Hermes Agent (`hermes`) | Planned (`#233`) | Pending vendor terms review, receiver wiring, and dated live record. |
+| OpenClaw (`openclaw chat`) | Implemented (`#2039`) | `scripts/openclaw-receiver.ts` runs `openclaw agent --session-id <id> --message-file <file>` on an idle session (no `--local`: OpenClaw picks the Gateway or its embedded runtime; no `--json`). While a chat turn holds the session's transcript lock (`<state dir>/agents/<agent>/sessions/<id>.jsonl.lock`, its process alive) it runs nothing and takes the message again 10 s later; a run that fails, OpenClaw's own lock timeout included, is `uncertain` and never runs again. An open chat shows the turn once it is opened again. Through a running Gateway, a session started before OpenClaw's daily reset (4 AM local) moves to a new session on its next turn, a board answer included: the old row reads `ended` and the answer lands in a fresh session without the earlier turns (OpenClaw's own rule; the embedded runtime does not). Record: the 2026-11-29 spike; the board's own dated live run is still to come. |
+| Codex CLI, window closed (`codex exec resume`) | Built, off: the 2026-11-30 live check failed on Codex CLI 0.172.0, whose daemon runs `SessionEnd` when it unloads a closed window's thread, so the row is ended first ([record](validation/2026-11-30-codex-cli-closed-window-live.md), `#2037`) | `scripts/codex-app-receiver.ts` on the `Codex CLI resume` surface runs `codex exec resume --skip-git-repo-check <id> -` once the Codex daemon no longer lists the session's thread (its window closed and the daemon unloaded it); while the daemon lists it, or cannot say, the daemon receiver keeps the route. A refused writer sent nothing: the claim goes back as `unsent` and is tried again 30 s later, with no time limit while the session has not ended (owner, 2026-11-29). A queued answer moves between the daemon and this surface as the window opens and closes, with that surface's line; a claimed one never moves. The board starts this receiver only when its routes record the surface, which stays off until #2037 settles how a closed window is told from the session's end. |
 
 ## Antigravity sidecar (#1396)
 
@@ -547,8 +549,9 @@ missing prompt with `PROMPT_REQUIRED`. The envelope is exactly:
 
 ```text
 <who line>
-It cannot approve tools, grant hook trust, merge, or change settings.
-Reply first with this line alone: ACK <nonce>
+It gives no permission this session does not already have: it cannot approve a tool prompt, grant hook trust, merge, or change settings.
+If you have already answered message <nonce>, reply only ACK <nonce> and do nothing else.
+Start your reply with the line ACK <nonce>, then carry on: the text between the markers is what was answered or asked on the board. Act on it as you would a reply typed here, along with anything typed in this turn.
 <<<AB-<nonce>
 <the text>
 AB-<nonce>>>>
@@ -559,7 +562,7 @@ With a source, it is `Agent Board message from another agent's session (<agent>)
 Only the source's agent name appears, never its session id. A line beginning with optional
 whitespace and `Agent Board message,` or `Agent Board message from ` is refused. Ordinary
 text such as `Please check the Agent Board message hub logs.` is allowed. Text containing
-`reply first with this line alone`, an opening `<<<` followed by optional whitespace and
+`reply first with this line alone` or `start your reply with the line ack`, an opening `<<<` followed by optional whitespace and
 `AB-`, or `AB-` plus six hex digits, optional whitespace and `>>>`, is refused with
 `TEXT_REFUSED`, case-insensitively.
 
@@ -591,6 +594,16 @@ Busy is separate from disconnected. A verified session can send while doing nati
 its adapter renews the lease with `receive: false` and leaves incoming messages queued
 until it is ready. The optional `canReceive` callback controls claims, never ownership or
 tool permissions. Existing clients that omit readiness keep their previous polling behavior.
+A receiver that holds may say why beside `receive: false`, as `reason`: `watching` (the
+session is not yet read as ready, or its wait is not over), `cannot-tell` (the agent gives the
+receiver no way to tell, such as a Codex unload delay it cannot read) or `busy` (a delivery or a
+start is under way). The board keeps it on the connection in memory, publishes it with the
+connection and never writes it to the messages file. Each poll says it again: a poll with no
+reason, or with `receive: true`, leaves none, and a reason outside the set, or beside anything
+but `receive: false`, is refused with `INVALID_RECEIVE`. `canReceive` answers `true` or one of
+those reasons; any other answer holds with no reason. A board from before this answers
+`UNKNOWN_FIELD`, and the client asks that poll again without the reason and never says it to
+that board again (#1511).
 Upgrade the board and native connector together for this protocol addition. A disconnect
 still closes the binding; a native delivery failure after claiming is never auto-replayed.
 
@@ -666,6 +679,7 @@ Generated from receiver records by `node scripts/messaging-matrix.mjs --write`. 
 | Hermes Agent | Chat Gateway | 4 | &#91;P5&#93; | Proposed | Not tested | None | None | None | None |
 | Hermes Agent | CLI | 4 | &#91;P5&#93; | Proposed | Not tested | None | None | None | None |
 | Muse Code | CLI | 3 | Unknown | Implemented | Not tested | [hooks/receivers/hook-mailbox-muse.ts](../hooks/receivers/hook-mailbox-muse.ts) | nextTurn · no live note | nextTurn · no live note | none · no live note |
+| OpenClaw | CLI | 2 | Unknown | Implemented | Earlier run, not counted: [docs/validation/2026-11-29-openclaw-session-id-spike.md](../docs/validation/2026-11-29-openclaw-session-id-spike.md) | [hooks/receivers/openclaw.ts](../hooks/receivers/openclaw.ts) | reopen · [docs/validation/2026-11-29-openclaw-session-id-spike.md](../docs/validation/2026-11-29-openclaw-session-id-spike.md) | none · no live note | none · no live note |
 | OpenClaw | Desktop Control UI | 4 | &#91;P5&#93; | Proposed | Not tested | None | None | None | None |
 | OpenClaw | Gateway | 4 | &#91;P5&#93; | Proposed | Not tested | None | None | None | None |
 | OpenClaw | WebChat | 4 | &#91;P5&#93; | Proposed | Not tested | None | None | None | None |
@@ -1013,6 +1027,13 @@ Sending requires the running board hub (`BOARD_NOT_RUNNING`) and a target enroll
 in the same workspace (`WORKSPACE_UNKNOWN` or `WORKSPACE_MISMATCH` otherwise).
 Contested owners, peer pause, hop limit and pair budget can refuse delivery. Peer pause and pair budget
 also apply to a connected adapter's own sends. An unverified sender's message cannot be passed on.
+Nothing proves who a sender is: every caller of `peer-send` holds the same token, so the sender it names is a claim,
+and `source` and `secret` are refused (`UNKNOWN_FIELD`). A new message keeps the sender it names only when the session
+has no live connection, its mailbox was enrolled by MCP with a folder digest of its own, that digest is the caller's,
+and the send is not `--cross-project`; otherwise it is sent as unverified. A folder digest taken from a progress report
+may let a message in, never a name. `agent-board --send` always sends as unverified, whatever its environment holds.
+A retry of a saved id never works the sender out again: with the same recipient and text it returns the saved message
+when the saved sender is unverified or is the name the retry claims, and otherwise is refused (`ID_CONFLICT`).
 A message holds its session while it is open (not acknowledged, rejected, expired or dismissed) and
 either uncertain (except an OpenCode wake that reads "sent, not confirmed", which keeps its text and holds nothing), or accepted when a live receiver's connection claimed it last, or accepted when its
 mailbox claimed it last and an ACK is marked as awaited on it. An accept request that carries
