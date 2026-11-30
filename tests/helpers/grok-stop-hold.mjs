@@ -27,13 +27,15 @@ export const tsMod = {
   ...await importTs('../../hooks/hook-safety.ts'),
   ...await importTs('../../scripts/board-messaging.ts'),
   ...await importTs('../../hooks/sha256.ts'),
+  ...await importTs('../../scripts/hook-delivery.ts'),
 }
 export const sleep = ms => new Promise(done => setTimeout(done, ms))
 // A stand-in for the shell Grok starts each hook in: it starts the worker with its own stdio and waits for it.
 const SHELL = "const c = require('node:child_process').spawn(process.execPath, JSON.parse(process.env.AGENT_BOARD_TEST_ARGV), { stdio: 'inherit', windowsHide: true }); c.on('exit', code => process.exit(code ?? 1))"
 // A stand-in Grok that starts the shell stand-in, so the chain Grok → shell → hook worker → board script is real.
+// The shell is detached, so it outlives this Grok as Grok's shells do (on Windows a child of a killed node process dies with it otherwise).
 // It enters its shell's row itself (`shellPid grokPid start`), from its own spawn, so the row is a record of who started the shell.
-const GROK = "const c = require('node:child_process').spawn(process.execPath, ['-e', process.env.AGENT_BOARD_TEST_SHELL], { stdio: 'inherit', windowsHide: true }); const t = process.env.AGENT_BOARD_TEST_PROCESS_TABLE; if (t) require('node:fs').appendFileSync(t, c.pid + ' ' + process.pid + ' ' + Date.now() + '\\n'); c.on('exit', code => process.exit(code ?? 1))"
+const GROK = "const c = require('node:child_process').spawn(process.execPath, ['-e', process.env.AGENT_BOARD_TEST_SHELL], { stdio: 'inherit', windowsHide: true, detached: true }); const t = process.env.AGENT_BOARD_TEST_PROCESS_TABLE; if (t) require('node:fs').appendFileSync(t, c.pid + ' ' + process.pid + ' ' + Date.now() + '\\n'); c.on('exit', code => process.exit(code ?? 1))"
 // A process that has ended, for a pid that names nothing alive.
 export const endedPid = async () => {
   const child = spawn(process.execPath, ['-e', ''], { stdio: 'ignore', windowsHide: true })

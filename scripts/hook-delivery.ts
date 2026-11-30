@@ -586,7 +586,7 @@ const shellRow = (shellPid: number): ShellRow | null => {
 // session started while its window is open included; `unknown` when the list or the row could not be read, or the hook worker
 // names no shell. Only `owner` and `windowless` take.
 type GrokGate = { kind: 'owner'; pid: number; shellStarted: number } | { kind: 'windowless' | 'notOwner' | 'unknown' }
-const grokGate = (session: string, home: string, readLocal: (file: string) => string | null, shellPid: number): GrokGate => {
+export const grokGate = (session: string, home: string, readLocal: (file: string) => string | null, shellPid: number): GrokGate => {
   if (!Number.isSafeInteger(shellPid) || shellPid <= 1) return { kind: 'unknown' }
   const listed = grokWindows(session, home, readLocal)
   if (listed === null) return { kind: 'unknown' }
