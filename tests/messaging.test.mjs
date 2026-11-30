@@ -8019,18 +8019,74 @@ test('a daemon that does not unload a thread after its last client is read as no
   } finally { await receiver.close() }
 }))
 
-test('a Codex daemon too old to unload a thread says cannot-tell on every poll while its message stays queued (#1511)', () => codexFixture(async (board, dir) => {
-  // A daemon from before thread_unload_delay_secs: the receiver has no way to tell a person on the thread.
-  const daemon = codexDaemon(dir, { userAgent: 'codex_cli_rs/0.160.0 (synthetic)' })
-  const receiver = codexReceiver(board, daemon)
+// Codex 0.167.0 names no unload delay, and the receiver then never delivers: the card says to update it, and names the version
+// it needs (#2038). One that names no version is read the same way. A 0.169.0 that holds for another reason keeps cannot-tell.
+test('a Codex daemon older than 0.169.0, or one that names no version, says needs-update on every poll and its card says to update Codex (#2038)', async () => {
+  const update = EN.serveHoldNeedsUpdate('Codex', '0.169.0')
+  for (const [userAgent, reason, line] of [['codex_cli_rs/0.167.0 (synthetic)', 'needs-update', update], ['codex_cli_rs (synthetic)', 'needs-update', update], ['codex_cli_rs/0.169.0 (synthetic)', 'cannot-tell', `${EN.serveHoldCannotTell('Codex')} ${EN.serveHoldMayJoin}`]]) {
+    await codexFixture(async (board, dir) => {
+      // The 0.169.0 daemon refuses config/read, so it too holds the message: only for a reason other than its version.
+      const configFaults = join(dir, 'config-faults')
+      writeFileSync(configFaults, '')
+      const daemon = codexDaemon(dir, { userAgent, configFaults })
+      const receiver = codexReceiver(board, daemon)
+      try {
+        const connection = await codexConnection(board)
+        assert.equal(await codexSend(board, connection), 200)
+        // Each poll renews the lease: from the first that gives the reason, three renewals in a row, and every one says it again.
+        await reasonOnEveryPoll(board, connection.id, reason)
+        assert.deepEqual([(await codexMessage(board, 'AB-CX-001')).status, codexStarts(daemon)], ['queued', 0], userAgent)
+        assert.equal((await board.call('/api/board')).body.model.asks.find(one => one.delivery?.id === connection.id)?.lineText, line, userAgent)
+      } finally { await receiver.close() }
+    })
+  }
+  // In every board language the update line names the version and is not the cannot-tell line.
+  for (const s of [EN, ZH_TW, ZH_CN]) {
+    const words = s.serveHoldNeedsUpdate('Codex', '0.169.0')
+    assert.ok(words.includes('0.169.0') && words.includes('Codex') && words !== s.serveHoldCannotTell('Codex'), words)
+  }
+})
+
+test('the receiver\'s hold reasons are the board\'s, and the version a Codex daemon needs is the one the card names (#2038)', async () => {
+  const board = await import('../hooks/messaging.ts')
+  const client = await import('../scripts/message-client.mjs')
+  const receiver = await import('../scripts/codex-receiver.mjs')
+  assert.deepEqual(client.HOLD_REASONS, [...board.HOLD_REASONS])
+  assert.ok(board.HOLD_REASONS.includes('needs-update'))
+  assert.equal(receiver.MIN_DAEMON_VERSION, board.CODEX_LEAST_VERSION)
+  assert.equal(board.CODEX_LEAST_VERSION, '0.169.0')
+  // What the doctor and setup read from the daemon's answer to initialize: its version, or null when it names none.
+  assert.deepEqual(['codex_cli_rs/0.167.0 (synthetic)', 'codex_cli_rs/0.169.0', 'codex_cli_rs', '', undefined].map(userAgent => receiver.daemonVersionOf({ userAgent })), ['0.167.0', '0.169.0', null, null, null])
+})
+
+// The doctor's and setup's daemon read gives up after readyMs in all (#2038, codex_915): a proxy whose handshake and initialize
+// answer each come within it, but not together, is not waited on for both.
+test('the doctor\'s read of the running Codex daemon gives up after its limit in all, not after the limit for each step (#2038)', async () => {
+  const receiver = await import('../scripts/codex-receiver.mjs')
+  const dir = mkdtempSync(join(tmpdir(), 'codex-daemon-limit-'))
   try {
-    const connection = await codexConnection(board)
-    assert.equal(await codexSend(board, connection), 200)
-    // Each poll renews the lease: from the first that says cannot-tell, three renewals in a row, and every one says it again.
-    await reasonOnEveryPoll(board, connection.id, 'cannot-tell')
-    assert.deepEqual([(await codexMessage(board, 'AB-CX-001')).status, codexStarts(daemon)], ['queued', 0])
-  } finally { await receiver.close() }
-}))
+    const mock = join(dir, 'slow-proxy.mjs'), pids = join(dir, 'pids.log')
+    const helper = new URL('./helpers/ws-proxy-mock.mjs', import.meta.url).href
+    // Each step waits `step` ms: the upgrade request reaches the proxy late, so its upgrade is late, and initialize is answered late.
+    writeFileSync(mock, `import { appendFileSync } from 'node:fs'
+import { PassThrough } from 'node:stream'
+import { serveWebSocketProxy } from ${JSON.stringify(helper)}
+const step = Number(process.env.SLOW_PROXY_STEP)
+const input = new PassThrough()
+let isFirst = true
+process.stdin.on('data', chunk => { if (isFirst) { isFirst = false; setTimeout(() => input.write(chunk), step) } else input.write(chunk) })
+appendFileSync(${JSON.stringify(pids)}, process.pid + '\\n')
+serveWebSocketProxy({ input, onMessage: (value, emit) => { if (value.method === 'initialize') setTimeout(() => emit({ id: value.id, result: { userAgent: 'codex_cli_rs/0.172.0 (synthetic)' } }), step) } })
+`)
+    const read = step => receiver.readDaemonVersion({ executable: mock, env: { ...process.env, SLOW_PROXY_STEP: String(step) }, readyMs: 1000 })
+    // Steps well within the limit together: the version is read.
+    assert.equal(await read(50), '0.172.0')
+    // Each 650 ms step is within the 1000 ms limit, but the two are not: the read gives up, near the limit, and ends the proxy.
+    assert.equal(await read(650), undefined)
+    const alive = pid => { try { process.kill(pid, 0); return true } catch { return false } }
+    await waitFor(() => readFileSync(pids, 'utf8').split('\n').filter(Boolean).map(Number).every(pid => !alive(pid)))
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
 
 test('the Codex receiver never contests a session someone else holds, and joins once it is gone', () => codexFixture(async (board, dir) => {
   const daemon = codexDaemon(dir, {})

@@ -8,8 +8,11 @@ export type Origin = 'local'
 // busySeq: the highest turn number an Antigravity mailbox's turn-start hook sent with its take (#1396).
 // Why a live receiver holds its messages, as its last poll said (#1511): watching (the thread is not yet read idle with a person
 // on it, or its wait is not over), cannot-tell (the agent gives the receiver no way to tell, such as an unload delay it cannot
-// read) or busy (a delivery or a start is under way). Kept in memory with the connection only, never in the messages file.
-export const HOLD_REASONS = ['watching', 'cannot-tell', 'busy'] as const
+// read), busy (a delivery or a start is under way) or needs-update (a Codex older than CODEX_LEAST_VERSION, or one that names no
+// version, which the receiver never delivers to; #2038). Kept in memory with the connection only, never in the messages file.
+export const HOLD_REASONS = ['watching', 'cannot-tell', 'busy', 'needs-update'] as const
+// The oldest Codex whose daemon the receiver delivers to (MIN_DAEMON in scripts/codex-receiver.mjs; a test pins the two together).
+export const CODEX_LEAST_VERSION = '0.169.0'
 export type HoldReason = typeof HOLD_REASONS[number]
 export type Connection = { id: string; agent: string; session: string; surface: string; turn: string; scope?: 'turn' | 'session' | 'mailbox'; expires: number; contested?: boolean; origin?: Origin; folderDigest?: string; mcpOwner?: string; mcpLeaseUntil?: number; hostTurn?: string; busySeq?: number; reason?: HoldReason }
 export type Message = {
