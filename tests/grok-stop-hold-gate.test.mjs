@@ -35,8 +35,13 @@ test('grok run nested in a window session leaves its saved ACK code', () => fixt
   const nonce = board.one('m-acked').nonce
   assert.deepEqual(savedClaims(f).map(one => one.id), ['m-acked'])
   // A nested run's Stop comes before the window's: its reply has no ACK line, and it must not spend the window's code.
+  const calls = board.calls.length
   const nested = await f.run('StopHold', { lastAssistantMessage: 'No acknowledgement.' }, 9000, {}, { grok: true, listed: false })
   assert.equal(nested.stdout, '')
+  // `notOwner`, not `unknown`; and the board is not called at all, so there is no ACK pass.
+  assert.match(hookLog(f), /GROK_NOT_OWNER/)
+  assert.doesNotMatch(hookLog(f), /GROK_OWNER_UNKNOWN/)
+  assert.equal(board.calls.length, calls)
   assert.deepEqual(savedClaims(f).map(one => one.id), ['m-acked'])
   // The window's continuation Stop then acknowledges it.
   await f.run('StopHold', { stopHookActive: true, lastAssistantMessage: `ACK ${nonce}
@@ -63,6 +68,7 @@ test('grok Stop whose shell has gone takes nothing', () => fixture(async f => {
   const res = await f.run('StopHold', {}, 6000, { AGENT_BOARD_HOOK_PARENT: String(await endedPid()) })
   assert.equal(res.status, 0, res.stderr)
   assert.equal(res.stdout, '')
+  assert.doesNotMatch(res.stderr, /AGENT_BOARD_HOOK_CODE/)
   assert.equal(looks(board), 0)
   assert.equal(board.one('m-shell-gone').status, 'queued')
 }))
@@ -151,6 +157,9 @@ test('grok Stop whose Grok ended before the gate takes nothing', () => fixture(a
   assert.equal(looks(board) - before, 0, 'the board is asked nothing')
   assert.equal(board.one('m-waiting').status, 'queued')
   assert.deepEqual(savedClaims(f).map(one => one.id), ['m-first'])
+  // The Grok that ended is a window that is not the shell's parent (`notOwner`), not a list or a row that could not be read.
+  assert.match(hookLog(f), /GROK_NOT_OWNER/)
+  assert.doesNotMatch(hookLog(f), /GROK_OWNER_UNKNOWN/)
 }))
 
 test('grok Stop with no window listed and no row for its shell takes nothing', () => fixture(async f => {
@@ -199,7 +208,10 @@ test('grok hook log keeps no reason from a failed exit of a hold', () => fixture
   assert.doesNotMatch(hookLog(f), /SYNTH_STRAY_CODE/)
   const block = await f.run('StopHold', { lastAssistantMessage: 'Done.' }, 6000, {}, late)
   assert.equal(JSON.parse(block.stdout.trim()).decision, 'block')
-  assert.equal(hookLog(f).split('\n').filter(line => line.includes('REPORTER_FAILED')).length, 2)
+  // Each of the two lines ends with the bare code: nothing follows it.
+  const failed = hookLog(f).split(String.fromCharCode(10)).filter(line => line.includes('REPORTER_FAILED'))
+  assert.equal(failed.length, 2)
+  for (const line of failed) assert.match(line, /REPORTER_FAILED$/)
   assert.doesNotMatch(hookLog(f), /SYNTH_STRAY_CODE/)
 }))
 
@@ -237,6 +249,10 @@ test('grok gate decides each combination of list, row and parent', () => fixture
       ['entry with a negative pid', gate(ok, [{ session_id: session, pid: -5 }]), { kind: 'unknown' }],
       ['entry with a fractional pid', gate(ok, [{ session_id: session, pid: 1.5 }]), { kind: 'unknown' }],
       ['entry with no session id', gate(ok, [{ pid: alive }]), { kind: 'unknown' }],
+      ['entry with a blank session id', gate(ok, [{ session_id: '', pid: alive }]), { kind: 'unknown' }],
+      ['entry with a session id of spaces', gate(ok, [{ session_id: '   ', pid: alive }]), { kind: 'unknown' }],
+      ['entry with the session id and a space each side', gate(ok, [{ session_id: ` ${session} `, pid: alive }]), { kind: 'unknown' }],
+      ['a blank session id beside the readable entry', gate(ok, [...listed, { session_id: '', pid: alive }]), { kind: 'unknown' }],
       ['an unreadable entry beside the readable one', gate(ok, [...listed, { session_id: session }]), { kind: 'unknown' }],
       ['another session entry with no pid', gate(ok, [{ session_id: 'another-session' }]), { kind: 'windowless' }],
       ['another session entry with a text pid', gate(ok, [{ session_id: 'another-session', pid: 'x' }]), { kind: 'windowless' }],
@@ -251,6 +267,7 @@ test('grok gate decides each combination of list, row and parent', () => fixture
       ['parent listed, started with the shell (the equal tie)', gate([[shell, alive, T], [alive, 1, T]], listed), owner],
       ['parent listed, started after the shell', gate([[shell, alive, T], [alive, 1, T + 1000]], listed), { kind: 'notOwner' }],
       ['parent listed, its start not read', gate([[shell, alive, T], [alive, 1]], listed), { kind: 'unknown' }],
+      ['parent listed, shell start not read', gate([[shell, alive], [alive, 1, T - 1000]], listed), { kind: 'unknown' }],
       ['parent not listed, another window listed', gate(gone, listed), { kind: 'notOwner' }],
     ]
     // One line of text per case, so a failure names each case that differs.

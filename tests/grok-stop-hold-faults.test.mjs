@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { session, tsMod, sleep, fixture, claimsFile, savedClaims, holding, unlinkFails, endedPid, standIn, killed, hookLog, looks } from './helpers/grok-stop-hold.mjs'
+import { session, tsMod, sleep, fixture, claimsFile, savedClaims, holding, unlinkFails, endedPid, standIn, killed, hookLog, looks, readLog, polls } from './helpers/grok-stop-hold.mjs'
 
 // Grok Build's Stop hold (#1404): restarts, killed hooks, a refused acceptance, saved ACK codes, and where a hold ends: Grok's
 // list of open windows, a Grok that has gone, /quit and a late start. Which Grok may take at all: tests/grok-stop-hold-gate.test.mjs.
@@ -170,6 +170,11 @@ test('grok acceptance the board refuses is reported', () => fixture(async f => {
   // Grok has the answer but the board did not record the hand-over, so it reads Unsure after its lease: the worker logs why.
   assert.match(hookLog(f), /HOOK_ACCEPT_FAILED/)
   assert.notEqual(board.one('m-refused').status, 'accepted')
+  // The lease then runs out: the card reads Unsure (HOLDER_LOST), and it is never handed out again.
+  const pruned = tsMod.pruneMessages(board.store, Date.now() + tsMod.MAILBOX_LEASE_MS)
+  const refused = pruned.messages.find(one => one.id === 'm-refused')
+  assert.deepEqual([refused.status, refused.error], ['uncertain', 'HOLDER_LOST'])
+  assert.equal(tsMod.takeMailboxMessage(pruned, 'grok', session, 'CLI', Date.now() + 2 * tsMod.MAILBOX_LEASE_MS, 43_200_000, '444444', 'd1b2c3d4e5f6').message, null)
 }))
 
 test('grok session-end Stop keeps a queued answer', () => fixture(async f => {
@@ -314,19 +319,21 @@ test('grok hold whose shell started late ends before Grok stops it', () => fixtu
 test('grok hold ends after three polls in a row that cannot read its row', () => fixture(async f => {
   f.writeWaitingBlock()
   const board = await f.startBoard()
-  const poll = 700
-  const hold = f.run('StopHold', {}, 12000, { AGENT_BOARD_GROK_HOLD_POLL_MS: String(poll) })
-  const exited = hold.then(res => ({ res, at: Date.now() }))
+  const hold = f.run('StopHold', {}, 12000, { AGENT_BOARD_GROK_HOLD_POLL_MS: '700', ...readLog(f) })
   await holding(board)
-  // progress.md cannot be read from the board's next look on (a folder stands where it was): the next three polls each miss.
+  // progress.md cannot be read from the board's next look on (a folder stands where it was): the next polls each miss.
   await board.atLook(() => { rmSync(f.progress); mkdirSync(f.progress) })
-  const gone = Date.now(), lookedAt = looks(board)
-  await sleep(2.5 * poll)
-  assert.equal(hold.child.exitCode, null, 'two polls that cannot read the row do not end it')
-  const { res, at } = await exited
+  const lookedAt = looks(board)
+  const res = await hold
   assert.equal(res.status, 0, res.stderr)
   assert.equal(res.stdout, '')
-  assert.ok(at - gone < 4 * poll + 500, `ended ${at - gone} ms after the row went: by the third miss, not the deadline`)
+  // Exactly three polls could not read the row, the last three polls there were, and every other poll read it: the hold ended by
+  // its third miss, not its second or its fourth, and not at its deadline.
+  const all = polls(f)
+  const failed = all.filter(one => one.row !== 'ok')
+  assert.equal(failed.length, 3)
+  assert.deepEqual(all.slice(-3), failed)
+  assert.ok(all.slice(0, -3).length >= 1 && all.slice(0, -3).every(one => one.row === 'ok'))
   // A poll that cannot read the row takes nothing: no look after the one that found it gone.
   assert.equal(looks(board), lookedAt)
   board.queue('m-miss')
