@@ -78,6 +78,32 @@ test('#1579 while the message from the card is being taken, the page says why th
   assert.ok(!page.text().includes(EN.boardQueuedCount(1)), page.text())
 })
 
+test('#1579 a picked answer whose receipt is acknowledged stays answered while the session works on it', async () => {
+  const model = modelOf([])
+  assert.equal(model.asks.length, 1)
+  const page = await pageDom(servePage(EN, 'synthetic'), model, async () => ({ ok: true, json: async () => ({ ok: true }) }))
+  page.cards().flatMap(card => page.buttons(card)).find(one => one.textContent === 'Port 3000').click()
+  page.cards().flatMap(card => page.buttons(card)).find(one => one.textContent === '↑').click()
+  await page.flush()
+  assert.equal(page.requests.length, 1)
+  assert.equal(page.requests[0].body.text, 'Port 3000')
+  const id = page.requests[0].body.id
+  const sent = queueMessage({ messages: [] }, { id, target: connection.id, turn: connection.turn, text: 'Port 3000', answers: model.asks[0].questionId }, 'board', connection, now).state
+  const claimed = claimMessages(sent, connection, now + 1, 'abcdef').state
+  const accepted = messageReceipt(claimed, connection, { id, nonce: 'abcdef', status: 'accepted' }, now + 2)
+  const acknowledged = messageReceipt(accepted, connection, { id, nonce: 'abcdef', status: 'acknowledged', reply: 'ACK abcdef' }, now + 3)
+  // The session is still working on the answer it took: the question is open, but the message is no longer on its way.
+  const after = modelOf(acknowledged.messages, 'working')
+  assert.deepEqual(after.view.needs.handled, [])
+  await page.redraw(after)
+  // The card does not offer the answers again: the person already picked one and the agent is working on it.
+  const labels = visibleLabels(page)
+  assert.ok(!labels.includes('Port 3000') && !labels.includes('8080'), labels.join(' | '))
+  // Already answered, hide is put forward in the receipt box, as on the merge base.
+  const receiptHide = page.cards().flatMap(card => page.buttons(card)).filter(one => one.textContent === EN.answeredHide && shown(page, one) && one.parentNode?.parentNode?.className === 'receipt-box')
+  assert.equal(receiptHide.length, 1)
+})
+
 test('#1579 a message whose POST replies never arrive still offers its answers again once its receipt is acknowledged', async () => {
   const model = modelOf([])
   assert.equal(model.asks.length, 1)
