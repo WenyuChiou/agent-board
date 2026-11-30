@@ -1678,7 +1678,7 @@ export const LINES = [
 "      return true;",
 "    }",
 "    if (mode === \"--agent-status\" && agent === \"grok\" && current !== undefined && flag(\"--event\") === \"StopHold\") {",
-"      await deliverGrokStopHold({ session: current.session, raw, progress, home, root, hookDeadline, s, workerAccepts, hash: hash2, readLocal: readLocal2, atomic: atomic2, checkDeadline });",
+"      await deliverGrokStopHold({ session: current.session, raw, progress, home, root, hookDeadline, hookStarted: started, s, workerAccepts, hash: hash2, readLocal: readLocal2, atomic: atomic2, checkDeadline });",
 "      return true;",
 "    }",
 "    if (mode === \"--agent-status\" && agent === \"antigravity\" && planInput === undefined && current !== undefined)",

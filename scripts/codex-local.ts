@@ -1641,7 +1641,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     }
     // Grok's Stop hold (#1404): a second Stop command of the same hook list; it writes no row, the reporter before it did.
     if (mode === '--agent-status' && agent === 'grok' && current !== undefined && flag('--event') === 'StopHold') {
-      await deliverGrokStopHold({ session: current.session, raw, progress, home, root, hookDeadline, s, workerAccepts, hash, readLocal, atomic, checkDeadline })
+      await deliverGrokStopHold({ session: current.session, raw, progress, home, root, hookDeadline, hookStarted: started, s, workerAccepts, hash, readLocal, atomic, checkDeadline })
       return true
     }
     if (mode === '--agent-status' && agent === 'antigravity' && planInput === undefined && current !== undefined) await bringMarkedReport(current.session)

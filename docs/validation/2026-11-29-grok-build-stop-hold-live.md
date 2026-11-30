@@ -1,6 +1,6 @@
 # Grok Build Stop hold: probe and live check
 
-Date: 2026-11-29. Part of #1404 (owner decision: long hold plus the floor; case table rows 1-24).
+Date: 2026-11-29. Part of #1404 (owner decision: long hold plus the floor; case table rows 1-30).
 
 ## What was checked
 
@@ -27,7 +27,7 @@ session's next `end_turn` Stop (the floor).
 | P5 | Blocking again and again | The 8th block is honoured, then Grok says the limit is reached and fires no further `Stop` for that turn. |
 | P6 | Typing while a hook holds | Enter queues the typed prompt. Ctrl+C kills the hook; the session lives and the queued prompt runs. |
 | P7 | `/quit` while a hook holds | Runs at once, kills the hook, fires a shutdown `Stop` (also killed) and leaves Grok's active-session list empty. |
-| P8 | Who starts a hook, and Grok's list of open windows | Grok runs each hook command through `powershell.exe`, so the board script's parent is the board's hook worker and its parent the shell, neither of which ends with Grok. Hook env carries `GROK_HOME`, `GROK_HOOK_EVENT`, `GROK_HOOK_NAME`, `GROK_SESSION_ID` and `GROK_WORKSPACE_ROOT`. `$GROK_HOME/active_sessions.json` lists each open interactive window as `session_id`, `pid` (Grok's own process), `cwd` and `opened_at`; a `-p` run is not listed, and after `/quit` the list is `[]`. The hold waits only while that entry is there and its process lives. |
+| P8 | Who starts a hook, and Grok's list of open windows | Grok runs each hook command through `powershell.exe`, so the board script's parent is the board's hook worker and its parent the shell, neither of which ends with Grok. Hook env carries `GROK_HOME`, `GROK_HOOK_EVENT`, `GROK_HOOK_NAME`, `GROK_SESSION_ID` and `GROK_WORKSPACE_ROOT`. `$GROK_HOME/active_sessions.json` lists each open interactive window as `session_id`, `pid` (Grok's own process), `cwd` and `opened_at`; a `-p` run is not listed, and after `/quit` the list is `[]`. At its start the hold notes the live windows listed for its session and waits only while each is still listed and its process lives; the hook worker also passes it the shell's pid, and it ends once that shell is gone. |
 
 ## Live runs on the branch build
 
@@ -43,5 +43,8 @@ No hook error was logged during the runs.
 ## Not checked live
 
 Covered by `tests/grok-stop-hold.test.mjs` and `tests/grok-stop-hold-faults.test.mjs` only: a claim lost to a board restart, a hook killed between the block and
-the acceptance, two holds on one session, the hold's deadline, a Grok process that ends while its hook's shell lives, a code saved by another hold during an ACK pass, and the 8-block cap with the hold itself (P5 used a
-probe hook). Rows 21-22 (an ended session) are a later pull request, after #2044.
+the acceptance, two holds on one session, the hold's deadline and a late shell start, a Grok process that ends while its hook's shell lives, a hook shell that
+is stopped while its worker lives, a window that leaves Grok's list while another stays, a board whose lock cannot be read for a check or two, a row that
+stops waiting, a refused acceptance, a code saved by another hold during an ACK pass, and the 8-block cap with the hold itself (P5 used a probe hook). What Grok
+does with a prompt queued during a hold after a board answer (P6 checked it after Ctrl+C) is not checked. Rows 21-22 of #1404 (an ended session) are a later
+pull request, after #2044.

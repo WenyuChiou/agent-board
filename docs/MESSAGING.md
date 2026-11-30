@@ -702,7 +702,7 @@ This table is written by hand and covers progress reporting too. Its runs have n
 | Gemini CLI (retired) | No longer offered by setup; Google's CLI is Antigravity CLI. An install from an earlier release still reports | The board no longer routes messages to it; its card offers Copy |
 | OpenCode | Independent setup, session-context progress tool and plugin events | Its plugin receives in the session (#724). The later terminal run of a board send has its own record, in the matrix above |
 | OpenClaw | Independent metadata lifecycle plugin and native skill; separate optional Claude reporter | Its native session tools are not yet integrated into this hub; no real bidirectional acceptance |
-| Grok Build | Existing reporter hooks; optional legacy resume requires `--allow-resume` | No live receiving adapter acceptance |
+| Grok Build | Existing reporter hooks and the Stop hold (`#1404`); optional legacy resume requires `--allow-resume` | The CLI's Stop hold has its own record, in the matrix above; the resume of an ended session is not built yet |
 | DeepSeek Harness | Independent Cordis lifecycle plugin and native skill | Generic client contract checked; no DeepSeek-native receiver or model ACK acceptance |
 | dot / other UIs | Explicit progress relay where documented | No native receiving connector or real ACK established |
 
