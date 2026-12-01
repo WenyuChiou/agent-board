@@ -223,7 +223,8 @@ const LOG_TAIL = 64
 const LOG_PREFIX = String.raw`^[IWEF]\d{4} \d{2}:\d{2}:\d{2}\.\d+ +\d+ [\w.-]+:\d+\] `
 // A look's answer: whether the turn was taken, or null when the log cannot tell (the hold then ends).
 export type AntigravityLogWatch = () => boolean | null
-// null when the id is not a plain id or the log is not there as a plain file, so there is nothing to watch.
+// null when the id is not a plain id or there is no log, so there is nothing to watch (the hook then works as before the
+// watch). A log that is there but cannot be read as a plain file gives a watch whose every look cannot tell.
 export const antigravityLogWatch = (transcriptPath: unknown, home: string, conversationId: string): AntigravityLogWatch | null => {
   if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(conversationId)) return null
   const fromPath = clientLocationFromPath(transcriptPath)
@@ -236,7 +237,8 @@ export const antigravityLogWatch = (transcriptPath: unknown, home: string, conve
       if (!lstatSync(file).isFile()) return null
       fd = openSync(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0))
       const stat = fstatSync(fd)
-      return stat.isFile() ? each(fd, { size: stat.size, identity: `${stat.dev}:${stat.ino}:${stat.birthtimeMs}` }) : null
+      // Not the birth time: where a system has none, Node may give the last change time, which every write moves.
+      return stat.isFile() ? each(fd, { size: stat.size, identity: `${stat.dev}:${stat.ino}` }) : null
     } catch { return null } finally { if (fd !== undefined) try { closeSync(fd) } catch {} }
   }
   const readAt = (fd: number, at: number, length: number): string => {
@@ -248,14 +250,22 @@ export const antigravityLogWatch = (transcriptPath: unknown, home: string, conve
   let isCut = false
   let tail = ''
   let identity = ''
-  if (readFrom((fd, stat) => {
-    offset = stat.size
+  const isStarted = readFrom((fd, stat) => {
     identity = stat.identity
+    // A watch that starts inside a line agy is still writing reads that line from its start, so a cancel written as the hook
+    // starts is read whole and the end of another line is never read as one; a line longer than agy's lines is skipped.
+    const back = readAt(fd, Math.max(0, stat.size - LOG_LINE_MAX), Math.min(stat.size, LOG_LINE_MAX))
+    const lineStart = back.lastIndexOf('\n') + 1
+    offset = stat.size - back.length + lineStart
+    if (lineStart === 0 && back.length < stat.size) { offset = stat.size; isCut = true }
     tail = readAt(fd, Math.max(0, offset - LOG_TAIL), Math.min(offset, LOG_TAIL))
-    // A watch that starts inside a line reads the rest of that line as not one of agy's.
-    isCut = offset > 0 && !tail.endsWith('\n')
     return false
-  }) === null) return null
+  }) !== null
+  if (!isStarted) {
+    let isThere = true
+    try { lstatSync(file) } catch (error) { isThere = (error as NodeJS.ErrnoException).code !== 'ENOENT' }
+    return isThere ? () => null : null
+  }
   return () => readFrom((fd, stat) => {
     if (stat.identity !== identity || stat.size < offset) return null
     if (tail !== '' && readAt(fd, offset - tail.length, tail.length) !== tail) return null

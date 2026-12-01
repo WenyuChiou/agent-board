@@ -541,7 +541,7 @@ export const deliverAntigravityStopWait = async (
   reportMailbox(immediateBox, immediateError)
   if (immediate !== null && immediateBox !== undefined) {
     // An answer queued before the turn ended, claimed as the person took the turn, or when agy's log can no longer say: it
-    // waits for the next turn. With no log to watch from the start, the answer is handed over as before.
+    // waits for the next turn. With no log there at all, the answer is handed over as before.
     if (logWatch !== null && logWatch() !== false) {
       await giveBack(immediateBox)
       return false
