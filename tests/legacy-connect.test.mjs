@@ -7,6 +7,7 @@ import { dirname, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import assert from 'node:assert/strict'
 import { test as nodeTest } from 'node:test'
+import { registerHooks } from 'node:module'
 import { pathToFileURL } from 'node:url'
 import { RELEASE_0_20_5 } from './fixtures/released.ts'
 import { bundleFromDir, bundleFromRef } from '../scripts/bundle-text.mjs'
@@ -1757,4 +1758,66 @@ test('antigravity connect: the legacy connector writes the Antigravity report ho
   assert.equal(removed['agent-board'], undefined)
   assert.deepEqual(removed['someone-else'], foreign['someone-else'])
   assert.ok(!existsSync(worker))
+}))
+
+// The connector's Codex hooks must hand a queued board message over at the turn start, as setup's do (#1838).
+const importTs = async path => {
+  const resolver = registerHooks({ resolve(specifier, context, next) {
+    try { return next(specifier, context) } catch (error) {
+      if (error.code !== 'ERR_MODULE_NOT_FOUND' || !specifier.startsWith('.')) throw error
+      return next(`${specifier}.ts`, context)
+    }
+  } })
+  try { return await import(path) } finally { resolver.deregister() }
+}
+
+test('a connector-wired Codex home hands a queued message over at its next turn start', () => fixture(async f => {
+  const session = 'synthetic-codex-connector-session'
+  const text = 'Synthetic connector hand-over text'
+  f.run(f.request('connect'))
+  const hooks = JSON.parse(readFileSync(f.config, 'utf8')).hooks
+  const commandOf = event => hooks[event].flatMap(group => group.hooks).map(hook => hook.command).find(command => command !== 'foreign-command')
+  const prompt = commandOf('UserPromptSubmit')
+  assert.ok(prompt, 'the connector wrote a UserPromptSubmit hook')
+
+  const { defaultMessagesDirectory } = await importTs('../scripts/runtime-folder.ts')
+  const { enrollMailbox } = await importTs('../hooks/hook-messages.ts')
+  const { queueMessage } = await importTs('../hooks/messaging.ts')
+  const env = {
+    ...process.env, HOME: f.home, USERPROFILE: f.home, LANG: 'en', CI: '1', NO_COLOR: '1', AGENT_BOARD_SETUP_COMMAND: '',
+    AGENT_BOARD_TEST_PID: String(process.pid), XDG_RUNTIME_DIR: join(f.home, 'runtime'),
+    LOCALAPPDATA: join(f.home, 'AppData', 'Local'), APPDATA: join(f.home, 'AppData', 'Roaming'),
+    HERMES_HOME: join(f.home, '.hermes'), CODEX_HOME: join(f.home, '.codex'), CODEX_THREAD_ID: session,
+  }
+  const directory = defaultMessagesDirectory(f.progress, f.home, env, process.platform)
+  const now = Date.now()
+  const enrolled = enrollMailbox({ messages: [] }, 'codex', session, 'cli', now, 43_200_000)
+  const target = enrolled.mailboxes.find(one => one.agent === 'codex' && one.session === session)
+  const queued = queueMessage(enrolled, { id: 'SYNTHETIC-CODEX-1', target: target.id, turn: 'session', text }, 'board', target, now).state
+  mkdirSync(directory, { recursive: true })
+  writeFileSync(join(directory, 'messages.json'), JSON.stringify({ version: 2, ...queued }))
+  const status = () => JSON.parse(readFileSync(join(directory, 'messages.json'), 'utf8')).messages.find(one => one.id === 'SYNTHETIC-CODEX-1').status
+
+  const input = JSON.stringify({ session_id: session, turn_id: 'synthetic-turn-1', hook_event_name: 'UserPromptSubmit', cwd: f.home, prompt: 'Synthetic prompt', transcript_path: null, model: 'synthetic', permission_mode: 'default' })
+  const call = () => spawnSync(prompt, { shell: true, cwd: f.home, env, input, encoding: 'utf8', windowsHide: true, timeout: 30000 })
+  // A slow store defers the first hand-over by design; the next turn does it (#902).
+  let result = call()
+  assert.equal(result.status, 0, result.stderr)
+  if (status() !== 'accepted') {
+    assert.match(result.stderr, /^board: mailbox deferred$/m)
+    result = call()
+    assert.equal(result.status, 0, result.stderr)
+  }
+  assert.ok(result.stdout.includes(text), `the turn start prints the message: ${result.stdout}`)
+  assert.equal(status(), 'accepted')
+}))
+
+test('connecting a Codex home twice changes nothing, and removing it takes every hook of ours out', () => fixture(async f => {
+  f.run(f.request('connect'))
+  const first = readFileSync(f.config, 'utf8')
+  f.run(f.request('connect'))
+  assert.equal(readFileSync(f.config, 'utf8'), first)
+  assert.ok(Object.keys(JSON.parse(first).hooks).length > 1)
+  f.run(f.request('remove'))
+  assert.deepEqual(JSON.parse(readFileSync(f.config, 'utf8')), f.foreign)
 }))
