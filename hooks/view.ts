@@ -965,7 +965,7 @@ export const buildView = (
   const observed = questions === undefined ? null : observe(questions, observeProjects, mine, answered, now, false, 'preview', proofs ?? { retired: [], consumed: [] }, pending, [], frozen)
   const scopeOf = questionScopes(projects, mine, observed?.ledger ?? questions)
   // A question one block of a twin pair has ticked done was answered in that session, when that block
-  // was written after the question was first seen: no block of the pair keeps a card for it, not even
+  // was written after the question was asked: no block of the pair keeps a card for it, not even
   // a kept copy of a step its block has since dropped (#1829). An older tick answers no later ask.
   const twinAnswered = new Map<string, Map<string, number>>()
   for (const [winner, losers] of twinsByWinner) {
@@ -987,6 +987,11 @@ export const buildView = (
       if (task.auto === null) continue
       twinAnswered.set(scopeOf(project.name, task.auto.agent, task.auto.session, task.auto.resume), done)
     }
+  }
+  // When a question was asked: its block's write time in the saved copy, else when the board first saw it.
+  const askedAt = (record: QuestionRecord): number => {
+    const written = record.source?.kind === 'block' ? sourceSnapshot(record.source.data)?.auto?.updated : undefined
+    return written !== undefined && Number.isFinite(written) ? Math.min(written, record.firstObserved) : record.firstObserved
   }
   const marked = new Set(proofs === null ? [] : observed?.marked ?? answered)
   const records = observed?.ledger.records ?? []
@@ -1603,7 +1608,7 @@ export const buildView = (
   const runSessions = new Set(projects.flatMap(project => project.tasks.flatMap(task => task.auto?.isRun === true ? [sessionIdentity(task.auto)] : [])).filter(identity => identity !== null))
   const starterOf = startersOf(projects)
   for (const record of observed?.ledger.records ?? []) {
-    if (!record.isUnresolved || record.source === undefined || onShelf.has(record.id) || shownQuestions.has(record.id) || foldedScopes.has(record.scope) || repliedQuestions.has(record.id) || recordWords(record).some(words => (twinAnswered.get(record.scope)?.get(words) ?? -Infinity) >= record.firstObserved)) continue
+    if (!record.isUnresolved || record.source === undefined || onShelf.has(record.id) || shownQuestions.has(record.id) || foldedScopes.has(record.scope) || repliedQuestions.has(record.id) || recordWords(record).some(words => (twinAnswered.get(record.scope)?.get(words) ?? -Infinity) >= askedAt(record))) continue
     const source = record.source
     const saved = source.kind === 'block' ? sourceSnapshot(source.data) : null
     let agent = source.agent

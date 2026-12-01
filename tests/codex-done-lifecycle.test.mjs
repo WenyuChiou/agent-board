@@ -756,6 +756,13 @@ test('one turn asking in the skill report and in the hooks\' turn block shows on
       again = observeQuestions(again, parseProgress(droppedAgain), null, [], now - 5_000, true, 'writer:1').ledger
       assert.equal(cardsOf(buildView(parseProgress(droppedAgain), [], null, now, 0, {}, s, [], {}, again)).length, 1, `${name}: asked again after an older tick`)
 
+      // The board first sees the hooks' question only after the skill report ticked it: the tick
+      // is still newer than the ask, so no card stays once the hooks drop the step.
+      let late = observeQuestions(emptyQuestions(), parseProgress(reported), null, [], now - 20_000, true, 'writer:0').ledger
+      late = observeQuestions(late, parseProgress(answered), null, [], now - 5_000, true, 'writer:1').ledger
+      assert.ok(late.records.some(record => record.isUnresolved && record.firstObserved > now - 30_000), `${name}: first seen after the tick`)
+      assert.deepEqual(cardsOf(buildView(parseProgress(answered), [], null, now, 0, {}, s, [], {}, late)).map(card => card.text), [], `${name}: first seen after the tick`)
+
       // The hide: Answered, hide on the one card takes the question off the board.
       const hidden = buildView(parseProgress(asking), [], null, now, 0, {}, s, [cards[0].hideKey], {}, ledger)
       assert.deepEqual(cardsOf(hidden).map(card => card.text), [], `${name}: hidden`)
