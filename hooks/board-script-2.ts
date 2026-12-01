@@ -7617,6 +7617,8 @@ export const LINES = [
 "    return false;",
 "  let isTaken = false;",
 "  const isTurnGone = () => isTaken ||= logWatch() !== false || antigravityConversationMark(raw.transcriptPath, home, session) !== turnMark;",
+"  if (isTurnGone())",
+"    return false;",
 "  const holdId = mailboxId(\"antigravity\", session);",
 "  const isLooking = async (timeoutMs) => {",
 "    const ago = await boardPageAgo(messages, timeoutMs);",

@@ -560,6 +560,8 @@ export const deliverAntigravityStopWait = async (
   let isTaken = false
   const isTurnGone = (): boolean => isTaken ||= logWatch() !== false
     || antigravityConversationMark(raw.transcriptPath, home, session) !== turnMark
+  // A turn taken while the hook's first look waited for the board: the hold does not start, so the card never reads `now`.
+  if (isTurnGone()) return false
   // The hold tells the board it is looking (#2045) only once a page was seen, so a hold that is about to end never makes the board read `now`.
   const holdId = mailboxId('antigravity', session)
   const isLooking = async (timeoutMs: number): Promise<boolean> => {
