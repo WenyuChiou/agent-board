@@ -772,7 +772,7 @@ test('agy hold step: a poll\'s budget leaves the end its time', () => {
 
 // A simulated clock: the wait starts at 0, a look takes 480 ms (a slow board), a poll 10 ms, the end ping 240 ms; the board
 // stamps an answer `now` just before it reads the end, so only the poll after the end finds it.
-const simulatedHold = ({ deadline, isPageGone = false, answerAtPoll = 0, stallAfterPoll = 0 }) => {
+const simulatedHold = ({ deadline, isPageGone = false, answerAtPoll = 0, stallAfterPoll = 0, questionMs = 0 }) => {
   const log = []
   let t = 0
   let polls = 0
@@ -781,7 +781,7 @@ const simulatedHold = ({ deadline, isPageGone = false, answerAtPoll = 0, stallAf
   const io = {
     now: () => t,
     sleep: async ms => { t += ms },
-    hasQuestion: () => true,
+    hasQuestion: () => { t += questionMs; return true },
     look: async () => { log.push(`look ${t}`); t += 480; return !isPageGone },
     poll: async left => {
       polls += 1
@@ -817,6 +817,13 @@ test('agy hold loop: a page gone at the fifth round ends the wait once and looks
   const { io, log } = simulatedHold({ deadline: 30_000, isPageGone: true })
   assert.equal(await delivery.runStopWait(30_000, io), true)
   assert.deepEqual(log, ['poll 400 29000', 'poll 810 28590', 'poll 1220 28180', 'poll 1630 27770', 'look 2040', 'end 2520', 'poll 2760 27240'])
+})
+
+// Round 5 (#2078): reading progress.md for the question takes 300 ms on the look round, which no step budgets.
+test('agy hold loop: a slow question check on the look round leaves the end and a last poll their time, and takes the answer', async () => {
+  const { io, log } = simulatedHold({ deadline: 3150, questionMs: 300 })
+  assert.equal(await delivery.runStopWait(3150, io), true)
+  assert.deepEqual(log, ['poll 400 2150', 'poll 810 1740', 'poll 1220 1330', 'poll 1630 920', 'end 2340', 'poll 2580 570'])
 })
 
 test('agy hold loop: an answer taken in the wait ends the hold once, with no further poll', async () => {
