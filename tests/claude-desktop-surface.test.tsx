@@ -104,12 +104,19 @@ test('a Code tab start that lands while a run turn\'s question is still being su
   planTool(on)
   await begin($, null)
   await planTurn($, 't1', 'Checked the palette. Blue or green?')
-  // The next save of this session's mirror waits until released, so a save made before the summary's lands after it.
+  // The summary is saved only once the clock moves, so the second start runs first. The next save of this session's mirror
+  // waits at the gate, and the clock moves only once the start has reached the gate with a save of its own or finished
+  // with none: a save the start made, from the mirror before the question, is let through after the summary's.
   let release = (): void => {}
-  world.holdStore = { key: `mirror:${SESSION}`, reached: () => {}, release: new Promise<void>(done => { release = done }) }
+  let gated = (): void => {}
+  const reached = new Promise<'gate'>(done => { gated = () => done('gate') })
+  world.holdStore = { key: `mirror:${SESSION}`, reached: () => gated(), release: new Promise<void>(done => { release = done }) }
   const started = begin($, 'desktop')
   try {
+    const first = await Promise.race([reached, started.then(() => 'started' as const)])
     await clock.advance(10)
+    // The start's held save goes through only after the summary saved the question.
+    if (first === 'gate') expect(JSON.stringify(world.store?.[`mirror:${SESSION}`] ?? null)).toContain('Blue or green?')
   } finally {
     release()
   }
