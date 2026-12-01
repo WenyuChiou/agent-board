@@ -1608,7 +1608,6 @@ test('every board file\'s budget holds 1.3x its slowest recorded Windows time, b
     'tests/codex-fallback.test.mjs': '#2006',
     'tests/merge-check.test.mjs': '#2007',
     'tests/settings-agents.test.mjs': '#2008',
-    'tests/settings-symlink.test.mjs': '#2009',
     'tests/setup-guidance.test.mjs': '#2010',
     'tests/setup-terminal.test.mjs': '#2012',
   }
