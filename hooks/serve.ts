@@ -17,7 +17,7 @@ import { sha256 } from './sha256'
 import type { Tone } from './palette'
 import { cellCode } from './progress-bar'
 import { RESUME } from './parse'
-import { isLiveAsk, OLDER_SHOWN, relativeTime, replyHint, rowNeedsYou, wayBackText } from './view'
+import { isLiveAsk, OLDER_SHOWN, PROJECT_SHOWN, relativeTime, replyHint, rowNeedsYou, wayBackText } from './view'
 import type { RowState as DerivedRowState } from './row-state'
 import type { AgentTarget, StepRef, TaskRef, View, WaitingItem } from './view'
 import type { Connection, HoldReason, Message, ReceiverRoutes, RouteLine, RowState, SendDecision } from './messaging'
@@ -1183,7 +1183,7 @@ const PAGE_WORDS = [
   'approvalHead', 'approvalAllow', 'approvalDeny', 'approvalDenyWhy', 'approvalReasonPlaceholder', 'approvalSendDeny', 'approvalSubagent', 'settingsApprovals', 'approvalSwitchFailed',
   'pgReady', 'pgUnreadableReply', 'pgUnknownAge', 'pgCopyChoice', 'pgSendChoice', 'pgPasteIn', 'pgSentTo', 'pgCopyAgain', 'pgCancel',
   'showAllQuestions', 'pgCopyFailed', 'pgOffline', 'pgNotSeen', 'pgNoOthers', 'pgNoOthersFor', 'clearFilters', 'pgStateOpen', 'pgWorkingHint', 'pgPasteLater', 'serveRetry', 'serveCopyMessage', 'serveSendBusy', 'pgNoQuestions', 'pgNoQuestionsElsewhere', 'pgOthers', 'pgStopped', 'pgDoneWeek', 'pgChipEmpty', 'pgStartIn', 'pgStartAny', 'pgConnect', 'pgConnected', 'pgTipNeeds', 'pgTipNeedsOne', 'pgTipWorking', 'pgTipOpen', 'pgTipOpenOne', 'pgTipCantRead', 'pgSideFold', 'pgSideOpen', 'sideClose', 'pgDetailRail',
-  'pgSearchPlaceholder', 'pgSearchLabel', 'pgFilterBar', 'pgFilterAgent', 'pgFilterProject', 'pgFilterInterface', 'pgInterfaceCli', 'pgInterfaceApp', 'pgFilterClear', 'pgSearchEmpty', 'groupWaitOthersCount',
+  'pgSearchPlaceholder', 'pgSearchLabel', 'pgFilterBar', 'pgFilterAgent', 'pgFilterProject', 'pgFilterInterface', 'pgInterfaceCli', 'pgInterfaceApp', 'pgFilterClear', 'pgSearchEmpty', 'groupWaitOthersCount', 'groupMore',
 ] as const satisfies ReadonlyArray<keyof Strings>
 
 export const pageWords = (s: Strings): Record<string, string> => ({
@@ -1336,6 +1336,7 @@ textarea:focus{outline:none;border-color:var(--ink);box-shadow:var(--ring)}
 .sec-head .count{font-size:var(--text-xs);color:var(--muted);font-variant-numeric:tabular-nums}
 .sec>p{margin:0;color:var(--muted)}
 .proj{margin:var(--s3) 0 var(--s2);font-size:var(--text-xs);font-weight:600;color:var(--muted)}
+.proj-more{margin:var(--s1) 0 var(--s2);font-size:var(--text-xs)}
 .rows{border-top:1px solid var(--line-strong)}
 .rows.bare{border-width:0}
 .row-btn:focus-visible{outline-offset:-2px}
@@ -4026,6 +4027,17 @@ const PAGE_SCRIPT = String.raw`
       var any = group.entries.some(function (one) { return one.show; });
       reveal(group.block, any);
       if (group.ul) toggleClass(group.ul, 'bare', !any);
+      if (!group.more) return;
+      var isAll = opened[group.foldKey] === true;
+      var seen = 0;
+      group.entries.forEach(function (one) {
+        if (!one.show) return;
+        seen += 1;
+        if (!isAll && seen > ${PROJECT_SHOWN}) reveal(one.block, false);
+      });
+      var folded = isAll ? 0 : Math.max(0, seen - ${PROJECT_SHOWN});
+      setText(group.moreButton, folded ? w('groupMore', folded) : '');
+      reveal(group.more, folded > 0);
     });
     setText(pg.nodes.needsCount, count.cards);
     if (pg.nodes.needsCount) pg.nodes.needsFlag.setAttribute('data-needs-count', String(count.cards));
@@ -4587,7 +4599,9 @@ const PAGE_SCRIPT = String.raw`
     var body = el('div');
     order.forEach(function (name) {
       var list = el('ul', 'rows');
-      var group = { ul: list, entries: [], block: null };
+      // #922: the most recent rows of a project show; the rest fold under one "+N more" that opens them in place.
+      // layout() picks which, among the rows the filters leave, so the count always says what the press opens.
+      var group = { ul: list, entries: [], block: null, foldKey: 'more:project:' + name, more: null, moreButton: null };
       by[name].forEach(function (ref) {
         var one = rowItem(ref, 'others', 'others', false);
         group.entries.push(one);
@@ -4599,6 +4613,15 @@ const PAGE_SCRIPT = String.raw`
       }
       pg.groups.push(group);
       add(body, list);
+      if (by[name].length > ${PROJECT_SHOWN}) {
+        group.moreButton = navButton('', function () {
+          opened[group.foldKey] = true;
+          layout();
+        });
+        group.moreButton.className = 'link';
+        group.more = fx(add(el('p', 'proj-more'), group.moreButton));
+        add(body, group.more);
+      }
     });
     pg.nodes.othersText = el('p', '');
     pg.nodes.othersEmpty = fx(add(el('div', 'empty'), pg.nodes.othersText));

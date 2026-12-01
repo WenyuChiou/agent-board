@@ -14181,6 +14181,42 @@ test('the Other work view shows its rows or says there are none', async () => {
   assert.ok(!shownWords(sec).includes(EN.pgNoOthers))
 })
 
+test('a project with more than 5 blocks shows the 5 most recent and folds the rest under +N more', async () => {
+  const now = 1_000_000_000_000
+  const model = redesignModel()
+  const row = (title, minutes) => ({ key: title, project: 'Alpha', agent: 'codex', title, due: '', steps: [], total: 1, done: 0, status: 'Working', tone: 'accent', send: 'open', at: now - minutes * 60_000 })
+  // Seven blocks, listed out of time order: the five newest are Plan 1 to Plan 5.
+  model.groups = [
+    { project: 'Alpha', rows: [row('Plan 7', 70), row('Plan 2', 20), row('Plan 6', 60), row('Plan 1', 10), row('Plan 5', 50), row('Plan 3', 30), row('Plan 4', 40)] },
+    { project: 'Beta', rows: [row('Beta plan', 5)].map(one => ({ ...one, project: 'Beta' })) },
+  ]
+  // The test view gives every row time 0; the board's own view carries each block's time.
+  const at = Object.fromEntries(model.groups.flatMap(group => group.rows.map(one => [one.key, one.at])))
+  const withTimes = viewed(model)
+  withTimes.view.all.open = withTimes.view.all.open.map(ref => ({ ...ref, at: at[ref.key] }))
+  const dom = await pageDom(await sourcePage(), withTimes, { now, width: 1280 })
+  dom.node('view-others').click()
+  await dom.settle()
+  const others = () => dom.node('board').childNodes.find(node => node.getAttribute('data-sec') === 'others')
+  const shown = () => shownWords(others())
+  // The precondition: every block was drawn, and the section is open.
+  for (let n = 1; n <= 7; n += 1) assert.ok(others().text + descendants(others()).map(node => node.text).join('').includes(`Plan ${n}`), `Plan ${n} is drawn`)
+  for (let n = 1; n <= 5; n += 1) assert.ok(shown().includes(`Plan ${n}`), `Plan ${n} shows: ${shown()}`)
+  assert.ok(!shown().includes('Plan 6') && !shown().includes('Plan 7'), shown())
+  assert.ok(shown().includes(EN.groupMore(2)), shown())
+  assert.equal(EN.groupMore(2), '+2 more')
+  // A project with 5 or fewer blocks has no fold line.
+  assert.ok(shown().includes('Beta plan'), shown())
+  assert.equal(shown().split('+').length - 1, 1, shown())
+  // The press opens the rest in place, and the line goes.
+  const more = descendants(others()).find(node => node.tag === 'button' && node.textContent === EN.groupMore(2))
+  assert.ok(more)
+  more.click()
+  await dom.settle()
+  assert.ok(shown().includes('Plan 6') && shown().includes('Plan 7'), shown())
+  assert.ok(!shown().includes(EN.groupMore(2)), shown())
+})
+
 // #1023: the first screen says at a glance whether anything needs you, and whether the page is current.
 const pulseWalk = node => node.childNodes.flatMap(child => [child, ...pulseWalk(child)])
 const hasClassName = (node, name) => String(node.className ?? '').split(' ').includes(name)
