@@ -3,7 +3,7 @@ import { existsSync, readFileSync, unlinkSync } from 'node:fs'
 import { request } from 'node:http'
 import { join, posix } from 'node:path'
 import { deliveryText, isHostTurn, SURFACE_IDS } from '../hooks/messaging.ts'
-import { isSessionEnd, isStepEnd, isTurnStart, mailboxId, STEP_END_MIN_MS, STOP_WAIT_END_MS, stepEndEnvelope, stopWaitStep, turnStartEnvelope } from '../hooks/hook-messages.ts'
+import { isSessionEnd, isStepEnd, isTurnStart, mailboxId, STEP_END_MIN_MS, stepEndEnvelope, stopWaitStep, turnStartEnvelope } from '../hooks/hook-messages.ts'
 import { sessionPushNote } from '../hooks/others.ts'
 import { parseProgress } from '../hooks/parse.ts'
 import { STRINGS } from '../hooks/strings.ts'
@@ -358,6 +358,16 @@ const STOP_WAIT_POLL_MS = 400
 const STOP_WAIT_EXECUTION_CAP = 8
 // The wait between tries to give back an answer claimed after agy's turn was taken.
 const STOP_WAIT_RELEASE_GAP_MS = 150
+// The hold's last word to the board (`end` in deliverAntigravityStopWait): a ping of at most 250 ms, with 100 ms to spare.
+const STOP_WAIT_END_PING_MS = 350
+// A give-back's next try (#2045): the time its request gets, or null when none fits. A try after the first waits
+// STOP_WAIT_RELEASE_GAP_MS before it; `keep` is the time the hook must still have after it: the end ping while the hold has
+// told the board it is looking and not yet said it ended, else nothing. No floor of its own, so a give-back is tried until
+// the hook's time runs out.
+export const giveBackTry = (tries: number, now: number, hookDeadline: number, keep: number): number | null => {
+  const left = hookDeadline - now - keep - (tries > 0 ? STOP_WAIT_RELEASE_GAP_MS : 0)
+  return left > 0 ? Math.min(1500, left) : null
+}
 
 // The hold's wait (#2078), with its clock, its sleep and its board passed in, so a test runs the same loop on a simulated clock.
 export type StopWaitIo = {
@@ -504,29 +514,27 @@ export const deliverAntigravityStopWait = async (
   // agy logs from now on.
   const logWatch = antigravityLogWatch(raw.transcriptPath, home, session)
   // An answer claimed after the turn was taken goes back to the queue for the next turn, and nothing is printed. A claim left
-  // past its lease is never handed out again, so a give-back that failed is tried again on a new connection until only the
-  // hold's last word to the board is left of the hook's time; giving the same claim back twice changes nothing. A board that
-  // answers none of them leaves the claim to its lease, after which the board shows the answer as not known to have arrived
-  // (HOLDER_LOST), never as delivered.
-  const giveBack = async (mailbox: ReturnType<typeof hookMailbox>): Promise<void> => {
+  // past its lease is never handed out again, so a give-back that failed is tried again on a new connection until the hook's
+  // time runs out, less `keep` (giveBackTry); giving the same claim back twice changes nothing. The hook ends within its 30 s
+  // timeout, so every try is made within the claim's 30 s lease. A board that answers none of them leaves the claim to its
+  // lease, after which the board shows the answer as not known to have arrived (HOLDER_LOST), never as delivered; the hook
+  // reports that, also when no try fitted.
+  const giveBack = async (mailbox: ReturnType<typeof hookMailbox>, keep: number): Promise<void> => {
     const ref = mailbox.lastRef
     if (ref === null) return
-    let releaseError: string | null = null
-    for (let tries = 0; ; tries++) {
-      if (tries > 0) {
-        if (hookDeadline - Date.now() < STOP_WAIT_END_MS + STOP_WAIT_RELEASE_GAP_MS + 200) break
-        await new Promise(done => setTimeout(done, STOP_WAIT_RELEASE_GAP_MS))
-      }
-      const left = hookDeadline - Date.now() - (tries > 0 ? STOP_WAIT_END_MS : 0)
-      if (left <= 0) break
+    let releaseError = 'MAILBOX_FAILED'
+    for (let tries = 0; giveBackTry(tries, Date.now(), hookDeadline, keep) !== null; tries++) {
+      if (tries > 0) await new Promise(done => setTimeout(done, STOP_WAIT_RELEASE_GAP_MS))
+      const wait = giveBackTry(0, Date.now(), hookDeadline, keep)
+      if (wait === null) break
       try {
-        await hookMailbox(messages, Math.min(1500, left)).release('antigravity', session, ref, Date.now())
+        await hookMailbox(messages, wait).release('antigravity', session, ref, Date.now())
         return
       } catch (error) {
         releaseError = error instanceof Error && error.message ? error.message : 'MAILBOX_FAILED'
       }
     }
-    if (releaseError !== null) reportMailbox(mailbox, releaseError, false)
+    reportMailbox(mailbox, releaseError, false)
   }
 
   let immediateBox: ReturnType<typeof hookMailbox> | undefined
@@ -541,9 +549,10 @@ export const deliverAntigravityStopWait = async (
   reportMailbox(immediateBox, immediateError)
   if (immediate !== null && immediateBox !== undefined) {
     // An answer queued before the turn ended, claimed as the person took the turn, or when agy's log can no longer say: it
-    // waits for the next turn. With no log there at all, the answer is handed over as before.
+    // waits for the next turn, and the hold, not started, has nothing to say after the give-back. With no log there at all,
+    // the answer is handed over as before.
     if (logWatch !== null && logWatch() !== false) {
-      await giveBack(immediateBox)
+      await giveBack(immediateBox, 0)
       return false
     }
     return await handOver(immediate, immediateBox)
@@ -576,6 +585,15 @@ export const deliverAntigravityStopWait = async (
   if (stopWaitStep(5, false, Date.now(), hookDeadline).do !== 'look') return false
   if (!await isLooking(250)) return false
 
+  // However the hold ends (an answer handed over, its cap, the page gone, the question settled), it says so, so the card
+  // goes back to `nextTurn` at once (#2045). A hold that dies without this word is dropped after HOLD_ALIVE_MS.
+  let hasEnded = false
+  const end = async (): Promise<void> => {
+    if (hasEnded) return
+    hasEnded = true
+    const left = hookDeadline - Date.now()
+    if (left > 150) await boardPageAgo(messages, Math.min(250, left - 100), holdId, true)
+  }
   // One look in the session's mailbox: true once an answer was handed over.
   const poll = async (left: number): Promise<boolean> => {
     let pollBox: ReturnType<typeof hookMailbox> | undefined
@@ -589,21 +607,13 @@ export const deliverAntigravityStopWait = async (
     }
     reportMailbox(pollBox, pollError)
     if (polled === null || pollBox === undefined) return false
-    // The turn was taken after the hold last looked and before the board answered its claim.
+    // The turn was taken after the hold last looked and before the board answered its claim. The give-back leaves the hold
+    // its last word to the board, unless the hold already said it ended (the last poll).
     if (isTurnGone()) {
-      await giveBack(pollBox)
+      await giveBack(pollBox, hasEnded ? 0 : STOP_WAIT_END_PING_MS)
       return false
     }
     return await handOver(polled, pollBox)
-  }
-  // However the hold ends (an answer handed over, its cap, the page gone, the question settled), it says so, so the card
-  // goes back to `nextTurn` at once (#2045). A hold that dies without this word is dropped after HOLD_ALIVE_MS.
-  let hasEnded = false
-  const end = async (): Promise<void> => {
-    if (hasEnded) return
-    hasEnded = true
-    const left = hookDeadline - Date.now()
-    if (left > 150) await boardPageAgo(messages, Math.min(250, left - 100), holdId, true)
   }
   return await runStopWait(hookDeadline, {
     now: () => Date.now(),
