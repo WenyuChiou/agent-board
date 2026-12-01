@@ -10,7 +10,7 @@ import { isLifecycleStep } from './codex'
 import { isWorkDone } from './lifecycle-steps'
 import { recordStepWords } from './digest'
 import { ciWords, prWords } from './github'
-import { doingTask, fallbackTitle, isAnswered, questionToken, waitsOnYou } from './mirror'
+import { doingTask, fallbackTitle, isAnswered, questionToken, refusesList, waitsOnYou } from './mirror'
 import type { Tone } from './palette'
 import { countSteps, currentStepIndex, doneKey, FUTURE_SKEW_MS, futureTimeKey, isHereProject, isMarksComplete, isMaybeClosed, isStopped, isTaskComplete, observedTime, parseProgress, RESUME, STALE_MS, validOptions } from './parse'
 import { cellsOf } from './progress-bar'
@@ -686,7 +686,7 @@ const ownWaiting = (mine: ProgressMirror, stable?: Readonly<Record<string, strin
         // answer buttons, neither choices nor a yes and no read from the question's words (#1277).
         // An explicitly refused list routes through the same refusal, so the gate never falls
         // through to a wait action for a refused "Wait for…" subject (#1500).
-        options: task.optionsRefused === true ? optionsGiven([]) : (task.options ?? []).length > 0 ? optionsGiven(validOptions(task.options)) : undefined,
+        options: refusesList(task) ? optionsGiven([]) : (task.options ?? []).length > 0 ? optionsGiven(validOptions(task.options)) : undefined,
         command: task.command ?? undefined,
         link: task.link ?? undefined,
         // Choices guessed from the task's own words, bound to them: without the binding the
