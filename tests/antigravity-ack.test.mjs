@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { registerHooks } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -92,6 +92,23 @@ const fixture = async (folder, fn) => {
 }
 
 for (const [surface, folder] of SURFACES) {
+  test(`${surface}: a turn that started before any board made the messages folder opens its mailbox at its turn end, so a board started since can queue for it (#1838)`, () => fixture(folder, async f => {
+    // No board has run: the turn start and a turn end enrol nothing, make no folder and say nothing.
+    const start = f.call('PreInvocation')
+    assert.equal(start.status, 0, start.stderr)
+    const early = f.call('Stop')
+    assert.equal(early.status, 0, early.stderr)
+    assert.doesNotMatch(early.stderr, /mailbox/)
+    assert.equal(existsSync(f.directory), false)
+    // A board starts and makes the folder while the conversation is idle; the next turn end opens the mailbox.
+    mkdirSync(f.directory, { recursive: true })
+    writeFileSync(join(f.directory, 'messages.json'), JSON.stringify({ version: 2, messages: [] }))
+    const box = () => (f.state().mailboxes ?? []).find(one => one.agent === 'antigravity' && one.session === session)
+    await hookOrDeferred(() => f.call('Stop'), () => box() !== undefined)
+    assert.equal(box()?.surface, surface)
+    assert.deepEqual(f.state().messages, [])
+  }))
+
   test(`${surface}: a reply that starts with the ACK line of the message handed over in the turn marks it acknowledged, and only that line is kept`, () => fixture(folder, async f => {
     f.seed('first-message')
     const nonce = await f.handOver('first-message')
