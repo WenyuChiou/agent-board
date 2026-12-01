@@ -266,6 +266,23 @@ test('a wake reported sent, whose message is then dismissed, still holds the nex
   assert.equal(w.shown('m-next', T + 3000).wake, 'held')
 }))
 
+test('a wake started and not yet reported, whose message is then dismissed, holds the next message\'s wake and its card reads held, until a report says the sidecar never ran (#1609)', () => using(w => {
+  w.ready(APP)
+  w.poll(T)
+  w.send(APP, 'm-started', T)
+  const [starting] = w.poll(T + 1000).wakes
+  assert.deepEqual(w.hub.act('wake-attempt', { id: starting.id, nonce: starting.nonce }, T + 1200), { ok: true })
+  // No report yet: the line may be on its way to Antigravity, so the next message waits for its turn and its card says so.
+  w.hub.act('dismiss', { id: 'm-started' }, T + 2500)
+  w.send(APP, 'm-next', T + 2500)
+  assert.deepEqual(w.poll(T + 3000), { wakes: [] })
+  assert.equal(w.shown('m-next', T + 3000).wake, 'held')
+  // The report comes late and says agentapi never started: no turn began, so the hold is gone and the next message is woken.
+  assert.deepEqual(w.hub.act('wake-report', { id: starting.id, nonce: starting.nonce, status: 'failed', error: 'SPAWN_FAILED' }, T + 4000), { ok: true })
+  assert.notEqual(w.shown('m-next', T + 4000).wake, 'held')
+  assert.deepEqual(w.poll(T + 4500).wakes.map(one => one.id), ['m-next'])
+}))
+
 test('the app\'s idle route sends at once only while the sidecar has polled within its window, and the card follows', () => using(w => {
   // One slow wait after a poll that got no answer, plus two fast polls: a lost answer does not take Send away.
   assert.equal(SIDECAR_ALIVE_MS, ANTIGRAVITY_POLL_MS.slow + 2 * ANTIGRAVITY_POLL_MS.fast)
