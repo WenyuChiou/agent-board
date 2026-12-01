@@ -5161,6 +5161,8 @@ export const LINES = [
 "            const asked = stepAsk(step.text, loserAuto);",
 "            if (asked.some((one) => winnerWords.has(one)))",
 "              return;",
+"            if (asked.some((one) => (twinAnswered.get(loserScope)?.get(one) ?? -Infinity) >= loserAuto.updated))",
+"              return;",
 "            for (const one of asked)",
 "              winnerWords.add(one);",
 "            if (isLoserFrozen && observed !== null && (recordsByScope?.get(loserScope) ?? []).some((r) => r.words === words))",

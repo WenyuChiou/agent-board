@@ -763,6 +763,15 @@ test('one turn asking in the skill report and in the hooks\' turn block shows on
       assert.ok(late.records.some(record => record.isUnresolved && record.firstObserved > now - 30_000), `${name}: first seen after the tick`)
       assert.deepEqual(cardsOf(buildView(parseProgress(answered), [], null, now, 0, {}, s, [], {}, late)).map(card => card.text), [], `${name}: first seen after the tick`)
 
+      // The skill report ticks the question and works on: its block is still working, newer than
+      // the hooks' block that asked. The hooks' copy is answered and shows no card.
+      const working = progress(
+        local('working', at(30_000), ['- [x] Open the board', `- [x] ${question}`, '- [~] Apply colour']),
+        turns('waiting', at(60_000), [`- [?] ${turnLine}`]),
+      )
+      const workingLedger = observeQuestions(emptyQuestions(), parseProgress(working), null, [], now - 20_000, true, 'writer:0').ledger
+      assert.deepEqual(cardsOf(buildView(parseProgress(working), [], null, now, 0, {}, s, [], {}, workingLedger)).map(card => card.text), [], `${name}: ticked while still working`)
+
       // The hide: Answered, hide on the one card takes the question off the board.
       const hidden = buildView(parseProgress(asking), [], null, now, 0, {}, s, [cards[0].hideKey], {}, ledger)
       assert.deepEqual(cardsOf(hidden).map(card => card.text), [], `${name}: hidden`)

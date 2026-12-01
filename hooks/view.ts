@@ -1301,6 +1301,8 @@ export const buildView = (
             const words = questionWords(step.text)
             const asked = stepAsk(step.text, loserAuto)
             if (asked.some(one => winnerWords.has(one))) return
+            // Ticked in the pair after this block asked it: answered there, no card (#1829).
+            if (asked.some(one => (twinAnswered.get(loserScope)?.get(one) ?? -Infinity) >= loserAuto.updated)) return
             for (const one of asked) winnerWords.add(one)
             if (isLoserFrozen && observed !== null && (recordsByScope?.get(loserScope) ?? []).some(r => r.words === words)) return
             const questionId = isLoserFrozen ? undefined : observed?.keys[questionSlot(loserScope, index)]
