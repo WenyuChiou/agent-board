@@ -5036,6 +5036,8 @@ export const register: Register = (on, options) => {
         </Box>
       )
     }
+    // One clock for the store and its lines: a mailbox whose time ran out since the view's tick reads so at this draw.
+    const drawAt = await $.clock.now()
     const model: PaneModel = {
       view,
       results: await read($, pressResults),
@@ -5054,8 +5056,8 @@ export const register: Register = (on, options) => {
       hasQuestionsProblem: await read($, hasQuestionsProblem),
       palette,
       barStyle: await read($, barStyle),
-      messages: await storedMessages($, view.now),
-      messagesAt: await $.clock.now(),
+      messages: await storedMessages($, drawAt),
+      messagesAt: drawAt,
       ...await ownSessionOf($),
       s,
     }
