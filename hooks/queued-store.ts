@@ -1,4 +1,4 @@
-import { expireMailboxes, MAILBOX_CAP, mailboxId, shownWake } from './hook-messages'
+import { expireMailboxes, heldWakes, MAILBOX_CAP, mailboxId, shownWake, type TurnsOfSession } from './hook-messages'
 import { FINISHED_KEEP_COUNT, HOP_LIMIT, isAnswersId, isFinished, isHostTurn, isMailboxSurfaceLost, isMailboxTarget, MAILBOX_REDELIVERIES, messageId, messageText, OPEN_CAP, pruneMessages, ROUTE_LINES, shownMessage, STORED_LINE_OF, SURFACE_IDS, textHash } from './messaging'
 import type { Connection, Message, MessageState, RouteLine } from './messaging'
 import { addressKey } from './receiver'
@@ -77,17 +77,19 @@ export const parseMessageStore = (text: string, now: number): MessageState => {
 // The surface itself stays off the page; a message to a Codex desktop app conversation is marked, since it runs only once the
 // app has let go of the conversation and the page says so while it waits (#557).
 // A message to a closed Codex terminal session is marked too: its resume runs in the background until the receipt (#2037).
-// isSidecarOn: whether the Antigravity sidecar polls now, which only the page's server knows; held: the ids a failed wake
-// keeps waiting for the next turn (heldWakes), which needs the turn logs that server reads.
+// isSidecarOn: whether the Antigravity sidecar polls now, which only the page's server knows; held: the ids an earlier wake
+// keeps waiting for the next turn (heldWakes), which needs the conversations' turn logs.
 export const shownMessages = (state: Pick<MessageState, 'messages' | 'mailboxes'>, isSidecarOn?: boolean, held: ReadonlySet<string> = new Set()) =>
   state.messages.map(one => {
-    const { wake: _wake, wakeError: _wakeError, ...shown } = shownMessage(one)
+    const { wake: _wake, ...shown } = shownMessage(one)
     const wake = shownWake(one, isSidecarOn, held.has(one.id))
     return { ...shown, ...(wake === undefined ? {} : { wake }), ...(isMailboxSurfaceLost(one, state.mailboxes) ? { isSurfaceLost: true as const } : {}), ...(one.surface === SURFACE_IDS.codexApp ? { isAfterAppQuit: true as const } : {}), ...(one.surface === SURFACE_IDS.codexCli ? { isCliResume: true as const } : {}) }
   })
-export const queuedMessagingOf = (text: string, now: number) => {
+// turnsOfSession: the turn log reader, where the caller can read the messages folder, so a held message reads as held there
+// too (#1609); without it no message reads as held.
+export const queuedMessagingOf = (text: string, now: number, turnsOfSession?: TurnsOfSession) => {
   const state = expireMailboxes(parseMessageStore(text, now), now)
-  return { connections: [] as Connection[], mailboxes: state.mailboxes ?? [], messages: shownMessages(state) }
+  return { connections: [] as Connection[], mailboxes: state.mailboxes ?? [], messages: shownMessages(state, undefined, turnsOfSession === undefined ? undefined : heldWakes(state, now, turnsOfSession)) }
 }
 
 // The page's own messages folder for this progress.md, named by the rule of scripts/runtime-folder.ts

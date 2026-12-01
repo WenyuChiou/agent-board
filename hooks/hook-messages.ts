@@ -218,14 +218,15 @@ const wakeStop = (state: MessageState, one: Message, now: number, turnsOfSession
   // Only the message the next turn's hook takes: a wake for any other would start a turn that hands that one over instead.
   return claimMessages(state, box, now, PROBE_NONCE).messages[0]?.id === one.id ? turns.stopped : undefined
 }
-// The queued messages a failed wake that may have reached Antigravity keeps from a wake of their own, so they wait for the
-// conversation's next turn (#1609); a turn log that cannot be read holds them too, as it holds a wake. Only the board sends
-// on the wake route and it keeps one open message per session (PAIR_OPEN_CAP), so the failed message is no longer queued.
+// The queued messages an earlier wake that may have reached Antigravity (sent, started, or failed after agentapi ran) keeps
+// from a wake of their own until that turn's Stop, as wakeStop's one wake per Stop does, so they wait for the conversation's
+// next turn (#1609); a turn log that cannot be read holds them too, as it holds a wake. Only the board sends on the wake
+// route and it keeps one open message per session (PAIR_OPEN_CAP), so the earlier wake's message is no longer queued.
 export const heldWakes = (state: MessageState, now: number, turnsOfSession: TurnsOfSession): ReadonlySet<string> => {
   const held = new Set<string>()
   for (const one of state.messages) {
     if (one.status !== 'queued' || one.woke !== undefined || !isWakeMessage(one)) continue
-    const holding = state.messages.filter(other => other !== one && other.to === one.to && other.wakeAfter !== undefined && other.wake === 'failed' && !isUnsentWake(other))
+    const holding = state.messages.filter(other => other !== one && other.to === one.to && other.wakeAfter !== undefined && !isUnsentWake(other))
     if (holding.length === 0) continue
     const box = state.mailboxes?.find(mailbox => mailbox.id === one.target && mailbox.surface === one.surface && mailbox.expires > now)
     if (box === undefined) continue

@@ -74,7 +74,7 @@ export const messageStatus = (one: StatusMessage, now: number, s: Strings = ZH_T
   if (one.status === 'queued' && one.lapsedAt !== undefined) return shown('queued', s.statusQueued(`${s.statusWhenBack} · ${relativeTime(one.updated, now, s)}`), 'wait')
   // A message the Antigravity sidecar wakes is queued until the new turn takes it, so it says how the wake went (#1396). A
   // wake that was sent or started is on a route that goes in now, so it keeps the 20 s clock (#1843); one that failed, has
-  // no sidecar or is held by another message's failed wake (#1609) waits for the next turn, which has none.
+  // no sidecar or is held by an earlier wake (#1609) waits for the next turn, which has none.
   if (one.status === 'queued' && one.wake !== undefined && (one.wake === 'failed' || one.wake === 'off' || one.wake === 'held' || now - one.updated < NOW_ROUTE_MS)) return shown('queued', one.wake === 'sent' ? s.agyWoken : one.wake === 'failed' ? s.agyWakeFailed : one.wake === 'started' ? s.agyWaking : one.wake === 'held' ? s.agyWakeHeld : s.agySidecarOff, 'wait')
   const hasClock = one.status === 'uncertain' || isNowRoute(one) || one.wake === 'sent' || one.wake === 'started'
   if (hasClock && now - one.updated >= NOW_ROUTE_MS) return unsure(s.statusWhyNoAnswer)

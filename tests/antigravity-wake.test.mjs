@@ -17,7 +17,7 @@ registerHooks({ resolve(specifier, context, next) {
     return next(`${specifier}.ts`, context)
   }
 } })
-const { createMessaging, readTurnLog, startSeq, appendTurnStop } = await import('../scripts/board-messaging.ts')
+const { createMessaging, readQueuedMessaging, readTurnLog, startSeq, appendTurnStop } = await import('../scripts/board-messaging.ts')
 const { RECEIVER_ROUTES } = await import('../hooks/receiver-routes.ts')
 const { mailboxId, SIDECAR_ALIVE_MS, WAKE_IDLE_MS, turnsOfLog } = await import('../hooks/hook-messages.ts')
 const { sha256 } = await import('../hooks/sha256.ts')
@@ -107,7 +107,7 @@ const world = (reports = { [APP]: T - 20_000, [APP_2]: T - 20_000, [TERMINAL]: T
   const saved = id => JSON.parse(readFileSync(join(dir, 'messages', 'messages.json'), 'utf8')).messages.find(one => one.id === id)
   // The sidecar's nonce for a message, worked out from the message as the board does (the board keeps none).
   const nonceOf = id => sha256(`wake:${id}:${saved(id).hash}`).slice(0, 16)
-  return { hub, reports, written, log, text, sizeOf, startsIn, append, appendStart, enroll, stop, stopCall, report, ready, send, poll, shown, saved, nonceOf, close: () => { hub.close(); rmSync(dir, { recursive: true, force: true }) } }
+  return { hub, messages, reports, written, log, text, sizeOf, startsIn, append, appendStart, enroll, stop, stopCall, report, ready, send, poll, shown, saved, nonceOf, close: () => { hub.close(); rmSync(dir, { recursive: true, force: true }) } }
 }
 const using = async fn => {
   const w = world()
@@ -202,6 +202,10 @@ test('a wake the sidecar never ran, whose message is dismissed, does not hold th
     w.hub.act('wake-attempt', { id: failing.id, nonce: failing.nonce }, T + 1200)
     assert.deepEqual(w.hub.act('wake-report', { id: failing.id, nonce: failing.nonce, status: 'failed', error }, T + 1300), { ok: true })
     assert.equal(w.saved('m-fail').wakeError, error)
+    // The code stays on the board: not on the page, the terminal board, or a resend's receipt.
+    assert.equal(w.shown('m-fail', T + 2000).wakeError, undefined, error)
+    assert.equal(readQueuedMessaging(w.messages, T + 2000).messages.find(one => one.id === 'm-fail').wakeError, undefined, error)
+    assert.ok(!JSON.stringify(w.send(APP, 'm-fail', T + 2000)).includes(error), error)
     assert.deepEqual(w.poll(T + 2000), { wakes: [] }, error)
     // Dismissed, the failed message no longer holds the conversation: a new message gets its own wake, with no turn since.
     w.hub.act('dismiss', { id: 'm-fail' }, T + 2500)
@@ -227,6 +231,8 @@ test('a wake that may have reached Antigravity, whose message is dismissed, hold
     // One wake per Stop: the failed one may have started a turn, so no second wake goes for the same Stop.
     assert.deepEqual(w.poll(T + 3000), { wakes: [] }, String(error))
     assert.equal(w.shown('m-next', T + 3000).wake, 'held', String(error))
+    // The terminal board and --json read the same turn log, so they say held too.
+    assert.equal(readQueuedMessaging(w.messages, T + 3000).messages.find(one => one.id === 'm-next').wake, 'held', String(error))
     assert.deepEqual(messageStatus(w.shown('m-next', T + 30_000), T + 30_000, EN), { state: 'queued', line: EN.agyWakeHeld, tone: 'wait', updatedAt: T + 2500 }, String(error))
     // The next turn takes it, as on the next-turn route.
     assert.equal(w.enroll(APP, IDE, T + 40_000).id, 'm-next', String(error))
@@ -256,6 +262,8 @@ test('a wake reported sent, whose message is then dismissed, still holds the nex
   w.hub.act('dismiss', { id: 'm-sent' }, T + 2500)
   w.send(APP, 'm-next', T + 2500)
   assert.deepEqual(w.poll(T + 3000), { wakes: [] })
+  // Its card says so, as for a failed wake that may have reached Antigravity.
+  assert.equal(w.shown('m-next', T + 3000).wake, 'held')
 }))
 
 test('the app\'s idle route sends at once only while the sidecar has polled within its window, and the card follows', () => using(w => {
@@ -1264,4 +1272,8 @@ test('the card says woken, wake failed, waking, sidecar not on or held by a fail
     assert.equal(typeof s[key], 'string', key)
     assert.ok(page.text().includes(s[key]), `${key}: ${page.text()}`)
   }
+  // The held words themselves, so an empty or wrong entry in any table fails (#1609).
+  assert.equal(EN.agyWakeHeld, 'An earlier wake may have reached Antigravity, so this waits for its next turn.')
+  assert.equal(ZH_TW.agyWakeHeld, '先前一次喚醒可能已經送到 Antigravity，這則訊息會等它的下一回合。')
+  assert.equal(ZH_CN.agyWakeHeld, '先前一次唤醒可能已经送到 Antigravity，这条消息会等它的下一回合。')
 })

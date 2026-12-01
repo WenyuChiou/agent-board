@@ -178,7 +178,7 @@ export const readQueuedMessaging = (directory: string, now: number) => {
     if (lstatSync(resolve(directory)).isSymbolicLink()) return undefined
     const found = readSettings(join(resolve(directory), 'messages.json'))
     if (found.kind !== 'ok') return undefined
-    return queuedMessagingOf(found.text, now)
+    return queuedMessagingOf(found.text, now, (agent, session) => readTurnLog(resolve(directory), agent, session))
   } catch { return undefined }
 }
 
