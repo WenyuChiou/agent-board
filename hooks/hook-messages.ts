@@ -135,9 +135,7 @@ export const WAKE_IDLE_MS = 10_000
 // start whose line begins before that size. Each line is one write with a newline on each side, so a cut line is cut apart
 // from its neighbours. A start sends its number, its place among the starts, with its take. The order comes from the hooks'
 // own sequence, not from any clock; a progress report says nothing of it, since a model may report waiting before its
-// turn ends. A Stop's `at` only feeds the 10 s wait below. A turn that started before the log was there has no start line;
-// its Stop's board script writes one, with a stop that ends it, so every reader counts that turn as ended (appendTurnRepair
-// in scripts/board-messaging.ts, #1838).
+// turn ends. A Stop's `at` only feeds the 10 s wait below.
 export type TurnOrder = { started: number; stopped: number; stoppedAt: number }
 // What the board reads of a log: the order, and the length of the text it was read from, which a wake-attempt compares with
 // the log's size a second time.

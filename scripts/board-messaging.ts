@@ -865,33 +865,13 @@ export const appendTurnStop = (directory: string, agent: string, session: string
   if (current === undefined || !isCount(named) || named > current) return false
   return appendTurnLineTried(directory, agent, session, token => `\nE ${named} ${Date.now()} ${token}\n`) !== undefined
 }
-// A turn that started before the log was there, as one that started before any board made the messages folder (#1838), has
-// no start line, so its stop ends nothing and the conversation reads busy until its next turn. After a Stop's line, a log that
-// holds a stop and no start line at all gets one start line and a stop that ends it, in one write: the start's line begins
-// right after the log's length L as read, so it sits at offset L, and the stop names L + 1, which ends it and nothing after it.
-// Every reader, an older board's too, then counts that turn as started and ended. A start that lands between the read and this
-// write sits at L instead and is the one this stop ends, while the repair's start stays open, so the log reads one turn
-// running, which holds the wake until the next Stop. One try only: a lost repair leaves the log as it was.
-export const appendTurnRepair = (directory: string, agent: string, session: string): boolean => {
-  let text: string
-  try { text = readLogText(turnLogFile(directory, agent, session)) } catch { return false }
-  const turns = turnsOfLog(text)
-  // `stoppedAt` is a whole stop's time, so a log with no whole stop, or only unreadable lines, is left alone.
-  if (turns.started !== 0 || turns.stoppedAt <= 0) return false
-  const token = randomBytes(16).toString('hex')
-  // The stop carries the last stop's time, so the 10 s wait still counts from the turn's own end.
-  try { appendTurnLine(directory, agent, session, `\nS ${token}\n\nE ${text.length + 1} ${turns.stoppedAt} ${token}\n`); return true } catch { return false }
-}
 // The number a turn start sends with its take: the place of its own line among the log's starts, or, when no line of its own
-// is there, the number of starts plus one, so the take alone holds the wake through `busySeq`. With no start line at all it
-// is 2: a turn that started before the log was there may still be running, and its Stop's repair (appendTurnRepair) counts
-// it as the first, so this take outnumbers it and still holds the wake (#1838). Undefined when the log cannot be read; a
-// missing log has no starts.
+// is there, the number of starts plus one, so the take alone holds the wake through `busySeq`. Undefined when the log cannot be
+// read; a missing log has no starts.
 export const startSeq = (directory: string, agent: string, session: string, token?: string): number | undefined => {
   let text = ''
   try { text = readLogText(turnLogFile(directory, agent, session)) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return undefined }
-  const { started } = turnsOfLog(text)
-  return (token === undefined ? undefined : startOrdinal(text, token)) ?? started + (started === 0 ? 2 : 1)
+  return (token === undefined ? undefined : startOrdinal(text, token)) ?? turnsOfLog(text).started + 1
 }
 // The hook worker marks the turn before it starts the board script (hooks/hook-safety.ts) and hands on what it wrote: the
 // file, the mark and the token of its line, or, for a Stop that could not append, the size it read first, or `none` when it

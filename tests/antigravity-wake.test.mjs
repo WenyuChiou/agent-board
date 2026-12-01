@@ -17,7 +17,7 @@ registerHooks({ resolve(specifier, context, next) {
     return next(`${specifier}.ts`, context)
   }
 } })
-const { createMessaging, readTurnLog, startSeq, appendTurnStop, appendTurnRepair } = await import('../scripts/board-messaging.ts')
+const { createMessaging, readTurnLog, startSeq, appendTurnStop } = await import('../scripts/board-messaging.ts')
 const { RECEIVER_ROUTES } = await import('../hooks/receiver-routes.ts')
 const { mailboxId, SIDECAR_ALIVE_MS, WAKE_IDLE_MS, turnsOfLog } = await import('../hooks/hook-messages.ts')
 const { sha256 } = await import('../hooks/sha256.ts')
@@ -439,68 +439,6 @@ test('a start appended after a Stop read the log\'s size stays open and holds th
   assert.deepEqual(w.poll(T + 61_000 + WAKE_IDLE_MS).wakes.map(one => one.id), ['m-open'])
 }))
 
-test('a turn that started before the board made the messages folder is idle after its Stop, its wake follows, and the woken turn holds the next wake until its own Stop (#1838)', () => using(w => {
-  // The turn started with no folder, so no start line is there; its Stop read no log (size 0) and appended its line, its board
-  // script wrote the turn's start and a stop that ends it (scripts/codex-local.ts), and the turn end opened the mailbox, as
-  // scripts/hook-delivery.ts does.
-  w.stop(APP, T - 20_000)
-  assert.match(w.text(APP), STOP_LINE)
-  assert.deepEqual(turnsOfLog(w.text(APP)), { started: 0, stopped: 0, stoppedAt: T - 20_000, size: w.sizeOf(APP) })
-  assert.equal(appendTurnRepair(dirname(w.log(APP)), 'antigravity', APP), true)
-  // The reader is main's (hooks/hook-messages.ts), so an older board reading this log counts the same: one turn, ended, at
-  // the Stop's own time.
-  assert.deepEqual(turnsOfLog(w.text(APP)), { started: 1, stopped: 1, stoppedAt: T - 20_000, size: w.sizeOf(APP) })
-  // A second Stop's repair finds the start line and writes nothing.
-  const repaired = w.text(APP)
-  assert.equal(appendTurnRepair(dirname(w.log(APP)), 'antigravity', APP), false)
-  assert.equal(w.text(APP), repaired)
-  w.hub.act('mailbox-open', { agent: 'antigravity', session: APP, surface: IDE }, T - 20_000)
-  w.poll(T)
-  assert.equal(w.send(APP, 'm-late', T).line, 'now')
-  const { wakes } = w.poll(T + 1000)
-  assert.deepEqual(wakes.map(one => one.id), ['m-late'])
-  assert.deepEqual(w.hub.act('wake-attempt', { id: 'm-late', nonce: wakes[0].nonce }, T + 1500), { ok: true })
-  assert.equal(w.saved('m-late').wakeAfter, 1)
-  // The woken turn's own line is the second start. Its take hands the message over and holds the wake until its Stop.
-  w.appendStart(APP)
-  const seq = startSeq(dirname(w.log(APP)), 'antigravity', APP, w.text(APP).trimEnd().slice(-32))
-  assert.equal(seq, 2)
-  delete w.reports[APP]
-  const handed = w.enroll(APP, IDE, T + 3000, undefined, { seq })
-  assert.equal(handed?.id, 'm-late')
-  w.hub.act('mailbox-accept', { agent: 'antigravity', session: APP, id: handed.id, nonce: handed.nonce }, T + 3500)
-  assert.deepEqual(turnsOfLog(w.text(APP)), { started: 2, stopped: 1, stoppedAt: T - 20_000, size: w.sizeOf(APP) })
-  // The row reads waiting while that turn runs, so the next message goes on the now route and only the log holds its wake.
-  w.report(APP, T + 3800)
-  assert.equal(w.send(APP, 'm-next', T + 4000).line, 'now')
-  assert.deepEqual(w.poll(T + 60_000), { wakes: [] })
-  // Its Stop ends it, and the next message's wake follows 10 s later: the first wake's Stop is behind it.
-  w.stop(APP, T + 61_000)
-  assert.deepEqual(w.poll(T + 61_000 + WAKE_IDLE_MS).wakes.map(one => one.id), ['m-next'])
-}))
-
-test('a take sent before the first stop with no start had landed still holds the wake until its own turn\'s Stop (#1838)', () => using(w => {
-  // The first turn started before the folder, and its Stop read size 0 but has not appended yet. The next turn starts: its
-  // line cannot be appended, and its take, on a log with no start line, sends 2 (startSeq).
-  delete w.reports[APP]
-  const seq = startSeq(dirname(w.log(APP)), 'antigravity', APP, undefined)
-  assert.equal(seq, 2)
-  assert.equal(w.enroll(APP, IDE, T - 25_000, undefined, { isAppendLost: true, seq }), null)
-  assert.equal(w.hub.snapshot(T - 25_000).mailboxes[0].busySeq, 2)
-  // Then the first turn's Stop line lands and its repair counts that turn as the first, so the take's 2 is not taken for it.
-  w.stop(APP, T - 20_000, false, { size: 0 })
-  assert.equal(appendTurnRepair(dirname(w.log(APP)), 'antigravity', APP), true)
-  assert.deepEqual(turnsOfLog(w.text(APP)), { started: 1, stopped: 1, stoppedAt: T - 20_000, size: w.sizeOf(APP) })
-  w.poll(T)
-  w.send(APP, 'm-busy', T)
-  assert.deepEqual(w.poll(T + 60_000), { wakes: [] })
-  assert.deepEqual(w.hub.act('wake-attempt', { id: 'm-busy', nonce: w.nonceOf('m-busy') }, T + 60_000), { ok: false, code: 'NOT_HELD' })
-  // That turn's own Stop ends no line of its own, so the hold stays until the next turn's take hands the message over.
-  w.stop(APP, T + 61_000)
-  assert.deepEqual(w.poll(T + 61_000 + WAKE_IDLE_MS), { wakes: [] })
-  assert.equal(w.enroll(APP, IDE, T + 80_000)?.id, 'm-busy')
-}))
-
 test('a turn end\'s open keeps the surface a live mailbox has, and makes a missing one with the surface it names (#1838)', () => using(w => {
   // agy TUI started the session's last turn; a late turn end from the app opens it again and does not move it.
   w.enroll(APP, TUI, T - 10_000)
@@ -510,50 +448,6 @@ test('a turn end\'s open keeps the surface a live mailbox has, and makes a missi
   assert.throws(() => w.hub.act('mailbox-open', { agent: 'antigravity', session: APP }, T - 4_000), /INVALID_TEXT/)
   w.hub.act('mailbox-open', { agent: 'antigravity', session: APP_2, surface: IDE }, T)
   assert.equal(w.hub.snapshot(T).mailboxes.find(one => one.session === APP_2).surface, IDE)
-}))
-
-// Reads the turn log through readFileSync once with `during` run right after that read, as another hook landing between a
-// repair's read and its write (scripts/board-messaging.ts appendTurnRepair).
-const afterLogRead = (during, fn) => {
-  const read = fs.readFileSync
-  let isDone = false
-  fs.readFileSync = (path, ...rest) => {
-    const found = read(path, ...rest)
-    if (!isDone && String(path).endsWith('.turns.log')) { isDone = true; during() }
-    return found
-  }
-  syncBuiltinESMExports()
-  try { return fn() } finally { fs.readFileSync = read; syncBuiltinESMExports() }
-}
-
-test('a turn start that lands between a repair\'s read and its write is the turn the repair\'s stop ends, so the log reads one turn running until its Stop (#1838)', () => using(w => {
-  w.stop(APP, T - 20_000)
-  w.hub.act('mailbox-open', { agent: 'antigravity', session: APP, surface: IDE }, T - 20_000)
-  assert.equal(afterLogRead(() => w.appendStart(APP), () => appendTurnRepair(dirname(w.log(APP)), 'antigravity', APP)), true)
-  // The landed start sits where the repair read the log's end, so the repair's stop ends it, and the repair's own start
-  // stays open: two starts, one ended.
-  assert.deepEqual(turnsOfLog(w.text(APP)), { started: 2, stopped: 1, stoppedAt: T - 20_000, size: w.sizeOf(APP) })
-  w.poll(T)
-  w.send(APP, 'm-race', T)
-  assert.deepEqual(w.poll(T + 60_000), { wakes: [] })
-  // The running turn's Stop ends both, and the wake follows 10 s later.
-  w.stop(APP, T + 61_000)
-  assert.deepEqual(w.poll(T + 61_000 + WAKE_IDLE_MS).wakes.map(one => one.id), ['m-race'])
-}))
-
-test('two Stops that repair one log at once leave one turn open, so the wake waits for the next turn\'s take, as it did before the repair (#1838)', () => using(w => {
-  w.stop(APP, T - 20_000)
-  w.hub.act('mailbox-open', { agent: 'antigravity', session: APP, surface: IDE }, T - 20_000)
-  const repair = () => appendTurnRepair(dirname(w.log(APP)), 'antigravity', APP)
-  assert.equal(afterLogRead(() => assert.equal(repair(), true), repair), true)
-  // Both read no start; the second's start comes after the first's stop, so it stays open.
-  assert.deepEqual(turnsOfLog(w.text(APP)), { started: 2, stopped: 1, stoppedAt: T - 20_000, size: w.sizeOf(APP) })
-  w.poll(T)
-  w.send(APP, 'm-twice', T)
-  assert.deepEqual(w.poll(T + 60_000), { wakes: [] })
-  // No wake starts a turn; the next turn's take hands the message over, as with no repair at all.
-  delete w.reports[APP]
-  assert.equal(w.enroll(APP, IDE, T + 80_000)?.id, 'm-twice')
 }))
 
 test('two Stops that read the same size end the same turns, and a start appended after both reads still holds the wake', () => using(w => {
@@ -1011,30 +905,9 @@ test('the board script takes the start the hook worker appended and does not app
     assert.equal(b.text().split('\n').filter(line => /^S [0-9a-f]{32}$/.test(line)).length, 4)
     // A Stop with no mark at all reads the log's size itself and appends its one line, which ends all four.
     assert.deepEqual(await b.run('d', 'Stop', 'null'), [{ started: 4, stopped: 4 }])
-    // With no log, or no start line, a start's number is two: a turn that started before the log was there may still be
-    // running, and its Stop's repair counts it as the first (#1838).
+    // With no log, a start's number is one.
     rmSync(b.file)
-    assert.equal(startSeq(b.messages, 'antigravity', APP, undefined), 2)
-  } finally { b.close() }
-})
-
-test('an Antigravity Stop\'s board script writes the start of a turn the log was not there for, with a stop that ends it, and a Stop the worker could not size writes nothing (#1838)', async () => {
-  const b = await boardHome()
-  try {
-    mkdirSync(b.messages, { recursive: true })
-    // The turn started before the folder; its worker read no log (size 0), appended its Stop's line and handed on its token.
-    const token = 'c'.repeat(32), only = `\nE 0 5 ${token}\n`
-    writeFileSync(b.file, only)
-    // A Stop the worker marked with no usable size writes nothing, not even the repair.
-    await b.run('a', 'Stop', JSON.stringify({ file: b.file, mark: 'stop' }))
-    assert.equal(b.text(), only)
-    assert.deepEqual(await b.run('b', 'Stop', JSON.stringify({ file: b.file, mark: 'stop', token })), [{ started: 1, stopped: 1 }])
-    assert.match(b.text(), new RegExp(`^${only}\\nS ([0-9a-f]{32})\\n\\nE ${only.length + 1} 5 \\1\\n$`))
-    // A later Stop finds the start line and writes only its own.
-    const kept = b.text()
-    assert.deepEqual(await b.run('c', 'Stop', 'null'), [{ started: 1, stopped: 1 }])
-    assert.equal(b.text().startsWith(kept), true)
-    assert.equal(b.text().split('\n').filter(line => /^S [0-9a-f]{32}$/.test(line)).length, 1)
+    assert.equal(startSeq(b.messages, 'antigravity', APP, undefined), 1)
   } finally { b.close() }
 })
 
