@@ -661,14 +661,14 @@ test('the legacy Cursor reporter pairs beforeSubmitPrompt with its own afterAgen
   assert.equal(result.session, prompt.session)
 }))
 
-test('a reporter that cannot run node still writes the receipt and the board drops its words', () => fixture(async home => {
+test('a reporter that cannot run node still writes the metadata receipt and keeps none of the prompt\'s words', () => fixture(async home => {
   const { reporterPs1, reporterSh, shellQuote } = await import('../hooks/connect-pure.ts')
   const { readTurn } = await import('../hooks/inbox.ts')
   const { HOOK_INPUT_TIMEOUT } = await import('../hooks/hook-safety.ts')
   const seen = new Set()
   const tools = join(home, 'tools')
   mkdirSync(tools)
-  for (const name of ['mkdir', 'date', 'cat', 'mv', 'rm', 'find', 'uname', 'sleep', 'tail']) {
+  for (const name of ['mkdir', 'date', 'cat', 'mv', 'rm', 'find', 'uname', 'sleep', 'tail', 'grep', 'sed']) {
     const located = spawnSync(sh, ['-c', `command -v ${name}`], { encoding: 'utf8', windowsHide: true })
     assert.equal(located.status, 0, located.stderr)
     const file = join(tools, name)
@@ -692,7 +692,7 @@ test('a reporter that cannot run node still writes the receipt and the board dro
     // Keep diagnostics in this owned fixture, not a developer or CI profile.
     // PSModulePath remains inherited; this is isolation, not a timing repair.
     const env = { ...process.env, HOME: home, USERPROFILE: home, PATH: shellPath(tools) }
-    // Both hosts must retain a receipt when Node is missing, fails, or returns nothing.
+    // Both hosts must retain a metadata receipt when Node is missing, fails, or returns nothing.
     for (const failure of ['missing', 'failed', 'empty']) {
       const node = join(tools, 'node')
       if (failure === 'missing') {
@@ -726,7 +726,12 @@ test('a reporter that cannot run node still writes the receipt and the board dro
         assertPromptReceiptCount(result, context, home)
         const receipt = saved.find(one => !seen.has(one.file))
         seen.add(receipt.file)
-        assert.deepEqual(JSON.parse(receipt.body), JSON.parse(raw))
+        // The metadata fallback, never the payload: no prompt, transcript or words of either (#1452).
+        const body = JSON.parse(receipt.body)
+        assert.equal(body.session_id, 'synthetic-fallback')
+        assert.equal('prompt' in body, false)
+        assert.equal('transcript_path' in body, false)
+        assert.equal(receipt.body.includes('PRIVATE_'), false, receipt.body)
         const turn = readTurn(receipt.file, receipt.body)
         assert.equal(turn.prompt, '')
         assert.equal(turn.answer, '')

@@ -1,5 +1,6 @@
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
+import { readdir, readFile } from 'node:fs/promises'
 import { isAbsolute, posix, win32 } from 'node:path'
 import { ackLine, boardClient, deliveryPrompt } from './message-client.mjs'
 import { openWebSocketStdio } from './ws-stdio.mjs'
@@ -10,7 +11,8 @@ export const messagingReceiver = {
   agent: 'codex',
   kind: 'live',
   // The live run woke an idle Codex CLI session on the shared daemon after its ~10-minute watch (#1578, #1814);
-  // a message during a running turn is not recorded (#1409).
+  // a message during a running turn is not recorded (#1409). With a Codex terminal window open a message goes in at the next
+  // tick (#1652; timing record docs/validation/2026-11-26-codex-daemon-short-wait-live.md).
   surfaces: [{ name: 'Daemon', id: 'Codex daemon', evidence: 'docs/validation/2026-11-13-codex-cli-wake-live.md' }],
   routes: {
     idle: { line: 'afterWait', record: 'docs/validation/2026-11-13-codex-cli-wake-live.md', surfaces: ['Codex daemon'] },
@@ -33,16 +35,101 @@ const TICK_MS = 3000
 const APPROVAL_LIMIT_MS = 120_000
 // The first daemon whose unload delay the record read and ran live; an older or unnamed one is read as "nobody attached".
 const MIN_DAEMON = [0, 169, 0]
+// The same version as text: the card, the doctor and setup name it, and CODEX_LEAST_VERSION in hooks/messaging.ts is pinned to it by a test.
+export const MIN_DAEMON_VERSION = MIN_DAEMON.join('.')
 // The daemon's unload delay when its config names none (60 s), and the margin added to it for the time a request and its answer
 // take and for two clocks that do not run alike. A person can set the delay (`thread_unload_delay_secs` in Codex's config), so the
 // receiver asks the daemon for the delay of the thread's folder. A delay set for one thread only (`codex -c
 // thread_unload_delay_secs=…`, or a client's `config` on `thread/start`) is not in that answer, and no answer of the daemon names
-// it (Codex 0.169.0), so the receiver never waits less than 10 minutes with the margin (UNLOAD_LEAST_MS): a per-thread delay
-// up to 10 minutes cannot keep a thread listed past that with nobody on it (#1578).
+// it (Codex 0.169.0), so without a way to tell that a Codex terminal window is open the receiver never waits less than 10
+// minutes with the margin (UNLOAD_LEAST_MS): a per-thread delay up to 10 minutes cannot keep a thread listed past that with
+// nobody on it (#1578). Every thread this receiver watches is on the background service that a terminal `codex` starts and
+// uses, and a terminal's own thread has the folder's delay (a `-c` override runs in a process of its own, never on the
+// daemon), so while at least one Codex terminal window process is alive a message needs no quiet wait at all: that process is the
+// sign a person is there (#1652). The process list is read only once a message is claimed (`readClients`), never while nothing waits.
 const UNLOAD_DEFAULT_SECS = 60
 const UNLOAD_MARGIN_MS = 5000
 const UNLOAD_LEAST_MS = 10 * 60_000
 const UNLOAD_MS = UNLOAD_LEAST_MS + UNLOAD_MARGIN_MS
+// How a Codex terminal window is told from the rest of the process list (#1652), and how long the list may take. A window is a
+// Codex program that is not the app-server and is not the npm launcher; one is known by its process id and start time, and the
+// same window is the same id with a start time within the drift hooks/session-liveness.ts allows.
+const AGENT_START_DRIFT_MS = 3000
+// The live run of 2026-11-26 timed the Windows list (PowerShell, CIM) at 1.6 to 5.7 s on a busy computer: a slow read is still an
+// answer, and one cut short sends the message to the 10-minute route.
+const CLIENTS_LIMIT_MS = 10_000
+const CLIENTS_ASK_LIMIT_MS = 11_000
+// A thread with no window found is kept off the short wait for this many ticks, so a waiting message costs one read in that time.
+const HOLD_TICKS = 10
+// A Codex program running as a server, not as a person's window: its command word, after the program and its flags, is one of
+// these. A prompt or a flag's value that names one is not the command, so it is still a window (#1907).
+const SERVER_COMMANDS = new Set(['app-server', 'exec-server', 'mcp-server'])
+// macOS's `ps` joins the arguments with spaces and no quotes, so a flag's value with a space (`-C "/tmp/My Project"`) cannot be
+// told from the command after it: there a server's name anywhere after the program still means a server, the safe side.
+const SERVER_ANYWHERE = /(?:^|[\s"])(?:app|exec|mcp)-server(?=\s|"|$)/
+// Codex's flags that take their value as the next argument (`codex --help`, 0.174); a flag written `--flag=value`, or any other
+// flag, is one argument.
+const VALUE_FLAGS = new Set(['-c', '--config', '--enable', '--disable', '-i', '--image', '-m', '--model', '--local-provider', '-p', '--profile', '-s', '--sandbox', '-a', '--ask-for-approval', '-C', '--cd', '--add-dir'])
+// The arguments of a command line, each with its quotes taken off. On Windows they are read as CommandLineToArgvW reads them: the
+// program runs to the next space, or to its closing quote; after it, a quote opens or closes a quoted part, two quotes inside one
+// are a plain quote that also closes it (`"app-server"""` is `app-server"`), and backslashes count only before a quote (2n of
+// them and a quote: n backslashes, the quote opens or closes; 2n + 1: n backslashes and a plain quote), so `-c k=\"v\"
+// exec-server` is three arguments (#1990 review). The Linux reader writes each argument that holds a space or a quote inside
+// quotes, with its own quotes turned to `'`, so there a quote only opens or closes.
+const argumentsOf = (argv, isWindows) => {
+  const line = String(argv), args = []
+  const isSpace = at => line[at] === ' ' || line[at] === '\t'
+  let at = 0
+  while (isSpace(at)) at += 1
+  if (at >= line.length) return args
+  let program = ''
+  if (line[at] === '"') {
+    at += 1
+    while (at < line.length && line[at] !== '"') program += line[at++]
+    at += 1
+  } else while (at < line.length && !isSpace(at)) program += line[at++]
+  args.push(program)
+  for (;;) {
+    while (isSpace(at)) at += 1
+    if (at >= line.length) return args
+    let one = '', isQuoted = false
+    while (at < line.length && (isQuoted || !isSpace(at))) {
+      if (isWindows && line[at] === '\\') {
+        let count = 0
+        while (line[at] === '\\') { count += 1; at += 1 }
+        if (line[at] !== '"') { one += '\\'.repeat(count); continue }
+        one += '\\'.repeat(count >> 1)
+        if (count % 2 === 1) { one += '"'; at += 1 }
+        continue
+      }
+      if (line[at] === '"') {
+        // Two quotes inside a quoted part are one plain quote, and the quoted part ends there, as CommandLineToArgvW reads them.
+        if (isWindows && isQuoted && line[at + 1] === '"') { one += '"'; at += 2; isQuoted = false; continue }
+        isQuoted = !isQuoted
+        at += 1
+        continue
+      }
+      one += line[at++]
+    }
+    args.push(one)
+  }
+}
+// The command word Codex reads: the first argument after the program that is not a flag or a flag's value, or ''.
+const serverWord = (argv, isWindows) => {
+  const args = argumentsOf(argv, isWindows)
+  for (let at = 1; at < args.length; at += 1) {
+    const one = args[at]
+    if (!one.startsWith('-')) return one
+    if (VALUE_FLAGS.has(one)) at += 1
+  }
+  return ''
+}
+// Codex's commands that run with no window of a person's (`codex --help`, 0.174): a one-shot run (`exec`, `e`, `review`) such as
+// another tool's, the account and setup tools, and the servers. Only the word right after the program is read: Codex reads that
+// word as its command, never as a prompt, so a prompt or a resumed session (`resume`, `fork`) is still a window. A command after
+// flags (`codex -c k=v exec`) is still read as a window, the wait the person's own window would give.
+const NO_WINDOW_COMMANDS = new Set(['exec', 'e', 'review', 'login', 'logout', 'mcp', 'plugin', 'app-server', 'remote-control', 'app', 'completion', 'update', 'doctor', 'sandbox', 'debug', 'apply', 'a', 'queue', 'archive', 'delete', 'migrate-rollouts', 'migrate-nfs-db', 'unarchive', 'exec-server', 'mcp-server', 'features', 'help'])
+const commandWord = argv => /^\s*(?:"[^"]*"|\S+)\s+([^\s"]+)(?=\s|$)/.exec(argv)?.[1] ?? ''
 // Whether a listing asked at `listedAt` is one wait after a stretch that began at `since`: the longer of `unloadMs` and the
 // folder's unload delay (`delay`) with its margin (#1578).
 export const isWaitOver = ({ since, listedAt, delay, unloadMs = UNLOAD_MS, unloadMarginMs = UNLOAD_MARGIN_MS }) =>
@@ -59,8 +146,207 @@ const LEFT = new Set(['unsubscribed', 'notSubscribed', 'notLoaded'])
 const OVER = new Set(['completed', 'interrupted', 'failed'])
 // The board's refusals of a receipt that are about the message itself (it expired, was dismissed, or is settled otherwise): the
 // same receipt would be refused again, whichever connection sent it.
-const SETTLED = new Set(['MESSAGE_EXPIRED', 'MESSAGE_DISMISSED', 'RECEIPT_CONFLICT', 'TARGET_MISMATCH', 'CLAIM_REQUIRED', 'INVALID_RECEIPT', 'INVALID_TEXT', 'UNKNOWN_FIELD'])
+const SETTLED = new Set(['MESSAGE_EXPIRED', 'MESSAGE_DISMISSED', 'RECEIPT_CONFLICT', 'TARGET_MISMATCH', 'CLAIM_REQUIRED', 'INVALID_RECEIPT', 'INVALID_TEXT', 'UNKNOWN_FIELD', 'ACK_REQUIRED'])
 const RETRY_MAX_MS = 30_000
+
+// The Codex terminal windows among process rows `{ pid, started (ms), name, argv }` (`argv` a string, or null when unreadable).
+// A window is a row named `codex.exe` (Windows, any letter case) or `codex` (elsewhere) whose command line is readable, does not
+// name the app-server, and whose start time is known. Returns each window as `pid:started` and whether the list is unsure: a
+// Codex-named row that cannot be read, with no clear window found.
+export const terminalClients = (rows, platform = process.platform) => {
+  const isCodex = platform === 'win32' ? name => /^codex\.exe$/i.test(name) : name => name === 'codex'
+  const isServer = platform === 'darwin' ? argv => SERVER_ANYWHERE.test(argv) : argv => SERVER_COMMANDS.has(serverWord(argv, platform === 'win32'))
+  const clients = []
+  let isUnsure = false
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (!isCodex(String(row?.name ?? ''))) continue
+    const isKnown = typeof row.argv === 'string' && row.argv !== '' && Number.isSafeInteger(row.started) && row.started > 0 && Number.isSafeInteger(row.pid) && row.pid > 0
+    if (!isKnown) { isUnsure = true; continue }
+    // The app-server, and the servers the Codex desktop app starts (exec-server) or a host starts (mcp-server), are no window.
+    if (isServer(row.argv) || NO_WINDOW_COMMANDS.has(commandWord(row.argv))) continue
+    clients.push(`${row.pid}:${row.started}`)
+  }
+  return { clients, isUnsure: isUnsure && clients.length === 0 }
+}
+// Whether one window is in both lists: the same process id, started within the drift of each other. A fresh list alone would take
+// any new Codex process for the window that was there, so the list read right before the start is held to the decision's.
+export const hasSameClient = (before, after) => {
+  const split = one => { const at = String(one).indexOf(':'); return [Number(String(one).slice(0, at)), Number(String(one).slice(at + 1))] }
+  return before.some(a => after.some(b => {
+    const [pidA, startA] = split(a), [pidB, startB] = split(b)
+    return pidA === pidB && Math.abs(startA - startB) <= AGENT_START_DRIFT_MS
+  }))
+}
+// Rows from the Windows query: `pid|creation time in 100 ns ticks since 1601|name|command line` per line; a line that is not
+// that is the rest of the line before it. Anything else, or nothing before the first row, is an unreadable list.
+export const parseWindowsClients = text => {
+  const rows = []
+  for (const line of String(text).split(/\r?\n/)) {
+    if (line.trim() === '') continue
+    const head = /^(\d+)\|(\d*)\|([^|]*)\|(.*)$/.exec(line)
+    if (head === null) {
+      if (rows.length === 0) throw new Error('CLIENTS_UNPARSABLE')
+      const last = rows[rows.length - 1]
+      if (last.argv !== null) last.argv += '\n' + line
+      continue
+    }
+    const started = head[2] === '' ? null : Number(BigInt(head[2]) / 10000n - 11644473600000n)
+    rows.push({ pid: Number(head[1]), started, name: head[3], argv: head[4] === '' ? null : head[4] })
+  }
+  return rows
+}
+// Rows from `ps -axo pid=,lstart=,command=` (C locale, UTC); only the Codex programs are kept.
+export const parsePsClients = text => {
+  const rows = []
+  for (const line of String(text).split('\n')) {
+    if (line.trim() === '') continue
+    const head = /^\s*(\d+)\s+([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.*)$/.exec(line)
+    if (head === null) throw new Error('CLIENTS_UNPARSABLE')
+    const command = head[3]
+    // ps joins a program's words with spaces, unquoted. A command whose first word is the codex program is one. A `/codex` further
+    // on may be a program in a folder with a space, or another program's argument: that row is kept with no command line, so it
+    // reads as one that cannot be read (the 10-minute route), never as a window.
+    const isProgram = /^(?:\S*\/)?codex(?=\s|$)/.test(command)
+    if (!isProgram && !/\/codex(?=\s|$)/.test(command)) continue
+    const started = Date.parse(`${head[2]} UTC`)
+    rows.push({ pid: Number(head[1]), started: Number.isFinite(started) && started > 0 ? started : null, name: 'codex', argv: isProgram ? command : null })
+  }
+  return rows
+}
+// The process list, asked without blocking the page's server (never execFileSync), with a limit. Any error, timeout or odd output
+// rejects: the list cannot be read, and the receiver then keeps the 10-minute wait.
+const askProcesses = (program, args, options, parse) => new Promise((done, fail) => {
+  const child = execFile(program, args, { windowsHide: true, timeout: CLIENTS_LIMIT_MS, maxBuffer: 16_000_000, encoding: 'utf8', ...options }, (error, stdout) => {
+    if (error) { fail(error); return }
+    try { done(parse(stdout)) } catch (odd) { fail(odd) }
+  })
+  child.stdin?.end()
+})
+const windowsShell = () => win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+const WINDOWS_QUERY = '$ErrorActionPreference = \'Stop\'; Get-CimInstance Win32_Process -Filter "Name=\'codex.exe\'" | ForEach-Object { $t = if ($_.CreationDate) { $_.CreationDate.ToFileTimeUtc() } else { \'\' }; \'{0}|{1}|{2}|{3}\' -f $_.ProcessId, $t, $_.Name, $_.CommandLine }'
+const readWindowsClients = () => askProcesses(windowsShell(), ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_QUERY], { env: childEnvironment(process.env) }, parseWindowsClients)
+const readMacClients = () => askProcesses('/bin/ps', ['-axo', 'pid=,lstart=,command='], { env: { ...childEnvironment(process.env), LC_ALL: 'C', TZ: 'UTC' } }, parsePsClients)
+const linuxTicks = stat => {
+  const close = stat.lastIndexOf(')')
+  const ticks = close < 0 ? NaN : Number(stat.slice(close + 2).trim().split(/\s+/)[19])
+  return Number.isSafeInteger(ticks) && ticks >= 0 ? ticks : null
+}
+// /proc/<pid>/cmdline holds the exact arguments, split by NUL. They are written as one line the way Windows gives it: an argument
+// with a space or a quote is put in quotes, so a prompt (`codex "review this"`) is not read as Codex's `review` command.
+export const linuxCommandLine = text => String(text).split('\0').filter(one => one !== '')
+  .map(one => /[\s"]/.test(one) ? `"${one.replace(/"/g, "'")}"` : one).join(' ') || null
+// Linux reads /proc, with no process started; the start time is worked out as scripts/local-lock.ts does.
+const readLinuxClients = async () => {
+  const self = linuxTicks(await readFile('/proc/self/stat', 'utf8'))
+  const rows = []
+  for (const id of (await readdir('/proc')).filter(name => /^[1-9]\d*$/.test(name))) {
+    let stat
+    try { stat = await readFile(`/proc/${id}/stat`, 'utf8') } catch { continue }
+    const open = stat.indexOf('('), close = stat.lastIndexOf(')')
+    if (open < 0 || close < open || stat.slice(open + 1, close) !== 'codex') continue
+    const ticks = linuxTicks(stat)
+    let argv = null
+    try { argv = linuxCommandLine(await readFile(`/proc/${id}/cmdline`, 'utf8')) } catch { /* Unreadable: the row says so. */ }
+    rows.push({ pid: Number(id), started: ticks === null || self === null ? null : Math.round(performance.timeOrigin + (ticks - self) * 10), name: 'codex', argv })
+  }
+  return rows
+}
+export const readCodexClients = () => process.platform === 'win32' ? readWindowsClients()
+  : process.platform === 'linux' ? readLinuxClients()
+    : process.platform === 'darwin' ? readMacClients() : Promise.reject(new Error('CLIENTS_UNSUPPORTED'))
+
+// On Windows a new PowerShell takes 1.6 to 5.7 s to answer one process-list read, and one kept open answers the same query in
+// 0.5 to 0.7 s (docs/validation/2026-11-26-codex-daemon-delivery-live.md), so the reader keeps one open (#1898). It starts at the
+// first read, never before; each read sends the query as one line and takes the answer up to a line holding only that read's end
+// marker. Reads go one at a time to the same helper. A helper that has not answered within limitMs is stopped and that read
+// cannot be read; a helper that exits during a read is replaced once and asked again; a helper that cannot start sends this read
+// and every later one to a new PowerShell, as before. A helper that was stopped or replaced is never heard again, so its late
+// answer or exit changes nothing. close() stops the helper and every read after it is refused. Linux and macOS read as before.
+// `start` is how a helper is started (`spawn`); a test passes its own to reach the helper's process.
+const helperArgs = ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', '-']
+export const createCodexClientsReader = ({ platform = process.platform, shell = windowsShell(), args = helperArgs, limitMs = CLIENTS_LIMIT_MS, fallback = readWindowsClients, native = readCodexClients, start = spawn } = {}) => {
+  // `onSend` is told when this read's query goes out, after the reads before it: a caller's limit counts from there.
+  const sendOf = options => { try { options?.onSend?.() } catch { /* The caller's own. */ } }
+  if (platform !== 'win32') return { read: (why, options) => Promise.resolve().then(() => { sendOf(options); return native() }), close: () => undefined }
+  let helper = null, isClosed = false, isBroken = false, queue = Promise.resolve(), count = 0
+  // Marks a helper as not heard any more and ends its process; its pending read, if any, is answered by the caller.
+  const stop = one => { one.isDead = true; if (helper === one) helper = null; try { one.child.kill() } catch { /* Already gone. */ } }
+  const begin = () => {
+    let child
+    try { child = start(shell, args, { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'], env: childEnvironment(process.env) }) } catch { return null }
+    const one = { child, out: '', isDead: false, wait: null }
+    child.on('error', () => died(one))
+    // A program that is not there has no process id: the reader goes back to a new PowerShell per read.
+    if (child.pid === undefined) { one.isDead = true; return null }
+    child.stdout.setEncoding('utf8')
+    child.stdout.on('data', text => { if (!one.isDead) { one.out += text; one.wait?.check() } })
+    child.stdin.on('error', () => died(one))
+    child.on('exit', () => died(one))
+    hold(one, false)
+    return one
+  }
+  // An idle helper does not keep the board's process running; one that is answering a read does, as a new PowerShell would.
+  const hold = (one, isHeld) => {
+    for (const handle of [one.child, one.child.stdout, one.child.stdin]) { try { isHeld ? handle?.ref?.() : handle?.unref?.() } catch { /* Gone. */ } }
+  }
+  // A helper that exited, failed to start or whose stdin failed is not heard any more. Its process is ended too: one whose stdin
+  // failed can still be running, and is no longer the helper that close() stops.
+  const died = one => {
+    if (one.isDead) return
+    one.isDead = true
+    if (helper === one) helper = null
+    try { one.child.kill() } catch { /* Already gone. */ }
+    one.wait?.died()
+  }
+  const ask = (one, marker) => new Promise((done, fail) => {
+    const timer = setTimeout(() => { one.wait = null; hold(one, false); stop(one); fail(new Error('CLIENTS_TIMEOUT')) }, limitMs)
+    timer.unref?.()
+    const end = () => { clearTimeout(timer); one.wait = null; hold(one, false) }
+    one.wait = {
+      check: () => {
+        const lines = one.out.split(/\r?\n/)
+        const at = lines.indexOf(marker)
+        if (at < 0) return
+        end()
+        one.out = lines.slice(at + 1).join('\n')
+        const answer = lines.slice(0, at)
+        if (answer.some(line => line.startsWith('AB_ERR|'))) { fail(new Error('CLIENTS_UNREADABLE')); return }
+        try { done(parseWindowsClients(answer.join('\n'))) } catch (odd) { fail(odd) }
+      },
+      died: () => { end(); fail(Object.assign(new Error('CLIENTS_HELPER_EXITED'), { isExit: true })) },
+      closed: () => { end(); fail(new Error('CLIENTS_CLOSED')) },
+    }
+    one.out = ''
+    hold(one, true)
+    // A query whose Get-CimInstance fails still ends with its marker, after an AB_ERR line.
+    one.child.stdin.write(`try { ${WINDOWS_QUERY} } catch { 'AB_ERR|' + $_ }; '${marker}'\n`)
+  })
+  const readOnce = async options => {
+    if (isClosed) throw new Error('CLIENTS_CLOSED')
+    sendOf(options)
+    if (isBroken) return fallback()
+    for (let attempt = 0; ; attempt++) {
+      if (helper === null) {
+        helper = begin()
+        if (helper === null) { isBroken = true; return fallback() }
+      }
+      try { return await ask(helper, `__AB_END_${++count}__`) } catch (error) {
+        if (error?.isExit !== true || attempt >= 1 || isClosed) throw error
+      }
+    }
+  }
+  return {
+    read: (why, options) => { const once = () => readOnce(options); const run = queue.then(once, once); queue = run.catch(() => undefined); return run },
+    close: () => {
+      isClosed = true
+      const one = helper
+      if (one === null) return
+      const wait = one.wait
+      stop(one)
+      wait?.closed()
+    },
+  }
+}
 
 // The Codex program to run, as a path that needs no shell: an `.exe` or a script Node runs. On Windows
 // the `codex.cmd` an npm install leaves is a shell script, so its Codex script is run by Node instead,
@@ -99,7 +385,7 @@ export const explicitCodexExecutable = (given, { platform = process.platform, ex
 // arguments nor in its environment.
 const childEnvironment = env => Object.fromEntries(Object.entries(env).filter(([name, value]) => typeof value === 'string' && !/^AGENT_BOARD_/i.test(name)))
 
-const connectDaemon = async ({ executable, socket, env, onMessage, onClose }) => {
+const connectDaemon = async ({ executable, socket, env, onMessage, onClose, readyMs }) => {
   if (!isAbsolute(executable)) throw new Error('EXPLICIT_EXECUTABLE_REQUIRED')
   const args = ['app-server', 'proxy', ...(socket ? ['--sock', socket] : [])]
   const options = { windowsHide: true, env: childEnvironment(env) }
@@ -148,11 +434,25 @@ const connectDaemon = async ({ executable, socket, env, onMessage, onClose }) =>
   const kill = () => { lost(); websocket.close(); child.kill() }
   let info
   try {
-    await websocket.ready
-    info = await request('initialize', { clientInfo: { name: 'agent-board-codex-receiver', version: '1' } })
+    // readyMs: a caller that only looks (the doctor, setup) gives up on a proxy that never answers, rather than wait for ever. It
+    // bounds the handshake and the initialize answer together, so the read takes no more than readyMs in all.
+    const until = readyMs === undefined ? undefined : performance.now() + readyMs
+    await (until === undefined ? websocket.ready : Promise.race([websocket.ready, new Promise((_, refuse) => setTimeout(() => refuse(new Error('OWNER_TIMEOUT')), readyMs).unref())]))
+    info = await request('initialize', { clientInfo: { name: 'agent-board-codex-receiver', version: '1' } }, until === undefined ? undefined : Math.max(1, until - performance.now()))
     websocket.send(JSON.stringify({ method: 'initialized', params: {} }))
   } catch (error) { kill(); await exited; throw error }
   return { request, info, isOpen: () => isOpen, kill, close: async () => { kill(); await exited } }
+}
+
+// The version the running daemon names, the one the receiver delivers through, read the way the receiver reads it: through
+// `codex app-server proxy`, then `initialize`, then closed (#2038). Null when it names none; undefined when it cannot be reached
+// within readyMs. The doctor and setup report it, since an updated Codex program leaves an older daemon running until it restarts.
+export const readDaemonVersion = async ({ executable, socket, env = process.env, readyMs = 5000 }) => {
+  let daemon
+  try {
+    daemon = await connectDaemon({ executable, socket, env, readyMs, onMessage: () => undefined, onClose: () => undefined })
+    return daemonVersionOf(daemon.info)
+  } catch { return undefined } finally { await daemon?.close() }
 }
 
 // Every thread the running daemon has loaded. A thread that is not in this list is never resumed, so a
@@ -172,12 +472,15 @@ const loadedThreads = async daemon => {
   return loaded
 }
 
+// The version a Codex names in its answer to `initialize` (`codex_cli_rs/0.169.0 (…)`), or null when it names none (#2038).
+export const daemonVersionOf = info => /\/(\d+\.\d+\.\d+)/.exec(String(info?.userAgent ?? ''))?.[1] ?? null
+
 // Whether the daemon unloads a thread 60 s after its last subscriber leaves, the one trace a person's client leaves. It names itself
 // in the answer to `initialize`; one that does not, or an older one, is read as not telling.
 export const hasUnloadDelay = info => {
-  const found = /\/(\d+)\.(\d+)\.(\d+)/.exec(String(info?.userAgent ?? ''))
-  if (found === null) return false
-  const version = found.slice(1).map(Number)
+  const named = daemonVersionOf(info)
+  if (named === null) return false
+  const version = named.split('.').map(Number)
   for (const [i, least] of MIN_DAEMON.entries()) if (version[i] !== least) return (version[i] ?? 0) > least
   return true
 }
@@ -201,23 +504,34 @@ export const testUnloadMs = (env, parent) => {
   return typeof pid === 'string' && /^[1-9]\d*$/.test(pid) && Number(pid) === parent && Number.isInteger(given) && given >= 100 && given <= 65_000 ? given : undefined
 }
 
+// What a page started by a test finds in the process list, in place of the real one: AGENT_BOARD_CODEX_CLIENTS is `none`, `one` or
+// `unreadable`, and is taken only from a test process that named itself (AGENT_BOARD_TEST_PID) and started the page, as testUnloadMs.
+export const testClients = (env, parent, platform = process.platform) => {
+  const pid = env.AGENT_BOARD_TEST_PID, given = env.AGENT_BOARD_CODEX_CLIENTS
+  if (!(typeof pid === 'string' && /^[1-9]\d*$/.test(pid) && Number(pid) === parent)) return undefined
+  if (given === 'none') return async () => []
+  if (given === 'one') return async () => [{ pid: 4242, started: 1_700_000_000_000, name: platform === 'win32' ? 'codex.exe' : 'codex', argv: 'codex' }]
+  if (given === 'unreadable') return async () => { throw new Error('CLIENTS_UNREADABLE') }
+  return undefined
+}
+
 const input = prompt => [{ type: 'text', text: prompt, text_elements: [] }]
 // Whether a user message item is this delivery's own: its echoed claim nonce, or the exact text it was sent with.
 const isOwnInput = (item, pending) => item.clientId === pending.nonce
   || Array.isArray(item.content) && item.content.some(part => part?.type === 'text' && part.text === pending.prompt)
 // Takes a board message for each Codex thread that a person has open and the board knows, and starts one turn with it when the
-// thread reads idle. The daemon tells nobody who is subscribed to a thread. It keeps a thread loaded while any client is subscribed
-// to it or a turn runs, and unloads it 60 s after the later of "the last one left" and "the last turn ended". So a listed thread
-// shows a person's client only when nothing else can have kept it loaded: the receiver counts a listing only if it was asked for
-// one wait after the start of an unbroken stretch in which the receiver itself saw all three, that it held no subscription to
-// the thread, that every status it read was idle, and that every listing showed the thread (`quiet`, `sample`). The wait is the
-// unload delay the daemon's config gives the thread's folder, with a margin, and never less than unloadMs; a delay that cannot be
-// read is not guessed. Whatever the receiver did not see starts the stretch again, and until one is complete the answer is
-// "nobody": the message stays queued. So the first message to a thread waits one wait after the receiver first sees it, and so
-// does each message after a delivery. The
+// thread reads idle. Every thread here is on the background service. The daemon tells nobody who is subscribed to a thread, so a
+// person's Codex window is told from the process list (#1652), read only when a message was claimed (`readClients`: 'decide' at the
+// claim, 'join' right before the receiver joins, 'start' before the turn when the board took long to answer). A window found: the
+// message goes in at the next tick of a thread that reads idle in a fresh look and listing, however recently its last turn ended.
+// No window: the claim goes back `unsent` and the thread is kept off this route for HOLD_TICKS ticks. A list that cannot be read:
+// the claim goes back and the thread waits as it did before the process check (`quiet`, `sample`): the daemon keeps a thread loaded
+// until 60 s (its config's delay for the folder) after the last client left or the last turn ended, so a listing one wait after
+// an unbroken stretch the receiver saw, with no subscription of its own and idle statuses, shows a person's client; the wait is
+// the folder's delay with a margin, never less than unloadMs, and a delay that cannot be read is not guessed. The
 // receiver stays out of the thread while it waits: it joins to deliver one message and leaves when the turn ends. A claim that
-// meets a busy thread or nobody attached is held here, never given back (the board's claim is the only change of owner), and the
-// board's own 30-minute limit on an unanswered message covers it. `threads()` gives the Codex session ids the board knows, and
+// meets a busy thread or nobody attached is given back or held here, and the board's own 30-minute limit on an unanswered message
+// covers it. `threads()` gives the Codex session ids the board knows, and
 // throws when it cannot tell. Nothing is started for a thread the daemon has not loaded, nothing goes through Codex's queue,
 // and a running turn is never steered (#1409).
 export const startCodexReceiver = ({
@@ -230,9 +544,21 @@ export const startCodexReceiver = ({
   // The tick that the watch's gap rule counts in on `now`'s clock (two looks more than two of these apart end the stretch). It
   // is tickMs, the timer's own period, except in a test that runs `now` faster than the wall clock to watch a whole wait (#1578).
   watchTickMs = tickMs,
+  // The process list, `async (why) => rows` (why: 'decide', 'join' or 'start'), and the platform its rows are read for (#1652).
+  // With no `clients`, the list is read by `clientsReader`, which on Windows keeps one PowerShell open and is closed with this
+  // receiver (#1898).
+  clients, clientsReader, platform = process.platform,
+  // The wall clock a claim's time is read on, against the board's own claim time. A test holds it, so a runner that pauses cannot
+  // run a claim short or out before the test says so (#1878).
+  claimNow = () => Date.now(),
+  // A thread another receiver holds: the background-resume receiver of a closed Codex window (#2037). It is not attached here
+  // while it does, so two connections never contest one card; a later tick attaches it once it is let go.
+  isTaken = () => false,
 }) => {
   if (typeof threads !== 'function' || !isAbsolute(executable ?? '')) throw new Error('EXPLICIT_EXECUTABLE_REQUIRED')
   const client = boardClient(boardUrl)
+  const reader = clientsReader ?? (clients === undefined ? createCodexClientsReader() : null)
+  const readList = clients ?? reader.read
   const attached = new Map()
   let daemon = null, isTicking = false, isClosed = false, closing = null, connecting = null, failures = 0, retryAt = 0
   // The newest list of loaded threads, with the time its request was sent: a thread it shows was still loaded after that time.
@@ -257,18 +583,43 @@ export const startCodexReceiver = ({
   // approval-limit check in flight.
   const subs = new Map()
   const subOf = thread => {
-    if (!subs.has(thread)) subs.set(thread, { mayBeSubscribed: false, isInUse: false, joins: 0, leaving: null, hasLeaveFailed: false, leaveFails: 0, interrupt: null, watch: null, isChecking: false, owed: null })
+    if (!subs.has(thread)) subs.set(thread, { mayBeSubscribed: false, isInUse: false, joins: 0, leaving: null, hasLeaveFailed: false, leaveFails: 0, interrupt: null, watch: null, isChecking: false, owed: null, acking: null })
     return subs.get(thread)
   }
   // What the receiver has seen of each thread from outside it. since: the start of the unbroken stretch described above, or null
   // when there is none yet. last: when the last look was answered. marker: the thread's `updatedAt` at that look. epoch: counts
   // the breaks, so a look asked before one cannot start a stretch after it. sampling: the look in flight. delay: the longest
   // unload delay the daemon's config gave for the thread's folder at any look, or null while none could be read. The daemon fixes
-  // a thread's delay when it loads it, so a config that was changed to a shorter one since does not shorten the wait.
+  // a thread's delay when it loads it, so a config that was changed to a shorter one since does not shorten the wait. noneEpoch:
+  // the epoch a find of no window started, so a later find in the same stretch does not start it again.
   const quiet = new Map()
-  let hasConfigFailed = false
+  let hasConfigFailed = false, hasClientsFailed = false
+  // A thread kept off the short wait (#1652). none: a claim found no Codex window, so for HOLD_TICKS ticks it is not claimed on the
+  // short wait; unreadable: the process list could not be read. Either way the message waits as it did before the process check
+  // and goes with no check once that wait is over; for none the wait counts from the find (holdNone): a thread nobody holds is
+  // unloaded long before, so one still listed is held by a client the list does not show as a window, and a message never waits
+  // with no end. An unreadable hold ends when its message
+  // goes, and the next message reads the list again, so one failed read is not kept for the thread. A readable list that finds a
+  // window ends either.
+  const holds = new Map()
+  // How many times the daemon said it closed each thread: a close during a process-list read voids what the read decided.
+  const closes = new Map()
+  const holdOf = thread => {
+    const hold = holds.get(thread)
+    if (hold === undefined) return null
+    if (hold.until !== null && Date.now() >= hold.until) { holds.delete(thread); return null }
+    return hold
+  }
+  // No window found: the 10-minute wait starts again, since the stretch may have begun while a window was open, and a thread whose
+  // window just closed is still listed for its unload delay. Only the first such find in a stretch starts it again: a later one,
+  // after the hold ended and the list was read again, does not, so the message never waits with no end.
+  const holdNone = thread => {
+    holds.set(thread, { kind: 'none', until: Date.now() + HOLD_TICKS * tickMs })
+    const q = quietOf(thread)
+    if (q.noneEpoch !== q.epoch) { restart(thread); q.noneEpoch = q.epoch }
+  }
   const quietOf = thread => {
-    if (!quiet.has(thread)) quiet.set(thread, { since: null, last: null, marker: undefined, epoch: 0, sampling: null, delay: null })
+    if (!quiet.has(thread)) quiet.set(thread, { since: null, last: null, marker: undefined, epoch: 0, sampling: null, delay: null, isIdle: false, noneEpoch: null, lookedAt: null, looked: null, isLooking: false, peeking: null, isDelayUnknown: false })
     return quiet.get(thread)
   }
   // Something happened that the stretch cannot span: it starts again at a later look.
@@ -286,13 +637,13 @@ export const startCodexReceiver = ({
     if (daemon !== on) throw new Error('OWNER_DISCONNECTED')
     // A thread that any listing leaves out was unloaded, whatever a later one shows.
     for (const thread of quiet.keys()) if (!set.has(thread)) restart(thread)
-    if (sentAt >= listing.sentAt) listing = { set, sentAt }
+    if (sentAt >= listing.sentAt) listing = { set, sentAt, isRead: true }
     return set
   }
   const read = async thread => {
     const found = (await ask('thread/read', { threadId: thread, includeTurns: false }))?.thread
     if (typeof found?.status?.type !== 'string') throw new Error('INVALID_OWNER_RESPONSE')
-    return { status: found.status.type, marker: found.updatedAt, cwd: found.cwd, isWaiting: Array.isArray(found.status.activeFlags) && found.status.activeFlags.includes('waitingOnApproval') }
+    return { status: found.status.type, marker: found.updatedAt, cwd: found.cwd, isEphemeral: found.ephemeral === true, isWaiting: Array.isArray(found.status.activeFlags) && found.status.activeFlags.includes('waitingOnApproval') }
   }
   // The unload delay the daemon's config gives a thread in this folder, project config included. Asked of the daemon, which reads
   // its own config: the receiver never opens the person's Codex home. A refusal or an odd answer is reported once per connection.
@@ -315,6 +666,13 @@ export const startCodexReceiver = ({
   // watching. A look that is answered late starts a new stretch with its own answer. A turn that began and ended between two
   // looks, however far apart, shows only in the thread's `updatedAt`: a changed one ends the stretch, and a thread that reports
   // none never has one. A look that cannot read the thread's unload delay ends it too.
+  // What the short route needs from a look, noted as soon as thread/read answers (#1908): the thread read idle, is not an ephemeral
+  // one, and the receiver is out of it. The unload delay is the long route's alone, so its config/read never holds this.
+  const note = (q, thread, on, seen) => {
+    if (daemon !== on || quiet.get(thread) !== q) return
+    q.lookedAt = now()
+    q.isIdle = seen?.status === 'idle' && seen.isEphemeral !== true && subs.get(thread)?.mayBeSubscribed !== true
+  }
   const sample = thread => {
     const q = quietOf(thread)
     if (q.sampling !== null) return q.sampling
@@ -322,10 +680,13 @@ export const startCodexReceiver = ({
       const on = daemon, sentAt = now()
       if (q.last === null || sentAt - q.last > 2 * watchTickMs) restart(thread)
       // In the thread, or maybe in it, the receiver's own subscription keeps it loaded: nothing read now is about a person.
-      if (subs.get(thread)?.mayBeSubscribed === true) { q.since = null; return }
+      if (subs.get(thread)?.mayBeSubscribed === true) { q.since = null; q.isIdle = false; q.looked = null; q.isDelayUnknown = false; return }
       const epoch = q.epoch
       let seen = null, delay = null
-      try { seen = await read(thread) } catch { /* A look that failed saw nothing. */ }
+      q.isLooking = true
+      q.looked = read(thread).then(found => { seen = found }, () => { /* A look that failed saw nothing. */ })
+        .then(() => { q.isLooking = false; note(q, thread, on, seen) })
+      await q.looked
       if (seen?.status === 'idle') delay = await unloadDelay(seen.cwd)
       // The connection it was asked on is gone, and with it everything seen through it.
       if (daemon !== on || quiet.get(thread) !== q) return
@@ -334,28 +695,87 @@ export const startCodexReceiver = ({
       if (q.last !== null && at - q.last > 2 * watchTickMs) q.since = null
       q.last = at
       if (delay !== null) q.delay = Math.max(q.delay ?? 0, delay)
+      // What the poll says while the message is held (#1511): this look read the thread idle and could not read its unload delay.
+      // Every look sets it again, so a turn the person starts afterwards reads as watching, not as cannot-tell.
+      q.isDelayUnknown = seen?.status === 'idle' && delay === null
       const hasMarker = typeof seen?.marker === 'number' || typeof seen?.marker === 'string'
-      if (seen?.status !== 'idle' || delay === null || !hasMarker || q.epoch !== epoch || subs.get(thread)?.mayBeSubscribed === true || !listing.set.has(thread)) { q.since = null; return }
+      // An ephemeral thread (a short one the daemon closes by itself) is never a person's.
+      if (seen?.status !== 'idle' || seen.isEphemeral || delay === null || !hasMarker || q.epoch !== epoch || subs.get(thread)?.mayBeSubscribed === true || !listing.set.has(thread)) { q.since = null; return }
       if (seen.marker !== q.marker) { q.marker = seen.marker; q.since = null }
       if (q.since === null) q.since = at
-    })().finally(() => { q.sampling = null })
+    })().finally(() => { q.sampling = null; q.isLooking = false })
     return q.sampling
+  }
+  // The short route's look: the thread/read of a new sample, answered without waiting for its config/read. While a sample still
+  // waits on config/read (an unanswered one holds it up to its 5 s limit), a look of its own reads the thread, one at a time.
+  const look = thread => {
+    const q = quietOf(thread)
+    if (q.sampling === null) {
+      void sample(thread)
+      return q.looked ?? Promise.resolve()
+    }
+    if (q.isLooking && q.looked !== null) return q.looked
+    if (q.peeking !== null) return q.peeking
+    const on = daemon
+    q.peeking = read(thread).then(found => found, () => null).then(seen => note(q, thread, on, seen)).finally(() => { q.peeking = null })
+    return q.peeking
   }
   // A person's client is on the thread, or left it less than 60 s ago: the receiver is out of it, the stretch is unbroken up to
   // a look and a listing no older than two ticks, and that listing was asked for one wait after the stretch began. With no client
   // on it and no turn, the daemon would have unloaded the thread by then. Anything not known reads as nobody.
-  const isPersonAttached = thread => {
+  const isPersonAttached = (thread, floor = unloadMs) => {
     const q = quiet.get(thread), at = now()
+    // The short route (#1652) has no quiet wait: a person's Codex window is told by the process check in `deliver`, so a thread that
+    // reads idle in a fresh look and a fresh listing can take a message at the next tick, however recently a turn ended.
+    if (holdOf(thread) === null) {
+      return canTell && q !== undefined && q.lookedAt !== null && q.isIdle && subs.get(thread)?.mayBeSubscribed !== true && listing.set.has(thread)
+        && at - q.lookedAt <= 2 * watchTickMs && at - listing.sentAt <= 2 * watchTickMs
+    }
     if (!canTell || q === undefined || q.since === null || q.last === null || q.delay === null || subs.get(thread)?.mayBeSubscribed === true || !listing.set.has(thread)) return false
     if (at - q.last > 2 * watchTickMs || at - listing.sentAt > 2 * watchTickMs) return false
-    return isWaitOver({ since: q.since, listedAt: listing.sentAt, delay: q.delay, unloadMs, unloadMarginMs })
+    return isWaitOver({ since: q.since, listedAt: listing.sentAt, delay: q.delay, unloadMs: floor, unloadMarginMs })
   }
+  // The least wait for a thread: none (the folder's delay and the margin) unless it is on hold. No process list is read here: this
+  // runs on every board poll, whether or not a message waits.
+  const floorOf = thread => holdOf(thread) === null ? 0 : unloadMs
   // Whether a message can go to the thread now, from a fresh look and a listing no older than two ticks.
   const isReady = async thread => {
     if (!canTell || subs.get(thread)?.mayBeSubscribed === true) return false
-    await sample(thread)
+    // The short route waits for a look at the thread only; the long route for the whole sample, its unload delay included.
+    if (holdOf(thread) === null) await look(thread)
+    else await sample(thread)
     if (now() - listing.sentAt > 2 * watchTickMs) try { await list() } catch { return false }
-    return isPersonAttached(thread)
+    // A thread with no Codex window found is not claimed on the short wait until its hold is over; the 10-minute wait still holds.
+    return isPersonAttached(thread, floorOf(thread))
+  }
+  // Whether the process list shows a Codex terminal window now: 'clients' (with their ids), 'none', or 'unreadable' (an error, a
+  // timeout, an odd answer, or a Codex row that cannot be read with no clear window). Told once per daemon connection.
+  const readClients = async why => {
+    try {
+      const rows = await new Promise((done, fail) => {
+        // The kept-open reader answers one read at a time, so a read's limit counts from when its query is sent, not from the
+        // call: one waiting behind a slow read is not given up on while it waits (#1898). Any other reader counts from the call.
+        let timer = null
+        const arm = () => {
+          if (timer !== null) return
+          timer = setTimeout(() => fail(new Error('CLIENTS_TIMEOUT')), CLIENTS_ASK_LIMIT_MS)
+          timer.unref?.()
+        }
+        if (reader === null || readList !== reader.read) arm()
+        Promise.resolve().then(() => readList(why, { onSend: arm })).then(value => { clearTimeout(timer); done(value) }, error => { clearTimeout(timer); fail(error) })
+      })
+      if (!Array.isArray(rows)) throw new Error('CLIENTS_UNKNOWN')
+      const found = terminalClients(rows, platform)
+      if (found.clients.length > 0) return { kind: 'clients', ids: found.clients }
+      if (!found.isUnsure) return { kind: 'none', ids: [] }
+    } catch { /* Told below. */ }
+    if (!hasClientsFailed) { hasClientsFailed = true; onError(new Error('CLIENTS_UNKNOWN')) }
+    return { kind: 'unreadable', ids: [] }
+  }
+  // Whether the window found before is still there: one window of the earlier list, by process id and start time.
+  const isWindowThere = async (before, why) => {
+    const found = await readClients(why)
+    return found.kind === 'clients' && hasSameClient(before, found.ids)
   }
   // Leaves the thread so the daemon can unload it once nobody else is on it. One leave at a time: a second caller gets the one in
   // flight. Only the daemon's own word that this connection is out, or a lost connection (the daemon drops its subscriptions),
@@ -422,10 +842,10 @@ export const startCodexReceiver = ({
     }).finally(() => { asked.inFlight = null })
     return asked.inFlight
   }
-  // The board is told once what became of a message whose turn this receiver stopped: `uncertain`, with the reason. The delivery
-  // sends no receipt of its own for it (it ends without one when the wait runs out, and it ended without one if its board or
-  // daemon connection went first), so this is the only receipt after `accepted`. It goes through the board connection the
-  // receiver has for the session now, the one the message came on or a later one: the board takes a message's receipt from any
+  // The board is told once what became of a message whose delivery outlived its board connection or timed out waiting
+  // on an approval: `uncertain` (`APPROVAL_TIMEOUT`) or a late `acknowledged` (#1796). The delivery sends no receipt of
+  // its own for it, so this is the only receipt after `accepted`. It goes through the board connection the receiver has
+  // for the session now, the one the message came on or a later one: the board takes a message's receipt from any
   // connection of its session that is not contested. A receipt the board refuses because of the connection (contested, or let go)
   // or does not answer is kept for the next tick and the next connection, and says the same again. One it refuses because of the
   // message ends here, and so does one the board's own limit on an unanswered message has overtaken.
@@ -436,11 +856,24 @@ export const startCodexReceiver = ({
     if (Date.now() - owed.at >= ackMs) { sub.owed = null; return Promise.resolve() }
     if (!receiver || receiver.isClosed() || receiver.isContested()) return Promise.resolve()
     owed.isAsking = true
-    owed.inFlight = receiver.receipt(owed.message, 'uncertain', undefined, owed.error).then(() => { if (sub.owed === owed) sub.owed = null }, error => {
+    owed.inFlight = receiver.receipt(owed.message, owed.status, owed.reply, owed.error).then(() => { if (sub.owed === owed) sub.owed = null }, error => {
       owed.isAsking = false
       if (sub.owed === owed && SETTLED.has(error?.message)) sub.owed = null
     }).finally(() => { owed.inFlight = null })
     return owed.inFlight
+  }
+  const queueOwed = (thread, message, status, { reply, error } = {}) => {
+    subOf(thread).owed = { message, status, ...(reply === undefined ? {} : { reply }), ...(error === undefined ? {} : { error }), at: Date.now(), isAsking: false, inFlight: null }
+  }
+  const settleWatchedAck = (thread, sub, watch) => {
+    if (watch === null || watch.message === null || watch.turn === null) return false
+    if (watch.ended.get(watch.turn) !== 'completed') return false
+    const line = watch.acked.get(watch.turn)
+    if (line === undefined) return false
+    queueOwed(thread, watch.message, 'acknowledged', { reply: line })
+    watch.message = null
+    void report(thread)
+    return true
   }
   // Which turn a watch is for, when no answer to turn/start said: the thread's newest turn, asked for with its first user message
   // (`thread/turns/list` gives the newest turn first, and its summary of a turn carries that message). A turn that began with this
@@ -500,7 +933,7 @@ export const startCodexReceiver = ({
       // The message settles first: the interrupt makes the turn end as interrupted, which would otherwise be what the card reads.
       // A delivery that already told the board how it ended (an unanswered start, say) has left no message here.
       if (watch.message !== null) {
-        sub.owed = { message: watch.message, error: 'APPROVAL_TIMEOUT', at: Date.now(), isAsking: false, inFlight: null }
+        queueOwed(thread, watch.message, 'uncertain', { error: 'APPROVAL_TIMEOUT' })
         watch.message = null
         onError(new Error('APPROVAL_TIMEOUT'))
       }
@@ -581,6 +1014,8 @@ export const startCodexReceiver = ({
     const thread = p.threadId, sub = subs.get(thread), one = attached.get(thread)
     if (value.method === 'thread/closed') {
       listing.set.delete(thread)
+      holds.delete(thread)
+      closes.set(thread, (closes.get(thread) ?? 0) + 1)
       restart(thread)
       // An unloaded thread has no turn left to stop. Whether this connection is still subscribed is asked, not assumed (the tick's leave).
       if (sub) { sub.interrupt = null; endWatch(sub) }
@@ -601,7 +1036,10 @@ export const startCodexReceiver = ({
       }
       else if (typeof value.method === 'string' && value.method.endsWith('/requestApproval')) waitOnApproval(thread)
       else if (value.method === 'serverRequest/resolved') stopWaiting(sub)
-      else if (value.method === 'turn/started' && p.turn?.id) { if (watch.turn === null) watch.heard = p.turn.id }
+      else if (value.method === 'turn/started' && p.turn?.id) {
+        watch.begun.add(p.turn.id)
+        if (watch.turn === null) watch.heard = p.turn.id
+      }
       else if ((value.method === 'item/started' || value.method === 'item/completed') && p.item?.type === 'userMessage' && typeof p.turnId === 'string') {
         // A turn's first user message says whose it is. The delivery's own makes the turn known, before turn/start is answered
         // and also if it never is. Someone else's ends the watch of that turn; while the delivery still waits for the answer to
@@ -613,15 +1051,27 @@ export const startCodexReceiver = ({
           else if (watch.turn === p.turnId || watch.turn === null && watch.finish === null && watch.heard === p.turnId) endWatch(sub)
         }
       }
+      else if (value.method === 'item/completed' && p.item?.type === 'agentMessage' && typeof p.turnId === 'string') {
+        const line = ackLine(String(p.item.text ?? ''), watch.nonce)
+        if (line !== null) watch.acked.set(p.turnId, line)
+      }
       else if (value.method === 'turn/completed' && p.turn?.id) {
         stopWaiting(sub)
         // Kept on the watch itself: a turn can end before turn/start has named it.
-        watch.ended.add(p.turn.id)
+        watch.ended.set(p.turn.id, typeof p.turn.status === 'string' ? p.turn.status : '')
         const wasHeard = watch.heard === p.turn.id
         if (wasHeard) watch.heard = null
+        // A watch whose delivery already ended or whose board connection dropped/contested mid-turn carries a completed ACK
+        // forward via `sub.owed` so the card updates once the receiver reconnects (#1796).
+        if (watch.finish === null || !one || !one.receiver || one.receiver.isClosed() || one.receiver.isContested()) {
+          settleWatchedAck(thread, sub, watch)
+        }
         // The watch ends with its turn, and the tick's leave follows. So does one whose delivery is over and whose only
         // possible turn, heard to start and never named, has ended.
-        if (watch.turn === p.turn.id || watch.turn === null && watch.finish === null && wasHeard) endWatch(sub)
+        if (watch.turn === p.turn.id || watch.turn === null && watch.finish === null && wasHeard) {
+          endWatch(sub)
+          if (!sub.isInUse) void leave(thread)
+        }
       }
     }
     if (!one) return
@@ -652,6 +1102,8 @@ export const startCodexReceiver = ({
     listing = { set: new Set(), sentAt: 0 }
     quiet.clear()
     hasConfigFailed = false
+    hasClientsFailed = false
+    holds.clear()
     for (const sub of subs.values()) { sub.mayBeSubscribed = false; sub.hasLeaveFailed = false; sub.leaveFails = 0; if (sub.interrupt !== null) sub.interrupt.isAsking = false }
   }
   // close() waits for a connection still being made, and one that is made after close() began is ended at once (#1632).
@@ -743,15 +1195,24 @@ export const startCodexReceiver = ({
       one.receiver = await client.attach({
         agent: 'codex', session: thread, scope: 'session', turn: 'session', surface: SURFACE, unclaimed: true, marksStart: true, pollMs, verify, onError,
         // Nobody attached, or busy, is not a refusal: the lease stays alive and the message waits in the board, unclaimed.
-        canReceive: async () => !state.pending && one.deliveries === 0 && !sub.isInUse && await isReady(thread),
+        // Why it holds goes on the poll (#1511): busy while a delivery or a start is under way; needs-update when the daemon is older
+        // than MIN_DAEMON or names no version, so this receiver never delivers until Codex is updated (#2038); cannot-tell when the
+        // daemon gives no unload delay and the long route needs one; watching otherwise (not yet read idle with a person on it, or
+        // the wait not over).
+        canReceive: async () => {
+          if (state.pending || one.deliveries !== 0 || sub.isInUse) return 'busy'
+          if (await isReady(thread)) return true
+          if (!canTell) return 'needs-update'
+          return holdOf(thread) !== null && quiet.get(thread)?.isDelayUnknown === true ? 'cannot-tell' : 'watching'
+        },
         deliver: async (message, accepted, begin, unsent, starting) => {
           // The claim is held until a person has the thread open and it reads idle: a turn that began after the board's poll, or
           // one this connection has not heard of yet (the thread is read fresh right before the start), keeps the message waiting
           // here, or goes back to the board's queue (below). A connection that is lost meanwhile, or a wait past the board's limit, ends this with no
           // receipt: the board settles a claim it lost the connection of (`uncertain`, `DISCONNECTED`) or expired itself.
           // Measured from the board's own claim time, which is what it expires from, so nothing starts for a claim the card already shows as expired.
-          const waitsSince = Number.isFinite(message.claimed) && message.claimed > 0 ? message.claimed : Date.now()
-          const isDone = () => !isHeld() || Date.now() - waitsSince >= ackMs
+          const waitsSince = Number.isFinite(message.claimed) && message.claimed > 0 ? message.claimed : claimNow()
+          const isDone = () => !isHeld() || claimNow() - waitsSince >= ackMs
           // A claim that waits (the thread was busy, or a join was refused or got no answer, and each starts the wait again) goes back
           // to the board's queue, text and all, once too little of its time is left for a whole wait and two ticks: nothing was asked
           // of Codex for it, since turn/start comes only after this loop. The board then hands it out again when the thread reads as a
@@ -765,7 +1226,7 @@ export const startCodexReceiver = ({
           // turn/start and never asks again: the board hands the message out again if it took the give-back, and expires the claim if
           // it did not.
           let canGiveBack = typeof unsent === 'function', giveBackAt = 0, wasBusy = false
-          const isShort = () => ackMs - (Date.now() - waitsSince) < Math.max(unloadMs, (quiet.get(thread)?.delay ?? 0) + unloadMarginMs) + 2 * tickMs
+          const isShort = () => ackMs - (claimNow() - waitsSince) < (holdOf(thread) === null ? 0 : Math.max(unloadMs, (quiet.get(thread)?.delay ?? 0) + unloadMarginMs)) + 2 * tickMs
           // 'back': the board took it; 'held': the board saved nothing, so the claim is still this delivery's; 'unknown': either may be so.
           const giveBack = async () => {
             if (!canGiveBack || Date.now() < giveBackAt) return 'held'
@@ -814,15 +1275,44 @@ export const startCodexReceiver = ({
           // The board's answer to `starting` holds for the whole claim: once it took the receipt, a busy read and a new join lead to
           // a fresh idle read and turn/start, with no second `starting`, whose answer, if lost, would end a claim the board has
           // already marked.
-          let said = null
+          let said = null, startingSince = 0, ids = null, settledAck = null, acking = null, finishAck = null
           try {
+          try {
+            // A message was claimed, so now the process list is read: is a Codex terminal window open? None: the claim goes back and
+            // the thread is held off the short wait. Unreadable: it goes back too, and the message waits as it did before this check,
+            // then goes with no check. A thread already on that wait reads no list (#1652).
+            const decide = async () => {
+              const found = await readClients('decide')
+              if (found.kind === 'clients') { ids = found.ids; holds.delete(thread); return true }
+              if (found.kind === 'none') holdNone(thread)
+              else holds.set(thread, { kind: 'unreadable', until: null })
+              return false
+            }
+            if (holdOf(thread) === null && !await decide() && await giveBack() !== 'held') return undefined
             for (;;) {
               for (;;) {
                 if (isDone()) return undefined
                 // A leave that was refused or got no answer is asked again while this claim waits: the receiver is still in the
                 // thread for all it knows, and stays out of it until it can tell a person from its own subscription.
                 if (sub.mayBeSubscribed) await leave(thread)
-                else if (!sub.isInUse && await isReady(thread) && !isDone()) break
+                else if (!sub.isInUse && await isReady(thread) && !isDone()) {
+                  // On the 10-minute wait (a list that could not be read, or no window found), the message goes with no check, as
+                  // before the check.
+                  if (ids === null && holdOf(thread) !== null) break
+                  // The short route needs a window found for this claim. The window the decision found must be the one there now,
+                  // right before the join: the same process id and start time; a reused id is not that window. A claim with none
+                  // found (it kept its claim when it gave back, and its hold ended while it waited) reads the list again here.
+                  // Nothing was joined or asked of Codex, so a claim with no window goes back.
+                  // The read may take seconds: a thread the daemon unloaded meanwhile (thread/closed) is not joined, which would load
+                  // it again, even when it is listed again by then.
+                  const closed = closes.get(thread) ?? 0
+                  if (ids === null ? await decide() : await isWindowThere(ids, 'join')) {
+                    if (isDone()) return undefined
+                    if ((closes.get(thread) ?? 0) === closed && listing.set.has(thread)) break
+                  }
+                  if (ids !== null) { ids = null; holdNone(thread) }
+                  if (await giveBack() !== 'held') return undefined
+                }
                 if (!isDone() && isShort() && await giveBack() !== 'held') return undefined
                 await nextEvent()
               }
@@ -851,8 +1341,15 @@ export const startCodexReceiver = ({
               // holds the claim as a busy read does (#1370). A busy store saved nothing, so the receiver stays in the thread and asks
               // again after the next event: leaving and joining again would start the daemon's delay, and with it a whole wait. A
               // claim that is done, or too short of time for that wait, leaves as a busy one does, so the wait above gives it back.
-              let status
+              let status, isWindowGone = false
               for (;;) {
+                // A starting receipt that took more than a tick may have outlived the window: the list is read once more, before the
+                // thread's last fresh read, so turn/start still follows that read with nothing asked between them (#1370). A turn the
+                // person starts while the list is read shows in that read.
+                if (said === 'said' && ids !== null && startingSince !== 0 && Date.now() - startingSince > tickMs) {
+                  startingSince = 0
+                  if (!await isWindowThere(ids, 'start')) { isWindowGone = true; break }
+                }
                 status = undefined
                 try { status = await readStatus() } catch (error) {
                   // A read that got no answer started nothing either: it is asked again. A refused or odd answer is a refusal.
@@ -860,6 +1357,7 @@ export const startCodexReceiver = ({
                   if (error?.message !== 'OWNER_TIMEOUT') throw error
                 }
                 if (status !== 'idle' || !isIdle() || isDone() || said === 'said') break
+                if (startingSince === 0) startingSince = Date.now()
                 said = await sayStarting()
                 if (said === 'end') return undefined
                 if (said === 'held') {
@@ -867,10 +1365,12 @@ export const startCodexReceiver = ({
                   await nextEvent()
                 }
               }
-              if (said === 'said' && status === 'idle' && isIdle() && !isDone()) break
+              if (!isWindowGone && said === 'said' && status === 'idle' && isIdle() && !isDone()) break
+              if (isWindowGone) { ids = null; holdNone(thread) }
               // Busy: the receiver leaves again, so the thread is not kept loaded for a person who has gone.
               release()
               await leave(thread)
+              if (isWindowGone && await giveBack() !== 'held') return undefined
               await nextEvent()
             }
             const answer = new Promise((done, reject) => {
@@ -879,7 +1379,7 @@ export const startCodexReceiver = ({
               state.pending = { nonce: message.nonce, prompt: message.prompt, turn: null, begun: new Set(), firstInput: new Map(), acked: new Map(), ended: new Map(), done, reject }
               timer = setTimeout(() => reject(new Error('ACK_TIMEOUT')), ackMs)
               endWatch(sub)
-              sub.watch = watch = { message: { id: message.id, nonce: message.nonce }, nonce: message.nonce, prompt: message.prompt, turn: null, heard: null, firstInput: new Map(), ended: new Set(), timer: null, isOverdue: false, naming: null, checking: null, finish: () => done(undefined) }
+              sub.watch = watch = { message: { id: message.id, nonce: message.nonce }, nonce: message.nonce, prompt: message.prompt, turn: null, heard: null, begun: new Set(), firstInput: new Map(), acked: new Map(), ended: new Map(), timer: null, isOverdue: false, naming: null, checking: null, finish: () => done(undefined) }
             })
             void answer.catch(() => undefined)
             const prompt = deliveryPrompt(message)
@@ -888,9 +1388,11 @@ export const startCodexReceiver = ({
             // answer) may have been delivered. The claim nonce is the message id Codex records.
             let result, begunBefore = new Set()
             pending = state.pending
+            // The message goes now, so a hold for a list that could not be read ends with it: the next message reads the list again.
+            if (holds.get(thread)?.kind === 'unreadable') holds.delete(thread)
             // A request that cannot leave (the connection is already gone) starts nothing, as one the daemon refuses.
             const canLeave = daemon !== null && daemon.isOpen()
-            try { result = await ask('turn/start', { threadId: thread, input: input(prompt), clientUserMessageId: message.nonce }, 10_000, () => { begunBefore = new Set(pending.begun) }) } catch (error) {
+            try { result = await ask('turn/start', { threadId: thread, input: input(prompt), clientUserMessageId: message.nonce }, 10_000, () => { begunBefore = new Set([...pending.begun, ...watch.begun]) }) } catch (error) {
               if (error?.message === 'OWNER_REJECTED' || !canLeave) hasNoTurn = true
               if (error?.message !== 'OWNER_REJECTED') begin()
               throw error
@@ -902,7 +1404,8 @@ export const startCodexReceiver = ({
             // running, so the text joined it: uncertain, never an ordinary acceptance (#1370). A turn that began before the
             // answer but whose first user message is this delivery's is our own turn, not a joined one. When someone else's
             // message is heard only after the answer, settle() turns the acceptance into the same uncertain receipt.
-            if (pending.firstInput.get(result.turn.id) === false || (begunBefore.has(result.turn.id) && pending.firstInput.get(result.turn.id) !== true)) { hasNoTurn = true; throw new Error('TURN_JOINED') }
+            const firstOfTurn = pending.firstInput.get(result.turn.id) ?? watch.firstInput.get(result.turn.id)
+            if (firstOfTurn === false || (begunBefore.has(result.turn.id) && firstOfTurn !== true)) { hasNoTurn = true; throw new Error('TURN_JOINED') }
             state.pending.turn = result.turn.id
             watch.turn = result.turn.id
             if (!state.pending.ended.has(result.turn.id)) state.turn = result.turn.id
@@ -911,13 +1414,23 @@ export const startCodexReceiver = ({
             // None is sent once the board has been told that the turn was stopped (an approval limit shorter than this answer).
             if (watch.message !== null) await accepted().catch(onError)
             one.settle()
-            return await answer
+            const line = await answer
+            if (typeof line === 'string' && line.trim() && watch.message !== null) {
+              settledAck = { message: watch.message, line }
+              watch.message = null
+              acking = new Promise(done => { finishAck = done })
+              sub.acking = acking
+            }
           } catch (error) {
             // A delivery that its board connection or the daemon connection ended under a turn that is still watched sends no
             // receipt: the board settles the claim it lost the connection of, and the watch tells it if the turn has to be stopped
             // (`report`). Any other error is the delivery's own word on the message, and the watch then only stops the turn.
+            if (error?.message === 'OWNER_DISCONNECTED' && watch !== null && !hasNoTurn) {
+              settleWatchedAck(thread, sub, watch)
+              keepWatch()
+              return undefined
+            }
             if (keepWatch()) {
-              if (error?.message === 'OWNER_DISCONNECTED') return undefined
               watch.message = null
             }
             throw error
@@ -929,6 +1442,29 @@ export const startCodexReceiver = ({
             // On every way out (the turn ended, a refused start, a lost connection). A leave that must wait, for another delivery in
             // the thread, for an interrupt still asked of its turn or for a turn still watched, is the tick's.
             await leave(thread)
+          }
+          // Send the final ACK receipt only after `leave(thread)` completes (#318, #1796), falling back to `sub.owed` if disconnected or busy.
+          if (settledAck !== null) {
+            const { message: messageToAck, line } = settledAck
+            if (!one.receiver || one.receiver.isClosed() || one.receiver.isContested()) {
+              queueOwed(thread, messageToAck, 'acknowledged', { reply: line })
+              if (attached.get(thread)?.receiver && attached.get(thread).receiver !== one.receiver) void report(thread)
+              return undefined
+            }
+            try {
+              await one.receiver.receipt(messageToAck, 'acknowledged', line)
+            } catch (error) {
+              if (!SETTLED.has(error?.message)) {
+                queueOwed(thread, messageToAck, 'acknowledged', { reply: line })
+                if (attached.get(thread)?.receiver && attached.get(thread).receiver !== one.receiver) void report(thread)
+              }
+              onError(error)
+            }
+          }
+          return undefined
+          } finally {
+            if (acking !== null && sub.acking === acking) sub.acking = null
+            finishAck?.()
           }
         },
       })
@@ -971,13 +1507,14 @@ export const startCodexReceiver = ({
       for (const [thread, one] of [...attached]) if (one.isLost || one.receiver?.isClosed() || one.receiver?.isContested() || !loaded.has(thread) || !wanted.includes(thread)) await drop(thread, !wanted.includes(thread))
       for (const thread of [...subs.keys()]) void checkTurn(thread, loaded.has(thread))
       // A thread whose session the board no longer knows gets no connection again: what was owed for it goes with the rest.
-      for (const [thread, sub] of [...subs]) if (!wanted.includes(thread) && !attached.has(thread) && !sub.mayBeSubscribed && !sub.isInUse && sub.leaving === null && sub.interrupt === null && sub.watch === null) subs.delete(thread)
+      for (const [thread, sub] of [...subs]) if (!wanted.includes(thread) && !attached.has(thread) && !sub.mayBeSubscribed && !sub.isInUse && sub.leaving === null && sub.interrupt === null && sub.watch === null && sub.acking === null) subs.delete(thread)
       for (const thread of wanted) {
         if (isClosed || attached.has(thread) || !loaded.has(thread)) continue
         // A thread this connection may still be in is not attached again until it is out: the card would offer a thread that only
         // the receiver's own subscription keeps loaded.
         const sub = subs.get(thread)
         if (sub && (sub.mayBeSubscribed || sub.isInUse)) continue
+        if (isTaken(thread)) continue
         // A session someone else holds (TARGET_CLAIMED) is tried again on a later tick: this receiver never contests it.
         try { await attach(thread) } catch (error) { if (error.message !== 'OWNER_REJECTED' && error.message !== 'TARGET_CLAIMED') onError(error) }
       }
@@ -995,15 +1532,19 @@ export const startCodexReceiver = ({
   return {
     // The Codex session ids this receiver is attached to now.
     attached: () => [...attached.keys()],
+    // Whether the daemon lists a thread now (#2037): undefined when it cannot say, with no open connection, no listing on it yet,
+    // or a listing older than two ticks. Only false tells another receiver that the window is closed and the thread unloaded.
+    isListed: thread => daemon === null || !daemon.isOpen() || listing.isRead !== true || now() - listing.sentAt > 2 * tickMs ? undefined : listing.set.has(thread),
     // Active Codex deliveries (held claims, turn/start, or running turns) that are not waiting on an approval.
     sending: () => [...attached].filter(([thread, one]) =>
       (one.deliveries > 0 || one.receiver?.isSending?.() === true || subs.get(thread)?.isInUse === true)
       && !isWaitingOnApproval(subs.get(thread))).length,
     // Sync, for a process that is exiting: the Codex program is ended, so the daemon drops this connection.
-    kill: () => { isClosed = true; clearInterval(timer); daemon?.kill() },
+    kill: () => { isClosed = true; clearInterval(timer); reader?.close(); daemon?.kill() },
     close: () => closing ??= (async () => {
       isClosed = true
       clearInterval(timer)
+      reader?.close()
       await connecting?.catch(() => undefined)
       for (const one of attached.values()) one.wake()
       await Promise.all([...subs.entries()].map(async ([thread, sub]) => {
@@ -1011,10 +1552,11 @@ export const startCodexReceiver = ({
           await checkTurn(thread, true)
         }
         if (isWaitingOnApproval(sub)) await stopApprovalWatch(thread, sub, sub.watch, true)
-        if (sub.owed !== null) await report(thread)
         if (sub.interrupt !== null) await retryInterrupt(thread)
         if (sub.leaving !== null) await sub.leaving
         else if (sub.mayBeSubscribed) await leave(thread)
+        if (sub.acking !== null) await sub.acking
+        if (sub.owed !== null) await report(thread)
       }))
       for (const thread of [...attached.keys()]) await drop(thread)
       if (daemon !== null) { const old = daemon; daemon = null; await old.close() }

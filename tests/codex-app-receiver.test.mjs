@@ -135,13 +135,13 @@ test('the card for a Codex app conversation says the turn runs in the background
   for (const s of [EN, ZH_TW, ZH_CN]) {
     const text = routeText('reopen', true, 'codex', s, 'idle', undefined, SURFACE_IDS.codexApp)
     assert.equal(text, s.serveLineReopenCodexApp)
-    assert.notEqual(text, s.serveLineReopen('Codex'))
+    assert.notEqual(text, s.serveLineReopen)
     assert.ok(text.length > 20)
   }
   assert.match(EN.serveLineReopenCodexApp, /background/)
   assert.match(EN.serveLineReopenCodexApp, /quit/i)
   // Other surfaces keep the shared wording.
-  assert.equal(routeText('reopen', true, 'codex', EN, 'idle', undefined, SURFACE_IDS.codexDaemon), EN.serveLineReopen('Codex'))
+  assert.equal(routeText('reopen', true, 'codex', EN, 'idle', undefined, SURFACE_IDS.codexDaemon), EN.serveLineReopen)
 })
 
 // Live run 2026-11-22: a reply sent while the app still held the conversation sat queued, and the card said the turn was
@@ -169,15 +169,16 @@ test('a Codex app card says a sent reply waits here until the app is fully quit,
     press.inputs(press.cards()[0])[0].value = 'Teal'
     press.cards().flatMap(card => press.buttons(card)).find(one => one.textContent.startsWith(s.serveSend('Codex'))).click()
     await new Promise(done => setImmediate(done))
-    assert.ok(press.text().includes(s.serveReopenWaitingCodexApp), press.text())
-    assert.ok(!press.text().includes(s.serveReopenRunning('Codex')), press.text())
+    // In flight it reads Sending, as every route does (#1843, B4); never that the turn already runs.
+    assert.ok(press.text().includes(s.statusSending), press.text())
+    assert.ok(!press.text().includes(s.serveReopenRunning), press.text())
     release({ ok: true, json: async () => ({ ok: true, receipt: { id: 'AB-APP-2', status: 'queued', line: 'reopen', isMailbox: false } }) })
     await press.flush()
     assert.ok(press.text().includes(s.serveReopenWaitingCodexApp), press.text())
     // The receipt after a redraw, in the board's words (hooks/message-status.ts): queued waits for the app to quit; taken (accepted) reads delivered.
     const queued = (await pageDom(servePage(s, 'synthetic-nonce'), model(sent('queued')), ok)).text()
     assert.ok(queued.includes(s.statusQueued(s.statusWhenReopen)), queued)
-    assert.ok(!queued.includes(s.serveReopenRunning('Codex')), queued)
+    assert.ok(!queued.includes(s.serveReopenRunning), queued)
     const accepted = (await pageDom(servePage(s, 'synthetic-nonce'), model(sent('accepted')), ok)).text()
     assert.ok(accepted.includes(s.statusDelivered('')), accepted)
     assert.ok(!accepted.includes(s.statusQueued('')), accepted)

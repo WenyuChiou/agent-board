@@ -16,7 +16,7 @@ import { displayColumns } from './board'
 import { agentLabel } from './strings'
 import { askColor, stepColor, toneColor } from './palette'
 import type { Palette } from './palette'
-import { OLDER_SHOWN, questionHead, replyHint } from './view'
+import { isLiveAsk, OLDER_SHOWN, questionHead, replyHint } from './view'
 import { barPieces, barRole, DEFAULT_BAR_STYLE } from './progress-bar'
 import type { BarStyle, Cell } from './progress-bar'
 import type { Focus, PrView, StepRef, TaskRow, Tone, View, ViewStep, WaitingItem } from './view'
@@ -72,6 +72,8 @@ export type PaneActions = {
   copyResume: (row: TaskRow, surface: RenderSurface) => PressOutcome | Promise<PressOutcome>
   // Moves one task to the archive file now: an ended session's block or a hand-kept task.
   archiveRow: (row: TaskRow) => PressOutcome | Promise<PressOutcome>
+  // Archives the task of a question whose session ended, only while the block still asks it (#155).
+  archiveAsk: (item: WaitingItem) => PressOutcome | Promise<PressOutcome>
   confirmRow: (row: TaskRow) => PressOutcome | Promise<PressOutcome>
   report: (surface: RenderSurface) => PressOutcome | Promise<PressOutcome>
   toggleNotify: () => PressOutcome | Promise<PressOutcome>
@@ -186,7 +188,11 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
   }
   const color = (tone: Tone): string => toneColor(palette, tone)
   const isOpen = (id: string): boolean => model.opened.includes(id)
-  const resultTask = model.resolveResult?.key.replace(/::[^:]*$/, '') ?? ''
+  // A question kept only for review (#155) shows its Resolve result in its own card, and once it is
+  // closed and gone, on a line of its own where the question lists were.
+  const isReviewResult = model.resolveResult?.key.startsWith('retained::') === true
+  const isReviewDrawn = isReviewResult && [...view.waiting, ...(view.reminder ?? []), ...(view.older ?? [])].some(item => item.key === model.resolveResult?.key)
+  const resultTask = isReviewResult ? '' : model.resolveResult?.key.replace(/::[^:]*$/, '') ?? ''
   const hasInlineReplyResult = resultTask !== '' && (view.provisional ?? []).some(item => item.key === model.resolveResult?.key && item.questionId === model.resolveResult?.questionId)
     && (resultTask === 'mine' ? view.current !== null : model.expanded === resultTask && (
       isOpen('due') && view.due.some(row => row.key === resultTask)
@@ -450,8 +456,21 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
       {item.note !== '' && <Text wrap="wrap">{item.note}</Text>}
       {item.note === '' && item.context !== '' && muted(s.contextLine(item.context))}
       {item.when !== '' && muted(item.when)}
-      {item.canHide === false ? muted(s.questionReviewOnly) : item.where !== 'manual' && item.isKept !== true && muted(s.archiveLive)}
+      {item.canHide === false ? muted(s.questionReviewOnly) : isLiveAsk(item) && muted(s.archiveLive)}
       {askActions(item)}
+      {item.canHide === false && item.questionId !== undefined && item.key.startsWith('retained::') && (
+        <Box marginTop={1} flexDirection="column">
+          <Button key={`${item.key}::resolve`} onPress={() => actions.resolve(item)}>{s.resolveQuestion}</Button>
+          {model.resolveResult?.key === item.key && muted(model.resolveResult.text)}
+        </Box>
+      )}
+      {item.archive !== undefined && (
+        <Box marginTop={1}>
+          <Button key={`${item.key}::archive`} onPress={buttonPress(`${item.key}::archive`, () => actions.archiveAsk(item))}>
+            {s.archiveThis}
+          </Button>
+        </Box>
+      )}
       {item.hideKey !== '' && item.canHide !== false && (
         <Box marginTop={1}>
           <Button key={`${item.key}::hide`} onPress={buttonPress(`${item.key}::hide`, () => actions.hide(item))}>
@@ -799,6 +818,7 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
         <Box flexDirection="column" marginTop={1}>
           <Text>{s.empty}</Text>
           {muted(s.emptyHow)}
+          {muted(s.pgConnect)}
         </Box>
       ) : (
         focus(view.focus)
@@ -836,6 +856,12 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
           {cardResult('section::olderAll')}
         </Box>
       })}
+      {isReviewResult && !isReviewDrawn && (
+        <Box key={`${model.resolveResult?.key}::question`} flexDirection="column" marginTop={1}>
+          {muted([model.resolveResult?.project, model.resolveResult?.title].filter(Boolean).join(' · '))}
+          {muted(model.resolveResult?.text ?? '')}
+        </Box>
+      )}
       {view.hidden.length > 0 && (
         <Box flexDirection="column" marginTop={1}>
           <Button key="section::hidden" plain onPress={buttonPress('section::hidden', () => actions.toggleSection('hidden'), true)}>

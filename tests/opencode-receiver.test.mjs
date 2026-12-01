@@ -10,6 +10,7 @@ import { test as nodeTest } from 'node:test'
 import assert from 'node:assert/strict'
 import { bundleFromDir } from '../scripts/bundle-text.mjs'
 import { partTest } from '../scripts/ci-impact.mjs'
+import { pause as wait } from './helpers/wait.mjs'
 
 // CI's board jobs run this file in parts, each part its share of the tests: the file alone took 157.7 and 164.0 s
 // on Windows Node 24 once the fault matrix grew (#1366 rounds 16 and 17), most of a part's time (scripts/ci-impact.mjs).
@@ -25,7 +26,6 @@ const importTs = async path => {
   try { return await import(path) } finally { resolver.deregister() }
 }
 
-const wait = ms => new Promise(done => setTimeout(done, ms))
 const TIMING_KEY = Symbol.for('agent-board.opencode-timing')
 // Short deadlines for the receiver's own clocks, so a test that waits out a hung call or the settle wait takes
 // milliseconds. The board script's own calls are not run in this mode, so none of them is cut short.
@@ -160,7 +160,10 @@ const fixture = async (fn, { spawn: isSpawn = false, timing = {}, watch: isWatch
         if (line !== undefined) child.stdout.emit('data', `${JSON.stringify(line)}\n`)
         child.emit('close', code)
       }
-      setImmediate(() => {
+      // The answer comes in the same turn of the loop as the call (after the plugin has set its listeners and its limit timer),
+      // as no timer can fire between them: a test process held longer than the fixture's short board-call limit does not make
+      // the plugin give up a call the board applied (#1956). A test that wants a later answer says so ('slow', 'hang', a hold).
+      process.nextTick(() => {
         const fault = canned ? 'fail' : broken ?? calls.faults[action]?.shift()
         if (fault === 'hang') return
         if (fault === 'fail' || fault === 'error') return finish(0, { ok: false, code: 'BOARD_NOT_RUNNING', watch: directory, message: null })
@@ -183,7 +186,7 @@ const fixture = async (fn, { spawn: isSpawn = false, timing = {}, watch: isWatch
     let receiverOf = () => null
     const until = async (check, label) => {
       for (const end = Date.now() + 15_000; Date.now() < end; await wait(10)) if (check()) return
-      assert.fail(label)
+      assert.fail(typeof label === 'function' ? label() : label)
     }
     const client = {
       session: {
@@ -527,7 +530,11 @@ test('opencodePlugin keeps a session idle when a busy lookup returns after a new
   await slowBusy
   // A message queued now is taken: the late busy answer did not make the session busy again.
   f.queue('ses_order', 'order-message-1', 'Synthetic text after a late busy answer')
-  await f.until(() => f.calls.promptAsync.length === 1 && f.message('order-message-1').status === 'accepted' && f.settled(), 'the idle session was woken')
+  // The test process is held 260 ms, past the fixture's 200 ms board-call limit, as a slow runner holds it. The stand-in board
+  // answers in the same turn of the loop as the call, as no timer can come between them, so the take is not given up (#1956).
+  for (const end = Date.now() + 260; Date.now() < end;) { /* held */ }
+  await f.until(() => f.calls.promptAsync.length === 1 && f.message('order-message-1').status === 'accepted' && f.settled(),
+    () => `the idle session was woken: board calls ${JSON.stringify(f.calls.board)}, message ${f.message('order-message-1')?.status}, prompts ${f.calls.promptAsync.length}`)
 }))
 
 test('opencodePlugin holds the message when the host status lookup fails', () => fixture(async f => {
@@ -850,16 +857,14 @@ test('B6 an ack on a marked message that was not accepted yet acknowledges it', 
   assert.deepEqual([acked.messages[0].status, acked.messages[0].reply], ['acknowledged', `ACK ${nonce} done`])
 })
 
-test("B8 a DeepSeek hook's claims behave as before: handed out again with a repeat count and line, expired at 30 minutes, and another hook's unknown release is still ok", async () => {
+test("B8 a DeepSeek hook's claim nobody accepted reads HOLDER_LOST after its lease, as every hook's does, and is not handed out again; another hook's unknown release is still ok (#1870)", async () => {
   const b = await mailbox()
-  // DeepSeek's claims keep the lease rule for now (#1843 answer 3, #1870); every other hook's claim reads HOLDER_LOST after it.
+  // DeepSeek's plugin gives a claim back while its session works (#1870), so its claims follow the rule every other hook's do.
   let state = b.seed('deepseek', 's1')
   state = b.take(state, 'deepseek', 's1', refOf(1), T0).state
-  const again = b.take(b.prune(state, T0 + 31 * SEC), 'deepseek', 's1', refOf(2), T0 + 31 * SEC)
-  assert.equal(again.message.redelivered, 1)
-  assert.ok(b.messaging.deliveryText(again.message, b.STRINGS.en).includes(b.STRINGS.en.messagesDeliveryRepeat))
-  const expired = b.prune(again.state, T0 + 31 * SEC + 31 * MIN)
-  assert.deepEqual([expired.messages[0].status, expired.messages[0].error, expired.messages[0].text], ['uncertain', 'EXPIRED', ''])
+  const lost = b.prune(state, T0 + 31 * SEC)
+  assert.deepEqual([lost.messages[0].status, lost.messages[0].error, lost.messages[0].redelivered], ['uncertain', 'HOLDER_LOST', undefined])
+  assert.equal(b.take(lost, 'deepseek', 's1', refOf(2), T0 + 31 * SEC).message, null)
   // Release of a ref nobody holds answers as before, and attempt is not a call for these agents.
   assert.equal(b.act(state, 'mailbox-release', { agent: 'codex', session: 's1', ref: refOf(9) }, T0 + SEC).result.ok, true)
   assert.throws(() => b.act(state, 'mailbox-attempt', { agent: 'codex', session: 's1', ref: refOf(1) }, T0 + SEC), /INVALID_MAILBOX_CALL/)

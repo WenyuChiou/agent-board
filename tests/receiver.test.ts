@@ -3,6 +3,8 @@ import { expect, test } from 'claude-code/testing'
 import type { ReceiverState } from '../types'
 import { ackLine, addressFileName, addressFolder, addressKey, createReceiver, emptyReceiver, parseAddress } from '../hooks/receiver'
 import type { HubAnswer } from '../hooks/receiver'
+import { settleBoardAnswer } from '../hooks/digest'
+import { applyTaskCreate, emptyMirror, questionToken, waitsOnYou } from '../hooks/mirror'
 import { sha256 } from '../hooks/sha256'
 
 const SESSION = '11111111-2222-3333-4444-555555555555'
@@ -52,6 +54,29 @@ const settle = async (): Promise<void> => { for (let i = 0; i < 20; i++) await P
 const of = (sent: Sent[], action: string): Sent[] => sent.filter(one => one.action === action)
 const receipts = (sent: Sent[]): Array<Record<string, unknown>> => of(sent, 'receipt').map(one => one.body)
 
+// #2015: the board's answer to a question names that question once Claude acknowledges it, so only it settles as a
+// typed reply does. A plain message, a missing ACK or a stopped turn names none.
+test('an acknowledged board answer names the question it answers; a plain message, a missing ACK or a stopped turn does not', async () => {
+  const cases: Array<[Record<string, unknown>, string, boolean, string | null]> = [
+    [{ ...MESSAGE, answers: 'q1' }, `ACK ${NONCE}\nYou picked blue.`, false, 'q1'],
+    [{ ...MESSAGE }, `ACK ${NONCE}\nDone.`, false, null],
+    [{ ...MESSAGE, answers: 'q1' }, 'No ack here.', false, null],
+    [{ ...MESSAGE, answers: 'q1' }, `ACK ${NONCE}\nYou picked`, true, null],
+    [{ ...MESSAGE, answers: '' }, `ACK ${NONCE}\nDone.`, false, null],
+    // A reply of only the ACK line still names it: the envelope asks for that reply when the answer was already acted on.
+    [{ ...MESSAGE, answers: 'q1' }, `ACK ${NONCE}`, false, 'q1'],
+  ]
+  for (const [message, answer, isAborted, answers] of cases) {
+    const w = world()
+    w.get().queue.push(message)
+    const r = w.receiver()
+    await r.tick()
+    await settle()
+    expect(await r.turnStarted(MESSAGE.prompt, 't1')).toBe(true)
+    expect(await r.turnEnded('t1', answer, isAborted)).toEqual({ isDelivery: true, answers })
+  }
+})
+
 test('an idle Claude session claims a board message and starts one turn with it', async () => {
   const w = world()
   w.get().queue.push(MESSAGE)
@@ -67,7 +92,7 @@ test('an idle Claude session claims a board message and starts one turn with it'
   expect(w.submitted.length).toBe(1)
   await settle()
   expect(await r.turnStarted(MESSAGE.prompt, 't1')).toBe(true)
-  expect(await r.turnEnded('t1', `ACK ${NONCE}\nDone.`, false)).toBe(true)
+  expect((await r.turnEnded('t1', `ACK ${NONCE}\nDone.`, false)).isDelivery).toBe(true)
   expect(receipts(w.sent).at(-1)?.status).toBe('acknowledged')
   await r.tick()
   expect(w.submitted.length).toBe(1)
@@ -156,10 +181,10 @@ test('the person typing first is not taken for the delivery, and only its own tu
   await r.tick()
   await settle()
   expect(await r.turnStarted('something the person typed', 't1')).toBe(false)
-  expect(await r.turnEnded('t1', `ACK ${NONCE}`, false)).toBe(false)
+  expect((await r.turnEnded('t1', `ACK ${NONCE}`, false)).isDelivery).toBe(false)
   expect(receipts(w.sent).map(one => one.status)).toEqual(['accepted'])
   expect(await r.turnStarted(MESSAGE.prompt, 't2')).toBe(true)
-  expect(await r.turnEnded('t2', `ACK ${NONCE}`, false)).toBe(true)
+  expect((await r.turnEnded('t2', `ACK ${NONCE}`, false)).isDelivery).toBe(true)
   expect(receipts(w.sent).at(-1)?.status).toBe('acknowledged')
 })
 
@@ -240,8 +265,19 @@ test('an ACK in the first step counts when the turn ends on another step', async
   await r.stepAnswered('someone else', `ACK ${NONCE}`)
   await r.stepAnswered('t1', `ACK ${NONCE}`)
   await r.stepAnswered('t1', `ACK ${NONCE} a later one does not replace it`)
-  expect(await r.turnEnded('t1', 'All the tests pass.', false)).toBe(true)
+  expect((await r.turnEnded('t1', 'All the tests pass.', false)).isDelivery).toBe(true)
   expect(receipts(w.sent).at(-1)).toMatchObject({ status: 'acknowledged', reply: `ACK ${NONCE}` })
+})
+
+test('a board answer acknowledged in an early step names its question when the turn ends on other words', async () => {
+  const w = world()
+  w.get().queue.push({ ...MESSAGE, answers: 'q1' })
+  const r = w.receiver()
+  await r.tick()
+  await settle()
+  await r.turnStarted(MESSAGE.prompt, 't1')
+  await r.stepAnswered('t1', `ACK ${NONCE}`)
+  expect(await r.turnEnded('t1', 'All the tests pass.', false)).toEqual({ isDelivery: true, answers: 'q1' })
 })
 
 test('an ACK in a step does not outweigh an interrupted turn', async () => {
@@ -276,9 +312,42 @@ test('a turn that starts after its delivery was called uncertain still stays out
   await r.tick()
   expect(receipts(w.sent).at(-1)?.error).toBe('DELIVERY_UNCERTAIN')
   expect(await r.turnStarted(MESSAGE.prompt, 't9')).toBe(true)
-  expect(await r.turnEnded('t9', `ACK ${NONCE}`, false)).toBe(true)
+  expect((await r.turnEnded('t9', `ACK ${NONCE}`, false)).isDelivery).toBe(true)
   expect(receipts(w.sent).at(-1)?.status).toBe('acknowledged')
   expect(await r.turnStarted(MESSAGE.prompt, 't10')).toBe(false)
+})
+
+test('a board answer whose turn runs late names its question once acknowledged, and an unacknowledged late turn names none', async () => {
+  for (const [answer, answers] of [[`ACK ${NONCE}` + '\nBlue it is.', 'q1'], ['Blue it is.', null]] as const) {
+    const w = world()
+    w.get().queue.push({ ...MESSAGE, answers: 'q1' })
+    const r = w.receiver()
+    await r.tick()
+    await settle()
+    w.get().at += 30_000
+    await r.tick()
+    expect(receipts(w.sent).at(-1)?.error).toBe('DELIVERY_UNCERTAIN')
+    expect(await r.turnStarted(MESSAGE.prompt, 't9')).toBe(true)
+    expect(await r.turnEnded('t9', answer, false)).toEqual({ isDelivery: true, answers })
+  }
+})
+
+// #2015: only the question the board answer names settles: another chat question and a native one keep waiting.
+test('settling a board answer marks only the named chat question answered, never another or a native one', () => {
+  const at = Date.parse('2026-11-29T12:00:00Z')
+  let mirror = emptyMirror('synthetic-session', 'demo', at, '/demo')
+  mirror = applyTaskCreate(mirror, { subject: 'Blue or green?', metadata: { waiting: 'you', why: 'Pick one' } }, '1', at + 1)
+  mirror = applyTaskCreate(mirror, { subject: 'Paint the door too?', metadata: { waiting: 'you', why: 'Also?' } }, '2', at + 2)
+  const native = { ...mirror.tasks[1]!, id: '3', subject: 'Allow the tool?', native: { agent: 'claude', options: [] } }
+  mirror = { ...mirror, tasks: [...mirror.tasks, native] }
+  const [blue, door] = mirror.tasks
+  expect(mirror.tasks.map(one => waitsOnYou(mirror, one))).toEqual([true, true, true])
+  const settled = settleBoardAnswer(mirror, task => questionToken(task) === questionToken(blue!))
+  expect(settled.tasks.map(one => waitsOnYou(settled, one))).toEqual([false, true, true])
+  const all = settleBoardAnswer(mirror, () => true)
+  expect(all.tasks.map(one => waitsOnYou(all, one))).toEqual([false, false, true])
+  expect(settleBoardAnswer(mirror, () => false)).toBe(mirror)
+  expect(questionToken(door!)).not.toBe(questionToken(blue!))
 })
 
 test('a reload presents its own connection, so it does not contest itself', async () => {
@@ -334,6 +403,18 @@ test('a new session id ends the old address and registers the new one', async ()
   await r.tick()
   expect(of(w.sent, 'register').at(-1)?.body.session).toBe('99999999-2222-3333-4444-555555555555')
   expect(of(w.sent, 'register').at(-1)?.body.connection).toBeUndefined()
+})
+
+test('a board answer cut off by a new session id names no question when its old turn ends', async () => {
+  const w = world()
+  w.get().queue.push({ ...MESSAGE, answers: 'q1' })
+  const r = w.receiver()
+  await r.tick()
+  await settle()
+  expect(await r.turnStarted(MESSAGE.prompt, 't1')).toBe(true)
+  w.get().session = '99999999-2222-3333-4444-555555555555'
+  await r.tick()
+  expect(await r.turnEnded('t1', `ACK ${NONCE}\nBlue it is.`, false)).toEqual({ isDelivery: false, answers: null })
 })
 
 test('the session ending disconnects', async () => {

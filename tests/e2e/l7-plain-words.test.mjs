@@ -111,6 +111,15 @@ test('L7 page: the copy status never shows a session id, and a refused copy leav
       await dom.redraw(model)
       assert.equal(dom.activeElement, elsewhere)
       assert.equal(dom.inputs(reviewSlot())[0].focusOptions, undefined)
+      // A hidden-slot result without Undo (e.g. refused copy inside a closed fold) keeps its field across redraws (#566).
+      const findMissingRow = () => dom.cards().find(card => card.className?.split(' ').includes('row') && card.textContent.includes('Missing project'))
+      dom.buttons(findMissingRow()).find(button => button.textContent === s.serveCopyResume).click()
+      await dom.flush()
+      const missingField0 = dom.inputs(resultSlot(findMissingRow()))[0]
+      assert.ok(missingField0 && missingField0.value.includes('32345678-1234-4234-8234-123456789abc'))
+      await dom.redraw({ ...model, counts: { ...model.counts, active: model.counts.active + 3 } })
+      await dom.redraw({ ...model, counts: { ...model.counts, active: model.counts.active + 4 } })
+      assert.equal(dom.inputs(resultSlot(findMissingRow()))[0]?.value, missingField0.value)
       const source = (await server.get(new URL(server.url).pathname + new URL(server.url).search)).body
       assert.doesNotMatch(source, /id="copy-text"/)
       let finishSend

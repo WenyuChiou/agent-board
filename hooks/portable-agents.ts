@@ -4,6 +4,7 @@ import { deepseekReceiverSource } from './receivers/deepseek'
 
 // Native metadata observers. No conversation grant, transcript read or model call is installed by these
 // generated plugins; DeepSeek's alone also receives a board message for its session (hooks/receivers/deepseek.ts).
+// OpenClaw's also hands a finished turn's last reply to the local report writer, which keeps only its closing question (#2047).
 const runner = (node: string, script: string, progress: string, agent: string, home: string): string => `import { spawnSync } from 'node:child_process'
 ${hookGuardSource(home, agent)}
 const report = (mode, payload, deadline, session, cwd) => {
@@ -27,7 +28,9 @@ ${REPORT_TOOL_REPLY}`
 // A session's folder is in no hook context that is free of the conversation: it comes from the tool
 // factory's context (which names the session's workspace), else the default agent workspace. No hook that
 // receives the prompt or messages is registered. A report from the tool is bound to the session id the
-// host gives the tool, never to a folder.
+// host gives the tool, never to a folder. The one text read is the assistant's own reply, from the agent
+// event stream (#2047): only a run's latest reply is held, in memory, and at the run's end it goes to the
+// local report writer, which keeps nothing of it but its closing question.
 export const openclawLocalPlugin = (node: string, script: string, progress: string, home: string, description = STRINGS.en.openclawProgressTool, stepFormat = STRINGS.en.localAgentStepFormat): string => `${runner(node, script, progress, 'openclaw', home)}
 import { basename, dirname, isAbsolute, normalize } from 'node:path'
 
@@ -114,13 +117,36 @@ export default {
         },
       }
     }, { names: ['progress_card'] })
+    // Each assistant event carries its message's text so far, so the latest one of a run is that run's
+    // last reply. No prompt, tool, thinking or other stream is subscribed to.
+    // A late event of a run that already ended is dropped, so no text is held for a run that is over.
+    const replies = new Map(), ended = new Set()
+    api.agent.events.registerAgentEventSubscription({
+      id: 'agent-board-local-reply', streams: ['assistant'], payload: 'full',
+      handle: event => {
+        const text = event?.data?.text
+        if (event?.stream !== 'assistant' || typeof event.runId !== 'string' || typeof text !== 'string' || ended.has(event.runId)) return
+        replies.delete(event.runId)
+        if (text.length > 262144) return
+        replies.set(event.runId, text)
+        if (replies.size > 64) replies.delete(replies.keys().next().value)
+      },
+    })
     api.agent.events.registerAgentEventSubscription({
       id: 'agent-board-local-status', streams: ['lifecycle'], phases: ['start', 'end', 'error'], payload: 'metadata',
       handle: event => withHook((_current, deadline) => {
         if (event.stream !== 'lifecycle' || !event.sessionId || !event.runId) return
         const phase = event.data?.phase
         if (!['start', 'end', 'error'].includes(phase)) return
-        report('--codex-event', { session_id: event.sessionId, turn_id: event.runId, hook_event_name: phase === 'start' ? 'UserPromptSubmit' : 'Stop', prompt_submitted: false, ...where(event.sessionId) }, deadline)
+        const reply = phase === 'end' ? replies.get(event.runId) : undefined
+        replies.delete(event.runId)
+        // A run id the host starts again holds replies again.
+        if (phase === 'start') ended.delete(event.runId)
+        else {
+          ended.add(event.runId)
+          if (ended.size > 256) ended.delete(ended.values().next().value)
+        }
+        report('--codex-event', { session_id: event.sessionId, turn_id: event.runId, hook_event_name: phase === 'start' ? 'UserPromptSubmit' : 'Stop', prompt_submitted: false, ...where(event.sessionId), ...(typeof reply === 'string' && reply.trim() !== '' ? { last_assistant_message: reply } : {}) }, deadline)
       }),
     })
   },
@@ -153,7 +179,8 @@ const openBoard = () => new Promise((resolve, reject) => {
     else resolve(text)
   }
   try {
-    child = spawn(${JSON.stringify(node)}, [${JSON.stringify(board)}, '--html'], { detached: true, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true })
+    // The model gets a one-use link and nothing that claims a window it cannot see (#1650).
+    child = spawn(${JSON.stringify(node)}, [${JSON.stringify(board)}, '--html', '--no-open'], { detached: true, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true })
     child.unref()
   } catch { return reject(new Error('AGENT_BOARD_OPEN_FAILED')) }
   timer = setTimeout(() => finish(new Error('AGENT_BOARD_OPEN_FAILED: TIMEOUT')), 20000)

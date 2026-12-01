@@ -19,8 +19,12 @@ import { BACKGROUND_TURN_ENV } from '../hooks/hook-safety'
 import { SURFACE_IDS } from '../hooks/messaging'
 import type { RowState } from '../hooks/messaging'
 
+// The same receiver serves a Codex terminal session whose window has closed (#2037; owner, 2026-11-29): once the daemon no
+// longer lists its thread, nothing else can reach it, so its next turn runs the same way, on its own surface (`Codex CLI
+// resume`). There a refused writer has no limit while the session has not ended: the claim goes back as a plain `unsent`,
+// which starts no clock, and is tried again `retryMs` later. While the daemon lists the thread, or cannot say (no
+// connection, no listing yet, a listing older than two of its ticks), the daemon receiver has it (`isDaemonsThread`).
 // The receiver's record is hooks/receivers/codex-app.ts (the board's route table and the messaging matrix read it there).
-const SURFACE = SURFACE_IDS.codexApp
 // The name the desktop app gives itself in the first record of a conversation's history file (`originator`).
 export const CODEX_APP_ORIGINATOR = 'Codex Desktop'
 const THREAD = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i
@@ -68,6 +72,11 @@ const programFor = (executable: string, args: readonly string[]): Program =>
   /\.m?js$/i.test(executable) ? { command: process.execPath, args: [executable, ...args], isShell: false } : { command: executable, args: [...args], isShell: false }
 
 export type CodexAppSession = { id: string; dir: string }
+
+// A Codex terminal thread the daemon receiver has, or may have: it is attached to it, the daemon lists it, or the daemon
+// receiver cannot tell (`isListed` is undefined). Only a fresh listing that leaves the thread out reads as a closed window.
+export const isDaemonsThread = (daemon: { attached: () => string[]; isListed: (id: string) => boolean | undefined } | null, id: string): boolean =>
+  daemon === null || daemon.attached().includes(id) || daemon.isListed(id) !== false
 type Attached = Awaited<ReturnType<ReturnType<typeof boardClient>['attach']>>
 
 export const startCodexAppReceiver = ({
@@ -75,8 +84,11 @@ export const startCodexAppReceiver = ({
   tickMs = TICK_MS, retryMs = RETRY_MS, pollMs = 2000, maxWaitMs = MAX_RESUME_WAIT, giveBackWaitMs = GIVE_BACK_WAIT_MS,
   // A clock that never goes back, as the daemon receiver's.
   now = () => performance.now(), run = runBackgroundProcess, env = process.env, codexHome, onError = () => undefined,
+  surface = SURFACE_IDS.codexApp,
 }: {
   boardUrl: string
+  // The desktop app's surface, or a closed Codex terminal window's (#2037).
+  surface?: typeof SURFACE_IDS.codexApp | typeof SURFACE_IDS.codexCli
   // The Codex desktop app conversations the board lists and has not read as ended, each with its own folder.
   sessions: () => readonly CodexAppSession[]
   // The board's reading of a conversation now; only `idle` takes a message.
@@ -134,7 +146,7 @@ export const startCodexAppReceiver = ({
 
   const attach = async (id: string): Promise<void> => {
     const one = await board.attach({
-      agent: 'codex', session: id, scope: 'session', turn: 'session', surface: SURFACE, unclaimed: true, marksStart: true, pollMs, onError,
+      agent: 'codex', session: id, scope: 'session', turn: 'session', surface, unclaimed: true, marksStart: true, pollMs, onError,
       verify: async () => isKept(id),
       // One reply at a time: none while a run lasts, or while the last one's receipt is still on its way.
       canReceive: async () => !running.has(id) && !isSending(id) && now() >= (heldUntil.get(id) ?? 0) && stateOf(id) === 'idle' && isWanted(id),
@@ -159,10 +171,11 @@ export const startCodexAppReceiver = ({
           // Nothing ran: the claim is refused with the reason, and nothing reached Codex.
           if (!result.started) throw new Error(result.spawnErrorCode === 'ENOENT' ? 'COMMAND_MISSING' : 'SPAWN_FAILED')
           // Nothing was sent: back to the queue as `held`. The board keeps the time of the first refusal, so an app left open
-          // does not keep the message queued for ever.
+          // does not keep the message queued for ever. A closed terminal window's reply has no such limit (#2037): it goes back
+          // as `unsent`, which starts no clock, and waits for as long as the session has not ended.
           if (isWriterHeld(result, id)) {
             heldUntil.set(id, now() + retryMs)
-            return await giveBack(held)
+            return await giveBack(surface === SURFACE_IDS.codexApp ? held : unsent)
           }
           // From here the turn may have reached the model: any failure is uncertain, and nothing runs it again.
           begin()
@@ -213,6 +226,9 @@ export const startCodexAppReceiver = ({
     tick,
     // The conversations this receiver is attached to now.
     attached: () => [...attached.keys()],
+    // Whether it holds a conversation: attached, attaching, running a turn or still sending a receipt. The daemon receiver
+    // attaches none of these (#2037), so two connections never contest one card.
+    holds: (id: string): boolean => attached.has(id) || attaching.has(id) || running.has(id) || isSending(id),
     // How many background turns it is running now, or still sending the receipt of: the board does not stop for being
     // idle while one does.
     sending: () => new Set([...running, ...[...attached.keys(), ...draining.keys()].filter(isSending)]).size,

@@ -3,7 +3,8 @@ import type { PendingTurn } from './board'
 import type { AgentTurn } from './inbox'
 import { cutOffTest, matchesSpan, scanBlocks, shortId, stepWords } from './blocks'
 import { questionToken, waitsOnYou } from './mirror'
-import { offersList } from './ask'
+import { guessBinding, offersList } from './ask'
+import { splitStepText } from './step-words'
 import { validOptions } from './parse'
 import { withoutProcessIdentity } from './session-liveness'
 import { sha256 } from './sha256'
@@ -316,6 +317,24 @@ const isOwnerOf = (source: QuestionSource, session: string | undefined): boolean
   const canonical = owner === null ? null : canonicalOf(owner)
   return canonical === null || canonical === session
 }
+// The token of the asking a board answer names, for a session that holds the record: the record's producer, when its
+// scope is this session's full-id scope, or its short-id scope with a source that names this session's full id (own
+// or block form). Only the scope, the producer and the full id the source names are read: the first two never change
+// once written, and a later pass can rewrite the source (a peer's pass turns own form into block form). Whether the
+// question still waits is the mirror's to say. A full id is compared whole, since two
+// sessions can share their first eight characters, and a record with no producer names no asking (#2015).
+export const answeredToken = (ledger: QuestionLedger, id: string, mine: ProgressMirror): string | null => {
+  const record = ledger.records.find(one => one.id === id)
+  const producer = record?.producer ?? ''
+  if (record === undefined || producer === '') return null
+  const owner = mirrorOwner(mine)
+  const me = canonicalOf(owner)
+  if (me === null) return record.scope === questionScope(mine.project, owner.agent, owner.session) ? producer : null
+  if (record.scope === questionScope(mine.project, owner.agent, me)) return producer
+  if (record.scope !== questionScope(mine.project, owner.agent, owner.session) || record.source === undefined) return null
+  const from = sourceOwner(record.source)
+  return from !== null && canonicalOf(from) === me ? producer : null
+}
 const inboxSession = (source: QuestionSource): string | undefined => {
   const data = parsedJson(source.data)
   return data !== null && typeof data === 'object' && 'session' in data && typeof data.session === 'string' ? data.session : undefined
@@ -396,6 +415,9 @@ export const parseQuestions = (text: string, isMissing = false): QuestionLedger 
       if (row.producerRevisions !== undefined && (!Array.isArray(row.producerRevisions) || row.producerRevisions.some(revision => typeof revision !== 'string' || !/^[a-f0-9]{64}$/.test(revision)))) return null
       if (row.producerSources !== undefined && (!Array.isArray(row.producerSources) || row.producerSources.some(source => typeof source !== 'string'))) return null
       if (row.options !== undefined && (!Array.isArray(row.options) || row.options.some(option => typeof option !== 'string'))) return null
+      // A guessed binding is derived afresh on every pass, so one a hand edit broke is dropped
+      // rather than rejecting the whole ledger for it.
+      if (row.guessed !== undefined && (row.guessed === null || typeof row.guessed !== 'object' || typeof row.guessed.producer !== 'string' || typeof row.guessed.subject !== 'string' || typeof row.guessed.note !== 'string' || !Array.isArray(row.guessed.options) || row.guessed.options.some(option => typeof option !== 'string'))) delete row.guessed
       if (row.source !== undefined && (row.source === null || typeof row.source !== 'object' || !['block', 'own', 'manual', 'inbox'].includes(row.source.kind) || ['project', 'task', 'context', 'text', 'agent', 'session', 'data'].some(key => typeof (row.source as unknown as Record<string, unknown>)[key] !== 'string'))) return null
       if (row.source !== undefined) row.source = normalizeSource(row.source)
       ids.add(row.id)
@@ -694,8 +716,9 @@ const ownObservations = (mine: ProgressMirror, scopeOf: QuestionScopeOf = questi
     const text = stepWords(task).trim()
     // The task's own list, checked whole as it is kept: a refused one is kept as an empty list.
     // A task whose kind is not a choice (`ask: "confirm"`) keeps no valid list, as its block writes
-    // none; a refused one is kept as `[]` whatever the kind.
-    const checked = (task.options ?? []).length > 0 ? validOptions(task.options) ?? [] : undefined
+    // none; a refused one is kept as `[]` whatever the kind. A task with no list at all keeps
+    // none, so its record may bind from its words (#1500).
+    const checked = (task.options ?? []).length > 0 ? validOptions(task.options) ?? [] : task.optionsRefused === true ? [] : undefined
     const options = checked !== undefined && (checked.length === 0 || offersList(task.ask)) ? checked : undefined
     return { scope, session: own, index, text, words: questionWords(text), isWaiting: waitsOnYou(mine, task) && task.blocked === null, producer: questionToken(task), source: { kind: 'own', project: mine.project, task: mine.title, context: mine.context, text, agent: auto.agent, session: own, data: JSON.stringify({ task, title: mine.title, context: mine.context, sessionId: mine.sessionId, resume: mine.resume, ...(options === undefined ? {} : { options }) }) } }
   })
@@ -933,12 +956,17 @@ export const observeQuestions = (
         // A token-marked block keeps its own record, so the inbox turn that stays after that block is gone gets a new one.
         // It takes the list or refusal of the open records of the same words in this scope only when they all agree: two
         // steps of the same words with different lists could each be the one it asks, so it offers none. A record from a
-        // ledger written before the options field reads its list from its saved source (#1630).
+        // ledger written before the options field reads its list from its saved source (#1630). A guessed binding is
+        // taken the same way, and only on agreement: a first-seen inbox turn starts unbound (#1500).
         if (row.source.kind === 'inbox') {
           const held = (byScopeWords.get(partsKey2(row.scope, words)) ?? []).filter(old => old.isUnresolved !== false)
             .map(old => old.options ?? (old.source === undefined ? undefined : sourceOptions(old.source, old.occurrence)))
           if (new Set(held.map(one => JSON.stringify(one ?? null))).size > 1) record.options = []
           else if (held[0] !== undefined) record.options = [...held[0]]
+          const heldGuessed = (byScopeWords.get(partsKey2(row.scope, words)) ?? []).filter(old => old.isUnresolved !== false)
+            .map(old => old.guessed)
+          if (new Set(heldGuessed.map(one => JSON.stringify(one ?? null))).size > 1) record.guessed = undefined
+          else if (heldGuessed[0] !== undefined) record.guessed = { ...heldGuessed[0] }
         }
         records.push(record)
         indexRecord(record)
@@ -959,9 +987,35 @@ export const observeQuestions = (
         if (saved !== undefined) record.options = saved
       }
       record.source = row.source
+      // A guessed binding is stamped fresh from this row's own shown words on every pass, never
+      // carried: a source move that changes the words starts unbound, and an explicit list
+      // always wins. An inbox turn keeps only a binding bound to its exact words — the one the
+      // creation branch inherited above — and never derives one from its own words (#1500).
+      if (!row.isWaiting || record.options !== undefined) delete record.guessed
+      else if (row.source.kind === 'inbox') {
+        const parts = splitStepText(row.text)
+        if (record.guessed === undefined || record.guessed.subject !== parts.text || record.guessed.note !== parts.note) delete record.guessed
+      } else {
+        const parts = splitStepText(row.text)
+        const binding = guessBinding(row.producer, parts.text, parts.note)
+        if (binding === undefined) delete record.guessed
+        else record.guessed = binding
+      }
       assigned.add(record.id)
       if (row.isWaiting) keys[questionSlot(row.scope, row.index)] = record.id
     })
+  }
+  // A record no current row matches keeps its question in its own stored words: stamp a binding
+  // from them, so a kept question whose saved source lost its list still offers the choices its
+  // words hold, as on main (#1277). A binding the record already holds is never re-derived, and
+  // a frozen record is left alone. The inbox rule above still governs rows that are present, and
+  // an inbox-only record stays unbound once its turn is gone: its words never derive a binding
+  // of their own, only one inherited on agreement while the turn was present (#1500).
+  for (const record of records) {
+    if (!record.isUnresolved || assigned.has(record.id) || record.guessed !== undefined || record.source === undefined || record.source.kind === 'inbox' || isFrozenQuestion(record, frozen)) continue
+    const parts = splitStepText(record.source.text)
+    const binding = guessBinding(record.id, parts.text, parts.note)
+    if (binding !== undefined) record.guessed = binding
   }
   const blockKey = (auto: ProgressAuto): string => JSON.stringify([auto.agent.toLowerCase(), auto.session, auto.resume])
   const locations = new Map<string, { project: string; scope: string; alias: string }[]>()

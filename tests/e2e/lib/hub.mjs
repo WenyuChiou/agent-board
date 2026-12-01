@@ -14,12 +14,12 @@ import { noMachineIds, noSilentPress, seenWithin } from './expect.mjs'
 import { PAGE_MS, RECEIPT_SLACK_MS } from './budget.mjs'
 import { receiptTrace } from './receipt-trace.mjs'
 import { EN } from '../../../hooks/strings-en.ts'
+import { pause } from '../../helpers/wait.mjs'
 
-const pause = ms => new Promise(done => setTimeout(done, ms))
 const ownedProxies = new Set()
 process.once('exit', () => { for (const child of ownedProxies) if (child.exitCode === null && child.signalCode === null) child.kill() })
 const promptParts = prompt => {
-  const match = prompt.match(/Reply first with this line alone: ACK ([0-9a-f]{6})\n<<<AB-\1\n([\s\S]*)\nAB-\1>>>$/)
+  const match = prompt.match(/Start your reply with the line ACK ([0-9a-f]{6}), then carry on[^\n]*\n<<<AB-\1\n([\s\S]*)\nAB-\1>>>$/)
   assert.ok(match, prompt)
   return { nonce: match[1], text: match[2], prompt }
 }
@@ -94,7 +94,7 @@ serveWebSocketProxy({ onMessage: (value, emit) => {
   if (value.method === 'thread/resume') emit({ id: value.id, result: { thread: { id: value.params.threadId } } })
   if (value.method === 'turn/steer') {
     emit({ id: value.id, result: { turnId: 'proxy-turn' } })
-    const id = value.params.input[0].text.match(/Reply first with this line alone: ACK ([0-9a-f]{6})/)[1]
+    const id = value.params.input[0].text.match(/Start your reply with the line ACK ([0-9a-f]{6}), then carry on/)[1]
     emit({ method: 'item/completed', params: { threadId: ${JSON.stringify(actor.session)}, turnId: 'proxy-turn', item: { type: 'agentMessage', text: 'ACK ' + id } } })
   }
 } })
@@ -287,7 +287,7 @@ export const openHub = async (specs, { prepare, traceReceipt = false } = {}) => 
             // dumping the synthetic message's prompt, nonce or connection credentials.
             let durableStatus = 'unavailable'
             try { durableStatus = readStore(hub.messages).find(one => one.id === sent.id)?.status ?? null } catch {}
-            const codes = new Set(['ACK_TIMEOUT', 'DELIVERY_UNCERTAIN', 'CONNECTION_EXPIRED', 'RECEIPT_CONFLICT', 'HOST_NOT_CONNECTED', 'SESSION_BUSY', 'INVALID_TURN_RESPONSE', 'CONNECTOR_NOT_CONNECTED'])
+            const codes = new Set(['ACK_TIMEOUT', 'DELIVERY_UNCERTAIN', 'CONNECTION_EXPIRED', 'RECEIPT_CONFLICT', 'HOST_NOT_CONNECTED', 'SESSION_BUSY', 'INVALID_TURN_RESPONSE', 'CONNECTOR_NOT_CONNECTED', 'MESSAGE_STORE_BUSY'])
             error.receiptDiagnostics = {
               observedStatus: receipt?.status ?? null,
               durableStatus,

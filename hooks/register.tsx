@@ -83,6 +83,7 @@ import {
   markAnswered,
   nameReply,
   noticesOf,
+  questionToken,
   resumeNote,
   stateOf,
   withAgentIdentity,
@@ -92,9 +93,9 @@ import { baseName, doneKey, isTaskComplete, parseProgress, progressTail, STALE_M
 import { othersNote, sessionPushNote } from './others'
 import type { AgentClaim } from './session-liveness'
 import { goneBlocks, hostHashOf, withoutProcessIdentity } from './session-liveness'
-import type { ProgressProject } from '../types'
+import type { ProgressProject, ProgressTask } from '../types'
 import { boardRun } from './board-commands'
-import { peekInbox, redact, turnsFor } from './board'
+import { guardViewStep, peekInbox, redact, turnsFor } from './board'
 import type { PendingTurn, TurnCache } from './board'
 import { paletteFor } from './palette'
 import { drawPane, pressTarget, reviseKey } from './pane'
@@ -104,11 +105,11 @@ import { isQuickAdd, parseQuickAdd, quickAddWords } from './quick'
 import type { Lang, Strings } from './i18n'
 import { RULE_ID, RULES } from './rule'
 import { chosenLang, langOf, plainReadReason, plainReason, resolveLang, STRINGS } from './strings'
-import { answerTurns, applyDigest, applyLateDigest, clearBackgroundJobs, cleanHandoff, finishBackgroundJob, isPersonsAnswer, isWork, lastQuestion, markAsked, needsRefresh, noteChatReply, parseDigest, replyData, requestData, settleChatReply, startBackgroundJob, closeToolQuestions, clearApproval, closeApproval, retainApproval, markApproval, raiseApproval, toolQuestions, turnTools } from './digest'
+import { answerTurns, applyDigest, applyLateDigest, clearBackgroundJobs, cleanHandoff, finishBackgroundJob, isPersonsAnswer, isWork, lastQuestion, markAsked, needsRefresh, noteChatReply, parseDigest, replyData, requestData, settleBoardAnswer, settleChatReply, startBackgroundJob, closeToolQuestions, clearApproval, closeApproval, retainApproval, markApproval, raiseApproval, toolQuestions, turnTools, withReplyQuestion } from './digest'
 import type { Digest } from './digest'
 import { isNodeSupported, isOwnBoard, isSetupState,isWindowsHost, nodeVersionOf, openclawPrinted, openclawSavedBy, openclawTooOld, psQuote, setupLines, setupProblemText, setupSeed } from './connect'
 import type { SetupProblem } from './connect'
-import { liveBoardArgv, liveBoardPage, liveBoardScript, pageDoneHash, pageDonePath, pageStatePath, readPageDone, readPageState } from './live-page'
+import { liveBoardArgv, liveBoardNote, liveBoardPage, liveBoardRefusal, liveBoardScript, pageDoneHash, pageDonePath, pageStatePath, readPageDone, readPageState } from './live-page'
 import {
   ANSWER_KEEP,
   answerKey,
@@ -150,9 +151,9 @@ import type { ListedFile, StoreRecord } from './retention'
 import { INBOX_DROPPED_FILE } from './hook-reporters'
 import { withQueuedAnswers } from './board-status'
 import { messagesFolder, queuedMessagingOf } from './queued-store'
-import { agentName, answeredJson, answeredPath, buildView, handKeptSeenAt, isSeenText, keptQuestionCount, mirrorMatchesTask, parseAnswered, parseSeen, seenJson, seenPath, statusLine, SWEEP_ARMED_KEY, viewCache, withAnswered, withSeen } from './view'
+import { agentName, answeredJson, answeredPath, buildView, handKeptSeenAt, isSeenText, keptQuestionCount, mirrorMatchesTask, parseAnswered, parseSeen, seenJson, seenPath, splitNote, statusLine, SWEEP_ARMED_KEY, viewCache, withAnswered, withSeen } from './view'
 import type { StepRef, TaskRef, TaskRow, View, WaitingItem } from './view'
-import { acknowledgementKeys, archiveQuestionsKept, isAnsweredBy, isTurnRecorded, refTasks, captureCovers, captureHashOf, captureJson, capturePath, copiesToKeep, cutOffScopes, emptyQuestions, identitiesToRetire, parseCapture, withCaptures, isAskedBy, isKeptQuestion, isQuestionProof, isQuestionSnapshot, isTornLedger, ledgerLeftovers, migratedAnswered, observeQuestions, ownQuestionsKey, parseQuestions, prunableProofs, questionProofJson, questionProofOf, questionProofPath, questionScope, questionStatsKey, questionWords, questionsJson, questionsPath, resolveQuestion, resolvedQuestionsToRetire, QUESTION_FILES_KEPT } from './questions'
+import { acknowledgementKeys, answeredToken, archiveQuestionsKept, isAnsweredBy, isTurnRecorded, refTasks, captureCovers, captureHashOf, captureJson, capturePath, copiesToKeep, cutOffScopes, emptyQuestions, identitiesToRetire, parseCapture, withCaptures, isAskedBy, isKeptQuestion, isQuestionProof, isQuestionSnapshot, isTornLedger, ledgerLeftovers, migratedAnswered, observeQuestions, ownQuestionsKey, parseQuestions, prunableProofs, questionProofJson, questionProofOf, questionProofPath, questionScope, questionStatsKey, questionWords, questionsJson, questionsPath, resolveQuestion, resolvedQuestionsToRetire, QUESTION_FILES_KEPT } from './questions'
 import type { HeldCapture, HeldProof, QuestionAnswerEvidence, QuestionCapture, QuestionLedger, QuestionProofs, QuestionRecord } from './questions'
 
 const PANE = 'agent-board'
@@ -910,6 +911,11 @@ const passQuestions = async ($: EngineInterface, path: string, projects: readonl
   }
 }
 
+// A question kept only for review (#155): its block is gone and it was not archived, so the pane
+// can only resolve it, keeping its copy in the ledger.
+const isReviewOnly = (item: { key: string }): boolean => item.key.startsWith('retained::')
+const reviewOnly = (view: View): WaitingItem[] => [...view.waiting, ...(view.reminder ?? []), ...(view.older ?? [])].filter(item => isReviewOnly(item) && item.canHide === false)
+
 const pollQuestions = async ($: EngineInterface, path: string, projects: readonly ProgressProject[], isSettled = false, captured: readonly PendingTurn[] = [], answeredTurns: readonly QuestionAnswerEvidence[] = [], resolveId?: string): Promise<boolean> => {
   const deadline = (await $.clock.now()) + HUNG_MS
   while (questionsRunning !== null) {
@@ -1364,7 +1370,11 @@ const poll = async ($: EngineInterface, canReplace = false): Promise<void> => {
         const frozen = cutOffScopes(projects, cutOffSpans(source, at - changedAt >= CUT_SETTLE_MS))
         const view = boardView(projects, [], await read($, mine), at, 0, {}, await wordsOf($), await read($, hiddenAsks), {}, await read($, questionLedger), await questionProofsFor($, path), await pendingTurns($), frozen, new Set(gone))
         const rows = [...view.stopped, ...view.recent]
-        const isDrawn = result.kind === 'changed'
+        // A kept copy's result stays while that copy is drawn, and a "changed" one also while a card
+        // with its id is: the session came back, and the result says why the copy went.
+        const isDrawn = isReviewOnly(result)
+          ? reviewOnly(view).some(question => question.key === result.key) || result.kind === 'changed' && [...view.waiting, ...(view.reminder ?? []), ...(view.older ?? []), ...rows.flatMap(row => row.questions ?? [])].some(question => question.questionId === result.questionId)
+          : result.kind === 'changed'
           ? rows.some(row => result.key.startsWith(`${row.key}::`))
           : rows.flatMap(row => row.questions ?? []).some(question => question.questionId === result.questionId)
         if (!isDrawn) await update($, resolveResult, () => null)
@@ -1571,7 +1581,7 @@ const warningOf = (snap: { size: number; projects: readonly ProgressProject[]; t
 let isInteractiveSession = true
 let hasDesktopSurface = false
 
-const openLiveBoard = async ($: EngineInterface, path: string, s: Strings, isInteractive: boolean): Promise<{ page: { url: string; isKept: boolean } | null; needsInstall: boolean; reason?: string }> => {
+const openLiveBoard = async ($: EngineInterface, path: string, s: Strings, isInteractive: boolean): Promise<{ page: { url: string; isKept: boolean; opened?: 'window'; note?: string } | null; needsInstall: boolean; reason?: string; refusal?: string }> => {
   // Use the connector's installed file so sessions and agents share the same script
   // and the CLI's existing running-page check.
   const script = liveBoardScript(path)
@@ -1585,12 +1595,17 @@ const openLiveBoard = async ($: EngineInterface, path: string, s: Strings, isInt
     if (ran.isStdoutTruncated) return { page: null, needsInstall: false, reason: s.livePageTruncated }
     if (ran.exitCode !== 0) {
       const output = `${ran.stdout}\n${ran.stderr}`
+      const refusal = liveBoardRefusal(ran.stdout, s)
+      if (refusal !== null) return { page: null, needsInstall: false, reason: refusal, refusal }
       const code = /\b(EACCES|EPERM|EROFS|ENOSPC|EBUSY|EAGAIN)\b/.exec(output)?.[1]
       const reason = output.includes(s.serveRuntimePrivate) ? s.serveRuntimePrivate : code ? plainReason(s, code) : s.livePageExit(ran.exitCode)
       return { page: null, needsInstall: false, reason }
     }
     const page = liveBoardPage(ran.stdout, s)
-    return { page, needsInstall: false, ...(page === null ? { reason: s.livePageNoAddress } : {}) }
+    if (page === null) return { page, needsInstall: false, reason: s.livePageNoAddress }
+    // What became of the window, which the board says beside its link (#1650).
+    const note = page.url === '' ? null : liveBoardNote(ran.stderr, page.url, s)
+    return { page: note === null ? page : { ...page, note }, needsInstall: false }
   } catch (error) {
     const text = messageOf(error)
     const code = /\b(EACCES|EPERM|EROFS|ENOSPC|EBUSY|EAGAIN)\b/.exec(text)?.[1]
@@ -1610,8 +1625,11 @@ const showBoardPage = async ($: EngineInterface, progress: string, s: Strings, h
       await isDoneWithin($, connecting, 5000)
       live = await openLiveBoard($, progress, s, isInteractive)
     }
-    const { page, needsInstall, reason } = live
-    if (page !== null) return { text: `${headline}\n<${page.url}>${page.isKept ? `\n${s.serveKept}` : ''}` }
+    const { page, needsInstall, reason, refusal } = live
+    if (page !== null && page.url === '') return { text: `${s.boardPageWindowOpened}${page.isKept ? `\n${s.serveKept}` : ''}` }
+    if (page !== null) return { text: `${headline}\n${page.note === undefined ? `<${page.url}>` : page.note.replace(page.url, `<${page.url}>`)}${page.isKept ? `\n${s.serveKept}` : ''}` }
+    // The board said what to do next; a command from here would only repeat it.
+    if (refusal !== undefined) return { text: refusal }
     return { text: `${s.livePageFallback}\n${needsInstall ? `${s.livePageNeedsInstall}\n` : `${s.serveFailed(reason ?? s.serveNotStarted)}\n`}${s.livePageCommand(boardRun(liveBoardScript(progress), ['--serve']))}` }
   } finally {
     startingPages -= 1
@@ -1772,6 +1790,25 @@ const readText = async ($: EngineInterface, path: string): Promise<string> => {
     if (!(await $.fs.exists(path))) return ''
     throw error
   }
+}
+
+// The producer of the ledger question a board answer names, when the record is this session's own by its full id
+// (`answeredToken`, #2015); null when it is not, or when no copy of the ledger can be read. The copy this session's last
+// pass kept answers first, since the record's scope, words and producer never change once written. Otherwise the disk
+// ledger is read up to three times, a pass of another session may be replacing it, and a ledger that does not parse is
+// unknown, never "not there". Nothing is kept for a later poll: the answer settles at this turn end or not at all.
+const answeredBy = async ($: EngineInterface, id: string, mirror: ProgressMirror): Promise<string | null> => {
+  const kept = await read($, questionLedger)
+  if (kept.records.some(one => one.id === id)) return answeredToken(kept, id, mirror)
+  const path = await progressPath($).then(one => questionsPath(one), () => null)
+  if (path === null) return null
+  for (let tries = 0; tries < 3; tries += 1) {
+    if (tries > 0) await breathe($)
+    const text = await readText($, path).then(one => one, () => null)
+    const ledger = text === null ? null : parseQuestions(text)
+    if (ledger !== null) return answeredToken(ledger, id, mirror)
+  }
+  return null
 }
 
 // The board's settings file as text, read by the guarded script: the host's own read follows a link and waits on a
@@ -2342,13 +2379,10 @@ const summarize = async (
   }
   // A late reply with only a question has no work to fold after the newer prompt answered it.
   if (isQuestionDropped && digest.done === '' && digest.next === '') return null
-  if (digest.ask === '' && question !== null) {
-    digest.ask = clip(question, 48)
-    digest.why = question
-  }
-  if (digest.done === '' && digest.next === '' && digest.ask === '' && mirror.source !== 'turns' && (mirror.backgroundJobs ?? 0) === 0) return null
+  const joined = withReplyQuestion(digest, question)
+  if (joined.done === '' && joined.next === '' && joined.ask === '' && mirror.source !== 'turns' && (mirror.backgroundJobs ?? 0) === 0) return null
 
-  return { digest, now: await $.clock.now(), s }
+  return { digest: joined, now: await $.clock.now(), s }
 }
 
 // A turn of this session, which keeps no Task list.
@@ -3588,7 +3622,10 @@ const appendArchive = async (
 
 // One task to the archive at the person's word, written the way archiveOld writes. False when
 // it could not be found for sure, so the file is left as it was.
-const archiveOne = async ($: EngineInterface, ref: TaskRef): Promise<boolean> => {
+const isSameAsked = (step: { text: string; note: string }, asked: { text: string; note: string }): boolean => step.text === asked.text && step.note === asked.note
+
+// `asked`: the press came from a question card, so the block must still ask those words (#155).
+const archiveOne = async ($: EngineInterface, ref: TaskRef, asked?: { text: string; note: string }): Promise<boolean> => {
   const path = await progressPath($)
   const at = await $.clock.now()
   const s = await wordsOf($)
@@ -3599,6 +3636,7 @@ const archiveOne = async ($: EngineInterface, ref: TaskRef): Promise<boolean> =>
   const wrote = await rewrite($, path, async text => {
     currentBoardHash = sha256(text)
     const projects = parseProgress(text)
+    if (asked !== undefined && !refTasks(projects, ref).some(task => task.steps.some(step => step.status === 'waiting' && isSameAsked(splitNote(step.text), asked)))) return null
     const hasQuestions = refTasks(projects, ref).some(task => task.steps.some(step => step.status === 'waiting'))
     if (hasQuestions) {
       if (!(await keepAskedQuestions($, path, projects, ref))) throw new Error('QUESTION_RETENTION_FAILED')
@@ -4116,11 +4154,44 @@ const handOverPrompt = (row: TaskRow, s: Strings): string =>
 
 // A press on 完成: the step is ticked in the file, by the person's own hand, and journaled
 // like a step Claude finished.
+// A guarded ref names its task by the pane's own words, so the write reads it in them too.
 const tickStep = async ($: EngineInterface, ref: StepRef): Promise<boolean> => {
-  const wrote = await rewrite($, await progressPath($), async before => setManualStep(before, ref, 'x', await $.clock.now()))
+  const s = await wordsOf($)
+  // rewrite keeps an earlier attempt's write when a later attempt changes nothing. When that later
+  // attempt refused the press, the earlier tick still counts only if the file still holds it where
+  // it was written and the drawn task still owns that line. Another writer's stale snapshot that
+  // moved lines put a twin there instead, or gave the line to another task, and the tick is gone
+  // (#1228); words it changed elsewhere, another step of the same task included, are not.
+  const last: { ticked: { lines: string[]; at: number } | null; refused: string | null } = { ticked: null, refused: null }
+  const wrote = await rewrite($, await progressPath($), async before => {
+    const after = setManualStep(before, ref, 'x', await $.clock.now(), s)
+    if (after === before) {
+      last.refused = before
+    } else {
+      const was = before.split(/\r?\n/)
+      const lines = after.split(/\r?\n/)
+      last.ticked = { lines, at: lines.findIndex((line, index) => line !== was[index]) }
+      last.refused = null
+    }
+    return after
+  })
   await poll($)
-
-  return wrote !== null
+  const { ticked, refused } = last
+  if (wrote === null || ticked === null) return false
+  if (refused === null) return true
+  const now = refused.split(/\r?\n/)
+  if (ticked.at < 0 || now[ticked.at] !== ticked.lines[ticked.at]) return false
+  const guard = ref.guard
+  if (guard === undefined) return ticked.lines.slice(0, ticked.at).every((line, index) => now[index] === line)
+  // The same task must still own the ticked line, at its drawn place, and the tasks it could be
+  // taken for must still start where they were drawn.
+  const anchor = (task: ProgressTask): number => task.line >= 0 ? task.line : task.steps[0]?.line ?? -1
+  const same = parseProgress(refused).filter(project => (project.name || s.uncategorized) === guard.task.project).flatMap(project => project.tasks)
+    .filter(task => task.title === guard.task.title && (task.auto?.session ?? null) === guard.task.session)
+  // Tasks with other steps can share the title; only those drawn as candidates must still be there.
+  const anchors = new Set(same.map(anchor))
+  if (guard.lines.some(line => !anchors.has(line))) return false
+  return same.some(task => task.line === guard.task.line && anchor(task) === (guard.task.line >= 0 ? guard.task.line : guard.steps[0]) && task.steps.some(step => step.line === ticked.at))
 }
 
 // A side question: answered over this session's transcript, without a turn of its own.
@@ -4706,7 +4777,8 @@ export const register: Register = (on, options) => {
     if (hasBackgroundActivity) await backgroundChanges
     isTurnRunning = false
     await dropApproval($)
-    const isDelivery = (await receiver?.turnEnded(e.turnId, e.answer, e.isAborted).catch(() => false)) === true
+    const ended = (await receiver?.turnEnded(e.turnId, e.answer, e.isAborted).catch(() => undefined)) ?? undefined
+    const isDelivery = ended?.isDelivery === true
     if (!isInteractiveSession) await checkDesktopSurface($)
     const mirror = await read($, mine)
     const hasRunningTurnBackgroundJob = (mirror?.backgroundJobIds ?? []).some(id => turnBackgroundJobIds.has(id)) ||
@@ -4719,7 +4791,11 @@ export const register: Register = (on, options) => {
     if (mirror !== null && mirror.tasks.length > 0) {
       const branch = await branchName($)
       const hasReport = !isDelivery && !e.isAborted && e.answer.trim() !== ''
-      await saveMine($, one => ({ ...(hasReport ? settleChatReply(one) : one), branch }), true)
+      // A board answer Claude acknowledged settles the one question it answers, as the person's own reply does (#2015),
+      // here and now: before the follow-up question below is recorded, and never at a later poll.
+      const answers = isDelivery && !e.isAborted ? ended?.answers ?? null : null
+      const answered = answers === null ? null : await answeredBy($, answers, mirror)
+      await saveMine($, one => ({ ...(hasReport ? settleChatReply(one) : answered === null ? one : settleBoardAnswer(one, task => questionToken(task) === answered)), branch }), true)
       // A turn that ended on a question waits on the person even if Claude did not mark it.
       if (question !== null && (mirror.source === 'tasks' || isDelivery)) await saveMine($, one => markAsked(one, question, hasRunningTurnBackgroundJob))
       await settle($)
@@ -5092,6 +5168,18 @@ export const register: Register = (on, options) => {
           return s.archivedOne(row.title)
         }
       },
+      archiveAsk: async item => {
+        const ref = item.archive
+        if (ref === undefined) return failure(s.archiveGone)
+        const isTaken = await enqueue(() => archiveOne($, ref, { text: item.text, note: item.note }))
+        if (!isTaken) return failure(s.archiveGone)
+        try {
+          const count = keptQuestionCount(await paneView(), ref, s)
+          return count > 0 ? s.archivedKeptQuestions(item.task, count) : s.archivedOne(item.task)
+        } catch {
+          return s.archivedOne(item.task)
+        }
+      },
       confirmRow: async row => {
         if (row.confirm == null) return failure(s.boardLineChanged)
         const confirmed = await enqueue(() => confirmOne($, row.confirm!))
@@ -5102,7 +5190,8 @@ export const register: Register = (on, options) => {
       },
       takeOver: row => submitted(takeOverPrompt(row, s)),
       handOver: row => submitted(handOverPrompt(row, s)),
-      tick: async ref => {
+      tick: async drawn => {
+        const ref = guardViewStep(drawn, view)
         const ticked = await enqueue(() => tickStep($, ref))
         if (!ticked) return failure(s.boardTickGone)
         const outcome = { isSaved: true, isDeferred: false }
@@ -5180,7 +5269,11 @@ export const register: Register = (on, options) => {
           const frozen = cutOffScopes(projects, cutOffSpans(source, progressChangedAt !== null && at - progressChangedAt >= CUT_SETTLE_MS))
           const gone = await pluginGoneBlocks($, projects)
           const view = boardView(projects, [], await read($, mine), at, 0, {}, s, await read($, hiddenAsks), {}, await read($, questionLedger), await questionProofsFor($, path), await pendingTurns($), frozen, gone)
-          const items = [...(view.provisional ?? []), ...view.stopped.flatMap(row => row.questions ?? []), ...view.recent.flatMap(row => row.questions ?? [])]
+          // A question kept only for review (#155) is closed only while that same copy is still kept: a
+          // live card that carries its id is its session's, and is never resolved from here.
+          const items = isReviewOnly(item)
+            ? reviewOnly(view).filter(question => question.key === item.key)
+            : [...(view.provisional ?? []), ...view.stopped.flatMap(row => row.questions ?? []), ...view.recent.flatMap(row => row.questions ?? [])]
           if (item.questionId === undefined || !items.some(question => question.questionId === item.questionId && question.text === item.text && question.note === item.note)) return result('changed')
           if (!(await pollQuestions($, path, projects, false, [], [], questionId))) return result(await savedResolution() ? 'resolved' : 'failed')
           return result((await read($, questionLedger)).records.some(record => record.id === item.questionId && record.isUnresolved === false) ? 'resolved' : 'failed')

@@ -12,6 +12,19 @@ export const HOOK_SESSION_ENV: Record<string, string[]> = {
   codex: [BACKGROUND_TURN_ENV],
   grok: ['GROK_SESSION_ID'],
 }
+// In an installed hook the board script's stdout is the hook worker's buffer, which reaches the agent only when the worker
+// writes it. A worker that sets HOOK_ACCEPTS_ENV on the board script accepts a hand-over itself, after that write succeeded
+// within its deadline; the script then names the claim it printed on a HOOK_CLAIM stderr line instead of accepting it (#1886).
+// A script started without it (an older worker, a direct call) accepts as before, and a worker that reads no such line from
+// an older script does nothing more.
+export const HOOK_ACCEPTS_ENV = 'AGENT_BOARD_HOOK_ACCEPTS'
+export const HOOK_CLAIM = 'AGENT_BOARD_HOOK_CLAIM'
+// Grok's Stop hold says why it took nothing, or what it could not save, on a stderr line of its own that starts with HOOK_CODE;
+// the worker keeps only a code from this fixed set in the hook log, so no other text from the script reaches it (#1404).
+export const HOOK_CODE = 'AGENT_BOARD_HOOK_CODE'
+export const GROK_HOLD_CODES = ['GROK_NOT_OWNER', 'GROK_OWNER_UNKNOWN', 'GROK_HOLD_NO_BOARD', 'GROK_MAILBOX_FAILED', 'GROK_ACCEPT_FAILED',
+  'BOARD_OLDER', 'ACK_CLAIM_UNSAVED', 'GROK_GONE_GIVEN_BACK', 'GROK_GONE_NOT_GIVEN_BACK'] as const
+export type GrokHoldCode = typeof GROK_HOLD_CODES[number]
 // Let the worker reap its reporter before an SDK caller applies its outer backstop.
 export const HOOK_WORKER_GRACE = 500
 // A worker that starts after its host's stop line still reads its input this long, then queues it.
@@ -21,10 +34,11 @@ export const HOOK_TIMEOUTS: Record<string, { timeout: number; events?: Record<st
   codex: { timeout: 3000, events: { Stop: 10000, UserPromptSubmit: 10000, PostToolUse: 10000 } },
   cursor: { timeout: 3000 },
   gemini: { timeout: 5000, events: { AfterTool: 10000 } },
-  grok: { timeout: 5000, events: { Stop: 10000 } },
+  // StopHold (#1404) keeps a turn that ended on a question open until the person answers: hours, and Grok honours it (live, 3600 s).
+  grok: { timeout: 5000, events: { Stop: 10000, StopHold: 14_400_000 } },
   muse: { timeout: 5000, events: { Stop: 10000 } },
   hermes: { timeout: 10000 },
-  antigravity: { timeout: 3000 },
+  antigravity: { timeout: 3000, events: { StopWait: 30000 } },
   opencode: { timeout: 3000 },
   openclaw: { timeout: 3000 },
   deepseek: { timeout: 3000 },
@@ -174,6 +188,37 @@ export const HERMES_PREFIX_SOURCE = String.raw`const hermesPrefix = text => {
 }
 `
 
+// The turn log's lines and the one write that appends one (D2, #1396), as source the hook worker carries below. Each line is
+// one write on a descriptor opened with the append flag, with a newline on each side, so a cut line is cut apart from its
+// neighbours: a start is 36 bytes and a stop at most 70. The write's return is checked, since a short one would leave a cut
+// line, and no line over 512 bytes, one sector, is ever built. A log that is a link or has a second name is never written
+// through: it is refused before it is opened, and the opened file must be the one the folder names, with one name, before
+// the write (codex_788). It uses the worker's fs and randomUUID, and the multi-process append test builds it with its own.
+export const TURN_LOG_SOURCE = `const turnToken = () => randomUUID().replace(/-/g, '')
+const isTurnToken = token => typeof token === 'string' && /^[0-9a-f]{32}$/.test(token)
+const startLine = token => {
+  if (!isTurnToken(token)) throw Error('INVALID_TOKEN')
+  return '\\nS ' + token + '\\n'
+}
+const stopLine = (size, at, token) => {
+  if (!Number.isSafeInteger(size) || size < 0 || !Number.isSafeInteger(at) || at < 0 || !isTurnToken(token)) throw Error('INVALID_STOP')
+  return '\\nE ' + size + ' ' + at + ' ' + token + '\\n'
+}
+const appendTurnLine = (file, line) => {
+  const bytes = Buffer.from(line, 'latin1')
+  if (bytes.length > 512) throw Error('LINE_TOO_LONG')
+  let before
+  try { before = fs.lstatSync(file, { bigint: true }) } catch (error) { if (error.code !== 'ENOENT') throw error }
+  if (before !== undefined && (!before.isFile() || before.nlink !== 1n)) throw Error('TURN_LOG_UNSAFE')
+  const fd = fs.openSync(file, 'a', 0o600)
+  try {
+    const opened = fs.fstatSync(fd, { bigint: true }), named = fs.lstatSync(file, { bigint: true })
+    if (!opened.isFile() || !named.isFile() || opened.nlink !== 1n || opened.ino !== named.ino || opened.dev !== named.dev) throw Error('TURN_LOG_UNSAFE')
+    if (fs.writeSync(fd, bytes, 0, bytes.length) !== bytes.length) throw Error('SHORT_WRITE')
+  } finally { try { fs.closeSync(fd) } catch {} }
+}
+`
+
 export const hookWorker = (home: string, script: string, boardPromptHelper: string, dataRoot?: string): string => `import { createRequire } from 'node:module'
 const require = createRequire(import.meta.url)
 const { spawn, spawnSync } = require('node:child_process')
@@ -191,9 +236,84 @@ ${hookLogSource(home, '__AGENT__', true).replace(JSON.stringify('__AGENT__'), 's
 const isReport = args.includes('--codex-report')
 // The plan mirror (#922) is read as a decision by Codex and Gemini: it never prints and is never queued.
 const isPlan = args.includes('--plan-event')
+const isWait = ['StopWait', 'StopHold'].includes(value('--hook-event'))
 const fail = code => { hookError(code); process.exitCode = isReport ? 1 : 0; if (!isReport && !isPlan && ['cursor', 'gemini', 'antigravity'].includes(agent)) process.stdout.write('{}\\n'); return false }
 ${hookRecoverySource(home, script, dataRoot)}
+// Antigravity's turn log (#1396, D2; readTurnLog in scripts/board-messaging.ts) is appended to here, before the board script
+// starts, so a board script that is slow, or stopped at the deadline and queued, still leaves the line that keeps a wake
+// out of the running turn. One line is one write and the log has no lock: a turn start appends the line S token; a Stop
+// reads the size of every turn log as its first act, before its input, and later appends the line E size at token, which
+// ends the starts that begin before that size, so a start that lands after the read stays open. Each is tried three times
+// with a new token, as a start's record was. A start that no try could append is appended by the board script, and a Stop
+// that could not append hands it the size it read, which the board script appends if it is no larger than the log.
+${TURN_LOG_SOURCE}
+const turnMarks = { SessionStart: 'start', PreInvocation: 'start', Stop: 'stop' }
+const turnHash = text => createHash('sha256').update(text).digest('hex')
+// The mark this hook writes, from its own arguments, so a Stop knows it is one before it reads its input.
+const turnMarkOf = () => {
+  const event = value('--event')
+  return agent === 'antigravity' && args.includes('--agent-status') && Object.hasOwn(turnMarks, event) ? turnMarks[event] : undefined
+}
+// The board's messages folder for the progress file this hook reports to, worked out as the board script does.
+const turnRoot = () => {
+  const progress = value('--progress-file')
+  if (typeof progress !== 'string' || progress === '') return undefined
+  const boardHome = path.resolve(${JSON.stringify(home)}), runtime = process.env.XDG_RUNTIME_DIR
+  const isOwn = dir => { try { const found = fs.lstatSync(dir); return found.isDirectory() && (process.getuid === undefined || found.uid === process.getuid() && (found.mode & 0o077) === 0) } catch { return false } }
+  const folder = process.platform === 'win32' ? (runtime ? path.join(runtime, 'agent-board') : path.join(boardHome, '.cache', 'agent-board')) : runtime && isOwn(runtime) ? runtime : path.join(boardHome, '.cache', 'agent-board')
+  return path.resolve(folder, 'agent-board-' + turnHash(path.resolve(progress)).slice(0, 16) + '-messages')
+}
+// A Stop's sizes, read as the worker's first act, before its input is read: the size of every turn log in the folder, since
+// the conversation is not known yet, and markTurn keeps its own. Undefined when the folder cannot be read; a log that cannot
+// be looked at, or is no plain file, has the size undefined, which is no size.
+const readTurnSizes = () => {
+  if (turnMarkOf() !== 'stop') return undefined
+  try {
+    const root = turnRoot()
+    if (root === undefined) return undefined
+    const sizes = new Map()
+    for (const name of fs.readdirSync(root)) {
+      if (!name.endsWith('.turns.log')) continue
+      try { const found = fs.lstatSync(path.join(root, name)); sizes.set(name, found.isFile() ? found.size : undefined) } catch { sizes.set(name, undefined) }
+    }
+    return sizes
+  } catch { return undefined }
+}
+const markTurn = (payload, sizes) => {
+  const mark = turnMarkOf(), root = turnRoot()
+  const session = typeof payload.conversationId === 'string' ? payload.conversationId : payload.session_id ?? payload.sessionId ?? payload.sessionID
+  if (mark === undefined || typeof session !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{5,127}$/.test(session) || root === undefined) return undefined
+  const name = 'mailbox_' + turnHash('antigravity:' + session).slice(0, 24) + '.turns.log'
+  const file = path.join(root, name)
+  const pause = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+  // Three tries, 10 and 25 ms apart, each with a new token. A short write is a failure; the cut line it left reads as a start.
+  const append = makeLine => {
+    for (const wait of [10, 25, undefined]) {
+      const token = turnToken()
+      try { appendTurnLine(file, makeLine(token)); return token } catch (error) {
+        if (wait === undefined || error.message === 'TURN_LOG_UNSAFE') return undefined
+        pause(wait)
+      }
+    }
+  }
+  // Only a board makes this folder, private; one made here would not be, and nothing is appended without it.
+  try {
+    const found = fs.lstatSync(root)
+    if (!found.isDirectory() || found.isSymbolicLink()) return undefined
+  } catch { return undefined }
+  if (mark === 'start') {
+    const token = append(startLine)
+    return token === undefined ? undefined : { file, mark, token }
+  }
+  // A missing own log has the size 0, and any other trouble reading the sizes is no size: nothing is appended, and the board
+  // script is told so, since the turn then stays open until the next Stop.
+  const size = sizes === undefined ? undefined : sizes.has(name) ? sizes.get(name) : 0
+  if (size === undefined) return { file, mark, none: true }
+  const token = append(made => stopLine(size, Date.now(), made))
+  return token === undefined ? { file, mark, size } : { file, mark, token }
+}
 const run = async () => {
+  const sizes = readTurnSizes()
   const now = Date.now(), supplied = Number(value('--hook-started'))
   const started = Math.floor(Math.min(performance.timeOrigin, Number.isSafeInteger(supplied) && supplied >= 0 && supplied <= now ? supplied : Infinity))
   if (safeAgent === 'unknown') return fail('UNSUPPORTED_AGENT')
@@ -215,7 +335,7 @@ const run = async () => {
   // even later, after a slow Windows PowerShell start (#241), still reads its input for a short
   // grace and queues the event, unless the host stops it first.
   // A report is never queued, so it waits only until its deadline.
-  const budget = isReport || isPlan ? deadline - Date.now() : Math.max(started + hostTimeout - 300 - Date.now(), ${HOOK_LATE_INPUT_GRACE})
+  const budget = isReport || isPlan || isWait ? deadline - Date.now() : Math.max(started + hostTimeout - 300 - Date.now(), ${HOOK_LATE_INPUT_GRACE})
   if (budget <= 0) return fail('REPORTER_TIMEOUT')
   let text = '', timer, isCut = false
   process.stdin.setEncoding('utf8')
@@ -229,6 +349,7 @@ const run = async () => {
   let payload
   try { payload = isCut ? hermesPrefix(text) : JSON.parse(text.replace(/^\\uFEFF/, '')); if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw Error() }
   catch { return fail('INCOMPLETE_INPUT') }
+  const turn = markTurn(payload, sizes)
   const internal = ['--hook-version', '--hook-event', '--hook-deadline', '--hook-started', '--home']
   const reporterArgs = args.filter((arg, index) => !internal.includes(arg) && !internal.includes(args[index - 1]))
   // The board script names the copy it queues with this id. A worker that has to stop it at the deadline can then tell
@@ -240,7 +361,7 @@ const run = async () => {
     try {
       // A late copy is still written: it holds the worker's start time, and replay drops it once a
       // newer event was applied. A host that stops the worker mid-write leaves a .tmp file that is swept.
-      if (isReport || isPlan) return fail('REPORTER_TIMEOUT')
+      if (isReport || isPlan || isWait) return fail('REPORTER_TIMEOUT')
       const pending = path.join(${dataRoot === undefined ? `path.dirname(${JSON.stringify(script)})` : JSON.stringify(dataRoot)}, 'pending')
       fs.mkdirSync(pending, { recursive: true, mode: 0o700 })
       if (queueId !== undefined && fs.existsSync(path.join(pending, String(started).padStart(15, '0') + '-' + queueId + '.json'))) {
@@ -253,14 +374,16 @@ const run = async () => {
       const env = Object.fromEntries((${JSON.stringify(HOOK_SESSION_ENV)}[agent] ?? []).filter(name => typeof process.env[name] === 'string').map(name => [name, process.env[name]]))
       // Replay reads only session_id, sessionId, sessionID, conversationId,
       // conversation_id, generation_id, turn_id, hook_event_name, hookEventName,
-      // state, prompt_submitted, cwd and the first of workspace_roots (for the
-      // session's folder name, #246). Classify the prompt before discarding its text.
+      // state, prompt_submitted, cwd, workspaceRoot and the first of workspace_roots (for the
+      // session's folder name, #246, #2044). Classify the prompt before discarding its text.
       const kept = Object.fromEntries(['session_id', 'sessionId', 'sessionID', 'conversationId', 'conversation_id', 'generation_id', 'turn_id', 'hook_event_name', 'hookEventName', 'state', 'prompt_submitted'].filter(name => typeof payload[name] === 'string' && payload[name].length <= 4096 || name === 'prompt_submitted' && typeof payload[name] === 'boolean').map(name => [name, payload[name]]))
       kept.board_request = payload.board_request === true || isBoardRequest(payload)
       // A message the board delivered keeps the prompt from answering a question, but is no board turn (#1334).
       if (!kept.board_request && (payload.delivery_request === true || typeof isDeliveryRequest === 'function' && isDeliveryRequest(payload))) kept.delivery_request = true
       // A bounded folder path: replay must not stall on an oversized one.
       if (typeof payload.cwd === 'string' && payload.cwd.length <= 4096) kept.cwd = payload.cwd
+      // Grok names its folder workspaceRoot (#2044).
+      if (typeof payload.workspaceRoot === 'string' && payload.workspaceRoot.length <= 4096) kept.workspaceRoot = payload.workspaceRoot
       const roots = payload.workspace_roots
       if (Array.isArray(roots) && typeof roots[0] === 'string' && roots[0].length <= 4096) kept.workspace_roots = [roots[0]]
       const file = path.join(pending, String(started).padStart(15, '0') + '-' + randomUUID() + '.raw.json')
@@ -278,19 +401,69 @@ const run = async () => {
   }
   const remaining = deadline - Date.now()
   if (remaining <= 0) return queue()
-  const childArgs = [...reporterArgs, ...(!isReport && !isPlan ? ['--hook-recovery-parent'] : []), '--hook-deadline', String(deadline), '--hook-started', String(started), '--home', ${JSON.stringify(home)}]
+  const childArgs = [...reporterArgs, ...(!isReport && !isPlan && !isWait ? ['--hook-recovery-parent'] : []), '--hook-deadline', String(deadline), '--hook-started', String(started), '--home', ${JSON.stringify(home)}]
   // OpenCode starts this worker from its own process, so the parent here is OpenCode: the board script puts it on the row,
   // and the board ends the row once that process is gone, whether or not OpenCode's exit reached the plugin (#1595).
+  // Grok starts it in a shell: the board script's Stop hold ends once that shell is gone, as when Grok stops the hook (#1404).
   // An environment variable, not a flag: a board script older than this worker ignores it instead of refusing the event.
   const childEnv = { ...process.env }
   delete childEnv.AGENT_BOARD_HOOK_PARENT
+  // Only a mark this worker wrote is handed on, never one from its own parent.
+  delete childEnv.AGENT_BOARD_TURN_MARK
+  if (turn !== undefined) childEnv.AGENT_BOARD_TURN_MARK = JSON.stringify(turn)
   delete childEnv.AGENT_BOARD_HOOK_QUEUE_ID
-  if (!isReport && !isPlan) childEnv.AGENT_BOARD_HOOK_QUEUE_ID = queueId = randomUUID()
-  if (agent === 'opencode' && Number.isSafeInteger(process.ppid) && process.ppid > 1) childEnv.AGENT_BOARD_HOOK_PARENT = String(process.ppid)
+  if (!isReport && !isPlan && !isWait) childEnv.AGENT_BOARD_HOOK_QUEUE_ID = queueId = randomUUID()
+  delete childEnv.${HOOK_ACCEPTS_ENV}
+  if (!isReport && !isPlan) childEnv.${HOOK_ACCEPTS_ENV} = '1'
+  if ((agent === 'opencode' || agent === 'grok') && Number.isSafeInteger(process.ppid) && process.ppid > 1) childEnv.AGENT_BOARD_HOOK_PARENT = String(process.ppid)
   const result = spawnSync(process.execPath, [${JSON.stringify(script)}, ...childArgs], {
     input: JSON.stringify(payload), encoding: 'utf8', windowsHide: true, env: childEnv,
     timeout: remaining, killSignal: 'SIGKILL', maxBuffer: 1048576,
   })
+  // Grok's Stop hold says on stderr why it took nothing, or what it could not save: keep those fixed codes in the hook log (#1404).
+  const isGrokHold = agent === 'grok' && isWait
+  if (isGrokHold) for (const code of [...new Set((result.stderr ?? '').split(/\\r?\\n/).filter(line => line.startsWith(${JSON.stringify(HOOK_CODE + ' ')})).map(line => line.slice(${HOOK_CODE.length + 1}).trim()).filter(code => ${JSON.stringify(GROK_HOLD_CODES)}.includes(code)))].slice(0, 3)) hookError(code)
+  const hasContinue = text => {
+    try { const parsed = JSON.parse(text); return Boolean(parsed && (parsed.decision === 'continue' || agent === 'grok' && parsed.decision === 'block') && typeof parsed.reason === 'string') }
+    catch { return false }
+  }
+  // Writes the script's output to the agent, then accepts the one hand-over the script named, only when the script ended
+  // cleanly, the write succeeded and the deadline has not passed (#1886). Anything else leaves the claim unaccepted: it reads
+  // Unsure after its lease and Read at the agent's ACK, never Delivered for a message the agent may not have.
+  const forward = async () => {
+    const isWritten = await new Promise(done => { try { process.stdout.write(result.stdout ?? '', error => done(!error)) } catch { done(false) } })
+    const claims = (result.stderr ?? '').split(/\\r?\\n/).filter(line => line.startsWith(${JSON.stringify(HOOK_CLAIM + ' ')}))
+    if (claims.length === 0) return
+    let claim
+    try { claim = JSON.parse(claims[0].slice(${HOOK_CLAIM.length + 1})) } catch {}
+    const isClaim = claims.length === 1 && claim && claim.agent === agent && typeof claim.session === 'string' && /^[^-\\s][^\\s]{0,511}$/.test(claim.session)
+      && typeof claim.id === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(claim.id) && typeof claim.nonce === 'string' && /^[0-9a-f]{6}$/.test(claim.nonce)
+    if (!isClaim) return hookError('HOOK_CLAIM_INVALID')
+    if (result.error || result.signal || result.status !== 0 || !isWritten) return
+    const left = deadline - Date.now()
+    if (left <= 0) return
+    const passed = name => { const at = reporterArgs.indexOf(name); return at < 0 || typeof reporterArgs[at + 1] !== 'string' ? [] : [name, reporterArgs[at + 1]] }
+    const env = { ...childEnv }
+    delete env.${HOOK_ACCEPTS_ENV}
+    delete env.AGENT_BOARD_HOOK_QUEUE_ID
+    delete env.AGENT_BOARD_TURN_MARK
+    const accepted = spawnSync(process.execPath, [${JSON.stringify(script)}, '--mailbox', 'accept', '--agent', agent, '--session', claim.session, '--id', claim.id, '--nonce', claim.nonce, ...passed('--progress-file'), ...passed('--data-dir'), '--hook-deadline', String(deadline), '--home', ${JSON.stringify(home)}], {
+      encoding: 'utf8', windowsHide: true, env, timeout: left, killSignal: 'SIGKILL', maxBuffer: 65536,
+    })
+    let isAccepted = false
+    try { isAccepted = !accepted.error && accepted.status === 0 && JSON.parse(accepted.stdout).ok === true } catch {}
+    if (!isAccepted) hookError('HOOK_ACCEPT_FAILED')
+  }
+  if (isWait && hasContinue(result.stdout ?? '')) {
+    if (result.error?.code === 'ETIMEDOUT' || result.signal || (result.error || result.status !== 0) && Date.now() >= deadline) hookError('REPORTER_TIMEOUT')
+    else if (result.error || result.status !== 0) {
+      const reason = /[(（]([A-Z][A-Z0-9_]{2,63})[)）]/.exec(result.stderr ?? '')?.[1]
+      // A Grok hold's reason is a fixed code or nothing: the script's own words never reach the log.
+      hookError(reason && !isGrokHold ? 'REPORTER_FAILED ' + reason : 'REPORTER_FAILED')
+    }
+    await forward()
+    return true
+  }
   // A plan that failed in the board script exits 0 there; its code is only logged here.
   if (isPlan && !result.error && result.status === 0) {
     const code = /[(（]([A-Z][A-Z0-9_]{2,63})[)）]/.exec(result.stderr ?? '')?.[1]
@@ -309,16 +482,17 @@ const run = async () => {
       const detail = reason === 'INVALID_STEP' ? /^AGENT_BOARD_DETAIL (".*")$/m.exec(result.stderr ?? '')?.[1] : undefined
       if (detail && detail.length <= 1024) process.stderr.write('AGENT_BOARD_DETAIL ' + detail + '\\n')
     }
-    const failure = reason ? 'REPORTER_FAILED ' + reason : 'REPORTER_FAILED'
+    const failure = reason && !isGrokHold ? 'REPORTER_FAILED ' + reason : 'REPORTER_FAILED'
     // A report is answered to its agent, never queued. Any other event that failed is saved, so a failure nobody
     // foresaw (#241) costs a retry, not the event. A refusal of the event itself (INVALID_SESSION, say) would refuse
     // its replay too, and replay drops such an entry, so it is only logged. A refusal missing here is saved and dropped
     // at replay, which wastes a replay; a retryable code listed here would lose its event.
-    if (isReport || isPlan || /^(?:INVALID_|BLOCK_|SESSION_CONFLICT$|UNSUPPORTED_AGENT$|MISSING_ARGUMENT$|MISSING_TURN$|STALE_TURN$|SHARED_BOARD_PATH_CONFLICT$|UNSAFE_COMMAND_PATH$)/.test(reason ?? '')) return fail(failure)
+    if (isReport || isPlan || isWait || /^(?:INVALID_|BLOCK_|SESSION_CONFLICT$|UNSUPPORTED_AGENT$|MISSING_ARGUMENT$|MISSING_TURN$|STALE_TURN$|SHARED_BOARD_PATH_CONFLICT$|UNSAFE_COMMAND_PATH$)/.test(reason ?? '')) return fail(failure)
     return queue(failure)
   }
-  if (!isReport && result.stderr?.split(/\\r?\\n/).includes('AGENT_BOARD_HOOK_PENDING')) requestRecovery()
-  process.stdout.write(result.stdout)
+  if (!isReport && !isWait && result.stderr?.split(/\\r?\\n/).includes('AGENT_BOARD_HOOK_PENDING')) requestRecovery()
+  if (isReport) process.stdout.write(result.stdout)
+  else await forward()
   return true
 }
 if (args.includes('--recover-pending')) recoverPending()

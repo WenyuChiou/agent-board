@@ -3113,7 +3113,7 @@ test('session start survives an engine without session surfaces and shows no boa
   await clock.advance(10)
   expect(started.cwd).toBe('/work/demo')
   expect(world.paneOpenCalls).toBe(1)
-  expect(seen.status.at(-1)).toBe(`${EN.statusPrefix} · ${EN.statusWaiting(1)}`)
+  expect(seen.status.at(-1)).toBe(`● ${EN.statusWaiting(1)}`)
 })
 
 test('a terminal that binds after session start clears the board-page hint', async ($, on) => {
@@ -3121,7 +3121,7 @@ test('a terminal that binds after session start clears the board-page hint', asy
   const clock = engineBeneath(on, world)
   const seen = outside(on, world)
   await $.session.start({ cwd: '/work/demo', surface: 'terminal', isInteractive: true })
-  const normalStatus = `${EN.statusPrefix} · ${EN.statusWaiting(1)}`
+  const normalStatus = `● ${EN.statusWaiting(1)}`
   expect(seen.status.at(-1)).toBe(`${normalStatus} · ${EN.statusBoardPage}`)
   world.hasBrokenSurfaces = true
   await clock.advance(30000)
@@ -3143,7 +3143,7 @@ test('a terminal that binds after the pane found no surface at session start cle
   await $.session.start({ cwd: '/work/demo', surface: 'terminal', isInteractive: true })
   await clock.advance(10)
   expect(world.paneOpenCalls).toBe(1)
-  const normalStatus = `${EN.statusPrefix} · ${EN.statusWaiting(1)}`
+  const normalStatus = `● ${EN.statusWaiting(1)}`
   expect(seen.status.at(-1)).toBe(`${normalStatus} · ${EN.statusBoardPage}`)
   world.hasNoSurface = false
   await clock.advance(30000)
@@ -3155,7 +3155,7 @@ test('the footer status is unchanged when the pane is placed', async ($, on) => 
   engineBeneath(on, world)
   const seen = outside(on, world)
   await $.session.start({ cwd: '/work/demo', surface: 'terminal', isInteractive: true })
-  expect(seen.status.at(-1)).toBe(`${EN.statusPrefix} · ${EN.statusWaiting(1)}`)
+  expect(seen.status.at(-1)).toBe(`● ${EN.statusWaiting(1)}`)
   const opened = await $.command.run({ ...TIDY, args: '' })
   expect(opened.text).toBe(EN.paneOpened)
   expect(opened.text).not.toContain(FILE)
@@ -3226,7 +3226,7 @@ test('the footer status shows the waiting count and /agent-board when no surface
   for (const lang of ['en', 'zh-TW', 'zh-CN'] as const) {
     const s = STRINGS[lang]
     await $.command.run({ ...TIDY, args: `lang ${lang}` })
-    const normalStatus = `${s.statusPrefix} · ${s.statusWaiting(1)}`
+    const normalStatus = `● ${s.statusWaiting(1)}`
     expect(seen.status.at(-1)).toBe(`${normalStatus} · ${s.statusBoardPage}`)
     expect(seen.status.at(-1)).toContain('/agent-board')
     expect(seen.status.at(-1)).toContain(s.statusWaiting(1))
@@ -3381,7 +3381,7 @@ test('with the pane closed, the line under the prompt carries the progress', asy
   const seen = outside(on, world)
   await start($, '幫我重做進度面板')
   await $.tool.call({ tool: 'TaskCreate', subject: '讀 API', description: '' })
-  expect(seen.status.at(-1)).toMatch(/^進度 · .* 0\/1 · Claude 正在做 · 1 件等你$/)
+  expect(seen.status.at(-1)).toBe('● 1 件等你 · 0/1 · 讀 API')
 
   // Opened, the pane says it all, so the line is cleared.
   await $.command.run({ ...TIDY, args: '' })
@@ -3436,6 +3436,240 @@ test('pressing Archive on a stopped task that asks says its question stays', asy
     await ui.press({ key: 'demo::Stopped plan' })
     await ui.press({ key: 'demo::Stopped plan::archive' })
     expect(await ui.find({ type: 'Text', text: ZH_TW.archivedKeptQuestions('Stopped plan', 1) })).toBeDefined()
+  } finally {
+    await ui.unmount()
+  }
+})
+
+// #155: an ended session's question under Older archives its task from the pane, only while the block still asks it.
+const ENDED_ASKING = '## demo\n<!-- auto session=a1b2c3d4 agent=codex state=ended updated=2026-10-16T11:00:00Z -->\n### Stopped plan\n- [x] Prepare\n- [?] Notify the team, OK?\n<!-- /auto session=a1b2c3d4 -->'
+const OLDER_ASK = 'older::demo::Stopped plan::1'
+const openedOlder = async ($: Parameters<Parameters<typeof test>[1]>[0], on: Parameters<Parameters<typeof test>[1]>[1], board = ENDED_ASKING) => {
+  const world: World = { files: new Map([[FILE, board]]), mtime: 1, hasTasks: true, store: { lang: 'en', autoConnectOff: true } }
+  const clock = engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/persona_framework', surface: 'desktop', isInteractive: true })
+  await settledSetup($, world)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+  await ui.press({ key: 'section::stoppedAsking' })
+  await ui.press({ key: `ask::${OLDER_ASK}` })
+  return { world, clock, ui }
+}
+
+test("the pane offers Archive on an ended session's question under Older and never says Still running there (#155)", async ($, on) => {
+  const { world, ui } = await openedOlder($, on)
+  try {
+    expect(await ui.find({ type: 'Text', text: EN.archiveLive })).toBeUndefined()
+    await ui.press({ key: `${OLDER_ASK}::archive` })
+    expect(world.files.get(FILE)).not.toContain('Stopped plan')
+    expect(world.files.get(ARCHIVE)).toContain('Stopped plan')
+    expect(await ui.find({ type: 'Text', text: EN.archivedKeptQuestions('Stopped plan', 1) })).toBeDefined()
+  } finally {
+    await ui.unmount()
+  }
+})
+
+test("pressing Archive on an ended session's question after the session resumed leaves its block and shows the question as live", async ($, on) => {
+  const { world, clock, ui } = await openedOlder($, on)
+  try {
+    const resumed = ENDED_ASKING.replace('state=ended updated=2026-10-16T11:00:00Z', 'state=waiting updated=2026-10-16T12:00:00Z')
+    world.files.set(FILE, resumed)
+    await ui.press({ key: `${OLDER_ASK}::archive` })
+    expect(world.files.get(FILE)).toBe(resumed)
+    expect(world.files.has(ARCHIVE)).toBe(false)
+    expect(await ui.find({ type: 'Text', text: EN.archiveGone })).toBeDefined()
+    await clock.advance(2_000)
+    // The question is a live card again: its session's own to take off the board.
+    expect(await ui.find({ type: 'Button', key: 'demo::Stopped plan::1::hide' })).toBeDefined()
+    expect(await ui.find({ type: 'Button', key: 'demo::Stopped plan::1::archive' })).toBeUndefined()
+    expect(await ui.find({ type: 'Text', text: EN.archiveLive })).toBeDefined()
+  } finally {
+    await ui.unmount()
+  }
+})
+
+test('pressing Archive on a question whose block cleanup already took writes nothing and leaves its kept copy for review', async ($, on) => {
+  const { world, clock, ui } = await openedOlder($, on)
+  try {
+    world.files.set(FILE, '## demo\n')
+    await ui.press({ key: `${OLDER_ASK}::archive` })
+    expect(world.files.get(FILE)).toBe('## demo\n')
+    expect(world.files.has(ARCHIVE)).toBe(false)
+    expect(await ui.find({ type: 'Text', text: EN.archiveGone })).toBeDefined()
+    await clock.advance(2_000)
+    // Its copy stays once, for review, with nothing to archive and no word about a running session.
+    const kept = JSON.stringify(await ui.drawn()).match(/"key":"(ask::retained::[^"]*)"/g) ?? []
+    expect(kept).toHaveLength(1)
+    await ui.press({ key: kept[0]!.slice(7, -1) })
+    expect(await ui.find({ type: 'Text', text: EN.archiveLive })).toBeUndefined()
+    expect(JSON.stringify(await ui.drawn()).includes('::archive"')).toBe(false)
+  } finally {
+    await ui.unmount()
+  }
+})
+
+test('a pane Archive on an ended question rechecks its words before writing', async ($, on) => {
+  const { world, ui } = await openedOlder($, on)
+  try {
+    const reworded = ENDED_ASKING.replace('Notify the team, OK?', 'Notify the whole team, OK?')
+    world.files.set(FILE, reworded)
+    await ui.press({ key: `${OLDER_ASK}::archive` })
+    expect(world.files.get(FILE)).toBe(reworded)
+    expect(world.files.has(ARCHIVE)).toBe(false)
+    expect(await ui.find({ type: 'Text', text: EN.archiveGone })).toBeDefined()
+  } finally {
+    await ui.unmount()
+  }
+})
+
+// #155: a question kept only for review (its block gone, not archived) can be resolved from the pane,
+// which closes its ledger record and leaves progress.md alone. Only a copy still kept for review is closed.
+const openedRetained = async ($: Parameters<Parameters<typeof test>[1]>[0], on: Parameters<Parameters<typeof test>[1]>[1]) => {
+  const { world, clock, ui } = await openedOlder($, on)
+  world.files.set(FILE, '## demo\n')
+  world.mtime += 1
+  await clock.advance(2_000)
+  const keys = JSON.stringify(await ui.drawn()).match(/"key":"ask::(retained::[^"]*)"/g) ?? []
+  expect(keys).toHaveLength(1)
+  const key = keys[0]!.slice(12, -1)
+  await ui.press({ key: `ask::${key}` })
+  const id = JSON.parse(world.files.get(QUESTIONS)!).records.find((row: { words: string }) => row.words === 'Notify the team, OK?').id as string
+  return { world, clock, ui, key, id }
+}
+type LedgerRow = { id: string; words: string; isUnresolved: boolean; resolvedAt?: number }
+const ledgerRows = (world: World): LedgerRow[] => JSON.parse(world.files.get(QUESTIONS)!).records
+const resolvedCaptures = (world: World, id: string): number => [...world.files].filter(([path, text]) => path.includes('-questions-source-') && JSON.parse(text).disposition === 'resolved' && JSON.parse(text).record.id === id).length
+
+test('the pane resolves a question kept only for review, closing its record and leaving the board file alone (#155)', async ($, on) => {
+  const { world, clock, ui, key, id } = await openedRetained($, on)
+  try {
+    expect(await ui.find({ type: 'Text', text: EN.questionReviewOnly })).toBeDefined()
+    await ui.press({ key: `${key}::resolve` })
+    await clock.advance(2_000)
+    expect(ledgerRows(world).find(row => row.id === id)?.isUnresolved).toBe(false)
+    expect(ledgerRows(world).find(row => row.id === id)?.resolvedAt).toBeDefined()
+    expect(resolvedCaptures(world, id)).toBe(1)
+    expect(world.files.get(FILE)).toBe('## demo\n')
+    expect(await ui.find({ type: 'Text', text: EN.resolveSucceeded })).toBeDefined()
+    expect(JSON.stringify(await ui.drawn())).not.toContain(`"ask::${key}"`)
+  } finally {
+    await ui.unmount()
+  }
+})
+
+test('Resolve on a retained question whose session came back is refused as changed and the live question stays open', async ($, on) => {
+  const { world, clock, ui, key, id } = await openedRetained($, on)
+  try {
+    const back = ENDED_ASKING.replace('state=ended updated=2026-10-16T11:00:00Z', 'state=waiting updated=2026-10-16T12:00:00Z')
+    world.files.set(FILE, back)
+    await ui.press({ key: `${key}::resolve` })
+    await clock.advance(2_000)
+    expect(await ui.find({ type: 'Text', text: EN.resolveChanged })).toBeDefined()
+    expect(ledgerRows(world).find(row => row.id === id)?.isUnresolved).toBe(true)
+    expect(resolvedCaptures(world, id)).toBe(0)
+    expect(world.files.get(FILE)).toBe(back)
+    expect(await ui.find({ type: 'Button', key: 'demo::Stopped plan::1::hide' })).toBeDefined()
+  } finally {
+    await ui.unmount()
+  }
+})
+
+test('Resolve on a retained question its producer already answered writes no resolution of its own', async ($, on) => {
+  const { world, clock, ui, key, id } = await openedRetained($, on)
+  try {
+    // Before the press, the session came back and answered the step itself; the pane has not redrawn yet.
+    const answered = ENDED_ASKING.replace('state=ended updated=2026-10-16T11:00:00Z', 'state=working updated=2026-10-16T12:00:00Z').replace('- [?] Notify', '- [x] Notify')
+    world.files.set(FILE, answered)
+    world.mtime += 1
+    await ui.press({ key: `${key}::resolve` })
+    await clock.advance(2_000)
+    // Closed by the producer's tick, which stamps no time; a Resolve from the pane would stamp its own.
+    expect(ledgerRows(world).find(row => row.id === id)?.isUnresolved).toBe(false)
+    expect(ledgerRows(world).find(row => row.id === id)?.resolvedAt).toBeUndefined()
+    expect(resolvedCaptures(world, id)).toBe(1)
+    expect(world.files.get(FILE)).toBe(answered)
+    expect(await ui.find({ type: 'Text', text: EN.resolveSucceeded })).toBeUndefined()
+  } finally {
+    await ui.unmount()
+  }
+})
+
+test('a retained question resolved from the pane stays closed on a stale replay, and the same words asked anew are a new question', async ($, on) => {
+  const { world, clock, ui, key, id } = await openedRetained($, on)
+  try {
+    await ui.press({ key: `${key}::resolve` })
+    await clock.advance(2_000)
+    // A sync tool puts the old ended block back.
+    world.files.set(FILE, ENDED_ASKING)
+    world.mtime += 1
+    await clock.advance(2_000)
+    expect(ledgerRows(world).find(row => row.id === id)?.isUnresolved).toBe(false)
+    expect(ledgerRows(world).filter(row => row.words === 'Notify the team, OK?' && row.isUnresolved)).toHaveLength(0)
+    expect(JSON.stringify(await ui.drawn())).not.toContain('"ask::retained::')
+    // The step is ticked, and the session itself asks the same words again later: a new question, open.
+    world.files.set(FILE, ENDED_ASKING.replace('- [?] Notify', '- [x] Notify'))
+    world.mtime += 1
+    await clock.advance(2_000)
+    world.files.set(FILE, ENDED_ASKING.replace('state=ended updated=2026-10-16T11:00:00Z', 'state=waiting updated=2026-10-16T12:00:00Z'))
+    world.mtime += 1
+    await clock.advance(2_000)
+    expect(ledgerRows(world).find(row => row.id === id)?.isUnresolved).toBe(false)
+    expect(ledgerRows(world).some(row => row.id !== id && row.words === 'Notify the team, OK?' && row.isUnresolved)).toBe(true)
+  } finally {
+    await ui.unmount()
+  }
+})
+
+test('a ledger written by another session during a retained Resolve loses neither its records nor the resolution', async ($, on) => {
+  const { world, clock, ui, key, id } = await openedRetained($, on)
+  try {
+    const ledger = JSON.parse(world.files.get(QUESTIONS)!)
+    const own = ledger.records.find((row: LedgerRow) => row.id === id)
+    // Another session's question, written as that session writes its records.
+    const scope = `${own.scope}-other`
+    const foreign = { ...own, scope, words: 'Ship the other build?', incarnation: 'other-session', id: `question:${sha256(JSON.stringify([scope, 'Ship the other build?', own.occurrence, own.copies, 'other-session']))}:${ledger.next}`, source: { ...own.source, task: 'Other plan', text: 'Ship the other build?' } }
+    let reads = 0
+    world.beforeRead = path => {
+      if (path !== QUESTIONS || ++reads !== 2) return
+      const now = JSON.parse(world.files.get(QUESTIONS)!)
+      world.files.set(QUESTIONS, JSON.stringify({ ...now, next: Math.max(now.next, ledger.next + 1), records: [...now.records, foreign] }))
+    }
+    await ui.press({ key: `${key}::resolve` })
+    await clock.advance(4_000)
+    world.beforeRead = undefined
+    expect(reads).toBeGreaterThanOrEqual(2)
+    expect(ledgerRows(world).find(row => row.id === id)?.isUnresolved).toBe(false)
+    expect(ledgerRows(world).some(row => row.id === foreign.id)).toBe(true)
+    expect(world.files.get(FILE)).toBe('## demo\n')
+  } finally {
+    await ui.unmount()
+  }
+})
+
+test('two Resolve presses on one retained question close it once', async ($, on) => {
+  const { world, clock, ui, key, id } = await openedRetained($, on)
+  try {
+    await ui.press({ key: `${key}::resolve` })
+    await ui.press({ key: `${key}::resolve` }).catch(() => undefined)
+    await clock.advance(2_000)
+    const closed = ledgerRows(world).find(row => row.id === id)
+    expect(closed?.isUnresolved).toBe(false)
+    expect(resolvedCaptures(world, id)).toBe(1)
+    await clock.advance(2_000)
+    expect(ledgerRows(world).find(row => row.id === id)).toEqual(closed)
+    expect(ledgerRows(world).filter(row => row.words === 'Notify the team, OK?')).toHaveLength(1)
+  } finally {
+    await ui.unmount()
+  }
+})
+
+test('a live question with the id of a retained one offers no Resolve on its card', async ($, on) => {
+  const { world, clock, ui, key } = await openedRetained($, on)
+  try {
+    world.files.set(FILE, ENDED_ASKING.replace('state=ended updated=2026-10-16T11:00:00Z', 'state=waiting updated=2026-10-16T12:00:00Z'))
+    world.mtime += 1
+    await clock.advance(2_000)
+    expect(JSON.stringify(await ui.drawn())).not.toContain(`"${key}::resolve"`)
+    expect(JSON.stringify(await ui.drawn())).not.toMatch(/"demo::Stopped plan::1::resolve"/)
   } finally {
     await ui.unmount()
   }

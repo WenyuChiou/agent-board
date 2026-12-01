@@ -9,21 +9,16 @@ registerHooks({ resolve(specifier, context, next) {
   }
 } })
 
-// Adapted from the round-3 reviewer's named-review-repros.mjs
-// (~/workspace/agent-board-impl/1092/round3/named-review-repros.mjs), which
-// targeted the round-3 `d5cbaf9` API (`sessionClaimsOf`, `deadKeysForClaims`,
-// `deadSessionsOf`, `dropStaleStart`). Commit `91c107f` (Fable R6 §2 redesign)
-// removed all of those; the probes below use the head API instead:
-// `goneBlocks` / `goneBlocksOf` keyed on `blockKey(auto)`, and `buildView`
-// taking `gone` as its 17th argument. Each test keeps the reviewer's fixture
-// shape and verdict, plus a control proving the probe can tell the fix from
-// the bug.
+// How the pane hides a session that is proven gone. These began as a reviewer's probes on #1092 (round 3), written for an
+// API that is gone; they use the current one: `goneBlocks` / `goneBlocksOf` keyed on `blockKey(auto)`, and `buildView` taking
+// `gone` as its 17th argument. Each test keeps the probe's fixture and verdict, plus a control proving it can tell the fix
+// from the bug.
 const NOW = Date.parse('2026-10-16T12:00:00Z')
 const host = '0'.repeat(64)
 const block = (title, at, claim) => '<!-- auto session=a1b2c3d4 agent=claude state=waiting updated=' + new Date(at).toISOString() + ' resume=synthetic-claude-session' + (claim ? ' agentpid=' + claim.pid + ' agentstarted=' + claim.started + ' host=' + claim.host : '') + ' -->\n### ' + title + '\n- [?] Deploy the synthetic plan, OK?\n<!-- /auto session=a1b2c3d4 -->\n'
 const observed = (ledger, projects, observeQuestions) => observeQuestions(ledger, projects, null, [], NOW, true, 'review', undefined, [], [], new Set()).ledger
 
-test('repro1: a pane view built with the gone set agrees with the dead-session hide validator', async () => {
+test('a pane view built with the gone set agrees with the dead-session hide validator', async () => {
   const { parseProgress, STALE_MS } = await import('../hooks/parse.ts')
   const { buildView, viewCache } = await import('../hooks/view.ts')
   const { emptyQuestions, observeQuestions } = await import('../hooks/questions.ts')
@@ -60,7 +55,7 @@ test('repro1: a pane view built with the gone set agrees with the dead-session h
   assert.equal(undrawn.waiting.length, 1, 'control: without gone the question must still wait')
 })
 
-test('repro2: a newest duplicate without a claim must suppress the older dead claim', async () => {
+test('a newest duplicate without a claim must suppress the older dead claim', async () => {
   const { parseProgress, STALE_MS } = await import('../hooks/parse.ts')
   const { buildView } = await import('../hooks/view.ts')
   const { emptyQuestions, observeQuestions } = await import('../hooks/questions.ts')
@@ -81,7 +76,7 @@ test('repro2: a newest duplicate without a claim must suppress the older dead cl
   assert.equal(view.older.length, 0, 'nothing about the newest duplicate may fold into Older')
 })
 
-test('repro4: a retained pending question keeps its live copy when an ended duplicate exists', async () => {
+test('a retained pending question keeps its live copy when an ended duplicate exists', async () => {
   const { parseProgress } = await import('../hooks/parse.ts')
   const { buildView } = await import('../hooks/view.ts')
   const { emptyQuestions, observeQuestions } = await import('../hooks/questions.ts')
@@ -112,7 +107,7 @@ test('repro4: a retained pending question keeps its live copy when an ended dupl
   assert.equal(control.waiting.length, 1, 'control: the retained question must wait with no duplicate')
 })
 
-test('repro3: an unchanged reused-pid claim must not re-run the start-time lookup on each read', async () => {
+test('an unchanged reused-pid claim must not re-run the start-time lookup on each read', async () => {
   const { parseProgress } = await import('../hooks/parse.ts')
   const { blockKey } = await import('../hooks/session-liveness.ts')
   const { goneBlocksOf, readingHostHash, cacheKey } = await import('../scripts/session-liveness.ts')

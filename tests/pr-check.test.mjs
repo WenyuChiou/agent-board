@@ -5,12 +5,13 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import * as prCheck from '../scripts/pr-check.mjs'
 import {
   addedLines, apiReader, authorKey, evidenceFirst, EVIDENCE_FROM, isAncestor, authorLine, binaryImages, cap, CASES_FROM, cases, changelog, checkIssue, checkPr,
   duplicateIssue, duplicatePr, findingLink, isOutsideAssociation, isSmallDocsFix, issueLine, issueTitleKeys,
   main, naming, needsBundle, outsideClaim, privateData, report, reportMarkdown, reviewOf, rulesPage, sections,
   riskPathsOf, ROUND_CAP, rounds, size, SIZE_FROM, SIZE_NORMAL, SIZE_RISK, stripComments, SURFACE_FROM, surface, testTitles,
-  tier, TIER_FROM, tierOf, titleKnown, verdict, FAIL_FIRST_FROM, caseRows,
+  tier, TIER_FROM, tierOf, titleKnown, verdict, FAIL_FIRST_FROM, caseRows, isLaneReviewer,
 } from '../scripts/pr-check.mjs'
 
 const script = fileURLToPath(new URL('../scripts/pr-check.mjs', import.meta.url))
@@ -430,6 +431,55 @@ test('pr-check finds a session id, a home-folder path and a token link in added 
   }
 })
 
+// Synthetic ids only (#1959): the link's id and the local_ ids are made up.
+const syntheticSessionLink = 'https://claude.ai/code/session_01SyntheticExample7Qx2Vb9'
+const syntheticLocalUuid = 'local_12345678-abcd-4ef0-8123-456789abcdef'
+const syntheticLocalHex = 'local_0123456789abcdef0123456789abcdef'
+
+test('pr-check finds a Claude Code session link and a Claude app session id in the body and added docs', () => {
+  for (const value of [syntheticSessionLink, syntheticLocalUuid, syntheticLocalHex, `(see ${syntheticSessionLink}).`, `id=${syntheticLocalUuid},`]) {
+    const fromBody = privateData({ added: [], body: `Synthetic note\n${value}` })
+    assert.equal(fromBody.problems.length, 1, value)
+    assert.match(fromBody.problems[0].message, /session (link|id) in body line 2/, value)
+    const fromDocs = privateData({ added: [{ path: 'docs/validation/synthetic-record.md', line: 4, text: value }], body: '' })
+    assert.equal(fromDocs.problems.length, 1, value)
+    assert.match(fromDocs.problems[0].message, /session (link|id) in docs\/validation\/synthetic-record\.md line 4/, value)
+    const output = report(fromDocs, 'synthetic') + reportMarkdown(fromDocs, 'synthetic')
+    for (const id of ['01SyntheticExample7Qx2Vb9', '12345678-abcd', '0123456789abcdef0123']) assert.equal(output.includes(id), false, value)
+  }
+  // Placeholders, a public screenshot link and a made-up id of repeated digits still pass.
+  for (const value of ['claude.ai/code/session_<id>', 'local_<session-id>', 'https://claude.ai/code/session_000000000000', 'local_00000000-0000-0000-0000-000000000001', 'local_00000000000000000000000000000001', 'https://github.com/user-attachments/assets/12345678-abcd-4ef0-9876-abcdef123456', '00000000-0000-0000-0000-000000000001', 'a local_variable name']) {
+    assert.deepEqual(privateData({ added: [{ path: 'docs/synthetic.md', line: 1, text: value }], body: value }).problems, [], value)
+  }
+})
+
+test('pr-check finds a session id, a session link and a local_ id in the commit messages of the branch', async t => {
+  const sessionUuid = '12345678-abcd-4ef0-9876-abcdef123456'
+  // The control bytes a record or field separator might use do not hide what follows them (#1972 review).
+  for (const value of [syntheticSessionLink, syntheticLocalUuid, syntheticLocalHex, `Claude-Session: ${syntheticSessionLink}`, `Session: ${sessionUuid}`, `x\x1f y\x1e ${syntheticSessionLink}`]) {
+    const setup = fixture(t)
+    // Precondition: the branch as the fixture makes it passes.
+    const before = await setup.run()
+    assert.equal(before.status, 0, before.stdout + before.stderr)
+    setup.put('tests/x.test.mjs', `test('${coveringTitle}', () => {})\n// synthetic\n`)
+    setup.git('add', '--', 'tests/x.test.mjs')
+    setup.git('-c', 'user.name=Synthetic', '-c', 'user.email=synthetic@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-m', 'test: a synthetic second commit', '-m', `Why: synthetic.\n\n${value}`)
+    const sha = setup.git('rev-parse', 'HEAD')
+    const failed = await setup.run()
+    assert.equal(failed.status, 1, value)
+    assert.match(failed.stdout, new RegExp(`session (link|id) in commit ${sha.slice(0, 7)} message line 5`), value)
+    assert.match(failed.stdout, /new branch whose commits leave it out/, value)
+    for (const id of ['01SyntheticExample7Qx2Vb9', '12345678-abcd', '0123456789abcdef0123']) assert.equal(failed.stdout.includes(id), false, value)
+  }
+  // A commit message with only placeholders, a screenshot link and a repeated-digit id passes.
+  const setup = fixture(t)
+  setup.put('tests/x.test.mjs', `test('${coveringTitle}', () => {})\n// synthetic\n`)
+  setup.git('add', '--', 'tests/x.test.mjs')
+  setup.git('-c', 'user.name=Synthetic', '-c', 'user.email=synthetic@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-m', 'test: a synthetic second commit', '-m', 'See https://github.com/user-attachments/assets/12345678-abcd-4ef0-9876-abcdef123456 and 00000000-0000-0000-0000-000000000001.\n\nCo-Authored-By: Synthetic <noreply@anthropic.com>')
+  const passed = await setup.run()
+  assert.equal(passed.status, 0, passed.stdout + passed.stderr)
+})
+
 test('pr-check finds an email address in added docs and the body, but not git, noreply or example addresses', () => {
   // An address inside a link counts as much as one on its own, in the body or in added docs.
   for (const value of ['Contact private.synthetic@gmail.com', 'mailto:synthetic.person@university.edu', 'https://forms.example.org/x?to=private.synthetic@gmail.com', 'https://host.example.org/people/synthetic.person@university.edu/']) {
@@ -584,22 +634,73 @@ test('pr-check reports the last review verdict and distinguishes current and old
   assert.match(verdict(comments, head).info[0], /REQUEST CHANGES.*current head/)
   assert.match(verdict(comments.slice(0, 1), head).info[0], /older head/)
   assert.match(verdict([], head).info[0], /no review verdict/)
-  assert.deepEqual(reviewOf('Checks complete\nReview: APPROVE ABCDEF0\nReview: REQUEST CHANGES 1234567'), { kind: 'APPROVE', sha: 'abcdef0' })
+  assert.deepEqual(reviewOf('Checks complete\nReview: APPROVE ABCDEF0 by independent\nReview: REQUEST CHANGES 1234567'), { kind: 'APPROVE', sha: 'abcdef0', reviewer: 'independent' })
   assert.deepEqual(reviewOf('Review: REQUEST CHANGES `ABCDEF0`'), { kind: 'REQUEST CHANGES', sha: 'abcdef0' })
   assert.equal(reviewOf('Checks complete without a verdict'), null)
   assert.match(verdict([{ body: `Checks complete\nReview: REQUEST CHANGES \`${head}\`` }], head).info[0], /REQUEST CHANGES.*current head/)
 })
 
-test('a reviewer the author\'s lane started new for this review may approve a light or normal pull request, never a risk one (#1375)', () => {
+// The Codex review bot's state comment for a head, as it posts it on the pull request.
+const codexBotState = (sha, hasFindings = false) => ({
+  user: { login: 'chatgpt-codex-connector[bot]', type: 'Bot' },
+  body: `Codex review\n<!-- codex-review-state:v1 ${JSON.stringify({ code_review: { commit_sha: sha, has_unresolved_findings: hasFindings } })} -->`,
+})
+
+test('a reviewer the author\'s lane started new for this review may approve a light, normal or risk pull request, never a release one (#1375, #1974)', () => {
   const head = syntheticPr().head
   const fresh = [{ body: `Review: APPROVE ${head} by codex (gpt-6.1-terra, read-only, started new for this review), lane codex` }]
   const named = [{ body: `Review: APPROVE ${head} by codex, lane codex` }]
-  const selfApproval = (comments, tier) => verdict(comments, head, { authorAgent: 'codex', number: 7, tier }).problems.filter(item => item.check === 'review').length
+  const selfApproval = (comments, tier, isRelease = false) => verdict(comments, head, { authorAgent: 'codex', number: 7, tier, isRelease }).problems.filter(item => item.check === 'review').length
   assert.equal(selfApproval(fresh, 'light'), 0)
   assert.equal(selfApproval(fresh, 'normal'), 0)
-  assert.equal(selfApproval(fresh, 'risk'), 1)
+  assert.equal(selfApproval([codexBotState(head), ...fresh], 'risk'), 0)
+  assert.equal(selfApproval([codexBotState(head), ...fresh], 'risk', true), 1)
   assert.equal(selfApproval(fresh, null), 1)
+  assert.equal(selfApproval(named, 'risk'), 1)
+  assert.equal(isLaneReviewer({ isFresh: true }, 'risk'), true)
+  assert.equal(isLaneReviewer({ isFresh: true }, 'risk', { isRelease: true }), false)
+  assert.equal(isLaneReviewer({ isFresh: true }, 'normal', { isRelease: true }), false)
   assert.equal(selfApproval(named, 'normal'), 1)
+  // On a release no reviewer a lane started counts, whatever its name, and no verdict on the maintainer route (#1974).
+  const other = suffix => [codexBotState(head), { body: `Review: APPROVE ${head} by sonnet_900 (read-only, started new for this review), lane codex${suffix}` }]
+  for (const tier of ['risk', 'normal', null]) {
+    for (const suffix of ['', ', maintainer route']) {
+      assert.equal(selfApproval(other(suffix), tier, true), 1, `${tier}${suffix}`)
+      assert.match(verdict(other(suffix), head, { authorAgent: 'codex', number: 7, tier, isRelease: true }).problems[0]?.message ?? '', /release pull request/)
+    }
+  }
+  assert.equal(selfApproval([{ body: `Review: APPROVE ${head} by sonnet_900, lane claude` }], 'risk', true), 0)
+  assert.equal(selfApproval([{ body: `Review: APPROVE ${head} by sonnet_900, lane claude, maintainer route` }], 'risk', true), 1)
+  assert.equal(prCheck.approvalGap({ kind: 'APPROVE', isFresh: true }, { tier: 'risk', isRelease: true, codexState: 'clean' }), 'release')
+  assert.equal(prCheck.approvalGap({ kind: 'APPROVE', isFresh: true }, { tier: 'normal', isRelease: true, codexState: 'clean' }), 'release')
+  assert.equal(prCheck.approvalGap({ kind: 'APPROVE', isFresh: true }, { tier: 'normal' }), null)
+  // Nor does a line with the maintainer's note and no route: it says the maintainer started its reviewer (#1974).
+  const noted = [codexBotState(head), { body: `Review: APPROVE ${head} by sonnet_900 (read-only, started new for this review by the maintainer), lane claude` }]
+  assert.equal(reviewOf(noted[1]).isMaintainerNote, true)
+  for (const tier of ['risk', 'normal', 'light', null]) {
+    assert.equal(selfApproval(noted, tier, true), 1, `${tier}`)
+    assert.match(verdict(noted, head, { authorAgent: 'codex', number: 7, tier, isRelease: true }).problems[0]?.message ?? '', /release pull request/)
+    // Off a release the maintainer's note and route add nothing: the line reads as an ordinary approval.
+    assert.equal(selfApproval(noted, tier), 0, `${tier}`)
+  }
+  // One function decides for the PR check and the review queue. Each way of saying how the reviewer was started only
+  // adds a reason; only the lane's note lifts the author check, and only where a lane's own reviewer may approve.
+  const gap = (review, options) => prCheck.approvalGap({ kind: 'APPROVE', ...review }, options)
+  assert.equal(gap({ isMaintainerNote: true }, { tier: 'risk', isRelease: true }), 'release')
+  assert.equal(gap({ isMaintainerRoute: true }, { isRelease: true }), 'release')
+  assert.equal(gap({}, { tier: 'risk', isRelease: true }), null)
+  assert.equal(gap({}, { tier: 'risk', isRelease: true, isByAuthor: true }), 'author')
+  for (const tier of ['light', 'normal', 'risk', null]) {
+    assert.equal(gap({ isFresh: true }, { tier, isSurfaceNone: true, codexState: 'clean' }), 'surface-none', `${tier}`)
+    assert.equal(gap({ isFresh: true, isMaintainerNote: true, isMaintainerRoute: true }, { tier, isSurfaceNone: true, codexState: 'clean' }), 'surface-none', `${tier}`)
+    assert.equal(gap({ isMaintainerNote: true, isMaintainerRoute: true }, { tier, isSurfaceNone: true }), null, `${tier}`)
+    assert.equal(gap({ isMaintainerNote: true, isMaintainerRoute: true }, { tier, isByAuthor: true }), 'author', `${tier}`)
+  }
+  assert.equal(gap({ isFresh: true }, { tier: 'light', isByAuthor: true }), null)
+  assert.equal(gap({ isFresh: true }, { tier: null, isByAuthor: true }), 'author')
+  assert.equal(gap({ isFresh: true, isMaintainerNote: true }, { tier: 'risk', codexState: 'stale' }), 'no-codex-review')
+  assert.equal(gap({ isFresh: true }, { tier: 'risk', codexState: 'open', isByAuthor: true }), null)
+  assert.equal(prCheck.approvalGap({ kind: 'REQUEST CHANGES', isFresh: true }, { isRelease: true }), null)
   // Only the whole note in the parentheses after the name counts: not a negation, and not the words elsewhere.
   const negated = [{ body: `Review: APPROVE ${head} by codex (not started new for this review), lane codex` }]
   const elsewhere = [{ body: `Review: APPROVE ${head} by codex, lane codex, started new for this review` }]
@@ -609,6 +710,300 @@ test('a reviewer the author\'s lane started new for this review may approve a li
   assert.equal(tierOf('Tier: `risk`, a release'), 'risk')
   assert.equal(tierOf('Tier: <risk, normal or light: the highest any change reaches>'), null)
   assert.equal(tierOf('<!--\nTier: light\n-->'), null)
+})
+
+test('an approval naming a short sha of the head is refused (#1257)', () => {
+  const head = syntheticPr().head
+  const refused = (comments, options = {}) => verdict(comments, head, { number: 7, ...options }).problems.filter(item => item.check === 'review')
+  const fullSha = refused([{ body: `Review: APPROVE ${head} by muse, lane muse` }])
+  assert.equal(fullSha.length, 0)
+  const short = refused([{ body: `Review: APPROVE ${head.slice(0, 7)} by muse, lane muse` }])
+  assert.equal(short.length, 1)
+  assert.match(short[0].message, /full head sha/)
+  assert.match(short[0].fix, /40-character head sha/)
+  // A draft is told, not failed, as for every other review state.
+  const draft = verdict([{ body: `Review: APPROVE ${head.slice(0, 12)} by muse, lane muse` }], head, { number: 7, isDraft: true })
+  assert.equal(draft.problems.length, 0)
+  assert.match(draft.info.join('\n'), /not the full head sha/)
+})
+
+test('a sha token longer than the head is refused', () => {
+  const head = syntheticPr().head
+  const refused = body => verdict([{ body }], head, { number: 7 }).problems.filter(item => item.check === 'review').length
+  assert.equal(refused(`Review: APPROVE ${head}0 by muse, lane muse`), 1)
+  assert.equal(refused(`Review: APPROVE ${head}xyz by muse, lane muse`), 1)
+  assert.equal(refused(`Review: APPROVE \`${head}\`0 by muse, lane muse`), 1)
+})
+
+test('the full sha matches in either letter case and in backticks', () => {
+  const head = syntheticPr().head
+  const refused = body => verdict([{ body }], head, { number: 7 }).problems.filter(item => item.check === 'review').length
+  assert.equal(refused(`Review: APPROVE ${head.toUpperCase()} by muse, lane muse`), 0)
+  assert.equal(refused(`Review: APPROVE \`${head}\` by muse, lane muse`), 0)
+  assert.equal(refused(`Checks complete\nReview: APPROVE ${head} by muse, lane muse`), 0)
+  assert.equal(refused(`Review: APPROVE ${head} by codex (read-only, started new for this review), lane claude, maintainer route`), 0)
+  // A GitHub review names its commit in full.
+  assert.equal(verdict([{ state: 'APPROVED', commit_id: head, body: '', user: { login: 'team reviewer' } }], head, { number: 7 }).problems.length, 0)
+})
+
+test('a lane\'s fresh reviewer still needs the full sha', () => {
+  const head = syntheticPr().head
+  const comments = [{ body: `Review: APPROVE ${head.slice(0, 7)} by codex (read-only, started new for this review), lane codex` }]
+  const problems = verdict(comments, head, { authorAgent: 'codex', number: 7, tier: 'normal' }).problems.filter(item => item.check === 'review')
+  assert.equal(problems.length, 1)
+  assert.match(problems[0].message, /full head sha/)
+})
+
+test('a short approval after a full one is refused, not skipped', () => {
+  const head = syntheticPr().head
+  const comments = [{ body: `Review: APPROVE ${head} by muse, lane muse` }, { body: `Review: APPROVE ${head.slice(0, 7)} by muse, lane muse` }]
+  assert.equal(verdict(comments, head, { number: 7 }).problems.filter(item => item.check === 'review').length, 1)
+})
+
+test('a request for changes holds whatever sha length it names', () => {
+  const head = syntheticPr().head
+  const comments = [{ body: `Review: APPROVE ${head} by muse, lane muse` }, { body: `Review: REQUEST CHANGES ${head.slice(0, 7)} by muse, lane muse` }]
+  const problems = verdict(comments, head, { number: 7 }).problems.filter(item => item.check === 'review')
+  assert.equal(problems.length, 1)
+  assert.match(problems[0].message, /requested changes/)
+})
+
+test('the PR check takes a risk-tier approval from the lane of the author when it was started new for this review, but not on a release pull request (#1974)', () => {
+  const pr = syntheticPr()
+  const fresh = [codexBotState(pr.head), { body: `Review: APPROVE ${pr.head} by codex (read-only, started new for this review), lane codex` }]
+  const reviewProblems = extra => checkPr({ ...pr, body: `${body}Tier: risk
+`, prComments: fresh, ...extra }).problems.filter(item => item.check === 'review')
+  assert.deepEqual(reviewProblems({}), [])
+  assert.equal(reviewProblems({ title: 'chore(release): Agent Board 9.9.9' }).length, 1)
+  const other = [codexBotState(pr.head), { body: `Review: APPROVE ${pr.head} by sonnet_900 (read-only, started new for this review), lane codex` }]
+  assert.equal(reviewProblems({ title: 'chore(release): Agent Board 9.9.9', prComments: other }).length, 1)
+  assert.match(reviewProblems({ title: 'chore(release): Agent Board 9.9.9', prComments: other })[0]?.message ?? '', /release pull request/)
+  // The maintainer's note alone closes a release too, and a plain outside approval still opens it (#1974).
+  const noted = [{ body: `Review: APPROVE ${pr.head} by sonnet_900 (read-only, started new for this review by the maintainer), lane claude` }]
+  assert.match(reviewProblems({ title: 'chore(release): Agent Board 9.9.9', prComments: noted })[0]?.message ?? '', /release pull request/)
+  assert.deepEqual(reviewProblems({ title: 'chore(release): Agent Board 9.9.9', prComments: [{ body: `Review: APPROVE ${pr.head} by sonnet_900, lane dot` }] }), [])
+})
+
+test('a risk-tier approval by a reviewer started new for this review counts only once the Codex review bot reviewed that head, and never for a lane under risk-tier review, even when its line ends with the maintainer route; a maintainer-route verdict with the maintainer\'s note is read as before (#1974)', () => {
+  const pr = syntheticPr()
+  const line = (who, suffix = '') => ({ body: `Review: APPROVE ${pr.head} by ${who} (read-only, started new for this review), lane codex${suffix}` })
+  const problems = (comments, surface = 'delivery') => checkPr({ ...pr, body: `${body}Tier: risk\nSurface: ${surface}\n`, prComments: comments }).problems.filter(item => item.check === 'review')
+  assert.equal(problems([line('codex')]).length, 1)
+  assert.match(problems([line('codex')])[0].message, /Codex review bot has not reviewed/)
+  assert.equal(problems([codexBotState('1234567'), line('codex')]).length, 1)
+  assert.deepEqual(problems([codexBotState(pr.head), line('codex')]), [])
+  assert.deepEqual(problems([codexBotState(pr.head.slice(0, 10), true), line('codex')]), [])
+  // The newest state comment decides: a later one for an older head means this head was not reviewed.
+  assert.equal(problems([codexBotState(pr.head), codexBotState('1234567'), line('codex')]).length, 1)
+  // A state comment from anyone but the bot is not the bot's review.
+  assert.equal(problems([{ ...codexBotState(pr.head), user: { login: 'alice' } }, line('codex')]).length, 1)
+  // Nor is one from an account that only has the bot's name: the bot's own comments come as a Bot account.
+  assert.equal(problems([{ ...codexBotState(pr.head), user: { login: 'chatgpt-codex-connector', type: 'User' } }, line('codex')]).length, 1)
+  assert.equal(problems([{ ...codexBotState(pr.head), user: { login: 'chatgpt-codex-connector' } }, line('codex')]).length, 1)
+  assert.deepEqual(problems([{ ...codexBotState(pr.head), user: { login: 'chatgpt-codex-connector', type: 'Bot' } }, line('codex')]), [])
+  // A reviewer whose name is not the author's is held to the same condition.
+  assert.equal(problems([line('sonnet_900')]).length, 1)
+  // A lane under risk-tier review takes the maintainer route, even with the bot's review of the head.
+  assert.equal(problems([codexBotState(pr.head), line('codex')], 'none').length, 1)
+  assert.match(problems([codexBotState(pr.head), line('codex')], 'none')[0].message, /maintainer route/)
+  // A line with the lane's own note is a lane's own reviewer's even when it ends `, maintainer route`: its conditions hold.
+  assert.equal(problems([line('codex_900', ', maintainer route')], 'none').length, 1)
+  assert.match(problems([line('codex_900', ', maintainer route')], 'none')[0]?.message ?? '', /maintainer route/)
+  assert.equal(problems([line('codex_900', ', maintainer route.')]).length, 1)
+  assert.match(problems([line('codex_900', ', maintainer route')])[0]?.message ?? '', /Codex review bot has not reviewed/)
+  // The maintainer route's verdict with the maintainer's note, and a draft, are read as before.
+  const maintainer = { body: `Review: APPROVE ${pr.head} by sonnet_900 (read-only, started new for this review by the maintainer), lane claude, maintainer route` }
+  assert.deepEqual(problems([maintainer], 'none'), [])
+  assert.deepEqual(problems([maintainer]), [])
+  // A lane under risk-tier review takes the maintainer route on every tier its body names, and a line with both notes
+  // keeps the lane's conditions.
+  for (const tier of ['light', 'normal']) {
+    const held = checkPr({ ...pr, body: `${body}Tier: ${tier}\nSurface: none\n`, prComments: [codexBotState(pr.head), line('sonnet_900')] }).problems.filter(item => item.check === 'review')
+    assert.equal(held.length, 1, tier)
+    assert.match(held[0]?.message ?? '', /lane under risk-tier review/, tier)
+    assert.deepEqual(checkPr({ ...pr, body: `${body}Tier: ${tier}\nSurface: none\n`, prComments: [maintainer] }).problems.filter(item => item.check === 'review'), [], tier)
+  }
+  const both = { body: `Review: APPROVE ${pr.head} by sonnet_900 (started new for this review, started new for this review by the maintainer), lane claude, maintainer route` }
+  assert.match(problems([codexBotState(pr.head), both], 'none')[0]?.message ?? '', /lane under risk-tier review/)
+  assert.match(problems([both])[0]?.message ?? '', /Codex review bot has not reviewed/)
+  assert.deepEqual(problems([codexBotState(pr.head), both]), [])
+  // A state whose code review did not complete is not the bot's review of that head (Gemini Carbon, #1974).
+  const unfinished = status => ({ ...codexBotState(pr.head), body: `Codex review\n<!-- codex-review-state:v1 ${JSON.stringify({ code_review: { commit_sha: pr.head, has_unresolved_findings: false, status } })} -->` })
+  assert.equal(problems([unfinished('failed'), line('codex')]).length, 1)
+  assert.equal(problems([unfinished('in_progress'), line('codex')]).length, 1)
+  assert.deepEqual(problems([unfinished('completed'), line('codex')]), [])
+  // The tier is read as the tier check reads it: a `Tier:` after a Unicode line separator is not a line of its own.
+  const hidden = checkPr({ ...pr, body: `${body}Notes\u2028Tier: normal\nTier: risk\nSurface: delivery\n`, prComments: [line('codex')] }).problems.filter(item => item.check === 'review')
+  assert.equal(hidden.length, 1)
+  assert.match(hidden[0]?.message ?? '', /Codex review bot has not reviewed/)
+  assert.equal(prCheck.tierOf('Notes\u2028Tier: normal\nTier: risk\n'), 'risk')
+  assert.deepEqual(checkPr({ ...pr, isDraft: true, body: `${body}Tier: risk\nSurface: delivery\n`, prComments: [line('codex')] }).problems.filter(item => item.check === 'review'), [])
+  // Off the risk tier nothing changes.
+  assert.deepEqual(checkPr({ ...pr, body: `${body}Tier: normal\n`, prComments: [line('codex')] }).problems.filter(item => item.check === 'review'), [])
+})
+
+test('a reviewer whose name carries a note in parentheses of its own still reads as started new for this review from a later parenthesis, so the risk-tier conditions hold for it too (#1974)', () => {
+  const pr = syntheticPr()
+  const problems = (comments, tier = 'risk', surface = 'delivery') => checkPr({ ...pr, body: `${body}Tier: ${tier}\nSurface: ${surface}\n`, prComments: comments }).problems.filter(item => item.check === 'review')
+  const named = who => ({ body: `Review: APPROVE ${pr.head} by ${who} (read-only, started new for this review), lane example` })
+  // Not named like the author: without the bot's review of the head it does not count.
+  assert.equal(problems([named('sonnet (desktop)')]).length, 1)
+  assert.deepEqual(problems([codexBotState(pr.head), named('sonnet (desktop)')]), [])
+  assert.equal(problems([codexBotState(pr.head), named('sonnet (desktop)')], 'risk', 'none').length, 1)
+  // A parenthesis that does not close before another opens is no note: the line reads as the author approving.
+  const unclosed = { body: `Review: APPROVE ${pr.head} by codex (desktop) (unfinished, lane example, started new for this review, (note)` }
+  assert.equal(problems([codexBotState(pr.head), unclosed], 'normal').length, 1)
+  // Named like the author: it is the lane's own reviewer, not the author approving.
+  assert.deepEqual(problems([codexBotState(pr.head), named('codex (local)')]), [])
+  assert.deepEqual(problems([named('codex (local)')], 'normal'), [])
+  // The note counts only inside the parentheses that follow the name, not after the lane.
+  assert.equal(problems([codexBotState(pr.head), { body: `Review: APPROVE ${pr.head} by codex (local), lane example (started new for this review)` }], 'normal').length, 1)
+})
+
+test('a verdict line that carries the words started new for this review but does not read as that one note in the parentheses after the reviewer\'s name is no approval, and the PR check says to write it in the R2 form (#1974)', () => {
+  const pr = syntheticPr()
+  const read = rest => reviewOf(`Review: APPROVE ${pr.head} ${rest}`)
+  // The forms in use read as before: the name up to the first comma, the note, the route.
+  assert.deepEqual(read('by AB01 PM-main, lane AB01 PM-main'), { kind: 'APPROVE', sha: pr.head, reviewer: 'AB01 PM-main' })
+  assert.deepEqual(read('by codex_824 (read-only, GPT Terra 6.1, started new for this review), lane AB01 PM-main'), { kind: 'APPROVE', sha: pr.head, reviewer: 'codex_824 (read-only', isFresh: true })
+  assert.deepEqual(read('by codex_826 (read-only, GPT Terra 6.1, started new for this review by the maintainer), lane AB01 PM-main, maintainer route'), { kind: 'APPROVE', sha: pr.head, reviewer: 'codex_826 (read-only', isMaintainerNote: true, isMaintainerRoute: true })
+  assert.deepEqual(read('by codex_827 (read-only, started new for this review by the maintainer), lane AB01 PM-main'), { kind: 'APPROVE', sha: pr.head, reviewer: 'codex_827 (read-only', isMaintainerNote: true })
+  assert.deepEqual(read("by Muse's pr-reviewer subagent (Claude Opus 5.5, read-only, started new for this review), lane AB03"), { kind: 'APPROVE', sha: pr.head, reviewer: "Muse's pr-reviewer subagent (Claude Opus 5.5", isFresh: true })
+  assert.deepEqual(read('by codex (desktop) (read-only, started new for this review), lane x'), { kind: 'APPROVE', sha: pr.head, reviewer: 'codex (desktop) (read-only', isFresh: true })
+  assert.deepEqual(read('by  codex ( read-only ,  started  new for this review ) , lane x'), { kind: 'APPROVE', sha: pr.head, reviewer: 'codex ( read-only', isFresh: true })
+  assert.deepEqual(read('by codex (READ-ONLY, STARTED NEW FOR THIS REVIEW), LANE X, MAINTAINER ROUTE.'), { kind: 'APPROVE', sha: pr.head, reviewer: 'codex (READ-ONLY', isFresh: true, isMaintainerRoute: true })
+  assert.deepEqual(read('by codex_900, lane x, maintainer route.'), { kind: 'APPROVE', sha: pr.head, reviewer: 'codex_900', isMaintainerRoute: true })
+  // Without the words, a loose line reads as it always did.
+  assert.deepEqual(read('by independent reviewer'), { kind: 'APPROVE', sha: pr.head, reviewer: 'independent reviewer' })
+  assert.deepEqual(read('by codex (cloud, lane x'), { kind: 'APPROVE', sha: pr.head, reviewer: 'codex (cloud' })
+  // With the words anywhere but as that one note, cleanly placed, the line cannot be read.
+  for (const rest of [
+    'by codex (desktop) (unfinished, lane example, started new for this review, (note)',
+    'by codex (unfinished, lane example, checked by assistant (started new for this review)',
+    'by sonnet (read-only, started new for this review, model (desktop)), lane example',
+    'by codex (not started new for this review), lane codex',
+    'by codex (local), lane x (started new for this review)',
+    'by codex, lane codex, started new for this review',
+    'by codex (read-only), lane x, checked by bot (started new for this review)',
+    ', checked by codex (started new for this review)',
+    'by sonnet (read-only; started new for this review), lane x',
+    'by codex (read-only, started new for this review)) , lane x',
+  ]) assert.equal(read(rest)?.isUnreadable, true, rest)
+  // A request for changes always counts, however it is written.
+  assert.equal(reviewOf(`Review: REQUEST CHANGES ${pr.head} by sonnet (read-only, started new for this review, model (desktop)), lane example`).isUnreadable, undefined)
+  const problems = (comments, tier) => checkPr({ ...pr, body: `${body}Tier: ${tier}\nSurface: delivery\n`, prComments: comments }).problems.filter(item => item.check === 'review')
+  const line = rest => ({ body: `Review: APPROVE ${pr.head} ${rest}` })
+  // Round 3's two lines: the author's own name on a normal-tier pull request, and a nested note on a risk-tier one.
+  const own = line('by codex (unfinished, lane example, checked by assistant (started new for this review)')
+  const nested = line('by sonnet (read-only, started new for this review, model (desktop)), lane example')
+  for (const [comments, tier] of [[[codexBotState(pr.head), own], 'normal'], [[codexBotState(pr.head), nested], 'risk'], [[codexBotState(pr.head), line('by sonnet_900, lane example'), nested], 'risk']]) {
+    const found = problems(comments, tier)
+    assert.equal(found.length, 1, tier)
+    assert.match(found[0].message, /cannot be read/)
+    assert.match(found[0].fix, /started new for this review\), lane/)
+  }
+  assert.deepEqual(problems([codexBotState(pr.head), nested, line('by sonnet_900, lane example')], 'risk'), [])
+})
+
+test('a verdict line ends at any line break and needs a name with a letter or digit before its note, so a note on the next line or after no name never reads as started new for this review (#1974)', () => {
+  const pr = syntheticPr()
+  const problems = (comments, tier) => checkPr({ ...pr, body: `${body}Tier: ${tier}\nSurface: delivery\n`, prComments: comments }).problems.filter(item => item.check === 'review')
+  // Round 4: a note after a lone carriage return, or another line break, belongs to the next line, so the author's own
+  // name approves nothing.
+  for (const broken of ['\r', '\u2028', '\u2029']) {
+    const own = { body: `Review: APPROVE ${pr.head} by codex${broken}Assistant (started new for this review)` }
+    assert.equal(reviewOf(own.body).isFresh, undefined, JSON.stringify(broken))
+    assert.equal(reviewOf(own.body).reviewer, 'codex', JSON.stringify(broken))
+    const found = problems([codexBotState(pr.head), own], 'normal')
+    assert.equal(found.length, 1, JSON.stringify(broken))
+    assert.match(found[0].message, /cannot approve their own/)
+  }
+  // An approval whose words are split over lines cannot be read (round 5).
+  assert.equal(reviewOf(`Review: APPROVE\n${pr.head} by codex (started new for this review), lane x`).isUnreadable, true)
+  assert.equal(reviewOf(`Review:\nAPPROVE ${pr.head} by codex (started new for this review), lane x`).isUnreadable, true)
+  assert.equal(reviewOf(`Review:\tAPPROVE\t${pr.head} by codex (read-only, started new for this review), lane x`).isFresh, true)
+  // The words after no name, or after a name with no letter or digit, cannot be read.
+  for (const name of ['', '-', '`', '\u200b', '  ']) {
+    assert.equal(reviewOf(`Review: APPROVE ${pr.head} by ${name} (started new for this review), lane x`)?.isUnreadable, true, JSON.stringify(name))
+  }
+  assert.equal(reviewOf(`Review: APPROVE ${pr.head} by 小花 (started new for this review), lane x`).isFresh, true)
+  // Without the words such a line names no reviewer either, so it cannot be read (round 5).
+  assert.equal(reviewOf(`Review: APPROVE ${pr.head} by - (desktop), lane x`).isUnreadable, true)
+})
+
+test('an approval counts only when its own line names the reviewer right after the sha, and a request for changes is read wherever main reads one, so no approval main refuses counts and no request for changes main reads is lost (#1974)', () => {
+  const pr = syntheticPr()
+  const problems = (comments, tier, surface = 'delivery') => checkPr({ ...pr, body: `${body}Tier: ${tier}\nSurface: ${surface}\n`, prComments: comments }).problems.filter(item => item.check === 'review')
+  const account = text => ({ body: text, user: { login: 'shared-account' } })
+  // Round 5: an approval with no name on its own line, or not in the R2 form, is no approval, never one by the account.
+  const unnamed = [
+    `Review: APPROVE ${pr.head}`,
+    `Review: APPROVE ${pr.head} by \rcodex (started new for this review), lane x`,
+    `Review: APPROVE ${pr.head} by , lane x`,
+    `Review: APPROVE ${pr.head} by -`,
+    `Review: APPROVE ${pr.head} by (read-only)`,
+    `Review: APPROVE ${pr.head} by \u200b`,
+    `Review: APPROVE ${pr.head}zz by gemini`,
+    `Review: APPROVE ${pr.head}0 by gemini`,
+    `Review: APPROVE ${pr.head} with notes by gemini`,
+    `Review: APPROVE\u00a0${pr.head} by gemini`,
+    `Review: APPROVE ${pr.head} by\u00a0gemini`,
+    `Review: APPROVE\n${pr.head} by gemini`,
+    `Review: APPROVE \`${pr.head} by gemini`,
+  ]
+  for (const line of unnamed) {
+    const read = reviewOf(account(line))
+    assert.equal(read?.kind, 'APPROVE', JSON.stringify(line))
+    assert.equal(read.isUnreadable, true, JSON.stringify(line))
+    assert.equal(read.reviewer, undefined, JSON.stringify(line))
+  }
+  // The PR check says to post it again with the name, on a normal pull request and on a risk one with Surface: none.
+  const nameless = account(`Review: APPROVE ${pr.head} by \rcodex (started new for this review), lane x`)
+  for (const [tier, surface] of [['normal', 'delivery'], ['risk', 'none']]) {
+    const found = problems([codexBotState(pr.head), nameless], tier, surface)
+    assert.equal(found.length, 1, tier)
+    assert.match(found[0].message, /does not name its reviewer/)
+    assert.match(found[0].fix, /by <reviewer>, lane <lane>`, on one line/)
+  }
+  // The forms in use read as before.
+  assert.deepEqual(reviewOf(`Review: APPROVE ${pr.head} by gemini, lane x`), { kind: 'APPROVE', sha: pr.head, reviewer: 'gemini' })
+  assert.deepEqual(reviewOf(`Review: APPROVE \`${pr.head}\` by owner`), { kind: 'APPROVE', sha: pr.head, reviewer: 'owner' })
+  assert.deepEqual(reviewOf(`Review:\tAPPROVE\t${pr.head}\tby\tgemini`), { kind: 'APPROVE', sha: pr.head, reviewer: 'gemini' })
+  // A request for changes is read wherever main's pattern reads one, by the account when it names nobody.
+  const requests = [
+    [`Review: REQUEST CHANGES\u00a0${pr.head} by x`, 'x'],
+    [`Review: REQUEST CHANGES\n${pr.head} by x`, 'x'],
+    [`Review:\nREQUEST CHANGES\f${pr.head}`, 'shared-account'],
+    [`Review: REQUEST CHANGES ${pr.head}`, 'shared-account'],
+  ]
+  for (const [line, reviewer] of requests) {
+    const read = reviewOf(account(line))
+    assert.equal(read?.kind, 'REQUEST CHANGES', JSON.stringify(line))
+    assert.equal(read.reviewer, reviewer, JSON.stringify(line))
+  }
+  // So a later request for changes written that way still stops an earlier approval.
+  const found = problems([codexBotState(pr.head), { body: `Review: APPROVE ${pr.head} by sonnet_900, lane example` }, { body: `Review: REQUEST CHANGES\u00a0${pr.head} by x` }], 'normal')
+  assert.equal(found.length, 1)
+  assert.match(found[0].message, /requested changes/)
+  // The first verdict line in a comment is the one read, as on main, and the queue takes its name from the same reading.
+  const two = `Review: REQUEST CHANGES\u00a0${pr.head} by independent\nReview: APPROVE ${pr.head} by codex`
+  assert.deepEqual(reviewOf(two), { kind: 'REQUEST CHANGES', sha: pr.head, reviewer: 'independent' })
+  assert.equal(prCheck.verdictNameOf?.(two), 'independent')
+  assert.equal(prCheck.verdictNameOf?.(`Review: APPROVE ${pr.head} by \rcodex`), null)
+  assert.equal(reviewOf(`Review: APPROVE ${pr.head} by gemini\nReview: REQUEST CHANGES ${pr.head}`).kind, 'APPROVE')
+  // Over every line here and rounds 3 and 4: a request for changes wherever main reads one, an approval only where main reads one.
+  const mainReads = text => text.match(/^Review:\s*(APPROVE|REQUEST CHANGES)\s+`?([0-9a-fA-F]{7,40})`?/mi)?.[1].toUpperCase() ?? null
+  const earlier = [
+    `Review: APPROVE ${pr.head} by codex (unfinished, lane example, checked by assistant (started new for this review)`,
+    `Review: APPROVE ${pr.head} by sonnet (read-only, started new for this review, model (desktop)), lane example`,
+    `Review: APPROVE ${pr.head} by codex\rAssistant (started new for this review)`,
+    `Review: APPROVE ${pr.head} by (started new for this review), lane x`,
+  ]
+  for (const line of [...unnamed, ...requests.map(([one]) => one), ...earlier, two]) {
+    const read = reviewOf(account(line))
+    if (mainReads(line) === 'REQUEST CHANGES') assert.equal(read?.kind, 'REQUEST CHANGES', JSON.stringify(line))
+    if (read?.kind === 'APPROVE' && read.isUnreadable !== true) assert.equal(mainReads(line), 'APPROVE', JSON.stringify(line))
+  }
 })
 
 test('approval gate: a ready pull request requires a qualifying review approval on the exact head (#1219)', () => {
@@ -2411,6 +2806,157 @@ const roundsRun = (comments, line, extra = {}) => rounds(comments, { body: `Fixe
 const rc = sha => ['REQUEST CHANGES', sha]
 const roundHeads = k => roundComments(...Array.from({ length: k }, (_, i) => rc(`a${i}`)))
 
+const roundWarningPr = (comments, extra = {}) => {
+  const pr = syntheticPr()
+  return { ...pr, body: `${body}Tier: risk\n`, prComments: [...comments, ...pr.prComments], ...extra }
+}
+const warningReport = pr => report(checkPr(pr), 'synthetic')
+const diagnosisWarning = '2 REQUEST CHANGES rounds: if both found the same kind of fault, `Question:` on the issue and the maintainer\'s Fable diagnosis come before the next fix (team-process line 68)'
+const takeoverWarning = "the third round was the author's last (team-process line 65)"
+
+test('pr-check reads verdicts in one place: a bot\'s line, a hidden line and an outside approval are no verdict, and an outside request for changes is', () => {
+  const first = 'a'.repeat(40)
+  const second = 'b'.repeat(40)
+  const third = 'c'.repeat(40)
+  const items = [
+    { body: `Review: APPROVE ${first}`, user: { login: 'helper[bot]' }, author_association: 'MEMBER' },
+    { body: `Review: REQUEST CHANGES ${first}`, user: { login: 'helper', type: 'Bot' }, author_association: 'NONE' },
+    { body: `\`\`\`\nReview: REQUEST CHANGES ${first}\n\`\`\`` },
+    { body: `<!--\nReview: APPROVE ${first}\n-->` },
+    { body: `Review: APPROVE ${first}`, user: { login: 'visitor' }, author_association: 'NONE' },
+    { body: `Review: REQUEST CHANGES ${first}`, user: { login: 'visitor' }, author_association: 'NONE' },
+    { body: `Review: APPROVE ${first}`, state: 'CHANGES_REQUESTED', commit_id: second, user: { login: 'reviewer' }, author_association: 'MEMBER' },
+    `Review: APPROVE ${third} by teammate`,
+  ]
+  assert.deepEqual(prCheck.verdictsOf(items), [
+    { kind: 'REQUEST CHANGES', sha: first, reviewer: 'visitor' },
+    { kind: 'REQUEST CHANGES', sha: second, reviewer: 'reviewer' },
+    { kind: 'APPROVE', sha: third, reviewer: 'teammate' },
+  ])
+})
+
+test('pr-check reads a GitHub review that approves on its own commit, whatever verdict line its body quotes', () => {
+  const earlier = 'a'.repeat(40)
+  const reviewed = 'b'.repeat(40)
+  const items = [{ body: `Fixed since:
+Review: REQUEST CHANGES ${earlier}`, state: 'APPROVED', commit_id: reviewed, user: { login: 'reviewer' }, author_association: 'MEMBER' }]
+  assert.deepEqual(prCheck.verdictsOf(items), [{ kind: 'APPROVE', sha: reviewed, reviewer: 'reviewer' }])
+  assert.equal(prCheck.roundsOf(items), 0)
+})
+
+test('pr-check round warnings are not cleared by a diagnosis, takeover or round cap line from a bot or an outside author', () => {
+  const pr = roundWarningPr(roundHeads(3))
+  const markers = ['Fable diagnosis: https://example.invalid/report', 'Takeover: reviewer takes the branch', 'Round cap: settled work remains']
+  const authors = [
+    { user: { login: 'helper[bot]', type: 'Bot' }, author_association: 'MEMBER' },
+    { user: { login: 'visitor', type: 'User' }, author_association: 'NONE' },
+  ]
+  for (const source of ['prComments', 'prReviews', 'issueComments']) {
+    for (const marker of markers) {
+      for (const author of authors) {
+        const item = { ...author, body: marker, state: 'COMMENTED' }
+        const text = warningReport({ ...pr, [source]: [...(pr[source] ?? []), item] })
+        assert.ok(text.includes(diagnosisWarning), `${source}: ${marker}`)
+        assert.ok(text.includes(takeoverWarning), `${source}: ${marker}`)
+      }
+    }
+  }
+})
+
+test('pr-check round warnings appear at two and three distinct requests for changes', () => {
+  const before = warningReport(roundWarningPr(roundHeads(1)))
+  assert.doesNotMatch(before, /^WARN /m)
+  const repeated = warningReport(roundWarningPr([...roundHeads(1), ...roundHeads(1)]))
+  assert.doesNotMatch(repeated, /^WARN /m)
+  const second = warningReport(roundWarningPr(roundHeads(2)))
+  assert.ok(second.includes(`WARN ${diagnosisWarning}`), second)
+  assert.equal(second.includes(takeoverWarning), false)
+  const checked = checkPr(roundWarningPr(roundHeads(3)))
+  const third = report(checked, 'synthetic')
+  assert.ok(third.includes(`WARN ${diagnosisWarning}`), third)
+  assert.ok(third.includes(`WARN ${takeoverWarning}`), third)
+  assert.deepEqual(checked.problems, [])
+})
+
+test('pr-check round warning for diagnosis clears only with a visible diagnosis link', () => {
+  const pr = roundWarningPr(roundHeads(2))
+  assert.ok(warningReport(pr).includes(diagnosisWarning))
+  const diagnosis = 'Fable diagnosis: https://example.invalid/diagnosis'
+  const hasWarning = value => warningReport(value).includes(diagnosisWarning)
+  assert.equal(hasWarning({ ...pr, body: `${pr.body}${diagnosis}\n` }), false)
+  assert.equal(hasWarning({ ...pr, prComments: [...pr.prComments, { body: 'Fable diagnosis: [report](https://example.invalid/report)' }] }), false)
+  assert.equal(hasWarning({ ...pr, issueComments: [{ body: diagnosis }] }), false)
+  const more = { ...pr, body: pr.body.replace('Fixes #42\n', 'Fixes #42\nPart of #43\n'), moreIssues: { 43: { issueData: { state: 'open' }, issueComments: [{ body: diagnosis }] } } }
+  assert.equal(hasWarning(more), false)
+  assert.equal(hasWarning({ ...pr, moreIssues: { 43: { issueComments: [{ body: diagnosis }] } } }), true)
+  for (const example of ['Fable diagnosis: pending', `\`\`\`\n${diagnosis}\n\`\`\``, `<!--\n${diagnosis}\n-->`, `> ${diagnosis}`]) {
+    assert.equal(hasWarning({ ...pr, prComments: [...pr.prComments, { body: example }] }), true, example)
+  }
+})
+
+test('pr-check round warnings treat takeover and round cap comments separately from diagnosis', () => {
+  const pr = roundWarningPr(roundHeads(3))
+  const both = warningReport(pr)
+  assert.ok(both.includes(diagnosisWarning), both)
+  assert.ok(both.includes(takeoverWarning), both)
+  for (const marker of ['Takeover: reviewer takes the branch', 'Round cap: settled work remains']) {
+    const text = warningReport({ ...pr, prComments: [...pr.prComments, { body: marker }] })
+    assert.ok(text.includes(diagnosisWarning), text)
+    assert.equal(text.includes(takeoverWarning), false, text)
+  }
+  const bodyCap = warningReport({ ...pr, body: `${pr.body}Round cap: #99\n` })
+  assert.ok(bodyCap.includes(diagnosisWarning), bodyCap)
+  assert.ok(bodyCap.includes(takeoverWarning), bodyCap)
+  // A marker in a GitHub review's body counts as one in a comment.
+  const inReview = warningReport({ ...pr, prReviews: [{ body: 'Fable diagnosis: https://example.invalid/report\nTakeover: reviewer takes the branch', state: 'COMMENTED' }] })
+  assert.equal(inReview.includes(diagnosisWarning), false, inReview)
+  assert.equal(inReview.includes(takeoverWarning), false, inReview)
+  const diagnosis = warningReport({ ...pr, prComments: [...pr.prComments, { body: 'Fable diagnosis: https://example.invalid/report' }] })
+  assert.equal(diagnosis.includes(diagnosisWarning), false)
+  assert.ok(diagnosis.includes(takeoverWarning), diagnosis)
+})
+
+test('pr-check round warnings are limited to risk pull requests, draft or ready, and leave the command successful', async t => {
+  const risk = roundWarningPr(roundHeads(2))
+  assert.ok(warningReport(risk).includes(diagnosisWarning))
+  for (const tier of ['light', 'normal']) assert.doesNotMatch(warningReport({ ...risk, body: risk.body.replace('Tier: risk', `Tier: ${tier}`) }), /^WARN /m)
+  // Back in draft after its rounds, the pull request still needs the stop before the next fix.
+  assert.ok(warningReport({ ...risk, isDraft: true }).includes(diagnosisWarning))
+
+  const setup = fixture(t)
+  const event = join(setup.directory, 'event.json')
+  const summary = join(setup.directory, 'summary.md')
+  const text = `${body}Tier: risk\n`
+  setup.put('event.json', JSON.stringify({ repository: { full_name: 'synthetic/example' }, pull_request: { number: 17, title: 'fix: synthetic check', body: text, draft: false, author_association: 'MEMBER', created_at: '2030-01-01T00:00:00Z', labels: [], head: { ref: branch, sha: setup.head }, base: { sha: setup.base } } }))
+  const originalFetch = globalThis.fetch
+  t.after(() => { globalThis.fetch = originalFetch })
+  let issueComments = []
+  let isIssueReadFailing = false
+  globalThis.fetch = async url => {
+    const payload = /\/pulls\/17$/.test(url.pathname) ? { head: { sha: '0'.repeat(40) } }
+      : url.pathname.endsWith('/issues/17/comments') ? [...roundHeads(2), { body: `Review: APPROVE ${setup.head} by independent reviewer` }]
+        : url.pathname.endsWith('/issues/42') ? { state: 'open' }
+          : url.pathname.endsWith('/issues/42/comments') ? issueComments : []
+    if (isIssueReadFailing && url.pathname.endsWith('/issues/42/comments')) return { ok: false, status: 502, json: async () => ({ message: 'synthetic outage' }), headers: new Headers() }
+    return { ok: true, status: 200, json: async () => payload, headers: new Headers() }
+  }
+  const env = { GITHUB_API_URL: 'https://api.example.invalid', GITHUB_TOKEN: 'synthetic-token-value', GITHUB_STEP_SUMMARY: summary }
+  const execution = await runMain(['--event', event, '--repo-dir', setup.directory], env)
+  assert.equal(execution.status, 0, execution.stdout + execution.stderr)
+  assert.ok(execution.stdout.includes(`WARN ${diagnosisWarning}`), execution.stdout)
+  assert.match(readFileSync(summary, 'utf8'), /\*\*WARN\*\* 2 REQUEST CHANGES rounds/)
+  // A team member's risk-tier pull request reads its issue's comments, so a diagnosis link there clears the warning.
+  issueComments = [{ body: 'Fable diagnosis: https://example.invalid/report' }]
+  const cleared = await runMain(['--event', event, '--repo-dir', setup.directory], env)
+  assert.equal(cleared.status, 0, cleared.stdout + cleared.stderr)
+  assert.equal(cleared.stdout.includes(diagnosisWarning), false, cleared.stdout)
+  // A failed read of those comments leaves the warning up and never fails the check.
+  isIssueReadFailing = true
+  const failedRead = await runMain(['--event', event, '--repo-dir', setup.directory], env)
+  assert.equal(failedRead.status, 0, failedRead.stdout + failedRead.stderr)
+  assert.ok(failedRead.stdout.includes(`WARN ${diagnosisWarning}`), failedRead.stdout)
+})
+
 test('pr-check counts one round per head with REQUEST CHANGES over the whole pull request', () => {
   // The #1366 shape: 2, APPROVE, 2, APPROVE, 5 heads with two verdicts on one: nine rounds, an APPROVE does not reset it.
   const shape = roundComments(rc('a1'), rc('a2'), ['APPROVE', 'a3'], rc('b1'), rc('b2'), ['APPROVE', 'b3'], rc('c1'), rc('c2'), rc('c2'), rc('c3'), rc('c4'), rc('c5'))
@@ -2675,4 +3221,111 @@ test('pr-check stops when git cannot tell whether a merge parent is in the base,
   assert.equal(isAncestor({ status: 1 }), false)
   assert.throws(() => isAncestor({ status: 128 }, 'abc1234'), /git could not tell whether abc1234 is in the base/)
   assert.throws(() => isAncestor({ status: null, error: new Error('spawn git ENOENT') }), /git could not tell/)
+})
+
+// #1982: holes the diagnosis of #1257 found outside it (rows 5, 5b, 6, 17 and 20). Each sequence is read as
+// main's fetch builds it: the reviews join the comments only while no comment approves.
+const HOLE_HEAD = syntheticPr().head
+const holeRun = (comments, reviews = [], extra = {}) => {
+  const isApproved = comments.some(comment => reviewOf(comment)?.kind === 'APPROVE')
+  const data = { ...syntheticPr(), prComments: [...comments, ...(isApproved ? [] : reviews)], prReviews: reviews, ...extra }
+  return checkPr(data).problems.filter(item => item.check === 'review')
+}
+const holeApproval = (at = '2026-11-28T10:00:00Z') => ({ body: `Review: APPROVE ${HOLE_HEAD} by independent reviewer`, created_at: at, user: { login: 'team' } })
+
+test('the hole sequences start from an approval that passes', () => {
+  assert.deepEqual(holeRun([holeApproval()]), [])
+  // A GitHub request for changes on an older head, or one submitted before the approving comment, does not hold.
+  assert.deepEqual(holeRun([holeApproval()], [{ state: 'CHANGES_REQUESTED', commit_id: 'f'.repeat(40), submitted_at: '2026-11-28T11:00:00Z', user: { login: 'team' } }]), [])
+  assert.deepEqual(holeRun([holeApproval()], [{ state: 'CHANGES_REQUESTED', commit_id: HOLE_HEAD, submitted_at: '2026-11-28T09:00:00Z', user: { login: 'team' } }]), [])
+})
+
+test('a GitHub request for changes on the head after the approving comment holds', () => {
+  const later = { state: 'CHANGES_REQUESTED', commit_id: HOLE_HEAD, submitted_at: '2026-11-28T11:00:00Z', user: { login: 'team' } }
+  assert.equal(holeRun([holeApproval()], [later]).length, 1)
+  // A tie in time cannot be ordered, so it refuses too.
+  assert.equal(holeRun([holeApproval()], [{ ...later, submitted_at: '2026-11-28T10:00:00Z' }]).length, 1)
+})
+
+test('a GitHub approval does not clear a comment\'s request for changes', () => {
+  const asked = { body: `Review: REQUEST CHANGES ${HOLE_HEAD} by independent reviewer`, created_at: '2026-11-28T10:00:00Z', user: { login: 'team' } }
+  const approved = { state: 'APPROVED', commit_id: HOLE_HEAD, body: '', submitted_at: '2026-11-28T11:00:00Z', user: { login: 'team' } }
+  assert.equal(holeRun([asked], [approved]).length, 1)
+})
+
+test('an approving comment with a second Review: line is refused', () => {
+  const both = [`Review: APPROVE ${HOLE_HEAD} by independent reviewer`, `Review: REQUEST CHANGES ${HOLE_HEAD} by independent reviewer`]
+  assert.equal(holeRun([{ body: both.join('\n'), created_at: '2026-11-28T10:00:00Z', user: { login: 'team' } }]).length, 1)
+  assert.equal(holeRun([{ body: [...both].reverse().join('\n'), created_at: '2026-11-28T10:00:00Z', user: { login: 'team' } }]).length, 1)
+})
+
+test('a GitHub request for changes never approves, whatever it quotes', () => {
+  const quoting = { state: 'CHANGES_REQUESTED', commit_id: HOLE_HEAD, body: `Quoting the earlier verdict:\nReview: APPROVE ${HOLE_HEAD} by independent reviewer`, submitted_at: '2026-11-28T11:00:00Z', user: { login: 'team' } }
+  assert.equal(holeRun([], [quoting]).length, 1)
+})
+
+test('reviews that could not be read hold an approving comment', () => {
+  assert.equal(holeRun([holeApproval()], [], { isReviewsUnread: true }).length, 1)
+})
+
+// #1926 (owner, 2026-11-27): the merge check reads its verdicts as `verdictsOf` does. A bot's `Review:` line or GitHub
+// review is never a verdict (a bot's P0 or P1 stops a merge through R2's thread rule instead), and a line in a code fence
+// or an HTML comment is an example, not a review. Synthetic data only.
+const reviewProblems1926 = prComments => checkPr({ ...syntheticPr(), prComments }).problems.filter(p => p.check === 'review')
+const head1926 = syntheticPr().head
+const approval1926 = { body: `Review: APPROVE ${head1926} by independent reviewer`, user: { login: 'teammate', type: 'User' }, author_association: 'COLLABORATOR' }
+
+test("a bot's Review: REQUEST CHANGES line after an approval does not block the merge", () => {
+  assert.deepEqual(reviewProblems1926([approval1926]), [])
+  const bot = { body: `Review: REQUEST CHANGES ${head1926}`, user: { login: 'greptile-apps[bot]', type: 'Bot' } }
+  assert.deepEqual(reviewProblems1926([approval1926, bot]), [])
+})
+
+test("a bot's GitHub request for changes after an approval does not block the merge", () => {
+  const bot = { state: 'CHANGES_REQUESTED', commit_id: head1926, body: '', user: { login: 'review-app[bot]' }, submitted_at: '2030-01-02T00:00:00Z' }
+  assert.deepEqual(checkPr({ ...syntheticPr(), prComments: [approval1926, bot], prReviews: [bot] }).problems.filter(p => p.check === 'review'), [])
+})
+
+test('a Review: APPROVE line in a code fence is not an approval', () => {
+  const fenced = { ...approval1926, body: `Example of the form:\n\n\`\`\`\nReview: APPROVE ${head1926} by independent reviewer\n\`\`\`` }
+  const problems = reviewProblems1926([fenced])
+  assert.equal(problems.length, 1)
+  assert.match(problems[0].message, /needs a qualifying review approval/)
+})
+
+test('a Review: APPROVE line in an HTML comment is not an approval', () => {
+  const hidden = { ...approval1926, body: `Notes for later.\n<!--\nReview: APPROVE ${head1926} by independent reviewer\n-->` }
+  const problems = reviewProblems1926([hidden])
+  assert.equal(problems.length, 1)
+  assert.match(problems[0].message, /needs a qualifying review approval/)
+})
+
+test('a fenced Review: REQUEST CHANGES line quoted after an approval does not block the merge', () => {
+  const quoted = { body: `The last round said:\n\n~~~\nReview: REQUEST CHANGES ${head1926} by earlier reviewer\n~~~`, user: { login: 'teammate', type: 'User' }, author_association: 'COLLABORATOR' }
+  assert.deepEqual(reviewProblems1926([approval1926, quoted]), [])
+})
+
+test("a bot comment that quotes a fenced approval before its own request for changes does not block the merge", () => {
+  const bot = { body: `For reference:\n\n\`\`\`\nReview: APPROVE ${head1926} by example\n\`\`\`\n\nReview: REQUEST CHANGES ${head1926}`, user: { login: 'greptile-apps[bot]', type: 'Bot' } }
+  assert.deepEqual(reviewProblems1926([approval1926, bot]), [])
+})
+
+test('a GitHub approval of the head still counts when a team comment only quotes an approval in a code fence', async t => {
+  const setup = fixture(t)
+  const event = join(setup.directory, 'event.json')
+  setup.put('event.json', JSON.stringify({ repository: { full_name: 'synthetic/example' }, pull_request: { number: 18, title: 'fix: synthetic check', body, draft: false, created_at: '2030-01-01T00:00:00Z', labels: [], head: { ref: branch, sha: setup.head }, base: { sha: setup.base } } }))
+  const originalFetch = globalThis.fetch
+  t.after(() => { globalThis.fetch = originalFetch })
+  const fenced = { body: `The form is:\n\n\`\`\`\nReview: APPROVE ${setup.head} by example reviewer\n\`\`\``, user: { login: 'teammate', type: 'User' }, author_association: 'COLLABORATOR' }
+  const approved = { state: 'APPROVED', commit_id: setup.head, body: '', user: { login: 'teammate', type: 'User' }, author_association: 'COLLABORATOR', submitted_at: '2030-01-02T00:00:00Z' }
+  globalThis.fetch = async url => {
+    const payload = /\/pulls\/\d+$/.test(url.pathname) ? { head: { sha: '0'.repeat(40) } }
+      : url.pathname.endsWith('/issues/18/comments') ? [fenced]
+      : url.pathname.endsWith('/pulls/18/reviews') ? [approved]
+      : url.pathname.endsWith('/issues/42') ? { state: 'open' } : []
+    return { ok: true, status: 200, json: async () => payload, headers: new Headers() }
+  }
+  const run = await runMain(['--event', event, '--repo-dir', setup.directory], { GITHUB_API_URL: 'https://api.example.invalid', GITHUB_TOKEN: 'synthetic-token-value' })
+  assert.doesNotMatch(run.stdout, /FAIL review/, run.stdout)
+  assert.match(run.stdout, /review: APPROVE/, run.stdout)
 })

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
 import { pathToFileURL } from 'node:url'
-import { CHECKS, DESKTOP_CHECKLIST_PATH, SHAPES, SURFACES, buildCliInvocation, buildThrowawayHome, formatMatrixTable, runMatrix, spawnSpecFor } from '../../scripts/matrix-runner.mjs'
+import { CHECKS, DESKTOP_CHECKLIST_PATH, RECEIVE_BUDGET_MS, SHAPES, SURFACES, buildCliInvocation, buildThrowawayHome, exitCodeOf, formatMatrixTable, runMatrix, spawnSpecFor } from '../../scripts/matrix-runner.mjs'
 import { hasBoardPlugin } from '../../scripts/setup-discovery.mjs'
 
 const tempRoots = []
@@ -52,6 +52,10 @@ const progress = process.env.AGENT_BOARD_MATRIX_PROGRESS
 const question = process.env.AGENT_BOARD_MATRIX_QUESTION
 const expectedReply = process.env.AGENT_BOARD_MATRIX_REPLY
 const blockId = session.slice(-8)
+// Optional stand-in delays: milliseconds from taking the message to accepting it, and to acknowledging it.
+const acceptMs = Number(process.argv[2]) || 0
+const ackMs = Math.max(acceptMs, Number(process.argv[3]) || 0)
+const wait = ms => new Promise(r => setTimeout(r, ms))
 
 const writeBlock = (state, answerLine) => {
   const now = new Date(Date.now() - 1000).toISOString()
@@ -75,7 +79,10 @@ if (mode === 'live') {
     pollMs: 40,
     verify: async () => true,
     deliver: async (msg, accept) => {
+      const took = Date.now()
+      await wait(acceptMs)
       await accept()
+      await wait(took + ackMs - Date.now())
       writeBlock('done', msg.text || expectedReply)
       done = true
       return 'ACK ' + msg.nonce + ' ' + msg.text
@@ -93,7 +100,10 @@ if (mode === 'live') {
     const taken = await callMsg('mailbox-turn', { agent, session, surface })
     if (taken?.message) {
       const m = taken.message
+      const took = Date.now()
+      await wait(acceptMs)
       await callMsg('mailbox-accept', { agent, session, id: m.id, nonce: m.nonce })
+      await wait(took + ackMs - Date.now())
       writeBlock('done', m.text || expectedReply)
       await callMsg('mailbox-ack', { agent, session, id: m.id, nonce: m.nonce, reply: 'ACK ' + m.nonce + ' ' + m.text })
       break
@@ -446,4 +456,93 @@ process.exit(1)
     assert.equal(row.result, 'PASS', `later journey should pass after prior setup failure: ${row.evidence}`)
   }
   assert.deepEqual(readdirSync(isolatedTemp), [])
+})
+
+const secondsIn = (evidence, word) => {
+  const match = evidence.match(new RegExp(`${word} after (\\d+(?:\\.\\d+)?) s`))
+  return match ? Number(match[1]) : null
+}
+
+test('check c records the seconds from the press to accepted and to acknowledged in its evidence', { timeout: 60_000 }, async () => {
+  const { responder } = standInScripts()
+  const run = await runMatrix({
+    shapes: ['S'],
+    surfaces: SURFACES.filter(one => one.id === 'claude-cli'),
+    cliFor: () => ({ command: process.execPath, args: [responder, '300', '600'] }),
+    version: '0.26.0-test',
+    date: '2026-11-29',
+    timeoutMs: 8000,
+    tempBase: makeTempDir('matrix-seconds-base-'),
+  })
+  const cellC = run.rows[2]
+  assert.equal(cellC.result, 'PASS', cellC.evidence)
+  const accepted = secondsIn(cellC.evidence, 'accepted')
+  const acknowledged = secondsIn(cellC.evidence, 'acknowledged')
+  assert.ok(accepted !== null && accepted >= 0.25 && accepted < 2, `accepted seconds near 0.3: ${cellC.evidence}`)
+  assert.ok(acknowledged !== null && acknowledged >= 0.55 && acknowledged < 3, `acknowledged seconds near 0.6: ${cellC.evidence}`)
+  assert.ok(acknowledged >= accepted, cellC.evidence)
+})
+
+test('a cell accepted after its budget is FAIL naming the seconds and the budget', { timeout: 60_000 }, async () => {
+  const { responder } = standInScripts()
+  const tempBase = makeTempDir('matrix-budget-base-')
+  for (const id of ['claude-cli', 'agy']) {
+    const surface = SURFACES.find(one => one.id === id)
+    const run = await runMatrix({
+      shapes: ['S'],
+      surfaces: [surface],
+      cliFor: () => ({ command: process.execPath, args: [responder, '400', '400'] }),
+      version: '0.26.0-test',
+      date: '2026-11-29',
+      timeoutMs: 8000,
+      budgetMs: 200,
+      tempBase,
+    })
+    const cellC = run.rows[2]
+    assert.equal(cellC.result, 'FAIL', `${surface.mode}: ${cellC.evidence}`)
+    const accepted = secondsIn(cellC.evidence, 'accepted')
+    assert.ok(accepted !== null && accepted >= 0.35, `${surface.mode}: ${cellC.evidence}`)
+    assert.notEqual(secondsIn(cellC.evidence, 'acknowledged'), null, `${surface.mode}: ${cellC.evidence}`)
+    assert.match(cellC.evidence, /0\.20 s budget/, `${surface.mode}: ${cellC.evidence}`)
+  }
+  assert.deepEqual(new Set(['claude-cli', 'agy'].map(id => SURFACES.find(one => one.id === id).mode)), new Set(['live', 'mailbox']))
+})
+
+test('a cell accepted within its budget stays PASS', { timeout: 60_000 }, async () => {
+  const { responder } = standInScripts()
+  assert.equal(RECEIVE_BUDGET_MS, 3000)
+  const run = await runMatrix({
+    shapes: ['S'],
+    surfaces: SURFACES.filter(one => one.id === 'claude-cli'),
+    cliFor: () => ({ command: process.execPath, args: [responder] }),
+    version: '0.26.0-test',
+    date: '2026-11-29',
+    timeoutMs: 8000,
+    budgetMs: 3000,
+    tempBase: makeTempDir('matrix-in-budget-base-'),
+  })
+  for (const row of run.rows) assert.equal(row.result, 'PASS', `${row.check}: ${row.evidence}`)
+  assert.notEqual(secondsIn(run.rows[2].evidence, 'accepted'), null, run.rows[2].evidence)
+
+  // The seconds are written in the run's language.
+  const zhRun = await runMatrix({
+    shapes: ['S'],
+    surfaces: SURFACES.filter(one => one.id === 'claude-cli'),
+    cliFor: () => ({ command: process.execPath, args: [responder] }),
+    version: '0.26.0-test',
+    date: '2026-11-29',
+    lang: 'zh-TW',
+    timeoutMs: 8000,
+    tempBase: makeTempDir('matrix-in-budget-zh-base-'),
+  })
+  assert.equal(zhRun.rows[2].result, 'PASS', zhRun.rows[2].evidence)
+  assert.match(zhRun.rows[2].evidence, /^\d+\.\d+ s 後接受，\d+\.\d+ s 後確認（/, zhRun.rows[2].evidence)
+})
+
+test('the matrix exits 1 when any cell is FAIL and 0 when none is', () => {
+  const row = result => ({ date: '2026-11-29', version: '0.26.0-test', shape: 'S', surface: 'Claude Code CLI', check: 'c', result, evidence: '' })
+  assert.equal(exitCodeOf([row('PASS'), row('FAIL'), row('PASS')]), 1)
+  assert.equal(exitCodeOf([row('PASS'), row('PASS')]), 0)
+  assert.equal(exitCodeOf([row('PASS'), row('SKIP'), row('CHECKLIST')]), 0)
+  assert.equal(exitCodeOf([]), 0)
 })
