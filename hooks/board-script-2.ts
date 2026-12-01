@@ -4001,7 +4001,7 @@ export const LINES = [
 "  const turns = turnsOfSession(box.agent, box.session);",
 "  if (turns === undefined || turns.stopped <= 0 || turns.stopped !== Math.max(turns.started, box.busySeq ?? 0) || now - turns.stoppedAt < WAKE_IDLE_MS)",
 "    return;",
-"  if (state.messages.some((other) => other.to === one.to && other.wakeAfter !== undefined && other.wakeAfter >= turns.stopped))",
+"  if (state.messages.some((other) => other.to === one.to && other.wakeAfter !== undefined && other.wakeAfter >= turns.stopped && other.wake !== \"failed\"))",
 "    return;",
 "  return claimMessages(state, box, now, PROBE_NONCE).messages[0]?.id === one.id ? turns.stopped : undefined;",
 "};",

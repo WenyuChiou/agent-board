@@ -207,8 +207,10 @@ const wakeStop = (state: MessageState, one: Message, now: number, turnsOfSession
   // started no turn during a slowed Stop in one live run, and its hook inputs carry no turn id.
   const turns = turnsOfSession(box.agent, box.session)
   if (turns === undefined || turns.stopped <= 0 || turns.stopped !== Math.max(turns.started, box.busySeq ?? 0) || now - turns.stoppedAt < WAKE_IDLE_MS) return undefined
-  // One wake per Stop: a wake started since then has its turn to run.
-  if (state.messages.some(other => other.to === one.to && other.wakeAfter !== undefined && other.wakeAfter >= turns.stopped)) return undefined
+  // One wake per Stop: a wake started since then has its turn to run. A wake the sidecar reported failed started no turn,
+  // so it holds no other message's wake; while its own message stays queued, the take order below still keeps that one
+  // first, and once it is dismissed the next message gets its own wake (#1609).
+  if (state.messages.some(other => other.to === one.to && other.wakeAfter !== undefined && other.wakeAfter >= turns.stopped && other.wake !== 'failed')) return undefined
   // Only the message the next turn's hook takes: a wake for any other would start a turn that hands that one over instead.
   return claimMessages(state, box, now, PROBE_NONCE).messages[0]?.id === one.id ? turns.stopped : undefined
 }
