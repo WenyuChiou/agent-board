@@ -289,8 +289,8 @@ export const stampGuessed = (task: ProgressMirrorTask): ProgressMirrorTask => {
   const refused = { producer: token, subject: task.subject, note, options: [] }
   if (task.optionsRefused === true) return { ...marked, optionsRefused: true, guessed: refused }
   const binding = guessBinding(token, task.subject, note)
-  const offersOwn = (task.options ?? []).length > 0 && offersList(task.ask)
-  if (marked.carried === true && !offersOwn && !isSameList(binding, guessBinding(token, note, note))) return { ...marked, lineRefused: true, guessed: refused }
+  const hasOwnList = (task.options ?? []).length > 0 && offersList(task.ask)
+  if (marked.carried === true && !hasOwnList && !isSameList(binding, guessBinding(token, note, note))) return { ...marked, lineRefused: true, guessed: refused }
   return binding === undefined ? marked : { ...marked, guessed: binding }
 }
 
