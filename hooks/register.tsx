@@ -1274,10 +1274,11 @@ const storedMessages = async ($: EngineInterface, now: number): Promise<PaneMode
   try { return queuedMessagingOf(text, now).messages } catch { return undefined }
 }
 
-// This pane's own session as the board addresses it, as its own questions carry it (view.ts), for its card's status line.
+// This pane's own session as the board addresses it, as its own questions carry it (view.ts), for its card's status line,
+// with when it last reported: an answer handed over before that reads Answered, as on its row elsewhere.
 const ownSessionOf = async ($: EngineInterface): Promise<Pick<PaneModel, 'ownSession'>> => {
   const own = await read($, mine)
-  return own === null || own.sessionId === '' ? {} : { ownSession: { agent: own.agent ?? '', session: own.sessionId } }
+  return own === null || own.sessionId === '' ? {} : { ownSession: { agent: own.agent ?? '', session: own.sessionId, at: own.updated } }
 }
 
 // Re-reads the file only when its mtime or size moved, so the 2s timer is a stat. Only the 2s

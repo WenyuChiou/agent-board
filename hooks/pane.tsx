@@ -110,7 +110,7 @@ export type PaneModel = {
   // The clock at this draw, which times those messages; the view's own time when absent.
   messagesAt?: number
   // This pane's own session, as the board addresses it, for the status line on its card (#232); absent with none.
-  ownSession?: { agent: string; session: string }
+  ownSession?: { agent: string; session: string; at?: number }
   s: Strings
 }
 
@@ -786,7 +786,7 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
         <Text color={current.tone === 'quiet' ? palette.muted : color(current.tone)} wrap="wrap">
           {current.status}
         </Text>
-        {model.ownSession !== undefined && messageLine({ agent: model.ownSession.agent, nativeSession: model.ownSession.session })}
+        {model.ownSession !== undefined && messageLine({ agent: model.ownSession.agent, nativeSession: model.ownSession.session, at: model.ownSession.at })}
         {repliedQuestions('mine')}
         {current.runs !== undefined && muted(current.runs, 'truncate-end')}
         {showAll ? (

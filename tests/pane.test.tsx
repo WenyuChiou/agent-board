@@ -4384,3 +4384,26 @@ test('the pane times a message status by the clock at its draw, not the view\'s 
     expect(drawn).not.toContain(queued.line)
   } finally { await ui.unmount() }
 })
+
+// Greptile on dc61b1b: the pane's own card is timed by its session's last report too, so an answer the session took
+// before it reported again reads Answered there, as it does on the session's row elsewhere.
+test('the pane\'s own card says Answered once its session reports after the answer (#232)', async ($, on) => {
+  const box = { id: mailboxId('claude', SESSION), agent: 'claude', session: SESSION, surface: 'CLI', turn: 'session' as const, scope: 'mailbox' as const, expires: ROW_AT + 3_600_000 }
+  const sent = queueMessage({ messages: [], mailboxes: [box] }, { id: 'SYNTHETIC-OWN-ANSWER', text: 'Blue', target: box.id, turn: 'session', answers: 'synthetic-own-question' }, 'board', box, ROW_AT - 10 * 60_000).state
+  const store = JSON.stringify({ version: 2, ...sent, messages: sent.messages.map(one => ({ ...one, status: 'accepted', claimed: 1, hasAccepted: true })) })
+  const world: World = { files: new Map([[FILE, '# Progress\n'], [RECEIPT_STORE, store]]), mtime: 1, hasTasks: true, store: { lang: 'en', autoConnectOff: true } }
+  const clock = engineBeneath(on, world)
+  await start($, 'Synthetic own work')
+  await $.tool.call({ tool: 'TaskCreate', subject: 'Synthetic own step', description: '' })
+  await clock.advance(5100)
+  const one = queuedMessagingOf(store, ROW_AT + 5100).messages[0]!
+  // Without the session's report the same receipt reads Delivered: the report is what makes it Answered.
+  expect(messageStatus(one, ROW_AT + 5100, EN)?.state).toBe('delivered')
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+  try {
+    const drawn = visiblePaneText(await ui.drawn())
+    expect(drawn).toContain('Synthetic own step')
+    expect(drawn).toContain(EN.statusAnswered)
+    expect(drawn).not.toContain(messageStatus(one, ROW_AT + 5100, EN)!.line)
+  } finally { await ui.unmount() }
+})
