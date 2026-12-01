@@ -189,6 +189,32 @@ test('wake-report keeps sent or failed, a repeated report is the same report, a 
   assert.throws(() => w.hub.act('wake-report', { id: sending.id, nonce: sending.nonce, status: 'done' }, T + 64_000))
 }))
 
+test('a failed wake whose message is dismissed does not hold the wake of the next message to that conversation (#1609)', () => using(w => {
+  w.ready(APP)
+  w.poll(T)
+  w.send(APP, 'm-fail', T)
+  const [failing] = w.poll(T + 1000).wakes
+  w.hub.act('wake-attempt', { id: failing.id, nonce: failing.nonce }, T + 1200)
+  assert.deepEqual(w.hub.act('wake-report', { id: failing.id, nonce: failing.nonce, status: 'failed', error: 'EXIT_1' }, T + 1300), { ok: true })
+  assert.deepEqual(w.poll(T + 2000), { wakes: [] })
+  // Dismissed, the failed message no longer holds the conversation: a new message gets its own wake, with no turn since.
+  w.hub.act('dismiss', { id: 'm-fail' }, T + 2500)
+  w.send(APP, 'm-next', T + 2500)
+  assert.deepEqual(w.poll(T + 3000).wakes.map(one => one.id), ['m-next'])
+}))
+
+test('a wake reported sent, whose message is then dismissed, still holds the next message\'s wake until that turn\'s Stop (#1609 guard)', () => using(w => {
+  w.ready(APP)
+  w.poll(T)
+  w.send(APP, 'm-sent', T)
+  const [sending] = w.poll(T + 1000).wakes
+  w.hub.act('wake-attempt', { id: sending.id, nonce: sending.nonce }, T + 1200)
+  assert.deepEqual(w.hub.act('wake-report', { id: sending.id, nonce: sending.nonce, status: 'sent' }, T + 1300), { ok: true })
+  w.hub.act('dismiss', { id: 'm-sent' }, T + 2500)
+  w.send(APP, 'm-next', T + 2500)
+  assert.deepEqual(w.poll(T + 3000), { wakes: [] })
+}))
+
 test('the app\'s idle route sends at once only while the sidecar has polled within its window, and the card follows', () => using(w => {
   // One slow wait after a poll that got no answer, plus two fast polls: a lost answer does not take Send away.
   assert.equal(SIDECAR_ALIVE_MS, ANTIGRAVITY_POLL_MS.slow + 2 * ANTIGRAVITY_POLL_MS.fast)
