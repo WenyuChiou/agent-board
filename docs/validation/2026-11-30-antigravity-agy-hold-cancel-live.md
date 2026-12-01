@@ -1,6 +1,7 @@
 # Antigravity CLI (`agy`): the turn-end hold ends when the person stops the turn or sends their own text (#2045, A2 rerun)
 
-Date: 2026-11-30. Part of #2045 (`docs/dev/plan-0.26.0.md`, L6). Board built from the pull request's head. This reruns the A2
+Date: 2026-11-30. Part of #2045 (`docs/dev/plan-0.26.0.md`, L6). Board built from this branch with the log check; a later
+commit only made the hold read the newest part of the log and keep a taken turn taken, which the tests cover. This reruns the A2
 table (#2045, the owner's option (a)) on the change: the hold ends, and claims nothing, once agy's log or the conversation's
 database says the turn was taken.
 
