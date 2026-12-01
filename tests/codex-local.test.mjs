@@ -986,6 +986,8 @@ test('a hook worker whose write to the agent fails does not accept the hand-over
   const { hookMailbox } = await importTs('../scripts/board-messaging.ts')
   await hookMailbox(f.directory, 5000, 2000, 2000).ack('codex', session, message.id, message.nonce, `ACK ${message.nonce}`, Date.now())
   assert.equal(f.state().messages[0].status, 'acknowledged')
+  // The failed write leaves a fixed code in the hook log (#2030).
+  assert.match(hookErrors(f), /HOOK_WRITE_FAILED/)
 }))
 
 test('a hook worker whose write to the agent ends at or after its deadline does not start the accept', async () => mailboxFixture(async f => {
@@ -1381,6 +1383,80 @@ test('the hook worker accepts a Codex step-end hand-over only after it wrote the
   // The ACK code is still kept for the next Stop.
   assert.equal(stopClaimFiles(f).length, 1)
 }))
+
+// The worker's own write to the agent fails, as when Codex closed the hook's pipe (#2030).
+const failedWrite = `if (isWorker) process.stdout.write = (chunk, ...rest) => { const done = rest.find(one => typeof one === 'function'); process.nextTick(() => done?.(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }))); return false }`
+// The worker is stopped once its write succeeded and it starts the accept, before the accept takes anything (#2030).
+const stoppedBeforeAccept = `if (isAccept) { try { process.kill(process.ppid, 'SIGKILL') } catch {} process.exit(0) }`
+// The worker is stopped once the accept it started has ended, before the worker itself returns (#2030).
+const stoppedAfterAccept = `if (isAccept) process.on('exit', () => { try { process.kill(process.ppid, 'SIGKILL') } catch {} })`
+const stopEvent = f => ({ stop_hook_active: false, transcript_path: f.transcript })
+// A claim nobody accepted reads Unsure (HOLDER_LOST) once its lease has passed, and no take after it gets the message.
+const lostAfterLease = async (f, id = 'hook-mailbox-message') => {
+  const { pruneMessages, MAILBOX_LEASE_MS } = await importTs('../hooks/messaging.ts')
+  const { takeMailboxMessage } = await importTs('../hooks/hook-messages.ts')
+  const pruned = pruneMessages(f.state(), Date.now() + MAILBOX_LEASE_MS)
+  const lost = pruned.messages.find(one => one.id === id)
+  assert.deepEqual([lost.status, lost.error], ['uncertain', 'HOLDER_LOST'])
+  assert.equal(takeMailboxMessage(pruned, 'codex', session, 'CLI', Date.now() + 2 * MAILBOX_LEASE_MS, 43_200_000, '444444', 'd1b2c3d4e5f6').message, null)
+}
+
+test('a Stop hand-over the hook worker could not write to Codex reads Unsure, logs a fixed code and is never handed out again', async () => stopFixture(async f => {
+  const result = workerTurn(f, 'codex', 'Stop', stopEvent(f), { preload: failedWrite })
+  assert.equal(result.status, 0, result.stderr)
+  assert.ok(!['accepted', 'queued'].includes(stopMessage(f).status), stopMessage(f).status)
+  assert.match(hookErrors(f), /HOOK_WRITE_FAILED/)
+  // The next step end and the next turn start are handed nothing inside the lease.
+  assert.equal(handedOver(workerHook(f, 'codex', 'Stop', stopEvent(f))), null)
+  assert.ok(!workerHook(f, 'codex', 'UserPromptSubmit').stdout.includes('Synthetic mailbox payload'))
+  await lostAfterLease(f)
+}))
+
+test('a Stop hand-over whose worker is stopped after its write and before its accept reads Unsure, through the installed hook', async () => stopFixture(async f => {
+  const result = workerTurn(f, 'codex', 'Stop', stopEvent(f), { preload: stoppedBeforeAccept })
+  // Codex got the hand-over, then the worker was stopped.
+  assert.ok(handedOver(result)?.includes('Synthetic mailbox payload'), result.stdout)
+  assert.notEqual(result.status, 0, 'the worker was stopped')
+  assert.ok(!['accepted', 'queued'].includes(stopMessage(f).status), stopMessage(f).status)
+  assert.equal(handedOver(workerHook(f, 'codex', 'Stop', stopEvent(f))), null)
+  await lostAfterLease(f)
+}))
+
+test('a turn-start hand-over whose worker is stopped after its write and before its accept reads Unsure, through the installed hook', async () => mailboxFixture(async f => {
+  f.seed('codex')
+  const result = workerTurn(f, 'codex', 'UserPromptSubmit', {}, { preload: stoppedBeforeAccept })
+  assert.ok(result.stdout.includes('Synthetic mailbox payload'), result.stdout)
+  assert.notEqual(result.status, 0, 'the worker was stopped')
+  const message = f.state().messages[0]
+  assert.ok(!['accepted', 'queued'].includes(message.status), message.status)
+  assert.ok(!workerHook(f, 'codex', 'UserPromptSubmit').stdout.includes('Synthetic mailbox payload'))
+  await lostAfterLease(f)
+  // The agent's later ACK still reads it.
+  const { hookMailbox } = await importTs('../scripts/board-messaging.ts')
+  await hookMailbox(f.directory, 5000, 2000, 2000).ack('codex', session, message.id, message.nonce, `ACK ${message.nonce}`, Date.now())
+  assert.equal(f.state().messages[0].status, 'acknowledged')
+}))
+
+test('a worker stopped after its accept leaves a Stop and a turn-start hand-over Delivered', async () => {
+  const delivered = async (f, result) => {
+    assert.notEqual(result.status, 0, 'the worker was stopped')
+    const { pruneMessages, MAILBOX_LEASE_MS } = await importTs('../hooks/messaging.ts')
+    assert.equal(f.state().messages[0].status, 'accepted')
+    assert.equal(pruneMessages(f.state(), Date.now() + MAILBOX_LEASE_MS).messages[0].status, 'accepted')
+    assert.equal(hookErrors(f), '')
+  }
+  await stopFixture(async f => {
+    const result = workerTurn(f, 'codex', 'Stop', stopEvent(f), { preload: stoppedAfterAccept })
+    assert.ok(handedOver(result)?.includes('Synthetic mailbox payload'), result.stdout)
+    await delivered(f, result)
+  })
+  await mailboxFixture(async f => {
+    f.seed('codex')
+    const result = workerTurn(f, 'codex', 'UserPromptSubmit', {}, { preload: stoppedAfterAccept })
+    assert.ok(result.stdout.includes('Synthetic mailbox payload'), result.stdout)
+    await delivered(f, result)
+  })
+})
 
 test('a Codex Stop that a hook already continued reads the ACK and hands nothing over', async () => stopFixture(async f => {
   assert.ok(handedOver(await stepEndOrDeferred(f)))
