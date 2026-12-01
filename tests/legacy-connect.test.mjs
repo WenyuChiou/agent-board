@@ -1799,18 +1799,64 @@ test('a connector-wired Codex home hands a queued message over at its next turn 
   writeFileSync(join(directory, 'messages.json'), JSON.stringify({ version: 2, ...queued }))
   const status = () => JSON.parse(readFileSync(join(directory, 'messages.json'), 'utf8')).messages.find(one => one.id === 'SYNTHETIC-CODEX-1').status
 
-  const input = JSON.stringify({ session_id: session, turn_id: 'synthetic-turn-1', hook_event_name: 'UserPromptSubmit', cwd: f.home, prompt: 'Synthetic prompt', transcript_path: null, model: 'synthetic', permission_mode: 'default' })
-  const call = () => spawnSync(prompt, { shell: true, cwd: f.home, env, input, encoding: 'utf8', windowsHide: true, timeout: 30000 })
-  // A slow store defers the first hand-over by design; the next turn does it (#902).
-  let result = call()
+  const call = turn => spawnSync(prompt, { shell: true, cwd: f.home, env, encoding: 'utf8', windowsHide: true, timeout: 30000, input: JSON.stringify({ session_id: session, turn_id: turn, hook_event_name: 'UserPromptSubmit', cwd: f.home, prompt: 'Synthetic prompt', transcript_path: null, model: 'synthetic', permission_mode: 'default' }) })
+  // The board's store is in use at the first turn start: its lock names a live process (this test's), so the
+  // hand-over is deferred (#902). The worker keeps the board's stderr in its own log, so only the result shows it.
+  const lock = join(directory, 'server.lock')
+  writeFileSync(lock, String(process.pid))
+  const busy = call('synthetic-turn-1')
+  rmSync(lock)
+  assert.equal(busy.status, 0, busy.stderr)
+  assert.ok(!busy.stdout.includes(text), `a deferred turn start prints nothing of the message: ${busy.stdout}`)
+  assert.equal(status(), 'queued')
+  // The next turn starts with the store free. A slow store may defer it as well, by design; the turn after it then hands the message over.
+  let result = call('synthetic-turn-2')
   assert.equal(result.status, 0, result.stderr)
   if (status() !== 'accepted') {
-    assert.match(result.stderr, /^board: mailbox deferred$/m)
-    result = call()
+    assert.ok(!result.stdout.includes(text), `a deferred turn start prints nothing of the message: ${result.stdout}`)
+    result = call('synthetic-turn-3')
     assert.equal(result.status, 0, result.stderr)
   }
   assert.ok(result.stdout.includes(text), `the turn start prints the message: ${result.stdout}`)
   assert.equal(status(), 'accepted')
+}))
+
+// A Codex home the connector wired before this change has the reporter alone on three events. After the upgrade the
+// worker runs first and the reporter still runs after it, so every turn still reaches the inbox and its summary (#1838).
+test('a Codex home the connector wired with the reporter alone keeps it beside the worker after an upgrade, and a turn end still reaches the inbox', () => fixture(async f => {
+  const { agentHooks } = await importTs('../hooks/connect-pure.ts')
+  const isWindows = process.platform === 'win32', folder = dirname(f.progress)
+  const old = agentHooks({ home: f.home, sep: isWindows ? '\\' : '/', isWindows, script: join(folder, isWindows ? 'progress-report.ps1' : 'progress-report.sh'), inbox: join(folder, 'progress-inbox'), codexHome: join(f.home, '.codex'), grokHome: '', hermesHome: '', openclawHome: '' }).find(one => one.agent === 'codex' && one.label !== '')
+  writeFileSync(f.config, old.edit(JSON.stringify(f.foreign), false))
+  const reporters = JSON.parse(readFileSync(f.config, 'utf8')).hooks
+  f.run(f.request('connect'))
+  const hooks = JSON.parse(readFileSync(f.config, 'utf8')).hooks
+  for (const event of ['Stop', 'SessionEnd', 'UserPromptSubmit']) {
+    const reporter = reporters[event].flatMap(group => group.hooks).map(hook => hook.command).find(command => command !== 'foreign-command')
+    const group = hooks[event].find(one => one.hooks.some(hook => hook.command === reporter))
+    assert.ok(group, `${event} still runs the reporter`)
+    const commands = group.hooks.map(hook => hook.command)
+    assert.equal(commands.length, 2, `${event}: the worker, then the reporter`)
+    assert.match(commands[0], /progress-hook\.mjs|-EncodedCommand/, `${event}: the worker runs first`)
+    assert.equal(commands[1], reporter)
+    assert.equal(hooks[event].flatMap(one => one.hooks).filter(hook => hook.command === reporter).length, 1, `${event}: the reporter once`)
+  }
+  const stop = hooks.Stop.flatMap(group => group.hooks).map(hook => hook.command)
+  const ended = spawnSync(stop[stop.length - 1], { shell: true, cwd: f.home, encoding: 'utf8', windowsHide: true, timeout: 30000, input: JSON.stringify({ session_id: 'synthetic-codex-upgrade-session', turn_id: 'synthetic-turn-1', hook_event_name: 'Stop', cwd: f.home, last_assistant_message: 'Synthetic answer', transcript_path: null }) })
+  assert.equal(ended.status, 0, ended.stderr)
+  assert.ok(readdirSync(join(folder, 'progress-inbox')).length > 0, 'the turn end left its record in the inbox')
+}))
+
+test('a hook of the person\'s own that runs a progress-hook.mjs of theirs stays through a Codex connect and its removal', () => fixture(async f => {
+  const own = 'node ./tools/progress-hook.mjs --hook-version 1 --hook-event UserPromptSubmit --agent codex --progress-file ./synthetic-progress.md'
+  const mine = { ...f.foreign, hooks: { ...f.foreign.hooks, UserPromptSubmit: [{ hooks: [{ type: 'command', command: own }] }] } }
+  writeFileSync(f.config, JSON.stringify(mine))
+  f.run(f.request('connect'))
+  const commands = JSON.parse(readFileSync(f.config, 'utf8')).hooks.UserPromptSubmit.flatMap(group => group.hooks).map(hook => hook.command)
+  assert.ok(commands.includes(own), 'connect keeps the person\'s hook')
+  assert.ok(commands.length > 1, 'connect adds its own beside it')
+  f.run(f.request('remove'))
+  assert.deepEqual(JSON.parse(readFileSync(f.config, 'utf8')), mine)
 }))
 
 test('connecting a Codex home twice changes nothing, and removing it takes every hook of ours out', () => fixture(async f => {

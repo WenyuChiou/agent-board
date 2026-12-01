@@ -199,11 +199,13 @@ const CODEX_CHECK_INITIALIZE_MS = 3500
 const codexObservation = async (request: LegacyConnectRequest, executable: string | undefined): Promise<CodexCheck | undefined> => {
   if (executable === undefined) return undefined
   const deadline = performance.now() + CODEX_CHECK_BUDGET_MS
-  const home = request.home, folder = dirname(request.progress), codexHome = request.dirs?.codex ?? join(home, '.codex')
-  const hook = agentHooks({ home, sep: process.platform === 'win32' ? '\\' : '/', isWindows: process.platform === 'win32', script: join(folder, process.platform === 'win32' ? 'progress-report.ps1' : 'progress-report.sh'), inbox: join(folder, 'progress-inbox'), codexHome, grokHome: '', hermesHome: '', openclawHome: '' }).find(one => one.agent === 'codex' && one.label !== '')!
+  const codexHome = request.dirs?.codex ?? join(request.home, '.codex')
+  // The same context the connect below writes Codex's hooks with (`connectLegacy`: this run's Node, the request's
+  // progress file and the board script beside it), so the hooks asked about are the ones a connect writes (#1838).
+  const hook = agentHooks({ ...connectContext(request), node: process.execPath, progress: request.progress }).find(one => one.agent === 'codex' && one.label !== '')!
   try {
     const config = JSON.parse(hook.edit('{}', false) as string) as { hooks: Record<string, { hooks: { command: string }[] }[]> }
-    const expected = Object.entries(config.hooks).map(([event, groups]) => ({ event: event[0]!.toLowerCase() + event.slice(1), command: groups[0]!.hooks[0]!.command }))
+    const expected = Object.entries(config.hooks).flatMap(([event, groups]) => groups.flatMap(group => group.hooks.map(one => ({ event: event[0]!.toLowerCase() + event.slice(1), command: one.command }))))
     const before = readFileSync(hook.file)
     // An answer counts only for the config.toml Codex read; codexApproval compares it again at the decision.
     const configHash = codexConfigHash(codexHome)

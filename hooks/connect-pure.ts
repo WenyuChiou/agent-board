@@ -106,13 +106,17 @@ export const reportCommand = (script: string, agent: string, event: 'prompt' | '
 const OURS = /(?:^|[\\/'"\s])progress-report\.(?:sh|ps1)(?:\\?['"])?(?:\s|$)/
 
 // The hook worker a command of ours runs (Codex's, #1838): named as a whole file, so a person's own
-// `my-progress-hook.mjs` is not taken for it, and setup's agent-board-hook.mjs is not either. On Windows
-// the worker's path sits inside PowerShell's encoded text.
+// `my-progress-hook.mjs` is not taken for it, and setup's agent-board-hook.mjs is not either. A command that
+// runs a file of that name is ours only with the start-up code and the flags `hookCommandArgs` gives every
+// worker command, so a person's own hook that runs their own progress-hook.mjs, with those flags or not,
+// stays theirs. On Windows the worker's path sits inside PowerShell's encoded text.
 const WORKER = /(?:^|[\\/'"\s])progress-hook\.mjs(?:\\?['"])?(?:\s|$)/
+const WORKER_MARKS = [/eval\(Buffer\.from\(/, /(?:^|[\s'"])--hook-version['"]?\s/, /(?:^|[\s'"])--hook-event['"]?\s/, /(?:^|[\s'"])--progress-file['"]?\s/]
+const isOurWorker = (command: string): boolean => WORKER.test(command) && WORKER_MARKS.every(mark => mark.test(command))
 const decodedLaunches = (text: string): string[] => [...text.matchAll(/-EncodedCommand\s+([A-Za-z0-9+/]+={0,2})/g)].flatMap(match => {
   try { return [encodedCommandText(match[1]!)] } catch { return [] }
 })
-const isOurCommand = (command: string): boolean => OURS.test(command) || WORKER.test(command) || decodedLaunches(command).some(one => WORKER.test(one))
+const isOurCommand = (command: string): boolean => OURS.test(command) || isOurWorker(command) || decodedLaunches(command).some(isOurWorker)
 
 // Whether a config already runs our reporter or our hook worker, whatever else taking our hooks out would tidy.
 export const hasOurHook = (text: string): boolean => isOurCommand(text)
@@ -136,11 +140,12 @@ const commandOf = (entry: unknown): string => {
 
 // Hooks grouped the way Claude Code writes them (Codex, Gemini CLI, Grok Build and Muse
 // Code take the same shape): `hooks.<Event>` is a list of `{ matcher?, hooks: [{ type,
-// command }] }`. Ours replaces any earlier one of ours; everything else stays.
-export const withGroupedHook = (config: Json, event: string, command: string, extra: Json = {}, matcher?: string): Json => {
+// command }] }`. Ours, one command or several run in their order, replaces every earlier one of ours, in
+// the place of the first; everything else stays.
+export const withGroupedHook = (config: Json, event: string, command: string | readonly string[], extra: Json = {}, matcher?: string): Json => {
   const hooks = isRecord(config.hooks) ? config.hooks : {}
   const groups = Array.isArray(hooks[event]) ? (hooks[event] as unknown[]) : []
-  const ours = { ...(matcher === undefined ? {} : { matcher }), hooks: [{ ...(typeof extra.name === 'string' ? { name: extra.name } : {}), type: 'command', command, ...extra }] }
+  const ours = { ...(matcher === undefined ? {} : { matcher }), hooks: (typeof command === 'string' ? [command] : command).map(one => ({ ...(typeof extra.name === 'string' ? { name: extra.name } : {}), type: 'command', command: one, ...extra })) }
   let placed = false
   const kept = groups.flatMap(group => {
     if (!isRecord(group) || !Array.isArray(group.hooks)) return [group]
@@ -148,7 +153,7 @@ export const withGroupedHook = (config: Json, event: string, command: string, ex
     const entries: unknown[] = []
     for (const entry of previous) {
       if (!isOurCommand(commandOf(entry))) entries.push(entry)
-      else if (!placed) { entries.push(ours.hooks[0]); placed = true }
+      else if (!placed) { entries.push(...ours.hooks); placed = true }
     }
     return entries.length === previous.length && entries.every((entry, index) => entry === previous[index]) ? [group] : entries.length === 0 ? [] : [{ ...group, hooks: entries }]
   })
@@ -659,8 +664,12 @@ const hermesEvents = (ctx: ConnectContext): HermesEvents => {
 }
 
 // Codex's hook events as setup writes them (scripts/codex-local.ts): the worker command for each event the
-// board reads, and the plan list on the update_plan tool. Codex runs a hook through PowerShell on Windows.
-const codexWorkerEvents = (ctx: ConnectContext): Array<[string, string, string?]> => {
+// board reads, and the plan list on the update_plan tool. Codex runs a hook through PowerShell on Windows,
+// here always PowerShell's encoded launch, so the command depends on nothing but the paths and the Node,
+// and the trust check before a connect (`codexObservation`) can write the same one. The reporter stays
+// after the worker on the events it had, so every turn still reaches the inbox and is summed up into the
+// block it was summed into before the upgrade (#1838).
+const codexWorkerEvents = (ctx: ConnectContext): Array<[string, string[], string?]> => {
   const folder = ctx.script.replace(/[\\/][^\\/]*$/, '')
   const progress = ctx.progress ?? [folder, 'progress.md'].join(ctx.sep)
   const worker = [folder, HOOK_WORKER].join(ctx.sep)
@@ -670,10 +679,14 @@ const codexWorkerEvents = (ctx: ConnectContext): Array<[string, string, string?]
   }
   const command = (event: string): string => {
     const argv = hookCommandArgs(ctx.node ?? 'node', ctx.home, 'codex', worker, progress, event)
-    return ctx.isWindows ? windowsHookCommand(argv, quote, ctx.antigravityNode) : argv.map(shellQuote).join(' ')
+    return ctx.isWindows ? windowsHookCommand(argv, quote) : argv.map(shellQuote).join(' ')
   }
+  const reporters: Record<string, 'turn' | 'end' | 'prompt'> = { Stop: 'turn', SessionEnd: 'end', UserPromptSubmit: 'prompt' }
   const plan = planEvents.codex!
-  return [...codexEvents.map(event => [event, command(event)] as [string, string]), [plan.event, command(plan.event), plan.matcher]]
+  return [
+    ...codexEvents.map(event => [event, [command(event), ...(reporters[event] === undefined ? [] : [reportCommand(ctx.script, 'codex', reporters[event], ctx.isWindows)])]] as [string, string[]]),
+    [plan.event, [command(plan.event)], plan.matcher],
+  ]
 }
 
 export const agentHooks = (ctx: ConnectContext): AgentHook[] => {
@@ -691,10 +704,11 @@ export const agentHooks = (ctx: ConnectContext): AgentHook[] => {
       dir: ctx.codexHome,
       file: [ctx.codexHome, 'hooks.json'].join(ctx.sep),
       // With the board script beside it, every event runs the hook worker, as setup's do, so a turn
-      // start hands a queued board message over (#1838); without one, the reporter alone.
+      // start hands a queued board message over (#1838), and the reporter still runs after it on its
+      // three events; without one, the reporter alone.
       edit: jsonEdit(config => ctx.board === undefined
         ? withGroupedHook(withGroupedHook(withGroupedHook(config, 'Stop', turn('codex'), { timeout: hostHookTimeout('codex', 'Stop') }), 'SessionEnd', end('codex'), { timeout: hostHookTimeout('codex', 'SessionEnd') }), 'UserPromptSubmit', prompt('codex'), { timeout: hostHookTimeout('codex', 'UserPromptSubmit') })
-        : codexWorkerEvents(ctx).reduce((next, [event, command, matcher]) => withGroupedHook(next, event, command, { timeout: hostHookTimeout('codex', event) }, matcher), config),
+        : codexWorkerEvents(ctx).reduce((next, [event, commands, matcher]) => withGroupedHook(next, event, commands, { timeout: hostHookTimeout('codex', event) }, matcher), config),
         true,
       ),
     },

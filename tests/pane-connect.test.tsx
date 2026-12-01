@@ -88,8 +88,10 @@ test('/progress connect hooks the installed agents into the pane once, keeps the
   expect(first.text).toContain('Gemini CLI 的設定檔讀不懂，沒有動它：/home/me/.gemini/settings.json')
   expect(world.files.get('/home/me/.claude/progress-report.sh')).toContain("dir='/home/me/.claude/progress-inbox'")
   const codex = JSON.parse(world.files.get('/home/me/.codex/hooks.json') ?? '{}')
-  expect(codex.hooks.Stop[0].hooks[0]).toEqual({ type: 'command', command: "sh '/home/me/.claude/progress-report.sh' codex turn || true", timeout: 10 })
-  expect(codex.hooks.SessionEnd[0].hooks[0].command).toBe("sh '/home/me/.claude/progress-report.sh' codex end || true")
+  // The hook worker runs first on each Codex event, as setup's does, and the reporter stays after it (#1838).
+  expect(codex.hooks.Stop[0].hooks[0].command).toContain('progress-hook.mjs')
+  expect(codex.hooks.Stop[0].hooks[1]).toEqual({ type: 'command', command: "sh '/home/me/.claude/progress-report.sh' codex turn || true", timeout: 10 })
+  expect(codex.hooks.SessionEnd[0].hooks[1].command).toBe("sh '/home/me/.claude/progress-report.sh' codex end || true")
   expect(world.files.get('/home/me/.codex/AGENTS.md')).toBe(`# Mine\n\nUse tabs.\n\n${section}`)
   expect(world.files.get('/home/me/.gemini/settings.json')).toBe('{ // my comment\n "theme": "dark" }')
 
@@ -250,7 +252,7 @@ test('a session hooks in the agents installed here without /progress connect, an
   await $.session.start({ cwd: '/work/persona_framework', surface: 'terminal', isInteractive: true })
   await settledSetup($, world)
   const codex = JSON.parse(world.files.get('/home/me/.codex/hooks.json') ?? '{}')
-  expect(codex.hooks.Stop[0].hooks[0].command).toBe("sh '/home/me/.claude/progress-report.sh' codex turn || true")
+  expect(codex.hooks.Stop[0].hooks[1].command).toBe("sh '/home/me/.claude/progress-report.sh' codex turn || true")
   expect(world.files.get('/home/me/.claude/progress-report.sh')).toContain("dir='/home/me/.claude/progress-inbox'")
   expect(seen.notified).toHaveLength(1)
   expect(seen.notified[0]).toContain('已自動接上：Codex。重開它們之後，每個回合都會出現在這裡。')
