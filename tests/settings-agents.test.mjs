@@ -177,20 +177,21 @@ test('Settings setup confirmations describe files and hook approval', () => {
 })
 
 test('Settings keeps every agent and caches detection when the Codex hooks check fails', { timeout: 30_000 }, async () => {
-  for (const isExplicit of [false, true]) {
-    const f = fixture()
-    const programs = setupPrograms(f.root, f.env, ['codex'])
-    const executable = nativeCodex(f)
-    const standIn = process.platform === 'win32' ? join(f.root, 'synthetic bin', 'node_modules', '@openai', 'codex', 'bin', 'codex.js') : executable
-    const source = readFileSync(standIn, 'utf8')
-    const hookCheck = "if (message.method === 'hooks/list') {"
-    assert.ok(source.includes(hookCheck))
-    writeFileSync(standIn, source.replace(hookCheck, `if (message.method === 'hooks/list') {
+  // One home and one setup serve both starts: only how the board finds Codex differs between them (#2008).
+  const f = fixture()
+  const programs = setupPrograms(f.root, f.env, ['codex'])
+  const executable = nativeCodex(f)
+  const standIn = process.platform === 'win32' ? join(f.root, 'synthetic bin', 'node_modules', '@openai', 'codex', 'bin', 'codex.js') : executable
+  const source = readFileSync(standIn, 'utf8')
+  const hookCheck = "if (message.method === 'hooks/list') {"
+  assert.ok(source.includes(hookCheck))
+  writeFileSync(standIn, source.replace(hookCheck, `if (message.method === 'hooks/list') {
     process.stdout.write(JSON.stringify({ id: message.id, error: { code: -1, message: 'synthetic hooks failure' } }) + '\\n')
     return
   }
   ${hookCheck}`), { mode: 0o755 })
-    f.local('--codex-setup', '--agent', 'codex', '--apply')
+  f.local('--codex-setup', '--agent', 'codex', '--apply')
+  for (const isExplicit of [false, true]) {
     programs.clear()
     const board = await f.start(...(isExplicit ? ['--codex-bin', executable] : []))
     try {
@@ -664,21 +665,25 @@ test('Settings keeps phone agent rows read only and uses wrapping lists with 48 
 
 // A held settings lock: the local page names its full path, a phone on the network only its file name
 // (the page's path-privacy rule; codex_166 finding 6). The held lock stays as it was.
+// A refused save waits out the whole lock wait (2 s, scripts/settings-file.ts) and holds its board while it waits, so the
+// local page and the phone each ask a board of their own at the same time: one wait instead of two back to back (#2008).
 test('a held settings lock names its full path on the local page and only its file name on the network page (#1276)', { timeout: 30_000 }, async () => {
-  const f = fixture(true)
-  const lock = join(realpathSync.native(f.data), 'progress-settings.json.agent-board.lock')
-  writeFileSync(lock, 'synthetic held lock\n')
-  const board = await f.start()
+  const [home, network] = [fixture(), fixture(true)]
+  const lockOf = f => join(realpathSync.native(f.data), 'progress-settings.json.agent-board.lock')
+  for (const f of [home, network]) writeFileSync(lockOf(f), 'synthetic held lock\n')
+  const [board, lanBoard] = await Promise.all([home.start(), network.start()])
   try {
-    const local = await board.call('POST', '/api/style', { style: 'blue' })
-    assert.equal(local.status, 409, local.text)
-    assert.equal(local.json().note, EN.settingsLocked(lock))
-    const opened = await board.call('POST', '/api/lan', { address: '192.168.42.2' })
+    const opened = await lanBoard.call('POST', '/api/lan', { address: '192.168.42.2' })
     assert.equal(opened.status, 200, opened.text)
-    const phone = await transport(new URL(opened.json().url), 'POST', '/api/style', { style: 'blue' })
+    const [local, phone] = await Promise.all([
+      board.call('POST', '/api/style', { style: 'blue' }),
+      transport(new URL(opened.json().url), 'POST', '/api/style', { style: 'blue' }),
+    ])
+    assert.equal(local.status, 409, local.text)
+    assert.equal(local.json().note, EN.settingsLocked(lockOf(home)))
     assert.equal(phone.status, 409, phone.text)
     assert.equal(phone.json().note, EN.settingsLocked('progress-settings.json.agent-board.lock'))
-    assert.ok(!phone.text.includes(f.data), 'the network page never shows the data folder')
-    assert.equal(readFileSync(lock, 'utf8'), 'synthetic held lock\n')
-  } finally { await board.close() }
+    assert.ok(!phone.text.includes(network.data), 'the network page never shows the data folder')
+    for (const f of [home, network]) assert.equal(readFileSync(lockOf(f), 'utf8'), 'synthetic held lock\n')
+  } finally { await Promise.all([board.close(), lanBoard.close()]) }
 })
