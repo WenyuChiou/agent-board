@@ -734,12 +734,15 @@ test('agy hold that reaches its cap says it ended, then takes an answer sent whi
 test('agy hold near the hook deadline stops waiting while it still has time to say it ended and look once more', () => fixture('antigravity-cli', async f => {
   f.say('Blue or green?')
   f.writeWaitingBlock()
-  // A slow board answers each look 240 ms late. The board answers the hold's first two looks (the page check and the hold's
-  // first word) so that its wait starts at `loopAt`, wherever in the first 500 ms after its input the hook starts. Its cap is
-  // then 1000 ms before the hook deadline and 1990 ms into the wait: the fifth round, where a look at the board would no
-  // longer leave time to say it ended and look once more.
+  // The hook's deadline is set when it is spawned, so the test fixes when the hold's wait starts: at `loopAt`. The hook starts
+  // its work at `stdinAt`, 200 ms before, and the board keeps its answer to the hold's first word until `loopAt`. The hold
+  // does not use that answer, so one a busy computer sends late only starts the wait later. The page check, whose answer
+  // starts the hold, is answered at once: kept for up to 240 of the 250 ms the hold waits for it, it came too late on a busy
+  // runner and no hold started (#2087). The cap is then 1000 ms before the hook deadline and 1990 ms into the wait: the fifth
+  // round, where a look at the board would no longer leave time to say it ended and look once more. A slow board answers
+  // the hold's last word 240 ms late.
   const stdinAt = Date.now() + 1500
-  const loopAt = stdinAt + 500
+  const loopAt = stdinAt + 200
   const deadline = loopAt + 2990
   let srv
   let firstLookAt = null
@@ -748,20 +751,21 @@ test('agy hold near the hook deadline stops waiting while it still has time to s
     onHoldEnd: () => { endAt = Date.now(); srv.queueReply('msg-at-deadline', 'Green at the deadline') },
     pingAt: headers => {
       const now = Date.now()
-      const clamp = at => Math.min(now + 240, Math.max(now, at))
-      if (firstLookAt === null && headers['x-board-hold'] === undefined) return clamp(loopAt - 240)
-      if (firstLookAt === null && headers['x-board-hold-end'] === undefined) { firstLookAt = now; return clamp(loopAt) }
+      if (headers['x-board-hold'] === undefined) return undefined
+      if (firstLookAt === null && headers['x-board-hold-end'] === undefined) { firstLookAt = now; return Math.min(now + 200, Math.max(now, loopAt)) }
       return now + 240
     },
   })
   const res = await f.spawnAsync('StopWait', {}, { deadline, stdinAt })
   assert.equal(res.status, 0, res.stderr)
-  // The case holds only if the wait started at `loopAt` and reached its fifth round: the hold's first word came in time,
-  // and its fourth poll in the wait was done before the cap.
-  assert.ok(firstLookAt !== null && firstLookAt <= loopAt, `hold's first look at ${firstLookAt === null ? 'none' : firstLookAt - loopAt} ms from loopAt`)
+  // The case holds only if the hold started and its wait reached its fifth round. The times are read from the hold's first
+  // look as the board saw it, not from when the hook was spawned: its fourth poll in the wait was done before the cap.
+  assert.ok(firstLookAt !== null, `no hold: ${srv.pingCount} looks at the board, ${srv.mailboxTurnCalls.length} at the mailbox`)
   assert.ok(endAt !== null)
-  const waitPolls = srv.mailboxTurnCalls.filter(one => one.at > loopAt && one.at < endAt)
-  assert.ok(waitPolls.length >= 4 && waitPolls[3].at < deadline - 1000, `fourth poll in the wait at ${waitPolls[3] === undefined ? 'none' : waitPolls[3].at - (deadline - 1000)} ms from the cap`)
+  const waitPolls = srv.mailboxTurnCalls.filter(one => one.at > firstLookAt && one.at < endAt)
+  assert.ok(waitPolls.length >= 4 && waitPolls[3].at < deadline - 1000, `fourth poll in the wait at ${waitPolls[3] === undefined ? 'none' : waitPolls[3].at - (deadline - 1000)} ms from the cap, the hold's first look at ${firstLookAt - loopAt} ms from loopAt`)
+  // The fifth round ended the wait instead of looking: the board heard the page check, the hold's first word and its last.
+  assert.equal(srv.pingCount, 3, 'no look at the board in the wait')
   assert.equal(srv.pingEnds.filter(one => one === '1').length, 1)
   // The answer the board stamped `now` before it read the end is handed over in this turn, slow looks and all.
   const out = JSON.parse(res.stdout.trim() || '{}')
