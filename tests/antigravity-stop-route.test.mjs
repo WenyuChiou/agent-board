@@ -177,8 +177,11 @@ const fixture = async (folder, fn) => {
               const out = tsMod.mailboxAction(store, action, body, Date.now())
               store = out.state
               if (action === 'mailbox-turn') mailboxTurnCalls.push({ at: Date.now(), hasMessage: out.result.message !== null })
-              // A board that did what was asked but whose answer is lost on the way back.
+              // A board that did what was asked but whose answer does not reach the hook: an error answer, the connection cut
+              // (`cut`), or no answer at all until the hook's request times out (`silent`).
               const lost = opts.onApplied?.(action, count, body)
+              if (lost === 'cut') return void req.socket.destroy()
+              if (lost === 'silent') return
               if (lost) {
                 res.writeHead(lost.status, { 'content-type': 'application/json' })
                 return res.end(JSON.stringify(lost.body))
@@ -218,7 +221,7 @@ const fixture = async (folder, fn) => {
     await fn({ home, root, script, progress, directory, transcript, env, call, spawnAsync, seed, state, one, writeWaitingBlock, say, append, startStandInServer, stopTurn, dropConversation, agyLog, logLine, cancelInLog, sendNowInLog })
   } finally {
     for (const child of children) { try { child.kill('SIGKILL') } catch {} }
-    for (const server of servers) { try { await new Promise(resolve => server.close(resolve)) } catch {} }
+    for (const server of servers) { try { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)) } catch {} }
     try { rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 }) } catch {}
   }
 }
@@ -793,6 +796,24 @@ test('agy hold step: a poll\'s budget leaves the end its time', () => {
   assert.deepEqual(tsMod.stopWaitStep(5, true, 9101, 10_000), { do: 'end' })
 })
 
+// The give-back's tries (#2045): a try after the first waits 150 ms, and each keeps back the time the hold must still have
+// after it: the end ping's 350 ms while the hold looks, else nothing.
+test('agy give-back: after a failed try with 925 ms left while the hold looks, it tries again and leaves the end ping its time', () => {
+  assert.equal(delivery.giveBackTry(1, 9075, 10_000, 350), 425)
+  assert.equal(delivery.giveBackTry(1, 9500, 10_000, 350), null)
+})
+
+test('agy give-back: its first try while the hold looks keeps the end ping its time', () => {
+  assert.equal(delivery.giveBackTry(0, 9400, 10_000, 350), 250)
+  assert.equal(delivery.giveBackTry(0, 9700, 10_000, 350), null)
+})
+
+test('agy give-back: before the hold looks, or once it said it ended, it may use the hook\'s time to its end', () => {
+  assert.equal(delivery.giveBackTry(1, 9800, 10_000, 0), 50)
+  assert.equal(delivery.giveBackTry(0, 7000, 10_000, 0), 1500)
+  assert.equal(delivery.giveBackTry(0, 10_000, 10_000, 0), null)
+})
+
 // A simulated clock: the wait starts at 0, a look takes 480 ms (a slow board), a poll 10 ms, the end ping 240 ms; the board
 // stamps an answer `now` just before it reads the end, so only the poll after the end finds it.
 const simulatedHold = ({ deadline, isPageGone = false, answerAtPoll = 0, stallAfterPoll = 0, questionMs = 0, goneAfterPoll = 0 }) => {
@@ -1029,6 +1050,21 @@ test('agy hold does not start when no database of the conversation is found, so 
   assert.equal(srv.pingCount, 0)
 }))
 
+// The hook's first look runs before the database is checked, so with agy's log there the log alone decides, as on main.
+test('agy hook hands over an answer queued before the turn ended when no database of the conversation is found and agy logged nothing of the turn', () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  f.dropConversation()
+  const srv = await f.startStandInServer(100)
+  srv.queueReply('msg-no-database', 'Blue with no database')
+  const res = await f.spawnAsync('StopWait', {}, { deadlineMs: 4000 })
+  assert.equal(res.status, 0, res.stderr)
+  const out = JSON.parse(res.stdout.trim())
+  assert.equal(out.decision, 'continue')
+  assert.match(out.reason, /Blue with no database/)
+  assert.equal(srv.pingCount, 0)
+}))
+
 test("agy hold does not start when agy's log is not found, so it cannot miss a cancel or sent text", () => fixture('antigravity-cli', async f => {
   f.say('Blue or green?')
   f.writeWaitingBlock()
@@ -1198,7 +1234,7 @@ test('agy hold keeps giving an answer back until the board takes it, while the h
   assert.equal(srv.storeState().messages.find(one => one.id === 'msg-release-sixth').status, 'queued')
 }))
 
-test('agy hold gives an answer back again when the board took its first give-back but the answer to it was lost', () => fixture('antigravity-cli', async f => {
+test('agy hold gives an answer back again when the board took its first give-back but answered it with an error', () => fixture('antigravity-cli', async f => {
   f.say('Blue or green?')
   f.writeWaitingBlock()
   let srv
@@ -1209,7 +1245,7 @@ test('agy hold gives an answer back again when the board took its first give-bac
       if (action === 'mailbox-turn' && !isStopped && srv.storeState().messages.some(one => one.status === 'queued')) { isStopped = true; f.cancelInLog() }
       return null
     },
-    // The board gives the answer back, then its reply to the hold is lost.
+    // The board gives the answer back, then answers the hold with an error.
     onApplied: (action, count) => {
       if (action !== 'mailbox-release') return null
       releases = count
@@ -1225,6 +1261,70 @@ test('agy hold gives an answer back again when the board took its first give-bac
   assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
   assert.equal(releases, 2)
   assert.equal(srv.storeState().messages.find(one => one.id === 'msg-release-reply-lost').status, 'queued')
+}))
+
+// The board gives the answer back, then the connection to the hold is cut before its answer (#2045).
+test('agy hold gives an answer back again when the board took its first give-back but the connection was cut before its answer', () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  let srv
+  let isStopped = false
+  let releases = 0
+  srv = await f.startStandInServer(100, {
+    onAction: action => {
+      if (action === 'mailbox-turn' && !isStopped && srv.storeState().messages.some(one => one.status === 'queued')) { isStopped = true; f.cancelInLog() }
+      return null
+    },
+    onApplied: (action, count) => {
+      if (action !== 'mailbox-release') return null
+      releases = count
+      return count === 1 ? 'cut' : null
+    },
+  })
+  const pending = f.spawnAsync('StopWait', {}, { deadlineMs: 9000 })
+  await waitFor(() => srv.pingHolds.some(one => one !== undefined))
+  srv.queueReply('msg-release-cut', 'Blue given back, reply lost')
+  const res = await pending
+  assert.equal(res.status, 0, res.stderr)
+  assert.ok(isStopped)
+  assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
+  assert.equal(releases, 2)
+  const kept = srv.storeState().messages.filter(one => one.id === 'msg-release-cut')
+  assert.equal(kept.length, 1)
+  assert.equal(kept[0].status, 'queued')
+  assert.notEqual(kept[0].error, 'HOLDER_LOST')
+}))
+
+// The board gives the answer back and never answers; the hook's own timer ends that request, at most 1.5 s later (#2045).
+test("agy hold gives an answer back again when the board took its first give-back but never answered before the hook's request timed out", () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  let srv
+  let isStopped = false
+  let releases = 0
+  srv = await f.startStandInServer(100, {
+    onAction: action => {
+      if (action === 'mailbox-turn' && !isStopped && srv.storeState().messages.some(one => one.status === 'queued')) { isStopped = true; f.cancelInLog() }
+      return null
+    },
+    onApplied: (action, count) => {
+      if (action !== 'mailbox-release') return null
+      releases = count
+      return count === 1 ? 'silent' : null
+    },
+  })
+  const pending = f.spawnAsync('StopWait', {}, { deadlineMs: 12000 })
+  await waitFor(() => srv.pingHolds.some(one => one !== undefined))
+  srv.queueReply('msg-release-silent', 'Blue given back, reply lost')
+  const res = await pending
+  assert.equal(res.status, 0, res.stderr)
+  assert.ok(isStopped)
+  assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
+  assert.equal(releases, 2)
+  const kept = srv.storeState().messages.filter(one => one.id === 'msg-release-silent')
+  assert.equal(kept.length, 1)
+  assert.equal(kept[0].status, 'queued')
+  assert.notEqual(kept[0].error, 'HOLDER_LOST')
 }))
 
 test("agy hold gives back an answer queued before the turn ended when agy logs more than one look reads as the hook claims it", () => fixture('antigravity-cli', async f => {
