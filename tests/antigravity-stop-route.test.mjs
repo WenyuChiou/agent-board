@@ -1121,6 +1121,29 @@ test("agy hold gives back an answer queued before the turn ended when agy's log 
   assert.equal(srv.pingCount, 0)
 }))
 
+test("agy hold does not start when agy's log says the person sent their own text into the turn (alt+m) during the hook's first look, so a later answer waits for the next turn", () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  let isSent = false
+  const srv = await f.startStandInServer(100, {
+    // alt+m while the hook's first look at the mailbox waits for the board: agy's database does not change.
+    onAction: action => {
+      if (action === 'mailbox-turn' && !isSent) { isSent = true; f.sendNowInLog() }
+      return null
+    },
+  })
+  const pending = f.spawnAsync('StopWait', {}, { deadlineMs: 6000 })
+  await waitFor(() => isSent)
+  await new Promise(done => setTimeout(done, 300))
+  srv.queueReply('msg-after-early-send', 'Blue after an early alt+m')
+  const res = await pending
+  assert.equal(res.status, 0, res.stderr)
+  assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
+  assert.equal(srv.storeState().messages.find(one => one.id === 'msg-after-early-send').status, 'queued')
+  assert.ok(srv.mailboxTurnCalls.every(one => !one.hasMessage))
+  assert.ok(srv.pingHolds.every(one => one === undefined), 'the hold never told the board it was looking')
+}))
+
 test("agy hold reads only a whole line in agy's form that names exactly its own conversation", () => fixture('antigravity-cli', async f => {
   f.say('Blue or green?')
   f.writeWaitingBlock()
