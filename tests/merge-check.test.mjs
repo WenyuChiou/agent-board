@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -34,8 +34,11 @@ const commitFile = async (cwd, name, text, message) => {
 }
 
 // A bare remote, a clone, a base commit on main, a PR branch as refs/pull/1/head, then main moves.
-const setup = async ({ onPr, onMain }) => {
-  const base = await mkdtemp(join(tmpdir(), 'ab-merge-test-'))
+// Built once per shape and copied for each test: on Windows each of its ~18 git commands (a clone, three pushes) costs
+// a process start, and building it anew made up about half of every test's time (#2007).
+const built = new Map()
+const build = async ({ onPr, onMain }) => {
+  const base = await mkdtemp(join(fixtureDir, 'template-'))
   const remote = join(base, 'remote.git')
   const clone = join(base, 'clone')
   git(base, 'init', '--bare', '-b', 'main', remote)
@@ -50,7 +53,17 @@ const setup = async ({ onPr, onMain }) => {
   const moved = await onMain(clone)
   git(clone, 'push', 'origin', 'main')
   git(clone, 'checkout', '--detach')
-  return { base, clone, baseSha, head, moved }
+  return { base, baseSha, head, moved }
+}
+const setup = async shape => {
+  if (!built.has(shape)) built.set(shape, await build(shape))
+  const template = built.get(shape)
+  const base = await mkdtemp(join(tmpdir(), 'ab-merge-test-'))
+  cpSync(template.base, base, { recursive: true })
+  const clone = join(base, 'clone')
+  // The copy's origin still names the template's remote; each test pushes and fetches only its own.
+  git(clone, 'remote', 'set-url', 'origin', join(base, 'remote.git'))
+  return { base, clone, baseSha: template.baseSha, head: template.head, moved: template.moved }
 }
 
 const assertClean = clone => {
@@ -74,6 +87,10 @@ const passesWhenBoth = { label: 'merged tree', command: process.execPath, args: 
 const addFiles = {
   onPr: clone => commitFile(clone, 'h.txt', 'h\n', 'pr adds h'),
   onMain: clone => commitFile(clone, 'm.txt', 'm\n', 'main adds m'),
+}
+const conflict = {
+  onPr: clone => commitFile(clone, 'a.txt', 'one\nPR\nthree\n', 'pr edits a'),
+  onMain: clone => commitFile(clone, 'a.txt', 'one\nMAIN\nthree\n', 'main edits a'),
 }
 
 test('a head and a main that each pass alone fail together on the latest main', async () => {
@@ -101,10 +118,7 @@ test('a head and a main that each pass alone fail together on the latest main', 
 })
 
 test('a conflict with main names the file and leaves nothing behind', async () => {
-  const s = await setup({
-    onPr: clone => commitFile(clone, 'a.txt', 'one\nPR\nthree\n', 'pr edits a'),
-    onMain: clone => commitFile(clone, 'a.txt', 'one\nMAIN\nthree\n', 'main edits a'),
-  })
+  const s = await setup(conflict)
   try {
     const result = runMergeCheck({ run: bare, pr: 1, head: s.head, cwd: s.clone, checks: [failsWhenBoth], log: () => {} })
     assert.equal(result.ok, false)
@@ -372,11 +386,6 @@ const hostileConfig = () => {
   const env = { ...process.env, GIT_CONFIG_GLOBAL: file, GIT_CONFIG_NOSYSTEM: '1' }
   // Code that ignores the env option still runs under the hostile config through this wrapper's default.
   return { env, run: (command, args, options) => spawnSync(command, args, { ...options, env: options.env ?? env }) }
-}
-
-const conflict = {
-  onPr: clone => commitFile(clone, 'a.txt', 'one\nPR\nthree\n', 'pr edits a'),
-  onMain: clone => commitFile(clone, 'a.txt', 'one\nMAIN\nthree\n', 'main edits a'),
 }
 
 test('a hostile global git config does not stop a clean merge from passing', async () => {
