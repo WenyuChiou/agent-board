@@ -262,9 +262,11 @@ export const readCodexClients = () => process.platform === 'win32' ? readWindows
 // cannot be read; a helper that exits during a read is replaced once and asked again; a helper that cannot start sends this read
 // and every later one to a new PowerShell, as before. A helper that was stopped or replaced is never heard again, so its late
 // answer or exit changes nothing. close() stops the helper and every read after it is refused. Linux and macOS read as before.
-// `start` is how a helper is started (`spawn`); a test passes its own to reach the helper's process.
+// `start` is how a helper is started (`spawn`) and `after` schedules a read's limit timer (`setTimeout`); a test passes
+// its own to reach the helper's process or trip a read's limit after a slow start.
 const helperArgs = ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', '-']
-export const createCodexClientsReader = ({ platform = process.platform, shell = windowsShell(), args = helperArgs, limitMs = CLIENTS_LIMIT_MS, fallback = readWindowsClients, native = readCodexClients, start = spawn } = {}) => {
+const defaultAfter = (run, ms) => { const timer = setTimeout(run, ms); timer.unref?.(); return () => clearTimeout(timer) }
+export const createCodexClientsReader = ({ platform = process.platform, shell = windowsShell(), args = helperArgs, limitMs = CLIENTS_LIMIT_MS, fallback = readWindowsClients, native = readCodexClients, start = spawn, after = defaultAfter } = {}) => {
   // `onSend` is told when this read's query goes out, after the reads before it: a caller's limit counts from there.
   const sendOf = options => { try { options?.onSend?.() } catch { /* The caller's own. */ } }
   if (platform !== 'win32') return { read: (why, options) => Promise.resolve().then(() => { sendOf(options); return native() }), close: () => undefined }
@@ -299,27 +301,27 @@ export const createCodexClientsReader = ({ platform = process.platform, shell = 
     one.wait?.died()
   }
   const ask = (one, marker) => new Promise((done, fail) => {
-    const timer = setTimeout(() => { one.wait = null; hold(one, false); stop(one); fail(new Error('CLIENTS_TIMEOUT')) }, limitMs)
-    timer.unref?.()
-    const end = () => { clearTimeout(timer); one.wait = null; hold(one, false) }
+    let isDone = false, cancelLimit = null
+    const end = () => { if (isDone) return false; isDone = true; cancelLimit?.(); one.wait = null; hold(one, false); return true }
     one.wait = {
       check: () => {
         const lines = one.out.split(/\r?\n/)
         const at = lines.indexOf(marker)
         if (at < 0) return
-        end()
+        if (!end()) return
         one.out = lines.slice(at + 1).join('\n')
         const answer = lines.slice(0, at)
         if (answer.some(line => line.startsWith('AB_ERR|'))) { fail(new Error('CLIENTS_UNREADABLE')); return }
         try { done(parseWindowsClients(answer.join('\n'))) } catch (odd) { fail(odd) }
       },
-      died: () => { end(); fail(Object.assign(new Error('CLIENTS_HELPER_EXITED'), { isExit: true })) },
-      closed: () => { end(); fail(new Error('CLIENTS_CLOSED')) },
+      died: () => { if (end()) fail(Object.assign(new Error('CLIENTS_HELPER_EXITED'), { isExit: true })) },
+      closed: () => { if (end()) fail(new Error('CLIENTS_CLOSED')) },
     }
     one.out = ''
     hold(one, true)
     // A query whose Get-CimInstance fails still ends with its marker, after an AB_ERR line.
     one.child.stdin.write(`try { ${WINDOWS_QUERY} } catch { 'AB_ERR|' + $_ }; '${marker}'\n`)
+    if (!isDone) cancelLimit = after(() => { if (end()) { stop(one); fail(new Error('CLIENTS_TIMEOUT')) } }, limitMs)
   })
   const readOnce = async options => {
     if (isClosed) throw new Error('CLIENTS_CLOSED')
