@@ -671,7 +671,14 @@ test('a held settings lock names its full path on the local page and only its fi
   const [home, network] = [fixture(), fixture(true)]
   const lockOf = f => join(realpathSync.native(f.data), 'progress-settings.json.agent-board.lock')
   for (const f of [home, network]) writeFileSync(lockOf(f), 'synthetic held lock\n')
-  const [board, lanBoard] = await Promise.all([home.start(), network.start()])
+  // A board that started is closed even when the other did not, so no child outlives the test.
+  const started = await Promise.allSettled([home.start(), network.start()])
+  const failed = started.find(one => one.status === 'rejected')
+  if (failed) {
+    await Promise.all(started.filter(one => one.status === 'fulfilled').map(one => one.value.close()))
+    throw failed.reason
+  }
+  const [board, lanBoard] = started.map(one => one.value)
   try {
     const opened = await lanBoard.call('POST', '/api/lan', { address: '192.168.42.2' })
     assert.equal(opened.status, 200, opened.text)
