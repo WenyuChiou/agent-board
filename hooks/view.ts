@@ -10,13 +10,14 @@ import { isLifecycleStep } from './codex'
 import { isWorkDone } from './lifecycle-steps'
 import { recordStepWords } from './digest'
 import { ciWords, prWords } from './github'
-import { doingTask, fallbackTitle, isAnswered, waitsOnYou } from './mirror'
+import { doingTask, fallbackTitle, isAnswered, questionToken, waitsOnYou } from './mirror'
 import type { Tone } from './palette'
 import { countSteps, currentStepIndex, doneKey, FUTURE_SKEW_MS, futureTimeKey, isHereProject, isMarksComplete, isMaybeClosed, isStopped, isTaskComplete, observedTime, parseProgress, RESUME, STALE_MS, validOptions } from './parse'
 import { cellsOf } from './progress-bar'
 import type { Cell } from './progress-bar'
 import { sha256 } from './sha256'
-import { inboxQuestionOrigin, observeQuestions, partsKey2, partsKey3, pendingQuestionSlot, questionScope, questionScopes, questionSlot, questionWords, sourceOptions, sourceSnapshot } from './questions'
+import { splitStepText } from './step-words'
+import { emptyQuestions, inboxQuestionOrigin, observeQuestions, partsKey2, partsKey3, pendingQuestionSlot, questionScope, questionScopes, questionSlot, questionWords, sourceOptions, sourceSnapshot } from './questions'
 import type { QuestionLedger, QuestionProofs } from './questions'
 import { questionAge } from './question-aging'
 import { identity, isSilenceTask, isWorkingTask } from './grouping'
@@ -360,10 +361,7 @@ const dueLabel = (days: number, s: Strings): { left: string; tone: Tone } => {
 }
 
 // `推薦信 — 等教授回覆` is the step 推薦信 with the note 等教授回覆.
-export const splitNote = (text: string): { text: string; note: string } => {
-  const at = text.indexOf(' — ')
-  return at < 0 ? { text, note: '' } : { text: text.slice(0, at).trim(), note: text.slice(at + 3).trim() }
-}
+export const splitNote = (text: string): { text: string; note: string } => splitStepText(text)
 
 const DUE_WORDS = /(?:截止|\bdue)[:：\s]*(?:\d{4}[-/])?\d{1,2}[-/]\d{1,2}/gi
 // A block's background note, in any language the pane writes: 背景： / Context: / Background:
@@ -684,9 +682,15 @@ const ownWaiting = (mine: ProgressMirror, stable?: Readonly<Record<string, strin
         ask: task.ask ?? undefined,
         // A list the task gave and the board refuses is its own state: `askOf` then offers no
         // answer buttons, neither choices nor a yes and no read from the question's words (#1277).
-        options: (task.options ?? []).length > 0 ? optionsGiven(validOptions(task.options)) : undefined,
+        // An explicitly refused list routes through the same refusal, so the gate never falls
+        // through to a wait action for a refused "Wait for…" subject (#1500).
+        options: task.optionsRefused === true ? optionsGiven([]) : (task.options ?? []).length > 0 ? optionsGiven(validOptions(task.options)) : undefined,
         command: task.command ?? undefined,
         link: task.link ?? undefined,
+        // Choices guessed from the task's own words, bound to them: without the binding the
+        // question gets the reply box, never buttons read from its words (#1500).
+        guessed: task.guessed,
+        producer: questionToken(task),
       }),
       ...(task.native === undefined ? {} : { native: task.native }),
       where: 'here' as const,
@@ -963,6 +967,12 @@ export const buildView = (
   const marked = new Set(proofs === null ? [] : observed?.marked ?? answered)
   const records = observed?.ledger.records ?? []
   const recordsById = new Map(records.map(record => [record.id, record]))
+  // Bindings only: with no saved ledger, one more pass over an empty one supplies the guessed
+  // bindings the ask sites read, and nothing else reads it — keys, counts and the hidden list
+  // keep the ledger-less shape they always had, keyed by the block's own words (#1500).
+  const bound = observed ?? observe(emptyQuestions(), observeProjects, mine, answered, now, false, 'preview', proofs ?? { retired: [], consumed: [] }, pending, [], frozen)
+  const boundById = new Map(bound.ledger.records.map(record => [record.id, record]))
+  const guessedFor = (key: string | undefined) => key === undefined ? undefined : (recordsById.get(key) ?? boundById.get(key))?.guessed
   if (counts !== undefined) counts.indexRecords += records.length
   // The frozen-scope lookup, built once: filtering the whole ledger for every frozen task
   // rescanned the ledger once per task (#192). Scope, like the other record keys, never
@@ -1214,7 +1224,7 @@ export const buildView = (
           ...(lastActive === undefined ? {} : { at: lastActive }),
           dir: effectiveDir,
           ...(taskSteps !== undefined && taskSteps.length > 0 ? { steps: taskSteps } : {}),
-          ...askOf(parts.text, parts.note, step.options === undefined ? undefined : { options: optionsGiven(validOptions(step.options)) }),
+          ...askOf(parts.text, parts.note, step.options === undefined ? { guessed: guessedFor(bound.keys[slotAt(index)]), producer: step.questionToken ?? '' } : { options: optionsGiven(validOptions(step.options)) }),
           ...(step.native === undefined ? {} : { native: step.native }),
           where: isManual ? 'manual' : 'other',
           agent: agentOf(task),
@@ -1269,7 +1279,7 @@ export const buildView = (
             const item: WaitingItem = {
               key: `${key}::twin-${loserAuto.session}-${index}`, project: name, task: title, context, ...parts, when: loserWhen,
               ...(loserLastActive === undefined ? {} : { at: loserLastActive }), dir: effectiveDir,
-              ...askOf(parts.text, parts.note, step.options === undefined ? undefined : { options: optionsGiven(validOptions(step.options)) }),
+              ...askOf(parts.text, parts.note, step.options === undefined ? { guessed: guessedFor(isLoserFrozen ? undefined : bound.keys[questionSlot(loserScope, index)]), producer: step.questionToken ?? '' } : { options: optionsGiven(validOptions(step.options)) }),
               ...(step.native === undefined ? {} : { native: step.native }), where: 'other', agent: agentOf(task),
               session: loserAuto.agent !== 'claude' && loserAuto.resume !== null ? sessionName(loserAuto.resume) : loserAuto.session,
               sessionId: winnerAuto.resume ?? (winnerAuto.agent === 'claude' && RESUME.test(winnerAuto.session) ? winnerAuto.session : null),
@@ -1515,8 +1525,11 @@ export const buildView = (
     if (id === undefined || waiting.some(item => item.questionId === id)) return []
     const parts = splitNote(turn.text)
     // The list or refusal its block gave stays with the question after the block is gone (#1630).
-    const kept = observed?.ledger.records.find(record => record.id === id)?.options
-    return [{ key: `inbox::${id}`, questionId: id, dir: turn.dir ?? null, project: turn.project, task: '', context: '', ...parts, when: '', at: turn.at, ...askOf(parts.text, parts.note, kept === undefined ? undefined : { options: optionsGiven(validOptions(kept)) }), where: 'other' as const, agent: turn.agent, session: turn.id ?? '', sessionId: null, resumeVia: null, reopen: null, hideKey: id, step: null, target: null }]
+    // Without one, only a guessed binding the ledger holds for these exact words offers buttons;
+    // a first-seen inbox turn gets the reply box (#1500).
+    const keptRecord = observed?.ledger.records.find(record => record.id === id)
+    const kept = keptRecord?.options
+    return [{ key: `inbox::${id}`, questionId: id, dir: turn.dir ?? null, project: turn.project, task: '', context: '', ...parts, when: '', at: turn.at, ...askOf(parts.text, parts.note, kept === undefined ? { guessed: keptRecord?.guessed } : { options: optionsGiven(validOptions(kept)) }), where: 'other' as const, agent: turn.agent, session: turn.id ?? '', sessionId: null, resumeVia: null, reopen: null, hideKey: id, step: null, target: null }]
   })
   const isRepliedMine = mine !== null && mine.replied !== undefined && Number.isFinite(mine.replied) && (mine.updated === null || mine.replied >= (mine.updated ?? 0))
   const own = mine === null || mine.isRun === true ? [] : ownWaiting(mine, observed?.keys, scopeOf(mine.project, mine.agent || 'claude', shortId(mine.sessionId), mine.resume ?? (mine.sessionId.length > 8 ? mine.sessionId : null))).flatMap(item => {
@@ -1596,7 +1609,7 @@ export const buildView = (
     const stage = rowStopped ? 'older' : age.stage
     // An inbox turn carries no list, so its card reads the one its block gave (#1630); any other source reads its own.
     const retainedOptions = sourceOptions(source, record.occurrence) ?? (source.kind !== 'inbox' || record.options === undefined ? undefined : validOptions(record.options) ?? [])
-    const item: WaitingItem = { key: `retained::${record.id}`, questionId: record.id, dir: recordFolder(record) ?? saved?.auto?.dir ?? null, ageStage: stage, project: source.project, task: source.task, context: source.context, ...parts, when: age.age === null ? s.questionAgeUnknown : relativeTime(record.firstObserved, now, s), at: record.firstObserved, ...askOf(parts.text, parts.note, retainedOptions === undefined ? undefined : { options: optionsGiven(retainedOptions) }), where: 'other', agent: agent === 'claude' ? '' : agent, session: source.session, sessionId: null, resumeVia: null, reopen: null, hideKey: record.id, canHide: record.isArchived === true, ...(record.isArchived === true ? { isKept: true as const } : {}), step: null, target: null }
+    const item: WaitingItem = { key: `retained::${record.id}`, questionId: record.id, dir: recordFolder(record) ?? saved?.auto?.dir ?? null, ageStage: stage, project: source.project, task: source.task, context: source.context, ...parts, when: age.age === null ? s.questionAgeUnknown : relativeTime(record.firstObserved, now, s), at: record.firstObserved, ...askOf(parts.text, parts.note, retainedOptions === undefined ? { guessed: record.guessed } : { options: optionsGiven(retainedOptions) }), where: 'other', agent: agent === 'claude' ? '' : agent, session: source.session, sessionId: null, resumeVia: null, reopen: null, hideKey: record.id, canHide: record.isArchived === true, ...(record.isArchived === true ? { isKept: true as const } : {}), step: null, target: null }
     // The inbox file can be gone while its ledger copy still waits for the report.
     // Require the full binding and a newer source clock before moving its Resolve action.
     const origin = replyRows.size > 0 && !rowStopped ? inboxQuestionOrigin(source) : null

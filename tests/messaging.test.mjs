@@ -6708,7 +6708,16 @@ test('an unanswered config/read does not hold the short route while a Codex wind
     const connection = await codexConnection(board)
     assert.equal(await codexSend(board, connection, second.id), 200)
     await unreadable.advance(20_000, { step: 10_000 })
-    assert.deepEqual([codexStarts(second.daemon), (await codexMessage(board, second.id)).status], [0, 'queued'])
+    // The hold for no window is 10 ticks of real time (1 s here), so the board claims the message again about once a second, and
+    // that claim's own look is a thread/read, which ends a step of the clock: the card can be read in the moment of a claim not
+    // yet given back (#2088). Such a claim is unstarted (no error, its start still awaited) and goes back to the queue; any other
+    // state fails at once, and so does a claim that never goes back.
+    const waiting = await waitFor(async () => {
+      const one = await codexMessage(board, second.id)
+      assert.deepEqual([one.status === 'queued' || one.status === 'uncertain' && one.awaitsStart === true, one.error], [true, ''], JSON.stringify([one.status, one.error]))
+      return one.status === 'queued' && one
+    })
+    assert.deepEqual([codexStarts(second.daemon), waiting.status, waiting.claimed], [0, 'queued', 0])
     unlinkSync(muted)
     let at = null
     await unreadable.advance(900_000, { step: 10_000, done: () => { if (codexStarts(second.daemon) > 0) at ??= unreadable.now(); return at !== null } })
