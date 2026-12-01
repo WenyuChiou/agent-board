@@ -316,6 +316,8 @@ const HOUR = 60 * MINUTE
 const DAY = 24 * HOUR
 export const IDLE_MS = 7 * DAY
 export const OLDER_SHOWN = 10
+// Under each project the most recent blocks show; the rest fold under one "+N more" that opens in place (#922).
+export const PROJECT_SHOWN = 5
 
 // A session titled by its folder has its project's name for a title; a row then names it once.
 // Case and the path separator do not make two names (#612). The page's script keeps a copy.
