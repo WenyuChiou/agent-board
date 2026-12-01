@@ -196,8 +196,9 @@ ${gated ? `if (isScript) { const wait = new Int32Array(new SharedArrayBuffer(4))
           entry.after = statuses()
           entry.changed = JSON.stringify(store.messages) !== stored
           entry.gave = out.result?.message?.id ?? null
-          // Runs after the board acted and before it answers: where a hook can be killed with the board's change made.
-          opts.beforeReply?.(action, out.result)
+          // Runs after the board acted and before it answers: where a hook can be killed with the board's change made. A test may
+          // return a promise, and the reply waits for it.
+          await opts.beforeReply?.(action, out.result)
           // A board slow to answer: the change is made, and the reply comes this many ms later.
           const late = opts.replyDelay?.(action, out.result) ?? 0
           if (late > 0) await new Promise(done => setTimeout(done, late))
