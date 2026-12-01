@@ -43,6 +43,8 @@ export const parseMessageStore = (text: string, now: number): MessageState => {
     if (one.hasAccepted !== undefined && typeof one.hasAccepted !== 'boolean' || one.awaitsStart !== undefined && one.awaitsStart !== true) throw new Error('INVALID_MESSAGE_STORE')
     if (one.leftAt !== undefined && !Number.isFinite(one.leftAt) || one.lapsedAt !== undefined && !Number.isFinite(one.lapsedAt) || one.heldSince !== undefined && !Number.isFinite(one.heldSince)) throw new Error('INVALID_MESSAGE_STORE')
     if (one.line !== undefined && !ROUTE_LINES.includes(one.line) || one.wake !== undefined && one.wake !== 'sent' && one.wake !== 'failed') throw new Error('INVALID_MESSAGE_STORE')
+    if (one.wakeError !== undefined && (one.wake !== 'failed' || typeof one.wakeError !== 'string')) throw new Error('INVALID_MESSAGE_STORE')
+    if (one.wakeError !== undefined) messageId(one.wakeError)
     if (one.surface !== undefined && (typeof one.surface !== 'string' || one.surface === '' || /[\r\n]/.test(one.surface))) throw new Error('INVALID_MESSAGE_STORE')
     messageId(one.target)
     messageId(one.turn)
@@ -75,11 +77,12 @@ export const parseMessageStore = (text: string, now: number): MessageState => {
 // The surface itself stays off the page; a message to a Codex desktop app conversation is marked, since it runs only once the
 // app has let go of the conversation and the page says so while it waits (#557).
 // A message to a closed Codex terminal session is marked too: its resume runs in the background until the receipt (#2037).
-// isSidecarOn: whether the Antigravity sidecar polls now, which only the page's server knows.
-export const shownMessages = (state: Pick<MessageState, 'messages' | 'mailboxes'>, isSidecarOn?: boolean) =>
+// isSidecarOn: whether the Antigravity sidecar polls now, which only the page's server knows; held: the ids a failed wake
+// keeps waiting for the next turn (heldWakes), which needs the turn logs that server reads.
+export const shownMessages = (state: Pick<MessageState, 'messages' | 'mailboxes'>, isSidecarOn?: boolean, held: ReadonlySet<string> = new Set()) =>
   state.messages.map(one => {
-    const { wake: _wake, ...shown } = shownMessage(one)
-    const wake = shownWake(one, isSidecarOn)
+    const { wake: _wake, wakeError: _wakeError, ...shown } = shownMessage(one)
+    const wake = shownWake(one, isSidecarOn, held.has(one.id))
     return { ...shown, ...(wake === undefined ? {} : { wake }), ...(isMailboxSurfaceLost(one, state.mailboxes) ? { isSurfaceLost: true as const } : {}), ...(one.surface === SURFACE_IDS.codexApp ? { isAfterAppQuit: true as const } : {}), ...(one.surface === SURFACE_IDS.codexCli ? { isCliResume: true as const } : {}) }
   })
 export const queuedMessagingOf = (text: string, now: number) => {

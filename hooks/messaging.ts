@@ -71,6 +71,8 @@ export type Message = {
   woke?: number
   wakeAfter?: number
   wake?: 'sent' | 'failed'
+  // The sidecar's code for a failed wake (SPAWN_FAILED, INVALID_CONVERSATION, TIMEOUT, EXIT_<n>), kept with the first report.
+  wakeError?: string
   // When the Codex desktop app first refused this message, with nothing sent, because it held the conversation (#557).
   // Later refusals keep it: from the open limit after it, the message is never handed out or begun, and is refused as not sent.
   heldSince?: number

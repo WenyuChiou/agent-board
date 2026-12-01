@@ -233,19 +233,16 @@ test('a wake that may have reached Antigravity, whose message is dismissed, hold
   })
 })
 
-test('a failed wake whose message is still queued keeps the next message behind it, whose card waits for the next turn with no 20 s clock (#1609)', () => using(w => {
+test('a failed wake whose message is still queued is the next turn\'s, and the board takes no second message for that session meanwhile (#1609 guard)', () => using(w => {
   w.ready(APP)
   w.poll(T)
   w.send(APP, 'm-fail', T)
   const [failing] = w.poll(T + 1000).wakes
   w.hub.act('wake-attempt', { id: failing.id, nonce: failing.nonce }, T + 1200)
   w.hub.act('wake-report', { id: failing.id, nonce: failing.nonce, status: 'failed', error: 'SPAWN_FAILED' }, T + 1300)
-  w.send(APP, 'm-next', T + 2500)
-  // The next turn's hook takes the failed message first, so a wake for the later one would hand over the failed one.
-  assert.deepEqual(w.poll(T + 3000), { wakes: [] })
+  // So no wake message ever waits behind a queued failed one: only the board sends on the wake route.
+  assert.throws(() => w.send(APP, 'm-next', T + 2500), /PAIR_BUSY/)
   assert.equal(w.shown('m-fail', T + 3000).wake, 'failed')
-  assert.equal(w.shown('m-next', T + 3000).wake, 'held')
-  assert.deepEqual(messageStatus(w.shown('m-next', T + 30_000), T + 30_000, EN), { state: 'queued', line: EN.agyWakeHeld, tone: 'wait', updatedAt: T + 2500 })
   assert.equal(w.enroll(APP, IDE, T + 40_000).id, 'm-fail')
 }))
 
