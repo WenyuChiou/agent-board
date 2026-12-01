@@ -6,7 +6,7 @@ import type { Strings } from './i18n'
 import { stamped, stampOf, withoutStamp } from './done-stamp'
 import { localDay } from './journal'
 import { splitLines } from './lines'
-import { fallbackTitle, isAnswered, questionToken, retainedCancelledOf } from './mirror'
+import { fallbackTitle, isAnswered, questionToken, refusesList, retainedCancelledOf } from './mirror'
 import { AUTO_END, AUTO_START, autoOf, doneKey, escapeOptionsJson, isCutMarker, isTaskComplete, NO_OPTIONS, optionsComment, parseAttrs, parseProgress, projectHead, readable, RESUME, STALE_MS } from './parse'
 import type { QuickEntry } from './quick'
 import type { StepRef, TaskRef } from './view'
@@ -176,7 +176,9 @@ export const renderAutoBlock = (mirror: ProgressMirror, s: Strings = ZH_TW, pare
       // the board refuses is written as an empty one whatever the kind, which every reader shows
       // with the reply box only. An explicitly empty list is refused too: without the line, a
       // reader without the mirror would guess the choices from the words.
-      const listed = native === '' && task.waiting === 'you' && ((task.options ?? []).length > 0 || task.optionsRefused === true) ? optionsComment(task.options) || NO_OPTIONS : ''
+      // A carried question whose line the board refuses is written empty too, over any list the
+      // task keeps but does not offer, so no reader guesses the line's list (#2105).
+      const listed = native !== '' || task.waiting !== 'you' ? '' : refusesList(task) ? NO_OPTIONS : (task.options ?? []).length > 0 ? optionsComment(task.options) || NO_OPTIONS : ''
       const options = listed === NO_OPTIONS || offersList(task.ask) ? listed : ''
       return [`- [${markOf(task)}] ${stepWords(task, s)}`, ...(token === '' ? [] : [`<!-- question=${token} -->`]), ...(native === '' ? [] : [native]), ...(options === '' ? [] : [options])]
     }),
