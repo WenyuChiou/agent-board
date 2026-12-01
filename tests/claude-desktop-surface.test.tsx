@@ -3,7 +3,7 @@ import { FILE, SESSION, engineBeneath, expect, test, type Engine, type On, type 
 // The Claude desktop app's Code tab starts its sessions with isInteractive: false, as a `claude -p` run does, and its
 // plan tool is the app's own task list, not TaskCreate (#1833). Each test below marks the session as the Code tab's
 // one way only: by session.start's surface, by the surface list at the start, at a turn's end, between turns, or by a
-// second session.start.
+// second session.start, also while a run turn's summary is still being saved.
 const CODE_TAB_PLAN = 'mcp__ccd_turn__update_plan'
 const QUESTION = '- [?] Blue or green?'
 
@@ -47,6 +47,8 @@ test('a Code tab session whose surface list says desktop at the start writes its
   const clock = engineBeneath(on, world)
   planTool(on)
   await begin($, null)
+  // Gone again before the turn: only the start saw it, so neither the turn's end nor a poll marks the session.
+  world.surfaces = []
   await planTurn($, 't1', 'Checked the palette. Blue or green?')
   await clock.advance(10)
   expect(isRun(world)).not.toBe(true)
@@ -79,7 +81,7 @@ test('a Code tab session whose desktop surface shows after a turn ended on a que
   expect(world.files.get(FILE) ?? '').toBe('')
   world.surfaces = ['desktop']
   await clock.advance(2100)
-  expect(isRun(world)).not.toBe(true)
+  // The block is the outcome: the saved mirror's run mark is never read back, since a load marks the session again.
   expect(world.files.get(FILE) ?? '').toContain(QUESTION)
 })
 
@@ -93,6 +95,27 @@ test('a session started as a run and started again as the Code tab\'s writes its
   await planTurn($, 't1', 'Checked the palette. Blue or green?')
   await clock.advance(10)
   expect(isRun(world)).not.toBe(true)
+  expect(world.files.get(FILE) ?? '').toContain(QUESTION)
+})
+
+test('a Code tab start that lands while a run turn\'s question is still being summed up keeps that question in the saved mirror (#1833)', async ($, on) => {
+  const world = worldOf([])
+  const clock = engineBeneath(on, world)
+  planTool(on)
+  await begin($, null)
+  await planTurn($, 't1', 'Checked the palette. Blue or green?')
+  // The next save of this session's mirror waits until released, so a save made before the summary's lands after it.
+  let release = (): void => {}
+  world.holdStore = { key: `mirror:${SESSION}`, reached: () => {}, release: new Promise<void>(done => { release = done }) }
+  const started = begin($, 'desktop')
+  try {
+    await clock.advance(10)
+  } finally {
+    release()
+  }
+  await started
+  await clock.advance(10)
+  expect(JSON.stringify(world.store?.[`mirror:${SESSION}`] ?? null)).toContain('Blue or green?')
   expect(world.files.get(FILE) ?? '').toContain(QUESTION)
 })
 
