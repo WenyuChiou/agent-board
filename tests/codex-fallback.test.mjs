@@ -396,7 +396,7 @@ test('a Codex config.toml change while reading instructions cannot retire an exi
   assert.equal(result.state.setup.codexTrusted, false)
 }))
 
-for (let run = 0; run <= 6; run += 1) test('an approved Codex whose check cannot run keeps no fallback while hooks.json is unchanged' + (run ? ' [TEMP repeat ' + run + ']' : ''), () => fixture(async f => {
+test('an approved Codex whose check cannot run keeps no fallback while hooks.json is unchanged', () => fixture(async f => {
   approvedConnect(f)
   for (const mode of ['connect', 'auto']) {
     assertApproved(f, f.run(mode, { codexExecutable: undefined }, { PATH: '' }))
