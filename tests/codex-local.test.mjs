@@ -983,6 +983,9 @@ test('a hook worker whose write to the agent fails does not accept the hand-over
   assert.equal(result.status, 0, result.stderr)
   const message = f.state().messages[0]
   assert.ok(!['accepted', 'queued'].includes(message.status), message.status)
+  // As a failed Stop write (#2030): the next turn start is handed nothing, and it reads Unsure after its lease.
+  assert.ok(!workerHook(f, 'codex', 'UserPromptSubmit').stdout.includes('Synthetic mailbox payload'))
+  await lostAfterLease(f)
   const { hookMailbox } = await importTs('../scripts/board-messaging.ts')
   await hookMailbox(f.directory, 5000, 2000, 2000).ack('codex', session, message.id, message.nonce, `ACK ${message.nonce}`, Date.now())
   assert.equal(f.state().messages[0].status, 'acknowledged')
