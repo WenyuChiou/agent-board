@@ -358,15 +358,40 @@ const STOP_WAIT_POLL_MS = 400
 const STOP_WAIT_EXECUTION_CAP = 8
 // The wait between tries to give back an answer claimed after agy's turn was taken.
 const STOP_WAIT_RELEASE_GAP_MS = 150
-// The hold's last word to the board (`end` in deliverAntigravityStopWait): a ping of at most 250 ms, with 100 ms to spare.
+// Kept back by a give-back while the hold looks, for its last word to the board (`end` in deliverAntigravityStopWait): a ping
+// of at most 250 ms, with 100 ms to spare. Kept by the hook's own clock: time a try takes beyond its request's wait (the
+// mailbox's file reads) comes out of it, and the end ping is then shorter or not sent (the card reads `nextTurn` after
+// HOLD_ALIVE_MS instead of at once). Where the answer goes does not depend on it.
 const STOP_WAIT_END_PING_MS = 350
-// A give-back's next try (#2045): the time its request gets, or null when none fits. A try after the first waits
-// STOP_WAIT_RELEASE_GAP_MS before it; `keep` is the time the hook must still have after it: the end ping while the hold has
+// A give-back's next try (#2045): how long its request may wait for the board, or null when no try fits. A try after the first
+// waits STOP_WAIT_RELEASE_GAP_MS before it; `keep` is the time held back after it: STOP_WAIT_END_PING_MS while the hold has
 // told the board it is looking and not yet said it ended, else nothing. No floor of its own, so a give-back is tried until
 // the hook's time runs out.
 export const giveBackTry = (tries: number, now: number, hookDeadline: number, keep: number): number | null => {
   const left = hookDeadline - now - keep - (tries > 0 ? STOP_WAIT_RELEASE_GAP_MS : 0)
   return left > 0 ? Math.min(1500, left) : null
+}
+// The give-back's tries (#2045), with its clock, its sleep and its release passed in, so a test runs the same loop on a
+// simulated clock: null once the board took the answer back, else the last error (MAILBOX_FAILED when no try fitted).
+export type GiveBackIo = {
+  now: () => number
+  sleep: (ms: number) => Promise<void>
+  release: (wait: number) => Promise<void>
+}
+export const runGiveBack = async (hookDeadline: number, keep: number, io: GiveBackIo): Promise<string | null> => {
+  let releaseError = 'MAILBOX_FAILED'
+  for (let tries = 0; giveBackTry(tries, io.now(), hookDeadline, keep) !== null; tries++) {
+    if (tries > 0) await io.sleep(STOP_WAIT_RELEASE_GAP_MS)
+    const wait = giveBackTry(0, io.now(), hookDeadline, keep)
+    if (wait === null) break
+    try {
+      await io.release(wait)
+      return null
+    } catch (error) {
+      releaseError = error instanceof Error && error.message ? error.message : 'MAILBOX_FAILED'
+    }
+  }
+  return releaseError
 }
 
 // The hold's wait (#2078), with its clock, its sleep and its board passed in, so a test runs the same loop on a simulated clock.
@@ -515,26 +540,20 @@ export const deliverAntigravityStopWait = async (
   const logWatch = antigravityLogWatch(raw.transcriptPath, home, session)
   // An answer claimed after the turn was taken goes back to the queue for the next turn, and nothing is printed. A claim left
   // past its lease is never handed out again, so a give-back that failed is tried again on a new connection until the hook's
-  // time runs out, less `keep` (giveBackTry); giving the same claim back twice changes nothing. The hook ends within its 30 s
-  // timeout, so every try is made within the claim's 30 s lease. A board that answers none of them leaves the claim to its
-  // lease, after which the board shows the answer as not known to have arrived (HOLDER_LOST), never as delivered; the hook
-  // reports that, also when no try fitted.
+  // time runs out, less `keep` (runGiveBack); giving the same claim back twice changes nothing. Each request may wait the
+  // try's whole time for the board, not a turn-start hook's 150 ms, so a slow board's answer is read rather than tried again.
+  // The hook ends within its 30 s timeout, so every try is made within the claim's 30 s lease. A board that answers none of
+  // them leaves the claim to its lease, after which the board shows the answer as not known to have arrived (HOLDER_LOST),
+  // never as delivered; the hook reports that, also when no try fitted.
   const giveBack = async (mailbox: ReturnType<typeof hookMailbox>, keep: number): Promise<void> => {
     const ref = mailbox.lastRef
     if (ref === null) return
-    let releaseError = 'MAILBOX_FAILED'
-    for (let tries = 0; giveBackTry(tries, Date.now(), hookDeadline, keep) !== null; tries++) {
-      if (tries > 0) await new Promise(done => setTimeout(done, STOP_WAIT_RELEASE_GAP_MS))
-      const wait = giveBackTry(0, Date.now(), hookDeadline, keep)
-      if (wait === null) break
-      try {
-        await hookMailbox(messages, wait).release('antigravity', session, ref, Date.now())
-        return
-      } catch (error) {
-        releaseError = error instanceof Error && error.message ? error.message : 'MAILBOX_FAILED'
-      }
-    }
-    reportMailbox(mailbox, releaseError, false)
+    const releaseError = await runGiveBack(hookDeadline, keep, {
+      now: () => Date.now(),
+      sleep: ms => new Promise(done => setTimeout(done, ms)),
+      release: wait => hookMailbox(messages, wait, wait).release('antigravity', session, ref, Date.now()),
+    })
+    if (releaseError !== null) reportMailbox(mailbox, releaseError, false)
   }
 
   let immediateBox: ReturnType<typeof hookMailbox> | undefined
@@ -607,8 +626,8 @@ export const deliverAntigravityStopWait = async (
     }
     reportMailbox(pollBox, pollError)
     if (polled === null || pollBox === undefined) return false
-    // The turn was taken after the hold last looked and before the board answered its claim. The give-back leaves the hold
-    // its last word to the board, unless the hold already said it ended (the last poll).
+    // The turn was taken after the hold last looked and before the board answered its claim. The give-back keeps 350 ms back
+    // for the hold's last word to the board, unless the hold already said it ended (the last poll).
     if (isTurnGone()) {
       await giveBack(pollBox, hasEnded ? 0 : STOP_WAIT_END_PING_MS)
       return false
