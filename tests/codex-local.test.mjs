@@ -1401,6 +1401,33 @@ const lostAfterLease = async (f, id = 'hook-mailbox-message') => {
   assert.equal(takeMailboxMessage(pruned, 'codex', session, 'CLI', Date.now() + 2 * MAILBOX_LEASE_MS, 43_200_000, '444444', 'd1b2c3d4e5f6').message, null)
 }
 
+// The installed worker run as a host runs it, whose reader of the hook's stdout is gone before the worker writes, so the
+// worker's write fails with a real EPIPE (#2030).
+const closedPipeHook = (f, event, extra = {}) => new Promise(done => {
+  const { worker } = hookedBoard(f)
+  const child = spawn(process.execPath, [worker, '--hook-version', '1', '--hook-event', event, ...hookArgs(f, 'codex', event)], { cwd: f.home, env: f.env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })
+  child.stdout.destroy()
+  let stderr = ''
+  child.stderr.on('data', chunk => { stderr += chunk })
+  child.once('close', (status, signal) => done({ status, signal, stderr }))
+  child.stdin.end(hookInput(event, extra))
+})
+
+test('a hook worker whose agent closed its pipe logs HOOK_WRITE_FAILED and accepts nothing, at a step end and a turn start', async () => {
+  const closed = async (f, event, extra) => {
+    let result = await closedPipeHook(f, event, extra)
+    if (f.state().messages[0].status === 'queued') result = await closedPipeHook(f, event, extra)
+    // The worker outlives the failed write and ends as a hook does, with no unhandled EPIPE.
+    assert.equal(result.status, 0, result.stderr)
+    assert.ok(!['accepted', 'queued'].includes(f.state().messages[0].status), f.state().messages[0].status)
+    assert.match(hookErrors(f), /HOOK_WRITE_FAILED/)
+    assert.doesNotMatch(hookErrors(f), /HOOK_ACCEPT_FAILED/)
+    await lostAfterLease(f)
+  }
+  await stopFixture(async f => closed(f, 'Stop', stopEvent(f)))
+  await mailboxFixture(async f => { f.seed('codex'); await closed(f, 'UserPromptSubmit', {}) })
+})
+
 test('a Stop hand-over the hook worker could not write to Codex reads Unsure, logs a fixed code and is never handed out again', async () => stopFixture(async f => {
   const result = workerTurn(f, 'codex', 'Stop', stopEvent(f), { preload: failedWrite })
   assert.equal(result.status, 0, result.stderr)
