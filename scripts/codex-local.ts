@@ -40,7 +40,7 @@ import { findSessionFile, readSessionMeta } from './codex-history'
 import { RELEASED } from '../hooks/released'
 import { CODEX_LEAST_VERSION, deliveryText, SURFACE_IDS } from '../hooks/messaging'
 import { antigravitySurface, deliverAntigravityStopWait, deliverGrokStopHold, deliverTurnEvent } from './hook-delivery'
-import { appendTurnStart, appendTurnStop, checkStoreFile, hookMailbox, startSeq, workerTurnMark } from './board-messaging'
+import { appendTurnRepair, appendTurnStart, appendTurnStop, checkStoreFile, hookMailbox, startSeq, workerTurnMark } from './board-messaging'
 import { isTurnStart } from '../hooks/hook-messages'
 import { defaultMessagesDirectory } from './runtime-folder'
 import { folderIdentity, matchesFolderIdentity } from './folder-identity'
@@ -1574,9 +1574,11 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
           // own line, or, with none, the number of starts plus one.
           const token = marked?.token ?? appendTurnStart(messages, 'antigravity', current.session)
           turnSeq = startSeq(messages, 'antigravity', current.session, token)
-        } else if (marked?.token === undefined && marked?.none !== true) {
+        } else if (marked?.none !== true) {
           // A Stop the worker did not mark, or could not append, ends the turns before the size it read first.
-          appendTurnStop(messages, 'antigravity', current.session, marked?.size)
+          if (marked?.token === undefined) appendTurnStop(messages, 'antigravity', current.session, marked?.size)
+          // A turn that started before the log was there gets its start line and the stop that ends it (#1838).
+          appendTurnRepair(messages, 'antigravity', current.session)
         }
       } catch {}
     }
