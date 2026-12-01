@@ -1312,6 +1312,41 @@ test("agy hold that starts part way through a line of agy's log does not read th
   assert.match(JSON.parse(res.stdout.trim()).reason, /Blue after a cut line/)
 }))
 
+test('agy hold reads a cancel line agy was part way through writing as the hook started', () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  // agy has written the start of its cancel line when the hook starts, and the rest of it during the hold.
+  appendFileSync(f.agyLog, 'I1130 00:00:00.000000    1 conversation_manager.go:2194] Cancelling in-progress response for conversation ')
+  const srv = await f.startStandInServer(100)
+  const pending = f.spawnAsync('StopWait', {}, { deadlineMs: 9000 })
+  await waitFor(() => srv.pingHolds.some(one => one !== undefined))
+  appendFileSync(f.agyLog, `${session}\n`)
+  const endedAt = Date.now()
+  await new Promise(done => setTimeout(done, 100))
+  srv.queueReply('msg-after-split-cancel', 'Blue after a cancel written in two parts')
+  const res = await pending
+  assert.equal(res.status, 0, res.stderr)
+  assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
+  assert.ok(Date.now() - endedAt < 3000, 'the hold ended soon after the cancel line was whole')
+  assert.equal(srv.storeState().messages.find(one => one.id === 'msg-after-split-cancel').status, 'queued')
+}))
+
+test("agy hold gives back an answer queued before the turn ended when agy's log is there but cannot be read as the hook starts", () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  // A folder where agy's log should be: the log is there but cannot be read, unlike a log that is not there at all.
+  rmSync(f.agyLog, { force: true })
+  mkdirSync(f.agyLog)
+  const srv = await f.startStandInServer(100)
+  srv.queueReply('msg-before-unreadable-log', 'Blue before an unreadable log')
+  const res = await f.spawnAsync('StopWait', {}, { deadlineMs: 9000 })
+  assert.equal(res.status, 0, res.stderr)
+  assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
+  assert.ok(srv.mailboxTurnCalls[0]?.hasMessage, 'the first look claimed the answer')
+  assert.equal(srv.storeState().messages.find(one => one.id === 'msg-before-unreadable-log').status, 'queued')
+  assert.equal(srv.pingCount, 0)
+}))
+
 test("agy hold reads only a whole line in agy's form that names exactly its own conversation", () => fixture('antigravity-cli', async f => {
   f.say('Blue or green?')
   f.writeWaitingBlock()
