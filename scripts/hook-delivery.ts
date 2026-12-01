@@ -13,7 +13,7 @@ import type { CodexMeta } from '../hooks/runs.ts'
 import { HOOK_CLAIM, HOOK_CODE, hookTimeout } from '../hooks/hook-safety.ts'
 import type { GrokHoldCode } from '../hooks/hook-safety.ts'
 import { hookMailbox } from './board-messaging.ts'
-import { antigravityConversationMark, antigravityInputIsIn, antigravityLogMark, antigravityLogSaysTurnTaken, antigravityReplyFirstLines, antigravityTranscriptSize } from './antigravity-meta.ts'
+import { antigravityConversationMark, antigravityInputIsIn, antigravityLogWatch, antigravityReplyFirstLines, antigravityTranscriptSize } from './antigravity-meta.ts'
 import { readSessionMeta } from './codex-history.ts'
 import { defaultMessagesDirectory } from './runtime-folder.ts'
 
@@ -356,6 +356,9 @@ const STOP_WAIT_VISIBLE_MS = 30_000
 const STOP_WAIT_CAP_MS = 28_000
 const STOP_WAIT_POLL_MS = 400
 const STOP_WAIT_EXECUTION_CAP = 8
+// Tries to give back an answer claimed after agy's turn was taken, and the wait between them.
+const STOP_WAIT_RELEASE_TRIES = 3
+const STOP_WAIT_RELEASE_GAP_MS = 150
 
 // The hold's wait (#2078), with its clock, its sleep and its board passed in, so a test runs the same loop on a simulated clock.
 export type StopWaitIo = {
@@ -497,6 +500,34 @@ export const deliverAntigravityStopWait = async (
     return true
   }
 
+  // The person can stop agy's turn (Esc, Ctrl+C) or send their own text into it (alt+m) while this hook runs, and agy may then
+  // drop what the hook prints (#2045 A2). agy has no hook for either, but its log says so at once; the watch reads only what
+  // agy logs from now on.
+  const logWatch = antigravityLogWatch(raw.transcriptPath, home, session)
+  // An answer claimed after the turn was taken goes back to the queue for the next turn, and nothing is printed. A claim left
+  // past its lease is never handed out again, so a give-back that failed is tried again on a new connection while the hook has
+  // time; giving the same claim back twice changes nothing.
+  const giveBack = async (mailbox: ReturnType<typeof hookMailbox>): Promise<void> => {
+    const ref = mailbox.lastRef
+    if (ref === null) return
+    let releaseError: string | null = null
+    for (let tries = 0; tries < STOP_WAIT_RELEASE_TRIES; tries++) {
+      if (tries > 0) {
+        if (hookDeadline - Date.now() < STOP_WAIT_RELEASE_GAP_MS + 200) break
+        await new Promise(done => setTimeout(done, STOP_WAIT_RELEASE_GAP_MS))
+      }
+      const left = hookDeadline - Date.now()
+      if (left <= 0) break
+      try {
+        await hookMailbox(messages, Math.min(1500, left)).release('antigravity', session, ref, Date.now())
+        return
+      } catch (error) {
+        releaseError = error instanceof Error && error.message ? error.message : 'MAILBOX_FAILED'
+      }
+    }
+    if (releaseError !== null) reportMailbox(mailbox, releaseError, false)
+  }
+
   let immediateBox: ReturnType<typeof hookMailbox> | undefined
   let immediate = null
   let immediateError: string | null = null
@@ -507,22 +538,27 @@ export const deliverAntigravityStopWait = async (
     immediateError = error instanceof Error && error.message ? error.message : 'MAILBOX_FAILED'
   }
   reportMailbox(immediateBox, immediateError)
-  if (immediate !== null && immediateBox !== undefined) return await handOver(immediate, immediateBox)
+  if (immediate !== null && immediateBox !== undefined) {
+    // An answer queued before the turn ended, claimed as the person took the turn: it waits for the next turn.
+    if (logWatch?.() === true) {
+      await giveBack(immediateBox)
+      return false
+    }
+    return await handOver(immediate, immediateBox)
+  }
   if (immediateBox === undefined || immediateBox.hasNoFolder) return false
 
   if (!hasWaitingQuestion(progress, session, readLocal, hash)) return false
-  // The person can stop agy's turn while the hold waits (Esc, Ctrl+C) or send their own text into it (alt+m), and agy may then
-  // drop what the hold prints (#2045 A2). agy has no hook for either, but its log says so at once, and after Esc or Ctrl+C it
-  // writes this conversation's database about a second later; it writes neither while the hold waits. The hold notes both now
-  // and claims nothing once either says the turn was taken; with no database to watch it does not hold, so an answer waits for
+  // After Esc or Ctrl+C agy also writes this conversation's database, about a second later; it writes neither the log line nor
+  // the database while the hold waits. The hold notes the database now and claims nothing once either says the turn was taken.
+  // With no database or no log to watch it does not hold, and a log it can no longer read ends the hold, so an answer waits for
   // the next turn rather than going to a turn that may be gone. The database alone would miss the first second after Esc or
   // Ctrl+C, and alt+m altogether.
   const turnMark = antigravityConversationMark(raw.transcriptPath, home, session)
-  if (turnMark === null) return false
-  const logMark = antigravityLogMark(raw.transcriptPath, home)
-  // Once seen, a taken turn stays taken, even after the log grew past the part the hold reads.
+  if (turnMark === null || logWatch === null) return false
+  // Once seen, a taken turn stays taken.
   let isTaken = false
-  const isTurnGone = (): boolean => isTaken ||= antigravityLogSaysTurnTaken(logMark, session)
+  const isTurnGone = (): boolean => isTaken ||= logWatch() !== false
     || antigravityConversationMark(raw.transcriptPath, home, session) !== turnMark
   // The hold tells the board it is looking (#2045) only once a page was seen, so a hold that is about to end never makes the board read `now`.
   const holdId = mailboxId('antigravity', session)
@@ -549,15 +585,9 @@ export const deliverAntigravityStopWait = async (
     }
     reportMailbox(pollBox, pollError)
     if (polled === null || pollBox === undefined) return false
-    // The turn stopped after the hold last looked and before the board answered its claim: the answer goes back to the
-    // queue for the next turn, and nothing is printed.
+    // The turn was taken after the hold last looked and before the board answered its claim.
     if (isTurnGone()) {
-      const ref = pollBox.lastRef
-      let releaseError: string | null = null
-      try { if (ref !== null) await pollBox.release('antigravity', session, ref, Date.now()) } catch (error) {
-        releaseError = error instanceof Error && error.message ? error.message : 'MAILBOX_FAILED'
-      }
-      if (releaseError !== null) reportMailbox(pollBox, releaseError, false)
+      await giveBack(pollBox)
       return false
     }
     return await handOver(polled, pollBox)

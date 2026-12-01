@@ -210,35 +210,54 @@ export const antigravityConversationMark = (transcriptPath: unknown, home: strin
 
 // agy's own log (`cli.log` in the CLI's folder, written anew each time agy starts) says at once that the person stopped a
 // turn (Esc, Ctrl+C: about a second before the conversation's database changes) or sent their own text into it (alt+m, which
-// does not change the database while the hold waits), live in #2045. The hold notes the log's size when it starts and reads
-// only what was written after it, the newest LOG_READ_MAX bytes of it; a log that is gone or became shorter is read from its
-// start.
-const LOG_READ_MAX = 1_048_576
-export type AntigravityLogMark = { file: string; size: number }
-export const antigravityLogMark = (transcriptPath: unknown, home: string): AntigravityLogMark => {
+// does not change the database while the hold waits), live in #2045. A watch starts at the log's end and reads, at each look,
+// every line written since, in chunks, carrying a line not yet ended to the next look; a log that became shorter was written
+// anew and is read from its start. Only a whole line in agy's own form counts (`I1130 19:56:34.114635  6103
+// conversation_manager.go:2194] <message>`), with this conversation's id ending the message or followed by ` (`.
+const LOG_CHUNK = 1_048_576
+const LOG_READS_PER_LOOK = 16
+const LOG_LINE_MAX = 4096
+const LOG_PREFIX = String.raw`^[IWEF]\d{4} \d{2}:\d{2}:\d{2}\.\d+ +\d+ [\w.-]+:\d+\] `
+// A look's answer: whether the turn was taken, or null when the log cannot be read as a plain file (the hold then ends).
+export type AntigravityLogWatch = () => boolean | null
+// null when the id is not a plain id or the log is not there as a plain file, so there is nothing to watch.
+export const antigravityLogWatch = (transcriptPath: unknown, home: string, conversationId: string): AntigravityLogWatch | null => {
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(conversationId)) return null
   const fromPath = clientLocationFromPath(transcriptPath)
   const file = join(fromPath?.kind === 'antigravity-cli' ? fromPath.clientDir : join(home, '.gemini', 'antigravity-cli'), 'cli.log')
-  try {
-    const stat = lstatSync(file)
-    return stat.isFile() ? { file, size: stat.size } : { file, size: 0 }
-  } catch { return { file, size: 0 } }
-}
-// True once agy's log, after the mark, says it cancelled this conversation's response or sent the person's text into it.
-export const antigravityLogSaysTurnTaken = (mark: AntigravityLogMark, conversationId: string): boolean => {
-  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(conversationId)) return false
-  let fd: number | undefined
-  try {
-    fd = openSync(mark.file, constants.O_RDONLY)
-    const size = fstatSync(fd).size
-    const from = Math.max(size < mark.size ? 0 : mark.size, size - LOG_READ_MAX)
-    const length = size - from
-    if (length <= 0) return false
-    const buffer = Buffer.alloc(length)
-    const read = readSync(fd, buffer, 0, length, from)
-    const text = buffer.toString('latin1', 0, read)
-    return text.includes(`Cancelling in-progress response for conversation ${conversationId}`) || text.includes(`Cancelling conversation ${conversationId} `)
-      || text.includes(`Forwarding mid-turn user message immediately to conversation ${conversationId} `)
-  } catch { return false } finally { if (fd !== undefined) try { closeSync(fd) } catch {} }
+  const taken = new RegExp(`${LOG_PREFIX}(?:Cancelling in-progress response for conversation ${conversationId}$|Cancelling conversation ${conversationId} \\(|Forwarding mid-turn user message immediately to conversation ${conversationId} \\()`)
+  // A FIFO or device opened without O_NONBLOCK can wait for ever, so only a plain file is opened, and without waiting.
+  const readFrom = (each: (fd: number, size: number) => boolean | null): boolean | null => {
+    let fd: number | undefined
+    try {
+      if (!lstatSync(file).isFile()) return null
+      fd = openSync(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0))
+      const stat = fstatSync(fd)
+      return stat.isFile() ? each(fd, stat.size) : null
+    } catch { return null } finally { if (fd !== undefined) try { closeSync(fd) } catch {} }
+  }
+  let offset = 0
+  let carry = ''
+  let isCut = false
+  if (readFrom((_fd, size) => { offset = size; return false }) === null) return null
+  return () => readFrom((fd, size) => {
+    if (size < offset) { offset = 0; carry = ''; isCut = false }
+    for (let reads = 0; offset < size && reads < LOG_READS_PER_LOOK; reads++) {
+      const buffer = Buffer.alloc(Math.min(size - offset, LOG_CHUNK))
+      const read = readSync(fd, buffer, 0, buffer.length, offset)
+      if (read <= 0) break
+      offset += read
+      const lines = (carry + buffer.toString('latin1', 0, read)).split('\n')
+      carry = lines.pop() ?? ''
+      for (const line of lines) {
+        // The rest of a line longer than any line agy writes for a turn is never read as one of them.
+        if (isCut) { isCut = false; continue }
+        if (taken.test(line.endsWith('\r') ? line.slice(0, -1) : line)) return true
+      }
+      if (carry.length > LOG_LINE_MAX) { carry = ''; isCut = true }
+    }
+    return false
+  })
 }
 
 const candidateDirs = (transcriptPath: unknown, artifactPath: unknown, home: string): Array<{ kind: ClientKind; dir: string }> => {
