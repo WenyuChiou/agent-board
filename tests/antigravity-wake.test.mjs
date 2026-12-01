@@ -439,6 +439,34 @@ test('a start appended after a Stop read the log\'s size stays open and holds th
   assert.deepEqual(w.poll(T + 61_000 + WAKE_IDLE_MS).wakes.map(one => one.id), ['m-open'])
 }))
 
+test('a turn that started before the board made the messages folder is idle after its Stop, its wake follows, and the woken turn is turn 2 (#1838)', () => using(w => {
+  // The turn started with no folder, so no start line is there; its Stop read no log (size 0) and appended its line, and the
+  // turn end opened the mailbox, as scripts/hook-delivery.ts does.
+  w.stop(APP, T - 20_000)
+  w.hub.act('mailbox-open', { agent: 'antigravity', session: APP, surface: IDE }, T - 20_000)
+  assert.match(w.text(APP), STOP_LINE)
+  assert.deepEqual(turnsOfLog(w.text(APP)), { started: 1, stopped: 1, stoppedAt: T - 20_000, size: w.sizeOf(APP) })
+  w.poll(T)
+  assert.equal(w.send(APP, 'm-late', T).line, 'now')
+  const { wakes } = w.poll(T + 1000)
+  assert.deepEqual(wakes.map(one => one.id), ['m-late'])
+  assert.deepEqual(w.hub.act('wake-attempt', { id: 'm-late', nonce: wakes[0].nonce }, T + 1500), { ok: true })
+  assert.equal(w.saved('m-late').wakeAfter, 1)
+  // The woken turn's own line is the second start, counting the turn that Stop ended, and its take hands the message over.
+  w.appendStart(APP)
+  const seq = startSeq(dirname(w.log(APP)), 'antigravity', APP, w.text(APP).trimEnd().slice(-32))
+  assert.equal(seq, 2)
+  delete w.reports[APP]
+  const handed = w.enroll(APP, IDE, T + 3000, undefined, { seq })
+  assert.equal(handed?.id, 'm-late')
+  w.hub.act('mailbox-accept', { agent: 'antigravity', session: APP, id: handed.id, nonce: handed.nonce }, T + 3500)
+  assert.deepEqual(turnsOfLog(w.text(APP)), { started: 2, stopped: 1, stoppedAt: T - 20_000, size: w.sizeOf(APP) })
+  // Its Stop ends it, and the next message's wake follows 10 s later: the first wake's Stop is behind it.
+  w.stop(APP, T + 10_000)
+  w.send(APP, 'm-next', T + 10_000)
+  assert.deepEqual(w.poll(T + 10_000 + WAKE_IDLE_MS).wakes.map(one => one.id), ['m-next'])
+}))
+
 test('two Stops that read the same size end the same turns, and a start appended after both reads still holds the wake', () => using(w => {
   w.enroll(APP, IDE, T - 40_000)
   const size = w.sizeOf(APP)
@@ -1159,8 +1187,9 @@ test('eight processes appending to one turn log leave every line whole, each at 
       if (one.role === 'E') assert.match(text.slice(start, at), new RegExp(`^\\nE ${one.size} \\d+ $`))
     }
     // The reader reads it whole: every start counted, and the largest size a stop named ends the starts before it.
+    // A stop that landed first ends the turn the log was not there for, which counts as one start (#1838).
     const read = turnsOfLog(text)
-    assert.equal(read.started, 6 * COUNT)
+    assert.equal(read.started, 6 * COUNT + (lines[0].startsWith('E') ? 1 : 0))
     assert.equal(read.size, text.length)
   } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 }) }
 })

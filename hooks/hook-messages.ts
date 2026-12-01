@@ -159,27 +159,37 @@ const forEachLine = (text: string, each: (line: string, offset: number, isWhole:
 // an unterminated tail, so anything unknown holds a wake. A stop is a whole line of the grammar whose size is at most its own
 // offset, since the size is read before the line is appended and the log only grows; a line that names a size past itself
 // is a forgery or a fault and is ignored, like every other line that begins with E. `stopped` counts the starts that begin
-// before the largest size any stop named, and `stoppedAt` is the last stop's time.
+// before the largest size any stop named, and `stoppedAt` is the last stop's time. A stop with no start before it ends a turn
+// that began before the log was there, as one that started before a board made the messages folder (#1838): it counts as
+// one start, before every line, that this stop ended, so the conversation reads idle after it and the next start is turn 2.
 export const turnsOfLog = (text: string): TurnLog => {
   let started = 0, largest = 0, stoppedAt = 0
   const offsets: number[] = []
   forEachLine(text, (line, offset, isWhole) => {
     if (line === '') return
     if (!line.startsWith('E')) { started += 1; offsets.push(offset); return }
-    const found = isWhole ? STOP_LINE.exec(line) : null
-    if (found === null) return
-    const size = Number(found[1]), at = Number(found[2])
-    if (!Number.isSafeInteger(size) || !Number.isSafeInteger(at) || size > offset) return
-    largest = Math.max(largest, size)
-    stoppedAt = at
+    const at = stopAt(line, offset, isWhole)
+    if (at === undefined) return
+    if (started === 0) { started = 1; offsets.push(-1) }
+    largest = Math.max(largest, at.size)
+    stoppedAt = at.at
   })
   return { started, stopped: offsets.filter(offset => offset < largest).length, stoppedAt, size: text.length }
 }
-// The place of the start line `S <token>` among the starts, counted as turnsOfLog counts them; undefined when it is not there.
+// A stop line's size and time when it is whole, of the grammar, and names a size no larger than its own offset.
+const stopAt = (line: string, offset: number, isWhole: boolean): { size: number; at: number } | undefined => {
+  const found = isWhole ? STOP_LINE.exec(line) : null
+  if (found === null) return undefined
+  const size = Number(found[1]), at = Number(found[2])
+  return Number.isSafeInteger(size) && Number.isSafeInteger(at) && size <= offset ? { size, at } : undefined
+}
+// The place of the start line `S <token>` among the starts, counted as turnsOfLog counts them, the turn a first stop ended
+// included; undefined when it is not there.
 export const startOrdinal = (text: string, token: string): number | undefined => {
   let count = 0, found: number | undefined
-  forEachLine(text, line => {
-    if (line === '' || line.startsWith('E')) return
+  forEachLine(text, (line, offset, isWhole) => {
+    if (line === '') return
+    if (line.startsWith('E')) { if (count === 0 && stopAt(line, offset, isWhole) !== undefined) count = 1; return }
     count += 1
     if (START_LINE.exec(line)?.[1] === token) { found = count; return true }
   })
