@@ -288,6 +288,24 @@ test('the fold prints how many fix- or feature-looking merges it could not read,
   assert.match(lines.join('\n'), /Unreadable fix or feature merges: 2 \(fix: an unreadable fix without pr number, #596\)/)
 })
 
+test('the fold names a squash merge with no type before its number as unreadable (#2068)', () => {
+  const commits = [
+    { subject: '$(cat /tmp/synthetic-title.txt) (#2042)', paths: ['src/a.ts'] },
+    { subject: 'Board answers reach idle sessions (#7)', paths: ['src/b.ts'] },
+    { subject: 'docs: a typed docs merge (#8)', paths: ['docs/a.md'] },
+    { subject: 'chore(ci)!: a typed chore merge (#9)', paths: ['ci.yml'] },
+    { subject: 'feat: a readable feature (#10)', paths: ['src/c.ts'] },
+    // This one wrote its own CHANGELOG line, so the fold has its entry.
+    { subject: '$(cat /tmp/synthetic-title.txt) (#11)', paths: ['CHANGELOG.md'] },
+    // Each is named by its own number at the end, not by an issue its subject names first, so the two stay apart.
+    { subject: 'Keep answers for #186 (#825)', paths: ['src/d.ts'] },
+    { subject: 'Keep answers for #186 (#826)', paths: ['src/e.ts'] },
+    // A merge commit keeps the number after 'Merge pull request', though its branch name ends in brackets.
+    { subject: 'Merge pull request #596 from synthetic/feature(#123)', paths: ['src/f.ts'] },
+  ]
+  assert.deepEqual(unreadableMerges(commits), ['#2042', '#7', '#825', '#826', '#596'])
+})
+
 test('the fold updates an existing version heading when run a second time after a late merge and folds late fragments', () => {
   const initialCommits = [{ subject: 'fix: first fix (#1)', paths: ['src/a.ts'] }]
   const folded = foldText({ text: '# Changelog\n\n## Unreleased\n\n- Existing unreleased (#0).\n', commits: initialCommits, version: '1.1.0', date: '2026-02-01' })

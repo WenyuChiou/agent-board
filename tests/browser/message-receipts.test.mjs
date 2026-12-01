@@ -202,7 +202,7 @@ test('receipt states show distinct >= 4.5:1 colours and icons in both themes and
       }
       // Next-turn route card hint uses plain words.
       const waitDetail = await board.openQuestion(qWait)
-      await waitDetail.getByText('Codex reads this when you next type in its window.', { exact: true }).waitFor()
+      await waitDetail.getByText('It reads this the next time you type in its window.', { exact: true }).waitFor()
       await clickWriteOwn(waitCard, waitDetail)
       await waitDetail.getByRole('textbox', { name: 'Your answer…', exact: true }).fill('Queue this answer.')
 
@@ -303,7 +303,7 @@ test('receipt states show distinct >= 4.5:1 colours and icons in both themes and
 })
 
 // A receiver's hold reason, as the card words it (#1511): the route on this fixture's surface is a time only, so the reason replaces it.
-const HOLD_WORDS = { watching: EN.serveHoldWatching('Codex'), busy: EN.serveHoldBusy('Codex'), 'cannot-tell': EN.serveHoldCannotTell('Codex') }
+const HOLD_WORDS = { watching: EN.serveHoldWatching, busy: EN.serveHoldBusy, 'cannot-tell': EN.serveHoldCannotTell }
 
 test('a queued receipt on a Codex card names why the receiver holds the message, for each reason', { concurrency: false, timeout: 120_000 }, async () => {
   await withQuestion('receipt-hold-reason', async ({ card, send, hold, receive, deliveries }) => {

@@ -439,7 +439,7 @@ export const runBackgroundResume = async (
   }
   const sessionKey = address(target.agent, target.conversation)
   if (context.isTurnRunning === true || context.state === 'working' || context.activeTurns?.has(sessionKey) === true) {
-    return finishPreStart('TURN_IN_PROGRESS', s.serveSendBusy(label))
+    return finishPreStart('TURN_IN_PROGRESS', s.serveSendBusy)
   }
   if (context.state === undefined) {
     return finishPreStart('STATE_UNKNOWN', s.serveLineStateUnknown)
@@ -508,7 +508,7 @@ export const runBackgroundResume = async (
     }
     const receipt: BackgroundResumeReceipt = { id: context.message.id, nonce, started: true, status: 'acknowledged', ack: parsed.ack, reply: parsed.reply, receiptReply: parsed.receiptReply, error: '' }
     await context.recordReceipt?.(receipt)
-    const doneLine = s.serveReopenDone(label)
+    const doneLine = s.serveReopenDone
     return { ...receipt, ok: true, note: parsed.reply ? `${doneLine} · ${parsed.reply}` : doneLine }
   } finally {
     context.activeTurns?.delete(sessionKey)

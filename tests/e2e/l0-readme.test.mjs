@@ -90,7 +90,7 @@ const WORDS = {
   'zh-CN': { now: '它空下来就发出', next: '卡片有“排入”时可排给它；[什么时候交给它](docs/MESSAGING.md#agent-and-surface-support)（英文）', paste: '你自己粘贴', send: /- \*\*发送\*\*把它交给已连接的对话；对话回确认才代表收到/, queue: /- \*\*排入 agent 的下一回合\*\*会留给那个对话的各个回合，不会唤醒空闲中的对话；它的邮箱满 12 小时过期，或是对话先结束（限 hook 会报告对话结束的 agent），都可能被拒收/, copy: /- \*\*复制回答\*\*把它放进剪贴板/, hide: '**已回复，先隐藏**', viewOnly: /不能发送回复/, askNote: '让它执行 Agent Board skill' },
 }
 // Each agent's command-line reply in the terminal table, a key of WORDS.
-const REPLY = { 'Claude Code': 'now', Codex: 'next', Antigravity: 'next', Cursor: 'paste', OpenCode: 'now', 'Grok Build': 'paste', 'Hermes Agent': 'paste' }
+const REPLY = { 'Claude Code': 'now', Codex: 'next', Antigravity: 'next', Cursor: 'paste', OpenCode: 'now', 'Grok Build': 'next', 'Hermes Agent': 'paste' }
 // A piece of text as a pattern that matches it and nothing else.
 const literal = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 // What a heading holds: the lines after it, up to the next heading of its level or above.
@@ -475,11 +475,13 @@ describe('L0 discover and install from the README', () => {
     const noted = (routes, agent, surfaces) => [...new Set(routes.filter(one => one.agent === agent).flatMap(one => [one.routes.idle, one.routes.working, one.routes.ended])
       .flatMap(route => route.line === 'none' ? [] : surfaces.filter(surface => route.surfaces.includes(surface) && isNote(routeRecord(route, surface))).map(surface => routeLine(route, surface))))].sort().join('+')
     const ROW = {
-      terminal: { 'Claude Code': ['claude', [S.claude]], Codex: ['codex', [S.cli, S.codexProxy, S.codexSession, S.codexDaemon]], Antigravity: ['antigravity', [S.antigravityTui, S.antigravityStream]], Cursor: ['cursor', [S.cursor]], OpenCode: ['opencode', [S.cli]] },
+      terminal: { 'Claude Code': ['claude', [S.claude]], Codex: ['codex', [S.cli, S.codexProxy, S.codexSession, S.codexDaemon]], Antigravity: ['antigravity', [S.antigravityTui, S.antigravityStream]], Cursor: ['cursor', [S.cursor]], OpenCode: ['opencode', [S.cli]], 'Grok Build': ['grok', [S.cli]] },
       desktop: { Codex: ['codex', [S.codexApp]], Antigravity: ['antigravity', [S.antigravityIde]], Cursor: ['cursor', [S.cursor]], OpenCode: ['opencode', [S.cli]] },
     }
     // Codex's terminal row also sends at a step end on the CLI (#319); its cell still says the card offers it and links to when.
-    const CELL = { '': 'none', 'now+stepEnd': 'now', nextTurn: 'next', 'afterWait+nextTurn+now': 'next', 'afterWait+nextTurn+now+stepEnd': 'next', 'nextTurn+now': 'next', reopen: 'reopen' }
+    // Grok Build's terminal row takes a reply only at the end of its step, the Stop hold or the session's next end_turn Stop
+    // (#1404): the card holds it for the session, and the cell links to when.
+    const CELL = { '': 'none', stepEnd: 'next', 'now+stepEnd': 'now', nextTurn: 'next', 'afterWait+nextTurn+now': 'next', 'afterWait+nextTurn+now+stepEnd': 'next', 'nextTurn+now': 'next', reopen: 'reopen' }
     // On a desktop row a next-turn route beside one that sends at once is the Antigravity sidecar's wake (#1396).
     const DESK_CELL = { ...CELL, 'nextTurn+now': 'wake' }
     const EXPECT = { terminal: { none: 'paste', now: 'now', next: 'next' }, desktop: { none: 'untested', next: 'appNext', now: 'appNow', wake: 'appWake', reopen: 'appReopen' } }
@@ -488,7 +490,7 @@ describe('L0 discover and install from the README', () => {
       for (const [agent, [id, surfaces]] of Object.entries(ROW.desktop)) assert.equal(DESK[agent][1], EXPECT.desktop[DESK_CELL[noted(routes, id, surfaces)]], `${agent}: the desktop cell follows the recorded routes (${noted(routes, id, surfaces)})`)
       for (const agent of LISTED.filter(one => !ROW.terminal[one])) assert.equal(REPLY[agent], 'paste', `${agent} has no route, so its cell is paste`)
       // Every surface a recorded route of a listed agent has a note for belongs to a row checked above: a route for a row
-      // checked only against "paste" (Grok Build, Hermes Agent), or for a surface no row lists, fails here.
+      // checked only against "paste" (Hermes Agent), or for a surface no row lists, fails here.
       // Agents the README does not list (DeepSeek, Muse) have no cell to keep in step.
       const listedIds = new Set(['claude', 'codex', 'antigravity', 'cursor', 'opencode', 'grok', 'hermes'])
       const rowSurfaces = new Map()
@@ -500,15 +502,18 @@ describe('L0 discover and install from the README', () => {
     checkCells(RECEIVER_ROUTES)
     // A recorded route for a row whose cell says paste fails until that cell is decided.
     const none = { line: 'none', record: null, surfaces: [] }
+    const hermesTurn = { agent: 'hermes', kind: 'turn', routes: { idle: { line: 'nextTurn', record: 'docs/validation/synthetic-hermes.md', surfaces: [S.cli] }, working: none, ended: none } }
+    assert.throws(() => checkCells([...RECEIVER_ROUTES, hermesTurn]), /hermes on /)
+    // A route Grok Build's cell is not worded for fails on it (#1404).
     const grokTurn = { agent: 'grok', kind: 'turn', routes: { idle: { line: 'nextTurn', record: 'docs/validation/synthetic-grok.md', surfaces: [S.cli] }, working: none, ended: none } }
-    assert.throws(() => checkCells([...RECEIVER_ROUTES, grokTurn]), /grok on /)
+    assert.throws(() => checkCells([...RECEIVER_ROUTES, grokTurn]), /Grok Build: the terminal cell/)
     // A route OpenCode's cells are not worded for fails on them too (#1591).
     const openCodeTurn = { agent: 'opencode', kind: 'turn', routes: { idle: { line: 'nextTurn', record: 'docs/validation/synthetic-opencode.md', surfaces: [S.cli] }, working: none, ended: none } }
     assert.throws(() => checkCells([...RECEIVER_ROUTES, openCodeTurn]), /OpenCode: the terminal cell/)
     // A recorded route for an ended session counts too: a reopen route needs its cell decided like the others.
     const ended = (agent, record) => ({ agent, kind: 'turn', routes: { idle: none, working: none, ended: { line: 'reopen', record, surfaces: [S.cli] } } })
     assert.throws(() => checkCells([...RECEIVER_ROUTES, ended('codex', 'docs/validation/synthetic-codex.md')]), /Codex: the terminal cell/)
-    assert.throws(() => checkCells([...RECEIVER_ROUTES, ended('grok', 'docs/validation/synthetic-grok.md')]), /grok on /)
+    assert.throws(() => checkCells([...RECEIVER_ROUTES, ended('grok', 'docs/validation/synthetic-grok.md')]), /Grok Build: the terminal cell/)
     const messaging = read('docs/MESSAGING.md')
     const appNote = 'docs/validation/2026-11-13-antigravity-app-mailbox-live.md', codexAppNote = 'docs/validation/2026-11-22-codex-app-reopen-live.md'
     for (const [host, surface, status, live] of [['Claude Code', 'Desktop Code', 'Proposed', 'Not tested'], ['Codex', 'Desktop App', 'Verified', `[${codexAppNote}](../${codexAppNote})`], ['Antigravity', '2.0 Desktop App', 'Verified', `[${appNote}](../${appNote})`], ['Antigravity', 'IDE', 'Implemented', 'Not tested'], ['Antigravity', '2.0 Desktop App', 'Implemented', 'Not tested'], ['Cursor', 'IDE (Composer)', 'Implemented', 'Not tested'], ['OpenCode', 'Desktop App', 'Implemented', 'Not tested']]) {

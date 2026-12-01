@@ -88,7 +88,7 @@ export const hookCommandArgs = (node: string, home: string, agent: LocalAgent, w
   worker, '--hook-version', String(HOOK_VERSION), '--hook-event', event,
   planEvents[agent]?.event === event ? '--plan-event' : state === undefined ? '--codex-event' : '--agent-status', '--agent', agent,
   ...(state === undefined ? [] : ['--state', state]),
-  ...(agent === 'antigravity' ? ['--event', event] : []), '--progress-file', progress,
+  ...(agent === 'antigravity' || agent === 'grok' && event === 'StopHold' ? ['--event', event] : []), '--progress-file', progress,
 ]
 
 // Decode data only: ownership checks need the worker path inside the direct Windows command.

@@ -11,6 +11,7 @@ import test from 'node:test'
 import { pathToFileURL } from 'node:url'
 import { EventEmitter } from 'node:events'
 import { runInNewContext } from 'node:vm'
+import { pause as delay } from './helpers/wait.mjs'
 
 registerHooks({
   resolve(specifier, context, next) {
@@ -43,7 +44,6 @@ const SSH = { SSH_CONNECTION: '203.0.113.5 50000 203.0.113.9 2222', SSH_TTY: '/d
 const SSH_TARGET = '-p 2222 203.0.113.9'
 const LAN_URL = 'http://192.0.2.10:45678/?t=synthetic-lan'
 const TTY_SHIM = 'process.stdout.isTTY = true; process.stdin.isTTY = true; process.stdin.setRawMode = () => process.stdin;\n'
-const delay = ms => new Promise(done => setTimeout(done, ms))
 // A terminal screen read as words: control codes become spaces, so a wrapped note reads as one line.
 const flat = text => String(text).replace(/\u001b\[[0-9;?]*[A-Za-z]/g, ' ').replace(/\s+/g, ' ')
 const openLinksIn = text => [...String(text).matchAll(new RegExp(OPEN_LINK_RE.source, 'g'))].map(match => match[0])

@@ -925,12 +925,23 @@ test('--send retried with the same --id delivers once', async () => {
     const expFirst = await runCli(root, expArgs, { cwd: ws })
     assert.equal(expFirst.status, 0, expFirst.stderr)
     const savedExp = JSON.parse(readFileSync(join(expMessages, 'messages.json'), 'utf8'))
-    savedExp.mailboxes = savedExp.mailboxes.map(one => ({ ...one, expires: Date.now() - 10_000 }))
+    assert.equal(savedExp.messages.length, 1)
+    assert.equal(savedExp.messages[0].id, 'offline-retry-001')
+    assert.equal(savedExp.messages[0].from, 'unverified')
+    const expiredAt = Date.now() - 10_000
+    savedExp.mailboxes = savedExp.mailboxes.map(one => ({ ...one, expires: expiredAt }))
     writeFileSync(join(expMessages, 'messages.json'), JSON.stringify(savedExp))
 
     const expRetry = await runCli(root, expArgs, { cwd: ws })
     assert.equal(expRetry.status, 0, expRetry.stderr)
     assert.ok(expRetry.stdout.startsWith('Sent to Claude Code · ExpRepo · '), expRetry.stdout)
+    const afterExpRetry = JSON.parse(readFileSync(join(expMessages, 'messages.json'), 'utf8'))
+    assert.equal(afterExpRetry.messages.length, 1)
+    assert.equal(afterExpRetry.messages[0].id, 'offline-retry-001')
+    assert.equal(afterExpRetry.messages[0].from, savedExp.messages[0].from)
+    assert.equal(afterExpRetry.messages[0].updated, savedExp.messages[0].updated)
+    assert.equal(afterExpRetry.mailboxes.length, 1)
+    assert.equal(afterExpRetry.mailboxes[0].expires, expiredAt)
 
     const expWrongBody = await runCli(root, ['--lang', 'en', '--progress-file', expProgress, '--messages-dir', expMessages, '--send', 'claude', 'Tampered', '--id', 'offline-retry-001'], { cwd: ws })
     assert.equal(expWrongBody.status, 1)
@@ -939,6 +950,12 @@ test('--send retried with the same --id delivers once', async () => {
     const expWrongTarget = await runCli(root, ['--lang', 'en', '--progress-file', expProgress, '--messages-dir', expMessages, '--send', 'codex', 'Offline saved', '--id', 'offline-retry-001'], { cwd: ws })
     assert.equal(expWrongTarget.status, 1)
     assert.equal(expWrongTarget.stderr.trim(), EN.cliSendRefused('ID_CONFLICT'))
+    const afterExpConflict = JSON.parse(readFileSync(join(expMessages, 'messages.json'), 'utf8'))
+    assert.equal(afterExpConflict.messages.length, 1)
+    assert.equal(afterExpConflict.messages[0].from, savedExp.messages[0].from)
+    assert.equal(afterExpConflict.messages[0].updated, savedExp.messages[0].updated)
+    assert.equal(afterExpConflict.mailboxes.length, 1)
+    assert.equal(afterExpConflict.mailboxes[0].expires, expiredAt)
 
     // Dropped HTTP response on peer-send reports uncertain status naming the retry --id.
     const lostRoot = join(root, 'lost')

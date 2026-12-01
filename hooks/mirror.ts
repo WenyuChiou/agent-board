@@ -329,6 +329,12 @@ export const applyTaskCreate = (
 const asksYou = (metadata: object | undefined): boolean =>
   metadata !== undefined && waitingOf((metadata as Record<string, unknown>).waiting, null) === 'you'
 
+// A step still waiting on the person whose words changed asks something new (#2035): it gets
+// a new revision, so a board answer to the old words cannot settle the new question.
+const isReworded = (before: ProgressMirrorTask, after: ProgressMirrorTask): boolean =>
+  before.status !== 'completed' && before.waiting === 'you' && after.status !== 'completed' && after.waiting === 'you' &&
+  (before.subject !== after.subject || (before.why ?? null) !== (after.why ?? null))
+
 export const applyTaskUpdate = (mirror: ProgressMirror, input: TaskUpdateInput, now: number): ProgressMirror => {
   if (input.status === 'deleted') {
     return { ...mirror, tasks: mirror.tasks.filter(one => one.id !== input.taskId), answered: withoutMarks(mirror, [input.taskId]), updated: now }
@@ -353,13 +359,15 @@ export const applyTaskUpdate = (mirror: ProgressMirror, input: TaskUpdateInput, 
     const updated = withMetadata(done, next.status === 'completed' ? completedMeta : input.metadata)
     // Handoff metadata can close a task that was pending at the start of this
     // update. Only the final open question is a new producer ask.
-    return updated.status !== 'completed' && updated.waiting === 'you' && asksYou(input.metadata) ? stampGuessed(renewQuestion(updated, mirror.questionSequence)) : updated
+    return (updated.status !== 'completed' && updated.waiting === 'you' && asksYou(input.metadata)) || isReworded(task, updated) ? stampGuessed(renewQuestion(updated, mirror.questionSequence)) : updated
   })
   // Claude asking the person again brings the step back, even in the words they answered.
+  const before = mirror.tasks.find(task => task.id === input.taskId)
   const updated = tasks.find(task => task.id === input.taskId)
   const isAskedAgain = updated !== undefined && updated.status !== 'completed' && updated.waiting === 'you' && asksYou(input.metadata)
+  const isRenewed = isAskedAgain || (before !== undefined && updated !== undefined && isReworded(before, updated))
 
-  return { ...mirror, tasks, ...(isAskedAgain ? { questionSequence: tasks.find(task => task.id === input.taskId)?.questionRevision ?? mirror.questionSequence } : {}), answered: isAskedAgain ? withoutMarks(mirror, [input.taskId]) : mirror.answered, updated: now }
+  return { ...mirror, tasks, ...(isRenewed ? { questionSequence: updated?.questionRevision ?? mirror.questionSequence } : {}), answered: isAskedAgain ? withoutMarks(mirror, [input.taskId]) : mirror.answered, updated: now }
 }
 
 export const applyTodoWrite = (mirror: ProgressMirror, todos: readonly TodoInput[], now: number): ProgressMirror => ({
@@ -391,43 +399,59 @@ export type ListedTask = { id: string; subject: string; status: Status; blockedB
 export const fromTaskList = (mirror: ProgressMirror, listed: readonly ListedTask[], now: number): ProgressMirror =>
   mirror.source === 'turns' && listed.length === 0 ? mirror : readList(mirror, listed, now)
 
-const readList = (mirror: ProgressMirror, listed: readonly ListedTask[], now: number): ProgressMirror => ({
-  ...mirror,
-  source: 'tasks',
-  // Marks of steps no longer listed go, and the turns' steps had none of Claude's.
-  answered: mirror.source === 'turns' ? {} : Object.fromEntries(Object.entries(mirror.answered ?? {}).filter(([id]) => listed.some(item => item.id === id))),
-  tasks: listed.map(item => {
+const readList = (mirror: ProgressMirror, listed: readonly ListedTask[], now: number): ProgressMirror => {
+  // A reload that lists new words for a step still waiting on the person renews its question,
+  // as a TaskUpdate that changes them does (#2035). Each such step takes the next revision.
+  let questionSequence = mirror.questionSequence
+  const tasks = listed.map((item): ProgressMirrorTask => {
     const known = mirror.tasks.find(task => task.id === item.id)
-    const handoffTo = known?.handoffTo && known.subject === item.subject ? known.handoffTo : undefined
-    const status = handoffTo ? 'completed' : item.status
-
-    const rebuilt: ProgressMirrorTask = {
-      id: item.id,
-      subject: item.subject,
-      status,
-      ...(handoffTo ? { handoffTo } : {}),
-      activeForm: known?.activeForm ?? '',
-      waiting: status === 'completed' ? null : (known?.waiting ?? null),
-      why: status === 'completed' ? null : (known?.why ?? null),
-      ask: status === 'completed' ? null : (known?.ask ?? null),
-      options: status === 'completed' ? [] : (known?.options ?? []),
-      command: status === 'completed' ? null : (known?.command ?? null),
-      link: status === 'completed' ? null : (known?.link ?? null),
-      blocked: status === 'completed' ? null : (known?.blocked ?? null),
-      blockedBy: [...item.blockedBy],
-      ...(known?.questionRevision === undefined ? {} : { questionRevision: known.questionRevision }),
-      // An explicitly refused list survives the rebuild with the task, so the re-stamp
-      // below keeps refusing it instead of guessing from the list's words (#1500).
-      ...(known?.optionsRefused === true ? { optionsRefused: true } : {}),
-    }
+    const task = listedTask(known, item)
     // The list's words are the file's words: re-stamp the binding from them, so the own
     // pane keeps its buttons under unchanged words and drops them under a hand edit, as
     // the ledger-backed views already do (#1500). A step answered in its own window
     // carries no binding, as before.
-    return known?.native === undefined ? stampGuessed(rebuilt) : rebuilt
-  }),
-  updated: now,
-})
+    const stamp = (one: ProgressMirrorTask): ProgressMirrorTask => (known?.native === undefined ? stampGuessed(one) : one)
+    if (known === undefined || !isReworded(known, task)) return stamp(task)
+    const renewed = renewQuestion(task, questionSequence)
+    questionSequence = renewed.questionRevision
+    return stamp(renewed)
+  })
+
+  return {
+    ...mirror,
+    source: 'tasks',
+    // Marks of steps no longer listed go, and the turns' steps had none of Claude's.
+    answered: mirror.source === 'turns' ? {} : Object.fromEntries(Object.entries(mirror.answered ?? {}).filter(([id]) => listed.some(item => item.id === id))),
+    tasks,
+    ...(questionSequence === mirror.questionSequence ? {} : { questionSequence }),
+    updated: now,
+  }
+}
+
+const listedTask = (known: ProgressMirrorTask | undefined, item: ListedTask): ProgressMirrorTask => {
+  const handoffTo = known?.handoffTo && known.subject === item.subject ? known.handoffTo : undefined
+  const status = handoffTo ? 'completed' : item.status
+
+  return {
+    id: item.id,
+    subject: item.subject,
+    status,
+    ...(handoffTo ? { handoffTo } : {}),
+    activeForm: known?.activeForm ?? '',
+    waiting: status === 'completed' ? null : (known?.waiting ?? null),
+    why: status === 'completed' ? null : (known?.why ?? null),
+    ask: status === 'completed' ? null : (known?.ask ?? null),
+    options: status === 'completed' ? [] : (known?.options ?? []),
+    command: status === 'completed' ? null : (known?.command ?? null),
+    link: status === 'completed' ? null : (known?.link ?? null),
+    blocked: status === 'completed' ? null : (known?.blocked ?? null),
+    blockedBy: [...item.blockedBy],
+    ...(known?.questionRevision === undefined ? {} : { questionRevision: known.questionRevision }),
+    // An explicitly refused list survives the rebuild with the task, so the re-stamp
+    // keeps refusing it instead of guessing from the list's words (#1500).
+    ...(known?.optionsRefused === true ? { optionsRefused: true } : {}),
+  }
+}
 
 export const isAllDone = (mirror: ProgressMirror): boolean =>
   mirror.tasks.length > 0 && mirror.tasks.every(task => task.status === 'completed')

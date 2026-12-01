@@ -1,17 +1,19 @@
+import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync, unlinkSync } from 'node:fs'
 import { request } from 'node:http'
 import { join, posix } from 'node:path'
 import { deliveryText, isHostTurn, SURFACE_IDS } from '../hooks/messaging.ts'
-import { isSessionEnd, isStepEnd, isTurnStart, STEP_END_MIN_MS, stepEndEnvelope, turnStartEnvelope } from '../hooks/hook-messages.ts'
+import { isSessionEnd, isStepEnd, isTurnStart, mailboxId, STEP_END_MIN_MS, stepEndEnvelope, stopWaitStep, turnStartEnvelope } from '../hooks/hook-messages.ts'
 import { sessionPushNote } from '../hooks/others.ts'
 import { parseProgress } from '../hooks/parse.ts'
 import { STRINGS } from '../hooks/strings.ts'
 import type { CodexReport } from '../hooks/codex.ts'
 import type { Strings } from '../hooks/i18n.ts'
 import type { CodexMeta } from '../hooks/runs.ts'
-import { HOOK_CLAIM } from '../hooks/hook-safety.ts'
+import { HOOK_CLAIM, HOOK_CODE, hookTimeout } from '../hooks/hook-safety.ts'
+import type { GrokHoldCode } from '../hooks/hook-safety.ts'
 import { hookMailbox } from './board-messaging.ts'
-import { antigravityInputIsIn, antigravityReplyFirstLines, antigravityTranscriptSize } from './antigravity-meta.ts'
+import { antigravityConversationMark, antigravityInputIsIn, antigravityLogWatch, antigravityReplyFirstLines, antigravityTranscriptSize } from './antigravity-meta.ts'
 import { readSessionMeta } from './codex-history.ts'
 import { defaultMessagesDirectory } from './runtime-folder.ts'
 
@@ -53,8 +55,10 @@ const readAckClaims = (files: string[], readLocal: (file: string) => string | nu
 // True when the claims were saved (or, with none left, removed); false when neither folder took them.
 const saveAckClaims = (files: string[], claims: AckClaim[], atomic: TurnDelivery['atomic'], checkDeadline: () => void): boolean => {
   if (claims.length === 0) {
-    for (const file of files) try { unlinkSync(file) } catch {}
-    return true
+    // Only a file that is not there counts as removed: one left behind would hand its spent codes to a later Stop.
+    let isRemoved = true
+    for (const file of files) try { unlinkSync(file) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') isRemoved = false }
+    return isRemoved
   }
   for (const file of files) {
     try { atomic(file, `${JSON.stringify({ version: 1, claims })}\n`, checkDeadline, true) } catch { continue }
@@ -127,6 +131,8 @@ export type TurnDelivery = {
   home: string
   root: string
   hookDeadline: number
+  // When the hook worker, or the shell it runs in, started (--hook-started); the Grok hold counts its end from it (#1404).
+  hookStarted?: number
   s: Strings
   // Antigravity's turn number for a turn start, from its turn log, sent with the take (#1396).
   seq?: number
@@ -350,9 +356,90 @@ const STOP_WAIT_VISIBLE_MS = 30_000
 const STOP_WAIT_CAP_MS = 28_000
 const STOP_WAIT_POLL_MS = 400
 const STOP_WAIT_EXECUTION_CAP = 8
+// The wait between tries to give back an answer claimed after agy's turn was taken.
+const STOP_WAIT_RELEASE_GAP_MS = 150
+// Kept back by a give-back while the hold looks, for its last word to the board (`end` in deliverAntigravityStopWait): a ping
+// of at most 250 ms, with 100 ms to spare. Kept by the hook's own clock: time a try takes beyond its request's wait (the
+// mailbox's file reads) comes out of it, and the end ping is then shorter or not sent (the card reads `nextTurn` after
+// HOLD_ALIVE_MS instead of at once). Where the answer goes does not depend on it.
+const STOP_WAIT_END_PING_MS = 350
+// A give-back's next try (#2045): how long its request may wait for the board, or null when no try fits. A try after the first
+// waits STOP_WAIT_RELEASE_GAP_MS before it; `keep` is the time held back after it: STOP_WAIT_END_PING_MS while the hold has
+// told the board it is looking and not yet said it ended, else nothing. No floor of its own, so a give-back is tried until
+// the hook's time runs out.
+export const giveBackTry = (tries: number, now: number, hookDeadline: number, keep: number): number | null => {
+  const left = hookDeadline - now - keep - (tries > 0 ? STOP_WAIT_RELEASE_GAP_MS : 0)
+  return left > 0 ? Math.min(1500, left) : null
+}
+// The give-back's tries (#2045), with its clock, its sleep and its release passed in, so a test runs the same loop on a
+// simulated clock: null once the board took the answer back, else the last error (MAILBOX_FAILED when no try fitted).
+export type GiveBackIo = {
+  now: () => number
+  sleep: (ms: number) => Promise<void>
+  release: (wait: number) => Promise<void>
+}
+export const runGiveBack = async (hookDeadline: number, keep: number, io: GiveBackIo): Promise<string | null> => {
+  let releaseError = 'MAILBOX_FAILED'
+  for (let tries = 0; giveBackTry(tries, io.now(), hookDeadline, keep) !== null; tries++) {
+    if (tries > 0) await io.sleep(STOP_WAIT_RELEASE_GAP_MS)
+    const wait = giveBackTry(0, io.now(), hookDeadline, keep)
+    if (wait === null) break
+    try {
+      await io.release(wait)
+      return null
+    } catch (error) {
+      releaseError = error instanceof Error && error.message ? error.message : 'MAILBOX_FAILED'
+    }
+  }
+  return releaseError
+}
+
+// The hold's wait (#2078), with its clock, its sleep and its board passed in, so a test runs the same loop on a simulated clock.
+export type StopWaitIo = {
+  now: () => number
+  sleep: (ms: number) => Promise<void>
+  hasQuestion: () => boolean
+  look: () => Promise<boolean>
+  poll: (left: number) => Promise<boolean>
+  end: () => Promise<void>
+  // True once the person stopped agy's turn (#2045): the hold ends at once and makes no last poll.
+  isGone: () => boolean
+}
+export const runStopWait = async (hookDeadline: number, io: StopWaitIo): Promise<boolean> => {
+  const waitEnd = Math.min(io.now() + STOP_WAIT_CAP_MS, hookDeadline - 1000)
+  try {
+    for (let iter = 1; io.now() < waitEnd; iter++) {
+      const sleepMs = Math.min(STOP_WAIT_POLL_MS, waitEnd - io.now())
+      if (sleepMs <= 0) break
+      await io.sleep(sleepMs)
+      if (io.isGone()) break
+      // Each step runs only if the end still fits after its longest run (stopWaitStep), so the end below always has its time.
+      let step = stopWaitStep(iter, false, io.now(), hookDeadline)
+      if (step.do === 'look') {
+        // Reading the question takes time no step budgets (a large progress.md), so the rule is read again after it.
+        if (!io.hasQuestion()) break
+        step = stopWaitStep(iter, false, io.now(), hookDeadline)
+        if (step.do !== 'look' || !await io.look()) break
+        step = stopWaitStep(iter, true, io.now(), hookDeadline)
+      }
+      if (step.do !== 'poll') break
+      if (await io.poll(step.left)) return true
+    }
+    // An answer sent while the board still read `now` is the hold's to hand over: the hold first says it ended, then looks
+    // once more. The board decides a send's line and queues it in one step, so every send after the end reads `nextTurn`,
+    // and every send before it is in the mailbox by the time the board answers the end.
+    await io.end()
+    const left = hookDeadline - io.now()
+    return left >= 300 && !io.isGone() ? await io.poll(left) : false
+  } finally {
+    await io.end()
+  }
+}
 
 // Loopback-only ping check for an open visible board page (#1841); never reads any Antigravity port, token, or sign-in.
-const boardPageAgo = async (messages: string, timeoutMs: number): Promise<number | null> => {
+// `holdId`: the hold's session mailbox, sent with the look so the board reads this session's route as `now` while the looks keep coming (#2045).
+// `isEnd`: the hold's last word, so the board reads the session's route as `nextTurn` again at once rather than after HOLD_ALIVE_MS.
+const boardPageAgo = async (messages: string, timeoutMs: number, holdId?: string, isEnd = false): Promise<number | null> => {
   let owner: { pid?: unknown; url?: unknown }
   try {
     const lockRaw = readFileSync(join(messages, 'server.lock'), 'utf8')
@@ -372,7 +459,7 @@ const boardPageAgo = async (messages: string, timeoutMs: number): Promise<number
   return await new Promise<number | null>(resolve => {
     let settled = false
     const finish = (value: number | null): void => { if (!settled) { settled = true; clearTimeout(timer); resolve(value) } }
-    const req = request(new URL('/api/ping', url), { method: 'GET', headers: { 'x-board-token': token } }, res => {
+    const req = request(new URL('/api/ping', url), { method: 'GET', headers: { 'x-board-token': token, ...(holdId === undefined ? {} : { 'x-board-hold': holdId }), ...(holdId !== undefined && isEnd ? { 'x-board-hold-end': '1' } : {}) } }, res => {
       let text = ''
       res.setEncoding('utf8')
       res.on('data', chunk => { text += chunk; if (text.length > 65_536) { req.destroy(); finish(null) } })
@@ -391,16 +478,19 @@ const boardPageAgo = async (messages: string, timeoutMs: number): Promise<number
   })
 }
 
-const hasWaitingQuestion = (progress: string, session: string, readLocal: (file: string) => string | null, hash: (text: string) => string): boolean => {
+// Whether the session's row waits on the person; null when progress.md could not be read.
+const questionState = (progress: string, session: string, readLocal: (file: string) => string | null, hash: (text: string) => string, agent = 'antigravity'): boolean | null => {
   try {
     const text = readLocal(progress)
-    if (text === null) return false
-    const shortId = hash(`antigravity:${session}`).slice(0, 8)
+    if (text === null) return null
+    const shortId = hash(`${agent}:${session}`).slice(0, 8)
     return parseProgress(text).some(project => project.tasks.some(task =>
-      task.auto?.agent === 'antigravity' && (task.auto.session === shortId || task.auto.resume === session)
+      task.auto?.agent === agent && (task.auto.session === shortId || task.auto.resume === session)
       && task.auto.state === 'waiting' && task.steps.some(step => step.status === 'waiting')))
-  } catch { return false }
+  } catch { return null }
 }
+const hasWaitingQuestion = (progress: string, session: string, readLocal: (file: string) => string | null, hash: (text: string) => string, agent = 'antigravity'): boolean =>
+  questionState(progress, session, readLocal, hash, agent) === true
 
 // Route H (#1841): second sequential agy Stop handler (`StopWait`, 30 s budget).
 // Claims an already-queued board message or waits while a waiting `[?]` block and a visible board page are active,
@@ -444,6 +534,28 @@ export const deliverAntigravityStopWait = async (
     return true
   }
 
+  // The person can stop agy's turn (Esc, Ctrl+C) or send their own text into it (alt+m) while this hook runs, and agy may then
+  // drop what the hook prints (#2045 A2). agy has no hook for either, but its log says so at once; the watch reads only what
+  // agy logs from now on.
+  const logWatch = antigravityLogWatch(raw.transcriptPath, home, session)
+  // An answer claimed after the turn was taken goes back to the queue for the next turn, and nothing is printed. A claim left
+  // past its lease is never handed out again, so a give-back that failed is tried again on a new connection until the hook's
+  // time runs out, less `keep` (runGiveBack); giving the same claim back twice changes nothing. Each request may wait the
+  // try's whole time for the board, not a turn-start hook's 150 ms, so a slow board's answer is read rather than tried again.
+  // The hook ends within its 30 s timeout, so every try is made within the claim's 30 s lease. A give-back the board took has
+  // put the answer back, even when its reply is lost. The error line below goes to the hook's stderr, which the installed hook
+  // worker does not keep. What becomes of the answer when the hook ends with its give-back unanswered: #2084.
+  const giveBack = async (mailbox: ReturnType<typeof hookMailbox>, keep: number): Promise<void> => {
+    const ref = mailbox.lastRef
+    if (ref === null) return
+    const releaseError = await runGiveBack(hookDeadline, keep, {
+      now: () => Date.now(),
+      sleep: ms => new Promise(done => setTimeout(done, ms)),
+      release: wait => hookMailbox(messages, wait, wait).release('antigravity', session, ref, Date.now()),
+    })
+    if (releaseError !== null) reportMailbox(mailbox, releaseError, false)
+  }
+
   let immediateBox: ReturnType<typeof hookMailbox> | undefined
   let immediate = null
   let immediateError: string | null = null
@@ -454,25 +566,55 @@ export const deliverAntigravityStopWait = async (
     immediateError = error instanceof Error && error.message ? error.message : 'MAILBOX_FAILED'
   }
   reportMailbox(immediateBox, immediateError)
-  if (immediate !== null && immediateBox !== undefined) return await handOver(immediate, immediateBox)
+  if (immediate !== null && immediateBox !== undefined) {
+    // An answer queued before the turn ended, claimed as the person took the turn, or when agy's log can no longer say: it
+    // waits for the next turn, and the hold, not started, has nothing to say after the give-back. With no log there at all,
+    // the answer is handed over as before.
+    if (logWatch !== null && logWatch() !== false) {
+      await giveBack(immediateBox, 0)
+      return false
+    }
+    return await handOver(immediate, immediateBox)
+  }
   if (immediateBox === undefined || immediateBox.hasNoFolder) return false
 
   if (!hasWaitingQuestion(progress, session, readLocal, hash)) return false
-  const initialAgo = await boardPageAgo(messages, Math.min(250, Math.max(50, hookDeadline - Date.now())))
-  if (initialAgo === null || initialAgo > STOP_WAIT_VISIBLE_MS) return false
+  // After Esc or Ctrl+C agy also writes this conversation's database, about a second later; it writes neither the log line nor
+  // the database while the hold waits. The hold notes the database now and claims nothing once either says the turn was taken.
+  // With no database or no log to watch it does not hold, and a log it can no longer read ends the hold, so an answer waits for
+  // the next turn rather than going to a turn that may be gone. The database alone would miss the first second after Esc or
+  // Ctrl+C, and alt+m altogether.
+  const turnMark = antigravityConversationMark(raw.transcriptPath, home, session)
+  if (turnMark === null || logWatch === null) return false
+  // Once seen, a taken turn stays taken.
+  let isTaken = false
+  const isTurnGone = (): boolean => isTaken ||= logWatch() !== false
+    || antigravityConversationMark(raw.transcriptPath, home, session) !== turnMark
+  // A turn taken while the hook's first look waited for the board: the hold does not start, so the card never reads `now`.
+  if (isTurnGone()) return false
+  // The hold tells the board it is looking (#2045) only once a page was seen, so a hold that is about to end never makes the board read `now`.
+  const holdId = mailboxId('antigravity', session)
+  const isLooking = async (timeoutMs: number): Promise<boolean> => {
+    const ago = await boardPageAgo(messages, timeoutMs)
+    if (ago === null || ago > STOP_WAIT_VISIBLE_MS) return false
+    await boardPageAgo(messages, timeoutMs, holdId)
+    return true
+  }
+  // The hold tells the board it is looking only when it will still have time to say it ended and look once more.
+  if (stopWaitStep(5, false, Date.now(), hookDeadline).do !== 'look') return false
+  if (!await isLooking(250)) return false
 
-  const waitEnd = Math.min(Date.now() + STOP_WAIT_CAP_MS, hookDeadline - 1000)
-  for (let iter = 1; Date.now() < waitEnd; iter++) {
-    const sleepMs = Math.min(STOP_WAIT_POLL_MS, waitEnd - Date.now())
-    if (sleepMs <= 0) break
-    await new Promise(done => setTimeout(done, sleepMs))
+  // However the hold ends (an answer handed over, its cap, the page gone, the question settled), it says so, so the card
+  // goes back to `nextTurn` at once (#2045). A hold that dies without this word is dropped after HOLD_ALIVE_MS.
+  let hasEnded = false
+  const end = async (): Promise<void> => {
+    if (hasEnded) return
+    hasEnded = true
     const left = hookDeadline - Date.now()
-    if (left < 300) break
-    if (iter % 5 === 0) {
-      if (!hasWaitingQuestion(progress, session, readLocal, hash)) break
-      const ago = await boardPageAgo(messages, Math.min(250, left))
-      if (ago === null || ago > STOP_WAIT_VISIBLE_MS) break
-    }
+    if (left > 150) await boardPageAgo(messages, Math.min(250, left - 100), holdId, true)
+  }
+  // One look in the session's mailbox: true once an answer was handed over.
+  const poll = async (left: number): Promise<boolean> => {
     let pollBox: ReturnType<typeof hookMailbox> | undefined
     let polled = null
     let pollError: string | null = null
@@ -483,7 +625,299 @@ export const deliverAntigravityStopWait = async (
       pollError = error instanceof Error && error.message ? error.message : 'MAILBOX_FAILED'
     }
     reportMailbox(pollBox, pollError)
-    if (polled !== null && pollBox !== undefined) return await handOver(polled, pollBox)
+    if (polled === null || pollBox === undefined) return false
+    // The turn was taken after the hold last looked and before the board answered its claim. The give-back keeps 350 ms back
+    // for the hold's last word to the board, unless the hold already said it ended (the last poll).
+    if (isTurnGone()) {
+      await giveBack(pollBox, hasEnded ? 0 : STOP_WAIT_END_PING_MS)
+      return false
+    }
+    return await handOver(polled, pollBox)
   }
-  return false
+  return await runStopWait(hookDeadline, {
+    now: () => Date.now(),
+    sleep: ms => new Promise(done => setTimeout(done, ms)),
+    hasQuestion: () => hasWaitingQuestion(progress, session, readLocal, hash),
+    look: () => isLooking(250),
+    poll,
+    end,
+    isGone: isTurnGone,
+  })
+}
+
+// Grok Build's own Stop hold (#1404): a second Stop command, run after the reporter, that keeps a turn that ended on a question
+// open until the person answers on the board, then blocks the stop with the answer, so Grok goes on in the same turn. An answer
+// left queued is taken at the next `end_turn` Stop, question or not (the next-turn floor). The hold takes no claim while it
+// waits, ends with no output when the board stops, and takes nothing once less than STEP_END_MIN_MS is left before its end.
+const GROK_HOLD_POLL_MS = 1000
+// Only a test process may shorten the poll, so a test that waits several polls runs in a fraction of the time.
+const grokHoldPollMs = (): number => process.env.AGENT_BOARD_TEST_PID && Number(process.env.AGENT_BOARD_GROK_HOLD_POLL_MS) > 0
+  ? Math.min(Number(process.env.AGENT_BOARD_GROK_HOLD_POLL_MS), GROK_HOLD_POLL_MS) : GROK_HOLD_POLL_MS
+// Grok counts the hook's timeout from when it started the hook's shell; the hold reads that start from the shell's row, and
+// ends this much before Grok's count says, for the row's whole seconds outside Windows and the last write (#1404).
+const GROK_SHELL_ALLOWANCE_MS = 60_000
+// A read of Grok's window list, the board's lock or progress.md can fail while another program replaces the file: a poll with
+// any read that failed takes nothing, and this many such polls in a row end the hold.
+const GROK_HOLD_MISSES = 3
+// The shell's row is read once, before anything touches the mailbox; each read is given this long, and one that takes longer
+// reads as unknown, so nothing is taken (outside Windows the shell and its parent are two reads). Live on Windows it took 2.2 to
+// 3.8 s (#1404).
+const GROK_ROW_TIMEOUT_MS = 10_000
+
+type MailboxMessage = NonNullable<Awaited<ReturnType<ReturnType<typeof hookMailbox>['turn']>>>
+
+const isAlive = (pid: number): boolean => {
+  try { process.kill(pid, 0); return true } catch (error) { return (error as NodeJS.ErrnoException).code === 'EPERM' }
+}
+
+// Grok runs each hook through a shell (powershell.exe on Windows, live #1404) and the board's hook worker starts this script, so
+// neither parent ends with Grok. Grok's own list of open windows (active_sessions.json: session_id and pid, live) names its
+// process; a run with no window (`-p`) is not on it. Returns the live processes listed for the session, or null when the list
+// could not be read: that includes an entry for the session whose pid is not a positive whole number and an entry with no
+// readable session id (not a string, empty, or with white space at either end: ids are compared exactly), since an entry that
+// cannot be read may be the open window. Another session's entry is ignored whatever else it holds, and an entry whose process
+// has ended is dropped.
+const grokWindows = (session: string, home: string, readLocal: (file: string) => string | null): number[] | null => {
+  try {
+    const saved = readLocal(join(process.env.GROK_HOME || join(home, '.grok'), 'active_sessions.json'))
+    if (saved === null) return null
+    const list = JSON.parse(saved) as unknown
+    if (!Array.isArray(list)) return null
+    const pids: number[] = []
+    for (const one of list) {
+      if (typeof one !== 'object' || one === null) return null
+      const id = (one as Json).session_id
+      if (typeof id !== 'string' || id === '' || id !== id.trim()) return null
+      if (id !== session) continue
+      const pid = (one as Json).pid
+      if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0) return null
+      if (isAlive(pid)) pids.push(pid)
+    }
+    return pids
+  } catch { return null }
+}
+
+// The shell Grok started this hook in (the hook worker names it): its parent, and the start of both, from the shell's row and
+// its parent's (Windows: two CIM rows by pid; elsewhere `ps -p`); null when the shell's row could not be read, and a start of
+// null where one could not. A test process may give a file of `pid ppid startMs` lines instead, so a test pays no system read.
+type ShellRow = { ppid: number; started: number | null; parentStarted: number | null }
+const shellRow = (shellPid: number): ShellRow | null => {
+  const rows = new Map<number, { ppid: number; started: number | null }>()
+  const add = (pid: number, ppid: number, started: number | null): void => {
+    if (Number.isSafeInteger(pid) && pid > 0 && Number.isSafeInteger(ppid) && ppid >= 0) rows.set(pid, { ppid, started })
+  }
+  const options = { encoding: 'utf8' as const, timeout: GROK_ROW_TIMEOUT_MS, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] as ['ignore', 'pipe', 'ignore'] }
+  try {
+    const seam = process.env.AGENT_BOARD_TEST_PID ? process.env.AGENT_BOARD_TEST_PROCESS_TABLE : undefined
+    if (seam) {
+      for (const line of readFileSync(seam, 'utf8').split(/\r?\n/)) {
+        const [pid, ppid, started] = line.trim().split(/\s+/).map(Number)
+        add(pid, ppid, Number.isFinite(started) ? started : null)
+      }
+    } else if (process.platform === 'win32') {
+      const shell = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+      const out = execFileSync(shell, ['-NoProfile', '-NonInteractive', '-Command',
+        `$s = Get-CimInstance Win32_Process -Filter "ProcessId=${shellPid}" -ErrorAction Stop; if ($s) { $p = Get-CimInstance Win32_Process -Filter "ProcessId=$($s.ParentProcessId)" -ErrorAction Stop; foreach ($r in @($s, $p)) { if ($r) { "$($r.ProcessId) $($r.ParentProcessId) $(if ($r.CreationDate) { $r.CreationDate.ToFileTimeUtc() })" } } }`], options)
+      for (const line of out.split(/\r?\n/)) {
+        const [pid, ppid, filetime = ''] = line.trim().split(/\s+/)
+        add(Number(pid), Number(ppid), /^\d+$/.test(filetime) ? Number(BigInt(filetime) / 10000n - 11644473600000n) : null)
+      }
+    } else {
+      // Whole seconds since each start, so a start is taken a second early; both rows lose the same second.
+      const now = Date.now()
+      const read = (pid: number): void => {
+        const [ppid, etime = ''] = execFileSync('/bin/ps', ['-o', 'ppid=,etime=', '-p', String(pid)], { ...options, env: { ...process.env, LC_ALL: 'C' } }).trim().split(/\s+/)
+        const at = /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/.exec(etime)
+        add(pid, Number(ppid), at ? now - (((Number(at[1] ?? 0) * 24 + Number(at[2] ?? 0)) * 60 + Number(at[3])) * 60 + Number(at[4]) + 1) * 1000 : null)
+      }
+      read(shellPid)
+      const parent = rows.get(shellPid)?.ppid
+      if (parent !== undefined && parent > 1) read(parent)
+    }
+  } catch { return null }
+  const shell = rows.get(shellPid)
+  if (shell === undefined) return null
+  return { ppid: shell.ppid, started: shell.started, parentStarted: rows.get(shell.ppid)?.started ?? null }
+}
+
+// Who may take for this Stop, decided before anything touches the mailbox (#1404). Every Grok on a session has the same session
+// id, so the one fact that tells them apart is the process: `owner` when the shell's own parent is a window Grok lists for the
+// session and started no later than the shell (a reused pid started later); `windowless` when no live window is listed and the
+// shell's parent is alive and started no later than the shell, a plain `-p` run that may take an answer already queued but never
+// holds (a parent that has ended is `notOwner`); `notOwner` for any other Grok, a `-p --resume` of the session started while its
+// window is open included; `unknown` when the list or the shell's row, or a start the check needs, could not be read, or the hook
+// worker names no shell. The row is read before any branch. Only `owner` and `windowless` take.
+type GrokGate = { kind: 'owner'; pid: number; shellStarted: number } | { kind: 'windowless'; pid: number } | { kind: 'notOwner' | 'unknown' }
+export const grokGate = (session: string, home: string, readLocal: (file: string) => string | null, shellPid: number): GrokGate => {
+  if (!Number.isSafeInteger(shellPid) || shellPid <= 1) return { kind: 'unknown' }
+  const listed = grokWindows(session, home, readLocal)
+  if (listed === null) return { kind: 'unknown' }
+  const row = shellRow(shellPid)
+  if (row === null) return { kind: 'unknown' }
+  if (listed.length === 0) {
+    if (!(row.ppid > 1)) return { kind: 'unknown' }
+    if (!isAlive(row.ppid)) return { kind: 'notOwner' }
+    if (row.started === null || row.parentStarted === null) return { kind: 'unknown' }
+    return row.parentStarted > row.started ? { kind: 'notOwner' } : { kind: 'windowless', pid: row.ppid }
+  }
+  if (!listed.includes(row.ppid)) return { kind: 'notOwner' }
+  if (row.started === null || row.parentStarted === null) return { kind: 'unknown' }
+  if (row.parentStarted > row.started) return { kind: 'notOwner' }
+  return { kind: 'owner', pid: row.ppid, shellStarted: row.started }
+}
+
+// Whether the board's lock names a live process (loopback board, no ping: a closed page does not end the hold); null when the
+// lock could not be read, as between one board's stop and the next one's start.
+const boardState = (messages: string): boolean | null => {
+  let lock: string
+  try { lock = readFileSync(join(messages, 'server.lock'), 'utf8') } catch { return null }
+  return /^[1-9][0-9]*$/.test(lock) ? isAlive(Number(lock)) : null
+}
+
+export const deliverGrokStopHold = async (
+  delivery: Omit<TurnDelivery, 'mode' | 'agent' | 'event' | 'report' | 'folder' | 'base' | 'hereNames'>,
+): Promise<boolean> => {
+  const { session, raw, progress, home, root, hookDeadline, hookStarted, s, workerAccepts, hash, readLocal, atomic, checkDeadline } = delivery
+  // Only a turn that ended by itself: a cancelled turn, a shutdown or a closed channel takes nothing and holds nothing.
+  if (raw.reason !== 'end_turn') return false
+  const messages = defaultMessagesDirectory(progress, home, process.env, process.platform)
+  const files = ackClaimsFiles(root, messages, hash(`grok:${session}`), 'grok-acks')
+  // The hook worker, and the shell Grok started it in, which the worker names (one older than this names none: no take).
+  const shellPid = Number(process.env.AGENT_BOARD_HOOK_PARENT)
+  const parents = [process.ppid, shellPid].filter(pid => Number.isSafeInteger(pid) && pid > 1)
+  let end = Math.min(hookDeadline, (hookStarted ?? Date.now()) + hookTimeout('grok', 'StopHold') - GROK_SHELL_ALLOWANCE_MS)
+  // Each code once, on its own line, for the hook worker to keep in the hook log.
+  const said = new Set<GrokHoldCode>()
+  const code = (one: GrokHoldCode): void => {
+    if (said.has(one)) return
+    said.add(one)
+    process.stderr.write(`${HOOK_CODE} ${one}\n`)
+  }
+  let lastIssue: string | null = null
+  const reportMailbox = (mailbox: ReturnType<typeof hookMailbox> | undefined, setupError: string | null = null, dedupe = true, failed: GrokHoldCode = 'GROK_MAILBOX_FAILED'): void => {
+    const issue = mailbox?.hasDeferred ? 'DEFERRED' : (mailbox?.error ?? setupError)
+    if (issue === null || (dedupe && issue === lastIssue)) return
+    if (dedupe) lastIssue = issue
+    process.stderr.write(`${issue === 'DEFERRED' ? s.localAgentMailboxDeferred : mailboxFailedLine(s, issue)}\n`)
+    // The mailbox's own code can be any errno or board code: the hook log gets one of the fixed set. A board too busy to answer
+    // in time is no fault (what it may have claimed goes back, and the answer waits for the next Stop), so it logs nothing.
+    if (issue !== 'DEFERRED') code(issue === 'BOARD_OLDER' ? 'BOARD_OLDER' : failed)
+  }
+  const unsaved = (): void => {
+    process.stderr.write(`${s.localAgentMailboxFailed('ACK_CLAIM_UNSAVED')}\n`)
+    code('ACK_CLAIM_UNSAVED')
+  }
+
+  if (end - Date.now() < STEP_END_MIN_MS) return false
+  // A hook whose shell or worker has gone must not take a message nobody can receive.
+  if (!parents.every(isAlive)) return false
+  // Who may take, before anything touches the mailbox: every Grok on a session has its id, so only the window whose shell ran
+  // this hook, or a run with no window at all, takes; any other Grok leaves the answer Queued and the saved codes alone.
+  const gate = grokGate(session, home, readLocal, shellPid)
+  if (gate.kind === 'notOwner') { code('GROK_NOT_OWNER'); return false }
+  if (gate.kind === 'unknown') { code('GROK_OWNER_UNKNOWN'); return false }
+  if (gate.kind === 'owner') end = Math.min(end, gate.shellStarted + hookTimeout('grok', 'StopHold') - GROK_SHELL_ALLOWANCE_MS)
+  if (end - Date.now() < STEP_END_MIN_MS) return false
+
+  // The reply of the turn this Stop ends acknowledges a message an earlier hold handed over. A claim is spent at the first Stop
+  // after its hand-over, matched or not; only an acknowledgement the board did not take is kept, as matched.
+  const claims = readAckClaims(files, readLocal)
+  if (claims.length > 0) {
+    const reply = raw.lastAssistantMessage ?? raw.last_assistant_message
+    const lines = typeof reply === 'string' ? reply.split(/\r?\n/).map(line => line.trim()) : []
+    const kept: AckClaim[] = []
+    let ackBox: ReturnType<typeof hookMailbox> | undefined
+    let ackSetup: string | null = null
+    try { ackBox = hookMailbox(messages, Math.max(300, Math.min(1500, hookDeadline - Date.now()))) } catch (error) { ackSetup = error instanceof Error && error.message ? error.message : 'MAILBOX_FAILED' }
+    for (const claim of claims) {
+      if (claim.matched !== true && !lines.some(line => line === `ACK ${claim.nonce}` || line.startsWith(`ACK ${claim.nonce} `))) continue
+      try {
+        if (ackBox === undefined) throw new Error(ackSetup ?? 'MAILBOX_FAILED')
+        await ackBox.ack('grok', session, claim.id, claim.nonce, `ACK ${claim.nonce}`, Date.now())
+      } catch { kept.push({ id: claim.id, nonce: claim.nonce, matched: true }); reportMailbox(ackBox, ackSetup ?? 'MAILBOX_FAILED') }
+    }
+    // Read again before saving: another window's hold may have saved a new code while this one waited on the board.
+    const handled = new Set(claims.map(one => one.id))
+    const latest = readAckClaims(files, readLocal).filter(one => !handled.has(one.id))
+    if (!saveAckClaims(files, [...latest, ...kept].slice(-ACK_CLAIMS_KEEP), atomic, checkDeadline)) unsaved()
+  }
+
+  const handOver = async (message: MailboxMessage, mailbox: ReturnType<typeof hookMailbox>): Promise<boolean> => {
+    // Grok may have gone while the board answered the take: nothing can receive the block, so the claim goes back and the
+    // answer stays Queued for Grok's next turn, never read as delivered (#2059, Codex review of 39dd5d24).
+    const grokPid = gate.kind === 'owner' || gate.kind === 'windowless' ? gate.pid : null
+    if (!parents.every(isAlive) || grokPid === null || !isAlive(grokPid)) {
+      let isBack = false
+      const ref = mailbox.lastRef
+      if (ref !== null) try { await mailbox.release('grok', session, ref, Date.now()); isBack = true } catch {}
+      code(isBack ? 'GROK_GONE_GIVEN_BACK' : 'GROK_GONE_NOT_GIVEN_BACK')
+      return false
+    }
+    // Printed before anything says it was handed over: a write that fails leaves the claim unaccepted, so it reads Unsure.
+    try {
+      await new Promise<void>((done, fail) => process.stdout.write(`${JSON.stringify(stepEndEnvelope(deliveryText(message, s)))}\n`, error => error ? fail(error) : done()))
+    } catch { return true }
+    // The code is kept for the next Stop before the acceptance, so a hook killed after Grok has the message still leaves it.
+    let isSaved = false
+    if (/^[0-9a-f]{6}$/.test(message.nonce)) {
+      try { isSaved = saveAckClaims(files, [...readAckClaims(files, readLocal).filter(one => one.id !== message.id), { id: message.id, nonce: message.nonce }].slice(-ACK_CLAIMS_KEEP), atomic, checkDeadline) } catch {}
+    }
+    if (!isSaved) unsaved()
+    let isAccepted = false
+    let acceptError: string | null = null
+    try { isAccepted = await acceptHandOver(mailbox, workerAccepts, 'grok', session, message) } catch (error) {
+      acceptError = error instanceof Error && error.message ? error.message : 'MAILBOX_FAILED'
+    }
+    // Grok has the message, but the board did not take its acceptance: it reads Unsure after its lease, so say why.
+    if (!isAccepted) reportMailbox(mailbox, acceptError ?? 'MAILBOX_FAILED', false, 'GROK_ACCEPT_FAILED')
+    return true
+  }
+
+  const take = async (): Promise<{ box: ReturnType<typeof hookMailbox> | undefined; message: MailboxMessage | null }> => {
+    let box: ReturnType<typeof hookMailbox> | undefined
+    let message: MailboxMessage | null = null
+    let error: string | null = null
+    try {
+      box = hookMailbox(messages, Math.min(1500, end - Date.now()))
+      message = await box.turn('grok', session, SURFACE_IDS.cli, Date.now()) ?? null
+    } catch (caught) { error = caught instanceof Error && caught.message ? caught.message : 'MAILBOX_FAILED' }
+    reportMailbox(box, error)
+    return { box, message }
+  }
+
+  const first = await take()
+  if (first.message !== null && first.box !== undefined) return await handOver(first.message, first.box)
+  // A run with no window takes an answer already queued (the next-turn floor), but never holds.
+  if (gate.kind !== 'owner') return false
+  // A Stop that ends a turn a hold continued takes an answer already queued, but never holds: until the next prompt the row
+  // still shows the question that turn just answered, so holding would keep Grok waiting on an answered question (live, #1404).
+  if (raw.stopHookActive === true || raw.stop_hook_active === true) return false
+  if (questionState(progress, session, readLocal, hash, 'grok') !== true) return false
+  // Only a Stop that finds a question waiting, with a board running, holds; one with no board says so in the hook log.
+  if (first.box === undefined || first.box.hasNoFolder || boardState(messages) !== true) {
+    process.stderr.write(`${s.localAgentMailboxFailed('GROK_HOLD_NO_BOARD')}\n`)
+    code('GROK_HOLD_NO_BOARD')
+    return false
+  }
+  const pollMs = grokHoldPollMs()
+  for (let misses = 0; ;) {
+    await new Promise(done => setTimeout(done, Math.min(pollMs, Math.max(0, end - STEP_END_MIN_MS - Date.now()))))
+    if (end - Date.now() < STEP_END_MIN_MS) return false
+    // A hook killed with its worker or its shell, or whose Grok has gone, must not take a message nobody can receive.
+    if (!parents.every(isAlive) || !isAlive(gate.pid)) return false
+    // Every poll reads the window list, the board's lock and the row: a window closed, a board stopped or a row no longer
+    // waiting on the person (answered in Grok itself, say) ends the hold; a poll with any read that failed takes nothing, and
+    // three such polls in a row end it.
+    const listed = grokWindows(session, home, readLocal)
+    const board = boardState(messages)
+    const question = questionState(progress, session, readLocal, hash, 'grok')
+    if ((listed !== null && !listed.includes(gate.pid)) || board === false || question === false) return false
+    if (listed === null || board === null || question === null) {
+      if (++misses >= GROK_HOLD_MISSES) return false
+      continue
+    }
+    misses = 0
+    const next = await take()
+    if (next.message !== null && next.box !== undefined) return await handOver(next.message, next.box)
+  }
 }

@@ -33,12 +33,13 @@ import { installControlRoot, withInstallLock } from './install-control'
 import { ConnectTransaction } from './connect-transaction'
 import { boardPromptHelper, boardRequestWords, boardRun, deliveryRequestWords, isBoardRequest } from '../hooks/board-commands'
 import { PROMPT_EVENTS } from '../hooks/inbox'
+import { approvalWords as maskedWords } from '../hooks/redact'
 import { hookProgram, windowsHookNode } from './windows-hook-node'
 import { claimHookRecovery } from './hook-recovery-owner'
 import { findSessionFile, readSessionMeta } from './codex-history'
 import { RELEASED } from '../hooks/released'
 import { CODEX_LEAST_VERSION, deliveryText, SURFACE_IDS } from '../hooks/messaging'
-import { antigravitySurface, deliverAntigravityStopWait, deliverTurnEvent } from './hook-delivery'
+import { antigravitySurface, deliverAntigravityStopWait, deliverGrokStopHold, deliverTurnEvent } from './hook-delivery'
 import { appendTurnStart, appendTurnStop, checkStoreFile, hookMailbox, startSeq, workerTurnMark } from './board-messaging'
 import { isTurnStart } from '../hooks/hook-messages'
 import { defaultMessagesDirectory } from './runtime-folder'
@@ -621,9 +622,10 @@ const saveReporterTail = (progress: string, fragment: Buffer): string => {
   }
 }
 
-// Codex and Cursor events name the session's folder. Of the status hooks, only OpenCode's plugin
-// (#217) and DeepSeek's (#1118) send one for that; the others keep their agent's heading.
-const filesByFolder = (mode: string, agent: string): boolean => mode === '--codex-event' || mode === '--agent-status' && (agent === 'opencode' || agent === 'deepseek')
+// Codex and Cursor events name the session's folder. Of the status hooks, OpenCode's plugin (#217),
+// DeepSeek's (#1118), Grok's (workspaceRoot) and Hermes's (cwd, #2044) file by it; Gemini (retired)
+// and Muse (frozen) keep their agent's heading.
+const filesByFolder = (mode: string, agent: string): boolean => mode === '--codex-event' || mode === '--agent-status' && (agent === 'opencode' || agent === 'deepseek' || agent === 'grok' || agent === 'hermes')
 
 // `planInput` is a plan the --plan-event step already turned into a report's input: the report then
 // runs as --report does and prints nothing, because Codex and Gemini read a hook's stdout as a decision.
@@ -650,7 +652,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     if (plan === null) return true
     // A plan with no block yet files like this agent's own status events: by the session's folder
     // for the agents that name one, else under the agent's own heading (never Codex's for another agent).
-    const planProject = ['codex', 'cursor', 'opencode'].includes(agent) ? folderProject(rawPlan.cwd) || agent : agent
+    const planProject = ['codex', 'cursor', 'opencode', 'grok', 'hermes'].includes(agent) ? folderProject(rawPlan.cwd || rawPlan.workspaceRoot) || agent : agent
     return runCodexLocal([...args.filter(arg => arg !== '--plan-event'), '--codex-report', '--session', plan.session], boardPath, s, { ...plan.input, planProject })
   }
   const home = resolve(flag('--home') ?? homedir())
@@ -832,7 +834,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     // release (DeepSeek's too) hands a claim back: DeepSeek's plugin gives back what it took for a session that is working (#1870).
     // The hook worker's accept (#1886): a hook agent may only accept, within the deadline the worker passes, with a hook's short waits.
     const hookDeadline = flag('--hook-deadline')
-    const isHookAccept = ['codex', 'antigravity', 'cursor', 'gemini', 'muse'].includes(agent) && action === 'accept' && hookDeadline !== undefined
+    const isHookAccept = ['codex', 'antigravity', 'cursor', 'gemini', 'grok', 'muse'].includes(agent) && action === 'accept' && hookDeadline !== undefined
     if (isHookAccept && !Number.isSafeInteger(Number(hookDeadline))) throw new Error('INVALID_HOOK_DEADLINE')
     if (!isHookAccept && agent !== 'deepseek' && agent !== 'opencode' || session === undefined || !['take', 'accept', 'end', 'release', ...(agent === 'opencode' ? ['ack', 'attempt', 'open', 'verify'] : [])].includes(action ?? '')) throw new Error('INVALID_MAILBOX_CALL')
     const directory = defaultMessagesDirectory(progress, home, process.env, process.platform)
@@ -1186,6 +1188,15 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         : mode === '--codex-event' && agent === 'cursor' && raw.hook_event_name === 'afterAgentResponse' ? lastQuestion(String(raw.text ?? ''))
           : mode === '--agent-status' && status === 'waiting' && (agent === 'grok' || agent === 'opencode' || agent === 'hermes') ? lastQuestion(message)
             : mode === '--agent-status' && status === 'waiting' && agent === 'antigravity' && (event === undefined || event === 'Stop') ? antigravityQuestion(raw.transcriptPath, session, home) : null
+      // The one tool input a Codex approval keeps (#1798): the command and its description, with secrets and the home folder
+      // masked before they are queued or written. Any other field of the tool input is dropped, as before.
+      const toolInput = typeof raw.tool_input === 'object' && raw.tool_input !== null && !Array.isArray(raw.tool_input) ? raw.tool_input as Json : {}
+      const approvalWords: Json = agent === 'codex' && mode === '--codex-event' && raw.hook_event_name === 'PermissionRequest' && typeof toolInput.command === 'string'
+        ? {
+            approval_command: maskedWords(toolInput.command, home, process.platform === 'win32', 2000),
+            ...(typeof toolInput.description === 'string' ? { approval_description: maskedWords(toolInput.description, home, process.platform === 'win32', 500) } : {}),
+          }
+        : {}
       const antigravityTitle = mode === '--agent-status' && agent === 'antigravity'
         ? resolveAntigravityTitle(session, raw.transcriptPath, raw.artifactDirectoryPath, home)
         : null
@@ -1201,6 +1212,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
           // The end of a `codex exec` run the board started for a Codex app conversation (#557), told by the board's mark.
           ...(agent === 'codex' && payload.hook_event_name === 'SessionEnd' && env[BACKGROUND_TURN_ENV] === '1' ? { background_turn: true } : {}),
           ...(question === null ? {} : { question }),
+          ...approvalWords,
         } : {
           ...(antigravityTitle === null ? {} : antigravityTitle),
           ...(question === null ? {} : { question }),
@@ -1639,6 +1651,11 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       if (!delivered) output({})
       return true
     }
+    // Grok's Stop hold (#1404): a second Stop command of the same hook list; it writes no row, the reporter before it did.
+    if (mode === '--agent-status' && agent === 'grok' && current !== undefined && flag('--event') === 'StopHold') {
+      await deliverGrokStopHold({ session: current.session, raw, progress, home, root, hookDeadline, hookStarted: started, s, workerAccepts, hash, readLocal, atomic, checkDeadline })
+      return true
+    }
     if (mode === '--agent-status' && agent === 'antigravity' && planInput === undefined && current !== undefined) await bringMarkedReport(current.session)
     let delay = 50
     let processed = 0
@@ -1895,7 +1912,9 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     const eventCommand = isPowerShellHost ? windowsHookCommand(argv, quote, hostNode) : isQuoteFreeHost ? antigravityCommand(argv, true, quote, hostNode) : argv.map(quote).join(' ')
     // The plan mirror's group carries its tool matcher on the group, not on the hook inside it.
     const matcher = planEvents[agent]?.event === event ? planEvents[agent].matcher : undefined
-    const group = agent === 'cursor' ? { command: eventCommand, timeout: hostHookTimeout(agent, event) } : { ...(matcher === undefined ? {} : { matcher }), hooks: [{ type: 'command', command: eventCommand, timeout: hostHookTimeout(agent, event) }] }
+    // Grok's Stop hold (#1404) is a second command in the same Stop list, after the reporter: Grok runs them one at a time, in order.
+    const hold = agent === 'grok' && event === 'Stop' ? [{ type: 'command', command: hookArgs('StopHold', 'waiting').map(quote).join(' '), timeout: hostHookTimeout(agent, 'StopHold') }] : []
+    const group = agent === 'cursor' ? { command: eventCommand, timeout: hostHookTimeout(agent, event) } : { ...(matcher === undefined ? {} : { matcher }), hooks: [{ type: 'command', command: eventCommand, timeout: hostHookTimeout(agent, event) }, ...hold] }
     if (hooks[event] !== undefined && !Array.isArray(hooks[event])) throw new Error('INVALID_HOOK_GROUP')
     const entries = (hooks[event] ?? []) as unknown[]
     const old = manifest.groups[event]

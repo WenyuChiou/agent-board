@@ -8642,7 +8642,9 @@ test('Hermes hook events open a session block with its folder, show a closing qu
   }
   fire('on_session_start', { model: 'synthetic', platform: 'cli' })
   const opened = readFileSync(f.progress, 'utf8')
-  assert.match(opened, /^## hermes$/m)
+  // Filed under its folder's name, never its path (#2044).
+  assert.match(opened, /^## a project$/m)
+  assert.ok(!opened.includes(f.home), opened)
   assert.match(opened, new RegExp(`state=waiting .*resume=${id}`))
   assert.doesNotMatch(opened, /- \[\?\]/)
   const record = JSON.parse(readFileSync(join(f.root, 'sessions', `${createHash('sha256').update(`hermes:${id}`).digest('hex')}.json`), 'utf8'))
@@ -8788,7 +8790,7 @@ test('Hermes post_llm_call with a 3 MB conversation_history still lands its stat
   assert.equal(big.status, 0, big.stderr + hookLog(f))
   assert.equal(big.stdout, '')
   const text = readFileSync(f.progress, 'utf8')
-  assert.match(text, /^## hermes$/m, hookLog(f))
+  assert.match(text, /^## project$/m, hookLog(f))
   assert.match(text, /- \[\?\] Ship it now\?/)
   assert.equal(hookLog(f).includes('INPUT_TOO_LARGE'), false)
   // A reply that is itself cut by the 1 MB limit gives a status and no question.
@@ -8840,7 +8842,7 @@ test('setup writes Hermes config where --hermes-dir says, ahead of HERMES_HOME (
   assert.equal(existsSync(hermesConfig(f)), false)
 }))
 
-test('Codex lifecycle hooks never retain conversation and approval payloads, and open nothing that is not a Codex history file', () => fixture(f => {
+test('Codex lifecycle hooks never retain conversation text or an approval payload with no command, and open nothing that is not a Codex history file', () => fixture(f => {
   f.install('--apply')
   const secret = 'DO-NOT-STORE-THIS-PRIVATE-TEXT'
   const transcript = join(f.home, 'nonexistent-transcript')
@@ -8853,6 +8855,253 @@ test('Codex lifecycle hooks never retain conversation and approval payloads, and
   const digest = createHash('sha256').update(`codex:${session}`).digest('hex')
   assert.ok(!readFileSync(join(f.root, 'sessions', `${digest}.json`), 'utf8').includes(secret))
   assert.ok(!existsSync(transcript))
+}))
+
+test('a Codex PermissionRequest names its command and description on the approval step, hides secrets in it, and keeps no other tool input (#1798)', () => fixture(f => {
+  f.install('--apply')
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  const other = 'DO-NOT-STORE-THIS-OTHER-FIELD'
+  const asked = f.event('PermissionRequest', 'turn-1', {
+    tool_name: 'Bash',
+    tool_input: { command: 'Remove-Item -Recurse -Force .\\synthetic-build --password hunter2', description: 'Remove the synthetic build folder', other },
+  })
+  assert.equal(asked.status, 0)
+  const text = readFileSync(f.progress, 'utf8')
+  const step = text.match(/- \[\?\] Codex [^\n]*/)?.[0]
+  assert.ok(step, text)
+  assert.ok(step.includes('Remove-Item -Recurse -Force .\\synthetic-build'), step)
+  assert.ok(step.includes('Remove the synthetic build folder'), step)
+  assert.ok(!step.includes('hunter2'), step)
+  assert.ok(!text.includes(other))
+  assert.match(text, /- \[\?\] Codex [^\n]*\n<!-- native=codex -->\n/)
+  // The board's own views read the same line.
+  const json = JSON.parse(f.command(['--json']).stdout)
+  assert.ok(JSON.stringify(json).includes('Remove the synthetic build folder'))
+  assert.equal(f.event('Stop', 'turn-1').status, 0)
+  assert.ok(readFileSync(f.progress, 'utf8').includes(step.replace('[?]', '[x]')))
+}))
+
+test('a Codex approval command is masked after its white space is made one line, for each way a command line writes a secret (#1798)', () => fixture(f => {
+  f.install('--apply')
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  const secret = 'synthetic-private-value'
+  const hidden = [
+    `deploy --token  ${secret}`,
+    `deploy --password\t${secret}`,
+    `deploy --password\n${secret}`,
+    `deploy --password \r\n  ${secret}`,
+    `deploy --access-token ${secret}`,
+    `deploy --passwd ${secret}`,
+    `deploy --api-key=${secret}`,
+    `deploy --client-secret ${secret}`,
+    `sshpass -p ${secret} ssh host`,
+    `mysql -pSynthetic1${secret} db`,
+    `mysql -p${secret}word db`,
+    `curl -u user:${secret} https://example.invalid`,
+    `curl --user=user:${secret} https://example.invalid`,
+    `curl -u "user:${secret}" https://example.invalid`,
+    `curl https://user:${secret}@example.invalid/path`,
+  ]
+  for (const command of hidden) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command, description: `uses ${command.split(/\s/)[0]} --token  ${secret}` } }).status, 0)
+    const text = readFileSync(f.progress, 'utf8')
+    assert.ok(!text.includes(secret), JSON.stringify(command))
+    assert.ok(text.includes('•••'), JSON.stringify(command))
+  }
+  // An ordinary flag with the same letters is left as it was written, and so is a
+  // short lowercase unquoted value after -p: the heuristic masks only a value with a
+  // digit or a capital, or six letters or more.
+  for (const command of ['mkdir -p build/out', 'find . -name x -print', 'perl -pi -e s/a/b/ file', 'ssh -p 22 host', 'mysql -pabc db', 'deploy --target staging']) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
+    assert.ok(readFileSync(f.progress, 'utf8').includes(`Codex asks to run a command: ${command}\n`), command)
+  }
+}))
+
+test('a Codex approval command masks a quoted password whole, in both quote styles, and a password attached to -u (#1798)', () => fixture(f => {
+  f.install('--apply')
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  const cases = [
+    ['mysql -p"Alpha1 PrivateSuffix" synthetic_db', 'mysql -p••• synthetic_db', 'PrivateSuffix'],
+    ["mysql -p'Alpha1 PrivateSuffix' synthetic_db", 'mysql -p••• synthetic_db', 'PrivateSuffix'],
+    ['curl -uuser:SyntheticPass1 https://example.invalid', 'curl -u••• https://example.invalid', 'SyntheticPass1'],
+    ['curl -u user:SyntheticPass1 https://example.invalid', 'curl -u ••• https://example.invalid', 'SyntheticPass1'],
+    // A quoted value is masked whatever it holds: quotes mark a value typed on purpose,
+    // so the digit, capital and length heuristic for unquoted values never applies.
+    ["mysql -p'x y' synthetic_db", 'mysql -p••• synthetic_db', 'x y'],
+    ['mysql -p"x y" synthetic_db', 'mysql -p••• synthetic_db', 'x y'],
+    // A word right after the closing quote is not one plain span, so the rest of the line goes.
+    ["mysql -p'a b'c synthetic_db", 'mysql -p•••', 'a b'],
+    ['mysql -p"Alpha1 "c synthetic_db', 'mysql -p•••', 'Alpha1'],
+  ]
+  for (const [command, masked, leak] of cases) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
+    const text = readFileSync(f.progress, 'utf8')
+    assert.ok(!text.includes(leak), command)
+    assert.ok(text.includes(`Codex asks to run a command: ${masked}\n`), command)
+  }
+}))
+
+test('a Codex approval command masks a -p password that starts with a dash or an equals sign (#1798)', () => fixture(f => {
+  f.install('--apply')
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  for (const [command, leak] of [
+    ['mysql -p-Secret123 synthetic_db', 'Secret123'],
+    ['mysql -p=Secret123 synthetic_db', 'Secret123'],
+    ['mysql -p--Secret123 synthetic_db', 'Secret123'],
+    ['mysql -p-syntheticword synthetic_db', 'syntheticword'],
+  ]) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
+    const text = readFileSync(f.progress, 'utf8')
+    assert.ok(!text.includes(leak), command)
+    assert.ok(text.includes('Codex asks to run a command: mysql -p••• synthetic_db\n'), command)
+  }
+  // The heuristic reads the letters after the dash or the equals sign, so a bare dash and a short lowercase word stay as written.
+  for (const command of ['mysql -p- synthetic_db', 'mysql -p-abc synthetic_db', 'mysql -p=abc synthetic_db']) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
+    assert.ok(readFileSync(f.progress, 'utf8').includes(`Codex asks to run a command: ${command}\n`), command)
+  }
+}))
+
+test('a Codex approval command masks a password that holds a zero-width or a no-break space to the end of the line, and one after a no-break space (#1805)', () => fixture(f => {
+  f.install('--apply')
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  const zero = '\u200b'
+  const noBreak = '\u00a0'
+  // A shell keeps either mark inside the word and PowerShell may split there, so where a password with one ends is not
+  // known: the card gives up the rest of the line. A password after a no-break space is masked as PowerShell reads it.
+  for (const [command, leak, shown] of [
+    [`mysql --password Synth${zero}eticTail123 synthetic_db`, 'eticTail123', 'mysql --password •••'],
+    [`sshpass -p Ab1${noBreak}SecondHalf ssh synthetic-host`, 'SecondHalf', 'sshpass -p •••'],
+    [`curl -u synthetic:pa${zero}ssTail https://example.test`, 'ssTail', 'curl -u •••'],
+    [`mysql -pAb1${noBreak}TailWord synthetic_db`, 'TailWord', 'mysql -p•••'],
+    [`mysql --password=Synth\retic9 synthetic_db`, 'etic9', 'mysql --password=•••'],
+    [`deploy --password Ab1${noBreak}--token Secret9 synthetic_db`, 'Secret9', 'deploy --password •••'],
+    [`mysql --password${noBreak}Secret99 synthetic_db`, 'Secret99', 'mysql --password ••• synthetic_db'],
+  ]) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
+    const text = readFileSync(f.progress, 'utf8')
+    assert.ok(!text.includes(leak), command)
+    assert.ok(text.includes(`Codex asks to run a command: ${shown}\n`), command)
+  }
+  // A mark that holds no secret shows as a space, as before.
+  assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command: `mkdir -p build${noBreak}out` } }).status, 0)
+  assert.ok(readFileSync(f.progress, 'utf8').includes('Codex asks to run a command: mkdir -p build out\n'))
+}))
+
+test('a Codex approval command masks a password PowerShell reads between a no-break and a zero-width space, and a link password that holds a space (#1805)', () => fixture(f => {
+  f.install('--apply')
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  const zero = '\u200b'
+  const noBreak = '\u00a0'
+  // PowerShell splits at a no-break space and not at a zero-width space, a POSIX shell at neither, so each reading is masked.
+  // A link's password in quotes may hold a space. Where the part after `://` also holds a quote, an escape or white space
+  // elsewhere (quoted pieces side by side, an escaped or doubled quote, a word after the closing quote, an escaped space),
+  // or the scheme is long, the card gives up the rest of the line from `://` on.
+  for (const [command, leak, shown] of [
+    [`mysql --password${noBreak}Ab${zero}TailSecret937 synthetic_db`, 'TailSecret937', 'mysql --password •••'],
+    [`mysql --password${zero}Ab${noBreak}TailSecret937 synthetic_db`, 'TailSecret937', 'mysql --password •••'],
+    [`sshpass${zero}-p${zero}Ab9${zero}TailSecret937 ssh synthetic-host`, 'TailSecret937', 'sshpass -p •••'],
+    ['curl "https://synthetic:Pa1 PrivTail@example.test/x"', 'PrivTail', 'curl "https://•••@example.test/x"'],
+    ["curl 'https://synthetic:Pa1 PrivTail@example.test/x'", 'PrivTail', "curl 'https://•••@example.test/x'"],
+    ['curl "https://synthetic:Pa1\\" PrivTail@example.test/x"', 'PrivTail', 'curl "https://•••'],
+    ["curl 'https://synthetic:Pa1'' PrivTail@example.test/x'", 'PrivTail', "curl 'https://•••"],
+    ['curl "https://synthetic:Pa1 Priv"Tail@example.test/x', 'Priv', 'curl "https://•••'],
+    ['curl "https://u"ser":Head9 Tail9@example.test/x"', 'Tail9', 'curl "https://•••'],
+    ['client "abcdefghijklmnopqrstuvwxyz123456://u:Head9 Tail9@example.test/x"', 'Tail9', 'client "abcdefghijklmnopqrstuvwxyz123456://•••'],
+    ['curl https://synthetic:Pa1\\ PrivTail@example.test/x', 'PrivTail', 'curl https://•••'],
+  ]) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
+    const text = readFileSync(f.progress, 'utf8')
+    assert.ok(!text.includes(leak), command)
+    assert.ok(text.includes(`Codex asks to run a command: ${shown}\n`), command)
+  }
+  // A quoted link with no password, and one with a plain password, show as before.
+  for (const [command, shown] of [
+    ['curl "http://localhost:3000/api" -d mail=synthetic@example.test', 'curl "http://localhost:3000/api" -d mail=synthetic@example.test'],
+    ['curl "https://synthetic:Pa1@example.test/x"', 'curl "https://•••@example.test/x"'],
+  ]) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
+    assert.ok(readFileSync(f.progress, 'utf8').includes(`Codex asks to run a command: ${shown}\n`), command)
+  }
+}))
+
+test('a Codex approval command whose secret is not one plain quoted span is masked to the end of the line (#1798)', () => fixture(f => {
+  f.install('--apply')
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  // Round 5's shapes (adjacent spans, mixed quotes, an escaped quote in either shell, a quote inside an unquoted word), the
+  // same shape after a long flag, an assignment, -u and sshpass, and a key inside a quoted header.
+  const cases = [
+    ['mysql -p"Alpha1 ""Private Tail" synthetic_db', 'mysql -p•••'],
+    ["mysql -p'Alpha1 ''Private Tail' synthetic_db", 'mysql -p•••'],
+    ['mysql -p"Alpha1 "\'Private Tail\' synthetic_db', 'mysql -p•••'],
+    ['mysql -p"Alpha1 \\" Private Tail" synthetic_db', 'mysql -p•••'],
+    ['mysql -p"Alpha1 `" Private Tail" synthetic_db', 'mysql -p•••'],
+    ['mysql -pAlpha1"Private Tail" synthetic_db', 'mysql -p•••'],
+    ['psql --password "Alpha1 ""Private Tail" synthetic_db', 'psql --password •••'],
+    ['PGPASSWORD="Alpha1 ""Private Tail" psql synthetic_db', 'PGPASSWORD=•••'],
+    ['curl -u "user:Alpha1 ""Private Tail" https://example.invalid', 'curl -u •••'],
+    ['sshpass -p "Alpha1 ""Private Tail" ssh host', 'sshpass -p •••'],
+    ['curl -H "X-Api-Key: Alpha1 Private" https://example.invalid', 'curl -H "X-Api-Key: •••'],
+  ]
+  for (const [command, masked] of cases) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
+    const text = readFileSync(f.progress, 'utf8')
+    assert.ok(!text.includes('Private'), command)
+    assert.ok(text.includes(`Codex asks to run a command: ${masked}\n`), command)
+  }
+  // A quote elsewhere in a command with an ordinary -p, or a quoted word after a flag that is no secret, changes nothing.
+  for (const command of ['mkdir -p build && echo "done"', 'find . -path "a b" -print', 'git commit -m "fix password reset"']) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
+    assert.ok(readFileSync(f.progress, 'utf8').includes(`Codex asks to run a command: ${command}\n`), command)
+  }
+}))
+
+test('a Codex approval command whose secret has an escaped space is masked to the end of the line (#1798)', () => fixture(f => {
+  f.install('--apply')
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  // A backslash (POSIX shells) or a backtick (PowerShell) before a space joins the next word to the secret's argument, after -p,
+  // a long flag, -u, sshpass and an assignment alike.
+  const cases = [
+    ['mysql -pAlpha1\\ "Private Tail" synthetic_db', 'mysql -p•••'],
+    ['psql --password Alpha1\\ Private synthetic_db', 'psql --password •••'],
+    ['curl -u user:Alpha1\\ Private https://example.invalid', 'curl -u •••'],
+    ['sshpass -p Alpha1\\ Private ssh host', 'sshpass -p •••'],
+    ['mysql -pAlpha1` Private synthetic_db', 'mysql -p•••'],
+    ['PGPASSWORD=Alpha1\\ Private psql synthetic_db', 'PGPASSWORD=•••'],
+  ]
+  for (const [command, masked] of cases) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
+    const text = readFileSync(f.progress, 'utf8')
+    assert.ok(!text.includes('Private'), command)
+    assert.ok(text.includes(`Codex asks to run a command: ${masked}\n`), command)
+  }
+  // An escaped space in a word that is no secret's changes nothing.
+  for (const command of ['mkdir -p my\\ build', 'cp my\\ notes.txt backup', 'find . -path a\\ b -print']) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
+    assert.ok(readFileSync(f.progress, 'utf8').includes(`Codex asks to run a command: ${command}\n`), command)
+  }
+}))
+
+test('a Codex approval command and description lose control characters and bidi marks (#1798)', () => fixture(f => {
+  f.install('--apply')
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  const bad = [...[0, 7, 8, 27, 127, 0x85, 0x202e, 0x2066, 0x200b, 0xfeff].map(code => String.fromCharCode(code)), String.fromCharCode(0x034f, 0xfe0f), String.fromCodePoint(0xE0001)].join('')
+  assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command: `echo a${bad}b${String.fromCharCode(27)}[31mred`, description: `say${bad}hi` } }).status, 0)
+  const step = readFileSync(f.progress, 'utf8').match(/- \[\?\] Codex [^\n]*/)?.[0]
+  assert.equal(step, '- [?] Codex asks to run a command: echo a b [31mred (say hi)')
+}))
+
+test('a long Codex approval command is cut so its description still shows, and a request with no command keeps the plain line (#1798)', () => fixture(f => {
+  f.install('--apply')
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  const long = `powershell -NoProfile -Command ${'Get-ChildItem -Recurse | '.repeat(30)}Remove-Item`
+  assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command: long, description: 'Remove the synthetic build folder' } }).status, 0)
+  const step = readFileSync(f.progress, 'utf8').match(/- \[\?\] Codex [^\n]*/)?.[0]
+  assert.ok(step)
+  assert.ok([...step.slice(6)].length <= 120, step)
+  assert.ok(step.includes('powershell -NoProfile') && step.includes('…') && step.endsWith('(Remove the synthetic build folder)'), step)
+  assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'apply_patch', tool_input: { patch: 'x' } }).status, 0)
+  assert.match(readFileSync(f.progress, 'utf8'), /- \[\?\] Codex asks to run a command\n/)
 }))
 
 test('a Codex PermissionRequest adds a waiting approval step with a native line, and Stop closes it', () => fixture(f => {
@@ -10278,16 +10527,91 @@ test("opencode: an explicit report naming a project moves the session's block", 
   }, { info: { directory: join(tmpdir(), 'synthetic-move-folder') } })
 })
 
-test('a status hook other than OpenCode keeps its agent heading when its payload names a folder', () => fixture(f => {
+// #2044 helpers. grokCall and hermesTodo are defined further down; they are only called from test bodies.
+const blocksOf = (text, agent) => (text.match(new RegExp(String.raw`<!-- auto session=\S+ agent=${agent} `, 'g')) ?? []).length
+const ownerOf = (agent, session) => createHash('sha256').update(`${agent}:${session}`).digest('hex')
+const folderRecordOf = (f, agent, session) => JSON.parse(readFileSync(join(f.root, 'sessions', ownerOf(agent, session) + '.json'), 'utf8'))
+// The session's own block, its title, and the `## ` heading it sits under, read from the block's opening
+// marker line (its own owner= field), up to the closing marker of the same session.
+const openingOf = (agent, session) => new RegExp(String.raw`^<!-- auto session=(\S+) (?:[^\n]* )?owner=${ownerOf(agent, session)}(?: [^\n]*)? -->\r?$`)
+const linesOf = text => text.split(/\r?\n/)
+const blockLinesOf = (text, agent, session) => {
+  const lines = linesOf(text), opening = openingOf(agent, session)
+  const start = lines.findIndex(line => opening.test(line))
+  if (start < 0) return []
+  const end = lines.indexOf(`<!-- /auto session=${lines[start].match(opening)[1]} -->`, start + 1)
+  return end < 0 ? [] : lines.slice(start, end + 1)
+}
+const blockOf = (text, agent, session) => blockLinesOf(text, agent, session).join('\n')
+const titleOf = (text, agent, session) => blockLinesOf(text, agent, session)[1]?.match(/^### (.*)$/)?.[1]
+const headingOf = (text, agent, session) => {
+  let heading
+  for (const line of linesOf(text)) {
+    if (line.startsWith('## ')) heading = line.slice(3)
+    if (openingOf(agent, session).test(line)) return heading
+  }
+}
+const ownerCount = (text, agent, session) => linesOf(text).filter(line => openingOf(agent, session).test(line)).length
+const folderOf = (agent, folder) => agent === 'grok' ? { workspaceRoot: folder } : { cwd: folder }
+const planOf = (agent, session, step, extra = {}) => agent === 'grok'
+  ? grokCall(session, [{ content: step, priority: 'low', status: 'in_progress' }], extra)
+  : hermesTodo(session, [], { tool_input: { merge: false, todos: [{ id: 'a', content: step, status: 'in_progress' }] }, extra: {}, ...extra })
+const statusOf = (f, agent, session, state, extra = {}) => {
+  const ran = f.command(['--agent-status', '--agent', agent, '--state', state], { session_id: session, ...extra })
+  assert.equal(ran.status, 0, ran.stderr)
+}
+const planEventOf = (f, agent, session, step, extra = {}) => {
+  const ran = f.command(['--plan-event', '--agent', agent], planOf(agent, session, step, extra))
+  assert.equal(ran.status, 0, ran.stderr)
+}
+
+test('#2044 a new Grok or Hermes session files under its folder, Gemini and Muse keep their heading, and a block already under the agent heading keeps it', () => fixture(f => {
   assert.equal(f.install('--apply').status, 0)
-  for (const agent of ['gemini', 'grok', 'muse']) {
-    const result = f.command(['--agent-status', '--agent', agent, '--state', 'working'], { session_id: `synthetic-${agent}-status-session`, cwd: join(tmpdir(), `synthetic-${agent}-folder`) })
+  const digestOf = folder => createHash('sha256').update(process.platform === 'win32' ? resolve(folder).toLowerCase() : resolve(folder)).digest('hex')
+  // Grok names its folder workspaceRoot, Hermes cwd.
+  const folders = { grok: join(tmpdir(), 'synthetic-grok-project'), hermes: join(tmpdir(), 'synthetic-hermes-project') }
+  const cwdOf = (agent, folder) => agent === 'grok' ? { workspaceRoot: folder } : { cwd: folder }
+  for (const [agent, folder] of Object.entries(folders)) {
+    const session = `synthetic-${agent}-folder-session`
+    const result = f.command(['--agent-status', '--agent', agent, '--state', 'working'], { session_id: session, ...cwdOf(agent, folder) })
     assert.equal(result.status, 0, result.stderr)
+    const record = JSON.parse(readFileSync(join(f.root, 'sessions', createHash('sha256').update(`${agent}:${session}`).digest('hex') + '.json'), 'utf8'))
+    assert.equal(record.project, basename(folder))
+    assert.equal(record.title, basename(folder))
+    // The full path lives only as the private session file's digest.
+    assert.equal(record.folderDigest, digestOf(folder))
   }
   const text = readFileSync(f.progress, 'utf8')
-  for (const agent of ['gemini', 'grok', 'muse']) {
-    assert.match(text, new RegExp(String.raw`^## ${agent}\r?$`, 'm'))
-    assert.ok(!text.includes(`synthetic-${agent}-folder`), text)
+  for (const [agent, folder] of Object.entries(folders)) {
+    const name = basename(folder)
+    assert.match(text, new RegExp(String.raw`^## ${name}\r?\n<!-- auto session=\S+ agent=${agent} [^\n]*state=working[^\n]*-->\r?\n### ${name}\r?$`, 'm'), text)
+    assert.ok(!text.includes(`## ${agent}\n`) && !text.includes(`## ${agent}\r\n`), text)
+  }
+  assert.ok(!text.includes(tmpdir()), text)
+  // Gemini (retired) and Muse (frozen) keep their agent's heading when the payload names a folder.
+  for (const agent of ['gemini', 'muse']) {
+    const result = f.command(['--agent-status', '--agent', agent, '--state', 'working'], { session_id: `synthetic-${agent}-status-session`, cwd: join(tmpdir(), `synthetic-${agent}-folder`) })
+    assert.equal(result.status, 0, result.stderr)
+    const kept = readFileSync(f.progress, 'utf8')
+    assert.match(kept, new RegExp(String.raw`^## ${agent}\r?$`, 'm'))
+    assert.ok(!kept.includes(`synthetic-${agent}-folder`), kept)
+  }
+  // A session whose block was written under the agent's heading before keeps that heading.
+  for (const agent of Object.keys(folders)) {
+    const session = `synthetic-${agent}-old-session`
+    // A first event with no folder files under the agent's heading with the fallback title, as before.
+    assert.equal(f.command(['--agent-status', '--agent', agent, '--state', 'working'], { session_id: session }).status, 0)
+    const before = readFileSync(f.progress, 'utf8')
+    assert.equal(headingOf(before, agent, session), agent, before)
+    assert.equal(titleOf(before, agent, session), `Local ${agent} task`, before)
+    const later = f.command(['--agent-status', '--agent', agent, '--state', 'waiting'], { session_id: session, ...cwdOf(agent, join(tmpdir(), `synthetic-${agent}-later`)) })
+    assert.equal(later.status, 0, later.stderr)
+    const after = readFileSync(f.progress, 'utf8')
+    assert.equal(headingOf(after, agent, session), agent, after)
+    assert.equal(titleOf(after, agent, session), `Local ${agent} task`, after)
+    assert.match(blockOf(after, agent, session), /state=waiting/)
+    assert.equal(ownerCount(after, agent, session), 1, after)
+    assert.ok(!after.includes(`synthetic-${agent}-later`), after)
   }
 }))
 
@@ -12821,6 +13145,54 @@ const holdAutomaticRecovery = f => {
   f.save(file, JSON.stringify({ version: 1, pid: process.pid, token: createHash('sha256').update(f.root).digest('hex').slice(0, 32), created: Date.now() }))
 }
 
+
+test('#2044 a Grok or Hermes event queued while the board was busy files under its folder when replayed', () => fixture(f => {
+  assert.equal(f.install('--agent', 'grok', '--apply').status, 0)
+  assert.equal(f.install('--agent', 'hermes', '--apply').status, 0)
+  holdAutomaticRecovery(f)
+  const worker = join(f.root, 'agent-board-hook.mjs')
+  const fields = (agent, folder) => agent === 'grok' ? { sessionId: `${agent}-raw-folder-1`, workspaceRoot: folder } : { session_id: `${agent}-raw-folder-1`, cwd: folder }
+  // The hook worker ran out of time: it queues the event as a raw entry, keeping only the folder of the payload.
+  for (const agent of ['grok', 'hermes']) {
+    const raw = spawnSync(process.execPath, [worker, '--hook-version', '1', '--hook-deadline', String(Date.now() - 1), '--agent-status', '--agent', agent, '--state', 'working', '--progress-file', f.progress], {
+      env: f.env, input: JSON.stringify({ ...fields(agent, join(f.home, `synthetic-${agent}-raw`)), prompt: 'SYNTHETIC-PRIVATE-RAW-PROMPT' }), encoding: 'utf8', windowsHide: true, timeout: 15000,
+    })
+    assert.equal(raw.status, 0, raw.stderr)
+  }
+  assert.equal(pendingFiles(f).filter(name => name.endsWith('.raw.json')).length, 2)
+  const recovered = f.command(['--recover-hooks'])
+  assert.equal(recovered.status, 0, recovered.stderr)
+  assert.deepEqual(pendingFiles(f), [])
+  const text = readFileSync(f.progress, 'utf8')
+  for (const agent of ['grok', 'hermes']) assert.match(text, new RegExp(String.raw`^## synthetic-${agent}-raw\r?\n<!-- auto session=\S+ agent=${agent} [^\n]*-->\r?\n### synthetic-${agent}-raw\r?$`, 'm'), text)
+  assert.ok(!text.includes(f.home) && !text.includes('SYNTHETIC-PRIVATE-RAW-PROMPT'), text)
+  // The progress file was locked: the event waits in the queue with its folder's name, and the next
+  // report replays it first, so a plan for the same session lands in the block it opened.
+  const locked = lockedProgress(f)
+  const session = 'grok-queued-folder-1'
+  const queued = f.command(['--agent-status', '--agent', 'grok', '--state', 'working'], { sessionId: session, workspaceRoot: join(f.home, 'synthetic-grok-queued') }, locked.env)
+  assert.equal(queued.status, 0, queued.stderr)
+  const [entry] = pendingFiles(f)
+  assert.equal(JSON.parse(readFileSync(join(f.root, 'pending', entry), 'utf8')).folder, 'synthetic-grok-queued')
+  // A queued Hermes event written before #2044 has no folder: it replays under the agent's heading.
+  const hermesLocked = f.command(['--agent-status', '--agent', 'hermes', '--state', 'working'], { session_id: 'hermes-queued-old-1', cwd: join(f.home, 'synthetic-hermes-queued') }, locked.env)
+  assert.equal(hermesLocked.status, 0, hermesLocked.stderr)
+  const hermesEntry = pendingFiles(f).find(name => name !== entry)
+  const older = JSON.parse(readFileSync(join(f.root, 'pending', hermesEntry), 'utf8'))
+  delete older.folder
+  writeFileSync(join(f.root, 'pending', hermesEntry), JSON.stringify(older))
+  unlinkSync(locked.marker)
+  planEventOf(f, 'grok', session, 'Grok queued step', { workspaceRoot: join(f.home, 'synthetic-grok-queued') })
+  assert.deepEqual(pendingFiles(f), [])
+  const after = readFileSync(f.progress, 'utf8')
+  assert.equal(headingOf(after, 'grok', session), 'synthetic-grok-queued', after)
+  assert.equal(titleOf(after, 'grok', session), 'synthetic-grok-queued', after)
+  assert.equal(ownerCount(after, 'grok', session), 1, after)
+  // The plan that came after the queued status landed in the block that status opened.
+  assert.match(blockOf(after, 'grok', session), /^- \[~\] Grok queued step\r?$/m, after)
+  assert.match(after, /^## hermes\r?\n<!-- auto session=\S+ agent=hermes /m, after)
+  assert.ok(!after.includes('synthetic-hermes-queued') && !after.includes(f.home), after)
+}))
 
 test('a first Codex event names its block and project after its working folder', () => fixture(f => {
   assert.equal(f.install('--apply').status, 0)
@@ -16361,6 +16733,121 @@ test('#922 a Gemini and a Grok plan event with no earlier block file under their
   assert.match(text, /^## gemini\r?$/m)
   assert.match(text, /^## grok\r?$/m)
   assert.ok(!text.includes('## Codex') && !text.includes('ignored-folder'), text)
+}))
+
+test('#2044 a Grok and a Hermes plan event with a folder and no earlier block file under the folder name', () => fixture(f => {
+  assert.equal(f.install('--agent', 'grok', '--apply').status, 0)
+  assert.equal(f.install('--agent', 'hermes', '--apply').status, 0)
+  // Each fresh plan block is read right after its own event: under the folder's name, titled by the plan's current step.
+  const grok = f.command(['--plan-event', '--agent', 'grok'], grokCall('grok-plan-folder-1', [{ content: 'Grok step', priority: 'low', status: 'in_progress' }], { workspaceRoot: join(f.home, 'synthetic-grok-plan') }))
+  assert.equal(grok.status, 0, grok.stderr)
+  const afterGrok = readFileSync(f.progress, 'utf8')
+  assert.equal(headingOf(afterGrok, 'grok', 'grok-plan-folder-1'), 'synthetic-grok-plan', afterGrok)
+  assert.equal(titleOf(afterGrok, 'grok', 'grok-plan-folder-1'), 'Grok step', afterGrok)
+  assert.match(blockOf(afterGrok, 'grok', 'grok-plan-folder-1'), /^- \[~\] Grok step$/m)
+  assert.ok(!/^## grok\r?$/m.test(afterGrok) && !afterGrok.includes(f.home), afterGrok)
+  const hermes = f.command(['--plan-event', '--agent', 'hermes'], hermesTodo('hermes-plan-folder-1', [], { tool_input: { merge: false, todos: [{ id: 'a', content: 'Hermes step', status: 'in_progress' }] }, extra: {}, cwd: join(f.home, 'synthetic-hermes-plan') }))
+  assert.equal(hermes.status, 0, hermes.stderr)
+  const text = readFileSync(f.progress, 'utf8')
+  assert.equal(headingOf(text, 'hermes', 'hermes-plan-folder-1'), 'synthetic-hermes-plan', text)
+  assert.equal(titleOf(text, 'hermes', 'hermes-plan-folder-1'), 'Hermes step', text)
+  assert.match(blockOf(text, 'hermes', 'hermes-plan-folder-1'), /^- \[~\] Hermes step$/m)
+  assert.ok(!/^## (?:grok|hermes)\r?$/m.test(text) && !text.includes(f.home), text)
+  // A Grok or Hermes plan event that names no folder files under the agent's own heading, never Codex's.
+  planEventOf(f, 'grok', 'grok-plan-nofolder-1', 'Grok bare step')
+  planEventOf(f, 'hermes', 'hermes-plan-nofolder-1', 'Hermes bare step')
+  const bare = readFileSync(f.progress, 'utf8')
+  assert.equal(headingOf(bare, 'grok', 'grok-plan-nofolder-1'), 'grok', bare)
+  assert.equal(headingOf(bare, 'hermes', 'hermes-plan-nofolder-1'), 'hermes', bare)
+  assert.ok(!bare.includes('## Codex'), bare)
+}))
+
+test('#2044 a later Grok or Hermes event keeps the heading its block already has, whichever folder it names', () => fixture(f => {
+  assert.equal(f.install('--agent', 'grok', '--apply').status, 0)
+  assert.equal(f.install('--agent', 'hermes', '--apply').status, 0)
+  const digestOf = folder => createHash('sha256').update(process.platform === 'win32' ? resolve(folder).toLowerCase() : resolve(folder)).digest('hex')
+  for (const agent of ['grok', 'hermes']) {
+    const session = `${agent}-moved-folder-1`
+    const first = join(f.home, `synthetic-${agent}-first`), other = join(f.home, `synthetic-${agent}-other`)
+    const name = `synthetic-${agent}-first`
+    const stays = (digest, label) => {
+      const text = readFileSync(f.progress, 'utf8')
+      assert.equal(headingOf(text, agent, session), name, `${label}\n${text}`)
+      assert.equal(titleOf(text, agent, session), name, `${label}\n${text}`)
+      assert.equal(ownerCount(text, agent, session), 1, `${label}\n${text}`)
+      assert.ok(!text.includes(`synthetic-${agent}-other`) && !new RegExp(String.raw`^## ${agent}\r?$`, 'm').test(text), `${label}\n${text}`)
+      assert.equal(folderRecordOf(f, agent, session).folderDigest, digest, label)
+      return text
+    }
+    statusOf(f, agent, session, 'working', folderOf(agent, first))
+    stays(digestOf(first), 'status in folder A')
+    // A plan naming folder B moves nothing and, being a report, leaves the folder digest as it was.
+    planEventOf(f, agent, session, `${agent} moved step`, folderOf(agent, other))
+    assert.match(blockOf(stays(digestOf(first), 'plan in folder B'), agent, session), new RegExp(String.raw`^- \[~\] ${agent} moved step$`, 'm'))
+    // A status naming folder B keeps the heading and title; only the private digest follows the folder.
+    statusOf(f, agent, session, 'waiting', folderOf(agent, other))
+    stays(digestOf(other), 'status in folder B')
+    // A status naming no folder keeps all of it.
+    statusOf(f, agent, session, 'working')
+    stays(digestOf(other), 'status with no folder')
+    // A block written under the agent's heading (no folder at first) keeps it when a plan names a folder;
+    // the plan's step replaces only the fallback title, as for every agent.
+    const old = `${agent}-plan-old-1`
+    statusOf(f, agent, old, 'working')
+    assert.equal(headingOf(readFileSync(f.progress, 'utf8'), agent, old), agent)
+    planEventOf(f, agent, old, `${agent} old step`, folderOf(agent, join(f.home, `synthetic-${agent}-late`)))
+    const after = readFileSync(f.progress, 'utf8')
+    assert.equal(headingOf(after, agent, old), agent, after)
+    assert.equal(titleOf(after, agent, old), `${agent} old step`, after)
+    assert.equal(ownerCount(after, agent, old), 1, after)
+    assert.ok(!after.includes(`synthetic-${agent}-late`), after)
+  }
+  assert.ok(!readFileSync(f.progress, 'utf8').includes(f.home))
+}))
+
+test('#2044 a Grok or Hermes status event and plan event in either order leave one block under the folder name', () => fixture(f => {
+  assert.equal(f.install('--agent', 'grok', '--apply').status, 0)
+  assert.equal(f.install('--agent', 'hermes', '--apply').status, 0)
+  for (const agent of ['grok', 'hermes']) {
+    const folder = join(f.home, `synthetic-${agent}-order`)
+    statusOf(f, agent, `${agent}-status-first-1`, 'working', folderOf(agent, folder))
+    planEventOf(f, agent, `${agent}-status-first-1`, `${agent} status-first step`, folderOf(agent, folder))
+    planEventOf(f, agent, `${agent}-plan-first-1`, `${agent} plan-first step`, folderOf(agent, folder))
+    statusOf(f, agent, `${agent}-plan-first-1`, 'waiting', folderOf(agent, folder))
+    const text = readFileSync(f.progress, 'utf8')
+    const name = `synthetic-${agent}-order`
+    assert.equal(text.split(/\r?\n/).filter(line => line === `## ${name}`).length, 1, text)
+    for (const session of [`${agent}-status-first-1`, `${agent}-plan-first-1`]) {
+      assert.equal(headingOf(text, agent, session), name, text)
+      assert.equal(ownerCount(text, agent, session), 1, text)
+    }
+    // Status first: the folder's name is the title, and the plan does not replace it.
+    assert.equal(titleOf(text, agent, `${agent}-status-first-1`), name, text)
+    assert.match(blockOf(text, agent, `${agent}-status-first-1`), new RegExp(String.raw`^- \[~\] ${agent} status-first step\r?$`, 'm'))
+    // Plan first: the plan's step is the title, the status event keeps it and adds the folder digest.
+    assert.equal(titleOf(text, agent, `${agent}-plan-first-1`), `${agent} plan-first step`, text)
+    assert.match(blockOf(text, agent, `${agent}-plan-first-1`), /state=waiting/)
+    assert.ok(typeof folderRecordOf(f, agent, `${agent}-plan-first-1`).folderDigest === 'string')
+  }
+  assert.ok(!/^## (?:grok|hermes)\r?$/m.test(readFileSync(f.progress, 'utf8')))
+}))
+
+test('#2044 two Grok sessions and a Hermes session in one folder share one folder heading', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const folder = join(f.home, 'synthetic-shared-project')
+  statusOf(f, 'grok', 'grok-shared-1', 'working', folderOf('grok', folder))
+  const firstBlock = readFileSync(f.progress, 'utf8').match(/<!-- auto session=[^\n]*agent=grok [\s\S]*?<!-- \/auto session=\S+ -->/)[0]
+  statusOf(f, 'grok', 'grok-shared-2', 'working', folderOf('grok', folder))
+  statusOf(f, 'hermes', 'hermes-shared-1', 'working', folderOf('hermes', folder))
+  const text = readFileSync(f.progress, 'utf8')
+  assert.equal(text.split(/\r?\n/).filter(line => line === '## synthetic-shared-project').length, 1, text)
+  for (const [agent, session] of [['grok', 'grok-shared-1'], ['grok', 'grok-shared-2'], ['hermes', 'hermes-shared-1']]) {
+    assert.equal(headingOf(text, agent, session), 'synthetic-shared-project', text)
+    assert.equal(ownerCount(text, agent, session), 1, text)
+  }
+  assert.equal(blocksOf(text, 'grok'), 2, text)
+  assert.equal(blocksOf(text, 'hermes'), 1, text)
+  assert.equal(blockOf(text, 'grok', 'grok-shared-1'), firstBlock, text)
 }))
 
 test('#922 a plan event keeps the project of an existing block', () => fixture(f => {

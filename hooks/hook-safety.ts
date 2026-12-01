@@ -19,6 +19,12 @@ export const HOOK_SESSION_ENV: Record<string, string[]> = {
 // an older script does nothing more.
 export const HOOK_ACCEPTS_ENV = 'AGENT_BOARD_HOOK_ACCEPTS'
 export const HOOK_CLAIM = 'AGENT_BOARD_HOOK_CLAIM'
+// Grok's Stop hold says why it took nothing, or what it could not save, on a stderr line of its own that starts with HOOK_CODE;
+// the worker keeps only a code from this fixed set in the hook log, so no other text from the script reaches it (#1404).
+export const HOOK_CODE = 'AGENT_BOARD_HOOK_CODE'
+export const GROK_HOLD_CODES = ['GROK_NOT_OWNER', 'GROK_OWNER_UNKNOWN', 'GROK_HOLD_NO_BOARD', 'GROK_MAILBOX_FAILED', 'GROK_ACCEPT_FAILED',
+  'BOARD_OLDER', 'ACK_CLAIM_UNSAVED', 'GROK_GONE_GIVEN_BACK', 'GROK_GONE_NOT_GIVEN_BACK'] as const
+export type GrokHoldCode = typeof GROK_HOLD_CODES[number]
 // Let the worker reap its reporter before an SDK caller applies its outer backstop.
 export const HOOK_WORKER_GRACE = 500
 // A worker that starts after its host's stop line still reads its input this long, then queues it.
@@ -28,7 +34,8 @@ export const HOOK_TIMEOUTS: Record<string, { timeout: number; events?: Record<st
   codex: { timeout: 3000, events: { Stop: 10000, UserPromptSubmit: 10000, PostToolUse: 10000 } },
   cursor: { timeout: 3000 },
   gemini: { timeout: 5000, events: { AfterTool: 10000 } },
-  grok: { timeout: 5000, events: { Stop: 10000 } },
+  // StopHold (#1404) keeps a turn that ended on a question open until the person answers: hours, and Grok honours it (live, 3600 s).
+  grok: { timeout: 5000, events: { Stop: 10000, StopHold: 14_400_000 } },
   muse: { timeout: 5000, events: { Stop: 10000 } },
   hermes: { timeout: 10000 },
   antigravity: { timeout: 3000, events: { StopWait: 30000 } },
@@ -229,7 +236,7 @@ ${hookLogSource(home, '__AGENT__', true).replace(JSON.stringify('__AGENT__'), 's
 const isReport = args.includes('--codex-report')
 // The plan mirror (#922) is read as a decision by Codex and Gemini: it never prints and is never queued.
 const isPlan = args.includes('--plan-event')
-const isWait = value('--hook-event') === 'StopWait'
+const isWait = ['StopWait', 'StopHold'].includes(value('--hook-event'))
 const fail = code => { hookError(code); process.exitCode = isReport ? 1 : 0; if (!isReport && !isPlan && ['cursor', 'gemini', 'antigravity'].includes(agent)) process.stdout.write('{}\\n'); return false }
 ${hookRecoverySource(home, script, dataRoot)}
 // Antigravity's turn log (#1396, D2; readTurnLog in scripts/board-messaging.ts) is appended to here, before the board script
@@ -367,14 +374,16 @@ const run = async () => {
       const env = Object.fromEntries((${JSON.stringify(HOOK_SESSION_ENV)}[agent] ?? []).filter(name => typeof process.env[name] === 'string').map(name => [name, process.env[name]]))
       // Replay reads only session_id, sessionId, sessionID, conversationId,
       // conversation_id, generation_id, turn_id, hook_event_name, hookEventName,
-      // state, prompt_submitted, cwd and the first of workspace_roots (for the
-      // session's folder name, #246). Classify the prompt before discarding its text.
+      // state, prompt_submitted, cwd, workspaceRoot and the first of workspace_roots (for the
+      // session's folder name, #246, #2044). Classify the prompt before discarding its text.
       const kept = Object.fromEntries(['session_id', 'sessionId', 'sessionID', 'conversationId', 'conversation_id', 'generation_id', 'turn_id', 'hook_event_name', 'hookEventName', 'state', 'prompt_submitted'].filter(name => typeof payload[name] === 'string' && payload[name].length <= 4096 || name === 'prompt_submitted' && typeof payload[name] === 'boolean').map(name => [name, payload[name]]))
       kept.board_request = payload.board_request === true || isBoardRequest(payload)
       // A message the board delivered keeps the prompt from answering a question, but is no board turn (#1334).
       if (!kept.board_request && (payload.delivery_request === true || typeof isDeliveryRequest === 'function' && isDeliveryRequest(payload))) kept.delivery_request = true
       // A bounded folder path: replay must not stall on an oversized one.
       if (typeof payload.cwd === 'string' && payload.cwd.length <= 4096) kept.cwd = payload.cwd
+      // Grok names its folder workspaceRoot (#2044).
+      if (typeof payload.workspaceRoot === 'string' && payload.workspaceRoot.length <= 4096) kept.workspaceRoot = payload.workspaceRoot
       const roots = payload.workspace_roots
       if (Array.isArray(roots) && typeof roots[0] === 'string' && roots[0].length <= 4096) kept.workspace_roots = [roots[0]]
       const file = path.join(pending, String(started).padStart(15, '0') + '-' + randomUUID() + '.raw.json')
@@ -395,6 +404,7 @@ const run = async () => {
   const childArgs = [...reporterArgs, ...(!isReport && !isPlan && !isWait ? ['--hook-recovery-parent'] : []), '--hook-deadline', String(deadline), '--hook-started', String(started), '--home', ${JSON.stringify(home)}]
   // OpenCode starts this worker from its own process, so the parent here is OpenCode: the board script puts it on the row,
   // and the board ends the row once that process is gone, whether or not OpenCode's exit reached the plugin (#1595).
+  // Grok starts it in a shell: the board script's Stop hold ends once that shell is gone, as when Grok stops the hook (#1404).
   // An environment variable, not a flag: a board script older than this worker ignores it instead of refusing the event.
   const childEnv = { ...process.env }
   delete childEnv.AGENT_BOARD_HOOK_PARENT
@@ -405,13 +415,16 @@ const run = async () => {
   if (!isReport && !isPlan && !isWait) childEnv.AGENT_BOARD_HOOK_QUEUE_ID = queueId = randomUUID()
   delete childEnv.${HOOK_ACCEPTS_ENV}
   if (!isReport && !isPlan) childEnv.${HOOK_ACCEPTS_ENV} = '1'
-  if (agent === 'opencode' && Number.isSafeInteger(process.ppid) && process.ppid > 1) childEnv.AGENT_BOARD_HOOK_PARENT = String(process.ppid)
+  if ((agent === 'opencode' || agent === 'grok') && Number.isSafeInteger(process.ppid) && process.ppid > 1) childEnv.AGENT_BOARD_HOOK_PARENT = String(process.ppid)
   const result = spawnSync(process.execPath, [${JSON.stringify(script)}, ...childArgs], {
     input: JSON.stringify(payload), encoding: 'utf8', windowsHide: true, env: childEnv,
     timeout: remaining, killSignal: 'SIGKILL', maxBuffer: 1048576,
   })
+  // Grok's Stop hold says on stderr why it took nothing, or what it could not save: keep those fixed codes in the hook log (#1404).
+  const isGrokHold = agent === 'grok' && isWait
+  if (isGrokHold) for (const code of [...new Set((result.stderr ?? '').split(/\\r?\\n/).filter(line => line.startsWith(${JSON.stringify(HOOK_CODE + ' ')})).map(line => line.slice(${HOOK_CODE.length + 1}).trim()).filter(code => ${JSON.stringify(GROK_HOLD_CODES)}.includes(code)))].slice(0, 3)) hookError(code)
   const hasContinue = text => {
-    try { const parsed = JSON.parse(text); return Boolean(parsed && parsed.decision === 'continue' && typeof parsed.reason === 'string') }
+    try { const parsed = JSON.parse(text); return Boolean(parsed && (parsed.decision === 'continue' || agent === 'grok' && parsed.decision === 'block') && typeof parsed.reason === 'string') }
     catch { return false }
   }
   // Writes the script's output to the agent, then accepts the one hand-over the script named, only when the script ended
@@ -445,7 +458,8 @@ const run = async () => {
     if (result.error?.code === 'ETIMEDOUT' || result.signal || (result.error || result.status !== 0) && Date.now() >= deadline) hookError('REPORTER_TIMEOUT')
     else if (result.error || result.status !== 0) {
       const reason = /[(（]([A-Z][A-Z0-9_]{2,63})[)）]/.exec(result.stderr ?? '')?.[1]
-      hookError(reason ? 'REPORTER_FAILED ' + reason : 'REPORTER_FAILED')
+      // A Grok hold's reason is a fixed code or nothing: the script's own words never reach the log.
+      hookError(reason && !isGrokHold ? 'REPORTER_FAILED ' + reason : 'REPORTER_FAILED')
     }
     await forward()
     return true
@@ -468,7 +482,7 @@ const run = async () => {
       const detail = reason === 'INVALID_STEP' ? /^AGENT_BOARD_DETAIL (".*")$/m.exec(result.stderr ?? '')?.[1] : undefined
       if (detail && detail.length <= 1024) process.stderr.write('AGENT_BOARD_DETAIL ' + detail + '\\n')
     }
-    const failure = reason ? 'REPORTER_FAILED ' + reason : 'REPORTER_FAILED'
+    const failure = reason && !isGrokHold ? 'REPORTER_FAILED ' + reason : 'REPORTER_FAILED'
     // A report is answered to its agent, never queued. Any other event that failed is saved, so a failure nobody
     // foresaw (#241) costs a retry, not the event. A refusal of the event itself (INVALID_SESSION, say) would refuse
     // its replay too, and replay drops such an entry, so it is only logged. A refusal missing here is saved and dropped
