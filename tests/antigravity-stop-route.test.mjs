@@ -1056,6 +1056,26 @@ test("agy hold ends and claims nothing once agy's log can no longer be read as a
   assert.ok(srv.mailboxTurnCalls.every(one => !one.hasMessage))
 }))
 
+test("agy hold ends and claims nothing, without waiting on it, once agy's log is replaced by a named pipe", { skip: process.platform === 'win32' && 'a named pipe is made with mkfifo, which Windows does not have', timeout: 30_000 }, () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  const srv = await f.startStandInServer(100)
+  const pending = f.spawnAsync('StopWait', {}, { deadlineMs: 9000 })
+  await waitFor(() => srv.pingHolds.some(one => one !== undefined))
+  // A pipe with no writer: opening it for reading without O_NONBLOCK would wait for ever.
+  rmSync(f.agyLog, { force: true })
+  assert.equal(spawnSync('mkfifo', [f.agyLog]).status, 0)
+  const lostAt = Date.now()
+  await new Promise(done => setTimeout(done, 100))
+  srv.queueReply('msg-after-pipe', 'Blue after the pipe')
+  const res = await pending
+  assert.equal(res.status, 0, res.stderr)
+  assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
+  assert.ok(Date.now() - lostAt < 3000, 'the hold ended soon after the log was replaced')
+  assert.equal(srv.storeState().messages.find(one => one.id === 'msg-after-pipe').status, 'queued')
+  assert.equal(srv.pingEnds.filter(one => one === '1').length, 1)
+}))
+
 test("agy hold sees a cancel even when agy logs more than 1 MiB after it before the hold's next look", () => fixture('antigravity-cli', async f => {
   f.say('Blue or green?')
   f.writeWaitingBlock()
