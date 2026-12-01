@@ -175,6 +175,14 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
     if (isSessionEnd(agent, event)) {
       try { await mailbox?.end(agent, session, Date.now()) } catch {}
     } else if (agent === 'antigravity' && event === 'Stop') {
+      // A turn that started before any board made the messages folder enrolled no mailbox, so a board started since offered
+      // Copy only until the next turn (#1838). The turn end opens it, which claims nothing; with no folder yet it does nothing
+      // and says nothing, as the turn start does. A board started before this open existed refuses it until it restarts; the
+      // turn start still enrols the session there, so that refusal says nothing either.
+      try { await mailbox?.open(agent, session, antigravitySurface(raw.transcriptPath, raw.artifactDirectoryPath), Date.now()) } catch {
+        if (mailbox?.hasDeferred) process.stderr.write(`${s.localAgentMailboxDeferred}\n`)
+        else if (mailbox?.error != null && mailbox.error !== 'INVALID_MAILBOX_CALL') process.stderr.write(`${mailboxFailedLine(s, mailbox.error)}\n`)
+      }
       // The turn is over: a reply whose first line is `ACK <code>` of a message handed over in it acknowledges that message.
       // The claim is spent here, matched or not; only an acknowledgement the board did not take is kept, as matched, for the next Stop.
       // Each claim is read from its own hand-over, so one kept claim never moves another's reading window.

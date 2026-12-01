@@ -70,9 +70,10 @@ export const mailboxAction = (state: MessageState, action: string, body: Record<
   }
   // OpenCode's plugin takes only while a session is idle, so a busy session opens or renews its mailbox with this, which
   // claims nothing (#1366): the board can then queue a message for it, and a turn longer than the mailbox's life keeps it.
+  // Antigravity's turn end opens it too, for a turn that started before any board made the messages folder (#1838).
   if (action === 'mailbox-open') {
     messageFields(body, ['agent', 'session', 'surface'])
-    if (agent !== 'opencode') throw new Error('INVALID_MAILBOX_CALL')
+    if (agent !== 'opencode' && agent !== 'antigravity') throw new Error('INVALID_MAILBOX_CALL')
     return { state: enrollMailbox(state, agent, session, messageText(body.surface, 100), now, STALE_MS), result: { ok: true } }
   }
   messageFields(body, action === 'mailbox-end' ? ['agent', 'session'] : action === 'mailbox-ack' ? ['agent', 'session', 'id', 'nonce', 'reply'] : ['agent', 'session', 'id', 'nonce', 'awaitsAck'])
