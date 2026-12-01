@@ -14200,7 +14200,7 @@ test('a project with more than 5 blocks shows the 5 most recent and folds the re
   const others = () => dom.node('board').childNodes.find(node => node.getAttribute('data-sec') === 'others')
   const shown = () => shownWords(others())
   // The precondition: every block was drawn, and the section is open.
-  for (let n = 1; n <= 7; n += 1) assert.ok(others().text + descendants(others()).map(node => node.text).join('').includes(`Plan ${n}`), `Plan ${n} is drawn`)
+  for (let n = 1; n <= 7; n += 1) assert.ok(descendants(others()).map(node => node.text).join('').includes(`Plan ${n}`), `Plan ${n} is drawn`)
   for (let n = 1; n <= 5; n += 1) assert.ok(shown().includes(`Plan ${n}`), `Plan ${n} shows: ${shown()}`)
   assert.ok(!shown().includes('Plan 6') && !shown().includes('Plan 7'), shown())
   assert.ok(shown().includes(EN.groupMore(2)), shown())
@@ -14215,6 +14215,32 @@ test('a project with more than 5 blocks shows the 5 most recent and folds the re
   await dom.settle()
   assert.ok(shown().includes('Plan 6') && shown().includes('Plan 7'), shown())
   assert.ok(!shown().includes(EN.groupMore(2)), shown())
+})
+
+test('with a search on, a project over 5 blocks shows its 5 newest matching blocks and +N more counts only matching ones', async () => {
+  const now = 1_000_000_000_000
+  const model = redesignModel()
+  const row = (title, minutes) => ({ key: title, project: 'Alpha', agent: 'codex', title, due: '', steps: [], total: 1, done: 0, status: 'Working', tone: 'accent', send: 'open', at: now - minutes * 60_000 })
+  // The two newest blocks do not match; six do, Match 1 the newest of them.
+  model.groups = [{ project: 'Alpha', rows: [row('Other 1', 1), row('Other 2', 2), ...[1, 2, 3, 4, 5, 6].map(n => row(`Match ${n}`, 10 * n))] }]
+  const at = Object.fromEntries(model.groups[0].rows.map(one => [one.key, one.at]))
+  const withTimes = viewed(model)
+  withTimes.view.all.open = withTimes.view.all.open.map(ref => ({ ...ref, at: at[ref.key] })).sort((a, b) => b.at - a.at)
+  const dom = await pageDom(await sourcePage(), withTimes, { now, width: 1280 })
+  dom.node('view-others').click()
+  await dom.settle()
+  const others = () => dom.node('board').childNodes.find(node => node.getAttribute('data-sec') === 'others')
+  const shown = () => shownWords(others())
+  // The precondition, with no search: the two newest show and three blocks fold.
+  assert.ok(shown().includes('Other 1') && shown().includes('Other 2') && shown().includes(EN.groupMore(3)), shown())
+  assert.ok(!shown().includes('Match 4'), shown())
+  const search = dom.node('side-search')
+  search.value = 'Match'
+  search.events.input()
+  await dom.settle()
+  for (const n of [1, 2, 3, 4, 5]) assert.ok(shown().includes(`Match ${n}`), `Match ${n} shows: ${shown()}`)
+  assert.ok(!shown().includes('Match 6') && !shown().includes('Other 1') && !shown().includes('Other 2'), shown())
+  assert.ok(shown().includes(EN.groupMore(1)) && !shown().includes(EN.groupMore(3)), shown())
 })
 
 test('a block that becomes the newest shows under its project even while an open row keeps the list order', async () => {
@@ -14239,9 +14265,16 @@ test('a block that becomes the newest shows under its project even while an open
   assert.ok(head)
   head.click()
   await dom.settle()
+  const rowHeads = () => descendants(others()).filter(node => String(node.className ?? '').split(' ').includes('row-btn'))
+  const drawnOrder = () => rowHeads().map(node => descendants(node).map(one => one.text).join('').match(/Plan \d/)?.[0])
+  const isOpen = title => rowHeads().find(node => descendants(node).map(one => one.text).join('').includes(title))?.getAttribute('aria-expanded') === 'true'
+  assert.equal(isOpen('Plan 1'), true)
   // Plan 6 reports again and is now the newest; Plan 5 is now the oldest.
   await dom.redraw(withTimes([...first.slice(0, 5), row('Plan 6', 1)]))
   await dom.settle()
+  // The state under test: Plan 1 is still open, so the list keeps its drawn order and Plan 6 is still drawn last.
+  assert.equal(isOpen('Plan 1'), true)
+  assert.deepEqual(drawnOrder(), ['Plan 1', 'Plan 2', 'Plan 3', 'Plan 4', 'Plan 5', 'Plan 6'])
   assert.ok(shown().includes('Plan 6'), shown())
   assert.ok(!shown().includes('Plan 5'), shown())
   assert.ok(shown().includes(EN.groupMore(1)), shown())
