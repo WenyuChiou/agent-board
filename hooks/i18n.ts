@@ -338,6 +338,7 @@ export const ZH_TW = {
   statusWhenChatOpen: '對話下次打開時',
   statusWhenReopen: '程式完全結束後',
   statusWhenBackground: '在背景執行',
+  statusWhenBack: '等那個工作階段回來',
   statusWhyNoAnswer: '沒有回應',
   statusWhyDelivered: '已送達，回覆未確認',
   statusWhyConnectionLost: '連線中斷',

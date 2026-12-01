@@ -5561,6 +5561,8 @@ export const LINES = [
 "    return notDelivered(s.statusWhyHeldTooLong);",
 "  if (one.status === \"uncertain\" && one.error !== \"\")",
 "    return unsure(unsureWhy(one, s));",
+"  if (one.status === \"queued\" && one.lapsedAt !== undefined)",
+"    return shown(\"queued\", s.statusQueued(`${s.statusWhenBack} · ${relativeTime(one.updated, now, s)}`), \"wait\");",
 "  if (one.status === \"queued\" && one.wake !== undefined && (one.wake === \"failed\" || one.wake === \"off\" || now - one.updated < NOW_ROUTE_MS))",
 "    return shown(\"queued\", one.wake === \"sent\" ? s.agyWoken : one.wake === \"failed\" ? s.agyWakeFailed : one.wake === \"started\" ? s.agyWaking : s.agySidecarOff, \"wait\");",
 "  const hasClock = one.status === \"uncertain\" || isNowRoute(one) || one.wake === \"sent\" || one.wake === \"started\";",

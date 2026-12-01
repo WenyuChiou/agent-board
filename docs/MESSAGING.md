@@ -61,7 +61,7 @@ hook of that session can claim one message, the oldest it is allowed to take. A 
 queues is saved with the surface its route was checked on. A hook that reads another surface does
 not claim such a message; the session's own MCP pull (`board_inbox`) still can. One known gap (#1405):
 no hook of the other surface takes such a message, and nothing rejects it for that, so it can stay
-queued until the mailbox expires or, where the agent's hook reports it, the session ends (below).
+queued until, where the agent's hook reports it, the session ends (below).
 After an upgrade this can catch an agy TUI session that an earlier release's hook enrolled as `IDE`:
 a message queued for it then is saved for `IDE`, and from its next turn the hook enrolls it as
 `agy TUI`. A message saved
@@ -158,6 +158,11 @@ still an active started wake; once its host accepted it, an attempt answers `CLA
 conversation to decide any of this.
 
 A mailbox normally expires 12 hours after it was last enrolled or renewed; the session's hooks and MCP tools (such as `board_inbox` and `board_status`) can renew it, and session end can remove it sooner. A session-end hook that reaches the store removes the mailbox and rejects its queued messages with `DISCONNECTED`.
+A mailbox that expires (the computer slept, or the store could not be written, so the renewal did not land) is no sign that
+the session ended: its queued messages stay queued, text and all, with no time limit, and the card says each waits for that
+session to come back. When the same session enrolls again, its hooks take them one at a time, in their turn, as any queued
+message; one whose route the board checked for another surface stays queued, as above. What the mailbox had handed out
+goes as on any disconnection. The person can still dismiss a waiting message (#1432).
 Storage and connection failures leave progress hooks running normally. Hooks never create
 the messages folder and only find the default one; a board using `--messages-dir` with another folder has no hook mailboxes.
 
@@ -395,7 +400,7 @@ activity timer, so polling cannot prevent an opted-in idle shutdown.
 
 | State | Evidence |
 | --- | --- |
-| queued | Stored locally and not handed out since. A message an automatic Codex receiver left behind stays queued with the time it was left (see Codex daemon receiver), and one whose claim the Codex daemon receiver gave back with an `unsent` receipt before asking Codex for anything is queued again with its text (#1578), as is one whose claim it never said `starting` for when its connection ended (#1507). One whose claim the Codex desktop app's receiver gave back with a `held` receipt (Codex refused a second writer while the app holds the conversation) is queued again with the time of the first such refusal, and from 30 minutes after it is never handed out again and is refused as not sent (`APP_STILL_OPEN`); a receiver of another surface that takes it over starts no such time (#557). A message a hook handed back may already have been shown to its host: an earlier hook may have written it without its acceptance being recorded, or a later receipt may have made an accepted one uncertain; a board start makes it `uncertain` / `BOARD_RESTARTED` (#1407) |
+| queued | Stored locally and not handed out since. A message whose hook mailbox expired stays queued, with no time limit, until the same session enrolls again or ends (#1432). A message an automatic Codex receiver left behind stays queued with the time it was left (see Codex daemon receiver), and one whose claim the Codex daemon receiver gave back with an `unsent` receipt before asking Codex for anything is queued again with its text (#1578), as is one whose claim it never said `starting` for when its connection ended (#1507). One whose claim the Codex desktop app's receiver gave back with a `held` receipt (Codex refused a second writer while the app holds the conversation) is queued again with the time of the first such refusal, and from 30 minutes after it is never handed out again and is refused as not sent (`APP_STILL_OPEN`); a receiver of another surface that takes it over starts no such time (#557). A message a hook handed back may already have been shown to its host: an earlier hook may have written it without its acceptance being recorded, or a later receipt may have made an accepted one uncertain; a board start makes it `uncertain` / `BOARD_RESTARTED` (#1407) |
 | uncertain | Claimed durably with no acceptance on record: before delivery, or after a disconnect or timeout. Also an accepted message that a later receipt reports uncertain (for a hook's message, #1407), or that expired or was dismissed |
 | accepted | Adapter reports transport acceptance; no session ACK yet. Stays accepted across a disconnect (marked disconnected) and is not sent again while it stays accepted |
 | acknowledged | Adapter supplies the current session's actual `ACK <nonce>` line |

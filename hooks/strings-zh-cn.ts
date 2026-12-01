@@ -298,6 +298,7 @@ export const ZH_CN: Strings = {
   statusWhenChatOpen: '对话下次打开时',
   statusWhenReopen: '程序完全结束后',
   statusWhenBackground: '在后台执行',
+  statusWhenBack: '等那个会话回来',
   statusWhyNoAnswer: '没有回应',
   statusWhyDelivered: '已送达，回复未确认',
   statusWhyConnectionLost: '连接中断',

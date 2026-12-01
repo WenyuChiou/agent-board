@@ -294,8 +294,10 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
       state = restartMessages(state, Date.now())
       state = expireMailboxes(state, Date.now())
       // A message an automatic receiver left queued keeps its stamp across a restart of the hub; expire() refuses it on time.
+      // A lapsed mailbox's queued message stays queued for its session's return, with no time limit (#1432).
       for (const id of new Set(state.messages.map(one => one.target))) {
-        if (!state.mailboxes?.some(one => one.id === id)) state = disconnectMessages(state, id, Date.now(), state.messages.some(one => one.target === id && one.status === 'queued' && one.leftAt !== undefined))
+        const isLapsed = isMailboxTarget(id) && state.messages.some(one => one.target === id && one.status === 'queued' && one.lapsedAt !== undefined)
+        if (!state.mailboxes?.some(one => one.id === id)) state = disconnectMessages(state, id, Date.now(), isLapsed ? 'lapsed' : state.messages.some(one => one.target === id && one.status === 'queued' && one.leftAt !== undefined))
       }
       // Persist reconciliation even if a server closes before a browser polls it again.
       const next = state

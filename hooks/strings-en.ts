@@ -298,6 +298,7 @@ export const EN: Strings = {
   statusWhenChatOpen: 'when its chat next opens',
   statusWhenReopen: 'once the app quits',
   statusWhenBackground: 'runs in the background',
+  statusWhenBack: 'when that session comes back',
   statusWhyNoAnswer: 'no answer',
   statusWhyDelivered: 'delivered, reply not confirmed',
   statusWhyConnectionLost: 'connection lost',
