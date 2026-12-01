@@ -111,7 +111,7 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
   // compares the whole file: an edited bundle, old or new, is preserved.
   const knownBoards = (text: string): boolean => Object.values(STRINGS).some(words => text === boardScript(path, words.lang)) || isReleasedBoard(text, path)
   const hasBoard = remove || (sharedFile(board, boardCode, knownBoards))
-  // Antigravity's and Hermes' commands run the board through this worker, which queues a late event under
+  // Antigravity's, Hermes' and Codex's commands run the board through this worker, which queues a late event under
   // the data folder the board's Codex reports already use (#285). Written once, when needed.
   const worker = folder + sep + HOOK_WORKER
   const workerCode = hookWorker(home, board, boardPromptHelper(boardRequestWords(Object.values(STRINGS)), deliveryRequestWords(Object.values(STRINGS))), [home, '.agent-board'].join(sep))
@@ -215,8 +215,8 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
     }
     // Found, but its reporter or the board script is not ours to run: the problem with that
     // file is named above, and the agent is named as not set up.
-    // Antigravity needs the worker, while Hermes needs both its turn reporter and the worker.
-    if (!remove && hook.label !== '' && (failed.has(hook.agent) || (hook.agent === 'antigravity' ? !hasInstallerAntigravityHook(readMaybe(hook.file) ?? '') && !hasWorker() : !hasReporter || hook.agent === 'hermes' && !hasWorker()))) {
+    // Antigravity needs the worker, while Hermes and Codex need both the turn reporter and the worker.
+    if (!remove && hook.label !== '' && (failed.has(hook.agent) || (hook.agent === 'antigravity' ? !hasInstallerAntigravityHook(readMaybe(hook.file) ?? '') && !hasWorker() : !hasReporter || (hook.agent === 'hermes' || hook.agent === 'codex') && !hasWorker()))) {
       mark(hook, 'failed')
       continue
     }
@@ -387,8 +387,8 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
   }
   if (remove) {
     // Keep both files while a hook that runs the worker could not be taken out.
-    if (failedLabels.has('Hermes Agent')) canRemoveBoard = false
-    if (!failedLabels.has('Antigravity') && !failedLabels.has('Hermes Agent') && existsSync(worker)) sharedFile(worker, workerCode)
+    if (failedLabels.has('Hermes Agent') || failedLabels.has('Codex')) canRemoveBoard = false
+    if (!failedLabels.has('Antigravity') && !failedLabels.has('Hermes Agent') && !failedLabels.has('Codex') && existsSync(worker)) sharedFile(worker, workerCode)
     if (canRemoveBoard) sharedFile(board, boardCode, knownBoards)
     else if (existsSync(board)) warn(`boardRetained:${board}`, { message: 'connectBoardRetained', args: [board] })
   }

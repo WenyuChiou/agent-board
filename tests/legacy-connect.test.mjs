@@ -1638,7 +1638,8 @@ for (const phase of ['disable', 'intent']) test(`remove intent survives interrup
     assert.equal(existsSync(join(f.home, 'data-a', 'agent-board.mjs')), false)
     const enabled = f.run(f.request('connect'))
     assert.equal(enabled.state.disabled, false)
-    assert.ok(readFileSync(f.config, 'utf8').includes('progress-report.'))
+    // The connector's Codex hooks run the hook worker, whose PostToolUse plan hook is only ours (#1838).
+    assert.ok(Object.hasOwn(JSON.parse(readFileSync(f.config, 'utf8')).hooks, 'PostToolUse'))
   } finally {
     for (const held of [original, removing]) if (held && held.process.exitCode === null && held.process.signalCode === null) { held.process.kill('SIGKILL'); await held.exited }
   }
@@ -1703,7 +1704,7 @@ test('concurrent native connect and remove serialize their ownership and disable
   assert.equal(state.revision, 2)
   assert.equal(state.pending, undefined)
   const config = readFileSync(f.config, 'utf8')
-  assert.equal(config.includes('progress-report.'), !state.disabled)
+  assert.equal(Object.hasOwn(JSON.parse(config).hooks ?? {}, 'PostToolUse'), !state.disabled)
   assert.equal(JSON.parse(config).private, f.foreign.private)
 }))
 
