@@ -5,11 +5,17 @@ import { sha256 } from './sha256'
 
 export const MAILBOX_CAP = 200
 export const mailboxId = (agent: string, session: string): string => `mailbox_${sha256(address(agent, session)).slice(0, 24)}`
+// A mailbox that lapsed keeps its queued messages for the same session's return, with no time limit (#1432): a lapse is
+// not the end of a session. Only its SessionEnd (endMailbox) rejects them.
 export const expireMailboxes = (state: MessageState, now: number): MessageState => {
   const expired = state.mailboxes?.filter(one => one.expires <= now) ?? []
   if (expired.length === 0) return state
-  return { ...expired.reduce((next, one) => disconnectMessages(next, one.id, now), state), mailboxes: state.mailboxes!.filter(one => one.expires > now) }
+  return { ...expired.reduce((next, one) => disconnectMessages(next, one.id, now, 'lapsed'), state), mailboxes: state.mailboxes!.filter(one => one.expires > now) }
 }
+// The same session is back: what its lapsed mailbox kept queued no longer waits for it to come back.
+const unlapse = (state: MessageState, id: string): MessageState => state.messages.some(one => one.target === id && one.lapsedAt !== undefined)
+  ? { ...state, messages: state.messages.map(one => { if (one.target !== id || one.lapsedAt === undefined) return one; const { lapsedAt: _lapsedAt, ...rest } = one; return rest }) }
+  : state
 export const enrollMailbox = (state: MessageState, agent: string, session: string, surface: string, now: number, ttlMs: number): MessageState => {
   const next = expireMailboxes(state, now)
   const id = mailboxId(agent, session)
@@ -19,7 +25,7 @@ export const enrollMailbox = (state: MessageState, agent: string, session: strin
   // A lease that ran out takes its owner and any contest with it: otherwise two owners that ever met block this mailbox for good.
   const { mcpOwner: _owner, mcpLeaseUntil: _until, contested: _contested, ...kept } = prior ?? {}
   const entry: Connection = { ...((prior?.mcpLeaseUntil ?? 0) > now ? prior : kept), id, agent, session, surface, turn: 'session', scope: 'mailbox', expires: now + ttlMs, origin: 'local' }
-  return { ...next, mailboxes: [...mailboxes.filter(one => one.id !== id), entry] }
+  return { ...unlapse(next, id), mailboxes: [...mailboxes.filter(one => one.id !== id), entry] }
 }
 export const enrollMcp = (state: MessageState, agent: string, session: string, surface: string, owner: string, folderDigest: string, until: number, now: number, ttlMs: number): MessageState => {
   const next = enrollMailbox(state, agent, session, surface, now, ttlMs)
