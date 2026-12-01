@@ -4029,13 +4029,12 @@ const PAGE_SCRIPT = String.raw`
       if (group.ul) toggleClass(group.ul, 'bare', !any);
       if (!group.more) return;
       var isAll = opened[group.foldKey] === true;
-      var seen = 0;
-      group.entries.forEach(function (one) {
-        if (!one.show) return;
-        seen += 1;
-        if (!isAll && seen > ${PROJECT_SHOWN}) reveal(one.block, false);
-      });
-      var folded = isAll ? 0 : Math.max(0, seen - ${PROJECT_SHOWN});
+      // The newest by time, not the first drawn: an open row keeps the list's order (settle), so a block that moved
+      // up in time may be drawn below older ones and must still show.
+      var shownRows = group.entries.filter(function (one) { return one.show; });
+      var newest = shownRows.slice().sort(function (a, b) { return b.at - a.at; }).slice(0, ${PROJECT_SHOWN});
+      if (!isAll) shownRows.forEach(function (one) { if (newest.indexOf(one) < 0) reveal(one.block, false); });
+      var folded = isAll ? 0 : shownRows.length - newest.length;
       setText(group.moreButton, folded ? w('groupMore', folded) : '');
       reveal(group.more, folded > 0);
     });
@@ -4604,6 +4603,7 @@ const PAGE_SCRIPT = String.raw`
       var group = { ul: list, entries: [], block: null, foldKey: 'more:project:' + name, more: null, moreButton: null };
       by[name].forEach(function (ref) {
         var one = rowItem(ref, 'others', 'others', false);
+        one.at = ref.at || 0;
         group.entries.push(one);
         add(list, one.li);
       });

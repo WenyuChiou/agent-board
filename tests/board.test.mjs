@@ -14217,6 +14217,36 @@ test('a project with more than 5 blocks shows the 5 most recent and folds the re
   assert.ok(!shown().includes(EN.groupMore(2)), shown())
 })
 
+test('a block that becomes the newest shows under its project even while an open row keeps the list order', async () => {
+  const now = 1_000_000_000_000
+  const model = redesignModel()
+  const row = (title, minutes) => ({ key: title, project: 'Alpha', agent: 'codex', title, due: '', steps: [{ text: 'Step', note: '', status: 'todo', isCurrent: true }], total: 1, done: 0, status: 'Working', tone: 'accent', send: 'open', at: now - minutes * 60_000 })
+  const withTimes = rows => {
+    const next = viewed({ ...model, groups: [{ project: 'Alpha', rows }] })
+    const at = Object.fromEntries(rows.map(one => [one.key, one.at]))
+    next.view.all.open = next.view.all.open.map(ref => ({ ...ref, at: at[ref.key] })).sort((a, b) => b.at - a.at)
+    return next
+  }
+  const first = [1, 2, 3, 4, 5, 6].map(n => row(`Plan ${n}`, n * 10))
+  const dom = await pageDom(await sourcePage(), withTimes(first), { now, width: 1280 })
+  dom.node('view-others').click()
+  await dom.settle()
+  const others = () => dom.node('board').childNodes.find(node => node.getAttribute('data-sec') === 'others')
+  const shown = () => shownWords(others())
+  assert.ok(!shown().includes('Plan 6') && shown().includes(EN.groupMore(1)), shown())
+  // Open Plan 1: the list now keeps its order across polls.
+  const head = descendants(others()).find(node => String(node.className ?? '').split(' ').includes('row-btn') && shownWords(node).includes('Plan 1'))
+  assert.ok(head)
+  head.click()
+  await dom.settle()
+  // Plan 6 reports again and is now the newest; Plan 5 is now the oldest.
+  await dom.redraw(withTimes([...first.slice(0, 5), row('Plan 6', 1)]))
+  await dom.settle()
+  assert.ok(shown().includes('Plan 6'), shown())
+  assert.ok(!shown().includes('Plan 5'), shown())
+  assert.ok(shown().includes(EN.groupMore(1)), shown())
+})
+
 // #1023: the first screen says at a glance whether anything needs you, and whether the page is current.
 const pulseWalk = node => node.childNodes.flatMap(child => [child, ...pulseWalk(child)])
 const hasClassName = (node, name) => String(node.className ?? '').split(' ').includes(name)
