@@ -4382,7 +4382,9 @@ const makeReceiver = ($: EngineInterface): Receiver => createReceiver({
 // A run whose surface list now says desktop is the Code tab's session (#1833). Checked at the start, at each poll and at
 // each turn's end, since the surface can show after session.start. A mirror still marked a run while the session is
 // not one (a reload keeps the held mirror, and the surface may show between turns) stops being a run and is written at
-// once, so a question a turn already ended on reaches the page without waiting for another turn.
+// once, so a question a turn already ended on reaches the page without waiting for another turn. Only the held mirror
+// changes: a load marks the session again from isRunSession, so the saved copy's mark is never read back, and a save
+// here could land after a turn summary's save and put back the mirror from before its question.
 const checkDesktopSurface = async ($: EngineInterface, surfaces?: readonly unknown[] | null): Promise<void> => {
   if (isRunSession) {
     const list = surfaces === undefined ? await surfacesOf($) : surfaces
@@ -4390,7 +4392,7 @@ const checkDesktopSurface = async ($: EngineInterface, surfaces?: readonly unkno
     isRunSession = false
   }
   if ((await read($, mine))?.isRun !== true) return
-  await saveMine($, one => withRunMark(one, false), true)
+  await update($, mine, one => one === null ? null : withRunMark(one, false))
   await queueWrite($)
 }
 
