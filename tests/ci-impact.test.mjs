@@ -1605,7 +1605,6 @@ test('every board file\'s budget holds 1.3x its slowest recorded Windows time, b
   // The files over their line when the check came in, each until the issue that finds what made it slower lands. The list
   // only shrinks: a file back under its line fails here until it is taken out, and a file not listed fails when it is over.
   const KNOWN_OVER = {
-    'tests/codex-fallback.test.mjs': '#2006',
     'tests/merge-check.test.mjs': '#2007',
     'tests/settings-agents.test.mjs': '#2008',
     'tests/settings-symlink.test.mjs': '#2009',
