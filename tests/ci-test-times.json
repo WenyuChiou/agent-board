@@ -2233,7 +2233,7 @@
     "tests/setup-command-trust-context.test.mjs": 11171,
     "tests/setup-command.test.mjs": 144,
     "tests/setup-guidance-followup.test.mjs": 13521,
-    "tests/setup-guidance.test.mjs": 65939,
+    "tests/setup-guidance.test.mjs": 49989,
     "tests/setup-new-agent-trust.test.mjs": 13289,
     "tests/setup-readme.test.mjs": 1737,
     "tests/setup-remove.test.mjs": 20444,
