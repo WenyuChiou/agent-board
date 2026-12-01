@@ -178,10 +178,16 @@ const fixture = async (folder, fn) => {
               store = out.state
               if (action === 'mailbox-turn') mailboxTurnCalls.push({ at: Date.now(), hasMessage: out.result.message !== null })
               // A board that did what was asked but whose answer does not reach the hook: an error answer, the connection cut
-              // (`cut`), or no answer at all until the hook's request times out (`silent`).
+              // (`cut`), or no answer at all until the hook's request times out (`silent`). `{ after }`: the same answer, late.
               const lost = opts.onApplied?.(action, count, body)
               if (lost === 'cut') return void req.socket.destroy()
               if (lost === 'silent') return
+              if (lost?.after !== undefined) {
+                return void setTimeout(() => {
+                  res.writeHead(200, { 'content-type': 'application/json' })
+                  res.end(JSON.stringify(out.result))
+                }, lost.after)
+              }
               if (lost) {
                 res.writeHead(lost.status, { 'content-type': 'application/json' })
                 return res.end(JSON.stringify(lost.body))
@@ -798,12 +804,12 @@ test('agy hold step: a poll\'s budget leaves the end its time', () => {
 
 // The give-back's tries (#2045): a try after the first waits 150 ms, and each keeps back the time the hold must still have
 // after it: the end ping's 350 ms while the hold looks, else nothing.
-test('agy give-back: after a failed try with 925 ms left while the hold looks, it tries again and leaves the end ping its time', () => {
+test('agy give-back: after a failed try with 925 ms left while the hold looks, it tries again 150 ms later and keeps 350 ms of the hook\'s time back', () => {
   assert.equal(delivery.giveBackTry(1, 9075, 10_000, 350), 425)
   assert.equal(delivery.giveBackTry(1, 9500, 10_000, 350), null)
 })
 
-test('agy give-back: its first try while the hold looks keeps the end ping its time', () => {
+test('agy give-back: its first try while the hold looks keeps 350 ms of the hook\'s time back', () => {
   assert.equal(delivery.giveBackTry(0, 9400, 10_000, 350), 250)
   assert.equal(delivery.giveBackTry(0, 9700, 10_000, 350), null)
 })
@@ -812,6 +818,45 @@ test('agy give-back: before the hold looks, or once it said it ended, it may use
   assert.equal(delivery.giveBackTry(1, 9800, 10_000, 0), 50)
   assert.equal(delivery.giveBackTry(0, 7000, 10_000, 0), 1500)
   assert.equal(delivery.giveBackTry(0, 10_000, 10_000, 0), null)
+})
+
+// The give-back's loop (#2045) on a simulated clock: each release takes `ms` (its request and the mailbox's file reads) and
+// fails or not; the hook's time ends at 10 000.
+const simulatedGiveBack = (start, results) => {
+  const log = []
+  let t = start
+  let n = 0
+  const io = {
+    now: () => t,
+    sleep: async ms => { t += ms },
+    release: async wait => {
+      const one = results[n++] ?? { ms: 10, isOk: true }
+      log.push(`release ${t} ${wait}`)
+      t += one.ms
+      if (!one.isOk) throw new Error('SYNTHETIC_REFUSED')
+    },
+  }
+  return { io, log, left: () => 10_000 - t }
+}
+
+test('agy give-back loop: a try that fails with 925 ms left while the hold looks is made again 150 ms later, with 350 ms still kept back', async () => {
+  const { io, log, left } = simulatedGiveBack(9000, [{ ms: 75, isOk: false }, { ms: 10, isOk: true }])
+  assert.equal(await delivery.runGiveBack(10_000, 350, io), null)
+  assert.deepEqual(log, ['release 9000 650', 'release 9225 425'])
+  assert.ok(left() >= 350, `left ${left()}`)
+})
+
+test('agy give-back loop: with 300 ms left while the hold looks no try fits, and the give-back reports it failed', async () => {
+  const { io, log } = simulatedGiveBack(9700, [])
+  assert.equal(await delivery.runGiveBack(10_000, 350, io), 'MAILBOX_FAILED')
+  assert.deepEqual(log, [])
+})
+
+test('agy give-back loop: a try that takes longer than its request\'s time is not followed by another, and reports its error', async () => {
+  const { io, log, left } = simulatedGiveBack(9000, [{ ms: 700, isOk: false }])
+  assert.equal(await delivery.runGiveBack(10_000, 350, io), 'SYNTHETIC_REFUSED')
+  assert.deepEqual(log, ['release 9000 650'])
+  assert.equal(left(), 300)
 })
 
 // A simulated clock: the wait starts at 0, a look takes 480 ms (a slow board), a poll 10 ms, the end ping 240 ms; the board
@@ -1045,7 +1090,7 @@ test('agy hold does not start when no database of the conversation is found, so 
   assert.equal(res.status, 0, res.stderr)
   assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
   // It looked at the mailbox once, found nothing, and made no look at the board: the card keeps `nextTurn`.
-  assert.ok(srv.mailboxTurnCalls.length >= 1)
+  assert.equal(srv.mailboxTurnCalls.length, 1)
   assert.ok(srv.mailboxTurnCalls.every(one => !one.hasMessage))
   assert.equal(srv.pingCount, 0)
 }))
@@ -1073,7 +1118,7 @@ test("agy hold does not start when agy's log is not found, so it cannot miss a c
   const res = await f.spawnAsync('StopWait', {}, { deadlineMs: 4000 })
   assert.equal(res.status, 0, res.stderr)
   assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
-  assert.ok(srv.mailboxTurnCalls.length >= 1)
+  assert.equal(srv.mailboxTurnCalls.length, 1)
   assert.ok(srv.mailboxTurnCalls.every(one => !one.hasMessage))
   assert.equal(srv.pingCount, 0)
 }))
@@ -1296,6 +1341,35 @@ test('agy hold gives an answer back again when the board took its first give-bac
 }))
 
 // The board gives the answer back and never answers; the hook's own timer ends that request, at most 1.5 s later (#2045).
+// The board answers the give-back after 200 ms, longer than a turn-start hook's 150 ms wait for the board (#2045).
+test('agy hold waits for a board that answers its give-back after 200 ms, so it gives the answer back once', () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  let srv
+  let isStopped = false
+  let releases = 0
+  srv = await f.startStandInServer(100, {
+    onAction: action => {
+      if (action === 'mailbox-turn' && !isStopped && srv.storeState().messages.some(one => one.status === 'queued')) { isStopped = true; f.cancelInLog() }
+      return null
+    },
+    onApplied: (action, count) => {
+      if (action !== 'mailbox-release') return null
+      releases = count
+      return count === 1 ? { after: 200 } : null
+    },
+  })
+  const pending = f.spawnAsync('StopWait', {}, { deadlineMs: 9000 })
+  await waitFor(() => srv.pingHolds.some(one => one !== undefined))
+  srv.queueReply('msg-release-slow', 'Blue given back to a slow board')
+  const res = await pending
+  assert.equal(res.status, 0, res.stderr)
+  assert.ok(isStopped)
+  assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
+  assert.equal(releases, 1)
+  assert.equal(srv.storeState().messages.find(one => one.id === 'msg-release-slow').status, 'queued')
+}))
+
 test("agy hold gives an answer back again when the board took its first give-back but never answered before the hook's request timed out", () => fixture('antigravity-cli', async f => {
   f.say('Blue or green?')
   f.writeWaitingBlock()
