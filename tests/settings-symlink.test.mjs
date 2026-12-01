@@ -804,8 +804,9 @@ require('node:module').syncBuiltinESMExports()
 
 for (const writer of ['cli', 'plugin']) {
   // Each of these writers waits out the whole 2 s lock wait before it gives up. Run one after another they took about
-  // 29 s of the file's 48.6 s on Windows (#2009), so they run side by side: each has its own folder and its own child.
-  describe(`${writer} with a 60-second-old lock`, { concurrency: true }, () => {
+  // 29 s of the file's 48.6 s on Windows (#2009), so they run three at a time: each has its own folder and its own child,
+  // and three children starting together still leave each one's start inside the 3 s it is given (codex review on #2095).
+  describe(`${writer} with a 60-second-old lock`, { concurrency: 3 }, () => {
     for (const [shape, skip] of [
       ['dead pid', false], ['live pid', false], ['empty', false], ['garbage', false],
       ['FIFO', noFifo], ['folder', false], ['dangling link', noLinks],
