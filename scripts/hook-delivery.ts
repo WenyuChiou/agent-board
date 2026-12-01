@@ -543,9 +543,8 @@ export const deliverAntigravityStopWait = async (
   // time runs out, less `keep` (runGiveBack); giving the same claim back twice changes nothing. Each request may wait the
   // try's whole time for the board, not a turn-start hook's 150 ms, so a slow board's answer is read rather than tried again.
   // The hook ends within its 30 s timeout, so every try is made within the claim's 30 s lease. A give-back the board took has
-  // put the answer back, even when its reply is lost. If the board takes none of them, the claim is left to its lease, after
-  // which the board shows the answer as not known to have arrived (HOLDER_LOST), never as delivered. The error line below
-  // goes to the hook's stderr, which the installed hook worker does not keep: the person sees the answer shown as Unsure.
+  // put the answer back, even when its reply is lost. The error line below goes to the hook's stderr, which the installed hook
+  // worker does not keep. What becomes of the answer when the hook ends with its give-back unanswered: #2084.
   const giveBack = async (mailbox: ReturnType<typeof hookMailbox>, keep: number): Promise<void> => {
     const ref = mailbox.lastRef
     if (ref === null) return
