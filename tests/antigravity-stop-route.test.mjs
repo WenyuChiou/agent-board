@@ -668,7 +668,9 @@ test('agy hold sends its session\'s mailbox id with each look at the board', () 
   f.writeWaitingBlock()
   const srv = await f.startStandInServer(100)
   const pendingHook = f.spawnAsync('StopWait', {}, { deadlineMs: 8000 })
-  await new Promise(r => setTimeout(r, 350))
+  // The answer is queued once the hold made its first look, so however slowly the hook starts, its first mailbox poll finds
+  // nothing and the hold looks at the board before it takes the answer.
+  for (const end = Date.now() + 6000; !srv.pingHolds.some(one => one !== undefined) && Date.now() < end;) await new Promise(r => setTimeout(r, 20))
   srv.queueReply('msg-header', 'Blue please')
   const res = await pendingHook
   assert.equal(res.status, 0, res.stderr)
