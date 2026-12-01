@@ -1,4 +1,4 @@
-import type { ProgressMirror, ProgressMirrorTask, ProgressSessionState, ProgressTask } from '../types'
+import type { BoundGuess, ProgressMirror, ProgressMirrorTask, ProgressSessionState, ProgressTask } from '../types'
 import { ZH_TW } from './i18n'
 import type { Strings } from './i18n'
 import type { AgentClaim } from './session-liveness'
@@ -6,7 +6,7 @@ import { withoutProcessIdentity } from './session-liveness'
 import { sha256 } from './sha256'
 import { normalizeTurnOrder } from './inbox'
 import { renewQuestion } from './step-words'
-import { guessBinding } from './ask'
+import { guessBinding, offersList } from './ask'
 export { renewQuestion } from './step-words'
 
 // Claude's own task list, mirrored from the calls it makes (TaskCreate, TaskUpdate,
@@ -276,13 +276,31 @@ const NO_ASK = { ask: null, options: [], command: null, link: null }
 // survive a rewording through this field. A list the agent explicitly refused binds empty to
 // the reply box instead of being guessed from the words, and the refusal is dropped with the
 // wait, so a later ask starts fresh.
+// A carried question (`markAsked` put it in a reused step's note) keeps its mark while the step
+// waits with a note. With no offered list of its own, its shown line's binding is compared with
+// the one its own words give, on every stamp: when they differ, the row is refused, so no
+// surface offers the subject's list for it, whatever the agent later sends (#2105).
 export const stampGuessed = (task: ProgressMirrorTask): ProgressMirrorTask => {
-  const { guessed: _old, optionsRefused: _refused, ...kept } = task
+  const { guessed: _old, optionsRefused: _refused, carried: _carried, lineRefused: _lineRefused, ...kept } = task
   if (task.waiting !== 'you' || task.native !== undefined) return kept
-  if (task.optionsRefused === true) return { ...kept, optionsRefused: true, guessed: { producer: questionToken(task), subject: task.subject, note: task.why ?? '', options: [] } }
-  const binding = guessBinding(questionToken(task), task.subject, task.why ?? '')
-  return binding === undefined ? kept : { ...kept, guessed: binding }
+  const note = task.why ?? ''
+  const marked = task.carried === true && note !== '' ? { ...kept, carried: true } : kept
+  const token = questionToken(task)
+  const refused = { producer: token, subject: task.subject, note, options: [] }
+  if (task.optionsRefused === true) return { ...marked, optionsRefused: true, guessed: refused }
+  const binding = guessBinding(token, task.subject, note)
+  const offersOwn = (task.options ?? []).length > 0 && offersList(task.ask)
+  if (marked.carried === true && !offersOwn && !isSameList(binding, guessBinding(token, note, note))) return { ...marked, lineRefused: true, guessed: refused }
+  return binding === undefined ? marked : { ...marked, guessed: binding }
 }
+
+const isSameList = (shown: BoundGuess | undefined, own: BoundGuess | undefined): boolean =>
+  shown === undefined ? own === undefined : own !== undefined && shown.options.length === own.options.length && shown.options.every((one, index) => one === own.options[index])
+
+// Whether the block and every reader refuse the task's list whole: the agent refused it, or the
+// board refused a carried question's shown line (#2105).
+export const refusesList = (task: Pick<ProgressMirrorTask, 'optionsRefused' | 'lineRefused'>): boolean =>
+  task.optionsRefused === true || task.lineRefused === true
 
 export const questionToken = (task: ProgressMirrorTask): string =>
   /^[1-9]\d*$/.test(task.questionRevision ?? '') ? `${sha256(task.id)}:${task.questionRevision}` : ''
@@ -329,6 +347,11 @@ export const applyTaskCreate = (
 const asksYou = (metadata: object | undefined): boolean =>
   metadata !== undefined && waitingOf((metadata as Record<string, unknown>).waiting, null) === 'you'
 
+const withoutRefusal = (task: ProgressMirrorTask): ProgressMirrorTask => {
+  const { optionsRefused: _refused, ...kept } = task
+  return kept
+}
+
 // A step still waiting on the person whose words changed asks something new (#2035): it gets
 // a new revision, so a board answer to the old words cannot settle the new question.
 const isReworded = (before: ProgressMirrorTask, after: ProgressMirrorTask): boolean =>
@@ -356,10 +379,14 @@ export const applyTaskUpdate = (mirror: ProgressMirror, input: TaskUpdateInput, 
 
     const meta = input.metadata as Record<string, unknown> | undefined
     const completedMeta = meta !== undefined && Object.hasOwn(meta, 'handoffTo') ? { handoffTo: meta.handoffTo } : undefined
-    const updated = withMetadata(done, next.status === 'completed' ? completedMeta : input.metadata)
+    const written = withMetadata(done, next.status === 'completed' ? completedMeta : input.metadata)
+    // An agent's refusal is for the words it was given with: a rewording ends it, unless the
+    // same update refuses again with an empty list (#2105).
+    const isNewWords = isReworded(task, written)
+    const updated = isNewWords && !Array.isArray(meta?.options) ? withoutRefusal(written) : written
     // Handoff metadata can close a task that was pending at the start of this
     // update. Only the final open question is a new producer ask.
-    return (updated.status !== 'completed' && updated.waiting === 'you' && asksYou(input.metadata)) || isReworded(task, updated) ? stampGuessed(renewQuestion(updated, mirror.questionSequence)) : updated
+    return (updated.status !== 'completed' && updated.waiting === 'you' && asksYou(input.metadata)) || isNewWords ? stampGuessed(renewQuestion(updated, mirror.questionSequence)) : updated
   })
   // Claude asking the person again brings the step back, even in the words they answered.
   const before = mirror.tasks.find(task => task.id === input.taskId)
@@ -412,7 +439,8 @@ const readList = (mirror: ProgressMirror, listed: readonly ListedTask[], now: nu
     // carries no binding, as before.
     const stamp = (one: ProgressMirrorTask): ProgressMirrorTask => (known?.native === undefined ? stampGuessed(one) : one)
     if (known === undefined || !isReworded(known, task)) return stamp(task)
-    const renewed = renewQuestion(task, questionSequence)
+    // New words end the agent's own refusal, as a rewording TaskUpdate does (#2105).
+    const renewed = renewQuestion(withoutRefusal(task), questionSequence)
     questionSequence = renewed.questionRevision
     return stamp(renewed)
   })
@@ -450,6 +478,8 @@ const listedTask = (known: ProgressMirrorTask | undefined, item: ListedTask): Pr
     // An explicitly refused list survives the rebuild with the task, so the re-stamp
     // keeps refusing it instead of guessing from the list's words (#1500).
     ...(known?.optionsRefused === true ? { optionsRefused: true } : {}),
+    // The board's carried mark survives the rebuild too, so the re-stamp compares again (#2105).
+    ...(known?.carried === true ? { carried: true } : {}),
   }
 }
 

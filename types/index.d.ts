@@ -202,6 +202,14 @@ export type ProgressMirrorTask = {
   // it whole (#1277): distinct from no list given, which leaves the words to bind (#1500).
   // Kept only while the task waits; cleared when the task stops waiting or gains a list.
   optionsRefused?: boolean
+  // Set by the board, never by the agent: `markAsked` put a fresh question in this reused step's
+  // note while its subject still holds other words (#2105). It lasts while the step waits with a
+  // note, survives updates and reloads, and nothing the agent sends clears it.
+  carried?: boolean
+  // Derived on every stamp, never stored by the agent: a carried question with no offered list
+  // of its own whose shown line yields another list than its own words, so every surface
+  // refuses the line's list and shows the reply box (#2105).
+  lineRefused?: boolean
   blocked: string | null
   blockedBy: string[]
   questionRevision?: string
