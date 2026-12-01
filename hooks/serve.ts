@@ -538,6 +538,8 @@ export const handledOnly = (messaging: Messaging): Messaging => ({
       error: /^(TIMEOUT|EXPIRED|DISMISSED)/.exec(one.error)?.[0] ?? (isEndedUncertain(one) ? 'ENDED_UNCERTAIN' : /TIMEOUT/.test(one.error) ? 'TIMEOUT' : ''),
       ...(one.hasAccepted === true ? { hasAccepted: true } : {}),
       ...(isSurfaceLost ? { isSurfaceLost: true as const } : {}),
+      // A lapsed mailbox's message reads the same on the phone as on the computer: it waits for its session (#1432).
+      ...(one.lapsedAt === undefined ? {} : { lapsedAt: one.lapsedAt }),
       hops: 0,
       claimed: 0,
       ...(one.answers === undefined ? {} : { answers: one.answers }),

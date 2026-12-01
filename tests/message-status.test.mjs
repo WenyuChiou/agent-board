@@ -80,6 +80,9 @@ test('a queued message of a lapsed mailbox reads queued until its session comes 
   }
   assert.match(statusOf(one, NOW + MINUTE, STRINGS['zh-TW']).line, /^已排入 · 等那個工作階段回來 · /)
   assert.match(statusOf(one, NOW + MINUTE, STRINGS['zh-CN']).line, /^已排入 · 等那个会话回来 · /)
+  // The network page's redacted state says the same.
+  const lan = serve.handledOnly({ connections: [], mailboxes: lapsed.mailboxes, messages: lapsed.messages }).messages[0]
+  assert.match(statusOf(lan, NOW + MINUTE).line, /^Queued · when that session comes back · /)
   // Back in its mailbox, it reads as any queued hook message; a session end still reads Not delivered.
   const back = shownMessages(hooks.enrollMailbox(lapsed, 'codex', 's1', 'CLI', NOW + MINUTE, 1000))[0]
   assert.match(statusOf(back, NOW + MINUTE).line, /^Queued · at its next turn · /)

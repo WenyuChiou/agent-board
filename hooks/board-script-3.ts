@@ -5950,6 +5950,7 @@ export const LINES = [
 "      error: /^(TIMEOUT|EXPIRED|DISMISSED)/.exec(one.error)?.[0] ?? (isEndedUncertain(one) ? \"ENDED_UNCERTAIN\" : /TIMEOUT/.test(one.error) ? \"TIMEOUT\" : \"\"),",
 "      ...one.hasAccepted === true ? { hasAccepted: true } : {},",
 "      ...isSurfaceLost ? { isSurfaceLost: true } : {},",
+"      ...one.lapsedAt === undefined ? {} : { lapsedAt: one.lapsedAt },",
 "      hops: 0,",
 "      claimed: 0,",
 "      ...one.answers === undefined ? {} : { answers: one.answers }",
