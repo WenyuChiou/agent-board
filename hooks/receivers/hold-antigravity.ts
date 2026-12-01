@@ -1,0 +1,24 @@
+import { SURFACE_IDS } from '../messaging.ts'
+
+// The agy TUI turn-end hold's route (#2045). When a turn ends on a question, the second Stop command (`deliverAntigravityStopWait`
+// in scripts/hook-delivery.ts, #1841) keeps the turn open for up to 28 s and takes the person's answer the moment it is queued:
+// no turn starts and nothing is claimed until then. Every look it makes at the board names its session's mailbox, and the board
+// offers this route, `now`, only for that session and only while those looks keep coming (holdRoutes in hooks/messaging.ts);
+// otherwise the mailbox's next-turn route stands. The editor and the desktop app never hold, so their routes do not change.
+// `hold` marks the entry hooks/receiver-routes.ts makes from this record.
+export const messagingReceiver = {
+  host: 'Antigravity',
+  agent: 'antigravity',
+  kind: 'mailbox',
+  hold: true,
+  surfaces: [{ name: 'agy TUI', id: SURFACE_IDS.antigravityTui, evidence: 'docs/validation/2026-11-26-antigravity-agy-stop-route-live.md' }],
+  tier: 1,
+  primitive: 'unknown',
+  isImplemented: true,
+  // Only an idle session holds: a running turn takes the mailbox's next-turn route, which no live run changed.
+  routes: {
+    idle: { line: 'now', record: 'docs/validation/2026-11-26-antigravity-agy-stop-route-live.md', surfaces: [SURFACE_IDS.antigravityTui] },
+    working: { line: 'nextTurn', record: null, surfaces: [] },
+    ended: { line: 'none', record: null, surfaces: [] },
+  },
+}

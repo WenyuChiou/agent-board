@@ -420,6 +420,21 @@ export const startServer = (o: ServeOptions): void => {
       for (const one of [...waiters]) one.wake()
     }, BOARD_WAKE_MS)
   }
+  // An agy TUI turn-end hold changes its card's line with no write (#2045): the pages that wait on the board are woken when a
+  // hold starts or ends, and when its looks stop, once HOLD_ALIVE_MS has passed since the last one. One timer per live hold.
+  const holdTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  const watchHold = (id: string, wasOn: boolean, now: number): void => {
+    const old = holdTimers.get(id)
+    if (old !== undefined) clearTimeout(old)
+    holdTimers.delete(id)
+    const until = messaging.holdUntil(id, now)
+    if ((until !== null) !== wasOn) wakeAll()
+    if (until === null) return
+    holdTimers.set(id, setTimeout(() => {
+      holdTimers.delete(id)
+      if (messaging.holdUntil(id, Date.now()) === null) wakeAll()
+    }, Math.max(0, until - now) + 1))
+  }
   // A message on a route that goes in now reads Unsure 20 s after its last event, with no write to wake the pages that
   // wait on the board: a timer wakes them then, and is set again from the store (#1843, B4).
   let deadlineTimer: ReturnType<typeof setTimeout> | null = null
@@ -740,6 +755,8 @@ export const startServer = (o: ServeOptions): void => {
     try { approvalWatcher?.close() } catch {}
     approvalWatcher = null
     if (wakeTimer !== null) clearTimeout(wakeTimer)
+    for (const one of holdTimers.values()) clearTimeout(one)
+    holdTimers.clear()
     for (const one of [...waiters]) one.drop()
     if (probeTimer !== null) clearInterval(probeTimer)
     if (fallbackTimer !== null) clearInterval(fallbackTimer)
@@ -1115,6 +1132,16 @@ export const startServer = (o: ServeOptions): void => {
       // hidden still can; before any host asked, the page that is open is enough.
       if (url.pathname === '/api/ping' && !isLan) {
         if (!isClientToken) return json(res, 403, {})
+        // An agy TUI turn-end hold names its session's mailbox with each look (#2045); the board remembers it for a few seconds, in memory only,
+        // and forgets it at once when the hold's last look says it ended.
+        const hold = req.headers['x-board-hold']
+        if (typeof hold === 'string') {
+          const now = Date.now()
+          const wasOn = messaging.holdUntil(hold, now) !== null
+          if (req.headers['x-board-hold-end'] === '1') messaging.holdEnd(hold)
+          else messaging.holdLook(hold, now)
+          watchHold(hold, wasOn, now)
+        }
         return json(res, 200, { ...o.ping, sending: [...sending].filter(one => !one.startsWith('card:')).length + (codexReceiver?.sending() ?? 0) + (codexAppReceiver?.sending() ?? 0) + (codexCliReceiver?.sending() ?? 0) + (openclawReceiver?.sending() ?? 0), pageAgo: pageAgo(Date.now()), wantsKeyedPage: o.open !== undefined && !isApprovalOff && (hasAsked || isUserOff || isSwitchWanted) && !hasLiveSecret(Date.now()) })
       }
       return json(res, 404, {})

@@ -112,8 +112,11 @@ export const routeRecord = (route: Route, surface: string): string | null =>
 export const routeLine = (route: Route, surface: string): RouteLine =>
   route.surfaceLines !== undefined && Object.hasOwn(route.surfaceLines, surface) ? route.surfaceLines[surface] ?? route.line : route.line
 // `sidecar`: an entry that holds only while the Antigravity sidecar polls the board (#1396); `sidecarRoutes` drops it otherwise.
-export type ReceiverRoutes = { agent: string; kind: RouteKind; routes: Record<RowState, Route>; sidecar?: true }
+// `hold`: an entry that holds for one target only while its agy TUI turn-end hold keeps looking at the board (#2045); `holdRoutes` drops it otherwise.
+export type ReceiverRoutes = { agent: string; kind: RouteKind; routes: Record<RowState, Route>; sidecar?: true; hold?: true }
 export const sidecarRoutes = (routes: readonly ReceiverRoutes[], isOn: boolean): readonly ReceiverRoutes[] => isOn ? routes : routes.filter(one => one.sidecar !== true)
+// The routes for one target: the hold's entry only when that target's own hold is live, so a hold never changes another session's line.
+export const holdRoutes = (routes: readonly ReceiverRoutes[], isHeld: boolean): readonly ReceiverRoutes[] => isHeld ? routes : routes.filter(one => one.hold !== true)
 type SendRefusal = 'NO_TARGET' | 'SHADOWED' | 'CONTESTED' | 'OFFLINE' | 'STATE_UNKNOWN' | 'SURFACE_UNKNOWN' | 'NO_RECORD' | 'TURN_RUNNING'
 export type SendDecision =
   | { canSend: true; line: RouteLine; target: Connection; state: RowState }
@@ -179,8 +182,8 @@ export const isRoute = (value: unknown): value is Route => {
 // whole, so a missing key cannot read as a record.
 export const isReceiverRoutes = (value: unknown): value is ReceiverRoutes[] => Array.isArray(value) && value.every(one => {
   if (one === null || typeof one !== 'object') return false
-  const { agent, kind, routes, sidecar } = one as Record<string, unknown>
-  if (!isNote(agent) || kind !== 'live' && kind !== 'mailbox' && kind !== 'turn' || routes === null || typeof routes !== 'object' || sidecar !== undefined && sidecar !== true) return false
+  const { agent, kind, routes, sidecar, hold } = one as Record<string, unknown>
+  if (!isNote(agent) || kind !== 'live' && kind !== 'mailbox' && kind !== 'turn' || routes === null || typeof routes !== 'object' || sidecar !== undefined && sidecar !== true || hold !== undefined && hold !== true) return false
   return (['idle', 'working', 'ended'] as const).every(state => isRoute((routes as Record<string, unknown>)[state]))
 })
 // A connection's scope names its kind of receiver: a session the host owns, a hook mailbox, or one turn.

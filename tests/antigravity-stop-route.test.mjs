@@ -33,7 +33,14 @@ const tsMod = await (async () => ({
   ...await importTs('../scripts/board-messaging.ts'),
   ...await importTs('../hooks/strings-en.ts'),
   ...await importTs('../hooks/sha256.ts'),
+  ...await importTs('../hooks/receiver-routes.ts'),
+  ...await importTs('../hooks/serve.ts'),
+  ...await importTs('../hooks/parse.ts'),
+  ...await importTs('../hooks/view.ts'),
 }))()
+
+// The hold's loop with its clock and its board passed in (#2078): read through the module, so a missing export fails inside a test.
+const delivery = await importTs('../scripts/hook-delivery.ts')
 
 const fixture = async (folder, fn) => {
   const home = mkdtempSync(join(tmpdir(), 'agy-stop-route-'))
@@ -66,7 +73,7 @@ const fixture = async (folder, fn) => {
     const spawnAsync = (event, fields = {}, opts = {}) => new Promise((resolve, reject) => {
       const child = spawn(process.execPath, [script, '--home', home, '--data-dir', root, '--progress-file', progress,
         '--agent', 'antigravity', '--agent-status', '--state', 'waiting', '--event', event,
-        '--hook-deadline', String(Date.now() + (opts.deadlineMs ?? 6000)),
+        '--hook-deadline', String(opts.deadline ?? Date.now() + (opts.deadlineMs ?? 6000)),
       ], { cwd: home, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
       children.add(child)
       let stdout = '', stderr = ''
@@ -75,7 +82,10 @@ const fixture = async (folder, fn) => {
       child.stderr.on('data', d => { stderr += d })
       child.on('error', err => { children.delete(child); reject(err) })
       child.on('close', (status, signal) => { children.delete(child); resolve({ status, signal, stdout, stderr }) })
-      child.stdin.end(JSON.stringify({ conversationId: session, hook_event_name: 'Stop', transcriptPath: transcript, terminationReason: 'NO_TOOL_CALL', error: '', fullyIdle: true, executionNum: 0, ...fields }))
+      // `stdinAt`: the hook starts its work when its input ends, so a test that sends it late knows when the hold starts.
+      const sendInput = () => child.stdin.end(JSON.stringify({ conversationId: session, hook_event_name: 'Stop', transcriptPath: transcript, terminationReason: 'NO_TOOL_CALL', error: '', fullyIdle: true, executionNum: 0, ...fields }))
+      if (opts.stdinAt === undefined) sendInput()
+      else setTimeout(sendInput, Math.max(0, opts.stdinAt - Date.now()))
     })
 
     const state = () => JSON.parse(readFileSync(join(directory, 'messages.json'), 'utf8'))
@@ -117,6 +127,8 @@ const fixture = async (folder, fn) => {
       const mailboxTurnCalls = []
       const actionCounts = new Map()
       let pingCount = 0
+      const pingHolds = []
+      const pingEnds = []
       const now = Date.now()
       const enrolled = tsMod.enrollMailbox(store, 'antigravity', session, 'agy TUI', now, 43_200_000)
       store = enrolled
@@ -124,8 +136,15 @@ const fixture = async (folder, fn) => {
         if (req.url === '/api/ping' && req.method === 'GET') {
           if (req.headers['x-board-token'] !== token) { res.writeHead(403); return res.end('{}') }
           pingCount += 1
-          res.writeHead(200, { 'content-type': 'application/json' })
-          return res.end(JSON.stringify({ pageAgo }))
+          pingHolds.push(req.headers['x-board-hold'])
+          pingEnds.push(req.headers['x-board-hold-end'])
+          // A send the board decided just before it read the hold's last word: it lands while the end ping is answered.
+          if (req.headers['x-board-hold-end'] === '1') opts.onHoldEnd?.()
+          // A slow board: the ping is read on arrival, as the hub does, and answered at `pingAt` (when given).
+          const sendAt = opts.pingAt?.(req.headers)
+          const reply = () => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ pageAgo })) }
+          if (sendAt === undefined) return reply()
+          return void setTimeout(reply, Math.max(0, sendAt - Date.now()))
         }
         if (req.url?.startsWith('/api/messages/') && req.method === 'POST') {
           if (req.headers['x-board-token'] !== token) { res.writeHead(403); return res.end('{}') }
@@ -172,6 +191,8 @@ const fixture = async (folder, fn) => {
         storeState: () => store,
         mailboxTurnCalls,
         get pingCount() { return pingCount },
+        pingHolds,
+        pingEnds,
       }
     }
 
@@ -585,3 +606,245 @@ test('a wait hook that timed out or failed after printing continue is forwarded 
     })
   }
 })
+
+// Rows 1-3 of #2045: while an agy TUI turn-end hold keeps looking at the board, the board's route for that session reads
+// `now` on the card and in the send decision; once the looks stop, or for any other session, it reads `nextTurn`.
+const T = Date.UTC(2026, 10, 30, 12)
+const holdWorld = async fn => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-hold-card-'))
+  const hub = tsMod.createMessaging(join(dir, 'messages'), false, { routes: tsMod.RECEIVER_ROUTES, stateOfSession: () => 'idle' })
+  const idOf = name => tsMod.mailboxId('antigravity', name)
+  const enroll = (name, surface, now) => hub.act('mailbox-turn', { agent: 'antigravity', session: name, surface }, now)
+  const file = name => `## Synthetic\n<!-- auto session=abcdef01 agent=antigravity resume=${name} state=waiting updated=${new Date(T - 20_000).toISOString()} -->\n### Hold card\n- [?] Pick one?\n<!-- /auto session=abcdef01 -->\n`
+  const cardLine = (name, now) => {
+    const view = tsMod.buildView(tsMod.parseProgress(file(name)), [], null, T, 0, {}, tsMod.EN)
+    const group = { now, repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] }
+    return tsMod.serveModel(view, [], tsMod.EN, new Set(), false, hub.snapshot(now), false, group, tsMod.RECEIVER_ROUTES).asks[0].line
+  }
+  const sendLine = (name, id, now) => hub.act('send', { id, target: idOf(name), turn: 'session', text: `Synthetic note ${id}` }, now).line
+  try { await fn({ hub, idOf, enroll, cardLine, sendLine }) } finally { hub.close(); rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 }) }
+}
+
+test('agy hold that is live makes the card read now', () => holdWorld(w => {
+  w.enroll('synthetic-hold-a', 'agy TUI', T)
+  assert.equal(w.cardLine('synthetic-hold-a', T + 100), 'nextTurn')
+  assert.equal(w.hub.holdLook(w.idOf('synthetic-hold-a'), T + 200), true)
+  assert.deepEqual(w.hub.snapshot(T + 300).holds, [w.idOf('synthetic-hold-a')])
+  assert.equal(w.cardLine('synthetic-hold-a', T + 300), 'now')
+  // The send decision uses the same line, and the hold takes no claim: the message waits for the hold's next look.
+  assert.equal(w.sendLine('synthetic-hold-a', 'm-held', T + 300), 'now')
+  assert.equal(w.hub.snapshot(T + 300).messages.find(one => one.id === 'm-held').status, 'queued')
+  // Each look keeps the hold alive.
+  w.hub.holdLook(w.idOf('synthetic-hold-a'), T + 300 + tsMod.HOLD_ALIVE_MS)
+  assert.equal(w.cardLine('synthetic-hold-a', T + 300 + 2 * tsMod.HOLD_ALIVE_MS - 1), 'now')
+}))
+
+test('agy card goes back to nextTurn when the hold\'s looks stop', () => holdWorld(w => {
+  w.enroll('synthetic-hold-a', 'agy TUI', T)
+  w.hub.holdLook(w.idOf('synthetic-hold-a'), T)
+  assert.equal(w.cardLine('synthetic-hold-a', T + tsMod.HOLD_ALIVE_MS), 'now')
+  assert.equal(w.cardLine('synthetic-hold-a', T + tsMod.HOLD_ALIVE_MS + 1), 'nextTurn')
+  assert.deepEqual(w.hub.snapshot(T + tsMod.HOLD_ALIVE_MS + 1).holds, [])
+  assert.equal(w.sendLine('synthetic-hold-a', 'm-stopped', T + tsMod.HOLD_ALIVE_MS + 1), 'nextTurn')
+}))
+
+test('agy hold of one session does not change another session\'s line', () => holdWorld(w => {
+  w.enroll('synthetic-hold-a', 'agy TUI', T)
+  w.enroll('synthetic-hold-b', 'agy TUI', T)
+  w.enroll('synthetic-hold-ide', 'IDE', T)
+  assert.equal(w.hub.holdLook(w.idOf('synthetic-hold-a'), T + 100), true)
+  assert.equal(w.cardLine('synthetic-hold-b', T + 200), 'nextTurn')
+  assert.equal(w.sendLine('synthetic-hold-b', 'm-other', T + 200), 'nextTurn')
+  // A look for an IDE mailbox, an unknown mailbox or a malformed id is ignored, and the IDE surface never reads now from it.
+  for (const id of [w.idOf('synthetic-hold-ide'), w.idOf('synthetic-hold-unknown'), 'not-a-mailbox', '']) assert.equal(w.hub.holdLook(id, T + 200), false, id)
+  assert.equal(w.cardLine('synthetic-hold-ide', T + 200), 'nextTurn')
+  assert.deepEqual(w.hub.snapshot(T + 200).holds, [w.idOf('synthetic-hold-a')])
+  // No look at all, as on a board that never heard one: today's line.
+  assert.equal(w.cardLine('synthetic-hold-a', T + 100 + tsMod.HOLD_ALIVE_MS + 1), 'nextTurn')
+}))
+
+test('agy hold sends its session\'s mailbox id with each look at the board', () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  const srv = await f.startStandInServer(100)
+  const pendingHook = f.spawnAsync('StopWait', {}, { deadlineMs: 8000 })
+  // The answer is queued once the hold made its first look, so however slowly the hook starts, its first mailbox poll finds
+  // nothing and the hold looks at the board before it takes the answer.
+  for (const end = Date.now() + 6000; !srv.pingHolds.some(one => one !== undefined) && Date.now() < end;) await new Promise(r => setTimeout(r, 20))
+  srv.queueReply('msg-header', 'Blue please')
+  const res = await pendingHook
+  assert.equal(res.status, 0, res.stderr)
+  // Each visibility check is followed by a look that names the session's mailbox; the first look is made at the hold's start.
+  assert.equal(srv.pingHolds[0], undefined)
+  assert.equal(srv.pingHolds[1], tsMod.mailboxId('antigravity', session))
+  assert.deepEqual([...new Set(srv.pingHolds.filter(one => one !== undefined))], [tsMod.mailboxId('antigravity', session)])
+  // The hold's last look, after it handed the answer over, says it ended; no earlier look does.
+  assert.equal(srv.pingEnds.at(-1), '1')
+  assert.equal(srv.pingHolds.at(-1), tsMod.mailboxId('antigravity', session))
+  assert.deepEqual(srv.pingEnds.slice(0, -1).filter(one => one !== undefined), [])
+}))
+
+test('agy hold that reaches its cap says it ended, then takes an answer sent while the board still read now', () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  let srv
+  srv = await f.startStandInServer(100, { onHoldEnd: () => srv.queueReply('msg-at-end', 'Green please') })
+  // A short hook deadline: the hold runs to its cap, polls an empty mailbox to the end, then says it ended.
+  const res = await f.spawnAsync('StopWait', {}, { deadlineMs: 4000 })
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(srv.pingEnds.filter(one => one === '1').length, 1)
+  // The answer the board stamped `now` before it read the end is handed over in this turn, not left for the next one.
+  const out = JSON.parse(res.stdout.trim())
+  assert.equal(out.decision, 'continue')
+  assert.match(out.reason, /Green please/)
+  assert.notEqual(srv.storeState().messages.find(one => one.id === 'msg-at-end').status, 'queued')
+  assert.equal(srv.mailboxTurnCalls.at(-1).hasMessage, true)
+}))
+
+test('agy hold near the hook deadline stops waiting while it still has time to say it ended and look once more', () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  // A slow board answers each look 240 ms late. The board answers the hold's first two looks (the page check and the hold's
+  // first word) so that its wait starts at `loopAt`, wherever in the first 500 ms after its input the hook starts. Its cap is
+  // then 1000 ms before the hook deadline and 1990 ms into the wait: the fifth round, where a look at the board would no
+  // longer leave time to say it ended and look once more.
+  const stdinAt = Date.now() + 1500
+  const loopAt = stdinAt + 500
+  const deadline = loopAt + 2990
+  let srv
+  let firstLookAt = null
+  let endAt = null
+  srv = await f.startStandInServer(100, {
+    onHoldEnd: () => { endAt = Date.now(); srv.queueReply('msg-at-deadline', 'Green at the deadline') },
+    pingAt: headers => {
+      const now = Date.now()
+      const clamp = at => Math.min(now + 240, Math.max(now, at))
+      if (firstLookAt === null && headers['x-board-hold'] === undefined) return clamp(loopAt - 240)
+      if (firstLookAt === null && headers['x-board-hold-end'] === undefined) { firstLookAt = now; return clamp(loopAt) }
+      return now + 240
+    },
+  })
+  const res = await f.spawnAsync('StopWait', {}, { deadline, stdinAt })
+  assert.equal(res.status, 0, res.stderr)
+  // The case holds only if the wait started at `loopAt` and reached its fifth round: the hold's first word came in time,
+  // and its fourth poll in the wait was done before the cap.
+  assert.ok(firstLookAt !== null && firstLookAt <= loopAt, `hold's first look at ${firstLookAt === null ? 'none' : firstLookAt - loopAt} ms from loopAt`)
+  assert.ok(endAt !== null)
+  const waitPolls = srv.mailboxTurnCalls.filter(one => one.at > loopAt && one.at < endAt)
+  assert.ok(waitPolls.length >= 4 && waitPolls[3].at < deadline - 1000, `fourth poll in the wait at ${waitPolls[3] === undefined ? 'none' : waitPolls[3].at - (deadline - 1000)} ms from the cap`)
+  assert.equal(srv.pingEnds.filter(one => one === '1').length, 1)
+  // The answer the board stamped `now` before it read the end is handed over in this turn, slow looks and all.
+  const out = JSON.parse(res.stdout.trim() || '{}')
+  assert.equal(out.decision, 'continue')
+  assert.match(out.reason, /Green at the deadline/)
+  assert.notEqual(srv.storeState().messages.find(one => one.id === 'msg-at-deadline').status, 'queued')
+}))
+
+test('agy hold with too little time before the hook deadline to end it does not tell the board it is looking', () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  // The hook starts its work with under a second left: enough to look at the mailbox, not to hold, end and look again.
+  const stdinAt = Date.now() + 1500
+  const srv = await f.startStandInServer(100)
+  const res = await f.spawnAsync('StopWait', {}, { deadline: stdinAt + 900, stdinAt })
+  assert.equal(res.status, 0, res.stderr)
+  // It looked at the mailbox, found nothing, and did not start a hold: no look at the board at all, so the board never
+  // heard it was looking.
+  assert.ok(srv.mailboxTurnCalls.length >= 1, 'the mailbox was polled')
+  assert.ok(srv.mailboxTurnCalls.every(one => !one.hasMessage))
+  assert.equal(srv.pingCount, 0, 'no look at the board')
+  assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
+}))
+
+// The hold's step rule (#2078): each step runs only if the end ping and a last poll still fit after its longest run.
+test('agy hold step: a look round with 990 ms left ends the wait instead of looking', () => {
+  assert.deepEqual(tsMod.stopWaitStep(5, false, 9010, 10_000), { do: 'end' })
+})
+
+test('agy hold step: a look round needs the look and the end time, to the millisecond', () => {
+  assert.deepEqual(tsMod.stopWaitStep(5, false, 8900, 10_000), { do: 'look' })
+  assert.deepEqual(tsMod.stopWaitStep(5, false, 8901, 10_000), { do: 'end' })
+})
+
+test('agy hold step: a poll\'s budget leaves the end its time', () => {
+  assert.deepEqual(tsMod.stopWaitStep(4, false, 9010, 10_000), { do: 'poll', left: 390 })
+  assert.deepEqual(tsMod.stopWaitStep(5, true, 9100, 10_000), { do: 'poll', left: 300 })
+  assert.deepEqual(tsMod.stopWaitStep(5, true, 9101, 10_000), { do: 'end' })
+})
+
+// A simulated clock: the wait starts at 0, a look takes 480 ms (a slow board), a poll 10 ms, the end ping 240 ms; the board
+// stamps an answer `now` just before it reads the end, so only the poll after the end finds it.
+const simulatedHold = ({ deadline, isPageGone = false, answerAtPoll = 0, stallAfterPoll = 0, questionMs = 0 }) => {
+  const log = []
+  let t = 0
+  let polls = 0
+  let isEnded = false
+  let isQueued = false
+  const io = {
+    now: () => t,
+    sleep: async ms => { t += ms },
+    hasQuestion: () => { t += questionMs; return true },
+    look: async () => { log.push(`look ${t}`); t += 480; return !isPageGone },
+    poll: async left => {
+      polls += 1
+      log.push(`poll ${t} ${left}`)
+      t += 10
+      if (polls === stallAfterPoll) t += 400
+      return isQueued || polls === answerAtPoll
+    },
+    end: async () => {
+      if (isEnded) return
+      isEnded = true
+      log.push(`end ${t}`)
+      isQueued = true
+      t += 240
+    },
+  }
+  return { io, log }
+}
+
+test('agy hold loop: near its deadline with a slow board it ends while the end and a last poll still fit, and takes the answer', async () => {
+  const { io, log } = simulatedHold({ deadline: 2990 })
+  assert.equal(await delivery.runStopWait(2990, io), true)
+  assert.deepEqual(log, ['poll 400 1990', 'poll 810 1580', 'poll 1220 1170', 'poll 1630 760', 'end 1990', 'poll 2230 760'])
+})
+
+test('agy hold loop: a stall after its fourth poll skips the fifth round and still takes the answer', async () => {
+  const { io, log } = simulatedHold({ deadline: 2990, stallAfterPoll: 4 })
+  assert.equal(await delivery.runStopWait(2990, io), true)
+  assert.deepEqual(log, ['poll 400 1990', 'poll 810 1580', 'poll 1220 1170', 'poll 1630 760', 'end 2040', 'poll 2280 710'])
+})
+
+test('agy hold loop: a page gone at the fifth round ends the wait once and looks in the mailbox once more', async () => {
+  const { io, log } = simulatedHold({ deadline: 30_000, isPageGone: true })
+  assert.equal(await delivery.runStopWait(30_000, io), true)
+  assert.deepEqual(log, ['poll 400 29000', 'poll 810 28590', 'poll 1220 28180', 'poll 1630 27770', 'look 2040', 'end 2520', 'poll 2760 27240'])
+})
+
+// Round 5 (#2078): reading progress.md for the question takes 300 ms on the look round, which no step budgets.
+test('agy hold loop: a slow question check on the look round leaves the end and a last poll their time, and takes the answer', async () => {
+  const { io, log } = simulatedHold({ deadline: 3150, questionMs: 300 })
+  assert.equal(await delivery.runStopWait(3150, io), true)
+  assert.deepEqual(log, ['poll 400 2150', 'poll 810 1740', 'poll 1220 1330', 'poll 1630 920', 'end 2340', 'poll 2580 570'])
+})
+
+test('agy hold loop: an answer taken in the wait ends the hold once, with no further poll', async () => {
+  const { io, log } = simulatedHold({ deadline: 30_000, answerAtPoll: 2 })
+  assert.equal(await delivery.runStopWait(30_000, io), true)
+  assert.deepEqual(log, ['poll 400 29000', 'poll 810 28590', 'end 820'])
+})
+
+test('agy card goes back to nextTurn at once when the hold says it ended', () => holdWorld(w => {
+  w.enroll('synthetic-hold-a', 'agy TUI', T)
+  w.enroll('synthetic-hold-b', 'agy TUI', T)
+  w.hub.holdLook(w.idOf('synthetic-hold-a'), T)
+  w.hub.holdLook(w.idOf('synthetic-hold-b'), T)
+  assert.equal(w.cardLine('synthetic-hold-a', T + 100), 'now')
+  assert.equal(w.hub.holdEnd(w.idOf('synthetic-hold-a')), true)
+  assert.equal(w.cardLine('synthetic-hold-a', T + 200), 'nextTurn')
+  assert.equal(w.sendLine('synthetic-hold-a', 'm-ended', T + 200), 'nextTurn')
+  // Only that session's hold ends; another session's live hold keeps its line, and an unknown or malformed end changes nothing.
+  assert.equal(w.cardLine('synthetic-hold-b', T + 200), 'now')
+  for (const id of [w.idOf('synthetic-hold-unknown'), 'not-a-mailbox', 7]) assert.equal(w.hub.holdEnd(id), false, String(id))
+  assert.deepEqual(w.hub.snapshot(T + 200).holds, [w.idOf('synthetic-hold-b')])
+}))
