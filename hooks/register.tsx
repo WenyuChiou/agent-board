@@ -1578,6 +1578,9 @@ const warningOf = (snap: { size: number; projects: readonly ProgressProject[]; t
 }
 
 let isInteractiveSession = true
+// A session that writes no block: a `claude -p` run (#501). The Claude desktop app's Code tab starts its sessions with
+// isInteractive: false too, but a person types into it, so its desktop surface makes it the person's session (#1833).
+let isRunSession = false
 
 const openLiveBoard = async ($: EngineInterface, path: string, s: Strings, isInteractive: boolean): Promise<{ page: { url: string; isKept: boolean; opened?: 'window'; note?: string } | null; needsInstall: boolean; reason?: string; refusal?: string }> => {
   // Use the connector's installed file so sessions and agents share the same script
@@ -2237,7 +2240,7 @@ const loadMine = async ($: EngineInterface, cwd: string): Promise<void> => {
   // A resumed session is stamped with this process's identity, so the old pid never
   // outlives the process that wrote it (#1092).
   const identity = await agentIdentity($)
-  await update($, mine, () => withAgentIdentity(withRunMark(stored === undefined ? fresh : { ...clearBackgroundJobs({ ...fresh, ...stored }), isTurnRunning: false, cwd: stored.cwd || cwd }, !isInteractiveSession), identity))
+  await update($, mine, () => withAgentIdentity(withRunMark(stored === undefined ? fresh : { ...clearBackgroundJobs({ ...fresh, ...stored }), isTurnRunning: false, cwd: stored.cwd || cwd }, isRunSession), identity))
   // Reloads happen between turns: a retained approval is closure work left by the old host.
   hasApprovalStep = stored?.tasks.some(one => one.id === 'approval') === true
 }
@@ -4376,9 +4379,21 @@ const makeReceiver = ($: EngineInterface): Receiver => createReceiver({
   save: state => update($, receiverState, () => state),
 })
 
+// A run whose surface list now says desktop is the Code tab's session: its mirror stops being a run, so its turns
+// write its block. Checked at the start, at each poll and at each turn's start and end, since the surface can show
+// after session.start (#1833).
+const checkDesktopSurface = async ($: EngineInterface, surfaces?: readonly unknown[] | null): Promise<void> => {
+  if (!isRunSession) return
+  const list = surfaces === undefined ? await surfacesOf($) : surfaces
+  if (list?.includes('desktop') !== true) return
+  await saveMine($, one => withRunMark(one, false), true)
+  isRunSession = false
+}
+
 export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     isInteractiveSession = e.isInteractive !== false
+    isRunSession = !isInteractiveSession && e.surface !== 'desktop'
     // Started before anything is awaited: a slow start must not cost the session its address.
     // Each tick looks for the page itself; none of it runs inside this hook's budget.
     receiver = null
@@ -4436,7 +4451,9 @@ export const register: Register = (on, options) => {
     const hasTools = tools.length === 0 || tools.some(tool => tool.name === 'TaskCreate' || tool.name === 'TodoWrite')
     await update($, hasTaskTools, () => hasTools)
     hasPaneOpenAnswer = false
-    hasNoPaneSurface = (await surfacesOf($))?.length === 0
+    const startSurfaces = await surfacesOf($)
+    hasNoPaneSurface = startSurfaces?.length === 0
+    await checkDesktopSurface($, startSurfaces).catch(() => undefined)
     await isDoneWithin($, poll($), HUNG_MS)
     await isDoneWithin($, retainInboxQuestions($, [], true).catch(async () => pendingQuestionsProblem($, true)).catch(() => undefined), HUNG_MS)
     const startedAt = await $.clock.now()
@@ -4446,7 +4463,7 @@ export const register: Register = (on, options) => {
     // Work left running past a dispatch can outlive the module (a reload, the end): its
     // rejections are dropped rather than left unhandled.
     $.clock.every(POLL_MS, () => {
-      finishApproval($).then(() => poll($, true)).catch(() => undefined).then(() => retainInboxQuestions($)).catch(async () => pendingQuestionsProblem($, true)).catch(() => undefined)
+      checkDesktopSurface($).then(() => finishApproval($)).then(() => poll($, true)).catch(() => undefined).then(() => retainInboxQuestions($)).catch(async () => pendingQuestionsProblem($, true)).catch(() => undefined)
     })
     const startArchive = enqueue(() => archiveOld($)).catch(() => undefined)
     let isFirstInboxLook = true
@@ -4689,6 +4706,7 @@ export const register: Register = (on, options) => {
     nextTurnNotification = undefined
     const hasPendingBackgroundSave = pendingBackgroundSaves > 0
     if (hasBackgroundActivity) await backgroundChanges
+    await checkDesktopSurface($).catch(() => undefined)
     let mirror = await read($, mine)
     if (mirror?.state === 'ended') {
       await saveMine($, one => ({ ...one, state: 'working' }))
@@ -4739,6 +4757,7 @@ export const register: Register = (on, options) => {
     await dropApproval($)
     const ended = (await receiver?.turnEnded(e.turnId, e.answer, e.isAborted).catch(() => undefined)) ?? undefined
     const isDelivery = ended?.isDelivery === true
+    await checkDesktopSurface($).catch(() => undefined)
     const mirror = await read($, mine)
     const hasRunningTurnBackgroundJob = (mirror?.backgroundJobIds ?? []).some(id => turnBackgroundJobIds.has(id)) ||
       (turnBackgroundLaunchesWithoutId > 0 && (mirror?.backgroundJobs ?? 0) > (mirror?.backgroundJobIds?.length ?? 0))
