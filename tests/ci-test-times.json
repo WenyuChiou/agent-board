@@ -2169,7 +2169,7 @@
     "tests/codex-app-receiver.test.mjs": 4096,
     "tests/codex-cli-resume.test.mjs": 10866,
     "tests/codex-done-lifecycle.test.mjs": 716,
-    "tests/codex-fallback.test.mjs": 63875,
+    "tests/codex-fallback.test.mjs": 58590,
     "tests/codex-host.test.mjs": 898,
     "tests/codex-late-ack.test.mjs": 16831,
     "tests/codex-local.test.mjs": 141674,
