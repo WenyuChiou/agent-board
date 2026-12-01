@@ -5,7 +5,7 @@ import { createServer } from 'node:http'
 import { registerHooks } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { test } from 'node:test'
+import { describe, test } from 'node:test'
 import { bundleFromDir } from '../scripts/bundle-text.mjs'
 import { hookOrDeferred } from './helpers/deferred-turn.mjs'
 
@@ -142,6 +142,7 @@ const fixture = async (folder, fn) => {
       let pingCount = 0
       const pingHolds = []
       const pingEnds = []
+      const held = []
       const now = Date.now()
       const enrolled = tsMod.enrollMailbox(store, 'antigravity', session, 'agy TUI', now, 43_200_000)
       store = enrolled
@@ -170,6 +171,10 @@ const fixture = async (folder, fn) => {
               const count = (actionCounts.get(action) ?? 0) + 1
               actionCounts.set(action, count)
               const override = opts.onAction?.(action, count, body)
+              // A request the board never applies: the connection cut before it reads it (`cut`), or one it has read but not
+              // applied by the time the hook gives up on it (`held`, kept so a test can apply it later with `applyHeld`) (#2084).
+              if (override === 'cut') return void req.socket.destroy()
+              if (override === 'held') return void held.push({ action, body })
               if (override) {
                 res.writeHead(override.status, { 'content-type': 'application/json' })
                 return res.end(JSON.stringify(override.body))
@@ -217,6 +222,15 @@ const fixture = async (folder, fn) => {
         },
         setPageAgo: next => { pageAgo = next },
         storeState: () => store,
+        held,
+        // The board applies a request it read earlier, at `at` (#2084).
+        applyHeld: (one, at) => { store = tsMod.mailboxAction(store, one.action, one.body, at).state },
+        // The board stops: its store is saved where a hook with no board writes it itself, and its lock files go (#2084).
+        stop: () => {
+          writeFileSync(join(directory, 'messages.json'), JSON.stringify({ version: 2, ...store }))
+          rmSync(join(directory, 'server.lock'), { force: true })
+          rmSync(join(directory, 'server.owner'), { force: true })
+        },
         mailboxTurnCalls,
         get pingCount() { return pingCount },
         pingHolds,
@@ -1402,6 +1416,139 @@ test("agy hold gives an answer back again when the board took its first give-bac
   assert.equal(kept[0].status, 'queued')
   assert.notEqual(kept[0].error, 'HOLDER_LOST')
 }))
+
+// What becomes of an answer the hold claimed as the person took the turn, when the hook ends with its give-back unanswered
+// (#2084). The hold claims it, agy's log says the turn was cancelled, and every give-back meets `release`; the claim's time is
+// kept, so a test can read the store when the claim's 30 s lease has passed.
+const giveBackWorld = (release, check) => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  let srv
+  let isStopped = false
+  let claimed = null
+  const tries = []
+  srv = await f.startStandInServer(100, {
+    onAction: (action, count) => {
+      if (action === 'mailbox-turn' && !isStopped && srv.storeState().messages.some(one => one.status === 'queued')) { isStopped = true; f.cancelInLog() }
+      if (action !== 'mailbox-release') return null
+      tries.push(count)
+      return release.before?.(count) ?? null
+    },
+    onApplied: (action, count) => {
+      if (action === 'mailbox-turn' && claimed === null) claimed = srv.storeState().messages.find(one => one.id === 'msg-given-back' && one.status === 'uncertain')?.claimed ?? null
+      return action === 'mailbox-release' ? release.after?.(count) ?? null : null
+    },
+  })
+  const pending = f.spawnAsync('StopWait', {}, { deadlineMs: 6000 })
+  await waitFor(() => srv.pingHolds.some(one => one !== undefined))
+  srv.queueReply('msg-given-back', 'Blue as the turn was taken')
+  const res = await pending
+  assert.equal(res.status, 0, res.stderr)
+  assert.ok(isStopped)
+  assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
+  assert.ok(claimed > 0, 'the hold claimed the answer')
+  assert.ok(tries.length >= 1, 'the hook gave the answer back')
+  await check({ srv, tries, claimed, answer: () => srv.storeState().messages.find(one => one.id === 'msg-given-back') })
+})
+// The answer's record once the claim's lease has passed and the next save prunes the store, and what a hook's next take
+// then gets.
+const afterLease = (state, claimed) => {
+  const at = claimed + tsMod.MAILBOX_LEASE_MS + 1000
+  const pruned = tsMod.pruneMessages(state, at)
+  const taken = tsMod.mailboxAction(pruned, 'mailbox-turn', { agent: 'antigravity', session, surface: 'agy TUI', ref: 'ba9876543210' }, at)
+  return { one: pruned.messages.find(one => one.id === 'msg-given-back'), taken: taken.result.message }
+}
+
+// Each runs until the hook's deadline, so they run side by side, each with its own home and stand-in board.
+describe('agy give-back when the hook ends with it unanswered (#2084)', { concurrency: true }, () => {
+  // The board reads every try but applies none before the hook gives up on it.
+  test("agy give-back that reaches a running board as the hook ends, within the claim's lease, leaves the answer queued", () => giveBackWorld({ before: () => 'held' }, ({ srv, tries, claimed, answer }) => {
+    assert.equal(srv.held.length, tries.length)
+    assert.equal(answer().status, 'uncertain')
+    // The board applies the last try after the hook ended, while the lease still runs.
+    assert.ok(Date.now() - claimed < tsMod.MAILBOX_LEASE_MS)
+    srv.applyHeld(srv.held.at(-1), Date.now())
+    assert.equal(answer().status, 'queued')
+    assert.equal(answer().error, '')
+    const later = afterLease(srv.storeState(), claimed)
+    assert.equal(later.one.status, 'queued')
+    assert.equal(later.taken?.id, 'msg-given-back')
+  }))
+
+  test("agy give-back that reaches a running board only after the claim's lease leaves the answer Unsure (HOLDER_LOST), never delivered", () => giveBackWorld({ before: () => 'held' }, ({ srv, claimed, answer }) => {
+    srv.applyHeld(srv.held.at(-1), claimed + tsMod.MAILBOX_LEASE_MS)
+    assert.equal(answer().status, 'uncertain', 'a give-back past the lease changes nothing')
+    assert.ok(answer().ref !== undefined)
+    const later = afterLease(srv.storeState(), claimed)
+    assert.equal(later.one.status, 'uncertain')
+    assert.equal(later.one.error, 'HOLDER_LOST')
+    assert.equal(later.taken, null)
+  }))
+
+  for (const [how, release] of [['the connection is cut before the board reads it', 'cut'], ["the hook's request times out before the board applies it", 'held']]) {
+    test(`agy give-back that never reaches a running board (${how}) leaves the answer Unsure (HOLDER_LOST) after the claim's lease, never delivered`, () => giveBackWorld({ before: () => release }, ({ srv, tries, claimed, answer }) => {
+      assert.ok(tries.length >= 2, `tries: ${tries.length}`)
+      // Nothing reached the store: a board runs, so the hook writes none itself.
+      assert.equal(answer().status, 'uncertain')
+      assert.equal(answer().error, '')
+      const later = afterLease(srv.storeState(), claimed)
+      assert.equal(later.one.status, 'uncertain')
+      assert.equal(later.one.error, 'HOLDER_LOST')
+      assert.equal(later.taken, null)
+    }))
+  }
+
+  // The board applies the first try, but its answer is cut; it reads the later tries and applies none.
+  test('agy give-back whose first try the board applied and whose later tries went unanswered leaves the answer queued', () => giveBackWorld({
+    before: count => count === 1 ? null : 'held',
+    after: count => count === 1 ? 'cut' : null,
+  }, ({ srv, tries, claimed, answer }) => {
+    assert.ok(tries.length >= 2, `tries: ${tries.length}`)
+    assert.equal(answer().status, 'queued')
+    // A later try the board applies after all changes nothing.
+    for (const one of srv.held) srv.applyHeld(one, Date.now())
+    assert.equal(answer().status, 'queued')
+    const later = afterLease(srv.storeState(), claimed)
+    assert.equal(later.one.status, 'queued')
+    assert.equal(later.one.error, '')
+    assert.equal(later.taken?.id, 'msg-given-back')
+  }))
+
+  test('agy give-back with no board running writes the store itself within the claim\'s lease and leaves the answer queued', () => fixture('antigravity-cli', async f => {
+    f.say('Blue or green?')
+    f.writeWaitingBlock()
+    let srv
+    let isStopped = false
+    let releases = 0
+    srv = await f.startStandInServer(100, {
+      onAction: action => {
+        if (action === 'mailbox-release') releases += 1
+        return null
+      },
+      // The board stops right after it handed the hold the answer, as the person cancels the turn.
+      onApplied: (action, count, body) => {
+        if (action === 'mailbox-turn' && !isStopped && srv.storeState().messages.some(one => one.status === 'uncertain' && one.ref === body.ref)) {
+          isStopped = true
+          f.cancelInLog()
+          srv.stop()
+        }
+        return null
+      },
+    })
+    const pending = f.spawnAsync('StopWait', {}, { deadlineMs: 6000 })
+    await waitFor(() => srv.pingHolds.some(one => one !== undefined))
+    srv.queueReply('msg-given-back', 'Blue as the turn was taken')
+    const res = await pending
+    assert.equal(res.status, 0, res.stderr)
+    assert.ok(isStopped)
+    assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
+    assert.equal(releases, 0, 'no give-back reached the stopped board')
+    const one = f.one('msg-given-back')
+    assert.equal(one.status, 'queued')
+    assert.equal(one.error, '')
+    assert.equal(one.ref, undefined)
+  }))
+})
 
 test("agy hold gives back an answer queued before the turn ended when agy logs more than one look reads as the hook claims it", () => fixture('antigravity-cli', async f => {
   f.say('Blue or green?')

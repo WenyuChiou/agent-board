@@ -538,13 +538,23 @@ export const deliverAntigravityStopWait = async (
   // drop what the hook prints (#2045 A2). agy has no hook for either, but its log says so at once; the watch reads only what
   // agy logs from now on.
   const logWatch = antigravityLogWatch(raw.transcriptPath, home, session)
-  // An answer claimed after the turn was taken goes back to the queue for the next turn, and nothing is printed. A claim left
-  // past its lease is never handed out again, so a give-back that failed is tried again on a new connection until the hook's
-  // time runs out, less `keep` (runGiveBack); giving the same claim back twice changes nothing. Each request may wait the
-  // try's whole time for the board, not a turn-start hook's 150 ms, so a slow board's answer is read rather than tried again.
-  // The hook ends within its 30 s timeout, so every try is made within the claim's 30 s lease. A give-back the board took has
-  // put the answer back, even when its reply is lost. The error line below goes to the hook's stderr, which the installed hook
-  // worker does not keep. What becomes of the answer when the hook ends with its give-back unanswered: #2084.
+  // An answer claimed after the turn was taken is given back, and nothing is printed: it goes back to the queue for the next
+  // turn once a try is applied within the claim's 30 s lease. A claim left past its lease is never handed out again, so a
+  // give-back that failed is tried again on a new connection until the hook's time runs out, less `keep` (runGiveBack);
+  // giving the same claim back twice changes nothing. Each request may wait the try's whole time for the board, not a
+  // turn-start hook's 150 ms, so a slow board's answer is read rather than tried again. The hook ends within its 30 s timeout,
+  // so every try is sent within the lease. Where a try lands (#2084):
+  // - A running board applies a try it has read even after the hook stopped waiting for it (replyMessage in
+  //   scripts/board-serve.ts): within the lease the answer is queued, even when the reply is lost; past it the try changes
+  //   nothing (releaseMailboxMessage in hooks/hook-messages.ts) and the claim lapses as below.
+  // - A running board that refuses a try (409, or 503 while its store is busy) applies nothing, and the hook tries again.
+  // - With no board running the hook writes the store itself, under the same lease rule.
+  // - When no try is applied (the board could not be reached, or it refused every try), the claim lapses at the end of its
+  //   lease and the answer reads Unsure (HOLDER_LOST), never delivered. An earlier try that was applied keeps the answer queued,
+  //   whatever becomes of the later ones. A board start before the next turn takes it makes a live claim, and an answer handed
+  //   back with its ACK code, read Unsure (BOARD_RESTARTED) (restartMessages in hooks/messaging.ts).
+  // The person learns of a failed give-back from that Unsure card only: the error line below goes to the hook's stderr, which
+  // the installed hook worker does not keep, and a second notice through a board that could not be reached would fail with it.
   const giveBack = async (mailbox: ReturnType<typeof hookMailbox>, keep: number): Promise<void> => {
     const ref = mailbox.lastRef
     if (ref === null) return
