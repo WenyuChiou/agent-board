@@ -13,7 +13,7 @@ const { emptyQuestions, observeQuestions } = await import('../hooks/questions.ts
 const { parseProgress } = await import('../hooks/parse.ts')
 const { buildView } = await import('../hooks/view.ts')
 const { putCodexBlock } = await import('../hooks/codex.ts')
-const { renderAutoBlock } = await import('../hooks/blocks.ts')
+const { renderAutoBlock, stepWords } = await import('../hooks/blocks.ts')
 const { answersOf, boardItems } = await import('../hooks/board.ts')
 const { serveModel } = await import('../hooks/serve.ts')
 const { ZH_TW } = await import('../hooks/i18n.ts')
@@ -389,7 +389,7 @@ test('a fresh closing question whose list differs from the shown line is refused
   mirror = markAnswered(mirror)
   const fresh = markAsked(mirror, 'MySQL or MariaDB?')
   const task = fresh.tasks.find(one => one.id === '1')
-  assert.equal(task?.optionsRefused, true)
+  assert.equal(task?.lineRefused, true)
   assert.deepEqual(task?.guessed, { producer: questionToken(task), subject: 'Postgres or SQLite?', note: 'MySQL or MariaDB?', options: [] })
   assert.deepEqual(askOf(task.subject, task.why ?? '', { guessed: task.guessed, producer: questionToken(task) }), { kind: 'reply', options: [], command: null, link: null })
   replyOnEverySurface(surfacesOf(fresh, 'Postgres or SQLite? — MySQL or MariaDB?'))
@@ -397,7 +397,7 @@ test('a fresh closing question whose list differs from the shown line is refused
   // line's list never survives onto it either.
   const choiceless = markAsked(mirror, 'When will it land?')
   const plain = choiceless.tasks.find(one => one.id === '1')
-  assert.equal(plain?.optionsRefused, true)
+  assert.equal(plain?.lineRefused, true)
   assert.deepEqual(plain?.guessed, { producer: questionToken(plain), subject: 'Postgres or SQLite?', note: 'When will it land?', options: [] })
   replyOnEverySurface(surfacesOf(choiceless, 'Postgres or SQLite? — When will it land?'))
   // A still-waiting re-ask of the same words keeps its own refusal.
@@ -415,13 +415,13 @@ test('a fresh closing question with no list of its own is refused on every surfa
   mirror = markAnswered(mirror)
   const choiceless = markAsked(mirror, 'When will it land?')
   const plain = choiceless.tasks.find(one => one.id === '1')
-  assert.equal(plain?.optionsRefused, true)
+  assert.equal(plain?.lineRefused, true)
   assert.deepEqual(plain?.guessed?.options, [])
   replyOnEverySurface(surfacesOf(choiceless, 'Postgres or SQLite? — When will it land?'))
   const work = applyTaskUpdate(applyTaskCreate(emptyMirror('abcdef01', 'demo', NOW), { subject: 'Postgres or SQLite?' }, '1', NOW), { taskId: '1', status: 'in_progress' }, NOW)
   const asked = markAsked(work, 'When will it land?')
   const step = asked.tasks.find(one => one.id === '1')
-  assert.equal(step?.optionsRefused, true)
+  assert.equal(step?.lineRefused, true)
   assert.deepEqual(step?.guessed?.options, [])
   replyOnEverySurface(surfacesOf(asked, 'Postgres or SQLite? — When will it land?'))
 })
@@ -437,20 +437,20 @@ test('a re-ask, a TaskList reload and an unrelated update leave a refused fresh 
   // instead of re-deriving the answered question's list.
   const reAsked = markAsked(mirror, 'MySQL or MariaDB?')
   const reAskedTask = reAsked.tasks.find(one => one.id === '1')
-  assert.equal(reAskedTask?.optionsRefused, true)
+  assert.equal(reAskedTask?.lineRefused, true)
   assert.deepEqual(reAskedTask?.guessed?.options, [])
   replyOnEverySurface(surfacesOf(reAsked, line))
   // A TaskList reload under unchanged words: the rebuild keeps the refusal.
   const reloaded = fromTaskList(mirror, [{ id: '1', subject: 'Postgres or SQLite?', status: 'pending', blockedBy: [] }], NOW)
   const reloadedTask = reloaded.tasks.find(one => one.id === '1')
-  assert.equal(reloadedTask?.optionsRefused, true)
+  assert.equal(reloadedTask?.lineRefused, true)
   assert.deepEqual(reloadedTask?.guessed?.options, [])
   replyOnEverySurface(surfacesOf(reloaded, line))
   // An unrelated TaskUpdate: the refused row is untouched whole.
   const withOther = applyTaskCreate(mirror, { subject: 'Write the guide' }, '2', NOW)
   const updated = applyTaskUpdate(withOther, { taskId: '2', subject: 'Write the migration guide' }, NOW)
   const kept = updated.tasks.find(one => one.id === '1')
-  assert.equal(kept?.optionsRefused, true)
+  assert.equal(kept?.lineRefused, true)
   assert.deepEqual(kept?.guessed?.options, [])
   assert.equal(kept?.guessed?.subject, 'Postgres or SQLite?')
   assert.equal(kept?.guessed?.note, 'MySQL or MariaDB?')
@@ -464,11 +464,13 @@ test('clearing a refused fresh question lets the next wait offer the step\'s own
   let mirror = applyTaskCreate(emptyMirror('abcdef01', 'demo', NOW), { subject: 'Postgres or SQLite?', metadata: { waiting: 'you', options: [] } }, '1', NOW)
   mirror = markAnswered(mirror)
   const fresh = markAsked(mirror, 'MySQL or MariaDB?')
-  assert.equal(fresh.tasks.find(one => one.id === '1')?.optionsRefused, true)
+  assert.equal(fresh.tasks.find(one => one.id === '1')?.lineRefused, true)
   const cleared = clearAsked(fresh)
   const clearedTask = cleared.tasks.find(one => one.id === '1')
   assert.equal(clearedTask?.waiting, null)
   assert.equal(clearedTask?.optionsRefused, undefined)
+  assert.equal(clearedTask?.lineRefused, undefined)
+  assert.equal(clearedTask?.carried, undefined)
   assert.equal(clearedTask?.guessed, undefined)
   const waited = applyTaskUpdate(cleared, { taskId: '1', metadata: { waiting: 'you' } }, NOW)
   const task = waited.tasks.find(one => one.id === '1')
@@ -503,4 +505,316 @@ test('a closing question that asks for confirmation keeps the confirm kind on ev
     assert.deepEqual(item?.options, [], where)
   }
   assert.equal(surfaces.block.includes('<!-- options='), false)
+})
+
+// #2105: a question `markAsked` carries into a reused step's note. The board marks it
+// (`carried`), and with no offered list of its own it is compared on every stamp: the shown
+// line's list against the question's own. An agent's `options: []` ends at a rewording unless
+// the same update refuses again. Each check renders all five surfaces.
+const taskOf = (mirror) => mirror.tasks.find(one => one.id === '1') ?? mirror.tasks[0]
+const lineOf = (mirror) => stepWords(taskOf(mirror), ZH_TW)
+const SURFACES = ['own', 'filed', 'ledgerless', 'retained', 'preview']
+const NAMES = { own: 'own pane', filed: 'file row', ledgerless: 'file row without a ledger', retained: 'retained card', preview: 'inbox preview' }
+// `kind` with `options` on every surface; a reply carries the written refusal, any other kind none.
+const shows = (mirror, kind, options = [], where = '') => {
+  const surfaces = surfacesOf(mirror, lineOf(mirror))
+  for (const one of SURFACES) {
+    assert.equal(surfaces[one]?.kind, kind, `${where} ${NAMES[one]}`)
+    assert.deepEqual(surfaces[one]?.options, options, `${where} ${NAMES[one]}`)
+  }
+  assert.equal(surfaces.block.includes('<!-- options=[] -->'), kind === 'reply', `${where} block refusal`)
+  return surfaces
+}
+const update = (mirror, metadata, extra = {}) => applyTaskUpdate(mirror, { taskId: '1', ...extra, ...(metadata === undefined ? {} : { metadata }) }, NOW)
+const reload = (mirror, subject = taskOf(mirror).subject) => fromTaskList(mirror, [{ id: '1', subject, status: taskOf(mirror).status, blockedBy: [] }], NOW)
+// An answered `Postgres or SQLite?` step, closed on `question` (states A, K and S).
+const closedOn = (question) => markAsked(markAnswered(applyTaskCreate(emptyMirror('abcdef01', 'demo', NOW), { subject: 'Postgres or SQLite?', metadata: { waiting: 'you' } }, '1', NOW)), question)
+// A `Write the guide` step in progress, closed on `MySQL or MariaDB?` (state C).
+const guideClosed = () => markAsked(applyTaskUpdate(applyTaskCreate(emptyMirror('abcdef01', 'demo', NOW), { subject: 'Write the guide' }, '1', NOW), { taskId: '1', status: 'in_progress' }, NOW), 'MySQL or MariaDB?')
+// An agent-created step whose list the agent refused (state D).
+const refusedStep = (subject, metadata = {}) => applyTaskCreate(emptyMirror('abcdef01', 'demo', NOW), { subject, metadata: { waiting: 'you', options: [], ...metadata } }, '1', NOW)
+const isLineRefused = (mirror, where) => {
+  assert.equal(taskOf(mirror).carried, true, `${where} carried`)
+  assert.equal(taskOf(mirror).lineRefused, true, `${where} line refused`)
+}
+
+test('a refused carried question stays refused through a re-ask, a reload and rewordings that keep its line different (#2105)', () => {
+  const a = closedOn('MySQL or MariaDB?')
+  const b = update(a, { options: [] })
+  // Row 1: the closing itself, a re-ask, a reload, a bare wait and a stated confirm.
+  for (const [where, mirror] of [['A', a], ['When', closedOn('When will it land?')], ['re-ask', markAsked(a, 'MySQL or MariaDB?')], ['reload', reload(a)], ['wait', update(a, { waiting: 'you' })], ['confirm', update(a, { ask: 'confirm' })]]) {
+    isLineRefused(mirror, where)
+    shows(mirror, 'reply', [], where)
+  }
+  // Row 2: a note or a subject rewording that keeps the line's list different, from A and B.
+  for (const [state, start] of [['A', a], ['B', b]]) {
+    for (const [where, mirror] of [['note', update(start, { why: 'Redis or Memcached?' })], ['subject', update(start, undefined, { subject: 'Redis or Memcached?' })], ['reload', reload(start, 'Redis or Memcached?')]]) {
+      isLineRefused(mirror, `${state} ${where}`)
+      assert.equal(taskOf(mirror).optionsRefused, undefined, `${state} ${where}: the agent's refusal ended`)
+      shows(mirror, 'reply', [], `${state} ${where}`)
+    }
+  }
+  // Row 3: a confirm refused with options: [] ends at the rewording, and the line refuses.
+  for (const [state, start] of [['A', a], ['K', closedOn('Deploy now?')]]) {
+    const mirror = update(update(start, { ask: 'confirm', options: [] }), { why: 'Redis or Memcached?' })
+    isLineRefused(mirror, state)
+    shows(mirror, 'reply', [], state)
+  }
+})
+
+test('a carried question stays refused after options: null, with any note or kind (#2105)', () => {
+  const a = closedOn('MySQL or MariaDB?')
+  const b = update(a, { options: [] })
+  // Rows 4 and 5: the issue's report and its neighbours, then a reload and a re-ask.
+  for (const [where, meta] of [['null', { options: null }], ['wait', { options: null, waiting: 'you' }], ['choose', { options: null, ask: 'choose' }], ['report', { why: 'Redis or Memcached?', options: null }], ['when', { why: 'When will it land?', options: null }]]) {
+    const mirror = update(a, meta)
+    isLineRefused(mirror, where)
+    shows(mirror, 'reply', [], where)
+  }
+  const cleared = update(a, { options: null })
+  shows(reload(cleared), 'reply', [], 'reload')
+  shows(markAsked(cleared, 'MySQL or MariaDB?'), 'reply', [], 're-ask')
+  // Row 6: a stated confirm is refused too, the own pane included.
+  for (const [where, meta] of [['confirm', { options: null, ask: 'confirm' }], ['confirm note', { options: null, ask: 'confirm', why: 'Redis or Memcached?' }]]) {
+    const mirror = update(a, meta)
+    isLineRefused(mirror, where)
+    shows(mirror, 'reply', [], where)
+  }
+  // Row 7: from the agent's own refusal on the carried row.
+  for (const [where, meta] of [['B null', { options: null }], ['B note', { options: null, why: 'Redis or Memcached?' }], ['B choose', { options: null, ask: 'choose' }], ['B confirm', { options: null, ask: 'confirm' }]]) {
+    const mirror = update(b, meta)
+    isLineRefused(mirror, where)
+    shows(mirror, 'reply', [], where)
+  }
+  // Row 8: an explicit list is offered whole, and clearing it refuses the line again.
+  for (const [state, start] of [['A', a], ['B', b]]) {
+    const listed = update(start, { options: ['A', 'B'] })
+    assert.equal(taskOf(listed).carried, true, state)
+    const surfaces = shows(listed, 'choose', ['A', 'B'], `${state} list`)
+    assert.equal(surfaces.block.includes('<!-- options=["A","B"] -->'), true, state)
+    const again = update(listed, { options: null })
+    isLineRefused(again, `${state} cleared`)
+    shows(again, 'reply', [], `${state} cleared`)
+  }
+})
+
+test('a carried question is compared again after a subject or a note rewording (#2105)', () => {
+  const a = closedOn('MySQL or MariaDB?')
+  const b = update(a, { options: [] })
+  for (const [state, start] of [['A', a], ['B', b]]) {
+    // Row 9: the subject takes the new question and the note is cleared: the carry ends.
+    const moved = update(start, { why: null }, { subject: 'Redis or Memcached?' })
+    assert.equal(taskOf(moved).carried, undefined, state)
+    shows(moved, 'choose', ['Redis', 'Memcached'], `${state} moved`)
+    // Row 10: a subject whose list agrees with the note's, or that holds none.
+    for (const subject of ['MySQL or MariaDB?', 'Write the guide']) {
+      const mirror = update(start, undefined, { subject })
+      assert.equal(taskOf(mirror).carried, true, `${state} ${subject}`)
+      assert.equal(taskOf(mirror).lineRefused, undefined, `${state} ${subject}`)
+      shows(mirror, 'choose', ['MySQL', 'MariaDB'], `${state} ${subject}`)
+    }
+    // Row 11: a confirmation in the note: neither reading binds, so they agree.
+    const confirm = update(start, { why: 'Deploy now?' })
+    assert.equal(taskOf(confirm).carried, true, state)
+    shows(confirm, 'confirm', [], `${state} confirm`)
+  }
+})
+
+test('a reload that rewords a carried step is compared again, and a cleared note ends the carry (#2105)', () => {
+  const a = closedOn('MySQL or MariaDB?')
+  const b = update(a, { options: [] })
+  for (const [state, start] of [['A', a], ['B', b]]) {
+    // Row 12: the note is cleared, so the carry ends and the words guess as on any step.
+    const bare = update(start, { why: null })
+    assert.equal(taskOf(bare).carried, undefined, state)
+    shows(bare, 'choose', ['Postgres', 'SQLite'], `${state} bare`)
+    // Row 13: a reload then rewords it.
+    shows(reload(bare, 'Redis or Memcached?'), 'choose', ['Redis', 'Memcached'], `${state} bare reload`)
+    // Row 15: a note added again is not carried.
+    const noted = update(bare, { why: 'Redis or Memcached?' })
+    assert.equal(taskOf(noted).carried, undefined, state)
+    shows(noted, 'choose', ['Postgres', 'SQLite'], `${state} noted`)
+    // Row 14: a reload that rewords the subject keeps the note and compares again.
+    for (const subject of ['MySQL or MariaDB?', 'Write the guide']) {
+      const mirror = reload(start, subject)
+      assert.equal(taskOf(mirror).carried, true, `${state} ${subject}`)
+      shows(mirror, 'choose', ['MySQL', 'MariaDB'], `${state} reload ${subject}`)
+    }
+  }
+})
+
+test('an explicit list on a carried question is offered whole through a rewording and a reload (#2105)', () => {
+  const listedOn = (mirror, where) => {
+    assert.equal(taskOf(mirror).carried, true, where)
+    assert.equal(taskOf(mirror).lineRefused, undefined, where)
+    const surfaces = shows(mirror, 'choose', ['A', 'B'], where)
+    assert.equal(surfaces.block.includes('<!-- options=["A","B"] -->'), true, where)
+  }
+  // Row 16: a list given, with or without a rewording or a stated choice.
+  for (const [state, start] of [['A', closedOn('MySQL or MariaDB?')], ['K', closedOn('Deploy now?')]]) {
+    listedOn(update(start, { options: ['A', 'B'] }), `${state} given`)
+    listedOn(update(start, { why: 'Redis or Memcached?', options: ['A', 'B'] }), `${state} reworded`)
+    listedOn(update(start, { ask: 'choose', options: ['A', 'B'] }), `${state} choose`)
+  }
+  // Row 17: a list kept through a note rewording, a subject rewording and a reload.
+  const kept = update(closedOn('MySQL or MariaDB?'), { options: ['A', 'B'] })
+  listedOn(update(kept, { why: 'Redis or Memcached?' }), 'note')
+  listedOn(update(kept, undefined, { subject: 'Redis or Memcached?' }), 'subject')
+  listedOn(reload(kept, 'Redis or Memcached?'), 'reload')
+})
+
+test('a line refusal writes options=[] over a list the stated kind does not offer (#2105)', () => {
+  // Row 18: a confirm with a kept list offers no list, so the line is compared and refused,
+  // and the block writes the refusal instead of the list.
+  const mirror = update(closedOn('MySQL or MariaDB?'), { ask: 'confirm', options: ['A', 'B'] })
+  isLineRefused(mirror, 'confirm list')
+  const surfaces = shows(mirror, 'reply', [], 'confirm list')
+  assert.equal(surfaces.block.includes('<!-- options=["A","B"] -->'), false)
+})
+
+test('a carried question with no stored refusal is refused once its line comes to differ (#2105)', () => {
+  // Row 19: after a confirmation closing, a why-only update.
+  const k = closedOn('Deploy now?')
+  for (const why of ['Tell me the cache to use', 'Redis or Memcached?']) {
+    const mirror = update(k, { why })
+    isLineRefused(mirror, why)
+    shows(mirror, 'reply', [], why)
+  }
+  // Row 20: after a closing in the same words, a note or a subject rewording.
+  const s = closedOn('Postgres or SQLite?')
+  for (const [where, mirror] of [['note', update(s, { why: 'Redis or Memcached?' })], ['subject', update(s, undefined, { subject: 'Redis or Memcached?' })]]) {
+    isLineRefused(mirror, where)
+    shows(mirror, 'reply', [], where)
+  }
+  // Row 21: a step with no list gains one, by an update and by a reload.
+  const c = guideClosed()
+  for (const [where, mirror] of [['update', update(c, undefined, { subject: 'Postgres or SQLite?' })], ['reload', reload(c, 'Postgres or SQLite?')]]) {
+    isLineRefused(mirror, where)
+    shows(mirror, 'reply', [], where)
+  }
+})
+
+test('an agent refusal ends at a rewording (#2105)', () => {
+  // Row 22: an agent-created refusal, reworded by subject, note or reload.
+  const plain = refusedStep('Postgres or SQLite?')
+  const noted = refusedStep('Pick one', { why: 'Postgres or SQLite?' })
+  for (const [where, mirror] of [['subject', update(plain, undefined, { subject: 'Redis or Memcached?' })], ['reload', reload(plain, 'Redis or Memcached?')], ['note', update(noted, { why: 'Redis or Memcached?' })]]) {
+    assert.equal(taskOf(mirror).optionsRefused, undefined, where)
+    shows(mirror, 'choose', ['Redis', 'Memcached'], where)
+  }
+  // Rows 23 to 25: the agent's refusal on a carried step without a list.
+  const c = update(guideClosed(), { options: [] })
+  assert.equal(taskOf(c).optionsRefused, true)
+  const redis = update(c, { why: 'Redis or Memcached?' })
+  assert.equal(taskOf(redis).carried, true)
+  shows(redis, 'choose', ['Redis', 'Memcached'], 'note list')
+  shows(update(c, { why: 'Deploy now?' }), 'confirm', [], 'note confirm')
+  shows(update(c, undefined, { subject: 'Draft the guide' }), 'choose', ['MySQL', 'MariaDB'], 'subject')
+  shows(reload(c, 'Draft the guide'), 'choose', ['MySQL', 'MariaDB'], 'reload')
+})
+
+test('a rewording that carries options: [] keeps the refusal for the new words (#2105)', () => {
+  const b = update(closedOn('MySQL or MariaDB?'), { options: [] })
+  const c = update(guideClosed(), { options: [] })
+  const d = refusedStep('Postgres or SQLite?')
+  // Row 26: the same update refuses again, whatever the new words.
+  for (const [state, start] of [['B', b], ["C'", c], ['D', d]]) {
+    for (const [where, extra, meta] of [['subject', { subject: 'Redis or Memcached?' }, { options: [] }], ['note', {}, { why: 'Redis or Memcached?', options: [] }], ['confirm', {}, { why: 'Deploy now?', options: [] }], ['cleared', {}, { why: null, options: [] }]]) {
+      const mirror = update(start, meta, extra)
+      assert.equal(taskOf(mirror).optionsRefused, true, `${state} ${where}`)
+      shows(mirror, 'reply', [], `${state} ${where}`)
+    }
+  }
+  // Row 27: no rewording keeps it.
+  for (const [state, start] of [["C'", c], ['D', d]]) {
+    for (const [where, mirror] of [['reload', reload(start)], ['other field', update(start, { command: 'npm test' })]]) {
+      assert.equal(taskOf(mirror).optionsRefused, true, `${state} ${where}`)
+      shows(mirror, 'reply', [], `${state} ${where}`)
+    }
+  }
+  // Row 28: options: null clears it, and the words guess again.
+  shows(update(d, { options: null }), 'choose', ['Postgres', 'SQLite'], 'D null')
+  const freed = update(c, { options: null })
+  assert.equal(taskOf(freed).carried, true)
+  shows(freed, 'choose', ['MySQL', 'MariaDB'], "C' null")
+  // Row 29: a rewording ends the agent's refusal, and the carried line refuses instead.
+  const moved = update(c, undefined, { subject: 'Postgres or SQLite?' })
+  assert.equal(taskOf(moved).optionsRefused, undefined)
+  isLineRefused(moved, 'moved')
+  shows(moved, 'reply', [], 'moved')
+})
+
+test('a confirm refused with options: [] shows confirm after a rewording (#2105)', () => {
+  // Row 30: an agent-created confirm.
+  const d = refusedStep('Deploy now?', { ask: 'confirm' })
+  shows(d, 'reply', [], 'refused')
+  shows(update(d, undefined, { subject: 'Ship it now?' }), 'confirm', [], 'subject')
+  shows(reload(d, 'Ship it now?'), 'confirm', [], 'reload')
+  // Row 31: on a carried row, the readings agree.
+  for (const [state, start, why] of [['A', closedOn('MySQL or MariaDB?'), 'Deploy now?'], ['K', closedOn('Deploy now?'), 'Ship it now?']]) {
+    const mirror = update(update(start, { ask: 'confirm', options: [] }), { why })
+    assert.equal(taskOf(mirror).carried, true, state)
+    shows(mirror, 'confirm', [], state)
+  }
+})
+
+test('a carried question on a step without a list keeps its own choices (#2105)', () => {
+  const c = guideClosed()
+  // Row 32: the closing itself, a cleared list and a reworded note.
+  for (const [where, mirror, options] of [
+    ['closing', c, ['MySQL', 'MariaDB']],
+    ['null', update(c, { options: null }), ['MySQL', 'MariaDB']],
+    ['null choose', update(c, { options: null, ask: 'choose' }), ['MySQL', 'MariaDB']],
+    ['note', update(c, { why: 'Redis or Memcached?' }), ['Redis', 'Memcached']],
+    ['note null', update(c, { why: 'Redis or Memcached?', options: null }), ['Redis', 'Memcached']],
+    ['reload', reload(c, 'Draft the guide'), ['MySQL', 'MariaDB']],
+  ]) {
+    assert.equal(taskOf(mirror).carried, true, where)
+    shows(mirror, 'choose', options, where)
+  }
+  // Row 33: a stated confirm shows as on main, surface by surface.
+  for (const [where, meta, ownOptions] of [['null confirm', { options: null, ask: 'confirm' }, ['MySQL', 'MariaDB']], ['list confirm', { ask: 'confirm', options: ['A', 'B'] }, ['A', 'B']]]) {
+    const mirror = update(c, meta)
+    assert.equal(taskOf(mirror).carried, true, where)
+    const surfaces = surfacesOf(mirror, lineOf(mirror))
+    assert.equal(surfaces.own.kind, 'confirm', where)
+    assert.deepEqual(surfaces.own.options, ownOptions, where)
+    for (const one of SURFACES.slice(1)) {
+      assert.equal(surfaces[one]?.kind, 'choose', `${where} ${NAMES[one]}`)
+      assert.deepEqual(surfaces[one]?.options, ['MySQL', 'MariaDB'], `${where} ${NAMES[one]}`)
+    }
+    assert.equal(surfaces.block.includes('<!-- options='), false, where)
+  }
+  // Row 34: a confirmation in the note, and a subject list with the note cleared.
+  const confirm = update(c, { why: 'Deploy now?' })
+  assert.equal(taskOf(confirm).carried, true)
+  shows(confirm, 'confirm', [], 'confirm')
+  shows(update(c, { why: null }, { subject: 'Postgres or SQLite?' }), 'choose', ['Postgres', 'SQLite'], 'moved')
+  shows(reload(update(c, { why: null }), 'Postgres or SQLite?'), 'choose', ['Postgres', 'SQLite'], 'cleared reload')
+})
+
+test('closing questions that need no refusal keep what they show, and the carry ends with the wait (#2105)', () => {
+  // Row 35: a confirmation closing, then a cleared list; and from A a confirm note.
+  const k = closedOn('Deploy now?')
+  assert.equal(taskOf(k).carried, true)
+  shows(k, 'confirm', [], 'K')
+  shows(update(k, { options: null }), 'confirm', [], 'K null')
+  shows(update(closedOn('MySQL or MariaDB?'), { why: 'Deploy now?', options: null, ask: 'confirm' }), 'confirm', [], 'A confirm')
+  // Row 36: a closing in the answered words.
+  const s = closedOn('Postgres or SQLite?')
+  assert.equal(taskOf(s).carried, true)
+  shows(s, 'choose', ['Postgres', 'SQLite'], 'S')
+  shows(update(s, { options: null }), 'choose', ['Postgres', 'SQLite'], 'S null')
+  // Row 37: no step to reuse, so the auto-question step is never carried.
+  const auto = markAsked(emptyMirror('abcdef01', 'demo', NOW), 'MySQL or MariaDB?')
+  assert.equal(auto.tasks[0]?.carried, undefined)
+  shows(auto, 'choose', ['MySQL', 'MariaDB'], 'auto')
+  // Row 38: the wait ends, and a later wait is not carried.
+  const a = closedOn('MySQL or MariaDB?')
+  for (const [where, ended] of [['answered', clearAsked(a)], ['waiting null', update(a, { waiting: null })]]) {
+    assert.equal(taskOf(ended).carried, undefined, where)
+    assert.equal(taskOf(ended).lineRefused, undefined, where)
+    shows(update(ended, { waiting: 'you' }), 'choose', ['Postgres', 'SQLite'], `${where} wait`)
+    shows(update(ended, { waiting: 'you', why: 'Redis or Memcached?' }), 'choose', ['Postgres', 'SQLite'], `${where} wait note`)
+  }
 })
