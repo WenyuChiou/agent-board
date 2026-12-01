@@ -520,7 +520,10 @@ export const deliverAntigravityStopWait = async (
   const turnMark = antigravityConversationMark(raw.transcriptPath, home, session)
   if (turnMark === null) return false
   const logMark = antigravityLogMark(raw.transcriptPath, home)
-  const isTurnGone = (): boolean => antigravityLogSaysTurnTaken(logMark, session) || antigravityConversationMark(raw.transcriptPath, home, session) !== turnMark
+  // Once seen, a taken turn stays taken, even after the log grew past the part the hold reads.
+  let isTaken = false
+  const isTurnGone = (): boolean => isTaken ||= antigravityLogSaysTurnTaken(logMark, session)
+    || antigravityConversationMark(raw.transcriptPath, home, session) !== turnMark
   // The hold tells the board it is looking (#2045) only once a page was seen, so a hold that is about to end never makes the board read `now`.
   const holdId = mailboxId('antigravity', session)
   const isLooking = async (timeoutMs: number): Promise<boolean> => {

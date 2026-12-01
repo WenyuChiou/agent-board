@@ -211,7 +211,8 @@ export const antigravityConversationMark = (transcriptPath: unknown, home: strin
 // agy's own log (`cli.log` in the CLI's folder, written anew each time agy starts) says at once that the person stopped a
 // turn (Esc, Ctrl+C: about a second before the conversation's database changes) or sent their own text into it (alt+m, which
 // does not change the database while the hold waits), live in #2045. The hold notes the log's size when it starts and reads
-// only what was written after it, at most LOG_READ_MAX bytes; a log that is gone or became shorter is read from its start.
+// only what was written after it, the newest LOG_READ_MAX bytes of it; a log that is gone or became shorter is read from its
+// start.
 const LOG_READ_MAX = 1_048_576
 export type AntigravityLogMark = { file: string; size: number }
 export const antigravityLogMark = (transcriptPath: unknown, home: string): AntigravityLogMark => {
@@ -229,8 +230,8 @@ export const antigravityLogSaysTurnTaken = (mark: AntigravityLogMark, conversati
   try {
     fd = openSync(mark.file, constants.O_RDONLY)
     const size = fstatSync(fd).size
-    const from = size < mark.size ? 0 : mark.size
-    const length = Math.min(size - from, LOG_READ_MAX)
+    const from = Math.max(size < mark.size ? 0 : mark.size, size - LOG_READ_MAX)
+    const length = size - from
     if (length <= 0) return false
     const buffer = Buffer.alloc(length)
     const read = readSync(fd, buffer, 0, length, from)
