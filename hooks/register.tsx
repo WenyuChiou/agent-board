@@ -4379,15 +4379,19 @@ const makeReceiver = ($: EngineInterface): Receiver => createReceiver({
   save: state => update($, receiverState, () => state),
 })
 
-// A run whose surface list now says desktop is the Code tab's session: its mirror stops being a run, so its turns
-// write its block. Checked at the start, at each poll and at each turn's start and end, since the surface can show
-// after session.start (#1833).
+// A run whose surface list now says desktop is the Code tab's session (#1833). Checked at the start, at each poll and at
+// each turn's end, since the surface can show after session.start. A mirror still marked a run while the session is
+// not one (a reload keeps the held mirror, and the surface may show between turns) stops being a run and is written at
+// once, so a question a turn already ended on reaches the page without waiting for another turn.
 const checkDesktopSurface = async ($: EngineInterface, surfaces?: readonly unknown[] | null): Promise<void> => {
-  if (!isRunSession) return
-  const list = surfaces === undefined ? await surfacesOf($) : surfaces
-  if (list?.includes('desktop') !== true) return
+  if (isRunSession) {
+    const list = surfaces === undefined ? await surfacesOf($) : surfaces
+    if (list?.includes('desktop') !== true) return
+    isRunSession = false
+  }
+  if ((await read($, mine))?.isRun !== true) return
   await saveMine($, one => withRunMark(one, false), true)
-  isRunSession = false
+  await queueWrite($)
 }
 
 export const register: Register = (on, options) => {
@@ -4706,7 +4710,6 @@ export const register: Register = (on, options) => {
     nextTurnNotification = undefined
     const hasPendingBackgroundSave = pendingBackgroundSaves > 0
     if (hasBackgroundActivity) await backgroundChanges
-    await checkDesktopSurface($).catch(() => undefined)
     let mirror = await read($, mine)
     if (mirror?.state === 'ended') {
       await saveMine($, one => ({ ...one, state: 'working' }))
