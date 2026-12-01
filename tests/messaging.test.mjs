@@ -1192,11 +1192,16 @@ test("a lapsed mailbox's queued message that a live receiver of its session take
   const now = Date.now()
   const lapsed = expireMailboxes(mailboxQueue(mailboxSeed(now), 'mailbox-live', 'board', now), now + LIFETIME)
   const live = { id: 'live-1', agent: 'codex', session: 'mailbox-session', turn: 'turn-1', surface: 'CLI', scope: 'session', expires: now + 2 * LIFETIME }
-  const taken = claimMessages(lapsed, live, now + LIFETIME + 1, 'abcdef')
-  assert.deepEqual(taken.messages.map(one => [one.id, one.target, one.lapsedAt]), [['mailbox-live', 'live-1', undefined]])
-  // Left by that receiver, it is a left message (the 10-minute rule), not one waiting for the mailbox.
-  const left = disconnectMessages({ ...taken.state, messages: taken.state.messages.map(one => ({ ...one, awaitsStart: true })) }, 'live-1', now + LIFETIME + 2, true)
+  // A receiver that marks its start (the Codex receiver, #1507) claims it.
+  const taken = claimMessages(lapsed, live, now + LIFETIME + 1, 'abcdef', undefined, true)
+  assert.deepEqual(taken.messages.map(one => [one.id, one.target, one.lapsedAt, one.awaitsStart]), [['mailbox-live', 'live-1', undefined, true]])
+  // Left by that receiver before it said starting, it is a left message (the 10-minute rule), not one waiting for the mailbox.
+  const left = disconnectMessages(taken.state, 'live-1', now + LIFETIME + 2, true)
   assert.deepEqual([left.messages[0].status, left.messages[0].lapsedAt, left.messages[0].leftAt], ['queued', undefined, now + LIFETIME + 2])
+  // A plain receiver's leave makes the claim Unsure, as for any claimed message.
+  const plain = claimMessages(lapsed, live, now + LIFETIME + 1, 'abcdef')
+  const gone = disconnectMessages(plain.state, 'live-1', now + LIFETIME + 2, true)
+  assert.deepEqual([gone.messages[0].status, gone.messages[0].error, gone.messages[0].lapsedAt], ['uncertain', 'DISCONNECTED', undefined])
 })
 
 test('a hub start keeps the queued message of a lapsed mailbox', () => {

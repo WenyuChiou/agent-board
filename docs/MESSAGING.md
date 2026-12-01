@@ -162,7 +162,8 @@ A mailbox that expires (the computer slept, or the store could not be written, s
 the session ended: its queued messages stay queued, text and all, with no time limit, and the card says each waits for that
 session to come back. When the same session enrolls again, its hooks take them one at a time, in their turn, as any queued
 message; one whose route the board checked for another surface stays queued, as above. What the mailbox had handed out
-goes as on any disconnection. The person can still dismiss a waiting message (#1432).
+goes as on any disconnection, and one its hook handed back reads Unsure at a board start, as above. The person can still
+dismiss a waiting message (#1432).
 Storage and connection failures leave progress hooks running normally. Hooks never create
 the messages folder and only find the default one; a board using `--messages-dir` with another folder has no hook mailboxes.
 
@@ -584,7 +585,8 @@ omits nonces; only the receiver's claimed delivery supplies one. Receipts cannot
 hub's reserved `EXPIRED` or `DISMISSED` errors. Send and claim still require the current turn.
 A restart hands out nothing by itself; a later hook can still claim, as "Next-turn mailbox" says.
 It applies the age limit, and it marks disconnected, as a disconnect would, the open messages whose
-target is gone: a live receiver's connection, or a mailbox whose session ended or which expired.
+target is gone: a live receiver's connection, or a mailbox whose session ended. A queued message of a
+mailbox that expired stays queued for that session's return (#1432); what that mailbox had handed out is marked.
 Messages of a mailbox that is still enrolled get no disconnected mark; what a hook was handed before
 the start reads Unsure, as "Next-turn mailbox" says. A restart or a disconnect gives an
 uncertain message no extra time. After expiry or dismissal that message no longer stops the card from sending.
