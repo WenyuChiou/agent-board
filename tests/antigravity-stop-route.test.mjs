@@ -69,8 +69,8 @@ const fixture = async (folder, fn) => {
     const dropConversation = () => rmSync(dirname(conversation), { recursive: true, force: true })
     // agy's own log, which says at once that the person stopped a turn (#2045); synthetic lines in agy's form, never a real log.
     const agyLog = join(home, '.gemini', folder, 'cli.log')
-    const logLine = text => appendFileSync(agyLog, `I1130 00:00:00.000000    1 conversation_manager.go:2194] ${text}
-`)
+    writeFileSync(agyLog, 'I1130 00:00:00.000000    1 main.go:1] synthetic start\n')
+    const logLine = text => appendFileSync(agyLog, `I1130 00:00:00.000000    1 conversation_manager.go:2194] ${text}\n`)
     const cancelInLog = (id = session) => logLine(`Cancelling in-progress response for conversation ${id}`)
     const sendNowInLog = (id = session) => logLine(`Forwarding mid-turn user message immediately to conversation ${id} (items=1, media=0)`)
     const ownerHash = tsMod.sha256(`antigravity:${session}`)
@@ -209,7 +209,7 @@ const fixture = async (folder, fn) => {
       }
     }
 
-    await fn({ home, root, script, progress, directory, transcript, env, call, spawnAsync, seed, state, one, writeWaitingBlock, say, append, startStandInServer, stopTurn, dropConversation, logLine, cancelInLog, sendNowInLog })
+    await fn({ home, root, script, progress, directory, transcript, env, call, spawnAsync, seed, state, one, writeWaitingBlock, say, append, startStandInServer, stopTurn, dropConversation, agyLog, logLine, cancelInLog, sendNowInLog })
   } finally {
     for (const child of children) { try { child.kill('SIGKILL') } catch {} }
     for (const server of servers) { try { await new Promise(resolve => server.close(resolve)) } catch {} }
@@ -1021,6 +1021,122 @@ test('agy hold does not start when no database of the conversation is found, so 
   assert.ok(srv.mailboxTurnCalls.length >= 1)
   assert.ok(srv.mailboxTurnCalls.every(one => !one.hasMessage))
   assert.equal(srv.pingCount, 0)
+}))
+
+test("agy hold does not start when agy's log is not found, so it cannot miss a cancel or sent text", () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  rmSync(f.agyLog, { force: true })
+  const srv = await f.startStandInServer(100)
+  const res = await f.spawnAsync('StopWait', {}, { deadlineMs: 4000 })
+  assert.equal(res.status, 0, res.stderr)
+  assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
+  assert.ok(srv.mailboxTurnCalls.length >= 1)
+  assert.ok(srv.mailboxTurnCalls.every(one => !one.hasMessage))
+  assert.equal(srv.pingCount, 0)
+}))
+
+test("agy hold ends and claims nothing once agy's log can no longer be read as a file", () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  const srv = await f.startStandInServer(100)
+  const pending = f.spawnAsync('StopWait', {}, { deadlineMs: 9000 })
+  await waitFor(() => srv.pingHolds.some(one => one !== undefined))
+  // The log is replaced by a folder: the hold can no longer tell whether the turn was taken.
+  rmSync(f.agyLog, { force: true })
+  mkdirSync(f.agyLog)
+  const lostAt = Date.now()
+  await new Promise(done => setTimeout(done, 100))
+  srv.queueReply('msg-after-lost-log', 'Blue after the log went')
+  const res = await pending
+  assert.equal(res.status, 0, res.stderr)
+  assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
+  assert.ok(Date.now() - lostAt < 3000, 'the hold ended soon after the log went')
+  assert.equal(srv.storeState().messages.find(one => one.id === 'msg-after-lost-log').status, 'queued')
+  assert.ok(srv.mailboxTurnCalls.every(one => !one.hasMessage))
+}))
+
+test("agy hold sees a cancel even when agy logs more than 1 MiB after it before the hold's next look", () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  const srv = await f.startStandInServer(100)
+  const pending = f.spawnAsync('StopWait', {}, { deadlineMs: 9000 })
+  await waitFor(() => srv.pingHolds.some(one => one !== undefined))
+  // The cancel, then more than 1 MiB of other work, all between two looks.
+  f.cancelInLog()
+  for (let i = 0; i < 12; i++) f.logLine(`synthetic busy line ${i} ${'x'.repeat(100_000)}`)
+  await new Promise(done => setTimeout(done, 100))
+  srv.queueReply('msg-after-cancel-then-busy', 'Blue after a cancel and a busy log')
+  const res = await pending
+  assert.equal(res.status, 0, res.stderr)
+  assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
+  assert.equal(srv.storeState().messages.find(one => one.id === 'msg-after-cancel-then-busy').status, 'queued')
+}))
+
+test('agy hold gives an answer back again when its first give-back fails', () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  let srv
+  let isStopped = false
+  let releases = 0
+  srv = await f.startStandInServer(100, {
+    onAction: action => {
+      if (action === 'mailbox-turn' && !isStopped && srv.storeState().messages.some(one => one.status === 'queued')) { isStopped = true; f.cancelInLog() }
+      // The board's answer to the first give-back is lost.
+      if (action === 'mailbox-release' && ++releases === 1) return { status: 500, body: { error: 'SYNTHETIC_LOST' } }
+      return null
+    },
+  })
+  const pending = f.spawnAsync('StopWait', {}, { deadlineMs: 9000 })
+  await waitFor(() => srv.pingHolds.some(one => one !== undefined))
+  srv.queueReply('msg-release-again', 'Blue given back twice')
+  const res = await pending
+  assert.equal(res.status, 0, res.stderr)
+  assert.ok(isStopped)
+  assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
+  assert.ok(srv.mailboxTurnCalls.some(one => one.hasMessage), 'the hold claimed the answer')
+  assert.ok(releases >= 2, `give-backs: ${releases}`)
+  assert.equal(srv.storeState().messages.find(one => one.id === 'msg-release-again').status, 'queued')
+}))
+
+test("agy hold gives back an answer queued before the turn ended when agy's log says the turn was taken as the hook claimed it", () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  let srv
+  let isStopped = false
+  srv = await f.startStandInServer(100, {
+    onAction: action => {
+      if (action === 'mailbox-turn' && !isStopped && srv.storeState().messages.some(one => one.status === 'queued')) { isStopped = true; f.cancelInLog() }
+      return null
+    },
+  })
+  // The answer is queued before the hook starts, so its first look claims it.
+  srv.queueReply('msg-before-hook', 'Blue before the hook')
+  const res = await f.spawnAsync('StopWait', {}, { deadlineMs: 9000 })
+  assert.equal(res.status, 0, res.stderr)
+  assert.ok(isStopped)
+  assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
+  assert.ok(srv.mailboxTurnCalls[0]?.hasMessage, 'the first look claimed the answer')
+  assert.equal(srv.storeState().messages.find(one => one.id === 'msg-before-hook').status, 'queued')
+  assert.equal(srv.pingCount, 0)
+}))
+
+test("agy hold reads only a whole line in agy's form that names exactly its own conversation", () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  const srv = await f.startStandInServer(100)
+  const pending = f.spawnAsync('StopWait', {}, { deadlineMs: 9000 })
+  await waitFor(() => srv.pingHolds.some(one => one !== undefined))
+  // Another conversation whose id starts with this one's, the words inside another line, and the words without agy's prefix.
+  f.cancelInLog(`${session}-later`)
+  f.logLine(`Cancelling conversation ${session}0 (killBackgroundTasks=false)`)
+  f.logLine(`HandleUserInput called with text: "Cancelling in-progress response for conversation ${session}"`)
+  appendFileSync(f.agyLog, `Cancelling in-progress response for conversation ${session}\n`)
+  appendFileSync(f.agyLog, `synthetic ${'y'.repeat(5000)} Cancelling in-progress response for conversation ${session}\n`)
+  srv.queueReply('msg-kept-by-lines', 'Blue despite look-alike lines')
+  const res = await pending
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(JSON.parse(res.stdout.trim()).reason, /Blue despite look-alike lines/)
 }))
 
 test('agy card goes back to nextTurn at once when the hold says it ended', () => holdWorld(w => {
