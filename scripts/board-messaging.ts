@@ -74,7 +74,10 @@ export const mailboxAction = (state: MessageState, action: string, body: Record<
   if (action === 'mailbox-open') {
     messageFields(body, ['agent', 'session', 'surface'])
     if (agent !== 'opencode' && agent !== 'antigravity') throw new Error('INVALID_MAILBOX_CALL')
-    return { state: enrollMailbox(state, agent, session, messageText(body.surface, 100), now, STALE_MS), result: { ok: true } }
+    // Antigravity's turn end opens a mailbox the session lacks; a live one keeps the surface its last turn start gave it, so
+    // a late turn end from the app never moves a session that agy TUI has started since (codex_1043).
+    const live = agent === 'antigravity' ? state.mailboxes?.find(one => one.id === mailboxId(agent, session) && one.expires > now) : undefined
+    return { state: enrollMailbox(state, agent, session, live?.surface ?? messageText(body.surface, 100), now, STALE_MS), result: { ok: true } }
   }
   messageFields(body, action === 'mailbox-end' ? ['agent', 'session'] : action === 'mailbox-ack' ? ['agent', 'session', 'id', 'nonce', 'reply'] : ['agent', 'session', 'id', 'nonce', 'awaitsAck'])
   const target = state.mailboxes?.find(one => one.id === mailboxId(agent, session))
@@ -866,7 +869,10 @@ export const appendTurnStop = (directory: string, agent: string, session: string
 export const startSeq = (directory: string, agent: string, session: string, token?: string): number | undefined => {
   let text = ''
   try { text = readLogText(turnLogFile(directory, agent, session)) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return undefined }
-  return (token === undefined ? undefined : startOrdinal(text, token)) ?? turnsOfLog(text).started + 1
+  if (token !== undefined) { const found = startOrdinal(text, token); if (found !== undefined) return found }
+  // Start lines only, as startOrdinal counts them: a turn inferred from a first stop is the board's to add (#1838).
+  const turns = turnsOfLog(text)
+  return turns.started - (turns.inferred ?? 0) + 1
 }
 // The hook worker marks the turn before it starts the board script (hooks/hook-safety.ts) and hands on what it wrote: the
 // file, the mark and the token of its line, or, for a Stop that could not append, the size it read first, or `none` when it

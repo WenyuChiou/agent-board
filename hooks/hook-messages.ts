@@ -136,7 +136,9 @@ export const WAKE_IDLE_MS = 10_000
 // from its neighbours. A start sends its number, its place among the starts, with its take. The order comes from the hooks'
 // own sequence, not from any clock; a progress report says nothing of it, since a model may report waiting before its
 // turn ends. A Stop's `at` only feeds the 10 s wait below.
-export type TurnOrder = { started: number; stopped: number; stoppedAt: number }
+// `inferred` is 1 when the log's first stop had no start before it (turnsOfLog): that turn is counted in `started` and
+// `stopped`, but a take's `seq` counts only start lines, so the board adds it back when it compares the two.
+export type TurnOrder = { started: number; stopped: number; stoppedAt: number; inferred?: 1 }
 // What the board reads of a log: the order, and the length of the text it was read from, which a wake-attempt compares with
 // the log's size a second time.
 export type TurnLog = TurnOrder & { size: number }
@@ -161,7 +163,7 @@ const forEachLine = (text: string, each: (line: string, offset: number, isWhole:
 // is a forgery or a fault and is ignored, like every other line that begins with E. `stopped` counts the starts that begin
 // before the largest size any stop named, and `stoppedAt` is the last stop's time. A stop with no start before it ends a turn
 // that began before the log was there, as one that started before a board made the messages folder (#1838): it counts as
-// one start, before every line, that this stop ended, so the conversation reads idle after it and the next start is turn 2.
+// one start, before every line, that this stop ended, so the conversation reads idle after it, and `inferred` says so.
 export const turnsOfLog = (text: string): TurnLog => {
   let started = 0, largest = 0, stoppedAt = 0
   const offsets: number[] = []
@@ -174,7 +176,7 @@ export const turnsOfLog = (text: string): TurnLog => {
     largest = Math.max(largest, at.size)
     stoppedAt = at.at
   })
-  return { started, stopped: offsets.filter(offset => offset < largest).length, stoppedAt, size: text.length }
+  return { started, stopped: offsets.filter(offset => offset < largest).length, stoppedAt, size: text.length, ...(offsets[0] === -1 ? { inferred: 1 as const } : {}) }
 }
 // A stop line's size and time when it is whole, of the grammar, and names a size no larger than its own offset.
 const stopAt = (line: string, offset: number, isWhole: boolean): { size: number; at: number } | undefined => {
@@ -183,13 +185,12 @@ const stopAt = (line: string, offset: number, isWhole: boolean): { size: number;
   const size = Number(found[1]), at = Number(found[2])
   return Number.isSafeInteger(size) && Number.isSafeInteger(at) && size <= offset ? { size, at } : undefined
 }
-// The place of the start line `S <token>` among the starts, counted as turnsOfLog counts them, the turn a first stop ended
-// included; undefined when it is not there.
+// The place of the start line `S <token>` among the start lines, without the turn a first stop with no start ended, which
+// a take sent before that stop landed could not count either (wakeStop adds it back); undefined when it is not there.
 export const startOrdinal = (text: string, token: string): number | undefined => {
   let count = 0, found: number | undefined
-  forEachLine(text, (line, offset, isWhole) => {
-    if (line === '') return
-    if (line.startsWith('E')) { if (count === 0 && stopAt(line, offset, isWhole) !== undefined) count = 1; return }
+  forEachLine(text, line => {
+    if (line === '' || line.startsWith('E')) return
     count += 1
     if (START_LINE.exec(line)?.[1] === token) { found = count; return true }
   })
@@ -216,7 +217,10 @@ const wakeStop = (state: MessageState, one: Message, now: number, turnsOfSession
   // only a turn number in the Stop's own input, or the app waiting for its Stop hook, closes that. Antigravity 2.35.2
   // started no turn during a slowed Stop in one live run, and its hook inputs carry no turn id.
   const turns = turnsOfSession(box.agent, box.session)
-  if (turns === undefined || turns.stopped <= 0 || turns.stopped !== Math.max(turns.started, box.busySeq ?? 0) || now - turns.stoppedAt < WAKE_IDLE_MS) return undefined
+  // A take's number counts start lines only, so a turn the log inferred from a first stop is added to it: a take sent while
+  // that stop had not landed yet still outnumbers it, and its turn holds the wake until its own Stop (codex_1043).
+  const busy = box.busySeq === undefined ? 0 : box.busySeq + (turns?.inferred ?? 0)
+  if (turns === undefined || turns.stopped <= 0 || turns.stopped !== Math.max(turns.started, busy) || now - turns.stoppedAt < WAKE_IDLE_MS) return undefined
   // One wake per Stop: a wake started since then has its turn to run.
   if (state.messages.some(other => other.to === one.to && other.wakeAfter !== undefined && other.wakeAfter >= turns.stopped)) return undefined
   // Only the message the next turn's hook takes: a wake for any other would start a turn that hands that one over instead.
