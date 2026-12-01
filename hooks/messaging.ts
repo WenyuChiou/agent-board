@@ -71,6 +71,8 @@ export type Message = {
   woke?: number
   wakeAfter?: number
   wake?: 'sent' | 'failed'
+  // The sidecar's code for a failed wake (SPAWN_FAILED, INVALID_CONVERSATION, TIMEOUT, EXIT_<n>), kept with the first report.
+  wakeError?: string
   // When the Codex desktop app first refused this message, with nothing sent, because it held the conversation (#557).
   // Later refusals keep it: from the open limit after it, the message is never handed out or begun, and is refused as not sent.
   heldSince?: number
@@ -276,9 +278,9 @@ export const senderLabel = (from: string): string => {
 // Hashed as JSON, which keeps a lone surrogate as an escape: as UTF-8 it would become U+FFFD and
 // two different texts would hash the same.
 export const textHash = (text: string): string => sha256(JSON.stringify(text))
-// What anyone but the receiver is shown of a message: no nonce or hash, and a reply without the
-// nonce its ACK line carries.
-export const shownMessage = ({ nonce, hash: _hash, framingNonce: _framingNonce, ref: _ref, surface: _surface, ...one }: Message): Omit<Message, 'nonce' | 'hash' | 'framingNonce' | 'ref' | 'surface'> => ({
+// What anyone but the receiver is shown of a message: no nonce or hash, no wake error code (#1609), and a reply without
+// the nonce its ACK line carries.
+export const shownMessage = ({ nonce, hash: _hash, framingNonce: _framingNonce, ref: _ref, surface: _surface, wakeError: _wakeError, ...one }: Message): Omit<Message, 'nonce' | 'hash' | 'framingNonce' | 'ref' | 'surface' | 'wakeError'> => ({
   ...one,
   reply: nonce !== '' && (one.reply === `ACK ${nonce}` || one.reply.startsWith(`ACK ${nonce} `)) ? one.reply.slice(`ACK ${nonce}`.length).trimStart() : one.reply,
 })

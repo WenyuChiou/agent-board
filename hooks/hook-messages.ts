@@ -192,6 +192,10 @@ export const markBusy = (state: MessageState, agent: string, session: string, se
 }
 // A message the board sent on the app's route that goes in at once; agy TUI runs no sidecar.
 const isWakeMessage = (one: Message): boolean => one.to.startsWith('antigravity:') && one.line === 'now' && one.surface === SURFACE_IDS.antigravityIde
+// A failed wake that never reached Antigravity: its executable never started, or there was no conversation to send to. After
+// a TIMEOUT or a non-zero exit agentapi ran, so the line may have reached it and started a turn (#1609).
+const UNSENT_WAKE_ERRORS: readonly string[] = ['SPAWN_FAILED', 'INVALID_CONVERSATION']
+const isUnsentWake = (one: Message): boolean => one.wake === 'failed' && UNSENT_WAKE_ERRORS.includes(one.wakeError ?? '')
 // Worked out from the message, so the board keeps no nonce of its own; the hash never leaves the board.
 const wakeNonce = (one: Message): string => sha256(`wake:${one.id}:${one.hash}`).slice(0, 16)
 // The nonce of the claim the wake looks ahead to; that claim is never saved.
@@ -207,15 +211,34 @@ const wakeStop = (state: MessageState, one: Message, now: number, turnsOfSession
   // started no turn during a slowed Stop in one live run, and its hook inputs carry no turn id.
   const turns = turnsOfSession(box.agent, box.session)
   if (turns === undefined || turns.stopped <= 0 || turns.stopped !== Math.max(turns.started, box.busySeq ?? 0) || now - turns.stoppedAt < WAKE_IDLE_MS) return undefined
-  // One wake per Stop: a wake started since then has its turn to run.
-  if (state.messages.some(other => other.to === one.to && other.wakeAfter !== undefined && other.wakeAfter >= turns.stopped)) return undefined
+  // One wake per Stop: a wake started since then has its turn to run. One that never reached Antigravity started no turn,
+  // so it holds no other message's wake; while its own message stays queued, the take order below still keeps that one
+  // first, and once it is dismissed the next message gets its own wake (#1609).
+  if (state.messages.some(other => other.to === one.to && other.wakeAfter !== undefined && other.wakeAfter >= turns.stopped && !isUnsentWake(other))) return undefined
   // Only the message the next turn's hook takes: a wake for any other would start a turn that hands that one over instead.
   return claimMessages(state, box, now, PROBE_NONCE).messages[0]?.id === one.id ? turns.stopped : undefined
 }
-// What a card says of a queued message's wake: the sidecar's report, a start with no report yet, or, while no sidecar
-// polls, that the message waits for the next turn.
-export const shownWake = (one: Message, isOn?: boolean): 'sent' | 'failed' | 'started' | 'off' | undefined =>
-  one.status !== 'queued' || !isWakeMessage(one) ? undefined : one.wake ?? (one.woke !== undefined ? 'started' : isOn === false ? 'off' : undefined)
+// The queued messages an earlier wake that may have reached Antigravity (sent, started, or failed after agentapi ran) keeps
+// from a wake of their own until that turn's Stop, as wakeStop's one wake per Stop does, so they wait for the conversation's
+// next turn (#1609); a turn log that cannot be read holds them too, as it holds a wake. Only the board sends on the wake
+// route and it keeps one open message per session (PAIR_OPEN_CAP), so the earlier wake's message is no longer queued.
+export const heldWakes = (state: MessageState, now: number, turnsOfSession: TurnsOfSession): ReadonlySet<string> => {
+  const held = new Set<string>()
+  for (const one of state.messages) {
+    if (one.status !== 'queued' || one.woke !== undefined || !isWakeMessage(one)) continue
+    const holding = state.messages.filter(other => other !== one && other.to === one.to && other.wakeAfter !== undefined && !isUnsentWake(other))
+    if (holding.length === 0) continue
+    const box = state.mailboxes?.find(mailbox => mailbox.id === one.target && mailbox.surface === one.surface && mailbox.expires > now)
+    if (box === undefined) continue
+    const turns = turnsOfSession(box.agent, box.session)
+    if (turns === undefined || holding.some(other => (other.wakeAfter ?? 0) >= turns.stopped)) held.add(one.id)
+  }
+  return held
+}
+// What a card says of a queued message's wake: the sidecar's report, a start with no report yet, that a failed wake holds
+// it (heldWakes), or, while no sidecar polls, that the message waits for the next turn.
+export const shownWake = (one: Message, isOn?: boolean, isHeld = false): 'sent' | 'failed' | 'started' | 'off' | 'held' | undefined =>
+  one.status !== 'queued' || !isWakeMessage(one) ? undefined : one.wake ?? (one.woke !== undefined ? 'started' : isOn === false ? 'off' : isHeld ? 'held' : undefined)
 // The sidecar's three calls. A refusal is an ok answer with a code, since the sidecar reads any other answer as a board error.
 export const wakeAction = (state: MessageState, action: string, body: Record<string, unknown>, now: number, turnsOfSession: TurnsOfSession): { state: MessageState; result: object } => {
   if (action === 'wake-poll') {
@@ -240,5 +263,5 @@ export const wakeAction = (state: MessageState, action: string, body: Record<str
   }
   if (one?.woke === undefined) return { state, result: { ok: false, code: 'NOT_STARTED' } }
   // A repeated report is the same report, and a later one never changes the first. Its time stays: the hook may have claimed it since.
-  return one.wake !== undefined ? { state, result: { ok: true } } : marked(one, { wake: body.status as 'sent' | 'failed' })
+  return one.wake !== undefined ? { state, result: { ok: true } } : marked(one, { wake: body.status as 'sent' | 'failed', ...(body.status === 'failed' && typeof body.error === 'string' ? { wakeError: body.error } : {}) })
 }
