@@ -104,7 +104,7 @@ import { isQuickAdd, parseQuickAdd, quickAddWords } from './quick'
 import type { Lang, Strings } from './i18n'
 import { RULE_ID, RULES } from './rule'
 import { chosenLang, langOf, plainReadReason, plainReason, resolveLang, STRINGS } from './strings'
-import { answerTurns, applyDigest, applyLateDigest, clearBackgroundJobs, cleanHandoff, finishBackgroundJob, isPersonsAnswer, isWork, lastQuestion, markAsked, needsRefresh, noteChatReply, parseDigest, replyData, requestData, settleBoardAnswer, settleChatReply, startBackgroundJob, closeToolQuestions, clearApproval, closeApproval, retainApproval, markApproval, raiseApproval, toolQuestions, turnTools } from './digest'
+import { answerTurns, applyDigest, applyLateDigest, clearBackgroundJobs, cleanHandoff, finishBackgroundJob, isPersonsAnswer, isWork, lastQuestion, markAsked, needsRefresh, noteChatReply, parseDigest, replyData, requestData, settleBoardAnswer, settleChatReply, startBackgroundJob, closeToolQuestions, clearApproval, closeApproval, retainApproval, markApproval, raiseApproval, toolQuestions, turnTools, withReplyQuestion } from './digest'
 import type { Digest } from './digest'
 import { isNodeSupported, isOwnBoard, isSetupState,isWindowsHost, nodeVersionOf, openclawPrinted, openclawSavedBy, openclawTooOld, psQuote, setupLines, setupProblemText, setupSeed } from './connect'
 import type { SetupProblem } from './connect'
@@ -2377,13 +2377,10 @@ const summarize = async (
   }
   // A late reply with only a question has no work to fold after the newer prompt answered it.
   if (isQuestionDropped && digest.done === '' && digest.next === '') return null
-  if (digest.ask === '' && question !== null) {
-    digest.ask = clip(question, 48)
-    digest.why = question
-  }
-  if (digest.done === '' && digest.next === '' && digest.ask === '' && mirror.source !== 'turns' && (mirror.backgroundJobs ?? 0) === 0) return null
+  const joined = withReplyQuestion(digest, question)
+  if (joined.done === '' && joined.next === '' && joined.ask === '' && mirror.source !== 'turns' && (mirror.backgroundJobs ?? 0) === 0) return null
 
-  return { digest, now: await $.clock.now(), s }
+  return { digest: joined, now: await $.clock.now(), s }
 }
 
 // A turn of this session, which keeps no Task list.

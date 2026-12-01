@@ -2188,6 +2188,7 @@
     "tests/grok-stop-hold-faults.test.mjs": 31000,
     "tests/grok-stop-hold-gate.test.mjs": 6000,
     "tests/grok-stop-hold.test.mjs": 28000,
+    "tests/guessed-choices.test.mjs": 271,
     "tests/hook-declarations.test.mjs": 3560,
     "tests/host-upgrade.test.mjs": 36345,
     "tests/legacy-connect.test.mjs": 33475,

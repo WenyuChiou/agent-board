@@ -174,8 +174,9 @@ export const renderAutoBlock = (mirror: ProgressMirror, s: Strings = ZH_TW, pare
       // Only the task's own list (#1277), and only when its kind is `choose` or not set: the line
       // carries no kind, so a confirm with a list would read as a choice on another board. A list
       // the board refuses is written as an empty one whatever the kind, which every reader shows
-      // with the reply box only.
-      const listed = native === '' && task.waiting === 'you' && (task.options ?? []).length > 0 ? optionsComment(task.options) || NO_OPTIONS : ''
+      // with the reply box only. An explicitly empty list is refused too: without the line, a
+      // reader without the mirror would guess the choices from the words.
+      const listed = native === '' && task.waiting === 'you' && ((task.options ?? []).length > 0 || task.optionsRefused === true) ? optionsComment(task.options) || NO_OPTIONS : ''
       const options = listed === NO_OPTIONS || offersList(task.ask) ? listed : ''
       return [`- [${markOf(task)}] ${stepWords(task, s)}`, ...(token === '' ? [] : [`<!-- question=${token} -->`]), ...(native === '' ? [] : [native]), ...(options === '' ? [] : [options])]
     }),
