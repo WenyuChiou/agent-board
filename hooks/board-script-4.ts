@@ -236,7 +236,7 @@ export const LINES = [
 "var fallbackMessageLine = (view, row, s, o) => {",
 "  if (o.messaging === undefined)",
 "    return null;",
-"  const shown = latestMessage(o.messaging.messages, row.agent, row.nativeSession, row.questionId);",
+"  const shown = latestMessage(o.messaging.messages, row.agent, row.nativeSession);",
 "  const rowMessage = latestRowMessage(o.messaging.messages, row);",
 "  if (rowMessage === undefined || rowMessage.id === shown?.id)",
 "    return null;",

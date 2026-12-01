@@ -273,7 +273,7 @@ const messageLine = (view: View, item: Messaged, s: Strings, o: BoardOptions): s
 
 const fallbackMessageLine = (view: View, row: TaskRow, s: Strings, o: BoardOptions): string | null => {
   if (o.messaging === undefined) return null
-  const shown = latestMessage(o.messaging.messages, row.agent, row.nativeSession, row.questionId)
+  const shown = latestMessage(o.messaging.messages, row.agent, row.nativeSession)
   const rowMessage = latestRowMessage(o.messaging.messages, row)
   if (rowMessage === undefined || rowMessage.id === shown?.id) return null
   const status = formatMessageStatus(rowMessage, view.now, s, row.at)
