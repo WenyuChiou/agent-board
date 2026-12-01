@@ -953,6 +953,23 @@ test("agy hold gives an answer back to the queue when agy's log says the turn wa
   assert.equal(srv.storeState().messages.find(one => one.id === 'msg-at-log').status, 'queued')
 }))
 
+test('agy hold sees a cancel at the end of a log that grew by more than the part it reads', () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  const srv = await f.startStandInServer(100)
+  const pending = f.spawnAsync('StopWait', {}, { deadlineMs: 9000 })
+  await waitFor(() => srv.pingHolds.some(one => one !== undefined))
+  // agy logs more than 1 MiB of other work during the hold, then the cancel.
+  for (let i = 0; i < 12; i++) f.logLine(`synthetic busy line ${i} ${'x'.repeat(100_000)}`)
+  f.cancelInLog()
+  await new Promise(done => setTimeout(done, 100))
+  srv.queueReply('msg-after-busy-log', 'Blue after a busy log')
+  const res = await pending
+  assert.equal(res.status, 0, res.stderr)
+  assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
+  assert.equal(srv.storeState().messages.find(one => one.id === 'msg-after-busy-log').status, 'queued')
+}))
+
 test("agy hold ends once agy's log says the person sent their own text into the turn (alt+m), so a later answer waits for the next turn", () => fixture('antigravity-cli', async f => {
   f.say('Blue or green?')
   f.writeWaitingBlock()
