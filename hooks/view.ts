@@ -964,17 +964,24 @@ export const buildView = (
   ]
   const observed = questions === undefined ? null : observe(questions, observeProjects, mine, answered, now, false, 'preview', proofs ?? { retired: [], consumed: [] }, pending, [], frozen)
   const scopeOf = questionScopes(projects, mine, observed?.ledger ?? questions)
-  // A question one block of a twin pair has ticked done was answered in that session: no block of
-  // the pair keeps a card for it, not even a kept copy of a step its block has since dropped (#1829).
-  const twinAnswered = new Map<string, Set<string>>()
+  // A question one block of a twin pair has ticked done was answered in that session, when that block
+  // was written after the question was first seen: no block of the pair keeps a card for it, not even
+  // a kept copy of a step its block has since dropped (#1829). An older tick answers no later ask.
+  const twinAnswered = new Map<string, Map<string, number>>()
   for (const [winner, losers] of twinsByWinner) {
     const winnerProject = winnerProjects.get(winner)
     if (winnerProject === undefined) continue
     const pair = [{ project: winnerProject, task: winner }, ...losers]
-    const done = new Set(pair.flatMap(({ task }) => task.steps.filter(step => step.status === 'done').flatMap(step => {
-      const parts = splitNote(step.text)
-      return askWords(parts.text, parts.note, task.auto?.source === 'turns')
-    })))
+    const done = new Map<string, number>()
+    for (const { task } of pair) {
+      const at = task.auto?.updated
+      if (at === undefined || !Number.isFinite(at)) continue
+      for (const step of task.steps) {
+        if (step.status !== 'done') continue
+        const parts = splitNote(step.text)
+        for (const words of askWords(parts.text, parts.note, task.auto?.source === 'turns')) done.set(words, Math.max(done.get(words) ?? at, at))
+      }
+    }
     if (done.size === 0) continue
     for (const { project, task } of pair) {
       if (task.auto === null) continue
@@ -1596,7 +1603,7 @@ export const buildView = (
   const runSessions = new Set(projects.flatMap(project => project.tasks.flatMap(task => task.auto?.isRun === true ? [sessionIdentity(task.auto)] : [])).filter(identity => identity !== null))
   const starterOf = startersOf(projects)
   for (const record of observed?.ledger.records ?? []) {
-    if (!record.isUnresolved || record.source === undefined || onShelf.has(record.id) || shownQuestions.has(record.id) || foldedScopes.has(record.scope) || repliedQuestions.has(record.id) || recordWords(record).some(words => twinAnswered.get(record.scope)?.has(words))) continue
+    if (!record.isUnresolved || record.source === undefined || onShelf.has(record.id) || shownQuestions.has(record.id) || foldedScopes.has(record.scope) || repliedQuestions.has(record.id) || recordWords(record).some(words => (twinAnswered.get(record.scope)?.get(words) ?? -Infinity) >= record.firstObserved)) continue
     const source = record.source
     const saved = source.kind === 'block' ? sourceSnapshot(source.data) : null
     let agent = source.agent

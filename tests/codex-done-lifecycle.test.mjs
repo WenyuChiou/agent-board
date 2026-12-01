@@ -742,6 +742,20 @@ test('one turn asking in the skill report and in the hooks\' turn block shows on
         assert.deepEqual(cardsOf(buildView(parseProgress(text), [], null, now, 0, {}, s, [], {}, after)).map(card => card.text), [], `${name}: ${phase}`)
       }
 
+      // An older tick answers no later ask: the skill report ticked the question before the hooks
+      // asked it again, so the ask keeps its card after the hooks drop the step.
+      const askedAgain = progress(
+        local('done', at(600_000), ['- [x] Open the board', `- [x] ${question}`]),
+        turns('waiting', at(60_000), [`- [?] ${turnLine}`]),
+      )
+      const droppedAgain = progress(
+        local('done', at(600_000), ['- [x] Open the board', `- [x] ${question}`]),
+        turns('done', at(10_000), ['- [x] Chose Blue']),
+      )
+      let again = observeQuestions(emptyQuestions(), parseProgress(askedAgain), null, [], now - 50_000, true, 'writer:0').ledger
+      again = observeQuestions(again, parseProgress(droppedAgain), null, [], now - 5_000, true, 'writer:1').ledger
+      assert.equal(cardsOf(buildView(parseProgress(droppedAgain), [], null, now, 0, {}, s, [], {}, again)).length, 1, `${name}: asked again after an older tick`)
+
       // The hide: Answered, hide on the one card takes the question off the board.
       const hidden = buildView(parseProgress(asking), [], null, now, 0, {}, s, [cards[0].hideKey], {}, ledger)
       assert.deepEqual(cardsOf(hidden).map(card => card.text), [], `${name}: hidden`)
