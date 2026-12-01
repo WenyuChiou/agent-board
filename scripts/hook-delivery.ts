@@ -376,7 +376,10 @@ export const runStopWait = async (hookDeadline: number, io: StopWaitIo): Promise
       // Each step runs only if the end still fits after its longest run (stopWaitStep), so the end below always has its time.
       let step = stopWaitStep(iter, false, io.now(), hookDeadline)
       if (step.do === 'look') {
-        if (!io.hasQuestion() || !await io.look()) break
+        // Reading the question takes time no step budgets (a large progress.md), so the rule is read again after it.
+        if (!io.hasQuestion()) break
+        step = stopWaitStep(iter, false, io.now(), hookDeadline)
+        if (step.do !== 'look' || !await io.look()) break
         step = stopWaitStep(iter, true, io.now(), hookDeadline)
       }
       if (step.do !== 'poll') break
