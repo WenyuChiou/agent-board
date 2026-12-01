@@ -228,12 +228,11 @@ test('grok hold ends when Grok is gone and its hook worker lives', () => fixture
   assert.equal(board.one('m-gone').status, 'queued')
 }))
 
-// Ends a stand-in Grok from inside the board's handling and waits (briefly, the board's reply held) until it is gone, so the
-// hook, which reads the reply well inside its 150 ms wait, finds Grok ended.
-const endNow = child => {
-  child.kill('SIGKILL')
-  for (const until = Date.now() + 80; Date.now() < until;) { try { process.kill(child.pid, 0) } catch { return } }
-}
+// Ends a stand-in Grok from inside the board's handling, the board's reply held until this test process has reaped it, so the
+// hook, which reads the reply well inside its 150 ms wait, finds Grok ended. The stand-in is this process's child: killed but
+// not yet reaped it is a zombie that still answers signal 0, and this process reaps only from its event loop, so a wait that
+// spins here never sees it end, and on a busy machine the hook could read the reply before the reaping and find Grok alive (#2093).
+const endNow = child => killed(child)
 
 // Waits for the hook worker to log that it gave a claim back because its Grok had gone (the run itself ends with Grok).
 const goneLogged = async f => {
@@ -249,7 +248,7 @@ test('grok hold whose Grok exits while the board hands it an answer gives the cl
   // stopped waiting for is the deferred case, given back anyway).
   let hold
   const board = await f.startBoard({
-    beforeReply: (action, result) => { if (action === 'mailbox-turn' && result?.message) endNow(hold.child) },
+    beforeReply: (action, result) => action === 'mailbox-turn' && result?.message ? endNow(hold.child) : undefined,
   })
   const real = { AGENT_BOARD_TEST_PROCESS_TABLE: '' }
   hold = f.run('StopHold', {}, 15000, real, { grok: true })
@@ -270,7 +269,7 @@ test('grok run with no window whose Grok exits while the board hands it an answe
   f.openWindow(null)
   let run
   const board = await f.startBoard({
-    beforeReply: (action, result) => { if (action === 'mailbox-turn' && result?.message) endNow(run.child) },
+    beforeReply: (action, result) => action === 'mailbox-turn' && result?.message ? endNow(run.child) : undefined,
   })
   board.queue('m-headless-gone', 'Taken as the run left')
   // A `-p` run is not on Grok's window list: a stand-in Grok that is not listed starts the hook's shell, and exits mid-take.
