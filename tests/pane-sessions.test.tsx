@@ -1905,7 +1905,8 @@ test('without a Task list, a turn that changed something is summed up into steps
   const written = world.files.get(FILE) ?? ''
   expect(written).toContain('source=turns')
   expect(written).toContain('### 幫 API 加上限流\n> 等你回覆')
-  expect(written).toContain('> 背景：公開端點被刷爆，要擋掉濫用\n- [x] 加好限流中介層\n- [?] 每把金鑰的上限 — 一分鐘 100 還是 300？\n- [ ] 寫限流測試\n')
+  // The summed-up question carries its own revision line (#2106).
+  expect(written).toMatch(/> 背景：公開端點被刷爆，要擋掉濫用\n- \[x\] 加好限流中介層\n- \[\?\] 每把金鑰的上限 — 一分鐘 100 還是 300？\n<!-- question=[0-9a-f]{64}:[1-9]\d* -->\n- \[ \] 寫限流測試\n/)
   expect(seen.notified).toContain('需要你：每把金鑰的上限')
 
   // The reply leaves the question open until the next turn reports what it did.
@@ -1919,7 +1920,8 @@ test('without a Task list, a turn that changed something is summed up into steps
   await clock.advance(10)
   const after = world.files.get(FILE) ?? ''
   expect(after).toContain('state=done')
-  expect(after).toContain('- [x] 加好限流中介層\n- [x] 每把金鑰的上限 — 一分鐘 100 還是 300？\n- [x] 寫好限流測試\n')
+  // The answered question keeps its revision line, which tells a later asking of the same words apart (#2106).
+  expect(after).toMatch(/- \[x\] 加好限流中介層\n- \[x\] 每把金鑰的上限 — 一分鐘 100 還是 300？\n<!-- question=[0-9a-f]{64}:[1-9]\d* -->\n- \[x\] 寫好限流測試\n/)
   expect(world.messageReads).toBe(1)
 
   // Claude starting a real list replaces the summed-up steps.
