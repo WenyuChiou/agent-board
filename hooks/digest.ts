@@ -306,8 +306,12 @@ export const applyDigest = (mirror: ProgressMirror, given: Digest, now: number, 
     return `t${seq}`
   }
   const finished = digest.done === '' ? done : [...done, task(id(), digest.done, 'completed', null)]
+  // The ask step is a new producer ask with a revision of its own, as markAsked gives one:
+  // a later digest asking the same words, even under a reused id, is told apart from it,
+  // so a press on this question's card never answers that one (#2106).
+  const asked = digest.ask === '' ? undefined : renewQuestion(task(id(), digest.ask, 'in_progress', digest.why || digest.ask), mirror.questionSequence)
   const open = [
-    ...(digest.ask === '' ? [] : [task(id(), digest.ask, 'in_progress', digest.why || digest.ask)]),
+    ...(asked === undefined ? [] : [asked]),
     ...(digest.next === '' || digest.next === digest.ask ? [] : [{ ...task(hasBackgroundJob && given.next === '' ? 'background' : id(), digest.next, digest.handoffTo ? 'completed' : 'pending', null), ...(digest.handoffTo ? { handoffTo: digest.handoffTo } : {}) }]),
   ]
 
@@ -320,6 +324,7 @@ export const applyDigest = (mirror: ProgressMirror, given: Digest, now: number, 
     // The ask step's guessed choices are read from its own shown words, never from the reply
     // the summary came from: a summarizer's different question carries no list from the reply.
     tasks: [...finished.slice(-KEEP_DONE), ...open.map(step => stampGuessed(step))],
+    ...(asked === undefined ? {} : { questionSequence: asked.questionRevision }),
     autoAsk: null,
     updated: now,
   }

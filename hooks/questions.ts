@@ -918,6 +918,8 @@ export const observeQuestions = (
   // If the ledger was removed, never reuse an id still held by an acknowledgement.
   const acknowledged = answered.filter(key => /^question:[a-f0-9]{64}:\d+$/.test(key)).map(key => Number(key.slice(key.lastIndexOf(':') + 1)) + 1).filter(Number.isSafeInteger)
   let next = acknowledged.reduce((latest, value) => Math.max(latest, value), ledger.next)
+  // The askings each scope's sources hold on this pass.
+  const askedNow = new Set(seen.filter(row => row.producer !== '').map(row => partsKey2(row.scope, row.producer)))
   for (const alike of groups.values()) {
     const first = alike[0]
     if (first === undefined) continue
@@ -934,7 +936,10 @@ export const observeQuestions = (
       if (row.producer !== '') {
         const owner = row.producer.split(':')[0]
         for (const old of byScope.get(row.scope) ?? []) {
-          if (old.scope === row.scope && old.producer?.split(':')[0] === owner && (old.producer !== row.producer || old.words !== words)) {
+          // An older asking of the same words, by a step no longer in its source, is the question this one replaced
+          // (a summed-up turn asks under a new step id each time): it closes, so its card cannot answer this one (#2106).
+          const isReplaced = old.producer !== undefined && old.producer !== '' && old.producer !== row.producer && old.words === words && !askedNow.has(partsKey2(row.scope, old.producer))
+          if (old.scope === row.scope && (isReplaced || old.producer?.split(':')[0] === owner && (old.producer !== row.producer || old.words !== words))) {
             old.isPresent = false
             old.isWaiting = false
             old.isUnresolved = false
