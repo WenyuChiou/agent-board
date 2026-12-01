@@ -758,12 +758,14 @@ test('agy hold near the hook deadline stops waiting while it still has time to s
   })
   const res = await f.spawnAsync('StopWait', {}, { deadline, stdinAt })
   assert.equal(res.status, 0, res.stderr)
-  // The case holds only if the hold started and its wait reached its fifth round. The times are read from the hold's first
-  // look as the board saw it, not from when the hook was spawned: its fourth poll in the wait was done before the cap.
+  // The case holds only if the hold started and its wait reached its fifth round. The hold's first word must reach the board
+  // by `loopAt`, so its wait starts there: a wait that starts later can reach the cap before its fifth round and would pass
+  // without ever reaching the step this test is about. Its fourth poll in the wait was then done before the cap.
   assert.ok(firstLookAt !== null, `no hold: ${srv.pingCount} looks at the board, ${srv.mailboxTurnCalls.length} at the mailbox`)
+  assert.ok(firstLookAt <= loopAt, `hold's first look at ${firstLookAt - loopAt} ms from loopAt`)
   assert.ok(endAt !== null)
   const waitPolls = srv.mailboxTurnCalls.filter(one => one.at > firstLookAt && one.at < endAt)
-  assert.ok(waitPolls.length >= 4 && waitPolls[3].at < deadline - 1000, `fourth poll in the wait at ${waitPolls[3] === undefined ? 'none' : waitPolls[3].at - (deadline - 1000)} ms from the cap, the hold's first look at ${firstLookAt - loopAt} ms from loopAt`)
+  assert.ok(waitPolls.length >= 4 && waitPolls[3].at < deadline - 1000, `fourth poll in the wait at ${waitPolls[3] === undefined ? 'none' : waitPolls[3].at - (deadline - 1000)} ms from the cap`)
   // The fifth round ended the wait instead of looking: the board heard the page check, the hold's first word and its last.
   assert.equal(srv.pingCount, 3, 'no look at the board in the wait')
   assert.equal(srv.pingEnds.filter(one => one === '1').length, 1)
