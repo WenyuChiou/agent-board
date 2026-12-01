@@ -277,14 +277,16 @@ const NO_ASK = { ask: null, options: [], command: null, link: null }
 // the reply box instead of being guessed from the words, and the refusal is dropped with the
 // wait, so a later ask starts fresh.
 // A carried question (`markAsked` put it in a reused step's note) keeps its mark while the step
-// waits with a note. With no offered list of its own, its shown line's binding is compared with
+// waits (on the person or on a run) with a note. With no offered list of its own, its shown line's binding is compared with
 // the one its own words give, on every stamp: when they differ, the row is refused, so no
 // surface offers the subject's list for it, whatever the agent later sends (#2105).
 export const stampGuessed = (task: ProgressMirrorTask): ProgressMirrorTask => {
   const { guessed: _old, optionsRefused: _refused, carried: _carried, lineRefused: _lineRefused, ...kept } = task
-  if (task.waiting !== 'you' || task.native !== undefined) return kept
   const note = task.why ?? ''
-  const marked = task.carried === true && note !== '' ? { ...kept, carried: true } : kept
+  // The mark lasts while the step waits on anything and keeps its note, so a wait on a run
+  // that comes back to the person still compares the line (#2105).
+  const marked = task.carried === true && task.waiting !== null && task.native === undefined && note !== '' ? { ...kept, carried: true } : kept
+  if (task.waiting !== 'you' || task.native !== undefined) return marked
   const token = questionToken(task)
   const refused = { producer: token, subject: task.subject, note, options: [] }
   if (task.optionsRefused === true) return { ...marked, optionsRefused: true, guessed: refused }

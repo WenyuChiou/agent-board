@@ -818,3 +818,18 @@ test('closing questions that need no refusal keep what they show, and the carry 
     shows(update(ended, { waiting: 'you', why: 'Redis or Memcached?' }), 'choose', ['Postgres', 'SQLite'], `${where} wait note`)
   }
 })
+
+test('a carried question keeps its mark through a wait on a run (#2105)', () => {
+  // Row 39 (review round 1): a wait on a run keeps the note, so the mark stays with it,
+  // and the wait that comes back to the person compares the line again.
+  const a = closedOn('MySQL or MariaDB?')
+  const run = update(a, { waiting: 'run' })
+  assert.equal(taskOf(run).carried, true)
+  const back = update(run, { waiting: 'you' })
+  isLineRefused(back, 'back')
+  shows(back, 'reply', [], 'back')
+  // With the note cleared on the way, the carry ends as row 12 says.
+  const bare = update(update(a, { waiting: 'run', why: null }), { waiting: 'you' })
+  assert.equal(taskOf(bare).carried, undefined)
+  shows(bare, 'choose', ['Postgres', 'SQLite'], 'bare')
+})
