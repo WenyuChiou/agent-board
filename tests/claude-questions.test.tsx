@@ -1,4 +1,4 @@
-import { EN, FILE, SESSION, buildView, engineBeneath, expect, parseProgress, serveModel, start, test, type World } from './pane-helpers'
+import { EN, FILE, SESSION, buildView, engineBeneath, expect, parseProgress, serveModel, start, test, type Engine, type On, type ProgressMirror, type World } from './pane-helpers'
 import { boardText } from '../hooks/board'
 import { emptyQuestions, observeQuestions, parseQuestions, questionsJson } from '../hooks/questions'
 import { closeApproval, markApproval } from '../hooks/digest'
@@ -27,6 +27,72 @@ test('a Claude Code turn that ends on a question shows it in Needs you without T
   visibleQuestion(world, 'Blue or green?')
   expect(world.files.get(FILE) ?? '').toContain('- [x] Checked the palette and updated colors')
   expect(world.messageReads ?? 0).toBe(0)
+})
+
+// The Claude desktop app's Code tab starts its sessions with isInteractive: false, as a `claude -p` run does,
+// and its plan tool is the app's own task list, not TaskCreate (#1833, found in the 0.25.1 sitting).
+const CODE_TAB_PLAN = 'mcp__ccd_turn__update_plan'
+
+const codeTabTurn = async ($: Engine, on: On, surface: 'desktop' | null): Promise<void> => {
+  on('tool.call', { tool: CODE_TAB_PLAN }, () => ({ result: 'Plan shown (2 steps).' }))
+  await $.session.start({ cwd: '/work/persona_framework', surface, isInteractive: false })
+  await $.turn.start({ text: 'Keep a two-step plan with your plan tool, then end with: Blue or green?', turnId: 't1' })
+  await $.tool.call({ tool: CODE_TAB_PLAN, items: [{ content: 'Check the palette', status: 'in_progress' }, { content: 'Ask about colors', status: 'pending' }] })
+  await $.tool.call({ tool: CODE_TAB_PLAN, advance: true })
+  await $.turn.complete({ answer: 'Checked the palette. Blue or green?', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
+}
+
+test('a turn with no Task list that ends on a question writes its block', async ($, on) => {
+  // A Code tab session that says it is on the desktop surface when it starts.
+  const world: World = { ...worldOf(), surfaces: ['desktop'] }
+  const clock = engineBeneath(on, world)
+  await codeTabTurn($, on, 'desktop')
+  await clock.advance(10)
+  expect((world.store?.[`mirror:${SESSION}`] as ProgressMirror).isRun).not.toBe(true)
+  expect(world.files.get(FILE) ?? '').toContain('- [?] Blue or green?')
+  visibleQuestion(world, 'Blue or green?')
+})
+
+test('a Code tab session whose desktop surface shows only in its surface list still writes its question block (#1833)', async ($, on) => {
+  // session.start names no surface; the session's surface list says desktop.
+  const world: World = { ...worldOf(), surfaces: ['desktop'] }
+  const clock = engineBeneath(on, world)
+  await codeTabTurn($, on, null)
+  await clock.advance(10)
+  expect((world.store?.[`mirror:${SESSION}`] as ProgressMirror).isRun).not.toBe(true)
+  expect(world.files.get(FILE) ?? '').toContain('- [?] Blue or green?')
+  visibleQuestion(world, 'Blue or green?')
+})
+
+test('a Code tab session whose desktop surface shows only after its first turn writes its block at the next turn end (#1833)', async ($, on) => {
+  const world: World = { ...worldOf(), surfaces: [] }
+  const clock = engineBeneath(on, world)
+  on('tool.call', { tool: CODE_TAB_PLAN }, () => ({ result: 'Plan shown (2 steps).' }))
+  await $.session.start({ cwd: '/work/persona_framework', surface: null, isInteractive: false })
+  await $.turn.start({ text: 'Keep a two-step plan with your plan tool', turnId: 't0' })
+  await $.tool.call({ tool: CODE_TAB_PLAN, items: [{ content: 'Check the palette', status: 'in_progress' }] })
+  await $.tool.call({ tool: CODE_TAB_PLAN, advance: true })
+  await $.turn.complete({ answer: 'Checked the palette.', durationMs: 1, isAborted: false, turnId: 't0', reason: 'answer' })
+  await clock.advance(10)
+  expect(world.files.get(FILE) ?? '').toBe('')
+  // The Code tab's pane attaches; the next turn ends on a question.
+  world.surfaces = ['desktop']
+  await $.turn.start({ text: 'Now ask me about colors', turnId: 't1' })
+  await $.tool.call({ tool: CODE_TAB_PLAN, items: [{ content: 'Ask about colors', status: 'in_progress' }] })
+  await $.tool.call({ tool: CODE_TAB_PLAN, advance: true })
+  await $.turn.complete({ answer: 'Blue or green?', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
+  await clock.advance(10)
+  expect((world.store?.[`mirror:${SESSION}`] as ProgressMirror).isRun).not.toBe(true)
+  expect(world.files.get(FILE) ?? '').toContain('- [?] Blue or green?')
+})
+
+test('a -p run with no desktop surface still writes no block, though its turn ends on a question (#1833 guard)', async ($, on) => {
+  const world: World = { ...worldOf(), surfaces: ['terminal'] }
+  const clock = engineBeneath(on, world)
+  await codeTabTurn($, on, null)
+  await clock.advance(10)
+  expect((world.store?.[`mirror:${SESSION}`] as ProgressMirror).isRun).toBe(true)
+  expect(world.files.get(FILE) ?? '').toBe('')
 })
 
 test('a default Claude Code turn reports steps before returning without Task tools or history', async ($, on) => {
