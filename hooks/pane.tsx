@@ -107,10 +107,19 @@ export type PaneModel = {
   barStyle?: BarStyle
   // The messages the board sent, from the page's message store as the last look read it (#232); absent with no store.
   messages?: readonly (StatusMessage & Pick<Message, 'to'>)[]
+  // The clock at this draw, which times those messages; the view's own time when absent.
+  messagesAt?: number
+  // This pane's own session, as the board addresses it, for the status line on its card (#232); absent with none.
+  ownSession?: { agent: string; session: string }
   s: Strings
 }
 
 export type PressResult = ProgressPressResult
+
+// A path (a slash or backslash inside a word, or a drive) or a machine id (eight hex digits or more, a long word of
+// letters and digits, or a long capitalised word joined by - or _), which no pane line may show (#232).
+export const hasMachineWords = (text: string): boolean =>
+  /[\\/]|\b[A-Za-z]:|\b[0-9a-f]{8,}\b|\b(?=[\w-]*\d)(?=[\w-]*[A-Za-z])[\w-]{8,}\b|\b[A-Z0-9]+(?:[-_][A-Z0-9]+){2,}\b/i.test(text)
 
 // Action keys use `${card.key}::verb`, so results follow a card through redraws.
 export const pressTarget = (view: View, button: string, s: Strings = ZH_TW): { key: string; revision: string; label: string } => {
@@ -235,17 +244,21 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
   const spacer = () => <Box flexGrow={1} />
 
   // The status of the last message the board sent to a session, or of the answer to a question, in the words the
-  // terminal board and the page use (#232, plan-0.26.0.md B4): read from the stored receipt alone, with no id or path.
+  // terminal board and the page use (#232, plan-0.26.0.md B4): read from the stored receipt alone, timed by the clock at
+  // this draw (the view's own time moves only on its tick, so a message past its 20 s would still read Queued).
   // A kept question shows only the answer sent to it, as the terminal board's does: its session has moved on.
+  // A Read line carries the session's reply, which may name a file or an id: the pane then says Read alone.
   const statusTone: Readonly<Record<StatusTone, string>> = { wait: palette.muted, done: palette.done, alert: palette.alert }
   const messageLine = (item: { agent: string; nativeSession?: string; at?: number; questionId?: string; ageStage?: WaitingItem['ageStage'] }, indent = 0) => {
     if (model.messages === undefined || model.messages.length === 0) return null
     const isKept = item.ageStage === 'reminder' || item.ageStage === 'older'
     const one = latestMessage(model.messages, item.agent, isKept ? undefined : item.nativeSession, item.questionId)
-    const status = one === undefined ? null : messageStatus(one, view.now, s, item.at)
-    return status === null ? null : (
+    const status = one === undefined ? null : messageStatus(one, model.messagesAt ?? view.now, s, item.at)
+    if (status === null) return null
+    const line = status.state === 'read' && hasMachineWords(status.line) ? s.statusRead('') : status.line
+    return (
       <Box paddingLeft={indent}>
-        <Text color={statusTone[status.tone]} wrap="wrap">{status.line}</Text>
+        <Text color={statusTone[status.tone]} wrap="wrap">{line}</Text>
       </Box>
     )
   }
@@ -773,6 +786,7 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
         <Text color={current.tone === 'quiet' ? palette.muted : color(current.tone)} wrap="wrap">
           {current.status}
         </Text>
+        {model.ownSession !== undefined && messageLine({ agent: model.ownSession.agent, nativeSession: model.ownSession.session })}
         {repliedQuestions('mine')}
         {current.runs !== undefined && muted(current.runs, 'truncate-end')}
         {showAll ? (

@@ -1274,6 +1274,12 @@ const storedMessages = async ($: EngineInterface, now: number): Promise<PaneMode
   try { return queuedMessagingOf(text, now).messages } catch { return undefined }
 }
 
+// This pane's own session as the board addresses it, as its own questions carry it (view.ts), for its card's status line.
+const ownSessionOf = async ($: EngineInterface): Promise<Pick<PaneModel, 'ownSession'>> => {
+  const own = await read($, mine)
+  return own === null || own.sessionId === '' ? {} : { ownSession: { agent: own.agent ?? '', session: own.sessionId } }
+}
+
 // Re-reads the file only when its mtime or size moved, so the 2s timer is a stat. Only the 2s
 // timer (`canReplace`) takes a held poll's place: the polls the write queue runs return at once,
 // as before, so no write waits behind a second held read.
@@ -5048,6 +5054,8 @@ export const register: Register = (on, options) => {
       palette,
       barStyle: await read($, barStyle),
       messages: await storedMessages($, view.now),
+      messagesAt: await $.clock.now(),
+      ...await ownSessionOf($),
       s,
     }
     const failure = (text: string): PressOutcome => ({ text, tone: 'alert' })

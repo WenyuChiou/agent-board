@@ -4309,3 +4309,78 @@ test('with no message store the pane renders as it does today (#232)', async ($,
     expect(visiblePaneText(await ui.drawn())).not.toContain(EN.statusRead('Got it'))
   } finally { await ui.unmount() }
 })
+
+// Review of #2079 (codex_746): a session row and the pane's own session card show the line too, a Read line never shows
+// a path or an id the session's reply named, and the line is timed by the clock at the draw, not the view's last tick.
+const ROW_AT = Date.parse('2026-10-16T12:00:00.000Z')
+const ROW_DELIVERED = '77777777-2222-4333-8444-555555555555'
+const ROW_READ = '88888888-2222-4333-8444-555555555555'
+const ROW_LATE = '99999999-2222-4333-8444-555555555555'
+const rowBlock = (id: string, session: string, title: string): string =>
+  `## Synthetic rows\n<!-- auto session=${id} agent=codex resume=${session} state=working updated=2026-10-16T11:59:00Z -->\n### ${title}\n- [ ] Next step\n<!-- /auto session=${id} -->\n`
+const rowBoard = `# Progress\n\n${rowBlock('abcdef11', ROW_DELIVERED, 'Synthetic delivered row')}\n${rowBlock('abcdef12', ROW_READ, 'Synthetic read row')}\n${rowBlock('abcdef13', ROW_LATE, 'Synthetic late row')}`
+const READ_REPLY = 'Saved to /home/me/out/report.md for SYNTHETIC-RUN-77 in 2be48af2'
+const rowStore = (): string => {
+  const box = (agent: string, session: string) => ({ id: mailboxId(agent, session), agent, session, surface: 'CLI', turn: 'session' as const, scope: 'mailbox' as const, expires: ROW_AT + 3_600_000 })
+  const boxes = [box('codex', ROW_DELIVERED), box('codex', ROW_READ), box('codex', ROW_LATE), box('claude', SESSION)]
+  let state: MessageState = { messages: [], mailboxes: boxes }
+  for (const [index, id] of ['SYNTHETIC-ROW-DELIVERED', 'SYNTHETIC-ROW-READ', 'SYNTHETIC-ROW-LATE', 'SYNTHETIC-OWN'].entries()) {
+    state = queueMessage(state, { id, text: 'Blue', target: boxes[index]!.id, turn: 'session' }, 'board', boxes[index]!, ROW_AT - 10 * 60_000).state
+  }
+  const moved: Record<string, Partial<Message>> = {
+    'SYNTHETIC-ROW-DELIVERED': { status: 'accepted', claimed: 1, hasAccepted: true },
+    'SYNTHETIC-ROW-READ': { status: 'acknowledged', claimed: 1, hasAccepted: true, reply: READ_REPLY },
+    // On the 20 s clock from the start: Queued at first, Unsure once 20 s have passed.
+    'SYNTHETIC-ROW-LATE': { status: 'uncertain', error: '', updated: ROW_AT },
+    'SYNTHETIC-OWN': { status: 'accepted', claimed: 1, hasAccepted: true },
+  }
+  return JSON.stringify({ version: 2, ...state, messages: state.messages.map(one => ({ ...one, ...moved[one.id] })) })
+}
+
+test('the pane shows the status under a session row and on its own card, with no id or path from a reply (#232)', async ($, on) => {
+  const store = rowStore()
+  const world: World = { files: new Map([[FILE, rowBoard], [RECEIPT_STORE, store]]), mtime: 1, hasTasks: true, store: { lang: 'en', autoConnectOff: true, opened: ['others'] } }
+  const clock = engineBeneath(on, world)
+  await start($, 'Synthetic own work')
+  await $.tool.call({ tool: 'TaskCreate', subject: 'Synthetic own step', description: '' })
+  await clock.advance(5100)
+  const now = ROW_AT + 5100
+  const shown = queuedMessagingOf(store, now).messages
+  const lineOf = (id: string): string => messageStatus(shown.find(one => one.id === id)!, now, EN)!.line
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+  try {
+    const drawn = visiblePaneText(await ui.drawn())
+    expect(drawn).toContain('Synthetic delivered row')
+    expect(drawn).toContain('Synthetic own step')
+    // The delivered row and the pane's own session: each its own line, in the terminal board's words.
+    expect(lineOf('SYNTHETIC-ROW-DELIVERED')).toBe(EN.statusDelivered(relativeTime(ROW_AT - 10 * 60_000, now, EN)))
+    expect(drawn.split(lineOf('SYNTHETIC-ROW-DELIVERED')).length - 1).toBe(2)
+    // The read row: the terminal board's line holds the reply, which names a path and ids; the pane says Read alone.
+    expect(lineOf('SYNTHETIC-ROW-READ')).toContain('/home/me/out/report.md')
+    expect(drawn).not.toContain(lineOf('SYNTHETIC-ROW-READ'))
+    expect(await ui.find({ type: 'Text', text: EN.statusRead('') })).toBeDefined()
+    for (const word of ['/home/me', 'report.md', 'SYNTHETIC-RUN-77', '2be48af2', ROW_READ, ROW_DELIVERED, 'SYNTHETIC-OWN', 'SYNTHETIC-ROW']) expect(drawn).not.toContain(word)
+  } finally { await ui.unmount() }
+})
+
+test('the pane times a message status by the clock at its draw, not the view\'s last tick (#232)', async ($, on) => {
+  const store = rowStore()
+  const world: World = { files: new Map([[FILE, rowBoard], [RECEIPT_STORE, store]]), mtime: 1, hasTasks: true, store: { lang: 'en', autoConnectOff: true, opened: ['others'] } }
+  const clock = engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/persona_framework', surface: 'desktop', isInteractive: true })
+  await clock.advance(5100)
+  const late = queuedMessagingOf(store, ROW_AT).messages.find(one => one.id === 'SYNTHETIC-ROW-LATE')!
+  const queued = messageStatus(late, ROW_AT + 5100, EN)!
+  const unsure = messageStatus(late, ROW_AT + 25_100, EN)!
+  expect(queued.state).toBe('queued')
+  expect(unsure.state).toBe('unsure')
+  const first = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+  try { expect(visiblePaneText(await first.drawn())).toContain(queued.line) } finally { await first.unmount() }
+  await clock.advance(20_000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+  try {
+    const drawn = visiblePaneText(await ui.drawn())
+    expect(drawn).toContain(unsure.line)
+    expect(drawn).not.toContain(queued.line)
+  } finally { await ui.unmount() }
+})
