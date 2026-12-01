@@ -13,7 +13,7 @@ import type { CodexMeta } from '../hooks/runs.ts'
 import { HOOK_CLAIM, HOOK_CODE, hookTimeout } from '../hooks/hook-safety.ts'
 import type { GrokHoldCode } from '../hooks/hook-safety.ts'
 import { hookMailbox } from './board-messaging.ts'
-import { antigravityConversationMark, antigravityInputIsIn, antigravityReplyFirstLines, antigravityTranscriptSize } from './antigravity-meta.ts'
+import { antigravityConversationMark, antigravityInputIsIn, antigravityLogMark, antigravityLogSaysTurnTaken, antigravityReplyFirstLines, antigravityTranscriptSize } from './antigravity-meta.ts'
 import { readSessionMeta } from './codex-history.ts'
 import { defaultMessagesDirectory } from './runtime-folder.ts'
 
@@ -511,13 +511,16 @@ export const deliverAntigravityStopWait = async (
   if (immediateBox === undefined || immediateBox.hasNoFolder) return false
 
   if (!hasWaitingQuestion(progress, session, readLocal, hash)) return false
-  // The person can stop agy's turn while the hold waits (Esc, Ctrl+C, alt+m), and agy then drops what the hold prints. agy has
-  // no hook for that, but it writes this conversation's database at once, and not while the hold waits (#2045 A2). The hold
-  // notes the database now and claims nothing once it changed; with no database to watch it does not hold, so an answer waits
-  // for the next turn rather than going to a turn that may be gone.
+  // The person can stop agy's turn while the hold waits (Esc, Ctrl+C) or send their own text into it (alt+m), and agy may then
+  // drop what the hold prints (#2045 A2). agy has no hook for either, but its log says so at once, and after Esc or Ctrl+C it
+  // writes this conversation's database about a second later; it writes neither while the hold waits. The hold notes both now
+  // and claims nothing once either says the turn was taken; with no database to watch it does not hold, so an answer waits for
+  // the next turn rather than going to a turn that may be gone. The database alone would miss the first second after Esc or
+  // Ctrl+C, and alt+m altogether.
   const turnMark = antigravityConversationMark(raw.transcriptPath, home, session)
   if (turnMark === null) return false
-  const isTurnGone = (): boolean => antigravityConversationMark(raw.transcriptPath, home, session) !== turnMark
+  const logMark = antigravityLogMark(raw.transcriptPath, home)
+  const isTurnGone = (): boolean => antigravityLogSaysTurnTaken(logMark, session) || antigravityConversationMark(raw.transcriptPath, home, session) !== turnMark
   // The hold tells the board it is looking (#2045) only once a page was seen, so a hold that is about to end never makes the board read `now`.
   const holdId = mailboxId('antigravity', session)
   const isLooking = async (timeoutMs: number): Promise<boolean> => {

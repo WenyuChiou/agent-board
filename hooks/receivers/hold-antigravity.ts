@@ -4,9 +4,9 @@ import { SURFACE_IDS } from '../messaging.ts'
 // in scripts/hook-delivery.ts, #1841) keeps the turn open for up to 28 s and takes the person's answer the moment it is queued:
 // no turn starts and nothing is claimed until then. Every look it makes at the board names its session's mailbox, and the board
 // offers this route, `now`, only for that session and only while those looks keep coming (holdRoutes in hooks/messaging.ts);
-// otherwise the mailbox's next-turn route stands. When the person stops the turn during the hold (Esc, Ctrl+C, alt+m), agy drops
-// what the hold prints but writes the conversation's database, so the hold ends there, claims nothing and says it ended: the
-// route reads `nextTurn` again and the answer waits for the next turn. The editor and the desktop app never hold, so their routes
+// otherwise the mailbox's next-turn route stands. When the person stops the turn during the hold (Esc, Ctrl+C) or sends their
+// own text into it (alt+m), agy may drop what the hold prints, but its log says so at once, so the hold ends there, claims
+// nothing and says it ended: the route reads `nextTurn` again and the answer waits for the next turn. The editor and the desktop app never hold, so their routes
 // do not change.
 // `hold` marks the entry hooks/receiver-routes.ts makes from this record.
 export const messagingReceiver = {

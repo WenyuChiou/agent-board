@@ -193,8 +193,8 @@ export const clientLocationFromPath = (rawPath: unknown): { kind: ClientKind; cl
 }
 
 // agy's own database of one conversation (`conversations/<id>.db` and its write-ahead log, in the CLI's folder): agy writes it
-// at once when the person stops or replaces a turn (Esc, Ctrl+C, alt+m), and not while a turn-end hook waits (#2045 A2). The
-// mark is each file's size and write time, so any write changes it; null when neither file is there.
+// about a second after the person stops a turn (Esc, Ctrl+C; 1.0 to 1.3 s live), and not while a turn-end
+// hook waits (#2045 A2). The mark is each file's size and write time, so any write changes it; null when neither file is there.
 export const antigravityConversationMark = (transcriptPath: unknown, home: string, conversationId: string): string | null => {
   if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(conversationId)) return null
   const fromPath = clientLocationFromPath(transcriptPath)
@@ -206,6 +206,38 @@ export const antigravityConversationMark = (transcriptPath: unknown, home: strin
     } catch { return '' }
   })
   return parts.every(part => part === '') ? null : parts.join('|')
+}
+
+// agy's own log (`cli.log` in the CLI's folder, written anew each time agy starts) says at once that the person stopped a
+// turn (Esc, Ctrl+C: about a second before the conversation's database changes) or sent their own text into it (alt+m, which
+// does not change the database while the hold waits), live in #2045. The hold notes the log's size when it starts and reads
+// only what was written after it, at most LOG_READ_MAX bytes; a log that is gone or became shorter is read from its start.
+const LOG_READ_MAX = 1_048_576
+export type AntigravityLogMark = { file: string; size: number }
+export const antigravityLogMark = (transcriptPath: unknown, home: string): AntigravityLogMark => {
+  const fromPath = clientLocationFromPath(transcriptPath)
+  const file = join(fromPath?.kind === 'antigravity-cli' ? fromPath.clientDir : join(home, '.gemini', 'antigravity-cli'), 'cli.log')
+  try {
+    const stat = lstatSync(file)
+    return stat.isFile() ? { file, size: stat.size } : { file, size: 0 }
+  } catch { return { file, size: 0 } }
+}
+// True once agy's log, after the mark, says it cancelled this conversation's response or sent the person's text into it.
+export const antigravityLogSaysTurnTaken = (mark: AntigravityLogMark, conversationId: string): boolean => {
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(conversationId)) return false
+  let fd: number | undefined
+  try {
+    fd = openSync(mark.file, constants.O_RDONLY)
+    const size = fstatSync(fd).size
+    const from = size < mark.size ? 0 : mark.size
+    const length = Math.min(size - from, LOG_READ_MAX)
+    if (length <= 0) return false
+    const buffer = Buffer.alloc(length)
+    const read = readSync(fd, buffer, 0, length, from)
+    const text = buffer.toString('latin1', 0, read)
+    return text.includes(`Cancelling in-progress response for conversation ${conversationId}`) || text.includes(`Cancelling conversation ${conversationId} `)
+      || text.includes(`Forwarding mid-turn user message immediately to conversation ${conversationId} `)
+  } catch { return false } finally { if (fd !== undefined) try { closeSync(fd) } catch {} }
 }
 
 const candidateDirs = (transcriptPath: unknown, artifactPath: unknown, home: string): Array<{ kind: ClientKind; dir: string }> => {
