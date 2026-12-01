@@ -2,8 +2,8 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { type BigIntStats, closeSync, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
 import { request } from 'node:http'
 import { dirname, join, resolve } from 'node:path'
-import { acceptMailboxMessage, attemptMailboxMessage, endMailbox, enrollMailbox, enrollMcp, expireMailboxes, MAILBOX_CAP, mailboxId, markBusy, releaseMailboxMessage, shownWake, SIDECAR_ALIVE_MS, startOrdinal, takeMailboxMessage, turnsOfLog, wakeAction, type TurnLog, type TurnsOfSession } from '../hooks/hook-messages'
-import { address, claimMessages, deliveryText, disconnectMessages, dismissMessage, FINISHED_KEEP_COUNT, HOLD_REASONS, HOP_LIMIT, isAnswersId, isFinished, isHostTurn, isMailboxSurfaceLost, isMailboxTarget, MAILBOX_REDELIVERIES, messageFields, messageId, messageReceipt, messageText, observeSession, OPEN_CAP, openAnswer, originOf, pruneMessages, queueMessage, rebindMessages, restartMessages, ROUTE_LINES, sendDecision, shownMessage, sidecarRoutes, textHash } from '../hooks/messaging'
+import { acceptMailboxMessage, attemptMailboxMessage, endMailbox, enrollMailbox, enrollMcp, expireMailboxes, HOLD_ALIVE_MS, MAILBOX_CAP, mailboxId, markBusy, releaseMailboxMessage, shownWake, SIDECAR_ALIVE_MS, startOrdinal, takeMailboxMessage, turnsOfLog, wakeAction, type TurnLog, type TurnsOfSession } from '../hooks/hook-messages'
+import { address, claimMessages, deliveryText, disconnectMessages, dismissMessage, FINISHED_KEEP_COUNT, HOLD_REASONS, holdRoutes, HOP_LIMIT, isAnswersId, isFinished, isHostTurn, isMailboxSurfaceLost, isMailboxTarget, MAILBOX_REDELIVERIES, messageFields, messageId, messageReceipt, messageText, observeSession, OPEN_CAP, openAnswer, originOf, pruneMessages, queueMessage, rebindMessages, restartMessages, ROUTE_LINES, sendDecision, shownMessage, sidecarRoutes, SURFACE_IDS, textHash } from '../hooks/messaging'
 import type { TakeTurn } from '../hooks/hook-messages'
 import type { ReceiverRoutes, RouteLine, RowState } from '../hooks/messaging'
 import type { Connection, HoldReason, Message, MessageState, ProgressBinding, SessionExpectation } from '../hooks/messaging'
@@ -256,6 +256,12 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
   // The last time the Antigravity sidecar polled (#1396): kept in memory only, since a poll is a sign of life, not a change.
   let sidecarSeen = Number.NEGATIVE_INFINITY
   const isSidecarOn = (now: number): boolean => now - sidecarSeen <= SIDECAR_ALIVE_MS
+  // The last look of each agy TUI turn-end hold at the board, by its session's mailbox id (#2045): memory only, like the sidecar's poll.
+  const holdSeen = new Map<string, number>()
+  const holdsOn = (now: number): string[] => {
+    for (const [id, seen] of holdSeen) if (now - seen > HOLD_ALIVE_MS) holdSeen.delete(id)
+    return [...holdSeen.keys()]
+  }
   // Every write is pruned first, so the file never holds more than the two caps allow.
   const save = (changed: MessageState, now: number): void => {
     requireOpen()
@@ -331,6 +337,19 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
     // start made: a start whose address file then fails still leaves nothing behind.
     markPublished: (): void => { isPublished = true },
     // What the connection's last poll said holds it (#1511), so the page server can wake open board requests when it changes.
+    // A look from a hold: only a live agy TUI mailbox of this board counts, so a malformed id or any other mailbox changes nothing.
+    holdLook: (id: unknown, now: number): boolean => {
+      if (typeof id !== 'string' || !isMailboxTarget(id) || !state.mailboxes?.some(one => one.id === id && one.agent === 'antigravity' && one.surface === SURFACE_IDS.antigravityTui && one.expires > now)) return false
+      holdSeen.set(id, now)
+      return true
+    },
+    // A hold that says it ended: its session reads `nextTurn` again at once.
+    holdEnd: (id: unknown): boolean => typeof id === 'string' && holdSeen.delete(id),
+    // When a live hold stops reading `now` unless it looks again, or null when it is not live; a hold past its time is forgotten.
+    holdUntil: (id: string, now: number): number | null => {
+      const seen = holdsOn(now).includes(id) ? holdSeen.get(id) : undefined
+      return seen === undefined ? null : seen + HOLD_ALIVE_MS
+    },
     holdReasonOf: (id: unknown): HoldReason | undefined => typeof id === 'string' ? connections.get(id)?.reason : undefined,
     close: (): void => {
       if (isClosed) return
@@ -351,7 +370,7 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
       expire(now)
       for (const [id, one] of expectations) expectations.set(id, observeSession(one, reports, now))
       return {
-        enabled: true, mailboxes: state.mailboxes ?? [], connections: [...connections.values()].map(({ secret: _secret, keepsQueued: _keepsQueued, marksStart: _marksStart, ...one }) => one), messages: shownMessages(state, isSidecarOn(now)), sidecar: isSidecarOn(now),
+        enabled: true, mailboxes: state.mailboxes ?? [], connections: [...connections.values()].map(({ secret: _secret, keepsQueued: _keepsQueued, marksStart: _marksStart, ...one }) => one), messages: shownMessages(state, isSidecarOn(now)), sidecar: isSidecarOn(now), holds: holdsOn(now),
         sessions: [
           ...[...expectations.values()].map(one => ({
             id: one.id, agent: one.agent, session: one.session, surface: one.surface,
@@ -465,7 +484,7 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
         let target = connections.get(String(input.target)) ?? state.mailboxes?.find(one => one.id === input.target)
         let line: RouteLine | undefined, surface: string | undefined
         if (from === 'board' && !state.messages.some(one => one.id === input.id)) {
-          const decision = sendDecision(String(input.target), [...connections.values()], state.mailboxes ?? [], gate?.stateOfSession ?? (() => undefined), sidecarRoutes(gate?.routes ?? [], isSidecarOn(now)), now)
+          const decision = sendDecision(String(input.target), [...connections.values()], state.mailboxes ?? [], gate?.stateOfSession ?? (() => undefined), holdRoutes(sidecarRoutes(gate?.routes ?? [], isSidecarOn(now)), holdsOn(now).includes(String(input.target))), now)
           if (!decision.canSend) {
             const code = decision.reason === 'CONTESTED' ? 'CONTESTED' : decision.reason === 'OFFLINE' || decision.reason === 'NO_TARGET' ? 'OFFLINE' : 'NO_RECORDED_ROUTE'
             throw Object.assign(new Error(code), { decision })

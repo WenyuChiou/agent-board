@@ -107,6 +107,21 @@ export const turnStartEnvelope = (agent: string, event: string, text: string, ba
 // it is alive. After a poll that gets no answer it waits its slow interval, so it counts as on for one slow wait and two fast
 // polls: one lost answer does not take Send away, and a sidecar that stopped is no longer offered within about half a minute.
 export const SIDECAR_ALIVE_MS = ANTIGRAVITY_POLL_MS.slow + 2 * ANTIGRAVITY_POLL_MS.fast
+// An agy TUI turn-end hold (scripts/hook-delivery.ts, #2045) looks at the board about every 2 s while it waits; its session's
+// route reads `now` for three looks' time after the last one, so one lost look does not flip the card, and a hold that ended
+// is no longer offered within about six seconds. Kept in the board's memory only.
+export const HOLD_ALIVE_MS = 6_000
+// The agy turn-end hold's step rule (#2078). Its end, a ping of at most 250 ms and then a last mailbox poll of at least 300 ms,
+// always has STOP_WAIT_END_MS kept back, whatever its other steps cost; a look at the board takes at most STOP_WAIT_LOOK_MS (two
+// pings of 250 ms). Every fifth round looks at the board before it polls; a round without the time for its step ends the wait.
+export const STOP_WAIT_END_MS = 600
+export const STOP_WAIT_LOOK_MS = 500
+export type StopWaitStep = { do: 'look' } | { do: 'poll'; left: number } | { do: 'end' }
+export const stopWaitStep = (iter: number, hasLooked: boolean, now: number, hookDeadline: number): StopWaitStep => {
+  const left = hookDeadline - now - STOP_WAIT_END_MS
+  if (iter % 5 === 0 && !hasLooked) return left >= STOP_WAIT_LOOK_MS ? { do: 'look' } : { do: 'end' }
+  return left >= 300 ? { do: 'poll', left } : { do: 'end' }
+}
 // The owner's plan: a conversation is woken only once it has been idle this long after its turn's end.
 export const WAKE_IDLE_MS = 10_000
 // Antigravity's own hooks keep one append-only turn log per conversation (#1396, D2): a turn-start hook appends the line

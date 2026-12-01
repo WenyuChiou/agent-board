@@ -24,6 +24,8 @@ const { parseProgress } = await import('../hooks/parse.ts')
 const { buildView } = await import('../hooks/view.ts')
 const { EN } = await import('../hooks/strings-en.ts')
 const { SURFACE_IDS } = await import('../hooks/messaging.ts')
+const { HOLD_ALIVE_MS, mailboxId } = await import('../hooks/hook-messages.ts')
+const { RECEIVER_ROUTES } = await import('../hooks/receiver-routes.ts')
 
 const roots = []
 const boards = []
@@ -73,7 +75,7 @@ const startBoard = async ({ fs, holdMs, idleMs = 0, name = 'progress.md', text =
     const text = await response.text()
     return { status: response.status, etag: response.headers.get('etag'), text, at: performance.now() }
   }
-  const ping = () => fetch(new URL('/api/ping', origin), { headers: { 'x-board-token': token } }).then(response => response.json())
+  const ping = (headers = {}) => fetch(new URL('/api/ping', origin), { headers: { 'x-board-token': token, ...headers } }).then(response => response.json())
   const post = (path, body) => fetch(new URL(path, origin), { method: 'POST', headers: { 'x-board-token': token, 'content-type': 'application/json' }, body: JSON.stringify(body) }).then(async response => ({ status: response.status, text: await response.text() }))
   let isClosed = false
   const board = {
@@ -229,6 +231,63 @@ test('serve: a poll that changes its connection\'s hold reason wakes the open bo
     assert.equal(board.reads, atSame, 'a poll with the same hold reason woke the open request')
     await board.close()
     await again.catch(() => undefined)
+  } finally { await board.close() }
+})
+
+test('serve: an agy hold that starts, ends, or stops looking wakes the open board request, and a look that changes nothing does not (#2045)', async () => {
+  const conversation = 'synthetic-hold-wake'
+  const hold = mailboxId('antigravity', conversation)
+  // An agy TUI turn that ended on a question, with the routes the board ships: its card reads `nextTurn` until a hold looks.
+  const text = `## Synthetic hold
+<!-- auto session=cdef3456 agent=antigravity resume=${conversation} state=waiting updated=${new Date().toISOString()} -->
+### Hold wake fixture
+- [?] Blue or green?
+<!-- /auto session=cdef3456 -->
+`
+  const board = await startBoard({ holdMs: 60_000, text, routes: RECEIVER_ROUTES })
+  try {
+    await clearOfMinute(HOLD_ALIVE_MS + 12_000)
+    assert.equal((await board.post('/api/messages/mailbox-turn', { agent: 'antigravity', session: conversation, surface: SURFACE_IDS.antigravityTui })).status, 200)
+    const holdsOf = answer => JSON.parse(answer.text).messaging.holds
+    // What the waiting page draws: the card's line for this session.
+    const lineOf = answer => JSON.parse(answer.text).model.asks.find(one => one.session === conversation)?.line
+    // The hold lives in memory only: no file changes, so only its look can wake the page that waits.
+    const first = await board.ask()
+    assert.deepEqual(holdsOf(first), [])
+    assert.equal(lineOf(first), 'nextTurn')
+    const waiting = board.ask(first.etag)
+    await pause(200)
+    await board.ping({ 'x-board-hold': hold })
+    const started = await settledWithin(waiting, 3000)
+    assert.ok(started !== undefined, 'a hold that started left the open request waiting')
+    assert.deepEqual(holdsOf(started), [hold])
+    assert.equal(lineOf(started), 'now')
+    // A look that keeps the hold alive changes nothing: it builds nothing.
+    const kept = board.ask(started.etag)
+    await pause(200)
+    const atKeep = board.reads
+    await board.ping({ 'x-board-hold': hold })
+    await pause(300)
+    assert.equal(board.reads, atKeep, 'a look that kept the hold alive woke the open request')
+    // The hold's last word wakes it, and the board it gets reads no hold.
+    await board.ping({ 'x-board-hold': hold, 'x-board-hold-end': '1' })
+    const ended = await settledWithin(kept, 3000)
+    assert.ok(ended !== undefined, 'a hold that ended left the open request waiting')
+    assert.deepEqual(holdsOf(ended), [])
+    assert.equal(lineOf(ended), 'nextTurn')
+    // A hold whose looks stop: the open request is woken once HOLD_ALIVE_MS has passed since its last look.
+    const restarted = board.ask(ended.etag)
+    await pause(200)
+    const lastLook = performance.now()
+    await board.ping({ 'x-board-hold': hold })
+    const again = await settledWithin(restarted, 3000)
+    assert.ok(again !== undefined, 'a hold that started again left the open request waiting')
+    assert.equal(lineOf(again), 'now')
+    const stopped = await settledWithin(board.ask(again.etag), HOLD_ALIVE_MS + 3000)
+    assert.ok(stopped !== undefined, 'a hold whose looks stopped left the open request waiting')
+    assert.ok(stopped.at - lastLook >= HOLD_ALIVE_MS - 50, 'the request was woken before the hold had stopped')
+    assert.deepEqual(holdsOf(stopped), [])
+    assert.equal(lineOf(stopped), 'nextTurn')
   } finally { await board.close() }
 })
 
