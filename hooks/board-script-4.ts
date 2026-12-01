@@ -5225,6 +5225,7 @@ export const LINES = [
 "  \"--codex-setup\",",
 "  \"--codex-trust\",",
 "  \"--cross-project\",",
+"  \"--deliver-only\",",
 "  \"--no-codex-send\",",
 "  \"--help\",",
 "  \"-h\",",

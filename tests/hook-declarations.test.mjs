@@ -219,19 +219,19 @@ const assertGrokDeclWithStopHold = (label, expectedDecl, actualDecl) => {
   assertDeclarationsEqual(label, expectedDecl, { ...actualDecl, events: { ...actualDecl.events, Stop: stops } })
 }
 
-// #1838: with the board script beside it, the connector runs the hook worker first on every Codex event, as setup does
-// (the plan list on PostToolUse with matcher update_plan), and keeps the 0.25.1 reporter after it on Stop, SessionEnd and
+// #1838: with the board script beside it, the connector runs the hook worker first on the Codex events delivery needs
+// (SessionStart, UserPromptSubmit, Stop, SessionEnd), and keeps the 0.25.1 reporter after it on Stop, SessionEnd and
 // UserPromptSubmit. With the worker commands taken out, the declarations are 0.25.1's.
 const isWorkerCommand = command => /progress-hook\.mjs/.test(command) || [...command.matchAll(/-EncodedCommand\s+([A-Za-z0-9+/=]+)/g)].some(match => /progress-hook\.mjs/.test(encodedCommandText(match[1])))
 const assertCodexDeclWithWorker = (label, expectedDecl, actualDecl) => {
   const events = actualDecl.events ?? {}
-  for (const event of ['SessionStart', 'UserPromptSubmit', 'PermissionRequest', 'Stop', 'Interrupt', 'SessionEnd', 'PostToolUse']) {
+  for (const event of ['SessionStart', 'UserPromptSubmit', 'Stop', 'SessionEnd']) {
     const groups = (events[event] ?? []).filter(group => group.hooks.some(hook => isWorkerCommand(hook.command)))
     assert.equal(groups.length, 1, `${label}.${event}: one group runs the worker`)
     assert.ok(isWorkerCommand(groups[0].hooks[0].command), `${label}.${event}: the worker runs first in its group`)
     assert.equal(groups[0].hooks.filter(hook => isWorkerCommand(hook.command)).length, 1, `${label}.${event}: the worker once`)
-    if (event === 'PostToolUse') assert.equal(groups[0].matcher, 'update_plan', `${label}.PostToolUse: the plan list's matcher`)
   }
+  for (const event of ['PermissionRequest', 'Interrupt', 'PostToolUse']) assert.equal((events[event] ?? []).filter(group => group.hooks.some(hook => isWorkerCommand(hook.command))).length, 0, `${label}.${event}: no worker, delivery needs none`)
   const stripped = Object.fromEntries(Object.entries(events)
     .map(([event, groups]) => [event, groups.map(group => ({ ...group, hooks: group.hooks.filter(hook => !isWorkerCommand(hook.command)) })).filter(group => group.hooks.length > 0)])
     .filter(([, groups]) => groups.length > 0))

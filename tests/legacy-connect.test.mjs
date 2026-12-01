@@ -1638,8 +1638,8 @@ for (const phase of ['disable', 'intent']) test(`remove intent survives interrup
     assert.equal(existsSync(join(f.home, 'data-a', 'agent-board.mjs')), false)
     const enabled = f.run(f.request('connect'))
     assert.equal(enabled.state.disabled, false)
-    // The connector's Codex hooks run the hook worker, whose PostToolUse plan hook is only ours (#1838).
-    assert.ok(Object.hasOwn(JSON.parse(readFileSync(f.config, 'utf8')).hooks, 'PostToolUse'))
+    // The connector's Codex hooks run the hook worker, whose SessionStart hook is only ours (#1838).
+    assert.ok(Object.hasOwn(JSON.parse(readFileSync(f.config, 'utf8')).hooks, 'SessionStart'))
   } finally {
     for (const held of [original, removing]) if (held && held.process.exitCode === null && held.process.signalCode === null) { held.process.kill('SIGKILL'); await held.exited }
   }
@@ -1704,7 +1704,7 @@ test('concurrent native connect and remove serialize their ownership and disable
   assert.equal(state.revision, 2)
   assert.equal(state.pending, undefined)
   const config = readFileSync(f.config, 'utf8')
-  assert.equal(Object.hasOwn(JSON.parse(config).hooks ?? {}, 'PostToolUse'), !state.disabled)
+  assert.equal(Object.hasOwn(JSON.parse(config).hooks ?? {}, 'SessionStart'), !state.disabled)
   assert.equal(JSON.parse(config).private, f.foreign.private)
 }))
 
@@ -1819,6 +1819,9 @@ test('a connector-wired Codex home hands a queued message over at its next turn 
   }
   assert.ok(result.stdout.includes(text), `the turn start prints the message: ${result.stdout}`)
   assert.equal(status(), 'accepted')
+  // The worker only delivers: the reporter beside it writes the session's block, so these runs wrote none (#1838).
+  assert.ok(!(existsSync(f.progress) ? readFileSync(f.progress, 'utf8') : '').includes('<!-- auto '), 'no block in the board')
+  assert.equal(existsSync(join(f.home, '.agent-board', 'sessions')), false, 'no session record')
 }))
 
 // A Codex home the connector wired before this change has the reporter alone on three events. After the upgrade the
@@ -1841,6 +1844,7 @@ test('a Codex home the connector wired with the reporter alone keeps it beside t
     assert.equal(commands[1], reporter)
     assert.equal(hooks[event].flatMap(one => one.hooks).filter(hook => hook.command === reporter).length, 1, `${event}: the reporter once`)
   }
+  assert.deepEqual(Object.keys(hooks).sort(), ['SessionEnd', 'SessionStart', 'Stop', 'UserPromptSubmit'], 'the worker runs on the delivery events only: no plan list, no permission or interrupt event')
   const stop = hooks.Stop.flatMap(group => group.hooks).map(hook => hook.command)
   const ended = spawnSync(stop[stop.length - 1], { shell: true, cwd: f.home, encoding: 'utf8', windowsHide: true, timeout: 30000, input: JSON.stringify({ session_id: 'synthetic-codex-upgrade-session', turn_id: 'synthetic-turn-1', hook_event_name: 'Stop', cwd: f.home, last_assistant_message: 'Synthetic answer', transcript_path: null }) })
   assert.equal(ended.status, 0, ended.stderr)
@@ -1867,4 +1871,121 @@ test('connecting a Codex home twice changes nothing, and removing it takes every
   assert.ok(Object.keys(JSON.parse(first).hooks).length > 1)
   f.run(f.request('remove'))
   assert.deepEqual(JSON.parse(readFileSync(f.config, 'utf8')), f.foreign)
+}))
+
+// A personal hook is told from ours by what the connector wrote (its record, or what it would write now), never by its text (#1838).
+const lookalike = (agent, event) => `node ./tools/progress-hook.mjs eval(Buffer.from('eA==','base64').toString('utf8')) --hook-version 1 --hook-event ${event} --codex-event --agent ${agent} --progress-file ./synthetic-progress.md`
+
+test('a personal Codex hook carrying every worker mark and its own progress-hook.mjs stays through a Codex connect and its removal', () => fixture(async f => {
+  const prompt = lookalike('codex', 'UserPromptSubmit'), stop = lookalike('codex', 'Stop')
+  const mine = { ...f.foreign, hooks: { ...f.foreign.hooks, UserPromptSubmit: [{ hooks: [{ type: 'command', command: prompt }] }], Stop: [...f.foreign.hooks.Stop, { hooks: [{ type: 'command', command: stop }] }] } }
+  writeFileSync(f.config, JSON.stringify(mine))
+  f.run(f.request('connect'))
+  const connected = JSON.parse(readFileSync(f.config, 'utf8')).hooks
+  for (const [event, own] of [['UserPromptSubmit', prompt], ['Stop', stop]]) assert.ok(connected[event].flatMap(group => group.hooks).some(hook => hook.command === own), `${event}: the person's hook is kept`)
+  assert.ok(connected.UserPromptSubmit.flatMap(group => group.hooks).length > 1, 'connect adds its own beside it')
+  f.run(f.request('remove'))
+  assert.deepEqual(JSON.parse(readFileSync(f.config, 'utf8')), mine)
+}))
+
+test('a Gemini hook that runs a progress-hook.mjs of the person\'s own is never touched by a connect or its removal', () => fixture(async f => {
+  mkdirSync(join(f.home, '.gemini'))
+  const settings = join(f.home, '.gemini', 'settings.json')
+  const own = lookalike('gemini', 'BeforeAgent')
+  const mine = { theme: 'synthetic', hooks: { BeforeAgent: [{ hooks: [{ type: 'command', command: own }] }] } }
+  writeFileSync(settings, JSON.stringify(mine))
+  f.run(f.request('connect'))
+  const connected = JSON.parse(readFileSync(settings, 'utf8')).hooks.BeforeAgent.flatMap(group => group.hooks).map(hook => hook.command)
+  assert.ok(connected.includes(own), 'connect keeps the person\'s hook')
+  assert.ok(connected.length > 1, 'connect adds its own beside it')
+  f.run(f.request('remove'))
+  assert.deepEqual(JSON.parse(readFileSync(settings, 'utf8')), mine)
+}))
+
+// Codex's hooks.json as an earlier connect that ran another Node would have left it, with the commands it would have recorded.
+const earlierConnect = async f => {
+  const { agentHooks, codexWorkerCommands } = await importTs('../hooks/connect-pure.ts')
+  const isWindows = process.platform === 'win32', folder = dirname(f.progress)
+  const context = { home: f.home, sep: isWindows ? '\\' : '/', isWindows, script: join(folder, isWindows ? 'progress-report.ps1' : 'progress-report.sh'), inbox: join(folder, 'progress-inbox'), board: join(folder, 'agent-board.mjs'), codexHome: join(f.home, '.codex'), grokHome: '', hermesHome: '', openclawHome: '', node: isWindows ? 'C:\\synthetic\\other\\node.exe' : '/synthetic/other/node', progress: f.progress }
+  const earlier = agentHooks(context).find(one => one.agent === 'codex' && one.label !== '')
+  const workers = codexWorkerCommands(context)
+  assert.equal(workers.length, 4)
+  return { workers, config: earlier.edit(JSON.stringify(f.foreign), false) }
+}
+const commandsOf = config => Object.values(JSON.parse(config).hooks).flatMap(groups => groups.flatMap(group => group.hooks.map(hook => hook.command)))
+
+test('a Codex removal takes out a worker command an earlier connect recorded, though this connect would write it with another Node path', () => fixture(async f => {
+  f.run(f.request('connect'))
+  const state = JSON.parse(readFileSync(f.control, 'utf8'))
+  assert.equal(state.codexCommands.length, 4, 'the connect recorded the four worker commands it wrote')
+  const earlier = await earlierConnect(f)
+  assert.ok(earlier.workers.every(command => !state.codexCommands.includes(command)), 'the earlier commands differ from today\'s')
+  writeFileSync(f.config, earlier.config)
+  writeFileSync(f.control, JSON.stringify({ ...state, codexCommands: earlier.workers }))
+  f.run(f.request('remove'))
+  assert.deepEqual(JSON.parse(readFileSync(f.config, 'utf8')), f.foreign)
+  assert.equal(JSON.parse(readFileSync(f.control, 'utf8')).codexCommands, undefined, 'the record goes with the hooks')
+}))
+
+test('with the connect record missing, a Codex worker command that differs from today\'s is left in place', () => fixture(async f => {
+  f.run(f.request('connect'))
+  const { codexCommands: _record, ...state } = JSON.parse(readFileSync(f.control, 'utf8'))
+  const earlier = await earlierConnect(f)
+  writeFileSync(f.config, earlier.config)
+  writeFileSync(f.control, JSON.stringify(state))
+  f.run(f.request('remove'))
+  const left = commandsOf(readFileSync(f.config, 'utf8')).filter(command => command !== 'foreign-command')
+  assert.deepEqual([...left].sort(), [...earlier.workers].sort(), 'the reporters came out, the workers no record names stayed')
+}))
+
+test('a connector-wired Codex turn start hands the message over and writes no block of its own, and its Stop reads the ACK', () => fixture(async f => {
+  const session = 'synthetic-codex-ack-session'
+  f.run(f.request('connect'))
+  const hooks = JSON.parse(readFileSync(f.config, 'utf8')).hooks
+  const workerOf = event => hooks[event].flatMap(group => group.hooks).map(hook => hook.command).find(command => command !== 'foreign-command')
+  const { defaultMessagesDirectory } = await importTs('../scripts/runtime-folder.ts')
+  const { enrollMailbox } = await importTs('../hooks/hook-messages.ts')
+  const { queueMessage } = await importTs('../hooks/messaging.ts')
+  const env = {
+    ...process.env, HOME: f.home, USERPROFILE: f.home, LANG: 'en', CI: '1', NO_COLOR: '1', AGENT_BOARD_SETUP_COMMAND: '',
+    AGENT_BOARD_TEST_PID: String(process.pid), XDG_RUNTIME_DIR: join(f.home, 'runtime'),
+    LOCALAPPDATA: join(f.home, 'AppData', 'Local'), APPDATA: join(f.home, 'AppData', 'Roaming'),
+    HERMES_HOME: join(f.home, '.hermes'), CODEX_HOME: join(f.home, '.codex'), CODEX_THREAD_ID: session,
+  }
+  const directory = defaultMessagesDirectory(f.progress, f.home, env, process.platform)
+  const now = Date.now()
+  const enrolled = enrollMailbox({ messages: [] }, 'codex', session, 'cli', now, 43_200_000)
+  const target = enrolled.mailboxes.find(one => one.agent === 'codex' && one.session === session)
+  mkdirSync(directory, { recursive: true })
+  const store = join(directory, 'messages.json')
+  writeFileSync(store, JSON.stringify({ version: 2, ...enrolled }))
+  const enqueue = id => writeFileSync(store, JSON.stringify({ version: 2, ...queueMessage(JSON.parse(readFileSync(store, 'utf8')), { id, target: target.id, turn: 'session', text: `Synthetic text of ${id}` }, 'board', target, Date.now()).state }))
+  const message = id => JSON.parse(readFileSync(store, 'utf8')).messages.find(one => one.id === id)
+  // Codex in a terminal: the first record of its history names the codex-tui originator, the only surface a Stop hands over on.
+  const transcript = join(f.home, `rollout-2026-11-26T00-00-00-${session}.jsonl`)
+  writeFileSync(transcript, JSON.stringify({ type: 'session_meta', payload: { id: session, originator: 'codex-tui' } }) + '\n')
+  const call = (event, input) => spawnSync(workerOf(event), { shell: true, cwd: f.home, env, encoding: 'utf8', windowsHide: true, timeout: 30000, input: JSON.stringify({ session_id: session, hook_event_name: event, cwd: f.home, transcript_path: null, ...input }) })
+  // A slow store may defer a hand-over by design; a later try hands the message over.
+  const handOver = (id, event, input) => {
+    let last
+    for (let attempt = 1; attempt <= 3 && message(id).status !== 'accepted'; attempt++) {
+      last = call(event, { turn_id: `synthetic-${id}-${attempt}`, ...input })
+      assert.equal(last.status, 0, last.stderr)
+    }
+    assert.equal(message(id).status, 'accepted', `${id} was handed over`)
+    return last
+  }
+  enqueue('SYNTHETIC-CODEX-START-1')
+  const started = handOver('SYNTHETIC-CODEX-START-1', 'UserPromptSubmit', { prompt: 'Synthetic prompt' })
+  assert.ok(started.stdout.includes('Synthetic text of SYNTHETIC-CODEX-START-1'), `the turn start prints the message: ${started.stdout}`)
+  // The next Stop continues the turn with a message of its own, and the Stop after it reads that message's ACK.
+  enqueue('SYNTHETIC-CODEX-STOP-1')
+  const stopped = handOver('SYNTHETIC-CODEX-STOP-1', 'Stop', { stop_hook_active: false, transcript_path: transcript, last_assistant_message: 'Synthetic answer' })
+  assert.ok(stopped.stdout.includes('Synthetic text of SYNTHETIC-CODEX-STOP-1'), `the Stop prints the message: ${stopped.stdout}`)
+  const acked = call('Stop', { turn_id: 'synthetic-ack-turn', stop_hook_active: true, transcript_path: transcript, last_assistant_message: `ACK ${message('SYNTHETIC-CODEX-STOP-1').nonce}
+Synthetic answer` })
+  assert.equal(acked.status, 0, acked.stderr)
+  assert.equal(message('SYNTHETIC-CODEX-STOP-1').status, 'acknowledged', 'the Stop read the ACK')
+  assert.ok(!(existsSync(f.progress) ? readFileSync(f.progress, 'utf8') : '').includes('<!-- auto '), 'no block in the board')
+  assert.equal(existsSync(join(f.home, '.agent-board', 'sessions')), false, 'no session record')
 }))

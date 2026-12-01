@@ -1,5 +1,5 @@
-import { reporterPs1, reporterSh, agentHooks, setupOwnership, boardLangOf, boardScriptFor, connectDataRoots, connectPath, COLLISION, DELETE, generatedFile, hasAntigravityHook, hasInstallerAntigravityHook, hasOurHook, HOOK_WORKER, isInstallerSkill, isNodeSupported, isReleased, isReleasedBoard, NODE_MIN, OPENCLAW_MIN, openclawSavedBy, openclawTooOld, setupAgents, setupLines, setupProblemText, worseHook } from '../hooks/connect-pure'
-import type { AgentSetup, HookState, SetupNotice, SetupProblem, SetupState } from '../hooks/connect-pure'
+import { reporterPs1, reporterSh, agentHooks, codexWorkerCommands, setupOwnership, boardLangOf, boardScriptFor, connectDataRoots, connectPath, COLLISION, DELETE, generatedFile, hasAntigravityHook, hasInstallerAntigravityHook, hasOurHook, HOOK_WORKER, isInstallerSkill, isNodeSupported, isReleased, isReleasedBoard, NODE_MIN, OPENCLAW_MIN, openclawSavedBy, openclawTooOld, setupAgents, setupLines, setupProblemText, worseHook } from '../hooks/connect-pure'
+import type { AgentSetup, ConnectContext, HookState, SetupNotice, SetupProblem, SetupState } from '../hooks/connect-pure'
 import { langOf, STRINGS } from '../hooks/strings'
 import type { ConnectTransaction, LegacyConnectRequest } from './connect-transaction'
 import { codexApproval } from './codex-approval'
@@ -136,7 +136,10 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
   }
   // Only Hermes reads the old folder, to tell its hooks from a person's: the folder its config names.
   const hermesFolder = transaction.state.hermesProgress ?? transaction.state.connectedProgress
-  const hooks = agentHooks({ home, sep, isWindows: isWin, script, inbox: inboxPath(path), codexHome, grokHome, hermesHome, openclawHome, opencodeHome, board, node: nodePath, antigravityNode, progress: path, previousProgress: hermesFolder, s: STRINGS[fileLang] })
+  // Codex's worker commands are ours by this connector's record of what it wrote, not by their text (#1838).
+  const hookContext: ConnectContext = { home, sep, isWindows: isWin, script, inbox: inboxPath(path), codexHome, grokHome, hermesHome, openclawHome, opencodeHome, board, node: nodePath, antigravityNode, progress: path, previousProgress: hermesFolder, codexCommands: transaction.state.codexCommands, s: STRINGS[fileLang] }
+  const hooks = agentHooks(hookContext)
+  let hasCodexLanded = false
   const { managed: setupManaged, skillOnly: setupSkillOnly, held: setupHeld } = setupOwnership(hooks, home, sep, existsSync, readMaybe)
   // A file with none of ours is left as it is: taking nothing out could still reformat it.
   // OpenClaw's config names our plugin, not the reporter, and its edit checks for that itself;
@@ -149,7 +152,7 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
         if (!existsSync(file)) continue
         const before = readLocal(file)
         isReading = false
-        if (before === '' || (!hook.generated && hook.agent !== 'openclaw' && hook.agent !== 'hermes' && !(hook.agent === 'antigravity' ? before.includes('"agent-board"') : hasOurHook(before)))) continue
+        if (before === '' || (!hook.generated && hook.agent !== 'openclaw' && hook.agent !== 'hermes' && !(hook.agent === 'antigravity' ? before.includes('"agent-board"') : hook.has?.(before) ?? hasOurHook(before)))) continue
         const after = hook.edit(before, true, previousOutput(file))
         if (after === COLLISION) preserve(file)
         else if (after === null) warn(`removeFailed:${file}`, { message: 'connectRemoveFailed', args: [file] })
@@ -275,6 +278,8 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
         }
       }
       const after = hook.edit(before, remove || (hook.agent === 'openclaw' && openclawOld !== null), previous)
+      // Recorded before the file is written, so a connect stopped half way still knows which worker commands are its own.
+      if (!remove && hook.agent === 'codex' && hook.label !== '' && typeof after === 'string' && after !== before) transaction.state.codexCommands = [...new Set([...(transaction.state.codexCommands ?? []), ...codexWorkerCommands(hookContext)])].slice(-16)
       if ((hook.generated && exists && before === '') || after === COLLISION) {
         preserve(hook.file)
         mark(hook, 'failed')
@@ -324,6 +329,7 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
         )
       if (hasMovedHook) hasMovedData = true
       mark(hook, 'configured')
+      if (hook.agent === 'codex' && hook.label !== '') hasCodexLanded = true
       if (hook.agent === 'hermes' && hook.label !== '') hasHermesLanded = true
       if ((remove || isAuto) && after === before && !hadOld) continue
       // A session that only brings our own hook up to date (a new timeout, say) does not
@@ -350,6 +356,14 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
       else if (remove) warn(`removeFailed:${activeFile}`, { message: 'connectRemoveFailed', args: [activeFile] })
       else warn(`writeFailed:${activeFile}`, hook.label === '' ? { message: 'connectBoardFailed', args: [activeFile] } : { message: 'connectFailed', args: [hook.label, activeFile] })
     }
+  }
+  // What this connect left in Codex's hooks.json: exactly the worker commands it would write now (an earlier connect's
+  // others came out with it), or none once ours are out. A hooks.json it could not change keeps the record as it was.
+  if ((remove || setupManaged.has('codex')) && !failedLabels.has('Codex')) delete transaction.state.codexCommands
+  else if (!remove && hasCodexLanded) {
+    const written = codexWorkerCommands(hookContext)
+    if (written.length > 0) transaction.state.codexCommands = written
+    else delete transaction.state.codexCommands
   }
   const codexCurrent = existsSync(codexSource) ? readMaybe(codexSource) : null
   const decision = codexApproval(observation, codexSource, codexCurrent === null ? null : sha256(codexCurrent), configHashViaTransaction(), transaction.state.codexApproval, transaction.state.setup?.codexTrusted === true && !found.isSeedStale, beforeHash, found.binary)

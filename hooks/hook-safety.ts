@@ -236,7 +236,8 @@ ${hookLogSource(home, '__AGENT__', true).replace(JSON.stringify('__AGENT__'), 's
 const isReport = args.includes('--codex-report')
 // The plan mirror (#922) is read as a decision by Codex and Gemini: it never prints and is never queued.
 const isPlan = args.includes('--plan-event')
-const isWait = ['StopWait', 'StopHold'].includes(value('--hook-event'))
+// A deliver-only run (Codex's connector, #1838) is held to its own deadline like a hold: a copy queued for replay would write the block it leaves to another hook.
+const isWait = ['StopWait', 'StopHold'].includes(value('--hook-event')) || args.includes('--deliver-only')
 const fail = code => { hookError(code); process.exitCode = isReport ? 1 : 0; if (!isReport && !isPlan && ['cursor', 'gemini', 'antigravity'].includes(agent)) process.stdout.write('{}\\n'); return false }
 ${hookRecoverySource(home, script, dataRoot)}
 // Antigravity's turn log (#1396, D2; readTurnLog in scripts/board-messaging.ts) is appended to here, before the board script

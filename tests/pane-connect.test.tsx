@@ -88,7 +88,7 @@ test('/progress connect hooks the installed agents into the pane once, keeps the
   expect(first.text).toContain('Gemini CLI 的設定檔讀不懂，沒有動它：/home/me/.gemini/settings.json')
   expect(world.files.get('/home/me/.claude/progress-report.sh')).toContain("dir='/home/me/.claude/progress-inbox'")
   const codex = JSON.parse(world.files.get('/home/me/.codex/hooks.json') ?? '{}')
-  // The hook worker runs first on each Codex event, as setup's does, and the reporter stays after it (#1838).
+  // The hook worker, which only delivers, runs first on the Codex events it delivers on, and the reporter stays after it (#1838).
   expect(codex.hooks.Stop[0].hooks[0].command).toContain('progress-hook.mjs')
   expect(codex.hooks.Stop[0].hooks[1]).toEqual({ type: 'command', command: "sh '/home/me/.claude/progress-report.sh' codex turn || true", timeout: 10 })
   expect(codex.hooks.SessionEnd[0].hooks[1].command).toBe("sh '/home/me/.claude/progress-report.sh' codex end || true")
