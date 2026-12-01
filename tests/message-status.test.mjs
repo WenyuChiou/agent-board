@@ -67,6 +67,25 @@ test('a step-end or next-turn message has no clock: it reads Queued with what it
   }
 })
 
+test('a queued message of a lapsed mailbox reads queued until its session comes back', () => {
+  // #1432: the mailbox lapsed (the computer slept); the message waits for the same session, with no clock and no limit.
+  const { state } = sampleOf('queuedForHook')
+  const lapsed = hooks.expireMailboxes({ ...state, mailboxes: state.mailboxes.map(one => ({ ...one, expires: NOW })) }, NOW)
+  const one = shownMessages(lapsed)[0]
+  for (const later of [NOW + MINUTE, NOW + 3 * 24 * 60 * MINUTE]) {
+    const said = statusOf(one, later)
+    assert.equal(said.state, 'queued')
+    assert.equal(said.tone, 'wait')
+    assert.match(said.line, /^Queued · when that session comes back · /)
+  }
+  assert.match(statusOf(one, NOW + MINUTE, STRINGS['zh-TW']).line, /^已排入 · 等那個工作階段回來 · /)
+  assert.match(statusOf(one, NOW + MINUTE, STRINGS['zh-CN']).line, /^已排入 · 等那个会话回来 · /)
+  // Back in its mailbox, it reads as any queued hook message; a session end still reads Not delivered.
+  const back = shownMessages(hooks.enrollMailbox(lapsed, 'codex', 's1', 'CLI', NOW + MINUTE, 1000))[0]
+  assert.match(statusOf(back, NOW + MINUTE).line, /^Queued · at its next turn · /)
+  assert.equal(statusOf(shownMessages(hooks.endMailbox(lapsed, 'codex', 's1', NOW + MINUTE))[0], NOW + MINUTE).state, 'notDelivered')
+})
+
 test('a now-route message with no event for 20 s reads Unsure, and reading it changes nothing', () => {
   assert.equal(NOW_ROUTE_MS, 20 * SECOND)
   for (const one of [shown('queued'), at(shown('queued'), { line: 'now' })]) {
