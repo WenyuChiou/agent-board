@@ -5,11 +5,17 @@ import { sha256 } from './sha256'
 
 export const MAILBOX_CAP = 200
 export const mailboxId = (agent: string, session: string): string => `mailbox_${sha256(address(agent, session)).slice(0, 24)}`
+// A mailbox that lapsed keeps its queued messages for the same session's return, with no time limit (#1432): a lapse is
+// not the end of a session. Only its SessionEnd (endMailbox) rejects them.
 export const expireMailboxes = (state: MessageState, now: number): MessageState => {
   const expired = state.mailboxes?.filter(one => one.expires <= now) ?? []
   if (expired.length === 0) return state
-  return { ...expired.reduce((next, one) => disconnectMessages(next, one.id, now), state), mailboxes: state.mailboxes!.filter(one => one.expires > now) }
+  return { ...expired.reduce((next, one) => disconnectMessages(next, one.id, now, 'lapsed'), state), mailboxes: state.mailboxes!.filter(one => one.expires > now) }
 }
+// The same session is back: what its lapsed mailbox kept queued no longer waits for it to come back.
+const unlapse = (state: MessageState, id: string): MessageState => state.messages.some(one => one.target === id && one.lapsedAt !== undefined)
+  ? { ...state, messages: state.messages.map(one => { if (one.target !== id || one.lapsedAt === undefined) return one; const { lapsedAt: _lapsedAt, ...rest } = one; return rest }) }
+  : state
 export const enrollMailbox = (state: MessageState, agent: string, session: string, surface: string, now: number, ttlMs: number): MessageState => {
   const next = expireMailboxes(state, now)
   const id = mailboxId(agent, session)
@@ -19,7 +25,7 @@ export const enrollMailbox = (state: MessageState, agent: string, session: strin
   // A lease that ran out takes its owner and any contest with it: otherwise two owners that ever met block this mailbox for good.
   const { mcpOwner: _owner, mcpLeaseUntil: _until, contested: _contested, ...kept } = prior ?? {}
   const entry: Connection = { ...((prior?.mcpLeaseUntil ?? 0) > now ? prior : kept), id, agent, session, surface, turn: 'session', scope: 'mailbox', expires: now + ttlMs, origin: 'local' }
-  return { ...next, mailboxes: [...mailboxes.filter(one => one.id !== id), entry] }
+  return { ...unlapse(next, id), mailboxes: [...mailboxes.filter(one => one.id !== id), entry] }
 }
 export const enrollMcp = (state: MessageState, agent: string, session: string, surface: string, owner: string, folderDigest: string, until: number, now: number, ttlMs: number): MessageState => {
   const next = enrollMailbox(state, agent, session, surface, now, ttlMs)
@@ -107,6 +113,21 @@ export const turnStartEnvelope = (agent: string, event: string, text: string, ba
 // it is alive. After a poll that gets no answer it waits its slow interval, so it counts as on for one slow wait and two fast
 // polls: one lost answer does not take Send away, and a sidecar that stopped is no longer offered within about half a minute.
 export const SIDECAR_ALIVE_MS = ANTIGRAVITY_POLL_MS.slow + 2 * ANTIGRAVITY_POLL_MS.fast
+// An agy TUI turn-end hold (scripts/hook-delivery.ts, #2045) looks at the board about every 2 s while it waits; its session's
+// route reads `now` for three looks' time after the last one, so one lost look does not flip the card, and a hold that ended
+// is no longer offered within about six seconds. Kept in the board's memory only.
+export const HOLD_ALIVE_MS = 6_000
+// The agy turn-end hold's step rule (#2078). Its end, a ping of at most 250 ms and then a last mailbox poll of at least 300 ms,
+// always has STOP_WAIT_END_MS kept back, whatever its other steps cost; a look at the board takes at most STOP_WAIT_LOOK_MS (two
+// pings of 250 ms). Every fifth round looks at the board before it polls; a round without the time for its step ends the wait.
+export const STOP_WAIT_END_MS = 600
+export const STOP_WAIT_LOOK_MS = 500
+export type StopWaitStep = { do: 'look' } | { do: 'poll'; left: number } | { do: 'end' }
+export const stopWaitStep = (iter: number, hasLooked: boolean, now: number, hookDeadline: number): StopWaitStep => {
+  const left = hookDeadline - now - STOP_WAIT_END_MS
+  if (iter % 5 === 0 && !hasLooked) return left >= STOP_WAIT_LOOK_MS ? { do: 'look' } : { do: 'end' }
+  return left >= 300 ? { do: 'poll', left } : { do: 'end' }
+}
 // The owner's plan: a conversation is woken only once it has been idle this long after its turn's end.
 export const WAKE_IDLE_MS = 10_000
 // Antigravity's own hooks keep one append-only turn log per conversation (#1396, D2): a turn-start hook appends the line
@@ -171,6 +192,10 @@ export const markBusy = (state: MessageState, agent: string, session: string, se
 }
 // A message the board sent on the app's route that goes in at once; agy TUI runs no sidecar.
 const isWakeMessage = (one: Message): boolean => one.to.startsWith('antigravity:') && one.line === 'now' && one.surface === SURFACE_IDS.antigravityIde
+// A failed wake that never reached Antigravity: its executable never started, or there was no conversation to send to. After
+// a TIMEOUT or a non-zero exit agentapi ran, so the line may have reached it and started a turn (#1609).
+const UNSENT_WAKE_ERRORS: readonly string[] = ['SPAWN_FAILED', 'INVALID_CONVERSATION']
+const isUnsentWake = (one: Message): boolean => one.wake === 'failed' && UNSENT_WAKE_ERRORS.includes(one.wakeError ?? '')
 // Worked out from the message, so the board keeps no nonce of its own; the hash never leaves the board.
 const wakeNonce = (one: Message): string => sha256(`wake:${one.id}:${one.hash}`).slice(0, 16)
 // The nonce of the claim the wake looks ahead to; that claim is never saved.
@@ -186,15 +211,34 @@ const wakeStop = (state: MessageState, one: Message, now: number, turnsOfSession
   // started no turn during a slowed Stop in one live run, and its hook inputs carry no turn id.
   const turns = turnsOfSession(box.agent, box.session)
   if (turns === undefined || turns.stopped <= 0 || turns.stopped !== Math.max(turns.started, box.busySeq ?? 0) || now - turns.stoppedAt < WAKE_IDLE_MS) return undefined
-  // One wake per Stop: a wake started since then has its turn to run.
-  if (state.messages.some(other => other.to === one.to && other.wakeAfter !== undefined && other.wakeAfter >= turns.stopped)) return undefined
+  // One wake per Stop: a wake started since then has its turn to run. One that never reached Antigravity started no turn,
+  // so it holds no other message's wake; while its own message stays queued, the take order below still keeps that one
+  // first, and once it is dismissed the next message gets its own wake (#1609).
+  if (state.messages.some(other => other.to === one.to && other.wakeAfter !== undefined && other.wakeAfter >= turns.stopped && !isUnsentWake(other))) return undefined
   // Only the message the next turn's hook takes: a wake for any other would start a turn that hands that one over instead.
   return claimMessages(state, box, now, PROBE_NONCE).messages[0]?.id === one.id ? turns.stopped : undefined
 }
-// What a card says of a queued message's wake: the sidecar's report, a start with no report yet, or, while no sidecar
-// polls, that the message waits for the next turn.
-export const shownWake = (one: Message, isOn?: boolean): 'sent' | 'failed' | 'started' | 'off' | undefined =>
-  one.status !== 'queued' || !isWakeMessage(one) ? undefined : one.wake ?? (one.woke !== undefined ? 'started' : isOn === false ? 'off' : undefined)
+// The queued messages an earlier wake that may have reached Antigravity (sent, started, or failed after agentapi ran) keeps
+// from a wake of their own until that turn's Stop, as wakeStop's one wake per Stop does, so they wait for the conversation's
+// next turn (#1609); a turn log that cannot be read holds them too, as it holds a wake. Only the board sends on the wake
+// route and it keeps one open message per session (PAIR_OPEN_CAP), so the earlier wake's message is no longer queued.
+export const heldWakes = (state: MessageState, now: number, turnsOfSession: TurnsOfSession): ReadonlySet<string> => {
+  const held = new Set<string>()
+  for (const one of state.messages) {
+    if (one.status !== 'queued' || one.woke !== undefined || !isWakeMessage(one)) continue
+    const holding = state.messages.filter(other => other !== one && other.to === one.to && other.wakeAfter !== undefined && !isUnsentWake(other))
+    if (holding.length === 0) continue
+    const box = state.mailboxes?.find(mailbox => mailbox.id === one.target && mailbox.surface === one.surface && mailbox.expires > now)
+    if (box === undefined) continue
+    const turns = turnsOfSession(box.agent, box.session)
+    if (turns === undefined || holding.some(other => (other.wakeAfter ?? 0) >= turns.stopped)) held.add(one.id)
+  }
+  return held
+}
+// What a card says of a queued message's wake: the sidecar's report, a start with no report yet, that a failed wake holds
+// it (heldWakes), or, while no sidecar polls, that the message waits for the next turn.
+export const shownWake = (one: Message, isOn?: boolean, isHeld = false): 'sent' | 'failed' | 'started' | 'off' | 'held' | undefined =>
+  one.status !== 'queued' || !isWakeMessage(one) ? undefined : one.wake ?? (one.woke !== undefined ? 'started' : isOn === false ? 'off' : isHeld ? 'held' : undefined)
 // The sidecar's three calls. A refusal is an ok answer with a code, since the sidecar reads any other answer as a board error.
 export const wakeAction = (state: MessageState, action: string, body: Record<string, unknown>, now: number, turnsOfSession: TurnsOfSession): { state: MessageState; result: object } => {
   if (action === 'wake-poll') {
@@ -219,5 +263,5 @@ export const wakeAction = (state: MessageState, action: string, body: Record<str
   }
   if (one?.woke === undefined) return { state, result: { ok: false, code: 'NOT_STARTED' } }
   // A repeated report is the same report, and a later one never changes the first. Its time stays: the hook may have claimed it since.
-  return one.wake !== undefined ? { state, result: { ok: true } } : marked(one, { wake: body.status as 'sent' | 'failed' })
+  return one.wake !== undefined ? { state, result: { ok: true } } : marked(one, { wake: body.status as 'sent' | 'failed', ...(body.status === 'failed' && typeof body.error === 'string' ? { wakeError: body.error } : {}) })
 }

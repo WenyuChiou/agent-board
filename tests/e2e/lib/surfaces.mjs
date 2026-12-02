@@ -9,8 +9,8 @@ import { randomUUID } from 'node:crypto'
 import { seenWithin, noMachineIds, noSilentPress } from './expect.mjs'
 import { PANE_MS } from './budget.mjs'
 import { readPrintedLink, wordingsOf } from '../../helpers/printed-link.mjs'
+import { pause } from '../../helpers/wait.mjs'
 
-const pause = ms => new Promise(done => setTimeout(done, ms))
 // On Linux a process that has exited but that its parent has not collected yet still answers
 // signal 0; it is gone all the same (#1478).
 export const isZombie = pid => {

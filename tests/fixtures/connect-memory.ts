@@ -43,6 +43,9 @@ export const memoryConnect = (files: Map<string, string>, dirs: Set<string> | un
   }
   const transaction = {
     state, exists, read,
+    // Gone only when the file is missing: a file flagged unreadable is still there.
+    gone: (file: string): boolean => !exists(file),
+    real: (folder: string): string => folder,
     maybe: (file: string): string | null => { try { return read(file) } catch { return null } },
     previous: (file: string): string | undefined => { const text = read(file); return sha256(text) === state.owned[file] ? text : undefined },
     change,

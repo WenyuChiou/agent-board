@@ -171,10 +171,19 @@ export const BOARD_FILE_BUDGETS_MS = Object.freeze({
   // Since #1912 each part runs a share; as for legacy-connect, keep the whole-file budget until main measures its shares.
   'tests/host-upgrade.test.mjs': 320_000, // slowest 170.8 s
   // Re-derived by the same rule (#1715): 60.6-73.4 s on Windows Node 24 on #1709, which adds terminal setup tests here.
-  'tests/setup-terminal.test.mjs': 140_000, // slowest 73.4 s
+  // Those thirteen #1698 cases took it to 95.1 s on Windows Node 22 (main's run 46078848831), 55.9 s of it theirs; they
+  // moved to setup-next-steps below (#2012), and the 30 cases left took 26.2-38.9 s in main's runs since 2026-11-23.
+  'tests/setup-terminal.test.mjs': 140_000, // slowest 38.9 s
+  // The #1698 next-steps cases, out of setup-terminal (#2012): 30.5-55.9 s on Windows in main's runs since 2026-11-23, the
+  // slowest on Node 22 in run 46078848831. By the rule of #1715: 55.9 x 1.3 / 0.7, rounded up to five seconds.
+  'tests/setup-next-steps.test.mjs': 105_000, // slowest 55.9 s
+  // New with #1806's case table: 16 terminal setup runs, 29.7 s on a Windows computer with Node 22. setup-terminal above
+  // runs about 1.33 times as long on CI's Windows as there (73.4 s against 55 s). An estimate until CI times it, by the
+  // rule of #1715: 29.7 x 1.33 x 1.3 / 0.7, rounded up to five seconds.
+  'tests/setup-terminal-trust.test.mjs': 75_000, // estimate, about 40 s on CI
   // Over the 42 s line (70%) of the 60 s default: up to 47.1 s on Windows Node 24 on #1709, which does not touch it, and
   // 42.5 s on main (run 44464805292); main's Node 22 runs report up to 46.0 s (#1715).
-  'tests/approvals.test.mjs': 90_000, // slowest 47.1 s
+  'tests/approvals.test.mjs': 90_000, // slowest 46.6 s after #1957 (run 46104497226)
   // Grew with #1339's lock tests (several wait out the 2 s bounded lock wait): 43.4 s on Windows Node 24 (run 43190652904).
   'tests/settings-symlink.test.mjs': 85_000, // slowest 43.4 s
   // New with #1366 and self-parted since its round 18, so this is one part's share. The whole file took 164.0 s on
@@ -196,8 +205,26 @@ export const BOARD_FILE_BUDGETS_MS = Object.freeze({
   // Grew with #1881's test of the 20 s clock (#1843), which waits the real 20 s: 56.6 s on Windows Node 24 (run
   // 45763999753), over the 42 s line of the 60 s default. By the rule of #1715: 56.6 x 1.3 / 0.7, rounded up to five seconds.
   'tests/serve-watch.test.mjs': 110_000, // slowest 56.6 s
+  // Grew with #2081's agy hold tests (#2045): 43.8 s on Windows Node 24 (run 46568697042), over the 42 s line of the 60 s
+  // default. By the rule of #1715: 43.8 x 1.3 / 0.7, rounded up to five seconds.
+  'tests/antigravity-stop-route.test.mjs': 85_000, // slowest 43.8 s
 })
 export const BOARD_FILE_BUDGET_DEFAULT_MS = 60_000
+
+// The rule the budgets above are set by (#1715), as a check (#1957): a board file's 70% line is at least 1.3x its slowest
+// recorded Windows time, so a pull request fails on it only when it runs 30% slower than that. `slowest` is the time table's
+// (tests/ci-test-times.json, written by scripts/ci-test-times.mjs --slowest): each file's largest time in one Windows job,
+// one part's share for a self-parted file. The answer names every board file over its line, and every one with no time.
+export const checkBudgetRule = (slowest, files) => {
+  const errors = []
+  for (const path of files.filter(file => groupForTest(file) === 'board')) {
+    const ms = slowest?.[path]
+    if (typeof ms !== 'number') { errors.push(path + ': no slowest Windows time recorded'); continue }
+    const budget = BOARD_FILE_BUDGETS_MS[path] ?? BOARD_FILE_BUDGET_DEFAULT_MS
+    if (budget * 7 / 10 < ms * 13 / 10) errors.push(path + ': slowest ' + seconds(ms) + 's x 1.3 = ' + seconds(Math.round(ms * 1.3)) + 's, over the 70% line ' + seconds(budget * 7 / 10) + 's of its ' + seconds(budget) + 's budget')
+  }
+  return { ok: errors.length === 0, errors }
+}
 // Re-derived, not the issue's 420 s: Windows board part job walls across the last four main runs
 // (3485740, 4617bc1, e30fe0a, 01cdc5a) run 206-504 s, the slowest part (1/4) 347-504 s, so a 420 s
 // threshold on the job wall already fails on main. Checkout, Node setup and the first PowerShell and
@@ -559,7 +586,7 @@ export const partLoads = (files, total) => {
 // Today's number of parts of each split job on each system, on every Node line (#1917): the counts test.yml falls back to
 // when the planner names no matrices, and the most a pull request's selection ever gets.
 export const PART_COUNTS = Object.freeze({
-  board: Object.freeze({ 'ubuntu-latest': 3, 'windows-latest': 10 }),
+  board: Object.freeze({ 'ubuntu-latest': 3, 'windows-latest': 13 }),
   messaging: Object.freeze({ 'ubuntu-latest': 2, 'windows-latest': 3 }),
   journeys: Object.freeze({ 'ubuntu-latest': 1, 'windows-latest': 3 }),
 })

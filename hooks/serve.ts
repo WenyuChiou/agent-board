@@ -12,16 +12,17 @@ import { ZH_TW } from './i18n'
 import type { Strings } from './i18n'
 import { messageStatus } from './message-status'
 import type { StatusState, StatusTone } from './message-status'
-import { agentLabel } from './strings'
+import { agentLabel, STRINGS } from './strings'
+import { sha256 } from './sha256'
 import type { Tone } from './palette'
 import { cellCode } from './progress-bar'
 import { RESUME } from './parse'
-import { isLiveAsk, OLDER_SHOWN, relativeTime, replyHint, rowNeedsYou, wayBackText } from './view'
+import { isLiveAsk, OLDER_SHOWN, PROJECT_SHOWN, relativeTime, replyHint, rowNeedsYou, wayBackText } from './view'
 import type { RowState as DerivedRowState } from './row-state'
 import type { AgentTarget, StepRef, TaskRef, View, WaitingItem } from './view'
-import type { Connection, Message, ReceiverRoutes, RouteLine, RowState, SendDecision } from './messaging'
+import type { Connection, HoldReason, Message, ReceiverRoutes, RouteLine, RowState, SendDecision } from './messaging'
 import { deliveryTargets } from './hook-messages'
-import { address, ENDED_UNCERTAIN_ERRORS, isEndedUncertain, isMailboxSurfaceLost, isMailboxTarget, isOpen, isRecordedRoute, sendDecision, sidecarRoutes, SURFACE_IDS } from './messaging'
+import { address, agentOf, CODEX_LEAST_VERSION, ENDED_UNCERTAIN_ERRORS, holdRoutes, isEndedUncertain, isMailboxSurfaceLost, isMailboxTarget, isOpen, isRecordedRoute, sendDecision, sidecarRoutes, SURFACE_IDS } from './messaging'
 import { RECEIVER_ROUTES } from './receiver-routes'
 
 // The board's page: what `agent-board` shows in a browser for agents other than
@@ -37,12 +38,14 @@ export type SendMode = 'send' | 'connected' | 'mailbox' | 'open' | 'claude' | 'n
 // isAfterAppQuit: the connection is a Codex desktop app conversation, whose message waits for the app to be quit (#557).
 type Delivery = { id: string; turn: string; agent: string; isAfterAppQuit?: true }
 // isAfterAppQuit: a message to a Codex desktop app conversation, which runs only once the app has let go of it (#557).
+// isCliResume: a message to a closed Codex terminal session, whose resume runs in the background until the receipt (#2037).
 // wake: what the card says of an Antigravity sidecar wake (shownWake in hooks/hook-messages.ts).
-type ShownMessage = Omit<Message, 'nonce' | 'hash' | 'wake'> & { isSurfaceLost?: boolean; isAfterAppQuit?: boolean; wake?: 'sent' | 'failed' | 'started' | 'off' }
+type ShownMessage = Omit<Message, 'nonce' | 'hash' | 'wake' | 'wakeError'> & { isSurfaceLost?: boolean; isAfterAppQuit?: boolean; isCliResume?: boolean; wake?: 'sent' | 'failed' | 'started' | 'off' | 'held' }
 // shown: the card's one status line, from hooks/message-status.ts (#1843); none for a message taken back after it was handed out.
 type Receipt = Pick<Message, 'id' | 'status' | 'reply' | 'error' | 'text' | 'hasAccepted' | 'line'> & { when: string; isMailbox: boolean; isSurfaceLost?: true; isAfterAppQuit?: true; wake?: ShownMessage['wake']; shown?: { state: StatusState; line: string; tone: StatusTone } }
 // sidecar: whether the Antigravity sidecar polls the board now (#1396).
-type Messaging = { connections: readonly Connection[]; mailboxes?: readonly Connection[]; surfaces?: { connections: readonly Connection[]; mailboxes: readonly Connection[] }; messages: readonly ShownMessage[]; sidecar?: boolean }
+// holds: the mailboxes of the agy TUI turn-end holds that are looking at the board now (#2045).
+type Messaging = { connections: readonly Connection[]; mailboxes?: readonly Connection[]; surfaces?: { connections: readonly Connection[]; mailboxes: readonly Connection[] }; messages: readonly ShownMessage[]; sidecar?: boolean; holds?: readonly string[] }
 
 const liveTarget = (agent: string, session: string | undefined, connections: readonly Connection[]): Connection | undefined => {
   const matches = session === undefined ? [] : connections.filter(one => address(one.agent, one.session) === address(agent || 'claude', session))
@@ -53,14 +56,16 @@ const reachable = (agent: string, session: string | undefined, target: AgentTarg
   const found = liveTarget(agent, session, targets)
   return found?.scope === 'mailbox' && target?.isClosed === true ? undefined : found
 }
-// A Codex desktop app turn the receiver said `starting` for runs in the background for as long as the model takes, and the
-// receiver keeps its connection until the receipt is in: while it does, the turn is running, not unconfirmed (#557).
+// A Codex desktop app turn (#557), a closed Codex terminal session's resume (#2037), or an OpenClaw session turn (#2039), the receiver said `starting` for runs in the
+// background for as long as the model takes, and the receiver keeps its connection until the receipt is in: while it
+// does, the turn is running, not unconfirmed.
+const isBackgroundTurn = (one: ShownMessage): boolean => one.isAfterAppQuit === true || one.isCliResume === true || one.line === 'reopen' && agentOf(one.to) === 'openclaw'
 const isAppTurnRunning = (one: ShownMessage, connections: readonly Connection[], now: number): boolean =>
-  one.isAfterAppQuit === true && one.status === 'uncertain' && one.error === '' && one.hasAccepted !== true && one.reply === ''
+  isBackgroundTurn(one) && one.status === 'uncertain' && one.error === '' && one.hasAccepted !== true && one.reply === ''
   && one.claimed > 0 && one.awaitsStart !== true
   && connections.some(c => c.id === one.target && c.turn === one.turn && !c.contested && c.expires > now)
 // reportedAt: when the card's session last reported, so an answer handed over before it reads Answered.
-export const rowReceipt = (agent: string, session: string | undefined, messages: readonly ShownMessage[], now: number, s: Strings, answers?: string, isSurfaceLost: (one: ShownMessage) => boolean = one => one.isSurfaceLost === true, connections: readonly Connection[] = [], reportedAt?: number): { receipt?: Receipt } => {
+export const rowReceipt = (agent: string, session: string | undefined, messages: readonly ShownMessage[], now: number, s: Strings, answers?: string, isSurfaceLost: (one: ShownMessage) => boolean = one => one.isSurfaceLost === true, connections: readonly Connection[] = [], reportedAt?: number, routeLine = ''): { receipt?: Receipt } => {
   // A kept question (no live session here) is found by the one message the board sent to answer it; a message
   // with no such link is no receipt for it. Only the board sets that link, so the question id alone names the
   // message. On a live question's card, an answer to another question is no receipt for this one (#725), while
@@ -73,7 +78,13 @@ export const rowReceipt = (agent: string, session: string | undefined, messages:
   // A claim reads from its stored receipt alone, live connection or not (owner, #1843 answer 2); a Codex app turn the
   // receiver still holds is the one reading only the page makes.
   const status = isAppTurnRunning(one, connections, now) ? 'accepted' : one.status
-  const shown = messageStatus({ ...one, status, isSurfaceLost: isSurfaceLost(one) }, now, s, reportedAt)
+  const said = messageStatus({ ...one, status, isSurfaceLost: isSurfaceLost(one) }, now, s, reportedAt)
+  // A message the receiver holds says why beside Queued, since a card with a receipt hides its route line (#1511). Only the
+  // live connection it was sent to counts, and only while the receipt reads Queued (not Unsure, nor a wake's own line).
+  // routeLine: the line a task row shows above its receipt; a reason that line already names is not said twice.
+  const holder = one.status === 'queued' && said?.state === 'queued' && one.wake === undefined ? connections.find(c => c.id === one.target && !c.contested && c.expires > now) : undefined
+  const held = holder?.reason === undefined ? '' : holdText(holder.reason, s)
+  const shown = said !== null && held !== '' && !routeLine.includes(held) ? { ...said, line: `${said.line} ${held}` } : said
   return { receipt: { id: one.id, status, reply: one.reply, error: one.error, text: one.text, ...(one.line === undefined ? {} : { line: one.line }), ...(one.wake === undefined ? {} : { wake: one.wake }), ...(one.hasAccepted === true ? { hasAccepted: true } : {}), ...(isSurfaceLost(one) ? { isSurfaceLost: true as const } : {}), ...(one.isAfterAppQuit === true ? { isAfterAppQuit: true as const } : {}), isMailbox: isMailboxTarget(one.target), when: relativeTime(one.updated, now, s), ...(shown === null ? {} : { shown: { state: shown.state, line: shown.line, tone: shown.tone } }) } }
 }
 // The person's answer to this question reached its session: the session took it, or replied.
@@ -108,28 +119,34 @@ const codexResumeHint = (agent: string, state: RowState | undefined, s: Strings)
 // Enrollment can lag the board opening; Copy-only active Codex cards explain the same next-turn limit either way.
 const codexCopyHint = (agent: string, state: RowState | undefined, s: Strings): string => agent === 'codex' && (state === 'idle' || state === 'working') ? s.serveCodexCopyHint : ''
 
+const holdText = (hold: HoldReason, s: Strings): string => hold === 'busy' ? s.serveHoldBusy : hold === 'cannot-tell' ? s.serveHoldCannotTell : hold === 'needs-update' ? s.serveHoldNeedsUpdate(CODEX_LEAST_VERSION) : s.serveHoldWatching
 // One honest line for a route: when the message arrives, chosen from the receiver's record (#1351). A route
 // the record has not shown live also says only Copy is offered.
-export const routeText = (line: RouteLine, canSend: boolean, agent: string, s: Strings, state: RowState = 'idle', reason?: Exclude<SendDecision, { canSend: true }>['reason'], surface?: string): string => {
-  const name = isClaudeAgent(agent) ? 'Claude' : agentLabel(agent, s)
+// hold: why the card's receiver says it holds messages (#1511). It names that instead of when a message goes in, on a live
+// route whose line is only a time (now, afterWait); a line that asks for something (step end, next turn, reopen) keeps its words.
+export const routeText = (line: RouteLine, canSend: boolean, agent: string, s: Strings, state: RowState = 'idle', reason?: Exclude<SendDecision, { canSend: true }>['reason'], surface?: string, hold?: HoldReason): string => {
   if (reason === 'STATE_UNKNOWN') return s.serveLineStateUnknown
   if (reason === 'SHADOWED') return s.serveLineShadowed
-  if (reason === 'TURN_RUNNING') return s.serveSendBusy(name)
+  if (reason === 'TURN_RUNNING') return s.serveSendBusy
+  // A Codex that needs an update starts nothing until it is updated, so no turn of the person's can be joined (#2038).
+  if (hold !== undefined && canSend && (line === 'now' || line === 'afterWait')) return line === 'afterWait' && hold !== 'needs-update' ? `${holdText(hold, s)} ${s.serveHoldMayJoin}` : holdText(hold, s)
   if (!canSend && line === 'nextTurn' && codexCopyHint(agent, state, s)) return s.serveCodexCopyHint
   if (line === 'none' && !canSend && agent === 'codex' && state === 'ended') return codexResumeHint(agent, state, s)
   // Codex's daemon receiver takes `afterWait` on idle because it starts a message within seconds with a Codex window open,
   // after a watch of up to about 10 minutes without one, before starting a message (#1578, #1814, #1652). Each route line maps cleanly to its own text.
   // The Antigravity app has no "send only if idle": a wake the board hands out just as the person starts a turn may
   // land in that turn, a window the owner accepted on 2026-11-18 on the condition that the card says so (#1396).
-  const idleNow = agent === 'antigravity' ? `${s.serveLineNow(name)} ${s.agyMayJoin}` : s.serveLineNow(name)
-  const text = line === 'now' ? (isClaudeAgent(agent) ? s.claudeSendNow : state === 'working' ? s.serveLineNowWorking(name) : idleNow)
-    : line === 'afterWait' ? s.serveLineSoon(name)
-    : line === 'stepEnd' ? (isClaudeAgent(agent) ? s.claudeSendWorking : s.serveLineStepEnd(name))
-    : line === 'nextTurn' ? s.serveNextTurnHint(name)
+  const idleNow = agent === 'antigravity' ? `${s.serveLineNow} ${s.agyMayJoin}` : s.serveLineNow
+  const text = line === 'now' ? (isClaudeAgent(agent) ? s.claudeSendNow : state === 'working' ? s.serveLineNowWorking : idleNow)
+    : line === 'afterWait' ? s.serveLineSoon
+    : line === 'stepEnd' ? (isClaudeAgent(agent) ? s.claudeSendWorking : s.serveLineStepEnd)
+    : line === 'nextTurn' ? s.serveNextTurnHint
     : line === 'chatOpen' ? s.serveNextOpenHint
     // The Codex desktop app receiver runs the turn only once the app has let go of the conversation (#557): its card says so.
-    : line === 'reopen' ? (agent === 'codex' && surface === SURFACE_IDS.codexApp ? s.serveLineReopenCodexApp : s.serveLineReopen(name))
-    : s.serveLineNone(name)
+    // An OpenClaw chat that is open does not show a background turn until it is opened again (#2039).
+    // A Codex terminal session whose window closed is resumed the same way, and its reply waits while Codex holds it (#2037).
+    : line === 'reopen' ? (agent === 'codex' && surface === SURFACE_IDS.codexApp ? s.serveLineReopenCodexApp : agent === 'codex' && surface === SURFACE_IDS.codexCli ? s.serveLineReopenCodexCli : agent === 'openclaw' ? s.serveLineReopenOpenClaw : s.serveLineReopen)
+    : s.serveLineNone
   return canSend || line === 'none' ? text : `${text} ${s.serveLineUnrecorded}`
 }
 
@@ -521,6 +538,8 @@ export const handledOnly = (messaging: Messaging): Messaging => ({
       error: /^(TIMEOUT|EXPIRED|DISMISSED)/.exec(one.error)?.[0] ?? (isEndedUncertain(one) ? 'ENDED_UNCERTAIN' : /TIMEOUT/.test(one.error) ? 'TIMEOUT' : ''),
       ...(one.hasAccepted === true ? { hasAccepted: true } : {}),
       ...(isSurfaceLost ? { isSurfaceLost: true as const } : {}),
+      // A lapsed mailbox's message reads the same on the phone as on the computer: it waits for its session (#1432).
+      ...(one.lapsedAt === undefined ? {} : { lapsedAt: one.lapsedAt }),
       hops: 0,
       claimed: 0,
       ...(one.answers === undefined ? {} : { answers: one.answers }),
@@ -560,7 +579,9 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
   const isSending = (target: AgentTarget | null): boolean => target !== null && sending.has(sendKey(target))
   const stateOfSession = (agent: string, session: string): RowState | undefined => sessionState(view, agent, session)
   // A live connection hides its session's mailbox only on a route its record shows for the session's state now (#318).
-  const known = sidecarRoutes(routes, messaging?.sidecar === true)
+  const offered = sidecarRoutes(routes, messaging?.sidecar === true)
+  // A hold's route belongs to its own session, so it is left out here and added back for the one target that holds (decisionFor).
+  const known = holdRoutes(offered, false)
   const targets = deliveryTargets(messaging?.connections ?? [], messaging?.mailboxes, live => isRecordedRoute(live, stateOfSession, known))
   const surfaceConnections = messaging?.surfaces ? messaging.surfaces.connections : (messaging?.connections ?? [])
   const surfaceMailboxes = messaging?.surfaces ? messaging.surfaces.mailboxes : messaging?.mailboxes
@@ -569,7 +590,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
     reachable(agent, session, target, surfaceTargets)?.surface
     ?? liveTarget(agent, session, surfaceConnections)?.surface
     ?? (target?.isClosed === true ? undefined : liveTarget(agent, session, surfaceMailboxes ?? [])?.surface)
-  const decisionFor = (target: Connection): SendDecision => sendDecision(target.id, messaging?.connections ?? [], messaging?.mailboxes ?? [], stateOfSession, known, group?.now ?? 0)
+  const decisionFor = (target: Connection): SendDecision => sendDecision(target.id, messaging?.connections ?? [], messaging?.mailboxes ?? [], stateOfSession, holdRoutes(offered, messaging?.holds?.includes(target.id) === true), group?.now ?? 0)
   const isMessageSurfaceLost = (one: ShownMessage): boolean => isMailboxSurfaceLost(one, messaging?.mailboxes)
   const onLan = (mode: SendMode): SendMode => (isLan && mode === 'send' ? 'open' : mode)
   const lanInfo = (mode: SendMode, agent: string): string | null => (isLan && mode === 'send' ? s.serveLanSend(agentLabel(agent || 'claude', s)) : null)
@@ -657,7 +678,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
       const connection = route?.canSend === true ? found : undefined
       const mode = connection ? (connection.scope === 'mailbox' ? 'mailbox' : 'connected') : found ? 'none' : isContested || !allowResume && baseMode === 'send' ? 'open' : baseMode
       const send = onLan(mode)
-      const lineOf = found !== undefined && route !== undefined ? { line: route.line, canSend: route.canSend, lineText: routeText(route.line, route.canSend, ask.agent, s, askState, route.canSend ? undefined : route.reason, found.surface) }
+      const lineOf = found !== undefined && route !== undefined ? { line: route.line, canSend: route.canSend, lineText: routeText(route.line, route.canSend, ask.agent, s, askState, route.canSend ? undefined : route.reason, found.surface, found.reason) }
         : send === 'send' ? { line: 'reopen' as const, canSend: true, lineText: routeText('reopen', true, ask.agent, s) } : { line: 'none' as const, canSend: false, lineText: '' }
       // A phone on the local network gets the id, but neither the command nor its folder.
       const hint = replyHint(ask, s, !isLan, true)
@@ -729,7 +750,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
       const connection = route?.canSend === true ? found : undefined
       const mode = connection ? (connection.scope === 'mailbox' ? 'mailbox' : 'connected') : found ? 'none' : isContested || !allowResume && baseMode === 'send' ? 'open' : baseMode
       const send = onLan(mode)
-      const lineOf = found !== undefined && route !== undefined ? { line: route.line, canSend: route.canSend, lineText: routeText(route.line, route.canSend, row.agent, s, state, route.canSend ? undefined : route.reason, found.surface) }
+      const lineOf = found !== undefined && route !== undefined ? { line: route.line, canSend: route.canSend, lineText: routeText(route.line, route.canSend, row.agent, s, state, route.canSend ? undefined : route.reason, found.surface, found.reason) }
         : send === 'send' ? { line: 'reopen' as const, canSend: true, lineText: routeText('reopen', true, row.agent, s) } : { line: 'none' as const, canSend: false, lineText: isLan && allowResume && baseMode === 'send' ? '' : codexResumeHint(row.agent, state, s) }
       // A Claude session still at work that this board cannot reach: its card says so and copies.
       const isOpenClaude = !isLan && send === 'claude' && row.auto !== 'ended'
@@ -757,7 +778,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
           ...(row.rowState === undefined ? {} : { rowState: row.rowState }),
         }),
         ...(connection === undefined ? {} : { delivery: { id: connection.id, turn: connection.turn, agent: connection.agent, ...(connection.surface === SURFACE_IDS.codexApp ? { isAfterAppQuit: true as const } : {}) } }),
-        ...(isLan ? {} : rowReceipt(row.agent, row.nativeSession, messaging?.messages ?? [], group?.now ?? 0, s, undefined, isMessageSurfaceLost, messaging?.connections, row.at)),
+        ...(isLan ? {} : rowReceipt(row.agent, row.nativeSession, messaging?.messages ?? [], group?.now ?? 0, s, undefined, isMessageSurfaceLost, messaging?.connections, row.at, lineOf.lineText)),
         key: item.key,
         project: row.project,
         title: row.title,
@@ -910,8 +931,40 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
   if (isLan) {
     for (const item of [...model.asks, ...model.reminder, ...model.older, ...model.idle, ...model.stopped, ...model.groups.flatMap(one => one.rows), ...model.finished, ...model.recent]) delete item.dir
     for (const row of [...model.idle, ...model.stopped, ...model.groups.flatMap(one => one.rows)]) delete row.sessionId
+    lanApprovals(model)
   }
   return model
+}
+
+// A Codex approval step names its command (#1798), and the command is the computer's only, like a resume command: the page on
+// the local network gets the plain line. A key is built from the step's words and a press names it, so a key keeps a short
+// hash of what was cut, and `lanKey` gives the same key from the computer's side to find the item the press names.
+const APPROVAL_HEADS = Object.values(STRINGS).map(words => ({ head: words.codexApprovalCommand('', '').split('')[0]!, plain: words.codexApprovalStep }))
+// The earliest heading in any language is the step's own: the command after it may hold another language's heading, and
+// cutting at that one would keep the command words before it (#1805).
+const lanWords = (text: string, isKey: boolean): string => {
+  const found = APPROVAL_HEADS.map(one => ({ ...one, at: text.indexOf(one.head) })).filter(one => one.at >= 0).sort((a, b) => a.at - b.at)[0]
+  if (found === undefined) return text
+  return `${text.slice(0, found.at)}${found.plain}${isKey ? `#${sha256(text.slice(found.at + found.head.length)).slice(0, 8)}` : ''}`
+}
+const LAN_KEYS = new Set(['key', 'unhideKey', 'hideKey', 'questionId'])
+const lanApprovals = (value: unknown): void => {
+  if (typeof value !== 'object' || value === null) return
+  const record = value as Record<string, unknown>
+  // A note beside approval words comes from the same step, and so do the command and
+  // link the question's words imply: the network must read none of them.
+  const isApproval = Object.values(record).some(one => typeof one === 'string' && APPROVAL_HEADS.some(({ head }) => one.includes(head)))
+  for (const name of Object.keys(record)) {
+    const one = record[name]
+    // The answer choices and the agent's own options are read from the same step's words, one string each and without
+    // the heading, so the network gets none of them (codex_952 on #1805); a phone cannot answer an approval anyway.
+    if (isApproval && name === 'answers' && Array.isArray(one)) { record[name] = []; continue }
+    if (isApproval && name === 'native' && typeof one === 'object' && one !== null) { record[name] = { ...one, options: [] }; continue }
+    if (typeof one !== 'string') { lanApprovals(one); continue }
+    if (isApproval && (name === 'note' || name === 'noteLine')) record[name] = ''
+    else if (isApproval && (name === 'command' || name === 'link')) record[name] = null
+    else record[name] = lanWords(one, LAN_KEYS.has(name))
+  }
 }
 
 // `asked`: with a reply, the question the page showed it under ('' for none). `fp`: the line's
@@ -945,22 +998,36 @@ export const replyText = (raw: string): string =>
 // gone or changed since the page drew it is refused, never taken for the one now in its place.
 // From the local network (`isLan`) a reply to an agent is refused: it would run a program on
 // the computer, and the network's page is plain HTTP that others on the network could read.
-export const serveAction = (items: readonly BoardItem[], request: ServeRequest, s: Strings = ZH_TW, isLan = false, connections: readonly Connection[] = [], isMessaging = false, allowResume = false, _routes: readonly ReceiverRoutes[] = RECEIVER_ROUTES): ServeAction => {
-  const action = actionOf(items, request, s, isLan, connections, isMessaging, allowResume)
+// A key the phone names is the hashed form `lanWords` gives a key holding approval
+// words: the computer finds the item by the key it filed, or by that hashed form.
+// Both the action and its final check resolve the same way, so a press on an approval
+// card from the phone is checked against the line the phone drew.
+const findItem = (items: readonly BoardItem[], key: string, isLan: boolean): BoardItem | undefined =>
+  items.find(one => one.key === key) ?? (isLan ? items.find(one => lanWords(one.key, true) === key) : undefined)
+
+export const serveAction = (items: readonly BoardItem[], request: ServeRequest, s: Strings = ZH_TW, isLan = false, connections: readonly Connection[] = [], isMessaging = false, allowResume = false, _routes: readonly ReceiverRoutes[] = RECEIVER_ROUTES, hiddenKeys: readonly string[] = []): ServeAction => {
+  const action = actionOf(items, request, s, isLan, connections, isMessaging, allowResume, hiddenKeys)
   if (action.type === 'refuse' && action.note === '') return { type: 'refuse', note: s.pressNothing }
   if (action.type !== 'tick' && action.type !== 'archive' && action.type !== 'done' && action.type !== 'send' && action.type !== 'message') return action
   // The key is a project and a title, which another session's block can take over, and a step
   // can be reworded under it: the press goes through only on the block and words the page drew.
-  const item = items.find(one => one.key === request.key)
+  const item = findItem(items, request.key, isLan)
 
   if (item === undefined || request.fp !== fingerprint(item, items, request.type === 'tick' && (item.type === 'ask' || request.line !== undefined))) return { type: 'refuse', note: s.boardLineChanged }
   return action.type === 'tick' ? { ...action, ref: guardStep(action.ref, items) } : action
 }
 
-const actionOf = (items: readonly BoardItem[], request: ServeRequest, s: Strings, isLan: boolean, connections: readonly Connection[], isMessaging: boolean, allowResume: boolean): ServeAction => {
-  // A hidden question is off the board: it is named by the key it was hidden under.
-  if (request.type === 'unhide') return request.key.startsWith('hidden:') ? { type: 'unhide', key: request.key.slice('hidden:'.length) } : { type: 'refuse', note: '' }
-  const item = items.find(one => one.key === request.key)
+const actionOf = (items: readonly BoardItem[], request: ServeRequest, s: Strings, isLan: boolean, connections: readonly Connection[], isMessaging: boolean, allowResume: boolean, hiddenKeys: readonly string[] = []): ServeAction => {
+  // A hidden question is off the board: it is named by the key it was hidden under. That key
+  // holds the step's words, so the key the phone names is the hashed form `lanWords` gives
+  // it: file the press under the key the computer filed it under.
+  if (request.type === 'unhide') {
+    if (!request.key.startsWith('hidden:')) return { type: 'refuse', note: '' }
+    const shown = request.key.slice('hidden:'.length)
+    const filed = isLan ? hiddenKeys.find(key => key === shown || lanWords(`hidden:${key}`, true) === request.key) : undefined
+    return { type: 'unhide', key: filed ?? shown }
+  }
+  const item = findItem(items, request.key, isLan)
   if (item === undefined) return { type: 'refuse', note: s.boardLineChanged }
   if (request.type === 'tick') {
     if (item.type === 'ask') {
@@ -1019,7 +1086,7 @@ const actionOf = (items: readonly BoardItem[], request: ServeRequest, s: Strings
     return { type: 'message', connection: { id: connected.id, turn: connected.turn, agent: connected.agent, ...(connected.surface === SURFACE_IDS.codexApp ? { isAfterAppQuit: true as const } : {}) }, text, title, ...(item.type === 'ask' && item.ask.questionId !== undefined ? { answers: item.ask.questionId } : {}) }
   }
   if (connected) return { type: 'refuse', note: s.boardLineChanged }
-  if (item.type === 'row' && item.row.auto === 'working') return { type: 'refuse', note: s.serveSendBusy(agentLabel(agent || 'claude', s)) }
+  if (item.type === 'row' && item.row.auto === 'working') return { type: 'refuse', note: s.serveSendBusy }
   if (mode !== 'send' || target === null) return { type: 'refuse', note: infoOf(mode, agent, title, item.type === 'ask' ? item.ask.session : '', s) }
   if (isLan) return { type: 'refuse', note: s.serveLanSend(agentLabel(agent || 'claude', s)) }
   // A closed progress record is not a live receiver. Resuming a saved session is a
@@ -1098,18 +1165,18 @@ export const requestProblem = (request: PageRequest, hosts: readonly string[], t
 // The words the page's script fills in itself, each with its blanks as \u0001 and \u0002.
 const PAGE_WORDS = [
   'importNoBlock', 'pasteReview',
-  'claudeSendWorking', 'messageTakeBack', 'messageDismiss',
+  'claudeSendWorking', 'messageTakeBack', 'messageDismiss', 'boardQueuedCount',
   'serveLineStepEnd', 'serveReopenRunning', 'serveReopenWaitingCodexApp', 'serveQueueNextTurn', 'serveQueuingNextTurn', 'serveQueuedNextTurn', 'serveQueueNextOpen', 'serveQueuingNextOpen', 'serveQueuedNextOpen', 'pressFailed', 'messagesQueued', 'messagesFailed', 'statusSending', 'statusRetrying', 'statusUnreachable',
   'sessionsTitle', 'sessionsWaiting', 'sessionsTimedOut',
   'questionReviewOnly', 'hiddenCount', 'showAgain', 'answeredHide', 'answeredWaiting', 'rowUnsure', 'windowMayBeClosed',
   'archiveNow', 'cleanUp', 'boardLarge', 'stoppedCount',
   'tidyBulk', 'tidyStopped', 'tidyAgent', 'tidyOlder', 'tidyValue', 'tidyPreviewButton', 'tidyConfirmButton', 'tidyCancelButton', 'tidyCancelled', 'tidyExpired', 'tidyInvalid', 'tidyNeedsTerminal', 'tidyConfirmPrompt', 'tidyConfirmKey', 'tidyPreviewCount', 'tidyResult', 'tidyPartial',
-  'serveClosed', 'serveMoved', 'serveClose', 'serveOffline', 'serveSessionLost', 'serveTickNext', 'serveArchive', 'confirmDone', 'serveCopyResume', 'serveCopyCommand',
+  'serveClosed', 'serveMoved', 'serveClose', 'serveOffline', 'serveSessionLost', 'serveTickNext', 'serveArchive', 'confirmDone', 'serveUndo', 'serveCopyResume', 'serveCopyCommand',
   'serveOpenLink', 'serveMore', 'serveReplyPlaceholder', 'serveMessagePlaceholder', 'serveSend', 'serveSending',
   'copied', 'pressDone', 'pressFailed', 'pressTimedOut', 'pressEmpty', 'pressPending', 'boardCopyFailedBelow',
   'pgNeeds', 'pgAgents', 'pgDone', 'pgTabTitle', 'pgWorking', 'pgNoWorking', 'pgQuietAsking', 'pgQuietStopped', 'pgNothing', 'pgNothingHint',
   'pgPulse', 'pgPulseNeeds', 'pgPulseWorking', 'pgPulseStopped', 'pgPulseDone', 'pgSyncHint', 'pgStaleShort', 'pgStaleHint', 'pgRouteQueue', 'pgRouteCopy', 'pgRowStaleHint', 'justNow', 'minutesAgo',
-  'pgOlder', 'pgOlderOne', 'pgSeeAll', 'pgMore', 'pgWriteOwn', 'pgCopyAnswer', 'pgStuck', 'pgTodo', 'pgLast', 'pgStoppedAt', 'pgBarLabel', 'barStyleInk', 'barStyleBlue', 'barStyleGreen', 'barStyleHead', 'themeLight', 'themeDark', 'themeSystem', 'themeMenu',
+  'pgOlder', 'pgOlderOne', 'pgOlderAnswered', 'pgOlderAnsweredOne', 'pgSeeAll', 'pgMore', 'pgWriteOwn', 'pgCopyAnswer', 'pgStuck', 'pgTodo', 'pgLast', 'pgStoppedAt', 'pgBarLabel', 'barStyleInk', 'barStyleBlue', 'barStyleGreen', 'barStyleHead', 'themeLight', 'themeDark', 'themeSystem', 'themeMenu',
   'settingsLanguageChanged', 'settingsLanguageOverridden', 'settingsNotifications', 'settingsOn', 'settingsOff', 'settingsDenied', 'settingsUnavailable', 'settingsChanged', 'settingsLanguage',
   'settingsAgentSetup', 'settingsAgentRemove', 'settingsAgentConfirm', 'settingsAgentCancel', 'settingsAgentsBusy', 'settingsAgentsReadFailed',
   'awayForMinutes', 'awayForHours', 'awayAskedNamedOne', 'awayAskedNamed', 'awayAskedGenericOne', 'awayAskedGenericOneAgent', 'awayAskedGeneric',
@@ -1118,7 +1185,7 @@ const PAGE_WORDS = [
   'approvalHead', 'approvalAllow', 'approvalDeny', 'approvalDenyWhy', 'approvalReasonPlaceholder', 'approvalSendDeny', 'approvalSubagent', 'settingsApprovals', 'approvalSwitchFailed',
   'pgReady', 'pgUnreadableReply', 'pgUnknownAge', 'pgCopyChoice', 'pgSendChoice', 'pgPasteIn', 'pgSentTo', 'pgCopyAgain', 'pgCancel',
   'showAllQuestions', 'pgCopyFailed', 'pgOffline', 'pgNotSeen', 'pgNoOthers', 'pgNoOthersFor', 'clearFilters', 'pgStateOpen', 'pgWorkingHint', 'pgPasteLater', 'serveRetry', 'serveCopyMessage', 'serveSendBusy', 'pgNoQuestions', 'pgNoQuestionsElsewhere', 'pgOthers', 'pgStopped', 'pgDoneWeek', 'pgChipEmpty', 'pgStartIn', 'pgStartAny', 'pgConnect', 'pgConnected', 'pgTipNeeds', 'pgTipNeedsOne', 'pgTipWorking', 'pgTipOpen', 'pgTipOpenOne', 'pgTipCantRead', 'pgSideFold', 'pgSideOpen', 'sideClose', 'pgDetailRail',
-  'pgSearchPlaceholder', 'pgSearchLabel', 'pgFilterBar', 'pgFilterAgent', 'pgFilterProject', 'pgFilterInterface', 'pgInterfaceCli', 'pgInterfaceApp', 'pgFilterClear', 'pgSearchEmpty', 'groupWaitOthersCount',
+  'pgSearchPlaceholder', 'pgSearchLabel', 'pgFilterBar', 'pgFilterAgent', 'pgFilterProject', 'pgFilterInterface', 'pgInterfaceCli', 'pgInterfaceApp', 'pgFilterClear', 'pgSearchEmpty', 'groupWaitOthersCount', 'groupMore',
 ] as const satisfies ReadonlyArray<keyof Strings>
 
 export const pageWords = (s: Strings): Record<string, string> => ({
@@ -1271,6 +1338,7 @@ textarea:focus{outline:none;border-color:var(--ink);box-shadow:var(--ring)}
 .sec-head .count{font-size:var(--text-xs);color:var(--muted);font-variant-numeric:tabular-nums}
 .sec>p{margin:0;color:var(--muted)}
 .proj{margin:var(--s3) 0 var(--s2);font-size:var(--text-xs);font-weight:600;color:var(--muted)}
+.proj-more{margin:var(--s1) 0 var(--s2);font-size:var(--text-xs)}
 .rows{border-top:1px solid var(--line-strong)}
 .rows.bare{border-width:0}
 .row-btn:focus-visible{outline-offset:-2px}
@@ -1815,10 +1883,13 @@ const PAGE_SCRIPT = String.raw`
   // The hidden-list key of each hide press still waiting for its answer (#1830).
   var hideWaiting = {};
   var ACT_WAIT_MS = 10000;
+  var UNDO_MS = 8000, undoTimer = 0, undoKey = '', pressSeq = 0;
   // The last message sent from each card or row, so a failed one can go again or be copied.
   var sentLast = {};
   // The board's answer to a card's last press, its status line and tone, until the board's next read brings the receipt (#1843, B4).
   var pressNotes = {};
+  // The id of the message each card sent last, so its card can tell that message's receipt from an earlier one (#1579).
+  var sentIds = {};
   var agentPresence = {};
   var resultSlots = {};
   var lostResults = [];
@@ -1842,7 +1913,7 @@ const PAGE_SCRIPT = String.raw`
     var previous = results[key];
     // A result whose card was gone for a whole update belongs to the showing that went
     // away: when the card comes back, its line is drawn fresh, without the old notice (#815).
-    if (previous && previous.orphaned && !previous.pending) delete results[key];
+    if (previous && previous.orphaned && !previous.pending && !previous.canUndo) delete results[key];
     else if (previous && previous.awaitingRefresh) { previous.revision = revision; previous.awaitingRefresh = false; }
     else if (previous && !previous.pending && previous.tone !== 'alert' && previous.revision && revision && previous.revision !== revision) delete results[key];
     var slot = el('div', 'press-result');
@@ -1877,14 +1948,53 @@ const PAGE_SCRIPT = String.raw`
       }
     }
   }
+  function isSlotHidden(node) {
+    if (!node || node.isConnected === false) return true;
+    for (var cur = node; cur; cur = cur.parentNode) {
+      if (cur.hidden || cur.inert || hasClass(cur, 'gone')) return true;
+      if (cur === document.body || (node.isConnected === undefined && (cur === board || cur.id === 'detail-rail'))) return false;
+    }
+    return true;
+  }
+  function clearUndoOffer() { clearTimeout(undoTimer); undoTimer = 0; undoKey = ''; }
+  function expireUndo() {
+    if (!undoKey) return;
+    if (isHeld()) { undoTimer = setTimeout(expireUndo, 200); return; }
+    var key = undoKey;
+    clearUndoOffer();
+    if (results[key] && results[key].canUndo) {
+      results[key].canUndo = false;
+      if (resultSlots[key]) paintResult(key);
+      keepCopyFocus(drawLostResults);
+    }
+  }
+  function undoAction(targetKey, label, token, go) {
+    if (isUnreachable) return;
+    busyOn(go);
+    if (targetKey && label && !results[targetKey]) results[targetKey] = { label: label };
+    say(w('pressPending'), 'wait', targetKey);
+    call('/api/undo', { token: token }).then(function (data) {
+      var ok = !!(data && data.ok);
+      var retry = !ok && data && data.retryUndo && token;
+      say(data && data.note || w(ok ? 'pressDone' : 'pressFailed'), ok ? 'done' : 'alert', targetKey, undefined, undefined, undefined, retry ? targetKey : undefined, retry ? token : undefined);
+      busyOff(go, ok);
+      refresh();
+    }, function () {
+      say(w('serveOffline'), 'alert', targetKey); busyOff(go, false); unreachable(); refresh();
+    });
+  }
   function restoreNotice(node, result) {
-    if (typeof result.unhideKey !== 'string' || result.unhideKey.indexOf('hidden:') !== 0) return;
-    add(node, add(el('div', 'acts'), button(w('showAgain'), function () { act(result.unhideKey, 'unhide'); })));
+    var acts = el('div', 'acts');
+    if (result.canUndo) { var undoBtn = button(w('serveUndo'), function () { undoAction(result.undoTargetKey || '', result.label || '', result.undoToken || '', undoBtn); }); acts.appendChild(undoBtn); }
+    if (typeof result.unhideKey === 'string' && result.unhideKey.indexOf('hidden:') === 0) acts.appendChild(button(w('showAgain'), function () { act(result.unhideKey, 'unhide'); }));
+    if (acts.firstChild) add(node, acts);
   }
   function hideQuestion(key, unhideKey) {
     return act(key, 'hide', '', '', '', '', '', null, undefined, unhideKey);
   }
   function beginPress() {
+    pressSeq += 1;
+    clearUndoOffer();
     resetTidy(false);
     note.textContent = '';
     note.className = '';
@@ -1899,13 +2009,16 @@ const PAGE_SCRIPT = String.raw`
   }
   // unhideKey: a written hide's Show again. It is part of the result before the first paint, because a card the
   // board already drew away paints the result once, as a lost card, and never again (#1786).
-  function say(text, tone, key, copyText, canRetry, unhideKey) {
+  function say(text, tone, key, copyText, canRetry, unhideKey, undoTargetKey, undoToken) {
     if (key) {
       var slot = resultSlots[key];
       var previous = results[key];
-      results[key] = { text: text || w('pressFailed'), tone: tone || '', copyText: copyText, canRetry: canRetry === true, pending: tone !== 'done' && tone !== 'alert', awaitingRefresh: tone === 'done', revision: previous ? previous.revision : slot ? slot.revision : '', label: previous ? previous.label : slot ? slot.label : '', unhideKey: unhideKey };
+      var canUndo = typeof undoTargetKey === 'string' && undoTargetKey !== '' && typeof undoToken === 'string' && undoToken !== '';
+      if (canUndo) { undoKey = key; clearTimeout(undoTimer); undoTimer = setTimeout(expireUndo, UNDO_MS); }
+      else if (undoKey === key) clearUndoOffer();
+      results[key] = { text: text || w('pressFailed'), tone: tone || '', copyText: copyText, canRetry: canRetry === true, pending: tone !== 'done' && tone !== 'alert', awaitingRefresh: tone === 'done', revision: previous ? previous.revision : slot ? slot.revision : '', label: previous ? previous.label : slot ? slot.label : '', unhideKey: unhideKey, canUndo: canUndo, undoTargetKey: undoTargetKey || '', undoToken: undoToken || '' };
       paintResult(key);
-      if (!slot) keepCopyFocus(drawLostResults);
+      if (!slot || (canUndo && isSlotHidden(slot.node))) keepCopyFocus(drawLostResults);
       return;
     }
     note.textContent = text || '';
@@ -2140,6 +2253,7 @@ const PAGE_SCRIPT = String.raw`
   // that sent it. A failed send keeps the message for Send again and Copy message.
   function act(key, type, text, waiting, session, asked, fp, go, line, unhideKey) {
     if (isUnreachable) return Promise.resolve();
+    var myPress = pressSeq;
     busyOn(go);
     say(waiting || w('pressPending'), 'wait', key);
     // A hide the board wrote may be drawn away before its answer comes: that draw settles it (#1830).
@@ -2158,7 +2272,8 @@ const PAGE_SCRIPT = String.raw`
       answered = true;
       clearTimeout(waitTimer);
       delete hideWaiting[key];
-      say(data.note || w(data.ok ? 'pressDone' : 'pressFailed'), data.ok ? 'done' : 'alert', key, undefined, type === 'send' && !data.ok, data.ok && type === 'hide' && unhideKey ? unhideKey : undefined);
+      var offerUndo = myPress === pressSeq && data.ok && data.canUndo && (type === 'archive' || type === 'done') && data.undoToken;
+      say(data.note || w(data.ok ? 'pressDone' : 'pressFailed'), data.ok ? 'done' : 'alert', key, undefined, type === 'send' && !data.ok, data.ok && type === 'hide' && unhideKey ? unhideKey : undefined, offerUndo ? key : undefined, offerUndo ? data.undoToken : undefined);
       busyOff(go, data.ok);
       return data.ok;
     }, function () {
@@ -2189,8 +2304,8 @@ const PAGE_SCRIPT = String.raw`
     clearResultSlot(key);
   }
   // A queued background turn: a Codex desktop app conversation waits for the app to be quit; any other starts at once (#557).
-  function reopenQueued(agent, isAfterAppQuit) {
-    return isAfterAppQuit ? w('serveReopenWaitingCodexApp') : w('serveReopenRunning', agentName(agent));
+  function reopenQueued(isAfterAppQuit) {
+    return isAfterAppQuit ? w('serveReopenWaitingCodexApp') : w('serveReopenRunning');
   }
   // A send that gets no answer within 2 s is sent again under the same id, while the earlier tries may still answer: the
   // first answer wins, and the board answers an id it knows with the message it stored, so a lost or late answer never
@@ -2221,7 +2336,9 @@ const PAGE_SCRIPT = String.raw`
       tryOnce();
     });
   }
-  function nativeAct(key, text, delivery, session, asked, fp, go, line) {
+  // isAnswer marks a picked answer: only a message that is not an answer is remembered for the card's reset (#1579),
+  // so a picked answer stays answered while the session works on it.
+  function nativeAct(key, text, delivery, session, asked, fp, go, line, isAnswer) {
     if (isUnreachable) return Promise.resolve(false);
     // One press, one message: the same words to the same question of the same session keep their id, whatever connection
     // or line the card shows by then, so a press made again after the receiver reconnected is the same message (#1843, B3.1).
@@ -2232,7 +2349,6 @@ const PAGE_SCRIPT = String.raw`
       if (attempt) attempt.isStopped = true;
       attempt = messageAttempts[slot] = { id: 'AB-' + crypto.randomUUID(), text: text };
     }
-    var who = agentName(delivery.agent);
     // Until the board answers, the card reads Sending, the same word for every route and agent (#1843, B4). The line it
     // leaves names this message, so the message's stored receipt replaces it on the next read of the board.
     busyOn(go);
@@ -2256,15 +2372,18 @@ const PAGE_SCRIPT = String.raw`
       var fallback = !data.ok
         ? w('messagesFailed')
         : line === 'nextTurn'
-          ? w('serveQueuedNextTurn', who)
+          ? w('serveQueuedNextTurn')
           : line === 'chatOpen'
-            ? w('serveQueuedNextOpen', who)
+            ? w('serveQueuedNextOpen')
             : line === 'reopen'
-              ? reopenQueued(delivery.agent, delivery.isAfterAppQuit === true)
+              ? reopenQueued(delivery.isAfterAppQuit === true)
               : w('messagesQueued');
       var noteText = data.note && !(data.ok && line === 'nextTurn' && data.note === w('messagesQueued')) ? data.note : fallback;
       say(noteText, tone, key, undefined, !data.ok);
-      if (data.ok) pressNotes[key] = { text: noteText, tone: tone };
+      if (data.ok) {
+        pressNotes[key] = { text: noteText, tone: tone };
+        if (!isAnswer) sentIds[key] = attempt.id;
+      }
       if (data.ok && results[key]) {
         results[key].messageId = attempt.id;
         clearEnqueueResult(key, pg.sources[key] && pg.sources[key].receipt);
@@ -2273,8 +2392,9 @@ const PAGE_SCRIPT = String.raw`
       return data.ok;
     }, function () {
       // No answer in 30 s, but a read of the board drew this message's receipt: the board has it and answers, so the
-      // press went in and the page stays online.
-      if (isReceiptShown(key, attempt.id)) { busyOff(go, false); return true; }
+      // press went in and the page stays online. The receipt is this message's, so remember its id when it is not a
+      // picked answer: the card's reset matches it once the receipt is acknowledged, the same as the POST-reply path (#1579).
+      if (isReceiptShown(key, attempt.id)) { if (!isAnswer) sentIds[key] = attempt.id; busyOff(go, false); return true; }
       // No answer in 30 s: the board cannot be reached, the words stay in the box, and the board may still have stored
       // the message, so its receipt replaces this line once the board answers again (owner, #1843 B4).
       say(w('statusUnreachable'), 'alert', key, undefined, true);
@@ -2431,7 +2551,7 @@ const PAGE_SCRIPT = String.raw`
       if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); go.click(); }
     });
     var footer = el('div', 'cf');
-    if (isSending === true && mode !== 'mailbox' && !results[key] && !(mode === 'connected' && isClaudeAgent(agent))) add(box, el('p', 'receipt t-wait', w('serveSendBusy', agentName(agent))));
+    if (isSending === true && mode !== 'mailbox' && !results[key] && !(mode === 'connected' && isClaudeAgent(agent))) add(box, el('p', 'receipt t-wait', w('serveSendBusy')));
     if (where) add(footer, el('div', 'where', where));
     if (extras && extras.onCancel) add(footer, navButton(w('pgCancel'), extras.onCancel));
     add(box, input, add(footer, go));
@@ -2528,7 +2648,7 @@ const PAGE_SCRIPT = String.raw`
     if (prevKey) delete opened['card:' + prevKey];
     if (railTransferredKey) { delete opened[railTransferredKey]; railTransferredKey = ''; }
     if (pg.model) draw(pg.model);
-    else renderDetailRail();
+    else { renderDetailRail(); keepCopyFocus(drawLostResults); }
     var restored = prevKey && railItems[prevKey];
     if (restoreFocus && wasInRail && restored && restored.trigger && typeof restored.trigger.focus === 'function') {
       restored.trigger.focus({ preventScroll: true });
@@ -2557,7 +2677,7 @@ const PAGE_SCRIPT = String.raw`
     railTriggerKind = triggerKind || '';
     selectedKey = key;
     if (pg.model) draw(pg.model);
-    else renderDetailRail();
+    else { renderDetailRail(); keepCopyFocus(drawLostResults); }
     if (focusRail) {
       var closeBtn = document.getElementById('detail-close');
       if (closeBtn && typeof closeBtn.focus === 'function') closeBtn.focus({ preventScroll: true });
@@ -2682,7 +2802,7 @@ const PAGE_SCRIPT = String.raw`
     if (one.delivery && one.delivery.isAfterAppQuit) return 'app';
     var surface = String(one.surface || '');
     if (surface === 'IDE (Composer)') return '';
-    if (surface === 'Codex desktop app' || surface === 'IDE' || surface === 'Web') return 'app';
+    if (surface === 'Codex desktop app' || surface === 'Claude Desktop Code' || surface === 'IDE' || surface === 'Web') return 'app';
     if (surface && surface !== 'unknown') return 'cli';
     var id = agentOf(ref);
     if (one.isOwn || ref.isOwn || !id || id === '?' || id === 'cursor') return '';
@@ -2830,13 +2950,13 @@ const PAGE_SCRIPT = String.raw`
     parts.msg.className = isQueuedState ? 'msg' : 'msg ok';
     parts.msg.textContent = pressNote ? pressNote.text : isQueuedState
       ? (parts.line === 'stepEnd'
-          ? (isClaudeAgent(parts.agent) ? w('claudeSendWorking') : w('serveLineStepEnd', agentName(parts.agent)))
+          ? (isClaudeAgent(parts.agent) ? w('claudeSendWorking') : w('serveLineStepEnd'))
           : parts.line === 'nextTurn'
-            ? w('serveQueuedNextTurn', agentName(parts.agent))
+            ? w('serveQueuedNextTurn')
             : parts.line === 'chatOpen'
-              ? w('serveQueuedNextOpen', agentName(parts.agent))
+              ? w('serveQueuedNextOpen')
               : parts.line === 'reopen'
-                ? reopenQueued(parts.agent, parts.isAfterAppQuit)
+                ? reopenQueued(parts.isAfterAppQuit)
                 : w('messagesQueued'))
       : state.mode === 'sent' ? w('pgSentTo', agentName(parts.agent), state.text)
       : parts.canHide ? w(parts.late ? 'pgPasteLater' : 'pgPasteIn', state.text, agentName(parts.agent)) : w('copied');
@@ -3166,6 +3286,14 @@ const PAGE_SCRIPT = String.raw`
     }
     add(body, parts.after);
     if (ask.receipt && (ask.receipt.error === 'DISMISSED' || ask.receipt.isSurfaceLost === true || !isClaudeAgent(ask.agent) && (ask.receipt.status === 'rejected' || isEndedUncertainReceipt(ask.receipt))) && cardState[key] && (cardState[key].mode === 'sent' || cardState[key].mode === 'queued')) delete cardState[key];
+    // The message this card sent was taken and its turn is over, yet the question is still open and the board counts
+    // it as waiting again (#1334, #1296): the card offers its answers again rather than Already answered, hide (#1579).
+    // Only a message that is not a picked answer resets the card: a picked answer stays answered while the session
+    // works on it, and sentIds is recorded for Write your own sends alone.
+    if (ask.receipt && ask.receipt.status === 'acknowledged' && ask.receipt.id === sentIds[key] && !isSent(ref) && cardState[key] && (cardState[key].mode === 'sent' || cardState[key].mode === 'queued')) {
+      delete cardState[key];
+      delete pressNotes[key];
+    }
     var receiptEl = ask.receipt ? receiptLine(ask.receipt, key, ask.agent, !!ask.delivery) : null;
     if (receiptEl) {
       parts.hasReceipt = true;
@@ -3205,7 +3333,7 @@ const PAGE_SCRIPT = String.raw`
     var mode = ask.send;
     if (mode !== 'connected' && mode !== 'mailbox' && mode !== 'send') { copy(answer, key, function () { setMode(key, 'copied', answer); }); return; }
     var run = function () {
-      var sent = mode === 'connected' || mode === 'mailbox' ? nativeAct(key, answer, ask.delivery, ask.session, ask.text, ask.fp, node || el('button'), ask.line) : act(key, 'send', answer, w('serveSending', agentName(ask.agent)), ask.session, ask.text, ask.fp, node);
+      var sent = mode === 'connected' || mode === 'mailbox' ? nativeAct(key, answer, ask.delivery, ask.session, ask.text, ask.fp, node || el('button'), ask.line, true) : act(key, 'send', answer, w('serveSending', agentName(ask.agent)), ask.session, ask.text, ask.fp, node);
       return sent.then(function (ok) { if (ok) setMode(key, mode === 'connected' || mode === 'mailbox' || ask.line === 'stepEnd' ? 'queued' : 'sent', answer); return ok; });
     };
     sentLast[key] = { text: answer, again: run };
@@ -3901,9 +4029,24 @@ const PAGE_SCRIPT = String.raw`
       var any = group.entries.some(function (one) { return one.show; });
       reveal(group.block, any);
       if (group.ul) toggleClass(group.ul, 'bare', !any);
+      if (!group.more) return;
+      var isAll = opened[group.foldKey] === true;
+      // The newest by time, not the first drawn: an open row keeps the list's order (settle), so a block that moved
+      // up in time may be drawn below older ones and must still show.
+      var shownRows = group.entries.filter(function (one) { return one.show; });
+      var newest = shownRows.slice().sort(function (a, b) { return b.at - a.at; }).slice(0, ${PROJECT_SHOWN});
+      if (!isAll) shownRows.forEach(function (one) { if (newest.indexOf(one) < 0) reveal(one.block, false); });
+      var folded = isAll ? 0 : shownRows.length - newest.length;
+      setText(group.moreButton, folded ? w('groupMore', folded) : '');
+      reveal(group.more, folded > 0);
     });
     setText(pg.nodes.needsCount, count.cards);
     if (pg.nodes.needsCount) pg.nodes.needsFlag.setAttribute('data-needs-count', String(count.cards));
+    if (pg.nodes.needsOnWay) {
+      var onWay = count.shown - count.cards;
+      setText(pg.nodes.needsOnWay, onWay > 0 ? w('boardQueuedCount', onWay) : '');
+      pg.nodes.needsOnWay.hidden = onWay <= 0;
+    }
     var isFiltered = hasActiveFilters();
     // A filter that hides every question must not read as "nothing needs you" while some wait elsewhere (#1144).
     var scope = pg.filters.agents.length
@@ -3926,11 +4069,18 @@ const PAGE_SCRIPT = String.raw`
     document.title = waitingShown ? w('pgTabTitle', waitingShown) : 'Agent Board';
     if (pg.model && pg.model.view) setText(pg.nodes.workingEmpty, quietLine(pg.model.view.quiet, pg.model.view.now));
     reveal(pg.nodes.workingEmpty, count.working === 0 && !isFiltered);
-    // The line counts every older question the filters allow, drawn or not.
-    if (pg.olderRefs) count.older = pg.olderRefs.filter(function (ref) { return matches(agentOf(ref), projectOf(ref), interfaceOf(ref), searchHaystack(ref), tokens); }).length;
+    // The line counts every older question the filters allow, drawn or not. Its words count only those with no answer
+    // handed to their session; answered ones stay on the shelf with their receipt (#1137). An answer the session took
+    // stays handed once the open limit turns its receipt uncertain (hasAccepted), as isAnswerHanded reads it on the server.
+    var olderAnswered = 0;
+    if (pg.olderRefs) {
+      var olderShown = pg.olderRefs.filter(function (ref) { return matches(agentOf(ref), projectOf(ref), interfaceOf(ref), searchHaystack(ref), tokens); });
+      count.older = olderShown.length;
+      olderAnswered = olderShown.filter(function (ref) { var receipt = source(ref).receipt; return !!receipt && (receipt.status === 'accepted' || receipt.status === 'acknowledged' || receipt.status === 'uncertain' && receipt.hasAccepted === true); }).length;
+    }
     if (pg.nodes.waitingOthersToggle) setText(pg.nodes.waitingOthersToggle, w('groupWaitOthersCount', count.waitingOthers));
     reveal(pg.nodes.waitingOthersBlock, count.waitingOthers > 0);
-    if (pg.nodes.olderLine) setText(pg.nodes.olderLine, plural('pgOlder', count.older));
+    if (pg.nodes.olderLine) setText(pg.nodes.olderLine, count.older > olderAnswered ? plural('pgOlder', count.older - olderAnswered) : plural('pgOlderAnswered', olderAnswered));
     reveal(pg.nodes.olderBlock, count.older > 0);
     Object.keys(pg.nodes.counts).forEach(function (name) { setText(pg.nodes.counts[name], name === 'done' ? w('pgDoneWeek', count.done) : count[name]); });
     pg.sections.forEach(function (section) {
@@ -4271,8 +4421,14 @@ const PAGE_SCRIPT = String.raw`
     var flag = el('h2', 'flag', w('pgNeeds'));
     var total = el('b', '', String(Math.max(0, view.needs.n - pg.sentTotal)));
     add(flag, total);
+    // A question whose answer is on its way leaves the count (#1296); the heading says how many, in the status line's
+    // words, so a 0 does not read as the question gone (#1579).
+    var onWay = el('span', 'count', pg.sentTotal ? w('boardQueuedCount', pg.sentTotal) : '');
+    onWay.hidden = !pg.sentTotal;
+    add(flag, onWay);
     flag.setAttribute('data-needs-count', String(Math.max(0, view.needs.n - pg.sentTotal)));
     pg.nodes.needsCount = total;
+    pg.nodes.needsOnWay = onWay;
     pg.nodes.needsFlag = flag;
     var sheet = el('div', 'sheet');
     var list = el('ul', 'cards');
@@ -4444,9 +4600,12 @@ const PAGE_SCRIPT = String.raw`
     var body = el('div');
     order.forEach(function (name) {
       var list = el('ul', 'rows');
-      var group = { ul: list, entries: [], block: null };
+      // #922: the most recent rows of a project show; the rest fold under one "+N more" that opens them in place.
+      // layout() picks which, among the rows the filters leave, so the count always says what the press opens.
+      var group = { ul: list, entries: [], block: null, foldKey: 'more:project:' + name, more: null, moreButton: null };
       by[name].forEach(function (ref) {
         var one = rowItem(ref, 'others', 'others', false);
+        one.at = ref.at || 0;
         group.entries.push(one);
         add(list, one.li);
       });
@@ -4456,6 +4615,15 @@ const PAGE_SCRIPT = String.raw`
       }
       pg.groups.push(group);
       add(body, list);
+      if (by[name].length > ${PROJECT_SHOWN}) {
+        group.moreButton = navButton('', function () {
+          opened[group.foldKey] = true;
+          layout();
+        });
+        group.moreButton.className = 'link';
+        group.more = fx(add(el('p', 'proj-more'), group.moreButton));
+        add(body, group.more);
+      }
     });
     pg.nodes.othersText = el('p', '');
     pg.nodes.othersEmpty = fx(add(el('div', 'empty'), pg.nodes.othersText));
@@ -4928,12 +5096,12 @@ const PAGE_SCRIPT = String.raw`
       delete hideWaiting[key];
       if (!resultSlots[key] && results[key] && (results[key].pending || results[key].text === w('pressTimedOut'))) delete results[key];
     });
+    if (selectedKey && !railItems[selectedKey]) selectedKey = '';
+    renderDetailRail();
     drawLostResults();
     // A result with no slot in this update was drawn apart from its card, if at all. It
     // stays for this update, and is dropped when a slot for its card is drawn again.
-    Object.keys(results).forEach(function (key) { if (!resultSlots[key]) results[key].orphaned = true; });
-    if (selectedKey && !railItems[selectedKey]) selectedKey = '';
-    renderDetailRail();
+    Object.keys(results).forEach(function (key) { if (!resultSlots[key] || (results[key].canUndo && isSlotHidden(resultSlots[key].node))) results[key].orphaned = true; });
     if (railFocus && selectedKey && isWideDetail() && detailRailEl) {
       var nextRailTarget = railFocus.id ? document.getElementById(railFocus.id) : null;
       if (!nextRailTarget && !railFocus.id) {
@@ -4984,8 +5152,8 @@ const PAGE_SCRIPT = String.raw`
     lostResults.forEach(function (card) { card.remove(); });
     lostResults = [];
     Object.keys(results).reverse().forEach(function (key) {
-      if (resultSlots[key]) return;
       var result = results[key];
+      if (resultSlots[key] && !(result && result.canUndo && isSlotHidden(resultSlots[key].node))) return;
       if (!result.pending && result.tone !== 'alert' && result.tone !== 'done') { delete results[key]; return; }
       var card = add(el('article', 'lost'), el('div', 'where', result.label));
       var slot = el('div', 'press-result');

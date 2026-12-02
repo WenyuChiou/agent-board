@@ -98,8 +98,13 @@ const summaries = [
     "apply": "Apply these changes: {command}",
     "codex": "Codex: approve the board's hooks for the Codex app and CLI: preview with {command}, then run it again with --apply (in the Codex CLI, /hooks also works).",
     "codexTrustHeld": "Codex: the board's hooks are still trusted.",
+    "codexOld": "version {version}, older than the {least} that messages from the board need: update Codex to {least} or newer",
+    "codexUnnamed": "names no version, so the board reads it as older than the {least} that messages from the board need: update Codex to {least} or newer",
+    "codexCurrent": "version {version}, {least} or newer as messages from the board need",
+    "codexCurrentUnread": "version {version}, {least} or newer as messages from the board need; the running Codex service could not be read: if it started before Codex was updated, restart it",
+    "codexRestart": "the running Codex service is {daemon}, older than the {least} that messages from the board need, though Codex itself is {version}: restart Codex's background service so it runs {version}",
     "codexTrustNeeded": "Codex: the board's hooks for {events} are not trusted. Approve them: preview with {command}, then run it again with --apply (in the Codex CLI, /hooks also works).",
-    "codexMissing": "Codex: setup could not find Codex. Find it with where.exe codex on Windows or command -v codex elsewhere, then replace {codex} in this preview command: {command}",
+    "codexMissing": "Codex: setup could not find Codex. Approving the board's hooks needs its full path: find it with where.exe codex on Windows or command -v codex elsewhere, replace {codex} in this command to preview the approval, then run it again with --apply: {command}",
     "codexPath": "<full path to codex>",
     "hermes": "Hermes Agent: Hermes asks once whether to trust the board's hooks; answer y. In a chat that cannot ask, preview {command}, then run it again with --apply.",
     "opencode": "OpenCode: restart OpenCode to load its generated agent-board plugin.",
@@ -185,8 +190,13 @@ const summaries = [
     "apply": "套用這些變更：{command}",
     "codex": "Codex：為 Codex 應用程式和 CLI 核准看板的 hooks：先執行 {command} 預覽，再加上 --apply 重新執行同一命令（在 Codex CLI 中也可以使用 /hooks）。",
     "codexTrustHeld": "Codex：看板的 hooks 仍然受信任。",
+    "codexOld": "版本 {version}，比看板訊息需要的 {least} 舊：請把 Codex 更新到 {least} 以上",
+    "codexUnnamed": "沒有寫出版本，看板當它比訊息需要的 {least} 舊：請把 Codex 更新到 {least} 以上",
+    "codexCurrent": "版本 {version}，已是看板訊息需要的 {least} 以上",
+    "codexCurrentUnread": "版本 {version}，已是看板訊息需要的 {least} 以上；讀不到執行中的 Codex 服務：如果它是在 Codex 更新前啟動的，請重新啟動它",
+    "codexRestart": "執行中的 Codex 服務是 {daemon}，比看板訊息需要的 {least} 舊，雖然 Codex 本身已是 {version}：請重新啟動 Codex 的背景服務，讓它跑 {version}",
     "codexTrustNeeded": "Codex：看板在 {events} 的 hooks 尚未受信任。請核准它們：先執行 {command} 預覽，再加上 --apply 重新執行同一命令（在 Codex CLI 中也可以使用 /hooks）。",
-    "codexMissing": "Codex：setup 找不到 Codex。Windows 用 where.exe codex，其他系統用 command -v codex 找到它，再替換這個預覽指令中的 {codex}：{command}",
+    "codexMissing": "Codex：setup 找不到 Codex。核准看板的 hooks 需要它的完整路徑：Windows 用 where.exe codex，其他系統用 command -v codex 找到它，替換這個指令中的 {codex} 先預覽核准，再加上 --apply 重新執行同一指令：{command}",
     "codexPath": "<Codex 的完整路徑>",
     "hermes": "Hermes Agent：Hermes 會問一次是否信任看板的 hooks，請回答 y。在無法詢問的聊天通道中，先執行 {command} 預覽，再加上 --apply 重新執行同一命令。",
     "opencode": "OpenCode：重新啟動 OpenCode，載入 setup 產生的 agent-board 外掛。",
@@ -272,8 +282,13 @@ const summaries = [
     "apply": "应用这些更改：{command}",
     "codex": "Codex：为 Codex 应用程序和 CLI 批准看板的 hooks：先运行 {command} 预览，再加上 --apply 重新运行同一命令（在 Codex CLI 中也可以使用 /hooks）。",
     "codexTrustHeld": "Codex：看板的 hooks 仍然受信任。",
+    "codexOld": "版本 {version}，比看板消息需要的 {least} 旧：请把 Codex 更新到 {least} 以上",
+    "codexUnnamed": "没有写出版本，看板当它比消息需要的 {least} 旧：请把 Codex 更新到 {least} 以上",
+    "codexCurrent": "版本 {version}，已是看板消息需要的 {least} 以上",
+    "codexCurrentUnread": "版本 {version}，已是看板消息需要的 {least} 以上；读不到运行中的 Codex 服务：如果它是在 Codex 更新前启动的，请重新启动它",
+    "codexRestart": "运行中的 Codex 服务是 {daemon}，比看板消息需要的 {least} 旧，虽然 Codex 本身已是 {version}：请重新启动 Codex 的后台服务，让它跑 {version}",
     "codexTrustNeeded": "Codex：看板在 {events} 的 hooks 尚未受信任。请批准它们：先运行 {command} 预览，再加上 --apply 重新运行同一命令（在 Codex CLI 中也可以使用 /hooks）。",
-    "codexMissing": "Codex：setup 找不到 Codex。Windows 用 where.exe codex，其他系统用 command -v codex 找到它，再替换这个预览命令中的 {codex}：{command}",
+    "codexMissing": "Codex：setup 找不到 Codex。批准看板的 hooks 需要它的完整路径：Windows 用 where.exe codex，其他系统用 command -v codex 找到它，替换这个命令中的 {codex} 先预览批准，再加上 --apply 重新运行同一命令：{command}",
     "codexPath": "<Codex 的完整路径>",
     "hermes": "Hermes Agent：Hermes 会问一次是否信任看板的 hooks，请回答 y。在无法询问的聊天渠道中，先运行 {command} 预览，再加上 --apply 重新运行同一命令。",
     "opencode": "OpenCode：重新启动 OpenCode，加载 setup 生成的 agent-board 插件。",
@@ -603,9 +618,20 @@ const main = () => {
   let removing = selected
   // An update reads Codex's trust through the Codex it would name in a trust command.
   const updateCodex = isUpdate ? flag('--codex-bin') || findOnPath(['codex'], ['.exe', '.cmd', '.ps1']) : undefined
+  // A plain preview asks Codex whether it trusts the board's hooks now, through the Codex its trust step would name, so its
+  // next steps leave that step out when the apply would find the trust still there (#1799). The apply reads it back itself.
+  // The read starts a Codex found only on PATH only where the plan writes nothing: an unchanged install, as the doctor
+  // already did. A repair reads only a Codex the person named with --codex-bin, and keeps the trust step without one:
+  // starting a PATH-found program before the person's yes, for files still to write, is the round-3 P1 (#1806). A run that
+  // also sets up a new agent reads only the Codex the person named, as before. The helper tells the two apart by whether
+  // --codex-bin was named, so no PATH-found path is passed on here.
+  const isTrustReadBefore = selected.length > 0 && selected.every(agent => touched.includes(agent))
+  const readsTrustBefore = !isRemove && !isUpdate && !apply && !isJson && (flag('--codex-bin') !== undefined || isTrustReadBefore)
   const run = (agent, isApplying, extra = []) => {
+    const readsTrust = agent === 'codex' && !isApplying && readsTrustBefore
     const runArgs = isRemove ? ['--codex-remove', '--removing', removing.join(','), ...common.filter(arg => arg !== '--remove')]
-      : [...common, '--setup-version', newestUse,...(agent === 'codex' && updateCodex && !flag('--codex-bin') ? ['--codex-bin', updateCodex] : [])]
+      : [...common, '--setup-version', newestUse,...(agent === 'codex' && updateCodex && !flag('--codex-bin') ? ['--codex-bin', updateCodex] : []),
+        ...(readsTrust ? ['--read-trust'] : [])]
     // A preview taken for an apply checks a conflict again under the install lock, so a copy another setup run is
     // writing stops this command as busy instead of being shown as a file to fix or move (#1694).
     const result = spawnSync(process.execPath, [script, ...runArgs, ...extra, '--json', '--agent', agent, ...(isApplying ? ['--apply'] : apply ? ['--check-conflicts'] : [])], { encoding: 'utf8', windowsHide: true })
@@ -652,20 +678,59 @@ const main = () => {
   // still trusted (#1303): the upgrade kept them when only the runner changed, and lost them
   // when a hook definition changed. The read-back is the trust preview without --apply, so it
   // writes nothing. A first install has only creates, so it keeps the trust step as before.
-  // The asking flow already re-approves on its yes, so this runs only for a plain --apply.
-  const trustAfterApply = new Map()
+  // This plain --apply reads back here; the asking flow reads back after its yes, for a Codex whose approval it did not
+  // list because the read before the question found the trust kept (#1806).
+  // The events whose hooks Codex does not trust, or undefined when Codex gave no answer.
+  const trustReadBack = (plan, codex) => {
+    const script = plan.script ?? join(plan.data, 'agent-board.mjs')
+    const read = spawnSync(process.execPath, [script, ...common, '--agent', 'codex', '--codex-trust', '--json', '--codex-bin', codex], { encoding: 'utf8', windowsHide: true })
+    try {
+      const observation = JSON.parse(read.stdout)
+      if (read.status === 0 && Array.isArray(observation.hooks)) return observation.hooks.filter(hook => hook.trust !== 'trusted').map(hook => hook.event)
+    } catch {}
+    return undefined
+  }
+  // What the Codex this setup reached names itself (#2038): the running daemon's version when it was reached, since messages
+  // from the board go through it, else the program's. An older daemon in front of a current program is told to restart it.
+  const codexVersionWords = plan => {
+    const least = plan?.codexLeast
+    if (typeof least !== 'string') return ''
+    const isCurrent = version => typeof version === 'string' && !isNewer(least, version)
+    const one = version => version === null ? words('codexUnnamed', { least }) : isCurrent(version) ? words('codexCurrent', { version, least }) : words('codexOld', { version, least })
+    const { daemonVersion: daemon, codexVersion: version } = plan
+    if (daemon !== undefined) return typeof daemon === 'string' && !isCurrent(daemon) && isCurrent(version) ? words('codexRestart', { daemon, version, least }) : one(daemon)
+    if (version === undefined || (version !== null && typeof version !== 'string')) return ''
+    // No daemon reached: a current program does not vouch for a service that may have started before the update.
+    return isCurrent(version) ? words('codexCurrentUnread', { version, least }) : one(version)
+  }
+  // After an apply that read Codex back, or the asking flow's yes, the version line is read again, read-only (--codex-version
+  // lists no hook, so a hook turned off cannot hide it), through the Codex the person named or the one on PATH (#2038).
+  const versionReadBack = (plan, codex) => {
+    const script = plan.script ?? join(plan.data, 'agent-board.mjs')
+    const read = spawnSync(process.execPath, [script, ...common, '--agent', 'codex', '--codex-version', '--codex-bin', codex], { encoding: 'utf8', windowsHide: true })
+    try { return read.status === 0 ? codexVersionWords(JSON.parse(read.stdout)) : '' } catch { return '' }
+  }
+  const trustAfterApply = new Map(), trustRead = new Set()
   if (apply && !isAsking && !isRemove) {
     for (const [i, agent] of selected.entries()) {
       if (agent !== 'codex' || results[i].conflicts.length) continue
       if (!results[i].changes.some(change => change.action === 'update')) continue
       const codex = flag('--codex-bin') || findOnPath(['codex'], ['.exe', '.cmd', '.ps1'])
       if (!codex) continue
-      const script = results[i].script ?? join(results[i].data, 'agent-board.mjs')
-      const read = spawnSync(process.execPath, [script, ...common, '--agent', 'codex', '--codex-trust', '--json', '--codex-bin', codex], { encoding: 'utf8', windowsHide: true })
-      try {
-        const observation = JSON.parse(read.stdout)
-        if (read.status === 0 && Array.isArray(observation.hooks)) trustAfterApply.set(agent, observation.hooks.filter(hook => hook.trust !== 'trusted').map(hook => hook.event))
-      } catch {}
+      trustRead.add(agent)
+      const untrusted = trustReadBack(results[i], codex)
+      if (untrusted !== undefined) trustAfterApply.set(agent, untrusted)
+    }
+  }
+  // A plain --apply starts no Codex for its version: it reads it only once the trust read-back above has started Codex. A first
+  // setup reaches no host here, so the trust step it prints names the version (#2038).
+  const versionAfterApply = []
+  if (apply && !isAsking && !isRemove) {
+    const codex = flag('--codex-bin') || findOnPath(['codex'], ['.exe', '.cmd', '.ps1'])
+    for (const [i, agent] of selected.entries()) {
+      if (!trustRead.has(agent)) continue
+      const said = versionReadBack(results[i], codex)
+      if (said) versionAfterApply.push(`${names[agent]}: ${said}`)
     }
   }
   const shortPath = file => {
@@ -727,12 +792,15 @@ const main = () => {
     const status = plan.managedBy === 'connector' ? words('connector', { progress: plan.progress }) : plan.conflicts.length ? words('skipped', { files: plan.conflicts.map(shortPath).join(', ') })
       : describe(ownChanges) || (isRemove ? words('noInstalled') : words('ready'))
     const capability = !isRemove && plan.managedBy !== 'connector' && !plan.conflicts.length && plan.capabilities.lifecycle === 'adapter-pending' ? `; ${words('skillOnly')}` : ''
+    // The version the Codex this preview reached names, against the one messages from the board need (#2038).
+    const versionWords = isRemove || agent !== 'codex' ? '' : codexVersionWords(plan)
+    const codexVersion = versionWords ? `; ${versionWords}` : ''
     // An install plan removes a file only to retire the old /board command (#868), so the preview says so.
     const files = !isShowingApplied && !plan.conflicts.length ? filesByAgent[i].filter(file => !shared.has(file)).map(file => fileLine(file, ownChanges)) : []
     // An old /board file the person edited stays; say so in the preview and after applying.
     const missing = (plan.missingHeld ?? []).map(one => `  ${words('heldMissing', { file: shortPath(one.file), by: one.by })}`)
     const kept = plan.conflicts.length ? missing : (plan.keptEdited ?? []).map(file => `  ${words('keptEdited', { file: shortPath(file) })}`)
-    return [`${names[agent]}: ${status}${current}${capability}`, ...files, ...kept].join('\n')
+    return [`${names[agent]}: ${status}${current}${capability}${codexVersion}`, ...files, ...kept].join('\n')
   })
   lines.push(...agentLines)
   // A file the person edited is named once, even when several agents share it (#1302).
@@ -748,6 +816,7 @@ const main = () => {
   // The upgrade kept Codex's trust, as the read-back above just confirmed: say so once, so the
   // person does not run the trust command for nothing.
   for (const untrusted of trustAfterApply.values()) if (untrusted.length === 0) lines.push(words('codexTrustHeld'))
+  lines.push(...versionAfterApply)
   if (isRemove && results.length) {
     const progress = results[0]?.progress || join(data, 'progress.md')
     const progressDir = dirname(progress)
@@ -828,7 +897,10 @@ const main = () => {
     const facts = agent => planOf(agent).update ?? { hooks: [], loaded: [] }
     // A host that trusts the hooks now is asked again only for hook commands that change. One whose trust cannot be read, or
     // is gone, is asked only when this board never approved the hooks; an approval revoked since is never given back.
-    const approvals = own.filter(agent => facts(agent).trust === true ? facts(agent).hooks.length > 0 : facts(agent).trust !== undefined && facts(agent).approved === false)
+    // With no Codex program found, the update cannot read or give Codex's approval: it asks for none and says the approval
+    // needs the program's path (#1801).
+    const missing = own.filter(agent => agent === 'codex' && !updateCodex && facts(agent).trust === 'unknown')
+    const approvals = own.filter(agent => !missing.includes(agent) && (facts(agent).trust === true ? facts(agent).hooks.length > 0 : facts(agent).trust !== undefined && facts(agent).approved === false))
     const revoked = own.filter(agent => facts(agent).trust === false && facts(agent).approved !== false)
     // Trust that cannot be read now, after this board approved the hooks: no approval is written, and none is claimed gone.
     const unread = own.filter(agent => facts(agent).trust === 'unknown' && facts(agent).approved !== false)
@@ -888,7 +960,10 @@ const main = () => {
       const result = retry.isRunnable && !failed.has(agent) ? boardRun(planOf(agent), agent, extra) : undefined
       part(agent, words('trustPart', { host: names[agent] }), result !== undefined && !result.error && result.status === 0, retry.text)
     }
-    const revokedLines = [...revoked, ...unread].map(agent => words(unread.includes(agent) ? 'updateTrustUnread' : 'updateRevoked', { host: names[agent], command: boardStep(planOf(agent), agent, [`--${agent}-trust`], agent === 'codex' ? updateCodex || { placeholder: words('codexPath') } : undefined).text }))
+    const revokedLines = [
+      ...[...revoked, ...unread.filter(agent => !missing.includes(agent))].map(agent => words(unread.includes(agent) ? 'updateTrustUnread' : 'updateRevoked', { host: names[agent], command: boardStep(planOf(agent), agent, [`--${agent}-trust`], agent === 'codex' ? updateCodex || { placeholder: words('codexPath') } : undefined).text })),
+      ...missing.map(agent => words('codexMissing', { command: boardStep(planOf(agent), agent, ['--codex-trust'], { placeholder: words('codexPath') }).text, codex: quote(words('codexPath')) })),
+    ]
     // A trust step that ran wrote too, so only an update that wrote nothing says it is up to date.
     const lines = [...(failed.size || !own.length ? [] : [words(changed.length || approvals.length ? 'updated' : 'updateCurrent', { version: setupVersion })]), ...out, ...revokedLines, ...(asks.length ? [] : kept), ...skipped.map(agent => agentLines[selected.indexOf(agent)])]
     if (skipped.length) lines.push(words('retry', { command: setupCommand(['--agent', skipped.join(','), '--update']) }))
@@ -898,11 +973,20 @@ const main = () => {
   }
   if (isAsking) {
     const codex = flag('--codex-bin') || findOnPath(['codex'], ['.exe', '.cmd', '.ps1'])
-    const approvals = available.filter(agent => ['codex', 'hermes'].includes(agent)).filter(agent => {
+    // A Codex whose trust the read before the question found kept is not asked about: its yes need not approve hooks
+    // Codex trusts (#1806). Any other read, or none, keeps the approval on the list; with a read, the doctor is not asked.
+    const isKept = agent => agent === 'codex' && plans[selected.indexOf(agent)].previewTrust === 'kept'
+    const needsApproval = available.filter(agent => ['codex', 'hermes'].includes(agent)).filter(agent => {
       const plan = plans[selected.indexOf(agent)]
       if (isRepair && !changedAgents.includes(agent)) return false
-      return plan.managedBy !== 'connector' && (plan.changes.length || !isTrusted(plan, agent, agent === 'codex' ? codex : undefined))
+      if (plan.managedBy === 'connector' || isKept(agent)) return false
+      return plan.changes.length || (agent === 'codex' && plan.previewTrust !== undefined) || !isTrusted(plan, agent, agent === 'codex' ? codex : undefined)
     })
+    // With no Codex program found, setup cannot approve Codex's hooks: it promises no approval and names the command
+    // the approval needs, with the program's path left to fill in (#1801).
+    const approvals = needsApproval.filter(agent => agent !== 'codex' || codex)
+    const codexMissing = needsApproval.includes('codex') && !codex
+      ? words('codexMissing', { command: boardStep(plans[selected.indexOf('codex')], 'codex', ['--codex-trust'], { placeholder: words('codexPath') }).text, codex: quote(words('codexPath')) }) : ''
     // Keep file work and explicit host approvals separate: current files can still need trust.
     const will = [
       ...(sharedChanges.length ? [sharedLine] : []),
@@ -968,7 +1052,7 @@ const main = () => {
     let hasConsent = false
     let isSidecarYes = false
     if (will.length) {
-      process.stdout.write(`${lines.join('\n')}\n\n${words('thisWill')}\n${will.map(line => `- ${line}`).join('\n')}\n`)
+      process.stdout.write(`${lines.join('\n')}\n\n${words('thisWill')}\n${will.map(line => `- ${line}`).join('\n')}\n${codexMissing ? `${codexMissing}\n` : ''}`)
       hasConsent = askYes()
       process.stdout.write('\n')
       if (hasConsent && isSidecarOffered) {
@@ -1014,13 +1098,29 @@ const main = () => {
           report(words('trustPart', { host: names[agent] }), false, next)
           continue
         }
-        // A repair may restore the exact hooks the host already trusts; a yes need not trust them twice.
-        if (isRepair && isTrusted(plans[selected.indexOf(agent)], agent, agent === 'codex' ? codex : undefined)) {
-          report(words('trustPart', { host: names[agent] }), true, next)
-          continue
-        }
+        // The host says what the approval did (#1806): written, nothing left to write because it already trusts the
+        // hooks as they are after the applies, or no answer.
         const result = boardRun(plans[selected.indexOf(agent)], agent, extra)
-        report(words('trustPart', { host: names[agent] }), !result.error && result.status === 0, next)
+        let outcome = {}
+        try { outcome = !result.error && result.status === 0 ? JSON.parse(result.stdout) : {} } catch {}
+        if (!result.error && result.status === 0 && agent === 'codex' && outcome.applied === false && outcome.changes === 0) process.stdout.write(`${words('codexTrustHeld')}\n`)
+        else report(words('trustPart', { host: names[agent] }), !result.error && result.status === 0, next)
+      }
+      // The version line a first setup could not show before the yes (#2038).
+      // A preview that already named it is not repeated.
+      if (codex && completed.includes('codex') && plans[selected.indexOf('codex')].codexLeast === undefined) {
+        const said = versionReadBack(appliedPlans.codex ?? plans[selected.indexOf('codex')], codex)
+        if (said) process.stdout.write(`${names.codex}: ${said}\n`)
+      }
+      // A Codex left off the list as kept is asked once more, read-only, after the applies: another setup or a change in
+      // Codex while the question waited counts. Nothing is approved for the person; a trust step goes to the next steps.
+      const keptSteps = []
+      for (const agent of available.filter(agent => isKept(agent) && plans[selected.indexOf(agent)].changes.length && appliedPlans[agent] !== undefined)) {
+        const plan = appliedPlans[agent]
+        const untrusted = trustReadBack(plan, codex)
+        if (untrusted !== undefined && untrusted.length === 0) process.stdout.write(`${words('codexTrustHeld')}\n`)
+        else if (untrusted !== undefined) keptSteps.push(words('codexTrustNeeded', { command: boardStep(plan, agent, ['--codex-trust'], codex).text, events: untrusted.map(event => event[0].toUpperCase() + event.slice(1)).join(', ') }))
+        else keptSteps.push(words('codex', { command: boardStep(plan, agent, ['--codex-trust'], codex).text }))
       }
       let hasInstalledPlugin = hasPlugin(claudeDirectory)
       let isPluginReady = !!claude && hasInstalledPlugin && !isPluginDisabled(claudeDirectory)
@@ -1044,7 +1144,7 @@ const main = () => {
         }
       }
       if (isSidecarYes) writeSidecar(completed.includes('antigravity'))
-      const next = []
+      const next = [...(codexMissing && completed.includes('codex') ? [codexMissing] : []), ...keptSteps]
       const sessions = []
       // How each agent opens the board (docs/SETUP.md, After setup): /agent-board, $agent-board in Codex, the skill in
       // Hermes Agent, and /board where /agent-board waits with an edited older board script. The plan names the way and
@@ -1129,7 +1229,8 @@ const main = () => {
       const codex = agent === 'codex' ? flag('--codex-bin') || findOnPath(['codex'], ['.exe', '.cmd', '.ps1']) : undefined
       // A repeat run of an unchanged install asks Codex or Hermes itself whether the board's hooks are trusted,
       // and leaves out the trust step only on its yes; no answer or any other answer keeps it (#808).
-      const hasTrustedHooks = ['codex', 'hermes'].includes(agent) && (!hasAgentChanges || isRepair) && isTrusted(plan, agent, agent === 'codex' ? codex : undefined)
+      // A preview read Codex's trust itself, before any file changed: it counts whenever this plan keeps the hooks as they are (#1799).
+      const hasTrustedHooks = ['codex', 'hermes'].includes(agent) && (!apply && plan.previewTrust === 'kept' || (!hasAgentChanges || isRepair) && isTrusted(plan, agent, agent === 'codex' ? codex : undefined))
       if (!hasAgentChanges && hasTrustedHooks) continue
       if (agent === 'codex' && !codex) {
         if (!hasTrustedHooks) steps.push(words('codexMissing', { command: boardStep(plan, agent, ['--codex-trust'], { placeholder: words('codexPath') }).text, codex: quote(words('codexPath')) }))

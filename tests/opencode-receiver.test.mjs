@@ -10,6 +10,7 @@ import { test as nodeTest } from 'node:test'
 import assert from 'node:assert/strict'
 import { bundleFromDir } from '../scripts/bundle-text.mjs'
 import { partTest } from '../scripts/ci-impact.mjs'
+import { pause as wait } from './helpers/wait.mjs'
 
 // CI's board jobs run this file in parts, each part its share of the tests: the file alone took 157.7 and 164.0 s
 // on Windows Node 24 once the fault matrix grew (#1366 rounds 16 and 17), most of a part's time (scripts/ci-impact.mjs).
@@ -25,7 +26,6 @@ const importTs = async path => {
   try { return await import(path) } finally { resolver.deregister() }
 }
 
-const wait = ms => new Promise(done => setTimeout(done, ms))
 const TIMING_KEY = Symbol.for('agent-board.opencode-timing')
 // Short deadlines for the receiver's own clocks, so a test that waits out a hung call or the settle wait takes
 // milliseconds. The board script's own calls are not run in this mode, so none of them is cut short.

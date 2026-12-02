@@ -6,7 +6,7 @@ import type { Strings } from './i18n'
 import { stamped, stampOf, withoutStamp } from './done-stamp'
 import { localDay } from './journal'
 import { splitLines } from './lines'
-import { fallbackTitle, isAnswered, questionToken, retainedCancelledOf } from './mirror'
+import { fallbackTitle, isAnswered, questionToken, refusesList, retainedCancelledOf } from './mirror'
 import { AUTO_END, AUTO_START, autoOf, doneKey, escapeOptionsJson, isCutMarker, isTaskComplete, NO_OPTIONS, optionsComment, parseAttrs, parseProgress, projectHead, readable, RESUME, STALE_MS } from './parse'
 import type { QuickEntry } from './quick'
 import type { StepRef, TaskRef } from './view'
@@ -174,8 +174,11 @@ export const renderAutoBlock = (mirror: ProgressMirror, s: Strings = ZH_TW, pare
       // Only the task's own list (#1277), and only when its kind is `choose` or not set: the line
       // carries no kind, so a confirm with a list would read as a choice on another board. A list
       // the board refuses is written as an empty one whatever the kind, which every reader shows
-      // with the reply box only.
-      const listed = native === '' && task.waiting === 'you' && (task.options ?? []).length > 0 ? optionsComment(task.options) || NO_OPTIONS : ''
+      // with the reply box only. An explicitly empty list is refused too: without the line, a
+      // reader without the mirror would guess the choices from the words.
+      // A carried question whose line the board refuses is written empty too, over any list the
+      // task keeps but does not offer, so no reader guesses the line's list (#2105).
+      const listed = native !== '' || task.waiting !== 'you' ? '' : refusesList(task) ? NO_OPTIONS : (task.options ?? []).length > 0 ? optionsComment(task.options) || NO_OPTIONS : ''
       const options = listed === NO_OPTIONS || offersList(task.ask) ? listed : ''
       return [`- [${markOf(task)}] ${stepWords(task, s)}`, ...(token === '' ? [] : [`<!-- question=${token} -->`]), ...(native === '' ? [] : [native]), ...(options === '' ? [] : [options])]
     }),
@@ -458,7 +461,7 @@ const dropEmptySections = (lines: string[], touched: ReadonlySet<string>): void 
   }
 }
 
-const removeSpans = (text: string, spans: readonly BlockSpan[]): string => {
+export const removeSpans = (text: string, spans: readonly BlockSpan[]): string => {
   const eol = eolOf(text)
   const lines = linesOf(text)
   for (const span of [...spans].sort((a, b) => b.start - a.start)) {
@@ -498,7 +501,7 @@ export const isArchivable = (span: BlockSpan, now: number, isNow = false): boole
   return age > STOPPED_ARCHIVE_MS
 }
 
-export type Archived = { text: string; entries: string[] }
+export type Archived = { text: string; entries: string[]; span?: BlockSpan; spans?: readonly BlockSpan[] }
 
 export type ConfirmRef = TaskRef & { expected: string }
 
@@ -522,7 +525,17 @@ export const confirmedTarget = (text: string, ref: ConfirmRef, s: Strings): Prog
 
 export const confirmMatches = (text: string, ref: ConfirmRef, s: Strings = ZH_TW): boolean => confirmedTarget(text, ref, s) !== null
 
-export type ConfirmedTask = { text: string; ref: ConfirmRef; entries: Array<Omit<JournalEntry, 'at'>>; auto: ProgressTask['auto'] }
+export type ConfirmedTask = { text: string; ref: ConfirmRef; entries: Array<Omit<JournalEntry, 'at'>>; auto: ProgressTask['auto']; span: { start: number; end: number } }
+
+export const manualTaskLast = (lines: readonly string[], seen: readonly string[], at: number): number => {
+  let end = at
+  for (let index = at + 1; index < lines.length; index += 1) {
+    const line = seen[index] ?? ''
+    if (PROJECT.test(line) || TASK.test(line) || AUTO_START.test(line)) break
+    if ((lines[index] ?? '').trim() !== '') end = index
+  }
+  return end
+}
 
 // A person's completion changes only the exact task drawn, and only after its agent
 // stopped. Recheck here, inside each caller's read/change/write retry.
@@ -568,7 +581,8 @@ export const confirmTask = (text: string, ref: ConfirmRef, now: number, s: Strin
   const changed = parseProgress(after).flatMap(project => project.tasks).find(one => one.line === task.line)
   if (changed === undefined || changed.steps.some(step => step.status !== 'done' && step.status !== 'cancelled')) return null
   const twins = parseProgress(after).filter(project => (project.name || s.uncategorized) === ref.project).flatMap(project => project.tasks).filter(one => one.title === ref.title).length
-  return { text: after, ref: { ...ref, expected: confirmKey(ref.project, changed, twins) }, auto: task.auto, entries: open.map(step => ({ project: ref.project, task: ref.title, step: step.text })) }
+  const end = span !== undefined ? span.end : manualTaskLast(lines, seenOf(lines), task.line)
+  return { text: after, ref: { ...ref, expected: confirmKey(ref.project, changed, twins) }, auto: task.auto, entries: open.map(step => ({ project: ref.project, task: ref.title, step: step.text })), span: { start: span?.start ?? task.line, end } }
 }
 
 // The block still asks something of the person: a visible `[?]` step.
@@ -807,6 +821,8 @@ export const takeTask = (text: string, ref: TaskRef, now: number, s: Strings = Z
     return {
       text: removeSpans(text, removed),
       entries: removed.map(one => [`## ${one.project || s.uncategorized} · ${day}`, ...lines.slice(one.start + 1, one.end)].join('\n')),
+      span,
+      spans: removed,
     }
   }
   const isHeading = (line: string | undefined): boolean => TASK.exec(line ?? '')?.[1] === ref.title
@@ -816,17 +832,12 @@ export const takeTask = (text: string, ref: TaskRef, now: number, s: Strings = Z
     if (same.length === 1) at = same[0] ?? -1
   }
   if (at < 0 || spans.some(span => at >= span.start && at <= span.end)) return null
-  let end = at
-  for (let index = at + 1; index < lines.length; index += 1) {
-    const line = seen[index] ?? ''
-    if (PROJECT.test(line) || TASK.test(line) || AUTO_START.test(line)) break
-    if ((lines[index] ?? '').trim() !== '') end = index
-  }
-  const last = end
+  const last = manualTaskLast(lines, seen, at)
+  let end = last
   while (end + 1 < lines.length && lines[end + 1]?.trim() === '') end += 1
   const span: BlockSpan = { session: '', state: 'done', updated: now, project: ref.project, start: at, end, isClosed: true }
 
-  return { text: removeSpans(text, [span]), entries: [[heading, ...lines.slice(at, last + 1)].join('\n')] }
+  return { text: removeSpans(text, [span]), entries: [[heading, ...lines.slice(at, last + 1)].join('\n')], span: { ...span, end: last } }
 }
 
 // A quick add from the pane: a hand-kept task at the end of its project's section (made

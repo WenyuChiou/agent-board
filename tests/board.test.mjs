@@ -6,7 +6,7 @@ import { EventEmitter } from 'node:events'
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { createServer, request } from 'node:http'
 import { createServer as createNetServer } from 'node:net'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { registerHooks } from 'node:module'
 import { basename, join, resolve, sep } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -3589,7 +3589,7 @@ test('with explicit legacy opt-in a reply goes into a closed Grok session once, 
     assert.equal((await rows()).find(row => row.key === key)?.isSending, true)
     const second = await call('POST', '/api/act', { body: { key, type: 'send', text: 'Memcached', session: 'b2c3d4e5', asked: 'Redis or Memcached?', fp } })
     assert.equal(second.status, 409)
-    assert.equal(second.json().note, 'Another message is on its way to this Grok Build session; send again once it replies.')
+    assert.equal(second.json().note, 'Another message is on its way to this session, so send again once it replies.')
     // Closing now would cut the agent off halfway.
     const busy = await call('POST', '/api/close', { body: {} })
     assert.equal(busy.status, 409)
@@ -6131,6 +6131,89 @@ const isFixtureServerAlive = (pid, {
   catch (error) { return error.code !== 'ENOENT' }
 }
 
+// What a fixture server that outlived the cleanup's wait was doing, for the failure's message (#2036). The CI run that
+// failed could not be reproduced, so the next one names the cause: the server's state, parent and threads, what each
+// close request was answered, how long its address file took to go and whose it is now, and every other process still
+// running from the fixture folder. Read on Linux only; elsewhere the message says the process still answers a signal.
+const fixtureServerState = (pid, { dir, served, closes, fileGoneMs }, {
+  platform = process.platform,
+  read = file => readFileSync(file, 'utf8'),
+  list = folder => readdirSync(folder),
+  execPath = process.execPath,
+  home = homedir(),
+} = {}) => {
+  const parts = [`pid ${pid}`, `close ${closes.join(', ') || 'none sent'}`, `address file ${fileGoneMs === null ? 'still there after 5 s' : `gone ${fileGoneMs} ms after the close`}`]
+  try { parts.push(`address file now names pid ${JSON.parse(read(served)).pid}`) } catch {}
+  if (platform !== 'linux') return [...parts, 'still answers a signal'].join('; ')
+  const field = (status, name) => new RegExp(`^${name}:\\s*(.*)$`, 'm').exec(status)?.[1]?.trim() ?? '?'
+  // No real path reaches a log: the fixture folder, the Node binary and the home folder are named, not printed.
+  const short = text => [[dir, '<fixture>'], [execPath, 'node'], [home, '~']].reduce((one, [from, to]) => from && from.length > 1 ? one.split(from).join(to) : one, text).replace(/\0/g, ' ').trim().slice(0, 160)
+  try {
+    const status = read(`/proc/${pid}/status`)
+    parts.push(`state ${field(status, 'State')}`, `parent ${field(status, 'PPid')}`, `threads ${field(status, 'Threads')}`)
+  } catch (error) { parts.push(`status unreadable (${error.code})`) }
+  try { parts.push(`waiting in ${read(`/proc/${pid}/wchan`) || '-'}`) } catch {}
+  try {
+    // A thread blocked in the kernel keeps the process from exiting, so each thread's state and name is listed.
+    parts.push(`thread states ${list(`/proc/${pid}/task`).map(id => {
+      try { return `${read(`/proc/${pid}/task/${id}/comm`).trim()}:${read(`/proc/${pid}/task/${id}/stat`).replace(/^.*\) /s, '').slice(0, 1)}` } catch { return `${id}:?` }
+    }).join(' ')}`)
+  } catch {}
+  const others = []
+  try {
+    for (const id of list('/proc')) {
+      if (!/^\d+$/.test(id) || Number(id) === pid) continue
+      try {
+        const args = read(`/proc/${id}/cmdline`)
+        if (!args.includes(dir)) continue
+        const status = read(`/proc/${id}/status`)
+        others.push(`${id} ${field(status, 'State')} parent ${field(status, 'PPid')}: ${short(args)}`)
+      } catch {}
+    }
+  } catch {}
+  try { parts.push(`command ${short(read(`/proc/${pid}/cmdline`))}`) } catch {}
+  parts.push(`other fixture processes ${others.length === 0 ? 'none' : others.join(' | ')}`)
+  return parts.join('; ')
+}
+
+test('a fixture server that outlives the cleanup wait is described by its state, threads and the other fixture processes (#2036)', { skip: process.platform !== 'linux' }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-serve-state-'))
+  const served = join(dir, 'served.json')
+  const marker = join(dir, 'held.js')
+  writeFileSync(marker, 'setInterval(() => {}, 1000)\n')
+  const server = spawn(process.execPath, [marker, '--serve-child'], { stdio: 'ignore' })
+  const other = spawn(process.execPath, [marker, '--watch'], { stdio: 'ignore' })
+  try {
+    for (let tries = 0; tries < 50 && !(existsSync(`/proc/${server.pid}/cmdline`) && readFileSync(`/proc/${server.pid}/cmdline`, 'utf8').includes(dir) && readFileSync(`/proc/${other.pid}/cmdline`, 'utf8').includes(dir)); tries++) await delay(100)
+    writeFileSync(served, JSON.stringify({ pid: server.pid }))
+    const text = fixtureServerState(server.pid, { dir, served, closes: ['37569 200'], fileGoneMs: null })
+    assert.match(text, new RegExp(`^pid ${server.pid}; close 37569 200; address file still there after 5 s; address file now names pid ${server.pid}; `))
+    assert.match(text, new RegExp(`; parent ${process.pid}; threads \\d+;`))
+    // A child still loading Node from disk may be in disk sleep (D) for a moment, so that state counts too (#2041 review).
+    const live = '[RSD] \\((running|sleeping|disk sleep)\\)'
+    assert.match(text, new RegExp(`; state ${live};`))
+    // The main thread is named after the program file, which is `nodejs` in some Linux packages (#2041 review), or
+    // `MainThread` where Node names it itself, as Node 24 on CI's Ubuntu runners does.
+    const mainThread = '(?:' + basename(process.execPath).slice(0, 15).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '|MainThread)'
+    assert.match(text, new RegExp(`; thread states ${mainThread}:[RSD]( \\S+:[A-Z])*;`))
+    assert.match(text, /; command node <fixture>\/held\.js --serve-child;/)
+    assert.match(text, new RegExp(`; other fixture processes ${other.pid} ${live} parent ${process.pid}: node <fixture>/held\\.js --watch$`))
+    // A Node installed under a home folder (nvm) shows neither its path nor the home folder.
+    const synthetic = { '/proc/7/status': 'State:\tS (sleeping)\nPPid:\t1\nThreads:\t3\n', '/proc/7/cmdline': '/home/sample/.nvm/versions/node/v24.0.0/bin/node\0/home/sample/tools/x.js\0' }
+    const nvm = fixtureServerState(7, { dir, served: join(dir, 'gone.json'), closes: [], fileGoneMs: 3 }, { platform: 'linux', execPath: '/home/sample/.nvm/versions/node/v24.0.0/bin/node', home: '/home/sample', list: () => [], read: file => { if (file in synthetic) return synthetic[file]; throw Object.assign(new Error('none'), { code: 'ENOENT' }) } })
+    assert.match(nvm, /; command node ~\/tools\/x\.js;/)
+    assert.doesNotMatch(nvm, /\/home\/sample/)
+    assert.doesNotMatch(text, new RegExp(dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+    // Off Linux nothing under /proc is read.
+    const offLinux = fixtureServerState(42, { dir, served: join(dir, 'gone.json'), closes: [], fileGoneMs: 12 }, { platform: 'win32', read: () => { throw new Error('read') } })
+    assert.equal(offLinux, 'pid 42; close none sent; address file gone 12 ms after the close; still answers a signal')
+  } finally {
+    server.kill()
+    other.kill()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('fixture cleanup distinguishes an exited zombie from a running server (#1647)', () => {
   const options = state => ({ platform: 'linux', probe: () => {}, readStat: () => `42 (synthetic ) server) ${state} 1 0 0` })
   assert.equal(isFixtureServerAlive(42, options('Z')), false)
@@ -6234,23 +6317,27 @@ const serveIn = () => {
   const end = async urls => {
     const record = existsSync(served) ? JSON.parse(readFileSync(served, 'utf8')) : null
     const pid = record?.pid ?? null
+    // What each close was answered, for a failure's message (#2036).
+    const closes = []
     for (const url of new Set([...urls, record?.url].filter(Boolean))) {
       const { port, searchParams } = new URL(url)
       await new Promise(done => {
-        const req = request({ host: '127.0.0.1', port, method: 'POST', path: '/api/close', headers: { host: `127.0.0.1:${port}`, 'x-board-token': searchParams.get('t'), 'content-type': 'application/json' } }, res => res.resume().on('end', done))
-        req.on('error', done)
+        const req = request({ host: '127.0.0.1', port, method: 'POST', path: '/api/close', headers: { host: `127.0.0.1:${port}`, 'x-board-token': searchParams.get('t'), 'content-type': 'application/json' } }, res => res.resume().on('end', () => { closes.push(`${port} ${res.statusCode}`); done() }))
+        req.on('error', error => { closes.push(`${port} ${error.code ?? error.message}`); done() })
         // A page that accepted the connection but never answers must not hold every test's cleanup.
         req.setTimeout(5000, () => req.destroy(new Error('the close request timed out')))
         req.end('{}')
       })
     }
+    const closedAt = Date.now()
     for (let tries = 0; existsSync(served) && tries < 50; tries++) await new Promise(done => setTimeout(done, 100))
+    const fileGoneMs = existsSync(served) ? null : Date.now() - closedAt
     // Windows can still hold the process's working folder after its address file is
     // removed. Wait for that owned server to exit before deleting the fixture.
     const alive = () => isFixtureServerAlive(pid)
     if (typeof pid === 'number' && pid !== process.pid) {
       for (let tries = 0; alive() && tries < 50; tries++) await new Promise(done => setTimeout(done, 100))
-      assert.ok(!alive(), 'the fixture server must exit before cleanup')
+      if (alive()) assert.fail(`the fixture server must exit before cleanup: ${fixtureServerState(pid, { dir, served, closes, fileGoneMs })}`)
     }
     await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
   }
@@ -8880,6 +8967,38 @@ test('three --serve run at once on a new board all report one page, round after 
   }
 })
 
+// Windows can refuse a message claim just written for longer than the claim's own short waits (a
+// virus scanner, a slow computer). That page's start is then tried again like a start that met
+// another one, and the next page opens (#620): no exit 1 telling the person to stop every board.
+test('a start whose message claim Windows refuses for a while tries again and opens the page (#620)', { timeout: 90_000 }, async () => {
+  const board = serveIn()
+  const marker = join(board.dir, 'claim-refused')
+  const prefix = `import refusedFs620 from 'node:fs'
+import { syncBuiltinESMExports as refusedSync620 } from 'node:module'
+const refusedRename620 = refusedFs620.renameSync
+const refusedHere620 = process.argv.includes('--serve-child') && !refusedFs620.existsSync(${JSON.stringify(marker)})
+if (refusedHere620) refusedFs620.writeFileSync(${JSON.stringify(marker)}, String(process.pid))
+refusedFs620.renameSync = (from, to) => {
+  if (refusedHere620 && String(from).includes('.message-pending-')) throw Object.assign(new Error('EPERM: operation not permitted, rename'), { code: 'EPERM' })
+  return refusedRename620(from, to)
+}
+refusedSync620()
+`
+  writeFileSync(board.script, prefix + readFileSync(board.script, 'utf8'))
+  let url = null
+  try {
+    // The launcher's own 20 s deadline starts after its setup, and two page children run within it,
+    // so the run gets more than 20 s here: only the launcher's deadline may end it.
+    const run = await board.serveFailing([], 45_000)
+    url = board.urlOf(run.out)
+    assert.ok(existsSync(marker), 'the first page met the refused claim')
+    assert.equal(run.status, 0, run.out)
+    assert.ok(url, run.out)
+  } finally {
+    await board.end([url].filter(Boolean))
+  }
+})
+
 test('Windows concurrent page startup waits for the winning address to finish publishing', { skip: process.platform !== 'win32' && 'Windows ACLs only', timeout: 60_000 }, async () => {
   const board = serveIn()
   const held = join(board.dir, 'publisher-held')
@@ -10924,7 +11043,7 @@ test('a changed page poll sends the full board once and then returns 304 again',
   } finally { await board.end() }
 })
 
-test('each unchanged page poll reads the question ledger once', { timeout: 30_000 }, async () => {
+test('an unchanged page poll does not read the question ledger again', { timeout: 30_000 }, async () => {
   const board = await conditionalPollBoard()
   try {
     const first = await board.poll()
@@ -10935,7 +11054,8 @@ test('each unchanged page poll reads the question ledger once', { timeout: 30_00
       const response = await board.poll(validator)
       assert.equal(response.status, validator ? 304 : 200)
       await response.arrayBuffer()
-      assert.equal(board.reads() - before, 1, 'an unchanged ledger must be read just once, including on a 304')
+      // The folder watch says nothing changed, so the ledger the first poll read is used again (#254).
+      assert.equal(board.reads() - before, 0, 'an unchanged ledger must not be read again, including on a 304')
     }
   } finally { await board.end() }
 })
@@ -14015,6 +14135,46 @@ test('completed Codex desktop task keeps App classification in Done shelf', asyn
   assert.ok(sectionWords(dom, 'done').includes('Desktop refactor finished'))
 })
 
+test('Claude Desktop Code card classifies under App interface filter while Claude Code stays under CLI', async () => {
+  const runtime = await sourceBoard()
+  const now = Date.now()
+  const progress = [
+    '## desktop-code-repo',
+    `<!-- auto session=s1842d1 agent=claude state=waiting updated=${new Date(now).toISOString()} -->`,
+    '### Code tab question',
+    '- [?] Deploy desktop change?',
+    '<!-- /auto session=s1842d1 -->',
+    '',
+    '## cli-code-repo',
+    `<!-- auto session=s1842c1 agent=claude state=waiting updated=${new Date(now).toISOString()} -->`,
+    '### CLI question',
+    '- [?] Deploy CLI change?',
+    '<!-- /auto session=s1842c1 -->',
+  ].join('\n')
+  const parsed = runtime.parseProgress(progress)
+  const view = runtime.buildView(parsed, [], null, now, 0, {}, EN)
+  const messaging = {
+    connections: [
+      { id: 'c1842d', agent: 'claude', session: 's1842d1', turn: 'session', scope: 'session', surface: 'Claude Desktop Code', updated: now },
+      { id: 'c1842c', agent: 'claude', session: 's1842c1', turn: 'session', scope: 'session', surface: 'Claude Code', updated: now },
+    ],
+    mailboxes: [],
+    messages: [],
+  }
+  const model = runtime.serveModel(view, [], EN, new Set(), false, messaging, false, { now, repoOf: () => null, versions: { board: '1.2.3', package: null } })
+  const dom = await pageDom(await sourcePage(), model, { width: 1280 })
+  const ifaceOpt = name => pressWalk(dom.node('filter-bar')).find(n => n.tag === 'button' && n.getAttribute('role') === 'menuitemcheckbox' && n.textContent.startsWith(name))
+  assert.equal(ifaceOpt(EN.pgInterfaceApp).childNodes[1].textContent, '1')
+  assert.equal(ifaceOpt(EN.pgInterfaceCli).childNodes[1].textContent, '1')
+  ifaceOpt(EN.pgInterfaceApp).click()
+  assert.ok(shownWords(dom.node('needs')).includes('Deploy desktop change?'))
+  assert.ok(!shownWords(dom.node('needs')).includes('Deploy CLI change?'))
+  ifaceOpt(EN.pgInterfaceApp).click()
+  ifaceOpt(EN.pgInterfaceCli).click()
+  assert.ok(shownWords(dom.node('needs')).includes('Deploy CLI change?'))
+  assert.ok(!shownWords(dom.node('needs')).includes('Deploy desktop change?'))
+})
+
 test('a project in the sidebar counts its questions, working tasks and other work, and leaves its stopped and finished tasks out', async () => {
   const { board, model, html } = await projectBoard()
   try {
@@ -14091,6 +14251,105 @@ test('the Other work view shows its rows or says there are none', async () => {
   const sec = full.node('board').childNodes.find(node => node.getAttribute('data-sec') === 'others' && shownWords(node).includes('Due plan'))
   assert.ok(sec)
   assert.ok(!shownWords(sec).includes(EN.pgNoOthers))
+})
+
+test('a project with more than 5 blocks shows the 5 most recent and folds the rest under +N more', async () => {
+  const now = 1_000_000_000_000
+  const model = redesignModel()
+  const row = (title, minutes) => ({ key: title, project: 'Alpha', agent: 'codex', title, due: '', steps: [], total: 1, done: 0, status: 'Working', tone: 'accent', send: 'open', at: now - minutes * 60_000 })
+  // Seven blocks, listed out of time order: the five newest are Plan 1 to Plan 5.
+  model.groups = [
+    { project: 'Alpha', rows: [row('Plan 7', 70), row('Plan 2', 20), row('Plan 6', 60), row('Plan 1', 10), row('Plan 5', 50), row('Plan 3', 30), row('Plan 4', 40)] },
+    { project: 'Beta', rows: [row('Beta plan', 5)].map(one => ({ ...one, project: 'Beta' })) },
+  ]
+  // The test view gives every row time 0; the board's own view carries each block's time.
+  const at = Object.fromEntries(model.groups.flatMap(group => group.rows.map(one => [one.key, one.at])))
+  const withTimes = viewed(model)
+  withTimes.view.all.open = withTimes.view.all.open.map(ref => ({ ...ref, at: at[ref.key] }))
+  const dom = await pageDom(await sourcePage(), withTimes, { now, width: 1280 })
+  dom.node('view-others').click()
+  await dom.settle()
+  const others = () => dom.node('board').childNodes.find(node => node.getAttribute('data-sec') === 'others')
+  const shown = () => shownWords(others())
+  // The precondition: every block was drawn, and the section is open.
+  for (let n = 1; n <= 7; n += 1) assert.ok(descendants(others()).map(node => node.text).join('').includes(`Plan ${n}`), `Plan ${n} is drawn`)
+  for (let n = 1; n <= 5; n += 1) assert.ok(shown().includes(`Plan ${n}`), `Plan ${n} shows: ${shown()}`)
+  assert.ok(!shown().includes('Plan 6') && !shown().includes('Plan 7'), shown())
+  assert.ok(shown().includes(EN.groupMore(2)), shown())
+  assert.equal(EN.groupMore(2), '+2 more')
+  // A project with 5 or fewer blocks has no fold line.
+  assert.ok(shown().includes('Beta plan'), shown())
+  assert.equal(shown().split('+').length - 1, 1, shown())
+  // The press opens the rest in place, and the line goes.
+  const more = descendants(others()).find(node => node.tag === 'button' && node.textContent === EN.groupMore(2))
+  assert.ok(more)
+  more.click()
+  await dom.settle()
+  assert.ok(shown().includes('Plan 6') && shown().includes('Plan 7'), shown())
+  assert.ok(!shown().includes(EN.groupMore(2)), shown())
+})
+
+test('with a search on, a project over 5 blocks shows its 5 newest matching blocks and +N more counts only matching ones', async () => {
+  const now = 1_000_000_000_000
+  const model = redesignModel()
+  const row = (title, minutes) => ({ key: title, project: 'Alpha', agent: 'codex', title, due: '', steps: [], total: 1, done: 0, status: 'Working', tone: 'accent', send: 'open', at: now - minutes * 60_000 })
+  // The two newest blocks do not match; six do, Match 1 the newest of them.
+  model.groups = [{ project: 'Alpha', rows: [row('Other 1', 1), row('Other 2', 2), ...[1, 2, 3, 4, 5, 6].map(n => row(`Match ${n}`, 10 * n))] }]
+  const at = Object.fromEntries(model.groups[0].rows.map(one => [one.key, one.at]))
+  const withTimes = viewed(model)
+  withTimes.view.all.open = withTimes.view.all.open.map(ref => ({ ...ref, at: at[ref.key] })).sort((a, b) => b.at - a.at)
+  const dom = await pageDom(await sourcePage(), withTimes, { now, width: 1280 })
+  dom.node('view-others').click()
+  await dom.settle()
+  const others = () => dom.node('board').childNodes.find(node => node.getAttribute('data-sec') === 'others')
+  const shown = () => shownWords(others())
+  // The precondition, with no search: the two newest show and three blocks fold.
+  assert.ok(shown().includes('Other 1') && shown().includes('Other 2') && shown().includes(EN.groupMore(3)), shown())
+  assert.ok(!shown().includes('Match 4'), shown())
+  const search = dom.node('side-search')
+  search.value = 'Match'
+  search.events.input()
+  await dom.settle()
+  for (const n of [1, 2, 3, 4, 5]) assert.ok(shown().includes(`Match ${n}`), `Match ${n} shows: ${shown()}`)
+  assert.ok(!shown().includes('Match 6') && !shown().includes('Other 1') && !shown().includes('Other 2'), shown())
+  assert.ok(shown().includes(EN.groupMore(1)) && !shown().includes(EN.groupMore(3)), shown())
+})
+
+test('a block that becomes the newest shows under its project even while an open row keeps the list order', async () => {
+  const now = 1_000_000_000_000
+  const model = redesignModel()
+  const row = (title, minutes) => ({ key: title, project: 'Alpha', agent: 'codex', title, due: '', steps: [{ text: 'Step', note: '', status: 'todo', isCurrent: true }], total: 1, done: 0, status: 'Working', tone: 'accent', send: 'open', at: now - minutes * 60_000 })
+  const withTimes = rows => {
+    const next = viewed({ ...model, groups: [{ project: 'Alpha', rows }] })
+    const at = Object.fromEntries(rows.map(one => [one.key, one.at]))
+    next.view.all.open = next.view.all.open.map(ref => ({ ...ref, at: at[ref.key] })).sort((a, b) => b.at - a.at)
+    return next
+  }
+  const first = [1, 2, 3, 4, 5, 6].map(n => row(`Plan ${n}`, n * 10))
+  const dom = await pageDom(await sourcePage(), withTimes(first), { now, width: 1280 })
+  dom.node('view-others').click()
+  await dom.settle()
+  const others = () => dom.node('board').childNodes.find(node => node.getAttribute('data-sec') === 'others')
+  const shown = () => shownWords(others())
+  assert.ok(!shown().includes('Plan 6') && shown().includes(EN.groupMore(1)), shown())
+  // Open Plan 1: the list now keeps its order across polls.
+  const head = descendants(others()).find(node => String(node.className ?? '').split(' ').includes('row-btn') && shownWords(node).includes('Plan 1'))
+  assert.ok(head)
+  head.click()
+  await dom.settle()
+  const rowHeads = () => descendants(others()).filter(node => String(node.className ?? '').split(' ').includes('row-btn'))
+  const drawnOrder = () => rowHeads().map(node => descendants(node).map(one => one.text).join('').match(/Plan \d/)?.[0])
+  const isOpen = title => rowHeads().find(node => descendants(node).map(one => one.text).join('').includes(title))?.getAttribute('aria-expanded') === 'true'
+  assert.equal(isOpen('Plan 1'), true)
+  // Plan 6 reports again and is now the newest; Plan 5 is now the oldest.
+  await dom.redraw(withTimes([...first.slice(0, 5), row('Plan 6', 1)]))
+  await dom.settle()
+  // The state under test: Plan 1 is still open, so the list keeps its drawn order and Plan 6 is still drawn last.
+  assert.equal(isOpen('Plan 1'), true)
+  assert.deepEqual(drawnOrder(), ['Plan 1', 'Plan 2', 'Plan 3', 'Plan 4', 'Plan 5', 'Plan 6'])
+  assert.ok(shown().includes('Plan 6'), shown())
+  assert.ok(!shown().includes('Plan 5'), shown())
+  assert.ok(shown().includes(EN.groupMore(1)), shown())
 })
 
 // #1023: the first screen says at a glance whether anything needs you, and whether the page is current.
@@ -16159,7 +16418,7 @@ test('#1363: a waiting card keeps one hide button named answeredHide across Copy
     for (const variant of [
       { key: 'copy-card', send: 'copy', where: 'none', delivery: undefined, line: undefined, action: 'copy', submitLabel: s.pgCopyAnswer },
       { key: 'send-card', send: 'send', where: 'pane-1', delivery: undefined, line: undefined, action: 'send', submitLabel: s.serveSend(agentLabel) },
-      { key: 'queue-card', send: 'mailbox', where: 'mailbox', delivery: { id: 'c1', agent: 'codex', turn: 't1' }, line: 'chatOpen', action: 'queue', submitLabel: s.serveQueueNextOpen(agentLabel) },
+      { key: 'queue-card', send: 'mailbox', where: 'mailbox', delivery: { id: 'c1', agent: 'codex', turn: 't1' }, line: 'chatOpen', action: 'queue', submitLabel: s.serveQueueNextOpen },
     ]) {
       const model = {
         ...base,
@@ -16383,7 +16642,7 @@ test('busy or connected card shows one honest message status after Send instead 
       send: 'connected',
       where: 'in Codex',
       line: 'stepEnd',
-      lineText: s.serveLineStepEnd(codexName),
+      lineText: s.serveLineStepEnd,
       delivery: { id: 'c-codex', turn: 't1', agent: 'codex' },
       canHide: true,
       isSending: false,
@@ -16402,7 +16661,7 @@ test('busy or connected card shows one honest message status after Send instead 
     const codexAfterSend = shownWords(findCard(codexDom, codexAsk.key))
     // One status after Send, the board's note; the route's own hint is not drawn beside it.
     assert.equal(countMatches(codexAfterSend, s.statusQueued(`${s.statusWhenStepEnd} · ${s.justNow}`)), 1, `busy codex after Send (${codexAfterSend})`)
-    assert.equal(codexAfterSend.includes(s.serveLineStepEnd(codexName)), false, `no route hint beside the note (${codexAfterSend})`)
+    assert.equal(codexAfterSend.includes(s.serveLineStepEnd), false, `no route hint beside the note (${codexAfterSend})`)
     assert.equal(codexAfterSend.includes(s.pgSentTo(codexName, 'Ship it')), false, 'never pgSentTo on busy stepEnd codex card')
     assert.equal(codexAfterSend.split(s.statusQueued(`${s.statusWhenStepEnd} · ${s.justNow}`)).join('').includes(s.messagesQueued), false, 'no redundant Queued line beside the note')
 
@@ -16627,4 +16886,62 @@ test('a deferred lost-results rebuild keeps the focused copy field and its selec
   assert.equal(rebuilt.selectionStart, 2, 'the rebuilt copy field keeps the selection start')
   assert.equal(rebuilt.selectionEnd, 8, 'the rebuilt copy field keeps the selection end')
   assert.ok(pageLostResults(dom, '').some(node => node.textContent.includes('Background answer')), 'the deferred rebuild draws the background reply')
+})
+
+test('a page poll writes no question proof from its kept board while another writer has moved on (#254)', { timeout: 60_000 }, async () => {
+  // The poll's kept copies never go stale on their own here: the folder watch is silent and the
+  // stamps are checked once. The ledger is always read fresh, so the poll's question rewrite meets a
+  // ledger written from a newer board than the one it kept: the race of a write landing between
+  // the poll's reads of progress.md and of the ledger.
+  const patched = guard => {
+    let source = BOARD_SCRIPT
+      .replace('watchedReads({ directories:', 'watchedReads({ watch: () => ({ on() {}, close() {}, unref() {} }), directories:')
+      .replace('if (isPoll)\n    idleReads?.check();', 'if (isPoll && !globalThis.ARMED) {\n    globalThis.ARMED = true;\n    idleReads?.check();\n  }')
+      .replace('var read = (file) => isKept() ?', 'var read = (file) => isKept() && !file.endsWith("progress-questions.json") ?')
+    if (!guard) source = source.replace('isKeptChange = !isFreshRead;', 'isKeptChange = false;')
+    assert.ok(source.includes('globalThis.ARMED') && source.includes('!file.endsWith("progress-questions.json")') && (guard || source.includes('isKeptChange = false;')))
+    return source
+  }
+  const run = async guard => {
+    const board = await page('', {}, [], undefined, patched(guard))
+    try {
+      const ledger = () => { try { return readFileSync(join(board.dir, 'progress-questions.json'), 'utf8') } catch { return '' } }
+      const retired = () => readdirSync(board.dir).filter(name => name.startsWith('progress-questions-retired-')).sort()
+      // The first board's ask is recorded, and the poll keeps that board.
+      for (let n = 0; n < 20 && !ledger().includes('Redis or Memcached?'); n += 1) { await board.call('GET', '/api/board'); await delay(300) }
+      assert.ok(ledger().includes('Redis or Memcached?'), ledger())
+      // Polls until one writes nothing, so what the last one read stays kept.
+      for (let n = 0; n < 5; n += 1) { await board.call('GET', '/api/board'); await delay(300) }
+      // Another board process sees a newer board with a second ask and records it.
+      const newer = `${readFileSync(board.path, 'utf8')}\n## Synthetic newer\n<!-- auto session=d4e5f6a7 agent=codex state=waiting updated=${new Date(Date.now() - 60000).toISOString().replace(/\.\d{3}Z$/, 'Z')} -->\n### Newer work\n- [?] Ship the newer gateway?\n<!-- /auto session=d4e5f6a7 -->\n`
+      writeFileSync(board.path, newer)
+      const script = join(board.dir, 'other-board.mjs')
+      writeFileSync(script, `globalThis.AGENT_BOARD = ${JSON.stringify({ path: board.path, lang: 'en' })}\n${BOARD_SCRIPT}`)
+      const otherRun = join(board.dir, 'other-run')
+      mkdirSync(otherRun, { mode: 0o700 })
+      const other = spawn(process.execPath, [script, '--serve-child'], { env: { ...process.env, CLAUDE_PROGRESS_FILE: '', HOME: board.dir, USERPROFILE: board.dir, NO_COLOR: '1', XDG_RUNTIME_DIR: otherRun }, stdio: ['ignore', 'pipe', 'pipe'] })
+      try {
+        const url = await new Promise((done, fail) => {
+          let out = ''
+          other.stdout.setEncoding('utf8')
+          other.stdout.on('data', chunk => { out += chunk; if (out.includes('\n')) done(new URL(out.split('\n')[0].trim())) })
+          other.once('exit', code => fail(new Error(`the other board exited with ${code}`)))
+        })
+        const otherPoll = () => fetch(new URL('/api/board', `http://127.0.0.1:${url.port}`), { headers: { 'x-board-token': url.searchParams.get('t') } }).then(response => response.text())
+        for (let n = 0; n < 20 && !ledger().includes('Ship the newer gateway?'); n += 1) { await otherPoll(); await delay(300) }
+        assert.ok(ledger().includes('Ship the newer gateway?'), ledger())
+      } finally {
+        other.kill()
+        await new Promise(done => other.exitCode !== null ? done() : other.once('exit', done))
+      }
+      const before = retired()
+      await board.call('GET', '/api/board')
+      return { added: retired().filter(name => !before.includes(name)), ledger: ledger() }
+    } finally { await board.close() }
+  }
+  const guarded = await run(true)
+  assert.deepEqual(guarded.added, [], 'a poll must not retire a question of the newer board from its kept copy')
+  // Without the guard the same poll retires the newer board's ask: the case the guard is for.
+  const unguarded = await run(false)
+  assert.ok(unguarded.added.length > 0, `the unguarded poll retired nothing, so this test no longer meets the race: ${unguarded.ledger}`)
 })

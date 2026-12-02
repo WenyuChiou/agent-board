@@ -664,6 +664,137 @@ test('an open question on a folded twin appears once under Needs you and clears 
   assert.equal(buildView(parseProgress(winnerAskingProgress), [], null, now, 0, {}, s, [reverseHideKey]).waiting.length, 0)
 })
 
+test('one turn asking in the skill report and in the hooks\' turn block shows one card that leaves on the answer and on the hide (#1829)', async () => {
+  const { blockId } = await import('../hooks/inbox.ts')
+  const { parseProgress } = await import('../hooks/parse.ts')
+  const { buildView } = await import('../hooks/view.ts')
+  const { serveModel } = await import('../hooks/serve.ts')
+  const { emptyQuestions, observeQuestions, resolveQuestion } = await import('../hooks/questions.ts')
+
+  const s = STRINGS.en
+  const question = 'Blue or green?'
+  const now = Date.parse('2026-11-24T16:10:00.000Z')
+  const at = ms => new Date(now - ms).toISOString()
+  const dir = encodeURIComponent('/work/board-sitting-1125')
+  const group = { now, repoOf: () => null, versions: { board: '0.25.1', package: null }, unreadable: [] }
+  const isAsk = card => card.text === question || card.note === question
+  const cardsOf = view => [...view.waiting, ...(view.reminder ?? []), ...(view.older ?? [])].filter(isAsk)
+
+  // The 0.25.1 sitting's Codex app row (docs/validation/2026-11-25-parity-0.25.1-sitting.md): two
+  // blocks for one conversation, the skill report's (`source=codex-local`, two steps, then the
+  // `[?]` step) and the hooks' (`source=turns`). The record has the hooks' block only as it was
+  // written after the answer; the open one below is the lane's reading of the card that showed
+  // before it (the one with a resume-command copy), in the shape the hooks write a turn that ends
+  // on a question: "short label — the question as asked" (digest ASK), the label being the
+  // question itself when the reply gave none. Cursor writes the same two blocks, so it shares the case.
+  for (const agent of ['codex', 'cursor']) {
+    for (const turnLine of [`${question} — ${question}`, `Pick a colour — ${question}`]) {
+      const name = `${agent}, hooks line "${turnLine}"`
+      const resume = '019a1829-1111-4222-8333-444444444444'
+      const localSession = createHash('sha256').update(`${agent}:${resume}`).digest('hex')
+      const localId = localSession.slice(0, 8)
+      const turnId = blockId(agent, resume)
+      const local = (state, updated, steps) => [
+        `<!-- auto session=${localId} agent=${agent} source=codex-local owner=${localSession} state=${state} updated=${updated} resume=${resume} dir=${dir} -->`,
+        '### Pick a colour',
+        ...steps,
+        `<!-- /auto session=${localId} -->`,
+        '',
+      ]
+      const turns = (state, updated, steps) => [
+        `<!-- auto session=${turnId} agent=${agent} state=${state} updated=${updated} resume=${resume} dir=${dir} source=turns -->`,
+        '### Pick a colour',
+        ...steps,
+        `<!-- /auto session=${turnId} -->`,
+        '',
+      ]
+      const progress = (...blocks) => ['# Progress', '', '## board-sitting-1125', ...blocks.flat()].join('\n')
+      const asking = progress(
+        local('waiting', at(120_000), ['- [x] Open the board', '- [x] Count lines', `- [?] ${question}`]),
+        turns('waiting', at(60_000), [`- [?] ${turnLine}`]),
+      )
+      const ledger = observeQuestions(emptyQuestions(), parseProgress(asking), null, [], now - 50_000, true, 'writer:0').ledger
+      assert.equal(ledger.records.filter(record => record.isUnresolved && (record.source?.text ?? '').includes(question)).length, 2, name)
+
+      // While the question is open: one card, on the page too.
+      const open = buildView(parseProgress(asking), [], null, now, 0, {}, s, [], {}, ledger)
+      const cards = cardsOf(open)
+      assert.equal(cards.length, 1, `${name}: ${JSON.stringify(cards.map(card => [card.text, card.note]))}`)
+      assert.equal(serveModel(open, [], s, new Set(), false, undefined, false, group).asks.filter(isAsk).length, 1, name)
+
+      // The answer on the board closes the card's copy; the other copy of the question leaves with it.
+      const onBoard = resolveQuestion(ledger, cards[0].questionId, now - 40_000)
+      assert.deepEqual(cardsOf(buildView(parseProgress(asking), [], null, now, 0, {}, s, [], {}, onBoard)).map(card => card.text), [], `${name}: answered on the board`)
+
+      // The answer in the agent: the skill report ticks the question and goes to done first, with
+      // the hooks' block still open on it; then the hooks rewrite theirs as done. No card stays.
+      const reported = progress(
+        local('done', at(30_000), ['- [x] Open the board', '- [x] Count lines', `- [x] ${question}`]),
+        turns('waiting', at(60_000), [`- [?] ${turnLine}`]),
+      )
+      const answered = progress(
+        local('done', at(30_000), ['- [x] Open the board', '- [x] Count lines', `- [x] ${question}`]),
+        turns('done', at(10_000), ['- [x] Chose Blue']),
+      )
+      let after = ledger
+      for (const [text, seen, phase] of [[reported, now - 20_000, 'reported'], [answered, now - 5_000, 'both done']]) {
+        after = observeQuestions(after, parseProgress(text), null, [], seen, true, 'writer:1').ledger
+        assert.deepEqual(cardsOf(buildView(parseProgress(text), [], null, now, 0, {}, s, [], {}, after)).map(card => card.text), [], `${name}: ${phase}`)
+      }
+
+      // An older tick answers no later ask: the skill report ticked the question before the hooks
+      // asked it again, so the ask keeps its card after the hooks drop the step.
+      const askedAgain = progress(
+        local('done', at(600_000), ['- [x] Open the board', `- [x] ${question}`]),
+        turns('waiting', at(60_000), [`- [?] ${turnLine}`]),
+      )
+      const droppedAgain = progress(
+        local('done', at(600_000), ['- [x] Open the board', `- [x] ${question}`]),
+        turns('done', at(10_000), ['- [x] Chose Blue']),
+      )
+      let again = observeQuestions(emptyQuestions(), parseProgress(askedAgain), null, [], now - 50_000, true, 'writer:0').ledger
+      again = observeQuestions(again, parseProgress(droppedAgain), null, [], now - 5_000, true, 'writer:1').ledger
+      assert.equal(cardsOf(buildView(parseProgress(droppedAgain), [], null, now, 0, {}, s, [], {}, again)).length, 1, `${name}: asked again after an older tick`)
+
+      // The board first sees the hooks' question only after the skill report ticked it: the tick
+      // is still newer than the ask, so no card stays once the hooks drop the step.
+      let late = observeQuestions(emptyQuestions(), parseProgress(reported), null, [], now - 20_000, true, 'writer:0').ledger
+      late = observeQuestions(late, parseProgress(answered), null, [], now - 5_000, true, 'writer:1').ledger
+      assert.ok(late.records.some(record => record.isUnresolved && record.firstObserved > now - 30_000), `${name}: first seen after the tick`)
+      assert.deepEqual(cardsOf(buildView(parseProgress(answered), [], null, now, 0, {}, s, [], {}, late)).map(card => card.text), [], `${name}: first seen after the tick`)
+
+      // The skill report ticks the question and works on, newer than the hooks' block that still
+      // asks it: the question stays one card while a block asks it, and leaves when the hooks drop it.
+      const working = progress(
+        local('working', at(30_000), ['- [x] Open the board', `- [x] ${question}`, '- [~] Apply colour']),
+        turns('waiting', at(60_000), [`- [?] ${turnLine}`]),
+      )
+      const workingDone = progress(
+        local('working', at(30_000), ['- [x] Open the board', `- [x] ${question}`, '- [~] Apply colour']),
+        turns('done', at(10_000), ['- [x] Chose Blue']),
+      )
+      let workingLedger = observeQuestions(emptyQuestions(), parseProgress(working), null, [], now - 20_000, true, 'writer:0').ledger
+      assert.equal(cardsOf(buildView(parseProgress(working), [], null, now, 0, {}, s, [], {}, workingLedger)).length, 1, `${name}: ticked while the hooks still ask`)
+      workingLedger = observeQuestions(workingLedger, parseProgress(workingDone), null, [], now - 5_000, true, 'writer:1').ledger
+      assert.deepEqual(cardsOf(buildView(parseProgress(workingDone), [], null, now, 0, {}, s, [], {}, workingLedger)).map(card => card.text), [], `${name}: ticked, then the hooks drop it`)
+
+      // A tick (T1), the hooks ask again (T2), the skill report is rewritten for other work keeping
+      // the old tick (T3): the hooks still ask, so the question keeps its card.
+      const rewritten = progress(
+        local('working', at(30_000), ['- [x] Open the board', `- [x] ${question}`, '- [~] Apply colour']),
+        turns('waiting', at(60_000), [`- [?] ${turnLine}`]),
+      )
+      let reAsk = observeQuestions(emptyQuestions(), parseProgress(askedAgain), null, [], now - 50_000, true, 'writer:0').ledger
+      reAsk = observeQuestions(reAsk, parseProgress(rewritten), null, [], now - 20_000, true, 'writer:1').ledger
+      assert.equal(cardsOf(buildView(parseProgress(rewritten), [], null, now, 0, {}, s, [], {}, reAsk)).length, 1, `${name}: old tick, re-ask, unrelated rewrite`)
+
+      // The hide: Answered, hide on the one card takes the question off the board.
+      const hidden = buildView(parseProgress(asking), [], null, now, 0, {}, s, [cards[0].hideKey], {}, ledger)
+      assert.deepEqual(cardsOf(hidden).map(card => card.text), [], `${name}: hidden`)
+    }
+  }
+})
+
 test('a done block shows under Done on the page, the terminal board and --json, never under Stopped (#1832)', async () => {
   const { parseProgress } = await import('../hooks/parse.ts')
   const { buildView } = await import('../hooks/view.ts')

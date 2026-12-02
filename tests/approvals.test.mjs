@@ -12,6 +12,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { after, test } from 'node:test'
 import { runInNewContext } from 'node:vm'
 import assert from 'node:assert/strict'
+import { pause } from './helpers/wait.mjs'
 
 // The server and page modules use the host's extensionless imports; resolve only those local
 // paths, as tests/messaging.test.mjs does.
@@ -37,7 +38,6 @@ const hook = await import('../scripts/claude-approval.mjs')
 
 const HOOK = fileURLToPath(new URL('../scripts/claude-approval.mjs', import.meta.url))
 const isWindows = process.platform === 'win32'
-const pause = ms => new Promise(done => setTimeout(done, ms))
 const roots = []
 const boards = []
 after(async () => {
@@ -1065,6 +1065,7 @@ server.listen(0, '127.0.0.1', () => process.stdout.write(String(server.address()
 
 // A stand-in board that answers allow to anything it is asked, and counts what it is asked.
 const allowingBoard = async () => {
+  const connections = []
   const seen = []
   const tokens = []
   const bodies = []
@@ -1078,9 +1079,10 @@ const allowingBoard = async () => {
       res.writeHead(200, { 'content-type': 'application/json' }).end('{"decision":{"behavior":"allow"}}')
     })
   })
+  server.on('connection', () => { connections.push(1) })
   await new Promise(done => server.listen(0, '127.0.0.1', done))
   return {
-    seen, tokens, bodies, url: `http://127.0.0.1:${server.address().port}/?t=synthetic-token`,
+    connections, seen, tokens, bodies, url: `http://127.0.0.1:${server.address().port}/?t=synthetic-token`,
     close: async () => { server.closeAllConnections(); await new Promise(done => server.close(done)) },
   }
 }
@@ -1835,6 +1837,20 @@ test('the moment between the check and the request is named in SECURITY.md', () 
   assert.match(readFileSync(new URL('../SECURITY.md', import.meta.url), 'utf8'), /take the port in the moment between the check and the request/)
 })
 
+// #1380: OpenCode's plugin reads the last assistant reply itself, so SECURITY.md may not say the reporters read no conversations.
+test('SECURITY.md says which reporters read the last reply and what the board keeps of it', () => {
+  const text = readFileSync(new URL('../SECURITY.md', import.meta.url), 'utf8')
+  assert.doesNotMatch(text, /model replies and permission decisions, read no conversations/)
+  assert.match(text, /OpenCode's plugin asks the client for the session's messages when a session goes idle and reads the last assistant reply/)
+  assert.match(text, /Codex, Grok Build and Cursor CLI hooks receive the reply on their input/)
+  assert.match(text, /keeps only the reply's closing question/)
+  assert.doesNotMatch(text, /ignore prompts, tool inputs/)
+  assert.match(text, /read only to tell a board command or a board delivery from the person's own words/)
+  assert.match(text, /only if those text parts, with the status, fit in 1 MB/)
+  assert.doesNotMatch(text, /whole message fits in 1 MB/)
+  assert.match(text, /until a later work event closes it or the session ends/)
+})
+
 test('the check stops at the discovery deadline when that comes before its 2 s', () => {
   let at = 1_000
   const given = []
@@ -2375,7 +2391,9 @@ test('a hook that reaches its end before the request sends no request', async ()
     const place = homeFor(stand.url)
     let at = 0
     const answer = await hook.run(place.env, process.platform, { input: request('npm run synthetic-1691-late'), now: () => at, discoveryMs: 1_000, hookMs: 500, checkListener: () => null, clearRefusal: () => { at += 600 } })
+    await new Promise(done => setTimeout(done, 50))
     assert.equal(answer, null)
+    assert.equal(stand.connections.length, 0)
     assert.deepEqual(stand.seen, [])
   } finally { await stand.close() }
 })
@@ -2504,6 +2522,14 @@ test("the discovery budget, the press window and the room to send add up to the 
   const pressMs = Number(readFileSync(new URL('../hooks/approvals.ts', import.meta.url), 'utf8').match(/APPROVAL_PRESS_MS = ([\d_]+)/)[1].replaceAll('_', ''))
   assert.equal(hook.SEND_ROOM_MS, 5_000)
   assert.equal(hook.DISCOVERY_MS + pressMs + hook.SEND_ROOM_MS, entry.timeout * 1_000)
+})
+
+test('HOOK_END_MS leaves room for discovery, headers and the press window inside the hook limit', () => {
+  const hooks = JSON.parse(readFileSync(new URL('../hooks/hooks.json', import.meta.url), 'utf8'))
+  const entry = hooks.hooks.PermissionRequest.flatMap(item => item.hooks).find(item => item.command.includes('claude-approval.mjs'))
+  const pressMs = Number(readFileSync(new URL('../hooks/approvals.ts', import.meta.url), 'utf8').match(/APPROVAL_PRESS_MS = ([\d_]+)/)[1].replaceAll('_', ''))
+  assert.ok(hook.DISCOVERY_MS + 2_000 + pressMs <= hook.HOOK_END_MS)
+  assert.ok(hook.HOOK_END_MS < entry.timeout * 1_000)
 })
 
 test('a script spelled as an expected path is read from disk once', () => {
@@ -3118,9 +3144,13 @@ test('a refusal record with unreadable permissions returns 200 with reason unrea
   assert.equal(await boardAs(board, page), undefined)
 })
 
+// The refusal tests below need an ask that passed, not a wait for the page: with the default 3 s draw window each ask
+// waited it out unseen, 3 s a test on every run (#1957). The page in these tests never draws, so a short window passes it.
+const PASS_DRAW_MS = 100
+
 test('a stale refusal older than the latest passing ask is not reported while a newer refusal is', async () => {
   let fakeNow = 1_700_000_010_000
-  const board = await startBoard({ now: () => fakeNow })
+  const board = await startBoard({ now: () => fakeNow, drawMs: PASS_DRAW_MS })
   const page = await openPage(board)
   const t1 = new Date(fakeNow - 5_000).toISOString()
   assert.equal((await board.call('/api/approvals/ask', hook.askBody(request('echo synthetic-pass')))).status, 200)
@@ -3134,7 +3164,7 @@ test('a stale refusal older than the latest passing ask is not reported while a 
 
 test('a refusal timestamped equal to the latest passing ask is not reported', async () => {
   let fakeNow = 1_700_000_020_000
-  const board = await startBoard({ now: () => fakeNow })
+  const board = await startBoard({ now: () => fakeNow, drawMs: PASS_DRAW_MS })
   const page = await openPage(board)
   assert.equal((await board.call('/api/approvals/ask', hook.askBody(request('echo synthetic-tie')))).status, 200)
   const t2 = new Date(fakeNow).toISOString()
@@ -3148,7 +3178,7 @@ test('a refusal timestamped equal to the latest passing ask is not reported', as
 
 test('a genuine refusal newer than the latest passing ask is reported on the board', async () => {
   let fakeNow = 1_700_000_030_000
-  const board = await startBoard({ now: () => fakeNow })
+  const board = await startBoard({ now: () => fakeNow, drawMs: PASS_DRAW_MS })
   const page = await openPage(board)
   assert.equal((await board.call('/api/approvals/ask', hook.askBody(request('echo synthetic-first-pass')))).status, 200)
   fakeNow += 2_000
