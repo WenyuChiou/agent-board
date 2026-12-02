@@ -202,6 +202,36 @@ export const cachedProcessStartedMany = (pids: readonly number[], cache: Map<num
   return out
 }
 
+// process.kill takes a pid only up to 2^31 - 1 and throws ERR_INVALID_ARG_TYPE on a larger one, so such a pid names no
+// process here, in any record.
+const MAX_PID = 0x7fffffff
+
+type OwnerRecord = { version?: unknown; pid?: unknown; started?: unknown; token?: unknown }
+
+// The record's fields, or null when its text is no JSON object: empty, cut short, or all NUL bytes, as a reset
+// can leave a file whose length reached the disk but whose data did not (#2134).
+const recordOf = (text: string): OwnerRecord | null => {
+  try {
+    const value: unknown = JSON.parse(text)
+    return typeof value === 'object' && value !== null ? value as OwnerRecord : null
+  } catch { return null }
+}
+
+// A writer fills in its record a moment after it creates the lock, so a record this version cannot read, kept
+// past the stale bound (and never under FRESH_OWNER_MS, so a writer between its create and its write keeps it),
+// was left by a writer that died first: kept, it would block every writer for good (#2134). One that still
+// names a process, as a newer release's record may, is kept while that process is there.
+const isDeadUnreadable = (owner: OwnerRecord | null, mtimeMs: number, staleMs: number): boolean => {
+  if (Date.now() - mtimeMs < Math.max(staleMs, FRESH_OWNER_MS)) return false
+  const pid = owner?.pid
+  if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0 || pid > MAX_PID) return true
+  try { process.kill(pid, 0) } catch (error) {
+    const code = (error as { code?: string }).code
+    return code === 'ESRCH' || code === 'EPERM'
+  }
+  return false
+}
+
 const isDeadOwner = (
   text: string,
   mtimeMs: number,
@@ -209,17 +239,19 @@ const isDeadOwner = (
   startedCache: Map<number, ProcessStart>,
   timeoutMs: number,
 ): boolean => {
+  const owner = recordOf(text)
+  if (
+    owner === null ||
+    owner.version !== 1 ||
+    typeof owner.pid !== 'number' ||
+    !Number.isSafeInteger(owner.pid) ||
+    owner.pid <= 0 ||
+    owner.pid > MAX_PID ||
+    (owner.started !== undefined && (typeof owner.started !== 'number' || !Number.isSafeInteger(owner.started) || owner.started <= 0)) ||
+    typeof owner.token !== 'string' ||
+    !/^[a-f0-9]{32}$/.test(owner.token)
+  ) return isDeadUnreadable(owner, mtimeMs, staleMs)
   try {
-    const owner = JSON.parse(text) as { version?: unknown; pid?: unknown; started?: unknown; token?: unknown }
-    if (
-      owner.version !== 1 ||
-      typeof owner.pid !== 'number' ||
-      !Number.isSafeInteger(owner.pid) ||
-      owner.pid <= 0 ||
-      (owner.started !== undefined && (typeof owner.started !== 'number' || !Number.isSafeInteger(owner.started) || owner.started <= 0)) ||
-      typeof owner.token !== 'string' ||
-      !/^[a-f0-9]{32}$/.test(owner.token)
-    ) return false
     try { process.kill(owner.pid, 0) } catch (error) {
       const code = (error as { code?: string }).code
       return code === 'ESRCH' || code === 'EPERM'
