@@ -763,14 +763,30 @@ test('one turn asking in the skill report and in the hooks\' turn block shows on
       assert.ok(late.records.some(record => record.isUnresolved && record.firstObserved > now - 30_000), `${name}: first seen after the tick`)
       assert.deepEqual(cardsOf(buildView(parseProgress(answered), [], null, now, 0, {}, s, [], {}, late)).map(card => card.text), [], `${name}: first seen after the tick`)
 
-      // The skill report ticks the question and works on: its block is still working, newer than
-      // the hooks' block that asked. The hooks' copy is answered and shows no card.
+      // The skill report ticks the question and works on, newer than the hooks' block that still
+      // asks it: the question stays one card while a block asks it, and leaves when the hooks drop it.
       const working = progress(
         local('working', at(30_000), ['- [x] Open the board', `- [x] ${question}`, '- [~] Apply colour']),
         turns('waiting', at(60_000), [`- [?] ${turnLine}`]),
       )
-      const workingLedger = observeQuestions(emptyQuestions(), parseProgress(working), null, [], now - 20_000, true, 'writer:0').ledger
-      assert.deepEqual(cardsOf(buildView(parseProgress(working), [], null, now, 0, {}, s, [], {}, workingLedger)).map(card => card.text), [], `${name}: ticked while still working`)
+      const workingDone = progress(
+        local('working', at(30_000), ['- [x] Open the board', `- [x] ${question}`, '- [~] Apply colour']),
+        turns('done', at(10_000), ['- [x] Chose Blue']),
+      )
+      let workingLedger = observeQuestions(emptyQuestions(), parseProgress(working), null, [], now - 20_000, true, 'writer:0').ledger
+      assert.equal(cardsOf(buildView(parseProgress(working), [], null, now, 0, {}, s, [], {}, workingLedger)).length, 1, `${name}: ticked while the hooks still ask`)
+      workingLedger = observeQuestions(workingLedger, parseProgress(workingDone), null, [], now - 5_000, true, 'writer:1').ledger
+      assert.deepEqual(cardsOf(buildView(parseProgress(workingDone), [], null, now, 0, {}, s, [], {}, workingLedger)).map(card => card.text), [], `${name}: ticked, then the hooks drop it`)
+
+      // A tick (T1), the hooks ask again (T2), the skill report is rewritten for other work keeping
+      // the old tick (T3): the hooks still ask, so the question keeps its card.
+      const rewritten = progress(
+        local('working', at(30_000), ['- [x] Open the board', `- [x] ${question}`, '- [~] Apply colour']),
+        turns('waiting', at(60_000), [`- [?] ${turnLine}`]),
+      )
+      let reAsk = observeQuestions(emptyQuestions(), parseProgress(askedAgain), null, [], now - 50_000, true, 'writer:0').ledger
+      reAsk = observeQuestions(reAsk, parseProgress(rewritten), null, [], now - 20_000, true, 'writer:1').ledger
+      assert.equal(cardsOf(buildView(parseProgress(rewritten), [], null, now, 0, {}, s, [], {}, reAsk)).length, 1, `${name}: old tick, re-ask, unrelated rewrite`)
 
       // The hide: Answered, hide on the one card takes the question off the board.
       const hidden = buildView(parseProgress(asking), [], null, now, 0, {}, s, [cards[0].hideKey], {}, ledger)

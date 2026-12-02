@@ -964,9 +964,10 @@ export const buildView = (
   ]
   const observed = questions === undefined ? null : observe(questions, observeProjects, mine, answered, now, false, 'preview', proofs ?? { retired: [], consumed: [] }, pending, [], frozen)
   const scopeOf = questionScopes(projects, mine, observed?.ledger ?? questions)
-  // A question one block of a twin pair has ticked done was answered in that session, when that block
-  // was written after the question was asked: no block of the pair keeps a card for it, not even
-  // a kept copy of a step its block has since dropped (#1829). An older tick answers no later ask.
+  // A kept copy of a question its block has since dropped is answered when another block of the
+  // twin pair ticked it in a write at or after the question was asked (#1829). An older tick
+  // answers no later ask. A question a block still asks is never hidden by a twin's tick: the board
+  // has no time for the tick itself, only for the block's last write (#2102).
   const twinAnswered = new Map<string, Map<string, number>>()
   for (const [winner, losers] of twinsByWinner) {
     const winnerProject = winnerProjects.get(winner)
@@ -1301,8 +1302,6 @@ export const buildView = (
             const words = questionWords(step.text)
             const asked = stepAsk(step.text, loserAuto)
             if (asked.some(one => winnerWords.has(one))) return
-            // Ticked in the pair after this block asked it: answered there, no card (#1829).
-            if (asked.some(one => (twinAnswered.get(loserScope)?.get(one) ?? -Infinity) >= loserAuto.updated)) return
             for (const one of asked) winnerWords.add(one)
             if (isLoserFrozen && observed !== null && (recordsByScope?.get(loserScope) ?? []).some(r => r.words === words)) return
             const questionId = isLoserFrozen ? undefined : observed?.keys[questionSlot(loserScope, index)]
