@@ -192,6 +192,101 @@ export const clientLocationFromPath = (rawPath: unknown): { kind: ClientKind; cl
   return null
 }
 
+// agy's own database of one conversation (`conversations/<id>.db` and its write-ahead log, in the CLI's folder): agy writes it
+// about a second after the person stops a turn (Esc, Ctrl+C; 1.0 to 1.3 s live), and not while a turn-end
+// hook waits (#2045 A2). The mark is each file's size and write time, so any write changes it; null when neither file is there.
+export const antigravityConversationMark = (transcriptPath: unknown, home: string, conversationId: string): string | null => {
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(conversationId)) return null
+  const fromPath = clientLocationFromPath(transcriptPath)
+  const dir = fromPath?.kind === 'antigravity-cli' ? fromPath.clientDir : join(home, '.gemini', 'antigravity-cli')
+  const parts = ['.db', '.db-wal'].map(ext => {
+    try {
+      const stat = lstatSync(join(dir, 'conversations', `${conversationId}${ext}`))
+      return stat.isFile() ? `${stat.size}:${stat.mtimeMs}` : ''
+    } catch { return '' }
+  })
+  return parts.every(part => part === '') ? null : parts.join('|')
+}
+
+// agy's own log (`cli.log` in the CLI's folder, written anew each time agy starts) says at once that the person stopped a
+// turn (Esc, Ctrl+C: about a second before the conversation's database changes) or sent their own text into it (alt+m, which
+// does not change the database while the hold waits), live in #2045. A watch starts at the log's end and reads, at each look,
+// every line written since, in chunks, carrying a line not yet ended to the next look. Only a whole line in agy's own form
+// counts (`I1130 19:56:34.114635  6103 conversation_manager.go:2194] <message>`), with this conversation's id ending the
+// message or followed by ` (`. A look answers null, not known, when the log cannot be read as a plain file, was written anew
+// (another agy started, so what it says is not about this turn), or has more new lines than one look reads.
+const LOG_CHUNK = 1_048_576
+const LOG_READS_PER_LOOK = 16
+const LOG_LINE_MAX = 4096
+// How much of the log just before where the watch read to it keeps, to tell the same file from one written anew.
+const LOG_TAIL = 64
+const LOG_PREFIX = String.raw`^[IWEF]\d{4} \d{2}:\d{2}:\d{2}\.\d+ +\d+ [\w.-]+:\d+\] `
+// A look's answer: whether the turn was taken, or null when the log cannot tell (the hold then ends).
+export type AntigravityLogWatch = () => boolean | null
+// null when the id is not a plain id or there is no log, so there is nothing to watch (the hook then works as before the
+// watch). A log that is there but cannot be read as a plain file gives a watch whose every look cannot tell.
+export const antigravityLogWatch = (transcriptPath: unknown, home: string, conversationId: string): AntigravityLogWatch | null => {
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(conversationId)) return null
+  const fromPath = clientLocationFromPath(transcriptPath)
+  const file = join(fromPath?.kind === 'antigravity-cli' ? fromPath.clientDir : join(home, '.gemini', 'antigravity-cli'), 'cli.log')
+  const taken = new RegExp(`${LOG_PREFIX}(?:Cancelling in-progress response for conversation ${conversationId}$|Cancelling conversation ${conversationId} \\(|Forwarding mid-turn user message immediately to conversation ${conversationId} \\()`)
+  // A FIFO or device opened without O_NONBLOCK can wait for ever, so only a plain file is opened, and without waiting.
+  const readFrom = (each: (fd: number, stat: { size: number, identity: string }) => boolean | null): boolean | null => {
+    let fd: number | undefined
+    try {
+      if (!lstatSync(file).isFile()) return null
+      fd = openSync(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0))
+      const stat = fstatSync(fd)
+      // Not the birth time: where a system has none, Node may give the last change time, which every write moves.
+      return stat.isFile() ? each(fd, { size: stat.size, identity: `${stat.dev}:${stat.ino}` }) : null
+    } catch { return null } finally { if (fd !== undefined) try { closeSync(fd) } catch {} }
+  }
+  const readAt = (fd: number, at: number, length: number): string => {
+    const buffer = Buffer.alloc(length)
+    return buffer.toString('latin1', 0, Math.max(0, readSync(fd, buffer, 0, length, at)))
+  }
+  let offset = 0
+  let carry = ''
+  let isCut = false
+  let tail = ''
+  let identity = ''
+  const isStarted = readFrom((fd, stat) => {
+    identity = stat.identity
+    // A watch that starts inside a line agy is still writing reads that line from its start, so a cancel written as the hook
+    // starts is read whole and the end of another line is never read as one; a line longer than agy's lines is skipped.
+    const back = readAt(fd, Math.max(0, stat.size - LOG_LINE_MAX), Math.min(stat.size, LOG_LINE_MAX))
+    const lineStart = back.lastIndexOf('\n') + 1
+    offset = stat.size - back.length + lineStart
+    if (lineStart === 0 && back.length < stat.size) { offset = stat.size; isCut = true }
+    tail = readAt(fd, Math.max(0, offset - LOG_TAIL), Math.min(offset, LOG_TAIL))
+    return false
+  }) !== null
+  if (!isStarted) {
+    let isThere = true
+    try { lstatSync(file) } catch (error) { isThere = (error as NodeJS.ErrnoException).code !== 'ENOENT' }
+    return isThere ? () => null : null
+  }
+  return () => readFrom((fd, stat) => {
+    if (stat.identity !== identity || stat.size < offset) return null
+    if (tail !== '' && readAt(fd, offset - tail.length, tail.length) !== tail) return null
+    for (let reads = 0; offset < stat.size && reads < LOG_READS_PER_LOOK; reads++) {
+      const text = readAt(fd, offset, Math.min(stat.size - offset, LOG_CHUNK))
+      if (text === '') break
+      offset += text.length
+      tail = (tail + text.slice(-LOG_TAIL)).slice(-LOG_TAIL)
+      const lines = (carry + text).split('\n')
+      carry = lines.pop() ?? ''
+      for (const line of lines) {
+        // The rest of a line longer than any line agy writes for a turn is never read as one of them.
+        if (isCut) { isCut = false; continue }
+        if (taken.test(line.endsWith('\r') ? line.slice(0, -1) : line)) return true
+      }
+      if (carry.length > LOG_LINE_MAX) { carry = ''; isCut = true }
+    }
+    return offset < stat.size ? null : false
+  })
+}
+
 const candidateDirs = (transcriptPath: unknown, artifactPath: unknown, home: string): Array<{ kind: ClientKind; dir: string }> => {
   const fromPath = clientLocationFromPath(transcriptPath) ?? clientLocationFromPath(artifactPath)
   const result: Array<{ kind: ClientKind; dir: string }> = []

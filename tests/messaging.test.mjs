@@ -1095,9 +1095,131 @@ test('ending a session rejects queued mailbox messages with DISCONNECTED and fre
   assert.equal(ended.mailboxes.length, 0)
   assert.equal(ended.messages[0].status, 'rejected')
   assert.equal(ended.messages[0].error, 'DISCONNECTED')
-  const expired = expireMailboxes(queued, now + 43_200_000)
-  assert.equal(expired.messages[0].error, 'DISCONNECTED')
   assert.equal(mailboxQueue(enrollMailbox(ended, 'codex', 'mailbox-session', 'CLI', now + 2, 1000), 'mailbox-new').messages.length, 2)
+})
+
+// #1432: a lapse is not the end of a session (the computer slept, or the renewal could not be written), so a queued
+// message outlives its mailbox and is handed over when the same session comes back; only a real end still rejects it.
+const LIFETIME = 43_200_000
+test('a lapsed mailbox keeps its queued message and hands it over once when the same session enrolls again', () => {
+  const now = Date.now()
+  const queued = mailboxQueue(mailboxSeed(now), 'mailbox-lapsed', 'board', now)
+  const lapsed = expireMailboxes(queued, now + LIFETIME)
+  assert.equal(lapsed.mailboxes.length, 0)
+  assert.deepEqual([lapsed.messages[0].status, lapsed.messages[0].error, lapsed.messages[0].text, lapsed.messages[0].lapsedAt], ['queued', '', 'mailbox-lapsed', now + LIFETIME])
+  // Lapsing again changes nothing, and enrolling the same session again clears the stamp.
+  assert.deepEqual(expireMailboxes(lapsed, now + LIFETIME + 1), lapsed)
+  assert.equal(enrollMailbox(lapsed, 'codex', 'mailbox-session', 'CLI', now + LIFETIME + 2, LIFETIME).messages[0].lapsedAt, undefined)
+  const back = now + LIFETIME + 60_000
+  const first = mailboxTake(lapsed, back)
+  assert.equal(first.message?.id, 'mailbox-lapsed')
+  assert.equal(first.message.text, 'mailbox-lapsed')
+  assert.equal(first.state.messages[0].status, 'uncertain')
+  const accepted = acceptMailboxMessage(first.state, 'codex', 'mailbox-session', first.message.id, first.message.nonce, back + 1)
+  // Its next turn, and enrolling a second time, hand nothing over again.
+  assert.equal(mailboxTake(accepted, back + 2).message, null)
+  assert.equal(mailboxTake(enrollMailbox(accepted, 'codex', 'mailbox-session', 'CLI', back + 3, LIFETIME), back + 4).message, null)
+  assert.equal(accepted.messages.length, 1)
+})
+
+test('a queued message of a mailbox that stayed lapsed past 12 hours is still queued', () => {
+  const now = Date.now()
+  const lapsed = expireMailboxes(mailboxQueue(mailboxSeed(now), 'mailbox-long', 'board', now), now + LIFETIME)
+  const later = now + 4 * LIFETIME
+  // The store as a board or hook reads it days later: pruned, and its expired mailboxes expired again.
+  const read = expireMailboxes(parseMessageStore(JSON.stringify({ version: 2, ...lapsed }), later), later)
+  assert.deepEqual([read.messages[0].status, read.messages[0].error, read.messages[0].text], ['queued', '', 'mailbox-long'])
+  assert.equal(mailboxTake(read, later + 1).message?.id, 'mailbox-long')
+})
+
+test('a session end still rejects its queued messages with DISCONNECTED', () => {
+  const now = Date.now()
+  const queued = mailboxQueue(mailboxSeed(now), 'mailbox-end-lapsed', 'board', now)
+  const lapsed = expireMailboxes(queued, now + LIFETIME)
+  assert.equal(lapsed.messages[0].status, 'queued')
+  // The session's SessionEnd hook reaches the store after the lapse, and before one.
+  for (const [name, before] of [['lapsed', lapsed], ['live', queued]]) {
+    const ended = endMailbox(before, 'codex', 'mailbox-session', now + LIFETIME + 1)
+    assert.deepEqual([ended.messages[0].status, ended.messages[0].error, ended.messages[0].text], ['rejected', 'DISCONNECTED', ''], name)
+    assert.equal(mailboxTake(ended, now + LIFETIME + 2).message, null, name)
+  }
+})
+
+test("a lapsed mailbox's queued message checked for one surface is not handed to the same session on another surface", () => {
+  const now = Date.now()
+  const seed = mailboxSeed(now)
+  const queued = queueMessage(seed, { id: 'mailbox-surface', target: mailboxId('codex', 'mailbox-session'), turn: 'session', text: 'mailbox-surface' }, 'board', seed.mailboxes[0], now, 'local', undefined, undefined, 'CLI').state
+  const lapsed = expireMailboxes(queued, now + LIFETIME)
+  assert.equal(lapsed.messages[0].status, 'queued')
+  const other = takeMailboxMessage(lapsed, 'codex', 'mailbox-session', 'IDE', now + LIFETIME + 1, LIFETIME, 'abcdef')
+  assert.equal(other.message, null)
+  assert.deepEqual([other.state.messages[0].status, other.state.messages[0].text], ['queued', 'mailbox-surface'])
+  // Its own surface still takes it.
+  assert.equal(mailboxTake(other.state, now + LIFETIME + 2).message?.id, 'mailbox-surface')
+})
+
+test("a lapsed mailbox's queued message checked for one surface is handed to the same session's MCP pull", () => {
+  const now = Date.now()
+  const seed = mailboxSeed(now)
+  const queued = queueMessage(seed, { id: 'mailbox-pull', target: mailboxId('codex', 'mailbox-session'), turn: 'session', text: 'mailbox-pull' }, 'board', seed.mailboxes[0], now, 'local', undefined, undefined, 'CLI').state
+  const lapsed = expireMailboxes(queued, now + LIFETIME)
+  const back = enrollMailbox(lapsed, 'codex', 'mailbox-session', MCP_SURFACE, now + LIFETIME + 1, LIFETIME)
+  const pulled = claimMessages(back, back.mailboxes[0], now + LIFETIME + 2, 'abcdef')
+  assert.deepEqual(pulled.messages.map(one => [one.id, one.lapsedAt]), [['mailbox-pull', undefined]])
+  assert.equal(claimMessages(pulled.state, pulled.state.mailboxes[0], now + LIFETIME + 3, 'abcdef').messages.length, 0)
+})
+
+test('a queued message of a lapsed mailbox can be dismissed and is not handed over afterwards', () => {
+  const now = Date.now()
+  const lapsed = expireMailboxes(mailboxQueue(mailboxSeed(now), 'mailbox-dismiss', 'board', now), now + LIFETIME)
+  assert.equal(lapsed.messages[0].status, 'queued')
+  const dismissed = dismissMessage(lapsed, 'mailbox-dismiss', now + LIFETIME + 1)
+  assert.deepEqual([dismissed.messages[0].status, dismissed.messages[0].error], ['rejected', 'DISMISSED'])
+  assert.equal(mailboxTake(dismissed, now + LIFETIME + 2).message, null)
+})
+
+test('a mailbox that lapses again after its session came back keeps its queued message again', () => {
+  const now = Date.now()
+  const lapsed = expireMailboxes(mailboxQueue(mailboxSeed(now), 'mailbox-twice', 'board', now), now + LIFETIME)
+  // Back, but only enrolled (nothing taken), then lapsed a second time.
+  const back = enrollMailbox(lapsed, 'codex', 'mailbox-session', 'CLI', now + LIFETIME + 1, LIFETIME)
+  const again = expireMailboxes(back, now + 2 * LIFETIME + 1)
+  assert.deepEqual([again.messages[0].status, again.messages[0].lapsedAt], ['queued', now + 2 * LIFETIME + 1])
+  assert.equal(mailboxTake(again, now + 2 * LIFETIME + 2).message?.id, 'mailbox-twice')
+})
+
+test("a lapsed mailbox's queued message that a live receiver of its session takes carries no lapse stamp", () => {
+  const now = Date.now()
+  const lapsed = expireMailboxes(mailboxQueue(mailboxSeed(now), 'mailbox-live', 'board', now), now + LIFETIME)
+  const live = { id: 'live-1', agent: 'codex', session: 'mailbox-session', turn: 'turn-1', surface: 'CLI', scope: 'session', expires: now + 2 * LIFETIME }
+  // A receiver that marks its start (the Codex receiver, #1507) claims it.
+  const taken = claimMessages(lapsed, live, now + LIFETIME + 1, 'abcdef', undefined, true)
+  assert.deepEqual(taken.messages.map(one => [one.id, one.target, one.lapsedAt, one.awaitsStart]), [['mailbox-live', 'live-1', undefined, true]])
+  // Left by that receiver before it said starting, it is a left message (the 10-minute rule), not one waiting for the mailbox.
+  const left = disconnectMessages(taken.state, 'live-1', now + LIFETIME + 2, true)
+  assert.deepEqual([left.messages[0].status, left.messages[0].lapsedAt, left.messages[0].leftAt], ['queued', undefined, now + LIFETIME + 2])
+  // A plain receiver's leave makes the claim Unsure, as for any claimed message.
+  const plain = claimMessages(lapsed, live, now + LIFETIME + 1, 'abcdef')
+  const gone = disconnectMessages(plain.state, 'live-1', now + LIFETIME + 2, true)
+  assert.deepEqual([gone.messages[0].status, gone.messages[0].error, gone.messages[0].lapsedAt], ['uncertain', 'DISCONNECTED', undefined])
+})
+
+test('a hub start keeps the queued message of a lapsed mailbox', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mailbox-lapsed-'))
+  let hub
+  try {
+    const then = Date.now() - LIFETIME - 60_000
+    hub = createMessaging(dir)
+    hub.act('mailbox-turn', { agent: 'codex', session: 'mailbox-session', surface: 'CLI' }, then)
+    hub.act('send', { id: 'mailbox-lapsed-hub', target: mailboxId('codex', 'mailbox-session'), turn: 'session', text: 'wait for me' }, then)
+    hub.close()
+    hub = createMessaging(dir)
+    const now = Date.now()
+    const snapshot = hub.snapshot(now)
+    assert.equal(snapshot.mailboxes.length, 0)
+    assert.deepEqual(snapshot.messages.map(one => [one.id, one.status, one.error]), [['mailbox-lapsed-hub', 'queued', '']])
+    assert.equal(hub.act('mailbox-turn', { agent: 'codex', session: 'mailbox-session', surface: 'CLI' }, now).message?.id, 'mailbox-lapsed-hub')
+  } finally { hub?.close(); rmSync(dir, { recursive: true, force: true }) }
 })
 
 test('concurrent hub and mailbox writes enforce OPEN_CAP inside one store claim', async () => {
@@ -6586,7 +6708,16 @@ test('an unanswered config/read does not hold the short route while a Codex wind
     const connection = await codexConnection(board)
     assert.equal(await codexSend(board, connection, second.id), 200)
     await unreadable.advance(20_000, { step: 10_000 })
-    assert.deepEqual([codexStarts(second.daemon), (await codexMessage(board, second.id)).status], [0, 'queued'])
+    // The hold for no window is 10 ticks of real time (1 s here), so the board claims the message again about once a second, and
+    // that claim's own look is a thread/read, which ends a step of the clock: the card can be read in the moment of a claim not
+    // yet given back (#2088). Such a claim is unstarted (no error, its start still awaited) and goes back to the queue; any other
+    // state fails at once, and so does a claim that never goes back.
+    const waiting = await waitFor(async () => {
+      const one = await codexMessage(board, second.id)
+      assert.deepEqual([one.status === 'queued' || one.status === 'uncertain' && one.awaitsStart === true, one.error], [true, ''], JSON.stringify([one.status, one.error]))
+      return one.status === 'queued' && one
+    })
+    assert.deepEqual([codexStarts(second.daemon), waiting.status, waiting.claimed], [0, 'queued', 0])
     unlinkSync(muted)
     let at = null
     await unreadable.advance(900_000, { step: 10_000, done: () => { if (codexStarts(second.daemon) > 0) at ??= unreadable.now(); return at !== null } })
@@ -10305,8 +10436,8 @@ test('every receiver record against idle, working and ended shows its line, with
     const view = buildView(parseProgress(stateFile(record.agent, state, session)), [], null, now, 0, {}, s)
     const group = { now, repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] }
     const surface = route.surfaces?.[0] ?? 'Synthetic'
-    // The Antigravity sidecar's entry holds only while its sidecar polls (#1396), so its card is drawn with the sidecar on.
-    const live = record.kind === 'mailbox' ? { connections: [], mailboxes: enrollMailbox({ messages: [] }, record.agent, session, surface, now, 43_200_000).mailboxes, messages: [], sidecar: record.sidecar === true }
+    // The Antigravity sidecar's entry holds only while its sidecar polls (#1396), so its card is drawn with the sidecar on. The agy TUI hold's entry holds only for a session whose hold looks at the board (#2045), so its card is drawn with that hold.
+    const live = record.kind === 'mailbox' ? { connections: [], mailboxes: enrollMailbox({ messages: [] }, record.agent, session, surface, now, 43_200_000).mailboxes, messages: [], sidecar: record.sidecar === true, holds: record.hold === true ? [mailboxId(record.agent, session)] : [] }
       : { connections: [{ id: 'table-receiver', agent: record.agent, session, surface, turn: record.kind === 'turn' ? 'turn1' : 'session', scope: record.kind === 'turn' ? 'turn' : 'session', expires: now + 60_000 }], messages: [] }
     const model = realServeModel(view, [], s, new Set(), false, live, false, group, RECEIVER_ROUTES)
     const card = state === 'idle' ? model.asks[0] : [...model.idle, ...model.stopped, ...model.groups.flatMap(one => one.rows)].find(one => one.title === 'Route table')
@@ -10422,19 +10553,24 @@ test('a route recorded for one surface is not offered on another, and the matrix
   const { readReceiverRecords, renderMatrix } = await import('../scripts/messaging-matrix.mjs')
   const root = join(import.meta.dirname, '..')
   const rows = renderMatrix(await readReceiverRecords(root), 'docs/MESSAGING.md', root).split('\n')
-  const rowOf = (host, surface) => rows.find(one => one.startsWith(`| ${host} | ${surface} |`))
-  assert.ok(!rowOf('Antigravity', 'agy TUI').includes('2026-11-10-agy-live.md'))
-  assert.ok(!rowOf('Antigravity', 'IDE').includes('2026-11-10-agy-live.md'))
-  assert.ok(!rowOf('Antigravity', '2.0 Desktop App').includes('2026-11-10-agy-live.md'))
+  // A surface may have several rows, one per receiver: `receiver` picks the row whose Receiver cell names that file.
+  const rowsOf = (host, surface) => rows.filter(one => one.startsWith(`| ${host} | ${surface} |`))
+  const rowOf = (host, surface, receiver) => rowsOf(host, surface).find(one => receiver === undefined || one.includes(`/${receiver})`))
+  for (const surface of ['agy TUI', 'IDE', '2.0 Desktop App']) for (const row of rowsOf('Antigravity', surface)) assert.ok(!row.includes('2026-11-10-agy-live.md'), surface)
   assert.ok(rowOf('DeepSeek Harness', 'Web').includes('2026-11-08-deepseek-harness-live.md'))
   assert.ok(!rowOf('DeepSeek Harness', 'TUI').includes('2026-11-08-deepseek-harness-live.md'))
   assert.ok(rowOf('Codex', 'CLI').includes('2026-11-12-codex-cli-mailbox-live.md'))
   // Each Antigravity row cites the note that ran its own surface: the TUI's idle cell its own note, the app's
   // cells the app note, and the editor, which has no run of its own, the route's note.
   const cells = row => row.split(' | ')
-  assert.match(cells(rowOf('Antigravity', 'agy TUI'))[4], /Verified/)
-  assert.match(cells(rowOf('Antigravity', 'agy TUI'))[7], /2026-11-12-antigravity-tui-mailbox-live\.md/)
-  assert.match(cells(rowOf('Antigravity', 'agy TUI'))[8], /no live note/)
+  const agyMailbox = rowOf('Antigravity', 'agy TUI', 'hook-mailbox-antigravity.ts')
+  assert.match(cells(agyMailbox)[4], /Verified/)
+  assert.match(cells(agyMailbox)[7], /2026-11-12-antigravity-tui-mailbox-live\.md/)
+  assert.match(cells(agyMailbox)[8], /no live note/)
+  // The agy TUI turn-end hold (#2045) has its own row: idle reads now, cited to the Stop route's own note.
+  const agyHold = rowOf('Antigravity', 'agy TUI', 'hold-antigravity.ts')
+  assert.match(cells(agyHold)[4], /Verified/)
+  assert.match(cells(agyHold)[7], /^now · .*2026-11-26-antigravity-agy-stop-route-live\.md/)
   assert.match(cells(rowOf('Antigravity', '2.0 Desktop App'))[4], /Verified/)
   assert.match(cells(rowOf('Antigravity', '2.0 Desktop App'))[7], /2026-11-13-antigravity-app-mailbox-live\.md/)
   assert.match(cells(rowOf('Antigravity', '2.0 Desktop App'))[8], /2026-11-13-antigravity-app-mailbox-live\.md/)
@@ -10496,7 +10632,7 @@ test('each receiver record names a validation note that exists, and the table th
       const surfaces = route.surfaces.filter(id => ids.includes(id))
       return { surfaces, each: surfaces.map(id => [id, routeLine(route, id), routeRecord(route, id)]) }
     }
-    const shipped = RECEIVER_ROUTES.filter(one => one.agent === record.agent && one.kind === record.kind && (one.sidecar === true) === (record.sidecar === true))
+    const shipped = RECEIVER_ROUTES.filter(one => one.agent === record.agent && one.kind === record.kind && (one.sidecar === true) === (record.sidecar === true) && (one.hold === true) === (record.hold === true))
     assert.equal(shipped.length, 1, `${record.source}: one shipped entry`)
     assert.deepEqual(Object.fromEntries(states.map(state => [state, own(shipped[0].routes[state])])), Object.fromEntries(states.map(state => [state, own(record.routes[state])])), `${record.source} differs from hooks/receiver-routes.ts`)
     // A state no surface of the record covers still names the same line, the one its card shows without a note.
@@ -10643,6 +10779,21 @@ test('the real Antigravity sidecar runs a stand-in agentapi\'s send-message once
   await sidecar()
   assert.equal(calls().length, 1)
   assert.equal((await hook(2)).text, 'Synthetic wake text')
+}, '', [], RECEIVER_ROUTES))
+
+test('a ping that names an agy TUI mailbox makes the card of that session read now, and a ping with no name or a name that is no agy TUI mailbox changes nothing (#2045)', () => fixture(async (board, dir) => {
+  const conversation = '5e8f1a2b-6c3d-4e7f-9a0b-1c2d3e4f5a6b'
+  writeFileSync(join(dir, 'progress.md'), `# Progress\n\n## Synthetic\n<!-- auto session=abcdef03 agent=antigravity resume=${conversation} state=waiting updated=${new Date(Date.now() - 20_000).toISOString()} -->\n### Hold card\n- [?] Pick one?\n<!-- /auto session=abcdef03 -->\n`)
+  await board.call('/api/messages/mailbox-turn', { agent: 'antigravity', session: conversation, surface: 'agy TUI' })
+  const card = async () => (await board.call('/api/board')).body.model.asks.find(one => one.agent === 'antigravity')
+  assert.equal((await card()).line, 'nextTurn')
+  for (const name of ['', 'not-a-mailbox', mailboxId('antigravity', 'synthetic-unknown-conversation')]) {
+    assert.equal((await board.call('/api/ping', undefined, name === '' ? {} : { 'x-board-hold': name })).status, 200)
+    assert.equal((await card()).line, 'nextTurn', name)
+  }
+  assert.equal((await board.call('/api/ping', undefined, { 'x-board-hold': mailboxId('antigravity', conversation) })).status, 200)
+  assert.equal((await card()).line, 'now')
+  assert.deepEqual((await board.call('/api/board')).body.messaging.holds, [mailboxId('antigravity', conversation)])
 }, '', [], RECEIVER_ROUTES))
 
 // Live run 2026-11-22 (#557): a Codex app conversation's message waits for the app to be quit, so the press says so, not "running".
@@ -10945,7 +11096,7 @@ test('shape 23: every recorded surface and state agrees with the card in three l
     assert.equal(typeof surface.id, 'string', `${record.source}: ${surface.name} needs a registered id`)
     const route = record.routes[state], now = Date.now(), session = '11111111-2222-4333-8444-999999999999'
     const view = buildView(parseProgress(stateFile(record.agent, state, session)), [], null, now, 0, {}, s)
-    const target = record.kind === 'mailbox' ? { connections: [], mailboxes: enrollMailbox({ messages: [] }, record.agent, session, surface.id, now, 43_200_000).mailboxes, messages: [], sidecar: record.sidecar === true }
+    const target = record.kind === 'mailbox' ? { connections: [], mailboxes: enrollMailbox({ messages: [] }, record.agent, session, surface.id, now, 43_200_000).mailboxes, messages: [], sidecar: record.sidecar === true, holds: record.hold === true ? [mailboxId(record.agent, session)] : [] }
       : { connections: [{ id: 'surface-matrix', agent: record.agent, session, surface: surface.id, turn: record.kind === 'turn' ? 'turn1' : 'session', scope: record.kind === 'turn' ? 'turn' : 'session', expires: now + 60_000 }], messages: [] }
     const group = { now, repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] }
     const model = realServeModel(view, [], s, new Set(), false, target, false, group, RECEIVER_ROUTES)

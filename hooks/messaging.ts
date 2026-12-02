@@ -61,12 +61,18 @@ export type Message = {
   // When an automatic receiver left with this message still queued. The board refuses the message a fixed time after
   // this, working from the store alone; the next receiver of the session takes it over and clears the stamp (#318).
   leftAt?: number
+  // When the hook mailbox this message waits in lapsed with it still queued (#1432): the computer slept or the store could not
+  // be written, so the renewal did not land, which is no sign that the session ended. The message stays queued, with no time
+  // limit, until the same session opens its mailbox again (enrollMailbox clears the stamp) or really ends (SessionEnd).
+  lapsedAt?: number
   // When the Antigravity sidecar started a wake for this message, and what it reported of it (#1396); the first report
   // stays. A field of its own, so OpenCode's `attempted` rules (release, lapse, settle) never read an Antigravity wake.
   // wakeAfter: the number of the turn whose Stop the wake followed, so one Stop starts one wake.
   woke?: number
   wakeAfter?: number
   wake?: 'sent' | 'failed'
+  // The sidecar's code for a failed wake (SPAWN_FAILED, INVALID_CONVERSATION, TIMEOUT, EXIT_<n>), kept with the first report.
+  wakeError?: string
   // When the Codex desktop app first refused this message, with nothing sent, because it held the conversation (#557).
   // Later refusals keep it: from the open limit after it, the message is never handed out or begun, and is refused as not sent.
   heldSince?: number
@@ -112,8 +118,11 @@ export const routeRecord = (route: Route, surface: string): string | null =>
 export const routeLine = (route: Route, surface: string): RouteLine =>
   route.surfaceLines !== undefined && Object.hasOwn(route.surfaceLines, surface) ? route.surfaceLines[surface] ?? route.line : route.line
 // `sidecar`: an entry that holds only while the Antigravity sidecar polls the board (#1396); `sidecarRoutes` drops it otherwise.
-export type ReceiverRoutes = { agent: string; kind: RouteKind; routes: Record<RowState, Route>; sidecar?: true }
+// `hold`: an entry that holds for one target only while its agy TUI turn-end hold keeps looking at the board (#2045); `holdRoutes` drops it otherwise.
+export type ReceiverRoutes = { agent: string; kind: RouteKind; routes: Record<RowState, Route>; sidecar?: true; hold?: true }
 export const sidecarRoutes = (routes: readonly ReceiverRoutes[], isOn: boolean): readonly ReceiverRoutes[] => isOn ? routes : routes.filter(one => one.sidecar !== true)
+// The routes for one target: the hold's entry only when that target's own hold is live, so a hold never changes another session's line.
+export const holdRoutes = (routes: readonly ReceiverRoutes[], isHeld: boolean): readonly ReceiverRoutes[] => isHeld ? routes : routes.filter(one => one.hold !== true)
 type SendRefusal = 'NO_TARGET' | 'SHADOWED' | 'CONTESTED' | 'OFFLINE' | 'STATE_UNKNOWN' | 'SURFACE_UNKNOWN' | 'NO_RECORD' | 'TURN_RUNNING'
 export type SendDecision =
   | { canSend: true; line: RouteLine; target: Connection; state: RowState }
@@ -179,8 +188,8 @@ export const isRoute = (value: unknown): value is Route => {
 // whole, so a missing key cannot read as a record.
 export const isReceiverRoutes = (value: unknown): value is ReceiverRoutes[] => Array.isArray(value) && value.every(one => {
   if (one === null || typeof one !== 'object') return false
-  const { agent, kind, routes, sidecar } = one as Record<string, unknown>
-  if (!isNote(agent) || kind !== 'live' && kind !== 'mailbox' && kind !== 'turn' || routes === null || typeof routes !== 'object' || sidecar !== undefined && sidecar !== true) return false
+  const { agent, kind, routes, sidecar, hold } = one as Record<string, unknown>
+  if (!isNote(agent) || kind !== 'live' && kind !== 'mailbox' && kind !== 'turn' || routes === null || typeof routes !== 'object' || sidecar !== undefined && sidecar !== true || hold !== undefined && hold !== true) return false
   return (['idle', 'working', 'ended'] as const).every(state => isRoute((routes as Record<string, unknown>)[state]))
 })
 // A connection's scope names its kind of receiver: a session the host owns, a hook mailbox, or one turn.
@@ -269,9 +278,9 @@ export const senderLabel = (from: string): string => {
 // Hashed as JSON, which keeps a lone surrogate as an escape: as UTF-8 it would become U+FFFD and
 // two different texts would hash the same.
 export const textHash = (text: string): string => sha256(JSON.stringify(text))
-// What anyone but the receiver is shown of a message: no nonce or hash, and a reply without the
-// nonce its ACK line carries.
-export const shownMessage = ({ nonce, hash: _hash, framingNonce: _framingNonce, ref: _ref, surface: _surface, ...one }: Message): Omit<Message, 'nonce' | 'hash' | 'framingNonce' | 'ref' | 'surface'> => ({
+// What anyone but the receiver is shown of a message: no nonce or hash, no wake error code (#1609), and a reply without
+// the nonce its ACK line carries.
+export const shownMessage = ({ nonce, hash: _hash, framingNonce: _framingNonce, ref: _ref, surface: _surface, wakeError: _wakeError, ...one }: Message): Omit<Message, 'nonce' | 'hash' | 'framingNonce' | 'ref' | 'surface' | 'wakeError'> => ({
   ...one,
   reply: nonce !== '' && (one.reply === `ACK ${nonce}` || one.reply.startsWith(`ACK ${nonce} `)) ? one.reply.slice(`ACK ${nonce}`.length).trimStart() : one.reply,
 })
@@ -487,7 +496,8 @@ export const claimMessages = (state: MessageState, target: Connection, now: numb
   if (messages.length === 0) return { state: current, messages }
   // A message handed out before keeps its ACK code, so a host that saw it can tell the repeat. Only OpenCode's claims are taken
   // again (#724), with no repeat count; nothing else is (#1843, #1870).
-  const claimed = messages.map(({ ref: _previous, ...one }) => ({
+  // A claim no longer waits for its session to come back (#1432): whoever it went to, the stamp goes with the wait.
+  const claimed = messages.map(({ ref: _previous, lapsedAt: _lapsedAt, ...one }) => ({
     ...one, target: target.id, turn: target.turn, status: 'uncertain' as const, claimed: now, nonce: one.nonce || nonce, updated: now,
     ...(ref === undefined ? {} : { ref }),
     ...(marksStart ? { awaitsStart: true as const } : {}),
@@ -561,16 +571,19 @@ const isMarkedWake = (one: Message): boolean => isAtMostOnce(one) && one.attempt
 // keepQueued: the connection that went is an automatic receiver whose leaving is no sign that its session ended (a
 // restarted daemon, a contest). A message it was never handed stays queued, text and all, for its next connection, and
 // carries the time it was left, which is the clock for refusing it (#318).
-export const disconnectMessages = (state: MessageState, target: string, now: number, keepQueued = false): MessageState => ({
+// keepQueued 'lapsed': the hook mailbox lapsed (#1432). A message still queued in it stays queued, text and all, stamped with
+// the first lapse; what was handed out goes as on any disconnection.
+export const disconnectMessages = (state: MessageState, target: string, now: number, keepQueued: boolean | 'lapsed' = false): MessageState => ({
   ...state,
   messages: state.messages.map(one => {
     if (one.target !== target || isFinished(one) || isMarkedWake(one) || one.status === 'uncertain' && one.error !== '') return one
+    if (keepQueued === 'lapsed' && one.status === 'queued') return one.lapsedAt === undefined ? { ...one, lapsedAt: now } : one
     // A claim its receiver never said `starting` for was never asked of the host: it ends as a queued message does (#1507).
     // One past the open limit is left to expire as before: its claim's time is up, whatever ended the connection.
-    const { awaitsStart, leftAt: _leftAt, ...rest } = one
+    const { awaitsStart, leftAt: _leftAt, lapsedAt: _lapsedAt, ...rest } = one
     const isUnstarted = awaitsStart === true && one.status === 'uncertain' && now - one.updated <= OPEN_LIMIT_MS
-    if (keepQueued && isUnstarted) return { ...rest, status: 'queued', claimed: 0, updated: now, leftAt: now }
-    if (keepQueued && one.status === 'queued') return one.leftAt === undefined ? { ...one, leftAt: now } : one
+    if (keepQueued === true && isUnstarted) return { ...rest, status: 'queued', claimed: 0, updated: now, leftAt: now }
+    if (keepQueued === true && one.status === 'queued') return one.leftAt === undefined ? { ...one, leftAt: now } : one
     return settled({
       ...rest, status: one.status === 'queued' || isUnstarted ? 'rejected' : one.status === 'accepted' ? 'accepted' : 'uncertain', error: 'DISCONNECTED', updated: one.error === 'DISCONNECTED' || one.status === 'uncertain' && !isUnstarted ? one.updated : now,
     })

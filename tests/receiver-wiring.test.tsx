@@ -319,6 +319,36 @@ test('a queued board answer to an older asking of the same task leaves the newer
   expect(records.find(one => one.id === first[0]?.id)?.producer).not.toBe(records.find(one => one.isUnresolved === true)?.producer)
 })
 
+test('a queued board answer to a task rewritten to a new question with no new waiting leaves the new question waiting', async ($, on) => {
+  const world: World = { files: new Map(), mtime: 1, hasTasks: true }
+  const clock = engineBeneath(on, world)
+  outside(on, world)
+  const { sent, submitted, queue } = hub(on, world, [])
+  await start($, 'pick a colour')
+  await $.tool.call({ tool: 'TaskCreate', subject: 'Blue or green?', description: '', metadata: { waiting: 'you', why: 'Pick one' } })
+  await $.turn.complete({ answer: 'Waiting for your pick.', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
+  await clock.advance(2100)
+  expect(world.files.get(FILE) ?? '').toContain('- [?] Blue or green?')
+  const first = parseQuestions(world.files.get(questionsPath(FILE)) ?? '')?.records.filter(one => one.isUnresolved === true) ?? []
+  expect(first.length).toBe(1)
+  // The board answer to A is queued; then Claude rewrites the task to B without setting waiting again.
+  await $.turn.start({ text: 'keep going', turnId: 't2' })
+  queue.push({ id: 'AB-2', nonce: SECOND, prompt: ANSWER, answers: first[0]?.id })
+  await $.prompt.submit({ text: 'green', origin: { kind: 'composer' }, wait: false })
+  await $.tool.call({ tool: 'TaskUpdate', taskId: '1', subject: 'Light or dark green?', metadata: { why: 'Pick a shade' } })
+  await $.turn.complete({ answer: 'Green noted.', durationMs: 1, isAborted: false, turnId: 't2', reason: 'answer' })
+  await clock.advance(2100)
+  expect(world.files.get(FILE) ?? '').toContain('- [?] Light or dark green?')
+  expect(submitted.length).toBe(2)
+  await $.turn.start({ text: ANSWER, turnId: 'd2' })
+  await $.turn.complete({ answer: `ACK ${SECOND}\nNoted.`, durationMs: 1, isAborted: false, turnId: 'd2', reason: 'answer' })
+  await clock.advance(2100)
+  expect(sent.filter(one => one.action === 'receipt' && one.body.id === 'AB-2').map(one => one.body.status)).toEqual(['accepted', 'acknowledged'])
+  expect(world.files.get(FILE) ?? '').toContain('- [?] Light or dark green?')
+  const records = parseQuestions(world.files.get(questionsPath(FILE)) ?? '')?.records ?? []
+  expect(records.find(one => one.id === first[0]?.id)?.producer).not.toBe(records.find(one => one.isUnresolved === true)?.producer)
+})
+
 test('a board answer whose reply asks a new question settles the old one and leaves the new one waiting', async ($, on) => {
   const { world, clock } = await askedOnTheBoard($, on, question => ({ id: 'AB-2', nonce: SECOND, prompt: ANSWER, answers: question }))
   await $.turn.complete({ answer: `ACK ${SECOND}\nBlue it is. Light or dark blue?`, durationMs: 1, isAborted: false, turnId: 'd2', reason: 'answer' })

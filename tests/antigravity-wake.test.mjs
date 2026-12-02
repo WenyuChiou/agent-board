@@ -17,7 +17,7 @@ registerHooks({ resolve(specifier, context, next) {
     return next(`${specifier}.ts`, context)
   }
 } })
-const { createMessaging, readTurnLog, startSeq, appendTurnStop } = await import('../scripts/board-messaging.ts')
+const { createMessaging, readQueuedMessaging, readTurnLog, startSeq, appendTurnStop } = await import('../scripts/board-messaging.ts')
 const { RECEIVER_ROUTES } = await import('../hooks/receiver-routes.ts')
 const { mailboxId, SIDECAR_ALIVE_MS, WAKE_IDLE_MS, turnsOfLog } = await import('../hooks/hook-messages.ts')
 const { sha256 } = await import('../hooks/sha256.ts')
@@ -29,6 +29,7 @@ const { EN } = await import('../hooks/strings-en.ts')
 const { ZH_TW } = await import('../hooks/i18n.ts')
 const { ZH_CN } = await import('../hooks/strings-zh-cn.ts')
 const { pageDom } = await import('./e2e/lib/surfaces.mjs')
+const { messageStatus } = await import('../hooks/message-status.ts')
 
 const IDE = 'IDE', TUI = 'agy TUI'
 const APP = '0b6d6e0e-6f43-4c0b-9a58-3f1a7e3a1c11', APP_2 = '2d8f8a2a-8165-4e2d-9c7a-5a3c9a5c3e33', TERMINAL = '1c7e7f1f-7054-4d1c-8b69-4f2b8f4b2d22'
@@ -106,7 +107,7 @@ const world = (reports = { [APP]: T - 20_000, [APP_2]: T - 20_000, [TERMINAL]: T
   const saved = id => JSON.parse(readFileSync(join(dir, 'messages', 'messages.json'), 'utf8')).messages.find(one => one.id === id)
   // The sidecar's nonce for a message, worked out from the message as the board does (the board keeps none).
   const nonceOf = id => sha256(`wake:${id}:${saved(id).hash}`).slice(0, 16)
-  return { hub, reports, written, log, text, sizeOf, startsIn, append, appendStart, enroll, stop, stopCall, report, ready, send, poll, shown, saved, nonceOf, close: () => { hub.close(); rmSync(dir, { recursive: true, force: true }) } }
+  return { hub, messages, reports, written, log, text, sizeOf, startsIn, append, appendStart, enroll, stop, stopCall, report, ready, send, poll, shown, saved, nonceOf, close: () => { hub.close(); rmSync(dir, { recursive: true, force: true }) } }
 }
 const using = async fn => {
   const w = world()
@@ -187,6 +188,99 @@ test('wake-report keeps sent or failed, a repeated report is the same report, a 
   assert.deepEqual(w.hub.act('wake-report', { id: sending.id, nonce: sending.nonce, status: 'sent' }, T + 63_500), { ok: true })
   assert.equal(w.shown('m-sent', T + 63_500).wake, 'sent')
   assert.throws(() => w.hub.act('wake-report', { id: sending.id, nonce: sending.nonce, status: 'done' }, T + 64_000))
+}))
+
+// The sidecar reports why a wake failed (hooks/antigravity-sidecar.ts): SPAWN_FAILED when Antigravity's executable never
+// started and INVALID_CONVERSATION when there was no conversation to send to prove the line never reached Antigravity;
+// TIMEOUT and EXIT_<n> come after agentapi ran, so the line may have reached it and started a turn (#1609).
+test('a wake the sidecar never ran, whose message is dismissed, does not hold the next message\'s wake, which is tried and sent (#1609)', async () => {
+  for (const error of ['SPAWN_FAILED', 'INVALID_CONVERSATION']) await using(w => {
+    w.ready(APP)
+    w.poll(T)
+    w.send(APP, 'm-fail', T)
+    const [failing] = w.poll(T + 1000).wakes
+    w.hub.act('wake-attempt', { id: failing.id, nonce: failing.nonce }, T + 1200)
+    assert.deepEqual(w.hub.act('wake-report', { id: failing.id, nonce: failing.nonce, status: 'failed', error }, T + 1300), { ok: true })
+    assert.equal(w.saved('m-fail').wakeError, error)
+    // The code stays on the board: not on the page, the terminal board, or a resend's receipt.
+    assert.equal(w.shown('m-fail', T + 2000).wakeError, undefined, error)
+    assert.equal(readQueuedMessaging(w.messages, T + 2000).messages.find(one => one.id === 'm-fail').wakeError, undefined, error)
+    assert.ok(!JSON.stringify(w.send(APP, 'm-fail', T + 2000)).includes(error), error)
+    assert.deepEqual(w.poll(T + 2000), { wakes: [] }, error)
+    // Dismissed, the failed message no longer holds the conversation: a new message gets its own wake, with no turn since.
+    w.hub.act('dismiss', { id: 'm-fail' }, T + 2500)
+    w.send(APP, 'm-next', T + 2500)
+    const [next] = w.poll(T + 3000).wakes
+    assert.equal(next?.id, 'm-next', error)
+    assert.deepEqual(w.hub.act('wake-attempt', { id: next.id, nonce: next.nonce }, T + 3100), { ok: true }, error)
+    assert.deepEqual(w.hub.act('wake-report', { id: next.id, nonce: next.nonce, status: 'sent' }, T + 3200), { ok: true }, error)
+    assert.equal(w.shown('m-next', T + 3200).wake, 'sent', error)
+  })
+})
+
+test('a wake that may have reached Antigravity, whose message is dismissed, holds the next message\'s wake, whose card waits for the next turn with no 20 s clock (#1609)', async () => {
+  for (const error of ['TIMEOUT', 'EXIT_1', undefined]) await using(w => {
+    w.ready(APP)
+    w.poll(T)
+    w.send(APP, 'm-fail', T)
+    const [failing] = w.poll(T + 1000).wakes
+    w.hub.act('wake-attempt', { id: failing.id, nonce: failing.nonce }, T + 1200)
+    w.hub.act('wake-report', { id: failing.id, nonce: failing.nonce, status: 'failed', ...(error === undefined ? {} : { error }) }, T + 1300)
+    w.hub.act('dismiss', { id: 'm-fail' }, T + 2500)
+    w.send(APP, 'm-next', T + 2500)
+    // One wake per Stop: the failed one may have started a turn, so no second wake goes for the same Stop.
+    assert.deepEqual(w.poll(T + 3000), { wakes: [] }, String(error))
+    assert.equal(w.shown('m-next', T + 3000).wake, 'held', String(error))
+    // The terminal board and --json read the same turn log, so they say held too.
+    assert.equal(readQueuedMessaging(w.messages, T + 3000).messages.find(one => one.id === 'm-next').wake, 'held', String(error))
+    assert.deepEqual(messageStatus(w.shown('m-next', T + 30_000), T + 30_000, EN), { state: 'queued', line: EN.agyWakeHeld, tone: 'wait', updatedAt: T + 2500 }, String(error))
+    // The next turn takes it, as on the next-turn route.
+    assert.equal(w.enroll(APP, IDE, T + 40_000).id, 'm-next', String(error))
+  })
+})
+
+test('a failed wake whose message is still queued is the next turn\'s, and the board takes no second message for that session meanwhile (#1609 guard)', () => using(w => {
+  w.ready(APP)
+  w.poll(T)
+  w.send(APP, 'm-fail', T)
+  const [failing] = w.poll(T + 1000).wakes
+  w.hub.act('wake-attempt', { id: failing.id, nonce: failing.nonce }, T + 1200)
+  w.hub.act('wake-report', { id: failing.id, nonce: failing.nonce, status: 'failed', error: 'SPAWN_FAILED' }, T + 1300)
+  // So no wake message ever waits behind a queued failed one: only the board sends on the wake route.
+  assert.throws(() => w.send(APP, 'm-next', T + 2500), /PAIR_BUSY/)
+  assert.equal(w.shown('m-fail', T + 3000).wake, 'failed')
+  assert.equal(w.enroll(APP, IDE, T + 40_000).id, 'm-fail')
+}))
+
+test('a wake reported sent, whose message is then dismissed, still holds the next message\'s wake until that turn\'s Stop (#1609 guard)', () => using(w => {
+  w.ready(APP)
+  w.poll(T)
+  w.send(APP, 'm-sent', T)
+  const [sending] = w.poll(T + 1000).wakes
+  w.hub.act('wake-attempt', { id: sending.id, nonce: sending.nonce }, T + 1200)
+  assert.deepEqual(w.hub.act('wake-report', { id: sending.id, nonce: sending.nonce, status: 'sent' }, T + 1300), { ok: true })
+  w.hub.act('dismiss', { id: 'm-sent' }, T + 2500)
+  w.send(APP, 'm-next', T + 2500)
+  assert.deepEqual(w.poll(T + 3000), { wakes: [] })
+  // Its card says so, as for a failed wake that may have reached Antigravity.
+  assert.equal(w.shown('m-next', T + 3000).wake, 'held')
+}))
+
+test('a wake started and not yet reported, whose message is then dismissed, holds the next message\'s wake and its card reads held, until a report says the sidecar never ran (#1609)', () => using(w => {
+  w.ready(APP)
+  w.poll(T)
+  w.send(APP, 'm-started', T)
+  const [starting] = w.poll(T + 1000).wakes
+  assert.deepEqual(w.hub.act('wake-attempt', { id: starting.id, nonce: starting.nonce }, T + 1200), { ok: true })
+  // No report yet: the line may be on its way to Antigravity, so the next message waits for its turn and its card says so.
+  w.hub.act('dismiss', { id: 'm-started' }, T + 2500)
+  w.send(APP, 'm-next', T + 2500)
+  assert.deepEqual(w.poll(T + 3000), { wakes: [] })
+  assert.equal(w.shown('m-next', T + 3000).wake, 'held')
+  // The report comes late and says agentapi never started: no turn began, so the hold is gone and the next message is woken.
+  assert.deepEqual(w.hub.act('wake-report', { id: starting.id, nonce: starting.nonce, status: 'failed', error: 'SPAWN_FAILED' }, T + 4000), { ok: true })
+  assert.notEqual(w.shown('m-next', T + 4000).wake, 'held')
+  assert.deepEqual(w.poll(T + 4500).wakes.map(one => one.id), ['m-next'])
 }))
 
 test('the app\'s idle route sends at once only while the sidecar has polled within its window, and the card follows', () => using(w => {
@@ -437,6 +531,17 @@ test('a start appended after a Stop read the log\'s size stays open and holds th
   w.stop(APP, T + 61_000)
   assert.deepEqual(w.poll(T + 61_000 + WAKE_IDLE_MS - 1), { wakes: [] })
   assert.deepEqual(w.poll(T + 61_000 + WAKE_IDLE_MS).wakes.map(one => one.id), ['m-open'])
+}))
+
+test('a turn end\'s open keeps the surface a live mailbox has, and makes a missing one with the surface it names (#1838)', () => using(w => {
+  // agy TUI started the session's last turn; a late turn end from the app opens it again and does not move it.
+  w.enroll(APP, TUI, T - 10_000)
+  w.hub.act('mailbox-open', { agent: 'antigravity', session: APP, surface: IDE }, T - 5_000)
+  assert.equal(w.hub.snapshot(T).mailboxes.find(one => one.session === APP).surface, TUI)
+  // An open that names no surface is refused, live mailbox or not (codex_1047).
+  assert.throws(() => w.hub.act('mailbox-open', { agent: 'antigravity', session: APP }, T - 4_000), /INVALID_TEXT/)
+  w.hub.act('mailbox-open', { agent: 'antigravity', session: APP_2, surface: IDE }, T)
+  assert.equal(w.hub.snapshot(T).mailboxes.find(one => one.session === APP_2).surface, IDE)
 }))
 
 test('two Stops that read the same size end the same turns, and a start appended after both reads still holds the wake', () => using(w => {
@@ -1183,11 +1288,11 @@ test('the app\'s idle route says a message sent just as the person starts a turn
   }
 })
 
-test('the card says woken, wake failed, waking or sidecar not on in en, zh-TW and zh-CN', async () => {
+test('the card says woken, wake failed, waking, sidecar not on or held by a failed wake in en, zh-TW and zh-CN', async () => {
   const file = `## Synthetic\n<!-- auto session=abcdef01 agent=antigravity resume=${APP} state=waiting updated=${new Date(T - 20_000).toISOString()} -->\n### App card\n- [?] Pick one?\n<!-- /auto session=abcdef01 -->\n`
   const target = mailboxId('antigravity', APP)
   const mailboxes = [{ id: target, agent: 'antigravity', session: APP, surface: IDE, turn: 'session', scope: 'mailbox', expires: T + 60_000, origin: 'local' }]
-  for (const s of [EN, ZH_TW, ZH_CN]) for (const [wake, key] of [['sent', 'agyWoken'], ['failed', 'agyWakeFailed'], ['started', 'agyWaking'], ['off', 'agySidecarOff']]) {
+  for (const s of [EN, ZH_TW, ZH_CN]) for (const [wake, key] of [['sent', 'agyWoken'], ['failed', 'agyWakeFailed'], ['started', 'agyWaking'], ['off', 'agySidecarOff'], ['held', 'agyWakeHeld']]) {
     const message = { id: 'm-card', target, turn: 'session', from: 'board', to: `antigravity:${APP}`, text: 'Synthetic', origin: 'local', status: 'queued', updated: T, reply: '', error: '', hops: 1, claimed: 0, line: 'now', surface: IDE, wake }
     const view = buildView(parseProgress(file), [], null, T, 0, {}, s)
     const model = serveModel(view, [], s, new Set(), false, { connections: [], mailboxes, messages: [message], sidecar: wake !== 'off' }, false, { now: T, repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] }, RECEIVER_ROUTES)
@@ -1195,4 +1300,8 @@ test('the card says woken, wake failed, waking or sidecar not on in en, zh-TW an
     assert.equal(typeof s[key], 'string', key)
     assert.ok(page.text().includes(s[key]), `${key}: ${page.text()}`)
   }
+  // The held words themselves, so an empty or wrong entry in any table fails (#1609).
+  assert.equal(EN.agyWakeHeld, 'An earlier wake may have reached Antigravity, so this waits for its next turn.')
+  assert.equal(ZH_TW.agyWakeHeld, '先前一次喚醒可能已經送到 Antigravity，這則訊息會等它的下一回合。')
+  assert.equal(ZH_CN.agyWakeHeld, '先前一次唤醒可能已经送到 Antigravity，这条消息会等它的下一回合。')
 })

@@ -102,7 +102,7 @@ import {
 
 test('the pane warns once about a torn tail without losing complete tasks', async ($, on) => {
   const source = '## Synthetic day\n### Hand kept\n- [ ] Keep\n' + Array.from({ length: 7 }, (_, i) => `<!-- auto session=${10000000 + i} agent=codex state=working updated=2026-10-16T12:00:00Z -->\n### Day task ${i}\n- [ ] Next\n${i === 6 ? '<!-- /auto se' : `<!-- /auto session=${10000000 + i} -->\n`}`).join('\n')
-  const world: World = { files: new Map([[FILE, source]]), mtime: 1, hasTasks: true, store: { lang: 'en', autoConnectOff: true, opened: ['others'] } }
+  const world: World = { files: new Map([[FILE, source]]), mtime: 1, hasTasks: true, store: { lang: 'en', autoConnectOff: true, opened: ['others', 'more:project:Synthetic day'] } }
   engineBeneath(on, world)
   await $.session.start({ cwd: '/work/other-project', surface: 'desktop', isInteractive: true })
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
@@ -113,6 +113,31 @@ test('the pane warns once about a torn tail without losing complete tasks', asyn
   expect(JSON.stringify(await ui.drawn()).split(warning).length - 1).toBe(1)
   expect(world.files.has(FILE.replace('.md', '.html'))).toBe(false)
   await ui.unmount()
+})
+
+test('a project with more than 5 blocks shows the 5 most recent and folds the rest under +N more in the pane', async ($, on) => {
+  // Seven blocks, out of time order: Plan 1 is the newest and Plan 7 the oldest.
+  const order = [7, 2, 6, 1, 5, 3, 4]
+  const board = '## Busy\n' + order.map(n => {
+    const id = String(20000000 + n)
+    return `<!-- auto session=${id} agent=codex state=working updated=2026-10-16T11:${String(60 - n * 5).padStart(2, '0')}:00Z -->\n### Plan ${n}\n- [~] Step\n<!-- /auto session=${id} -->\n`
+  }).join('\n')
+  const world: World = { files: new Map([[FILE, board]]), mtime: 1, hasTasks: true, store: { lang: 'en', autoConnectOff: true, opened: ['others'] } }
+  engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/elsewhere', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+  try {
+    // The precondition: the project's group is open in Other work.
+    expect(await ui.find({ type: 'Text', text: 'Busy' })).toBeDefined()
+    for (const n of [1, 2, 3, 4, 5]) expect(await ui.find({ type: 'Button', key: `Busy::Plan ${n}` })).toBeDefined()
+    for (const n of [6, 7]) expect(await ui.find({ type: 'Button', key: `Busy::Plan ${n}` })).toBeUndefined()
+    const more = await ui.find({ type: 'Button', key: 'section::more:project:Busy' })
+    expect(JSON.stringify(more)).toContain(EN.groupMore(2))
+    // The press opens the rest in place, and the line goes.
+    await ui.press({ key: 'section::more:project:Busy' })
+    for (const n of [1, 2, 3, 4, 5, 6, 7]) expect(await ui.find({ type: 'Button', key: `Busy::Plan ${n}` })).toBeDefined()
+    expect(await ui.find({ type: 'Button', key: 'section::more:project:Busy' })).toBeUndefined()
+  } finally { await ui.unmount() }
 })
 
 test('the pane names agents by brand name', async ($, on) => {
@@ -183,7 +208,7 @@ for (const lang of ['en', 'zh-TW', 'zh-CN'] as const) test(`pane archive control
   const agents = ['claude', 'codex', 'gemini', 'cursor', 'grok', 'muse', 'hermes', 'openclaw', 'opencode', 'antigravity', 'deepseek', 'custom-agent']
   const cases = agents.flatMap((agent, index) => ['working', 'waiting', 'stopped', 'ended'].map((kind, n) => ({ agent, kind, id: (10000000 + index * 4 + n).toString(), title: `${agent} ${kind}` })))
   const file = '# Progress\n\n## Demo\n' + cases.map(({ agent, kind, id, title }) => `<!-- auto session=${id} agent=${agent} state=${kind === 'stopped' ? 'waiting' : kind} updated=${kind === 'stopped' ? '2026-10-15T23:59:59Z' : '2026-10-16T12:00:00Z'} -->\n### ${title}\n- [ ] Next step\n<!-- /auto session=${id} -->\n`).join('\n')
-  const world: World = { files: new Map([[FILE, file]]), mtime: 1, hasTasks: true, store: { lang, autoConnectOff: true, opened: ['others', 'stopped'] } }
+  const world: World = { files: new Map([[FILE, file]]), mtime: 1, hasTasks: true, store: { lang, autoConnectOff: true, opened: ['others', 'stopped', 'more:project:Demo'] } }
   engineBeneath(on, world)
   await $.session.start({ cwd: '/work/persona_framework', surface: 'desktop', isInteractive: true })
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
