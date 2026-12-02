@@ -43,7 +43,7 @@ import type { ConfirmedTask, ConfirmRef } from './blocks'
 import { HISTORY_DAYS, historyDaysOf, settingsPath, sweepHistory } from './history'
 import { barStyleFrom, barStyleName, barStyleOf, DEFAULT_BAR_STYLE, withBarStyle } from './progress-bar'
 import type { BarStyle } from './progress-bar'
-import { isCodeTabEnv, withRunMark } from './runs'
+import { isCodeTabEnv, isShellChildEnv, readEntryPoint, readMarker, type SessionEnv, withRunMark } from './runs'
 import { SURFACE_IDS } from './messaging'
 import { ciFinished, GH_FIELDS, prFromGh } from './github'
 import {
@@ -1595,6 +1595,8 @@ const warningOf = (snap: { size: number; projects: readonly ProgressProject[]; t
 
 let isInteractiveSession = true
 let hasDesktopSurface = false
+// Set at session.start for a run Claude Code started from one of its shells (`isShellChildEnv`).
+let isShellChild = false
 // A session that writes no block: a `claude -p` run (#501). The Claude desktop app's Code tab starts its sessions with
 // isInteractive: false too, but a person types into it, so its desktop surface makes it the person's session (#1833).
 let isRunSession = false
@@ -4423,6 +4425,8 @@ const ensureReceiver = ($: EngineInterface): void => {
 // here could land after a turn summary's save and put back the mirror from before its question.
 const checkDesktopSurface = async ($: EngineInterface, surfaces?: readonly unknown[] | null): Promise<void> => {
   if (isRunSession) {
+    // A run Claude Code started from one of its shells stays a run, whatever its surfaces say (#1842).
+    if (isShellChild) return
     const list = surfaces === undefined ? await surfacesOf($) : surfaces
     if (list?.includes('desktop') !== true) return
     isRunSession = false
@@ -4436,33 +4440,42 @@ const checkDesktopSurface = async ($: EngineInterface, surfaces?: readonly unkno
   await queueWrite($)
 }
 
-// Whether this process is the Code tab's own session, from what the app puts in its environment (`isCodeTabEnv`).
-const isCodeTabStart = async ($: EngineInterface): Promise<boolean> => {
+// What the app and Claude Code put in this process's environment (`isCodeTabEnv`, `isShellChildEnv`); a read that fails
+// keeps a run a run.
+const sessionEnvOf = async ($: EngineInterface): Promise<SessionEnv> => {
   const [entrypoint, claudeCode, childSession] = await Promise.all([
-    Promise.resolve().then(() => $.env.get('CLAUDE_CODE_ENTRYPOINT')).catch(() => undefined),
-    Promise.resolve().then(() => $.env.get('CLAUDECODE')).catch(() => undefined),
-    Promise.resolve().then(() => $.env.get('CLAUDE_CODE_CHILD_SESSION')).catch(() => undefined),
+    readEntryPoint(() => $.env.get('CLAUDE_CODE_ENTRYPOINT')),
+    readMarker(() => $.env.get('CLAUDECODE')),
+    readMarker(() => $.env.get('CLAUDE_CODE_CHILD_SESSION')),
   ])
-  return isCodeTabEnv({ entrypoint, claudeCode, childSession })
+  return { entrypoint, claudeCode, childSession }
 }
 
 export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
-    hasDesktopSurface = e.surface === 'desktop'
-    isInteractiveSession = e.isInteractive !== false || hasDesktopSurface
+    isInteractiveSession = e.isInteractive !== false
+    hasDesktopSurface = isInteractiveSession && e.surface === 'desktop'
     isRunSession = !isInteractiveSession
+    // A run counts as started from a shell until its environment says otherwise, so no surface check promotes it first.
+    isShellChild = isRunSession
     // Started before anything is awaited: a slow start must not cost the session its address.
     // Each tick looks for the page itself; none of it runs inside this hook's budget.
     receiver = null
     receiverTimer?.cancel()
     receiverTimer = null
     if (isInteractiveSession) ensureReceiver($)
-    // Read before the mirror loads, so the Code tab's session is never held as a run (#1842).
-    if (isRunSession && await isCodeTabStart($)) {
-      hasDesktopSurface = true
-      isInteractiveSession = true
-      isRunSession = false
-      ensureReceiver($)
+    // A run is the desktop app's Code tab's own session when it starts on the desktop surface or the app's entry point
+    // marks it, unless Claude Code started it from one of its shells (#1842). Read before the mirror loads, so the tab's
+    // session is never held as a run.
+    if (isRunSession) {
+      const env = await sessionEnvOf($)
+      isShellChild = isShellChildEnv(env)
+      if (!isShellChild && (e.surface === 'desktop' || isCodeTabEnv(env))) {
+        hasDesktopSurface = true
+        isInteractiveSession = true
+        isRunSession = false
+        ensureReceiver($)
+      }
     }
     pendingCache = null
     progressChangedAt = null

@@ -351,8 +351,17 @@ export const isStrongRun = (value: { origin?: unknown; isWeak?: unknown }): bool
 // started from that tab's shell inherits the entry point, but Claude Code gives its shells CLAUDECODE and
 // CLAUDE_CODE_CHILD_SESSION, which the tab's own session does not carry.
 export type SessionEnv = { entrypoint?: string | undefined; claudeCode?: string | undefined; childSession?: string | undefined }
-export const isCodeTabEnv = (env: SessionEnv): boolean =>
-  env.entrypoint === 'claude-desktop' && !env.claudeCode && !env.childSession
+// Whether Claude Code started this process from one of its shells: such a run is never the tab's own session, whatever
+// surface it reports.
+export const isShellChildEnv = (env: SessionEnv): boolean => Boolean(env.claudeCode) || Boolean(env.childSession)
+export const isCodeTabEnv = (env: SessionEnv): boolean => env.entrypoint === 'claude-desktop' && !isShellChildEnv(env)
+
+// One read of the environment. A shell marker that cannot be read counts as set and an entry point that cannot be read
+// as unset, so a failed read keeps a run a run. A missing or empty value is unset.
+export const UNREADABLE = 'unreadable'
+const envValue = (value: unknown): string | undefined => value === undefined || value === null || value === '' ? undefined : String(value)
+export const readMarker = (read: () => unknown): Promise<string | undefined> => Promise.resolve().then(read).then(envValue, () => UNREADABLE)
+export const readEntryPoint = (read: () => unknown): Promise<string | undefined> => Promise.resolve().then(read).then(envValue, () => undefined)
 
 // The marker alone cannot distinguish a hint from a host statement; tidy must check history.
 export const runLookupId = (marker: string): string | null => {

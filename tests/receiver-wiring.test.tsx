@@ -605,6 +605,26 @@ test('a claude -p run started from a Code tab shell, which inherits its entry po
   expect(world.files.get(FILE) ?? '').toBe('')
 })
 
+test('a claude -p run from a Code tab shell that reports the desktop surface, at the start or later, stays a run with no receiver and no block (#1842 guard)', async ($, on) => {
+  const world: World = {
+    files: new Map(), mtime: 1, hasTasks: false, surfaces: ['desktop'],
+    env: { HOME: '/home/me', LANG: 'en_US.UTF-8', CLAUDE_CODE_ENTRYPOINT: 'claude-desktop', CLAUDECODE: '1', CLAUDE_CODE_CHILD_SESSION: '1' },
+    reply: () => 'TITLE: Nested run\nCONTEXT: -\nDONE: Checked code\nNEXT: -\nASK: Ship now?',
+  }
+  const clock = engineBeneath(on, world)
+  outside(on, world)
+  on('tool.call', { tool: 'Edit' }, () => ({ result: 'updated' }))
+  const { sent } = hub(on, world, [])
+  await $.session.start({ cwd: '/w/api-gateway', surface: 'desktop', isInteractive: false })
+  await clock.advance(2100)
+  await $.turn.start({ text: 'Check the code', turnId: 't1' })
+  await $.tool.call({ tool: 'Edit', file_path: '/w/api-gateway/a', old_string: '1', new_string: '2' })
+  await $.turn.complete({ answer: 'Done editing. Ship now?', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
+  await clock.advance(6100)
+  expect(sent.length).toBe(0)
+  expect(world.files.get(FILE) ?? '').toBe('')
+})
+
 test('a Code tab desktop session delivers a board message and keeps only its trailing question on a no-Task-list board', async ($, on) => {
   const world: World = { files: new Map(), mtime: 1, hasTasks: false, surfaces: ['desktop'], reply: () => 'TITLE: Code tab delivery\nCONTEXT: -\nDONE: Built module\nNEXT: -\nASK: -' }
   const clock = engineBeneath(on, world)
