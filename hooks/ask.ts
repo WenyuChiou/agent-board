@@ -1,3 +1,5 @@
+import type { BoundGuess } from '../types'
+
 // What a step that waits on the person actually asks of them, which decides what the pane
 // offers: a yes or no, a pick among options, a line of input, something to go and do, something
 // to look at, or nothing for now because someone else has to answer first.
@@ -163,6 +165,19 @@ const parallelAmounts = (first: string, last: string): [string, string] | typeof
   return [amount.join(' '), last]
 }
 
+// A comma can sit inside one amount (`1 day, 12 hours or 2 days`, `3, 5 or 7 times`): when the
+// lead opens with a number and the words before its comma end with an amount, the first option's
+// start is unclear, so there are no buttons rather than one that sends a shorter amount (#1936).
+const endsWithAmount = (text: string): boolean => {
+  const words = text.trim().split(/\s+/)
+  const last = words.at(-1) ?? ''
+  return NUMBER.test(last) || (UNIT.test(last) && NUMBER.test(words.at(-2) ?? ''))
+}
+const amountBeforeComma = (before: string, lead: string): boolean => {
+  const head = before.slice(0, before.lastIndexOf(lead)).trimEnd()
+  return /[,，]$/.test(head) && endsWithAmount(head.slice(0, -1))
+}
+
 const lastOption = (text: string): string => {
   const option = text.trim()
   // These common nouns end in the same characters as question particles.
@@ -184,7 +199,7 @@ const CJK = /[㐀-鿿]/
 // run is a list only with three items before `or`, a comma before `or`, or a question that
 // opens it. Anything else, such as a clause (`A first, or B?`, `先開旗標，還是全部開？`), is
 // not a list: null.
-const listBefore = (before: string): string[] | null => {
+const listBefore = (before: string): string[] | typeof UNCLEAR_AMOUNTS | null => {
   const run = (before.split(/[：:；;。]/).at(-1) ?? '').trim()
   const isListed = run.includes('、')
   if (!isListed && (CJK.test(run) || !run.includes(','))) return null
@@ -193,12 +208,19 @@ const listBefore = (before: string): string[] | null => {
   if (isSerial) items.pop()
   const first = firstOption(items[0] ?? '')
   const isAsked = first !== items[0] || CLAUSE_OPENING.test(first)
+  // `Do you want 1 day, 12 hours or 2 days?`: after a question frame, a comma between an amount
+  // with a unit and a number may sit inside one amount, as in `amountBeforeComma`. Bare numbers
+  // (`Do you want 3, 5 or 7?`), a lead-in of its own (`Which count, 3, 5 or 7?`) and a `、` list stay a list (#1936).
+  if (!isListed && first !== items[0] && endsWithAmount(first) && !NUMBER.test(first.split(/\s+/).at(-1) ?? '') && NUMBER.test(items[1] ?? '')) return UNCLEAR_AMOUNTS
   if (first === items[0] && CLAUSE_OPENING.test(first)) {
     if (first.split(/\s+/).length > 4) return null
     items.shift()
   } else items[0] = first
   const isItem = (one: string): boolean => one !== '' && one.length <= 40 && one.split(/\s+/).length <= 4 && !CLAUSE_OPENING.test(one)
   const isList = isListed || items.length >= 3 || isSerial || isAsked
+  // A list-shaped run with a bad entry is refused whole: falling through to the pairing
+  // below would salvage a shorter list from the valid remainder (#1500).
+  if (isList && items.length >= 2 && !items.every(isItem)) return UNCLEAR_AMOUNTS
   return isList && items.length >= 2 && items.every(isItem) ? items : null
 }
 
@@ -226,6 +248,7 @@ const optionsOf = (text: string): string[] => {
   }
   if (match === null) return []
   const listed = listBefore(match[1] ?? '')
+  if (listed === UNCLEAR_AMOUNTS) return UNCLEAR_AMOUNTS
   if (listed !== null) return [...listed, lastOption(match[2] ?? '')].filter(one => one !== '')
   const clauses = (match[1] ?? '')
     .split(/[，,：:；;。]/)
@@ -235,6 +258,7 @@ const optionsOf = (text: string): string[] => {
   const rest = lastOption(match[2] ?? '')
   // Reply length must not turn a real choice into a yes/no question; interfaces clip labels.
   const first = firstOption(lead)
+  if (NUMBER.test(first) && amountBeforeComma(match[1] ?? '', lead)) return UNCLEAR_AMOUNTS
   const amounts = parallelAmounts(first, rest)
   if (amounts !== null) return amounts
   return [first, pairedLast(first, rest)].filter(one => one !== '')
@@ -262,6 +286,39 @@ const optionsRead = (subject: string, note: string): string[] => {
   return fromNote.length >= 2 || note !== '' ? fromNote : fromQuestion
 }
 
+// One list of choices, kept whole or refused whole: the twin of `validOptions` (parse.ts)
+// for lists read from a question's words, so a guessed list and an explicit list refuse alike.
+const wholeList = (list: readonly string[]): string[] | null => {
+  const normalized = list.map(one => one.replace(/\s+/g, ' ').trim())
+  if (normalized.length < 2 || normalized.length > 9 || normalized.some(one => one === '' || [...one].length > 120 || one.includes('<!--') || one.includes('-->'))) return null
+  return normalized
+}
+
+// Choices read from a question's own shown words, bound to them (#1500). The same word rules
+// as before, run at establishment time; mirror surfaces read the stored binding, and
+// file-backed readers re-derive the same binding from the step's shown words on every pass.
+// Undefined when the words hold no choice at all, or when the note
+// has a reading of its own (a look, an action, a yes or no): then the kind inference decides.
+// A present binding with no options means the words refused whole — unclear amounts, too many
+// options, a bad entry — and binds to the reply box, never to a shorter list or a yes and no.
+// The raw words are stored, as the renderer holds them; the gate strips wrappers to compare.
+export const guessBinding = (producer: string, subject: string, note: string): BoundGuess | undefined => {
+  const subjectWords = questionWords(subject)
+  const noteWords = questionWords(note)
+  const read = optionsRead(subjectWords, noteWords)
+  if (read === UNCLEAR_AMOUNTS) return { producer, subject, note, options: [] }
+  const options = wholeList(read)
+  if (options !== null) return { producer, subject, note, options }
+  // A list was read but refused whole: it binds to the reply box, never to a shorter list.
+  if (read.length > 0) return { producer, subject, note, options: [] }
+  // No list was read: a yes-or-no question, or a note with a reading of its own, leaves no
+  // binding, and the kind inference decides. Only a choice marker with neither binds empty.
+  if (isYesNo(subjectWords) || isYesNo(noteWords)) return undefined
+  if (noteDecides(noteWords, optionsOf(noteWords))) return undefined
+  if (CHOICE_MARKER.test(subjectWords) || CHOICE_MARKER.test(noteWords) || BARE_MARKER.test(subjectWords) || BARE_MARKER.test(noteWords)) return { producer, subject, note, options: [] }
+  return undefined
+}
+
 const kindOf = (value: unknown): AskKind | null => ASK_KINDS.find(one => one === value) ?? null
 
 // A list of choices the agent gave and the board refuses (#1277). It is a state of its own, not
@@ -271,37 +328,59 @@ export const REFUSED_OPTIONS: unique symbol = Symbol('refused options')
 // (or any other kind) the question is that kind on every surface and the list is not offered.
 export const offersList = (ask: unknown): boolean => (kindOf(ask) ?? 'choose') === 'choose'
 // What a caller hands `askOf` for a list it already checked whole (`validOptions`): nothing given
-// stays undefined and keeps the word rule, a valid list goes as it is, an empty one is refused.
+// stays undefined and offers no options, a valid list goes as it is, an empty one is refused.
 export const optionsGiven = (checked: readonly string[] | null | undefined): readonly string[] | typeof REFUSED_OPTIONS | undefined =>
   checked === undefined ? undefined : checked === null || checked.length === 0 ? REFUSED_OPTIONS : checked
 
-// What Claude said (`metadata.ask`, `options`, `command`, `link`), else what the words imply.
+// What Claude said (`metadata.ask`, `options`, `command`, `link`), a guessed list bound to this
+// exact question, else what the words imply for the kind alone. Without a binding a choice
+// question gets the reply box, never buttons read from its words (#1500).
 export const askOf = (
   subject: string,
   note: string,
-  given: { ask?: unknown; options?: unknown; command?: unknown; link?: unknown } = {},
+  given: { ask?: unknown; options?: unknown; command?: unknown; link?: unknown; guessed?: BoundGuess; producer?: string } = {},
 ): Ask => {
   const subjectWords = questionWords(subject)
   const noteWords = questionWords(note)
   const text = `${noteWords} ${subjectWords}`.trim()
-  // What the agent gave wins whole.
-  const options = Array.isArray(given.options)
-    ? given.options.filter((one): one is string => typeof one === 'string' && one.trim() !== '').map(one => one.trim())
-    : optionsRead(subjectWords, noteWords)
   const command = typeof given.command === 'string' && given.command.trim() !== '' ? given.command.trim() : (text.includes('`') ? CODE.exec(text)?.[1] ?? null : null)
   const link = typeof given.link === 'string' && given.link.trim() !== '' ? given.link.trim() : (text.includes('http') ? URL.exec(text)?.[0] ?? null : null)
-  const said = kindOf(given.ask)
   // A refused list leaves the reply box only, whatever kind the agent set: no buttons read from
   // the words (choices, or a yes and no), and none from `ask`, which another board never sees.
   const isRefused = given.options === REFUSED_OPTIONS || (Array.isArray(given.options) && given.options.length === 0)
   if (isRefused) return { kind: 'reply', options: [], command, link }
+  // What the agent gave wins whole, over any guessed binding.
+  const explicit = Array.isArray(given.options)
+    ? given.options.filter((one): one is string => typeof one === 'string' && one.trim() !== '').map(one => one.trim())
+    : undefined
+  // A guessed binding is offered only for the exact question it was read from, under the same
+  // producer: any other question shows the reply box, so a reworded or re-asked question never
+  // keeps buttons read from earlier words, and never falls back to a yes and no read from the
+  // new words either.
+  const guessed = given.guessed
+  const isBound = explicit === undefined && guessed !== undefined && (given.producer === undefined || guessed.producer === given.producer) && questionWords(guessed.subject) === subjectWords && questionWords(guessed.note) === noteWords
+  if (explicit === undefined && guessed !== undefined && !isBound) return { kind: 'reply', options: [], command, link }
+  if (isBound) {
+    const options = wholeList(guessed.options) ?? []
+    const said = kindOf(given.ask)
+    // A present-but-empty binding is a refusal: it binds to the reply box whatever
+    // kind the agent stated, never to a yes and no — and never to a wait action.
+    if (options.length === 0) return { kind: 'reply', options: [], command, link }
+    if (said !== null && options.length >= 2) return { kind: said, options, command, link }
+    if (WAIT.test(noteWords) || (noteWords === '' && WAIT.test(subjectWords))) return { kind: 'wait', options: [], command, link }
+    return options.length >= 2 ? { kind: 'choose', options, command, link } : { kind: 'reply', options: [], command, link }
+  }
+  const options = explicit ?? []
+  const said = kindOf(given.ask)
   if (said !== null) return { kind: said, options, command, link }
 
   const words = noteWords || subjectWords
   let kind: AskKind = 'reply'
   if (WAIT.test(noteWords) || (noteWords === '' && WAIT.test(subjectWords))) kind = 'wait'
   else if (options.length >= 2) kind = 'choose'
-  else if (options === UNCLEAR_AMOUNTS) kind = 'reply'
+  // With no binding, an unclear parse still binds to the reply box, as the binder's empty
+  // binding does on the bound path: a button must never drop the bound or the amount (#1640).
+  else if (explicit === undefined && optionsRead(subjectWords, noteWords) === UNCLEAR_AMOUNTS) kind = 'reply'
   else if (isYesNo(words)) kind = 'confirm'
   else if (link !== null || REVIEW.test(words)) kind = 'review'
   else if (command !== null || DO.test(words)) kind = 'do'

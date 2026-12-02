@@ -14,17 +14,21 @@ import { withLocalLock } from './local-lock'
 import { goneBlocksOf } from './session-liveness'
 import { repoLookup } from './repo-lookup'
 import { legacyConnect } from './connect-transaction'
-import { appendFileSync, chmodSync, closeSync, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
-import { createHash, randomUUID } from 'node:crypto'
+import { appendFileSync as fsAppendFileSync, chmodSync, closeSync, existsSync, fstatSync, fsyncSync, linkSync as fsLinkSync, lstatSync, mkdirSync as fsMkdirSync, openSync as fsOpenSync, readdirSync, readFileSync, readSync, renameSync as fsRenameSync, rmdirSync, statSync, unlinkSync as fsUnlinkSync, writeFileSync as fsWriteFileSync } from 'node:fs'
+import type { Stats } from 'node:fs'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { workspaceDigest } from './folder-identity'
 import { homedir, tmpdir } from 'node:os'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { HISTORY_DAYS, historyDaysOf, settingsPath, sweepHistory } from '../hooks/history'
 import { boardLanguage, isLanguageOverridden, settingsLangOf, withBoardSettings } from '../hooks/board-settings'
 import type { SettingsLang } from '../hooks/board-settings'
 import { barStyleName, barStyleOf, nextBarStyle } from '../hooks/progress-bar'
 import type { BarStyle } from '../hooks/progress-bar'
-import { archivableAsking, countManualDone, isHandKeptMoveOn, confirmMatches, confirmTask, CUT_SETTLE_MS, cutBlockLines, cutOffBlocks, cutOffSpans, manualStepRef, mergeBlock, scanBlocks, takeArchivable, takeManualDone, takeTask, setManualStep } from '../hooks/blocks'
-import type { ConfirmedTask } from '../hooks/blocks'
+import { archivableAsking, countManualDone, isHandKeptMoveOn, confirmMatches, confirmTask, CUT_SETTLE_MS, cutBlockLines, cutOffBlocks, cutOffSpans, linesOf, manualStepRef, mergeBlock, scanBlocks, sectionOfProject, seenOf, takeArchivable, takeManualDone, takeTask, setManualStep } from '../hooks/blocks'
+import type { BlockSpan, ConfirmedTask } from '../hooks/blocks'
+import { applyArchiveUndo, applyUndo, recordUndo } from '../hooks/undo'
+import type { UndoRecord } from '../hooks/undo'
 import type { ProgressProject } from '../types'
 import { boardVersion, startServer } from './board-serve'
 import { moveLockAside, readQueuedMessaging } from './board-messaging'
@@ -35,14 +39,19 @@ import { waitForPublishedRecord } from './backoff-publish'
 import { immutableQuestionFiles } from './question-files'
 import { reusableQuestionObservation } from './question-observation'
 import { recentInboxFiles } from './inbox-files'
+import { watchedReads } from './watched-reads'
 import { dropServerMemoryEnv, serverMemoryArgs, serverMemoryEnv } from './server-runtime'
 import { defaultMessagesDirectory, isOwnFolder, MESSAGE_FOLDER_ENV, migratePrivateRuntimeFile, privateRuntimeFolder, privateRuntimeFolderAsync, readPrivateRuntimeFile, readPrivateRuntimeFileAsync, RUNTIME_FOLDER_ENV, isAccessRefused, RuntimeFolderDeniedError, RuntimeFolderError, RuntimeFolderTimeoutError, runtimeFolderHandoff, unprotectedRuntimeFolder, writePrivateRuntimeFile } from './runtime-folder'
 import { isTimeout, privateFolder, privateFolderHandoff } from './private-folder'
 import { dockArguments, dockCommand, probeOf, windowsStartScript, windowPath, windowPlaceOf } from '../hooks/board-dock'
 import type { Rect } from '../hooks/board-dock'
 import { addressFileName } from '../hooks/receiver'
-import { isReceiverRoutes } from '../hooks/messaging'
-import type { ReceiverRoutes } from '../hooks/messaging'
+import { address, HOP_LIMIT, isReceiverRoutes, messageId, pruneMessages, queueMessage } from '../hooks/messaging'
+import type { Connection, Message, MessageState, ReceiverRoutes } from '../hooks/messaging'
+import { expireMailboxes } from '../hooks/hook-messages'
+import { parseMessageStore, storedMessageState } from '../hooks/queued-store'
+import { formatSendCandidate, isSameWorkspaceAllowed, resolveSendTarget } from '../hooks/cli-send'
+import type { SendCandidate } from '../hooks/cli-send'
 import { idleTimeout, worktreeRepoName } from '../hooks/serve'
 import { pagePortOf, pickSurface, sshTargetOf } from '../hooks/surface'
 import { pageDoneHash, pageStatePath, readPageDone, readPageState } from '../hooks/live-page'
@@ -58,6 +67,7 @@ import { appendJournal, archivePath, countDay, journalLine, journalPath, localDa
 import type { PendingArchiveRecord } from '../hooks/journal'
 import { currentPart, inboxDropped, monthParts, prunedNote, prunedSince, prunedTotal, RETENTION, sizeWarnings, storageDetails } from '../hooks/retention'
 import { parseProgress, parseStaleMs, progressTail } from '../hooks/parse'
+import { foldRuns } from '../hooks/runs'
 import { qrModules, qrText } from '../hooks/qr'
 import { agentLabel, langOf, plainReadReason, plainReason, STRINGS } from '../hooks/strings'
 import { answeredJson, answeredPath, buildView, handKeptSeenAt, isSeenText, keptQuestionCount, manualDoneSeen, parseAnswered, parseSeen, seenJson, seenPath, withAnswered, withSeen } from '../hooks/view'
@@ -71,6 +81,9 @@ import { codexSignal, isStrongRun, runLookupId } from '../hooks/runs'
 import { findSessionFile, readSessionFolder, readSessionMeta } from './codex-history'
 import { CODEX_APP_ORIGINATOR } from './codex-app-receiver'
 import type { CodexAppSession } from './codex-app-receiver'
+import { onPath } from './background-resume'
+import { openclawSessionsIn } from './openclaw-receiver'
+import type { OpenclawSession } from './openclaw-receiver'
 import { runMcp } from './board-mcp'
 import { createSettingsAgents } from './settings-agents'
 
@@ -78,18 +91,13 @@ import { createSettingsAgents } from './settings-agents'
 const BAKED = (globalThis as { AGENT_BOARD?: { path?: string; lang?: string; codexRoot?: string } }).AGENT_BOARD ?? {}
 
 const args = process.argv.slice(2)
-const isJsonBoard = args.includes('--json') && !args.some(arg => ['--recover-hooks', '--codex-setup', '--codex-doctor', '--codex-remove', '--remove', '--codex-trust', '--hermes-trust'].includes(arg))
-const flag = (name: string): string | undefined => {
-  const at = args.indexOf(name)
-  return at === -1 ? undefined : args[at + 1]
-}
 const BOOL_FLAGS = new Set([
   '--all', '--allow-resume', '--antigravity-sidecar', '--agent-status', '--apply', '--awaits-ack', '--chat', '--check-conflicts', '--codex-doctor',
-  '--codex-event', '--codex-remove', '--codex-report', '--codex-send', '--codex-setup', '--codex-trust',
-  '--no-codex-send',
+  '--codex-event', '--codex-version', '--codex-remove', '--codex-report', '--codex-send', '--codex-setup', '--codex-trust',
+  '--cross-project', '--deliver-only', '--no-codex-send',
   '--help', '-h', '--hermes-trust', '--hook-recovery-parent', '--hooks-approved', '--html', '--json', '--mcp',
   '--no-color', '--no-open', '--plain', '--plan-event', '--print', '--quiet-board',
-  '--recover-hooks', '--remove', '--report', '--serve', '--serve-child', '--status',
+  '--read-trust', '--recover-hooks', '--remove', '--report', '--serve', '--serve-child', '--status',
   '--stop', '--stopped', '--tidy', '--unsent', '--update', '--version', '-v', '--watch',
 ])
 const VALUE_FLAGS = new Set([
@@ -99,35 +107,90 @@ const VALUE_FLAGS = new Set([
   '--messages-dir', '--nonce', '--older', '--openclaw-dir', '--opencode-dir', '--port',
   '--progress-file', '--project', '--ready-file', '--recovery-owner-created',
   '--recovery-owner-pid', '--recovery-owner-token', '--recovery-previous-token', '--ref', '--removing',
-  '--session', '--setup-version', '--stale-ms', '--state', '--summary-b64', '--surface', '--theme',
+  '--send', '--session', '--setup-version', '--stale-ms', '--state', '--summary-b64', '--surface', '--theme',
 ])
-const unknownFlag = (argv: readonly string[]): string | undefined => {
+type CliPair = { first: string | undefined; second: string | undefined }
+type ParsedCli = {
+  optionFlags: Set<string>
+  flagValues: Map<string, string | undefined>
+  positionals: string[]
+  sendPair: CliPair
+  unknown?: string
+  // Value options written with no value after them at least once, and those whose first place has nothing after it or
+  // an option starting with `--`: the only values the setup and hook commands refuse themselves (codex-local.ts, `flag`).
+  valueless: Set<string>
+  firstValueless: Set<string>
+}
+const parseCliArgs = (argv: readonly string[]): ParsedCli => {
+  const optionFlags = new Set<string>()
+  const flagValues = new Map<string, string | undefined>()
+  const positionals: string[] = []
+  let sendPair: CliPair = { first: undefined, second: undefined }
+  let unknown: string | undefined
+  const valueless = new Set<string>()
+  const firstValueless = new Set<string>()
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!
-    if (arg === '--') break
-    if (!arg.startsWith('-')) continue
-    if (VALUE_FLAGS.has(arg)) { i += 1; continue }
-    if (arg === '--days') {
+    if (arg === '--') { positionals.push(...argv.slice(i + 1)); break }
+    if (!arg.startsWith('-')) { positionals.push(arg); continue }
+    if (arg === '--send') {
+      optionFlags.add('--send')
+      if (argv[i + 1] === '--') {
+        sendPair = { first: argv[i + 2], second: argv[i + 3] }
+        positionals.push(...argv.slice(i + 4))
+        break
+      }
+      if (argv[i + 2] === '--') {
+        sendPair = { first: argv[i + 1], second: argv[i + 3] }
+        positionals.push(...argv.slice(i + 4))
+        break
+      }
+      sendPair = { first: argv[i + 1], second: argv[i + 2] }
+      i += 2
+      continue
+    }
+    if (VALUE_FLAGS.has(arg)) {
+      const isFirst = !optionFlags.has(arg)
+      optionFlags.add(arg)
       const next = argv[i + 1]
-      if (next !== undefined && !next.startsWith('--')) i += 1
+      if (next !== undefined && next !== '--' && !BOOL_FLAGS.has(next) && !VALUE_FLAGS.has(next) && next !== '--days' && next !== '--lan') {
+        flagValues.set(arg, next)
+        i += 1
+      } else {
+        valueless.add(arg)
+        if (isFirst && (next === undefined || next.startsWith('--'))) firstValueless.add(arg)
+      }
+      continue
+    }
+    if (arg === '--days') {
+      optionFlags.add('--days')
+      const next = argv[i + 1]
+      if (next !== undefined && !next.startsWith('--')) { flagValues.set('--days', next); i += 1 }
       continue
     }
     if (arg === '--lan') {
+      optionFlags.add('--lan')
       const next = argv[i + 1]
-      if (next !== undefined && /^[\d.]+$/.test(next)) i += 1
+      if (next !== undefined && /^[\d.]+$/.test(next)) { flagValues.set('--lan', next); i += 1 }
       continue
     }
-    if (!BOOL_FLAGS.has(arg)) return arg
+    if (!BOOL_FLAGS.has(arg)) { unknown = unknown ?? arg; continue }
+    optionFlags.add(arg)
   }
-  return undefined
+  return { optionFlags, flagValues, positionals, sendPair, unknown, valueless, firstValueless }
 }
+const parsedCli = parseCliArgs(args)
+const hasFlag = (name: string): boolean => parsedCli.optionFlags.has(name)
+const hasAnyFlag = (names: readonly string[]): boolean => names.some(name => parsedCli.optionFlags.has(name))
+const flag = (name: string): string | undefined => parsedCli.flagValues.get(name)
+const isJsonBoard = hasFlag('--json') && !hasAnyFlag(['--recover-hooks', '--codex-setup', '--codex-doctor', '--codex-version', '--codex-remove', '--remove', '--codex-trust', '--hermes-trust'])
 const idleMs = (): number => {
   const value = flag('--idle-minutes')
-  if (args.includes('--idle-minutes') && value === undefined) throw new Error('INVALID_IDLE_MINUTES')
+  if (hasFlag('--idle-minutes') && value === undefined) throw new Error('INVALID_IDLE_MINUTES')
   return idleTimeout(value)
 }
 const staleTimeoutMs = (): number => {
-  if (args.includes('--stale-ms') && flag('--stale-ms') === undefined) throw new Error('INVALID_STALE_MS')
+  if (hasFlag('--stale-ms') && flag('--stale-ms') === undefined) throw new Error('INVALID_STALE_MS')
   return parseStaleMs(flag('--stale-ms') ?? process.env.AGENT_BOARD_STALE_MS)
 }
 
@@ -190,7 +253,7 @@ const storageNote = (error: BoardFileError, isLan = false): string =>
     : error.isUnchanged ? s.boardSaveFailed(plainFile(error.file), plainReason(s, error.code))
     : s.boardStorageFailed(plainFile(error.file), error.isRead ? plainReadReason(s, error.code) : plainReason(s, error.code))
 
-const read = (file: string): string => {
+const readFresh = (file: string): string => {
   try {
     return readFileSync(file, 'utf8')
   } catch (error) {
@@ -198,6 +261,47 @@ const read = (file: string): string => {
     throw fileError(file, error, true)
   }
 }
+
+// The page server's idle poll reads the files of progress.md's folder and of the inbox only when a
+// folder watch or a stamp says they may have changed (#254, scripts/watched-reads.ts). Only the
+// poll's own view uses what is kept (isPollRead): a press, a tidy or a terminal board reads the
+// files themselves, and a write in this script (the wrappers below) forgets everything kept.
+const isPageServer = args.includes('--serve-child') || args.includes('--serve')
+const idleReads = isPageServer && !args.includes('--chat') && !args.includes('--json') && !args.includes('--mcp')
+  ? watchedReads({ directories: [dirname(path), join(dirname(path), 'progress-inbox')], files: [path] })
+  : null
+let isPollRead = false
+const isKept = (): boolean => isPollRead && idleReads !== null
+const read = (file: string): string => isKept() ? idleReads!.get(file, 'read', () => readFresh(file)) : readFresh(file)
+const statKept = (file: string): Stats => isKept() ? idleReads!.get(file, 'stat', () => statSync(file)) : statSync(file)
+const isThere = (file: string): boolean => isKept() ? idleReads!.get(file, 'exists', () => existsSync(file)) : existsSync(file)
+const forget = (): void => { idleReads?.clear() }
+// Set while a rewrite works its change out from kept copies (#254). A question proof or capture is
+// a write that outlasts a retried rewrite, so one asked for then stops the change instead
+// (STALE_READ), and the rewrite works it out again from the files themselves first.
+let isKeptChange = false
+const STALE_READ = Symbol('stale read')
+const notKeptChange = (): void => { if (isKeptChange) throw STALE_READ }
+// A folder's identity and names, kept for the idle poll as its files are (#254).
+const lookFolder = (directory: string): { identity: string; names: string[] } => {
+  const found = statSync(directory, { bigint: true })
+  return { identity: `${found.dev}:${found.ino}:${found.birthtimeNs}`, names: readdirSync(directory) }
+}
+const keptFolder = (directory: string) => (isFresh: boolean): { identity: string; names: string[] } =>
+  !isFresh && isKept() ? idleReads!.listing(directory, 'folder', () => lookFolder(directory)) : lookFolder(directory)
+// Runs `look` as the idle poll's own read.
+const polled = <T>(look: () => T): T => {
+  if (isPollRead) return look()
+  isPollRead = true
+  try { return look() } finally { isPollRead = false }
+}
+const appendFileSync = (...a: Parameters<typeof fsAppendFileSync>): void => { forget(); fsAppendFileSync(...a) }
+const linkSync = (...a: Parameters<typeof fsLinkSync>): void => { forget(); fsLinkSync(...a) }
+const mkdirSync = (...a: Parameters<typeof fsMkdirSync>): string | undefined => { forget(); return fsMkdirSync(...a) }
+const openSync = (...a: Parameters<typeof fsOpenSync>): number => { if (a[1] !== undefined && a[1] !== 'r') forget(); return fsOpenSync(...a) }
+const renameSync = (...a: Parameters<typeof fsRenameSync>): void => { forget(); fsRenameSync(...a) }
+const unlinkSync = (...a: Parameters<typeof fsUnlinkSync>): void => { forget(); fsUnlinkSync(...a) }
+const writeFileSync = (...a: Parameters<typeof fsWriteFileSync>): void => { forget(); fsWriteFileSync(...a) }
 
 // The part of a month's journal or archive new lines go to: the month's file until it reaches
 // 1 MB, then `-2`, and so on (hooks/retention.ts, #373).
@@ -213,7 +317,7 @@ const partOf = (base: string): string => currentPart(base, file => {
 // began today. The rest of a long month is not read (#373).
 const journalRaw = (now: number): string => {
   const base = journalPath(path, now)
-  const parts = monthParts(base, existsSync)
+  const parts = monthParts(base, isThere)
   // A month with no journal yet is read as before, so a file the board cannot read is still named.
   const text = read(parts.at(-1) ?? base)
   const before = parts.at(-2)
@@ -223,12 +327,14 @@ const journalRaw = (now: number): string => {
 // A task any agent finished today is one journal line, written once (#245). Claude's ticks already
 // wrote their own lines, so a task with a line today under the same project and title is not added.
 let doneProjects: readonly ProgressProject[] = []
-const doneBlockLines = (projects: readonly ProgressProject[], journal: string, now: number): string[] => {
+const doneBlockLines = (projects: readonly ProgressProject[], journal: string, now: number, staleMs = staleTimeoutMs(), gone: ReadonlySet<string> = new Set()): string[] => {
   const day = localDay(now)
   const written = new Set(parseJournal(journal).filter(entry => entry.at === day).map(entry => `${entry.project}\n${entry.task}`))
   const lines: string[] = []
+  const duplicates = new Set(foldRuns(projects, { now, staleMs, gone }).duplicates.map(one => one.task))
   for (const project of projects) {
     for (const task of project.tasks) {
+      if (duplicates.has(task)) continue
       const updated = task.auto?.state === 'done' ? task.auto.updated : undefined
       if (updated === undefined || !Number.isFinite(updated) || updated <= 0 || updated > now || localDay(updated) !== day) continue
       const title = task.title || s.unnamed
@@ -244,19 +350,20 @@ const doneBlockLines = (projects: readonly ProgressProject[], journal: string, n
 
 // The journal for today with what other agents finished today counted too, so every surface that
 // reads it (the count, the done list, --json) agrees with the blocks.
-const journalToday = (now: number): string => {
+const journalToday = (now: number, gone: ReadonlySet<string> = goneBlocksOf(doneProjects)): string => {
   const text = journalRaw(now)
-  return appendJournal(text, doneBlockLines(doneProjects, text, now), s)
+  return appendJournal(text, doneBlockLines(doneProjects, text, now, staleTimeoutMs(), gone), s)
 }
 
 // An interactive board also saves those lines to the month's journal, which the weekly report reads.
 let isDoneSaveFailed = false
-const saveDoneBlocks = (projects: readonly ProgressProject[], now: number): void => {
+const saveDoneBlocks = (projects: readonly ProgressProject[], now: number, gone: ReadonlySet<string> = goneBlocksOf(projects)): void => {
+  const staleMs = staleTimeoutMs()
   try {
     isDoneSaveFailed = false
-    if (doneBlockLines(projects, journalRaw(now), now).length === 0) return
+    if (doneBlockLines(projects, journalRaw(now), now, staleMs, gone).length === 0) return
     rewrite(partOf(journalPath(path, now)), past => {
-      const missing = doneBlockLines(projects, `${journalRaw(now)}\n${past}`, now)
+      const missing = doneBlockLines(projects, `${journalRaw(now)}\n${past}`, now, staleMs, gone)
       return missing.length === 0 ? null : appendJournal(past, missing, s)
     })
   } catch {
@@ -293,8 +400,9 @@ const readLog = (file: string): string => {
 let pageStateCache = readPageState('')
 const pageDoneFiles = immutableQuestionFiles({
   directory: dirname(path),
-  isPersistent: args.some(arg => ['--watch', '--serve', '--serve-child'].includes(arg)),
+  isPersistent: hasAnyFlag(['--watch', '--serve', '--serve-child']),
   accepts: name => pageDoneHash(name) !== null,
+  look: keptFolder(dirname(path)),
   parse: (text, name) => readPageDone(text, pageDoneHash(name)!),
   // A broken receipt cannot invalidate another session's processed question.
   isValidationIndependent: true,
@@ -327,13 +435,18 @@ let lastStat = { stat: '', at: 0 }
 let lastQuestions = emptyQuestions()
 const questionWriter = randomUUID()
 let questionWrite = 0
-const isQuestionWriter = !args.includes('--chat') && !args.includes('--json') && !args.includes('--mcp') && args.some(arg => ['--watch', '--serve', '--serve-child', '--keys'].includes(arg))
-const isPersistentQuestions = !args.includes('--chat') && !args.includes('--json') && !args.includes('--mcp') && args.some(arg => ['--watch', '--serve', '--serve-child'].includes(arg))
+const isQuestionWriter = !hasAnyFlag(['--chat', '--json', '--mcp']) && hasAnyFlag(['--watch', '--serve', '--serve-child', '--keys'])
+const isPersistentQuestions = !hasAnyFlag(['--chat', '--json', '--mcp']) && hasAnyFlag(['--watch', '--serve', '--serve-child'])
 let isViewQuestionRead = false
 const inboxFiles = recentInboxFiles({
   directory: join(dirname(path), 'progress-inbox'),
   isPersistent: isPersistentQuestions,
   accepts: isInboxFile,
+  list: isFresh => !isFresh && isKept() ? idleReads!.listing(join(dirname(path), 'progress-inbox'), 'names', () => readdirSync(join(dirname(path), 'progress-inbox'))) : readdirSync(join(dirname(path), 'progress-inbox')),
+  identify: isFresh => {
+    const look = (): string => { const found = statSync(join(dirname(path), 'progress-inbox'), { bigint: true }); return `${found.dev}:${found.ino}:${found.birthtimeNs}` }
+    return !isFresh && isKept() ? idleReads!.listing(join(dirname(path), 'progress-inbox'), 'identity', look) : look()
+  },
 })
 let tornQuestionCache: { text: string; isTorn: boolean } | null = null
 let parsedQuestionCache: { file: string; text: string; isMissing: boolean; ledger: QuestionLedger | null } | null = null
@@ -364,6 +477,7 @@ const placeQuestionFile = (from: string, to: string): boolean => {
     ? [system32('WindowsPowerShell/v1.0/powershell.exe'), ['-NoProfile', '-NonInteractive', '-Command', `Move-Item -LiteralPath ${quote(source)} -Destination ${quote(target)} -ErrorAction Stop`]] as const
     : ['mv', ['-n', '--', source, target]] as const
   const ran = spawnSync(tool, [...argv], { cwd: dirname(path), stdio: 'ignore', timeout: 10000, windowsHide: true })
+  forget()
   const isMoved = ran.status === 0 && !existsSync(source)
   if (isMoved) writes += 1
   return isMoved
@@ -400,14 +514,15 @@ const quarantineQuestions = (file: string): boolean => {
 const readQuestions = (file: string, text?: string) => {
   if (text === undefined) {
     text = read(file)
-    if (isQuestionWriter && tornQuestions(text)) {
+    // A torn copy that was kept is looked at again in the file before it is put aside (#254).
+    if (isQuestionWriter && tornQuestions(text) && (!isKept() || tornQuestions(text = readFresh(file)))) {
       if (!quarantineQuestions(file)) return null
       text = read(file)
     }
   }
   let isMissing = false
   try {
-    statSync(file)
+    statKept(file)
   } catch (error) {
     if ((error as { code?: string } | null)?.code !== 'ENOENT') throw fileError(file, error)
     isMissing = true
@@ -426,6 +541,7 @@ const captureFiles = immutableQuestionFiles<QuestionCapture>({
   directory: dirname(path),
   isPersistent: isPersistentQuestions,
   accepts: name => captureHashOf(path, name) !== null,
+  look: keptFolder(dirname(path)),
   parse: (text, name) => {
     const hash = captureHashOf(path, name)
     return hash === null ? null : parseCapture(text, hash)
@@ -441,6 +557,7 @@ const proofFiles = immutableQuestionFiles<{ kind: keyof QuestionProofs; hash: st
   directory: dirname(path),
   isPersistent: isPersistentQuestions,
   accepts: name => questionProofOf(path, name) !== null,
+  look: keptFolder(dirname(path)),
   parse: (text, name) => {
     const proof = questionProofOf(path, name)
     return proof !== null && isQuestionProof(text, proof.kind, proof.hash) ? proof : null
@@ -448,6 +565,7 @@ const proofFiles = immutableQuestionFiles<{ kind: keyof QuestionProofs; hash: st
 })
 let questionProofCache: { files: { kind: keyof QuestionProofs; hash: string }[]; proofs: QuestionProofs } | null = null
 const keepQuestionCapture = (record: QuestionRecord, disposition: QuestionCapture['disposition'], text = captureJson(record, disposition), capture: QuestionCapture = { version: 1, disposition, record }): void => {
+  notKeptChange()
   const file = capturePath(path, sha256(text))
   // The name is the hash of the bytes, so a file whose bytes differ is a
   // partial write from a process killed mid-flush (#921 T6): no valid capture
@@ -505,6 +623,7 @@ const scheduleQuestionCaptureFlush = (): void => {
   })
 }
 const queueQuestionCaptures = (copies: readonly { record: QuestionRecord; disposition: 'unresolved' | 'resolved' }[]): void => {
+  if (copies.length > 0) notKeptChange()
   for (const copy of copies) {
     const capture: QuestionCapture = { version: 1, disposition: copy.disposition, record: copy.record }
     pendingQuestionCaptures.set(captureJson(copy.record, copy.disposition), capture)
@@ -550,6 +669,7 @@ const drainQuestionCaptures = (): void => {
   flushQuestionCaptures(Number.POSITIVE_INFINITY)
 }
 const keepQuestionProof = (kind: keyof QuestionProofs, hash: string): void => {
+  notKeptChange()
   const file = questionProofPath(path, kind, hash)
   pendingQuestionProofs.set(file, { kind, hash })
   const text = questionProofJson(kind, hash)
@@ -626,7 +746,7 @@ const readBoardView = (source: string, now: number) => {
   let stat = ''
   let mtimeMs = 0
   try {
-    const one = statSync(path)
+    const one = statKept(path)
     stat = `${one.mtimeMs}:${one.size}`
     mtimeMs = one.mtimeMs
   } catch {
@@ -653,7 +773,7 @@ const readBoardView = (source: string, now: number) => {
     if (record !== null) {
       seen = record
       // Read-only output must never write a sidecar, even beside interactive flags.
-      if (!args.includes('--chat') && !args.includes('--json') && !args.includes('--mcp') && args.some(arg => ['--watch', '--serve', '--serve-child'].includes(arg))) {
+      if (!hasAnyFlag(['--chat', '--json', '--mcp']) && hasAnyFlag(['--watch', '--serve', '--serve-child'])) {
         let observed = withSeen(record, projects, now, {}, false, true)
         const wrote = rewrite(file, before => {
           const current = parseSeen(before, answeredAge(file))
@@ -722,7 +842,7 @@ const readBoardView = (source: string, now: number) => {
         nextText = compactQuestionsJson(next)
       }
       proofs = latestProofs
-      const raw = parsedQuestions(file, before, !existsSync(file))
+      const raw = parsedQuestions(file, before, !isThere(file))
       // The parsed ledger is immutable. Keep one canonical form instead of allocating another
       // complete copy for every unchanged page or terminal poll.
       if (raw !== null && rawQuestionJsonCache?.ledger !== raw) rawQuestionJsonCache = { ledger: raw, text: compactQuestionsJson(raw) }
@@ -788,9 +908,14 @@ const view = (source = read(path), now = Date.now()) => {
   try { return readBoardView(source, now) } finally { isViewQuestionRead = false }
 }
 
-const freshView = () => {
+// The board as it is now. Only the page server's poll (`isPoll`) reads what idleReads kept (#254):
+// a press, a send or a lookup that decides one reads the files fresh.
+const freshView = (isPoll = false) => {
   const before = writes
-  const shown = view()
+  if (isPoll) idleReads?.check()
+  isPollRead = isPoll
+  let shown: ReturnType<typeof view>
+  try { shown = view() } finally { isPollRead = false }
   writes -= before
   return shown
 }
@@ -899,7 +1024,7 @@ const options = () => ({
   width: Math.max(40, Math.min(process.stdout.columns || 80, 120)),
   ...terminalLook(process.env, args, process.stdout.isTTY === true),
   barStyle: barStyleNow(),
-  isIdleOpen: args.includes('--all'),
+  isIdleOpen: hasFlag('--all'),
   routes,
   messaging: queuedMessaging(),
 })
@@ -937,18 +1062,31 @@ const rewrite = (file: string, change: (text: string, isLast: boolean) => string
     }
   }
   let failure: unknown = { code: 'EAGAIN' }
+  // An idle poll starts from what it kept (#254). A change, or a torn ledger, is worked out again
+  // from the file itself before anything is written: a kept copy never decides a write.
+  let isFreshRead = !isKept()
   for (let attempt = 0; attempt < REWRITE_TRIES; attempt += 1) {
-    const before = read(file)
+    const before = isFreshRead ? readFresh(file) : read(file)
     const isLedger = file === questionsPath(path)
     if (isLedger && tornQuestions(before)) {
+      if (!isFreshRead) { isFreshRead = true; forget(); attempt -= 1; continue }
       if (!quarantineQuestions(file)) return null
       continue
     }
     const wasMissing = isLedger && before === '' && !existsSync(file)
-    const after = change(before, attempt === REWRITE_TRIES - 1)
+    let after: ReturnType<typeof change>
+    const wasKeptChange = isKeptChange
+    isKeptChange = !isFreshRead
+    try {
+      after = change(before, attempt === REWRITE_TRIES - 1)
+    } catch (error) {
+      if (error !== STALE_READ || isFreshRead) throw error
+      isFreshRead = true; forget(); attempt -= 1; continue
+    } finally { isKeptChange = wasKeptChange }
     if (after === AGAIN) continue
     if (after === null) return null
     if (after === before) return after
+    if (!isFreshRead) { isFreshRead = true; forget(); attempt -= 1; continue }
     const temp = `${file}.${process.pid}.${Date.now().toString(36)}.board-tmp`
     let isOwned = false
     try {
@@ -979,7 +1117,7 @@ const rewrite = (file: string, change: (text: string, isLast: boolean) => string
         // `change` can take long (a sweep reads and writes question files for each block that
         // asks), and a rename over a file another agent wrote meanwhile would undo that write:
         // look at the file once more and make the change again from what it holds now.
-        if (read(file) !== before) {
+        if (readFresh(file) !== before) {
           unlinkSync(temp)
           isOwned = false
           continue
@@ -995,7 +1133,7 @@ const rewrite = (file: string, change: (text: string, isLast: boolean) => string
           patiently(() => {
             if (lastError !== undefined) {
               if (isLedger && !existsSync(file)) return
-              if (read(file) !== before) {
+              if (readFresh(file) !== before) {
                 isChanged = true
                 return
               }
@@ -1032,7 +1170,7 @@ const rewrite = (file: string, change: (text: string, isLast: boolean) => string
     writes += 1
     // The file is replaced now, even if reading it back fails below.
     onReplaced?.()
-    if (read(file) === after) return after
+    if (readFresh(file) === after) return after
     failure = { code: 'EAGAIN' }
   }
 
@@ -1308,7 +1446,9 @@ const isSymlinkOrNonRegular = (file: string): boolean => {
 // when a file could not be written.
 // Entries are counted with their number: two done blocks with the same title and steps make
 // the same entry text, and both leave (#231).
-const archiveOut = (take: (text: string, isLast: boolean) => { text: string; entries: string[] } | null | typeof AGAIN, now: number, onReplaced?: () => void): number | null => {
+type ArchiveCapture = { before: string; after: string; span?: BlockSpan; spans?: readonly BlockSpan[]; archiveFile?: string; archiveAfter?: string; entries: string[] }
+
+const archiveOut = (take: (text: string, isLast: boolean) => { text: string; entries: string[]; span?: BlockSpan; spans?: readonly BlockSpan[] } | null | typeof AGAIN, now: number, onReplaced?: () => void, onArchived?: (details: ArchiveCapture) => void): number | null => {
   const archived = new Map<string, number>()
   const pendingFile = pendingArchivePath(path)
   let pending: PendingArchiveRecord[] = []
@@ -1318,8 +1458,13 @@ const archiveOut = (take: (text: string, isLast: boolean) => { text: string; ent
     } catch {}
   }
   let didRemove = false
+  let archiveFile: string | undefined
+  let archiveAfter: string | undefined
+  const writtenAll: string[] = []
+  let lastCapture: ArchiveCapture | null = null
   const wrote = rewrite(path, (text, isLast) => {
     didRemove = false
+    lastCapture = null
     const currentBoardHash = createHash('sha256').update(text).digest('hex')
     const taken = take(text, isLast)
     if (taken === AGAIN) return AGAIN
@@ -1328,6 +1473,7 @@ const archiveOut = (take: (text: string, isLast: boolean) => { text: string; ent
     if (taken.entries.length === 0) return taken.text
     didRemove = true
     const fresh = unwrittenEntries(taken.entries, archived)
+    let batchMissing: string[] = []
     if (fresh.length > 0 || archived.size > 0) {
       const month = archivePath(path, now)
       const part = partOf(month)
@@ -1336,6 +1482,8 @@ const archiveOut = (take: (text: string, isLast: boolean) => { text: string; ent
       const kept = rewrite(part, past => {
         // A previous process may have saved the archive but failed to remove the task.
         const planned = nextPendingArchive([past, ...earlier], fresh, archived, pending, currentBoardHash)
+        archiveFile = part
+        batchMissing = planned.missing
         if (planned.missing.length === 0 && archived.size === 0) return past
         if (isSymlinkOrNonRegular(pendingFile)) {
           throw fileError(pendingFile, Object.assign(new Error('EEXIST: refusing to write symlinked or non-regular pending note'), { code: 'EEXIST' }))
@@ -1354,10 +1502,13 @@ const archiveOut = (take: (text: string, isLast: boolean) => { text: string; ent
         return planned.missing.length === 0 ? past : `${past.trim() === '' ? `${s.archiveTitle}\n\n` : past.replace(/\s*$/, '\n\n')}${planned.missing.join('\n\n')}\n`
       })
       if (kept === null) return null
+      archiveAfter = kept
+      writtenAll.push(...batchMissing)
       for (const entry of fresh) archived.set(entry, (archived.get(entry) ?? 0) + 1)
     }
+    lastCapture = { before: text, after: taken.text, ...(taken.span === undefined ? {} : { span: taken.span }), ...(taken.spans === undefined ? {} : { spans: taken.spans }), ...(archiveFile === undefined ? {} : { archiveFile }), ...(archiveAfter === undefined ? {} : { archiveAfter }), entries: [...writtenAll] }
     return taken.text
-  }, onReplaced)
+  }, () => { onReplaced?.(); if (lastCapture !== null) onArchived?.(lastCapture) })
 
   if (wrote !== null && didRemove && isRegularFile(pendingFile)) {
     try {
@@ -1376,7 +1527,7 @@ const archiveOut = (take: (text: string, isLast: boolean) => { text: string; ent
 // JSON counts as a write caught half-way and a press never writes over the marks in it.
 const answeredAge = (file: string): number => {
   try {
-    return Date.now() - statSync(file).mtimeMs
+    return Date.now() - statKept(file).mtimeMs
   } catch {
     return 0
   }
@@ -1404,8 +1555,44 @@ const undoJournal = (added: Map<string, number>, journal: string, writesBefore: 
   writes = writesBefore
 }
 
+// Only the latest Confirm done or Archive press in this server process can be undone (#566).
+let lastUndo: { token: string; record: UndoRecord; stage?: 'archive' | 'journal' } | null = null
+const undoProject = (text: string, project: string): string => project === s.uncategorized && sectionOfProject(seenOf(linesOf(text)), project) === null ? '' : project
+
+const undoLastPress = (token?: string): { ok: boolean; note: string; retryUndo?: boolean } => {
+  const entry = lastUndo
+  if (entry === null || !token || entry.token !== token) return { ok: false, note: s.undoNothing }
+  lastUndo = null
+  const { record } = entry
+  drainQuestionCaptures()
+  if (entry.stage === undefined) {
+    let reason: 'changed' | 'gone' | null = null
+    const wrote = rewrite(path, current => {
+      const reverted = applyUndo(current, record)
+      if (!reverted.ok) { reason = reverted.reason; return null }
+      if (record.kind === 'archive' && record.archiveFile !== undefined && record.archiveEntries.length > 0 && !applyArchiveUndo(read(record.archiveFile), record, s.archiveTitle).ok) {
+        reason = 'changed'
+        return null
+      }
+      return reverted.text
+    })
+    if (wrote === null) return { ok: false, note: reason === 'gone' ? s.undoGone : reason === 'changed' ? s.undoChanged : s.boardWriteFailed }
+  }
+  const failStage = (stage: 'archive' | 'journal') => { lastUndo = { ...entry, stage }; return { ok: false, note: s.boardWriteFailed, retryUndo: true } }
+  if (record.kind === 'archive' && record.archiveFile !== undefined && record.archiveEntries.length > 0) {
+    try {
+      if (rewrite(record.archiveFile, past => { const c = applyArchiveUndo(past, record, s.archiveTitle); return c.ok ? c.text : null }) === null) return failStage('archive')
+    } catch { return failStage('archive') }
+  } else if (record.kind === 'done' && record.journalFile !== undefined && record.journalLines.length > 0) {
+    try { undoJournal(new Map(record.journalLines), record.journalFile, writes) } catch { return failStage('journal') }
+  }
+  try { view() } catch {}
+  return { ok: true, note: s.undoneOne(record.title) }
+}
+
 // What a key's action does to the files, and the line the board shows after it.
 const act = (action: BoardAction, fallback?: { copyText?: string; tone?: 'done' | 'alert' }): string => {
+  lastUndo = null
   const done = (text: string): string => {
     if (fallback !== undefined) fallback.tone = 'done'
     return text
@@ -1420,6 +1607,7 @@ const act = (action: BoardAction, fallback?: { copyText?: string; tone?: 'done' 
   }
   if (action.type === 'done') {
     let confirmed: ConfirmedTask | null = null
+    let doneBefore = ''
     const added = new Map<string, number>()
     let isReplaced = false
     const writesBefore = writes
@@ -1432,6 +1620,7 @@ const act = (action: BoardAction, fallback?: { copyText?: string; tone?: 'done' 
         const gone = goneBlocksOf(parseProgress(text))
         const next = confirmTask(text, action.ref, now, s, lastSeen, staleTimeoutMs(), gone)
         if (next === null) return null
+        doneBefore = text
         const lines = next.entries.map(entry => journalLine(entry, now, s))
         rewrite(journal, past => {
           const missing = lines.filter(line => !past.split(/\r?\n/).includes(line))
@@ -1452,6 +1641,7 @@ const act = (action: BoardAction, fallback?: { copyText?: string; tone?: 'done' 
     if (wrote === null && !isReplaced) undoJournal(added, journal, writesBefore)
     const found = confirmed as ConfirmedTask | null
     if (found === null || wrote === null || !confirmMatches(read(path), found.ref, s)) return s.boardLineChanged
+    if (isReplaced) lastUndo = { token: randomUUID(), record: recordUndo(doneBefore, found.text, { kind: 'done', title: action.title, project: undoProject(doneBefore, action.ref.project), session: action.ref.session, start: found.span.start, end: found.span.end, journalFile: journal, journalLines: [...added.entries()] }) }
     return done(s.confirmedDone(action.title))
   }
   if (action.type === 'tick') {
@@ -1505,6 +1695,7 @@ const act = (action: BoardAction, fallback?: { copyText?: string; tone?: 'done' 
     const hasQuestions = refTasks(projects, action.ref).some(task => task.steps.some(step => step.status === 'waiting'))
     if (hasQuestions && (ledger === null || !archiveQuestionsKept(projects, action.ref, ledger))) return s.questionRetentionFailed
     let retentionFailed = false
+    let captured: ArchiveCapture | null = null
     const count = archiveOut(text => {
       const current = parseProgress(text)
       const asking = refTasks(current, action.ref).some(task => task.steps.some(step => step.status === 'waiting'))
@@ -1514,10 +1705,14 @@ const act = (action: BoardAction, fallback?: { copyText?: string; tone?: 'done' 
       }
       const gone = goneBlocksOf(current)
       return takeTask(text, action.ref, now, s, lastSeen, staleTimeoutMs(), gone)
-    }, now)
+    }, now, undefined, details => { captured = details })
     if (retentionFailed) return s.questionRetentionFailed
     if (count === null) return s.boardWriteFailed
     if (count === 0) return s.archiveGone
+    if (captured !== null) {
+      const { before, after, span, spans, archiveFile, archiveAfter, entries } = captured as ArchiveCapture
+      if (span !== undefined) lastUndo = { token: randomUUID(), record: recordUndo(before, after, { kind: 'archive', title: action.title, project: undoProject(before, action.ref.project), session: action.ref.session, start: span.start, end: span.end, ...(spans === undefined ? {} : { spans }), ...(archiveFile === undefined ? {} : { archiveFile }), ...(archiveAfter === undefined ? {} : { archiveAfter }), archiveEntries: entries }) }
+    }
     // Not through view(), which may rewrite the question list and throw: a list another process holds
     // for a moment must not change what is said about an archive that has already happened.
     try {
@@ -1674,7 +1869,7 @@ const tidyCount = (isNow: boolean, isStrict = false, isCleanUp = false, counted?
       // archive is written, and the next try starts again from it.
       if (asking.length > 0 && read(path) !== text) return AGAIN
     }
-    const blocks = takeArchivable(text, now, undefined, s, isNow, span => kept.has(span.start), span => runs.has(span.start))
+    const blocks = takeArchivable(text, now, undefined, s, isNow, span => kept.has(span.start), span => runs.has(span.start), { staleMs: staleTimeoutMs(), gone: goneBlocksOf(parseProgress(text)) })
     const manual = !isNow && !isCleanUp && !isHandKeptMoveOn
       ? { text: blocks.text, entries: [], keys: [] }
       : takeManualDone(blocks.text, now, (_key, project, task) => handKeptSeenAt(seen, project, task, now), s, isNow)
@@ -1727,6 +1922,7 @@ const bulkTidy = (request: { kind: 'preview'; selector: TidySelector } | { kind:
     bulkTidyPreviews.delete(request.token)
     return { ok: true, note: s.tidyCancelled }
   }
+  if (request.kind === 'confirm') lastUndo = null
   if (request.kind === 'preview') {
     // A request that arrives over HTTP may carry any shape; only a selector that
     // validates is honoured, so a malformed one cannot silently mean "stopped".
@@ -1773,7 +1969,7 @@ const bulkTidy = (request: { kind: 'preview'; selector: TidySelector } | { kind:
       if (fresh.asks && !keepAskedQuestions(freshProjects, fresh.ref, now, cutOffScopes(freshProjects, cutOffSpans(text, isCutSettledAt(now))))) return null
       // The gone set comes from the text this retry reads, as in the archive press.
       const gone = goneBlocksOf(freshProjects)
-      const again = takeTask(text, fresh.ref, now, s, {}, staleMs, gone)
+      const again = takeTask(text, fresh.ref, now, s, {}, staleMs, gone, false)
       if (again === null) return null
       if (isLast) return { text: again.text, entries: again.entries }
       if (read(path) !== text) return AGAIN
@@ -1794,7 +1990,7 @@ const bulkTidy = (request: { kind: 'preview'; selector: TidySelector } | { kind:
 // The command line asks once and acts once: without a terminal there is no second press,
 // so a selector without one only previews and changes nothing.
 const runBulkTidy = (): boolean => {
-  const kinds = ['--stopped', '--agent', '--older'].filter(one => args.includes(one))
+  const kinds = ['--stopped', '--agent', '--older'].filter(one => hasFlag(one))
   if (kinds.length === 0) return false
   if (kinds.length > 1) {
     process.stdout.write(`${s.tidyInvalid}\n`)
@@ -1835,6 +2031,7 @@ const tidyNote = (count: number | null, isNow: boolean, finished = 0): string =>
   count === null ? s.boardWriteFailed : count === 0 ? (isNow ? s.tidyNothing : finished > 0 ? s.canArchive(finished) : s.tidyScheduledNothing) : s.tidyMoved(count)
 
 const tidy = (isNow = true): string => {
+  if (isNow) lastUndo = null
   let finished = 0
   const count = tidyCount(isNow, false, false, count => { finished = count })
   if (!isNow) moveOldMonths()
@@ -1845,6 +2042,7 @@ const tidy = (isNow = true): string => {
 // A person's Clean up moves the due hand-kept tasks as well as the normal sweep's blocks.
 // An unreadable completion record stops the whole press before any write.
 const cleanUp = (): string => {
+  lastUndo = null
   try {
     if (!isSeenText(read(seenPath(path)))) return s.cleanSeenUnreadable
   } catch {
@@ -2103,7 +2301,7 @@ const serveFile = (): string => {
   const name = addressFileName(board(path))
   return (served = join(runFolder(name), name))
 }
-const messagesDirectory = (): string => resolve(flag('--messages-dir') ?? (args.includes('--mcp') ? defaultMessagesDirectory(path, homedir(), process.env, process.platform) : serveFile().replace(/\.json$/, '-messages')))
+const messagesDirectory = (): string => resolve(flag('--messages-dir') ?? (hasAnyFlag(['--mcp', '--send']) ? defaultMessagesDirectory(path, homedir(), process.env, process.platform) : serveFile().replace(/\.json$/, '-messages')))
 const settingsDataDir = (): string => {
   const home = resolve(flag('--home') ?? homedir())
   return resolve(flag('--data-dir') ?? BAKED.codexRoot ?? join(home, '.agent-board'))
@@ -2114,7 +2312,7 @@ const script = process.argv[1] ?? ''
 let builtValue: string | undefined
 const built = (): string => {
   if (builtValue !== undefined) return builtValue
-  if (args.includes('--status')) return (builtValue = '')
+  if (hasFlag('--status')) return (builtValue = '')
   try {
     const text = readFileSync(script, 'utf8')
     const cut = text.indexOf('\n')
@@ -2299,7 +2497,7 @@ const openPageState = async (server: RunningServer): Promise<PageState> => {
 // Send to Codex is on unless the page was started with `--no-codex-send`: the live run of 2026-11-15 showed an approval in a
 // delivered turn reaching the person's own Codex window (docs/validation/2026-11-15-codex-send-default-live.md, #318).
 // `--codex-send`, the switch from before, is still accepted and changes nothing; with both, the receiver is off.
-const isCodexSendOn = (): boolean => !args.includes('--no-codex-send')
+const isCodexSendOn = (): boolean => !hasFlag('--no-codex-send')
 // The Codex program the receiver runs (#318): AGENT_BOARD_CODEX_BIN when it names one by full path (set to anything else, it
 // turns the receiver off), else the one on PATH. A test run (it sets AGENT_BOARD_TEST_PID) finds none unless it names its own,
 // so it never reaches the real ~/.codex.
@@ -2314,25 +2512,27 @@ const codexReceiverExecutable = (): string | null => {
 // else the same record's `cwd`, read by readSessionFolder; nothing else of the file). Each conversation's answer is kept
 // once known; one whose file is not found or not readable is looked up again a minute later. A test run looks only in a
 // Codex home it names, never in the real ~/.codex.
-const appThreads = new Map<string, { isApp: boolean; dir: string | null; at: number }>()
+const appThreads = new Map<string, { isApp: boolean; isRead: boolean; dir: string | null; at: number }>()
 const APP_LOOKUP_AGAIN_MS = 60_000
 const appCodexHome = (): string | null => {
   const given = flag('--codex-dir') ?? process.env.CODEX_HOME
   if (given) return resolve(given)
   return process.env.AGENT_BOARD_TEST_PID === undefined ? join(homedir(), '.codex') : null
 }
-const codexAppThread = (home: string, id: string, now: number): { isApp: boolean; dir: string | null } => {
+const codexAppThread = (home: string, id: string, now: number): { isApp: boolean; isRead: boolean; dir: string | null } => {
   const known = appThreads.get(id)
   if (known !== undefined && (known.at < 0 || now - known.at < APP_LOOKUP_AGAIN_MS)) return known
   const file = findSessionFile(home, id)
   const meta = file === null ? null : readSessionMeta(file, id)
   const isApp = meta?.originator === CODEX_APP_ORIGINATOR
   // A file read whole settles the answer for good (at -1); a missing or unreadable one is asked again later.
-  const found = { isApp, dir: isApp && file !== null ? readSessionFolder(file, id) : null, at: meta === null ? now : -1 }
+  const found = { isApp, isRead: meta !== null, dir: file !== null && meta !== null ? readSessionFolder(file, id) : null, at: meta === null ? now : -1 }
   appThreads.set(id, found)
   return found
 }
-const codexAppSessions = (path: string): (() => CodexAppSession[]) | undefined => {
+// `isApp` false lists the Codex terminal sessions instead (#2037): those whose history file was read and names another origin,
+// for the receiver that resumes one once its window has closed.
+const codexAppSessions = (path: string, isApp = true): (() => CodexAppSession[]) | undefined => {
   const home = appCodexHome()
   if (home === null) return undefined
   return () => {
@@ -2343,9 +2543,37 @@ const codexAppSessions = (path: string): (() => CodexAppSession[]) | undefined =
       const id = auto.resume ?? auto.session
       const found = codexAppThread(home, id, now)
       const dir = auto.dir ?? found.dir
-      return found.isApp && dir ? [{ id, dir }] : []
+      return found.isRead && found.isApp === isApp && dir ? [{ id, dir }] : []
     }))
   }
+}
+// The OpenClaw terminal receiver (#2039). Its program: AGENT_BOARD_OPENCLAW_BIN when it names one by full path (set to
+// anything else, it turns the receiver off), else the one on PATH. On Windows npm installs a .cmd, which only a shell runs,
+// so the package's own script beside it is run by Node instead. A test run finds none unless it names its own.
+const openclawExecutable = (): string | null => {
+  const given = process.env.AGENT_BOARD_OPENCLAW_BIN
+  if (given !== undefined) return isAbsolute(given) && isRegularFile(given) ? given : null
+  if (process.env.AGENT_BOARD_TEST_PID !== undefined) return null
+  if (process.platform !== 'win32') return onPath('openclaw', [''])
+  const exe = onPath('openclaw', ['.exe'])
+  if (exe !== null) return exe
+  const cmd = onPath('openclaw', ['.cmd'])
+  const script = cmd === null ? null : join(dirname(cmd), 'node_modules', 'openclaw', 'openclaw.mjs')
+  return script !== null && isRegularFile(script) ? script : null
+}
+// The OpenClaw state folder its transcripts are in: `--openclaw-dir`, else OPENCLAW_STATE_DIR, else ~/.openclaw (a test run
+// looks only in one it names). Only a folder `--openclaw-dir` names is handed on to the runs.
+const openclawHome = (): string | null => {
+  const given = flag('--openclaw-dir') ?? process.env.OPENCLAW_STATE_DIR
+  if (given) return resolve(given)
+  return process.env.AGENT_BOARD_TEST_PID === undefined ? join(homedir(), '.openclaw') : null
+}
+// The OpenClaw sessions the board has not read as ended, as the plugin's reports list them.
+const openclawSessions = (path: string) => (): OpenclawSession[] => openclawSessionsIn(readFileSync(path, 'utf8'))
+const openclawReceiverOptions = (path: string): { sessions: () => OpenclawSession[]; executable: string | null; home: string; stateDir?: string } | undefined => {
+  const home = openclawHome()
+  if (home === null) return undefined
+  return { sessions: openclawSessions(path), executable: openclawExecutable(), home, ...(flag('--openclaw-dir') ? { stateDir: resolve(flag('--openclaw-dir') as string) } : {}) }
 }
 // The detached Windows child reports startup failures through a private file too; redirecting
 // its standard handles would make Start-Process inherit the caller's extra pipes again.
@@ -2379,7 +2607,7 @@ const serveChild = (): void => {
   // A child that could not protect the folder cannot start a page: its address file would
   // be unprotected. The parent reuses a running page itself; a child on its own refuses.
   if (runtimeUnprotected) throw runtimeFolderFailure()
-  const requestedPort = args.includes('--port') ? parseServePort(flag('--port')) : 0
+  const requestedPort = hasFlag('--port') ? parseServePort(flag('--port')) : 0
   if (requestedPort === null) {
     serveChildError(`PORT_INVALID ${flag('--port') ?? ''}\n`)
     process.exitCode = 1
@@ -2402,7 +2630,7 @@ const serveChild = (): void => {
   try {
     startServer({
       addressFile: file,
-      allowResume: args.includes('--allow-resume'),
+      allowResume: hasFlag('--allow-resume'),
       routes: routesStandIn(),
       messagesDirectory: messagesDirectory(),
       isDefaultMessagesDirectory: flag('--messages-dir') === undefined,
@@ -2416,24 +2644,30 @@ const serveChild = (): void => {
         unloadMs: testUnloadMs(process.env, process.ppid),
         clients: testClients(process.env, process.ppid),
         appSessions: codexAppSessions(path),
+        cliSessions: codexAppSessions(path, false),
         // Only a home `--codex-dir` names is handed on: without it the run keeps the CODEX_HOME of this environment, or none.
         ...(flag('--codex-dir') ? { appHome: resolve(flag('--codex-dir') as string) } : {}),
       },
+      ...(() => { const openclaw = openclawReceiverOptions(path); return openclaw === undefined ? {} : { openclaw } })(),
       reports: (isFresh = true) => {
         // A page snapshot follows its synchronous view read. Handoff requests
         // still read current bytes instead of accepting an older page's baseline.
-        const projects = !isFresh && progressProjectCache !== null ? progressProjectCache.projects : parseProgress(read(path))
-        return projects.flatMap(project => project.tasks.flatMap(task => task.auto === null ? [] : [{ agent: task.auto.agent, session: task.auto.resume ?? task.auto.session, updated: task.auto.updated }]))
+        const projects = !isFresh && progressProjectCache !== null ? progressProjectCache.projects : parseProgress(readFresh(path))
+        return projects.flatMap(project => project.tasks.flatMap(task => task.auto === null ? [] : [{ agent: task.auto.agent, session: task.auto.resume ?? task.auto.session, updated: task.auto.updated, ...(task.auto.dir ? { dir: task.auto.dir } : {}) }]))
       },
       get s() { return s },
       port: requestedPort,
-      ping: { path, built: built(), get lang() { return defaultLang() }, dataDirectory: settingsDataDir(), idleMs: idleMs(), staleMs: staleTimeoutMs(), allowResume: args.includes('--allow-resume'), codexSend: isCodexSendOn(), noCodexSend: args.includes('--no-codex-send'), messagesDirectory: messagesDirectory() },
+      ping: { path, built: built(), get lang() { return defaultLang() }, dataDirectory: settingsDataDir(), idleMs: idleMs(), staleMs: staleTimeoutMs(), allowResume: hasFlag('--allow-resume'), codexSend: isCodexSendOn(), noCodexSend: hasFlag('--no-codex-send'), messagesDirectory: messagesDirectory() },
       // Every page request starts by reading the board.
       view: freshView,
       // An open board request is answered when progress.md or the hooks' inbox changes (#359).
       watch: { progress: path, inbox: join(dirname(path), 'progress-inbox') },
-      pending: (isFresh = true) => pending(undefined, isFresh),
+      // The poll's second look at the inbox, after its view, reads what that view kept (#254).
+      pending: (isFresh = true) => isFresh ? pending(undefined, true) : polled(() => pending(undefined, false)),
       act,
+      undo: undoLastPress,
+      undoToken: () => lastUndo?.token ?? null,
+      dropUndo: () => { lastUndo = null },
       tidy,
       paste,
       clean: cleanUp,
@@ -2533,7 +2767,7 @@ const routesStandIn = (): ReceiverRoutes[] | undefined => {
 }
 
 // Whether replacing this running server will listen on a different port, so the old page may stay open briefly to report the move (#1335).
-const replacementMove = (running: Running): boolean => !args.includes('--port') || parseServePort(flag('--port')) !== running.port
+const replacementMove = (running: Running): boolean => !hasFlag('--port') || parseServePort(flag('--port')) !== running.port
 
 // The page at that address is asked to close, and whether it agreed is answered. It refuses while
 // a reply is on its way (and then stops by itself once idle). Its file goes only when it agreed,
@@ -2596,7 +2830,7 @@ const runningPage = async (isStarting = false, isReplacing = false, replaced?: {
   const requestedStale = staleTimeoutMs()
   // Send to Codex (#318): a plain command keeps a page whether its receiver is on or off, so `/agent-board` never ends a page the
   // person turned it off for; `--codex-send` asks for a page with it on, `--no-codex-send` for one with it off.
-  if (answer !== null && answer !== 'silent' && typeof answer.path === 'string' && board(answer.path) === board(path) && answer.built === built() && (isStopping || ((!args.includes('--port') || parseServePort(flag('--port')) === running.port) && (answer.lang === undefined || answer.lang === defaultLang()) && (answer.dataDirectory === undefined || (typeof answer.dataDirectory === 'string' && board(answer.dataDirectory) === board(settingsDataDir()))) && answer.allowResume === args.includes('--allow-resume') && (args.includes('--no-codex-send') ? answer.codexSend === false : !args.includes('--codex-send') || answer.codexSend === true) && (flag('--messages-dir') === undefined || answer.messagesDirectory === messagesDirectory()) && (answer.staleMs === undefined || answer.staleMs === requestedStale)))) return { page: running, isKept: false, idleMs: typeof answer.idleMs === 'number' && Number.isFinite(answer.idleMs) && answer.idleMs >= 0 ? answer.idleMs : undefined }
+  if (answer !== null && answer !== 'silent' && typeof answer.path === 'string' && board(answer.path) === board(path) && answer.built === built() && (isStopping || ((!hasFlag('--port') || parseServePort(flag('--port')) === running.port) && (answer.lang === undefined || answer.lang === defaultLang()) && (answer.dataDirectory === undefined || (typeof answer.dataDirectory === 'string' && board(answer.dataDirectory) === board(settingsDataDir()))) && answer.allowResume === hasFlag('--allow-resume') && (hasFlag('--no-codex-send') ? answer.codexSend === false : !hasFlag('--codex-send') || answer.codexSend === true) && (flag('--messages-dir') === undefined || answer.messagesDirectory === messagesDirectory()) && (answer.staleMs === undefined || answer.staleMs === requestedStale)))) return { page: running, isKept: false, idleMs: typeof answer.idleMs === 'number' && Number.isFinite(answer.idleMs) && answer.idleMs >= 0 ? answer.idleMs : undefined }
   if (await stays(running, serveFile(), isReplacing && replacementMove(running))) return { page: running, isKept: true }
   if (replaced !== undefined && answer !== null && answer !== 'silent' && answer.noCodexSend === true) replaced.isCodexSendOff = true
   return null
@@ -2719,7 +2953,7 @@ const ensureServer = async (failure?: ServeFailure): Promise<RunningServer | nul
     }
     throw runtimeFolderFailure()
   }
-  if (args.includes('--port')) {
+  if (hasFlag('--port')) {
     const requestedPort = parseServePort(flag('--port'))
     if (requestedPort === null) {
       if (failure !== undefined) failure.invalidPort = flag('--port') ?? ''
@@ -2736,7 +2970,7 @@ const ensureServer = async (failure?: ServeFailure): Promise<RunningServer | nul
   // receiver back on (#318). It is this launch's own, so a long-running command (`--watch`) never carries it to a later
   // launch. A page of a build before #318 does not report `noCodexSend`, so its replacement has the receiver on.
   const replaced = { isCodexSendOff: false }
-  const codexSwitch = (): string[] => (args.includes('--no-codex-send') || (replaced.isCodexSendOff && !args.includes('--codex-send')) ? ['--no-codex-send'] : [])
+  const codexSwitch = (): string[] => (hasFlag('--no-codex-send') || (replaced.isCodexSendOff && !hasFlag('--codex-send')) ? ['--no-codex-send'] : [])
   const found = await runningPage(false, true, replaced)
   if (found !== null) {
     await refreshServerPackage(found.page.url)
@@ -2746,8 +2980,8 @@ const ensureServer = async (failure?: ServeFailure): Promise<RunningServer | nul
     const value = flag(name)
     return value === undefined ? [] : [name, value]
   })
-  if (args.includes('--allow-resume')) rest.push('--allow-resume')
-  if (args.includes('--codex-send')) rest.push('--codex-send')
+  if (hasFlag('--allow-resume')) rest.push('--allow-resume')
+  if (hasFlag('--codex-send')) rest.push('--codex-send')
   // The child runs with cwd set to the board's folder, so a relative path would resolve
   // against the board's folder instead of this command's folder. Pass the board and the
   // messages folder the parent resolved, as absolute paths, so the child serves the same
@@ -3010,7 +3244,7 @@ const isSshHere = (): boolean => Boolean(process.env.SSH_CONNECTION || process.e
 
 // A window may be started here unless the person asked for none, or the terminal is remote: over
 // SSH a window would open on the other computer, not in front of the person.
-const mayLaunchHere = (): boolean => !args.includes('--no-open') && !isSshHere()
+const mayLaunchHere = (): boolean => !hasFlag('--no-open') && !isSshHere()
 
 const openBoard = async (mayLaunch: boolean): Promise<OpenResult> => {
   const failure: ServeFailure = {}
@@ -3074,7 +3308,7 @@ const serveBoard = async (): Promise<void> => {
   }
   // The phone's address does not depend on a local link: an older page still hands it over. A busy
   // board hands out nothing, so the person runs the command again in a moment.
-  if (args.includes('--lan') && opened.server !== null && !(opened.kind === 'refused' && opened.isBusy)) await showLan(opened.server.url)
+  if (hasFlag('--lan') && opened.server !== null && !(opened.kind === 'refused' && opened.isBusy)) await showLan(opened.server.url)
 }
 
 // The terminal board's `o`: one line, so no two addresses run together on its screen.
@@ -3105,7 +3339,7 @@ const openPageSurface = async (): Promise<void> => {
   }
   // `--lan` without `--serve`: the phone's address follows, whatever happened here (#868), unless
   // the board said busy.
-  if (args.includes('--lan') && opened.server !== null && !(opened.kind === 'refused' && opened.isBusy)) await showLan(opened.server.url)
+  if (hasFlag('--lan') && opened.server !== null && !(opened.kind === 'refused' && opened.isBusy)) await showLan(opened.server.url)
 }
 
 const stopBoard = async (): Promise<void> => {
@@ -3236,18 +3470,13 @@ const boardJson = (days?: number, projectFilter?: string) => {
         if (t) archiveTexts.push(t)
       }
     }
-    finished = collectFinished(source, journalTexts, archiveTexts, days, now, projectFilter, home, isWin)
+    finished = collectFinished(source, journalTexts, archiveTexts, days, now, projectFilter, home, isWin, { staleMs: staleTimeoutMs(), gone: goneBlocksOf(parseProgress(source)), seen: lastSeen })
   }
   return boardDocument(current, updates, doneToday(journalToday(now), now, s), s, home, isWin, now, group, finished, queuedMessaging())
 }
 const json = (): void => {
   try {
-    const daysIndex = args.indexOf('--days')
-    let days: number | undefined
-    if (daysIndex !== -1) {
-      const nextArg = args[daysIndex + 1]
-      days = (nextArg === undefined || nextArg.startsWith('--')) ? 7 : Number(nextArg)
-    }
+    const days = hasFlag('--days') ? Number(flag('--days') ?? '7') : undefined
     const project = flag('--project')
     process.stdout.write(`${JSON.stringify(boardJson(days, project))}\n`)
   } catch (error) { jsonFailure(error) }
@@ -3263,7 +3492,7 @@ const runWatchTerminal = async (): Promise<void> => {
     const server = await ensureServer(failure)
     sshHint = `\n${mutedLine(server !== null ? s.serveSshForwardKey(server.port, sshTargetOf(process.env)) : serveFailureNote(failure), options())}\n`
   }
-  let state: BoardState = { ...emptyBoardState, seen: {}, isIdleOpen: args.includes('--all') }
+  let state: BoardState = { ...emptyBoardState, seen: {}, isIdleOpen: hasFlag('--all') }
   // What is on the screen now: a redraw that would show the same writes nothing.
   let drawn: string | null = null
   const paintScreen = (text: string, focus: readonly [number, number] | null = null): void => {
@@ -3340,42 +3569,414 @@ const runWatchTerminal = async (): Promise<void> => {
   void refreshRoutes().then(isChanged => { if (isChanged) draw() })
 }
 
+const samePathKey = (a: string, b: string): boolean =>
+  process.platform === 'win32' ? resolve(a).toLowerCase() === resolve(b).toLowerCase() : resolve(a) === resolve(b)
+
+const hasLiveStoreLock = (root: string): boolean => {
+  try {
+    const pid = readFileSync(join(root, 'server.lock'), 'utf8').trim()
+    return /^[1-9][0-9]*$/.test(pid) && isRunning(Number(pid))
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+    return true
+  }
+}
+
+const runningStoreServer = async (root: string): Promise<string | null> => {
+  if (!hasLiveStoreLock(root)) return null
+  const name = addressFileName(board(path))
+  const runtime = process.env.XDG_RUNTIME_DIR
+  let folder: string
+  try {
+    folder = process.platform === 'win32'
+      ? unprotectedRuntimeFolder(runtime ? join(runtime, 'agent-board') : join(homedir(), '.cache', 'agent-board'))
+      : (runtime && isOwnFolder(runtime) ? runtime : join(homedir(), '.cache', 'agent-board'))
+  } catch {
+    return null
+  }
+  const running = readRunning(join(folder, name))
+  if (running === null) return null
+  const answer = await ping(running, 1000)
+  if (answer === null || answer === 'silent' || typeof answer.messagesDirectory !== 'string') return null
+  return samePathKey(answer.messagesDirectory, root) ? running.url : null
+}
+
+const checkMessageDirSafe = (root: string): void => {
+  try {
+    const info = lstatSync(root)
+    if (info.isSymbolicLink() || !info.isDirectory()) throw new Error('UNSAFE_MESSAGE_DIRECTORY')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+}
+
+const ensurePrivateMessageFolder = (root: string): void => {
+  checkMessageDirSafe(root)
+  const isDefault = flag('--messages-dir') === undefined
+  const isCreated = mkdirSync(root, { recursive: true, mode: 0o700 }) !== undefined
+  try {
+    const info = lstatSync(root)
+    if (info.isSymbolicLink() || !info.isDirectory()) throw new Error('UNSAFE_MESSAGE_DIRECTORY')
+    if (process.platform === 'win32' && (isCreated || isDefault)) {
+      try {
+        privateFolder(root, !isCreated)
+      } catch (error) {
+        throw new Error(isTimeout(error) ? 'ACL_CHECK_TIMEOUT' : 'MESSAGE_STORE_ACL', { cause: error })
+      }
+    }
+  } catch (error) {
+    if (isDefault && isCreated) try { rmdirSync(root) } catch {}
+    throw error
+  }
+}
+
+const readMessageState = (root: string, now: number): MessageState => {
+  checkMessageDirSafe(root)
+  const file = join(root, 'messages.json')
+  const found = readSettings(file)
+  if (found.kind === 'missing') return { messages: [], mailboxes: [] }
+  if (found.kind !== 'ok') throw new Error('UNSAFE_MESSAGE_FILE')
+  return expireMailboxes(parseMessageStore(found.text, now), now)
+}
+
+const replaceMessageFile = (from: string, to: string): void => {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      renameSync(from, to)
+      return
+    } catch (error) {
+      const code = String((error as NodeJS.ErrnoException | null)?.code ?? '')
+      if (attempt >= 4 || !['EPERM', 'EBUSY', 'EAGAIN'].includes(code)) throw error
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25 * (attempt + 1))
+    }
+  }
+}
+
+const writeMessageState = (root: string, changed: MessageState, now: number, claim: ReturnType<typeof claimMessageStore>): void => {
+  const next = pruneMessages(changed, now)
+  claim.check(root)
+  const file = join(root, 'messages.json')
+  const temp = `${file}.${process.pid}.tmp`
+  try {
+    try { unlinkSync(temp) } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    }
+    writeFileSync(temp, JSON.stringify({ version: 2, ...storedMessageState(next) }), { mode: 0o600, flag: 'wx' })
+    replaceMessageFile(temp, file)
+  } finally {
+    try { unlinkSync(temp) } catch {}
+  }
+}
+
+type ConnectionMeta = { project: string; title: string; updated: number; folderDigest?: string }
+
+const connectionMeta = (projects: readonly ProgressProject[]): Map<string, ConnectionMeta> => {
+  const meta = new Map<string, ConnectionMeta>()
+  for (const project of projects) {
+    for (const task of project.tasks) {
+      if (task.auto === null) continue
+      const digest = task.auto.dir ? workspaceDigest(task.auto.dir) : undefined
+      const entry: ConnectionMeta = {
+        project: project.name || s.uncategorized,
+        title: task.title || s.unnamed,
+        updated: task.auto.updated,
+        ...(digest ? { folderDigest: digest } : {}),
+      }
+      meta.set(address(task.auto.agent, task.auto.session), entry)
+      if (task.auto.resume) meta.set(address(task.auto.agent, task.auto.resume), entry)
+    }
+  }
+  return meta
+}
+
+const mergedConnections = (connections: readonly Connection[], mailboxes: readonly Connection[], meta: ReadonlyMap<string, ConnectionMeta>, now: number): Connection[] => {
+  const byAddr = new Map<string, Connection>()
+  for (const box of mailboxes) {
+    if (box.expires <= now) continue
+    const digest = box.folderDigest ?? meta.get(address(box.agent, box.session))?.folderDigest
+    byAddr.set(address(box.agent, box.session), digest && !box.folderDigest ? { ...box, folderDigest: digest } : box)
+  }
+  for (const conn of connections) {
+    if (conn.expires <= now) continue
+    const prev = byAddr.get(address(conn.agent, conn.session))
+    const digest = conn.folderDigest ?? prev?.folderDigest ?? meta.get(address(conn.agent, conn.session))?.folderDigest
+    byAddr.set(address(conn.agent, conn.session), digest && !conn.folderDigest ? { ...conn, folderDigest: digest } : conn)
+  }
+  return [...byAddr.values()]
+}
+
+const targetCandidates = (connections: readonly Connection[], meta: ReadonlyMap<string, ConnectionMeta>, now: number): SendCandidate[] =>
+  connections
+    .filter(one => one.expires > now)
+    .map(connection => {
+      const info = meta.get(address(connection.agent, connection.session))
+      return { connection, project: info?.project ?? '', title: info?.title ?? '', ...(info ? { updated: info.updated } : {}) }
+    })
+
+const savedRecipient = (saved: Message, meta: ReadonlyMap<string, ConnectionMeta>, now: number): SendCandidate | null => {
+  const split = saved.to.indexOf(':')
+  if (split < 1 || split >= saved.to.length - 1) return null
+  const agent = saved.to.slice(0, split)
+  const session = saved.to.slice(split + 1)
+  const info = meta.get(saved.to)
+  return {
+    connection: {
+      id: saved.target,
+      agent,
+      session,
+      surface: saved.surface ?? 'CLI',
+      turn: saved.turn,
+      scope: 'mailbox',
+      expires: now + 60_000,
+      ...(info?.folderDigest ? { folderDigest: info.folderDigest } : {}),
+    },
+    project: info?.project ?? '',
+    title: info?.title ?? '',
+    ...(info ? { updated: info.updated } : {}),
+  }
+}
+
+const fetchHubTargets = async (serverUrl: string): Promise<{ connections: Connection[]; mailboxes: Connection[] } | null> => {
+  try {
+    const res = await fetch(`http://127.0.0.1:${new URL(serverUrl).port}/api/messages/targets`, {
+      method: 'POST',
+      headers: { 'x-board-token': tokenOf(serverUrl), 'content-type': 'application/json' },
+      body: '{}',
+      signal: AbortSignal.timeout(3000),
+    })
+    if (!res.ok) return null
+    const data = (await res.json()) as { connections?: unknown; mailboxes?: unknown }
+    return {
+      connections: Array.isArray(data.connections) ? (data.connections as Connection[]) : [],
+      mailboxes: Array.isArray(data.mailboxes) ? (data.mailboxes as Connection[]) : [],
+    }
+  } catch {
+    return null
+  }
+}
+
+const peerSendFailureNote = (code: string): string =>
+  code === 'HOP_LIMIT' ? s.cliSendHopLimit(HOP_LIMIT)
+    : code === 'PEER_PAUSED' ? s.cliSendPaused
+      : code === 'PAIR_BUDGET_EXHAUSTED' ? s.cliSendBudget
+        : code === 'TARGET_BUSY' || code === 'PAIR_BUSY' ? s.messagesBusy
+          : code === 'TEXT_REFUSED' ? s.messagesTextRefused
+            : code === 'CONTESTED' ? s.messagesContested
+              : code === 'WORKSPACE_MISMATCH' ? s.cliSendCrossProject
+                : ['OFFLINE', 'STALE_TURN', 'WORKSPACE_UNKNOWN'].includes(code) ? s.cliSendOffline
+                  : s.cliSendRefused(code)
+
+type PostActionResult = { kind: 'ok' } | { kind: 'refused'; code: string } | { kind: 'uncertain' }
+
+const postMessageAction = async (serverUrl: string, action: string, payload: Record<string, unknown>): Promise<PostActionResult> => {
+  try {
+    const res = await fetch(`http://127.0.0.1:${new URL(serverUrl).port}/api/messages/${action}`, {
+      method: 'POST',
+      headers: { 'x-board-token': tokenOf(serverUrl), 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(5000),
+    })
+    if (res.ok) return { kind: 'ok' }
+    const body = (await res.json().catch(() => ({}))) as { error?: unknown }
+    return { kind: 'refused', code: typeof body.error === 'string' && body.error !== '' ? body.error : `HTTP_${res.status}` }
+  } catch (error) {
+    const cause = (error as { cause?: { code?: unknown }; code?: unknown } | null)
+    const code = String(cause?.cause?.code ?? cause?.code ?? '')
+    if (code === 'ECONNREFUSED') return { kind: 'refused', code: 'OFFLINE' }
+    return { kind: 'uncertain' }
+  }
+}
+
+const scrubCli = (text: string): string => redact(text, homeOrNone(), process.platform === 'win32')
+
+const runCliSend = async (): Promise<void> => {
+  if (hasFlag('--id') && flag('--id') === undefined) {
+    process.stderr.write(`${s.boardUsage}\n`)
+    process.exitCode = 1
+    return
+  }
+  const { first: targetQuery, second: rawBody } = parsedCli.sendPair
+  if (targetQuery === undefined || targetQuery.trim() === '' || rawBody === undefined || rawBody.trim() === '') {
+    process.stderr.write(`${s.cliSendMissingTarget}\n`)
+    process.exitCode = 1
+    return
+  }
+  const rawId = flag('--id')
+  let id: string
+  try {
+    id = rawId === undefined ? randomBytes(16).toString('hex') : messageId(rawId)
+  } catch {
+    process.stderr.write(`${s.boardUsage}\n`)
+    process.exitCode = 1
+    return
+  }
+  const now = Date.now()
+  const root = messagesDirectory()
+  const isCrossProject = hasFlag('--cross-project')
+  const serverUrl = await runningStoreServer(root)
+  const hubTargets = serverUrl === null ? null : await fetchHubTargets(serverUrl)
+  const projects = parseProgress(read(path))
+  const meta = connectionMeta(projects)
+  let claim: ReturnType<typeof claimMessageStore> | undefined
+  try {
+    let state = readMessageState(root, now)
+    if (serverUrl === null && existsSync(root)) {
+      ensurePrivateMessageFolder(root)
+      claim = claimMessageStore(root)
+      state = readMessageState(root, now)
+    }
+    const liveConnections = hubTargets?.connections ?? []
+    const liveMailboxes = hubTargets?.mailboxes ?? state.mailboxes ?? []
+    const pool = mergedConnections(liveConnections, liveMailboxes, meta, now)
+    // The hub cannot tell who runs this command, so a send from here is always unverified, whatever the environment holds (#1776).
+    const senderDigest = (): string | undefined => workspaceDigest(process.cwd())
+    const text = rawBody.trim()
+    const sendViaHub = async (candidate: SendCandidate): Promise<void> => {
+      const sent = await postMessageAction(serverUrl!, 'peer-send', {
+        agent: candidate.connection.agent,
+        session: candidate.connection.session,
+        text,
+        id,
+        from: 'unverified',
+        folderDigest: senderDigest() ?? '',
+        ...(isCrossProject ? { crossProject: true } : {}),
+      })
+      if (sent.kind === 'uncertain') {
+        process.stderr.write(`${s.cliSendUncertain(id)}\n`)
+        process.exitCode = 1
+        return
+      }
+      if (sent.kind === 'refused') {
+        process.stderr.write(`${peerSendFailureNote(sent.code)}\n`)
+        process.exitCode = 1
+        return
+      }
+      process.stdout.write(`${s.cliSendSent(formatSendCandidate(candidate, now, s, scrubCli))}\n`)
+    }
+    const saved = rawId === undefined ? undefined : state.messages.find(one => one.id === id)
+    if (saved !== undefined) {
+      const candidate = savedRecipient(saved, meta, now)
+      if (candidate === null || resolveSendTarget(targetQuery, [candidate], now, s).kind !== 'unique') throw new Error('ID_CONFLICT')
+      if (serverUrl !== null) {
+        await sendViaHub(candidate)
+        return
+      }
+      if (hasLiveStoreLock(root)) throw new Error('MESSAGE_STORE_IN_USE')
+      queueMessage(state, { id, target: saved.target, turn: saved.turn, text }, 'unverified', undefined, now)
+      process.stdout.write(`${s.cliSendSent(formatSendCandidate(candidate, now, s, scrubCli))}\n`)
+      return
+    }
+    const resolution = resolveSendTarget(targetQuery, targetCandidates(pool, meta, now), now, s)
+    if (resolution.kind === 'none') {
+      process.stderr.write(`${s.cliSendOffline}\n`)
+      process.exitCode = 1
+      return
+    }
+    if (resolution.kind === 'ambiguous') {
+      const lines = resolution.candidates.map(one => `  ${formatSendCandidate(one, now, s, scrubCli)}`)
+      process.stderr.write(`${s.cliSendAmbiguous(targetQuery)}\n${lines.join('\n')}\n`)
+      process.exitCode = 1
+      return
+    }
+    const target = resolution.candidate.connection
+    if (!isSameWorkspaceAllowed(senderDigest(), target.folderDigest, isCrossProject)) {
+      process.stderr.write(`${s.cliSendCrossProject}\n`)
+      process.exitCode = 1
+      return
+    }
+    if (serverUrl !== null) {
+      await sendViaHub(resolution.candidate)
+      return
+    }
+    if (claim === undefined) {
+      ensurePrivateMessageFolder(root)
+      claim = claimMessageStore(root)
+      state = readMessageState(root, now)
+    }
+    const existing = state.messages.find(one => one.id === id)
+    if (existing && existing.to !== address(target.agent, target.session)) throw new Error('ID_CONFLICT')
+    const liveTarget = (state.mailboxes ?? []).find(box => box.id === target.id && box.expires > now)
+    if (!existing && !liveTarget) {
+      process.stderr.write(`${s.cliSendOffline}\n`)
+      process.exitCode = 1
+      return
+    }
+    if (hasLiveStoreLock(root)) throw new Error('MESSAGE_STORE_IN_USE')
+    const deliveryTarget: Connection = liveTarget ?? {
+      id: existing!.target,
+      agent: target.agent,
+      session: target.session,
+      surface: existing!.surface ?? 'CLI',
+      turn: existing!.turn,
+      scope: 'mailbox',
+      expires: now + 60_000,
+    }
+    const queued = queueMessage(state, { id, target: existing?.target ?? deliveryTarget.id, turn: existing?.turn ?? deliveryTarget.turn, text }, 'unverified', deliveryTarget, now, 'local', randomBytes(16).toString('hex'))
+    writeMessageState(root, queued.state, now, claim)
+    process.stdout.write(`${s.cliSendSent(formatSendCandidate(resolution.candidate, now, s, scrubCli))}\n`)
+  } catch (error) {
+    const code = error instanceof Error ? error.message : 'UNKNOWN'
+    process.stderr.write(`${peerSendFailureNote(code)}\n`)
+    process.exitCode = 1
+  } finally {
+    try { claim?.release() } catch {}
+  }
+}
+
+// The options that name a file, folder or project, and of those the ones the setup, removal and hook commands read themselves.
+const PATH_FLAGS: readonly string[] = ['--codex-bin', '--codex-dir', '--cwd', '--data-dir', '--deepseek-dir', '--grok-dir', '--hermes-dir', '--home', '--messages-dir', '--openclaw-dir', '--opencode-dir', '--progress-file', '--project', '--ready-file']
+const LOCAL_PATH_FLAGS: readonly string[] = ['--codex-bin', '--codex-dir', '--data-dir', '--deepseek-dir', '--grok-dir', '--hermes-dir', '--home', '--openclaw-dir', '--opencode-dir', '--progress-file']
+const LOCAL_MODES: readonly string[] = ['--recover-hooks', '--codex-setup', '--codex-doctor', '--codex-version', '--codex-remove', '--remove', '--codex-trust', '--hermes-trust', '--codex-report', '--report', '--codex-event', '--agent-status', '--plan-event', '--mailbox']
 const run = async (): Promise<void> => {
-  const badFlag = unknownFlag(args)
+  const badFlag = parsedCli.unknown
   if (badFlag !== undefined) {
     process.stderr.write(`${s.boardUnknownFlag(badFlag)}\n`)
     process.exitCode = 2
     return
   }
-  if (args.includes('--version') || args.includes('-v')) {
+  // A file, folder or project option followed by another option, or by nothing, at any of its places, has no value: the
+  // board stops with its usage line. It never falls back to the default board or folder, which a command such as --tidy
+  // would then rewrite (#1776 review). Setup, removal and hook commands read their own folders and name the missing value
+  // in their own words when an option's first place has none (MISSING_ARGUMENT), so those cases are left to them, but
+  // only when the command reaches them: --json, --mcp, --send, --status and --legacy-connect-request run first and
+  // would read the default board (#1776 review).
+  const isLocalMode = hasAnyFlag(LOCAL_MODES) && !isJsonBoard && !hasAnyFlag(['--mcp', '--send', '--status', '--legacy-connect-request'])
+  if (PATH_FLAGS.some(name => parsedCli.valueless.has(name) && !(isLocalMode && LOCAL_PATH_FLAGS.includes(name) && parsedCli.firstValueless.has(name)))) {
+    process.stderr.write(`${s.boardUsage}\n`)
+    process.exitCode = 1
+    return
+  }
+  if (hasAnyFlag(['--version', '-v'])) {
     process.stdout.write(`agent-board ${boardVersion}\n`)
     return
   }
-  if (args.includes('--days')) {
-    const daysIndex = args.indexOf('--days')
-    const nextArg = args[daysIndex + 1]
-    let isValid = true
-    if (nextArg !== undefined && !nextArg.startsWith('--')) {
-      if (!/^\d+$/.test(nextArg) || Number(nextArg) < 1 || Number(nextArg) > 90) {
-        isValid = false
-      }
-    }
-    if (!isValid) {
+  if (hasFlag('--days')) {
+    const nextArg = flag('--days')
+    if (nextArg !== undefined && (!/^\d+$/.test(nextArg) || Number(nextArg) < 1 || Number(nextArg) > 90)) {
       process.exitCode = 1
       process.stderr.write(`${s.boardUsage}\n`)
       return
     }
+  }
+  if (hasFlag('--id') && flag('--id') === undefined && !hasFlag('--mailbox')) {
+    process.stderr.write(`${s.boardUsage}\n`)
+    process.exitCode = 1
+    return
   }
   // Setup keeps its own --json protocol; a board read wins over every action flag.
   if (isJsonBoard) {
     json()
     return
   }
-  if (args.includes('--mcp')) {
+  if (hasFlag('--mcp')) {
     await runMcp({ directory: messagesDirectory(), cwd: process.cwd(), version: boardVersion, s, document: () => { try { return boardJson() } catch (error) { return jsonFailureDocument(error) } } })
     return
   }
-  if (args.includes('--status')) {
+  if (hasFlag('--send')) {
+    await runCliSend()
+    return
+  }
+  if (hasFlag('--status')) {
     const safeSidecar = (file: string): string => {
       try {
         const text = readFileSync(file, 'utf8')
@@ -3421,23 +4022,23 @@ const run = async (): Promise<void> => {
     return
   }
   if (await runCodexLocal(args, path, s)) return
-  if ((args.includes('--help') || args.includes('-h')) && !args.includes('--chat')) {
-    process.stdout.write(args.includes('all') ? `${s.boardUsageAll}\n` : `${s.boardUsage}\n`)
-  } else if (args[0] === 'stop' || args.includes('--stop')) {
+  if (hasAnyFlag(['--help', '-h']) && !hasFlag('--chat')) {
+    process.stdout.write(parsedCli.positionals.includes('all') ? `${s.boardUsageAll}\n` : `${s.boardUsage}\n`)
+  } else if (parsedCli.positionals[0] === 'stop' || hasFlag('--stop')) {
     await stopBoard()
-  } else if (args.includes('--serve-child')) {
+  } else if (hasFlag('--serve-child')) {
     dropServerMemoryEnv(process.env)
     serveChild()
-  } else if (args.includes('--chat')) {
+  } else if (hasFlag('--chat')) {
     // Before the flags that serve, open or write: a chat reply never starts a page.
     chat()
-  } else if (args.includes('--tidy')) {
+  } else if (hasFlag('--tidy')) {
     if (!runBulkTidy()) process.stdout.write(`${tidy(false)}\n`)
-  } else if (args.includes('--serve')) {
+  } else if (hasFlag('--serve')) {
     await serveBoard()
-  } else if (args.includes('--html')) {
+  } else if (hasFlag('--html')) {
     await openPageSurface()
-  } else if (args.includes('--print')) {
+  } else if (hasFlag('--print')) {
     // The explicit read-only print retains the questions and journal the old chat view showed.
     const at = Date.now()
     process.stdout.write(boardText(view(undefined, at), pending(), s, { ...options(), isQuestionsOpen: true }, doneToday(journalToday(at), at, s)))
@@ -3461,7 +4062,7 @@ const run = async (): Promise<void> => {
       }
     }
     process.stdout.write(screen(pin(state)))
-  } else if (args.includes('--watch') && process.stdout.isTTY !== true) {
+  } else if (hasFlag('--watch') && process.stdout.isTTY !== true) {
     // Into a pipe or a log: the board once, as plain text with no control codes (FORCE_COLOR
     // still paints it, for `| less -R`).
     try {
@@ -3469,9 +4070,9 @@ const run = async (): Promise<void> => {
     } catch (error) {
       process.stdout.write(`${failureNote(error)}\n`)
     }
-  } else if (args.includes('--watch') && process.stdin.isTTY) {
+  } else if (hasFlag('--watch') && process.stdin.isTTY) {
     await runWatchTerminal()
-  } else if (args.includes('--watch')) {
+  } else if (hasFlag('--watch')) {
     // A terminal to draw on with no keys to read (an agent's tool): it only redraws.
     let drawn: string | null = null
     const tick = () => {
@@ -3492,7 +4093,7 @@ const run = async (): Promise<void> => {
     setInterval(tick, 2000)
   } else {
     // `--lan` is for a phone, which only the page serves, so it picks the page everywhere.
-    const surface = args.includes('--lan') ? 'page' : pickSurface({ env: process.env, isTty: Boolean(process.stdout.isTTY && process.stdin.isTTY), platform: process.platform })
+    const surface = hasFlag('--lan') ? 'page' : pickSurface({ env: process.env, isTty: Boolean(process.stdout.isTTY && process.stdin.isTTY), platform: process.platform })
     if (surface === 'page') {
       await openPageSurface()
     } else if (surface === 'terminal' && process.stdin.isTTY && typeof process.stdin.setRawMode === 'function') {
@@ -3508,35 +4109,35 @@ try {
 } catch (error) {
   if (isJsonBoard) {
     jsonFailure(error)
-  } else if (args.includes('--mcp')) {
+  } else if (hasFlag('--mcp')) {
     process.exitCode = 1
     process.stderr.write('MCP_START_FAILED\n')
   } else if (error instanceof RuntimeFolderTimeoutError) {
     process.exitCode = 1
-    if (args.includes('--serve-child')) serveChildError(`${s.serveRuntimeCheckTimeout}\n`)
+    if (hasFlag('--serve-child')) serveChildError(`${s.serveRuntimeCheckTimeout}\n`)
     else process.stdout.write(`${s.serveRuntimeCheckTimeout}\n`)
   } else if (error instanceof RuntimeFolderError) {
     process.exitCode = 1
     const message = `${error instanceof RuntimeFolderDeniedError ? s.serveRuntimeDenied : s.serveRuntimePrivate}\n`
-    if (args.includes('--serve-child')) serveChildError(message)
+    if (hasFlag('--serve-child')) serveChildError(message)
     else process.stdout.write(message)
   } else if (flag('--legacy-connect-request') !== undefined && typeof (globalThis as { AGENT_BOARD_WORKER_SOURCE?: unknown }).AGENT_BOARD_WORKER_SOURCE === 'string') {
     // The verified worker wrapper bounds data-URL errors and owns stage cleanup.
     throw error
-  } else if (args.some(arg => ['--codex-event', '--agent-status', '--codex-report', '--report', '--plan-event'].includes(arg))) {
+  } else if (hasAnyFlag(['--codex-event', '--agent-status', '--codex-report', '--report', '--plan-event'])) {
     // A plan mirror is a host's decision hook: it never fails the host, and says why on stderr only.
-    process.exitCode = args.includes('--plan-event') ? 0 : 1
+    process.exitCode = hasFlag('--plan-event') ? 0 : 1
     const raw = String((error as { code?: string })?.code ?? (error instanceof Error ? error.message : 'UNKNOWN'))
     const reason = /^[A-Z][A-Z0-9_]{0,63}$/.test(raw) ? raw : 'UNKNOWN'
     // A plan mirror's stderr only feeds the hook log, so it always names its code (#962 review).
-    process.stderr.write(`${args.includes('--plan-event') ? s.reporterFailed(reason) : reason === 'UNBOUND_REPORT' ? s.codexReportUnbound : reason === 'LOCK_DENIED' ? s.reporterLockDenied : reason === 'INCOMPLETE_PROGRESS_TAIL' ? s.tailRepairFailed : s.reporterFailed(reason)}\n`)
+    process.stderr.write(`${hasFlag('--plan-event') ? s.reporterFailed(reason) : reason === 'UNBOUND_REPORT' ? s.codexReportUnbound : reason === 'LOCK_DENIED' ? s.reporterLockDenied : reason === 'INCOMPLETE_PROGRESS_TAIL' ? s.tailRepairFailed : s.reporterFailed(reason)}\n`)
     const step = (error as { step?: unknown })?.step
-    if (reason === 'INVALID_STEP' && typeof step === 'string' && args.some(arg => ['--codex-report', '--report'].includes(arg))) {
+    if (reason === 'INVALID_STEP' && typeof step === 'string' && hasAnyFlag(['--codex-report', '--report'])) {
       process.stderr.write(`AGENT_BOARD_DETAIL ${JSON.stringify(s.reporterInvalidStep(step))}\n`)
     }
-  } else if (args.some(arg => ['--codex-setup', '--codex-doctor', '--codex-remove', '--remove', '--codex-trust', '--hermes-trust'].includes(arg))) {
+  } else if (hasAnyFlag(['--codex-setup', '--codex-doctor', '--codex-version', '--codex-remove', '--remove', '--codex-trust', '--hermes-trust'])) {
     process.exitCode = 1
     const failure = setupFailure(error, flag('--agent') ?? 'codex', s)
-    process.stderr.write(`${args.includes('--json') ? JSON.stringify({ error: failure }) : failure.message}\n`)
+    process.stderr.write(`${hasFlag('--json') ? JSON.stringify({ error: failure }) : failure.message}\n`)
   } else failureNote(error)
 }

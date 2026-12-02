@@ -159,6 +159,9 @@ export type ProcessResult = {
   spawnErrorCode: string | null
   spawnErrorMessage: string | null
   stdout: string
+  // The first part of the output, kept as well: a reply that puts its ACK line first and then runs past the part kept at the
+  // end still shows that line here (#2039).
+  stdoutHead: string
   stderr: string
   // The kept output is its last part only: whether anything but blanks was ever printed, and whether the error output
   // was longer than the part kept, so a check that needs all of it can tell (#557).
@@ -178,6 +181,7 @@ export const runBackgroundProcess = (
     const killWaitMs = options.killWaitMs ?? KILL_RESUME_WAIT
     const spawnProcess = options.spawnProcess ?? spawn
     let out = ''
+    let head = ''
     let err = ''
     let hasStdout = false
     let isStderrCut = false
@@ -186,11 +190,11 @@ export const runBackgroundProcess = (
     let isTimedOut = false
     let isDone = false
     let isStarted = false
-    const finish = (partial: Omit<ProcessResult, 'stdout' | 'stderr' | 'hasStdout' | 'isStderrCut' | 'isOutputOpen'>): void => {
+    const finish = (partial: Omit<ProcessResult, 'stdout' | 'stdoutHead' | 'stderr' | 'hasStdout' | 'isStderrCut' | 'isOutputOpen'>): void => {
       if (isDone) return
       isDone = true
       if (timer !== undefined) clearTimeout(timer)
-      resolve({ ...partial, stdout: out, stderr: err, hasStdout, isStderrCut, isOutputOpen })
+      resolve({ ...partial, stdout: out, stdoutHead: head, stderr: err, hasStdout, isStderrCut, isOutputOpen })
     }
     // The current folder is never searched for a program a shell or script starts by name.
     const spawnOptions = {
@@ -217,6 +221,7 @@ export const runBackgroundProcess = (
     child.stdout?.on('data', (chunk: Buffer) => {
       const text = chunk.toString('utf8')
       if (text.trim() !== '') hasStdout = true
+      if (head.length < 8000) head = (head + text).slice(0, 8000)
       out = (out + text).slice(-8000)
     })
     child.stderr?.on('data', (chunk: Buffer) => {
@@ -434,7 +439,7 @@ export const runBackgroundResume = async (
   }
   const sessionKey = address(target.agent, target.conversation)
   if (context.isTurnRunning === true || context.state === 'working' || context.activeTurns?.has(sessionKey) === true) {
-    return finishPreStart('TURN_IN_PROGRESS', s.serveSendBusy(label))
+    return finishPreStart('TURN_IN_PROGRESS', s.serveSendBusy)
   }
   if (context.state === undefined) {
     return finishPreStart('STATE_UNKNOWN', s.serveLineStateUnknown)
@@ -503,7 +508,7 @@ export const runBackgroundResume = async (
     }
     const receipt: BackgroundResumeReceipt = { id: context.message.id, nonce, started: true, status: 'acknowledged', ack: parsed.ack, reply: parsed.reply, receiptReply: parsed.receiptReply, error: '' }
     await context.recordReceipt?.(receipt)
-    const doneLine = s.serveReopenDone(label)
+    const doneLine = s.serveReopenDone
     return { ...receipt, ok: true, note: parsed.reply ? `${doneLine} · ${parsed.reply}` : doneLine }
   } finally {
     context.activeTurns?.delete(sessionKey)

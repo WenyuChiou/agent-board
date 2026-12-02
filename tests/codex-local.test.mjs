@@ -17,6 +17,7 @@ import { reporterPs1, reporterSh } from '../hooks/hook-reporters.ts'
 import { deliveryText } from '../hooks/messaging.ts'
 import { EN } from '../hooks/strings-en.ts'
 import { ZH_TW } from '../hooks/i18n.ts'
+import { ZH_CN } from '../hooks/strings-zh-cn.ts'
 import { HOOK_INPUT_TIMEOUT, REPORT_TOOL_REPLY, hookBootstrap, hookGuardSource, hookWorker } from '../hooks/hook-safety.ts'
 import { classifierDiagnostic, observeClassifier } from './fixtures/classifier-diagnostic.mjs'
 import { RELEASE_0_20_5 } from './fixtures/released.ts'
@@ -864,6 +865,234 @@ test('turn-start hooks deliver queued mailbox messages for Codex, Antigravity, G
   }
 }))
 
+// The installed hook worker in front of the bundled board script, as a host runs a hook (#1886). `preload` is CommonJS code
+// that runs first in every process the hook starts; it tells them apart with `isWorker`, `isScript` (the board script's hook
+// run) and `isAccept` (the board script run again to accept), and may leave what it saw in `probe`. `store` is messages.json.
+const hookedBoard = f => {
+  const script = join(f.home, 'hooked-board.mjs'), worker = join(f.home, 'agent-board-hook.mjs')
+  if (!existsSync(worker)) {
+    f.save(script, `globalThis.AGENT_BOARD = ${JSON.stringify({ hookVersion: 1, path: f.progress, codexRoot: f.root, lang: 'en' })}\n${readFileSync(f.script, 'utf8')}`)
+    f.save(worker, hookWorker(f.home, script, 'const isBoardRequest = () => false; const isDeliveryRequest = () => false', f.root))
+    holdAutomaticRecovery(f)
+  }
+  return { script, worker }
+}
+const hookProbe = f => join(f.home, 'hook-probe.json')
+const hookArgs = (f, agent, event) => ['--home', f.home, '--data-dir', f.root, '--progress-file', f.progress, '--agent', agent,
+  ...(['codex', 'cursor'].includes(agent) ? ['--codex-event'] : ['--agent-status', '--state', event === 'Stop' ? 'waiting' : 'working']), ...(agent === 'antigravity' ? ['--event', event] : [])]
+const hookInput = (event, extra) => JSON.stringify({ session_id: session, conversation_id: session, conversationId: session, hook_event_name: event, turn_id: 'mailbox-turn', generation_id: 'mailbox-turn', ...extra })
+const workerHook = (f, agent, event, extra = {}, { preload = '', deadline } = {}) => {
+  const { script, worker } = hookedBoard(f)
+  const file = join(f.home, 'hook-preload.cjs')
+  f.save(file, `const path = require('node:path'), fs = require('node:fs')
+const same = (a, b) => typeof a === 'string' && path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase()
+const isWorker = same(process.argv[1], ${JSON.stringify(worker)})
+const isAccept = same(process.argv[1], ${JSON.stringify(script)}) && process.argv.includes('--mailbox')
+const isScript = same(process.argv[1], ${JSON.stringify(script)}) && !isAccept
+const probe = ${JSON.stringify(hookProbe(f))}, store = ${JSON.stringify(join(f.directory, 'messages.json'))}
+${preload}
+`)
+  return spawnSync(process.execPath, [worker, '--hook-version', '1', '--hook-event', event, ...(deadline === undefined ? [] : ['--hook-deadline', String(deadline)]), ...hookArgs(f, agent, event)], {
+    cwd: f.home, env: { ...f.env, NODE_OPTIONS: `--require ${JSON.stringify(file)}` }, input: hookInput(event, extra), encoding: 'utf8', windowsHide: true, timeout: 20000,
+  })
+}
+// A hook may find the store busy and take nothing, once (#902); the next hook then takes the message.
+const workerTurn = (f, agent, event, extra, options, id = 'hook-mailbox-message') => {
+  const status = () => f.state().messages.find(one => one.id === id).status
+  const result = workerHook(f, agent, event, extra, options)
+  return status() === 'queued' ? workerHook(f, agent, event, extra, options) : result
+}
+const hookErrors = f => { try { return readFileSync(join(f.home, '.agent-board', 'hook-errors.log'), 'utf8') } catch { return '' } }
+
+test('the hook worker accepts a turn-start hand-over only after its own write to the agent succeeds, and a second hook meanwhile is handed nothing', async () => mailboxFixture(async f => {
+  f.seed('codex')
+  // At the worker's write, the board must not say Delivered yet; a second hook that runs then must find nothing to take.
+  const second = JSON.stringify([f.script, ...hookArgs(f, 'codex', 'UserPromptSubmit')])
+  const result = workerTurn(f, 'codex', 'UserPromptSubmit', {}, { preload: `if (isWorker) {
+  const write = process.stdout.write.bind(process.stdout)
+  process.stdout.write = (chunk, ...rest) => {
+    if (String(chunk).includes('Synthetic mailbox payload')) {
+      const status = JSON.parse(fs.readFileSync(store, 'utf8')).messages[0].status
+      const env = { ...process.env }
+      delete env.NODE_OPTIONS
+      const again = require('node:child_process').spawnSync(process.execPath, ${second}, { input: ${JSON.stringify(hookInput('UserPromptSubmit', {}))}, env, encoding: 'utf8', windowsHide: true })
+      fs.writeFileSync(probe, JSON.stringify({ status, second: again.stdout }))
+    }
+    return write(chunk, ...rest)
+  }
+}` })
+  assert.equal(result.status, 0, result.stderr)
+  assert.ok(result.stdout.includes('Synthetic mailbox payload'), result.stdout)
+  const seen = JSON.parse(readFileSync(hookProbe(f), 'utf8'))
+  assert.notEqual(seen.status, 'accepted', 'the board read Delivered before the worker wrote to the agent')
+  assert.ok(!seen.second.includes('Synthetic mailbox payload'), 'a second hook was handed the message the first one holds')
+  assert.equal(f.state().messages[0].status, 'accepted')
+  assert.equal(hookErrors(f), '')
+}))
+
+test('a board script killed or failing after it printed a hand-over leaves the claim unaccepted, the worker forwards nothing, and the next hook is handed nothing', async () => {
+  for (const ending of [
+    // Stopped by a signal after the print, before the script exits.
+    `process.on('exit', () => process.kill(process.pid, 'SIGKILL'))`,
+    // Exits non-zero after the print.
+    `process.on('exit', () => { process.exitCode = 1 })`,
+  ]) {
+    await mailboxFixture(async f => {
+      f.seed('codex')
+      const result = workerTurn(f, 'codex', 'UserPromptSubmit', {}, { preload: `if (isScript) ${ending}` })
+      assert.equal(result.status, 0, result.stderr)
+      assert.ok(!result.stdout.includes('Synthetic mailbox payload'), ending)
+      const message = f.state().messages[0]
+      assert.ok(!['accepted', 'queued'].includes(message.status), `${ending}: ${message.status}`)
+      const next = workerHook(f, 'codex', 'UserPromptSubmit')
+      assert.equal(next.status, 0, next.stderr)
+      assert.ok(!next.stdout.includes('Synthetic mailbox payload'), ending)
+      assert.notEqual(f.state().messages[0].status, 'accepted', ending)
+    })
+  }
+  // A script whose own print failed claims the message but writes no claim line, so nothing accepts it.
+  await mailboxFixture(async f => {
+    f.seed('codex')
+    const result = workerTurn(f, 'codex', 'UserPromptSubmit', {}, { preload: `if (isScript) {
+  process.stdout.write = (chunk, ...rest) => { const done = rest.find(one => typeof one === 'function'); process.nextTick(() => done?.(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }))); return false }
+  process.on('exit', () => { process.exitCode = 1 })
+}` })
+    assert.equal(result.status, 0, result.stderr)
+    assert.ok(!['accepted', 'queued'].includes(f.state().messages[0].status))
+  })
+})
+
+test('a board script that outlives the worker deadline after printing a hand-over is queued and its claim is not accepted', async () => mailboxFixture(async f => {
+  f.seed('codex')
+  const started = Date.now()
+  const result = workerTurn(f, 'codex', 'UserPromptSubmit', {}, { deadline: started + 6000, preload: `if (isScript) process.on('exit', () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20000))` })
+  assert.equal(result.status, 0, result.stderr)
+  assert.ok(!result.stdout.includes('Synthetic mailbox payload'))
+  assert.ok(!['accepted', 'queued'].includes(f.state().messages[0].status), f.state().messages[0].status)
+  assert.match(hookErrors(f), /REPORTER_QUEUED/)
+  // The queued copy and the next hook hand nothing out again.
+  const next = workerHook(f, 'codex', 'UserPromptSubmit')
+  assert.equal(next.status, 0, next.stderr)
+  assert.ok(!next.stdout.includes('Synthetic mailbox payload'))
+  assert.notEqual(f.state().messages[0].status, 'accepted')
+}))
+
+test('a hook worker whose write to the agent fails does not accept the hand-over, and the agent\'s later ACK still reads it', async () => mailboxFixture(async f => {
+  f.seed('codex')
+  const result = workerTurn(f, 'codex', 'UserPromptSubmit', {}, { preload: `if (isWorker) process.stdout.write = (chunk, ...rest) => { const done = rest.find(one => typeof one === 'function'); process.nextTick(() => done?.(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }))); return false }` })
+  assert.equal(result.status, 0, result.stderr)
+  const message = f.state().messages[0]
+  assert.ok(!['accepted', 'queued'].includes(message.status), message.status)
+  // As a failed Stop write (#2030): the next turn start is handed nothing, and it reads Unsure after its lease.
+  assert.ok(!workerHook(f, 'codex', 'UserPromptSubmit').stdout.includes('Synthetic mailbox payload'))
+  await lostAfterLease(f)
+  const { hookMailbox } = await importTs('../scripts/board-messaging.ts')
+  await hookMailbox(f.directory, 5000, 2000, 2000).ack('codex', session, message.id, message.nonce, `ACK ${message.nonce}`, Date.now())
+  assert.equal(f.state().messages[0].status, 'acknowledged')
+  // The failed write leaves a fixed code in the hook log (#2030).
+  assert.match(hookErrors(f), /HOOK_WRITE_FAILED/)
+}))
+
+test('a hook worker whose write to the agent ends at or after its deadline does not start the accept', async () => mailboxFixture(async f => {
+  f.seed('codex')
+  const deadline = Date.now() + 8000
+  const result = workerTurn(f, 'codex', 'UserPromptSubmit', {}, { deadline, preload: `if (isWorker) {
+  const write = process.stdout.write.bind(process.stdout)
+  process.stdout.write = (chunk, ...rest) => { Date.now = () => ${deadline}; return write(chunk, ...rest) }
+}
+if (isAccept) fs.writeFileSync(probe, 'accept ran')` })
+  assert.equal(result.status, 0, result.stderr)
+  assert.ok(result.stdout.includes('Synthetic mailbox payload'))
+  assert.ok(!['accepted', 'queued'].includes(f.state().messages[0].status))
+  assert.equal(existsSync(hookProbe(f)), false, 'the worker started an accept after its deadline')
+}))
+
+test('a hand-over the agent got stays unaccepted when the worker\'s accept is refused or the board is busy', async () => mailboxFixture(async f => {
+  f.seed('codex')
+  // A lock no board writes makes every store call defer, as a busy store does.
+  const result = workerTurn(f, 'codex', 'UserPromptSubmit', {}, { preload: `if (isWorker) {
+  const write = process.stdout.write.bind(process.stdout)
+  process.stdout.write = (chunk, ...rest) => { if (String(chunk).includes('Synthetic mailbox payload')) fs.writeFileSync(path.join(path.dirname(store), 'server.lock'), 'busy'); return write(chunk, ...rest) }
+}` })
+  assert.equal(result.status, 0, result.stderr)
+  assert.ok(result.stdout.includes('Synthetic mailbox payload'))
+  assert.ok(!['accepted', 'queued'].includes(f.state().messages[0].status))
+  assert.match(hookErrors(f), /HOOK_ACCEPT_FAILED/)
+}))
+
+test('an accept the hook worker started is stopped at the worker deadline and the hook still returns in time', async () => mailboxFixture(async f => {
+  f.seed('codex')
+  const started = Date.now(), deadline = started + 7000
+  const result = workerTurn(f, 'codex', 'UserPromptSubmit', {}, { deadline, preload: `if (isAccept) { fs.writeFileSync(probe, 'accept ran'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20000) }` })
+  assert.equal(result.status, 0, result.stderr)
+  assert.ok(result.stdout.includes('Synthetic mailbox payload'))
+  assert.equal(readFileSync(hookProbe(f), 'utf8'), 'accept ran')
+  assert.ok(Date.now() < deadline + 2000, `the hook returned ${Date.now() - deadline} ms after its deadline`)
+  assert.ok(!['accepted', 'queued'].includes(f.state().messages[0].status))
+  assert.match(hookErrors(f), /HOOK_ACCEPT_FAILED/)
+}))
+
+test('a board script writes a claim line only for a message it printed and only when its worker accepts, and otherwise accepts itself as before', async () => {
+  await mailboxFixture(async f => {
+    f.seed('codex')
+    const handed = await hookOrDeferred(() => f.call('codex', 'UserPromptSubmit', {}, [], { AGENT_BOARD_HOOK_ACCEPTS: '1' }), result => result.stdout.includes('Synthetic mailbox payload'))
+    const message = f.state().messages[0]
+    assert.ok(!['accepted', 'queued'].includes(message.status), message.status)
+    const claims = handed.stderr.split(/\r?\n/).filter(line => line.startsWith('AGENT_BOARD_HOOK_CLAIM '))
+    assert.equal(claims.length, 1, handed.stderr)
+    assert.deepEqual(JSON.parse(claims[0].slice('AGENT_BOARD_HOOK_CLAIM '.length)), { agent: 'codex', session, id: message.id, nonce: message.nonce })
+    // Nothing waits now: a turn start that prints nothing claimed writes no claim line.
+    const empty = f.call('codex', 'UserPromptSubmit', {}, [], { AGENT_BOARD_HOOK_ACCEPTS: '1' })
+    assert.equal(empty.status, 0, empty.stderr)
+    assert.ok(!empty.stderr.includes('AGENT_BOARD_HOOK_CLAIM'), empty.stderr)
+  })
+  // Without the worker's word (an older worker, or a direct call) the script accepts itself and writes no claim line.
+  await mailboxFixture(async f => {
+    f.seed('codex')
+    const handed = await hookOrDeferred(() => f.call('codex', 'UserPromptSubmit'), result => result.stdout.includes('Synthetic mailbox payload'))
+    assert.equal(f.state().messages[0].status, 'accepted')
+    assert.ok(!handed.stderr.includes('AGENT_BOARD_HOOK_CLAIM'), handed.stderr)
+  })
+})
+
+test('the hook worker accepts only one well-formed claim line for its own agent and forwards the output as before otherwise', () => fixture(f => {
+  const progress = join(f.home, 'claim-progress.md'), runs = join(f.home, 'claim-runs.log'), lines = join(f.home, 'claim-lines.json')
+  f.save(progress, '')
+  const script = join(f.home, 'claim-board.mjs'), worker = join(f.home, 'claim-hook.mjs')
+  const envelope = JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: 'Synthetic envelope' } })
+  // A stand-in board script: a hook run prints the envelope and the claim lines it is given; an accept run records its arguments.
+  f.save(script, `globalThis.AGENT_BOARD = {"hookVersion":1,"x":1}
+import fs from 'node:fs'
+fs.appendFileSync(${JSON.stringify(runs)}, JSON.stringify(process.argv.slice(2)) + '\\n')
+if (process.argv.includes('--mailbox')) process.stdout.write(JSON.stringify({ ok: true }) + '\\n')
+else {
+  process.stdout.write(${JSON.stringify(envelope + '\n')})
+  for (const line of JSON.parse(fs.readFileSync(${JSON.stringify(lines)}, 'utf8'))) process.stderr.write(line + '\\n')
+}
+`)
+  f.save(worker, hookWorker(f.home, script, 'const isBoardRequest = () => false; const isDeliveryRequest = () => false', f.root))
+  const claim = fields => 'AGENT_BOARD_HOOK_CLAIM ' + JSON.stringify({ agent: 'codex', session, id: 'claim-message', nonce: 'a1b2c3', ...fields })
+  const run = stderrLines => {
+    f.save(lines, JSON.stringify(stderrLines))
+    rmSync(runs, { force: true })
+    const result = spawnSync(process.execPath, [worker, '--hook-version', '1', '--hook-event', 'UserPromptSubmit', '--codex-event', '--agent', 'codex', '--progress-file', progress], { env: f.env, input: JSON.stringify({ session_id: session, hook_event_name: 'UserPromptSubmit' }), encoding: 'utf8', windowsHide: true, timeout: 15000 })
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(result.stdout, envelope + '\n', JSON.stringify(stderrLines))
+    return readFileSync(runs, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  }
+  // One well-formed line among other stderr lines is accepted, by a second run of the board script.
+  const accepted = run(['board: mailbox deferred', 'board: mailbox failed (SYNTHETIC_CODE)', claim({})])
+  assert.equal(accepted.length, 2)
+  const accept = accepted[1]
+  const flag = name => accept[accept.indexOf(name) + 1]
+  assert.deepEqual([flag('--mailbox'), flag('--agent'), flag('--session'), flag('--id'), flag('--nonce'), flag('--progress-file')], ['accept', 'codex', session, 'claim-message', 'a1b2c3', progress])
+  assert.ok(Number(flag('--hook-deadline')) > Date.now() - 60000)
+  // No claim line (an older board script), a malformed one, one for another agent, and two lines run no accept.
+  for (const stderrLines of [[], ['AGENT_BOARD_HOOK_CLAIM {not json'], [claim({ nonce: 'XYZ' })], [claim({ id: '' })], [claim({ agent: 'gemini' })], [claim({}), claim({ id: 'other-message' })]]) {
+    assert.equal(run(stderrLines).length, 1, JSON.stringify(stderrLines))
+  }
+}))
+
 test('a Codex hook mailbox is the CLI only when its history file names the terminal and no other client or background service marks the hook, so a session the app, the editor or the background service marks gets no Queue (#826)', async () => mailboxFixture(async f => {
   const { sendDecision } = await importTs('../hooks/messaging.ts')
   const { RECEIVER_ROUTES } = await importTs('../hooks/receiver-routes.ts')
@@ -1141,6 +1370,123 @@ test('a Codex Stop payload without stop_hook_active === false prints nothing and
   // The control: the same Stop with the field false hands it over.
   assert.ok(handedOver(await stepEndOrDeferred(f))?.includes('Synthetic mailbox payload'))
 }))
+
+test('the hook worker accepts a Codex step-end hand-over only after it wrote the envelope to Codex', async () => stopFixture(async f => {
+  const result = workerTurn(f, 'codex', 'Stop', { stop_hook_active: false, transcript_path: f.transcript }, { preload: `if (isWorker) {
+  const write = process.stdout.write.bind(process.stdout)
+  process.stdout.write = (chunk, ...rest) => {
+    if (String(chunk).includes('Synthetic mailbox payload')) fs.writeFileSync(probe, JSON.parse(fs.readFileSync(store, 'utf8')).messages.find(one => one.id === 'hook-mailbox-message').status)
+    return write(chunk, ...rest)
+  }
+}` })
+  assert.equal(result.status, 0, result.stderr)
+  assert.ok(handedOver(result)?.includes('Synthetic mailbox payload'), result.stdout)
+  assert.notEqual(readFileSync(hookProbe(f), 'utf8'), 'accepted', 'the board read Delivered before the worker wrote to Codex')
+  assert.equal(stopMessage(f).status, 'accepted')
+  // The ACK code is still kept for the next Stop.
+  assert.equal(stopClaimFiles(f).length, 1)
+}))
+
+// The worker's own write to the agent fails, as when Codex closed the hook's pipe (#2030).
+const failedWrite = `if (isWorker) process.stdout.write = (chunk, ...rest) => { const done = rest.find(one => typeof one === 'function'); process.nextTick(() => done?.(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }))); return false }`
+// The worker is stopped once its write succeeded and it starts the accept, before the accept takes anything (#2030).
+const stoppedBeforeAccept = `if (isAccept) { try { process.kill(process.ppid, 'SIGKILL') } catch {} process.exit(0) }`
+// The worker is stopped once the accept it started has ended, before the worker itself returns (#2030).
+const stoppedAfterAccept = `if (isAccept) process.on('exit', () => { try { process.kill(process.ppid, 'SIGKILL') } catch {} })`
+const stopEvent = f => ({ stop_hook_active: false, transcript_path: f.transcript })
+// A claim nobody accepted reads Unsure (HOLDER_LOST) once its lease has passed, and no take after it gets the message.
+const lostAfterLease = async (f, id = 'hook-mailbox-message') => {
+  const { pruneMessages, MAILBOX_LEASE_MS } = await importTs('../hooks/messaging.ts')
+  const { takeMailboxMessage } = await importTs('../hooks/hook-messages.ts')
+  const pruned = pruneMessages(f.state(), Date.now() + MAILBOX_LEASE_MS)
+  const lost = pruned.messages.find(one => one.id === id)
+  assert.deepEqual([lost.status, lost.error], ['uncertain', 'HOLDER_LOST'])
+  assert.equal(takeMailboxMessage(pruned, 'codex', session, 'CLI', Date.now() + 2 * MAILBOX_LEASE_MS, 43_200_000, '444444', 'd1b2c3d4e5f6').message, null)
+}
+
+// The installed worker run as a host runs it, whose reader of the hook's stdout is gone before the worker writes, so the
+// worker's write fails with a real EPIPE (#2030).
+const closedPipeHook = (f, event, extra = {}) => new Promise(done => {
+  const { worker } = hookedBoard(f)
+  const child = spawn(process.execPath, [worker, '--hook-version', '1', '--hook-event', event, ...hookArgs(f, 'codex', event)], { cwd: f.home, env: f.env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })
+  child.stdout.destroy()
+  let stderr = ''
+  child.stderr.on('data', chunk => { stderr += chunk })
+  child.once('close', (status, signal) => done({ status, signal, stderr }))
+  child.stdin.end(hookInput(event, extra))
+})
+
+test('a hook worker whose agent closed its pipe logs HOOK_WRITE_FAILED and accepts nothing, at a step end and a turn start', async () => {
+  const closed = async (f, event, extra) => {
+    let result = await closedPipeHook(f, event, extra)
+    if (f.state().messages[0].status === 'queued') result = await closedPipeHook(f, event, extra)
+    // The worker outlives the failed write and ends as a hook does, with no unhandled EPIPE.
+    assert.equal(result.status, 0, result.stderr)
+    assert.ok(!['accepted', 'queued'].includes(f.state().messages[0].status), f.state().messages[0].status)
+    assert.match(hookErrors(f), /HOOK_WRITE_FAILED/)
+    assert.doesNotMatch(hookErrors(f), /HOOK_ACCEPT_FAILED/)
+    await lostAfterLease(f)
+  }
+  await stopFixture(async f => closed(f, 'Stop', stopEvent(f)))
+  await mailboxFixture(async f => { f.seed('codex'); await closed(f, 'UserPromptSubmit', {}) })
+})
+
+test('a Stop hand-over the hook worker could not write to Codex reads Unsure, logs a fixed code and is never handed out again', async () => stopFixture(async f => {
+  const result = workerTurn(f, 'codex', 'Stop', stopEvent(f), { preload: failedWrite })
+  assert.equal(result.status, 0, result.stderr)
+  assert.ok(!['accepted', 'queued'].includes(stopMessage(f).status), stopMessage(f).status)
+  assert.match(hookErrors(f), /HOOK_WRITE_FAILED/)
+  // The next step end and the next turn start are handed nothing inside the lease.
+  assert.equal(handedOver(workerHook(f, 'codex', 'Stop', stopEvent(f))), null)
+  assert.ok(!workerHook(f, 'codex', 'UserPromptSubmit').stdout.includes('Synthetic mailbox payload'))
+  await lostAfterLease(f)
+}))
+
+test('a Stop hand-over whose worker is stopped after its write and before its accept reads Unsure, through the installed hook', async () => stopFixture(async f => {
+  const result = workerTurn(f, 'codex', 'Stop', stopEvent(f), { preload: stoppedBeforeAccept })
+  // Codex got the hand-over, then the worker was stopped.
+  assert.ok(handedOver(result)?.includes('Synthetic mailbox payload'), result.stdout)
+  assert.notEqual(result.status, 0, 'the worker was stopped')
+  assert.ok(!['accepted', 'queued'].includes(stopMessage(f).status), stopMessage(f).status)
+  assert.equal(handedOver(workerHook(f, 'codex', 'Stop', stopEvent(f))), null)
+  await lostAfterLease(f)
+}))
+
+test('a turn-start hand-over whose worker is stopped after its write and before its accept reads Unsure, through the installed hook', async () => mailboxFixture(async f => {
+  f.seed('codex')
+  const result = workerTurn(f, 'codex', 'UserPromptSubmit', {}, { preload: stoppedBeforeAccept })
+  assert.ok(result.stdout.includes('Synthetic mailbox payload'), result.stdout)
+  assert.notEqual(result.status, 0, 'the worker was stopped')
+  const message = f.state().messages[0]
+  assert.ok(!['accepted', 'queued'].includes(message.status), message.status)
+  assert.ok(!workerHook(f, 'codex', 'UserPromptSubmit').stdout.includes('Synthetic mailbox payload'))
+  await lostAfterLease(f)
+  // The agent's later ACK still reads it.
+  const { hookMailbox } = await importTs('../scripts/board-messaging.ts')
+  await hookMailbox(f.directory, 5000, 2000, 2000).ack('codex', session, message.id, message.nonce, `ACK ${message.nonce}`, Date.now())
+  assert.equal(f.state().messages[0].status, 'acknowledged')
+}))
+
+test('a worker stopped after its accept leaves a Stop and a turn-start hand-over Delivered', async () => {
+  const delivered = async (f, result) => {
+    assert.notEqual(result.status, 0, 'the worker was stopped')
+    const { pruneMessages, MAILBOX_LEASE_MS } = await importTs('../hooks/messaging.ts')
+    assert.equal(f.state().messages[0].status, 'accepted')
+    assert.equal(pruneMessages(f.state(), Date.now() + MAILBOX_LEASE_MS).messages[0].status, 'accepted')
+    assert.equal(hookErrors(f), '')
+  }
+  await stopFixture(async f => {
+    const result = workerTurn(f, 'codex', 'Stop', stopEvent(f), { preload: stoppedAfterAccept })
+    assert.ok(handedOver(result)?.includes('Synthetic mailbox payload'), result.stdout)
+    await delivered(f, result)
+  })
+  await mailboxFixture(async f => {
+    f.seed('codex')
+    const result = workerTurn(f, 'codex', 'UserPromptSubmit', {}, { preload: stoppedAfterAccept })
+    assert.ok(result.stdout.includes('Synthetic mailbox payload'), result.stdout)
+    await delivered(f, result)
+  })
+})
 
 test('a Codex Stop that a hook already continued reads the ACK and hands nothing over', async () => stopFixture(async f => {
   assert.ok(handedOver(await stepEndOrDeferred(f)))
@@ -1425,6 +1771,49 @@ test('a Codex Stop against an older board claims nothing', async () => stopFixtu
     assert.ok(takes.length >= 1, 'the Stop hook asks the board for a step-end take')
     assert.ok(takes.every(([, body]) => body.stepEnd === true), JSON.stringify(takes))
     assert.ok(!calls.some(([url]) => url.endsWith('/mailbox-accept')))
+  } finally { await new Promise(done => server.close(done)) }
+}))
+
+test('a hook turn start against a board that refuses a claim\'s name says to restart the board, in each language', async () => mailboxFixture(async f => {
+  const { createServer } = await import('node:http')
+  const nameless = []
+  // A board started before claims had names refuses the name; one that answered a take without it would hand over a claim
+  // that cannot go back (#1638).
+  const server = createServer(async (req, res) => {
+    let body = ''
+    for await (const chunk of req) body += chunk
+    const parsed = JSON.parse(body || '{}')
+    res.setHeader('content-type', 'application/json')
+    if (parsed.ref !== undefined) { res.statusCode = 400; res.end(JSON.stringify({ error: 'UNKNOWN_FIELD' })); return }
+    if (req.url.endsWith('mailbox-turn')) nameless.push(parsed)
+    res.end(JSON.stringify(req.url.endsWith('mailbox-turn') ? { message: { ...f.state().messages[0], nonce: 'abcdef', status: 'uncertain' } } : { ok: true }))
+  })
+  await new Promise(done => server.listen(0, '127.0.0.1', done))
+  try {
+    f.seed()
+    writeFileSync(join(f.directory, 'server.lock'), String(process.pid))
+    writeFileSync(join(f.directory, 'server.owner'), JSON.stringify({ pid: process.pid, url: `http://127.0.0.1:${server.address().port}/?t=synthetic-token` }))
+    const lines = {
+      'en_US.UTF-8': 'board: the running board is older than this install; restart it to receive messages\n',
+      'zh_TW.UTF-8': 'board: 執行中的看板比這次安裝的版本舊；重新啟動看板才能收到訊息\n',
+      'zh_CN.UTF-8': 'board: 运行中的看板比这次安装的版本旧；重新启动看板才能收到消息\n',
+    }
+    for (const [LANG, line] of Object.entries(lines)) {
+      // The board answers in this process, so the hook runs as a child that does not block it.
+      const result = await new Promise(done => {
+        const child = spawn(process.execPath, [f.script, '--home', f.home, '--data-dir', f.root, '--progress-file', f.progress, '--agent', 'codex', '--codex-event'], { cwd: f.home, env: { ...f.env, LANG }, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })
+        let stdout = '', stderr = ''
+        child.stdout.on('data', chunk => { stdout += chunk })
+        child.stderr.on('data', chunk => { stderr += chunk })
+        child.once('close', status => done({ status, stdout, stderr }))
+        child.stdin.end(JSON.stringify({ session_id: session, hook_event_name: 'UserPromptSubmit', turn_id: 'mailbox-turn' }))
+      })
+      assert.equal(result.status, 0, result.stderr)
+      assert.ok(!result.stdout.includes('Synthetic mailbox payload'), LANG)
+      assert.equal(result.stderr, line, LANG)
+      assert.deepEqual(nameless, [], LANG)
+      assert.equal(f.state().messages[0].status, 'queued', LANG)
+    }
   } finally { await new Promise(done => server.close(done)) }
 }))
 
@@ -2776,10 +3165,15 @@ test('Windows Codex npm shims resolve without a shell and unknown shims give a n
     key: `hook-${i}`, enabled: true, currentHash: `sha256:${'a'.repeat(64)}`, trustStatus: 'untrusted',
   }))
   f.save(join(root, 'package.json'), JSON.stringify({ name: '@openai/codex', type: 'module' }))
+  // The launcher is also the running daemon's `app-server proxy`, the stand-in daemon, so the doctor reads the daemon's version
+  // through each shim too (#2038, Greptile on PR #2043).
+  const daemonConfig = join(f.home, 'daemon.json')
+  writeFileSync(daemonConfig, JSON.stringify({ log: join(f.home, 'daemon.log'), loaded: [], status: 'idle', userAgent: 'codex_cli_rs/0.167.0 (synthetic)' }))
   f.save(launcher, `import { createInterface } from 'node:readline'
-createInterface({ input: process.stdin }).on('line', line => {
+if (process.argv.includes('proxy')) await import(${JSON.stringify(pathToFileURL(resolve('tests/helpers/codex-daemon-mock.mjs')).href)})
+else createInterface({ input: process.stdin }).on('line', line => {
   const request = JSON.parse(line)
-  if (request.method === 'initialize') console.log(JSON.stringify({ id: request.id, result: {} }))
+  if (request.method === 'initialize') console.log(JSON.stringify({ id: request.id, result: { userAgent: 'codex_cli_rs/0.172.0 (synthetic)' } }))
   if (request.method === 'hooks/list') console.log(JSON.stringify({ id: request.id, result: { data: [{ hooks: ${JSON.stringify(entries)}, errors: [] }] } }))
 })
 `)
@@ -2795,6 +3189,9 @@ createInterface({ input: process.stdin }).on('line', line => {
     assert.equal(JSON.parse(result.stdout).hooks.length, 7)
     assert.ok(JSON.parse(result.stdout).hooks.some(hook => hook.event === 'postToolUse'))
     assert.equal(JSON.parse(result.stdout).applied, false)
+    const doctor = f.command(['--codex-doctor', '--codex-bin', shim, '--json'], undefined, { CODEX_MOCK_CONFIG: daemonConfig })
+    assert.equal(doctor.status, 0, doctor.stderr)
+    assert.deepEqual([JSON.parse(doctor.stdout).codexVersion, JSON.parse(doctor.stdout).daemonVersion], ['0.172.0', '0.167.0'], name)
     f.save(shim, 'not an npm shim')
     for (const lang of ['en', 'zh-TW', 'zh-CN']) {
       const installed = f.install('--lang', lang, '--apply')
@@ -5032,7 +5429,8 @@ test('a completed prompt survives watchdog cancellation before its trap is ready
     const receipts = readdirSync(inbox)
     assert.equal(receipts.length, 1, 'only the completed receipt remains, not owned temporary files')
     assert.ok(receipts[0].endsWith('.json'))
-    assert.equal(readFileSync(join(inbox, receipts[0]), 'utf8'), payload)
+    // The classifier exited 17, so the turn file is the metadata fallback, not the prompt (#1452).
+    assert.equal(readFileSync(join(inbox, receipts[0]), 'utf8'), JSON.stringify({ session_id: 'synthetic-cancellation' }))
     assert.equal(existsSync(join(f.root, 'hook-errors.log')), false)
   } finally {
     for (const file of [watcherPid, sleeperPid]) if (existsSync(file)) await stopReporter(Number(readFileSync(file, 'utf8')))
@@ -5423,6 +5821,147 @@ for (const [index, { key = 'session_id', payload, kept, isBoard = false }] of ti
   }))
 }
 
+// With no classifier receipt the prompt reporter saves the metadata fallback, never the prompt's words (#1452).
+// Case 0 has no Node on PATH; cases 1 and 2 run the real Node, stopped by a preload before the classifier
+// runs: exit 1, or exit 0 having printed nothing.
+const noReceiptEnv = (f, index) => {
+  const env = { ...f.env }
+  for (const key of Object.keys(env)) if (key.toLowerCase() === 'path') delete env[key]
+  if (index === 0) {
+    if (process.platform === 'win32') env.PATH = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32')
+    else {
+      // PATH as it was, but each folder holding Node is swapped for links to its other programs.
+      env.PATH = (f.env.PATH ?? process.env.PATH ?? '').split(delimiter).map((folder, at) => {
+        if (!existsSync(join(folder, 'node'))) return folder
+        const tools = join(f.home, `tools without node ${at}`)
+        mkdirSync(tools, { recursive: true })
+        for (const name of readdirSync(folder)) if (name !== 'node') symlinkSync(join(folder, name), join(tools, name))
+        return tools
+      }).join(delimiter)
+    }
+    return env
+  }
+  const preload = join(f.home, `no-receipt-${index}.cjs`)
+  f.save(preload, index === 1 ? 'process.exit(1)\n' : 'process.exit(0)\n')
+  return { ...env, PATH: f.env.PATH ?? process.env.PATH, NODE_OPTIONS: `--require ${JSON.stringify(preload.replaceAll('\\', '/'))}` }
+}
+const powershellPath = () => join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+const runWithoutReceipt = async (f, index, payload) => {
+  const isWindows = process.platform === 'win32'
+  const inbox = join(f.root, 'progress-inbox'), script = join(f.root, isWindows ? 'progress-report.ps1' : 'progress-report.sh')
+  f.save(script, isWindows ? reporterPs1() : reporterSh(inbox))
+  rmSync(join(f.root, 'hook-errors.log'), { force: true })
+  const out = await nativeProcess(isWindows ? powershellPath() : '/bin/sh',
+    isWindows ? ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, 'codex', 'prompt'] : [script, 'codex', 'prompt'],
+    noReceiptEnv(f, index), JSON.stringify(payload))
+  assert.equal(out.error, undefined, hookFailure(out))
+  assert.equal(out.status, 0, hookFailure(out))
+  return readdirSync(inbox).filter(name => !name.startsWith('.'))
+}
+for (const [reporter, isWindowsReporter] of [['sh', false], ['PowerShell', true]]) {
+  for (const index of [0, 1, 2]) {
+    test(`the ${reporter} reporter saves the metadata fallback and none of the prompt's words when no Node is found, the classifier exits with an error, or it prints nothing, case ${index}`,
+      { skip: (process.platform === 'win32') !== isWindowsReporter }, () => fixture(async f => {
+        const session = `synthetic-no-receipt-${index}`
+        const files = await runWithoutReceipt(f, index, { session_id: session, cwd: '/synthetic/project', prompt: 'SECRET-PROMPT-WORDS open the board' })
+        assert.equal(files.length, 1, `${files.join(', ')} ${hookLog(f)}`)
+        assert.ok(files[0].endsWith('.json'), files[0])
+        const body = readFileSync(join(f.root, 'progress-inbox', files[0]), 'utf8')
+        assert.doesNotMatch(body, /SECRET-PROMPT-WORDS/)
+        assert.deepEqual(JSON.parse(body), { session_id: session, cwd: '/synthetic/project', board_request: true })
+      }))
+  }
+}
+
+test('a prompt with no session id and no classifier receipt leaves no turn file and logs INCOMPLETE_INPUT', () => fixture(async f => {
+  for (const index of [0, 1, 2]) {
+    const files = await runWithoutReceipt(f, index, { cwd: '/synthetic/project', prompt: 'SECRET-PROMPT-WORDS open the board' })
+    assert.deepEqual(files.filter(name => name.endsWith('.json')), [], `case ${index}`)
+    for (const name of files) assert.doesNotMatch(readFileSync(join(f.root, 'progress-inbox', name), 'utf8'), /SECRET-PROMPT-WORDS/, name)
+    assert.match(hookLog(f), /INCOMPLETE_INPUT/, `case ${index}`)
+  }
+}))
+
+for (const isWindows of [false, true]) test(`the ${isWindows ? 'PowerShell' : 'sh'} reporter logs REPORTER_FAILED and saves no prompt when its no-receipt fallback cannot be saved`, { skip: isWindows !== (process.platform === 'win32') }, () => fixture(async f => {
+  const inbox = join(f.root, 'progress-inbox'), script = join(f.root, isWindows ? 'progress-report.ps1' : 'progress-report.sh')
+  const preload = join(f.home, 'failing-classifier.cjs')
+  f.save(preload, 'process.exit(1)\n')
+  const env = { ...f.env, NODE_OPTIONS: `--require ${JSON.stringify(preload.replaceAll('\\', '/'))}` }
+  let source = isWindows ? reporterPs1() : reporterSh(inbox)
+  if (isWindows) {
+    const anchor = '      # No classifier receipt'
+    assert.equal(source.split(anchor).length, 2, 'no-receipt fallback anchor must be unique')
+    source = source.replace(anchor, () => "      throw 'SYNTHETIC_FALLBACK_FAILURE'\n" + anchor)
+  } else {
+    const mv = spawnSync('/bin/sh', ['-c', 'command -v mv'], { encoding: 'utf8' })
+    assert.equal(mv.status, 0, mv.stderr)
+    const tools = join(f.home, 'tools'), shim = join(tools, 'mv')
+    const quote = value => `'${value.replaceAll("'", "'\\''")}'`
+    f.save(shim, `#!/bin/sh\nfor arg do case "$arg" in *.fallback) exit 1 ;; esac; done\nexec ${quote(mv.stdout.trim())} "$@"\n`)
+    chmodSync(shim, 0o700)
+    env.PATH = `${tools}${delimiter}${env.PATH}`
+  }
+  f.save(script, source)
+  const args = isWindows ? ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, 'codex', 'prompt'] : [script, 'codex', 'prompt']
+  const out = await nativeProcess(isWindows ? powershellPath() : '/bin/sh', args, env, JSON.stringify({ session_id: 'synthetic-failed-no-receipt', prompt: 'SECRET-PROMPT-WORDS' }))
+  assert.equal(out.error, undefined, hookFailure(out))
+  assert.equal(out.status, 0, hookFailure(out))
+  assert.deepEqual(readdirSync(inbox), [])
+  const log = hookLog(f)
+  assert.match(log, /REPORTER_FAILED/)
+  assert.doesNotMatch(log, /SECRET-PROMPT-WORDS|REPORTER_TIMEOUT/)
+}))
+
+// The sh watchdog can fire as a failed classifier exits, or after it exited and before the move: either way one
+// metadata fallback, written once (guards, as on main).
+const failedClassifierAtWatchdog = async (f, patch) => {
+  const inbox = join(f.root, 'progress-inbox'), script = join(f.root, 'progress-report.sh'), tools = join(f.home, 'tools')
+  f.save(script, patch(reporterSh(inbox)))
+  // A stand-in Node marks the reporter's own timeout file, as the watchdog does, and exits 1 without a receipt.
+  f.save(join(tools, 'node'), '#!/bin/sh\nreceipt=$(readlink /proc/$$/fd/1)\n[ -z "$MARK_TIMEOUT" ] || printf 1 > "${receipt%.receipt}.timeout"\nexit 1\n')
+  chmodSync(join(tools, 'node'), 0o700)
+  return { inbox, tools, script }
+}
+test('a classifier that fails as the sh watchdog fires leaves one metadata fallback and one REPORTER_TIMEOUT', { skip: process.platform !== 'linux' }, () => fixture(async f => {
+  const { inbox, tools, script } = await failedClassifierAtWatchdog(f, source => source)
+  const out = await nativeProcess('/bin/sh', [script, 'codex', 'prompt'], { ...f.env, MARK_TIMEOUT: '1', PATH: `${tools}${delimiter}${f.env.PATH}` }, JSON.stringify({ session_id: 'synthetic-watchdog-exit', prompt: 'SECRET-PROMPT-WORDS' }))
+  assert.equal(out.status, 0, hookFailure(out))
+  const files = readdirSync(inbox)
+  assert.equal(files.length, 1, files.join(', '))
+  assert.equal(readFileSync(join(inbox, files[0]), 'utf8'), JSON.stringify({ session_id: 'synthetic-watchdog-exit' }))
+  const log = hookLog(f)
+  assert.equal(log.match(/REPORTER_TIMEOUT/g)?.length, 1, log)
+  assert.doesNotMatch(log, /REPORTER_FAILED|SECRET-PROMPT-WORDS/)
+}))
+test('an sh watchdog signal between a failed classifier and the move still leaves one metadata fallback', { skip: process.platform !== 'linux' }, () => fixture(async f => {
+  const stop = 'kill "$watcher"; wait "$watcher"; watcher=\'\''
+  const { inbox, tools, script } = await failedClassifierAtWatchdog(f, source => {
+    assert.equal(source.split(stop).length, 2, 'watcher stop anchor must be unique')
+    return source.replace(stop, () => `${stop}\nkill -ALRM $$`)
+  })
+  const out = await nativeProcess('/bin/sh', [script, 'codex', 'prompt'], { ...f.env, PATH: `${tools}${delimiter}${f.env.PATH}` }, JSON.stringify({ session_id: 'synthetic-watchdog-late', prompt: 'SECRET-PROMPT-WORDS' }))
+  assert.equal(out.status, 0, hookFailure(out))
+  const files = readdirSync(inbox)
+  assert.equal(files.length, 1, files.join(', '))
+  assert.equal(readFileSync(join(inbox, files[0]), 'utf8'), JSON.stringify({ session_id: 'synthetic-watchdog-late' }))
+  assert.doesNotMatch(hookLog(f), /REPORTER_FAILED|SECRET-PROMPT-WORDS/)
+}))
+test('a PowerShell classifier that fails after the reporter\'s time is used up saves the metadata fallback and logs REPORTER_TIMEOUT', { skip: process.platform !== 'win32' }, () => fixture(async f => {
+  const inbox = join(f.root, 'progress-inbox'), script = join(f.root, 'progress-report.ps1'), preload = join(f.home, 'late-failing-classifier.cjs')
+  f.save(script, reporterPs1())
+  f.save(preload, `setTimeout(() => process.exit(1), ${HOOK_INPUT_TIMEOUT + 500})\n`)
+  const env = { ...f.env, NODE_OPTIONS: `--require ${JSON.stringify(preload.replaceAll('\\', '/'))}` }
+  const out = await nativeProcess(powershellPath(), ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, 'codex', 'prompt'], env,
+    JSON.stringify({ session_id: 'synthetic-late-failure', prompt: 'SECRET-PROMPT-WORDS' }), callback => setTimeout(callback, 30000))
+  assert.equal(out.status, 0, hookFailure(out))
+  const files = readdirSync(inbox).filter(name => name.endsWith('.json'))
+  assert.equal(files.length, 1, files.join(', '))
+  assert.deepEqual(JSON.parse(readFileSync(join(inbox, files[0]), 'utf8')), { session_id: 'synthetic-late-failure' })
+  const log = hookLog(f)
+  assert.match(log, /REPORTER_TIMEOUT/)
+  assert.doesNotMatch(log, /REPORTER_FAILED|SECRET-PROMPT-WORDS/)
+}))
+
 test('a classifier interrupted while publishing its PID marker still proves its owned process exited', { skip: process.platform !== 'win32' }, t => fixture(async f => {
   const script = join(f.root, 'progress-report.ps1'), pidFile = join(f.home, 'classifier.pid')
   const exitProof = join(f.home, 'classifier-exit.json'), preload = join(f.home, 'partial-classifier-pid.cjs')
@@ -5602,7 +6141,7 @@ test('the installed Codex host grants only seven reviewed hashes and preserves u
   assert.equal(JSON.parse(doctor.stdout).connected, 'unverified')
 }))
 
-const mockCodexServer = f => {
+const mockCodexServer = (f, userAgent) => {
   const hooksJson = join(f.home, '.codex', 'hooks.json')
   const hooksManifest = JSON.parse(readFileSync(hooksJson, 'utf8'))
   const expectedHooks = Object.entries(hooksManifest.hooks).map(([event, list]) => ({
@@ -5613,7 +6152,12 @@ const mockCodexServer = f => {
   const stateFile = join(f.home, 'mock-codex-state.json')
   writeFileSync(stateFile, JSON.stringify({ trusted: true }))
 
+  // `app-server proxy` is the running daemon (#2038): the stand-in daemon when CODEX_MOCK_CONFIG names its config, else none.
   const mockServerScript = `#!/usr/bin/env node
+if (process.argv.includes('proxy')) {
+  if (process.env.CODEX_MOCK_CONFIG) import(${JSON.stringify(pathToFileURL(resolve('tests/helpers/codex-daemon-mock.mjs')).href)});
+  else process.exit(1);
+} else {
 const fs = require('fs');
 const readline = require('readline');
 const rl = readline.createInterface({ input: process.stdin });
@@ -5621,7 +6165,7 @@ rl.on('line', line => {
   try {
     const msg = JSON.parse(line);
     if (msg.method === 'initialize') {
-      process.stdout.write(JSON.stringify({ id: msg.id, result: { capabilities: {} } }) + '\\n');
+      process.stdout.write(JSON.stringify({ id: msg.id, result: { capabilities: {}, ...(${JSON.stringify(userAgent ?? null)} === null ? {} : { userAgent: ${JSON.stringify(userAgent ?? null)} }) } }) + '\\n');
     } else if (msg.method === 'hooks/list') {
       const state = JSON.parse(fs.readFileSync(${JSON.stringify(stateFile)}, 'utf8'));
       const expected = ${JSON.stringify(expectedHooks)};
@@ -5630,7 +6174,7 @@ rl.on('line', line => {
         eventName: item.event,
         command: item.command,
         key: 'hook-' + i,
-        enabled: true,
+        enabled: !(state.disabled && i === 0),
         currentHash: 'sha256:' + 'a'.repeat(64),
         trustStatus: state.trusted ? 'trusted' : 'untrusted'
       }));
@@ -5638,6 +6182,7 @@ rl.on('line', line => {
     }
   } catch {}
 });
+}
 `
   return { stateFile, mockServerScript }
 }
@@ -5709,6 +6254,156 @@ test('a doctor that reached Codex prints a trust step that runs', () => fixture(
   const preview = spawnSync(step, { shell: true, cwd: f.home, env: f.env, encoding: 'utf8', windowsHide: true, timeout: 15000 })
   assert.equal(preview.status, 0, preview.stderr)
   assert.ok(preview.stdout.includes('would trust'), preview.stdout)
+}))
+
+// Codex 0.167.0 never gets a message from the board (#2038): the doctor and setup's Codex line name the version Codex gives
+// against the 0.169.0 the receiver needs, and say to update it when it is older or names none. This mock answers no daemon
+// probe, so a current Codex is not vouched for outright: the line says the running service was not read (codex_915).
+const codexVersions = [['codex_cli_rs/0.167.0 (synthetic)', '0.167.0'], ['codex_cli_rs/0.169.0 (synthetic)', '0.169.0'], [undefined, null]]
+const doctorVersionLine = (s, version) => version === null ? s.localSummary.codexVersionUnnamed('0.169.0') : version === '0.167.0' ? s.localSummary.codexVersionOld(version, '0.169.0') : s.localSummary.codexVersionCurrentUnread(version, '0.169.0')
+
+test('the Codex doctor reports the version Codex names against 0.169.0, and says to update an older one or one that names none, in every language (#2038)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const executable = join(f.home, 'bin', 'codex-mock.js')
+  for (const [userAgent, version] of codexVersions) {
+    const { stateFile, mockServerScript } = mockCodexServer(f, userAgent)
+    f.save(executable, mockServerScript)
+    writeFileSync(stateFile, JSON.stringify({ trusted: true }))
+    const json = f.command(['--codex-doctor', '--codex-bin', executable, '--json'])
+    assert.equal(json.status, 0, json.stderr)
+    assert.equal(JSON.parse(json.stdout).codexVersion, version, String(userAgent))
+    for (const [lang, s] of [['en', EN], ['zh-TW', ZH_TW], ['zh-CN', ZH_CN]]) {
+      const plain = f.command(['--codex-doctor', '--codex-bin', executable, '--lang', lang])
+      assert.equal(plain.status, 0, plain.stderr)
+      const line = doctorVersionLine(s, version)
+      assert.ok(line.includes('0.169.0'), line)
+      assert.ok(plain.stdout.split('\n').includes(line), `${lang} ${userAgent}: ${plain.stdout}`)
+      // Only an older Codex, or one that names no version, is told to update.
+      assert.equal(plain.stdout.includes(s.localSummary.codexVersionOld('0.167.0', '0.169.0')) || plain.stdout.includes(s.localSummary.codexVersionUnnamed('0.169.0')), version !== '0.169.0', `${lang} ${userAgent}`)
+    }
+  }
+}))
+
+test('setup\'s Codex line names the version Codex gives against 0.169.0, and says to update an older one or one that names none (#2038)', () => fixture(f => {
+  assert.equal(setupAgent(f, '--lang', 'en', '--agent', 'codex', '--apply').status, 0)
+  const executable = join(f.home, 'bin', 'codex-mock.js')
+  const keys = { '0.167.0': 'codexOld', '0.169.0': 'codexCurrentUnread', null: 'codexUnnamed' }
+  for (const [userAgent, version] of codexVersions) {
+    const { stateFile, mockServerScript } = mockCodexServer(f, userAgent)
+    f.save(executable, mockServerScript)
+    writeFileSync(stateFile, JSON.stringify({ trusted: true }))
+    for (const [lang, s] of [['en', EN], ['zh-TW', ZH_TW], ['zh-CN', ZH_CN]]) {
+      const preview = setupAgent(f, '--lang', lang, '--agent', 'codex', '--codex-bin', executable)
+      assert.equal(preview.status, 0, preview.stderr)
+      const said = s.setupSummary[keys[version]].replaceAll('{version}', String(version)).replaceAll('{least}', '0.169.0')
+      assert.ok(said.includes('0.169.0'), said)
+      // The line's status before the version differs by language: a board set up in English rewrites its files for another.
+      const line = preview.stdout.split('\n').find(one => one.startsWith('Codex: '))
+      assert.ok(line?.endsWith(`; ${said}`), `${lang} ${userAgent}: ${preview.stdout}`)
+      if (lang === 'en') assert.equal(line, `Codex: ${s.setupSummary.ready}; ${said}`)
+    }
+  }
+}))
+
+// Codex answers initialize, and only its hook check fails (a board hook turned off in /hooks): the doctor and setup still
+// name the version it gave, so an older Codex is still told to update (#2038, Greptile on PR #2043).
+test('the Codex doctor and setup keep the version Codex named when its hook check fails (#2038)', { skip: process.platform === 'win32' && 'the doctor finds Codex on the PATH only as a native .exe or an npm shim on Windows' }, () => fixture(f => {
+  assert.equal(setupAgent(f, '--lang', 'en', '--agent', 'codex', '--apply').status, 0)
+  const bin = join(f.home, 'bin')
+  mkdirSync(bin, { recursive: true })
+  const { stateFile, mockServerScript } = mockCodexServer(f, 'codex_cli_rs/0.167.0 (synthetic)')
+  writeFileSync(join(bin, 'codex'), mockServerScript, { mode: 0o755 })
+  writeFileSync(stateFile, JSON.stringify({ trusted: true, disabled: true }))
+  const pathKey = Object.keys(f.env).find(key => key.toLowerCase() === 'path') ?? 'PATH'
+  const withBinOnPath = { [pathKey]: [bin, f.env[pathKey]].filter(Boolean).join(delimiter) }
+  const old = EN.localSummary.codexVersionOld('0.167.0', '0.169.0')
+  const json = f.command(['--codex-doctor', '--json'], undefined, withBinOnPath)
+  assert.equal(json.status, 0, json.stderr)
+  // The hook check failed, so trust comes from config.toml as before, never true; the version stays.
+  assert.deepEqual([JSON.parse(json.stdout).hooksTrusted === true, JSON.parse(json.stdout).codexVersion], [false, '0.167.0'])
+  const plain = f.command(['--codex-doctor', '--lang', 'en'], undefined, withBinOnPath)
+  assert.ok(plain.stdout.split('\n').includes(old), plain.stdout)
+  const preview = setupAgent(f, '--lang', 'en', '--agent', 'codex', '--codex-bin', join(bin, 'codex'))
+  assert.equal(preview.status, 0, preview.stderr)
+  const said = EN.setupSummary.codexOld.replaceAll('{version}', '0.167.0').replaceAll('{least}', '0.169.0')
+  assert.ok(preview.stdout.split('\n').some(line => line.startsWith('Codex: ') && line.endsWith(`; ${said}`)), preview.stdout)
+  // The version an apply prints is read without listing hooks, so the hook turned off does not hide it there either (Greptile on
+  // PR #2043). The read is the one setup makes after an apply that read Codex back.
+  const version = f.command(['--codex-version', '--agent', 'codex', '--codex-bin', join(bin, 'codex')])
+  assert.equal(version.status, 0, version.stderr)
+  assert.equal(JSON.parse(version.stdout).codexVersion, '0.167.0', version.stdout)
+}))
+
+// The receiver delivers through the running daemon, which keeps its version until it restarts: the doctor and setup name the
+// daemon's version when they reach it, and an older daemon in front of an updated program is told to restart (#2038, codex_912).
+test('the Codex doctor and setup name the running daemon\'s version, and tell an older daemon in front of an updated Codex to restart (#2038)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const executable = join(f.home, 'bin', 'codex-mock.js')
+  const { stateFile, mockServerScript } = mockCodexServer(f, 'codex_cli_rs/0.172.0 (synthetic)')
+  f.save(executable, mockServerScript)
+  writeFileSync(stateFile, JSON.stringify({ trusted: true }))
+  for (const [daemonAgent, daemon] of [['codex_cli_rs/0.167.0 (synthetic)', '0.167.0'], ['codex_cli_rs/0.169.0 (synthetic)', '0.169.0']]) {
+    const config = join(f.home, `daemon-${daemon}.json`)
+    writeFileSync(config, JSON.stringify({ log: join(f.home, `daemon-${daemon}.log`), loaded: [], status: 'idle', userAgent: daemonAgent }))
+    const env = { CODEX_MOCK_CONFIG: config }
+    const json = f.command(['--codex-doctor', '--codex-bin', executable, '--json'], undefined, env)
+    assert.equal(json.status, 0, json.stderr)
+    assert.deepEqual([JSON.parse(json.stdout).codexVersion, JSON.parse(json.stdout).daemonVersion], ['0.172.0', daemon])
+    for (const [lang, s] of [['en', EN], ['zh-TW', ZH_TW], ['zh-CN', ZH_CN]]) {
+      const plain = f.command(['--codex-doctor', '--codex-bin', executable, '--lang', lang], undefined, env)
+      const line = daemon === '0.167.0' ? s.localSummary.codexVersionRestart('0.167.0', '0.172.0', '0.169.0') : s.localSummary.codexVersionCurrent('0.169.0', '0.169.0')
+      assert.ok(line.includes('0.169.0'), line)
+      assert.ok(plain.stdout.split('\n').includes(line), `${lang} ${daemon}: ${plain.stdout}`)
+    }
+    const saved = { ...f.env }
+    Object.assign(f.env, env)
+    try {
+      const preview = setupAgent(f, '--lang', 'en', '--agent', 'codex', '--codex-bin', executable)
+      assert.equal(preview.status, 0, preview.stderr)
+      const said = daemon === '0.167.0' ? EN.setupSummary.codexRestart.replaceAll('{daemon}', '0.167.0').replaceAll('{version}', '0.172.0').replaceAll('{least}', '0.169.0')
+        : EN.setupSummary.codexCurrent.replaceAll('{version}', '0.169.0').replaceAll('{least}', '0.169.0')
+      assert.ok(preview.stdout.split('\n').some(one => one.startsWith('Codex: ') && one.endsWith(`; ${said}`)), preview.stdout)
+    } finally { for (const key of Object.keys(f.env)) delete f.env[key]; Object.assign(f.env, saved) }
+  }
+  // A daemon the probe cannot reach may still be an old one, so an updated program is not called current outright (codex_915).
+  const unreached = f.command(['--codex-doctor', '--codex-bin', executable, '--json'])
+  assert.deepEqual([JSON.parse(unreached.stdout).codexVersion, JSON.parse(unreached.stdout).daemonVersion], ['0.172.0', undefined])
+  for (const [lang, s] of [['en', EN], ['zh-TW', ZH_TW], ['zh-CN', ZH_CN]]) {
+    const plain = f.command(['--codex-doctor', '--codex-bin', executable, '--lang', lang])
+    assert.ok(plain.stdout.split('\n').includes(s.localSummary.codexVersionCurrentUnread('0.172.0', '0.169.0')), `${lang}: ${plain.stdout}`)
+    assert.ok(!plain.stdout.includes(s.localSummary.codexVersionCurrent('0.172.0', '0.169.0')), plain.stdout)
+  }
+  const preview = setupAgent(f, '--lang', 'en', '--agent', 'codex', '--codex-bin', executable)
+  const unread = EN.setupSummary.codexCurrentUnread.replaceAll('{version}', '0.172.0').replaceAll('{least}', '0.169.0')
+  assert.ok(preview.stdout.split('\n').some(one => one.startsWith('Codex: ') && one.endsWith(`; ${unread}`)), preview.stdout)
+}))
+
+// A first setup starts no Codex before the person's yes (#1806), so it names the version once it has applied (#2038, codex_912).
+test('a first Codex setup starts no Codex, and the trust step it prints names the version Codex gives (#2038)', () => fixture(f => {
+  // The stand-in Codex needs the hooks setup writes: set up once to learn them, then remove, so the next setup is a first one.
+  assert.equal(f.install('--apply').status, 0)
+  const executable = join(f.home, 'bin', 'codex-mock.js'), started = join(f.home, 'codex-started.log')
+  const { stateFile, mockServerScript } = mockCodexServer(f, 'codex_cli_rs/0.167.0 (synthetic)')
+  const [shebang, ...rest] = mockServerScript.split('\n')
+  f.save(executable, [shebang, `require('fs').appendFileSync(${JSON.stringify(started)}, process.argv.slice(2).join(' ') + '\\n');`, ...rest].join('\n'))
+  writeFileSync(stateFile, JSON.stringify({ trusted: false }))
+  assert.equal(f.command(['--codex-remove', '--agent', 'codex', '--json', '--apply']).status, 0)
+  assert.equal(existsSync(join(f.root, 'install-codex.json')), false)
+  const said = EN.setupSummary.codexOld.replaceAll('{version}', '0.167.0').replaceAll('{least}', '0.169.0')
+  const preview = setupAgent(f, '--lang', 'en', '--agent', 'codex', '--codex-bin', executable)
+  assert.equal(preview.status, 0, preview.stderr)
+  assert.ok(!preview.stdout.includes(said), preview.stdout)
+  assert.equal(existsSync(started), false, 'the preview started Codex')
+  const applied = setupAgent(f, '--lang', 'en', '--agent', 'codex', '--codex-bin', executable, '--apply')
+  assert.equal(applied.status, 0, applied.stderr)
+  assert.ok(!applied.stdout.includes(said), applied.stdout)
+  assert.equal(existsSync(started), false, 'the files-only apply started Codex')
+  assert.match(applied.stdout, /--codex-trust --codex-bin/)
+  const step = f.command(['--codex-trust', '--agent', 'codex', '--codex-bin', executable, '--lang', 'en'])
+  assert.equal(step.status, 0, step.stderr)
+  assert.ok(step.stdout.split('\n').includes(EN.localSummary.codexVersionOld('0.167.0', '0.169.0')), step.stdout)
+  const json = f.command(['--codex-trust', '--agent', 'codex', '--codex-bin', executable, '--json'])
+  assert.equal(JSON.parse(json.stdout).codexVersion, '0.167.0', json.stdout)
 }))
 
 test('--codex-doctor auto-discovers Codex on PATH and verifies hook trust', { skip: process.platform === 'win32' && 'Windows discovery requires native .exe' }, () => fixture(async f => {
@@ -8053,7 +8748,9 @@ test('Hermes hook events open a session block with its folder, show a closing qu
   }
   fire('on_session_start', { model: 'synthetic', platform: 'cli' })
   const opened = readFileSync(f.progress, 'utf8')
-  assert.match(opened, /^## hermes$/m)
+  // Filed under its folder's name, never its path (#2044).
+  assert.match(opened, /^## a project$/m)
+  assert.ok(!opened.includes(f.home), opened)
   assert.match(opened, new RegExp(`state=waiting .*resume=${id}`))
   assert.doesNotMatch(opened, /- \[\?\]/)
   const record = JSON.parse(readFileSync(join(f.root, 'sessions', `${createHash('sha256').update(`hermes:${id}`).digest('hex')}.json`), 'utf8'))
@@ -8199,7 +8896,7 @@ test('Hermes post_llm_call with a 3 MB conversation_history still lands its stat
   assert.equal(big.status, 0, big.stderr + hookLog(f))
   assert.equal(big.stdout, '')
   const text = readFileSync(f.progress, 'utf8')
-  assert.match(text, /^## hermes$/m, hookLog(f))
+  assert.match(text, /^## project$/m, hookLog(f))
   assert.match(text, /- \[\?\] Ship it now\?/)
   assert.equal(hookLog(f).includes('INPUT_TOO_LARGE'), false)
   // A reply that is itself cut by the 1 MB limit gives a status and no question.
@@ -8251,7 +8948,7 @@ test('setup writes Hermes config where --hermes-dir says, ahead of HERMES_HOME (
   assert.equal(existsSync(hermesConfig(f)), false)
 }))
 
-test('Codex lifecycle hooks never retain conversation and approval payloads, and open nothing that is not a Codex history file', () => fixture(f => {
+test('Codex lifecycle hooks never retain conversation text or an approval payload with no command, and open nothing that is not a Codex history file', () => fixture(f => {
   f.install('--apply')
   const secret = 'DO-NOT-STORE-THIS-PRIVATE-TEXT'
   const transcript = join(f.home, 'nonexistent-transcript')
@@ -8264,6 +8961,253 @@ test('Codex lifecycle hooks never retain conversation and approval payloads, and
   const digest = createHash('sha256').update(`codex:${session}`).digest('hex')
   assert.ok(!readFileSync(join(f.root, 'sessions', `${digest}.json`), 'utf8').includes(secret))
   assert.ok(!existsSync(transcript))
+}))
+
+test('a Codex PermissionRequest names its command and description on the approval step, hides secrets in it, and keeps no other tool input (#1798)', () => fixture(f => {
+  f.install('--apply')
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  const other = 'DO-NOT-STORE-THIS-OTHER-FIELD'
+  const asked = f.event('PermissionRequest', 'turn-1', {
+    tool_name: 'Bash',
+    tool_input: { command: 'Remove-Item -Recurse -Force .\\synthetic-build --password hunter2', description: 'Remove the synthetic build folder', other },
+  })
+  assert.equal(asked.status, 0)
+  const text = readFileSync(f.progress, 'utf8')
+  const step = text.match(/- \[\?\] Codex [^\n]*/)?.[0]
+  assert.ok(step, text)
+  assert.ok(step.includes('Remove-Item -Recurse -Force .\\synthetic-build'), step)
+  assert.ok(step.includes('Remove the synthetic build folder'), step)
+  assert.ok(!step.includes('hunter2'), step)
+  assert.ok(!text.includes(other))
+  assert.match(text, /- \[\?\] Codex [^\n]*\n<!-- native=codex -->\n/)
+  // The board's own views read the same line.
+  const json = JSON.parse(f.command(['--json']).stdout)
+  assert.ok(JSON.stringify(json).includes('Remove the synthetic build folder'))
+  assert.equal(f.event('Stop', 'turn-1').status, 0)
+  assert.ok(readFileSync(f.progress, 'utf8').includes(step.replace('[?]', '[x]')))
+}))
+
+test('a Codex approval command is masked after its white space is made one line, for each way a command line writes a secret (#1798)', () => fixture(f => {
+  f.install('--apply')
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  const secret = 'synthetic-private-value'
+  const hidden = [
+    `deploy --token  ${secret}`,
+    `deploy --password\t${secret}`,
+    `deploy --password\n${secret}`,
+    `deploy --password \r\n  ${secret}`,
+    `deploy --access-token ${secret}`,
+    `deploy --passwd ${secret}`,
+    `deploy --api-key=${secret}`,
+    `deploy --client-secret ${secret}`,
+    `sshpass -p ${secret} ssh host`,
+    `mysql -pSynthetic1${secret} db`,
+    `mysql -p${secret}word db`,
+    `curl -u user:${secret} https://example.invalid`,
+    `curl --user=user:${secret} https://example.invalid`,
+    `curl -u "user:${secret}" https://example.invalid`,
+    `curl https://user:${secret}@example.invalid/path`,
+  ]
+  for (const command of hidden) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command, description: `uses ${command.split(/\s/)[0]} --token  ${secret}` } }).status, 0)
+    const text = readFileSync(f.progress, 'utf8')
+    assert.ok(!text.includes(secret), JSON.stringify(command))
+    assert.ok(text.includes('•••'), JSON.stringify(command))
+  }
+  // An ordinary flag with the same letters is left as it was written, and so is a
+  // short lowercase unquoted value after -p: the heuristic masks only a value with a
+  // digit or a capital, or six letters or more.
+  for (const command of ['mkdir -p build/out', 'find . -name x -print', 'perl -pi -e s/a/b/ file', 'ssh -p 22 host', 'mysql -pabc db', 'deploy --target staging']) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
+    assert.ok(readFileSync(f.progress, 'utf8').includes(`Codex asks to run a command: ${command}\n`), command)
+  }
+}))
+
+test('a Codex approval command masks a quoted password whole, in both quote styles, and a password attached to -u (#1798)', () => fixture(f => {
+  f.install('--apply')
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  const cases = [
+    ['mysql -p"Alpha1 PrivateSuffix" synthetic_db', 'mysql -p••• synthetic_db', 'PrivateSuffix'],
+    ["mysql -p'Alpha1 PrivateSuffix' synthetic_db", 'mysql -p••• synthetic_db', 'PrivateSuffix'],
+    ['curl -uuser:SyntheticPass1 https://example.invalid', 'curl -u••• https://example.invalid', 'SyntheticPass1'],
+    ['curl -u user:SyntheticPass1 https://example.invalid', 'curl -u ••• https://example.invalid', 'SyntheticPass1'],
+    // A quoted value is masked whatever it holds: quotes mark a value typed on purpose,
+    // so the digit, capital and length heuristic for unquoted values never applies.
+    ["mysql -p'x y' synthetic_db", 'mysql -p••• synthetic_db', 'x y'],
+    ['mysql -p"x y" synthetic_db', 'mysql -p••• synthetic_db', 'x y'],
+    // A word right after the closing quote is not one plain span, so the rest of the line goes.
+    ["mysql -p'a b'c synthetic_db", 'mysql -p•••', 'a b'],
+    ['mysql -p"Alpha1 "c synthetic_db', 'mysql -p•••', 'Alpha1'],
+  ]
+  for (const [command, masked, leak] of cases) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
+    const text = readFileSync(f.progress, 'utf8')
+    assert.ok(!text.includes(leak), command)
+    assert.ok(text.includes(`Codex asks to run a command: ${masked}\n`), command)
+  }
+}))
+
+test('a Codex approval command masks a -p password that starts with a dash or an equals sign (#1798)', () => fixture(f => {
+  f.install('--apply')
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  for (const [command, leak] of [
+    ['mysql -p-Secret123 synthetic_db', 'Secret123'],
+    ['mysql -p=Secret123 synthetic_db', 'Secret123'],
+    ['mysql -p--Secret123 synthetic_db', 'Secret123'],
+    ['mysql -p-syntheticword synthetic_db', 'syntheticword'],
+  ]) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
+    const text = readFileSync(f.progress, 'utf8')
+    assert.ok(!text.includes(leak), command)
+    assert.ok(text.includes('Codex asks to run a command: mysql -p••• synthetic_db\n'), command)
+  }
+  // The heuristic reads the letters after the dash or the equals sign, so a bare dash and a short lowercase word stay as written.
+  for (const command of ['mysql -p- synthetic_db', 'mysql -p-abc synthetic_db', 'mysql -p=abc synthetic_db']) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
+    assert.ok(readFileSync(f.progress, 'utf8').includes(`Codex asks to run a command: ${command}\n`), command)
+  }
+}))
+
+test('a Codex approval command masks a password that holds a zero-width or a no-break space to the end of the line, and one after a no-break space (#1805)', () => fixture(f => {
+  f.install('--apply')
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  const zero = '\u200b'
+  const noBreak = '\u00a0'
+  // A shell keeps either mark inside the word and PowerShell may split there, so where a password with one ends is not
+  // known: the card gives up the rest of the line. A password after a no-break space is masked as PowerShell reads it.
+  for (const [command, leak, shown] of [
+    [`mysql --password Synth${zero}eticTail123 synthetic_db`, 'eticTail123', 'mysql --password •••'],
+    [`sshpass -p Ab1${noBreak}SecondHalf ssh synthetic-host`, 'SecondHalf', 'sshpass -p •••'],
+    [`curl -u synthetic:pa${zero}ssTail https://example.test`, 'ssTail', 'curl -u •••'],
+    [`mysql -pAb1${noBreak}TailWord synthetic_db`, 'TailWord', 'mysql -p•••'],
+    [`mysql --password=Synth\retic9 synthetic_db`, 'etic9', 'mysql --password=•••'],
+    [`deploy --password Ab1${noBreak}--token Secret9 synthetic_db`, 'Secret9', 'deploy --password •••'],
+    [`mysql --password${noBreak}Secret99 synthetic_db`, 'Secret99', 'mysql --password ••• synthetic_db'],
+  ]) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
+    const text = readFileSync(f.progress, 'utf8')
+    assert.ok(!text.includes(leak), command)
+    assert.ok(text.includes(`Codex asks to run a command: ${shown}\n`), command)
+  }
+  // A mark that holds no secret shows as a space, as before.
+  assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command: `mkdir -p build${noBreak}out` } }).status, 0)
+  assert.ok(readFileSync(f.progress, 'utf8').includes('Codex asks to run a command: mkdir -p build out\n'))
+}))
+
+test('a Codex approval command masks a password PowerShell reads between a no-break and a zero-width space, and a link password that holds a space (#1805)', () => fixture(f => {
+  f.install('--apply')
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  const zero = '\u200b'
+  const noBreak = '\u00a0'
+  // PowerShell splits at a no-break space and not at a zero-width space, a POSIX shell at neither, so each reading is masked.
+  // A link's password in quotes may hold a space. Where the part after `://` also holds a quote, an escape or white space
+  // elsewhere (quoted pieces side by side, an escaped or doubled quote, a word after the closing quote, an escaped space),
+  // or the scheme is long, the card gives up the rest of the line from `://` on.
+  for (const [command, leak, shown] of [
+    [`mysql --password${noBreak}Ab${zero}TailSecret937 synthetic_db`, 'TailSecret937', 'mysql --password •••'],
+    [`mysql --password${zero}Ab${noBreak}TailSecret937 synthetic_db`, 'TailSecret937', 'mysql --password •••'],
+    [`sshpass${zero}-p${zero}Ab9${zero}TailSecret937 ssh synthetic-host`, 'TailSecret937', 'sshpass -p •••'],
+    ['curl "https://synthetic:Pa1 PrivTail@example.test/x"', 'PrivTail', 'curl "https://•••@example.test/x"'],
+    ["curl 'https://synthetic:Pa1 PrivTail@example.test/x'", 'PrivTail', "curl 'https://•••@example.test/x'"],
+    ['curl "https://synthetic:Pa1\\" PrivTail@example.test/x"', 'PrivTail', 'curl "https://•••'],
+    ["curl 'https://synthetic:Pa1'' PrivTail@example.test/x'", 'PrivTail', "curl 'https://•••"],
+    ['curl "https://synthetic:Pa1 Priv"Tail@example.test/x', 'Priv', 'curl "https://•••'],
+    ['curl "https://u"ser":Head9 Tail9@example.test/x"', 'Tail9', 'curl "https://•••'],
+    ['client "abcdefghijklmnopqrstuvwxyz123456://u:Head9 Tail9@example.test/x"', 'Tail9', 'client "abcdefghijklmnopqrstuvwxyz123456://•••'],
+    ['curl https://synthetic:Pa1\\ PrivTail@example.test/x', 'PrivTail', 'curl https://•••'],
+  ]) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
+    const text = readFileSync(f.progress, 'utf8')
+    assert.ok(!text.includes(leak), command)
+    assert.ok(text.includes(`Codex asks to run a command: ${shown}\n`), command)
+  }
+  // A quoted link with no password, and one with a plain password, show as before.
+  for (const [command, shown] of [
+    ['curl "http://localhost:3000/api" -d mail=synthetic@example.test', 'curl "http://localhost:3000/api" -d mail=synthetic@example.test'],
+    ['curl "https://synthetic:Pa1@example.test/x"', 'curl "https://•••@example.test/x"'],
+  ]) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
+    assert.ok(readFileSync(f.progress, 'utf8').includes(`Codex asks to run a command: ${shown}\n`), command)
+  }
+}))
+
+test('a Codex approval command whose secret is not one plain quoted span is masked to the end of the line (#1798)', () => fixture(f => {
+  f.install('--apply')
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  // Round 5's shapes (adjacent spans, mixed quotes, an escaped quote in either shell, a quote inside an unquoted word), the
+  // same shape after a long flag, an assignment, -u and sshpass, and a key inside a quoted header.
+  const cases = [
+    ['mysql -p"Alpha1 ""Private Tail" synthetic_db', 'mysql -p•••'],
+    ["mysql -p'Alpha1 ''Private Tail' synthetic_db", 'mysql -p•••'],
+    ['mysql -p"Alpha1 "\'Private Tail\' synthetic_db', 'mysql -p•••'],
+    ['mysql -p"Alpha1 \\" Private Tail" synthetic_db', 'mysql -p•••'],
+    ['mysql -p"Alpha1 `" Private Tail" synthetic_db', 'mysql -p•••'],
+    ['mysql -pAlpha1"Private Tail" synthetic_db', 'mysql -p•••'],
+    ['psql --password "Alpha1 ""Private Tail" synthetic_db', 'psql --password •••'],
+    ['PGPASSWORD="Alpha1 ""Private Tail" psql synthetic_db', 'PGPASSWORD=•••'],
+    ['curl -u "user:Alpha1 ""Private Tail" https://example.invalid', 'curl -u •••'],
+    ['sshpass -p "Alpha1 ""Private Tail" ssh host', 'sshpass -p •••'],
+    ['curl -H "X-Api-Key: Alpha1 Private" https://example.invalid', 'curl -H "X-Api-Key: •••'],
+  ]
+  for (const [command, masked] of cases) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
+    const text = readFileSync(f.progress, 'utf8')
+    assert.ok(!text.includes('Private'), command)
+    assert.ok(text.includes(`Codex asks to run a command: ${masked}\n`), command)
+  }
+  // A quote elsewhere in a command with an ordinary -p, or a quoted word after a flag that is no secret, changes nothing.
+  for (const command of ['mkdir -p build && echo "done"', 'find . -path "a b" -print', 'git commit -m "fix password reset"']) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
+    assert.ok(readFileSync(f.progress, 'utf8').includes(`Codex asks to run a command: ${command}\n`), command)
+  }
+}))
+
+test('a Codex approval command whose secret has an escaped space is masked to the end of the line (#1798)', () => fixture(f => {
+  f.install('--apply')
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  // A backslash (POSIX shells) or a backtick (PowerShell) before a space joins the next word to the secret's argument, after -p,
+  // a long flag, -u, sshpass and an assignment alike.
+  const cases = [
+    ['mysql -pAlpha1\\ "Private Tail" synthetic_db', 'mysql -p•••'],
+    ['psql --password Alpha1\\ Private synthetic_db', 'psql --password •••'],
+    ['curl -u user:Alpha1\\ Private https://example.invalid', 'curl -u •••'],
+    ['sshpass -p Alpha1\\ Private ssh host', 'sshpass -p •••'],
+    ['mysql -pAlpha1` Private synthetic_db', 'mysql -p•••'],
+    ['PGPASSWORD=Alpha1\\ Private psql synthetic_db', 'PGPASSWORD=•••'],
+  ]
+  for (const [command, masked] of cases) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
+    const text = readFileSync(f.progress, 'utf8')
+    assert.ok(!text.includes('Private'), command)
+    assert.ok(text.includes(`Codex asks to run a command: ${masked}\n`), command)
+  }
+  // An escaped space in a word that is no secret's changes nothing.
+  for (const command of ['mkdir -p my\\ build', 'cp my\\ notes.txt backup', 'find . -path a\\ b -print']) {
+    assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command } }).status, 0)
+    assert.ok(readFileSync(f.progress, 'utf8').includes(`Codex asks to run a command: ${command}\n`), command)
+  }
+}))
+
+test('a Codex approval command and description lose control characters and bidi marks (#1798)', () => fixture(f => {
+  f.install('--apply')
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  const bad = [...[0, 7, 8, 27, 127, 0x85, 0x202e, 0x2066, 0x200b, 0xfeff].map(code => String.fromCharCode(code)), String.fromCharCode(0x034f, 0xfe0f), String.fromCodePoint(0xE0001)].join('')
+  assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command: `echo a${bad}b${String.fromCharCode(27)}[31mred`, description: `say${bad}hi` } }).status, 0)
+  const step = readFileSync(f.progress, 'utf8').match(/- \[\?\] Codex [^\n]*/)?.[0]
+  assert.equal(step, '- [?] Codex asks to run a command: echo a b [31mred (say hi)')
+}))
+
+test('a long Codex approval command is cut so its description still shows, and a request with no command keeps the plain line (#1798)', () => fixture(f => {
+  f.install('--apply')
+  assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
+  const long = `powershell -NoProfile -Command ${'Get-ChildItem -Recurse | '.repeat(30)}Remove-Item`
+  assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'Bash', tool_input: { command: long, description: 'Remove the synthetic build folder' } }).status, 0)
+  const step = readFileSync(f.progress, 'utf8').match(/- \[\?\] Codex [^\n]*/)?.[0]
+  assert.ok(step)
+  assert.ok([...step.slice(6)].length <= 120, step)
+  assert.ok(step.includes('powershell -NoProfile') && step.includes('…') && step.endsWith('(Remove the synthetic build folder)'), step)
+  assert.equal(f.event('PermissionRequest', 'turn-1', { tool_name: 'apply_patch', tool_input: { patch: 'x' } }).status, 0)
+  assert.match(readFileSync(f.progress, 'utf8'), /- \[\?\] Codex asks to run a command\n/)
 }))
 
 test('a Codex PermissionRequest adds a waiting approval step with a native line, and Stop closes it', () => fixture(f => {
@@ -9689,16 +10633,91 @@ test("opencode: an explicit report naming a project moves the session's block", 
   }, { info: { directory: join(tmpdir(), 'synthetic-move-folder') } })
 })
 
-test('a status hook other than OpenCode keeps its agent heading when its payload names a folder', () => fixture(f => {
+// #2044 helpers. grokCall and hermesTodo are defined further down; they are only called from test bodies.
+const blocksOf = (text, agent) => (text.match(new RegExp(String.raw`<!-- auto session=\S+ agent=${agent} `, 'g')) ?? []).length
+const ownerOf = (agent, session) => createHash('sha256').update(`${agent}:${session}`).digest('hex')
+const folderRecordOf = (f, agent, session) => JSON.parse(readFileSync(join(f.root, 'sessions', ownerOf(agent, session) + '.json'), 'utf8'))
+// The session's own block, its title, and the `## ` heading it sits under, read from the block's opening
+// marker line (its own owner= field), up to the closing marker of the same session.
+const openingOf = (agent, session) => new RegExp(String.raw`^<!-- auto session=(\S+) (?:[^\n]* )?owner=${ownerOf(agent, session)}(?: [^\n]*)? -->\r?$`)
+const linesOf = text => text.split(/\r?\n/)
+const blockLinesOf = (text, agent, session) => {
+  const lines = linesOf(text), opening = openingOf(agent, session)
+  const start = lines.findIndex(line => opening.test(line))
+  if (start < 0) return []
+  const end = lines.indexOf(`<!-- /auto session=${lines[start].match(opening)[1]} -->`, start + 1)
+  return end < 0 ? [] : lines.slice(start, end + 1)
+}
+const blockOf = (text, agent, session) => blockLinesOf(text, agent, session).join('\n')
+const titleOf = (text, agent, session) => blockLinesOf(text, agent, session)[1]?.match(/^### (.*)$/)?.[1]
+const headingOf = (text, agent, session) => {
+  let heading
+  for (const line of linesOf(text)) {
+    if (line.startsWith('## ')) heading = line.slice(3)
+    if (openingOf(agent, session).test(line)) return heading
+  }
+}
+const ownerCount = (text, agent, session) => linesOf(text).filter(line => openingOf(agent, session).test(line)).length
+const folderOf = (agent, folder) => agent === 'grok' ? { workspaceRoot: folder } : { cwd: folder }
+const planOf = (agent, session, step, extra = {}) => agent === 'grok'
+  ? grokCall(session, [{ content: step, priority: 'low', status: 'in_progress' }], extra)
+  : hermesTodo(session, [], { tool_input: { merge: false, todos: [{ id: 'a', content: step, status: 'in_progress' }] }, extra: {}, ...extra })
+const statusOf = (f, agent, session, state, extra = {}) => {
+  const ran = f.command(['--agent-status', '--agent', agent, '--state', state], { session_id: session, ...extra })
+  assert.equal(ran.status, 0, ran.stderr)
+}
+const planEventOf = (f, agent, session, step, extra = {}) => {
+  const ran = f.command(['--plan-event', '--agent', agent], planOf(agent, session, step, extra))
+  assert.equal(ran.status, 0, ran.stderr)
+}
+
+test('#2044 a new Grok or Hermes session files under its folder, Gemini and Muse keep their heading, and a block already under the agent heading keeps it', () => fixture(f => {
   assert.equal(f.install('--apply').status, 0)
-  for (const agent of ['gemini', 'grok', 'muse']) {
-    const result = f.command(['--agent-status', '--agent', agent, '--state', 'working'], { session_id: `synthetic-${agent}-status-session`, cwd: join(tmpdir(), `synthetic-${agent}-folder`) })
+  const digestOf = folder => createHash('sha256').update(process.platform === 'win32' ? resolve(folder).toLowerCase() : resolve(folder)).digest('hex')
+  // Grok names its folder workspaceRoot, Hermes cwd.
+  const folders = { grok: join(tmpdir(), 'synthetic-grok-project'), hermes: join(tmpdir(), 'synthetic-hermes-project') }
+  const cwdOf = (agent, folder) => agent === 'grok' ? { workspaceRoot: folder } : { cwd: folder }
+  for (const [agent, folder] of Object.entries(folders)) {
+    const session = `synthetic-${agent}-folder-session`
+    const result = f.command(['--agent-status', '--agent', agent, '--state', 'working'], { session_id: session, ...cwdOf(agent, folder) })
     assert.equal(result.status, 0, result.stderr)
+    const record = JSON.parse(readFileSync(join(f.root, 'sessions', createHash('sha256').update(`${agent}:${session}`).digest('hex') + '.json'), 'utf8'))
+    assert.equal(record.project, basename(folder))
+    assert.equal(record.title, basename(folder))
+    // The full path lives only as the private session file's digest.
+    assert.equal(record.folderDigest, digestOf(folder))
   }
   const text = readFileSync(f.progress, 'utf8')
-  for (const agent of ['gemini', 'grok', 'muse']) {
-    assert.match(text, new RegExp(String.raw`^## ${agent}\r?$`, 'm'))
-    assert.ok(!text.includes(`synthetic-${agent}-folder`), text)
+  for (const [agent, folder] of Object.entries(folders)) {
+    const name = basename(folder)
+    assert.match(text, new RegExp(String.raw`^## ${name}\r?\n<!-- auto session=\S+ agent=${agent} [^\n]*state=working[^\n]*-->\r?\n### ${name}\r?$`, 'm'), text)
+    assert.ok(!text.includes(`## ${agent}\n`) && !text.includes(`## ${agent}\r\n`), text)
+  }
+  assert.ok(!text.includes(tmpdir()), text)
+  // Gemini (retired) and Muse (frozen) keep their agent's heading when the payload names a folder.
+  for (const agent of ['gemini', 'muse']) {
+    const result = f.command(['--agent-status', '--agent', agent, '--state', 'working'], { session_id: `synthetic-${agent}-status-session`, cwd: join(tmpdir(), `synthetic-${agent}-folder`) })
+    assert.equal(result.status, 0, result.stderr)
+    const kept = readFileSync(f.progress, 'utf8')
+    assert.match(kept, new RegExp(String.raw`^## ${agent}\r?$`, 'm'))
+    assert.ok(!kept.includes(`synthetic-${agent}-folder`), kept)
+  }
+  // A session whose block was written under the agent's heading before keeps that heading.
+  for (const agent of Object.keys(folders)) {
+    const session = `synthetic-${agent}-old-session`
+    // A first event with no folder files under the agent's heading with the fallback title, as before.
+    assert.equal(f.command(['--agent-status', '--agent', agent, '--state', 'working'], { session_id: session }).status, 0)
+    const before = readFileSync(f.progress, 'utf8')
+    assert.equal(headingOf(before, agent, session), agent, before)
+    assert.equal(titleOf(before, agent, session), `Local ${agent} task`, before)
+    const later = f.command(['--agent-status', '--agent', agent, '--state', 'waiting'], { session_id: session, ...cwdOf(agent, join(tmpdir(), `synthetic-${agent}-later`)) })
+    assert.equal(later.status, 0, later.stderr)
+    const after = readFileSync(f.progress, 'utf8')
+    assert.equal(headingOf(after, agent, session), agent, after)
+    assert.equal(titleOf(after, agent, session), `Local ${agent} task`, after)
+    assert.match(blockOf(after, agent, session), /state=waiting/)
+    assert.equal(ownerCount(after, agent, session), 1, after)
+    assert.ok(!after.includes(`synthetic-${agent}-later`), after)
   }
 }))
 
@@ -10252,8 +11271,8 @@ test('OpenClaw session events carry the session folder and progress_card reports
   for (const name of ['before_prompt_build', 'agent_turn_prepare', 'before_model_resolve', 'before_agent_reply', 'llm_input', 'llm_output', 'before_agent_finalize', 'agent_end', 'before_agent_run', 'before_agent_start']) assert.ok(!hooks.has(name), name)
   assert.equal(tool.name, 'progress_card')
   assert.deepEqual(tool.parameters.required, ['steps'])
-  // The plugin reads no reply text: the tool description and the installed skill both tell the agent
-  // to send a closing question as a [?] step before the turn ends.
+  // The tool description and the installed skill both tell the agent it can send a closing question
+  // as a [?] step before the turn ends; the turn's last reply also reaches the board (#2047).
   assert.match(tool.description, /- \[\?\] <the question>/)
   assert.match(tool.description, /before you end the turn/)
   const skillText = readFileSync(join(f.home, '.openclaw', 'skills', 'agent-board', 'SKILL.md'), 'utf8')
@@ -10322,6 +11341,197 @@ test('OpenClaw progress_card derives omitted fields from steps and uses the host
   assert.equal(existsSync(recordOf(injected)), false)
   await assert.rejects(tool.execute('bad-state', { state: 'missing', steps: ['- [ ] Continue'] }), /INVALID_STATE/)
   await assert.rejects(tool.execute('bad-title', { title: null, steps: ['- [ ] Continue'] }), /INVALID_TEXT/)
+}))
+
+test('#2047 an OpenClaw turn that ends on a question shows that question, and nothing else of the reply reaches the board', () => fixture(async f => {
+  assert.equal(f.install('--agent', 'openclaw', '--apply').status, 0)
+  // The installed plugin, with its report command wrapped by a recorder that logs every report the plugin
+  // sends (arguments and stdin) and then runs the real writer with the same input.
+  const installed = readFileSync(join(f.root, 'adapters', 'openclaw', 'agent-board-local.mjs'), 'utf8')
+  const writer = /spawnSync\("[^"]+", \[("[^"]+")/.exec(installed)?.[1]
+  assert.ok(writer, 'the report command in the installed plugin')
+  const sent = join(f.home, 'openclaw-reports.jsonl'), recorder = join(f.home, 'openclaw-recorder.mjs')
+  writeFileSync(recorder, `import { appendFileSync, readFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+const input = readFileSync(0, 'utf8')
+appendFileSync(${JSON.stringify(sent)}, JSON.stringify({ args: process.argv.slice(2), input: JSON.parse(input) }) + '\\n')
+const result = spawnSync(process.execPath, [${writer}, ...process.argv.slice(2)], { input, encoding: 'utf8', windowsHide: true })
+process.stdout.write(result.stdout ?? '')
+process.stderr.write(result.stderr ?? '')
+process.exit(result.status ?? 1)
+`)
+  const wrapped = join(f.root, 'adapters', 'openclaw', 'agent-board-local-recorded.mjs')
+  writeFileSync(wrapped, installed.replace(`[${writer}`, `[${JSON.stringify(recorder)}`))
+  const plugin = (await import(pathToFileURL(wrapped))).default
+  const reports = () => existsSync(sent) ? readFileSync(sent, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : []
+  const work = join(f.home, 'work')
+  mkdirSync(work)
+  const hooks = new Map()
+  const subscriptions = []
+  plugin.register({
+    on: (name, fn) => hooks.set(name, fn), config: {}, runtime: { agent: { resolveAgentWorkspaceDir: () => work } },
+    registerTool: () => {},
+    agent: { events: { registerAgentEventSubscription: value => { subscriptions.push(value) } } },
+  })
+  // Still no hook that receives the prompt or the conversation.
+  for (const name of ['before_prompt_build', 'agent_turn_prepare', 'before_model_resolve', 'before_agent_reply', 'llm_input', 'llm_output', 'before_agent_finalize', 'agent_end', 'before_agent_run', 'before_agent_start']) assert.ok(!hooks.has(name), name)
+  const lifecycle = subscriptions.find(one => one.streams?.includes('lifecycle'))
+  const replies = subscriptions.find(one => one.streams?.includes('assistant'))
+  assert.ok(lifecycle, 'the lifecycle subscription')
+  assert.ok(replies, 'a subscription to the assistant stream')
+  // Only the assistant's own text: no tool, item, thinking or other stream.
+  assert.deepEqual(replies.streams, ['assistant'])
+  const recordFile = id => join(f.root, 'sessions', createHash('sha256').update(`openclaw:${id}`).digest('hex') + '.json')
+  const record = id => JSON.parse(readFileSync(recordFile(id), 'utf8'))
+  // Every lifecycle report carries metadata only, and a reply only on the Stop of a run that ended.
+  const METADATA = ['session_id', 'turn_id', 'hook_event_name', 'prompt_submitted', 'cwd']
+  const stopOf = (id, run) => {
+    const stops = reports().filter(one => one.input.session_id === id && one.input.turn_id === run && one.input.hook_event_name === 'Stop')
+    assert.equal(stops.length, 1, `one Stop for ${run}`)
+    return stops[0]
+  }
+  const turn = async (id, texts, phase = 'end') => {
+    const run = `${id}-run`
+    await hooks.get('session_start')({ sessionId: id }, { sessionId: id })
+    await lifecycle.handle({ stream: 'lifecycle', sessionId: id, runId: run, data: { phase: 'start' } })
+    const before = reports().length
+    // A message's text grows on one item; a second item is a new message.
+    for (const [index, text] of texts.entries()) await replies.handle({ stream: 'assistant', sessionId: id, runId: run, data: typeof text === 'string' ? { itemId: `${run}-item-${index}`, text, delta: text } : text })
+    // While the run works, the assistant events send nothing and the card shows no question.
+    assert.equal(reports().length, before, 'no report from an assistant event')
+    assert.equal(record(id).state, 'working')
+    assert.equal(record(id).asked, undefined)
+    await lifecycle.handle({ stream: 'lifecycle', sessionId: id, runId: run, data: { phase } })
+    assert.equal(reports().length, before + 1, 'one report at the run end')
+    return { record: record(id), stop: stopOf(id, run).input }
+  }
+  const reply = (stop, expected) => {
+    assert.deepEqual(Object.keys(stop).filter(key => !METADATA.includes(key)), expected === undefined ? [] : ['last_assistant_message'])
+    assert.equal(stop.last_assistant_message, expected)
+  }
+  // The assistant stream carries each message's text so far; the last one is the turn's last reply.
+  const final = 'I checked the synthetic files and found synthetic-secret-beta.\n\nShould I keep the synthetic branch?'
+  const asked = await turn('openclaw-question-session', [
+    'Synthetic earlier message that names synthetic-secret-alpha.',
+    { itemId: 'openclaw-question-session-run-item-1', text: 'I checked the synthetic files', delta: 'I checked the synthetic files' },
+    { itemId: 'openclaw-question-session-run-item-1', text: final, delta: final.slice('I checked the synthetic files'.length) },
+  ])
+  assert.equal(asked.record.state, 'waiting')
+  assert.equal(asked.record.steps[asked.record.asked], '- [?] Should I keep the synthetic branch?')
+  assert.match(readFileSync(f.progress, 'utf8'), /^- \[\?\] Should I keep the synthetic branch\?$/m)
+  // The Stop sends the last reply alone: no earlier message, prompt or tool output.
+  reply(asked.stop, final)
+  assert.equal(asked.stop.prompt_submitted, false)
+  // Trimmed to the closing question: the rest of the reply and the earlier messages are kept nowhere.
+  const kept = () => [readFileSync(f.progress, 'utf8'), ...readdirSync(f.root, { recursive: true }).map(name => join(f.root, name)).filter(path => statSync(path).isFile() && path !== wrapped).map(path => readFileSync(path, 'utf8'))].join('\n')
+  for (const words of ['synthetic-secret-alpha', 'synthetic-secret-beta', 'I checked the synthetic files']) assert.ok(!kept().includes(words), words)
+  // Every report of the plugin is a lifecycle event with metadata only; a reply rides only on a run's Stop.
+  const everyReport = () => {
+    for (const { args, input } of reports()) {
+      assert.equal(args[args.indexOf('--agent') + 1], 'openclaw')
+      assert.ok(args.includes('--codex-event'))
+      assert.deepEqual(Object.keys(input).filter(key => !METADATA.includes(key) && !(input.hook_event_name === 'Stop' && key === 'last_assistant_message')), [], `${input.hook_event_name} of ${input.session_id}`)
+    }
+  }
+  everyReport()
+  // The reports one step adds: exactly one Stop of that session and run.
+  const onlyStop = async (id, run, step) => {
+    const from = reports().length
+    await step()
+    const added = reports().slice(from).map(one => one.input)
+    assert.equal(added.length, 1, `one report for ${run}`)
+    assert.equal(added[0].hook_event_name, 'Stop')
+    assert.equal(added[0].session_id, id)
+    assert.equal(added[0].turn_id, run)
+    return added[0]
+  }
+
+  // A reply that asks and then answers on the same line keeps the shared trimmer's result, as Codex's does (#2050).
+  const answered = await turn('openclaw-answered-session', ['Should I start? No, the work is complete.'])
+  reply(answered.stop, 'Should I start? No, the work is complete.')
+  assert.equal(answered.record.steps[answered.record.asked], '- [?] Should I start?')
+
+  // A turn whose last reply asks nothing, one that fails, and one with no reply put no question on the card;
+  // the failed and the silent ones send no text at all.
+  for (const [id, texts, phase, sends] of [
+    ['openclaw-statement-session', ['Should I start? No: synthetic-secret-gamma is done.', 'Synthetic work is done. Nothing is left to do.'], 'end', 'Synthetic work is done. Nothing is left to do.'],
+    ['openclaw-error-session', ['Should I try synthetic-secret-delta again?'], 'error'],
+    ['openclaw-silent-session', []],
+    ['openclaw-blank-session', ['   \n  ']],
+    ['openclaw-replaced-session', ['Should I keep synthetic-secret-epsilon?', { itemId: 'openclaw-replaced-session-run-item-0', text: '', delta: '', replace: true }]],
+    // An accepted reply that grows past the plugin's size cap is dropped, not sent as its earlier text.
+    ['openclaw-huge-session', ['Should I keep synthetic-secret-iota?', { itemId: 'openclaw-huge-session-run-item-0', text: `Should I keep synthetic-secret-iota? ${'synthetic filler '.repeat(16000)}\n\nShould I keep the huge synthetic reply?`, delta: '' }]],
+  ]) {
+    const ended = await turn(id, texts, phase)
+    assert.equal(ended.record.state, 'waiting', id)
+    assert.equal(ended.record.asked, undefined, id)
+    assert.ok(!ended.record.steps.some(step => step.startsWith('- [?] ')), id)
+    reply(ended.stop, sends)
+    // A failed run holds no reply: a later end of the same run, with no new start, sends no text.
+    if (phase === 'error') reply(await onlyStop(id, `${id}-run`, () => lifecycle.handle({ stream: 'lifecycle', sessionId: id, runId: `${id}-run`, data: { phase: 'end' } })), undefined)
+  }
+  // Text that follows a replace is the reply.
+  const after = await turn('openclaw-after-replace-session', ['Should I keep synthetic-secret-zeta?', { itemId: 'openclaw-after-replace-session-run-item-0', text: '', delta: '', replace: true }, 'Should I open the synthetic page?'])
+  assert.equal(after.record.steps[after.record.asked], '- [?] Should I open the synthetic page?')
+  reply(after.stop, 'Should I open the synthetic page?')
+  for (const words of ['synthetic-secret-gamma', 'synthetic-secret-delta', 'synthetic-secret-epsilon', 'synthetic-secret-zeta', 'synthetic-secret-iota', 'Nothing is left to do', 'synthetic filler']) assert.ok(!kept().includes(words), words)
+
+  const errors = join(f.root, 'hook-errors.log')
+  assert.ok(!existsSync(errors) || !/openclaw/.test(readFileSync(errors, 'utf8')))
+
+  // Two runs of one session: a late assistant event of the ended run, or the older run's end, never puts its text on the card.
+  const id = 'openclaw-two-runs-session'
+  const event = (runId, stream, data) => (stream === 'assistant' ? replies : lifecycle).handle({ stream, sessionId: id, runId, data })
+  await hooks.get('session_start')({ sessionId: id }, { sessionId: id })
+  await event('run-a', 'lifecycle', { phase: 'start' })
+  await event('run-a', 'assistant', { text: 'Should I keep synthetic-secret-eta?' })
+  await event('run-b', 'lifecycle', { phase: 'start' })
+  await event('run-b', 'assistant', { text: 'Should I keep the newer synthetic run?' })
+  // The older run's end is stale: the card stays working on the newer run, with no question.
+  await event('run-a', 'lifecycle', { phase: 'end' })
+  assert.match(readFileSync(errors, 'utf8'), /openclaw REPORTER_FAILED/)
+  assert.ok(!readFileSync(errors, 'utf8').includes('synthetic-secret'))
+  assert.equal(record(id).state, 'working')
+  assert.equal(record(id).asked, undefined)
+  await event('run-b', 'lifecycle', { phase: 'end' })
+  assert.equal(record(id).steps[record(id).asked], '- [?] Should I keep the newer synthetic run?')
+  reply(stopOf(id, 'run-b').input, 'Should I keep the newer synthetic run?')
+  // A late assistant event of the ended run sends nothing and is not held: a second end of that run sends no text.
+  const settled = reports().length
+  await event('run-b', 'assistant', { text: 'Should I keep synthetic-secret-theta?' })
+  assert.equal(reports().length, settled)
+  reply(await onlyStop(id, 'run-b', () => event('run-b', 'lifecycle', { phase: 'end' })), undefined)
+  await event('run-c', 'lifecycle', { phase: 'start' })
+  await event('run-c', 'lifecycle', { phase: 'end' })
+  reply(stopOf(id, 'run-c').input, undefined)
+  // A run id the host starts again is a new run: its reply is sent again.
+  await event('run-c', 'lifecycle', { phase: 'start' })
+  const reused = reports().length
+  await event('run-c', 'assistant', { text: 'Should I reuse the synthetic run id?' })
+  assert.equal(reports().length, reused, 'no report from an assistant event')
+  reply(await onlyStop(id, 'run-c', () => event('run-c', 'lifecycle', { phase: 'end' })), 'Should I reuse the synthetic run id?')
+  assert.ok(!record(id).steps.some(step => step.includes('synthetic-secret')))
+  for (const words of ['synthetic-secret-eta', 'synthetic-secret-theta']) assert.ok(!kept().includes(words), words)
+  // Across every scenario above: no report but a Stop carries any text of the reply.
+  everyReport()
+}))
+
+test('#2047 an OpenClaw stop queued behind a busy board keeps only the closing question and replays it', () => fixture(f => {
+  assert.equal(f.install('--agent', 'openclaw', '--apply').status, 0)
+  const id = 'synthetic-openclaw-queued-question'
+  const event = (name, extra = {}, env) => f.command(['--codex-event', '--agent', 'openclaw'], { session_id: id, turn_id: 'queued-run', hook_event_name: name, prompt_submitted: false, ...extra }, env)
+  assert.equal(event('UserPromptSubmit').status, 0)
+  const locked = lockedProgress(f)
+  const queued = event('Stop', { last_assistant_message: 'SYNTHETIC-PRIVATE-QUEUED\n\nKeep this choice?' }, locked.env)
+  assert.equal(queued.status, 0, queued.stderr)
+  const files = pendingFiles(f)
+  assert.equal(files.length, 1)
+  const contents = readFileSync(join(f.root, 'pending', files[0]), 'utf8')
+  assert.equal(JSON.parse(contents).payload.question, 'Keep this choice?')
+  assert.ok(!contents.includes('SYNTHETIC-PRIVATE-QUEUED'))
+  unlinkSync(locked.marker)
+  assert.equal(f.command(['--agent-status', '--agent', 'grok', '--state', 'working'], { sessionId: 'synthetic-grok-other-session' }).status, 0)
+  assert.match(readFileSync(f.progress, 'utf8'), /- \[\?\] Keep this choice\?/)
 }))
 
 test('a report from a folder binds to an openclaw record that holds the folder and refuses one that does not', () => fixture(f => {
@@ -10949,24 +12159,13 @@ test('a DeepSeek take whose connection to the board is cut asks again within its
   mkdirSync(f.directory, { recursive: true })
   f.save(join(f.directory, 'server.lock'), String(process.pid))
   // cuts: takes cut; isAllCut: every request cut, the hand-back too; isHanging: takes never answered; late: the first cut waits;
-  // isOlder: a board from before named claims (a named take refused, an unnamed one cut); isLong: an answer too long to read.
-  let seen = [], cuts = 0, isAllCut = false, isHanging = false, late = 0, asked = [], isOlder = false, isLong = false
+  // isLong: an answer too long to read.
+  let seen = [], cuts = 0, isAllCut = false, isHanging = false, late = 0, asked = [], isLong = false
   const board = createServer((req, res) => {
     seen.push(req.url.split('?')[0].split('/').at(-1))
     const isTake = req.url.startsWith('/api/messages/mailbox-turn')
     if (isTake) asked.push(Date.now())
     if (isAllCut) { req.socket.destroy(); return }
-    if (isTake && isOlder) {
-      let body = ''
-      req.on('data', chunk => { body += chunk })
-      req.on('end', () => {
-        if (JSON.parse(body).ref === undefined) { req.socket.destroy(); return }
-        res.statusCode = 400
-        res.setHeader('content-type', 'application/json')
-        res.end(JSON.stringify({ error: 'UNKNOWN_FIELD' }))
-      })
-      return
-    }
     if (isTake && isLong) { res.setHeader('content-type', 'application/json'); res.end('x'.repeat(70_000)); return }
     if (isTake && isHanging) return
     if (isTake && cuts > 0) {
@@ -11041,17 +12240,6 @@ test('a DeepSeek take whose connection to the board is cut asks again within its
     assert.match(slow.stderr, /ECONNRESET/)
     assert.ok(asked.length > 1 && asked.at(-1) - asked[0] < 5000, asked.map(at => at - asked[0]).join(' '))
 
-    // A board from before named claims: its unnamed take is cut, and a claim with no name cannot be handed back, so the
-    // error is reported at once, not asked again.
-    seen = []
-    isOlder = true
-    const older = await take()
-    isOlder = false
-    assert.notEqual(older.status, 0)
-    assert.equal(older.stdout, '')
-    assert.match(older.stderr, /ECONNRESET/)
-    assert.deepEqual(seen, ['mailbox-turn', 'mailbox-turn'])
-
     // An answer too long to read is ended by the take itself: deferred, as before #1631, and not asked again.
     seen = []
     isLong = true
@@ -11060,6 +12248,45 @@ test('a DeepSeek take whose connection to the board is cut asks again within its
     assert.equal(long.status, 0, long.stderr)
     assert.deepEqual(JSON.parse(long.stdout.trim().split(/\r?\n/).pop()), { watch: f.directory, message: null, deferred: true })
     assert.deepEqual(seen, ['mailbox-turn', 'mailbox-release'])
+  } finally {
+    board.closeAllConnections()
+    await new Promise(done => board.close(done))
+  }
+}))
+
+test('a DeepSeek take on a board started before claims had names asks once and exits with BOARD_OLDER', () => mailboxFixture(async f => {
+  const { createServer } = await import('node:http')
+  mkdirSync(f.directory, { recursive: true })
+  f.save(join(f.directory, 'server.lock'), String(process.pid))
+  // A board from before named claims refuses the name; a take without one is cut, so a claim it made could not go back (#1638).
+  const seen = []
+  const board = createServer((req, res) => {
+    let body = ''
+    req.on('data', chunk => { body += chunk })
+    req.on('end', () => {
+      const parsed = JSON.parse(body || '{}')
+      seen.push([req.url.split('?')[0].split('/').at(-1), parsed.ref !== undefined])
+      if (parsed.ref === undefined) { req.socket.destroy(); return }
+      res.statusCode = 400
+      res.setHeader('content-type', 'application/json')
+      res.end(JSON.stringify({ error: 'UNKNOWN_FIELD' }))
+    })
+  })
+  try {
+    await new Promise(done => board.listen(0, '127.0.0.1', done))
+    f.save(join(f.directory, 'server.owner'), JSON.stringify({ pid: process.pid, url: `http://127.0.0.1:${board.address().port}/?t=synthetic` }))
+    const older = await new Promise(done => {
+      const child = spawn(process.execPath, [f.script, '--home', f.home, '--data-dir', f.root, '--progress-file', f.progress, '--agent', 'deepseek', '--mailbox', 'take', '--session', 'deepseek-old-session'], { cwd: f.home, env: f.env, windowsHide: true })
+      let stdout = '', stderr = ''
+      child.stdout.on('data', chunk => { stdout += chunk })
+      child.stderr.on('data', chunk => { stderr += chunk })
+      const timer = setTimeout(() => child.kill(), 15000)
+      child.on('close', status => { clearTimeout(timer); done({ status, stdout, stderr }) })
+    })
+    assert.notEqual(older.status, 0)
+    assert.equal(older.stdout, '')
+    assert.match(older.stderr, /BOARD_OLDER/)
+    assert.deepEqual(seen, [['mailbox-turn', true]])
   } finally {
     board.closeAllConnections()
     await new Promise(done => board.close(done))
@@ -12024,6 +13251,54 @@ const holdAutomaticRecovery = f => {
   f.save(file, JSON.stringify({ version: 1, pid: process.pid, token: createHash('sha256').update(f.root).digest('hex').slice(0, 32), created: Date.now() }))
 }
 
+
+test('#2044 a Grok or Hermes event queued while the board was busy files under its folder when replayed', () => fixture(f => {
+  assert.equal(f.install('--agent', 'grok', '--apply').status, 0)
+  assert.equal(f.install('--agent', 'hermes', '--apply').status, 0)
+  holdAutomaticRecovery(f)
+  const worker = join(f.root, 'agent-board-hook.mjs')
+  const fields = (agent, folder) => agent === 'grok' ? { sessionId: `${agent}-raw-folder-1`, workspaceRoot: folder } : { session_id: `${agent}-raw-folder-1`, cwd: folder }
+  // The hook worker ran out of time: it queues the event as a raw entry, keeping only the folder of the payload.
+  for (const agent of ['grok', 'hermes']) {
+    const raw = spawnSync(process.execPath, [worker, '--hook-version', '1', '--hook-deadline', String(Date.now() - 1), '--agent-status', '--agent', agent, '--state', 'working', '--progress-file', f.progress], {
+      env: f.env, input: JSON.stringify({ ...fields(agent, join(f.home, `synthetic-${agent}-raw`)), prompt: 'SYNTHETIC-PRIVATE-RAW-PROMPT' }), encoding: 'utf8', windowsHide: true, timeout: 15000,
+    })
+    assert.equal(raw.status, 0, raw.stderr)
+  }
+  assert.equal(pendingFiles(f).filter(name => name.endsWith('.raw.json')).length, 2)
+  const recovered = f.command(['--recover-hooks'])
+  assert.equal(recovered.status, 0, recovered.stderr)
+  assert.deepEqual(pendingFiles(f), [])
+  const text = readFileSync(f.progress, 'utf8')
+  for (const agent of ['grok', 'hermes']) assert.match(text, new RegExp(String.raw`^## synthetic-${agent}-raw\r?\n<!-- auto session=\S+ agent=${agent} [^\n]*-->\r?\n### synthetic-${agent}-raw\r?$`, 'm'), text)
+  assert.ok(!text.includes(f.home) && !text.includes('SYNTHETIC-PRIVATE-RAW-PROMPT'), text)
+  // The progress file was locked: the event waits in the queue with its folder's name, and the next
+  // report replays it first, so a plan for the same session lands in the block it opened.
+  const locked = lockedProgress(f)
+  const session = 'grok-queued-folder-1'
+  const queued = f.command(['--agent-status', '--agent', 'grok', '--state', 'working'], { sessionId: session, workspaceRoot: join(f.home, 'synthetic-grok-queued') }, locked.env)
+  assert.equal(queued.status, 0, queued.stderr)
+  const [entry] = pendingFiles(f)
+  assert.equal(JSON.parse(readFileSync(join(f.root, 'pending', entry), 'utf8')).folder, 'synthetic-grok-queued')
+  // A queued Hermes event written before #2044 has no folder: it replays under the agent's heading.
+  const hermesLocked = f.command(['--agent-status', '--agent', 'hermes', '--state', 'working'], { session_id: 'hermes-queued-old-1', cwd: join(f.home, 'synthetic-hermes-queued') }, locked.env)
+  assert.equal(hermesLocked.status, 0, hermesLocked.stderr)
+  const hermesEntry = pendingFiles(f).find(name => name !== entry)
+  const older = JSON.parse(readFileSync(join(f.root, 'pending', hermesEntry), 'utf8'))
+  delete older.folder
+  writeFileSync(join(f.root, 'pending', hermesEntry), JSON.stringify(older))
+  unlinkSync(locked.marker)
+  planEventOf(f, 'grok', session, 'Grok queued step', { workspaceRoot: join(f.home, 'synthetic-grok-queued') })
+  assert.deepEqual(pendingFiles(f), [])
+  const after = readFileSync(f.progress, 'utf8')
+  assert.equal(headingOf(after, 'grok', session), 'synthetic-grok-queued', after)
+  assert.equal(titleOf(after, 'grok', session), 'synthetic-grok-queued', after)
+  assert.equal(ownerCount(after, 'grok', session), 1, after)
+  // The plan that came after the queued status landed in the block that status opened.
+  assert.match(blockOf(after, 'grok', session), /^- \[~\] Grok queued step\r?$/m, after)
+  assert.match(after, /^## hermes\r?\n<!-- auto session=\S+ agent=hermes /m, after)
+  assert.ok(!after.includes('synthetic-hermes-queued') && !after.includes(f.home), after)
+}))
 
 test('a first Codex event names its block and project after its working folder', () => fixture(f => {
   assert.equal(f.install('--apply').status, 0)
@@ -13290,10 +14565,13 @@ test('after setup apply each connected hook delivers one synthetic event to the 
   for (const [agent, file, event] of definitions) {
     const groups = JSON.parse(readFileSync(file, 'utf8')).hooks[event]
     assert.equal(groups.length, 1, agent)
-    const command = groups[0].command ?? groups[0].hooks[0].command
+    // Codex's connector group runs the hook worker, then the reporter (#1838): fire them in order, as Codex does.
+    const commands = groups[0].command !== undefined ? [groups[0].command] : groups[0].hooks.map(hook => hook.command)
     const id = `synthetic-connected-${agent}`
-    const fired = await fireCommand(f, command, JSON.stringify({ session_id: id, conversation_id: id, generation_id: 'synthetic-turn', hook_event_name: event, cwd: f.home, last_assistant_message: `Synthetic ${agent} report`, text: `Synthetic ${agent} report`, prompt_response: `Synthetic ${agent} report` }))
-    assert.equal(fired.status, 0, `${agent}: ${hookFailure(fired)}`)
+    for (const command of commands) {
+      const fired = await fireCommand(f, command, JSON.stringify({ session_id: id, conversation_id: id, generation_id: 'synthetic-turn', hook_event_name: event, cwd: f.home, last_assistant_message: `Synthetic ${agent} report`, text: `Synthetic ${agent} report`, prompt_response: `Synthetic ${agent} report` }))
+      assert.equal(fired.status, 0, `${agent}: ${hookFailure(fired)}`)
+    }
     const inbox = join(dirname(progress), 'progress-inbox')
     const delivered = readdirSync(inbox).filter(name => name.startsWith(`${agent}-turn-`) && name.endsWith('.json'))
     assert.equal(delivered.length, 1, agent)
@@ -15564,6 +16842,121 @@ test('#922 a Gemini and a Grok plan event with no earlier block file under their
   assert.match(text, /^## gemini\r?$/m)
   assert.match(text, /^## grok\r?$/m)
   assert.ok(!text.includes('## Codex') && !text.includes('ignored-folder'), text)
+}))
+
+test('#2044 a Grok and a Hermes plan event with a folder and no earlier block file under the folder name', () => fixture(f => {
+  assert.equal(f.install('--agent', 'grok', '--apply').status, 0)
+  assert.equal(f.install('--agent', 'hermes', '--apply').status, 0)
+  // Each fresh plan block is read right after its own event: under the folder's name, titled by the plan's current step.
+  const grok = f.command(['--plan-event', '--agent', 'grok'], grokCall('grok-plan-folder-1', [{ content: 'Grok step', priority: 'low', status: 'in_progress' }], { workspaceRoot: join(f.home, 'synthetic-grok-plan') }))
+  assert.equal(grok.status, 0, grok.stderr)
+  const afterGrok = readFileSync(f.progress, 'utf8')
+  assert.equal(headingOf(afterGrok, 'grok', 'grok-plan-folder-1'), 'synthetic-grok-plan', afterGrok)
+  assert.equal(titleOf(afterGrok, 'grok', 'grok-plan-folder-1'), 'Grok step', afterGrok)
+  assert.match(blockOf(afterGrok, 'grok', 'grok-plan-folder-1'), /^- \[~\] Grok step$/m)
+  assert.ok(!/^## grok\r?$/m.test(afterGrok) && !afterGrok.includes(f.home), afterGrok)
+  const hermes = f.command(['--plan-event', '--agent', 'hermes'], hermesTodo('hermes-plan-folder-1', [], { tool_input: { merge: false, todos: [{ id: 'a', content: 'Hermes step', status: 'in_progress' }] }, extra: {}, cwd: join(f.home, 'synthetic-hermes-plan') }))
+  assert.equal(hermes.status, 0, hermes.stderr)
+  const text = readFileSync(f.progress, 'utf8')
+  assert.equal(headingOf(text, 'hermes', 'hermes-plan-folder-1'), 'synthetic-hermes-plan', text)
+  assert.equal(titleOf(text, 'hermes', 'hermes-plan-folder-1'), 'Hermes step', text)
+  assert.match(blockOf(text, 'hermes', 'hermes-plan-folder-1'), /^- \[~\] Hermes step$/m)
+  assert.ok(!/^## (?:grok|hermes)\r?$/m.test(text) && !text.includes(f.home), text)
+  // A Grok or Hermes plan event that names no folder files under the agent's own heading, never Codex's.
+  planEventOf(f, 'grok', 'grok-plan-nofolder-1', 'Grok bare step')
+  planEventOf(f, 'hermes', 'hermes-plan-nofolder-1', 'Hermes bare step')
+  const bare = readFileSync(f.progress, 'utf8')
+  assert.equal(headingOf(bare, 'grok', 'grok-plan-nofolder-1'), 'grok', bare)
+  assert.equal(headingOf(bare, 'hermes', 'hermes-plan-nofolder-1'), 'hermes', bare)
+  assert.ok(!bare.includes('## Codex'), bare)
+}))
+
+test('#2044 a later Grok or Hermes event keeps the heading its block already has, whichever folder it names', () => fixture(f => {
+  assert.equal(f.install('--agent', 'grok', '--apply').status, 0)
+  assert.equal(f.install('--agent', 'hermes', '--apply').status, 0)
+  const digestOf = folder => createHash('sha256').update(process.platform === 'win32' ? resolve(folder).toLowerCase() : resolve(folder)).digest('hex')
+  for (const agent of ['grok', 'hermes']) {
+    const session = `${agent}-moved-folder-1`
+    const first = join(f.home, `synthetic-${agent}-first`), other = join(f.home, `synthetic-${agent}-other`)
+    const name = `synthetic-${agent}-first`
+    const stays = (digest, label) => {
+      const text = readFileSync(f.progress, 'utf8')
+      assert.equal(headingOf(text, agent, session), name, `${label}\n${text}`)
+      assert.equal(titleOf(text, agent, session), name, `${label}\n${text}`)
+      assert.equal(ownerCount(text, agent, session), 1, `${label}\n${text}`)
+      assert.ok(!text.includes(`synthetic-${agent}-other`) && !new RegExp(String.raw`^## ${agent}\r?$`, 'm').test(text), `${label}\n${text}`)
+      assert.equal(folderRecordOf(f, agent, session).folderDigest, digest, label)
+      return text
+    }
+    statusOf(f, agent, session, 'working', folderOf(agent, first))
+    stays(digestOf(first), 'status in folder A')
+    // A plan naming folder B moves nothing and, being a report, leaves the folder digest as it was.
+    planEventOf(f, agent, session, `${agent} moved step`, folderOf(agent, other))
+    assert.match(blockOf(stays(digestOf(first), 'plan in folder B'), agent, session), new RegExp(String.raw`^- \[~\] ${agent} moved step$`, 'm'))
+    // A status naming folder B keeps the heading and title; only the private digest follows the folder.
+    statusOf(f, agent, session, 'waiting', folderOf(agent, other))
+    stays(digestOf(other), 'status in folder B')
+    // A status naming no folder keeps all of it.
+    statusOf(f, agent, session, 'working')
+    stays(digestOf(other), 'status with no folder')
+    // A block written under the agent's heading (no folder at first) keeps it when a plan names a folder;
+    // the plan's step replaces only the fallback title, as for every agent.
+    const old = `${agent}-plan-old-1`
+    statusOf(f, agent, old, 'working')
+    assert.equal(headingOf(readFileSync(f.progress, 'utf8'), agent, old), agent)
+    planEventOf(f, agent, old, `${agent} old step`, folderOf(agent, join(f.home, `synthetic-${agent}-late`)))
+    const after = readFileSync(f.progress, 'utf8')
+    assert.equal(headingOf(after, agent, old), agent, after)
+    assert.equal(titleOf(after, agent, old), `${agent} old step`, after)
+    assert.equal(ownerCount(after, agent, old), 1, after)
+    assert.ok(!after.includes(`synthetic-${agent}-late`), after)
+  }
+  assert.ok(!readFileSync(f.progress, 'utf8').includes(f.home))
+}))
+
+test('#2044 a Grok or Hermes status event and plan event in either order leave one block under the folder name', () => fixture(f => {
+  assert.equal(f.install('--agent', 'grok', '--apply').status, 0)
+  assert.equal(f.install('--agent', 'hermes', '--apply').status, 0)
+  for (const agent of ['grok', 'hermes']) {
+    const folder = join(f.home, `synthetic-${agent}-order`)
+    statusOf(f, agent, `${agent}-status-first-1`, 'working', folderOf(agent, folder))
+    planEventOf(f, agent, `${agent}-status-first-1`, `${agent} status-first step`, folderOf(agent, folder))
+    planEventOf(f, agent, `${agent}-plan-first-1`, `${agent} plan-first step`, folderOf(agent, folder))
+    statusOf(f, agent, `${agent}-plan-first-1`, 'waiting', folderOf(agent, folder))
+    const text = readFileSync(f.progress, 'utf8')
+    const name = `synthetic-${agent}-order`
+    assert.equal(text.split(/\r?\n/).filter(line => line === `## ${name}`).length, 1, text)
+    for (const session of [`${agent}-status-first-1`, `${agent}-plan-first-1`]) {
+      assert.equal(headingOf(text, agent, session), name, text)
+      assert.equal(ownerCount(text, agent, session), 1, text)
+    }
+    // Status first: the folder's name is the title, and the plan does not replace it.
+    assert.equal(titleOf(text, agent, `${agent}-status-first-1`), name, text)
+    assert.match(blockOf(text, agent, `${agent}-status-first-1`), new RegExp(String.raw`^- \[~\] ${agent} status-first step\r?$`, 'm'))
+    // Plan first: the plan's step is the title, the status event keeps it and adds the folder digest.
+    assert.equal(titleOf(text, agent, `${agent}-plan-first-1`), `${agent} plan-first step`, text)
+    assert.match(blockOf(text, agent, `${agent}-plan-first-1`), /state=waiting/)
+    assert.ok(typeof folderRecordOf(f, agent, `${agent}-plan-first-1`).folderDigest === 'string')
+  }
+  assert.ok(!/^## (?:grok|hermes)\r?$/m.test(readFileSync(f.progress, 'utf8')))
+}))
+
+test('#2044 two Grok sessions and a Hermes session in one folder share one folder heading', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const folder = join(f.home, 'synthetic-shared-project')
+  statusOf(f, 'grok', 'grok-shared-1', 'working', folderOf('grok', folder))
+  const firstBlock = readFileSync(f.progress, 'utf8').match(/<!-- auto session=[^\n]*agent=grok [\s\S]*?<!-- \/auto session=\S+ -->/)[0]
+  statusOf(f, 'grok', 'grok-shared-2', 'working', folderOf('grok', folder))
+  statusOf(f, 'hermes', 'hermes-shared-1', 'working', folderOf('hermes', folder))
+  const text = readFileSync(f.progress, 'utf8')
+  assert.equal(text.split(/\r?\n/).filter(line => line === '## synthetic-shared-project').length, 1, text)
+  for (const [agent, session] of [['grok', 'grok-shared-1'], ['grok', 'grok-shared-2'], ['hermes', 'hermes-shared-1']]) {
+    assert.equal(headingOf(text, agent, session), 'synthetic-shared-project', text)
+    assert.equal(ownerCount(text, agent, session), 1, text)
+  }
+  assert.equal(blocksOf(text, 'grok'), 2, text)
+  assert.equal(blocksOf(text, 'hermes'), 1, text)
+  assert.equal(blockOf(text, 'grok', 'grok-shared-1'), firstBlock, text)
 }))
 
 test('#922 a plan event keeps the project of an existing block', () => fixture(f => {

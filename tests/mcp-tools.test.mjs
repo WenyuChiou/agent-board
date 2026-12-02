@@ -153,6 +153,27 @@ test('board_ack upgrades accepted to acknowledged without triggering a new turn'
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
+// board_send names a leased caller by its own address (scripts/board-mcp.ts), and main keeps that name to an MCP mailbox in the
+// caller's workspace; the #1776 sender rule must not take it away.
+test('a leased MCP sender keeps its name to an MCP mailbox in its workspace', async () => {
+  const root = temp()
+  let running
+  try {
+    prepare(root)
+    running = await hub(root)
+    const now = Date.now()
+    running.store.act('mcp-enroll', { agent: 'cursor', session: 'beta', surface: 'mcp', owner: '456:start', folderDigest: cwdDigest(root), until: now + MCP_LEASE_MS }, now)
+    const sender = createMcpServer(options(root))
+    assert.equal((await call(sender, 'board_status', {}, now)).level, 'leased')
+    const sent = await call(sender, 'board_send', { agent: 'cursor', session: 'beta', text: 'hello', id: 'leased-1' }, now)
+    assert.equal(sent.data.from, 'codex:alpha')
+    assert.equal(running.store.snapshot(Date.now()).messages.find(one => one.id === 'leased-1')?.from, 'codex:alpha')
+  } finally {
+    if (running) await running.close()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('a restricted caller gets NO_LEASE from board_ack and sends as unverified', async t => {
   const root = temp()
   let running

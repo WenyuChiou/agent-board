@@ -12,6 +12,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { after, test } from 'node:test'
 import { runInNewContext } from 'node:vm'
 import assert from 'node:assert/strict'
+import { pause } from './helpers/wait.mjs'
 
 // The server and page modules use the host's extensionless imports; resolve only those local
 // paths, as tests/messaging.test.mjs does.
@@ -37,7 +38,6 @@ const hook = await import('../scripts/claude-approval.mjs')
 
 const HOOK = fileURLToPath(new URL('../scripts/claude-approval.mjs', import.meta.url))
 const isWindows = process.platform === 'win32'
-const pause = ms => new Promise(done => setTimeout(done, ms))
 const roots = []
 const boards = []
 after(async () => {
@@ -1065,6 +1065,7 @@ server.listen(0, '127.0.0.1', () => process.stdout.write(String(server.address()
 
 // A stand-in board that answers allow to anything it is asked, and counts what it is asked.
 const allowingBoard = async () => {
+  const connections = []
   const seen = []
   const tokens = []
   const bodies = []
@@ -1078,9 +1079,10 @@ const allowingBoard = async () => {
       res.writeHead(200, { 'content-type': 'application/json' }).end('{"decision":{"behavior":"allow"}}')
     })
   })
+  server.on('connection', () => { connections.push(1) })
   await new Promise(done => server.listen(0, '127.0.0.1', done))
   return {
-    seen, tokens, bodies, url: `http://127.0.0.1:${server.address().port}/?t=synthetic-token`,
+    connections, seen, tokens, bodies, url: `http://127.0.0.1:${server.address().port}/?t=synthetic-token`,
     close: async () => { server.closeAllConnections(); await new Promise(done => server.close(done)) },
   }
 }
@@ -2278,6 +2280,124 @@ test('a refusal status with its body left open ends the wait when the headers ar
   }
 })
 
+// #1691: every wait of the hook counts from one end time, so its own timers end inside the 45 s that
+// hooks/hooks.json gives it. A board stands in that sends its headers when `headersAfter` is set
+// (at once for 0) and answers allow after `answerAfter`, or never.
+const timedBoard = async ({ headersAfter = null, answerAfter = null } = {}) => {
+  const seen = []
+  const server = createServer((req, res) => {
+    seen.push(req.url)
+    req.resume()
+    req.on('end', () => {
+      if (headersAfter !== null) setTimeout(() => { if (!res.destroyed) { res.writeHead(200, { 'content-type': 'application/json' }); res.flushHeaders() } }, headersAfter)
+      if (answerAfter !== null) setTimeout(() => { if (!res.destroyed) res.end('{"decision":{"behavior":"allow"}}') }, answerAfter)
+    })
+  })
+  await new Promise(done => server.listen(0, '127.0.0.1', done))
+  return {
+    seen,
+    address: { origin: `http://127.0.0.1:${server.address().port}`, token: 'synthetic-token' },
+    url: `http://127.0.0.1:${server.address().port}/?t=synthetic-token`,
+    close: async () => { server.closeAllConnections(); await new Promise(done => server.close(done)) },
+  }
+}
+const askUntil = async (stand, endIn) => {
+  const started = performance.now()
+  const answer = await hook.askBoard(stand.address, Buffer.from('{"tool":"Bash"}'), { end: started + endIn })
+  return { answer, took: performance.now() - started }
+}
+
+test('a board that sends no headers is given up on at the hook\'s end', async () => {
+  const stand = await timedBoard()
+  try {
+    const { answer, took } = await askUntil(stand, 500)
+    assert.equal(stand.seen.length, 1)
+    assert.equal(answer, null)
+    assert.ok(took < 1_500, `waited ${Math.round(took)} ms past an end 500 ms away`)
+  } finally { await stand.close() }
+})
+
+test('a board that sends its headers and no answer is given up on at the hook\'s end', async () => {
+  const stand = await timedBoard({ headersAfter: 0 })
+  try {
+    const { answer, took } = await askUntil(stand, 800)
+    assert.equal(stand.seen.length, 1)
+    assert.equal(answer, null)
+    assert.ok(took < 2_000, `waited ${Math.round(took)} ms past an end 800 ms away`)
+  } finally { await stand.close() }
+})
+
+test('an answer that comes after the hook\'s end allows nothing', async () => {
+  const stand = await timedBoard({ headersAfter: 0, answerAfter: 1_200 })
+  try {
+    const { answer } = await askUntil(stand, 500)
+    assert.equal(stand.seen.length, 1)
+    assert.equal(answer, null)
+  } finally { await stand.close() }
+})
+
+test('an answer read after the hook\'s end, before its timer runs, allows nothing', async () => {
+  // The clock passes the end the moment the board answers, while the timer, set for 5 s, has not run yet.
+  let late = false
+  const server = createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.flushHeaders()
+      setTimeout(() => { late = true; res.end('{"decision":{"behavior":"allow"}}') }, 100)
+    })
+  })
+  await new Promise(done => server.listen(0, '127.0.0.1', done))
+  try {
+    const started = performance.now()
+    const end = started + 5_000
+    const answer = await hook.askBoard({ origin: `http://127.0.0.1:${server.address().port}`, token: 'synthetic-token' }, Buffer.from('{"tool":"Bash"}'), { end, now: () => (late ? end + 1 : performance.now()) })
+    assert.equal(late, true)
+    assert.equal(answer, null)
+    assert.ok(performance.now() - started < 4_000, 'the answer was read only when the timer ran')
+  } finally {
+    server.closeAllConnections()
+    await new Promise(done => server.close(done))
+  }
+})
+
+test('late headers leave only the time until the hook\'s end for the answer', async () => {
+  const stand = await timedBoard({ headersAfter: 400 })
+  try {
+    const { answer, took } = await askUntil(stand, 900)
+    assert.equal(answer, null)
+    assert.ok(took >= 400, `gave up at ${Math.round(took)} ms, before the headers came`)
+    assert.ok(took < 2_000, `waited ${Math.round(took)} ms past an end 900 ms away`)
+  } finally { await stand.close() }
+})
+
+test('time that discovery spends is taken off the wait for the board', async () => {
+  const stand = await timedBoard()
+  try {
+    const place = homeFor(stand.url)
+    let at = 0
+    const started = performance.now()
+    const answer = await hook.run(place.env, process.platform, { input: request('npm run synthetic-1691-spent'), now: () => at, discoveryMs: 1_000, hookMs: 1_500, checkListener: () => null, clearRefusal: () => { at += 900 } })
+    const took = performance.now() - started
+    assert.equal(answer, null)
+    assert.equal(stand.seen.length, 1)
+    assert.ok(took < 1_500, `waited ${Math.round(took)} ms with 600 ms of the hook left`)
+  } finally { await stand.close() }
+})
+
+test('a hook that reaches its end before the request sends no request', async () => {
+  const stand = await allowingBoard()
+  try {
+    const place = homeFor(stand.url)
+    let at = 0
+    const answer = await hook.run(place.env, process.platform, { input: request('npm run synthetic-1691-late'), now: () => at, discoveryMs: 1_000, hookMs: 500, checkListener: () => null, clearRefusal: () => { at += 600 } })
+    await new Promise(done => setTimeout(done, 50))
+    assert.equal(answer, null)
+    assert.equal(stand.connections.length, 0)
+    assert.deepEqual(stand.seen, [])
+  } finally { await stand.close() }
+})
+
 test('a slow removal of the old refusal record that spends the budget sends no request', async () => {
   const stand = await allowingBoard()
   try {
@@ -2402,6 +2522,14 @@ test("the discovery budget, the press window and the room to send add up to the 
   const pressMs = Number(readFileSync(new URL('../hooks/approvals.ts', import.meta.url), 'utf8').match(/APPROVAL_PRESS_MS = ([\d_]+)/)[1].replaceAll('_', ''))
   assert.equal(hook.SEND_ROOM_MS, 5_000)
   assert.equal(hook.DISCOVERY_MS + pressMs + hook.SEND_ROOM_MS, entry.timeout * 1_000)
+})
+
+test('HOOK_END_MS leaves room for discovery, headers and the press window inside the hook limit', () => {
+  const hooks = JSON.parse(readFileSync(new URL('../hooks/hooks.json', import.meta.url), 'utf8'))
+  const entry = hooks.hooks.PermissionRequest.flatMap(item => item.hooks).find(item => item.command.includes('claude-approval.mjs'))
+  const pressMs = Number(readFileSync(new URL('../hooks/approvals.ts', import.meta.url), 'utf8').match(/APPROVAL_PRESS_MS = ([\d_]+)/)[1].replaceAll('_', ''))
+  assert.ok(hook.DISCOVERY_MS + 2_000 + pressMs <= hook.HOOK_END_MS)
+  assert.ok(hook.HOOK_END_MS < entry.timeout * 1_000)
 })
 
 test('a script spelled as an expected path is read from disk once', () => {
@@ -3016,9 +3144,13 @@ test('a refusal record with unreadable permissions returns 200 with reason unrea
   assert.equal(await boardAs(board, page), undefined)
 })
 
+// The refusal tests below need an ask that passed, not a wait for the page: with the default 3 s draw window each ask
+// waited it out unseen, 3 s a test on every run (#1957). The page in these tests never draws, so a short window passes it.
+const PASS_DRAW_MS = 100
+
 test('a stale refusal older than the latest passing ask is not reported while a newer refusal is', async () => {
   let fakeNow = 1_700_000_010_000
-  const board = await startBoard({ now: () => fakeNow })
+  const board = await startBoard({ now: () => fakeNow, drawMs: PASS_DRAW_MS })
   const page = await openPage(board)
   const t1 = new Date(fakeNow - 5_000).toISOString()
   assert.equal((await board.call('/api/approvals/ask', hook.askBody(request('echo synthetic-pass')))).status, 200)
@@ -3032,7 +3164,7 @@ test('a stale refusal older than the latest passing ask is not reported while a 
 
 test('a refusal timestamped equal to the latest passing ask is not reported', async () => {
   let fakeNow = 1_700_000_020_000
-  const board = await startBoard({ now: () => fakeNow })
+  const board = await startBoard({ now: () => fakeNow, drawMs: PASS_DRAW_MS })
   const page = await openPage(board)
   assert.equal((await board.call('/api/approvals/ask', hook.askBody(request('echo synthetic-tie')))).status, 200)
   const t2 = new Date(fakeNow).toISOString()
@@ -3046,7 +3178,7 @@ test('a refusal timestamped equal to the latest passing ask is not reported', as
 
 test('a genuine refusal newer than the latest passing ask is reported on the board', async () => {
   let fakeNow = 1_700_000_030_000
-  const board = await startBoard({ now: () => fakeNow })
+  const board = await startBoard({ now: () => fakeNow, drawMs: PASS_DRAW_MS })
   const page = await openPage(board)
   assert.equal((await board.call('/api/approvals/ask', hook.askBody(request('echo synthetic-first-pass')))).status, 200)
   fakeNow += 2_000

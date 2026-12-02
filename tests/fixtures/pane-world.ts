@@ -6,6 +6,7 @@ import { LEDGER_LINK, LINK_EXISTS, LINK_KEPT_SOURCE, LINK_UNSUPPORTED, PENDING_C
 import { sha256 } from '../../hooks/sha256'
 import { SETTINGS_READ } from '../../hooks/settings-script'
 import { memoryConnect } from './connect-memory'
+import { traceHandlers } from './limit-probe'
 import type { LegacyConnectRequest } from '../../scripts/connect-transaction'
 
 export { PANE_MS } from '../e2e/lib/budget'
@@ -117,7 +118,8 @@ export const makeWorld = (files: Array<[string, string]> = []): World => ({
 const posix = (path: string): string => path.replace(/^[A-Za-z]:\\/, '/').replace(/\\/g, '/')
 let workerStageSequence = 0
 
-export const engineBeneath = (on: On, world: World): MockClock => {
+export const engineBeneath = (rawOn: On, world: World): MockClock => {
+  const on = traceHandlers(rawOn)
   let modelNow = world.at ?? Date.parse('2026-10-16T12:00:00.000Z')
   const delayed: Array<{ at: number; finish: () => void }> = []
   if (world.completeDelayMs !== undefined) world.completeDue = at => {

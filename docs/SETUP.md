@@ -162,6 +162,12 @@ problem, run an explicit pass with the exact installed Node and script paths:
 node "$HOME/.agent-board/agent-board.mjs" --recover-hooks
 ```
 
+A board message that a hook hands to an agent reads Delivered only after the installed
+worker wrote it to the agent within the hook's time limit. When the board script stops
+before it finishes, the worker's write fails (`HOOK_WRITE_FAILED` in the local hook
+diagnostics), or the board does not take the acceptance (`HOOK_ACCEPT_FAILED`), the message is not handed out
+again: it reads Unsure, and Read once the agent's reply acknowledges it.
+
 This direct path also stops working if `remove --apply` removes its script. Use
 `npx @wenyuchiou/agent-board --recover-hooks` instead; with no board installed, it
 gives setup guidance and runs no recovery.
@@ -325,14 +331,16 @@ and it adds no model call for any target.
 | Hermes Agent | the `hooks:` block of `config.yaml` in the Hermes folder, `~/.hermes` (`%LOCALAPPDATA%\hermes` on Windows) (only the board's four entries; other hooks and keys stay) and `skills/agent-board/` | `--hermes-dir`, then `HERMES_HOME` |
 
 OpenClaw receives `session_start`, `session_end` and sanitized lifecycle start/end/error
-events. Only the native session/run ids, state and the session's workspace folder are reported;
-stale runs cannot replace the current one. It explicitly denies conversation access. Hosts lacking the subscription
+events. Only the native session/run ids, state, the session's workspace folder and, at a run's end,
+the closing question of its last reply are kept; stale runs cannot replace the current one. It explicitly denies conversation access. Hosts lacking the subscription
 API fail visibly rather than falling back to transcript access. Reload the plugin in each
 host; installation cannot enumerate every previously open session. The plugin
 registers a `progress_card` tool (`title`, `state`, `steps`) that reports to the board's report
 writer for the plugin's own session, so it needs no folder lookup. When OpenClaw's own
 `update_plan` call succeeds with a plan, the plugin copies each step's text and status into the
-board's steps; the plugin reads no reply text, so the installed skill and the tool's description tell the agent to
+board's steps. A second subscription, to the `assistant` stream only, holds each run's latest reply text in
+memory; at the run's `end` (not `error`) the plugin hands it with the `Stop` report to the board's writer, which keeps only
+its closing question (#2047). The installed skill and the tool's description still tell the agent it may
 send a closing question as a `- [?] <the question>` step before the turn ends; OpenCode's plugin does the same with its todo list, and Grok Build's `PostToolUse` hook (matcher `^todo_write$`, timeout 5 s, prints nothing) copies the full list from the tool's result.
 
 DeepSeek uses `agent/created`, `agent/status` (running/idle) and `agent/disposed`, retaining

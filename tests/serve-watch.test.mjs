@@ -11,6 +11,7 @@ import { registerHooks } from 'node:module'
 import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { PAGE_EVENT_MS, PAGE_FALLBACK_MS } from './e2e/lib/budget.mjs'
+import { pause } from './helpers/wait.mjs'
 
 registerHooks({ resolve(specifier, context, next) {
   try { return next(specifier, context) } catch (error) {
@@ -23,8 +24,9 @@ const { parseProgress } = await import('../hooks/parse.ts')
 const { buildView } = await import('../hooks/view.ts')
 const { EN } = await import('../hooks/strings-en.ts')
 const { SURFACE_IDS } = await import('../hooks/messaging.ts')
+const { HOLD_ALIVE_MS, mailboxId } = await import('../hooks/hook-messages.ts')
+const { RECEIVER_ROUTES } = await import('../hooks/receiver-routes.ts')
 
-const pause = ms => new Promise(done => setTimeout(done, ms))
 const roots = []
 const boards = []
 after(async () => {
@@ -48,12 +50,14 @@ const startBoard = async ({ fs, holdMs, idleMs = 0, name = 'progress.md', text =
   const messages = join(root, 'messages')
   mkdirSync(messages)
   let reads = 0
+  // Whether each read of the board was the page's poll, which may use what the idle poll kept (#254).
+  const looks = []
   let stopped
   const isStopped = new Promise(done => { stopped = done })
   const address = await new Promise((resolve, reject) => {
     startServer({
       port: 0, messagesDirectory: messages, routes, s: EN, ping: {},
-      view: () => { reads += 1; return buildView(parseProgress(readFileSync(progress, 'utf8')), [], null, Date.now(), 0, {}, EN) },
+      view: isPoll => { reads += 1; looks.push(isPoll === true); return buildView(parseProgress(readFileSync(progress, 'utf8')), [], null, Date.now(), 0, {}, EN) },
       pending: () => [], act: () => '', tidy: () => '', clean: () => '', sweep: () => {}, sweepMs: 60_000,
       paste: () => ({ isAdded: false, note: '' }), failure: () => null, idleMs,
       watch: { progress, inbox, ...(fs === undefined ? {} : { fs }) },
@@ -71,11 +75,11 @@ const startBoard = async ({ fs, holdMs, idleMs = 0, name = 'progress.md', text =
     const text = await response.text()
     return { status: response.status, etag: response.headers.get('etag'), text, at: performance.now() }
   }
-  const ping = () => fetch(new URL('/api/ping', origin), { headers: { 'x-board-token': token } }).then(response => response.json())
+  const ping = (headers = {}) => fetch(new URL('/api/ping', origin), { headers: { 'x-board-token': token, ...headers } }).then(response => response.json())
   const post = (path, body) => fetch(new URL(path, origin), { method: 'POST', headers: { 'x-board-token': token, 'content-type': 'application/json' }, body: JSON.stringify(body) }).then(async response => ({ status: response.status, text: await response.text() }))
   let isClosed = false
   const board = {
-    root, claude, progress, inbox, ask, post, ping, isStopped, get reads() { return reads },
+    root, claude, progress, inbox, ask, post, ping, isStopped, looks, get reads() { return reads },
     // A board written the way the board itself and the hooks write it: a new file renamed over the old one.
     replace: title => {
       const temporary = `${progress}.${process.pid}.tmp`
@@ -196,6 +200,95 @@ test('serve: a press wakes the open board request, and a connector poll that han
   assert.equal(await settledWithin(waiting, 200), undefined, 'an unchanged board was answered after a press')
   await board.close()
   await waiting.catch(() => undefined)
+})
+
+test('serve: a poll that changes its connection\'s hold reason wakes the open board request, and one that says the same reason again does not (#1511)', async () => {
+  const thread = '22222222-3333-4444-8555-666666666666'
+  const route = { line: 'now', record: 'docs/validation/synthetic.md', surfaces: [SURFACE_IDS.cli] }
+  const routes = ['live', 'turn'].map(kind => ({ agent: 'codex', kind, routes: { idle: route, working: route, ended: { line: 'none', record: null, surfaces: [] } } }))
+  const text = `## Synthetic hold\n<!-- auto session=bcde2345 agent=codex resume=${thread} state=waiting updated=${new Date().toISOString()} -->\n### Hold fixture\n- [?] Blue or green?\n<!-- /auto session=bcde2345 -->\n`
+  const board = await startBoard({ holdMs: 60_000, text, routes })
+  try {
+    await clearOfMinute(8000)
+    const registered = JSON.parse((await board.post('/api/messages/register', { agent: 'codex', session: thread, turn: 'turn1', surface: SURFACE_IDS.cli })).text)
+    const credentials = { connection: registered.id, secret: registered.secret, turn: 'turn1' }
+    const first = await board.ask()
+    // The reason lives in memory only: no file changes, so only the poll itself can wake the page that waits.
+    const waiting = board.ask(first.etag)
+    await pause(200)
+    const polledAt = performance.now()
+    assert.equal((await board.post('/api/messages/poll', { ...credentials, receive: false, reason: 'busy' })).status, 200)
+    const woken = await settledWithin(waiting, 3000)
+    assert.ok(woken !== undefined, 'a poll that changed the hold reason left the open request waiting')
+    assert.ok(woken.at - polledAt < 3000)
+    assert.equal(JSON.parse(woken.text).model.asks.find(one => one.session === thread).lineText, EN.serveHoldBusy)
+    // The same reason again changes no words: it builds nothing.
+    const again = board.ask(woken.etag)
+    await pause(200)
+    const atSame = board.reads
+    assert.equal((await board.post('/api/messages/poll', { ...credentials, receive: false, reason: 'busy' })).status, 200)
+    await pause(300)
+    assert.equal(board.reads, atSame, 'a poll with the same hold reason woke the open request')
+    await board.close()
+    await again.catch(() => undefined)
+  } finally { await board.close() }
+})
+
+test('serve: an agy hold that starts, ends, or stops looking wakes the open board request, and a look that changes nothing does not (#2045)', async () => {
+  const conversation = 'synthetic-hold-wake'
+  const hold = mailboxId('antigravity', conversation)
+  // An agy TUI turn that ended on a question, with the routes the board ships: its card reads `nextTurn` until a hold looks.
+  const text = `## Synthetic hold
+<!-- auto session=cdef3456 agent=antigravity resume=${conversation} state=waiting updated=${new Date().toISOString()} -->
+### Hold wake fixture
+- [?] Blue or green?
+<!-- /auto session=cdef3456 -->
+`
+  const board = await startBoard({ holdMs: 60_000, text, routes: RECEIVER_ROUTES })
+  try {
+    await clearOfMinute(HOLD_ALIVE_MS + 12_000)
+    assert.equal((await board.post('/api/messages/mailbox-turn', { agent: 'antigravity', session: conversation, surface: SURFACE_IDS.antigravityTui })).status, 200)
+    const holdsOf = answer => JSON.parse(answer.text).messaging.holds
+    // What the waiting page draws: the card's line for this session.
+    const lineOf = answer => JSON.parse(answer.text).model.asks.find(one => one.session === conversation)?.line
+    // The hold lives in memory only: no file changes, so only its look can wake the page that waits.
+    const first = await board.ask()
+    assert.deepEqual(holdsOf(first), [])
+    assert.equal(lineOf(first), 'nextTurn')
+    const waiting = board.ask(first.etag)
+    await pause(200)
+    await board.ping({ 'x-board-hold': hold })
+    const started = await settledWithin(waiting, 3000)
+    assert.ok(started !== undefined, 'a hold that started left the open request waiting')
+    assert.deepEqual(holdsOf(started), [hold])
+    assert.equal(lineOf(started), 'now')
+    // A look that keeps the hold alive changes nothing: it builds nothing.
+    const kept = board.ask(started.etag)
+    await pause(200)
+    const atKeep = board.reads
+    await board.ping({ 'x-board-hold': hold })
+    await pause(300)
+    assert.equal(board.reads, atKeep, 'a look that kept the hold alive woke the open request')
+    // The hold's last word wakes it, and the board it gets reads no hold.
+    await board.ping({ 'x-board-hold': hold, 'x-board-hold-end': '1' })
+    const ended = await settledWithin(kept, 3000)
+    assert.ok(ended !== undefined, 'a hold that ended left the open request waiting')
+    assert.deepEqual(holdsOf(ended), [])
+    assert.equal(lineOf(ended), 'nextTurn')
+    // A hold whose looks stop: the open request is woken once HOLD_ALIVE_MS has passed since its last look.
+    const restarted = board.ask(ended.etag)
+    await pause(200)
+    const lastLook = performance.now()
+    await board.ping({ 'x-board-hold': hold })
+    const again = await settledWithin(restarted, 3000)
+    assert.ok(again !== undefined, 'a hold that started again left the open request waiting')
+    assert.equal(lineOf(again), 'now')
+    const stopped = await settledWithin(board.ask(again.etag), HOLD_ALIVE_MS + 3000)
+    assert.ok(stopped !== undefined, 'a hold whose looks stopped left the open request waiting')
+    assert.ok(stopped.at - lastLook >= HOLD_ALIVE_MS - 50, 'the request was woken before the hold had stopped')
+    assert.deepEqual(holdsOf(stopped), [])
+    assert.equal(lineOf(stopped), 'nextTurn')
+  } finally { await board.close() }
 })
 
 test('serve: a board request without the token is refused at once, never held', async () => {
@@ -500,4 +593,17 @@ test('serve: a waiting page is answered when a message passes its 20 s, with no 
     assert.deepEqual(receiptOf(), stored)
     assert.ok((await board.ask()).text.includes(unsure))
   } finally { await board.close() }
+})
+
+test('serve: only the page\'s board request may read the kept idle-poll view; a press reads the board fresh (#254)', async () => {
+  const board = await startBoard()
+  const first = await board.ask()
+  assert.equal(first.status, 200)
+  assert.ok(board.looks.length > 0 && board.looks.every(Boolean), `the board request read ${JSON.stringify(board.looks)}`)
+  board.looks.length = 0
+  // A reply to a question another pane hid in place, before any watch event: the press must not
+  // decide it from the poll's kept copy.
+  await board.post('/api/act', { key: 'ask:codex:abcd1234', type: 'send', text: 'yes', session: 'abcd1234' })
+  assert.ok(board.looks.length > 0, 'the press never read the board')
+  assert.ok(board.looks.every(isPoll => !isPoll), `a press read the kept view: ${JSON.stringify(board.looks)}`)
 })

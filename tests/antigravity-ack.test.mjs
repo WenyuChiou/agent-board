@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { registerHooks } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -62,8 +62,9 @@ const fixture = async (folder, fn) => {
     }
     const one = id => state().messages.find(message => message.id === id)
     // A turn start that hands the message over (a slow store defers the first one by design).
-    const handOver = async id => {
-      await hookOrDeferred(() => call('PreInvocation'), () => one(id).status === 'accepted')
+    // `fields` changes the hook's input, as `call` does (an invocation number other than the turn's first, for one).
+    const handOver = async (id, fields = {}) => {
+      await hookOrDeferred(() => call('PreInvocation', fields), () => one(id).status === 'accepted')
       assert.equal(one(id).status, 'accepted')
       return one(id).nonce
     }
@@ -91,6 +92,32 @@ const fixture = async (folder, fn) => {
 }
 
 for (const [surface, folder] of SURFACES) {
+  test(`${surface}: a turn that started before any board made the messages folder opens its mailbox at its turn end, so a board started since can queue for it (#1838)`, () => fixture(folder, async f => {
+    // No board has run: a whole turn, its start and its end, enrols nothing, makes no folder and says nothing.
+    for (const event of ['PreInvocation', 'Stop']) {
+      const early = f.call(event)
+      assert.equal(early.status, 0, early.stderr)
+      assert.doesNotMatch(early.stderr, /mailbox/)
+    }
+    assert.equal(existsSync(f.directory), false)
+    // The next turn starts with still no board; a board starts and makes the folder while that turn runs, and its end opens
+    // the mailbox.
+    const start = f.call('PreInvocation')
+    assert.equal(start.status, 0, start.stderr)
+    assert.equal(existsSync(f.directory), false)
+    mkdirSync(f.directory, { recursive: true })
+    writeFileSync(join(f.directory, 'messages.json'), JSON.stringify({ version: 2, messages: [] }))
+    const box = () => (f.state().mailboxes ?? []).find(one => one.agent === 'antigravity' && one.session === session)
+    await hookOrDeferred(() => f.call('Stop'), () => box() !== undefined)
+    assert.equal(box()?.surface, surface)
+    assert.deepEqual(f.state().messages, [])
+    // A turn end whose surface cannot be told, with no transcript or artifact path, opens nothing and keeps that surface.
+    const blind = f.call('Stop', { transcriptPath: undefined })
+    assert.equal(blind.status, 0, blind.stderr)
+    assert.doesNotMatch(blind.stderr, /mailbox/)
+    assert.equal(box()?.surface, surface)
+  }))
+
   test(`${surface}: a reply that starts with the ACK line of the message handed over in the turn marks it acknowledged, and only that line is kept`, () => fixture(folder, async f => {
     f.seed('first-message')
     const nonce = await f.handOver('first-message')
@@ -250,5 +277,67 @@ for (const [surface, folder] of SURFACES) {
     const before = JSON.stringify(f.state().messages)
     f.stop('second-message', false)
     assert.equal(JSON.stringify(f.state().messages), before)
+  }))
+
+  // #1622: the turn's input may be written before the hand-over (the order the live run shows). Such a turn ends at the next
+  // USER_INPUT, so a turn with no reply whose turn end could not read the transcript is not acknowledged by the next turn.
+  const input = { source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Synthetic prompt' }
+  const blindStop = f => {
+    renameSync(f.transcript, `${f.transcript}.away`)
+    assert.match(f.call('Stop').stderr, /^board: mailbox failed \(TRANSCRIPT_UNREADABLE\)$/m)
+    renameSync(`${f.transcript}.away`, f.transcript)
+  }
+
+  test(`${surface}: a turn whose input came before the hand-over, with no reply and a turn end that cannot read the transcript, is not acknowledged by the next turn's ACK`, () => fixture(folder, async f => {
+    f.say('An earlier turn.')
+    f.append(input)
+    f.seed('input-first')
+    const nonce = await f.handOver('input-first')
+    // The turn works but writes no reply, then its turn end cannot read the transcript, so the claim is kept.
+    f.append({ source: 'SYSTEM', type: 'TOOL_RESULT', content: 'Synthetic tool output' }, { source: 'MODEL', type: 'PLANNER_RESPONSE', content: '   ' })
+    blindStop(f)
+    assert.equal(f.one('input-first').status, 'accepted')
+    // The next turn hands nothing over; its reply's first line is the kept claim's ACK line.
+    f.say(`ACK ${nonce}`)
+    const before = JSON.stringify(f.state().messages)
+    f.stop('input-first', false)
+    assert.equal(JSON.stringify(f.state().messages), before)
+  }))
+
+  test(`${surface}: a turn whose input came before the hand-over is acknowledged by its own reply, after a turn end that cannot read the transcript too`, () => fixture(folder, async f => {
+    f.say('An earlier turn.')
+    f.append(input)
+    f.seed('input-first-ack')
+    const nonce = await f.handOver('input-first-ack')
+    f.append({ source: 'MODEL', type: 'PLANNER_RESPONSE', content: `ACK ${nonce}` })
+    blindStop(f)
+    assert.equal(f.one('input-first-ack').status, 'accepted')
+    f.say('A later turn about something else.')
+    f.stop('input-first-ack', true)
+    assert.equal(f.one('input-first-ack').status, 'acknowledged')
+    assert.equal(f.one('input-first-ack').reply, `ACK ${nonce}`)
+  }))
+
+  test(`${surface}: a hand-over at a later invocation of a turn, with no reply after it and a turn end that cannot read the transcript, is not acknowledged by the next turn's ACK`, () => fixture(folder, async f => {
+    f.say('The turn so far.')
+    f.seed('mid-turn')
+    const nonce = await f.handOver('mid-turn', { invocationNum: 1 })
+    f.append({ source: 'SYSTEM', type: 'TOOL_RESULT', content: 'Synthetic tool output' })
+    blindStop(f)
+    assert.equal(f.one('mid-turn').status, 'accepted')
+    f.say(`ACK ${nonce}`)
+    const before = JSON.stringify(f.state().messages)
+    f.stop('mid-turn', false)
+    assert.equal(JSON.stringify(f.state().messages), before)
+  }))
+
+  test(`${surface}: a hand-over at a later invocation before the transcript exists still takes the ACK of that turn's own reply`, () => fixture(folder, async f => {
+    f.seed('later-empty')
+    const nonce = await f.handOver('later-empty', { invocationNum: 1 })
+    // The transcript is written after the hand-over: the turn's input, then its reply with the ACK line.
+    f.say(`ACK ${nonce}`)
+    f.stop('later-empty', true)
+    assert.equal(f.one('later-empty').status, 'acknowledged')
+    assert.equal(f.one('later-empty').reply, `ACK ${nonce}`)
   }))
 }

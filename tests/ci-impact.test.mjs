@@ -647,7 +647,7 @@ test('the budgeted slow files go to different parts, and the parts together run 
 test('in every number of Windows board parts each part starts from its share of the self-parted tests, and the other files go out once (#1733, #1762)', async () => {
   const { partFiles, partLoads, selfPartedTests } = await import('../scripts/ci-impact.mjs')
   // The board set main's run 44651103054 planned on 5419f63b.
-  const files = ['1317-repro', 'accepted-disconnect', 'answer-guidance', 'antigravity-ack', 'antigravity-sidecar', 'approvals', 'background-resume', 'board-dock', 'board-entry', 'board-json', 'board-status', 'board-storage', 'board-surfaces', 'board', 'checkbox-identity', 'classifier-exit-proof', 'codex-done-lifecycle', 'codex-fallback', 'codex-host', 'codex-local', 'codex-project-move', 'codex-resume-guidance', 'connect-worker', 'deepseek-receiver', 'delivery-states', 'folder-identity', 'folder-watchers', 'hook-declarations', 'host-upgrade', 'legacy-connect', 'local-agent-manifest', 'local-lock', 'mcp-tools', 'merge-check', 'messaging-matrix', 'opencode-receiver', 'page-look', 'page-regressions', 'page-state', 'page-titles', 'pane-queued', 'parity', 'path-journeys', 'performance-budgets', 'plugin-tests', 'preflight-lock-policy', 'prompt-hooks', 'question-clarity', 'queued-count', 'readme-codex-trust', 'report-tail', 'report-validation', 'row-keys', 'row-states-surfaces', 'runtime-folder', 'serve-opener', 'serve-watch', 'session-liveness', 'settings-agents', 'settings-symlink', 'setup-board-command', 'setup-guidance', 'setup-readme', 'setup-remove', 'setup-sidecar', 'setup-terminal', 'tidy', 'view-index-mutation', 'ws-stdio'].map(name => 'tests/' + name + '.test.mjs')
+  const files = ['accepted-disconnect', 'answer-guidance', 'antigravity-ack', 'antigravity-sidecar', 'approvals', 'background-resume', 'board-dock', 'board-entry', 'board-json', 'board-status', 'board-storage', 'board-surfaces', 'board', 'checkbox-identity', 'classifier-exit-proof', 'codex-done-lifecycle', 'codex-fallback', 'codex-host', 'codex-local', 'codex-project-move', 'codex-resume-guidance', 'connect-worker', 'deepseek-receiver', 'delivery-states', 'folder-identity', 'folder-watchers', 'gone-sessions', 'hook-declarations', 'host-upgrade', 'legacy-connect', 'local-agent-manifest', 'local-lock', 'mcp-tools', 'merge-check', 'messaging-matrix', 'opencode-receiver', 'page-look', 'page-regressions', 'page-state', 'page-titles', 'pane-queued', 'parity', 'path-journeys', 'performance-budgets', 'plugin-tests', 'preflight-lock-policy', 'prompt-hooks', 'question-clarity', 'queued-count', 'readme-codex-trust', 'report-tail', 'report-validation', 'row-keys', 'row-states-surfaces', 'runtime-folder', 'serve-opener', 'serve-watch', 'session-liveness', 'settings-agents', 'settings-symlink', 'setup-board-command', 'setup-guidance', 'setup-readme', 'setup-remove', 'setup-sidecar', 'setup-terminal', 'tidy', 'view-index-mutation', 'ws-stdio'].map(name => 'tests/' + name + '.test.mjs')
   // The split starts every part from a share at any number of parts: with a table of shares for seven only, any other number
   // started every part from zero, and the slowest files went to part 1, which ran 383-520 s of its 480 s (#1733).
   for (const total of [2, 3, 5, 7, 8, 10, 12]) {
@@ -1269,16 +1269,18 @@ test('a pull request runs Node 22 on Ubuntu and Node 24 on Windows, and main, th
   // On a pull request the planner picks the plugin systems; an empty planner output falls through to both.
   assert.ok(text.includes(`plugin_os: \${{ ${onPr} && steps.plan.outputs.plugin_os || '["ubuntu-latest","windows-latest"]' }}`))
   assert.match(text, /plugin_os:'\["ubuntu-latest","windows-latest"\]'/)
+  // A full plan takes these lists as they are, not the base planner's matrices, so a pull request that changes a count
+  // runs with its own count at once (#1912).
   // The board job and the journeys take the same pairs, with the Windows sets in serial parts so each
-  // keeps ten minutes: the board in ten (#1059, #1718, #1762), the journeys in three (#910, #1722). The Ubuntu board set runs in three
+  // keeps ten minutes: the board in thirteen (#1059, #1718, #1762, #1912), the journeys in three (#910, #1722). The Ubuntu board set runs in three
   // parts, since a part lasts about as long as its share of codex-local (#1130, #1764).
   const parts = (node, n, os = 'windows-latest') => Array.from({ length: n }, (_, i) => `{"os":"${os}","node":${node},"part":"${i + 1}/${n}"}`).join(',')
   const ubuntu = '{"os":"ubuntu-latest","node":22,"part":"1/1"}', ubuntu24 = '{"os":"ubuntu-latest","node":24,"part":"1/1"}'
-  assert.ok(text.includes(`board_matrix: \${{ steps.plan.outputs.board_matrix || (${onPr} && '[${parts(22, 3, 'ubuntu-latest')},${parts(24, 10)}]' || '[${parts(22, 3, 'ubuntu-latest')},${parts(24, 3, 'ubuntu-latest')},${parts(22, 10)},${parts(24, 10)}]') }}`))
-  assert.ok(text.includes(`journeys_matrix: \${{ steps.plan.outputs.journeys_matrix || (${onPr} && '[${ubuntu},${parts(24, 3)}]' || '[${ubuntu},${ubuntu24},${parts(22, 3)},${parts(24, 3)}]') }}`))
+  assert.ok(text.includes(`board_matrix: \${{ (steps.plan.outputs.full != 'true' && steps.plan.outputs.board_matrix) || (${onPr} && '[${parts(22, 3, 'ubuntu-latest')},${parts(24, 13)}]' || '[${parts(22, 3, 'ubuntu-latest')},${parts(24, 3, 'ubuntu-latest')},${parts(22, 13)},${parts(24, 13)}]') }}`))
+  assert.ok(text.includes(`journeys_matrix: \${{ (steps.plan.outputs.full != 'true' && steps.plan.outputs.journeys_matrix) || (${onPr} && '[${ubuntu},${parts(24, 3)}]' || '[${ubuntu},${ubuntu24},${parts(22, 3)},${parts(24, 3)}]') }}`))
   // The local exchange job runs in two parts on Ubuntu and three on Windows: with the Codex delivery tests the whole
   // Ubuntu run took 92-94% of ten minutes and each Windows part of two up to 67% on main (#1445).
-  assert.ok(text.includes(`messaging_matrix: \${{ steps.plan.outputs.messaging_matrix || (${onPr} && '[${parts(22, 2, 'ubuntu-latest')},${parts(24, 3)}]' || '[${parts(22, 2, 'ubuntu-latest')},${parts(24, 2, 'ubuntu-latest')},${parts(22, 3)},${parts(24, 3)}]') }}`))
+  assert.ok(text.includes(`messaging_matrix: \${{ (steps.plan.outputs.full != 'true' && steps.plan.outputs.messaging_matrix) || (${onPr} && '[${parts(22, 2, 'ubuntu-latest')},${parts(24, 3)}]' || '[${parts(22, 2, 'ubuntu-latest')},${parts(24, 2, 'ubuntu-latest')},${parts(22, 3)},${parts(24, 3)}]') }}`))
   for (const group of ['board', 'messaging', 'tooling', 'npm', 'journeys']) {
     const block = text.split('\n  ' + group + ':\n')[1]?.split(/\n  [\w-]+:\n/)[0]
     assert.ok(block, group)
@@ -1515,8 +1517,9 @@ test('a full plan starts today\'s parts, the same matrices test.yml keeps when t
     const full = selection(tests.board, { full: true, messaging: tests.messaging, journeys: tests.journeys })
     assert.deepEqual(partMatrices(full, tests, prPairs)[group], onPr, group)
     assert.deepEqual(partMatrices(full, tests, allPairs)[group], onMain, group)
-    // The planner's matrix comes first, and today's stand when it names none.
-    assert.ok(line.includes(`\${{ steps.plan.outputs.${group}_matrix || (`), group)
+    // The planner's matrix comes first on a selection, and today's stand on a full plan or when it names none, so a pull
+    // request that changes a count runs with its own count at once (#1912).
+    assert.ok(line.includes(`\${{ (steps.plan.outputs.full != 'true' && steps.plan.outputs.${group}_matrix) || (`), group)
   }
   // The planner is given the same pairs the other Node jobs run.
   const pairs = line => line.slice(line.indexOf('${{'))
@@ -1561,4 +1564,52 @@ test('the planner writes the part matrices for the workflow only when it is give
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test('the time table keeps each file\'s slowest time in one Windows job, one part\'s share for a self-parted file (#1957)', async () => {
+  const { readJob, buildTable } = await import('../scripts/ci-test-times.mjs')
+  const parted = 'tests/board.test.mjs'
+  const plain = 'tests/approvals.test.mjs'
+  const read = text => readJob(text, { name: 'synthetic', partFiles: files => files, selfPartedTests: [parted], readSource: () => '' })
+  // Two jobs of the same part, as Node 22 and Node 24 run it: a serial run of a plain file and a self-parted file's share.
+  const fast = read(jobLog([plain, parted], { isSerial: true, lines: ['✔ a plain test (40ms)', 'ℹ duration_ms 50', '✔ one share test (100ms)', '✔ another share test (200ms)', 'ℹ duration_ms 310'] }))
+  const slow = read(jobLog([plain, parted], { isSerial: true, lines: ['✔ a plain test (70ms)', 'ℹ duration_ms 80', '✔ one share test (150ms)', '✔ another share test (250ms)', 'ℹ duration_ms 420'] }))
+  const table = JSON.parse(JSON.stringify(buildTable([fast, slow])))
+  // The scheduling times keep the faster job; the slowest times keep the slower one, the share with its file's start.
+  assert.equal(table.files[plain], 50)
+  assert.equal(table.files[parted], 300)
+  assert.deepEqual(table.slowest, { [parted]: 420, [plain]: 80 })
+})
+
+test('the budget rule check names a board file whose 70% line is under 1.3x its slowest time, and one with no time (#1957)', async () => {
+  const { checkBudgetRule, BOARD_FILE_BUDGETS_MS } = await import('../scripts/ci-impact.mjs')
+  const approvals = 'tests/approvals.test.mjs'
+  const line = BOARD_FILE_BUDGETS_MS[approvals] * 7 / 10
+  // At the line it passes; a millisecond over 1.3x fails. Files outside the board group are not judged.
+  assert.deepEqual(checkBudgetRule({ [approvals]: Math.floor(line / 1.3) }, [approvals, 'tests/messaging.test.mjs']), { ok: true, errors: [] })
+  const over = checkBudgetRule({ [approvals]: Math.floor(line / 1.3) + 1 }, [approvals])
+  assert.equal(over.ok, false)
+  assert.match(over.errors[0], /^tests\/approvals\.test\.mjs: slowest .* over the 70% line 63s of its 90s budget$/)
+  assert.deepEqual(checkBudgetRule({}, ['tests/tidy.test.mjs']).errors, ['tests/tidy.test.mjs: no slowest Windows time recorded'])
+})
+
+test('every board file\'s budget holds 1.3x its slowest recorded Windows time, by the rule of #1715 (#1957)', async () => {
+  const { checkBudgetRule } = await import('../scripts/ci-impact.mjs')
+  const root = fileURLToPath(new URL('..', import.meta.url))
+  const table = JSON.parse(await readFile(join(root, 'tests', 'ci-test-times.json'), 'utf8'))
+  const files = (await readdir(join(root, 'tests'))).filter(name => name.endsWith('.test.mjs')).map(name => 'tests/' + name)
+  assert.ok(files.includes('tests/approvals.test.mjs'))
+  const result = checkBudgetRule(table.slowest, files)
+  const overOf = error => error.slice(0, error.indexOf(':'))
+  const over = result.errors.map(overOf)
+  // The files over their line when the check came in, each until the issue that finds what made it slower lands. The list
+  // only shrinks: a file back under its line fails here until it is taken out, and a file not listed fails when it is over.
+  const KNOWN_OVER = {
+    'tests/settings-agents.test.mjs': '#2008',
+    'tests/settings-symlink.test.mjs': '#2009',
+    'tests/setup-guidance.test.mjs': '#2010',
+  }
+  const unlisted = result.errors.filter(error => !(overOf(error) in KNOWN_OVER))
+  assert.deepEqual(unlisted, [], 'refresh the slowest times with scripts/ci-test-times.mjs --slowest, then fix what made a file slower:\n' + unlisted.join('\n'))
+  assert.deepEqual(Object.keys(KNOWN_OVER).filter(path => !over.includes(path)), [], 'back under its line: take it out of KNOWN_OVER')
 })

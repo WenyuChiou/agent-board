@@ -1,10 +1,10 @@
-import { LANGS } from './i18n'
 import type { Strings } from './i18n'
 import { STRINGS } from './strings'
 import type { LocalAgent } from './local-agents'
 import { baseName, escapeOptionsJson, NO_OPTIONS, parseAttrs, parseProgress, RESUME, validOptions } from './parse'
 import { scanBlocks, sectionOfProject } from './blocks'
 import { cutLine } from './step-words'
+import { CONTROLS } from './redact'
 import type { BlockSpan } from './blocks'
 import { sha256 } from './sha256'
 import { agentClaimOf, HOST_HASH } from './session-liveness'
@@ -127,27 +127,9 @@ export const folderProject = (cwd: unknown): string => {
 export const sessionTitle = (folder: string, fallback: string, distinct = ''): string =>
   line(folder || (distinct === '' ? fallback : `${fallback} · ${distinct}`))
 
-// The step a hook writes for a session that has reported none of its own (`codexLifecycle` here,
-// `localAgentLifecycle` in codex-local.ts). The view tells it from an agent's step by these words:
-// every language's, and those earlier releases wrote, which stay in old blocks (#612).
-const EARLIER_LIFECYCLE_STEPS = [
-  'Local session activity; Codex explicitly reports task steps',
-  '本機 session 活動狀態；任務步驟由 Codex 明確回報',
-  '本地 session 活动状态；任务步骤由 Codex 明确报告',
-  'Native session activity; the current agent explicitly reports task steps',
-  '原生 session 活動狀態；任務步驟由目前 agent 明確回報',
-  '原生 session 活动状态；任务步骤由当前 agent 明确报告',
-]
-export const LIFECYCLE_STEPS: ReadonlySet<string> = new Set([
-  ...LANGS.flatMap(lang => [
-    STRINGS[lang].codexLifecycle,
-    STRINGS[lang].codexLifecycleWorking,
-    STRINGS[lang].localAgentLifecycle,
-    STRINGS[lang].localAgentLifecycleWorking,
-  ]),
-  ...EARLIER_LIFECYCLE_STEPS,
-])
-export const isLifecycleStep = (text: string): boolean => LIFECYCLE_STEPS.has(text.replace(/^- \[[ x~?!]\] /, '').trim())
+// The hook's own placeholder step and its words live in lifecycle-steps.ts (view.ts and row-state.ts read them without pulling in this module's writers).
+export { isLifecycleStep, LIFECYCLE_STEPS } from './lifecycle-steps'
+import { isLifecycleStep } from './lifecycle-steps'
 
 export const codexLifecycleStep = (state: string, s: Strings): string =>
   state === 'working' ? `- [ ] ${s.codexLifecycleWorking}` : state === 'done' ? `- [x] ${s.codexLifecycle}` : `- [ ] ${s.codexLifecycle}`
@@ -196,6 +178,13 @@ export const questionSteps = (
     askedOptions = nextOptions
   }
   return { steps, asked, askedRevision, askedOptions }
+}
+
+// One line of an approval's command or description: no comment markers, one space between words, cut to `max` characters.
+const cleanWords = (value: unknown, max: number): string => {
+  if (typeof value !== 'string') return ''
+  const chars = [...value.replace(CONTROLS, ' ').replace(/<!--|-->/g, ' ').replace(/\s+/g, ' ').trim()]
+  return chars.length > max ? `${chars.slice(0, max - 1).join('')}…` : chars.join('')
 }
 
 // Hooks describe lifecycle, not task completion. Only an explicit report can say done.
@@ -261,7 +250,11 @@ export const codexEvent = (previous: CodexReport | null, input: Record<string, u
   if (event === 'PermissionRequest') {
     approvalRevision = nextRevision(approvalRevision)
     if (approval === undefined) approval = steps.length
-    steps[approval] = `- [?] ${s.codexApprovalStep}`
+    // The command and its description the hook carried (#1798), already redacted by the reporter; none when it carried none.
+    // A step line is shown at 120 characters (limitReport), so the description keeps its place and the command takes the room left.
+    const description = cleanWords(input.approval_description, 40)
+    const command = cleanWords(input.approval_command, Math.max(20, 119 - [...s.codexApprovalCommand('', description)].length))
+    steps[approval] = `- [?] ${command === '' ? s.codexApprovalStep : s.codexApprovalCommand(command, description)}`
   }
 
   return {

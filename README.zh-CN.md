@@ -52,7 +52,7 @@ npx @wenyuchiou/agent-board@next
 | <img src="docs/images/agents/antigravity.svg" width="28" alt="Antigravity"> | Antigravity | `/agent-board` | 卡片有“排入”时可排给它；[什么时候交给它](docs/MESSAGING.md#agent-and-surface-support)（英文） |
 | <img src="docs/images/agents/cursor.svg" width="28" alt="Cursor"> | Cursor | 快速开始的第二个命令 | 你自己粘贴 |
 | <img src="docs/images/agents/opencode.svg" width="28" alt="OpenCode"> | OpenCode | `/agent-board` | 它空下来就发出 |
-| <img src="docs/images/agents/grok-build.svg" width="28" alt="Grok Build"> | Grok Build | `/agent-board` | 你自己粘贴 |
+| <img src="docs/images/agents/grok-build.svg" width="28" alt="Grok Build"> | Grok Build | `/agent-board` | 卡片有“排入”时可排给它；[什么时候交给它](docs/MESSAGING.md#agent-and-surface-support)（英文） |
 | <img src="docs/images/agents/hermes-agent.svg" width="28" alt="Hermes Agent"> | Hermes Agent | 让它执行 Agent Board skill | 你自己粘贴 |
 
 ### 在桌面 app 或 IDE
@@ -87,7 +87,7 @@ npx @wenyuchiou/agent-board@next
 | 在哪里 | 怎么开 |
 |---|---|
 | agent 里 | `/agent-board`（Codex 是 `$agent-board`） |
-| 终端 | `npx @wenyuchiou/agent-board`：在交互式终端里，通过 SSH 连接或在没有显示器的 Linux 上，开终端看板，但那个 shell 若设了 agent 的设置（例如 `HERMES_HOME`、`OPENCODE_CONFIG_DIR`）就开网页；CI 里打印纯文本；其他情况都开网页。在交互式终端加 `--watch` 一定开终端看板 |
+| 终端 | `npx @wenyuchiou/agent-board`：在交互式终端里，通过 SSH 连接或在没有显示器的 Linux 上，开终端看板（个人设置目录变量如 `HERMES_HOME`、`OPENCODE_CONFIG_DIR` 仍开终端看板；在可识别的 agent 会话内，如 Claude Code、Codex、Cursor、OpenCode、Hermes、Grok 或 AGENT_BOARD_AGENT，则开网页）；CI 里打印纯文本；其他情况都开网页。在交互式终端加 `--watch` 一定开终端看板 |
 | 同一个 Wi-Fi 的手机 | `npx @wenyuchiou/agent-board --lan`，扫它打印出的二维码。手机可以看、勾步骤、归档和关闭看板，但不能发送回复（它只显示回复让你复制）。请在信得过的网络使用：链接没有加密，拿到的人都能打开网页 |
 | 让 agent 读看板 | `npx @wenyuchiou/agent-board --json`（[字段说明](docs/BOARD-JSON.md)，英文） |
 

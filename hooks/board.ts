@@ -2,6 +2,7 @@ import { ZH_TW } from './i18n'
 import type { Strings } from './i18n'
 import { boardCounts } from './board-status'
 import type { QueuedMessaging } from './board-status'
+import { formatMessageStatus, latestRowMessage } from './cli-send'
 import { lastQuestionInProse, normalizeReply } from './digest'
 import { latestMessage, messageStatus } from './message-status'
 import type { StatusTone } from './message-status'
@@ -12,6 +13,7 @@ import { DARK, LIGHT } from './palette'
 import { barPieces, barRole, DEFAULT_BAR_STYLE } from './progress-bar'
 import type { BarRole, BarStyle } from './progress-bar'
 import type { Tone } from './palette'
+import { homeForms, redact } from './redact'
 import { sha256 } from './sha256'
 import { agentLabel } from './strings'
 import { isLiveAsk, isSameName, questionHead, relativeTime, replyHint, rowNeedsNow, rowNeedsYou } from './view'
@@ -269,6 +271,15 @@ const messageLine = (view: View, item: Messaged, s: Strings, o: BoardOptions): s
   return status === null ? null : `    ${paint(o)(TONE_INK[status.tone], fit(status.line, o.width - 6, isWideLang(s)))}`
 }
 
+const fallbackMessageLine = (view: View, row: TaskRow, s: Strings, o: BoardOptions): string | null => {
+  if (o.messaging === undefined) return null
+  const shown = latestMessage(o.messaging.messages, row.agent, row.nativeSession)
+  const rowMessage = latestRowMessage(o.messaging.messages, row)
+  if (rowMessage === undefined || rowMessage.id === shown?.id) return null
+  const status = formatMessageStatus(rowMessage, view.now, s, row.at)
+  return status === null ? null : `    ${paint(o)('quiet', fit(status, o.width - 6, isWideLang(s)))}`
+}
+
 const rowLines = (view: View, row: TaskRow, s: Strings, o: BoardOptions, isShelved = false): string[] => {
   const c = paint(o)
   const isWide = isWideLang(s)
@@ -285,6 +296,8 @@ const rowLines = (view: View, row: TaskRow, s: Strings, o: BoardOptions, isShelv
   if (message !== null) lines.push(message)
   if (row.runs) lines.push(`    ${c('quiet', cut(row.runs, o.width - 6))}`)
   if (row.context) lines.push(`    ${c('quiet', cut(row.context, o.width - 6))}`)
+  const fallback = fallbackMessageLine(view, row, s, o)
+  if (fallback !== null) lines.push(fallback)
   for (const step of row.steps) {
     const tone = step.status === 'waiting' ? 'waiting' : step.status === 'blocked' ? 'alert' : step.isCurrent ? 'accent' : step.status === 'done' ? 'quiet' : null
     const line = cut(stepLine(step), o.width - 6)
@@ -346,7 +359,6 @@ export const boardText = (view: View, pending: readonly PendingTurn[], s: String
   if (view.details) lines.push(c('quiet', view.details), '')
 
   const asks = asksOf(view, pending, s, project => project, agent => agentLabel(agent, s))
-  const recentQuestions = view.recent.filter(item => (item.questions?.length ?? 0) > 0)
   for (const [title, items] of [[s.sectionQuestionReminders, view.reminder ?? []], [s.sectionOlderQuestions, view.older ?? []]] as const) {
     if (items.length === 0) continue
     const isOpen = o.isIdleOpen || o.isQuestionsOpen
@@ -400,10 +412,10 @@ export const boardText = (view: View, pending: readonly PendingTurn[], s: String
     lines.push('')
   }
 
-  if (recentQuestions.length > 0) {
+  if (view.recent.length > 0) {
     lines.push(c('done', s.sectionRecent))
-    for (const item of recentQuestions) {
-      lines.push(`  ${cut(`${item.project} › ${item.title} · ${item.when}`, o.width - 4)}`)
+    for (const item of view.recent) {
+      lines.push(`  ${cut(`${item.project} › ${item.title}${item.when ? ` · ${item.when}` : ''}`, o.width - 4)}`)
       for (const question of item.questions ?? []) lines.push(`    ${cut(`${question.text}${question.note ? ` — ${question.note}` : ''}`, o.width - 6)}`)
     }
     lines.push('')
@@ -428,80 +440,9 @@ export const boardText = (view: View, pending: readonly PendingTurn[], s: String
 
 // The board for a phone, in a chat app (`--chat`): its reply is sent as it is, so nothing in
 // it may be a link that only opens on this computer, a path that names the person's account,
-// or a credential. Every line goes through `redact`. It names the credential forms below, not
-// every secret there could be.
-const MASK = '•••'
-
-const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-
-// Every way the home folder is written: both slashes, the doubled backslashes that JSON and
-// Python error messages print, and on Windows the form Git Bash gives (/c/Users/me). A folder
-// name may hold spaces.
-const homeForms = (home: string): string[] => {
-  const folder = home.replace(/[\\/]+$/, '')
-  if (folder === '') return []
-  const slashed = folder.replace(/\\/g, '/')
-  const drive = /^([A-Za-z]):\//.exec(slashed)
-  const forms = new Set([folder, slashed, slashed.replace(/\//g, '\\'), slashed.replace(/\//g, '\\\\'), ...(drive === null ? [] : [`/${drive[1]}${slashed.slice(2)}`])])
-
-  return [...forms].sort((a, b) => b.length - a.length)
-}
-
-// Another account's folder, or this one written as this computer does not report it (WSL's
-// /mnt/c/Users/me). A name here may hold spaces ("Jane Doe"), up to three words: where it ends
-// is the slash after it, and more words than that is a sentence, not a name. A path in a link
-// (`https://site/home/x`) is not one: a word comes before its slash.
-const NAME_WORD = '[^\\\\/\\s:*?"<>|`\'()]+'
-const OTHER_HOMES = new RegExp(`(?<![\\w.-])(?:[A-Za-z]:[\\\\/]Users|\\/mnt\\/[A-Za-z]\\/Users|\\/Users|\\/home)[\\\\/]${NAME_WORD}(?: ${NAME_WORD}){0,2}(?=[\\\\/])`, 'gi')
-
-// A secret's name, then its value: quoted (it may hold spaces) or up to the next space. A quote
-// that is never closed hides the rest of the line: where the value ends is not known. The name
-// before the keyword is kept short, so a long unbroken word is not tried from every letter.
-const VALUE = `"[^"\\n]*(?:"|$)|'[^'\\n]*(?:'|$)|\\S+`
-const ASSIGNED = new RegExp(`([\\w-]{0,40}(?:key|secret|token|pass(?:word|wd)?|pwd|credentials?)["']?[ \\t]*[:=][ \\t]*)(${VALUE})`, 'gim')
-const FLAG = new RegExp(`(--(?:password|token|secret|api-key)[= ])(?:${VALUE})`, 'gim')
-const BEARER = /\b(Bearer)\s+\S+/gi
-// "Basic" is also a plain word ("Basic setup"): what follows must look like an encoded
-// value, four letters or more with a capital, a digit, + / or = after its first letter.
-const BASIC = /\b([Bb]asic)\s+(?=\S[A-Za-z0-9+/_-]*[A-Z0-9+/=])[A-Za-z0-9+/_-]{4,}={0,2}/g
-const PREFIXED = /(?<![A-Za-z0-9])(?:(?:sk-|sk_(?:live|test)_|rk_|xox[abprs]-|glpat-|AIza|hf_|npm_|gh[pousr]_|github_pat_)[\w-]+|A(?:KIA|SIA)[0-9A-Z]{16}|eyJ[\w-]+\.[\w-]+\.[\w-]+)/g
-// A user may be empty (`redis://:secret@host`) and a password may hold an @ or a / (an access
-// key does): it runs to the last @ before a space, and the host follows. That also hides the @
-// of a link's own query (`http://host:3000/a?mail=a@b.com`): the safe side. `ssh://git@host`,
-// `https://a@b.com` and `mailto:` have no password.
-const USER_PASS = /(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/?#@:]*:\S*@/gi
-// The board's own address carries its key as ?t=; other links carry theirs under these names.
-const KEYED = 't|token|access_token|id_token|auth|key|api_key|apikey|secret|sig|signature'
-const KEYED_LATER = new RegExp(`&(?:${KEYED})=[^&\\s#]*`, 'gi')
-const KEYED_FIRST_MORE = new RegExp(`\\?(?:${KEYED})=[^&\\s#]*&`, 'gi')
-const KEYED_FIRST = new RegExp(`\\?(?:${KEYED})=[^&\\s#]*`, 'gi')
-
-// `home` is the person's home folder (`os.homedir()`); on Windows a folder's letters may be
-// written in any case.
-export const redact = (text: string, home: string, isWindows = false): string => {
-  const forms = homeForms(home)
-  const own = forms.length === 0 ? null : new RegExp(`(?<![\\w.-])(?:${forms.map(escapeRegExp).join('|')})(?![\\w-]|\\.\\w)`, isWindows ? 'gi' : 'g')
-
-  return (own === null ? text : text.replace(own, '~'))
-    .replace(OTHER_HOMES, '~')
-    .replace(USER_PASS, `$1${MASK}@`)
-    .replace(KEYED_LATER, '')
-    .replace(KEYED_FIRST_MORE, '?')
-    .replace(KEYED_FIRST, '')
-    .replace(FLAG, `$1${MASK}`)
-    .replace(BEARER, `$1 ${MASK}`)
-    .replace(BASIC, `$1 ${MASK}`)
-    .replace(ASSIGNED, (assignment, head: string, value: string, at: number, whole: string) => {
-      // A bare key/token label can describe a quota or other ordinary work ("key: 100",
-      // "token: budget"). Only a number of up to five digits or one plain word stays, and only
-      // when the label stands alone ("api.key:", "$key:" are names). A one-time code, a value
-      // mixing letters and digits ("hunter2"), a code in capitals, an assignment, a quoted
-      // value or a long token is masked.
-      const isDescription = /^(?:key|token)[ \t]*:[ \t]*$/i.test(head) && (at === 0 || /\s/.test(whole[at - 1] ?? '')) && /^(?:\d{1,5}|[A-Za-z][a-z]{0,18})$/.test(value)
-      return isDescription ? assignment : `${head}${MASK}`
-    })
-    .replace(PREFIXED, MASK)
-}
+// or a credential. Every line goes through `redact` (hooks/redact.ts). It names the credential forms
+// there, not every secret there could be.
+export { redact }
 
 // A message in a chat app is cut off a little past this (Telegram's is 4,096).
 export const CHAT_MAX = 3500
@@ -615,7 +556,10 @@ export const chatText = (
     const next = (row.steps.find(step => step.isCurrent && isNext(step)) ?? row.steps.find(isNext))?.text
     const status = row.isChatReplied === true && row.status === s.answeredWaiting ? ` · ${row.status}` : ''
     const words = `${mark} ${isSameName(row.project, row.title) ? named(row.project) : `${named(row.project)} › ${row.title}`}${row.hasFutureTime ? ` · ${row.when}` : ''}${row.due === null ? '' : ` · ${row.due.left}`}${status}${next === undefined ? '' : ` — ${s.reportNext(next)}`}${row.runs ? ` · ${row.runs}` : ''}`
-    items.push(`${index === 0 ? '\n' : ''}${line(words)}`)
+    const rowMessage = messaging === undefined ? undefined : latestRowMessage(messaging.messages, row)
+    const formattedMessage = rowMessage === undefined ? null : formatMessageStatus(rowMessage, now ?? view.now, s, row.at)
+    const messageLine = formattedMessage === null ? '' : `\n${line(formattedMessage, 4)}`
+    items.push(`${index === 0 ? '\n' : ''}${line(words)}${messageLine}`)
   })
   if (asks.length === 0 && rows.length === 0 && news.length === 0 && view.idle.length === 0 && view.stopped.length === 0 && recentQuestions.length === 0) items.push(s.empty)
   // Each starts with its project (`project · task: step`).
@@ -773,6 +717,12 @@ export const guardStep = (ref: StepRef, items: readonly BoardItem[]): StepRef =>
   const lines = [...new Set(items.flatMap(one => one.type === 'row' && one.row.project === ref.project && one.row.stepTask?.expected === expected ? [one.row.stepTask.line >= 0 ? one.row.stepTask.line : one.row.stepLines?.[0] ?? -1] : []))].sort((a, b) => a - b)
   return { ...ref, guard: { task: item.row.stepTask, steps: item.row.stepLines ?? [], lines } }
 }
+
+// The native pane draws from the view itself, not from board items: its press takes the same
+// draw-time proof from the rows it drew, so a queued write refuses a moved step instead of
+// ticking an identical twin now on the drawn line (#1228).
+export const guardViewStep = (ref: StepRef, view: View): StepRef =>
+  guardStep(ref, [...view.due, ...view.active, ...view.groups.flatMap(group => group.rows), ...view.idle, ...view.stopped, ...(view.recentAsking ?? [])].map(row => ({ type: 'row' as const, key: `row:${row.key}`, row })))
 
 // What each key does on the selected line, so the footer lists only keys that do something.
 export const answersOf = (ask: WaitingItem, s: Strings): string[] =>
@@ -1116,6 +1066,8 @@ export const boardLayout = (view: View, pending: readonly PendingTurn[], state: 
       const message = messageLine(view, row, s, o)
       if (message !== null) lines.push(message)
       if (row.runs) lines.push(`    ${c('quiet', cut(row.runs, o.width - 6))}`)
+      const fallback = fallbackMessageLine(view, row, s, o)
+      if (fallback !== null) lines.push(fallback)
       if (!isOpen && row.context && (titleCounts.get(row.title) ?? 0) > 1) lines.push(`    ${c('quiet', cut(row.context, o.width - 6))}`)
       if (isOpen) rowDetails(row)
       return

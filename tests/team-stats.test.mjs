@@ -112,6 +112,20 @@ test('team stats scorecard groups merged pull requests by the Author line, with 
   assert.deepEqual({ issues, pullRequests }, before)
 })
 
+test('team stats daily line appends the milestone counts when the milestone read ran', () => {
+  const work = (fields = {}) => ({
+    milestone: { number: 15, title: '0.26.0 The mainstream AIs end to end' },
+    open: 96, ready: 41, reallyFree: 9, unchecked: [], expiredClaims: [], staleClaimed: [],
+    idleAssignees: [], staleFirst: [], isUncertain: false, ...fields,
+  })
+  const data = { issues: [issue(1)], pullRequests: [] }
+  assert.match(dailyLine({ ...data, milestoneWork: work() }, date), /milestone 0\.26\.0: open 96, ready 41, really free 9$/)
+  assert.match(dailyLine({ ...data, milestoneWork: work({ isUncertain: true }) }, date), /really free 9 \(uncertain\)$/)
+  assert.match(dailyLine({ ...data, milestoneWork: null }, date), /milestone work uncertain$/)
+  assert.ok(!dailyLine({ ...data, milestoneWork: work({ milestone: null }) }, date).includes('milestone'))
+  assert.ok(!dailyLine(data, date).includes('milestone'))
+})
+
 test('team stats lists merged pull requests with no review verdict as zero rounds', () => {
   const merged = (number, comments = [], merged_at = '2026-10-20T12:00:00Z') => pull(number, comments, { body: 'Author: codex, fix/x', merged_at, state: 'closed' })
   const pullRequests = [merged(12, [comment('Ready for review abcdef0', '2026-10-19T01:00:00Z')]), merged(9), merged(99, [], '2026-10-01T00:00:00Z')]
@@ -260,6 +274,26 @@ test('team stats reads every GitHub review through the REST fallback when a pull
   assert.doesNotMatch(scorecard(fetched, date), /merged with no review verdict:/)
 })
 
+test('team stats daily reads use the supplied runner for the milestone fragment too', () => {
+  const milestone = { number: 15, title: '0.26.0 The mainstream AIs end to end', state: 'open' }
+  const calls = []
+  const run = (command, args) => {
+    assert.equal(command, 'gh')
+    calls.push(args.at(-1))
+    const endpoint = args.at(-1)
+    if (endpoint.includes('/milestones?')) return JSON.stringify(milestone)
+    if (endpoint.includes('/issues?milestone=')) return ''
+    if (endpoint.includes('/issues?') || endpoint.includes('/pulls?')) return ''
+    if (endpoint.includes('/comments?')) return ''
+    throw new Error(`unexpected endpoint: ${endpoint}`)
+  }
+  const fetched = teamStats.fetchStats({ repo: 'synthetic/example', date, isWeek: false }, run)
+  assert.equal(fetched.milestoneWork?.milestone?.title, milestone.title)
+  assert.equal(fetched.milestoneWork?.open, 0)
+  assert.ok(calls.some(endpoint => endpoint.includes('/milestones?')))
+  assert.match(dailyLine(fetched, date), /milestone 0\.26\.0: open 0, ready 0, really free 0/)
+})
+
 test('team stats rejects an unknown flag and a malformed date', () => {
   for (const argv of [['--unknown'], ['--date', '2026-02-30'], ['--date', '2026-2-01'], ['--date', 'invalid'], ['--date'], ['--repo'], ['--week', '--week'], ['--repo', '../bad'], ['--repo', 'owner/..']]) assert.throws(() => parseArgs(argv))
   assert.deepEqual(parseArgs([], new Date('2026-10-20T23:00:00Z')), { date, repo: 'WenyuChiou/agent-board', isWeek: false, isHelp: false })
@@ -282,4 +316,16 @@ test('team stats rejects an unknown flag and a malformed date', () => {
     assert.throws(() => main(argv, { ...io, fetch: () => ({ issues: null, pullRequests: [] }) }), TypeError)
     assert.deepEqual(errors, before)
   }
+})
+
+test('team stats review queue reads each verdict comment as the PR check reads it: a bot or outside approval leaves the pull request queued (#1926)', () => {
+  const ready = comment(`Ready for review ${head}`, '2026-10-20T01:00:00Z')
+  const at = '2026-10-20T02:00:00Z'
+  const bot = { ...comment(`Review: APPROVE ${head} by fixture-reviewer`, at), user: { login: 'review-helper[bot]', type: 'Bot' } }
+  const outside = { ...comment(`Review: APPROVE ${head} by fixture-reviewer`, at), author_association: 'CONTRIBUTOR' }
+  for (const item of [bot, outside]) assert.deepEqual(reviewQueue([pull(19, [ready, item])]), [19])
+  // A team approval, and an outside request for changes, take it off the queue, as the PR check reads them.
+  const team = { ...comment(`Review: APPROVE ${head} by fixture-reviewer`, at), author_association: 'COLLABORATOR', user: { login: 'carol', type: 'User' } }
+  const outsideChanges = { ...comment(`Review: REQUEST CHANGES ${head}`, at), author_association: 'CONTRIBUTOR' }
+  for (const item of [team, outsideChanges]) assert.deepEqual(reviewQueue([pull(19, [ready, item])]), [])
 })

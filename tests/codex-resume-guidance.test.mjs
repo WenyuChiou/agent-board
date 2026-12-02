@@ -24,9 +24,9 @@ const now = Date.parse('2026-11-15T12:00:00Z')
 const session = '11111111-2222-4333-8444-555555555555'
 const title = 'Synthetic resumed conversation'
 const hints = [
-  'Resume this Codex conversation on the computer, then submit one prompt in Codex to reconnect. Once connected, send from the board on that computer; reopening alone does not reconnect it.',
-  '在電腦上續接這個 Codex 對話，再於 Codex 送出一次提示以重新連線。連上後再從那台電腦的看板傳送；只重新開啟對話還不會連線。',
-  '在电脑上恢复这个 Codex 对话，再在 Codex 中发送一次提示以重新连接。连接后再从那台电脑的看板发送；仅重新打开对话还不会连接。',
+  'Resume this conversation on its computer and submit one prompt there to reconnect (reopening alone does not), then send from the board on that computer.',
+  '在那台電腦上續接這段對話並送出一次提示來重新連線（只重新開啟不算），之後再從那台電腦的看板傳送。',
+  '在那台电脑上恢复这段对话并发送一次提示来重新连接（仅重新打开不算），之后再从那台电脑的看板发送。',
 ]
 const languages = [['en', EN], ['zh-TW', ZH_TW], ['zh-CN', ZH_CN]]
 const routes = [{ agent: 'codex', kind: 'live', routes: {
@@ -66,9 +66,9 @@ test('an old receiver does not make an ended Codex session sendable (#1505)', ()
 
 test('resume guidance leaves active Codex routes and other agents unchanged (#1505)', () => {
   for (const [, s] of languages) {
-    assert.equal(routeText('now', true, 'codex', s, 'idle'), s.serveLineNow('Codex'))
-    assert.equal(routeText('now', true, 'codex', s, 'working'), s.serveLineNowWorking('Codex'))
-    assert.equal(routeText('none', false, 'cursor', s, 'ended'), s.serveLineNone('Cursor'))
+    assert.equal(routeText('now', true, 'codex', s, 'idle'), s.serveLineNow)
+    assert.equal(routeText('now', true, 'codex', s, 'working'), s.serveLineNowWorking)
+    assert.equal(routeText('none', false, 'cursor', s, 'ended'), s.serveLineNone)
     assert.equal(rowOf(model(s, 'ended', [], false, 'cursor')).lineText, '')
   }
 })
@@ -103,8 +103,8 @@ test('state and ownership warnings keep priority over resume advice and verified
   for (const [, s] of languages) {
     assert.equal(routeText('none', false, 'codex', s, 'ended', 'STATE_UNKNOWN'), s.serveLineStateUnknown)
     assert.equal(routeText('none', false, 'codex', s, 'ended', 'SHADOWED'), s.serveLineShadowed)
-    assert.equal(routeText('none', false, 'codex', s, 'ended', 'TURN_RUNNING'), s.serveSendBusy('Codex'))
-    assert.equal(routeText('reopen', true, 'codex', s, 'ended'), s.serveLineReopen('Codex'))
+    assert.equal(routeText('none', false, 'codex', s, 'ended', 'TURN_RUNNING'), s.serveSendBusy)
+    assert.equal(routeText('reopen', true, 'codex', s, 'ended'), s.serveLineReopen)
   }
 })
 
@@ -113,7 +113,7 @@ test('the explicit legacy resume option keeps its computer and LAN instructions 
     const computer = rowOf(model(s, 'ended', [], false, 'codex', undefined, { allowResume: true, dir: '/synthetic-project' }))
     assert.equal(computer.line, 'reopen')
     assert.equal(computer.canSend, true)
-    assert.equal(computer.lineText, s.serveLineReopen('Codex'))
+    assert.equal(computer.lineText, s.serveLineReopen)
     const lan = rowOf(model(s, 'ended', [], true, 'codex', undefined, { allowResume: true, dir: '/synthetic-project' }))
     assert.equal(lan.lineText, '')
     assert.equal(lan.canSend, false)
@@ -131,9 +131,9 @@ test('the resumed Codex daemon card preserves its watch delay alongside the ende
     assert.equal(ended.canSend, false)
     assert.equal(ended.delivery, undefined)
     const waiting = rowOf(model(s, 'waiting', [connection]))
-    assert.equal(waiting.lineText, s.serveLineSoon('Codex'))
+    assert.equal(waiting.lineText, s.serveLineSoon)
     assert.equal(waiting.canSend, true)
     assert.equal(waiting.delivery.id, connection.id)
-    assert.equal(routeText('now', true, 'codex', s, 'working', undefined, SURFACE_IDS.codexDaemon), s.serveLineNowWorking('Codex'))
+    assert.equal(routeText('now', true, 'codex', s, 'working', undefined, SURFACE_IDS.codexDaemon), s.serveLineNowWorking)
   }
 })

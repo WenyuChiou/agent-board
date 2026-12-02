@@ -1,5 +1,5 @@
 import type { ProgressMirror, ProgressMirrorTask } from '../types'
-import { cleanContext, cleanTitle, clip, markAnswered, renewQuestion, waitsOnYou, withoutMarks } from './mirror'
+import { cleanContext, cleanTitle, clip, markAnswered, renewQuestion, stampGuessed, waitsOnYou, withoutMarks } from './mirror'
 import { answeredStep, oneLine } from './step-words'
 import { ZH_TW } from './i18n'
 import type { Strings } from './i18n'
@@ -50,6 +50,11 @@ export const parseDigest = (answer: string): Digest | null => {
     ...(handoffTo === '' ? {} : { handoffTo: clip(handoffTo, 120) }),
   }
 }
+
+// The reply's closing question fills a summary that names none: when the summary
+// names its own question, the reply's choices never transfer onto it (#1500).
+export const withReplyQuestion = (digest: Digest, question: string | null): Digest =>
+  digest.ask === '' && question !== null ? { ...digest, ask: clip(question, 48), why: question } : digest
 
 // The fences the digest prompt quotes a turn in. No quoted text keeps a tag that could close
 // its own fence early or open another.
@@ -311,7 +316,9 @@ export const applyDigest = (mirror: ProgressMirror, given: Digest, now: number, 
     title: digest.title || mirror.title,
     context: digest.context || mirror.context,
     isTitleFinal: mirror.isTitleFinal || digest.title !== '',
-    tasks: [...finished.slice(-KEEP_DONE), ...open],
+    // The ask step's guessed choices are read from its own shown words, never from the reply
+    // the summary came from: a summarizer's different question carries no list from the reply.
+    tasks: [...finished.slice(-KEEP_DONE), ...open.map(step => stampGuessed(step))],
     autoAsk: null,
     updated: now,
   }
@@ -336,12 +343,23 @@ export const markAsked = (mirror: ProgressMirror, question: string, hasRunningTu
     if (matching.length !== 1) return mirror
     const target = matching[0]
     if (target === undefined) return mirror
-    const renewed = renewQuestion(target, mirror.questionSequence)
+    const renewed = stampGuessed(renewQuestion(target, mirror.questionSequence))
     return { ...mirror, questionSequence: renewed.questionRevision, tasks: mirror.tasks.map(one => one.id === target.id ? renewed : one) }
   }
   // Finished work stays finished when the closing reply asks a new question.
   const target = mirror.tasks.find(one => one.status === 'in_progress') ?? mirror.tasks.find(one => one.status === 'pending') ?? task('auto-question', question, 'pending', null)
-  const renewed = renewQuestion({ ...target, waiting: 'you', why: target.id === 'auto-question' ? null : question, ask: null, options: [], command: null, link: null }, mirror.questionSequence)
+  // A fresh question starts fresh: the previous question's refusal does not carry onto
+  // new words, or the block writer would publish it for a question that never
+  // refused anything (#1500). A still-waiting re-ask above keeps its own refusal.
+  const { optionsRefused: _staleRefusal, guessed: _staleGuess, lineRefused: _staleLine, ...fresh } = target
+  // The fresh question goes into a reused step's note under the board's carried mark: its
+  // binding is read from the shown line, and every stamp compares that line's list with the
+  // question's own, refusing the row when they differ, so no surface offers the answered
+  // question's buttons for it, now or after any later update or reload (#1500, #2105).
+  // A question with no list of its own on a step with none leaves no binding. A step
+  // answered in its own window keeps none.
+  const renewed = renewQuestion({ ...fresh, waiting: 'you', why: target.id === 'auto-question' ? null : question, ...(target.id === 'auto-question' ? {} : { carried: true }), ask: null, options: [], command: null, link: null }, mirror.questionSequence)
+  const stamped = renewed.native !== undefined ? renewed : stampGuessed(renewed)
 
   return {
     ...mirror,
@@ -350,7 +368,7 @@ export const markAsked = (mirror: ProgressMirror, question: string, hasRunningTu
     // Asked again, even in the words the person answered: it waits on them again, as a plain
     // question. The kind, options, command and link Claude set were for the one they answered.
     answered: withoutMarks(mirror, [target.id]),
-    tasks: mirror.tasks.some(one => one.id === target.id) ? mirror.tasks.map(one => (one.id === target.id ? renewed : one)) : [...mirror.tasks, renewed],
+    tasks: mirror.tasks.some(one => one.id === target.id) ? mirror.tasks.map(one => (one.id === target.id ? stamped : one)) : [...mirror.tasks, stamped],
   }
 }
 
@@ -363,7 +381,14 @@ export const clearAsked = (mirror: ProgressMirror): ProgressMirror => {
   return {
     ...mirror,
     autoAsk: null,
-    tasks: mirror.tasks.map(one => one.id !== id || one.waiting !== 'you' ? one : id === 'auto-question' ? { ...one, status: 'completed' as const, waiting: null, why: null } : { ...one, waiting: null, why: null }),
+    // The cleared row passes through the same stamping a fresh write gets: the wait
+    // ends, so the binding and any refusal the fresh question set go with it, and a
+    // later wait re-derives from the step's own words (#1500).
+    tasks: mirror.tasks.map(one => {
+      if (one.id !== id || one.waiting !== 'you') return one
+      const cleared = id === 'auto-question' ? { ...one, status: 'completed' as const, waiting: null, why: null } : { ...one, waiting: null, why: null }
+      return stampGuessed(cleared)
+    }),
   }
 }
 
@@ -377,7 +402,7 @@ export const toolQuestions = (mirror: ProgressMirror, questions: unknown, call: 
     return [{ ...task(`ask:${call}:${index}`, clip(given.question, 120), 'pending', null), waiting: 'you' as const, ask: 'choose' as const, options, native: { agent: 'claude', options } }]
   })
   return added.reduce((current, one) => {
-    const renewed = renewQuestion(one, current.questionSequence)
+    const renewed = stampGuessed(renewQuestion(one, current.questionSequence))
     return { ...current, source: mirror.tasks.length === 0 ? 'turns' : mirror.source, tasks: [...current.tasks.filter(task => task.id !== one.id), renewed], questionSequence: renewed.questionRevision, updated: now }
   }, added.length === 0 ? mirror : settleChatReply(mirror))
 }
@@ -392,7 +417,7 @@ export const markApproval = (mirror: ProgressMirror, step: string): ProgressMirr
   if (mirror.source !== 'tasks' || mirror.tasks.length === 0) return mirror
   const reported = settleChatReply(mirror)
   if (reported.tasks.some(one => one.id !== APPROVAL && waitsOnYou(reported, one))) return mirror
-  const renewed = renewQuestion({ ...task(APPROVAL, step, 'pending', null), waiting: 'you', native: { agent: 'claude', options: [] } }, reported.questionSequence)
+  const renewed = stampGuessed(renewQuestion({ ...task(APPROVAL, step, 'pending', null), waiting: 'you', native: { agent: 'claude', options: [] } }, reported.questionSequence))
 
   return { ...reported, questionSequence: renewed.questionRevision, tasks: [...reported.tasks.filter(one => one.id !== APPROVAL), renewed] }
 }
@@ -470,6 +495,17 @@ const isChatQuestion = (mirror: ProgressMirror, one: ProgressMirrorTask): boolea
 export const noteChatReply = (mirror: ProgressMirror, at: number): ProgressMirror =>
   Number.isFinite(at) && at > (mirror.updated ?? 0) && mirror.tasks.some(one => isChatQuestion(mirror, one))
     ? { ...mirror, replied: at } : mirror
+
+// A board answer Claude acknowledged settles only the question it answers, as a typed reply settles the chat's
+// questions; a reply typed meanwhile still waits for the agent's next report (#2015).
+export const settleBoardAnswer = (mirror: ProgressMirror, isAnswered: (task: ProgressMirrorTask) => boolean): ProgressMirror => {
+  const ids = mirror.tasks.filter(one => isChatQuestion(mirror, one) && isAnswered(one)).map(one => one.id)
+  if (ids.length === 0) return mirror
+  const next = mirror.source === 'turns'
+    ? { ...mirror, tasks: mirror.tasks.map(one => ids.includes(one.id) ? answeredStep(one) : one) }
+    : markAnswered(mirror, ids)
+  return { ...next, autoAsk: ids.includes(mirror.autoAsk ?? '') ? null : mirror.autoAsk }
+}
 
 // Only the agent's next report settles a chat reply. Keep the previous words
 // so the question ledger has proof even when the report asks another question.
@@ -572,5 +608,6 @@ export const turnTools = (messages: readonly TurnMessage[]): string[] => {
 }
 
 // A turn that changed something: edited a file or ran a command. A turn that only read or
-// answered is not work to track.
-export const isWork = (tools: readonly string[]): boolean => tools.some(tool => /^(?:Edit|MultiEdit|Write|NotebookEdit|Bash)$/.test(tool))
+// answered is not work to track. On Windows Claude Code may run commands with its PowerShell tool
+// instead of Bash (#2018).
+export const isWork = (tools: readonly string[]): boolean => tools.some(tool => /^(?:Edit|MultiEdit|Write|NotebookEdit|Bash|PowerShell)$/.test(tool))

@@ -1,5 +1,14 @@
 import type { ProgressMirrorTask } from '../types'
 
+// `推薦信 — 等教授回覆` is the step 推薦信 with the note 等教授回覆. One split for every
+// reader of a folded step line: the pane, the question ledger and the guessed-choice
+// binding all see the same subject and note, so a binding stamped from one matches the
+// words another renders (#1500).
+export const splitStepText = (text: string): { text: string; note: string } => {
+  const at = text.indexOf(' — ')
+  return at < 0 ? { text, note: '' } : { text: text.slice(0, at).trim(), note: text.slice(at + 3).trim() }
+}
+
 // Explicit producer asks advance only this task. Heartbeats, list reloads and unrelated
 // metadata keep its revision; decimal strings do not wrap a numeric counter.
 export const renewQuestion = (task: ProgressMirrorTask, floor = '0'): ProgressMirrorTask => ({

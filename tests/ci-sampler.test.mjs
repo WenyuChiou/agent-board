@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { pause as sleep } from './helpers/wait.mjs'
 
 // The sampler is a PowerShell script for the Windows CI jobs (#1249), so its tests run there only.
 // CI has pwsh; a Windows computer without it falls back to the built-in powershell.exe, which the
@@ -13,7 +14,6 @@ const script = fileURLToPath(new URL('../scripts/ci-sampler.ps1', import.meta.ur
 const workflow = fileURLToPath(new URL('../.github/workflows/test.yml', import.meta.url))
 const shell = process.platform === 'win32' ? ['pwsh', 'powershell'].find(name => spawnSync(name, ['-NoProfile', '-Command', 'exit 0']).status === 0) : undefined
 const skip = process.platform !== 'win32' ? 'Windows sampler' : !shell && 'no PowerShell found'
-const sleep = ms => new Promise(done => setTimeout(done, ms))
 const scratch = () => mkdtempSync(join(tmpdir(), 'ci-sampler-'))
 const waitFor = async (check, ms) => {
   for (let waited = 0; waited < ms; waited += 100) {

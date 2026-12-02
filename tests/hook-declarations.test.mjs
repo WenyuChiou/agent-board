@@ -205,6 +205,39 @@ const assertAntigravityDeclWithStopWait = (label, expectedDecl, actualDecl) => {
   assertDeclarationsEqual(label, expectedDecl, { ...actualDecl, [key]: normalizedGroup })
 }
 
+// #1404 adds a second command, the Stop hold (timeout: 14400 s), after the reporter in Grok's one `Stop` group; every other
+// event, and the reporter itself, stay identical to 0.25.1.
+const assertGrokDeclWithStopHold = (label, expectedDecl, actualDecl) => {
+  const group = actualDecl.events?.Stop?.[0]
+  assert.ok(group && Array.isArray(group.hooks), `${label}: missing grok Stop group`)
+  assert.equal(group.hooks.length, 2, `${label}: Stop must hold the reporter, then the hold`)
+  assert.equal(group.hooks[1].type, 'command')
+  assert.equal(group.hooks[1].timeout, 14400)
+  assert.match(group.hooks[1].command, /--hook-event.{1,4}StopHold/)
+  assert.match(group.hooks[1].command, /--event.{1,4}StopHold/)
+  const stops = actualDecl.events.Stop.map((one, index) => index === 0 ? { ...one, hooks: [one.hooks[0]] } : one)
+  assertDeclarationsEqual(label, expectedDecl, { ...actualDecl, events: { ...actualDecl.events, Stop: stops } })
+}
+
+// #1838: with the board script beside it, the connector runs the hook worker first on the Codex events delivery needs
+// (SessionStart, UserPromptSubmit, Stop, SessionEnd), and keeps the 0.25.1 reporter after it on Stop, SessionEnd and
+// UserPromptSubmit. With the worker commands taken out, the declarations are 0.25.1's.
+const isWorkerCommand = command => /progress-hook\.mjs/.test(command) || [...command.matchAll(/-EncodedCommand\s+([A-Za-z0-9+/=]+)/g)].some(match => /progress-hook\.mjs/.test(encodedCommandText(match[1])))
+const assertCodexDeclWithWorker = (label, expectedDecl, actualDecl) => {
+  const events = actualDecl.events ?? {}
+  for (const event of ['SessionStart', 'UserPromptSubmit', 'Stop', 'SessionEnd']) {
+    const groups = (events[event] ?? []).filter(group => group.hooks.some(hook => isWorkerCommand(hook.command)))
+    assert.equal(groups.length, 1, `${label}.${event}: one group runs the worker`)
+    assert.ok(isWorkerCommand(groups[0].hooks[0].command), `${label}.${event}: the worker runs first in its group`)
+    assert.equal(groups[0].hooks.filter(hook => isWorkerCommand(hook.command)).length, 1, `${label}.${event}: the worker once`)
+  }
+  for (const event of ['PermissionRequest', 'Interrupt', 'PostToolUse']) assert.equal((events[event] ?? []).filter(group => group.hooks.some(hook => isWorkerCommand(hook.command))).length, 0, `${label}.${event}: no worker, delivery needs none`)
+  const stripped = Object.fromEntries(Object.entries(events)
+    .map(([event, groups]) => [event, groups.map(group => ({ ...group, hooks: group.hooks.filter(hook => !isWorkerCommand(hook.command)) })).filter(group => group.hooks.length > 0)])
+    .filter(([, groups]) => groups.length > 0))
+  assertDeclarationsEqual(label, expectedDecl, { ...actualDecl, events: stripped })
+}
+
 const assertDeclarationsEqual = (label, expectedDecl, actualDecl) => {
   const diffs = compareHookDeclarations(label, expectedDecl, actualDecl)
   assert.deepStrictEqual(diffs, [], `${label} changed vs ${BASE_VERSION}:\n${diffs.join('\n')}`)
@@ -329,7 +362,7 @@ test('#1825: 0.25.2 /progress connect generated hook declarations match 0.25.1 a
       // 1) Addition into empty config
       const baseEmpty = b.edit('', false)
       const headEmpty = h.edit('', false)
-      const checkDecl = b.agent === 'antigravity' ? assertAntigravityDeclWithStopWait : assertDeclarationsEqual
+      const checkDecl = b.agent === 'antigravity' ? assertAntigravityDeclWithStopWait : b.agent === 'codex' && ctx.board !== undefined ? assertCodexDeclWithWorker : assertDeclarationsEqual
       checkDecl(`${ctx.name}/${b.agent}(${b.file}) empty add`, extractHookDeclarations(shape, baseEmpty), extractHookDeclarations(shape, headEmpty))
 
       // 2) Addition alongside foreign hooks & removal preserving foreign hooks (shared config targets)
@@ -455,7 +488,7 @@ test('#1825: 0.25.2 standalone setup generated hook declarations match 0.25.1 ac
   const headForeign = await runSuite(runCodexLocal, true)
 
   for (const agent of localAgents) {
-    const checkDecl = agent === 'antigravity' ? assertAntigravityDeclWithStopWait : assertDeclarationsEqual
+    const checkDecl = agent === 'antigravity' ? assertAntigravityDeclWithStopWait : agent === 'grok' ? assertGrokDeclWithStopHold : assertDeclarationsEqual
     checkDecl(`local/${agent} empty install`, baseEmpty.installed[agent], headEmpty.installed[agent])
     assertDeclarationsEqual(`local/${agent} empty remove`, baseEmpty.removed[agent], headEmpty.removed[agent])
     checkDecl(`local/${agent} foreign install`, baseForeign.installed[agent], headForeign.installed[agent])
