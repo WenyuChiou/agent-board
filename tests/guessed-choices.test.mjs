@@ -959,3 +959,20 @@ test('a carried question keeps its mark through a wait on a run (#2105)', () => 
   assert.equal(taskOf(bare).carried, undefined)
   shows(bare, 'choose', ['Postgres', 'SQLite'], 'bare')
 })
+
+test('an older answered digest step never closes a later same-word question that left its block unanswered (#2106)', () => {
+  // The first asking answered and kept as a done step, the second asking waiting: both carry tokens.
+  const firstMirror = digestAsk(emptyMirror('abcdef01', 'demo', NOW), DIGEST_ASK, NOW)
+  const bothMirror = digestAsk(answerTurns(firstMirror), DIGEST_ASK, NOW + 1)
+  const both = digestDraw(bothMirror, emptyQuestions())
+  const secondId = both.card?.ask.questionId
+  assert.equal(both.ledger.records.find(one => one.id === secondId)?.isUnresolved, true)
+  // The next turn sums up with no question: the waiting step leaves the block unanswered, the done step stays.
+  const dropped = applyDigest(bothMirror, { title: '', context: '', done: '', next: '', ask: '', why: '' }, NOW + 2)
+  assert.equal(dropped.tasks.some(task => task.status === 'completed' && task.subject.startsWith(DIGEST_ASK) && questionToken(task) !== ''), true)
+  assert.equal(dropped.tasks.some(task => task.waiting === 'you'), false)
+  const after = digestDraw(dropped, both.ledger)
+  // The second asking stays open, kept as a retained card: the answered first is no new asking.
+  assert.equal(after.ledger.records.find(one => one.id === secondId)?.isUnresolved, true)
+  assert.equal(after.retained.some(one => one.ask.questionId === secondId), true)
+})
