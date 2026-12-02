@@ -2,7 +2,7 @@ import type { CutBlock, ProgressAuto, ProgressMirror, ProgressProject, ProgressS
 import type { PendingTurn } from './board'
 import type { AgentTurn } from './inbox'
 import { cutOffTest, matchesSpan, scanBlocks, shortId, stepWords } from './blocks'
-import { questionToken, waitsOnYou } from './mirror'
+import { questionToken, refusesList, waitsOnYou } from './mirror'
 import { guessBinding, offersList } from './ask'
 import { splitStepText } from './step-words'
 import { validOptions } from './parse'
@@ -718,7 +718,7 @@ const ownObservations = (mine: ProgressMirror, scopeOf: QuestionScopeOf = questi
     // A task whose kind is not a choice (`ask: "confirm"`) keeps no valid list, as its block writes
     // none; a refused one is kept as `[]` whatever the kind. A task with no list at all keeps
     // none, so its record may bind from its words (#1500).
-    const checked = (task.options ?? []).length > 0 ? validOptions(task.options) ?? [] : task.optionsRefused === true ? [] : undefined
+    const checked = refusesList(task) ? [] : (task.options ?? []).length > 0 ? validOptions(task.options) ?? [] : undefined
     const options = checked !== undefined && (checked.length === 0 || offersList(task.ask)) ? checked : undefined
     return { scope, session: own, index, text, words: questionWords(text), isWaiting: waitsOnYou(mine, task) && task.blocked === null, producer: questionToken(task), source: { kind: 'own', project: mine.project, task: mine.title, context: mine.context, text, agent: auto.agent, session: own, data: JSON.stringify({ task, title: mine.title, context: mine.context, sessionId: mine.sessionId, resume: mine.resume, ...(options === undefined ? {} : { options }) }) } }
   })
