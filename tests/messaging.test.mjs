@@ -10457,7 +10457,7 @@ test('every receiver record against idle, working and ended shows its line, with
     if (!canSend && state !== 'ended') assert.ok(labels.includes(s.pgCopyAnswer), label + ' ' + labels.join(' | '))
     if (!isGone) {
       const isCodexCopy = record.agent === 'codex' && line === 'nextTurn' && !canSend
-      const words = { now: record.agent === 'claude' ? s.claudeSendNow : state === 'working' ? s.serveLineNowWorking : s.serveLineNow, afterWait: s.serveLineSoon, stepEnd: record.agent === 'claude' ? s.claudeSendWorking : s.serveLineStepEnd, nextTurn: isCodexCopy ? s.serveCodexCopyHint : s.serveNextTurnHint, chatOpen: s.serveNextOpenHint, reopen: record.agent === 'openclaw' ? s.serveLineReopenOpenClaw : s.serveLineReopen, none: record.agent === 'codex' && state === 'ended' ? s.serveCodexResumePrompt : s.serveLineNone }[line]
+      const words = { now: record.agent === 'claude' ? s.claudeSendNow : state === 'working' ? s.serveLineNowWorking : s.serveLineNow, afterWait: s.serveLineSoon, stepEnd: record.agent === 'claude' ? s.claudeSendWorking : s.serveLineStepEnd, nextTurn: isCodexCopy ? s.serveCodexCopyHint : s.serveNextTurnHint, chatOpen: s.serveNextOpenHint, reopen: surface === SURFACE_IDS.codexCli ? (state === 'ended' ? s.serveLineReopenCodexEnded : s.serveLineReopenCodexCli) : record.agent === 'openclaw' ? s.serveLineReopenOpenClaw : s.serveLineReopen, none: record.agent === 'codex' && state === 'ended' ? s.serveCodexResumePrompt : s.serveLineNone }[line]
       assert.ok(page.text().includes(words), label + ' ' + words)
       assert.equal(page.text().includes(s.serveLineUnrecorded), !canSend && line !== 'none' && !isCodexCopy, label)
     }
@@ -11102,12 +11102,13 @@ test('shape 23: every recorded surface and state agrees with the card in three l
     const model = realServeModel(view, [], s, new Set(), false, target, false, group, RECEIVER_ROUTES)
     const card = model.asks[0] ?? [...model.idle, ...model.stopped, ...model.groups.flatMap(one => one.rows)].find(one => one.title === 'Route table')
     const line = routeLine(route, surface.id)
-    const canSend = state !== 'ended' && line !== 'none' && isNote(routeRecord(route, surface.id)) && route.surfaces.includes(surface.id)
+    // Of the ended routes only the Codex CLI resume surface sends (#2037).
+    const canSend = (state !== 'ended' || surface.id === SURFACE_IDS.codexCli) && line !== 'none' && isNote(routeRecord(route, surface.id)) && route.surfaces.includes(surface.id)
     assert.equal(card.delivery !== undefined, canSend, `${record.source}/${surface.id}/${state}`)
     if (!(record.kind === 'mailbox' && state === 'ended')) {
       const name = record.agent === 'claude' ? 'Claude' : agentLabel(record.agent, s)
       const isCodexCopy = record.agent === 'codex' && line === 'nextTurn' && !canSend
-      const words = { now: record.agent === 'claude' ? s.claudeSendNow : state === 'working' ? s.serveLineNowWorking : s.serveLineNow, afterWait: s.serveLineSoon, stepEnd: record.agent === 'claude' ? s.claudeSendWorking : s.serveLineStepEnd, nextTurn: isCodexCopy ? s.serveCodexCopyHint : s.serveNextTurnHint, chatOpen: s.serveNextOpenHint, reopen: surface.id === SURFACE_IDS.codexApp ? s.serveLineReopenCodexApp : record.agent === 'openclaw' ? s.serveLineReopenOpenClaw : s.serveLineReopen, none: record.agent === 'codex' && state === 'ended' ? s.serveCodexResumePrompt : s.serveLineNone }[line]
+      const words = { now: record.agent === 'claude' ? s.claudeSendNow : state === 'working' ? s.serveLineNowWorking : s.serveLineNow, afterWait: s.serveLineSoon, stepEnd: record.agent === 'claude' ? s.claudeSendWorking : s.serveLineStepEnd, nextTurn: isCodexCopy ? s.serveCodexCopyHint : s.serveNextTurnHint, chatOpen: s.serveNextOpenHint, reopen: surface.id === SURFACE_IDS.codexApp ? s.serveLineReopenCodexApp : surface.id === SURFACE_IDS.codexCli ? (state === 'ended' ? s.serveLineReopenCodexEnded : s.serveLineReopenCodexCli) : record.agent === 'openclaw' ? s.serveLineReopenOpenClaw : s.serveLineReopen, none: record.agent === 'codex' && state === 'ended' ? s.serveCodexResumePrompt : s.serveLineNone }[line]
       assert.equal(card.line, line, `${record.source}/${surface.id}/${state}`)
       assert.ok(card.lineText.includes(words), `${record.source}/${surface.id}/${state}: ${card.lineText}`)
     }
@@ -11121,7 +11122,7 @@ test('shape 23: every recorded surface and state agrees with the card in three l
 const ROUTE_LINE_KEYS = [
   'serveNextTurnHint', 'serveQueuingNextTurn', 'serveQueuedNextTurn', 'serveQueueNextOpen', 'serveNextOpenHint', 'serveQueuingNextOpen', 'serveQueuedNextOpen',
   'serveLineNow', 'serveLineSoon', 'serveHoldWatching', 'serveHoldCannotTell', 'serveHoldBusy', 'serveHoldMayJoin', 'serveLineNowWorking', 'serveLineStepEnd',
-  'serveLineReopen', 'serveLineReopenCodexApp', 'serveLineReopenOpenClaw', 'serveLineReopenCodexCli', 'serveReopenRunning', 'serveReopenWaitingCodexApp', 'serveReopenDone', 'serveLineNone',
+  'serveLineReopen', 'serveLineReopenCodexApp', 'serveLineReopenOpenClaw', 'serveLineReopenCodexCli', 'serveLineReopenCodexEnded', 'serveReopenRunning', 'serveReopenWaitingCodexApp', 'serveReopenDone', 'serveLineNone',
   'serveCodexCopyHint', 'serveCodexResumePrompt', 'serveSendBusy', 'claudeSendNow', 'claudeSendWorking', 'agyMayJoin',
 ]
 const aiNames = () => {
@@ -11147,7 +11148,7 @@ test('route lines take no agent name, name no AI and are one sentence each, in t
       assert.equal(sentenceCount(text), 1, `${s.pgCopyAnswer} ${key} is one sentence: ${text}`)
     }
     // A line a card shows before anything is sent says what will happen, never that a message is already queued (#2051 review).
-    for (const key of ['serveLineSoon', 'serveHoldWatching', 'serveHoldCannotTell', 'serveHoldBusy', 'serveLineNow', 'serveNextTurnHint', 'serveLineReopen', 'serveLineReopenCodexApp', 'serveLineReopenOpenClaw', 'serveLineReopenCodexCli']) {
+    for (const key of ['serveLineSoon', 'serveHoldWatching', 'serveHoldCannotTell', 'serveHoldBusy', 'serveLineNow', 'serveNextTurnHint', 'serveLineReopen', 'serveLineReopenCodexApp', 'serveLineReopenOpenClaw', 'serveLineReopenCodexCli', 'serveLineReopenCodexEnded']) {
       assert.doesNotMatch(s[key], /^(Queued|已排入|先在看板|this stays|This waits|這則會在這裡等|这条会在这里等)|\bthis stays queued\b/, `${s.pgCopyAnswer} ${key}: ${s[key]}`)
     }
     // What a card shows: every route line, for every receiver's agent, state, surface, refusal and hold.

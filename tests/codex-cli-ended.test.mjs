@@ -967,7 +967,7 @@ test('codex-cli-ended: a row the receiver would skip shows no promise and refuse
   await withStore(async f => {
     const t = Date.now()
     candidate(f.world)
-    for (const [routes, surface] of [[ENDED_OFF, CLI], [RECEIVER_ROUTES, CLI], [ROUTES, DAEMON], [ROUTES, SURFACE_IDS.codexApp]]) {
+    for (const [routes, surface] of [[ENDED_OFF, CLI], [RECEIVER_ROUTES, DAEMON], [RECEIVER_ROUTES, SURFACE_IDS.codexApp], [ROUTES, DAEMON], [ROUTES, SURFACE_IDS.codexApp]]) {
       const conn = connectionOf(THREAD, surface)
       const decision = sendDecision(conn.id, [conn], [], () => 'ended', routes, t)
       assert.deepEqual([decision.canSend, decision.reason], [false, 'NO_RECORD'], surface)

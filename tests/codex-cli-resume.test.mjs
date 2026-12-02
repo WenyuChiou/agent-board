@@ -27,8 +27,9 @@ registerHooks({
 const { EN } = await import('../hooks/strings-en.ts')
 const { ZH_TW } = await import('../hooks/i18n.ts')
 const { ZH_CN } = await import('../hooks/strings-zh-cn.ts')
-const { CODEX_TERMINAL_LINES, SURFACE_IDS, isHeldTooLong, OPEN_LIMIT_MS, routeLine, sendDecision } = await import('../hooks/messaging.ts')
+const { CODEX_TERMINAL_LINES, SURFACE_IDS, isHeldTooLong, OPEN_LIMIT_MS, routeLine, routeRecord, sendDecision } = await import('../hooks/messaging.ts')
 const { RECEIVER_ROUTES } = await import('../hooks/receiver-routes.ts')
+const { messagingReceiver: cliRecord } = await import('../hooks/receivers/codex-cli.ts')
 const { routeText } = await import('../hooks/serve.ts')
 const { createMessaging } = await import('../scripts/board-messaging.ts')
 const { isDaemonsThread, startCodexAppReceiver } = await import('../scripts/codex-app-receiver.ts')
@@ -164,12 +165,19 @@ test('codex-cli-resume: the card says the answer waits and runs once the Codex w
   assert.equal(idle.canSend, true)
   assert.equal(idle.line, 'reopen')
   assert.equal(sendDecision(one.id, [one], [], () => 'working', ROUTES, Date.now()).canSend, false)
-  // The routes the board ships today have no live record of this surface: nothing is sent on it until there is one.
-  assert.equal(sendDecision(one.id, [one], [], () => 'idle', RECEIVER_ROUTES, Date.now()).canSend, false)
+  // The routes the board ships record this surface (live run of 2026-12-02), idle and ended, as its own record module does.
+  for (const state of ['idle', 'ended']) {
+    const shipped = sendDecision(one.id, [one], [], () => state, RECEIVER_ROUTES, Date.now())
+    assert.deepEqual([shipped.canSend, shipped.line], [true, 'reopen'], state)
+  }
   // A queued answer that moves between the two surfaces takes the line the routes give the surface it moves to.
   const live = RECEIVER_ROUTES.find(entry => entry.agent === 'codex' && entry.kind === 'live')
   assert.equal(CODEX_TERMINAL_LINES[SURFACE_IDS.codexDaemon], routeLine(live.routes.idle, SURFACE_IDS.codexDaemon))
-  assert.equal(CODEX_TERMINAL_LINES[CLI], routeLine(ROUTES[0].routes.idle, CLI))
+  assert.equal(CODEX_TERMINAL_LINES[CLI], routeLine(live.routes.idle, CLI))
+  for (const state of ['idle', 'ended']) {
+    const own = cliRecord.routes[state]
+    assert.deepEqual([own.line, own.record, own.surfaces], [routeLine(live.routes[state], CLI), routeRecord(live.routes[state], CLI), [CLI]], state)
+  }
 })
 
 test('codex-cli-resume: an open, unknown or stale listing is never read as a closed window', async () => {

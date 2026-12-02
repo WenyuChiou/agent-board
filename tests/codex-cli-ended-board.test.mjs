@@ -8,8 +8,10 @@ import { CLI, DAEMON, ENDED_OFF, ROUTES, THREAD, candidate, makeWorld, mockDaemo
 
 const { EN } = await import('../hooks/strings-en.ts')
 const { parseProgress } = await import('../hooks/parse.ts')
-const { RECEIVER_ROUTES } = await import('../hooks/receiver-routes.ts')
 const { startServer } = await import('../scripts/board-serve.ts')
+
+// The same routes with no record of the resume surface in either state.
+const CLI_OFF = [{ ...ENDED_OFF[0], routes: { ...ENDED_OFF[0].routes, idle: { ...ROUTES[0].routes.idle, surfaces: [DAEMON], surfaceLines: { [DAEMON]: 'afterWait' } } } }]
 
 // The page server as the board starts it, with the stand-in daemon and a stand-in `exec resume` as its one Codex program.
 test('codex-cli-ended: the board starts the resume side only with its record, keeps the two receivers apart and counts a run', { timeout: 60_000 }, () => withWorld(async world => {
@@ -60,8 +62,8 @@ test('codex-cli-ended: the board starts the resume side only with its record, ke
   idle.history(THREAD)
   const idleDaemon = mockDaemon(idle.dir, 'idle')
   try {
-    // With no record of the ended route, as the board ships, an ended row keeps no daemon connection and gets none of its own.
-    const [shipped, ...offs] = await Promise.all([startBoard(RECEIVER_ROUTES, idle, idleDaemon), ...[RECEIVER_ROUTES, ENDED_OFF].map(routes => startBoard(routes, alone, aloneDaemon))])
+    // With no record of the ended route, an ended row keeps no daemon connection and gets none of its own.
+    const [idleOff, ...offs] = await Promise.all([startBoard(CLI_OFF, idle, idleDaemon), ...[CLI_OFF, ENDED_OFF].map(routes => startBoard(routes, alone, aloneDaemon))])
     const on = await startBoard(ROUTES)
     const conn = await waitFor(() => on.on(CLI), 20_000, 'the resume connection')
     const sent = await on.call('/api/messages/send', { id: 'AB-END-BOARD', target: conn.id, turn: 'session', text: 'Teal.' })
@@ -80,8 +82,8 @@ test('codex-cli-ended: the board starts the resume side only with its record, ke
     await waitFor(() => on.on(DAEMON), 20_000, 'the daemon connection')
     assert.deepEqual((await on.targets()).map(one => one.surface), [DAEMON])
     assert.equal(readFileSync(log, 'utf8').trim().split('\n').length, 1)
-    assert.ok(readCalls(join(idle.dir, 'idle', 'rpc.log')).some(one => one.method === 'thread/loaded/list'), 'the shipped board listed its threads meanwhile')
-    for (const off of [shipped, ...offs]) assert.deepEqual(await off.targets(), [])
+    assert.ok(readCalls(join(idle.dir, 'idle', 'rpc.log')).some(one => one.method === 'thread/loaded/list'), 'the board with no record listed its threads meanwhile')
+    for (const off of [idleOff, ...offs]) assert.deepEqual(await off.targets(), [])
     assert.equal(readCalls(join(alone.dir, 'alone', 'rpc.log')).length, 0, 'no daemon connection for an ended row alone')
     assert.equal(await on.close(), 200)
   } finally {
