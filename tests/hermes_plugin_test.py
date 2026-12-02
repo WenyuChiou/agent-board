@@ -421,6 +421,23 @@ class Ack(Base):
         self.assertEqual(self.board.status(one), 'acknowledged')
         self.assertEqual(len(self.ctx.injected), 1)
 
+    def test_ack_counts_utf16_units(self):
+        # The board's limit is 200 UTF-16 units (hooks/messaging.ts ACK_MAX, a JavaScript length): 100 emoji are 100
+        # Python characters but 200 units, so the line goes over and only the bare ACK is sent, as the board's ackLine does.
+        emoji = '\U0001F600' * 100
+        self.assertEqual(self.plugin.ack_line('ACK a00001 ' + emoji, 'a00001'), 'ACK a00001')
+        self.assertEqual(self.plugin.ack_line('ACK a00001 ' + '\U0001F600' * 94, 'a00001'), 'ACK a00001 ' + '\U0001F600' * 94)
+        self.assertEqual(self.plugin.ack_line('ACK a00001 ' + '\U0001F600' * 95, 'a00001'), 'ACK a00001')
+        self.turn('s1')
+        one = self.board.queue('s1', 'Synthetic board answer')
+        self.receiver.deliver()
+        nonce = self.ctx.injected[-1][0].split('ACK ', 1)[1][:6]
+        self.injected_turn('s1', 'ACK %s %s\nSynthetic answer' % (nonce, emoji))
+        acks = self.board.actions('ack')
+        self.assertEqual(len(acks), 1)
+        self.assertEqual(acks[0][2], ['--id', one['id'], '--nonce', nonce])  # the bare ACK: no summary
+        self.assertEqual(self.board.status(one), 'acknowledged')
+
 
 class AckOwed(Base):
     def test_failed_ack_is_asked_again(self):
