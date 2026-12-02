@@ -1605,9 +1605,7 @@ test('every board file\'s budget holds 1.3x its slowest recorded Windows time, b
   // The files over their line when the check came in, each until the issue that finds what made it slower lands. The list
   // only shrinks: a file back under its line fails here until it is taken out, and a file not listed fails when it is over.
   const KNOWN_OVER = {
-    'tests/settings-agents.test.mjs': '#2008',
     'tests/settings-symlink.test.mjs': '#2009',
-    'tests/setup-guidance.test.mjs': '#2010',
   }
   const unlisted = result.errors.filter(error => !(overOf(error) in KNOWN_OVER))
   assert.deepEqual(unlisted, [], 'refresh the slowest times with scripts/ci-test-times.mjs --slowest, then fix what made a file slower:\n' + unlisted.join('\n'))

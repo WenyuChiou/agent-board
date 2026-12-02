@@ -395,9 +395,9 @@ test('a board answer naming a question the ledger does not hold settles nothing'
 test('a board answer whose turn is stopped leaves the question waiting', staysWaiting(question => answering(question)(), `ACK ${SECOND}\nBlue`, true))
 test('a board answer Claude does not acknowledge leaves the question waiting', staysWaiting(question => answering(question)(), 'Blue it is.', false))
 
-// Row 21: a question a turn summary made carries no revision, so no token names it and a board answer to it settles
-// nothing. The question stays on the board until Claude updates the task or the person's own reply is reported.
-test('a board answer to a question that carries no revision settles nothing', async ($, on) => {
+// Row 21: a question a turn summary made carries a revision of its own (#2106), so a board answer naming it settles it,
+// as it does a question Claude asked through its Task list.
+test('a board answer to a question a turn summary made settles it (#2106)', async ($, on) => {
   const world: World = { files: new Map(), mtime: 1, hasTasks: false, reply: () => 'TITLE: Pick a colour\nCONTEXT: -\nDONE: Ran the check\nNEXT: -\nASK: Blue or green?' }
   const clock = engineBeneath(on, world)
   outside(on, world)
@@ -416,7 +416,8 @@ test('a board answer to a question that carries no revision settles nothing', as
   await $.turn.start({ text: ANSWER, turnId: 'd2' })
   await $.turn.complete({ answer: `ACK ${SECOND}\nNoted.`, durationMs: 1, isAborted: false, turnId: 'd2', reason: 'answer' })
   await clock.advance(2100)
-  expect(world.files.get(FILE) ?? '').toContain('- [?] Blue or green?')
+  expect(world.files.get(FILE) ?? '').toContain('- [x] Blue or green?')
+  expect(world.files.get(FILE) ?? '').not.toContain('- [?] Blue or green?')
 })
 
 test('a busy session keeps its address and does not take a message until its turn ends', async ($, on) => {

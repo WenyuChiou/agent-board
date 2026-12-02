@@ -8,14 +8,15 @@ const loader = registerHooks({ resolve(specifier, context, next) {
 } })
 const { askOf, guessBinding } = await import('../hooks/ask.ts')
 const { applyTaskCreate, applyTaskUpdate, applyTodoWrite, emptyMirror, fromTaskList, markAnswered, questionToken } = await import('../hooks/mirror.ts')
-const { applyDigest, clearAsked, lastQuestion, markAsked, parseDigest, withReplyQuestion } = await import('../hooks/digest.ts')
-const { emptyQuestions, observeQuestions } = await import('../hooks/questions.ts')
+const { answerTurns, applyDigest, applyLateDigest, clearAsked, lastQuestion, markAsked, parseDigest, withReplyQuestion } = await import('../hooks/digest.ts')
+const { emptyQuestions, observeQuestions, resolveQuestion } = await import('../hooks/questions.ts')
 const { parseProgress } = await import('../hooks/parse.ts')
 const { buildView } = await import('../hooks/view.ts')
 const { putCodexBlock } = await import('../hooks/codex.ts')
 const { renderAutoBlock, stepWords } = await import('../hooks/blocks.ts')
-const { answersOf, boardItems } = await import('../hooks/board.ts')
-const { serveModel } = await import('../hooks/serve.ts')
+const { answersOf, boardItems, fingerprint } = await import('../hooks/board.ts')
+const { serveAction, serveModel } = await import('../hooks/serve.ts')
+const { isSameAskDrawn } = await import('../hooks/ask.ts')
 const { ZH_TW } = await import('../hooks/i18n.ts')
 loader.deregister()
 
@@ -92,7 +93,10 @@ test('a digest ask step never carries the reply\'s choices onto the summarizer\'
   assert.equal(digest.ask, 'memory or disk?')
   const mirror = applyDigest(emptyMirror('abcdef01', 'demo', NOW), digest, NOW)
   const step = mirror.tasks.find(task => task.waiting === 'you')
-  assert.deepEqual(step?.guessed, { producer: '', subject: 'memory or disk?', note: 'memory or disk?', options: ['memory', 'disk'] })
+  // The ask step is a producer ask of its own: it carries a revision, and its binding names it (#2106).
+  assert.match(step?.questionRevision ?? '', /^[1-9]\d*$/)
+  assert.notEqual(questionToken(step), '')
+  assert.deepEqual(step?.guessed, { producer: questionToken(step), subject: 'memory or disk?', note: 'memory or disk?', options: ['memory', 'disk'] })
   // Rendered, not just stored: the own pane shows only the digest question's buttons.
   const view = buildView([], [], mirror, NOW, 0, {}, ZH_TW, [], {}, emptyQuestions(), { retired: [], consumed: [] }, [])
   const mine = view.waiting.find(item => item.key === `mine::${step?.id}`)
@@ -507,6 +511,128 @@ test('a closing question that asks for confirmation keeps the confirm kind on ev
   assert.equal(surfaces.block.includes('<!-- options='), false)
 })
 
+// Two turns summed up, each asking the same words: a card drawn for the first question,
+// pressed after the second is asked, must not answer the second (#2106).
+const DIGEST_ASK = 'Postgres or SQLite?'
+const digestAsk = (mirror, ask, at) => applyDigest(mirror, { title: 'Cache check', context: 'demo', done: '', next: '', ask, why: '' }, at)
+const digestDraw = (mirror, ledger) => {
+  const projects = parseProgress(`## demo\n${renderAutoBlock(mirror, ZH_TW).join('\n')}`)
+  const observed = observeQuestions(ledger, projects, null, [], NOW, true, 'preview').ledger
+  const own = buildView([], [], mirror, NOW, 0, {}, ZH_TW, [], {}, observed, { retired: [], consumed: [] }, [])
+  const filed = buildView(projects, [], null, NOW, 0, {}, ZH_TW, [], {}, observed, { retired: [], consumed: [] }, [])
+  const items = boardItems(filed, [], true, false)
+  const card = items.find(one => one.type === 'ask')
+  // The board once the block is gone: only the ledger's retained cards.
+  const retainedItems = boardItems(buildView([], [], null, NOW, 0, {}, ZH_TW, [], {}, observed, { retired: [], consumed: [] }, []), [], true, false)
+  const retained = retainedItems.filter(one => one.type === 'ask')
+  return { ledger: observed, own: own.waiting.find(one => one.key.startsWith('mine::')), items, card, retainedItems, retained }
+}
+const LIVE = { id: 'conn-1', agent: 'claude', session: 'abcdef01', turn: 'turn-1', scope: 'live', state: 'waiting', seen: NOW }
+const pressFrom = (drawn, items) => serveAction(items, { type: 'message', key: drawn.card.key, text: 'Postgres', fp: fingerprint(drawn.card, drawn.items), connection: LIVE.id, turn: LIVE.turn, session: LIVE.session, asked: drawn.card.ask.text }, ZH_TW, false, [LIVE], true)
+
+test('a page press on the first digest question\'s card does not answer a second digest question with the same words (#2106)', () => {
+  const first = digestDraw(digestAsk(emptyMirror('abcdef01', 'demo', NOW), DIGEST_ASK, NOW), emptyQuestions())
+  assert.deepEqual(first.card?.ask.options, ['Postgres', 'SQLite'])
+  const second = digestDraw(digestAsk(digestAsk(emptyMirror('abcdef01', 'demo', NOW), DIGEST_ASK, NOW), DIGEST_ASK, NOW + 1), first.ledger)
+  assert.deepEqual(second.card?.ask.options, ['Postgres', 'SQLite'])
+  // The second question's own card answers it, tied to its own record.
+  assert.deepEqual(pressFrom(second, second.items), { type: 'message', connection: { id: LIVE.id, turn: LIVE.turn, agent: 'claude' }, text: 'Postgres', title: 'Cache check', answers: second.card.ask.questionId })
+  // The first question's card, still on screen, is refused: it never sends to the second.
+  assert.notEqual(second.card.ask.questionId, first.card.ask.questionId)
+  assert.equal(pressFrom(first, second.items).type, 'refuse')
+})
+
+test('a second digest that reuses the first question\'s task id after an empty digest still gets a revision of its own (#2106)', () => {
+  const firstMirror = digestAsk(emptyMirror('abcdef01', 'demo', NOW), DIGEST_ASK, NOW)
+  const first = digestDraw(firstMirror, emptyQuestions())
+  const emptied = applyDigest(firstMirror, { title: '', context: '', done: '', next: '', ask: '', why: '' }, NOW + 1)
+  assert.equal(emptied.tasks.length, 0)
+  const secondMirror = digestAsk(emptied, DIGEST_ASK, NOW + 2)
+  // The same id and the same words: only the revision tells the two questions apart.
+  assert.equal(secondMirror.tasks[0]?.id, firstMirror.tasks[0]?.id)
+  assert.notEqual(secondMirror.tasks[0]?.questionRevision, firstMirror.tasks[0]?.questionRevision)
+  const second = digestDraw(secondMirror, first.ledger)
+  assert.equal(second.own?.key, first.own?.key)
+  assert.notEqual(second.own?.questionId, first.own?.questionId)
+  // The own pane: the card drawn for the first question is not the ask now drawn, so its press is refused.
+  assert.equal(isSameAskDrawn(second.own, second.own), true)
+  assert.equal(isSameAskDrawn(second.own, first.own), false)
+  // The page and the terminal board: the same press guard refuses the first card.
+  assert.equal(pressFrom(second, second.items).type, 'message')
+  assert.equal(pressFrom(first, second.items).type, 'refuse')
+})
+
+test('a digest question\'s block carries its question line, read back as the same binding (#2106)', () => {
+  const mirror = digestAsk(emptyMirror('abcdef01', 'demo', NOW), DIGEST_ASK, NOW)
+  const step = mirror.tasks.find(task => task.waiting === 'you')
+  const lines = renderAutoBlock(mirror, ZH_TW)
+  assert.equal(lines.includes(`<!-- question=${questionToken(step)} -->`), true)
+  const ledger = observeQuestions(emptyQuestions(), parseProgress(`## demo\n${lines.join('\n')}`), null, [], NOW, true, 'preview').ledger
+  assert.equal(ledger.records.length, 1)
+  assert.equal(ledger.records[0]?.producer, questionToken(step))
+  assert.deepEqual(ledger.records[0]?.guessed, step?.guessed)
+})
+
+test('the first digest question\'s retained card is gone, and its press refused, once a second asks the same words (#2106)', () => {
+  const firstMirror = digestAsk(emptyMirror('abcdef01', 'demo', NOW), DIGEST_ASK, NOW)
+  const first = digestDraw(firstMirror, emptyQuestions())
+  assert.equal(first.retained.length, 1)
+  // The first question is dropped unanswered: the next turn asks the same words under a new step.
+  const second = digestDraw(digestAsk(firstMirror, DIGEST_ASK, NOW + 1), first.ledger)
+  assert.equal(second.ledger.records.find(one => one.id === first.card.ask.questionId)?.isUnresolved, false)
+  assert.equal(second.retained.length, 1)
+  assert.equal(second.retained[0]?.ask.questionId, second.card.ask.questionId)
+  const press = (drawn, items) => serveAction(items, { type: 'message', key: drawn.key, text: 'Postgres', fp: fingerprint(drawn, items), connection: LIVE.id, turn: LIVE.turn, session: LIVE.session, asked: drawn.ask.text }, ZH_TW, false, [LIVE], true)
+  // The second's own retained card is still pressable (the send itself may fail elsewhere);
+  // the first's is refused as a changed line, so nothing is sent on its behalf.
+  assert.notDeepEqual(press(second.retained[0], second.retainedItems), { type: 'refuse', note: ZH_TW.boardLineChanged })
+  assert.deepEqual(serveAction(second.retainedItems, { type: 'message', key: first.retained[0].key, text: 'Postgres', fp: fingerprint(first.retained[0], first.retainedItems), connection: LIVE.id, turn: LIVE.turn, session: LIVE.session, asked: first.retained[0].ask.text }, ZH_TW, false, [LIVE], true), { type: 'refuse', note: ZH_TW.boardLineChanged })
+})
+
+test('a digest question asked again after the ledger resolved the first is offered as a new question (#2106)', () => {
+  const firstMirror = digestAsk(emptyMirror('abcdef01', 'demo', NOW), DIGEST_ASK, NOW)
+  const first = digestDraw(firstMirror, emptyQuestions())
+  const resolved = resolveQuestion(first.ledger, first.card.ask.questionId, NOW + 1)
+  const second = digestDraw(digestAsk(firstMirror, DIGEST_ASK, NOW + 2), resolved)
+  // The second asking is drawn, with its buttons, on the own pane and the file row, under a new record.
+  assert.equal(second.own?.kind, 'choose')
+  assert.deepEqual(second.card?.ask.options, ['Postgres', 'SQLite'])
+  assert.notEqual(second.card.ask.questionId, first.card.ask.questionId)
+  assert.equal(pressFrom(second, second.items).type, 'message')
+  assert.equal(pressFrom(first, second.items).type, 'refuse')
+})
+
+test('an answered digest question\'s record closes when the next digest asks the same words (#2106)', () => {
+  const firstMirror = digestAsk(emptyMirror('abcdef01', 'demo', NOW), DIGEST_ASK, NOW)
+  const first = digestDraw(firstMirror, emptyQuestions())
+  // The person answered in chat; the answered state is never observed before the next turn asks again.
+  const secondMirror = digestAsk(answerTurns(firstMirror), DIGEST_ASK, NOW + 2)
+  const second = digestDraw(secondMirror, first.ledger)
+  assert.equal(second.ledger.records.find(one => one.id === first.card.ask.questionId)?.isUnresolved, false)
+  assert.equal(second.retained.length, 1)
+  assert.equal(second.retained[0]?.ask.questionId, second.card.ask.questionId)
+  assert.equal(pressFrom(first, second.items).type, 'refuse')
+  assert.equal(pressFrom(second, second.items).type, 'message')
+})
+
+test('the own pane refuses a press on a digest question whose step id is gone (#2106 guard)', () => {
+  const firstMirror = digestAsk(emptyMirror('abcdef01', 'demo', NOW), DIGEST_ASK, NOW)
+  const first = digestDraw(firstMirror, emptyQuestions())
+  const second = digestDraw(digestAsk(firstMirror, DIGEST_ASK, NOW + 1), first.ledger)
+  assert.notEqual(second.own?.key, first.own?.key)
+  assert.equal(isSameAskDrawn(second.own, second.own), true)
+  assert.equal(isSameAskDrawn(second.own, first.own), false)
+})
+
+test('a late digest keeps the waiting digest question\'s revision (#2106 guard)', () => {
+  const firstMirror = digestAsk(emptyMirror('abcdef01', 'demo', NOW), DIGEST_ASK, NOW)
+  const late = applyLateDigest({ ...firstMirror, replied: NOW + 1 }, { title: '', context: '', done: 'checked the cache', next: '', ask: DIGEST_ASK, why: '' }, NOW + 2, ZH_TW)
+  const waiting = late.tasks.filter(task => task.waiting === 'you')
+  assert.equal(waiting.length, 1)
+  assert.equal(waiting[0]?.questionRevision, firstMirror.tasks[0]?.questionRevision)
+  assert.equal(late.questionSequence, firstMirror.questionSequence)
+})
+
 // #2105: a question `markAsked` carries into a reused step's note. The board marks it
 // (`carried`), and with no offered list of its own it is compared on every stamp: the shown
 // line's list against the question's own. An agent's `options: []` ends at a rewording unless
@@ -832,4 +958,21 @@ test('a carried question keeps its mark through a wait on a run (#2105)', () => 
   const bare = update(update(a, { waiting: 'run', why: null }), { waiting: 'you' })
   assert.equal(taskOf(bare).carried, undefined)
   shows(bare, 'choose', ['Postgres', 'SQLite'], 'bare')
+})
+
+test('an older answered digest step never closes a later same-word question that left its block unanswered (#2106)', () => {
+  // The first asking answered and kept as a done step, the second asking waiting: both carry tokens.
+  const firstMirror = digestAsk(emptyMirror('abcdef01', 'demo', NOW), DIGEST_ASK, NOW)
+  const bothMirror = digestAsk(answerTurns(firstMirror), DIGEST_ASK, NOW + 1)
+  const both = digestDraw(bothMirror, emptyQuestions())
+  const secondId = both.card?.ask.questionId
+  assert.equal(both.ledger.records.find(one => one.id === secondId)?.isUnresolved, true)
+  // The next turn sums up with no question: the waiting step leaves the block unanswered, the done step stays.
+  const dropped = applyDigest(bothMirror, { title: '', context: '', done: '', next: '', ask: '', why: '' }, NOW + 2)
+  assert.equal(dropped.tasks.some(task => task.status === 'completed' && task.subject.startsWith(DIGEST_ASK) && questionToken(task) !== ''), true)
+  assert.equal(dropped.tasks.some(task => task.waiting === 'you'), false)
+  const after = digestDraw(dropped, both.ledger)
+  // The second asking stays open, kept as a retained card: the answered first is no new asking.
+  assert.equal(after.ledger.records.find(one => one.id === secondId)?.isUnresolved, true)
+  assert.equal(after.retained.some(one => one.ask.questionId === secondId), true)
 })
