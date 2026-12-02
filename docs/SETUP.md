@@ -204,6 +204,11 @@ Damaged authority or recovery records are retained and reported rather than rese
 Status may initialize recognized legacy display metadata; it does not change host
 configuration or prove native execution.
 
+The connector knows one Codex home by its real path and, on Windows, in any
+capitalisation, not through a network share or a `subst` drive. A removal keeps
+the worker and board files while any Codex hooks file names `progress-hook.mjs`,
+a person's own hook included, until that hook goes.
+
 ## Install with npm
 
 From 0.24.0, the same installer is on npm as `@wenyuchiou/agent-board`. With Node.js 22+ (what the

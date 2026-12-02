@@ -122,6 +122,12 @@ export class ConnectTransaction {
 
   exists(file: string): boolean { return existsSync(file) }
 
+  // Whether a file is known to be gone: it or a folder on its path is missing. A file that cannot be read (a folder that
+  // denies access) is not gone, so a record entry for it is kept (#2119).
+  gone(file: string): boolean {
+    try { statSync(file); return false } catch (error) { return ['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '') }
+  }
+
   // A folder's real path (links and the disk's own capitalisation resolved), or the folder as given when it does not resolve.
   real(folder: string): string {
     try { return realpathSync.native(folder) } catch {}
