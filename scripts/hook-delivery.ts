@@ -871,11 +871,28 @@ export const deliverGrokStopHold = async (
     if (!saveAckClaims(files, [...latest, ...kept].slice(-ACK_CLAIMS_KEEP), atomic, checkDeadline)) unsaved()
   }
 
+  const giveBack = async (mailbox: ReturnType<typeof hookMailbox>): Promise<boolean> => {
+    const ref = mailbox.lastRef
+    if (ref === null) return true
+    const releaseError = Date.now() >= end
+      ? await (async () => {
+        try { await hookMailbox(messages, 150, 150).release('grok', session, ref, Date.now()); return null } catch (error) {
+          return error instanceof Error && error.message ? error.message : 'MAILBOX_FAILED'
+        }
+      })()
+      : await runGiveBack(end, 0, {
+        now: () => Date.now(),
+        sleep: ms => new Promise(done => setTimeout(done, ms)),
+        release: wait => hookMailbox(messages, wait, wait).release('grok', session, ref, Date.now()),
+      })
+    if (releaseError !== null) { reportMailbox(undefined, releaseError, false); return false }
+    return true
+  }
+
   const handOver = async (message: MailboxMessage, mailbox: ReturnType<typeof hookMailbox>): Promise<boolean> => {
     // Release a late take rather than writing to Grok once the hold's deadline is reached (#2060).
     if (Date.now() >= end) {
-      const ref = mailbox.lastRef
-      if (ref !== null) try { await hookMailbox(messages, 150).release('grok', session, ref, Date.now()) } catch {}
+      await giveBack(mailbox)
       return false
     }
     // Grok may have gone while the board answered the take: nothing can receive the block, so the claim goes back and the
@@ -964,10 +981,8 @@ export const deliverGrokStopHold = async (
       const ended = (stillListed !== null && !stillListed.includes(gate.pid)) || stillWaiting === false
       const unreadable = stillListed === null || stillWaiting === null
       if (ended || unreadable) {
-        const ref = next.box.lastRef
-        const releaseBox = Date.now() >= end ? hookMailbox(messages, 150) : next.box
-        if (ref !== null) try { await releaseBox.release('grok', session, ref, Date.now()) } catch {}
-        if (ended || ++misses >= GROK_HOLD_MISSES) return false
+        const isBack = await giveBack(next.box)
+        if (ended || !isBack || ++misses >= GROK_HOLD_MISSES) return false
         continue
       }
       return await handOver(next.message, next.box)
