@@ -563,11 +563,16 @@ test('codex-cli-ended: Codex\'s own archived refusal sent nothing and is not ret
     assert.equal(await deliverWith(one, cb), undefined)
     assert.deepEqual(cb.said, ['starting', 'unsent'])
     assert.equal(await one.options.canReceive(), false)
-    r.advance(10 * 60_000)
-    assert.equal(await one.options.canReceive(), false, 'not retried after the writer wait')
     // Let go at once, whatever the file's place says, so the board's leave rule counts for the answer.
     await r.app.tick()
     assert.equal(one.isClosed(), true)
+    r.advance(29_999)
+    await r.app.tick()
+    assert.deepEqual([r.client.all.length, r.runs.length], [1, 1])
+    // Archived for good, its file leaves `sessions`: nothing is tried again, however long it waits.
+    world.archive(THREAD)
+    r.advance(10 * 60_000)
+    await r.app.tick()
     await r.app.tick()
     assert.deepEqual([r.client.all.length, r.runs.length], [1, 1])
     r.app.kill()
@@ -590,6 +595,25 @@ test('codex-cli-ended: Codex\'s own archived refusal sent nothing and is not ret
     r.app.kill()
   })
 })
+
+test('codex-cli-ended: a thread unarchived between two looks gets its message box back', () => withWorld(async world => {
+  candidate(world)
+  // Archived after the last look and unarchived before the next one, so no look ever saw its file gone.
+  const r = receiver(world, { results: [archivedRefusal, answered] })
+  const first = await attachedOne(r)
+  await deliverWith(first, callbacks())
+  await r.app.tick()
+  assert.equal(first.isClosed(), true)
+  r.advance(29_999)
+  await r.app.tick()
+  assert.equal(r.client.all.length, 1, 'not looked at again before the wait is over')
+  r.advance(1)
+  const again = await attachedOne(r)
+  assert.notEqual(again, first)
+  assert.equal(await deliverWith(again, callbacks()), `ACK ${NONCE} Blue it is.`)
+  assert.equal(r.runs.length, 2)
+  r.app.kill()
+}))
 
 test('codex-cli-ended: an unarchived thread can be resumed again', async () => {
   await withWorld(async world => {

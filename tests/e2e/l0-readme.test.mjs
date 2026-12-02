@@ -475,13 +475,14 @@ describe('L0 discover and install from the README', () => {
     const noted = (routes, agent, surfaces) => [...new Set(routes.filter(one => one.agent === agent).flatMap(one => [one.routes.idle, one.routes.working, one.routes.ended])
       .flatMap(route => route.line === 'none' ? [] : surfaces.filter(surface => route.surfaces.includes(surface) && isNote(routeRecord(route, surface))).map(surface => routeLine(route, surface))))].sort().join('+')
     const ROW = {
-      terminal: { 'Claude Code': ['claude', [S.claude]], Codex: ['codex', [S.cli, S.codexProxy, S.codexSession, S.codexDaemon]], Antigravity: ['antigravity', [S.antigravityTui, S.antigravityStream]], Cursor: ['cursor', [S.cursor]], OpenCode: ['opencode', [S.cli]], 'Grok Build': ['grok', [S.cli]] },
+      terminal: { 'Claude Code': ['claude', [S.claude]], Codex: ['codex', [S.cli, S.codexProxy, S.codexSession, S.codexDaemon, S.codexCli]], Antigravity: ['antigravity', [S.antigravityTui, S.antigravityStream]], Cursor: ['cursor', [S.cursor]], OpenCode: ['opencode', [S.cli]], 'Grok Build': ['grok', [S.cli]] },
       desktop: { 'Claude Code': ['claude', [S.claudeDesktop]], Codex: ['codex', [S.codexApp]], Antigravity: ['antigravity', [S.antigravityIde]], Cursor: ['cursor', [S.cursor]], OpenCode: ['opencode', [S.cli]] },
     }
-    // Codex's terminal row also sends at a step end on the CLI (#319); its cell still says the card offers it and links to when.
+    // Codex's terminal row also sends at a step end on the CLI (#319), and in the background once the daemon has let go of its
+    // window's session (#2037); its cell still says the card offers it and links to when.
     // Grok Build's terminal row takes a reply only at the end of its step, the Stop hold or the session's next end_turn Stop
     // (#1404): the card holds it for the session, and the cell links to when.
-    const CELL = { '': 'none', stepEnd: 'next', 'now+stepEnd': 'now', nextTurn: 'next', 'afterWait+nextTurn+now': 'next', 'afterWait+nextTurn+now+stepEnd': 'next', 'nextTurn+now': 'next', reopen: 'reopen' }
+    const CELL = { '': 'none', stepEnd: 'next', 'now+stepEnd': 'now', nextTurn: 'next', 'afterWait+nextTurn+now': 'next', 'afterWait+nextTurn+now+stepEnd': 'next', 'afterWait+nextTurn+now+reopen+stepEnd': 'next', 'nextTurn+now': 'next', reopen: 'reopen' }
     // On a desktop row a next-turn route beside one that sends at once is the Antigravity sidecar's wake (#1396).
     const DESK_CELL = { ...CELL, 'nextTurn+now': 'wake' }
     const EXPECT = { terminal: { none: 'paste', now: 'now', next: 'next' }, desktop: { none: 'untested', next: 'appNext', now: 'appNow', wake: 'appWake', reopen: 'appReopen' } }
@@ -513,9 +514,10 @@ describe('L0 discover and install from the README', () => {
     // A route OpenCode's cells are not worded for fails on them too (#1591).
     const openCodeTurn = { agent: 'opencode', kind: 'turn', routes: { idle: { line: 'nextTurn', record: 'docs/validation/synthetic-opencode.md', surfaces: [S.cli] }, working: none, ended: none } }
     assert.throws(() => checkCells([...RECEIVER_ROUTES, openCodeTurn]), /OpenCode: the terminal cell/)
-    // A recorded route for an ended session counts too: a reopen route needs its cell decided like the others.
-    const ended = (agent, record) => ({ agent, kind: 'turn', routes: { idle: none, working: none, ended: { line: 'reopen', record, surfaces: [S.cli] } } })
-    assert.throws(() => checkCells([...RECEIVER_ROUTES, ended('codex', 'docs/validation/synthetic-codex.md')]), /Codex: the terminal cell/)
+    // A recorded route for an ended session counts too: its cell is decided like the others. Codex's reopen line is decided
+    // (#2037), so another line shows it there.
+    const ended = (agent, record, line = 'reopen') => ({ agent, kind: 'turn', routes: { idle: none, working: none, ended: { line, record, surfaces: [S.cli] } } })
+    assert.throws(() => checkCells([...RECEIVER_ROUTES, ended('codex', 'docs/validation/synthetic-codex.md', 'chatOpen')]), /Codex: the terminal cell/)
     assert.throws(() => checkCells([...RECEIVER_ROUTES, ended('grok', 'docs/validation/synthetic-grok.md')]), /Grok Build: the terminal cell/)
     const messaging = read('docs/MESSAGING.md')
     const appNote = 'docs/validation/2026-11-13-antigravity-app-mailbox-live.md', codexAppNote = 'docs/validation/2026-11-22-codex-app-reopen-live.md', codeTabNote = 'docs/validation/2026-12-02-claude-code-desktop-tab-live.md'
