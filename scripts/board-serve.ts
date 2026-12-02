@@ -430,10 +430,9 @@ export const startServer = (o: ServeOptions): void => {
     const until = messaging.holdUntil(id, now)
     if ((until !== null) !== wasOn) wakeAll()
     if (until === null) return
-    holdTimers.set(id, setTimeout(() => {
-      holdTimers.delete(id)
-      if (messaging.holdUntil(id, Date.now()) === null) wakeAll()
-    }, Math.max(0, until - now) + 1))
+    // A timer can fire before Date.now() reads its due time (the event loop keeps its own clock): a hold that still
+    // reads alive then is watched again for the time left, so its end still wakes the pages (#2121).
+    holdTimers.set(id, setTimeout(() => watchHold(id, true, Date.now()), Math.max(0, until - now) + 1))
   }
   // A message on a route that goes in now reads Unsure 20 s after its last event, with no write to wake the pages that
   // wait on the board: a timer wakes them then, and is set again from the store (#1843, B4).
