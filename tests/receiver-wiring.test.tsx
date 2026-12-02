@@ -589,9 +589,10 @@ test('a Code tab desktop session delivers a board message and keeps only its tra
 
 test('late desktop surface attachment before a turn promotes the session, clears isRun, and registers as Claude Desktop Code', async ($, on) => {
   const shared: Record<string, unknown> = { autoConnectOff: true }
-  const world: World = { files: new Map(), mtime: 1, hasTasks: false, surfaces: [], shared }
+  const world: World = { files: new Map(), mtime: 1, hasTasks: false, surfaces: [], shared, reply: () => 'TITLE: Promoted task\nCONTEXT: -\nDONE: Applied change\nNEXT: -\nASK: Ship it?' }
   const clock = engineBeneath(on, world)
   outside(on, world)
+  on('tool.call', { tool: 'Edit' }, () => ({ result: 'updated' }))
   const { sent } = hub(on, world)
   await $.session.start({ cwd: '/w/api-gateway', surface: null, isInteractive: false })
   await clock.advance(2100)
@@ -599,9 +600,13 @@ test('late desktop surface attachment before a turn promotes the session, clears
   expect(sent.length).toBe(0)
   world.surfaces = ['desktop']
   await clock.advance(5100)
-  expect(shared[`mirror:${SESSION}`]).toBeDefined()
-  expect((shared[`mirror:${SESSION}`] as ProgressMirror).isRun).toBeUndefined()
   expect(sent.find(one => one.action === 'register')?.body.surface).toBe('Claude Desktop Code')
+  // The promotion changes the held mirror only (#2109): the next turn that ends on a question writes its block.
+  await $.turn.start({ text: 'Edit file', turnId: 't1' })
+  await $.tool.call({ tool: 'Edit', file_path: '/w/api-gateway/a', old_string: '1', new_string: '2' })
+  await $.turn.complete({ answer: 'Applied. Ship it?', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
+  await clock.advance(2100)
+  expect(world.files.get(FILE) ?? '').toContain('- [?] Ship it?')
 })
 
 test('late desktop surface attachment during a turn clears isRun without delivering mid-turn and delivers after turn.complete', async ($, on) => {
@@ -614,7 +619,6 @@ test('late desktop surface attachment during a turn clears isRun without deliver
   await $.turn.start({ text: 'Work in progress', turnId: 't1' })
   world.surfaces = ['desktop']
   await clock.advance(5100)
-  expect((shared[`mirror:${SESSION}`] as ProgressMirror).isRun).toBeUndefined()
   expect(sent.find(one => one.action === 'register')?.body.surface).toBe('Claude Desktop Code')
   expect(sent.filter(one => one.action === 'poll').at(-1)?.body.receive).toBe(false)
   expect(submitted.length).toBe(0)
@@ -636,7 +640,6 @@ test('late desktop surface attachment at turn.complete clears isRun so the compl
   world.surfaces = ['desktop']
   await $.turn.complete({ answer: 'Updated. Continue?', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
   await clock.advance(2100)
-  expect((shared[`mirror:${SESSION}`] as ProgressMirror).isRun).toBeUndefined()
   expect(sent.find(one => one.action === 'register')?.body.surface).toBe('Claude Desktop Code')
   const board = world.files.get(FILE) ?? ''
   expect(board).toContain('Applied change')
@@ -677,7 +680,7 @@ test('after a /clear a Code tab desktop session re-registers as Claude Desktop C
   expect(sent.length - count).toBe(0)
 })
 
-test('failed store write during late desktop promotion starts receiver and retries promotion on next poll', async ($, on) => {
+test('a mirror save that fails once after a late desktop promotion still registers as Claude Desktop Code and writes the next question', async ($, on) => {
   let failNextSave = false
   const store: Record<string, unknown> = { autoConnectOff: true }
   const world: World = {
@@ -696,15 +699,13 @@ test('failed store write during late desktop promotion starts receiver and retri
   await $.session.start({ cwd: '/w/api-gateway', surface: null, isInteractive: false })
   await $.turn.start({ text: 'First turn', turnId: 't1' })
   await $.turn.complete({ answer: 'Ok.', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
-  // First promotion attempt writes isRun: false via store.set and fails once; receiver still starts,
-  // and the next poll retries saveMine, clears isRun, and promotes the session.
+  // The promotion changes the held mirror only (#2109); the next save of the mirror fails once, and the session
+  // still registers and writes its next question.
   world.surfaces = ['desktop']
   failNextSave = true
   await clock.advance(2100)
-  expect((store[`mirror:${SESSION}`] as ProgressMirror | undefined)?.isRun).toBe(true)
   await clock.advance(3100)
   expect(sent.find(one => one.action === 'register')?.body.surface).toBe('Claude Desktop Code')
-  expect((store[`mirror:${SESSION}`] as ProgressMirror | undefined)?.isRun).toBeUndefined()
   await $.turn.start({ text: 'Second turn', turnId: 't2' })
   await $.tool.call({ tool: 'Edit', file_path: '/w/api-gateway/a', old_string: '1', new_string: '2' })
   await $.turn.complete({ answer: 'Done. Next step?', durationMs: 1, isAborted: false, turnId: 't2', reason: 'answer' })

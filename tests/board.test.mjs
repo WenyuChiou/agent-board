@@ -14221,6 +14221,105 @@ test('the Other work view shows its rows or says there are none', async () => {
   assert.ok(!shownWords(sec).includes(EN.pgNoOthers))
 })
 
+test('a project with more than 5 blocks shows the 5 most recent and folds the rest under +N more', async () => {
+  const now = 1_000_000_000_000
+  const model = redesignModel()
+  const row = (title, minutes) => ({ key: title, project: 'Alpha', agent: 'codex', title, due: '', steps: [], total: 1, done: 0, status: 'Working', tone: 'accent', send: 'open', at: now - minutes * 60_000 })
+  // Seven blocks, listed out of time order: the five newest are Plan 1 to Plan 5.
+  model.groups = [
+    { project: 'Alpha', rows: [row('Plan 7', 70), row('Plan 2', 20), row('Plan 6', 60), row('Plan 1', 10), row('Plan 5', 50), row('Plan 3', 30), row('Plan 4', 40)] },
+    { project: 'Beta', rows: [row('Beta plan', 5)].map(one => ({ ...one, project: 'Beta' })) },
+  ]
+  // The test view gives every row time 0; the board's own view carries each block's time.
+  const at = Object.fromEntries(model.groups.flatMap(group => group.rows.map(one => [one.key, one.at])))
+  const withTimes = viewed(model)
+  withTimes.view.all.open = withTimes.view.all.open.map(ref => ({ ...ref, at: at[ref.key] }))
+  const dom = await pageDom(await sourcePage(), withTimes, { now, width: 1280 })
+  dom.node('view-others').click()
+  await dom.settle()
+  const others = () => dom.node('board').childNodes.find(node => node.getAttribute('data-sec') === 'others')
+  const shown = () => shownWords(others())
+  // The precondition: every block was drawn, and the section is open.
+  for (let n = 1; n <= 7; n += 1) assert.ok(descendants(others()).map(node => node.text).join('').includes(`Plan ${n}`), `Plan ${n} is drawn`)
+  for (let n = 1; n <= 5; n += 1) assert.ok(shown().includes(`Plan ${n}`), `Plan ${n} shows: ${shown()}`)
+  assert.ok(!shown().includes('Plan 6') && !shown().includes('Plan 7'), shown())
+  assert.ok(shown().includes(EN.groupMore(2)), shown())
+  assert.equal(EN.groupMore(2), '+2 more')
+  // A project with 5 or fewer blocks has no fold line.
+  assert.ok(shown().includes('Beta plan'), shown())
+  assert.equal(shown().split('+').length - 1, 1, shown())
+  // The press opens the rest in place, and the line goes.
+  const more = descendants(others()).find(node => node.tag === 'button' && node.textContent === EN.groupMore(2))
+  assert.ok(more)
+  more.click()
+  await dom.settle()
+  assert.ok(shown().includes('Plan 6') && shown().includes('Plan 7'), shown())
+  assert.ok(!shown().includes(EN.groupMore(2)), shown())
+})
+
+test('with a search on, a project over 5 blocks shows its 5 newest matching blocks and +N more counts only matching ones', async () => {
+  const now = 1_000_000_000_000
+  const model = redesignModel()
+  const row = (title, minutes) => ({ key: title, project: 'Alpha', agent: 'codex', title, due: '', steps: [], total: 1, done: 0, status: 'Working', tone: 'accent', send: 'open', at: now - minutes * 60_000 })
+  // The two newest blocks do not match; six do, Match 1 the newest of them.
+  model.groups = [{ project: 'Alpha', rows: [row('Other 1', 1), row('Other 2', 2), ...[1, 2, 3, 4, 5, 6].map(n => row(`Match ${n}`, 10 * n))] }]
+  const at = Object.fromEntries(model.groups[0].rows.map(one => [one.key, one.at]))
+  const withTimes = viewed(model)
+  withTimes.view.all.open = withTimes.view.all.open.map(ref => ({ ...ref, at: at[ref.key] })).sort((a, b) => b.at - a.at)
+  const dom = await pageDom(await sourcePage(), withTimes, { now, width: 1280 })
+  dom.node('view-others').click()
+  await dom.settle()
+  const others = () => dom.node('board').childNodes.find(node => node.getAttribute('data-sec') === 'others')
+  const shown = () => shownWords(others())
+  // The precondition, with no search: the two newest show and three blocks fold.
+  assert.ok(shown().includes('Other 1') && shown().includes('Other 2') && shown().includes(EN.groupMore(3)), shown())
+  assert.ok(!shown().includes('Match 4'), shown())
+  const search = dom.node('side-search')
+  search.value = 'Match'
+  search.events.input()
+  await dom.settle()
+  for (const n of [1, 2, 3, 4, 5]) assert.ok(shown().includes(`Match ${n}`), `Match ${n} shows: ${shown()}`)
+  assert.ok(!shown().includes('Match 6') && !shown().includes('Other 1') && !shown().includes('Other 2'), shown())
+  assert.ok(shown().includes(EN.groupMore(1)) && !shown().includes(EN.groupMore(3)), shown())
+})
+
+test('a block that becomes the newest shows under its project even while an open row keeps the list order', async () => {
+  const now = 1_000_000_000_000
+  const model = redesignModel()
+  const row = (title, minutes) => ({ key: title, project: 'Alpha', agent: 'codex', title, due: '', steps: [{ text: 'Step', note: '', status: 'todo', isCurrent: true }], total: 1, done: 0, status: 'Working', tone: 'accent', send: 'open', at: now - minutes * 60_000 })
+  const withTimes = rows => {
+    const next = viewed({ ...model, groups: [{ project: 'Alpha', rows }] })
+    const at = Object.fromEntries(rows.map(one => [one.key, one.at]))
+    next.view.all.open = next.view.all.open.map(ref => ({ ...ref, at: at[ref.key] })).sort((a, b) => b.at - a.at)
+    return next
+  }
+  const first = [1, 2, 3, 4, 5, 6].map(n => row(`Plan ${n}`, n * 10))
+  const dom = await pageDom(await sourcePage(), withTimes(first), { now, width: 1280 })
+  dom.node('view-others').click()
+  await dom.settle()
+  const others = () => dom.node('board').childNodes.find(node => node.getAttribute('data-sec') === 'others')
+  const shown = () => shownWords(others())
+  assert.ok(!shown().includes('Plan 6') && shown().includes(EN.groupMore(1)), shown())
+  // Open Plan 1: the list now keeps its order across polls.
+  const head = descendants(others()).find(node => String(node.className ?? '').split(' ').includes('row-btn') && shownWords(node).includes('Plan 1'))
+  assert.ok(head)
+  head.click()
+  await dom.settle()
+  const rowHeads = () => descendants(others()).filter(node => String(node.className ?? '').split(' ').includes('row-btn'))
+  const drawnOrder = () => rowHeads().map(node => descendants(node).map(one => one.text).join('').match(/Plan \d/)?.[0])
+  const isOpen = title => rowHeads().find(node => descendants(node).map(one => one.text).join('').includes(title))?.getAttribute('aria-expanded') === 'true'
+  assert.equal(isOpen('Plan 1'), true)
+  // Plan 6 reports again and is now the newest; Plan 5 is now the oldest.
+  await dom.redraw(withTimes([...first.slice(0, 5), row('Plan 6', 1)]))
+  await dom.settle()
+  // The state under test: Plan 1 is still open, so the list keeps its drawn order and Plan 6 is still drawn last.
+  assert.equal(isOpen('Plan 1'), true)
+  assert.deepEqual(drawnOrder(), ['Plan 1', 'Plan 2', 'Plan 3', 'Plan 4', 'Plan 5', 'Plan 6'])
+  assert.ok(shown().includes('Plan 6'), shown())
+  assert.ok(!shown().includes('Plan 5'), shown())
+  assert.ok(shown().includes(EN.groupMore(1)), shown())
+})
+
 // #1023: the first screen says at a glance whether anything needs you, and whether the page is current.
 const pulseWalk = node => node.childNodes.flatMap(child => [child, ...pulseWalk(child)])
 const hasClassName = (node, name) => String(node.className ?? '').split(' ').includes(name)

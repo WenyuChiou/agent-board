@@ -17,7 +17,7 @@ import { sha256 } from './sha256'
 import type { Tone } from './palette'
 import { cellCode } from './progress-bar'
 import { RESUME } from './parse'
-import { isLiveAsk, OLDER_SHOWN, relativeTime, replyHint, rowNeedsYou, wayBackText } from './view'
+import { isLiveAsk, OLDER_SHOWN, PROJECT_SHOWN, relativeTime, replyHint, rowNeedsYou, wayBackText } from './view'
 import type { RowState as DerivedRowState } from './row-state'
 import type { AgentTarget, StepRef, TaskRef, View, WaitingItem } from './view'
 import type { Connection, HoldReason, Message, ReceiverRoutes, RouteLine, RowState, SendDecision } from './messaging'
@@ -40,7 +40,7 @@ type Delivery = { id: string; turn: string; agent: string; isAfterAppQuit?: true
 // isAfterAppQuit: a message to a Codex desktop app conversation, which runs only once the app has let go of it (#557).
 // isCliResume: a message to a closed Codex terminal session, whose resume runs in the background until the receipt (#2037).
 // wake: what the card says of an Antigravity sidecar wake (shownWake in hooks/hook-messages.ts).
-type ShownMessage = Omit<Message, 'nonce' | 'hash' | 'wake'> & { isSurfaceLost?: boolean; isAfterAppQuit?: boolean; isCliResume?: boolean; wake?: 'sent' | 'failed' | 'started' | 'off' }
+type ShownMessage = Omit<Message, 'nonce' | 'hash' | 'wake' | 'wakeError'> & { isSurfaceLost?: boolean; isAfterAppQuit?: boolean; isCliResume?: boolean; wake?: 'sent' | 'failed' | 'started' | 'off' | 'held' }
 // shown: the card's one status line, from hooks/message-status.ts (#1843); none for a message taken back after it was handed out.
 type Receipt = Pick<Message, 'id' | 'status' | 'reply' | 'error' | 'text' | 'hasAccepted' | 'line'> & { when: string; isMailbox: boolean; isSurfaceLost?: true; isAfterAppQuit?: true; wake?: ShownMessage['wake']; shown?: { state: StatusState; line: string; tone: StatusTone } }
 // sidecar: whether the Antigravity sidecar polls the board now (#1396).
@@ -1185,7 +1185,7 @@ const PAGE_WORDS = [
   'approvalHead', 'approvalAllow', 'approvalDeny', 'approvalDenyWhy', 'approvalReasonPlaceholder', 'approvalSendDeny', 'approvalSubagent', 'settingsApprovals', 'approvalSwitchFailed',
   'pgReady', 'pgUnreadableReply', 'pgUnknownAge', 'pgCopyChoice', 'pgSendChoice', 'pgPasteIn', 'pgSentTo', 'pgCopyAgain', 'pgCancel',
   'showAllQuestions', 'pgCopyFailed', 'pgOffline', 'pgNotSeen', 'pgNoOthers', 'pgNoOthersFor', 'clearFilters', 'pgStateOpen', 'pgWorkingHint', 'pgPasteLater', 'serveRetry', 'serveCopyMessage', 'serveSendBusy', 'pgNoQuestions', 'pgNoQuestionsElsewhere', 'pgOthers', 'pgStopped', 'pgDoneWeek', 'pgChipEmpty', 'pgStartIn', 'pgStartAny', 'pgConnect', 'pgConnected', 'pgTipNeeds', 'pgTipNeedsOne', 'pgTipWorking', 'pgTipOpen', 'pgTipOpenOne', 'pgTipCantRead', 'pgSideFold', 'pgSideOpen', 'sideClose', 'pgDetailRail',
-  'pgSearchPlaceholder', 'pgSearchLabel', 'pgFilterBar', 'pgFilterAgent', 'pgFilterProject', 'pgFilterInterface', 'pgInterfaceCli', 'pgInterfaceApp', 'pgFilterClear', 'pgSearchEmpty', 'groupWaitOthersCount',
+  'pgSearchPlaceholder', 'pgSearchLabel', 'pgFilterBar', 'pgFilterAgent', 'pgFilterProject', 'pgFilterInterface', 'pgInterfaceCli', 'pgInterfaceApp', 'pgFilterClear', 'pgSearchEmpty', 'groupWaitOthersCount', 'groupMore',
 ] as const satisfies ReadonlyArray<keyof Strings>
 
 export const pageWords = (s: Strings): Record<string, string> => ({
@@ -1338,6 +1338,7 @@ textarea:focus{outline:none;border-color:var(--ink);box-shadow:var(--ring)}
 .sec-head .count{font-size:var(--text-xs);color:var(--muted);font-variant-numeric:tabular-nums}
 .sec>p{margin:0;color:var(--muted)}
 .proj{margin:var(--s3) 0 var(--s2);font-size:var(--text-xs);font-weight:600;color:var(--muted)}
+.proj-more{margin:var(--s1) 0 var(--s2);font-size:var(--text-xs)}
 .rows{border-top:1px solid var(--line-strong)}
 .rows.bare{border-width:0}
 .row-btn:focus-visible{outline-offset:-2px}
@@ -4028,6 +4029,16 @@ const PAGE_SCRIPT = String.raw`
       var any = group.entries.some(function (one) { return one.show; });
       reveal(group.block, any);
       if (group.ul) toggleClass(group.ul, 'bare', !any);
+      if (!group.more) return;
+      var isAll = opened[group.foldKey] === true;
+      // The newest by time, not the first drawn: an open row keeps the list's order (settle), so a block that moved
+      // up in time may be drawn below older ones and must still show.
+      var shownRows = group.entries.filter(function (one) { return one.show; });
+      var newest = shownRows.slice().sort(function (a, b) { return b.at - a.at; }).slice(0, ${PROJECT_SHOWN});
+      if (!isAll) shownRows.forEach(function (one) { if (newest.indexOf(one) < 0) reveal(one.block, false); });
+      var folded = isAll ? 0 : shownRows.length - newest.length;
+      setText(group.moreButton, folded ? w('groupMore', folded) : '');
+      reveal(group.more, folded > 0);
     });
     setText(pg.nodes.needsCount, count.cards);
     if (pg.nodes.needsCount) pg.nodes.needsFlag.setAttribute('data-needs-count', String(count.cards));
@@ -4589,9 +4600,12 @@ const PAGE_SCRIPT = String.raw`
     var body = el('div');
     order.forEach(function (name) {
       var list = el('ul', 'rows');
-      var group = { ul: list, entries: [], block: null };
+      // #922: the most recent rows of a project show; the rest fold under one "+N more" that opens them in place.
+      // layout() picks which, among the rows the filters leave, so the count always says what the press opens.
+      var group = { ul: list, entries: [], block: null, foldKey: 'more:project:' + name, more: null, moreButton: null };
       by[name].forEach(function (ref) {
         var one = rowItem(ref, 'others', 'others', false);
+        one.at = ref.at || 0;
         group.entries.push(one);
         add(list, one.li);
       });
@@ -4601,6 +4615,15 @@ const PAGE_SCRIPT = String.raw`
       }
       pg.groups.push(group);
       add(body, list);
+      if (by[name].length > ${PROJECT_SHOWN}) {
+        group.moreButton = navButton('', function () {
+          opened[group.foldKey] = true;
+          layout();
+        });
+        group.moreButton.className = 'link';
+        group.more = fx(add(el('p', 'proj-more'), group.moreButton));
+        add(body, group.more);
+      }
     });
     pg.nodes.othersText = el('p', '');
     pg.nodes.othersEmpty = fx(add(el('div', 'empty'), pg.nodes.othersText));

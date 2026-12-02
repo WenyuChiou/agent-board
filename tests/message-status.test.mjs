@@ -517,10 +517,10 @@ test('a woken Antigravity message that nothing takes for 20 s reads Unsure', () 
   }
 })
 
-test('a failed Antigravity wake keeps its words with no 20 s clock', () => {
-  // The contrast: a sent wake has the clock, a failed one and one with no sidecar do not.
+test('a failed Antigravity wake, and a message a failed wake holds, keep their words with no 20 s clock (#1609)', () => {
+  // The contrast: a sent wake has the clock; a failed one, one with no sidecar and one a failed wake holds do not.
   assert.equal(statusOf(at(shown('queued'), { to: 'antigravity:s1', line: 'now', wake: 'sent' }), NOW + 10 * MINUTE).state, 'unsure')
-  for (const [wake, key] of [['failed', 'agyWakeFailed'], ['off', 'agySidecarOff']]) {
+  for (const [wake, key] of [['failed', 'agyWakeFailed'], ['off', 'agySidecarOff'], ['held', 'agyWakeHeld']]) {
     const one = at(shown('queued'), { to: 'antigravity:s1', line: 'now', wake })
     assert.deepEqual(statusOf(one, NOW + 10 * MINUTE), { state: 'queued', line: en[key], tone: 'wait', updatedAt: NOW }, wake)
     assert.equal(nextStatusDeadline([one], NOW), null, wake)
