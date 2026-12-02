@@ -6,7 +6,7 @@ export const LINES = [
 "// scripts/codex-local.ts",
 "import { spawnSync as spawnSync2 } from \"node:child_process\";",
 "import { createHash as createHash7, randomUUID } from \"node:crypto\";",
-"import { chmodSync as chmodSync2, closeSync as closeSync12, constants as constants5, existsSync as existsSync7, fstatSync as fstatSync10, fsyncSync as fsyncSync2, linkSync as linkSync2, lstatSync as lstatSync10, mkdirSync as mkdirSync6, openSync as openSync12, readFileSync as readFileSync14, readdirSync as readdirSync6, readlinkSync as readlinkSync2, readSync as readSync7, realpathSync as realpathSync7, renameSync as renameSync6, rmdirSync as rmdirSync5, statSync as statSync6, unlinkSync as unlinkSync10, writeFileSync as writeFileSync8 } from \"node:fs\";",
+"import { chmodSync as chmodSync2, closeSync as closeSync12, constants as constants5, existsSync as existsSync7, fstatSync as fstatSync10, fsyncSync as fsyncSync2, linkSync as linkSync2, lstatSync as lstatSync10, mkdirSync as mkdirSync6, openSync as openSync12, readFileSync as readFileSync14, readdirSync as readdirSync6, readlinkSync as readlinkSync2, readSync as readSync7, realpathSync as realpathSync7, renameSync as renameSync6, rmdirSync as rmdirSync5, statSync as statSync6, unlinkSync as unlinkSync10, writeFileSync as writeFileSync9 } from \"node:fs\";",
 "import { homedir as homedir2 } from \"node:os\";",
 "import { basename as basename5, dirname as dirname7, isAbsolute as isAbsolute8, join as join17, relative as relative2, resolve as resolve13, sep } from \"node:path\";",
 "import { performance as performance4 } from \"node:perf_hooks\";",

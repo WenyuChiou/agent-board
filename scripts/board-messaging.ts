@@ -264,8 +264,10 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
   const isSidecarOn = (now: number): boolean => now - sidecarSeen <= SIDECAR_ALIVE_MS
   // The last look of each agy TUI turn-end hold at the board, by its session's mailbox id (#2045): memory only, like the sidecar's poll.
   const holdSeen = new Map<string, number>()
+  // The holds that end when the person types in agy (`StopHold`), as their last look said; the 30 s `StopWait` lets typed text wait.
+  const holdLong = new Set<string>()
   const holdsOn = (now: number): string[] => {
-    for (const [id, seen] of holdSeen) if (now - seen > HOLD_ALIVE_MS) holdSeen.delete(id)
+    for (const [id, seen] of holdSeen) if (now - seen > HOLD_ALIVE_MS) { holdSeen.delete(id); holdLong.delete(id) }
     return [...holdSeen.keys()]
   }
   // Every write is pruned first, so the file never holds more than the two caps allow.
@@ -346,13 +348,19 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
     markPublished: (): void => { isPublished = true },
     // What the connection's last poll said holds it (#1511), so the page server can wake open board requests when it changes.
     // A look from a hold: only a live agy TUI mailbox of this board counts, so a malformed id or any other mailbox changes nothing.
-    holdLook: (id: unknown, now: number): boolean => {
+    holdLook: (id: unknown, now: number, isLong = false): boolean => {
       if (typeof id !== 'string' || !isMailboxTarget(id) || !state.mailboxes?.some(one => one.id === id && one.agent === 'antigravity' && one.surface === SURFACE_IDS.antigravityTui && one.expires > now)) return false
       holdSeen.set(id, now)
+      if (isLong) holdLong.add(id)
+      else holdLong.delete(id)
       return true
     },
     // A hold that says it ended: its session reads `nextTurn` again at once.
-    holdEnd: (id: unknown): boolean => typeof id === 'string' && holdSeen.delete(id),
+    holdEnd: (id: unknown): boolean => {
+      if (typeof id !== 'string') return false
+      holdLong.delete(id)
+      return holdSeen.delete(id)
+    },
     // When a live hold stops reading `now` unless it looks again, or null when it is not live; a hold past its time is forgotten.
     holdUntil: (id: string, now: number): number | null => {
       const seen = holdsOn(now).includes(id) ? holdSeen.get(id) : undefined
@@ -378,7 +386,7 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
       expire(now)
       for (const [id, one] of expectations) expectations.set(id, observeSession(one, reports, now))
       return {
-        enabled: true, mailboxes: state.mailboxes ?? [], connections: [...connections.values()].map(({ secret: _secret, keepsQueued: _keepsQueued, marksStart: _marksStart, ...one }) => one), messages: shownMessages(state, isSidecarOn(now), isSidecarOn(now) && gate?.turnsOfSession !== undefined ? heldWakes(state, now, gate.turnsOfSession) : undefined), sidecar: isSidecarOn(now), holds: holdsOn(now),
+        enabled: true, mailboxes: state.mailboxes ?? [], connections: [...connections.values()].map(({ secret: _secret, keepsQueued: _keepsQueued, marksStart: _marksStart, ...one }) => one), messages: shownMessages(state, isSidecarOn(now), isSidecarOn(now) && gate?.turnsOfSession !== undefined ? heldWakes(state, now, gate.turnsOfSession) : undefined), sidecar: isSidecarOn(now), holds: holdsOn(now), longHolds: holdsOn(now).filter(id => holdLong.has(id)),
         sessions: [
           ...[...expectations.values()].map(one => ({
             id: one.id, agent: one.agent, session: one.session, surface: one.surface,

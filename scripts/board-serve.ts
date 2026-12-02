@@ -1138,7 +1138,7 @@ export const startServer = (o: ServeOptions): void => {
           const now = Date.now()
           const wasOn = messaging.holdUntil(hold, now) !== null
           if (req.headers['x-board-hold-end'] === '1') messaging.holdEnd(hold)
-          else messaging.holdLook(hold, now)
+          else messaging.holdLook(hold, now, req.headers['x-board-hold-long'] === '1')
           watchHold(hold, wasOn, now)
         }
         return json(res, 200, { ...o.ping, sending: [...sending].filter(one => !one.startsWith('card:')).length + (codexReceiver?.sending() ?? 0) + (codexAppReceiver?.sending() ?? 0) + (codexCliReceiver?.sending() ?? 0) + (openclawReceiver?.sending() ?? 0), pageAgo: pageAgo(Date.now()), wantsKeyedPage: o.open !== undefined && !isApprovalOff && (hasAsked || isUserOff || isSwitchWanted) && !hasLiveSecret(Date.now()) })

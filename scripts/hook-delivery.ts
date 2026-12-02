@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, readFileSync, unlinkSync } from 'node:fs'
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { request } from 'node:http'
 import { join, posix } from 'node:path'
 import { deliveryText, isHostTurn, SURFACE_IDS } from '../hooks/messaging.ts'
@@ -464,7 +464,7 @@ export const runStopWait = async (hookDeadline: number, io: StopWaitIo, cap = ST
 // `holdId`: the hold's session mailbox, sent with the look so the board reads this session's route as `now` while the looks keep coming (#2045).
 // `isEnd`: the hold's last word, so the board reads the session's route as `nextTurn` again at once rather than after HOLD_ALIVE_MS.
 // The board's answer: null when no board answered, else how long ago a visible page was seen (null when none was, #2045).
-const boardPing = async (messages: string, timeoutMs: number, holdId?: string, isEnd = false): Promise<{ pageAgo: number | null } | null> => {
+const boardPing = async (messages: string, timeoutMs: number, holdId?: string, isEnd = false, isLong = false): Promise<{ pageAgo: number | null } | null> => {
   let owner: { pid?: unknown; url?: unknown }
   try {
     const lockRaw = readFileSync(join(messages, 'server.lock'), 'utf8')
@@ -484,7 +484,7 @@ const boardPing = async (messages: string, timeoutMs: number, holdId?: string, i
   return await new Promise<{ pageAgo: number | null } | null>(resolve => {
     let settled = false
     const finish = (value: { pageAgo: number | null } | null): void => { if (!settled) { settled = true; clearTimeout(timer); resolve(value) } }
-    const req = request(new URL('/api/ping', url), { method: 'GET', headers: { 'x-board-token': token, ...(holdId === undefined ? {} : { 'x-board-hold': holdId }), ...(holdId !== undefined && isEnd ? { 'x-board-hold-end': '1' } : {}) } }, res => {
+    const req = request(new URL('/api/ping', url), { method: 'GET', headers: { 'x-board-token': token, ...(holdId === undefined ? {} : { 'x-board-hold': holdId }), ...(holdId !== undefined && isEnd ? { 'x-board-hold-end': '1' } : {}), ...(holdId !== undefined && isLong && !isEnd ? { 'x-board-hold-long': '1' } : {}) } }, res => {
       let text = ''
       res.setEncoding('utf8')
       res.on('data', chunk => { text += chunk; if (text.length > 65_536) { req.destroy(); finish(null) } })
@@ -553,6 +553,10 @@ export const deliverAntigravityStopWait = async (
 
   const messages = defaultMessagesDirectory(progress, home, process.env, process.platform)
   const owner = hash(`antigravity:${session}`)
+  // The person can stop agy's turn (Esc, Ctrl+C) or send their own text into it (alt+m) while this hook runs, and agy may then
+  // drop what the hook prints (#2045 A2). agy has no hook for either, but its log says so at once; the watch reads only what
+  // agy logs from now on, so it starts before the process read below, which takes seconds on Windows.
+  const logWatch = antigravityLogWatch(raw.transcriptPath, home, session, isLong)
   // agy killed outright (Task Manager, a crash) logs nothing, while the hook worker it started goes on, so the long hold also
   // watches agy's processes: the one the worker names (on Windows the cmd agy ran it through) and that one's parent, started no
   // later, read once before anything touches the mailbox. Nothing is handed over, and the hold ends claiming nothing, once
@@ -585,10 +589,6 @@ export const deliverAntigravityStopWait = async (
     return true
   }
 
-  // The person can stop agy's turn (Esc, Ctrl+C) or send their own text into it (alt+m) while this hook runs, and agy may then
-  // drop what the hook prints (#2045 A2). agy has no hook for either, but its log says so at once; the watch reads only what
-  // agy logs from now on.
-  const logWatch = antigravityLogWatch(raw.transcriptPath, home, session, isLong)
   // An answer claimed after the turn was taken is given back, and nothing is printed: it goes back to the queue for the next
   // turn once a try is applied within the claim's 30 s lease. A claim left past its lease is never handed out again, so a
   // give-back that failed is tried again on a new connection until the hook's time runs out, less `keep` (runGiveBack);
@@ -630,10 +630,11 @@ export const deliverAntigravityStopWait = async (
   if (immediate !== null && immediateBox !== undefined) {
     // An answer queued before the turn ended, claimed as the person took the turn, or when agy's log can no longer say: it
     // waits for the next turn, and the hold, not started, has nothing to say after the give-back. With no log there at all,
-    // the answer is handed over as before. For the long hold also when agy is gone, or when text the person sent as the model
-    // wrote still waits in agy, so their text runs first and the answer goes in at the end of that turn.
+    // the answer is handed over as before. The long hold hands it over only to an agy whose processes it read and found
+    // alive, with no text the person sent as the model wrote still waiting in agy; otherwise their text runs first, or agy
+    // may be gone, and the answer goes in at the next turn.
     if (logWatch !== null && logWatch() !== false || isAgyGone()
-      || isLong && antigravityLogHasQueuedInput(raw.transcriptPath, home, session) === true) {
+      || isLong && (agyPids === null || antigravityLogHasQueuedInput(raw.transcriptPath, home, session) !== false)) {
       await giveBack(immediateBox, 0)
       return false
     }
@@ -677,7 +678,7 @@ export const deliverAntigravityStopWait = async (
     // busy as the turn ends (live: it registered the hold but answered after 250 ms) gets a second to answer while more than a
     // minute is left, and the hold ends on the third look in a row it does not answer, so one slow look does not end it.
     if (isLong) {
-      const isUp = await boardPing(messages, hookDeadline - Date.now() > 60_000 ? LONG_HOLD_LOOK_MS : timeoutMs, holdId) !== null
+      const isUp = await boardPing(messages, hookDeadline - Date.now() > 60_000 ? LONG_HOLD_LOOK_MS : timeoutMs, holdId, false, true) !== null
       misses = isUp ? 0 : misses + 1
       return isUp || hasStarted && misses < LONG_HOLD_MISSES
     }
@@ -768,6 +769,8 @@ const isAlive = (pid: number): boolean => {
 const agyProcesses = (): number[] | null => {
   const parent = Number(process.env.AGENT_BOARD_HOOK_PARENT)
   if (!Number.isSafeInteger(parent) || parent <= 1) return null
+  // A process the worker names that has already ended is agy gone, even when its row is gone too.
+  if (!isAlive(parent)) return [parent]
   const row = shellRow(parent)
   if (row === null || !(row.ppid > 1)) return null
   const pids = [parent, row.ppid]
@@ -815,6 +818,13 @@ const shellRow = (shellPid: number): ShellRow | null => {
   try {
     const seam = process.env.AGENT_BOARD_TEST_PID ? process.env.AGENT_BOARD_TEST_PROCESS_TABLE : undefined
     if (seam) {
+      // A test may hold the read until it lets it go, as a slow process read on Windows does (#2045).
+      const gate = process.env.AGENT_BOARD_TEST_PROCESS_GATE
+      if (gate) {
+        writeFileSync(`${gate}.waiting`, '')
+        const until = Date.now() + 5000
+        while (!existsSync(gate) && Date.now() < until) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20)
+      }
       for (const line of readFileSync(seam, 'utf8').split(/\r?\n/)) {
         const [pid, ppid, started] = line.trim().split(/\s+/).map(Number)
         add(pid, ppid, Number.isFinite(started) ? started : null)
