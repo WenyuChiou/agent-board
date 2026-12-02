@@ -3089,6 +3089,9 @@ const ensureServer = async (failure?: ServeFailure): Promise<RunningServer | nul
     // first, this page stopped before that one had written its address, so it is given the
     // few seconds a page takes to start.
     const storeCode = /^MESSAGE_STORE_FAILED ([A-Z][A-Z0-9_]{0,63})\r?$/m.exec(stderr)?.[1]
+    // Windows can refuse a message claim just written for longer than the claim's own waits (a virus
+    // scanner, a slow computer): that start is tried again like one that met another start (#620).
+    const isContended = storeCode === 'MESSAGE_STORE_IN_USE' || storeCode === 'MESSAGE_STORE_CLAIM_BLOCKED'
     const lock = join(messagesDirectory(), 'server.lock')
     let held = ''
     if (storeCode === 'MESSAGE_STORE_IN_USE' && flag('--messages-dir') === undefined) {
@@ -3143,15 +3146,15 @@ const ensureServer = async (failure?: ServeFailure): Promise<RunningServer | nul
         if (settled.kind === 'unproven') unproven = pid
       }
     }
-    const until = refused !== undefined || exiting !== undefined ? performance.now() : storeCode === 'MESSAGE_STORE_IN_USE' ? Math.min(deadline, performance.now() + (held ? 10_000 : 2_000)) : readyBy
+    const until = refused !== undefined || exiting !== undefined ? performance.now() : isContended ? Math.min(deadline, performance.now() + (held ? 10_000 : 2_000)) : readyBy
     for (;;) {
       const other = await runningPage(true, false, replaced)
       // The server it reuses may predate this launcher: tell it the package before returning its URL.
       if (other !== null) { await refreshServerPackage(other.page.url); return { result: { url: other.page.url, port: other.page.port, isKept: other.isKept, isNew: false, idleMs: other.idleMs } } }
       if (performance.now() >= until) break
       // A protected Windows address may still be publishing within this launch deadline.
-      if (storeCode !== 'MESSAGE_STORE_IN_USE' && (process.platform !== 'win32' || !existsSync(file))) break
-      await new Promise(done => setTimeout(done, storeCode === 'MESSAGE_STORE_IN_USE' ? 100 : 50))
+      if (!isContended && (process.platform !== 'win32' || !existsSync(file))) break
+      await new Promise(done => setTimeout(done, isContended ? 100 : 50))
     }
     if (held === '' && storeCode === 'MESSAGE_STORE_IN_USE' && flag('--messages-dir') === undefined) {
       try { held = readFileSync(lock, 'utf8') } catch { held = '' }
@@ -3181,7 +3184,7 @@ const ensureServer = async (failure?: ServeFailure): Promise<RunningServer | nul
       // It may be gone because its hub stopped meanwhile; another --serve's page may still be starting.
       // The next try waits for that page; the same pid (put back, or never moved) is not tried again.
       if (isMoved || isTaken(lock, held)) return again()
-    } else if (storeCode === 'MESSAGE_STORE_IN_USE' && flag('--messages-dir') === undefined) {
+    } else if (isContended && flag('--messages-dir') === undefined) {
       // Collision in claims or another start is in flight: back off with randomized jitter, then retry or wait for its page
       await new Promise(done => setTimeout(done, Math.floor(Math.random() * 150) + 50))
       const afterWait = await waitForPublishedRecord(file, () => runningPage(true, false, replaced), deadline)
