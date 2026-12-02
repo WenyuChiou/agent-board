@@ -62,6 +62,16 @@ const READ_PAGE = `(() => {
   }
 })()`
 
+// On Windows the browser's account folders are inside its own profile folder. Edge starts with none that exist, as under
+// preflight's empty home, and gives no debugging port.
+const browserEnv = profile => {
+  if (process.platform !== 'win32') return process.env
+  const local = join(profile, 'account', 'AppData', 'Local')
+  const roaming = join(profile, 'account', 'AppData', 'Roaming')
+  for (const folder of [local, roaming]) mkdirSync(folder, { recursive: true })
+  return { ...process.env, USERPROFILE: join(profile, 'account'), LOCALAPPDATA: local, APPDATA: roaming }
+}
+
 // Opens `url` in a headless Chromium with a profile of its own, waits until the drawn page stops changing, reads it and
 // closes the browser.
 export const readInBrowser = async (url, { executable = browserPath(), limitMs = 90_000, pollMs = 400 } = {}) => {
@@ -69,7 +79,7 @@ export const readInBrowser = async (url, { executable = browserPath(), limitMs =
   const profile = mkdtempSync(join(tmpdir(), 'agent-board-kit-browser-'))
   const args = ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-gpu', '--window-size=1280,800', '--lang=en-US', 'about:blank']
   if (process.platform === 'linux') args.unshift('--no-sandbox')
-  const child = spawn(executable, args, { stdio: 'ignore' })
+  const child = spawn(executable, args, { stdio: 'ignore', env: browserEnv(profile) })
   let socket
   const exited = new Promise(done => { child.once('exit', done); child.once('error', done) })
   const until = Date.now() + limitMs
