@@ -3503,6 +3503,63 @@ test('a temp file left by a hub killed while saving is gone once the next hub st
   } finally { store?.close(); rmSync(dir, { recursive: true, force: true }) }
 })
 
+const acceptedMailboxFixture = (dir, now = Date.now()) => {
+  const store = createMessaging(dir)
+  try {
+    const target = mailboxId('codex', 'alpha')
+    store.act('mailbox-turn', { agent: 'codex', session: 'alpha', surface: 'CLI', ref: '000000000001' }, now)
+    store.act('send', { ...input, id: 'AB-VALID-1', target, turn: 'session' }, now)
+    const msg = store.act('mailbox-turn', { agent: 'codex', session: 'alpha', surface: 'CLI', ref: 'abcdef123456' }, now).message
+    store.act('mailbox-accept', { agent: 'codex', session: 'alpha', id: msg.id, nonce: msg.nonce }, now)
+    return { msg, saved: JSON.parse(readFileSync(join(dir, 'messages.json'), 'utf8')) }
+  } finally { store.close() }
+}
+
+test('a valid mailbox ACK next to a stored record with a bad id answers INVALID_MESSAGE_STORE and saves once repaired (#2124)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-damaged-id-'))
+  try {
+    const now = Date.now()
+    const { msg, saved } = acceptedMailboxFixture(dir, now)
+    const bad = { ...saved.messages[0], id: '../bad-id' }
+    writeFileSync(join(dir, 'messages.json'), JSON.stringify({ ...saved, messages: [saved.messages[0], bad] }))
+    await assert.rejects(() => hookMailbox(dir, 2000).ack('codex', 'alpha', msg.id, msg.nonce, `ACK ${msg.nonce}`, now), /^Error: INVALID_MESSAGE_STORE$/)
+    writeFileSync(join(dir, 'messages.json'), JSON.stringify({ ...saved, messages: [saved.messages[0], { ...bad, id: 'AB-UNRELATED-1' }] }))
+    await hookMailbox(dir, 2000).ack('codex', 'alpha', msg.id, msg.nonce, `ACK ${msg.nonce}`, now)
+    const after = parseMessageStore(readFileSync(join(dir, 'messages.json'), 'utf8'), now)
+    assert.equal(after.messages.find(one => one.id === msg.id)?.status, 'acknowledged')
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('a mailbox call over a stored record with bad text answers INVALID_MESSAGE_STORE while bad request fields keep INVALID_ID and INVALID_TEXT (#2124)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-damaged-text-'))
+  try {
+    const now = Date.now()
+    const { msg, saved } = acceptedMailboxFixture(dir, now)
+    const badText = { ...saved.messages[0], id: 'AB-UNRELATED-2', status: 'queued', text: '' }
+    writeFileSync(join(dir, 'messages.json'), JSON.stringify({ ...saved, messages: [saved.messages[0], badText] }))
+    await assert.rejects(() => hookMailbox(dir, 2000).ack('codex', 'alpha', msg.id, msg.nonce, `ACK ${msg.nonce}`, now), /^Error: INVALID_MESSAGE_STORE$/)
+    writeFileSync(join(dir, 'messages.json'), JSON.stringify(saved))
+    await assert.rejects(() => hookMailbox(dir, 2000).ack('codex', 'alpha', '../bad', msg.nonce, `ACK ${msg.nonce}`, now), /^Error: INVALID_ID$/)
+    await assert.rejects(() => hookMailbox(dir, 2000).turnOrThrow('codex', 'alpha', '', now), /^Error: INVALID_TEXT$/)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('hub startup over a stored record with a bad id or text throws INVALID_MESSAGE_STORE and releases the lock (#2124)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-damaged-hub-'))
+  let hub
+  try {
+    const now = Date.now()
+    const { saved } = acceptedMailboxFixture(dir, now)
+    writeFileSync(join(dir, 'messages.json'), JSON.stringify({ ...saved, messages: [{ ...saved.messages[0], id: '../bad-id' }] }))
+    assert.throws(() => createMessaging(dir), /^Error: INVALID_MESSAGE_STORE$/)
+    writeFileSync(join(dir, 'messages.json'), JSON.stringify({ ...saved, messages: [{ ...saved.messages[0], status: 'queued', text: '' }] }))
+    assert.throws(() => createMessaging(dir), /^Error: INVALID_MESSAGE_STORE$/)
+    writeFileSync(join(dir, 'messages.json'), JSON.stringify({ version: 2, messages: [] }))
+    hub = createMessaging(dir)
+    assert.equal(hub.snapshot(now).enabled, true)
+  } finally { hub?.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+
 test('a temp file an earlier save could not remove does not block the saves after it', () => {
   const dir = mkdtempSync(join(tmpdir(), 'board-message-stuck-temp-'))
   let store
