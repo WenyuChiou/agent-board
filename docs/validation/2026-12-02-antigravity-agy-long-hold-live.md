@@ -33,11 +33,15 @@ Times are seconds from the moment the stand-in first saw the hold on the board, 
 | late, 120 s | nothing | `now` from the hold's start to the answer | handed the answer over at 122.5 s | **delivered** (`accepted` 2.3 s after the send, `acknowledged` 17.9 s after it); agy went on in the same turn: "…chose Blue." |
 | late, 660 s | nothing | `now` from the hold's start to the answer (284 looks, every one answered) | handed the answer over at 662.1 s | **delivered** (`accepted` 2.1 s after the send, `acknowledged` 13.8 s after it); agy went on in the same turn: "…chose Blue." |
 | Enter | 5 s into the hold, typed `Reply with only the word six.` and pressed Enter | `now`, then `nextTurn` | within 0.6 s of Enter (agy's `Auto-flush` line), claiming nothing; the person's text ran | sent 3.3 s after Enter: **queued**, then taken at the end of the person's own turn (`accepted` 35 s later), with nothing more typed |
+| late, 45 s (final build) | nothing | `now` from the hold's start to the answer | handed the answer over at 47.0 s | **delivered** (`accepted` 1.8 s after the send, `acknowledged` 11.1 s after it) |
+| agy killed (final build) | 4 s into the hold, agy's process was ended outright (`Stop-Process -Force`), so agy logged nothing | `now`, then `nextTurn` 1.6 s after the kill | the hold ended itself: the card turned within 1.6 s, before the 6 s a hold that dies without its end word takes (`HOLD_ALIVE_MS`), and no hook process named `StopHold` was left 3 s after the kill (one before) | sent 4.2 s after the kill: **queued** for the next turn |
 | queued | typed and sent `Reply with only the word six.` while the model still wrote its question | `nextTurn` throughout | the hold never started | the person's queued text ran (`Auto-flush`); the stand-in's send 20 s after the question showed got `409 Conflict` from the board (its reason was not recorded) |
 
-The two late rows and the queued row ran on the branch's final logic, with a temporary trace that only wrote each look's
-result to a file. In both late runs agy folded its write-ahead log 26 s into the hold (below), and the hold watched on. The
-Enter row ran on an earlier build of the branch; the changes after it (below) do not touch the Enter path.
+The 120 s, 660 s and queued rows ran on the branch's logic before the agy process check, with a temporary trace that only
+wrote each look's result to a file; in both, agy folded its write-ahead log 26 s into the hold (below), and the hold watched
+on. The rows marked final build ran on the pull request's head logic, without the trace: the hold reads agy's processes
+through the hook worker and Windows' process table before it starts, and still started and delivered. The Enter row ran on
+an earlier build of the branch; the changes after it (below) do not touch the Enter path.
 
 Result: **PASS**. Answers sent 2 and 11 minutes after the hold started reached the agy session with nothing typed in agy,
 and the hold never kept the person's own text waiting.
@@ -55,6 +59,9 @@ Each was fixed on this branch before the run above and is pinned by a test in `t
   `HandleUserInput called with text:` for it and `Auto-flush: sending …` or `Forwarding … user message …` when it passes it on.
   The first build held over such text, so it would have waited for hours. The long hold now does not start while agy's log
   shows text not yet passed on.
+- **agy killed outright.** agy ended by Task Manager or a crash logs nothing, while the hook worker it started goes on. The
+  hold now also watches the process the hook worker was started from (on Windows the `cmd` agy runs hooks through) and its
+  parent, agy, read once before it starts, and ends, claiming nothing, once either is gone (the row above).
 - **A slow first look.** On one run the board registered the hold but answered its first look after more than 250 ms, so the
   hold ended at once. The long hold's looks now wait up to 1 s while more than a minute is left, and the hold ends on the third
   look in a row the board does not answer.
