@@ -138,6 +138,9 @@ export type TurnDelivery = {
   seq?: number
   // The hook worker accepts this run's hand-over after its own write to the agent (HOOK_ACCEPTS_ENV, #1886).
   workerAccepts?: boolean
+  // The connector's Codex worker (#1838): it hands a message over and reads an ACK, with no `report` (no block was written)
+  // and so no push note, which is kept per session in the record that block's write makes.
+  isDeliverOnly?: boolean
   // These stay in codex-local.ts, which owns the file lock, the deadline and the hash scheme;
   // importing them back would make the two files import each other.
   hash: (text: string) => string
@@ -163,9 +166,9 @@ const acceptHandOver = async (mailbox: ReturnType<typeof hookMailbox>, workerAcc
 // hook has already answered on stdout, so the caller must stop; false lets the caller carry on
 // with its own output.
 export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean> => {
-  const { mode, agent, event, session, report, raw, folder, base, progress, home, root, hookDeadline, s, seq, workerAccepts, hash, readLocal, atomic, checkDeadline, hereNames } = delivery
+  const { mode, agent, event, session, report, raw, folder, base, progress, home, root, hookDeadline, s, seq, workerAccepts, isDeliverOnly, hash, readLocal, atomic, checkDeadline, hereNames } = delivery
   // Only the live event has a host reading stdout. A queued event and recovery never claim.
-  if (mode !== '--codex-report' && report !== undefined && hookDeadline - Date.now() >= 300) {
+  if (mode !== '--codex-report' && (report !== undefined || isDeliverOnly === true) && hookDeadline - Date.now() >= 300) {
     let mailbox: ReturnType<typeof hookMailbox> | undefined
     let setupError: string | null = null
     const messages = defaultMessagesDirectory(progress, home, process.env, process.platform)
@@ -210,6 +213,19 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
           else process.stderr.write(`${s.localAgentMailboxFailed(mailbox?.error ?? setupError ?? 'MAILBOX_FAILED')}\n`)
         }
         if (!saveAckClaims(files, kept, atomic, checkDeadline)) process.stderr.write(`${s.localAgentMailboxFailed('ACK_CLAIM_UNSAVED')}\n`)
+      }
+      // A turn that started before any board made the messages folder enrolled no mailbox, so a board started since offered
+      // Copy only until the next turn (#1838). The turn end opens it, which claims nothing, after the acknowledgements so it
+      // never takes their time. With no folder yet it does nothing and says nothing, as the turn start does. A Stop whose
+      // surface cannot be told opens nothing, so it never replaces the surface the turn start enrolled. A board started before
+      // this open existed refuses it until it restarts; the turn start still enrols the session there, so that refusal says
+      // nothing either.
+      const surface = antigravitySurface(raw.transcriptPath, raw.artifactDirectoryPath)
+      if (surface !== SURFACE_IDS.unknown && hookDeadline - Date.now() >= 300) {
+        try { await mailbox?.open(agent, session, surface, Date.now()) } catch {
+          if (mailbox?.hasDeferred) process.stderr.write(`${s.localAgentMailboxDeferred}\n`)
+          else if (mailbox?.error != null && mailbox.error !== 'INVALID_MAILBOX_CALL') process.stderr.write(`${mailboxFailedLine(s, mailbox.error)}\n`)
+        }
       }
     } else if (agent === 'codex' && event === 'Stop') {
       // A step end (#319). First the reply: its first line acknowledges a message an earlier Stop handed over. It is read at
@@ -286,8 +302,8 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
       } catch {}
       let pushResult: { note: string | null; keys: string[] } = { note: null, keys: [] }
       try {
-        const text = readLocal(progress)
-        if (text !== null) {
+        const text = isDeliverOnly === true ? null : readLocal(progress)
+        if (text !== null && report !== undefined) {
           const here = [...hereNames(raw.cwd ?? folder), report.project].filter(name => name !== '')
           const isGeneric = Object.values(STRINGS).some(one => [one.codexTask, one.localAgentTask(agent)].includes(report.title))
           pushResult = sessionPushNote(parseProgress(text), here, {
@@ -538,13 +554,23 @@ export const deliverAntigravityStopWait = async (
   // drop what the hook prints (#2045 A2). agy has no hook for either, but its log says so at once; the watch reads only what
   // agy logs from now on.
   const logWatch = antigravityLogWatch(raw.transcriptPath, home, session)
-  // An answer claimed after the turn was taken goes back to the queue for the next turn, and nothing is printed. A claim left
-  // past its lease is never handed out again, so a give-back that failed is tried again on a new connection until the hook's
-  // time runs out, less `keep` (runGiveBack); giving the same claim back twice changes nothing. Each request may wait the
-  // try's whole time for the board, not a turn-start hook's 150 ms, so a slow board's answer is read rather than tried again.
-  // The hook ends within its 30 s timeout, so every try is made within the claim's 30 s lease. A give-back the board took has
-  // put the answer back, even when its reply is lost. The error line below goes to the hook's stderr, which the installed hook
-  // worker does not keep. What becomes of the answer when the hook ends with its give-back unanswered: #2084.
+  // An answer claimed after the turn was taken is given back, and nothing is printed: it goes back to the queue for the next
+  // turn once a try is applied within the claim's 30 s lease. A claim left past its lease is never handed out again, so a
+  // give-back that failed is tried again on a new connection until the hook's time runs out, less `keep` (runGiveBack);
+  // giving the same claim back twice changes nothing. Each request may wait the try's whole time for the board, not a
+  // turn-start hook's 150 ms, so a slow board's answer is read rather than tried again. The hook ends within its 30 s timeout,
+  // so every try is sent within the lease. Where a try lands (#2084):
+  // - A running board applies a try it has read even after the hook stopped waiting for it (replyMessage in
+  //   scripts/board-serve.ts): within the lease the answer is queued, even when the reply is lost; past it the try changes
+  //   nothing (releaseMailboxMessage in hooks/hook-messages.ts) and the claim lapses as below.
+  // - A running board that refuses a try (409, or 503 while its store is busy) applies nothing, and the hook tries again.
+  // - With no board running the hook writes the store itself, under the same lease rule.
+  // - When no try is applied (the board could not be reached, or it refused every try), the claim lapses at the end of its
+  //   lease and the answer reads Unsure (HOLDER_LOST), never delivered. An earlier try that was applied keeps the answer queued,
+  //   whatever becomes of the later ones. A board start before the next turn takes it makes a live claim, and an answer handed
+  //   back with its ACK code, read Unsure (BOARD_RESTARTED) (restartMessages in hooks/messaging.ts).
+  // The person learns of a failed give-back from that Unsure card only: the error line below goes to the hook's stderr, which
+  // the installed hook worker does not keep, and a second notice through a board that could not be reached would fail with it.
   const giveBack = async (mailbox: ReturnType<typeof hookMailbox>, keep: number): Promise<void> => {
     const ref = mailbox.lastRef
     if (ref === null) return
