@@ -2132,6 +2132,31 @@ test('a hand-wired Codex home the full record could not take keeps the worker an
   assert.equal(JSON.parse(readFileSync(f.control, 'utf8')).codexUnrecorded, undefined, 'the mark is gone')
 }))
 
+test('a hand-wired Codex home that neither the full record nor the full mark could take keeps the worker and board files after every known home is removed (#2118)', () => fixture(async f => {
+  f.run(f.request('connect'))
+  const homes = (name, command) => Array.from({ length: 64 }, (_, index) => {
+    const file = join(f.home, name, `h${index}`, 'hooks.json')
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: 'command', command: command(index) }] }] } }))
+    return file
+  })
+  const live = Object.fromEntries(homes('live', index => `synthetic-worker-${index}`).map((file, index) => [recordKey(file), [`synthetic-worker-${index}`]]))
+  // 64 other hand-wired homes already fill the mark: each still runs a progress-hook.mjs.
+  const marked = homes('marked', index => `node ./synthetic-${index}/progress-hook.mjs`).map(recordKey)
+  writeFileSync(f.control, JSON.stringify({ ...JSON.parse(readFileSync(f.control, 'utf8')), codexCommands: live, codexUnrecorded: marked }))
+  const { result } = f.run(f.request('connect'))
+  assert.ok(result.problems.some(one => one.key === `writeFailed:${f.config}`), 'the full record could not take the home')
+  assert.equal(JSON.parse(readFileSync(f.control, 'utf8')).codexUnrecorded.length, 64, 'the mark stays within its limit')
+  // Every known home is taken out (by hand, as their removals would leave the state), then the last recorded one is removed.
+  const [lastKey, lastCommands] = Object.entries(live)[0]
+  writeFileSync(f.control, JSON.stringify({ ...JSON.parse(readFileSync(f.control, 'utf8')), codexCommands: { [lastKey]: lastCommands }, codexUnrecorded: undefined }))
+  const removed = f.run(f.request('remove', { dirs: { codex: dirname(lastKey) } }))
+  assert.equal(workersOf(f.config).length, 4, 'the home known nowhere still runs the worker')
+  const folder = dirname(f.progress)
+  assert.ok(existsSync(join(folder, 'progress-hook.mjs')) && existsSync(join(folder, 'agent-board.mjs')), 'the files its hooks run stay')
+  assert.ok(removed.result.problems.some(one => one.key.startsWith('boardRetained:')), 'the retained board is named')
+}))
+
 const unreadableSkip = { skip: process.platform === 'win32' ? 'a test cannot deny a folder read on Windows without changing its access list' : process.getuid?.() === 0 ? 'root ignores the unreadable folder this test needs' : false }
 
 test('a recorded Codex home whose folder cannot be read keeps its entry through a connect and a removal of another home (#2119)', unreadableSkip, () => fixture(async f => {

@@ -207,7 +207,8 @@ configuration or prove native execution.
 The connector knows one Codex home by its real path and, on Windows, in any
 capitalisation, not through a network share or a `subst` drive. A removal keeps
 the worker and board files while any Codex hooks file names `progress-hook.mjs`,
-a person's own hook included, until that hook goes.
+a person's own hook included, until that hook goes, and for good once a Codex
+home was wired when the connector had no room left to record it.
 
 ## Install with npm
 

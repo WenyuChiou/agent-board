@@ -443,7 +443,11 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
       // Wired, but the record has no room for this home: Codex is named as not connected, as before the write, and the
       // home is marked, so a removal keeps the files its hooks run (#2118). A full mark keeps them too.
       const marked = unrecorded().filter(file => connectPath(file, isWin) !== sourceKey)
-      setUnrecorded(marked.length < CODEX_RECORD_LIMIT ? [...marked, sourceKey] : marked)
+      if (marked.length < CODEX_RECORD_LIMIT) setUnrecorded([...marked, sourceKey])
+      else {
+        setUnrecorded(marked)
+        transaction.state.codexUnrecordedLost = true
+      }
       const codexHook = hooks.find(one => one.agent === 'codex' && one.label !== '')!
       mark(codexHook, 'failed')
       failedLabels.add(codexHook.label)
@@ -498,10 +502,11 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
     // that is unreadable or names the worker file, as a person's own hook does, or one written with a Node path the
     // record lost. Only the worker's file name is looked for, in the text and in a decoded -EncodedCommand payload, so a
     // path quoted any way still shows. The check only keeps files; it never makes a command ours. A home wired while the
-    // record was full counts while it still names the worker, and every home does while that mark is full (#2118).
+    // record was full counts while it still names the worker, and every home does while that mark is full or a home went
+    // past it (#2118).
     const marked = unrecorded()
     setUnrecorded(marked)
-    const isCodexLeft = marked.length >= CODEX_RECORD_LIMIT || Object.keys(transaction.state.codexCommands ?? {}).length > 0 || [...marked, codexSource, ...Object.keys(transaction.state.codexCommands ?? {})].some(file => {
+    const isCodexLeft = transaction.state.codexUnrecordedLost === true || marked.length >= CODEX_RECORD_LIMIT || Object.keys(transaction.state.codexCommands ?? {}).length > 0 || [...marked, codexSource, ...Object.keys(transaction.state.codexCommands ?? {})].some(file => {
       if (transaction.gone(file)) return false
       const text = readMaybe(file)
       return text === null || namesWorker(text)
