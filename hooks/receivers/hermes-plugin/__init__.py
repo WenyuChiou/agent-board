@@ -1,17 +1,10 @@
 """Agent Board's plugin for Hermes Agent (#233): an answer typed on the board reaches an open classic CLI session.
 
-While the session is idle the plugin takes the session's next board message through the board script
-(`--mailbox take`) and gives it to Hermes with ctx.inject_message, which an idle classic CLI runs as its next
-input. The text asks the model to start its reply with `ACK <nonce>`; that line in the injected turn's reply
-settles the board's card (`--mailbox ack`). While a turn runs the answer waits: inject_message would put it in
-the CLI's interrupt queue and stop the turn, so the plugin never calls it then. Hermes has no classic CLI in
-its TUI and gateway modes, and there the plugin takes nothing.
-
-The plugin also keeps a live record, live/<process id>.json in its own folder, naming the process and its
-current session, from start to exit, so the board can tell an open CLI from a closed one.
-
-board.json, next to this file, names the board: {"node", "board", "home", "progress"}. Nothing here reads the
-conversation beyond the injected turn's own text and reply.
+While the session is idle the plugin takes its next board message (`--mailbox take`) and gives it to Hermes with
+ctx.inject_message; the `ACK <nonce>` line of that turn's reply settles the card (`--mailbox ack`). While a turn runs
+the answer waits: inject_message would stop the turn. TUI and gateway modes have no classic CLI: nothing is taken. A live
+record, live/<process id>.json, names the process and its session from start to exit. board.json, next to this file,
+names the board: {"node", "board", "home", "progress"}. Nothing beyond the injected turn's text and reply is read.
 """
 import atexit
 import base64
@@ -24,8 +17,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # The board's lease on a claim (MAILBOX_LEASE_MS); a kept claim goes to the session only well inside it.
-LEASE = 30.0
-KEEP_MARGIN = 5.0
+LEASE, KEEP_MARGIN = 30.0, 5.0
 # A deferred take (the board's store was busy) is asked again a quarter-second later, this many times in a row.
 DEFERRED_ASKS = 20
 # Every minute each idle session takes, which keeps its mailbox open and takes a message whose claim ran out.
@@ -34,15 +26,13 @@ TICK = 60.0
 NEVER_STARTED = 600.0
 # An owed ACK is asked again until the board's open limit from its take (OPEN_LIMIT_MS), when the board frees the next answer.
 OPEN_LIMIT = 1800.0
-# The ack codes that are the board's decision (hooks/messaging.ts messageReceipt): asking again cannot change them. Every
-# other code (BOARD_NOT_RUNNING, a busy store or lock, OFFLINE, an older board, and INVALID_ID or INVALID_TEXT, which a
-# damaged record elsewhere in the store also answers) is asked again.
+# The ack codes that are the board's decision (hooks/messaging.ts messageReceipt). Every other code is asked again: BOARD_NOT_RUNNING,
+# a busy store or lock, OFFLINE, an older board, and INVALID_ID or INVALID_TEXT, which a damaged record elsewhere also answers.
 ACK_ENDS = frozenset({'MESSAGE_DISMISSED', 'MESSAGE_EXPIRED', 'TARGET_MISMATCH', 'CLAIM_REQUIRED', 'RECEIPT_CONFLICT', 'ACK_REQUIRED'})
 # Exit waits this long for a take under way: give-back, take and release calls together (5 + 15 + 5 s), with room.
 CLOSE_WAIT = 30.0
 # An end the board did not save is asked again, this many tries in all, this far apart, inside what is left of CLOSE_WAIT.
-END_TRIES = 3
-END_GAP = 1.0
+END_TRIES, END_GAP = 3, 1.0
 
 _logger = logging.getLogger('agent_board')
 
@@ -73,27 +63,19 @@ def board_call(config):
 class Receiver:
     def __init__(self, ctx, call, folder=HERE, clock=time.monotonic, pid=None, log=None):
         self.ctx, self.call, self.clock = ctx, call, clock
-        self.sleep = time.sleep
-        self.close_by = None
+        self.sleep, self.close_by = time.sleep, None
         self.log = log or _logger.warning
         self.lock = threading.RLock()
-        self.session = None
-        self.running = False
+        self.session, self.running = None, False
         self.pending = None   # the injected answer waiting for its turn's ACK
         self.kept = None      # a claim whose give-back failed: {'message', 'session', 'at'}
         self.owed = []        # ACKs the board did not save yet: (pending, line), asked again at each tick
-        self.taking = False
-        self.taker = None
-        self.close_owed = False
+        self.taking, self.taker, self.close_owed = False, None, False
         self.idle = threading.Event()
         self.idle.set()
-        self.again = False
-        self.closed = False
+        self.again = self.closed = False
         self.failing = set()
-        self.watch = None
-        self.mark = None
-        self.asks = 0
-        self.ask_at = None
+        self.watch, self.mark, self.asks, self.ask_at = None, None, 0, None
         self.tick_at = clock() + TICK
         self.pid = os.getpid() if pid is None else pid
         self.record = os.path.join(folder, 'live', '%d.json' % self.pid)
@@ -160,8 +142,7 @@ class Receiver:
         self.deliver()
 
     def settle(self):
-        """Saves the owed ACKs. Saved, or a code in ACK_ENDS (logged once): done. Anything else, no answer included, stays
-        owed for the next tick, until OPEN_LIMIT from its take: then it is dropped, logged once, with nothing sent."""
+        """Saves the owed ACKs: saved or in ACK_ENDS, done; else owed for the next tick until OPEN_LIMIT, then dropped."""
         with self.lock:
             owed = list(self.owed)
         done = []
@@ -220,8 +201,7 @@ class Receiver:
             self.taking, self.taker = True, threading.get_ident()
             self.idle.clear()
         try:
-            # Owed ACKs go first, but hold no take back: the board itself keeps the session's next answer until one
-            # is settled or past its open limit, and a take reopens a mailbox an ACK found gone (OFFLINE).
+            # Owed ACKs first, holding no take back: the board keeps the next answer itself, and a take reopens a gone mailbox.
             self.settle()
             with self.lock:
                 if self.pending is not None and not self.pending['started'] and self.clock() - self.pending['at'] >= NEVER_STARTED:
@@ -241,8 +221,7 @@ class Receiver:
                 self.deliver()
 
     def take(self, session):
-        kept, message = self.kept, None
-        self.kept = None
+        kept, message, self.kept = self.kept, None, None
         if kept is not None and kept['session'] == session and self.holds_kept(kept):
             message = kept['message']
         elif kept is not None and kept['session'] != session:
@@ -280,8 +259,7 @@ class Receiver:
                 self.once('INJECT_REFUSED')
             self.give_back(session, message)
             return
-        # Given first, then marked: a mark that fails leaves the claim to run out on the board (never handed out
-        # again), which beats sending the same answer twice.
+        # Given first, then marked: a failed mark leaves the claim to run out (never handed out again), not a second send.
         accepted = self.call('accept', session, ['--id', message['id'], '--nonce', message['nonce'], '--awaits-ack'])
         if not (isinstance(accepted, dict) and accepted.get('ok') is True):
             self.once('ACCEPT_FAILED')
@@ -305,9 +283,8 @@ class Receiver:
             self.deliver()
 
     def close(self):
-        """At exit: nothing more is injected; a take under way finishes first and gives its claim back, so ending the
-        mailbox cannot strand it; a kept claim goes back; an owed ACK is asked once more; the mailbox ends; the record goes last,
-        and stays when the board did not save the end."""
+        """At exit: nothing more is injected; a take under way finishes first and gives its claim back; a kept claim goes back;
+        an owed ACK is asked once more; the mailbox ends; the record goes last (kept when the end was not saved, for cleanup)."""
         with self.lock:
             if self.closed:
                 return
@@ -322,13 +299,11 @@ class Receiver:
 
     def finish_close(self):
         with self.lock:
-            kept, session = self.kept, self.session
-            self.kept = None
+            kept, session, self.kept = self.kept, self.session, None
         self.settle()
         if kept is not None:
             self.call('release', kept['session'], ['--ref', kept['message']['ref']], 5)
         if session is not None and self.cli() is not None and not self.end(session):
-            # Kept, so the next start's cleanup or the mailbox's expiry ends it.
             self.once('END_FAILED')
             return
         try:
@@ -346,14 +321,12 @@ class Receiver:
             if tries == END_TRIES or self.clock() + END_GAP >= close_by:
                 return False
             self.sleep(END_GAP)
-        return False
 
 
 def register(ctx, folder=HERE, start=True):
     try:
         with open(os.path.join(folder, 'board.json'), encoding='utf8') as file:
-            config = json.load(file)
-        call = board_call(config)
+            call = board_call(json.load(file))
     except (OSError, ValueError, KeyError, TypeError):
         call = lambda *_args, **_kwargs: None
     receiver = Receiver(ctx, call, folder)
