@@ -57,8 +57,9 @@ export type ServeOptions = {
   // The Codex receiver (#318): the Codex session ids the board knows, the Codex program to run (null: none found,
   // so nothing runs). A running turn is never steered (#1409). appSessions: the Codex desktop app conversations, for the
   // receiver that runs their next turn in the background once the app has let go of them (#557); none, no such receiver.
+  // cliSessions: the Codex terminal sessions a background resume may reach, with the ended ones or without (#2037).
   // appHome: the Codex home `--codex-dir` named, where they were found, which those runs read too.
-  codex?: { threads: () => string[]; executable: string | null; unloadMs?: number; clients?: () => Promise<unknown[]>; appSessions?: () => CodexAppSession[]; cliSessions?: () => CodexAppSession[]; appHome?: string }
+  codex?: { threads: () => string[]; executable: string | null; unloadMs?: number; clients?: () => Promise<unknown[]>; appSessions?: () => CodexAppSession[]; cliSessions?: (withEnded: boolean) => CodexAppSession[]; appHome?: string }
   // The OpenClaw terminal receiver (#2039): the sessions the board lists, the OpenClaw program by full path (none: no
   // receiver), the state folder its transcripts are in, and the one to hand its runs when the board was given one.
   openclaw?: { sessions: () => OpenclawSession[]; executable: string | null; home: string; stateDir?: string }
@@ -1600,10 +1601,18 @@ export const startServer = (o: ServeOptions): void => {
     // Preparing a private address can block; inactivity starts once that address is ready.
     lastSeen = Date.now()
     if (o.codex?.executable) {
+      // A Codex terminal session whose window closed (#2037): once the daemon no longer lists its thread, its reply runs in the
+      // background the same way. Only when the board's routes record that surface, so no reply is sent on a route never run live.
+      // An ended row is resumed only with a record of its own; then the daemon connection is kept for it as for an open one,
+      // since only its listing tells that the daemon has let go.
+      const { threads: openThreads, cliSessions } = o.codex
+      const isRecorded = (state: 'idle' | 'ended'): boolean => checkLiveResumeRecord('codex', state, o.routes ?? RECEIVER_ROUTES, SURFACE_IDS.codexCli, 'live').ok
+      const cliList = cliSessions !== undefined && isRecorded('idle') ? () => cliSessions(isRecorded('ended')) : undefined
+      const threads = (): string[] => [...openThreads(), ...(cliList === undefined ? [] : cliList().map(one => one.id))]
       // The address and token stay in this process: the Codex program is given neither.
       // What the receiver reports (UNLOAD_DELAY_UNKNOWN, CLIENTS_UNKNOWN: each once per daemon connection, #1511) goes to the page's
       // log, in the page's language, by its code alone: never a stack or a message's text.
-      codexReceiver = startCodexReceiver({ boardUrl: url, threads: o.codex.threads, executable: o.codex.executable, onError: (error: unknown) => {
+      codexReceiver = startCodexReceiver({ boardUrl: url, threads, executable: o.codex.executable, onError: (error: unknown) => {
         const code = error instanceof Error && /^[A-Z][A-Z0-9_]{0,63}$/.test(error.message) ? error.message : 'CODEX_RECEIVER_ERROR'
         process.stderr.write(`${o.s.codexReceiverReport(code)}\n`)
       }, isTaken: (id: string) => codexCliReceiver?.holds(id) === true, ...(o.codex.clients === undefined ? {} : { clients: o.codex.clients }), ...(o.codex.unloadMs === undefined ? {} : { unloadMs: o.codex.unloadMs, unloadMarginMs: o.codex.unloadMs }) })
@@ -1621,12 +1630,9 @@ export const startServer = (o: ServeOptions): void => {
         })
         process.once('exit', () => codexAppReceiver?.kill())
       }
-      // A Codex terminal session whose window closed (#2037): once the daemon no longer lists its thread, its reply runs in the
-      // background the same way. Only when the board's routes record that surface, so no reply is sent on a route never run live.
-      const cliSessions = o.codex.cliSessions
-      if (cliSessions !== undefined && checkLiveResumeRecord('codex', 'idle', o.routes ?? RECEIVER_ROUTES, SURFACE_IDS.codexCli, 'live').ok) {
+      if (cliList !== undefined) {
         codexCliReceiver = startCodexAppReceiver({
-          boardUrl: url, executable: o.codex.executable, sessions: cliSessions, surface: SURFACE_IDS.codexCli,
+          boardUrl: url, executable: o.codex.executable, sessions: cliList, surface: SURFACE_IDS.codexCli,
           ...(o.codex.appHome === undefined ? {} : { codexHome: o.codex.appHome }),
           stateOf: id => sessionState(o.view(), 'codex', id),
           isTaken: id => isDaemonsThread(codexReceiver, id),
