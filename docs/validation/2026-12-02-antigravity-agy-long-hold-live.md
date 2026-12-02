@@ -1,0 +1,67 @@
+# Antigravity CLI (`agy`): an answer sent long after the turn ended reaches the session with nothing typed (#2045)
+
+Date: 2026-12-02. Part of #2045 (`docs/dev/plan-0.26.0.md`, L6, lines 74-75). Board built from this branch, on 1bf341fd.
+
+## What changed
+
+The 30 s turn-end hold (`StopWait`, #1841) let an answer in only while the hold ran, and only while a board page was seen; an
+answer sent later waited for the person's next turn. The new hold, `StopHold`, is agy's second `Stop` command with a four-hour
+hook timeout, as Grok Build's hold (#1404). It holds while a board runs, with or without a page open, and hands over the
+answer the moment it is sent. It ends at once, claiming nothing, when the person presses Esc or Ctrl+C, sends text with alt+m
+(#2081's log check), types anything and presses Enter, or quits agy. It does not start while text the person sent as the model
+wrote still waits in agy, so their text runs first. `StopWait` stays for configs written before; setup writes `StopHold`.
+
+## Host
+
+- Windows 11, Node 24.14.0, Antigravity CLI (`agy`) 1.5.22, interactive TUI, model in auto mode.
+- An isolated throwaway test home (`HOME`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `XDG_CONFIG_HOME`, `XDG_RUNTIME_DIR` in a
+  temporary folder), hooks installed with this branch's `scripts/setup-agent.mjs --agent antigravity --apply`: the second
+  `Stop` entry reads `--hook-event StopHold` with `timeout: 14400`.
+- agy ran in a pseudo console driven by a small script that typed a synthetic prompt (`Do not run any command or tool. Ask me
+  this one question and nothing else: Blue or green?`) and then waited, or typed the key under test.
+- A script stood in for the board's page without marking it visible (`GET /api/board` with no `x-board-visible` header, about
+  every 0.4 s): it wrote down the card's line, the board's live holds and the answer's status, and sent the answer `Blue`
+  through the board's own `POST /api/act`. No page was ever seen by the board.
+- agy's own log (`cli.log`) and the console output were copied after each case.
+
+## Run
+
+Times are seconds from the moment the stand-in first saw the hold on the board, to within about 0.4 s.
+
+| Case | What the person did | The card | Hold ended | The board's answer |
+|---|---|---|---|---|
+| late, 120 s | nothing | `now` from the hold's start to the answer | handed the answer over at 122.5 s | **delivered** (`accepted` 2.3 s after the send, `acknowledged` 17.9 s after it); agy went on in the same turn: "…chose Blue." |
+| late, 660 s | nothing | `now` from the hold's start to the answer (284 looks, every one answered) | handed the answer over at 662.1 s | **delivered** (`accepted` 2.1 s after the send, `acknowledged` 13.8 s after it); agy went on in the same turn: "…chose Blue." |
+| Enter | 5 s into the hold, typed `Reply with only the word six.` and pressed Enter | `now`, then `nextTurn` | within 0.6 s of Enter (agy's `Auto-flush` line), claiming nothing; the person's text ran | sent 3.3 s after Enter: **queued**, then taken at the end of the person's own turn (`accepted` 35 s later), with nothing more typed |
+| queued | typed and sent `Reply with only the word six.` while the model still wrote its question | `nextTurn` throughout | the hold never started | the person's queued text ran (`Auto-flush`); the stand-in's send 20 s after the question showed got `409 Conflict` from the board (its reason was not recorded) |
+
+The two late rows and the queued row ran on the branch's final logic, with a temporary trace that only wrote each look's
+result to a file. In both late runs agy folded its write-ahead log 26 s into the hold (below), and the hold watched on. The
+Enter row ran on an earlier build of the branch; the changes after it (below) do not touch the Enter path.
+
+Result: **PASS**. Answers sent 2 and 11 minutes after the hold started reached the agy session with nothing typed in agy,
+and the hold never kept the person's own text waiting.
+
+## What the live runs found on the way
+
+Each was fixed on this branch before the run above and is pinned by a test in `tests/antigravity-stop-route.test.mjs`.
+
+- **No page, no hold.** The board's `/api/ping` answers `pageAgo: null` when no page has loaded yet; the first build read that
+  as no board and never started the long hold. The hold now needs only a board that answers.
+- **agy folds its write-ahead log.** About 26 s into a quiet hold, with no key pressed, agy folded the conversation's `.db-wal`
+  into its database (the `.db-wal` went or shrank and the database grew). The short hold reads any database change as the turn
+  taken; the long hold watches on from such a fold and still ends on any other change.
+- **Queued text.** Text sent with Enter while the model writes waits in agy until the `Stop` hooks end; agy logs
+  `HandleUserInput called with text:` for it and `Auto-flush: sending …` or `Forwarding … user message …` when it passes it on.
+  The first build held over such text, so it would have waited for hours. The long hold now does not start while agy's log
+  shows text not yet passed on.
+- **A slow first look.** On one run the board registered the hold but answered its first look after more than 250 ms, so the
+  hold ended at once. The long hold's looks now wait up to 1 s while more than a minute is left, and the hold ends on the third
+  look in a row the board does not answer.
+
+## Not covered
+
+- Esc, Ctrl+C and alt+m during the long hold were not rerun live: they end it through the same log check as the 30 s hold,
+  checked live in `2026-11-30-antigravity-agy-hold-cancel-live.md`, and the tests cover them for `StopHold`.
+- A board restarted during the hold, agy killed during the hold, and a hold left to its full four hours.
+- The editor and the desktop app never hold; their routes did not change.
