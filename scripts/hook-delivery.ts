@@ -617,6 +617,14 @@ export const deliverAntigravityStopWait = async (
     if (releaseError !== null) reportMailbox(mailbox, releaseError, false)
   }
 
+  // The long hold hands an answer over only to an agy whose processes it read and found alive, whose log it can watch, with no
+  // text the person sent as the model wrote still waiting in agy, and no key pressed since the watch started (while the
+  // process read took its seconds, say). Each is checked before the first claim, so such a turn claims nothing, and again
+  // after it, the queue first and the log and processes last, so text sent while the claim was on its way is seen too.
+  const isLongBlocked = (): boolean => agyPids === null || logWatch === null
+    || antigravityLogHasQueuedInput(raw.transcriptPath, home, session) !== false || logWatch() !== false || isAgyGone()
+  if (isLong && isLongBlocked()) return false
+
   let immediateBox: ReturnType<typeof hookMailbox> | undefined
   let immediate = null
   let immediateError: string | null = null
@@ -630,11 +638,9 @@ export const deliverAntigravityStopWait = async (
   if (immediate !== null && immediateBox !== undefined) {
     // An answer queued before the turn ended, claimed as the person took the turn, or when agy's log can no longer say: it
     // waits for the next turn, and the hold, not started, has nothing to say after the give-back. With no log there at all,
-    // the answer is handed over as before. The long hold hands it over only to an agy whose processes it read and found
-    // alive, with no text the person sent as the model wrote still waiting in agy; otherwise their text runs first, or agy
-    // may be gone, and the answer goes in at the next turn.
-    if (logWatch !== null && logWatch() !== false || isAgyGone()
-      || isLong && (agyPids === null || antigravityLogHasQueuedInput(raw.transcriptPath, home, session) !== false)) {
+    // the answer is handed over as before. The long hold checks again as above; otherwise the person's text runs first, or
+    // agy may be gone, and the answer goes in at the next turn.
+    if (isLong ? isLongBlocked() : logWatch !== null && logWatch() !== false) {
       await giveBack(immediateBox, 0)
       return false
     }
