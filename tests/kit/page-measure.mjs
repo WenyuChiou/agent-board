@@ -19,6 +19,9 @@ const repository = fileURLToPath(new URL('../..', import.meta.url))
 // The board script a commit shipped, read from git: its entry joins the LINES of its parts.
 export const boardScriptAt = async ref => {
   const git = path => execFileSync('git', ['show', `${ref}:${path}`], { cwd: repository, maxBuffer: 64 * 1024 * 1024 })
+  try { execFileSync('git', ['rev-parse', '-q', '--verify', `${ref}^{commit}`], { cwd: repository, stdio: 'ignore' }) } catch {
+    throw new Error(`The commit ${ref} is not here: fetch the full history (git fetch --unshallow) and run again`)
+  }
   const folder = mkdtempSync(join(tmpdir(), 'agent-board-kit-ref-'))
   try {
     const entry = git('hooks/board-script.ts').toString('utf8')

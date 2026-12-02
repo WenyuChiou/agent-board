@@ -18,8 +18,12 @@ const repository = fileURLToPath(new URL('../..', import.meta.url))
 const git = (...args) => execFileSync('git', args, { cwd: repository, maxBuffer: 64 * 1024 * 1024 })
 
 // The files of the release, as the tag holds them.
-const releaseFiles = folder => {
-  const tag = `agent-board--v${VERSION}`
+const releaseFiles = (folder, version) => {
+  const tag = `agent-board--v${version}`
+  // A missing tag fails here, by name: nothing is skipped and no other release stands in for it.
+  try { git('rev-parse', '-q', '--verify', `refs/tags/${tag}`) } catch {
+    throw new Error(`The tag ${tag} is not here: fetch the tags (git fetch --tags) and run again`)
+  }
   const names = git('ls-tree', '-r', '--name-only', tag, 'package.json', 'bin', 'scripts', 'hooks').toString('utf8').split('\n').filter(Boolean)
   for (const name of names) {
     mkdirSync(dirname(join(folder, name)), { recursive: true })
@@ -39,11 +43,11 @@ export const isBoardOf = (text, version = VERSION) => {
 }
 
 // Sets up 0.25.1 in a new world and returns it with the installed board's path. The caller closes the world.
-export const home0251 = async ({ agent = 'codex', lang = 'en' } = {}) => {
+export const home0251 = async ({ agent = 'codex', lang = 'en', version = VERSION } = {}) => {
   const world = makeWorld({ lang })
   const release = mkdtempSync(join(tmpdir(), 'agent-board-kit-0251-'))
   try {
-    releaseFiles(release)
+    releaseFiles(release, version)
     const args = [join(release, 'scripts', 'setup-agent.mjs'), '--home', world.home, '--agent', agent, '--codex-dir', world.env.CODEX_HOME, '--progress-file', world.path, '--lang', lang, '--json']
     const setup = async extra => {
       const result = await runProcess(process.execPath, [...args, ...extra], { env: world.env, cwd: world.root })
@@ -56,7 +60,7 @@ export const home0251 = async ({ agent = 'codex', lang = 'en' } = {}) => {
     assert.ok(planned.length > 0 && planned.every(file => isInside(world.root, file)), 'The 0.25.1 setup would write outside its world')
     assert.equal((await setup(['--apply'])).applied, true)
     const board = join(world.home, '.agent-board', 'agent-board.mjs')
-    assert.ok(isBoardOf(readFileSync(board, 'utf8')), 'The installed board is not the released 0.25.1 board')
+    assert.ok(isBoardOf(readFileSync(board, 'utf8'), version), `The installed board is not the released ${version} board`)
     return { world, board, files: planned }
   } catch (error) {
     await world.close()

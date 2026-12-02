@@ -48,6 +48,9 @@ test('a 0.25.1 home is built from the released fixture', async () => {
     assert.ok(isBoardOf(installed, '0.25.1'), 'the board is the one released as 0.25.1')
     assert.ok(!isBoardOf(installed, '0.25.0'))
   } finally { await world.close() }
+  // A checkout without the release's tag fails by name; it is not skipped.
+  await assert.rejects(home0251({ version: '0.0.0' }), /The tag agent-board--v0\.0\.0 is not here/)
+  await assert.rejects(boardScriptAt('0000000000000000000000000000000000000000'), /is not here/)
 })
 
 test('the stand-in browser counts launches and windows', async () => {
