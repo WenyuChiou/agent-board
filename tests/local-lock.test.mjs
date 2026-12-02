@@ -345,7 +345,7 @@ test('a lock left as NUL bytes by a machine reset is recovered once it is older 
 
 test('an old lock whose owner record cannot be read is recovered whatever the record holds (#2134)', async () => fixture(async ({ lock }) => {
   const gone = exitedPid()
-  const records = ['', NUL_RECORD, '{"version":1,"pid":', '{bad', 'null', '7', JSON.stringify({ version: 1, pid: 0, token: 'a'.repeat(32) }), JSON.stringify({ version: 2, token: 'a'.repeat(32) }), JSON.stringify({ version: 2, pid: gone, token: 'synthetic' }), JSON.stringify({ version: 2, pid: 2 ** 40, token: 'synthetic' })]
+  const records = ['', NUL_RECORD, '{"version":1,"pid":', '{bad', 'null', '7', JSON.stringify({ version: 1, pid: 0, token: 'a'.repeat(32) }), JSON.stringify({ version: 2, token: 'a'.repeat(32) }), JSON.stringify({ version: 2, pid: gone, token: 'synthetic' }), JSON.stringify({ version: 2, pid: 2 ** 40, token: 'synthetic' }), JSON.stringify({ version: 1, pid: 2 ** 31, token: 'a'.repeat(32) })]
   for (const record of records) {
     writeFileSync(lock, record)
     utimesSync(lock, new Date(0), new Date(0))
