@@ -1,0 +1,156 @@
+// What a board does with one progress.md (#2140): the bytes and time of /api/board, and what the page draws in a
+// headless Chromium (elements, visible characters, the default view, corner radii and font sizes). The board runs in
+// an isolated world of its own; the browser gets a new profile folder and is closed afterwards.
+//   node tests/kit/page-measure.mjs --preset huge [--ref <commit>]
+import { execFileSync, spawn } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { performance } from 'node:perf_hooks'
+import { setTimeout as pause } from 'node:timers/promises'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { BOARD_SCRIPT } from '../../hooks/board-script.ts'
+import { makeWorld } from '../e2e/lib/world.mjs'
+import { serve } from '../e2e/lib/surfaces.mjs'
+import { heavyProgress } from './heavy-progress.mjs'
+
+const repository = fileURLToPath(new URL('../..', import.meta.url))
+
+// The board script a commit shipped, read from git: its entry joins the LINES of its parts.
+export const boardScriptAt = async ref => {
+  const git = path => execFileSync('git', ['show', `${ref}:${path}`], { cwd: repository, maxBuffer: 64 * 1024 * 1024 })
+  const folder = mkdtempSync(join(tmpdir(), 'agent-board-kit-ref-'))
+  try {
+    const entry = git('hooks/board-script.ts').toString('utf8')
+    mkdirSync(join(folder, 'hooks'))
+    writeFileSync(join(folder, 'package.json'), '{"type":"module"}')
+    writeFileSync(join(folder, 'hooks', 'board-script.ts'), entry)
+    for (const [, name] of entry.matchAll(/from '\.\/([\w.-]+\.ts)'/g)) writeFileSync(join(folder, 'hooks', name), git(`hooks/${name}`))
+    return (await import(pathToFileURL(join(folder, 'hooks', 'board-script.ts')).href)).BOARD_SCRIPT
+  } finally { rmSync(folder, { recursive: true, force: true }) }
+}
+
+// Puts another release's board script in a world, with the same guard on opening a window that makeWorld gives this one.
+const useScript = (world, script) => {
+  if (script === BOARD_SCRIPT) return
+  const head = readFileSync(world.script, 'utf8').split('\n', 1)[0]
+  writeFileSync(world.script, `${head}\n${script.replace(/openInBrowser\(([^,]+),/g, '((target, done) => done(false))($1,')}`)
+}
+
+export const browserPath = () => {
+  const windows = [process.env['ProgramFiles(x86)'], process.env.ProgramFiles].filter(Boolean)
+    .flatMap(root => [join(root, 'Microsoft', 'Edge', 'Application', 'msedge.exe'), join(root, 'Google', 'Chrome', 'Application', 'chrome.exe')])
+  const known = [process.env.AGENT_BOARD_KIT_BROWSER, ...windows, '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser',
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome']
+  return known.find(path => path && existsSync(path))
+}
+
+// Reads the page as it is drawn. Visible characters are the body's innerText, which leaves out what CSS hides.
+const READ_PAGE = `(() => {
+  const all = [...document.getElementsByTagName('*')]
+  const shown = all.filter(one => one.getClientRects().length > 0)
+  const values = pick => [...new Set(shown.map(one => pick(getComputedStyle(one))))].sort()
+  return {
+    elements: all.length,
+    visibleChars: document.body.innerText.length,
+    defaultView: [...document.querySelectorAll('[aria-current],[aria-selected="true"],[aria-pressed="true"]')].map(one => one.textContent.trim().slice(0, 40)),
+    radii: values(style => style.borderTopLeftRadius),
+    fontSizes: values(style => style.fontSize),
+  }
+})()`
+
+// Opens `url` in a headless Chromium with a profile of its own, waits until the drawn page stops changing, reads it and
+// closes the browser.
+export const readInBrowser = async (url, { executable = browserPath(), limitMs = 90_000, pollMs = 400 } = {}) => {
+  if (!executable) throw new Error('No Chromium browser found: set AGENT_BOARD_KIT_BROWSER to one')
+  const profile = mkdtempSync(join(tmpdir(), 'agent-board-kit-browser-'))
+  const args = ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-gpu', '--window-size=1280,800', '--lang=en-US', 'about:blank']
+  if (process.platform === 'linux') args.unshift('--no-sandbox')
+  const child = spawn(executable, args, { stdio: 'ignore' })
+  let socket
+  const exited = new Promise(done => { child.once('exit', done); child.once('error', done) })
+  const until = Date.now() + limitMs
+  const waitFor = async (what, probe) => {
+    for (;;) {
+      const value = await probe()
+      if (value !== undefined) return value
+      if (Date.now() > until || child.exitCode !== null) throw new Error(`The headless browser gave no ${what}`)
+      await pause(100)
+    }
+  }
+  try {
+    const port = await waitFor('debugging port', () => {
+      try { return Number(readFileSync(join(profile, 'DevToolsActivePort'), 'utf8').split('\n')[0]) || undefined } catch { return undefined }
+    })
+    const target = await waitFor('page', async () => (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find(one => one.type === 'page'))
+    socket = new WebSocket(target.webSocketDebuggerUrl)
+    await new Promise((done, failed) => { socket.onopen = done; socket.onerror = () => failed(new Error('The headless browser refused the connection')) })
+    let last = 0
+    const waiting = new Map()
+    socket.onmessage = event => {
+      const message = JSON.parse(event.data)
+      waiting.get(message.id)?.(message)
+      waiting.delete(message.id)
+    }
+    const send = (method, params) => new Promise(done => {
+      const id = ++last
+      waiting.set(id, done)
+      socket.send(JSON.stringify({ id, method, params }))
+    })
+    const navigated = performance.now()
+    await send('Page.navigate', { url })
+    let before = '', same = 0, firstDrawn
+    const read = await waitFor('drawn page', async () => {
+      await pause(pollMs)
+      const value = (await send('Runtime.evaluate', { expression: READ_PAGE, returnByValue: true })).result?.result?.value
+      if (!value) return undefined
+      if (value.elements > 200) firstDrawn ??= Math.round(performance.now() - navigated)
+      const now = `${value.elements} ${value.visibleChars}`
+      // Drawn: more than the page's own frame, and unchanged over three reads.
+      same = now === before ? same + 1 : 0
+      before = now
+      return same >= 3 && value.elements > 200 ? { ...value, firstDrawnMs: firstDrawn } : undefined
+    })
+    return read
+  } finally {
+    socket?.close()
+    child.kill()
+    await exited
+    rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  }
+}
+
+// The measures of one progress.md text under one board script. `text` is a function of the world's time, so ages on the
+// board stay the same whenever the measure runs.
+export const measurePage = async ({ text, script = BOARD_SCRIPT, isDrawn = true, requests = 3 }) => {
+  const world = makeWorld()
+  try {
+    useScript(world, script)
+    writeFileSync(world.path, text(world.now))
+    const server = await serve.start(world, [], { lifetimeMs: 180_000 })
+    try {
+      const times = []
+      let apiBytes = 0
+      for (let n = 0; n < requests; n++) {
+        const began = performance.now()
+        const answer = await server.get('/api/board')
+        times.push(Math.round(performance.now() - began))
+        if (answer.status !== 200) throw new Error(`/api/board answered ${answer.status}`)
+        apiBytes = Buffer.byteLength(answer.body, 'utf8')
+      }
+      return { apiBytes, apiMs: times, ...(isDrawn ? await readInBrowser(server.url) : {}) }
+    } finally { await server.stop() }
+  } finally { await world.close() }
+}
+
+const argument = name => {
+  const at = process.argv.indexOf(name)
+  return at < 0 ? undefined : process.argv[at + 1]
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  const preset = argument('--preset') ?? 'huge'
+  const ref = argument('--ref')
+  const measures = await measurePage({ text: now => heavyProgress(preset, { now }), ...(ref ? { script: await boardScriptAt(ref) } : {}) })
+  process.stdout.write(`${JSON.stringify({ preset, ref: ref ?? 'this tree', ...measures })}\n`)
+}

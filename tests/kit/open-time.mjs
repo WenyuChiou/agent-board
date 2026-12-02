@@ -1,0 +1,71 @@
+// How long `--serve` takes (#2140): to its first terminal line, to starting a browser, and to the first drawn page,
+// cold (no board running) and warm (one running). The browser is the stand-in of open-count.mjs; the draw time is the
+// launch time plus what a headless Chromium takes from opening that address to the first drawn page.
+//   node tests/kit/open-time.mjs --preset heavy|huge [--runs 5]
+import { spawn } from 'node:child_process'
+import { writeFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { makeWorld } from '../e2e/lib/world.mjs'
+import { serve } from '../e2e/lib/surfaces.mjs'
+import { heavyProgress } from './heavy-progress.mjs'
+import { standIn } from './open-count.mjs'
+import { browserPath, readInBrowser } from './page-measure.mjs'
+
+const since = began => Number(process.hrtime.bigint() - began) / 1e6
+
+// One `--serve` run: ms to the first line it prints and to the browser start it asks for.
+const timedRun = (world, opened) => new Promise((done, failed) => {
+  const before = opened.read().lines.length
+  const began = process.hrtime.bigint()
+  const child = spawn(process.execPath, [world.script, '--serve'], { env: world.env, cwd: world.root, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+  let firstLineMs, errors = ''
+  child.stdout.on('data', () => { firstLineMs ??= since(began) })
+  child.stderr.on('data', chunk => { errors += chunk })
+  const timer = setTimeout(() => child.kill(), 60_000)
+  child.once('error', failed)
+  child.once('close', code => {
+    clearTimeout(timer)
+    const launch = opened.read().lines.slice(before).find(one => one.kind === 'launch')
+    if (code !== 0 || firstLineMs === undefined) return failed(new Error(`--serve exited ${code}: ${errors}`))
+    // A run that finds its page open starts no browser: it has no launch or draw time.
+    done({ firstLineMs: Math.round(firstLineMs), launches: launch ? 1 : 0, ...(launch ? { launchMs: Math.round(Number(BigInt(launch.at) - began) / 1e6), target: launch.target } : {}) })
+  })
+})
+
+export const openTimes = async (preset, { isDrawn = Boolean(browserPath()) } = {}) => {
+  const world = makeWorld()
+  try {
+    const opened = standIn(world)
+    writeFileSync(world.path, heavyProgress(preset, { now: world.now }))
+    const measure = async () => {
+      const { target, ...times } = await timedRun(world, opened)
+      if (!isDrawn || !target) return times
+      const page = await readInBrowser(target, { pollMs: 50 })
+      return { ...times, drawMs: times.launchMs + page.firstDrawnMs }
+    }
+    const cold = await measure()
+    // Joins the board the first run started, so that it is stopped with the world.
+    const server = await serve.start(world)
+    try {
+      return { cold, warm: await measure() }
+    } finally { await server.stop() }
+  } finally { await world.close() }
+}
+
+const median = values => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)]
+// firstLineMs reads as first_line_ms in the printed line.
+const snake = key => key.replace(/[A-Z]/g, letter => `_${letter.toLowerCase()}`)
+const argument = name => {
+  const at = process.argv.indexOf(name)
+  return at < 0 ? undefined : process.argv[at + 1]
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  const preset = argument('--preset') ?? 'huge'
+  const runs = Number(argument('--runs') ?? 5)
+  const all = []
+  for (let n = 0; n < runs; n++) all.push(await openTimes(preset))
+  const line = ['cold', 'warm'].flatMap(kind => Object.keys(all[0][kind]).map(key => `${kind}_${snake(key)}=${median(all.map(one => one[kind][key]))}`))
+  process.stdout.write(`kit ${preset} median of ${runs}: ${line.join(' ')}
+`)
+}

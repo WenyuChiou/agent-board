@@ -1,0 +1,79 @@
+// The life-cycle kit in tests/kit (#2140), on which the 0.26.0 fixes measure what they change. All data is made up.
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
+import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { parseProgress } from '../hooks/parse.ts'
+import { KIT_BASELINE_REF, KIT_OWNER_HUGE, KIT_TOLERANCE } from './e2e/lib/budget.mjs'
+import { run, serve } from './e2e/lib/surfaces.mjs'
+import { makeWorld } from './e2e/lib/world.mjs'
+import { heavyProgress } from './kit/heavy-progress.mjs'
+import { home0251, isBoardOf } from './kit/home-0251.mjs'
+import { standIn } from './kit/open-count.mjs'
+import { boardScriptAt, measurePage } from './kit/page-measure.mjs'
+
+const generator = fileURLToPath(new URL('./kit/heavy-progress.mjs', import.meta.url))
+
+test('the huge preset is byte-identical on two runs', () => {
+  // Two processes, so nothing kept in one run's memory can make the next one match.
+  const once = () => {
+    const result = spawnSync(process.execPath, [generator, '--preset', 'huge'], { maxBuffer: 8 * 1024 * 1024 })
+    assert.equal(result.status, 0, String(result.stderr))
+    return result.stdout
+  }
+  const first = once()
+  assert.ok(first.equals(once()), 'two runs differ')
+  assert.ok(Math.abs(first.length - 1_500_000) <= 15_000, `${first.length} bytes`)
+  const text = first.toString('utf8')
+  const rows = text.match(/^<!-- auto session=\S+ agent=codex state=ended /gm) ?? []
+  assert.equal(rows.length, 296)
+  const blockSessions = new Set([...text.matchAll(/^<!-- auto session=(\S+) /gm)].map(match => match[1]))
+  const trailers = [...text.matchAll(/^### .* <!-- session=(\S+) -->$/gm)].map(match => match[1])
+  assert.equal(trailers.length, 74)
+  assert.deepEqual(trailers.filter(session => blockSessions.has(session)), [])
+  const tasks = parseProgress(text).flatMap(project => project.tasks)
+  assert.equal(tasks.length, 371)
+  const noted = tasks.filter(task => task.title === 'Long notes')
+  assert.equal(noted.length, 1)
+  assert.equal(noted[0].steps.filter(step => step.status === 'waiting').length, 3)
+  const noteBytes = Buffer.byteLength(text.slice(text.indexOf('### Long notes\n')).split('\n- [?]')[0], 'utf8')
+  assert.ok(Math.abs(noteBytes - 191 * 1024) <= 2048, `${noteBytes} bytes of notes`)
+})
+
+test('a 0.25.1 home is built from the released fixture', async () => {
+  const { world, board } = await home0251()
+  try {
+    const installed = readFileSync(board, 'utf8')
+    assert.ok(isBoardOf(installed, '0.25.1'), 'the board is the one released as 0.25.1')
+    assert.ok(!isBoardOf(installed, '0.25.0'))
+  } finally { await world.close() }
+})
+
+test('the stand-in browser counts launches and windows', async () => {
+  for (const fails of [false, true]) {
+    const world = makeWorld()
+    try {
+      const opened = standIn(world, { fails })
+      const first = await run(world, ['--serve'])
+      assert.equal(first.status, 0, first.stderr)
+      // Joins the board that run started, so that the world stops it.
+      const server = await serve.start(world)
+      await server.stop()
+      const { launches, windows } = opened.read()
+      if (fails) {
+        assert.ok(launches >= 1, `launches=${launches}`)
+        assert.equal(windows, 0)
+      } else assert.deepEqual({ launches, windows }, { launches: 1, windows: 1 })
+    } finally { await world.close() }
+  }
+})
+
+test('measures of huge on main are within 20% of the owner\'s numbers', async t => {
+  const script = await boardScriptAt(KIT_BASELINE_REF)
+  const measured = await measurePage({ text: now => heavyProgress('huge', { now }), script })
+  t.diagnostic(`kit huge on ${KIT_BASELINE_REF.slice(0, 8)}: ${JSON.stringify(measured)}`)
+  for (const [name, owner] of Object.entries(KIT_OWNER_HUGE)) {
+    assert.ok(Math.abs(measured[name] - owner) <= owner * KIT_TOLERANCE, `${name}=${measured[name]}, owner ${owner}`)
+  }
+})
