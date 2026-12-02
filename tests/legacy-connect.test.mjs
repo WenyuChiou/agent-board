@@ -2133,6 +2133,29 @@ test('a recorded Codex home whose folder cannot be read keeps its entry through 
   }
 }))
 
+test('a Codex home whose folder cannot be read keeps its own entry and the files its hooks run through its connect and its removal (#2119)', unreadableSkip, () => fixture(async f => {
+  const parent = join(f.home, 'locked'), homeA = join(parent, 'codex-a'), configA = join(homeA, 'hooks.json')
+  mkdirSync(homeA, { recursive: true })
+  writeFileSync(configA, JSON.stringify(f.foreign))
+  const dirs = { codex: homeA }
+  f.run(f.request('connect', { dirs }))
+  const keyA = recordKey(configA)
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(f.control, 'utf8')).codexCommands), [keyA], 'the home is recorded')
+  const folder = dirname(f.progress)
+  chmodSync(parent, 0o000)
+  try {
+    f.run(f.request('connect', { dirs }))
+    assert.deepEqual(Object.keys(JSON.parse(readFileSync(f.control, 'utf8')).codexCommands), [keyA], 'a connect keeps its entry')
+    const { result } = f.run(f.request('remove', { dirs }))
+    assert.deepEqual(Object.keys(JSON.parse(readFileSync(f.control, 'utf8')).codexCommands ?? {}), [keyA], 'a removal keeps its entry')
+    assert.ok(existsSync(join(folder, 'progress-hook.mjs')) && existsSync(join(folder, 'agent-board.mjs')), 'the files its hooks run stay')
+    assert.ok(result.problems.some(one => one.key.startsWith('boardRetained:')), 'the retained board is named')
+  } finally {
+    chmodSync(parent, 0o755)
+  }
+  assert.equal(workersOf(configA).length, 4, 'its hooks still run the worker')
+}))
+
 test('a recorded worker copied under another Codex event by hand is still taken out after a reconnect with another Node and a removal with a third (#2120)', () => fixture(async f => {
   f.run(f.request('connect'))
   const config = JSON.parse(readFileSync(f.config, 'utf8'))

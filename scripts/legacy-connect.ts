@@ -427,9 +427,11 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
       warn(`writeFailed:${codexHook.file}`, { message: 'connectFailed', args: [codexHook.label, codexHook.file] })
     }
   } else if (recorded !== undefined) {
+    // Only a file known to be gone clears its entry; one behind a folder that denies access keeps it (#2119).
+    const isGone = transaction.gone(codexSource)
     let text: string | null = null
-    if (existsSync(codexSource)) try { text = readLocal(codexSource) } catch {}
-    const held = existsSync(codexSource) ? stillHeld(text, [...new Set([...recorded, ...written])]) : []
+    if (!isGone) try { text = readLocal(codexSource) } catch {}
+    const held = isGone ? [] : stillHeld(text, [...new Set([...recorded, ...written])])
     if (held?.length === 0) setRecord(null)
   }
   if (transaction.state.codexCommands !== undefined && Object.keys(transaction.state.codexCommands).length === 0) delete transaction.state.codexCommands
@@ -481,7 +483,7 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
       return texts.some(one => (isWin ? one.toLowerCase() : one).includes(HOOK_WORKER))
     }
     const isCodexLeft = Object.keys(transaction.state.codexCommands ?? {}).length > 0 || [codexSource, ...Object.keys(transaction.state.codexCommands ?? {})].some(file => {
-      if (!existsSync(file)) return false
+      if (transaction.gone(file)) return false
       const text = readMaybe(file)
       return text === null || namesWorker(text)
     })
