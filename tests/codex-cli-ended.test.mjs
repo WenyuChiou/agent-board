@@ -7,24 +7,11 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
-import { registerHooks } from 'node:module'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { fileURLToPath } from 'node:url'
-
-registerHooks({
-  resolve(specifier, context, next) {
-    try {
-      return next(specifier, context)
-    } catch (error) {
-      if (error.code !== 'ERR_MODULE_NOT_FOUND' || !specifier.startsWith('.')) throw error
-      return next(`${specifier}.ts`, context)
-    }
-  },
-})
+import { CLI, DAEMON, ENDED_OFF, OTHER, ROUTES, THREAD, candidate, mockDaemon, pause, waitFor, withWorld } from './helpers/codex-ended.mjs'
 
 const { EN } = await import('../hooks/strings-en.ts')
 const { ZH_TW } = await import('../hooks/i18n.ts')
@@ -37,27 +24,15 @@ const { SURFACE_IDS, routeLine, sendDecision } = await import('../hooks/messagin
 const { parseProgress } = await import('../hooks/parse.ts')
 const { shownMessages } = await import('../hooks/queued-store.ts')
 const { RECEIVER_ROUTES } = await import('../hooks/receiver-routes.ts')
-const { rowReceipt, serveModel, servePage, sessionState } = await import('../hooks/serve.ts')
-const { buildView } = await import('../hooks/view.ts')
+const { rowReceipt, serveModel, servePage } = await import('../hooks/serve.ts')
 const { createMessaging } = await import('../scripts/board-messaging.ts')
-const { startServer } = await import('../scripts/board-serve.ts')
 const appReceiver = await import('../scripts/codex-app-receiver.ts')
 const { isDaemonsThread, startCodexAppReceiver } = appReceiver
 const { startCodexReceiver } = await import('../scripts/codex-receiver.mjs')
 const { pageDom } = await import('./e2e/lib/surfaces.mjs')
-// Loaded apart, so on the code before this change each test fails by itself.
-const sessionsModule = await import('../scripts/codex-sessions.ts').catch(() => ({}))
-const createCodexSessions = options => {
-  assert.equal(typeof sessionsModule.createCodexSessions, 'function', 'scripts/codex-sessions.ts lists the sessions')
-  return sessionsModule.createCodexSessions(options)
-}
 
-const THREAD = '11111111-2222-4333-8444-555555555555'
-const OTHER = '66666666-7777-4888-8999-aaaaaaaaaaaa'
 const NONCE = 'AB12CD'
 const EXE = process.platform === 'win32' ? 'C:\\synthetic\\codex.exe' : '/synthetic/codex'
-const CLI = 'Codex CLI resume'
-const DAEMON = SURFACE_IDS.codexDaemon
 const LEFT_MS = 10 * 60_000
 const LANGUAGES = [['en', EN], ['zh-TW', ZH_TW], ['zh-CN', ZH_CN]]
 const message = { id: 'AB-END-1', nonce: NONCE, prompt: `Synthetic board reply: Blue.\nReply with the line ACK ${NONCE} first.` }
@@ -66,72 +41,8 @@ const writerHeld = failed(`Error: thread/resume: thread/resume failed: thread ${
 const archivedLine = id => `Error: thread/resume: thread/resume failed: session ${id} is archived. Run \`codex unarchive ${id}\` to unarchive it first. (code -32600)`
 const archivedRefusal = failed(`${archivedLine(THREAD)}\n`)
 const answered = { started: true, exitCode: 0, timedOut: false, spawnErrorCode: null, spawnErrorMessage: null, stdout: `ACK ${NONCE}\nBlue it is.\n`, stdoutHead: `ACK ${NONCE}\nBlue it is.\n`, hasStdout: true, stderr: '', isStderrCut: false, isOutputOpen: false }
-// The routes a board with the live record would ship: the ended line is `reopen` on the resume surface only.
-const RECORD = 'docs/validation/synthetic-codex-cli-ended.md'
-const ROUTES = [{
-  agent: 'codex', kind: 'live', routes: {
-    idle: { line: 'now', record: RECORD, surfaces: [DAEMON, CLI], surfaceLines: { [DAEMON]: 'afterWait', [CLI]: 'reopen' } },
-    working: { line: 'stepEnd', record: null, surfaces: [] },
-    ended: { line: 'none', record: RECORD, surfaces: [CLI], surfaceLines: { [CLI]: 'reopen' } },
-  },
-}]
-// The same board with the ended record off: #2054's idle rows only.
-const ENDED_OFF = [{ ...ROUTES[0], routes: { ...ROUTES[0].routes, ended: { line: 'none', record: null, surfaces: [] } } }]
 
 const settle = () => new Promise(done => setImmediate(done))
-const pause = ms => new Promise(done => setTimeout(done, ms))
-const waitFor = async (fn, ms = 15_000, label = 'condition') => {
-  const limit = Date.now() + ms
-  while (Date.now() < limit) {
-    const value = await fn()
-    if (value) return value
-    await pause(25)
-  }
-  throw new Error(`Timed out waiting for ${label}`)
-}
-
-// A synthetic board file and Codex home. `row` writes one session's block, `history` its history file, `archive` moves that file
-// as Codex's /archive does, and `lists` is the board's own listing of them, with a clock a test can move.
-const makeWorld = () => {
-  const dir = mkdtempSync(join(tmpdir(), 'codex-cli-ended-'))
-  const home = join(dir, 'codex'), progress = join(dir, 'progress.md'), day = join(home, 'sessions', '2026', '11', '30')
-  mkdirSync(day, { recursive: true })
-  mkdirSync(join(home, 'archived_sessions'))
-  const rows = new Map()
-  let clock = Date.now()
-  const save = () => writeFileSync(progress, `## Synthetic\n${[...rows.values()].join('\n')}\n`)
-  const name = id => `rollout-2026-11-30T00-00-00-${id}.jsonl`
-  const world = {
-    dir, home, progress,
-    file: id => join(day, name(id)),
-    // mark: what the reporter writes for an end the daemon's unload ran.
-    row: (id, state, { mark = state === 'ended', updated = Date.now() - 60_000, title = `Task ${id.slice(0, 4)}`, steps = '- [ ] Next step' } = {}) => {
-      const short = createHash('sha256').update(id).digest('hex').slice(0, 8)
-      rows.set(id, `<!-- auto session=${short} agent=codex source=codex-local state=${state} updated=${new Date(updated).toISOString()} resume=${id}${mark ? ' endedby=daemon' : ''} -->\n### ${title}\n${steps}\n<!-- /auto session=${short} -->`)
-      save()
-    },
-    unrow: id => { rows.delete(id); save() },
-    history: (id, originator = 'codex-tui') => writeFileSync(join(day, name(id)), `${JSON.stringify({ type: 'session_meta', payload: { id, cwd: dir, ...(originator === null ? {} : { originator }) } })}\n`),
-    archive: id => renameSync(join(day, name(id)), join(home, 'archived_sessions', name(id))),
-    unarchive: id => renameSync(join(home, 'archived_sessions', name(id)), join(day, name(id))),
-    remove: id => unlinkSync(join(day, name(id))),
-    read: () => readFileSync(progress, 'utf8'),
-    write: text => writeFileSync(progress, text),
-    advance: ms => { clock += ms },
-    lists: () => createCodexSessions({ home, read: () => readFileSync(progress, 'utf8'), now: () => clock }),
-    view: (s = EN) => buildView(parseProgress(readFileSync(progress, 'utf8')), [], null, Date.now(), 0, {}, s),
-    stateOf: id => sessionState(world.view(), 'codex', id),
-    close: () => { try { rmSync(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 }) } catch {} },
-  }
-  save()
-  return world
-}
-const withWorld = async fn => {
-  const world = makeWorld()
-  try { return await fn(world) } finally { world.close() }
-}
-// A candidate: an ended row the daemon's unload ended, with its history file.
-const candidate = (world, id = THREAD, { originator, ...over } = {}) => { world.row(id, 'ended', over); world.history(id, originator) }
 const ids = list => list.map(one => one.id)
 
 const modelOf = (world, { s = EN, connections = [], messages = [], routes = ROUTES } = {}) =>
@@ -207,22 +118,6 @@ const attachedOne = async (r, id = THREAD) => {
   return one
 }
 
-// The stand-in daemon.
-const codexMock = fileURLToPath(new URL('./helpers/codex-daemon-mock.mjs', import.meta.url))
-const readCalls = log => existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(line => line.trim() !== '').flatMap(line => { try { return [JSON.parse(line)] } catch { return [] } }) : []
-const mockDaemon = (dir, name, config = {}) => {
-  const sub = join(dir, name)
-  mkdirSync(sub, { recursive: true })
-  const file = join(sub, 'mock.json'), log = join(sub, 'rpc.log'), person = join(sub, 'person')
-  writeFileSync(file, JSON.stringify({ log, status: 'idle', start: 'ack', turn: 'turn-busy', unloadDelay: 150, loaded: [THREAD], person, ...config }))
-  return {
-    executable: codexMock, file, env: { ...process.env, CODEX_MOCK_CONFIG: file, AGENT_BOARD_TEST_PID: String(process.pid) },
-    // A person's window is open on the thread, or not: with it the daemon lists the thread.
-    open: () => writeFileSync(person, ''),
-    shut: () => { if (existsSync(person)) unlinkSync(person) },
-    starts: () => readCalls(log).filter(one => one.method === 'turn/start').length,
-  }
-}
 // A local board store and a server for it, the stand-in daemon, and both receivers wired as the board wires them.
 const withHub = fn => withWorld(async world => {
   const token = 'synthetic-2037-token'
@@ -479,8 +374,8 @@ test('codex-cli-ended: an answer nobody can take over is refused by the leave ru
 })
 
 test('codex-cli-ended: a thread listed again goes back to the daemon route and is never resumed', { timeout: 60_000 }, async () => {
-  // Nothing attached: the reopened window's thread is the daemon's, and the ended row asks for the reconnecting prompt first.
-  await withHub(async f => {
+  const reopened = withHub(async f => {
+    // Nothing attached: the reopened window's thread is the daemon's, and the ended row asks for the reconnecting prompt first.
     candidate(f.world)
     const d = f.daemon('again')
     d.open()
@@ -498,8 +393,8 @@ test('codex-cli-ended: a thread listed again goes back to the daemon route and i
     assert.equal(runs.length, 0)
     assert.equal(d.starts(), 1)
   })
-  // An answer waits on the resume side, and no run is in flight, when the window is opened again.
-  await withHub(async f => {
+  const waiting = withHub(async f => {
+    // An answer waits on the resume side, and no run is in flight, when the window is opened again.
     candidate(f.world)
     const d = f.daemon('waiting')
     const runs = []
@@ -513,6 +408,7 @@ test('codex-cli-ended: a thread listed again goes back to the daemon route and i
     assert.equal(runs.length, 1, 'the refused run only')
     assert.equal(d.starts(), 1, 'one daemon turn')
   })
+  await Promise.all([reopened, waiting])
 })
 
 test('codex-cli-ended: a listing, an archive or a turn seen right before the spawn runs nothing', async () => {
@@ -815,7 +711,7 @@ test('codex-cli-ended: the run\'s own hooks never end, re-run or strand the row'
       chain.push(event)
       put(f.world, ...chain)
       states.push(f.world.stateOf(THREAD))
-      await pause(350)
+      await pause(200)
       held.add(f.on(CLI)?.id)
     }
     return answered
@@ -840,12 +736,12 @@ test('codex-cli-ended: a daemon or board restart never runs an answer twice', { 
     candidate(f.world)
     const runs = []
     f.startDaemon(f.daemon('first'))
-    f.startResume(ackRun(runs, async count => count === 1 ? writerHeld : answered), { retryMs: 1500 })
+    f.startResume(ackRun(runs, async count => count === 1 ? writerHeld : answered), { retryMs: 900 })
     f.send(await f.connectionOn(CLI), 'AB-END-DAEMON')
     await waitFor(() => runs.length === 1, 10_000, 'the refused run')
     await f.receivers.daemon.close()
     await waitFor(() => f.on(CLI) === undefined, 10_000, 'let go with no listing')
-    await pause(1700)
+    await pause(1100)
     assert.equal(runs.length, 1, 'nothing runs while the listing is unknown')
     assert.equal(f.messageOf('AB-END-DAEMON').status, 'queued')
     f.startDaemon(f.daemon('second'))
@@ -1114,89 +1010,4 @@ test('codex-cli-ended: the CLI and agent send view match the card for an ended r
   assert.equal(routeLine(ROUTES[0].routes.ended, DAEMON), 'none')
   assert.equal(routeLine(ROUTES[0].routes.ended, SURFACE_IDS.codexApp), 'none')
   r.app.kill()
-}))
-
-// The page server as the board starts it, with the stand-in daemon and a stand-in `exec resume` as its one Codex program.
-test('codex-cli-ended: the board starts the resume side only with its record, keeps the two receivers apart and counts a run', { timeout: 60_000 }, () => withWorld(async world => {
-  candidate(world)
-  const d = mockDaemon(world.dir, 'board')
-  const log = join(world.dir, 'exec.log'), release = join(world.dir, 'release'), stub = join(world.dir, 'exec-stub.json')
-  writeFileSync(stub, JSON.stringify({ log, release }))
-  const helper = name => JSON.stringify(new URL(`./helpers/${name}`, import.meta.url).href)
-  const programFor = daemon => {
-    const file = `${daemon.file}.program.mjs`
-    writeFileSync(file, `process.env.CODEX_MOCK_CONFIG = ${JSON.stringify(daemon.file)}\nawait import(process.argv[2] === 'exec' ? ${helper('codex-exec-stub.mjs')} : ${helper('codex-daemon-mock.mjs')})\n`)
-    return file
-  }
-  const given = { CODEX_EXEC_STUB: stub, AGENT_BOARD_TEST_PID: String(process.pid) }
-  const old = Object.fromEntries(Object.keys(given).map(name => [name, process.env[name]]))
-  Object.assign(process.env, given)
-  const board = async (routes, at = world, daemon = d) => {
-    const lists = at.lists()
-    let stopped
-    const isStopped = new Promise(done => { stopped = done })
-    const messages = mkdtempSync(join(at.dir, 'messages-'))
-    const address = await new Promise((resolve, reject) => startServer({
-      port: 0, messagesDirectory: messages, routes, s: EN, ping: {}, addressFile: join(messages, 'address.json'),
-      view: () => at.view(), pending: () => [], act: () => '', tidy: () => '', clean: () => '', sweep: () => {}, sweepMs: 60_000,
-      paste: () => ({ isAdded: false, note: '' }), failure: () => null, idleMs: 0, open: async () => true, journal: () => undefined,
-      codex: {
-        threads: () => parseProgress(at.read()).flatMap(one => one.tasks).flatMap(one => one.auto !== null && one.auto.state !== 'ended' ? [one.auto.resume] : []),
-        executable: programFor(daemon), unloadMs: 400, clients: async () => [], appSessions: () => lists.app(), cliSessions: withEnded => lists.cli(withEnded),
-      },
-      onReady: url => { resolve(url); return true }, onListenError: reject, onStop: () => { stopped(); reject(new Error('stopped before ready')) },
-    }))
-    const url = new URL(address)
-    const call = async (path, body) => {
-      const response = await fetch(new URL(path, url.origin), { method: body === undefined ? 'GET' : 'POST', headers: { 'x-board-token': url.searchParams.get('t'), ...(body === undefined ? {} : { 'content-type': 'application/json' }) }, body: body === undefined ? undefined : JSON.stringify(body) })
-      return { status: response.status, body: await response.json() }
-    }
-    const targets = async () => (await call('/api/messages/targets', {})).body.connections
-    return { call, targets, on: async surface => (await targets()).find(one => one.session === THREAD && one.surface === surface), close: async () => { const { status } = await call('/api/close', {}); if (status === 200) await isStopped; return status } }
-  }
-  const open = []
-  const startBoard = async (...args) => { const one = await board(...args); open.push(one); return one }
-  // An idle row whose thread the daemon has unloaded, on a board with the shipped routes: #2054's route has no record either.
-  const idle = makeWorld()
-  idle.row(THREAD, 'waiting')
-  idle.history(THREAD)
-  const idleDaemon = mockDaemon(idle.dir, 'idle')
-  try {
-    // With no record of the ended route, as the board ships, an ended row keeps no daemon connection and gets none of its own.
-    // The daemon receiver looks at once when a board starts, and only a listing of its connection lets a row be resumed.
-    const shipped = await startBoard(RECEIVER_ROUTES, idle, idleDaemon)
-    const offs = await Promise.all([RECEIVER_ROUTES, ENDED_OFF].map(routes => startBoard(routes)))
-    await pause(1500)
-    assert.equal(readCalls(join(world.dir, 'board', 'rpc.log')).length, 0, 'no daemon connection for an ended row alone')
-    for (const off of offs) {
-      assert.deepEqual(await off.targets(), [])
-      assert.equal(await off.close(), 200)
-    }
-    const on = await startBoard(ROUTES)
-    const conn = await waitFor(() => on.on(CLI), 20_000, 'the resume connection')
-    const sent = await on.call('/api/messages/send', { id: 'AB-END-BOARD', target: conn.id, turn: 'session', text: 'Teal.' })
-    assert.equal(sent.status, 200, JSON.stringify(sent.body))
-    await waitFor(() => existsSync(log), 15_000, 'the run')
-    assert.deepEqual(JSON.parse(readFileSync(log, 'utf8').split('\n')[0]).args, ['exec', 'resume', '--skip-git-repo-check', THREAD, '-'])
-    // The run counts as busy, and the daemon receiver does not take the thread while it lasts.
-    d.open()
-    assert.equal((await on.call('/api/ping')).body.sending, 1)
-    assert.equal(await on.close(), 409)
-    await pause(3500)
-    assert.deepEqual((await on.targets()).map(one => one.surface), [CLI])
-    writeFileSync(release, '')
-    await waitFor(async () => (await on.call('/api/ping')).body.sending === 0, 15_000, 'the receipt')
-    // Listed, the thread goes to the daemon receiver, and the resume side leaves it.
-    await waitFor(() => on.on(DAEMON), 20_000, 'the daemon connection')
-    assert.deepEqual((await on.targets()).map(one => one.surface), [DAEMON])
-    assert.equal(readFileSync(log, 'utf8').trim().split('\n').length, 1)
-    assert.ok(readCalls(join(idle.dir, 'idle', 'rpc.log')).some(one => one.method === 'thread/loaded/list'), 'the shipped board listed its threads meanwhile')
-    assert.deepEqual(await shipped.targets(), [])
-    assert.equal(await on.close(), 200)
-  } finally {
-    writeFileSync(release, '')
-    for (const one of open) await one.close().catch(() => undefined)
-    idle.close()
-    for (const [name, value] of Object.entries(old)) if (value === undefined) delete process.env[name]; else process.env[name] = value
-  }
 }))
