@@ -4406,7 +4406,11 @@ test('the pane times a message status by the clock at its draw, not the view\'s 
   expect(unsure.state).toBe('unsure')
   const goneAt = (at: number) => messageStatus(queuedMessagingOf(store, at).messages.find(one => one.id === 'SYNTHETIC-ROW-GONE')!, at, EN)!
   expect(goneAt(ROW_AT + 5100).state).toBe('queued')
-  expect(goneAt(ROW_AT + 25_100).state).toBe('notDelivered')
+  // Since #1432 a lapsed mailbox keeps its message queued until the session comes back: read at the draw's clock, the
+  // line says so; read at the view's last tick, it would still give the mailbox's own wait.
+  expect(goneAt(ROW_AT + 25_100).state).toBe('queued')
+  expect(goneAt(ROW_AT + 25_100).line).toContain(EN.statusWhenBack)
+  expect(goneAt(ROW_AT + 5100).line).not.toContain(EN.statusWhenBack)
   const first = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
   try {
     const drawn = visiblePaneText(await first.drawn())
