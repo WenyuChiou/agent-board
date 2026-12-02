@@ -47,6 +47,10 @@ export type ConnectState = {
   // connect would write now, is taken for ours in that file, so a hook of the person's own that happens to run a
   // progress-hook.mjs is never taken, and a worker written with another Node path still comes out.
   codexCommands?: Record<string, string[]>
+  // Codex hooks files a connect left wired to the worker while the record above was full, so none of their commands are
+  // recorded (#2118). A removal keeps the worker and board files while one of them still names the worker, and while
+  // the list is full, since a home past it may be unknown.
+  codexUnrecorded?: string[]
   pending?: Pending
 }
 const hash = (text: string): string => createHash('sha256').update(text).digest('hex')
@@ -89,6 +93,7 @@ export class ConnectTransaction {
       // A flat list was an earlier shape that never shipped: it says nothing of which file holds what, so it is no record.
       if (Array.isArray(state.codexCommands)) delete state.codexCommands
       if (state.codexCommands !== undefined && (state.codexCommands === null || typeof state.codexCommands !== 'object' || Object.keys(state.codexCommands).length > CODEX_RECORD_LIMIT || Object.entries(state.codexCommands).some(([file, list]) => !isAbsolute(file) || !Array.isArray(list) || list.length > CODEX_RECORD_LIMIT || list.some(command => typeof command !== 'string' || command === '' || command.length > 32768)))) throw new Error('INVALID_CONNECT_STATE')
+      if (state.codexUnrecorded !== undefined && (!Array.isArray(state.codexUnrecorded) || state.codexUnrecorded.length > CODEX_RECORD_LIMIT || state.codexUnrecorded.some(file => typeof file !== 'string' || !isAbsolute(file)))) throw new Error('INVALID_CONNECT_STATE')
       if (state.version !== 1 || !Number.isSafeInteger(state.revision) || state.revision < 0 || typeof state.disabled !== 'boolean' || state.owned === null || typeof state.owned !== 'object' || Array.isArray(state.owned) || Object.entries(state.owned).some(([file, value]) => !isAbsolute(file) || typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value)) || !Array.isArray(state.notified) || state.notified.some(value => typeof value !== 'string') || state.boardLang !== undefined && langOf(state.boardLang) !== state.boardLang || state.setup !== undefined && !isSetupState(state.setup)) throw new Error('INVALID_CONNECT_STATE')
       if (state.pending !== undefined) {
         if (state.pending === null || typeof state.pending !== 'object' || typeof state.pending.bundle !== 'string' || !/^[a-f0-9]{64}$/.test(state.pending.bundle)) throw new Error('INVALID_CONNECT_STATE')
