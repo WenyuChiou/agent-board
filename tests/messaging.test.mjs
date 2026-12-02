@@ -10571,10 +10571,11 @@ test('a route recorded for one surface is not offered on another, and the matrix
   assert.match(cells(agyMailbox)[4], /Verified/)
   assert.match(cells(agyMailbox)[7], /2026-11-12-antigravity-tui-mailbox-live\.md/)
   assert.match(cells(agyMailbox)[8], /2026-12-02-antigravity-agy-working-mailbox-live\.md/)
-  // The agy TUI turn-end hold (#2045) has its own row: idle reads now, cited to the Stop route's own note.
+  // The agy TUI turn-end hold (#2045) has its own row: idle reads now (Stop route note) and working mirrors the mailbox's note (#365).
   const agyHold = rowOf('Antigravity', 'agy TUI', 'hold-antigravity.ts')
   assert.match(cells(agyHold)[4], /Verified/)
   assert.match(cells(agyHold)[7], /^now · .*2026-11-26-antigravity-agy-stop-route-live\.md/)
+  assert.match(cells(agyHold)[8], /^nextTurn · .*2026-12-02-antigravity-agy-working-mailbox-live\.md/)
   assert.match(cells(rowOf('Antigravity', '2.0 Desktop App'))[4], /Verified/)
   assert.match(cells(rowOf('Antigravity', '2.0 Desktop App'))[7], /2026-11-13-antigravity-app-mailbox-live\.md/)
   assert.match(cells(rowOf('Antigravity', '2.0 Desktop App'))[8], /2026-11-13-antigravity-app-mailbox-live\.md/)

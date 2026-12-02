@@ -5779,7 +5779,7 @@ export const LINES = [
 "  isImplemented: true,",
 "  routes: {",
 "    idle: { line: \"now\", record: \"docs/validation/2026-11-26-antigravity-agy-stop-route-live.md\", surfaces: [SURFACE_IDS.antigravityTui] },",
-"    working: { line: \"nextTurn\", record: null, surfaces: [] },",
+"    working: { line: \"nextTurn\", record: \"docs/validation/2026-12-02-antigravity-agy-working-mailbox-live.md\", surfaces: [SURFACE_IDS.antigravityTui] },",
 "    ended: { line: \"none\", record: null, surfaces: [] }",
 "  }",
 "};",
