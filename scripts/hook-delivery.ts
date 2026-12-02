@@ -974,16 +974,17 @@ export const deliverGrokStopHold = async (
     misses = 0
     const next = await take()
     if (next.message !== null && next.box !== undefined) {
-      // Re-check hold ownership before handing over a polling take: during the longer board wait (#2060),
-      // a prompt hook could move the row off waiting or the owning window could close.
-      const stillListed = grokWindows(session, home, readLocal)
-      const stillWaiting = questionState(progress, session, readLocal, hash, 'grok')
-      const ended = (stillListed !== null && !stillListed.includes(gate.pid)) || stillWaiting === false
-      const unreadable = stillListed === null || stillWaiting === null
-      if (ended || unreadable) {
-        const isBack = await giveBack(next.box)
-        if (ended || !isBack || ++misses >= GROK_HOLD_MISSES) return false
-        continue
+      // Let handOver handle deadline expiry and dead Grok/parent (logging GROK_GONE_*) before checking hold ownership (#2059, #2060).
+      if (Date.now() < end && parents.every(isAlive) && isAlive(gate.pid)) {
+        const stillListed = grokWindows(session, home, readLocal)
+        const stillWaiting = questionState(progress, session, readLocal, hash, 'grok')
+        const ended = (stillListed !== null && !stillListed.includes(gate.pid)) || stillWaiting === false
+        const unreadable = stillListed === null || stillWaiting === null
+        if (ended || unreadable) {
+          const isBack = await giveBack(next.box)
+          if (ended || !isBack || ++misses >= GROK_HOLD_MISSES) return false
+          continue
+        }
       }
       return await handOver(next.message, next.box)
     }
