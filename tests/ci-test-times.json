@@ -2168,6 +2168,7 @@
     "tests/classifier-exit-proof.test.mjs": 1749,
     "tests/cli-send.test.mjs": 28965,
     "tests/codex-app-receiver.test.mjs": 4096,
+    "tests/codex-cli-ended.test.mjs": 36000,
     "tests/codex-cli-resume.test.mjs": 10866,
     "tests/codex-done-lifecycle.test.mjs": 716,
     "tests/codex-fallback.test.mjs": 58590,
