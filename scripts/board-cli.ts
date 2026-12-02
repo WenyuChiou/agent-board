@@ -94,7 +94,7 @@ const args = process.argv.slice(2)
 const BOOL_FLAGS = new Set([
   '--all', '--allow-resume', '--antigravity-sidecar', '--agent-status', '--apply', '--awaits-ack', '--chat', '--check-conflicts', '--codex-doctor',
   '--codex-event', '--codex-version', '--codex-remove', '--codex-report', '--codex-send', '--codex-setup', '--codex-trust',
-  '--cross-project', '--no-codex-send',
+  '--cross-project', '--deliver-only', '--no-codex-send',
   '--help', '-h', '--hermes-trust', '--hook-recovery-parent', '--hooks-approved', '--html', '--json', '--mcp',
   '--no-color', '--no-open', '--plain', '--plan-event', '--print', '--quiet-board',
   '--read-trust', '--recover-hooks', '--remove', '--report', '--serve', '--serve-child', '--status',

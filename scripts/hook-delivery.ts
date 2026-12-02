@@ -138,6 +138,9 @@ export type TurnDelivery = {
   seq?: number
   // The hook worker accepts this run's hand-over after its own write to the agent (HOOK_ACCEPTS_ENV, #1886).
   workerAccepts?: boolean
+  // The connector's Codex worker (#1838): it hands a message over and reads an ACK, with no `report` (no block was written)
+  // and so no push note, which is kept per session in the record that block's write makes.
+  isDeliverOnly?: boolean
   // These stay in codex-local.ts, which owns the file lock, the deadline and the hash scheme;
   // importing them back would make the two files import each other.
   hash: (text: string) => string
@@ -163,9 +166,9 @@ const acceptHandOver = async (mailbox: ReturnType<typeof hookMailbox>, workerAcc
 // hook has already answered on stdout, so the caller must stop; false lets the caller carry on
 // with its own output.
 export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean> => {
-  const { mode, agent, event, session, report, raw, folder, base, progress, home, root, hookDeadline, s, seq, workerAccepts, hash, readLocal, atomic, checkDeadline, hereNames } = delivery
+  const { mode, agent, event, session, report, raw, folder, base, progress, home, root, hookDeadline, s, seq, workerAccepts, isDeliverOnly, hash, readLocal, atomic, checkDeadline, hereNames } = delivery
   // Only the live event has a host reading stdout. A queued event and recovery never claim.
-  if (mode !== '--codex-report' && report !== undefined && hookDeadline - Date.now() >= 300) {
+  if (mode !== '--codex-report' && (report !== undefined || isDeliverOnly === true) && hookDeadline - Date.now() >= 300) {
     let mailbox: ReturnType<typeof hookMailbox> | undefined
     let setupError: string | null = null
     const messages = defaultMessagesDirectory(progress, home, process.env, process.platform)
@@ -299,8 +302,8 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
       } catch {}
       let pushResult: { note: string | null; keys: string[] } = { note: null, keys: [] }
       try {
-        const text = readLocal(progress)
-        if (text !== null) {
+        const text = isDeliverOnly === true ? null : readLocal(progress)
+        if (text !== null && report !== undefined) {
           const here = [...hereNames(raw.cwd ?? folder), report.project].filter(name => name !== '')
           const isGeneric = Object.values(STRINGS).some(one => [one.codexTask, one.localAgentTask(agent)].includes(report.title))
           pushResult = sessionPushNote(parseProgress(text), here, {

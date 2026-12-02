@@ -1,8 +1,8 @@
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createHash, randomBytes } from 'node:crypto'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import type { Lang, Strings } from '../hooks/i18n'
-import { BOARD_FOR, agentHooks, connectDataRoots, connectPath, isNodeSupported, isSetupState, setupOwnership, nodeVersionOf, setupSeed, setupProblemText, withoutSection } from '../hooks/connect-pure'
+import { BOARD_FOR, CODEX_RECORD_LIMIT, agentHooks, connectDataRoots, connectPath, isNodeSupported, isSetupState, setupOwnership, nodeVersionOf, setupSeed, setupProblemText, withoutSection } from '../hooks/connect-pure'
 import { hermesHome } from '../hooks/hermes-home'
 import { managedCommandLines } from '../hooks/codex-fallback'
 import { codexBinaryOf, codexConfigHash, findCodexExecutable, inspectCodexHooks } from './codex-host'
@@ -42,6 +42,11 @@ export type ConnectState = {
   // The data folder Hermes' config still names when a connect or remove could not change it
   // and it differs from connectedProgress (scripts/legacy-connect.ts).
   hermesProgress?: string
+  // The Codex hook-worker commands a connect wrote (#1838), per hooks.json (its path, as `owned` names files): Codex
+  // homes share this record, so each file keeps its own list. Only a command in a file's list, or byte-equal to one a
+  // connect would write now, is taken for ours in that file, so a hook of the person's own that happens to run a
+  // progress-hook.mjs is never taken, and a worker written with another Node path still comes out.
+  codexCommands?: Record<string, string[]>
   pending?: Pending
 }
 const hash = (text: string): string => createHash('sha256').update(text).digest('hex')
@@ -81,6 +86,9 @@ export class ConnectTransaction {
       if (binary !== undefined && (binary === null || typeof binary !== 'object' || Array.isArray(binary) || typeof binary.path !== 'string' || !isAbsolute(binary.path) || !Number.isSafeInteger(binary.size) || binary.size < 0 || typeof binary.mtime !== 'number' || !Number.isFinite(binary.mtime))) throw new Error('INVALID_CONNECT_STATE')
       if (state.connectedProgress !== undefined && (typeof state.connectedProgress !== 'string' || !isAbsolute(state.connectedProgress))) throw new Error('INVALID_CONNECT_STATE')
       if (state.hermesProgress !== undefined && (typeof state.hermesProgress !== 'string' || !isAbsolute(state.hermesProgress))) throw new Error('INVALID_CONNECT_STATE')
+      // A flat list was an earlier shape that never shipped: it says nothing of which file holds what, so it is no record.
+      if (Array.isArray(state.codexCommands)) delete state.codexCommands
+      if (state.codexCommands !== undefined && (state.codexCommands === null || typeof state.codexCommands !== 'object' || Object.keys(state.codexCommands).length > CODEX_RECORD_LIMIT || Object.entries(state.codexCommands).some(([file, list]) => !isAbsolute(file) || !Array.isArray(list) || list.length > CODEX_RECORD_LIMIT || list.some(command => typeof command !== 'string' || command === '' || command.length > 32768)))) throw new Error('INVALID_CONNECT_STATE')
       if (state.version !== 1 || !Number.isSafeInteger(state.revision) || state.revision < 0 || typeof state.disabled !== 'boolean' || state.owned === null || typeof state.owned !== 'object' || Array.isArray(state.owned) || Object.entries(state.owned).some(([file, value]) => !isAbsolute(file) || typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value)) || !Array.isArray(state.notified) || state.notified.some(value => typeof value !== 'string') || state.boardLang !== undefined && langOf(state.boardLang) !== state.boardLang || state.setup !== undefined && !isSetupState(state.setup)) throw new Error('INVALID_CONNECT_STATE')
       if (state.pending !== undefined) {
         if (state.pending === null || typeof state.pending !== 'object' || typeof state.pending.bundle !== 'string' || !/^[a-f0-9]{64}$/.test(state.pending.bundle)) throw new Error('INVALID_CONNECT_STATE')
@@ -113,6 +121,12 @@ export class ConnectTransaction {
   }
 
   exists(file: string): boolean { return existsSync(file) }
+
+  // A folder's real path (links and the disk's own capitalisation resolved), or the folder as given when it does not resolve.
+  real(folder: string): string {
+    try { return realpathSync.native(folder) } catch {}
+    try { return realpathSync(folder) } catch { return folder }
+  }
 
   maybe(file: string): string | null { try { return this.read(file) } catch { return null } }
 
@@ -199,11 +213,13 @@ const CODEX_CHECK_INITIALIZE_MS = 3500
 const codexObservation = async (request: LegacyConnectRequest, executable: string | undefined): Promise<CodexCheck | undefined> => {
   if (executable === undefined) return undefined
   const deadline = performance.now() + CODEX_CHECK_BUDGET_MS
-  const home = request.home, folder = dirname(request.progress), codexHome = request.dirs?.codex ?? join(home, '.codex')
-  const hook = agentHooks({ home, sep: process.platform === 'win32' ? '\\' : '/', isWindows: process.platform === 'win32', script: join(folder, process.platform === 'win32' ? 'progress-report.ps1' : 'progress-report.sh'), inbox: join(folder, 'progress-inbox'), codexHome, grokHome: '', hermesHome: '', openclawHome: '' }).find(one => one.agent === 'codex' && one.label !== '')!
+  const codexHome = request.dirs?.codex ?? join(request.home, '.codex')
+  // The same context the connect below writes Codex's hooks with (`connectLegacy`: this run's Node, the request's
+  // progress file and the board script beside it), so the hooks asked about are the ones a connect writes (#1838).
+  const hook = agentHooks({ ...connectContext(request), node: process.execPath, progress: request.progress }).find(one => one.agent === 'codex' && one.label !== '')!
   try {
     const config = JSON.parse(hook.edit('{}', false) as string) as { hooks: Record<string, { hooks: { command: string }[] }[]> }
-    const expected = Object.entries(config.hooks).map(([event, groups]) => ({ event: event[0]!.toLowerCase() + event.slice(1), command: groups[0]!.hooks[0]!.command }))
+    const expected = Object.entries(config.hooks).flatMap(([event, groups]) => groups.flatMap(group => group.hooks.map(one => ({ event: event[0]!.toLowerCase() + event.slice(1), command: one.command }))))
     const before = readFileSync(hook.file)
     // An answer counts only for the config.toml Codex read; codexApproval compares it again at the decision.
     const configHash = codexConfigHash(codexHome)

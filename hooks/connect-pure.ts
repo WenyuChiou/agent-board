@@ -1,7 +1,7 @@
 import { boardPromptHelper, boardRequestWords, boardRun, deliveryRequestWords, geminiBoardCommand, inboxTurnKeySource, normalizeCommandPath, opencodeBoardCommand } from './board-commands'
 import { HOOK_VERSION, hookGuardSource, hostHookTimeout } from './hook-safety'
 import { INBOX_DROPPED_COPY, INBOX_DROPPED_FILE, INBOX_DROPPED_FOLD_BYTES, INBOX_DROPPED_KEEP_DAYS, INBOX_DROPPED_STALE_MINUTES, INBOX_MAX_BYTES, INBOX_MAX_FILES } from './hook-reporters'
-import { antigravityCommand, antigravityHooks, directHookArgs, encodedCommandText, hookCommandArgs, planEvents } from './local-agents'
+import { antigravityCommand, antigravityHooks, directHookArgs, encodedCommandText, hookCommandArgs, planEvents, windowsHookCommand } from './local-agents'
 import { legacyOpenClawPlugin, legacyOpenCodePlugin } from './legacy-hook-plugins'
 import { LANGS, ZH_TW } from './i18n'
 import type { Strings } from './i18n'
@@ -106,6 +106,7 @@ const OURS = /(?:^|[\\/'"\s])progress-report\.(?:sh|ps1)(?:\\?['"])?(?:\s|$)/
 
 // Whether a config already runs our reporter, whatever else taking our hooks out would tidy.
 export const hasOurHook = (text: string): boolean => OURS.test(text)
+const isOurs = (command: string): boolean => OURS.test(command)
 
 // Whether the computer is Windows: Windows sets OS=Windows_NT in every shell (Git Bash too),
 // and a path on a drive letter says so even when written with forward slashes
@@ -126,19 +127,21 @@ const commandOf = (entry: unknown): string => {
 
 // Hooks grouped the way Claude Code writes them (Codex, Gemini CLI, Grok Build and Muse
 // Code take the same shape): `hooks.<Event>` is a list of `{ matcher?, hooks: [{ type,
-// command }] }`. Ours replaces any earlier one of ours; everything else stays.
-export const withGroupedHook = (config: Json, event: string, command: string, extra: Json = {}): Json => {
+// command }] }`. Ours, one command or several run in their order, replaces every earlier one of ours, in
+// the place of the first; everything else stays. What is ours is the reporter's name unless the caller says
+// otherwise (`owns`, Codex's, #1838).
+export const withGroupedHook = (config: Json, event: string, command: string | readonly string[], extra: Json = {}, owns: (command: string) => boolean = isOurs): Json => {
   const hooks = isRecord(config.hooks) ? config.hooks : {}
   const groups = Array.isArray(hooks[event]) ? (hooks[event] as unknown[]) : []
-  const ours = { hooks: [{ ...(typeof extra.name === 'string' ? { name: extra.name } : {}), type: 'command', command, ...extra }] }
+  const ours = { hooks: (typeof command === 'string' ? [command] : command).map(one => ({ ...(typeof extra.name === 'string' ? { name: extra.name } : {}), type: 'command', command: one, ...extra })) }
   let placed = false
   const kept = groups.flatMap(group => {
     if (!isRecord(group) || !Array.isArray(group.hooks)) return [group]
     const previous = group.hooks
     const entries: unknown[] = []
     for (const entry of previous) {
-      if (!OURS.test(commandOf(entry))) entries.push(entry)
-      else if (!placed) { entries.push(ours.hooks[0]); placed = true }
+      if (!owns(commandOf(entry))) entries.push(entry)
+      else if (!placed) { entries.push(...ours.hooks); placed = true }
     }
     return entries.length === previous.length && entries.every((entry, index) => entry === previous[index]) ? [group] : entries.length === 0 ? [] : [{ ...group, hooks: entries }]
   })
@@ -156,7 +159,7 @@ export const withFlatHook = (config: Json, event: string, command: string, extra
 }
 
 // Every hook of ours taken out, in either shape; an event left empty goes too.
-export const withoutOurHooks = (config: Json): Json => {
+export const withoutOurHooks = (config: Json, owns: (command: string) => boolean = isOurs): Json => {
   if (!isRecord(config.hooks)) return config
   const hooks: Json = {}
   for (const [event, value] of Object.entries(config.hooks)) {
@@ -167,10 +170,10 @@ export const withoutOurHooks = (config: Json): Json => {
     const kept = value
       .map(entry => {
         if (isRecord(entry) && Array.isArray(entry.hooks)) {
-          const inner = entry.hooks.filter(one => !OURS.test(commandOf(one)))
+          const inner = entry.hooks.filter(one => !owns(commandOf(one)))
           return inner.length === 0 ? null : { ...entry, hooks: inner }
         }
-        return OURS.test(commandOf(entry)) ? null : entry
+        return owns(commandOf(entry)) ? null : entry
       })
       .filter(entry => entry !== null)
     if (kept.length > 0) hooks[event] = kept
@@ -227,7 +230,7 @@ export const withoutSection = (text: string): string => {
 // installed (its folder under the home directory); `edit` turns the file's text into the
 // new text, or null when the file cannot be read as JSON and is left alone.
 // `node` and `progress` build Antigravity's commands; only a connect that writes them passes them.
-export type ConnectContext = { home: string; sep: string; isWindows: boolean; script: string; inbox: string; codexHome: string; grokHome: string; hermesHome: string; openclawHome: string; opencodeHome?: string; board?: string; node?: string; antigravityNode?: string; progress?: string; previousProgress?: string; s?: Strings }
+export type ConnectContext = { home: string; sep: string; isWindows: boolean; script: string; inbox: string; codexHome: string; grokHome: string; hermesHome: string; openclawHome: string; opencodeHome?: string; board?: string; node?: string; antigravityNode?: string; progress?: string; previousProgress?: string; codexCommands?: readonly string[]; s?: Strings }
 
 export type AgentHook = {
   agent: string
@@ -244,6 +247,8 @@ export type AgentHook = {
   old?: string
   generated?: boolean
   edit: (text: string, remove: boolean, previous?: string) => string | null | typeof DELETE | typeof COLLISION
+  // Whether the config text holds a hook of ours, read as data, where the file name alone does not say (Codex's, #1838).
+  has?: (text: string) => boolean
 }
 
 // What `edit` answers for a file of ours that removing takes away whole.
@@ -276,6 +281,9 @@ const antigravitySigns = (ctx: ConnectContext): string[] => ['antigravity', 'ant
 export const ANTIGRAVITY_HOOK = 'agent-board'
 const INSTALLER_ANTIGRAVITY_HOOK = 'agent-board-local'
 export const HOOK_WORKER = 'progress-hook.mjs'
+// How many Codex hooks files the connect record holds, and how many worker commands per file. The connect never drops a
+// command still installed to make room: past the limit it leaves Codex out and says so.
+export const CODEX_RECORD_LIMIT = 64
 
 export const hasAntigravityHook = (text: string): boolean => {
   const config = readConfig(text)
@@ -648,6 +656,78 @@ const hermesEvents = (ctx: ConnectContext): HermesEvents => {
   ]
 }
 
+// The events the connector's Codex worker runs on (#1838): the two a turn starts on, the Stop that reads a
+// message's ACK and may hand the next one over, and the session's end. The worker only delivers there (see
+// `--deliver-only`): the reporter after it is what writes the block, as before the upgrade, so a session
+// has one block, not two.
+const CODEX_DELIVERY_EVENTS = ['SessionStart', 'UserPromptSubmit', 'Stop', 'SessionEnd'] as const
+const CODEX_REPORTERS: Record<string, 'turn' | 'end' | 'prompt'> = { Stop: 'turn', SessionEnd: 'end', UserPromptSubmit: 'prompt' }
+
+// Codex's hooks as the connector writes them beside the board script: per event, the worker command, then the
+// reporter where it had one. Codex runs a hook through PowerShell on Windows, here always PowerShell's encoded
+// launch, so the command depends on nothing but the paths and the Node, and the trust check before a connect
+// (`codexObservation`) writes the same one.
+const codexWired = (ctx: ConnectContext): Array<{ event: string; worker: string; commands: string[] }> => {
+  const folder = ctx.script.replace(/[\\/][^\\/]*$/, '')
+  const progress = ctx.progress ?? [folder, 'progress.md'].join(ctx.sep)
+  const worker = [folder, HOOK_WORKER].join(ctx.sep)
+  const quote = (value: string): string => {
+    if (/["`$%\r\n]/.test(value)) throw new Error('UNSAFE_COMMAND_PATH')
+    return `"${value}"`
+  }
+  const command = (event: string): string => {
+    const argv = hookCommandArgs(ctx.node ?? 'node', ctx.home, 'codex', worker, progress, event, undefined, true)
+    return ctx.isWindows ? windowsHookCommand(argv, quote) : argv.map(shellQuote).join(' ')
+  }
+  return CODEX_DELIVERY_EVENTS.map(event => {
+    const reporter = CODEX_REPORTERS[event]
+    const own = command(event)
+    return { event, worker: own, commands: [own, ...(reporter === undefined ? [] : [reportCommand(ctx.script, 'codex', reporter, ctx.isWindows)])] }
+  })
+}
+
+// The worker commands this connect would write now, none with no board script beside the hooks.
+export const codexWorkerCommands = (ctx: ConnectContext): string[] => ctx.board === undefined ? [] : codexWired(ctx).map(one => one.worker)
+
+// What a connect of ours may take for its own in Codex's hooks (#1838): the reporter by its file name, as for every
+// agent, and a worker command only if this connector wrote it: it is in the record a connect keeps of them
+// (`codexCommands`) or byte-equal to one this connect would write now. A worker is never told by its text, so a
+// person's own hook that runs a progress-hook.mjs of theirs, with every one of our flags, stays theirs.
+const codexOwns = (ctx: ConnectContext): ((command: string) => boolean) => {
+  let now: string[] = []
+  try { now = codexWorkerCommands(ctx) } catch {}
+  const written = new Set([...(ctx.codexCommands ?? []), ...now])
+  return command => OURS.test(command) || written.has(command)
+}
+
+const codexHooks = (ctx: ConnectContext): Pick<AgentHook, 'edit' | 'has'> => {
+  const turn = reportCommand(ctx.script, 'codex', 'turn', ctx.isWindows)
+  const end = reportCommand(ctx.script, 'codex', 'end', ctx.isWindows)
+  const prompt = reportCommand(ctx.script, 'codex', 'prompt', ctx.isWindows)
+  const timeout = (event: string): Json => ({ timeout: hostHookTimeout('codex', event) })
+  return {
+    // With the board script beside it, the worker runs first on each event so a turn start hands a queued board
+    // message over (#1838), and the reporter still runs after it on its three events; without one, the reporter alone.
+    edit: (text, remove) => {
+      const config = readConfig(text)
+      if (config === null) return null
+      const owns = codexOwns(ctx)
+      const add = (): Json => ctx.board === undefined
+        ? withGroupedHook(withGroupedHook(withGroupedHook(config, 'Stop', turn, timeout('Stop')), 'SessionEnd', end, timeout('SessionEnd')), 'UserPromptSubmit', prompt, timeout('UserPromptSubmit'))
+        : codexWired(ctx).reduce((next, one) => withGroupedHook(next, one.event, one.commands, timeout(one.event), owns), config)
+      return writeChanged(text, config, remove ? withoutOurHooks(config, owns) : add())
+    },
+    // Read as data: a config that is not JSON falls back to the reporter's name in its text, or, with workers recorded
+    // for this file, to true, so a removal still tries it, finds it unreadable and says so instead of skipping it.
+    has: text => {
+      const config = readConfig(text)
+      if (config === null) return (ctx.codexCommands?.length ?? 0) > 0 || hasOurHook(text)
+      const owns = codexOwns(ctx)
+      return isRecord(config.hooks) && Object.values(config.hooks).some(list => Array.isArray(list) && list.some(entry => isRecord(entry) && Array.isArray(entry.hooks) ? entry.hooks.some(one => owns(commandOf(one))) : owns(commandOf(entry))))
+    },
+  }
+}
+
 export const agentHooks = (ctx: ConnectContext): AgentHook[] => {
   const opencodeHome = ctx.opencodeHome ?? join(ctx, '.config', 'opencode')
   const turn = (agent: string): string => reportCommand(ctx.script, agent, 'turn', ctx.isWindows)
@@ -662,10 +742,7 @@ export const agentHooks = (ctx: ConnectContext): AgentHook[] => {
       label: 'Codex',
       dir: ctx.codexHome,
       file: [ctx.codexHome, 'hooks.json'].join(ctx.sep),
-      edit: jsonEdit(config =>
-        withGroupedHook(withGroupedHook(withGroupedHook(config, 'Stop', turn('codex'), { timeout: hostHookTimeout('codex', 'Stop') }), 'SessionEnd', end('codex'), { timeout: hostHookTimeout('codex', 'SessionEnd') }), 'UserPromptSubmit', prompt('codex'), { timeout: hostHookTimeout('codex', 'UserPromptSubmit') }),
-        true,
-      ),
+      ...codexHooks(ctx),
     },
     {
       // AfterAgent carries prompt and prompt_response. Hooks are on by default; timeout is in ms.

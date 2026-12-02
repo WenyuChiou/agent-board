@@ -14565,10 +14565,13 @@ test('after setup apply each connected hook delivers one synthetic event to the 
   for (const [agent, file, event] of definitions) {
     const groups = JSON.parse(readFileSync(file, 'utf8')).hooks[event]
     assert.equal(groups.length, 1, agent)
-    const command = groups[0].command ?? groups[0].hooks[0].command
+    // Codex's connector group runs the hook worker, then the reporter (#1838): fire them in order, as Codex does.
+    const commands = groups[0].command !== undefined ? [groups[0].command] : groups[0].hooks.map(hook => hook.command)
     const id = `synthetic-connected-${agent}`
-    const fired = await fireCommand(f, command, JSON.stringify({ session_id: id, conversation_id: id, generation_id: 'synthetic-turn', hook_event_name: event, cwd: f.home, last_assistant_message: `Synthetic ${agent} report`, text: `Synthetic ${agent} report`, prompt_response: `Synthetic ${agent} report` }))
-    assert.equal(fired.status, 0, `${agent}: ${hookFailure(fired)}`)
+    for (const command of commands) {
+      const fired = await fireCommand(f, command, JSON.stringify({ session_id: id, conversation_id: id, generation_id: 'synthetic-turn', hook_event_name: event, cwd: f.home, last_assistant_message: `Synthetic ${agent} report`, text: `Synthetic ${agent} report`, prompt_response: `Synthetic ${agent} report` }))
+      assert.equal(fired.status, 0, `${agent}: ${hookFailure(fired)}`)
+    }
     const inbox = join(dirname(progress), 'progress-inbox')
     const delivered = readdirSync(inbox).filter(name => name.startsWith(`${agent}-turn-`) && name.endsWith('.json'))
     assert.equal(delivered.length, 1, agent)
