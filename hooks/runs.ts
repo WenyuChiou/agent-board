@@ -345,6 +345,15 @@ export const cleanSignal = (value: unknown): RunSignal | undefined => {
 export const isStrongRun = (value: { origin?: unknown; isWeak?: unknown }): boolean =>
   value.origin === 'run' && value.isWeak !== true
 
+// The Claude desktop app's Code tab starts Claude Code through the SDK: session.start names no surface and says
+// isInteractive false, as a `claude -p` run does, and its surface list shows desktop only now and then, and not again
+// after the app restarts the session (the #1842 sitting). What every start keeps is the app's entry point. A `claude -p`
+// started from that tab's shell inherits the entry point, but Claude Code gives its shells CLAUDECODE and
+// CLAUDE_CODE_CHILD_SESSION, which the tab's own session does not carry.
+export type SessionEnv = { entrypoint?: string | undefined; claudeCode?: string | undefined; childSession?: string | undefined }
+export const isCodeTabEnv = (env: SessionEnv): boolean =>
+  env.entrypoint === 'claude-desktop' && !env.claudeCode && !env.childSession
+
 // The marker alone cannot distinguish a hint from a host statement; tidy must check history.
 export const runLookupId = (marker: string): string | null => {
   const attrs = parseAttrs(marker)

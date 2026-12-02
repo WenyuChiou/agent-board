@@ -563,6 +563,47 @@ test('a Code tab desktop session starts the receiver as Claude Desktop Code and 
   expect(board).toContain('- [?] Ship now?')
 })
 
+test('a Code tab session the app marks only by its entry point registers as Claude Desktop Code and writes its question, though no surface says desktop (#1842)', async ($, on) => {
+  const shared: Record<string, unknown> = { autoConnectOff: true }
+  const world: World = {
+    files: new Map(), mtime: 1, hasTasks: false, surfaces: [], shared,
+    env: { HOME: '/home/me', LANG: 'en_US.UTF-8', CLAUDE_CODE_ENTRYPOINT: 'claude-desktop' },
+    reply: () => 'TITLE: Code tab task\nCONTEXT: -\nDONE: Checked code\nNEXT: -\nASK: Ship now?',
+  }
+  const clock = engineBeneath(on, world)
+  outside(on, world)
+  on('tool.call', { tool: 'Edit' }, () => ({ result: 'updated' }))
+  const { sent } = hub(on, world, [])
+  await $.session.start({ cwd: '/w/api-gateway', surface: null, isInteractive: false })
+  await clock.advance(2100)
+  expect(sent.find(one => one.action === 'register')?.body.surface).toBe('Claude Desktop Code')
+  await $.turn.start({ text: 'Check the code', turnId: 't1' })
+  expect((shared[`mirror:${SESSION}`] as ProgressMirror).isRun).toBeUndefined()
+  await $.tool.call({ tool: 'Edit', file_path: '/w/api-gateway/a', old_string: '1', new_string: '2' })
+  await $.turn.complete({ answer: 'Done editing. Ship now?', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
+  await clock.advance(2100)
+  expect(world.files.get(FILE) ?? '').toContain('- [?] Ship now?')
+})
+
+test('a claude -p run started from a Code tab shell, which inherits its entry point, stays a run with no receiver and no block (#1842 guard)', async ($, on) => {
+  const world: World = {
+    files: new Map(), mtime: 1, hasTasks: false, surfaces: ['terminal'],
+    env: { HOME: '/home/me', LANG: 'en_US.UTF-8', CLAUDE_CODE_ENTRYPOINT: 'claude-desktop', CLAUDECODE: '1', CLAUDE_CODE_CHILD_SESSION: '1' },
+    reply: () => 'TITLE: Nested run\nCONTEXT: -\nDONE: Checked code\nNEXT: -\nASK: Ship now?',
+  }
+  const clock = engineBeneath(on, world)
+  outside(on, world)
+  on('tool.call', { tool: 'Edit' }, () => ({ result: 'updated' }))
+  const { sent } = hub(on, world, [])
+  await $.session.start({ cwd: '/w/api-gateway', surface: null, isInteractive: false })
+  await $.turn.start({ text: 'Check the code', turnId: 't1' })
+  await $.tool.call({ tool: 'Edit', file_path: '/w/api-gateway/a', old_string: '1', new_string: '2' })
+  await $.turn.complete({ answer: 'Done editing. Ship now?', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
+  await clock.advance(6100)
+  expect(sent.length).toBe(0)
+  expect(world.files.get(FILE) ?? '').toBe('')
+})
+
 test('a Code tab desktop session delivers a board message and keeps only its trailing question on a no-Task-list board', async ($, on) => {
   const world: World = { files: new Map(), mtime: 1, hasTasks: false, surfaces: ['desktop'], reply: () => 'TITLE: Code tab delivery\nCONTEXT: -\nDONE: Built module\nNEXT: -\nASK: -' }
   const clock = engineBeneath(on, world)
@@ -699,16 +740,21 @@ test('a mirror save that fails once after a late desktop promotion still registe
   await $.session.start({ cwd: '/w/api-gateway', surface: null, isInteractive: false })
   await $.turn.start({ text: 'First turn', turnId: 't1' })
   await $.turn.complete({ answer: 'Ok.', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
-  // The promotion changes the held mirror only (#2109); the next save of the mirror fails once, and the session
-  // still registers and writes its next question.
+  // The promotion changes the held mirror only (#2109), so it saves nothing. The second turn's summary save fails once
+  // and that summary is lost, as on main; the session stays promoted and the next turn's question reaches the board.
   world.surfaces = ['desktop']
-  failNextSave = true
   await clock.advance(2100)
   await clock.advance(3100)
   expect(sent.find(one => one.action === 'register')?.body.surface).toBe('Claude Desktop Code')
   await $.turn.start({ text: 'Second turn', turnId: 't2' })
   await $.tool.call({ tool: 'Edit', file_path: '/w/api-gateway/a', old_string: '1', new_string: '2' })
-  await $.turn.complete({ answer: 'Done. Next step?', durationMs: 1, isAborted: false, turnId: 't2', reason: 'answer' })
+  failNextSave = true
+  await $.turn.complete({ answer: 'Done. Ship it?', durationMs: 1, isAborted: false, turnId: 't2', reason: 'answer' })
   await clock.advance(2100)
+  await $.turn.start({ text: 'Third turn', turnId: 't3' })
+  await $.tool.call({ tool: 'Edit', file_path: '/w/api-gateway/b', old_string: '1', new_string: '2' })
+  await $.turn.complete({ answer: 'Done. Next step?', durationMs: 1, isAborted: false, turnId: 't3', reason: 'answer' })
+  await clock.advance(2100)
+  expect(sent.filter(one => one.action === 'register').map(one => one.body.surface)).toEqual(['Claude Desktop Code'])
   expect(world.files.get(FILE) ?? '').toContain('- [?] Next step?')
 })

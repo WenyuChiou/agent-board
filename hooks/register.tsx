@@ -43,7 +43,7 @@ import type { ConfirmedTask, ConfirmRef } from './blocks'
 import { HISTORY_DAYS, historyDaysOf, settingsPath, sweepHistory } from './history'
 import { barStyleFrom, barStyleName, barStyleOf, DEFAULT_BAR_STYLE, withBarStyle } from './progress-bar'
 import type { BarStyle } from './progress-bar'
-import { withRunMark } from './runs'
+import { isCodeTabEnv, withRunMark } from './runs'
 import { SURFACE_IDS } from './messaging'
 import { ciFinished, GH_FIELDS, prFromGh } from './github'
 import {
@@ -4436,6 +4436,16 @@ const checkDesktopSurface = async ($: EngineInterface, surfaces?: readonly unkno
   await queueWrite($)
 }
 
+// Whether this process is the Code tab's own session, from what the app puts in its environment (`isCodeTabEnv`).
+const isCodeTabStart = async ($: EngineInterface): Promise<boolean> => {
+  const [entrypoint, claudeCode, childSession] = await Promise.all([
+    Promise.resolve().then(() => $.env.get('CLAUDE_CODE_ENTRYPOINT')).catch(() => undefined),
+    Promise.resolve().then(() => $.env.get('CLAUDECODE')).catch(() => undefined),
+    Promise.resolve().then(() => $.env.get('CLAUDE_CODE_CHILD_SESSION')).catch(() => undefined),
+  ])
+  return isCodeTabEnv({ entrypoint, claudeCode, childSession })
+}
+
 export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     hasDesktopSurface = e.surface === 'desktop'
@@ -4447,6 +4457,13 @@ export const register: Register = (on, options) => {
     receiverTimer?.cancel()
     receiverTimer = null
     if (isInteractiveSession) ensureReceiver($)
+    // Read before the mirror loads, so the Code tab's session is never held as a run (#1842).
+    if (isRunSession && await isCodeTabStart($)) {
+      hasDesktopSurface = true
+      isInteractiveSession = true
+      isRunSession = false
+      ensureReceiver($)
+    }
     pendingCache = null
     progressChangedAt = null
     heldInboxQuestions.clear()

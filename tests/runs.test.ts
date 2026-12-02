@@ -5,7 +5,7 @@ import { extractAutoBlock, removeAutoBlock, renderAutoBlock, takeTask, upsertAut
 import { applyTaskCreate, emptyMirror } from '../hooks/mirror'
 import { autoOf, parseProgress } from '../hooks/parse'
 import { emptyQuestions, observeQuestions, withCaptures } from '../hooks/questions'
-import { cleanSignal, codexSignal, foldRuns, isStrongRun, pickParent, startersOf, withRunMark, withSignal } from '../hooks/runs'
+import { cleanSignal, codexSignal, foldRuns, isCodeTabEnv, isStrongRun, pickParent, startersOf, withRunMark, withSignal } from '../hooks/runs'
 import { serveModel } from '../hooks/serve'
 import { STRINGS } from '../hooks/strings'
 import { buildView } from '../hooks/view'
@@ -629,4 +629,13 @@ test('foldRuns composite lookup resolves parent run among same-agent runs sharin
   expect(geminiPersonTask).toBeDefined()
   expect(codexPersonTask).toBeDefined()
   expect(folded.runs.has(geminiPersonTask!)).toBe(true)
+})
+
+test('the Code tab entry point marks the desktop app session itself, and a run started from its shell is not one (#1842)', () => {
+  expect(isCodeTabEnv({ entrypoint: 'claude-desktop' })).toBe(true)
+  // A `claude -p` from the tab's shell inherits the entry point, with the markers Claude Code gives its shells.
+  expect(isCodeTabEnv({ entrypoint: 'claude-desktop', claudeCode: '1', childSession: '1' })).toBe(false)
+  expect(isCodeTabEnv({ entrypoint: 'claude-desktop', childSession: '1' })).toBe(false)
+  expect(isCodeTabEnv({ entrypoint: 'claude-desktop', claudeCode: '1' })).toBe(false)
+  for (const entrypoint of [undefined, '', 'cli', 'sdk-ts', 'local-agent', 'claude-vscode']) expect(isCodeTabEnv({ entrypoint })).toBe(false)
 })
