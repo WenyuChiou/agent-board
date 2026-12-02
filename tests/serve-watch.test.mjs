@@ -291,6 +291,45 @@ test('serve: an agy hold that starts, ends, or stops looking wakes the open boar
   } finally { await board.close() }
 })
 
+test('serve: an agy hold whose looks stop wakes the open board request even when its timer fires before the clock reads the hold gone (#2121)', async () => {
+  const conversation = 'synthetic-hold-early-timer'
+  const hold = mailboxId('antigravity', conversation)
+  const text = `## Synthetic hold
+<!-- auto session=cdef3457 agent=antigravity resume=${conversation} state=waiting updated=${new Date().toISOString()} -->
+### Hold early timer fixture
+- [?] Blue or green?
+<!-- /auto session=cdef3457 -->
+`
+  const board = await startBoard({ holdMs: 60_000, text, routes: RECEIVER_ROUTES })
+  const realNow = Date.now
+  try {
+    await clearOfMinute(HOLD_ALIVE_MS + 12_000)
+    assert.equal((await board.post('/api/messages/mailbox-turn', { agent: 'antigravity', session: conversation, surface: SURFACE_IDS.antigravityTui })).status, 200)
+    const holdsOf = answer => JSON.parse(answer.text).messaging.holds
+    const lineOf = answer => JSON.parse(answer.text).model.asks.find(one => one.session === conversation)?.line
+    const first = await board.ask()
+    assert.equal(lineOf(first), 'nextTurn')
+    const waiting = board.ask(first.etag)
+    await pause(200)
+    const lastLook = performance.now()
+    await board.ping({ 'x-board-hold': hold })
+    // Node's timers run on the loop's own time, which can be ahead of Date.now(): when the hold's timer
+    // fires, Date.now() can still read the hold alive. A clock 50 ms behind, after the hold's only look, is that case.
+    Date.now = () => realNow.call(Date) - 50
+    const started = await settledWithin(waiting, 3000)
+    assert.ok(started !== undefined, 'a hold that started left the open request waiting')
+    assert.equal(lineOf(started), 'now')
+    const stopped = await settledWithin(board.ask(started.etag), HOLD_ALIVE_MS + 3000)
+    assert.ok(stopped !== undefined, 'a hold whose timer fired early left the open request waiting')
+    assert.ok(stopped.at - lastLook >= HOLD_ALIVE_MS - 50, 'the request was woken before the hold had stopped')
+    assert.deepEqual(holdsOf(stopped), [])
+    assert.equal(lineOf(stopped), 'nextTurn')
+  } finally {
+    Date.now = realNow
+    await board.close()
+  }
+})
+
 test('serve: a board request without the token is refused at once, never held', async () => {
   const board = await startBoard({ holdMs: 60_000 })
   const first = await board.ask()

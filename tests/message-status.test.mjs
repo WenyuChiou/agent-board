@@ -67,6 +67,28 @@ test('a step-end or next-turn message has no clock: it reads Queued with what it
   }
 })
 
+test('a queued message of a lapsed mailbox reads queued until its session comes back', () => {
+  // #1432: the mailbox lapsed (the computer slept); the message waits for the same session, with no clock and no limit.
+  const { state } = sampleOf('queuedForHook')
+  const lapsed = hooks.expireMailboxes({ ...state, mailboxes: state.mailboxes.map(one => ({ ...one, expires: NOW })) }, NOW)
+  const one = shownMessages(lapsed)[0]
+  for (const later of [NOW + MINUTE, NOW + 3 * 24 * 60 * MINUTE]) {
+    const said = statusOf(one, later)
+    assert.equal(said.state, 'queued')
+    assert.equal(said.tone, 'wait')
+    assert.match(said.line, /^Queued · when that session comes back · /)
+  }
+  assert.match(statusOf(one, NOW + MINUTE, STRINGS['zh-TW']).line, /^已排入 · 等那個工作階段回來 · /)
+  assert.match(statusOf(one, NOW + MINUTE, STRINGS['zh-CN']).line, /^已排入 · 等那个会话回来 · /)
+  // The network page's redacted state says the same.
+  const lan = serve.handledOnly({ connections: [], mailboxes: lapsed.mailboxes, messages: lapsed.messages }).messages[0]
+  assert.match(statusOf(lan, NOW + MINUTE).line, /^Queued · when that session comes back · /)
+  // Back in its mailbox, it reads as any queued hook message; a session end still reads Not delivered.
+  const back = shownMessages(hooks.enrollMailbox(lapsed, 'codex', 's1', 'CLI', NOW + MINUTE, 1000))[0]
+  assert.match(statusOf(back, NOW + MINUTE).line, /^Queued · at its next turn · /)
+  assert.equal(statusOf(shownMessages(hooks.endMailbox(lapsed, 'codex', 's1', NOW + MINUTE))[0], NOW + MINUTE).state, 'notDelivered')
+})
+
 test('a now-route message with no event for 20 s reads Unsure, and reading it changes nothing', () => {
   assert.equal(NOW_ROUTE_MS, 20 * SECOND)
   for (const one of [shown('queued'), at(shown('queued'), { line: 'now' })]) {
@@ -495,10 +517,10 @@ test('a woken Antigravity message that nothing takes for 20 s reads Unsure', () 
   }
 })
 
-test('a failed Antigravity wake keeps its words with no 20 s clock', () => {
-  // The contrast: a sent wake has the clock, a failed one and one with no sidecar do not.
+test('a failed Antigravity wake, and a message a failed wake holds, keep their words with no 20 s clock (#1609)', () => {
+  // The contrast: a sent wake has the clock; a failed one, one with no sidecar and one a failed wake holds do not.
   assert.equal(statusOf(at(shown('queued'), { to: 'antigravity:s1', line: 'now', wake: 'sent' }), NOW + 10 * MINUTE).state, 'unsure')
-  for (const [wake, key] of [['failed', 'agyWakeFailed'], ['off', 'agySidecarOff']]) {
+  for (const [wake, key] of [['failed', 'agyWakeFailed'], ['off', 'agySidecarOff'], ['held', 'agyWakeHeld']]) {
     const one = at(shown('queued'), { to: 'antigravity:s1', line: 'now', wake })
     assert.deepEqual(statusOf(one, NOW + 10 * MINUTE), { state: 'queued', line: en[key], tone: 'wait', updatedAt: NOW }, wake)
     assert.equal(nextStatusDeadline([one], NOW), null, wake)

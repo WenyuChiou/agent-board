@@ -2,6 +2,7 @@ import { type Strings } from './i18n'
 import { EN } from './strings-en'
 import { agentLabel } from './strings'
 import { address, type Connection, type Message } from './messaging'
+import { messageStatus, type StatusMessage } from './message-status'
 import { relativeTime, type TaskRow } from './view'
 
 export type SendCandidate = {
@@ -16,15 +17,7 @@ export type TargetResolution =
   | { kind: 'ambiguous'; candidates: SendCandidate[] }
   | { kind: 'none' }
 
-export type RowMessage = Pick<Message, 'from' | 'to' | 'status' | 'updated' | 'error'>
-
-const MESSAGE_LABEL: Record<Message['status'], (s: Strings) => string> = {
-  queued: s => s.messagesQueued,
-  accepted: s => s.messagesAccepted,
-  acknowledged: s => s.messagesAcknowledged,
-  uncertain: s => s.messagesUncertain,
-  rejected: s => s.messagesRejected,
-}
+export type RowMessage = StatusMessage & Pick<Message, 'from' | 'to'>
 
 const cleanOneLine = (text: string): string =>
   text.replace(/[\r\n\t\0]+/g, ' ').replace(/\s+/g, ' ').trim()
@@ -116,8 +109,5 @@ export const latestRowMessage = (
   return latest
 }
 
-export const formatMessageStatus = (message: RowMessage, now: number, s: Strings): string => {
-  const label = MESSAGE_LABEL[message.status](s)
-  const when = Number.isFinite(message.updated) && message.updated > 0 && message.updated <= now ? relativeTime(message.updated, now, s) : ''
-  return when === '' ? label : `${label} · ${when}`
-}
+export const formatMessageStatus = (message: RowMessage, now: number, s: Strings, reportedAt?: number): string | null =>
+  messageStatus(message, now, s, reportedAt)?.line ?? null

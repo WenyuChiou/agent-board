@@ -16,7 +16,10 @@ import { displayColumns } from './board'
 import { agentLabel } from './strings'
 import { askColor, stepColor, toneColor } from './palette'
 import type { Palette } from './palette'
-import { isLiveAsk, OLDER_SHOWN, questionHead, replyHint } from './view'
+import { isLiveAsk, OLDER_SHOWN, PROJECT_SHOWN, questionHead, replyHint } from './view'
+import { latestMessage, messageStatus } from './message-status'
+import type { StatusMessage, StatusTone } from './message-status'
+import type { Message } from './messaging'
 import { barPieces, barRole, DEFAULT_BAR_STYLE } from './progress-bar'
 import type { BarStyle, Cell } from './progress-bar'
 import type { Focus, PrView, StepRef, TaskRow, Tone, View, ViewStep, WaitingItem } from './view'
@@ -102,6 +105,12 @@ export type PaneModel = {
   palette: Palette
   // The progress bar's style, from the board's settings file (#1085); absent means Ink.
   barStyle?: BarStyle
+  // The messages the board sent, from the page's message store as the last look read it (#232); absent with no store.
+  messages?: readonly (StatusMessage & Pick<Message, 'to'>)[]
+  // The clock at this draw, which the store was read at and which times those messages; the view's own time when absent.
+  messagesAt?: number
+  // This pane's own session, as the board addresses it, for the status line on its card (#232); absent with none.
+  ownSession?: { agent: string; session: string; at?: number }
   s: Strings
 }
 
@@ -117,6 +126,7 @@ export const pressTarget = (view: View, button: string, s: Strings = ZH_TW): { k
   if (button === 'section::waiting') return { key: button, revision: '', label: s.sectionWaiting }
   if (button === 'section::due') return { key: button, revision: '', label: s.sectionDue }
   if (button === 'section::recent') return { key: button, revision: '', label: s.sectionRecent }
+  if (button.startsWith('section::more:project:')) return { key: button, revision: '', label: button.slice('section::more:project:'.length) }
   if (button === 'section::health') return { key: button, revision: '', label: s.sectionHealth }
   if (button === 'section::reminder') return { key: button, revision: '', label: s.sectionQuestionReminders }
   if (button === 'section::older') return { key: button, revision: '', label: s.sectionOlderQuestions }
@@ -188,6 +198,14 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
   }
   const color = (tone: Tone): string => toneColor(palette, tone)
   const isOpen = (id: string): boolean => model.opened.includes(id)
+  // #922: under each project the most recent blocks show, in their own order; the rest fold under one
+  // "+N more" that opens them in place, as the page does.
+  const projectRows = (rows: readonly TaskRow[], project: string): TaskRow[] => {
+    if (rows.length <= PROJECT_SHOWN || isOpen(`more:project:${project}`)) return [...rows]
+    const newest = new Set([...rows].sort((a, b) => (b.at ?? 0) - (a.at ?? 0)).slice(0, PROJECT_SHOWN))
+    return rows.filter(row => newest.has(row))
+  }
+  const foldedCount = (rows: readonly TaskRow[], project: string): number => rows.length - projectRows(rows, project).length
   // A question kept only for review (#155) shows its Resolve result in its own card, and once it is
   // closed and gone, on a line of its own where the question lists were.
   const isReviewResult = model.resolveResult?.key.startsWith('retained::') === true
@@ -228,6 +246,27 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
   }
 
   const spacer = () => <Box flexGrow={1} />
+
+  // The status of the last message the board sent to a session, or of the answer to a question, in the words the
+  // terminal board and the page use (#232, plan-0.26.0.md B4): read from the stored receipt alone, timed by the clock at
+  // this draw (the view's own time moves only on its tick, so a message past its 20 s would still read Queued).
+  // A kept question shows only the answer sent to it, as the terminal board's does: its session has moved on.
+  // A Read line on the terminal board carries the session's reply, which may name a file or an id: the pane says Read
+  // alone, with no reply text, so it shows no id or path by construction.
+  const statusTone: Readonly<Record<StatusTone, string>> = { wait: palette.muted, done: palette.done, alert: palette.alert }
+  const messageLine = (item: { agent: string; nativeSession?: string; at?: number; questionId?: string; ageStage?: WaitingItem['ageStage'] }, indent = 0) => {
+    if (model.messages === undefined || model.messages.length === 0) return null
+    const isKept = item.ageStage === 'reminder' || item.ageStage === 'older'
+    const one = latestMessage(model.messages, item.agent, isKept ? undefined : item.nativeSession, item.questionId)
+    const status = one === undefined ? null : messageStatus(one, model.messagesAt ?? view.now, s, item.at)
+    if (status === null) return null
+    const line = status.state === 'read' ? s.statusRead('') : status.line
+    return (
+      <Box paddingLeft={indent}>
+        <Text color={statusTone[status.tone]} wrap="wrap">{line}</Text>
+      </Box>
+    )
+  }
   const muted = (text: string, wrap: 'wrap' | 'truncate-end' = 'wrap') => (
     <Text color={palette.muted} wrap={wrap}>
       {text}
@@ -583,6 +622,7 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
                 {it.item.text}
               </Text>
             </Box>
+            {messageLine(it.item)}
             {!(model.expanded === it.item.key && (
               isOpen('waiting') && view.waiting.some(item => item.key === it.item.key) ||
               isOpen('reminder') && (view.reminder ?? []).some(item => item.key === it.item.key) ||
@@ -631,6 +671,7 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
             {meta.join(' · ')}
           </Text>
         </Box>
+        {messageLine(row, 2)}
         {row.runs !== undefined && (
           <Box paddingLeft={2}>
             <Text color={palette.muted} wrap="truncate-end">{row.runs}</Text>
@@ -664,6 +705,7 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
         {spacer()}
         <Text color={palette.muted} wrap="truncate-end">{` ${item.project}`}</Text>
       </Box>
+      {messageLine(item, 2)}
       {model.expanded !== item.key && cardResult(item.key)}
       {model.expanded === item.key && <Box paddingLeft={2}>{askDetail(item)}</Box>}
     </Box>
@@ -749,6 +791,7 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
         <Text color={current.tone === 'quiet' ? palette.muted : color(current.tone)} wrap="wrap">
           {current.status}
         </Text>
+        {model.ownSession !== undefined && messageLine({ agent: model.ownSession.agent, nativeSession: model.ownSession.session, at: model.ownSession.at })}
         {repliedQuestions('mine')}
         {current.runs !== undefined && muted(current.runs, 'truncate-end')}
         {showAll ? (
@@ -940,8 +983,16 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
               <Text color={palette.muted}>{` ${group.summary}`}</Text>
             </Box>
             <Box flexDirection="column" paddingLeft={1}>
-              {group.rows.map(row => taskRow(row, false))}
+              {projectRows(group.rows, group.project).map(row => taskRow(row, false))}
             </Box>
+            {foldedCount(group.rows, group.project) > 0 && (
+              <Box flexDirection="column" paddingLeft={1}>
+                <Button key={`section::more:project:${group.project}`} plain onPress={buttonPress(`section::more:project:${group.project}`, () => actions.toggleSection(`more:project:${group.project}`), true)}>
+                  {s.groupMore(foldedCount(group.rows, group.project))}
+                </Button>
+                {cardResult(`section::more:project:${group.project}`)}
+              </Box>
+            )}
           </Box>
         ))}
 
