@@ -164,8 +164,8 @@ node "$HOME/.agent-board/agent-board.mjs" --recover-hooks
 
 A board message that a hook hands to an agent reads Delivered only after the installed
 worker wrote it to the agent within the hook's time limit. When the board script stops
-before it finishes, the worker's write fails, or the board does not take the acceptance
-(`HOOK_ACCEPT_FAILED` in the local hook diagnostics), the message is not handed out
+before it finishes, the worker's write fails (`HOOK_WRITE_FAILED` in the local hook
+diagnostics), or the board does not take the acceptance (`HOOK_ACCEPT_FAILED`), the message is not handed out
 again: it reads Unsure, and Read once the agent's reply acknowledges it.
 
 This direct path also stops working if `remove --apply` removes its script. Use

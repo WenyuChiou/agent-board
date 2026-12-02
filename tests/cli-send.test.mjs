@@ -22,6 +22,9 @@ const { BOARD_SCRIPT } = await import('../hooks/board-script.ts')
 const { EN } = await import('../hooks/strings-en.ts')
 const { ZH_CN } = await import('../hooks/strings-zh-cn.ts')
 const { ZH_TW } = await import('../hooks/i18n.ts')
+const { boardScreen, emptyBoardState } = await import('../hooks/board.ts')
+const { parseProgress } = await import('../hooks/parse.ts')
+const { buildView } = await import('../hooks/view.ts')
 const { addressFileName } = await import('../hooks/receiver.ts')
 const {
   address,
@@ -925,12 +928,23 @@ test('--send retried with the same --id delivers once', async () => {
     const expFirst = await runCli(root, expArgs, { cwd: ws })
     assert.equal(expFirst.status, 0, expFirst.stderr)
     const savedExp = JSON.parse(readFileSync(join(expMessages, 'messages.json'), 'utf8'))
-    savedExp.mailboxes = savedExp.mailboxes.map(one => ({ ...one, expires: Date.now() - 10_000 }))
+    assert.equal(savedExp.messages.length, 1)
+    assert.equal(savedExp.messages[0].id, 'offline-retry-001')
+    assert.equal(savedExp.messages[0].from, 'unverified')
+    const expiredAt = Date.now() - 10_000
+    savedExp.mailboxes = savedExp.mailboxes.map(one => ({ ...one, expires: expiredAt }))
     writeFileSync(join(expMessages, 'messages.json'), JSON.stringify(savedExp))
 
     const expRetry = await runCli(root, expArgs, { cwd: ws })
     assert.equal(expRetry.status, 0, expRetry.stderr)
     assert.ok(expRetry.stdout.startsWith('Sent to Claude Code · ExpRepo · '), expRetry.stdout)
+    const afterExpRetry = JSON.parse(readFileSync(join(expMessages, 'messages.json'), 'utf8'))
+    assert.equal(afterExpRetry.messages.length, 1)
+    assert.equal(afterExpRetry.messages[0].id, 'offline-retry-001')
+    assert.equal(afterExpRetry.messages[0].from, savedExp.messages[0].from)
+    assert.equal(afterExpRetry.messages[0].updated, savedExp.messages[0].updated)
+    assert.equal(afterExpRetry.mailboxes.length, 1)
+    assert.equal(afterExpRetry.mailboxes[0].expires, expiredAt)
 
     const expWrongBody = await runCli(root, ['--lang', 'en', '--progress-file', expProgress, '--messages-dir', expMessages, '--send', 'claude', 'Tampered', '--id', 'offline-retry-001'], { cwd: ws })
     assert.equal(expWrongBody.status, 1)
@@ -939,6 +953,12 @@ test('--send retried with the same --id delivers once', async () => {
     const expWrongTarget = await runCli(root, ['--lang', 'en', '--progress-file', expProgress, '--messages-dir', expMessages, '--send', 'codex', 'Offline saved', '--id', 'offline-retry-001'], { cwd: ws })
     assert.equal(expWrongTarget.status, 1)
     assert.equal(expWrongTarget.stderr.trim(), EN.cliSendRefused('ID_CONFLICT'))
+    const afterExpConflict = JSON.parse(readFileSync(join(expMessages, 'messages.json'), 'utf8'))
+    assert.equal(afterExpConflict.messages.length, 1)
+    assert.equal(afterExpConflict.messages[0].from, savedExp.messages[0].from)
+    assert.equal(afterExpConflict.messages[0].updated, savedExp.messages[0].updated)
+    assert.equal(afterExpConflict.mailboxes.length, 1)
+    assert.equal(afterExpConflict.mailboxes[0].expires, expiredAt)
 
     // Dropped HTTP response on peer-send reports uncertain status naming the retry --id.
     const lostRoot = join(root, 'lost')
@@ -1254,15 +1274,19 @@ test('terminal print and --chat show the latest message state without exposing s
 
     for (const out of [printRes.stdout, chatRes.stdout]) {
       assert.ok(out.includes('ProjFrom'), out)
-      assert.ok(out.includes(EN.messagesQueued), out)
-      assert.ok(out.includes(EN.messagesAccepted), out)
-      assert.ok(out.includes(EN.messagesAcknowledged), out)
-      assert.ok(out.includes(EN.messagesUncertain), out)
-      assert.ok(out.includes(EN.messagesRejected), out)
+      assert.ok(out.includes(EN.statusQueued(EN.statusWhenNow)), out)
+      assert.ok(out.includes(EN.statusDelivered('just now')) || /Delivered · \d/.test(out), out)
+      assert.ok(out.includes(EN.statusRead('Finished check')), out)
+      assert.ok(out.includes(EN.statusUnsure(EN.statusWhyNoAnswer)), out)
+      assert.ok(out.includes(EN.statusNotDelivered(EN.statusWhyRefused)), out)
+      assert.equal(out.includes(EN.messagesAccepted), false, out)
       for (const secret of ['sess-leak-', 'a1b2c3d4e5f60718293a4b5c6d7e8f90', 'aa11bb', 'cc22dd', 'ee33ff']) {
         assert.equal(out.includes(secret), false, `Exposed ${secret} in:\n${out}`)
       }
     }
+    assert.equal(printRes.stdout.split(EN.statusUnsure(EN.statusWhyNoAnswer)).length - 1, 1, printRes.stdout)
+    assert.equal(printRes.stdout.split(EN.statusRead('Finished check')).length - 1, 1, printRes.stdout)
+    assert.equal(printRes.stdout.split(EN.statusNotDelivered(EN.statusWhyRefused)).length - 1, 1, printRes.stdout)
   } finally {
     rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
   }
@@ -1372,6 +1396,70 @@ test('a file, folder or project option followed by another option stops with the
     assert.equal(tidied.status, 0, tidied.stderr)
     assert.notEqual(readFileSync(prior, 'utf8'), text, 'the control tidied the named board')
   } finally {
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+  }
+})
+
+// #2034: after an accepted message's receiver disconnects, the terminal board and --chat show Unsure once, never Waiting for a reply.
+test("terminal board and --chat show Unsure once after an accepted message's receiver disconnects (#2034)", async () => {
+  const root = tempRoot()
+  let hub
+  try {
+    const ws = join(root, 'workspace')
+    const messagesDir = join(root, 'messages')
+    mkdirSync(ws, { recursive: true })
+    const now = Date.now()
+    const progressPath = join(root, 'progress.md')
+    writeFileSync(progressPath, autoBlock({ agent: 'claude', session: 'sess-disc-2034', project: 'DiscRepo', title: 'Disconnected target', dir: ws, updatedIso: isoAgo(now) }))
+    const reports = [{ agent: 'claude', session: 'sess-disc-2034', updated: now - 30_000, dir: ws, title: 'Disconnected target' }]
+    hub = await startHub(root, { progressPath, messagesDir, reportsOf: () => reports })
+    const targetReg = await registerReceiver(hub, { agent: 'claude', session: 'sess-disc-2034', dir: ws })
+
+    const sendRes = await runCli(root, ['--lang', 'en', '--progress-file', progressPath, '--messages-dir', messagesDir, '--send', 'claude', 'Check connection drop'], { cwd: ws })
+    assert.equal(sendRes.status, 0, sendRes.stderr)
+
+    const polled = await hub.post('poll', { connection: targetReg.id, secret: targetReg.secret, turn: targetReg.turn })
+    assert.equal(polled.status, 200, JSON.stringify(polled.data))
+    assert.equal(polled.data.messages.length, 1)
+    const msg = polled.data.messages[0]
+    const accepted = await hub.post('receipt', {
+      connection: targetReg.id,
+      secret: targetReg.secret,
+      id: msg.id,
+      nonce: msg.nonce,
+      status: 'accepted',
+    })
+    assert.equal(accepted.status, 200, JSON.stringify(accepted.data))
+
+    const disconnected = await hub.post('disconnect', { connection: targetReg.id, secret: targetReg.secret, turn: targetReg.turn })
+    assert.equal(disconnected.status, 200, JSON.stringify(disconnected.data))
+
+    const snap = hub.store.snapshot(Date.now(), reports)
+    assert.equal(snap.messages.length, 1)
+    assert.equal(snap.messages[0].status, 'accepted')
+    assert.equal(snap.messages[0].error, 'DISCONNECTED')
+
+    const printRes = await runCli(root, ['--lang', 'en', '--print', '--no-color', '--progress-file', progressPath, '--messages-dir', messagesDir])
+    assert.equal(printRes.status, 0, printRes.stderr)
+    const chatRes = await runCli(root, ['--lang', 'en', '--chat', '--no-color', '--progress-file', progressPath, '--messages-dir', messagesDir])
+    assert.equal(chatRes.status, 0, chatRes.stderr)
+    const screenOut = boardScreen(
+      buildView(parseProgress(readFileSync(progressPath, 'utf8')), [], null, Date.now(), 0, {}, EN),
+      [],
+      emptyBoardState,
+      EN,
+      { width: 100, isColor: false, messaging: snap },
+    )
+
+    const expectedUnsure = EN.statusUnsure(EN.statusWhyDelivered)
+    for (const [surface, out] of [['--print', printRes.stdout], ['--chat', chatRes.stdout], ['boardScreen', screenOut]]) {
+      assert.equal(out.includes(expectedUnsure), true, `${surface} should show "${expectedUnsure}":\n${out}`)
+      assert.equal(out.split(expectedUnsure).length - 1, 1, `${surface} should show Unsure line once:\n${out}`)
+      assert.equal(out.split('Unsure').length - 1, 1, `${surface} should have no second Unsure beside it:\n${out}`)
+      assert.equal(out.includes(EN.messagesAccepted), false, `${surface} should not show Waiting for a reply:\n${out}`)
+    }
+  } finally {
+    if (hub) await hub.close()
     rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
   }
 })

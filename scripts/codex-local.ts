@@ -1224,8 +1224,11 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     // The OpenCode process this event ran under (#1595), only for this process's own event from the hook worker.
     // The Codex terminal (#1092): only a live opening event from the hook walks to it, and only on Linux.
     const isLiveHook = current !== undefined && flag('--hook-deadline') !== undefined
+    // The connector's Codex worker (#1838) only delivers: the reporter beside it writes the session's block, so this run
+    // takes no lock, applies no event and walks to no terminal. A run with no deadline is never a live hook, so it is no delivery.
+    const isDeliverOnly = agent === 'codex' && mode === '--codex-event' && args.includes('--deliver-only') && isLiveHook
     const codexEventName = agent === 'codex' && mode === '--codex-event' ? String(current?.payload.hook_event_name ?? '') : undefined
-    const liveClaim = !isLiveHook ? null
+    const liveClaim = !isLiveHook || isDeliverOnly ? null
       : agent === 'opencode' ? hookParentClaim(process.env.AGENT_BOARD_HOOK_PARENT, readingHostHash())
         : codexEventName === 'SessionStart' || codexEventName === 'UserPromptSubmit' ? codexProcessClaim() : null
     // A Codex opening event keeps what its walk found, so a replay from the pending queue applies the same record.
@@ -1662,6 +1665,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     let processed = 0
     let report: CodexReport | undefined
     for (;;) {
+      // Delivery reads the mailbox and the ACK only (deliverTurnEvent): no block is written, so no board file is held here.
+      if (isDeliverOnly) break
       try {
         checkDeadline()
         report = withLocalLock(`${progress}.agent-board-lock`, () => {
@@ -1769,14 +1774,16 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     const event = String(agent === 'antigravity' ? current.event ?? '' : raw.hook_event_name ?? raw.hookEventName ?? '')
     const isStart = current.event === 'SessionStart'
     const isFirst = current.event === 'PreInvocation' && (raw.invocationNum === 0 || isFirstSessionEvent)
-    const base = agent === 'codex' ? codexStartNote(raw, current.run, session, progress, s) : agent === 'antigravity' && (isStart || isFirst) ? s.localAgentAntigravityContext(boardRun(process.argv[1] ?? script, [
+    const base = agent === 'codex' ? isDeliverOnly ? null : codexStartNote(raw, current.run, session, progress, s) : agent === 'antigravity' && (isStart || isFirst) ? s.localAgentAntigravityContext(boardRun(process.argv[1] ?? script, [
       '--codex-report', '--agent', 'antigravity', '--session', session,
       '--progress-file', progress, '--home', home, '--data-dir', root,
     ])) : null
     if (await deliverTurnEvent({
-      mode, agent, event, session, report, raw, folder: current.folder, base, progress, home, root, hookDeadline, s, seq: turnSeq, workerAccepts,
+      mode, agent, event, session, report, raw, folder: current.folder, base, progress, home, root, hookDeadline, s, seq: turnSeq, workerAccepts, isDeliverOnly,
       hash, readLocal, atomic, checkDeadline, hereNames,
     })) return true
+    // A delivery that had nothing to hand over has nothing to print: the host reads no note from a run that wrote no block.
+    if (isDeliverOnly) return true
     if (mode === '--codex-report' && planInput !== undefined) return true
     if (mode === '--codex-report') output({ session, block: hash(`${agent}:${session}`).slice(0, 8), state: report!.state, updated: report!.updated, progress, cut: reportCut, dropped: reportDropped })
     else if (agent === 'cursor') output(raw.hook_event_name === 'sessionStart' ? { env: { AGENT_BOARD_SESSION_ID: session, AGENT_BOARD_AGENT: agent } } : {})

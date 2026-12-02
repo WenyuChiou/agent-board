@@ -46,6 +46,12 @@ export type QuestionSource = {
   data: string
 }
 
+// Choices read from a question's own words, bound to the exact question they were read
+// from (#1500): the producer identity of that asking, the raw subject and note shown, and
+// the whole validated list. A binding whose words or producer no longer match the shown
+// question is inert; nothing is ever carried onto different words.
+export type BoundGuess = { producer: string; subject: string; note: string; options: string[] }
+
 export type QuestionRecord = {
   producerRevisions?: string[]
   producerSources?: string[]
@@ -64,6 +70,9 @@ export type QuestionRecord = {
   // An inbox turn carries none, so when the source moves to the matching inbox turn this stays and
   // its card keeps that list or refusal (#1630).
   options?: string[]
+  // Choices guessed from the words of the question this record last showed, stamped fresh on
+  // every observation pass and never carried onto different words (#1500).
+  guessed?: BoundGuess
   isUnresolved?: boolean
   resolvedAt?: number
   isArchived?: boolean
@@ -183,6 +192,24 @@ export type ProgressMirrorTask = {
   options: string[]
   command: string | null
   link: string | null
+  // Choices guessed from this task's own shown words, bound to them by producer and text and
+  // re-stamped whenever the task's question changes (#1500). The binding itself is never
+  // written to the file: the block's readers re-derive it from the step's words on every
+  // pass, so a guessed list is only ever what the shown line yields — a question carried
+  // in a reused step's note whose list differs from the line's is stored refused instead.
+  guessed?: BoundGuess
+  // The list the agent gave was explicitly empty or held no usable entry, so the panes refuse
+  // it whole (#1277): distinct from no list given, which leaves the words to bind (#1500).
+  // Kept only while the task waits; cleared when the task stops waiting or gains a list.
+  optionsRefused?: boolean
+  // Set by the board, never by the agent: `markAsked` put a fresh question in this reused step's
+  // note while its subject still holds other words (#2105). It lasts while the step waits, on the
+  // person or on a run, with a note, survives updates and reloads, and nothing the agent sends clears it.
+  carried?: boolean
+  // Derived on every stamp, never stored by the agent: a carried question with no offered list
+  // of its own whose shown line yields another list than its own words, so every surface
+  // refuses the line's list and shows the reply box (#2105).
+  lineRefused?: boolean
   blocked: string | null
   blockedBy: string[]
   questionRevision?: string

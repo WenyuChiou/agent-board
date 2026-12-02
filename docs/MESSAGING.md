@@ -61,7 +61,7 @@ hook of that session can claim one message, the oldest it is allowed to take. A 
 queues is saved with the surface its route was checked on. A hook that reads another surface does
 not claim such a message; the session's own MCP pull (`board_inbox`) still can. One known gap (#1405):
 no hook of the other surface takes such a message, and nothing rejects it for that, so it can stay
-queued until the mailbox expires or, where the agent's hook reports it, the session ends (below).
+queued until, where the agent's hook reports it, the session ends (below).
 After an upgrade this can catch an agy TUI session that an earlier release's hook enrolled as `IDE`:
 a message queued for it then is saved for `IDE`, and from its next turn the hook enrolls it as
 `agy TUI`. A message saved
@@ -164,6 +164,12 @@ still an active started wake; once its host accepted it, an attempt answers `CLA
 conversation to decide any of this.
 
 A mailbox normally expires 12 hours after it was last enrolled or renewed; the session's hooks and MCP tools (such as `board_inbox` and `board_status`) can renew it, and session end can remove it sooner. A session-end hook that reaches the store removes the mailbox and rejects its queued messages with `DISCONNECTED`.
+A mailbox that expires (the computer slept, or the store could not be written, so the renewal did not land) is no sign that
+the session ended: its queued messages stay queued, text and all, with no time limit, and the card says each waits for that
+session to come back. When the same session enrolls again, its hooks take them one at a time, in their turn, as any queued
+message; one whose route the board checked for another surface stays queued, as above. What the mailbox had handed out
+goes as on any disconnection, and one its hook handed back reads Unsure at a board start, as above. The person can still
+dismiss a waiting message (#1432).
 Storage and connection failures leave progress hooks running normally. Hooks never create
 the messages folder and only find the default one; a board using `--messages-dir` with another folder has no hook mailboxes.
 
@@ -174,6 +180,15 @@ ignores, so a Cursor message waits until that chat opens again and its card says
 are `SessionEnd` for Codex and Muse, and `sessionEnd` for Cursor.
 
 Antigravity's `Stop` hook (the end of every turn, in the app and in agy TUI) reads the model's ACK (#1416). The turn-start hook keeps the id and the `ACK` code of each message it hands over (in the board's data folder, or beside the message store when that write fails; no text); the `Stop` hook reads the first line of each reply the model gave in the turn from the conversation's own transcript, because the hook does not carry the reply. A line that is `ACK <code>` of a message handed over in that turn acknowledges it, and only that line is kept as the reply. A reply with no such line, or with another message's code, changes nothing, and neither does a turn that handed over no message. The kept code is spent at the first `Stop` after the hand-over; one the board did not take (busy or stopped) is tried again at the next `Stop`, and so is one a `Stop` could not read (no transcript path, or a transcript it cannot open), which the next `Stop` still reads only in the turn of its hand-over.
+
+agy TUI's turn-end hold (#2045, [hooks/receivers/hold-antigravity.ts](../hooks/receivers/hold-antigravity.ts)) keeps a turn that ended on a question open for up to 28 seconds and hands the person's answer over the moment it is queued. When the person stops the turn (Esc, Ctrl+C) or sends their own text into it (alt+m) as the hold claims an answer, the hold prints nothing and gives the claim back, and tries again on a new connection while the hook has time; giving the same claim back twice changes nothing. What becomes of the answer depends on where the tries land (#2084):
+
+- **A running board applies one.** The board applies a give-back it has read even after the hook stopped waiting for it. Within the claim's 30-second lease the answer is queued again for the next turn, even when the board's reply is lost. Past the lease the give-back changes nothing, and the claim lapses as in the last item.
+- **A running board refuses one** (409, or 503 while its store is busy). Nothing is applied, and the hook tries again.
+- **No board runs.** The hook writes the give-back to the message store itself, under the same lease rule.
+- **No try is applied** (the board could not be reached, or it refused every try). The claim lapses at the end of its lease and the answer reads Unsure (`HOLDER_LOST`), never delivered. When an earlier try was applied, the answer stays queued, whatever becomes of the later tries.
+
+A board start before the next turn takes the answer makes a claim still held, and an answer handed back with its `ACK` code, read Unsure (`BOARD_RESTARTED`), as for any hook (above). The person learns of a failed give-back from that Unsure card and from nothing else: the hook's error line goes to its stderr, which the installed hook worker does not keep, and the Unsure card already offers its own next step.
 
 Codex CLI's `Stop` hook hands over one queued message when a step of a turn ends (#319). Only a `Stop` that says `stop_hook_active` is `false` takes one, and only with at least 1.3 seconds of the hook's time left; it takes only a message stored for the terminal (`CLI`), never one for the session's daemon connection or for Codex outside the terminal. The hook first writes the session's progress, as every Codex hook does; when that write is queued behind another process, nothing is taken. It then prints one JSON object, `{"decision":"block","reason":…}`, whose reason is the same text a turn start hands over, and Codex runs it as the next step of the same turn. It keeps the message's id and `ACK` code (no text) in `codex-acks` in the board's data folder, or beside the message store when that write fails, and only then marks the message accepted; a print that fails accepts nothing, so the claim reads Unsure once its 30-second lease runs out. Every `Stop` reads the first non-empty line of `last_assistant_message`: `ACK <code>` of a message handed over acknowledges it and only that line is kept, as for Antigravity above; a reply without it leaves the message Delivered. A `Stop` that a hook already continued (`stop_hook_active` `true`) reads the ACK and hands nothing over.
 
@@ -401,7 +416,7 @@ activity timer, so polling cannot prevent an opted-in idle shutdown.
 
 | State | Evidence |
 | --- | --- |
-| queued | Stored locally and not handed out since. A message an automatic Codex receiver left behind stays queued with the time it was left (see Codex daemon receiver), and one whose claim the Codex daemon receiver gave back with an `unsent` receipt before asking Codex for anything is queued again with its text (#1578), as is one whose claim it never said `starting` for when its connection ended (#1507). One whose claim the Codex desktop app's receiver gave back with a `held` receipt (Codex refused a second writer while the app holds the conversation) is queued again with the time of the first such refusal, and from 30 minutes after it is never handed out again and is refused as not sent (`APP_STILL_OPEN`); a receiver of another surface that takes it over starts no such time (#557). A message a hook handed back may already have been shown to its host: an earlier hook may have written it without its acceptance being recorded, or a later receipt may have made an accepted one uncertain; a board start makes it `uncertain` / `BOARD_RESTARTED` (#1407) |
+| queued | Stored locally and not handed out since. A message whose hook mailbox expired stays queued, with no time limit, until the same session enrolls again or ends (#1432). A message an automatic Codex receiver left behind stays queued with the time it was left (see Codex daemon receiver), and one whose claim the Codex daemon receiver gave back with an `unsent` receipt before asking Codex for anything is queued again with its text (#1578), as is one whose claim it never said `starting` for when its connection ended (#1507). One whose claim the Codex desktop app's receiver gave back with a `held` receipt (Codex refused a second writer while the app holds the conversation) is queued again with the time of the first such refusal, and from 30 minutes after it is never handed out again and is refused as not sent (`APP_STILL_OPEN`); a receiver of another surface that takes it over starts no such time (#557). A message a hook handed back may already have been shown to its host: an earlier hook may have written it without its acceptance being recorded, or a later receipt may have made an accepted one uncertain; a board start makes it `uncertain` / `BOARD_RESTARTED` (#1407) |
 | uncertain | Claimed durably with no acceptance on record: before delivery, or after a disconnect or timeout. Also an accepted message that a later receipt reports uncertain (for a hook's message, #1407), or that expired or was dismissed |
 | accepted | Adapter reports transport acceptance; no session ACK yet. Stays accepted across a disconnect (marked disconnected) and is not sent again while it stays accepted |
 | acknowledged | Adapter supplies the current session's actual `ACK <nonce>` line |
@@ -585,7 +600,8 @@ omits nonces; only the receiver's claimed delivery supplies one. Receipts cannot
 hub's reserved `EXPIRED` or `DISMISSED` errors. Send and claim still require the current turn.
 A restart hands out nothing by itself; a later hook can still claim, as "Next-turn mailbox" says.
 It applies the age limit, and it marks disconnected, as a disconnect would, the open messages whose
-target is gone: a live receiver's connection, or a mailbox whose session ended or which expired.
+target is gone: a live receiver's connection, or a mailbox whose session ended. A queued message of a
+mailbox that expired stays queued for that session's return (#1432); what that mailbox had handed out is marked.
 Messages of a mailbox that is still enrolled get no disconnected mark; what a hook was handed before
 the start reads Unsure, as "Next-turn mailbox" says. A restart or a disconnect gives an
 uncertain message no extra time. After expiry or dismissal that message no longer stops the card from sending.

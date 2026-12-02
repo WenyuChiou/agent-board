@@ -20,6 +20,23 @@ export const folderOf = (project: string): string => {
   return isWindows && /^[A-Za-z]:(\/|$)/.test(path) ? path.toLowerCase() : path
 }
 
+// An agent's hooks write a turn's question as "short label — the question as asked" in their block
+// (`source=turns`), where the agent's own report and an inbox capture write the question alone. So a
+// turn block's question reads as its whole line and as its note, and a copy with either words is the
+// same question: the two copies of one turn's question are one card (#1829).
+export const askWords = (text: string, note: string, isNoteAsked = false): string[] => {
+  const whole = questionWords(note === '' ? text : `${text} — ${note}`)
+  const asked = isNoteAsked && note !== '' ? questionWords(note) : whole
+  return asked === whole ? [whole] : [whole, asked]
+}
+
+export const recordWords = (record: QuestionRecord): string[] => {
+  const text = record.source?.text ?? ''
+  const at = text.indexOf(' — ')
+  const isTurns = record.source?.kind === 'block' && sourceSnapshot(record.source.data)?.auto?.source === 'turns'
+  return at < 0 || !isTurns ? [record.words] : [record.words, ...askWords(text.slice(0, at).trim(), text.slice(at + 3).trim(), true).slice(1)]
+}
+
 const copyKey = (agent: string, dir: string | null | undefined, words: string): string | null =>
   dir === null || dir === undefined || dir.trim() === '' ? null : partsKey3(agent === '' ? 'claude' : agent.toLowerCase(), folderOf(dir), words)
 
@@ -40,16 +57,16 @@ export const recordFolder = (record: QuestionRecord | undefined): string | null 
 // ledger has a record of: a copy with no record has no age and no identity yet (a block cut off in
 // the middle of a write). This session's own question is answered in the pane, and a hand-kept one
 // is the person's own step to tick: each stays a card of its own.
-export const itemKey = (item: WaitingItem): string | null =>
-  item.where !== 'other' || item.questionId === undefined ? null : copyKey(item.agent, item.dir, questionWords(item.note === '' ? item.text : `${item.text} — ${item.note}`))
+const itemKeys = (item: WaitingItem): string[] =>
+  item.where !== 'other' || item.questionId === undefined ? [] : askWords(item.text, item.note, item.isNoteAsked === true).flatMap(words => copyKey(item.agent, item.dir, words) ?? [])
 
-const recordKey = (record: QuestionRecord): string | null => {
+const recordKeys = (record: QuestionRecord): string[] => {
   try {
     const [project, agent] = JSON.parse(record.scope) as unknown[]
     // A hand-kept task's scope names `manual` as its agent.
-    return typeof project !== 'string' || typeof agent !== 'string' || agent === 'manual' ? null : copyKey(agent, recordFolder(record), record.words)
+    return typeof project !== 'string' || typeof agent !== 'string' || agent === 'manual' ? [] : recordWords(record).flatMap(words => copyKey(agent, recordFolder(record), words) ?? [])
   } catch {
-    return null
+    return []
   }
 }
 
@@ -82,16 +99,16 @@ export const closedCopies = (records: readonly QuestionRecord[], marked: Readonl
     if (record.isUnresolved !== false && !marked.has(record.id)) return
     const after = next.get(rank)
     if (!marked.has(record.id) && record.resolvedAt === undefined && after !== undefined && records[after]?.words === record.words) return
-    const key = recordKey(record)
-    if (key === null) return
     const isHidden = marked.has(record.id)
     const at: Seen = record.isUnresolved === false && record.resolvedAt !== undefined
       ? { at: record.resolvedAt, rank: -1 }
       : { at: record.firstObserved, rank, ...(isHidden ? { isHidden: true } : {}) }
-    const sessions = closed.get(key) ?? new Map<string, Seen>()
-    const had = sessions.get(record.scope)
-    if (had === undefined || isBefore(had, at)) sessions.set(record.scope, at)
-    closed.set(key, sessions)
+    for (const key of recordKeys(record)) {
+      const sessions = closed.get(key) ?? new Map<string, Seen>()
+      const had = sessions.get(record.scope)
+      if (had === undefined || isBefore(had, at)) sessions.set(record.scope, at)
+      closed.set(key, sessions)
+    }
   })
 
   return closed
@@ -148,21 +165,23 @@ export const mergeCopies = (copies: readonly Copy[], closed: ReadonlyMap<string,
     }
   }
 
+  // Copies that share any key are one question: a turn block's copy links its whole line and its
+  // note (#1829), so the groups are joined through every key a copy has.
   const remaining = copies.filter(copy => !gone.has(copy.item))
-  const groups = new Map<string, Copy[]>()
+  const groupOf = new Map<string, { keys: Set<string>; copies: Copy[] }>()
   for (const copy of remaining) {
-    const key = itemKey(copy.item)
-    if (key === null) continue
-    const group = groups.get(key)
-    if (group === undefined) groups.set(key, [copy])
-    else group.push(copy)
+    const keys = itemKeys(copy.item)
+    if (keys.length === 0) continue
+    const joined = [...new Set(keys.flatMap(key => groupOf.get(key) ?? []))]
+    const into = { keys: new Set([...keys, ...joined.flatMap(one => [...one.keys])]), copies: [...joined.flatMap(one => one.copies), copy] }
+    for (const key of into.keys) groupOf.set(key, into)
   }
 
-  for (const [key, every] of groups) {
+  for (const { keys, copies: every } of new Set(groupOf.values())) {
     const sessions = new Map<string, number>()
     for (const copy of every) sessions.set(copy.scope, (sessions.get(copy.scope) ?? 0) + 1)
     const group = every.filter(copy => copy.scope !== '' && sessions.get(copy.scope) === 1)
-    const closedHere = [...(closed.get(key) ?? [])]
+    const closedHere = [...new Map([...keys].flatMap(key => [...(closed.get(key) ?? [])]).sort(([, a], [, b]) => (isBefore(a, b) ? -1 : 1)))]
     // A review-only copy has no Hide of its own, so its own session's answer or hide closes it too.
     const isCovered = (copy: Copy): boolean =>
       copy.at > 0 && closedHere.some(([scope, seen]) =>
