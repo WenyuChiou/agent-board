@@ -284,7 +284,8 @@ test('codex-cli-resume: never mid-turn, and a listing, a refused starting receip
     assert.equal(r.runs.length, 0)
     r.app.kill()
   }
-  // An ended or removed session leaves the board's list: let go, never resumed, and its retry wait is dropped.
+  // A session that leaves the board's list (removed, or ended another way than by the daemon's unload, which stays listed:
+  // tests/codex-cli-ended.test.mjs): let go, never resumed, and its retry wait is dropped.
   {
     let listed = [{ id: THREAD, dir: DIR }]
     const r = receiver({ sessions: () => listed, results: [writerHeld] })
