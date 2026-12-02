@@ -545,12 +545,17 @@ class AckDropped(Base):
         asked = len(self.board.actions('ack'))
         self.assertGreater(asked, 20)
         self.assertEqual(len(self.ctx.injected), 1)
+        # At exactly 30 minutes from the take the ACK is not asked again.
+        self.clock.now = 1000 + 1800
+        self.receiver.settle()
+        self.assertEqual(len(self.board.actions('ack')), asked)
+        self.assertEqual(logged(self, 'ACK_DROPPED'), 1)
         for _ in range(5):
             self.clock.now += 61
             self.receiver.poll()
         # Dropped at 30 minutes from its take: no more calls, logged once; the board freed the next answer, and the
         # first is never injected again.
-        self.assertLessEqual(len(self.board.actions('ack')), asked + 1)
+        self.assertEqual(len(self.board.actions('ack')), asked)
         self.assertEqual(logged(self, 'ACK_DROPPED'), 1)
         self.assertEqual(len(self.ctx.injected), 2)
         self.assertIn('ACK %s' % two['nonce'], self.ctx.injected[1][0])
@@ -636,7 +641,7 @@ class RealCodes(Base):
 
     def test_real_codes(self):
         real = json.loads(os.environ['HERMES_PLUGIN_CODES'])
-        self.assertEqual(real, {'dismissed': 'MESSAGE_DISMISSED', 'offline': 'OFFLINE', 'starting': 'BOARD_NOT_RUNNING'})
+        self.assertEqual(real, {'dismissed': 'MESSAGE_DISMISSED', 'offline': 'OFFLINE', 'starting': 'BOARD_NOT_RUNNING', 'damaged': 'INVALID_ID'})
         # The stand-in answers the same codes in the same states.
         self.turn('s1')
         one = self.board.queue('s1', 'Synthetic board answer')
@@ -645,13 +650,166 @@ class RealCodes(Base):
         self.board.dismiss(one)
         self.assertEqual(self.board('ack', 's1', flags), {'ok': False, 'code': real['dismissed']})
         self.assertEqual(self.board('ack', 'nobody', flags), {'ok': False, 'code': real['offline']})
-        # And the plugin ends only the first: the other two stay owed and are asked again.
+        # And the plugin ends only the first: the others stay owed and are asked again at each settle.
         for state, code in real.items():
-            receiver = self.plugin.Receiver(Ctx(), lambda *_args, **_kwargs: {'ok': False, 'code': code}, self.folder,
-                                            clock=self.clock, pid=4243, log=self.logged.append)
+            calls = []
+            receiver = self.plugin.Receiver(Ctx(), lambda *args, **_kwargs: calls.append(args) or {'ok': False, 'code': code},
+                                            self.folder, clock=self.clock, pid=4243, log=self.logged.append)
             receiver.owed = [({'id': 'm1', 'nonce': 'a00001', 'session': 's1', 'at': self.clock()}, 'ACK a00001')]
             receiver.settle()
+            receiver.settle()
             self.assertEqual(len(receiver.owed), 0 if state == 'dismissed' else 1, code)
+            self.assertEqual(len(calls), 1 if state == 'dismissed' else 2, code)
+
+
+class AckStoreCodes(Base):
+    """INVALID_ID and INVALID_TEXT can come from another, damaged record in the store, so they are asked again."""
+
+    def test_invalid_codes_stay_owed(self):
+        for code in ('INVALID_ID', 'INVALID_TEXT'):
+            self.setUp()
+            self.turn('s1')
+            one = self.board.queue('s1', 'Synthetic board answer')
+            self.receiver.deliver()
+            self.board.codes['ack'] = code
+            self.injected_turn('s1')
+            self.clock.now += 61
+            self.receiver.poll()
+            del self.board.codes['ack']
+            self.clock.now += 61
+            self.receiver.poll()
+            self.assertEqual(self.board.status(one), 'acknowledged', code)
+            self.assertEqual(logged(self, 'ACK_REFUSED'), 0, code)
+            self.assertEqual(len(self.ctx.injected), 1, code)
+
+
+def real_receiver(test, config, answers):
+    """A receiver on the real board script, keeping each answer it got."""
+    call = test.plugin.board_call(config)
+    def keep(*args, **kwargs):
+        answer = call(*args, **kwargs)
+        answers.append((args[0], answer))
+        return answer
+    return test.plugin.Receiver(test.ctx, keep, test.folder, clock=test.clock, pid=4242, log=test.logged.append)
+
+
+def answered(answers, action):
+    return [answer for name, answer in answers if name == action]
+
+
+class StoreDamaged(Base):
+    """Run by tests/hermes-plugin.test.mjs with HERMES_PLUGIN_BOARD: the real board script and its message store."""
+
+    def test_real_damaged_store(self):
+        config = json.loads(os.environ['HERMES_PLUGIN_BOARD'])
+        store = os.path.join(config['directory'], 'messages.json')
+        answers = []
+        receiver = real_receiver(self, config, answers)
+        session = config['session']
+        receiver.pre_llm_call(session_id=session, user_message='Synthetic prompt')
+        receiver.post_llm_call(session_id=session, user_message='Synthetic prompt', assistant_response='Synthetic reply')
+        self.assertEqual(len(self.ctx.injected), 1, self.logged)
+        text = self.ctx.injected[0][0]
+        nonce = text.split('ACK ', 1)[1][:6]
+        # Another record in the store gets a damaged id, so a store read answers INVALID_ID.
+        with open(store, encoding='utf8') as file:
+            good = file.read()
+        whole = json.loads(good)
+        whole['messages'].append(dict(next(one for one in whole['messages'] if one['id'] == config['message']), id='damaged id!'))
+        with open(store, 'w', encoding='utf8', newline='') as file:
+            json.dump(whole, file)
+        receiver.pre_llm_call(session_id=session, user_message=text)
+        receiver.post_llm_call(session_id=session, user_message=text, assistant_response='ACK %s\nSynthetic answer' % nonce)
+        self.assertEqual(answered(answers, 'ack'), [{'ok': False, 'code': 'INVALID_ID'}])
+        self.assertEqual(len(receiver.owed), 1)
+        # The record is repaired: the next poll saves the original ACK, and nothing is injected twice.
+        with open(store, 'w', encoding='utf8', newline='') as file:
+            file.write(good)
+        self.clock.now += 61
+        receiver.poll()
+        self.assertEqual(answered(answers, 'ack')[-1], {'ok': True})
+        self.assertEqual(receiver.owed, [])
+        self.assertEqual(len(self.ctx.injected), 1)
+        receiver.close()
+        print(json.dumps({'nonce': nonce}))
+
+
+class EndFails(Base):
+    """An end the board did not save keeps the live record: asked at most three times, 1 s apart, inside CLOSE_WAIT."""
+
+    def sleeps(self, receiver, then=None):
+        slept = []
+        def sleep(seconds):
+            slept.append(seconds)
+            self.clock.now += seconds
+            if then is not None:
+                then(len(slept))
+        receiver.sleep = sleep
+        return slept
+
+    def test_three_tries_then_kept(self):
+        self.turn('s1')
+        self.board.codes['end'] = 'BOARD_NOT_RUNNING'
+        slept = self.sleeps(self.receiver)
+        self.receiver.close()
+        self.assertEqual(len(self.board.actions('end')), 3)
+        self.assertEqual(slept, [1, 1])
+        self.assertIsNotNone(self.record())
+        self.assertEqual(logged(self, 'END_FAILED'), 1)
+
+    def test_no_answer_then_ok(self):
+        self.turn('s1')
+        self.board.fail.add('end')
+        self.sleeps(self.receiver, lambda tries: self.board.fail.discard('end'))
+        self.receiver.close()
+        self.assertEqual(len(self.board.actions('end')), 2)
+        self.assertIsNone(self.record())
+        self.assertEqual(logged(self, 'END_FAILED'), 0)
+
+    def test_inside_the_close_wait(self):
+        # The take under way used 29.5 of the 30 seconds: one try, and no wait past the close's own limit.
+        self.turn('s1')
+        self.board.codes['end'] = 'BOARD_NOT_RUNNING'
+        slept = self.sleeps(self.receiver)
+        self.receiver.idle = SlowIdle(0, lambda: setattr(self.clock, 'now', self.clock.now + 29.5))
+        self.receiver.close()
+        self.assertEqual(len(self.board.actions('end')), 1)
+        self.assertEqual(slept, [])
+        self.assertIsNotNone(self.record())
+        self.assertEqual(logged(self, 'END_FAILED'), 1)
+
+    def test_real_end_fails_then_ok(self):
+        config = json.loads(os.environ['HERMES_PLUGIN_BOARD'])
+        answers = []
+        receiver = real_receiver(self, config, answers)
+        session = config['session']
+        receiver.pre_llm_call(session_id=session, user_message='Synthetic prompt')
+        receiver.post_llm_call(session_id=session, user_message='Synthetic prompt', assistant_response='Synthetic reply')
+        # A hub still starting (its lock names a live process, its owner record is empty): the end is not saved.
+        lock, owner = os.path.join(config['directory'], 'server.lock'), os.path.join(config['directory'], 'server.owner')
+        with open(lock, 'w') as file:
+            file.write(str(os.getpid()))
+        with open(owner, 'w') as file:
+            file.write('')
+        record = receiver.record
+        self.assertTrue(os.path.exists(record))
+        receiver.sleep = lambda seconds: None
+        receiver.close()
+        ends = answered(answers, 'end')
+        self.assertEqual(len(ends), 3, ends)
+        self.assertTrue(all(isinstance(one, dict) and one.get('ok') is False for one in ends), ends)
+        self.assertTrue(os.path.exists(record))
+        self.assertEqual(logged(self, 'END_FAILED'), 1)
+        # The hub is gone: a later end is saved, and the live record goes.
+        os.remove(lock)
+        os.remove(owner)
+        again = real_receiver(self, config, answers)
+        again.switch(session)
+        again.sleep = lambda seconds: None
+        again.close()
+        self.assertEqual(answered(answers, 'end')[-1], {'ok': True})
+        self.assertFalse(os.path.exists(record))
+        print(json.dumps({'ends': ends}))
 
 
 class Interrupted(Base):

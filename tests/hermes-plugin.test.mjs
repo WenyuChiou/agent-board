@@ -117,14 +117,51 @@ test('hermes-plugin: the stand-in board answers an ACK with the codes the real b
     const flags = ['--id', 'hermes-dismissed', '--nonce', taken.message.nonce]
     const dismissed = mailbox('ack', session, flags)
     const offline = mailbox('ack', 'synthetic-session-with-no-mailbox', flags)
+    // Another record in the store with a damaged id: the ACK's own message is fine, the store read is not.
+    const file = join(directory, 'messages.json')
+    const good = readFileSync(file, 'utf8')
+    const whole = JSON.parse(good)
+    writeFileSync(file, JSON.stringify({ ...whole, messages: [...whole.messages, { ...whole.messages[0], id: 'damaged id!' }] }))
+    const damaged = mailbox('ack', session, flags)
+    writeFileSync(file, good)
     // A hub still starting: its lock names a live process and its owner record is still empty.
     writeFileSync(join(directory, 'server.lock'), String(process.pid))
     writeFileSync(join(directory, 'server.owner'), '')
     const starting = mailbox('ack', session, flags)
-    for (const answer of [dismissed, offline, starting]) assert.equal(answer.ok, false)
-    const codes = { dismissed: dismissed.code, offline: offline.code, starting: starting.code }
+    for (const answer of [dismissed, offline, starting, damaged]) assert.equal(answer.ok, false)
+    const codes = { dismissed: dismissed.code, offline: offline.code, starting: starting.code, damaged: damaged.code }
     run(['RealCodes'], { ...process.env, HERMES_PLUGIN_CODES: JSON.stringify(codes) })
   } finally { rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 }) }
+})
+
+// The real board script with one queued answer for a synthetic Hermes session, for a case of hermes_plugin_test.py.
+const realCase = async (name, queue) => {
+  const home = mkdtempSync(join(tmpdir(), 'hermes-plugin-'))
+  try {
+    const { enrollMailbox } = await importTs('../hooks/hook-messages.ts')
+    const { queueMessage } = await importTs('../hooks/messaging.ts')
+    const { board, progress, env, directory } = await realBoard(home)
+    const session = 'synthetic-hermes-session'
+    const now = Date.now()
+    const enrolled = enrollMailbox({ messages: [] }, 'hermes', session, 'CLI', now, 43_200_000)
+    const state = queue ? queueMessage(enrolled, { id: 'hermes-board-answer', target: enrolled.mailboxes[0].id, turn: 'session', text: 'Synthetic board answer' }, 'board', enrolled.mailboxes[0], now).state : enrolled
+    writeFileSync(join(directory, 'messages.json'), JSON.stringify({ version: 2, ...state }))
+    const config = { node: process.execPath, board, home, progress, session, directory, message: 'hermes-board-answer' }
+    run([name], { ...env, HERMES_PLUGIN_BOARD: JSON.stringify(config) })
+    return JSON.parse(readFileSync(join(directory, 'messages.json'), 'utf8'))
+  } finally { rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 }) }
+}
+
+test('hermes-plugin: an ACK answered INVALID_ID or INVALID_TEXT (a damaged record elsewhere in the store) stays owed, and after the repair the next poll saves it with no second injection', async () => {
+  run(['AckStoreCodes'])
+  const store = await realCase('StoreDamaged.test_real_damaged_store', true)
+  const message = store.messages.find(one => one.id === 'hermes-board-answer')
+  assert.equal(message.status, 'acknowledged')
+})
+
+test('hermes-plugin: an end the board did not save keeps the live record, asked at most three times 1 s apart inside the close wait, and a later saved end removes it', async () => {
+  run(['EndFails.test_three_tries_then_kept', 'EndFails.test_no_answer_then_ok', 'EndFails.test_inside_the_close_wait'])
+  await realCase('EndFails.test_real_end_fails_then_ok', false)
 })
 
 test('hermes-plugin: an interrupted or failed turn sends no ACK and frees the next idle', () => { run(['Interrupted']) })
