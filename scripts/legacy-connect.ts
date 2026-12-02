@@ -1,4 +1,4 @@
-import { reporterPs1, reporterSh, agentHooks, codexWorkerCommands, setupOwnership, boardLangOf, boardScriptFor, connectDataRoots, connectPath, COLLISION, DELETE, generatedFile, hasAntigravityHook, hasInstallerAntigravityHook, hasOurHook, HOOK_WORKER, isInstallerSkill, isNodeSupported, isReleased, isReleasedBoard, NODE_MIN, OPENCLAW_MIN, openclawSavedBy, openclawTooOld, setupAgents, setupLines, setupProblemText, worseHook } from '../hooks/connect-pure'
+import { CODEX_RECORD_LIMIT, reporterPs1, reporterSh, agentHooks, codexWorkerCommands, setupOwnership, boardLangOf, boardScriptFor, connectDataRoots, connectPath, COLLISION, DELETE, generatedFile, hasAntigravityHook, hasInstallerAntigravityHook, hasOurHook, HOOK_WORKER, isInstallerSkill, isNodeSupported, isReleased, isReleasedBoard, NODE_MIN, OPENCLAW_MIN, openclawSavedBy, openclawTooOld, setupAgents, setupLines, setupProblemText, worseHook } from '../hooks/connect-pure'
 import type { AgentSetup, ConnectContext, HookState, SetupNotice, SetupProblem, SetupState } from '../hooks/connect-pure'
 import { langOf, STRINGS } from '../hooks/strings'
 import type { ConnectTransaction, LegacyConnectRequest } from './connect-transaction'
@@ -10,6 +10,18 @@ import { sha256 } from '../hooks/sha256'
 import { hookWorker } from '../hooks/hook-safety'
 import { encodedCommandText } from '../hooks/local-agents'
 import { boardPromptHelper, boardRequestWords, deliveryRequestWords } from '../hooks/board-commands'
+
+const stringsIn = (value: unknown, into = new Set<string>()): Set<string> => {
+  if (typeof value === 'string') into.add(value)
+  else if (Array.isArray(value)) for (const one of value) stringsIn(one, into)
+  else if (value !== null && typeof value === 'object') for (const one of Object.values(value)) stringsIn(one, into)
+  return into
+}
+// Which of these commands a hooks file still holds; null when the file does not read as JSON, so nothing is known of it.
+const stillHeld = (text: string | null, commands: readonly string[]): string[] | null => {
+  if (text === null) return null
+  try { const held = stringsIn(JSON.parse(text)); return commands.filter(one => held.has(one)) } catch { return null }
+}
 
 const skillFolder = (file: string): string | null => /[\\/]SKILL\.md$/.test(file) ? file.replace(/[\\/][^\\/]*$/, '') : null
 
@@ -26,6 +38,24 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
   const sep = isWin ? '\\' : '/'
   const codexHome = request.dirs?.codex ?? [home, '.codex'].join(sep)
   const codexSource = [codexHome, 'hooks.json'].join(sep)
+  // The connect record's key for a hooks.json (#1838): the Codex home's real path, written as connectPath does, so a link
+  // to the home, or another capitalisation of it on Windows, reaches the entry the home already has.
+  const codexKey = (file: string): string => {
+    const cut = Math.max(file.lastIndexOf('/'), file.lastIndexOf('\\'))
+    return connectPath(transaction.real(file.slice(0, cut)) + sep + file.slice(cut + 1), isWin)
+  }
+  const sourceKey = codexKey(codexSource)
+  // Every entry that names this hooks.json under any spelling (a record from an older build holds the literal path). A
+  // lookup reads them all; a save writes the one normal key and deletes the rest.
+  const aliasKeys = (): string[] => Object.keys(transaction.state.codexCommands ?? {}).filter(key => connectPath(key, isWin) === sourceKey)
+  const recordedCommands = (): string[] | undefined => {
+    const keys = aliasKeys()
+    return keys.length === 0 ? undefined : [...new Set(keys.flatMap(key => transaction.state.codexCommands![key]!))]
+  }
+  const setRecord = (commands: string[] | null): void => {
+    for (const key of aliasKeys()) delete transaction.state.codexCommands![key]
+    if (commands !== null) (transaction.state.codexCommands ??= {})[sourceKey] = commands
+  }
   // A missing hooks.json has no hash, so the 0.23 upgrade path cannot remember an empty one.
   const codexBefore = existsSync(codexSource) ? readMaybe(codexSource) : null
   const beforeHash = codexBefore === null ? null : sha256(codexBefore)
@@ -139,7 +169,23 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
   const hermesFolder = transaction.state.hermesProgress ?? transaction.state.connectedProgress
   // Codex's worker commands are ours by this connector's record of what it wrote, not by their text (#1838). The record
   // holds every Codex home's commands, so a connect reads only the entry of the hooks.json it works on and never edits another's.
-  const hookContext: ConnectContext = { home, sep, isWindows: isWin, script, inbox: inboxPath(path), codexHome, grokHome, hermesHome, openclawHome, opencodeHome, board, node: nodePath, antigravityNode, progress: path, previousProgress: hermesFolder, codexCommands: transaction.state.codexCommands?.[codexSource], s: STRINGS[fileLang] }
+  const hookContext: ConnectContext = { home, sep, isWindows: isWin, script, inbox: inboxPath(path), codexHome, grokHome, hermesHome, openclawHome, opencodeHome, board, node: nodePath, antigravityNode, progress: path, previousProgress: hermesFolder, codexCommands: recordedCommands(), s: STRINGS[fileLang] }
+  // Recorded before the hooks.json is written, so a connect stopped half way still knows which worker commands are its own.
+  // Nothing still installed is ever dropped to make room (#1838): this file's entry keeps only the commands it still holds
+  // (a failed connect's are gone with the next run), and a new file's entry first clears the ones whose file is gone or holds
+  // none of theirs. When the record is still full, false: Codex is left out of this connect instead of losing track of a worker.
+  const recordCodex = (text: string): boolean => {
+    const earlier = recordedCommands()
+    const map = transaction.state.codexCommands ?? {}
+    if (earlier === undefined) {
+      for (const [key, list] of Object.entries(map)) if (!transaction.exists(key) || stillHeld(readMaybe(key), list)?.length === 0) delete map[key]
+      if (Object.keys(map).length >= CODEX_RECORD_LIMIT) return false
+    }
+    const next = [...new Set([...(stillHeld(text, earlier ?? []) ?? earlier ?? []), ...codexWorkerCommands(hookContext)])]
+    if (next.length > CODEX_RECORD_LIMIT) return false
+    setRecord(next)
+    return true
+  }
   const hooks = agentHooks(hookContext)
   let hasCodexLanded = false
   const { managed: setupManaged, skillOnly: setupSkillOnly, held: setupHeld } = setupOwnership(hooks, home, sep, existsSync, readMaybe)
@@ -280,10 +326,12 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
         }
       }
       const after = hook.edit(before, remove || (hook.agent === 'openclaw' && openclawOld !== null), previous)
-      // Recorded before the file is written, so a connect stopped half way still knows which worker commands are its own.
-      if (!remove && hook.agent === 'codex' && hook.label !== '' && typeof after === 'string' && after !== before) {
-        const record = transaction.state.codexCommands ??= {}
-        record[codexSource] = [...new Set([...(record[codexSource] ?? []), ...codexWorkerCommands(hookContext)])].slice(-16)
+      if (!remove && hook.agent === 'codex' && hook.label !== '' && typeof after === 'string' && after !== before && !recordCodex(before)) {
+        mark(hook, 'failed')
+        failedLabels.add(hook.label)
+        failed.add(hook.agent)
+        warn(`writeFailed:${hook.file}`, { message: 'connectFailed', args: [hook.label, hook.file] })
+        continue
       }
       if ((hook.generated && exists && before === '') || after === COLLISION) {
         preserve(hook.file)
@@ -366,15 +414,14 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
   // connect's others came out with it). Another home's entry is never touched. An entry goes only once the file is
   // gone or reads as JSON with none of its commands in it: a file that could not be read or changed keeps it, so a
   // later connect or removal still knows which workers are ours.
-  const records = transaction.state.codexCommands
   const written = codexWorkerCommands(hookContext)
-  if (!remove && hasCodexLanded && written.length > 0) (transaction.state.codexCommands ??= {})[codexSource] = written
-  else if (records?.[codexSource] !== undefined) {
-    const known = new Set([...records[codexSource]!, ...written])
-    const holdsOne = (value: unknown): boolean => typeof value === 'string' ? known.has(value) : Array.isArray(value) ? value.some(holdsOne) : value !== null && typeof value === 'object' && Object.values(value).some(holdsOne)
-    let isGone = !existsSync(codexSource)
-    if (!isGone) try { isGone = !holdsOne(JSON.parse(readLocal(codexSource))) } catch {}
-    if (isGone) delete records[codexSource]
+  const recorded = recordedCommands()
+  if (!remove && hasCodexLanded && written.length > 0) setRecord(written)
+  else if (recorded !== undefined) {
+    let text: string | null = null
+    if (existsSync(codexSource)) try { text = readLocal(codexSource) } catch {}
+    const held = existsSync(codexSource) ? stillHeld(text, [...new Set([...recorded, ...written])]) : []
+    if (held?.length === 0) setRecord(null)
   }
   if (transaction.state.codexCommands !== undefined && Object.keys(transaction.state.codexCommands).length === 0) delete transaction.state.codexCommands
   const codexCurrent = existsSync(codexSource) ? readMaybe(codexSource) : null
@@ -413,13 +460,13 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
   }
   if (remove) {
     // Keep both files while a hook that runs the worker could not be taken out.
-    // So do both while a Codex hooks.json still holds a worker: one another Codex home keeps in its record, or a
-    // command naming this worker that no record owns (a person's own, or one written with a Node path the record lost).
-    // The text check only keeps files; it never makes a command ours.
-    const workerPaths = [worker, JSON.stringify(worker).slice(1, -1), worker.replace(/'/g, "''")].map(one => isWin ? one.toLowerCase() : one)
+    // So do both while a Codex hooks.json still holds a worker: one another Codex home keeps in its record, or any file
+    // that is unreadable or names the worker file, as a person's own hook does, or one written with a Node path the
+    // record lost. Only the worker's file name is looked for, in the text and in a decoded -EncodedCommand payload, so a
+    // path quoted any way still shows. The check only keeps files; it never makes a command ours.
     const namesWorker = (text: string): boolean => {
       const texts = [text, ...[...text.matchAll(/-EncodedCommand\s+([A-Za-z0-9+/]+={0,2})/g)].flatMap(match => { try { return [encodedCommandText(match[1]!)] } catch { return [] } })]
-      return texts.some(one => workerPaths.some(path => (isWin ? one.toLowerCase() : one).includes(path)))
+      return texts.some(one => (isWin ? one.toLowerCase() : one).includes(HOOK_WORKER))
     }
     const isCodexLeft = Object.keys(transaction.state.codexCommands ?? {}).length > 0 || [codexSource, ...Object.keys(transaction.state.codexCommands ?? {})].some(file => {
       if (!existsSync(file)) return false

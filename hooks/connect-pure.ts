@@ -281,6 +281,9 @@ const antigravitySigns = (ctx: ConnectContext): string[] => ['antigravity', 'ant
 export const ANTIGRAVITY_HOOK = 'agent-board'
 const INSTALLER_ANTIGRAVITY_HOOK = 'agent-board-local'
 export const HOOK_WORKER = 'progress-hook.mjs'
+// How many Codex hooks files the connect record holds, and how many worker commands per file. The connect never drops a
+// command still installed to make room: past the limit it leaves Codex out and says so.
+export const CODEX_RECORD_LIMIT = 64
 
 export const hasAntigravityHook = (text: string): boolean => {
   const config = readConfig(text)

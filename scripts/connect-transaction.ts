@@ -1,8 +1,8 @@
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createHash, randomBytes } from 'node:crypto'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import type { Lang, Strings } from '../hooks/i18n'
-import { BOARD_FOR, agentHooks, connectDataRoots, connectPath, isNodeSupported, isSetupState, setupOwnership, nodeVersionOf, setupSeed, setupProblemText, withoutSection } from '../hooks/connect-pure'
+import { BOARD_FOR, CODEX_RECORD_LIMIT, agentHooks, connectDataRoots, connectPath, isNodeSupported, isSetupState, setupOwnership, nodeVersionOf, setupSeed, setupProblemText, withoutSection } from '../hooks/connect-pure'
 import { hermesHome } from '../hooks/hermes-home'
 import { managedCommandLines } from '../hooks/codex-fallback'
 import { codexBinaryOf, codexConfigHash, findCodexExecutable, inspectCodexHooks } from './codex-host'
@@ -88,7 +88,7 @@ export class ConnectTransaction {
       if (state.hermesProgress !== undefined && (typeof state.hermesProgress !== 'string' || !isAbsolute(state.hermesProgress))) throw new Error('INVALID_CONNECT_STATE')
       // A flat list was an earlier shape that never shipped: it says nothing of which file holds what, so it is no record.
       if (Array.isArray(state.codexCommands)) delete state.codexCommands
-      if (state.codexCommands !== undefined && (state.codexCommands === null || typeof state.codexCommands !== 'object' || Object.keys(state.codexCommands).length > 16 || Object.entries(state.codexCommands).some(([file, list]) => !isAbsolute(file) || !Array.isArray(list) || list.length > 16 || list.some(command => typeof command !== 'string' || command === '' || command.length > 32768)))) throw new Error('INVALID_CONNECT_STATE')
+      if (state.codexCommands !== undefined && (state.codexCommands === null || typeof state.codexCommands !== 'object' || Object.keys(state.codexCommands).length > CODEX_RECORD_LIMIT || Object.entries(state.codexCommands).some(([file, list]) => !isAbsolute(file) || !Array.isArray(list) || list.length > CODEX_RECORD_LIMIT || list.some(command => typeof command !== 'string' || command === '' || command.length > 32768)))) throw new Error('INVALID_CONNECT_STATE')
       if (state.version !== 1 || !Number.isSafeInteger(state.revision) || state.revision < 0 || typeof state.disabled !== 'boolean' || state.owned === null || typeof state.owned !== 'object' || Array.isArray(state.owned) || Object.entries(state.owned).some(([file, value]) => !isAbsolute(file) || typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value)) || !Array.isArray(state.notified) || state.notified.some(value => typeof value !== 'string') || state.boardLang !== undefined && langOf(state.boardLang) !== state.boardLang || state.setup !== undefined && !isSetupState(state.setup)) throw new Error('INVALID_CONNECT_STATE')
       if (state.pending !== undefined) {
         if (state.pending === null || typeof state.pending !== 'object' || typeof state.pending.bundle !== 'string' || !/^[a-f0-9]{64}$/.test(state.pending.bundle)) throw new Error('INVALID_CONNECT_STATE')
@@ -121,6 +121,12 @@ export class ConnectTransaction {
   }
 
   exists(file: string): boolean { return existsSync(file) }
+
+  // A folder's real path (links and the disk's own capitalisation resolved), or the folder as given when it does not resolve.
+  real(folder: string): string {
+    try { return realpathSync.native(folder) } catch {}
+    try { return realpathSync(folder) } catch { return folder }
+  }
 
   maybe(file: string): string | null { try { return this.read(file) } catch { return null } }
 
