@@ -57,7 +57,14 @@ const fixture = async (folder, fn) => {
       ...process.env, HOME: home, USERPROFILE: home, LANG: 'en', CI: '1', NO_COLOR: '1', AGENT_BOARD_SETUP_COMMAND: '',
       AGENT_BOARD_TEST_PID: String(process.pid), XDG_RUNTIME_DIR: join(home, 'runtime'),
       LOCALAPPDATA: join(home, 'AppData', 'Local'), APPDATA: join(home, 'AppData', 'Roaming'),
+      // The process agy started the hook worker from, as the worker names it, and its row in a synthetic process table (`pid
+      // ppid startMs`): here the test process, its own parent, so the long hold sees agy alive (#2045).
+      AGENT_BOARD_HOOK_PARENT: String(process.pid), AGENT_BOARD_TEST_PROCESS_TABLE: join(home, 'process-table.txt'),
     }
+    const addProcess = (pid, ppid, started = Date.now()) => appendFileSync(env.AGENT_BOARD_TEST_PROCESS_TABLE, `${pid} ${ppid} ${started}
+`)
+    writeFileSync(env.AGENT_BOARD_TEST_PROCESS_TABLE, '')
+    addProcess(process.pid, process.pid)
     const directory = tsMod.defaultMessagesDirectory(progress, home, env, process.platform)
     const transcript = join(home, '.gemini', folder, 'brain', 'synthetic-conversation', '.system_generated', 'logs', 'transcript.jsonl')
     // agy's own database of this conversation: agy writes it about a second after the person stops the turn (Esc, Ctrl+C), and
@@ -87,7 +94,7 @@ const fixture = async (folder, fn) => {
       const child = spawn(process.execPath, [script, '--home', home, '--data-dir', root, '--progress-file', progress,
         '--agent', 'antigravity', '--agent-status', '--state', 'waiting', '--event', event,
         '--hook-deadline', String(opts.deadline ?? Date.now() + (opts.deadlineMs ?? 6000)),
-      ], { cwd: home, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+      ], { cwd: home, env: { ...env, ...opts.env }, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
       children.add(child)
       let stdout = '', stderr = ''
       child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8')
@@ -238,7 +245,7 @@ const fixture = async (folder, fn) => {
       }
     }
 
-    await fn({ home, root, script, progress, directory, transcript, env, call, spawnAsync, seed, state, one, writeWaitingBlock, say, append, startStandInServer, stopTurn, dropConversation, agyLog, logLine, cancelInLog, sendNowInLog })
+    await fn({ home, root, script, progress, directory, transcript, env, call, spawnAsync, seed, state, one, writeWaitingBlock, say, append, startStandInServer, stopTurn, dropConversation, agyLog, logLine, cancelInLog, sendNowInLog, addProcess, children })
   } finally {
     for (const child of children) { try { child.kill('SIGKILL') } catch {} }
     for (const server of servers) { try { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)) } catch {} }
@@ -1209,6 +1216,48 @@ test('agy StopHold ends and claims nothing once the person presses Esc or sends 
       assert.ok(Date.now() - keyAt < 3000, `the hold ended soon after ${key}`)
       assert.equal(srv.storeState().messages.find(one => one.id === `msg-after-${key}`).status, 'queued', key)
       assert.equal(srv.pingEnds.filter(one => one === '1').length, 1, key)
+    })
+  }
+})
+
+// agy killed outright (Task Manager, a crash) logs nothing, and the hook worker it started goes on (#2045). Here a stand-in for
+// agy, a live process, started the stand-in for its shell (the test process), as the process table says.
+test("agy StopHold ends and claims nothing once agy's process is gone, so a later answer waits for the next turn", () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  const agy = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true })
+  f.children.add(agy)
+  const shell = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true })
+  f.children.add(shell)
+  f.addProcess(agy.pid, process.pid, Date.now() - 2000)
+  f.addProcess(shell.pid, agy.pid, Date.now() - 1000)
+  const srv = await f.startStandInServer(null)
+  const pending = f.spawnAsync('StopHold', {}, { deadlineMs: 9000, env: { AGENT_BOARD_HOOK_PARENT: String(shell.pid) } })
+  await waitFor(() => srv.pingHolds.some(one => one !== undefined))
+  agy.kill('SIGKILL')
+  await new Promise(done => agy.once('exit', done))
+  const goneAt = Date.now()
+  await new Promise(done => setTimeout(done, 100))
+  srv.queueReply('msg-after-agy-gone', 'Blue after agy was gone')
+  const res = await pending
+  shell.kill('SIGKILL')
+  assert.equal(res.status, 0, res.stderr)
+  assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
+  assert.ok(Date.now() - goneAt < 3000, 'the hold ended soon after agy was gone')
+  assert.equal(srv.storeState().messages.find(one => one.id === 'msg-after-agy-gone').status, 'queued')
+  assert.equal(srv.pingEnds.filter(one => one === '1').length, 1)
+}))
+
+test('agy StopHold does not start when the hook worker names no process it was started from, or that process cannot be read', async () => {
+  for (const parent of ['', '999999999']) {
+    await fixture('antigravity-cli', async f => {
+      f.say('Blue or green?')
+      f.writeWaitingBlock()
+      const srv = await f.startStandInServer(null)
+      const res = await f.spawnAsync('StopHold', {}, { deadlineMs: 6000, env: { AGENT_BOARD_HOOK_PARENT: parent } })
+      assert.equal(res.status, 0, res.stderr)
+      assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {}, parent)
+      assert.ok(srv.pingHolds.every(one => one === undefined), `no hold with parent ${JSON.stringify(parent)}`)
     })
   }
 })
