@@ -34,12 +34,15 @@ TICK = 60.0
 NEVER_STARTED = 600.0
 # An owed ACK is asked again until the board's open limit from its take (OPEN_LIMIT_MS), when the board frees the next answer.
 OPEN_LIMIT = 1800.0
-# The ack codes that are the board's decision (hooks/messaging.ts messageReceipt, messageId): asking again cannot change
-# them. Every other code (BOARD_NOT_RUNNING, a busy store or lock, OFFLINE, an older board) is asked again.
-ACK_ENDS = frozenset({'MESSAGE_DISMISSED', 'MESSAGE_EXPIRED', 'TARGET_MISMATCH', 'CLAIM_REQUIRED', 'RECEIPT_CONFLICT',
-                      'ACK_REQUIRED', 'INVALID_TEXT', 'INVALID_ID'})
+# The ack codes that are the board's decision (hooks/messaging.ts messageReceipt): asking again cannot change them. Every
+# other code (BOARD_NOT_RUNNING, a busy store or lock, OFFLINE, an older board, and INVALID_ID or INVALID_TEXT, which a
+# damaged record elsewhere in the store also answers) is asked again.
+ACK_ENDS = frozenset({'MESSAGE_DISMISSED', 'MESSAGE_EXPIRED', 'TARGET_MISMATCH', 'CLAIM_REQUIRED', 'RECEIPT_CONFLICT', 'ACK_REQUIRED'})
 # Exit waits this long for a take under way: give-back, take and release calls together (5 + 15 + 5 s), with room.
 CLOSE_WAIT = 30.0
+# An end the board did not save is asked again, this many tries in all, this far apart, inside what is left of CLOSE_WAIT.
+END_TRIES = 3
+END_GAP = 1.0
 
 _logger = logging.getLogger('agent_board')
 
@@ -70,6 +73,8 @@ def board_call(config):
 class Receiver:
     def __init__(self, ctx, call, folder=HERE, clock=time.monotonic, pid=None, log=None):
         self.ctx, self.call, self.clock = ctx, call, clock
+        self.sleep = time.sleep
+        self.close_by = None
         self.log = log or _logger.warning
         self.lock = threading.RLock()
         self.session = None
@@ -301,11 +306,13 @@ class Receiver:
 
     def close(self):
         """At exit: nothing more is injected; a take under way finishes first and gives its claim back, so ending the
-        mailbox cannot strand it; a kept claim goes back; an owed ACK is asked once more; the mailbox ends; the record goes last."""
+        mailbox cannot strand it; a kept claim goes back; an owed ACK is asked once more; the mailbox ends; the record goes last,
+        and stays when the board did not save the end."""
         with self.lock:
             if self.closed:
                 return
             self.closed = True
+            self.close_by = self.clock() + CLOSE_WAIT
             if self.taking and self.taker == threading.get_ident():
                 # Called from inside the take itself (a hook it set off): the take's own end finishes the close.
                 self.close_owed = True
@@ -320,12 +327,26 @@ class Receiver:
         self.settle()
         if kept is not None:
             self.call('release', kept['session'], ['--ref', kept['message']['ref']], 5)
-        if session is not None and self.cli() is not None:
-            self.call('end', session, (), 5)
+        if session is not None and self.cli() is not None and not self.end(session):
+            # Kept, so the next start's cleanup or the mailbox's expiry ends it.
+            self.once('END_FAILED')
+            return
         try:
             os.remove(self.record)
         except OSError:
             pass
+
+    def end(self, session):
+        """Ends the session's mailbox: True once the board saved it, asked again END_GAP apart, END_TRIES tries at most."""
+        close_by = self.close_by if self.close_by is not None else self.clock() + CLOSE_WAIT
+        for tries in range(1, END_TRIES + 1):
+            answer = self.call('end', session, (), 5)
+            if isinstance(answer, dict) and answer.get('ok') is True:
+                return True
+            if tries == END_TRIES or self.clock() + END_GAP >= close_by:
+                return False
+            self.sleep(END_GAP)
+        return False
 
 
 def register(ctx, folder=HERE, start=True):

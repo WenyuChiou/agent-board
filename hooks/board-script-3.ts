@@ -973,7 +973,7 @@ export const LINES = [
 "      } catch (error) {",
 "        answer({ ok: false, code: codeOf(error) });",
 "      }",
-"    } else if (agent === \"opencode\") {",
+"    } else if (agent === \"opencode\" || agent === \"hermes\") {",
 "      try {",
 "        await mailbox.endOrThrow(agent, session, Date.now());",
 "        answer({ ok: true });",

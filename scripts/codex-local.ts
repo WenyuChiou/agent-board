@@ -936,7 +936,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       } catch (error) {
         answer({ ok: false, code: codeOf(error) })
       }
-    } else if (agent === 'opencode') {
+    } else if (agent === 'opencode' || agent === 'hermes') {
       // A write that failed is not an end: the plugin asks again. With no board folder at all there is no mailbox to end.
       try {
         await mailbox.endOrThrow(agent, session, Date.now())
