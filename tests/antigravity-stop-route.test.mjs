@@ -1266,6 +1266,8 @@ test('agy StopHold ends and claims nothing when the person sends text with alt+m
   assert.equal(res.status, 0, res.stderr)
   assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
   assert.equal(srv.storeState().messages.find(one => one.id === 'msg-during-read').status, 'queued')
+  // Seen before the first claim, so nothing was claimed and given back.
+  assert.equal(srv.mailboxTurnCalls.length, 0)
   assert.ok(srv.pingHolds.every(one => one === undefined), 'no hold')
 }))
 
@@ -1311,7 +1313,7 @@ test('agy StopHold does not start when the hook worker names no process it was s
   }
 })
 
-test("agy StopHold gives back an answer queued before the turn ended when agy's process is already gone", () => fixture('antigravity-cli', async f => {
+test("agy StopHold leaves an answer queued before the turn ended unclaimed when agy's process is already gone", () => fixture('antigravity-cli', async f => {
   f.say('Blue or green?')
   f.writeWaitingBlock()
   const ended = spawn(process.execPath, ['-e', ''], { stdio: 'ignore', windowsHide: true })
@@ -1325,12 +1327,12 @@ test("agy StopHold gives back an answer queued before the turn ended when agy's 
   const res = await f.spawnAsync('StopHold', {}, { deadlineMs: 9000, env: { AGENT_BOARD_HOOK_PARENT: String(shell.pid) } })
   assert.equal(res.status, 0, res.stderr)
   assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
-  assert.ok(srv.mailboxTurnCalls[0]?.hasMessage, 'the first look claimed the answer')
+  assert.equal(srv.mailboxTurnCalls.length, 0, 'nothing claimed')
   assert.equal(srv.storeState().messages.find(one => one.id === 'msg-before-hook').status, 'queued')
   assert.ok(srv.pingHolds.every(one => one === undefined), 'no hold')
 }))
 
-test('agy StopHold gives back an answer queued before the turn ended when the process the hook worker names has ended and left no row', () => fixture('antigravity-cli', async f => {
+test('agy StopHold leaves an answer queued before the turn ended unclaimed when the process the hook worker names has ended and left no row', () => fixture('antigravity-cli', async f => {
   f.say('Blue or green?')
   f.writeWaitingBlock()
   const ended = spawn(process.execPath, ['-e', ''], { stdio: 'ignore', windowsHide: true })
@@ -1340,12 +1342,12 @@ test('agy StopHold gives back an answer queued before the turn ended when the pr
   const res = await f.spawnAsync('StopHold', {}, { deadlineMs: 9000, env: { AGENT_BOARD_HOOK_PARENT: String(ended.pid) } })
   assert.equal(res.status, 0, res.stderr)
   assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
-  assert.ok(srv.mailboxTurnCalls[0]?.hasMessage, 'the first look claimed the answer')
+  assert.equal(srv.mailboxTurnCalls.length, 0, 'nothing claimed')
   assert.equal(srv.storeState().messages.find(one => one.id === 'msg-before-hook').status, 'queued')
   assert.ok(srv.pingHolds.every(one => one === undefined), 'no hold')
 }))
 
-test('agy StopHold gives back an answer queued before the turn ended when agy logged more than one read after the person sent text', () => fixture('antigravity-cli', async f => {
+test('agy StopHold leaves an answer queued before the turn ended unclaimed when agy logged more than one read after the person sent text', () => fixture('antigravity-cli', async f => {
   f.say('Blue or green?')
   f.writeWaitingBlock()
   f.logLine(`Forwarding user message to conversation ${session} (items=1, media=0)`)
@@ -1357,11 +1359,11 @@ test('agy StopHold gives back an answer queued before the turn ended when agy lo
   const res = await f.spawnAsync('StopHold', {}, { deadlineMs: 9000 })
   assert.equal(res.status, 0, res.stderr)
   assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
-  assert.ok(srv.mailboxTurnCalls[0]?.hasMessage, 'the first look claimed the answer')
+  assert.equal(srv.mailboxTurnCalls.length, 0, 'nothing claimed')
   assert.equal(srv.storeState().messages.find(one => one.id === 'msg-before-hook').status, 'queued')
 }))
 
-test('agy StopHold gives back an answer queued before the turn ended while text the person sent is still queued in agy, so their text runs first', () => fixture('antigravity-cli', async f => {
+test('agy StopHold leaves an answer queued before the turn ended unclaimed while text the person sent is still queued in agy, so their text runs first', () => fixture('antigravity-cli', async f => {
   f.say('Blue or green?')
   f.writeWaitingBlock()
   f.logLine(`Forwarding user message to conversation ${session} (items=1, media=0)`)
@@ -1371,7 +1373,7 @@ test('agy StopHold gives back an answer queued before the turn ended while text 
   const res = await f.spawnAsync('StopHold', {}, { deadlineMs: 9000 })
   assert.equal(res.status, 0, res.stderr)
   assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
-  assert.ok(srv.mailboxTurnCalls[0]?.hasMessage, 'the first look claimed the answer')
+  assert.equal(srv.mailboxTurnCalls.length, 0, 'nothing claimed')
   assert.equal(srv.storeState().messages.find(one => one.id === 'msg-before-hook').status, 'queued')
 }))
 
@@ -1429,6 +1431,7 @@ test("agy StopHold keeps holding past the 30 s hold's cap and takes a later answ
       const looks = srv.pingHolds.map((one, i) => one !== undefined && srv.pingEnds[i] === undefined ? srv.pingLongs[i] : null).filter(one => one !== null)
       assert.ok(looks.length > 0)
       assert.ok(looks.every(one => one === (event === 'StopHold' ? '1' : undefined)), `${event}: ${looks.join(',')}`)
+      assert.ok(srv.pingEnds.every((one, i) => one !== '1' || srv.pingLongs[i] === undefined), `${event}: an end word said it was the long hold`)
     })
   }
 })
