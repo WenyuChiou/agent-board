@@ -382,6 +382,8 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
       const seen = holdsOn(now).includes(id) ? newestHold(id)?.seen : undefined
       return seen === undefined ? null : seen + HOLD_ALIVE_MS
     },
+    // Whether a session's live hold is the long one, as its newest look says: the card's text changes with it (#2045).
+    holdIsLong: (id: string, now: number): boolean => holdsOn(now).includes(id) && newestHold(id)?.isLong === true,
     holdReasonOf: (id: unknown): HoldReason | undefined => typeof id === 'string' ? connections.get(id)?.reason : undefined,
     close: (): void => {
       if (isClosed) return

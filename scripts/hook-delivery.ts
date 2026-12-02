@@ -395,10 +395,14 @@ export const giveBackTry = (tries: number, now: number, hookDeadline: number, ke
   const left = hookDeadline - now - keep - (tries > 0 ? STOP_WAIT_RELEASE_GAP_MS : 0)
   return left > 0 ? Math.min(1500, left) : null
 }
-// When a give-back stops trying: at the claim's lease, past which a try changes nothing, or the hook's end if that comes first.
-// The long hold's end is hours away, so without the lease the person's own text could wait on a board that refuses every try.
-// `claimedAt` is read before the claim is asked for, so the lease it gives ends no later than the store's.
-export const giveBackDeadline = (hookDeadline: number, claimedAt: number, lease = MAILBOX_LEASE_MS): number => Math.min(hookDeadline, claimedAt + lease)
+// When a give-back stops trying (#2045): at the claim's lease, past which a try changes nothing, or `keep` before the hook's
+// end (the hold's last word to the board), whichever comes first. The long hold's end is hours away, so without the lease the
+// person's own text could wait on a board that refuses every try; `keep` matters only near the hook's end.
+export const giveBackDeadline = (hookDeadline: number, keep: number, claimed: number, lease = MAILBOX_LEASE_MS): number => Math.min(hookDeadline - keep, claimed + lease)
+// Where the claim's lease starts: the store's own claim time, which the claim returns, or else the hook's time just before it
+// asked, which is no later.
+export const leaseStart = (claimed: unknown, askedAt: number, now: number): number =>
+  typeof claimed === 'number' && Number.isFinite(claimed) && claimed >= askedAt && claimed <= now ? claimed : askedAt
 // The lease as the give-back reads it; a test may shorten it, as it may the 30 s hold's cap (stopWaitCap).
 const giveBackLease = (): number => process.env.AGENT_BOARD_TEST_PID && Number(process.env.AGENT_BOARD_GIVE_BACK_LEASE_MS) > 0
   ? Math.min(Number(process.env.AGENT_BOARD_GIVE_BACK_LEASE_MS), MAILBOX_LEASE_MS) : MAILBOX_LEASE_MS
@@ -600,10 +604,10 @@ export const deliverAntigravityStopWait = async (
 
   // An answer claimed after the turn was taken is given back, and nothing is printed: it goes back to the queue for the next
   // turn once a try is applied within the claim's 30 s lease. A claim left past its lease is never handed out again, so a
-  // give-back that failed is tried again on a new connection until the hook's time runs out, less `keep` (runGiveBack);
-  // giving the same claim back twice changes nothing. Each request may wait the try's whole time for the board, not a
-  // turn-start hook's 150 ms, so a slow board's answer is read rather than tried again. The tries stop at the claim's lease or
-  // the hook's end, whichever comes first (giveBackDeadline): the long hold's end is hours away. Where a try lands (#2084):
+  // give-back that failed is tried again on a new connection until the claim's lease ends, from when the store granted it, or
+  // until `keep` before the hook's end, whichever comes first (giveBackDeadline, runGiveBack): the long hold's end is hours
+  // away. Giving the same claim back twice changes nothing. Each request may wait the try's whole time for the board, not a
+  // turn-start hook's 150 ms, so a slow board's answer is read rather than tried again. Where a try lands (#2084):
   // - A running board applies a try it has read even after the hook stopped waiting for it (replyMessage in
   //   scripts/board-serve.ts): within the lease the answer is queued, even when the reply is lost; past it the try changes
   //   nothing (releaseMailboxMessage in hooks/hook-messages.ts) and the claim lapses as below.
@@ -615,10 +619,10 @@ export const deliverAntigravityStopWait = async (
   //   back with its ACK code, read Unsure (BOARD_RESTARTED) (restartMessages in hooks/messaging.ts).
   // The person learns of a failed give-back from that Unsure card only: the error line below goes to the hook's stderr, which
   // the installed hook worker does not keep, and a second notice through a board that could not be reached would fail with it.
-  const giveBack = async (mailbox: ReturnType<typeof hookMailbox>, keep: number, claimedAt: number): Promise<void> => {
+  const giveBack = async (mailbox: ReturnType<typeof hookMailbox>, keep: number, claimed: number): Promise<void> => {
     const ref = mailbox.lastRef
     if (ref === null) return
-    const releaseError = await runGiveBack(giveBackDeadline(hookDeadline, claimedAt, giveBackLease()), keep, {
+    const releaseError = await runGiveBack(giveBackDeadline(hookDeadline, keep, claimed, giveBackLease()), 0, {
       now: () => Date.now(),
       sleep: ms => new Promise(done => setTimeout(done, ms)),
       release: wait => hookMailbox(messages, wait, wait).release('antigravity', session, ref, Date.now()),
@@ -643,7 +647,7 @@ export const deliverAntigravityStopWait = async (
     // the answer is handed over as before. The long hold's first claim is this one too (#2045): its own checks run only as it
     // starts, below, where nothing is claimed, so nothing that takes time comes between this claim and its one look.
     if (logWatch !== null && logWatch() !== false) {
-      await giveBack(immediateBox, 0, immediateAt)
+      await giveBack(immediateBox, 0, leaseStart(immediate.claimed, immediateAt, Date.now()))
       return false
     }
     return await handOver(immediate, immediateBox)
@@ -736,7 +740,7 @@ export const deliverAntigravityStopWait = async (
     // The turn was taken after the hold last looked and before the board answered its claim. The give-back keeps 350 ms back
     // for the hold's last word to the board, unless the hold already said it ended (the last poll).
     if (isTurnGone()) {
-      await giveBack(pollBox, hasEnded ? 0 : STOP_WAIT_END_PING_MS, pollAt)
+      await giveBack(pollBox, hasEnded ? 0 : STOP_WAIT_END_PING_MS, leaseStart(polled.claimed, pollAt, Date.now()))
       return false
     }
     return await handOver(polled, pollBox)
