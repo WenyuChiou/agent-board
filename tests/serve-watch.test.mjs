@@ -291,6 +291,46 @@ test('serve: an agy hold that starts, ends, or stops looking wakes the open boar
   } finally { await board.close() }
 })
 
+test('serve: an agy hold that changes kind wakes the open board request, so the card stops saying typing ends the wait once only the 30 s hold looks (#2045)', async () => {
+  const conversation = 'synthetic-hold-kind'
+  const hold = mailboxId('antigravity', conversation)
+  const text = `## Synthetic hold
+<!-- auto session=cdef3458 agent=antigravity resume=${conversation} state=waiting updated=${new Date().toISOString()} -->
+### Hold kind fixture
+- [?] Blue or green?
+<!-- /auto session=cdef3458 -->
+`
+  const board = await startBoard({ holdMs: 60_000, text, routes: RECEIVER_ROUTES })
+  try {
+    await clearOfMinute(12_000)
+    assert.equal((await board.post('/api/messages/mailbox-turn', { agent: 'antigravity', session: conversation, surface: SURFACE_IDS.antigravityTui })).status, 200)
+    const longOf = answer => JSON.parse(answer.text).messaging.longHolds
+    const lineOf = answer => JSON.parse(answer.text).model.asks.find(one => one.session === conversation)?.line
+    const first = await board.ask()
+    // A 30 s hold looks; then, for a moment, a long hold of the same session looks too, and ends.
+    const waiting = board.ask(first.etag)
+    await pause(200)
+    await board.ping({ 'x-board-hold': hold, 'x-board-hold-run': 'b2b2b2b2' })
+    const short = await settledWithin(waiting, 3000)
+    assert.ok(short !== undefined, 'the 30 s hold that started left the open request waiting')
+    assert.deepEqual(longOf(short), [])
+    const toLong = board.ask(short.etag)
+    await pause(200)
+    await board.ping({ 'x-board-hold': hold, 'x-board-hold-run': 'a1a1a1a1', 'x-board-hold-long': '1' })
+    const long = await settledWithin(toLong, 3000)
+    assert.ok(long !== undefined, 'a long hold looking beside the 30 s hold left the open request waiting')
+    assert.deepEqual(longOf(long), [hold])
+    assert.equal(lineOf(long), 'now')
+    const toShort = board.ask(long.etag)
+    await pause(200)
+    await board.ping({ 'x-board-hold': hold, 'x-board-hold-run': 'a1a1a1a1', 'x-board-hold-end': '1' })
+    const back = await settledWithin(toShort, 3000)
+    assert.ok(back !== undefined, 'the long hold that ended beside a live 30 s hold left the open request waiting')
+    assert.deepEqual(longOf(back), [])
+    assert.equal(lineOf(back), 'now')
+  } finally { await board.close() }
+})
+
 test('serve: an agy hold whose looks stop wakes the open board request even when its timer fires before the clock reads the hold gone (#2121)', async () => {
   const conversation = 'synthetic-hold-early-timer'
   const hold = mailboxId('antigravity', conversation)

@@ -916,6 +916,30 @@ test('agy give-back loop: a try that takes longer than its request\'s time is no
   assert.equal(left(), 300)
 })
 
+// The give-back's end with hours of the hook left (#2045): the claim's lease, counted from the store's own claim time, and the
+// hold's 350 ms for its last word kept back only near the hook's end. Read on a simulated clock on both sides of the lease's end.
+test("agy give-back tries until the claim's lease ends, from the store's claim time, and never after it, with hours of the hook left", async () => {
+  const askedAt = 1_000_000
+  const claimed = askedAt + 400
+  const lease = tsMod.MAILBOX_LEASE_MS
+  const hookDeadline = askedAt + 4 * 3_600_000
+  assert.equal(delivery.leaseStart(claimed, askedAt, claimed + 10), claimed)
+  for (const bad of [undefined, 'x', askedAt - 1, claimed + 11]) assert.equal(delivery.leaseStart(bad, askedAt, claimed + 10), askedAt, String(bad))
+  assert.equal(delivery.giveBackDeadline(hookDeadline, 350, claimed), claimed + lease)
+  assert.equal(delivery.giveBackDeadline(askedAt + 10_000, 350, claimed), askedAt + 10_000 - 350)
+  // A board that refuses every try: the tries go on to the lease's end and none is sent at or after it.
+  const refusing = simulatedGiveBack(claimed + 100, Array.from({ length: 400 }, () => ({ ms: 75, isOk: false })))
+  assert.equal(await delivery.runGiveBack(delivery.giveBackDeadline(hookDeadline, 350, claimed), 0, refusing.io), 'SYNTHETIC_REFUSED')
+  const sentAt = refusing.log.map(line => Number(line.split(' ')[1]))
+  assert.ok(sentAt.every(at => at < claimed + lease), 'a try was sent at or after the lease ended')
+  assert.ok(sentAt.at(-1) >= claimed + lease - 300, `the last try was sent ${claimed + lease - sentAt.at(-1)} ms before the lease ended`)
+  // A board that takes the try sent in the lease's last 300 ms: the answer goes back to the queue.
+  const late = simulatedGiveBack(claimed + lease - 1000, [{ ms: 800, isOk: false }, { ms: 10, isOk: true }])
+  assert.equal(await delivery.runGiveBack(delivery.giveBackDeadline(hookDeadline, 350, claimed), 0, late.io), null)
+  assert.equal(late.log.length, 2)
+  assert.ok(Number(late.log[1].split(' ')[1]) > claimed + lease - 300)
+})
+
 // A simulated clock: the wait starts at 0, a look takes 480 ms (a slow board), a poll 10 ms, the end ping 240 ms; the board
 // stamps an answer `now` just before it reads the end, so only the poll after the end finds it.
 const simulatedHold = ({ deadline, isPageGone = false, answerAtPoll = 0, stallAfterPoll = 0, questionMs = 0, goneAfterPoll = 0 }) => {
