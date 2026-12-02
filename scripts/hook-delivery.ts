@@ -211,6 +211,19 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
         }
         if (!saveAckClaims(files, kept, atomic, checkDeadline)) process.stderr.write(`${s.localAgentMailboxFailed('ACK_CLAIM_UNSAVED')}\n`)
       }
+      // A turn that started before any board made the messages folder enrolled no mailbox, so a board started since offered
+      // Copy only until the next turn (#1838). The turn end opens it, which claims nothing, after the acknowledgements so it
+      // never takes their time. With no folder yet it does nothing and says nothing, as the turn start does. A Stop whose
+      // surface cannot be told opens nothing, so it never replaces the surface the turn start enrolled. A board started before
+      // this open existed refuses it until it restarts; the turn start still enrols the session there, so that refusal says
+      // nothing either.
+      const surface = antigravitySurface(raw.transcriptPath, raw.artifactDirectoryPath)
+      if (surface !== SURFACE_IDS.unknown && hookDeadline - Date.now() >= 300) {
+        try { await mailbox?.open(agent, session, surface, Date.now()) } catch {
+          if (mailbox?.hasDeferred) process.stderr.write(`${s.localAgentMailboxDeferred}\n`)
+          else if (mailbox?.error != null && mailbox.error !== 'INVALID_MAILBOX_CALL') process.stderr.write(`${mailboxFailedLine(s, mailbox.error)}\n`)
+        }
+      }
     } else if (agent === 'codex' && event === 'Stop') {
       // A step end (#319). First the reply: its first line acknowledges a message an earlier Stop handed over. It is read at
       // every Stop, one that hands nothing over too, and only its code is kept, never the rest of the reply. A claim is spent

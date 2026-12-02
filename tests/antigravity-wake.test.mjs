@@ -533,6 +533,17 @@ test('a start appended after a Stop read the log\'s size stays open and holds th
   assert.deepEqual(w.poll(T + 61_000 + WAKE_IDLE_MS).wakes.map(one => one.id), ['m-open'])
 }))
 
+test('a turn end\'s open keeps the surface a live mailbox has, and makes a missing one with the surface it names (#1838)', () => using(w => {
+  // agy TUI started the session's last turn; a late turn end from the app opens it again and does not move it.
+  w.enroll(APP, TUI, T - 10_000)
+  w.hub.act('mailbox-open', { agent: 'antigravity', session: APP, surface: IDE }, T - 5_000)
+  assert.equal(w.hub.snapshot(T).mailboxes.find(one => one.session === APP).surface, TUI)
+  // An open that names no surface is refused, live mailbox or not (codex_1047).
+  assert.throws(() => w.hub.act('mailbox-open', { agent: 'antigravity', session: APP }, T - 4_000), /INVALID_TEXT/)
+  w.hub.act('mailbox-open', { agent: 'antigravity', session: APP_2, surface: IDE }, T)
+  assert.equal(w.hub.snapshot(T).mailboxes.find(one => one.session === APP_2).surface, IDE)
+}))
+
 test('two Stops that read the same size end the same turns, and a start appended after both reads still holds the wake', () => using(w => {
   w.enroll(APP, IDE, T - 40_000)
   const size = w.sizeOf(APP)
