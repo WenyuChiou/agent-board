@@ -1266,6 +1266,21 @@ const withQueued = async ($: EngineInterface, view: View, s: Strings): Promise<V
   return shown
 }
 
+// The messages the board sent, from the store the last look read, for the pane's status lines (#232). Undefined with no
+// store, or one that does not parse: the pane then draws as it did before.
+const storedMessages = async ($: EngineInterface, now: number): Promise<PaneModel['messages']> => {
+  const text = await read($, queuedStore)
+  if (text === null) return undefined
+  try { return queuedMessagingOf(text, now).messages } catch { return undefined }
+}
+
+// This pane's own session as the board addresses it, as its own questions carry it (view.ts), for its card's status line,
+// with when it last reported: an answer handed over before that reads Answered, as on its row elsewhere.
+const ownSessionOf = async ($: EngineInterface): Promise<Pick<PaneModel, 'ownSession'>> => {
+  const own = await read($, mine)
+  return own === null || own.sessionId === '' ? {} : { ownSession: { agent: own.agent ?? '', session: own.sessionId, at: own.updated } }
+}
+
 // Re-reads the file only when its mtime or size moved, so the 2s timer is a stat. Only the 2s
 // timer (`canReplace`) takes a held poll's place: the polls the write queue runs return at once,
 // as before, so no write waits behind a second held read.
@@ -5042,6 +5057,8 @@ export const register: Register = (on, options) => {
         </Box>
       )
     }
+    // One clock for the store and its lines: a mailbox whose time ran out since the view's tick reads so at this draw.
+    const drawAt = await $.clock.now()
     const model: PaneModel = {
       view,
       results: await read($, pressResults),
@@ -5060,6 +5077,9 @@ export const register: Register = (on, options) => {
       hasQuestionsProblem: await read($, hasQuestionsProblem),
       palette,
       barStyle: await read($, barStyle),
+      messages: await storedMessages($, drawAt),
+      messagesAt: drawAt,
+      ...await ownSessionOf($),
       s,
     }
     const failure = (text: string): PressOutcome => ({ text, tone: 'alert' })
