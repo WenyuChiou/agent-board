@@ -142,6 +142,8 @@ export type ProgressAuto = {
   parent?: string
   // Timestamp when a prompt replied to a waiting question in chat before the next report (#401).
   replied?: number
+  // `endedby=daemon`: the session ended as Codex's daemon unloaded its thread (#2037). A task marked done on the board keeps it.
+  isDaemonEnd?: true
   // Writer source attribute (`source=turns`, `source=codex-local`, etc.) when present on the start marker.
   source?: string
 }
