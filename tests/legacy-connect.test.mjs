@@ -2116,10 +2116,14 @@ test('a recorded Codex home whose folder cannot be read keeps its entry through 
   assert.deepEqual(Object.keys(JSON.parse(readFileSync(f.control, 'utf8')).codexCommands), [keyA], 'the first home is recorded')
   assert.equal(workersOf(configA).length, 4, 'its hooks run the worker')
   const folder = dirname(f.progress)
+  // Beside it, an entry whose folder is gone: that one clears.
+  const gone = join(f.home, 'gone', 'codex-g', 'hooks.json')
+  const state = JSON.parse(readFileSync(f.control, 'utf8'))
+  writeFileSync(f.control, JSON.stringify({ ...state, codexCommands: { ...state.codexCommands, [gone]: ['synthetic-worker-gone'] } }))
   chmodSync(parent, 0o000)
   try {
     f.run(f.request('connect'))
-    assert.deepEqual(Object.keys(JSON.parse(readFileSync(f.control, 'utf8')).codexCommands).sort(), [keyA, recordKey(f.config)].sort(), 'the unreadable home keeps its entry beside the new one')
+    assert.deepEqual(Object.keys(JSON.parse(readFileSync(f.control, 'utf8')).codexCommands).sort(), [keyA, recordKey(f.config)].sort(), 'the unreadable home keeps its entry beside the new one, and the gone one clears')
     f.run(f.request('remove'))
     assert.deepEqual(JSON.parse(readFileSync(f.config, 'utf8')), f.foreign, 'the other home is taken out')
     assert.deepEqual(Object.keys(JSON.parse(readFileSync(f.control, 'utf8')).codexCommands), [keyA], 'the unreadable home is still recorded')
