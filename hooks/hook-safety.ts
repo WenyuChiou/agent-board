@@ -431,7 +431,8 @@ const run = async () => {
   // cleanly, the write succeeded and the deadline has not passed (#1886). Anything else leaves the claim unaccepted: it reads
   // Unsure after its lease and Read at the agent's ACK, never Delivered for a message the agent may not have.
   const forward = async () => {
-    const isWritten = await new Promise(done => { try { process.stdout.write(result.stdout ?? '', error => done(!error)) } catch { done(false) } })
+    // A pipe the agent closed also emits 'error' (EPIPE): without a listener the worker would die before it logs (#2030).
+    const isWritten = await new Promise(done => { try { process.stdout.on('error', () => done(false)); process.stdout.write(result.stdout ?? '', error => done(!error)) } catch { done(false) } })
     const claims = (result.stderr ?? '').split(/\\r?\\n/).filter(line => line.startsWith(${JSON.stringify(HOOK_CLAIM + ' ')}))
     if (claims.length === 0) return
     let claim
@@ -439,7 +440,9 @@ const run = async () => {
     const isClaim = claims.length === 1 && claim && claim.agent === agent && typeof claim.session === 'string' && /^[^-\\s][^\\s]{0,511}$/.test(claim.session)
       && typeof claim.id === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(claim.id) && typeof claim.nonce === 'string' && /^[0-9a-f]{6}$/.test(claim.nonce)
     if (!isClaim) return hookError('HOOK_CLAIM_INVALID')
-    if (result.error || result.signal || result.status !== 0 || !isWritten) return
+    // The agent may not have the message: it reads Unsure after its lease, and the log says why (#2030).
+    if (!isWritten) return hookError('HOOK_WRITE_FAILED')
+    if (result.error || result.signal || result.status !== 0) return
     const left = deadline - Date.now()
     if (left <= 0) return
     const passed = name => { const at = reporterArgs.indexOf(name); return at < 0 || typeof reporterArgs[at + 1] !== 'string' ? [] : [name, reporterArgs[at + 1]] }

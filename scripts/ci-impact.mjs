@@ -171,7 +171,12 @@ export const BOARD_FILE_BUDGETS_MS = Object.freeze({
   // Since #1912 each part runs a share; as for legacy-connect, keep the whole-file budget until main measures its shares.
   'tests/host-upgrade.test.mjs': 320_000, // slowest 170.8 s
   // Re-derived by the same rule (#1715): 60.6-73.4 s on Windows Node 24 on #1709, which adds terminal setup tests here.
-  'tests/setup-terminal.test.mjs': 140_000, // slowest 73.4 s
+  // Those thirteen #1698 cases took it to 95.1 s on Windows Node 22 (main's run 46078848831), 55.9 s of it theirs; they
+  // moved to setup-next-steps below (#2012), and the 30 cases left took 26.2-38.9 s in main's runs since 2026-11-23.
+  'tests/setup-terminal.test.mjs': 140_000, // slowest 38.9 s
+  // The #1698 next-steps cases, out of setup-terminal (#2012): 30.5-55.9 s on Windows in main's runs since 2026-11-23, the
+  // slowest on Node 22 in run 46078848831. By the rule of #1715: 55.9 x 1.3 / 0.7, rounded up to five seconds.
+  'tests/setup-next-steps.test.mjs': 105_000, // slowest 55.9 s
   // New with #1806's case table: 16 terminal setup runs, 29.7 s on a Windows computer with Node 22. setup-terminal above
   // runs about 1.33 times as long on CI's Windows as there (73.4 s against 55 s). An estimate until CI times it, by the
   // rule of #1715: 29.7 x 1.33 x 1.3 / 0.7, rounded up to five seconds.

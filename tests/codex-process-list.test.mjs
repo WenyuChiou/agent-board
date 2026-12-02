@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawn } from 'node:child_process'
 import { test } from 'node:test'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createCodexClientsReader, startCodexReceiver } from '../scripts/codex-receiver.mjs'
 import { pause as delay } from './helpers/wait.mjs'
 
@@ -32,6 +32,57 @@ const withReader = async (mode, run, options = {}) => {
   }
 }
 const numbers = rows => rows.map(row => /--n (\d+)/.exec(row.argv)?.[1]).map(Number)
+
+// Holds each read's limit callback (`after`) until the test trips it, so a runner's pause cannot fire a read's limit before its helper starts or answers.
+const limitClock = () => {
+  const pending = []
+  return {
+    pending,
+    after: (run, ms) => {
+      const entry = { run, ms, cancelled: false }
+      pending.push(entry)
+      return () => { entry.cancelled = true }
+    },
+    fire: index => { const entry = pending[index]; if (entry && !entry.cancelled) entry.run() },
+  }
+}
+
+const runWaitingReadAfterLimit = (extra = {}) => {
+  const clock = limitClock()
+  return withReader('never-first', async ({ reader, starts, queries }) => {
+    const first = reader.read(), second = reader.read()
+    await until(() => queries().length === 1)
+    clock.fire(0)
+    const [a, b] = await Promise.allSettled([first, second])
+    assert.equal(a.status, 'rejected')
+    assert.equal(a.reason?.message, 'CLIENTS_TIMEOUT')
+    assert.equal(b.status, 'fulfilled')
+    assert.deepEqual(numbers(b.value), [2])
+    assert.equal(starts().length, 2)
+    assert.deepEqual(clock.pending.map(one => one.ms), [200, 200])
+    assert.equal(clock.pending[1].cancelled, true)
+  }, { limitMs: 200, after: clock.after, ...extra })
+}
+
+// Delays selected helper boots past `bootMs` so slow cold starts hit before `start` is logged or before the replacement answers.
+const withSlowBoot = async (bootMs, which, run) => {
+  const children = []
+  let started = 0
+  const start = (shell, args, opts) => {
+    const n = ++started
+    const child = which(n)
+      ? spawn(shell, ['-e', `setTimeout(() => import(${JSON.stringify(pathToFileURL(args[0]).href)}), ${bootMs})`, '--', ...args], opts)
+      : spawn(shell, args, opts)
+    children.push(child)
+    return child
+  }
+  try {
+    return await run(start)
+  } finally {
+    for (const child of children) { try { child.kill('SIGKILL') } catch { /* Already gone. */ } }
+    for (const child of children) { if (child.pid !== undefined) await gone(child.pid) }
+  }
+}
 
 test('a Windows process-list read answers from one kept-open helper, and the next read sends the same query to the same helper', () => withReader('answer', async ({ reader, starts, queries }) => {
   const first = await reader.read()
@@ -82,13 +133,12 @@ test('two reads at the same time are answered one after the other by the same he
   assert.equal(queries().length, 2)
 }))
 
-test('a read waiting behind one that passes the limit answers from the new helper', () => withReader('never-first', async ({ reader, starts }) => {
-  const [first, second] = await Promise.allSettled([reader.read(), reader.read()])
-  assert.equal(first.status, 'rejected')
-  assert.equal(second.status, 'fulfilled')
-  assert.deepEqual(numbers(second.value), [2])
-  assert.equal(starts().length, 2)
-}, { limitMs: 200 }))
+test('a read waiting behind one that passes the limit answers from the new helper', () => runWaitingReadAfterLimit())
+
+test('a read waiting behind one that passes the limit still answers when either helper starts slower than the limit (#2058)', async () => {
+  await withSlowBoot(260, n => n === 2, start => runWaitingReadAfterLimit({ start }))
+  await withSlowBoot(260, n => n === 1, start => runWaitingReadAfterLimit({ start }))
+})
 
 test('a helper that exited between reads is replaced at the next read, which answers', () => withReader('exit-after', async ({ reader, starts }) => {
   assert.deepEqual(numbers(await reader.read()), [1])
