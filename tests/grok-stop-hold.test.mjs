@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -209,11 +209,11 @@ test('grok hold exits about 1.3 s before its deadline and takes nothing after', 
 
 test('grok hold whose claim the board answers late hands it back and takes it at the next look', () => fixture(async f => {
   f.writeWaitingBlock()
-  // The board acts on the take at once, so it claims the answer, and its reply comes 600 ms later, once. The hook waits at most
-  // 150 ms for a reply, then hands the claim back (#990) on a request of its own.
+  // The board acts on the take at once, so it claims the answer, and its reply comes 1900 ms later, once. The hold waits at most
+  // 1500 ms for a reply, then hands the claim back (#990, #2060) on a request of its own.
   let isSlow = false
-  const board = await f.startBoard({ replyDelay: (action, result) => action === 'mailbox-turn' && result?.message && isSlow ? (isSlow = false, 600) : 0 })
-  const hold = f.run('StopHold', {}, 6000)
+  const board = await f.startBoard({ replyDelay: (action, result) => action === 'mailbox-turn' && result?.message && isSlow ? (isSlow = false, 1900) : 0 })
+  const hold = f.run('StopHold', {}, 9000)
   await holding(board)
   isSlow = true
   board.queue('m-slow')
@@ -222,12 +222,12 @@ test('grok hold whose claim the board answers late hands it back and takes it at
   // The board works through what the hold left in its line.
   const messageRequests = () => board.requests.filter(one => one.path.startsWith('/api/messages/')).length
   for (const until = Date.now() + 8000; (board.log.length < messageRequests() || board.log.some(one => one.repliedAt === null)) && Date.now() < until;) await sleep(50)
-  // 1. The first take that gave a message claimed it (uncertain after the act), and its reply came 500 ms or more after the act, to an asker that had gone.
+  // 1. The first take that gave a message claimed it (uncertain after the act), and its reply came 1800 ms or more after the act, to an asker that had gone.
   const claim = board.log.find(one => one.action === 'mailbox-turn' && one.gave !== null)
   assert.equal(claim.gave, 'm-slow')
   assert.match(claim.ref, /^[0-9a-f]{12}$/)
   assert.equal(claim.after['m-slow'], 'uncertain')
-  assert.ok(claim.repliedAt - claim.actedAt >= 500, `the reply came ${claim.repliedAt - claim.actedAt} ms after the act`)
+  assert.ok(claim.repliedAt - claim.actedAt >= 1800, `the reply came ${claim.repliedAt - claim.actedAt} ms after the act`)
   assert.equal(claim.askerGone, true)
   // 2. The hook handed that claim back, under its name, after the claim and before the late reply: Unsure before, Queued after.
   const handBack = board.log.find(one => one.action === 'mailbox-release' && one.ref === claim.ref)
@@ -250,13 +250,13 @@ test('grok hold whose claim the board answers late hands it back and takes it at
 
 test('grok hold whose take a busy board acts on late claims nothing', () => fixture(async f => {
   f.writeWaitingBlock()
-  // A busy board: one request at a time, in the order they come, and each look at the mailbox acted on 600 ms after its turn
-  // (set once the answer is queued). The hook waits at most 150 ms for a reply and hands back what it may have claimed on a
+  // A busy board: one request at a time, in the order they come, and each look at the mailbox acted on 1900 ms after its turn
+  // (set once the answer is queued). The hold waits at most 1500 ms for a reply and hands back what it may have claimed on a
   // request of its own, which the busy board handles after the take. The take's time to act is over by then, so the board
   // refuses it (its own rule, tests/messaging.test.mjs): nothing is claimed.
   let isBusy = false
-  const board = await f.startBoard({ serial: true, actDelay: action => action === 'mailbox-turn' && isBusy ? 600 : 0 })
-  const hold = f.run('StopHold', {}, 4000)
+  const board = await f.startBoard({ serial: true, actDelay: action => action === 'mailbox-turn' && isBusy ? 1900 : 0 })
+  const hold = f.run('StopHold', {}, 4500)
   await holding(board)
   isBusy = true
   board.queue('m-slow')
@@ -266,7 +266,7 @@ test('grok hold whose take a busy board acts on late claims nothing', () => fixt
   // The board works through what the hold left in its line.
   const messageRequests = () => board.requests.filter(one => one.path.startsWith('/api/messages/')).length
   for (const until = Date.now() + 8000; (board.log.length < messageRequests() || board.log.some(one => one.repliedAt === null)) && Date.now() < until;) await sleep(50)
-  const late = board.log.filter(one => one.action === 'mailbox-turn' && one.actedAt - one.askedAt >= 500)
+  const late = board.log.filter(one => one.action === 'mailbox-turn' && one.actedAt - one.askedAt >= 1800)
   const handBacks = board.log.filter(one => one.action === 'mailbox-release')
   assert.ok(late.length >= 1, 'a take was acted on late')
   assert.ok(handBacks.length >= 1, 'the hook handed a claim back')
@@ -478,4 +478,106 @@ test('grok hold starts counting again after a poll that read everything', () => 
   const res = await hold
   assert.equal(res.status, 0, res.stderr)
   assert.match(JSON.parse(res.stdout.trim()).reason, /After the misses/)
+}))
+
+test('grok hold delivers an answer when the board answers each take 600 ms late (#2060)', () => fixture(async f => {
+  f.writeWaitingBlock()
+  const board = await f.startBoard({ replyDelay: action => action === 'mailbox-turn' ? 600 : 0 })
+  const hold = f.run('StopHold', {}, 6000, {}, { worker: true })
+  await holding(board, 6000, 1)
+  board.queue('m-slow-board', 'Slow board answer')
+  const res = await hold
+  assert.equal(res.status, 0, res.stderr)
+  const out = JSON.parse(res.stdout.trim())
+  assert.equal(out.decision, 'block')
+  assert.match(out.reason, /Slow board answer/)
+  assert.equal(board.calls.filter(one => one === 'mailbox-accept').length, 1)
+  assert.equal(board.calls.includes('mailbox-release'), false)
+  assert.equal(board.one('m-slow-board').status, 'accepted')
+  assert.doesNotMatch(res.stderr, /AGENT_BOARD_HOOK_CODE/)
+}))
+
+test('grok hold with under 2.8 s left bounds its take wait, sends nothing after its end, and hands the claim back (#2060)', () => fixture(async f => {
+  f.writeWaitingBlock()
+  const turnBodies = []
+  const board = await f.startBoard({
+    onAction: (action, body) => { if (action === 'mailbox-turn') turnBodies.push({ ref: body.ref, before: body.before }) },
+    replyDelay: (action, result) => action === 'mailbox-turn' && result?.message ? 1200 : 0,
+  })
+  board.queue('m-short-left', 'Too late for hold')
+  const hold = f.run('StopHold', {}, 2400)
+  let endedAt = null
+  const res = await hold.then(out => { endedAt = Date.now(); return out })
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.stdout, '')
+  assert.ok(endedAt <= hold.deadline + 200, `hold ended ${endedAt - hold.deadline} ms past its deadline`)
+  const messageRequests = () => board.requests.filter(one => one.path.startsWith('/api/messages/')).length
+  for (const until = Date.now() + 8000; (board.log.length < messageRequests() || board.log.some(one => one.repliedAt === null)) && Date.now() < until;) await sleep(50)
+  const claim = board.log.find(one => one.action === 'mailbox-turn' && one.gave === 'm-short-left')
+  assert.ok(claim, 'the slow take still asked the board and claimed the queued message')
+  assert.equal(claim.askerGone, true)
+  const reqBody = turnBodies.find(one => one.ref === claim.ref)
+  assert.ok(reqBody && typeof reqBody.before === 'number')
+  const budgetedWait = reqBody.before - claim.askedAt
+  assert.ok(budgetedWait > 250 && budgetedWait <= 1100, `expected take wait in (250, 1100] ms, got ${budgetedWait} ms`)
+  assert.ok(reqBody.before <= hold.deadline - 1100, `expected request deadline to leave STEP_END_MIN_MS before hold end, diff=${hold.deadline - reqBody.before}`)
+  const handBack = board.log.find(one => one.action === 'mailbox-release' && one.ref === claim.ref)
+  assert.ok(handBack, 'the hold handed the timed-out claim back')
+  assert.equal(handBack.before['m-short-left'], 'uncertain')
+  assert.equal(handBack.after['m-short-left'], 'queued')
+  assert.equal(board.one('m-short-left').status, 'queued')
+  assert.equal(board.calls.includes('mailbox-accept'), false)
+}))
+
+test('a Codex Stop hook still gives up at 150 ms and hands the claim back when the board answers 600 ms late (#2060)', () => fixture(async f => {
+  const codexSession = 'synthetic-codex-stop-session'
+  const turnBodies = []
+  const board = await f.startBoard({
+    onAction: (action, body) => { if (action === 'mailbox-turn') turnBodies.push({ ref: body.ref, before: body.before }) },
+    replyDelay: (action, result) => action === 'mailbox-turn' && result?.message ? 600 : 0,
+  })
+  const transcript = join(f.home, `rollout-2026-12-01T00-00-00-${codexSession}.jsonl`)
+  writeFileSync(transcript, `${JSON.stringify({ type: 'session_meta', payload: { id: codexSession, originator: 'codex-tui' } })}\n`)
+  const env = { ...f.env }
+  delete env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE
+  delete env.CODEX_DAEMON_SHUTDOWN_SOCKET
+  const runCodex = payload => {
+    let child
+    return (async () => {
+      try {
+        child = spawn(process.execPath, [f.script, '--home', f.home, '--data-dir', f.root, '--progress-file', f.progress, '--agent', 'codex', '--codex-event', '--hook-deadline', String(Date.now() + 6000)], { cwd: f.home, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+        f.children.add(child)
+        const done = new Promise((resolve, reject) => {
+          let stdout = '', stderr = ''
+          child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8')
+          child.stdout.on('data', d => { stdout += d }); child.stderr.on('data', d => { stderr += d })
+          child.on('error', reject)
+          child.on('close', status => { f.children.delete(child); resolve({ status, stdout, stderr }) })
+        })
+        child.stdin.end(JSON.stringify({ session_id: codexSession, cwd: f.home, transcript_path: transcript, ...payload }))
+        return await done
+      } finally { try { child?.kill('SIGKILL') } catch {} }
+    })()
+  }
+  assert.equal((await runCodex({ hook_event_name: 'UserPromptSubmit', turn_id: 'turn-1' })).status, 0)
+  board.store = tsMod.enrollMailbox(board.store, 'codex', codexSession, tsMod.SURFACE_IDS.cli, Date.now(), 43_200_000)
+  const target = board.store.mailboxes.find(one => one.agent === 'codex' && one.session === codexSession)
+  board.store = tsMod.queueMessage(board.store, { id: 'm-codex-slow', target: target.id, turn: 'session', text: 'Codex answer' }, 'board', target, Date.now()).state
+  const res = await runCodex({ hook_event_name: 'Stop', stop_hook_active: false, turn_id: 'turn-1', last_assistant_message: 'Done.' })
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.stdout.trim(), '')
+  const messageRequests = () => board.requests.filter(one => one.path.startsWith('/api/messages/')).length
+  for (const until = Date.now() + 8000; (board.log.length < messageRequests() || board.log.some(one => one.repliedAt === null)) && Date.now() < until;) await sleep(50)
+  const claim = board.log.find(one => one.action === 'mailbox-turn' && one.gave === 'm-codex-slow')
+  assert.ok(claim)
+  assert.equal(claim.askerGone, true)
+  const reqBody = turnBodies.find(one => one.ref === claim.ref)
+  assert.ok(reqBody && typeof reqBody.before === 'number')
+  assert.ok(reqBody.before - claim.askedAt <= 250, `expected Codex Stop board wait near 150 ms, got ${reqBody.before - claim.askedAt} ms`)
+  const handBack = board.log.find(one => one.action === 'mailbox-release' && one.ref === claim.ref)
+  assert.ok(handBack)
+  assert.equal(handBack.before['m-codex-slow'], 'uncertain')
+  assert.equal(handBack.after['m-codex-slow'], 'queued')
+  assert.equal(board.one('m-codex-slow').status, 'queued')
+  assert.equal(board.calls.includes('mailbox-accept'), false)
 }))
