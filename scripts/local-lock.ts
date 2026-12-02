@@ -202,6 +202,10 @@ export const cachedProcessStartedMany = (pids: readonly number[], cache: Map<num
   return out
 }
 
+// process.kill takes a pid only up to 2^31 - 1 and throws ERR_INVALID_ARG_TYPE on a larger one, so such a pid names no
+// process here, in any record.
+const MAX_PID = 0x7fffffff
+
 type OwnerRecord = { version?: unknown; pid?: unknown; started?: unknown; token?: unknown }
 
 // The record's fields, or null when its text is no JSON object: empty, cut short, or all NUL bytes, as a reset
@@ -220,8 +224,7 @@ const recordOf = (text: string): OwnerRecord | null => {
 const isDeadUnreadable = (owner: OwnerRecord | null, mtimeMs: number, staleMs: number): boolean => {
   if (Date.now() - mtimeMs < Math.max(staleMs, FRESH_OWNER_MS)) return false
   const pid = owner?.pid
-  // process.kill takes a pid only up to 2^31 - 1 and throws on a larger one, so such a pid names no process here.
-  if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff) return true
+  if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0 || pid > MAX_PID) return true
   try { process.kill(pid, 0) } catch (error) {
     const code = (error as { code?: string }).code
     return code === 'ESRCH' || code === 'EPERM'
@@ -243,6 +246,7 @@ const isDeadOwner = (
     typeof owner.pid !== 'number' ||
     !Number.isSafeInteger(owner.pid) ||
     owner.pid <= 0 ||
+    owner.pid > MAX_PID ||
     (owner.started !== undefined && (typeof owner.started !== 'number' || !Number.isSafeInteger(owner.started) || owner.started <= 0)) ||
     typeof owner.token !== 'string' ||
     !/^[a-f0-9]{32}$/.test(owner.token)
