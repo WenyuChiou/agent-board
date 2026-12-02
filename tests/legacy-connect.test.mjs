@@ -2086,6 +2086,78 @@ test('a connect past the home limit fails Codex and leaves the state loadable', 
   assert.deepEqual(Object.keys(JSON.parse(readFileSync(f.control, 'utf8')).codexCommands), [recordKey(configNew)], 'the stale entries are gone')
 }))
 
+test('a reconnect of a hand-wired Codex home with the same Node, past the home limit, leaves the state loadable (#2118)', () => fixture(async f => {
+  f.run(f.request('connect'))
+  const wired = readFileSync(f.config, 'utf8')
+  assert.equal(workersOf(f.config).length, 4, 'the home holds today\'s worker commands')
+  const live = Object.fromEntries(Array.from({ length: 64 }, (_, index) => {
+    const file = join(f.home, 'live', `h${index}`, 'hooks.json'), command = `synthetic-worker-${index}`
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: 'command', command }] }] } }))
+    return [recordKey(file), [command]]
+  }))
+  // The home is wired as a connect would wire it, but the record has no entry for it: 64 other live homes fill it.
+  writeFileSync(f.control, JSON.stringify({ ...JSON.parse(readFileSync(f.control, 'utf8')), codexCommands: live }))
+  const { result } = f.run(f.request('connect'))
+  assert.equal(readFileSync(f.config, 'utf8'), wired, 'the same Node leaves the hooks.json as it was')
+  assert.ok(result.problems.some(one => one.key === `writeFailed:${f.config}`), 'Codex is named as not recorded')
+  f.run(f.request('status'))
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(f.control, 'utf8')).codexCommands).sort(), Object.keys(live).sort(), 'no 65th entry was saved')
+}))
+
+const unreadableSkip = { skip: process.platform === 'win32' ? 'a test cannot deny a folder read on Windows without changing its access list' : process.getuid?.() === 0 ? 'root ignores the unreadable folder this test needs' : false }
+
+test('a recorded Codex home whose folder cannot be read keeps its entry through a connect and a removal of another home (#2119)', unreadableSkip, () => fixture(async f => {
+  const parent = join(f.home, 'locked'), homeA = join(parent, 'codex-a'), configA = join(homeA, 'hooks.json')
+  mkdirSync(homeA, { recursive: true })
+  writeFileSync(configA, JSON.stringify(f.foreign))
+  f.run(f.request('connect', { dirs: { codex: homeA } }))
+  const keyA = recordKey(configA)
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(f.control, 'utf8')).codexCommands), [keyA], 'the first home is recorded')
+  assert.equal(workersOf(configA).length, 4, 'its hooks run the worker')
+  const folder = dirname(f.progress)
+  chmodSync(parent, 0o000)
+  try {
+    f.run(f.request('connect'))
+    assert.deepEqual(Object.keys(JSON.parse(readFileSync(f.control, 'utf8')).codexCommands).sort(), [keyA, recordKey(f.config)].sort(), 'the unreadable home keeps its entry beside the new one')
+    f.run(f.request('remove'))
+    assert.deepEqual(JSON.parse(readFileSync(f.config, 'utf8')), f.foreign, 'the other home is taken out')
+    assert.deepEqual(Object.keys(JSON.parse(readFileSync(f.control, 'utf8')).codexCommands), [keyA], 'the unreadable home is still recorded')
+    assert.ok(existsSync(join(folder, 'progress-hook.mjs')) && existsSync(join(folder, 'agent-board.mjs')), 'the files its hooks run stay')
+  } finally {
+    chmodSync(parent, 0o755)
+  }
+}))
+
+test('a recorded worker copied under another Codex event by hand is still taken out after a reconnect with another Node and a removal with a third (#2120)', () => fixture(async f => {
+  f.run(f.request('connect'))
+  const config = JSON.parse(readFileSync(f.config, 'utf8'))
+  const copied = workersOf(f.config)[0]
+  config.hooks.PostToolUse = [{ hooks: [{ type: 'command', command: copied }] }]
+  writeFileSync(f.config, JSON.stringify(config))
+  runWithNode(f, nodeCopy(f, 'node-b'), f.request('connect'))
+  const after = JSON.parse(readFileSync(f.config, 'utf8'))
+  assert.deepEqual(after.hooks.PostToolUse.flatMap(group => group.hooks).map(hook => hook.command), [copied], 'the copy stays under its own event')
+  assert.ok(!after.hooks.Stop.flatMap(group => group.hooks).some(hook => hook.command === copied), 'the reconnect replaced the managed events')
+  assert.ok(JSON.parse(readFileSync(f.control, 'utf8')).codexCommands[recordKey(f.config)].includes(copied), 'the record keeps the copy the file still holds')
+  runWithNode(f, nodeCopy(f, 'node-c'), f.request('remove'))
+  assert.deepEqual(JSON.parse(readFileSync(f.config, 'utf8')), f.foreign, 'no worker is left')
+}))
+
+test('a removal keeps the worker and board files while a Codex hook names the worker with escapes (#2120)', () => fixture(async f => {
+  f.run(f.request('connect'))
+  const folder = dirname(f.progress), worker = join(folder, 'progress-hook.mjs')
+  // The person rewrote the file by hand: our hooks are gone, and their own hook spells the worker's name with an escape.
+  const mine = { ...f.foreign, hooks: { ...f.foreign.hooks, UserPromptSubmit: [{ hooks: [{ type: 'command', command: `node ${worker} --personal` }] }] } }
+  const text = JSON.stringify(mine).replace('progress-hook.mjs --personal', 'progress-hook\\u002emjs --personal')
+  assert.ok(!text.includes('progress-hook.mjs') && JSON.stringify(JSON.parse(text)).includes('progress-hook.mjs'), 'only the parsed file names the worker')
+  writeFileSync(f.config, text)
+  const { result } = f.run(f.request('remove'))
+  assert.equal(readFileSync(f.config, 'utf8'), text, 'the person\'s file is left as it is')
+  assert.ok(existsSync(worker) && existsSync(join(folder, 'agent-board.mjs')), 'the files the hook runs stay')
+  assert.ok(result.problems.some(one => one.key.startsWith('boardRetained:')), 'the retained board is named')
+}))
+
 test('a removal of a malformed hooks.json with recorded workers says Codex failed', () => withSetup('codex', async ({ f, run, recordFile }) => {
   const record = readFileSync(recordFile, 'utf8')
   unlinkSync(recordFile)
