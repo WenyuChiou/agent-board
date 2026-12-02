@@ -1,12 +1,13 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import assert from 'node:assert/strict'
 import { test as nodeTest } from 'node:test'
+import { registerHooks } from 'node:module'
 import { pathToFileURL } from 'node:url'
 import { RELEASE_0_20_5 } from './fixtures/released.ts'
 import { bundleFromDir, bundleFromRef } from '../scripts/bundle-text.mjs'
@@ -68,6 +69,17 @@ test('a malformed remembered Codex approval makes the connect state invalid', ()
     assert.match(result.stderr, /INVALID_CONNECT_STATE/)
     assert.deepEqual(JSON.parse(readFileSync(f.control, 'utf8')).codexApproval, approval)
   }
+}))
+
+test('a connect record with a flat Codex worker list loads as no record', () => fixture(async f => {
+  f.run(f.request('connect'))
+  const state = JSON.parse(readFileSync(f.control, 'utf8'))
+  writeFileSync(f.control, JSON.stringify({ ...state, codexCommands: ['synthetic-worker-command'] }))
+  assert.equal(f.run(f.request('status')).state.codexCommands, undefined)
+  writeFileSync(f.control, JSON.stringify({ ...state, codexCommands: { 'relative/hooks.json': ['synthetic-worker-command'] } }))
+  const result = f.command(f.request('status'))
+  assert.notEqual(result.status, 0)
+  assert.match(result.stderr, /INVALID_CONNECT_STATE/)
 }))
 
 const dataRootHosts = f => {
@@ -1637,7 +1649,8 @@ for (const phase of ['disable', 'intent']) test(`remove intent survives interrup
     assert.equal(existsSync(join(f.home, 'data-a', 'agent-board.mjs')), false)
     const enabled = f.run(f.request('connect'))
     assert.equal(enabled.state.disabled, false)
-    assert.ok(readFileSync(f.config, 'utf8').includes('progress-report.'))
+    // The connector's Codex hooks run the hook worker, whose SessionStart hook is only ours (#1838).
+    assert.ok(Object.hasOwn(JSON.parse(readFileSync(f.config, 'utf8')).hooks, 'SessionStart'))
   } finally {
     for (const held of [original, removing]) if (held && held.process.exitCode === null && held.process.signalCode === null) { held.process.kill('SIGKILL'); await held.exited }
   }
@@ -1702,7 +1715,7 @@ test('concurrent native connect and remove serialize their ownership and disable
   assert.equal(state.revision, 2)
   assert.equal(state.pending, undefined)
   const config = readFileSync(f.config, 'utf8')
-  assert.equal(config.includes('progress-report.'), !state.disabled)
+  assert.equal(Object.hasOwn(JSON.parse(config).hooks ?? {}, 'SessionStart'), !state.disabled)
   assert.equal(JSON.parse(config).private, f.foreign.private)
 }))
 
@@ -1757,4 +1770,425 @@ test('antigravity connect: the legacy connector writes the Antigravity report ho
   assert.equal(removed['agent-board'], undefined)
   assert.deepEqual(removed['someone-else'], foreign['someone-else'])
   assert.ok(!existsSync(worker))
+}))
+
+// The connector's Codex hooks must hand a queued board message over at the turn start, as setup's do (#1838).
+const importTs = async path => {
+  const resolver = registerHooks({ resolve(specifier, context, next) {
+    try { return next(specifier, context) } catch (error) {
+      if (error.code !== 'ERR_MODULE_NOT_FOUND' || !specifier.startsWith('.')) throw error
+      return next(`${specifier}.ts`, context)
+    }
+  } })
+  try { return await import(path) } finally { resolver.deregister() }
+}
+
+test('a connector-wired Codex home hands a queued message over at its next turn start', () => fixture(async f => {
+  const session = 'synthetic-codex-connector-session'
+  const text = 'Synthetic connector hand-over text'
+  f.run(f.request('connect'))
+  const hooks = JSON.parse(readFileSync(f.config, 'utf8')).hooks
+  const commandOf = event => hooks[event].flatMap(group => group.hooks).map(hook => hook.command).find(command => command !== 'foreign-command')
+  const prompt = commandOf('UserPromptSubmit')
+  assert.ok(prompt, 'the connector wrote a UserPromptSubmit hook')
+
+  const { defaultMessagesDirectory } = await importTs('../scripts/runtime-folder.ts')
+  const { enrollMailbox } = await importTs('../hooks/hook-messages.ts')
+  const { queueMessage } = await importTs('../hooks/messaging.ts')
+  const env = {
+    ...process.env, HOME: f.home, USERPROFILE: f.home, LANG: 'en', CI: '1', NO_COLOR: '1', AGENT_BOARD_SETUP_COMMAND: '',
+    AGENT_BOARD_TEST_PID: String(process.pid), XDG_RUNTIME_DIR: join(f.home, 'runtime'),
+    LOCALAPPDATA: join(f.home, 'AppData', 'Local'), APPDATA: join(f.home, 'AppData', 'Roaming'),
+    HERMES_HOME: join(f.home, '.hermes'), CODEX_HOME: join(f.home, '.codex'), CODEX_THREAD_ID: session,
+  }
+  const directory = defaultMessagesDirectory(f.progress, f.home, env, process.platform)
+  const now = Date.now()
+  const enrolled = enrollMailbox({ messages: [] }, 'codex', session, 'cli', now, 43_200_000)
+  const target = enrolled.mailboxes.find(one => one.agent === 'codex' && one.session === session)
+  const queued = queueMessage(enrolled, { id: 'SYNTHETIC-CODEX-1', target: target.id, turn: 'session', text }, 'board', target, now).state
+  mkdirSync(directory, { recursive: true })
+  writeFileSync(join(directory, 'messages.json'), JSON.stringify({ version: 2, ...queued }))
+  const status = () => JSON.parse(readFileSync(join(directory, 'messages.json'), 'utf8')).messages.find(one => one.id === 'SYNTHETIC-CODEX-1').status
+
+  const call = turn => spawnSync(prompt, { shell: true, cwd: f.home, env, encoding: 'utf8', windowsHide: true, timeout: 30000, input: JSON.stringify({ session_id: session, turn_id: turn, hook_event_name: 'UserPromptSubmit', cwd: f.home, prompt: 'Synthetic prompt', transcript_path: null, model: 'synthetic', permission_mode: 'default' }) })
+  // The board's store is in use at the first turn start: its lock names a live process (this test's), so the
+  // hand-over is deferred (#902). The worker keeps the board's stderr in its own log, so only the result shows it.
+  const lock = join(directory, 'server.lock')
+  writeFileSync(lock, String(process.pid))
+  const busy = call('synthetic-turn-1')
+  rmSync(lock)
+  assert.equal(busy.status, 0, busy.stderr)
+  assert.ok(!busy.stdout.includes(text), `a deferred turn start prints nothing of the message: ${busy.stdout}`)
+  assert.equal(status(), 'queued')
+  // The next turn starts with the store free. A slow store may defer it as well, by design; the turn after it then hands the message over.
+  let result = call('synthetic-turn-2')
+  assert.equal(result.status, 0, result.stderr)
+  if (status() !== 'accepted') {
+    assert.ok(!result.stdout.includes(text), `a deferred turn start prints nothing of the message: ${result.stdout}`)
+    result = call('synthetic-turn-3')
+    assert.equal(result.status, 0, result.stderr)
+  }
+  assert.ok(result.stdout.includes(text), `the turn start prints the message: ${result.stdout}`)
+  assert.equal(status(), 'accepted')
+  // The worker only delivers: the reporter beside it writes the session's block, so these runs wrote none (#1838).
+  assert.ok(!(existsSync(f.progress) ? readFileSync(f.progress, 'utf8') : '').includes('<!-- auto '), 'no block in the board')
+  assert.equal(existsSync(join(f.home, '.agent-board', 'sessions')), false, 'no session record')
+}))
+
+// A Codex home the connector wired before this change has the reporter alone on three events. After the upgrade the
+// worker runs first and the reporter still runs after it, so every turn still reaches the inbox and its summary (#1838).
+test('a Codex home the connector wired with the reporter alone keeps it beside the worker after an upgrade, and a turn end still reaches the inbox', () => fixture(async f => {
+  const { agentHooks } = await importTs('../hooks/connect-pure.ts')
+  const isWindows = process.platform === 'win32', folder = dirname(f.progress)
+  const old = agentHooks({ home: f.home, sep: isWindows ? '\\' : '/', isWindows, script: join(folder, isWindows ? 'progress-report.ps1' : 'progress-report.sh'), inbox: join(folder, 'progress-inbox'), codexHome: join(f.home, '.codex'), grokHome: '', hermesHome: '', openclawHome: '' }).find(one => one.agent === 'codex' && one.label !== '')
+  writeFileSync(f.config, old.edit(JSON.stringify(f.foreign), false))
+  const reporters = JSON.parse(readFileSync(f.config, 'utf8')).hooks
+  f.run(f.request('connect'))
+  const hooks = JSON.parse(readFileSync(f.config, 'utf8')).hooks
+  for (const event of ['Stop', 'SessionEnd', 'UserPromptSubmit']) {
+    const reporter = reporters[event].flatMap(group => group.hooks).map(hook => hook.command).find(command => command !== 'foreign-command')
+    const group = hooks[event].find(one => one.hooks.some(hook => hook.command === reporter))
+    assert.ok(group, `${event} still runs the reporter`)
+    const commands = group.hooks.map(hook => hook.command)
+    assert.equal(commands.length, 2, `${event}: the worker, then the reporter`)
+    assert.match(commands[0], /progress-hook\.mjs|-EncodedCommand/, `${event}: the worker runs first`)
+    assert.equal(commands[1], reporter)
+    assert.equal(hooks[event].flatMap(one => one.hooks).filter(hook => hook.command === reporter).length, 1, `${event}: the reporter once`)
+  }
+  assert.deepEqual(Object.keys(hooks).sort(), ['SessionEnd', 'SessionStart', 'Stop', 'UserPromptSubmit'], 'the worker runs on the delivery events only: no plan list, no permission or interrupt event')
+  const stop = hooks.Stop.flatMap(group => group.hooks).map(hook => hook.command)
+  const ended = spawnSync(stop[stop.length - 1], { shell: true, cwd: f.home, encoding: 'utf8', windowsHide: true, timeout: 30000, input: JSON.stringify({ session_id: 'synthetic-codex-upgrade-session', turn_id: 'synthetic-turn-1', hook_event_name: 'Stop', cwd: f.home, last_assistant_message: 'Synthetic answer', transcript_path: null }) })
+  assert.equal(ended.status, 0, ended.stderr)
+  assert.ok(readdirSync(join(folder, 'progress-inbox')).length > 0, 'the turn end left its record in the inbox')
+}))
+
+test('a hook of the person\'s own that runs a progress-hook.mjs of theirs stays through a Codex connect and its removal', () => fixture(async f => {
+  const own = 'node ./tools/progress-hook.mjs --hook-version 1 --hook-event UserPromptSubmit --agent codex --progress-file ./synthetic-progress.md'
+  const mine = { ...f.foreign, hooks: { ...f.foreign.hooks, UserPromptSubmit: [{ hooks: [{ type: 'command', command: own }] }] } }
+  writeFileSync(f.config, JSON.stringify(mine))
+  f.run(f.request('connect'))
+  const commands = JSON.parse(readFileSync(f.config, 'utf8')).hooks.UserPromptSubmit.flatMap(group => group.hooks).map(hook => hook.command)
+  assert.ok(commands.includes(own), 'connect keeps the person\'s hook')
+  assert.ok(commands.length > 1, 'connect adds its own beside it')
+  f.run(f.request('remove'))
+  assert.deepEqual(JSON.parse(readFileSync(f.config, 'utf8')), mine)
+}))
+
+test('connecting a Codex home twice changes nothing, and removing it takes every hook of ours out', () => fixture(async f => {
+  f.run(f.request('connect'))
+  const first = readFileSync(f.config, 'utf8')
+  f.run(f.request('connect'))
+  assert.equal(readFileSync(f.config, 'utf8'), first)
+  assert.ok(Object.keys(JSON.parse(first).hooks).length > 1)
+  f.run(f.request('remove'))
+  assert.deepEqual(JSON.parse(readFileSync(f.config, 'utf8')), f.foreign)
+}))
+
+// A personal hook is told from ours by what the connector wrote (its record, or what it would write now), never by its text (#1838).
+const lookalike = (agent, event) => `node ./tools/progress-hook.mjs eval(Buffer.from('eA==','base64').toString('utf8')) --hook-version 1 --hook-event ${event} --codex-event --agent ${agent} --progress-file ./synthetic-progress.md`
+
+test('a personal Codex hook carrying every worker mark and its own progress-hook.mjs stays through a Codex connect and its removal', () => fixture(async f => {
+  const prompt = lookalike('codex', 'UserPromptSubmit'), stop = lookalike('codex', 'Stop')
+  const mine = { ...f.foreign, hooks: { ...f.foreign.hooks, UserPromptSubmit: [{ hooks: [{ type: 'command', command: prompt }] }], Stop: [...f.foreign.hooks.Stop, { hooks: [{ type: 'command', command: stop }] }] } }
+  writeFileSync(f.config, JSON.stringify(mine))
+  f.run(f.request('connect'))
+  const connected = JSON.parse(readFileSync(f.config, 'utf8')).hooks
+  for (const [event, own] of [['UserPromptSubmit', prompt], ['Stop', stop]]) assert.ok(connected[event].flatMap(group => group.hooks).some(hook => hook.command === own), `${event}: the person's hook is kept`)
+  assert.ok(connected.UserPromptSubmit.flatMap(group => group.hooks).length > 1, 'connect adds its own beside it')
+  f.run(f.request('remove'))
+  assert.deepEqual(JSON.parse(readFileSync(f.config, 'utf8')), mine)
+}))
+
+test('a Gemini hook that runs a progress-hook.mjs of the person\'s own is never touched by a connect or its removal', () => fixture(async f => {
+  mkdirSync(join(f.home, '.gemini'))
+  const settings = join(f.home, '.gemini', 'settings.json')
+  const own = lookalike('gemini', 'BeforeAgent')
+  const mine = { theme: 'synthetic', hooks: { BeforeAgent: [{ hooks: [{ type: 'command', command: own }] }] } }
+  writeFileSync(settings, JSON.stringify(mine))
+  f.run(f.request('connect'))
+  const connected = JSON.parse(readFileSync(settings, 'utf8')).hooks.BeforeAgent.flatMap(group => group.hooks).map(hook => hook.command)
+  assert.ok(connected.includes(own), 'connect keeps the person\'s hook')
+  assert.ok(connected.length > 1, 'connect adds its own beside it')
+  f.run(f.request('remove'))
+  assert.deepEqual(JSON.parse(readFileSync(settings, 'utf8')), mine)
+}))
+
+// Codex's hooks.json as an earlier connect that ran another Node would have left it, with the commands it would have recorded.
+const earlierConnect = async f => {
+  const { agentHooks, codexWorkerCommands } = await importTs('../hooks/connect-pure.ts')
+  const isWindows = process.platform === 'win32', folder = dirname(f.progress)
+  const context = { home: f.home, sep: isWindows ? '\\' : '/', isWindows, script: join(folder, isWindows ? 'progress-report.ps1' : 'progress-report.sh'), inbox: join(folder, 'progress-inbox'), board: join(folder, 'agent-board.mjs'), codexHome: join(f.home, '.codex'), grokHome: '', hermesHome: '', openclawHome: '', node: isWindows ? 'C:\\synthetic\\other\\node.exe' : '/synthetic/other/node', progress: f.progress }
+  const earlier = agentHooks(context).find(one => one.agent === 'codex' && one.label !== '')
+  const workers = codexWorkerCommands(context)
+  assert.equal(workers.length, 4)
+  return { workers, config: earlier.edit(JSON.stringify(f.foreign), false) }
+}
+const commandsOf = config => Object.values(JSON.parse(config).hooks).flatMap(groups => groups.flatMap(group => group.hooks.map(hook => hook.command)))
+// The key the connect record holds a hooks.json under: the home's real path, with slashes, lower case on Windows.
+const recordKey = file => {
+  let folder = dirname(file)
+  try { folder = realpathSync.native(folder) } catch {}
+  const key = join(folder, basename(file)).replace(/\\/g, '/')
+  return process.platform === 'win32' ? key.toLowerCase() : key
+}
+// A second path to the same program: a hard link is nothing new for a virus scanner to read; a copy where the folders are on different drives.
+const nodeCopy = (f, folder) => {
+  const path = join(f.home, folder, basename(process.execPath))
+  mkdirSync(dirname(path))
+  try { linkSync(process.execPath, path) } catch { copyFileSync(process.execPath, path) }
+  return path
+}
+// A copied program can take a virus scanner more than a minute the first time it runs the connector.
+const runWithNode = (f, node, value) => {
+  const result = spawnSync(node, [f.script, '--legacy-connect-request', JSON.stringify(value)], { encoding: 'utf8', windowsHide: true, timeout: 240000, env: { ...process.env, HERMES_HOME: join(f.home, '.hermes') } })
+  assert.equal(result.status, 0, result.stderr + result.stdout)
+  return JSON.parse(result.stdout)
+}
+// On Windows a command is PowerShell's encoded launch, so the worker's name is looked for in its decoded text too.
+const workersOf = file => commandsOf(readFileSync(file, 'utf8')).filter(command => command.replace(/-EncodedCommand\s+([A-Za-z0-9+/]+={0,2})/, (_, encoded) => Buffer.from(encoded, 'base64').toString('utf16le')).includes('progress-hook.mjs'))
+
+test('a Codex removal takes out a worker command an earlier connect recorded, though this connect would write it with another Node path', () => fixture(async f => {
+  f.run(f.request('connect'))
+  const state = JSON.parse(readFileSync(f.control, 'utf8'))
+  assert.deepEqual(Object.keys(state.codexCommands), [recordKey(f.config)], 'the record is kept per hooks.json')
+  assert.equal(state.codexCommands[recordKey(f.config)].length, 4, 'the connect recorded the four worker commands it wrote')
+  const earlier = await earlierConnect(f)
+  assert.ok(earlier.workers.every(command => !state.codexCommands[recordKey(f.config)].includes(command)), 'the earlier commands differ from today\'s')
+  writeFileSync(f.config, earlier.config)
+  writeFileSync(f.control, JSON.stringify({ ...state, codexCommands: { [recordKey(f.config)]: earlier.workers } }))
+  f.run(f.request('remove'))
+  assert.deepEqual(JSON.parse(readFileSync(f.config, 'utf8')), f.foreign)
+  assert.equal(JSON.parse(readFileSync(f.control, 'utf8')).codexCommands, undefined, 'the record goes with the hooks')
+}))
+
+test('with the connect record missing, a Codex worker command that differs from today\'s is left in place with its worker and board files', () => fixture(async f => {
+  f.run(f.request('connect'))
+  const { codexCommands: _record, ...state } = JSON.parse(readFileSync(f.control, 'utf8'))
+  const earlier = await earlierConnect(f)
+  writeFileSync(f.config, earlier.config)
+  writeFileSync(f.control, JSON.stringify(state))
+  const { result } = f.run(f.request('remove'))
+  const left = commandsOf(readFileSync(f.config, 'utf8')).filter(command => command !== 'foreign-command')
+  assert.deepEqual([...left].sort(), [...earlier.workers].sort(), 'the reporters came out, the workers no record names stayed')
+  // The commands left still run these files, so they stay too, and the person is told.
+  const folder = dirname(f.progress)
+  assert.ok(existsSync(join(folder, 'progress-hook.mjs')), 'the worker file stays')
+  assert.ok(existsSync(join(folder, 'agent-board.mjs')), 'the board file stays')
+  assert.ok(result.problems.some(one => one.key.startsWith('boardRetained:')), 'the retained board is named')
+}))
+
+test('reconnecting a Codex home after a second home connected with another Node replaces its old worker, and removal leaves none', () => fixture(async f => {
+  const other = join(f.home, 'node-b', basename(process.execPath))
+  mkdirSync(dirname(other))
+  // A hard link is a second path to the same program, with nothing new for a virus scanner to read; a copy where the folders are on different drives.
+  try { linkSync(process.execPath, other) } catch { copyFileSync(process.execPath, other) }
+  const homeB = join(f.home, 'codex-b'), configB = join(homeB, 'hooks.json')
+  mkdirSync(homeB)
+  writeFileSync(configB, JSON.stringify(f.foreign))
+  // A copied program can take a virus scanner more than a minute the first time it runs the connector.
+  const runWith = (node, value) => {
+    const result = spawnSync(node, [f.script, '--legacy-connect-request', JSON.stringify(value)], { encoding: 'utf8', windowsHide: true, timeout: 240000, env: { ...process.env, HERMES_HOME: join(f.home, '.hermes') } })
+    assert.equal(result.status, 0, result.stderr + result.stdout)
+    return JSON.parse(result.stdout)
+  }
+  // On Windows a command is PowerShell's encoded launch, so the worker's name is looked for in its decoded text too.
+  const decodedOf = command => command.replace(/-EncodedCommand\s+([A-Za-z0-9+/]+={0,2})/, (_, encoded) => Buffer.from(encoded, 'base64').toString('utf16le'))
+  const workersIn = file => commandsOf(readFileSync(file, 'utf8')).filter(command => decodedOf(command).includes('progress-hook.mjs'))
+  const folder = dirname(f.progress), worker = join(folder, 'progress-hook.mjs'), board = join(folder, 'agent-board.mjs')
+  const records = () => JSON.parse(readFileSync(f.control, 'utf8')).codexCommands
+  f.run(f.request('connect'))
+  runWith(other, f.request('connect', { dirs: { codex: homeB } }))
+  assert.deepEqual(Object.keys(records()).sort(), [recordKey(f.config), recordKey(configB)].sort(), 'each home has an entry of its own')
+  const first = workersIn(f.config)
+  runWith(other, f.request('connect'))
+  const second = workersIn(f.config)
+  assert.equal(second.length, 4, 'one worker command per event, no second set')
+  assert.ok(second.every(command => !first.includes(command)), 'the old workers are replaced by the new Node\'s')
+  assert.deepEqual(Object.keys(records()).sort(), [recordKey(f.config), recordKey(configB)].sort())
+  f.run(f.request('remove'))
+  assert.deepEqual(JSON.parse(readFileSync(f.config, 'utf8')), f.foreign, 'the first home holds only the person\'s hooks')
+  assert.deepEqual(Object.keys(records()), [recordKey(configB)], 'the second home is still recorded')
+  assert.ok(existsSync(worker) && existsSync(board), 'the files the second home runs stay')
+  f.run(f.request('remove', { dirs: { codex: homeB } }))
+  assert.deepEqual(JSON.parse(readFileSync(configB, 'utf8')), f.foreign)
+  assert.equal(JSON.parse(readFileSync(f.control, 'utf8')).codexCommands, undefined, 'the record is gone')
+  assert.equal(existsSync(worker) || existsSync(board), false, 'with no hook left the files go')
+}))
+
+test('a person\'s hook that names our worker path keeps the worker files on removal and is never taken', () => fixture(async f => {
+  f.run(f.request('connect'))
+  const worker = join(dirname(f.progress), 'progress-hook.mjs')
+  const mine = `node "${worker}" --personal`
+  const config = JSON.parse(readFileSync(f.config, 'utf8'))
+  config.hooks.Stop.push({ hooks: [{ type: 'command', command: mine }] })
+  writeFileSync(f.config, JSON.stringify(config))
+  f.run(f.request('connect'))
+  assert.ok(commandsOf(readFileSync(f.config, 'utf8')).includes(mine), 'connect keeps the person\'s hook')
+  const { result } = f.run(f.request('remove'))
+  assert.deepEqual(commandsOf(readFileSync(f.config, 'utf8')).filter(command => command !== 'foreign-command'), [mine], 'only the person\'s hook is left')
+  assert.ok(existsSync(worker) && existsSync(join(dirname(f.progress), 'agent-board.mjs')), 'the files the hook runs stay')
+  assert.ok(result.problems.some(one => one.key.startsWith('boardRetained:')))
+}))
+
+test('a removal keeps both files when the old hooks sit under a path with an apostrophe and the record is lost', () => fixture(async f => {
+  // A POSIX shell quotes an apostrophe as '\'' so the worker's path never appears in the command as one piece.
+  const progress = join(f.home, 'it\'s-data', 'progress.md')
+  f.run(f.request('connect', { progress }))
+  const { codexCommands: _record, ...state } = JSON.parse(readFileSync(f.control, 'utf8'))
+  writeFileSync(f.control, JSON.stringify(state))
+  const { result } = runWithNode(f, nodeCopy(f, 'node-b'), f.request('remove', { progress }))
+  assert.equal(workersOf(f.config).length, 4, 'the workers no record names stayed')
+  const folder = dirname(progress)
+  assert.ok(existsSync(join(folder, 'progress-hook.mjs')), 'the worker file stays')
+  assert.ok(existsSync(join(folder, 'agent-board.mjs')), 'the board file stays')
+  assert.ok(result.problems.some(one => one.key.startsWith('boardRetained:')), 'the retained board is named')
+}))
+
+test('the same Codex home under another spelling reuses its record', () => fixture(async f => {
+  const home = join(f.home, '.codex')
+  // A link where there are links; on Windows the same folder in capitals.
+  let alias = home.toUpperCase()
+  if (process.platform !== 'win32') { alias = join(f.home, 'codex-link'); symlinkSync(home, alias) }
+  f.run(f.request('connect'))
+  runWithNode(f, nodeCopy(f, 'node-b'), f.request('connect', { dirs: { codex: alias } }))
+  assert.equal(workersOf(f.config).length, 4, 'one worker command per event, no second set')
+  assert.equal(Object.keys(JSON.parse(readFileSync(f.control, 'utf8')).codexCommands).length, 1, 'one entry for the one home')
+  runWithNode(f, nodeCopy(f, 'node-c'), f.request('remove'))
+  assert.deepEqual(JSON.parse(readFileSync(f.config, 'utf8')), f.foreign, 'no worker is left')
+  assert.equal(JSON.parse(readFileSync(f.control, 'utf8')).codexCommands, undefined, 'the record is gone')
+}))
+
+test('a connect past the home limit fails Codex and leaves the state loadable', () => fixture(async f => {
+  f.run(f.request('connect'))
+  const seed = (name, isLive) => Object.fromEntries(Array.from({ length: 64 }, (_, index) => {
+    const file = join(f.home, name, `h${index}`, 'hooks.json'), command = `synthetic-worker-${index}`
+    if (isLive) {
+      mkdirSync(dirname(file), { recursive: true })
+      writeFileSync(file, JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: 'command', command }] }] } }))
+    }
+    return [recordKey(file), [command]]
+  }))
+  const state = JSON.parse(readFileSync(f.control, 'utf8'))
+  const homeNew = join(f.home, 'codex-new'), configNew = join(homeNew, 'hooks.json')
+  mkdirSync(homeNew)
+  writeFileSync(configNew, JSON.stringify(f.foreign))
+  writeFileSync(f.control, JSON.stringify({ ...state, codexCommands: seed('live', true) }))
+  const { result } = f.run(f.request('connect', { dirs: { codex: homeNew } }))
+  assert.ok(result.problems.some(one => one.key === `writeFailed:${configNew}`), 'Codex is named as not connected')
+  assert.equal(readFileSync(configNew, 'utf8'), JSON.stringify(f.foreign), 'its hooks.json is unwritten')
+  assert.equal(Object.keys(JSON.parse(readFileSync(f.control, 'utf8')).codexCommands).length, 64, 'no entry was dropped')
+  f.run(f.request('status'))
+  // With every file gone the same limit leaves room: the stale entries are cleared first.
+  writeFileSync(f.control, JSON.stringify({ ...JSON.parse(readFileSync(f.control, 'utf8')), codexCommands: seed('gone', false) }))
+  const again = f.run(f.request('connect', { dirs: { codex: homeNew } }))
+  assert.equal(again.result.problems.some(one => one.key === `writeFailed:${configNew}`), false)
+  assert.equal(workersOf(configNew).length, 4, 'Codex is connected')
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(f.control, 'utf8')).codexCommands), [recordKey(configNew)], 'the stale entries are gone')
+}))
+
+test('a removal of a malformed hooks.json with recorded workers says Codex failed', () => withSetup('codex', async ({ f, run, recordFile }) => {
+  const record = readFileSync(recordFile, 'utf8')
+  unlinkSync(recordFile)
+  run('connect')
+  const earlier = await earlierConnect(f)
+  const state = JSON.parse(readFileSync(f.control, 'utf8'))
+  writeFileSync(f.control, JSON.stringify({ ...state, codexCommands: { [recordKey(f.config)]: earlier.workers } }))
+  // Text that is not JSON and names neither the reporter nor the worker: only the record says it holds workers.
+  writeFileSync(f.config, 'not json {{{')
+  writeFileSync(recordFile, record)
+  const { result } = run('remove')
+  assert.ok(result.problems.some(one => one.key === `removeFailed:${f.config}`), 'the file is named as not taken out')
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(f.control, 'utf8')).codexCommands), [recordKey(f.config)], 'the entry is kept')
+  const folder = dirname(f.progress)
+  assert.ok(existsSync(join(folder, 'progress-hook.mjs')) && existsSync(join(folder, 'agent-board.mjs')), 'both files stay')
+}))
+
+test('failed connects never forget installed workers', lockSkip, () => fixture(async f => {
+  f.run(f.request('connect'))
+  const installed = workersOf(f.config)
+  assert.equal(installed.length, 4)
+  const lock = isLocked => process.platform === 'win32'
+    ? execFileSync('attrib', [isLocked ? '+R' : '-R', f.config])
+    : chmodSync(join(f.home, '.codex'), isLocked ? 0o555 : 0o755)
+  lock(true)
+  try {
+    for (const name of ['node-b', 'node-c', 'node-d', 'node-e']) runWithNode(f, nodeCopy(f, name), f.request('connect'))
+  } finally {
+    lock(false)
+  }
+  const kept = JSON.parse(readFileSync(f.control, 'utf8')).codexCommands[recordKey(f.config)]
+  assert.ok(installed.every(command => kept.includes(command)), 'the installed workers are still recorded')
+  assert.ok(kept.length <= 8, 'the failed connects\' commands do not pile up')
+  runWithNode(f, nodeCopy(f, 'node-f'), f.request('remove'))
+  assert.equal(workersOf(f.config).length, 0, 'none of the first connect\'s workers remain')
+  assert.deepEqual(JSON.parse(readFileSync(f.config, 'utf8')), f.foreign)
+}))
+
+test('a setup takeover over a malformed Codex hooks.json keeps the connect record', () => withSetup('codex', async ({ f, run, recordFile }) => {
+  const record = readFileSync(recordFile, 'utf8')
+  unlinkSync(recordFile)
+  run('connect')
+  const earlier = await earlierConnect(f)
+  const state = JSON.parse(readFileSync(f.control, 'utf8'))
+  writeFileSync(f.control, JSON.stringify({ ...state, codexCommands: { [recordKey(f.config)]: earlier.workers } }))
+  // Broken JSON that holds a worker and no reporter, while setup takes Codex over.
+  writeFileSync(f.config, `{"hooks": {"Stop": [{"hooks": [{"command": ${JSON.stringify(earlier.workers[0])}`)
+  writeFileSync(recordFile, record)
+  run('connect')
+  assert.deepEqual(JSON.parse(readFileSync(f.control, 'utf8')).codexCommands, { [recordKey(f.config)]: earlier.workers }, 'the entry is kept')
+  writeFileSync(f.config, earlier.config)
+  run('remove')
+  assert.deepEqual(JSON.parse(readFileSync(f.config, 'utf8')), f.foreign, 'the recorded workers came out with the other Node path')
+}))
+
+test('a connector-wired Codex turn start hands the message over and writes no block of its own, and its Stop reads the ACK', () => fixture(async f => {
+  const session = 'synthetic-codex-ack-session'
+  f.run(f.request('connect'))
+  const hooks = JSON.parse(readFileSync(f.config, 'utf8')).hooks
+  const workerOf = event => hooks[event].flatMap(group => group.hooks).map(hook => hook.command).find(command => command !== 'foreign-command')
+  const { defaultMessagesDirectory } = await importTs('../scripts/runtime-folder.ts')
+  const { enrollMailbox } = await importTs('../hooks/hook-messages.ts')
+  const { queueMessage } = await importTs('../hooks/messaging.ts')
+  const env = {
+    ...process.env, HOME: f.home, USERPROFILE: f.home, LANG: 'en', CI: '1', NO_COLOR: '1', AGENT_BOARD_SETUP_COMMAND: '',
+    AGENT_BOARD_TEST_PID: String(process.pid), XDG_RUNTIME_DIR: join(f.home, 'runtime'),
+    LOCALAPPDATA: join(f.home, 'AppData', 'Local'), APPDATA: join(f.home, 'AppData', 'Roaming'),
+    HERMES_HOME: join(f.home, '.hermes'), CODEX_HOME: join(f.home, '.codex'), CODEX_THREAD_ID: session,
+  }
+  const directory = defaultMessagesDirectory(f.progress, f.home, env, process.platform)
+  const now = Date.now()
+  const enrolled = enrollMailbox({ messages: [] }, 'codex', session, 'cli', now, 43_200_000)
+  const target = enrolled.mailboxes.find(one => one.agent === 'codex' && one.session === session)
+  mkdirSync(directory, { recursive: true })
+  const store = join(directory, 'messages.json')
+  writeFileSync(store, JSON.stringify({ version: 2, ...enrolled }))
+  const enqueue = id => writeFileSync(store, JSON.stringify({ version: 2, ...queueMessage(JSON.parse(readFileSync(store, 'utf8')), { id, target: target.id, turn: 'session', text: `Synthetic text of ${id}` }, 'board', target, Date.now()).state }))
+  const message = id => JSON.parse(readFileSync(store, 'utf8')).messages.find(one => one.id === id)
+  // Codex in a terminal: the first record of its history names the codex-tui originator, the only surface a Stop hands over on.
+  const transcript = join(f.home, `rollout-2026-11-26T00-00-00-${session}.jsonl`)
+  writeFileSync(transcript, JSON.stringify({ type: 'session_meta', payload: { id: session, originator: 'codex-tui' } }) + '\n')
+  const call = (event, input) => spawnSync(workerOf(event), { shell: true, cwd: f.home, env, encoding: 'utf8', windowsHide: true, timeout: 30000, input: JSON.stringify({ session_id: session, hook_event_name: event, cwd: f.home, transcript_path: null, ...input }) })
+  // A slow store may defer a hand-over by design; a later try hands the message over.
+  const handOver = (id, event, input) => {
+    let last
+    for (let attempt = 1; attempt <= 3 && message(id).status !== 'accepted'; attempt++) {
+      last = call(event, { turn_id: `synthetic-${id}-${attempt}`, ...input })
+      assert.equal(last.status, 0, last.stderr)
+    }
+    assert.equal(message(id).status, 'accepted', `${id} was handed over`)
+    return last
+  }
+  enqueue('SYNTHETIC-CODEX-START-1')
+  const started = handOver('SYNTHETIC-CODEX-START-1', 'UserPromptSubmit', { prompt: 'Synthetic prompt' })
+  assert.ok(started.stdout.includes('Synthetic text of SYNTHETIC-CODEX-START-1'), `the turn start prints the message: ${started.stdout}`)
+  // The next Stop continues the turn with a message of its own, and the Stop after it reads that message's ACK.
+  enqueue('SYNTHETIC-CODEX-STOP-1')
+  const stopped = handOver('SYNTHETIC-CODEX-STOP-1', 'Stop', { stop_hook_active: false, transcript_path: transcript, last_assistant_message: 'Synthetic answer' })
+  assert.ok(stopped.stdout.includes('Synthetic text of SYNTHETIC-CODEX-STOP-1'), `the Stop prints the message: ${stopped.stdout}`)
+  const acked = call('Stop', { turn_id: 'synthetic-ack-turn', stop_hook_active: true, transcript_path: transcript, last_assistant_message: `ACK ${message('SYNTHETIC-CODEX-STOP-1').nonce}
+Synthetic answer` })
+  assert.equal(acked.status, 0, acked.stderr)
+  assert.equal(message('SYNTHETIC-CODEX-STOP-1').status, 'acknowledged', 'the Stop read the ACK')
+  assert.ok(!(existsSync(f.progress) ? readFileSync(f.progress, 'utf8') : '').includes('<!-- auto '), 'no block in the board')
+  assert.equal(existsSync(join(f.home, '.agent-board', 'sessions')), false, 'no session record')
 }))

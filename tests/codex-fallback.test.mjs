@@ -11,7 +11,16 @@ import { boardRun, geminiBoardCommand } from '../hooks/board-commands.ts'
 import { codexApproval } from '../scripts/codex-approval.ts'
 import { bundleFromDir } from '../scripts/bundle-text.mjs'
 
+// Every case starts the board script as a separate Node process two or three times, and each start compiles the whole
+// bundle (1.3 MB on 2026-11-08, 2.2 MB on 2026-12-01). Each child would compile it again from scratch, so the file grew
+// from 45 s to 64 s on Windows with no new test (#2006). One copy, shared by every case, and Node's compile cache in a
+// folder beside it let the children after the first reuse the compiled code. Connect reads the board it installs from
+// that copy, so each case still installs the real bundle.
 const bundle = bundleFromDir(new URL('..', import.meta.url))
+const shared = mkdtempSync(join(tmpdir(), 'codex-fallback-board-'))
+const script = join(shared, 'worker.mjs'), compileCache = join(shared, 'compile-cache')
+writeFileSync(script, bundle)
+test.after(() => rmSync(shared, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }))
 const approvedConnect = f => {
   f.run('connect')
   writeFileSync(f.options, JSON.stringify({ trust: 'trusted' }))
@@ -40,12 +49,11 @@ const sha = bytes => createHash('sha256').update(bytes).digest('hex')
 const fixture = async action => {
   const home = mkdtempSync(join(tmpdir(), 'codex-fallback-'))
   const root = join(home, '.codex'), config = join(root, 'hooks.json'), instructions = join(root, 'AGENTS.md'), override = join(root, 'AGENTS.override.md')
-  const script = join(home, 'worker.mjs'), executable = join(home, 'control.mjs'), options = join(home, 'scenario.json'), log = join(home, 'methods.jsonl'), replies = join(home, 'replies.jsonl'), control = join(home, '.agent-board', 'legacy-connect.json')
+  const executable = join(home, 'control.mjs'), options = join(home, 'scenario.json'), log = join(home, 'methods.jsonl'), replies = join(home, 'replies.jsonl'), control = join(home, '.agent-board', 'legacy-connect.json')
   mkdirSync(root)
   writeFileSync(config, '{"personal":"keep","hooks":{"Stop":[{"hooks":[{"type":"command","command":"personal-before"}]}]}}\n')
   writeFileSync(instructions, '# Personal rules\r\nKeep these bytes.\r\n')
   writeFileSync(options, JSON.stringify({ trust: 'untrusted' }))
-  writeFileSync(script, bundle)
   // These cases exercise fallback ownership, not cold Node startup within the
   // product's bounded observation. Real subprocess RPC stays in codex-host.
   writeFileSync(executable, `
@@ -114,7 +122,7 @@ syncBuiltinESMExports()`)
   const run = (mode, extra = {}, env) => {
     // A HERMES_HOME of the machine running the tests would move Hermes out of the scratch home.
     const { HERMES_HOME: _hermes, ...base } = process.env
-    const result = spawnSync(process.execPath, ['--import', pathToFileURL(executable).href, script, '--legacy-connect-request', JSON.stringify(request(mode, extra))], { encoding: 'utf8', windowsHide: true, timeout: 10000, env: { ...base, ...env } })
+    const result = spawnSync(process.execPath, ['--import', pathToFileURL(executable).href, script, '--legacy-connect-request', JSON.stringify(request(mode, extra))], { encoding: 'utf8', windowsHide: true, timeout: 10000, env: { ...base, NODE_COMPILE_CACHE: compileCache, ...env } })
     assert.equal(result.status, 0, result.stderr + result.stdout)
     return JSON.parse(result.stdout)
   }

@@ -3,7 +3,7 @@ import { expect, test } from 'claude-code/testing'
 import { countedText } from './fixtures/counted-work'
 
 import type { ProgressMirror, ProgressPr } from '../types'
-import { askOf, optionsGiven, REFUSED_OPTIONS } from '../hooks/ask'
+import { askOf, guessBinding, optionsGiven, REFUSED_OPTIONS } from '../hooks/ask'
 import { RULES } from '../hooks/rule'
 import { boardItems, boardKey, boardScreen, boardText, CHAT_MAX, chatText, doneToday, emptyBoardState, fingerprint, fit, peekInbox, pinned, redact, turnsFor, type AnswerRoute } from '../hooks/board'
 import { addManualTask, countManualDone, HAND_KEPT_DONE_MS, isArchivable, isHandKeptMoveOn, manualTaskCount, mergeBlock, renderAutoBlock, scanBlocks, setManualStep, takeArchivable, takeManualDone, takeTask, upsertAutoBlock } from '../hooks/blocks'
@@ -137,7 +137,7 @@ test('hiding or answering a question in Older lowers the stopped-sessions count'
 test('a question of a stopped session that was hidden before stays hidden and is not counted', () => {
   const projects = parseProgress(stoppedQuestionBoard(1))
   const ledger = observeQuestions(emptyQuestions(), projects, null, [], STOPPED_FIRST, true, 'fixture:stopped').ledger
-  const legacy = buildView(projects, [], null, STOPPED_NOW).stopped[0]!.questions![0]!.hideKey
+  const legacy = buildView(projects, [], null, STOPPED_NOW, 0, {}, STRINGS.en, [], {}, ledger).stopped[0]!.questions![0]!.hideKey
   const hidden = buildView(projects, [], null, STOPPED_NOW, 0, {}, STRINGS.en, [legacy], {}, ledger)
   expect(hidden.older).toEqual([])
   expect(Object.hasOwn(hidden, 'stoppedAsking')).toBe(false)
@@ -805,7 +805,7 @@ test('the model answer becomes a title and a line of background', () => {
 
 test('what a waiting step asks decides its buttons: confirm, choose, do, review, input, wait', () => {
   expect(askOf('推上分支', '可以推到 main 嗎？')).toMatchObject({ kind: 'confirm' })
-  expect(askOf('確認 A/B 指標', '用 win rate 還是 Elo？之後的報表都照這個算')).toEqual({
+  expect(askOf('確認 A/B 指標', '用 win rate 還是 Elo？之後的報表都照這個算', { guessed: guessBinding('', '確認 A/B 指標', '用 win rate 還是 Elo？之後的報表都照這個算') })).toEqual({
     kind: 'choose',
     options: ['win rate', 'Elo'],
     command: null,
@@ -830,7 +830,7 @@ test('a choice question with a note keeps its two options as buttons', () => {
   for (const question of ['Which metric, win rate or Elo?', '用 win rate 還是 Elo？', '用 win rate 还是 Elo？']) {
     const note = 'the reports will follow it'
     const expected = { kind: 'choose', options: ['win rate', 'Elo'] }
-    expect(askOf(question, note)).toMatchObject(expected)
+    expect(askOf(question, note, { guessed: guessBinding('', question, note) })).toMatchObject(expected)
     const projects = parseProgress('## Demo\n' + ['codex', 'claude'].map((agent, index) => {
       const id = String(index + 1).repeat(8)
       return `<!-- auto session=${id} agent=${agent} state=waiting updated=${new Date(NOW).toISOString()} -->\n### Metric ${agent}\n- [?] ${question} — ${note}\n<!-- /auto session=${id} -->\n`
@@ -848,8 +848,8 @@ test('a choice question with a note keeps its two options as buttons', () => {
 })
 
 test('a note that holds a choice does not replace the options in the question', () => {
-  expect(askOf('Which metric, win rate or Elo?', 'later we may use A or B?')).toMatchObject({ kind: 'choose', options: ['win rate', 'Elo'] })
-  expect(askOf('用 win rate 還是 Elo？', '之後用 A 還是 B？')).toMatchObject({ kind: 'choose', options: ['win rate', 'Elo'] })
+  expect(askOf('Which metric, win rate or Elo?', 'later we may use A or B?', { guessed: guessBinding('', 'Which metric, win rate or Elo?', 'later we may use A or B?') })).toMatchObject({ kind: 'choose', options: ['win rate', 'Elo'] })
+  expect(askOf('用 win rate 還是 Elo？', '之後用 A 還是 B？', { guessed: guessBinding('', '用 win rate 還是 Elo？', '之後用 A 還是 B？') })).toMatchObject({ kind: 'choose', options: ['win rate', 'Elo'] })
 })
 
 test('a choice wrapped in quote marks gives options without the quotes in every language', () => {
@@ -861,20 +861,20 @@ test('a choice wrapped in quote marks gives options without the quotes in every 
   ] as const
   for (const [open, close] of [['"', '"'], ["'", "'"], ['“', '”'], ['「', '」'], ['『', '』'], ['(', ')']]) {
     for (const [question, options] of choices) {
-      expect(askOf(`${open}${question}${close}`, '').options).toEqual([...options])
-      expect(askOf('Pick', `${open}${question}${close}`).options).toEqual([...options])
+      expect(askOf(`${open}${question}${close}`, '', { guessed: guessBinding('', `${open}${question}${close}`, '') }).options).toEqual([...options])
+      expect(askOf('Pick', `${open}${question}${close}`, { guessed: guessBinding('', 'Pick', `${open}${question}${close}`) }).options).toEqual([...options])
     }
   }
-  expect(askOf(' (「Top shelf or bottom shelf?」) ', '').options).toEqual(['Top shelf', 'bottom shelf'])
-  expect(askOf('“the "red" shelf or the blue shelf?”', '').options).toEqual(['the "red" shelf', 'the blue shelf'])
-  expect(askOf("'Alice's shelf or Bob's shelf?'", '').options).toEqual(["Alice's shelf", "Bob's shelf"])
+  expect(askOf(' (「Top shelf or bottom shelf?」) ', '', { guessed: guessBinding('', ' (「Top shelf or bottom shelf?」) ', '') }).options).toEqual(['Top shelf', 'bottom shelf'])
+  expect(askOf('“the "red" shelf or the blue shelf?”', '', { guessed: guessBinding('', '“the "red" shelf or the blue shelf?”', '') }).options).toEqual(['the "red" shelf', 'the blue shelf'])
+  expect(askOf("'Alice's shelf or Bob's shelf?'", '', { guessed: guessBinding('', "'Alice's shelf or Bob's shelf?'", '') }).options).toEqual(["Alice's shelf", "Bob's shelf"])
   expect(askOf('Pick', '', { ask: 'choose', options: ['"quoted"', '(literal)'] }).options).toEqual(['"quoted"', '(literal)'])
-  expect(askOf('"red" shelf or "blue shelf?"', '').options).toEqual(['"red" shelf', '"blue shelf'])
-  expect(askOf('「先開旗標」還是「全部開？」', '').options).toEqual(['「先開旗標」', '「全部開'])
-  expect(askOf('(Top shelf) or (bottom shelf?)', '').options).toEqual(['(Top shelf)', '(bottom shelf'])
-  expect(askOf('(Top (high) shelf or bottom?)', '').options).toEqual(['Top (high) shelf', 'bottom'])
-  expect(askOf(String.raw`"a \"red\" shelf or blue?"`, '').options).toEqual([String.raw`a \"red\" shelf`, 'blue'])
-  expect(askOf('Please review "the shelf"', '').options).toEqual([])
+  expect(askOf('"red" shelf or "blue shelf?"', '', { guessed: guessBinding('', '"red" shelf or "blue shelf?"', '') }).options).toEqual(['"red" shelf', '"blue shelf'])
+  expect(askOf('「先開旗標」還是「全部開？」', '', { guessed: guessBinding('', '「先開旗標」還是「全部開？」', '') }).options).toEqual(['「先開旗標」', '「全部開'])
+  expect(askOf('(Top shelf) or (bottom shelf?)', '', { guessed: guessBinding('', '(Top shelf) or (bottom shelf?)', '') }).options).toEqual(['(Top shelf)', '(bottom shelf'])
+  expect(askOf('(Top (high) shelf or bottom?)', '', { guessed: guessBinding('', '(Top (high) shelf or bottom?)', '') }).options).toEqual(['Top (high) shelf', 'bottom'])
+  expect(askOf(String.raw`"a \"red\" shelf or blue?"`, '', { guessed: guessBinding('', String.raw`"a \"red\" shelf or blue?"`, '') }).options).toEqual([String.raw`a \"red\" shelf`, 'blue'])
+  expect(askOf('Please review "the shelf"', '', { guessed: guessBinding('', 'Please review "the shelf"', '') }).options).toEqual([])
 })
 
 test('a quoted choice extracted from prose keeps clean answer options and inner quotes', () => {
@@ -889,8 +889,8 @@ test('a quoted choice extracted from prose keeps clean answer options and inner 
     for (const [question, options] of choices) {
       const extracted = lastQuestionInProse(`The labels are ready.\n\n${open}${question}${close}`, true)
       expect(extracted).toBe(`${open}${question}${close}`)
-      expect(askOf(extracted ?? '', '')).toMatchObject({ kind: 'choose', options: [...options] })
-      expect(askOf('Shelf placement', extracted ?? '')).toMatchObject({ kind: 'choose', options: [...options] })
+      expect(askOf(extracted ?? '', '', { guessed: guessBinding('', extracted ?? '', '') })).toMatchObject({ kind: 'choose', options: [...options] })
+      expect(askOf('Shelf placement', extracted ?? '', { guessed: guessBinding('', 'Shelf placement', extracted ?? '') })).toMatchObject({ kind: 'choose', options: [...options] })
     }
   }
   for (const [reply, options] of [
@@ -905,9 +905,9 @@ test('a quoted choice extracted from prose keeps clean answer options and inner 
   ] as const) {
     const extracted = lastQuestionInProse(reply, true)
     expect(extracted).not.toBeNull()
-    expect(askOf('Shelf placement', extracted ?? '')).toMatchObject({ kind: 'choose', options: [...options] })
+    expect(askOf('Shelf placement', extracted ?? '', { guessed: guessBinding('', 'Shelf placement', extracted ?? '') })).toMatchObject({ kind: 'choose', options: [...options] })
   }
-  expect(askOf('"Top shelf or bottom shelf? Explain your choice', '').options).toEqual(['"Top shelf', 'bottom shelf'])
+  expect(askOf('"Top shelf or bottom shelf? Explain your choice', '', { guessed: guessBinding('', '"Top shelf or bottom shelf? Explain your choice', '') }).options).toEqual(['"Top shelf', 'bottom shelf'])
 })
 
 test('lexical apostrophes stay in choice options from questions and extracted replies', () => {
@@ -916,11 +916,11 @@ test('lexical apostrophes stay in choice options from questions and extracted re
     ["'80s or retro?", ["'80s", 'retro']],
     ["'em or them?", ["'em", 'them']],
   ] as const) {
-    expect(askOf(question, '')).toMatchObject({ kind: 'choose', options: [...options] })
-    expect(askOf('Pick', question)).toMatchObject({ kind: 'choose', options: [...options] })
+    expect(askOf(question, '', { guessed: guessBinding('', question, '') })).toMatchObject({ kind: 'choose', options: [...options] })
+    expect(askOf('Pick', question, { guessed: guessBinding('', 'Pick', question) })).toMatchObject({ kind: 'choose', options: [...options] })
     const extracted = lastQuestionInProse(question, true)
     expect(extracted).toBe(question)
-    expect(askOf('Pick', extracted ?? '')).toMatchObject({ kind: 'choose', options: [...options] })
+    expect(askOf('Pick', extracted ?? '', { guessed: guessBinding('', 'Pick', extracted ?? '') })).toMatchObject({ kind: 'choose', options: [...options] })
   }
 })
 
@@ -943,13 +943,13 @@ test('paired question wrappers preserve inferred kinds and confirmation notes', 
     ['Run `npm test`?', 'do'],
     ['Review https://example.com/report?', 'review'],
   ] as const) {
-    const direct = askOf(question, '')
-    const extracted = askOf('Task', lastQuestionInProse(question, true) ?? '')
+    const direct = askOf(question, '', { guessed: guessBinding('', question, '') })
+    const extracted = askOf('Task', lastQuestionInProse(question, true) ?? '', { guessed: guessBinding('', 'Task', lastQuestionInProse(question, true) ?? '') })
     expect(direct.kind).toBe(kind)
     for (const [open, close] of pairs) {
       const wrapped = `${open}${question}${close}`
-      expect(askOf(wrapped, '')).toEqual(direct)
-      expect(askOf('Task', lastQuestionInProse(wrapped, true) ?? '')).toEqual(extracted)
+      expect(askOf(wrapped, '', { guessed: guessBinding('', wrapped, '') })).toEqual(direct)
+      expect(askOf('Task', lastQuestionInProse(wrapped, true) ?? '', { guessed: guessBinding('', 'Task', lastQuestionInProse(wrapped, true) ?? '') })).toEqual(extracted)
     }
   }
 })
@@ -957,15 +957,15 @@ test('paired question wrappers preserve inferred kinds and confirmation notes', 
 test('options the agent gave win over options found in the question or the note', () => {
   expect(askOf('win rate or Elo?', 'A or B?', { options: [' X ', 'Y', '', null] })).toMatchObject({ kind: 'choose', options: ['X', 'Y'] })
   expect(askOf('win rate or Elo?', 'A or B?', { ask: 'choose', options: ['X'] }).options).toEqual(['X'])
-  expect(askOf('Which one?', 'A or B?', { options: 'X or Y?' })).toMatchObject({ kind: 'choose', options: ['A', 'B'] })
+  expect(askOf('Which one?', 'A or B?', { options: 'X or Y?' })).toMatchObject({ kind: 'reply', options: [] })
 })
 
 test('inferred choices retain complete long options with and without an explicit choose kind', () => {
   for (const [first, second] of [['A', 'B'.repeat(25)], ['A'.repeat(25), 'B'], ['A'.repeat(25), 'B'.repeat(25)]]) {
     const question = `${first} or ${second}?`
     for (const given of [{}, { ask: 'choose' }]) {
-      expect(askOf(question, '', given)).toMatchObject({ kind: 'choose', options: [first, second] })
-      expect(askOf('Pick', question, given)).toMatchObject({ kind: 'choose', options: [first, second] })
+      expect(askOf(question, '', { ...given, guessed: guessBinding('', question, '') })).toMatchObject({ kind: 'choose', options: [first, second] })
+      expect(askOf('Pick', question, { ...given, guessed: guessBinding('', 'Pick', question) })).toMatchObject({ kind: 'choose', options: [first, second] })
     }
     expect(askOf('Pick', question, { ask: 'choose', options: ['Only'] }).options).toEqual(['Only'])
   }
@@ -973,7 +973,7 @@ test('inferred choices retain complete long options with and without an explicit
 
 test('a question with no choice still takes its options from the note', () => {
   for (const note of ['win rate or Elo?', 'win rate 還是 Elo？', 'win rate 还是 Elo？']) {
-    expect(askOf('Pick', note)).toMatchObject({ kind: 'choose', options: ['win rate', 'Elo'] })
+    expect(askOf('Pick', note, { guessed: guessBinding('', 'Pick', note) })).toMatchObject({ kind: 'choose', options: ['win rate', 'Elo'] })
   }
   expect(askOf('Ready, OK?', 'a note with no choice')).toMatchObject({ kind: 'reply', options: [] })
 })
@@ -1002,7 +1002,7 @@ test('a note that asks or points to something of its own decides the kind, whate
     ['Which metric, win rate or Elo?', ''],
     ['Which metric, win rate or Elo?', 'the reports will follow it'],
   ]) {
-    expect(askOf(question, note)).toMatchObject({ kind: 'choose', options: ['win rate', 'Elo'] })
+    expect(askOf(question, note, { guessed: guessBinding('', question, note) })).toMatchObject({ kind: 'choose', options: ['win rate', 'Elo'] })
   }
 })
 
@@ -1214,20 +1214,20 @@ test('English questions: a yes or no is a confirm, "or" inside a word is no choi
   expect(askOf('Push', 'Push 0.7.0 to main?')).toMatchObject({ kind: 'confirm' })
   expect(askOf('Deploy', 'Should I deploy it to staging?')).toMatchObject({ kind: 'confirm' })
   expect(askOf('Check', 'Is this OK for production?')).toMatchObject({ kind: 'confirm', options: [] })
-  expect(askOf('Metric', 'win rate or Elo?')).toMatchObject({ kind: 'choose', options: ['win rate', 'Elo'] })
+  expect(askOf('Metric', 'win rate or Elo?', { guessed: guessBinding('', 'Metric', 'win rate or Elo?') })).toMatchObject({ kind: 'choose', options: ['win rate', 'Elo'] })
   expect(askOf('Waiting on CI', '')).toMatchObject({ kind: 'wait' })
 })
 
 test('a choice with a comma before 還是 / or still reads both options', () => {
-  expect(askOf('上線方式', '先用旗標給部分人，還是直接全部開？')).toMatchObject({
+  expect(askOf('上線方式', '先用旗標給部分人，還是直接全部開？', { guessed: guessBinding('', '上線方式', '先用旗標給部分人，還是直接全部開？') })).toMatchObject({
     kind: 'choose',
     options: ['先用旗標給部分人', '直接全部開'],
   })
-  expect(askOf('Release plan', 'Behind a flag first, or everyone at once?')).toMatchObject({
+  expect(askOf('Release plan', 'Behind a flag first, or everyone at once?', { guessed: guessBinding('', 'Release plan', 'Behind a flag first, or everyone at once?') })).toMatchObject({
     kind: 'choose',
     options: ['Behind a flag first', 'everyone at once'],
   })
-  expect(askOf('確認 A/B 指標', '之後的報表都照這個算：win rate 還是 Elo？')).toMatchObject({
+  expect(askOf('確認 A/B 指標', '之後的報表都照這個算：win rate 還是 Elo？', { guessed: guessBinding('', '確認 A/B 指標', '之後的報表都照這個算：win rate 還是 Elo？') })).toMatchObject({
     options: ['win rate', 'Elo'],
   })
 })
@@ -1254,28 +1254,28 @@ test('a list of options before or / 還是 offers every option, and a clause bef
     ['Done, ready to merge or not?', ['ready to merge', 'not']],
     ['Do you want X, Y or Z?', ['X', 'Y', 'Z']],
   ] as const) {
-    expect(askOf(question, '')).toMatchObject({ kind: 'choose', options: [...options] })
-    expect(askOf('Pick', question)).toMatchObject({ kind: 'choose', options: [...options] })
+    expect(askOf(question, '', { guessed: guessBinding('', question, '') })).toMatchObject({ kind: 'choose', options: [...options] })
+    expect(askOf('Pick', question, { guessed: guessBinding('', 'Pick', question) })).toMatchObject({ kind: 'choose', options: [...options] })
   }
 })
 
 test('an English "Should X be A or B?" question offers A and B as the answers, without the question words', () => {
-  expect(askOf('Should the retry limit be 3 or 5?', '')).toMatchObject({ kind: 'choose', options: ['3', '5'] })
-  expect(askOf('Retry limit', 'Should the retry limit be 3 or 5?')).toMatchObject({ kind: 'choose', options: ['3', '5'] })
+  expect(askOf('Should the retry limit be 3 or 5?', '', { guessed: guessBinding('', 'Should the retry limit be 3 or 5?', '') })).toMatchObject({ kind: 'choose', options: ['3', '5'] })
+  expect(askOf('Retry limit', 'Should the retry limit be 3 or 5?', { guessed: guessBinding('', 'Retry limit', 'Should the retry limit be 3 or 5?') })).toMatchObject({ kind: 'choose', options: ['3', '5'] })
   // An imperative lead is not a question frame: it stays whole.
-  expect(askOf('Keep the old screenshots or redraw them?', '')).toMatchObject({
+  expect(askOf('Keep the old screenshots or redraw them?', '', { guessed: guessBinding('', 'Keep the old screenshots or redraw them?', '') })).toMatchObject({
     kind: 'choose',
     options: ['Keep the old screenshots', 'redraw them'],
   })
 })
 
 test('an inline "A or B?" choice of amounts offers the amounts, not the question words (#1640)', () => {
-  expect(askOf('Should the export keep 24 hours or 7 days of history?', '')).toMatchObject({ kind: 'choose', options: ['24 hours', '7 days of history'] })
-  expect(askOf('History', 'Should the export keep 24 hours or 7 days of history?')).toMatchObject({ kind: 'choose', options: ['24 hours', '7 days of history'] })
-  expect(askOf('Should I set the retry limit to 3 or 5?', '')).toMatchObject({ kind: 'choose', options: ['3', '5'] })
-  expect(askOf('Should the cache hold 2 GB or 4 GB?', '')).toMatchObject({ kind: 'choose', options: ['2 GB', '4 GB'] })
+  expect(askOf('Should the export keep 24 hours or 7 days of history?', '', { guessed: guessBinding('', 'Should the export keep 24 hours or 7 days of history?', '') })).toMatchObject({ kind: 'choose', options: ['24 hours', '7 days of history'] })
+  expect(askOf('History', 'Should the export keep 24 hours or 7 days of history?', { guessed: guessBinding('', 'History', 'Should the export keep 24 hours or 7 days of history?') })).toMatchObject({ kind: 'choose', options: ['24 hours', '7 days of history'] })
+  expect(askOf('Should I set the retry limit to 3 or 5?', '', { guessed: guessBinding('', 'Should I set the retry limit to 3 or 5?', '') })).toMatchObject({ kind: 'choose', options: ['3', '5'] })
+  expect(askOf('Should the cache hold 2 GB or 4 GB?', '', { guessed: guessBinding('', 'Should the cache hold 2 GB or 4 GB?', '') })).toMatchObject({ kind: 'choose', options: ['2 GB', '4 GB'] })
   // A short choice with no question frame stays as it was.
-  expect(askOf('Debug or info?', '')).toMatchObject({ kind: 'choose', options: ['Debug', 'info'] })
+  expect(askOf('Debug or info?', '', { guessed: guessBinding('', 'Debug or info?', '') })).toMatchObject({ kind: 'choose', options: ['Debug', 'info'] })
   // A compound amount has no clear start: no buttons rather than a button that starts with the
   // question or loses the earlier units; the reply box stays.
   expect(askOf('Should the export keep 1 day 12 hours or 2 days of history?', '')).toMatchObject({ kind: 'reply', options: [] })
@@ -1286,9 +1286,9 @@ test('an inline "A or B?" choice of amounts offers the amounts, not the question
   expect(askOf('Should the cache hold at least 2 GB or 4 GB?', '')).toMatchObject({ kind: 'reply', options: [] })
   expect(askOf('Should the export keep 3 to 5 days or 10 days of history?', '')).toMatchObject({ kind: 'reply', options: [] })
   expect(askOf('Should I set the retry limit to between three and 5 or 10?', '')).toMatchObject({ kind: 'reply', options: [] })
-  expect(askOf('Should I set the maximum retry limit to 3 or 5?', '').options).toEqual(['3', '5'])
+  expect(askOf('Should I set the maximum retry limit to 3 or 5?', '', { guessed: guessBinding('', 'Should I set the maximum retry limit to 3 or 5?', '') }).options).toEqual(['3', '5'])
   expect(askOf('Should the export keep the minimum of 24 hours or 7 days?', '')).toMatchObject({ kind: 'reply', options: [] })
-  expect(askOf('Should the export from staging keep 24 hours or 7 days of history?', '').options).toEqual(['24 hours', '7 days of history'])
+  expect(askOf('Should the export from staging keep 24 hours or 7 days of history?', '', { guessed: guessBinding('', 'Should the export from staging keep 24 hours or 7 days of history?', '') }).options).toEqual(['24 hours', '7 days of history'])
   expect(askOf('Should the job run for about the last 3 or 5 days?', '')).toMatchObject({ kind: 'reply', options: [] })
   expect(askOf('Should the export keep at least a full 24 hours or 7 days of history?', '')).toMatchObject({ kind: 'reply', options: [] })
   expect(askOf('Should the export keep roughly a full 24 hours or 7 days?', '')).toMatchObject({ kind: 'reply', options: [] })
@@ -1299,13 +1299,13 @@ test('an inline "A or B?" choice of amounts offers the amounts, not the question
   expect(askOf('Should the service wait 1h 30m or 2h?', '')).toMatchObject({ kind: 'reply', options: [] })
   expect(askOf('Should the export keep more than the usual 24 hours or 7 days?', '')).toMatchObject({ kind: 'reply', options: [] })
   // A bound word in the subject, not leading into the amount, does not stop the cut.
-  expect(askOf('Should the service within the cluster wait 24 hours or 7 days?', '').options).toEqual(['24 hours', '7 days'])
+  expect(askOf('Should the service within the cluster wait 24 hours or 7 days?', '', { guessed: guessBinding('', 'Should the service within the cluster wait 24 hours or 7 days?', '') }).options).toEqual(['24 hours', '7 days'])
   // The last option keeps its own words: they may qualify it alone.
-  expect(askOf('Should the job run 2 hours or 4 hours with a sandbox?', '')).toMatchObject({ kind: 'choose', options: ['2 hours', '4 hours with a sandbox'] })
+  expect(askOf('Should the job run 2 hours or 4 hours with a sandbox?', '', { guessed: guessBinding('', 'Should the job run 2 hours or 4 hours with a sandbox?', '') })).toMatchObject({ kind: 'choose', options: ['2 hours', '4 hours with a sandbox'] })
   // A number in the subject is not part of the amount.
-  expect(askOf('Should worker 2 keep 24 hours or 7 days of history?', '')).toMatchObject({ kind: 'choose', options: ['24 hours', '7 days of history'] })
+  expect(askOf('Should worker 2 keep 24 hours or 7 days of history?', '', { guessed: guessBinding('', 'Should worker 2 keep 24 hours or 7 days of history?', '') })).toMatchObject({ kind: 'choose', options: ['24 hours', '7 days of history'] })
   // A number inside the subject is not one of the amounts: the words stay whole, as before.
-  expect(askOf('Should the 2 workers keep running or stop?', '')).toMatchObject({ kind: 'choose', options: ['Should the 2 workers keep running', 'stop'] })
+  expect(askOf('Should the 2 workers keep running or stop?', '', { guessed: guessBinding('', 'Should the 2 workers keep running or stop?', '') })).toMatchObject({ kind: 'choose', options: ['Should the 2 workers keep running', 'stop'] })
 })
 
 test('an inline "A or B?" choice whose first amount holds a comma offers no shorter amount (#1936)', () => {
@@ -1316,34 +1316,34 @@ test('an inline "A or B?" choice whose first amount holds a comma offers no shor
   expect(askOf('Retry 3, 5 or 7 times?', '')).toMatchObject({ kind: 'reply', options: [] })
   // A question frame before the amounts does not make them a list of three (#1978 review).
   expect(askOf('Do you want 1 day, 12 hours or 2 days?', '')).toMatchObject({ kind: 'reply', options: [] })
-  expect(askOf('Do you want 3, 5 or 7?', '').options).toEqual(['3', '5', '7'])
-  expect(askOf('用 1 day、12 hours 还是 2 days？', '').options).toEqual(['1 day', '12 hours', '2 days'])
+  expect(askOf('Do you want 3, 5 or 7?', '', { guessed: guessBinding('', 'Do you want 3, 5 or 7?', '') }).options).toEqual(['3', '5', '7'])
+  expect(askOf('用 1 day、12 hours 还是 2 days？', '', { guessed: guessBinding('', '用 1 day、12 hours 还是 2 days？', '') }).options).toEqual(['1 day', '12 hours', '2 days'])
   // A comma before `or`, a comma after a lead-in and a listed choice keep their buttons.
-  expect(askOf('Should the export keep 1 day, or 2 days?', '').options).toEqual(['1 day', '2 days'])
-  expect(askOf('Tests pass, 3 or 5?', '').options).toEqual(['3', '5'])
-  expect(askOf('Which count, 3, 5 or 7?', '').options).toEqual(['3', '5', '7'])
+  expect(askOf('Should the export keep 1 day, or 2 days?', '', { guessed: guessBinding('', 'Should the export keep 1 day, or 2 days?', '') }).options).toEqual(['1 day', '2 days'])
+  expect(askOf('Tests pass, 3 or 5?', '', { guessed: guessBinding('', 'Tests pass, 3 or 5?', '') }).options).toEqual(['3', '5'])
+  expect(askOf('Which count, 3, 5 or 7?', '', { guessed: guessBinding('', 'Which count, 3, 5 or 7?', '') }).options).toEqual(['3', '5', '7'])
 })
 
 test('an English question with a relative clause keeps its words and does not strip to the clause\'s verb', () => {
-  expect(askOf('Should I keep files that are backed up or delete them?', '')).toMatchObject({
+  expect(askOf('Should I keep files that are backed up or delete them?', '', { guessed: guessBinding('', 'Should I keep files that are backed up or delete them?', '') })).toMatchObject({
     kind: 'choose',
     options: ['Should I keep files that are backed up', 'delete them'],
   })
-  expect(askOf('Should I keep files which are backed up or delete them?', '')).toMatchObject({
+  expect(askOf('Should I keep files which are backed up or delete them?', '', { guessed: guessBinding('', 'Should I keep files which are backed up or delete them?', '') })).toMatchObject({
     kind: 'choose',
     options: ['Should I keep files which are backed up', 'delete them'],
   })
-  expect(askOf('Should I keep the person who is responsible or let them go?', '')).toMatchObject({
+  expect(askOf('Should I keep the person who is responsible or let them go?', '', { guessed: guessBinding('', 'Should I keep the person who is responsible or let them go?', '') })).toMatchObject({
     kind: 'choose',
     options: ['Should I keep the person who is responsible', 'let them go'],
   })
   // A copula in an if-clause is not the main verb either.
-  expect(askOf('Should I keep files if they are backed up or delete them?', '')).toMatchObject({
+  expect(askOf('Should I keep files if they are backed up or delete them?', '', { guessed: guessBinding('', 'Should I keep files if they are backed up or delete them?', '') })).toMatchObject({
     kind: 'choose',
     options: ['Should I keep files if they are backed up', 'delete them'],
   })
   // A leading `that` is the subject itself, not a clause: it still strips.
-  expect(askOf('Should that file be deleted or kept?', '')).toMatchObject({ kind: 'choose', options: ['deleted', 'kept'] })
+  expect(askOf('Should that file be deleted or kept?', '', { guessed: guessBinding('', 'Should that file be deleted or kept?', '') })).toMatchObject({ kind: 'choose', options: ['deleted', 'kept'] })
 })
 
 test('archiving never ages out a block with no time, and keeps a section someone left empty', () => {
@@ -4619,7 +4619,8 @@ test('another agent’s question marked answered shows no way back anywhere, and
   ].join('\n')
   const now = Date.parse('2026-10-17T08:45:00Z')
   const reopen = `cd '/w/api' && codex resume ${id}`
-  const asked = buildView(parseProgress(file), [], null, now, 0, {}, STRINGS.en)
+  const ledger = observeQuestions(emptyQuestions(), parseProgress(file), null, [], now, false, 'preview').ledger
+  const asked = buildView(parseProgress(file), [], null, now, 0, {}, STRINGS.en, [], {}, ledger)
   const [item] = asked.waiting
   expect([item?.hideKey !== '', item?.reopen]).toEqual([true, reopen])
   const items = boardItems(asked, [])
@@ -4628,7 +4629,7 @@ test('another agent’s question marked answered shows no way back anywhere, and
   expect([screen.includes('c copy resume command'), screen.includes('h already answered, hide'), screen.includes(id)]).toEqual([true, true, false])
 
   // Marked answered, it leaves every surface, its way back and command with it.
-  const hidden = buildView(parseProgress(file), [], null, now, 0, {}, STRINGS.en, [item?.hideKey ?? ''])
+  const hidden = buildView(parseProgress(file), [], null, now, 0, {}, STRINGS.en, [item?.hideKey ?? ''], {}, ledger)
   expect(hidden.waiting).toEqual([])
   const board = boardScreen(hidden, [], emptyBoardState, STRINGS.en, { width: 120, isColor: false })
   const page = serveModel(hidden, [], STRINGS.en)
@@ -5476,8 +5477,8 @@ const offeredAs = (view: ReturnType<typeof buildView>) => ({ ...offeredOn(view),
 test('a refused list leaves only the reply box on the page, the own pane, the terminal board and the Codex card, never a yes and no read from the words (#1277)', () => {
   const base = emptyMirror('a1b2c3d4', 'demo', AT_1277, '/work/demo', 'claude')
   // No list given keeps the word rule; a refused one is its own state, and an empty list is never "none given".
-  expect(askOf(EITHER_1277, '')).toMatchObject({ kind: 'choose', options: ['Postgres', 'SQLite'] })
-  expect(askOf(EITHER_1277, '', { options: undefined })).toMatchObject({ kind: 'choose', options: ['Postgres', 'SQLite'] })
+  expect(askOf(EITHER_1277, '', { guessed: guessBinding('', EITHER_1277, '') })).toMatchObject({ kind: 'choose', options: ['Postgres', 'SQLite'] })
+  expect(askOf(EITHER_1277, '', { options: undefined, guessed: guessBinding('', EITHER_1277, '') })).toMatchObject({ kind: 'choose', options: ['Postgres', 'SQLite'] })
   expect(askOf(EITHER_1277, '', { options: [] })).toMatchObject({ kind: 'reply', options: [] })
   expect(askOf(EITHER_1277, '', { options: REFUSED_OPTIONS })).toMatchObject({ kind: 'reply', options: [] })
   expect(askOf(EITHER_1277, '', { ask: 'choose', options: REFUSED_OPTIONS })).toMatchObject({ kind: 'reply', options: [] })
@@ -5785,7 +5786,9 @@ test("a task's own options survive a re-ask, with or without ask", () => {
   const withEmptyAsk = applyTaskCreate(base, { subject: 'Which storage?', metadata: { waiting: 'you', ask: 'choose', options: [] } }, '1', AT_1277)
   const reAskedEmptyAsk = markAsked(withEmptyAsk, 'Which storage?')
   expect(reAskedEmptyAsk.tasks[0]?.options).toEqual([])
-  expect(upsertAutoBlock('', reAskedEmptyAsk, STRINGS.en)).not.toContain('options=')
+  // The refusal is written as an empty options line (#1500): without it, a reader
+  // without the mirror would guess the choices from the words.
+  expect(upsertAutoBlock('', reAskedEmptyAsk, STRINGS.en)).toContain('<!-- options=[] -->')
 
   const withoutAsk = applyTaskCreate(base, { subject: 'Which database should I use?', metadata: { waiting: 'you', options: ownOpts } }, '1', AT_1277)
   const reAskedNew = markAsked(withoutAsk, 'Which database should I use?')
