@@ -8,10 +8,11 @@ import { parseProgress } from '../hooks/parse.ts'
 import { KIT_BASELINE_REF, KIT_OWNER_HUGE, KIT_TOLERANCE } from './e2e/lib/budget.mjs'
 import { run, serve } from './e2e/lib/surfaces.mjs'
 import { makeWorld } from './e2e/lib/world.mjs'
+import { verdictOf } from './kit/check-caps.mjs'
 import { heavyProgress } from './kit/heavy-progress.mjs'
 import { home0251, isBoardOf } from './kit/home-0251.mjs'
 import { standIn } from './kit/open-count.mjs'
-import { boardScriptAt, measurePage } from './kit/page-measure.mjs'
+import { boardScriptAt, devtools, measurePage } from './kit/page-measure.mjs'
 
 const generator = fileURLToPath(new URL('./kit/heavy-progress.mjs', import.meta.url))
 
@@ -79,4 +80,25 @@ test('measures of huge on main are within 20% of the owner\'s numbers', async t 
   for (const [name, owner] of Object.entries(KIT_OWNER_HUGE)) {
     assert.ok(Math.abs(measured[name] - owner) <= owner * KIT_TOLERANCE, `${name}=${measured[name]}, owner ${owner}`)
   }
+})
+
+test('a command that did not exit 0 is never a pass', () => {
+  for (const status of [null, 1]) {
+    for (const caps of [{ lines: 40 }, {}]) {
+      const { isPassing, line } = verdictOf('huge', 'print', { status, text: '' }, caps)
+      assert.equal(isPassing, false)
+      assert.match(line, /^FAIL /)
+    }
+  }
+  assert.equal(verdictOf('huge', 'print', { status: 0, text: 'one\n' }, { lines: 40 }).isPassing, true)
+})
+
+test('a request to the headless browser ends when the browser goes or does not reply', async () => {
+  const silent = () => ({ send() {} })
+  const socket = silent()
+  const closed = devtools(socket, new Promise(() => {}))('Page.navigate', {})
+  socket.onclose()
+  await assert.rejects(closed, /closed its connection/)
+  await assert.rejects(devtools(silent(), Promise.resolve())('Page.navigate', {}), /exited/)
+  await assert.rejects(devtools(silent(), new Promise(() => {}), { limitMs: 10 })('Runtime.evaluate', {}), /no reply to Runtime\.evaluate/)
 })

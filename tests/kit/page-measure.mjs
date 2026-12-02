@@ -72,6 +72,39 @@ const browserEnv = profile => {
   return { ...process.env, USERPROFILE: join(profile, 'account'), LOCALAPPDATA: local, APPDATA: roaming }
 }
 
+// Requests over a DevTools socket. Each one ends: with its reply, when the socket closes or the browser exits, or after
+// `limitMs` with neither.
+export const devtools = (socket, exited, { limitMs = 30_000 } = {}) => {
+  let last = 0
+  let gone
+  const waiting = new Map()
+  const end = why => {
+    gone ??= why
+    for (const one of waiting.values()) one.failed(new Error(why))
+    waiting.clear()
+  }
+  socket.onmessage = event => {
+    const message = JSON.parse(event.data)
+    waiting.get(message.id)?.done(message)
+  }
+  socket.onclose = () => end('The headless browser closed its connection')
+  socket.onerror = () => end('The headless browser connection failed')
+  void exited.then(() => end('The headless browser exited'))
+  return (method, params) => new Promise((done, failed) => {
+    if (gone) return failed(new Error(gone))
+    const id = ++last
+    const timer = setTimeout(() => one.failed(new Error(`The headless browser gave no reply to ${method} in ${limitMs} ms`)), limitMs)
+    const settle = finish => value => {
+      clearTimeout(timer)
+      waiting.delete(id)
+      finish(value)
+    }
+    const one = { done: settle(done), failed: settle(failed) }
+    waiting.set(id, one)
+    socket.send(JSON.stringify({ id, method, params }))
+  })
+}
+
 // Opens `url` in a headless Chromium with a profile of its own, waits until the drawn page stops changing, reads it and
 // closes the browser.
 export const readInBrowser = async (url, { executable = browserPath(), limitMs = 90_000, pollMs = 400 } = {}) => {
@@ -95,21 +128,10 @@ export const readInBrowser = async (url, { executable = browserPath(), limitMs =
     const port = await waitFor('debugging port', () => {
       try { return Number(readFileSync(join(profile, 'DevToolsActivePort'), 'utf8').split('\n')[0]) || undefined } catch { return undefined }
     })
-    const target = await waitFor('page', async () => (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find(one => one.type === 'page'))
+    const target = await waitFor('page', async () => (await (await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(10_000) })).json()).find(one => one.type === 'page'))
     socket = new WebSocket(target.webSocketDebuggerUrl)
     await new Promise((done, failed) => { socket.onopen = done; socket.onerror = () => failed(new Error('The headless browser refused the connection')) })
-    let last = 0
-    const waiting = new Map()
-    socket.onmessage = event => {
-      const message = JSON.parse(event.data)
-      waiting.get(message.id)?.(message)
-      waiting.delete(message.id)
-    }
-    const send = (method, params) => new Promise(done => {
-      const id = ++last
-      waiting.set(id, done)
-      socket.send(JSON.stringify({ id, method, params }))
-    })
+    const send = devtools(socket, exited)
     const navigated = performance.now()
     await send('Page.navigate', { url })
     let before = '', same = 0, firstDrawn

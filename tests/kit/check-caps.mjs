@@ -1,7 +1,7 @@
 // Line and character caps of what the board prints (#2140): the printed board, its JSON, the doctor's report and the
 // question a setup preview asks. Each runs in an isolated world of its own.
 //   node tests/kit/check-caps.mjs --preset heavy|huge --print|--json|--doctor|--setup [--max-lines n] [--max-chars n]
-// With a cap given, the line begins PASS or FAIL and a FAIL exits 1.
+// With a cap given, the line begins PASS or FAIL. A cap exceeded, or a command that did not exit 0, is a FAIL and exits 1.
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -22,6 +22,16 @@ export const capsOf = text => {
 export const overCaps = (text, caps) => {
   const measured = capsOf(text)
   return Object.entries(caps).filter(([name, cap]) => cap !== undefined && measured[name] > cap).map(([name, cap]) => `${name}=${measured[name]}>${cap}`)
+}
+
+// The line for one measured command and whether it passes. A command that did not exit 0 (one the system killed has no
+// status) is a FAIL whatever it printed, with or without caps.
+export const verdictOf = (preset, kind, { status, text }, caps) => {
+  const { lines, chars, longestLine } = capsOf(text)
+  const isPassing = status === 0 && overCaps(text, caps).length === 0
+  const isCapped = Object.values(caps).some(cap => cap !== undefined)
+  const word = isPassing ? (isCapped ? 'PASS ' : '') : 'FAIL '
+  return { isPassing, line: `${word}kit ${preset} ${kind} status=${status} lines=${lines} chars=${chars} longest_line=${longestLine}` }
 }
 
 export const OUTPUTS = {
@@ -51,11 +61,9 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const kind = Object.keys(OUTPUTS).find(name => process.argv.includes(`--${name}`)) ?? 'print'
   const number = name => argument(name) === undefined ? undefined : Number(argument(name))
   const caps = { lines: number('--max-lines'), chars: number('--max-chars') }
-  const { status, text, errors } = await outputOf(kind, preset)
-  const { lines, chars, longestLine } = capsOf(text)
-  const isCapped = Object.values(caps).some(cap => cap !== undefined)
-  const isPassing = overCaps(text, caps).length === 0
-  process.stdout.write(`${isCapped ? (isPassing ? 'PASS ' : 'FAIL ') : ''}kit ${preset} ${kind} status=${status} lines=${lines} chars=${chars} longest_line=${longestLine}\n`)
-  if (errors) process.stderr.write(errors)
-  if (isCapped && !isPassing) process.exitCode = 1
+  const output = await outputOf(kind, preset)
+  const { isPassing, line } = verdictOf(preset, kind, output, caps)
+  process.stdout.write(`${line}\n`)
+  if (output.errors) process.stderr.write(output.errors)
+  if (!isPassing) process.exitCode = 1
 }
