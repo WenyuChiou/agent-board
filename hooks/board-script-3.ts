@@ -5878,6 +5878,8 @@ export const LINES = [
 "  if (line === \"none\" && !canSend && agent === \"codex\" && state === \"ended\")",
 "    return codexResumeHint(agent, state, s);",
 "  const idleNow = agent === \"antigravity\" ? `${s.serveLineNow} ${s.agyMayJoin}` : s.serveLineNow;",
+"  if (line === \"now\" && canSend && agent === \"antigravity\" && surface === SURFACE_IDS.antigravityTui)",
+"    return s.agyHoldWaiting;",
 "  const text = line === \"now\" ? isClaudeAgent(agent) ? s.claudeSendNow : state === \"working\" ? s.serveLineNowWorking : idleNow : line === \"afterWait\" ? s.serveLineSoon : line === \"stepEnd\" ? isClaudeAgent(agent) ? s.claudeSendWorking : s.serveLineStepEnd : line === \"nextTurn\" ? s.serveNextTurnHint : line === \"chatOpen\" ? s.serveNextOpenHint : line === \"reopen\" ? agent === \"codex\" && surface === SURFACE_IDS.codexApp ? s.serveLineReopenCodexApp : agent === \"codex\" && surface === SURFACE_IDS.codexCli ? s.serveLineReopenCodexCli : agent === \"openclaw\" ? s.serveLineReopenOpenClaw : s.serveLineReopen : s.serveLineNone;",
 "  return canSend || line === \"none\" ? text : `${text} ${s.serveLineUnrecorded}`;",
 "};",

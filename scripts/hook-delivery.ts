@@ -370,6 +370,9 @@ const saveAntigravityAckClaim = (
 
 const STOP_WAIT_VISIBLE_MS = 30_000
 const STOP_WAIT_CAP_MS = 28_000
+// Only a test process may shorten the 30 s hold's cap, so a test shows the long hold waits past it in seconds (#2045).
+const stopWaitCap = (): number => process.env.AGENT_BOARD_TEST_PID && Number(process.env.AGENT_BOARD_STOP_WAIT_CAP_MS) > 0
+  ? Math.min(Number(process.env.AGENT_BOARD_STOP_WAIT_CAP_MS), STOP_WAIT_CAP_MS) : STOP_WAIT_CAP_MS
 const STOP_WAIT_POLL_MS = 400
 const STOP_WAIT_EXECUTION_CAP = 8
 // The long hold's look at the board (#2045): how long it waits for the board's answer, and how many looks in a row may go
@@ -550,6 +553,13 @@ export const deliverAntigravityStopWait = async (
 
   const messages = defaultMessagesDirectory(progress, home, process.env, process.platform)
   const owner = hash(`antigravity:${session}`)
+  // agy killed outright (Task Manager, a crash) logs nothing, while the hook worker it started goes on, so the long hold also
+  // watches agy's processes: the one the worker names (on Windows the cmd agy ran it through) and that one's parent, started no
+  // later, read once before anything touches the mailbox. Nothing is handed over, and the hold ends claiming nothing, once
+  // either is gone; null when not read (the 30 s hold) or not readable, and then the long hold does not start (an answer
+  // already queued is handed over as before).
+  const agyPids = isLong ? agyProcesses() : null
+  const isAgyGone = (): boolean => agyPids !== null && !agyPids.every(isAlive)
 
   let lastIssue: string | null = null
   const reportMailbox = (mailbox: ReturnType<typeof hookMailbox> | undefined, setupError: string | null = null, dedupe = true): void => {
@@ -620,8 +630,10 @@ export const deliverAntigravityStopWait = async (
   if (immediate !== null && immediateBox !== undefined) {
     // An answer queued before the turn ended, claimed as the person took the turn, or when agy's log can no longer say: it
     // waits for the next turn, and the hold, not started, has nothing to say after the give-back. With no log there at all,
-    // the answer is handed over as before.
-    if (logWatch !== null && logWatch() !== false) {
+    // the answer is handed over as before. For the long hold also when agy is gone, or when text the person sent as the model
+    // wrote still waits in agy, so their text runs first and the answer goes in at the end of that turn.
+    if (logWatch !== null && logWatch() !== false || isAgyGone()
+      || isLong && antigravityLogHasQueuedInput(raw.transcriptPath, home, session) === true) {
       await giveBack(immediateBox, 0)
       return false
     }
@@ -637,12 +649,11 @@ export const deliverAntigravityStopWait = async (
   // Ctrl+C, and alt+m altogether.
   let turnMark = antigravityConversationMark(raw.transcriptPath, home, session)
   if (turnMark === null || logWatch === null) return false
-  // Once seen, a taken turn stays taken. agy's processes the long hold watches, below; none for the 30 s hold.
-  let agyPids: number[] = []
+  // Once seen, a taken turn stays taken.
   let isTaken = false
   const isTurnGone = (): boolean => {
     if (isTaken) return true
-    if (!agyPids.every(isAlive)) return isTaken = true
+    if (isAgyGone()) return isTaken = true
     const lw = logWatch()
     const mark = antigravityConversationMark(raw.transcriptPath, home, session)
     if (lw !== false) return isTaken = true
@@ -656,17 +667,7 @@ export const deliverAntigravityStopWait = async (
   if (isTurnGone()) return false
   // Text the person sent while the model still wrote waits in agy until this hook ends, so the long hold does not start over it.
   if (isLong && antigravityLogHasQueuedInput(raw.transcriptPath, home, session) !== false) return false
-  // agy killed outright (Task Manager, a crash) logs nothing, while the hook worker it started goes on, so the long hold also
-  // watches agy's processes: the one the worker names (on Windows the cmd agy ran it through) and that one's parent, started no
-  // later. The hold ends, claiming nothing, once either is gone. Without both read, it does not hold.
-  if (isLong) {
-    const parent = Number(process.env.AGENT_BOARD_HOOK_PARENT)
-    if (!Number.isSafeInteger(parent) || parent <= 1) return false
-    const row = shellRow(parent)
-    if (row === null || !(row.ppid > 1) || row.started === null || row.parentStarted === null || row.parentStarted > row.started) return false
-    agyPids = [parent, row.ppid]
-    if (!agyPids.every(isAlive)) return false
-  }
+  if (isLong && (agyPids === null || isAgyGone())) return false
   // The hold tells the board it is looking (#2045) only once a page was seen, so a hold that is about to end never makes the board read `now`.
   const holdId = mailboxId('antigravity', session)
   let hasStarted = false
@@ -685,11 +686,6 @@ export const deliverAntigravityStopWait = async (
     await boardPing(messages, timeoutMs, holdId)
     return true
   }
-  // The hold tells the board it is looking only when it will still have time to say it ended and look once more.
-  if (stopWaitStep(5, false, Date.now(), hookDeadline).do !== 'look') return false
-  if (!await isLooking(250)) return false
-  hasStarted = true
-
   // However the hold ends (an answer handed over, its cap, the page gone, the question settled), it says so, so the card
   // goes back to `nextTurn` at once (#2045). A hold that dies without this word is dropped after HOLD_ALIVE_MS.
   let hasEnded = false
@@ -699,6 +695,16 @@ export const deliverAntigravityStopWait = async (
     const left = hookDeadline - Date.now()
     if (left > 150) await boardPing(messages, Math.min(250, left - 100), holdId, true)
   }
+  // The hold tells the board it is looking only when it will still have time to say it ended and look once more.
+  if (stopWaitStep(5, false, Date.now(), hookDeadline).do !== 'look') return false
+  // A board that took the long hold's first look but answered too late already reads `now`: the hold says it ended, so the
+  // card goes back to `nextTurn` at once rather than after HOLD_ALIVE_MS.
+  if (!await isLooking(250)) {
+    if (isLong) await end()
+    return false
+  }
+  hasStarted = true
+
   // One look in the session's mailbox: true once an answer was handed over.
   const poll = async (left: number): Promise<boolean> => {
     let pollBox: ReturnType<typeof hookMailbox> | undefined
@@ -728,7 +734,7 @@ export const deliverAntigravityStopWait = async (
     poll,
     end,
     isGone: isTurnGone,
-  }, isLong ? Infinity : STOP_WAIT_CAP_MS)
+  }, isLong ? Infinity : stopWaitCap())
 }
 
 // Grok Build's own Stop hold (#1404): a second Stop command, run after the reporter, that keeps a turn that ended on a question
@@ -754,6 +760,19 @@ type MailboxMessage = NonNullable<Awaited<ReturnType<ReturnType<typeof hookMailb
 
 const isAlive = (pid: number): boolean => {
   try { process.kill(pid, 0); return true } catch (error) { return (error as NodeJS.ErrnoException).code === 'EPERM' }
+}
+
+// agy's processes for its long hold (#2045): the one the hook worker names (AGENT_BOARD_HOOK_PARENT) and that one's parent
+// (shellRow). Returned as soon as either has ended, so the hold reads agy as gone; else only when the parent started no later
+// (not a reused pid). null when the worker names none, or a row or start cannot be read.
+const agyProcesses = (): number[] | null => {
+  const parent = Number(process.env.AGENT_BOARD_HOOK_PARENT)
+  if (!Number.isSafeInteger(parent) || parent <= 1) return null
+  const row = shellRow(parent)
+  if (row === null || !(row.ppid > 1)) return null
+  const pids = [parent, row.ppid]
+  if (!pids.every(isAlive)) return pids
+  return row.started === null || row.parentStarted === null || row.parentStarted > row.started ? null : pids
 }
 
 // Grok runs each hook through a shell (powershell.exe on Windows, live #1404) and the board's hook worker starts this script, so

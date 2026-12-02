@@ -297,7 +297,7 @@ export const antigravityLogWatch = (transcriptPath: unknown, home: string, conve
 // it waiting. agy logs each send as `HandleUserInput called with text: …` and each one it passes on as `Forwarding user message
 // to conversation <id> (`, `Forwarding mid-turn user message immediately to conversation <id> (` or `Auto-flush: sending …`;
 // a send after the last of these is still queued. Read from the last LOG_CHUNK of the log only; null when the log cannot be
-// read as a plain file. A slash command is a send agy never forwards, so it reads as queued too, and the long hold then does
+// read as a plain file, or when that part shows neither a send nor a pass-on, so it cannot tell. A slash command is a send agy never forwards, so it reads as queued too, and the long hold then does
 // not start: the answer waits for the next turn.
 export const antigravityLogHasQueuedInput = (transcriptPath: unknown, home: string, conversationId: string): boolean | null => {
   if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(conversationId)) return null
@@ -317,13 +317,16 @@ export const antigravityLogHasQueuedInput = (transcriptPath: unknown, home: stri
     const lines = text.split('\n')
     // A read that starts inside a line skips that line.
     if (length < stat.size) lines.shift()
+    // Known once the part read holds the whole log or a pass-on line (each turn's own prompt is one); a part that shows
+    // neither a send nor a pass-on cannot tell, as when agy logged more than LOG_CHUNK after the person's send.
     let isQueued = false
+    let isKnown = length === stat.size
     for (const raw of lines) {
       const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw
       if (sent.test(line)) isQueued = true
-      else if (passed.test(line)) isQueued = false
+      else if (passed.test(line)) { isQueued = false; isKnown = true }
     }
-    return isQueued
+    return isQueued ? true : isKnown ? false : null
   } catch { return null } finally { if (fd !== undefined) try { closeSync(fd) } catch {} }
 }
 

@@ -137,6 +137,8 @@ export const routeText = (line: RouteLine, canSend: boolean, agent: string, s: S
   // The Antigravity app has no "send only if idle": a wake the board hands out just as the person starts a turn may
   // land in that turn, a window the owner accepted on 2026-11-18 on the condition that the card says so (#1396).
   const idleNow = agent === 'antigravity' ? `${s.serveLineNow} ${s.agyMayJoin}` : s.serveLineNow
+  // `now` on the agy TUI comes only from its turn-end hold (#2045), which ends when the person types in agy.
+  if (line === 'now' && canSend && agent === 'antigravity' && surface === SURFACE_IDS.antigravityTui) return s.agyHoldWaiting
   const text = line === 'now' ? (isClaudeAgent(agent) ? s.claudeSendNow : state === 'working' ? s.serveLineNowWorking : idleNow)
     : line === 'afterWait' ? s.serveLineSoon
     : line === 'stepEnd' ? (isClaudeAgent(agent) ? s.claudeSendWorking : s.serveLineStepEnd)
