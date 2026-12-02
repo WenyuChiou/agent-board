@@ -956,6 +956,21 @@ export const deliverGrokStopHold = async (
     }
     misses = 0
     const next = await take()
-    if (next.message !== null && next.box !== undefined) return await handOver(next.message, next.box)
+    if (next.message !== null && next.box !== undefined) {
+      // Re-check hold ownership before handing over a polling take: during the longer board wait (#2060),
+      // a prompt hook could move the row off waiting or the owning window could close.
+      const stillListed = grokWindows(session, home, readLocal)
+      const stillWaiting = questionState(progress, session, readLocal, hash, 'grok')
+      const ended = (stillListed !== null && !stillListed.includes(gate.pid)) || stillWaiting === false
+      const unreadable = stillListed === null || stillWaiting === null
+      if (ended || unreadable) {
+        const ref = next.box.lastRef
+        const releaseBox = Date.now() >= end ? hookMailbox(messages, 150) : next.box
+        if (ref !== null) try { await releaseBox.release('grok', session, ref, Date.now()) } catch {}
+        if (ended || ++misses >= GROK_HOLD_MISSES) return false
+        continue
+      }
+      return await handOver(next.message, next.box)
+    }
   }
 }

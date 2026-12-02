@@ -581,3 +581,27 @@ test('a Codex Stop hook still gives up at 150 ms and hands the claim back when t
   assert.equal(board.one('m-codex-slow').status, 'queued')
   assert.equal(board.calls.includes('mailbox-accept'), false)
 }))
+
+test('grok hold releases a delayed polling take and prints nothing when the row leaves waiting during the wait (#2060)', () => fixture(async f => {
+  f.writeWaitingBlock()
+  let transitioned = false
+  const board = await f.startBoard({
+    beforeReply: (action, result) => {
+      if (action === 'mailbox-turn' && result?.message?.id === 'm-new-turn' && !transitioned) {
+        transitioned = true
+        writeFileSync(f.progress, readFileSync(f.progress, 'utf8').replace('state=waiting', 'state=working').replace('- [?] Blue or green?', '- [~] Blue chosen'))
+      }
+    },
+    replyDelay: (action, result) => action === 'mailbox-turn' && result?.message ? 600 : 0,
+  })
+  const hold = f.run('StopHold', {}, 9000)
+  await holding(board)
+  board.queue('m-new-turn', 'Stale hold answer')
+  const res = await hold
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.stdout, '')
+  assert.equal(transitioned, true)
+  assert.equal(board.calls.includes('mailbox-release'), true)
+  assert.equal(board.calls.includes('mailbox-accept'), false)
+  assert.equal(board.one('m-new-turn').status, 'queued')
+}))
