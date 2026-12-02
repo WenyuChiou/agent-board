@@ -138,6 +138,9 @@ export type TurnDelivery = {
   seq?: number
   // The hook worker accepts this run's hand-over after its own write to the agent (HOOK_ACCEPTS_ENV, #1886).
   workerAccepts?: boolean
+  // The connector's Codex worker (#1838): it hands a message over and reads an ACK, with no `report` (no block was written)
+  // and so no push note, which is kept per session in the record that block's write makes.
+  isDeliverOnly?: boolean
   // These stay in codex-local.ts, which owns the file lock, the deadline and the hash scheme;
   // importing them back would make the two files import each other.
   hash: (text: string) => string
@@ -163,9 +166,9 @@ const acceptHandOver = async (mailbox: ReturnType<typeof hookMailbox>, workerAcc
 // hook has already answered on stdout, so the caller must stop; false lets the caller carry on
 // with its own output.
 export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean> => {
-  const { mode, agent, event, session, report, raw, folder, base, progress, home, root, hookDeadline, s, seq, workerAccepts, hash, readLocal, atomic, checkDeadline, hereNames } = delivery
+  const { mode, agent, event, session, report, raw, folder, base, progress, home, root, hookDeadline, s, seq, workerAccepts, isDeliverOnly, hash, readLocal, atomic, checkDeadline, hereNames } = delivery
   // Only the live event has a host reading stdout. A queued event and recovery never claim.
-  if (mode !== '--codex-report' && report !== undefined && hookDeadline - Date.now() >= 300) {
+  if (mode !== '--codex-report' && (report !== undefined || isDeliverOnly === true) && hookDeadline - Date.now() >= 300) {
     let mailbox: ReturnType<typeof hookMailbox> | undefined
     let setupError: string | null = null
     const messages = defaultMessagesDirectory(progress, home, process.env, process.platform)
@@ -210,6 +213,19 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
           else process.stderr.write(`${s.localAgentMailboxFailed(mailbox?.error ?? setupError ?? 'MAILBOX_FAILED')}\n`)
         }
         if (!saveAckClaims(files, kept, atomic, checkDeadline)) process.stderr.write(`${s.localAgentMailboxFailed('ACK_CLAIM_UNSAVED')}\n`)
+      }
+      // A turn that started before any board made the messages folder enrolled no mailbox, so a board started since offered
+      // Copy only until the next turn (#1838). The turn end opens it, which claims nothing, after the acknowledgements so it
+      // never takes their time. With no folder yet it does nothing and says nothing, as the turn start does. A Stop whose
+      // surface cannot be told opens nothing, so it never replaces the surface the turn start enrolled. A board started before
+      // this open existed refuses it until it restarts; the turn start still enrols the session there, so that refusal says
+      // nothing either.
+      const surface = antigravitySurface(raw.transcriptPath, raw.artifactDirectoryPath)
+      if (surface !== SURFACE_IDS.unknown && hookDeadline - Date.now() >= 300) {
+        try { await mailbox?.open(agent, session, surface, Date.now()) } catch {
+          if (mailbox?.hasDeferred) process.stderr.write(`${s.localAgentMailboxDeferred}\n`)
+          else if (mailbox?.error != null && mailbox.error !== 'INVALID_MAILBOX_CALL') process.stderr.write(`${mailboxFailedLine(s, mailbox.error)}\n`)
+        }
       }
     } else if (agent === 'codex' && event === 'Stop') {
       // A step end (#319). First the reply: its first line acknowledges a message an earlier Stop handed over. It is read at
@@ -286,8 +302,8 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
       } catch {}
       let pushResult: { note: string | null; keys: string[] } = { note: null, keys: [] }
       try {
-        const text = readLocal(progress)
-        if (text !== null) {
+        const text = isDeliverOnly === true ? null : readLocal(progress)
+        if (text !== null && report !== undefined) {
           const here = [...hereNames(raw.cwd ?? folder), report.project].filter(name => name !== '')
           const isGeneric = Object.values(STRINGS).some(one => [one.codexTask, one.localAgentTask(agent)].includes(report.title))
           pushResult = sessionPushNote(parseProgress(text), here, {

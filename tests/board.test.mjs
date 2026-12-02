@@ -8967,6 +8967,38 @@ test('three --serve run at once on a new board all report one page, round after 
   }
 })
 
+// Windows can refuse a message claim just written for longer than the claim's own short waits (a
+// virus scanner, a slow computer). That page's start is then tried again like a start that met
+// another one, and the next page opens (#620): no exit 1 telling the person to stop every board.
+test('a start whose message claim Windows refuses for a while tries again and opens the page (#620)', { timeout: 90_000 }, async () => {
+  const board = serveIn()
+  const marker = join(board.dir, 'claim-refused')
+  const prefix = `import refusedFs620 from 'node:fs'
+import { syncBuiltinESMExports as refusedSync620 } from 'node:module'
+const refusedRename620 = refusedFs620.renameSync
+const refusedHere620 = process.argv.includes('--serve-child') && !refusedFs620.existsSync(${JSON.stringify(marker)})
+if (refusedHere620) refusedFs620.writeFileSync(${JSON.stringify(marker)}, String(process.pid))
+refusedFs620.renameSync = (from, to) => {
+  if (refusedHere620 && String(from).includes('.message-pending-')) throw Object.assign(new Error('EPERM: operation not permitted, rename'), { code: 'EPERM' })
+  return refusedRename620(from, to)
+}
+refusedSync620()
+`
+  writeFileSync(board.script, prefix + readFileSync(board.script, 'utf8'))
+  let url = null
+  try {
+    // The launcher's own 20 s deadline starts after its setup, and two page children run within it,
+    // so the run gets more than 20 s here: only the launcher's deadline may end it.
+    const run = await board.serveFailing([], 45_000)
+    url = board.urlOf(run.out)
+    assert.ok(existsSync(marker), 'the first page met the refused claim')
+    assert.equal(run.status, 0, run.out)
+    assert.ok(url, run.out)
+  } finally {
+    await board.end([url].filter(Boolean))
+  }
+})
+
 test('Windows concurrent page startup waits for the winning address to finish publishing', { skip: process.platform !== 'win32' && 'Windows ACLs only', timeout: 60_000 }, async () => {
   const board = serveIn()
   const held = join(board.dir, 'publisher-held')
@@ -14101,6 +14133,46 @@ test('completed Codex desktop task keeps App classification in Done shelf', asyn
   ifaceOpt(EN.pgInterfaceApp).click()
   assert.equal(dom.node('count-done').textContent, '1')
   assert.ok(sectionWords(dom, 'done').includes('Desktop refactor finished'))
+})
+
+test('Claude Desktop Code card classifies under App interface filter while Claude Code stays under CLI', async () => {
+  const runtime = await sourceBoard()
+  const now = Date.now()
+  const progress = [
+    '## desktop-code-repo',
+    `<!-- auto session=s1842d1 agent=claude state=waiting updated=${new Date(now).toISOString()} -->`,
+    '### Code tab question',
+    '- [?] Deploy desktop change?',
+    '<!-- /auto session=s1842d1 -->',
+    '',
+    '## cli-code-repo',
+    `<!-- auto session=s1842c1 agent=claude state=waiting updated=${new Date(now).toISOString()} -->`,
+    '### CLI question',
+    '- [?] Deploy CLI change?',
+    '<!-- /auto session=s1842c1 -->',
+  ].join('\n')
+  const parsed = runtime.parseProgress(progress)
+  const view = runtime.buildView(parsed, [], null, now, 0, {}, EN)
+  const messaging = {
+    connections: [
+      { id: 'c1842d', agent: 'claude', session: 's1842d1', turn: 'session', scope: 'session', surface: 'Claude Desktop Code', updated: now },
+      { id: 'c1842c', agent: 'claude', session: 's1842c1', turn: 'session', scope: 'session', surface: 'Claude Code', updated: now },
+    ],
+    mailboxes: [],
+    messages: [],
+  }
+  const model = runtime.serveModel(view, [], EN, new Set(), false, messaging, false, { now, repoOf: () => null, versions: { board: '1.2.3', package: null } })
+  const dom = await pageDom(await sourcePage(), model, { width: 1280 })
+  const ifaceOpt = name => pressWalk(dom.node('filter-bar')).find(n => n.tag === 'button' && n.getAttribute('role') === 'menuitemcheckbox' && n.textContent.startsWith(name))
+  assert.equal(ifaceOpt(EN.pgInterfaceApp).childNodes[1].textContent, '1')
+  assert.equal(ifaceOpt(EN.pgInterfaceCli).childNodes[1].textContent, '1')
+  ifaceOpt(EN.pgInterfaceApp).click()
+  assert.ok(shownWords(dom.node('needs')).includes('Deploy desktop change?'))
+  assert.ok(!shownWords(dom.node('needs')).includes('Deploy CLI change?'))
+  ifaceOpt(EN.pgInterfaceApp).click()
+  ifaceOpt(EN.pgInterfaceCli).click()
+  assert.ok(shownWords(dom.node('needs')).includes('Deploy CLI change?'))
+  assert.ok(!shownWords(dom.node('needs')).includes('Deploy desktop change?'))
 })
 
 test('a project in the sidebar counts its questions, working tasks and other work, and leaves its stopped and finished tasks out', async () => {
