@@ -42,7 +42,7 @@ def ack_line(text, nonce):
     ack = 'ACK ' + nonce
     for line in str(text).splitlines():
         if line == ack or line.startswith(ack + ' '):
-            return ack if len(line) > 200 else line
+            return ack if len(line.encode('utf-16-le')) // 2 > 200 else line  # the board's limit is in UTF-16 units
     return None
 
 
