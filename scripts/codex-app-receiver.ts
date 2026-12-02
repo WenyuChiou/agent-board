@@ -126,8 +126,9 @@ export const startCodexAppReceiver = ({
   // Conversations with a run in flight, and when one Codex refused may be tried again.
   const running = new Set<string>()
   const heldUntil = new Map<string, number>()
-  // Conversations Codex said are archived: let go and not tried again until `sessions` has left them out or they run again.
-  const archived = new Set<string>()
+  // Conversations Codex said are archived, and when they are looked at again: let go until `sessions` has left them out, they
+  // run again, or the wait is over. One still archived is not in `sessions` by then; one unarchived meanwhile has its route back.
+  const archived = new Map<string, number>()
   const isCli = surface === SURFACE_IDS.codexCli
   // Connections this receiver let go of (a lost connection, the list, a stopped board) while a delivery's receipt was still on
   // its way: they count for their conversation until it is sent, so a new connection takes nothing meanwhile.
@@ -197,7 +198,7 @@ export const startCodexAppReceiver = ({
             return await giveBack(surface === SURFACE_IDS.codexApp ? held : unsent)
           }
           // An archived conversation: nothing was sent, and the message is left to the board's rule for one nobody holds.
-          if (isCli && isArchivedRefusal(result, id)) { archived.add(id); return await giveBack(unsent) }
+          if (isCli && isArchivedRefusal(result, id)) { archived.set(id, now() + retryMs); return await giveBack(unsent) }
           // From here the turn may have reached the model: any failure is uncertain, and nothing runs it again.
           begin()
           if (result.timedOut) throw new Error('EXIT_TIMEOUT')
@@ -227,7 +228,7 @@ export const startCodexAppReceiver = ({
           if (!one.isClosed()) await one.close().catch(onError)
         }
       }
-      for (const id of [...archived]) if (!listed.has(id) || stateOf(id) === 'working') archived.delete(id)
+      for (const [id, until] of [...archived]) if (!listed.has(id) || stateOf(id) === 'working' || now() >= until) archived.delete(id)
       for (const id of [...heldUntil.keys()]) if (!listed.has(id)) heldUntil.delete(id)
       for (const [id, left] of [...draining]) {
         const still = left.filter(one => one.isSending?.() === true)
