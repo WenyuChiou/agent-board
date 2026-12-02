@@ -105,6 +105,21 @@ export const devtools = (socket, exited, { limitMs = 30_000 } = {}) => {
   })
 }
 
+// Closes a headless browser and waits until it has gone: it is asked to close, and then, off Windows, its whole process
+// group is killed. Killing the first process alone leaves others writing in the profile while it is removed.
+export const closeBrowser = async (child, exited, send, { graceMs = 5000, platform = process.platform, kill = process.kill.bind(process) } = {}) => {
+  if (send) {
+    await send('Browser.close', {}).catch(() => {})
+    const waited = new AbortController()
+    await Promise.race([exited, pause(graceMs, undefined, { signal: waited.signal }).catch(() => {})])
+    waited.abort()
+  }
+  if (platform !== 'win32' && child.pid !== undefined) {
+    try { kill(-child.pid, 'SIGKILL') } catch (error) { if (error.code !== 'ESRCH') throw error }
+  } else child.kill()
+  await exited
+}
+
 // Opens `url` in a headless Chromium with a profile of its own, waits until the drawn page stops changing, reads it and
 // closes the browser.
 export const readInBrowser = async (url, { executable = browserPath(), limitMs = 90_000, pollMs = 400 } = {}) => {
@@ -112,8 +127,9 @@ export const readInBrowser = async (url, { executable = browserPath(), limitMs =
   const profile = mkdtempSync(join(tmpdir(), 'agent-board-kit-browser-'))
   const args = ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-gpu', '--window-size=1280,800', '--lang=en-US', 'about:blank']
   if (process.platform === 'linux') args.unshift('--no-sandbox')
-  const child = spawn(executable, args, { stdio: 'ignore', env: browserEnv(profile) })
-  let socket
+  // A process group of its own off Windows, so that closing can end every process of it.
+  const child = spawn(executable, args, { stdio: 'ignore', env: browserEnv(profile), detached: process.platform !== 'win32' })
+  let socket, send
   const exited = new Promise(done => { child.once('exit', done); child.once('error', done) })
   const until = Date.now() + limitMs
   const waitFor = async (what, probe) => {
@@ -131,7 +147,7 @@ export const readInBrowser = async (url, { executable = browserPath(), limitMs =
     const target = await waitFor('page', async () => (await (await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(10_000) })).json()).find(one => one.type === 'page'))
     socket = new WebSocket(target.webSocketDebuggerUrl)
     await new Promise((done, failed) => { socket.onopen = done; socket.onerror = () => failed(new Error('The headless browser refused the connection')) })
-    const send = devtools(socket, exited)
+    send = devtools(socket, exited)
     const navigated = performance.now()
     await send('Page.navigate', { url })
     let before = '', same = 0, firstDrawn
@@ -148,9 +164,8 @@ export const readInBrowser = async (url, { executable = browserPath(), limitMs =
     })
     return read
   } finally {
+    await closeBrowser(child, exited, send)
     socket?.close()
-    child.kill()
-    await exited
     rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
   }
 }

@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
-import test from 'node:test'
+import { describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { parseProgress } from '../hooks/parse.ts'
 import { KIT_BASELINE_REF, KIT_OWNER_HUGE, KIT_TOLERANCE } from './e2e/lib/budget.mjs'
@@ -12,93 +12,107 @@ import { verdictOf } from './kit/check-caps.mjs'
 import { heavyProgress } from './kit/heavy-progress.mjs'
 import { home0251, isBoardOf } from './kit/home-0251.mjs'
 import { standIn } from './kit/open-count.mjs'
-import { boardScriptAt, devtools, measurePage } from './kit/page-measure.mjs'
+import { boardScriptAt, closeBrowser, devtools, measurePage } from './kit/page-measure.mjs'
 
 const generator = fileURLToPath(new URL('./kit/heavy-progress.mjs', import.meta.url))
 
-test('the huge preset is byte-identical on two runs', () => {
-  // Two processes, so nothing kept in one run's memory can make the next one match.
-  const once = () => {
-    const result = spawnSync(process.execPath, [generator, '--preset', 'huge'], { maxBuffer: 8 * 1024 * 1024 })
-    assert.equal(result.status, 0, String(result.stderr))
-    return result.stdout
-  }
-  const first = once()
-  assert.ok(first.equals(once()), 'two runs differ')
-  assert.ok(Math.abs(first.length - 1_500_000) <= 15_000, `${first.length} bytes`)
-  const text = first.toString('utf8')
-  const rows = text.match(/^<!-- auto session=\S+ agent=codex state=ended /gm) ?? []
-  assert.equal(rows.length, 296)
-  const blockSessions = new Set([...text.matchAll(/^<!-- auto session=(\S+) /gm)].map(match => match[1]))
-  const trailers = [...text.matchAll(/^### .* <!-- session=(\S+) -->$/gm)].map(match => match[1])
-  assert.equal(trailers.length, 74)
-  assert.deepEqual(trailers.filter(session => blockSessions.has(session)), [])
-  const tasks = parseProgress(text).flatMap(project => project.tasks)
-  assert.equal(tasks.length, 371)
-  const noted = tasks.filter(task => task.title === 'Long notes')
-  assert.equal(noted.length, 1)
-  assert.equal(noted[0].steps.filter(step => step.status === 'waiting').length, 3)
-  const noteBytes = Buffer.byteLength(text.slice(text.indexOf('### Long notes\n')).split('\n- [?]')[0], 'utf8')
-  assert.ok(Math.abs(noteBytes - 191 * 1024) <= 2048, `${noteBytes} bytes of notes`)
-})
-
-test('a 0.25.1 home is built from the released fixture', async () => {
-  const { world, board } = await home0251()
-  try {
-    const installed = readFileSync(board, 'utf8')
-    assert.ok(isBoardOf(installed, '0.25.1'), 'the board is the one released as 0.25.1')
-    assert.ok(!isBoardOf(installed, '0.25.0'))
-  } finally { await world.close() }
-  // A checkout without the release's tag fails by name; it is not skipped.
-  await assert.rejects(home0251({ version: '0.0.0' }), /The tag agent-board--v0\.0\.0 is not here/)
-  await assert.rejects(boardScriptAt('0000000000000000000000000000000000000000'), /is not here/)
-})
-
-test('the stand-in browser counts launches and windows', async () => {
-  for (const fails of [false, true]) {
-    const world = makeWorld()
-    try {
-      const opened = standIn(world, { fails })
-      const first = await run(world, ['--serve'])
-      assert.equal(first.status, 0, first.stderr)
-      // Joins the board that run started, so that the world stops it.
-      const server = await serve.start(world)
-      await server.stop()
-      const { launches, windows } = opened.read()
-      if (fails) {
-        assert.ok(launches >= 1, `launches=${launches}`)
-        assert.equal(windows, 0)
-      } else assert.deepEqual({ launches, windows }, { launches: 1, windows: 1 })
-    } finally { await world.close() }
-  }
-})
-
-test('measures of huge on main are within 20% of the owner\'s numbers', async t => {
-  const script = await boardScriptAt(KIT_BASELINE_REF)
-  const measured = await measurePage({ text: now => heavyProgress('huge', { now }), script })
-  t.diagnostic(`kit huge on ${KIT_BASELINE_REF.slice(0, 8)}: ${JSON.stringify(measured)}`)
-  for (const [name, owner] of Object.entries(KIT_OWNER_HUGE)) {
-    assert.ok(Math.abs(measured[name] - owner) <= owner * KIT_TOLERANCE, `${name}=${measured[name]}, owner ${owner}`)
-  }
-})
-
-test('a command that did not exit 0 is never a pass', () => {
-  for (const status of [null, 1]) {
-    for (const caps of [{ lines: 40 }, {}]) {
-      const { isPassing, line } = verdictOf('huge', 'print', { status, text: '' }, caps)
-      assert.equal(isPassing, false)
-      assert.match(line, /^FAIL /)
+// Each test has worlds and a browser profile of its own and none asserts a time, so they run side by side: the file stays
+// inside its board time budget.
+describe('life-cycle kit', { concurrency: true }, () => {
+  test('the huge preset is byte-identical on two runs', () => {
+    // Two processes, so nothing kept in one run's memory can make the next one match.
+    const once = () => {
+      const result = spawnSync(process.execPath, [generator, '--preset', 'huge'], { maxBuffer: 8 * 1024 * 1024 })
+      assert.equal(result.status, 0, String(result.stderr))
+      return result.stdout
     }
-  }
-  assert.equal(verdictOf('huge', 'print', { status: 0, text: 'one\n' }, { lines: 40 }).isPassing, true)
-})
+    const first = once()
+    assert.ok(first.equals(once()), 'two runs differ')
+    assert.ok(Math.abs(first.length - 1_500_000) <= 15_000, `${first.length} bytes`)
+    const text = first.toString('utf8')
+    const rows = text.match(/^<!-- auto session=\S+ agent=codex state=ended /gm) ?? []
+    assert.equal(rows.length, 296)
+    const blockSessions = new Set([...text.matchAll(/^<!-- auto session=(\S+) /gm)].map(match => match[1]))
+    const trailers = [...text.matchAll(/^### .* <!-- session=(\S+) -->$/gm)].map(match => match[1])
+    assert.equal(trailers.length, 74)
+    assert.deepEqual(trailers.filter(session => blockSessions.has(session)), [])
+    const tasks = parseProgress(text).flatMap(project => project.tasks)
+    assert.equal(tasks.length, 371)
+    const noted = tasks.filter(task => task.title === 'Long notes')
+    assert.equal(noted.length, 1)
+    assert.equal(noted[0].steps.filter(step => step.status === 'waiting').length, 3)
+    const noteBytes = Buffer.byteLength(text.slice(text.indexOf('### Long notes\n')).split('\n- [?]')[0], 'utf8')
+    assert.ok(Math.abs(noteBytes - 191 * 1024) <= 2048, `${noteBytes} bytes of notes`)
+  })
 
-test('a request to the headless browser ends when the browser goes or does not reply', async () => {
-  const silent = () => ({ send() {} })
-  const socket = silent()
-  const closed = devtools(socket, new Promise(() => {}))('Page.navigate', {})
-  socket.onclose()
-  await assert.rejects(closed, /closed its connection/)
-  await assert.rejects(devtools(silent(), Promise.resolve())('Page.navigate', {}), /exited/)
-  await assert.rejects(devtools(silent(), new Promise(() => {}), { limitMs: 10 })('Runtime.evaluate', {}), /no reply to Runtime\.evaluate/)
+  test('a 0.25.1 home is built from the released fixture', async () => {
+    const { world, board } = await home0251()
+    try {
+      const installed = readFileSync(board, 'utf8')
+      assert.ok(isBoardOf(installed, '0.25.1'), 'the board is the one released as 0.25.1')
+      assert.ok(!isBoardOf(installed, '0.25.0'))
+    } finally { await world.close() }
+    // A checkout without the release's tag fails by name; it is not skipped.
+    await assert.rejects(home0251({ version: '0.0.0' }), /The tag agent-board--v0\.0\.0 is not here/)
+    await assert.rejects(boardScriptAt('0000000000000000000000000000000000000000'), /is not here/)
+  })
+
+  test('the stand-in browser counts launches and windows', async () => {
+    // The two cases run side by side, each in a world of its own.
+    await Promise.all([false, true].map(async fails => {
+      const world = makeWorld()
+      try {
+        const opened = standIn(world, { fails })
+        const first = await run(world, ['--serve'])
+        assert.equal(first.status, 0, first.stderr)
+        // Joins the board that run started, so that the world stops it.
+        const server = await serve.start(world)
+        await server.stop()
+        const { launches, windows } = opened.read()
+        if (fails) {
+          assert.ok(launches >= 1, `launches=${launches}`)
+          assert.equal(windows, 0)
+        } else assert.deepEqual({ launches, windows }, { launches: 1, windows: 1 })
+      } finally { await world.close() }
+    }))
+  })
+
+  test('measures of huge on main are within 20% of the owner\'s numbers', async t => {
+    const script = await boardScriptAt(KIT_BASELINE_REF)
+    const measured = await measurePage({ text: now => heavyProgress('huge', { now }), script })
+    t.diagnostic(`kit huge on ${KIT_BASELINE_REF.slice(0, 8)}: ${JSON.stringify(measured)}`)
+    for (const [name, owner] of Object.entries(KIT_OWNER_HUGE)) {
+      assert.ok(Math.abs(measured[name] - owner) <= owner * KIT_TOLERANCE, `${name}=${measured[name]}, owner ${owner}`)
+    }
+  })
+
+  test('a command that did not exit 0 is never a pass', () => {
+    for (const status of [null, 1]) {
+      for (const caps of [{ lines: 40 }, {}]) {
+        const { isPassing, line } = verdictOf('huge', 'print', { status, text: '' }, caps)
+        assert.equal(isPassing, false)
+        assert.match(line, /^FAIL /)
+      }
+    }
+    assert.equal(verdictOf('huge', 'print', { status: 0, text: 'one\n' }, { lines: 40 }).isPassing, true)
+  })
+
+  test('a request to the headless browser ends when the browser goes or does not reply', async () => {
+    const silent = () => ({ send() {} })
+    const socket = silent()
+    const closed = devtools(socket, new Promise(() => {}))('Page.navigate', {})
+    socket.onclose()
+    await assert.rejects(closed, /closed its connection/)
+    await assert.rejects(devtools(silent(), Promise.resolve())('Page.navigate', {}), /exited/)
+    await assert.rejects(devtools(silent(), new Promise(() => {}), { limitMs: 10 })('Runtime.evaluate', {}), /no reply to Runtime\.evaluate/)
+  })
+
+  test('closing the headless browser asks it to close and then ends its whole process group', async () => {
+    const done = []
+    const child = { pid: 41, kill: () => done.push('child') }
+    const send = async method => { done.push(method) }
+    await closeBrowser(child, Promise.resolve(), send, { platform: 'linux', kill: (pid, signal) => done.push(`${pid} ${signal}`) })
+    await closeBrowser(child, Promise.resolve(), undefined, { platform: 'win32', kill: () => done.push('group') })
+    assert.deepEqual(done, ['Browser.close', '-41 SIGKILL', 'child'])
+  })
 })
