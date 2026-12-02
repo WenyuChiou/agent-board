@@ -323,7 +323,8 @@ test('codex-cli-ended: an answer nobody can take over is refused by the leave ru
     f.world.row(THREAD, 'waiting')
     f.world.history(THREAD)
     const away = join(f.dir, 'away'), pidFile = join(f.dir, 'daemon.pid')
-    const d = f.daemon('lost', { away, pidFile })
+    // A turn is running in the thread, so the daemon receiver claims nothing before the daemon is gone.
+    const d = f.daemon('lost', { away, pidFile, status: 'active' })
     d.open()
     const runs = []
     f.startDaemon(d, { unloadMs: 20_000, unloadMarginMs: 20_000, onError: () => undefined })
