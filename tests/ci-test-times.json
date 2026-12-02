@@ -2225,7 +2225,7 @@
     "tests/serve-watch.test.mjs": 57806,
     "tests/session-liveness.test.mjs": 8918,
     "tests/settings-agents.test.mjs": 43853,
-    "tests/settings-symlink.test.mjs": 21634,
+    "tests/settings-symlink.test.mjs": 28674,
     "tests/setup-board-command.test.mjs": 4070,
     "tests/setup-command-launcher-context.test.mjs": 5963,
     "tests/setup-command-preview.test.mjs": 11307,
