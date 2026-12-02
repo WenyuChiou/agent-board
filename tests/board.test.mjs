@@ -8970,7 +8970,7 @@ test('three --serve run at once on a new board all report one page, round after 
 // Windows can refuse a message claim just written for longer than the claim's own short waits (a
 // virus scanner, a slow computer). That page's start is then tried again like a start that met
 // another one, and the next page opens (#620): no exit 1 telling the person to stop every board.
-test('a start whose message claim Windows refuses for a while tries again and opens the page (#620)', { timeout: 60_000 }, async () => {
+test('a start whose message claim Windows refuses for a while tries again and opens the page (#620)', { timeout: 90_000 }, async () => {
   const board = serveIn()
   const marker = join(board.dir, 'claim-refused')
   const prefix = `import refusedFs620 from 'node:fs'
@@ -8987,7 +8987,9 @@ refusedSync620()
   writeFileSync(board.script, prefix + readFileSync(board.script, 'utf8'))
   let url = null
   try {
-    const run = await board.serveFailing()
+    // The launcher's own 20 s deadline starts after its setup, and two page children run within it,
+    // so the run gets more than 20 s here: only the launcher's deadline may end it.
+    const run = await board.serveFailing([], 45_000)
     url = board.urlOf(run.out)
     assert.ok(existsSync(marker), 'the first page met the refused claim')
     assert.equal(run.status, 0, run.out)
