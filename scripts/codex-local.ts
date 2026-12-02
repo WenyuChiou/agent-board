@@ -833,10 +833,11 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     // verify (OpenCode's too) answers whether the board accepts its messages file as it is now, and writes nothing (#1366).
     // release (DeepSeek's too) hands a claim back: DeepSeek's plugin gives back what it took for a session that is working (#1870).
     // The hook worker's accept (#1886): a hook agent may only accept, within the deadline the worker passes, with a hook's short waits.
+    // Hermes's plugin (#233) takes with a named claim as DeepSeek's does, and accepts awaiting the ACK and acknowledges as OpenCode's does.
     const hookDeadline = flag('--hook-deadline')
     const isHookAccept = ['codex', 'antigravity', 'cursor', 'gemini', 'grok', 'muse'].includes(agent) && action === 'accept' && hookDeadline !== undefined
     if (isHookAccept && !Number.isSafeInteger(Number(hookDeadline))) throw new Error('INVALID_HOOK_DEADLINE')
-    if (!isHookAccept && agent !== 'deepseek' && agent !== 'opencode' || session === undefined || !['take', 'accept', 'end', 'release', ...(agent === 'opencode' ? ['ack', 'attempt', 'open', 'verify'] : [])].includes(action ?? '')) throw new Error('INVALID_MAILBOX_CALL')
+    if (!isHookAccept && agent !== 'deepseek' && agent !== 'opencode' && agent !== 'hermes' || session === undefined || !['take', 'accept', 'end', 'release', ...(agent === 'opencode' ? ['ack', 'attempt', 'open', 'verify'] : agent === 'hermes' ? ['ack'] : [])].includes(action ?? '')) throw new Error('INVALID_MAILBOX_CALL')
     const directory = defaultMessagesDirectory(progress, home, process.env, process.platform)
     if (isHookAccept && Number(hookDeadline) - Date.now() <= 0) { process.stdout.write(`${JSON.stringify({ ok: false, code: 'HOOK_TIMEOUT' })}\n`); return true }
     // This path runs in the plugin's own process with seconds to spare, so it waits for a busy board or store (a turn-start hook cannot).
@@ -845,7 +846,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     // A failed call answers ok false with the board's own code, never a bare failure and never ok true.
     const codeOf = (error: unknown): string => error instanceof Error && /^[A-Z][A-Z0-9_]{0,63}$/.test(error.message) ? error.message : 'BOARD_NOT_RUNNING'
     // The surface a take or an open records for the mailbox.
-    const surfaceOf = (surface: string | undefined): string => surface === SURFACE_IDS.web || surface === SURFACE_IDS.tui || agent === 'opencode' && surface === SURFACE_IDS.cli ? surface : SURFACE_IDS.unknown
+    const surfaceOf = (surface: string | undefined): string => surface === SURFACE_IDS.web || surface === SURFACE_IDS.tui || (agent === 'opencode' || agent === 'hermes') && surface === SURFACE_IDS.cli ? surface : SURFACE_IDS.unknown
     if (action === 'take') {
       const surface = flag('--surface'), ref = flag('--ref')
       // OpenCode's plugin names the claim (12 hex), so it can release it again.
@@ -880,8 +881,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       const line = message === null ? '' : message.text.replace(/\s+/g, ' ').trim()
       const summary = line.length > 120 ? `${line.slice(0, 119)}…` : line
       // deferred: the board's store was busy, so null here is "not checked", not "nothing waiting"; the plugin asks again (#1429).
-      // ref: the name the board gave DeepSeek's claim, which its plugin passes to release when the session is working (#1870).
-      const claim = agent === 'deepseek' && typeof message?.ref === 'string' ? { ref: message.ref } : {}
+      // ref: the name the board gave DeepSeek's or Hermes's claim, which the plugin passes to release when the session is working (#1870).
+      const claim = (agent === 'deepseek' || agent === 'hermes') && typeof message?.ref === 'string' ? { ref: message.ref } : {}
       answer({ watch: directory, message: message === null ? null : { id: message.id, nonce: message.nonce, text: deliveryText(message, s), summary, ...claim }, deferred: message === null && taker.hasDeferred })
     } else if (action === 'open') {
       // OpenCode's plugin only. It claims nothing, and the plugin reads the board's file to see whether it worked. The answer
@@ -913,7 +914,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       } catch (error) {
         answer({ ok: false, code: codeOf(error) })
       }
-    } else if (action === 'accept' && agent !== 'opencode') {
+    } else if (action === 'accept' && agent !== 'opencode' && agent !== 'hermes') {
       const id = flag('--id'), nonce = flag('--nonce')
       if (id === undefined || nonce === undefined) throw new Error('INVALID_MAILBOX_CALL')
       answer({ ok: await mailbox.accept(agent, session, id, nonce, Date.now()) })
@@ -935,7 +936,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       } catch (error) {
         answer({ ok: false, code: codeOf(error) })
       }
-    } else if (agent === 'opencode') {
+    } else if (agent === 'opencode' || agent === 'hermes') {
       // A write that failed is not an end: the plugin asks again. With no board folder at all there is no mailbox to end.
       try {
         await mailbox.endOrThrow(agent, session, Date.now())
