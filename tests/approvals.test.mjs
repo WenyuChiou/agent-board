@@ -1842,6 +1842,11 @@ test('SECURITY.md says which reporters read the last reply and what the board ke
   assert.match(text, /OpenCode's plugin asks the client for the session's messages when a session goes idle and reads the last assistant reply/)
   assert.match(text, /Codex, Grok Build and Cursor CLI hooks receive the reply on their input/)
   assert.match(text, /keeps only the reply's closing question/)
+  assert.doesNotMatch(text, /ignore prompts, tool inputs/)
+  assert.match(text, /read only to tell a board command or a board delivery from the person's own words/)
+  assert.match(text, /only if those text parts, with the status, fit in 1 MB/)
+  assert.doesNotMatch(text, /whole message fits in 1 MB/)
+  assert.match(text, /until a later work event closes it or the session ends/)
 })
 
 test('the check stops at the discovery deadline when that comes before its 2 s', () => {
