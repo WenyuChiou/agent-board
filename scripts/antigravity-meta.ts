@@ -225,11 +225,16 @@ const LOG_PREFIX = String.raw`^[IWEF]\d{4} \d{2}:\d{2}:\d{2}\.\d+ +\d+ [\w.-]+:\
 export type AntigravityLogWatch = () => boolean | null
 // null when the id is not a plain id or there is no log, so there is nothing to watch (the hook then works as before the
 // watch). A log that is there but cannot be read as a plain file gives a watch whose every look cannot tell.
-export const antigravityLogWatch = (transcriptPath: unknown, home: string, conversationId: string): AntigravityLogWatch | null => {
+// `isLong`: the long hold (#2045), which a person must never wait on, also counts as taken, live on agy 1.5.20, anything the
+// person types and sends (Enter queues it behind the hold, which agy logs at once as `HandleUserInput called with text: …`) and
+// agy quitting. Neither line names a conversation; the log is this agy's own. The person's text then runs, and an answer waits
+// for the next turn. The 30 s hold lets Enter queue the person's text behind it, as before.
+export const antigravityLogWatch = (transcriptPath: unknown, home: string, conversationId: string, isLong = false): AntigravityLogWatch | null => {
   if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(conversationId)) return null
   const fromPath = clientLocationFromPath(transcriptPath)
   const file = join(fromPath?.kind === 'antigravity-cli' ? fromPath.clientDir : join(home, '.gemini', 'antigravity-cli'), 'cli.log')
-  const taken = new RegExp(`${LOG_PREFIX}(?:Cancelling in-progress response for conversation ${conversationId}$|Cancelling conversation ${conversationId} \\(|Forwarding mid-turn user message immediately to conversation ${conversationId} \\()`)
+  const typedOrQuit = isLong ? '|HandleUserInput called with text: |Got signal \\w+, shutting down$|CLI program exited, shutting down$' : ''
+  const taken = new RegExp(`${LOG_PREFIX}(?:Cancelling in-progress response for conversation ${conversationId}$|Cancelling conversation ${conversationId} \\(|Forwarding mid-turn user message immediately to conversation ${conversationId} \\(${typedOrQuit})`)
   // A FIFO or device opened without O_NONBLOCK can wait for ever, so only a plain file is opened, and without waiting.
   const readFrom = (each: (fd: number, stat: { size: number, identity: string }) => boolean | null): boolean | null => {
     let fd: number | undefined
@@ -285,6 +290,41 @@ export const antigravityLogWatch = (transcriptPath: unknown, home: string, conve
     }
     return offset < stat.size ? null : false
   })
+}
+
+// Whether the person typed and sent text that agy has queued and not yet sent to this conversation (#2045, live on agy 1.5.20):
+// text sent with Enter while the model still writes waits in agy until the turn's end hooks are done, so a long hold would keep
+// it waiting. agy logs each send as `HandleUserInput called with text: …` and each one it passes on as `Forwarding user message
+// to conversation <id> (`, `Forwarding mid-turn user message immediately to conversation <id> (` or `Auto-flush: sending …`;
+// a send after the last of these is still queued. Read from the last LOG_CHUNK of the log only; null when the log cannot be
+// read as a plain file. A slash command is a send agy never forwards, so it reads as queued too, and the long hold then does
+// not start: the answer waits for the next turn.
+export const antigravityLogHasQueuedInput = (transcriptPath: unknown, home: string, conversationId: string): boolean | null => {
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(conversationId)) return null
+  const fromPath = clientLocationFromPath(transcriptPath)
+  const file = join(fromPath?.kind === 'antigravity-cli' ? fromPath.clientDir : join(home, '.gemini', 'antigravity-cli'), 'cli.log')
+  const sent = new RegExp(`${LOG_PREFIX}HandleUserInput called with text: `)
+  const passed = new RegExp(`${LOG_PREFIX}(?:Forwarding (?:mid-turn )?user message (?:immediately )?to conversation ${conversationId} \\(|Auto-flush: sending )`)
+  let fd: number | undefined
+  try {
+    if (!lstatSync(file).isFile()) return null
+    fd = openSync(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0))
+    const stat = fstatSync(fd)
+    if (!stat.isFile()) return null
+    const length = Math.min(stat.size, LOG_CHUNK)
+    const buffer = Buffer.alloc(length)
+    const text = buffer.toString('latin1', 0, Math.max(0, readSync(fd, buffer, 0, length, stat.size - length)))
+    const lines = text.split('\n')
+    // A read that starts inside a line skips that line.
+    if (length < stat.size) lines.shift()
+    let isQueued = false
+    for (const raw of lines) {
+      const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw
+      if (sent.test(line)) isQueued = true
+      else if (passed.test(line)) isQueued = false
+    }
+    return isQueued
+  } catch { return null } finally { if (fd !== undefined) try { closeSync(fd) } catch {} }
 }
 
 const candidateDirs = (transcriptPath: unknown, artifactPath: unknown, home: string): Array<{ kind: ClientKind; dir: string }> => {

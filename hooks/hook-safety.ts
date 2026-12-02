@@ -38,7 +38,8 @@ export const HOOK_TIMEOUTS: Record<string, { timeout: number; events?: Record<st
   grok: { timeout: 5000, events: { Stop: 10000, StopHold: 14_400_000 } },
   muse: { timeout: 5000, events: { Stop: 10000 } },
   hermes: { timeout: 10000 },
-  antigravity: { timeout: 3000, events: { StopWait: 30000 } },
+  // StopHold (#2045) is agy's long turn-end hold, hours as Grok's; StopWait, the 30 s hold, stays for a config written before it.
+  antigravity: { timeout: 3000, events: { StopWait: 30000, StopHold: 14_400_000 } },
   opencode: { timeout: 3000 },
   openclaw: { timeout: 3000 },
   deepseek: { timeout: 3000 },
