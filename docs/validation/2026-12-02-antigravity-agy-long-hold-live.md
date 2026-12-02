@@ -34,17 +34,31 @@ Times are seconds from the moment the stand-in first saw the hold on the board, 
 | late, 660 s | nothing | `now` from the hold's start to the answer (284 looks, every one answered) | handed the answer over at 662.1 s | **delivered** (`accepted` 2.1 s after the send, `acknowledged` 13.8 s after it); agy went on in the same turn: "…chose Blue." |
 | Enter | 5 s into the hold, typed `Reply with only the word six.` and pressed Enter | `now`, then `nextTurn` | within 0.6 s of Enter (agy's `Auto-flush` line), claiming nothing; the person's text ran | sent 3.3 s after Enter: **queued**, then taken at the end of the person's own turn (`accepted` 35 s later), with nothing more typed |
 | late, 45 s (final build) | nothing | `now` from the hold's start to the answer | handed the answer over at 47.0 s | **delivered** (`accepted` 1.8 s after the send, `acknowledged` 11.1 s after it) |
+| late, 240 s (round 2) | nothing | `now` from the hold's start to the answer | handed the answer over at 241.4 s | **delivered** (`accepted` 1.8 s after the send, `acknowledged` 16.4 s after it); agy called its model again 11 s after the send |
 | agy killed (final build) | 4 s into the hold, agy's process was ended outright (`Stop-Process -Force`), so agy logged nothing | `now`, then `nextTurn` 1.6 s after the kill | the hold ended itself: the card turned within 1.6 s, before the 6 s a hold that dies without its end word takes (`HOLD_ALIVE_MS`), and no hook process named `StopHold` was left 3 s after the kill (one before) | sent 4.2 s after the kill: **queued** for the next turn |
 | queued | typed and sent `Reply with only the word six.` while the model still wrote its question | `nextTurn` throughout | the hold never started | the person's queued text ran (`Auto-flush`); the stand-in's send 20 s after the question showed got `409 Conflict` from the board (its reason was not recorded) |
 
 The 120 s, 660 s and queued rows ran on the branch's logic before the agy process check, with a temporary trace that only
 wrote each look's result to a file; in both, agy folded its write-ahead log 26 s into the hold (below), and the hold watched
 on. The rows marked final build ran on the pull request's head logic, without the trace: the hold reads agy's processes
-through the hook worker and Windows' process table before it starts, and still started and delivered. The Enter row ran on
+through the hook worker and Windows' process table before it starts, and still started and delivered. The round 2 row ran
+on the head after the first review's fixes (0dfc8b65), with the card line that says what the hold waits for. The Enter row ran on
 an earlier build of the branch; the changes after it (below) do not touch the Enter path.
 
 Result: **PASS**. Answers sent 2 and 11 minutes after the hold started reached the agy session with nothing typed in agy,
 and the hold never kept the person's own text waiting.
+
+## What the person sees
+
+- **agy's own screen** during the 11-minute hold (the 660 s row, from the console recording): agy's spinner, cycling its own
+  words `Working…`, `Loading…` and `Generating…`, with `esc to cancel` at the bottom; the prompt box stays open, and text
+  typed there and sent with Enter ends the hold (the Enter row). agy shows nothing of the board; the hook cannot change that.
+- **The board's card**, while the hold looks: one line, "It is waiting for your answer here, and typing in its window ends the
+  wait." (and the same in zh-TW and zh-CN); once the hold ends, the next turn's line again.
+- **The hold's processes** (the 240 s row, sampled every 30 s, eight samples): the board script process the hook runs used
+  1.2 s of CPU over the 210 s between the first and last samples, about 0.6 % of one core (one look a second), and its
+  memory stayed at 72-74 MB; the hook worker above it (Node, 56 MB) and the `cmd` agy started it through (8 MB) used no
+  more CPU after they started. None of the three had a window. The hold does not outlive agy: the killed row above.
 
 ## What the live runs found on the way
 
@@ -70,5 +84,6 @@ Each was fixed on this branch before the run above and is pinned by a test in `t
 
 - Esc, Ctrl+C and alt+m during the long hold were not rerun live: they end it through the same log check as the 30 s hold,
   checked live in `2026-11-30-antigravity-agy-hold-cancel-live.md`, and the tests cover them for `StopHold`.
-- A board restarted during the hold, agy killed during the hold, and a hold left to its full four hours.
+- A board restarted during the hold, and a hold left to its full four hours.
+- The card's line was checked by the tests in three languages, not read off a live page (the stand-in records the route).
 - The editor and the desktop app never hold; their routes did not change.
