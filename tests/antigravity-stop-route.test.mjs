@@ -151,6 +151,7 @@ const fixture = async (folder, fn) => {
       let pingCount = 0
       const pingHolds = []
       const pingEnds = []
+      const pingLongs = []
       const held = []
       const now = Date.now()
       const enrolled = tsMod.enrollMailbox(store, 'antigravity', session, 'agy TUI', now, 43_200_000)
@@ -161,6 +162,7 @@ const fixture = async (folder, fn) => {
           pingCount += 1
           pingHolds.push(req.headers['x-board-hold'])
           pingEnds.push(req.headers['x-board-hold-end'])
+          pingLongs.push(req.headers['x-board-hold-long'])
           // A send the board decided just before it read the hold's last word: it lands while the end ping is answered.
           if (req.headers['x-board-hold-end'] === '1') opts.onHoldEnd?.()
           // A slow board: the ping is read on arrival, as the hub does, and answered at `pingAt` (when given).
@@ -244,6 +246,7 @@ const fixture = async (folder, fn) => {
         get pingCount() { return pingCount },
         pingHolds,
         pingEnds,
+        pingLongs,
       }
     }
 
@@ -701,14 +704,21 @@ test('agy hold that is live makes the card read now', () => holdWorld(w => {
 
 test('agy card says in one short line, while its hold is live, that it waits for an answer here and typing in its window ends the wait, in en, zh-TW and zh-CN', () => holdWorld(w => {
   w.enroll('synthetic-hold-a', 'agy TUI', T)
-  w.hub.holdLook(w.idOf('synthetic-hold-a'), T)
+  w.hub.holdLook(w.idOf('synthetic-hold-a'), T, true)
   const tables = [tsMod.EN, tsMod.ZH_TW, tsMod.ZH_CN]
   for (const s of tables) {
     assert.equal(typeof s.agyHoldWaiting, 'string')
     assert.equal(w.cardText('synthetic-hold-a', T + 100, s), s.agyHoldWaiting)
   }
+  // The 30 s hold of an older config lets typed text wait, so its card does not say typing ends the wait.
+  w.hub.holdLook(w.idOf('synthetic-hold-a'), T + 200)
+  for (const s of tables) {
+    const text = w.cardText('synthetic-hold-a', T + 300, s)
+    assert.notEqual(text, s.agyHoldWaiting)
+    assert.ok(text.includes(s.serveLineNow), text)
+  }
   // Once the looks stop, the line is the next turn's again.
-  for (const s of tables) assert.equal(w.cardText('synthetic-hold-a', T + tsMod.HOLD_ALIVE_MS + 1, s), s.serveNextTurnHint)
+  for (const s of tables) assert.equal(w.cardText('synthetic-hold-a', T + 200 + tsMod.HOLD_ALIVE_MS + 1, s), s.serveNextTurnHint)
 }))
 
 test('agy card goes back to nextTurn when the hold\'s looks stop', () => holdWorld(w => {
@@ -1239,6 +1249,26 @@ test('agy StopHold ends and claims nothing once the person presses Esc or sends 
   }
 })
 
+// Reading agy's processes takes seconds on Windows; text the person sends with alt+m meanwhile must still end the hold. The
+// test's process table holds the read until the test lets it go.
+test('agy StopHold ends and claims nothing when the person sends text with alt+m while the hold reads agy\'s processes', () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  const gate = join(f.home, 'process-gate')
+  const srv = await f.startStandInServer(null)
+  const pending = f.spawnAsync('StopHold', {}, { deadlineMs: 9000, env: { AGENT_BOARD_TEST_PROCESS_GATE: gate } })
+  await waitFor(() => existsSync(`${gate}.waiting`))
+  f.logLine('HandleUserInput called with text: "synthetic alt+m text"')
+  f.sendNowInLog()
+  srv.queueReply('msg-during-read', 'Blue during the read')
+  writeFileSync(gate, '')
+  const res = await pending
+  assert.equal(res.status, 0, res.stderr)
+  assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
+  assert.equal(srv.storeState().messages.find(one => one.id === 'msg-during-read').status, 'queued')
+  assert.ok(srv.pingHolds.every(one => one === undefined), 'no hold')
+}))
+
 // agy killed outright (Task Manager, a crash) logs nothing, and the hook worker it started goes on (#2045). Here a stand-in for
 // agy, a live process, started the stand-in for its shell (the test process), as the process table says.
 test("agy StopHold ends and claims nothing once agy's process is gone, so a later answer waits for the next turn", () => fixture('antigravity-cli', async f => {
@@ -1298,6 +1328,37 @@ test("agy StopHold gives back an answer queued before the turn ended when agy's 
   assert.ok(srv.mailboxTurnCalls[0]?.hasMessage, 'the first look claimed the answer')
   assert.equal(srv.storeState().messages.find(one => one.id === 'msg-before-hook').status, 'queued')
   assert.ok(srv.pingHolds.every(one => one === undefined), 'no hold')
+}))
+
+test('agy StopHold gives back an answer queued before the turn ended when the process the hook worker names has ended and left no row', () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  const ended = spawn(process.execPath, ['-e', ''], { stdio: 'ignore', windowsHide: true })
+  await new Promise(done => ended.once('exit', done))
+  const srv = await f.startStandInServer(null)
+  srv.queueReply('msg-before-hook', 'Blue before the hook')
+  const res = await f.spawnAsync('StopHold', {}, { deadlineMs: 9000, env: { AGENT_BOARD_HOOK_PARENT: String(ended.pid) } })
+  assert.equal(res.status, 0, res.stderr)
+  assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
+  assert.ok(srv.mailboxTurnCalls[0]?.hasMessage, 'the first look claimed the answer')
+  assert.equal(srv.storeState().messages.find(one => one.id === 'msg-before-hook').status, 'queued')
+  assert.ok(srv.pingHolds.every(one => one === undefined), 'no hold')
+}))
+
+test('agy StopHold gives back an answer queued before the turn ended when agy logged more than one read after the person sent text', () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  f.logLine(`Forwarding user message to conversation ${session} (items=1, media=0)`)
+  f.logLine('HandleUserInput called with text: "synthetic queued text"')
+  const filler = `I1130 00:00:00.000000    1 main.go:1] synthetic ${'z'.repeat(200)}\n`
+  appendFileSync(f.agyLog, filler.repeat(Math.ceil((1024 * 1024 + 4096) / filler.length)))
+  const srv = await f.startStandInServer(null)
+  srv.queueReply('msg-before-hook', 'Blue before the hook')
+  const res = await f.spawnAsync('StopHold', {}, { deadlineMs: 9000 })
+  assert.equal(res.status, 0, res.stderr)
+  assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
+  assert.ok(srv.mailboxTurnCalls[0]?.hasMessage, 'the first look claimed the answer')
+  assert.equal(srv.storeState().messages.find(one => one.id === 'msg-before-hook').status, 'queued')
 }))
 
 test('agy StopHold gives back an answer queued before the turn ended while text the person sent is still queued in agy, so their text runs first', () => fixture('antigravity-cli', async f => {
@@ -1364,6 +1425,10 @@ test("agy StopHold keeps holding past the 30 s hold's cap and takes a later answ
         // Its looks, which make the card read now, kept coming after the cap.
         assert.ok(looksAfterCap >= 2, `looks ${looksAfterCap}`)
       }
+      // Each look says which hold it is, so only the long one's card says typing ends the wait; the end word says neither.
+      const looks = srv.pingHolds.map((one, i) => one !== undefined && srv.pingEnds[i] === undefined ? srv.pingLongs[i] : null).filter(one => one !== null)
+      assert.ok(looks.length > 0)
+      assert.ok(looks.every(one => one === (event === 'StopHold' ? '1' : undefined)), `${event}: ${looks.join(',')}`)
     })
   }
 })
