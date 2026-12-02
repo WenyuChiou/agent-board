@@ -76,11 +76,11 @@ const fixture = async (folder, fn) => {
     const ownerHash = tsMod.sha256(`antigravity:${session}`)
 
     const call = (event, fields = {}, opts = {}) => spawnSync(process.execPath, [script, '--home', home, '--data-dir', root, '--progress-file', progress,
-      '--agent', 'antigravity', '--agent-status', '--state', event === 'SessionStart' || event === 'Stop' || event === 'StopWait' ? 'waiting' : 'working', '--event', event,
+      '--agent', 'antigravity', '--agent-status', '--state', ['SessionStart', 'Stop', 'StopWait', 'StopHold'].includes(event) ? 'waiting' : 'working', '--event', event,
       ...(opts.deadlineMs ? ['--hook-deadline', String(Date.now() + opts.deadlineMs)] : []),
     ], {
       cwd: home, env, encoding: 'utf8', windowsHide: true, timeout: opts.timeout ?? 15000,
-      input: JSON.stringify({ conversationId: session, hook_event_name: event === 'StopWait' ? 'Stop' : event, transcriptPath: transcript, terminationReason: 'NO_TOOL_CALL', error: '', fullyIdle: true, executionNum: 0, ...fields }),
+      input: JSON.stringify({ conversationId: session, hook_event_name: event === 'StopWait' || event === 'StopHold' ? 'Stop' : event, transcriptPath: transcript, terminationReason: 'NO_TOOL_CALL', error: '', fullyIdle: true, executionNum: 0, ...fields }),
     })
 
     const spawnAsync = (event, fields = {}, opts = {}) => new Promise((resolve, reject) => {
@@ -428,17 +428,19 @@ test('StopWait never delivers a message already claimed by PreInvocation', () =>
   assert.equal(f.one('msg-already-claimed').status, 'accepted')
 }))
 
-test('antigravityHooks emits sequential Stop and StopWait entries while keeping base timeout 3000', () => {
+test('antigravityHooks emits sequential Stop and StopHold entries: the 3 s reporter, then a four-hour hold', () => {
   assert.equal(tsMod.HOOK_TIMEOUTS.antigravity.timeout, 3000)
   assert.equal(tsMod.hostHookTimeout('antigravity', 'Stop'), 3)
+  // A config written before the long hold still runs StopWait, and its worker still gives it 30 s.
   assert.equal(tsMod.hostHookTimeout('antigravity', 'StopWait'), 30)
+  assert.equal(tsMod.hostHookTimeout('antigravity', 'StopHold'), 14_400)
   const hooks = tsMod.antigravityHooks((event, state) => `node hook.mjs --hook-event ${event} --event ${event} --state ${state}`)
   assert.equal(Array.isArray(hooks.Stop), true)
   assert.equal(hooks.Stop.length, 2)
   assert.equal(hooks.Stop[0].timeout, 3)
   assert.match(hooks.Stop[0].command, /--hook-event Stop\b/)
-  assert.equal(hooks.Stop[1].timeout, 30)
-  assert.match(hooks.Stop[1].command, /--hook-event StopWait\b/)
+  assert.equal(hooks.Stop[1].timeout, 14_400)
+  assert.match(hooks.Stop[1].command, /--hook-event StopHold\b/)
 })
 
 test('StopWait worker timeout fails open with empty object exit 0 and skips pending queue', () => {
@@ -1095,6 +1097,194 @@ test('agy hold reads only what agy logged after it started, and only a cancel or
   const res = await pending
   assert.equal(res.status, 0, res.stderr)
   assert.match(JSON.parse(res.stdout.trim()).reason, /Blue while others stop/)
+}))
+
+// The long hold (#2045, StopHold): an answer given long after the turn ended still goes in, with nothing typed in agy.
+test("agy long hold loop: past the 30 s hold's 28 s it keeps polling, and takes an answer that comes a minute in", async () => {
+  let t = 0
+  let handedAt = null
+  const io = {
+    now: () => t,
+    sleep: async ms => { t += ms },
+    hasQuestion: () => true,
+    look: async () => { t += 10; return true },
+    poll: async () => { t += 10; if (t < 60_000) return false; handedAt = t; return true },
+    end: async () => {},
+    isGone: () => false,
+  }
+  assert.equal(await delivery.runStopWait(4 * 3_600_000, io, Infinity), true)
+  assert.ok(handedAt >= 60_000 && handedAt < 61_000, `handed over at ${handedAt} ms`)
+})
+
+test('agy StopHold holds while the board runs with no page ever seen, and hands over an answer sent after it started', () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  // pageAgo null: the board runs, but no page has loaded since it started.
+  const srv = await f.startStandInServer(null)
+  const pending = f.spawnAsync('StopHold', {}, { deadlineMs: 9000 })
+  await waitFor(() => srv.pingHolds.some(one => one !== undefined))
+  await new Promise(done => setTimeout(done, 1500))
+  srv.queueReply('msg-late', 'Blue, late')
+  const res = await pending
+  assert.equal(res.status, 0, res.stderr)
+  const out = JSON.parse(res.stdout.trim())
+  assert.equal(out.decision, 'continue')
+  assert.match(out.reason, /Blue, late/)
+  assert.equal(srv.storeState().messages.find(one => one.id === 'msg-late').status, 'accepted')
+}))
+
+test('agy StopHold holds on through one look the board answers late, and hands over a later answer', () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  let looks = 0
+  // The hold's second look is answered after its wait (a busy board); every other look at once.
+  const srv = await f.startStandInServer(null, { pingAt: headers => headers['x-board-hold'] !== undefined && headers['x-board-hold-end'] === undefined && ++looks === 2 ? Date.now() + 700 : undefined })
+  const pending = f.spawnAsync('StopHold', {}, { deadlineMs: 9000 })
+  await waitFor(() => looks >= 3, 8000)
+  srv.queueReply('msg-after-miss', 'Blue after a slow look')
+  const res = await pending
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(JSON.parse(res.stdout.trim()).reason, /Blue after a slow look/)
+}))
+
+test('agy StopHold ends, saying so, after three looks in a row the board does not answer', () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  let looks = 0
+  const srv = await f.startStandInServer(null, { pingAt: headers => headers['x-board-hold'] !== undefined && headers['x-board-hold-end'] === undefined && ++looks >= 2 ? Date.now() + 700 : undefined })
+  const t0 = Date.now()
+  const res = await f.spawnAsync('StopHold', {}, { deadlineMs: 20_000 })
+  assert.equal(res.status, 0, res.stderr)
+  assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
+  assert.equal(looks, 4, 'the start look, then three unanswered')
+  assert.ok(Date.now() - t0 < 12_000, 'ended well before its deadline')
+  assert.equal(srv.pingEnds.filter(one => one === '1').length, 1)
+}))
+
+test('agy StopHold does not start when no board answers', () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  const t0 = Date.now()
+  const res = f.call('StopHold', {}, { deadlineMs: 5000 })
+  assert.equal(res.status, 0, res.stderr)
+  assert.deepEqual(JSON.parse(res.stdout.trim()), {})
+  assert.ok(Date.now() - t0 < 2000, 'no hold without a board')
+}))
+
+test('agy StopHold ends and claims nothing once the person types and sends text into agy, so a later answer waits for the next turn', () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  const srv = await f.startStandInServer(null)
+  const pending = f.spawnAsync('StopHold', {}, { deadlineMs: 9000 })
+  await waitFor(() => srv.pingHolds.some(one => one !== undefined))
+  // Enter in agy queues the person's text behind the hold; agy logs it at once, naming no conversation.
+  f.logLine('HandleUserInput called with text: "synthetic text the person typed"')
+  const typedAt = Date.now()
+  await new Promise(done => setTimeout(done, 100))
+  srv.queueReply('msg-after-typing', 'Blue after typing')
+  const res = await pending
+  assert.equal(res.status, 0, res.stderr)
+  assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
+  assert.ok(Date.now() - typedAt < 3000, 'the hold ended soon after the person sent their text')
+  assert.equal(srv.storeState().messages.find(one => one.id === 'msg-after-typing').status, 'queued')
+  assert.ok(srv.mailboxTurnCalls.every(one => !one.hasMessage))
+  assert.equal(srv.pingEnds.filter(one => one === '1').length, 1)
+}))
+
+test('agy StopHold ends and claims nothing once the person presses Esc or sends their own text with alt+m', async () => {
+  for (const key of ['cancelInLog', 'sendNowInLog']) {
+    await fixture('antigravity-cli', async f => {
+      f.say('Blue or green?')
+      f.writeWaitingBlock()
+      const srv = await f.startStandInServer(null)
+      const pending = f.spawnAsync('StopHold', {}, { deadlineMs: 9000 })
+      await waitFor(() => srv.pingHolds.some(one => one !== undefined))
+      f[key]()
+      const keyAt = Date.now()
+      await new Promise(done => setTimeout(done, 100))
+      srv.queueReply(`msg-after-${key}`, 'Blue after the key')
+      const res = await pending
+      assert.equal(res.status, 0, res.stderr)
+      assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {}, key)
+      assert.ok(Date.now() - keyAt < 3000, `the hold ended soon after ${key}`)
+      assert.equal(srv.storeState().messages.find(one => one.id === `msg-after-${key}`).status, 'queued', key)
+      assert.equal(srv.pingEnds.filter(one => one === '1').length, 1, key)
+    })
+  }
+})
+
+test('agy StopHold ends and claims nothing once agy logs that it is shutting down', () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  const srv = await f.startStandInServer(null)
+  const pending = f.spawnAsync('StopHold', {}, { deadlineMs: 9000 })
+  await waitFor(() => srv.pingHolds.some(one => one !== undefined))
+  f.logLine('Got signal terminated, shutting down')
+  const quitAt = Date.now()
+  await new Promise(done => setTimeout(done, 100))
+  srv.queueReply('msg-after-quit', 'Blue after quit')
+  const res = await pending
+  assert.equal(res.status, 0, res.stderr)
+  assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
+  assert.ok(Date.now() - quitAt < 3000, 'the hold ended soon after agy began to quit')
+  assert.equal(srv.storeState().messages.find(one => one.id === 'msg-after-quit').status, 'queued')
+}))
+
+test('agy long hold: a write-ahead log that went or shrank reads as agy folding it into the database, any other change does not', () => {
+  assert.equal(delivery.isWalFold('10:1|50:2', '60:3|'), true)
+  assert.equal(delivery.isWalFold('10:1|50:2', '60:3|0:4'), true)
+  assert.equal(delivery.isWalFold('10:1|50:2', '10:1|80:5'), false)
+  assert.equal(delivery.isWalFold('10:1|50:2', '10:1|50:9'), false)
+  assert.equal(delivery.isWalFold('10:1|', '60:3|5:6'), false)
+  assert.equal(delivery.isWalFold('10:1|50:2', null), false)
+})
+
+test("agy StopHold watches on after agy folds the conversation's write-ahead log into its database, and hands over a later answer", () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  const srv = await f.startStandInServer(null)
+  const pending = f.spawnAsync('StopHold', {}, { deadlineMs: 9000 })
+  await waitFor(() => srv.pingHolds.some(one => one !== undefined))
+  // agy folds the log into the database with no key pressed: the database is written, the write-ahead log goes.
+  const conversations = join(f.home, '.gemini', 'antigravity-cli', 'conversations')
+  writeFileSync(join(conversations, `${session}.db`), 'synthetic database after the fold\n')
+  rmSync(join(conversations, `${session}.db-wal`), { force: true })
+  await new Promise(done => setTimeout(done, 1000))
+  srv.queueReply('msg-after-fold', 'Blue after the fold')
+  const res = await pending
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(JSON.parse(res.stdout.trim()).reason, /Blue after the fold/)
+}))
+
+test('agy StopHold does not start while text the person sent as the model wrote is still queued in agy, so their text runs first', () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  // The person sent text with Enter while the model still wrote; agy has not passed it on yet.
+  f.logLine(`Forwarding user message to conversation ${session} (items=1, media=0)`)
+  f.logLine('HandleUserInput called with text: "synthetic queued text"')
+  const srv = await f.startStandInServer(null)
+  const t0 = Date.now()
+  const res = await f.spawnAsync('StopHold', {}, { deadlineMs: 9000 })
+  assert.equal(res.status, 0, res.stderr)
+  assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
+  assert.ok(Date.now() - t0 < 3000, 'no hold over the queued text')
+  assert.ok(srv.pingHolds.every(one => one === undefined), 'the card never read now')
+}))
+
+test('agy StopHold starts once agy passed on everything the person sent', () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  f.logLine('HandleUserInput called with text: "synthetic prompt"')
+  f.logLine(`Forwarding user message to conversation ${session} (items=1, media=0)`)
+  f.logLine('HandleUserInput called with text: "synthetic text sent as the model wrote"')
+  f.logLine('Auto-flush: sending 1 queued input(s) (combinedLength=29, media=0, oneShotModel="")')
+  const srv = await f.startStandInServer(null)
+  const pending = f.spawnAsync('StopHold', {}, { deadlineMs: 9000 })
+  await waitFor(() => srv.pingHolds.some(one => one !== undefined))
+  srv.queueReply('msg-all-passed', 'Blue once all passed')
+  const res = await pending
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(JSON.parse(res.stdout.trim()).reason, /Blue once all passed/)
 }))
 
 test('agy hold does not start when no database of the conversation is found, so it cannot miss a stopped turn', () => fixture('antigravity-cli', async f => {
