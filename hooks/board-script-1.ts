@@ -11330,7 +11330,7 @@ export const LINES = [
 "    has: (text) => {",
 "      const config = readConfig(text);",
 "      if (config === null)",
-"        return hasOurHook(text);",
+"        return (ctx.codexCommands?.length ?? 0) > 0 || hasOurHook(text);",
 "      const owns = codexOwns(ctx);",
 "      return isRecord(config.hooks) && Object.values(config.hooks).some((list) => Array.isArray(list) && list.some((entry) => isRecord(entry) && Array.isArray(entry.hooks) ? entry.hooks.some((one) => owns(commandOf(one))) : owns(commandOf(entry))));",
 "    }",

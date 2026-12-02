@@ -8,6 +8,7 @@ import { codexFallbackCommand, managedFallback } from '../hooks/codex-fallback'
 import { hermesHome as defaultHermesHome } from '../hooks/hermes-home'
 import { sha256 } from '../hooks/sha256'
 import { hookWorker } from '../hooks/hook-safety'
+import { encodedCommandText } from '../hooks/local-agents'
 import { boardPromptHelper, boardRequestWords, deliveryRequestWords } from '../hooks/board-commands'
 
 const skillFolder = (file: string): string | null => /[\\/]SKILL\.md$/.test(file) ? file.replace(/[\\/][^\\/]*$/, '') : null
@@ -136,8 +137,9 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
   }
   // Only Hermes reads the old folder, to tell its hooks from a person's: the folder its config names.
   const hermesFolder = transaction.state.hermesProgress ?? transaction.state.connectedProgress
-  // Codex's worker commands are ours by this connector's record of what it wrote, not by their text (#1838).
-  const hookContext: ConnectContext = { home, sep, isWindows: isWin, script, inbox: inboxPath(path), codexHome, grokHome, hermesHome, openclawHome, opencodeHome, board, node: nodePath, antigravityNode, progress: path, previousProgress: hermesFolder, codexCommands: transaction.state.codexCommands, s: STRINGS[fileLang] }
+  // Codex's worker commands are ours by this connector's record of what it wrote, not by their text (#1838). The record
+  // holds every Codex home's commands, so a connect reads only the entry of the hooks.json it works on and never edits another's.
+  const hookContext: ConnectContext = { home, sep, isWindows: isWin, script, inbox: inboxPath(path), codexHome, grokHome, hermesHome, openclawHome, opencodeHome, board, node: nodePath, antigravityNode, progress: path, previousProgress: hermesFolder, codexCommands: transaction.state.codexCommands?.[codexSource], s: STRINGS[fileLang] }
   const hooks = agentHooks(hookContext)
   let hasCodexLanded = false
   const { managed: setupManaged, skillOnly: setupSkillOnly, held: setupHeld } = setupOwnership(hooks, home, sep, existsSync, readMaybe)
@@ -279,7 +281,10 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
       }
       const after = hook.edit(before, remove || (hook.agent === 'openclaw' && openclawOld !== null), previous)
       // Recorded before the file is written, so a connect stopped half way still knows which worker commands are its own.
-      if (!remove && hook.agent === 'codex' && hook.label !== '' && typeof after === 'string' && after !== before) transaction.state.codexCommands = [...new Set([...(transaction.state.codexCommands ?? []), ...codexWorkerCommands(hookContext)])].slice(-16)
+      if (!remove && hook.agent === 'codex' && hook.label !== '' && typeof after === 'string' && after !== before) {
+        const record = transaction.state.codexCommands ??= {}
+        record[codexSource] = [...new Set([...(record[codexSource] ?? []), ...codexWorkerCommands(hookContext)])].slice(-16)
+      }
       if ((hook.generated && exists && before === '') || after === COLLISION) {
         preserve(hook.file)
         mark(hook, 'failed')
@@ -357,14 +362,21 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
       else warn(`writeFailed:${activeFile}`, hook.label === '' ? { message: 'connectBoardFailed', args: [activeFile] } : { message: 'connectFailed', args: [hook.label, activeFile] })
     }
   }
-  // What this connect left in Codex's hooks.json: exactly the worker commands it would write now (an earlier connect's
-  // others came out with it), or none once ours are out. A hooks.json it could not change keeps the record as it was.
-  if ((remove || setupManaged.has('codex')) && !failedLabels.has('Codex')) delete transaction.state.codexCommands
-  else if (!remove && hasCodexLanded) {
-    const written = codexWorkerCommands(hookContext)
-    if (written.length > 0) transaction.state.codexCommands = written
-    else delete transaction.state.codexCommands
+  // What this connect left in this Codex home's hooks.json: exactly the worker commands it would write now (an earlier
+  // connect's others came out with it). Another home's entry is never touched. An entry goes only once the file is
+  // gone or reads as JSON with none of its commands in it: a file that could not be read or changed keeps it, so a
+  // later connect or removal still knows which workers are ours.
+  const records = transaction.state.codexCommands
+  const written = codexWorkerCommands(hookContext)
+  if (!remove && hasCodexLanded && written.length > 0) (transaction.state.codexCommands ??= {})[codexSource] = written
+  else if (records?.[codexSource] !== undefined) {
+    const known = new Set([...records[codexSource]!, ...written])
+    const holdsOne = (value: unknown): boolean => typeof value === 'string' ? known.has(value) : Array.isArray(value) ? value.some(holdsOne) : value !== null && typeof value === 'object' && Object.values(value).some(holdsOne)
+    let isGone = !existsSync(codexSource)
+    if (!isGone) try { isGone = !holdsOne(JSON.parse(readLocal(codexSource))) } catch {}
+    if (isGone) delete records[codexSource]
   }
+  if (transaction.state.codexCommands !== undefined && Object.keys(transaction.state.codexCommands).length === 0) delete transaction.state.codexCommands
   const codexCurrent = existsSync(codexSource) ? readMaybe(codexSource) : null
   const decision = codexApproval(observation, codexSource, codexCurrent === null ? null : sha256(codexCurrent), configHashViaTransaction(), transaction.state.codexApproval, transaction.state.setup?.codexTrusted === true && !found.isSeedStale, beforeHash, found.binary)
   let codexTrusted = decision.trusted
@@ -401,8 +413,21 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
   }
   if (remove) {
     // Keep both files while a hook that runs the worker could not be taken out.
-    if (failedLabels.has('Hermes Agent') || failedLabels.has('Codex')) canRemoveBoard = false
-    if (!failedLabels.has('Antigravity') && !failedLabels.has('Hermes Agent') && !failedLabels.has('Codex') && existsSync(worker)) sharedFile(worker, workerCode)
+    // So do both while a Codex hooks.json still holds a worker: one another Codex home keeps in its record, or a
+    // command naming this worker that no record owns (a person's own, or one written with a Node path the record lost).
+    // The text check only keeps files; it never makes a command ours.
+    const workerPaths = [worker, JSON.stringify(worker).slice(1, -1), worker.replace(/'/g, "''")].map(one => isWin ? one.toLowerCase() : one)
+    const namesWorker = (text: string): boolean => {
+      const texts = [text, ...[...text.matchAll(/-EncodedCommand\s+([A-Za-z0-9+/]+={0,2})/g)].flatMap(match => { try { return [encodedCommandText(match[1]!)] } catch { return [] } })]
+      return texts.some(one => workerPaths.some(path => (isWin ? one.toLowerCase() : one).includes(path)))
+    }
+    const isCodexLeft = Object.keys(transaction.state.codexCommands ?? {}).length > 0 || [codexSource, ...Object.keys(transaction.state.codexCommands ?? {})].some(file => {
+      if (!existsSync(file)) return false
+      const text = readMaybe(file)
+      return text === null || namesWorker(text)
+    })
+    if (failedLabels.has('Hermes Agent') || failedLabels.has('Codex') || isCodexLeft) canRemoveBoard = false
+    if (!failedLabels.has('Antigravity') && !failedLabels.has('Hermes Agent') && !failedLabels.has('Codex') && !isCodexLeft && existsSync(worker)) sharedFile(worker, workerCode)
     if (canRemoveBoard) sharedFile(board, boardCode, knownBoards)
     else if (existsSync(board)) warn(`boardRetained:${board}`, { message: 'connectBoardRetained', args: [board] })
   }

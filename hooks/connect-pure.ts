@@ -714,10 +714,11 @@ const codexHooks = (ctx: ConnectContext): Pick<AgentHook, 'edit' | 'has'> => {
         : codexWired(ctx).reduce((next, one) => withGroupedHook(next, one.event, one.commands, timeout(one.event), owns), config)
       return writeChanged(text, config, remove ? withoutOurHooks(config, owns) : add())
     },
-    // Read as data: a config that is not JSON falls back to the reporter's name in its text.
+    // Read as data: a config that is not JSON falls back to the reporter's name in its text, or, with workers recorded
+    // for this file, to true, so a removal still tries it, finds it unreadable and says so instead of skipping it.
     has: text => {
       const config = readConfig(text)
-      if (config === null) return hasOurHook(text)
+      if (config === null) return (ctx.codexCommands?.length ?? 0) > 0 || hasOurHook(text)
       const owns = codexOwns(ctx)
       return isRecord(config.hooks) && Object.values(config.hooks).some(list => Array.isArray(list) && list.some(entry => isRecord(entry) && Array.isArray(entry.hooks) ? entry.hooks.some(one => owns(commandOf(one))) : owns(commandOf(entry))))
     },
