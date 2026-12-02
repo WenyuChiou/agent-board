@@ -9445,6 +9445,7 @@ export const LINES = [
 "};",
 "var SURFACE_IDS = {",
 "  claude: \"Claude Code\",",
+"  claudeDesktop: \"Claude Desktop Code\",",
 "  codexProxy: \"Codex local proxy\",",
 "  codexSession: \"Codex owned session\",",
 "  codexDaemon: \"Codex daemon\",",

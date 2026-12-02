@@ -43,7 +43,8 @@ import type { ConfirmedTask, ConfirmRef } from './blocks'
 import { HISTORY_DAYS, historyDaysOf, settingsPath, sweepHistory } from './history'
 import { barStyleFrom, barStyleName, barStyleOf, DEFAULT_BAR_STYLE, withBarStyle } from './progress-bar'
 import type { BarStyle } from './progress-bar'
-import { withRunMark } from './runs'
+import { isCodeTabEnv, isShellChildEnv, readEntryPoint, readMarker, type SessionEnv, withRunMark } from './runs'
+import { SURFACE_IDS } from './messaging'
 import { ciFinished, GH_FIELDS, prFromGh } from './github'
 import {
   appendJournal,
@@ -1593,6 +1594,9 @@ const warningOf = (snap: { size: number; projects: readonly ProgressProject[]; t
 }
 
 let isInteractiveSession = true
+let hasDesktopSurface = false
+// Set at session.start for a run Claude Code started from one of its shells (`isShellChildEnv`).
+let isShellChild = false
 // A session that writes no block: a `claude -p` run (#501). The Claude desktop app's Code tab starts its sessions with
 // isInteractive: false too, but a person types into it, so its desktop surface makes it the person's session (#1833).
 let isRunSession = false
@@ -4374,8 +4378,17 @@ const readAddress = async ($: EngineInterface): Promise<BoardAddress | null> => 
   return parseAddress(await $.fs.read(file), key)
 }
 
+const receiverSurface = async ($: EngineInterface): Promise<string> => {
+  if (!hasDesktopSurface) {
+    const surfaces = await surfacesOf($)
+    if (surfaces?.includes('desktop') === true) hasDesktopSurface = true
+  }
+  return hasDesktopSurface ? SURFACE_IDS.claudeDesktop : SURFACE_IDS.claude
+}
+
 const makeReceiver = ($: EngineInterface): Receiver => createReceiver({
   session: () => $.session.id(),
+  surface: () => receiverSurface($),
   address: () => readAddress($),
   call: async (address, action, body) => {
     const asked = $.http.fetch(`${address.origin}/api/messages/${action}`, {
@@ -4394,6 +4407,16 @@ const makeReceiver = ($: EngineInterface): Receiver => createReceiver({
   save: state => update($, receiverState, () => state),
 })
 
+const ensureReceiver = ($: EngineInterface): void => {
+  if (receiver !== null) return
+  const own = makeReceiver($)
+  receiver = own
+  receiverTimer?.cancel()
+  receiverTimer = $.clock.every(RECEIVER_MS, () => {
+    own.tick().catch(() => undefined)
+  })
+}
+
 // A run whose surface list now says desktop is the Code tab's session (#1833). Checked at the start, at each poll and at
 // each turn's end, since the surface can show after session.start. A mirror still marked a run while the session is
 // not one (a reload keeps the held mirror, and the surface may show between turns) stops being a run and is written at
@@ -4402,28 +4425,57 @@ const makeReceiver = ($: EngineInterface): Receiver => createReceiver({
 // here could land after a turn summary's save and put back the mirror from before its question.
 const checkDesktopSurface = async ($: EngineInterface, surfaces?: readonly unknown[] | null): Promise<void> => {
   if (isRunSession) {
+    // A run Claude Code started from one of its shells stays a run, whatever its surfaces say (#1842).
+    if (isShellChild) return
     const list = surfaces === undefined ? await surfacesOf($) : surfaces
     if (list?.includes('desktop') !== true) return
     isRunSession = false
+    // The Code tab's session is the person's: it gets its own surface id and a receiver from here on (#1842).
+    hasDesktopSurface = true
+    isInteractiveSession = true
+    ensureReceiver($)
   }
   if ((await read($, mine))?.isRun !== true) return
   await update($, mine, one => one === null ? null : withRunMark(one, false))
   await queueWrite($)
 }
 
+// What the app and Claude Code put in this process's environment (`isCodeTabEnv`, `isShellChildEnv`); a read that fails
+// keeps a run a run.
+const sessionEnvOf = async ($: EngineInterface): Promise<SessionEnv> => {
+  const [entrypoint, claudeCode, childSession] = await Promise.all([
+    readEntryPoint(() => $.env.get('CLAUDE_CODE_ENTRYPOINT')),
+    readMarker(() => $.env.get('CLAUDECODE')),
+    readMarker(() => $.env.get('CLAUDE_CODE_CHILD_SESSION')),
+  ])
+  return { entrypoint, claudeCode, childSession }
+}
+
 export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     isInteractiveSession = e.isInteractive !== false
-    isRunSession = !isInteractiveSession && e.surface !== 'desktop'
+    hasDesktopSurface = isInteractiveSession && e.surface === 'desktop'
+    isRunSession = !isInteractiveSession
+    // A run counts as started from a shell until its environment says otherwise, so no surface check promotes it first.
+    isShellChild = isRunSession
     // Started before anything is awaited: a slow start must not cost the session its address.
     // Each tick looks for the page itself; none of it runs inside this hook's budget.
     receiver = null
-    if (isInteractiveSession) {
-      const own = makeReceiver($)
-      receiver = own
-      receiverTimer = $.clock.every(RECEIVER_MS, () => {
-        own.tick().catch(() => undefined)
-      })
+    receiverTimer?.cancel()
+    receiverTimer = null
+    if (isInteractiveSession) ensureReceiver($)
+    // A run is the desktop app's Code tab's own session when it starts on the desktop surface or the app's entry point
+    // marks it, unless Claude Code started it from one of its shells (#1842). Read before the mirror loads, so the tab's
+    // session is never held as a run.
+    if (isRunSession) {
+      const env = await sessionEnvOf($)
+      isShellChild = isShellChildEnv(env)
+      if (!isShellChild && (e.surface === 'desktop' || isCodeTabEnv(env))) {
+        hasDesktopSurface = true
+        isInteractiveSession = true
+        isRunSession = false
+        ensureReceiver($)
+      }
     }
     pendingCache = null
     progressChangedAt = null
@@ -4727,6 +4779,7 @@ export const register: Register = (on, options) => {
     nextTurnNotification = undefined
     const hasPendingBackgroundSave = pendingBackgroundSaves > 0
     if (hasBackgroundActivity) await backgroundChanges
+    if (!isInteractiveSession) await checkDesktopSurface($)
     let mirror = await read($, mine)
     if (mirror?.state === 'ended') {
       await saveMine($, one => ({ ...one, state: 'working' }))
@@ -4985,7 +5038,10 @@ export const register: Register = (on, options) => {
     // timer goes on and registers that id. Last, and bounded: this hook's time is short, and a
     // session that could not say goodbye is gone from the board when its lease ends.
     const isGoingOn = e.reason === 'clear' || e.reason === 'resume'
-    if (!isGoingOn) receiverTimer?.cancel()
+    if (!isGoingOn) {
+      receiverTimer?.cancel()
+      receiverTimer = null
+    }
     if (receiver !== null) await isDoneWithin($, receiver.end().catch(() => undefined), RECEIVER_END_MS)
     if (!isGoingOn) receiver = null
 
