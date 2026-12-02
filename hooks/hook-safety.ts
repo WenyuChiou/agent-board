@@ -407,6 +407,8 @@ const run = async () => {
   // OpenCode starts this worker from its own process, so the parent here is OpenCode: the board script puts it on the row,
   // and the board ends the row once that process is gone, whether or not OpenCode's exit reached the plugin (#1595).
   // Grok starts it in a shell: the board script's Stop hold ends once that shell is gone, as when Grok stops the hook (#1404).
+  // agy starts it through cmd on Windows (elsewhere directly or through a shell): its long Stop hold ends once that process or
+  // its parent, agy, is gone, as when agy is killed outright and logs nothing (#2045).
   // An environment variable, not a flag: a board script older than this worker ignores it instead of refusing the event.
   const childEnv = { ...process.env }
   delete childEnv.AGENT_BOARD_HOOK_PARENT
@@ -417,7 +419,7 @@ const run = async () => {
   if (!isReport && !isPlan && !isWait) childEnv.AGENT_BOARD_HOOK_QUEUE_ID = queueId = randomUUID()
   delete childEnv.${HOOK_ACCEPTS_ENV}
   if (!isReport && !isPlan) childEnv.${HOOK_ACCEPTS_ENV} = '1'
-  if ((agent === 'opencode' || agent === 'grok') && Number.isSafeInteger(process.ppid) && process.ppid > 1) childEnv.AGENT_BOARD_HOOK_PARENT = String(process.ppid)
+  if ((agent === 'opencode' || agent === 'grok' || agent === 'antigravity') && Number.isSafeInteger(process.ppid) && process.ppid > 1) childEnv.AGENT_BOARD_HOOK_PARENT = String(process.ppid)
   const result = spawnSync(process.execPath, [${JSON.stringify(script)}, ...childArgs], {
     input: JSON.stringify(payload), encoding: 'utf8', windowsHide: true, env: childEnv,
     timeout: remaining, killSignal: 'SIGKILL', maxBuffer: 1048576,

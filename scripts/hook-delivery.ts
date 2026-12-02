@@ -637,10 +637,12 @@ export const deliverAntigravityStopWait = async (
   // Ctrl+C, and alt+m altogether.
   let turnMark = antigravityConversationMark(raw.transcriptPath, home, session)
   if (turnMark === null || logWatch === null) return false
-  // Once seen, a taken turn stays taken.
+  // Once seen, a taken turn stays taken. agy's processes the long hold watches, below; none for the 30 s hold.
+  let agyPids: number[] = []
   let isTaken = false
   const isTurnGone = (): boolean => {
     if (isTaken) return true
+    if (!agyPids.every(isAlive)) return isTaken = true
     const lw = logWatch()
     const mark = antigravityConversationMark(raw.transcriptPath, home, session)
     if (lw !== false) return isTaken = true
@@ -654,6 +656,17 @@ export const deliverAntigravityStopWait = async (
   if (isTurnGone()) return false
   // Text the person sent while the model still wrote waits in agy until this hook ends, so the long hold does not start over it.
   if (isLong && antigravityLogHasQueuedInput(raw.transcriptPath, home, session) !== false) return false
+  // agy killed outright (Task Manager, a crash) logs nothing, while the hook worker it started goes on, so the long hold also
+  // watches agy's processes: the one the worker names (on Windows the cmd agy ran it through) and that one's parent, started no
+  // later. The hold ends, claiming nothing, once either is gone. Without both read, it does not hold.
+  if (isLong) {
+    const parent = Number(process.env.AGENT_BOARD_HOOK_PARENT)
+    if (!Number.isSafeInteger(parent) || parent <= 1) return false
+    const row = shellRow(parent)
+    if (row === null || !(row.ppid > 1) || row.started === null || row.parentStarted === null || row.parentStarted > row.started) return false
+    agyPids = [parent, row.ppid]
+    if (!agyPids.every(isAlive)) return false
+  }
   // The hold tells the board it is looking (#2045) only once a page was seen, so a hold that is about to end never makes the board read `now`.
   const holdId = mailboxId('antigravity', session)
   let hasStarted = false
