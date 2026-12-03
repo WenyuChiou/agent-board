@@ -3,7 +3,7 @@
 //
 // The folder that holds progress.md is watched, not the file: a writer that replaces the file (a temporary
 // file renamed over it) would leave a watch on the old file deaf. Only names that start with progress.md's
-// stem count there (progress.md, its temporary files, the inbox folder appearing). The inbox folder gets a
+// stem count there (progress.md, its companion files, the inbox folder appearing). The inbox folder gets a
 // watch of its own once it exists. On Windows fs.watch can report no file name: that counts as a change.
 //
 // A watch that cannot be set up, or that stops with an error (its folder removed, the system out of
@@ -18,16 +18,18 @@ export type WatchFn = (path: string, listener: (event: string, name: string | Bu
 
 export type BoardWatch = { isWatching: () => boolean; probe: () => void; close: () => void }
 
-export const watchBoard = ({ progress, inbox, onChange, onFail, watch = fsWatch }: {
+export const watchBoard = ({ progress, inbox, onChange, onFail, isOwn, watch = fsWatch }: {
   progress: string
   inbox: string
   onChange: () => void
   // Called once, when the watch stops working; the caller falls back to its timer.
   onFail: () => void
+  isOwn?: (name: string) => boolean
   watch?: WatchFn
 }): BoardWatch => {
   const folder = dirname(progress)
   const stem = basename(progress, extname(progress))
+  const progressName = basename(progress)
   const inboxName = basename(inbox)
   const watchers: FSWatcher[] = []
   let inboxWatcher: FSWatcher | null = null
@@ -71,6 +73,12 @@ export const watchBoard = ({ progress, inbox, onChange, onFail, watch = fsWatch 
     open(folder, name => {
       // The inbox folder keeps its own name whatever progress.md is called (a custom --progress-file).
       if (name !== null && !name.startsWith(stem) && name !== inboxName) return
+      if (name !== null && name !== progressName && name !== inboxName) {
+        // A temporary or lock file changes nothing a page shows: the rename that puts a copy in place names the
+        // real file. A companion file the server just wrote for its own read is not news either (#2067); the
+        // same name changed by another writer still is, so it is told apart by its stamp, not by its name.
+        if (/\.board-tmp$|\.tmp$|\.tmp-.+-\d+$|\.agent-board-lock/.test(name) || isOwn?.(name)) return
+      }
       if (name === null || name === inboxName) armInbox()
       onChange()
     })
