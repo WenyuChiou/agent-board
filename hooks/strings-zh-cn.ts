@@ -758,6 +758,7 @@ export const ZH_CN: Strings = {
 
   // The board other agents show (the standalone script and each agent's board command)
   boardOpenPage: '打开看板网页',
+  boardPageOpening: '正在打开 Agent Board...',
   boardPageWindowOpened: '已在浏览器打开 Agent Board。',
   boardPageLink: (url: string): string => url,
   boardPageAlreadyOpen: 'Agent Board 已在浏览器开着。',

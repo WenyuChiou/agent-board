@@ -5202,6 +5202,19 @@ const PAGE_SCRIPT = String.raw`
       lostResults.push(card);
     });
   }
+  // A board command brings this window forward (#2141): the board's mark sits in the title for a moment, so the command
+  // finds this window and not another board's. It goes when the window comes forward, or after 10 s.
+  var frontShown = '';
+  function showFront(mark) {
+    if (typeof mark !== 'string' || mark === frontShown) return;
+    frontShown = mark;
+    var marked = document.title + ' ' + mark;
+    var base = document.title;
+    document.title = marked;
+    var restore = function () { if (document.title === marked) document.title = base; };
+    setTimeout(restore, 10000);
+    if (typeof window.addEventListener === 'function') window.addEventListener('focus', restore, { once: true });
+  }
   // isNow: the answer is wanted at once (a tab coming back), not when the board next changes.
   function refresh(isNow) {
     if (isClosed) return;
@@ -5255,6 +5268,8 @@ const PAGE_SCRIPT = String.raw`
           board.insertAdjacentElement('afterend', presence);
         }
       }
+      // After any render, which sets the title.
+      if (data.front) showFront(data.front);
       // The world on this refresh is the one the return is compared with.
       maybeShowAway();
       // A reply runs in the background; its answer comes with the board once the agent is done.
