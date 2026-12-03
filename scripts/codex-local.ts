@@ -1163,7 +1163,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       const status = flag('--state') ?? payload.state
       if (mode === '--agent-status' && !['working', 'waiting', 'ended'].includes(String(status))) throw new Error('INVALID_STATE')
       const event = agent === 'antigravity' && mode === '--agent-status' ? flag('--event') : undefined
-      if (event !== undefined && (event === 'StopWait' ? 'waiting' : statusEvents.antigravity?.[event]) !== status) throw new Error('INVALID_EVENT_STATE')
+      if (event !== undefined && (event === 'StopWait' || event === 'StopHold' ? 'waiting' : statusEvents.antigravity?.[event]) !== status) throw new Error('INVALID_EVENT_STATE')
       // Classify before Cursor's adapter drops prompt text; retain lifecycle
       // ordering without treating a board lookup as an answer to the question.
       const isPromptLike = isPromptEvent(raw) || raw.prompt_submitted === true
@@ -1650,10 +1650,10 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         atomic(offsetFile, `${JSON.stringify({ version: 1, file: resolve(path as string), offset: read.end })}\n`, checkDeadline)
       } catch {}
     }
-    if (mode === '--agent-status' && agent === 'antigravity' && current?.event === 'StopWait') {
+    if (mode === '--agent-status' && agent === 'antigravity' && (current?.event === 'StopWait' || current?.event === 'StopHold')) {
       const delivered = await deliverAntigravityStopWait({
         session: current.session, raw, progress, home, root, hookDeadline, s, workerAccepts, hash, readLocal, atomic, checkDeadline,
-      })
+      }, current.event === 'StopHold')
       if (!delivered) output({})
       return true
     }

@@ -191,6 +191,11 @@ export const readQueuedMessaging = (directory: string, now: number) => {
   } catch { return undefined }
 }
 
+// Any schema or field validation failure in parseMessageStore means a damaged store rather than bad caller input (#2124).
+const parseStored = (text: string, now: number): MessageState => {
+  try { return parseMessageStore(text, now) } catch { throw new Error('INVALID_MESSAGE_STORE') }
+}
+
 // The board's own verdict on its messages file as it is on disk now (#1366): read as readQueuedMessaging reads it, without a
 // lock and without writing, and checked by parseMessageStore, as every call that opens the store checks it. mark is the
 // sha256 of the text it accepted; null when nothing is at the folder or the folder holds no file. A folder or a file it would
@@ -204,7 +209,7 @@ export const checkStoreFile = (directory: string, now: number): { mark: string |
   const found = readSettings(join(root, 'messages.json'))
   if (found.kind === 'missing') return { mark: null }
   if (found.kind !== 'ok') throw new Error('UNSAFE_MESSAGE_FILE')
-  try { parseMessageStore(found.text, now) } catch { throw new Error('INVALID_MESSAGE_STORE') }
+  parseStored(found.text, now)
   return { mark: createHash('sha256').update(found.text, 'utf8').digest('hex') }
 }
 
@@ -266,11 +271,24 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
   // The last time the Antigravity sidecar polled (#1396): kept in memory only, since a poll is a sign of life, not a change.
   let sidecarSeen = Number.NEGATIVE_INFINITY
   const isSidecarOn = (now: number): boolean => now - sidecarSeen <= SIDECAR_ALIVE_MS
-  // The last look of each agy TUI turn-end hold at the board, by its session's mailbox id (#2045): memory only, like the sidecar's poll.
-  const holdSeen = new Map<string, number>()
+  // At most this many holds of one session are kept: a hold's runs end within seconds of each other (#2045).
+  const HOLD_RUNS = 4
+  // The last look of each agy TUI turn-end hold at the board, by its session's mailbox id and the hook's own run (#2045):
+  // memory only, like the sidecar's poll. Two holds of one session can be alive for a moment (Esc, then a fast new turn), so
+  // the old one's end word ends only its own run. `isLong`: a hold that ends when the person types in agy (`StopHold`); the
+  // 30 s `StopWait` lets typed text wait. A session's newest look says which it is.
+  const holdSeen = new Map<string, Map<string, { seen: number; isLong: boolean }>>()
   const holdsOn = (now: number): string[] => {
-    for (const [id, seen] of holdSeen) if (now - seen > HOLD_ALIVE_MS) holdSeen.delete(id)
+    for (const [id, runs] of holdSeen) {
+      for (const [run, one] of runs) if (now - one.seen > HOLD_ALIVE_MS) runs.delete(run)
+      if (runs.size === 0) holdSeen.delete(id)
+    }
     return [...holdSeen.keys()]
+  }
+  const newestHold = (id: string): { seen: number; isLong: boolean } | undefined => {
+    let newest: { seen: number; isLong: boolean } | undefined
+    for (const one of holdSeen.get(id)?.values() ?? []) if (newest === undefined || one.seen >= newest.seen) newest = one
+    return newest
   }
   // Every write is pruned first, so the file never holds more than the two caps allow.
   const save = (changed: MessageState, now: number): void => {
@@ -299,7 +317,7 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
     }
     if (existsSync(file)) {
       if (!lstatSync(file).isFile() || lstatSync(file).isSymbolicLink()) throw new Error('UNSAFE_MESSAGE_FILE')
-      state = parseMessageStore(readFileSync(file, 'utf8'), Date.now())
+      state = parseStored(readFileSync(file, 'utf8'), Date.now())
       // Before a mailbox that ran out refuses what it held: a message a hook was handed reads Unsure, not undelivered (#1407).
       state = restartMessages(state, Date.now())
       state = expireMailboxes(state, Date.now())
@@ -358,18 +376,31 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
     markPublished: (): void => { isPublished = true },
     // What the connection's last poll said holds it (#1511), so the page server can wake open board requests when it changes.
     // A look from a hold: only a live agy TUI mailbox of this board counts, so a malformed id or any other mailbox changes nothing.
-    holdLook: (id: unknown, now: number): boolean => {
+    // `run`: the hook's own hold ('' from a hook that names none); a session keeps at most HOLD_RUNS of them, the newest.
+    holdLook: (id: unknown, now: number, isLong = false, run = ''): boolean => {
       if (typeof id !== 'string' || !isMailboxTarget(id) || !state.mailboxes?.some(one => one.id === id && one.agent === 'antigravity' && one.surface === SURFACE_IDS.antigravityTui && one.expires > now)) return false
-      holdSeen.set(id, now)
+      const runs = holdSeen.get(id) ?? new Map<string, { seen: number; isLong: boolean }>()
+      runs.delete(run)
+      while (runs.size >= HOLD_RUNS) runs.delete(runs.keys().next().value as string)
+      runs.set(run, { seen: now, isLong })
+      holdSeen.set(id, runs)
       return true
     },
-    // A hold that says it ended: its session reads `nextTurn` again at once.
-    holdEnd: (id: unknown): boolean => typeof id === 'string' && holdSeen.delete(id),
+    // A hold that says it ended: its session reads `nextTurn` again at once, unless a newer hold of the session still looks.
+    holdEnd: (id: unknown, run = ''): boolean => {
+      if (typeof id !== 'string') return false
+      const runs = holdSeen.get(id)
+      if (runs === undefined || !runs.delete(run)) return false
+      if (runs.size === 0) holdSeen.delete(id)
+      return true
+    },
     // When a live hold stops reading `now` unless it looks again, or null when it is not live; a hold past its time is forgotten.
     holdUntil: (id: string, now: number): number | null => {
-      const seen = holdsOn(now).includes(id) ? holdSeen.get(id) : undefined
+      const seen = holdsOn(now).includes(id) ? newestHold(id)?.seen : undefined
       return seen === undefined ? null : seen + HOLD_ALIVE_MS
     },
+    // Whether a session's live hold is the long one, as its newest look says: the card's text changes with it (#2045).
+    holdIsLong: (id: string, now: number): boolean => holdsOn(now).includes(id) && newestHold(id)?.isLong === true,
     holdReasonOf: (id: unknown): HoldReason | undefined => typeof id === 'string' ? connections.get(id)?.reason : undefined,
     close: (): void => {
       if (isClosed) return
@@ -390,7 +421,7 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
       expire(now)
       for (const [id, one] of expectations) expectations.set(id, observeSession(one, reports, now))
       return {
-        enabled: true, mailboxes: state.mailboxes ?? [], connections: offered().map(({ secret: _secret, keepsQueued: _keepsQueued, marksStart: _marksStart, ...one }) => one), messages: shownMessages(state, isSidecarOn(now), isSidecarOn(now) && gate?.turnsOfSession !== undefined ? heldWakes(state, now, gate.turnsOfSession) : undefined), sidecar: isSidecarOn(now), holds: holdsOn(now),
+        enabled: true, mailboxes: state.mailboxes ?? [], connections: offered().map(({ secret: _secret, keepsQueued: _keepsQueued, marksStart: _marksStart, ...one }) => one), messages: shownMessages(state, isSidecarOn(now), isSidecarOn(now) && gate?.turnsOfSession !== undefined ? heldWakes(state, now, gate.turnsOfSession) : undefined), sidecar: isSidecarOn(now), holds: holdsOn(now), longHolds: holdsOn(now).filter(id => newestHold(id)?.isLong === true),
         sessions: [
           ...[...expectations.values()].map(one => ({
             id: one.id, agent: one.agent, session: one.session, surface: one.surface,
@@ -754,7 +785,7 @@ const mailboxAccess = (directory: string, budget: number, storeBudget = budget, 
           throw new Error('BOARD_NOT_RUNNING')
         }
         if (existsSync(file) && (!lstatSync(file).isFile() || lstatSync(file).isSymbolicLink())) throw new Error('UNSAFE_MESSAGE_FILE')
-        let state = existsSync(file) ? parseMessageStore(readFileSync(file, 'utf8'), now) : { messages: [] }
+        let state = existsSync(file) ? parseStored(readFileSync(file, 'utf8'), now) : { messages: [] }
         const next = mailboxAction(state, action, body, now)
         state = next.state
         // A recheck that fails on a damaged claim is a store error; any other failure defers,

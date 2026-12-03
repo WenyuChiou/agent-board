@@ -44,8 +44,9 @@ type ShownMessage = Omit<Message, 'nonce' | 'hash' | 'wake' | 'wakeError'> & { i
 // shown: the card's one status line, from hooks/message-status.ts (#1843); none for a message taken back after it was handed out.
 type Receipt = Pick<Message, 'id' | 'status' | 'reply' | 'error' | 'text' | 'hasAccepted' | 'line'> & { when: string; isMailbox: boolean; isSurfaceLost?: true; isAfterAppQuit?: true; wake?: ShownMessage['wake']; shown?: { state: StatusState; line: string; tone: StatusTone } }
 // sidecar: whether the Antigravity sidecar polls the board now (#1396).
-// holds: the mailboxes of the agy TUI turn-end holds that are looking at the board now (#2045).
-type Messaging = { connections: readonly Connection[]; mailboxes?: readonly Connection[]; surfaces?: { connections: readonly Connection[]; mailboxes: readonly Connection[] }; messages: readonly ShownMessage[]; sidecar?: boolean; holds?: readonly string[] }
+// holds: the mailboxes of the agy TUI turn-end holds that are looking at the board now (#2045); longHolds: those of them that end
+// when the person types in agy (`StopHold`).
+type Messaging = { connections: readonly Connection[]; mailboxes?: readonly Connection[]; surfaces?: { connections: readonly Connection[]; mailboxes: readonly Connection[] }; messages: readonly ShownMessage[]; sidecar?: boolean; holds?: readonly string[]; longHolds?: readonly string[] }
 
 const liveTarget = (agent: string, session: string | undefined, connections: readonly Connection[]): Connection | undefined => {
   const matches = session === undefined ? [] : connections.filter(one => address(one.agent, one.session) === address(agent || 'claude', session))
@@ -122,7 +123,7 @@ const holdText = (hold: HoldReason, s: Strings): string => hold === 'busy' ? s.s
 // the record has not shown live also says only Copy is offered.
 // hold: why the card's receiver says it holds messages (#1511). It names that instead of when a message goes in, on a live
 // route whose line is only a time (now, afterWait); a line that asks for something (step end, next turn, reopen) keeps its words.
-export const routeText = (line: RouteLine, canSend: boolean, agent: string, s: Strings, state: RowState = 'idle', reason?: Exclude<SendDecision, { canSend: true }>['reason'], surface?: string, hold?: HoldReason): string => {
+export const routeText = (line: RouteLine, canSend: boolean, agent: string, s: Strings, state: RowState = 'idle', reason?: Exclude<SendDecision, { canSend: true }>['reason'], surface?: string, hold?: HoldReason, isLongHold = false): string => {
   if (reason === 'STATE_UNKNOWN') return s.serveLineStateUnknown
   if (reason === 'SHADOWED') return s.serveLineShadowed
   if (reason === 'TURN_RUNNING') return s.serveSendBusy
@@ -135,6 +136,9 @@ export const routeText = (line: RouteLine, canSend: boolean, agent: string, s: S
   // The Antigravity app has no "send only if idle": a wake the board hands out just as the person starts a turn may
   // land in that turn, a window the owner accepted on 2026-11-18 on the condition that the card says so (#1396).
   const idleNow = agent === 'antigravity' ? `${s.serveLineNow} ${s.agyMayJoin}` : s.serveLineNow
+  // `now` on the agy TUI comes only from its turn-end hold (#2045); the long one ends when the person types in agy, while the 30 s
+  // one of an older config lets typed text wait, so only the long one says so.
+  if (line === 'now' && canSend && isLongHold && agent === 'antigravity' && surface === SURFACE_IDS.antigravityTui) return s.agyHoldWaiting
   const text = line === 'now' ? (isClaudeAgent(agent) ? s.claudeSendNow : state === 'working' ? s.serveLineNowWorking : idleNow)
     : line === 'afterWait' ? s.serveLineSoon
     : line === 'stepEnd' ? (isClaudeAgent(agent) ? s.claudeSendWorking : s.serveLineStepEnd)
@@ -677,7 +681,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
       const connection = route?.canSend === true ? found : undefined
       const mode = connection ? (connection.scope === 'mailbox' ? 'mailbox' : 'connected') : found ? 'none' : isContested || !allowResume && baseMode === 'send' ? 'open' : baseMode
       const send = onLan(mode)
-      const lineOf = found !== undefined && route !== undefined ? { line: route.line, canSend: route.canSend, lineText: routeText(route.line, route.canSend, ask.agent, s, askState, route.canSend ? undefined : route.reason, found.surface, found.reason) }
+      const lineOf = found !== undefined && route !== undefined ? { line: route.line, canSend: route.canSend, lineText: routeText(route.line, route.canSend, ask.agent, s, askState, route.canSend ? undefined : route.reason, found.surface, found.reason, messaging?.longHolds?.includes(found.id) === true) }
         : send === 'send' ? { line: 'reopen' as const, canSend: true, lineText: routeText('reopen', true, ask.agent, s) } : { line: 'none' as const, canSend: false, lineText: '' }
       // A phone on the local network gets the id, but neither the command nor its folder.
       const hint = replyHint(ask, s, !isLan, true)
@@ -749,7 +753,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
       const connection = route?.canSend === true ? found : undefined
       const mode = connection ? (connection.scope === 'mailbox' ? 'mailbox' : 'connected') : found ? 'none' : isContested || !allowResume && baseMode === 'send' ? 'open' : baseMode
       const send = onLan(mode)
-      const lineOf = found !== undefined && route !== undefined ? { line: route.line, canSend: route.canSend, lineText: routeText(route.line, route.canSend, row.agent, s, state, route.canSend ? undefined : route.reason, found.surface, found.reason) }
+      const lineOf = found !== undefined && route !== undefined ? { line: route.line, canSend: route.canSend, lineText: routeText(route.line, route.canSend, row.agent, s, state, route.canSend ? undefined : route.reason, found.surface, found.reason, messaging?.longHolds?.includes(found.id) === true) }
         : send === 'send' ? { line: 'reopen' as const, canSend: true, lineText: routeText('reopen', true, row.agent, s) } : { line: 'none' as const, canSend: false, lineText: isLan && allowResume && baseMode === 'send' ? '' : codexResumeHint(row.agent, state, s) }
       // A Claude session still at work that this board cannot reach: its card says so and copies.
       const isOpenClaude = !isLan && send === 'claude' && row.auto !== 'ended'

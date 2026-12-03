@@ -3503,6 +3503,63 @@ test('a temp file left by a hub killed while saving is gone once the next hub st
   } finally { store?.close(); rmSync(dir, { recursive: true, force: true }) }
 })
 
+const acceptedMailboxFixture = (dir, now = Date.now()) => {
+  const store = createMessaging(dir)
+  try {
+    const target = mailboxId('codex', 'alpha')
+    store.act('mailbox-turn', { agent: 'codex', session: 'alpha', surface: 'CLI', ref: '000000000001' }, now)
+    store.act('send', { ...input, id: 'AB-VALID-1', target, turn: 'session' }, now)
+    const msg = store.act('mailbox-turn', { agent: 'codex', session: 'alpha', surface: 'CLI', ref: 'abcdef123456' }, now).message
+    store.act('mailbox-accept', { agent: 'codex', session: 'alpha', id: msg.id, nonce: msg.nonce }, now)
+    return { msg, saved: JSON.parse(readFileSync(join(dir, 'messages.json'), 'utf8')) }
+  } finally { store.close() }
+}
+
+test('a valid mailbox ACK next to a stored record with a bad id answers INVALID_MESSAGE_STORE and saves once repaired (#2124)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-damaged-id-'))
+  try {
+    const now = Date.now()
+    const { msg, saved } = acceptedMailboxFixture(dir, now)
+    const bad = { ...saved.messages[0], id: '../bad-id' }
+    writeFileSync(join(dir, 'messages.json'), JSON.stringify({ ...saved, messages: [saved.messages[0], bad] }))
+    await assert.rejects(() => hookMailbox(dir, 2000).ack('codex', 'alpha', msg.id, msg.nonce, `ACK ${msg.nonce}`, now), /^Error: INVALID_MESSAGE_STORE$/)
+    writeFileSync(join(dir, 'messages.json'), JSON.stringify({ ...saved, messages: [saved.messages[0], { ...bad, id: 'AB-UNRELATED-1' }] }))
+    await hookMailbox(dir, 2000).ack('codex', 'alpha', msg.id, msg.nonce, `ACK ${msg.nonce}`, now)
+    const after = parseMessageStore(readFileSync(join(dir, 'messages.json'), 'utf8'), now)
+    assert.equal(after.messages.find(one => one.id === msg.id)?.status, 'acknowledged')
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('a mailbox call over a stored record with bad text answers INVALID_MESSAGE_STORE while bad request fields keep INVALID_ID and INVALID_TEXT (#2124)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-damaged-text-'))
+  try {
+    const now = Date.now()
+    const { msg, saved } = acceptedMailboxFixture(dir, now)
+    const badText = { ...saved.messages[0], id: 'AB-UNRELATED-2', status: 'queued', text: '' }
+    writeFileSync(join(dir, 'messages.json'), JSON.stringify({ ...saved, messages: [saved.messages[0], badText] }))
+    await assert.rejects(() => hookMailbox(dir, 2000).ack('codex', 'alpha', msg.id, msg.nonce, `ACK ${msg.nonce}`, now), /^Error: INVALID_MESSAGE_STORE$/)
+    writeFileSync(join(dir, 'messages.json'), JSON.stringify(saved))
+    await assert.rejects(() => hookMailbox(dir, 2000).ack('codex', 'alpha', '../bad', msg.nonce, `ACK ${msg.nonce}`, now), /^Error: INVALID_ID$/)
+    await assert.rejects(() => hookMailbox(dir, 2000).turnOrThrow('codex', 'alpha', '', now), /^Error: INVALID_TEXT$/)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('hub startup over a stored record with a bad id or text throws INVALID_MESSAGE_STORE and releases the lock (#2124)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-damaged-hub-'))
+  let hub
+  try {
+    const now = Date.now()
+    const { saved } = acceptedMailboxFixture(dir, now)
+    writeFileSync(join(dir, 'messages.json'), JSON.stringify({ ...saved, messages: [{ ...saved.messages[0], id: '../bad-id' }] }))
+    assert.throws(() => createMessaging(dir), /^Error: INVALID_MESSAGE_STORE$/)
+    writeFileSync(join(dir, 'messages.json'), JSON.stringify({ ...saved, messages: [{ ...saved.messages[0], status: 'queued', text: '' }] }))
+    assert.throws(() => createMessaging(dir), /^Error: INVALID_MESSAGE_STORE$/)
+    writeFileSync(join(dir, 'messages.json'), JSON.stringify({ version: 2, messages: [] }))
+    hub = createMessaging(dir)
+    assert.equal(hub.snapshot(now).enabled, true)
+  } finally { hub?.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+
 test('a temp file an earlier save could not remove does not block the saves after it', () => {
   const dir = mkdtempSync(join(tmpdir(), 'board-message-stuck-temp-'))
   let store
@@ -10515,10 +10572,10 @@ test('a route recorded for one surface is not offered on another, and the matrix
   assert.equal(routeOf(RECEIVER_ROUTES, 'codex', 'mailbox', 'working', 'CLI').canSend, true)
   assert.equal(routeOf(RECEIVER_ROUTES, 'codex', 'mailbox', 'idle', 'TUI').canSend, false)
   assert.equal(routeOf(RECEIVER_ROUTES, 'codex', 'mailbox', 'working', 'TUI').canSend, false)
-  // The agy TUI note ran the interactive TUI with the session idle; the desktop app note ran the app idle and
-  // working, and the app reads as IDE. The headless `agy` note is no record for any surface.
+  // The agy TUI notes ran the interactive TUI with the session idle (#826) and working (#365); the desktop app note
+  // ran the app idle and working, and the app reads as IDE. The headless `agy` note is no record for any surface.
   assert.equal(routeOf(RECEIVER_ROUTES, 'antigravity', 'mailbox', 'idle', 'agy TUI').canSend, true)
-  assert.equal(routeOf(RECEIVER_ROUTES, 'antigravity', 'mailbox', 'working', 'agy TUI').canSend, false)
+  assert.equal(routeOf(RECEIVER_ROUTES, 'antigravity', 'mailbox', 'working', 'agy TUI').canSend, true)
   assert.equal(routeOf(RECEIVER_ROUTES, 'antigravity', 'mailbox', 'idle', 'IDE').canSend, true)
   assert.equal(routeOf(RECEIVER_ROUTES, 'antigravity', 'mailbox', 'working', 'IDE').canSend, true)
   assert.equal(routeOf(RECEIVER_ROUTES, 'antigravity', 'mailbox', 'ended', 'IDE').canSend, false)
@@ -10545,11 +10602,15 @@ test('a route recorded for one surface is not offered on another, and the matrix
   assert.equal(routeOf(surfaceOnly, 'alpha', 'mailbox', 'idle', 'CLI').canSend, true)
   assert.equal(routeOf(surfaceOnly, 'alpha', 'mailbox', 'idle', 'Web').canSend, false)
   assert.equal(isReceiverRoutes(surfaceOnly), true)
-  // agy TUI's idle route cites the TUI's own note; the app's note covers IDE.
-  const agyIdle = RECEIVER_ROUTES.find(one => one.agent === 'antigravity' && one.kind === 'mailbox').routes.idle
+  // agy TUI's idle and working routes cite the TUI's own notes; the app's note covers IDE.
+  const agyRoutes = RECEIVER_ROUTES.find(one => one.agent === 'antigravity' && one.kind === 'mailbox').routes
+  const agyIdle = agyRoutes.idle
+  const agyWorking = agyRoutes.working
   assert.equal(routeRecord(agyIdle, 'agy TUI'), 'docs/validation/2026-11-12-antigravity-tui-mailbox-live.md')
   assert.equal(routeRecord(agyIdle, 'IDE'), 'docs/validation/2026-11-13-antigravity-app-mailbox-live.md')
   assert.equal(routeRecord(agyIdle, 'constructor'), 'docs/validation/2026-11-13-antigravity-app-mailbox-live.md')
+  assert.equal(routeRecord(agyWorking, 'agy TUI'), 'docs/validation/2026-12-02-antigravity-agy-working-mailbox-live.md')
+  assert.equal(routeRecord(agyWorking, 'IDE'), 'docs/validation/2026-11-13-antigravity-app-mailbox-live.md')
   const { readReceiverRecords, renderMatrix } = await import('../scripts/messaging-matrix.mjs')
   const root = join(import.meta.dirname, '..')
   const rows = renderMatrix(await readReceiverRecords(root), 'docs/MESSAGING.md', root).split('\n')
@@ -10560,17 +10621,18 @@ test('a route recorded for one surface is not offered on another, and the matrix
   assert.ok(rowOf('DeepSeek Harness', 'Web').includes('2026-11-08-deepseek-harness-live.md'))
   assert.ok(!rowOf('DeepSeek Harness', 'TUI').includes('2026-11-08-deepseek-harness-live.md'))
   assert.ok(rowOf('Codex', 'CLI').includes('2026-11-12-codex-cli-mailbox-live.md'))
-  // Each Antigravity row cites the note that ran its own surface: the TUI's idle cell its own note, the app's
-  // cells the app note, and the editor, which has no run of its own, the route's note.
+  // Each Antigravity row cites the note that ran its own surface: the TUI's idle and working cells their own notes,
+  // the app's cells the app note, and the editor, which has no run of its own, the route's note.
   const cells = row => row.split(' | ')
   const agyMailbox = rowOf('Antigravity', 'agy TUI', 'hook-mailbox-antigravity.ts')
   assert.match(cells(agyMailbox)[4], /Verified/)
   assert.match(cells(agyMailbox)[7], /2026-11-12-antigravity-tui-mailbox-live\.md/)
-  assert.match(cells(agyMailbox)[8], /no live note/)
-  // The agy TUI turn-end hold (#2045) has its own row: idle reads now, cited to the Stop route's own note.
+  assert.match(cells(agyMailbox)[8], /2026-12-02-antigravity-agy-working-mailbox-live\.md/)
+  // The agy TUI turn-end hold (#2045) has its own row: idle reads now (Stop route note) and working mirrors the mailbox's note (#365).
   const agyHold = rowOf('Antigravity', 'agy TUI', 'hold-antigravity.ts')
   assert.match(cells(agyHold)[4], /Verified/)
   assert.match(cells(agyHold)[7], /^now · .*2026-11-26-antigravity-agy-stop-route-live\.md/)
+  assert.match(cells(agyHold)[8], /^nextTurn · .*2026-12-02-antigravity-agy-working-mailbox-live\.md/)
   assert.match(cells(rowOf('Antigravity', '2.0 Desktop App'))[4], /Verified/)
   assert.match(cells(rowOf('Antigravity', '2.0 Desktop App'))[7], /2026-11-13-antigravity-app-mailbox-live\.md/)
   assert.match(cells(rowOf('Antigravity', '2.0 Desktop App'))[8], /2026-11-13-antigravity-app-mailbox-live\.md/)
@@ -10596,6 +10658,44 @@ test('a working Codex CLI card sends at step end once its record names the live 
   const root = join(import.meta.dirname, '..')
   const row = renderMatrix(await readReceiverRecords(root), 'docs/MESSAGING.md', root).split('\n').find(one => one.startsWith('| Codex | CLI |'))
   assert.match(row.split(' | ')[8], /^stepEnd · \[docs\/validation\/2026-11-26-codex-cli-stop-live\.md\]/)
+})
+
+test('a board send to a working agy TUI mailbox with no hold active is accepted and offers Send on the page (#365)', async () => {
+  const note = 'docs/validation/2026-12-02-antigravity-agy-working-mailbox-live.md'
+  const mailbox = RECEIVER_ROUTES.find(one => one.agent === 'antigravity' && one.kind === 'mailbox').routes
+  assert.deepEqual(routeOf(RECEIVER_ROUTES, 'antigravity', 'mailbox', 'working', SURFACE_IDS.antigravityTui), { line: 'nextTurn', canSend: true })
+  assert.equal(routeRecord(mailbox.working, SURFACE_IDS.antigravityTui), note)
+  const dir = mkdtempSync(join(tmpdir(), 'agent-board-365-'))
+  try {
+    const now = Date.now()
+    const session = '22222222-3333-4444-8555-666666666666'
+    const store = openTestMessaging(dir, true, {
+      routes: RECEIVER_ROUTES,
+      stateOfSession: () => 'working',
+      holdsOn: () => [],
+    })
+    try {
+      const target = mailboxId('antigravity', session)
+      store.act('mailbox-turn', { agent: 'antigravity', session, surface: SURFACE_IDS.antigravityTui }, now)
+      const sent = store.act('send', { id: 'AB-ROUTE-antigravity', target, turn: 'session', text: 'Synthetic working note' }, now)
+      assert.equal(sent.status, 'queued')
+      assert.equal(sent.line, 'nextTurn')
+      const view = buildView(parseProgress(stateFile('antigravity', 'working', session)), [], null, now, 0, {}, EN)
+      const group = { now, repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] }
+      const snap = store.snapshot(now)
+      assert.equal(snap.mailboxes?.[0]?.surface, SURFACE_IDS.antigravityTui)
+      assert.deepEqual(snap.holds ?? [], [])
+      const model = realServeModel(view, [], EN, new Set(), false, snap, false, group, RECEIVER_ROUTES)
+      const row = [...model.idle, ...model.stopped, ...model.groups.flatMap(one => one.rows)].find(one => one.title === 'Route table')
+      assert.equal(row.canSend, true)
+      assert.equal(row.send, 'mailbox')
+      assert.equal(row.line, 'nextTurn')
+    } finally {
+      store.close()
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+  }
 })
 
 test('the line and Send of a route come from its record: no record gives none and Copy', () => {
@@ -11123,7 +11223,7 @@ const ROUTE_LINE_KEYS = [
   'serveNextTurnHint', 'serveQueuingNextTurn', 'serveQueuedNextTurn', 'serveQueueNextOpen', 'serveNextOpenHint', 'serveQueuingNextOpen', 'serveQueuedNextOpen',
   'serveLineNow', 'serveLineSoon', 'serveHoldWatching', 'serveHoldCannotTell', 'serveHoldBusy', 'serveHoldMayJoin', 'serveLineNowWorking', 'serveLineStepEnd',
   'serveLineReopen', 'serveLineReopenCodexApp', 'serveLineReopenOpenClaw', 'serveLineReopenCodexCli', 'serveLineReopenCodexEnded', 'serveReopenRunning', 'serveReopenWaitingCodexApp', 'serveReopenDone', 'serveLineNone',
-  'serveCodexCopyHint', 'serveCodexResumePrompt', 'serveSendBusy', 'claudeSendNow', 'claudeSendWorking', 'agyMayJoin',
+  'serveCodexCopyHint', 'serveCodexResumePrompt', 'serveSendBusy', 'claudeSendNow', 'claudeSendWorking', 'agyMayJoin', 'agyHoldWaiting',
 ]
 const aiNames = () => {
   const names = new Set()

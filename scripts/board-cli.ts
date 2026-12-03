@@ -438,6 +438,24 @@ let questionWrite = 0
 const isQuestionWriter = !hasAnyFlag(['--chat', '--json', '--mcp']) && hasAnyFlag(['--watch', '--serve', '--serve-child', '--keys'])
 const isPersistentQuestions = !hasAnyFlag(['--chat', '--json', '--mcp']) && hasAnyFlag(['--watch', '--serve', '--serve-child'])
 let isViewQuestionRead = false
+// Only a verified write of this process can silence its own folder-watch event.
+const ownWrites = new Map<string, string>()
+const ownWriteStamp = (file: string): string | null => {
+  try {
+    const stat = statSync(file, { bigint: true })
+    return `${stat.ino}:${stat.mtimeNs}:${stat.size}`
+  } catch { return null }
+}
+const rememberOwnWrite = (file: string, stamp: string | null): void => {
+  if (file !== path && dirname(file) === dirname(path) && stamp !== null && ownWriteStamp(file) === stamp) ownWrites.set(basename(file), stamp)
+}
+const isOwnWrite = (name: string): boolean => {
+  const stamp = ownWrites.get(name)
+  if (stamp === undefined) return false
+  if (ownWriteStamp(join(dirname(path), name)) === stamp) return true
+  ownWrites.delete(name)
+  return false
+}
 const inboxFiles = recentInboxFiles({
   directory: join(dirname(path), 'progress-inbox'),
   isPersistent: isPersistentQuestions,
@@ -574,14 +592,18 @@ const keepQuestionCapture = (record: QuestionRecord, disposition: QuestionCaptur
   // in-flight write goes through its own descriptor and holds the same bytes,
   // so removing the name cannot corrupt it.
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    let isWritten = false
     try {
       const fd = openSync(file, 'wx', 0o600)
       try { writeFileSync(fd, text) } finally { closeSync(fd) }
       writes += 1
+      isWritten = true
     } catch (error) {
       if ((error as { code?: string } | null)?.code !== 'EEXIST') throw fileError(file, error)
     }
+    const stamp = isWritten ? ownWriteStamp(file) : null
     if (read(file) === text) {
+      rememberOwnWrite(file, stamp)
       captureFiles.remember(basename(file), capture)
       return
     }
@@ -673,14 +695,18 @@ const keepQuestionProof = (kind: keyof QuestionProofs, hash: string): void => {
   const file = questionProofPath(path, kind, hash)
   pendingQuestionProofs.set(file, { kind, hash })
   const text = questionProofJson(kind, hash)
+  let isWritten = false
   try {
     const fd = openSync(file, 'wx', 0o600)
     try { writeFileSync(fd, text) } finally { closeSync(fd) }
     writes += 1
+    isWritten = true
   } catch (error) {
     if ((error as { code?: string } | null)?.code !== 'EEXIST') throw fileError(file, error)
   }
+  const stamp = isWritten ? ownWriteStamp(file) : null
   if (!isQuestionProof(read(file), kind, hash)) throw fileError(file, { code: 'EAGAIN' })
+  rememberOwnWrite(file, stamp)
   proofFiles.invalidate(basename(file))
   pendingQuestionProofs.delete(file)
 }
@@ -790,7 +816,11 @@ const readBoardView = (source: string, now: number) => {
   }
   lastSeen = seen
   doneProjects = projects
-  if (isQuestionWriter && progressHealthCache.isSnapshot) saveDoneBlocks(projects, now)
+  // Blocks whose claimed live process is gone on this machine (#1092): worked out once
+  // per read, from the pid each block carries, and passed to the journal and the view as data.
+  // The start-time lookup runs only for live pids, once per claim.
+  const gone = goneBlocksOf(projects)
+  if (isQuestionWriter && progressHealthCache.isSnapshot) saveDoneBlocks(projects, now, gone)
   let answered = parseAnswered(read(answeredPath(path))) ?? []
   const file = questionsPath(path)
   const isWritingQuestions = progressHealthCache.isSnapshot && isQuestionWriter
@@ -801,10 +831,6 @@ const readBoardView = (source: string, now: number) => {
   const previewProofs = proofs
   if (record !== null) lastQuestions = record
   const frozen = progressHealthCache.frozen
-  // Blocks whose claimed live process is gone on this machine (#1092): worked out once
-  // per read, from the pid each block carries, and passed to `viewFor` as data.
-  // The start-time lookup runs only for live pids, once per claim.
-  const gone = goneBlocksOf(projects)
   let questions: QuestionLedger | null = null
   // Chat and a one-shot read never write. Interactive readers persist before accepting hides.
   if (proofs !== null && isWritingQuestions) {
@@ -900,7 +926,7 @@ const readBoardView = (source: string, now: number) => {
   const dropped = inboxDropped(droppedLogCache.text, prunedSince(now))
   const pruned = prunedNote({ ...prunedTotal(pageState.pruned, now), turns: dropped.age + dropped.cap }, s)
   // Proof writes above refresh this snapshot; drawing need not list the directory again.
-  return { ...viewFor(projects, [basename(process.cwd())], now, countDay(journalToday(now), now), manualDoneSeen(projects, seen, now, s), s, answered, seen, viewQuestions, proofs, turns, frozen, observeViewQuestions, gone), ...(warnings.length === 0 ? {} : { warning: warnings.join(' · ') }), ...(large.length === 0 ? {} : { isLarge: true as const }), ...(large.length === 0 && finished === 0 ? {} : { isCleanable: true as const }), ...(details === undefined ? {} : { details }), ...(pruned === null ? {} : { pruned }), ...(health.length === 0 ? {} : { health }) }
+  return { ...viewFor(projects, [basename(process.cwd())], now, countDay(journalToday(now, gone), now), manualDoneSeen(projects, seen, now, s), s, answered, seen, viewQuestions, proofs, turns, frozen, observeViewQuestions, gone), ...(warnings.length === 0 ? {} : { warning: warnings.join(' · ') }), ...(large.length === 0 ? {} : { isLarge: true as const }), ...(large.length === 0 && finished === 0 ? {} : { isCleanable: true as const }), ...(details === undefined ? {} : { details }), ...(pruned === null ? {} : { pruned }), ...(health.length === 0 ? {} : { health }) }
 }
 
 const view = (source = read(path), now = Date.now()) => {
@@ -1170,7 +1196,11 @@ const rewrite = (file: string, change: (text: string, isLast: boolean) => string
     writes += 1
     // The file is replaced now, even if reading it back fails below.
     onReplaced?.()
-    if (readFresh(file) === after) return after
+    const stamp = isViewQuestionRead && file !== path ? ownWriteStamp(file) : null
+    if (readFresh(file) === after) {
+      rememberOwnWrite(file, stamp)
+      return after
+    }
     failure = { code: 'EAGAIN' }
   }
 
@@ -2631,7 +2661,7 @@ const serveChild = (): void => {
       // Every page request starts by reading the board.
       view: freshView,
       // An open board request is answered when progress.md or the hooks' inbox changes (#359).
-      watch: { progress: path, inbox: join(dirname(path), 'progress-inbox') },
+      watch: { progress: path, inbox: join(dirname(path), 'progress-inbox'), isOwn: isOwnWrite },
       // The poll's second look at the inbox, after its view, reads what that view kept (#254).
       pending: (isFresh = true) => isFresh ? pending(undefined, true) : polled(() => pending(undefined, false)),
       act,

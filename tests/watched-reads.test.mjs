@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { DEAF_AFTER_MS, watchedReads } from '../scripts/watched-reads.ts'
+import { DEAF_AFTER_MS, REARM_MAX_MS, REARM_MIN_MS, REARM_RESET_MS, watchedReads } from '../scripts/watched-reads.ts'
 
 // The page server's idle-poll reads (#254). A stand-in watch reports only what a test tells it to, so
 // each case decides which events arrive and when.
@@ -299,5 +299,169 @@ test('a file written in place before its first turn, while the watch says nothin
       seenNew = readAnswered() === '{"answered":["q1","q2"]}'
     }
     assert.ok(seenNew, 'the stamp kept with the read must show the write on the file\'s first turn')
+  } finally { w.close() }
+})
+
+test('a watch marked deaf is armed again after its delay', () => {
+  const w = world()
+  try {
+    w.reads.check()
+    assert.equal(w.reads.isOn(), true)
+    assert.equal(w.watchers.length, 1)
+    appendFileSync(w.progress, '- [ ] Slow\n')
+    w.tick(100)
+    w.reads.check()
+    w.tick(DEAF_AFTER_MS)
+    w.reads.check()
+    assert.equal(w.reads.isOn(), false)
+    assert.equal(w.watchers.length, 1)
+    // Still off before REARM_MIN_MS has elapsed.
+    w.tick(REARM_MIN_MS - 1)
+    w.reads.check()
+    assert.equal(w.reads.isOn(), false)
+    assert.equal(w.watchers.length, 1)
+    // Armed again once the delay has elapsed.
+    w.tick(1)
+    w.reads.check()
+    assert.equal(w.reads.isOn(), true)
+    assert.equal(w.watchers.length, 2)
+    assert.notEqual(w.watchers[1].isClosed, true)
+  } finally { w.close() }
+})
+
+test('the delay doubles after each failed re-arm and resets after a good stretch', () => {
+  const root = mkdtempSync(join(tmpdir(), 'agent-board-watched-backoff-'))
+  const folder = join(root, 'home')
+  mkdirSync(folder)
+  const progress = join(folder, 'progress.md')
+  writeFileSync(progress, '# Project\n')
+  const watchers = []
+  let clock = 1000
+  let shouldThrow = false
+  const reads = watchedReads({
+    directories: [folder],
+    files: [progress],
+    now: () => clock,
+    watch: (directory, listener) => {
+      if (shouldThrow) throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' })
+      const watcher = Object.assign(new EventEmitter(), { directory, listener, isClosed: false, close() { this.isClosed = true }, unref() {} })
+      watchers.push(watcher)
+      return watcher
+    },
+  })
+  try {
+    reads.check()
+    assert.equal(reads.isOn(), true)
+    // First failure -> wait REARM_MIN_MS.
+    watchers[0].emit('error', new Error('ENOSPC'))
+    assert.equal(reads.isOn(), false)
+    shouldThrow = true
+    clock += REARM_MIN_MS - 1
+    reads.check()
+    assert.equal(reads.isOn(), false)
+    clock += 1
+    // First re-arm fails -> delay doubles to 2 * REARM_MIN_MS.
+    reads.check()
+    assert.equal(reads.isOn(), false)
+    clock += REARM_MIN_MS * 2 - 1
+    reads.check()
+    assert.equal(reads.isOn(), false)
+    clock += 1
+    // Second re-arm fails -> delay doubles to 4 * REARM_MIN_MS.
+    reads.check()
+    assert.equal(reads.isOn(), false)
+    // Cap at REARM_MAX_MS across repeated failures.
+    for (let i = 0; i < 10; i += 1) {
+      clock += REARM_MAX_MS
+      reads.check()
+      assert.equal(reads.isOn(), false)
+    }
+    clock += REARM_MAX_MS - 1
+    reads.check()
+    assert.equal(reads.isOn(), false)
+    shouldThrow = false
+    clock += 1
+    reads.check()
+    assert.equal(reads.isOn(), true)
+    // Stay healthy for a good stretch (REARM_RESET_MS) so delay resets back to REARM_MIN_MS.
+    clock += REARM_RESET_MS
+    reads.check()
+    watchers[1].emit('error', new Error('ENOSPC'))
+    assert.equal(reads.isOn(), false)
+    clock += REARM_MIN_MS - 1
+    reads.check()
+    assert.equal(reads.isOn(), false)
+    clock += 1
+    reads.check()
+    assert.equal(reads.isOn(), true)
+  } finally {
+    reads.close()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a re-armed watch takes one fresh read before it answers from the kept result', () => {
+  const w = world()
+  try {
+    w.reads.check()
+    assert.equal(w.readSeen(), '{"a":1}')
+    assert.equal(w.looks, 1)
+    // Mark deaf and edit the watched file while the watch is off.
+    appendFileSync(w.progress, '- [ ] One\n')
+    w.tick(100)
+    w.reads.check()
+    w.tick(DEAF_AFTER_MS)
+    w.reads.check()
+    assert.equal(w.reads.isOn(), false)
+    writeFileSync(w.seen, '{"a":42}')
+    assert.equal(w.readSeen(), '{"a":42}')
+    const looksWhileOff = w.looks
+    // Re-arm clears any kept state, then takes one fresh read before caching again.
+    writeFileSync(w.seen, '{"a":99}')
+    w.tick(REARM_MIN_MS)
+    w.reads.check()
+    assert.equal(w.reads.isOn(), true)
+    assert.equal(w.readSeen(), '{"a":99}')
+    assert.equal(w.looks, looksWhileOff + 1)
+    // Next poll uses the kept result without reading disk.
+    w.tick(200)
+    w.reads.check()
+    assert.equal(w.readSeen(), '{"a":99}')
+    assert.equal(w.looks, looksWhileOff + 1)
+  } finally { w.close() }
+})
+
+test('polls stop reading the disk once the watch is armed again', () => {
+  const w = world()
+  try {
+    w.reads.check()
+    assert.equal(w.readSeen(), '{"a":1}')
+    // Go deaf after a missed event.
+    appendFileSync(w.progress, '- [ ] One\n')
+    w.tick(100)
+    w.reads.check()
+    w.tick(DEAF_AFTER_MS)
+    w.reads.check()
+    assert.equal(w.reads.isOn(), false)
+    // While off, every poll reads from disk.
+    const beforeOff = w.looks
+    for (let poll = 0; poll < 3; poll += 1) {
+      w.tick(200)
+      w.reads.check()
+      w.readSeen()
+    }
+    assert.equal(w.looks, beforeOff + 3)
+    // Once REARM_MIN_MS elapses, check arms the watch, takes one fresh read, then subsequent polls stay quiet.
+    w.tick(REARM_MIN_MS)
+    w.reads.check()
+    assert.equal(w.reads.isOn(), true)
+    assert.equal(w.readSeen(), '{"a":1}')
+    const afterFresh = w.looks
+    for (let poll = 0; poll < 5; poll += 1) {
+      w.tick(500)
+      w.reads.check()
+      assert.equal(w.readSeen(), '{"a":1}')
+    }
+    assert.equal(w.looks, afterFresh)
   } finally { w.close() }
 })

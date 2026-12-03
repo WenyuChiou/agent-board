@@ -16,15 +16,17 @@ export const messagingReceiver = {
   primitive: 'unknown',
   isImplemented: true,
   routes: {
-    // The TUI record queued a message while its session was idle; the desktop app record queued one while the
+    // The TUI's idle and working routes each cite their own live note; the desktop app record queued one while the
     // conversation was idle and one while a turn ran. The editor has no run; the app's routes cover it only if it
-    // writes to the `antigravity` or `antigravity-ide` folder. No run queued to a TUI session during a turn. On the
-    // idle route agy TUI cites its own note.
+    // writes to the `antigravity` or `antigravity-ide` folder.
     idle: {
       line: 'nextTurn', record: 'docs/validation/2026-11-13-antigravity-app-mailbox-live.md', surfaces: [SURFACE_IDS.antigravityTui, SURFACE_IDS.antigravityIde],
       surfaceRecords: { [SURFACE_IDS.antigravityTui]: 'docs/validation/2026-11-12-antigravity-tui-mailbox-live.md' },
     },
-    working: { line: 'nextTurn', record: 'docs/validation/2026-11-13-antigravity-app-mailbox-live.md', surfaces: [SURFACE_IDS.antigravityIde] },
+    working: {
+      line: 'nextTurn', record: 'docs/validation/2026-11-13-antigravity-app-mailbox-live.md', surfaces: [SURFACE_IDS.antigravityTui, SURFACE_IDS.antigravityIde],
+      surfaceRecords: { [SURFACE_IDS.antigravityTui]: 'docs/validation/2026-12-02-antigravity-agy-working-mailbox-live.md' },
+    },
     ended: { line: 'none', record: null, surfaces: [] },
   },
 }

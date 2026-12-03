@@ -1126,6 +1126,38 @@ test('a Codex hook mailbox is the CLI only when its history file names the termi
   }
 }))
 
+// What a hook was given in live check L1 of #2030 (docs/validation/2026-12-02-codex-cli-daemon-surface-live.md). A plain
+// terminal runs its hooks inside Codex's background service, where the history file's three fields are the service's own, so
+// nothing tells that session from another client of the service. The editor row is read from the extension's code, not run.
+test('a Codex session run by the background service or by the editor does not read as the CLI, and a --no-daemon terminal does', async () => mailboxFixture(async f => {
+  const { sendDecision } = await importTs('../hooks/messaging.ts')
+  const { RECEIVER_ROUTES } = await importTs('../hooks/receiver-routes.ts')
+  const history = join(f.home, 'codex-history')
+  mkdirSync(history, { recursive: true })
+  const file = join(history, `rollout-2026-12-02T00-00-00-${session}.jsonl`)
+  const mailboxOf = () => f.state().mailboxes?.find(one => one.agent === 'codex' && one.session === session)
+  const service = { CODEX_DAEMON_SHUTDOWN_SOCKET: 'synthetic-socket' }
+  const cases = [
+    ['a terminal that started the service', { originator: 'codex-tui', source: 'vscode', cli_version: '0.169.0' }, service, 'unknown'],
+    ['a service the board asked its version first', { originator: 'agent-board-codex-receiver', source: 'vscode', cli_version: '0.173.0' }, service, 'unknown'],
+    ['the editor extension', { originator: 'codex_vscode', source: 'vscode', cli_version: '0.171.0' }, { CODEX_INTERNAL_ORIGINATOR_OVERRIDE: 'codex_vscode' }, 'unknown'],
+    ['a --no-daemon terminal', { originator: 'codex-tui', source: 'cli', cli_version: '0.173.0' }, {}, 'CLI'],
+  ]
+  for (const [label, meta, env, surface] of cases) {
+    f.save(join(f.directory, 'messages.json'), JSON.stringify({ version: 2, messages: [] }))
+    writeFileSync(file, JSON.stringify({ type: 'session_meta', payload: { id: session, thread_source: 'user', ...meta } }) + '\n')
+    await hookOrDeferred(() => f.call('codex', 'UserPromptSubmit', { transcript_path: file }, [], env), () => mailboxOf() !== undefined)
+    const box = mailboxOf()
+    assert.equal(box?.surface, surface, label)
+    assert.equal(sendDecision(box.id, [], f.state().mailboxes, () => 'idle', RECEIVER_ROUTES, Date.now()).canSend, surface === 'CLI', label)
+  }
+}))
+
+test('a Codex terminal session that carries the board\'s own client name as its originator is a person\'s, not a background run', async () => {
+  const { codexSignal } = await importTs('../hooks/runs.ts')
+  assert.deepEqual(codexSignal(true, 'synthetic-rollout', { originator: 'agent-board-codex-receiver', source: 'vscode', thread_source: 'user' }), { origin: 'person' })
+})
+
 test('an Antigravity hook mailbox is agy TUI when its transcript lies in the CLI folder, and the app and the editor stay IDE', async () => mailboxFixture(async f => {
   const { antigravitySurface } = await importTs('../scripts/hook-delivery.ts')
   const brain = folder => [f.home, '.gemini', folder, 'brain', 'synthetic-conversation'].join('/')
@@ -13910,6 +13942,32 @@ test('an inherited deadline also bounds the board lock wait without losing the l
   assert.equal(f.event('SessionStart').status, 0)
   assert.match(readFileSync(f.progress, 'utf8'), /state=waiting/)
   assert.deepEqual(pendingFiles(f), [])
+}))
+
+// A machine reset can keep a lock's length but not its data: 92 NUL bytes where the owner record was (#2134).
+test('a reporter writes its event instead of queueing it when a reset left the board lock as NUL bytes (#2134)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  assert.equal(f.event('UserPromptSubmit').status, 0)
+  const lock = `${f.progress}.agent-board-lock`
+  f.save(lock, '\0'.repeat(92))
+  const past = new Date(Date.now() - 60_000)
+  utimesSync(lock, past, past)
+  const result = f.event('Stop')
+  assert.equal(result.status, 0, result.stderr)
+  assert.deepEqual(pendingFiles(f), [])
+  assert.match(readFileSync(f.progress, 'utf8'), /state=waiting/)
+  assert.equal(existsSync(lock), false)
+}))
+
+test('setup applies when a reset left its install lock as NUL bytes (#2134)', () => fixture(f => {
+  const lock = join(f.root, 'install.lock')
+  f.save(lock, '\0'.repeat(92))
+  const past = new Date(Date.now() - 120_000)
+  utimesSync(lock, past, past)
+  const result = f.install('--apply')
+  assert.equal(result.status, 0, result.stderr)
+  assert.ok(existsSync(f.progress))
+  assert.equal(existsSync(lock), false)
 }))
 
 test('a hook that replays a backlog past its inherited deadline keeps its own event queued', () => fixture(f => {
