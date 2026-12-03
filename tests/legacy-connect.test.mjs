@@ -94,7 +94,7 @@ $t = [Diagnostics.Stopwatch]::StartNew()
 foreach ($file in ($env:HELD_FILES | ConvertFrom-Json)) { "rm +$($t.ElapsedMilliseconds) ms after start: $file -> $([RmWho]::Who($file))" }
 Get-CimInstance Win32_Process | Where-Object { ($_.ExecutablePath -and $_.ExecutablePath.StartsWith($env:HELD_HOME, 'OrdinalIgnoreCase')) -or ($_.CommandLine -and $_.CommandLine.IndexOf($env:HELD_HOME, [StringComparison]::OrdinalIgnoreCase) -ge 0) } | ForEach-Object { "process $($_.ProcessId) parent $($_.ParentProcessId) $($_.Name) $($_.ExecutablePath) :: $($_.CommandLine)" }
 try { $m = Get-MpComputerStatus; "defender realtime $($m.RealTimeProtectionEnabled) onaccess $($m.OnAccessProtectionEnabled) mode $($m.AMRunningMode)" } catch { "defender status: $($_.Exception.Message)" }
-try { "defender exclusions $((Get-MpPreference).ExclusionPath -join ', ')" } catch { "defender prefs: $($_.Exception.Message)" }
+try { "defender exclusions: $(@((Get-MpPreference).ExclusionPath).Count)" } catch { "defender prefs: $($_.Exception.Message)" }
 `
     const files = left.length ? left : [home]
     const shell = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(ps, 'utf16le').toString('base64')], { encoding: 'utf8', windowsHide: true, timeout: 60000, env: { ...process.env, HELD_FILES: JSON.stringify(files), HELD_HOME: home } })
@@ -108,7 +108,9 @@ try { "defender exclusions $((Get-MpPreference).ExclusionPath -join ', ')" } cat
       while (Date.now() < wait) {}
     }
   }
-  return lines.join('\n')
+  // Only the fixture's own folder and the user's folder are named in the report, each by a stand-in.
+  const user = process.env.USERPROFILE ?? process.env.HOME ?? ''
+  return lines.join('\n').split(home).join('<fixture>').split(user || '\0').join('<user>')
 }
 
 const taggedBoards = new Map()
