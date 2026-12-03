@@ -676,6 +676,9 @@ export const deliverAntigravityStopWait = async (
 // left queued is taken at the next `end_turn` Stop, question or not (the next-turn floor). The hold takes no claim while it
 // waits, ends with no output when the board stops, and takes nothing once less than STEP_END_MIN_MS is left before its end.
 const GROK_HOLD_POLL_MS = 1000
+// A hold can wait up to 1.5 s for each take when at least that much plus STEP_END_MIN_MS remains before `end`; shorter
+// hooks keep hookMailbox's 150 ms default wait (#2060).
+const GROK_HOLD_BOARD_WAIT_MS = 1500
 // Only a test process may shorten the poll, so a test that waits several polls runs in a fraction of the time.
 const grokHoldPollMs = (): number => process.env.AGENT_BOARD_TEST_PID && Number(process.env.AGENT_BOARD_GROK_HOLD_POLL_MS) > 0
   ? Math.min(Number(process.env.AGENT_BOARD_GROK_HOLD_POLL_MS), GROK_HOLD_POLL_MS) : GROK_HOLD_POLL_MS
@@ -868,7 +871,30 @@ export const deliverGrokStopHold = async (
     if (!saveAckClaims(files, [...latest, ...kept].slice(-ACK_CLAIMS_KEEP), atomic, checkDeadline)) unsaved()
   }
 
+  const giveBack = async (mailbox: ReturnType<typeof hookMailbox>): Promise<boolean> => {
+    const ref = mailbox.lastRef
+    if (ref === null) return true
+    const releaseError = Date.now() >= end
+      ? await (async () => {
+        try { await hookMailbox(messages, 150, 150).release('grok', session, ref, Date.now()); return null } catch (error) {
+          return error instanceof Error && error.message ? error.message : 'MAILBOX_FAILED'
+        }
+      })()
+      : await runGiveBack(end, 0, {
+        now: () => Date.now(),
+        sleep: ms => new Promise(done => setTimeout(done, ms)),
+        release: wait => hookMailbox(messages, wait, wait).release('grok', session, ref, Date.now()),
+      })
+    if (releaseError !== null) { reportMailbox(undefined, releaseError, false); return false }
+    return true
+  }
+
   const handOver = async (message: MailboxMessage, mailbox: ReturnType<typeof hookMailbox>): Promise<boolean> => {
+    // Release a late take rather than writing to Grok once the hold's deadline is reached (#2060).
+    if (Date.now() >= end) {
+      await giveBack(mailbox)
+      return false
+    }
     // Grok may have gone while the board answered the take: nothing can receive the block, so the claim goes back and the
     // answer stays Queued for Grok's next turn, never read as delivered (#2059, Codex review of 39dd5d24).
     const grokPid = gate.kind === 'owner' || gate.kind === 'windowless' ? gate.pid : null
@@ -904,13 +930,16 @@ export const deliverGrokStopHold = async (
     let message: MailboxMessage | null = null
     let error: string | null = null
     try {
-      box = hookMailbox(messages, Math.min(1500, end - Date.now()))
+      const remaining = Math.max(0, end - Date.now())
+      const boardWait = Math.min(GROK_HOLD_BOARD_WAIT_MS, Math.max(150, remaining - STEP_END_MIN_MS))
+      box = hookMailbox(messages, Math.min(boardWait + STEP_END_MIN_MS, remaining), boardWait)
       message = await box.turn('grok', session, SURFACE_IDS.cli, Date.now()) ?? null
     } catch (caught) { error = caught instanceof Error && caught.message ? caught.message : 'MAILBOX_FAILED' }
     reportMailbox(box, error)
     return { box, message }
   }
 
+  if (end - Date.now() < STEP_END_MIN_MS) return false
   const first = await take()
   if (first.message !== null && first.box !== undefined) return await handOver(first.message, first.box)
   // A run with no window takes an answer already queued (the next-turn floor), but never holds.
@@ -944,6 +973,20 @@ export const deliverGrokStopHold = async (
     }
     misses = 0
     const next = await take()
-    if (next.message !== null && next.box !== undefined) return await handOver(next.message, next.box)
+    if (next.message !== null && next.box !== undefined) {
+      // Let handOver handle deadline expiry and dead Grok/parent (logging GROK_GONE_*) before checking hold ownership (#2059, #2060).
+      if (Date.now() < end && parents.every(isAlive) && isAlive(gate.pid)) {
+        const stillListed = grokWindows(session, home, readLocal)
+        const stillWaiting = questionState(progress, session, readLocal, hash, 'grok')
+        const ended = (stillListed !== null && !stillListed.includes(gate.pid)) || stillWaiting === false
+        const unreadable = stillListed === null || stillWaiting === null
+        if (ended || unreadable) {
+          const isBack = await giveBack(next.box)
+          if (ended || !isBack || ++misses >= GROK_HOLD_MISSES) return false
+          continue
+        }
+      }
+      return await handOver(next.message, next.box)
+    }
   }
 }
