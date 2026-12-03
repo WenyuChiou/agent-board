@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path'
 import { describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { parseProgress } from '../hooks/parse.ts'
+import { EN } from '../hooks/strings-en.ts'
 import { KIT_BASELINE_REF, KIT_OWNER_HUGE, KIT_TOLERANCE } from './e2e/lib/budget.mjs'
 import { run, serve } from './e2e/lib/surfaces.mjs'
 import { makeWorld } from './e2e/lib/world.mjs'
@@ -74,7 +75,11 @@ describe('life-cycle kit', { concurrency: true }, () => {
         if (fails) {
           assert.ok(launches >= 1, `launches=${launches}`)
           assert.equal(windows, 0)
-        } else assert.deepEqual({ launches, windows }, { launches: 1, windows: 1 })
+        } else {
+          assert.deepEqual({ launches, windows }, { launches: 1, windows: 1 })
+          // The board says its window opened only once that window loaded the link; until then it waits, then prints one.
+          assert.ok(first.stdout.includes(EN.boardPageWindowOpened), first.stdout)
+        }
       } finally { await world.close() }
     }))
   })
@@ -109,12 +114,18 @@ describe('life-cycle kit', { concurrency: true }, () => {
     await assert.rejects(devtools(silent(), new Promise(() => {}), { limitMs: 10 })('Runtime.evaluate', {}), /no reply to Runtime\.evaluate/)
   })
 
-  test('closing the headless browser asks it to close and then ends its whole process group', async () => {
+  test('closing the headless browser ends every process it started', async () => {
     const done = []
-    const child = { pid: 41, kill: () => done.push('child') }
+    const child = exitCode => ({ pid: 41, exitCode, kill: () => done.push('child') })
     const send = async method => { done.push(method) }
-    await closeBrowser(child, Promise.resolve(), send, { platform: 'linux', kill: (pid, signal) => done.push(`${pid} ${signal}`) })
-    await closeBrowser(child, Promise.resolve(), undefined, { platform: 'win32', kill: () => done.push('group') })
-    assert.deepEqual(done, ['Browser.close', '-41 SIGKILL', 'child'])
+    const ends = { kill: (pid, signal) => done.push(`${pid} ${signal}`), killTree: pid => done.push(`tree ${pid}`) }
+    await closeBrowser(child(null), Promise.resolve(), send, { platform: 'linux', ...ends })
+    assert.deepEqual(done.splice(0), ['Browser.close', '-41 SIGKILL'])
+    // On Windows the tree is ended while its first process still runs: a closed one leaves no way to find the others.
+    await closeBrowser(child(null), Promise.resolve(), send, { platform: 'win32', ...ends })
+    assert.deepEqual(done.splice(0), ['tree 41', 'child'])
+    // A first process that already went (it handed over to another) leaves only the request to close.
+    await closeBrowser(child(0), Promise.resolve(), send, { platform: 'win32', ...ends })
+    assert.deepEqual(done.splice(0), ['Browser.close', 'child'])
   })
 })
