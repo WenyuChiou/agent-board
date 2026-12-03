@@ -14,7 +14,7 @@ import { verdictOf } from './kit/check-caps.mjs'
 import { heavyProgress } from './kit/heavy-progress.mjs'
 import { home0251, isBoardOf } from './kit/home-0251.mjs'
 import { standIn } from './kit/open-count.mjs'
-import { boardScriptAt, closeBrowser, devtools, measurePage } from './kit/page-measure.mjs'
+import { boardScriptAt, closeBrowser, devtools, measurePage, settledDraw } from './kit/page-measure.mjs'
 
 const generator = fileURLToPath(new URL('./kit/heavy-progress.mjs', import.meta.url))
 
@@ -112,6 +112,15 @@ describe('life-cycle kit', { concurrency: true }, () => {
     await assert.rejects(closed, /closed its connection/)
     await assert.rejects(devtools(silent(), Promise.resolve())('Page.navigate', {}), /exited/)
     await assert.rejects(devtools(silent(), new Promise(() => {}), { limitMs: 10 })('Runtime.evaluate', {}), /no reply to Runtime\.evaluate/)
+  })
+
+  test('the page frame alone is never read as a drawn board', () => {
+    const read = settledDraw()
+    const frame = { isBoardDrawn: false, elements: 215, visibleChars: 155 }
+    for (let at = 0; at < 10; at++) assert.equal(read(frame, at), undefined)
+    const drawn = { isBoardDrawn: true, elements: 24_219, visibleChars: 138_480 }
+    for (let at = 10; at < 13; at++) assert.equal(read(drawn, at), undefined)
+    assert.deepEqual(read(drawn, 13), { elements: 24_219, visibleChars: 138_480, firstDrawnMs: 10 })
   })
 
   test('closing the headless browser ends every process it started', async () => {
