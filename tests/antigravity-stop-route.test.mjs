@@ -2316,12 +2316,13 @@ const giveBackWorld = (release, check) => fixture('antigravity-cli', async f => 
   let srv
   let isStopped = false
   let claimed = null
+  let claimRef = null
   const tries = []
   srv = await f.startStandInServer(100, {
-    // Only the give-backs of the hold's claim are tries, counted from 1; a give-back sent before it, of a take that came too late
-    // to claim, gives back nothing and is applied as it comes.
-    onAction: action => {
-      if (action !== 'mailbox-release' || !isStopped) return null
+    // Only the give-backs of the hold's claim, by its ref, are tries, counted from 1. A late take that claimed nothing hands its
+    // own ref back (#990), which gives back nothing and is applied as it comes, even when the board reads it after the claim.
+    onAction: (action, _count, body) => {
+      if (action !== 'mailbox-release' || claimRef === null || body.ref !== claimRef) return null
       tries.push(tries.length + 1)
       return release.before?.(tries.length) ?? null
     },
@@ -2330,9 +2331,9 @@ const giveBackWorld = (release, check) => fixture('antigravity-cli', async f => 
     onApplied: (action, _count, body) => {
       if (action === 'mailbox-turn' && claimed === null) {
         claimed = srv.storeState().messages.find(one => one.id === 'msg-given-back' && one.status === 'uncertain' && one.ref === body.ref)?.claimed ?? null
-        if (claimed !== null) { isStopped = true; f.cancelInLog() }
+        if (claimed !== null) { isStopped = true; claimRef = body.ref; f.cancelInLog() }
       }
-      return action === 'mailbox-release' && isStopped ? release.after?.(tries.length) ?? null : null
+      return action === 'mailbox-release' && claimRef !== null && body.ref === claimRef ? release.after?.(tries.length) ?? null : null
     },
   })
   const pending = f.spawnAsync('StopWait', {}, { deadlineMs: 6000 })
@@ -2415,17 +2416,20 @@ for (let run = 0; run <= 20; run += 1) describe('agy give-back when the hook end
     f.writeWaitingBlock()
     let srv
     let isStopped = false
+    let claimRef = null
     let releases = 0
     srv = await f.startStandInServer(100, {
-      // A give-back sent before the hold's claim, of a take that came too late to claim, is not one of these.
-      onAction: action => {
-        if (action === 'mailbox-release' && isStopped) releases += 1
+      // Only a give-back of the hold's claim, by its ref: a late take that claimed nothing hands its own ref back (#990), and on
+      // a loaded runner the board may read that after the claim.
+      onAction: (action, count, body) => {
+        if (action === 'mailbox-release' && claimRef !== null && body.ref === claimRef) releases += 1
         return null
       },
       // The board stops right after it handed the hold the answer, as the person cancels the turn.
       onApplied: (action, count, body) => {
         if (action === 'mailbox-turn' && !isStopped && srv.storeState().messages.some(one => one.status === 'uncertain' && one.ref === body.ref)) {
           isStopped = true
+          claimRef = body.ref
           f.cancelInLog()
           srv.stop()
         }
