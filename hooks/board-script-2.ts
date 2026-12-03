@@ -6093,7 +6093,7 @@ export const LINES = [
 "          checkCliResume(target, now);",
 "        const queued = queueMessage(state, input, from, target, now, sender?.origin ?? \"local\", undefined, line, surface);",
 "        save(queued.state, now);",
-"        return shownMessage(queued.message);",
+"        return { ...shownMessage(queued.message), ...queued.message.surface === SURFACE_IDS.codexCli ? { isCliResume: true } : {} };",
 "      }",
 "      if (action === \"dismiss\") {",
 "        messageFields(body, [\"id\"]);",

@@ -525,8 +525,9 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
         else if (from !== 'board' && target !== undefined && !state.messages.some(one => one.id === input.id)) checkCliResume(target, now)
         const queued = queueMessage(state, input, from, target, now, sender?.origin ?? 'local', undefined, line, surface)
         save(queued.state, now)
-        // The nonce is the receiver's alone; a retried send never learns it.
-        return shownMessage(queued.message)
+        // The nonce is the receiver's alone; a retried send never learns it. A message to a closed Codex terminal session says so
+        // here too, as the board's snapshot does, so the press note reads the background turn's words (#2037).
+        return { ...shownMessage(queued.message), ...(queued.message.surface === SURFACE_IDS.codexCli ? { isCliResume: true as const } : {}) }
       }
       if (action === 'dismiss') {
         messageFields(body, ['id'])
