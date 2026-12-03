@@ -877,3 +877,40 @@ test('the terminal board counts equal the page counts', { timeoutMs: 30_000 }, (
   const traileredLine = lineList(watchScreen).find(line => line.includes('Keep the trailered ask?')) ?? ''
   expect(traileredLine).toContain('Codex')
 })
+
+test('--print caps a short list of step-heavy tasks to 40 lines or less (#2147)', { timeoutMs: 30_000 }, () => {
+  const s = STRINGS['zh-TW']
+  const steps = Array.from({ length: 6 }, (_, i) => `- [ ] Step ${i + 1}`).join('\n')
+  const md = `# Progress\n\n## heavy-steps\n${Array.from({ length: 5 }, (_, i) => `### Task ${i + 1}\n${steps}\n`).join('\n')}`
+  const view = buildView(parseProgress(md), [], null, NOW, 0, {}, s)
+  const printed = lineList(boardText(view, [], s, { width: 80, isColor: false }))
+  const full = lineList(boardText(view, [], s, { width: 80, isColor: false, isIdleOpen: true }))
+  expect(full.length).toBeGreaterThan(40)
+  expect(printed.length).toBeLessThanOrEqual(40)
+})
+
+test('the capped watch screen keeps a selected recent task visible before a key acts on it (#2147)', { timeoutMs: 30_000 }, () => {
+  const s = STRINGS['zh-TW']
+  const md = `# Progress\n\n## demo\n${Array.from({ length: 6 }, (_, i) => {
+    const id = `aa00000${i + 1}`
+    return `<!-- auto session=${id} agent=codex state=waiting updated=${at(i + 1)} -->\n### Finished ${i + 1}\n- [ ] Waiting for the next instruction\n- [x] Done ${i + 1}\n<!-- /auto session=${id} -->\n`
+  }).join('\n')}`
+  const view = buildView(parseProgress(md), [], null, NOW, 0, {}, s)
+  const items = boardItems(view, [], s)
+  let state = emptyBoardState
+  for (let i = 0; i < 6; i++) {
+    state = pinned(state, items)
+    const layout = boardLayout(view, [], state, s, { width: 80, isColor: false })
+    if (items[state.selected]?.key === 'row:demo::Finished 1') {
+      const screenLines = lineList(layout.screen)
+      expect(screenLines.length).toBeLessThanOrEqual(24)
+      expect(layout.focus).not.toBeNull()
+      expect(screenLines.some(line => line.includes('›') && line.includes('Finished 1'))).toBe(true)
+      const pressed = boardKey(state, 'a', items, s)
+      expect(pressed.action).toMatchObject({ type: 'archive', title: 'Finished 1' })
+      return
+    }
+    state = boardKey(state, 'j', items, s).state
+  }
+  throw new Error('Finished 1 was not reached in recent items')
+})

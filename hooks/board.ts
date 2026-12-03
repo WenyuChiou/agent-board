@@ -379,19 +379,22 @@ export const boardText = (view: View, pending: readonly PendingTurn[], s: String
   const c = paint(o)
   const isWide = isWideLang(s)
   const cut = (raw: string, width: number): string => fit(raw, width, isWide)
-  const lines: string[] = [countLine(view, pending, s, c, o.messaging), '']
-  if (view.warning) lines.push(c('alert', view.warning), '')
-  if (view.details) lines.push(c('quiet', view.details), '')
+  const headerLines = (): string[] => {
+    const head: string[] = [countLine(view, pending, s, c, o.messaging), '']
+    if (view.warning) head.push(c('alert', view.warning), '')
+    if (view.details) head.push(c('quiet', view.details), '')
+    return head
+  }
 
   const asks = asksOf(view, pending, s, project => project, agent => agentLabel(agent, s))
   const recentExtra = (view.doneRows ?? []).filter(row => row.confirm != null && !view.recent.some(one => one.key === row.key))
   const recentList = [...view.recent, ...recentExtra]
   const groupRows = view.groups.flatMap(group => group.rows)
-  const isCapped = !o.isIdleOpen && (asks.length > BOARD_WAITING_SHOWN || groupRows.length > BOARD_ACTIVE_SHOWN || view.due.length > BOARD_ACTIVE_SHOWN || recentList.length > BOARD_ACTIVE_SHOWN)
   const hidden = view.hidden.length === 0 ? [] : [c('quiet', s.hiddenCount(view.hidden.length))]
   const news = pending.filter(turn => !turn.isQuestion)
 
-  if (isCapped) {
+  const renderCapped = (): string => {
+    const lines = headerLines()
     const capped = cappedLists(asks, groupRows)
     for (const [title, items] of [[s.sectionQuestionReminders, view.reminder ?? []], [s.sectionOlderQuestions, view.older ?? []]] as const) {
       if (items.length > 0) lines.push(c('quiet', `${title} (${items.length}) · --all`))
@@ -417,15 +420,20 @@ export const boardText = (view: View, pending: readonly PendingTurn[], s: String
       lines.push('')
     }
     if (capped.rows.length > 0) {
-      lines.push(c('accent', `▸ ${s.sectionActive}`, true))
+      let currentProject: string | null = null
       for (const row of capped.rows) {
+        if (row.project !== currentProject) {
+          if (currentProject !== null) lines.push('')
+          lines.push(c('project', cut(`▸ ${row.project}`, o.width), true))
+          currentProject = row.project
+        }
         const name = agentOf(row.agent, row.auto !== null, s)
         const who = name === '' ? '' : ` · ${name}`
         const count = row.total > 0 ? `${row.done}/${row.total} ` : ''
         const needs = boardNeeds(view, row)
         const status = needs === null ? row.status : needsWords(needs, s)
         lines.push(
-          `  ${c('bold', cut(`${row.project} › ${row.title}`, o.width - 4))}`,
+          `  ${c('bold', cut(row.title, o.width - 4))}`,
           `    ${c('quiet', cut(`${count}${status}${who}${row.when ? ` · ${row.when}` : ''}`, o.width - 6))}`,
         )
         const message = messageLine(view, row, s, o)
@@ -458,81 +466,92 @@ export const boardText = (view: View, pending: readonly PendingTurn[], s: String
     return `${lines.join('\n')}\n`
   }
 
-  for (const [title, items] of [[s.sectionQuestionReminders, view.reminder ?? []], [s.sectionOlderQuestions, view.older ?? []]] as const) {
-    if (items.length === 0) continue
-    const isOpen = o.isIdleOpen || o.isQuestionsOpen
-    lines.push(`${title} (${items.length})${isOpen ? '' : ' · --all'}`)
-    if (isOpen) for (const item of items) {
-      lines.push(`  ${cut(`${questionHead(item.project, item.task)} · ${item.when}`, o.width - 4)}`, `    ${cut(`${item.text}${item.note ? ` — ${item.note}` : ''}`, o.width - 6)}`)
-      // A kept question shows only the answer sent to it, as the page's card does: its session has moved on.
-      const message = messageLine(view, { ...item, nativeSession: undefined }, s, o)
-      if (message !== null) lines.push(message)
+  const renderFull = (): string => {
+    const lines = headerLines()
+    for (const [title, items] of [[s.sectionQuestionReminders, view.reminder ?? []], [s.sectionOlderQuestions, view.older ?? []]] as const) {
+      if (items.length === 0) continue
+      const isOpen = o.isIdleOpen || o.isQuestionsOpen
+      lines.push(`${title} (${items.length})${isOpen ? '' : ' · --all'}`)
+      if (isOpen) for (const item of items) {
+        lines.push(`  ${cut(`${questionHead(item.project, item.task)} · ${item.when}`, o.width - 4)}`, `    ${cut(`${item.text}${item.note ? ` — ${item.note}` : ''}`, o.width - 6)}`)
+        // A kept question shows only the answer sent to it, as the page's card does: its session has moved on.
+        const message = messageLine(view, { ...item, nativeSession: undefined }, s, o)
+        if (message !== null) lines.push(message)
+      }
     }
-  }
-  // Questions marked answered in a pane are left out, and counted so they are not lost.
-  if (asks.length === 0) {
-    lines.push(c('done', s.nothingForYou), ...hidden, '')
-  } else {
-    lines.push(c('waiting', `● ${s.sectionWaiting}`, true))
-    for (const ask of asks) {
-      lines.push(`  ${c('project', cut(ask.where + (ask.task ? ` › ${ask.task}` : ''), o.width - 4))}`, `    ${cut(ask.text, o.width - 6)}`)
-      const message = ask.source === undefined ? null : messageLine(view, ask.source, s, o)
-      if (message !== null) lines.push(message)
-      // A Codex card with no process to check, quiet past two minutes (#1092): it may be closed, never closed.
-      if (ask.mayBeClosed === true) lines.push(`    ${c('quiet', cut(s.windowMayBeClosed, o.width - 6))}`)
+    // Questions marked answered in a pane are left out, and counted so they are not lost.
+    if (asks.length === 0) {
+      lines.push(c('done', s.nothingForYou), ...hidden, '')
+    } else {
+      lines.push(c('waiting', `● ${s.sectionWaiting}`, true))
+      for (const ask of asks) {
+        lines.push(`  ${c('project', cut(ask.where + (ask.task ? ` › ${ask.task}` : ''), o.width - 4))}`, `    ${cut(ask.text, o.width - 6)}`)
+        const message = ask.source === undefined ? null : messageLine(view, ask.source, s, o)
+        if (message !== null) lines.push(message)
+        // A Codex card with no process to check, quiet past two minutes (#1092): it may be closed, never closed.
+        if (ask.mayBeClosed === true) lines.push(`    ${c('quiet', cut(s.windowMayBeClosed, o.width - 6))}`)
+      }
+      lines.push(...hidden.map(line => `  ${line}`), '')
     }
-    lines.push(...hidden.map(line => `  ${line}`), '')
-  }
 
-  if ((view.stoppedAsking ?? 0) > 0) lines.push(c('quiet', s.stoppedAsking(view.stoppedAsking!)), '')
+    if ((view.stoppedAsking ?? 0) > 0) lines.push(c('quiet', s.stoppedAsking(view.stoppedAsking!)), '')
 
-  if (view.due.length > 0) {
-    lines.push(c('alert', `⚑ ${s.sectionDue}`))
-    for (const row of view.due) lines.push(`  ${cut(`${row.project} › ${row.title}${row.due ? ` · ${row.due.left}` : ''}`, o.width - 4)}`)
-    lines.push('')
-  }
-
-  for (const group of view.groups) {
-    if (group.rows.length === 0) continue
-    const summary = cut(`  ${group.summary}`, Math.max(0, o.width - 3))
-    lines.push(c('project', cut(`▸ ${group.project}`, o.width - displayColumns(summary, isWide)), true) + c('quiet', summary))
-    for (const row of group.rows) lines.push(...rowLines(view, row, s, o))
-    lines.push('')
-  }
-
-  for (const [rows, count] of [[view.idle, s.idleCount], [view.stopped, s.stoppedCount]] as const) {
-    if (rows.length === 0) continue
-    const shown = o.isIdleOpen ? rows : o.isQuestionsOpen ? rows.filter(row => (row.questions?.length ?? 0) > 0) : []
-    lines.push(c('quiet', shown.length === rows.length ? count(rows.length) : `${count(rows.length)} · --all`))
-    for (const row of shown) {
-      lines.push(`  ${c('project', cut(row.project, o.width - 4), true)}`, ...rowLines(view, row, s, o, true))
+    if (view.due.length > 0) {
+      lines.push(c('alert', `⚑ ${s.sectionDue}`))
+      for (const row of view.due) lines.push(`  ${cut(`${row.project} › ${row.title}${row.due ? ` · ${row.due.left}` : ''}`, o.width - 4)}`)
+      lines.push('')
     }
-    lines.push('')
-  }
 
-  if (recentList.length > 0) {
-    lines.push(c('done', s.sectionRecent))
-    for (const item of recentList) {
-      lines.push(`  ${cut(`${item.project} › ${item.title}${item.when ? ` · ${item.when}` : ''}`, o.width - 4)}`)
-      for (const question of item.questions ?? []) lines.push(`    ${cut(`${question.text}${question.note ? ` — ${question.note}` : ''}`, o.width - 6)}`)
+    for (const group of view.groups) {
+      if (group.rows.length === 0) continue
+      const summary = cut(`  ${group.summary}`, Math.max(0, o.width - 3))
+      lines.push(c('project', cut(`▸ ${group.project}`, o.width - displayColumns(summary, isWide)), true) + c('quiet', summary))
+      for (const row of group.rows) lines.push(...rowLines(view, row, s, o))
+      lines.push('')
     }
-    lines.push('')
-  }
-  if (news.length > 0) {
-    lines.push(c('accent', `◐ ${s.boardInbox}`))
-    for (const turn of news) lines.push(`  ${cut(`${[turn.project, agentLabel(turn.agent, s)].filter(part => part !== '').join(' · ')}: ${turn.text}`, o.width - 4)}`)
-    lines.push('')
+
+    for (const [rows, count] of [[view.idle, s.idleCount], [view.stopped, s.stoppedCount]] as const) {
+      if (rows.length === 0) continue
+      const shown = o.isIdleOpen ? rows : o.isQuestionsOpen ? rows.filter(row => (row.questions?.length ?? 0) > 0) : []
+      lines.push(c('quiet', shown.length === rows.length ? count(rows.length) : `${count(rows.length)} · --all`))
+      for (const row of shown) {
+        lines.push(`  ${c('project', cut(row.project, o.width - 4), true)}`, ...rowLines(view, row, s, o, true))
+      }
+      lines.push('')
+    }
+
+    if (recentList.length > 0) {
+      lines.push(c('done', s.sectionRecent))
+      for (const item of recentList) {
+        lines.push(`  ${cut(`${item.project} › ${item.title}${item.when ? ` · ${item.when}` : ''}`, o.width - 4)}`)
+        for (const question of item.questions ?? []) lines.push(`    ${cut(`${question.text}${question.note ? ` — ${question.note}` : ''}`, o.width - 6)}`)
+      }
+      lines.push('')
+    }
+    if (news.length > 0) {
+      lines.push(c('accent', `◐ ${s.boardInbox}`))
+      for (const turn of news) lines.push(`  ${cut(`${[turn.project, agentLabel(turn.agent, s)].filter(part => part !== '').join(' · ')}: ${turn.text}`, o.width - 4)}`)
+      lines.push('')
+    }
+
+    // An empty board names the command that connects the first agent (#256). A finished
+    // task counts even with no questions: `recent` holds it, not only `recentQuestions`.
+    if (view.groups.every(group => group.rows.length === 0) && asks.length === 0 && news.length === 0 && view.idle.length === 0 && view.stopped.length === 0 && view.due.length === 0 && recentList.length === 0) lines.push(c('quiet', s.empty), c('quiet', s.boardNoAgents), '')
+    // Runs agents started for themselves, with no session known: one folded line, never in the counts (#399).
+    if (view.background) lines.push(c('quiet', cut(view.background, o.width)), '')
+    for (const line of view.health ?? []) lines.push(...wrapNote(line, o.width - 2, isWide).map(part => c('quiet', part)))
+    if (done.length > 0) lines.push('', ...done.map(words => c('done', `✓ ${cut(words, o.width - 2)}`)))
+
+    return `${lines.join('\n').replace(/\n+$/, '')}\n`
   }
 
-  // An empty board names the command that connects the first agent (#256). A finished
-  // task counts even with no questions: `recent` holds it, not only `recentQuestions`.
-  if (view.groups.every(group => group.rows.length === 0) && asks.length === 0 && news.length === 0 && view.idle.length === 0 && view.stopped.length === 0 && view.due.length === 0 && recentList.length === 0) lines.push(c('quiet', s.empty), c('quiet', s.boardNoAgents), '')
-  // Runs agents started for themselves, with no session known: one folded line, never in the counts (#399).
-  if (view.background) lines.push(c('quiet', cut(view.background, o.width)), '')
-  for (const line of view.health ?? []) lines.push(...wrapNote(line, o.width - 2, isWide).map(part => c('quiet', part)))
-  if (done.length > 0) lines.push('', ...done.map(words => c('done', `✓ ${cut(words, o.width - 2)}`)))
-
-  return `${lines.join('\n').replace(/\n+$/, '')}\n`
+  if (o.isIdleOpen) return renderFull()
+  if (asks.length > BOARD_WAITING_SHOWN || groupRows.length > BOARD_ACTIVE_SHOWN || view.due.length > BOARD_ACTIVE_SHOWN || recentList.length > BOARD_ACTIVE_SHOWN) {
+    return renderCapped()
+  }
+  const full = renderFull()
+  const lineCount = full === '' ? 0 : full.replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n').length
+  return lineCount <= PRINT_MAX_LINES ? full : renderCapped()
 }
 
 // The board for a phone, in a chat app (`--chat`): its reply is sent as it is, so nothing in
@@ -1128,7 +1147,11 @@ export const boardLayout = (view: View, pending: readonly PendingTurn[], state: 
     }
     const askIdx = selectedItem === undefined ? -1 : askItems.findIndex(one => one.key === selectedItem.key)
     const rowIdx = selectedItem === undefined ? -1 : rowItems.findIndex(one => one.key === selectedItem.key)
-    const capped = cappedLists(askItems, rowItems, waitingCap, activeCap, Math.max(0, askIdx - waitingCap + 1), Math.max(0, rowIdx - activeCap + 1))
+    const isSelectedAsk = selectedItem?.type === 'ask' && !selectedItem.key.startsWith('older:')
+    const isSelectedActiveRow = selectedItem?.type === 'row' && !recentRowKeys.has(selectedItem.row.key)
+    const effWaiting = isSelectedAsk ? Math.max(1, waitingCap) : waitingCap
+    const effActive = isSelectedActiveRow ? Math.max(1, activeCap) : activeCap
+    const capped = cappedLists(askItems, rowItems, effWaiting, effActive, Math.max(0, askIdx - effWaiting + 1), Math.max(0, rowIdx - effActive + 1))
     const shownKeys = new Set([...capped.asks.map(one => one.key), ...capped.rows.map(one => one.key)])
     const lastAskKey = capped.asks.at(-1)?.key
     const lastRowKey = capped.rows.at(-1)?.key
@@ -1243,26 +1266,31 @@ export const boardLayout = (view: View, pending: readonly PendingTurn[], state: 
       resultLines('    ')
     }
     // What finished, as on the page, with its Archive now: t moves all of it at once.
+    const drawRecentItem = (item: (typeof recentList)[number]): void => {
+      const index = items.findIndex(one => one.type === 'row' && one.row.key === item.key)
+      const selectable = items[index]
+      const isHere = index >= 0 && index === at
+      const from = lines.length
+      lines.push(`${isHere ? c('accent', '›', true) : ' '} ${c('done', '✓')} ${titled(4, `${item.project} › ${item.title}`, item.when, isHere, 'quiet')}`)
+      if (selectable !== undefined && (result?.key === selectable.key || host === selectable.key)) resultLines('    ')
+      // Open, its steps say the question themselves.
+      if (selectable?.type === 'row' && state.open === selectable.key) rowDetails({ ...selectable.row, question: null })
+      else for (const question of item.questions ?? []) lines.push(`    ${cut(`${question.text}${question.note ? ` — ${question.note}` : ''}`, o.width - 6)}`)
+      if (isHere) focus = [from, lines.length - 1]
+    }
     if (recentList.length > 0) {
       if (recentList.length > maxRecent) {
         if (lines.at(-1) !== '') lines.push('')
         lines.push(`${c('done', cut(`✓ ${s.sectionRecent} (${recentList.length})`, o.width), true)}${c('quiet', cut(`  ${s.boardKeyArchiveDone}`, o.width - cols(`✓ ${s.sectionRecent} (${recentList.length})`)))}`)
+        if (selectedItem?.type === 'row' && recentRowKeys.has(selectedItem.row.key)) {
+          const selectedRecent = recentList.find(one => one.key === selectedItem.row.key)
+          if (selectedRecent !== undefined) drawRecentItem(selectedRecent)
+        }
       } else {
         const heading = `✓ ${s.sectionRecent}`
         if (lines.at(-1) !== '') lines.push('')
         lines.push(`${c('done', cut(heading, o.width), true)}${c('quiet', cut(`  ${s.boardKeyArchiveDone}`, o.width - cols(heading)))}`)
-        for (const item of recentList) {
-          const index = items.findIndex(one => one.type === 'row' && one.row.key === item.key)
-          const selectable = items[index]
-          const isHere = index >= 0 && index === at
-          const from = lines.length
-          lines.push(`${isHere ? c('accent', '›', true) : ' '} ${c('done', '✓')} ${titled(4, `${item.project} › ${item.title}`, item.when, isHere, 'quiet')}`)
-          if (selectable !== undefined && (result?.key === selectable.key || host === selectable.key)) resultLines('    ')
-          // Open, its steps say the question themselves.
-          if (selectable?.type === 'row' && state.open === selectable.key) rowDetails({ ...selectable.row, question: null })
-          else for (const question of item.questions ?? []) lines.push(`    ${cut(`${question.text}${question.note ? ` — ${question.note}` : ''}`, o.width - 6)}`)
-          if (isHere) focus = [from, lines.length - 1]
-        }
+        for (const item of recentList) drawRecentItem(item)
       }
     }
     if (isEmptyBoard(view, pending)) {

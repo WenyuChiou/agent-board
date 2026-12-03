@@ -862,6 +862,52 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
     const top = view.focus
     const more = Math.max(0, view.waiting.length - (top?.type === 'ask' ? 1 : 0))
     const othersLabel = view.current === null ? s.sectionActive : s.sectionOther
+    const alerts = [
+      view.warning,
+      model.hasPendingQuestionsProblem ? s.inboxQuestionNotKept : undefined,
+      model.hasQuestionsProblem ? s.questionsUnreadable() : undefined,
+    ]
+      .filter((one): one is string => Boolean(one))
+      .map(one => one.replace(/\s+/g, ' ').trim())
+    const hasAlertRow = alerts.length > 0 || Boolean(view.isCleanable)
+    const othersButton = (
+      <Button key="section::others" plain onPress={buttonPress('section::others', () => actions.toggleSection('others'), true)}>
+        {`▸ ${othersLabel} (${view.active.length})`}
+      </Button>
+    )
+    const hasShelves = view.due.length > 0 || view.stopped.length > 0 || view.idle.length > 0 || recentCount > 0 || view.hidden.length > 0 || (view.older?.length ?? 0) > 0
+    const shelfButtons = [
+      view.stopped.length > 0 ? (
+        <Button key="section::stopped" plain onPress={buttonPress('section::stopped', () => actions.toggleSection('stopped'), true)}>
+          {`▸ ${s.stoppedCount(view.stopped.length)}`}
+        </Button>
+      ) : null,
+      view.idle.length > 0 ? (
+        <Button key="section::idle" plain onPress={buttonPress('section::idle', () => actions.toggleSection('idle'), true)}>
+          {`▸ ${s.idleCount(view.idle.length)}`}
+        </Button>
+      ) : null,
+      view.due.length > 0 ? (
+        <Button key="section::due" plain onPress={buttonPress('section::due', () => actions.toggleSection('due'), true)}>
+          {`▸ ${s.sectionDue} (${view.due.length})`}
+        </Button>
+      ) : null,
+      recentCount > 0 ? (
+        <Button key="section::recent" plain onPress={buttonPress('section::recent', () => actions.toggleSection('recent'), true)}>
+          {`▸ ${s.sectionRecent} (${recentCount})`}
+        </Button>
+      ) : null,
+      view.hidden.length > 0 ? (
+        <Button key="section::hidden" plain onPress={buttonPress('section::hidden', () => actions.toggleSection('hidden'), true)}>
+          {`▸ ${s.hiddenCount(view.hidden.length)}`}
+        </Button>
+      ) : null,
+      (view.older?.length ?? 0) > 0 ? (
+        <Button key="section::older" plain onPress={buttonPress('section::older', () => actions.toggleSection('older'), true)}>
+          {`▸ ${s.sectionOlderQuestions} (${view.older!.length})`}
+        </Button>
+      ) : null,
+    ]
     return (
       <Box flexDirection="column">
         <Box flexDirection="row" columnGap={2}>
@@ -878,6 +924,16 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
           ))}
           {queued > 0 && <Text color={palette.muted}>{`◌ ${queued}`}</Text>}
         </Box>
+        {hasAlertRow && (
+          <Box flexDirection="row" columnGap={2}>
+            {alerts.length > 0 && <Text color={palette.alert}>{alerts.join(' · ')}</Text>}
+            {view.isCleanable && (
+              <Button key="clean" plain onPress={buttonPress('clean', actions.cleanUp)}>
+                {s.cleanUp}
+              </Button>
+            )}
+          </Box>
+        )}
         <Box flexDirection="row" columnGap={1}>
           {top === null ? (
             <Text color={palette.done}>{s.nothingForYou}</Text>
@@ -897,43 +953,11 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
             </Button>
           )}
         </Box>
-        <Box flexDirection="row">
-          <Button key="section::others" plain onPress={buttonPress('section::others', () => actions.toggleSection('others'), true)}>
-            {`▸ ${othersLabel} (${view.active.length})`}
-          </Button>
-        </Box>
-        {(view.due.length > 0 || view.stopped.length > 0 || view.idle.length > 0 || recentCount > 0 || view.hidden.length > 0 || (view.older?.length ?? 0) > 0) && (
+        {!hasAlertRow && <Box flexDirection="row">{othersButton}</Box>}
+        {(hasAlertRow || hasShelves) && (
           <Box flexDirection="row" columnGap={2}>
-            {view.stopped.length > 0 && (
-              <Button key="section::stopped" plain onPress={buttonPress('section::stopped', () => actions.toggleSection('stopped'), true)}>
-                {`▸ ${s.stoppedCount(view.stopped.length)}`}
-              </Button>
-            )}
-            {view.idle.length > 0 && (
-              <Button key="section::idle" plain onPress={buttonPress('section::idle', () => actions.toggleSection('idle'), true)}>
-                {`▸ ${s.idleCount(view.idle.length)}`}
-              </Button>
-            )}
-            {view.due.length > 0 && (
-              <Button key="section::due" plain onPress={buttonPress('section::due', () => actions.toggleSection('due'), true)}>
-                {`▸ ${s.sectionDue} (${view.due.length})`}
-              </Button>
-            )}
-            {recentCount > 0 && (
-              <Button key="section::recent" plain onPress={buttonPress('section::recent', () => actions.toggleSection('recent'), true)}>
-                {`▸ ${s.sectionRecent} (${recentCount})`}
-              </Button>
-            )}
-            {view.hidden.length > 0 && (
-              <Button key="section::hidden" plain onPress={buttonPress('section::hidden', () => actions.toggleSection('hidden'), true)}>
-                {`▸ ${s.hiddenCount(view.hidden.length)}`}
-              </Button>
-            )}
-            {(view.older?.length ?? 0) > 0 && (
-              <Button key="section::older" plain onPress={buttonPress('section::older', () => actions.toggleSection('older'), true)}>
-                {`▸ ${s.sectionOlderQuestions} (${view.older!.length})`}
-              </Button>
-            )}
+            {hasAlertRow && othersButton}
+            {shelfButtons}
           </Box>
         )}
         <Box flexDirection="row" gap={2}>
