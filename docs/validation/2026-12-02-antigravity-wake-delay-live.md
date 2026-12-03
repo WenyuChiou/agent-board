@@ -1,7 +1,8 @@
 # Live run: how soon after a Stop hook returns the Antigravity app takes `send-message` (#1890)
 
-One session, 2026-12-02, synthetic prompts only. Runs 1-3 are the record #1890 asked for before the sidecar's idle wait
-(10 s until that change) was shortened; [a short run of the build that shortened it](#run-of-the-build) follows them.
+One session, 2026-12-02, synthetic prompts only. Runs 1-3 are the record #1890 asked for before the sidecar's 10 s idle
+wait could be shortened; [a short run of a build with a 1 s wait](#run-of-the-build) follows them. The wait stays 10 s
+([The idle wait](#the-idle-wait)).
 
 Questions: what `agentapi send-message` does when it is sent 0, 0.5, 1, 2 and 5 s after a conversation's `Stop` hook
 returned (a new turn, or joined into the ending turn); when the app shows the conversation idle; whether the app can
@@ -81,20 +82,24 @@ start was not examined.
 
 ## The idle wait
 
-No timing tried here was unsafe. After the return, 0 s included, no call joined the ending turn (50 runs); sent 0.5 s
-into a `Stop` hook that was still sleeping, the line was held by the app, which started a new turn once the hook had
-written (10 runs).
+No timing tried in runs 1-3 put a send into the ending turn. After the return, 0 s included, no call joined it (50 runs);
+sent 0.5 s into a `Stop` hook that was still sleeping, the line was held by the app, which started a new turn once the
+hook had written (10 runs).
 
-The board cannot see the return. The code change of #1890 counts from a mark the hook worker writes as its last act;
-after that mark the process still has to exit, and the app then runs the board's second `Stop` command, which these
-probes did not have. As a margin for that, the change takes a wait of 1 s from the mark rather than 0: no run measured
-the second `Stop` command or a wait counted from a mark.
+A safe wait asks more than a new turn: the woken turn takes the board's message (the answer on #1890, 2026-12-03). In
+the run of the build below, with a 1 s wait, all nine presses made as soon as the end mark was seen started a new turn,
+and only six of those turns took the message. So this record shows no wait under 10 s safe, and #2166 keeps the 10 s
+wait. What it changes is what the wait counts from: every `Stop` line of the turn log settled, on the board's own clock.
+A shorter wait needs a run that shows every woken turn taking its message on a busy computer; the take that misses there
+is #2175.
 
 ## Run of the build
 
-The change of #1890 as built (commit f9563e71 of #2166), with the board's own hooks, sidecar and board server, in the
-same test home, app version and project, in a new conversation. In that build a mark carried a token of its own; later
-commits of #2166 give it its `Stop` line's token and count it for that line only, and no live run was made of them. The model and permission mode were not read again.
+#2166 as built at commit f9563e71, which waited 1 s from the end mark, with the board's own hooks, sidecar and board
+server, in the same test home, app version and project, in a new conversation. In that build a mark carried a token of
+its own and the wait followed the last `Stop` line; later commits of #2166 give a mark its `Stop` line's token, wait for
+every `Stop` line to be settled and keep the 10 s wait, and no live run was made of them. The model and permission mode
+were not read again.
 `setup --update --apply` changes code an agent runs only after a person types the answer, so the build was installed
 fresh into a throwaway home, and the test home's Antigravity hooks file, sidecar settings and sidecar script were pointed
 at it (copied aside first and put back afterwards). A script pressed Send through the board's `/api/messages/send`, read
@@ -124,8 +129,8 @@ Such a message stays queued, is not woken a second time and waits for a later tu
 
 - The board's own hooks and sidecar in runs 1-3: both were replaced by probes, so the two `Stop` commands the board
   installs ran only in the run of the build.
-- How the board matches a mark to its `Stop` line as #2166 ends: changed after the run of the build and covered by its
-  tests only. When the app takes a send, which the runs measured, does not depend on it.
+- #2166 as it ends (10 s once every `Stop` line is settled, a mark matched to its line by token): changed after the run
+  of the build and covered by its tests only. No run in this note waited 10 s.
 - Turns that call tools: the 77 `Stop`s the probes logged came from one conversation and all ended `NO_TOOL_CALL`, and
   the turns of the build's run were asked to use none.
 - A call made between the `Stop` hook's output and its return: the probe sent either after the return or while the hook

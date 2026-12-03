@@ -40,8 +40,8 @@ const TOKEN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/
 const START_LINE = /^\nS [0-9a-f]{32}\n$/
 // A Stop's line and the end mark its worker appends as its last act (#1890).
 const STOP_LINES = /^\nE \d+ \d+ [0-9a-f]{32}\n\nER \d+ [0-9a-f]{32}\n$/
-// Where the log's last Stop line begins, as the board reads it once its end mark is there.
-const lastStop = text => ({ line: text.lastIndexOf('\nE '), isReturned: true })
+// Every Stop line of the log, as the board reads them once each has its end mark.
+const stopsOf = text => [...text.matchAll(/\nE (?=\d)/g)].map(found => ({ line: found.index, isReturned: true }))
 
 // A board's message store with its gate, and beside it each conversation's turn log, by the name Antigravity's hooks give
 // it, written here as they write it (D2, #1396): a turn start appends one line `S <token>` and sends its number, the
@@ -133,8 +133,9 @@ const world = (reports = { [APP]: T - 20_000, [APP_2]: T - 20_000, [TERMINAL]: T
   const stopSeen = (session, at, options) => { stop(session, at, false, options); return poll(at) }
   // The model reports it waits: its row reads waiting, written now.
   const report = (session, now) => { reports[session] = now; write(session, now) }
-  // A conversation whose last turn started 30 s ago and stopped 20 s ago.
-  const ready = (session, surface = IDE) => { enroll(session, surface, T - 30_000); stop(session, T - 20_000) }
+  // A conversation whose last turn stopped a minute ago, which a poll then read: long enough ago that the wait is over at T
+  // and that poll does not make the sidecar read as on.
+  const ready = (session, surface = IDE) => { enroll(session, surface, T - 90_000); stopSeen(session, T - 60_000) }
   const send = (session, id, now) => hub.act('send', { id, target: mailboxId('antigravity', session), turn: 'session', text: `Synthetic note ${id}` }, now)
   const poll = now => hub.act('wake-poll', { agent: 'antigravity' }, now)
   const shown = (id, now) => hub.snapshot(now).messages.find(one => one.id === id)
@@ -335,8 +336,8 @@ test('the app\'s idle route sends at once only while the sidecar has polled with
   assert.equal(card({ connections: [], mailboxes: box, messages: [] }, T).line, 'nextTurn')
 }))
 
-test('no wake while a turn runs, none within 1 s of its Stop, and none while a wake\'s turn runs until that turn\'s Stop', () => using(w => {
-  assert.equal(WAKE_IDLE_MS, 1_000)
+test('no wake while a turn runs, none within 10 s of its Stop, and none while a wake\'s turn runs until that turn\'s Stop', () => using(w => {
+  assert.equal(WAKE_IDLE_MS, 10_000)
   // A turn has started and has not stopped: nothing is woken however long it runs.
   w.enroll(APP, IDE, T - 30_000)
   w.poll(T)
@@ -358,7 +359,7 @@ test('no wake while a turn runs, none within 1 s of its Stop, and none while a w
   assert.equal(w.poll(T + 200_000 + WAKE_IDLE_MS).wakes[0]?.id, 'm-second')
 }))
 
-test('a progress report that reads waiting before the turn\'s Stop starts no wake, and one wake follows 1 s after the Stop', () => using(w => {
+test('a progress report that reads waiting before the turn\'s Stop starts no wake, and one wake follows 10 s after the Stop', () => using(w => {
   // The turn starts with nothing queued, and the sidecar is on.
   delete w.reports[APP]
   w.enroll(APP, IDE, T)
@@ -368,9 +369,8 @@ test('a progress report that reads waiting before the turn\'s Stop starts no wak
   assert.equal(w.send(APP, 'm-early', T + 1000).line, 'now')
   assert.deepEqual(w.poll(T + 1000 + 2 * WAKE_IDLE_MS), { wakes: [] })
   w.stopSeen(APP, T + 25_000)
-  // The second in the title, as a number: a wait that grows or shrinks fails here.
-  assert.deepEqual(w.poll(T + 25_999), { wakes: [] })
-  const { wakes } = w.poll(T + 26_000)
+  assert.deepEqual(w.poll(T + 25_000 + WAKE_IDLE_MS - 1), { wakes: [] })
+  const { wakes } = w.poll(T + 25_000 + WAKE_IDLE_MS)
   assert.deepEqual(wakes.map(one => one.id), ['m-early'])
   assert.deepEqual(w.hub.act('wake-attempt', { id: wakes[0].id, nonce: wakes[0].nonce }, T + 36_000), { ok: true })
   assert.deepEqual(w.poll(T + 60_000), { wakes: [] })
@@ -380,7 +380,7 @@ test('a turn start whose board call failed starts no wake while its progress row
   w.enroll(APP, IDE, T - 30_000)
   w.stop(APP, T)
   w.poll(T)
-  // Sent soon after the Stop, on the idle route.
+  // Sent within 10 s of the Stop, on the idle route.
   assert.equal(w.send(APP, 'm-mid', T + 2000).line, 'now')
   // A new turn starts: its hook appends its line to the turn log and writes the progress row as working, but its take never
   // reaches the board.
@@ -389,7 +389,7 @@ test('a turn start whose board call failed starts no wake while its progress row
   assert.deepEqual(w.poll(T + 15_000), { wakes: [] })
   assert.deepEqual(w.poll(T + 60_000), { wakes: [] })
   assert.equal(w.shown('m-mid', T + 60_000).wake, undefined)
-  // That turn's Stop; 1 s later the message is woken.
+  // That turn's Stop; 10 s later the message is woken.
   w.stopSeen(APP, T + 60_000)
   assert.deepEqual(w.poll(T + 60_000 + WAKE_IDLE_MS).wakes.map(one => one.id), ['m-mid'])
 }))
@@ -425,7 +425,7 @@ test('a failed take and a waiting report in the Stop\'s own second start no wake
   w.report(APP, T + 600)
   assert.deepEqual(w.poll(T + 15_000), { wakes: [] })
   assert.deepEqual(w.poll(T + 60_000), { wakes: [] })
-  // That turn's own Stop; 1 s later the message is woken.
+  // That turn's own Stop; 10 s later the message is woken.
   w.stopSeen(APP, T + 60_000)
   assert.deepEqual(w.poll(T + 60_000 + WAKE_IDLE_MS).wakes.map(one => one.id), ['m-mid'])
 }))
@@ -441,7 +441,7 @@ test('a Stop call that reaches the board after the next turn\'s take and report 
   assert.equal(w.send(APP, 'm-late', T + 1600).line, 'now')
   w.stopCall(APP, T + 2000)
   assert.deepEqual(w.poll(T + 15_000), { wakes: [] })
-  // The running turn's own Stop; 1 s later the message is woken.
+  // The running turn's own Stop; 10 s later the message is woken.
   w.stopSeen(APP, T + 30_000)
   assert.deepEqual(w.poll(T + 30_000 + WAKE_IDLE_MS).wakes.map(one => one.id), ['m-late'])
 }))
@@ -457,7 +457,7 @@ test('a repeated identical hook event after a failed take starts no wake', () =>
   assert.equal(w.enroll(APP, IDE, T + 300, undefined, { isTakeLost: true }), null)
   assert.equal(w.enroll(APP, IDE, T + 4000, undefined, { isRowKept: true, isTakeLost: true }), null)
   assert.deepEqual(w.poll(T + 15_000), { wakes: [] })
-  // The turn's Stop ends the last turn started, so the message is woken 1 s later.
+  // The turn's Stop ends the last turn started, so the message is woken 10 s later.
   w.stopSeen(APP, T + 60_000)
   assert.deepEqual(w.poll(T + 60_000 + WAKE_IDLE_MS).wakes.map(one => one.id), ['m-mid'])
 }))
@@ -534,10 +534,10 @@ test('a Stop that read the log\'s size before the next turn\'s take does not end
   // The Stop appends its line with the size it read first, then the model reports waiting and a message is sent.
   w.stop(APP, T - 20_000, false, { size })
   assert.match(w.text(APP).slice(36), STOP_LINES)
-  assert.deepEqual(turnsOfLog(w.text(APP)), { started: 1, stopped: 1, stop: lastStop(w.text(APP)), size: w.sizeOf(APP) })
+  assert.deepEqual(turnsOfLog(w.text(APP)), { started: 1, stopped: 1, stops: stopsOf(w.text(APP)), size: w.sizeOf(APP) })
   w.poll(T)
   assert.equal(w.send(APP, 'm-786', T).line, 'now')
-  // Long after: one stopped against a take that sent two, so no wake is listed and an attempt is refused.
+  // Ten seconds on: one stopped against a take that sent two, so no wake is listed and an attempt is refused.
   assert.deepEqual(w.poll(T + 15_000), { wakes: [] })
   assert.deepEqual(w.hub.act('wake-attempt', { id: 'm-786', nonce: w.nonceOf('m-786') }, T + 15_000), { ok: false, code: 'NOT_HELD' })
   // That turn's own Stop ends no line of its own, so the hold stays until the next turn's take hands the message over.
@@ -558,7 +558,7 @@ test('a start appended after a Stop read the log\'s size stays open and holds th
   w.enroll(APP, IDE, T - 25_000)
   w.stop(APP, T - 20_000, false, { size })
   assert.equal(w.text(APP).indexOf('\nS ', 1) >= size, true)
-  assert.deepEqual(turnsOfLog(w.text(APP)), { started: 2, stopped: 1, stop: lastStop(w.text(APP)), size: w.sizeOf(APP) })
+  assert.deepEqual(turnsOfLog(w.text(APP)), { started: 2, stopped: 1, stops: stopsOf(w.text(APP)), size: w.sizeOf(APP) })
   w.poll(T)
   assert.equal(w.send(APP, 'm-open', T).line, 'now')
   assert.deepEqual(w.poll(T + 60_000), { wakes: [] })
@@ -586,11 +586,11 @@ test('two Stops that read the same size end the same turns, and a start appended
   w.stop(APP, T - 30_000, false, { size })
   w.enroll(APP, IDE, T - 24_000)
   w.stop(APP, T - 20_000, false, { size })
-  assert.deepEqual(turnsOfLog(w.text(APP)), { started: 2, stopped: 1, stop: lastStop(w.text(APP)), size: w.sizeOf(APP) })
+  assert.deepEqual(turnsOfLog(w.text(APP)), { started: 2, stopped: 1, stops: stopsOf(w.text(APP)), size: w.sizeOf(APP) })
   w.poll(T)
   w.send(APP, 'm-overlap', T)
   assert.deepEqual(w.poll(T + 60_000), { wakes: [] })
-  // That turn's own Stop ends it, and the wake goes in 1 s later.
+  // That turn's own Stop ends it, and the wake goes in 10 s later.
   w.stopSeen(APP, T + 61_000)
   assert.deepEqual(w.poll(T + 61_000 + WAKE_IDLE_MS).wakes.map(one => one.id), ['m-overlap'])
 }))
@@ -606,11 +606,11 @@ test('a Stop ends every start that begins before the size it read, in one append
   assert.equal(w.text(APP).startsWith(before), true)
   assert.equal(added.startsWith(`\nE 72 ${T - 20_000} `), true)
   assert.match(added, STOP_LINES)
-  assert.deepEqual(turnsOfLog(w.text(APP)), { started: 2, stopped: 2, stop: lastStop(w.text(APP)), size: w.sizeOf(APP) })
+  assert.deepEqual(turnsOfLog(w.text(APP)), { started: 2, stopped: 2, stops: stopsOf(w.text(APP)), size: w.sizeOf(APP) })
   // The standing edge: a next turn whose line landed before the size was read is ended by that Stop too.
   w.enroll(APP, IDE, T - 10_000)
   w.stop(APP, T - 9_000)
-  assert.deepEqual(turnsOfLog(w.text(APP)), { started: 3, stopped: 3, stop: lastStop(w.text(APP)), size: w.sizeOf(APP) })
+  assert.deepEqual(turnsOfLog(w.text(APP)), { started: 3, stopped: 3, stops: stopsOf(w.text(APP)), size: w.sizeOf(APP) })
   // No lock and no temporary file is left (the board's own server lock is not the Stop's).
   assert.deepEqual(readdirSync(dirname(w.log(APP))).filter(name => name.includes('.turns.') && !name.endsWith('.turns.log')), [])
 }))
@@ -940,13 +940,14 @@ const workerHome = async () => {
   writeFileSync(refuse, `const fs = require('node:fs'), open = fs.openSync
 fs.openSync = (target, flags, ...rest) => { if (String(target).endsWith('.turns.log') && flags === 'a') throw Object.assign(new Error('EPERM'), { code: 'EPERM' }); return open(target, flags, ...rest) }
 `)
-  // A preload under which the worker's write of a turn-log line with this beginning fails, or is cut short, every time.
-  const faulty = (name, beginning, isCut) => {
+  // A preload under which the worker's write of a turn-log line with this beginning fails every time, or is cut: after 10
+  // bytes, or, for 'newline', just before its final newline. The one E a retry begins with is not part of the line.
+  const faulty = (name, beginning, cut) => {
     const preload = join(home, `${name}.cjs`)
     writeFileSync(preload, `const fs = require('node:fs'), write = fs.writeSync
 fs.writeSync = (fd, data, ...rest) => {
-  if (!Buffer.isBuffer(data) || !data.toString('latin1').startsWith(${JSON.stringify(beginning)})) return write(fd, data, ...rest)
-  ${isCut ? 'return write(fd, data, 0, 10)' : "throw Object.assign(new Error('EIO'), { code: 'EIO' })"}
+  if (!Buffer.isBuffer(data) || !data.toString('latin1').replace(/^E(?=\\n)/, '').startsWith(${JSON.stringify(beginning)})) return write(fd, data, ...rest)
+  ${cut ? `return write(fd, data, 0, ${cut === 'newline' ? 'data.length - 1' : 10})` : "throw Object.assign(new Error('EIO'), { code: 'EIO' })"}
 }
 `)
     return preload
@@ -1021,7 +1022,7 @@ fs.lstatSync = (target, ...rest) => {
     assert.equal(Number(b), 36)
     assert.ok(Number(at) >= before && Number(at) <= Date.now(), at)
     assert.equal(token, stopped.token)
-    assert.deepEqual(turnsOfLog(h.text()), { started: 2, stopped: 1, stop: lastStop(h.text()), size: h.text().length })
+    assert.deepEqual(turnsOfLog(h.text()), { started: 2, stopped: 1, stops: stopsOf(h.text()), size: h.text().length })
     // A healthy board script is told which file the worker wrote, which mark and the token of its line.
     const started = h.hook('PreInvocation')
     assert.deepEqual(Object.keys(started).sort(), ['file', 'mark', 'token'])
@@ -1148,7 +1149,7 @@ test('a Stop size larger than the log is never appended, and a stop line that na
   w.enroll(APP, IDE, T - 30_000)
   w.append(APP, `\nE 99999 ${T - 20_000} ${'e'.repeat(32)}\n`)
   w.append(APP, `\nE ${w.sizeOf(APP) + 1} ${T - 20_000} ${'e'.repeat(32)}\n`)
-  assert.deepEqual(turnsOfLog(w.text(APP)), { started: 1, stopped: 0, size: w.sizeOf(APP) })
+  assert.deepEqual(turnsOfLog(w.text(APP)), { started: 1, stopped: 0, stops: [], size: w.sizeOf(APP) })
   w.poll(T)
   w.send(APP, 'm-forged', T)
   assert.deepEqual(w.poll(T + 1000), { wakes: [] })
@@ -1158,7 +1159,7 @@ test('a Stop size larger than the log is never appended, and a stop line that na
   w.markEnd(APP, size)
   assert.equal(turnsOfLog(w.text(APP)).stopped, 1)
   w.poll(T + 1000)
-  assert.deepEqual(w.poll(T + 2000).wakes.map(one => one.id), ['m-forged'])
+  assert.deepEqual(w.poll(T + 1000 + WAKE_IDLE_MS).wakes.map(one => one.id), ['m-forged'])
 }))
 
 test('a Stop whose line cannot be appended leaves the turn open, and the wake waits for the next Stop', () => using(w => {
@@ -1269,9 +1270,9 @@ test('after an upgrade the old order file and start records are not read, and th
   for (const [file, content] of old) assert.equal(readFileSync(file, 'utf8'), content)
 }))
 
-// The case table of #1890. The waits are written out, one second after a Stop's end mark and the Stop hook's timeout before it
-// when there is none, so each row says the time it holds the board to.
-const IDLE = 1_000, NO_MARK = HOOK_TIMEOUTS.antigravity.timeout + IDLE, HOUR = 3_600_000
+// The case table of #1890. The waits are written out, ten seconds once every Stop line of a log is settled, by its end mark
+// or by the Stop hook's timeout, so each row says the time it holds the board to.
+const IDLE = 10_000, NO_MARK = HOOK_TIMEOUTS.antigravity.timeout + IDLE, HOUR = 3_600_000
 // An app conversation whose turn runs; the sidecar has not polled yet.
 const running = (w, session = APP) => w.enroll(session, IDE, T - 30_000)
 const ids = answer => answer.wakes.map(one => one.id)
@@ -1353,7 +1354,7 @@ test('the hook worker writes its end mark as its last act, and one the host stop
     const pid = Number(readFileSync(`${release}.pid`, 'utf8'))
     await until(() => !isAlive(pid))
     assert.match(h.text().slice(size), new RegExp(`^\\nE ${size} \\d+ [0-9a-f]{32}\\n$`))
-    assert.equal(turnsOfLog(h.text()).stop?.isReturned, false)
+    assert.equal(turnsOfLog(h.text()).stops.at(-1)?.isReturned, false)
   } finally { h.close() }
 })
 
@@ -1381,7 +1382,7 @@ fs.writeSync = (fd, data, ...rest) => {
     h.hook('Stop', { AGY_HOLD: release }, { nodeArgs: ['--require', watch] })
     assert.deepEqual(JSON.parse(readFileSync(found, 'utf8')), { queued: 1, isScriptAlive: false })
     assert.match(h.text().slice(36), /^\nE 36 \d+ ([0-9a-f]{32})\n\nER 36 \1\n$/)
-    assert.equal(turnsOfLog(h.text()).stop?.isReturned, true)
+    assert.equal(turnsOfLog(h.text()).stops.at(-1)?.isReturned, true)
   } finally {
     writeFileSync(release, '')
     h.close()
@@ -1397,7 +1398,7 @@ test('an end mark that is cut short or cannot be written counts as no mark and h
       h.hook('PreInvocation')
       h.hook('Stop', {}, { nodeArgs: ['--require', h.faulty(name, '\nER ', isCut)] })
       const read = turnsOfLog(h.text())
-      assert.deepEqual([read.started, read.stopped, read.stop?.isReturned], [1, 1, false], name)
+      assert.deepEqual([read.started, read.stopped, read.stops.at(-1)?.isReturned], [1, 1, false], name)
       // Three tries, each of which left its cut piece.
       assert.equal(h.text().split('\nER ').length - 1, isCut ? 3 : 0, name)
     }
@@ -1420,12 +1421,12 @@ test('a Stop line the board script appended is timed by the worker\'s end mark, 
     // The worker cannot append its Stop line; the board script (the stand-in) appends it, and the worker's mark follows.
     h.hook('PreInvocation')
     h.hook('Stop', { AGY_APPEND: '1' }, { nodeArgs: ['--require', h.faulty('line', '\nE ', false)] })
-    assert.deepEqual(turnsOfLog(h.text()).stop, { line: 36, isReturned: true })
+    assert.deepEqual(turnsOfLog(h.text()).stops, [{ line: 36, isReturned: true }])
     // A worker that cannot append its mark either leaves the board script's line alone.
     rmSync(h.file)
     h.hook('PreInvocation')
     h.hook('Stop', { AGY_APPEND: '1' }, { nodeArgs: ['--require', h.faulty('both', '\nE', false)] })
-    assert.deepEqual(turnsOfLog(h.text()).stop, { line: 36, isReturned: false })
+    assert.deepEqual(turnsOfLog(h.text()).stops, [{ line: 36, isReturned: false }])
     // Antigravity's real board script appends the line with the token the worker handed it, so that worker's mark is its own.
     rmSync(h.file)
     h.hook('PreInvocation')
@@ -1433,7 +1434,7 @@ test('a Stop line the board script appended is timed by the worker\'s end mark, 
     await boardRun(h.home, 'stop', 'Stop', JSON.stringify({ file: h.file, mark: 'stop', size: 36, id: own }))
     assert.match(h.text().slice(36), new RegExp(`^\\nE 36 \\d+ ${own}\\n$`))
     appendFileSync(h.file, `\nER 36 ${own}\n`)
-    assert.deepEqual(turnsOfLog(h.text()).stop, { line: 36, isReturned: true })
+    assert.deepEqual(turnsOfLog(h.text()).stops, [{ line: 36, isReturned: true }])
   } finally { h.close() }
   for (const [isMarkLost, wait] of [[false, IDLE], [true, NO_MARK]]) await using(w => {
     running(w)
@@ -1450,7 +1451,7 @@ test('a Stop line the board script appended is timed by the worker\'s end mark, 
 test('an end mark with no Stop line of its own ends no turn', () => using(w => {
   running(w)
   w.markEnd(APP, w.sizeOf(APP))
-  assert.deepEqual(turnsOfLog(w.text(APP)), { started: 1, stopped: 0, size: w.sizeOf(APP) })
+  assert.deepEqual(turnsOfLog(w.text(APP)), { started: 1, stopped: 0, stops: [], size: w.sizeOf(APP) })
   w.poll(T)
   w.send(APP, 'm', T)
   assert.deepEqual(ids(w.poll(T + 60_000)), [])
@@ -1485,7 +1486,7 @@ test('a turn log with end marks reads the same starts and stops as it did before
     w.stop(APP, T - 20_000, false, { isMarkLost }); look()
     w.appendStart(APP); look()
     w.stop(APP, T - 15_000, false, { isMarkLost }); look()
-    assert.equal(turnsOfLog(w.text(APP)).stop?.isReturned, !isMarkLost)
+    assert.equal(turnsOfLog(w.text(APP)).stops.at(-1)?.isReturned, !isMarkLost)
     reads.push(seen)
   })
   assert.deepEqual(reads[0], reads[1])
@@ -1538,7 +1539,7 @@ test('an end mark counts for two Stops that read one log size only once each of 
     w.stop(APP, T - 20_000, false, { size, isMarkLost: true })
     w.poll(T)
     w.send(APP, 'm', T)
-    assert.deepEqual(ids(w.poll(T + IDLE)), [])
+    assert.deepEqual(ids(w.poll(T + 1000)), [])
     w.markEnd(APP, size)
     assert.deepEqual(ids(w.poll(T + 1500)), [])
     assert.deepEqual(ids(w.poll(T + 1500 + IDLE - 1)), [])
@@ -1555,7 +1556,7 @@ test('the end mark of a Stop worker whose own line never landed does not mark th
     // lands while it runs (the stand-in writes it), then this worker writes its mark.
     h.hook('Stop', { AGY_APPEND: 'other' }, { nodeArgs: ['--require', h.faulty('line', '\nE ', false)] })
     assert.match(h.text().slice(36), new RegExp(`^\\nE 36 5 ${'a'.repeat(32)}\\n\\nER 36 [0-9a-f]{32}\\n$`))
-    assert.deepEqual(turnsOfLog(h.text()).stop, { line: 36, isReturned: false })
+    assert.deepEqual(turnsOfLog(h.text()).stops, [{ line: 36, isReturned: false }])
   } finally { h.close() }
   // The same for the wake: with only the other worker's mark, which names this size and a token no line carries, it waits
   // as with no mark; with the line's own mark too, one idle wait from the poll that first saw it.
@@ -1565,13 +1566,110 @@ test('the end mark of a Stop worker whose own line never landed does not mark th
     w.poll(T)
     w.send(APP, 'm', T)
     w.markEnd(APP, size, 'b'.repeat(32))
-    for (const later of [1, 1 + IDLE]) assert.deepEqual(ids(w.poll(T + later)), [], String(later))
+    for (const later of [1, 1000]) assert.deepEqual(ids(w.poll(T + later)), [], String(later))
     if (isOwnMarked) w.markEnd(APP, size)
     const due = isOwnMarked ? T + 1500 + IDLE : T + NO_MARK
     if (isOwnMarked) assert.deepEqual(ids(w.poll(T + 1500)), [])
     assert.deepEqual(ids(w.poll(due - 1)), [])
     assert.deepEqual(ids(w.poll(due)), ['m'])
   })
+})
+
+// The wait counts from the last Stop worker to finish, and no line is picked: the order lines and marks land in says nothing
+// of which worker returns last (#1890, the design diagnosis after the second review).
+test('an older Stop whose line and end mark land after a newer Stop\'s line starts no wake while the newer Stop has neither its mark nor its timeout', () => using(w => {
+  running(w)
+  // The older worker reads the log, the next turn starts, and the newer worker reads it, appends its line and still runs.
+  const older = w.sizeOf(APP)
+  w.appendStart(APP)
+  w.stop(APP, T - 20_000, false, { isMarkLost: true })
+  // Only then do the older worker's line and its end mark land.
+  w.stop(APP, T - 20_000, false, { size: older })
+  w.poll(T)
+  w.send(APP, 'm', T)
+  assert.deepEqual(ids(w.poll(T + IDLE)), [])
+  assert.deepEqual(ids(w.poll(T + NO_MARK - 1)), [])
+  assert.deepEqual(ids(w.poll(T + NO_MARK)), ['m'])
+}))
+
+test('a newer Stop\'s end mark starts no wake while an older Stop\'s line has neither its mark nor its timeout', () => using(w => {
+  running(w)
+  w.stop(APP, T - 25_000, false, { isMarkLost: true })
+  w.appendStart(APP)
+  w.stop(APP, T - 20_000)
+  w.poll(T)
+  w.send(APP, 'm', T)
+  assert.deepEqual(ids(w.poll(T + IDLE)), [])
+  assert.deepEqual(ids(w.poll(T + NO_MARK - 1)), [])
+  assert.deepEqual(ids(w.poll(T + NO_MARK)), ['m'])
+}))
+
+test('a second Stop for one turn that returns before the first holds the wake until the first has its mark or its timeout', async () => {
+  for (const isFirstMarked of [false, true]) await using(w => {
+    running(w)
+    // Two Stop events with no start between; the second one's worker returns while the first one's still runs.
+    const first = w.stop(APP, T - 20_000, false, { isMarkLost: true })
+    w.stop(APP, T - 19_000)
+    w.poll(T)
+    w.send(APP, 'm', T)
+    assert.deepEqual(ids(w.poll(T + 1000)), [])
+    if (isFirstMarked) w.markEnd(APP, first)
+    assert.deepEqual(ids(w.poll(T + 1500)), [])
+    assert.deepEqual(ids(w.poll(T + IDLE)), [])
+    const due = isFirstMarked ? T + 1500 + IDLE : T + NO_MARK
+    assert.deepEqual(ids(w.poll(due - 1)), [])
+    assert.deepEqual(ids(w.poll(due)), ['m'])
+  })
+})
+
+test('in every order two Stop lines and their end marks can be appended, with one size or two, no wake is due while either Stop has neither its mark nor its timeout', async () => {
+  const orders = items => items.length < 2 ? [items] : items.flatMap((first, at) => orders(items.filter((_, other) => other !== at)).map(rest => [first, ...rest]))
+  for (const isOneSize of [true, false]) for (const order of orders(['a', 'a mark', 'b', 'b mark'])) await using(w => {
+    running(w)
+    // Both workers read one size, or the next turn starts between their reads.
+    const sizes = { a: w.sizeOf(APP) }
+    if (!isOneSize) w.appendStart(APP)
+    sizes.b = w.sizeOf(APP)
+    const seen = {}, marked = {}
+    // Each append is read by a poll of its own, half a second apart.
+    order.forEach((step, index) => {
+      const stop = step[0], isMark = step !== stop, at = index * 500
+      w.append(APP, isMark ? `\nER ${sizes[stop]} ${stop.repeat(32)}\n` : `\nE ${sizes[stop]} ${T} ${stop.repeat(32)}\n`)
+      // A mark that lands before its own line counts for nothing.
+      if (!isMark) seen[stop] = at
+      else if (seen[stop] !== undefined) marked[stop] = at
+      w.poll(T + at)
+    })
+    const settled = Math.max(...['a', 'b'].map(stop => Math.min(marked[stop] ?? Infinity, seen[stop] + HOOK_TIMEOUTS.antigravity.timeout)))
+    const name = `${isOneSize ? 'one size' : 'two sizes'}: ${order.join(', ')}`
+    w.send(APP, 'm', T + 2000)
+    assert.deepEqual(ids(w.poll(T + settled + IDLE - 1)), [], name)
+    assert.deepEqual(ids(w.poll(T + settled + IDLE)), ['m'], name)
+  })
+})
+
+test('an end mark that lacks only its final newline is no mark after a retry, and the wake comes at the no-mark wait', async () => {
+  const h = await workerHome()
+  let written
+  try {
+    mkdirSync(h.messages, { recursive: true })
+    h.hook('PreInvocation')
+    // Every write of the mark lands whole but for its final newline, and is reported short.
+    h.hook('Stop', {}, { nodeArgs: ['--require', h.faulty('tail', '\nER ', 'newline')] })
+    written = h.text().slice(36)
+  } finally { h.close() }
+  // Those bytes in a conversation's log: no record of the three is a mark.
+  await using(w => {
+    running(w)
+    w.append(APP, written)
+    w.poll(T)
+    w.send(APP, 'm', T)
+    assert.deepEqual(ids(w.poll(T + IDLE)), [])
+    assert.deepEqual(ids(w.poll(T + NO_MARK - 1)), [])
+    assert.deepEqual(ids(w.poll(T + NO_MARK)), ['m'])
+  })
+  // Three tries: each retry begins with the one E that spoils the record before it.
+  assert.match(written, /^\nE 36 \d+ ([0-9a-f]{32})\n(?:\nER 36 \1E){2}\nER 36 \1$/)
 })
 
 test('a second Stop with no start between starts the idle wait again from the poll that first saw it', async () => {
@@ -1584,8 +1682,8 @@ test('a second Stop with no start between starts the idle wait again from the po
     assert.deepEqual(ids(w.poll(T + 800 + IDLE - 1)), [])
     assert.deepEqual(ids(w.poll(T + 800 + IDLE)), ['m'])
     // And one after that wait is over, while the wake is only handed out.
-    assert.deepEqual(ids(w.stopSeen(APP, T + 5000)), [])
-    assert.deepEqual(ids(w.poll(T + 5000 + IDLE)), ['m'])
+    assert.deepEqual(ids(w.stopSeen(APP, T + 20_000)), [])
+    assert.deepEqual(ids(w.poll(T + 20_000 + IDLE)), ['m'])
   })
   // Two read at one poll are one wait.
   await using(w => {
@@ -1654,10 +1752,10 @@ test('a message sent long after a Stop the board already saw is woken at the nex
   running(w)
   w.stopSeen(APP, T)
   // The sidecar polls with nothing queued; a message sent then is listed at once.
-  w.poll(T + 2000)
-  w.send(APP, 'm', T + 2000)
-  assert.deepEqual(ids(w.poll(T + 2001)), ['m'])
-  w.hub.act('dismiss', { id: 'm' }, T + 2002)
+  w.poll(T + 20_000)
+  w.send(APP, 'm', T + 20_000)
+  assert.deepEqual(ids(w.poll(T + 20_001)), ['m'])
+  w.hub.act('dismiss', { id: 'm' }, T + 20_002)
   w.poll(T + 599_000)
   w.send(APP, 'm-later', T + 600_000)
   assert.deepEqual(ids(w.poll(T + 600_001)), ['m-later'])
@@ -1705,13 +1803,13 @@ test('a wake-attempt that reads a Stop no poll has seen is refused, and the wait
   w.stopSeen(APP, T)
   w.send(APP, 'm', T)
   assert.deepEqual(ids(w.poll(T + IDLE)), ['m'])
-  w.stop(APP, T + 1100)
-  assert.deepEqual(attempt(w, 'm', T + 5000), { ok: false, code: 'NOT_HELD' })
+  w.stop(APP, T + 11_000)
+  assert.deepEqual(attempt(w, 'm', T + 15_000), { ok: false, code: 'NOT_HELD' })
   assert.equal(w.saved('m').woke, undefined)
-  assert.deepEqual(ids(w.poll(T + 6000)), [])
-  assert.deepEqual(ids(w.poll(T + 6000 + IDLE - 1)), [])
-  assert.deepEqual(ids(w.poll(T + 6000 + IDLE)), ['m'])
-  assert.deepEqual(attempt(w, 'm', T + 6000 + IDLE), { ok: true })
+  assert.deepEqual(ids(w.poll(T + 16_000)), [])
+  assert.deepEqual(ids(w.poll(T + 16_000 + IDLE - 1)), [])
+  assert.deepEqual(ids(w.poll(T + 16_000 + IDLE)), ['m'])
+  assert.deepEqual(attempt(w, 'm', T + 16_000 + IDLE), { ok: true })
 }))
 
 test('a Stop seen in one conversation neither starts nor shortens another conversation\'s wait', () => using(w => {
@@ -1722,9 +1820,9 @@ test('a Stop seen in one conversation neither starts nor shortens another conver
   w.send(APP_2, 'm-b', T)
   assert.deepEqual(ids(w.poll(T + IDLE)), ['m-a'])
   assert.deepEqual(attempt(w, 'm-a', T + IDLE), { ok: true })
-  assert.deepEqual(ids(w.stopSeen(APP_2, T + 5000)), [])
-  assert.deepEqual(ids(w.poll(T + 5000 + IDLE - 1)), [])
-  assert.deepEqual(ids(w.poll(T + 5000 + IDLE)), ['m-b'])
+  assert.deepEqual(ids(w.stopSeen(APP_2, T + 15_000)), [])
+  assert.deepEqual(ids(w.poll(T + 15_000 + IDLE - 1)), [])
+  assert.deepEqual(ids(w.poll(T + 15_000 + IDLE)), ['m-b'])
 }))
 
 // Eight processes appending to one log through the hook worker's own helper (`TURN_LOG_SOURCE` in hooks/hook-safety.ts),

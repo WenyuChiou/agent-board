@@ -275,12 +275,12 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
     for (const [id, seen] of holdSeen) if (now - seen > HOLD_ALIVE_MS) holdSeen.delete(id)
     return [...holdSeen.keys()]
   }
-  // The Antigravity wake's idle wait (#1890) runs on a monotonic clock from the poll that first read a conversation's last
-  // Stop, so a wall clock set forward or back neither hurries nor delays it. Kept in memory only: a restarted board waits
-  // again. Each poll looks at every app conversation's log, with a message queued or not, so one sent long after a Stop is
-  // not made to wait again; a log whose size has not changed is not read again, since the log only grows.
+  // The Antigravity wake's idle wait (#1890) runs on a monotonic clock from what the polls first read of a conversation's
+  // Stops (sightOfStop), so a wall clock set forward or back neither hurries nor delays it. Kept in memory only: a restarted
+  // board waits again. Each poll looks at every app conversation's log, with a message queued or not, so one sent long after
+  // a Stop is not made to wait again; a log whose size has not changed is not read again, since the log only grows.
   const clock = gate?.clock ?? (() => performance.now())
-  let stops = new Map<string, { size: number; sight: StopSight | undefined }>()
+  let stops = new Map<string, { size: number; sight: StopSight }>()
   const lookAtStops = (now: number): void => {
     const looked: typeof stops = new Map()
     for (const box of state.mailboxes ?? []) {
@@ -288,16 +288,16 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
       const before = stops.get(box.id)
       if (before !== undefined && turnLogSize(root, box.agent, box.session) === before.size) { looked.set(box.id, before); continue }
       const turns = gate?.turnsOfSession?.(box.agent, box.session)
-      // A log that cannot be read holds the wake by itself; once it can, its Stop is still the one first seen then.
-      if (turns !== undefined) looked.set(box.id, { size: turns.size, sight: sightOfStop(before?.sight, turns, clock()) })
+      // A log that cannot be read holds the wake by itself; once it can, its Stops are still the ones first seen then.
+      if (turns !== undefined) looked.set(box.id, { size: turns.size, sight: sightOfStop(before?.sight, turns, clock(), HOOK_TIMEOUTS.antigravity!.timeout) })
       else if (before !== undefined) looked.set(box.id, before)
     }
     stops = looked
   }
-  // The log as a wake call reads it, with how long the wait on its last Stop has run; only a poll's look starts that wait.
+  // The log as a wake call reads it, with how long the wait after its Stops has run; only a poll's look starts that wait.
   const waitedTurns = (agent: string, session: string) => {
     const turns = gate?.turnsOfSession?.(agent, session)
-    return turns && { ...turns, idle: idleOfStop(stops.get(mailboxId(agent, session))?.sight, turns, clock(), HOOK_TIMEOUTS.antigravity!.timeout) }
+    return turns && { ...turns, idle: idleOfStop(stops.get(mailboxId(agent, session))?.sight, turns, clock()) }
   }
   // Every write is pruned first, so the file never holds more than the two caps allow.
   const save = (changed: MessageState, now: number): void => {
@@ -869,15 +869,18 @@ const appendTurnLine = (directory: string, agent: string, session: string, line:
     if (writeSync(fd, bytes, 0, bytes.length) !== bytes.length) throw new Error('SHORT_WRITE')
   } finally { try { closeSync(fd) } catch {} }
 }
-// Three tries, 10 and 25 ms apart, each with a new token, as the hook worker makes them. A cut line a failed try left reads
-// as a start. Where no board has made the folder, or the log is a link or has a second name, nothing is retried.
+// Three tries, 10 and 25 ms apart, each with a new token, as the hook worker makes them, and each retry begins with the one E
+// byte that spoils a line cut just before its newline. A cut line a failed try left reads as a start. Where no board has
+// made the folder, or the log is a link or has a second name, nothing is retried.
 const appendTurnLineTried = (directory: string, agent: string, session: string, makeLine: (token: string) => string): string | undefined => {
+  let lead = ''
   for (const wait of [10, 25, undefined]) {
     const token = randomBytes(16).toString('hex')
-    try { appendTurnLine(directory, agent, session, makeLine(token)); return token } catch (error) {
+    try { appendTurnLine(directory, agent, session, lead + makeLine(token)); return token } catch (error) {
       if (wait === undefined || ['BOARD_NOT_RUNNING', 'TURN_LOG_UNSAFE'].includes((error as Error).message)) return undefined
       pauseFor(wait)
     }
+    lead = 'E'
   }
   return undefined
 }
