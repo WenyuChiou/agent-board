@@ -31,7 +31,7 @@ try {
   ])
 } finally { loader.deregister() }
 
-const [{ pageTokens, BOARD_PATH: boardPath }, { serveModel, servePage, pagePolicy, handledOnly }, { STRINGS }, { AGENT_ICONS }, { FONT_LICENSE }, { storageDetails }, { buildView }, { parseProgress }, { observeQuestions }, { boardCounts }, { boardDocument }, { pageDom }, { browserPath, measurePage }, { rowBoard, ROW_VIEWS }] = source
+const [{ pageTokens, BOARD_PATH: boardPath }, { serveModel, servePage, pagePolicy, handledOnly }, { STRINGS }, { AGENT_ICONS }, { FONT_LICENSE }, { storageDetails }, { buildView }, { parseProgress }, { observeQuestions }, { boardCounts }, { boardDocument }, { pageDom }, { browserPath, measurePage }, { rowBoard, ROW_NAMES, ROW_VIEWS }] = source
 const SANS = 'Inter,"PingFang TC","Noto Sans TC","Microsoft JhengHei UI","Microsoft JhengHei","Hiragino Sans","PingFang SC","Noto Sans SC","Microsoft YaHei",system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans",sans-serif'
 const SANS_SC = 'Inter,"PingFang SC","Noto Sans SC","Microsoft YaHei UI","Microsoft YaHei","PingFang TC","Noto Sans TC","Microsoft JhengHei UI","Microsoft JhengHei","Hiragino Sans",system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans",sans-serif'
 const MONO = 'ui-monospace,"SF Mono","Cascadia Mono","Segoe UI Mono",Menlo,Consolas,"Liberation Mono",monospace'
@@ -1478,12 +1478,12 @@ test('pressing the strip grey count shows the stopped rows it counts', async () 
 })
 
 // The folded row's layout (#2144), read from the boxes a headless browser draws for one synthetic board
-// (tests/kit/row-board.mjs): seven working rows at 1280 px, at 800 px with the sidebar shown and folded, and at 480 px.
+// (tests/kit/row-board.mjs): thirteen rows at 1280 px, at 800 px with the sidebar shown and folded, and at 480 px.
 // One load serves them all. With no browser these skip on a computer and fail in CI, so none is read as a pass.
 const noBrowser = !browserPath() && !process.env.CI ? 'no Chromium browser on this computer' : false
 let drawnRows
 const rowViews = () => drawnRows ??= measurePage({ text: rowBoard, requests: 1, width: 1280, views: ROW_VIEWS }).then(({ views }) => {
-  for (const [load, view] of Object.entries(views)) assert.deepEqual(view.rows.map(row => [row.name, row.isOpen]), [1, 2, 3, 4, 5, 6, 7].map(n => [`R${n}`, false]), `${load}: every row is drawn, folded`)
+  for (const [load, view] of Object.entries(views)) assert.deepEqual(view.rows.map(row => [row.name, row.isOpen]).sort(), ROW_NAMES.map(name => [name, false]).sort(), `${load}: every row is drawn, folded`)
   assert.deepEqual([views.side.isRail, views.rail.isRail], [false, true], 'one 800 px load shows the sidebar and one folds it')
   return views
 })
@@ -1541,6 +1541,69 @@ test('at 800 px with the sidebar shown every folded row is one line', { skip: no
 test('a folded row never makes the page scroll sideways at 800 px and wider', { skip: noBrowser }, async () => {
   const views = await rowViews()
   assert.deepEqual(WIDE_LOADS.map(load => views[load].overflowPx), [0, 0, 0])
+})
+
+const SAME_TITLE = ['R8', 'R9', 'RA', 'RB']
+const CAP_PX = 24 * 9 // 24ch of the meta line, with room for a wider digit than the zero a ch is measured on
+const FIXED_PARTS = ['prog', 'surf-pill', 'r-step']
+
+test('two rows with one title keep their current step when one has a long Context', { skip: noBrowser }, async () => {
+  const views = await rowViews()
+  for (const load of WIDE_LOADS) {
+    for (const row of rowsOf(views, load, SAME_TITLE)) {
+      assert.ok(isInside(row.step, row.text), `${load} ${row.name}: the step ends inside the row, ${JSON.stringify(row.step)}`)
+      assert.ok(row.step.width >= 60 && row.step.width >= row.floor - 0.5, `${load} ${row.name}: the step keeps its floor, ${row.step.width} px of ${row.floor}`)
+      assert.ok(isInside(row.count, row.text), `${load} ${row.name}: the count is on the line`)
+    }
+  }
+})
+
+test('the Context of a same-title row is cut before its current step', { skip: noBrowser }, async () => {
+  const views = await rowViews()
+  for (const load of WIDE_LOADS) {
+    for (const row of rowsOf(views, load, ['R8', 'RA', 'RB'])) {
+      const context = row.parts.find(part => part.cls === 'r-ctx')
+      assert.ok(context, `${load} ${row.name}: the Context span has its class`)
+      assert.ok((context.box?.width ?? 0) <= CAP_PX, `${load} ${row.name}: the Context is cut to 24ch, ${context.box?.width} px`)
+    }
+  }
+  const [wide] = rowsOf(views, 'wide', ['R8'])
+  assert.ok(wide.parts.find(part => part.cls === 'r-ctx').box.width < 600, 'a 200-character Context does not keep its full width')
+  for (const row of rowsOf(views, 'side', SAME_TITLE)) assert.equal(row.step.width >= row.floor - 0.5, true, `side ${row.name}: the step is not cut under its floor`)
+})
+
+test('every part of a folded row ends inside the row and no part but the bar, the mark and the step is wider than 24ch', { skip: noBrowser }, async () => {
+  const views = await rowViews()
+  for (const [load, view] of Object.entries(views)) {
+    for (const row of view.rows) {
+      for (const part of row.parts.filter(one => one.box)) {
+        const where = `${load} ${row.name} ${part.cls || 'step'} "${part.text}"`
+        assert.ok(isInside(part.box, row.text), `${where}: inside the row, ${JSON.stringify(part.box)} in ${JSON.stringify(row.text)}`)
+        if (!FIXED_PARTS.some(name => part.cls.split(' ').includes(name))) assert.ok(part.box.width <= CAP_PX, `${where}: at most 24ch, ${part.box.width} px`)
+      }
+    }
+  }
+})
+
+test('no part of a folded row pushes the current step under its floor or past the row', { skip: noBrowser }, async () => {
+  const views = await rowViews()
+  for (const load of WIDE_LOADS) {
+    for (const row of views[load].rows.filter(one => one.step)) {
+      assert.ok(row.floor >= 60, `${load} ${row.name}: the step has a floor, ${row.floor} px`)
+      assert.ok(row.step.width >= row.floor - 0.5, `${load} ${row.name}: the step is not under its floor, ${row.step.width} of ${row.floor} px`)
+      assert.ok(row.parts.every(part => !part.box || part.box.right <= row.row.right + 0.5), `${load} ${row.name}: no part passes the row's right edge`)
+    }
+  }
+})
+
+test('a row of Other work cuts its Last step and its status and keeps its title', { skip: noBrowser }, async () => {
+  const views = await rowViews()
+  for (const load of Object.keys(views)) {
+    for (const row of rowsOf(views, load, ['RC', 'RD'])) {
+      assert.ok(row.title.width >= 100, `${load} ${row.name}: the title keeps its width, ${row.title.width} px`)
+      assert.ok(row.parts.length >= 2 && row.parts.every(part => !part.box || part.box.width <= CAP_PX || part.cls.includes('prog')), `${load} ${row.name}: every part is at most 24ch`)
+    }
+  }
 })
 
 test('a row with no steps shows its title and age and no bar', { skip: noBrowser }, async () => {

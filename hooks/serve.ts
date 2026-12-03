@@ -1647,18 +1647,25 @@ button.f-chip[aria-expanded="true"]::after{transform:translateY(2px) rotate(-135
 .row:not(.open) .r-meta .pbar i{min-width:0}
 .row:not(.open) .r-meta .pbar .c-n{display:none}
 @media (max-width:639px){.row:not(.open) .r-meta .pbar{display:none}}
+/* Narrow is the default for every direct child of a folded row's meta line: it may shrink, is capped, and ends in an ellipsis.
+   Wide is named: the bar and count, the surface mark, and the current step (which has a floor of its own below). */
+.row:not(.open) .r-meta>*{flex:0 10000 auto;min-width:0;max-width:24ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.row:not(.open) .r-meta>.prog,.row:not(.open) .r-meta>.surf-pill{flex:none;max-width:none;overflow:visible}
+.row:not(.open) .r-meta>.r-step{flex:1 1 100%;max-width:100%}
 @media (min-width:800px){
   /* One line: the title and the meta parts share it, so each gives way in turn: the project first, then the title down
      to its floor, then the current step. The step starts at 10ch and takes what is left. */
   .row:not(.open) .r-text{flex-direction:row;align-items:center;gap:var(--s2);overflow:hidden;container-type:inline-size}
   .row:not(.open) .r-title{flex:0 100 auto;min-width:16ch;max-width:50%}
   .row:not(.open) .r-meta{display:contents;white-space:nowrap}
-  .row:not(.open) .r-meta .r-step{flex:1 1 10ch;min-width:0;max-width:max-content}
+  .row:not(.open) .r-meta .r-step{flex:1 1 10ch;min-width:10ch;max-width:max-content}
   .row:not(.open) .r-meta .r-proj{flex:0 10000 auto;min-width:0}
+  .row:not(.open) .r-meta>.r-ctx{flex-shrink:100000}
+  .row:not(.open) .r-meta>.st{flex-shrink:1000}
 }
 /* A narrow text column drops the surface mark, and the project of a row that shows a step before it, so the title and
    the current step keep their floors. */
-@container (max-width:399px){.row:not(.open) .r-meta .surf-pill,.row:not(.open) .r-meta .r-step~.r-proj{display:none}}
+@container (max-width:399px){.row:not(.open) .r-meta>.surf-pill,.row:not(.open) .r-meta>.r-step~:not(.st){display:none}}
 @media (max-width:640px){
   .col{padding-left:max(var(--s3),env(safe-area-inset-left,0px));padding-right:max(var(--s3),env(safe-area-inset-right,0px))}
   .head{position:static}
@@ -3492,7 +3499,7 @@ const PAGE_SCRIPT = String.raw`
     if (stepNode && rawDetail) stepNode.setAttribute('title', rawDetail);
     var statusNode = status ? el('span', 'st' + (isUnsureRow ? ' t-quiet' : ''), status) : null;
     var projectNode = project ? el('span', 'r-proj', project) : null;
-    var sameNode = sameTitle ? el('span', '', sameTitle) : null;
+    var sameNode = sameTitle ? el('span', 'r-ctx', sameTitle) : null;
     var meta = section === 'working'
       ? add(el('span', 'r-meta'), progress, stepNode, statusNode, projectNode, sameNode, rowSurf)
       : add(el('span', 'r-meta'), progress, rowSurf, statusNode, projectNode, sameNode, stepNode);
