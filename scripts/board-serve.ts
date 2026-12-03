@@ -1184,12 +1184,11 @@ export const startServer = (o: ServeOptions): void => {
     }
     // A board command brings this board's window forward (#2141): a fresh mark goes to the pages
     // with the board (the answer to any POST wakes the waiting ones), and the command looks for it
-    // in the windows' titles. `waiting`: how many pages wait on the board and so hear it now; with
-    // none, there is no window to look for.
+    // in the windows' titles.
     if (url.pathname === '/api/front') {
       if (isLan || !isClientToken || req.headers.origin !== undefined) return json(res, 403, {})
       front = { mark: randomBytes(6).toString('hex'), until: Date.now() + FRONT_MARK_MS }
-      return json(res, 200, { mark: front.mark, waiting: [...waiters].filter(one => !one.isLan && one.id !== '').length })
+      return json(res, 200, { mark: front.mark })
     }
     if (url.pathname === '/api/page-gone' && !isLan) {
       // The page is gone for good: a poll of it that was already on its way must not bring it back as an open page.

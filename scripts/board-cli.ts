@@ -3311,13 +3311,13 @@ const openBoard = async (mayLaunch: boolean): Promise<OpenResult> => {
 // and a PowerShell run (hooks/board-dock.ts, frontWindowScript) restores the window that holds it.
 // Whether a window came forward or not, the run prints the same line with its link. A test process
 // runs no PowerShell: AGENT_BOARD_TEST_FRONT names the program that stands in for it, if any.
-const FRONT_WAIT_MS = 4000
+const FRONT_WAIT_MS = 3000
 const bringForward = async (address: string): Promise<void> => {
   if (process.platform !== 'win32') return
   const isTest = Boolean(process.env.AGENT_BOARD_TEST_PID)
   const standIn = isTest ? process.env.AGENT_BOARD_TEST_FRONT : undefined
   if (isTest && !standIn) return
-  let reply: { mark?: unknown; waiting?: unknown } = {}
+  let mark: unknown
   try {
     const answer = await fetch(`http://127.0.0.1:${new URL(address).port}/api/front`, {
       method: 'POST',
@@ -3326,19 +3326,19 @@ const bringForward = async (address: string): Promise<void> => {
       signal: AbortSignal.timeout(3000),
     })
     // A board from before #2141 has no such route: nothing is brought forward.
-    if (answer.ok) reply = (await answer.json()) as typeof reply
+    if (answer.ok) mark = ((await answer.json()) as { mark?: unknown }).mark
     else await answer.arrayBuffer()
   } catch { return }
-  // No page waits on the board (a page that froze, or only asked now and then): none puts the
-  // mark in its title, so there is no window to look for.
-  const { mark } = reply
-  if (typeof mark !== 'string' || !/^[0-9a-f]{12}$/.test(mark) || !(typeof reply.waiting === 'number' && reply.waiting > 0)) return
+  // A page between two requests puts the mark up with its next one, so the lookup waits for it
+  // (FRONT_WAIT_MS); one that never does (frozen, asleep) leaves the link as the way in.
+  if (typeof mark !== 'string' || !/^[0-9a-f]{12}$/.test(mark)) return
+  const shown = mark
   const limitMs = isTest && Number(process.env.AGENT_BOARD_FRONT_MS) > 0 ? Number(process.env.AGENT_BOARD_FRONT_MS) : FRONT_WAIT_MS + 4000
   await new Promise<void>(done => {
     try {
       const child = standIn
-        ? spawn(process.execPath, [standIn, mark], { stdio: 'ignore', windowsHide: true })
-        : spawn(system32('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(frontWindowScript(mark, FRONT_WAIT_MS), 'utf16le').toString('base64')], { stdio: 'ignore', windowsHide: true })
+        ? spawn(process.execPath, [standIn, shown], { stdio: 'ignore', windowsHide: true })
+        : spawn(system32('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(frontWindowScript(shown, FRONT_WAIT_MS), 'utf16le').toString('base64')], { stdio: 'ignore', windowsHide: true })
       // A run that finds no window, fails or is stopped at the limit leaves the link as the way in.
       watchStartLaunch(child, () => done(), { timers: realTimers, limitMs })
     } catch {
