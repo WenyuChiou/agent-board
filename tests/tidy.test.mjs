@@ -102,16 +102,40 @@ const startCliServe = async (world, extraEnv = {}) => {
   })
   let stderr = ''
   child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk })
-  const exited = new Promise(done => child.once('exit', code => done(code)))
-  const url = await new Promise((resolveUrl, rejectUrl) => {
-    let out = ''
-    const timer = setTimeout(() => rejectUrl(new Error(`Timed out waiting for serve-child URL: ${stderr}`)), 15_000)
-    child.stdout.setEncoding('utf8').on('data', chunk => {
-      out += chunk
-      if (out.includes('\n')) { clearTimeout(timer); resolveUrl(new URL(out.split('\n')[0].trim())) }
-    })
-    exited.then(code => { clearTimeout(timer); rejectUrl(new Error(`serve-child exited early (${code}): ${stderr}`)) })
+  const exited = new Promise(done => {
+    child.once('exit', code => done(code))
+    child.once('error', () => done(null))
   })
+  const cleanupStartup = async () => {
+    if (child.exitCode === null) {
+      try { child.kill() } catch {}
+    }
+    child.stdout?.destroy()
+    child.stderr?.destroy()
+    await Promise.race([exited, new Promise(resolveWait => setTimeout(resolveWait, 3_000))])
+  }
+  let url
+  try {
+    url = await new Promise((resolveUrl, rejectUrl) => {
+      let out = ''
+      const timer = setTimeout(() => rejectUrl(new Error(`Timed out waiting for serve-child URL: ${stderr}`)), 15_000)
+      child.once('error', error => { clearTimeout(timer); rejectUrl(error) })
+      child.stdout.setEncoding('utf8').on('data', chunk => {
+        out += chunk
+        if (!out.includes('\n')) return
+        clearTimeout(timer)
+        try {
+          resolveUrl(new URL(out.split('\n')[0].trim()))
+        } catch (error) {
+          rejectUrl(error)
+        }
+      })
+      exited.then(code => { clearTimeout(timer); rejectUrl(new Error(`serve-child exited early (${code}): ${stderr}`)) })
+    })
+  } catch (error) {
+    await cleanupStartup()
+    throw error
+  }
   const port = Number(url.port)
   const token = url.searchParams.get('t')
   const call = (method, target, body) => new Promise((resolveReq, rejectReq) => {
@@ -130,7 +154,12 @@ const startCliServe = async (world, extraEnv = {}) => {
   const stop = async () => {
     await call('POST', '/api/close', {}).catch(() => undefined)
     const done = await Promise.race([exited, new Promise(resolveWait => setTimeout(() => resolveWait(null), 3_000))])
-    if (done === null && child.exitCode === null) child.kill()
+    if (done === null && child.exitCode === null) {
+      try { child.kill() } catch {}
+      await Promise.race([exited, new Promise(resolveWait => setTimeout(resolveWait, 1_000))])
+    }
+    child.stdout?.destroy()
+    child.stderr?.destroy()
   }
   return { call, stop }
 }

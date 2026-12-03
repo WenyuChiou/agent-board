@@ -160,10 +160,8 @@ const readHeldProofs = (dir: string, path: string, proofNames: readonly string[]
   return held
 }
 
-/**
- * Prunes redundant question captures, proofs, and stale ledger leftovers for `options.path`
- * without removing unresolved question evidence or racing in-flight ledger updates.
- */
+// Prunes redundant question captures, proofs, and stale ledger leftovers for `options.path`
+// without removing unresolved question evidence or racing in-flight ledger updates.
 export const pruneQuestionFiles = (options: PruneQuestionFilesOptions): PruneQuestionFilesResult => {
   if (options.hasPending?.()) return resultOf(0, 0, 0, 'pending')
 
