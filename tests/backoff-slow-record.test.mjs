@@ -65,13 +65,7 @@ const packed = f => {
   return pkg
 }
 
-// TEMP (#2188): each of the two launcher tests 20 more times on the Windows runner, as #2200 did. Removed by the next commit.
-const repeatTemp = (title, ...rest) => {
-  test(title, ...rest)
-  for (let n = 1; n <= 20; n++) test(`[TEMP repeat ${n}] ${title}`, ...rest)
-}
-
-repeatTemp('launcher waits for a slow 0-byte address record after claim backoff and reuses the server without starting a second child', { timeout: 120_000 }, async () => {
+test('launcher waits for a slow 0-byte address record after claim backoff and reuses the server without starting a second child', { timeout: 120_000 }, async () => {
   await asyncFixture(async f => {
     const pkg = packed(f)
     const boardScript = join(f.home, '.agent-board/agent-board.mjs')
@@ -268,7 +262,7 @@ test('launcher retries immediately after claim backoff when no address record ex
   })
 })
 
-repeatTemp('launcher stops waiting after claim backoff when a 0-byte address record stays empty past the publish deadline', async () => {
+test('launcher stops waiting after claim backoff when a 0-byte address record stays empty past the publish deadline', async () => {
   const { waitForPublishedRecord } = await import('../scripts/backoff-publish.ts')
   await asyncFixture(async f => {
     const empty = join(f.tmp, 'empty-record.json')
