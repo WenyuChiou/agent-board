@@ -14695,6 +14695,33 @@ test('opening a view leaves the own-tasks filter as it was', async () => {
   assert.equal(storage.has('agent-board.filter'), false)
 })
 
+test('a board redraw before the window is found keeps the bring-forward mark in the title (#2141)', async () => {
+  const model = redesignModel()
+  const ask = (agent, text, project) => ({ key: text, project, agent, task: 'Plan', text, answers: ['Yes'], kind: 'confirm', chip: 'Confirm', send: 'send', session: `${agent}-session`, fp: text, where: `in ${agent}`, canHide: true })
+  model.asks = [ask('codex', 'Alpha question', 'Alpha')]
+  let board = {}
+  const start = Date.now()
+  const dom = await pageDom(await sourcePage(), model, { width: 1280, now: start, currentBoard: () => board })
+  assert.equal(dom.title(), EN.pgTabTitle(1))
+  // A board command asks for the window: the mark comes with the board and goes into the title.
+  const mark = 'a1b2c3d4e5f6'
+  board = { front: mark }
+  await dom.redraw(model)
+  await dom.settle()
+  assert.equal(dom.title(), `${EN.pgTabTitle(1)} ${mark}`)
+  // The board changes before the window is found: the redraw sets the title, and the mark stays.
+  const more = redesignModel()
+  more.asks = [ask('codex', 'Alpha question', 'Alpha'), ask('gemini', 'Beta question', 'Beta')]
+  await dom.redraw(more)
+  await dom.settle()
+  assert.equal(dom.title(), `${EN.pgTabTitle(2)} ${mark}`)
+  // After 10 s the mark goes, even though the board still hands it.
+  dom.setNow(start + 10_001)
+  await dom.redraw(model)
+  await dom.settle()
+  assert.equal(dom.title(), EN.pgTabTitle(1))
+})
+
 test('a sent answer stops counting as waiting for you', async () => {
   const model = redesignModel()
   const ask = (agent, text, project) => ({ key: text, project, agent, task: 'Plan', text, answers: ['Yes'], kind: 'confirm', chip: 'Confirm', send: 'send', session: `${agent}-session`, fp: text, where: `in ${agent}`, canHide: true })
