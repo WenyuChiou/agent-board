@@ -1502,9 +1502,11 @@ test('a late end mark from an earlier Stop that lands after the next turn\'s sta
   w.appendStart(APP)
   w.markEnd(APP, size)
   for (const later of [500, 2000, NO_MARK, 60_000]) assert.deepEqual(ids(w.poll(T + later)), [], String(later))
-  w.stopSeen(APP, T + 70_000)
-  assert.deepEqual(ids(w.poll(T + 70_000 + IDLE - 1)), [])
-  assert.deepEqual(ids(w.poll(T + 70_000 + IDLE)), ['m'])
+  // That turn's own Stop is first read 2 s after its line was written: the wait counts from the read.
+  w.stop(APP, T + 70_000)
+  assert.deepEqual(ids(w.poll(T + 72_000)), [])
+  assert.deepEqual(ids(w.poll(T + 72_000 + IDLE - 1)), [])
+  assert.deepEqual(ids(w.poll(T + 72_000 + IDLE)), ['m'])
 }))
 
 test('a late end mark from an earlier Stop does not shorten a newer Stop\'s wait', () => using(w => {
@@ -1705,9 +1707,10 @@ test('a wait already over for an earlier Stop does not hurry the wake after the 
   w.poll(T + 48_000)
   w.stop(APP, T + 50_000)
   w.send(APP, 'm', T + 50_000)
-  assert.deepEqual(ids(w.poll(T + 50_000)), [])
-  assert.deepEqual(ids(w.poll(T + 50_000 + IDLE - 1)), [])
-  assert.deepEqual(ids(w.poll(T + 50_000 + IDLE)), ['m'])
+  // Turn 2's Stop and mark are first read 2 s after they were written.
+  assert.deepEqual(ids(w.poll(T + 52_000)), [])
+  assert.deepEqual(ids(w.poll(T + 52_000 + IDLE - 1)), [])
+  assert.deepEqual(ids(w.poll(T + 52_000 + IDLE)), ['m'])
 }))
 
 test('a wall clock set forward after a Stop does not hurry the wake', async () => {
@@ -1751,14 +1754,17 @@ test('a wall clock set back after a Stop does not delay the wake', () => using(w
 test('a message sent long after a Stop the board already saw is woken at the next poll without waiting again', () => using(w => {
   running(w)
   w.stopSeen(APP, T)
+  // The wall clock is then set back an hour, so the Stop's own stamp reads as in the future; the board's wait has run.
+  w.setWall(-HOUR)
+  const at = after => T - HOUR + after
   // The sidecar polls with nothing queued; a message sent then is listed at once.
-  w.poll(T + 20_000)
-  w.send(APP, 'm', T + 20_000)
-  assert.deepEqual(ids(w.poll(T + 20_001)), ['m'])
-  w.hub.act('dismiss', { id: 'm' }, T + 20_002)
-  w.poll(T + 599_000)
-  w.send(APP, 'm-later', T + 600_000)
-  assert.deepEqual(ids(w.poll(T + 600_001)), ['m-later'])
+  w.poll(at(20_000))
+  w.send(APP, 'm', at(20_000))
+  assert.deepEqual(ids(w.poll(at(20_001))), ['m'])
+  w.hub.act('dismiss', { id: 'm' }, at(20_002))
+  w.poll(at(599_000))
+  w.send(APP, 'm-later', at(600_000))
+  assert.deepEqual(ids(w.poll(at(600_001))), ['m-later'])
 }))
 
 test('after a board restart or a sidecar switched on late, a Stop long in the log is waited out from the first poll that reads it', async () => {
@@ -1820,7 +1826,9 @@ test('a Stop seen in one conversation neither starts nor shortens another conver
   w.send(APP_2, 'm-b', T)
   assert.deepEqual(ids(w.poll(T + IDLE)), ['m-a'])
   assert.deepEqual(attempt(w, 'm-a', T + IDLE), { ok: true })
-  assert.deepEqual(ids(w.stopSeen(APP_2, T + 15_000)), [])
+  // The other's Stop is first read 2 s after its line was written: its wait counts from that read.
+  w.stop(APP_2, T + 13_000)
+  assert.deepEqual(ids(w.poll(T + 15_000)), [])
   assert.deepEqual(ids(w.poll(T + 15_000 + IDLE - 1)), [])
   assert.deepEqual(ids(w.poll(T + 15_000 + IDLE)), ['m-b'])
 }))
