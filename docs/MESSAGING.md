@@ -309,8 +309,8 @@ What each side may rely on:
   failed take, a failed log write, a waiting report, a repeated event or a clock set back or forward starts no wake into
   a running turn. No log, or one that does not read, holds every wake; nothing is appended until a board has made the
   folder.
-- **Idle wait.** As its last act the `Stop` hook's worker appends the end mark `ER <size> <token>`, for the size its
-  `Stop` line names. The board waits 1 s from the first `wake-poll` that read that mark, on a monotonic clock of its own,
+- **Idle wait.** As its last act the `Stop` hook's worker appends the end mark `ER <size> <token>`, with the size and
+  the token of its own `Stop` line. The board waits 1 s from the first `wake-poll` that read that mark, on a monotonic clock of its own,
   so a wall clock set back or forward neither delays nor hurries a wake. With no mark (an older worker, a worker stopped
   before its last act, a mark that could not be written) it counts the `Stop` hook's 3 s timeout and then the second from
   the first poll that read the `Stop` line, and a mark read late never makes the wait longer than that. Each poll reads
@@ -319,14 +319,15 @@ What each side may rely on:
 - **Turn log lines.** There is no lock and no record file. A line has a newline on each side and is one write on a
   descriptor opened for append, so a line that was cut stands apart from its neighbours: a start is 36 bytes, a stop at
   most 70 and an end mark at most 54. A stop counts only if it has the exact shape, ends in a newline and names a size
-  no larger than its own offset; an end mark counts only if it is whole and a stop line before it names its size. The
-  last stop line has its mark once there are as many marks for its size as stop lines that name it: two `Stop` workers
-  that both read the log before either wrote name one size, and one mark does not say that the other has returned. Any
-  other line starting with `E` is ignored, as an older board ignores an end mark, and every other non-empty line is a
-  start, so a cut start still holds the wake. Each append is tried three times, 10 ms and 25 ms apart, with a new
-  token. A start the hook worker could not append is appended by the board script; a `Stop` the worker could not append
-  hands the size it read to the board script, which appends it only if it is a whole number no larger than the log's
-  size now; a `Stop` hand-on with no usable size appends nothing. A log that is a link or has a second name is never
+  no larger than its own offset; an end mark counts only if it is whole and a stop line before it carries its size and
+  its token. The last stop line has its mark once every stop line that names its size has its own: two `Stop` workers
+  that both read the log before either wrote name one size, and one's mark does not say that the other has returned.
+  Any other line starting with `E` is ignored, as an older board ignores an end mark, and every other non-empty line is
+  a start, so a cut start still holds the wake. Each append is tried three times, 10 ms and 25 ms apart, a start with a
+  new token each time and the hook worker's `Stop` with the one token of that `Stop`. A start the hook worker could not
+  append is appended by the board script; a `Stop` the worker could not append hands the size it read and its token to
+  the board script, which appends the line only if that size is a whole number no larger than the log's size now; a
+  `Stop` hand-on with no usable size appends nothing. A log that is a link or has a second name is never
   written through, by the worker or the board script. A `Stop` that dies before its line leaves the turn open until the
   next `Stop`. No rule compares a date.
 - **Not covered.** Between the board's yes and the sidecar's `send-message` call the person may start a turn; a `Stop`

@@ -882,7 +882,8 @@ export const appendTurnStart = (directory: string, agent: string, session: strin
 // A Stop's line `E <size> <at> <token>`. `size` is the one the hook worker read first and could not append, or undefined when
 // no worker marked the Stop, and the log's size is read now. It is appended only if it is a whole number no larger than the
 // log's current size, with a missing log counting as 0; a size past the log is a fault or a forgery, and nothing is appended.
-export const appendTurnStop = (directory: string, agent: string, session: string, size?: unknown): boolean => {
+// `own` is that worker's token, which its end mark will carry (#1890); without one the line gets a token no mark carries.
+export const appendTurnStop = (directory: string, agent: string, session: string, size?: unknown, own?: string): boolean => {
   let current: number | undefined
   try {
     const found = lstatSync(turnLogFile(directory, agent, session))
@@ -890,7 +891,7 @@ export const appendTurnStop = (directory: string, agent: string, session: string
   } catch (error) { current = (error as NodeJS.ErrnoException).code === 'ENOENT' ? 0 : undefined }
   const named = size === undefined ? current : size
   if (current === undefined || !isCount(named) || named > current) return false
-  return appendTurnLineTried(directory, agent, session, token => `\nE ${named} ${Date.now()} ${token}\n`) !== undefined
+  return appendTurnLineTried(directory, agent, session, token => `\nE ${named} ${Date.now()} ${isTurnToken(own) ? own : token}\n`) !== undefined
 }
 // The number a turn start sends with its take: the place of its own line among the log's starts, or, when no line of its own
 // is there, the number of starts plus one, so the take alone holds the wake through `busySeq`. Undefined when the log cannot be
@@ -901,17 +902,17 @@ export const startSeq = (directory: string, agent: string, session: string, toke
   return (token === undefined ? undefined : startOrdinal(text, token)) ?? turnsOfLog(text).started + 1
 }
 // The hook worker marks the turn before it starts the board script (hooks/hook-safety.ts) and hands on what it wrote: the
-// file, the mark and the token of its line, or, for a Stop that could not append, the size it read first, or `none` when it
-// could not read a size. It counts only for the file this board would write and for the same mark; a Stop mark for that file
-// with no usable size reads as `none`; anything else is undefined, and the board script then appends the turn itself, so a
-// turn counts once. A mark from an older worker names another file and is ignored.
-export type WorkerMark = { token?: string; size?: number; none?: boolean }
+// file, the mark and the token of its line, or, for a Stop that could not append, the size it read first with its token
+// (`id`), or `none` when it could not read a size. It counts only for the file this board would write and for the same
+// mark; a Stop mark for that file with no usable size reads as `none`; anything else is undefined, and the board script
+// then appends the turn itself, so a turn counts once. A mark from an older worker names another file and is ignored.
+export type WorkerMark = { token?: string; size?: number; id?: string; none?: boolean }
 export const workerTurnMark = (handed: string | undefined, directory: string, agent: string, session: string, mark: 'start' | 'stop'): WorkerMark | undefined => {
   try {
     const found = JSON.parse(handed ?? 'null') as Record<string, unknown> | null
     if (found?.file !== turnLogFile(directory, agent, session) || found.mark !== mark) return undefined
     if (isTurnToken(found.token)) return { token: found.token }
-    if (mark === 'stop' && isCount(found.size)) return { size: found.size }
+    if (mark === 'stop' && isCount(found.size)) return { size: found.size, ...(isTurnToken(found.id) ? { id: found.id } : {}) }
     // A Stop the worker marked for this log with no usable size reads as none: the board script appends nothing, since a
     // size it read now could come after the next turn's start (codex_788).
     if (mark === 'stop') return { none: true }

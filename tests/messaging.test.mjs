@@ -10791,7 +10791,7 @@ test('the real Antigravity sidecar runs a stand-in agentapi\'s send-message once
   assert.equal(await hook(1), null)
   const size = statSync(turnLog).size
   fs.appendFileSync(turnLog, `\nE ${size} ${Date.now()} ${'e'.repeat(32)}\n`)
-  fs.appendFileSync(turnLog, `\nER ${size} ${'f'.repeat(32)}\n`)
+  fs.appendFileSync(turnLog, `\nER ${size} ${'e'.repeat(32)}\n`)
   const card = async () => (await board.call('/api/board')).body.model.asks.find(one => one.agent === 'antigravity')
   assert.equal((await card()).line, 'nextTurn')
   // The sidecar setup writes, with a stand-in for Antigravity's agentapi that only logs its arguments.

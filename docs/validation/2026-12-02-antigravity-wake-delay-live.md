@@ -93,7 +93,8 @@ the second `Stop` command or a wait counted from a mark.
 ## Run of the build
 
 The change of #1890 as built (commit f9563e71 of #2166), with the board's own hooks, sidecar and board server, in the
-same test home, app version and project, in a new conversation. The model and permission mode were not read again.
+same test home, app version and project, in a new conversation. In that build a mark carried a token of its own; later
+commits of #2166 give it its `Stop` line's token and count it for that line only, and no live run was made of them. The model and permission mode were not read again.
 `setup --update --apply` changes code an agent runs only after a person types the answer, so the build was installed
 fresh into a throwaway home, and the test home's Antigravity hooks file, sidecar settings and sidecar script were pointed
 at it (copied aside first and put back afterwards). A script pressed Send through the board's `/api/messages/send`, read
@@ -123,6 +124,8 @@ Such a message stays queued, is not woken a second time and waits for a later tu
 
 - The board's own hooks and sidecar in runs 1-3: both were replaced by probes, so the two `Stop` commands the board
   installs ran only in the run of the build.
+- How the board matches a mark to its `Stop` line as #2166 ends: changed after the run of the build and covered by its
+  tests only. When the app takes a send, which the runs measured, does not depend on it.
 - Turns that call tools: the 77 `Stop`s the probes logged came from one conversation and all ended `NO_TOOL_CALL`, and
   the turns of the build's run were asked to use none.
 - A call made between the `Stop` hook's output and its return: the probe sent either after the return or while the hook

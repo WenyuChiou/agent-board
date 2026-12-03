@@ -109,8 +109,13 @@ const world = (reports = { [APP]: T - 20_000, [APP_2]: T - 20_000, [TERMINAL]: T
   const stopCall = (session, at) => {
     try { hub.act('mailbox-idle', { agent: 'antigravity', session, at }, at) } catch (error) { if (error.message !== 'UNKNOWN_FIELD') throw error }
   }
-  // The end mark a Stop's worker appends as its last act (#1890), for the size its Stop line names.
-  const markEnd = (session, size) => append(session, `\nER ${size} ${token()}\n`)
+  // The token of the oldest Stop line of a size that has no end mark yet; a token no line carries when there is none.
+  const unmarked = (session, size) => {
+    const lines = text(session)
+    return [...lines.matchAll(new RegExp(`^E ${size} \\d+ ([0-9a-f]{32})$`, 'gm'))].map(found => found[1]).find(one => !lines.includes(`\nER ${size} ${one}\n`)) ?? token()
+  }
+  // The end mark a Stop's worker appends as its last act (#1890): the size and the token of its own Stop line.
+  const markEnd = (session, size, own = unmarked(session, size)) => append(session, `\nER ${size} ${own}\n`)
   // A turn's Stop hook at `at`: it reads the log's size as its first act (`size` passes one read earlier), appends its one
   // line `E <size> <at> <token>`, which ends every start that begins before that size, and writes its row as waiting; its
   // call follows at once unless it is late (`stopCall` then sends it), and its end mark comes last unless it is lost. It
@@ -885,8 +890,9 @@ import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs
 const mark = process.env.AGENT_BOARD_TURN_MARK
 // What the turn log holds while this board script runs.
 if (process.env.AGY_LOG_SEEN) writeFileSync(process.env.AGY_LOG_SEEN, readFileSync(JSON.parse(mark).file, 'latin1'))
-// The Stop line a board script appends for a worker that could not.
-if (process.env.AGY_APPEND) appendFileSync(JSON.parse(mark).file, '\\nE ' + JSON.parse(mark).size + ' 5 ' + 'a'.repeat(32) + '\\n')
+// The Stop line a board script appends for a worker that could not, with the token that worker handed on; with 'other', the
+// line another worker with the same size appends while this one runs.
+if (process.env.AGY_APPEND) appendFileSync(JSON.parse(mark).file, '\\nE ' + JSON.parse(mark).size + ' 5 ' + (process.env.AGY_APPEND === 'other' ? 'a'.repeat(32) : JSON.parse(mark).id) + '\\n')
 // Runs until the test writes the file it names, at most 15 s, so a test that stops the worker can end this script too.
 if (process.env.AGY_HOLD) {
   writeFileSync(process.env.AGY_HOLD + '.pid', String(process.pid))
@@ -1011,7 +1017,7 @@ fs.lstatSync = (target, ...rest) => {
     assert.equal(stopped.file, h.file)
     assert.equal(stopped.mark, 'stop')
     assert.match(stopped.token, /^[0-9a-f]{32}$/)
-    const [, b, at, token] = /\nE (\d+) (\d+) ([0-9a-f]{32})\n\nER 36 [0-9a-f]{32}\n$/.exec(h.text())
+    const [, b, at, token] = /\nE (\d+) (\d+) ([0-9a-f]{32})\n\nER 36 \3\n$/.exec(h.text())
     assert.equal(Number(b), 36)
     assert.ok(Number(at) >= before && Number(at) <= Date.now(), at)
     assert.equal(token, stopped.token)
@@ -1074,12 +1080,13 @@ test('a Stop whose worker cannot append hands the size it read to the board scri
     const size = h.text().length
     // The log refuses the worker's three appends: it hands on the size it read first and writes nothing.
     const handed = h.hook('Stop', {}, { nodeArgs: ['--require', h.refuse] })
-    assert.deepEqual(handed, { file: h.file, mark: 'stop', size })
+    assert.deepEqual(handed, { file: h.file, mark: 'stop', size, id: handed.id })
+    assert.match(handed.id, /^[0-9a-f]{32}$/)
     assert.equal(h.text().length, size)
     // The next turn's start lands after the worker's read; the board script appends the size it was handed, so that start stays open.
     appendFileSync(h.file, `\nS ${'f'.repeat(32)}\n`)
     assert.deepEqual(await boardRun(h.home, 'stop', 'Stop', JSON.stringify(handed)), [{ started: 2, stopped: 1 }])
-    assert.match(h.text(), new RegExp(`\\nE ${size} \\d+ [0-9a-f]{32}\\n$`))
+    assert.match(h.text(), new RegExp(`\\nE ${size} \\d+ ${handed.id}\\n$`))
   } finally { h.close() }
 })
 
@@ -1321,7 +1328,7 @@ test('a Stop with no end mark is woken only after the hook\'s timeout and the id
   assert.deepEqual(ids(w.poll(T + NO_MARK)), ['m'])
 }))
 
-test('the hook worker writes its end mark as its last act, and one stopped at its deadline leaves the Stop line with no mark', async () => {
+test('the hook worker writes its end mark as its last act, and one the host stops while its board script runs leaves the Stop line with no mark', async () => {
   const h = await workerHome()
   try {
     mkdirSync(h.messages, { recursive: true })
@@ -1330,9 +1337,9 @@ test('the hook worker writes its end mark as its last act, and one stopped at it
     const during = join(h.home, 'during.txt')
     h.hook('Stop', { AGY_LOG_SEEN: during })
     const seen = readFileSync(during, 'latin1')
-    assert.match(seen, /\nE 36 \d+ [0-9a-f]{32}\n$/)
+    const [, own] = /\nE 36 \d+ ([0-9a-f]{32})\n$/.exec(seen)
     assert.equal(h.text().startsWith(seen), true)
-    assert.match(h.text().slice(seen.length), /^\nER 36 [0-9a-f]{32}\n$/)
+    assert.equal(h.text().slice(seen.length), `\nER 36 ${own}\n`)
     // A host stops the worker while its board script still runs: the Stop's line is there, and no mark.
     h.hook('PreInvocation')
     const size = h.text().length, release = join(h.home, 'release')
@@ -1348,6 +1355,37 @@ test('the hook worker writes its end mark as its last act, and one stopped at it
     assert.match(h.text().slice(size), new RegExp(`^\\nE ${size} \\d+ [0-9a-f]{32}\\n$`))
     assert.equal(turnsOfLog(h.text()).stop?.isReturned, false)
   } finally { h.close() }
+})
+
+test('a Stop worker at its own deadline stops its board script and queues the event before it writes its end mark', async () => {
+  const h = await workerHome()
+  const release = join(h.home, 'release')
+  try {
+    mkdirSync(h.messages, { recursive: true })
+    h.hook('PreInvocation')
+    // What there is at the moment the worker writes its mark: the events queued for replay, and whether its board script,
+    // which runs until it is stopped, is still alive.
+    const found = join(h.home, 'at-mark.json'), watch = join(h.home, 'watch.cjs')
+    writeFileSync(watch, `const fs = require('node:fs'), write = fs.writeSync
+fs.writeSync = (fd, data, ...rest) => {
+  if (Buffer.isBuffer(data) && data.toString('latin1').startsWith('\\nER ')) {
+    let queued = 0, isScriptAlive = true
+    try { queued = fs.readdirSync(${JSON.stringify(join(h.root, 'pending'))}).filter(name => name.endsWith('.json')).length } catch {}
+    try { process.kill(Number(fs.readFileSync(${JSON.stringify(`${release}.pid`)}, 'utf8')), 0) } catch (error) { isScriptAlive = error.code !== 'ESRCH' }
+    fs.writeFileSync(${JSON.stringify(found)}, JSON.stringify({ queued, isScriptAlive }))
+  }
+  return write(fd, data, ...rest)
+}
+`)
+    // No host stops it: the worker's own deadline, 2 s after it started, does.
+    h.hook('Stop', { AGY_HOLD: release }, { nodeArgs: ['--require', watch] })
+    assert.deepEqual(JSON.parse(readFileSync(found, 'utf8')), { queued: 1, isScriptAlive: false })
+    assert.match(h.text().slice(36), /^\nE 36 \d+ ([0-9a-f]{32})\n\nER 36 \1\n$/)
+    assert.equal(turnsOfLog(h.text()).stop?.isReturned, true)
+  } finally {
+    writeFileSync(release, '')
+    h.close()
+  }
 })
 
 test('an end mark that is cut short or cannot be written counts as no mark and holds no wake past the no-mark wait', async () => {
@@ -1388,12 +1426,20 @@ test('a Stop line the board script appended is timed by the worker\'s end mark, 
     h.hook('PreInvocation')
     h.hook('Stop', { AGY_APPEND: '1' }, { nodeArgs: ['--require', h.faulty('both', '\nE', false)] })
     assert.deepEqual(turnsOfLog(h.text()).stop, { line: 36, isReturned: false })
+    // Antigravity's real board script appends the line with the token the worker handed it, so that worker's mark is its own.
+    rmSync(h.file)
+    h.hook('PreInvocation')
+    const own = 'c'.repeat(32)
+    await boardRun(h.home, 'stop', 'Stop', JSON.stringify({ file: h.file, mark: 'stop', size: 36, id: own }))
+    assert.match(h.text().slice(36), new RegExp(`^\\nE 36 \\d+ ${own}\\n$`))
+    appendFileSync(h.file, `\nER 36 ${own}\n`)
+    assert.deepEqual(turnsOfLog(h.text()).stop, { line: 36, isReturned: true })
   } finally { h.close() }
   for (const [isMarkLost, wait] of [[false, IDLE], [true, NO_MARK]]) await using(w => {
     running(w)
-    const size = w.sizeOf(APP)
-    assert.equal(appendTurnStop(w.messages, 'antigravity', APP, size), true)
-    if (!isMarkLost) w.markEnd(APP, size)
+    const size = w.sizeOf(APP), own = 'c'.repeat(32)
+    assert.equal(appendTurnStop(w.messages, 'antigravity', APP, size, own), true)
+    if (!isMarkLost) w.markEnd(APP, size, own)
     w.poll(T)
     w.send(APP, 'm', T)
     assert.deepEqual(ids(w.poll(T + wait - 1)), [], String(wait))
@@ -1417,21 +1463,22 @@ test('an end mark with no Stop line of its own ends no turn', () => using(w => {
 // stop a whole line of this grammar whose size is at most its own offset.
 const oldRead = text => {
   const starts = []
-  let largest = 0
+  let largest = 0, stoppedAt = 0
   for (const found of text.matchAll(/[^\n]+/g)) {
     const line = found[0], offset = Math.max(0, found.index - 1)
     if (!line.startsWith('E')) { starts.push(offset); continue }
     const stop = /^E (\d{1,16}) (\d{1,16}) [0-9a-f]{32}$/.exec(line)
-    if (stop !== null && Number(stop[1]) <= offset) largest = Math.max(largest, Number(stop[1]))
+    if (stop !== null && Number(stop[1]) <= offset) { largest = Math.max(largest, Number(stop[1])); stoppedAt = Number(stop[2]) }
   }
-  return [starts.length, starts.filter(offset => offset < largest).length]
+  return [starts.length, starts.filter(offset => offset < largest).length, stoppedAt]
 }
 
 test('a turn log with end marks reads the same starts and stops as it did before the marks were added', async () => {
   const reads = []
   for (const isMarkLost of [false, true]) await using(w => {
     const seen = []
-    const look = () => { const now = turnsOfLog(w.text(APP)); seen.push([now.started, now.stopped]); if (!isMarkLost) assert.deepEqual(oldRead(w.text(APP)), [now.started, now.stopped]) }
+    // The old reader's starts, stops and last-stop time are all that its wake rule reads from a log.
+    const look = () => { const now = turnsOfLog(w.text(APP)), old = oldRead(w.text(APP)); assert.deepEqual(old.slice(0, 2), [now.started, now.stopped]); seen.push(old) }
     running(w); look()
     w.stop(APP, T - 25_000, false, { isMarkLost }); look()
     w.appendStart(APP); w.appendStart(APP); look()
@@ -1442,7 +1489,7 @@ test('a turn log with end marks reads the same starts and stops as it did before
     reads.push(seen)
   })
   assert.deepEqual(reads[0], reads[1])
-  assert.deepEqual(reads[0].at(-1), [4, 4])
+  assert.deepEqual(reads[0].at(-1), [4, 4, T - 15_000])
 })
 
 test('a late end mark from an earlier Stop that lands after the next turn\'s start starts no wake into that turn', () => using(w => {
@@ -1496,6 +1543,34 @@ test('an end mark counts for two Stops that read one log size only once each of 
     assert.deepEqual(ids(w.poll(T + 1500)), [])
     assert.deepEqual(ids(w.poll(T + 1500 + IDLE - 1)), [])
     assert.deepEqual(ids(w.poll(T + 1500 + IDLE)), ['m'])
+  })
+})
+
+test('the end mark of a Stop worker whose own line never landed does not mark the line of another worker that read the same size', async () => {
+  const h = await workerHome()
+  try {
+    mkdirSync(h.messages, { recursive: true })
+    h.hook('PreInvocation')
+    // This worker can append no Stop line and its board script appends none for it; another worker's line for the same size
+    // lands while it runs (the stand-in writes it), then this worker writes its mark.
+    h.hook('Stop', { AGY_APPEND: 'other' }, { nodeArgs: ['--require', h.faulty('line', '\nE ', false)] })
+    assert.match(h.text().slice(36), new RegExp(`^\\nE 36 5 ${'a'.repeat(32)}\\n\\nER 36 [0-9a-f]{32}\\n$`))
+    assert.deepEqual(turnsOfLog(h.text()).stop, { line: 36, isReturned: false })
+  } finally { h.close() }
+  // The same for the wake: with only the other worker's mark, which names this size and a token no line carries, it waits
+  // as with no mark; with the line's own mark too, one idle wait from the poll that first saw it.
+  for (const isOwnMarked of [false, true]) await using(w => {
+    running(w)
+    const size = w.stop(APP, T - 20_000, false, { isMarkLost: true })
+    w.poll(T)
+    w.send(APP, 'm', T)
+    w.markEnd(APP, size, 'b'.repeat(32))
+    for (const later of [1, 1 + IDLE]) assert.deepEqual(ids(w.poll(T + later)), [], String(later))
+    if (isOwnMarked) w.markEnd(APP, size)
+    const due = isOwnMarked ? T + 1500 + IDLE : T + NO_MARK
+    if (isOwnMarked) assert.deepEqual(ids(w.poll(T + 1500)), [])
+    assert.deepEqual(ids(w.poll(due - 1)), [])
+    assert.deepEqual(ids(w.poll(due)), ['m'])
   })
 })
 
