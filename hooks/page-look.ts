@@ -38,7 +38,6 @@ export const pageTokens = (headHeight = '54px'): string => {
     // The page's `data-bar` picks Blue or Green over them.
     'bar-done': 'color-mix(in srgb,var(--ink) 60%,var(--surface))', 'bar-now': 'var(--ink)',
     'btn-line': 'color-mix(in srgb,var(--ink) 55%,var(--surface))',
-    'ring': '0 0 0 3px color-mix(in srgb,var(--ink) 18%,transparent)',
     'head-h': headHeight,
     ...Object.fromEntries(AGENT_ICONS.map(icon => [`ag-${icon.file}`, icon.tile])),
   }
@@ -249,8 +248,8 @@ svg.i{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-widt
 :focus-visible{outline:2px solid var(--ink);outline-offset:2px}
 .wide{max-width:1180px;margin:0 auto;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}
 .head{display:block;position:sticky;top:0;z-index:6;background:var(--ground);border-bottom:1px solid var(--line)}
-.topbar{display:flex;align-items:center;flex-wrap:wrap;gap:10px 12px;padding-block:10px}.topbar>.seg{margin-left:auto}
-.brand{display:flex;align-items:center;gap:10px;min-width:0;flex:1 1 auto}
+.topbar{display:flex;align-items:center;flex-wrap:wrap;gap:var(--s2) var(--s3);padding-block:var(--s2)}.topbar>.seg{margin-left:auto}
+.brand{display:flex;align-items:center;gap:var(--s2);min-width:0;flex:1 1 auto}
 .brand h1{margin:0;font-size:var(--text-sm);line-height:1.4;font-weight:650}
 .icon-btn{display:inline-grid;place-items:center;width:32px;height:32px;padding:0;border:0;border-radius:var(--radius-m);background:transparent;color:var(--muted);cursor:pointer;transition:background-color var(--dur-fast) var(--ease-out),color var(--dur-fast) var(--ease-out)}
 .icon-btn:hover{background:var(--hover);color:var(--ink)}
@@ -272,7 +271,7 @@ export const agentRowCss = `
 .agents-in.more-right{-webkit-mask-image:linear-gradient(to right,var(--ink) calc(100% - 28px),transparent);mask-image:linear-gradient(to right,var(--ink) calc(100% - 28px),transparent)}
 .agents-in.more-left{-webkit-mask-image:linear-gradient(to left,var(--ink) calc(100% - 28px),transparent);mask-image:linear-gradient(to left,var(--ink) calc(100% - 28px),transparent)}
 .agents-in.more-left.more-right{-webkit-mask-image:linear-gradient(to right,transparent,var(--ink) 28px,var(--ink) calc(100% - 28px),transparent);mask-image:linear-gradient(to right,transparent,var(--ink) 28px,var(--ink) calc(100% - 28px),transparent)}
-.chip{position:relative;flex:none;scroll-snap-align:start;display:inline-flex;align-items:center;gap:var(--s1);min-width:44px;height:44px;padding:0 7px;border:1px solid transparent;border-radius:var(--radius-m);background:transparent;cursor:pointer;transition:background-color var(--dur-fast) var(--ease-out),border-color var(--dur-fast) var(--ease-out)}
+.chip{position:relative;flex:none;scroll-snap-align:start;display:inline-flex;align-items:center;gap:var(--s1);min-width:44px;height:44px;padding:0 var(--s2);border:1px solid transparent;border-radius:var(--radius-m);background:transparent;cursor:pointer;transition:background-color var(--dur-fast) var(--ease-out),border-color var(--dur-fast) var(--ease-out)}
 .chip .ag{width:28px;height:28px}
 /* A presence dot at the icon's bottom-right; a ring around the icon would read as selected. */
 .chip[data-presence]::after,.chip.working::after{content:'';position:absolute;left:25px;top:25px;width:14px;height:14px;border:2px solid var(--ground);border-radius:var(--radius-round);pointer-events:none}
@@ -282,7 +281,7 @@ export const agentRowCss = `
 .chip.working::after{border-color:var(--ground);border-radius:var(--radius-round);background:var(--alive)}
 .chip .c-name{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 .chip[aria-pressed="true"]{border-color:var(--ink);background:var(--current)}
-.badge{position:absolute;top:-2px;right:-2px;min-width:22px;height:22px;padding:0 6px;border:2px solid var(--ground);border-radius:var(--radius-round);background:var(--inset);color:var(--ink);font-size:var(--text-2xs);font-weight:600;line-height:18px;text-align:center;font-variant-numeric:tabular-nums}
+.badge{position:absolute;top:-2px;right:-2px;min-width:22px;height:22px;padding:0 var(--s1);border:2px solid var(--ground);border-radius:var(--radius-round);background:var(--inset);color:var(--ink);font-size:var(--text-2xs);font-weight:600;line-height:18px;text-align:center;font-variant-numeric:tabular-nums}
 .chip .badge{position:static;flex:none;border:0;line-height:22px}
 .badge:not(.bad)::before{content:"";display:inline-block;margin-right:var(--s1);width:7px;height:7px;border-radius:var(--radius-round);background:var(--waiting)}
 .badge.bad{background:var(--alert);color:var(--on-accent)}

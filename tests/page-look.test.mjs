@@ -160,8 +160,8 @@ test('the page uses only colour, size, radius, spacing and motion tokens from pa
         if (property === 'font-family') assert.ok(value === 'inherit' || fontFamily.test(value), `${where}: use a system font token`)
         if (property === 'font') assert.ok(value === 'inherit' || fontShorthand.test(value), `${where}: use a text size and system font token`)
         if (property === 'border-radius') assert.match(value, /^(?:0|var\(--radius-(?:s|m|round)\))(?:\s+(?:0|var\(--radius-(?:s|m|round)\))){0,3}$/, `${where}: use the three radii`)
-        // The only shadow is the focus ring around a field; everything else is flat.
-        if (property === 'box-shadow') assert.ok(value === 'none' || value === 'var(--ring)' && /:focus/.test(rule.selector), `${where}: the page is flat; only the sheet is raised, by its border and surface`)
+        // The page is flat: the focus ring is an outline, not a shadow.
+        if (property === 'box-shadow') assert.equal(value, 'none', `${where}: the page is flat; only the sheet is raised, by its border and surface`)
         if (/^(?:transition|animation)(?:-(?:duration|timing-function|delay))?$/.test(property) && value !== 'none' && !/^\.ab-(?:logo|icon)(?=$|[\s.:])/.test(rule.selector)) {
           if (property !== 'animation-delay') assert.doesNotMatch(value, /(?:^|[\s,])[\d.]+m?s\b/, `${where}: no literal duration`)
           assert.doesNotMatch(value, /cubic-bezier|linear\(/, `${where}: easing comes from the ease tokens`)
@@ -1423,6 +1423,23 @@ test('the page uses radii 6, 10 and pill only', () => {
 })
 
 const STORAGE_NOTICES = ['boardLarge', 'progressLarge', 'storeLarge']
+
+test('the page spaces on the 4 px scale', () => {
+  // The progress bar's cell separators are part of its drawing, and a 1 px nudge is a hairline.
+  for (const rule of styleRules(servePage(STRINGS.en, 'n')).filter(one => !isTokenRule(one) && !/^\.(?:pbar|sw)$/.test(one.selector))) {
+    for (const { property, value } of rule.declarations) {
+      if (!/^(?:padding|margin|gap|row-gap|column-gap)(?:-[a-z]+)*$/.test(property)) continue
+      for (const [, px] of value.matchAll(/(-?\d*\.?\d+)px/g)) assert.ok(Math.abs(Number(px)) <= 1 || Number(px) % 4 === 0, `${rule.selector} { ${property}:${value} }`)
+    }
+  }
+})
+
+test('every focus ring on the page is a 2 px outline', () => {
+  const rules = styleRules(servePage(STRINGS.en, 'n')).filter(one => /:focus/.test(one.selector))
+  const rings = rules.flatMap(rule => rule.declarations.filter(item => item.property === 'outline').map(item => ({ selector: rule.selector, value: item.value })))
+  assert.ok(rings.some(ring => /^textarea:focus/.test(ring.selector)), 'a field draws its own ring')
+  for (const { selector, value } of rings) assert.match(value, /^2px solid /, `${selector} { outline:${value} }`)
+})
 
 test('no storage notice string remains in any table', () => {
   for (const [lang, table] of Object.entries(STRINGS)) assert.deepEqual(STORAGE_NOTICES.filter(key => key in table), [], lang)
