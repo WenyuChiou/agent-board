@@ -1,5 +1,36 @@
 # Codex CLI: a board answer to a session the daemon ended, live check, 2026-12-02
 
+**Repeated on 2026-12-03 on the reviewed code, with the shipped routes: see [the repeat](#repeat-on-2026-12-03-shipped-routes) below.** The first run, at `7b31c00c` with a live-check switch, follows it.
+
+## Repeat on 2026-12-03, shipped routes
+
+Verdict: **PASS for A to F and for the refusal part of G** on Codex CLI 0.172.0, local stand-in model. Eleven board answers were pressed: nine reached the model once each and were acknowledged, seven by `codex exec resume` and two by the daemon; two `exec resume` runs were refused by Codex as archived and sent nothing; one send to an archived row was refused and not queued. Nothing ran twice.
+
+| Item | Value |
+|---|---|
+| Board | the pull request's branch at `363e0f1f`; its page and hook worker installed by `setup`, hooks trusted by `--codex-trust` |
+| Routes | the branch's own; the page's process had no `AGENT_BOARD_ROUTES` (checked in its environment) |
+| Codex program | `AGENT_BOARD_CODEX_BIN` named a test-only pass-through program that runs the real CLI with the same arguments and handles. For G alone, armed once per run, it first ran `codex archive <id>`, so Codex's own archived refusal came after the board's last look |
+| Test home | as in the first run, `CODEX_SQLITE_HOME` included; deleted afterwards |
+
+Each answer that was delivered appears once, as one user item, in its own session's rollout and in no other; the `exec resume` count was taken from the pass-through's log and, separately, from the process log (9 each); 28 stand-in requests in all, 9 of them the board's answers, each with its ACK.
+
+| Scenario | Result | What happened |
+|---|---|---|
+| A. Window closed, two answers | PASS | Close to the daemon's shutdown of the thread 60.02 s; to `SessionEnd` 60.64 s, run by the daemon. Row ended with the daemon mark, card with a box. Each answer: one `exec resume`, acknowledged about 5 s after it was claimed. After the run the row read waiting with no mark; the second answer went the same way |
+| B. `/exit` | PASS | Unload 60.07 s after `/exit`; one run, acknowledged |
+| C. Sent in the 60 s, no window open | PASS | Queued on the daemon's surface; taken by the resume side 0.7 s after `SessionEnd`; one run, acknowledged; no daemon turn |
+| D. Reopened with `codex resume <id>` and a prompt, then an answer | PASS | By the daemon's surface, once, no `exec resume` |
+| E. `/archive`; `codex archive` after an unload; a send right after it | PASS | Card Stopped, no box, no run. After `codex archive` the card lost its box 0.4 s later. A send held in the page and let go right after `codex archive` was refused (409, "Could not send…") and nothing was queued |
+| F. Window open and listed | PASS | By the daemon's surface, no `exec resume` |
+| G. Codex's archived refusal after the last look, then `codex unarchive` (two runs) | PASS, see notes | Each: `exec resume` exit 1, nothing asked of the model, no hook ran, the answer back in the queue (not `uncertain`). After `codex unarchive` the connection came back about 60 s after the refusal, and the answer left queued was taken over and ran once, acknowledged; in run 1 a new answer then ran once too |
+
+Notes on G: the 60 s is the board's look-up of a history file it found missing, asked again a minute later (`scripts/codex-sessions.ts`); with no look between the archive and the unarchive it is the 30 s writer wait (tested). The answer left queued keeps the board's leave rule: it would be refused at the 10-minute limit; taken over before that, it ran once. The pass-through handed Codex's error output to the board unseen, so the exact refusal line is read from the outcome: any other exit 1 output is read `uncertain`.
+
+Not covered by the repeat: a second writer held for over 30 minutes (tested with an advanced clock); when the box came back on the page in G (the claim time bounds it); a click on the card in the 0.4 s after `codex archive`; daemon or board restarts; `/new`, `/clear`, `/delete`, Ctrl-C; the terminal board and `--json` lines; other languages; a real model; the close button; Linux, macOS, the editor extension, `--no-daemon`; the 10-minute refusal. The press note after Send read the desktop app's words for these answers; fixed after this run (the card's own line was right).
+
+## First run, 2026-12-02
+
 For #2037, after the owner's ruling (way 2). Verdict: **PASS on Codex CLI 0.172.0 for every scenario run below.** Nine board answers were sent: each reached the model once and was acknowledged, five by `codex exec resume` run by the board and four by the daemon. It follows the two records of 2026-11-30 ([closed window](2026-11-30-codex-cli-closed-window-live.md), [SessionEnd](2026-11-30-codex-sessionend-unload-live.md)).
 
 The model was a **local stand-in**, not a real model. Codex itself (the CLI, its daemon, its hooks, `codex exec resume`, `/archive`) was the real 0.172.0 binary. No thread ids, nonces, tokens or home-folder paths are written here.
