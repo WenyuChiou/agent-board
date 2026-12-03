@@ -8,7 +8,7 @@ export const HOOK_VERSION = 1
 export const BACKGROUND_TURN_ENV = 'AGENT_BOARD_BACKGROUND_TURN'
 // Codex's daemon has this in the environment of every hook it runs, and a Codex that runs its own session does not (live on
 // 0.172.0, #2037): a SessionEnd with it is the daemon unloading a thread, which a background resume may still reach. Only that
-// it is there is kept, never its value.
+// it is there and not empty is kept (the same test the hook read at once makes, scripts/codex-local.ts), never its value.
 export const CODEX_DAEMON_ENV = 'CODEX_DAEMON_SHUTDOWN_SOCKET'
 // Replayed lifecycle events read only these: GROK_SESSION_ID for Grok, and the two marks above for Codex.
 // Other lifecycle identities come from stdin; configuration and credentials stay out.
@@ -376,7 +376,7 @@ const run = async () => {
       }
       // Concurrent workers can pass 64 by a few because the count and write are separate.
       if (fs.readdirSync(pending).filter(name => name.endsWith('.json')).length >= 64) return fail(failure ?? 'REPORTER_TIMEOUT')
-      const env = Object.fromEntries((${JSON.stringify(HOOK_SESSION_ENV)}[agent] ?? []).filter(name => typeof process.env[name] === 'string').map(name => [name, name === ${JSON.stringify(CODEX_DAEMON_ENV)} ? '1' : process.env[name]]))
+      const env = Object.fromEntries((${JSON.stringify(HOOK_SESSION_ENV)}[agent] ?? []).filter(name => typeof process.env[name] === 'string' && (name !== ${JSON.stringify(CODEX_DAEMON_ENV)} || Boolean(process.env[name]))).map(name => [name, name === ${JSON.stringify(CODEX_DAEMON_ENV)} ? '1' : process.env[name]]))
       // Replay reads only session_id, sessionId, sessionID, conversationId,
       // conversation_id, generation_id, turn_id, hook_event_name, hookEventName,
       // state, prompt_submitted, cwd, workspaceRoot and the first of workspace_roots (for the

@@ -8760,7 +8760,7 @@ export const LINES = [
 "      }",
 "      // Concurrent workers can pass 64 by a few because the count and write are separate.",
 "      if (fs.readdirSync(pending).filter(name => name.endsWith('.json')).length >= 64) return fail(failure ?? 'REPORTER_TIMEOUT')",
-"      const env = Object.fromEntries((${JSON.stringify(HOOK_SESSION_ENV)}[agent] ?? []).filter(name => typeof process.env[name] === 'string').map(name => [name, name === ${JSON.stringify(CODEX_DAEMON_ENV)} ? '1' : process.env[name]]))",
+"      const env = Object.fromEntries((${JSON.stringify(HOOK_SESSION_ENV)}[agent] ?? []).filter(name => typeof process.env[name] === 'string' && (name !== ${JSON.stringify(CODEX_DAEMON_ENV)} || Boolean(process.env[name]))).map(name => [name, name === ${JSON.stringify(CODEX_DAEMON_ENV)} ? '1' : process.env[name]]))",
 "      // Replay reads only session_id, sessionId, sessionID, conversationId,",
 "      // conversation_id, generation_id, turn_id, hook_event_name, hookEventName,",
 "      // state, prompt_submitted, cwd, workspaceRoot and the first of workspace_roots (for the",
