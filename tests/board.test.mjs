@@ -11761,6 +11761,28 @@ test('a small page offers Clean up for its archive count and keeps the result af
   } finally { await board.close() }
 })
 
+test('Clean up keeps keyboard focus across a changed-board redraw', { timeout: 15_000 }, async () => {
+  const board = await page('', {}, [], TIDY_NOW)
+  try {
+    const { source, seen } = largeManualBoard()
+    writeFileSync(board.path, source)
+    writeFileSync(join(board.dir, 'progress-seen.json'), seen)
+    const model = (await board.call('GET', '/api/board')).json().model
+    assert.equal(model.isCleanable, true)
+    const html = (await board.call('GET', `/?t=${board.token}`)).body
+    let current = model
+    const dom = await pageDom(html, model, { currentModel: () => current })
+    const cleanButton = () => dom.buttons().find(button => button.textContent === EN.cleanUp)
+    const first = cleanButton()
+    first.focus()
+    assert.equal(dom.active(), first)
+    current = { ...model, pruned: 'Synthetic change' }
+    await dom.redraw(current)
+    assert.notEqual(cleanButton(), first, 'the board was drawn again')
+    assert.equal(dom.active(), cleanButton())
+  } finally { await board.close() }
+})
+
 test('terminal and JSON reads of a board past its size limit say only what Clean up can archive', () => {
   const { source, seen } = largeManualBoard()
   for (const [lang, s] of [['en', EN], ['zh-TW', ZH_TW], ['zh-CN', ZH_CN]]) {

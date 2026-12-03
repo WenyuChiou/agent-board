@@ -4962,6 +4962,8 @@ const PAGE_SCRIPT = String.raw`
       }
     }
     var caret = focused ? [active.selectionStart, active.selectionEnd] : null;
+    // Clean up is drawn again with each changed board; a keyboard user on it keeps it (#2144).
+    var cleanFocus = Boolean(active && active.getAttribute && active.getAttribute('data-clean'));
     if (!focused && railDraftFocus && selectedKey && !isWideDetail()) {
       focused = railDraftFocus.key;
       caret = [railDraftFocus.start, railDraftFocus.end];
@@ -5063,8 +5065,11 @@ const PAGE_SCRIPT = String.raw`
     if (model.pruned) add(notices, el('p', 't-quiet', model.pruned));
     (model.health || []).forEach(function (line) { add(notices, el('p', 't-alert', line)); });
     if (model.background) add(notices, el('p', 't-quiet', model.background));
+    var cleanButton = null;
     if (model.isCleanable) {
-      var cleanup = add(el('div', 'acts'), button(w('cleanUp'), function () { tidyBoard('cleanup', '/api/clean'); }));
+      cleanButton = button(w('cleanUp'), function () { tidyBoard('cleanup', '/api/clean'); });
+      cleanButton.setAttribute('data-clean', '1');
+      var cleanup = add(el('div', 'acts'), cleanButton);
       add(notices, cleanup);
       resultSlot(cleanup, 'cleanup', '', w('cleanUp'));
     } else if (results.cleanup) resultSlot(notices, 'cleanup', '', w('cleanUp'));
@@ -5121,6 +5126,7 @@ const PAGE_SCRIPT = String.raw`
       }
       if (nextRailTarget && typeof nextRailTarget.focus === 'function') nextRailTarget.focus({ preventScroll: true });
     }
+    if (cleanFocus && cleanButton) cleanButton.focus({ preventScroll: true });
     if (boardTriggerFocus && !railFocus && railItems[boardTriggerFocus.key] && railItems[boardTriggerFocus.key].node) {
       var trgBtns = railItems[boardTriggerFocus.key].node.querySelectorAll('button');
       for (var ti = 0; ti < trgBtns.length; ti++) {
