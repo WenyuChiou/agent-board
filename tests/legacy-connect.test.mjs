@@ -1757,9 +1757,9 @@ test('antigravity connect: the legacy connector writes the Antigravity report ho
     for (const part of [worker, f.progress, '--agent-status', 'antigravity', states[event], '--hook-event', event]) assert.ok(command.includes(part), `${event} lacks ${part}: ${command}`)
     if (event === 'Stop') {
       assert.equal(entries[1].type, 'command')
-      assert.equal(entries[1].timeout, 30)
+      assert.equal(entries[1].timeout, 14400)
       const waitCommand = generatedHookCommand(entries[1].command).text
-      for (const part of [worker, f.progress, '--agent-status', 'antigravity', 'waiting', '--hook-event', 'StopWait']) assert.ok(waitCommand.includes(part), `StopWait lacks ${part}: ${waitCommand}`)
+      for (const part of [worker, f.progress, '--agent-status', 'antigravity', 'waiting', '--hook-event', 'StopHold']) assert.ok(waitCommand.includes(part), `StopHold lacks ${part}: ${waitCommand}`)
     }
   }
   assert.ok(existsSync(join(f.home, '.gemini', 'config', 'skills', 'agent-board', 'SKILL.md')))

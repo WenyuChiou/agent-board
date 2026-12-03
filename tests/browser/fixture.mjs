@@ -312,8 +312,8 @@ export const writeProgress = (path, text) => {
 
 // Replaces progress.md the way agents' hooks do, a temporary file renamed over it, so the open page's server never
 // reads it between writeFileSync's truncate and its write. That empty read draws a board without the task, and the board
-// with the change then comes only from the watch probe, about 2-3 s later (#1728). The temporary name starts with
-// progress.md's stem, which the server's folder watch counts (scripts/board-watch.ts).
+// with the change then comes only from the watch probe, about 2-3 s later (#1728). The server's folder watch passes
+// over the temporary name and wakes on the rename, which names progress.md (scripts/board-watch.ts).
 // While the page's server has progress.md open to read it, Windows refuses the rename onto it (EPERM, or EBUSY/EACCES);
 // the agents' writers wait and try again (scripts/codex-local.ts), and so does this, for up to 2 s.
 export const replaceProgress = (path, text) => {

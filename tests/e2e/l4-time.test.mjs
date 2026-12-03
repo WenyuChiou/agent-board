@@ -1,6 +1,6 @@
 import { describe, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, readFileSync, readdirSync } from 'node:fs'
+import { mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { hostname } from 'node:os'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
@@ -487,14 +487,38 @@ describe('L4 time and scale', () => {
         assert.equal(response.status, 200)
         return shown(response.json().model)
       }
-      // Warm-up: the first polls record the asks and keep their copies, which is not what an idle
-      // page costs. They run until the disk and the page are D24's.
+      // Copies flush after a response, so a D24 disk alone can still leave the next poll paying for
+      // those writes. Require a poll after the folder and its progress files have stopped changing.
+      const stamps = () => {
+        try {
+          const folder = statSync(world.claudeDir, { bigint: true }).mtimeNs.toString()
+          const files = readdirSync(world.claudeDir, { withFileTypes: true })
+            .filter(entry => entry.isFile() && entry.name.startsWith('progress'))
+            .map(entry => entry.name).sort()
+            .map(name => [name, statSync(join(world.claudeDir, name), { bigint: true }).mtimeNs.toString()])
+          return { folder, files }
+        } catch (error) {
+          if (error.code === 'ENOENT') return null
+          throw error
+        }
+      }
+      const changing = (before, after) => {
+        if (before === null || after === null) return 'a stamp snapshot was unavailable'
+        const old = new Map([['<folder>', before.folder], ...before.files])
+        const current = new Map([['<folder>', after.folder], ...after.files])
+        return [...new Set([...old.keys(), ...current.keys()])]
+          .filter(name => old.get(name) !== current.get(name))
+          .map(name => ({ name, before: old.get(name) ?? null, after: current.get(name) ?? null }))
+      }
       const began = Date.now()
+      let previous = null
       for (let page = await poll(); ; page = await poll()) {
-        const now = disk()
-        if (isDeepStrictEqual(now, D24_DISK) && isDeepStrictEqual(page, D24_SHOWN)) break
-        assert.ok(Date.now() - began < 60000, `The board did not settle in 60 s. On disk ${JSON.stringify(now)}, want ${JSON.stringify(D24_DISK)}; on the page ${JSON.stringify(page)}, want ${JSON.stringify(D24_SHOWN)}`)
         await pause(250)
+        const now = disk()
+        const current = stamps()
+        if (current !== null && previous !== null && isDeepStrictEqual(now, D24_DISK) && isDeepStrictEqual(page, D24_SHOWN) && isDeepStrictEqual(current, previous)) break
+        assert.ok(Date.now() - began < 60000, `The board did not settle in 60 s. On disk ${JSON.stringify(now)}, want ${JSON.stringify(D24_DISK)}; on the page ${JSON.stringify(page)}, want ${JSON.stringify(D24_SHOWN)}; changing stamps ${JSON.stringify(changing(previous, current))}`)
+        previous = current
       }
       // S5: the stretch starts and ends on probe lines written while no request was out, after the
       // last answer and before the next request.

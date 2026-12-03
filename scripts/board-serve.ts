@@ -123,7 +123,7 @@ export type ServeOptions = {
   movedGraceMs?: number
   // progress.md and its inbox folder, watched so an open board request is answered as soon as either changes (#359).
   // `fs` is the tests' stand-in for fs.watch. Absent: no watch, and waiting requests are checked on the timer.
-  watch?: { progress: string; inbox: string; fs?: WatchFn }
+  watch?: { progress: string; inbox: string; fs?: WatchFn; isOwn?: (name: string) => boolean }
   // The tests' shorter waits for an open board request; the board uses BOARD_HOLD_MS and BOARD_FALLBACK_MS.
   boardTimes?: { holdMs?: number; fallbackMs?: number }
   // Address file path used to locate sibling approvals-off and approvals-refused state files.
@@ -1137,9 +1137,16 @@ export const startServer = (o: ServeOptions): void => {
         if (typeof hold === 'string') {
           const now = Date.now()
           const wasOn = messaging.holdUntil(hold, now) !== null
-          if (req.headers['x-board-hold-end'] === '1') messaging.holdEnd(hold)
-          else messaging.holdLook(hold, now)
+          const wasLong = messaging.holdIsLong(hold, now)
+          // The hook's own hold (#2045): an old hold's end word leaves a newer hold of the same session reading `now`.
+          const runHeader = req.headers['x-board-hold-run']
+          const run = typeof runHeader === 'string' && /^[0-9a-f]{1,32}$/.test(runHeader) ? runHeader : ''
+          if (req.headers['x-board-hold-end'] === '1') messaging.holdEnd(hold, run)
+          else messaging.holdLook(hold, now, req.headers['x-board-hold-long'] === '1', run)
           watchHold(hold, wasOn, now)
+          // Two holds of one session, one long and one not, can look for a moment: when the newest live one changes kind, the
+          // line stays `now` but the card's text changes, so the pages that wait are woken too.
+          if (messaging.holdIsLong(hold, now) !== wasLong) wakeAll()
         }
         return json(res, 200, { ...o.ping, sending: [...sending].filter(one => !one.startsWith('card:')).length + (codexReceiver?.sending() ?? 0) + (codexAppReceiver?.sending() ?? 0) + (codexCliReceiver?.sending() ?? 0) + (openclawReceiver?.sending() ?? 0), pageAgo: pageAgo(Date.now()), wantsKeyedPage: o.open !== undefined && !isApprovalOff && (hasAsked || isUserOff || isSwitchWanted) && !hasLiveSecret(Date.now()) })
       }
@@ -1575,8 +1582,8 @@ export const startServer = (o: ServeOptions): void => {
     }
     messaging.markPublished()
     if (o.watch !== undefined) {
-      const { progress, inbox, fs } = o.watch
-      boardWatch = watchBoard({ progress, inbox, onChange: wakeAll, onFail: () => { syncFallback(); wakeAll() }, ...(fs === undefined ? {} : { watch: fs }) })
+      const { progress, inbox, fs, isOwn } = o.watch
+      boardWatch = watchBoard({ progress, inbox, onChange: wakeAll, onFail: () => { syncFallback(); wakeAll() }, onRearm: () => { syncFallback(); wakeAll() }, ...(fs === undefined ? {} : { watch: fs }), ...(isOwn === undefined ? {} : { isOwn }) })
       if (o.addressFile !== undefined) {
         try {
           const watchFn = fs ?? fsWatch

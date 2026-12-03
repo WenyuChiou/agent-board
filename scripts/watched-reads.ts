@@ -14,8 +14,10 @@ import { basename, dirname, resolve } from 'node:path'
 // shows on that poll. It also stats one kept file in turn, so a file written in place with no event is
 // found within one round of the kept files. A folder replaced or removed is watched again from its new
 // identity. A watch can set up fine and never report (WSL's /mnt/c, some network mounts): a stamp that
-// moved with no event, and still none DEAF_AFTER_MS later, turns the cache off for good, and every read
-// goes to the file as before. A watch error on a folder that is still there does the same. Only a missing file is kept as
+// moved with no event, and still none DEAF_AFTER_MS later, turns the cache off for a backing-off
+// wait (REARM_MIN_MS up to REARM_MAX_MS), so every read goes to the file until check() arms it again
+// and takes one fresh read (#2153). A watch error on a folder that is still there does the same; a
+// good stretch of REARM_RESET_MS resets the wait. Only a missing file is kept as
 // an answer; any other failure (a file another program holds) is read again next time, since no event
 // says when it ends.
 
@@ -23,6 +25,9 @@ type Watcher = { on: (event: 'error' | 'close', listener: () => void) => unknown
 export type WatchFn = (directory: string, listener: (event: string, name: string | Buffer | null) => void) => Watcher
 
 export const DEAF_AFTER_MS = 500
+export const REARM_MIN_MS = 2_000
+export const REARM_MAX_MS = 5 * 60_000
+export const REARM_RESET_MS = 60_000
 // The key of what was worked out from a folder's listing: any event in the folder can be a file added
 // or removed, so every event forgets it.
 const LISTING = '\0listing'
@@ -50,7 +55,11 @@ export const watchedReads = (options: { directories: readonly string[]; files: r
   const watch = options.watch ?? ((directory, listener) => fsWatch(directory, listener))
   const now = options.now ?? Date.now
   const folders = new Map<string, Folder>(options.directories.map(directory => [resolve(directory), { files: new Map(), watcher: null, identity: '' }]))
+  let isClosed = false
   let isOff = false
+  let rearmDelay = REARM_MIN_MS
+  let rearmAt = 0
+  let armedAt: number | null = null
   // The kept files' stamps as the turn last saw them, and where the turn is.
   const turnStamps = new Map<string, string>()
   let turn = 0
@@ -71,11 +80,24 @@ export const watchedReads = (options: { directories: readonly string[]; files: r
     folder.files.clear()
     try { previous?.close() } catch {}
   }
-  const turnOff = (): void => {
+  const stopAll = (): void => {
     isOff = true
+    armedAt = null
+    suspect = null
+    lastStamp = null
+    turnStamps.clear()
     for (const folder of folders.values()) disarm(folder)
   }
-  const arm = (directory: string, folder: Folder, identity: string): void => {
+  // A transient failure disables kept reads until the backing-off rearmAt window elapses (#2153).
+  const fail = (at: number): void => {
+    if (isClosed) return
+    const healthyUntil = suspect?.at ?? at
+    if (armedAt !== null && healthyUntil - armedAt >= REARM_RESET_MS) rearmDelay = REARM_MIN_MS
+    stopAll()
+    rearmAt = at + rearmDelay
+    rearmDelay = Math.min(rearmDelay * 2, REARM_MAX_MS)
+  }
+  const arm = (directory: string, folder: Folder, identity: string, at: number): void => {
     let current: Watcher
     try {
       current = watch(directory, (_event, name) => {
@@ -92,7 +114,7 @@ export const watchedReads = (options: { directories: readonly string[]; files: r
       })
     } catch (error) {
       // A folder removed between its stat and its watch is armed again on a later check.
-      if (codeOf(error) !== 'ENOENT') turnOff()
+      if (codeOf(error) !== 'ENOENT') fail(at)
       return
     }
     folder.watcher = current
@@ -102,7 +124,7 @@ export const watchedReads = (options: { directories: readonly string[]; files: r
       if (folder.watcher !== current) return
       let isThere = true
       try { statSync(directory) } catch { isThere = false }
-      if (isThere) turnOff()
+      if (isThere) fail(now())
       else disarm(folder)
     }
     current.on('error', ended)
@@ -150,7 +172,16 @@ export const watchedReads = (options: { directories: readonly string[]; files: r
   }
   return {
     check: () => {
-      if (isOff) return
+      if (isClosed) return
+      const at = now()
+      if (isOff) {
+        if (at < rearmAt) return
+        // Re-arming starts clean so the first poll takes one fresh read before keeping anything again (#2153).
+        isOff = false
+        suspect = null
+        lastStamp = null
+        clear()
+      }
       const stamps: string[] = []
       for (const [directory, folder] of folders) {
         const found = stampOf(directory)
@@ -160,13 +191,13 @@ export const watchedReads = (options: { directories: readonly string[]; files: r
         if (folder.watcher === null && found.identity !== '') {
           // What was kept before the watch was set up was never covered by it.
           folder.files.clear()
-          arm(directory, folder, found.identity)
+          arm(directory, folder, found.identity, at)
           if (isOff) return
         }
       }
+      if (armedAt === null && [...folders.values()].some(folder => folder.watcher !== null)) armedAt = at
       for (const file of options.files) stamps.push(stampOf(file).stamp)
       const stamp = stamps.join('|')
-      const at = now()
       let isMoved = lastStamp !== null && stamp !== lastStamp
       // One kept file in turn: a write in place that no event reported moves its stamp.
       const keptFiles = [...folders].flatMap(([directory, folder]) => [...folder.files.keys()].filter(name => name !== LISTING).map(name => resolve(directory, name))).sort()
@@ -184,8 +215,12 @@ export const watchedReads = (options: { directories: readonly string[]; files: r
       }
       if (suspect !== null) {
         if (events > suspect.events) suspect = null
-        else if (at - suspect.at >= DEAF_AFTER_MS) turnOff()
+        else if (at - suspect.at >= DEAF_AFTER_MS) {
+          fail(at)
+          return
+        }
       }
+      if (armedAt !== null && suspect === null && at - armedAt >= REARM_RESET_MS) rearmDelay = REARM_MIN_MS
       lastStamp = stamp
       eventsAtCheck = events
     },
@@ -193,6 +228,9 @@ export const watchedReads = (options: { directories: readonly string[]; files: r
     listing: (directory, kind, look) => kept(folderOf(directory), LISTING, null, kind, look),
     clear,
     isOn: () => !isOff && [...folders.values()].some(folder => folder.watcher !== null),
-    close: turnOff,
+    close: () => {
+      isClosed = true
+      stopAll()
+    },
   }
 }
