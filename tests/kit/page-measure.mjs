@@ -1,7 +1,8 @@
 // What a board does with one progress.md (#2140): the bytes and time of /api/board, and what the page draws in a
 // headless Chromium (elements, visible characters, the default view, corner radii and font sizes). The board runs in
 // an isolated world of its own; the browser gets a new profile folder and is closed afterwards.
-//   node tests/kit/page-measure.mjs --preset huge [--ref <commit>]
+//   node tests/kit/page-measure.mjs --preset huge [--ref <commit>] [--look]
+// With --look it prints one line for each of LOOK_WIDTHS instead: radii=N sizes=N overflow_px=N (#2144).
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -63,6 +64,41 @@ const READ_PAGE = `(() => {
     fontSizes: values(style => style.fontSize),
   }
 })()`
+
+// The look (#2144): at a desktop and a phone width, the distinct corner radii in use (a pill and 50% are one), the
+// distinct sizes of shown text (a phone's 16 px search box is not counted) and how far the page scrolls sideways.
+export const LOOK_WIDTHS = [1280, 480]
+const READ_LOOK = `(() => {
+  const radii = new Set(), sizes = new Set()
+  const isPhone = innerWidth <= 640
+  const addRadii = style => {
+    for (const corner of ['borderTopLeftRadius', 'borderTopRightRadius', 'borderBottomRightRadius', 'borderBottomLeftRadius']) {
+      const value = style[corner], size = parseFloat(value)
+      if (size > 0) radii.add(size >= 99 || (value.endsWith('%') && size >= 50) ? 'pill' : value)
+    }
+  }
+  for (const element of document.querySelectorAll('body, body *')) {
+    const box = element.getBoundingClientRect()
+    // A box of one pixel holds text for screen readers only.
+    if (box.width <= 1 || box.height <= 1 || !element.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue
+    const style = getComputedStyle(element)
+    addRadii(style)
+    const isField = element.matches('textarea, select, input:not([type]), input[type="text"], input[type="search"]') && Boolean(element.value || element.placeholder)
+    const hasText = isField || [...element.childNodes].some(node => node.nodeType === 3 && node.textContent.trim() !== '')
+    if (hasText && !(isPhone && style.fontSize === '16px' && element.matches('input[type="search"]'))) sizes.add(style.fontSize)
+    for (const part of ['::before', '::after']) {
+      const drawn = getComputedStyle(element, part)
+      if (drawn.content === 'none' || drawn.content === 'normal' || drawn.display === 'none' || drawn.visibility === 'hidden' || drawn.opacity === '0') continue
+      addRadii(drawn)
+      if (drawn.content.startsWith('"') && drawn.content.slice(1, -1).trim() !== '') sizes.add(drawn.fontSize)
+    }
+  }
+  const root = document.documentElement
+  return { radii: [...radii].sort(), sizes: [...sizes].sort(), overflowPx: Math.max(0, root.scrollWidth - root.clientWidth) }
+})()`
+
+export const lookLine = (width, { radii, sizes, overflowPx }) =>
+  `radii=${radii.length} sizes=${sizes.length} overflow_px=${overflowPx} width=${width} (radii ${radii.join(', ')}; sizes ${sizes.join(', ')})`
 
 // On Windows the browser's account folders are inside its own profile folder. Edge starts with none that exist, as under
 // preflight's empty home, and gives no debugging port.
@@ -143,8 +179,8 @@ export const settledDraw = () => {
 }
 
 // Opens `url` in a headless Chromium with a profile of its own, waits until the drawn page stops changing, reads it and
-// closes the browser.
-export const readInBrowser = async (url, { executable = browserPath(), limitMs = 90_000, pollMs = 400 } = {}) => {
+// closes the browser. With a `width`, the page is that many CSS px wide and its look is read too.
+export const readInBrowser = async (url, { executable = browserPath(), limitMs = 90_000, pollMs = 400, width } = {}) => {
   if (!executable) throw new Error('No Chromium browser found: set AGENT_BOARD_KIT_BROWSER to one')
   const profile = mkdtempSync(join(tmpdir(), 'agent-board-kit-browser-'))
   const args = ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-gpu', '--window-size=1280,800', '--lang=en-US', 'about:blank']
@@ -170,6 +206,7 @@ export const readInBrowser = async (url, { executable = browserPath(), limitMs =
     socket = new WebSocket(target.webSocketDebuggerUrl)
     await new Promise((done, failed) => { socket.onopen = done; socket.onerror = () => failed(new Error('The headless browser refused the connection')) })
     send = devtools(socket, exited)
+    if (width) await send('Emulation.setDeviceMetricsOverride', { width, height: 800, deviceScaleFactor: 1, mobile: false })
     const navigated = performance.now()
     await send('Page.navigate', { url })
     const settle = settledDraw()
@@ -178,7 +215,10 @@ export const readInBrowser = async (url, { executable = browserPath(), limitMs =
       const value = (await send('Runtime.evaluate', { expression: READ_PAGE, returnByValue: true })).result?.result?.value
       return value ? settle(value, Math.round(performance.now() - navigated)) : undefined
     })
-    return read
+    if (!width) return read
+    const look = (await send('Runtime.evaluate', { expression: READ_LOOK, returnByValue: true })).result?.result?.value
+    if (!look) throw new Error('The headless browser gave no look of the page')
+    return { ...read, look }
   } finally {
     await closeBrowser(child, exited, send)
     socket?.close()
@@ -188,7 +228,7 @@ export const readInBrowser = async (url, { executable = browserPath(), limitMs =
 
 // The measures of one progress.md text under one board script. `text` is a function of the world's time, so ages on the
 // board stay the same whenever the measure runs.
-export const measurePage = async ({ text, script = BOARD_SCRIPT, isDrawn = true, requests = 3 }) => {
+export const measurePage = async ({ text, script = BOARD_SCRIPT, isDrawn = true, requests = 3, width }) => {
   const world = makeWorld()
   try {
     useScript(world, script)
@@ -204,7 +244,7 @@ export const measurePage = async ({ text, script = BOARD_SCRIPT, isDrawn = true,
         if (answer.status !== 200) throw new Error(`/api/board answered ${answer.status}`)
         apiBytes = Buffer.byteLength(answer.body, 'utf8')
       }
-      return { apiBytes, apiMs: times, ...(isDrawn ? await readInBrowser(server.url) : {}) }
+      return { apiBytes, apiMs: times, ...(isDrawn ? await readInBrowser(server.url, { width }) : {}) }
     } finally { await server.stop() }
   } finally { await world.close() }
 }
@@ -217,6 +257,8 @@ const argument = name => {
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const preset = argument('--preset') ?? 'huge'
   const ref = argument('--ref')
-  const measures = await measurePage({ text: now => heavyProgress(preset, { now }), ...(ref ? { script: await boardScriptAt(ref) } : {}) })
-  process.stdout.write(`${JSON.stringify({ preset, ref: ref ?? 'this tree', ...measures })}\n`)
+  const board = { text: now => heavyProgress(preset, { now }), ...(ref ? { script: await boardScriptAt(ref) } : {}) }
+  if (process.argv.includes('--look')) {
+    for (const width of LOOK_WIDTHS) process.stdout.write(`${lookLine(width, (await measurePage({ ...board, requests: 1, width })).look)}\n`)
+  } else process.stdout.write(`${JSON.stringify({ preset, ref: ref ?? 'this tree', ...(await measurePage(board)) })}\n`)
 }
