@@ -54,6 +54,8 @@ const READ_PAGE = `(() => {
   const shown = all.filter(one => one.getClientRects().length > 0)
   const values = pick => [...new Set(shown.map(one => pick(getComputedStyle(one))))].sort()
   return {
+    // The page's frame has an empty board; it is filled when the board's data is drawn.
+    isBoardDrawn: Boolean(document.getElementById('board')?.childElementCount),
     elements: all.length,
     visibleChars: document.body.innerText.length,
     defaultView: [...document.querySelectorAll('[aria-current],[aria-selected="true"],[aria-pressed="true"]')].map(one => one.textContent.trim().slice(0, 40)),
@@ -126,6 +128,20 @@ export const closeBrowser = async (child, exited, send, { graceMs = 5000, platfo
   await exited
 }
 
+// Takes successive reads of the page and gives the result once the board is drawn and then unchanged over three more
+// reads. The frame before the board's data arrives never counts, however long it stays unchanged.
+export const settledDraw = () => {
+  let before = '', same = 0, firstDrawnMs
+  return ({ isBoardDrawn, ...value }, atMs) => {
+    if (!isBoardDrawn) return undefined
+    firstDrawnMs ??= atMs
+    const now = `${value.elements} ${value.visibleChars}`
+    same = now === before ? same + 1 : 0
+    before = now
+    return same >= 3 ? { ...value, firstDrawnMs } : undefined
+  }
+}
+
 // Opens `url` in a headless Chromium with a profile of its own, waits until the drawn page stops changing, reads it and
 // closes the browser.
 export const readInBrowser = async (url, { executable = browserPath(), limitMs = 90_000, pollMs = 400 } = {}) => {
@@ -156,17 +172,11 @@ export const readInBrowser = async (url, { executable = browserPath(), limitMs =
     send = devtools(socket, exited)
     const navigated = performance.now()
     await send('Page.navigate', { url })
-    let before = '', same = 0, firstDrawn
+    const settle = settledDraw()
     const read = await waitFor('drawn page', async () => {
       await pause(pollMs)
       const value = (await send('Runtime.evaluate', { expression: READ_PAGE, returnByValue: true })).result?.result?.value
-      if (!value) return undefined
-      if (value.elements > 200) firstDrawn ??= Math.round(performance.now() - navigated)
-      const now = `${value.elements} ${value.visibleChars}`
-      // Drawn: more than the page's own frame, and unchanged over three reads.
-      same = now === before ? same + 1 : 0
-      before = now
-      return same >= 3 && value.elements > 200 ? { ...value, firstDrawnMs: firstDrawn } : undefined
+      return value ? settle(value, Math.round(performance.now() - navigated)) : undefined
     })
     return read
   } finally {
