@@ -4434,7 +4434,7 @@ test('the pane reads a message held for a running app turn as delivered, as the 
   const box = { id: mailboxId('codex', ROW_LATE), agent: 'codex', session: ROW_LATE, surface: SURFACE_IDS.codexApp, turn: 'session' as const, scope: 'mailbox' as const, expires: ROW_AT + 3_600_000 }
   const sent = ROW_AT - 10 * 60_000
   const queued = queueMessage({ messages: [], mailboxes: [box] }, { id: 'SYNTHETIC-APP-TURN', text: 'Blue', target: box.id, turn: 'session' }, 'board', box, sent).state
-  const messages = queued.messages.map(one => ({ ...one, status: 'uncertain' as const, error: '', claimed: sent + 1000, updated: sent + 2000 }))
+  const messages = queued.messages.map(one => ({ ...one, surface: SURFACE_IDS.codexApp, status: 'uncertain' as const, error: '', claimed: sent + 1000, updated: sent + 2000 }))
   const store = JSON.stringify({ version: 2, ...queued, messages })
   const world: World = { files: new Map([[FILE, rowBoard], [RECEIPT_STORE, store]]), mtime: 1, hasTasks: true, store: { lang: 'en', autoConnectOff: true, opened: ['others'] } }
   const clock = engineBeneath(on, world)
