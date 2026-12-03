@@ -1,15 +1,100 @@
-// Line and character caps of what the board prints (#2140): the printed board, its JSON, the doctor's report and the
-// question a setup preview asks. Each runs in an isolated world of its own.
-//   node tests/kit/check-caps.mjs --preset heavy|huge --print|--json|--doctor|--setup [--max-lines n] [--max-chars n]
+// Line and character caps of what the board prints (#2140, #2147): the printed board, --watch, the pane, its JSON,
+// the doctor's report and the setup preview. Each runs in an isolated world of its own.
+//   node tests/kit/check-caps.mjs --preset heavy|huge --print|--watch|--pane|--json|--doctor|--setup [--max-lines n] [--max-chars n]
 // With a cap given, the line begins PASS or FAIL. A cap exceeded, or a command that did not exit 0, is a FAIL and exits 1.
-import { writeFileSync } from 'node:fs'
-import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { performance } from 'node:perf_hooks'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { makeWorld } from '../e2e/lib/world.mjs'
 import { run, runProcess } from '../e2e/lib/surfaces.mjs'
 import { heavyProgress } from './heavy-progress.mjs'
+import { paneLines } from './pane-lines.mjs'
 
 const installer = fileURLToPath(new URL('../../scripts/setup-agent.mjs', import.meta.url))
+const repoRoot = fileURLToPath(new URL('../..', import.meta.url))
+export { paneLines }
+
+const bunCommand = () => {
+  const candidates = [
+    join(dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npx-cli.js'),
+    join(dirname(process.execPath), '..', 'lib', 'node_modules', 'npm', 'bin', 'npx-cli.js'),
+  ]
+  const npxCli = candidates.find(candidate => existsSync(candidate))
+  if (npxCli) return { file: process.execPath, prefix: [npxCli, '--yes', 'bun@1.4.2'] }
+  return { file: 'bun', prefix: [] }
+}
+
+const runPane = async world => {
+  const dir = join(world.root, 'pane-probe')
+  mkdirSync(dir, { recursive: true })
+  const jsxPath = join(dir, 'jsx-runtime.mjs')
+  const entryPath = join(dir, 'entry.mjs')
+  const bundlePath = join(dir, 'bundle.mjs')
+  const runnerPath = join(dir, 'run.mjs')
+  const buildPath = join(dir, 'build.mjs')
+  writeFileSync(jsxPath, [
+    "export const Fragment = 'Fragment'",
+    'export const jsx = (type, props, key) => {',
+    '  const { children, ...rest } = props ?? {}',
+    "  const list = children === undefined ? [] : (Array.isArray(children) ? children.flat(Infinity) : [children]).filter(v => v !== null && v !== undefined && typeof v !== 'boolean')",
+    '  return { type, props: key === undefined ? rest : { ...rest, key }, children: list }',
+    '}',
+    'export const jsxs = jsx',
+    'export const jsxDEV = jsx',
+    '',
+  ].join('\n'))
+  const panePath = join(repoRoot, 'hooks', 'pane.tsx')
+  const viewPath = join(repoRoot, 'hooks', 'view.ts')
+  const parsePath = join(repoRoot, 'hooks', 'parse.ts')
+  const palettePath = join(repoRoot, 'hooks', 'palette.ts')
+  const i18nPath = join(repoRoot, 'hooks', 'i18n.ts')
+  writeFileSync(entryPath, [
+    `export { drawPane } from ${JSON.stringify(panePath)}`,
+    `export { buildView } from ${JSON.stringify(viewPath)}`,
+    `export { parseProgress } from ${JSON.stringify(parsePath)}`,
+    `export { paletteFor } from ${JSON.stringify(palettePath)}`,
+    `export { ZH_TW } from ${JSON.stringify(i18nPath)}`,
+    '',
+  ].join('\n'))
+  writeFileSync(buildPath, [
+    'const out = await Bun.build({',
+    `  entrypoints: [${JSON.stringify(entryPath)}],`,
+    "  target: 'node',",
+    "  format: 'esm',",
+    '  plugins: [{',
+    "    name: 'jsx-stub',",
+    '    setup(build) {',
+    "      build.onResolve({ filter: /^react\\/jsx-(dev-)?runtime$/ }, () => ({ path: " + JSON.stringify(jsxPath) + ' }))',
+    '    },',
+    '  }],',
+    '})',
+    "if (!out.success) { console.error(out.logs.map(l => l.message).join('\\n')); process.exit(1) }",
+    `await Bun.write(${JSON.stringify(bundlePath)}, await out.outputs[0].text())`,
+    '',
+  ].join('\n'))
+  const { file, prefix } = bunCommand()
+  const built = await runProcess(file, [...prefix, buildPath], { env: world.env, cwd: dir })
+  if (built.status !== 0) return built
+  writeFileSync(runnerPath, [
+    "import { readFileSync } from 'node:fs'",
+    `import { pathToFileURL } from 'node:url'`,
+    `const mod = await import(${JSON.stringify(pathToFileURL(bundlePath).href)})`,
+    `const text = readFileSync(${JSON.stringify(world.path)}, 'utf8')`,
+    `const view = mod.buildView(mod.parseProgress(text), [], null, ${world.now}, 0, {}, mod.ZH_TW)`,
+    "const ui = { Box: 'Box', Text: 'Text', Button: 'Button', Input: 'Input', Link: 'Link' }",
+    "const nop = () => ({ ok: true, text: '' })",
+    'const actions = { press: (_k, fn) => fn(), forget: nop, toggle: nop, toggleSection: nop, continueHere: nop, archive: nop, cleanUp: nop, takeOver: nop, handOver: nop, tick: nop, answer: nop, copyCommand: nop, copyAskedResume: nop, hide: nop, resolve: nop, unhide: nop, revise: nop, ask: nop, clearAnswer: nop, copyResume: nop, archiveRow: nop, archiveAsk: nop, confirmRow: nop, report: nop, toggleNotify: nop, openPage: nop, toggleLegend: nop }',
+    "const model = { view, expanded: '', revising: '', opened: [], answer: null, path: '', width: 80, hasTaskTools: true, isNotifyOn: false, isLegendOpen: false, palette: mod.paletteFor('dark'), s: mod.ZH_TW }",
+    'const tree = mod.drawPane(ui, model, actions)',
+    'process.stdout.write(JSON.stringify(tree))',
+    '',
+  ].join('\n'))
+  const rendered = await runProcess(process.execPath, [runnerPath], { env: world.env, cwd: dir })
+  if (rendered.status !== 0) return rendered
+  const lines = paneLines(JSON.parse(rendered.stdout))
+  return { status: 0, stdout: lines.length ? `${lines.join('\n')}\n` : '', stderr: '' }
+}
 
 // Lines as a terminal shows them (a last newline starts no line) and characters as code points.
 export const capsOf = text => {
@@ -36,6 +121,8 @@ export const verdictOf = (preset, kind, { status, text }, caps) => {
 
 export const OUTPUTS = {
   print: world => run(world, ['--print']),
+  watch: world => run(world, ['--keys', '']),
+  pane: runPane,
   json: world => run(world, ['--json']),
   doctor: world => run(world, ['--codex-doctor']),
   setup: world => runProcess(process.execPath, [installer, '--home', world.home, '--data-dir', join(world.root, 'data'), '--progress-file', world.path], { env: world.env, cwd: world.root }),
