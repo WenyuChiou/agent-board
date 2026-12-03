@@ -205,7 +205,7 @@ test('--no-open prints the address without starting an opener and keeps stderr c
     // A page that counts as open is not brought forward either (#2141).
     const page = await pageOn(link, 'page-no-open')
     const held = await page.hold(false)
-    const again = runAs(['--html', '--no-open'])
+    const again = await runAsking(script, ['--html', '--no-open'], env, asTerminal)
     await held.stop()
     assert.equal(again.status, 0, again.stderr)
     assert.equal(again.stderr, '')
@@ -918,8 +918,7 @@ const pageOn = async (link, id) => {
         await pause(20)
       }
     })()
-    // Ready once a request has waited on the board a moment: a run made now (spawnSync blocks
-    // this process) finds the page asking.
+    // Ready once a request has waited on the board a moment: a run made now finds the page asking.
     for (let tries = 0; tries < 200 && !(isWaiting && Date.now() - sentAt >= 300); tries++) await pause(25)
     assert.ok(isWaiting, 'the page waits on the board')
     return { fronts, stop: async () => { isStopped = true; abort?.abort(); await loop } }
@@ -949,6 +948,17 @@ const expectFront = async (held, front, count) => {
 }
 
 const runBoard = (script, flags, env, extra = []) => spawnSync(process.execPath, [...extra, script, ...flags], { encoding: 'utf8', timeout: 20000, windowsHide: true, env })
+// The same run without blocking this process, so a stand-in page keeps asking meanwhile, as a real
+// one does whatever the board answers.
+const runAsking = (script, flags, env, extra = []) => new Promise(resolve => {
+  const child = spawn(process.execPath, [...extra, script, ...flags], { env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+  let stdout = ''
+  let stderr = ''
+  child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk })
+  child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk })
+  const timer = setTimeout(() => child.kill(), 20000)
+  child.once('close', status => { clearTimeout(timer); resolve({ status, stdout, stderr }) })
+})
 
 // A board started with no window (`--no-open`), and a page that loaded its link: the page then
 // counts as open only by what it does next.
@@ -1017,7 +1027,7 @@ test('a second run with the page minimized opens no window', async () => {
     // The second and the third run.
     for (const count of [1, 2]) {
       const held = await page.hold(false)
-      const result = runBoard(board.script, ['--html'], env)
+      const result = await runAsking(board.script, ['--html'], env)
       assert.equal(result.status, 0, result.stderr)
       const { link } = readPrintedLink(result, { wordings: [EN.boardPageAlreadyOpenLink] })
       assert.equal(result.stdout.trim(), EN.boardPageAlreadyOpenLink(link))
@@ -1038,7 +1048,7 @@ test('a second run with the page in sight opens no window and brings it forward'
   const { board, page } = await boardWithPage(root, env, 'page-in-sight')
   try {
     const held = await page.hold(true)
-    const result = runBoard(board.script, ['--html'], env)
+    const result = await runAsking(board.script, ['--html'], env)
     assert.equal(result.status, 0, result.stderr)
     const { link } = readPrintedLink(result, { wordings: [EN.boardPageAlreadyOpenLink] })
     assert.equal(result.stdout.trim(), EN.boardPageAlreadyOpenLink(link))
@@ -1059,7 +1069,7 @@ test('a page that stopped asking 150 s ago no longer counts as open', async () =
     await pause(500)
     // While the hidden page asks, it counts as open.
     const held = await page.hold(false)
-    const asking = runBoard(board.script, ['--html'], env)
+    const asking = await runAsking(board.script, ['--html'], env)
     await held.stop()
     assert.equal(asking.status, 0, asking.stderr)
     readPrintedLink(asking, { wordings: [EN.boardPageAlreadyOpenLink] })
@@ -1106,7 +1116,7 @@ test('a page that cannot be brought forward gets a link, not a second window', a
     }
     for (const [mode, front] of Object.entries(fronts)) {
       const held = await page.hold(false)
-      const result = runBoard(board.script, ['--html'], { ...env, ...front.env })
+      const result = await runAsking(board.script, ['--html'], { ...env, ...front.env })
       await held.stop()
       assert.equal(result.status, 0, `${mode}: ${result.stderr}`)
       const { link } = readPrintedLink(result, { wordings: [EN.boardPageAlreadyOpenLink] })
@@ -1130,7 +1140,7 @@ test('a run brings forward its own board\'s window, not another board\'s', async
     for (const [index, root] of roots.entries()) boards.push(await boardWithPage(root, envs[index], `page-board-${index + 1}`))
     await pause(500)
     const helds = await Promise.all(boards.map(one => one.page.hold(false)))
-    const result = runBoard(boards[0].board.script, ['--html'], envs[0])
+    const result = await runAsking(boards[0].board.script, ['--html'], envs[0])
     assert.equal(result.status, 0, result.stderr)
     readPrintedLink(result, { wordings: [EN.boardPageAlreadyOpenLink] })
     await expectFront(helds[0], front, 1)
