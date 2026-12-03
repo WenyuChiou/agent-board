@@ -44,8 +44,9 @@ type ShownMessage = Omit<Message, 'nonce' | 'hash' | 'wake' | 'wakeError'> & { i
 // shown: the card's one status line, from hooks/message-status.ts (#1843); none for a message taken back after it was handed out.
 type Receipt = Pick<Message, 'id' | 'status' | 'reply' | 'error' | 'text' | 'hasAccepted' | 'line'> & { when: string; isMailbox: boolean; isSurfaceLost?: true; isAfterAppQuit?: true; wake?: ShownMessage['wake']; shown?: { state: StatusState; line: string; tone: StatusTone } }
 // sidecar: whether the Antigravity sidecar polls the board now (#1396).
-// holds: the mailboxes of the agy TUI turn-end holds that are looking at the board now (#2045).
-type Messaging = { connections: readonly Connection[]; mailboxes?: readonly Connection[]; surfaces?: { connections: readonly Connection[]; mailboxes: readonly Connection[] }; messages: readonly ShownMessage[]; sidecar?: boolean; holds?: readonly string[] }
+// holds: the mailboxes of the agy TUI turn-end holds that are looking at the board now (#2045); longHolds: those of them that end
+// when the person types in agy (`StopHold`).
+type Messaging = { connections: readonly Connection[]; mailboxes?: readonly Connection[]; surfaces?: { connections: readonly Connection[]; mailboxes: readonly Connection[] }; messages: readonly ShownMessage[]; sidecar?: boolean; holds?: readonly string[]; longHolds?: readonly string[] }
 
 const liveTarget = (agent: string, session: string | undefined, connections: readonly Connection[]): Connection | undefined => {
   const matches = session === undefined ? [] : connections.filter(one => address(one.agent, one.session) === address(agent || 'claude', session))
@@ -124,7 +125,7 @@ const holdText = (hold: HoldReason, s: Strings): string => hold === 'busy' ? s.s
 // the record has not shown live also says only Copy is offered.
 // hold: why the card's receiver says it holds messages (#1511). It names that instead of when a message goes in, on a live
 // route whose line is only a time (now, afterWait); a line that asks for something (step end, next turn, reopen) keeps its words.
-export const routeText = (line: RouteLine, canSend: boolean, agent: string, s: Strings, state: RowState = 'idle', reason?: Exclude<SendDecision, { canSend: true }>['reason'], surface?: string, hold?: HoldReason): string => {
+export const routeText = (line: RouteLine, canSend: boolean, agent: string, s: Strings, state: RowState = 'idle', reason?: Exclude<SendDecision, { canSend: true }>['reason'], surface?: string, hold?: HoldReason, isLongHold = false): string => {
   if (reason === 'STATE_UNKNOWN') return s.serveLineStateUnknown
   if (reason === 'SHADOWED') return s.serveLineShadowed
   if (reason === 'TURN_RUNNING') return s.serveSendBusy
@@ -137,6 +138,9 @@ export const routeText = (line: RouteLine, canSend: boolean, agent: string, s: S
   // The Antigravity app has no "send only if idle": a wake the board hands out just as the person starts a turn may
   // land in that turn, a window the owner accepted on 2026-11-18 on the condition that the card says so (#1396).
   const idleNow = agent === 'antigravity' ? `${s.serveLineNow} ${s.agyMayJoin}` : s.serveLineNow
+  // `now` on the agy TUI comes only from its turn-end hold (#2045); the long one ends when the person types in agy, while the 30 s
+  // one of an older config lets typed text wait, so only the long one says so.
+  if (line === 'now' && canSend && isLongHold && agent === 'antigravity' && surface === SURFACE_IDS.antigravityTui) return s.agyHoldWaiting
   const text = line === 'now' ? (isClaudeAgent(agent) ? s.claudeSendNow : state === 'working' ? s.serveLineNowWorking : idleNow)
     : line === 'afterWait' ? s.serveLineSoon
     : line === 'stepEnd' ? (isClaudeAgent(agent) ? s.claudeSendWorking : s.serveLineStepEnd)
@@ -356,7 +360,7 @@ export type ServeRetained = { key: string; canHide: boolean; unhideKey?: string;
 export type ServeTurn = { key: string; project: string; agent: string; text: string; isQuestion: boolean; info: string; at?: number }
 
 export type GroupOptions = { now: number; repoOf: RepoOf; versions: { board: string; package: string | null }; unreadable: readonly string[]; olderScript?: { update: 'setup' | 'plugin'; command?: string; lanCommand?: string } }
-type ServeDone = { project: string; title: string; line?: string; when: string; questions?: string[]; key?: string; agent?: string; isOwn?: true; surface?: string; dir?: string | null; at?: number; canArchive?: boolean; fp?: string }
+type ServeDone = { project: string; title: string; line?: string; when: string; questions?: string[]; key?: string; agent?: string; isOwn?: true; surface?: string; dir?: string | null; at?: number; canArchive?: boolean; canConfirm?: boolean; resume?: string | null; fp?: string }
 type PageRef = { key: string; kind: 'question' | 'stuck' | 'task'; agent: string; project: string; repo: string; at: number; sourceKey?: string; waitsOnOthers?: true }
 type PageBucket = { counts: Bucket['counts']; cards: PageRef[]; open: PageRef[]; stopped: PageRef[]; done: PageRef[]; older: PageRef[]; olderLabel: string; waitingOthers: PageRef[]; waitingOthersLabel: string }
 type PageView = {
@@ -678,7 +682,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
       const connection = route?.canSend === true ? found : undefined
       const mode = connection ? (connection.scope === 'mailbox' ? 'mailbox' : 'connected') : found ? 'none' : isContested || !allowResume && baseMode === 'send' ? 'open' : baseMode
       const send = onLan(mode)
-      const lineOf = found !== undefined && route !== undefined ? { line: route.line, canSend: route.canSend, lineText: routeText(route.line, route.canSend, ask.agent, s, askState, route.canSend ? undefined : route.reason, found.surface, found.reason) }
+      const lineOf = found !== undefined && route !== undefined ? { line: route.line, canSend: route.canSend, lineText: routeText(route.line, route.canSend, ask.agent, s, askState, route.canSend ? undefined : route.reason, found.surface, found.reason, messaging?.longHolds?.includes(found.id) === true) }
         : send === 'send' ? { line: 'reopen' as const, canSend: true, lineText: routeText('reopen', true, ask.agent, s) } : { line: 'none' as const, canSend: false, lineText: '' }
       // A phone on the local network gets the id, but neither the command nor its folder.
       const hint = replyHint(ask, s, !isLan, true)
@@ -740,7 +744,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
     }
     if (item.type === 'row') {
       const { row } = item
-      if (view.recentAsking?.some(one => one.key === row.key)) continue
+      if (view.recentAsking?.some(one => one.key === row.key) || view.doneRows?.some(one => one.key === row.key)) continue
       const needs = rowNeedsYou(row, idleKeys.has(row.key) || stoppedKeys.has(row.key))
       const found = isLan ? undefined : reachable(row.agent, row.nativeSession, row.target, targets)
       const isContested = !isLan && found === undefined && (messaging?.connections.some(one => one.agent === (row.agent || 'claude') && one.session === row.nativeSession) ?? false)
@@ -750,7 +754,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
       const connection = route?.canSend === true ? found : undefined
       const mode = connection ? (connection.scope === 'mailbox' ? 'mailbox' : 'connected') : found ? 'none' : isContested || !allowResume && baseMode === 'send' ? 'open' : baseMode
       const send = onLan(mode)
-      const lineOf = found !== undefined && route !== undefined ? { line: route.line, canSend: route.canSend, lineText: routeText(route.line, route.canSend, row.agent, s, state, route.canSend ? undefined : route.reason, found.surface, found.reason) }
+      const lineOf = found !== undefined && route !== undefined ? { line: route.line, canSend: route.canSend, lineText: routeText(route.line, route.canSend, row.agent, s, state, route.canSend ? undefined : route.reason, found.surface, found.reason, messaging?.longHolds?.includes(found.id) === true) }
         : send === 'send' ? { line: 'reopen' as const, canSend: true, lineText: routeText('reopen', true, row.agent, s) } : { line: 'none' as const, canSend: false, lineText: isLan && allowResume && baseMode === 'send' ? '' : codexResumeHint(row.agent, state, s) }
       // A Claude session still at work that this board cannot reach: its card says so and copies.
       const isOpenClaude = !isLan && send === 'claude' && row.auto !== 'ended'
@@ -871,6 +875,28 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
     recent: view.recent.map(item => ({ project: item.project, title: item.title, ...lined(item.title), when: item.when, questions: item.questions?.map(question => [question.text, question.note].filter(Boolean).join(' — ')), ...askingFp(item.key) })),
   }
   if (group === undefined) return model
+  let doneItems: ReturnType<typeof boardItems> | undefined
+  const doneFields = (itemKey: string): { canArchive?: boolean; canConfirm?: boolean; resume?: string | null; fp?: string } => {
+    const existing = items.find(one => one.type === 'row' && one.row.key === itemKey)
+    if (existing?.type === 'row') {
+      const asking = askingByKey.get(itemKey)
+      return {
+        canArchive: asking !== undefined ? asking.archive !== null : existing.row.archive !== null,
+        ...(existing.row.confirm != null ? { canConfirm: true } : {}),
+        ...(isLan || existing.row.resume === null ? {} : { resume: existing.row.resume }),
+        fp: fingerprint(existing, items),
+      }
+    }
+    doneItems ??= boardItems(view, pending, true, false, true)
+    const line = doneItems.find(one => one.type === 'row' && one.row.key === itemKey)
+    if (line?.type !== 'row') return {}
+    return {
+      ...(line.row.archive !== null ? { canArchive: true } : {}),
+      ...(line.row.confirm != null ? { canConfirm: true } : {}),
+      ...(isLan || line.row.resume === null ? {} : { resume: line.row.resume }),
+      fp: fingerprint(line, doneItems),
+    }
+  }
   const extra = (item: WaitingItem): ServeRetained => ({ ...retained(item), ...(item.at === undefined ? {} : { at: item.at }), dir: item.dir ?? null })
   model.reminder = (view.reminder ?? []).map(extra)
   model.older = (view.older ?? []).map(extra)
@@ -881,13 +907,13 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
       key: `row:${item.key}`,
       ...(doneSurface === undefined ? {} : { surface: doneSurface }),
       questions: item.questions?.map(question => [question.text, question.note].filter(Boolean).join(' — ')),
-      ...askingFp(item.key),
+      ...doneFields(item.key),
     }
   })
   const finishedByKey = new Map((model.finished ?? []).map(one => [one.key, one]))
   model.recent = view.recent.map((item, index) => {
     const finished = finishedByKey.get(`row:${item.key}`)
-    return { ...model.recent[index]!, key: `row:${item.key}`, ...(finished === undefined ? {} : { agent: finished.agent, ...(finished.isOwn ? { isOwn: true as const } : {}), ...(finished.surface === undefined ? {} : { surface: finished.surface }), dir: finished.dir, at: finished.at }), ...askingFp(item.key) }
+    return { ...model.recent[index]!, key: `row:${item.key}`, ...(finished === undefined ? {} : { agent: finished.agent, ...(finished.isOwn ? { isOwn: true as const } : {}), ...(finished.surface === undefined ? {} : { surface: finished.surface }), dir: finished.dir, at: finished.at }), ...doneFields(item.key) }
   })
   model.agents = [...new Set(group.unreadable)].map(agent => ({ agent, unreadable: true }))
   const grouped = groupBoard(model, group.now, group.repoOf, s)
@@ -930,6 +956,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
   // Repository names are computed locally before folder paths are removed for a phone.
   if (isLan) {
     for (const item of [...model.asks, ...model.reminder, ...model.older, ...model.idle, ...model.stopped, ...model.groups.flatMap(one => one.rows), ...model.finished, ...model.recent]) delete item.dir
+    for (const item of [...model.finished, ...model.recent]) delete item.resume
     for (const row of [...model.idle, ...model.stopped, ...model.groups.flatMap(one => one.rows)]) delete row.sessionId
     lanApprovals(model)
   }
@@ -3415,13 +3442,15 @@ const PAGE_SCRIPT = String.raw`
       if (row.resume && !row.isOwn) add(acts, button(w('serveCopyResume'), function () { copy(row.resume, key); }, '', true));
       // A task still running keeps its Archive button; the board refuses and the line says why only after it is pressed.
       if (row.canArchive || row.archiveNote) add(acts, button(w('serveArchive'), function () { act(key, 'archive', '', '', '', '', row.fp); }));
-      if (row.canConfirm && section !== 'done') add(acts, button(w('confirmDone'), function () { act(key, 'done', '', '', '', '', row.fp); }));
+      if (row.canConfirm) add(acts, button(w('confirmDone'), function () { act(key, 'done', '', '', '', '', row.fp); }));
       if (acts.firstChild) add(inner, acts);
       if (row.receipt) add(inner, receiptLine(row.receipt, key, row.agent, !!row.delivery));
       if (row.info) add(inner, el('p', 'context', row.info));
     } else {
       (row.questions || []).forEach(function (question) { add(inner, el('p', 'context', clean(question))); });
+      if (row.resume && !row.isOwn) add(acts, button(w('serveCopyResume'), function () { copy(row.resume, key); }, '', true));
       if (row.canArchive || row.archiveNote) add(acts, button(w('serveArchive'), function () { act(key, 'archive', '', '', '', '', row.fp); }));
+      if (row.canConfirm) add(acts, button(w('confirmDone'), function () { act(key, 'done', '', '', '', '', row.fp); }));
       if (acts.firstChild) add(inner, acts);
     }
     var isExpandable = inner.childNodes.length > 0;

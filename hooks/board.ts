@@ -412,9 +412,11 @@ export const boardText = (view: View, pending: readonly PendingTurn[], s: String
     lines.push('')
   }
 
-  if (view.recent.length > 0) {
+  const recentExtra = (view.doneRows ?? []).filter(row => row.confirm != null && !view.recent.some(one => one.key === row.key))
+  const recentList = [...view.recent, ...recentExtra]
+  if (recentList.length > 0) {
     lines.push(c('done', s.sectionRecent))
-    for (const item of view.recent) {
+    for (const item of recentList) {
       lines.push(`  ${cut(`${item.project} › ${item.title}${item.when ? ` · ${item.when}` : ''}`, o.width - 4)}`)
       for (const question of item.questions ?? []) lines.push(`    ${cut(`${question.text}${question.note ? ` — ${question.note}` : ''}`, o.width - 6)}`)
     }
@@ -429,7 +431,7 @@ export const boardText = (view: View, pending: readonly PendingTurn[], s: String
 
   // An empty board names the command that connects the first agent (#256). A finished
   // task counts even with no questions: `recent` holds it, not only `recentQuestions`.
-  if (view.groups.every(group => group.rows.length === 0) && asks.length === 0 && news.length === 0 && view.idle.length === 0 && view.stopped.length === 0 && view.due.length === 0 && view.recent.length === 0) lines.push(c('quiet', s.empty), c('quiet', s.boardNoAgents), '')
+  if (view.groups.every(group => group.rows.length === 0) && asks.length === 0 && news.length === 0 && view.idle.length === 0 && view.stopped.length === 0 && view.due.length === 0 && recentList.length === 0) lines.push(c('quiet', s.empty), c('quiet', s.boardNoAgents), '')
   // Runs agents started for themselves, with no session known: one folded line, never in the counts (#399).
   if (view.background) lines.push(c('quiet', cut(view.background, o.width)), '')
   for (const line of view.health ?? []) lines.push(...wrapNote(line, o.width - 2, isWide).map(part => c('quiet', part)))
@@ -634,7 +636,7 @@ export const olderKey = (ask: WaitingItem): string => `older:${ask.key}@${ask.qu
 
 // The full action catalog includes idle rows for the page server. Terminal callers pass
 // their shelf state so only rows the person can see are selectable.
-export const boardItems = (view: View, pending: readonly PendingTurn[], isIdleOpen = true, isOlderOpen = false): BoardItem[] => {
+export const boardItems = (view: View, pending: readonly PendingTurn[], isIdleOpen = true, isOlderOpen = false, isDoneOpen = false): BoardItem[] => {
   // The page's order: what is stuck, what is working now, then the rest by project, work due soon
   // first; a row is listed once, and each heading the screen draws comes once.
   const shelved = new Set([...view.idle, ...view.stopped].map(row => row.key))
@@ -646,10 +648,22 @@ export const boardItems = (view: View, pending: readonly PendingTurn[], isIdleOp
   const rows = [...listed.filter(isStuck), ...listed.filter(isWorking), ...[...new Set(rest.map(row => row.project))].flatMap(project => rest.filter(row => row.project === project))]
   // A visible question can belong to a collapsed idle row. Keep the whole source
   // catalog for its write proof without adding hidden rows to the drawn list.
-  const sourceRows = [...view.due, ...view.groups.flatMap(group => group.rows), ...view.idle, ...view.stopped, ...(view.recentAsking ?? [])]
+  const unconfirmedDone = (view.doneRows ?? []).filter(row => row.confirm != null)
+  const doneRows = isDoneOpen ? (view.doneRows ?? []) : unconfirmedDone
+  const sourceRows = [...view.due, ...view.groups.flatMap(group => group.rows), ...view.idle, ...view.stopped, ...(view.recentAsking ?? []), ...(view.doneRows ?? [])]
   const sourceItems: BoardItem[] = sourceRows.map(row => ({ type: 'row', key: `row:${row.key}`, row }))
   const guardedAsk = (ask: WaitingItem): WaitingItem => ask.step == null ? ask : { ...ask, step: guardStep(ask.step, sourceItems) }
   const guardedRow = (row: TaskRow): TaskRow => row.next == null ? row : { ...row, next: guardStep(row.next, sourceItems) }
+  const recentByKey = new Map([...(view.recentAsking ?? []), ...doneRows].map(row => [row.key, row]))
+  const recentRows = view.recent.flatMap(item => {
+    const row = recentByKey.get(item.key)
+    return row !== undefined && !listed.some(one => one.key === row.key) ? [row] : []
+  })
+  const recentSet = new Set(recentRows.map(row => row.key))
+  const extraDoneRows = [
+    ...(view.recentAsking ?? []).filter(row => !listed.some(one => one.key === row.key) && !recentSet.has(row.key)),
+    ...doneRows.filter(row => !listed.some(one => one.key === row.key) && !recentSet.has(row.key) && !(view.recentAsking ?? []).some(one => one.key === row.key)),
+  ]
 
   return [
     // A question's key holds its words, so a press made while it showed one question is refused
@@ -658,7 +672,7 @@ export const boardItems = (view: View, pending: readonly PendingTurn[], isIdleOp
     ...(isOlderOpen ? [...(view.reminder ?? []), ...(view.older ?? [])].map(ask => ({ type: 'ask' as const, key: olderKey(ask), ask: guardedAsk(ask) })) : []),
     ...rows.map(row => ({ type: 'row' as const, key: `row:${row.key}`, row: guardedRow(row) })),
     ...remainingInbox(view, pending).map((turn, index) => ({ type: 'turn' as const, key: `turn:${turn.agent}:${turn.project}:${index}`, turn })),
-    ...(view.recentAsking ?? []).filter(row => !listed.some(one => one.key === row.key)).map(row => ({ type: 'row' as const, key: `row:${row.key}`, row: guardedRow(row) })),
+    ...[...recentRows, ...extraDoneRows].map(row => ({ type: 'row' as const, key: `row:${row.key}`, row: guardedRow(row) })),
   ]
 }
 
@@ -722,7 +736,7 @@ export const guardStep = (ref: StepRef, items: readonly BoardItem[]): StepRef =>
 // draw-time proof from the rows it drew, so a queued write refuses a moved step instead of
 // ticking an identical twin now on the drawn line (#1228).
 export const guardViewStep = (ref: StepRef, view: View): StepRef =>
-  guardStep(ref, [...view.due, ...view.active, ...view.groups.flatMap(group => group.rows), ...view.idle, ...view.stopped, ...(view.recentAsking ?? [])].map(row => ({ type: 'row' as const, key: `row:${row.key}`, row })))
+  guardStep(ref, [...view.due, ...view.active, ...view.groups.flatMap(group => group.rows), ...view.idle, ...view.stopped, ...(view.recentAsking ?? []), ...(view.doneRows ?? [])].map(row => ({ type: 'row' as const, key: `row:${row.key}`, row })))
 
 // What each key does on the selected line, so the footer lists only keys that do something.
 export const answersOf = (ask: WaitingItem, s: Strings): string[] =>
@@ -1076,8 +1090,11 @@ export const boardLayout = (view: View, pending: readonly PendingTurn[], state: 
     lines.push(`${mark} ${titled(2, `${[turn.project, agentLabel(turn.agent, s)].filter(part => part !== '').join(' · ')}: ${turn.text}`, '', isHere)}`)
     if (result?.key === item.key) resultLines('    ')
   }
+  const unconfirmedDone = (view.doneRows ?? []).filter(row => row.confirm != null)
+  const extraDone = unconfirmedDone.filter(row => !view.recent.some(one => one.key === row.key))
+  const recentList = [...view.recent, ...extraDone.map(row => ({ key: row.key, project: row.project, title: row.title, when: row.when, questions: row.questions }))]
   items.forEach((item, index) => {
-    if (item.type === 'row' && view.recentAsking?.some(row => row.key === item.row.key)) return
+    if (item.type === 'row' && (view.recentAsking?.some(row => row.key === item.row.key) || unconfirmedDone.some(row => row.key === item.row.key))) return
     const from = lines.length
     drawItem(item, index)
     if (index === at) focus = [from, lines.length - 1]
@@ -1087,12 +1104,12 @@ export const boardLayout = (view: View, pending: readonly PendingTurn[], state: 
     resultLines('    ')
   }
   // What finished, as on the page, with its Archive now: t moves all of it at once.
-  if (view.recent.length > 0) {
+  if (recentList.length > 0) {
     const heading = `✓ ${s.sectionRecent}`
     if (lines.at(-1) !== '') lines.push('')
     lines.push(`${c('done', cut(heading, o.width), true)}${c('quiet', cut(`  ${s.boardKeyArchiveDone}`, o.width - cols(heading)))}`)
-    for (const item of view.recent) {
-      const index = items.findIndex(one => one.type === 'row' && one.row.key === item.key && view.recentAsking?.some(row => row.key === one.row.key))
+    for (const item of recentList) {
+      const index = items.findIndex(one => one.type === 'row' && one.row.key === item.key)
       const selectable = items[index]
       const isHere = index >= 0 && index === at
       const from = lines.length

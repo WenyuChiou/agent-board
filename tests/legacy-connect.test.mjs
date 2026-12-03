@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import assert from 'node:assert/strict'
-import { test as nodeTest } from 'node:test'
+import { after, test as nodeTest } from 'node:test'
 import { registerHooks } from 'node:module'
 import { pathToFileURL } from 'node:url'
 import { RELEASE_0_20_5 } from './fixtures/released.ts'
@@ -1757,9 +1757,9 @@ test('antigravity connect: the legacy connector writes the Antigravity report ho
     for (const part of [worker, f.progress, '--agent-status', 'antigravity', states[event], '--hook-event', event]) assert.ok(command.includes(part), `${event} lacks ${part}: ${command}`)
     if (event === 'Stop') {
       assert.equal(entries[1].type, 'command')
-      assert.equal(entries[1].timeout, 30)
+      assert.equal(entries[1].timeout, 14400)
       const waitCommand = generatedHookCommand(entries[1].command).text
-      for (const part of [worker, f.progress, '--agent-status', 'antigravity', 'waiting', '--hook-event', 'StopWait']) assert.ok(waitCommand.includes(part), `StopWait lacks ${part}: ${waitCommand}`)
+      for (const part of [worker, f.progress, '--agent-status', 'antigravity', 'waiting', '--hook-event', 'StopHold']) assert.ok(waitCommand.includes(part), `StopHold lacks ${part}: ${waitCommand}`)
     }
   }
   assert.ok(existsSync(join(f.home, '.gemini', 'config', 'skills', 'agent-board', 'SKILL.md')))
@@ -1932,10 +1932,23 @@ const recordKey = file => {
   return process.platform === 'win32' ? key.toLowerCase() : key
 }
 // A second path to the same program: a hard link is nothing new for a virus scanner to read; a copy where the folders are on different drives.
-const nodeCopy = (f, folder) => {
-  const path = join(f.home, folder, basename(process.execPath))
+// The programs live outside the fixture folders, one private set for this run of the file. On a GitHub Windows runner
+// provjobd.exe opens the program file of each process that starts and still held the node.exe under node-c after that process
+// had ended, so the fixture's rmSync failed with EPERM (#2127, run 47011467715). after() removes the set; if the last test
+// ran one of them a moment before, the hold can make that fail too, and the folder is left for the runner's own cleanup.
+let nodeRoot
+const nodePrograms = new Set()
+after(() => {
+  if (nodeRoot === undefined) return
+  try { rmSync(nodeRoot, { recursive: true, force: true }) } catch (error) { if (error.code !== 'EPERM' && error.code !== 'EBUSY') throw error }
+})
+const nodeCopy = folder => {
+  nodeRoot ??= mkdtempSync(join(tmpdir(), 'legacy-connect-node-'))
+  const path = join(nodeRoot, folder, basename(process.execPath))
+  if (nodePrograms.has(path)) return path
   mkdirSync(dirname(path))
   try { linkSync(process.execPath, path) } catch { copyFileSync(process.execPath, path) }
+  nodePrograms.add(path)
   return path
 }
 // A copied program can take a virus scanner more than a minute the first time it runs the connector.
@@ -2036,7 +2049,7 @@ test('a removal keeps both files when the old hooks sit under a path with an apo
   f.run(f.request('connect', { progress }))
   const { codexCommands: _record, ...state } = JSON.parse(readFileSync(f.control, 'utf8'))
   writeFileSync(f.control, JSON.stringify(state))
-  const { result } = runWithNode(f, nodeCopy(f, 'node-b'), f.request('remove', { progress }))
+  const { result } = runWithNode(f, nodeCopy('node-b'), f.request('remove', { progress }))
   assert.equal(workersOf(f.config).length, 4, 'the workers no record names stayed')
   const folder = dirname(progress)
   assert.ok(existsSync(join(folder, 'progress-hook.mjs')), 'the worker file stays')
@@ -2050,10 +2063,10 @@ test('the same Codex home under another spelling reuses its record', () => fixtu
   let alias = home.toUpperCase()
   if (process.platform !== 'win32') { alias = join(f.home, 'codex-link'); symlinkSync(home, alias) }
   f.run(f.request('connect'))
-  runWithNode(f, nodeCopy(f, 'node-b'), f.request('connect', { dirs: { codex: alias } }))
+  runWithNode(f, nodeCopy('node-b'), f.request('connect', { dirs: { codex: alias } }))
   assert.equal(workersOf(f.config).length, 4, 'one worker command per event, no second set')
   assert.equal(Object.keys(JSON.parse(readFileSync(f.control, 'utf8')).codexCommands).length, 1, 'one entry for the one home')
-  runWithNode(f, nodeCopy(f, 'node-c'), f.request('remove'))
+  runWithNode(f, nodeCopy('node-c'), f.request('remove'))
   assert.deepEqual(JSON.parse(readFileSync(f.config, 'utf8')), f.foreign, 'no worker is left')
   assert.equal(JSON.parse(readFileSync(f.control, 'utf8')).codexCommands, undefined, 'the record is gone')
 }))
@@ -2214,12 +2227,12 @@ test('a recorded worker copied under another Codex event by hand is still taken 
   const copied = workersOf(f.config)[0]
   config.hooks.PostToolUse = [{ hooks: [{ type: 'command', command: copied }] }]
   writeFileSync(f.config, JSON.stringify(config))
-  runWithNode(f, nodeCopy(f, 'node-b'), f.request('connect'))
+  runWithNode(f, nodeCopy('node-b'), f.request('connect'))
   const after = JSON.parse(readFileSync(f.config, 'utf8'))
   assert.deepEqual(after.hooks.PostToolUse.flatMap(group => group.hooks).map(hook => hook.command), [copied], 'the copy stays under its own event')
   assert.ok(!after.hooks.Stop.flatMap(group => group.hooks).some(hook => hook.command === copied), 'the reconnect replaced the managed events')
   assert.ok(JSON.parse(readFileSync(f.control, 'utf8')).codexCommands[recordKey(f.config)].includes(copied), 'the record keeps the copy the file still holds')
-  runWithNode(f, nodeCopy(f, 'node-c'), f.request('remove'))
+  runWithNode(f, nodeCopy('node-c'), f.request('remove'))
   assert.deepEqual(JSON.parse(readFileSync(f.config, 'utf8')), f.foreign, 'no worker is left')
 }))
 
@@ -2263,14 +2276,14 @@ test('failed connects never forget installed workers', lockSkip, () => fixture(a
     : chmodSync(join(f.home, '.codex'), isLocked ? 0o555 : 0o755)
   lock(true)
   try {
-    for (const name of ['node-b', 'node-c', 'node-d', 'node-e']) runWithNode(f, nodeCopy(f, name), f.request('connect'))
+    for (const name of ['node-b', 'node-c', 'node-d', 'node-e']) runWithNode(f, nodeCopy(name), f.request('connect'))
   } finally {
     lock(false)
   }
   const kept = JSON.parse(readFileSync(f.control, 'utf8')).codexCommands[recordKey(f.config)]
   assert.ok(installed.every(command => kept.includes(command)), 'the installed workers are still recorded')
   assert.ok(kept.length <= 8, 'the failed connects\' commands do not pile up')
-  runWithNode(f, nodeCopy(f, 'node-f'), f.request('remove'))
+  runWithNode(f, nodeCopy('node-f'), f.request('remove'))
   assert.equal(workersOf(f.config).length, 0, 'none of the first connect\'s workers remain')
   assert.deepEqual(JSON.parse(readFileSync(f.config, 'utf8')), f.foreign)
 }))

@@ -15,6 +15,7 @@ import { isOutranked, pickParent, pickTwinWinner } from './runs'
 import type { FoldOptions } from './runs'
 import { cutLine, oneLine, plain } from './step-words'
 import { isSilenceTask, isWorkingTask } from './grouping'
+import { isLifecycleStep, isWorkDone } from './lifecycle-steps'
 import { isMaybeClosed, isStopped, observedTime } from './parse'
 import type { JournalEntry } from './journal'
 
@@ -538,17 +539,23 @@ export const manualTaskLast = (lines: readonly string[], seen: readonly string[]
 }
 
 // A person's completion changes only the exact task drawn, and only after its agent
-// stopped. Recheck here, inside each caller's read/change/write retry.
+// stopped or its work finished. Recheck here, inside each caller's read/change/write retry.
 export const confirmTask = (text: string, ref: ConfirmRef, now: number, s: Strings = ZH_TW, seen: Readonly<Record<string, number>> = {}, staleMs: number = STALE_MS, gone: ReadonlySet<string> = new Set()): ConfirmedTask | null => {
   const task = confirmedTarget(text, ref, s)
-  if (task === null || task.line < 0 || task.auto !== null && task.auto.state !== 'ended' && !isStopped(task.auto, now, observedTime(task.auto, now, seen).updated, staleMs, gone)) return null
+  if (task === null || task.line < 0) return null
+  if (task.auto !== null) {
+    if (task.auto.state === 'done') return null
+    const updated = observedTime(task.auto, now, seen).updated
+    const stoppedOrFinished = task.auto.state === 'ended' || isStopped(task.auto, now, updated, staleMs, gone) || (task.auto.state === 'waiting' && (isTaskComplete(task) || isWorkDone(task.steps)))
+    if (!stoppedOrFinished) return null
+  }
   const lines = linesOf(text)
   const spans = scanBlocks(lines)
   const span = ref.session === null ? undefined : spans.find(one => one.session === ref.session)
   if (ref.session !== null && (span === undefined || !span.isClosed || spans.filter(one => one.session === ref.session).length !== 1)) return null
   if (ref.session === null && spans.some(one => task.line >= one.start && task.line <= one.end)) return null
   const open = task.steps.filter(step => step.status !== 'done' && step.status !== 'cancelled')
-  if (open.length === 0) return null
+  if (open.length === 0 && (task.auto === null || task.steps.length === 0)) return null
   for (const step of open) {
     const raw = lines[step.line] ?? ''
     // A legal visible step can follow an inline comment or the end of a multiline
@@ -582,7 +589,8 @@ export const confirmTask = (text: string, ref: ConfirmRef, now: number, s: Strin
   if (changed === undefined || changed.steps.some(step => step.status !== 'done' && step.status !== 'cancelled')) return null
   const twins = parseProgress(after).filter(project => (project.name || s.uncategorized) === ref.project).flatMap(project => project.tasks).filter(one => one.title === ref.title).length
   const end = span !== undefined ? span.end : manualTaskLast(lines, seenOf(lines), task.line)
-  return { text: after, ref: { ...ref, expected: confirmKey(ref.project, changed, twins) }, auto: task.auto, entries: open.map(step => ({ project: ref.project, task: ref.title, step: step.text })), span: { start: span?.start ?? task.line, end } }
+  const entries = open.filter(step => !isLifecycleStep(step.text)).map(step => ({ project: ref.project, task: ref.title, step: step.text }))
+  return { text: after, ref: { ...ref, expected: confirmKey(ref.project, changed, twins) }, auto: task.auto, entries, span: { start: span?.start ?? task.line, end } }
 }
 
 // The block still asks something of the person: a visible `[?]` step.
@@ -809,7 +817,11 @@ export const takeTask = (text: string, ref: TaskRef, now: number, s: Strings = Z
       // A Codex card that says the window may be closed offers Archive (#1092): the person's press
       // is the decision, and the question is kept as for any archive.
       const isMaybe = task !== undefined && isMaybeClosed(auto, task.steps, now, updated, auto === null ? false : observedTime(auto, now, observations).isFuture)
-      const stopped = isTwin || isStopped(auto, now, updated, staleMs, gone) || isMaybe || span.state === 'working' && task !== undefined && !isSilence && updated > 0 && !isWorkingTask(task.steps, updated, now)
+      // A session whose real work is finished (`state=waiting` with all non-lifecycle steps `[x]` or `[-]`)
+      // leaves `waiting` for Done (#1839) and accepts a manual Archive press without waiting 12 h;
+      // unattended sweeps (`isArchivable`/`takeArchivable`) still leave it untouched.
+      const isFinishedWaiting = span.state === 'waiting' && task !== undefined && (isTaskComplete(task) || isWorkDone(task.steps))
+      const stopped = isTwin || isStopped(auto, now, updated, staleMs, gone) || isMaybe || isFinishedWaiting || span.state === 'working' && task !== undefined && !isSilence && updated > 0 && !isWorkingTask(task.steps, updated, now)
       if (auto === null || !stopped) return null
     }
 

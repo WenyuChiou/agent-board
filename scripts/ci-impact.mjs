@@ -197,6 +197,9 @@ export const BOARD_FILE_BUDGETS_MS = Object.freeze({
   // Grew with #1642's fifteen terminal sidecar tests: 73.1 s on Windows Node 24 (run 46122518996), over the 66.5 s line of
   // 95 s. By the rule of #1715: 73.1 x 1.3 / 0.7, rounded up to five seconds.
   'tests/setup-sidecar.test.mjs': 140_000, // slowest 73.1 s
+  // Grew with #1890's 22 wake tests, several of which run the real hook worker: 62.7 s on Windows Node 24 (run
+  // 47036893404), over the 42 s line of the 60 s default. By the rule of #1715: 62.7 x 1.3 / 0.7, rounded up to five seconds.
+  'tests/antigravity-wake.test.mjs': 120_000, // slowest 62.7 s
   // New with #1769 (M8a, #1650): 53.2 s on Windows Node 24 (run 45295627290) once round 4 added the case table's
   // tests, over the 42 s line of the 60 s default. By the rule of #1715: 53.2 x 1.3 / 0.7, rounded up to five seconds.
   // Grew again with #1955 (PR-b of #1650: 18 new tests; one waits the link request's real 5 s timeout at every entry point): 79.7 s
@@ -207,7 +210,12 @@ export const BOARD_FILE_BUDGETS_MS = Object.freeze({
   'tests/serve-watch.test.mjs': 110_000, // slowest 56.6 s
   // Grew with #2081's agy hold tests (#2045): 43.8 s on Windows Node 24 (run 46568697042), over the 42 s line of the 60 s
   // default. By the rule of #1715: 43.8 x 1.3 / 0.7, rounded up to five seconds.
-  'tests/antigravity-stop-route.test.mjs': 85_000, // slowest 43.8 s
+  // Grew with #2045's long-hold tests (StopHold): 83.7 s on Windows Node 24 (run 46976103358), over the 59.5 s line of 85 s.
+  // By the rule of #1715: 83.7 x 1.3 / 0.7, rounded up to five seconds.
+  'tests/antigravity-stop-route.test.mjs': 160_000, // slowest 83.7 s
+  // Grew with #2060's slow-board hold tests (two late-board waits raised to 1.9 s plus new tests): 43.7 s on Windows Node 24
+  // (run 46985641448), over the 42 s line of the 60 s default. By the rule of #1715: 43.7 x 1.3 / 0.7, rounded up to five seconds.
+  'tests/grok-stop-hold.test.mjs': 85_000, // slowest 43.7 s
 })
 export const BOARD_FILE_BUDGET_DEFAULT_MS = 60_000
 

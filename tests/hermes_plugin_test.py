@@ -658,7 +658,7 @@ class RealCodes(Base):
 
     def test_real_codes(self):
         real = json.loads(os.environ['HERMES_PLUGIN_CODES'])
-        self.assertEqual(real, {'dismissed': 'MESSAGE_DISMISSED', 'offline': 'OFFLINE', 'starting': 'BOARD_NOT_RUNNING', 'damaged': 'INVALID_ID'})
+        self.assertEqual(real, {'dismissed': 'MESSAGE_DISMISSED', 'offline': 'OFFLINE', 'starting': 'BOARD_NOT_RUNNING', 'damaged': 'INVALID_MESSAGE_STORE'})
         # The stand-in answers the same codes in the same states.
         self.turn('s1')
         one = self.board.queue('s1', 'Synthetic board answer')
@@ -680,10 +680,10 @@ class RealCodes(Base):
 
 
 class AckStoreCodes(Base):
-    """INVALID_ID and INVALID_TEXT can come from another, damaged record in the store, so they are asked again."""
+    """INVALID_MESSAGE_STORE (and older boards' INVALID_ID or INVALID_TEXT) can come from another, damaged record in the store, so they are asked again."""
 
     def test_invalid_codes_stay_owed(self):
-        for code in ('INVALID_ID', 'INVALID_TEXT'):
+        for code in ('INVALID_MESSAGE_STORE', 'INVALID_ID', 'INVALID_TEXT'):
             self.setUp()
             self.turn('s1')
             one = self.board.queue('s1', 'Synthetic board answer')
@@ -728,7 +728,7 @@ class StoreDamaged(Base):
         self.assertEqual(len(self.ctx.injected), 1, self.logged)
         text = self.ctx.injected[0][0]
         nonce = text.split('ACK ', 1)[1][:6]
-        # Another record in the store gets a damaged id, so a store read answers INVALID_ID.
+        # Another record in the store gets a damaged id, so a store read answers INVALID_MESSAGE_STORE.
         with open(store, encoding='utf8') as file:
             good = file.read()
         whole = json.loads(good)
@@ -737,7 +737,7 @@ class StoreDamaged(Base):
             json.dump(whole, file)
         receiver.pre_llm_call(session_id=session, user_message=text)
         receiver.post_llm_call(session_id=session, user_message=text, assistant_response='ACK %s\nSynthetic answer' % nonce)
-        self.assertEqual(answered(answers, 'ack'), [{'ok': False, 'code': 'INVALID_ID'}])
+        self.assertEqual(answered(answers, 'ack'), [{'ok': False, 'code': 'INVALID_MESSAGE_STORE'}])
         self.assertEqual(len(receiver.owed), 1)
         # The record is repaired: the next poll saves the original ACK, and nothing is injected twice.
         with open(store, 'w', encoding='utf8', newline='') as file:

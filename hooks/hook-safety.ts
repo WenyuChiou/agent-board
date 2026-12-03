@@ -38,7 +38,8 @@ export const HOOK_TIMEOUTS: Record<string, { timeout: number; events?: Record<st
   grok: { timeout: 5000, events: { Stop: 10000, StopHold: 14_400_000 } },
   muse: { timeout: 5000, events: { Stop: 10000 } },
   hermes: { timeout: 10000 },
-  antigravity: { timeout: 3000, events: { StopWait: 30000 } },
+  // StopHold (#2045) is agy's long turn-end hold, hours as Grok's; StopWait, the 30 s hold, stays for a config written before it.
+  antigravity: { timeout: 3000, events: { StopWait: 30000, StopHold: 14_400_000 } },
   opencode: { timeout: 3000 },
   openclaw: { timeout: 3000 },
   deepseek: { timeout: 3000 },
@@ -189,20 +190,27 @@ export const HERMES_PREFIX_SOURCE = String.raw`const hermesPrefix = text => {
 `
 
 // The turn log's lines and the one write that appends one (D2, #1396), as source the hook worker carries below. Each line is
-// one write on a descriptor opened with the append flag, with a newline on each side, so a cut line is cut apart from its
-// neighbours: a start is 36 bytes and a stop at most 70. The write's return is checked, since a short one would leave a cut
-// line, and no line over 512 bytes, one sector, is ever built. A log that is a link or has a second name is never written
-// through: it is refused before it is opened, and the opened file must be the one the folder names, with one name, before
-// the write (codex_788). It uses the worker's fs and randomUUID, and the multi-process append test builds it with its own.
+// one write on a descriptor opened with the append flag, and each write is read from its own bytes only (#1890;
+// turnsOfLog in hooks/hook-messages.ts). A start's write begins with its S, so one cut after any byte still reads as a
+// start; it ends with a newline and is 35 bytes. A stop's and an end mark's writes have a newline on each side, so they
+// stand apart from a line cut before them, and count once their text is whole. A stop is at most 70 bytes. The write's
+// return is checked, since a short one would leave a cut line, and no line over 512 bytes, one sector, is ever built. A
+// log that is a link or has a second name is never written through: it is refused before it is opened, and the opened file
+// must be the one the folder names, with one name, before the write (codex_788). It uses the worker's fs and randomUUID,
+// and the multi-process append test builds it with its own.
 export const TURN_LOG_SOURCE = `const turnToken = () => randomUUID().replace(/-/g, '')
 const isTurnToken = token => typeof token === 'string' && /^[0-9a-f]{32}$/.test(token)
 const startLine = token => {
   if (!isTurnToken(token)) throw Error('INVALID_TOKEN')
-  return '\\nS ' + token + '\\n'
+  return 'S ' + token + '\\n'
 }
 const stopLine = (size, at, token) => {
   if (!Number.isSafeInteger(size) || size < 0 || !Number.isSafeInteger(at) || at < 0 || !isTurnToken(token)) throw Error('INVALID_STOP')
   return '\\nE ' + size + ' ' + at + ' ' + token + '\\n'
+}
+const endMarkLine = (size, token) => {
+  if (!Number.isSafeInteger(size) || size < 0 || !isTurnToken(token)) throw Error('INVALID_STOP')
+  return '\\nER ' + size + ' ' + token + '\\n'
 }
 const appendTurnLine = (file, line) => {
   const bytes = Buffer.from(line, 'latin1')
@@ -244,10 +252,14 @@ ${hookRecoverySource(home, script, dataRoot)}
 // starts, so a board script that is slow, or stopped at the deadline and queued, still leaves the line that keeps a wake
 // out of the running turn. One line is one write and the log has no lock: a turn start appends the line S token; a Stop
 // reads the size of every turn log as its first act, before its input, and later appends the line E size at token, which
-// ends the starts that begin before that size, so a start that lands after the read stays open. Each is tried three times
-// with a new token, as a start's record was. A start that no try could append is appended by the board script, and a Stop
-// that could not append hands it the size it read, which the board script appends if it is no larger than the log.
+// ends the starts that begin before that size, so a start that lands after the read stays open. Each is tried three times,
+// a start with a new token each time, a Stop with the one token of that Stop. A start that no try could append is appended
+// by the board script, and a Stop that could not append hands it the size it read and its token, which the board script
+// appends if the size is no larger than the log. As its last act, after the board script and its output, a Stop's worker
+// appends the end mark ER size token with the size and the token of its own Stop line (#1890): the board counts its idle
+// wait from it, and without it from the hook's timeout.
 ${TURN_LOG_SOURCE}
+let endTurn
 const turnMarks = { SessionStart: 'start', PreInvocation: 'start', Stop: 'stop' }
 const turnHash = text => createHash('sha256').update(text).digest('hex')
 // The mark this hook writes, from its own arguments, so a Stop knows it is one before it reads its input.
@@ -287,7 +299,7 @@ const markTurn = (payload, sizes) => {
   const name = 'mailbox_' + turnHash('antigravity:' + session).slice(0, 24) + '.turns.log'
   const file = path.join(root, name)
   const pause = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
-  // Three tries, 10 and 25 ms apart, each with a new token. A short write is a failure; the cut line it left reads as a start.
+  // Three tries, 10 and 25 ms apart, each with a new token. A short write is a failure; the cut start it left reads as a start.
   const append = makeLine => {
     for (const wait of [10, 25, undefined]) {
       const token = turnToken()
@@ -310,8 +322,12 @@ const markTurn = (payload, sizes) => {
   // script is told so, since the turn then stays open until the next Stop.
   const size = sizes === undefined ? undefined : sizes.has(name) ? sizes.get(name) : 0
   if (size === undefined) return { file, mark, none: true }
-  const token = append(made => stopLine(size, Date.now(), made))
-  return token === undefined ? { file, mark, size } : { file, mark, token }
+  // This Stop's own token: its line carries it, so does the line the board script appends for it, and so does its end
+  // mark. Two workers that read one size are told apart by it, so a mark never counts for the other's line.
+  const own = turnToken()
+  const isAppended = append(() => stopLine(size, Date.now(), own)) !== undefined
+  endTurn = () => append(() => endMarkLine(size, own))
+  return isAppended ? { file, mark, token: own } : { file, mark, size, id: own }
 }
 const run = async () => {
   const sizes = readTurnSizes()
@@ -406,6 +422,8 @@ const run = async () => {
   // OpenCode starts this worker from its own process, so the parent here is OpenCode: the board script puts it on the row,
   // and the board ends the row once that process is gone, whether or not OpenCode's exit reached the plugin (#1595).
   // Grok starts it in a shell: the board script's Stop hold ends once that shell is gone, as when Grok stops the hook (#1404).
+  // agy starts it through cmd on Windows (elsewhere directly or through a shell): its long Stop hold ends once that process or
+  // its parent, agy, is gone, as when agy is killed outright and logs nothing (#2045).
   // An environment variable, not a flag: a board script older than this worker ignores it instead of refusing the event.
   const childEnv = { ...process.env }
   delete childEnv.AGENT_BOARD_HOOK_PARENT
@@ -416,7 +434,7 @@ const run = async () => {
   if (!isReport && !isPlan && !isWait) childEnv.AGENT_BOARD_HOOK_QUEUE_ID = queueId = randomUUID()
   delete childEnv.${HOOK_ACCEPTS_ENV}
   if (!isReport && !isPlan) childEnv.${HOOK_ACCEPTS_ENV} = '1'
-  if ((agent === 'opencode' || agent === 'grok') && Number.isSafeInteger(process.ppid) && process.ppid > 1) childEnv.AGENT_BOARD_HOOK_PARENT = String(process.ppid)
+  if ((agent === 'opencode' || agent === 'grok' || agent === 'antigravity') && Number.isSafeInteger(process.ppid) && process.ppid > 1) childEnv.AGENT_BOARD_HOOK_PARENT = String(process.ppid)
   const result = spawnSync(process.execPath, [${JSON.stringify(script)}, ...childArgs], {
     input: JSON.stringify(payload), encoding: 'utf8', windowsHide: true, env: childEnv,
     timeout: remaining, killSignal: 'SIGKILL', maxBuffer: 1048576,
@@ -500,7 +518,11 @@ const run = async () => {
   return true
 }
 if (args.includes('--recover-pending')) recoverPending()
-else await run().catch(() => fail('REPORTER_FAILED'))
+else {
+  await run().catch(() => fail('REPORTER_FAILED'))
+  // Last: nothing of this Stop is left to do, however the run above ended. A worker the host stops first writes none.
+  endTurn?.()
+}
 `
 
 // What a report tool hands back to the model: 'OK', or, when the board left steps out (over 40) or shortened

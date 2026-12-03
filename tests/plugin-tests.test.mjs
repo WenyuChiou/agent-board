@@ -112,3 +112,58 @@ test('file names a Windows shell would read as syntax never reach a shell and co
     }
   }
 })
+
+test('selectPartFiles partitions every file across parts with no gaps or duplicates and orders heaviest first (#2173)', () => {
+  assert.equal(typeof runner.selectPartFiles, 'function')
+  const all = listTestFiles()
+  assert.deepEqual(runner.selectPartFiles(all, ''), all)
+  assert.deepEqual(runner.selectPartFiles(all, '1/1'), all)
+
+  const parts = ['1/3', '2/3', '3/3'].map(part => runner.selectPartFiles(all, part))
+  assert.equal(parts[0][0], 'tests/pane.test.tsx')
+  assert.equal(parts[1][0], 'tests/pane-sessions.test.tsx')
+  assert.equal(parts[2][0], 'tests/pane-connect.test.tsx')
+
+  const combined = parts.flat()
+  assert.equal(combined.length, all.length)
+  assert.deepEqual([...new Set(combined)].sort(), [...all].sort())
+})
+
+test('main honors CI_TEST_PART and rejects invalid part values (#2173)', async () => {
+  const input = ['tests/alpha.test.ts', 'tests/beta.test.ts', 'tests/pane.test.tsx', 'tests/pane-sessions.test.tsx']
+  const expectedPart2 = runner.selectPartFiles(input, '2/2')
+  const seen = []
+  const runFake = async file => {
+    seen.push(file)
+    return { code: 0, output: report(file, [pass]) }
+  }
+  const code = await runner.main(input, runFake, '2/2')
+  assert.equal(code, 0)
+  assert.deepEqual(seen, expectedPart2)
+
+  const previousPart = process.env.CI_TEST_PART
+  try {
+    process.env.CI_TEST_PART = '12/13'
+    const allSeen = []
+    assert.equal(await runner.main(input, async file => (allSeen.push(file), { code: 0, output: report(file, [pass]) })), 0)
+    assert.deepEqual(allSeen, input)
+
+    process.env.CI_TEST_PART = '2/3'
+    const envPartSeen = []
+    assert.equal(await runner.main([], async file => (envPartSeen.push(file), { code: 0, output: report(file, [pass]) })), 0)
+    assert.deepEqual(envPartSeen, runner.selectPartFiles(listTestFiles(), '2/3'))
+  } finally {
+    if (previousPart === undefined) delete process.env.CI_TEST_PART
+    else process.env.CI_TEST_PART = previousPart
+  }
+
+  for (const badPart of ['4/3', '0/3', 'invalid']) {
+    let calls = 0
+    const badCode = await runner.main(['tests/alpha.test.ts'], async () => {
+      calls++
+      return { code: 0, output: '' }
+    }, badPart)
+    assert.equal(badCode, 1)
+    assert.equal(calls, 0)
+  }
+})

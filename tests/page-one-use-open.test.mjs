@@ -7,7 +7,7 @@ import { createServer as createNetServer } from 'node:net'
 import { registerHooks } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import test from 'node:test'
+import { describe, test } from 'node:test'
 import { pathToFileURL } from 'node:url'
 import { EventEmitter } from 'node:events'
 import { runInNewContext } from 'node:vm'
@@ -84,17 +84,28 @@ const isolatedEnv = (root, run, extra = {}) => {
 
 // The board script with a stand-in browser: it notes each address it is handed, and with `redeem` it
 // loads that address as a browser window would, which uses the one-use code the board gave it.
-const patchedBoardScript = ({ progress, openResult, openLog, envSetup, redeem = false }) => {
+const patchedBoardScript = ({ progress, openResult, openLog, envSetup, redeem = false, openRedeemMs = redeem ? 5000 : 200, openLinkTimeoutMs }) => {
   const opening = BOARD_SCRIPT.indexOf('var openInBrowser =')
   const opened = BOARD_SCRIPT.indexOf('var isRegularFile =', opening)
   assert.ok(opening > 0 && opened > opening, 'locates openInBrowser in BOARD_SCRIPT')
+  assert.ok(BOARD_SCRIPT.includes('var OPEN_REDEEM_MS = 5000;'), 'locates OPEN_REDEEM_MS in BOARD_SCRIPT')
   const logHook = openLog
     ? `process.getBuiltinModule('node:fs').appendFileSync(${JSON.stringify(openLog)}, target + '\\n'); `
     : ''
   const load = redeem ? 'fetch(String(target).split("#")[0]).then(res => res.text()).catch(() => {}); ' : ''
   const envPatch = envSetup ? `${envSetup}\n` : ''
   const stub = `var openInBrowser = (target, done) => { if (isNoWindowHere()) return done(false); ${logHook}${load}done(${JSON.stringify(openResult)}) }\n`
-  return `globalThis.AGENT_BOARD = ${JSON.stringify({ path: progress, lang: 'en' })}\n${envPatch}${BOARD_SCRIPT.slice(0, opening)}${stub}${BOARD_SCRIPT.slice(opened)}`
+  let script = (`globalThis.AGENT_BOARD = ${JSON.stringify({ path: progress, lang: 'en' })}\n${envPatch}${BOARD_SCRIPT.slice(0, opening)}${stub}${BOARD_SCRIPT.slice(opened)}`)
+    .replace('var OPEN_REDEEM_MS = 5000;', `var OPEN_REDEEM_MS = ${JSON.stringify(openRedeemMs)};`)
+  if (openLinkTimeoutMs !== undefined) {
+    const reqStart = script.indexOf('var requestOpenLink = async')
+    const reqEnd = script.indexOf('var launchHere =', reqStart)
+    assert.ok(reqStart > 0 && reqEnd > reqStart, 'locates requestOpenLink in BOARD_SCRIPT')
+    const reqSlice = script.slice(reqStart, reqEnd)
+    assert.ok(reqSlice.includes('AbortSignal.timeout(5000)'), 'locates requestOpenLink timeout in BOARD_SCRIPT')
+    script = script.slice(0, reqStart) + reqSlice.replace('AbortSignal.timeout(5000)', `AbortSignal.timeout(${JSON.stringify(openLinkTimeoutMs)})`) + script.slice(reqEnd)
+  }
+  return script
 }
 
 const findRecords = run => {
@@ -150,10 +161,10 @@ const closeRuntimeServers = async run => {
       } catch {}
     }
     if (Number.isInteger(record.pid) && record.pid !== process.pid) {
-      for (let i = 0; i < 40 && isAlive(record.pid); i++) await delay(100)
+      for (let i = 0; i < 200 && isAlive(record.pid); i++) await delay(20)
       if (isAlive(record.pid)) {
         try { process.kill(record.pid) } catch {}
-        for (let i = 0; i < 20 && isAlive(record.pid); i++) await delay(100)
+        for (let i = 0; i < 100 && isAlive(record.pid); i++) await delay(20)
       }
     }
   }
@@ -193,7 +204,7 @@ const driveWatch = async (script, env, shim, steps, waitMs = 20_000) => {
   }
 }
 
-const withCliFixture = async ({ openResult = true, recordOpen = false, redeem = false, extraEnv = {} } = {}, runTest) => {
+const withCliFixture = async ({ openResult = true, recordOpen = false, redeem = false, openRedeemMs, openLinkTimeoutMs, extraEnv = {} } = {}, runTest) => {
   const root = mkdtempSync(join(tmpdir(), 'board-one-use-cli-'))
   const run = join(root, 'run')
   const env = isolatedEnv(root, run, extraEnv)
@@ -202,7 +213,7 @@ const withCliFixture = async ({ openResult = true, recordOpen = false, redeem = 
   const script = join(root, 'agent-board.mjs')
   const shim = join(root, 'tty-shim.cjs')
   writeFileSync(progress, '# Progress\n## Demo\n### Synthetic task\n- [ ] Task 1\n')
-  writeFileSync(script, patchedBoardScript({ progress, openResult, openLog, redeem }))
+  writeFileSync(script, patchedBoardScript({ progress, openResult, openLog, redeem, openRedeemMs, openLinkTimeoutMs }))
   writeFileSync(shim, TTY_SHIM)
   let failed = false
   try {
@@ -372,8 +383,8 @@ const assertOneUse = async link => {
 }
 
 test('a window this run opened and the board saw redeemed prints no link', { timeout: 60_000 }, async () => {
-  await withCliFixture({ openResult: true, recordOpen: true, redeem: true }, async ({ run, env, script, openLog }) => {
-    for (const args of [['--html'], [], ['--serve']]) {
+  await Promise.all([['--html'], [], ['--serve']].map(args =>
+    withCliFixture({ openResult: true, recordOpen: true, redeem: true }, async ({ run, env, script, openLog }) => {
       const label = args.join(' ') || 'plain'
       const result = await runCli(script, args, env)
       assert.equal(result.status, 0, `${label}: ${result.stderr}`)
@@ -381,17 +392,19 @@ test('a window this run opened and the board saw redeemed prints no link', { tim
       assert.equal(result.stdout.trim(), EN.boardPageWindowOpened, `${label}: ${result.stdout}`)
       assert.doesNotMatch(result.stdout, /http|\/open\/|\?t=/)
       // The window used its code, so the address the browser holds opens nothing more.
-      const handed = readFileSync(openLog, 'utf8').trim().split(/\r?\n/).at(-1)
+      const lines = readFileSync(openLog, 'utf8').trim().split(/\r?\n/)
+      assert.equal(lines.length, 1, `${label}: one window for each run`)
+      const handed = lines[0]
       assert.match(handed, /^http:\/\/127\.0\.0\.1:\d+\/open\/[\w-]+#k=[\w-]+$/)
       assert.equal((await fetch(handed.split('#')[0])).status, 403, label)
       assert.equal(findRecords(run).length, 1)
-      // The page that window loaded now counts as open, so the next entry point starts from none.
+      // Check --stop cleans up the server this window left running, as sequential runs did.
       assert.equal((await runCli(script, ['--stop'], env)).status, 0, label)
-    }
-    assert.equal(readFileSync(openLog, 'utf8').trim().split(/\r?\n/).length, 3, 'one window for each run, since each window loaded its page')
-  })
+    })
+  ))
 })
 
+describe('page one-use open CLI entry points', { concurrency: 2 }, () => {
 test('an opener that reports success with no redemption still prints a one-use link', { timeout: 60_000 }, async () => {
   await withCliFixture({ openResult: true, recordOpen: true }, async ({ env, script, openLog }) => {
     const serve = await runCli(script, ['--serve'], env)
@@ -431,21 +444,22 @@ test('already open always comes with a fresh one-use link', { timeout: 60_000 },
     }
 
     await markVisible(records[0].url)
-    const serve = await runCli(script, ['--serve'], env)
+    const [serve, html, keys] = await Promise.all([
+      runCli(script, ['--serve'], env),
+      runCli(script, ['--html'], env),
+      runCli(script, ['--keys', 'o'], env),
+    ])
+
     assert.equal(serve.status, 0, serve.stderr)
     const serveLink = fresh(openLinksIn(serve.stdout).at(-1))
     assert.equal(serve.stdout.trim().split(/\r?\n/).at(-1), EN.serveAt(serveLink))
     assert.equal(serve.stderr.trim(), EN.boardPageAlreadyOpenLink(serveLink))
 
-    await markVisible(records[0].url)
-    const html = await runCli(script, ['--html'], env)
     assert.equal(html.status, 0, html.stderr)
     assert.equal(html.stderr, '')
     const htmlLink = fresh(openLinksIn(html.stdout).at(-1))
     assert.equal(html.stdout.trim(), EN.boardPageAlreadyOpenLink(htmlLink))
 
-    await markVisible(records[0].url)
-    const keys = await runCli(script, ['--keys', 'o'], env)
     assert.equal(keys.status, 0, keys.stderr)
     const keysLink = fresh(openLinksIn(keys.stdout).at(-1))
     assert.ok(flat(keys.stdout).includes(flat(EN.boardPageAlreadyOpenLink(keysLink))), keys.stdout)
@@ -558,20 +572,21 @@ test('over SSH every open prints a fresh one-use link', { timeout: 60_000 }, asy
 
     // A page open on the remote computer: the person at the SSH client still needs the forward and a link.
     await markVisible(records[0].url)
-    const serve = await runCli(script, ['--serve'], sshEnv)
+    const [serve, html, keys] = await Promise.all([
+      runCli(script, ['--serve'], sshEnv),
+      runCli(script, ['--html'], sshEnv),
+      runCli(script, ['--keys', 'o'], sshEnv),
+    ])
+
     assert.equal(serve.status, 0, serve.stderr)
     const serveLink = fresh(openLinksIn(serve.stdout).at(-1))
     assert.equal(serve.stdout.trim().split(/\r?\n/).at(-1), EN.serveAt(serveLink))
     assert.equal(serve.stderr.trim(), EN.serveSshHint(port, SSH_TARGET, serveLink))
 
-    await markVisible(records[0].url)
-    const html = await runCli(script, ['--html'], sshEnv)
     assert.equal(html.status, 0, html.stderr)
     const htmlLink = fresh(openLinksIn(html.stdout).at(-1))
     assert.deepEqual(html.stdout.trim().split(/\r?\n/), [EN.serveSshHint(port, SSH_TARGET, htmlLink), htmlLink])
 
-    await markVisible(records[0].url)
-    const keys = await runCli(script, ['--keys', 'o'], sshEnv)
     assert.equal(keys.status, 0, keys.stderr)
     const keysLink = fresh(openLinksIn(keys.stdout).at(-1))
     assert.ok(flat(keys.stdout).includes(flat(EN.serveSshHint(port, SSH_TARGET, keysLink))), keys.stdout)
@@ -619,10 +634,9 @@ test('the SSH watcher shows no stored link and o mints a new one', { timeout: 60
 
 test('a kept older server opens through the launcher and prints no token', { timeout: 60_000 }, async () => {
   await withLegacyBoard({ openResult: true, recordOpen: true }, async ({ env, script, openLog, stale }) => {
-    const serve = await runCli(script, ['--serve'], env)
+    const [serve, html] = await Promise.all([runCli(script, ['--serve'], env), runCli(script, ['--html'], env)])
     assert.equal(serve.status, 0, serve.stderr)
     assert.deepEqual(serve.stdout.trim().split(/\r?\n/), [EN.serveKept, EN.boardPageWindowOpened])
-    const html = await runCli(script, ['--html'], env)
     assert.equal(html.status, 0, html.stderr)
     assert.deepEqual(html.stdout.trim().split(/\r?\n/), [EN.serveKept, EN.boardPageWindowOpened])
     for (const out of [serve, html]) {
@@ -633,6 +647,7 @@ test('a kept older server opens through the launcher and prints no token', { tim
     // The older page's address goes only to the browser, as on main.
     assert.deepEqual(readFileSync(openLog, 'utf8').trim().split(/\r?\n/), [stale, stale])
   })
+})
 })
 
 const assertRefused = (label, out, status, note) => {
@@ -677,7 +692,7 @@ test('a kept older server that cannot make a link refuses with the next step', {
 test('a failed link request says the same thing at every entry point', { timeout: 90_000 }, async () => {
   // A page of this very board that answers its ping but never answers for a link (a busy disk, a stuck
   // event loop): not an older page, so nothing about keeping one.
-  const runBusy = () => withCliFixture({ extraEnv: { AGENT_BOARD_TEST_PID: String(process.pid) } }, async ({ run, env, progress, script, shim }) => {
+  const runBusy = () => withCliFixture({ openLinkTimeoutMs: 600, extraEnv: { AGENT_BOARD_TEST_PID: String(process.pid) } }, async ({ run, env, progress, script, shim }) => {
     const held = new Set()
     const busy = createHttpServer((req, res) => {
       if (req.url === '/api/ping') {
@@ -718,7 +733,7 @@ test('a failed link request says the same thing at every entry point', { timeout
     }
   })
   // Something that takes the connection and says nothing at all, kept because its process still runs.
-  const runSilent = () => withCliFixture({ extraEnv: { AGENT_BOARD_TEST_PID: String(process.pid) } }, async ({ run, env, progress, script }) => {
+  const runSilent = () => withCliFixture({ openLinkTimeoutMs: 600, extraEnv: { AGENT_BOARD_TEST_PID: String(process.pid) } }, async ({ run, env, progress, script }) => {
     const sockets = new Set()
     const silent = createNetServer(socket => {
       sockets.add(socket)
@@ -739,14 +754,18 @@ test('a failed link request says the same thing at every entry point', { timeout
       await new Promise(done => silent.close(done))
     }
   })
-  await Promise.all([runBusy(), runSilent()])
+  await runBusy()
+  await runSilent()
 })
 
+describe('page one-use open legacy LAN and fallback', { concurrency: 2 }, () => {
 test('a kept older server still hands the phone its LAN address', { timeout: 60_000 }, async () => {
   await withLegacyBoard({ lan: true }, async ({ env, script }) => {
-    for (const args of [['--serve', '--lan', '--no-open'], ['--lan', '--no-open']]) {
+    const argSets = [['--serve', '--lan', '--no-open'], ['--lan', '--no-open']]
+    const results = await Promise.all(argSets.map(args => runCli(script, args, env)))
+    argSets.forEach((args, index) => {
       const label = args.join(' ')
-      const result = await runCli(script, args, env)
+      const result = results[index]
       const all = `${result.stdout}${result.stderr}`
       assert.equal(result.status, 1, `${label}: ${all}`)
       assert.ok(result.stdout.includes(EN.serveKeptNoLink), `${label}: ${all}`)
@@ -755,7 +774,7 @@ test('a kept older server still hands the phone its LAN address', { timeout: 60_
       assert.doesNotMatch(all, LOCAL_ADDRESS_RE, `${label}: nothing local to reuse`)
       assert.equal(all.includes('synthetic-quiet'), false, label)
       for (const claim of [EN.serveKept, EN.boardPageWindowOpened, EN.boardPageAlreadyOpen, 'already open']) assert.equal(all.includes(claim), false, `${label}: ${claim}`)
-    }
+    })
   })
 })
 
@@ -818,6 +837,7 @@ test('failed browser opener prints a one-use link whose second GET is refused', 
     assert.equal((await fetch(serveOutUrl)).status, 200)
     assert.equal((await fetch(serveOutUrl)).status, 403)
   })
+})
 })
 
 test('concurrent and non-GET requests against a one-use link consume it at most once', { timeout: 20_000 }, async () => {
@@ -1637,23 +1657,27 @@ test('a page opened with its token in the address, as main does, still loads and
 test("the plugin keeps the board's ssh -L forwarding note beside the one-use link (en, zh-TW, zh-CN)", { timeout: 90_000 }, async () => {
   await withCliFixture({ openResult: true, recordOpen: true }, async ({ run, env, script, openLog }) => {
     const sshEnv = { ...env, ...SSH }
+    const cases = []
     for (const [code, s] of [['en', EN], ['zh-TW', ZH_TW], ['zh-CN', ZH_CN]]) {
-      for (const isInteractive of [false, true]) {
-        const label = `${code}${isInteractive ? ' (an explicit open)' : ' (no window wanted)'}`
-        const result = await runCli(script, liveBoardArgv('agent-board.mjs', code, isInteractive).slice(2), sshEnv)
-        assert.equal(result.status, 0, `${label}: ${result.stderr}`)
-        const page = liveBoardPage(result.stdout, s)
-        assert.ok(page !== null && page.url !== '', `${label}: the plugin reads a link from ${result.stdout}`)
-        assert.match(page.url, new RegExp(`^${OPEN_LINK_RE.source}$`), label)
-        const port = findRecords(run)[0].port
-        const hint = s.serveSshHint(port, SSH_TARGET, page.url)
-        assert.ok(result.stderr.split(/\r?\n/).includes(hint), `${label}: the board wrote the forwarding hint on stderr:\n${result.stderr}`)
-        assert.equal(liveBoardNote(result.stderr, page.url, s), hint, `${label}: the plugin keeps the hint`)
-        // Only the board's whole line for this very link counts, with one host token in the middle.
-        assert.equal(liveBoardNote(s.serveSshHint(port, SSH_TARGET, 'http://127.0.0.1:45678/open/another-synthetic-code'), page.url, s), null, `${label}: a hint for another link`)
-        assert.equal(liveBoardNote(`${hint} and more`, page.url, s), null, `${label}: extra words after the hint`)
-        assert.equal(liveBoardNote(s.serveSshHint(port, '203.0.113.9 then run something else', page.url), page.url, s), null, `${label}: words in place of the host`)
-      }
+      for (const isInteractive of [false, true]) cases.push({ code, s, isInteractive })
+    }
+    const runCase = async one => ({ one, result: await runCli(script, liveBoardArgv('agent-board.mjs', one.code, one.isInteractive).slice(2), sshEnv) })
+    const outcomes = [await runCase(cases[0])]
+    for (const batch of [cases.slice(1, 4), cases.slice(4)]) outcomes.push(...(await Promise.all(batch.map(runCase))))
+    const port = findRecords(run)[0].port
+    for (const { one: { code, s, isInteractive }, result } of outcomes) {
+      const label = `${code}${isInteractive ? ' (an explicit open)' : ' (no window wanted)'}`
+      assert.equal(result.status, 0, `${label}: ${result.stderr}`)
+      const page = liveBoardPage(result.stdout, s)
+      assert.ok(page !== null && page.url !== '', `${label}: the plugin reads a link from ${result.stdout}`)
+      assert.match(page.url, new RegExp(`^${OPEN_LINK_RE.source}$`), label)
+      const hint = s.serveSshHint(port, SSH_TARGET, page.url)
+      assert.ok(result.stderr.split(/\r?\n/).includes(hint), `${label}: the board wrote the forwarding hint on stderr:\n${result.stderr}`)
+      assert.equal(liveBoardNote(result.stderr, page.url, s), hint, `${label}: the plugin keeps the hint`)
+      // Only the board's whole line for this very link counts, with one host token in the middle.
+      assert.equal(liveBoardNote(s.serveSshHint(port, SSH_TARGET, 'http://127.0.0.1:45678/open/another-synthetic-code'), page.url, s), null, `${label}: a hint for another link`)
+      assert.equal(liveBoardNote(`${hint} and more`, page.url, s), null, `${label}: extra words after the hint`)
+      assert.equal(liveBoardNote(s.serveSshHint(port, '203.0.113.9 then run something else', page.url), page.url, s), null, `${label}: words in place of the host`)
     }
     assert.equal(existsSync(openLog), false, 'over SSH nothing is launched')
   })
@@ -1720,9 +1744,11 @@ test('a 503 busy from the board on either open route prints serveBusy, opens not
       await new Promise(done => stub.close(done))
     }
   })
-  await Promise.all([runBusy('/api/open-link'), runBusy('/api/open')])
+  await runBusy('/api/open-link')
+  await runBusy('/api/open')
 })
 
+describe('page one-use open LAN fallback and kept line', { concurrency: 2 }, () => {
 // Only the board's own busy answer stops the phone's handoff. A link request that fails some other
 // way (an error status, no answer in time) still says serveBusy here, and --lan hands the phone its
 // address as before, since that does not depend on a local link.
@@ -1749,16 +1775,18 @@ test('a link request that fails without a busy answer still hands the phone its 
     const { port } = stub.address()
     writeAddressFile(run, progress, JSON.stringify({ pid: process.pid, port, url: `http://127.0.0.1:${port}/?t=synthetic-local`, path: progress, built: String(statSync(script).mtimeMs) }))
     try {
-      for (const args of [['--serve', '--lan'], ['--html', '--lan']]) {
+      const argSets = [['--serve', '--lan'], ['--html', '--lan']]
+      const results = await Promise.all(argSets.map(args => runCli(script, args, env)))
+      argSets.forEach((args, index) => {
         const label = args.join(' ')
-        const result = await runCli(script, args, env)
+        const result = results[index]
         const all = `${result.stdout}${result.stderr}`
         assert.equal(result.status, 1, `${label}: ${all}`)
         assert.ok(result.stdout.includes(EN.serveBusy), `${label}: ${all}`)
         assert.ok(result.stdout.includes(EN.serveLanAt(`http://192.0.2.10:${port}/?t=synthetic-lan`)), `${label}: the phone's address follows: ${all}`)
         assert.ok(result.stdout.includes(EN.serveLanWarn), label)
         assert.equal(all.includes('synthetic-local'), false, `${label}: the local page's token is not printed`)
-      }
+      })
       assert.equal(calls.filter(url => url === '/api/lan').length, 2, 'each run asked for the phone address once')
       assert.equal(calls.includes('/api/open'), false, 'no window is asked for without a link')
       assert.equal(existsSync(openLog), false)
@@ -1790,6 +1818,7 @@ test('the kept-server line names the board server in each language and says noth
     assert.equal(serve.stdout.trim().split(/\r?\n/)[0], words[0][1])
     assert.doesNotMatch(`${serve.stdout}${serve.stderr}`, words[0][2])
   })
+})
 })
 
 // The page restored from the browser's cache after its tab's session went: on a wide window the
