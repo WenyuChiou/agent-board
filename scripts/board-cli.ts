@@ -37,6 +37,7 @@ import { readSettings, settingsLockName, updateSettings } from './settings-file'
 import { claimMessageStore, hasLiveClaims, holderDeps, ownerRecordOf, pageState as storePageState, patiently, settleStoreHolder, untilDeadline, type OwnerRead, type PageProbe, type PageState as StorePageState, type StartPass } from './message-store-claim'
 import { waitForPublishedRecord } from './backoff-publish'
 import { immutableQuestionFiles } from './question-files'
+import { pruneQuestionFiles } from './question-prune'
 import { reusableQuestionObservation } from './question-observation'
 import { recentInboxFiles } from './inbox-files'
 import { watchedReads } from './watched-reads'
@@ -709,6 +710,28 @@ const keepQuestionProof = (kind: keyof QuestionProofs, hash: string): void => {
   rememberOwnWrite(file, stamp)
   proofFiles.invalidate(basename(file))
   pendingQuestionProofs.delete(file)
+}
+// Redundant captures, proofs and stale ledger leftovers are trimmed only on archive/tidy/sweep paths,
+// never during idle polls (#254).
+const trimQuestionFiles = (now = Date.now()): void => {
+  try {
+    pruneQuestionFiles({
+      path,
+      now,
+      hasPending: () => pendingQuestionProofs.size > 0 || pendingQuestionCaptures.size > 0,
+      onInvalidCapture: name => { captureFiles.invalidate(name); capturedQuestionCache = null },
+      onInvalidProof: name => { proofFiles.invalidate(name); questionProofCache = null },
+      onRemoved: names => {
+        forget()
+        for (const name of names) {
+          captureFiles.invalidate(name)
+          proofFiles.invalidate(name)
+        }
+        questionProofCache = null
+        capturedQuestionCache = null
+      },
+    })
+  } catch {}
 }
 // A file that cannot be looked at is not settled, as view() reads it.
 const isCutSettledAt = (now: number): boolean => {
@@ -1745,6 +1768,7 @@ const act = (action: BoardAction, fallback?: { copyText?: string; tone?: 'done' 
     }
     // Not through view(), which may rewrite the question list and throw: a list another process holds
     // for a moment must not change what is said about an archive that has already happened.
+    let reply = s.archivedOne(action.title)
     try {
       const source = read(path)
       const after = parseProgress(source)
@@ -1752,10 +1776,10 @@ const act = (action: BoardAction, fallback?: { copyText?: string; tone?: 'done' 
       const proofs = readQuestionProofs()
       const frozen = cutOffScopes(after, cutOffSpans(source, isCutSettledAt(now)))
       const kept = latest === null || proofs === null ? 0 : keptQuestionCount(viewFor(after, [], now, 0, {}, s, parseAnswered(read(answeredPath(path))) ?? [], {}, latest, proofs, pending(), frozen), action.ref, s)
-      return done(kept > 0 ? s.archivedKeptQuestions(action.title, kept) : s.archivedOne(action.title))
-    } catch {
-      return done(s.archivedOne(action.title))
-    }
+      if (kept > 0) reply = s.archivedKeptQuestions(action.title, kept)
+    } catch {}
+    trimQuestionFiles(now)
+    return done(reply)
   }
   if (action.type === 'hide' || action.type === 'unhide') {
     // The list every pane on this machine reads too; nothing goes to the agent that asked.
@@ -2013,6 +2037,7 @@ const bulkTidy = (request: { kind: 'preview'; selector: TidySelector } | { kind:
     }
     moved += taken
   }
+  if (moved > 0) trimQuestionFiles(now)
   if (moved === 0 && refused > 0) return { ok: false, note: s.tidyPartial(moved, refused) }
   return { ok: true, note: refused > 0 ? s.tidyPartial(moved, refused) : s.tidyResult(moved), count: moved }
 }
@@ -2065,6 +2090,7 @@ const tidy = (isNow = true): string => {
   let finished = 0
   const count = tidyCount(isNow, false, false, count => { finished = count })
   if (!isNow) moveOldMonths()
+  if (count !== null) trimQuestionFiles(Date.now())
   if (count === null && !isNow) process.exitCode = 1
   return tidyNote(count, isNow, finished)
 }
@@ -2078,7 +2104,9 @@ const cleanUp = (): string => {
   } catch {
     return s.cleanSeenUnreadable
   }
-  return tidyNote(tidyCount(false, true, true), false)
+  const count = tidyCount(false, true, true)
+  if (count !== null) trimQuestionFiles(Date.now())
+  return tidyNote(count, false)
 }
 
 // Keys as the terminal sends them, named the way boardKey reads them. One read can hold more
@@ -2710,7 +2738,7 @@ const serveChild = (): void => {
       setWindow: saveWindow,
       isLangOverridden: () => isLanguageOverridden(langFlag, savedLanguage(), langOf(BAKED.lang), systemLang(process.env.LANG)),
       agents: createSettingsAgents({ args, progress: path, script: process.argv[1]!, words: () => s, readProgress: () => read(path) }),
-      sweep: () => { tidyCount(false, true); moveOldMonths() },
+      sweep: () => { tidyCount(false, true); moveOldMonths(); trimQuestionFiles(Date.now()) },
       // Tests can shorten the hourly interval without changing the sweep rules.
       sweepMs: Number.isInteger(Number(process.env.AGENT_BOARD_SWEEP_MS)) && Number(process.env.AGENT_BOARD_SWEEP_MS) >= 10 && Number(process.env.AGENT_BOARD_SWEEP_MS) <= 3_600_000 ? Number(process.env.AGENT_BOARD_SWEEP_MS) : 3_600_000,
       // The page names a file it could not read or write the way the terminal board does, for a
