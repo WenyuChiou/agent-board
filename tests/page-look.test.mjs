@@ -1464,3 +1464,24 @@ test('the strip and the sidebar show the same counts', async () => {
   dom.node('jump-stop').click()
   assert.equal(dom.node('shell').getAttribute('data-view'), 'others', 'the count opens the view it counts')
 })
+
+// The count holds idle and stopped rows, so a press must not leave the stopped ones behind a closed fold: on a board
+// with only stopped work it would show no row at all.
+test('pressing the strip grey count shows the stopped rows it counts', async () => {
+  const { dom } = await quietBoard()
+  const stopped = () => nodesUnder(dom.node('board')).find(node => classList(node).includes('shelf') && node.textContent.includes('Second stopped plan'))
+  assert.equal(classList(stopped()).includes('open'), false, 'the stopped fold starts closed')
+  dom.node('jump-stop').click()
+  assert.equal(classList(stopped()).includes('open'), true)
+})
+
+// A folded row is one line at 800 px and wider. A title that may take the whole line leaves the summary no width,
+// and a step with no floor is the first part of the summary to shrink to nothing.
+test('a long row title leaves its summary room at 800 px and wider', () => {
+  const rules = styleRules(servePage(STRINGS.en, 'n')).filter(rule => rule.ancestors.some(one => one.includes('min-width:800px')))
+  const valueOf = (selector, property) => rules.find(rule => rule.selector === selector)?.declarations.find(item => item.property === property)?.value
+  const widest = valueOf('.row:not(.open) .r-title', 'max-width')
+  assert.match(String(widest), /^\d{1,2}%$/, 'the title takes at most a share of the row')
+  assert.ok(Number.parseInt(widest, 10) <= 60, `the summary keeps at least 40% of the row, not ${widest}`)
+  assert.match(String(valueOf('.row:not(.open) .r-meta .r-step', 'min-width')), /^\d{1,2}ch$/, 'the current step keeps some width')
+})

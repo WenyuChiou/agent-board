@@ -14620,7 +14620,6 @@ test('idle and stopped sessions fold under a count and one press opens them', as
   dom.node('jump-stop').click()
   assert.equal(dom.node('shell').getAttribute('data-view'), 'others')
   assert.equal(dom.node('jump-stop').getAttribute('aria-pressed'), 'true')
-  headOf(stopped()).click()
   assert.equal(hasClassName(stopped(), 'open'), true)
   assert.ok(shownWords(stopped()).includes('Stopped plan'))
   // The Other work view opens its fold by itself.
