@@ -1,5 +1,6 @@
 import { statSync } from 'node:fs'
 import { parseProgress } from '../hooks/parse'
+import { foldRuns } from '../hooks/runs'
 import { CODEX_APP_ORIGINATOR } from './codex-app-receiver'
 import type { CodexAppSession } from './codex-app-receiver'
 import { findSessionFile, readSessionFolder, readSessionMeta } from './codex-history'
@@ -42,14 +43,18 @@ export const createCodexSessions = ({ home, read, now = () => Date.now() }: { ho
     const dir = rowDir ?? found.dir
     return found.isRead && found.originator === originator && dir ? [{ id, dir }] : []
   }
-  const rows = () => parseProgress(read()).flatMap(project => project.tasks.flatMap(({ auto }) => auto?.agent === 'codex' ? [{ auto, id: auto.resume ?? auto.session }] : []))
+  const rowsOf = (projects: ReturnType<typeof parseProgress>) => projects.flatMap(project => project.tasks.flatMap(({ auto }) => auto?.agent === 'codex' ? [{ auto, id: auto.resume ?? auto.session }] : []))
+  const rows = () => rowsOf(parseProgress(read()))
+  // Of two blocks of one session only the one the card shows counts (hooks/runs.ts foldRuns, as the view folds them), so a
+  // newer ordinary end is never passed over for an older daemon's end.
+  const shownRows = (at: number) => rowsOf(foldRuns(parseProgress(read()), { now: at }).projects)
   return {
     app: (): CodexAppSession[] => {
       const at = now()
       return rows().flatMap(({ auto, id }) => auto.state === 'ended' ? [] : sessionOf(id, auto.dir, threadOf(id, at), CODEX_APP_ORIGINATOR))
     },
     cli: (withEnded: boolean): CodexAppSession[] => {
-      const at = now(), all = rows()
+      const at = now(), all = shownRows(at)
       const cliOf = ({ auto, id }: ReturnType<typeof rows>[number]): CodexAppSession[] => sessionOf(id, auto.dir, presentThread(id, at), CODEX_TUI_ORIGINATOR)
       const open = all.filter(({ auto }) => auto.state !== 'ended' && !(auto.state === 'done' && auto.isDaemonEnd === true)).flatMap(cliOf)
       const ended: CodexAppSession[] = []
