@@ -1872,12 +1872,13 @@ test("agy StopHold watches agy's log alone once it started: the conversation's d
   assert.match(JSON.parse(res.stdout.trim()).reason, /Blue with a quiet log/)
 }))
 
-test("agy hold watches on over an unfinished line that can no longer take its turn, a cancel naming a longer id that begins with its conversation's or, in the long hold, a shutdown line with more after it, and hands over a later answer, for both holds", async () => {
+test("agy hold watches on over an unfinished line that can no longer take its turn, a cancel naming a longer id that begins with its conversation's or a shutdown line with more after it, and hands over a later answer, for both holds", async () => {
   const prefix = 'I1130 00:00:01.000000    1 conversation_manager.go:2194] '
   const cases = [
     ['StopHold', `${prefix}Cancelling in-progress response for conversation ${session}-later`],
     ['StopHold', `${prefix}CLI program exited, shutting down now`],
     ['StopWait', `${prefix}Cancelling in-progress response for conversation ${session}-later`],
+    ['StopWait', `${prefix}CLI program exited, shutting down now`],
   ]
   for (const [event, part] of cases) {
     await fixture('antigravity-cli', async f => {
