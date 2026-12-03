@@ -1581,7 +1581,7 @@ export const LINES = [
 "          const token = marked?.token ?? appendTurnStart(messages, \"antigravity\", current.session);",
 "          turnSeq = startSeq(messages, \"antigravity\", current.session, token);",
 "        } else if (marked?.token === undefined && marked?.none !== true) {",
-"          appendTurnStop(messages, \"antigravity\", current.session, marked?.size);",
+"          appendTurnStop(messages, \"antigravity\", current.session, marked?.size, marked?.id);",
 "        }",
 "      } catch {}",
 "    }",

@@ -190,20 +190,27 @@ export const HERMES_PREFIX_SOURCE = String.raw`const hermesPrefix = text => {
 `
 
 // The turn log's lines and the one write that appends one (D2, #1396), as source the hook worker carries below. Each line is
-// one write on a descriptor opened with the append flag, with a newline on each side, so a cut line is cut apart from its
-// neighbours: a start is 36 bytes and a stop at most 70. The write's return is checked, since a short one would leave a cut
-// line, and no line over 512 bytes, one sector, is ever built. A log that is a link or has a second name is never written
-// through: it is refused before it is opened, and the opened file must be the one the folder names, with one name, before
-// the write (codex_788). It uses the worker's fs and randomUUID, and the multi-process append test builds it with its own.
+// one write on a descriptor opened with the append flag, and each write is read from its own bytes only (#1890;
+// turnsOfLog in hooks/hook-messages.ts). A start's write begins with its S, so one cut after any byte still reads as a
+// start; it ends with a newline and is 35 bytes. A stop's and an end mark's writes have a newline on each side, so they
+// stand apart from a line cut before them, and count once their text is whole. A stop is at most 70 bytes. The write's
+// return is checked, since a short one would leave a cut line, and no line over 512 bytes, one sector, is ever built. A
+// log that is a link or has a second name is never written through: it is refused before it is opened, and the opened file
+// must be the one the folder names, with one name, before the write (codex_788). It uses the worker's fs and randomUUID,
+// and the multi-process append test builds it with its own.
 export const TURN_LOG_SOURCE = `const turnToken = () => randomUUID().replace(/-/g, '')
 const isTurnToken = token => typeof token === 'string' && /^[0-9a-f]{32}$/.test(token)
 const startLine = token => {
   if (!isTurnToken(token)) throw Error('INVALID_TOKEN')
-  return '\\nS ' + token + '\\n'
+  return 'S ' + token + '\\n'
 }
 const stopLine = (size, at, token) => {
   if (!Number.isSafeInteger(size) || size < 0 || !Number.isSafeInteger(at) || at < 0 || !isTurnToken(token)) throw Error('INVALID_STOP')
   return '\\nE ' + size + ' ' + at + ' ' + token + '\\n'
+}
+const endMarkLine = (size, token) => {
+  if (!Number.isSafeInteger(size) || size < 0 || !isTurnToken(token)) throw Error('INVALID_STOP')
+  return '\\nER ' + size + ' ' + token + '\\n'
 }
 const appendTurnLine = (file, line) => {
   const bytes = Buffer.from(line, 'latin1')
@@ -245,10 +252,14 @@ ${hookRecoverySource(home, script, dataRoot)}
 // starts, so a board script that is slow, or stopped at the deadline and queued, still leaves the line that keeps a wake
 // out of the running turn. One line is one write and the log has no lock: a turn start appends the line S token; a Stop
 // reads the size of every turn log as its first act, before its input, and later appends the line E size at token, which
-// ends the starts that begin before that size, so a start that lands after the read stays open. Each is tried three times
-// with a new token, as a start's record was. A start that no try could append is appended by the board script, and a Stop
-// that could not append hands it the size it read, which the board script appends if it is no larger than the log.
+// ends the starts that begin before that size, so a start that lands after the read stays open. Each is tried three times,
+// a start with a new token each time, a Stop with the one token of that Stop. A start that no try could append is appended
+// by the board script, and a Stop that could not append hands it the size it read and its token, which the board script
+// appends if the size is no larger than the log. As its last act, after the board script and its output, a Stop's worker
+// appends the end mark ER size token with the size and the token of its own Stop line (#1890): the board counts its idle
+// wait from it, and without it from the hook's timeout.
 ${TURN_LOG_SOURCE}
+let endTurn
 const turnMarks = { SessionStart: 'start', PreInvocation: 'start', Stop: 'stop' }
 const turnHash = text => createHash('sha256').update(text).digest('hex')
 // The mark this hook writes, from its own arguments, so a Stop knows it is one before it reads its input.
@@ -288,7 +299,7 @@ const markTurn = (payload, sizes) => {
   const name = 'mailbox_' + turnHash('antigravity:' + session).slice(0, 24) + '.turns.log'
   const file = path.join(root, name)
   const pause = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
-  // Three tries, 10 and 25 ms apart, each with a new token. A short write is a failure; the cut line it left reads as a start.
+  // Three tries, 10 and 25 ms apart, each with a new token. A short write is a failure; the cut start it left reads as a start.
   const append = makeLine => {
     for (const wait of [10, 25, undefined]) {
       const token = turnToken()
@@ -311,8 +322,12 @@ const markTurn = (payload, sizes) => {
   // script is told so, since the turn then stays open until the next Stop.
   const size = sizes === undefined ? undefined : sizes.has(name) ? sizes.get(name) : 0
   if (size === undefined) return { file, mark, none: true }
-  const token = append(made => stopLine(size, Date.now(), made))
-  return token === undefined ? { file, mark, size } : { file, mark, token }
+  // This Stop's own token: its line carries it, so does the line the board script appends for it, and so does its end
+  // mark. Two workers that read one size are told apart by it, so a mark never counts for the other's line.
+  const own = turnToken()
+  const isAppended = append(() => stopLine(size, Date.now(), own)) !== undefined
+  endTurn = () => append(() => endMarkLine(size, own))
+  return isAppended ? { file, mark, token: own } : { file, mark, size, id: own }
 }
 const run = async () => {
   const sizes = readTurnSizes()
@@ -503,7 +518,11 @@ const run = async () => {
   return true
 }
 if (args.includes('--recover-pending')) recoverPending()
-else await run().catch(() => fail('REPORTER_FAILED'))
+else {
+  await run().catch(() => fail('REPORTER_FAILED'))
+  // Last: nothing of this Stop is left to do, however the run above ended. A worker the host stops first writes none.
+  endTurn?.()
+}
 `
 
 // What a report tool hands back to the model: 'OK', or, when the board left steps out (over 40) or shortened

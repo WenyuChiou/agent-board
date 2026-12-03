@@ -1579,8 +1579,9 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
           const token = marked?.token ?? appendTurnStart(messages, 'antigravity', current.session)
           turnSeq = startSeq(messages, 'antigravity', current.session, token)
         } else if (marked?.token === undefined && marked?.none !== true) {
-          // A Stop the worker did not mark, or could not append, ends the turns before the size it read first.
-          appendTurnStop(messages, 'antigravity', current.session, marked?.size)
+          // A Stop the worker did not mark, or could not append, ends the turns before the size it read first. It carries
+          // that worker's token, so that worker's end mark is its own (#1890).
+          appendTurnStop(messages, 'antigravity', current.session, marked?.size, marked?.id)
         }
       } catch {}
     }

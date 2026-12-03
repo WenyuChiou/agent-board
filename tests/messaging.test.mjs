@@ -10839,15 +10839,18 @@ test('the real Antigravity sidecar runs a stand-in agentapi\'s send-message once
   const folder = (await board.call('/api/ping')).body.messagesDirectory
   const turnLog = join(folder, `${mailboxId('antigravity', conversation)}.turns.log`)
   // What Antigravity's turn-start hook does: it appends the turn's start line to that log, then takes with that line's number
-  // from the board's mailbox API, called here directly. Its Stop hook appends the size it read and calls no board.
-  let stopped = 0, starts = 0
+  // from the board's mailbox API, called here directly. Its Stop hook appends the size it read and calls no board, and its
+  // worker appends the end mark for that size last (#1890).
+  let starts = 0
   const hook = async seq => {
-    fs.appendFileSync(turnLog, `\nS ${(starts += 1).toString(16).padStart(32, '0')}\n`)
+    fs.appendFileSync(turnLog, `S ${(starts += 1).toString(16).padStart(32, '0')}\n`)
     return (await board.call('/api/messages/mailbox-turn', { agent: 'antigravity', session: conversation, surface: 'IDE', seq })).body.message
   }
   assert.equal(await hook(1), null)
-  stopped = Date.now()
-  fs.appendFileSync(turnLog, `\nE ${statSync(turnLog).size} ${stopped} ${'e'.repeat(32)}\n`)
+  const size = statSync(turnLog).size
+  // The Stop is stamped 8 s before the board can first read it, as one whose worker or board was slow would be.
+  fs.appendFileSync(turnLog, `\nE ${size} ${Date.now() - 8000} ${'e'.repeat(32)}\n`)
+  fs.appendFileSync(turnLog, `\nER ${size} ${'e'.repeat(32)}\n`)
   const card = async () => (await board.call('/api/board')).body.model.asks.find(one => one.agent === 'antigravity')
   assert.equal((await card()).line, 'nextTurn')
   // The sidecar setup writes, with a stand-in for Antigravity's agentapi that only logs its arguments.
@@ -10863,14 +10866,20 @@ test('the real Antigravity sidecar runs a stand-in agentapi\'s send-message once
     child.on('exit', () => { clearTimeout(timer); done(output) })
   })
   const calls = () => existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line)) : []
-  // Its first poll marks it alive, so the card sends at once.
+  // Its first poll marks it alive, so the card sends at once, and is the board's first look at the Stop and its mark.
   await sidecar()
+  const looked = Date.now()
   assert.equal((await card()).line, 'now')
   const sent = await board.call('/api/messages/send', { id: 'AB-WAKE-1', target: mailboxId('antigravity', conversation), turn: 'session', text: 'Synthetic wake text' })
   assert.equal(sent.body.line, 'now')
-  // The board wakes a conversation only 10 s after its Stop, so the test waits that out; then the next poll wakes the
-  // conversation with the fixed line alone, and the board keeps the sidecar's report.
-  await pause(Math.max(0, stopped + WAKE_IDLE_MS + 500 - Date.now()))
+  // The board wakes a conversation 10 s after its first look at the mark, on its own clock and not from the Stop's stamp:
+  // a poll more than 10 s after the stamp and well within 10 s of that look sends nothing. The test then waits the look's
+  // 10 s out (with no mark it would be 3 s more); the next poll wakes the conversation with the fixed line alone, and the
+  // board keeps the sidecar's report.
+  await pause(Math.max(0, looked + 3000 - Date.now()))
+  assert.doesNotMatch(await sidecar(), /wake sent/)
+  assert.deepEqual(calls(), [])
+  await pause(Math.max(0, looked + WAKE_IDLE_MS + 500 - Date.now()))
   assert.match(await sidecar(), /wake sent/)
   assert.deepEqual(calls(), [['send-message', '--title=Agent Board', conversation, ANTIGRAVITY_WAKE_LINE]])
   const message = (await board.call('/api/board')).body.messaging.messages.find(one => one.id === 'AB-WAKE-1')
