@@ -1048,6 +1048,12 @@ test('codex-cli-ended: the CLI and agent send view match the card for an ended r
   assert.deepEqual([sent.status, sent.line, sent.isCliResume], ['queued', 'reopen', true])
   // An agent's send reaches the same connection; with none, as for a row that is no candidate, it is refused.
   const peer = { agent: 'codex', session: THREAD, text: 'From another agent', from: 'unverified', folderDigest: '0'.repeat(64), crossProject: true }
+  // A live connection the card would not send to (its row is working) refuses an agent's send too, and nothing is queued.
+  f.world.row(THREAD, 'working')
+  assert.equal(rowOf(modelOf(f.world, { connections: f.act('targets', {}, t).connections })).canSend, false)
+  assert.throws(() => f.act('peer-send', { ...peer, id: 'AB-END-PEER-WORKING' }, t), /NO_RECORDED_ROUTE/)
+  assert.equal(f.of('AB-END-PEER-WORKING', t), undefined)
+  candidate(f.world)
   f.act('peer-send', { ...peer, id: 'AB-END-PEER' }, t)
   assert.equal(f.of('AB-END-PEER', t).target, conn.id)
   f.leave(conn, t + 1)
