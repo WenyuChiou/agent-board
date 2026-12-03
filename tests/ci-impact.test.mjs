@@ -1269,6 +1269,9 @@ test('a pull request runs Node 22 on Ubuntu and Node 24 on Windows, and main, th
   // On a pull request the planner picks the plugin systems; an empty planner output falls through to both.
   assert.ok(text.includes(`plugin_os: \${{ ${onPr} && steps.plan.outputs.plugin_os || '["ubuntu-latest","windows-latest"]' }}`))
   assert.match(text, /plugin_os:'\["ubuntu-latest","windows-latest"\]'/)
+  const pluginWin = '{"os":"windows-latest","part":"1/3"},{"os":"windows-latest","part":"2/3"},{"os":"windows-latest","part":"3/3"}'
+  assert.ok(text.includes(`[{"os":"ubuntu-latest","part":"1/1"},${pluginWin}]`))
+  assert.ok(text.includes(`plugin_matrix: \${{ (${onPr} && steps.plan.outputs.plugin_os == '["ubuntu-latest"]')`))
   // A full plan takes these lists as they are, not the base planner's matrices, so a pull request that changes a count
   // runs with its own count at once (#1912).
   // The board job and the journeys take the same pairs, with the Windows sets in serial parts so each
@@ -1303,7 +1306,8 @@ test('a pull request runs Node 22 on Ubuntu and Node 24 on Windows, and main, th
     assert.match(block, /node scripts\/ci-impact\.mjs run/, group)
   }
   const plugin = text.split('\n  plugin:\n')[1]?.split(/\n  [\w-]+:\n/)[0]
-  assert.match(plugin, /os: \$\{\{ fromJSON\(needs\.impact\.outputs\.plugin_os\) \}\}/)
+  assert.match(plugin, /include: \$\{\{ fromJSON\(needs\.impact\.outputs\.plugin_matrix\) \}\}/)
+  assert.match(plugin, /CI_TEST_PART: \$\{\{ matrix\.part \}\}/)
   // Every job that runs tests on Windows turns real-time scanning off first, on Windows only.
   for (const group of ['board', 'messaging', 'tooling', 'npm', 'plugin', 'installers', 'remote', 'journeys', 'browser']) {
     const steps = text.split('\n  ' + group + ':\n')[1]?.split(/\n  [\w-]+:\n/)[0]?.split('\n    steps:\n')[1] ?? ''
