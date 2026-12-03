@@ -64,3 +64,9 @@ export const SETUP_PREVIEW_MS = 10_000
 export const BOARD_OPEN_MS = 5000
 export const PAGE_OPEN_MS = 5000
 export const STARTUP_RUNS = 5
+// #2140: what the owner's computer showed on 2026-12-02 with a 1.46 MB progress file. tests/kit.test.mjs holds the
+// synthetic huge preset, read by the board of the commit below, within this share of each size. The 1.6 to 3.1 s per
+// request is one computer's time: the kit prints its own and no run asserts it.
+export const KIT_OWNER_HUGE = { apiBytes: 3_070_000, elements: 23_800, visibleChars: 129_000 }
+export const KIT_TOLERANCE = 0.2
+export const KIT_BASELINE_REF = '1bf341fdc29c2bd7537acbd93b9b1304258d3db4'

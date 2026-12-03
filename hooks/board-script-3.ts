@@ -4970,7 +4970,7 @@ export const LINES = [
 "      }",
 "    }",
 "  }",
-"  const agentOf = (task) => task.auto === null ? task.writer === undefined ? \"\" : writerAgents.get(task.writer) ?? \"\" : task.auto.agent === \"claude\" ? \"\" : task.auto.agent;",
+"  const agentOf = (task) => task.auto === null ? task.writer === undefined ? \"\" : task.writerAgent ?? writerAgents.get(task.writer) ?? \"claude\" : task.auto.agent === \"claude\" ? \"\" : task.auto.agent;",
 "  for (const project of folded.projects) {",
 "    const name = project.name || s.uncategorized;",
 "    const isHere = isHereProject(name, here);",
