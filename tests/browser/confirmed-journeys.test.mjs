@@ -178,9 +178,17 @@ describe('confirmed browser journeys', { concurrency: 1 }, () => {
         assert.ok(whole.length > 60 || whole === chinese)
         await summary.focus()
         await summary.press('Enter')
+        // The list carries one line of a task's notes; opening them loads the whole notes once (#2143).
+        if (spec.contextTask !== undefined) {
+          await page.waitForFunction(name => {
+            const row = [...document.querySelectorAll('main li.row')].find(one => one.textContent?.includes(name))
+            return (row?.querySelector('.clip.context .whole')?.textContent ?? '').length > 600
+          }, spec.contextTask, { timeout: 3000 })
+        }
         const opened = await page.evaluate(readLiveClip, { ...spec, check: 'opened' })
         assert.equal(opened?.open, '')
-        assert.equal(opened?.whole, whole)
+        if (spec.contextTask === undefined) assert.equal(opened?.whole, whole)
+        else for (const note of notes) assert.ok(opened?.whole.includes(note), opened?.whole)
         assert.ok(opened.height > metrics.font * 1.8, JSON.stringify(opened))
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth))
         await summary.press('Space')

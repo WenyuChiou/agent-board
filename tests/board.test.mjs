@@ -3973,7 +3973,8 @@ const pageDom = async (html, first, { post, confirm, messaging, copyAllowed = fa
           return { ...answer, json: async () => { const data = await answer.json(); return data.model ? { ...data, model: viewed(data.model) } : data } }
         }
         if (target === '/api/agents') return { ok: true, json: async () => ({ rows: [] }) }
-        requests.push({ path: target, body: JSON.parse(options.body) })
+        // A GET (an item the page opens, #2143) has no body.
+        requests.push({ path: target, body: options.body === undefined ? undefined : JSON.parse(options.body) })
         sent.push({ path: target, headers: options.headers, keepalive: options.keepalive })
         if (post) return post(requests.at(-1))
         return { ok: true, json: async () => ({ note: '' }) }
@@ -15852,19 +15853,29 @@ test('the agent first page keeps step notes and card notes on one line with thei
   ].join('\n')
   const { board, model, html } = await groupedPage(source)
   try {
-    const dom = await pageDom(html, model)
+    // The page asks for an item's whole notes when they open (#2143); the board answers it.
+    const dom = await pageDom(html, model, { post: async request => {
+      const answer = await board.call('GET', request.path)
+      return { ok: answer.status < 400, json: async () => answer.json() }
+    } })
     const clips = clipsOf(dom)
     const row = model.groups.flatMap(group => group.rows).find(row => row.title === 'Review the plan')
     const fullStep = `${row.steps[0].text} — ${row.steps[0].note}`
-    for (const whole of [note, context, fullStep]) {
-      const clip = clips.find(node => node.childNodes[0].childNodes.some(child => child.className === 'whole' && child.textContent === whole))
-      assert.ok(clip, whole)
+    // The list carries one line of the notes until they open.
+    assert.equal(row.context, undefined)
+    assert.ok(row.isContextCut && Array.from(row.contextLine).length <= 160 && context.startsWith(row.contextLine.slice(0, -1).trimEnd()), row.contextLine)
+    for (const [whole, shown] of [[note, note], [context, row.contextLine], [fullStep, fullStep]]) {
+      const clip = clips.find(node => node.childNodes[0].childNodes.some(child => child.className === 'whole' && child.textContent === shown))
+      assert.ok(clip, shown)
       assert.equal(clip.open, false)
       const short = clip.childNodes[0].childNodes.find(child => child.className === 'short').textContent
       assert.ok(Array.from(short).length <= 400 && !/[\r\n]/.test(short))
       clip.open = true
       clip.events.toggle()
+      await dom.settle()
+      assert.equal(clip.childNodes[0].childNodes.find(child => child.className === 'whole').textContent, whole)
     }
+    assert.deepEqual(dom.requests.map(request => request.path), [`/api/item?key=${encodeURIComponent(row.key)}`])
     assert.ok(html.includes('white-space:nowrap;overflow:hidden;text-overflow:ellipsis'))
     await dom.redraw(model)
     assert.ok(clipsOf(dom).filter(clip => clips.some(old => old.childNodes[0].textContent === clip.childNodes[0].textContent)).every(clip => clip.open))

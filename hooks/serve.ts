@@ -1,7 +1,7 @@
 import type { AskKind } from './ask'
 import { answersOf, boardItems, fingerprint, guardStep, olderKey, remainingInbox } from './board'
 import type { BoardItem, PendingTurn } from './board'
-import { clipLine, LABEL_ROOM, LINE_ROOM } from './clip'
+import { clipLine, LABEL_ROOM, LINE_ROOM, LIST_ROOM } from './clip'
 import { groupBoard } from './grouping'
 import type { Bucket, Card, GroupedQuestion, GroupedTask, Quiet, RepoOf } from './grouping'
 import { AGENT_ALIASES, agentFade, agentMarkCss, agentRowCss, boardIcon, boardLogo, faviconLink, ICON_CSS, LOGO_CSS, LOGO_STATES, filterStore, GITHUB_PATH, htmlLang, motionCss, pageBaseCss, pageTokens, POWER_PATH, sheetCss, themeHead } from './page-look'
@@ -108,14 +108,24 @@ const sessionRows = (value: unknown, found: Record<string, unknown>[] = [], seen
   return found
 }
 // Conflicting rows cannot establish a session's state, even if one happens to appear first.
-export const sessionState = (view: View, agent: string, session: string): RowState | undefined => {
-  const name = agent || 'claude'
-  const states = sessionRows(view)
-    .filter(one => ((one.agent as string | undefined) || 'claude') === name && one.nativeSession === session)
-    // A task row has steps; a question has only the state its session was in when it asked.
-    .map(one => 'steps' in one ? rowState(one as Parameters<typeof rowState>[0]) : stateOf(one.auto as Parameters<typeof stateOf>[0], (one.target as AgentTarget | null | undefined)?.isClosed === true))
-  return states.length > 0 && states.every(state => state === states[0]) ? states[0] : undefined
+// The view is walked once, and each session's rows are kept under its agent and id (#2143): walking the
+// whole view for every row made a board of a few hundred rows spend most of an answer here.
+export const sessionStates = (view: View): ((agent: string, session: string) => RowState | undefined) => {
+  const bySession = new Map<string, Record<string, unknown>[]>()
+  for (const one of sessionRows(view)) {
+    const id = `${(one.agent as string | undefined) || 'claude'}\n${one.nativeSession as string}`
+    const held = bySession.get(id)
+    if (held === undefined) bySession.set(id, [one])
+    else held.push(one)
+  }
+  return (agent, session) => {
+    const states = (bySession.get(`${agent || 'claude'}\n${session}`) ?? [])
+      // A task row has steps; a question has only the state its session was in when it asked.
+      .map(one => 'steps' in one ? rowState(one as Parameters<typeof rowState>[0]) : stateOf(one.auto as Parameters<typeof stateOf>[0], (one.target as AgentTarget | null | undefined)?.isClosed === true))
+    return states.length > 0 && states.every(state => state === states[0]) ? states[0] : undefined
+  }
 }
+export const sessionState = (view: View, agent: string, session: string): RowState | undefined => sessionStates(view)(agent, session)
 const codexResumeHint = (agent: string, state: RowState | undefined, s: Strings): string => agent === 'codex' && state === 'ended' ? s.serveCodexResumePrompt : ''
 // Enrollment can lag the board opening; Copy-only active Codex cards explain the same next-turn limit either way.
 const codexCopyHint = (agent: string, state: RowState | undefined, s: Strings): string => agent === 'codex' && (state === 'idle' || state === 'working') ? s.serveCodexCopyHint : ''
@@ -581,7 +591,7 @@ const isNewerVersion = (candidate: string, current: string): boolean => {
 // `routes`: the receivers' records, which say on each card when a message arrives and whether Send is offered.
 export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strings = ZH_TW, sending: ReadonlySet<string> = new Set(), isLan = false, messaging?: Messaging, allowResume = false, group?: GroupOptions, routes: readonly ReceiverRoutes[] = RECEIVER_ROUTES): ServeModel => {
   const isSending = (target: AgentTarget | null): boolean => target !== null && sending.has(sendKey(target))
-  const stateOfSession = (agent: string, session: string): RowState | undefined => sessionState(view, agent, session)
+  const stateOfSession = sessionStates(view)
   // A live connection hides its session's mailbox only on a route its record shows for the session's state now (#318).
   const offered = sidecarRoutes(routes, messaging?.sidecar === true)
   // A hold's route belongs to its own session, so it is left out here and added back for the one target that holds (decisionFor).
@@ -677,7 +687,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
       const baseMode = isManual ? 'none' : sendMode(ask.agent, ask.target)
       // The receiver's record picks the line; a route it has not shown live keeps the card on Copy, and the
       // delivery is left off it so the page has nothing to send to.
-      const askState = sessionState(view, ask.agent, ask.nativeSession ?? '')
+      const askState = stateOfSession(ask.agent, ask.nativeSession ?? '')
       const route = found === undefined ? undefined : decisionFor(found)
       const connection = route?.canSend === true ? found : undefined
       const mode = connection ? (connection.scope === 'mailbox' ? 'mailbox' : 'connected') : found ? 'none' : isContested || !allowResume && baseMode === 'send' ? 'open' : baseMode
@@ -749,7 +759,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
       const found = isLan ? undefined : reachable(row.agent, row.nativeSession, row.target, targets)
       const isContested = !isLan && found === undefined && (messaging?.connections.some(one => one.agent === (row.agent || 'claude') && one.session === row.nativeSession) ?? false)
       const baseMode = row.target === null ? (row.auto === null ? 'none' : row.agent === '' ? 'claude' : 'none') : sendMode(row.agent, row.target)
-      const state = sessionState(view, row.agent, row.nativeSession ?? '')
+      const state = stateOfSession(row.agent, row.nativeSession ?? '')
       const route = found === undefined ? undefined : decisionFor(found)
       const connection = route?.canSend === true ? found : undefined
       const mode = connection ? (connection.scope === 'mailbox' ? 'mailbox' : 'connected') : found ? 'none' : isContested || !allowResume && baseMode === 'send' ? 'open' : baseMode
@@ -993,6 +1003,49 @@ const lanApprovals = (value: unknown): void => {
     else record[name] = lanWords(one, LAN_KEYS.has(name))
   }
 }
+
+// The items of a model, in every list the page reads: each list once, a project's rows by group.
+const modelItems = (model: ServeModel): Record<string, unknown>[] =>
+  [...model.asks, ...model.hidden, ...model.reminder, ...model.older, ...model.idle, ...model.stopped, ...model.groups.flatMap(one => one.rows), ...model.turns, ...model.recent, ...(model.finished ?? [])] as unknown as Record<string, unknown>[]
+
+// A quick fingerprint of a text (two FNV-1a hashes of its UTF-16 units), by which the page tells changed notes from
+// the ones it holds. It decides no action, so it need not be SHA-256, which took tens of milliseconds an answer.
+const textFp = (text: string): string => {
+  let first = 0x811c9dc5
+  let second = 0x01000193 ^ text.length
+  for (let at = 0; at < text.length; at++) {
+    const unit = text.charCodeAt(at)
+    first = Math.imul(first ^ unit, 0x01000193)
+    second = Math.imul(second ^ unit, 0x5bd1e995)
+  }
+  return (first >>> 0).toString(16).padStart(8, '0') + (second >>> 0).toString(16).padStart(8, '0')
+}
+
+// The board's list as the page gets it (#2143): an item's notes are one line of LIST_ROOM characters, and the whole
+// notes come from /api/item when the item opens. `contextFp` changes with the notes, so the page asks again only then;
+// `isContextCut` says the line is not all of them. A task's notes can be hundreds of kilobytes, and one task's notes
+// were sent with each of its questions and its row on every answer.
+export const listModel = (model: ServeModel): ServeModel => {
+  const list: ServeModel = { ...model, asks: model.asks.map(one => ({ ...one })), hidden: model.hidden.map(one => ({ ...one })), reminder: model.reminder.map(one => ({ ...one })), older: model.older.map(one => ({ ...one })), idle: model.idle.map(one => ({ ...one })), stopped: model.stopped.map(one => ({ ...one })), groups: model.groups.map(group => ({ ...group, rows: group.rows.map(one => ({ ...one })) })), turns: model.turns.map(one => ({ ...one })), recent: model.recent.map(one => ({ ...one })), ...(model.finished === undefined ? {} : { finished: model.finished.map(one => ({ ...one })) }) }
+  for (const item of modelItems(list)) {
+    if (!('context' in item)) continue
+    const context = typeof item.context === 'string' ? item.context : ''
+    delete item.context
+    delete item.contextLine
+    if (context === '') continue
+    const { line } = clipLine(context, LIST_ROOM)
+    item.contextLine = line
+    if (line !== context) {
+      item.isContextCut = true
+      item.contextFp = textFp(context)
+    }
+  }
+  return list
+}
+
+// One item of the model by its key, whole, for /api/item: null when no item has that key.
+export const itemOf = (model: ServeModel, key: string): Record<string, unknown> | null =>
+  modelItems(model).find(one => one.key === key) ?? null
 
 // `asked`: with a reply, the question the page showed it under ('' for none). `fp`: the line's
 // fingerprint as the page drew it; a tick, an archive and a reply need it, hide and unhide do not.
@@ -2598,6 +2651,35 @@ const PAGE_SCRIPT = String.raw`
     add(box, add(el('summary'), el('span', 'short', short || whole), el('span', 'whole', whole)));
     return box;
   }
+  // An item's notes (#2143): the board's list carries one line of them. The first time the box is open the whole
+  // notes come from /api/item, once; they are kept for the item until they change (its contextFp).
+  var contexts = Object.create(null);
+  function wholeContext(item) {
+    var kept = contexts[item.key];
+    return item.context || (kept && kept.fp === item.contextFp && kept.text) || item.contextLine || '';
+  }
+  function contextBox(item, ref) {
+    var box = detailsBox(ref, 'clip context');
+    var whole = el('span', 'whole', wholeContext(item));
+    add(box, add(el('summary'), el('span', 'short', clean(item.contextLine || item.context)), whole));
+    if (item.context || !item.isContextCut) return box;
+    var key = item.key;
+    var load = function () {
+      var kept = contexts[key];
+
+      if (box.open !== true || kept && kept.fp === item.contextFp) return;
+      contexts[key] = { fp: item.contextFp, text: '' };
+      call('/api/item?key=' + encodeURIComponent(key), undefined, undefined, false, true).then(function (data) {
+        var text = data && data.ok && data.item && typeof data.item.context === 'string' ? data.item.context : '';
+        if (!text) { delete contexts[key]; return; }
+        contexts[key] = { fp: item.contextFp, text: text };
+        setText(whole, text);
+      }, function () { delete contexts[key]; });
+    };
+    box.addEventListener('toggle', load);
+    load();
+    return box;
+  }
   function agentMark(agent, label) {
     var first = String(agent || '').toLowerCase().split(/\s+/)[0];
     var aliases = ${JSON.stringify(AGENT_ALIASES)};
@@ -2890,7 +2972,7 @@ const PAGE_SCRIPT = String.raw`
   }
   function searchHaystack(ref) {
     var one = source(ref);
-    var chunks = [projectOf(ref), ref.project, one.project, one.title, one.task, one.text, one.note, one.context];
+    var chunks = [projectOf(ref), ref.project, one.project, one.title, one.task, one.text, one.note, one.context || one.contextLine];
     if (Array.isArray(one.steps)) one.steps.forEach(function (step) { chunks.push(step.text, step.note); });
     if (Array.isArray(one.questions)) one.questions.forEach(function (q) { chunks.push(q); });
     return foldSearchText(chunks.filter(Boolean).join(' '));
@@ -3145,7 +3227,7 @@ const PAGE_SCRIPT = String.raw`
     else {
       if (ask.note) add(detailHost, clipped(clean(ask.noteLine || ask.note), ask.note, 'note', 'note:' + key));
       var askTask = clean(String(ask.task || ''));
-      if (ask.context && (!ask.note || askTask && (pg.titleCounts && pg.titleCounts[askTask] || 0) > 1)) add(detailHost, clipped(clean(ask.contextLine || ask.context), ask.context, 'context', 'context:' + key));
+      if ((ask.context || ask.contextLine) && (!ask.note || askTask && (pg.titleCounts && pg.titleCounts[askTask] || 0) > 1)) add(detailHost, contextBox(ask, 'context:' + key));
     }
     if ((!isStuck || isCardRailSelected) && !isOlder && Array.isArray(ask.steps) && ask.steps.length) {
       add(detailHost, stepList(ask.steps, isCardRailSelected ? { key: ask.stepKey || key, steps: ask.steps, isOwn: ask.isOwn, nextFileLine: ask.nextFileLine, next: ask.next, tickFp: ask.stepTickFp || ask.tickFp } : { key: ask.stepKey || key, steps: ask.steps, isOwn: false, nextFileLine: null, next: null, tickFp: ask.stepTickFp || ask.tickFp }));
@@ -3415,7 +3497,7 @@ const PAGE_SCRIPT = String.raw`
     var isOpen = !isRailSelected && opened[ref.key] === true;
     var acts = el('div', 'acts');
     if (isTask) {
-      if (row.context) add(inner, clipped(clean(row.contextLine || row.context), row.context, 'context', 'context:' + key));
+      if (row.context || row.contextLine) add(inner, contextBox(row, 'context:' + key));
       if (row.pr) add(inner, el('p', 'context', row.pr));
       var completed = steps.filter(function (one) { return one.status === 'done' || one.status === 'cancelled'; });
       if (completed.length) add(inner, folded(plural('pgDoneSteps', completed.length), stepList(completed, row), 'done:' + key));
