@@ -4,10 +4,14 @@ import { boardAgents, boardItems, boardKey, boardLayout, boardScreen, boardText,
 import type { AnswerRoute } from '../hooks/board'
 import { codexEvent, codexLifecycleStep, isLifecycleStep, LIFECYCLE_STEPS, localAgentLifecycleStep, putCodexBlock } from '../hooks/codex'
 import { applyDigest, noteChatReply, settleChatReply } from '../hooks/digest'
+import { mailboxId } from '../hooks/hook-messages'
 import { answerAgentPrompt } from '../hooks/inbox'
+import { queueMessage } from '../hooks/messaging'
+import type { Connection } from '../hooks/messaging'
 import { applyTaskCreate, emptyMirror } from '../hooks/mirror'
 import { DARK, LIGHT } from '../hooks/palette'
 import { parseProgress } from '../hooks/parse'
+import { shownMessages } from '../hooks/queued-store'
 import { serveModel } from '../hooks/serve'
 import { emptyQuestions, observeQuestions, resolveQuestion } from '../hooks/questions'
 import type { QuestionLedger } from '../hooks/questions'
@@ -854,9 +858,9 @@ test('the terminal board counts equal the page counts', { timeoutMs: 30_000 }, (
 <!-- /auto session=cc33dd44 -->
 `
   const mixedView = buildView(parseProgress(mixed), [], null, NOW, 0, {}, s)
-  const messaging = {
-    messages: [{ id: 'm1', to: { agent: 'codex', session: 'aa11bb22', dir: '', label: 'demo' }, text: 'Yes', state: 'queued' as const, at: NOW - 1000, asked: 'Deploy now?', from: 'board' as const }],
-  }
+  const box = { id: mailboxId('codex', 'aa11bb22'), agent: 'codex', session: 'aa11bb22', surface: 'CLI', turn: 'session' as const, scope: 'mailbox' as const, expires: NOW + 3_600_000 }
+  const sent = queueMessage({ messages: [], mailboxes: [box] }, { id: 'SYNTHETIC-QUEUED-1', text: 'Yes', target: box.id, turn: 'session' }, 'board', box, NOW - 1000).state
+  const messaging = { connections: [] as Connection[], mailboxes: sent.mailboxes ?? [], messages: shownMessages(sent) }
   const mixedModel = serveModel(mixedView, [], s, new Set(), false, messaging, false, { now: NOW, repoOf: () => null, versions: { board: '', package: null }, unreadable: [] })
   const expected = {
     needs: mixedModel.view!.n - mixedModel.view!.needs.handled.length,
@@ -865,6 +869,7 @@ test('the terminal board counts equal the page counts', { timeoutMs: 30_000 }, (
     due: mixedModel.counts.due,
     today: mixedModel.counts.today,
   }
+  expect(expected.queued).toBe(1)
   const printText = boardText(mixedView, [], s, { width: 80, isColor: false, messaging })
   const watchScreen = boardScreen(mixedView, [], emptyBoardState, s, { width: 80, isColor: false, messaging })
   expect(parseBoardCounts(lineList(printText)[0] ?? '')).toEqual(expected)

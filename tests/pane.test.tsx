@@ -6,7 +6,7 @@ import type { Message, MessageState } from '../hooks/messaging'
 import { queuedMessagingOf } from '../hooks/queued-store'
 import { visiblePaneText } from './fixtures/pane-world'
 import { heavyProgress, KIT_NOW } from './kit/heavy-text'
-import { paneLines } from './kit/pane-lines.mjs'
+import { paneLines } from './kit/pane-lines'
 import { parseQuestions } from '../hooks/questions'
 import {
   ARCHIVE,

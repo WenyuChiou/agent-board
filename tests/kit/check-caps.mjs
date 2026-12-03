@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { makeWorld } from '../e2e/lib/world.mjs'
 import { run, runProcess } from '../e2e/lib/surfaces.mjs'
 import { heavyProgress } from './heavy-progress.mjs'
-import { paneLines } from './pane-lines.mjs'
+import { paneLines } from './pane-lines.ts'
 
 const installer = fileURLToPath(new URL('../../scripts/setup-agent.mjs', import.meta.url))
 const repoRoot = fileURLToPath(new URL('../..', import.meta.url))
