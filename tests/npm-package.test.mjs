@@ -994,6 +994,17 @@ test('the launcher\'s update reaches a Codex install whose record has no hostDir
   assert.deepEqual(filesUnder(other), [], 'nothing was written in the folder CODEX_HOME names')
 }))
 
+test('a Codex record whose config lies outside its recorded folder, home and data folder keeps the notice, and the launcher starts no setup', () => fixture(f => {
+  const codex = join(f.box, 'codex folder'), stale = join(f.box, 'stale codex')
+  const install = agedInstall(f, [{ agents: 'codex', args: ['--codex-dir', codex] }])
+  save(install.records.codex, `${JSON.stringify({ ...recordOf(install, 'codex'), config: join(stale, 'hooks.json') }, null, 2)}\n`)
+  const result = openOlder(f, install)
+  assertNotice(install, result)
+  const [command] = noticeCommands(result.stderr)
+  assert.equal(resolve(valueOf(argvOf(f, command), '--codex-dir') ?? ''), resolve(codex), result.stderr)
+  assert.equal(existsSync(stale), false, 'nothing was created where the other config points')
+}))
+
 test('the launcher\'s update reaches Codex and Grok installs in one data folder, each in the folder its own record names', () => fixture(f => {
   const codex = join(f.box, 'codex folder'), grok = join(f.box, 'grok folder')
   const install = agedInstall(f, [{ agents: 'codex,grok', args: ['--codex-dir', codex, '--grok-dir', grok] }])
@@ -1026,15 +1037,21 @@ test('an install the launcher\'s update cannot reach gets a notice whose setup c
 
 test('records made for two homes in one data folder keep the notice, and the launcher starts no setup', () => fixture(f => {
   const other = emptyFolder(join(f.box, 'another home'))
-  const install = agedInstall(f, [{ agents: 'cursor', args: ['--home', other] }, { agents: 'opencode' }])
+  const codex = join(f.box, 'codex folder'), opencode = join(f.home, 'opencode folder')
+  const install = agedInstall(f, [{ agents: 'codex', args: ['--home', other, '--codex-dir', codex] }, { agents: 'opencode', args: ['--opencode-dir', opencode] }])
   const result = openOlder(f, install)
   assertNotice(install, result)
   const commands = noticeCommands(result.stderr).map(command => argvOf(f, command))
   assert.equal(commands.length, 2, result.stderr)
   const byAgent = Object.fromEntries(commands.map(argv => [valueOf(argv, '--agent'), argv]))
-  assert.deepEqual(Object.keys(byAgent).sort(), ['cursor', 'opencode'], result.stderr)
-  assert.equal(resolve(valueOf(byAgent.cursor, '--home') ?? ''), resolve(other), result.stderr)
+  assert.deepEqual(Object.keys(byAgent).sort(), ['codex', 'opencode'], result.stderr)
+  // Each command names its own home and folder, and nothing of the other's.
+  assert.equal(resolve(valueOf(byAgent.codex, '--home') ?? ''), resolve(other), result.stderr)
+  assert.equal(resolve(valueOf(byAgent.codex, '--codex-dir') ?? ''), resolve(codex), result.stderr)
+  assert.equal(byAgent.codex.includes('--opencode-dir'), false, result.stderr)
   assert.equal(byAgent.opencode.includes('--home'), false, result.stderr)
+  assert.equal(resolve(valueOf(byAgent.opencode, '--opencode-dir') ?? ''), resolve(opencode), result.stderr)
+  assert.equal(byAgent.opencode.includes('--codex-dir'), false, result.stderr)
   for (const argv of commands) assert.equal(resolve(valueOf(argv, '--data-dir') ?? ''), resolve(install.root), result.stderr)
 }))
 

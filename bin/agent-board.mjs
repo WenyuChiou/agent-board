@@ -311,7 +311,7 @@ const installOf = (root, agent) => {
   // Codex, Grok, Cursor, Muse and Antigravity are reached in the home and folder their record names; OpenCode,
   // OpenClaw, DeepSeek and Hermes only in this home, as before (#1790, Later).
   const isThisHomeOnly = host?.tail !== undefined
-  const within = isThisHomeOnly ? [home, root] : [base, root, folder, configFolder]
+  const within = isThisHomeOnly ? [home, root] : [base, root, folder]
   const paths = [...files, ...(owned.config === undefined ? [] : [owned.config])]
   const isReachable = (isThisHomeOnly ? same(base, home) : !host || folder !== undefined)
     && paths.every(path => isFull(path) && within.some(one => one && inside(one, path)))
