@@ -816,16 +816,16 @@ const mailboxAccess = (directory: string, budget: number, storeBudget = budget, 
 export const mcpMailbox = (directory: string, budget = 1000) => mailboxAccess(directory, budget).call
 // Antigravity's turn log (#1396, D2; turnsOfLog in hooks/hook-messages.ts): one append-only file per conversation in the
 // messages folder, named by its mailbox id, so its name holds no session id. Its hooks append to it, each line one write on a
-// descriptor opened for append, which begins with one E byte (#1890); the running board only reads it. A turn start appends
-// `S <token>`; a Stop reads the log's size first and later appends `E <size> <at> <token>`, which ends the starts that begin
-// before that size. There is no lock, no record and no order file: a Stop that dies before its line leaves the turn open
-// until the next Stop, and one that dies after it is whole. Nothing is truncated or removed, since a rewrite would break
-// "the size only grows" and every size a Stop named; the board reads at most 16 MB of a log (about 100,000 turns of one
-// model call, up to about 450,000 calls in long turns), and over that it reads as unreadable, which holds every wake. A
-// file or folder in its place, or a read error, is unreadable too. Network folders are not supported.
+// descriptor opened for append and read from its own bytes only (#1890); the running board only reads it. A turn start
+// appends `S <token>`; a Stop reads the log's size first and later appends `E <size> <at> <token>`, which ends the starts
+// that begin before that size. There is no lock, no record and no order file: a Stop that dies before its line leaves the
+// turn open until the next Stop, and one that dies after it is whole. Nothing is truncated or removed, since a rewrite
+// would break "the size only grows" and every size a Stop named; the board reads at most 16 MB of a log (about 100,000
+// turns of one model call, up to about 470,000 calls in long turns), and over that it reads as unreadable, which holds
+// every wake. A file or folder in its place, or a read error, is unreadable too. Network folders are not supported.
 const turnLogFile = (directory: string, agent: string, session: string): string => join(resolve(directory), `${mailboxId(agent, session)}.turns.log`)
 const TURN_LOG_CAP = 16 * 1024 * 1024
-// No line this long is ever built: one sector, a conservative habit and not a documented bound (a write is at most 71 bytes).
+// No line this long is ever built: one sector, a conservative habit and not a documented bound (a write is at most 70 bytes).
 const TURN_LINE_MAX = 512
 const isCount = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0
 const isTurnToken = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f]{32}$/.test(value)
@@ -855,7 +855,7 @@ export const turnLogSize = (directory: string, agent: string, session: string): 
 // board makes. A log that is a link or has a second name is never written through: it is refused before it is opened, and the
 // opened file must be the one the folder names, with one name, before the write (codex_788), as the hook worker does.
 const appendTurnLine = (directory: string, agent: string, session: string, line: string): void => {
-  const bytes = Buffer.from('E' + line, 'latin1')
+  const bytes = Buffer.from(line, 'latin1')
   if (bytes.length > TURN_LINE_MAX) throw new Error('LINE_TOO_LONG')
   const folder = lstatSync(resolve(directory))
   if (!folder.isDirectory() || folder.isSymbolicLink()) throw new Error('BOARD_NOT_RUNNING')
@@ -884,7 +884,7 @@ const appendTurnLineTried = (directory: string, agent: string, session: string, 
 }
 // A turn start's line, appended by the board script when the hook worker handed on none; undefined when no try landed.
 export const appendTurnStart = (directory: string, agent: string, session: string): string | undefined =>
-  appendTurnLineTried(directory, agent, session, token => `\nS ${token}\n`)
+  appendTurnLineTried(directory, agent, session, token => `S ${token}\n`)
 // A Stop's line `E <size> <at> <token>`. `size` is the one the hook worker read first and could not append, or undefined when
 // no worker marked the Stop, and the log's size is read now. It is appended only if it is a whole number no larger than the
 // log's current size, with a missing log counting as 0; a size past the log is a fault or a forgery, and nothing is appended.

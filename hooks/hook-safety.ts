@@ -189,18 +189,19 @@ export const HERMES_PREFIX_SOURCE = String.raw`const hermesPrefix = text => {
 `
 
 // The turn log's lines and the one write that appends one (D2, #1396), as source the hook worker carries below. Each line is
-// one write on a descriptor opened with the append flag, with a newline on each side, so a cut line is cut apart from its
-// neighbours, and every write begins with one E byte (#1890): a line left without its final newline, whoever wrote it, is
-// then spoiled by whatever any writer appends next and never ended by it. The E and the end of the line before make a line
-// of their own that every reader ignores. A start is 37 bytes and a stop at most 71. The write's return is checked, since a
-// short one would leave a cut line, and no line over 512 bytes, one sector, is ever built. A log that is a link or has a second name is never written
-// through: it is refused before it is opened, and the opened file must be the one the folder names, with one name, before
-// the write (codex_788). It uses the worker's fs and randomUUID, and the multi-process append test builds it with its own.
+// one write on a descriptor opened with the append flag, and each write is read from its own bytes only (#1890;
+// turnsOfLog in hooks/hook-messages.ts). A start's write begins with its S, so one cut after any byte still reads as a
+// start; it ends with a newline and is 35 bytes. A stop's and an end mark's writes have a newline on each side, so they
+// stand apart from a line cut before them, and count once their text is whole. A stop is at most 70 bytes. The write's
+// return is checked, since a short one would leave a cut line, and no line over 512 bytes, one sector, is ever built. A
+// log that is a link or has a second name is never written through: it is refused before it is opened, and the opened file
+// must be the one the folder names, with one name, before the write (codex_788). It uses the worker's fs and randomUUID,
+// and the multi-process append test builds it with its own.
 export const TURN_LOG_SOURCE = `const turnToken = () => randomUUID().replace(/-/g, '')
 const isTurnToken = token => typeof token === 'string' && /^[0-9a-f]{32}$/.test(token)
 const startLine = token => {
   if (!isTurnToken(token)) throw Error('INVALID_TOKEN')
-  return '\\nS ' + token + '\\n'
+  return 'S ' + token + '\\n'
 }
 const stopLine = (size, at, token) => {
   if (!Number.isSafeInteger(size) || size < 0 || !Number.isSafeInteger(at) || at < 0 || !isTurnToken(token)) throw Error('INVALID_STOP')
@@ -211,7 +212,7 @@ const endMarkLine = (size, token) => {
   return '\\nER ' + size + ' ' + token + '\\n'
 }
 const appendTurnLine = (file, line) => {
-  const bytes = Buffer.from('E' + line, 'latin1')
+  const bytes = Buffer.from(line, 'latin1')
   if (bytes.length > 512) throw Error('LINE_TOO_LONG')
   let before
   try { before = fs.lstatSync(file, { bigint: true }) } catch (error) { if (error.code !== 'ENOENT') throw error }

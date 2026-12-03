@@ -135,13 +135,15 @@ export const stopWaitStep = (iter: number, hasLooked: boolean, now: number, hook
 export const WAKE_IDLE_MS = 10_000
 // Antigravity's own hooks keep one append-only turn log per conversation (#1396, D2): a turn-start hook appends the line
 // `S <token>`, a Stop hook reads the log's size as its first act and later appends `E <size> <at> <token>`, which ends every
-// start whose line begins before that size. Each line is one write: one E byte, then the line with a newline on each side.
-// A cut line is so cut apart from its neighbours, and one left without its final newline is spoiled by whatever is appended
-// next, whoever writes it, and never ended by it (#1890). A start sends its number, its place among the starts, with its take. The order comes from the hooks'
-// own sequence, not from any clock; a progress report says nothing of it, since a model may report waiting before its
-// turn ends. As its last act the Stop's worker appends the end mark `ER <size> <token>`, with the size and the token of its
-// own Stop line (#1890). A Stop's `at` only an older board reads, and that board ignores the end mark as it does every
-// other `E` line.
+// start that begins before that size. Each line is one write, and each write is read from its own bytes only (#1890):
+// nothing appended after it changes how it reads. A start's write begins with its S, and no other write holds that letter,
+// so one that put even its first byte in the log is one start, at that byte. A Stop's write, and an end mark's, begins with
+// a newline and counts once its text is whole through its token, with or without the newline after it; a cut one never
+// becomes whole, since no write begins with a character that could continue it. A start sends its number, its place among
+// the starts, with its take. The order comes from the hooks' own sequence, not from any clock; a progress report says
+// nothing of it, since a model may report waiting before its turn ends. As its last act the Stop's worker appends the end
+// mark `ER <size> <token>`, with the size and the token of its own Stop line (#1890). A Stop's `at` only an older board
+// reads, and that board ignores the end mark as it does every other `E` line.
 // `stops` is every stop line, in the order they landed: where it begins, and whether an end mark with its token follows it.
 export type StopLine = { line: number; isReturned: boolean }
 export type TurnOrder = { started: number; stopped: number; stops: readonly StopLine[] }
@@ -151,37 +153,42 @@ export type TurnLog = TurnOrder & { size: number }
 // The log as the running board reads it now; undefined when there is none or it cannot be read, which holds a wake. `idle` is
 // how long the wait after that log's Stops has run on the board's clock (idleOfStop); without it no wake is due.
 export type TurnsOfSession = (agent: string, session: string) => (TurnLog & { idle?: number }) | undefined
-// A stop line is whole only when it matches this and its newline came, and an end mark likewise; any other line that begins
-// with E is ignored.
-const STOP_LINE = /^E (\d{1,16}) (\d{1,16}) ([0-9a-f]{32})$/
-const RETURN_LINE = /^ER \d{1,16} ([0-9a-f]{32})$/
-const START_LINE = /^S ([0-9a-f]{32})$/
-// Each line of the text, with the offset of the newline before it (its write's leading newline, just after the write's E
-// byte) and whether its own newline came. The text is read as latin1, so a character index is a byte offset. The last
-// piece, after the final newline, is an unterminated tail. Between two whole writes is a line of that one E byte, or a
-// blank one where an earlier release's write began without it.
-const forEachLine = (text: string, each: (line: string, offset: number, isWhole: boolean) => boolean | void): void => {
+// A stop and an end mark at the start of a line, whole once their text is: the token has a fixed length, and what follows
+// it does not matter. Any other line that begins with E is ignored.
+const STOP_LINE = /^E (\d{1,16}) (\d{1,16}) ([0-9a-f]{32})/
+const RETURN_LINE = /^ER \d{1,16} ([0-9a-f]{32})/
+// Each line of the text, with the index of its first character; the last one is what follows the final newline. The text
+// is read as latin1, so a character index is a byte offset.
+const forEachLine = (text: string, each: (line: string, from: number) => void): void => {
   for (let from = 0; ;) {
-    const end = text.indexOf('\n', from), isWhole = end >= 0
-    if (each(text.slice(from, isWhole ? end : text.length), Math.max(0, from - 1), isWhole) === true || !isWhole) return
+    const end = text.indexOf('\n', from)
+    each(text.slice(from, end < 0 ? text.length : end), from)
+    if (end < 0) return
     from = end + 1
   }
 }
-// The turn log as one pure read. A start is any non-blank line that does not begin with E: a whole one, a cut one, garbage or
-// an unterminated tail, so anything unknown holds a wake. A stop is a whole line of the grammar whose size is at most its own
-// offset, since the size is read before the line is appended and the log only grows; a line that names a size past itself
-// is a forgery or a fault and is ignored, like every other line that begins with E. `stopped` counts the starts that begin
-// before the largest size any stop named. An end mark counts for the earlier stop lines with its token, so one whose
-// worker's line never landed counts for none.
+// Where the starts of a log begin, in order: one at each S. A line with no S that is not blank and does not begin with E is
+// unknown bytes and one start too, from the newline before it, so anything unknown holds a wake.
+const startsOfLog = (text: string): number[] => {
+  const starts: number[] = []
+  forEachLine(text, (line, from) => {
+    let at = line.indexOf('S')
+    if (at < 0 && line !== '' && !line.startsWith('E')) starts.push(Math.max(0, from - 1))
+    for (; at >= 0; at = line.indexOf('S', at + 1)) starts.push(from + at)
+  })
+  return starts
+}
+// The turn log as one pure read. A stop's size is at most its own offset, that of the newline its write begins with, since
+// the size is read before the line is appended and the log only grows; a line that names a size past itself is a forgery or
+// a fault and is ignored. `stopped` counts the starts that begin before the largest size any stop named. An end mark counts
+// for the earlier stop lines with its token, so one whose worker's line never landed counts for none.
 export const turnsOfLog = (text: string): TurnLog => {
-  let started = 0, largest = 0
-  const offsets: number[] = [], stops: StopLine[] = []
+  let largest = 0
+  const stops: StopLine[] = []
   // By token, the stop lines still without an end mark.
   const unmarked = new Map<string, StopLine[]>()
-  forEachLine(text, (line, offset, isWhole) => {
-    if (line === '') return
-    if (!line.startsWith('E')) { started += 1; offsets.push(offset); return }
-    if (!isWhole) return
+  forEachLine(text, (line, from) => {
+    const offset = Math.max(0, from - 1)
     const mark = RETURN_LINE.exec(line)
     if (mark !== null) {
       for (const stop of unmarked.get(mark[1]!) ?? []) stop.isReturned = true
@@ -197,7 +204,8 @@ export const turnsOfLog = (text: string): TurnLog => {
     stops.push(stop)
     if (same === undefined) unmarked.set(found[3]!, [stop]); else same.push(stop)
   })
-  return { started, stopped: offsets.filter(offset => offset < largest).length, stops, size: text.length }
+  const starts = startsOfLog(text)
+  return { started: starts.length, stopped: starts.filter(at => at < largest).length, stops, size: text.length }
 }
 // The board's record of a conversation's stop lines (#1890), on its own monotonic clock and never a wall clock: for each,
 // by where it begins, the clock at which its worker can no longer be running. That is the first poll that read its end
@@ -219,15 +227,10 @@ export const idleOfStop = (sight: StopSight | undefined, turns: TurnLog, clock: 
   for (const at of sight.values()) settled = Math.max(settled, at)
   return clock - settled
 }
-// The place of the start line `S <token>` among the starts, counted as turnsOfLog counts them; undefined when it is not there.
+// The place of the start `S <token>` among the starts, counted as turnsOfLog counts them; undefined when it is not there.
 export const startOrdinal = (text: string, token: string): number | undefined => {
-  let count = 0, found: number | undefined
-  forEachLine(text, line => {
-    if (line === '' || line.startsWith('E')) return
-    count += 1
-    if (START_LINE.exec(line)?.[1] === token) { found = count; return true }
-  })
-  return found
+  const index = startsOfLog(text).findIndex(at => text.startsWith(`S ${token}`, at))
+  return index < 0 ? undefined : index + 1
 }
 // The board keeps the highest number a take sent, so a turn whose file write failed still reads as started.
 export const markBusy = (state: MessageState, agent: string, session: string, seq: number): MessageState => {

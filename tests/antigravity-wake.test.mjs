@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import fs, { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, rmdirSync, statSync, truncateSync, writeFileSync } from 'node:fs'
 import { registerHooks, syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -19,8 +19,8 @@ registerHooks({ resolve(specifier, context, next) {
 } })
 const { createMessaging, readQueuedMessaging, readTurnLog, startSeq, appendTurnStop } = await import('../scripts/board-messaging.ts')
 const { RECEIVER_ROUTES } = await import('../hooks/receiver-routes.ts')
-const { mailboxId, SIDECAR_ALIVE_MS, WAKE_IDLE_MS, turnsOfLog } = await import('../hooks/hook-messages.ts')
-const { HOOK_TIMEOUTS } = await import('../hooks/hook-safety.ts')
+const { mailboxId, SIDECAR_ALIVE_MS, WAKE_IDLE_MS, startOrdinal, turnsOfLog } = await import('../hooks/hook-messages.ts')
+const { HOOK_TIMEOUTS, TURN_LOG_SOURCE } = await import('../hooks/hook-safety.ts')
 const { sha256 } = await import('../hooks/sha256.ts')
 const { ANTIGRAVITY_POLL_MS } = await import('../hooks/antigravity-sidecar.ts')
 const { serveModel, servePage } = await import('../hooks/serve.ts')
@@ -36,11 +36,11 @@ const IDE = 'IDE', TUI = 'agy TUI'
 const APP = '0b6d6e0e-6f43-4c0b-9a58-3f1a7e3a1c11', APP_2 = '2d8f8a2a-8165-4e2d-9c7a-5a3c9a5c3e33', TERMINAL = '1c7e7f1f-7054-4d1c-8b69-4f2b8f4b2d22'
 const T = Date.UTC(2026, 10, 16, 12)
 const TOKEN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/
-// A write to the turn log is one E byte, then a line whole with a newline on each side (D2, #1396; #1890): a start is 37
-// bytes, a Stop at most 71.
-const START_LINE = /^E\nS [0-9a-f]{32}\n$/
+// A turn start's write is the line `S <token>` with its newline, 35 bytes, and its first byte is the S; a Stop's write, and
+// an end mark's, is the line with a newline on each side (D2, #1396; #1890).
+const START_LINE = /^S [0-9a-f]{32}\n$/
 // A Stop's line and the end mark its worker appends as its last act (#1890).
-const STOP_LINES = /^E\nE \d+ \d+ [0-9a-f]{32}\nE\nER \d+ [0-9a-f]{32}\n$/
+const STOP_LINES = /^\nE \d+ \d+ [0-9a-f]{32}\n\nER \d+ [0-9a-f]{32}\n$/
 // Every Stop line of the log, as the board reads them once each has its end mark.
 const stopsOf = text => [...text.matchAll(/\nE (?=\d)/g)].map(found => ({ line: found.index, isReturned: true }))
 
@@ -90,13 +90,13 @@ const world = (reports = { [APP]: T - 20_000, [APP_2]: T - 20_000, [TERMINAL]: T
   const token = () => (made += 1).toString(16).padStart(32, '0')
   const append = (session, line) => appendFileSync(log(session), line, 'latin1')
   // A start's line, appended whole; it answers the start's number.
-  const appendStart = session => { append(session, `E\nS ${token()}\n`); return startsIn(session) }
+  const appendStart = session => { append(session, `S ${token()}\n`); return startsIn(session) }
   // The turn-start hook: its start line (unless it cannot be appended: the take still carries the count plus one), its row
   // write (unless the event repeats the row's last one, which is not written again), then its take (unless it never reaches
   // the board), with the claim name a hook gives it when one is passed. `seq` names a line the hook appended already.
   const enroll = (session, surface, now, ref, { isAppendLost = false, isRowKept = false, isTakeLost = false, seq: given } = {}) => {
     const before = startsIn(session)
-    if (given === undefined && !isAppendLost) append(session, `E\nS ${token()}\n`)
+    if (given === undefined && !isAppendLost) append(session, `S ${token()}\n`)
     const seq = given ?? before + 1
     if (!isRowKept) write(session, now)
     if (isTakeLost) return null
@@ -116,14 +116,14 @@ const world = (reports = { [APP]: T - 20_000, [APP_2]: T - 20_000, [TERMINAL]: T
     return [...lines.matchAll(new RegExp(`^E ${size} \\d+ ([0-9a-f]{32})$`, 'gm'))].map(found => found[1]).find(one => !lines.includes(`\nER ${size} ${one}\n`)) ?? token()
   }
   // The end mark a Stop's worker appends as its last act (#1890): the size and the token of its own Stop line.
-  const markEnd = (session, size, own = unmarked(session, size)) => append(session, `E\nER ${size} ${own}\n`)
+  const markEnd = (session, size, own = unmarked(session, size)) => append(session, `\nER ${size} ${own}\n`)
   // A turn's Stop hook at `at`: it reads the log's size as its first act (`size` passes one read earlier), appends its one
   // line `E <size> <at> <token>`, which ends every start that begins before that size, and writes its row as waiting; its
   // call follows at once unless it is late (`stopCall` then sends it), and its end mark comes last unless it is lost. It
   // answers the size the line names.
   const stop = (session, at, isCallLate = false, { size, isMarkLost = false } = {}) => {
     const read = size ?? sizeOf(session)
-    append(session, `E\nE ${read} ${at} ${token()}\n`)
+    append(session, `\nE ${read} ${at} ${token()}\n`)
     reports[session] = at
     write(session, at)
     if (!isCallLate) stopCall(session, at)
@@ -532,14 +532,14 @@ test('a Stop that read the log\'s size before the next turn\'s take does not end
   // The turn's start line is in the log, and a Stop hook reads the log's size as its first act, before its input.
   w.enroll(APP, IDE, T - 40_000)
   const size = w.sizeOf(APP)
-  assert.equal(size, 37)
+  assert.equal(size, 35)
   // The next turn starts while that Stop is still working: its line cannot be appended, and its take sends the count plus one.
   delete w.reports[APP]
   assert.equal(w.enroll(APP, IDE, T - 30_000, undefined, { isAppendLost: true }), null)
   assert.equal(w.hub.snapshot(T - 30_000).mailboxes[0].busySeq, 2)
   // The Stop appends its line with the size it read first, then the model reports waiting and a message is sent.
   w.stop(APP, T - 20_000, false, { size })
-  assert.match(w.text(APP).slice(37), STOP_LINES)
+  assert.match(w.text(APP).slice(35), STOP_LINES)
   assert.deepEqual(turnsOfLog(w.text(APP)), { started: 1, stopped: 1, stops: stopsOf(w.text(APP)), size: w.sizeOf(APP) })
   w.poll(T)
   assert.equal(w.send(APP, 'm-786', T).line, 'now')
@@ -563,12 +563,12 @@ test('a start appended after a Stop read the log\'s size stays open and holds th
   // The next turn's line lands after the Stop read the size and before its line: it begins at or after that size.
   w.enroll(APP, IDE, T - 25_000)
   w.stop(APP, T - 20_000, false, { size })
-  assert.equal(w.text(APP).lastIndexOf('\nS ') >= size, true)
+  assert.equal(w.text(APP).lastIndexOf('S ') >= size, true)
   assert.deepEqual(turnsOfLog(w.text(APP)), { started: 2, stopped: 1, stops: stopsOf(w.text(APP)), size: w.sizeOf(APP) })
   w.poll(T)
   assert.equal(w.send(APP, 'm-open', T).line, 'now')
   assert.deepEqual(w.poll(T + 60_000), { wakes: [] })
-  // That turn's own Stop reads the log's size after both lines, and the wake follows it by 1 s.
+  // That turn's own Stop reads the log's size after both lines, and the wake follows it by 10 s.
   w.stopSeen(APP, T + 61_000)
   assert.deepEqual(w.poll(T + 61_000 + WAKE_IDLE_MS - 1), { wakes: [] })
   assert.deepEqual(w.poll(T + 61_000 + WAKE_IDLE_MS).wakes.map(one => one.id), ['m-open'])
@@ -606,11 +606,11 @@ test('a Stop ends every start that begins before the size it read, in one append
   w.enroll(APP, IDE, T - 40_000)
   w.enroll(APP, IDE, T - 39_000)
   const before = w.text(APP)
-  assert.equal(before.length, 74)
+  assert.equal(before.length, 70)
   w.stop(APP, T - 20_000)
   const added = w.text(APP).slice(before.length)
   assert.equal(w.text(APP).startsWith(before), true)
-  assert.equal(added.startsWith(`E\nE 74 ${T - 20_000} `), true)
+  assert.equal(added.startsWith(`\nE 70 ${T - 20_000} `), true)
   assert.match(added, STOP_LINES)
   assert.deepEqual(turnsOfLog(w.text(APP)), { started: 2, stopped: 2, stops: stopsOf(w.text(APP)), size: w.sizeOf(APP) })
   // The standing edge: a next turn whose line landed before the size was read is ended by that Stop too.
@@ -870,7 +870,7 @@ test('two hooks of one conversation with no lock get increasing turn numbers', a
       assert.ok(seen.every((turns, index) => index === 0 || turns.started > seen[index - 1].started), JSON.stringify(seen))
     }
     // Sixteen whole start lines, each token once, and no lock or temporary file beside the log.
-    const lines = readFileSync(file, 'latin1').split('\n').filter(line => line !== '' && line !== 'E')
+    const lines = readFileSync(file, 'latin1').split('\n').filter(line => line !== '')
     assert.equal(lines.length, 2 * COUNT)
     assert.ok(lines.every(line => /^S [0-9a-f]{32}$/.test(line)), lines.join(' '))
     assert.equal(new Set(lines).size, 2 * COUNT)
@@ -898,7 +898,7 @@ const mark = process.env.AGENT_BOARD_TURN_MARK
 if (process.env.AGY_LOG_SEEN) writeFileSync(process.env.AGY_LOG_SEEN, readFileSync(JSON.parse(mark).file, 'latin1'))
 // The Stop line a board script appends for a worker that could not, with the token that worker handed on; with 'other', the
 // line another worker with the same size appends while this one runs.
-if (process.env.AGY_APPEND) appendFileSync(JSON.parse(mark).file, 'E\\nE ' + JSON.parse(mark).size + ' 5 ' + (process.env.AGY_APPEND === 'other' ? 'a'.repeat(32) : JSON.parse(mark).id) + '\\n')
+if (process.env.AGY_APPEND) appendFileSync(JSON.parse(mark).file, '\\nE ' + JSON.parse(mark).size + ' 5 ' + (process.env.AGY_APPEND === 'other' ? 'a'.repeat(32) : JSON.parse(mark).id) + '\\n')
 // Runs until the test writes the file it names, at most 15 s, so a test that stops the worker can end this script too.
 if (process.env.AGY_HOLD) {
   writeFileSync(process.env.AGY_HOLD + '.pid', String(process.pid))
@@ -946,13 +946,13 @@ const workerHome = async () => {
   writeFileSync(refuse, `const fs = require('node:fs'), open = fs.openSync
 fs.openSync = (target, flags, ...rest) => { if (String(target).endsWith('.turns.log') && flags === 'a') throw Object.assign(new Error('EPERM'), { code: 'EPERM' }); return open(target, flags, ...rest) }
 `)
-  // A preload under which the worker's write of a turn-log line with this beginning fails every time, or is cut: after 10
-  // bytes, or, for 'newline', just before its final newline. The one E every write begins with is not part of the line.
+  // A preload under which the worker's write to the turn log with this beginning fails every time, or is cut: after 10
+  // bytes, or, for 'newline', just before its final newline.
   const faulty = (name, beginning, cut) => {
     const preload = join(home, `${name}.cjs`)
     writeFileSync(preload, `const fs = require('node:fs'), write = fs.writeSync
 fs.writeSync = (fd, data, ...rest) => {
-  if (!Buffer.isBuffer(data) || !data.toString('latin1').replace(/^E(?=\\n)/, '').startsWith(${JSON.stringify(beginning)})) return write(fd, data, ...rest)
+  if (!Buffer.isBuffer(data) || !data.toString('latin1').startsWith(${JSON.stringify(beginning)})) return write(fd, data, ...rest)
   ${cut ? `return write(fd, data, 0, ${cut === 'newline' ? 'data.length - 1' : 10})` : "throw Object.assign(new Error('EIO'), { code: 'EIO' })"}
 }
 `)
@@ -1003,7 +1003,7 @@ test('the hook worker appends an Antigravity turn\'s start before the board scri
     assert.equal(existsSync(h.messages), false)
     mkdirSync(h.messages, { recursive: true })
     // A board script that never ends is stopped at the worker's deadline and its event is queued; the turn's line is there:
-    // 37 bytes, whole, named by a random token and no date.
+    // 35 bytes, whole, named by a random token and no date.
     h.hook('PreInvocation', { AGY_SLOW: '1' }, { deadline: Date.now() + 1500 })
     assert.match(h.text(), START_LINE)
     assert.equal(readdirSync(join(h.root, 'pending')).filter(name => name.endsWith('.json')).length, 1)
@@ -1014,7 +1014,7 @@ test('the hook worker appends an Antigravity turn\'s start before the board scri
 let isDone = false
 fs.lstatSync = (target, ...rest) => {
   const found = look(target, ...rest)
-  if (!isDone && String(target).endsWith('.turns.log')) { isDone = true; fs.appendFileSync(target, 'E\\nS ' + 'e'.repeat(32) + '\\n') }
+  if (!isDone && String(target).endsWith('.turns.log')) { isDone = true; fs.appendFileSync(target, 'S ' + 'e'.repeat(32) + '\\n') }
   return found
 }
 `)
@@ -1024,8 +1024,8 @@ fs.lstatSync = (target, ...rest) => {
     assert.equal(stopped.file, h.file)
     assert.equal(stopped.mark, 'stop')
     assert.match(stopped.token, /^[0-9a-f]{32}$/)
-    const [, b, at, token] = /\nE (\d+) (\d+) ([0-9a-f]{32})\nE\nER 37 \3\n$/.exec(h.text())
-    assert.equal(Number(b), 37)
+    const [, b, at, token] = /\nE (\d+) (\d+) ([0-9a-f]{32})\n\nER 35 \3\n$/.exec(h.text())
+    assert.equal(Number(b), 35)
     assert.ok(Number(at) >= before && Number(at) <= Date.now(), at)
     assert.equal(token, stopped.token)
     assert.deepEqual(turnsOfLog(h.text()), { started: 2, stopped: 1, stops: stopsOf(h.text()), size: h.text().length })
@@ -1059,7 +1059,7 @@ test('the board script takes the start the hook worker appended and does not app
     mkdirSync(b.messages, { recursive: true })
     const one = 'a'.repeat(32), two = 'b'.repeat(32)
     // Turn one has started and stopped; the worker appended turn two's line, so the board script counts the turn once.
-    writeFileSync(b.file, `E\nS ${one}\nE\nE 37 5 ${'c'.repeat(32)}\nE\nS ${two}\n`)
+    writeFileSync(b.file, `S ${one}\n\nE 35 5 ${'c'.repeat(32)}\nS ${two}\n`)
     const kept = b.text()
     assert.equal(startSeq(b.messages, 'antigravity', APP, one), 1)
     assert.equal(startSeq(b.messages, 'antigravity', APP, two), 2)
@@ -1091,7 +1091,7 @@ test('a Stop whose worker cannot append hands the size it read to the board scri
     assert.match(handed.id, /^[0-9a-f]{32}$/)
     assert.equal(h.text().length, size)
     // The next turn's start lands after the worker's read; the board script appends the size it was handed, so that start stays open.
-    appendFileSync(h.file, `E\nS ${'f'.repeat(32)}\n`)
+    appendFileSync(h.file, `S ${'f'.repeat(32)}\n`)
     assert.deepEqual(await boardRun(h.home, 'stop', 'Stop', JSON.stringify(handed)), [{ started: 2, stopped: 1 }])
     assert.match(h.text(), new RegExp(`\\nE ${size} \\d+ ${handed.id}\\n$`))
   } finally { h.close() }
@@ -1134,21 +1134,21 @@ test('a Stop size larger than the log is never appended, and a stop line that na
   const b = await boardHome()
   try {
     mkdirSync(b.messages, { recursive: true })
-    writeFileSync(b.file, `E\nS ${'a'.repeat(32)}\n`)
+    writeFileSync(b.file, `S ${'a'.repeat(32)}\n`)
     // A size handed on counts only when it is a whole number no larger than the log: nothing is appended otherwise.
-    for (const size of [10_000, 38, -1, 1.5, '37', null, Number.NaN]) {
+    for (const size of [10_000, 36, -1, 1.5, '35', null, Number.NaN]) {
       assert.equal(appendTurnStop(b.messages, 'antigravity', APP, size), false, String(size))
-      assert.equal(b.text().length, 37)
+      assert.equal(b.text().length, 35)
     }
     assert.deepEqual(await b.run('a', 'Stop', JSON.stringify({ file: b.file, mark: 'stop', size: 10_000 })), [{ started: 1, stopped: 0 }])
-    assert.equal(b.text().length, 37)
+    assert.equal(b.text().length, 35)
     // A hand-on that names this log and its Stop but no usable size reads as none: the board script appends nothing, and does
     // not read the size itself, which would come after the worker's first read (codex_788).
-    for (const [index, size] of [-1, 1.5, '37', null, undefined, {}].entries()) {
+    for (const [index, size] of [-1, 1.5, '35', null, undefined, {}].entries()) {
       assert.deepEqual(await b.run(`m${index}`, 'Stop', JSON.stringify({ file: b.file, mark: 'stop', size })), [{ started: 1, stopped: 0 }], String(size))
-      assert.equal(b.text().length, 37)
+      assert.equal(b.text().length, 35)
     }
-    assert.equal(appendTurnStop(b.messages, 'antigravity', APP, 37), true)
+    assert.equal(appendTurnStop(b.messages, 'antigravity', APP, 35), true)
     assert.deepEqual(turnsOfLog(b.text()).stopped, 1)
   } finally { b.close() }
   // A line in the log that names a size past its own place is a forgery or a fault: it is ignored, and holds the wake.
@@ -1235,8 +1235,9 @@ test('a cut or unknown line in the turn log holds the wake until the next Stop, 
   w.append(APP, tail)
   assert.deepEqual(turnsOfLog(w.text(APP)), { ...turnsOfLog(whole), size: whole.length + tail.length })
   assert.equal(w.poll(T + 1000).wakes[0]?.id, 'm-cut')
-  // A cut start, NUL bytes and an unterminated tail each read as a start, so each holds the wake.
-  for (const [index, line] of ['\nS 0123', '\n\0\0\0\n', '\nxyz'].entries()) {
+  // A cut start, which is its own first bytes (the S alone, or a part of its token), NUL bytes and an unterminated tail
+  // each read as a start, so each holds the wake.
+  for (const [index, line] of ['S', 'S 0123', '\n\0\0\0\n', '\nxyz'].entries()) {
     w.append(APP, line)
     assert.equal(turnsOfLog(w.text(APP)).started, 2 + index, JSON.stringify(line))
     assert.deepEqual(w.poll(T + 2000 + index), { wakes: [] }, JSON.stringify(line))
@@ -1268,7 +1269,7 @@ test('after an upgrade the old order file and start records are not read, and th
   w.hub.act('mailbox-accept', { agent: 'antigravity', session: APP, id: handed.id, nonce: handed.nonce }, T + 2100)
   w.send(APP, 'm-new', T + 2500)
   assert.deepEqual(w.poll(T + 5000), { wakes: [] })
-  // One turn's Stop in the log, and the wake follows it by 1 s.
+  // One turn's Stop in the log, and the wake follows it by 10 s.
   w.stopSeen(APP, T + 6000)
   assert.deepEqual(w.poll(T + 6000 + WAKE_IDLE_MS - 1), { wakes: [] })
   assert.deepEqual(w.poll(T + 6000 + WAKE_IDLE_MS).wakes.map(one => one.id), ['m-new'])
@@ -1344,9 +1345,9 @@ test('the hook worker writes its end mark as its last act, and one the host stop
     const during = join(h.home, 'during.txt')
     h.hook('Stop', { AGY_LOG_SEEN: during })
     const seen = readFileSync(during, 'latin1')
-    const [, own] = /\nE 37 \d+ ([0-9a-f]{32})\n$/.exec(seen)
+    const [, own] = /\nE 35 \d+ ([0-9a-f]{32})\n$/.exec(seen)
     assert.equal(h.text().startsWith(seen), true)
-    assert.equal(h.text().slice(seen.length), `E\nER 37 ${own}\n`)
+    assert.equal(h.text().slice(seen.length), `\nER 35 ${own}\n`)
     // A host stops the worker while its board script still runs: the Stop's line is there, and no mark.
     h.hook('PreInvocation')
     const size = h.text().length, release = join(h.home, 'release')
@@ -1359,7 +1360,7 @@ test('the hook worker writes its end mark as its last act, and one the host stop
     }
     const pid = Number(readFileSync(`${release}.pid`, 'utf8'))
     await until(() => !isAlive(pid))
-    assert.match(h.text().slice(size), new RegExp(`^E\\nE ${size} \\d+ [0-9a-f]{32}\\n$`))
+    assert.match(h.text().slice(size), new RegExp(`^\\nE ${size} \\d+ [0-9a-f]{32}\\n$`))
     assert.equal(turnsOfLog(h.text()).stops.at(-1)?.isReturned, false)
   } finally { h.close() }
 })
@@ -1375,7 +1376,7 @@ test('a Stop worker at its own deadline stops its board script and queues the ev
     const found = join(h.home, 'at-mark.json'), watch = join(h.home, 'watch.cjs')
     writeFileSync(watch, `const fs = require('node:fs'), write = fs.writeSync
 fs.writeSync = (fd, data, ...rest) => {
-  if (Buffer.isBuffer(data) && data.toString('latin1').startsWith('E\\nER ')) {
+  if (Buffer.isBuffer(data) && data.toString('latin1').startsWith('\\nER ')) {
     let queued = 0, isScriptAlive = true
     try { queued = fs.readdirSync(${JSON.stringify(join(h.root, 'pending'))}).filter(name => name.endsWith('.json')).length } catch {}
     try { process.kill(Number(fs.readFileSync(${JSON.stringify(`${release}.pid`)}, 'utf8')), 0) } catch (error) { isScriptAlive = error.code !== 'ESRCH' }
@@ -1387,7 +1388,7 @@ fs.writeSync = (fd, data, ...rest) => {
     // No host stops it: the worker's own deadline, 2 s after it started, does.
     h.hook('Stop', { AGY_HOLD: release }, { nodeArgs: ['--require', watch] })
     assert.deepEqual(JSON.parse(readFileSync(found, 'utf8')), { queued: 1, isScriptAlive: false })
-    assert.match(h.text().slice(37), /^E\nE 37 \d+ ([0-9a-f]{32})\nE\nER 37 \1\n$/)
+    assert.match(h.text().slice(35), /^\nE 35 \d+ ([0-9a-f]{32})\n\nER 35 \1\n$/)
     assert.equal(turnsOfLog(h.text()).stops.at(-1)?.isReturned, true)
   } finally {
     writeFileSync(release, '')
@@ -1412,7 +1413,7 @@ test('an end mark that is cut short or cannot be written counts as no mark and h
   await using(w => {
     running(w)
     const size = w.stop(APP, T - 20_000, false, { isMarkLost: true })
-    w.append(APP, `E\nER ${size} 0a1E\nER ${size} 0a1E\nER ${size} 0a1`)
+    w.append(APP, `\nER ${size} 0a1\nER ${size} 0a1\nER ${size} 0a1`)
     w.poll(T)
     w.send(APP, 'm', T)
     assert.deepEqual(ids(w.poll(T + NO_MARK - 1)), [])
@@ -1427,20 +1428,20 @@ test('a Stop line the board script appended is timed by the worker\'s end mark, 
     // The worker cannot append its Stop line; the board script (the stand-in) appends it, and the worker's mark follows.
     h.hook('PreInvocation')
     h.hook('Stop', { AGY_APPEND: '1' }, { nodeArgs: ['--require', h.faulty('line', '\nE ', false)] })
-    assert.deepEqual(turnsOfLog(h.text()).stops, [{ line: 38, isReturned: true }])
+    assert.deepEqual(turnsOfLog(h.text()).stops, [{ line: 35, isReturned: true }])
     // A worker that cannot append its mark either leaves the board script's line alone.
     rmSync(h.file)
     h.hook('PreInvocation')
     h.hook('Stop', { AGY_APPEND: '1' }, { nodeArgs: ['--require', h.faulty('both', '\nE', false)] })
-    assert.deepEqual(turnsOfLog(h.text()).stops, [{ line: 38, isReturned: false }])
+    assert.deepEqual(turnsOfLog(h.text()).stops, [{ line: 35, isReturned: false }])
     // Antigravity's real board script appends the line with the token the worker handed it, so that worker's mark is its own.
     rmSync(h.file)
     h.hook('PreInvocation')
     const own = 'c'.repeat(32)
-    await boardRun(h.home, 'stop', 'Stop', JSON.stringify({ file: h.file, mark: 'stop', size: 37, id: own }))
-    assert.match(h.text().slice(37), new RegExp(`^E\\nE 37 \\d+ ${own}\\n$`))
-    appendFileSync(h.file, `E\nER 37 ${own}\n`)
-    assert.deepEqual(turnsOfLog(h.text()).stops, [{ line: 38, isReturned: true }])
+    await boardRun(h.home, 'stop', 'Stop', JSON.stringify({ file: h.file, mark: 'stop', size: 35, id: own }))
+    assert.match(h.text().slice(35), new RegExp(`^\\nE 35 \\d+ ${own}\\n$`))
+    appendFileSync(h.file, `\nER 35 ${own}\n`)
+    assert.deepEqual(turnsOfLog(h.text()).stops, [{ line: 35, isReturned: true }])
   } finally { h.close() }
   for (const [isMarkLost, wait] of [[false, IDLE], [true, NO_MARK]]) await using(w => {
     running(w)
@@ -1563,8 +1564,8 @@ test('the end mark of a Stop worker whose own line never landed does not mark th
     // This worker can append no Stop line and its board script appends none for it; another worker's line for the same size
     // lands while it runs (the stand-in writes it), then this worker writes its mark.
     h.hook('Stop', { AGY_APPEND: 'other' }, { nodeArgs: ['--require', h.faulty('line', '\nE ', false)] })
-    assert.match(h.text().slice(37), new RegExp(`^E\\nE 37 5 ${'a'.repeat(32)}\\nE\\nER 37 [0-9a-f]{32}\\n$`))
-    assert.deepEqual(turnsOfLog(h.text()).stops, [{ line: 38, isReturned: false }])
+    assert.match(h.text().slice(35), new RegExp(`^\\nE 35 5 ${'a'.repeat(32)}\\n\\nER 35 [0-9a-f]{32}\\n$`))
+    assert.deepEqual(turnsOfLog(h.text()).stops, [{ line: 35, isReturned: false }])
   } finally { h.close() }
   // The same for the wake: with only the other worker's mark, which names this size and a token no line carries, it waits
   // as with no mark; with the line's own mark too, one idle wait from the poll that first saw it.
@@ -1642,7 +1643,7 @@ test('in every order two Stop lines and their end marks can be appended, with on
     // Each append is read by a poll of its own, half a second apart.
     order.forEach((step, index) => {
       const stop = step[0], isMark = step !== stop, at = index * 500
-      w.append(APP, isMark ? `E\nER ${sizes[stop]} ${stop.repeat(32)}\n` : `E\nE ${sizes[stop]} ${T} ${stop.repeat(32)}\n`)
+      w.append(APP, isMark ? `\nER ${sizes[stop]} ${stop.repeat(32)}\n` : `\nE ${sizes[stop]} ${T} ${stop.repeat(32)}\n`)
       // A mark that lands before its own line counts for nothing.
       if (!isMark) seen[stop] = at
       else if (seen[stop] !== undefined) marked[stop] = at
@@ -1656,31 +1657,33 @@ test('in every order two Stop lines and their end marks can be appended, with on
   })
 })
 
-test('an end mark that lacks only its final newline is no mark after a retry, and the wake comes at the no-mark wait', async () => {
-  const h = await workerHome()
-  let written
-  try {
-    mkdirSync(h.messages, { recursive: true })
-    h.hook('PreInvocation')
-    // Every write of the mark lands whole but for its final newline, and is reported short.
-    h.hook('Stop', {}, { nodeArgs: ['--require', h.faulty('tail', '\nER ', 'newline')] })
-    written = h.text().slice(37)
-  } finally { h.close() }
-  // Those bytes in a conversation's log: no record of the three is a mark.
-  await using(w => {
-    running(w)
-    w.append(APP, written)
-    w.poll(T)
-    w.send(APP, 'm', T)
-    assert.deepEqual(ids(w.poll(T + IDLE)), [])
-    assert.deepEqual(ids(w.poll(T + NO_MARK - 1)), [])
-    assert.deepEqual(ids(w.poll(T + NO_MARK)), ['m'])
-  })
-  // Three tries: each begins, as every write does, with the one E that spoils the record before it.
-  assert.match(written, /^E\nE 37 \d+ ([0-9a-f]{32})\n(?:E\nER 37 \1){3}$/)
+test('an end mark counts once its text is whole, with or without its newline, and one cut inside its text is no mark', async () => {
+  for (const [name, cut, isMark] of [['tail', 'newline', true], ['inside', true, false]]) {
+    const h = await workerHome()
+    let written
+    try {
+      mkdirSync(h.messages, { recursive: true })
+      h.hook('PreInvocation')
+      // Every write of the mark lands short, whole but for its final newline or only its first bytes, and is reported so.
+      h.hook('Stop', {}, { nodeArgs: ['--require', h.faulty(name, '\nER ', cut)] })
+      written = h.text().slice(35)
+    } finally { h.close() }
+    // Three tries, as many as any write has.
+    assert.equal(written.split('\nER ').length - 1, 3, name)
+    // Those bytes in a conversation's log.
+    await using(w => {
+      running(w)
+      w.append(APP, written)
+      w.poll(T)
+      w.send(APP, 'm', T)
+      assert.deepEqual(ids(w.poll(T + IDLE - 1)), [], name)
+      assert.deepEqual(ids(w.poll(T + IDLE)), isMark ? ['m'] : [], name)
+      if (!isMark) assert.deepEqual(ids(w.poll(T + NO_MARK)), ['m'], name)
+    })
+  }
 })
 
-test('a record one writer leaves without its final newline is not completed by another writer\'s first try', async () => {
+test('a record left without its final newline reads the same after another writer\'s first try, a start\'s or a Stop\'s', async () => {
   const h = await workerHome()
   try {
     mkdirSync(h.messages, { recursive: true })
@@ -1689,16 +1692,123 @@ test('a record one writer leaves without its final newline is not completed by a
     h.hook('PreInvocation')
     const handed = h.hook('Stop', {}, { nodeArgs: ['--require', h.faulty('line', '\nE ', 'newline'), '--require', h.faulty('refused', '\nER ', false)] })
     assert.deepEqual(Object.keys(handed).sort(), ['file', 'id', 'mark', 'size'])
+    const before = turnsOfLog(h.text()).stops
+    assert.equal(before.length, 3)
     await boardRun(h.home, 'stop', 'Stop', JSON.stringify(handed))
-    assert.deepEqual(turnsOfLog(h.text()).stops, [{ line: h.text().lastIndexOf('\nE '), isReturned: false }])
+    const after = turnsOfLog(h.text())
+    assert.deepEqual(after.stops.slice(0, 3), before)
+    assert.deepEqual([after.started, after.stopped, after.stops.length], [1, 1, 4])
     // Every try of a hook worker's end mark lands but for its final newline; the next turn's start is the next write.
     rmSync(h.file)
     h.hook('PreInvocation')
     h.hook('Stop', {}, { nodeArgs: ['--require', h.faulty('mark', '\nER ', 'newline')] })
+    const marked = turnsOfLog(h.text()).stops
+    assert.deepEqual(marked.map(stop => stop.isReturned), [true])
     h.hook('PreInvocation')
     const read = turnsOfLog(h.text())
-    assert.deepEqual([read.started, read.stops.map(stop => stop.isReturned)], [2, [false]])
+    assert.deepEqual([read.started, read.stopped, read.stops], [2, 1, marked])
   } finally { h.close() }
+})
+
+test('a turn start cut after its first byte holds the wake until that turn\'s Stop', async () => {
+  for (const landed of [1, 2]) {
+    const h = await workerHome()
+    let cut
+    try {
+      mkdirSync(h.messages, { recursive: true })
+      // The hook worker is stopped inside its one write of a turn's start, with only the first bytes in the log: it tries
+      // no more and starts no board script.
+      const stopped = join(h.home, 'stopped.cjs')
+      writeFileSync(stopped, `const fs = require('node:fs'), write = fs.writeSync
+fs.writeSync = (fd, data, ...rest) => {
+  if (!Buffer.isBuffer(data) || !/^\\n?S /.test(data.toString('latin1'))) return write(fd, data, ...rest)
+  write(fd, data, 0, ${landed})
+  process.exit(0)
+}
+`)
+      assert.equal(h.hook('PreInvocation', {}, { nodeArgs: ['--require', stopped] }), undefined)
+      cut = h.text()
+    } finally { h.close() }
+    assert.equal(cut.length, landed)
+    await using(w => {
+      w.ready(APP)
+      w.poll(T)
+      w.append(APP, cut)
+      w.send(APP, 'm', T)
+      assert.deepEqual(ids(w.poll(T + IDLE)), [], `${landed} bytes`)
+      // That turn's own Stop reads the log's size after the cut start, and ends it.
+      w.stopSeen(APP, T + 20_000)
+      assert.deepEqual(ids(w.poll(T + 20_000 + IDLE - 1)), [])
+      assert.deepEqual(ids(w.poll(T + 20_000 + IDLE)), ['m'])
+    })
+  }
+})
+
+// Every cut of every write, alone and followed by every cut of another, by this change's hook worker (its own line builders
+// and its own append, from TURN_LOG_SOURCE) and by the writer on `main` since #1952, which puts a newline on each side of
+// every line. What a log must read as is worked out here from the bytes that landed, never by the reader. A reading that
+// matches it after each append never lost a start, and never gained or lost a Stop or a mark that no write put there.
+test('every cut of every turn-log write, alone and followed by every cut of another writer\'s write, reads from its own bytes', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-cuts-'))
+  try {
+    const helper = new Function('fs', 'randomUUID', `${TURN_LOG_SOURCE}\nreturn { startLine, stopLine, endMarkLine, appendTurnLine }`)(fs, randomUUID)
+    const file = join(dir, 'one.log'), made = new Map()
+    // The bytes the hook worker's own append puts in an empty log for a line.
+    const appended = line => {
+      if (!made.has(line)) {
+        rmSync(file, { force: true })
+        helper.appendTurnLine(file, line)
+        made.set(line, readFileSync(file, 'latin1'))
+      }
+      return made.get(line)
+    }
+    // `at` is where the S of a start's write stands: its first byte, or its second for the writer on `main`.
+    const writers = {
+      worker: { at: 0, start: token => appended(helper.startLine(token)), stop: (size, token) => appended(helper.stopLine(size, T, token)), mark: (size, token) => appended(helper.endMarkLine(size, token)) },
+      main: { at: 1, start: token => `\nS ${token}\n`, stop: (size, token) => `\nE ${size} ${T} ${token}\n`, mark: (size, token) => `\nER ${size} ${token}\n` },
+    }
+    const write = (by, kind, token, size) => ({ by, kind, token, size, bytes: kind === 'start' ? writers[by].start(token) : writers[by][kind](size, token) })
+    // One turn that has ended, as `main` writes it: its start, then its Stop with no end mark.
+    const first = { token: '1'.repeat(32), size: `\nS ${'0'.repeat(32)}\n`.length }
+    const base = `\nS ${'0'.repeat(32)}\n\nE ${first.size} ${T} ${first.token}\n`
+    const expected = (log, parts) => {
+      const starts = [1], stops = [{ line: first.size, isReturned: false, token: first.token, size: first.size }]
+      for (const { one, cut, begin } of parts) {
+        const isWhole = cut >= one.bytes.length - 1
+        if (one.kind === 'start') { if (cut > writers[one.by].at) starts.push(begin + writers[one.by].at) }
+        else if (isWhole && one.kind === 'stop') stops.push({ line: begin, isReturned: false, token: one.token, size: one.size })
+        else if (isWhole) for (const stop of stops) if (stop.token === one.token) stop.isReturned = true
+      }
+      const largest = Math.max(...stops.map(stop => stop.size))
+      return { started: starts.length, stopped: starts.filter(at => at < largest).length, stops: stops.map(({ line, isReturned }) => ({ line, isReturned })), size: log.length, starts }
+    }
+    const check = (log, parts) => {
+      const { starts, ...want } = expected(log, parts), read = turnsOfLog(log)
+      const name = () => `${parts.map(({ one, cut }) => `${one.by} ${one.kind} cut at ${cut} of ${one.bytes.length}`).join(', then ')}: ${JSON.stringify(log.slice(base.length))}`
+      if (JSON.stringify(read) !== JSON.stringify(want)) assert.fail(`${name()} reads ${JSON.stringify(read)}, not ${JSON.stringify(want)}`)
+      // A start whose whole token landed is found by it, at its place among the starts.
+      for (const { one, cut, begin } of parts) {
+        if (one.kind !== 'start' || cut < writers[one.by].at + 34) continue
+        const place = starts.indexOf(begin + writers[one.by].at) + 1
+        if (startOrdinal(log, one.token) !== place) assert.fail(`${name()}: its start is number ${startOrdinal(log, one.token)}, not ${place}`)
+      }
+    }
+    const kinds = ['start', 'stop', 'mark'], token = '2'.repeat(32), other = '3'.repeat(32)
+    for (const by of Object.keys(writers)) for (const kind of kinds) {
+      const one = kind === 'mark' ? write(by, kind, first.token, first.size) : write(by, kind, token, base.length)
+      for (let cut = 0; cut <= one.bytes.length; cut += 1) {
+        const log = base + one.bytes.slice(0, cut), part = { one, cut, begin: base.length }
+        check(log, [part])
+        // The next write: a start; a Stop that read the size before the first write or after it; the mark of the first
+        // write's Stop, or of the one before it.
+        for (const next of Object.keys(writers)) {
+          const seconds = [write(next, 'start', other), write(next, 'stop', other, base.length), write(next, 'stop', other, log.length),
+            kind === 'stop' ? write(next, 'mark', one.token, one.size) : write(next, 'mark', first.token, first.size)]
+          for (const two of seconds) for (let end = 0; end <= two.bytes.length; end += 1) check(log + two.bytes.slice(0, end), [part, { one: two, cut: end, begin: log.length }])
+        }
+      }
+    }
+  } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 }) }
 })
 
 test('a second Stop with no start between starts the idle wait again from the poll that first saw it', async () => {
@@ -1909,21 +2019,23 @@ test('eight processes appending to one turn log leave every line whole, each at 
     assert.equal(written.length, names.length * COUNT)
     const text = readFileSync(log, 'latin1')
     // One: the file's length is the sum of the lines' lengths, so no write was cut or overwritten.
-    assert.equal(text.length, written.reduce((sum, one) => sum + 1 + one.length, 0))
-    // Two: every line, between its newlines, is a whole start or stop line, or the one E a write begins with.
-    const lines = text.split('\n').filter(line => line !== '' && line !== 'E')
+    assert.equal(text.length, written.reduce((sum, one) => sum + one.length, 0))
+    // Two: every line, between its newlines, is a whole start or stop line.
+    const lines = text.split('\n').filter(line => line !== '')
     assert.equal(lines.length, written.length)
     assert.ok(lines.every(line => /^S [0-9a-f]{32}$/.test(line) || /^E \d+ \d+ [0-9a-f]{32}$/.test(line)))
     // Three: every token appears once.
     const tokens = new Set(lines.map(line => line.slice(-32)))
     assert.equal(tokens.size, written.length)
     assert.ok(written.every(one => tokens.has(one.token)))
-    // Four: each line begins at or after the size its writer read before it, and a stop line names that size.
+    // Four: each write begins at or after the size its writer read before it, a start at its S and a stop line at the
+    // newline before it, and a stop line names that size.
     for (const one of written) {
       const at = text.indexOf(`${one.token}\n`)
-      const start = text.lastIndexOf('\n', at - 1)
-      assert.ok(start >= one.size, `${one.role} ${one.token}: begins at ${start}, writer read ${one.size}`)
-      if (one.role === 'E') assert.match(text.slice(start, at), new RegExp(`^\\nE ${one.size} \\d+ $`))
+      const begins = one.role === 'S' ? at - 2 : text.lastIndexOf('\n', at - 1)
+      assert.ok(begins >= one.size, `${one.role} ${one.token}: begins at ${begins}, writer read ${one.size}`)
+      if (one.role === 'S') assert.equal(text.slice(begins, at), 'S ')
+      else assert.match(text.slice(begins, at), new RegExp(`^\\nE ${one.size} \\d+ $`))
     }
     // The reader reads it whole: every start counted, and the largest size a stop named ends the starts before it.
     const read = turnsOfLog(text)

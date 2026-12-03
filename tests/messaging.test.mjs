@@ -10840,17 +10840,17 @@ test('the real Antigravity sidecar runs a stand-in agentapi\'s send-message once
   const turnLog = join(folder, `${mailboxId('antigravity', conversation)}.turns.log`)
   // What Antigravity's turn-start hook does: it appends the turn's start line to that log, then takes with that line's number
   // from the board's mailbox API, called here directly. Its Stop hook appends the size it read and calls no board, and its
-  // worker appends the end mark for that size last (#1890). Each of those writes begins with one E byte.
+  // worker appends the end mark for that size last (#1890).
   let starts = 0
   const hook = async seq => {
-    fs.appendFileSync(turnLog, `E\nS ${(starts += 1).toString(16).padStart(32, '0')}\n`)
+    fs.appendFileSync(turnLog, `S ${(starts += 1).toString(16).padStart(32, '0')}\n`)
     return (await board.call('/api/messages/mailbox-turn', { agent: 'antigravity', session: conversation, surface: 'IDE', seq })).body.message
   }
   assert.equal(await hook(1), null)
   const size = statSync(turnLog).size
   // The Stop is stamped 8 s before the board can first read it, as one whose worker or board was slow would be.
-  fs.appendFileSync(turnLog, `E\nE ${size} ${Date.now() - 8000} ${'e'.repeat(32)}\n`)
-  fs.appendFileSync(turnLog, `E\nER ${size} ${'e'.repeat(32)}\n`)
+  fs.appendFileSync(turnLog, `\nE ${size} ${Date.now() - 8000} ${'e'.repeat(32)}\n`)
+  fs.appendFileSync(turnLog, `\nER ${size} ${'e'.repeat(32)}\n`)
   const card = async () => (await board.call('/api/board')).body.model.asks.find(one => one.agent === 'antigravity')
   assert.equal((await card()).line, 'nextTurn')
   // The sidecar setup writes, with a stand-in for Antigravity's agentapi that only logs its arguments.
