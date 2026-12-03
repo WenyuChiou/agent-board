@@ -644,8 +644,10 @@ test('a second-step launcher killed at its timeout starts no default browser', (
 
 // The launch script with its job-escape path forced on (as inside a Windows job) and the helper's
 // start stood in for: 'silent' starts nothing and the wait for its answer is cut to nothing, as if
-// it never answered; 'uncreatable' fails before any helper ran. The program is cmd.exe, which exits
-// at once, started hidden: never a browser. Each replacement must apply, or the test stops first.
+// it never answered; 'mute' connects to the answer pipe and closes it with nothing; 'torn' closes
+// it part way through a line; 'uncreatable' fails before any helper ran. The program is cmd.exe,
+// which exits at once, started hidden: never a browser. Each replacement must apply, or the test
+// stops first.
 const psQuote = value => `'${value.replace(/['\u2018\u2019\u201A\u201B]/g, '$&$&')}'`
 const helperScript = (root, helper) => {
   const cmd = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'cmd.exe')
@@ -658,7 +660,12 @@ const helperScript = (root, helper) => {
   swap('$ht=$false', '$nj=$true;$ht=$false', 'the line after its job check')
   // A direct start is not taken for a trapped one, so it shows as a process id and exit 0.
   swap('$aj={param([int]$p)return $true}', '$aj={param([int]$p)return $false}', 'the default job check of a started program')
-  swap('$null=& $lw (', helper === 'silent' ? '$null=& {} (' : "$null=& {throw 'WMI_CREATE_FAILED_9'} (", 'the helper\'s start')
+  // The stand-in runs in the script's own process, where writing to a pipe nothing reads yet would
+  // block: it only connects and closes, and 'torn' adds a half line to what was read.
+  const connect = "$null=& {$c=[IO.Pipes.NamedPipeClientStream]::new('.',$env:AGENT_BOARD_LAUNCH_PIPE,[IO.Pipes.PipeDirection]::Out);$c.Connect(5000);$c.Dispose()} ("
+  const starts = { silent: '$null=& {} (', mute: connect, torn: connect, uncreatable: "$null=& {throw 'WMI_CREATE_FAILED_9'} (" }
+  swap('$null=& $lw (', starts[helper], 'the helper\'s start')
+  if (helper === 'torn') swap('.ReadToEnd();', ".ReadToEnd()+'1';", 'the read of the helper\'s answer')
   if (helper === 'silent') swap(/AsyncWaitHandle\.WaitOne\([^)]*\)/, 'AsyncWaitHandle.WaitOne(0)', 'the wait for the helper\'s answer')
   return script
 }
@@ -696,16 +703,19 @@ test('a job-escape helper that does not answer starts no second browser', async 
   docked.emit('exit', 3)
   assert.deepEqual(fromDock.seen, ['unknown'])
 
-  const root = mkdtempSync(join(tmpdir(), 'board-helper-silent-'))
-  try {
-    const script = helperScript(root, 'silent')
-    // The script itself runs only where it can: Windows PowerShell.
-    if (process.platform !== 'win32') return
-    const run = await runWatched(script, watchStartLaunch)
-    assert.doesNotMatch(run.out, /^\d+\s*$/m, `no program was started in the same script: ${run.out}${run.err}`)
-    assert.equal(run.result, 'unknown', run.err)
-  } finally {
-    rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 })
+  // A helper that was started and gave no whole answer may have started the browser.
+  for (const helper of ['silent', 'mute', 'torn']) {
+    const root = mkdtempSync(join(tmpdir(), `board-helper-${helper}-`))
+    try {
+      const script = helperScript(root, helper)
+      // The script itself runs only where it can: Windows PowerShell.
+      if (process.platform !== 'win32') continue
+      const run = await runWatched(script, watchStartLaunch)
+      assert.doesNotMatch(run.out, /^\d+\s*$/m, `${helper}: no program was started in the same script: ${run.out}${run.err}`)
+      assert.equal(run.result, 'unknown', `${helper}: ${run.err}`)
+    } finally {
+      rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 })
+    }
   }
 })
 
