@@ -1,5 +1,6 @@
 // The page server's own wiring of the background-resume receiver for ended Codex terminal rows (#2037): its records, the two
-// receivers kept apart, and a run counted as busy. The rows themselves are in tests/codex-cli-ended.test.mjs.
+// receivers kept apart, a run counted as busy, a clean stop that keeps a waiting answer, and a connection offered only while its
+// session can still be resumed. The rows themselves are in tests/codex-cli-ended.test.mjs.
 import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
