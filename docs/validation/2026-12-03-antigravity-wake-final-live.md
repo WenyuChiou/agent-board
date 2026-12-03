@@ -45,7 +45,7 @@ seen. No message was woken twice.
 
 - **A turn typed while a wake was waiting** (2.36.0, 6 runs, CPU 75-86 %): Send was pressed as soon as a turn's end mark
   was seen, and a prompt was typed 1-8 s later, before the wait was over. In all six the typed turn took the message at
-  its start, one turn ran, and no wake was recorded before or during it (4.4-7.6 s; in three of them the 10 s from the
+  its start, one turn ran, and no wake was recorded before or during it (4.4-7.6 s; in four of them the 10 s from the
   earlier end mark would have run out inside the typed turn).
 - **Send pressed during a running turn** (2.36.0, 4 runs, CPU 72-78 %): pressed 2-12 s into a typed turn of 47-81 s. The
   board filed each message for the next turn (`line: nextTurn`), no wake was recorded during the turn or in the 30 s
@@ -64,9 +64,8 @@ column count from that line.
 | 2.37.0 | not read (the script's time limit ended in this run; the three runs before it read 44-52 %) | 0.3 s | the board read it 0.5 s after the start line, 153 ms past the time the hook allowed | the next typed turn, 64 s later |
 
 - **Nothing lost or sent twice:** each message stayed queued, was not woken a second time, and was claimed and
-  acknowledged by one later turn. All 37 probe messages of the session ended acknowledged, each with its own code (36
-  from the runs here and one from a trial press before them). On 2.37.0 the observer saw 14 takes carry a message, for
-  the 14 messages of those runs.
+  acknowledged by one later turn. On 2.37.0 the observer saw 14 takes carry a message, for the 14 messages of those
+  runs.
 - **The step that missed is the woken turn's turn-start take** ([#2175](https://github.com/WenyuChiou/agent-board/issues/2175)).
   The hook allows the board 150 ms from the start of its call; a take the board reads later claims nothing, so that no
   message is claimed for a hook that has stopped waiting. The observer saw 25 turn-start takes: 23 were read with
@@ -77,17 +76,31 @@ column count from that line.
 - #2166 does not change the take (`scripts/hook-delivery.ts`, the board's `mailbox-turn` handling, the hook's 150 ms).
   It does change how the start line, written just before it, is formed.
 
+## What the driver saw of each message, and what it did not
+
+All 37 probe messages of the session (36 from the runs here and one from a trial press before them) ended
+`acknowledged`, with 37 different reply codes, by the test board's message store read after the session. The driver's
+own files saw 33 of them reach `acknowledged`. The other four were acknowledged after it had stopped watching them:
+
+| App | Last state the driver saw | What happened then (the board's store, the turn log's `Stop` stamps; on 2.37.0 the observer too) |
+|---|---|---|
+| 2.36.0 | `accepted`: its wait for the woken turn to end ran out after 2 minutes (a `woken end` timeout, which also ended that batch after its third press) | the woken turn ended 3 min 11 s after it took the message, and the message was acknowledged then |
+| 2.36.0 | `accepted`: the woken turn had ended | acknowledged as the next turn ended, 2 min 11 s after the woken turn's end |
+| 2.37.0 | `queued`: the first wake that reported `failed` | the next typed turn took it and acknowledged it |
+| 2.37.0 | `queued`: the last of the four misses, in the run cut by the script's time limit | the next typed turn took it and acknowledged it |
+
 ## Wakes that reported `failed`
 
-On 2.37.0, 2 of 14 wakes reported `failed` with `EXIT_1`: `agentapi send-message` exited 1 (CPU 96 % and 75 %). In the
-60 s watched no turn started. The message stayed queued, was not woken again (a send that ran may have reached the app,
-#1609), and a later typed turn took it. The cause was not found: the sidecar keeps none of that command's output. It was
-not seen in the 12 idle presses on 2.36.0. #2166 does not change this call (`hooks/antigravity-sidecar.ts` is as on
-`main`).
+On 2.37.0, 2 of 14 wakes reported `failed`; the board's stored record of both reads `EXIT_1` (`wakeError`), that is,
+`agentapi send-message` exited 1 (CPU 96 % and 75 %). In the 60 s watched after the press no turn started. The message
+stayed queued, was not woken again (a send that ran may have reached the app, #1609), and a later typed turn took it.
+The cause was not found: the sidecar keeps none of that command's output
+([#2182](https://github.com/WenyuChiou/agent-board/issues/2182)). It was not seen in the 12 idle presses on 2.36.0.
+#2166 does not change this call (`hooks/antigravity-sidecar.ts` is as on `main`).
 
 ## Not covered
 
-- Why `agentapi send-message` exited 1, and how often it does so on 2.37.0 beyond these 14 wakes.
+- Why `agentapi send-message` exited 1, and how often it does so on 2.37.0 beyond these 14 wakes (#2182).
 - Typed and mid-turn runs on 2.37.0.
 - Load as a controlled condition: the computer was shared with other work, and the app showed "Model unavailable,
   retrying" at times. How often the turn-start take misses on an idle computer was not measured.
