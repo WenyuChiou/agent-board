@@ -8,7 +8,7 @@ import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { registerHooks } from 'node:module'
-import { after, test } from 'node:test'
+import { after, describe, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { PAGE_EVENT_MS, PAGE_FALLBACK_MS } from './e2e/lib/budget.mjs'
 import { pause } from './helpers/wait.mjs'
@@ -39,7 +39,7 @@ const blockOf = title => `## Synthetic watch\n<!-- auto session=abcd1234 agent=c
 // A board started from source. `fs` stands in for fs.watch; `holdMs` for how long an open request waits.
 // `reads` counts how often the server built the board, which is where its file work is.
 // `text` is the board's first progress.md, `routes` the receiver routes it sends by.
-const startBoard = async ({ fs, holdMs, idleMs = 0, name = 'progress.md', text = blockOf('First synthetic task'), routes = [] } = {}) => {
+const startBoard = async ({ fs, isOwn, holdMs, idleMs = 0, name = 'progress.md', text = blockOf('First synthetic task'), routes = [] } = {}) => {
   const root = mkdtempSync(join(tmpdir(), 'serve-watch-'))
   roots.push(root)
   const claude = join(root, '.claude')
@@ -60,7 +60,7 @@ const startBoard = async ({ fs, holdMs, idleMs = 0, name = 'progress.md', text =
       view: isPoll => { reads += 1; looks.push(isPoll === true); return buildView(parseProgress(readFileSync(progress, 'utf8')), [], null, Date.now(), 0, {}, EN) },
       pending: () => [], act: () => '', tidy: () => '', clean: () => '', sweep: () => {}, sweepMs: 60_000,
       paste: () => ({ isAdded: false, note: '' }), failure: () => null, idleMs,
-      watch: { progress, inbox, ...(fs === undefined ? {} : { fs }) },
+      watch: { progress, inbox, ...(fs === undefined ? {} : { fs }), ...(isOwn === undefined ? {} : { isOwn }) },
       ...(holdMs === undefined ? {} : { boardTimes: { holdMs } }),
       onReady: url => { resolve(url); return true },
       onStop: () => { stopped(); reject(new Error('stopped before ready')) },
@@ -107,6 +107,68 @@ const clearOfMinute = async ms => {
 
 // Whether a request is still open after the server had time to answer it: the answer, or undefined.
 const settledWithin = (promise, ms) => Promise.race([promise, pause(ms).then(() => undefined)])
+
+test('serve: scratch and own writes stay quiet while foreign and progress changes wake a held request', async () => {
+  let folderChange
+  const fs = (_path, listener) => {
+    const watcher = new EventEmitter()
+    watcher.close = () => {}
+    if (folderChange === undefined) folderChange = listener
+    return watcher
+  }
+  const own = new Set(['progress-seen.json', 'progress.md', 'progress-inbox'])
+  const board = await startBoard({ fs, isOwn: name => own.has(name), holdMs: 60_000 })
+  try {
+    await clearOfMinute(5000)
+    const first = await board.ask()
+    const before = board.reads
+    const waiting = board.ask(first.etag)
+    for (let n = 0; n < 40 && board.reads === before; n += 1) await pause(25)
+    assert.ok(board.reads > before, 'the request reached the server')
+    const heldReads = board.reads
+    writeFileSync(board.progress, blockOf('Foreign companion change'))
+    for (const name of ['progress.md.123.board-tmp', 'progress-seen.json.tmp', 'progress.md.tmp-abc-def-3', 'progress.md.agent-board-lock', 'progress.md.agent-board-lock.stale', 'progress-seen.json']) folderChange('change', name)
+    assert.equal(await settledWithin(waiting, 250), undefined, 'scratch and own writes must not answer the request')
+    assert.equal(board.reads, heldReads, 'scratch and own writes must not rebuild the board')
+
+    own.delete('progress-seen.json')
+    writeFileSync(join(board.claude, 'progress-seen.json'), '{}')
+    folderChange('change', 'progress-seen.json')
+    const foreign = await settledWithin(waiting, 2000)
+    assert.ok(foreign, 'a foreign write to the same companion wakes the request')
+    assert.match(foreign.text, /Foreign companion change/)
+
+    const nextReads = board.reads
+    const next = board.ask(foreign.etag)
+    for (let n = 0; n < 40 && board.reads === nextReads; n += 1) await pause(25)
+    assert.ok(board.reads > nextReads, 'the next request reached the server')
+    writeFileSync(board.progress, blockOf('Progress file change'))
+    folderChange('change', 'progress.md')
+    const progress = await settledWithin(next, 2000)
+    assert.ok(progress, 'progress.md wakes even when the predicate claims it')
+    assert.match(progress.text, /Progress file change/)
+
+    const inboxReads = board.reads
+    const inbox = board.ask(progress.etag)
+    for (let n = 0; n < 40 && board.reads === inboxReads; n += 1) await pause(25)
+    assert.ok(board.reads > inboxReads, 'the inbox request reached the server')
+    writeFileSync(board.progress, blockOf('Inbox folder change'))
+    folderChange('change', 'progress-inbox')
+    const inboxChanged = await settledWithin(inbox, 2000)
+    assert.ok(inboxChanged, 'the inbox wakes even when the predicate claims it')
+    assert.match(inboxChanged.text, /Inbox folder change/)
+
+    const nullReads = board.reads
+    const noName = board.ask(inboxChanged.etag)
+    for (let n = 0; n < 40 && board.reads === nullReads; n += 1) await pause(25)
+    assert.ok(board.reads > nullReads, 'the last request reached the server')
+    writeFileSync(board.progress, blockOf('Unknown Windows name'))
+    folderChange('change', null)
+    const unknown = await settledWithin(noName, 2000)
+    assert.ok(unknown, 'an unnamed Windows event wakes the request')
+    assert.match(unknown.text, /Unknown Windows name/)
+  } finally { await board.close() }
+})
 
 test('serve: the page redraws from one open request, not a 3 s poll', async () => {
   const board = await startBoard({ holdMs: 60_000 })
@@ -202,108 +264,24 @@ test('serve: a press wakes the open board request, and a connector poll that han
   await waiting.catch(() => undefined)
 })
 
-test('serve: a poll that changes its connection\'s hold reason wakes the open board request, and one that says the same reason again does not (#1511)', async () => {
-  const thread = '22222222-3333-4444-8555-666666666666'
-  const route = { line: 'now', record: 'docs/validation/synthetic.md', surfaces: [SURFACE_IDS.cli] }
-  const routes = ['live', 'turn'].map(kind => ({ agent: 'codex', kind, routes: { idle: route, working: route, ended: { line: 'none', record: null, surfaces: [] } } }))
-  const text = `## Synthetic hold\n<!-- auto session=bcde2345 agent=codex resume=${thread} state=waiting updated=${new Date().toISOString()} -->\n### Hold fixture\n- [?] Blue or green?\n<!-- /auto session=bcde2345 -->\n`
-  const board = await startBoard({ holdMs: 60_000, text, routes })
-  try {
-    await clearOfMinute(8000)
-    const registered = JSON.parse((await board.post('/api/messages/register', { agent: 'codex', session: thread, turn: 'turn1', surface: SURFACE_IDS.cli })).text)
-    const credentials = { connection: registered.id, secret: registered.secret, turn: 'turn1' }
-    const first = await board.ask()
-    // The reason lives in memory only: no file changes, so only the poll itself can wake the page that waits.
-    const waiting = board.ask(first.etag)
-    await pause(200)
-    const polledAt = performance.now()
-    assert.equal((await board.post('/api/messages/poll', { ...credentials, receive: false, reason: 'busy' })).status, 200)
-    const woken = await settledWithin(waiting, 3000)
-    assert.ok(woken !== undefined, 'a poll that changed the hold reason left the open request waiting')
-    assert.ok(woken.at - polledAt < 3000)
-    assert.equal(JSON.parse(woken.text).model.asks.find(one => one.session === thread).lineText, EN.serveHoldBusy)
-    // The same reason again changes no words: it builds nothing.
-    const again = board.ask(woken.etag)
-    await pause(200)
-    const atSame = board.reads
-    assert.equal((await board.post('/api/messages/poll', { ...credentials, receive: false, reason: 'busy' })).status, 200)
-    await pause(300)
-    assert.equal(board.reads, atSame, 'a poll with the same hold reason woke the open request')
-    await board.close()
-    await again.catch(() => undefined)
-  } finally { await board.close() }
-})
-
-test('serve: an agy hold that starts, ends, or stops looking wakes the open board request, and a look that changes nothing does not (#2045)', async () => {
-  const conversation = 'synthetic-hold-wake'
-  const hold = mailboxId('antigravity', conversation)
-  // An agy TUI turn that ended on a question, with the routes the board ships: its card reads `nextTurn` until a hold looks.
-  const text = `## Synthetic hold
-<!-- auto session=cdef3456 agent=antigravity resume=${conversation} state=waiting updated=${new Date().toISOString()} -->
-### Hold wake fixture
-- [?] Blue or green?
-<!-- /auto session=cdef3456 -->
-`
-  const board = await startBoard({ holdMs: 60_000, text, routes: RECEIVER_ROUTES })
-  try {
-    await clearOfMinute(HOLD_ALIVE_MS + 12_000)
-    assert.equal((await board.post('/api/messages/mailbox-turn', { agent: 'antigravity', session: conversation, surface: SURFACE_IDS.antigravityTui })).status, 200)
-    const holdsOf = answer => JSON.parse(answer.text).messaging.holds
-    // What the waiting page draws: the card's line for this session.
-    const lineOf = answer => JSON.parse(answer.text).model.asks.find(one => one.session === conversation)?.line
-    // The hold lives in memory only: no file changes, so only its look can wake the page that waits.
-    const first = await board.ask()
-    assert.deepEqual(holdsOf(first), [])
-    assert.equal(lineOf(first), 'nextTurn')
-    const waiting = board.ask(first.etag)
-    await pause(200)
-    await board.ping({ 'x-board-hold': hold })
-    const started = await settledWithin(waiting, 3000)
-    assert.ok(started !== undefined, 'a hold that started left the open request waiting')
-    assert.deepEqual(holdsOf(started), [hold])
-    assert.equal(lineOf(started), 'now')
-    // A look that keeps the hold alive changes nothing: it builds nothing.
-    const kept = board.ask(started.etag)
-    await pause(200)
-    const atKeep = board.reads
-    await board.ping({ 'x-board-hold': hold })
-    await pause(300)
-    assert.equal(board.reads, atKeep, 'a look that kept the hold alive woke the open request')
-    // The hold's last word wakes it, and the board it gets reads no hold.
-    await board.ping({ 'x-board-hold': hold, 'x-board-hold-end': '1' })
-    const ended = await settledWithin(kept, 3000)
-    assert.ok(ended !== undefined, 'a hold that ended left the open request waiting')
-    assert.deepEqual(holdsOf(ended), [])
-    assert.equal(lineOf(ended), 'nextTurn')
-    // A hold whose looks stop: the open request is woken once HOLD_ALIVE_MS has passed since its last look.
-    const restarted = board.ask(ended.etag)
-    await pause(200)
-    const lastLook = performance.now()
-    await board.ping({ 'x-board-hold': hold })
-    const again = await settledWithin(restarted, 3000)
-    assert.ok(again !== undefined, 'a hold that started again left the open request waiting')
-    assert.equal(lineOf(again), 'now')
-    const stopped = await settledWithin(board.ask(again.etag), HOLD_ALIVE_MS + 3000)
-    assert.ok(stopped !== undefined, 'a hold whose looks stopped left the open request waiting')
-    assert.ok(stopped.at - lastLook >= HOLD_ALIVE_MS - 50, 'the request was woken before the hold had stopped')
-    assert.deepEqual(holdsOf(stopped), [])
-    assert.equal(lineOf(stopped), 'nextTurn')
-  } finally { await board.close() }
-})
-
 test('serve: an agy hold whose looks stop wakes the open board request even when its timer fires before the clock reads the hold gone (#2121)', async () => {
   const conversation = 'synthetic-hold-early-timer'
   const hold = mailboxId('antigravity', conversation)
-  const text = `## Synthetic hold
-<!-- auto session=cdef3457 agent=antigravity resume=${conversation} state=waiting updated=${new Date().toISOString()} -->
+  const realNow = Date.now
+  let board
+  try {
+    // Shift Date.now forward to 1 s into the next minute before building the fixture and starting the board
+    // so updated stays <= now and no clearOfMinute stall is needed (#2168).
+    const minuteBase = Math.ceil(realNow.call(Date) / 60_000) * 60_000 + 1_000
+    const shift = minuteBase - realNow.call(Date)
+    Date.now = () => realNow.call(Date) + shift
+    const text = `## Synthetic hold
+<!-- auto session=cdef3457 agent=antigravity resume=${conversation} state=waiting updated=${new Date(Date.now()).toISOString()} -->
 ### Hold early timer fixture
 - [?] Blue or green?
 <!-- /auto session=cdef3457 -->
 `
-  const board = await startBoard({ holdMs: 60_000, text, routes: RECEIVER_ROUTES })
-  const realNow = Date.now
-  try {
-    await clearOfMinute(HOLD_ALIVE_MS + 12_000)
+    board = await startBoard({ holdMs: 60_000, text, routes: RECEIVER_ROUTES })
     assert.equal((await board.post('/api/messages/mailbox-turn', { agent: 'antigravity', session: conversation, surface: SURFACE_IDS.antigravityTui })).status, 200)
     const holdsOf = answer => JSON.parse(answer.text).messaging.holds
     const lineOf = answer => JSON.parse(answer.text).model.asks.find(one => one.session === conversation)?.line
@@ -315,7 +293,7 @@ test('serve: an agy hold whose looks stop wakes the open board request even when
     await board.ping({ 'x-board-hold': hold })
     // Node's timers run on the loop's own time, which can be ahead of Date.now(): when the hold's timer
     // fires, Date.now() can still read the hold alive. A clock 50 ms behind, after the hold's only look, is that case.
-    Date.now = () => realNow.call(Date) - 50
+    Date.now = () => realNow.call(Date) + shift - 50
     const started = await settledWithin(waiting, 3000)
     assert.ok(started !== undefined, 'a hold that started left the open request waiting')
     assert.equal(lineOf(started), 'now')
@@ -326,7 +304,7 @@ test('serve: an agy hold whose looks stop wakes the open board request even when
     assert.equal(lineOf(stopped), 'nextTurn')
   } finally {
     Date.now = realNow
-    await board.close()
+    await board?.close()
   }
 })
 
@@ -341,31 +319,6 @@ test('serve: a board request without the token is refused at once, never held', 
     assert.doesNotMatch(answer.text, /First synthetic task/)
   }
   await board.close()
-})
-
-test('serve: a tab left open does not keep an idle server alive', async () => {
-  // The idle exit after 1.5 s; the page asks again at once each time its waiting request runs out.
-  const keepAsking = async (board, visible, ms) => {
-    let etag = (await board.ask()).etag
-    const began = performance.now()
-    while (performance.now() - began < ms) {
-      try {
-        const answer = await board.ask(etag, { headers: { 'x-board-visible': visible } })
-        if (answer.status === 200) etag = answer.etag
-      } catch { return }
-      if (await settledWithin(board.isStopped.then(() => true), 0)) return
-    }
-  }
-  // A tab in sight keeps it up while it waits, so the server does not go while someone reads the board, even when
-  // one wait lasts longer than the idle time.
-  const watched = await startBoard({ holdMs: 2500, idleMs: 1500 })
-  await keepAsking(watched, '1', 4000)
-  assert.equal(await settledWithin(watched.isStopped.then(() => true), 0), undefined, 'the server went while a tab in sight was waiting')
-  await watched.close()
-  // A hidden tab does not: the server goes after its idle time.
-  const hidden = await startBoard({ holdMs: 300, idleMs: 1500 })
-  await keepAsking(hidden, '0', 15_000)
-  assert.ok(await settledWithin(hidden.isStopped.then(() => true), 1000), 'the server stayed up while only a hidden tab was waiting')
 })
 
 test('serve: with a progress file of another name, the inbox folder made later is still watched', async () => {
@@ -387,23 +340,6 @@ test('serve: with a progress file of another name, the inbox folder made later i
   await waiting.catch(() => undefined)
 })
 
-test('serve: a page waiting on the board counts as open just now, and one replaced while it waits is told at once', async () => {
-  const board = await startBoard({ holdMs: 60_000 })
-  await clearOfMinute(5000)
-  const first = await board.ask()
-  const waiting = board.ask(first.etag)
-  // Longer than a page's last request alone would keep it "just now": the board command's open-window check reads this.
-  await pause(1500)
-  const { pageAgo } = await board.ping()
-  assert.ok(pageAgo !== null && pageAgo < 500, `a page in sight waiting on the board was last seen ${pageAgo} ms ago`)
-  // A newer page asks: the older one's waiting request is answered that the board moved (#265), not after its wait.
-  await board.ask(undefined, { page: 'p-newer' })
-  const moved = await settledWithin(waiting, 2000)
-  assert.ok(moved !== undefined, 'the replaced page was still waiting')
-  assert.deepEqual(JSON.parse(moved.text), { moved: true })
-  await board.close()
-})
-
 // A watch that never reports a change, as one that stopped would, and can be made to fail.
 const deafWatch = () => {
   const made = []
@@ -416,64 +352,244 @@ const deafWatch = () => {
   return { fs, made }
 }
 
-test('serve: when the file watch fails, the page still updates within 3 s from a timer check', async () => {
-  // The watch cannot be set up at all.
-  {
-    const board = await startBoard({ holdMs: 60_000, fs: () => { throw Object.assign(new Error('synthetic: no watches left'), { code: 'ENOSPC' }) } })
+describe('serve: independent wait-bound checks run side by side (#2168)', { concurrency: 6 }, () => {
+  test('serve: a waiting page is answered when a message passes its 20 s, with no store change, and two waiting pages get the same line (#1843)', async () => {
+    const thread = '11111111-2222-4333-8444-555555555555'
+    const route = { line: 'now', record: 'docs/validation/synthetic.md', surfaces: [SURFACE_IDS.cli] }
+    // A synthetic recorded route that goes in now, for a Codex receiver joined by turn or by session.
+    const routes = ['live', 'turn'].map(kind => ({ agent: 'codex', kind, routes: { idle: route, working: route, ended: { line: 'none', record: null, surfaces: [] } } }))
+    const text = `## Synthetic watch\n<!-- auto session=abcd1234 agent=codex resume=${thread} state=waiting updated=${new Date().toISOString()} -->\n### Clock fixture\n- [?] Blue or green?\n<!-- /auto session=abcd1234 -->\n`
+    const board = await startBoard({ holdMs: 60_000, text, routes })
+    try {
+      // No wait for the minute: a minute turning only answers a page early with a board that is not yet Unsure, and it asks again.
+      assert.equal((await board.post('/api/messages/register', { agent: 'codex', session: thread, turn: 'turn1', surface: SURFACE_IDS.cli, unclaimed: true })).status, 200)
+      const ask = JSON.parse((await board.ask()).text).model.asks.find(one => one.session === thread)
+      const pressed = await board.post('/api/act', { key: ask.key, type: 'message', id: 'AB-CLOCK-1', text: 'Blue', session: ask.session, asked: ask.text, fp: ask.fp, connection: ask.delivery.id, turn: ask.delivery.turn })
+      assert.equal(pressed.status, 200, pressed.text)
+      const pressedAt = performance.now()
+      const store = join(board.root, 'messages', 'messages.json')
+      // What the clock reads: the receipt and when it last changed. (The idle receiver's lease ends meanwhile, and the store
+      // notes that it left; that is its own event, not the clock's.)
+      const receiptOf = () => JSON.parse(readFileSync(store, 'utf8')).messages.map(({ id, status, updated, claimed, error, reply }) => ({ id, status, updated, claimed, error, reply }))
+      const stored = receiptOf()
+      const unsure = EN.statusUnsure(EN.statusWhyNoAnswer)
+      // Each page holds the board it has and asks again whenever it is answered, until its card reads Unsure.
+      const watch = async page => {
+        let held = await board.ask(undefined, { page })
+        assert.ok(!held.text.includes(unsure), 'the message read Unsure as soon as it was sent')
+        while (performance.now() - pressedAt < 26_000) {
+          const next = await settledWithin(board.ask(held.etag, { page }), 26_000 - (performance.now() - pressedAt))
+          if (next === undefined) break
+          assert.equal(next.status, 200, next.text)
+          held = next
+          if (held.text.includes(unsure)) return held
+        }
+        return undefined
+      }
+      // A page in sight, and a second one on the same board (#1843, B4: only now-route messages have this clock).
+      const [first, second] = await Promise.all([watch('p-watch'), watch('')])
+      assert.ok(first !== undefined, 'the waiting page was not answered when the message passed its 20 s')
+      assert.ok(second !== undefined, 'the second waiting page was not answered when the message passed its 20 s')
+      const after = first.at - pressedAt
+      assert.ok(after >= 19_000 && after <= 25_000, `the page was answered ${Math.round(after)} ms after the press`)
+      // One wake answers both: the second page gets the Unsure line at the same time, not at a later check.
+      assert.ok(Math.abs(second.at - first.at) < 2_000, `the second page was answered ${Math.round(second.at - first.at)} ms after the first`)
+      // Reading the clock is no write: the store holds what the press stored, and a later read still says Unsure.
+      assert.deepEqual(receiptOf(), stored)
+      assert.ok((await board.ask()).text.includes(unsure))
+    } finally { await board.close() }
+  })
+
+  test('serve: an agy hold that starts, ends, or stops looking wakes the open board request, and a look that changes nothing does not (#2045)', async () => {
+    const conversation = 'synthetic-hold-wake'
+    const hold = mailboxId('antigravity', conversation)
+    // An agy TUI turn that ended on a question, with the routes the board ships: its card reads `nextTurn` until a hold looks.
+    const text = `## Synthetic hold
+<!-- auto session=cdef3456 agent=antigravity resume=${conversation} state=waiting updated=${new Date().toISOString()} -->
+### Hold wake fixture
+- [?] Blue or green?
+<!-- /auto session=cdef3456 -->
+`
+    const board = await startBoard({ holdMs: 60_000, text, routes: RECEIVER_ROUTES })
+    try {
+      await clearOfMinute(HOLD_ALIVE_MS + 12_000)
+      assert.equal((await board.post('/api/messages/mailbox-turn', { agent: 'antigravity', session: conversation, surface: SURFACE_IDS.antigravityTui })).status, 200)
+      const holdsOf = answer => JSON.parse(answer.text).messaging.holds
+      // What the waiting page draws: the card's line for this session.
+      const lineOf = answer => JSON.parse(answer.text).model.asks.find(one => one.session === conversation)?.line
+      // The hold lives in memory only: no file changes, so only its look can wake the page that waits.
+      const first = await board.ask()
+      assert.deepEqual(holdsOf(first), [])
+      assert.equal(lineOf(first), 'nextTurn')
+      const waiting = board.ask(first.etag)
+      await pause(200)
+      await board.ping({ 'x-board-hold': hold })
+      const started = await settledWithin(waiting, 3000)
+      assert.ok(started !== undefined, 'a hold that started left the open request waiting')
+      assert.deepEqual(holdsOf(started), [hold])
+      assert.equal(lineOf(started), 'now')
+      // A look that keeps the hold alive changes nothing: it builds nothing.
+      const kept = board.ask(started.etag)
+      await pause(200)
+      const atKeep = board.reads
+      await board.ping({ 'x-board-hold': hold })
+      await pause(300)
+      assert.equal(board.reads, atKeep, 'a look that kept the hold alive woke the open request')
+      // The hold's last word wakes it, and the board it gets reads no hold.
+      await board.ping({ 'x-board-hold': hold, 'x-board-hold-end': '1' })
+      const ended = await settledWithin(kept, 3000)
+      assert.ok(ended !== undefined, 'a hold that ended left the open request waiting')
+      assert.deepEqual(holdsOf(ended), [])
+      assert.equal(lineOf(ended), 'nextTurn')
+      // A hold whose looks stop: the open request is woken once HOLD_ALIVE_MS has passed since its last look.
+      const restarted = board.ask(ended.etag)
+      await pause(200)
+      const lastLook = performance.now()
+      await board.ping({ 'x-board-hold': hold })
+      const again = await settledWithin(restarted, 3000)
+      assert.ok(again !== undefined, 'a hold that started again left the open request waiting')
+      assert.equal(lineOf(again), 'now')
+      const stopped = await settledWithin(board.ask(again.etag), HOLD_ALIVE_MS + 3000)
+      assert.ok(stopped !== undefined, 'a hold whose looks stopped left the open request waiting')
+      assert.ok(stopped.at - lastLook >= HOLD_ALIVE_MS - 50, 'the request was woken before the hold had stopped')
+      assert.deepEqual(holdsOf(stopped), [])
+      assert.equal(lineOf(stopped), 'nextTurn')
+    } finally { await board.close() }
+  })
+
+  test('serve: a tab left open does not keep an idle server alive', async () => {
+    // The idle exit after 1.5 s; the page asks again at once each time its waiting request runs out.
+    const keepAsking = async (board, visible, ms) => {
+      let etag = (await board.ask()).etag
+      const began = performance.now()
+      while (performance.now() - began < ms) {
+        try {
+          const answer = await board.ask(etag, { headers: { 'x-board-visible': visible } })
+          if (answer.status === 200) etag = answer.etag
+        } catch { return }
+        if (await settledWithin(board.isStopped.then(() => true), 0)) return
+      }
+    }
+    // A tab in sight keeps it up while it waits, so the server does not go while someone reads the board, even when
+    // one wait lasts longer than the idle time.
+    const watched = await startBoard({ holdMs: 2500, idleMs: 1500 })
+    await keepAsking(watched, '1', 4000)
+    assert.equal(await settledWithin(watched.isStopped.then(() => true), 0), undefined, 'the server went while a tab in sight was waiting')
+    await watched.close()
+    // A hidden tab does not: the server goes after its idle time.
+    const hidden = await startBoard({ holdMs: 300, idleMs: 1500 })
+    await keepAsking(hidden, '0', 15_000)
+    assert.ok(await settledWithin(hidden.isStopped.then(() => true), 1000), 'the server stayed up while only a hidden tab was waiting')
+  })
+
+  test('serve: when the file watch fails, the page still updates within 3 s from a timer check', async () => {
+    // The watch cannot be set up at all.
+    {
+      const board = await startBoard({ holdMs: 60_000, fs: () => { throw Object.assign(new Error('synthetic: no watches left'), { code: 'ENOSPC' }) } })
+      await clearOfMinute(5000)
+      const first = await board.ask()
+      const waiting = board.ask(first.etag)
+      await pause(200)
+      const writtenAt = performance.now()
+      writeFileSync(board.progress, blockOf('Seen without a watch'))
+      const answer = await waiting
+      assert.equal(answer.status, 200)
+      assert.match(answer.text, /Seen without a watch/)
+      assert.ok(answer.at - writtenAt <= PAGE_FALLBACK_MS, `without a watch the change took ${Math.round(answer.at - writtenAt)} ms`)
+      await board.close()
+    }
+    // The watch was set up and then stopped with an error (its folder went away on Windows, say).
+    {
+      const watch = deafWatch()
+      const board = await startBoard({ holdMs: 60_000, fs: watch.fs })
+      assert.ok(watch.made.length >= 1, 'the server set up a watch')
+      await clearOfMinute(5000)
+      const first = await board.ask()
+      const waiting = board.ask(first.etag)
+      await pause(200)
+      watch.made[0].emit('error', Object.assign(new Error('synthetic: watch stopped'), { code: 'EPERM' }))
+      const failedAt = performance.now()
+      writeFileSync(board.progress, blockOf('Missed by the stopped watch'))
+      const answer = await waiting
+      assert.equal(answer.status, 200)
+      assert.match(answer.text, /Missed by the stopped watch/)
+      assert.ok(answer.at - failedAt <= PAGE_FALLBACK_MS, `after the watch stopped the change took ${Math.round(answer.at - failedAt)} ms`)
+      await board.close()
+    }
+    // The watch set up fine and never reports anything, and never fails (WSL's /mnt/c, some network mounts).
+    {
+      const watch = deafWatch()
+      const board = await startBoard({ holdMs: 60_000, fs: watch.fs })
+      await clearOfMinute(8000)
+      const first = await board.ask()
+      const waiting = board.ask(first.etag)
+      await pause(200)
+      const writtenAt = performance.now()
+      writeFileSync(board.progress, blockOf('Missed by the deaf watch'))
+      const answer = await waiting
+      assert.equal(answer.status, 200)
+      assert.match(answer.text, /Missed by the deaf watch/)
+      assert.ok(answer.at - writtenAt <= PAGE_FALLBACK_MS, `with a deaf watch the change took ${Math.round(answer.at - writtenAt)} ms`)
+      // Later changes come from the timer check.
+      const next = board.ask(answer.etag)
+      await pause(200)
+      const laterAt = performance.now()
+      writeFileSync(board.progress, blockOf('Seen from the timer'))
+      const later = await next
+      assert.match(later.text, /Seen from the timer/)
+      assert.ok(later.at - laterAt <= PAGE_FALLBACK_MS, `from the timer the change took ${Math.round(later.at - laterAt)} ms`)
+      await board.close()
+    }
+  })
+
+  test('serve: a page waiting on the board counts as open just now, and one replaced while it waits is told at once', async () => {
+    const board = await startBoard({ holdMs: 60_000 })
     await clearOfMinute(5000)
     const first = await board.ask()
     const waiting = board.ask(first.etag)
-    await pause(200)
-    const writtenAt = performance.now()
-    writeFileSync(board.progress, blockOf('Seen without a watch'))
-    const answer = await waiting
-    assert.equal(answer.status, 200)
-    assert.match(answer.text, /Seen without a watch/)
-    assert.ok(answer.at - writtenAt <= PAGE_FALLBACK_MS, `without a watch the change took ${Math.round(answer.at - writtenAt)} ms`)
+    // Longer than a page's last request alone would keep it "just now": the board command's open-window check reads this.
+    await pause(1500)
+    const { pageAgo } = await board.ping()
+    assert.ok(pageAgo !== null && pageAgo < 500, `a page in sight waiting on the board was last seen ${pageAgo} ms ago`)
+    // A newer page asks: the older one's waiting request is answered that the board moved (#265), not after its wait.
+    await board.ask(undefined, { page: 'p-newer' })
+    const moved = await settledWithin(waiting, 2000)
+    assert.ok(moved !== undefined, 'the replaced page was still waiting')
+    assert.deepEqual(JSON.parse(moved.text), { moved: true })
     await board.close()
-  }
-  // The watch was set up and then stopped with an error (its folder went away on Windows, say).
-  {
-    const watch = deafWatch()
-    const board = await startBoard({ holdMs: 60_000, fs: watch.fs })
-    assert.ok(watch.made.length >= 1, 'the server set up a watch')
-    await clearOfMinute(5000)
-    const first = await board.ask()
-    const waiting = board.ask(first.etag)
-    await pause(200)
-    watch.made[0].emit('error', Object.assign(new Error('synthetic: watch stopped'), { code: 'EPERM' }))
-    const failedAt = performance.now()
-    writeFileSync(board.progress, blockOf('Missed by the stopped watch'))
-    const answer = await waiting
-    assert.equal(answer.status, 200)
-    assert.match(answer.text, /Missed by the stopped watch/)
-    assert.ok(answer.at - failedAt <= PAGE_FALLBACK_MS, `after the watch stopped the change took ${Math.round(answer.at - failedAt)} ms`)
-    await board.close()
-  }
-  // The watch set up fine and never reports anything, and never fails (WSL's /mnt/c, some network mounts).
-  {
-    const watch = deafWatch()
-    const board = await startBoard({ holdMs: 60_000, fs: watch.fs })
-    await clearOfMinute(8000)
-    const first = await board.ask()
-    const waiting = board.ask(first.etag)
-    await pause(200)
-    const writtenAt = performance.now()
-    writeFileSync(board.progress, blockOf('Missed by the deaf watch'))
-    const answer = await waiting
-    assert.equal(answer.status, 200)
-    assert.match(answer.text, /Missed by the deaf watch/)
-    assert.ok(answer.at - writtenAt <= PAGE_FALLBACK_MS, `with a deaf watch the change took ${Math.round(answer.at - writtenAt)} ms`)
-    // Later changes come from the timer check.
-    const next = board.ask(answer.etag)
-    await pause(200)
-    const laterAt = performance.now()
-    writeFileSync(board.progress, blockOf('Seen from the timer'))
-    const later = await next
-    assert.match(later.text, /Seen from the timer/)
-    assert.ok(later.at - laterAt <= PAGE_FALLBACK_MS, `from the timer the change took ${Math.round(later.at - laterAt)} ms`)
-    await board.close()
-  }
+  })
+
+  test('serve: a poll that changes its connection\'s hold reason wakes the open board request, and one that says the same reason again does not (#1511)', async () => {
+    const thread = '22222222-3333-4444-8555-666666666666'
+    const route = { line: 'now', record: 'docs/validation/synthetic.md', surfaces: [SURFACE_IDS.cli] }
+    const routes = ['live', 'turn'].map(kind => ({ agent: 'codex', kind, routes: { idle: route, working: route, ended: { line: 'none', record: null, surfaces: [] } } }))
+    const text = `## Synthetic hold\n<!-- auto session=bcde2345 agent=codex resume=${thread} state=waiting updated=${new Date().toISOString()} -->\n### Hold fixture\n- [?] Blue or green?\n<!-- /auto session=bcde2345 -->\n`
+    const board = await startBoard({ holdMs: 60_000, text, routes })
+    try {
+      await clearOfMinute(8000)
+      const registered = JSON.parse((await board.post('/api/messages/register', { agent: 'codex', session: thread, turn: 'turn1', surface: SURFACE_IDS.cli })).text)
+      const credentials = { connection: registered.id, secret: registered.secret, turn: 'turn1' }
+      const first = await board.ask()
+      // The reason lives in memory only: no file changes, so only the poll itself can wake the page that waits.
+      const waiting = board.ask(first.etag)
+      await pause(200)
+      const polledAt = performance.now()
+      assert.equal((await board.post('/api/messages/poll', { ...credentials, receive: false, reason: 'busy' })).status, 200)
+      const woken = await settledWithin(waiting, 3000)
+      assert.ok(woken !== undefined, 'a poll that changed the hold reason left the open request waiting')
+      assert.ok(woken.at - polledAt < 3000)
+      assert.equal(JSON.parse(woken.text).model.asks.find(one => one.session === thread).lineText, EN.serveHoldBusy)
+      // The same reason again changes no words: it builds nothing.
+      const again = board.ask(woken.etag)
+      await pause(200)
+      const atSame = board.reads
+      assert.equal((await board.post('/api/messages/poll', { ...credentials, receive: false, reason: 'busy' })).status, 200)
+      await pause(300)
+      assert.equal(board.reads, atSame, 'a poll with the same hold reason woke the open request')
+      await board.close()
+      await again.catch(() => undefined)
+    } finally { await board.close() }
+  })
 })
 
 test('serve: a custom folder is quoted literally, so $ and backticks reach the shell unchanged (#1304)', () => {
@@ -584,53 +700,6 @@ test('serve: the update command leaves a retired agent out, even with its record
       if (before === undefined) delete globalThis.AGENT_BOARD
       else globalThis.AGENT_BOARD = before
     }
-  } finally { await board.close() }
-})
-
-test('serve: a waiting page is answered when a message passes its 20 s, with no store change, and two waiting pages get the same line (#1843)', async () => {
-  const thread = '11111111-2222-4333-8444-555555555555'
-  const route = { line: 'now', record: 'docs/validation/synthetic.md', surfaces: [SURFACE_IDS.cli] }
-  // A synthetic recorded route that goes in now, for a Codex receiver joined by turn or by session.
-  const routes = ['live', 'turn'].map(kind => ({ agent: 'codex', kind, routes: { idle: route, working: route, ended: { line: 'none', record: null, surfaces: [] } } }))
-  const text = `## Synthetic watch\n<!-- auto session=abcd1234 agent=codex resume=${thread} state=waiting updated=${new Date().toISOString()} -->\n### Clock fixture\n- [?] Blue or green?\n<!-- /auto session=abcd1234 -->\n`
-  const board = await startBoard({ holdMs: 60_000, text, routes })
-  try {
-    // No wait for the minute: a minute turning only answers a page early with a board that is not yet Unsure, and it asks again.
-    assert.equal((await board.post('/api/messages/register', { agent: 'codex', session: thread, turn: 'turn1', surface: SURFACE_IDS.cli, unclaimed: true })).status, 200)
-    const ask = JSON.parse((await board.ask()).text).model.asks.find(one => one.session === thread)
-    const pressed = await board.post('/api/act', { key: ask.key, type: 'message', id: 'AB-CLOCK-1', text: 'Blue', session: ask.session, asked: ask.text, fp: ask.fp, connection: ask.delivery.id, turn: ask.delivery.turn })
-    assert.equal(pressed.status, 200, pressed.text)
-    const pressedAt = performance.now()
-    const store = join(board.root, 'messages', 'messages.json')
-    // What the clock reads: the receipt and when it last changed. (The idle receiver's lease ends meanwhile, and the store
-    // notes that it left; that is its own event, not the clock's.)
-    const receiptOf = () => JSON.parse(readFileSync(store, 'utf8')).messages.map(({ id, status, updated, claimed, error, reply }) => ({ id, status, updated, claimed, error, reply }))
-    const stored = receiptOf()
-    const unsure = EN.statusUnsure(EN.statusWhyNoAnswer)
-    // Each page holds the board it has and asks again whenever it is answered, until its card reads Unsure.
-    const watch = async page => {
-      let held = await board.ask(undefined, { page })
-      assert.ok(!held.text.includes(unsure), 'the message read Unsure as soon as it was sent')
-      while (performance.now() - pressedAt < 26_000) {
-        const next = await settledWithin(board.ask(held.etag, { page }), 26_000 - (performance.now() - pressedAt))
-        if (next === undefined) break
-        assert.equal(next.status, 200, next.text)
-        held = next
-        if (held.text.includes(unsure)) return held
-      }
-      return undefined
-    }
-    // A page in sight, and a second one on the same board (#1843, B4: only now-route messages have this clock).
-    const [first, second] = await Promise.all([watch('p-watch'), watch('')])
-    assert.ok(first !== undefined, 'the waiting page was not answered when the message passed its 20 s')
-    assert.ok(second !== undefined, 'the second waiting page was not answered when the message passed its 20 s')
-    const after = first.at - pressedAt
-    assert.ok(after >= 19_000 && after <= 25_000, `the page was answered ${Math.round(after)} ms after the press`)
-    // One wake answers both: the second page gets the Unsure line at the same time, not at a later check.
-    assert.ok(Math.abs(second.at - first.at) < 2_000, `the second page was answered ${Math.round(second.at - first.at)} ms after the first`)
-    // Reading the clock is no write: the store holds what the press stored, and a later read still says Unsure.
-    assert.deepEqual(receiptOf(), stored)
-    assert.ok((await board.ask()).text.includes(unsure))
   } finally { await board.close() }
 })
 
