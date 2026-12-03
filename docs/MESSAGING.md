@@ -318,14 +318,17 @@ What each side may rely on:
   poll. A board started again has seen no `Stop` and waits again.
 - **Turn log lines.** There is no lock and no record file. A line has a newline on each side and is one write on a
   descriptor opened for append, so a line that was cut stands apart from its neighbours: a start is 36 bytes, a stop at
-  most 70 and an end mark at most 54. A stop counts only if it has the exact shape, ends in a newline and names a size no
-  larger than its own offset; an end mark counts only if it is whole and names the size of the last stop line before it;
-  any other line starting with `E` is ignored, as an older board ignores an end mark, and every other non-empty line is a
-  start, so a cut start still holds the wake. Each append is tried three times, 10 ms and 25 ms apart, with a new token. A start the hook worker could
-  not append is appended by the board script; a `Stop` the worker could not append hands the size it read to the board
-  script, which appends it only if it is a whole number no larger than the log's size now; a `Stop` hand-on with no usable
-  size appends nothing. A log that is a link or has a second name is never written through, by the worker or the board
-  script. A `Stop` that dies before its line leaves the turn open until the next `Stop`. No rule compares a date.
+  most 70 and an end mark at most 54. A stop counts only if it has the exact shape, ends in a newline and names a size
+  no larger than its own offset; an end mark counts only if it is whole and a stop line before it names its size. The
+  last stop line has its mark once there are as many marks for its size as stop lines that name it: two `Stop` workers
+  that both read the log before either wrote name one size, and one mark does not say that the other has returned. Any
+  other line starting with `E` is ignored, as an older board ignores an end mark, and every other non-empty line is a
+  start, so a cut start still holds the wake. Each append is tried three times, 10 ms and 25 ms apart, with a new
+  token. A start the hook worker could not append is appended by the board script; a `Stop` the worker could not append
+  hands the size it read to the board script, which appends it only if it is a whole number no larger than the log's
+  size now; a `Stop` hand-on with no usable size appends nothing. A log that is a link or has a second name is never
+  written through, by the worker or the board script. A `Stop` that dies before its line leaves the turn open until the
+  next `Stop`. No rule compares a date.
 - **Not covered.** Between the board's yes and the sidecar's `send-message` call the person may start a turn; a `Stop`
   hook that starts after the next turn's start reads that turn's number and ends it while it runs (only a turn number
   in the `Stop` input, or the app waiting for its `Stop` hook, closes that); a turn whose turn-start hook never ran

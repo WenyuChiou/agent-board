@@ -166,27 +166,34 @@ const forEachLine = (text: string, each: (line: string, offset: number, isWhole:
 // an unterminated tail, so anything unknown holds a wake. A stop is a whole line of the grammar whose size is at most its own
 // offset, since the size is read before the line is appended and the log only grows; a line that names a size past itself
 // is a forgery or a fault and is ignored, like every other line that begins with E. `stopped` counts the starts that begin
-// before the largest size any stop named. An end mark counts only for the last stop line before it that names the same
-// size, so one that comes after a newer Stop's line says nothing of it.
+// before the largest size any stop named. An end mark counts for the size it names, once a stop line before it names that
+// size, so one that comes after a newer Stop's line says nothing of it. Two workers that both read the log before either
+// wrote name one size, and their marks cannot be told apart: the last stop line has its end mark only once there are as
+// many marks for its size as stop lines that name it.
 export const turnsOfLog = (text: string): TurnLog => {
   let started = 0, largest = 0
-  let last: { line: number; size: number; isReturned: boolean } | undefined
+  let last: { line: number; size: number } | undefined
   const offsets: number[] = []
+  const named = new Map<number, { stops: number; marks: number }>()
   forEachLine(text, (line, offset, isWhole) => {
     if (line === '') return
     if (!line.startsWith('E')) { started += 1; offsets.push(offset); return }
     if (!isWhole) return
     const mark = RETURN_LINE.exec(line)
-    if (mark !== null) { if (last !== undefined && Number(mark[1]) === last.size) last.isReturned = true; return }
+    if (mark !== null) { const same = named.get(Number(mark[1])); if (same !== undefined) same.marks += 1; return }
     const found = STOP_LINE.exec(line)
     if (found === null) return
     const size = Number(found[1]), at = Number(found[2])
     if (!Number.isSafeInteger(size) || !Number.isSafeInteger(at) || size > offset) return
     largest = Math.max(largest, size)
-    last = { line: offset, size, isReturned: false }
+    last = { line: offset, size }
+    const same = named.get(size)
+    if (same === undefined) named.set(size, { stops: 1, marks: 0 })
+    else same.stops += 1
   })
   const stopped = offsets.filter(offset => offset < largest).length
-  return { started, stopped, ...(last === undefined ? {} : { stop: { line: last.line, isReturned: last.isReturned } }), size: text.length }
+  const own = last === undefined ? undefined : named.get(last.size)!
+  return { started, stopped, ...(own === undefined ? {} : { stop: { line: last!.line, isReturned: own.marks >= own.stops } }), size: text.length }
 }
 // The board's record of a conversation's last stop line (#1890), on its own monotonic clock and never a wall clock: where
 // the line begins, the clock when a poll first read it, and when a poll first read its end mark.

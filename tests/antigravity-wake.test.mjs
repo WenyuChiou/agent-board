@@ -1471,6 +1471,34 @@ test('a late end mark from an earlier Stop does not shorten a newer Stop\'s wait
   assert.deepEqual(ids(w.poll(T + NO_MARK)), ['m'])
 }))
 
+test('an end mark counts for two Stops that read one log size only once each of them has written its own', async () => {
+  // Both workers read the log before either wrote its line, so both lines name one size. One mark then lands: whose it is
+  // cannot be told, and the other worker is still running.
+  await using(w => {
+    running(w)
+    const size = w.stop(APP, T - 20_000, false, { isMarkLost: true })
+    w.stop(APP, T - 20_000, false, { size, isMarkLost: true })
+    w.poll(T)
+    w.send(APP, 'm', T)
+    w.markEnd(APP, size)
+    for (const later of [1, 1 + IDLE, NO_MARK - 1]) assert.deepEqual(ids(w.poll(T + later)), [], String(later))
+    assert.deepEqual(ids(w.poll(T + NO_MARK)), ['m'])
+  })
+  // One worker's line and mark land before the other's line; the wait starts once the other's mark is there too.
+  await using(w => {
+    running(w)
+    const size = w.stop(APP, T - 20_000)
+    w.stop(APP, T - 20_000, false, { size, isMarkLost: true })
+    w.poll(T)
+    w.send(APP, 'm', T)
+    assert.deepEqual(ids(w.poll(T + IDLE)), [])
+    w.markEnd(APP, size)
+    assert.deepEqual(ids(w.poll(T + 1500)), [])
+    assert.deepEqual(ids(w.poll(T + 1500 + IDLE - 1)), [])
+    assert.deepEqual(ids(w.poll(T + 1500 + IDLE)), ['m'])
+  })
+})
+
 test('a second Stop with no start between starts the idle wait again from the poll that first saw it', async () => {
   await using(w => {
     running(w)
