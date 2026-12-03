@@ -15882,6 +15882,85 @@ test('the agent first page keeps step notes and card notes on one line with thei
   } finally { await board.close() }
 })
 
+// Notes the list cut (#2143): one task's notes, with a word only past the list's line.
+const cutNotesPage = async () => {
+  const context = `${'Background for the synthetic review '.repeat(8).trim()} quokka-checklist ${'and more synthetic words '.repeat(4).trim()}`
+  const source = [
+    groupedBlock('47700931', 'codex', 'working', 'clip-repo', 'Review the plan', [`> Context: ${context}`, '- [~] Read the synthetic plan']),
+    groupedBlock('47700932', 'codex', 'working', 'clip-repo', 'Other synthetic work', ['- [~] Something else']),
+  ].join('\n')
+  const { board, model, html } = await groupedPage(source)
+  const row = model.groups.flatMap(group => group.rows).find(one => one.title === 'Review the plan')
+  assert.ok(row.isContextCut && !row.contextLine.includes('quokka'), row.contextLine)
+  // Each GET the page sends is answered by the board, or held, or refused, as a test says.
+  const answers = []
+  const asked = async request => {
+    const how = answers.shift() ?? 'board'
+    if (how === 'refuse') return { ok: false, json: async () => ({}) }
+    const answer = await board.call('GET', request.path)
+    if (how !== 'board') await how
+    return { ok: answer.status < 400, json: async () => answer.json() }
+  }
+  const dom = await pageDom(html, model, { post: asked })
+  const clipOf = () => clipsOf(dom).find(node => node.childNodes[0].childNodes.some(child => child.className === 'short' && child.textContent === row.contextLine))
+  const wholeOf = clip => clip.childNodes[0].childNodes.find(child => child.className === 'whole').textContent
+  const items = () => dom.requests.filter(request => request.path.startsWith('/api/item'))
+  return { board, model, dom, context, row, answers, clipOf, wholeOf, items }
+}
+
+test('notes still loading when the board is drawn again fill the new box, from one request (#2143)', async () => {
+  const { board, model, dom, context, answers, clipOf, wholeOf, items } = await cutNotesPage()
+  try {
+    let answer
+    answers.push(new Promise(done => { answer = done }))
+    const clip = clipOf()
+    clip.open = true
+    clip.events.toggle()
+    // A changed board, as the next poll brings it, is drawn again.
+    await dom.redraw({ ...model, warning: 'Synthetic change' })
+    const drawn = clipOf()
+    assert.notEqual(drawn, clip)
+    assert.equal(drawn.open, true)
+    answer()
+    await dom.settle()
+    assert.equal(wholeOf(clipOf()), context)
+    assert.equal(items().length, 1)
+  } finally { await board.close() }
+})
+
+test('notes that do not load say so in the open box, and its press asks again (#2143)', async () => {
+  const { board, dom, context, answers, clipOf, wholeOf, items } = await cutNotesPage()
+  try {
+    answers.push('refuse')
+    const clip = clipOf()
+    clip.open = true
+    clip.events.toggle()
+    await dom.settle()
+    const retry = clip.childNodes.find(child => child.tag === 'button')
+    assert.ok(retry && !retry.hidden && retry.textContent === EN.pressFailed, JSON.stringify(clip.childNodes.map(child => [child.tag, child.textContent])))
+    assert.notEqual(wholeOf(clip), context)
+    retry.events.click()
+    await dom.settle()
+    assert.equal(wholeOf(clip), context)
+    assert.equal(retry.hidden, true)
+    assert.equal(items().length, 2)
+  } finally { await board.close() }
+})
+
+test('a search finds a word past the line the list sends of a task\'s notes (#2143)', async () => {
+  const { board, dom, items } = await cutNotesPage()
+  try {
+    assert.ok(shownWords(dom.node('board')).includes('Other synthetic work'))
+    const search = dom.node('side-search')
+    search.value = 'quokka'
+    search.events.input()
+    await dom.settle()
+    const shown = shownWords(dom.node('board'))
+    assert.ok(shown.includes('Review the plan') && !shown.includes('Other synthetic work'), shown)
+    assert.equal(items().length, 1)
+  } finally { await board.close() }
+})
+
 test('closing a clipped step or step fold right before a redraw stays closed and ignores its stale toggle (#1456)', async () => {
   const step = 'Review the complete synthetic rollout plan'
   const note = 'Detailed note repeated '.repeat(8).trim()

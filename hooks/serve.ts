@@ -2651,34 +2651,65 @@ const PAGE_SCRIPT = String.raw`
     add(box, add(el('summary'), el('span', 'short', short || whole), el('span', 'whole', whole)));
     return box;
   }
-  // An item's notes (#2143): the board's list carries one line of them. The first time the box is open the whole
-  // notes come from /api/item, once; they are kept for the item until they change (its contextFp).
+  // An item's notes (#2143): the board's list carries one line of them. The whole notes come from /api/item the first
+  // time a box of them opens, or when a search needs them, once for each fingerprint (contextFp): items that share
+  // notes share one request, and every box that waits on it is filled when it answers.
   var contexts = Object.create(null);
   function wholeContext(item) {
-    var kept = contexts[item.key];
-    return item.context || (kept && kept.fp === item.contextFp && kept.text) || item.contextLine || '';
+    var kept = item.contextFp ? contexts[item.contextFp] : null;
+    return item.context || (kept && kept.text) || item.contextLine || '';
+  }
+  function loadContext(item) {
+    var fp = item.contextFp;
+    var kept = contexts[fp];
+    if (kept) return kept.pending || Promise.resolve(kept.text);
+    var pending = call('/api/item?key=' + encodeURIComponent(item.key), undefined, undefined, false, true).then(function (data) {
+      var text = data && data.ok && data.item && typeof data.item.context === 'string' ? data.item.context : '';
+      if (!text) throw new Error('no notes');
+      contexts[fp] = { text: text };
+      return text;
+    });
+    contexts[fp] = { pending: pending };
+    // A failed request is forgotten, so the next open or search asks again.
+    pending.catch(function () { if (contexts[fp] && contexts[fp].pending === pending) delete contexts[fp]; });
+    return pending;
   }
   function contextBox(item, ref) {
     var box = detailsBox(ref, 'clip context');
     var whole = el('span', 'whole', wholeContext(item));
     add(box, add(el('summary'), el('span', 'short', clean(item.contextLine || item.context)), whole));
     if (item.context || !item.isContextCut) return box;
-    var key = item.key;
+    // Notes that did not load say so in the open box, with a press that asks again.
+    var retry = null;
     var load = function () {
-      var kept = contexts[key];
-
-      if (box.open !== true || kept && kept.fp === item.contextFp) return;
-      contexts[key] = { fp: item.contextFp, text: '' };
-      call('/api/item?key=' + encodeURIComponent(key), undefined, undefined, false, true).then(function (data) {
-        var text = data && data.ok && data.item && typeof data.item.context === 'string' ? data.item.context : '';
-        if (!text) { delete contexts[key]; return; }
-        contexts[key] = { fp: item.contextFp, text: text };
-        setText(whole, text);
-      }, function () { delete contexts[key]; });
+      var kept = contexts[item.contextFp];
+      if (box.open !== true || kept && kept.text) return;
+      if (retry) retry.hidden = true;
+      loadContext(item).then(function (text) { setText(whole, text); }, function () {
+        if (!retry) {
+          retry = button(w('pressFailed'), load, 'context', false, true);
+          add(box, retry);
+        }
+        retry.hidden = false;
+      });
     };
     box.addEventListener('toggle', load);
     load();
     return box;
+  }
+  // A search reads the whole notes (#2143): while one is typed, the notes the list cut are loaded, and the board is
+  // drawn again once they are in.
+  function loadSearchContexts() {
+    if (!pg.query.trim()) return;
+    var asked = Object.create(null);
+    var loads = [];
+    Object.keys(pg.sources).forEach(function (key) {
+      var one = pg.sources[key];
+      if (!one || one.context || !one.isContextCut || !one.contextFp || contexts[one.contextFp] || asked[one.contextFp]) return;
+      asked[one.contextFp] = true;
+      loads.push(loadContext(one).then(function () { return true; }, function () { return false; }));
+    });
+    if (loads.length) Promise.all(loads).then(function (done) { if (done.indexOf(true) !== -1 && pg.model) draw(pg.model); });
   }
   function agentMark(agent, label) {
     var first = String(agent || '').toLowerCase().split(/\s+/)[0];
@@ -2972,7 +3003,7 @@ const PAGE_SCRIPT = String.raw`
   }
   function searchHaystack(ref) {
     var one = source(ref);
-    var chunks = [projectOf(ref), ref.project, one.project, one.title, one.task, one.text, one.note, one.context || one.contextLine];
+    var chunks = [projectOf(ref), ref.project, one.project, one.title, one.task, one.text, one.note, wholeContext(one)];
     if (Array.isArray(one.steps)) one.steps.forEach(function (step) { chunks.push(step.text, step.note); });
     if (Array.isArray(one.questions)) one.questions.forEach(function (q) { chunks.push(q); });
     return foldSearchText(chunks.filter(Boolean).join(' '));
@@ -5055,6 +5086,7 @@ const PAGE_SCRIPT = String.raw`
     view.agents.forEach(function (agent) { if (pg.ids.indexOf(agent.agent) === -1) pg.ids.push(agent.agent); });
     pg.sources = {};
     [].concat(model.asks || [], model.reminder || [], model.older || [], model.idle || [], model.stopped || [], (model.groups || []).flatMap(function (group) { return group.rows; }), model.turns || [], model.recent || [], model.finished || []).forEach(function (item) { if (item.key) pg.sources[item.key] = Object.assign({}, pg.sources[item.key], item); });
+    loadSearchContexts();
     var questionKeys = Object.create(null);
     (model.asks || []).forEach(function (ask) { questionKeys[ask.key] = true; });
     Object.keys(cardChoices).forEach(function (key) { if (!questionKeys[key]) delete cardChoices[key]; });
@@ -5413,6 +5445,7 @@ const PAGE_SCRIPT = String.raw`
     sideSearchInput.addEventListener('input', function () {
       pg.query = sideSearchInput.value || '';
       layout();
+      loadSearchContexts();
     });
     sideSearchInput.addEventListener('keydown', function (e) {
       if (e.key !== 'Escape') return;
