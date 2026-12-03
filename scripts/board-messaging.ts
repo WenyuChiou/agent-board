@@ -328,6 +328,14 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
     save(expireMailboxes(next, now), now)
     for (const one of gone) connections.delete(one.id)
   }
+  // A closed Codex terminal window's resume connection takes an agent's message only when the card would send it (#2037): the
+  // same decision the board's own send makes, so a row at work, or ended another way, is refused. Other connections keep their
+  // own rules.
+  const checkCliResume = (target: { id: string; agent: string; surface?: string }, now: number): void => {
+    if (!('surface' in target) || target.agent !== 'codex' || target.surface !== SURFACE_IDS.codexCli) return
+    const decision = sendDecision(target.id, offered(), state.mailboxes ?? [], gate?.stateOfSession ?? (() => undefined), gate?.routes ?? [], now)
+    if (!decision.canSend) throw Object.assign(new Error(decision.reason === 'CONTESTED' ? 'CONTESTED' : decision.reason === 'OFFLINE' || decision.reason === 'NO_TARGET' ? 'OFFLINE' : 'NO_RECORDED_ROUTE'), { decision })
+  }
   const authenticated = (id: unknown, secret: unknown, now: number): Live => {
     const one = connections.get(messageId(id))
     if (!one || typeof secret !== 'string' || !same(one.secret, secret) || one.expires <= now) throw new Error('CONNECTOR_NOT_CONNECTED')
@@ -422,13 +430,8 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
         const target = live.length > 1 ? { ...live[0]!, contested: true } : live[0] ?? mailbox
         const existing = state.messages.find(one => one.id === body.id)
         if (existing && existing.to !== address(agent, session)) throw new Error('ID_CONFLICT')
-        // A closed Codex terminal window's resume connection takes an agent's message only when the card would send it (#2037):
-        // the same decision the board's own send makes, so a row at work, or ended another way, is refused here too. Other
-        // connections keep their own rules.
-        if (!existing && target !== undefined && 'surface' in target && target.agent === 'codex' && target.surface === SURFACE_IDS.codexCli) {
-          const decision = sendDecision(target.id, offered(), state.mailboxes ?? [], gate?.stateOfSession ?? (() => undefined), gate?.routes ?? [], now)
-          if (!decision.canSend) throw Object.assign(new Error(decision.reason === 'CONTESTED' ? 'CONTESTED' : decision.reason === 'OFFLINE' || decision.reason === 'NO_TARGET' ? 'OFFLINE' : 'NO_RECORDED_ROUTE'), { decision })
-        }
+        // A closed Codex terminal window's resume connection: the card's decision (#2037).
+        if (!existing && target !== undefined) checkCliResume(target, now)
         // Nothing here proves who a sender is: every caller holds the same token, so `from` is a claim. A name is kept only where main
         // kept it (#1776): to an MCP mailbox whose own folder digest the caller names, with no live connection to the session and no
         // `crossProject`. A digest taken from a report may let the message in, never a name.
@@ -518,6 +521,8 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
             if (first !== undefined) throw Object.assign(new Error('ANSWER_OPEN'), { receipt: shownMessage(first) })
           }
         }
+        // An agent's send made with its own connection meets the same check (#2037).
+        else if (from !== 'board' && target !== undefined && !state.messages.some(one => one.id === input.id)) checkCliResume(target, now)
         const queued = queueMessage(state, input, from, target, now, sender?.origin ?? 'local', undefined, line, surface)
         save(queued.state, now)
         // The nonce is the receiver's alone; a retried send never learns it.
