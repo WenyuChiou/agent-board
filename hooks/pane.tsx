@@ -17,7 +17,7 @@ import { agentLabel } from './strings'
 import { askColor, stepColor, toneColor } from './palette'
 import type { Palette } from './palette'
 import { isLiveAsk, OLDER_SHOWN, PROJECT_SHOWN, questionHead, replyHint } from './view'
-import { latestMessage, messageStatus } from './message-status'
+import { receiptMessage, receiptStatus } from './receipt-view'
 import type { StatusMessage, StatusTone } from './message-status'
 import type { Message } from './messaging'
 import { barPieces, barRole, DEFAULT_BAR_STYLE } from './progress-bar'
@@ -106,7 +106,8 @@ export type PaneModel = {
   // The progress bar's style, from the board's settings file (#1085); absent means Ink.
   barStyle?: BarStyle
   // The messages the board sent, from the page's message store as the last look read it (#232); absent with no store.
-  messages?: readonly (StatusMessage & Pick<Message, 'to'>)[]
+  // A message held for a running app turn carries its turn and route, so it reads accepted here as on the page (#2150).
+  messages?: readonly (StatusMessage & Pick<Message, 'to'> & Partial<Pick<Message, 'turn' | 'awaitsStart'>> & { isAfterAppQuit?: boolean })[]
   // The clock at this draw, which the store was read at and which times those messages; the view's own time when absent.
   messagesAt?: number
   // This pane's own session, as the board addresses it, for the status line on its card (#232); absent with none.
@@ -257,8 +258,8 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
   const messageLine = (item: { agent: string; nativeSession?: string; at?: number; questionId?: string; ageStage?: WaitingItem['ageStage'] }, indent = 0) => {
     if (model.messages === undefined || model.messages.length === 0) return null
     const isKept = item.ageStage === 'reminder' || item.ageStage === 'older'
-    const one = latestMessage(model.messages, item.agent, isKept ? undefined : item.nativeSession, item.questionId)
-    const status = one === undefined ? null : messageStatus(one, model.messagesAt ?? view.now, s, item.at)
+    const one = receiptMessage(model.messages, item.agent, isKept ? undefined : item.nativeSession, item.questionId, view.waiting)
+    const status = one === undefined ? null : receiptStatus(one, model.messagesAt ?? view.now, s, item.at)
     if (status === null) return null
     const line = status.state === 'read' ? s.statusRead('') : status.line
     return (

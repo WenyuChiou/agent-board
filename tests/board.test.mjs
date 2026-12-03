@@ -13381,11 +13381,19 @@ test('a sent message shows sending, then the reply or a failure with Send again'
   assert.deepEqual(refused.requests.map(request => request.body.text), ['No', 'No'])
   // And a reply that arrives as a rejected receipt waits for the person again, with the same two buttons.
   const rejected = redesignModel()
-  rejected.asks = [{ ...model.asks[0], receipt: { id: 'm2', status: 'rejected', reply: '', shown: { state: 'notDelivered', line: EN.statusNotDelivered(EN.statusWhyRefused), tone: 'alert' } } }]
+  // The server says whether a receipt failed (isFailed, hooks/receipt-view.ts, #2150); the page draws Send again by it.
+  rejected.asks = [{ ...model.asks[0], receipt: { id: 'm2', status: 'rejected', reply: '', isFailed: true, shown: { state: 'notDelivered', line: EN.statusNotDelivered(EN.statusWhyRefused), tone: 'alert' } } }]
   await refused.redraw(rejected)
   const line = descendants(card(refused)).find(node => node.className === 'receipt t-alert')
   assert.equal(line.textContent, EN.statusNotDelivered(EN.statusWhyRefused))
   assert.deepEqual(descendants(line.parentNode).filter(node => node.tag === 'button').map(node => node.textContent), [EN.serveRetry, EN.serveCopyMessage])
+  // A message whose turn ended uncertain failed too, as the server's receipt says: the same two buttons (#2150).
+  const ended = redesignModel()
+  ended.asks = [{ ...model.asks[0], receipt: { id: 'm3', status: 'uncertain', error: 'TURN_ABORTED', reply: '', isFailed: true, shown: { state: 'unsure', line: EN.statusUnsure(EN.statusWhyTurnStopped), tone: 'alert' } } }]
+  await refused.redraw(ended)
+  const endedLine = descendants(card(refused)).find(node => node.className === 'receipt t-alert')
+  assert.equal(endedLine.textContent, EN.statusUnsure(EN.statusWhyTurnStopped))
+  assert.deepEqual(descendants(endedLine.parentNode).filter(node => node.tag === 'button').map(node => node.textContent), [EN.serveRetry, EN.serveCopyMessage])
 })
 
 test('words sent again after a Claude message went nowhere are a new message, not the old one', async () => {

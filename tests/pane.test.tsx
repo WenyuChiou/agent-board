@@ -1,7 +1,7 @@
 import { boardRun } from '../hooks/board-commands'
 import { mailboxId } from '../hooks/hook-messages'
 import { messageStatus } from '../hooks/message-status'
-import { queueMessage } from '../hooks/messaging'
+import { queueMessage, SURFACE_IDS } from '../hooks/messaging'
 import type { Message, MessageState } from '../hooks/messaging'
 import { queuedMessagingOf } from '../hooks/queued-store'
 import { visiblePaneText } from './fixtures/pane-world'
@@ -4425,6 +4425,32 @@ test('the pane times a message status by the clock at its draw, not the view\'s 
     expect(drawn).not.toContain(queued.line)
     expect(drawn).toContain(goneAt(ROW_AT + 25_100).line)
     expect(drawn).not.toContain(goneAt(ROW_AT + 5100).line)
+  } finally { await ui.unmount() }
+})
+
+// #2150: a message held for a running Codex desktop app turn (its receiver said `starting`; no receipt yet) reads Delivered
+// on the page; the pane read the raw claim and said Unsure once 20 s passed. It now reads it by hooks/receipt-view.ts.
+test('the pane reads a message held for a running app turn as delivered, as the page does (#2150)', async ($, on) => {
+  const box = { id: mailboxId('codex', ROW_LATE), agent: 'codex', session: ROW_LATE, surface: SURFACE_IDS.codexApp, turn: 'session' as const, scope: 'mailbox' as const, expires: ROW_AT + 3_600_000 }
+  const sent = ROW_AT - 10 * 60_000
+  const queued = queueMessage({ messages: [], mailboxes: [box] }, { id: 'SYNTHETIC-APP-TURN', text: 'Blue', target: box.id, turn: 'session' }, 'board', box, sent).state
+  const messages = queued.messages.map(one => ({ ...one, status: 'uncertain' as const, error: '', claimed: sent + 1000, updated: sent + 2000 }))
+  const store = JSON.stringify({ version: 2, ...queued, messages })
+  const world: World = { files: new Map([[FILE, rowBoard], [RECEIPT_STORE, store]]), mtime: 1, hasTasks: true, store: { lang: 'en', autoConnectOff: true, opened: ['others'] } }
+  const clock = engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/persona_framework', surface: 'desktop', isInteractive: true })
+  await clock.advance(5100)
+  const now = ROW_AT + 5100
+  const one = queuedMessagingOf(store, now).messages[0]!
+  expect(one.isAfterAppQuit).toBe(true)
+  // The raw claim alone reads Unsure, past its 20 s.
+  expect(messageStatus(one, now, EN)!.state).toBe('unsure')
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+  try {
+    const drawn = visiblePaneText(await ui.drawn())
+    expect(drawn).toContain('Synthetic late row')
+    expect(drawn).toContain(EN.statusDelivered(relativeTime(sent + 2000, now, EN)))
+    expect(drawn).not.toContain(messageStatus(one, now, EN)!.line)
   } finally { await ui.unmount() }
 })
 
