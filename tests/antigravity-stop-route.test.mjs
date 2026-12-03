@@ -1541,13 +1541,21 @@ test('agy StopHold ends and claims nothing once agy logs that it is shutting dow
   assert.equal(srv.storeState().messages.find(one => one.id === 'msg-after-quit').status, 'queued')
 }))
 
-test('agy long hold: a write-ahead log that went or shrank reads as agy folding it into the database, any other change does not', () => {
+test('agy long hold: a write-ahead log that went or shrank, or a database written while the log stays as it was, reads as agy folding the log into the database; any other change does not', () => {
   assert.equal(delivery.isWalFold('10:1|50:2', '60:3|'), true)
   assert.equal(delivery.isWalFold('10:1|50:2', '60:3|0:4'), true)
+  // A fold under way: the database is written, the log not yet removed.
+  assert.equal(delivery.isWalFold('10:1|50:2', '60:3|50:2'), true)
   assert.equal(delivery.isWalFold('10:1|50:2', '10:1|80:5'), false)
   assert.equal(delivery.isWalFold('10:1|50:2', '10:1|50:9'), false)
+  assert.equal(delivery.isWalFold('10:1|50:2', '60:3|50:9'), false)
+  // With no log before, a database write is a change, not a fold.
+  assert.equal(delivery.isWalFold('10:1|', '60:3|'), false)
   assert.equal(delivery.isWalFold('10:1|', '60:3|5:6'), false)
   assert.equal(delivery.isWalFold('10:1|50:2', null), false)
+  // A look that lands while the fold is under way watches on, and the finished fold then becomes the baseline.
+  assert.deepEqual(delivery.markLook('10:1|50:2', '60:3|50:2', true, () => '60:3|50:2'), { isTaken: false, mark: '60:3|50:2' })
+  assert.deepEqual(delivery.markLook('60:3|50:2', '90:4|', true, () => '90:4|'), { isTaken: false, mark: '90:4|' })
 })
 
 test('agy long hold takes the mark after a write-ahead-log fold as its baseline only once a second read agrees, so a fold between the database and log reads does not end the hold', async () => {
@@ -1583,23 +1591,49 @@ test('agy long hold takes the mark after a write-ahead-log fold as its baseline 
     }
     assert.ok(hasFolded, 'the fold ran between the two reads')
     assert.equal(straddled, `${before.split('|')[0]}|`, 'the mark pairs the database from before the fold with no log')
-    // The look that read across the fold: not taken, and it keeps the mark from before the fold, since a second read disagrees.
-    const first = delivery.markLook(before, straddled, true, read)
-    assert.deepEqual(first, { isTaken: false, mark: before })
-    // The next look reads the folded files whole, a second read agrees, and that becomes the baseline; then nothing changes.
+    // The look that read across the fold reads on until two reads agree: not taken, and the folded files become the baseline.
     const folded = read()
     assert.notEqual(folded, straddled)
-    assert.deepEqual(delivery.markLook(first.mark, folded, true, read), { isTaken: false, mark: folded })
-    assert.deepEqual(delivery.markLook(folded, read(), true, read), { isTaken: false, mark: folded })
-    // A change that is not a fold still takes the turn, and the 30 s hold still ends on a fold.
+    const first = delivery.markLook(before, straddled, true, read)
+    assert.deepEqual(first, { isTaken: false, mark: folded })
+    assert.deepEqual(delivery.markLook(first.mark, read(), true, read), { isTaken: false, mark: folded })
+    // A later write is compared with the folded files, not with the log from before the fold, so a log smaller than that one
+    // (agy's database write after Esc) still takes the turn; and the 30 s hold still ends on a fold.
     writeFileSync(wal, 'w'.repeat(512))
-    assert.deepEqual(delivery.markLook(folded, read(), true, read), { isTaken: true, mark: folded })
+    assert.deepEqual(delivery.markLook(first.mark, read(), true, read), { isTaken: true, mark: folded })
     assert.equal(delivery.markLook(before, folded, false, read).isTaken, true)
+    // Reads that never agree, or a read that fails, take the turn.
+    let reads = 0
+    assert.deepEqual(delivery.markLook(before, straddled, true, () => `${reads++}:1|`), { isTaken: true, mark: before })
+    assert.deepEqual(delivery.markLook(before, straddled, true, () => null), { isTaken: true, mark: before })
   } finally {
     fs.lstatSync = realLstat
     syncBuiltinESMExports()
     rmSync(home, { recursive: true, force: true })
   }
+})
+
+test("agy long hold reads agy's log after the conversation's mark, so a database write after Esc that looks like a fold still ends the hold", () => {
+  const was = '4096:1|24752:2'
+  // agy's database write after Esc, with a log smaller than the one before: alone it reads as a fold.
+  const escWrite = '12288:3|4152:4'
+  const order = []
+  let hasEscLine = false
+  // agy logs Esc about a second before it writes the database, so once a mark read sees that write, the line is in the log.
+  const readMark = () => {
+    order.push('mark')
+    hasEscLine = true
+    return escWrite
+  }
+  const readLog = () => {
+    order.push('log')
+    return hasEscLine ? 'cancel' : false
+  }
+  assert.deepEqual(delivery.turnLook(was, true, readMark, readLog), { isTaken: true, mark: was })
+  assert.equal(order.indexOf('log'), order.length - 1, 'the log is read once, after every mark read')
+  // With no line in the log the same write reads as a fold, and the long hold watches on; the 30 s hold ends on any change.
+  assert.deepEqual(delivery.turnLook(was, true, () => escWrite, () => false), { isTaken: false, mark: escWrite })
+  assert.deepEqual(delivery.turnLook(was, false, () => escWrite, () => false), { isTaken: true, mark: was })
 })
 
 test("agy StopHold watches on after agy folds the conversation's write-ahead log into its database, and hands over a later answer", () => fixture('antigravity-cli', async f => {
