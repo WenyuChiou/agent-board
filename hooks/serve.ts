@@ -10,7 +10,7 @@ import { dockScript } from './board-dock'
 import type { SettingsLang } from './board-settings'
 import { ZH_TW } from './i18n'
 import type { Strings } from './i18n'
-import { messageStatus } from './message-status'
+import { isRunHeld, messageStatus } from './message-status'
 import type { StatusState, StatusTone } from './message-status'
 import { agentLabel, STRINGS } from './strings'
 import { sha256 } from './sha256'
@@ -61,9 +61,7 @@ const reachable = (agent: string, session: string | undefined, target: AgentTarg
 // does, the turn is running, not unconfirmed.
 const isBackgroundTurn = (one: ShownMessage): boolean => one.isAfterAppQuit === true || one.isCliResume === true || one.line === 'reopen' && agentOf(one.to) === 'openclaw'
 const isAppTurnRunning = (one: ShownMessage, connections: readonly Connection[], now: number): boolean =>
-  isBackgroundTurn(one) && one.status === 'uncertain' && one.error === '' && one.hasAccepted !== true && one.reply === ''
-  && one.claimed > 0 && one.awaitsStart !== true
-  && connections.some(c => c.id === one.target && c.turn === one.turn && !c.contested && c.expires > now)
+  isBackgroundTurn(one) && isRunHeld(one, connections, now)
 // reportedAt: when the card's session last reported, so an answer handed over before it reads Answered.
 export const rowReceipt = (agent: string, session: string | undefined, messages: readonly ShownMessage[], now: number, s: Strings, answers?: string, isSurfaceLost: (one: ShownMessage) => boolean = one => one.isSurfaceLost === true, connections: readonly Connection[] = [], reportedAt?: number, routeLine = ''): { receipt?: Receipt } => {
   // A kept question (no live session here) is found by the one message the board sent to answer it; a message

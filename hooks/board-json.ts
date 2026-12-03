@@ -2,7 +2,7 @@ import { boardItems, clipped, plain, redact } from './board'
 import type { PendingTurn } from './board'
 import { stampOf, withoutStamp } from './done-stamp'
 import type { Lang, Strings } from './i18n'
-import { latestMessage, messageStatus } from './message-status'
+import { heldStatus, latestMessage, messageStatus } from './message-status'
 import type { StatusState } from './message-status'
 import { localDay, parseJournal } from './journal'
 import { isTaskComplete, parseProgress } from './parse'
@@ -309,7 +309,7 @@ export const boardDocument = (
   const asked = new Map(boardItems(view, pending, true, true).flatMap(item => item.type === 'ask' ? [[item.key, item.ask] as const] : []))
   const messageOf = (agent: string, session: string | undefined, reportedAt: number | undefined, answers?: string): { message?: BoardMessage } => {
     const one = latestMessage(messaging?.messages ?? [], agent, session, answers)
-    const status = one === undefined ? null : messageStatus(one, now, s, reportedAt)
+    const status = one === undefined ? null : messageStatus(heldStatus(one, messaging?.connections ?? [], now), now, s, reportedAt)
     return status === null ? {} : { message: { state: status.state, line: clean(status.line), updatedAt: iso(status.updatedAt) } }
   }
   const row = (ref: Ref): BoardRow => {
