@@ -17,6 +17,8 @@ const { EN } = await import('../hooks/strings-en.ts')
 const { ZH_TW } = await import('../hooks/i18n.ts')
 const { ZH_CN } = await import('../hooks/strings-zh-cn.ts')
 const { confirmKey, confirmTask } = await import('../hooks/blocks.ts')
+const { boardText } = await import('../hooks/board.ts')
+const { boardDocument } = await import('../hooks/board-json.ts')
 const { codexEvent, putCodexBlock } = await import('../hooks/codex.ts')
 const { HOOK_VERSION, hookWorker } = await import('../hooks/hook-safety.ts')
 const { messageStatus } = await import('../hooks/message-status.ts')
@@ -990,6 +992,18 @@ test('codex-cli-ended: the card says the conversation will be resumed on the com
     // The terminal board and --json word the stored message the same way.
     assert.ok(messageStatus(shownMessages({ messages: [stored] })[0], Date.now(), s).line.includes(s.statusWhenBackground), lang)
     assert.equal(receiptOf({ ...stored, status: 'uncertain', claimed: Date.now() - 60_000, nonce: NONCE }).state, 'delivered', lang)
+    // Past the 20 s clock, the terminal board and --json read a claim the receiver still holds as the page does; with the
+    // receiver gone, all three read Unsure.
+    const running = { ...stored, status: 'uncertain', claimed: Date.now() - 60_000, updated: Date.now() - 60_000, nonce: NONCE }
+    for (const [connections, state] of [[[connectionOf()], 'delivered'], [[], 'unsure']]) {
+      const messaging = { connections, mailboxes: [], messages: shownMessages({ messages: [running] }) }
+      const page = rowOf(modelOf(world, { s, connections, messages: messaging.messages })).receipt.shown
+      assert.equal(page.state, state, `${lang} page`)
+      assert.ok(boardText(world.view(s), [], s, { width: 400, isColor: false, messaging }).includes(page.line), `${lang} terminal ${state}`)
+      const doc = boardDocument(world.view(s), [], [], s, join(world.dir, 'nobody'), false, Date.now(), undefined, undefined, messaging)
+      const said = [...doc.working, ...doc.waiting, ...doc.stopped, ...doc.needs, ...doc.queued].find(one => one.message !== undefined)?.message
+      assert.deepEqual([said?.state, said?.line], [state, page.line], `${lang} --json`)
+    }
   }
   // The #2054 card of a row that did not end keeps its words.
   world.row(THREAD, 'waiting')
