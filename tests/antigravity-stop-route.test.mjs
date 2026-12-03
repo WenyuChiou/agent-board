@@ -1728,6 +1728,42 @@ test("agy's log watch cannot tell while the line it read last is unfinished and 
   }
 })
 
+test("agy's log watch reads quiet an unfinished cancel line that names a longer id beginning with its own conversation's, which can never take its turn", async () => {
+  const meta = await importTs('../scripts/antigravity-meta.ts')
+  const home = mkdtempSync(join(tmpdir(), 'agy-log-alike-'))
+  const log = join(home, '.gemini', 'antigravity-cli', 'cli.log')
+  const id = 'synthetic-log-alike'
+  const prefix = 'I1130 00:00:01.000000    1 conversation_manager.go:2194] '
+  try {
+    mkdirSync(dirname(log), { recursive: true })
+    for (const isLong of [true, false]) {
+      // [what agy has written of a line so far, what a look then answers for this hold]
+      const cases = [
+        [`${prefix}Cancelling in-progress response for conversation ${id}-later`, false],
+        [`${prefix}Cancelling in-progress response for conversation ${id}2`, false],
+        [`${prefix}Cancelling conversation ${id}-later (`, false],
+        [`${prefix}Forwarding mid-turn user message immediately to conversation ${id}-later (items=1`, false],
+        [`${prefix}Cancelling in-progress response for conversation ${id}`, null],
+        [`${prefix}Cancelling in-progress response for conversation ${id}\r`, null],
+        [`${prefix}Cancelling conversation ${id} (reason`, null],
+        [`${prefix}Got signal terminated, shutting down`, isLong ? null : false],
+        [`${prefix}Got signal termin`, isLong ? null : false],
+        [`${prefix}Got signal terminated, shutting down twice`, false],
+        [`${prefix}CLI program exited, shutting down now`, false],
+      ]
+      for (const [part, answer] of cases) {
+        writeFileSync(log, 'I1130 00:00:00.000000    1 main.go:1] synthetic start\n')
+        const watch = meta.antigravityLogWatch(undefined, home, id, isLong)
+        assert.equal(watch(), false)
+        appendFileSync(log, part)
+        assert.equal(watch(), answer, `${isLong ? 'long' : '30 s'} hold, ${JSON.stringify(part)}`)
+      }
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
 test("agy long hold's log watch reads a whole line of typed text longer than 64 KiB that agy wrote after the look took the log's size, and cannot tell while such a line is unfinished", async () => {
   const meta = await importTs('../scripts/antigravity-meta.ts')
   const fs = createRequire(import.meta.url)('node:fs')
@@ -2461,20 +2497,33 @@ test("agy hold that starts part way through a line of agy's log does not read th
   assert.match(JSON.parse(res.stdout.trim()).reason, /Blue after a cut line/)
 }))
 
-test('agy hold does not start while agy is part way through writing a cancel line as the hook starts, so an answer waits for the next turn', () => fixture('antigravity-cli', async f => {
-  f.say('Blue or green?')
-  f.writeWaitingBlock()
-  // agy has written the start of its cancel line when the hook starts: the hook's look cannot tell yet, so it holds nothing (#2171).
-  appendFileSync(f.agyLog, 'I1130 00:00:00.000000    1 conversation_manager.go:2194] Cancelling in-progress response for conversation ')
-  const srv = await f.startStandInServer(100)
-  const t0 = Date.now()
-  const res = await f.spawnAsync('StopWait', {}, { deadlineMs: 9000 })
-  assert.equal(res.status, 0, res.stderr)
-  assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
-  assert.ok(Date.now() - t0 < 3000, 'no hold over a cancel line agy was writing')
-  assert.ok(srv.pingHolds.every(one => one === undefined), 'the card never read now')
-  assert.ok(srv.mailboxTurnCalls.every(one => !one.hasMessage))
-}))
+test('agy hold does not start while agy is part way through writing a cancel line as the hook starts, for both holds, so an answer queued before the turn ended or sent after waits for the next turn', async () => {
+  for (const event of ['StopHold', 'StopWait']) {
+    for (const isQueued of [true, false]) {
+      await fixture('antigravity-cli', async f => {
+        f.say('Blue or green?')
+        f.writeWaitingBlock()
+        // agy has written the start of its cancel line when the hook starts: the hook's look cannot tell yet, so it holds nothing (#2171).
+        appendFileSync(f.agyLog, 'I1130 00:00:00.000000    1 conversation_manager.go:2194] Cancelling in-progress response for conversation ')
+        const srv = await f.startStandInServer(event === 'StopHold' ? null : 100)
+        if (isQueued) srv.queueReply('msg-split-cancel', 'Blue before the cancel line was whole')
+        const t0 = Date.now()
+        const res = await f.spawnAsync(event, {}, { deadlineMs: 9000 })
+        const name = `${event}, answer ${isQueued ? 'queued before' : 'sent after'}`
+        assert.equal(res.status, 0, res.stderr)
+        assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {}, `${name}: nothing handed over`)
+        assert.ok(Date.now() - t0 < 3000, `${name}: no hold over a cancel line agy was writing`)
+        assert.ok(srv.pingHolds.every(one => one === undefined), `${name}: the card never read now`)
+        if (isQueued) assert.ok(srv.mailboxTurnCalls[0]?.hasMessage, `${name}: the first look claimed the answer`)
+        else {
+          assert.ok(srv.mailboxTurnCalls.every(one => !one.hasMessage), `${name}: nothing claimed`)
+          srv.queueReply('msg-split-cancel', 'Blue after the hook ended')
+        }
+        assert.equal(srv.storeState().messages.find(one => one.id === 'msg-split-cancel').status, 'queued', `${name}: the answer waits for the next turn`)
+      })
+    }
+  }
+})
 
 test("agy hold gives back an answer queued before the turn ended when agy's log is there but cannot be read as the hook starts", () => fixture('antigravity-cli', async f => {
   f.say('Blue or green?')

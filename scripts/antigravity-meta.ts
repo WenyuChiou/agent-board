@@ -224,6 +224,9 @@ const LOG_PREFIX_MAX = 128
 // How much of the log just before where the watch read to it keeps, to tell the same file from one written anew.
 const LOG_TAIL = 64
 const LOG_PREFIX = String.raw`^[IWEF]\d{4} \d{2}:\d{2}:\d{2}\.\d+ +\d+ [\w.-]+:\d+\] `
+// A message that takes the turn: how it starts, and what may follow that start in a line `taken` matches: nothing (`line`),
+// anything (`any`), or a signal's name and `, shutting down` (`signal`).
+type TakenStart = [string, 'line' | 'any' | 'signal']
 // A look's answer: whether the turn was taken, or null when the log cannot tell (the hold then ends).
 export type AntigravityLogWatch = () => boolean | null
 // null when the id is not a plain id or there is no log, so there is nothing to watch (the hook then works as before the
@@ -238,16 +241,27 @@ export const antigravityLogWatch = (transcriptPath: unknown, home: string, conve
   const file = join(fromPath?.kind === 'antigravity-cli' ? fromPath.clientDir : join(home, '.gemini', 'antigravity-cli'), 'cli.log')
   const typedOrQuit = isLong ? '|HandleUserInput called with text: |Got signal \\w+, shutting down$|CLI program exited, shutting down$' : ''
   const taken = new RegExp(`${LOG_PREFIX}(?:Cancelling in-progress response for conversation ${conversationId}$|Cancelling conversation ${conversationId} \\(|Forwarding mid-turn user message immediately to conversation ${conversationId} \\(${typedOrQuit})`)
-  // How each message that takes the turn starts, and whether a line agy has not finished writing could still be one of them
-  // (#2171): a line not yet past agy's prefix, or whose message so far begins one of them or begins with one. A look that ends
-  // on such a line cannot tell, since agy may be writing the rest of an Esc line as the hold decides.
-  const takenStarts = [`Cancelling in-progress response for conversation ${conversationId}`, `Cancelling conversation ${conversationId} (`, `Forwarding mid-turn user message immediately to conversation ${conversationId} (`, ...(isLong ? ['HandleUserInput called with text: ', 'Got signal ', 'CLI program exited, shutting down'] : [])]
+  // How each message that takes the turn starts, and what `taken` lets follow it.
+  const takenStarts: TakenStart[] = [[`Cancelling in-progress response for conversation ${conversationId}`, 'line'], [`Cancelling conversation ${conversationId} (`, 'any'], [`Forwarding mid-turn user message immediately to conversation ${conversationId} (`, 'any'], ...(isLong ? [['HandleUserInput called with text: ', 'any'], ['Got signal ', 'signal'], ['CLI program exited, shutting down', 'line']] as TakenStart[] : [])]
   const prefix = new RegExp(LOG_PREFIX)
+  // Whether a line agy has not finished writing could still become one `taken` matches (#2171): a line not yet past agy's
+  // prefix, or whose message so far could still be finished into one of them, a carriage return before the line's end
+  // included. A look that ends on such a line cannot tell, since agy may be writing the rest of an Esc line as the hold
+  // decides. A cancel that names a longer id, one that only begins with this conversation's, can never match, and reads quiet.
   const couldTake = (line: string): boolean => {
     const found = prefix.exec(line)
     if (found === null) return !line.includes('] ') && line.length <= LOG_PREFIX_MAX
     const message = line.slice(found[0].length)
-    return takenStarts.some(start => start.startsWith(message) || message.startsWith(start))
+    return takenStarts.some(([start, end]) => {
+      if (start.startsWith(message)) return true
+      if (!message.startsWith(start)) return false
+      const rest = message.slice(start.length)
+      if (end === 'any') return true
+      if (end === 'line') return rest === '\r'
+      const name = /^\w*/.exec(rest)?.[0] ?? ''
+      const after = rest.slice(name.length)
+      return after === '' || name !== '' && (', shutting down'.startsWith(after) || after === ', shutting down\r')
+    })
   }
   // A FIFO or device opened without O_NONBLOCK can wait for ever, so only a plain file is opened, and without waiting.
   const readFrom = (each: (fd: number, stat: { size: number, identity: string }) => boolean | null): boolean | null => {
