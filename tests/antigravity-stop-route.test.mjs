@@ -2318,21 +2318,21 @@ const giveBackWorld = (release, check) => fixture('antigravity-cli', async f => 
   let claimed = null
   const tries = []
   srv = await f.startStandInServer(100, {
-    // Only the give-backs of the hold's claim are tries; a give-back sent before it, of a take that came too late to claim, gives
-    // back nothing and is applied as it comes.
-    onAction: (action, count) => {
+    // Only the give-backs of the hold's claim are tries, counted from 1; a give-back sent before it, of a take that came too late
+    // to claim, gives back nothing and is applied as it comes.
+    onAction: action => {
       if (action !== 'mailbox-release' || !isStopped) return null
-      tries.push(count)
-      return release.before?.(count) ?? null
+      tries.push(tries.length + 1)
+      return release.before?.(tries.length) ?? null
     },
     // The person takes the turn as the hold claims the answer, not as a look reaches the board: on a loaded runner a look can
     // reach this board after its 150 ms, and the board then claims nothing (mailboxAction's `before`), so the hold looks again.
-    onApplied: (action, count, body) => {
+    onApplied: (action, _count, body) => {
       if (action === 'mailbox-turn' && claimed === null) {
         claimed = srv.storeState().messages.find(one => one.id === 'msg-given-back' && one.status === 'uncertain' && one.ref === body.ref)?.claimed ?? null
         if (claimed !== null) { isStopped = true; f.cancelInLog() }
       }
-      return action === 'mailbox-release' && isStopped ? release.after?.(count) ?? null : null
+      return action === 'mailbox-release' && isStopped ? release.after?.(tries.length) ?? null : null
     },
   })
   const pending = f.spawnAsync('StopWait', {}, { deadlineMs: 6000 })
