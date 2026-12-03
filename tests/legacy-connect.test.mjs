@@ -39,7 +39,7 @@ const fixture = async fn => {
   }
   try { return await fn({ home, script, progress, config, control, lock, foreign, request, command, run }) }
   finally {
-    try { rmSync(home, { recursive: true, force: true }) } catch (error) { throw new Error(`[TEMP #2127] ${error.code} ${error.message}\n${heldReport(home)}`) }
+    try { rmSync(home, { recursive: true, force: true }) } catch (error) { throw new Error(`[TEMP #2127] ${error.code}\n${heldReport(home)}`) }
   }
 }
 
