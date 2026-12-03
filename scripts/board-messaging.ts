@@ -816,15 +816,16 @@ const mailboxAccess = (directory: string, budget: number, storeBudget = budget, 
 export const mcpMailbox = (directory: string, budget = 1000) => mailboxAccess(directory, budget).call
 // Antigravity's turn log (#1396, D2; turnsOfLog in hooks/hook-messages.ts): one append-only file per conversation in the
 // messages folder, named by its mailbox id, so its name holds no session id. Its hooks append to it, each line one write on a
-// descriptor opened for append; the running board only reads it. A turn start appends `S <token>`; a Stop reads the log's size
-// first and later appends `E <size> <at> <token>`, which ends the starts that begin before that size. There is no lock, no
-// record and no order file: a Stop that dies before its line leaves the turn open until the next Stop, and one that dies
-// after it is whole. Nothing is truncated or removed, since a rewrite would break "the size only grows" and every size a Stop
-// named; the board reads at most 16 MB of a log (about 440,000 model calls), and over that it reads as unreadable, which
-// holds every wake. A file or folder in its place, or a read error, is unreadable too. Network folders are not supported.
+// descriptor opened for append, which begins with one E byte (#1890); the running board only reads it. A turn start appends
+// `S <token>`; a Stop reads the log's size first and later appends `E <size> <at> <token>`, which ends the starts that begin
+// before that size. There is no lock, no record and no order file: a Stop that dies before its line leaves the turn open
+// until the next Stop, and one that dies after it is whole. Nothing is truncated or removed, since a rewrite would break
+// "the size only grows" and every size a Stop named; the board reads at most 16 MB of a log (about 100,000 turns of one
+// model call, up to about 450,000 calls in long turns), and over that it reads as unreadable, which holds every wake. A
+// file or folder in its place, or a read error, is unreadable too. Network folders are not supported.
 const turnLogFile = (directory: string, agent: string, session: string): string => join(resolve(directory), `${mailboxId(agent, session)}.turns.log`)
 const TURN_LOG_CAP = 16 * 1024 * 1024
-// No line this long is ever built: one sector, a conservative habit and not a documented bound (lines are at most 70 bytes).
+// No line this long is ever built: one sector, a conservative habit and not a documented bound (a write is at most 71 bytes).
 const TURN_LINE_MAX = 512
 const isCount = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0
 const isTurnToken = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f]{32}$/.test(value)
@@ -854,7 +855,7 @@ export const turnLogSize = (directory: string, agent: string, session: string): 
 // board makes. A log that is a link or has a second name is never written through: it is refused before it is opened, and the
 // opened file must be the one the folder names, with one name, before the write (codex_788), as the hook worker does.
 const appendTurnLine = (directory: string, agent: string, session: string, line: string): void => {
-  const bytes = Buffer.from(line, 'latin1')
+  const bytes = Buffer.from('E' + line, 'latin1')
   if (bytes.length > TURN_LINE_MAX) throw new Error('LINE_TOO_LONG')
   const folder = lstatSync(resolve(directory))
   if (!folder.isDirectory() || folder.isSymbolicLink()) throw new Error('BOARD_NOT_RUNNING')
@@ -869,18 +870,15 @@ const appendTurnLine = (directory: string, agent: string, session: string, line:
     if (writeSync(fd, bytes, 0, bytes.length) !== bytes.length) throw new Error('SHORT_WRITE')
   } finally { try { closeSync(fd) } catch {} }
 }
-// Three tries, 10 and 25 ms apart, each with a new token, as the hook worker makes them, and each retry begins with the one E
-// byte that spoils a line cut just before its newline. A cut line a failed try left reads as a start. Where no board has
-// made the folder, or the log is a link or has a second name, nothing is retried.
+// Three tries, 10 and 25 ms apart, each with a new token, as the hook worker makes them. A cut start a failed try left reads
+// as a start. Where no board has made the folder, or the log is a link or has a second name, nothing is retried.
 const appendTurnLineTried = (directory: string, agent: string, session: string, makeLine: (token: string) => string): string | undefined => {
-  let lead = ''
   for (const wait of [10, 25, undefined]) {
     const token = randomBytes(16).toString('hex')
-    try { appendTurnLine(directory, agent, session, lead + makeLine(token)); return token } catch (error) {
+    try { appendTurnLine(directory, agent, session, makeLine(token)); return token } catch (error) {
       if (wait === undefined || ['BOARD_NOT_RUNNING', 'TURN_LOG_UNSAFE'].includes((error as Error).message)) return undefined
       pauseFor(wait)
     }
-    lead = 'E'
   }
   return undefined
 }

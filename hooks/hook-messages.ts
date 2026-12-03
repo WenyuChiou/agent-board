@@ -135,8 +135,9 @@ export const stopWaitStep = (iter: number, hasLooked: boolean, now: number, hook
 export const WAKE_IDLE_MS = 10_000
 // Antigravity's own hooks keep one append-only turn log per conversation (#1396, D2): a turn-start hook appends the line
 // `S <token>`, a Stop hook reads the log's size as its first act and later appends `E <size> <at> <token>`, which ends every
-// start whose line begins before that size. Each line is one write with a newline on each side, so a cut line is cut apart
-// from its neighbours. A start sends its number, its place among the starts, with its take. The order comes from the hooks'
+// start whose line begins before that size. Each line is one write: one E byte, then the line with a newline on each side.
+// A cut line is so cut apart from its neighbours, and one left without its final newline is spoiled by whatever is appended
+// next, whoever writes it, and never ended by it (#1890). A start sends its number, its place among the starts, with its take. The order comes from the hooks'
 // own sequence, not from any clock; a progress report says nothing of it, since a model may report waiting before its
 // turn ends. As its last act the Stop's worker appends the end mark `ER <size> <token>`, with the size and the token of its
 // own Stop line (#1890). A Stop's `at` only an older board reads, and that board ignores the end mark as it does every
@@ -155,9 +156,10 @@ export type TurnsOfSession = (agent: string, session: string) => (TurnLog & { id
 const STOP_LINE = /^E (\d{1,16}) (\d{1,16}) ([0-9a-f]{32})$/
 const RETURN_LINE = /^ER \d{1,16} ([0-9a-f]{32})$/
 const START_LINE = /^S ([0-9a-f]{32})$/
-// Each line of the text, with the offset where its write began (its leading newline) and whether its own newline came.
-// The text is read as latin1, so a character index is a byte offset. The last piece, after the final newline, is an
-// unterminated tail; a blank line is the join of two whole lines.
+// Each line of the text, with the offset of the newline before it (its write's leading newline, just after the write's E
+// byte) and whether its own newline came. The text is read as latin1, so a character index is a byte offset. The last
+// piece, after the final newline, is an unterminated tail. Between two whole writes is a line of that one E byte, or a
+// blank one where an earlier release's write began without it.
 const forEachLine = (text: string, each: (line: string, offset: number, isWhole: boolean) => boolean | void): void => {
   for (let from = 0; ;) {
     const end = text.indexOf('\n', from), isWhole = end >= 0

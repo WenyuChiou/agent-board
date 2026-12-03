@@ -320,19 +320,20 @@ What each side may rely on:
   poll. A board started again has read no line and waits again: 10 s, or 13 s when any `Stop` line in the log has no
   mark, as every line written before the marks has none. The wait stays 10 s: with 1 s a live run saw every send start a
   new turn, but not every such turn take the message (`docs/validation/2026-12-02-antigravity-wake-delay-live.md`).
-- **Turn log lines.** There is no lock and no record file. A line has a newline on each side and is one write on a
-  descriptor opened for append, so a line that was cut stands apart from its neighbours: a start is 36 bytes, a stop at
-  most 70 and an end mark at most 54. A stop counts only if it has the exact shape, ends in a newline and names a size
-  no larger than its own offset; an end mark counts only if it is whole and a stop line before it carries its token. Any
-  other line starting with `E` is ignored, as an older board ignores an end mark, and every other non-empty line is a
-  start, so a cut start still holds the wake. Each append is tried three times, 10 ms and 25 ms apart, a start with a
-  new token each time and the hook worker's `Stop` and end mark with the one token of that `Stop`. A retry begins with
-  one `E` byte, so a line cut just before its newline is spoiled by the retry, not completed by it. A start the hook
-  worker could not append is appended by the board script; a `Stop` the worker could not append hands the size it read
-  and its token to the board script, which appends the line only if that size is a whole number no larger than the log's
-  size now; a `Stop` hand-on with no usable size appends nothing. A log that is a link or has a second name is never
-  written through, by the worker or the board script. A `Stop` that dies before its line leaves the turn open until the
-  next `Stop`. No rule compares a date.
+- **Turn log lines.** There is no lock and no record file. Each append is one write on a descriptor opened for append:
+  one `E` byte, then the line with a newline on each side. A line that was cut so stands apart from its neighbours, and
+  one left without its final newline is spoiled by whatever is appended next, whoever writes it, never completed by it.
+  A start's write is 37 bytes, a stop's at most 71 and an end mark's at most 55. A stop counts only if it has the exact
+  shape, ends in a newline and names a size no larger than its own offset; an end mark counts only if it is whole and a
+  stop line before it carries its token. Any other line starting with `E`, the lone `E` between two writes included, is
+  ignored, as an older board ignores an end mark, and every other non-empty line is a start, so a start cut after its
+  `S` still holds the wake. Each append is tried three times, 10 ms and 25 ms apart, a start with a new token each time
+  and the hook worker's `Stop` and end mark with the one token of that `Stop`. A start the hook worker could not append
+  is appended by the board script; a `Stop` the worker could not append hands the size it read and its token to the
+  board script, which appends the line only if that size is a whole number no larger than the log's size now; a `Stop`
+  hand-on with no usable size appends nothing. A log that is a link or has a second name is never written through, by
+  the worker or the board script. A `Stop` that dies before its line leaves the turn open until the next `Stop`. No
+  rule compares a date.
 - **Not covered.** Between the board's yes and the sidecar's `send-message` call the person may start a turn; a `Stop`
   hook that starts after the next turn's start reads that turn's number and ends it while it runs (only a turn number
   in the `Stop` input, or the app waiting for its `Stop` hook, closes that); a turn whose turn-start hook never ran
@@ -340,8 +341,8 @@ What each side may rely on:
   turn (#2175). In a live run on 2026-12-02 (`docs/validation/2026-12-02-antigravity-wake-delay-live.md`) the app took
   every `send-message` made 0 to 5 s after a `Stop` hook returned as a new turn, and started none while a slowed `Stop`
   hook ran; what it does with `send-message` into a turn that runs outside its hooks is still not recorded. Turn logs
-  are kept and never truncated, one per conversation; the board reads at most 16 MiB of one (a model call adds a 36-byte
-  start and a turn's end at most 124 bytes more: about 100,000 turns of one call each, up to 460,000 calls in long
+  are kept and never truncated, one per conversation; the board reads at most 16 MiB of one (a model call adds a 37-byte
+  start and a turn's end at most 126 bytes more: about 100,000 turns of one call each, up to 450,000 calls in long
   turns), and a log over that, a file or folder in its place, or a read error holds every wake. Old `.turns.json`, lock
   and `.turns.open.*` files from earlier builds are neither read nor removed.
 - **Attempt.** The board saves the start (`woke`, a field of its own; OpenCode's `attempted` rules never read it) before

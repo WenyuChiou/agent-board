@@ -190,8 +190,10 @@ export const HERMES_PREFIX_SOURCE = String.raw`const hermesPrefix = text => {
 
 // The turn log's lines and the one write that appends one (D2, #1396), as source the hook worker carries below. Each line is
 // one write on a descriptor opened with the append flag, with a newline on each side, so a cut line is cut apart from its
-// neighbours: a start is 36 bytes and a stop at most 70. The write's return is checked, since a short one would leave a cut
-// line, and no line over 512 bytes, one sector, is ever built. A log that is a link or has a second name is never written
+// neighbours, and every write begins with one E byte (#1890): a line left without its final newline, whoever wrote it, is
+// then spoiled by whatever any writer appends next and never ended by it. The E and the end of the line before make a line
+// of their own that every reader ignores. A start is 37 bytes and a stop at most 71. The write's return is checked, since a
+// short one would leave a cut line, and no line over 512 bytes, one sector, is ever built. A log that is a link or has a second name is never written
 // through: it is refused before it is opened, and the opened file must be the one the folder names, with one name, before
 // the write (codex_788). It uses the worker's fs and randomUUID, and the multi-process append test builds it with its own.
 export const TURN_LOG_SOURCE = `const turnToken = () => randomUUID().replace(/-/g, '')
@@ -209,7 +211,7 @@ const endMarkLine = (size, token) => {
   return '\\nER ' + size + ' ' + token + '\\n'
 }
 const appendTurnLine = (file, line) => {
-  const bytes = Buffer.from(line, 'latin1')
+  const bytes = Buffer.from('E' + line, 'latin1')
   if (bytes.length > 512) throw Error('LINE_TOO_LONG')
   let before
   try { before = fs.lstatSync(file, { bigint: true }) } catch (error) { if (error.code !== 'ENOENT') throw error }
@@ -295,17 +297,14 @@ const markTurn = (payload, sizes) => {
   const name = 'mailbox_' + turnHash('antigravity:' + session).slice(0, 24) + '.turns.log'
   const file = path.join(root, name)
   const pause = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
-  // Three tries, 10 and 25 ms apart, each with a new token. A short write is a failure; the cut line it left reads as a start.
-  // A retry begins with one E byte, so a line cut just before its newline is spoiled by the retry and not ended by it.
+  // Three tries, 10 and 25 ms apart, each with a new token. A short write is a failure; the cut start it left reads as a start.
   const append = makeLine => {
-    let lead = ''
     for (const wait of [10, 25, undefined]) {
       const token = turnToken()
-      try { appendTurnLine(file, lead + makeLine(token)); return token } catch (error) {
+      try { appendTurnLine(file, makeLine(token)); return token } catch (error) {
         if (wait === undefined || error.message === 'TURN_LOG_UNSAFE') return undefined
         pause(wait)
       }
-      lead = 'E'
     }
   }
   // Only a board makes this folder, private; one made here would not be, and nothing is appended without it.
