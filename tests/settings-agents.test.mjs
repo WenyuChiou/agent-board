@@ -176,9 +176,38 @@ test('Settings setup confirmations describe files and hook approval', () => {
   assert.equal(ZH_CN.settingsAgentSetupConfirm('Codex', 0, true), '要批准 Codex 使用看板的 hooks 吗？')
 })
 
-test('Settings keeps every agent and caches detection when the Codex hooks check fails', { timeout: 30_000 }, async () => {
+// TEMP #2187 diagnostics: what the setup step starts and how long each start takes, on its own clock.
+const diagSpawns = `const cp = require('node:child_process'), fs = require('node:fs'), path = require('node:path')
+const log = value => fs.appendFileSync(process.env.DIAG2187_OUT, JSON.stringify({ pid: process.pid, at: Math.round(performance.now()), ...value }) + '\\n')
+log({ boot: true })
+const name = file => path.basename(String(file))
+for (const key of ['execFileSync', 'spawnSync', 'execSync']) {
+  const original = cp[key]
+  cp[key] = function (file, ...rest) {
+    const begun = performance.now()
+    try { return original.call(this, file, ...rest) } finally { log({ key, file: name(file), arg: Array.isArray(rest[0]) ? String(rest[0].find(one => String(one).startsWith('/') && String(one).length < 20) ?? '') : '', ms: Math.round(performance.now() - begun) }) }
+  }
+}
+for (const key of ['spawn', 'execFile']) {
+  const original = cp[key]
+  cp[key] = function (file, ...rest) {
+    const begun = performance.now()
+    const child = original.call(this, file, ...rest)
+    child.once('exit', () => log({ key, file: name(file), ms: Math.round(performance.now() - begun) }))
+    return child
+  }
+}
+require('node:module').syncBuiltinESMExports()
+process.on('exit', () => log({ exit: true }))
+`
+for (let run = 0; run <= 20; run += 1)
+test('Settings keeps every agent and caches detection when the Codex hooks check fails' + (run ? ` [TEMP repeat ${run}]` : ''), { timeout: 30_000 }, async () => {
   // One home and one setup serve both starts: only how the board finds Codex differs between them (#2008).
   const f = fixture()
+  const diagBegun = performance.now(), diagSteps = {}
+  const diagOut = join(f.root, 'diag-spawns.jsonl'), diagPreload = join(f.root, 'diag-spawns.cjs')
+  writeFileSync(diagPreload, diagSpawns)
+  try {
   const programs = setupPrograms(f.root, f.env, ['codex'])
   const executable = nativeCodex(f)
   const standIn = process.platform === 'win32' ? join(f.root, 'synthetic bin', 'node_modules', '@openai', 'codex', 'bin', 'codex.js') : executable
@@ -190,10 +219,19 @@ test('Settings keeps every agent and caches detection when the Codex hooks check
     return
   }
   ${hookCheck}`), { mode: 0o755 })
-  f.local('--codex-setup', '--agent', 'codex', '--apply')
+  diagSteps.fixture = Math.round(performance.now() - diagBegun)
+  f.env.NODE_OPTIONS = `--require "${diagPreload}"`
+  f.env.DIAG2187_OUT = diagOut
+  let mark = performance.now()
+  try { f.local('--codex-setup', '--agent', 'codex', '--apply') } finally {
+    diagSteps.setup = Math.round(performance.now() - mark)
+    delete f.env.NODE_OPTIONS
+  }
   for (const isExplicit of [false, true]) {
     programs.clear()
+    mark = performance.now()
     const board = await f.start(...(isExplicit ? ['--codex-bin', executable] : []))
+    diagSteps[`start${isExplicit ? 2 : 1}`] = Math.round(performance.now() - mark)
     try {
       for (let i = 0; i < 2; i++) {
         const result = await board.call('GET', '/api/agents')
@@ -202,6 +240,13 @@ test('Settings keeps every agent and caches detection when the Codex hooks check
       }
       assert.equal(programs.calls().filter(call => call.method === 'hooks/list').length, 1, 'a failing check is cached')
     } finally { await board.close() }
+    diagSteps[`board${isExplicit ? 2 : 1}`] = Math.round(performance.now() - mark)
+  }
+  } finally {
+    const lines = existsSync(diagOut) ? readFileSync(diagOut, 'utf8').trim().split('\n').map(line => JSON.parse(line)) : []
+    const counts = {}
+    for (const line of lines) if (line.file) counts[line.file + (line.arg ? ' ' + line.arg : '')] = [...(counts[line.file + (line.arg ? ' ' + line.arg : '')] ?? []), line.ms]
+    console.log(`DIAG2187 codex run ${run}: ` + JSON.stringify({ steps: diagSteps, total: Math.round(performance.now() - diagBegun), boot: lines.find(line => line.boot)?.at, exit: lines.find(line => line.exit)?.at, spawns: counts }))
   }
 })
 

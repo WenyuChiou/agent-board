@@ -738,6 +738,13 @@ const exitClock = join(childClock, 'exit-clock.cjs')
 writeFileSync(exitClock, "process.on('exit', () => { require('node:fs').writeFileSync(process.env.AGENT_BOARD_TEST_EXIT_CLOCK, String(performance.now())) })\n")
 after(() => rmSync(childClock, { recursive: true, force: true }))
 let lockChildren = 0
+// TEMP #2187 diagnostics: gaps in this process's own clock, and children whose parent-seen time differs from their own.
+const diagStart = performance.now()
+let diagLast = performance.now()
+const diagGaps = []
+setInterval(() => { const now = performance.now(); if (now - diagLast > 750) diagGaps.push([Math.round(diagLast - diagStart), Math.round(now - diagLast)]); diagLast = now }, 100).unref()
+const diagChildren = []
+after(() => console.log('DIAG2187 lock: ' + JSON.stringify({ children: lockChildren, gaps: diagGaps, slowSeen: diagChildren.slice(0, 40) })))
 const runLockChild = (writer, file, { callback, preload, onWaiting } = {}) => new Promise((resolve, reject) => {
   const body = callback === undefined
     ? `if (replaceSettings(file, ${JSON.stringify(lockBase)}, ${JSON.stringify(lockNext)}) !== 'ok') throw new Error('save failed')`
@@ -763,6 +770,8 @@ const runLockChild = (writer, file, { callback, preload, onWaiting } = {}) => ne
     clearTimeout(timer)
     // From the child's own start to its exit, as the child timed it; a killed child wrote none.
     const elapsed = existsSync(clock) ? Number(readFileSync(clock, 'utf8')) : performance.now() - started
+    const seen = performance.now() - started
+    if (seen - elapsed > 750 || timedOut) diagChildren.push({ at: Math.round(started - diagStart), own: Math.round(elapsed), seen: Math.round(seen), timedOut })
     resolve({ status, stdout, stderr, timedOut, waiting, elapsed })
   })
   child.stdin.end(JSON.stringify({ next: lockNext, base: lockBase }))
@@ -824,7 +833,7 @@ for (const writer of ['cli', 'plugin']) {
       ['FIFO', noFifo], ['folder', false], ['dangling link', noLinks],
       ['link to a FIFO', noFifo || noLinks], ['link to a regular file', noLinks],
     ]) {
-      test(`${writer} leaves a 60-second-old ${shape} lock untouched and reports its path`, { skip }, async () => {
+      for (let run = 0; run <= 20; run += 1) test(`${writer} leaves a 60-second-old ${shape} lock untouched and reports its path${run ? ` [TEMP repeat ${run}]` : ''}`, { skip }, async () => {
         const dir = mkdtempSync(join(tmpdir(), 'settings-lock-shape-'))
         try {
           const { file, lock, named, target } = oldLock(dir, shape)
