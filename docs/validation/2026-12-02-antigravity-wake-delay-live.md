@@ -1,7 +1,7 @@
 # Live run: how soon after a Stop hook returns the Antigravity app takes `send-message` (#1890)
 
-One session, 2026-12-02, synthetic prompts only. It is the record #1890 asks for before the sidecar's idle wait (10 s
-today) changes.
+One session, 2026-12-02, synthetic prompts only. Runs 1-3 are the record #1890 asked for before the sidecar's idle wait
+(10 s until that change) was shortened; [a short run of the build that shortened it](#run-of-the-build) follows them.
 
 Questions: what `agentapi send-message` does when it is sent 0, 0.5, 1, 2 and 5 s after a conversation's `Stop` hook
 returned (a new turn, or joined into the ending turn); when the app shows the conversation idle; whether the app can
@@ -14,9 +14,10 @@ inputs carry; and what `send-message` does before the `Stop` hook has returned.
   (medium), permission mode Default; project `ab-wake-idle`, one new conversation. Windows 11, build 26300.
 - **Where:** a separate test home with its own sign-ins, the app started there with its own user data folder. The
   person's own home, board and Antigravity windows were not used.
-- **Probes, not the board:** for this run the test home's hooks file and its sidecar script were replaced by probes
+- **Probes, not the board:** for runs 1-3 the test home's hooks file and its sidecar script were replaced by probes
   (copied aside first and put back afterwards). The probe hooks (`PreInvocation`, `PostInvocation`, `Stop`) log the
-  event, its time, the input's field names and a few counters, and no input text. The probe sidecar runs inside the app
+  event, its time, the input's field names, a few counters and flags, the termination reason and a short hash of
+  `conversationId`, and no input text. The probe sidecar runs inside the app
   as the board's sidecar does. It waits until the `Stop` hook's process and the shell that ran it have exited
   ("returned" below; 0.02-0.13 s after the hook wrote its output, run 1), waits the delay, and calls `agentapi
   send-message` with one fixed synthetic line asking for a one-word reply.
@@ -74,8 +75,9 @@ With run 2, the app started no turn while a `Stop` hook that slept about 2 s was
   `invocationNum`, `lastUserInput`, `modelName`, `transcriptPath`, `workspacePaths`. `PostInvocation` carries the same
   names.
 
-Neither has a field named as a turn id. Apart from a few counters and flags no values were logged, so whether
-`lastUserInput`, which both carry, could tie a `Stop` to its turn's start was not examined.
+Neither has a field named as a turn id. Apart from a few counters and flags, the termination reason and a short hash of
+`conversationId`, no values were logged, so whether `lastUserInput`, which both carry, could tie a `Stop` to its turn's
+start was not examined.
 
 ## The idle wait
 
@@ -86,17 +88,49 @@ written (10 runs).
 The board cannot see the return. The code change of #1890 counts from a mark the hook worker writes as its last act;
 after that mark the process still has to exit, and the app then runs the board's second `Stop` command, which these
 probes did not have. As a margin for that, the change takes a wait of 1 s from the mark rather than 0: no run measured
-the second `Stop` command or a wait counted from a mark. A run of that build, with the board's real hooks and the
-seconds from the press to the turn's start, is still to be added to this note.
+the second `Stop` command or a wait counted from a mark.
+
+## Run of the build
+
+The change of #1890 as built (commit f9563e71 of #2166), with the board's own hooks, sidecar and board server, in the
+same test home, app version and project, in a new conversation. The model and permission mode were not read again.
+`setup --update --apply` changes code an agent runs only after a person types the answer, so the build was installed
+fresh into a throwaway home, and the test home's Antigravity hooks file, sidecar settings and sidecar script were pointed
+at it (copied aside first and put back afterwards). A script pressed Send through the board's `/api/messages/send`, read
+the conversation's turn log about every 20 ms and read the app's busy state as above. Every turn asked for a one-word
+reply and no tools.
+
+| Send pressed | Presses | New turn started | That turn took the message | Press to turn start | CPU in use |
+|---|---|---|---|---|---|
+| 4.3-4.7 s after the previous turn's end mark | 11 | 11 | 11 | 0.74-2.27 s | 74-99 % (read for 10) |
+| 1-11 ms after the end mark was seen | 9 | 9 | 6 | 3.12-5.47 s | 99-100 % (read for 3) |
+
+- The second row's times hold the sidecar's asking (every 2 s), the 1 s wait and the `agentapi` call. In all nine the app
+  showed the conversation idle 0.37-0.99 s after the end mark and busy again later: a new turn, not joined into the
+  ending one.
+- From the `Stop` line in the turn log to the end mark took 0.16-1.39 s (40 `Stop`s watched).
+- A press 2.5 s into a running turn was filed for the next turn (`line: nextTurn`), and no turn started in the 90 s
+  watched: the board wakes the app only for a message sent while the conversation was idle.
+
+**Messages a woken turn did not take.** Of the three, one was taken by the next typed turn, one was not taken by the next
+typed turn either, and one was still queued after three typed turns. In the last pass, which watched the board's record,
+the 12 turn-start takes that claimed a waiting message showed there 0.16-0.58 s after the turn's start line; the five
+that claimed nothing showed 0.87-1.15 s after it, two on woken turns and three on typed ones. Inferred from those times,
+not traced in the hook: on this busy computer the turn-start hook's take passed its deadline, whatever started the turn.
+Such a message stays queued, is not woken a second time and waits for a later turn.
 
 ## Not covered
 
-- The board's own hooks and sidecar: both were replaced by probes, so the two `Stop` commands the board installs ran in
-  none of these runs.
+- The board's own hooks and sidecar in runs 1-3: both were replaced by probes, so the two `Stop` commands the board
+  installs ran only in the run of the build.
+- Turns that call tools: the 77 `Stop`s the probes logged came from one conversation and all ended `NO_TOOL_CALL`, and
+  the turns of the build's run were asked to use none.
 - A call made between the `Stop` hook's output and its return: the probe sent either after the return or while the hook
   was still sleeping.
 - A `Stop` hook that tells the app to continue the turn, and other plugins' `Stop` hooks.
 - A call into a turn that is running outside its `Stop` hooks: see
   [2026-11-17-antigravity-wake-live.md](2026-11-17-antigravity-wake-live.md), "What the board cannot see".
 - The editor (IDE) surface, Linux, macOS, other app versions (an update was waiting in the test instance and was not
-  applied), other models, and a busy computer.
+  applied) and other models.
+- Load as a controlled condition: it was not recorded in runs 1-3, and the build's run shared the computer with other
+  work. How often the turn-start take misses on an idle computer was not measured.
