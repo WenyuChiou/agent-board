@@ -1001,8 +1001,9 @@ test('uncategorized tasks and questions with empty project and dir do not add an
 // #2142: a hand-kept task's trailer names its AI even when no block in the file matches it. Parsed from a file, as
 // the page reads it: the file, the view and the groups.
 const TRAILER_NOW = Date.parse('2026-12-02T12:00:00Z')
-const trailerBoard = (file: string, now = TRAILER_NOW) =>
-  groupBoard(serveModel(buildView(parseProgress(file), [], null, now, 0, {}, EN), [], EN), now, () => null, EN)
+const boardOf = (projects: ReturnType<typeof parseProgress>, now: number) =>
+  groupBoard(serveModel(buildView(projects, [], null, now, 0, {}, EN), [], EN), now, () => null, EN)
+const trailerBoard = (file: string, now = TRAILER_NOW) => boardOf(parseProgress(file), now)
 const handKept = (trailer: string) => ['## Home', `### Check the synthetic mail ${trailer}`.trimEnd(), '- [?] Reply to the synthetic mail', '- [ ] File the synthetic receipt', ''].join('\n')
 const listed = (bucket: Grouping['all']) => [...bucket.cards, ...bucket.open, ...bucket.stopped, ...bucket.done, ...bucket.older, ...bucket.waitingOthers]
 const nameOf = (item: { task?: string; title?: string }) => item.task ?? item.title ?? ''
@@ -1031,11 +1032,13 @@ test('an old trailer matching no block lists under Claude Code', () => {
   }
 })
 
-test('no item on huge has an empty AI', () => {
-  const file = heavyProgress('huge')
-  const trailered = new Set(parseProgress(file).flatMap(project => project.tasks).filter(task => task.writer !== undefined).map(task => task.title))
+// The kit's huge file is 1.5 MB, read once here: about 0.9 s alone, several seconds while the whole suite runs at once,
+// so it gets the budget the other whole-file tests have.
+test('no item on huge has an empty AI', { timeoutMs: 30_000 }, () => {
+  const projects = parseProgress(heavyProgress('huge'))
+  const trailered = new Set(projects.flatMap(project => project.tasks).filter(task => task.writer !== undefined).map(task => task.title))
   expect(trailered.size).toBe(74)
-  const items = listed(trailerBoard(file, KIT_NOW).all)
+  const items = listed(boardOf(projects, KIT_NOW).all)
   const orphans = items.filter(item => item.agent === '' && trailered.has(nameOf(item)))
   expect(orphans.map(nameOf)).toEqual([])
   expect(items.filter(item => trailered.has(nameOf(item))).length).toBeGreaterThanOrEqual(74)
