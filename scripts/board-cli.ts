@@ -2708,7 +2708,7 @@ const serveChild = (): void => {
       idleMs: idleMs(),
       // The page that can answer approvals is the one the board opens itself (D3, #1318).
       // A board that opens no window where it runs says it tried nothing, so the caller opens the page.
-      open: (url, asApp) => (isNoWindowHere() ? Promise.resolve(null) : launchHere(url, asApp)),
+      open: (url, asApp) => (isNoWindowHere() ? Promise.resolve(null) : new Promise<LaunchResult>(done => openInBrowser(url, done, asApp))),
       // A test shortens the wait for the window to load its link; a person's environment cannot.
       openRedeemMs: process.env.AGENT_BOARD_TEST_PID && Number(process.env.AGENT_BOARD_OPEN_REDEEM_MS) > 0 ? Number(process.env.AGENT_BOARD_OPEN_REDEEM_MS) : undefined,
       // An approval answered on the board: a line marked apart from finished steps, with the

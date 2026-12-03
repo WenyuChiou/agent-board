@@ -7898,7 +7898,7 @@ export const LINES = [
 "      sweepMs: Number.isInteger(Number(process.env.AGENT_BOARD_SWEEP_MS)) && Number(process.env.AGENT_BOARD_SWEEP_MS) >= 10 && Number(process.env.AGENT_BOARD_SWEEP_MS) <= 3600000 ? Number(process.env.AGENT_BOARD_SWEEP_MS) : 3600000,",
 "      failure: (error, isLan) => error instanceof BoardFileError ? storageNote(error, isLan) : null,",
 "      idleMs: idleMs(),",
-"      open: (url, asApp) => isNoWindowHere() ? Promise.resolve(null) : launchHere(url, asApp),",
+"      open: (url, asApp) => isNoWindowHere() ? Promise.resolve(null) : new Promise((done) => openInBrowser(url, done, asApp)),",
 "      openRedeemMs: process.env.AGENT_BOARD_TEST_PID && Number(process.env.AGENT_BOARD_OPEN_REDEEM_MS) > 0 ? Number(process.env.AGENT_BOARD_OPEN_REDEEM_MS) : undefined,",
 "      journal: (entry) => {",
 "        const now = Date.now();",
