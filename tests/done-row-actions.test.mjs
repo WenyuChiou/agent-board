@@ -1,0 +1,480 @@
+import assert from 'node:assert/strict'
+import { request } from 'node:http'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { registerHooks } from 'node:module'
+import { spawn } from 'node:child_process'
+import { join } from 'node:path'
+import test from 'node:test'
+import { BOARD_SCRIPT } from '../hooks/board-script.ts'
+import { pageDom } from './e2e/lib/surfaces.mjs'
+
+registerHooks({ resolve(specifier, context, next) {
+  try { return next(specifier, context) } catch (error) {
+    if (error.code !== 'ERR_MODULE_NOT_FOUND' || !specifier.startsWith('.')) throw error
+    return next(`${specifier}.ts`, context)
+  }
+} })
+
+const { confirmMatches, confirmTask, isArchivable, scanBlocks, takeArchivable, takeTask } = await import('../hooks/blocks.ts')
+const { boardItems, boardKey, boardScreen, boardText, emptyBoardState, fingerprint, pinned } = await import('../hooks/board.ts')
+const { collectFinished } = await import('../hooks/board-json.ts')
+const { parseProgress, STALE_MS } = await import('../hooks/parse.ts')
+const { deriveRowState, livenessOf } = await import('../hooks/row-state.ts')
+const { blockKey, hostHashOf } = await import('../hooks/session-liveness.ts')
+const { serveAction, serveModel, servePage, sessionState } = await import('../hooks/serve.ts')
+const { EN } = await import('../hooks/strings-en.ts')
+const { buildView } = await import('../hooks/view.ts')
+
+const NOW = Date.parse('2026-10-20T12:00:00Z')
+const MIN = 60_000
+const DAY = 24 * 60 * MIN
+const HOST = hostHashOf('linux', 'synthetic-host')
+const GROUP = { now: NOW, repoOf: () => null, versions: { board: '1.2.3', package: null }, unreadable: [] }
+
+const block = ({
+  project = 'demo',
+  session = 'a4000001',
+  agent = 'antigravity',
+  state = 'waiting',
+  ageMin = 5,
+  title = 'Ship finished task',
+  steps = ['- [ ] Waiting for the next instruction', '- [x] Read the file', '- [x] Count the lines'],
+  resume = '',
+  dir = '',
+  extraAttrs = '',
+} = {}) => {
+  const attrs = [
+    `session=${session}`,
+    `agent=${agent}`,
+    `state=${state}`,
+    `updated=${new Date(NOW - ageMin * MIN).toISOString()}`,
+    resume ? `resume=${resume}` : '',
+    dir ? `dir=${dir}` : '',
+    extraAttrs,
+  ].filter(Boolean).join(' ')
+  return `## ${project}\n\n<!-- auto ${attrs} -->\n### ${title}\n${steps.join('\n')}\n<!-- /auto session=${session} -->\n`
+}
+
+const modelOf = (source, { isLan = false, gone = new Set(), staleMs = STALE_MS } = {}) => {
+  const view = buildView(parseProgress(source), [], null, NOW, 0, {}, EN, [], {}, undefined, undefined, undefined, undefined, undefined, staleMs, undefined, gone)
+  const model = serveModel(view, [], EN, new Set(), isLan, undefined, false, GROUP)
+  return { view, model }
+}
+
+const startBoard = async (initialProgress, now = NOW) => {
+  const dir = mkdtempSync(join(tmpdir(), 'board-done-actions-'))
+  const run = join(dir, 'run')
+  mkdirSync(run, { mode: 0o700 })
+  const path = join(dir, 'progress.md')
+  writeFileSync(path, initialProgress)
+  const script = join(dir, 'agent-board.mjs')
+  writeFileSync(script, `globalThis.AGENT_BOARD = ${JSON.stringify({ path, lang: 'en' })}\nDate.now = () => ${now}\n${BOARD_SCRIPT}`)
+  const child = spawn(process.execPath, [script, '--serve-child'], {
+    env: {
+      ...process.env,
+      CLAUDE_PROGRESS_FILE: '',
+      HOME: dir,
+      USERPROFILE: dir,
+      TEMP: dir,
+      TMP: dir,
+      APPDATA: dir,
+      LOCALAPPDATA: dir,
+      NO_COLOR: '1',
+      AGENT_BOARD_TEST_PID: String(process.pid),
+      XDG_RUNTIME_DIR: run,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  let stderr = ''
+  child.stderr.setEncoding('utf8')
+  child.stderr.on('data', chunk => { stderr += chunk })
+  const exited = new Promise(done => child.once('exit', code => done(code)))
+  const url = await new Promise((resolve, reject) => {
+    let out = ''
+    child.stdout.setEncoding('utf8')
+    child.stdout.on('data', chunk => {
+      out += chunk
+      if (out.includes('\n')) resolve(new URL(out.split('\n')[0].trim()))
+    })
+    exited.then(code => reject(new Error(`the server exited with ${code}: ${stderr}`)))
+  })
+  const port = Number(url.port)
+  const token = url.searchParams.get('t')
+  const call = (method, target, body) =>
+    new Promise((resolve, reject) => {
+      const sent = {
+        host: `127.0.0.1:${port}`,
+        'x-board-token': token,
+        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+      }
+      const req = request({ host: '127.0.0.1', port, method, path: target, headers: sent, agent: false }, res => {
+        let data = ''
+        res.setEncoding('utf8')
+        res.on('data', chunk => { data += chunk })
+        res.on('end', () => resolve({ status: res.statusCode, body: data, json: () => JSON.parse(data) }))
+      })
+      req.setTimeout(5000, () => req.destroy(new Error('Fixture HTTP request timed out')))
+      req.on('error', reject)
+      req.end(body === undefined ? undefined : JSON.stringify(body))
+    })
+  const close = async () => {
+    try {
+      if (child.exitCode === null) await call('POST', '/api/close', {}).catch(() => undefined)
+      const code = await Promise.race([exited, new Promise(done => setTimeout(() => done('still running'), 4000))])
+      if (code === 'still running') {
+        child.kill()
+        await Promise.race([exited, new Promise(done => setTimeout(() => done('still running'), 4000))])
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+    }
+  }
+  return { dir, path, call, close }
+}
+
+test('finished waiting antigravity block with placeholder confirms done without journal noise', async () => {
+  const source = block()
+  const { view, model } = modelOf(source)
+  assert.equal(view.groups.flatMap(g => g.rows).length, 0)
+  assert.equal(view.stopped.length, 0)
+  assert.equal(view.waiting.length, 0)
+  assert.equal(model.finished.length, 1)
+  const card = model.finished[0]
+  assert.equal(card.canArchive, true)
+  assert.equal(card.canConfirm, true)
+  assert.ok(card.fp)
+
+  const items = boardItems(view, [], true, false, true)
+  const action = serveAction(items, { key: card.key, type: 'done', text: '', session: '', fp: card.fp }, EN)
+  assert.equal(action.type, 'done')
+  const confirmed = confirmTask(source, action.ref, NOW, EN)
+  assert.ok(confirmed)
+  assert.match(confirmed.text, /state=done\b/)
+  assert.ok(!confirmed.text.includes('- [ ] Waiting for the next instruction'))
+  assert.ok(confirmed.text.includes('- [x] Waiting for the next instruction'))
+  assert.equal(confirmMatches(confirmed.text, confirmed.ref, EN), true)
+  assert.deepEqual(confirmed.entries, [])
+
+  const dom = await pageDom(servePage(EN, 'synthetic'), model)
+  const buttons = dom.buttons(dom.node('board')).map(n => n.textContent)
+  assert.ok(buttons.includes(EN.serveArchive))
+  assert.ok(buttons.includes(EN.confirmDone))
+})
+
+test('finished waiting block with all steps already ticked confirms state to done with empty journal entries', () => {
+  const source = block({ steps: ['- [x] Read the file', '- [x] Count the lines'] })
+  const { view, model } = modelOf(source)
+  assert.equal(view.groups.flatMap(g => g.rows).length, 0)
+  assert.equal(view.stopped.length, 0)
+  assert.equal(model.finished.length, 1)
+  const card = model.finished[0]
+  assert.equal(card.canArchive, true)
+  assert.equal(card.canConfirm, true)
+  assert.ok(card.fp)
+
+  const items = boardItems(view, [], true, false, true)
+  const action = serveAction(items, { key: card.key, type: 'done', text: '', session: '', fp: card.fp }, EN)
+  assert.equal(action.type, 'done')
+  const confirmed = confirmTask(source, action.ref, NOW, EN)
+  assert.ok(confirmed)
+  assert.match(confirmed.text, /state=done\b/)
+  assert.equal(confirmMatches(confirmed.text, confirmed.ref, EN), true)
+  assert.deepEqual(confirmed.entries, [])
+  assert.equal(confirmTask(confirmed.text, confirmed.ref, NOW, EN), null)
+})
+
+test('live finished waiting block archives immediately from done without waiting twelve hours', () => {
+  const source = block({ ageMin: 2 })
+  const { view, model } = modelOf(source)
+  assert.equal(model.finished.length, 1)
+  const card = model.finished[0]
+  assert.equal(card.canArchive, true)
+
+  const items = boardItems(view, [], true, false, true)
+  const action = serveAction(items, { key: card.key, type: 'archive', text: '', session: '', fp: card.fp }, EN)
+  assert.equal(action.type, 'archive')
+  const archived = takeTask(source, action.ref, NOW, EN)
+  assert.ok(archived)
+  assert.ok(!archived.text.includes('### Ship finished task'))
+  assert.equal(archived.entries.length, 1)
+  assert.ok(archived.entries[0].includes('### Ship finished task'))
+})
+
+test('finished ended block derives toCheck on done with archive confirm and resume', async () => {
+  const resumeId = '019a0000-0000-7000-8000-000000001839'
+  const source = block({ agent: 'codex', state: 'ended', resume: resumeId, dir: '/work/demo' })
+  const tasks = parseProgress(source)[0].tasks
+  const derived = deriveRowState({
+    auto: tasks[0].auto,
+    steps: tasks[0].steps,
+    mirror: null,
+    events: { hasSessionEnd: true, lastEventAt: NOW - 5 * MIN, host: 'codex' },
+    liveness: 'unknown',
+    now: NOW,
+    hasOpenAsk: false,
+  })
+  assert.equal(derived, 'toCheck')
+
+  const { view, model } = modelOf(source)
+  assert.equal(view.stopped.length, 0)
+  assert.equal(view.finished.length, 1)
+  const card = model.finished[0]
+  assert.equal(card.canArchive, true)
+  assert.equal(card.canConfirm, true)
+  assert.ok(typeof card.resume === 'string' && card.resume.includes(`codex resume ${resumeId}`))
+  assert.equal(sessionState(view, 'codex', resumeId), undefined)
+  assert.equal(collectFinished(source, [], [], 7, NOW).length, 1)
+
+  const dom = await pageDom(servePage(EN, 'synthetic'), model)
+  const buttons = dom.buttons(dom.node('board')).map(n => n.textContent)
+  assert.ok(buttons.includes(EN.serveCopyResume))
+  assert.ok(buttons.includes(EN.serveArchive))
+  assert.ok(buttons.includes(EN.confirmDone))
+  assert.ok(!dom.node('board').readText.includes(EN.archiveLive))
+})
+
+test('stale finished waiting block derives toCheck on done with archive confirm and resume', () => {
+  const resumeId = '019a0000-0000-7000-8000-000000001840'
+  const ageMin = (13 * 60)
+  const source = block({ agent: 'codex', state: 'waiting', ageMin, resume: resumeId, dir: '/work/demo' })
+  const tasks = parseProgress(source)[0].tasks
+  const derived = deriveRowState({
+    auto: tasks[0].auto,
+    steps: tasks[0].steps,
+    mirror: null,
+    events: { hasSessionEnd: false, lastEventAt: NOW - ageMin * MIN, host: 'codex' },
+    liveness: 'unknown',
+    now: NOW,
+    hasOpenAsk: false,
+  })
+  assert.equal(derived, 'toCheck')
+
+  const { view, model } = modelOf(source)
+  assert.equal(view.stopped.length, 0)
+  assert.equal(view.finished.length, 1)
+  const card = model.finished[0]
+  assert.equal(card.canArchive, true)
+  assert.equal(card.canConfirm, true)
+  assert.ok(typeof card.resume === 'string' && card.resume.includes(`codex resume ${resumeId}`))
+
+  const items = boardItems(view, [], true, false, true)
+  assert.equal(serveAction(items, { key: card.key, type: 'archive', text: '', session: '', fp: card.fp }, EN).type, 'archive')
+  assert.equal(serveAction(items, { key: card.key, type: 'done', text: '', session: '', fp: card.fp }, EN).type, 'done')
+})
+
+test('process gone finished waiting block derives toCheck on done with archive confirm and resume', () => {
+  const resumeId = '019a0000-0000-7000-8000-000000001841'
+  const extraAttrs = `agentPid=42424 agentStarted=${NOW - 60 * MIN} host=${HOST}`
+  const source = block({ agent: 'codex', state: 'waiting', ageMin: 5, resume: resumeId, dir: '/work/demo', extraAttrs })
+  const tasks = parseProgress(source)[0].tasks
+  const gone = new Set([blockKey(tasks[0].auto)])
+  const derived = deriveRowState({
+    auto: tasks[0].auto,
+    steps: tasks[0].steps,
+    mirror: null,
+    events: { hasSessionEnd: false, lastEventAt: NOW - 5 * MIN, host: 'codex' },
+    liveness: livenessOf(tasks[0].auto, gone),
+    now: NOW,
+    hasOpenAsk: false,
+  })
+  assert.equal(derived, 'toCheck')
+
+  const { view, model } = modelOf(source, { gone })
+  assert.equal(view.stopped.length, 0)
+  assert.equal(view.finished.length, 1)
+  const card = model.finished[0]
+  assert.equal(card.canArchive, true)
+  assert.equal(card.canConfirm, true)
+  assert.ok(typeof card.resume === 'string' && card.resume.includes(`codex resume ${resumeId}`))
+})
+
+test('already done auto block and manual done task offer archive without confirm done', async () => {
+  const autoDone = block({ session: 'a4000010', title: 'Auto done task', state: 'done', steps: ['- [x] Done step'] })
+  const manualDone = '## demo\n\n### Manual done task\n- [x] Hand ticked\n'
+  const { view, model } = modelOf(`${autoDone}\n${manualDone}`)
+  assert.equal(view.stopped.length, 0)
+  assert.equal(model.finished.length, 2)
+  for (const title of ['Auto done task', 'Manual done task']) {
+    const card = model.finished.find(one => one.title === title)
+    assert.ok(card, `Missing Done card for ${title}`)
+    assert.equal(card.canArchive, true)
+    assert.ok(!card.canConfirm)
+    assert.ok(card.fp)
+  }
+
+  const dom = await pageDom(servePage(EN, 'synthetic'), model)
+  const buttons = dom.buttons(dom.node('board')).map(n => n.textContent)
+  assert.equal(buttons.filter(text => text === EN.serveArchive).length, 2)
+  assert.equal(buttons.filter(text => text === EN.confirmDone).length, 0)
+})
+
+test('fourth finished task stays on done past recent cap with valid action fingerprint', async () => {
+  const blocks = [
+    block({ session: 'a4000021', title: 'Done one', ageMin: 1 }),
+    block({ session: 'a4000022', title: 'Done two', ageMin: 2 }),
+    block({ session: 'a4000023', title: 'Done three', ageMin: 3 }),
+    block({ session: 'a4000024', title: 'Done four', ageMin: 4 }),
+  ].join('\n')
+  const board = await startBoard(`# Progress\n\n${blocks}`)
+  try {
+    const initial = (await board.call('GET', '/api/board')).json().model
+    assert.equal(initial.stopped.length, 0)
+    assert.equal(initial.recent.length, 3)
+    assert.equal(initial.finished.length, 4)
+    const fourth = initial.finished.find(one => one.title === 'Done four')
+    assert.ok(fourth)
+    assert.equal(fourth.canArchive, true)
+    assert.equal(fourth.canConfirm, true)
+    assert.ok(fourth.fp)
+
+    const confirmed = await board.call('POST', '/api/act', { key: fourth.key, type: 'done', fp: fourth.fp })
+    assert.equal(confirmed.status, 200)
+    assert.equal(confirmed.json().note, EN.confirmedDone('Done four'))
+
+    const refreshed = (await board.call('GET', '/api/board')).json().model
+    const updatedFourth = refreshed.finished.find(one => one.title === 'Done four')
+    assert.ok(updatedFourth)
+    assert.equal(updatedFourth.canArchive, true)
+    assert.ok(!updatedFourth.canConfirm)
+
+    const archived = await board.call('POST', '/api/act', { key: updatedFourth.key, type: 'archive', fp: updatedFourth.fp })
+    assert.equal(archived.status, 200)
+    assert.equal(archived.json().note, EN.archivedOne('Done four'))
+    assert.ok(!readFileSync(board.path, 'utf8').includes('### Done four'))
+    const archiveFile = readdirSync(board.dir).find(name => name.startsWith('progress-archive-'))
+    assert.ok(archiveFile && readFileSync(join(board.dir, archiveFile), 'utf8').includes('### Done four'))
+  } finally {
+    await board.close()
+  }
+})
+
+test('lan view redacts resume on done card while keeping archive confirm and fingerprint', () => {
+  const resumeId = '019a0000-0000-7000-8000-000000001842'
+  const source = block({ agent: 'codex', state: 'ended', resume: resumeId, dir: '/work/demo' })
+  const { view, model: lanModel } = modelOf(source, { isLan: true })
+  assert.equal(lanModel.finished.length, 1)
+  const card = lanModel.finished[0]
+  assert.equal(card.resume ?? null, null)
+  assert.equal('dir' in card, false)
+  assert.equal(card.canArchive, true)
+  assert.equal(card.canConfirm, true)
+  assert.ok(card.fp)
+
+  const items = boardItems(view, [], true, false, true)
+  assert.equal(serveAction(items, { key: card.key, type: 'archive', text: '', session: '', fp: card.fp }, EN, true).type, 'archive')
+  assert.equal(serveAction(items, { key: card.key, type: 'done', text: '', session: '', fp: card.fp }, EN, true).type, 'done')
+})
+
+test('concurrent session resume after draw refuses done actions and keeps progress untouched', () => {
+  const initial = block()
+  const { view, model } = modelOf(initial)
+  const card = model.finished[0]
+  assert.equal(card.canArchive, true)
+  assert.equal(card.canConfirm, true)
+  const itemsBefore = boardItems(view, [], true, false, true)
+  const drawnRow = itemsBefore.find(one => one.type === 'row')?.row
+  assert.ok(drawnRow?.archive && drawnRow?.confirm)
+
+  const variants = [
+    block({ state: 'working', ageMin: 0 }),
+    block({ state: 'waiting', ageMin: 0, steps: ['- [ ] Waiting for the next instruction', '- [x] Read the file', '- [ ] New real step'] }),
+    block({ state: 'waiting', ageMin: 0, steps: ['- [ ] Waiting for the next instruction', '- [x] Read the file', '- [?] Confirm release?'] }),
+  ]
+  for (const nextSource of variants) {
+    const nextView = buildView(parseProgress(nextSource), [], null, NOW, 0, {}, EN)
+    const nextItems = boardItems(nextView, [], true, false, true)
+    const archived = serveAction(nextItems, { key: card.key, type: 'archive', text: '', session: '', fp: card.fp }, EN)
+    assert.equal(archived.type, 'refuse')
+    assert.ok([EN.boardLineChanged, EN.archiveLive].includes(archived.note), archived.note)
+    assert.deepEqual(serveAction(nextItems, { key: card.key, type: 'done', text: '', session: '', fp: card.fp }, EN), { type: 'refuse', note: EN.boardLineChanged })
+    assert.equal(takeTask(nextSource, drawnRow.archive, NOW, EN), null)
+    assert.equal(confirmTask(nextSource, drawnRow.confirm, NOW, EN), null)
+  }
+})
+
+test('unattended tidy sweep does not auto archive live finished waiting block', () => {
+  const source = block({ ageMin: 5 })
+  const { view, model } = modelOf(source)
+  assert.equal(model.finished[0]?.canArchive, true)
+
+  const span = scanBlocks(source.split('\n'))[0]
+  assert.equal(isArchivable(span, NOW, false), false)
+  const swept = takeArchivable(source, NOW, undefined, EN, false)
+  assert.equal(swept.text, source)
+  assert.equal(swept.entries.length, 0)
+
+  const doneItems = boardItems(view, [], true, false, true)
+  const ref = doneItems.find(one => one.type === 'row')?.row.archive
+  assert.ok(ref)
+  assert.notEqual(takeTask(source, ref, NOW, EN), null)
+})
+
+test('working block with all steps ticked stays active and refuses confirm and live archive', () => {
+  const working = block({ state: 'working', ageMin: 2 })
+  const workingState = modelOf(working)
+  assert.equal(workingState.view.finished.length, 0)
+  assert.equal(workingState.view.groups.flatMap(g => g.rows).length, 1)
+  const row = workingState.view.groups[0].rows[0]
+  assert.equal(row.auto, 'working')
+  assert.equal(row.confirm ?? null, null)
+  assert.equal(row.archive, null)
+  const workingItems = boardItems(workingState.view, [])
+  const workingItem = workingItems.find(one => one.type === 'row')
+  assert.ok(workingItem)
+  assert.deepEqual(serveAction(workingItems, { key: workingItem.key, type: 'archive', text: '', session: '', fp: fingerprint(workingItem, workingItems) }, EN), { type: 'refuse', note: EN.archiveLive })
+
+  const waiting = block({ state: 'waiting', ageMin: 2 })
+  const waitingState = modelOf(waiting)
+  assert.equal(waitingState.model.finished[0]?.canArchive, true)
+  assert.equal(waitingState.model.finished[0]?.canConfirm, true)
+})
+
+test('terminal board retains unconfirmed done rows past 7 days and executes d a c under Done recently', async () => {
+  const resumeId = '019a0000-0000-7000-8000-000000001845'
+  const recentWaiting = block({ session: 'a4000031', title: 'Recent waiting done', ageMin: 5 })
+  const oldEnded = block({ session: 'a4000032', agent: 'codex', state: 'ended', title: 'Eight day ended done', ageMin: 8 * 24 * 60, resume: resumeId, dir: '/work/demo' })
+  const source = `${recentWaiting}\n${oldEnded}`
+  const { view, model } = modelOf(source)
+  assert.equal(view.stopped.length, 0)
+  assert.equal(view.groups.length, 0)
+  assert.equal(view.recent.map(item => item.title).includes('Recent waiting done'), true)
+  assert.deepEqual((view.doneRows ?? []).map(row => row.title).sort(), ['Eight day ended done', 'Recent waiting done'])
+  assert.deepEqual(view.finished.map(item => item.title).sort(), ['Eight day ended done', 'Recent waiting done'])
+  assert.ok(model.view.all.done.some(ref => ref.key.includes('Eight day ended done')))
+  const dom = await pageDom(servePage(EN, 'synthetic'), model)
+  assert.ok(dom.node('board').readText.includes('Eight day ended done'))
+  assert.equal(dom.buttons(dom.node('board')).filter(n => n.textContent === EN.confirmDone).length, 2)
+  assert.equal(dom.buttons(dom.node('board')).filter(n => n.textContent === EN.serveArchive).length, 2)
+
+  const items = boardItems(view, [], false, false, false)
+  assert.deepEqual(items.map(item => item.type === 'row' ? item.row.title : ''), ['Recent waiting done', 'Eight day ended done'])
+  const oldIndex = items.findIndex(item => item.type === 'row' && item.row.title === 'Eight day ended done')
+  const state = pinned({ ...emptyBoardState, selected: oldIndex }, items)
+  const screen = boardScreen(view, [], state, EN, { width: 120, isColor: false })
+  const text = boardText(view, [], EN, { width: 120, isColor: false })
+  assert.ok(screen.includes(EN.sectionRecent))
+  assert.ok(screen.includes('› ✓ demo › Eight day ended done'))
+  assert.ok(screen.includes(EN.boardKeyDone))
+  assert.ok(screen.includes(EN.boardKeyArchive))
+  assert.ok(screen.includes(EN.boardKeyCopyResume))
+  assert.ok(text.includes('demo › Eight day ended done'))
+
+  const donePress = boardKey(state, 'd', items, EN)
+  assert.equal(donePress.action?.type, 'done')
+  assert.ok(confirmTask(source, donePress.action.ref, NOW, EN))
+
+  const archivePress = boardKey(state, 'a', items, EN)
+  assert.equal(archivePress.action?.type, 'archive')
+  assert.ok(takeTask(source, archivePress.action.ref, NOW, EN))
+
+  const copyPress = boardKey(state, 'c', items, EN)
+  assert.equal(copyPress.action?.type, 'copy')
+  assert.ok(copyPress.action.text.includes(`codex resume ${resumeId}`))
+
+  const recentState = pinned({ ...emptyBoardState, selected: 0 }, items)
+  const recentScreen = boardScreen(view, [], recentState, EN, { width: 120, isColor: false })
+  assert.ok(recentScreen.includes('› ✓ demo › Recent waiting done'))
+  assert.equal(boardKey(recentState, 'd', items, EN).action?.type, 'done')
+  assert.equal(boardKey(recentState, 'a', items, EN).action?.type, 'archive')
+})

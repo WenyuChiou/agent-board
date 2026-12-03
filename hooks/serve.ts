@@ -359,7 +359,7 @@ export type ServeRetained = { key: string; canHide: boolean; unhideKey?: string;
 export type ServeTurn = { key: string; project: string; agent: string; text: string; isQuestion: boolean; info: string; at?: number }
 
 export type GroupOptions = { now: number; repoOf: RepoOf; versions: { board: string; package: string | null }; unreadable: readonly string[]; olderScript?: { update: 'setup' | 'plugin'; command?: string; lanCommand?: string } }
-type ServeDone = { project: string; title: string; line?: string; when: string; questions?: string[]; key?: string; agent?: string; isOwn?: true; surface?: string; dir?: string | null; at?: number; canArchive?: boolean; fp?: string }
+type ServeDone = { project: string; title: string; line?: string; when: string; questions?: string[]; key?: string; agent?: string; isOwn?: true; surface?: string; dir?: string | null; at?: number; canArchive?: boolean; canConfirm?: boolean; resume?: string | null; fp?: string }
 type PageRef = { key: string; kind: 'question' | 'stuck' | 'task'; agent: string; project: string; repo: string; at: number; sourceKey?: string; waitsOnOthers?: true }
 type PageBucket = { counts: Bucket['counts']; cards: PageRef[]; open: PageRef[]; stopped: PageRef[]; done: PageRef[]; older: PageRef[]; olderLabel: string; waitingOthers: PageRef[]; waitingOthersLabel: string }
 type PageView = {
@@ -743,7 +743,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
     }
     if (item.type === 'row') {
       const { row } = item
-      if (view.recentAsking?.some(one => one.key === row.key)) continue
+      if (view.recentAsking?.some(one => one.key === row.key) || view.doneRows?.some(one => one.key === row.key)) continue
       const needs = rowNeedsYou(row, idleKeys.has(row.key) || stoppedKeys.has(row.key))
       const found = isLan ? undefined : reachable(row.agent, row.nativeSession, row.target, targets)
       const isContested = !isLan && found === undefined && (messaging?.connections.some(one => one.agent === (row.agent || 'claude') && one.session === row.nativeSession) ?? false)
@@ -874,6 +874,28 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
     recent: view.recent.map(item => ({ project: item.project, title: item.title, ...lined(item.title), when: item.when, questions: item.questions?.map(question => [question.text, question.note].filter(Boolean).join(' — ')), ...askingFp(item.key) })),
   }
   if (group === undefined) return model
+  let doneItems: ReturnType<typeof boardItems> | undefined
+  const doneFields = (itemKey: string): { canArchive?: boolean; canConfirm?: boolean; resume?: string | null; fp?: string } => {
+    const existing = items.find(one => one.type === 'row' && one.row.key === itemKey)
+    if (existing?.type === 'row') {
+      const asking = askingByKey.get(itemKey)
+      return {
+        canArchive: asking !== undefined ? asking.archive !== null : existing.row.archive !== null,
+        ...(existing.row.confirm != null ? { canConfirm: true } : {}),
+        ...(isLan || existing.row.resume === null ? {} : { resume: existing.row.resume }),
+        fp: fingerprint(existing, items),
+      }
+    }
+    doneItems ??= boardItems(view, pending, true, false, true)
+    const line = doneItems.find(one => one.type === 'row' && one.row.key === itemKey)
+    if (line?.type !== 'row') return {}
+    return {
+      ...(line.row.archive !== null ? { canArchive: true } : {}),
+      ...(line.row.confirm != null ? { canConfirm: true } : {}),
+      ...(isLan || line.row.resume === null ? {} : { resume: line.row.resume }),
+      fp: fingerprint(line, doneItems),
+    }
+  }
   const extra = (item: WaitingItem): ServeRetained => ({ ...retained(item), ...(item.at === undefined ? {} : { at: item.at }), dir: item.dir ?? null })
   model.reminder = (view.reminder ?? []).map(extra)
   model.older = (view.older ?? []).map(extra)
@@ -884,13 +906,13 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
       key: `row:${item.key}`,
       ...(doneSurface === undefined ? {} : { surface: doneSurface }),
       questions: item.questions?.map(question => [question.text, question.note].filter(Boolean).join(' — ')),
-      ...askingFp(item.key),
+      ...doneFields(item.key),
     }
   })
   const finishedByKey = new Map((model.finished ?? []).map(one => [one.key, one]))
   model.recent = view.recent.map((item, index) => {
     const finished = finishedByKey.get(`row:${item.key}`)
-    return { ...model.recent[index]!, key: `row:${item.key}`, ...(finished === undefined ? {} : { agent: finished.agent, ...(finished.isOwn ? { isOwn: true as const } : {}), ...(finished.surface === undefined ? {} : { surface: finished.surface }), dir: finished.dir, at: finished.at }), ...askingFp(item.key) }
+    return { ...model.recent[index]!, key: `row:${item.key}`, ...(finished === undefined ? {} : { agent: finished.agent, ...(finished.isOwn ? { isOwn: true as const } : {}), ...(finished.surface === undefined ? {} : { surface: finished.surface }), dir: finished.dir, at: finished.at }), ...doneFields(item.key) }
   })
   model.agents = [...new Set(group.unreadable)].map(agent => ({ agent, unreadable: true }))
   const grouped = groupBoard(model, group.now, group.repoOf, s)
@@ -933,6 +955,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
   // Repository names are computed locally before folder paths are removed for a phone.
   if (isLan) {
     for (const item of [...model.asks, ...model.reminder, ...model.older, ...model.idle, ...model.stopped, ...model.groups.flatMap(one => one.rows), ...model.finished, ...model.recent]) delete item.dir
+    for (const item of [...model.finished, ...model.recent]) delete item.resume
     for (const row of [...model.idle, ...model.stopped, ...model.groups.flatMap(one => one.rows)]) delete row.sessionId
     lanApprovals(model)
   }
@@ -3418,13 +3441,15 @@ const PAGE_SCRIPT = String.raw`
       if (row.resume && !row.isOwn) add(acts, button(w('serveCopyResume'), function () { copy(row.resume, key); }, '', true));
       // A task still running keeps its Archive button; the board refuses and the line says why only after it is pressed.
       if (row.canArchive || row.archiveNote) add(acts, button(w('serveArchive'), function () { act(key, 'archive', '', '', '', '', row.fp); }));
-      if (row.canConfirm && section !== 'done') add(acts, button(w('confirmDone'), function () { act(key, 'done', '', '', '', '', row.fp); }));
+      if (row.canConfirm) add(acts, button(w('confirmDone'), function () { act(key, 'done', '', '', '', '', row.fp); }));
       if (acts.firstChild) add(inner, acts);
       if (row.receipt) add(inner, receiptLine(row.receipt, key, row.agent, !!row.delivery));
       if (row.info) add(inner, el('p', 'context', row.info));
     } else {
       (row.questions || []).forEach(function (question) { add(inner, el('p', 'context', clean(question))); });
+      if (row.resume && !row.isOwn) add(acts, button(w('serveCopyResume'), function () { copy(row.resume, key); }, '', true));
       if (row.canArchive || row.archiveNote) add(acts, button(w('serveArchive'), function () { act(key, 'archive', '', '', '', '', row.fp); }));
+      if (row.canConfirm) add(acts, button(w('confirmDone'), function () { act(key, 'done', '', '', '', '', row.fp); }));
       if (acts.firstChild) add(inner, acts);
     }
     var isExpandable = inner.childNodes.length > 0;

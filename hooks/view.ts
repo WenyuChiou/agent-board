@@ -303,6 +303,7 @@ export type View = {
   groups: RowGroup[]
   recent: DoneItem[]
   recentAsking?: TaskRow[]
+  doneRows?: TaskRow[]
   finished?: Array<DoneItem & { at: number; agent: string; isOwn?: true; dir: string | null; sessionId?: string }>
   unreadable?: string[]
   health?: string[]
@@ -1027,6 +1028,7 @@ export const buildView = (
   const active: Array<TaskRow & { rank: number; order: number }> = []
   const recent: Array<DoneItem & { at: number }> = []
   const finished: Array<DoneItem & { at: number; agent: string; isOwn?: true; dir: string | null; sessionId?: string }> = []
+  const doneRows: TaskRow[] = []
   const idle: TaskRow[] = []
   const stopped: Array<{ row: TaskRow; updated: number }> = []
   const completed: Array<{ row: TaskRow; updated: number; recent: DoneItem & { at: number } | null }> = []
@@ -1116,10 +1118,10 @@ export const buildView = (
       const updated = clock.updated
       const when = clock.isFuture ? updated > now ? s.futureTimeUnknown : s.futureTime(relativeTime(updated, now, s)) : relativeTime(updated, now, s)
       // A hook-written block still holds its own placeholder step open at turn end (state=waiting), so its finished work
-      // counts without it (#1839). One at work keeps its row (the agent may tick the last step and carry on), and one that
-      // ended, went quiet past the stale time or lost its process keeps its Stopped row, which holds its Archive and resume.
+      // counts without it (#1839). Ended, stale, and process-gone blocks whose work is finished also move to Done
+      // rather than Stopped, where Done offers Archive, Confirm done, and resume. One at work keeps its row.
       const isGone = isStopped(task.auto, now, updated, staleMs, gone)
-      const isWorkFinished = task.auto !== null && task.auto.state === 'waiting' && !isGone && isWorkDone(task.steps)
+      const isWorkFinished = task.auto !== null && (task.auto.state === 'waiting' || task.auto.state === 'ended') && isWorkDone(task.steps)
       const isComplete = isTaskComplete(task) || task.auto?.state === 'done' || isWorkFinished
       const isManual = task.auto === null
       const scope = scopeOf(project.name, task.auto?.agent ?? 'manual', task.auto?.session ?? task.title, task.auto?.resume)
@@ -1364,10 +1366,13 @@ export const buildView = (
       }
 
       let completion: DoneItem & { at: number } | null = null
+      let inFinished = false
+      const isUnconfirmedDone = task.auto !== null && task.auto.state !== 'done' && (task.auto.state === 'ended' || isGone || isWorkFinished)
       if (isComplete) {
         const doneAt = doneSeen[doneKey(name, title)]
         const seen = isManual ? doneAt === null ? null : doneAt ?? now : updated
-        if (seen !== null && now - seen < 7 * DAY) {
+        if (seen !== null && (now - seen < 7 * DAY || isUnconfirmedDone)) {
+          inFinished = true
           finished.push({
             key,
             project: name,
@@ -1385,10 +1390,12 @@ export const buildView = (
           completion = { key, project: name, title, when: clock.isFuture ? when : relativeTime(seen, now, s), at: seen, questions: isInactive ? unresolved : [] }
           recent.push(completion)
         }
-        if (!isInactive || (unresolved.length === 0 && !task.steps.some(step => step.status === 'waiting'))) continue
       }
+      const isCompletedAsking = isComplete && isInactive && (unresolved.length > 0 || task.steps.some(step => step.status === 'waiting'))
+      if (isComplete && !isCompletedAsking && !inFinished) continue
 
-      const auto = task.auto === null ? null : task.auto.state === 'done' || isComplete || isGone || isSilence ? 'ended' : task.auto.state
+      const isDoneRow = isComplete && !isCompletedAsking
+      const auto = task.auto === null ? null : (isDoneRow ? task.auto.state === 'done' || task.auto.state === 'ended' || isGone || isSilence || isWorkFinished : task.auto.state === 'done' || isComplete || isGone || isSilence) ? 'ended' : task.auto.state
       // The row's one derived state (#1317). The mirror is this session's own
       // list, so another session's row carries none. The open ask is the
       // ledger-resolved one: an open ask keeps its card in Needs you even on
@@ -1452,7 +1459,7 @@ export const buildView = (
         auto,
         rowState: derivedRowState,
         steps: rowSteps(shown, s, isRepliedTask),
-        ...(isManual ? { stepLines: task.steps.map(step => step.line), stepTask: { project: name, title: task.title, line: task.line, session: null, expected: confirmKey(name, task, twins.get(partsKey2(name, task.title)) ?? 0) } } : {}),
+        ...(isManual || isDoneRow ? { ...(isManual ? { stepLines: task.steps.map(step => step.line) } : {}), stepTask: { project: name, title: task.title, line: task.line, session: task.auto?.session ?? null, expected: confirmKey(name, task, twins.get(partsKey2(name, task.title)) ?? 0) } } : {}),
         cells: rowCells(shown, isRepliedTask),
         left: task.steps.filter(step => step.status !== 'done' && step.status !== 'cancelled').map(step => step.text),
         questions: isInactive ? allUnresolved : [],
@@ -1470,14 +1477,16 @@ export const buildView = (
         // The process check proved the session's process gone (#1092, #1595): it is closed, as one whose block says ended.
         ...(livenessOf(task.auto, gone) === 'dead' ? { isProcessGone: true as const } : {}),
         // Only an agent whose resume by id is known gets a command.
-        resume: auto === 'ended' && task.auto?.resume ? resumeCommand(task.auto.resume, effectiveDir, task.auto.agent) : null,
+        resume: task.auto?.resume && (isDoneRow ? task.auto.state === 'ended' || task.auto.state === 'done' || isGone : auto === 'ended') ? resumeCommand(task.auto.resume, effectiveDir, task.auto.agent) : null,
         handoff: handoffOf(task),
         // A hand-kept task with no open step has nothing to confirm: confirmTask refuses it,
         // so the press could only say the line changed (#142). Nor does a row whose block state is
         // already done offer confirm (#876).
-        // A silence row past the stale time is accepted by both write guards (blocks.ts),
-        // so it offers what they accept instead of nothing (#898).
-        confirm: (task.steps.some(step => step.status !== 'done' && step.status !== 'cancelled') && ((isManual && task.line >= 0) || (task.auto !== null && task.auto.state !== 'done' && auto === 'ended' && (!isSilence || isGone))))
+        // A finished auto block with all steps already ticked still confirms `state=done` (#1839),
+        // and a silence row past the stale time is accepted by both write guards (blocks.ts, #898).
+        confirm: ((isManual && task.line >= 0 && task.steps.some(step => step.status !== 'done' && step.status !== 'cancelled'))
+          || (task.auto !== null && task.auto.state !== 'done' && auto === 'ended' && (!isSilence || isGone)
+            && (isDoneRow ? task.steps.length > 0 : task.steps.some(step => step.status !== 'done' && step.status !== 'cancelled'))))
           ? { project: name, title: task.title, line: task.line, session: task.auto?.session ?? null, expected: confirmKey(name, task, twins.get(partsKey2(name, task.title)) ?? 0) }
           : null,
         archive:
@@ -1498,6 +1507,12 @@ export const buildView = (
         ...(group === undefined ? {} : { runs: runsText(group, now, s) }),
       }
 
+      if (isDoneRow) {
+        // Done-row metadata never carries nativeSession, so sessionRows in serve.ts never reads it as session liveness.
+        const { nativeSession: _nativeSession, ...doneRow } = row
+        doneRows.push(doneRow)
+        continue
+      }
       if (isComplete) {
         completed.push({ row, updated, recent: completion })
         continue
@@ -1537,6 +1552,7 @@ export const buildView = (
   active.sort((a, b) => a.rank - b.rank || a.order - b.order)
   recent.sort((a, b) => b.at - a.at)
   finished.sort((a, b) => b.at - a.at)
+  doneRows.sort((a, b) => (b.at ?? 0) - (a.at ?? 0))
   const shownRecent = recent.slice(0, 3)
   for (const item of completed) {
     if (item.recent === null || !shownRecent.includes(item.recent)) stopped.push({ row: item.row, updated: item.updated })
@@ -1771,6 +1787,7 @@ export const buildView = (
     // A finished task reaches `completed` only with a step that still asks, even a hidden one. It has
     // nothing left to confirm, so it offers Archive alone. In the order Done recently draws them, so the cursor moves down the list.
     recentAsking: shownRecent.flatMap(recent => completed.filter(item => item.recent === recent && item.row.archive !== null)).map(item => ({ ...item.row, confirm: null })),
+    ...(doneRows.length === 0 ? {} : { doneRows }),
     finished,
     ...(unreadable.size === 0 ? {} : { unreadable: [...unreadable] }),
   }

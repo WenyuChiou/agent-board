@@ -4450,3 +4450,40 @@ test('the pane\'s own card says Answered once its session reports after the answ
     expect(drawn).not.toContain(messageStatus(one, ROW_AT + 5100, EN)!.line)
   } finally { await ui.unmount() }
 })
+
+test('finished waiting and ended blocks with open lifecycle steps offer Archive, Confirm done, and Copy resume under Done recently (#1839)', async ($, on) => {
+  const waitingUpdated = new Date(ROW_AT - 5 * 60_000).toISOString()
+  const endedUpdated = new Date(ROW_AT - 2 * 24 * 60 * 60_000).toISOString()
+  const waitingBlock = `<!-- auto session=a4000041 agent=antigravity state=waiting updated=${waitingUpdated} -->\n### Waiting finished pane row\n- [ ] Waiting for the next instruction\n- [x] Ship patch\n<!-- /auto session=a4000041 -->`
+  const endedBlock = `<!-- auto session=a4000042 agent=codex resume=codex-ended-1839 state=ended dir=/work/persona_framework updated=${endedUpdated} -->\n### Old ended pane row\n- [ ] Waiting for the next instruction\n- [x] Verify tests\n<!-- /auto session=a4000042 -->`
+  const world: World = { files: new Map([[FILE, `# Progress\n\n## persona_framework\n\n${waitingBlock}\n\n${endedBlock}\n`]]), mtime: 1, hasTasks: true, store: { autoConnectOff: true, lang: 'en' } }
+  engineBeneath(on, world)
+  outside(on, world)
+  await $.session.start({ cwd: '/work/persona_framework', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+  try {
+    expect(await ui.find({ type: 'Button', key: 'section::recent' })).toBeDefined()
+    await ui.press({ key: 'section::recent' })
+    const waitingKey = 'persona_framework::Waiting finished pane row'
+    const endedKey = 'persona_framework::Old ended pane row'
+    expect(await ui.find({ type: 'Button', key: waitingKey })).toBeDefined()
+    expect(await ui.find({ type: 'Button', key: endedKey })).toBeDefined()
+    expect(await ui.find({ type: 'Button', key: 'archive' })).toBeUndefined()
+
+    await ui.press({ key: endedKey })
+    expect(await ui.find({ type: 'Button', key: `${endedKey}::resume` })).toBeDefined()
+    expect(await ui.find({ type: 'Button', key: `${endedKey}::done` })).toBeDefined()
+    expect(await ui.find({ type: 'Button', key: `${endedKey}::archive` })).toBeDefined()
+    await ui.press({ key: `${endedKey}::done` })
+    expect(await ui.find({ type: 'Text', text: EN.confirmedDone('Old ended pane row') })).toBeDefined()
+    expect(world.files.get(FILE)).toContain('state=done')
+    expect(await ui.find({ type: 'Button', key: 'archive' })).toBeDefined()
+
+    await ui.press({ key: waitingKey })
+    expect(await ui.find({ type: 'Button', key: `${waitingKey}::done` })).toBeDefined()
+    expect(await ui.find({ type: 'Button', key: `${waitingKey}::archive` })).toBeDefined()
+    await ui.press({ key: `${waitingKey}::archive` })
+    expect(await ui.find({ type: 'Text', text: EN.archivedOne('Waiting finished pane row') })).toBeDefined()
+    expect(world.files.get(FILE)).not.toContain('### Waiting finished pane row')
+  } finally { await ui.unmount() }
+})

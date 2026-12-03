@@ -5,6 +5,7 @@ import type { Lang, Strings } from './i18n'
 import { heldStatus, latestMessage, messageStatus } from './message-status'
 import type { StatusState } from './message-status'
 import { localDay, parseJournal } from './journal'
+import { isLifecycleStep, isWorkDone } from './lifecycle-steps'
 import { isTaskComplete, parseProgress } from './parse'
 import { foldRuns } from './runs'
 import type { FoldOptions } from './runs'
@@ -150,7 +151,8 @@ export const collectFinished = (
         const title = clean(task.title)
         const key = keyOf(proj, title)
         if (task.auto !== null) {
-          if (task.auto.state === 'done' || isTaskComplete(task)) {
+          const isFinishedBlock = task.auto.state === 'done' || isTaskComplete(task) || ((task.auto.state === 'waiting' || task.auto.state === 'ended') && isWorkDone(task.steps))
+          if (isFinishedBlock) {
             const taskDate = localDay(task.auto.updated || now)
             if (taskDate >= fromDay && taskDate <= toDay) {
               const held = tasks.get(key) ?? {
@@ -163,6 +165,7 @@ export const collectFinished = (
               if (!held.agent && task.auto.agent) held.agent = clean(task.auto.agent)
               if (taskDate > held.date) held.date = taskDate
               for (const step of task.steps) {
+                if ((step.status !== 'done' && step.status !== 'cancelled') || isLifecycleStep(step.text)) continue
                 const stText = clean(withoutStamp(step.text))
                 const stDate = stampOf(step.raw) ?? taskDate
                 if (stDate >= fromDay && stDate <= toDay) {

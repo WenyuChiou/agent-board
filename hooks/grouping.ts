@@ -483,7 +483,7 @@ export const groupBoard =(model: GroupingInput, now: number, repoOf: RepoOf, s: 
   const finished = (model.finished ?? model.recent).filter(item => {
     if (item.isRun === true) return false
     const resolved = timeOf(item.at, item.updated)
-    return !(resolved > 0 && resolved < now - DONE_MS)
+    return item.canConfirm === true || !(resolved > 0 && resolved < now - DONE_MS)
   })
   // A finished task is Done and not also Stopped, so the stopped row it came from is left out: the
   // row with its key, else the first with the same heading and title. A task takes at most one
