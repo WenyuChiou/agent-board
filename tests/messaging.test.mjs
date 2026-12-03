@@ -11222,7 +11222,7 @@ const ROUTE_LINE_KEYS = [
   'serveNextTurnHint', 'serveQueuingNextTurn', 'serveQueuedNextTurn', 'serveQueueNextOpen', 'serveNextOpenHint', 'serveQueuingNextOpen', 'serveQueuedNextOpen',
   'serveLineNow', 'serveLineSoon', 'serveHoldWatching', 'serveHoldCannotTell', 'serveHoldBusy', 'serveHoldMayJoin', 'serveLineNowWorking', 'serveLineStepEnd',
   'serveLineReopen', 'serveLineReopenCodexApp', 'serveLineReopenOpenClaw', 'serveLineReopenCodexCli', 'serveReopenRunning', 'serveReopenWaitingCodexApp', 'serveReopenDone', 'serveLineNone',
-  'serveCodexCopyHint', 'serveCodexResumePrompt', 'serveSendBusy', 'claudeSendNow', 'claudeSendWorking', 'agyMayJoin',
+  'serveCodexCopyHint', 'serveCodexResumePrompt', 'serveSendBusy', 'claudeSendNow', 'claudeSendWorking', 'agyMayJoin', 'agyHoldWaiting',
 ]
 const aiNames = () => {
   const names = new Set()

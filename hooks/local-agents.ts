@@ -66,14 +66,15 @@ export const lifecycleCapability = (_agent: LocalAgent): string => 'adapter-inst
 
 // Antigravity groups events under a named definition, rather than hooks.<event>.
 // Stop ends an execution loop, not the conversation. No session-end event is invented.
-// Route H (#1841) runs a second sequential Stop command (`StopWait`, 30 s) after the 3 s reporter.
+// Route H (#1841) runs a second sequential Stop command after the 3 s reporter: `StopHold` (#2045), which holds a turn that
+// ended on a question for hours, so an answer given late still goes in. A config written before it runs `StopWait`, 30 s.
 export const antigravityHooks = (command: (event: string, state: string) => string): Record<string, unknown> =>
   Object.fromEntries(Object.entries(statusEvents.antigravity!).map(([event, state]) => [
     event,
     event === 'Stop'
       ? [
           { type: 'command', command: command('Stop', state), timeout: hostHookTimeout('antigravity', 'Stop') },
-          { type: 'command', command: command('StopWait', state), timeout: hostHookTimeout('antigravity', 'StopWait') },
+          { type: 'command', command: command('StopHold', state), timeout: hostHookTimeout('antigravity', 'StopHold') },
         ]
       : [{ type: 'command', command: command(event, state), timeout: hostHookTimeout('antigravity', event) }],
   ]))
