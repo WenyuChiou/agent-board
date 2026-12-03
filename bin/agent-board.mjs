@@ -3,21 +3,13 @@ import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { bundleFromDir } from '../scripts/bundle-text.mjs'
-import { setupAgents } from '../scripts/setup-discovery.mjs'
+import { dropProjectFromPath, setupAgents } from '../scripts/setup-discovery.mjs'
 
-// npx puts the node_modules/.bin of this folder and of those above it first on PATH. What is there belongs to a project,
-// and the board opened here starts codex by itself, also after a declined update, so the launcher and what it starts drop
-// those folders, as scripts/setup-agent.mjs does (#2195).
-const isProjectBin = entry => {
-  const folder = process.platform === 'win32' ? entry.replace(/^"(.*)"$/, '$1') : entry
-  if (folder === '') return false
-  const full = resolve(folder)
-  return basename(full).toLowerCase() === '.bin' && basename(dirname(full)).toLowerCase() === 'node_modules'
-}
-for (const key of Object.keys(process.env)) if (key.toLowerCase() === 'path') process.env[key] = (process.env[key] ?? '').split(delimiter).filter(entry => !isProjectBin(entry)).join(delimiter)
+// The board opened here starts codex by itself, also after a declined update, so it gets the PATH setup does (#2195).
+dropProjectFromPath()
 
 const pkg = fileURLToPath(new URL('..', import.meta.url))
 const { name, version: v } = JSON.parse(readFileSync(join(pkg, 'package.json'), 'utf8'))

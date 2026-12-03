@@ -1,5 +1,6 @@
-import { existsSync, readFileSync, statSync } from 'node:fs'
-import { delimiter, isAbsolute, join, resolve } from 'node:path'
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 // Gemini CLI is retired (#1327): setup neither finds nor offers it. An install from an earlier release is still removable.
 export const retiredAgents = ['gemini']
@@ -19,6 +20,32 @@ export const isNewer = (one, other) => {
 // The version an install record keeps: the newest use's. Setup, the Settings page and the board script's own setup all
 // read it from this list, so each way to set up writes the same record.
 export const newestUse = newUses.reduce((newest, one) => isNewer(one.version, newest) ? one.version : newest, '0.0.0')
+
+const isInside = (folder, root) => {
+  const rest = relative(root, folder)
+  return rest !== '..' && !rest.startsWith(`..${sep}`) && !isAbsolute(rest)
+}
+const realOf = folder => { try { return realpathSync.native(folder) } catch { return resolve(folder) } }
+const isPackageBin = folder => basename(folder).toLowerCase() === '.bin' && basename(dirname(folder)).toLowerCase() === 'node_modules'
+// The project a folder is in: the outermost folder at or above it holding .git, else the nearest holding package.json.
+// The home folder, a folder above it and a drive's root are never one, so a marker there takes nothing off PATH.
+const projectOf = folder => {
+  const home = realOf(homedir()), above = []
+  for (let at = realOf(folder); at !== dirname(at) && !isInside(home, at); at = dirname(at)) above.push(at)
+  return above.findLast(at => existsSync(join(at, '.git'))) ?? above.find(at => existsSync(join(at, 'package.json')))
+}
+// Setup starts codex before the person's yes, as that codex may start node, so setup, the npm launcher and the programs
+// they start search no folder of a project (#2195): no node_modules/.bin (npx and npm put those first), no empty or
+// relative entry (it is read from the folder a program is started in), and nothing in the project setup is started in.
+export const dropProjectFromPath = () => {
+  let project
+  try { project = projectOf(process.cwd()) } catch {}
+  const isKept = entry => {
+    const folder = process.platform === 'win32' ? entry.replace(/^"(.*)"$/, '$1') : entry
+    return isAbsolute(folder) && [resolve(folder), realOf(folder)].every(full => !isPackageBin(full) && !(project && isInside(full, project)))
+  }
+  for (const key of Object.keys(process.env)) if (key.toLowerCase() === 'path') process.env[key] = (process.env[key] ?? '').split(delimiter).filter(isKept).join(delimiter)
+}
 
 export const findOnPath = (commands, extensions = ['.exe', '.cmd', '.bat', '.com', '.ps1']) => {
   const pathKey = Object.keys(process.env).find(key => key.toLowerCase() === 'path')

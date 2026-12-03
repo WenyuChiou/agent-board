@@ -4,21 +4,12 @@ import { spawnSync } from 'node:child_process'
 import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isatty } from 'node:tty'
-import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { discoverSetupAgents, findOnPath, hasBoardPlugin as hasPlugin, isBoardPluginDisabled as isPluginDisabled, isNewer, newestUse, newUses, retiredAgents, setupAgents as targets, setupRecordChanges } from './setup-discovery.mjs'
+import { discoverSetupAgents, dropProjectFromPath, findOnPath, hasBoardPlugin as hasPlugin, isBoardPluginDisabled as isPluginDisabled, isNewer, newestUse, newUses, retiredAgents, setupAgents as targets, setupRecordChanges } from './setup-discovery.mjs'
 import { installCommand, installContext } from './setup-command.mjs'
 
-// npx and npm put the node_modules/.bin of this folder and of those above it first on PATH. What is there belongs to a
-// project, and setup starts codex before the person's yes, as that codex may start node, so setup and the programs it
-// starts drop those folders (#2195).
-const isProjectBin = entry => {
-  const folder = process.platform === 'win32' ? entry.replace(/^"(.*)"$/, '$1') : entry
-  if (folder === '') return false
-  const full = resolve(folder)
-  return basename(full).toLowerCase() === '.bin' && basename(dirname(full)).toLowerCase() === 'node_modules'
-}
-for (const key of Object.keys(process.env)) if (key.toLowerCase() === 'path') process.env[key] = (process.env[key] ?? '').split(delimiter).filter(entry => !isProjectBin(entry)).join(delimiter)
+dropProjectFromPath()
 
 const args = process.argv.slice(2)
 const isRemove = args.includes('--remove')
