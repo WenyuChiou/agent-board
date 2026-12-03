@@ -158,7 +158,10 @@ export const windowsJobStartScript = ({
   const pipeHelperLines = !allowExternalEscape || graceMs === undefined
     ? []
     : [
-        `if($nj){$clr={$env:AGENT_BOARD_LAUNCH_PIPE=$null;$env:AGENT_BOARD_LAUNCH_ARGS=$null;$env:AGENT_BOARD_LAUNCH_PROGS=$null;$env:AGENT_BOARD_LAUNCH_WD=$null};try{$pn='ab-launch-'+[Guid]::NewGuid().ToString('N');$ps=[IO.Pipes.PipeSecurity]::new();$ps.AddAccessRule([IO.Pipes.PipeAccessRule]::new([Security.Principal.WindowsIdentity]::GetCurrent().User,[IO.Pipes.PipeAccessRights]::FullControl,[Security.AccessControl.AccessControlType]::Allow));$pp=[IO.Pipes.NamedPipeServerStream]::new($pn,[IO.Pipes.PipeDirection]::In,1,[IO.Pipes.PipeTransmissionMode]::Byte,[IO.Pipes.PipeOptions]::Asynchronous,0,0,$ps);$ar=$pp.BeginWaitForConnection($null,$null);$tb={param([string]$v)[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($v))};$env:AGENT_BOARD_LAUNCH_PIPE=$pn;$env:AGENT_BOARD_LAUNCH_ARGS=if($argText -eq ''){''}else{& $tb $argText};$env:AGENT_BOARD_LAUNCH_WD=& $tb $wde;$env:AGENT_BOARD_LAUNCH_PROGS=(($pl|Microsoft.PowerShell.Core\\ForEach-Object{& $tb $_})-join '|');$ei=& $tb ${psSingleQuote(buildPipeHelperScript(hiddenStart, graceMs))};$null=& $lw ('"'+$PSHOME+'\\powershell.exe" -NoProfile -NonInteractive -EncodedCommand '+$ei) $env:SystemRoot 0;& $clr;if(-not $ar.AsyncWaitHandle.WaitOne(10000)){$pp.Dispose();throw 'WMI_PIPE_TIMEOUT'};$pp.EndWaitForConnection($ar);$rp=([IO.StreamReader]::new($pp)).ReadToEnd();$pp.Dispose();$rl=$rp -split '\\r?\\n';$hd=$rl[0] -split '\\|',2;for($li=1;$li -lt $rl.Count;$li++){if($rl[$li] -ne ''){[Console]::Error.WriteLine($rl[$li])}};if($hd[0] -eq '0'){if($hd[1] -ne ''){[Console]::Out.WriteLine($hd[1])};exit 0};if(-not($pl -match '^[a-z][a-z\\d+.-]+://')){exit 1}}catch{& $clr;if($_.Exception.Message -eq 'JOB_ESCAPE_FAILED'){$ht=$true};[Console]::Error.WriteLine($_.Exception.Message)}}`,
+        // Once the helper runs ($hr), it may have started the browser whatever else goes wrong (its
+        // answer late, the pipe broken): the script then ends with exit 3, 'unknown' (#2141), instead
+        // of starting the browser again in the job.
+        `if($nj){$hr=$false;$clr={$env:AGENT_BOARD_LAUNCH_PIPE=$null;$env:AGENT_BOARD_LAUNCH_ARGS=$null;$env:AGENT_BOARD_LAUNCH_PROGS=$null;$env:AGENT_BOARD_LAUNCH_WD=$null};try{$pn='ab-launch-'+[Guid]::NewGuid().ToString('N');$ps=[IO.Pipes.PipeSecurity]::new();$ps.AddAccessRule([IO.Pipes.PipeAccessRule]::new([Security.Principal.WindowsIdentity]::GetCurrent().User,[IO.Pipes.PipeAccessRights]::FullControl,[Security.AccessControl.AccessControlType]::Allow));$pp=[IO.Pipes.NamedPipeServerStream]::new($pn,[IO.Pipes.PipeDirection]::In,1,[IO.Pipes.PipeTransmissionMode]::Byte,[IO.Pipes.PipeOptions]::Asynchronous,0,0,$ps);$ar=$pp.BeginWaitForConnection($null,$null);$tb={param([string]$v)[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($v))};$env:AGENT_BOARD_LAUNCH_PIPE=$pn;$env:AGENT_BOARD_LAUNCH_ARGS=if($argText -eq ''){''}else{& $tb $argText};$env:AGENT_BOARD_LAUNCH_WD=& $tb $wde;$env:AGENT_BOARD_LAUNCH_PROGS=(($pl|Microsoft.PowerShell.Core\\ForEach-Object{& $tb $_})-join '|');$ei=& $tb ${psSingleQuote(buildPipeHelperScript(hiddenStart, graceMs))};$null=& $lw ('"'+$PSHOME+'\\powershell.exe" -NoProfile -NonInteractive -EncodedCommand '+$ei) $env:SystemRoot 0;$hr=$true;& $clr;if(-not $ar.AsyncWaitHandle.WaitOne(10000)){$pp.Dispose();throw 'WMI_PIPE_TIMEOUT'};$pp.EndWaitForConnection($ar);$rp=([IO.StreamReader]::new($pp)).ReadToEnd();$pp.Dispose();$rl=$rp -split '\\r?\\n';$hd=$rl[0] -split '\\|',2;for($li=1;$li -lt $rl.Count;$li++){if($rl[$li] -ne ''){[Console]::Error.WriteLine($rl[$li])}};if($hd[0] -eq '0'){if($hd[1] -ne ''){[Console]::Out.WriteLine($hd[1])};exit 0};if(-not($pl -match '^[a-z][a-z\\d+.-]+://')){exit 1}}catch{& $clr;if($_.Exception.Message -eq 'JOB_ESCAPE_FAILED'){$ht=$true};[Console]::Error.WriteLine($_.Exception.Message);if($hr){exit ${UNKNOWN_EXIT}}}}`,
       ]
   const directWmiLines = !allowExternalEscape || graceMs !== undefined
     ? []
@@ -199,6 +202,96 @@ export const windowsStartScript = (options: {
 // when none does. `isHidden` starts it hidden, for the test only.
 export const dockCommand = (programs: string, workingDirectory: string, graceMs: number, isHidden = false): string =>
   `${WINDOWS_PS_PRELUDE}; $probe = '|'; try { ${DOCK_PROBE} } catch { $probe = '|' }; [Console]::Out.WriteLine($probe); [Console]::Out.Flush(); $line = [Console]::In.ReadLine(); if (-not $line) { exit 2 }; $argumentList = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($line)); ${windowsJobStartScript({ programs, argumentExpression: '$argumentList', workingDirectory, isHidden, graceMs })}`
+
+// What one launcher step came to (#2141). 'unknown': it was stopped at its limit, or its script could
+// not tell, after a browser could have started; a next step then could open a second window, so only
+// 'failed' (no browser can have started) is followed by one.
+export type LaunchResult = 'started' | 'failed' | 'unknown'
+export type LaunchTimers = { set: (fn: () => void, ms: number) => unknown; clear: (handle: unknown) => void }
+type Launcher = {
+  kill: () => unknown
+  unref?: () => unknown
+  once: (event: string, listener: (...values: never[]) => void) => unknown
+  stdout?: { on: (event: 'data', listener: (chunk: Buffer) => void) => unknown } | null
+  stdin?: { on: (event: 'error', listener: () => void) => unknown; end: (text: string) => unknown } | null
+}
+
+// Runs the steps in order; the first that does not say 'failed' ends them. done is called once.
+export const launchInOrder = (steps: ReadonlyArray<(settle: (result: LaunchResult) => void) => void>, done: (result: LaunchResult) => void): void => {
+  const run = (index: number): void => {
+    if (index >= steps.length) return done('failed')
+    let isSettled = false
+    steps[index]!(result => {
+      if (isSettled) return
+      isSettled = true
+      if (result === 'failed' && index + 1 < steps.length) run(index + 1)
+      else done(result)
+    })
+  }
+  run(0)
+}
+
+// A launch script's own exit code for "a browser may have started" (the job-escape helper did not answer).
+const UNKNOWN_EXIT = 3
+const exitResult = (code: number | null): LaunchResult => code === 0 ? 'started' : code === UNKNOWN_EXIT ? 'unknown' : 'failed'
+
+// A launch PowerShell started with the browser's arguments on its command line (the app window with
+// no dock, the Windows default browser): from the moment it runs, a browser can have started, so a
+// stop at the limit is 'unknown'.
+export const watchStartLaunch = (child: Launcher, done: (result: LaunchResult) => void, { timers, limitMs = 5000 }: { timers: LaunchTimers; limitMs?: number }): void => {
+  let isSettled = false
+  const finish = (result: LaunchResult): void => {
+    if (isSettled) return
+    isSettled = true
+    timers.clear(timer)
+    done(result)
+  }
+  const timer = timers.set(() => {
+    child.kill()
+    finish('unknown')
+  }, limitMs)
+  child.once('error', () => finish('failed'))
+  child.once('exit', (code: number | null) => finish(exitResult(code)))
+  child.once('spawn', () => child.unref?.())
+}
+
+// The dock's launch PowerShell (dockCommand): it prints the screens' line, gets the browser's
+// arguments back from answer(line) on stdin, and prints the started browser's process id. Before
+// the arguments went out no browser can have started, so a stop at the limit is 'failed' and the next
+// step runs; after a process id came back it is 'started'; in between it is 'unknown'.
+export const watchDockLaunch = (child: Launcher, answer: (probeLine: string) => string, done: (result: LaunchResult) => void, { timers, limitMs = 12000 }: { timers: LaunchTimers; limitMs?: number }): void => {
+  let isAnswered = false
+  let isSent = false
+  let isStarted = false
+  let isSettled = false
+  const finish = (result: LaunchResult): void => {
+    if (isSettled) return
+    isSettled = true
+    timers.clear(timer)
+    done(result)
+  }
+  // PowerShell's start, the screen probe, optional WMI job-escape hop, and the browser's grace.
+  const sofar = (): LaunchResult => isStarted ? 'started' : isSent ? 'unknown' : 'failed'
+  const timer = timers.set(() => {
+    child.kill()
+    finish(sofar())
+  }, limitMs)
+  child.once('error', () => finish(sofar()))
+  child.once('exit', (code: number | null) => finish(isStarted ? 'started' : exitResult(code)))
+  child.stdin?.on('error', () => {})
+  let output = ''
+  child.stdout?.on('data', chunk => {
+    output += chunk.toString('utf8')
+    const end = output.indexOf('\n')
+    if (end < 0) return
+    if (!isAnswered) {
+      isAnswered = true
+      child.stdin?.end(answer(output.slice(0, end)))
+      isSent = true
+    }
+    if (/^\d+\s*$/m.test(output.slice(end + 1))) isStarted = true
+  })
+}
 
 // The probe's one line: the foreground window's monitor work area, then every monitor's, each as
 // x,y,width,height, e.g. `0,0,2560,1392|0,0,2560,1392;-1920,0,1920,1040`. Null when it does not read.

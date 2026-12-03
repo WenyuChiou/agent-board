@@ -43,8 +43,8 @@ import { watchedReads } from './watched-reads'
 import { dropServerMemoryEnv, serverMemoryArgs, serverMemoryEnv } from './server-runtime'
 import { defaultMessagesDirectory, isOwnFolder, MESSAGE_FOLDER_ENV, migratePrivateRuntimeFile, privateRuntimeFolder, privateRuntimeFolderAsync, readPrivateRuntimeFile, readPrivateRuntimeFileAsync, RUNTIME_FOLDER_ENV, isAccessRefused, RuntimeFolderDeniedError, RuntimeFolderError, RuntimeFolderTimeoutError, runtimeFolderHandoff, unprotectedRuntimeFolder, writePrivateRuntimeFile } from './runtime-folder'
 import { isTimeout, privateFolder, privateFolderHandoff } from './private-folder'
-import { dockArguments, dockCommand, probeOf, windowsStartScript, windowPath, windowPlaceOf } from '../hooks/board-dock'
-import type { Rect } from '../hooks/board-dock'
+import { dockArguments, dockCommand, launchInOrder, probeOf, watchDockLaunch, watchStartLaunch, windowsStartScript, windowPath, windowPlaceOf } from '../hooks/board-dock'
+import type { LaunchResult, Rect } from '../hooks/board-dock'
 import { addressFileName } from '../hooks/receiver'
 import { address, HOP_LIMIT, isReceiverRoutes, messageId, pruneMessages, queueMessage } from '../hooks/messaging'
 import type { Connection, Message, MessageState, ReceiverRoutes } from '../hooks/messaging'
@@ -1244,20 +1244,21 @@ const copy = (text: string): boolean => {
 // A browser that starts and then exits with an error at once (no display, no sandbox) opened no
 // window, so a launch counts only when it exits cleanly or is still running a moment later.
 const LAUNCH_GRACE_MS = 750
-const watchLaunch = (child: ChildProcess, onResult: (isOpen: boolean) => void): void => {
+// A program still running after the grace is not stopped, so this never says 'unknown'.
+const watchLaunch = (child: ChildProcess, onResult: (result: LaunchResult) => void): void => {
   let isSettled = false
   let timer: ReturnType<typeof setTimeout> | undefined
-  const finish = (isOpen: boolean) => {
+  const finish = (result: LaunchResult) => {
     if (isSettled) return
     isSettled = true
     if (timer !== undefined) clearTimeout(timer)
-    onResult(isOpen)
+    onResult(result)
   }
-  child.once('error', () => finish(false))
-  child.once('exit', code => finish(code === 0))
+  child.once('error', () => finish('failed'))
+  child.once('exit', code => finish(code === 0 ? 'started' : 'failed'))
   child.once('spawn', () => {
     child.unref()
-    timer = setTimeout(() => finish(true), LAUNCH_GRACE_MS)
+    timer = setTimeout(() => finish('started'), LAUNCH_GRACE_MS)
   })
 }
 
@@ -1294,19 +1295,7 @@ const windowsStart = (bins: string | string[], argv: string[], options: WindowsS
   })
 }
 
-const watchWindowsLaunch = (child: ChildProcess, done: (isOpen: boolean) => void): void => {
-  let isSettled = false
-  const finish = (isOpen: boolean): void => {
-    if (isSettled) return
-    isSettled = true
-    clearTimeout(timer)
-    done(isOpen)
-  }
-  const timer = setTimeout(() => { child.kill(); finish(false) }, 5000)
-  child.once('error', () => finish(false))
-  child.once('exit', code => finish(code === 0))
-  child.once('spawn', () => child.unref())
-}
+const realTimers = { set: (fn: () => void, ms: number): unknown => setTimeout(fn, ms), clear: (handle: unknown): void => clearTimeout(handle as ReturnType<typeof setTimeout>) }
 
 // The board's own browser profile (#1084), in the board's private runtime folder and made private
 // like the message store. Null when it cannot be: the window then opens as it did before.
@@ -1325,7 +1314,7 @@ const browserProfile = (): string | null => {
 // PowerShell run, as windowsStart: it first prints the screens' work areas, then reads the
 // browser's arguments back as one base64 line and starts the first program that starts: today's
 // plain app window when there is no dock (hooks/board-dock.ts, dockCommand).
-const dockLaunch = (programs: string[], target: string, done: (isOpen: boolean) => void): void => {
+const dockLaunch = (programs: string[], target: string, done: (result: LaunchResult) => void): void => {
   const list = programs.map(bin => isAddress(bin) ? psLiteral(bin) : psWildcardLiteral(bin)).join(', ')
   const command = dockCommand(list, psWildcardLiteral(dirname(path)), LAUNCH_GRACE_MS)
   let child: ChildProcess
@@ -1334,33 +1323,14 @@ const dockLaunch = (programs: string[], target: string, done: (isOpen: boolean) 
       cwd: dirname(path), stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true,
     })
   } catch {
-    return done(false)
+    return done('failed')
   }
-  let isSettled = false
-  const finish = (isOpen: boolean): void => {
-    if (isSettled) return
-    isSettled = true
-    clearTimeout(timer)
-    done(isOpen)
-  }
-  // PowerShell's start, the screen probe, optional WMI job-escape hop, and the browser's grace.
-  const timer = setTimeout(() => { child.kill(); finish(false) }, 12000)
-  child.once('error', () => finish(false))
-  child.once('exit', code => finish(code === 0))
-  child.stdin?.on('error', () => {})
   // The profile folder is made private while PowerShell starts.
   const profile = browserProfile()
-  let output = ''
-  let isAnswered = false
-  child.stdout?.on('data', (chunk: Buffer) => {
-    if (isAnswered) return
-    output += chunk.toString('utf8')
-    const end = output.indexOf('\n')
-    if (end < 0) return
-    isAnswered = true
-    const argv = dockArguments(target, windowPlaceOf(windowNow()), probeOf(output.slice(0, end)), profile)
-    child.stdin?.end(`${Buffer.from(argv.map(windowsArgument).join(' '), 'utf16le').toString('base64')}\n`)
-  })
+  watchDockLaunch(child, line => {
+    const argv = dockArguments(target, windowPlaceOf(windowNow()), probeOf(line), profile)
+    return `${Buffer.from(argv.map(windowsArgument).join(' '), 'utf16le').toString('base64')}\n`
+  }, done, { timers: realTimers })
 }
 
 // A file or a page's address in the browser.
@@ -1368,20 +1338,22 @@ const dockLaunch = (programs: string[], target: string, done: (isOpen: boolean) 
 // tester's screen (#959).
 const isNoWindowHere = (): boolean => Boolean(process.env.SSH_CONNECTION || process.env.SSH_TTY || process.env.AGENT_BOARD_TEST_PID)
 
-const openInBrowser = (target: string, done: (isOpen: boolean) => void, asApp = false): void => {
-  if (isNoWindowHere()) return done(false)
-  const fallback = () => {
+// done hears 'started', 'failed' or 'unknown' (hooks/board-dock.ts, LaunchResult); only a failed step
+// is followed by the next one (#2141).
+const openInBrowser = (target: string, done: (result: LaunchResult) => void, asApp = false): void => {
+  if (isNoWindowHere()) return done('failed')
+  const fallback = (finish = done) => {
     if (process.platform === 'win32') {
-      try { watchWindowsLaunch(windowsStart(target, []), done) } catch { done(false) }
+      try { watchStartLaunch(windowsStart(target, []), finish, { timers: realTimers }) } catch { finish('failed') }
       return
     }
     const opener = process.platform === 'darwin' ? ['open', [target]] : ['xdg-open', [target]]
     // Waited on only for the launch grace: with no desktop, xdg-open can run a text browser that
     // never returns, and the agent's command would wait with it.
     try {
-      watchLaunch(spawn(opener[0] as string, opener[1] as string[], { cwd: dirname(path), detached: true, stdio: 'ignore', windowsHide: true }), done)
+      watchLaunch(spawn(opener[0] as string, opener[1] as string[], { cwd: dirname(path), detached: true, stdio: 'ignore', windowsHide: true }), finish)
     } catch {
-      done(false)
+      finish('failed')
     }
   }
 
@@ -1425,15 +1397,15 @@ const openInBrowser = (target: string, done: (isOpen: boolean) => void, asApp = 
   if (process.platform === 'win32') {
     const programs = [...new Set(candidates)].filter(isInstalled)
     if (programs.length === 0) return fallback()
-    const asToday = (): void => {
+    const asToday = (settle: (result: LaunchResult) => void): void => {
       try {
-        watchWindowsLaunch(windowsStart(programs, [`--app=${target}`], { graceMs: LAUNCH_GRACE_MS }), isOpen => isOpen ? done(true) : fallback())
+        watchStartLaunch(windowsStart(programs, [`--app=${target}`], { graceMs: LAUNCH_GRACE_MS }), settle, { timers: realTimers })
       } catch {
-        fallback()
+        settle('failed')
       }
     }
     // Docked first (#1084); a dock that cannot start, or a screen too narrow for one, opens as before.
-    dockLaunch(programs, target, isOpen => isOpen ? done(true) : asToday())
+    launchInOrder([settle => dockLaunch(programs, target, settle), asToday, settle => fallback(settle)], done)
     return
   }
 
@@ -1442,7 +1414,7 @@ const openInBrowser = (target: string, done: (isOpen: boolean) => void, asApp = 
     const bin = candidates[index]!
     try {
       if (!isInstalled(bin)) return tryCandidate(index + 1)
-      watchLaunch(spawn(bin, [`--app=${target}`], { cwd: dirname(path), detached: true, stdio: 'ignore', windowsHide: false }), isOpen => isOpen ? done(true) : tryCandidate(index + 1))
+      watchLaunch(spawn(bin, [`--app=${target}`], { cwd: dirname(path), detached: true, stdio: 'ignore', windowsHide: false }), result => result === 'failed' ? tryCandidate(index + 1) : done(result))
     } catch {
       tryCandidate(index + 1)
     }
@@ -2416,7 +2388,18 @@ const requestOpenLink = async (address: string): Promise<LinkAnswer> => {
 
 // This process's one way to start a window, so a test that stands in for the browser has one place
 // to do it.
-const launchHere = (url: string, asApp: boolean): Promise<boolean> => new Promise<boolean>(done => openInBrowser(url, done, asApp))
+// A stand-in may still answer true or false, for 'started' and 'failed'.
+const launchHere = (url: string, asApp: boolean): Promise<LaunchResult> => new Promise<LaunchResult>(done => openInBrowser(url, (result: LaunchResult | boolean) => done(result === true || result === 'started' ? 'started' : result === 'unknown' ? 'unknown' : 'failed'), asApp))
+
+// The command's wait for the board's /api/open: a test shortens it, a person's environment cannot.
+const openWaitMs = (fallback: number): number => {
+  const ms = Number(process.env.AGENT_BOARD_OPEN_WAIT_MS)
+  return process.env.AGENT_BOARD_TEST_PID && Number.isInteger(ms) && ms > 0 ? ms : fallback
+}
+
+// A request the board refused never reached it; any other error came after the board may have
+// taken it and started a launcher, so the command does not launch a second window (#2141).
+const isRefused = (error: unknown): boolean => (error as { cause?: { code?: unknown } } | null)?.cause?.code === 'ECONNREFUSED'
 
 // What asking the board for a window came to. 'redeemed': the window loaded the board's code, so
 // the person sees the page. 'launched': a launcher said yes, but nothing has loaded the page (yet).
@@ -2437,7 +2420,7 @@ const launchThroughBoard = async (address: string, canLaunchHere: boolean): Prom
       headers: { 'x-board-token': tokenOf(address), 'content-type': 'application/json' },
       // `waitRedeem`: the board waits for the window to load its code, and says whether it did.
       body: JSON.stringify({ asApp: true, waitRedeem: true }),
-      signal: AbortSignal.timeout(20_000),
+      signal: AbortSignal.timeout(openWaitMs(20_000)),
     })
     if (answer.ok) {
       const reply = (await answer.json()) as { isOpen?: unknown; hasTried?: unknown; isRedeemed?: unknown }
@@ -2450,33 +2433,38 @@ const launchThroughBoard = async (address: string, canLaunchHere: boolean): Prom
       return 'busy'
     } else await answer.arrayBuffer().catch(() => undefined)
   } catch (error) {
-    // The board took the request and is still waiting on its launcher: a window may be on its way.
-    if (error instanceof Error && error.name === 'TimeoutError') return 'launched'
+    // The board took the request and is still waiting on its launcher, or the answer was lost on
+    // the way: a window may be on its way.
+    if (!isRefused(error)) return 'launched'
   }
   if (!canLaunchHere) return 'failed'
   const own = await requestOpenLink(address)
   if (own.kind === 'busy') return own.isBoardBusy ? 'busy' : 'nolink'
   if (own.kind !== 'ok') return 'failed'
-  return (await launchHere(own.url, true)) ? 'launched' : 'failed'
+  return (await launchHere(own.url, true)) === 'failed' ? 'failed' : 'launched'
 }
 
 // A page from before one-use links, kept because a reply may be on its way: it opens as it did
 // before, through that board's own opener or this process's, which gets its address with the
 // token. Nothing of that address is printed.
-const launchOlderPage = async (address: string): Promise<boolean> => {
+// 'unknown': the board took the request and has not answered (still launching, or the answer was
+// lost), so this process does not open a second window.
+const launchOlderPage = async (address: string): Promise<LaunchResult> => {
   try {
     const answer = await fetch(`http://127.0.0.1:${new URL(address).port}/api/open`, {
       method: 'POST',
       headers: { 'x-board-token': tokenOf(address), 'content-type': 'application/json' },
       body: JSON.stringify({ asApp: true }),
-      signal: AbortSignal.timeout(15_000),
+      signal: AbortSignal.timeout(openWaitMs(15_000)),
     })
     if (answer.ok) {
       const reply = (await answer.json()) as { isOpen?: unknown; hasTried?: unknown }
-      if (reply.isOpen === true) return true
-      if (reply.hasTried === true) return false
+      if (reply.isOpen === true) return 'started'
+      if (reply.hasTried === true) return 'failed'
     } else await answer.arrayBuffer().catch(() => undefined)
-  } catch {}
+  } catch (error) {
+    if (!isRefused(error)) return 'unknown'
+  }
   return launchHere(address, true)
 }
 
@@ -2720,7 +2708,9 @@ const serveChild = (): void => {
       idleMs: idleMs(),
       // The page that can answer approvals is the one the board opens itself (D3, #1318).
       // A board that opens no window where it runs says it tried nothing, so the caller opens the page.
-      open: (url, asApp) => (isNoWindowHere() ? Promise.resolve(null) : new Promise<boolean>(done => openInBrowser(url, done, asApp))),
+      open: (url, asApp) => (isNoWindowHere() ? Promise.resolve(null) : launchHere(url, asApp)),
+      // A test shortens the wait for the window to load its link; a person's environment cannot.
+      openRedeemMs: process.env.AGENT_BOARD_TEST_PID && Number(process.env.AGENT_BOARD_OPEN_REDEEM_MS) > 0 ? Number(process.env.AGENT_BOARD_OPEN_REDEEM_MS) : undefined,
       // An approval answered on the board: a line marked apart from finished steps, with the
       // command's hash and first words only.
       journal: entry => {
@@ -3288,7 +3278,8 @@ const openBoard = async (mayLaunch: boolean): Promise<OpenResult> => {
   if (link.kind === 'busy') return { kind: 'refused', server, note: s.serveBusy, isBusy: link.isBoardBusy }
   if (link.kind === 'unsupported') {
     // A page from before one-use links is kept, never restarted: a reply may be on its way.
-    if (mayLaunch && (await launchOlderPage(server.url))) return { kind: 'opened', server }
+    // An unknown launch is not called opened: no window is known, and there is no link to print.
+    if (mayLaunch && (await launchOlderPage(server.url)) === 'started') return { kind: 'opened', server }
     return { kind: 'refused', server, note: s.serveKeptNoLink, isBusy: false }
   }
   if (!mayLaunch) return { kind: 'link', server, url: link.url, hint: 'plain' }
