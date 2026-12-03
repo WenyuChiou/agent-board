@@ -6,6 +6,7 @@ import { registerHooks } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { pathToFileURL } from 'node:url'
 // A namespace import: a launch seam #2141 adds is missing on main, and only its own tests fail.
 import * as dock from '../hooks/board-dock.ts'
 import { BOARD_SCRIPT } from '../hooks/board-script.ts'
@@ -177,7 +178,10 @@ test('a board that tried the browsers and opened none is not followed by a secon
 
 test('--no-open prints the address without starting an opener and keeps stderr clean', async () => {
   const root = mkdtempSync(join(tmpdir(), 'board-no-open-'))
-  const urls = []
+  const front = frontStandIn(root)
+  // A home of the test's own, and a terminal: none of these runs says `Opening`, even where it could.
+  const env = isolatedEnv(root, front.env)
+  const asTerminal = ttyPreload(root)
   try {
     const progress = join(root, 'progress.md')
     const script = join(root, 'agent-board.mjs')
@@ -189,34 +193,46 @@ test('--no-open prints the address without starting an opener and keeps stderr c
     assert.ok(opening > 0 && opened > opening, 'locates openInBrowser')
     const mockedScript = `${BOARD_SCRIPT.slice(0, opening)}var openInBrowser = () => { throw new Error('SHOULD_NOT_BE_CALLED') }\n${BOARD_SCRIPT.slice(opened)}`
     writeFileSync(script, `globalThis.AGENT_BOARD = ${JSON.stringify({ path: progress, lang: 'en' })}\n${mockedScript}`)
+    const runAs = (flags, extra = {}) => spawnSync(process.execPath, [...asTerminal, script, ...flags], { encoding: 'utf8', timeout: 15000, windowsHide: true, env: { ...env, ...extra } })
 
     // 1. In openPage (--html --no-open)
-    const resultHtml = spawnSync(process.execPath, [script, '--html', '--no-open'], {
-      encoding: 'utf8',
-      timeout: 10000,
-      windowsHide: true,
-      env: { ...withoutSsh(process.env), CLAUDE_PROGRESS_FILE: '', AGENT_BOARD_TEST_PID: '', NO_COLOR: '1' },
-    })
+    const resultHtml = runAs(['--html', '--no-open'])
     assert.equal(resultHtml.status, 0, resultHtml.stderr)
     assert.equal(resultHtml.stderr, '')
     const { link } = readPrintedLink(resultHtml, { wordings: [EN.boardPageLink] })
     assert.equal(resultHtml.stdout.trim(), link)
-    urls.push(link)
+
+    // A page that counts as open is not brought forward either (#2141).
+    const page = await pageOn(link, 'page-no-open')
+    const held = await page.hold(false)
+    const again = runAs(['--html', '--no-open'])
+    held.stop()
+    assert.equal(again.status, 0, again.stderr)
+    assert.equal(again.stderr, '')
+    assert.equal(again.stdout.trim(), readPrintedLink(again, { wordings: [EN.boardPageLink] }).link)
 
     // 2. In --serve (--serve --no-open)
-    const resultServe = spawnSync(process.execPath, [script, '--serve', '--no-open'], {
-      encoding: 'utf8',
-      timeout: 10000,
-      windowsHide: true,
-      env: { ...withoutSsh(process.env), CLAUDE_PROGRESS_FILE: '', AGENT_BOARD_TEST_PID: '', NO_COLOR: '1' },
-    })
+    const resultServe = runAs(['--serve', '--no-open'])
     assert.equal(resultServe.status, 0, resultServe.stderr)
     assert.equal(resultServe.stderr, '')
     const parsed = liveBoardPage(resultServe.stdout, EN)
     assert.ok(parsed)
-    urls.push(parsed.url)
+
+    // 3. Over SSH no window opens here, so nothing says `Opening` and nothing is brought forward.
+    const overSsh = runAs(['--html'], { SSH_CONNECTION: '192.0.2.10 50000 192.0.2.20 22' })
+    assert.equal(overSsh.status, 0, overSsh.stderr)
+    assert.doesNotMatch(overSsh.stdout, /Opening Agent Board/)
+
+    // 4. The modes that open nothing.
+    for (const flags of [['--status'], ['--json'], ['--print'], ['--stop']]) {
+      const result = runAs(flags)
+      assert.equal(result.status, 0, `${flags[0]}: ${result.stderr}`)
+      assert.doesNotMatch(result.stdout, /Opening Agent Board/, flags[0])
+    }
+    for (const result of [resultHtml, again, resultServe, overSsh]) assert.doesNotMatch(result.stdout, /Opening Agent Board/)
+    assert.deepEqual(front.marks(), [], 'no window was brought forward')
   } finally {
-    await cleanup(root, urls)
+    await stopBoard(root, join(root, 'agent-board.mjs'), env)
   }
 })
 
@@ -389,6 +405,8 @@ const STAND_IN_BOARD = {
   hold: '',
   // The board took the request; the command's connection is then cut, and the board answers anyway.
   drop: "for (const one of process._getActiveHandles()) if (one && typeof one.destroy === 'function' && typeof one.remotePort === 'number') one.destroy(); done(true)",
+  // The window opens and loads its link, as a real one does.
+  opens: "fetch(String(target).split('#')[0]).then(res => res.text()).catch(() => {}).finally(() => done(true))",
 }
 const standInBoard = (root, board, { isOlderPage = false } = {}) => {
   const progress = join(root, 'progress.md')
@@ -788,7 +806,413 @@ test('an older page slow to open gets no second launch from the command', async 
     const result = spawnSync(process.execPath, [board.script, '--html'], { encoding: 'utf8', timeout: 12000, windowsHide: true, env })
     assert.notEqual(result.status, null, `the command ends after its shortened wait for the older page (AGENT_BOARD_OPEN_WAIT_MS): ${result.error ?? result.stderr}`)
     assert.deepEqual(board.launches().map(one => one.who), ['board'])
+    // No window is known and the older page makes no link: the command says the kept board cannot
+    // make one, and a script that checks the exit status does not read success.
+    assert.equal(result.status, 1, result.stderr)
+    assert.equal(result.stdout.trim(), EN.serveKeptNoLink)
   } finally {
     await stopBoard(root, board.script, env)
+  }
+})
+
+// #2141, case table rows 1 to 12: what counts as an open page, bringing its window forward
+// (Windows only, PM ruling (c)), the first terminal line, and a launch under way.
+//
+// Seams these tests need:
+// - EN.boardPageOpening, `Opening Agent Board...`: the first stdout line, only when stdout is a
+//   terminal and a window may open here, written before the board is started or reached.
+// - /api/ping reports pageHeardAgo: how long ago any page, in sight or not, last loaded or asked.
+//   A page counts as open when that is under 150 s (PAGE_STALE_MS); in a test process
+//   AGENT_BOARD_PAGE_OPEN_MS shortens that limit, as it already shortens the 10 s one.
+// - POST /api/front (the script's token, no Origin) answers { mark } and hands the local pages
+//   `front: mark` with the board for a few seconds; the page puts it into its title.
+// - On Windows only, the run hands that mark to a PowerShell run (frontWindowScript(mark, waitMs)
+//   in hooks/board-dock.ts) that finds the window whose title holds it. In a test process
+//   AGENT_BOARD_TEST_FRONT names a Node script that stands in for PowerShell, with the mark as its
+//   one argument, and AGENT_BOARD_FRONT_MS shortens the limit after which it is stopped. Without
+//   it a test process brings nothing forward, so no test reaches a real window.
+// - /api/open with `skipIfLaunching: true` (what the command sends) starts no launcher while one is
+//   under way: its request unanswered, or its result 'started' or 'unknown' and its link not
+//   loaded, for up to OPENING_MS (30 s; ServeOptions.openingMs in a test).
+
+// Stands in for the PowerShell run that brings a window forward. 'found' exits 0 (a window came
+// forward), 'none' exits 1 (no window holds the mark), 'hang' runs until it is stopped. Each run
+// leaves the mark it was given in the log.
+const frontStandIn = (root, mode = 'found', name = 'front') => {
+  const log = join(root, `${name}.jsonl`)
+  const script = join(root, `${name}-stand-in.mjs`)
+  const end = mode === 'hang' ? 'setTimeout(() => process.exit(0), 20000)' : `process.exit(${mode === 'found' ? 0 : 1})`
+  writeFileSync(script, `import { appendFileSync } from 'node:fs'\nappendFileSync(${JSON.stringify(log)}, JSON.stringify({ mark: process.argv[2] ?? null }) + '\\n')\n${end}\n`)
+  const marks = () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line).mark) : [])
+  return { env: { AGENT_BOARD_TEST_FRONT: script }, marks }
+}
+
+// `--import` arguments that make the command's stdout a terminal. With `order`, the command also
+// logs its first writes, requests and child processes, in order, to ORDER_LOG (the board's own
+// process logs nothing).
+const ttyPreload = (root, { order = false } = {}) => {
+  const preload = join(root, order ? 'tty-order.mjs' : 'tty.mjs')
+  const logOrder = order
+    ? `import childProcess from 'node:child_process'
+import { appendFileSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+const note = what => appendFileSync(process.env.ORDER_LOG, what + '\\n')
+const write = process.stdout.write.bind(process.stdout)
+process.stdout.write = (chunk, ...rest) => { note('stdout ' + JSON.stringify(String(chunk))); return write(chunk, ...rest) }
+const realFetch = globalThis.fetch
+globalThis.fetch = (input, ...rest) => { note('fetch ' + new URL(String(input?.url ?? input)).pathname); return realFetch(input, ...rest) }
+for (const name of ['spawn', 'spawnSync', 'execFile', 'execFileSync', 'fork']) {
+  const real = childProcess[name]
+  childProcess[name] = (...args) => { note('spawn ' + name); return real(...args) }
+}
+syncBuiltinESMExports()
+`
+    : ''
+  writeFileSync(preload, `if (!process.argv.includes('--serve-child')) {\nObject.defineProperty(process.stdout, 'isTTY', { value: true })\n}\n${logOrder ? `if (!process.argv.includes('--serve-child')) await import(${JSON.stringify(pathToFileURL(join(root, 'order-hooks.mjs')).href)})\n` : ''}`)
+  if (order) writeFileSync(join(root, 'order-hooks.mjs'), logOrder)
+  return ['--import', pathToFileURL(preload).href]
+}
+
+// A stand-in page of a board: it loads a one-use link, as a window does, and then asks for the
+// board as the real page does, naming itself (x-board-page) and saying whether it is in sight
+// (x-board-visible). `hold` leaves one request waiting on the board, as a page that has the board
+// does (#359): it ends with the board's next answer or with stop().
+const pageOn = async (link, id) => {
+  const origin = new URL(link).origin
+  const html = await (await fetch(link)).text()
+  const session = JSON.parse(/<script type="application\/json" id="page-session">([\s\S]*?)<\/script>/.exec(html)?.[1] ?? 'null')
+  assert.equal(typeof session, 'string', 'the link gave the page its session')
+  const headers = isVisible => ({ 'x-board-token': session, 'x-board-page': id, 'x-board-visible': isVisible ? '1' : '0' })
+  const ask = async isVisible => {
+    const res = await fetch(new URL('/api/board', origin), { headers: headers(isVisible) })
+    const body = res.status === 200 ? await res.json() : null
+    if (body === null) await res.arrayBuffer().catch(() => undefined)
+    return { status: res.status, etag: res.headers.get('etag'), body }
+  }
+  const hold = async isVisible => {
+    const first = await ask(isVisible)
+    assert.equal(first.status, 200, 'the page has the board')
+    const abort = new AbortController()
+    const answer = fetch(new URL('/api/board', origin), { headers: { ...headers(isVisible), 'if-none-match': first.etag, 'x-board-wait': '1' }, signal: abort.signal })
+      .then(async res => ({ status: res.status, body: res.status === 200 ? await res.json() : null }))
+      .catch(() => null)
+    return { answer, stop: () => abort.abort() }
+  }
+  return { ask, hold }
+}
+
+const pause = ms => new Promise(done => setTimeout(done, ms))
+
+// On Windows, the run handed the board's mark to the stand-in (once per run so far, `count`), and
+// the page that waits on the board heard that same mark with its board: the window found is that
+// page's. Elsewhere nothing is brought forward (PM ruling (c)) and the page's request still waits.
+const expectFront = async (held, front, count) => {
+  if (process.platform !== 'win32') {
+    assert.deepEqual(front.marks(), [], 'only Windows brings a window forward')
+    held.stop()
+    return
+  }
+  const marks = front.marks()
+  assert.equal(marks.length, count, `the run brought the window forward once: ${marks}`)
+  assert.match(marks.at(-1) ?? '', /^[0-9a-f]{12}$/)
+  const answer = await Promise.race([held.answer, pause(5000).then(() => 'still waiting')])
+  held.stop()
+  assert.equal(answer?.body?.front, marks.at(-1), 'the page that waits on the board heard the mark its window is found by')
+}
+
+const runBoard = (script, flags, env, extra = []) => spawnSync(process.execPath, [...extra, script, ...flags], { encoding: 'utf8', timeout: 20000, windowsHide: true, env })
+
+// A board started with no window (`--no-open`), and a page that loaded its link: the page then
+// counts as open only by what it does next.
+const boardWithPage = async (root, env, id) => {
+  const board = standInBoard(root, 'opens')
+  const started = runBoard(board.script, ['--html', '--no-open'], env)
+  assert.equal(started.status, 0, started.stderr)
+  const page = await pageOn(readPrintedLink(started, { wordings: [EN.boardPageLink] }).link, id)
+  return { board, page }
+}
+
+test('the first terminal line comes within 300 ms', async () => {
+  // Order, not a clock (the issue's 300 ms is measured on the kit, not asserted on a runner): the
+  // first thing the command writes is the line, before it sends a request to any board or starts
+  // any process, the board's included. On main the first line is the last one.
+  const root = mkdtempSync(join(tmpdir(), 'board-first-line-'))
+  const order = join(root, 'order.log')
+  const env = isolatedEnv(root, { ORDER_LOG: order })
+  const board = standInBoard(root, 'opens')
+  const asTerminal = ttyPreload(root, { order: true })
+  try {
+    for (const mode of ['--html', '--serve']) {
+      rmSync(order, { force: true })
+      const result = runBoard(board.script, [mode], env, asTerminal)
+      assert.equal(result.status, 0, `${mode}: ${result.stderr}`)
+      assert.equal(result.stdout.split('\n')[0], EN.boardPageOpening, `${mode} stdout:\n${result.stdout}`)
+      assert.ok(result.stdout.includes(EN.boardPageWindowOpened), `${mode}: the window opened:\n${result.stdout}`)
+      const events = readFileSync(order, 'utf8').trim().split('\n')
+      const said = events.findIndex(one => one.startsWith('stdout '))
+      assert.equal(events[said], `stdout ${JSON.stringify(`${EN.boardPageOpening}\n`)}`, `${mode}: ${events.join('\n')}`)
+      const reached = events.findIndex(one => one.startsWith('fetch ') || one.startsWith('spawn '))
+      assert.ok(reached > said, `${mode}: the line comes before the board is started or reached:\n${events.join('\n')}`)
+      assert.equal(runBoard(board.script, ['--stop'], env).status, 0)
+    }
+    assert.deepEqual(board.launches().map(one => one.who), ['board', 'board'], 'one launch for each run')
+  } finally {
+    await stopBoard(root, board.script, env)
+  }
+})
+
+test('a refused start still says Opening first and launches nothing', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'board-first-line-refused-'))
+  const front = frontStandIn(root)
+  const env = isolatedEnv(root, front.env)
+  const board = standInBoard(root, 'opens')
+  try {
+    const result = runBoard(board.script, ['--html', '--port', 'notaport'], env, ttyPreload(root))
+    assert.equal(result.status, 1, result.stderr)
+    assert.deepEqual(result.stdout.split('\n').filter(Boolean), [EN.boardPageOpening, EN.serveFailed(EN.serveInvalidPort('notaport'))])
+    assert.deepEqual(board.launches(), [])
+    assert.deepEqual(front.marks(), [])
+  } finally {
+    await stopBoard(root, board.script, env)
+  }
+})
+
+test('a second run with the page minimized opens no window', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'board-page-minimized-'))
+  const front = frontStandIn(root)
+  // The limit for a page in sight is cut to 300 ms, so the page's load, 500 ms back, counts for
+  // nothing by itself: only the hidden page that waits on the board can stop a window.
+  const env = isolatedEnv(root, { ...front.env, AGENT_BOARD_PAGE_OPEN_MS: '300' })
+  const { board, page } = await boardWithPage(root, env, 'page-minimized')
+  try {
+    await pause(500)
+    // The second and the third run.
+    for (const count of [1, 2]) {
+      const held = await page.hold(false)
+      const result = runBoard(board.script, ['--html'], env)
+      assert.equal(result.status, 0, result.stderr)
+      const { link } = readPrintedLink(result, { wordings: [EN.boardPageAlreadyOpenLink] })
+      assert.equal(result.stdout.trim(), EN.boardPageAlreadyOpenLink(link))
+      await expectFront(held, front, count)
+    }
+    assert.deepEqual(board.launches(), [], 'no window was started')
+  } finally {
+    await stopBoard(root, board.script, env)
+  }
+})
+
+test('a second run with the page in sight opens no window and brings it forward', async () => {
+  // On macOS and Linux the result is main's (no window, the already-open link); the bringing
+  // forward is Windows only.
+  const root = mkdtempSync(join(tmpdir(), 'board-page-in-sight-'))
+  const front = frontStandIn(root)
+  const env = isolatedEnv(root, front.env)
+  const { board, page } = await boardWithPage(root, env, 'page-in-sight')
+  try {
+    const held = await page.hold(true)
+    const result = runBoard(board.script, ['--html'], env)
+    assert.equal(result.status, 0, result.stderr)
+    const { link } = readPrintedLink(result, { wordings: [EN.boardPageAlreadyOpenLink] })
+    assert.equal(result.stdout.trim(), EN.boardPageAlreadyOpenLink(link))
+    await expectFront(held, front, 1)
+    assert.deepEqual(board.launches(), [], 'no window was started')
+  } finally {
+    await stopBoard(root, board.script, env)
+  }
+})
+
+test('a page that stopped asking 150 s ago no longer counts as open', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'board-page-stale-'))
+  const front = frontStandIn(root)
+  // 300 ms stands for 150 s. Waits below are lower bounds only.
+  const env = isolatedEnv(root, { ...front.env, AGENT_BOARD_PAGE_OPEN_MS: '300' })
+  const { board, page } = await boardWithPage(root, env, 'page-stale')
+  try {
+    await pause(500)
+    // While the hidden page asks, it counts as open.
+    const held = await page.hold(false)
+    const asking = runBoard(board.script, ['--html'], env)
+    held.stop()
+    assert.equal(asking.status, 0, asking.stderr)
+    readPrintedLink(asking, { wordings: [EN.boardPageAlreadyOpenLink] })
+    assert.deepEqual(board.launches(), [])
+    // Silent for longer than the limit, and it never said it left: no longer open.
+    await pause(800)
+    const silent = runBoard(board.script, ['--html'], env)
+    assert.equal(silent.status, 0, silent.stderr)
+    assert.equal(silent.stdout.trim(), EN.boardPageWindowOpened)
+    assert.deepEqual(board.launches().map(one => one.who), ['board'], 'one launch')
+  } finally {
+    await stopBoard(root, board.script, env)
+  }
+})
+
+test('a page that cannot be brought forward gets a link, not a second window', async () => {
+  const frontWindowScript = needs('frontWindowScript')
+  const watchStartLaunch = needs('watchStartLaunch')
+  // The PowerShell run looks for the board's mark in a window's title, never for the words
+  // `Agent Board`, which every board's window has.
+  const mark = Math.random().toString(16).slice(2, 14).padEnd(12, '0')
+  const script = frontWindowScript(mark, 300)
+  assert.ok(script.includes(mark), 'the script looks for the mark')
+  assert.doesNotMatch(script, /Agent Board/)
+  if (process.platform === 'win32') {
+    // The real script, with a mark no window has: it finds none and says so. Nothing comes forward.
+    const run = await runWatched(script, watchStartLaunch)
+    assert.equal(run.result, 'failed', `no window holds the mark: ${run.out}${run.err}`)
+  }
+
+  const root = mkdtempSync(join(tmpdir(), 'board-front-fails-'))
+  const env = isolatedEnv(root, { AGENT_BOARD_PAGE_OPEN_MS: '300' })
+  const { board, page } = await boardWithPage(root, env, 'page-not-forward')
+  try {
+    await pause(500)
+    // No window holds the mark; the stand-in hangs past its limit (cut to 1 s); the stand-in
+    // cannot run at all. A stand-in stopped at its limit may not have logged its mark yet, so only
+    // the one that exits by itself is counted.
+    const hang = frontStandIn(root, 'hang', 'front-hang')
+    const fronts = {
+      none: frontStandIn(root, 'none', 'front-none'),
+      hang: { marks: hang.marks, env: { ...hang.env, AGENT_BOARD_FRONT_MS: '1000' } },
+      missing: { env: { AGENT_BOARD_TEST_FRONT: join(root, 'no-such-stand-in.mjs') }, marks: () => [] },
+    }
+    for (const [mode, front] of Object.entries(fronts)) {
+      const held = await page.hold(false)
+      const result = runBoard(board.script, ['--html'], { ...env, ...front.env })
+      held.stop()
+      assert.equal(result.status, 0, `${mode}: ${result.stderr}`)
+      const { link } = readPrintedLink(result, { wordings: [EN.boardPageAlreadyOpenLink] })
+      assert.equal(result.stdout.trim(), EN.boardPageAlreadyOpenLink(link), mode)
+      assert.deepEqual(board.launches(), [], `${mode}: no window was started`)
+      if (mode === 'none') assert.equal(front.marks().length, process.platform === 'win32' ? 1 : 0, mode)
+      else assert.ok(front.marks().length <= (process.platform === 'win32' ? 1 : 0), mode)
+    }
+  } finally {
+    await stopBoard(root, board.script, env)
+  }
+})
+
+test('a run brings forward its own board\'s window, not another board\'s', async () => {
+  // Two boards, each with its own progress file and a hidden page that waits on it.
+  const roots = [mkdtempSync(join(tmpdir(), 'board-front-own-1-')), mkdtempSync(join(tmpdir(), 'board-front-own-2-'))]
+  const front = frontStandIn(roots[0])
+  const envs = roots.map(root => isolatedEnv(root, { ...front.env, AGENT_BOARD_PAGE_OPEN_MS: '300' }))
+  const boards = []
+  try {
+    for (const [index, root] of roots.entries()) boards.push(await boardWithPage(root, envs[index], `page-board-${index + 1}`))
+    await pause(500)
+    const helds = await Promise.all(boards.map(one => one.page.hold(false)))
+    const result = runBoard(boards[0].board.script, ['--html'], envs[0])
+    assert.equal(result.status, 0, result.stderr)
+    readPrintedLink(result, { wordings: [EN.boardPageAlreadyOpenLink] })
+    await expectFront(helds[0], front, 1)
+    // The other board's page heard no mark: its request still waits, and its board holds none.
+    assert.equal(await Promise.race([helds[1].answer, pause(1000).then(() => 'still waiting')]), 'still waiting')
+    helds[1].stop()
+    const other = await boards[1].page.ask(false)
+    assert.equal(other.status, 200)
+    assert.equal(other.body.front, undefined, 'the other board was asked for nothing')
+    for (const one of boards) assert.deepEqual(one.board.launches(), [], 'no window was started')
+  } finally {
+    for (const [index, root] of roots.entries()) await stopBoard(root, join(root, 'agent-board.mjs'), envs[index])
+  }
+})
+
+test('a second run during a launch starts no second window', async () => {
+  // In the board: while a launch is under way, the command's request starts no second launcher.
+  const root = mkdtempSync(join(tmpdir(), 'board-launch-under-way-'))
+  const progress = join(root, 'progress.md')
+  writeFileSync(progress, '# Progress\n## Demo\n### Synthetic task\n- [ ] Task 1\n')
+  const folder = join(root, 'runtime')
+  mkdirSync(folder, { recursive: true, mode: 0o700 })
+  const messages = join(root, 'messages')
+  mkdirSync(messages)
+  const opened = []
+  const answers = []
+  let stopped
+  const isStopped = new Promise(done => { stopped = done })
+  let call = null
+  try {
+    const address = await new Promise((resolve, reject) => {
+      startServer({
+        port: 0, messagesDirectory: messages, routes: [], s: EN, ping: {}, addressFile: join(folder, 'board.json'),
+        view: () => buildView(parseProgress(readFileSync(progress, 'utf8')), [], null, Date.now(), 0, {}, EN),
+        pending: () => [], act: () => '', tidy: () => '', clean: () => '', sweep: () => {}, sweepMs: 60_000,
+        paste: () => ({ isAdded: false, note: '' }), failure: () => null, idleMs: 0,
+        openRedeemMs: 20, openingMs: 300,
+        // The browser stand-in: each launcher's result is the next the test gives, and the window
+        // never loads its link.
+        open: url => { opened.push(url); return new Promise(done => answers.push(done)) },
+        onReady: url => { resolve(url); return true },
+        onListenError: reject,
+        onStop: () => { stopped(); reject(new Error('stopped before ready')) },
+      })
+    })
+    const origin = `http://127.0.0.1:${new URL(address).port}`
+    const token = new URL(address).searchParams.get('t')
+    call = async (path, body) => {
+      // A bound, so a board that waits on a second launcher fails here instead of hanging the test.
+      const response = await fetch(new URL(path, origin), { method: 'POST', headers: { 'x-board-token': token, 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(5000) })
+      const text = await response.text()
+      return { status: response.status, body: text === '' ? {} : JSON.parse(text) }
+    }
+    const ask = { asApp: true, waitRedeem: true, skipIfLaunching: true }
+    // The first request is still waiting on its launcher.
+    const first = call('/api/open', ask)
+    for (let tries = 0; opened.length === 0 && tries < 100; tries++) await pause(20)
+    assert.equal(opened.length, 1)
+    const during = await call('/api/open', ask)
+    assert.deepEqual(during.body, { isOpen: true, hasTried: true, isRedeemed: false }, 'a launch under way reads as a window started')
+    assert.equal(opened.length, 1, 'no second launcher while the first is unanswered')
+    // It says 'unknown', and its window has not loaded: still under way.
+    answers[0]('unknown')
+    assert.equal((await first).body.isOpen, true)
+    const after = await call('/api/open', ask)
+    assert.equal(after.body.isOpen, true)
+    assert.equal(opened.length, 1, 'no second launcher while the first window may still load')
+    // Once the opening time has passed with no window, a new request launches again.
+    await pause(600)
+    const later = call('/api/open', ask)
+    for (let tries = 0; opened.length === 1 && tries < 100; tries++) await pause(20)
+    assert.equal(opened.length, 2, 'a launch that brought no window in its opening time no longer stops one')
+    // A launcher that said no ends the launch at once.
+    answers[1]('failed')
+    assert.equal((await later).body.isOpen, false)
+    const retry = call('/api/open', ask)
+    for (let tries = 0; opened.length === 2 && tries < 100; tries++) await pause(20)
+    assert.equal(opened.length, 3, 'a launcher that said no is no launch under way')
+    answers[2]('started')
+    await retry
+  } finally {
+    if (call !== null) {
+      await call('/api/close', {}).catch(() => undefined)
+      await isStopped
+    }
+    rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 })
+  }
+
+  // From the command: a second run while the board's launcher has not answered.
+  const cliRoot = mkdtempSync(join(tmpdir(), 'board-launch-second-run-'))
+  const env = isolatedEnv(cliRoot, { AGENT_BOARD_OPEN_WAIT_MS: '4000' })
+  const board = standInBoard(cliRoot, 'hold')
+  try {
+    const firstRun = new Promise(resolve => {
+      const child = spawn(process.execPath, [board.script, '--html'], { env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+      let out = ''
+      child.stdout.setEncoding('utf8').on('data', chunk => { out += chunk })
+      child.once('close', status => resolve({ status, stdout: out, stderr: '' }))
+    })
+    for (let tries = 0; board.launches().length === 0 && tries < 200; tries++) await pause(50)
+    assert.deepEqual(board.launches().map(one => one.who), ['board'], 'the first run reached the board\'s launcher')
+    const second = runBoard(board.script, ['--html'], env)
+    assert.equal(second.status, 0, second.stderr)
+    const { link } = readPrintedLink(second, { wordings: [EN.boardPageLaunchedLink] })
+    assert.equal(second.stdout.trim(), EN.boardPageLaunchedLink(link))
+    assert.deepEqual(board.launches().map(one => one.who), ['board'], 'the second run started no second launcher')
+    const result = await firstRun
+    assert.equal(result.status, 0)
+    assert.deepEqual(board.launches().map(one => one.who), ['board'])
+  } finally {
+    await stopBoard(cliRoot, board.script, env)
   }
 })
