@@ -2357,7 +2357,7 @@ const afterLease = (state, claimed) => {
 }
 
 // Each runs until the hook's deadline, so they run side by side, each with its own home and stand-in board.
-for (let run = 0; run <= 20; run += 1) describe('agy give-back when the hook ends with it unanswered (#2084)' + (run ? ` [TEMP repeat ${run}]` : ''), { concurrency: true }, () => {
+describe('agy give-back when the hook ends with it unanswered (#2084)', { concurrency: true }, () => {
   // The board reads every try but applies none before the hook gives up on it.
   test("agy give-back that reaches a running board as the hook ends, within the claim's lease, leaves the answer queued", () => giveBackWorld({ before: () => 'held' }, ({ srv, tries, claimed, answer }) => {
     assert.equal(srv.held.length, tries.length)
@@ -2451,7 +2451,7 @@ for (let run = 0; run <= 20; run += 1) describe('agy give-back when the hook end
   }))
 })
 
-for (let run = 0; run <= 20; run += 1) test("agy hold gives back an answer queued before the turn ended when agy logs more than one look reads as the hook claims it" + (run ? ` [TEMP repeat ${run}]` : ''), () => fixture('antigravity-cli', async f => {
+test("agy hold gives back an answer queued before the turn ended when agy logs more than one look reads as the hook claims it", () => fixture('antigravity-cli', async f => {
   f.say('Blue or green?')
   f.writeWaitingBlock()
   let isBusy = false
