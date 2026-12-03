@@ -1074,6 +1074,11 @@ test('codex-cli-ended: the CLI and agent send view match the card for an ended r
   assert.equal(rowOf(modelOf(f.world, { connections: f.act('targets', {}, t).connections })).canSend, false)
   assert.throws(() => f.act('peer-send', { ...peer, id: 'AB-END-PEER-WORKING' }, t), /NO_RECORDED_ROUTE/)
   assert.equal(f.of('AB-END-PEER-WORKING', t), undefined)
+  // So does an agent's send made with its own connection, the other way an agent sends.
+  const sender = f.register('Synthetic sender', t, 'a'.repeat(36))
+  assert.throws(() => f.act('send', { id: 'AB-END-SOURCE-WORKING', target: conn.id, turn: 'session', text: 'From another agent', source: sender.id, secret: sender.secret }, t), /NO_RECORDED_ROUTE/)
+  assert.equal(f.of('AB-END-SOURCE-WORKING', t), undefined)
+  f.leave(sender, t)
   candidate(f.world)
   f.act('peer-send', { ...peer, id: 'AB-END-PEER' }, t)
   assert.equal(f.of('AB-END-PEER', t).target, conn.id)
