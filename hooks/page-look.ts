@@ -17,13 +17,11 @@ export const pageTokens = (headHeight = '54px'): string => {
     // JhengHei UI on Windows. A CJK web font would be megabytes, so none is embedded.
     'font-sans': 'Inter,"PingFang TC","Noto Sans TC","Microsoft JhengHei UI","Microsoft JhengHei","Hiragino Sans","PingFang SC","Noto Sans SC","Microsoft YaHei",system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans",sans-serif',
     'font-mono': 'ui-monospace,"SF Mono","Cascadia Mono","Segoe UI Mono",Menlo,Consolas,"Liberation Mono",monospace',
-    // Nothing on the page is smaller than 13px, and each size grows with the reader's own font size (max of the
-    // floor and a rem value). xs (13) is the floor: ages, counts, small labels. sm (14) is body, buttons, meta
-    // lines, steps and inputs. md (16) is row titles, shelf heads and the brand. lg (20; 18 on a phone, below)
-    // is the card question, section headings and the empty-page heading. The owner asked for a smaller page
-    // (11-06), so the scale is one step below the 14/16/18/22 it had. Line height is 1.5 up to 16px and 1.4
-    // above; headings differ from row titles by size and space, not by weight.
-    'text-xs': 'max(13px,.8125rem)', 'text-sm': 'max(14px,.875rem)', 'text-md': 'max(16px,1rem)', 'text-lg': 'max(18px,1.125rem)',
+    // Four sizes (#2144), each growing with the reader's own font size (max of a floor and a rem value). 2xs (12) is
+    // section headings and their counts; xs (13) is ages, meta lines and small labels; sm (14) is body, buttons, row
+    // titles, steps, inputs and the brand; lg (18) is the empty-page and Settings headings. A heading is quiet,
+    // secondary text: it is told apart by its place and its count, not by size or colour.
+    'text-2xs': 'max(12px,.75rem)', 'text-xs': 'max(13px,.8125rem)', 'text-sm': 'max(14px,.875rem)', 'text-lg': 'max(18px,1.125rem)',
     'radius-s': '6px', 'radius-m': '10px', 'radius-round': '999px',
     // Spacing on a 4px scale; a control is at least 36px tall (44px under a coarse pointer, in the page's CSS).
     's1': '4px', 's2': '8px', 's3': '12px', 's4': '16px', 's5': '24px', 's6': '32px', 's7': '48px', 'hit': '36px',
@@ -253,7 +251,7 @@ svg.i{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-widt
 .head{display:block;position:sticky;top:0;z-index:6;background:var(--ground);border-bottom:1px solid var(--line)}
 .topbar{display:flex;align-items:center;flex-wrap:wrap;gap:10px 12px;padding-block:10px}.topbar>.seg{margin-left:auto}
 .brand{display:flex;align-items:center;gap:10px;min-width:0;flex:1 1 auto}
-.brand h1{margin:0;font-size:var(--text-md);line-height:1.4;font-weight:650}
+.brand h1{margin:0;font-size:var(--text-sm);line-height:1.4;font-weight:650}
 .icon-btn{display:inline-grid;place-items:center;width:32px;height:32px;padding:0;border:0;border-radius:var(--radius-m);background:transparent;color:var(--muted);cursor:pointer;transition:background-color var(--dur-fast) var(--ease-out),color var(--dur-fast) var(--ease-out)}
 .icon-btn:hover{background:var(--hover);color:var(--ink)}
 .icon-btn:active{background:var(--press)}
@@ -261,7 +259,7 @@ svg.i{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-widt
 .quiet,.meta{color:var(--muted)}
 button:hover,.btn:hover,summary:hover{background-color:var(--hover)}
 @media (prefers-reduced-motion:no-preference){.theming,.theming *,.theming *::before,.theming *::after{transition:background-color var(--dur-theme) ease,border-color var(--dur-theme) ease,color var(--dur-theme) ease,fill var(--dur-theme) ease,box-shadow var(--dur-theme) ease!important}}
-@media (max-width:600px){.brand h1{font-size:var(--text-md)}}
+@media (max-width:600px){.brand h1{font-size:var(--text-sm)}}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important;animation:none!important;scroll-behavior:auto!important}}
 `
 
@@ -284,23 +282,19 @@ export const agentRowCss = `
 .chip.working::after{border-color:var(--ground);border-radius:var(--radius-round);background:var(--alive)}
 .chip .c-name{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 .chip[aria-pressed="true"]{border-color:var(--ink);background:var(--current)}
-.badge{position:absolute;top:-2px;right:-2px;min-width:22px;height:22px;padding:0 6px;border:2px solid var(--ground);border-radius:var(--radius-round);background:var(--waiting-fill);color:var(--waiting-on);font-size:var(--text-xs);font-weight:600;line-height:18px;text-align:center;font-variant-numeric:tabular-nums}
+.badge{position:absolute;top:-2px;right:-2px;min-width:22px;height:22px;padding:0 6px;border:2px solid var(--ground);border-radius:var(--radius-round);background:var(--inset);color:var(--ink);font-size:var(--text-2xs);font-weight:600;line-height:18px;text-align:center;font-variant-numeric:tabular-nums}
 .chip .badge{position:static;flex:none;border:0;line-height:22px}
+.badge:not(.bad)::before{content:"";display:inline-block;margin-right:var(--s1);width:7px;height:7px;border-radius:var(--radius-round);background:var(--waiting)}
 .badge.bad{background:var(--alert);color:var(--on-accent)}
 .agent-note{display:grid;gap:var(--s1);padding-top:var(--s2);padding-bottom:var(--s2);color:var(--muted)}
 .agent-note:empty{display:none}
 .agent-note p{margin:0}.agent-note summary{cursor:pointer;display:inline}.agent-note summary::before{content:none}
 `
 
-// The Needs you sheet: a tab with a flag, then one raised sheet.
+// The Needs you sheet: the same section heading as every other section, then one raised sheet.
 export const sheetCss = `
-.needs-wrap{display:flex;flex-direction:column}
-.sheet-tab{align-self:flex-start}
-.sheet-tab h2{margin:0}
-.flag{display:inline-flex;align-items:center;justify-content:center;min-height:36px;padding:0 var(--s4) 0 var(--s3);background:var(--waiting-fill);color:var(--waiting-on);font-size:var(--text-lg);font-weight:600;line-height:1.4;font-variant-numeric:tabular-nums;clip-path:polygon(0 0,100% 0,calc(100% - 8px) 50%,100% 100%,0 100%);border-radius:var(--radius-s) 0 0 0}
-.flag b{font-weight:600;margin-left:var(--s2)}
-.flag .count{font-size:var(--text-xs);font-weight:400;margin-left:var(--s2)}
-.sheet{background:var(--surface);border:1px solid var(--line-strong);border-radius:0 var(--radius-m) var(--radius-m) var(--radius-m)}
+.needs-wrap{display:flex;flex-direction:column;gap:var(--s2)}
+.sheet{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius-m)}
 `
 
 export const htmlLang = (s: Strings): string => (s.lang === 'en' ? 'en' : s.lang === 'zh-CN' ? 'zh-Hans' : 'zh-Hant')

@@ -29,7 +29,7 @@ try {
   ])
 } finally { loader.deregister() }
 
-const [{ pageTokens, BOARD_PATH: boardPath }, { serveModel, servePage, pagePolicy, handledOnly }, { STRINGS }, { AGENT_ICONS }, { FONT_LICENSE }, { RETENTION, sizeWarnings, storageDetails }, { buildView }, { parseProgress }, { observeQuestions }, { boardCounts }, { boardDocument }, { pageDom }] = source
+const [{ pageTokens, BOARD_PATH: boardPath }, { serveModel, servePage, pagePolicy, handledOnly }, { STRINGS }, { AGENT_ICONS }, { FONT_LICENSE }, { storageDetails }, { buildView }, { parseProgress }, { observeQuestions }, { boardCounts }, { boardDocument }, { pageDom }] = source
 const SANS = 'Inter,"PingFang TC","Noto Sans TC","Microsoft JhengHei UI","Microsoft JhengHei","Hiragino Sans","PingFang SC","Noto Sans SC","Microsoft YaHei",system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans",sans-serif'
 const SANS_SC = 'Inter,"PingFang SC","Noto Sans SC","Microsoft YaHei UI","Microsoft YaHei","PingFang TC","Noto Sans TC","Microsoft JhengHei UI","Microsoft JhengHei","Hiragino Sans",system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans",sans-serif'
 const MONO = 'ui-monospace,"SF Mono","Cascadia Mono","Segoe UI Mono",Menlo,Consolas,"Liberation Mono",monospace'
@@ -106,9 +106,9 @@ const varsUsed = value => [...value.matchAll(/var\(\s*--([\w-]+)/g)].map(match =
 
 const NAMED_COLOURS = new Set(`aliceblue antiquewhite aqua aquamarine azure beige bisque black blanchedalmond blue blueviolet brown burlywood cadetblue chartreuse chocolate coral cornflowerblue cornsilk crimson cyan darkblue darkcyan darkgoldenrod darkgray darkgreen darkgrey darkkhaki darkmagenta darkolivegreen darkorange darkorchid darkred darksalmon darkseagreen darkslateblue darkslategray darkslategrey darkturquoise darkviolet deeppink deepskyblue dimgray dimgrey dodgerblue firebrick floralwhite forestgreen fuchsia gainsboro ghostwhite gold goldenrod gray green greenyellow grey honeydew hotpink indianred indigo ivory khaki lavender lavenderblush lawngreen lemonchiffon lightblue lightcoral lightcyan lightgoldenrodyellow lightgray lightgreen lightgrey lightpink lightsalmon lightseagreen lightskyblue lightslategray lightslategrey lightsteelblue lightyellow lime limegreen linen magenta maroon mediumaquamarine mediumblue mediumorchid mediumpurple mediumseagreen mediumslateblue mediumspringgreen mediumturquoise mediumvioletred midnightblue mintcream mistyrose moccasin navajowhite navy oldlace olive olivedrab orange orangered orchid palegoldenrod palegreen paleturquoise palevioletred papayawhip peachpuff peru pink plum powderblue purple rebeccapurple red rosybrown royalblue saddlebrown salmon sandybrown seagreen seashell sienna silver skyblue slateblue slategray slategrey snow springgreen steelblue tan teal thistle tomato turquoise violet wheat white whitesmoke yellow yellowgreen`.split(' '))
 const bareValue = value => value.replace(/"[^"\\]*(?:\\.[^"\\]*)*"|'[^'\\]*(?:\\.[^'\\]*)*'/g, '')
-const textSize = /^var\(--text-(?:xs|sm|md|lg)\)$/
+const textSize = /^var\(--text-(?:2xs|xs|sm|lg)\)$/
 const fontFamily = /^var\(--font-(?:sans|mono)\)$/
-const fontShorthand = /^(?:(?:normal|italic|oblique|small-caps|bold|bolder|lighter|\d{3})\s+)*var\(--text-(?:xs|sm|md|lg)\)(?:\s*\/\s*(?:normal|[\d.]+|var\(--[\w-]+\)))?\s+var\(--font-(?:sans|mono)\)$/
+const fontShorthand = /^(?:(?:normal|italic|oblique|small-caps|bold|bolder|lighter|\d{3})\s+)*var\(--text-(?:2xs|xs|sm|lg)\)(?:\s*\/\s*(?:normal|[\d.]+|var\(--[\w-]+\)))?\s+var\(--font-(?:sans|mono)\)$/
 const isMobile = rule => rule.ancestors.some(ancestor => /@media\s*\([^)]*max-width\s*:\s*(?:600|640|760)px\s*\)/.test(ancestor))
 // The sheet that holds Needs you is the one raised surface. A field, an outlined button (filled with the surface so it reads on the
 // ground and on the sheet alike) and a card of the Needs you view, which is its own sheet, may use it too. A select is a field.
@@ -117,7 +117,7 @@ const surfaceAllowed = selector => /(?:^|\s)(?:textarea|input|select)(?=$|[:[\s]
 
 test('the page uses only colour, size, radius, spacing and motion tokens from page-look', () => {
   const expected = {
-    text: { 'text-xs': 'max(13px,.8125rem)', 'text-sm': 'max(14px,.875rem)', 'text-md': 'max(16px,1rem)', 'text-lg': 'max(18px,1.125rem)' },
+    text: { 'text-2xs': 'max(12px,.75rem)', 'text-xs': 'max(13px,.8125rem)', 'text-sm': 'max(14px,.875rem)', 'text-lg': 'max(18px,1.125rem)' },
     radius: { 'radius-s': '6px', 'radius-m': '10px', 'radius-round': '999px' },
     dur: { 'dur-fast': '120ms', 'dur-base': '200ms', 'dur-layout': '260ms', 'dur-glow': '1.6s', 'dur-dots': '1.2s', 'dur-theme': '.28s' },
     ease: { 'ease-out': 'cubic-bezier(.2,0,0,1)', 'ease-in': 'cubic-bezier(.4,0,1,1)' },
@@ -129,9 +129,9 @@ test('the page uses only colour, size, radius, spacing and motion tokens from pa
   }
   assert.deepEqual(Object.fromEntries(Object.entries(light).filter(([name]) => /^s\d$/.test(name))), { s1: '4px', s2: '8px', s3: '12px', s4: '16px', s5: '24px', s6: '32px', s7: '48px' }, 'spacing is the 4px scale')
   assert.equal(light.hit, '36px', 'a control is at least 36px tall')
-  // Every text size is a floor that follows the reader's own font size, and nothing is below 13px.
+  // Every text size is a floor that follows the reader's own font size, and nothing is below 12px.
   for (const value of Object.values(expected.text)) assert.match(value, /^max\((\d+)px,[\d.]+rem\)$/, 'text sizes are max(px floor, rem)')
-  assert.ok(Object.values(expected.text).every(value => Number(/^max\((\d+)px/.exec(value)[1]) >= 13), 'no text size is below 13px')
+  assert.ok(Object.values(expected.text).every(value => Number(/^max\((\d+)px/.exec(value)[1]) >= 12), 'no text size is below 12px')
   const phone = tokenRules.find(rule => rule.ancestors.some(ancestor => /max-width\s*:\s*640px/.test(ancestor)))
   assert.deepEqual(phone?.declarations, [{ property: '--text-lg', value: 'max(18px,1.125rem)' }], 'the question size is 18px on a phone')
   for (const icon of AGENT_ICONS) {
@@ -263,8 +263,9 @@ test('every text colour passes 4.5:1 and every mark colour 3:1 on its surface in
       assert.equal(declared(rules, '.s-running', 'color'), 'var(--alive)', `${name}: a running step is the alive green`)
       assert.equal(declared(rules, '.s-blocked', 'color'), 'var(--alert)', `${name}: a blocked step is the alert red`)
     }
-    assert.equal(declared(rules, '.badge', 'background'), 'var(--waiting-fill)', `${name}: the badge sits on the amber fill`)
-    assert.equal(declared(rules, '.badge', 'color'), 'var(--waiting-on)', `${name}: the badge numerals use waiting-on`)
+    assert.equal(declared(rules, '.badge', 'background'), 'var(--inset)', `${name}: the badge is a neutral count`)
+    assert.equal(declared(rules, '.badge', 'color'), 'var(--ink)', `${name}: the badge numerals are ink`)
+    assert.equal(declared(rules, '.badge:not(.bad)::before', 'background'), 'var(--waiting)', `${name}: an amber dot says it waits for the person`)
     assert.equal(declared(rules, '.badge.bad', 'background'), 'var(--alert)', `${name}: the "!" badge is the alert colour`)
     assert.equal(declared(rules, '.badge.bad', 'color'), 'var(--on-accent)', `${name}: the "!" badge numerals use on-accent`)
     assert.equal(declared(rules, '.badge', 'border'), '2px solid var(--ground)', `${name}: the badge has the 2px ground ring`)
@@ -274,9 +275,8 @@ test('every text colour passes 4.5:1 and every mark colour 3:1 on its surface in
     assert.ok(declared(rules, '.chip[data-presence="notseen"]::after', 'background')?.includes('8px 2px'), `${name}: a quiet agent's mark is a grey dash`)
     assert.equal(declared(rules, '.chip.working::after', 'background'), 'var(--alive)', `${name}: a working agent's mark is a green dot`)
     assert.ok(!rules.some(rule => rule.selector.includes('.chip') && rule.declarations.some(item => item.property === 'opacity')), `${name}: no icon is dimmed with opacity`)
-    assert.equal(declared(rules, '.flag', 'background'), 'var(--waiting-fill)', `${name}: the flag sits on the amber fill`)
-    assert.equal(declared(rules, '.flag', 'color'), 'var(--waiting-on)', `${name}: the flag text uses waiting-on`)
-    assert.equal(declared(rules, '.s-n.hot,.side .badge', 'color'), 'var(--waiting-on)', `${name}: sidebar waiting badge uses waiting-on`)
+    assert.equal(declared(rules, '.pulse-bar .p-need::before', 'background'), 'var(--waiting)', `${name}: the strip marks what waits with an amber dot`)
+    assert.equal(declared(rules, '.s-n.hot,.side .badge', 'color'), 'var(--ink)', `${name}: the sidebar waiting count is neutral`)
     assert.equal(declared(rules, '.side .badge.bad', 'color'), 'var(--on-accent)', `${name}: sidebar alert badge uses on-accent`)
   }
 })
@@ -490,38 +490,20 @@ test('receipt state groups have distinct tokens with >= 4.5:1 contrast and disab
 })
 
 test('a board over every size limit shows no storage notice on the first screen', async () => {
-  const sizes = { progress: RETENTION.progressSoftBytes + 128 * 1024, store: RETENTION.storeWarnBytes + 512 * 1024 }
+  // No view carries a size any more (#2144), so the page has no storage section and no storage line; the
+  // over-limit boards themselves are built in tests/board.test.mjs. A failed write still speaks.
   const projects = parseProgress('## Synthetic project\n### Synthetic task\n- [ ] Check size notice placement\n')
   const now = Date.UTC(2026, 10, 24, 12, 0, 0)
   for (const lang of ['en', 'zh-TW', 'zh-CN']) {
     const s = STRINGS[lang]
     const base = buildView(projects, ['Synthetic project'], null, now, 0, {}, s)
-    const details = storageDetails(sizes, 0, s)
-    const largeView = { ...base, warning: sizeWarnings(sizes, s).join(' · '), isLarge: true, details }
+    assert.equal(storageDetails(0, s), undefined, `${lang}: nothing to clean says nothing`)
+    assert.equal(storageDetails(2, s), s.canArchive(2), `${lang}: finished tasks are still offered`)
     const group = { now, versions: { board: '0.26.0', package: null }, unreadable: [], repoOf: () => '' }
     const html = servePage(s, 'synthetic')
-    const dom = await pageDom(html, serveModel(largeView, [], s, new Set(), false, undefined, false, group))
-    const boardText = `${dom.node('board').readText}\n${dom.node('board').textContent}`
-    assert.ok(!boardText.includes(s.boardLarge), `${lang}: boardLarge must not appear on the first screen`)
-    assert.ok(!boardText.includes(s.progressLarge(Math.round(sizes.progress / 1024), RETENTION.progressSoftBytes / 1024)), `${lang}: progressLarge must not appear on the first screen`)
-    assert.ok(!boardText.includes(s.storeLarge((sizes.store / (1024 * 1024)).toFixed(1), (RETENTION.storeCapBytes / (1024 * 1024)).toFixed(1))), `${lang}: storeLarge must not appear on the first screen`)
-
-    const storageHtml = /<section id="settings-storage"[^>]*>([\s\S]*?)<\/section>/.exec(html)?.[1] ?? ''
-    assert.equal((storageHtml.match(/<p\b/g) ?? []).length, 1, `${lang}: Settings has one storage line`)
-    const storageSection = dom.node('settings-storage')
-    const storageLine = dom.node('settings-storage-line')
-    assert.equal(storageSection.hidden, false, `${lang}: Settings shows the storage section when over a limit`)
-    assert.equal(storageLine.textContent, details, `${lang}: Settings line carries the full storage details`)
-
-    const smallDom = await pageDom(html, serveModel(base, [], s, new Set(), false, undefined, false, group))
-    assert.equal(smallDom.node('settings-storage').hidden, true, `${lang}: Settings hides the storage section under the limits`)
-    assert.equal(smallDom.node('settings-storage-line').textContent, '', `${lang}: Settings storage line is empty under the limits`)
-
-    const writeFailView = { ...largeView, warning: [s.journalFailed, s.boardLarge].join(' · ') }
-    const writeFailDom = await pageDom(html, serveModel(writeFailView, [], s, new Set(), false, undefined, false, group))
-    const writeFailBoardText = `${writeFailDom.node('board').readText}\n${writeFailDom.node('board').textContent}`
-    assert.ok(writeFailBoardText.includes(s.journalFailed), `${lang}: write failure still speaks on the first screen`)
-    assert.ok(!writeFailBoardText.includes(s.boardLarge), `${lang}: boardLarge stays hidden alongside a write failure`)
+    assert.doesNotMatch(html, /settings-storage/, `${lang}: Settings has no storage section`)
+    const dom = await pageDom(html, serveModel({ ...base, warning: s.journalFailed }, [], s, new Set(), false, undefined, false, group))
+    assert.ok(`${dom.node('board').readText}\n${dom.node('board').textContent}`.includes(s.journalFailed), `${lang}: a write failure still speaks on the first screen`)
   }
 })
 
@@ -602,10 +584,10 @@ test('no text inside an item is over 14 px', () => {
   const rules = styleRules(html)
   const pxFloor = value => Number(/^max\((\d+)px/.exec(String(value ?? ''))?.[1] ?? NaN)
   const tokenPx = Object.fromEntries(
-    ['text-xs', 'text-sm', 'text-md', 'text-lg'].map(name => [name, pxFloor(light[name])]),
+    ['text-2xs', 'text-xs', 'text-sm', 'text-lg'].map(name => [name, pxFloor(light[name])]),
   )
   const resolveFontPx = value => {
-    const match = /var\(--(text-(?:xs|sm|md|lg))\)/.exec(String(value ?? ''))
+    const match = /var\(--(text-(?:2xs|xs|sm|lg))\)/.exec(String(value ?? ''))
     return match ? tokenPx[match[1]] : null
   }
   const isItemSelector = selector => selector.split(',').some(part => {
@@ -633,10 +615,8 @@ test('no text inside an item is over 14 px', () => {
   assert.equal(toggleQRule?.declarations.find(d => d.property === 'white-space')?.value, 'nowrap', '.q-toggle .q folded question stays one line')
   const line2Rule = rules.find(rule => rule.selector === '.c-line2')
   assert.equal(resolveFontPx(line2Rule?.declarations.find(d => d.property === 'font-size')?.value), 13, '.c-line2 second line is 13 px')
-  for (const viewSel of ['.sec-head h2', '.flag']) {
-    const rule = rules.find(one => one.selector === viewSel)
-    assert.equal(resolveFontPx(rule?.declarations.find(d => d.property === 'font-size')?.value), 18, `${viewSel} view title is 18 px`)
-  }
+  const headingRule = rules.find(one => one.selector === '.sec-head h2')
+  assert.equal(resolveFontPx(headingRule?.declarations.find(d => d.property === 'font-size')?.value), 12, 'a section heading is 12 px')
 })
 
 test('waiting-on-others task folds under Needs you without duplicating in Other work', async () => {
@@ -1349,3 +1329,121 @@ test('delivery badges, secondary copy button, coarse-pointer labels, interactive
   assert.match(twinTwoAsk.steps[0].tickKey, /#2$/)
 })
 
+
+// #2144: a quiet, editor-like page. The synthetic board below has a question, a working session, an idle plan, two
+// stopped plans and a refused approval, so every section heading and every count is on it.
+const quietBoard = async (lang = 'en') => {
+  const s = STRINGS[lang]
+  const now = Date.UTC(2026, 10, 24, 12, 0, 0)
+  const block = (id, agent, state, minutes, title, steps) => [
+    `<!-- auto session=${id} agent=${agent} state=${state} updated=${new Date(now - minutes * 60000).toISOString()} -->`,
+    `### ${title}`, ...steps, `<!-- /auto session=${id} -->`,
+  ].join('\n')
+  const md = ['## weather-model',
+    block('aa11bb22', 'codex', 'waiting', 7, 'Compare model errors', ['- [x] Load', '- [?] Choose model?']),
+    block('bb11bb22', 'claude', 'working', 1, 'Tune the loader', ['- [x] Read', '- [~] Measure']),
+    block('cc11bb22', 'codex', 'waiting', 200, 'Idle plan', ['- [x] Read', '- [ ] Write']),
+    block('dd11bb22', 'gemini', 'ended', 400, 'Stopped plan', ['- [x] Read', '- [ ] Write']),
+    block('ee11bb22', 'gemini', 'ended', 500, 'Second stopped plan', ['- [x] Read', '- [ ] Write']),
+    '',
+  ].join('\n')
+  const view = buildView(parseProgress(md), ['weather-model'], null, now, 0, {}, s, [], {}, { version: 1, next: 1, records: [], legacy: {} })
+  const model = serveModel(view, [], s, new Set(), false, undefined, false, { now, versions: { board: '0.26.0', package: null }, unreadable: [], repoOf: () => '' })
+  const approvals = { cards: [], refusal: { note: 'Synthetic refusal', reason: 'synthetic' }, note: '', isOff: false }
+  const html = servePage(s, 'n')
+  return { s, html, dom: await pageDom(html, { ...model, approvals }, undefined) }
+}
+const nodesUnder = node => node ? [node, ...(node.childNodes ?? []).flatMap(nodesUnder)] : []
+const classList = node => String(node?.className ?? '').split(/\s+/).filter(Boolean)
+const sectionHeadings = dom => [...new Set(nodesUnder(dom.node('board')))].filter(node => node.tag === 'h2')
+const declared = (rules, selector, property) => rules.filter(rule => rule.ancestors.length === 0 && rule.selector.split(',').some(part => part.trim() === selector))
+  .flatMap(rule => rule.declarations).filter(item => item.property === property).at(-1)?.value
+const floorPx = value => Number(/^max\((\d+)px/.exec(String(value ?? ''))?.[1] ?? NaN)
+const sizeOf = value => floorPx(light[/var\(--(text-[\w-]+)\)/.exec(String(value ?? ''))?.[1]])
+
+test('the 需要你 heading has the same style as the other section headings', async () => {
+  for (const lang of ['zh-TW', 'en', 'zh-CN']) {
+    const { s, html, dom } = await quietBoard(lang)
+    const headings = sectionHeadings(dom)
+    for (const title of [s.pgNeeds, s.approvalHead, s.pgWorking]) assert.ok(headings.some(node => node.textContent === title), `${lang}: "${title}" is a heading holding its words alone`)
+    for (const node of headings) {
+      assert.deepEqual(classList(node), [], `${lang}: "${node.textContent}" has no style of its own`)
+      assert.ok(classList(node.parentNode).includes('sec-head'), `${lang}: "${node.textContent}" sits in the section heading row`)
+    }
+    const needs = headings.find(node => node.textContent === s.pgNeeds)
+    const badge = needs.parentNode.childNodes.find(node => classList(node).includes('count'))
+    assert.equal(badge?.textContent, '1', `${lang}: the count is a badge beside the heading`)
+    const rules = styleRules(html)
+    assert.ok(!rules.some(rule => /\.flag\b/.test(rule.selector)), `${lang}: the flag style is gone`)
+    for (const selector of ['.sec-head h2', '.shelf-head']) {
+      assert.equal(sizeOf(declared(rules, selector, 'font-size')), 12, `${lang}: ${selector} is 12 px`)
+      assert.equal(declared(rules, selector, 'color'), 'var(--muted)', `${lang}: ${selector} is secondary text`)
+    }
+    assert.equal(declared(rules, '.sec-head .count', 'background'), 'var(--inset)', `${lang}: the badge is neutral`)
+    assert.equal(declared(rules, '.sec-head .count', 'color'), 'var(--muted)', `${lang}: the badge text is neutral`)
+  }
+})
+
+test('no heading on the page has a clip-path or a filled background', async () => {
+  const { html, dom } = await quietBoard()
+  const markup = html.replace(/<script\b[\s\S]*?<\/script>/gi, '')
+  const names = new Set([...markup.matchAll(/<h[1-6]\b[^>]*\bclass="([^"]*)"/g)].flatMap(match => match[1].split(/\s+/)))
+  for (const node of sectionHeadings(dom)) for (const name of classList(node)) names.add(name)
+  const isHeading = part => {
+    const subject = part.trim().split(/[\s>+~]+/).at(-1)
+    return /^h[1-6](?![\w-])/.test(subject) || [...names].some(name => new RegExp(`\\.${name}(?![\\w-])`).test(subject))
+  }
+  for (const rule of styleRules(html).filter(one => one.selector.split(',').some(isHeading))) {
+    for (const { property, value } of rule.declarations) {
+      if (property === 'clip-path') assert.equal(value, 'none', `${rule.selector}: a heading has no shape`)
+      if (property === 'background' || property === 'background-color') assert.ok(value === 'none' || value === 'transparent', `${rule.selector}: a heading is not filled (${value})`)
+    }
+  }
+})
+
+test('the page uses font sizes 12, 13, 14 and 18 only', () => {
+  const tokens = tokenRules.flatMap(rule => rule.declarations).filter(item => item.property.startsWith('--text-'))
+  assert.deepEqual([...new Set(tokens.map(item => floorPx(item.value)))].sort((a, b) => a - b), [12, 13, 14, 18])
+  for (const rule of styleRules(servePage(STRINGS.en, 'n')).filter(one => !isTokenRule(one))) {
+    for (const { property, value } of rule.declarations) {
+      if (property !== 'font-size' && property !== 'font') continue
+      assert.ok(value === 'inherit' || [12, 13, 14, 18].includes(sizeOf(value)), `${rule.selector} { ${property}:${value} }`)
+    }
+  }
+})
+
+test('the page uses radii 6, 10 and pill only', () => {
+  const tokens = tokenRules.flatMap(rule => rule.declarations).filter(item => item.property.startsWith('--radius-'))
+  assert.deepEqual([...new Set(tokens.map(item => item.value))].sort(), ['10px', '6px', '999px'])
+  for (const rule of styleRules(servePage(STRINGS.en, 'n')).filter(one => !isTokenRule(one))) {
+    for (const { property, value } of rule.declarations.filter(item => /radius$/.test(item.property))) {
+      for (const part of value.split(/\s+/)) assert.match(part, /^(?:0|var\(--radius-(?:s|m|round)\))$/, `${rule.selector} { ${property}:${value} }`)
+    }
+  }
+})
+
+const STORAGE_NOTICES = ['boardLarge', 'progressLarge', 'storeLarge']
+
+test('no storage notice string remains in any table', () => {
+  for (const [lang, table] of Object.entries(STRINGS)) assert.deepEqual(STORAGE_NOTICES.filter(key => key in table), [], lang)
+})
+
+// The moved-tab line is not listed: #2141 still shows it where the browser will not close a replaced tab.
+test('every removed string is gone from all three tables', () => {
+  for (const [lang, table] of Object.entries(STRINGS)) {
+    assert.deepEqual([...STORAGE_NOTICES, 'serveIdle'].filter(key => key in table), [], lang)
+    assert.doesNotMatch(table.journalFailed, /try again|重試|重试/i, `${lang}: the write failure promises no retry`)
+  }
+})
+
+test('the strip and the sidebar show the same counts', async () => {
+  const { s, dom } = await quietBoard()
+  const shown = id => dom.node(id).textContent.replace(/\D/g, '') || '0'
+  assert.equal(shown('jump-run'), shown('count-working'), 'working')
+  assert.equal(shown('jump-stop'), shown('count-others'), 'other work')
+  assert.equal(shown('jump-done'), shown('count-done'), 'done')
+  assert.equal(shown('jump-stop'), '3', 'the idle plan and both stopped plans')
+  assert.equal(dom.node('jump-stop').getAttribute('aria-label'), `${s.pgOthers} 3`)
+  dom.node('jump-stop').click()
+  assert.equal(dom.node('shell').getAttribute('data-view'), 'others', 'the count opens the view it counts')
+})

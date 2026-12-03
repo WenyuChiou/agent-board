@@ -19,7 +19,7 @@ const livePage = await import('../hooks/live-page.ts')
 const { liveBoardArgv, liveBoardPage, pageStatePath } = livePage
 const { keepInboxDone, isInboxFile } = await import('../hooks/inbox.ts')
 const { LEDGER_RENAMES } = await import('../hooks/ledger-move.ts')
-const { addPruned, sizeWarnings, storageDetails, prunedNote } = await import('../hooks/retention.ts')
+const { addPruned, storageDetails, prunedNote } = await import('../hooks/retention.ts')
 const { turnsFor, redact } = await import('../hooks/board.ts')
 const { countManualDone, cutBlockLines } = await import('../hooks/blocks.ts')
 const { handKeptSeenAt } = await import('../hooks/view.ts')
@@ -59,9 +59,9 @@ const publisher = () => {
     extract('const inboxFailure =', '\n\n// A claim can expire'),
     extract('const stalePageDone =', '\n\n// When each inbox file'),
   ].join('\n')
-  return new Function('d', `const { pageStatePath, pageDonePath, pageDoneHash, readPageDone, readPageState, keepInboxDone, addPruned, progressPath, inboxPath, turnsFor, wordsOf, isInboxFile, sepOf, redact, isWindows, sha256, psQuote, sizeWarnings, storageDetails, prunedNote, countManualDone, cutBlockLines, handKeptSeenAt, messageOf } = d;\n${stripTypeScriptTypes(selected)}\nreturn { syncPageState, pendingTurns, stalePageDone, isVerified: file => verifiedPageDone.has(file), warning: () => warningOf({ size: 0, projects: [] }, d.s, {}, d.at).warning }`)({
+  return new Function('d', `const { pageStatePath, pageDonePath, pageDoneHash, readPageDone, readPageState, keepInboxDone, addPruned, progressPath, inboxPath, turnsFor, wordsOf, isInboxFile, sepOf, redact, isWindows, sha256, psQuote, storageDetails, prunedNote, countManualDone, cutBlockLines, handKeptSeenAt, messageOf } = d;\n${stripTypeScriptTypes(selected)}\nreturn { syncPageState, pendingTurns, stalePageDone, isVerified: file => verifiedPageDone.has(file), warning: () => warningOf({ size: 0, projects: [] }, d.s, {}, d.at).warning }`)({
     ...livePage, LEDGER_RENAMES, keepInboxDone, addPruned, turnsFor, redact, isInboxFile, sha256, psQuote,
-    sizeWarnings, storageDetails, prunedNote, countManualDone, cutBlockLines, handKeptSeenAt,
+    storageDetails, prunedNote, countManualDone, cutBlockLines, handKeptSeenAt,
     progressPath: async engine => engine.taskPath,
     inboxPath: path => join(dirname(path), 'progress-inbox'),
     sepOf: path => path.includes('\\') ? '\\' : '/',
@@ -540,18 +540,18 @@ test('the production page API and rendered page retain cut-off block notices', a
   } finally { await f.close() }
 })
 
-test('the production page API renders the measured store warning and cleared counts', async () => {
+test('the production page API says nothing about a store past its old size limit and still shows what was cleared', async () => {
   const f = await fixture('', {}, { version: 1, at: NOW, inboxDone: {}, store: 2 * 1024 * 1024, pruned: { [TODAY]: { agent: 2, mirror: 3 } } })
   try {
     const model = await f.api()
-    assert.equal(model.warning, EN.boardLarge)
+    assert.equal(model.warning, undefined)
+    assert.equal(model.details, undefined)
     assert.ok(model.pruned?.includes(EN.prunedAgents(2)), JSON.stringify(model))
     assert.ok(model.pruned?.includes(EN.prunedSessions(3)), JSON.stringify(model))
-    const dom = await pageDom(f.runtime.servePage(EN, 'synthetic'), model)
-    assert.ok(!dom.node('board').readText.includes(model.warning))
-    assert.ok(!dom.node('board').readText.includes(EN.storeLarge('2.0', '1.5')))
-    assert.equal(dom.node('settings-storage').hidden, false)
-    assert.equal(dom.node('settings-storage-line').textContent, EN.storeLarge('2.0', '1.5'))
+    const html = f.runtime.servePage(EN, 'synthetic')
+    assert.doesNotMatch(html, /settings-storage/)
+    const dom = await pageDom(html, model)
+    assert.doesNotMatch(dom.node('board').readText, /\bMB\b/)
     assert.ok(dom.node('board').readText.includes(model.pruned))
   } finally { await f.close() }
 })
