@@ -6850,7 +6850,7 @@ export const LINES = [
 "    if (item.isRun === true)",
 "      return false;",
 "    const resolved = timeOf(item.at, item.updated);",
-"    return !(resolved > 0 && resolved < now - DONE_MS);",
+"    return item.canConfirm === true || !(resolved > 0 && resolved < now - DONE_MS);",
 "  });",
 "  const taken = new Set;",
 "  for (const item of finished) {",

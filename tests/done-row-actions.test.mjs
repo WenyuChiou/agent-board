@@ -430,17 +430,22 @@ test('working block with all steps ticked stays active and refuses confirm and l
   assert.equal(waitingState.model.finished[0]?.canConfirm, true)
 })
 
-test('terminal board retains unconfirmed done rows past 7 days and executes d a c under Done recently', () => {
+test('terminal board retains unconfirmed done rows past 7 days and executes d a c under Done recently', async () => {
   const resumeId = '019a0000-0000-7000-8000-000000001845'
   const recentWaiting = block({ session: 'a4000031', title: 'Recent waiting done', ageMin: 5 })
   const oldEnded = block({ session: 'a4000032', agent: 'codex', state: 'ended', title: 'Eight day ended done', ageMin: 8 * 24 * 60, resume: resumeId, dir: '/work/demo' })
   const source = `${recentWaiting}\n${oldEnded}`
-  const { view } = modelOf(source)
+  const { view, model } = modelOf(source)
   assert.equal(view.stopped.length, 0)
   assert.equal(view.groups.length, 0)
   assert.equal(view.recent.map(item => item.title).includes('Recent waiting done'), true)
   assert.deepEqual((view.doneRows ?? []).map(row => row.title).sort(), ['Eight day ended done', 'Recent waiting done'])
   assert.deepEqual(view.finished.map(item => item.title).sort(), ['Eight day ended done', 'Recent waiting done'])
+  assert.ok(model.view.all.done.some(ref => ref.key.includes('Eight day ended done')))
+  const dom = await pageDom(servePage(EN, 'synthetic'), model)
+  assert.ok(dom.node('board').readText.includes('Eight day ended done'))
+  assert.equal(dom.buttons(dom.node('board')).filter(n => n.textContent === EN.confirmDone).length, 2)
+  assert.equal(dom.buttons(dom.node('board')).filter(n => n.textContent === EN.serveArchive).length, 2)
 
   const items = boardItems(view, [], false, false, false)
   assert.deepEqual(items.map(item => item.type === 'row' ? item.row.title : ''), ['Recent waiting done', 'Eight day ended done'])
