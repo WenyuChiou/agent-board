@@ -206,7 +206,7 @@ test('--no-open prints the address without starting an opener and keeps stderr c
     const page = await pageOn(link, 'page-no-open')
     const held = await page.hold(false)
     const again = runAs(['--html', '--no-open'])
-    held.stop()
+    await held.stop()
     assert.equal(again.status, 0, again.stderr)
     assert.equal(again.stderr, '')
     assert.equal(again.stdout.trim(), readPrintedLink(again, { wordings: [EN.boardPageLink] }).link)
@@ -889,14 +889,40 @@ const pageOn = async (link, id) => {
     if (body === null) await res.arrayBuffer().catch(() => undefined)
     return { status: res.status, etag: res.headers.get('etag'), body }
   }
+  // Like the real page, it asks again after each answer, and keeps the marks it was handed.
   const hold = async isVisible => {
     const first = await ask(isVisible)
     assert.equal(first.status, 200, 'the page has the board')
-    const abort = new AbortController()
-    const answer = fetch(new URL('/api/board', origin), { headers: { ...headers(isVisible), 'if-none-match': first.etag, 'x-board-wait': '1' }, signal: abort.signal })
-      .then(async res => ({ status: res.status, body: res.status === 200 ? await res.json() : null }))
-      .catch(() => null)
-    return { answer, stop: () => abort.abort() }
+    let etag = first.etag
+    const fronts = []
+    let isStopped = false
+    let abort = null
+    let sentAt = 0
+    let isWaiting = false
+    const loop = (async () => {
+      while (!isStopped) {
+        abort = new AbortController()
+        sentAt = Date.now()
+        isWaiting = true
+        try {
+          const res = await fetch(new URL('/api/board', origin), { headers: { ...headers(isVisible), 'if-none-match': etag, 'x-board-wait': '1' }, signal: abort.signal })
+          isWaiting = false
+          if (res.status === 200) {
+            const body = await res.json()
+            etag = res.headers.get('etag') ?? etag
+            if (typeof body.front === 'string') fronts.push(body.front)
+          } else await res.arrayBuffer().catch(() => undefined)
+        } catch {
+          return
+        }
+        await pause(20)
+      }
+    })()
+    // Ready once a request has waited on the board a moment: a run made now (spawnSync blocks
+    // this process) finds the page asking.
+    for (let tries = 0; tries < 200 && !(isWaiting && Date.now() - sentAt >= 300); tries++) await pause(25)
+    assert.ok(isWaiting, 'the page waits on the board')
+    return { fronts, stop: async () => { isStopped = true; abort?.abort(); await loop } }
   }
   return { ask, hold }
 }
@@ -908,16 +934,18 @@ const pause = ms => new Promise(done => setTimeout(done, ms))
 // page's. Elsewhere nothing is brought forward (PM ruling (c)) and the page's request still waits.
 const expectFront = async (held, front, count) => {
   if (process.platform !== 'win32') {
+    await pause(200)
+    await held.stop()
     assert.deepEqual(front.marks(), [], 'only Windows brings a window forward')
-    held.stop()
+    assert.deepEqual(held.fronts, [], 'no page was handed a mark')
     return
   }
   const marks = front.marks()
   assert.equal(marks.length, count, `the run brought the window forward once: ${marks}`)
   assert.match(marks.at(-1) ?? '', /^[0-9a-f]{12}$/)
-  const answer = await Promise.race([held.answer, pause(5000).then(() => 'still waiting')])
-  held.stop()
-  assert.equal(answer?.body?.front, marks.at(-1), 'the page that waits on the board heard the mark its window is found by')
+  for (let tries = 0; tries < 100 && !held.fronts.includes(marks.at(-1)); tries++) await pause(50)
+  await held.stop()
+  assert.ok(held.fronts.includes(marks.at(-1)), `the page that waits on the board heard the mark its window is found by: ${held.fronts}`)
 }
 
 const runBoard = (script, flags, env, extra = []) => spawnSync(process.execPath, [...extra, script, ...flags], { encoding: 'utf8', timeout: 20000, windowsHide: true, env })
@@ -1032,7 +1060,7 @@ test('a page that stopped asking 150 s ago no longer counts as open', async () =
     // While the hidden page asks, it counts as open.
     const held = await page.hold(false)
     const asking = runBoard(board.script, ['--html'], env)
-    held.stop()
+    await held.stop()
     assert.equal(asking.status, 0, asking.stderr)
     readPrintedLink(asking, { wordings: [EN.boardPageAlreadyOpenLink] })
     assert.deepEqual(board.launches(), [])
@@ -1079,7 +1107,7 @@ test('a page that cannot be brought forward gets a link, not a second window', a
     for (const [mode, front] of Object.entries(fronts)) {
       const held = await page.hold(false)
       const result = runBoard(board.script, ['--html'], { ...env, ...front.env })
-      held.stop()
+      await held.stop()
       assert.equal(result.status, 0, `${mode}: ${result.stderr}`)
       const { link } = readPrintedLink(result, { wordings: [EN.boardPageAlreadyOpenLink] })
       assert.equal(result.stdout.trim(), EN.boardPageAlreadyOpenLink(link), mode)
@@ -1106,9 +1134,10 @@ test('a run brings forward its own board\'s window, not another board\'s', async
     assert.equal(result.status, 0, result.stderr)
     readPrintedLink(result, { wordings: [EN.boardPageAlreadyOpenLink] })
     await expectFront(helds[0], front, 1)
-    // The other board's page heard no mark: its request still waits, and its board holds none.
-    assert.equal(await Promise.race([helds[1].answer, pause(1000).then(() => 'still waiting')]), 'still waiting')
-    helds[1].stop()
+    // The other board's page heard no mark, and its board holds none.
+    await pause(1000)
+    await helds[1].stop()
+    assert.deepEqual(helds[1].fronts, [], 'the other board\'s page was handed no mark')
     const other = await boards[1].page.ask(false)
     assert.equal(other.status, 200)
     assert.equal(other.body.front, undefined, 'the other board was asked for nothing')
