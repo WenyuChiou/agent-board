@@ -7,7 +7,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -680,13 +680,20 @@ test('codex-cli-ended: an end that was not the daemon\'s is not resumed', () => 
   mkdirSync(root)
   writeFileSync(script, `globalThis.AGENT_BOARD = {"hookVersion":${HOOK_VERSION},"x":1}\nprocess.exit(0)\n`)
   writeFileSync(worker, hookWorker(world.dir, script, 'const isBoardRequest = () => false; const isDeliveryRequest = () => false;'))
-  const queued = spawnSync(process.execPath, [worker, '--hook-version', String(HOOK_VERSION), '--hook-event', 'SessionEnd', '--hook-deadline', String(Date.now() - 1), '--codex-event', '--agent', 'codex', '--progress-file', world.progress], {
-    cwd: world.dir, encoding: 'utf8', windowsHide: true, timeout: 10_000, env: { ...process.env, CODEX_DAEMON_SHUTDOWN_SOCKET: 'synthetic-private-place' }, input: JSON.stringify({ session_id: THREAD, hook_event_name: 'SessionEnd' }),
-  })
-  assert.equal(queued.status, 0, queued.stderr)
-  const raw = readdirSync(join(root, 'pending')).filter(name => name.endsWith('.raw.json'))
-  assert.equal(raw.length, 1)
-  assert.equal(JSON.parse(readFileSync(join(root, 'pending', raw[0]), 'utf8')).env.CODEX_DAEMON_SHUTDOWN_SOCKET, '1')
+  const queuedEnv = value => {
+    const queued = spawnSync(process.execPath, [worker, '--hook-version', String(HOOK_VERSION), '--hook-event', 'SessionEnd', '--hook-deadline', String(Date.now() - 1), '--codex-event', '--agent', 'codex', '--progress-file', world.progress], {
+      cwd: world.dir, encoding: 'utf8', windowsHide: true, timeout: 10_000, env: { ...process.env, CODEX_DAEMON_SHUTDOWN_SOCKET: value }, input: JSON.stringify({ session_id: THREAD, hook_event_name: 'SessionEnd' }),
+    })
+    assert.equal(queued.status, 0, queued.stderr)
+    const raw = readdirSync(join(root, 'pending')).filter(name => name.endsWith('.raw.json'))
+    assert.equal(raw.length, 1)
+    const file = join(root, 'pending', raw[0]), env = JSON.parse(readFileSync(file, 'utf8')).env
+    unlinkSync(file)
+    return env
+  }
+  assert.equal(queuedEnv('synthetic-private-place').CODEX_DAEMON_SHUTDOWN_SOCKET, '1')
+  // An empty value is no daemon's, as the hook read at once tells it: queued, it is not turned into the mark.
+  assert.equal(queuedEnv('').CODEX_DAEMON_SHUTDOWN_SOCKET, undefined)
   // The card of a row with no mark.
   world.row(THREAD, 'ended', { mark: false })
   const r = receiver(world)
