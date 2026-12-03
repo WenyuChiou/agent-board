@@ -174,7 +174,7 @@ export const compareHookDeclarations = (label, expectedDecl, actualDecl) => {
   return diffs
 }
 
-// #1841 adds a second sequential `StopWait` (timeout: 30) entry inside Antigravity's `Stop` array
+// #1841 adds a second sequential entry inside Antigravity's `Stop` array, since #2045 the long hold `StopHold` (timeout: 14400)
 // while leaving `SessionStart`, `PreInvocation`, `PostInvocation`, and `Stop[0]` (`timeout: 3`) identical to 0.25.1.
 const assertAntigravityDeclWithStopWait = (label, expectedDecl, actualDecl) => {
   const key = Object.keys(expectedDecl).find(k => k === 'agent-board' || k === 'agent-board-local')
@@ -182,23 +182,23 @@ const assertAntigravityDeclWithStopWait = (label, expectedDecl, actualDecl) => {
   const expGroup = expectedDecl[key]
   const actGroup = actualDecl[key]
   assert.ok(actGroup && Array.isArray(actGroup.Stop), `${label}: Stop must be an array`)
-  assert.equal(actGroup.Stop.length, 2, `${label}: Stop must have 2 sequential entries (Stop + StopWait)`)
+  assert.equal(actGroup.Stop.length, 2, `${label}: Stop must have 2 sequential entries (Stop + StopHold)`)
   assert.deepStrictEqual(actGroup.Stop[0], expGroup.Stop[0], `${label}.Stop[0] must match 0.25.1`)
   assert.equal(actGroup.Stop[1].type, 'command')
-  assert.equal(actGroup.Stop[1].timeout, 30)
+  assert.equal(actGroup.Stop[1].timeout, 14400)
   const cmd0 = actGroup.Stop[0].command
   const cmd1 = actGroup.Stop[1].command
   const stop0Args = directHookArgs(cmd0)
   const stop1Args = directHookArgs(cmd1)
   if (stop0Args !== null && stop1Args !== null) {
-    assert.deepStrictEqual(stop1Args, stop0Args.map(arg => arg === 'Stop' ? 'StopWait' : arg), `${label}.Stop[1] args must mirror Stop[0] with StopWait`)
+    assert.deepStrictEqual(stop1Args, stop0Args.map(arg => arg === 'Stop' ? 'StopHold' : arg), `${label}.Stop[1] args must mirror Stop[0] with StopHold`)
   } else {
     const m0 = /-EncodedCommand\s+([A-Za-z0-9+/=]+)/.exec(cmd0)
     const m1 = /-EncodedCommand\s+([A-Za-z0-9+/=]+)/.exec(cmd1)
     if (m0 && m1) {
-      assert.equal(encodedCommandText(m1[1]), encodedCommandText(m0[1]).replaceAll('Stop', 'StopWait'), `${label}.Stop[1] encoded command must mirror Stop[0] with StopWait`)
+      assert.equal(encodedCommandText(m1[1]), encodedCommandText(m0[1]).replaceAll('Stop', 'StopHold'), `${label}.Stop[1] encoded command must mirror Stop[0] with StopHold`)
     } else {
-      assert.equal(cmd1, cmd0.replaceAll('Stop', 'StopWait'), `${label}.Stop[1] command must mirror Stop[0] with StopWait`)
+      assert.equal(cmd1, cmd0.replaceAll('Stop', 'StopHold'), `${label}.Stop[1] command must mirror Stop[0] with StopHold`)
     }
   }
   const normalizedGroup = { ...actGroup, Stop: [actGroup.Stop[0]] }

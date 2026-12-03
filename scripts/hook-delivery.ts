@@ -1,8 +1,9 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, readFileSync, unlinkSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { request } from 'node:http'
 import { join, posix } from 'node:path'
-import { deliveryText, isHostTurn, SURFACE_IDS } from '../hooks/messaging.ts'
+import { deliveryText, isHostTurn, MAILBOX_LEASE_MS, SURFACE_IDS } from '../hooks/messaging.ts'
 import { isSessionEnd, isStepEnd, isTurnStart, mailboxId, STEP_END_MIN_MS, stepEndEnvelope, stopWaitStep, turnStartEnvelope } from '../hooks/hook-messages.ts'
 import { sessionPushNote } from '../hooks/others.ts'
 import { parseProgress } from '../hooks/parse.ts'
@@ -13,7 +14,7 @@ import type { CodexMeta } from '../hooks/runs.ts'
 import { HOOK_CLAIM, HOOK_CODE, hookTimeout } from '../hooks/hook-safety.ts'
 import type { GrokHoldCode } from '../hooks/hook-safety.ts'
 import { hookMailbox } from './board-messaging.ts'
-import { antigravityConversationMark, antigravityInputIsIn, antigravityLogWatch, antigravityReplyFirstLines, antigravityTranscriptSize } from './antigravity-meta.ts'
+import { antigravityConversationMark, antigravityInputIsIn, antigravityLogHasQueuedInput, antigravityLogWatch, antigravityReplyFirstLines, antigravityTranscriptSize } from './antigravity-meta.ts'
 import { readSessionMeta } from './codex-history.ts'
 import { defaultMessagesDirectory } from './runtime-folder.ts'
 
@@ -370,8 +371,15 @@ const saveAntigravityAckClaim = (
 
 const STOP_WAIT_VISIBLE_MS = 30_000
 const STOP_WAIT_CAP_MS = 28_000
+// Only a test process may shorten the 30 s hold's cap, so a test shows the long hold waits past it in seconds (#2045).
+const stopWaitCap = (): number => process.env.AGENT_BOARD_TEST_PID && Number(process.env.AGENT_BOARD_STOP_WAIT_CAP_MS) > 0
+  ? Math.min(Number(process.env.AGENT_BOARD_STOP_WAIT_CAP_MS), STOP_WAIT_CAP_MS) : STOP_WAIT_CAP_MS
 const STOP_WAIT_POLL_MS = 400
 const STOP_WAIT_EXECUTION_CAP = 8
+// The long hold's look at the board (#2045): how long it waits for the board's answer, and how many looks in a row may go
+// unanswered before the hold ends.
+const LONG_HOLD_LOOK_MS = 1000
+const LONG_HOLD_MISSES = 3
 // The wait between tries to give back an answer claimed after agy's turn was taken.
 const STOP_WAIT_RELEASE_GAP_MS = 150
 // Kept back by a give-back while the hold looks, for its last word to the board (`end` in deliverAntigravityStopWait): a ping
@@ -387,6 +395,17 @@ export const giveBackTry = (tries: number, now: number, hookDeadline: number, ke
   const left = hookDeadline - now - keep - (tries > 0 ? STOP_WAIT_RELEASE_GAP_MS : 0)
   return left > 0 ? Math.min(1500, left) : null
 }
+// When a give-back stops trying (#2045): at the claim's lease, past which a try changes nothing, or `keep` before the hook's
+// end (the hold's last word to the board), whichever comes first. The long hold's end is hours away, so without the lease the
+// person's own text could wait on a board that refuses every try; `keep` matters only near the hook's end.
+export const giveBackDeadline = (hookDeadline: number, keep: number, claimed: number, lease = MAILBOX_LEASE_MS): number => Math.min(hookDeadline - keep, claimed + lease)
+// Where the claim's lease starts: the store's own claim time, which the claim returns, or else the hook's time just before it
+// asked, which is no later.
+export const leaseStart = (claimed: unknown, askedAt: number, now: number): number =>
+  typeof claimed === 'number' && Number.isFinite(claimed) && claimed >= askedAt && claimed <= now ? claimed : askedAt
+// The lease as the give-back reads it; a test may shorten it, as it may the 30 s hold's cap (stopWaitCap).
+const giveBackLease = (): number => process.env.AGENT_BOARD_TEST_PID && Number(process.env.AGENT_BOARD_GIVE_BACK_LEASE_MS) > 0
+  ? Math.min(Number(process.env.AGENT_BOARD_GIVE_BACK_LEASE_MS), MAILBOX_LEASE_MS) : MAILBOX_LEASE_MS
 // The give-back's tries (#2045), with its clock, its sleep and its release passed in, so a test runs the same loop on a
 // simulated clock: null once the board took the answer back, else the last error (MAILBOX_FAILED when no try fitted).
 export type GiveBackIo = {
@@ -421,8 +440,9 @@ export type StopWaitIo = {
   // True once the person stopped agy's turn (#2045): the hold ends at once and makes no last poll.
   isGone: () => boolean
 }
-export const runStopWait = async (hookDeadline: number, io: StopWaitIo): Promise<boolean> => {
-  const waitEnd = Math.min(io.now() + STOP_WAIT_CAP_MS, hookDeadline - 1000)
+// `cap`: how long the hold waits at most; the long hold (#2045) passes its hook's whole time, so only the deadline ends it.
+export const runStopWait = async (hookDeadline: number, io: StopWaitIo, cap = STOP_WAIT_CAP_MS): Promise<boolean> => {
+  const waitEnd = Math.min(io.now() + cap, hookDeadline - 1000)
   try {
     for (let iter = 1; io.now() < waitEnd; iter++) {
       const sleepMs = Math.min(STOP_WAIT_POLL_MS, waitEnd - io.now())
@@ -455,7 +475,9 @@ export const runStopWait = async (hookDeadline: number, io: StopWaitIo): Promise
 // Loopback-only ping check for an open visible board page (#1841); never reads any Antigravity port, token, or sign-in.
 // `holdId`: the hold's session mailbox, sent with the look so the board reads this session's route as `now` while the looks keep coming (#2045).
 // `isEnd`: the hold's last word, so the board reads the session's route as `nextTurn` again at once rather than after HOLD_ALIVE_MS.
-const boardPageAgo = async (messages: string, timeoutMs: number, holdId?: string, isEnd = false): Promise<number | null> => {
+// The board's answer: null when no board answered, else how long ago a visible page was seen (null when none was, #2045).
+// `run`: this hook's own hold, so the end word of a hold that just ended leaves a newer hold of the same session reading `now`.
+const boardPing = async (messages: string, timeoutMs: number, holdId?: string, isEnd = false, isLong = false, run?: string): Promise<{ pageAgo: number | null } | null> => {
   let owner: { pid?: unknown; url?: unknown }
   try {
     const lockRaw = readFileSync(join(messages, 'server.lock'), 'utf8')
@@ -472,10 +494,10 @@ const boardPageAgo = async (messages: string, timeoutMs: number, holdId?: string
   const url = new URL(owner.url as string)
   const token = url.searchParams.get('t')
   if (!token) return null
-  return await new Promise<number | null>(resolve => {
+  return await new Promise<{ pageAgo: number | null } | null>(resolve => {
     let settled = false
-    const finish = (value: number | null): void => { if (!settled) { settled = true; clearTimeout(timer); resolve(value) } }
-    const req = request(new URL('/api/ping', url), { method: 'GET', headers: { 'x-board-token': token, ...(holdId === undefined ? {} : { 'x-board-hold': holdId }), ...(holdId !== undefined && isEnd ? { 'x-board-hold-end': '1' } : {}) } }, res => {
+    const finish = (value: { pageAgo: number | null } | null): void => { if (!settled) { settled = true; clearTimeout(timer); resolve(value) } }
+    const req = request(new URL('/api/ping', url), { method: 'GET', headers: { 'x-board-token': token, ...(holdId === undefined ? {} : { 'x-board-hold': holdId }), ...(holdId !== undefined && isEnd ? { 'x-board-hold-end': '1' } : {}), ...(holdId !== undefined && isLong && !isEnd ? { 'x-board-hold-long': '1' } : {}), ...(holdId !== undefined && run !== undefined ? { 'x-board-hold-run': run } : {}) } }, res => {
       let text = ''
       res.setEncoding('utf8')
       res.on('data', chunk => { text += chunk; if (text.length > 65_536) { req.destroy(); finish(null) } })
@@ -483,7 +505,8 @@ const boardPageAgo = async (messages: string, timeoutMs: number, holdId?: string
         if (res.statusCode !== 200) return finish(null)
         try {
           const parsed = JSON.parse(text) as { pageAgo?: unknown }
-          finish(typeof parsed.pageAgo === 'number' && Number.isFinite(parsed.pageAgo) ? parsed.pageAgo : null)
+          finish(typeof parsed.pageAgo === 'number' && Number.isFinite(parsed.pageAgo) ? { pageAgo: parsed.pageAgo }
+            : parsed.pageAgo === null ? { pageAgo: null } : null)
         } catch { finish(null) }
       })
       res.on('error', () => finish(null))
@@ -492,6 +515,32 @@ const boardPageAgo = async (messages: string, timeoutMs: number, holdId?: string
     req.on('error', () => finish(null))
     req.end()
   })
+}
+
+// The most reads of the mark one settled read makes.
+const MARK_READS = 4
+// The conversation's mark (antigravityConversationMark: `<database>|<write-ahead log>`, each `size:mtime` or empty) once two
+// reads in a row agree (#2171), for the long hold's start: the mark's two file reads can straddle agy folding its write-ahead
+// log into the database and pair the old database with no log, which is no mark agy ever left. A read that fails among
+// agreeing ones is read again. Null when no two reads in a row agree, or every read fails.
+export const settledMark = (read: () => string | null): string | null => {
+  let last = read()
+  for (let reads = 1; reads < MARK_READS; reads++) {
+    const now = read()
+    if (now === last) return now
+    last = now
+  }
+  return null
+}
+
+// One look at whether agy's turn was taken while a hold waits (#2045, #2171). The long hold watches agy's log alone: a fold of
+// the write-ahead log and agy's database write after Esc can leave the same files, so the conversation's mark can neither show
+// nor rule out a key press, while agy logs each key that takes the turn (Esc, Ctrl+C, alt+m, Enter, quitting). The 30 s hold
+// also ends on any change of the mark, as on main. The log read is the last read before the hold decides: no read may come
+// after it, or a key logged during that read would be judged by a read that cannot see it.
+export const turnLook = (was: string, isLong: boolean, readMark: () => string | null, readLog: () => unknown): boolean => {
+  const isMarkChanged = !isLong && readMark() !== was
+  return readLog() !== false || isMarkChanged
 }
 
 // Whether the session's row waits on the person; null when progress.md could not be read.
@@ -511,8 +560,13 @@ const hasWaitingQuestion = (progress: string, session: string, readLocal: (file:
 // Route H (#1841): second sequential agy Stop handler (`StopWait`, 30 s budget).
 // Claims an already-queued board message or waits while a waiting `[?]` block and a visible board page are active,
 // returning `{"decision":"continue","reason":...}` without holding any mailbox claim during the wait.
+// `isLong` (`StopHold`, #2045): the owner's rule that an answer must reach a stopped session, however late it comes. The hold
+// then waits until its hook's time (hours) runs out, while the board runs, visible page or not, so an answer given long after
+// the turn ended still goes in. It ends as the short hold does, and also at once when the person types anything into agy or
+// quits it (agy's log), so the person is never left waiting on it.
 export const deliverAntigravityStopWait = async (
   delivery: Omit<TurnDelivery, 'mode' | 'agent' | 'event' | 'report' | 'folder' | 'base' | 'hereNames'>,
+  isLong = false,
 ): Promise<boolean> => {
   const { session, raw, progress, home, root, hookDeadline, s, workerAccepts, hash, readLocal, atomic, checkDeadline } = delivery
   if (antigravitySurface(raw.transcriptPath, raw.artifactDirectoryPath) !== SURFACE_IDS.antigravityTui) return false
@@ -525,6 +579,17 @@ export const deliverAntigravityStopWait = async (
 
   const messages = defaultMessagesDirectory(progress, home, process.env, process.platform)
   const owner = hash(`antigravity:${session}`)
+  // The person can stop agy's turn (Esc, Ctrl+C) or send their own text into it (alt+m) while this hook runs, and agy may then
+  // drop what the hook prints (#2045 A2). agy has no hook for either, but its log says so at once; the watch reads only what
+  // agy logs from now on.
+  const logWatch = antigravityLogWatch(raw.transcriptPath, home, session, isLong)
+  // agy killed outright (Task Manager, a crash) logs nothing, while the hook worker it started goes on, so the long hold also
+  // watches agy's processes: the one the worker names (on Windows the cmd agy ran it through) and that one's parent, started no
+  // later. They are read only as the hold starts (below), where a no costs nothing; until then none are known.
+  let agyPids: number[] | null = null
+  const isAgyGone = (): boolean => agyPids !== null && !agyPids.every(isAlive)
+  // This hook's own hold, named in each look and in its end word.
+  const holdRun = randomBytes(4).toString('hex')
 
   let lastIssue: string | null = null
   const reportMailbox = (mailbox: ReturnType<typeof hookMailbox> | undefined, setupError: string | null = null, dedupe = true): void => {
@@ -550,16 +615,12 @@ export const deliverAntigravityStopWait = async (
     return true
   }
 
-  // The person can stop agy's turn (Esc, Ctrl+C) or send their own text into it (alt+m) while this hook runs, and agy may then
-  // drop what the hook prints (#2045 A2). agy has no hook for either, but its log says so at once; the watch reads only what
-  // agy logs from now on.
-  const logWatch = antigravityLogWatch(raw.transcriptPath, home, session)
   // An answer claimed after the turn was taken is given back, and nothing is printed: it goes back to the queue for the next
   // turn once a try is applied within the claim's 30 s lease. A claim left past its lease is never handed out again, so a
-  // give-back that failed is tried again on a new connection until the hook's time runs out, less `keep` (runGiveBack);
-  // giving the same claim back twice changes nothing. Each request may wait the try's whole time for the board, not a
-  // turn-start hook's 150 ms, so a slow board's answer is read rather than tried again. The hook ends within its 30 s timeout,
-  // so every try is sent within the lease. Where a try lands (#2084):
+  // give-back that failed is tried again on a new connection until the claim's lease ends, from when the store granted it, or
+  // until `keep` before the hook's end, whichever comes first (giveBackDeadline, runGiveBack): the long hold's end is hours
+  // away. Giving the same claim back twice changes nothing. Each request may wait the try's whole time for the board, not a
+  // turn-start hook's 150 ms, so a slow board's answer is read rather than tried again. Where a try lands (#2084):
   // - A running board applies a try it has read even after the hook stopped waiting for it (replyMessage in
   //   scripts/board-serve.ts): within the lease the answer is queued, even when the reply is lost; past it the try changes
   //   nothing (releaseMailboxMessage in hooks/hook-messages.ts) and the claim lapses as below.
@@ -571,10 +632,10 @@ export const deliverAntigravityStopWait = async (
   //   back with its ACK code, read Unsure (BOARD_RESTARTED) (restartMessages in hooks/messaging.ts).
   // The person learns of a failed give-back from that Unsure card only: the error line below goes to the hook's stderr, which
   // the installed hook worker does not keep, and a second notice through a board that could not be reached would fail with it.
-  const giveBack = async (mailbox: ReturnType<typeof hookMailbox>, keep: number): Promise<void> => {
+  const giveBack = async (mailbox: ReturnType<typeof hookMailbox>, keep: number, claimed: number): Promise<void> => {
     const ref = mailbox.lastRef
     if (ref === null) return
-    const releaseError = await runGiveBack(hookDeadline, keep, {
+    const releaseError = await runGiveBack(giveBackDeadline(hookDeadline, keep, claimed, giveBackLease()), 0, {
       now: () => Date.now(),
       sleep: ms => new Promise(done => setTimeout(done, ms)),
       release: wait => hookMailbox(messages, wait, wait).release('antigravity', session, ref, Date.now()),
@@ -585,6 +646,7 @@ export const deliverAntigravityStopWait = async (
   let immediateBox: ReturnType<typeof hookMailbox> | undefined
   let immediate = null
   let immediateError: string | null = null
+  const immediateAt = Date.now()
   try {
     immediateBox = hookMailbox(messages, Math.min(1500, hookDeadline - Date.now()))
     immediate = await immediateBox.turn('antigravity', session, SURFACE_IDS.antigravityTui, Date.now()) ?? null
@@ -595,9 +657,10 @@ export const deliverAntigravityStopWait = async (
   if (immediate !== null && immediateBox !== undefined) {
     // An answer queued before the turn ended, claimed as the person took the turn, or when agy's log can no longer say: it
     // waits for the next turn, and the hold, not started, has nothing to say after the give-back. With no log there at all,
-    // the answer is handed over as before.
+    // the answer is handed over as before. The long hold's first claim is this one too (#2045): its own checks run only as it
+    // starts, below, where nothing is claimed, so nothing that takes time comes between this claim and its one look.
     if (logWatch !== null && logWatch() !== false) {
-      await giveBack(immediateBox, 0)
+      await giveBack(immediateBox, 0, leaseStart(immediate.claimed, immediateAt, Date.now()))
       return false
     }
     return await handOver(immediate, immediateBox)
@@ -605,31 +668,48 @@ export const deliverAntigravityStopWait = async (
   if (immediateBox === undefined || immediateBox.hasNoFolder) return false
 
   if (!hasWaitingQuestion(progress, session, readLocal, hash)) return false
-  // After Esc or Ctrl+C agy also writes this conversation's database, about a second later; it writes neither the log line nor
-  // the database while the hold waits. The hold notes the database now and claims nothing once either says the turn was taken.
-  // With no database or no log to watch it does not hold, and a log it can no longer read ends the hold, so an answer waits for
-  // the next turn rather than going to a turn that may be gone. The database alone would miss the first second after Esc or
-  // Ctrl+C, and alt+m altogether.
-  const turnMark = antigravityConversationMark(raw.transcriptPath, home, session)
-  if (turnMark === null || logWatch === null) return false
+  // After Esc or Ctrl+C agy also writes this conversation's database, about a second later. The 30 s hold notes the database now
+  // and claims nothing once it or agy's log says the turn was taken. The long hold, which agy's own folds of the database would
+  // end, watches agy's log alone (turnLook) and reads the database, settled, only to start: it holds no conversation agy keeps
+  // no database for (#2171). With no database or no log neither hold starts, and a log that can no longer be read ends either,
+  // so an answer waits for the next turn rather than going to a turn that may be gone.
+  const readMark = (): string | null => antigravityConversationMark(raw.transcriptPath, home, session)
+  const turnMark = isLong ? settledMark(readMark) : readMark()
+  if (turnMark === null || isLong && turnMark.startsWith('|') || logWatch === null) return false
   // Once seen, a taken turn stays taken.
   let isTaken = false
-  const isTurnGone = (): boolean => isTaken ||= logWatch() !== false
-    || antigravityConversationMark(raw.transcriptPath, home, session) !== turnMark
+  const isTurnGone = (): boolean => {
+    if (isTaken) return true
+    return isTaken = isAgyGone() || turnLook(turnMark, isLong, readMark, logWatch)
+  }
   // A turn taken while the hook's first look waited for the board: the hold does not start, so the card never reads `now`.
   if (isTurnGone()) return false
+  if (isLong) {
+    // Text the person sent while the model still wrote waits in agy until this hook ends, so the long hold does not start over it.
+    if (antigravityLogHasQueuedInput(raw.transcriptPath, home, session) !== false) return false
+    // agy's processes, read only here: a turn that does not end on a question never waits for them (seconds on Windows), and
+    // when they cannot be read the hold does not start. A key pressed while they were read ends it too (isTurnGone).
+    agyPids = agyProcesses()
+    if (agyPids === null || isTurnGone()) return false
+  }
   // The hold tells the board it is looking (#2045) only once a page was seen, so a hold that is about to end never makes the board read `now`.
   const holdId = mailboxId('antigravity', session)
+  let hasStarted = false
+  let misses = 0
   const isLooking = async (timeoutMs: number): Promise<boolean> => {
-    const ago = await boardPageAgo(messages, timeoutMs)
+    // The long hold needs only a running board: the person may open the page, or answer, long after the turn ended. A board
+    // busy as the turn ends (live: it registered the hold but answered after 250 ms) gets a second to answer while more than a
+    // minute is left, and the hold ends on the third look in a row it does not answer, so one slow look does not end it.
+    if (isLong) {
+      const isUp = await boardPing(messages, hookDeadline - Date.now() > 60_000 ? LONG_HOLD_LOOK_MS : timeoutMs, holdId, false, true, holdRun) !== null
+      misses = isUp ? 0 : misses + 1
+      return isUp || hasStarted && misses < LONG_HOLD_MISSES
+    }
+    const ago = (await boardPing(messages, timeoutMs))?.pageAgo ?? null
     if (ago === null || ago > STOP_WAIT_VISIBLE_MS) return false
-    await boardPageAgo(messages, timeoutMs, holdId)
+    await boardPing(messages, timeoutMs, holdId, false, false, holdRun)
     return true
   }
-  // The hold tells the board it is looking only when it will still have time to say it ended and look once more.
-  if (stopWaitStep(5, false, Date.now(), hookDeadline).do !== 'look') return false
-  if (!await isLooking(250)) return false
-
   // However the hold ends (an answer handed over, its cap, the page gone, the question settled), it says so, so the card
   // goes back to `nextTurn` at once (#2045). A hold that dies without this word is dropped after HOLD_ALIVE_MS.
   let hasEnded = false
@@ -637,13 +717,24 @@ export const deliverAntigravityStopWait = async (
     if (hasEnded) return
     hasEnded = true
     const left = hookDeadline - Date.now()
-    if (left > 150) await boardPageAgo(messages, Math.min(250, left - 100), holdId, true)
+    if (left > 150) await boardPing(messages, Math.min(250, left - 100), holdId, true, false, holdRun)
   }
+  // The hold tells the board it is looking only when it will still have time to say it ended and look once more.
+  if (stopWaitStep(5, false, Date.now(), hookDeadline).do !== 'look') return false
+  // A board that took the long hold's first look but answered too late already reads `now`: the hold says it ended, so the
+  // card goes back to `nextTurn` at once rather than after HOLD_ALIVE_MS.
+  if (!await isLooking(250)) {
+    if (isLong) await end()
+    return false
+  }
+  hasStarted = true
+
   // One look in the session's mailbox: true once an answer was handed over.
   const poll = async (left: number): Promise<boolean> => {
     let pollBox: ReturnType<typeof hookMailbox> | undefined
     let polled = null
     let pollError: string | null = null
+    const pollAt = Date.now()
     try {
       pollBox = hookMailbox(messages, Math.min(1500, left))
       polled = await pollBox.turn('antigravity', session, SURFACE_IDS.antigravityTui, Date.now()) ?? null
@@ -655,7 +746,7 @@ export const deliverAntigravityStopWait = async (
     // The turn was taken after the hold last looked and before the board answered its claim. The give-back keeps 350 ms back
     // for the hold's last word to the board, unless the hold already said it ended (the last poll).
     if (isTurnGone()) {
-      await giveBack(pollBox, hasEnded ? 0 : STOP_WAIT_END_PING_MS)
+      await giveBack(pollBox, hasEnded ? 0 : STOP_WAIT_END_PING_MS, leaseStart(polled.claimed, pollAt, Date.now()))
       return false
     }
     return await handOver(polled, pollBox)
@@ -668,7 +759,7 @@ export const deliverAntigravityStopWait = async (
     poll,
     end,
     isGone: isTurnGone,
-  })
+  }, isLong ? Infinity : stopWaitCap())
 }
 
 // Grok Build's own Stop hold (#1404): a second Stop command, run after the reporter, that keeps a turn that ended on a question
@@ -697,6 +788,21 @@ type MailboxMessage = NonNullable<Awaited<ReturnType<ReturnType<typeof hookMailb
 
 const isAlive = (pid: number): boolean => {
   try { process.kill(pid, 0); return true } catch (error) { return (error as NodeJS.ErrnoException).code === 'EPERM' }
+}
+
+// agy's processes for its long hold (#2045): the one the hook worker names (AGENT_BOARD_HOOK_PARENT) and that one's parent
+// (shellRow). Returned as soon as either has ended, so the hold reads agy as gone; else only when the parent started no later
+// (not a reused pid). null when the worker names none, or a row or start cannot be read.
+const agyProcesses = (): number[] | null => {
+  const parent = Number(process.env.AGENT_BOARD_HOOK_PARENT)
+  if (!Number.isSafeInteger(parent) || parent <= 1) return null
+  // A process the worker names that has already ended is agy gone, even when its row is gone too.
+  if (!isAlive(parent)) return [parent]
+  const row = shellRow(parent)
+  if (row === null || !(row.ppid > 1)) return null
+  const pids = [parent, row.ppid]
+  if (!pids.every(isAlive)) return pids
+  return row.started === null || row.parentStarted === null || row.parentStarted > row.started ? null : pids
 }
 
 // Grok runs each hook through a shell (powershell.exe on Windows, live #1404) and the board's hook worker starts this script, so
@@ -739,6 +845,13 @@ const shellRow = (shellPid: number): ShellRow | null => {
   try {
     const seam = process.env.AGENT_BOARD_TEST_PID ? process.env.AGENT_BOARD_TEST_PROCESS_TABLE : undefined
     if (seam) {
+      // A test may hold the read until it lets it go, as a slow process read on Windows does (#2045).
+      const gate = process.env.AGENT_BOARD_TEST_PROCESS_GATE
+      if (gate) {
+        writeFileSync(`${gate}.waiting`, '')
+        const until = Date.now() + 5000
+        while (!existsSync(gate) && Date.now() < until) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20)
+      }
       for (const line of readFileSync(seam, 'utf8').split(/\r?\n/)) {
         const [pid, ppid, started] = line.trim().split(/\s+/).map(Number)
         add(pid, ppid, Number.isFinite(started) ? started : null)
