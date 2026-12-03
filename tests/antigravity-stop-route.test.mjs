@@ -1872,6 +1872,33 @@ test("agy StopHold watches agy's log alone once it started: the conversation's d
   assert.match(JSON.parse(res.stdout.trim()).reason, /Blue with a quiet log/)
 }))
 
+test("agy hold watches on over an unfinished line that can no longer take its turn, a cancel naming a longer id that begins with its conversation's or, in the long hold, a shutdown line with more after it, and hands over a later answer, for both holds", async () => {
+  const prefix = 'I1130 00:00:01.000000    1 conversation_manager.go:2194] '
+  const cases = [
+    ['StopHold', `${prefix}Cancelling in-progress response for conversation ${session}-later`],
+    ['StopHold', `${prefix}CLI program exited, shutting down now`],
+    ['StopWait', `${prefix}Cancelling in-progress response for conversation ${session}-later`],
+  ]
+  for (const [event, part] of cases) {
+    await fixture('antigravity-cli', async f => {
+      f.say('Blue or green?')
+      f.writeWaitingBlock()
+      const srv = await f.startStandInServer(event === 'StopHold' ? null : 100)
+      const pending = f.spawnAsync(event, {}, { deadlineMs: 9000 })
+      await waitFor(() => srv.pingHolds.some(one => one !== undefined))
+      // agy is part way through a line that, whatever it writes next, cannot take this turn; the hold's looks read on past it.
+      appendFileSync(f.agyLog, part)
+      await new Promise(done => setTimeout(done, 1000))
+      srv.queueReply('msg-look-alike', 'Blue past a look-alike line')
+      const res = await pending
+      const name = `${event}, ${part.slice(prefix.length)}`
+      assert.equal(res.status, 0, res.stderr)
+      assert.match(JSON.parse(res.stdout.trim() || '{}').reason ?? '', /Blue past a look-alike line/, `${name}: the hold ended early`)
+      assert.notEqual(srv.storeState().messages.find(one => one.id === 'msg-look-alike').status, 'queued', `${name}: the answer was handed over`)
+    })
+  }
+})
+
 test("agy StopHold gives back an answer its later claim took when agy logged Esc while the hook stalled after taking the log's size", () => fixture('antigravity-cli', async f => {
   f.say('Blue or green?')
   f.writeWaitingBlock()
