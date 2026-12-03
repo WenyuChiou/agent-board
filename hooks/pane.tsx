@@ -38,6 +38,10 @@ import type { Focus, PrView, StepRef, TaskRow, Tone, View, ViewStep, WaitingItem
 // Secondary text takes the palette's `muted`, never the terminal's dim, so it stays
 // readable on a light background.
 
+export const PANE_WAITING_SHOWN = 7
+export const PANE_ACTIVE_SHOWN = 5
+export const PANE_MAX_LINES = 5
+
 export type PaneUi = {
   Box: ElementConstructor<BoxProps>
   Text: ElementConstructor<TextProps>
@@ -124,6 +128,7 @@ export const pressTarget = (view: View, button: string, s: Strings = ZH_TW): { k
   if (button === 'section::stopped') return { key: button, revision: '', label: s.stoppedCount(view.stopped.length) }
   if (button === 'section::steps') return { key: button, revision: '', label: view.current?.title ?? '' }
   if (button === 'section::waiting') return { key: button, revision: '', label: s.sectionWaiting }
+  if (button === 'section::waitingAll') return { key: button, revision: '', label: s.sectionWaiting }
   if (button === 'section::due') return { key: button, revision: '', label: s.sectionDue }
   if (button === 'section::recent') return { key: button, revision: '', label: s.sectionRecent }
   if (button.startsWith('section::more:project:')) return { key: button, revision: '', label: button.slice('section::more:project:'.length) }
@@ -133,6 +138,7 @@ export const pressTarget = (view: View, button: string, s: Strings = ZH_TW): { k
   if (button === 'section::stoppedAsking') return { key: button, revision: '', label: s.stoppedAsking(view.stoppedAsking ?? 0) }
   if (button === 'section::olderAll') return { key: button, revision: '', label: s.showAllQuestions(view.older?.length ?? 0) }
   if (button === 'section::others') return { key: button, revision: '', label: view.current === null ? s.sectionActive : s.sectionOther }
+  if (button === 'section::othersAll') return { key: button, revision: '', label: view.current === null ? s.sectionActive : s.sectionOther }
   if (button === 'focus::more') return { key: button, revision: '', label: s.moreWaiting(view.waiting.length - (view.focus?.type === 'ask' ? 1 : 0)) }
   if (button === 'continue' && view.current !== null) return { key: button, revision: JSON.stringify([view.current.title, view.current.steps]), label: view.current.title }
   if (button === 'clean') return { key: button, revision: '', label: s.cleanUp }
@@ -490,7 +496,7 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
   const askDetail = (item: WaitingItem) => (
     <Box flexDirection="column">
       <Text color={palette.project} wrap="truncate-end">
-        {`${questionHead(item.project, item.task)}${item.where === 'manual' ? '' : ` · ${agentLabel(item.agent || 'claude', s)}`}`}
+        {`${questionHead(item.project, item.task)}${item.agent !== '' || item.where !== 'manual' ? ` · ${agentLabel(item.agent || 'claude', s)}` : ''}`}
       </Text>
       {item.note !== '' && <Text wrap="wrap">{item.note}</Text>}
       {item.note === '' && item.context !== '' && muted(s.contextLine(item.context))}
@@ -649,7 +655,7 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
   const taskRow = (row: TaskRow, showProject: boolean) => {
     const isRowOpen = model.expanded === row.key
     const tail = row.due?.left ?? ''
-    const meta = [row.due === null ? '' : row.due.date, showProject ? row.project : '', row.auto === null ? '' : agentLabel(row.agent || 'claude', s), row.status, row.pr, row.when].filter(
+    const meta = [row.due === null ? '' : row.due.date, showProject ? row.project : '', row.agent !== '' || row.auto !== null ? agentLabel(row.agent || 'claude', s) : '', row.status, row.pr, row.when].filter(
       part => part !== '',
     )
 
@@ -836,6 +842,110 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
     view.stopped.length === 0 &&
     recentCount === 0
 
+  const isLargePane =
+    view.groups.length > PANE_ACTIVE_SHOWN ||
+    view.waiting.length > PANE_WAITING_SHOWN ||
+    view.stopped.length > 50 ||
+    view.active.length > 50
+  const isCompactLarge =
+    isLargePane &&
+    !isEmpty &&
+    model.opened.length === 0 &&
+    model.expanded === '' &&
+    model.answer === null &&
+    !model.isLegendOpen &&
+    view.current === null &&
+    Object.keys(model.results ?? {}).length === 0
+
+  if (isCompactLarge) {
+    const { waiting, active, due, today, queued = 0 } = view.overview
+    const top = view.focus
+    const more = Math.max(0, view.waiting.length - (top?.type === 'ask' ? 1 : 0))
+    const othersLabel = view.current === null ? s.sectionActive : s.sectionOther
+    return (
+      <Box flexDirection="column">
+        <Box flexDirection="row" columnGap={2}>
+          <Text bold>{s.paneTitle}</Text>
+          {([
+            ['waiting', '●', waiting],
+            ['others', '▸', active],
+            ['due', '⚑', due],
+            ['recent', '✓', today],
+          ] as const).map(([id, glyph, n]) => (
+            <Button key={`count::${id}`} plain onPress={buttonPress(`count::${id}`, () => actions.toggleSection(id), true)}>
+              {`${glyph} ${n}`}
+            </Button>
+          ))}
+          {queued > 0 && <Text color={palette.muted}>{`◌ ${queued}`}</Text>}
+        </Box>
+        <Box flexDirection="row" columnGap={1}>
+          {top === null ? (
+            <Text color={palette.done}>{s.nothingForYou}</Text>
+          ) : top.type === 'ask' ? [
+            chip(top.item),
+            <Button key="section::waiting" plain onPress={buttonPress('section::waiting', () => actions.toggleSection('waiting'), true)}>
+              {top.item.text}
+            </Button>,
+            ...(more > 0 ? [
+              <Button key="focus::more" plain onPress={buttonPress('focus::more', () => actions.toggleSection('waiting'), true)}>
+                {s.moreWaiting(more)}
+              </Button>,
+            ] : []),
+          ] : (
+            <Button key="section::waiting" plain onPress={buttonPress('section::waiting', () => actions.toggleSection('waiting'), true)}>
+              {`${top.type === 'due' ? '⚑' : '!'} ${top.row.title}`}
+            </Button>
+          )}
+        </Box>
+        <Box flexDirection="row">
+          <Button key="section::others" plain onPress={buttonPress('section::others', () => actions.toggleSection('others'), true)}>
+            {`▸ ${othersLabel} (${view.active.length})`}
+          </Button>
+        </Box>
+        {(view.due.length > 0 || view.stopped.length > 0 || view.idle.length > 0 || recentCount > 0 || view.hidden.length > 0 || (view.older?.length ?? 0) > 0) && (
+          <Box flexDirection="row" columnGap={2}>
+            {view.stopped.length > 0 && (
+              <Button key="section::stopped" plain onPress={buttonPress('section::stopped', () => actions.toggleSection('stopped'), true)}>
+                {`▸ ${s.stoppedCount(view.stopped.length)}`}
+              </Button>
+            )}
+            {view.idle.length > 0 && (
+              <Button key="section::idle" plain onPress={buttonPress('section::idle', () => actions.toggleSection('idle'), true)}>
+                {`▸ ${s.idleCount(view.idle.length)}`}
+              </Button>
+            )}
+            {view.due.length > 0 && (
+              <Button key="section::due" plain onPress={buttonPress('section::due', () => actions.toggleSection('due'), true)}>
+                {`▸ ${s.sectionDue} (${view.due.length})`}
+              </Button>
+            )}
+            {recentCount > 0 && (
+              <Button key="section::recent" plain onPress={buttonPress('section::recent', () => actions.toggleSection('recent'), true)}>
+                {`▸ ${s.sectionRecent} (${recentCount})`}
+              </Button>
+            )}
+            {view.hidden.length > 0 && (
+              <Button key="section::hidden" plain onPress={buttonPress('section::hidden', () => actions.toggleSection('hidden'), true)}>
+                {`▸ ${s.hiddenCount(view.hidden.length)}`}
+              </Button>
+            )}
+            {(view.older?.length ?? 0) > 0 && (
+              <Button key="section::older" plain onPress={buttonPress('section::older', () => actions.toggleSection('older'), true)}>
+                {`▸ ${s.sectionOlderQuestions} (${view.older!.length})`}
+              </Button>
+            )}
+          </Box>
+        )}
+        <Box flexDirection="row" gap={2}>
+          {actions.openPage !== undefined && <Button key="page" plain onPress={buttonPress('page', actions.openPage)}>{s.boardOpenPage}</Button>}
+          <Button key="report" plain onPress={buttonPress('report', press => actions.report(press.surface))}>{s.report}</Button>
+          <Button key="notify" plain onPress={buttonPress('notify', actions.toggleNotify, true)}>{model.isNotifyOn ? s.notifyOnButton : s.notifyOffButton}</Button>
+          <Button key="legend" plain onPress={buttonPress('legend', actions.toggleLegend, true)}>{s.legend}</Button>
+        </Box>
+      </Box>
+    )
+  }
+
   return (
     <Box flexDirection="column">
       <Text bold>{s.paneTitle}</Text>
@@ -887,7 +997,15 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
       {view.current === null && view.pr !== null && <Box marginTop={1}>{prLine(view.pr)}</Box>}
 
       {view.waiting.length > 0 && fold('waiting', s.sectionWaiting, view.waiting.length, 'warn', '')}
-      {isOpen('waiting') && view.waiting.map(waitingRow)}
+      {isOpen('waiting') && (isOpen('waitingAll') ? view.waiting : view.waiting.slice(0, PANE_WAITING_SHOWN)).map(waitingRow)}
+      {isOpen('waiting') && !isOpen('waitingAll') && view.waiting.length > PANE_WAITING_SHOWN && (
+        <Box flexDirection="column" paddingLeft={1}>
+          <Button key="section::waitingAll" plain onPress={buttonPress('section::waitingAll', () => actions.toggleSection('waitingAll'), true)}>
+            {s.groupMore(view.waiting.length - PANE_WAITING_SHOWN)}
+          </Button>
+          {cardResult('section::waitingAll')}
+        </Box>
+      )}
       {(view.stoppedAsking ?? 0) > 0 && <Box flexDirection="column">
         <Button key="section::stoppedAsking" plain onPress={buttonPress('section::stoppedAsking', () => actions.toggleSection('older'), true)}>
           {`${isOpen('older') ? '▾' : '▸'} ${s.stoppedAsking(view.stoppedAsking!)}`}
@@ -975,31 +1093,50 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
           view.current === null ? s.sectionActive : s.sectionOther,
           view.active.length,
           'accent',
-          view.groups.map(group => group.project).join(s.listSep),
+          view.groups.length > PANE_ACTIVE_SHOWN ? '' : view.groups.map(group => group.project).join(s.listSep),
         )}
-      {isOpen('others') &&
-        view.groups.map(group => (
-          <Box flexDirection="column" marginTop={1} paddingLeft={1}>
-            <Box flexDirection="row">
-              <Text color={palette.project} bold wrap="truncate-end">
-                {group.isHere ? s.thisProject(group.project) : group.project}
-              </Text>
-              {spacer()}
-              <Text color={palette.muted}>{` ${group.summary}`}</Text>
-            </Box>
-            <Box flexDirection="column" paddingLeft={1}>
-              {projectRows(group.rows, group.project).map(row => taskRow(row, false))}
-            </Box>
-            {foldedCount(group.rows, group.project) > 0 && (
-              <Box flexDirection="column" paddingLeft={1}>
-                <Button key={`section::more:project:${group.project}`} plain onPress={buttonPress(`section::more:project:${group.project}`, () => actions.toggleSection(`more:project:${group.project}`), true)}>
-                  {s.groupMore(foldedCount(group.rows, group.project))}
-                </Button>
-                {cardResult(`section::more:project:${group.project}`)}
+      {isOpen('others') && (() => {
+        const capAll = view.groups.length > 1 && view.active.length > PANE_ACTIVE_SHOWN && !isOpen('othersAll')
+        let budget = capAll ? PANE_ACTIVE_SHOWN : Infinity
+        const groupsShown = view.groups.flatMap(group => {
+          if (budget <= 0) return []
+          const rows = capAll ? group.rows.slice(0, budget) : projectRows(group.rows, group.project)
+          budget -= rows.length
+          return [{ group, rows, folded: capAll ? 0 : foldedCount(group.rows, group.project) }]
+        })
+        return [
+          ...groupsShown.map(({ group, rows, folded }) => (
+            <Box flexDirection="column" marginTop={1} paddingLeft={1}>
+              <Box flexDirection="row">
+                <Text color={palette.project} bold wrap="truncate-end">
+                  {group.isHere ? s.thisProject(group.project) : group.project}
+                </Text>
+                {spacer()}
+                <Text color={palette.muted}>{` ${group.summary}`}</Text>
               </Box>
-            )}
-          </Box>
-        ))}
+              <Box flexDirection="column" paddingLeft={1}>
+                {rows.map(row => taskRow(row, false))}
+              </Box>
+              {folded > 0 && (
+                <Box flexDirection="column" paddingLeft={1}>
+                  <Button key={`section::more:project:${group.project}`} plain onPress={buttonPress(`section::more:project:${group.project}`, () => actions.toggleSection(`more:project:${group.project}`), true)}>
+                    {s.groupMore(folded)}
+                  </Button>
+                  {cardResult(`section::more:project:${group.project}`)}
+                </Box>
+              )}
+            </Box>
+          )),
+          ...(capAll ? [
+            <Box flexDirection="column" paddingLeft={1} marginTop={1}>
+              <Button key="section::othersAll" plain onPress={buttonPress('section::othersAll', () => actions.toggleSection('othersAll'), true)}>
+                {s.groupMore(view.active.length - PANE_ACTIVE_SHOWN)}
+              </Button>
+              {cardResult('section::othersAll')}
+            </Box>,
+          ] : []),
+        ]
+      })()}
 
       {recentCount > 0 && fold('recent', s.sectionRecent, recentCount, 'done', '')}
       {isOpen('recent') && (
