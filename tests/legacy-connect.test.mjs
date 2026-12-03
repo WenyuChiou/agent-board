@@ -1936,8 +1936,6 @@ const recordKey = file => {
 // provjobd.exe opens the program file of each process that starts and still held the node.exe under node-c after that process
 // had ended, so the fixture's rmSync failed with EPERM (#2127, run 47011467715). after() removes the set; if the last test
 // ran one of them a moment before, the hold can make that fail too, and the folder is left for the runner's own cleanup.
-// [TEMP #2127] Each nodeCopy test runs 16 times to show the fix on Windows; reverted before Ready.
-const repeatTest = (title, ...rest) => { for (let run = 0; run <= 15; run += 1) test(title + (run ? ` [TEMP repeat ${run}]` : ''), ...rest) }
 let nodeRoot
 const nodePrograms = new Set()
 after(() => {
@@ -2045,7 +2043,7 @@ test('a person\'s hook that names our worker path keeps the worker files on remo
   assert.ok(result.problems.some(one => one.key.startsWith('boardRetained:')))
 }))
 
-repeatTest('a removal keeps both files when the old hooks sit under a path with an apostrophe and the record is lost', () => fixture(async f => {
+test('a removal keeps both files when the old hooks sit under a path with an apostrophe and the record is lost', () => fixture(async f => {
   // A POSIX shell quotes an apostrophe as '\'' so the worker's path never appears in the command as one piece.
   const progress = join(f.home, 'it\'s-data', 'progress.md')
   f.run(f.request('connect', { progress }))
@@ -2059,7 +2057,7 @@ repeatTest('a removal keeps both files when the old hooks sit under a path with 
   assert.ok(result.problems.some(one => one.key.startsWith('boardRetained:')), 'the retained board is named')
 }))
 
-repeatTest('the same Codex home under another spelling reuses its record', () => fixture(async f => {
+test('the same Codex home under another spelling reuses its record', () => fixture(async f => {
   const home = join(f.home, '.codex')
   // A link where there are links; on Windows the same folder in capitals.
   let alias = home.toUpperCase()
@@ -2223,7 +2221,7 @@ test('a Codex home whose folder cannot be read keeps its own entry and the files
   assert.equal(workersOf(configA).length, 4, 'its hooks still run the worker')
 }))
 
-repeatTest('a recorded worker copied under another Codex event by hand is still taken out after a reconnect with another Node and a removal with a third (#2120)', () => fixture(async f => {
+test('a recorded worker copied under another Codex event by hand is still taken out after a reconnect with another Node and a removal with a third (#2120)', () => fixture(async f => {
   f.run(f.request('connect'))
   const config = JSON.parse(readFileSync(f.config, 'utf8'))
   const copied = workersOf(f.config)[0]
@@ -2269,7 +2267,7 @@ test('a removal of a malformed hooks.json with recorded workers says Codex faile
   assert.ok(existsSync(join(folder, 'progress-hook.mjs')) && existsSync(join(folder, 'agent-board.mjs')), 'both files stay')
 }))
 
-repeatTest('failed connects never forget installed workers', lockSkip, () => fixture(async f => {
+test('failed connects never forget installed workers', lockSkip, () => fixture(async f => {
   f.run(f.request('connect'))
   const installed = workersOf(f.config)
   assert.equal(installed.length, 4)
