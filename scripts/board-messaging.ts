@@ -416,12 +416,19 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
         messageFields(body, ['agent', 'session', 'text', 'id', 'from', 'folderDigest', 'crossProject'])
         const agent = messageId(body.agent), session = messageId(body.session)
         if (body.crossProject !== undefined && typeof body.crossProject !== 'boolean') throw new Error('INVALID_CROSS_PROJECT')
-        const live = [...connections.values()].filter(one => one.agent === agent && one.session === session && one.expires > now)
+        const live = offered().filter(one => one.agent === agent && one.session === session && one.expires > now)
         const mailbox = state.mailboxes?.find(one => one.agent === agent && one.session === session)
         const named = peerSender(body.from)
         const target = live.length > 1 ? { ...live[0]!, contested: true } : live[0] ?? mailbox
         const existing = state.messages.find(one => one.id === body.id)
         if (existing && existing.to !== address(agent, session)) throw new Error('ID_CONFLICT')
+        // A closed Codex terminal window's resume connection takes an agent's message only when the card would send it (#2037):
+        // the same decision the board's own send makes, so a row at work, or ended another way, is refused here too. Other
+        // connections keep their own rules.
+        if (!existing && target !== undefined && 'surface' in target && target.agent === 'codex' && target.surface === SURFACE_IDS.codexCli) {
+          const decision = sendDecision(target.id, offered(), state.mailboxes ?? [], gate?.stateOfSession ?? (() => undefined), gate?.routes ?? [], now)
+          if (!decision.canSend) throw Object.assign(new Error(decision.reason === 'CONTESTED' ? 'CONTESTED' : decision.reason === 'OFFLINE' || decision.reason === 'NO_TARGET' ? 'OFFLINE' : 'NO_RECORDED_ROUTE'), { decision })
+        }
         // Nothing here proves who a sender is: every caller holds the same token, so `from` is a claim. A name is kept only where main
         // kept it (#1776): to an MCP mailbox whose own folder digest the caller names, with no live connection to the session and no
         // `crossProject`. A digest taken from a report may let the message in, never a name.
