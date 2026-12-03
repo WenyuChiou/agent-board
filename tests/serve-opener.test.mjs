@@ -407,6 +407,8 @@ const STAND_IN_BOARD = {
   drop: "for (const one of process._getActiveHandles()) if (one && typeof one.destroy === 'function' && typeof one.remotePort === 'number') one.destroy(); done(true)",
   // The window opens and loads its link, as a real one does.
   opens: "fetch(String(target).split('#')[0]).then(res => res.text()).catch(() => {}).finally(() => done(true))",
+  // The launcher says no: no window.
+  refuses: 'done(false)',
 }
 const standInBoard = (root, board, { isOlderPage = false } = {}) => {
   const progress = join(root, 'progress.md')
@@ -923,7 +925,7 @@ const pageOn = async (link, id) => {
     assert.ok(isWaiting, 'the page waits on the board')
     return { fronts, stop: async () => { isStopped = true; abort?.abort(); await loop } }
   }
-  return { ask, hold }
+  return { ask, hold, session }
 }
 
 const pause = ms => new Promise(done => setTimeout(done, ms))
@@ -1253,5 +1255,104 @@ test('a second run during a launch starts no second window', async () => {
     assert.deepEqual(board.launches().map(one => one.who), ['board'])
   } finally {
     await stopBoard(cliRoot, board.script, env)
+  }
+})
+
+// Rows 2, 3 and 9 again, each against a run that does what this change adds, so a run that must
+// not do it is told apart from a board that cannot (the existing tests above stay as guards).
+
+test('a run that opens nothing prints no Opening line and brings nothing forward', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'board-opens-nothing-'))
+  const front = frontStandIn(root)
+  const env = isolatedEnv(root, front.env)
+  const asTerminal = ttyPreload(root)
+  const { board, page } = await boardWithPage(root, env, 'page-opens-nothing')
+  try {
+    const held = await page.hold(false)
+    // On a terminal, a run that may open a window says so first and brings the open page forward.
+    const may = await runAsking(board.script, ['--html'], env, asTerminal)
+    assert.equal(may.status, 0, may.stderr)
+    assert.equal(may.stdout.split('\n')[0], EN.boardPageOpening, may.stdout)
+    const fronted = process.platform === 'win32' ? 1 : 0
+    for (let tries = 0; tries < 100 && front.marks().length < fronted; tries++) await pause(50)
+    assert.equal(front.marks().length, fronted, 'the open page was brought forward (Windows only)')
+    // The same terminal and the same open page, with runs that open nothing.
+    const runs = [['--html', '--no-open'], ['--html', 'over SSH'], ['--status'], ['--json'], ['--print']]
+    for (const flags of runs) {
+      const isSsh = flags[1] === 'over SSH'
+      const result = await runAsking(board.script, isSsh ? ['--html'] : flags, isSsh ? { ...env, SSH_CONNECTION: '192.0.2.10 50000 192.0.2.20 22' } : env, asTerminal)
+      assert.equal(result.status, 0, `${flags.join(' ')}: ${result.stderr}`)
+      assert.doesNotMatch(result.stdout, /Opening Agent Board/, flags.join(' '))
+    }
+    await held.stop()
+    const stopped = runBoard(board.script, ['--stop'], env, asTerminal)
+    assert.equal(stopped.status, 0, stopped.stderr)
+    assert.doesNotMatch(stopped.stdout, /Opening Agent Board/, '--stop')
+    assert.equal(front.marks().length, fronted, 'none of them brought a window forward')
+    assert.deepEqual(board.launches(), [], 'none of them started a window')
+  } finally {
+    await stopBoard(root, board.script, env)
+  }
+})
+
+test('inside an agent stdout keeps one bare address and no Opening line, which a terminal run prints first', async () => {
+  // The real launchers, in a test process: they open no window, so the run ends with the bare
+  // address an agent shows (#959). Inside an agent (CLAUDECODE), with no flag.
+  const root = mkdtempSync(join(tmpdir(), 'board-agent-bare-'))
+  const env = isolatedEnv(root, { CLAUDECODE: '1' })
+  const progress = join(root, 'progress.md')
+  const script = join(root, 'agent-board.mjs')
+  writeFileSync(progress, '# Progress\n## Demo\n### Synthetic task\n- [ ] Task 1\n')
+  writeFileSync(script, `globalThis.AGENT_BOARD = ${JSON.stringify({ path: progress, lang: 'en' })}\n${BOARD_SCRIPT}`)
+  try {
+    const piped = runBoard(script, [], env)
+    assert.equal(piped.status, 0, piped.stderr)
+    const { link } = readPrintedLink(piped, { wordings: [EN.boardPageLink] })
+    assert.equal(piped.stdout.trim(), link, 'one bare address, nothing before it')
+    const onTerminal = runBoard(script, [], env, ttyPreload(root))
+    assert.equal(onTerminal.status, 0, onTerminal.stderr)
+    const lines = onTerminal.stdout.split('\n').filter(Boolean)
+    assert.equal(lines[0], EN.boardPageOpening, onTerminal.stdout)
+    assert.equal(lines.length, 2, onTerminal.stdout)
+    assert.equal(lines[1], readPrintedLink(onTerminal, { wordings: [EN.boardPageLink] }).link, 'the address stays the last line')
+  } finally {
+    await stopBoard(root, script, env)
+  }
+})
+
+test('a hidden page that cannot answer approvals has the board open one keyed page, and stays counted as open', async () => {
+  // The board's launcher says no, so what the run says shows how it counted the hidden page.
+  const root = mkdtempSync(join(tmpdir(), 'board-hidden-unkeyed-'))
+  const front = frontStandIn(root)
+  // The limit for a page in sight is cut to 300 ms, so the page's load, 500 ms back, counts for
+  // nothing by itself.
+  const env = isolatedEnv(root, { ...front.env, AGENT_BOARD_PAGE_OPEN_MS: '300' })
+  const board = standInBoard(root, 'refuses')
+  try {
+    const started = runBoard(board.script, ['--html', '--no-open'], env)
+    assert.equal(started.status, 0, started.stderr)
+    const link = readPrintedLink(started, { wordings: [EN.boardPageLink] }).link
+    const page = await pageOn(link, 'page-hidden-unkeyed')
+    // The page holds no approval secret and presses the switch: the board wants a keyed page.
+    const origin = new URL(link).origin
+    const pressed = await fetch(new URL('/api/approvals/switch', origin), { method: 'POST', headers: { 'x-board-token': page.session, origin, 'x-board-page': 'page-hidden-unkeyed', 'content-type': 'application/json' }, body: JSON.stringify({ enabled: false }) })
+    assert.equal(pressed.status, 403)
+    assert.equal((await pressed.json()).note, EN.approvalSwitchNoSecret)
+    await pause(500)
+    const held = await page.hold(false)
+    const result = await runAsking(board.script, ['--html'], env)
+    await held.stop()
+    assert.equal(result.status, 0, result.stderr)
+    // One launch, by the board, of a page with a one-time key; none by the command.
+    const launches = board.launches()
+    assert.deepEqual(launches.map(one => one.who), ['board'])
+    assert.match(launches[0].target, /#k=[\w-]+$/, 'the board opened a keyed page')
+    // The hidden page still counts as open: no "No browser found", and it was not brought forward,
+    // since a page that can answer approvals is what is wanted.
+    const printed = readPrintedLink(result, { wordings: [EN.boardPageAlreadyOpenLink] }).link
+    assert.equal(result.stdout.trim(), EN.boardPageAlreadyOpenLink(printed))
+    assert.deepEqual(front.marks(), [])
+  } finally {
+    await stopBoard(root, board.script, env)
   }
 })
