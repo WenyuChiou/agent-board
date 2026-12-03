@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { parseProgress } from '../hooks/parse.ts'
@@ -51,6 +52,7 @@ describe('life-cycle kit', { concurrency: true }, () => {
       const installed = readFileSync(board, 'utf8')
       assert.ok(isBoardOf(installed, '0.25.1'), 'the board is the one released as 0.25.1')
       assert.ok(!isBoardOf(installed, '0.25.0'))
+      assert.equal(JSON.parse(readFileSync(join(dirname(board), 'install-codex.json'), 'utf8')).version, '0.25.1')
     } finally { await world.close() }
     // A checkout without the release's tag fails by name; it is not skipped.
     await assert.rejects(home0251({ version: '0.0.0' }), /The tag agent-board--v0\.0\.0 is not here/)
