@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, watch, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
@@ -51,16 +51,11 @@ const asyncFixture = async fn => {
   finally { f.cleanup() }
 }
 
-let packedPaths
+// The installed package's files: package.json and the files it lists. tests/npm-package.test.mjs checks that `npm pack`
+// publishes exactly these, so this test does not start npm itself (#2188: on a loaded Windows runner `npm pack` through
+// cmd.exe ran past a minute before the launcher was ever started).
+const packedPaths = ['package.json', ...manifest.files]
 const packed = f => {
-  if (!packedPaths) {
-    const out = spawnSync('npm pack --dry-run --json --ignore-scripts', {
-      cwd: repo, env: f.env, encoding: 'utf8', windowsHide: true, timeout: 60000, shell: true,
-    })
-    assert.ifError(out.error)
-    assert.equal(out.status, 0, out.stderr)
-    packedPaths = JSON.parse(out.stdout)[0].files.map(file => file.path)
-  }
   const pkg = join(f.box, 'package')
   for (const rel of packedPaths) {
     const dest = join(pkg, rel)
@@ -229,20 +224,41 @@ test('launcher waits for a slow 0-byte address record after claim backoff and re
   })
 })
 
+// waitForPublishedRecord reads `performance.now` and `setTimeout` at each call, so these cases run it on a clock that
+// moves only when it sleeps: what they check is how long it waits by its own clock, which a loaded runner cannot stretch
+// (#2188: one 20 ms sleep took over a second on a loaded Windows runner, and a 120 ms wait read as 1455 ms).
+const onFakeClock = async run => {
+  const real = { now: performance.now, setTimeout: globalThis.setTimeout }
+  let now = 1_000
+  const sleeps = []
+  performance.now = () => now
+  globalThis.setTimeout = (done, ms = 0) => {
+    sleeps.push(ms)
+    now += ms
+    return real.setTimeout.call(globalThis, done, 0)
+  }
+  try { return await run({ started: now, elapsed: () => now - 1_000, sleeps }) }
+  finally {
+    performance.now = real.now
+    globalThis.setTimeout = real.setTimeout
+  }
+}
+
 test('launcher retries immediately after claim backoff when no address record exists', async () => {
   const { waitForPublishedRecord } = await import('../scripts/backoff-publish.ts')
   await asyncFixture(async f => {
     const missing = join(f.tmp, 'missing-record.json')
     let calls = 0
-    const started = performance.now()
-    const found = await waitForPublishedRecord(missing, async () => {
-      calls++
-      return null
-    }, started + 5000, 500, 20)
-    const elapsed = performance.now() - started
-    assert.equal(found, null)
-    assert.equal(calls, 1)
-    assert.ok(elapsed < 200, `expected immediate return, took ${elapsed} ms`)
+    await onFakeClock(async ({ started, elapsed, sleeps }) => {
+      const found = await waitForPublishedRecord(missing, async () => {
+        calls++
+        return null
+      }, started + 5000, 500, 20)
+      assert.equal(found, null)
+      assert.equal(calls, 1)
+      assert.deepEqual(sleeps, [], `expected immediate return, slept ${JSON.stringify(sleeps)}`)
+      assert.equal(elapsed(), 0)
+    })
   })
 })
 
@@ -252,15 +268,17 @@ test('launcher stops waiting after claim backoff when a 0-byte address record st
     const empty = join(f.tmp, 'empty-record.json')
     writeFileSync(empty, '')
     let calls = 0
-    const started = performance.now()
-    const found = await waitForPublishedRecord(empty, async () => {
-      calls++
-      return null
-    }, started + 5000, 120, 20)
-    const elapsed = performance.now() - started
-    assert.equal(found, null)
-    assert.equal(calls, 0)
-    assert.ok(elapsed >= 90 && elapsed < 1000, `expected bounded publish wait near 120 ms, took ${elapsed} ms`)
+    await onFakeClock(async ({ started, elapsed, sleeps }) => {
+      const found = await waitForPublishedRecord(empty, async () => {
+        calls++
+        return null
+      }, started + 5000, 120, 20)
+      assert.equal(found, null)
+      assert.equal(calls, 0)
+      // It sleeps in 20 ms steps until the 120 ms publish window is over, and stops there, far before the 5 s deadline.
+      assert.ok(sleeps.every(ms => ms === 20), JSON.stringify(sleeps))
+      assert.equal(elapsed(), 120, `expected the publish wait to stop at 120 ms, waited ${elapsed()} ms`)
+    })
   })
 })
 
@@ -270,14 +288,15 @@ test('launcher retries immediately after claim backoff when a non-empty corrupt 
     const corrupt = join(f.tmp, 'corrupt-record.json')
     writeFileSync(corrupt, '{broken')
     let calls = 0
-    const started = performance.now()
-    const found = await waitForPublishedRecord(corrupt, async () => {
-      calls++
-      return null
-    }, started + 5000, 500, 20)
-    const elapsed = performance.now() - started
-    assert.equal(found, null)
-    assert.equal(calls, 1)
-    assert.ok(elapsed < 200, `expected immediate return, took ${elapsed} ms`)
+    await onFakeClock(async ({ started, elapsed, sleeps }) => {
+      const found = await waitForPublishedRecord(corrupt, async () => {
+        calls++
+        return null
+      }, started + 5000, 500, 20)
+      assert.equal(found, null)
+      assert.equal(calls, 1)
+      assert.deepEqual(sleeps, [], `expected immediate return, slept ${JSON.stringify(sleeps)}`)
+      assert.equal(elapsed(), 0)
+    })
   })
 })
