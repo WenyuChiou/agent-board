@@ -156,6 +156,8 @@ export type ProgressTask = {
   due: string | null
   // A hand-kept task's trailer `<!-- session=<id> -->`: the block that wrote it (#1866).
   writer?: string
+  // The trailer's `agent=<name>`, lower case, when it has one (#2142).
+  writerAgent?: string
 }
 
 export type ProgressProject = { name: string; tasks: ProgressTask[] }

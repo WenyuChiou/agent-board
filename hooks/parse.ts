@@ -40,8 +40,9 @@ export const QUESTION = /^<!--\s*question=([a-f0-9]{64}:[1-9]\d*)\s*-->\s*$/
 export const NATIVE = /^<!--\s*native=(\S*)(?:\s+options=(.*?))?\s*-->\s*$/
 export const OPTIONS = /^<!--\s*options=(.*?)\s*-->\s*$/
 // `### title <!-- session=<id> -->`: the block (its `session=`) of the AI that wrote this hand-kept task (#1866).
-// Only a plain id is kept, the shape `RESUME` takes; any other comment on the line is ordinary text.
-const WRITER = /<!--\s*session=([0-9a-zA-Z][0-9a-zA-Z_-]{5,63})\s*-->\s*$/
+// Only a plain id is kept, the shape `RESUME` takes; any other comment on the line is ordinary text. A newer trailer
+// also names the AI, `<!-- session=<id> agent=<name> -->` (#2142), so the task keeps its AI once the block is archived.
+const WRITER = /<!--\s*session=([0-9a-zA-Z][0-9a-zA-Z_-]{5,63})(?:\s+agent=([0-9a-zA-Z][0-9a-zA-Z_-]{0,31}))?\s*-->\s*$/
 const NATIVE_AGENTS: readonly string[] = ['claude', 'codex']
 
 // One list of choices, kept whole or refused whole (null). A character is a Unicode code point, as
@@ -368,8 +369,10 @@ export const parseProgress = (markdown: string): ProgressProject[] => {
 
     const taskMatch = TASK.exec(line)
     if (taskMatch?.[1] !== undefined) {
-      const writer = pendingAuto === null && openSession === null ? WRITER.exec(raw)?.[1] : undefined
-      task = { title: taskMatch[1], line: lineIndex, notes: [], steps: [], auto: pendingAuto, due: null, ...(writer === undefined ? {} : { writer }) }
+      const trailer = pendingAuto === null && openSession === null ? WRITER.exec(raw) : null
+      const writer = trailer?.[1]
+      const writerAgent = trailer?.[2]?.toLowerCase()
+      task = { title: taskMatch[1], line: lineIndex, notes: [], steps: [], auto: pendingAuto, due: null, ...(writer === undefined ? {} : { writer }), ...(writerAgent === undefined ? {} : { writerAgent }) }
       pendingAuto = null
       ensureProject().tasks.push(task)
       return
