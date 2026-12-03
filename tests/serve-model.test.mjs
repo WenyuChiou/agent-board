@@ -87,6 +87,11 @@ describe('the board page on the huge preset (#2143)', () => {
     assert.equal(item.status, 200)
     assert.equal(occurrences(item.body, probe()), 1)
     assert.equal(item.json().item.context, notes)
+    // A search asks for every note the list cut in one request, each once, by its fingerprint.
+    const notesCut = await server.get('/api/item?notes=cut')
+    assert.equal(notesCut.status, 200)
+    assert.equal(occurrences(notesCut.body, probe()), 1)
+    assert.equal(notesCut.json().notes[cut[0].contextFp], notes)
     // A key no item has is not found.
     assert.equal((await server.get('/api/item?key=row%3Anowhere')).status, 404)
     // The next answer is the same list: the fingerprint does not change while the notes do not.

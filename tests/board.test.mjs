@@ -15961,6 +15961,44 @@ test('a search finds a word past the line the list sends of a task\'s notes (#21
   } finally { await board.close() }
 })
 
+test('a search\'s notes that load under a held press draw the board only once the press ends (#2143)', async () => {
+  const { board, dom } = await cutNotesPage()
+  try {
+    const rowOf = () => pressWalk(dom.node('board')).find(node => node.tag === 'li' && String(node.getAttribute?.('data-k') ?? '').includes('Other synthetic work'))
+    assert.ok(rowOf())
+    const held = rowOf()
+    dom.pointer('pointerdown', { pointerId: 1 })
+    const search = dom.node('side-search')
+    search.value = 'quokka'
+    search.events.input()
+    await dom.settle()
+    // The notes are in, but the row under the press is still the one drawn.
+    assert.equal(rowOf(), held)
+    dom.pointer('pointermove', { pointerId: 1, buttons: 0 })
+    await dom.settle()
+    const shown = shownWords(dom.node('board'))
+    assert.ok(shown.includes('Review the plan') && !shown.includes('Other synthetic work'), shown)
+  } finally { await board.close() }
+})
+
+test('notes the person opened are searched at once, with no second request (#2143)', async () => {
+  const { board, dom, clipOf, items } = await cutNotesPage()
+  try {
+    const clip = clipOf()
+    clip.open = true
+    clip.events.toggle()
+    await dom.settle()
+    assert.equal(items().length, 1)
+    const search = dom.node('side-search')
+    search.value = 'quokka'
+    search.events.input()
+    await dom.settle()
+    const shown = shownWords(dom.node('board'))
+    assert.ok(shown.includes('Review the plan') && !shown.includes('Other synthetic work'), shown)
+    assert.equal(items().length, 1)
+  } finally { await board.close() }
+})
+
 test('closing a clipped step or step fold right before a redraw stays closed and ignores its stale toggle (#1456)', async () => {
   const step = 'Review the complete synthetic rollout plan'
   const note = 'Detailed note repeated '.repeat(8).trim()

@@ -1043,6 +1043,17 @@ export const listModel = (model: ServeModel): ServeModel => {
   return list
 }
 
+// Every note the list cuts, by its fingerprint, for a search on the page (/api/item?notes=cut): one build of the board
+// answers them all, where one request per item would build it again for each.
+export const cutNotes = (model: ServeModel): Record<string, string> => {
+  const notes: Record<string, string> = {}
+  for (const item of modelItems(model)) {
+    const context = typeof item.context === 'string' ? item.context : ''
+    if (context !== '' && clipLine(context, LIST_ROOM).line !== context) notes[textFp(context)] = context
+  }
+  return notes
+}
+
 // One item of the model by its key, whole, for /api/item: null when no item has that key.
 export const itemOf = (model: ServeModel, key: string): Record<string, unknown> | null =>
   modelItems(model).find(one => one.key === key) ?? null
@@ -1847,7 +1858,13 @@ const PAGE_SCRIPT = String.raw`
   // A lost-results rebuild skipped under a press waits here until the hold ends (#1473). The flush keeps the
   // copy focus like the other rebuild paths, so a selected copy field survives it.
   var lostResultsStale = false;
-  function drawLostResultsIfStale() { if (!isHeld() && lostResultsStale) { lostResultsStale = false; keepCopyFocus(drawLostResults); } }
+  // A search's redraw once its notes loaded (#2143) waits for the hold to end the same way.
+  var searchStale = false;
+  function drawLostResultsIfStale() {
+    if (isHeld()) return;
+    if (searchStale) { searchStale = false; if (pg.model) keepCopyFocus(function () { draw(pg.model); }); }
+    if (lostResultsStale) { lostResultsStale = false; keepCopyFocus(drawLostResults); }
+  }
   function pointerReleased(event) {
     var id = String(event && event.pointerId);
     var press = heldPointers[id];
@@ -2667,6 +2684,7 @@ const PAGE_SCRIPT = String.raw`
       var text = data && data.ok && data.item && typeof data.item.context === 'string' ? data.item.context : '';
       if (!text) throw new Error('no notes');
       contexts[fp] = { text: text };
+      contextsLoaded += 1;
       return text;
     });
     contexts[fp] = { pending: pending };
@@ -2697,19 +2715,39 @@ const PAGE_SCRIPT = String.raw`
     load();
     return box;
   }
-  // A search reads the whole notes (#2143): while one is typed, the notes the list cut are loaded, and the board is
-  // drawn again once they are in.
+  // A search reads the whole notes (#2143): while one is typed, the notes the list cut come in one request, and the
+  // board is drawn again once they are in, or once the hold on a button ends. Notes that loaded since the board was last
+  // drawn (one the person opened) are searched too: the board is drawn again for them.
+  var contextsLoaded = 0;
+  var contextsDrawn = 0;
+  var searchLoad = null;
+  function drawForSearch() {
+    if (isHeld()) { searchStale = true; return; }
+    if (pg.model) keepCopyFocus(function () { draw(pg.model); });
+  }
+  function searchTyped() {
+    if (pg.query.trim() && contextsDrawn !== contextsLoaded) drawForSearch();
+    else layout();
+    loadSearchContexts();
+  }
   function loadSearchContexts() {
-    if (!pg.query.trim()) return;
-    var asked = Object.create(null);
-    var loads = [];
-    Object.keys(pg.sources).forEach(function (key) {
+    if (!pg.query.trim() || searchLoad) return;
+    var isMissing = Object.keys(pg.sources).some(function (key) {
       var one = pg.sources[key];
-      if (!one || one.context || !one.isContextCut || !one.contextFp || contexts[one.contextFp] || asked[one.contextFp]) return;
-      asked[one.contextFp] = true;
-      loads.push(loadContext(one).then(function () { return true; }, function () { return false; }));
+      return one && !one.context && one.isContextCut && one.contextFp && !(contexts[one.contextFp] && contexts[one.contextFp].text);
     });
-    if (loads.length) Promise.all(loads).then(function (done) { if (done.indexOf(true) !== -1 && pg.model) draw(pg.model); });
+    if (!isMissing) return;
+    searchLoad = call('/api/item?notes=cut', undefined, undefined, false, true).then(function (data) {
+      searchLoad = null;
+      var notes = data && data.ok && data.notes || {};
+      var count = 0;
+      Object.keys(notes).forEach(function (fp) {
+        if (typeof notes[fp] !== 'string' || contexts[fp] && contexts[fp].text) return;
+        contexts[fp] = { text: notes[fp] };
+        count += 1;
+      });
+      if (count) { contextsLoaded += 1; drawForSearch(); }
+    }, function () { searchLoad = null; });
   }
   function agentMark(agent, label) {
     var first = String(agent || '').toLowerCase().split(/\s+/)[0];
@@ -5086,6 +5124,7 @@ const PAGE_SCRIPT = String.raw`
     view.agents.forEach(function (agent) { if (pg.ids.indexOf(agent.agent) === -1) pg.ids.push(agent.agent); });
     pg.sources = {};
     [].concat(model.asks || [], model.reminder || [], model.older || [], model.idle || [], model.stopped || [], (model.groups || []).flatMap(function (group) { return group.rows; }), model.turns || [], model.recent || [], model.finished || []).forEach(function (item) { if (item.key) pg.sources[item.key] = Object.assign({}, pg.sources[item.key], item); });
+    contextsDrawn = contextsLoaded;
     loadSearchContexts();
     var questionKeys = Object.create(null);
     (model.asks || []).forEach(function (ask) { questionKeys[ask.key] = true; });
@@ -5444,8 +5483,7 @@ const PAGE_SCRIPT = String.raw`
   if (sideSearchInput && typeof sideSearchInput.addEventListener === 'function') {
     sideSearchInput.addEventListener('input', function () {
       pg.query = sideSearchInput.value || '';
-      layout();
-      loadSearchContexts();
+      searchTyped();
     });
     sideSearchInput.addEventListener('keydown', function (e) {
       if (e.key !== 'Escape') return;

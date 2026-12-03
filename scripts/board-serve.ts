@@ -22,7 +22,7 @@ import type { ReceiverRoutes } from '../hooks/messaging'
 import { SURFACE_IDS, address, agentOf, isRecordedRoute } from '../hooks/messaging'
 import type { SendDecision } from '../hooks/messaging'
 import { RECEIVER_ROUTES } from '../hooks/receiver-routes'
-import { cardSendKey, handledOnly, isSame, itemOf, lanAddress, listModel, localHosts, pagePolicy, replyText, requestProblem, routeText, sendKey, sendPlan, serveAction, serveModel, servePage, sessionState, worktreeRepoName } from '../hooks/serve'
+import { cardSendKey, cutNotes, handledOnly, isSame, itemOf, lanAddress, listModel, localHosts, pagePolicy, replyText, requestProblem, routeText, sendKey, sendPlan, serveAction, serveModel, servePage, sessionState, worktreeRepoName } from '../hooks/serve'
 import type { AgentTarget, View } from '../hooks/view'
 import { RELEASED } from '../hooks/released'
 import { checkLiveResumeRecord, isFolder, runSendPlan } from './background-resume'
@@ -1133,7 +1133,10 @@ export const startServer = (o: ServeOptions): void => {
           const view = o.view(true)
           const state = messaging.snapshot(now, o.reports?.(false))
           const group = { now, repoOf, versions: { board: boardVersion, package: packageVersion }, unreadable: view.unreadable ?? [], ...(olderScript === undefined ? {} : { olderScript }) }
-          const item = itemOf(serveModel(view, o.pending(false), o.s, sending, isLan, isLan ? handledOnly(state) : state, o.allowResume, group, o.routes), url.searchParams.get('key') ?? '')
+          const model = serveModel(view, o.pending(false), o.s, sending, isLan, isLan ? handledOnly(state) : state, o.allowResume, group, o.routes)
+          // A search asks for every note the list cut, at once.
+          if (url.searchParams.get('notes') === 'cut') return json(res, 200, { notes: cutNotes(model) })
+          const item = itemOf(model, url.searchParams.get('key') ?? '')
           return item === null ? json(res, 404, {}) : json(res, 200, { item })
         } catch (error) {
           const note = o.failure(error, isLan)
