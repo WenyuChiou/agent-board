@@ -1064,7 +1064,9 @@ test('codex-cli-ended: the CLI and agent send view match the card for an ended r
   assert.deepEqual([decision.canSend, decision.line, decision.state], [true, 'reopen', 'ended'])
   const row = rowOf(modelOf(f.world, { connections }))
   assert.deepEqual([row.canSend, row.line], [decision.canSend, decision.line])
-  f.send(conn, 'AB-END-VIEW', t)
+  // The send's own receipt, which the page's press note is read from, says the turn runs in the background too.
+  const receipt = f.send(conn, 'AB-END-VIEW', t)
+  assert.ok(messageStatus(receipt, t, EN).line.includes(EN.statusWhenBackground), messageStatus(receipt, t, EN).line)
   const sent = f.of('AB-END-VIEW', t)
   assert.deepEqual([sent.status, sent.line, sent.isCliResume], ['queued', 'reopen', true])
   // An agent's send reaches the same connection; with none, as for a row that is no candidate, it is refused.
