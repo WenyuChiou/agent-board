@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
-import { registerHooks } from 'node:module'
+import { createRequire, registerHooks, syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { describe, test } from 'node:test'
@@ -1548,6 +1548,58 @@ test('agy long hold: a write-ahead log that went or shrank reads as agy folding 
   assert.equal(delivery.isWalFold('10:1|50:2', '10:1|50:9'), false)
   assert.equal(delivery.isWalFold('10:1|', '60:3|5:6'), false)
   assert.equal(delivery.isWalFold('10:1|50:2', null), false)
+})
+
+test('agy long hold takes the mark after a write-ahead-log fold as its baseline only once a second read agrees, so a fold between the database and log reads does not end the hold', async () => {
+  const meta = await importTs('../scripts/antigravity-meta.ts')
+  const fs = createRequire(import.meta.url)('node:fs')
+  const home = mkdtempSync(join(tmpdir(), 'agy-fold-race-'))
+  const conversations = join(home, '.gemini', 'antigravity-cli', 'conversations')
+  const id = 'synthetic-fold-race'
+  const db = join(conversations, `${id}.db`)
+  const wal = join(conversations, `${id}.db-wal`)
+  const read = () => meta.antigravityConversationMark(undefined, home, id)
+  const realLstat = fs.lstatSync
+  try {
+    mkdirSync(conversations, { recursive: true })
+    writeFileSync(db, 'd'.repeat(4096))
+    writeFileSync(wal, 'w'.repeat(8192))
+    const before = read()
+    // agy folds the log into the database between the mark's two file reads: the database is read before the fold, the log after it.
+    let hasFolded = false
+    fs.lstatSync = (path, ...rest) => {
+      if (!hasFolded && String(path).endsWith('.db-wal')) {
+        hasFolded = true
+        writeFileSync(db, 'd'.repeat(12288))
+        rmSync(wal)
+      }
+      return realLstat(path, ...rest)
+    }
+    syncBuiltinESMExports()
+    let straddled
+    try { straddled = read() } finally {
+      fs.lstatSync = realLstat
+      syncBuiltinESMExports()
+    }
+    assert.ok(hasFolded, 'the fold ran between the two reads')
+    assert.equal(straddled, `${before.split('|')[0]}|`, 'the mark pairs the database from before the fold with no log')
+    // The look that read across the fold: not taken, and it keeps the mark from before the fold, since a second read disagrees.
+    const first = delivery.markLook(before, straddled, true, read)
+    assert.deepEqual(first, { isTaken: false, mark: before })
+    // The next look reads the folded files whole, a second read agrees, and that becomes the baseline; then nothing changes.
+    const folded = read()
+    assert.notEqual(folded, straddled)
+    assert.deepEqual(delivery.markLook(first.mark, folded, true, read), { isTaken: false, mark: folded })
+    assert.deepEqual(delivery.markLook(folded, read(), true, read), { isTaken: false, mark: folded })
+    // A change that is not a fold still takes the turn, and the 30 s hold still ends on a fold.
+    writeFileSync(wal, 'w'.repeat(512))
+    assert.deepEqual(delivery.markLook(folded, read(), true, read), { isTaken: true, mark: folded })
+    assert.equal(delivery.markLook(before, folded, false, read).isTaken, true)
+  } finally {
+    fs.lstatSync = realLstat
+    syncBuiltinESMExports()
+    rmSync(home, { recursive: true, force: true })
+  }
 })
 
 test("agy StopHold watches on after agy folds the conversation's write-ahead log into its database, and hands over a later answer", () => fixture('antigravity-cli', async f => {
