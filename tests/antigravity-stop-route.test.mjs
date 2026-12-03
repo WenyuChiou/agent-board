@@ -1023,12 +1023,13 @@ const waitFor = async (check, ms = 6000) => {
 
 // The env for f.spawnAsync that makes one agy write land between two of the hook's own file reads, once the test writes the
 // trigger file (tests/helpers/agy-fs-race.mjs, #2171).
-const fsRace = (f, mode, line = '') => ({
+const fsRace = (f, mode) => ({
   NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import="${new URL('./helpers/agy-fs-race.mjs', import.meta.url).href}"`.trim(),
   AGENT_BOARD_TEST_FS_RACE: mode,
   AGENT_BOARD_TEST_FS_RACE_TRIGGER: join(f.home, 'fs-race.trigger'),
-  AGENT_BOARD_TEST_FS_RACE_LINE: line,
 })
+// agy's Esc line for this conversation, in agy's own form.
+const escLine = `I1130 00:00:01.000000    1 conversation_manager.go:2194] Cancelling in-progress response for conversation ${session}`
 
 test('agy hold stops and claims nothing once the person stops the turn, so a later answer waits for the next turn', () => fixture('antigravity-cli', async f => {
   f.say('Blue or green?')
@@ -1552,33 +1553,7 @@ test('agy StopHold ends and claims nothing once agy logs that it is shutting dow
   assert.equal(srv.storeState().messages.find(one => one.id === 'msg-after-quit').status, 'queued')
 }))
 
-test('agy long hold: a write-ahead log that went or shrank, or a database written while the log stays as it was, reads as agy folding the log into the database; any other change does not', () => {
-  assert.equal(delivery.isWalFold('10:1|50:2', '60:3|'), true)
-  assert.equal(delivery.isWalFold('10:1|50:2', '60:3|0:4'), true)
-  // A fold under way: the database is written, the log not yet removed.
-  assert.equal(delivery.isWalFold('10:1|50:2', '60:3|50:2'), true)
-  assert.equal(delivery.isWalFold('10:1|50:2', '10:1|80:5'), false)
-  assert.equal(delivery.isWalFold('10:1|50:2', '10:1|50:9'), false)
-  assert.equal(delivery.isWalFold('10:1|50:2', '60:3|50:9'), false)
-  // With no log before, a database write is a change, not a fold.
-  assert.equal(delivery.isWalFold('10:1|', '60:3|'), false)
-  assert.equal(delivery.isWalFold('10:1|', '60:3|5:6'), false)
-  assert.equal(delivery.isWalFold('10:1|50:2', null), false)
-  // A database that cannot be read beside a log that can is never a fold, so the hold ends rather than watch nothing.
-  assert.equal(delivery.isWalFold('10:1|50:2', '|50:2'), false)
-  assert.equal(delivery.isWalFold('10:1|50:2', '|40:3'), false)
-  assert.equal(delivery.markLook('10:1|50:2', '|50:2', true).isTaken, true)
-  // Nor is a database written after a mark that had none: the hold watched no database, so it cannot tell a fold.
-  assert.equal(delivery.isWalFold('|50:2', '60:3|'), false)
-  assert.equal(delivery.markLook('|50:2', '60:3|', true).isTaken, true)
-  // A look that lands while the fold is under way watches on, and the finished fold then becomes the baseline.
-  assert.deepEqual(delivery.markLook('10:1|50:2', '60:3|50:2', true), { isTaken: false, mark: '60:3|50:2' })
-  assert.deepEqual(delivery.markLook('60:3|50:2', '90:4|', true), { isTaken: false, mark: '90:4|' })
-  // A mark that could not be read takes the turn.
-  assert.deepEqual(delivery.markLook('10:1|50:2', null, true), { isTaken: true, mark: '10:1|50:2' })
-})
-
-test('agy long hold takes the mark after a write-ahead-log fold as its baseline only once a second read agrees, so a fold between the database and log reads does not end the hold', async () => {
+test("agy long hold reads the conversation's mark until two reads in a row agree before it starts: a fold between the database and log reads gives the folded files, one failed read among agreeing ones is read again, and reads that never agree give none", async () => {
   const meta = await importTs('../scripts/antigravity-meta.ts')
   const fs = createRequire(import.meta.url)('node:fs')
   const home = mkdtempSync(join(tmpdir(), 'agy-fold-race-'))
@@ -1605,13 +1580,14 @@ test('agy long hold takes the mark after a write-ahead-log fold as its baseline 
     }
     syncBuiltinESMExports()
     const marks = []
-    const loggedRead = () => {
-      const mark = read()
-      marks.push(mark)
-      return mark
-    }
     let settled
-    try { settled = delivery.settledMark(loggedRead) } finally {
+    try {
+      settled = delivery.settledMark(() => {
+        const mark = read()
+        marks.push(mark)
+        return mark
+      })
+    } finally {
       fs.lstatSync = realLstat
       syncBuiltinESMExports()
     }
@@ -1621,19 +1597,14 @@ test('agy long hold takes the mark after a write-ahead-log fold as its baseline 
     const folded = read()
     assert.notEqual(folded, marks[0])
     assert.equal(settled, folded)
-    assert.deepEqual(delivery.markLook(before, settled, true), { isTaken: false, mark: folded })
-    assert.deepEqual(delivery.markLook(folded, delivery.settledMark(read), true), { isTaken: false, mark: folded })
-    // A later write is compared with the folded files, not with the log from before the fold, so a log smaller than that one
-    // (agy's database write after Esc) still takes the turn; and the 30 s hold still ends on a fold.
-    writeFileSync(wal, 'w'.repeat(512))
-    assert.deepEqual(delivery.markLook(folded, delivery.settledMark(read), true), { isTaken: true, mark: folded })
-    assert.equal(delivery.markLook(before, folded, false).isTaken, true)
-    // Reads that never agree, or a read that fails, give no mark, and no mark takes the turn.
-    let reads = 0
-    assert.equal(delivery.settledMark(() => `${reads++}:1|`), null)
-    assert.equal(reads, 4, 'at most four reads')
+    // One failed read among agreeing ones is read again; reads that never agree, or that all fail, give no mark.
+    const sequence = reads => { let at = 0; return () => reads[Math.min(at++, reads.length - 1)] }
+    assert.equal(delivery.settledMark(sequence(['A', null, 'A', 'A'])), 'A')
+    assert.equal(delivery.settledMark(sequence([null, 'A', 'A'])), 'A')
+    let count = 0
+    assert.equal(delivery.settledMark(() => `${count++}:1|`), null)
+    assert.equal(count, 4, 'at most four reads')
     assert.equal(delivery.settledMark(() => null), null)
-    assert.deepEqual(delivery.markLook(before, null, true), { isTaken: true, mark: before })
   } finally {
     fs.lstatSync = realLstat
     syncBuiltinESMExports()
@@ -1641,27 +1612,22 @@ test('agy long hold takes the mark after a write-ahead-log fold as its baseline 
   }
 })
 
-test("agy long hold reads agy's log after the conversation's mark, so a database write after Esc that looks like a fold still ends the hold", () => {
+test("agy long hold looks at agy's log alone, read last, so a fold, agy's database write after Esc, or a database that goes ends it only through the log; the 30 s hold also ends on any change of the conversation's mark", () => {
   const was = '4096:1|24752:2'
-  // agy's database write after Esc, with a log smaller than the one before: alone it reads as a fold.
-  const escWrite = '12288:3|4152:4'
-  const order = []
-  let hasEscLine = false
-  // agy logs Esc about a second before it writes the database, so once a mark read sees that write, the line is in the log.
-  const readMark = () => {
-    order.push('mark')
-    hasEscLine = true
-    return escWrite
+  // A fold, agy's database write after Esc with a smaller log, a database that cannot be read, no mark at all.
+  for (const mark of ['12288:3|', '12288:3|4152:4', '|24752:2', null]) {
+    assert.equal(delivery.turnLook(was, true, () => mark, () => false), false, `long hold, mark ${mark}`)
+    assert.equal(delivery.turnLook(was, false, () => mark, () => false), true, `30 s hold, mark ${mark}`)
   }
-  const readLog = () => {
-    order.push('log')
-    return hasEscLine ? 'cancel' : false
+  assert.equal(delivery.turnLook(was, false, () => was, () => false), false)
+  // agy's log decides for both, and a log that cannot tell ends both.
+  for (const isLong of [true, false]) {
+    assert.equal(delivery.turnLook(was, isLong, () => was, () => true), true)
+    assert.equal(delivery.turnLook(was, isLong, () => was, () => null), true)
+    const order = []
+    delivery.turnLook(was, isLong, () => { order.push('mark'); return was }, () => { order.push('log'); return false })
+    assert.deepEqual(order, isLong ? ['log'] : ['mark', 'log'], 'the log is read once, after any mark read')
   }
-  assert.deepEqual(delivery.turnLook(was, true, readMark, readLog), { isTaken: true, mark: was })
-  assert.equal(order.indexOf('log'), order.length - 1, 'the log is read once, after every mark read')
-  // With no line in the log the same write reads as a fold, and the long hold watches on; the 30 s hold ends on any change.
-  assert.deepEqual(delivery.turnLook(was, true, () => escWrite, () => false), { isTaken: false, mark: escWrite })
-  assert.deepEqual(delivery.turnLook(was, false, () => escWrite, () => false), { isTaken: true, mark: was })
 })
 
 test("agy's log watch reads on past the size it took as the look began, so an Esc line agy wrote while the hook stalled after taking that size ends the hold", async () => {
@@ -1716,8 +1682,92 @@ test("agy's log watch cannot tell after sixteen reads of new lines in one look, 
     appendFileSync(log, Buffer.alloc(17 * 1_048_576, 'I1130 00:00:00.000000    1 main.go:1] synthetic line\n'))
     assert.equal(watch(), null)
     // A look that cannot tell ends the hold, whatever the mark says.
-    assert.deepEqual(delivery.turnLook('10:1|50:2', true, () => '10:1|50:2', () => null), { isTaken: true, mark: '10:1|50:2' })
+    assert.equal(delivery.turnLook('10:1|50:2', true, () => '10:1|50:2', () => null), true)
   } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test("agy's log watch cannot tell while the line it read last is unfinished and could still take the turn, and reads on quiet past one that could not", async () => {
+  const meta = await importTs('../scripts/antigravity-meta.ts')
+  const home = mkdtempSync(join(tmpdir(), 'agy-log-half-'))
+  const log = join(home, '.gemini', 'antigravity-cli', 'cli.log')
+  const id = 'synthetic-log-half'
+  const prefix = 'I1130 00:00:01.000000    1 conversation_manager.go:2194] '
+  try {
+    mkdirSync(dirname(log), { recursive: true })
+    for (const isLong of [true, false]) {
+      // [what agy has written of a line so far, what a look then answers for this hold]
+      const cases = [
+        [`${prefix}Cancelling in-progress resp`, null],
+        [`${prefix}Cancelling in-progress response for conversation ${id}`, null],
+        [`${prefix}Forwarding mid-turn user message immediately to conv`, null],
+        ['I1130 00:00:0', null],
+        [`${prefix}HandleUserInput called with te`, isLong ? null : false],
+        [`${prefix}synthetic str`, false],
+        [`${prefix}Cancelling in-progress response for conversation other-conversation`, false],
+      ]
+      for (const [part, answer] of cases) {
+        writeFileSync(log, 'I1130 00:00:00.000000    1 main.go:1] synthetic start\n')
+        const watch = meta.antigravityLogWatch(undefined, home, id, isLong)
+        assert.equal(watch(), false)
+        appendFileSync(log, part)
+        assert.equal(watch(), answer, `${isLong ? 'long' : '30 s'} hold, ${part}`)
+      }
+      // The Esc line, once finished, takes the turn.
+      writeFileSync(log, 'I1130 00:00:00.000000    1 main.go:1] synthetic start\n')
+      const watch = meta.antigravityLogWatch(undefined, home, id, isLong)
+      assert.equal(watch(), false)
+      appendFileSync(log, `${prefix}synthetic str`)
+      assert.equal(watch(), false)
+      appendFileSync(log, `ing\n${prefix}Cancelling in-progress response for conversation ${id}\n`)
+      assert.equal(watch(), true)
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test("agy long hold's log watch reads a whole line of typed text longer than 64 KiB that agy wrote after the look took the log's size, and cannot tell while such a line is unfinished", async () => {
+  const meta = await importTs('../scripts/antigravity-meta.ts')
+  const fs = createRequire(import.meta.url)('node:fs')
+  const home = mkdtempSync(join(tmpdir(), 'agy-log-long-'))
+  const log = join(home, '.gemini', 'antigravity-cli', 'cli.log')
+  const id = 'synthetic-log-long'
+  const typed = `I1130 00:00:01.000000    1 server.go:88] HandleUserInput called with text: "${'x'.repeat(70_000)}"`
+  const realFstat = fs.fstatSync
+  try {
+    mkdirSync(dirname(log), { recursive: true })
+    writeFileSync(log, 'I1130 00:00:00.000000    1 main.go:1] synthetic start\n')
+    const watch = meta.antigravityLogWatch(undefined, home, id, true)
+    assert.equal(watch(), false)
+    // The look takes the log's size, then agy writes the whole line at once.
+    let hasWritten = false
+    fs.fstatSync = (...args) => {
+      const stat = realFstat(...args)
+      if (!hasWritten) {
+        hasWritten = true
+        appendFileSync(log, `${typed}\n`)
+      }
+      return stat
+    }
+    syncBuiltinESMExports()
+    let look
+    try { look = watch() } finally {
+      fs.fstatSync = realFstat
+      syncBuiltinESMExports()
+    }
+    assert.ok(hasWritten)
+    assert.equal(look, true, 'the typed line was read whole')
+    // The same line still being written, longer than any other line agy writes, cannot be told yet.
+    writeFileSync(log, 'I1130 00:00:00.000000    1 main.go:1] synthetic start\n')
+    const later = meta.antigravityLogWatch(undefined, home, id, true)
+    assert.equal(later(), false)
+    appendFileSync(log, typed.slice(0, 10_000))
+    assert.equal(later(), null)
+  } finally {
+    fs.fstatSync = realFstat
+    syncBuiltinESMExports()
     rmSync(home, { recursive: true, force: true })
   }
 })
@@ -1769,44 +1819,37 @@ test("agy StopHold does not start when the conversation's database cannot be rea
   assert.ok(srv.pingHolds.every(one => one === undefined), 'the card never read now')
 }))
 
-test("agy StopHold gives back an answer its later claim took once the conversation's database can no longer be read", () => fixture('antigravity-cli', async f => {
+test("agy StopHold watches agy's log alone once it started: the conversation's database written, or gone, with no line in agy's log does not end it, and a later answer is handed over", () => fixture('antigravity-cli', async f => {
   f.say('Blue or green?')
   f.writeWaitingBlock()
-  let srv
-  let isGone = false
-  srv = await f.startStandInServer(null, {
-    // The database goes, or can no longer be read, as the hold claims the answer; the write-ahead log stays as it was.
-    onAction: action => {
-      if (action === 'mailbox-turn' && !isGone && srv.storeState().messages.some(one => one.status === 'queued')) { isGone = true; rmSync(f.database) }
-      return null
-    },
-  })
+  const srv = await f.startStandInServer(null)
   const pending = f.spawnAsync('StopHold', {}, { deadlineMs: 9000 })
   await waitFor(() => srv.pingHolds.some(one => one !== undefined))
-  srv.queueReply('msg-database-gone', 'Blue with the database gone')
+  // A database write of the size agy makes after Esc, then the database gone: agy logged nothing, so the turn was not taken.
+  f.stopTurn()
+  await new Promise(done => setTimeout(done, 500))
+  rmSync(f.database)
+  await new Promise(done => setTimeout(done, 1000))
+  srv.queueReply('msg-database-quiet-log', 'Blue with a quiet log')
   const res = await pending
   assert.equal(res.status, 0, res.stderr)
-  assert.ok(isGone)
-  assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
-  assert.ok(srv.mailboxTurnCalls.some(one => one.hasMessage), 'the hold claimed the answer')
-  assert.equal(srv.storeState().messages.find(one => one.id === 'msg-database-gone').status, 'queued')
+  assert.match(JSON.parse(res.stdout.trim()).reason, /Blue with a quiet log/)
 }))
 
 test("agy StopHold gives back an answer its later claim took when agy logged Esc while the hook stalled after taking the log's size", () => fixture('antigravity-cli', async f => {
   f.say('Blue or green?')
   f.writeWaitingBlock()
   const trigger = join(f.home, 'fs-race.trigger')
-  const escLine = `I1130 00:00:01.000000    1 conversation_manager.go:2194] Cancelling in-progress response for conversation ${session}`
   let srv
   let isArmed = false
   srv = await f.startStandInServer(null, {
     // The person presses Esc as the hold claims the answer, and agy logs it just after the hook's next look took the log's size.
     onAction: action => {
-      if (action === 'mailbox-turn' && !isArmed && srv.storeState().messages.some(one => one.status === 'queued')) { isArmed = true; writeFileSync(trigger, '') }
+      if (action === 'mailbox-turn' && !isArmed && srv.storeState().messages.some(one => one.status === 'queued')) { isArmed = true; writeFileSync(trigger, `${escLine}\n`) }
       return null
     },
   })
-  const pending = f.spawnAsync('StopHold', {}, { deadlineMs: 9000, env: fsRace(f, 'esc-after-log-size', escLine) })
+  const pending = f.spawnAsync('StopHold', {}, { deadlineMs: 9000, env: fsRace(f, 'log-after-size') })
   await waitFor(() => srv.pingHolds.some(one => one !== undefined))
   srv.queueReply('msg-esc-stall', 'Blue as agy logged Esc')
   const res = await pending
@@ -1818,6 +1861,36 @@ test("agy StopHold gives back an answer its later claim took when agy logged Esc
   assert.ok(srv.mailboxTurnCalls.some(one => one.hasMessage), 'the hold claimed the answer')
   assert.equal(srv.storeState().messages.find(one => one.id === 'msg-esc-stall').status, 'queued')
 }))
+
+test("agy hold gives back an answer its later claim took when agy had written only part of its Esc line at the look's last read, for both holds", async () => {
+  for (const event of ['StopHold', 'StopWait']) {
+    await fixture('antigravity-cli', async f => {
+      f.say('Blue or green?')
+      f.writeWaitingBlock()
+      const trigger = join(f.home, 'fs-race.trigger')
+      let srv
+      let isArmed = false
+      srv = await f.startStandInServer(event === 'StopHold' ? null : 100, {
+        // The person presses Esc as the hold claims the answer; agy has written part of its line when the hook's look reads it.
+        onAction: action => {
+          if (action === 'mailbox-turn' && !isArmed && srv.storeState().messages.some(one => one.status === 'queued')) { isArmed = true; writeFileSync(trigger, escLine.slice(0, -session.length - 12)) }
+          return null
+        },
+      })
+      const pending = f.spawnAsync(event, {}, { deadlineMs: 9000, env: fsRace(f, 'log-after-size') })
+      await waitFor(() => srv.pingHolds.some(one => one !== undefined))
+      srv.queueReply('msg-half-esc', 'Blue as agy began its Esc line')
+      const res = await pending
+      assert.equal(res.status, 0, res.stderr)
+      assert.ok(isArmed)
+      assert.ok(!existsSync(trigger), `${event}: agy began its Esc line after the look took the size`)
+      assert.doesNotMatch(readFileSync(f.agyLog, 'utf8'), /Cancelling in-progress response for conversation/)
+      assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {}, `${event}: the answer went to the cancelled turn`)
+      assert.ok(srv.mailboxTurnCalls.some(one => one.hasMessage), `${event}: the hold claimed the answer`)
+      assert.equal(srv.storeState().messages.find(one => one.id === 'msg-half-esc').status, 'queued')
+    })
+  }
+})
 
 test('agy StopHold does not start while text the person sent as the model wrote is still queued in agy, so their text runs first', () => fixture('antigravity-cli', async f => {
   f.say('Blue or green?')
@@ -2388,23 +2461,19 @@ test("agy hold that starts part way through a line of agy's log does not read th
   assert.match(JSON.parse(res.stdout.trim()).reason, /Blue after a cut line/)
 }))
 
-test('agy hold reads a cancel line agy was part way through writing as the hook started', () => fixture('antigravity-cli', async f => {
+test('agy hold does not start while agy is part way through writing a cancel line as the hook starts, so an answer waits for the next turn', () => fixture('antigravity-cli', async f => {
   f.say('Blue or green?')
   f.writeWaitingBlock()
-  // agy has written the start of its cancel line when the hook starts, and the rest of it during the hold.
+  // agy has written the start of its cancel line when the hook starts: the hook's look cannot tell yet, so it holds nothing (#2171).
   appendFileSync(f.agyLog, 'I1130 00:00:00.000000    1 conversation_manager.go:2194] Cancelling in-progress response for conversation ')
   const srv = await f.startStandInServer(100)
-  const pending = f.spawnAsync('StopWait', {}, { deadlineMs: 9000 })
-  await waitFor(() => srv.pingHolds.some(one => one !== undefined))
-  appendFileSync(f.agyLog, `${session}\n`)
-  const endedAt = Date.now()
-  await new Promise(done => setTimeout(done, 100))
-  srv.queueReply('msg-after-split-cancel', 'Blue after a cancel written in two parts')
-  const res = await pending
+  const t0 = Date.now()
+  const res = await f.spawnAsync('StopWait', {}, { deadlineMs: 9000 })
   assert.equal(res.status, 0, res.stderr)
   assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
-  assert.ok(Date.now() - endedAt < 3000, 'the hold ended soon after the cancel line was whole')
-  assert.equal(srv.storeState().messages.find(one => one.id === 'msg-after-split-cancel').status, 'queued')
+  assert.ok(Date.now() - t0 < 3000, 'no hold over a cancel line agy was writing')
+  assert.ok(srv.pingHolds.every(one => one === undefined), 'the card never read now')
+  assert.ok(srv.mailboxTurnCalls.every(one => !one.hasMessage))
 }))
 
 test("agy hold gives back an answer queued before the turn ended when agy's log is there but cannot be read as the hook starts", () => fixture('antigravity-cli', async f => {

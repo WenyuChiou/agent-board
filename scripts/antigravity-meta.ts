@@ -214,12 +214,13 @@ export const antigravityConversationMark = (transcriptPath: unknown, home: strin
 // every line written since, in chunks, carrying a line not yet ended to the next look. Only a whole line in agy's own form
 // counts (`I1130 19:56:34.114635  6103 conversation_manager.go:2194] <message>`), with this conversation's id ending the
 // message or followed by ` (`. A look answers null, not known, when the log cannot be read as a plain file, was written anew
-// (another agy started, so what it says is not about this turn), or has more new lines than one look reads.
+// (another agy started, so what it says is not about this turn), has more new lines than one look reads, or ends on a line agy
+// has not finished that could still take the turn.
 const LOG_CHUNK = 1_048_576
 const LOG_READS_PER_LOOK = 16
 const LOG_LINE_MAX = 4096
-// How much one read past the look's first size takes: agy writes a few lines a second at most.
-const LOG_AFTER_SIZE = 65_536
+// The longest prefix agy writes before a message (`I1130 19:56:34.114635  6103 conversation_manager.go:2194] `), with room.
+const LOG_PREFIX_MAX = 128
 // How much of the log just before where the watch read to it keeps, to tell the same file from one written anew.
 const LOG_TAIL = 64
 const LOG_PREFIX = String.raw`^[IWEF]\d{4} \d{2}:\d{2}:\d{2}\.\d+ +\d+ [\w.-]+:\d+\] `
@@ -237,6 +238,17 @@ export const antigravityLogWatch = (transcriptPath: unknown, home: string, conve
   const file = join(fromPath?.kind === 'antigravity-cli' ? fromPath.clientDir : join(home, '.gemini', 'antigravity-cli'), 'cli.log')
   const typedOrQuit = isLong ? '|HandleUserInput called with text: |Got signal \\w+, shutting down$|CLI program exited, shutting down$' : ''
   const taken = new RegExp(`${LOG_PREFIX}(?:Cancelling in-progress response for conversation ${conversationId}$|Cancelling conversation ${conversationId} \\(|Forwarding mid-turn user message immediately to conversation ${conversationId} \\(${typedOrQuit})`)
+  // How each message that takes the turn starts, and whether a line agy has not finished writing could still be one of them
+  // (#2171): a line not yet past agy's prefix, or whose message so far begins one of them or begins with one. A look that ends
+  // on such a line cannot tell, since agy may be writing the rest of an Esc line as the hold decides.
+  const takenStarts = [`Cancelling in-progress response for conversation ${conversationId}`, `Cancelling conversation ${conversationId} (`, `Forwarding mid-turn user message immediately to conversation ${conversationId} (`, ...(isLong ? ['HandleUserInput called with text: ', 'Got signal ', 'CLI program exited, shutting down'] : [])]
+  const prefix = new RegExp(LOG_PREFIX)
+  const couldTake = (line: string): boolean => {
+    const found = prefix.exec(line)
+    if (found === null) return !line.includes('] ') && line.length <= LOG_PREFIX_MAX
+    const message = line.slice(found[0].length)
+    return takenStarts.some(start => start.startsWith(message) || message.startsWith(start))
+  }
   // A FIFO or device opened without O_NONBLOCK can wait for ever, so only a plain file is opened, and without waiting.
   const readFrom = (each: (fd: number, stat: { size: number, identity: string }) => boolean | null): boolean | null => {
     let fd: number | undefined
@@ -276,12 +288,12 @@ export const antigravityLogWatch = (transcriptPath: unknown, home: string, conve
   return () => readFrom((fd, stat) => {
     if (stat.identity !== identity || stat.size < offset) return null
     if (tail !== '' && readAt(fd, offset - tail.length, tail.length) !== tail) return null
-    // Past the size taken as the look began, the look reads on until a read finds nothing, so a line agy wrote while the hook
-    // stalled after taking that size is read too (#2171): a hold reads the log after the conversation's mark, and only a line
-    // written after the look's last read is left to the next look.
+    // Past the size taken as the look began, the look reads on, in the same chunks, until a read finds nothing, so a line agy
+    // wrote while the hook stalled after taking that size is read too (#2171): the log is the hold's last read, and only a line
+    // begun after the look's last read is left to the next look.
     for (let reads = 0; reads < LOG_READS_PER_LOOK; reads++) {
-      const text = readAt(fd, offset, offset < stat.size ? Math.min(stat.size - offset, LOG_CHUNK) : LOG_AFTER_SIZE)
-      if (text === '') return offset < stat.size ? null : false
+      const text = readAt(fd, offset, offset < stat.size ? Math.min(stat.size - offset, LOG_CHUNK) : LOG_CHUNK)
+      if (text === '') return offset < stat.size || !isCut && carry !== '' && couldTake(carry) ? null : false
       offset += text.length
       tail = (tail + text.slice(-LOG_TAIL)).slice(-LOG_TAIL)
       const lines = (carry + text).split('\n')
@@ -291,7 +303,12 @@ export const antigravityLogWatch = (transcriptPath: unknown, home: string, conve
         if (isCut) { isCut = false; continue }
         if (taken.test(line.endsWith('\r') ? line.slice(0, -1) : line)) return true
       }
-      if (carry.length > LOG_LINE_MAX) { carry = ''; isCut = true }
+      if (carry.length > LOG_LINE_MAX) {
+        // A long line agy is still writing that could take the turn (text the person typed, as a rule) cannot be told yet.
+        if (!isCut && couldTake(carry)) return null
+        carry = ''
+        isCut = true
+      }
     }
     return null
   })

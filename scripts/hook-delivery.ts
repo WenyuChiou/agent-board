@@ -517,30 +517,12 @@ const boardPing = async (messages: string, timeoutMs: number, holdId?: string, i
   })
 }
 
-// Whether a conversation mark (antigravityConversationMark: `<database>|<write-ahead log>`, each `size:mtime` or empty) changed
-// only by agy folding its write-ahead log into the database (#2045): the log there before is gone or smaller after. A fold
-// under way (#2171) writes the database before it removes the log, so a database written while the log stays exactly as it was
-// is one too: with a write-ahead log, every other write goes to the log first.
-export const isWalFold = (was: string, now: string | null): boolean => {
-  const walSize = (mark: string): number | null => {
-    const part = mark.split('|')[1] ?? ''
-    return part === '' ? null : Number(part.split(':')[0])
-  }
-  if (now === null) return false
-  const [wasDatabase, wasLog] = was.split('|')
-  const [nowDatabase, nowLog] = now.split('|')
-  // A fold writes a database the hold already watched, so a mark with no database, before or after, is never one.
-  if (!wasDatabase || !nowDatabase) return false
-  const before = walSize(was)
-  const after = walSize(now)
-  return before !== null && (after === null || after < before || nowLog === wasLog && nowDatabase !== wasDatabase)
-}
-
 // The most reads of the mark one settled read makes.
 const MARK_READS = 4
-// The conversation's mark once two reads in a row agree (#2171), for the long hold's baseline and for each of its looks: the
-// mark's two file reads can straddle a fold and pair the old database with no log, which is no mark agy ever left. Null when
-// no two reads in a row agree, or every read fails.
+// The conversation's mark (antigravityConversationMark: `<database>|<write-ahead log>`, each `size:mtime` or empty) once two
+// reads in a row agree (#2171), for the long hold's start: the mark's two file reads can straddle agy folding its write-ahead
+// log into the database and pair the old database with no log, which is no mark agy ever left. A read that fails among
+// agreeing ones is read again. Null when no two reads in a row agree, or every read fails.
 export const settledMark = (read: () => string | null): string | null => {
   let last = read()
   for (let reads = 1; reads < MARK_READS; reads++) {
@@ -551,23 +533,14 @@ export const settledMark = (read: () => string | null): string | null => {
   return null
 }
 
-// One look at the conversation's mark while a hold waits (#2045, #2171): whether the turn was taken, and the mark the next look
-// compares with. A fold and agy's database write after Esc can leave the same files, so the mark never clears a key press;
-// agy's log decides (turnLook). The mark only ends a hold: the long hold watches on from a fold (isWalFold), and any other
-// change, or a mark that cannot be read, takes the turn.
-export const markLook = (was: string, mark: string | null, isLong: boolean): { isTaken: boolean; mark: string } => {
-  if (mark === was) return { isTaken: false, mark: was }
-  if (isLong && mark !== null && isWalFold(was, mark)) return { isTaken: false, mark }
-  return { isTaken: true, mark: was }
-}
-
-// One look at whether agy's turn was taken while a hold waits (#2045, #2171): the conversation's mark, settled for the long
-// hold, then agy's log, read to its end. agy logs Esc or Ctrl+C about a second before the database write that follows it, so
-// a write any mark read saw comes with a line the log read sees. The log read is the last read before the hold decides: no
-// read may come after it, or a key logged during that read would be judged by a read that cannot see it.
-export const turnLook = (was: string, isLong: boolean, readMark: () => string | null, readLog: () => unknown): { isTaken: boolean; mark: string } => {
-  const look = markLook(was, isLong ? settledMark(readMark) : readMark(), isLong)
-  return readLog() !== false ? { isTaken: true, mark: was } : look
+// One look at whether agy's turn was taken while a hold waits (#2045, #2171). The long hold watches agy's log alone: a fold of
+// the write-ahead log and agy's database write after Esc can leave the same files, so the conversation's mark can neither show
+// nor rule out a key press, while agy logs each key that takes the turn (Esc, Ctrl+C, alt+m, Enter, quitting). The 30 s hold
+// also ends on any change of the mark, as on main. The log read is the last read before the hold decides: no read may come
+// after it, or a key logged during that read would be judged by a read that cannot see it.
+export const turnLook = (was: string, isLong: boolean, readMark: () => string | null, readLog: () => unknown): boolean => {
+  const isMarkChanged = !isLong && readMark() !== was
+  return readLog() !== false || isMarkChanged
 }
 
 // Whether the session's row waits on the person; null when progress.md could not be read.
@@ -695,25 +668,19 @@ export const deliverAntigravityStopWait = async (
   if (immediateBox === undefined || immediateBox.hasNoFolder) return false
 
   if (!hasWaitingQuestion(progress, session, readLocal, hash)) return false
-  // After Esc or Ctrl+C agy also writes this conversation's database, about a second later; it writes neither the log line nor
-  // the database while the hold waits. The hold notes the database now and claims nothing once either says the turn was taken.
-  // With no database or no log to watch it does not hold, and a log it can no longer read ends the hold, so an answer waits for
-  // the next turn rather than going to a turn that may be gone. The database alone would miss the first second after Esc or
-  // Ctrl+C, and alt+m altogether.
+  // After Esc or Ctrl+C agy also writes this conversation's database, about a second later. The 30 s hold notes the database now
+  // and claims nothing once it or agy's log says the turn was taken. The long hold, which agy's own folds of the database would
+  // end, watches agy's log alone (turnLook) and reads the database, settled, only to start: it holds no conversation agy keeps
+  // no database for (#2171). With no database or no log neither hold starts, and a log that can no longer be read ends either,
+  // so an answer waits for the next turn rather than going to a turn that may be gone.
   const readMark = (): string | null => antigravityConversationMark(raw.transcriptPath, home, session)
-  // The long hold takes its baseline as it takes every look, settled, and does not start with no database to watch (#2171).
-  let turnMark = isLong ? settledMark(readMark) : readMark()
+  const turnMark = isLong ? settledMark(readMark) : readMark()
   if (turnMark === null || isLong && turnMark.startsWith('|') || logWatch === null) return false
   // Once seen, a taken turn stays taken.
   let isTaken = false
   const isTurnGone = (): boolean => {
     if (isTaken) return true
-    if (isAgyGone()) return isTaken = true
-    // agy folds the database's write-ahead log into it now and then while the turn waits, with no key pressed (live, 26 s into a
-    // long hold: the log file went and the database grew). The long hold watches on from such a fold; any other change ends it.
-    const look = turnLook(turnMark, isLong, readMark, logWatch)
-    turnMark = look.mark
-    return isTaken = look.isTaken
+    return isTaken = isAgyGone() || turnLook(turnMark, isLong, readMark, logWatch)
   }
   // A turn taken while the hook's first look waited for the board: the hold does not start, so the card never reads `now`.
   if (isTurnGone()) return false
