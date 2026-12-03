@@ -861,10 +861,10 @@ const assertNotice = ({ script, text }, result) => {
   assert.equal(readFileSync(script, 'utf8'), text, 'the older script is left as it was')
 }
 const recordOf = (install, agent) => JSON.parse(readFileSync(install.records[agent], 'utf8'))
-const assertFolders = (install, agent, folder, tail) => {
+const assertFolders = (install, agent, folder, tail, hook = 'agent-board') => {
   const record = recordOf(install, agent)
   assert.equal(resolve(record.config), resolve(folder, ...tail), `${agent}: the record keeps its folder`)
-  assert.ok(readFileSync(join(folder, ...tail), 'utf8').includes('agent-board'), `${agent}: the hooks stay in that folder`)
+  assert.ok(readFileSync(join(folder, ...tail), 'utf8').includes(hook), `${agent}: the hooks stay in that folder`)
 }
 // The setup commands a notice gives: one on its own line, or one per home on the lines after it.
 const noticeCommands = stderr => {
@@ -924,7 +924,8 @@ test('a Codex or Grok record that names only a relative folder keeps the notice,
   for (const [agent, variable, tail] of [['codex', 'CODEX_HOME', ['hooks.json']], ['grok', 'GROK_HOME', ['hooks', 'agent-board-local.json']]]) {
     fixture(f => {
       const installed = join(f.box, `${agent} folder`)
-      const install = agedInstall(f, [{ agents: agent, args: [`--${agent}-dir`, installed] }])
+      const away = emptyFolder(join(f.box, 'another home'))
+      const install = agedInstall(f, [{ agents: agent, args: ['--home', away, `--${agent}-dir`, installed] }])
       const { hostDir, ...owned } = recordOf(install, agent)
       save(install.records[agent], `${JSON.stringify({ ...owned, config: relative(f.box, join(installed, ...tail)) }, null, 2)}\n`)
       const other = emptyFolder(join(f.box, `empty ${agent}`))
@@ -932,6 +933,8 @@ test('a Codex or Grok record that names only a relative folder keeps the notice,
         const result = openOlder(f, install, { [variable]: folder })
         assertNotice(install, result)
         assert.equal(result.stderr.includes(`--${agent}-dir`), false, result.stderr)
+        const [command] = noticeCommands(result.stderr)
+        assert.equal(resolve(valueOf(argvOf(f, command), '--home') ?? ''), resolve(away), result.stderr)
       }
       assert.deepEqual(filesUnder(other), [], `nothing was written in the folder ${variable} names`)
     })
@@ -962,7 +965,8 @@ test('the launcher\'s update reaches Muse and Antigravity installs made with --h
   const other = emptyFolder(join(f.box, 'another home'))
   const install = agedInstall(f, [{ agents: 'muse,antigravity', args: ['--home', other] }])
   assertUpdated(install, openOlder(f, install))
-  assertFolders(install, 'muse', other, ['.config', 'muse', 'settings.json'])
+  // Muse's hook commands are encoded, so the event they hang from marks them.
+  assertFolders(install, 'muse', other, ['.config', 'muse', 'settings.json'], '"UserPromptSubmit"')
   assertFolders(install, 'antigravity', other, ['.gemini', 'config', 'hooks.json'])
   assert.ok(existsSync(join(other, '.gemini', 'config', 'skills', 'agent-board', 'SKILL.md')))
   for (const folder of ['.gemini', '.agents', join('.config', 'muse')]) assert.equal(existsSync(join(f.home, folder)), false, `nothing in ${folder} of this home`)
@@ -1013,7 +1017,9 @@ test('an install the launcher\'s update cannot reach gets a notice whose setup c
   // Copied as it is, the command previews the install where it is, with nothing in conflict.
   const preview = paste(f, command, join(install.pkg, 'bin/agent-board.mjs'))
   success(preview)
-  assert.ok(preview.stdout.includes(join(opencode, 'plugins', 'agent-board-local.js')), preview.stdout)
+  assert.match(preview.stdout, /^OpenCode: /m, preview.stdout)
+  assert.ok(preview.stdout.includes(opencode), preview.stdout)
+  assert.equal(preview.stdout.includes(join(f.home, '.config', 'opencode')), false, preview.stdout)
   assert.doesNotMatch(preview.stdout, /conflict/i, preview.stdout)
   assert.equal(readFileSync(install.script, 'utf8'), install.text, 'a preview writes nothing')
 }))
@@ -1091,12 +1097,13 @@ test('the launcher\'s update reaches an install whose recorded home is another n
 })
 
 test('a retired agent\'s record never picks the home or a folder for the launcher\'s update', () => fixture(f => {
-  const install = agedInstall(f, [{ agents: 'cursor' }])
+  const other = emptyFolder(join(f.box, 'another home'))
+  const install = agedInstall(f, [{ agents: 'cursor', args: ['--home', other] }])
   const gemini = join(install.root, 'install-gemini.json')
   const text = `${JSON.stringify({ files: {}, config: join(f.box, 'gemini home', '.gemini', 'settings.json') }, null, 2)}\n`
   save(gemini, text)
   assertUpdated(install, openOlder(f, install))
-  assertFolders(install, 'cursor', f.home, ['.cursor', 'hooks.json'])
+  assertFolders(install, 'cursor', other, ['.cursor', 'hooks.json'])
   assert.equal(readFileSync(gemini, 'utf8'), text, "the retired agent's record is left as it was")
 }))
 
