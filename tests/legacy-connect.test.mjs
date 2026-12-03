@@ -1,7 +1,7 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { chmodSync, closeSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -38,79 +38,7 @@ const fixture = async fn => {
     return JSON.parse(result.stdout)
   }
   try { return await fn({ home, script, progress, config, control, lock, foreign, request, command, run }) }
-  finally {
-    try { rmSync(home, { recursive: true, force: true }) } catch (error) { throw new Error(`[TEMP #2127] ${error.code}\n${heldReport(home)}`) }
-  }
-}
-
-// [TEMP #2127] What still holds a fixture folder when its removal fails: the files left, whether each opens, the
-// nodeCopy programs made under it (linked or copied), the processes Restart Manager says use each file, the processes
-// running from or in the folder, Defender's state, and how long the folder takes to go.
-const nodeCopies = new Map()
-const heldReport = home => {
-  const failedAt = Date.now()
-  const since = () => `+${Date.now() - failedAt} ms`
-  const lines = [`copies: ${JSON.stringify([...nodeCopies].filter(([path]) => path.startsWith(home)))}`]
-  let left = []
-  try { left = readdirSync(home, { recursive: true }).map(name => join(home, name)) } catch (error) { lines.push(`readdir ${error.code}`) }
-  lines.push(`${since()} left (${left.length}): ${JSON.stringify(left.map(path => path.slice(home.length)))}`)
-  for (const path of left) {
-    let opened = 'opens'
-    try { closeSync(openSync(path, 'r')) } catch (error) { opened = error.code }
-    lines.push(`${since()} ${path.slice(home.length)}: ${opened}`)
-  }
-  if (process.platform === 'win32') {
-    const ps = `$ErrorActionPreference = 'Continue'
-Add-Type -TypeDefinition @'
-using System; using System.Text; using System.Runtime.InteropServices; using System.Collections.Generic;
-public static class RmWho {
-  [StructLayout(LayoutKind.Sequential)] struct UNIQUE { public int Pid; public System.Runtime.InteropServices.ComTypes.FILETIME Start; }
-  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct INFO { public UNIQUE Process; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string App; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string Service; public int Type; public uint Status; public uint Session; [MarshalAs(UnmanagedType.Bool)] public bool Restartable; }
-  [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)] static extern int RmStartSession(out uint h, int flags, StringBuilder key);
-  [DllImport("rstrtmgr.dll")] static extern int RmEndSession(uint h);
-  [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)] static extern int RmRegisterResources(uint h, uint n, string[] files, uint a, IntPtr b, uint c, string[] d);
-  [DllImport("rstrtmgr.dll")] static extern int RmGetList(uint h, out uint needed, ref uint n, [In, Out] INFO[] info, ref uint reasons);
-  public static string Who(string path) {
-    uint h; int r = RmStartSession(out h, 0, new StringBuilder(64));
-    if (r != 0) return "RmStartSession " + r;
-    try {
-      r = RmRegisterResources(h, 1, new string[] { path }, 0, IntPtr.Zero, 0, null);
-      if (r != 0) return "RmRegisterResources " + r;
-      uint needed = 0, n = 0, reasons = 0;
-      r = RmGetList(h, out needed, ref n, null, ref reasons);
-      if (r == 0) return "none";
-      if (r != 234) return "RmGetList " + r;
-      INFO[] info = new INFO[needed]; n = needed;
-      r = RmGetList(h, out needed, ref n, info, ref reasons);
-      if (r != 0) return "RmGetList " + r;
-      List<string> list = new List<string>();
-      for (int i = 0; i < n; i++) list.Add(info[i].Process.Pid + " " + info[i].App + " " + info[i].Service + " type " + info[i].Type);
-      return string.Join("; ", list.ToArray());
-    } finally { RmEndSession(h); }
-  }
-}
-'@
-$t = [Diagnostics.Stopwatch]::StartNew()
-foreach ($file in ($env:HELD_FILES | ConvertFrom-Json)) { "rm +$($t.ElapsedMilliseconds) ms after start: $file -> $([RmWho]::Who($file))" }
-Get-CimInstance Win32_Process | Where-Object { ($_.ExecutablePath -and $_.ExecutablePath.StartsWith($env:HELD_HOME, 'OrdinalIgnoreCase')) -or ($_.CommandLine -and $_.CommandLine.IndexOf($env:HELD_HOME, [StringComparison]::OrdinalIgnoreCase) -ge 0) } | ForEach-Object { "process $($_.ProcessId) parent $($_.ParentProcessId) $($_.Name) $($_.ExecutablePath) :: $($_.CommandLine)" }
-try { $m = Get-MpComputerStatus; "defender realtime $($m.RealTimeProtectionEnabled) onaccess $($m.OnAccessProtectionEnabled) mode $($m.AMRunningMode)" } catch { "defender status: $($_.Exception.Message)" }
-try { "defender exclusions: $(@((Get-MpPreference).ExclusionPath).Count)" } catch { "defender prefs: $($_.Exception.Message)" }
-`
-    const files = left.length ? left : [home]
-    const shell = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(ps, 'utf16le').toString('base64')], { encoding: 'utf8', windowsHide: true, timeout: 60000, env: { ...process.env, HELD_FILES: JSON.stringify(files), HELD_HOME: home } })
-    lines.push(`${since()} powershell status ${shell.status}:\n${shell.stdout}${shell.stderr}`)
-  }
-  const until = Date.now() + 30000
-  for (;;) {
-    try { rmSync(home, { recursive: true, force: true }); lines.push(`${since()} removed`); break } catch (error) {
-      if (Date.now() > until) { lines.push(`${since()} still ${error.code}`); break }
-      const wait = Date.now() + 50
-      while (Date.now() < wait) {}
-    }
-  }
-  // Only the fixture's own folder and the user's folder are named in the report, each by a stand-in.
-  const user = process.env.USERPROFILE ?? process.env.HOME ?? ''
-  return lines.join('\n').split(home).join('<fixture>').split(user || '\0').join('<user>')
+  finally { rmSync(home, { recursive: true, force: true }) }
 }
 
 const taggedBoards = new Map()
@@ -2004,12 +1932,10 @@ const recordKey = file => {
   return process.platform === 'win32' ? key.toLowerCase() : key
 }
 // A second path to the same program: a hard link is nothing new for a virus scanner to read; a copy where the folders are on different drives.
-// [TEMP #2127] Each nodeCopy test runs 16 times so the EPERM shows in one CI run.
-const repeatTest = (title, ...rest) => { for (let run = 0; run <= 15; run += 1) test(title + (run ? ` [TEMP repeat ${run}]` : ''), ...rest) }
 const nodeCopy = (f, folder) => {
   const path = join(f.home, folder, basename(process.execPath))
   mkdirSync(dirname(path))
-  try { linkSync(process.execPath, path); nodeCopies.set(path, 'link') } catch (error) { copyFileSync(process.execPath, path); nodeCopies.set(path, `copy (link ${error.code})`) }
+  try { linkSync(process.execPath, path) } catch { copyFileSync(process.execPath, path) }
   return path
 }
 // A copied program can take a virus scanner more than a minute the first time it runs the connector.
@@ -2104,7 +2030,7 @@ test('a person\'s hook that names our worker path keeps the worker files on remo
   assert.ok(result.problems.some(one => one.key.startsWith('boardRetained:')))
 }))
 
-repeatTest('a removal keeps both files when the old hooks sit under a path with an apostrophe and the record is lost', () => fixture(async f => {
+test('a removal keeps both files when the old hooks sit under a path with an apostrophe and the record is lost', () => fixture(async f => {
   // A POSIX shell quotes an apostrophe as '\'' so the worker's path never appears in the command as one piece.
   const progress = join(f.home, 'it\'s-data', 'progress.md')
   f.run(f.request('connect', { progress }))
@@ -2118,7 +2044,7 @@ repeatTest('a removal keeps both files when the old hooks sit under a path with 
   assert.ok(result.problems.some(one => one.key.startsWith('boardRetained:')), 'the retained board is named')
 }))
 
-repeatTest('the same Codex home under another spelling reuses its record', () => fixture(async f => {
+test('the same Codex home under another spelling reuses its record', () => fixture(async f => {
   const home = join(f.home, '.codex')
   // A link where there are links; on Windows the same folder in capitals.
   let alias = home.toUpperCase()
@@ -2282,7 +2208,7 @@ test('a Codex home whose folder cannot be read keeps its own entry and the files
   assert.equal(workersOf(configA).length, 4, 'its hooks still run the worker')
 }))
 
-repeatTest('a recorded worker copied under another Codex event by hand is still taken out after a reconnect with another Node and a removal with a third (#2120)', () => fixture(async f => {
+test('a recorded worker copied under another Codex event by hand is still taken out after a reconnect with another Node and a removal with a third (#2120)', () => fixture(async f => {
   f.run(f.request('connect'))
   const config = JSON.parse(readFileSync(f.config, 'utf8'))
   const copied = workersOf(f.config)[0]
@@ -2328,7 +2254,7 @@ test('a removal of a malformed hooks.json with recorded workers says Codex faile
   assert.ok(existsSync(join(folder, 'progress-hook.mjs')) && existsSync(join(folder, 'agent-board.mjs')), 'both files stay')
 }))
 
-repeatTest('failed connects never forget installed workers', lockSkip, () => fixture(async f => {
+test('failed connects never forget installed workers', lockSkip, () => fixture(async f => {
   f.run(f.request('connect'))
   const installed = workersOf(f.config)
   assert.equal(installed.length, 4)
