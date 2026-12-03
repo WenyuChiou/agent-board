@@ -141,6 +141,22 @@ test('main honors CI_TEST_PART and rejects invalid part values (#2173)', async (
   assert.equal(code, 0)
   assert.deepEqual(seen, expectedPart2)
 
+  const previousPart = process.env.CI_TEST_PART
+  try {
+    process.env.CI_TEST_PART = '12/13'
+    const allSeen = []
+    assert.equal(await runner.main(input, async file => (allSeen.push(file), { code: 0, output: report(file, [pass]) })), 0)
+    assert.deepEqual(allSeen, input)
+
+    process.env.CI_TEST_PART = '2/3'
+    const envPartSeen = []
+    assert.equal(await runner.main([], async file => (envPartSeen.push(file), { code: 0, output: report(file, [pass]) })), 0)
+    assert.deepEqual(envPartSeen, runner.selectPartFiles(listTestFiles(), '2/3'))
+  } finally {
+    if (previousPart === undefined) delete process.env.CI_TEST_PART
+    else process.env.CI_TEST_PART = previousPart
+  }
+
   for (const badPart of ['4/3', '0/3', 'invalid']) {
     let calls = 0
     const badCode = await runner.main(['tests/alpha.test.ts'], async () => {

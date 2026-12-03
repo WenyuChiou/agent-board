@@ -142,7 +142,7 @@ export const failureReason = (file, { code, output }) => {
   return null
 }
 
-export const main = async (argv = process.argv.slice(2), run = runChild, part = process.env.CI_TEST_PART ?? '') => {
+export const main = async (argv = process.argv.slice(2), run = runChild, part = argv.length ? '' : (process.env.CI_TEST_PART ?? '')) => {
   let parsedPart
   try {
     parsedPart = parsePart(part)
