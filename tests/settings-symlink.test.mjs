@@ -7,7 +7,7 @@ import { request } from 'node:http'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { describe, mock, test } from 'node:test'
+import { after, describe, mock, test } from 'node:test'
 import { runInNewContext } from 'node:vm'
 import { BOARD_SCRIPT } from '../hooks/board-script.ts'
 import { EN } from '../hooks/strings-en.ts'
@@ -730,17 +730,27 @@ import { replaceSettings, withSettingsLock } from ${JSON.stringify(settingsModul
 const file = process.argv[1], lockPath = file + '.agent-board.lock'
 try { ${body} } catch (error) { console.error(error.message); process.exitCode = 1 }
 `
+// Each lock child writes how long it ran, on its own clock, as it exits. This process's clock can stop for seconds while a
+// child that already finished waits to be read: on a loaded Windows runner, the 5 s guard below then ran before the close it
+// was waiting for and killed a child that had exited on time (#2187). The child's own time and its own exit decide instead.
+const childClock = mkdtempSync(join(tmpdir(), 'settings-lock-clock-'))
+const exitClock = join(childClock, 'exit-clock.cjs')
+writeFileSync(exitClock, "process.on('exit', () => { require('node:fs').writeFileSync(process.env.AGENT_BOARD_TEST_EXIT_CLOCK, String(performance.now())) })\n")
+after(() => rmSync(childClock, { recursive: true, force: true }))
+let lockChildren = 0
 const runLockChild = (writer, file, { callback, preload, onWaiting } = {}) => new Promise((resolve, reject) => {
   const body = callback === undefined
     ? `if (replaceSettings(file, ${JSON.stringify(lockBase)}, ${JSON.stringify(lockNext)}) !== 'ok') throw new Error('save failed')`
     : `withSettingsLock(file, () => { ${callback} })`
   const plugin = callback === undefined ? SETTINGS_WRITE : SETTINGS_WRITE.replace('withSettingsLock(finish)', `withSettingsLock(() => { const lockPath = lockFile; ${callback} })`)
   const source = writer === 'plugin' ? plugin : cliLockScript(body)
-  const args = [...(preload ? ['--require', preload] : []), ...(writer === 'cli' ? ['--input-type=module'] : []), '-e', source, '--', file, 'ok']
+  const args = ['--require', exitClock, ...(preload ? ['--require', preload] : []), ...(writer === 'cli' ? ['--input-type=module'] : []), '-e', source, '--', file, 'ok']
+  const clock = join(childClock, `exit-${++lockChildren}`)
   const started = performance.now()
-  const child = spawn(process.execPath, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+  const child = spawn(process.execPath, args, { env: { ...process.env, AGENT_BOARD_TEST_EXIT_CLOCK: clock }, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
   let stdout = '', stderr = '', timedOut = false, waiting = false
-  const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL') }, 5000)
+  // A child that wrote its exit time has ended by itself, however late this process looks.
+  const timer = setTimeout(() => { if (!existsSync(clock)) { timedOut = true; child.kill('SIGKILL') } }, 5000)
   child.stdout.setEncoding('utf8')
   child.stderr.setEncoding('utf8')
   child.stdout.on('data', chunk => {
@@ -751,7 +761,9 @@ const runLockChild = (writer, file, { callback, preload, onWaiting } = {}) => ne
   child.once('error', error => { clearTimeout(timer); reject(error) })
   child.once('close', status => {
     clearTimeout(timer)
-    resolve({ status, stdout, stderr, timedOut, waiting, elapsed: performance.now() - started })
+    // From the child's own start to its exit, as the child timed it; a killed child wrote none.
+    const elapsed = existsSync(clock) ? Number(readFileSync(clock, 'utf8')) : performance.now() - started
+    resolve({ status, stdout, stderr, timedOut, waiting, elapsed })
   })
   child.stdin.end(JSON.stringify({ next: lockNext, base: lockBase }))
 })
