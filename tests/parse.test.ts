@@ -308,13 +308,15 @@ test('a file with session trailers reads as the same file without them, apart fr
 // #2142: a newer trailer also names the AI, `<!-- session=<id> agent=<name> -->`, so the task keeps its AI after the
 // writer's block is archived. The title, steps and everything else read as the same file without the trailer.
 test('a trailer with agent=claude is read with its agent', () => {
-  const file = '## Home\n### Water the synthetic plants <!-- session=ab12cd34 agent=claude -->\n- [ ] Fill the can\n### Old <!-- session=ab12cd34 -->\n- [ ] Next\n### Upper <!-- session=ab12cd34 agent=Codex -->\n- [ ] Other\n### Bad agent <!-- session=ab12cd34 agent=a/b -->\n- [ ] Last\n'
+  const file = '## Home\n### Water the synthetic plants <!-- session=ab12cd34 agent=claude -->\n- [ ] Fill the can\n### Old <!-- session=ab12cd34 -->\n- [ ] Next\n### Upper <!-- session=ab12cd34 agent=Codex -->\n- [ ] Other\n### Bad agent <!-- session=ab12cd34 agent=a/b -->\n- [ ] Last\n### Leading underscore <!-- session=ab12cd34 agent=_x -->\n- [ ] More\n'
   const tasks = parseProgress(file).flatMap(project => project.tasks)
   expect(tasks.map(task => [task.title, task.writer, task.writerAgent, task.steps.length])).toEqual([
     ['Water the synthetic plants', 'ab12cd34', 'claude', 1],
     ['Old', 'ab12cd34', undefined, 1],
     ['Upper', 'ab12cd34', 'codex', 1],
     ['Bad agent', undefined, undefined, 1],
+    // docs/FORMAT.md: a name starts with a letter or digit, as an id does; any other trailer names no writer.
+    ['Leading underscore', undefined, undefined, 1],
   ])
   const plain = file.replace(/ <!-- session=[^>]*-->/g, '')
   const withoutWriter = parseProgress(file).map(project => ({ ...project, tasks: project.tasks.map(({ writer: _writer, writerAgent: _agent, ...task }) => task) }))
