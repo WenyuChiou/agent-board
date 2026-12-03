@@ -498,36 +498,49 @@ const main = () => {
   const home = homeAt < 0 ? homedir() : args[homeAt + 1]
   if (!home || home.startsWith('--') || !selector || selector.startsWith('--')) fail('MISSING_ARGUMENT', missingValue)
   const flag = name => { const at = args.indexOf(name); return at < 0 ? undefined : args[at + 1] }
-  // An update changes what setup installed, where it installed it: a host folder an earlier setup was given (--opencode-dir
-  // and the like) comes back from that host's install record, unless this call names one, so the update does not plan
-  // the host's default folder and stop on a conflict (#1314). Codex and Grok are left to the flags and the environment
-  // here: their records name a config, not a file this reads (taking the folder from that config is a later change).
-  // Only the agents this update covers get a flag, so another host's folder never shows up in their commands. A skill
-  // the person already had in that folder is recorded as the `.new` copy setup wrote beside it, which names the folder as
-  // well. Only what setup writes counts: it writes a `.new` copy only beside a text file (`isTextFile` in
-  // scripts/codex-local.ts), and Windows paths compare without case, as its file system does. The flag goes in only
-  // when the record's entries name exactly one folder: a look-alike (the shared skill under another spelling of the home,
-  // as a junction or a short name gives) leaves the update to stop as it did before rather than print a wrong folder.
+  // An update changes what setup installed, where it installed it: a host folder an earlier setup was given (--codex-dir,
+  // --opencode-dir and the like) comes back from that host's install record, unless this call names one, so the update
+  // does not plan the host's default folder and stop on a conflict (#1314, #1785). The record's `hostDir` comes first
+  // (setup writes it since #1785); a record from before it gives the folder of its recorded config when that is absolute
+  // (Codex's hooks.json, Grok's hooks/agent-board-local.json, Hermes's config.yaml); only a record with neither falls back
+  // to matching the paths of the host's own file (#1784). Only the agents this update covers get a flag, so another host's
+  // folder never shows up in their commands. A skill the person already had in that folder is recorded as the `.new` copy
+  // setup wrote beside it, which names the folder as well. Only what setup writes counts: it writes a `.new` copy only
+  // beside a text file (`isTextFile` in scripts/codex-local.ts), and Windows paths compare without case, as its file
+  // system does. The path match adds a flag only when the record's entries name exactly one folder: a look-alike (the
+  // shared skill under another spelling of the home, as a junction or a short name gives) leaves the update to stop as it
+  // did before rather than print a wrong folder.
   if (isUpdate) {
     const same = (one, other) => process.platform === 'win32' ? one.toLowerCase() === other.toLowerCase() : one === other
     const covered = selector === 'auto' || selector === 'all' ? undefined : selector.split(',')
     const recordRoot = flag('--data-dir') || join(home, '.agent-board')
     const shared = resolve(home, '.agents', 'skills', 'agent-board', 'SKILL.md')
     const skillFile = ['skills', 'agent-board', 'SKILL.md']
+    // Each host: the tail of its own file the path match reads (none for Codex and Grok), its usual folder, and the
+    // folder its recorded config sits in (none for the hosts whose record names no config).
     const recorded = {
+      codex: [undefined, process.env.CODEX_HOME || join(home, '.codex'), config => dirname(config)],
+      grok: [undefined, process.env.GROK_HOME || join(home, '.grok'), config => dirname(dirname(config))],
       opencode: [['plugins', 'agent-board-local.js'], process.env.OPENCODE_CONFIG_DIR || join(process.env.XDG_CONFIG_HOME || join(home, '.config'), 'opencode')],
       openclaw: [skillFile, process.env.OPENCLAW_STATE_DIR || join(home, '.openclaw')],
       deepseek: [skillFile, process.env.DSH_HOME || join(home, '.dsh')],
-      hermes: [skillFile, hermesHome(home)],
+      hermes: [skillFile, hermesHome(home), config => dirname(config)],
     }
-    for (const [agent, [tail, usual]] of Object.entries(recorded)) {
-      if (flag(`--${agent}-dir`) !== undefined || covered && !covered.includes(agent)) continue
-      let files = []
-      try { files = Object.keys(JSON.parse(readFileSync(join(recordRoot, `install-${agent}.json`), 'utf8')).files ?? {}) } catch { continue }
-      const folders = files.map(one => resolve(one).replace(/(\.(?:toml|md))\.new$/, '$1'))
+    const matched = (record, tail) => {
+      const folders = Object.keys(record.files ?? {}).map(one => resolve(one).replace(/(\.(?:toml|md))\.new$/, '$1'))
         .filter(one => !same(one, shared) && same(one.split(/[\\/]/).slice(-tail.length).join('/'), tail.join('/')))
         .map(one => resolve(one, ...tail.map(() => '..')))
-      const folder = folders.find(one => folders.every(other => same(one, other)))
+      return folders.find(one => folders.every(other => same(one, other)))
+    }
+    for (const [agent, [tail, usual, configFolder]] of Object.entries(recorded)) {
+      if (flag(`--${agent}-dir`) !== undefined || covered && !covered.includes(agent)) continue
+      let record
+      try { record = JSON.parse(readFileSync(join(recordRoot, `install-${agent}.json`), 'utf8')) } catch { continue }
+      if (record === null || typeof record !== 'object') continue
+      const isPath = value => typeof value === 'string' && isAbsolute(value)
+      const folder = isPath(record.hostDir) ? resolve(record.hostDir)
+        : configFolder && isPath(record.config) ? configFolder(resolve(record.config))
+        : tail ? matched(record, tail) : undefined
       // The usual folder needs no flag, so the commands setup prints stay as they were for it.
       if (folder && !same(folder, resolve(usual))) args.push(`--${agent}-dir`, folder)
     }
@@ -848,8 +861,12 @@ const main = () => {
     }
   }
   const steps = []
+  // An update keeps the board its install recorded over CLAUDE_PROGRESS_FILE (#1785), and so does the trust step it runs
+  // or prints: the board script reads the variable first, so the step names the record's board when the two differ.
+  const boardFlags = plan => isUpdate && flag('--progress-file') === undefined && process.env.CLAUDE_PROGRESS_FILE && typeof plan.progress === 'string' && resolve(process.env.CLAUDE_PROGRESS_FILE) !== resolve(plan.progress)
+    ? [...context.flags, '--progress-file', plan.progress] : context.flags
   const boardStep = (plan, agent, extra, codexBin) => installCommand({
-    ...context,
+    ...context, flags: boardFlags(plan),
     program: command ? command.replace(/\s+(?:setup|remove)\s*$/, '') : nodeCommand(plan.script ?? join(plan.data, 'agent-board.mjs')),
     dataDir: dirname(resolve(plan.script ?? join(plan.data, 'agent-board.mjs'))) !== resolve(homedir(), '.agent-board') ? dirname(resolve(plan.script ?? join(plan.data, 'agent-board.mjs'))) : undefined,
   }, {

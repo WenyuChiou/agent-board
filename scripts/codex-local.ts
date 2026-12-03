@@ -821,7 +821,10 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   const activeConnection = connection?.disabled === false ? connection : undefined
   const connectorProgress = activeConnection === undefined ? undefined : activeConnection.connectedProgress ?? join(process.env.CLAUDE_CONFIG_DIR || join(home, '.claude'), 'progress.md')
   const storedProgress = loaded.progress ?? otherManifests.find(one => typeof one.progress === 'string')?.progress ?? connectorProgress
-  const progress = localProgressPath(flag('--progress-file'), mode === '--codex-setup' ? join(root, 'progress.md') : boardPath, storedProgress)
+  // An update stays on the board the install was made for, as it stays in the folder it was made in (#1314, #1785): the
+  // record's board comes before CLAUDE_PROGRESS_FILE, and only --progress-file on the call moves it.
+  const isRecordedBoard = mode === '--codex-setup' && args.includes('--update') && flag('--progress-file') === undefined && typeof storedProgress === 'string'
+  const progress = isRecordedBoard ? resolve(storedProgress) : localProgressPath(flag('--progress-file'), mode === '--codex-setup' ? join(root, 'progress.md') : boardPath, storedProgress)
   // DeepSeek's plugin runs in the dsh process and hands a board message to its idle session itself (#725):
   // it takes the session's next message here (which also keeps the session's mailbox open, so its card
   // has a Send box), gives it to the session, then marks it delivered here. `watch` is the folder whose
@@ -956,7 +959,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     codex: resolve(flag('--codex-dir') ?? (process.env.CODEX_HOME || join(home, '.codex')), 'hooks.json'),
     cursor: join(home, '.cursor', 'hooks.json'),
     gemini: join(home, '.gemini', 'settings.json'),
-    grok: join(flag('--grok-dir') ?? (process.env.GROK_HOME || join(home, '.grok')), 'hooks', 'agent-board-local.json'),
+    // Resolved as Codex's is, so a relative --grok-dir is recorded as an absolute folder (#1785, V-U2).
+    grok: resolve(flag('--grok-dir') ?? (process.env.GROK_HOME || join(home, '.grok')), 'hooks', 'agent-board-local.json'),
     muse: join(home, '.config', 'muse', 'settings.json'),
     hermes: join(hermesDir, 'config.yaml'),
     antigravity: join(home, '.gemini', 'config', 'hooks.json'),
@@ -977,6 +981,12 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   const opencodeDir = resolve(flag('--opencode-dir') ?? (process.env.OPENCODE_CONFIG_DIR || join(process.env.XDG_CONFIG_HOME || join(home, '.config'), 'opencode')))
   const openclawDir = resolve(flag('--openclaw-dir') ?? (process.env.OPENCLAW_STATE_DIR || join(home, '.openclaw')))
   const deepseekDir = resolve(flag('--deepseek-dir') ?? (process.env.DSH_HOME || join(home, '.dsh')))
+  // The host folder this setup used, for each host with a folder flag of its own, so an update finds it again (#1785).
+  const hostDirs: Record<string, string> = {
+    codex: dirname(configs.codex!), grok: dirname(dirname(configs.grok!)), hermes: hermesDir,
+    opencode: opencodeDir, openclaw: openclawDir, deepseek: deepseekDir,
+  }
+  const hostDir: string | undefined = Object.hasOwn(hostDirs, agent) ? hostDirs[agent] : undefined
   const skill = join(home, '.agents', 'skills', 'agent-board', 'SKILL.md')
   // The sidecar's own record (see runSidecarOnly): where it exists, this install keeps and removes those files too.
   const sidecarRecord = join(root, 'install-antigravity-sidecar.json')
@@ -2313,7 +2323,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     ? (typeof loaded.version === 'string' && isNewer(loaded.version, suppliedVersion) ? loaded.version : suppliedVersion)
     : (typeof loaded.version === 'string' ? loaded.version : initial(manifestFile) === null ? newestUse : undefined)
   // A kept /board file keeps its record entry, so it still goes as setup wrote it once the script is taken (#1698).
-  const manifestText = (approval: { approved?: boolean }): string => `${JSON.stringify({ files: Object.fromEntries([...Object.entries(files).flatMap(([file, text]) => !keptFiles.has(file) ? [[file, hash(text)]] : manifest.files[file] === undefined ? [] : [[file, manifest.files[file]]]), ...keptBoards.flatMap(file => manifest.files[file] === undefined ? [] : [[file, manifest.files[file]]])]), groups, foreignGroups, progress, ...(config === '' ? {} : { config }), ...(createdConfig ? { createdConfig: true } : {}), ...(createdDirs.size ? { createdDirs: [...createdDirs].sort() } : {}), ...(setupVersion === undefined ? {} : { version: setupVersion }), ...approval }, null, 2)}\n`
+  const manifestText = (approval: { approved?: boolean }): string => `${JSON.stringify({ files: Object.fromEntries([...Object.entries(files).flatMap(([file, text]) => !keptFiles.has(file) ? [[file, hash(text)]] : manifest.files[file] === undefined ? [] : [[file, manifest.files[file]]]), ...keptBoards.flatMap(file => manifest.files[file] === undefined ? [] : [[file, manifest.files[file]]])]), groups, foreignGroups, progress, ...(config === '' ? {} : { config }), ...(hostDir === undefined ? {} : { hostDir }), ...(createdConfig ? { createdConfig: true } : {}), ...(createdDirs.size ? { createdDirs: [...createdDirs].sort() } : {}), ...(setupVersion === undefined ? {} : { version: setupVersion }), ...approval }, null, 2)}\n`
   // Whether the record itself is rewritten, decided from the record as the plan found it, before any Codex starts:
   // an approval an update's trust read adds is the update's own, so it does not count here. A repair that only
   // rewrites the record — compacted JSON, or a missing final newline — reads no trust through a program found

@@ -1177,6 +1177,147 @@ test('an update adds a host folder only when the record names exactly one', asyn
   assert.ok(result.stdout.includes('--opencode-dir') && result.stdout.includes(folder), result.stdout)
 })
 
+// #1785: setup records each host folder it used as `hostDir`, so an update finds it again for every host with a folder flag
+// of its own, Codex and Grok included. These runs name only --home, so no folder comes from the call unless the test adds one.
+const bareSetup = async (f, args) => checked(await run(f, [join(repoRoot, 'scripts', 'setup-agent.mjs'), '--home', f.home, '--lang', 'en', ...args], { timeoutMs: 120000 }), `setup ${args.join(' ')}`)
+const bareUpdate = (f, args = [], { input = 'y\n', terminal = true, env = {} } = {}) => run(f, [join(nextBuild(), 'scripts', 'setup-agent.mjs'), '--home', f.home, '--lang', 'en', '--update', ...args], { input, timeoutMs: 180000, env: { ...(terminal ? { AGENT_BOARD_SETUP_TTY: '1' } : {}), ...env } })
+const emptyFolder = (f, ...parts) => { const folder = join(f.home, ...parts); mkdirSync(folder, { recursive: true }); return folder }
+const boardHead = f => JSON.parse(readFileSync(f.script, 'utf8').split('\n', 1)[0].replace(/^globalThis\.AGENT_BOARD = /, ''))
+
+test('an update of a Codex installed with --codex-dir updates it there without the flag', async () => {
+  const f = fixture(['custom/codex'])
+  const folder = join(f.home, 'custom', 'codex'), other = emptyFolder(f, 'other-codex')
+  await bareSetup(f, ['--agent', 'codex', '--codex-dir', folder, '--apply', '--json'])
+  assert.ok(existsSync(join(folder, 'hooks.json')), 'setup wrote the hooks in the folder it was given')
+  // A stand-in Codex that trusts the hooks in the folder it is asked about, so the update asks only about the script.
+  const mock = mockCodexEnv(f)
+  writeFileSync(join(folder, 'mock-codex-state.json'), JSON.stringify({ trusted: true }))
+  olderScript(f)
+  const output = checked(await bareUpdate(f, ['--codex-bin', mock.executable], { env: { CODEX_HOME: other } }), 'setup --update')
+  assert.ok(output.includes('Agent Board updated to 99.0.0'), output)
+  assert.deepEqual([...new Set(JSON.parse(readFileSync(mock.homesFile, 'utf8')))], [folder], 'Codex was asked about the recorded folder only')
+  assert.equal(output.includes('conflict'), false, output)
+  assert.equal(readFileSync(f.script, 'utf8').includes('// an earlier build'), false, 'the board script was updated')
+  assert.equal(readRecord(f, 'codex').version, newestUse, 'the record names the newest use\'s version')
+  assert.deepEqual(readdirSync(other), [], 'nothing was written in the folder CODEX_HOME names')
+})
+
+test('an update of a Grok installed with a relative --grok-dir updates it there without the flag', async () => {
+  const f = fixture(['custom/grok'])
+  const folder = join(f.home, 'custom', 'grok'), other = emptyFolder(f, 'other-grok')
+  // run() starts in the world's root, which holds the home as host/.
+  await bareSetup(f, ['--agent', 'grok', '--grok-dir', join('host', 'custom', 'grok'), '--apply', '--json'])
+  assert.ok(existsSync(join(folder, 'hooks', 'agent-board-local.json')), 'setup wrote the hooks in the folder it was given')
+  assert.equal(readRecord(f, 'grok').hostDir, folder, 'the record names the folder, resolved')
+  olderScript(f)
+  const output = checked(await bareUpdate(f, [], { env: { GROK_HOME: other } }), 'setup --update')
+  assert.ok(output.includes('Agent Board updated to 99.0.0'), output)
+  assert.equal(output.includes('conflict'), false, output)
+  assert.equal(readRecord(f, 'grok').version, newestUse, 'the record names the newest use\'s version')
+  assert.deepEqual(readdirSync(other), [], 'nothing was written in the folder GROK_HOME names')
+})
+
+// #1785 (V-U2 of the 2026-12-02 audit): Grok's folder is resolved as Codex's is, so its recorded config is absolute too
+// and names the folder an update reads back.
+test('a relative --grok-dir is stored as an absolute folder', async () => {
+  const f = fixture(['custom/grok'])
+  const folder = join(f.home, 'custom', 'grok')
+  // run() starts in the world's root, which holds the home as host/.
+  await bareSetup(f, ['--agent', 'grok', '--grok-dir', join('host', 'custom', 'grok'), '--apply', '--json'])
+  const record = readRecord(f, 'grok')
+  assert.equal(record.hostDir, folder, 'the record names the folder, resolved')
+  assert.equal(record.config, join(folder, 'hooks', 'agent-board-local.json'), 'the record names the config by its absolute path')
+})
+
+test("a record's hostDir is used before the recorded file paths", async () => {
+  const f = fixture(['b/opencode', '.config/opencode'])
+  const folder = join(f.home, 'b', 'opencode')
+  await bareSetup(f, ['--agent', 'opencode', '--opencode-dir', folder, '--apply', '--json'])
+  assert.equal(readRecord(f, 'opencode').hostDir, folder, 'the record names the folder')
+  // A look-alike under C, as another spelling of the folder would leave: by the paths alone the record names two folders.
+  editRecord(f, 'opencode', record => { record.files = { [join(f.home, 'c', 'opencode', 'plugins', 'agent-board-local.js')]: sha256('look-alike'), ...record.files } })
+  olderScript(f)
+  const result = await bareUpdate(f, [], { terminal: false })
+  assert.match(result.stdout, /(?:To update, run this in a terminal and answer y|Retry after fixing the conflicting files): .*--update/, `${result.stderr}\n${result.stdout}`)
+  assert.ok(result.stdout.includes('--opencode-dir') && result.stdout.includes(folder), result.stdout)
+  assert.equal(result.stdout.includes(join(f.home, 'c', 'opencode')), false, result.stdout)
+})
+
+test('an update of a record from before hostDir takes the folder of its recorded config, and the path match only when there is neither', async () => {
+  const f = fixture(['custom/codex', 'custom/opencode'])
+  const codexFolder = join(f.home, 'custom', 'codex'), opencodeFolder = join(f.home, 'custom', 'opencode')
+  const other = emptyFolder(f, 'other-codex')
+  await bareSetup(f, ['--agent', 'codex', '--codex-dir', codexFolder, '--apply', '--json'])
+  await bareSetup(f, ['--agent', 'opencode', '--opencode-dir', opencodeFolder, '--apply', '--json'])
+  for (const agent of ['codex', 'opencode']) editRecord(f, agent, record => { delete record.hostDir })
+  assert.equal(readRecord(f, 'codex').config, join(codexFolder, 'hooks.json'), 'the Codex record names its config')
+  assert.equal(readRecord(f, 'opencode').config, undefined, 'the OpenCode record names no config')
+  olderScript(f)
+  const result = await bareUpdate(f, [], { terminal: false, env: { CODEX_HOME: other } })
+  assert.match(result.stdout, /To update, run this in a terminal and answer y: .*--update/, `${result.stderr}\n${result.stdout}`)
+  assert.ok(result.stdout.includes('--codex-dir') && result.stdout.includes(codexFolder), result.stdout)
+  assert.ok(result.stdout.includes('--opencode-dir') && result.stdout.includes(opencodeFolder), result.stdout)
+  assert.deepEqual(readdirSync(other), [], 'nothing was written in the folder CODEX_HOME names')
+})
+
+test("a --<agent>-dir on the call beats the record's hostDir", async () => {
+  const f = fixture(['first/opencode', 'second/opencode'])
+  const first = join(f.home, 'first', 'opencode'), second = join(f.home, 'second', 'opencode')
+  await bareSetup(f, ['--agent', 'opencode', '--opencode-dir', first, '--apply', '--json'])
+  assert.equal(readRecord(f, 'opencode').hostDir, first, 'the record names the first folder')
+  olderScript(f)
+  const result = await bareUpdate(f, ['--opencode-dir', second], { terminal: false })
+  assert.match(result.stdout, /(?:To update, run this in a terminal and answer y|Retry after fixing the conflicting files): .*--update/, `${result.stderr}\n${result.stdout}`)
+  assert.ok(result.stdout.includes(second), result.stdout)
+  assert.equal(result.stdout.includes(first), false, `the record's folder is not added beside the one the call names\n${result.stdout}`)
+})
+
+test('setup writes hostDir, resolved, at install and at each update, for each host with a folder flag', async () => {
+  const hosts = { codex: 'codex', grok: 'grok', hermes: 'hermes', opencode: 'opencode', openclaw: 'openclaw', deepseek: 'deepseek' }
+  const f = fixture(Object.values(hosts).map(name => `dirs/${name}`))
+  // Relative to the world's root, where run() starts, so each folder must be resolved to be recorded.
+  await bareSetup(f, ['--agent', Object.keys(hosts).join(','), ...Object.entries(hosts).flatMap(([agent, name]) => [`--${agent}-dir`, join('host', 'dirs', name)]), '--apply', '--json'])
+  for (const [agent, name] of Object.entries(hosts)) assert.equal(readRecord(f, agent).hostDir, join(f.home, 'dirs', name), `${agent}: install records the folder`)
+  // As records from before hostDir: the update finds each folder again from the record's config or file paths and records it.
+  for (const agent of Object.keys(hosts)) editRecord(f, agent, record => { delete record.hostDir })
+  const mock = mockCodexEnv(f)
+  writeFileSync(join(f.home, 'dirs', 'codex', 'mock-codex-state.json'), JSON.stringify({ trusted: true }))
+  olderScript(f)
+  const output = checked(await bareUpdate(f, ['--codex-bin', mock.executable]), 'setup --update')
+  assert.ok(output.includes('Agent Board updated to 99.0.0'), output)
+  for (const [agent, name] of Object.entries(hosts)) assert.equal(readRecord(f, agent).hostDir, join(f.home, 'dirs', name), `${agent}: the update records the folder`)
+})
+
+test("setup --update keeps the record's progress file when CLAUDE_PROGRESS_FILE names another board, and --progress-file still wins", async () => {
+  const f = fixture(['.config/opencode'])
+  const otherBoard = join(f.home, 'other', 'progress.md')
+  await bareSetup(f, ['--agent', 'opencode', '--apply', '--json'])
+  assert.equal(resolve(readRecord(f, 'opencode').progress), resolve(f.progress), 'the install is on the first board')
+  olderScript(f)
+  checked(await bareUpdate(f, [], { env: { CLAUDE_PROGRESS_FILE: otherBoard } }), 'setup --update with the variable')
+  assert.equal(readFileSync(f.script, 'utf8').includes('// an earlier build'), false, 'the update ran')
+  assert.equal(resolve(readRecord(f, 'opencode').progress), resolve(f.progress), 'the record stays on the first board')
+  assert.equal(resolve(boardHead(f).path), resolve(f.progress), 'the board script stays on the first board')
+  checked(await bareUpdate(f, ['--progress-file', otherBoard], { env: { CLAUDE_PROGRESS_FILE: otherBoard } }), 'setup --update with --progress-file')
+  assert.equal(resolve(readRecord(f, 'opencode').progress), resolve(otherBoard), '--progress-file moves the record')
+  assert.equal(resolve(boardHead(f).path), resolve(otherBoard), '--progress-file moves the board script')
+})
+
+// #1785, Greptile on #2001: the trust step an update runs reads the board too, so it stays on the record's board as well.
+test("an update that approves Codex's hooks keeps the record's board when CLAUDE_PROGRESS_FILE names another", async () => {
+  const f = fixture(['.codex'])
+  const mock = mockCodex(f)
+  writeFileSync(mock.stateFile, JSON.stringify({ trusted: false }))
+  await apply(f, ['codex'])
+  const otherBoard = join(f.home, 'other', 'progress.md')
+  const output = checked(await update(f, ['--codex-bin', mock.executable], { input: 'y\n', env: { CLAUDE_PROGRESS_FILE: otherBoard } }), 'setup --update')
+  assert.match(output, /Approve the board's hooks in Codex: done\./, output)
+  assert.equal(writesOf(mock), 1, 'the trust step wrote the approval once')
+  assert.equal(resolve(readRecord(f, 'codex').progress), resolve(f.progress), 'the record stays on the first board')
+  assert.equal(readRecord(f, 'codex').approved, true, 'the record says the board approved them')
+  assert.equal(existsSync(otherBoard), false, 'nothing was written for the other board')
+})
+
 test('J11b: a changed hook command asks once and shows the exact commands', async () => {
   const f = fixture(['.codex', '.cursor'])
   const mock = mockCodex(f)
