@@ -208,13 +208,18 @@ test('codex-cli-ended: an ended row\'s answer runs Codex\'s resume command once,
   candidate(f.world)
   const d = f.daemon('ended')
   const runs = []
+  let release
+  const first = new Promise(done => { release = done })
   f.startDaemon(d)
-  f.startResume(ackRun(runs))
+  f.startResume(ackRun(runs, async count => { if (count === 1) await first; return answered }))
   const conn = await f.connectionOn(CLI)
   assert.equal(f.on(DAEMON), undefined)
   f.send(conn, 'AB-END-A')
-  // One open answer per session at a time: the second waits for the first receipt, then runs once.
+  // One open answer per session: while the first is queued, and while its run lasts, a second send is refused with PAIR_BUSY.
   assert.throws(() => f.send(conn, 'AB-END-B'), /PAIR_BUSY/)
+  await waitFor(() => runs.length === 1, 15_000, 'the first run under way')
+  assert.throws(() => f.send(conn, 'AB-END-B'), /PAIR_BUSY/)
+  release()
   await waitFor(() => f.messageOf('AB-END-A')?.status === 'acknowledged', 15_000, 'the first answer acknowledged')
   f.send(conn, 'AB-END-B')
   await waitFor(() => f.messageOf('AB-END-B')?.status === 'acknowledged', 15_000, 'the second answer acknowledged')
