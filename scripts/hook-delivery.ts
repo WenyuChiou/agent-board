@@ -530,6 +530,16 @@ export const isWalFold = (was: string, now: string | null): boolean => {
   return before !== null && (after === null || after < before)
 }
 
+// One look at the conversation's mark while a hold waits (#2045, #2171): whether the turn was taken, and the mark the next look
+// compares with. The long hold watches on from a fold (isWalFold); any other change takes the turn. The mark's two file reads
+// can straddle a fold and pair the old database with no log, which the next look would read as a change, so a fold's mark
+// becomes the baseline only once a second read agrees with it; until then the next look compares with the mark before the fold.
+export const markLook = (was: string, mark: string | null, isLong: boolean, readAgain: () => string | null): { isTaken: boolean; mark: string } => {
+  if (mark === was) return { isTaken: false, mark: was }
+  if (!isLong || mark === null || !isWalFold(was, mark)) return { isTaken: true, mark: was }
+  return { isTaken: false, mark: readAgain() === mark ? mark : was }
+}
+
 // Whether the session's row waits on the person; null when progress.md could not be read.
 const questionState = (progress: string, session: string, readLocal: (file: string) => string | null, hash: (text: string) => string, agent = 'antigravity'): boolean | null => {
   try {
@@ -670,11 +680,11 @@ export const deliverAntigravityStopWait = async (
     const lw = logWatch()
     const mark = antigravityConversationMark(raw.transcriptPath, home, session)
     if (lw !== false) return isTaken = true
-    if (mark === turnMark) return false
     // agy folds the database's write-ahead log into it now and then while the turn waits, with no key pressed (live, 26 s into a
     // long hold: the log file went and the database grew). The long hold watches on from such a fold; any other change ends it.
-    if (isLong && isWalFold(turnMark, mark)) { turnMark = mark as string; return false }
-    return isTaken = true
+    const look = markLook(turnMark, mark, isLong, () => antigravityConversationMark(raw.transcriptPath, home, session))
+    turnMark = look.mark
+    return isTaken = look.isTaken
   }
   // A turn taken while the hook's first look waited for the board: the hold does not start, so the card never reads `now`.
   if (isTurnGone()) return false
