@@ -26,10 +26,12 @@ try {
     import('../hooks/board-status.ts'),
     import('../hooks/board-json.ts'),
     import('./e2e/lib/surfaces.mjs'),
+    import('./kit/page-measure.mjs'),
+    import('./kit/row-board.mjs'),
   ])
 } finally { loader.deregister() }
 
-const [{ pageTokens, BOARD_PATH: boardPath }, { serveModel, servePage, pagePolicy, handledOnly }, { STRINGS }, { AGENT_ICONS }, { FONT_LICENSE }, { storageDetails }, { buildView }, { parseProgress }, { observeQuestions }, { boardCounts }, { boardDocument }, { pageDom }] = source
+const [{ pageTokens, BOARD_PATH: boardPath }, { serveModel, servePage, pagePolicy, handledOnly }, { STRINGS }, { AGENT_ICONS }, { FONT_LICENSE }, { storageDetails }, { buildView }, { parseProgress }, { observeQuestions }, { boardCounts }, { boardDocument }, { pageDom }, { browserPath, measurePage }, { rowBoard, ROW_VIEWS }] = source
 const SANS = 'Inter,"PingFang TC","Noto Sans TC","Microsoft JhengHei UI","Microsoft JhengHei","Hiragino Sans","PingFang SC","Noto Sans SC","Microsoft YaHei",system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans",sans-serif'
 const SANS_SC = 'Inter,"PingFang SC","Noto Sans SC","Microsoft YaHei UI","Microsoft YaHei","PingFang TC","Noto Sans TC","Microsoft JhengHei UI","Microsoft JhengHei","Hiragino Sans",system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans",sans-serif'
 const MONO = 'ui-monospace,"SF Mono","Cascadia Mono","Segoe UI Mono",Menlo,Consolas,"Liberation Mono",monospace'
@@ -1475,13 +1477,86 @@ test('pressing the strip grey count shows the stopped rows it counts', async () 
   assert.equal(classList(stopped()).includes('open'), true)
 })
 
-// A folded row is one line at 800 px and wider. A title that may take the whole line leaves the summary no width,
-// and a step with no floor is the first part of the summary to shrink to nothing.
-test('a long row title leaves its summary room at 800 px and wider', () => {
-  const rules = styleRules(servePage(STRINGS.en, 'n')).filter(rule => rule.ancestors.some(one => one.includes('min-width:800px')))
-  const valueOf = (selector, property) => rules.find(rule => rule.selector === selector)?.declarations.find(item => item.property === property)?.value
-  const widest = valueOf('.row:not(.open) .r-title', 'max-width')
-  assert.match(String(widest), /^\d{1,2}%$/, 'the title takes at most a share of the row')
-  assert.ok(Number.parseInt(widest, 10) <= 60, `the summary keeps at least 40% of the row, not ${widest}`)
-  assert.match(String(valueOf('.row:not(.open) .r-meta .r-step', 'min-width')), /^\d{1,2}ch$/, 'the current step keeps some width')
+// The folded row's layout (#2144), read from the boxes a headless browser draws for one synthetic board
+// (tests/kit/row-board.mjs): seven working rows at 1280 px, at 800 px with the sidebar shown and folded, and at 480 px.
+// One load serves them all. With no browser these skip on a computer and fail in CI, so none is read as a pass.
+const noBrowser = !browserPath() && !process.env.CI ? 'no Chromium browser on this computer' : false
+let drawnRows
+const rowViews = () => drawnRows ??= measurePage({ text: rowBoard, requests: 1, width: 1280, views: ROW_VIEWS }).then(({ views }) => {
+  for (const [load, view] of Object.entries(views)) assert.deepEqual(view.rows.map(row => [row.name, row.isOpen]), [1, 2, 3, 4, 5, 6, 7].map(n => [`R${n}`, false]), `${load}: every row is drawn, folded`)
+  assert.deepEqual([views.side.isRail, views.rail.isRail], [false, true], 'one 800 px load shows the sidebar and one folds it')
+  return views
+})
+const WIDE_LOADS = ['wide', 'side', 'rail']
+const PLANNED = ['R2', 'R3', 'R4', 'R5', 'R6', 'R7']
+const rowsOf = (views, load, names) => views[load].rows.filter(row => names.includes(row.name))
+const isInside = (box, outer) => box !== null && box.left >= outer.left - 0.5 && box.right <= outer.right + 0.5
+
+test('a folded working row shows its current step inside the row at 800 px and wider', { skip: noBrowser }, async () => {
+  const views = await rowViews()
+  for (const load of WIDE_LOADS) {
+    for (const row of rowsOf(views, load, PLANNED)) {
+      assert.ok(isInside(row.step, row.text), `${load} ${row.name}: the step ends inside the row, ${JSON.stringify(row.step)}`)
+      assert.ok(row.step.width >= 60, `${load} ${row.name}: the step keeps some width, ${row.step.width} px`)
+    }
+  }
+})
+
+test('the bar of a folded row is the same width whatever the number of steps', { skip: noBrowser }, async () => {
+  const views = await rowViews()
+  for (const load of WIDE_LOADS) assert.deepEqual(rowsOf(views, load, PLANNED).map(row => Math.round(row.bar?.width)), PLANNED.map(() => 52), load)
+})
+
+test('sixty-four cancelled steps add no cell to a folded row', { skip: noBrowser }, async () => {
+  const views = await rowViews()
+  for (const load of WIDE_LOADS) {
+    const [live, first, second] = rowsOf(views, load, ['R2', 'R3', 'R6'])
+    assert.deepEqual([first.cells, second.cells], [2, 2], `${load}: only the two live steps have a cell`)
+    assert.equal(first.bar.width, live.bar.width, load)
+  }
+})
+
+test('a long title is cut and still leaves the count and the step on the line', { skip: noBrowser }, async () => {
+  const views = await rowViews()
+  for (const load of WIDE_LOADS) {
+    for (const row of rowsOf(views, load, ['R5', 'R6', 'R7'])) {
+      assert.ok(row.title.width <= row.text.width / 2 + 0.5, `${load} ${row.name}: the title takes at most half, ${row.title.width} of ${row.text.width} px`)
+      assert.ok(isInside(row.count, row.text) && isInside(row.step, row.text), `${load} ${row.name}: the count and the step are on the line`)
+    }
+  }
+})
+
+test('a narrow row drops the project and the surface mark so the current step keeps its width', { skip: noBrowser }, async () => {
+  const views = await rowViews()
+  for (const row of rowsOf(views, 'side', PLANNED)) assert.deepEqual([row.project, row.mark], [null, null], `side ${row.name}`)
+  assert.ok(rowsOf(views, 'side', ['R1'])[0].project, 'a row with no step keeps its project')
+  for (const load of ['wide', 'rail']) for (const row of rowsOf(views, load, PLANNED)) assert.ok(row.project && row.mark, `${load} ${row.name}: there is room for both`)
+})
+
+test('at 800 px with the sidebar shown every folded row is one line', { skip: noBrowser }, async () => {
+  const heights = (await rowViews()).side.rows.map(row => row.row.height)
+  assert.deepEqual(heights, heights.map(() => heights[0]))
+})
+
+test('a folded row never makes the page scroll sideways at 800 px and wider', { skip: noBrowser }, async () => {
+  const views = await rowViews()
+  assert.deepEqual(WIDE_LOADS.map(load => views[load].overflowPx), [0, 0, 0])
+})
+
+test('a row with no steps shows its title and age and no bar', { skip: noBrowser }, async () => {
+  const views = await rowViews()
+  for (const load of Object.keys(views)) {
+    const [row] = rowsOf(views, load, ['R1'])
+    assert.deepEqual([row.bar, row.count], [null, null], load)
+    assert.ok(isInside(row.title, row.row) && isInside(row.age, row.row), `${load}: the title and the age are in the row`)
+  }
+})
+
+test('at 480 px a folded row keeps n/m, draws no bar and the page does not scroll sideways', { skip: noBrowser }, async () => {
+  const views = await rowViews()
+  assert.deepEqual([views.phone.width, views.phone.overflowPx], [480, 0])
+  for (const row of rowsOf(views, 'phone', PLANNED)) {
+    assert.equal(row.bar, null, `${row.name}: no bar`)
+    assert.ok(isInside(row.count, row.text) && isInside(row.step, row.text), `${row.name}: the count and the step are in the row`)
+  }
 })

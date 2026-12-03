@@ -179,8 +179,9 @@ export const settledDraw = () => {
 }
 
 // Opens `url` in a headless Chromium with a profile of its own, waits until the drawn page stops changing, reads it and
-// closes the browser. With a `width`, the page is that many CSS px wide and its look is read too.
-export const readInBrowser = async (url, { executable = browserPath(), limitMs = 90_000, pollMs = 400, width } = {}) => {
+// closes the browser. With a `width`, the page is that many CSS px wide and its look is read too. Each of `views`
+// (`{name, width, press?, read}`) then resizes that page, presses an element if asked and evaluates its `read`.
+export const readInBrowser = async (url, { executable = browserPath(), limitMs = 90_000, pollMs = 400, width, views = [] } = {}) => {
   if (!executable) throw new Error('No Chromium browser found: set AGENT_BOARD_KIT_BROWSER to one')
   const profile = mkdtempSync(join(tmpdir(), 'agent-board-kit-browser-'))
   const args = ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-gpu', '--window-size=1280,800', '--lang=en-US', 'about:blank']
@@ -216,9 +217,18 @@ export const readInBrowser = async (url, { executable = browserPath(), limitMs =
       return value ? settle(value, Math.round(performance.now() - navigated)) : undefined
     })
     if (!width) return read
-    const look = (await send('Runtime.evaluate', { expression: READ_LOOK, returnByValue: true })).result?.result?.value
+    const evaluate = async expression => (await send('Runtime.evaluate', { expression, returnByValue: true })).result?.result?.value
+    const look = await evaluate(READ_LOOK)
     if (!look) throw new Error('The headless browser gave no look of the page')
-    return { ...read, look }
+    const seen = {}
+    for (const view of views) {
+      await send('Emulation.setDeviceMetricsOverride', { width: view.width, height: 800, deviceScaleFactor: 1, mobile: false })
+      if (view.press && !(await evaluate(`(() => { const node = document.querySelector(${JSON.stringify(view.press)}); node?.click(); return !!node })()`))) throw new Error(`The page has no ${view.press} to press`)
+      await pause(pollMs)
+      seen[view.name] = await evaluate(view.read)
+      if (seen[view.name] === undefined) throw new Error(`The headless browser gave no read of the ${view.name} view`)
+    }
+    return { ...read, look, ...(views.length ? { views: seen } : {}) }
   } finally {
     await closeBrowser(child, exited, send)
     socket?.close()
@@ -228,7 +238,7 @@ export const readInBrowser = async (url, { executable = browserPath(), limitMs =
 
 // The measures of one progress.md text under one board script. `text` is a function of the world's time, so ages on the
 // board stay the same whenever the measure runs.
-export const measurePage = async ({ text, script = BOARD_SCRIPT, isDrawn = true, requests = 3, width }) => {
+export const measurePage = async ({ text, script = BOARD_SCRIPT, isDrawn = true, requests = 3, width, views }) => {
   const world = makeWorld()
   try {
     useScript(world, script)
@@ -244,7 +254,7 @@ export const measurePage = async ({ text, script = BOARD_SCRIPT, isDrawn = true,
         if (answer.status !== 200) throw new Error(`/api/board answered ${answer.status}`)
         apiBytes = Buffer.byteLength(answer.body, 'utf8')
       }
-      return { apiBytes, apiMs: times, ...(isDrawn ? await readInBrowser(server.url, { width }) : {}) }
+      return { apiBytes, apiMs: times, ...(isDrawn ? await readInBrowser(server.url, { width, views }) : {}) }
     } finally { await server.stop() }
   } finally { await world.close() }
 }
