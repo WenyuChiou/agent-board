@@ -10536,10 +10536,10 @@ syncFault2067()
 })
 
 test('a page ignores its verified companion writes and wakes for another writer', { timeout: 30_000 }, async () => {
-  const needle = 'var watchBoard = ({ progress, inbox, onChange, onFail, isOwn, watch = fsWatch }) => {'
+  const needle = BOARD_SCRIPT.match(/var watchBoard = \(\{[\s\S]*?watch = fsWatch[\s\S]*?\}\) => \{/)?.[0] ?? ''
   const wake = 'onChange: wakeAll, onFail:'
   const hold = 'waiters.add(waiter);'
-  assert.ok(BOARD_SCRIPT.includes(needle) && BOARD_SCRIPT.includes(wake) && BOARD_SCRIPT.includes(hold), 'the test found the bundled watch and hold wiring')
+  assert.ok(needle !== '' && BOARD_SCRIPT.includes(wake) && BOARD_SCRIPT.includes(hold), 'the test found the bundled watch and hold wiring')
   const fixture = `
 import watchFs2067 from 'node:fs'
 import watchPath2067 from 'node:path'
