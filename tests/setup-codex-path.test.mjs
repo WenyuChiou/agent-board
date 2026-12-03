@@ -58,7 +58,7 @@ const scene = (f, { programs = ['codex'], isBare = false } = {}) => {
   const terminal = { AGENT_BOARD_SETUP_TTY: '1', AGENT_BOARD_TEST_PID: String(process.pid), CI: '1' }
   const fromProject = (script, args, input, env = terminal) => node([join(pkg, script), ...args], { cwd: project, path: [...bins, f.env.PATH].join(delimiter), env, input })
   return {
-    pkg, data, project, commands,
+    pkg, data, project, bins, commands,
     script: join(data, 'agent-board.mjs'),
     update: input => fromProject('scripts/setup-agent.mjs', [...where, '--update', '--agent', 'codex', '--lang', 'en'], input),
     preview: () => fromProject('scripts/setup-agent.mjs', [...where, '--agent', 'codex', '--lang', 'en'], '', {}),
@@ -105,6 +105,20 @@ const answered = (s, run) => {
 test('the launcher\'s update started from a project never starts the project\'s codex, whether answered n or y', () => fixture((_, f) => {
   const s = scene(f)
   answered(s, s.open)
+}))
+
+// The board page starts codex by itself, so what the launcher opens must not search the project's folders either.
+test('the board the launcher opens from a project after a declined update gets no project folder on its PATH', () => fixture((_, f) => {
+  const s = scene(f)
+  const seen = join(f.root, 'board-path')
+  const head = readFileSync(s.script, 'utf8').split('\n', 1)[0]
+  writeFileSync(s.script, `${head}\nimport { writeFileSync } from 'node:fs'\nwriteFileSync(${JSON.stringify(seen)}, process.env.PATH ?? '')\n`)
+  s.age()
+  const declined = s.open('n\n')
+  assert.match(declined.stdout, /\[y\/N\]/, declined.stderr)
+  const entries = readFileSync(seen, 'utf8').split(delimiter)
+  assert.deepEqual(entries.filter(entry => s.bins.includes(entry)), [], declined.stderr)
+  assert.ok(entries.includes(join(f.root, 'synthetic bin')), 'the other folders stay on PATH')
 }))
 
 test('setup --update started from a project never starts the project\'s codex, and reads trust through the system one', () => fixture((_, f) => {
