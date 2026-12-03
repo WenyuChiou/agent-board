@@ -696,6 +696,23 @@ test('codex-cli-ended: an end that was not the daemon\'s is not resumed', () => 
   r.app.kill()
 }))
 
+test('codex-cli-ended: a newer ordinary end of the same session is not resumed', () => withWorld(async world => {
+  world.history(THREAD)
+  // Two blocks of one Codex session: the card shows the newer one, and the receiver reads the same one.
+  const block = (short, state, at, mark) => `<!-- auto session=${short} agent=codex source=codex-local state=${state} updated=${new Date(at).toISOString()} resume=${THREAD}${mark ? ' endedby=daemon' : ''} -->\n### Task ${THREAD.slice(0, 4)}\n- [ ] Next step\n<!-- /auto session=${short} -->`
+  const t = Date.now() - 120_000
+  world.write(`## Synthetic\n${block('aaaaaaaa', 'ended', t, true)}\n${block('bbbbbbbb', 'ended', t + 60_000, false)}\n`)
+  assert.deepEqual(world.lists().cli(true), [], 'the newer block ended on its own')
+  const r = receiver(world)
+  await r.app.tick()
+  assert.equal(r.client.all.length, 0)
+  promisesNothing(world)
+  r.app.kill()
+  // The other way round, the newer block is the daemon's end: resumed.
+  world.write(`## Synthetic\n${block('aaaaaaaa', 'ended', t, false)}\n${block('bbbbbbbb', 'ended', t + 60_000, true)}\n`)
+  assert.deepEqual(ids(world.lists().cli(true)), [THREAD])
+}))
+
 test('codex-cli-ended: the old session of a /new is resumed like a closed window', () => withWorld(async world => {
   // The old session is ended by the daemon's unload; the new one is in the open window.
   candidate(world)
