@@ -74,22 +74,27 @@ With run 2, the app started no turn while a `Stop` hook that slept about 2 s was
   `invocationNum`, `lastUserInput`, `modelName`, `transcriptPath`, `workspacePaths`. `PostInvocation` carries the same
   names.
 
-Neither carries a turn id, so a `Stop` cannot be tied to its turn's start by the input alone.
+Neither has a field named as a turn id. Apart from a few counters and flags no values were logged, so whether
+`lastUserInput`, which both carry, could tie a `Stop` to its turn's start was not examined.
 
 ## The idle wait
 
-No timing tried here was unsafe. After the return, 0 s included, no call joined the ending turn (50 runs); before the
-return, the app held the line and started a new turn once the hook had written (10 runs).
+No timing tried here was unsafe. After the return, 0 s included, no call joined the ending turn (50 runs); sent 0.5 s
+into a `Stop` hook that was still sleeping, the line was held by the app, which started a new turn once the hook had
+written (10 runs).
 
 The board cannot see the return. The code change of #1890 counts from a mark the hook worker writes as its last act;
 after that mark the process still has to exit, and the app then runs the board's second `Stop` command, which these
-probes did not have. The change therefore takes a wait of 1 s from the mark rather than 0. A run of that build, with
-the board's real hooks and the seconds from the press to the turn's start, is still to be added to this note.
+probes did not have. As a margin for that, the change takes a wait of 1 s from the mark rather than 0: no run measured
+the second `Stop` command or a wait counted from a mark. A run of that build, with the board's real hooks and the
+seconds from the press to the turn's start, is still to be added to this note.
 
 ## Not covered
 
 - The board's own hooks and sidecar: both were replaced by probes, so the two `Stop` commands the board installs ran in
   none of these runs.
+- A call made between the `Stop` hook's output and its return: the probe sent either after the return or while the hook
+  was still sleeping.
 - A `Stop` hook that tells the app to continue the turn, and other plugins' `Stop` hooks.
 - A call into a turn that is running outside its `Stop` hooks: see
   [2026-11-17-antigravity-wake-live.md](2026-11-17-antigravity-wake-live.md), "What the board cannot see".
