@@ -1932,27 +1932,25 @@ const recordKey = file => {
   return process.platform === 'win32' ? key.toLowerCase() : key
 }
 // A second path to the same program: a hard link is nothing new for a virus scanner to read; a copy where the folders are on different drives.
-// The programs live outside the fixture folders, one set for this file. On a GitHub Windows runner provjobd.exe opens the
-// program file of each process that starts and still held the node.exe under node-c after that process had ended, so the fixture's
-// rmSync failed with EPERM (#2127, run 47011467715). after() removes the set; a set it could not remove for the same reason
-// is removed by the next run of this file, once the run that made it has ended.
+// The programs live outside the fixture folders, one private set for this run of the file. On a GitHub Windows runner
+// provjobd.exe opens the program file of each process that starts and still held the node.exe under node-c after that process
+// had ended, so the fixture's rmSync failed with EPERM (#2127, run 47011467715). after() removes the set; if the last test
+// ran one of them a moment before, the hold can make that fail too, and the folder is left for the runner's own cleanup.
 // [TEMP #2127] Each nodeCopy test runs 16 times to show the fix on Windows; reverted before Ready.
 const repeatTest = (title, ...rest) => { for (let run = 0; run <= 15; run += 1) test(title + (run ? ` [TEMP repeat ${run}]` : ''), ...rest) }
-const nodeRoot = join(tmpdir(), `legacy-connect-node-${process.pid}`)
-for (const name of readdirSync(tmpdir())) {
-  const pid = Number(/^legacy-connect-node-(\d+)$/.exec(name)?.[1])
-  if (!pid || pid === process.pid) continue
-  try { process.kill(pid, 0); continue } catch {}
-  rmSync(join(tmpdir(), name), { recursive: true, force: true })
-}
+let nodeRoot
+const nodePrograms = new Set()
 after(() => {
+  if (nodeRoot === undefined) return
   try { rmSync(nodeRoot, { recursive: true, force: true }) } catch (error) { if (error.code !== 'EPERM' && error.code !== 'EBUSY') throw error }
 })
 const nodeCopy = folder => {
+  nodeRoot ??= mkdtempSync(join(tmpdir(), 'legacy-connect-node-'))
   const path = join(nodeRoot, folder, basename(process.execPath))
-  if (existsSync(path)) return path
-  mkdirSync(dirname(path), { recursive: true })
+  if (nodePrograms.has(path)) return path
+  mkdirSync(dirname(path))
   try { linkSync(process.execPath, path) } catch { copyFileSync(process.execPath, path) }
+  nodePrograms.add(path)
   return path
 }
 // A copied program can take a virus scanner more than a minute the first time it runs the connector.
