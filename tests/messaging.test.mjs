@@ -10773,7 +10773,6 @@ test('with the receivers\' own records, a Claude card sends and a Codex card tha
 // live run's to show (docs/validation/2026-11-17-antigravity-wake-live.md).
 test('the real Antigravity sidecar runs a stand-in agentapi\'s send-message once for a board message 1 s after the board reads the turn\'s Stop and its end mark in its turn log, and the board\'s mailbox hand-over that the turn-start hook calls then gives the message (#1396)', () => fixture(async (board, dir) => {
   const { ANTIGRAVITY_WAKE_LINE, antigravitySidecarSource } = await import('../hooks/antigravity-sidecar.ts')
-  const { WAKE_IDLE_MS } = await import('../hooks/hook-messages.ts')
   const conversation = '0b6d6e0e-6f43-4c0b-9a58-3f1a7e3a1c11'
   // The conversation's progress row reads waiting, so the card offers the idle route.
   writeFileSync(join(dir, 'progress.md'), `# Progress\n\n## Synthetic\n<!-- auto session=abcdef01 agent=antigravity resume=${conversation} state=waiting updated=${new Date(Date.now() - 20_000).toISOString()} -->\n### App card\n- [?] Pick one?\n<!-- /auto session=abcdef01 -->\n`)
@@ -10817,7 +10816,7 @@ test('the real Antigravity sidecar runs a stand-in agentapi\'s send-message once
   // The board wakes a conversation 1 s after its first look at the mark, on its own clock, so the test waits that out (with
   // no mark it would wait 3 s more); then the next poll wakes the conversation with the fixed line alone, and the board
   // keeps the sidecar's report.
-  await pause(Math.max(0, looked + WAKE_IDLE_MS + 500 - Date.now()))
+  await pause(Math.max(0, looked + 1_500 - Date.now()))
   assert.match(await sidecar(), /wake sent/)
   assert.deepEqual(calls(), [['send-message', '--title=Agent Board', conversation, ANTIGRAVITY_WAKE_LINE]])
   const message = (await board.call('/api/board')).body.messaging.messages.find(one => one.id === 'AB-WAKE-1')

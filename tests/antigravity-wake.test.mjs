@@ -363,8 +363,9 @@ test('a progress report that reads waiting before the turn\'s Stop starts no wak
   assert.equal(w.send(APP, 'm-early', T + 1000).line, 'now')
   assert.deepEqual(w.poll(T + 1000 + 2 * WAKE_IDLE_MS), { wakes: [] })
   w.stopSeen(APP, T + 25_000)
-  assert.deepEqual(w.poll(T + 25_000 + WAKE_IDLE_MS - 1), { wakes: [] })
-  const { wakes } = w.poll(T + 25_000 + WAKE_IDLE_MS)
+  // The second in the title, as a number: a wait that grows or shrinks fails here.
+  assert.deepEqual(w.poll(T + 25_999), { wakes: [] })
+  const { wakes } = w.poll(T + 26_000)
   assert.deepEqual(wakes.map(one => one.id), ['m-early'])
   assert.deepEqual(w.hub.act('wake-attempt', { id: wakes[0].id, nonce: wakes[0].nonce }, T + 36_000), { ok: true })
   assert.deepEqual(w.poll(T + 60_000), { wakes: [] })
