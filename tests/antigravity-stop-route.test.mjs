@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { createRequire, registerHooks, syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -2456,13 +2456,13 @@ test("agy hold gives back an answer queued before the turn ended when agy logs m
   f.writeWaitingBlock()
   let isBusy = false
   const srv = await f.startStandInServer(100, {
-    // More than 16 MiB of other work, then the person's own text, while the hook's first look waits for the board's answer. It is
-    // written once the board took the look: written before, it can push the look past its 150 ms, and the board then claims nothing.
+    // agy's log grows by more than 16 MiB while the hook's first look waits for the board's answer: more than one look reads. It
+    // grows once the board took the look, and by setting its size, not by writing 17 MiB, so the board still answers within the
+    // look's 150 ms: a write of that size took up to 359 ms on a loaded machine, and the look then timed out (#2183).
     onApplied: action => {
       if (action === 'mailbox-turn' && !isBusy) {
         isBusy = true
-        for (let i = 0; i < 17; i++) f.logLine(`synthetic busy line ${i} ${'x'.repeat(1_048_576)}`)
-        f.sendNowInLog()
+        truncateSync(f.agyLog, statSync(f.agyLog).size + 17 * 1_048_576)
       }
       return null
     },
@@ -2473,6 +2473,9 @@ test("agy hold gives back an answer queued before the turn ended when agy logs m
   assert.ok(isBusy)
   assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
   assert.ok(srv.mailboxTurnCalls[0]?.hasMessage, 'the first look claimed the answer')
+  // The hook read that claim, so it was the hold's give-back, not the look's own hand-back of a claim it stopped waiting for
+  // (#990), that put the answer back.
+  assert.doesNotMatch(res.stderr, /mailbox deferred/, 'the first look\'s answer reached the hook')
   assert.equal(srv.storeState().messages.find(one => one.id === 'msg-before-busy-log').status, 'queued')
   assert.equal(srv.pingCount, 0)
 }))
