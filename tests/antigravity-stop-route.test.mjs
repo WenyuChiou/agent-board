@@ -2318,15 +2318,21 @@ const giveBackWorld = (release, check) => fixture('antigravity-cli', async f => 
   let claimed = null
   const tries = []
   srv = await f.startStandInServer(100, {
+    // Only the give-backs of the hold's claim are tries; a give-back sent before it, of a take that came too late to claim, gives
+    // back nothing and is applied as it comes.
     onAction: (action, count) => {
-      if (action === 'mailbox-turn' && !isStopped && srv.storeState().messages.some(one => one.status === 'queued')) { isStopped = true; f.cancelInLog() }
-      if (action !== 'mailbox-release') return null
+      if (action !== 'mailbox-release' || !isStopped) return null
       tries.push(count)
       return release.before?.(count) ?? null
     },
-    onApplied: (action, count) => {
-      if (action === 'mailbox-turn' && claimed === null) claimed = srv.storeState().messages.find(one => one.id === 'msg-given-back' && one.status === 'uncertain')?.claimed ?? null
-      return action === 'mailbox-release' ? release.after?.(count) ?? null : null
+    // The person takes the turn as the hold claims the answer, not as a look reaches the board: on a loaded runner a look can
+    // reach this board after its 150 ms, and the board then claims nothing (mailboxAction's `before`), so the hold looks again.
+    onApplied: (action, count, body) => {
+      if (action === 'mailbox-turn' && claimed === null) {
+        claimed = srv.storeState().messages.find(one => one.id === 'msg-given-back' && one.status === 'uncertain' && one.ref === body.ref)?.claimed ?? null
+        if (claimed !== null) { isStopped = true; f.cancelInLog() }
+      }
+      return action === 'mailbox-release' && isStopped ? release.after?.(count) ?? null : null
     },
   })
   const pending = f.spawnAsync('StopWait', {}, { deadlineMs: 6000 })
@@ -2411,8 +2417,9 @@ describe('agy give-back when the hook ends with it unanswered (#2084)', { concur
     let isStopped = false
     let releases = 0
     srv = await f.startStandInServer(100, {
+      // A give-back sent before the hold's claim, of a take that came too late to claim, is not one of these.
       onAction: action => {
-        if (action === 'mailbox-release') releases += 1
+        if (action === 'mailbox-release' && isStopped) releases += 1
         return null
       },
       // The board stops right after it handed the hold the answer, as the person cancels the turn.
@@ -2445,8 +2452,9 @@ test("agy hold gives back an answer queued before the turn ended when agy logs m
   f.writeWaitingBlock()
   let isBusy = false
   const srv = await f.startStandInServer(100, {
-    // More than 16 MiB of other work, then the person's own text, while the hook's first look waits for the board.
-    onAction: action => {
+    // More than 16 MiB of other work, then the person's own text, while the hook's first look waits for the board's answer. It is
+    // written once the board took the look: written before, it can push the look past its 150 ms, and the board then claims nothing.
+    onApplied: action => {
       if (action === 'mailbox-turn' && !isBusy) {
         isBusy = true
         for (let i = 0; i < 17; i++) f.logLine(`synthetic busy line ${i} ${'x'.repeat(1_048_576)}`)
