@@ -188,6 +188,11 @@ export const readQueuedMessaging = (directory: string, now: number) => {
   } catch { return undefined }
 }
 
+// Any schema or field validation failure in parseMessageStore means a damaged store rather than bad caller input (#2124).
+const parseStored = (text: string, now: number): MessageState => {
+  try { return parseMessageStore(text, now) } catch { throw new Error('INVALID_MESSAGE_STORE') }
+}
+
 // The board's own verdict on its messages file as it is on disk now (#1366): read as readQueuedMessaging reads it, without a
 // lock and without writing, and checked by parseMessageStore, as every call that opens the store checks it. mark is the
 // sha256 of the text it accepted; null when nothing is at the folder or the folder holds no file. A folder or a file it would
@@ -201,7 +206,7 @@ export const checkStoreFile = (directory: string, now: number): { mark: string |
   const found = readSettings(join(root, 'messages.json'))
   if (found.kind === 'missing') return { mark: null }
   if (found.kind !== 'ok') throw new Error('UNSAFE_MESSAGE_FILE')
-  try { parseMessageStore(found.text, now) } catch { throw new Error('INVALID_MESSAGE_STORE') }
+  parseStored(found.text, now)
   return { mark: createHash('sha256').update(found.text, 'utf8').digest('hex') }
 }
 
@@ -295,7 +300,7 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
     }
     if (existsSync(file)) {
       if (!lstatSync(file).isFile() || lstatSync(file).isSymbolicLink()) throw new Error('UNSAFE_MESSAGE_FILE')
-      state = parseMessageStore(readFileSync(file, 'utf8'), Date.now())
+      state = parseStored(readFileSync(file, 'utf8'), Date.now())
       // Before a mailbox that ran out refuses what it held: a message a hook was handed reads Unsure, not undelivered (#1407).
       state = restartMessages(state, Date.now())
       state = expireMailboxes(state, Date.now())
@@ -737,7 +742,7 @@ const mailboxAccess = (directory: string, budget: number, storeBudget = budget, 
           throw new Error('BOARD_NOT_RUNNING')
         }
         if (existsSync(file) && (!lstatSync(file).isFile() || lstatSync(file).isSymbolicLink())) throw new Error('UNSAFE_MESSAGE_FILE')
-        let state = existsSync(file) ? parseMessageStore(readFileSync(file, 'utf8'), now) : { messages: [] }
+        let state = existsSync(file) ? parseStored(readFileSync(file, 'utf8'), now) : { messages: [] }
         const next = mailboxAction(state, action, body, now)
         state = next.state
         // A recheck that fails on a damaged claim is a store error; any other failure defers,
