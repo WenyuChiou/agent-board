@@ -1,6 +1,6 @@
 // A stand-in browser (#2140): every time the board would start a browser, it writes a "launch" line to a log, and a
-// "window" line when that launch opens one. No browser and no window is ever started. The log stays in the test's own
-// temporary world; it holds the address of that world's board.
+// "window" line when that launch opens one, and then loads the link as the window would. No browser and no window is
+// ever started. The log stays in the test's own temporary world; it holds the address of that world's board.
 //   node tests/kit/open-count.mjs --log <file>      prints `windows=<n> launches=<n>`
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -15,14 +15,16 @@ const PLACES = [
 ]
 
 // What the board runs in place of starting a browser. With E2E_OPEN_FAILS set, the launch opens no window, as when
-// every browser fails to start. The token in a page's address is left out of the log.
+// every browser fails to start. Without it the link is loaded once: the board waits for that before it says its window
+// opened, so a stand-in that only logged would add that wait to every open it measures.
 const STAND_IN = `import { appendFileSync as standInLog } from 'node:fs'
 function standInBrowser(target, done, asApp) {
   const line = kind => standInLog(process.env.E2E_OPEN_LOG, JSON.stringify({ kind, asApp, at: String(process.hrtime.bigint()), target: String(target) }) + '\\n')
   const fails = Boolean(process.env.E2E_OPEN_FAILS)
   line('launch')
-  if (!fails) line('window')
-  setImmediate(() => done(!fails))
+  if (fails) return void setImmediate(() => done(false))
+  line('window')
+  fetch(String(target)).then(answer => answer.arrayBuffer()).catch(() => {}).finally(() => done(true))
 }
 `
 

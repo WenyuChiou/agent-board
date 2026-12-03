@@ -1,6 +1,7 @@
 // How long `--serve` takes (#2140): to its first terminal line, to starting a browser, and to the first drawn page,
-// cold (no board running) and warm (one running). The browser is the stand-in of open-count.mjs; the draw time is the
-// launch time plus what a headless Chromium takes from opening that address to the first drawn page.
+// cold (no board running) and warm (one running). The browser is the stand-in of open-count.mjs, which uses up the link
+// it is given; the draw time is the launch time plus what a headless Chromium takes from opening the board's own
+// address to the first drawn page.
 //   node tests/kit/open-time.mjs --preset heavy|huge [--runs 5]
 import { spawn } from 'node:child_process'
 import { writeFileSync } from 'node:fs'
@@ -28,7 +29,7 @@ const timedRun = (world, opened) => new Promise((done, failed) => {
     const launch = opened.read().lines.slice(before).find(one => one.kind === 'launch')
     if (code !== 0 || firstLineMs === undefined) return failed(new Error(`--serve exited ${code}: ${errors}`))
     // A run that finds its page open starts no browser: it has no launch or draw time.
-    done({ firstLineMs: Math.round(firstLineMs), launches: launch ? 1 : 0, ...(launch ? { launchMs: Math.round(Number(BigInt(launch.at) - began) / 1e6), target: launch.target } : {}) })
+    done({ firstLineMs: Math.round(firstLineMs), launches: launch ? 1 : 0, ...(launch ? { launchMs: Math.round(Number(BigInt(launch.at) - began) / 1e6) } : {}) })
   })
 })
 
@@ -37,17 +38,17 @@ export const openTimes = async (preset, { isDrawn = Boolean(browserPath()) } = {
   try {
     const opened = standIn(world)
     writeFileSync(world.path, heavyProgress(preset, { now: world.now }))
-    const measure = async () => {
-      const { target, ...times } = await timedRun(world, opened)
-      if (!isDrawn || !target) return times
-      const page = await readInBrowser(target, { pollMs: 50 })
+    const draw = async (times, url) => {
+      if (!isDrawn || !times.launches) return times
+      const page = await readInBrowser(url, { pollMs: 50 })
       return { ...times, drawMs: times.launchMs + page.firstDrawnMs }
     }
-    const cold = await measure()
-    // Joins the board the first run started, so that it is stopped with the world.
+    const first = await timedRun(world, opened)
+    // Joins the board the first run started, so that it is stopped with the world and its address is known.
     const server = await serve.start(world)
     try {
-      return { cold, warm: await measure() }
+      const cold = await draw(first, server.url)
+      return { cold, warm: await draw(await timedRun(world, opened), server.url) }
     } finally { await server.stop() }
   } finally { await world.close() }
 }

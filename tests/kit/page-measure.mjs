@@ -2,7 +2,7 @@
 // headless Chromium (elements, visible characters, the default view, corner radii and font sizes). The board runs in
 // an isolated world of its own; the browser gets a new profile folder and is closed afterwards.
 //   node tests/kit/page-measure.mjs --preset huge [--ref <commit>]
-import { execFileSync, spawn } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -105,10 +105,16 @@ export const devtools = (socket, exited, { limitMs = 30_000 } = {}) => {
   })
 }
 
-// Closes a headless browser and waits until it has gone: it is asked to close, and then, off Windows, its whole process
-// group is killed. Killing the first process alone leaves others writing in the profile while it is removed.
-export const closeBrowser = async (child, exited, send, { graceMs = 5000, platform = process.platform, kill = process.kill.bind(process) } = {}) => {
-  if (send) {
+// Ends a process and everything it started, on Windows. A process already gone is not an error.
+const killWindowsTree = pid => { spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }) }
+
+// Closes a headless browser and waits until it has gone. Ending the first process alone leaves others writing in the
+// profile while it is removed. On Windows its whole tree is ended while that process still runs. Elsewhere it is asked
+// to close and then its process group is killed.
+export const closeBrowser = async (child, exited, send, { graceMs = 5000, platform = process.platform, kill = process.kill.bind(process), killTree = killWindowsTree } = {}) => {
+  const isTree = platform === 'win32' && child.pid !== undefined && child.exitCode === null
+  if (isTree) killTree(child.pid)
+  else if (send) {
     await send('Browser.close', {}).catch(() => {})
     const waited = new AbortController()
     await Promise.race([exited, pause(graceMs, undefined, { signal: waited.signal }).catch(() => {})])
