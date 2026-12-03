@@ -220,7 +220,7 @@ test('Settings keeps every agent and caches detection when the Codex hooks check
   }
   ${hookCheck}`), { mode: 0o755 })
   diagSteps.fixture = Math.round(performance.now() - diagBegun)
-  f.env.NODE_OPTIONS = `--require "${diagPreload}"`
+  f.env.NODE_OPTIONS = `--require "${diagPreload.replaceAll("\\", "/")}"`
   f.env.DIAG2187_OUT = diagOut
   let mark = performance.now()
   try { f.local('--codex-setup', '--agent', 'codex', '--apply') } finally {
