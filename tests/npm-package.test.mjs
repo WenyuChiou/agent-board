@@ -3,7 +3,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, watch, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
-import { dirname, join, relative, resolve, sep } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { fileURLToPath } from 'node:url'
@@ -1072,14 +1072,23 @@ test('the older-script notice quotes each recorded folder so its command can be 
   assert.equal(valueOf(argv, '--codex-dir'), codex, command)
 }))
 
-test('with --chat, the older-script notice names recorded folders under the home as ~', () => fixture(f => {
-  const install = agedInstall(f, [{ agents: 'codex', args: ['--codex-dir', join(f.home, 'codex folder')] }])
-  const result = f.run(install.pkg, ['--data-dir', install.root, '--json', '--chat'])
-  assert.ifError(result.error)
-  assert.equal(result.status, 1, result.stderr)
-  assert.ok(result.stderr.includes(`--codex-dir "~${sep}codex folder"`), result.stderr)
-  assert.equal(result.stderr.includes(f.home), false, result.stderr)
-}))
+test('with --chat, the older-script notice keeps the home out of its command, and the pasted command still names the recorded folders', () => {
+  for (const name of ['codex folder', "codex $HOME `n' folder"]) {
+    fixture(f => {
+      const codex = join(f.home, name)
+      const install = agedInstall(f, [{ agents: 'codex', args: ['--codex-dir', codex] }])
+      const result = f.run(install.pkg, ['--data-dir', install.root, '--json', '--chat'])
+      assert.ifError(result.error)
+      assert.equal(result.status, 1, result.stderr)
+      assert.equal(result.stderr.includes(f.home), false, result.stderr)
+      // Copied into the shell the notice is for, the home comes back.
+      const [command] = noticeCommands(result.stderr)
+      const argv = argvOf(f, command)
+      assert.equal(valueOf(argv, '--codex-dir'), codex, command)
+      assert.equal(valueOf(argv, '--data-dir'), install.root, command)
+    })
+  }
+})
 
 test('the launcher\'s update reaches an install whose recorded home is another name for this home', () => {
   const names = [f => { const link = join(f.box, 'linked home'); symlinkSync(f.home, link, 'junction'); return link }]

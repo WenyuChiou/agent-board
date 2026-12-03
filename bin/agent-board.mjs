@@ -327,13 +327,21 @@ const placeOf = (root, base) => [
 const quoted = value => !(isWin ? /[^\w.:\\/~@+=-]/ : /[^\w.:/~@+,=-]/).test(value) ? value
   : !(isWin ? /[$`"\u201C-\u201E]/ : /[$`"\\!]/).test(value) ? `"${value}"`
     : isWin ? `'${value.replace(/['\u2018-\u201B]/g, '$&$&')}'` : `'${value.replaceAll("'", "'\\''")}'`
-const setupCommand = (root, base, installs) => {
+// --chat keeps the home out of the command in a form the shell still expands: `~/` before the quoted rest (a quoted
+// `~` stays a `~`), and in PowerShell, which passes `~` to a program as it is, the profile variable in double quotes.
+const argument = value => {
+  if (!isChat || !isAbsolute(value) || !inside(home, value)) return quoted(value)
+  const rest = relative(home, value)
+  if (isWin) return `"$env:USERPROFILE${rest && `\\${rest.replace(/[`$"\u201C-\u201E]/g, '`$&')}`}"`
+  return rest ? `~/${quoted(rest)}` : '~'
+}
+const setupCommand =(root, base, installs) => {
   const options = [
     ...(installs.length ? [['--agent', installs.map(one => one.agent).join(',')]] : []),
     ...placeOf(root, base),
     ...installs.filter(one => one.folder && !same(one.folder, hosts[one.agent].usual(base))).map(one => [`--${one.agent}-dir`, one.folder]),
   ]
-  return `npx ${name}@${v} setup${options.map(([option, value]) => ` ${option} ${quoted(shown(value))}`).join('')}`
+  return `npx ${name}@${v} setup${options.map(([option, value]) => ` ${option} ${argument(value)}`).join('')}`
 }
 const code = error => error?.code ?? error?.name ?? 'UNKNOWN'
 const run =(path, passed, { isSetup = false, isRemove = false, env = process.env } = {}) => {
