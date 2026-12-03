@@ -128,22 +128,29 @@ export const stopWaitStep = (iter: number, hasLooked: boolean, now: number, hook
   if (iter % 5 === 0 && !hasLooked) return left >= STOP_WAIT_LOOK_MS ? { do: 'look' } : { do: 'end' }
   return left >= 300 ? { do: 'poll', left } : { do: 'end' }
 }
-// The owner's plan: a conversation is woken only once it has been idle this long after its turn's end.
-export const WAKE_IDLE_MS = 10_000
+// A conversation is woken only once it has been idle this long, counted from its Stop hook's last act (#1890). Every send
+// the app took 0 to 5 s after a Stop hook returned started a new turn (docs/validation/2026-12-02-antigravity-wake-delay-live.md);
+// the second is for what comes between the worker's mark and that return.
+export const WAKE_IDLE_MS = 1_000
 // Antigravity's own hooks keep one append-only turn log per conversation (#1396, D2): a turn-start hook appends the line
 // `S <token>`, a Stop hook reads the log's size as its first act and later appends `E <size> <at> <token>`, which ends every
 // start whose line begins before that size. Each line is one write with a newline on each side, so a cut line is cut apart
 // from its neighbours. A start sends its number, its place among the starts, with its take. The order comes from the hooks'
 // own sequence, not from any clock; a progress report says nothing of it, since a model may report waiting before its
-// turn ends. A Stop's `at` only feeds the 10 s wait below.
-export type TurnOrder = { started: number; stopped: number; stoppedAt: number }
+// turn ends. As its last act the Stop's worker appends the end mark `ER <size> <token>`, naming the size its Stop line names
+// (#1890). A Stop's `at` only an older board reads, and that board ignores the end mark as it does every other `E` line.
+// `stop` is the last stop line: where it begins, and whether its end mark is there.
+export type TurnOrder = { started: number; stopped: number; stop?: { line: number; isReturned: boolean } }
 // What the board reads of a log: the order, and the length of the text it was read from, which a wake-attempt compares with
 // the log's size a second time.
 export type TurnLog = TurnOrder & { size: number }
-// The log as the running board reads it now; undefined when there is none or it cannot be read, which holds a wake.
-export type TurnsOfSession = (agent: string, session: string) => TurnLog | undefined
-// A stop line is whole only when it matches this and its newline came; any other line that begins with E is ignored.
+// The log as the running board reads it now; undefined when there is none or it cannot be read, which holds a wake. `idle` is
+// how long the wait on that log's last Stop has run on the board's clock (idleOfStop); without it no wake is due.
+export type TurnsOfSession = (agent: string, session: string) => (TurnLog & { idle?: number }) | undefined
+// A stop line is whole only when it matches this and its newline came, and an end mark likewise; any other line that begins
+// with E is ignored.
 const STOP_LINE = /^E (\d{1,16}) (\d{1,16}) [0-9a-f]{32}$/
+const RETURN_LINE = /^ER (\d{1,16}) [0-9a-f]{32}$/
 const START_LINE = /^S ([0-9a-f]{32})$/
 // Each line of the text, with the offset where its write began (its leading newline) and whether its own newline came.
 // The text is read as latin1, so a character index is a byte offset. The last piece, after the final newline, is an
@@ -159,22 +166,41 @@ const forEachLine = (text: string, each: (line: string, offset: number, isWhole:
 // an unterminated tail, so anything unknown holds a wake. A stop is a whole line of the grammar whose size is at most its own
 // offset, since the size is read before the line is appended and the log only grows; a line that names a size past itself
 // is a forgery or a fault and is ignored, like every other line that begins with E. `stopped` counts the starts that begin
-// before the largest size any stop named, and `stoppedAt` is the last stop's time.
+// before the largest size any stop named. An end mark counts only for the last stop line before it that names the same
+// size, so one that comes after a newer Stop's line says nothing of it.
 export const turnsOfLog = (text: string): TurnLog => {
-  let started = 0, largest = 0, stoppedAt = 0
+  let started = 0, largest = 0
+  let last: { line: number; size: number; isReturned: boolean } | undefined
   const offsets: number[] = []
   forEachLine(text, (line, offset, isWhole) => {
     if (line === '') return
     if (!line.startsWith('E')) { started += 1; offsets.push(offset); return }
-    const found = isWhole ? STOP_LINE.exec(line) : null
+    if (!isWhole) return
+    const mark = RETURN_LINE.exec(line)
+    if (mark !== null) { if (last !== undefined && Number(mark[1]) === last.size) last.isReturned = true; return }
+    const found = STOP_LINE.exec(line)
     if (found === null) return
     const size = Number(found[1]), at = Number(found[2])
     if (!Number.isSafeInteger(size) || !Number.isSafeInteger(at) || size > offset) return
     largest = Math.max(largest, size)
-    stoppedAt = at
+    last = { line: offset, size, isReturned: false }
   })
-  return { started, stopped: offsets.filter(offset => offset < largest).length, stoppedAt, size: text.length }
+  const stopped = offsets.filter(offset => offset < largest).length
+  return { started, stopped, ...(last === undefined ? {} : { stop: { line: last.line, isReturned: last.isReturned } }), size: text.length }
 }
+// The board's record of a conversation's last stop line (#1890), on its own monotonic clock and never a wall clock: where
+// the line begins, the clock when a poll first read it, and when a poll first read its end mark.
+export type StopSight = { line: number; seen: number; marked?: number }
+export const sightOfStop = (before: StopSight | undefined, turns: TurnLog, clock: number): StopSight | undefined => {
+  if (turns.stop === undefined) return undefined
+  const sight = before?.line === turns.stop.line ? before : { line: turns.stop.line, seen: clock }
+  return turns.stop.isReturned && sight.marked === undefined ? { ...sight, marked: clock } : sight
+}
+// How long the idle wait on the log's last stop line has run: from the first sight of its end mark, and never from later
+// than the Stop hook's timeout after the first sight of the line, which is where it counts with no mark (an older worker, one
+// stopped before its last act, a mark that could not be written). Undefined for a line no poll has seen.
+export const idleOfStop = (sight: StopSight | undefined, turns: TurnLog, clock: number, hookTimeout: number): number | undefined =>
+  sight === undefined || sight.line !== turns.stop?.line ? undefined : clock - Math.min(sight.marked ?? Infinity, sight.seen + hookTimeout)
 // The place of the start line `S <token>` among the starts, counted as turnsOfLog counts them; undefined when it is not there.
 export const startOrdinal = (text: string, token: string): number | undefined => {
   let count = 0, found: number | undefined
@@ -205,12 +231,12 @@ const wakeStop = (state: MessageState, one: Message, now: number, turnsOfSession
   if (one.status !== 'queued' || one.woke !== undefined || !isWakeMessage(one)) return undefined
   const box = state.mailboxes?.find(mailbox => mailbox.id === one.target && mailbox.surface === one.surface && mailbox.expires > now)
   if (box === undefined) return undefined
-  // Idle only when the last start has had its Stop, by the log and by every take the board saw, and for 10 s since. Not
-  // covered (an Edge): a Stop whose size read comes after the next turn's start line landed ends that turn while it runs;
-  // only a turn number in the Stop's own input, or the app waiting for its Stop hook, closes that. Antigravity 2.35.2
-  // started no turn during a slowed Stop in one live run, and its hook inputs carry no turn id.
+  // Idle only when the last start has had its Stop, by the log and by every take the board saw, and for the idle wait since.
+  // Not covered (an Edge): a Stop whose size read comes after the next turn's start line landed ends that turn while it runs;
+  // only a turn number in the Stop's own input, or the app waiting for its Stop hook, closes that. Antigravity 2.36.0 started
+  // no turn during a slowed Stop in a live run (2026-12-02), and its hook inputs carry no turn id.
   const turns = turnsOfSession(box.agent, box.session)
-  if (turns === undefined || turns.stopped <= 0 || turns.stopped !== Math.max(turns.started, box.busySeq ?? 0) || now - turns.stoppedAt < WAKE_IDLE_MS) return undefined
+  if (turns === undefined || turns.stopped <= 0 || turns.stopped !== Math.max(turns.started, box.busySeq ?? 0) || turns.idle === undefined || turns.idle < WAKE_IDLE_MS) return undefined
   // One wake per Stop: a wake started since then has its turn to run. One that never reached Antigravity started no turn,
   // so it holds no other message's wake; while its own message stays queued, the take order below still keeps that one
   // first, and once it is dismissed the next message gets its own wake (#1609).

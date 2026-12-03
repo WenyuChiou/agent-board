@@ -2,7 +2,7 @@ import { SURFACE_IDS } from '../messaging.ts'
 
 // The Antigravity sidecar's wake (#1396). The desktop app runs the sidecar setup wrote (hooks/antigravity-sidecar.ts) only
 // after the person switches it on in the app's Automations page. While it polls the board, a message sent to an idle
-// conversation goes in at once: 10 s after the conversation's turn ended, the sidecar runs Antigravity's own `agentapi
+// conversation goes in at once: a second after the board has read the turn's end (#1890), the sidecar runs Antigravity's own `agentapi
 // send-message` with one fixed line, and the turn that starts hands the message over through the hook mailbox
 // (hook-mailbox-antigravity.ts). The board offers this route only while the sidecar polls (sidecarRoutes in
 // hooks/messaging.ts); otherwise the mailbox's next-turn route stands. agy TUI runs no sidecar, and the editor shares the

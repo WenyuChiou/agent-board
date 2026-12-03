@@ -2,7 +2,8 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { type BigIntStats, closeSync, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
 import { request } from 'node:http'
 import { dirname, join, resolve } from 'node:path'
-import { acceptMailboxMessage, attemptMailboxMessage, endMailbox, enrollMailbox, enrollMcp, expireMailboxes, heldWakes, HOLD_ALIVE_MS, MAILBOX_CAP, mailboxId, markBusy, releaseMailboxMessage, shownWake, SIDECAR_ALIVE_MS, startOrdinal, takeMailboxMessage, turnsOfLog, wakeAction, type TurnLog, type TurnsOfSession } from '../hooks/hook-messages'
+import { acceptMailboxMessage, attemptMailboxMessage, endMailbox, enrollMailbox, enrollMcp, expireMailboxes, heldWakes, HOLD_ALIVE_MS, MAILBOX_CAP, mailboxId, markBusy, releaseMailboxMessage, shownWake, SIDECAR_ALIVE_MS, startOrdinal, takeMailboxMessage, turnsOfLog, wakeAction, type TurnLog, type TurnsOfSession, idleOfStop, sightOfStop, type StopSight } from '../hooks/hook-messages'
+import { HOOK_TIMEOUTS } from '../hooks/hook-safety'
 import { address, claimMessages, deliveryText, disconnectMessages, dismissMessage, FINISHED_KEEP_COUNT, HOLD_REASONS, holdRoutes, HOP_LIMIT, isAnswersId, isFinished, isHostTurn, isMailboxSurfaceLost, isMailboxTarget, MAILBOX_REDELIVERIES, messageFields, messageId, messageReceipt, messageText, observeSession, OPEN_CAP, openAnswer, originOf, pruneMessages, queueMessage, rebindMessages, restartMessages, ROUTE_LINES, sendDecision, shownMessage, sidecarRoutes, SURFACE_IDS, textHash } from '../hooks/messaging'
 import type { TakeTurn } from '../hooks/hook-messages'
 import type { ReceiverRoutes, RouteLine, RowState } from '../hooks/messaging'
@@ -141,8 +142,9 @@ export const moveLockAside = (lock: string, recorded: string, claim: MessageStor
 // Only a host adapter can register a receiving session. Registrations and secrets die with
 // this server; message ids and receipts survive restart so uncertainty is never auto-retried.
 // turnsOfSession: an Antigravity conversation's turn log, read fresh at each wake call; none holds every wake.
+// clock: the monotonic milliseconds the wake's idle wait runs on (#1890), this process's own unless a test passes one.
 // reportedAt: when the session last reported, -1 for never (one answer per question, #1843).
-export type MessageGate = { routes: readonly ReceiverRoutes[]; stateOfSession: (agent: string, session: string) => RowState | undefined; turnsOfSession?: TurnsOfSession; reportedAt?: (agent: string, session: string) => number }
+export type MessageGate = { routes: readonly ReceiverRoutes[]; stateOfSession: (agent: string, session: string) => RowState | undefined; turnsOfSession?: TurnsOfSession; clock?: () => number; reportedAt?: (agent: string, session: string) => number }
 
 const openMessaging = (directory: string, isDefault = false, gate?: MessageGate) => {
   const root = resolve(directory)
@@ -267,6 +269,30 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
   const holdsOn = (now: number): string[] => {
     for (const [id, seen] of holdSeen) if (now - seen > HOLD_ALIVE_MS) holdSeen.delete(id)
     return [...holdSeen.keys()]
+  }
+  // The Antigravity wake's idle wait (#1890) runs on a monotonic clock from the poll that first read a conversation's last
+  // Stop, so a wall clock set forward or back neither hurries nor delays it. Kept in memory only: a restarted board waits
+  // again. Each poll looks at every app conversation's log, with a message queued or not, so one sent long after a Stop is
+  // not made to wait again; a log whose size has not changed is not read again, since the log only grows.
+  const clock = gate?.clock ?? (() => performance.now())
+  let stops = new Map<string, { size: number; sight: StopSight | undefined }>()
+  const lookAtStops = (now: number): void => {
+    const looked: typeof stops = new Map()
+    for (const box of state.mailboxes ?? []) {
+      if (box.agent !== 'antigravity' || box.surface !== SURFACE_IDS.antigravityIde || box.expires <= now) continue
+      const before = stops.get(box.id)
+      if (before !== undefined && turnLogSize(root, box.agent, box.session) === before.size) { looked.set(box.id, before); continue }
+      const turns = gate?.turnsOfSession?.(box.agent, box.session)
+      // A log that cannot be read holds the wake by itself; once it can, its Stop is still the one first seen then.
+      if (turns !== undefined) looked.set(box.id, { size: turns.size, sight: sightOfStop(before?.sight, turns, clock()) })
+      else if (before !== undefined) looked.set(box.id, before)
+    }
+    stops = looked
+  }
+  // The log as a wake call reads it, with how long the wait on its last Stop has run; only a poll's look starts that wait.
+  const waitedTurns = (agent: string, session: string) => {
+    const turns = gate?.turnsOfSession?.(agent, session)
+    return turns && { ...turns, idle: idleOfStop(stops.get(mailboxId(agent, session))?.sight, turns, clock(), HOOK_TIMEOUTS.antigravity!.timeout) }
   }
   // Every write is pruned first, so the file never holds more than the two caps allow.
   const save = (changed: MessageState, now: number): void => {
@@ -521,7 +547,8 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
         // The log as the decision read it: its length is what the attempt compares with the log's size once its start is saved.
         let read: TurnLog | undefined
         const before = state
-        const next = wakeAction(state, action, body, now, (agent, session) => (read = gate?.turnsOfSession?.(agent, session)))
+        if (action === 'wake-poll') lookAtStops(now)
+        const next = wakeAction(state, action, body, now, (agent, session) => (read = waitedTurns(agent, session)))
         if (action === 'wake-poll') sidecarSeen = now
         if (next.state === state) return next.result
         save(next.state, now)
