@@ -8777,7 +8777,8 @@ const freePort = () =>
 
 test('--serve with a different idle preference reuses the running page and reports its effective timeout', { timeout: 60_000 }, async () => {
   for (const [initial, next, expected, note] of [
-    [[], ['--idle-minutes', '30'], 0, 'The local board stays running.'],
+    // A running page with no idle limit says nothing about it (#2144).
+    [[], ['--idle-minutes', '30'], 0, undefined],
     [['--idle-minutes', '30'], [], 1_800_000, 'close after 30 minutes unused'],
   ]) {
     const board = serveIn()
@@ -8795,7 +8796,8 @@ test('--serve with a different idle preference reuses the running page and repor
       const url = new URL(first)
       const ping = await fetch(new URL('/api/ping', url), { headers: { 'x-board-token': url.searchParams.get('t') }, signal: AbortSignal.timeout(5000) })
       assert.equal((await ping.json()).idleMs, expected)
-      assert.ok(again.includes(note), again)
+      if (note === undefined) assert.doesNotMatch(again, /stays running|close after/)
+      else assert.ok(again.includes(note), again)
       // The address stays the last line, and the same idle time asked again prints no note.
       const againOpen = board.openUrlOf(again)
       assert.ok(againOpen, again)
