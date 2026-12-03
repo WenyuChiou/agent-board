@@ -208,15 +208,6 @@ export const dockCommand = (programs: string, workingDirectory: string, graceMs:
 // not tell, after a browser could have started; a next step then could open a second window, so only
 // 'failed' (no browser can have started) is followed by one.
 export type LaunchResult = 'started' | 'failed' | 'unknown'
-export type LaunchTimers = { set: (fn: () => void, ms: number) => unknown; clear: (handle: unknown) => void }
-type Launcher = {
-  kill: () => unknown
-  unref?: () => unknown
-  once: (event: string, listener: (...values: never[]) => void) => unknown
-  stdout?: { on: (event: 'data', listener: (chunk: Buffer) => void) => unknown } | null
-  stdin?: { on: (event: 'error', listener: () => void) => unknown; end: (text: string) => unknown } | null
-}
-
 // Runs the steps in order; the first that does not say 'failed' ends them. done is called once.
 export const launchInOrder = (steps: ReadonlyArray<(settle: (result: LaunchResult) => void) => void>, done: (result: LaunchResult) => void): void => {
   const run = (index: number): void => {
@@ -234,65 +225,7 @@ export const launchInOrder = (steps: ReadonlyArray<(settle: (result: LaunchResul
 
 // A launch script's own exit code for "a browser may have started" (the job-escape helper did not answer).
 const UNKNOWN_EXIT = 3
-const exitResult = (code: number | null): LaunchResult => code === 0 ? 'started' : code === UNKNOWN_EXIT ? 'unknown' : 'failed'
-
-// A launch PowerShell started with the browser's arguments on its command line (the app window with
-// no dock, the Windows default browser): from the moment it runs, a browser can have started, so a
-// stop at the limit is 'unknown'.
-export const watchStartLaunch = (child: Launcher, done: (result: LaunchResult) => void, { timers, limitMs = 5000 }: { timers: LaunchTimers; limitMs?: number }): void => {
-  let isSettled = false
-  const finish = (result: LaunchResult): void => {
-    if (isSettled) return
-    isSettled = true
-    timers.clear(timer)
-    done(result)
-  }
-  const timer = timers.set(() => {
-    child.kill()
-    finish('unknown')
-  }, limitMs)
-  child.once('error', () => finish('failed'))
-  child.once('exit', (code: number | null) => finish(exitResult(code)))
-  child.once('spawn', () => child.unref?.())
-}
-
-// The dock's launch PowerShell (dockCommand): it prints the screens' line, gets the browser's
-// arguments back from answer(line) on stdin, and prints the started browser's process id. Before
-// the arguments went out no browser can have started, so a stop at the limit is 'failed' and the next
-// step runs; after a process id came back it is 'started'; in between it is 'unknown'.
-export const watchDockLaunch = (child: Launcher, answer: (probeLine: string) => string, done: (result: LaunchResult) => void, { timers, limitMs = 12000 }: { timers: LaunchTimers; limitMs?: number }): void => {
-  let isAnswered = false
-  let isSent = false
-  let isStarted = false
-  let isSettled = false
-  const finish = (result: LaunchResult): void => {
-    if (isSettled) return
-    isSettled = true
-    timers.clear(timer)
-    done(result)
-  }
-  // PowerShell's start, the screen probe, optional WMI job-escape hop, and the browser's grace.
-  const sofar = (): LaunchResult => isStarted ? 'started' : isSent ? 'unknown' : 'failed'
-  const timer = timers.set(() => {
-    child.kill()
-    finish(sofar())
-  }, limitMs)
-  child.once('error', () => finish(sofar()))
-  child.once('exit', (code: number | null) => finish(isStarted ? 'started' : exitResult(code)))
-  child.stdin?.on('error', () => {})
-  let output = ''
-  child.stdout?.on('data', chunk => {
-    output += chunk.toString('utf8')
-    const end = output.indexOf('\n')
-    if (end < 0) return
-    if (!isAnswered) {
-      isAnswered = true
-      child.stdin?.end(answer(output.slice(0, end)))
-      isSent = true
-    }
-    if (/^\d+\s*$/m.test(output.slice(end + 1))) isStarted = true
-  })
-}
+export const exitResult = (code: number | null): LaunchResult => code === 0 ? 'started' : code === UNKNOWN_EXIT ? 'unknown' : 'failed'
 
 // The probe's one line: the foreground window's monitor work area, then every monitor's, each as
 // x,y,width,height, e.g. `0,0,2560,1392|0,0,2560,1392;-1920,0,1920,1040`. Null when it does not read.

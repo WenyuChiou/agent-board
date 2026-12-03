@@ -24,6 +24,8 @@ registerHooks({ resolve(specifier, context, next) {
 const { startServer } = await import('../scripts/board-serve.ts')
 const { parseProgress } = await import('../hooks/parse.ts')
 const { buildView } = await import('../hooks/view.ts')
+// Missing on main: only the launch tests fail then.
+const watchers = await import('../scripts/launch-watch.ts').catch(() => ({}))
 
 const closePage = async (url, script) => {
   if (script) {
@@ -300,7 +302,8 @@ test('--serve asks openInBrowser for the app window like the plain command and -
 // ('unknown'), and only a 'failed' step is followed by the next one, since a launcher killed at its
 // limit after it had the browser's arguments may have started a browser.
 //
-// Seams these tests need (hooks/board-dock.ts stays pure: the clock is always handed in):
+// Seams these tests need (launchInOrder in hooks/board-dock.ts, which stays pure; the two watchers
+// in scripts/launch-watch.ts, with the clock handed in):
 // - launchInOrder(steps, done): each step is (settle) => void; the next one runs only after a step
 //   settles 'failed'; done gets the last result, once.
 // - watchStartLaunch(child, done, { timers, limitMs = 5000 }): today's watchWindowsLaunch (the app
@@ -314,8 +317,9 @@ test('--serve asks openInBrowser for the app window like the plain command and -
 //   load its link, default 5000) and AGENT_BOARD_OPEN_WAIT_MS (the command's wait for /api/open,
 //   default 20000, and 15000 for an older page).
 const needs = name => {
-  assert.equal(typeof dock[name], 'function', `hooks/board-dock.ts exports ${name} (#2141 launch seam)`)
-  return dock[name]
+  const found = dock[name] ?? watchers[name]
+  assert.equal(typeof found, 'function', `${name} is exported by the launch modules (#2141 launch seam)`)
+  return found
 }
 
 // Timers that fire only when the test says so.
