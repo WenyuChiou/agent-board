@@ -10572,10 +10572,10 @@ test('a route recorded for one surface is not offered on another, and the matrix
   assert.equal(routeOf(RECEIVER_ROUTES, 'codex', 'mailbox', 'working', 'CLI').canSend, true)
   assert.equal(routeOf(RECEIVER_ROUTES, 'codex', 'mailbox', 'idle', 'TUI').canSend, false)
   assert.equal(routeOf(RECEIVER_ROUTES, 'codex', 'mailbox', 'working', 'TUI').canSend, false)
-  // The agy TUI note ran the interactive TUI with the session idle; the desktop app note ran the app idle and
-  // working, and the app reads as IDE. The headless `agy` note is no record for any surface.
+  // The agy TUI notes ran the interactive TUI with the session idle (#826) and working (#365); the desktop app note
+  // ran the app idle and working, and the app reads as IDE. The headless `agy` note is no record for any surface.
   assert.equal(routeOf(RECEIVER_ROUTES, 'antigravity', 'mailbox', 'idle', 'agy TUI').canSend, true)
-  assert.equal(routeOf(RECEIVER_ROUTES, 'antigravity', 'mailbox', 'working', 'agy TUI').canSend, false)
+  assert.equal(routeOf(RECEIVER_ROUTES, 'antigravity', 'mailbox', 'working', 'agy TUI').canSend, true)
   assert.equal(routeOf(RECEIVER_ROUTES, 'antigravity', 'mailbox', 'idle', 'IDE').canSend, true)
   assert.equal(routeOf(RECEIVER_ROUTES, 'antigravity', 'mailbox', 'working', 'IDE').canSend, true)
   assert.equal(routeOf(RECEIVER_ROUTES, 'antigravity', 'mailbox', 'ended', 'IDE').canSend, false)
@@ -10602,11 +10602,15 @@ test('a route recorded for one surface is not offered on another, and the matrix
   assert.equal(routeOf(surfaceOnly, 'alpha', 'mailbox', 'idle', 'CLI').canSend, true)
   assert.equal(routeOf(surfaceOnly, 'alpha', 'mailbox', 'idle', 'Web').canSend, false)
   assert.equal(isReceiverRoutes(surfaceOnly), true)
-  // agy TUI's idle route cites the TUI's own note; the app's note covers IDE.
-  const agyIdle = RECEIVER_ROUTES.find(one => one.agent === 'antigravity' && one.kind === 'mailbox').routes.idle
+  // agy TUI's idle and working routes cite the TUI's own notes; the app's note covers IDE.
+  const agyRoutes = RECEIVER_ROUTES.find(one => one.agent === 'antigravity' && one.kind === 'mailbox').routes
+  const agyIdle = agyRoutes.idle
+  const agyWorking = agyRoutes.working
   assert.equal(routeRecord(agyIdle, 'agy TUI'), 'docs/validation/2026-11-12-antigravity-tui-mailbox-live.md')
   assert.equal(routeRecord(agyIdle, 'IDE'), 'docs/validation/2026-11-13-antigravity-app-mailbox-live.md')
   assert.equal(routeRecord(agyIdle, 'constructor'), 'docs/validation/2026-11-13-antigravity-app-mailbox-live.md')
+  assert.equal(routeRecord(agyWorking, 'agy TUI'), 'docs/validation/2026-12-02-antigravity-agy-working-mailbox-live.md')
+  assert.equal(routeRecord(agyWorking, 'IDE'), 'docs/validation/2026-11-13-antigravity-app-mailbox-live.md')
   const { readReceiverRecords, renderMatrix } = await import('../scripts/messaging-matrix.mjs')
   const root = join(import.meta.dirname, '..')
   const rows = renderMatrix(await readReceiverRecords(root), 'docs/MESSAGING.md', root).split('\n')
@@ -10617,17 +10621,18 @@ test('a route recorded for one surface is not offered on another, and the matrix
   assert.ok(rowOf('DeepSeek Harness', 'Web').includes('2026-11-08-deepseek-harness-live.md'))
   assert.ok(!rowOf('DeepSeek Harness', 'TUI').includes('2026-11-08-deepseek-harness-live.md'))
   assert.ok(rowOf('Codex', 'CLI').includes('2026-11-12-codex-cli-mailbox-live.md'))
-  // Each Antigravity row cites the note that ran its own surface: the TUI's idle cell its own note, the app's
-  // cells the app note, and the editor, which has no run of its own, the route's note.
+  // Each Antigravity row cites the note that ran its own surface: the TUI's idle and working cells their own notes,
+  // the app's cells the app note, and the editor, which has no run of its own, the route's note.
   const cells = row => row.split(' | ')
   const agyMailbox = rowOf('Antigravity', 'agy TUI', 'hook-mailbox-antigravity.ts')
   assert.match(cells(agyMailbox)[4], /Verified/)
   assert.match(cells(agyMailbox)[7], /2026-11-12-antigravity-tui-mailbox-live\.md/)
-  assert.match(cells(agyMailbox)[8], /no live note/)
-  // The agy TUI turn-end hold (#2045) has its own row: idle reads now, cited to the Stop route's own note.
+  assert.match(cells(agyMailbox)[8], /2026-12-02-antigravity-agy-working-mailbox-live\.md/)
+  // The agy TUI turn-end hold (#2045) has its own row: idle reads now (Stop route note) and working mirrors the mailbox's note (#365).
   const agyHold = rowOf('Antigravity', 'agy TUI', 'hold-antigravity.ts')
   assert.match(cells(agyHold)[4], /Verified/)
   assert.match(cells(agyHold)[7], /^now · .*2026-11-26-antigravity-agy-stop-route-live\.md/)
+  assert.match(cells(agyHold)[8], /^nextTurn · .*2026-12-02-antigravity-agy-working-mailbox-live\.md/)
   assert.match(cells(rowOf('Antigravity', '2.0 Desktop App'))[4], /Verified/)
   assert.match(cells(rowOf('Antigravity', '2.0 Desktop App'))[7], /2026-11-13-antigravity-app-mailbox-live\.md/)
   assert.match(cells(rowOf('Antigravity', '2.0 Desktop App'))[8], /2026-11-13-antigravity-app-mailbox-live\.md/)
@@ -10653,6 +10658,44 @@ test('a working Codex CLI card sends at step end once its record names the live 
   const root = join(import.meta.dirname, '..')
   const row = renderMatrix(await readReceiverRecords(root), 'docs/MESSAGING.md', root).split('\n').find(one => one.startsWith('| Codex | CLI |'))
   assert.match(row.split(' | ')[8], /^stepEnd · \[docs\/validation\/2026-11-26-codex-cli-stop-live\.md\]/)
+})
+
+test('a board send to a working agy TUI mailbox with no hold active is accepted and offers Send on the page (#365)', async () => {
+  const note = 'docs/validation/2026-12-02-antigravity-agy-working-mailbox-live.md'
+  const mailbox = RECEIVER_ROUTES.find(one => one.agent === 'antigravity' && one.kind === 'mailbox').routes
+  assert.deepEqual(routeOf(RECEIVER_ROUTES, 'antigravity', 'mailbox', 'working', SURFACE_IDS.antigravityTui), { line: 'nextTurn', canSend: true })
+  assert.equal(routeRecord(mailbox.working, SURFACE_IDS.antigravityTui), note)
+  const dir = mkdtempSync(join(tmpdir(), 'agent-board-365-'))
+  try {
+    const now = Date.now()
+    const session = '22222222-3333-4444-8555-666666666666'
+    const store = openTestMessaging(dir, true, {
+      routes: RECEIVER_ROUTES,
+      stateOfSession: () => 'working',
+      holdsOn: () => [],
+    })
+    try {
+      const target = mailboxId('antigravity', session)
+      store.act('mailbox-turn', { agent: 'antigravity', session, surface: SURFACE_IDS.antigravityTui }, now)
+      const sent = store.act('send', { id: 'AB-ROUTE-antigravity', target, turn: 'session', text: 'Synthetic working note' }, now)
+      assert.equal(sent.status, 'queued')
+      assert.equal(sent.line, 'nextTurn')
+      const view = buildView(parseProgress(stateFile('antigravity', 'working', session)), [], null, now, 0, {}, EN)
+      const group = { now, repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] }
+      const snap = store.snapshot(now)
+      assert.equal(snap.mailboxes?.[0]?.surface, SURFACE_IDS.antigravityTui)
+      assert.deepEqual(snap.holds ?? [], [])
+      const model = realServeModel(view, [], EN, new Set(), false, snap, false, group, RECEIVER_ROUTES)
+      const row = [...model.idle, ...model.stopped, ...model.groups.flatMap(one => one.rows)].find(one => one.title === 'Route table')
+      assert.equal(row.canSend, true)
+      assert.equal(row.send, 'mailbox')
+      assert.equal(row.line, 'nextTurn')
+    } finally {
+      store.close()
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+  }
 })
 
 test('the line and Send of a route come from its record: no record gives none and Copy', () => {

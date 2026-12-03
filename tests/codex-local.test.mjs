@@ -13888,6 +13888,32 @@ test('an inherited deadline also bounds the board lock wait without losing the l
   assert.deepEqual(pendingFiles(f), [])
 }))
 
+// A machine reset can keep a lock's length but not its data: 92 NUL bytes where the owner record was (#2134).
+test('a reporter writes its event instead of queueing it when a reset left the board lock as NUL bytes (#2134)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  assert.equal(f.event('UserPromptSubmit').status, 0)
+  const lock = `${f.progress}.agent-board-lock`
+  f.save(lock, '\0'.repeat(92))
+  const past = new Date(Date.now() - 60_000)
+  utimesSync(lock, past, past)
+  const result = f.event('Stop')
+  assert.equal(result.status, 0, result.stderr)
+  assert.deepEqual(pendingFiles(f), [])
+  assert.match(readFileSync(f.progress, 'utf8'), /state=waiting/)
+  assert.equal(existsSync(lock), false)
+}))
+
+test('setup applies when a reset left its install lock as NUL bytes (#2134)', () => fixture(f => {
+  const lock = join(f.root, 'install.lock')
+  f.save(lock, '\0'.repeat(92))
+  const past = new Date(Date.now() - 120_000)
+  utimesSync(lock, past, past)
+  const result = f.install('--apply')
+  assert.equal(result.status, 0, result.stderr)
+  assert.ok(existsSync(f.progress))
+  assert.equal(existsSync(lock), false)
+}))
+
 test('a hook that replays a backlog past its inherited deadline keeps its own event queued', () => fixture(f => {
   assert.equal(f.install('--apply').status, 0)
   assert.equal(f.event('UserPromptSubmit').status, 0)
