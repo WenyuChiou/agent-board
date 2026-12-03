@@ -252,6 +252,8 @@ export const startCodexAppReceiver = ({
     // Whether it holds a conversation: attached, attaching, running a turn or still sending a receipt. The daemon receiver
     // attaches none of these (#2037), so two connections never contest one card.
     holds: (id: string): boolean => attached.has(id) || attaching.has(id) || running.has(id) || isSending(id),
+    // Whether it is running a turn of a conversation now, or still sending that turn's receipt.
+    isRunning: (id: string): boolean => running.has(id) || isSending(id),
     // How many background turns it is running now, or still sending the receipt of: the board does not stop for being
     // idle while one does.
     sending: () => new Set([...running, ...[...attached.keys(), ...draining.keys()].filter(isSending)]).size,
