@@ -2451,7 +2451,7 @@ describe('agy give-back when the hook ends with it unanswered (#2084)', { concur
   }))
 })
 
-for (let run = 0; run <= 20; run += 1) test("agy hold gives back an answer queued before the turn ended when agy logs more than one look reads as the hook claims it" + (run ? ` [TEMP repeat ${run}]` : ''), () => fixture('antigravity-cli', async f => {
+test("agy hold gives back an answer queued before the turn ended when agy logs more than one look reads as the hook claims it", () => fixture('antigravity-cli', async f => {
   f.say('Blue or green?')
   f.writeWaitingBlock()
   let isBusy = false
