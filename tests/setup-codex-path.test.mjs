@@ -1,10 +1,10 @@
 // #2195: npx puts the node_modules/.bin of the project it is started in first on PATH, and setup starts a
-// codex before the person's yes. Nothing from those folders may run, whatever the answer.
+// codex before the person's yes. Nothing of that project may run, whatever the answer.
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { delimiter, dirname, join, resolve } from 'node:path'
+import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { fixture } from './helpers/setup-fixture.mjs'
@@ -31,7 +31,9 @@ const plant = (bin, program, marker) => {
 
 // A Codex install set up from a copy of the package, with a stand-in system codex on PATH (unless `isBare`), and a
 // project that ships its own programs in its node_modules/.bin and the one above it, first on PATH as npx puts them.
-const scene = (f, { programs = ['codex'], isBare = false } = {}) => {
+// A project that `holds` a .git or a package.json also ships them in a folder of its own, which PATH names in full and
+// by a relative path, and in a folder below its root, where setup is started and which an empty entry names.
+const scene = (f, { programs = ['codex'], isBare = false, holds } = {}) => {
   f.env.USERPROFILE = f.env.HOME
   // The launcher updates only a Codex whose folder is the one setup picks, inside this home.
   f.env.CODEX_HOME = join(f.env.HOME, '.codex')
@@ -43,9 +45,17 @@ const scene = (f, { programs = ['codex'], isBare = false } = {}) => {
     copyFileSync(join(repo, path), join(pkg, path))
   }
   const data = join(f.root, 'data'), project = join(f.root, 'work', 'project'), marker = join(f.root, 'project-program-ran')
-  mkdirSync(project, { recursive: true })
+  const cwd = holds ? join(project, 'src') : project
+  mkdirSync(cwd, { recursive: true })
   const bins = [join(project, 'node_modules', '.bin'), join(dirname(project), 'node_modules', '.bin')]
-  for (const bin of bins) for (const program of programs) plant(bin, program, marker)
+  const own = holds ? [join(project, 'tools'), cwd] : []
+  if (holds) {
+    save(join(project, holds), '{}')
+    // The same name above the home folder makes no project of what holds the system codex.
+    save(join(f.root, holds), '{}')
+  }
+  for (const bin of [...bins, ...own]) for (const program of programs) plant(bin, program, marker)
+  const first = holds ? ['', '.', join('..', 'tools'), own[0], ...bins] : bins
   const where = ['--home', f.env.HOME, '--data-dir', data]
   const node = (args, { cwd = f.root, path = f.env.PATH, env = {}, input = '' } = {}) => {
     const result = spawnSync(process.execPath, args, { cwd, env: { ...f.env, PATH: path, ...env }, input, encoding: 'utf8', windowsHide: true, timeout: 90_000 })
@@ -56,7 +66,7 @@ const scene = (f, { programs = ['codex'], isBare = false } = {}) => {
   assert.equal(installed.status, 0, installed.stderr)
   commands.clear()
   const terminal = { AGENT_BOARD_SETUP_TTY: '1', AGENT_BOARD_TEST_PID: String(process.pid), CI: '1' }
-  const fromProject = (script, args, input, env = terminal) => node([join(pkg, script), ...args], { cwd: project, path: [...bins, f.env.PATH].join(delimiter), env, input })
+  const fromProject = (script, args, input, env = terminal) => node([join(pkg, script), ...args], { cwd, path: [...first, f.env.PATH].join(delimiter), env, input })
   return {
     pkg, data, project, bins, commands,
     script: join(data, 'agent-board.mjs'),
@@ -109,20 +119,26 @@ test('the launcher\'s update started from a project never starts the project\'s 
 
 // The board page starts codex by itself, so what the launcher opens must not search the project's folders either.
 test('the board the launcher opens from a project after a declined update gets no project folder on its PATH', () => fixture((_, f) => {
-  const s = scene(f)
+  const s = scene(f, { holds: 'package.json' })
   const seen = join(f.root, 'board-path')
   const head = readFileSync(s.script, 'utf8').split('\n', 1)[0]
   writeFileSync(s.script, `${head}\nimport { writeFileSync } from 'node:fs'\nwriteFileSync(${JSON.stringify(seen)}, process.env.PATH ?? '')\n`)
   s.age()
   const declined = s.open('n\n')
   assert.match(declined.stdout, /\[y\/N\]/, declined.stderr)
+  assert.equal(s.ran(), '', declined.stdout)
   const entries = readFileSync(seen, 'utf8').split(delimiter)
-  assert.deepEqual(entries.filter(entry => s.bins.includes(entry)), [], declined.stderr)
+  assert.deepEqual(entries.filter(entry => !isAbsolute(entry) || entry.startsWith(s.project) || s.bins.includes(entry)), [], declined.stderr)
   assert.ok(entries.includes(join(f.root, 'synthetic bin')), 'the other folders stay on PATH')
 }))
 
 test('setup --update started from a project never starts the project\'s codex, and reads trust through the system one', () => fixture((_, f) => {
   const s = scene(f)
+  answered(s, s.update)
+}))
+
+test('setup --update started below a project\'s root never starts a codex from a folder of the project that PATH names', () => fixture((_, f) => {
+  const s = scene(f, { holds: '.git' })
   answered(s, s.update)
 }))
 
@@ -132,9 +148,12 @@ test('a plain setup of an unchanged Codex install started from a project never s
   assert.equal(preview.status, 0, preview.stderr)
   assert.equal(s.ran(), '', preview.stdout)
   assert.equal(s.isSystemAsked(), true, 'the preview read Codex through the system codex')
+  s.commands.clear()
   const asked = s.ask('n\n')
   assert.equal(asked.status, 0, asked.stderr)
+  assert.match(asked.stdout, /Set these up\? \[Y\/n\]/, asked.stderr)
   assert.equal(s.ran(), '', asked.stdout)
+  assert.equal(s.isSystemAsked(), true, 'setup read Codex through the system codex before it asked')
 }))
 
 test('with only a project\'s codex on PATH, setup --update starts none', () => fixture((_, f) => {
@@ -146,7 +165,7 @@ test('with only a project\'s codex on PATH, setup --update starts none', () => f
 }))
 
 test('a system codex that finds node through env never gets a project\'s node', { skip: process.platform === 'win32' && 'npm\'s Windows shim is started by the Node that runs setup' }, () => fixture((_, f) => {
-  const s = scene(f, { programs: ['node'] })
+  const s = scene(f, { programs: ['node'], holds: 'package.json' })
   const system = join(f.root, 'synthetic bin', 'codex')
   writeFileSync(system, readFileSync(system, 'utf8').replace(/^#!.*/, '#!/usr/bin/env node'))
   const preview = s.preview()
