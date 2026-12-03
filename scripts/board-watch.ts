@@ -7,9 +7,11 @@
 // watch of its own once it exists. On Windows fs.watch can report no file name: that counts as a change.
 //
 // A watch that cannot be set up, or that stops with an error (its folder removed, the system out of
-// watches), is closed for good and isWatching() turns false; the server then checks on a timer instead.
+// watches), is closed and isWatching() turns false while the server checks on a timer instead;
+// it is armed again after a backing-off wait (WATCH_REARM_MIN_MS up to WATCH_REARM_MAX_MS) and
+// calls onRearm so the server takes a fresh read (#2153).
 // A watch can also set up fine and never report (WSL's /mnt/c, some network mounts): probe() stats the two paths,
-// and a change it sees with no event for it, still none 500 ms later, counts as the watch stopping.
+// and a change it sees with no event for it, still none WATCH_DEAF_MS later, counts as the watch stopping.
 import { statSync, watch as fsWatch } from 'node:fs'
 import type { FSWatcher } from 'node:fs'
 import { basename, dirname, extname } from 'node:path'
@@ -18,14 +20,39 @@ export type WatchFn = (path: string, listener: (event: string, name: string | Bu
 
 export type BoardWatch = { isWatching: () => boolean; probe: () => void; close: () => void }
 
-export const watchBoard = ({ progress, inbox, onChange, onFail, isOwn, watch = fsWatch }: {
+export const WATCH_DEAF_MS = 500
+export const WATCH_REARM_MIN_MS = 2_000
+export const WATCH_REARM_MAX_MS = 5 * 60_000
+export const WATCH_REARM_RESET_MS = 60_000
+
+export const watchBoard = ({
+  progress,
+  inbox,
+  onChange,
+  onFail,
+  onRearm,
+  isOwn,
+  watch = fsWatch,
+  now: clockNow = Date.now,
+  deafMs = WATCH_DEAF_MS,
+  rearmMinMs = WATCH_REARM_MIN_MS,
+  rearmMaxMs = WATCH_REARM_MAX_MS,
+  rearmResetMs = WATCH_REARM_RESET_MS,
+}: {
   progress: string
   inbox: string
   onChange: () => void
   // Called once, when the watch stops working; the caller falls back to its timer.
   onFail: () => void
+  // Called when a failed watch is armed again so the caller takes a fresh read (#2153).
+  onRearm?: () => void
   isOwn?: (name: string) => boolean
   watch?: WatchFn
+  now?: () => number
+  deafMs?: number
+  rearmMinMs?: number
+  rearmMaxMs?: number
+  rearmResetMs?: number
 }): BoardWatch => {
   const folder = dirname(progress)
   const stem = basename(progress, extname(progress))
@@ -35,6 +62,11 @@ export const watchBoard = ({ progress, inbox, onChange, onFail, isOwn, watch = f
   let inboxWatcher: FSWatcher | null = null
   let isFailed = false
   let isClosed = false
+  let deafTimer: ReturnType<typeof setTimeout> | null = null
+  let rearmTimer: ReturnType<typeof setTimeout> | null = null
+  let armedAt: number | null = null
+  let suspectAt: number | null = null
+  let rearmDelay = rearmMinMs
   // Events seen, and the stamp of the two paths with the event count when it was taken.
   let events = 0
   const stampOf = (path: string): string => {
@@ -46,62 +78,130 @@ export const watchBoard = ({ progress, inbox, onChange, onFail, isOwn, watch = f
   const stamp = (): string => `${stampOf(progress)}|${stampOf(inbox)}`
   let lastStamp = stamp()
   let eventsAtStamp = 0
+  const clearDeaf = (): void => {
+    if (deafTimer !== null) clearTimeout(deafTimer)
+    deafTimer = null
+    suspectAt = null
+  }
+  const clearTimers = (): void => {
+    clearDeaf()
+    if (rearmTimer !== null) clearTimeout(rearmTimer)
+    rearmTimer = null
+  }
   const closeAll = (): void => {
     for (const one of watchers.splice(0)) { try { one.close() } catch {} }
     inboxWatcher = null
   }
-  const fail = (): void => {
-    if (isFailed || isClosed) return
-    isFailed = true
-    closeAll()
-    onFail()
-  }
-  const open = (path: string, listener: (name: string | null) => void): FSWatcher | null => {
-    const one = watch(path, (_event, name) => { events += 1; listener(name === null || name === undefined ? null : String(name)) })
-    one.on('error', fail)
+  const open = (path: string, listener: (name: string | null) => void): FSWatcher => {
+    const one = watch(path, (_event, name) => {
+      events += 1
+      clearDeaf()
+      listener(name === null || name === undefined ? null : String(name))
+    })
+    one.on('error', () => fail())
     watchers.push(one)
     return one
   }
   // The inbox folder may not exist yet: its first file makes it, and the folder watch then arms it.
-  const armInbox = (): void => {
-    if (inboxWatcher !== null || isFailed || isClosed) return
-    try { inboxWatcher = open(inbox, () => onChange()) } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') fail()
+  const armInbox = (): boolean => {
+    if (inboxWatcher !== null || isFailed || isClosed) return true
+    try {
+      inboxWatcher = open(inbox, () => onChange())
+      return true
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === 'ENOENT'
     }
   }
-  try {
-    open(folder, name => {
-      // The inbox folder keeps its own name whatever progress.md is called (a custom --progress-file).
-      if (name !== null && !name.startsWith(stem) && name !== inboxName) return
-      if (name !== null && name !== progressName && name !== inboxName) {
-        // A temporary or lock file changes nothing a page shows: the rename that puts a copy in place names the
-        // real file. A companion file the server just wrote for its own read is not news either (#2067); the
-        // same name changed by another writer still is, so it is told apart by its stamp, not by its name.
-        if (/\.board-tmp$|\.tmp$|\.tmp-.+-\d+$|\.agent-board-lock/.test(name) || isOwn?.(name)) return
-      }
-      if (name === null || name === inboxName) armInbox()
-      onChange()
-    })
-  } catch {
-    fail()
-    return { isWatching: () => false, probe: () => {}, close: () => { isClosed = true } }
+  const onInboxError = (): void => {
+    if (!armInbox()) fail()
   }
-  armInbox()
+  const armAll = (): boolean => {
+    try {
+      open(folder, name => {
+        // The inbox folder keeps its own name whatever progress.md is called (a custom --progress-file).
+        if (name !== null && !name.startsWith(stem) && name !== inboxName) return
+        if (name !== null && name !== progressName && name !== inboxName) {
+          // A temporary or lock file changes nothing a page shows: the rename that puts a copy in place names the
+          // real file. A companion file the server just wrote for its own read is not news either (#2067); the
+          // same name changed by another writer still is, so it is told apart by its stamp, not by its name.
+          if (/\.board-tmp$|\.tmp$|\.tmp-.+-\d+$|\.agent-board-lock/.test(name) || isOwn?.(name)) return
+        }
+        if (name === null || name === inboxName) onInboxError()
+        onChange()
+      })
+      if (!armInbox()) {
+        closeAll()
+        return false
+      }
+      return true
+    } catch {
+      closeAll()
+      return false
+    }
+  }
+  const scheduleRearm = (): void => {
+    if (isClosed) return
+    if (rearmTimer !== null) clearTimeout(rearmTimer)
+    const waitMs = rearmDelay
+    rearmDelay = Math.min(rearmDelay * 2, rearmMaxMs)
+    rearmTimer = setTimeout(() => {
+      rearmTimer = null
+      rearm()
+    }, waitMs)
+    rearmTimer.unref?.()
+  }
+  const fail = (): void => {
+    if (isFailed || isClosed) return
+    const at = clockNow()
+    const healthyUntil = suspectAt ?? at
+    if (armedAt !== null && healthyUntil - armedAt >= rearmResetMs) rearmDelay = rearmMinMs
+    clearDeaf()
+    isFailed = true
+    armedAt = null
+    closeAll()
+    onFail()
+    scheduleRearm()
+  }
+  const rearm = (): void => {
+    if (isClosed) return
+    eventsAtStamp = events
+    lastStamp = stamp()
+    isFailed = false
+    if (!armAll()) {
+      isFailed = true
+      scheduleRearm()
+      return
+    }
+    armedAt = clockNow()
+    suspectAt = null
+    onRearm?.()
+  }
+  if (armAll()) armedAt = clockNow()
+  else fail()
   return {
     isWatching: () => !isFailed && !isClosed,
     probe: () => {
       if (isFailed || isClosed) return
+      const at = clockNow()
+      if (armedAt !== null && suspectAt === null && at - armedAt >= rearmResetMs) rearmDelay = rearmMinMs
       const now = stamp()
       const before = eventsAtStamp
       eventsAtStamp = events
       if (now === lastStamp) return
       lastStamp = now
-      if (events !== before) return
-      // An event can trail the write a little: only one still missing 500 ms on means the watch is deaf.
-      setTimeout(() => { if (events === before) fail() }, 500).unref()
+      if (events !== before || deafTimer !== null) return
+      // An event can trail the write a little: only one still missing deafMs on means the watch is deaf.
+      suspectAt = at
+      deafTimer = setTimeout(() => {
+        deafTimer = null
+        if (!isClosed && !isFailed && events === before) fail()
+        else suspectAt = null
+      }, deafMs)
+      deafTimer.unref?.()
     },
     close: () => {
       isClosed = true
+      clearTimers()
       closeAll()
     },
   }

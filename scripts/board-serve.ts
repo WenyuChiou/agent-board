@@ -1576,7 +1576,7 @@ export const startServer = (o: ServeOptions): void => {
     messaging.markPublished()
     if (o.watch !== undefined) {
       const { progress, inbox, fs, isOwn } = o.watch
-      boardWatch = watchBoard({ progress, inbox, onChange: wakeAll, onFail: () => { syncFallback(); wakeAll() }, ...(fs === undefined ? {} : { watch: fs }), ...(isOwn === undefined ? {} : { isOwn }) })
+      boardWatch = watchBoard({ progress, inbox, onChange: wakeAll, onFail: () => { syncFallback(); wakeAll() }, onRearm: () => { syncFallback(); wakeAll() }, ...(fs === undefined ? {} : { watch: fs }), ...(isOwn === undefined ? {} : { isOwn }) })
       if (o.addressFile !== undefined) {
         try {
           const watchFn = fs ?? fsWatch
