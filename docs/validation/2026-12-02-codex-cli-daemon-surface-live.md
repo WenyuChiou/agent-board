@@ -29,6 +29,18 @@ The last column is `main`'s `codexSurface` applied to the recorded values.
 - The two variables are the service's environment. In the runs here every service session had `socket` set and `override` unset.
 - The VS Code extension, from its installed code (26.1120.50957), not run: it starts its own `codex app-server` over stdio with `override` set to `codex_vscode`, not the background service.
 
+## For #2014: a wait for a service-run session
+
+Slice 2 of #2030 changes no production code (maintainer, 2026-12-02): the wait is for a `--no-daemon` terminal, and a plain terminal keeps the daemon receiver, which starts a turn once its turn has ended. Whether a service-run session should wait too is the owner's call when #2014's park is lifted. What it would take:
+
+1. Reading such a session as the CLI is a few lines in `codexSurface`, but the same function gates `main`'s turn-start and `Stop` step-end hand-overs, so both would switch on for every plain terminal session.
+2. The daemon receiver already serves those sessions, on the surface `Codex daemon`. A hook reading `CLI` cannot claim a message saved there (`claimMessages`), and its mailbox sits beside the live connection: which one takes which message needs a rule.
+3. The step-end live record ([2026-11-26](2026-11-26-codex-cli-stop-live.md)) ran with `--no-daemon`; a service-run hook has none.
+4. A wait would run inside the service, which outlives a closed terminal, so ending Codex means something else there.
+5. A version check on `cli_version` reads the service's version, so a 0.167.0 terminal beside a newer service would pass it.
+
+Two ways to do it: give the wait its own check and let a service-run `Stop` claim `Codex daemon` messages, or read service-run sessions as the CLI. Either needs an issue, a case table and a live record of its own.
+
 ## Not covered
 
 - L2 and L3, the VS Code extension run live, a client other than a terminal creating a session on the service, Linux and macOS.
