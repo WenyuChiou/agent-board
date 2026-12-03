@@ -140,7 +140,7 @@ export const pressTarget = (view: View, button: string, s: Strings = ZH_TW): { k
   const asks = [...view.waiting, ...view.hidden, ...(view.reminder ?? []), ...(view.older ?? [])]
   const ask = asks.sort((a, b) => b.key.length - a.key.length).find(item => button === `ask::${item.key}` || button.startsWith(`${item.key}::`))
   if (ask !== undefined) return { key: ask.key, revision: JSON.stringify([ask.questionId, ask.text, ask.note]), label: ask.task }
-  const rows = [...view.due, ...view.active, ...view.idle, ...view.stopped, ...view.groups.flatMap(group => group.rows)]
+  const rows = [...view.due, ...view.active, ...view.idle, ...view.stopped, ...view.groups.flatMap(group => group.rows), ...(view.doneRows ?? []).filter(row => row.confirm != null)]
   const row = rows.find(item => button === item.key)
     ?? rows.sort((a, b) => b.key.length - a.key.length).find(item => button.startsWith(`${item.key}::`))
   if (row !== undefined) return { key: row.key, revision: JSON.stringify([row.title, row.steps]), label: row.title }
@@ -822,6 +822,11 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
   }
 
   const nearest = view.due[0]
+  const unconfirmedDoneByKey = new Map((view.doneRows ?? []).filter(row => row.confirm != null).map(row => [row.key, row]))
+  const extraDone = [...unconfirmedDoneByKey.values()].filter(row => !view.recent.some(one => one.key === row.key))
+  const recentCount = view.recent.length + extraDone.length
+  const hasBulkArchivableRecent = view.recent.some(item => !unconfirmedDoneByKey.has(item.key))
+
   const isEmpty =
     view.current === null &&
     view.waiting.length === 0 &&
@@ -829,7 +834,7 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
     view.active.length === 0 &&
     view.idle.length === 0 &&
     view.stopped.length === 0 &&
-    view.recent.length === 0
+    recentCount === 0
 
   return (
     <Box flexDirection="column">
@@ -996,26 +1001,45 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
           </Box>
         ))}
 
-      {view.recent.length > 0 && fold('recent', s.sectionRecent, view.recent.length, 'done', '')}
+      {recentCount > 0 && fold('recent', s.sectionRecent, recentCount, 'done', '')}
       {isOpen('recent') && (
         <Box flexDirection="column" paddingLeft={1}>
-          {view.recent.map(item => (
-            <Box key={item.key} flexDirection="column">
-              <Box flexDirection="row">
-                <Text color={palette.done}>✓ </Text>
-                <Text color={palette.muted} wrap="truncate-end">
-                  {[item.project, item.title, item.when].filter(part => part !== '').join(' · ')}
-                </Text>
+          {view.recent.map(item => {
+            const doneRow = unconfirmedDoneByKey.get(item.key)
+            if (doneRow !== undefined) {
+              return (
+                <Box key={item.key} flexDirection="column" marginTop={1}>
+                  {taskRow(doneRow, true)}
+                  {shelfQuestions(item.questions ?? [], item.key)}
+                </Box>
+              )
+            }
+            return (
+              <Box key={item.key} flexDirection="column">
+                <Box flexDirection="row">
+                  <Text color={palette.done}>✓ </Text>
+                  <Text color={palette.muted} wrap="truncate-end">
+                    {[item.project, item.title, item.when].filter(part => part !== '').join(' · ')}
+                  </Text>
+                </Box>
+                {shelfQuestions(item.questions ?? [], item.key)}
               </Box>
-              {shelfQuestions(item.questions ?? [], item.key)}
+            )
+          })}
+          {extraDone.map(doneRow => (
+            <Box key={doneRow.key} flexDirection="column" marginTop={1}>
+              {taskRow(doneRow, true)}
+              {shelfQuestions(doneRow.questions ?? [], doneRow.key)}
             </Box>
           ))}
-          <Box>
-            <Button key="archive" plain onPress={buttonPress('archive', actions.archive)}>
-              {s.archiveNow}
-            </Button>
-          </Box>
-          {cardResult('archive')}
+          {hasBulkArchivableRecent && (
+            <Box>
+              <Button key="archive" plain onPress={buttonPress('archive', actions.archive)}>
+                {s.archiveNow}
+              </Button>
+            </Box>
+          )}
+          {hasBulkArchivableRecent && cardResult('archive')}
         </Box>
       )}
 
