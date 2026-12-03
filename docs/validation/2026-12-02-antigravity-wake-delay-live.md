@@ -98,8 +98,8 @@ is #2175.
 #2166 as built at commit f9563e71, which waited 1 s from the end mark, with the board's own hooks, sidecar and board
 server, in the same test home, app version and project, in a new conversation. In that build a mark carried a token of
 its own and the wait followed the last `Stop` line; later commits of #2166 give a mark its `Stop` line's token, wait for
-every `Stop` line to be settled and keep the 10 s wait, and no live run was made of them. The model and permission mode
-were not read again.
+every `Stop` line to be settled and keep the 10 s wait, and this run was not of them: they have
+[a run of their own](2026-12-03-antigravity-wake-final-live.md). The model and permission mode were not read again.
 `setup --update --apply` changes code an agent runs only after a person types the answer, so the build was installed
 fresh into a throwaway home, and the test home's Antigravity hooks file, sidecar settings and sidecar script were pointed
 at it (copied aside first and put back afterwards). A script pressed Send through the board's `/api/messages/send`, read
@@ -130,7 +130,7 @@ Such a message stays queued, is not woken a second time and waits for a later tu
 - The board's own hooks and sidecar in runs 1-3: both were replaced by probes, so the two `Stop` commands the board
   installs ran only in the run of the build.
 - #2166 as it ends (10 s once every `Stop` line is settled, a mark matched to its line by token): changed after the run
-  of the build and covered by its tests only. No run in this note waited 10 s.
+  of the build. No run in this note waited 10 s; [a later run](2026-12-03-antigravity-wake-final-live.md) did.
 - Turns that call tools: the 77 `Stop`s the probes logged came from one conversation and all ended `NO_TOOL_CALL`, and
   the turns of the build's run were asked to use none.
 - A call made between the `Stop` hook's output and its return: the probe sent either after the return or while the hook
