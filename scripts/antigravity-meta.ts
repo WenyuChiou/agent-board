@@ -218,6 +218,8 @@ export const antigravityConversationMark = (transcriptPath: unknown, home: strin
 const LOG_CHUNK = 1_048_576
 const LOG_READS_PER_LOOK = 16
 const LOG_LINE_MAX = 4096
+// How much one read past the look's first size takes: agy writes a few lines a second at most.
+const LOG_AFTER_SIZE = 65_536
 // How much of the log just before where the watch read to it keeps, to tell the same file from one written anew.
 const LOG_TAIL = 64
 const LOG_PREFIX = String.raw`^[IWEF]\d{4} \d{2}:\d{2}:\d{2}\.\d+ +\d+ [\w.-]+:\d+\] `
@@ -274,9 +276,12 @@ export const antigravityLogWatch = (transcriptPath: unknown, home: string, conve
   return () => readFrom((fd, stat) => {
     if (stat.identity !== identity || stat.size < offset) return null
     if (tail !== '' && readAt(fd, offset - tail.length, tail.length) !== tail) return null
-    for (let reads = 0; offset < stat.size && reads < LOG_READS_PER_LOOK; reads++) {
-      const text = readAt(fd, offset, Math.min(stat.size - offset, LOG_CHUNK))
-      if (text === '') break
+    // Past the size taken as the look began, the look reads on until a read finds nothing, so a line agy wrote while the hook
+    // stalled after taking that size is read too (#2171): a hold reads the log after the conversation's mark, and only a line
+    // written after the look's last read is left to the next look.
+    for (let reads = 0; reads < LOG_READS_PER_LOOK; reads++) {
+      const text = readAt(fd, offset, offset < stat.size ? Math.min(stat.size - offset, LOG_CHUNK) : LOG_AFTER_SIZE)
+      if (text === '') return offset < stat.size ? null : false
       offset += text.length
       tail = (tail + text.slice(-LOG_TAIL)).slice(-LOG_TAIL)
       const lines = (carry + text).split('\n')
@@ -288,7 +293,7 @@ export const antigravityLogWatch = (transcriptPath: unknown, home: string, conve
       }
       if (carry.length > LOG_LINE_MAX) { carry = ''; isCut = true }
     }
-    return offset < stat.size ? null : false
+    return null
   })
 }
 

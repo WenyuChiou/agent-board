@@ -527,38 +527,46 @@ export const isWalFold = (was: string, now: string | null): boolean => {
     return part === '' ? null : Number(part.split(':')[0])
   }
   if (now === null) return false
-  const before = walSize(was)
-  const after = walSize(now)
   const [wasDatabase, wasLog] = was.split('|')
   const [nowDatabase, nowLog] = now.split('|')
+  // A fold writes a database the hold already watched, so a mark with no database, before or after, is never one.
+  if (!wasDatabase || !nowDatabase) return false
+  const before = walSize(was)
+  const after = walSize(now)
   return before !== null && (after === null || after < before || nowLog === wasLog && nowDatabase !== wasDatabase)
 }
 
-// The most reads one look makes, after its first, for two reads of the mark to agree.
-const MARK_READS = 3
-// One look at the conversation's mark while a hold waits (#2045, #2171): whether the turn was taken, and the mark the next look
-// compares with. The long hold watches on from a fold (isWalFold); any other change takes the turn. The mark's two file reads
-// can straddle a fold and pair the old database with no log, so a fold's mark counts only once a second read agrees with it:
-// the look reads on until two reads agree and judges that mark, so the baseline is the folded files and a later write is
-// compared with them, not with the log from before the fold. Reads that never agree, or that fail, take the turn.
-export const markLook = (was: string, mark: string | null, isLong: boolean, readAgain: () => string | null): { isTaken: boolean; mark: string } => {
-  if (mark === was) return { isTaken: false, mark: was }
-  if (!isLong || mark === null || !isWalFold(was, mark)) return { isTaken: true, mark: was }
-  let now = mark
-  for (let read = 0; read < MARK_READS; read++) {
-    const again = readAgain()
-    if (again === null) break
-    if (again === now) return now === was || isWalFold(was, now) ? { isTaken: false, mark: now } : { isTaken: true, mark: was }
-    now = again
+// The most reads of the mark one settled read makes.
+const MARK_READS = 4
+// The conversation's mark once two reads in a row agree (#2171), for the long hold's baseline and for each of its looks: the
+// mark's two file reads can straddle a fold and pair the old database with no log, which is no mark agy ever left. Null when
+// no two reads in a row agree, or every read fails.
+export const settledMark = (read: () => string | null): string | null => {
+  let last = read()
+  for (let reads = 1; reads < MARK_READS; reads++) {
+    const now = read()
+    if (now === last) return now
+    last = now
   }
+  return null
+}
+
+// One look at the conversation's mark while a hold waits (#2045, #2171): whether the turn was taken, and the mark the next look
+// compares with. A fold and agy's database write after Esc can leave the same files, so the mark never clears a key press;
+// agy's log decides (turnLook). The mark only ends a hold: the long hold watches on from a fold (isWalFold), and any other
+// change, or a mark that cannot be read, takes the turn.
+export const markLook = (was: string, mark: string | null, isLong: boolean): { isTaken: boolean; mark: string } => {
+  if (mark === was) return { isTaken: false, mark: was }
+  if (isLong && mark !== null && isWalFold(was, mark)) return { isTaken: false, mark }
   return { isTaken: true, mark: was }
 }
 
-// One look at whether agy's turn was taken while a hold waits (#2045, #2171): the conversation's mark, then agy's log. agy logs
-// Esc or Ctrl+C about a second before the database write that follows it, so with the log read after every mark read, a
-// database write a mark read saw, even one that looks like a fold, comes with a line the log read sees.
+// One look at whether agy's turn was taken while a hold waits (#2045, #2171): the conversation's mark, settled for the long
+// hold, then agy's log, read to its end. agy logs Esc or Ctrl+C about a second before the database write that follows it, so
+// a write any mark read saw comes with a line the log read sees. The log read is the last read before the hold decides: no
+// read may come after it, or a key logged during that read would be judged by a read that cannot see it.
 export const turnLook = (was: string, isLong: boolean, readMark: () => string | null, readLog: () => unknown): { isTaken: boolean; mark: string } => {
-  const look = markLook(was, readMark(), isLong, readMark)
+  const look = markLook(was, isLong ? settledMark(readMark) : readMark(), isLong)
   return readLog() !== false ? { isTaken: true, mark: was } : look
 }
 
@@ -692,8 +700,10 @@ export const deliverAntigravityStopWait = async (
   // With no database or no log to watch it does not hold, and a log it can no longer read ends the hold, so an answer waits for
   // the next turn rather than going to a turn that may be gone. The database alone would miss the first second after Esc or
   // Ctrl+C, and alt+m altogether.
-  let turnMark = antigravityConversationMark(raw.transcriptPath, home, session)
-  if (turnMark === null || logWatch === null) return false
+  const readMark = (): string | null => antigravityConversationMark(raw.transcriptPath, home, session)
+  // The long hold takes its baseline as it takes every look, settled, and does not start with no database to watch (#2171).
+  let turnMark = isLong ? settledMark(readMark) : readMark()
+  if (turnMark === null || isLong && turnMark.startsWith('|') || logWatch === null) return false
   // Once seen, a taken turn stays taken.
   let isTaken = false
   const isTurnGone = (): boolean => {
@@ -701,7 +711,7 @@ export const deliverAntigravityStopWait = async (
     if (isAgyGone()) return isTaken = true
     // agy folds the database's write-ahead log into it now and then while the turn waits, with no key pressed (live, 26 s into a
     // long hold: the log file went and the database grew). The long hold watches on from such a fold; any other change ends it.
-    const look = turnLook(turnMark, isLong, () => antigravityConversationMark(raw.transcriptPath, home, session), logWatch)
+    const look = turnLook(turnMark, isLong, readMark, logWatch)
     turnMark = look.mark
     return isTaken = look.isTaken
   }

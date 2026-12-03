@@ -72,7 +72,9 @@ const fixture = async (folder, fn) => {
     // agy's own database of this conversation: agy writes it about a second after the person stops the turn (Esc, Ctrl+C), and
     // not while a turn-end hook waits (#2045 A2). A synthetic stand-in, never a real agy file.
     const conversation = join(home, '.gemini', folder, 'conversations', `${session}.db-wal`)
+    const database = join(home, '.gemini', folder, 'conversations', `${session}.db`)
     mkdirSync(dirname(conversation), { recursive: true })
+    writeFileSync(database, 'synthetic conversation database\n')
     writeFileSync(conversation, 'synthetic conversation log\n')
     const stopTurn = () => appendFileSync(conversation, 'synthetic write when the person stops the turn\n')
     const dropConversation = () => rmSync(dirname(conversation), { recursive: true, force: true })
@@ -253,7 +255,7 @@ const fixture = async (folder, fn) => {
       }
     }
 
-    await fn({ home, root, script, progress, directory, transcript, env, call, spawnAsync, seed, state, one, writeWaitingBlock, say, append, startStandInServer, stopTurn, dropConversation, agyLog, logLine, cancelInLog, sendNowInLog, addProcess, children })
+    await fn({ home, root, script, progress, directory, transcript, env, call, spawnAsync, seed, state, one, writeWaitingBlock, say, append, startStandInServer, stopTurn, dropConversation, agyLog, logLine, cancelInLog, sendNowInLog, addProcess, children, database })
   } finally {
     for (const child of children) { try { child.kill('SIGKILL') } catch {} }
     for (const server of servers) { try { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)) } catch {} }
@@ -1019,6 +1021,15 @@ const waitFor = async (check, ms = 6000) => {
   }
 }
 
+// The env for f.spawnAsync that makes one agy write land between two of the hook's own file reads, once the test writes the
+// trigger file (tests/helpers/agy-fs-race.mjs, #2171).
+const fsRace = (f, mode, line = '') => ({
+  NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import="${new URL('./helpers/agy-fs-race.mjs', import.meta.url).href}"`.trim(),
+  AGENT_BOARD_TEST_FS_RACE: mode,
+  AGENT_BOARD_TEST_FS_RACE_TRIGGER: join(f.home, 'fs-race.trigger'),
+  AGENT_BOARD_TEST_FS_RACE_LINE: line,
+})
+
 test('agy hold stops and claims nothing once the person stops the turn, so a later answer waits for the next turn', () => fixture('antigravity-cli', async f => {
   f.say('Blue or green?')
   f.writeWaitingBlock()
@@ -1553,9 +1564,18 @@ test('agy long hold: a write-ahead log that went or shrank, or a database writte
   assert.equal(delivery.isWalFold('10:1|', '60:3|'), false)
   assert.equal(delivery.isWalFold('10:1|', '60:3|5:6'), false)
   assert.equal(delivery.isWalFold('10:1|50:2', null), false)
+  // A database that cannot be read beside a log that can is never a fold, so the hold ends rather than watch nothing.
+  assert.equal(delivery.isWalFold('10:1|50:2', '|50:2'), false)
+  assert.equal(delivery.isWalFold('10:1|50:2', '|40:3'), false)
+  assert.equal(delivery.markLook('10:1|50:2', '|50:2', true).isTaken, true)
+  // Nor is a database written after a mark that had none: the hold watched no database, so it cannot tell a fold.
+  assert.equal(delivery.isWalFold('|50:2', '60:3|'), false)
+  assert.equal(delivery.markLook('|50:2', '60:3|', true).isTaken, true)
   // A look that lands while the fold is under way watches on, and the finished fold then becomes the baseline.
-  assert.deepEqual(delivery.markLook('10:1|50:2', '60:3|50:2', true, () => '60:3|50:2'), { isTaken: false, mark: '60:3|50:2' })
-  assert.deepEqual(delivery.markLook('60:3|50:2', '90:4|', true, () => '90:4|'), { isTaken: false, mark: '90:4|' })
+  assert.deepEqual(delivery.markLook('10:1|50:2', '60:3|50:2', true), { isTaken: false, mark: '60:3|50:2' })
+  assert.deepEqual(delivery.markLook('60:3|50:2', '90:4|', true), { isTaken: false, mark: '90:4|' })
+  // A mark that could not be read takes the turn.
+  assert.deepEqual(delivery.markLook('10:1|50:2', null, true), { isTaken: true, mark: '10:1|50:2' })
 })
 
 test('agy long hold takes the mark after a write-ahead-log fold as its baseline only once a second read agrees, so a fold between the database and log reads does not end the hold', async () => {
@@ -1584,28 +1604,36 @@ test('agy long hold takes the mark after a write-ahead-log fold as its baseline 
       return realLstat(path, ...rest)
     }
     syncBuiltinESMExports()
-    let straddled
-    try { straddled = read() } finally {
+    const marks = []
+    const loggedRead = () => {
+      const mark = read()
+      marks.push(mark)
+      return mark
+    }
+    let settled
+    try { settled = delivery.settledMark(loggedRead) } finally {
       fs.lstatSync = realLstat
       syncBuiltinESMExports()
     }
     assert.ok(hasFolded, 'the fold ran between the two reads')
-    assert.equal(straddled, `${before.split('|')[0]}|`, 'the mark pairs the database from before the fold with no log')
-    // The look that read across the fold reads on until two reads agree: not taken, and the folded files become the baseline.
+    assert.equal(marks[0], `${before.split('|')[0]}|`, 'the first read pairs the database from before the fold with no log')
+    // The read across the fold is not taken as the mark: reads go on until two agree, and the folded files are the mark.
     const folded = read()
-    assert.notEqual(folded, straddled)
-    const first = delivery.markLook(before, straddled, true, read)
-    assert.deepEqual(first, { isTaken: false, mark: folded })
-    assert.deepEqual(delivery.markLook(first.mark, read(), true, read), { isTaken: false, mark: folded })
+    assert.notEqual(folded, marks[0])
+    assert.equal(settled, folded)
+    assert.deepEqual(delivery.markLook(before, settled, true), { isTaken: false, mark: folded })
+    assert.deepEqual(delivery.markLook(folded, delivery.settledMark(read), true), { isTaken: false, mark: folded })
     // A later write is compared with the folded files, not with the log from before the fold, so a log smaller than that one
     // (agy's database write after Esc) still takes the turn; and the 30 s hold still ends on a fold.
     writeFileSync(wal, 'w'.repeat(512))
-    assert.deepEqual(delivery.markLook(first.mark, read(), true, read), { isTaken: true, mark: folded })
-    assert.equal(delivery.markLook(before, folded, false, read).isTaken, true)
-    // Reads that never agree, or a read that fails, take the turn.
+    assert.deepEqual(delivery.markLook(folded, delivery.settledMark(read), true), { isTaken: true, mark: folded })
+    assert.equal(delivery.markLook(before, folded, false).isTaken, true)
+    // Reads that never agree, or a read that fails, give no mark, and no mark takes the turn.
     let reads = 0
-    assert.deepEqual(delivery.markLook(before, straddled, true, () => `${reads++}:1|`), { isTaken: true, mark: before })
-    assert.deepEqual(delivery.markLook(before, straddled, true, () => null), { isTaken: true, mark: before })
+    assert.equal(delivery.settledMark(() => `${reads++}:1|`), null)
+    assert.equal(reads, 4, 'at most four reads')
+    assert.equal(delivery.settledMark(() => null), null)
+    assert.deepEqual(delivery.markLook(before, null, true), { isTaken: true, mark: before })
   } finally {
     fs.lstatSync = realLstat
     syncBuiltinESMExports()
@@ -1636,6 +1664,64 @@ test("agy long hold reads agy's log after the conversation's mark, so a database
   assert.deepEqual(delivery.turnLook(was, false, () => escWrite, () => false), { isTaken: true, mark: was })
 })
 
+test("agy's log watch reads on past the size it took as the look began, so an Esc line agy wrote while the hook stalled after taking that size ends the hold", async () => {
+  const meta = await importTs('../scripts/antigravity-meta.ts')
+  const fs = createRequire(import.meta.url)('node:fs')
+  const home = mkdtempSync(join(tmpdir(), 'agy-log-stall-'))
+  const log = join(home, '.gemini', 'antigravity-cli', 'cli.log')
+  const id = 'synthetic-log-stall'
+  const realFstat = fs.fstatSync
+  try {
+    mkdirSync(dirname(log), { recursive: true })
+    writeFileSync(log, 'I1130 00:00:00.000000    1 main.go:1] synthetic start\n')
+    for (const isLong of [true, false]) {
+      const watch = meta.antigravityLogWatch(undefined, home, id, isLong)
+      assert.equal(watch(), false)
+      // The look takes the log's size, the hook stalls, and agy logs Esc meanwhile.
+      let hasStalled = false
+      fs.fstatSync = (...args) => {
+        const stat = realFstat(...args)
+        if (!hasStalled) {
+          hasStalled = true
+          appendFileSync(log, `I1130 00:00:01.000000    1 conversation_manager.go:2194] Cancelling in-progress response for conversation ${id}\n`)
+        }
+        return stat
+      }
+      syncBuiltinESMExports()
+      let look
+      try { look = watch() } finally {
+        fs.fstatSync = realFstat
+        syncBuiltinESMExports()
+      }
+      assert.ok(hasStalled, 'the line was written after the look took the size')
+      assert.equal(look, true, `${isLong ? 'long' : '30 s'} hold: the look read the Esc line written after it took the size`)
+    }
+  } finally {
+    fs.fstatSync = realFstat
+    syncBuiltinESMExports()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test("agy's log watch cannot tell after sixteen reads of new lines in one look, and the hold ends", async () => {
+  const meta = await importTs('../scripts/antigravity-meta.ts')
+  const home = mkdtempSync(join(tmpdir(), 'agy-log-flood-'))
+  const log = join(home, '.gemini', 'antigravity-cli', 'cli.log')
+  try {
+    mkdirSync(dirname(log), { recursive: true })
+    writeFileSync(log, 'I1130 00:00:00.000000    1 main.go:1] synthetic start\n')
+    const watch = meta.antigravityLogWatch(undefined, home, 'synthetic-log-flood', true)
+    assert.equal(watch(), false)
+    // More new lines than sixteen reads of 1 MiB hold: the look cannot tell whether an Esc line lies past them.
+    appendFileSync(log, Buffer.alloc(17 * 1_048_576, 'I1130 00:00:00.000000    1 main.go:1] synthetic line\n'))
+    assert.equal(watch(), null)
+    // A look that cannot tell ends the hold, whatever the mark says.
+    assert.deepEqual(delivery.turnLook('10:1|50:2', true, () => '10:1|50:2', () => null), { isTaken: true, mark: '10:1|50:2' })
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
 test("agy StopHold watches on after agy folds the conversation's write-ahead log into its database, and hands over a later answer", () => fixture('antigravity-cli', async f => {
   f.say('Blue or green?')
   f.writeWaitingBlock()
@@ -1651,6 +1737,86 @@ test("agy StopHold watches on after agy folds the conversation's write-ahead log
   const res = await pending
   assert.equal(res.status, 0, res.stderr)
   assert.match(JSON.parse(res.stdout.trim()).reason, /Blue after the fold/)
+}))
+
+test("agy long hold takes its first mark only once two reads agree, so a fold between the first mark's two reads does not stop the hold from starting", () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  // agy folds the log into the database as the hook reads the first mark: the database is read before the fold, the log after it.
+  const trigger = join(f.home, 'fs-race.trigger')
+  writeFileSync(trigger, '')
+  const srv = await f.startStandInServer(null)
+  const pending = f.spawnAsync('StopHold', {}, { deadlineMs: 9000, env: fsRace(f, 'fold-first-mark') })
+  await waitFor(() => srv.pingHolds.some(one => one !== undefined))
+  assert.ok(!existsSync(trigger), 'agy folded the log as the hook read the first mark')
+  assert.ok(!existsSync(join(dirname(f.database), `${session}.db-wal`)))
+  srv.queueReply('msg-first-fold', 'Blue after the first fold')
+  const res = await pending
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(JSON.parse(res.stdout.trim()).reason, /Blue after the first fold/)
+}))
+
+test("agy StopHold does not start when the conversation's database cannot be read, even with its write-ahead log there", () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  rmSync(f.database)
+  const srv = await f.startStandInServer(null)
+  const t0 = Date.now()
+  const res = await f.spawnAsync('StopHold', {}, { deadlineMs: 6000 })
+  assert.equal(res.status, 0, res.stderr)
+  assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
+  assert.ok(Date.now() - t0 < 3000, 'no hold with no database to watch')
+  assert.ok(srv.pingHolds.every(one => one === undefined), 'the card never read now')
+}))
+
+test("agy StopHold gives back an answer its later claim took once the conversation's database can no longer be read", () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  let srv
+  let isGone = false
+  srv = await f.startStandInServer(null, {
+    // The database goes, or can no longer be read, as the hold claims the answer; the write-ahead log stays as it was.
+    onAction: action => {
+      if (action === 'mailbox-turn' && !isGone && srv.storeState().messages.some(one => one.status === 'queued')) { isGone = true; rmSync(f.database) }
+      return null
+    },
+  })
+  const pending = f.spawnAsync('StopHold', {}, { deadlineMs: 9000 })
+  await waitFor(() => srv.pingHolds.some(one => one !== undefined))
+  srv.queueReply('msg-database-gone', 'Blue with the database gone')
+  const res = await pending
+  assert.equal(res.status, 0, res.stderr)
+  assert.ok(isGone)
+  assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
+  assert.ok(srv.mailboxTurnCalls.some(one => one.hasMessage), 'the hold claimed the answer')
+  assert.equal(srv.storeState().messages.find(one => one.id === 'msg-database-gone').status, 'queued')
+}))
+
+test("agy StopHold gives back an answer its later claim took when agy logged Esc while the hook stalled after taking the log's size", () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  const trigger = join(f.home, 'fs-race.trigger')
+  const escLine = `I1130 00:00:01.000000    1 conversation_manager.go:2194] Cancelling in-progress response for conversation ${session}`
+  let srv
+  let isArmed = false
+  srv = await f.startStandInServer(null, {
+    // The person presses Esc as the hold claims the answer, and agy logs it just after the hook's next look took the log's size.
+    onAction: action => {
+      if (action === 'mailbox-turn' && !isArmed && srv.storeState().messages.some(one => one.status === 'queued')) { isArmed = true; writeFileSync(trigger, '') }
+      return null
+    },
+  })
+  const pending = f.spawnAsync('StopHold', {}, { deadlineMs: 9000, env: fsRace(f, 'esc-after-log-size', escLine) })
+  await waitFor(() => srv.pingHolds.some(one => one !== undefined))
+  srv.queueReply('msg-esc-stall', 'Blue as agy logged Esc')
+  const res = await pending
+  assert.equal(res.status, 0, res.stderr)
+  assert.ok(isArmed)
+  assert.ok(!existsSync(trigger), 'agy logged Esc after the look took the size')
+  assert.match(readFileSync(f.agyLog, 'utf8'), /Cancelling in-progress response/)
+  assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
+  assert.ok(srv.mailboxTurnCalls.some(one => one.hasMessage), 'the hold claimed the answer')
+  assert.equal(srv.storeState().messages.find(one => one.id === 'msg-esc-stall').status, 'queued')
 }))
 
 test('agy StopHold does not start while text the person sent as the model wrote is still queued in agy, so their text runs first', () => fixture('antigravity-cli', async f => {
