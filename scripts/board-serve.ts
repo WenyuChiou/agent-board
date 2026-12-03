@@ -123,7 +123,7 @@ export type ServeOptions = {
   movedGraceMs?: number
   // progress.md and its inbox folder, watched so an open board request is answered as soon as either changes (#359).
   // `fs` is the tests' stand-in for fs.watch. Absent: no watch, and waiting requests are checked on the timer.
-  watch?: { progress: string; inbox: string; fs?: WatchFn }
+  watch?: { progress: string; inbox: string; fs?: WatchFn; isOwn?: (name: string) => boolean }
   // The tests' shorter waits for an open board request; the board uses BOARD_HOLD_MS and BOARD_FALLBACK_MS.
   boardTimes?: { holdMs?: number; fallbackMs?: number }
   // Address file path used to locate sibling approvals-off and approvals-refused state files.
@@ -1582,8 +1582,8 @@ export const startServer = (o: ServeOptions): void => {
     }
     messaging.markPublished()
     if (o.watch !== undefined) {
-      const { progress, inbox, fs } = o.watch
-      boardWatch = watchBoard({ progress, inbox, onChange: wakeAll, onFail: () => { syncFallback(); wakeAll() }, ...(fs === undefined ? {} : { watch: fs }) })
+      const { progress, inbox, fs, isOwn } = o.watch
+      boardWatch = watchBoard({ progress, inbox, onChange: wakeAll, onFail: () => { syncFallback(); wakeAll() }, ...(fs === undefined ? {} : { watch: fs }), ...(isOwn === undefined ? {} : { isOwn }) })
       if (o.addressFile !== undefined) {
         try {
           const watchFn = fs ?? fsWatch

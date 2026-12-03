@@ -39,7 +39,7 @@ const blockOf = title => `## Synthetic watch\n<!-- auto session=abcd1234 agent=c
 // A board started from source. `fs` stands in for fs.watch; `holdMs` for how long an open request waits.
 // `reads` counts how often the server built the board, which is where its file work is.
 // `text` is the board's first progress.md, `routes` the receiver routes it sends by.
-const startBoard = async ({ fs, holdMs, idleMs = 0, name = 'progress.md', text = blockOf('First synthetic task'), routes = [] } = {}) => {
+const startBoard = async ({ fs, isOwn, holdMs, idleMs = 0, name = 'progress.md', text = blockOf('First synthetic task'), routes = [] } = {}) => {
   const root = mkdtempSync(join(tmpdir(), 'serve-watch-'))
   roots.push(root)
   const claude = join(root, '.claude')
@@ -60,7 +60,7 @@ const startBoard = async ({ fs, holdMs, idleMs = 0, name = 'progress.md', text =
       view: isPoll => { reads += 1; looks.push(isPoll === true); return buildView(parseProgress(readFileSync(progress, 'utf8')), [], null, Date.now(), 0, {}, EN) },
       pending: () => [], act: () => '', tidy: () => '', clean: () => '', sweep: () => {}, sweepMs: 60_000,
       paste: () => ({ isAdded: false, note: '' }), failure: () => null, idleMs,
-      watch: { progress, inbox, ...(fs === undefined ? {} : { fs }) },
+      watch: { progress, inbox, ...(fs === undefined ? {} : { fs }), ...(isOwn === undefined ? {} : { isOwn }) },
       ...(holdMs === undefined ? {} : { boardTimes: { holdMs } }),
       onReady: url => { resolve(url); return true },
       onStop: () => { stopped(); reject(new Error('stopped before ready')) },
@@ -107,6 +107,68 @@ const clearOfMinute = async ms => {
 
 // Whether a request is still open after the server had time to answer it: the answer, or undefined.
 const settledWithin = (promise, ms) => Promise.race([promise, pause(ms).then(() => undefined)])
+
+test('serve: scratch and own writes stay quiet while foreign and progress changes wake a held request', async () => {
+  let folderChange
+  const fs = (_path, listener) => {
+    const watcher = new EventEmitter()
+    watcher.close = () => {}
+    if (folderChange === undefined) folderChange = listener
+    return watcher
+  }
+  const own = new Set(['progress-seen.json', 'progress.md', 'progress-inbox'])
+  const board = await startBoard({ fs, isOwn: name => own.has(name), holdMs: 60_000 })
+  try {
+    await clearOfMinute(5000)
+    const first = await board.ask()
+    const before = board.reads
+    const waiting = board.ask(first.etag)
+    for (let n = 0; n < 40 && board.reads === before; n += 1) await pause(25)
+    assert.ok(board.reads > before, 'the request reached the server')
+    const heldReads = board.reads
+    writeFileSync(board.progress, blockOf('Foreign companion change'))
+    for (const name of ['progress.md.123.board-tmp', 'progress-seen.json.tmp', 'progress.md.tmp-abc-def-3', 'progress.md.agent-board-lock', 'progress.md.agent-board-lock.stale', 'progress-seen.json']) folderChange('change', name)
+    assert.equal(await settledWithin(waiting, 250), undefined, 'scratch and own writes must not answer the request')
+    assert.equal(board.reads, heldReads, 'scratch and own writes must not rebuild the board')
+
+    own.delete('progress-seen.json')
+    writeFileSync(join(board.claude, 'progress-seen.json'), '{}')
+    folderChange('change', 'progress-seen.json')
+    const foreign = await settledWithin(waiting, 2000)
+    assert.ok(foreign, 'a foreign write to the same companion wakes the request')
+    assert.match(foreign.text, /Foreign companion change/)
+
+    const nextReads = board.reads
+    const next = board.ask(foreign.etag)
+    for (let n = 0; n < 40 && board.reads === nextReads; n += 1) await pause(25)
+    assert.ok(board.reads > nextReads, 'the next request reached the server')
+    writeFileSync(board.progress, blockOf('Progress file change'))
+    folderChange('change', 'progress.md')
+    const progress = await settledWithin(next, 2000)
+    assert.ok(progress, 'progress.md wakes even when the predicate claims it')
+    assert.match(progress.text, /Progress file change/)
+
+    const inboxReads = board.reads
+    const inbox = board.ask(progress.etag)
+    for (let n = 0; n < 40 && board.reads === inboxReads; n += 1) await pause(25)
+    assert.ok(board.reads > inboxReads, 'the inbox request reached the server')
+    writeFileSync(board.progress, blockOf('Inbox folder change'))
+    folderChange('change', 'progress-inbox')
+    const inboxChanged = await settledWithin(inbox, 2000)
+    assert.ok(inboxChanged, 'the inbox wakes even when the predicate claims it')
+    assert.match(inboxChanged.text, /Inbox folder change/)
+
+    const nullReads = board.reads
+    const noName = board.ask(inboxChanged.etag)
+    for (let n = 0; n < 40 && board.reads === nullReads; n += 1) await pause(25)
+    assert.ok(board.reads > nullReads, 'the last request reached the server')
+    writeFileSync(board.progress, blockOf('Unknown Windows name'))
+    folderChange('change', null)
+    const unknown = await settledWithin(noName, 2000)
+    assert.ok(unknown, 'an unnamed Windows event wakes the request')
+    assert.match(unknown.text, /Unknown Windows name/)
+  } finally { await board.close() }
+})
 
 test('serve: the page redraws from one open request, not a 3 s poll', async () => {
   const board = await startBoard({ holdMs: 60_000 })

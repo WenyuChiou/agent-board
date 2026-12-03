@@ -20,10 +20,10 @@ export const messagingReceiver = {
   tier: 1,
   primitive: 'unknown',
   isImplemented: true,
-  // Only an idle session holds: a running turn takes the mailbox's next-turn route, which no live run changed.
+  // Working: only an idle session holds; while a turn runs, the mailbox's next-turn route and its note stand.
   routes: {
     idle: { line: 'now', record: 'docs/validation/2026-11-26-antigravity-agy-stop-route-live.md', surfaces: [SURFACE_IDS.antigravityTui] },
-    working: { line: 'nextTurn', record: null, surfaces: [] },
+    working: { line: 'nextTurn', record: 'docs/validation/2026-12-02-antigravity-agy-working-mailbox-live.md', surfaces: [SURFACE_IDS.antigravityTui] },
     ended: { line: 'none', record: null, surfaces: [] },
   },
 }

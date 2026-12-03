@@ -10481,6 +10481,146 @@ fs.openSync = (file, ...rest) => { if (rest[0] === 'wx' && String(file).includes
 const sha = body => createHash('sha256').update(body).digest('hex')
 const proofJson = (kind, hash) => `${JSON.stringify({ version: 1, kind, hash })}\n`
 
+test('a page keeps a waiting question until its retirement proof is written', { timeout: 60_000 }, async () => {
+  const fault = `
+import faultFs2067 from 'node:fs'
+import { syncBuiltinESMExports as syncFault2067 } from 'node:module'
+const originalOpen2067 = faultFs2067.openSync
+faultFs2067.openSync = (file, ...args) => {
+  if (String(file).includes('-questions-retired-') && args[0] === 'wx' && faultFs2067.existsSync(globalThis.AGENT_BOARD.path + '.fault') && faultFs2067.readFileSync(globalThis.AGENT_BOARD.path + '.fault', 'utf8') === String(file)) {
+    faultFs2067.writeFileSync(globalThis.AGENT_BOARD.path + '.hit', String(file))
+    throw Object.assign(new Error('synthetic proof refusal'), { code: 'EACCES' })
+  }
+  return originalOpen2067(file, ...args)
+}
+syncFault2067()
+`
+  const exercise = async source => {
+    const board = await page(LIVE_QUESTION, {}, [], undefined, fault + source)
+    try {
+      const ledgerPath = join(board.dir, 'progress-questions.json')
+      let original
+      for (let n = 0; n < 20 && original === undefined; n += 1) {
+        await board.call('GET', '/api/board')
+        if (existsSync(ledgerPath)) original = JSON.parse(readFileSync(ledgerPath, 'utf8')).records.find(record => record.words === 'PDF or HTML?')
+        if (original === undefined) await delay(100)
+      }
+      assert.ok(original?.isPresent && original.isWaiting && original.isUnresolved, 'the ledger recorded the waiting question')
+      const hash = sha(original.id)
+      const proof = join(board.dir, `progress-questions-retired-${hash}.json`)
+      writeFileSync(board.path + '.fault', proof)
+      writeFileSync(board.path, readFileSync(board.path, 'utf8').replace('- [?] PDF or HTML?', '- [x] PDF or HTML?'))
+      await board.call('GET', '/api/board')
+      assert.equal(readFileSync(board.path + '.hit', 'utf8'), proof, 'the retirement proof write was attempted and refused')
+      assert.equal(existsSync(proof), false, 'a refused proof did not land')
+      const held = JSON.parse(readFileSync(ledgerPath, 'utf8')).records.find(record => record.id === original.id)
+      assert.deepEqual(held, original, 'the question remains waiting in the ledger until its proof lands')
+      rmSync(board.path + '.fault')
+      const recovered = await board.call('GET', '/api/board')
+      assert.equal(recovered.status, 200, recovered.body)
+      assert.equal(readFileSync(proof, 'utf8'), proofJson('retired', hash))
+      const after = JSON.parse(readFileSync(ledgerPath, 'utf8')).records.find(record => record.id === original.id)
+      assert.ok(!after || (!after.isPresent && !after.isWaiting), 'the question leaves only after its proof exists')
+    } finally { await board.close() }
+  }
+  await exercise(BOARD_SCRIPT)
+  // Swallowing a refused proof and clearing its pending marker must break the same assertion.
+  const start = BOARD_SCRIPT.indexOf('var keepQuestionProof = (kind, hash) => {')
+  const end = BOARD_SCRIPT.indexOf('var isCutSettledAt =', start)
+  assert.ok(start >= 0 && end > start, 'the mutation targets the bundled proof writer')
+  const writer = BOARD_SCRIPT.slice(start, end)
+  const needle = 'if (error?.code !== "EEXIST")\n      throw fileError(file, error);'
+  assert.ok(writer.includes(needle), 'the mutation found the proof error propagation')
+  const mutated = BOARD_SCRIPT.slice(0, start) + writer.replace(needle, 'if (error?.code !== "EEXIST") { pendingQuestionProofs.delete(file); return; }') + BOARD_SCRIPT.slice(end)
+  await assert.rejects(exercise(mutated), /the question remains waiting in the ledger until its proof lands/)
+})
+
+test('a page ignores its verified companion writes and wakes for another writer', { timeout: 30_000 }, async () => {
+  const needle = 'var watchBoard = ({ progress, inbox, onChange, onFail, isOwn, watch = fsWatch }) => {'
+  const wake = 'onChange: wakeAll, onFail:'
+  const hold = 'waiters.add(waiter);'
+  assert.ok(BOARD_SCRIPT.includes(needle) && BOARD_SCRIPT.includes(wake) && BOARD_SCRIPT.includes(hold), 'the test found the bundled watch and hold wiring')
+  const fixture = `
+import watchFs2067 from 'node:fs'
+import watchPath2067 from 'node:path'
+const watchDir2067 = watchPath2067.dirname(globalThis.AGENT_BOARD.path)
+let watchLast2067 = ''
+const fakeWatch2067 = (file, listener) => {
+  let timer
+  if (file === watchDir2067) timer = setInterval(() => {
+    try {
+      const event = watchFs2067.readFileSync(watchPath2067.join(watchDir2067, 'watch-event'), 'utf8')
+      if (!event || event === watchLast2067) return
+      let parsed
+      try { parsed = JSON.parse(event) } catch { return }
+      watchLast2067 = event
+      const [serial, name] = parsed
+      listener('change', name)
+      watchFs2067.writeFileSync(watchPath2067.join(watchDir2067, 'watch-ack'), String(serial))
+    } catch (error) { if (error.code !== 'ENOENT') throw error }
+  }, 20)
+  return { on() {}, close() { if (timer) clearInterval(timer) } }
+}
+`
+  const source = fixture + BOARD_SCRIPT
+    .replace(needle, needle.replace('watch = fsWatch', 'watch = fakeWatch2067'))
+    .replace(wake, "onChange: () => { watchFs2067.appendFileSync(watchPath2067.join(watchDir2067, 'watch-wakes'), 'wake\\n'); wakeAll(); }, onFail:")
+    .replace(hold, `${hold} watchFs2067.appendFileSync(watchPath2067.join(watchDir2067, 'watch-held'), 'held\\n');`)
+  const board = await page(LIVE_QUESTION, {}, [], undefined, source)
+  try {
+    const first = await board.call('GET', '/api/board')
+    assert.equal(first.status, 200, first.body)
+    const ledger = join(board.dir, 'progress-questions.json')
+    let capture
+    for (let n = 0; n < 50 && capture === undefined; n += 1) {
+      capture = readdirSync(board.dir).find(name => name.startsWith('progress-questions-source-'))
+      if (capture === undefined) await delay(50)
+    }
+    assert.ok(existsSync(ledger) && capture, 'the view and its background flush wrote companion files')
+    const heldFile = join(board.dir, 'watch-held')
+    const heldCount = () => existsSync(heldFile) ? readFileSync(heldFile, 'utf8').split('\n').filter(Boolean).length : 0
+    const openHeld = async initial => {
+      let etag = initial
+      const before = heldCount()
+      for (let attempt = 0; attempt < 20; attempt += 1) {
+        let early
+        const response = board.call('GET', '/api/board', { headers: { 'if-none-match': etag, 'x-board-wait': '1', 'x-board-page': 'p-own', 'x-board-visible': '1' } }).then(result => { early = result; return result })
+        for (let n = 0; n < 100 && heldCount() === before && early === undefined; n += 1) await delay(20)
+        if (heldCount() > before) return { response }
+        assert.ok(early, 'the request either answered or reached the hold barrier')
+        assert.equal(early.status, 200, early.body)
+        etag = early.headers.etag
+      }
+      assert.fail('the page model did not settle for a held request')
+    }
+    const { response: waiting } = await openHeld(first.headers.etag)
+    const emit = async (serial, name) => {
+      writeFileSync(join(board.dir, 'watch-event'), JSON.stringify([serial, name]))
+      const ack = join(board.dir, 'watch-ack')
+      for (let n = 0; n < 100 && (!existsSync(ack) || readFileSync(ack, 'utf8') !== String(serial)); n += 1) await delay(20)
+      assert.equal(readFileSync(ack, 'utf8'), String(serial), `the watcher saw event ${serial}`)
+    }
+    await emit(1, 'progress-questions.json')
+    await emit(2, capture)
+    assert.equal(existsSync(join(board.dir, 'watch-wakes')), false, 'the page server suppresses its verified ledger and capture writes')
+    assert.equal(await Promise.race([waiting.then(() => true), delay(100).then(() => false)]), false, 'the request is still held')
+    writeFileSync(ledger, readFileSync(ledger, 'utf8') + ' ')
+    writeFileSync(board.path, readFileSync(board.path, 'utf8').replace('Fabrikam fellowship', 'Changed fellowship'))
+    await emit(3, 'progress-questions.json')
+    const changed = await waiting
+    assert.equal(changed.status, 200, changed.body)
+    assert.match(changed.body, /Changed fellowship/)
+    assert.ok(existsSync(join(board.dir, 'watch-wakes')), 'another writer to the same companion wakes the page')
+    const { response: deleted } = await openHeld(changed.headers.etag)
+    rmSync(join(board.dir, capture))
+    writeFileSync(board.path, readFileSync(board.path, 'utf8').replace('Changed fellowship', 'Removed companion'))
+    await emit(4, capture)
+    const missing = await deleted
+    assert.equal(missing.status, 200, missing.body)
+    assert.match(missing.body, /Removed companion/, 'a missing remembered file is not treated as own')
+  } finally { await board.close() }
+})
+
 test('a page consumes a legacy acknowledgement without hiding the question asked again', { timeout: 30_000 }, async () => {
   const board = await page()
   try {
