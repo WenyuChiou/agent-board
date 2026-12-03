@@ -183,3 +183,55 @@ test('codex-cli-ended: a clean board stop keeps an answer waiting on the resume 
     for (const [name, value] of Object.entries(old)) if (value === undefined) delete process.env[name]; else process.env[name] = value
   }
 }))
+
+// Archived or deleted after the resume connection registered, before the receiver's next look (row 39): the card offers no box
+// and a send is refused, never queued, though the connection is still there until that look.
+test('codex-cli-ended: a thread archived or deleted after its connection registered is offered nothing before the next tick', { timeout: 60_000 }, () => withWorld(async world => {
+  candidate(world)
+  const d = mockDaemon(world.dir, 'gone')
+  const file = `${d.file}.program.mjs`
+  const helper = name => JSON.stringify(new URL(`./helpers/${name}`, import.meta.url).href)
+  writeFileSync(file, `process.env.CODEX_MOCK_CONFIG = ${JSON.stringify(d.file)}\nawait import(process.argv[2] === 'exec' ? ${helper('codex-exec-stub.mjs')} : ${helper('codex-daemon-mock.mjs')})\n`)
+  const lists = world.lists()
+  const messages = mkdtempSync(join(world.dir, 'messages-'))
+  let stopped
+  const isStopped = new Promise(ok => { stopped = ok })
+  const address = await new Promise((resolve, reject) => startServer({
+    port: 0, messagesDirectory: messages, routes: ROUTES, s: EN, ping: {}, addressFile: join(messages, 'address.json'),
+    view: () => world.view(), pending: () => [], act: () => '', tidy: () => '', clean: () => '', sweep: () => {}, sweepMs: 60_000,
+    paste: () => ({ isAdded: false, note: '' }), failure: () => null, idleMs: 0, open: async () => true, journal: () => undefined,
+    codex: { threads: () => [], executable: file, unloadMs: 400, clients: async () => [], appSessions: () => [], cliSessions: withEnded => lists.cli(withEnded) },
+    onReady: url => { resolve(url); return true }, onListenError: reject, onStop: () => stopped(),
+  }))
+  const url = new URL(address)
+  const call = async (path, body) => {
+    const response = await fetch(new URL(path, url.origin), { method: body === undefined ? 'GET' : 'POST', headers: { 'x-board-token': url.searchParams.get('t'), ...(body === undefined ? {} : { 'content-type': 'application/json' }) }, body: body === undefined ? undefined : JSON.stringify(body) })
+    return { status: response.status, body: await response.json() }
+  }
+  const registered = async () => (await call('/api/messages/targets', {})).body.connections
+  const rowOf = async () => {
+    const { model } = (await call('/api/board')).body
+    return [...model.stopped, ...model.idle, ...model.groups.flatMap(one => one.rows)].find(one => one.title === `Task ${THREAD.slice(0, 4)}`)
+  }
+  try {
+    for (const [what, gone, back] of [['archived', () => world.archive(THREAD), () => world.unarchive(THREAD)], ['deleted', () => world.remove(THREAD), () => world.history(THREAD)]]) {
+      const conn = await waitFor(async () => (await registered()).find(one => one.session === THREAD && one.surface === CLI), 20_000, `the resume connection (${what})`)
+      assert.equal((await rowOf()).canSend, true, what)
+      gone()
+      // Right away, before the receiver looks again.
+      const row = await rowOf()
+      assert.deepEqual([row.canSend, row.lineText], [false, EN.serveCodexResumePrompt], what)
+      const sent = await call('/api/messages/send', { id: `AB-END-GONE-${what}`, target: conn.id, turn: 'session', text: 'Never queued.' })
+      assert.notEqual(sent.status, 200, what)
+      const store = (await call('/api/messages/targets', {})).body
+      assert.equal(store.connections.some(one => one.session === THREAD && one.surface === CLI), false, `${what}: the send view lists no connection`)
+      back()
+      world.advance(60_000)
+    }
+    const after = (await call('/api/board')).body.messaging
+    assert.equal(after.messages.some(one => one.id.startsWith('AB-END-GONE')), false, 'nothing queued')
+  } finally {
+    const { status } = await call('/api/close', {}).catch(() => ({ status: 0 }))
+    if (status === 200) await isStopped
+  }
+}))
