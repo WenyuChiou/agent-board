@@ -993,7 +993,8 @@ test('codex-cli-ended: the card says the conversation will be resumed on the com
     assert.ok(messageStatus(shownMessages({ messages: [stored] })[0], Date.now(), s).line.includes(s.statusWhenBackground), lang)
     assert.equal(receiptOf({ ...stored, status: 'uncertain', claimed: Date.now() - 60_000, nonce: NONCE }).state, 'delivered', lang)
     // Past the 20 s clock, the terminal board and --json read a claim the receiver still holds as the page does; with the
-    // receiver gone, all three read Unsure.
+    // receiver gone, all three read Unsure. The run's own hooks have the row working meanwhile.
+    world.row(THREAD, 'working')
     const running = { ...stored, status: 'uncertain', claimed: Date.now() - 60_000, updated: Date.now() - 60_000, nonce: NONCE }
     for (const [connections, state] of [[[connectionOf()], 'delivered'], [[], 'unsure']]) {
       const messaging = { connections, mailboxes: [], messages: shownMessages({ messages: [running] }) }
@@ -1004,6 +1005,7 @@ test('codex-cli-ended: the card says the conversation will be resumed on the com
       const said = [...doc.working, ...doc.waiting, ...doc.stopped, ...doc.needs, ...doc.queued].find(one => one.message !== undefined)?.message
       assert.deepEqual([said?.state, said?.line], [state, page.line], `${lang} --json`)
     }
+    candidate(world)
   }
   // The #2054 card of a row that did not end keeps its words.
   world.row(THREAD, 'waiting')
