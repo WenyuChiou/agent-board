@@ -777,8 +777,12 @@ export const startServer = (o: ServeOptions): void => {
     isStopping = true
     // The Codex desktop app receiver lets go of its board connections; a turn it already started runs on in Codex.
     codexAppReceiver?.kill()
-    codexCliReceiver?.kill()
+    // A closed Codex terminal window's receiver says goodbye before the store closes (#2037): a queued answer of a connection
+    // that left keeps its text for the next board, and one with no saved goodbye would be refused there.
+    const cliGoodbye = codexCliReceiver?.kill()
     openclawReceiver?.kill()
+    const hasGoodbyes = codexReceiver !== null || cliGoodbye !== undefined
+    const goodbyes = (): Promise<unknown> => Promise.race([Promise.all([codexReceiver?.close().catch(() => undefined), cliGoodbye?.catch(() => undefined)]), new Promise(done => setTimeout(done, 1500))])
     for (const id of [...approvals.keys()]) settleApproval(id, null)
     for (const one of approvals.values()) one.timers.forEach(clearTimeout)
     approvals.clear()
@@ -797,16 +801,17 @@ export const startServer = (o: ServeOptions): void => {
         closeNonServer()
         if (!isMoved || movedWaiting.size === 0) finish()
       }
-      if (codexReceiver === null) released()
-      else void Promise.race([codexReceiver.close().catch(() => undefined), new Promise(done => setTimeout(done, 1500))]).then(released)
+      if (!hasGoodbyes) released()
+      else void goodbyes().then(released)
       return
     }
-    if (codexReceiver === null) {
+    if (!hasGoodbyes) {
       finish()
       return
     }
-    // The receiver says goodbye to the board before it goes, and the Codex program it runs is ended; the wait is short.
-    void Promise.race([codexReceiver.close().catch(() => undefined), new Promise(done => setTimeout(done, 1500))]).then(finish)
+    // The receivers say goodbye to the board before they go, and the Codex program the daemon receiver runs is ended; the wait
+    // is short.
+    void goodbyes().then(finish)
   }
 
   // On the same port as the computer's page when it is free there, else on any.

@@ -255,15 +255,19 @@ export const startCodexAppReceiver = ({
     // How many background turns it is running now, or still sending the receipt of: the board does not stop for being
     // idle while one does.
     sending: () => new Set([...running, ...[...attached.keys(), ...draining.keys()].filter(isSending)]).size,
-    kill: () => {
-      if (isClosed) return
+    // Resolves once every connection has said goodbye to the board, so a board that stops can save that before its store
+    // closes: a queued message then keeps its text for the next board (#2037).
+    kill: (): Promise<void> => {
+      if (isClosed) return Promise.resolve()
       isClosed = true
       clearInterval(timer)
+      const goodbyes: Promise<unknown>[] = []
       for (const [id, one] of attached) {
         letGo(id, one)
-        void one.close().catch(onError)
+        goodbyes.push(one.close().catch(onError))
       }
       attached.clear()
+      return Promise.all(goodbyes).then(() => undefined)
     },
   }
 }
