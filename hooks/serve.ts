@@ -1696,9 +1696,10 @@ const sideView = (id: keyof typeof VIEW_ICONS, label: string, hasCount: boolean)
 
 // `isLan`: the page a phone opens on the local network, which closes sooner.
 export const servePage = (s: Strings, nonce: string, isLan = false, idleMs = 0, language: SettingsLang = 'auto', isLangOverridden = false, pageSession = ''): string => `<!doctype html>
-<html lang="${htmlLang(s)}">
+<html lang="${htmlLang(s)}" translate="no">
 <head>
 <meta charset="utf-8">
+<meta name="google" content="notranslate">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <title>Agent Board</title>
@@ -2152,7 +2153,7 @@ const PAGE_SCRIPT = String.raw`
       }, function () { barStyleShown(before); settingsSay(w('pressFailed'), true); }).finally(function () { node.disabled = false; });
     });
   });
-  function showMoved() {
+  function showMoved(isSuperseded) {
     isClosed = true;
     approveSecret = '';
     clearTimeout(timer);
@@ -2164,6 +2165,9 @@ const PAGE_SCRIPT = String.raw`
     document.getElementById('side').hidden = true;
     var detailRail = document.getElementById('detail-rail');
     if (detailRail) detailRail.hidden = true;
+    // Only a tab a newer page took over closes itself (#2141); a tab of a replaced server stays, as #2146 reloads it.
+    // A browser that refuses (a tab with history, Firefox) leaves the line above.
+    if (isSuperseded) { try { window.close(); } catch (error) {} }
   }
   function endSession() {
     token = '';
@@ -5228,7 +5232,7 @@ const PAGE_SCRIPT = String.raw`
     call('/api/board', undefined, boardAbort ? boardAbort.signal : undefined, isNow === true).then(function (data) {
       if (isClosed || pollPage !== pageId || ask !== boardAsk) return;
       // A newer page took over: this one stops asking and says so, once (#265).
-      if (data.moved) { showMoved(); return; }
+      if (data.moved) { showMoved(data.superseded === true); return; }
       if (data.unchanged) { reachable(); heardFromBoard(); maybeShowAway(); return; }
       if (!data.ok || !data.model) {
         // The board answered, but with no board to show: the rows on the page are as old as the last good read.

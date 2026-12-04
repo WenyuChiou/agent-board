@@ -733,6 +733,31 @@ test('a hidden page that cannot answer approvals has the board open one keyed pa
   }
 })
 
+test('a superseded tab that closes leaves the newer page counted as open', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'board-superseded-closes-'))
+  const env = isolatedEnv(root)
+  const { board, page, address } = await boardWithPage(root, env, 'page-closing')
+  try {
+    assert.equal((await page.ask(true)).status, 200)
+    const current = await pageOn(address, 'page-current')
+    assert.equal((await current.ask(true)).status, 200)
+    // The older tab is told a newer page took over, so it closes itself; its pagehide sends page-gone.
+    assert.deepEqual((await page.ask(true)).body, { moved: true, superseded: true })
+    const origin = new URL(address).origin
+    const gone = await fetch(new URL('/api/page-gone', origin), { method: 'POST', headers: { 'x-board-token': page.session, origin, 'x-board-page': 'page-closing', 'content-type': 'application/json' }, body: '{}' })
+    await gone.arrayBuffer()
+    assert.equal(gone.status, 200)
+    // The next run counts the newer page as open: it starts no window and prints the already-open link.
+    const result = await runAsking(board.script, ['--html'], env)
+    assert.equal(result.status, 0, result.stderr)
+    const { link } = readPrintedLink(result, { wordings: [EN.boardPageAlreadyOpenLink] })
+    assert.equal(result.stdout.trim(), EN.boardPageAlreadyOpenLink(link))
+    assert.deepEqual(board.launches(), [], 'no window was started')
+  } finally {
+    await stopAsking(root, board.script, env)
+  }
+})
+
 test('a page between two requests when the run asks still has its window brought forward', async () => {
   // The page asked a moment ago and has no request waiting on the board when the run asks for the
   // mark. Its next request carries the mark, and the lookup waits for it (the stand-in asks as
