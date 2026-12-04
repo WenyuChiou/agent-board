@@ -2337,7 +2337,7 @@ export const LINES = [
 "    return \"unreadable\";",
 "  let fd;",
 "  try {",
-"    fd = openSync13(record, constants6.O_RDONLY | (constants6.O_NOFOLLOW ?? 0));",
+"    fd = openSync13(record, constants7.O_RDONLY | (constants7.O_NOFOLLOW ?? 0));",
 "  } catch {",
 "    return \"unreadable\";",
 "  }",

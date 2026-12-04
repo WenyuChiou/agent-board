@@ -90,7 +90,9 @@ export const removeCodexTrustEntries = (text: string, keys: string[]): { text: s
 
 // The trust Codex keeps in config.toml, read as text, never as TOML (#2212): each `[hooks.state.<key>]` table's trusted_hash
 // and enabled flag, the shape Codex writes and removeCodexTrustEntries removes. A key written twice, or any other shape, is
-// left out, so the hook it names reads as unknown.
+// left out, so the hook it names reads as unknown. Lines are not parsed as TOML: a table written inside a multi-line string,
+// or a syntax error elsewhere, is not seen. Codex itself stops on a config.toml it cannot parse, and the string case needs
+// the exact key and hash written there by hand.
 export const codexHookStates = (text: string): Map<string, { hash?: string; enabled?: boolean }> => {
   const states = new Map<string, { hash?: string; enabled?: boolean }>(), seen = new Set<string>()
   let current: { hash?: string; enabled?: boolean } | undefined
@@ -117,6 +119,16 @@ export const codexHookStates = (text: string): Map<string, { hash?: string; enab
     else current.hash = ''
   }
   return states
+}
+
+// The program a Codex path starts, as the trust record keeps it (#2212): the real file behind npm's Windows shim (the package's
+// entry the host runs, codexLaunchTarget), with its size and time, so a new Codex under an unchanged shim or link reads as
+// another one. Read from files only; undefined when the file or the shim's target cannot be read.
+const codexPrint = (executable: string): { target: string; size: number; mtimeMs: number } | undefined => {
+  try {
+    const target = realpathSync.native(codexLaunchTarget(executable)), stat = statSync(target)
+    return stat.isFile() ? { target, size: stat.size, mtimeMs: stat.mtimeMs } : undefined
+  } catch { return undefined }
 }
 
 const hash = (text: string | Buffer): string => createHash('sha256').update(text).digest('hex')
@@ -2379,8 +2391,14 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       const hooks = object(record.hooks), program = object(record.program)
       const pairs = Object.entries(hooks)
       if (typeof record.codex !== 'string' || !isAbsolute(record.codex) || typeof record.hooksJson !== 'string' || pairs.length === 0 || pairs.length !== Object.keys(manifest.groups).length || pairs.some(([, one]) => typeof one !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(one))) return 'unknown'
-      const hooksText = readBytes(config), now = statSync(record.codex)
-      if (hooksText === null || hash(hooksText) !== record.hooksJson || !now.isFile() || now.size !== program.size || now.mtimeMs !== program.mtimeMs) return 'unknown'
+      // Codex's keys name the hooks.json they are for: a home moved elsewhere keeps the bytes and the hashes, but not the keys.
+      if (record.hooksFile !== resolve(config)) return 'unknown'
+      // The record speaks only for the Codex it was taken with: another one named with --codex-bin may hash otherwise.
+      const named = args.includes('--codex-bin') ? flag('--codex-bin') : undefined
+      if (named !== undefined && realOf(named) !== realOf(record.codex)) return 'unknown'
+      const now = codexPrint(record.codex)
+      const hooksText = readBytes(config)
+      if (hooksText === null || hash(hooksText) !== record.hooksJson || now === undefined || !isSame(now, program)) return 'unknown'
       const bytes = readBytes(trustConfig)
       if (bytes === null || !isPlain(bytes)) return 'unknown'
       const states = codexHookStates(bytes.toString('utf8'))
@@ -2509,11 +2527,10 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       // The hashes Codex reported for hooks it now trusts, with the Codex asked and the hooks.json it read, so the next setup can
       // tell an unchanged install from files alone (#2212). A hooks.json that changed during the read records nothing.
       const hooksAfter = readBytes(config)
-      let program: { size: number; mtimeMs: number } | undefined
-      try { const stat = statSync(executable); program = { size: stat.size, mtimeMs: stat.mtimeMs } } catch {}
+      const program = codexPrint(executable)
       const isRecorded = isAbsolute(executable) && program !== undefined && hooksBefore !== null && hooksAfter !== null && hooksBefore.equals(hooksAfter) && result.hooks.length > 0
         && result.hooks.every(hook => (result.applied || hook.trust === 'trusted') && /^sha256:[a-f0-9]{64}$/.test(hook.hash))
-      const codexTrust = isRecorded ? { codex: executable, program, hooksJson: hash(hooksBefore!), hooks: Object.fromEntries(result.hooks.map(hook => [hook.key, hook.hash])) } : undefined
+      const codexTrust = isRecorded ? { codex: executable, program, hooksFile: resolve(config), hooksJson: hash(hooksBefore!), hooks: Object.fromEntries(result.hooks.map(hook => [hook.key, hook.hash])) } : undefined
       if (loaded.approved !== true || !isSame(loaded.codexTrust, codexTrust)) withInstallLock(home, () => {
         if (!isAsPlanned(manifestFile)) throw new Error('INSTALL_CHANGED')
         const { codexTrust: _was, ...rest } = loaded

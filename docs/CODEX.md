@@ -213,9 +213,11 @@ hashes into the user config. It preserves unrelated settings, disabled state and
 then reads trust back. It starts no model thread, reads no transcript and never uses the
 invocation-wide hook-trust bypass. A changed definition needs a new preview and consent.
 
-After an apply that Codex confirmed, `install-codex.json` keeps `codexTrust`: the Codex asked, its size and
-modification time, a hash of `hooks.json`, and the hash Codex reported for each hook. A later setup compares
-that record with the `trusted_hash` entries in `config.toml` by reading files only. When all match it leaves
+After an apply that Codex confirmed, `install-codex.json` keeps `codexTrust`: the Codex asked, the file it starts
+(behind npm's Windows shim, the package's entry) with its size and modification time, the path and a hash of
+`hooks.json`, and the hash Codex reported for each hook. A later setup compares that record with the
+`trusted_hash` entries in `config.toml` by reading files only; a moved Codex home or another Codex named with
+`--codex-bin` does not match. When all match it leaves
 out the trust step and starts no program; anything missing, unreadable or different counts as unknown, and
 the question says its yes asks Codex. Without `--codex-bin`, setup asks the recorded Codex before one on PATH.
 The record survives an update and is removed with the Codex install.

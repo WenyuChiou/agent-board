@@ -280,7 +280,7 @@ test('an unchanged install whose record matches asks for no approval and starts 
   trustedOnce(s)
   const again = s.ask('')
   assert.equal(again.status, 0, again.stderr)
-  assert.doesNotMatch(again.stdout, /\[y\/N\]/, `nothing to ask\n${again.stdout}`)
+  assert.doesNotMatch(again.stdout, /\[Y\/n\]|\[y\/N\]/, `nothing to ask\n${again.stdout}`)
   assert.doesNotMatch(again.stdout, /--codex-trust|Ask Codex at/, `no trust step\n${again.stdout}`)
   const preview = s.preview()
   assert.equal(preview.status, 0, preview.stderr)
@@ -321,8 +321,30 @@ test('a changed hook, a changed Codex, a missing record or an unreadable config.
   writeFileSync(s.hooks, JSON.stringify(other, null, 2))
   asksCodex(s, 'a changed hooks.json')
   writeFileSync(s.hooks, hooks)
-  appendFileSync(realpathSync.native(s.system), isWindows ? 'rem changed\r\n' : '// changed\n')
+  // Another Codex behind the same path: on Windows the package behind an unchanged npm shim, which is what the host starts.
+  const started = isWindows ? join(dirname(s.system), 'node_modules', '@openai', 'codex', 'bin', 'codex.js') : realpathSync.native(s.system)
+  const shim = isWindows ? readFileSync(s.system) : null
+  appendFileSync(started, '// changed\n')
+  if (shim) assert.deepEqual(readFileSync(s.system), shim, 'the shim itself is unchanged')
   asksCodex(s, 'another Codex program at the recorded path')
+}))
+
+test('a record taken with one Codex home or one Codex does not speak for another (#2212 review)', () => fixture((_, f) => {
+  const s = scene(f)
+  trustedOnce(s)
+  // Another Codex named with --codex-bin: the copy of the system one, elsewhere.
+  const other = join(f.root, 'other bin')
+  cpSync(dirname(s.system), other, { recursive: true })
+  const named = join(other, basename(s.system))
+  const declined = s.ask('n\n', ['--codex-bin', named])
+  assert.ok(declined.stdout.includes(`Ask Codex at ${realpathSync.native(named)}`), `another named Codex is asked\n${declined.stdout}`)
+  assert.deepEqual(s.started(), [], declined.stderr)
+  // The Codex home copied, bytes and hashes alike, to a folder setup is pointed at.
+  const moved = join(f.root, 'moved codex')
+  cpSync(f.env.CODEX_HOME, moved, { recursive: true })
+  const again = s.ask('n\n', ['--codex-dir', moved])
+  assert.match(again.stdout, /Ask Codex at /, `a moved home reads as unknown\n${again.stdout}`)
+  assert.deepEqual(s.started(), [], again.stderr)
 }))
 
 test('the record survives an update and is removed with the Codex install', () => fixture((_, f) => {
