@@ -1516,6 +1516,37 @@ test('sixty-four cancelled steps add no cell to a folded row', { skip: noBrowser
   }
 })
 
+// An open row draws its bar with the cancelled steps' cells unless CSS hides them, so 64 of them made the bar some
+// 460 px wide (#2203). The rows with two live and 64 cancelled steps (R3, R6) are opened by a press at each width.
+const READ_OPEN = `(() => {
+  const box = node => { if (!node || node.getClientRects().length === 0) return null; const { left, right, width } = node.getBoundingClientRect(); return { left, right, width } }
+  const rows = [...document.querySelectorAll('.row')].filter(row => row.querySelector('.r-meta .pcount')?.textContent === '1/2' &&
+    row.querySelector('.r-meta .r-step')?.textContent === 'Check the second sample batch against the list')
+  rows.forEach(row => { if (!row.classList.contains('open')) row.querySelector('.row-btn').click() })
+  return rows.map(row => {
+    const step = row.querySelector('.r-meta .r-step')
+    return {
+      isOpen: row.classList.contains('open'), text: box(row.querySelector('.r-text')), bar: box(row.querySelector('.r-meta .pbar')),
+      step: box(step), isStepCut: !step || step.scrollWidth > step.clientWidth + 1, cells: row.querySelectorAll('.r-meta .pbar i').length,
+    }
+  })
+})()`
+test('an open row with sixty-four cancelled steps keeps its bar inside the row and its step in full', { skip: noBrowser }, async () => {
+  const loads = [['wide', 1280], ['side', 800], ['phone', 480]]
+  const { views } = await measurePage({ text: rowBoard, requests: 1, width: 1280, views: loads.map(([name, width]) => ({ name, width, read: READ_OPEN })) })
+  for (const [load] of loads) {
+    assert.equal(views[load].length, 2, `${load}: both rows with 64 cancelled steps are drawn`)
+    for (const [index, row] of views[load].entries()) {
+      const name = `${load} ${index ? 'R6' : 'R3'}`
+      assert.equal(row.isOpen, true, `${name}: the press opens the row`)
+      assert.equal(row.cells, 2, `${name}: only the two live steps have a cell`)
+      if (row.bar) assert.ok(row.bar.width <= row.text.width + 0.5 && isInside(row.bar, row.text), `${name}: the bar is inside the row, ${JSON.stringify(row.bar)} in ${JSON.stringify(row.text)}`)
+      assert.ok(isInside(row.step, row.text), `${name}: the step is inside the row, ${JSON.stringify(row.step)}`)
+      assert.equal(row.isStepCut, false, `${name}: the step shows in full`)
+    }
+  }
+})
+
 test('a long title is cut and still leaves the count and the step on the line', { skip: noBrowser }, async () => {
   const views = await rowViews()
   for (const load of WIDE_LOADS) {
