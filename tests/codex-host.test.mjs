@@ -9,6 +9,10 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createHash } from 'node:crypto'
 import { discoverCodexBinary, findCodexExecutable, inspectCodexConfigToml, inspectCodexHooks } from '../scripts/codex-host.ts'
+import { permitStarts } from '../scripts/child-start.mjs'
+
+// Setup starts Codex only after the person's yes (scripts/child-start.mjs); these tests are what follows it.
+permitStarts()
 
 const identities = ['stop', 'sessionEnd', 'userPromptSubmit'].map(event => ({event, command:`report-${event}`}))
 const npmShim = target => `@ECHO off

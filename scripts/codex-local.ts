@@ -1,4 +1,3 @@
-import { spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { chmodSync, closeSync, constants, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, readSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -7,7 +6,8 @@ import { performance } from 'node:perf_hooks'
 import { pathToFileURL } from 'node:url'
 import { deflateRawSync, inflateRawSync } from 'node:zlib'
 import { installCommand, installContext } from './setup-command.mjs'
-import { isNewer, newestUse, useCodexFolder } from './setup-discovery.mjs'
+import { findProgram, permitStarts, startProgramSync, useDataFolder } from './child-start.mjs'
+import { isNewer, newestUse } from './setup-discovery.mjs'
 import { blockClaimOf, blockHostOf, boardConfirmedReport, claimText, cleanAntigravityIdentity, codexClaimOf, codexEvent, codexEvents, codexReport, dropCodexBlock, folderProject, isLifecycleStep, limitReport, localAgentLifecycleStep, planReport, hookParentClaim, putCodexBlock, questionSteps, resolveAntigravityIdentity, seenClaimOf, sessionTitle, validateCodexReport } from '../hooks/codex'
 import type { AntigravityIdentity, CodexReport } from '../hooks/codex'
 import { hermesHome } from '../hooks/hermes-home'
@@ -507,6 +507,8 @@ const codexVersionLines = (result: Pick<LocalPlan, 'codexVersion' | 'daemonVersi
   // A current program in front of a daemon the probe could not reach is not called current outright: an older daemon may still run.
   return codexVersion === undefined ? [] : [isCodexCurrent(codexVersion) ? words.codexVersionCurrentUnread(codexVersion, CODEX_LEAST_VERSION) : codexVersionLine(codexVersion, words)]
 }
+// The Codex the person named, else the one found on PATH or, on Windows, in %LOCALAPPDATA% (never one in the folder setup was started in).
+const codexProgram = (named?: string): string | undefined => findProgram('codex', { named, searches: [[discoverCodexBinary, process.env, process.platform, process.arch]] })
 // Asks the running daemon for its version through the Codex program at `executable`, as the receiver connects (#2038). npm's
 // codex.cmd or codex.ps1 goes through its checked launcher, as the trust read does; CODEX_HOME is the home that read used.
 const daemonVersionThrough = async (executable: string | undefined, codexHome: string): Promise<string | null | undefined> => {
@@ -633,6 +635,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   args = args.map(arg => arg === '--report' ? '--codex-report' : arg === '--remove' ? '--codex-remove' : arg)
   const mode = ['--recover-hooks', '--codex-setup', '--codex-doctor', '--codex-version', '--codex-remove', '--codex-trust', '--hermes-trust', '--codex-report', '--codex-event', '--agent-status', '--plan-event', '--mailbox'].find(one => args.includes(one))
   if (!mode) return false
+  // A start of Codex waits for the person's yes: the trust, version and doctor reads and an apply are what setup runs after it.
+  if (mode === '--codex-trust' || mode === '--codex-version' || mode === '--codex-doctor' || args.includes('--read-trust') || args.includes('--apply')) permitStarts()
   const flag = (name: string): string | undefined => {
     const index = args.indexOf(name)
     if (index < 0) return undefined
@@ -657,7 +661,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   }
   const home = resolve(flag('--home') ?? homedir())
   const root = resolve(flag('--data-dir') ?? baked?.codexRoot ?? join(home, '.agent-board'))
-  useCodexFolder(root)
+  useDataFolder(root)
   const before = new Map<string, Snap>()
   const initial = (file: string): string | null => {
     if (!before.has(file)) before.set(file, take(file))
@@ -1865,8 +1869,9 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         if (kept.ino > 0n && kept.dev === running.dev && kept.ino === running.ino) return true
       } catch { return false }
       // Another program in that place is not kept. A probe that runs out of time keeps it, so a
-      // slow computer does not change the command (#625). SIGKILL, since a program may ignore SIGTERM.
-      const probe = spawnSync(path, ['-p', 'process.release.name'], { encoding: 'utf8', windowsHide: true, timeout: 5000, killSignal: 'SIGKILL', maxBuffer: 4096 })
+      // slow computer does not change the command (#625). SIGKILL, since a program may ignore SIGTERM. This is the one start
+      // allowed before the yes (`beforeYes`): its path is setup's own record, and it runs from the data folder with a built PATH (#2215).
+      const probe = startProgramSync(path, ['-p', 'process.release.name'], { beforeYes: 'recorded-node', encoding: 'utf8', windowsHide: true, timeout: 5000, killSignal: 'SIGKILL', maxBuffer: 4096 })
       if ((probe.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT') return true
       return probe.error === undefined && probe.status === 0 && probe.stdout.trim() === 'node'
     }
@@ -2477,7 +2482,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   // Only the versions, read-only, for setup's line after it applied (#2038): the program's and the running daemon's. No hook is
   // listed, so a hook turned off cannot hide them, as it would end the doctor's own read through a named Codex.
   if (mode === '--codex-version') {
-    const executable = agent === 'codex' ? flag('--codex-bin') ?? discoverCodexBinary() : undefined
+    const executable = agent === 'codex' ? codexProgram(flag('--codex-bin')) : undefined
     const codexHome = dirname(configs.codex!)
     const codexVersion = executable === undefined || !isAbsolute(executable) ? undefined : await readCodexVersion(executable, codexHome)
     const daemonVersion = codexVersion === undefined ? undefined : await daemonVersionThrough(executable, codexHome)
@@ -2488,7 +2493,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     const installed = conflicts.length === 0 && changes.length === 0 && readLocal(manifestFile) !== null
     const configToml = join(dirname(configs.codex!), 'config.toml')
     const explicitBin = flag('--codex-bin')
-    const executable = installed && agent === 'codex' ? (explicitBin ?? discoverCodexBinary()) : undefined
+    const executable = installed && agent === 'codex' ? codexProgram(explicitBin) : undefined
     let host: { hooks: { trust: string }[]; codexVersion: string | null } | null = null
     // The version Codex named, kept when only its hook check failed afterwards (#2038).
     let codexVersion: string | null | undefined

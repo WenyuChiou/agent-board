@@ -4,7 +4,7 @@ import { readdir, readFile } from 'node:fs/promises'
 import { isAbsolute, posix, win32 } from 'node:path'
 import { ackLine, boardClient, deliveryPrompt } from './message-client.mjs'
 import { openWebSocketStdio } from './ws-stdio.mjs'
-import { codexChildOptions } from './setup-discovery.mjs'
+import { permitStarts, startProgram } from './child-start.mjs'
 
 /** @type {import('./message-client.mjs').MessagingReceiverRecord} */
 export const messagingReceiver = {
@@ -217,7 +217,7 @@ export const parsePsClients = text => {
 // The process list, asked without blocking the page's server (never execFileSync), with a limit. Any error, timeout or odd output
 // rejects: the list cannot be read, and the receiver then keeps the 10-minute wait.
 const askProcesses = (program, args, options, parse) => new Promise((done, fail) => {
-  const child = execFile(program, args, { windowsHide: true, timeout: CLIENTS_LIMIT_MS, maxBuffer: 16_000_000, encoding: 'utf8', ...options }, (error, stdout) => {
+  const child = execFile(program, args, { windowsHide: true, timeout: CLIENTS_LIMIT_MS, maxBuffer: 16_000_000, encoding: 'utf8', ...options }, (error, stdout) => { // start-ok: the board server asks the system's own process list by full path
     if (error) { fail(error); return }
     try { done(parse(stdout)) } catch (odd) { fail(odd) }
   })
@@ -354,7 +354,7 @@ export const createCodexClientsReader = ({ platform = process.platform, shell = 
 // The Codex program to run, as a path that needs no shell: an `.exe` or a script Node runs. On Windows
 // the `codex.cmd` an npm install leaves is a shell script, so its Codex script is run by Node instead,
 // and a `.cmd` with no script beside it is refused (null). A program `isRefused` names is skipped, as is its folder's other file.
-export const resolveCodexExecutable = ({ env = process.env, platform = process.platform, exists = existsSync, isRefused = () => false } = {}) => {
+export const resolveCodexExecutable = ({ env = process.env, platform = process.platform, exists = existsSync } = {}, isRefused = () => false) => {
   // The platform asked about decides how a path is read, not the one the board runs on.
   const flavor = platform === 'win32' ? win32 : posix
   const path = env.PATH ?? env.Path ?? ''
@@ -390,11 +390,11 @@ const childEnvironment = env => Object.fromEntries(Object.entries(env).filter(([
 
 const connectDaemon = async ({ executable, socket, env, onMessage, onClose, readyMs }) => {
   if (!isAbsolute(executable)) throw new Error('EXPLICIT_EXECUTABLE_REQUIRED')
+  // The receiver runs for a board the person opened, and the daemon version is read only after setup's yes: a start here is allowed.
+  permitStarts()
   const args = ['app-server', 'proxy', ...(socket ? ['--sock', socket] : [])]
   // The data folder and a PATH built for this Codex, never the project's (#2195).
-  const built = codexChildOptions(executable, childEnvironment(env))
-  const options = { windowsHide: true, cwd: built.cwd, env: built.env }
-  const child = /\.m?js$/i.test(executable) ? spawn(process.execPath, [executable, ...args], options) : spawn(executable, args, options)
+  const child = startProgram(executable, args, { env: childEnvironment(env) })
   const closed = new Promise(done => child.once('close', done))
   const exited = Promise.race([closed, new Promise(done => setTimeout(done, 3000).unref())])
   const requests = new Map()

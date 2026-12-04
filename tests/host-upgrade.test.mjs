@@ -1,8 +1,8 @@
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { appendFileSync, chmodSync, copyFileSync, cpSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, copyFileSync, cpSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { request } from 'node:http'
-import { join, resolve } from 'node:path'
+import { delimiter, dirname, join, resolve } from 'node:path'
 import { registerHooks } from 'node:module'
 import { after, test as nodeTest } from 'node:test'
 import assert from 'node:assert/strict'
@@ -574,6 +574,23 @@ test('setup does not wait on a recorded program that ignores the stop signal, an
   assert.equal(readFileSync(config, 'utf8'), before, 'a probe that runs out of time keeps the commands (#625)')
 })
 
+test('the recorded Node is the only program asked before the yes', { skip: process.platform === 'win32' && 'POSIX stand-in' }, async () => {
+  const f = fixture(['.codex'])
+  const firstNode = copyNode(f, 'first-node')
+  await setupFrom(f, firstNode, ['--apply', '--json'])
+  // Where the recorded Node was, a stand-in that writes down the folder it runs in and its PATH, then answers as Node does.
+  const seen = join(f.world.root, 'probe-seen')
+  renameSync(firstNode, join(f.world.root, 'first-node', 'moved-away'))
+  writeFileSync(firstNode, `#!/bin/sh\necho "$PWD" >> '${seen}'\necho "$PATH" >> '${seen}'\nexec '${process.execPath}' "$@"\n`)
+  chmodSync(firstNode, 0o755)
+  const movedNode = copyNode(f, 'moved-node')
+  await setupFrom(f, movedNode, ['--apply', '--json'])
+  const [cwd, path] = readFileSync(seen, 'utf8').trim().split('\n')
+  assert.equal(realpathSync.native(cwd), realpathSync.native(join(f.home, '.agent-board')), 'the probe ran in the data folder')
+  assert.deepEqual(path.split(delimiter).slice(0, 2), [dirname(movedNode), dirname(firstNode)], 'with a PATH that names Node\'s folder, then its own')
+  assert.ok(!path.split(delimiter).some(entry => entry === '' || entry === '.'), 'and no empty or relative entry')
+})
+
 test('on Windows setup from a Node in another folder keeps the encoded launch it wrote for a Node whose path needs one (#1662)', { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
   const f = fixture(['.codex'])
   // Brackets are not among the characters a hook may start a program by, so the first install encodes the launch.
@@ -869,7 +886,7 @@ test('an update plan starts no Codex found only on PATH and reports the trust as
   const codex = pathCodex(f, mock)
   const plan = JSON.parse(checked(await run(f, [f.script, ...isolatedArgs(f), '--agent', 'codex', '--codex-setup', '--update', '--json', '--lang', 'en'], { timeoutMs: 120000, env: codex.env }), 'update plan'))
   assert.equal(existsSync(codex.log), false, `the update started no Codex\n${JSON.stringify(plan.update)}`)
-  assert.equal(plan.update.trust, undefined, `the update reports no trust: it was not read\n${JSON.stringify(plan.update)}`)
+  assert.equal(plan.update.trust, 'unknown', `the update reports the trust as not read\n${JSON.stringify(plan.update)}`)
 })
 
 test('a setup preview that rewrites the board\'s Codex hooks keeps the trust step even while Codex trusts them now (#1799)', async () => {

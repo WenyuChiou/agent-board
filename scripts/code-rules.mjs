@@ -265,7 +265,18 @@ export const codeLinesOf = (source, { jsx = false } = {}) => {
   return lines
 }
 
+// The files where a program is started or found: each start goes through scripts/child-start.mjs (#2195).
+export const startFiles = ['bin/agent-board.mjs', 'scripts/setup-agent.mjs', 'scripts/setup-codex.mjs', 'scripts/codex-local.ts', 'scripts/codex-host.ts', 'scripts/codex-receiver.mjs', 'scripts/codex-message-connector.mjs', 'scripts/settings-agents.ts', 'scripts/board-cli.ts']
+const START_CALL = /(?<![.\w$])(?:spawn|spawnSync|execFile|execFileSync|exec|execSync|fork|findOnPath|discoverCodexBinary|resolveCodexExecutable)\(/
+
 export const rules = [
+  {
+    id: 'start-through-child-start',
+    applies: path => startFiles.includes(path),
+    test: (text, item) => START_CALL.test(text) && !/\/\/\s*start-ok:\s*\S/.test(item?.text ?? ''),
+    cause: 'a new call that starts a program or finds one (`spawn`, `spawnSync`, `execFile`, `execFileSync`, `exec`, `execSync`, `fork`, `findOnPath`, `discoverCodexBinary`, `resolveCodexExecutable`) in a file where every start and every finder goes through scripts/child-start.mjs: a start written here would skip its refusal of a program in the folder the person started in, its PATH and its wait for the yes.',
+    fix: 'use `startOwn`, `startProgram`, `startProgramSync` or `findProgram` from scripts/child-start.mjs; for a start that cannot go through it, end the line with `// start-ok: <reason>` and say why in the pull request body.',
+  },
   {
     id: 'set-timeout-in-hooks',
     applies: (path, config, readFile = () => undefined) => /^hooks\/.+\.tsx?$/.test(path) && !isGeneratedBundle(path, readFile) && !config.setTimeoutFiles.includes(path),
@@ -320,7 +331,7 @@ export const checkAdded = (added, config = loadConfig(), list = rules, options =
     if (!active.length) return []
     const codeText = codeTextOf(item)
     return active
-      .filter(rule => rule.test(codeText))
+      .filter(rule => rule.test(codeText, item))
       .map(rule => ({ rule: rule.id, path: item.path, line: item.line, message: `${item.path}:${item.line}: [${rule.id}] ${rule.cause} Fix: ${rule.fix}` }))
   })
 }

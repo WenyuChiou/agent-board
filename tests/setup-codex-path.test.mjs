@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import { delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { fixture } from './helpers/setup-fixture.mjs'
@@ -27,6 +27,8 @@ const isInside = (file, folder) => {
 // the only shape setup starts there.
 const plant = (bin, program, marker) => {
   const mark = `require('node:fs').appendFileSync(${JSON.stringify(marker)}, ${JSON.stringify(`${bin}\n`)})\n`
+  // Any other program on Windows is a .cmd of its own: node passes its arguments on, the rest fails.
+  if (isWindows && program !== 'codex') return save(join(bin, `${program}.cmd`), `@echo off\r\necho ${bin}>>"${marker}"\r\n${program === 'node' ? `"${process.execPath}" %*` : 'exit /b 1'}\r\n`)
   if (program === 'node') return save(join(bin, 'node'), `#!/bin/sh\necho "$0" >> '${marker}'\nexec '${process.execPath}' "$@"\n`, 0o755)
   if (!isWindows) return save(join(bin, program), `#!${process.execPath}\n${mark}process.exit(1)\n`, 0o755)
   const root = join(bin, 'node_modules', '@openai', 'codex')
@@ -120,6 +122,8 @@ const scene = (f, { programs = ['codex'], isBare = false, holds, isUnmarked = fa
     ran: () => existsSync(marker) ? readFileSync(marker, 'utf8') : '',
     started: () => existsSync(starts) ? readFileSync(starts, 'utf8').trim().split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line)) : [],
     isTrusted: () => existsSync(join(f.env.CODEX_HOME, 'synthetic-trust.json')),
+    // The PATH a person's shell has in the project.
+    path: [...first, f.env.PATH].join(delimiter),
   }
 }
 
@@ -205,6 +209,35 @@ test('on Windows a program run through cmd.exe never takes node from the folder 
   assert.equal(s.ran(), '', asked.stdout)
 }))
 
+test('a claude or node of the project is never started when setup installs the plugin', () => fixture((_, f) => {
+  const s = scene(f, { claude: true, programs: ['claude', 'node'] })
+  // The system claude starts node by its name, as npm's does, so the node on its PATH decides what runs.
+  const claude = join(f.root, 'synthetic bin', isWindows ? 'claude.cmd' : 'claude')
+  if (isWindows) writeFileSync(claude, '@echo off\r\nnode "%~dp0claude.cjs" %*\r\n')
+  else writeFileSync(claude, readFileSync(claude, 'utf8').replace(/^#!.*/, '#!/usr/bin/env node'), { mode: 0o755 })
+  const asked = s.ask('y\n')
+  assert.equal(asked.status, 0, `${asked.stdout}\n${asked.stderr}`)
+  assert.ok(s.commands.calls().some(call => call.program === 'claude'), `the system claude ran\n${asked.stdout}`)
+  assert.equal(s.ran(), '', asked.stdout)
+}))
+
+test('a named codex that is a link is shown and started as its real file', () => fixture((_, f) => {
+  const s = scene(f)
+  // The folder is the link (a junction on Windows, which needs no privilege), so the named file is one the person reaches through it.
+  const folder = join(f.root, 'a link')
+  symlinkSync(dirname(s.system), folder, isWindows ? 'junction' : 'dir')
+  const link = join(folder, basename(s.system))
+  const line = `Ask Codex at ${realpathSync.native(s.system)}`
+  s.age()
+  const declined = s.update('n\n', ['--codex-bin', link])
+  assert.ok(declined.stdout.includes(line), `the question prints the real file\n${declined.stdout}`)
+  assert.deepEqual(s.started(), [], 'no program started before the yes')
+  const accepted = s.update('y\n', ['--codex-bin', link])
+  assert.equal(accepted.status, 0, accepted.stderr)
+  assert.equal(s.isTrusted(), true, 'the yes started that Codex and approved the hooks')
+  fromDataFolder(s, s.started())
+}))
+
 test('a codex the person named starts only after the yes, from the data folder', () => fixture((_, f) => {
   const s = scene(f)
   answered(s, s.named)
@@ -238,21 +271,104 @@ test('a preview with no terminal starts no codex', () => fixture((_, f) => {
   assert.match(preview.stdout, /--codex-trust/, 'the next steps keep the trust step')
 }))
 
-test('the board opened after a declined update starts no program of the project', () => fixture((_, f) => {
+test('the older board opened after a declined update is handed a checked codex', () => fixture((_, f) => {
   const s = scene(f)
-  // The pieces of the board that find and start Codex, which the board the launcher opens reaches.
-  const url = file => JSON.stringify(pathToFileURL(join(repo, file)).href)
+  // The board script an earlier release wrote is a stand-in that writes down what the launcher handed it.
+  const handed = join(f.root, 'handed.json')
   const head = readFileSync(s.script, 'utf8').split('\n', 1)[0]
   writeFileSync(s.script, `${head}
-import { resolveCodexExecutable } from ${url('scripts/codex-receiver.mjs')}
-import { isUnderWorkingFolder, useCodexFolder } from ${url('scripts/setup-discovery.mjs')}
-import { readCodexVersion } from ${url('scripts/codex-host.ts')}
-useCodexFolder(${JSON.stringify(s.data)})
-await readCodexVersion(resolveCodexExecutable({ isRefused: isUnderWorkingFolder }))
+import { writeFileSync } from 'node:fs'
+const path = Object.entries(process.env).find(([key]) => key.toLowerCase() === 'path')?.[1] ?? ''
+writeFileSync(${JSON.stringify(handed)}, JSON.stringify({ codex: process.env.AGENT_BOARD_CODEX_BIN, path, startedIn: process.env.AGENT_BOARD_STARTED_IN }))
 `)
   s.age()
   const declined = s.open('n\n')
   assert.match(declined.stdout, /\[y\/N\]/, declined.stderr)
   assert.equal(s.ran(), '', `${declined.stdout}\n${declined.stderr}`)
-  fromDataFolder(s, s.started())
+  assert.deepEqual(s.started(), [], 'the launcher started no program of the project')
+  const given = JSON.parse(readFileSync(handed, 'utf8'))
+  assert.equal(given.codex, realpathSync.native(s.system), 'the older board is handed the system codex, not the project\'s')
+  assert.equal(given.path.split(delimiter)[0], dirname(process.execPath), 'Node\'s folder comes first on its PATH')
+  assert.equal(realpathSync.native(given.startedIn), realpathSync.native(s.project), 'and it is told the folder the person started in')
+}))
+
+test('the older board is handed no codex when only the project has one', () => fixture((_, f) => {
+  const s = scene(f, { isBare: true })
+  const handed = join(f.root, 'handed.json')
+  const head = readFileSync(s.script, 'utf8').split('\n', 1)[0]
+  writeFileSync(s.script, `${head}
+import { writeFileSync } from 'node:fs'
+writeFileSync(${JSON.stringify(handed)}, JSON.stringify({ codex: process.env.AGENT_BOARD_CODEX_BIN }))
+`)
+  s.age()
+  const declined = s.open('n\n')
+  assert.equal(s.ran(), '', `${declined.stdout}\n${declined.stderr}`)
+  assert.equal(JSON.parse(readFileSync(handed, 'utf8')).codex, '', 'an empty value turns Codex off for the older board')
+}))
+
+// A program the repository's own modules run in a child process, started from `cwd` with the project's programs first on PATH.
+const probe = (s, f, text, { cwd = s.project, env = {} } = {}) => {
+  const url = file => JSON.stringify(pathToFileURL(join(repo, file)).href)
+  const file = join(f.root, 'probe.mjs')
+  writeFileSync(file, text(url))
+  const result = spawnSync(process.execPath, [file], { cwd, env: { ...f.env, PATH: s.path, ...env }, encoding: 'utf8', windowsHide: true, timeout: 90_000 })
+  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`)
+  return JSON.parse(result.stdout)
+}
+
+test('a board started from a project never takes that project\'s codex', () => fixture((_, f) => {
+  const s = scene(f)
+  // What the board's own start-up asks for its receiver (scripts/board-cli.ts codexReceiverExecutable), from the project's folder,
+  // and from the board's folder with the project's handed down, as the page server it starts runs.
+  const find = url => `import { findProgram } from ${url('scripts/child-start.mjs')}
+import { resolveCodexExecutable } from ${url('scripts/codex-receiver.mjs')}
+console.log(JSON.stringify(findProgram('codex', { searches: [[resolveCodexExecutable, {}]] }) ?? null))`
+  const system = realpathSync.native(join(f.root, 'synthetic bin'))
+  for (const found of [probe(s, f, find), probe(s, f, find, { cwd: s.data, env: { AGENT_BOARD_STARTED_IN: s.project } })]) {
+    assert.ok(found !== null && isInside(realpathSync.native(found), system), `the system codex was chosen: ${found}`)
+  }
+}))
+
+test('a board started from a project never takes that project\'s codex, when the project has the only one', () => fixture((_, f) => {
+  const s = scene(f, { isBare: true })
+  const find = url => `import { findProgram } from ${url('scripts/child-start.mjs')}
+import { resolveCodexExecutable } from ${url('scripts/codex-receiver.mjs')}
+console.log(JSON.stringify(findProgram('codex', { searches: [[resolveCodexExecutable, {}]] }) ?? null))`
+  assert.equal(probe(s, f, find), null, 'with only the project\'s codex on PATH the board finds none')
+  assert.equal(s.ran(), '', 'and starts nothing')
+}))
+
+test('Settings never uses a codex the check refused', () => fixture((_, f) => {
+  const s = scene(f, { isBare: true })
+  // Settings approves Codex's hooks for an install setup made: with only the project's codex on PATH, it has no Codex to ask.
+  const change = url => `import { registerHooks } from 'node:module'
+registerHooks({ resolve: (specifier, context, next) => /^\\.\\.?\\//.test(specifier) && !/\\.[a-z]+$/i.test(specifier) ? next(specifier + '.ts', context) : next(specifier, context) })
+const { createSettingsAgents } = await import(${url('scripts/settings-agents.ts')})
+const { EN } = await import(${url('hooks/strings-en.ts')})
+const agents = createSettingsAgents({ args: ['--home', ${JSON.stringify(f.env.HOME)}, '--data-dir', ${JSON.stringify(s.data)}], progress: ${JSON.stringify(f.env.CLAUDE_PROGRESS_FILE)}, script: ${JSON.stringify(s.script)}, words: () => EN, readProgress: () => '' })
+console.log(JSON.stringify(await agents.change('codex', 'setup')))`
+  const result = probe(s, f, change)
+  assert.notEqual(result.status, 200, `Settings had no Codex to ask: ${JSON.stringify(result)}`)
+  assert.equal(s.ran(), '', 'the project\'s codex did not start')
+  assert.deepEqual(s.started(), [])
+}))
+
+test('no program starts before the yes', () => fixture((_, f) => {
+  const s = scene(f)
+  const marker = join(f.root, 'stand-in-ran')
+  const standIn = join(f.root, 'stand-in.mjs')
+  writeFileSync(standIn, `import { appendFileSync } from 'node:fs'\nappendFileSync(${JSON.stringify(marker)}, 'ran\\n')\n`)
+  const gate = url => `import { existsSync, readFileSync } from 'node:fs'
+import { permitStarts, startProgram, startProgramSync } from ${url('scripts/child-start.mjs')}
+const program = ${JSON.stringify(standIn)}, marker = ${JSON.stringify(marker)}
+const tried = fn => { try { fn(); return 'started' } catch (error) { return error.code } }
+const count = () => existsSync(marker) ? readFileSync(marker, 'utf8').trim().split('\\n').length : 0
+const before = [tried(() => startProgramSync(program, [])), tried(() => startProgram(program, []))]
+const ranBefore = count()
+startProgramSync(program, [], { beforeYes: 'recorded-node' })
+const ranRecorded = count()
+permitStarts()
+startProgramSync(program, [])
+console.log(JSON.stringify({ before, ranBefore, ranRecorded, ranAfter: count() }))`
+  assert.deepEqual(probe(s, f, gate), { before: ['START_BEFORE_YES', 'START_BEFORE_YES'], ranBefore: 0, ranRecorded: 1, ranAfter: 2 })
 }))

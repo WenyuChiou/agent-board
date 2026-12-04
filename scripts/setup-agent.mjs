@@ -1,21 +1,17 @@
 // Preview every selected target before applying any of them. Each target keeps its own
 // ownership record while sharing one script, skill and local progress file.
-import { spawnSync } from 'node:child_process'
-import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from 'node:fs'
+import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isatty } from 'node:tty'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { discoverSetupAgents, findOnPath, hasBoardPlugin as hasPlugin, isBoardPluginDisabled as isPluginDisabled, isNewer, isUnderWorkingFolder, newestUse, newUses, retiredAgents, setupAgents as targets, setupRecordChanges } from './setup-discovery.mjs'
+import { findProgram, permitStarts, startOwn, startProgramSync, useDataFolder } from './child-start.mjs'
+import { discoverSetupAgents, hasBoardPlugin as hasPlugin, isBoardPluginDisabled as isPluginDisabled, isNewer, newestUse, newUses, retiredAgents, setupAgents as targets, setupRecordChanges } from './setup-discovery.mjs'
 import { installCommand, installContext } from './setup-command.mjs'
 
 const args = process.argv.slice(2)
-// The Codex setup finds by itself (#2195): a file check, never a start, link-resolved, and never one in the folder setup was started in
-// or above it. A Codex the person names with --codex-bin is used as named.
-const codexOnPath = () => {
-  const found = findOnPath(['codex'], ['.exe', '.cmd', '.ps1'], isUnderWorkingFolder)
-  try { return found && realpathSync.native(found) } catch { return found }
-}
+// The Codex setup finds by itself or the person names with --codex-bin (#2195): a file check, never a start; see scripts/child-start.mjs.
+const codexOnPath = () => findProgram('codex', { named: args.includes('--codex-bin') ? args[args.indexOf('--codex-bin') + 1] : undefined })
 const isRemove = args.includes('--remove')
 // setup --update (#1314): update what setup installed, with one question only when the person must decide.
 const isUpdate = !isRemove && args.includes('--update')
@@ -481,19 +477,10 @@ const askYes = (key = 'question', isDefaultYes = true) => {
   } finally {
     if (isOwn) try { closeSync(fd) } catch {}
   }
-  return size > 0 && (isDefaultYes ? /^\s*(y|yes|是|好|對|对)?\s*$/i : /^\s*(y|yes|是|好|對|对)\s*$/i).test(Buffer.concat(chunks).toString('utf8').split(/\r?\n/)[0])
-}
-
-// npm supplies .cmd shims on Windows; quote each argument for cmd rather than enabling a shell for every program.
-// A plugin install fetches from GitHub, so a stuck one ends after three minutes and counts as failed. It runs in the data
-// folder, not the project's, and cmd.exe does not look in that folder first (#2209).
-const runProgram = (program, argv, cwd) => {
-  const options = { encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], timeout: 180_000, cwd, env: { ...process.env, NoDefaultCurrentDirectoryInExePath: '1' } }
-  if (process.platform === 'win32' && /\.cmd$/i.test(program)) {
-    const quoted = [program, ...argv].map(word => `"${word.replaceAll('"', '""')}"`).join(' ')
-    return spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `"${quoted}"`], { ...options, windowsVerbatimArguments: true })
-  }
-  return spawnSync(program, argv, options)
+  const isYes = size > 0 && (isDefaultYes ? /^\s*(y|yes|是|好|對|对)?\s*$/i : /^\s*(y|yes|是|好|對|对)\s*$/i).test(Buffer.concat(chunks).toString('utf8').split(/\r?\n/)[0])
+  // Only the person's yes lets setup start a program that is not its own script (scripts/child-start.mjs).
+  if (isYes) permitStarts()
+  return isYes
 }
 
 // Whether a plan writes either of the Antigravity sidecar's files (#1396): the person asked for them by the flag or the
@@ -564,6 +551,8 @@ const main = () => {
     deepseek: flag('--deepseek-dir') || process.env.DSH_HOME,
   }
   const data = flag('--data-dir') || join(home, '.agent-board')
+  // Every program setup starts runs here, never in the project's folder (#2209).
+  useDataFolder(data)
   // A retired agent is offered nowhere and refused by name, but a remove still takes away what an earlier setup wrote for it (#1327).
   if (!isRemove && selector.split(',').some(agent => retiredAgents.includes(agent))) fail('RETIRED_AGENT', retiredTarget)
   const removable = [...targets, ...retiredAgents]
@@ -576,7 +565,7 @@ const main = () => {
     : isUpdate ? (selector === 'auto' || selector === 'all' ? targets : selector.split(',')).filter(agent => targets.includes(agent) && existsSync(join(data, `install-${agent}.json`)))
     : (selector === 'all' ? [...targets] : selector === 'auto' ? discoverSetupAgents(home, data, hostDirs, homeAt < 0) : selector.split(','))
   const claudeDirectory = process.env.CLAUDE_CONFIG_DIR || join(home, '.claude')
-  const claude = homeAt < 0 || resolve(home) === resolve(homedir()) ? findOnPath(['claude'], ['.exe', '.cmd']) : undefined
+  const claude = homeAt < 0 || resolve(home) === resolve(homedir()) ? findProgram('claude', { extensions: ['.exe', '.cmd'] }) : undefined
   const hasClaude = existsSync(claudeDirectory) || (homeAt < 0 && !!claude)
   const isPluginInstalled = hasClaude && hasPlugin(claudeDirectory)
   const hasDisabledPlugin = isPluginInstalled && isPluginDisabled(claudeDirectory)
@@ -622,13 +611,14 @@ const main = () => {
   if ((!selected.length && selector !== 'auto') || selected.some(agent => !(isRemove ? removable : targets).includes(agent)) || new Set(selected).size !== selected.length) fail('INVALID_TARGETS', noTarget)
   // --apply is no yes for --update: an update writes only after the person's yes, or with nothing to ask (#1314).
   const apply = args.includes('--apply') && !isUpdate
+  if (apply) permitStarts()
   const isShowingApplied = apply
   // Only inside a test run (as AGENT_BOARD_SETUP_TTY), a stand-in helper can report what a real one cannot on cue.
   const script = process.env.AGENT_BOARD_TEST_PID && process.env.AGENT_BOARD_SETUP_HELPER ? process.env.AGENT_BOARD_SETUP_HELPER : fileURLToPath(new URL('./setup-codex.mjs', import.meta.url))
   let removing = selected
   // The Codex an update would ask about trust: the one the person named, else the one setup found. Nothing starts it before the
   // person's yes (#2195); the yes starts only this one, from the data folder.
-  const updateCodex = isUpdate ? flag('--codex-bin') || codexOnPath() : undefined
+  const updateCodex = isUpdate ? codexOnPath() : undefined
   // Before the yes setup starts no program but its own Node scripts, so no preview reads Codex's trust: it is not known, the
   // question says its yes also asks Codex, and the yes then reads it. An update's read after the yes passes --read-trust.
   const run = (agent, isApplying, extra = []) => {
@@ -636,7 +626,7 @@ const main = () => {
       : [...common, '--setup-version', newestUse]
     // A preview taken for an apply checks a conflict again under the install lock, so a copy another setup run is
     // writing stops this command as busy instead of being shown as a file to fix or move (#1694).
-    const result = spawnSync(process.execPath, [script, ...runArgs, ...extra, '--json', '--agent', agent, ...(isApplying ? ['--apply'] : apply ? ['--check-conflicts'] : [])], { encoding: 'utf8', windowsHide: true })
+    const result = startOwn(script, [...runArgs, ...extra, '--json', '--agent', agent, ...(isApplying ? ['--apply'] : apply ? ['--check-conflicts'] : [])], { encoding: 'utf8', windowsHide: true })
     const fallback = () => {
       const cause = isCode(result.error?.code) ? result.error.code : 'UNKNOWN'
       const reason = result.error?.message || (result.stderr ?? '').trim().split(/\r?\n/).filter(Boolean).pop() || 'The setup helper did not return a result.'
@@ -685,7 +675,7 @@ const main = () => {
   // The events whose hooks Codex does not trust, or undefined when Codex gave no answer.
   const trustReadBack = (plan, codex) => {
     const script = plan.script ?? join(plan.data, 'agent-board.mjs')
-    const read = spawnSync(process.execPath, [script, ...common, '--agent', 'codex', '--codex-trust', '--json', '--codex-bin', codex], { encoding: 'utf8', windowsHide: true })
+    const read = startOwn(script, [...common, '--agent', 'codex', '--codex-trust', '--json', '--codex-bin', codex], { encoding: 'utf8', windowsHide: true })
     try {
       const observation = JSON.parse(read.stdout)
       if (read.status === 0 && Array.isArray(observation.hooks)) return observation.hooks.filter(hook => hook.trust !== 'trusted').map(hook => hook.event)
@@ -709,7 +699,7 @@ const main = () => {
   // lists no hook, so a hook turned off cannot hide it), through the Codex the person named or the one on PATH (#2038).
   const versionReadBack = (plan, codex) => {
     const script = plan.script ?? join(plan.data, 'agent-board.mjs')
-    const read = spawnSync(process.execPath, [script, ...common, '--agent', 'codex', '--codex-version', '--codex-bin', codex], { encoding: 'utf8', windowsHide: true })
+    const read = startOwn(script, [...common, '--agent', 'codex', '--codex-version', '--codex-bin', codex], { encoding: 'utf8', windowsHide: true })
     try { return read.status === 0 ? codexVersionWords(JSON.parse(read.stdout)) : '' } catch { return '' }
   }
   const trustAfterApply = new Map(), trustRead = new Set()
@@ -717,7 +707,7 @@ const main = () => {
     for (const [i, agent] of selected.entries()) {
       if (agent !== 'codex' || results[i].conflicts.length) continue
       if (!results[i].changes.some(change => change.action === 'update')) continue
-      const codex = flag('--codex-bin') || codexOnPath()
+      const codex = codexOnPath()
       if (!codex) continue
       trustRead.add(agent)
       const untrusted = trustReadBack(results[i], codex)
@@ -728,7 +718,7 @@ const main = () => {
   // setup reaches no host here, so the trust step it prints names the version (#2038).
   const versionAfterApply = []
   if (apply && !isAsking && !isRemove) {
-    const codex = flag('--codex-bin') || codexOnPath()
+    const codex = codexOnPath()
     for (const [i, agent] of selected.entries()) {
       if (!trustRead.has(agent)) continue
       const said = versionReadBack(results[i], codex)
@@ -879,7 +869,7 @@ const main = () => {
   const boardRun = (plan, agent, extra) => {
     const built = boardStep(plan, agent, extra)
     if (!built.isRunnable) throw new Error('NON_RUNNABLE_INSTALL_COMMAND')
-    return spawnSync(process.execPath, [plan.script ?? join(plan.data, 'agent-board.mjs'), ...built.argv], { encoding: 'utf8', windowsHide: true })
+    return startOwn(plan.script ?? join(plan.data, 'agent-board.mjs'), built.argv, { encoding: 'utf8', windowsHide: true })
   }
   // Whether the host trusts the hooks, read before any yes: only Hermes's, which is a file. Codex's is asked after the yes (#2195).
   const isTrusted = (plan, agent) => {
@@ -986,7 +976,7 @@ const main = () => {
     return
   }
   if (isAsking) {
-    const codex = flag('--codex-bin') || codexOnPath()
+    const codex = codexOnPath()
     // Codex's trust is not known before the yes (#2195): the yes asks Codex, and approves only what it does not trust.
     const needsApproval = available.filter(agent => ['codex', 'hermes'].includes(agent)).filter(agent => {
       const plan = plans[selected.indexOf(agent)]
@@ -1135,7 +1125,8 @@ const main = () => {
           ...(isKnown ? [] : [['marketplacePart', ['plugin', 'marketplace', 'add', 'WenyuChiou/agent-board']]]),
           ['pluginPart', ['plugin', 'install', 'agent-board@agent-board']],
         ]) {
-          const result = runProgram(claude, argv, existsSync(data) ? data : homedir())
+          // A plugin install fetches from GitHub, so a stuck one ends after three minutes and counts as failed.
+          const result = startProgramSync(claude, argv, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 180_000 })
           // An install counts once Claude Code lists the plugin, not on its exit status alone.
           const isDone = !result.error && result.status === 0 && (part !== 'pluginPart' || hasPlugin(claudeDirectory))
           report(words(part), isDone, ['claude', ...argv].join(' '))
@@ -1228,7 +1219,7 @@ const main = () => {
       const hasAgentChanges = changedAgents.includes(agent)
       if (isRepair && !hasAgentChanges) continue
       // Narrower than detection: this path goes to --codex-bin, which cannot start a .bat or .com.
-      const codex = agent === 'codex' ? flag('--codex-bin') || codexOnPath() : undefined
+      const codex = agent === 'codex' ? codexOnPath() : undefined
       // A repeat run of an unchanged install asks Hermes whether the board's hooks are trusted, and leaves out the trust step only
       // on its yes (#808). Codex is asked only after a yes (#2195), so a preview keeps its trust step.
       const hasTrustedHooks = agent === 'hermes' && (!hasAgentChanges || isRepair) && isTrusted(plan, agent)

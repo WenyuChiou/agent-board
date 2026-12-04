@@ -1,6 +1,5 @@
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { existsSync, readFileSync, statSync } from 'node:fs'
+import { delimiter, isAbsolute, join, resolve } from 'node:path'
 
 // Gemini CLI is retired (#1327): setup neither finds nor offers it. An install from an earlier release is still removable.
 export const retiredAgents = ['gemini']
@@ -20,38 +19,6 @@ export const isNewer = (one, other) => {
 // The version an install record keeps: the newest use's. Setup, the Settings page and the board script's own setup all
 // read it from this list, so each way to set up writes the same record.
 export const newestUse = newUses.reduce((newest, one) => isNewer(one.version, newest) ? one.version : newest, '0.0.0')
-
-const isInside = (folder, root) => {
-  const rest = relative(root, folder)
-  return rest !== '..' && !rest.startsWith(`..${sep}`) && !isAbsolute(rest)
-}
-const realOf = file => { try { return realpathSync.native(file) } catch { return resolve(file) } }
-// A Codex that setup finds by itself, which the person has not named, is refused when its real path lies in the folder
-// setup was started in or one above it, up to the home folder or a drive's root (neither is one): npx and a project's own
-// tools put a Codex there (#2195). A shim also names the package folder beside it.
-export const isUnderWorkingFolder = (file, cwd = process.cwd()) => {
-  const home = realOf(homedir()), folders = []
-  for (let at = realOf(cwd); at !== dirname(at) && !isInside(home, at); at = dirname(at)) folders.push(at)
-  const shipped = join(dirname(file), 'node_modules', '@openai', 'codex')
-  return [realOf(file), ...(existsSync(shipped) ? [realOf(shipped)] : [])].some(real => folders.some(folder => isInside(real, folder)))
-}
-// Every Codex that setup or the board starts runs in the data folder, never the project (#2195, #2209). Until a caller names
-// it, the home's .agent-board is used, or the home folder itself where that does not exist yet.
-let codexFolder
-export const useCodexFolder = folder => { codexFolder = folder }
-// Where that Codex runs, and what it runs with: a PATH built here, never inherited and never empty (the system folders, the
-// folder of the running Node for a Codex that starts `env node`, and the folder of that Codex), and on Windows a lookup by
-// cmd.exe that skips the working folder.
-export const codexChildOptions = (executable, env = process.env) => {
-  const data = codexFolder ?? join(homedir(), '.agent-board')
-  const root = env.SystemRoot || 'C:\\Windows'
-  const system = process.platform === 'win32' ? [join(root, 'System32'), root] : ['/usr/bin', '/bin']
-  const kept = Object.fromEntries(Object.entries(env).filter(([key]) => key.toLowerCase() !== 'path'))
-  return {
-    cwd: existsSync(data) ? data : homedir(),
-    env: { ...kept, PATH: [...new Set([dirname(executable), dirname(process.execPath), ...system])].join(delimiter), ...(process.platform === 'win32' ? { NoDefaultCurrentDirectoryInExePath: '1' } : {}) },
-  }
-}
 
 // Finding a program by name is a file check, never a start; `refused` skips a file that must not be used.
 export const findOnPath = (commands, extensions = ['.exe', '.cmd', '.bat', '.com', '.ps1'], refused = () => false) => {

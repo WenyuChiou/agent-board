@@ -31,6 +31,27 @@ test('setTimeout passes in an allow-listed hooks file, in generated bundles and 
   assert.deepEqual(check(added('hooks/new-thing.ts', 'const clearTimeout2 = mysetTimeoutValue')), [])
 })
 
+test('a new start or finder in a setup, launcher or board file fails unless its line ends with a start-ok reason', () => {
+  // Each line is judged alone: these paths exist in the checkout, and their own line 7 is not the one under test.
+  const alone = rows => checkAdded(rows, config, undefined, { readFile: () => undefined })
+  const files = ['bin/agent-board.mjs', 'scripts/setup-agent.mjs', 'scripts/setup-codex.mjs', 'scripts/codex-local.ts', 'scripts/codex-host.ts', 'scripts/codex-receiver.mjs', 'scripts/codex-message-connector.mjs', 'scripts/settings-agents.ts', 'scripts/board-cli.ts']
+  for (const path of files) {
+    for (const text of ['  const child = spawn(tool, [])', '  spawnSync(tool, args, { cwd })', '  execFile(tool, args, done)', '  execFileSync(tool, args)', '  exec(command)', '  execSync(command)', '  fork(script)', '  const found = findOnPath([\'codex\'])', '  discoverCodexBinary()', '  resolveCodexExecutable({})']) {
+      const [failure, ...rest] = alone(added(path, text))
+      assert.equal(failure?.rule, 'start-through-child-start', `${path}: ${text}`)
+      assert.equal(rest.length, 0)
+      assert.match(failure.message, /scripts\/child-start\.mjs.*start-ok/)
+    }
+  }
+  assert.deepEqual(alone(added('scripts/board-cli.ts', '  const child = spawn(tool, []) // start-ok: board-server helper')), [], 'a marked line passes')
+  assert.equal(alone(added('scripts/board-cli.ts', '  const child = spawn(tool, []) // start-ok:')).length, 1, 'a mark with no reason fails')
+  // Everything else is outside the rule: other files, member calls such as RegExp.exec, names that only contain a word, comments and strings.
+  assert.deepEqual(alone(added('scripts/board-serve.ts', '  const child = spawn(tool, [])')), [])
+  assert.deepEqual(alone(added('scripts/board-cli.ts', '  const match = /x/.exec(text), done = child.spawn')), [])
+  assert.deepEqual(alone(added('scripts/board-cli.ts', '  const respawn = restart(tool), execFileName = "spawn(x)" // spawn(tool)')), [])
+  assert.deepEqual(alone(added('scripts/setup-agent.mjs', '  const child = startOwn(script, [])')), [])
+})
+
 test('a committed .only in a test file fails and a normal test passes', () => {
   const [failure] = check(added('tests/x.test.mjs', `test${ONLY}('one', () => {})`))
   assert.equal(failure.rule, 'only-in-tests')
