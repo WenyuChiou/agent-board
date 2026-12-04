@@ -64,11 +64,16 @@ const tornChange = text => `Date.now = () => ${TORN_NOW}\n${text}`
 test('L5 torn tail: the board warns in one line and still shows every complete block', async () => {
   const file = tornDay()
   const warning = 'progress.md has a cut-off marker line; 1 task may be hidden'
-  for (const args of [[], ['--chat'], ['--keys', '']]) {
+  for (const args of [[], ['--all'], ['--chat'], ['--keys', '']]) {
     const ran = chatRun(args, { file: () => file, change: tornChange })
     assert.equal(ran.status, 0, ran.stderr)
     assert.equal(ran.stdout.split(warning).length - 1, 1, ran.stdout)
-    for (const title of ['Hand task alpha', 'Hand task beta', ...Array.from({ length: 7 }, (_, i) => `Day task ${i + 1}`)]) assert.ok(ran.stdout.includes(title), ran.stdout)
+    if (args.includes('--all') || args.includes('--chat')) {
+      for (const title of ['Hand task alpha', 'Hand task beta', ...Array.from({ length: 7 }, (_, i) => `Day task ${i + 1}`)]) assert.ok(ran.stdout.includes(title), ran.stdout)
+    } else {
+      assert.match(ran.stdout, /7 in progress/, ran.stdout)
+      assert.match(ran.stdout, /\+\d+ more/, ran.stdout)
+    }
   }
   for (const [lang, words] of [['en', warning], ['zh-TW', 'progress.md 有一行標記未寫完，可能有 1 項工作未顯示'], ['zh-CN', 'progress.md 有一行标记未写完，可能有 1 项工作未显示']]) {
     const ran = chatRun(['--chat'], { file: () => file, lang, change: tornChange })
@@ -109,7 +114,7 @@ test('an ordinary comment that starts with the word auto hides its lines as befo
     assert.equal(ran.status, 0, ran.stderr)
     assert.deepEqual(ran.files['progress.md'].subarray(0, Buffer.byteLength(file)), Buffer.from(file))
     assert.deepEqual(Object.keys(ran.files), ['progress.md'])
-    const board = chatRun([], { file: () => ran.files['progress.md'], change: tornChange })
+    const board = chatRun(['--all'], { file: () => ran.files['progress.md'], change: tornChange })
     assert.equal(board.status, 0, board.stderr)
     assert.ok(board.stdout.includes('Keep me'), board.stdout)
     assert.ok(!board.stdout.includes('Old task') && !board.stdout.includes('may be hidden'), board.stdout)
@@ -165,7 +170,7 @@ test('a cut end marker with later blocks after it still lets reporters write and
     assert.deepEqual(ran.files['progress.md'].subarray(0, Buffer.byteLength(file)), Buffer.from(file))
     assert.ok(ran.files['progress.md'].length > Buffer.byteLength(file))
     assert.deepEqual(Object.keys(ran.files), ['progress.md'])
-    const board = chatRun([], { file: () => ran.files['progress.md'], change: tornChange })
+    const board = chatRun(['--all'], { file: () => ran.files['progress.md'], change: tornChange })
     assert.equal(board.status, 0, board.stderr)
     assert.ok(board.stdout.includes('Later complete task') && board.stdout.includes('Later hand task'), board.stdout)
     assert.match(board.stdout, /cut-off marker line/)
@@ -184,7 +189,7 @@ test('an old-style comment that starts like an auto marker still lets reporters 
       assert.deepEqual(ran.files['progress.md'].subarray(0, Buffer.byteLength(file)), Buffer.from(file))
       assert.ok(ran.files['progress.md'].toString('utf8').includes('source='))
       assert.deepEqual(Object.keys(ran.files), ['progress.md'])
-      const board = chatRun([], { file: () => ran.files['progress.md'], change: tornChange })
+      const board = chatRun(['--all'], { file: () => ran.files['progress.md'], change: tornChange })
       assert.equal(board.status, 0, board.stderr)
       assert.ok(board.stdout.includes('Earlier task'), board.stdout)
       if (comment.includes('Open task')) assert.ok(board.stdout.includes('Open task'), board.stdout)
@@ -257,7 +262,7 @@ test('a block without an end marker at the end of the file stays on the board an
     assert.equal(ran.status, 0, ran.stderr)
     assert.ok(ran.files['progress.md'].toString('utf8').startsWith(file))
     assert.deepEqual(Object.keys(ran.files), ['progress.md'])
-    const board = chatRun([], { file: () => ran.files['progress.md'], change: tornChange })
+    const board = chatRun(['--all'], { file: () => ran.files['progress.md'], change: tornChange })
     assert.ok(board.stdout.includes('Aider task') && board.stdout.includes('Hand'), board.stdout)
     assert.ok(!board.stdout.includes('may be hidden'), board.stdout)
   }
@@ -2618,7 +2623,7 @@ test('the terminal and served boards show only the newest thirty inbox files', {
       const at = new Date(now - i * 1000)
       utimesSync(file, at, at)
     }
-    const terminal = execFileSync(process.execPath, [join(board.dir, 'agent-board.mjs'), '--print'], {
+    const terminal = execFileSync(process.execPath, [join(board.dir, 'agent-board.mjs'), '--print', '--all'], {
       env: { ...process.env, CLAUDE_PROGRESS_FILE: board.path, NO_COLOR: '1' },
       encoding: 'utf8',
     })
@@ -8777,7 +8782,8 @@ const freePort = () =>
 
 test('--serve with a different idle preference reuses the running page and reports its effective timeout', { timeout: 60_000 }, async () => {
   for (const [initial, next, expected, note] of [
-    [[], ['--idle-minutes', '30'], 0, 'The local board stays running.'],
+    // A running page with no idle limit says nothing about it (#2144).
+    [[], ['--idle-minutes', '30'], 0, undefined],
     [['--idle-minutes', '30'], [], 1_800_000, 'close after 30 minutes unused'],
   ]) {
     const board = serveIn()
@@ -8795,7 +8801,8 @@ test('--serve with a different idle preference reuses the running page and repor
       const url = new URL(first)
       const ping = await fetch(new URL('/api/ping', url), { headers: { 'x-board-token': url.searchParams.get('t') }, signal: AbortSignal.timeout(5000) })
       assert.equal((await ping.json()).idleMs, expected)
-      assert.ok(again.includes(note), again)
+      if (note === undefined) assert.doesNotMatch(again, /stays running|close after/)
+      else assert.ok(again.includes(note), again)
       // The address stays the last line, and the same idle time asked again prints no note.
       const againOpen = board.openUrlOf(again)
       assert.ok(againOpen, again)
@@ -11614,7 +11621,7 @@ const largeManualBoard = () => {
   return { source, seen }
 }
 
-test('the size warning is one sentence with one Clean up button and its numbers sit in the details line', { timeout: 30_000 }, async () => {
+test('a board past its size limit says nothing about size and offers Clean up under the board for what is finished', { timeout: 30_000 }, async () => {
   const { source, seen } = largeManualBoard()
   const block = `<!-- auto session=464c0002 agent=codex state=done updated=${new Date(TIDY_NOW - 13 * 3600000).toISOString()} -->\n### Finished agent block\n- [x] Last step\n<!-- /auto session=464c0002 -->\n`
   for (const [lang, s] of [['en', EN], ['zh-TW', ZH_TW], ['zh-CN', ZH_CN]]) {
@@ -11623,9 +11630,8 @@ test('the size warning is one sentence with one Clean up button and its numbers 
       writeFileSync(board.path, source + block)
       writeFileSync(join(board.dir, 'progress-seen.json'), seen)
       let model = (await board.call('GET', '/api/board')).json().model
-      assert.equal(model.warning, s.boardLarge)
-      assert.equal(model.isLarge, true)
-      assert.equal(model.details, [s.progressLarge(Math.round(Buffer.byteLength(source + block) / 1024), 512), s.canArchive(2)].join(' · '))
+      assert.equal(model.warning, undefined)
+      assert.equal(model.details, s.canArchive(2))
       const html = (await board.call('GET', `/?t=${board.token}`)).body
       const dom = await pageDom(html, model, {
         currentModel: () => model,
@@ -11635,24 +11641,18 @@ test('the size warning is one sentence with one Clean up button and its numbers 
           return { ok: response.status === 200, json: async () => response.json() }
         },
       })
-      const boardText = dom.node('board').textContent
-      assert.ok(!boardText.includes(s.boardLarge))
-      assert.ok(!boardText.includes(model.details))
-      const storage = dom.node('settings-storage')
-      const storageActs = dom.node('settings-storage-acts')
-      assert.equal(storage.hidden, false)
-      assert.equal(dom.node('settings-storage-line').textContent, model.details)
-      const buttons = pressWalk(storageActs).filter(node => node.tag === 'button' && node.textContent === s.cleanUp)
+      assert.doesNotMatch(html, /settings-storage/)
+      const buttons = dom.buttons().filter(button => button.textContent === s.cleanUp)
       assert.equal(buttons.length, 1)
       buttons[0].click()
       await dom.settle()
       assert.deepEqual(dom.requests.map(request => request.path), ['/api/clean'])
-      assert.ok(storageActs.textContent.includes(s.tidyMoved(3)))
+      assert.ok(dom.node('board').textContent.includes(s.tidyMoved(3)))
       assert.equal(readFileSync(board.path, 'utf8'), source.replace('### Finished one\n- [x] Last step\n### Finished two\n- [x] Last step\n', ''))
       const archive = readFileSync(join(board.dir, 'progress-archive-2026-10.md'), 'utf8')
       assert.ok(archive.includes('### Finished agent block'))
       assert.ok(archive.includes('Finished one') && archive.includes('Finished two') && !archive.includes('Still open'))
-      assert.ok(!model.details.includes(s.canArchive(2)), model.details)
+      assert.equal(model.details, undefined)
     } finally { await board.close() }
   }
 })
@@ -11676,9 +11676,9 @@ test('Clean up archives the finished hand-kept tasks it counted and nothing open
       writeFileSync(board.path, `## Synthetic\n${due}${remaining}${block}`)
       writeFileSync(join(board.dir, 'progress-seen.json'), seen)
       let model = (await board.call('GET', '/api/board')).json().model
-      assert.equal(model.warning, s.boardLarge)
+      assert.equal(model.warning, undefined)
       assert.equal(model.isCleanable, true)
-      assert.equal(model.details.split(' · ').at(-1), s.canArchive(2))
+      assert.equal(model.details, s.canArchive(2))
       const html = (await board.call('GET', `/?t=${board.token}`)).body
       const dom = await pageDom(html, model, {
         currentModel: () => model,
@@ -11688,13 +11688,12 @@ test('Clean up archives the finished hand-kept tasks it counted and nothing open
           return { ok: response.status === 200, json: async () => response.json() }
         },
       })
-      const storageActs = dom.node('settings-storage-acts')
-      const cleanButtons = () => pressWalk(storageActs).filter(node => node.tag === 'button' && node.textContent === s.cleanUp)
+      const cleanButtons = () => dom.buttons().filter(button => button.textContent === s.cleanUp)
       assert.equal(cleanButtons().length, 1)
       cleanButtons()[0].click()
       await dom.settle()
       assert.deepEqual(dom.requests.map(request => request.path), ['/api/clean'])
-      assert.ok(storageActs.textContent.includes(s.tidyMoved(3)))
+      assert.ok(dom.node('board').textContent.includes(s.tidyMoved(3)))
       assert.equal(readFileSync(board.path, 'utf8'), `## Synthetic\n${remaining}`)
       const archive = readFileSync(join(board.dir, 'progress-archive-2026-10.md'), 'utf8')
       const done = new Date(TIDY_NOW - 4 * day)
@@ -11702,12 +11701,13 @@ test('Clean up archives the finished hand-kept tasks it counted and nothing open
       for (const title of ['Due one', 'Due two']) assert.ok(archive.includes(`## Synthetic · ${doneDay}\n### ${title}\n- [x] Finished`), archive)
       assert.ok(archive.includes('### Finished agent block\n- [x] Finished'))
       for (const title of ['Recently finished', 'Still open', 'Still asking']) assert.ok(!archive.includes(title), archive)
-      assert.ok(!model.details.includes(s.canArchive(1)) && !model.details.includes(s.canArchive(2)), model.details)
+      // Nothing finished is left, so the offer goes; a second clean from an older page still moves nothing.
+      assert.equal(model.details, undefined)
+      assert.equal(cleanButtons().length, 0)
       const snapshot = () => Object.fromEntries(readdirSync(board.dir).filter(name => statSync(join(board.dir, name)).isFile()).map(name => [name, readFileSync(join(board.dir, name))]))
       const before = snapshot()
-      cleanButtons()[0].click()
-      await dom.settle()
-      assert.ok(storageActs.textContent.includes(s.tidyScheduledNothing))
+      const again = await board.call('POST', '/api/clean', { body: {} })
+      assert.equal(again.json().note, s.tidyScheduledNothing)
       assert.deepEqual(snapshot(), before)
     } finally { await board.close() }
   }
@@ -11744,7 +11744,6 @@ test('a small page offers Clean up for its archive count and keeps the result af
     writeFileSync(board.path, source.replace('synthetic '.repeat(60_000), 'Small board'))
     writeFileSync(join(board.dir, 'progress-seen.json'), seen)
     let model = (await board.call('GET', '/api/board')).json().model
-    assert.equal(model.isLarge, undefined)
     assert.equal(model.warning, undefined)
     assert.equal(model.isCleanable, true)
     assert.equal(model.details, EN.canArchive(2))
@@ -11758,7 +11757,6 @@ test('a small page offers Clean up for its archive count and keeps the result af
       },
     })
     assert.equal(dom.buttons().filter(button => button.textContent === EN.cleanUp).length, 1)
-    assert.ok(!dom.node('board').textContent.includes(EN.boardLarge))
     dom.buttons().find(button => button.textContent === EN.cleanUp).click()
     await dom.settle()
     assert.equal(model.isCleanable, undefined)
@@ -11768,63 +11766,41 @@ test('a small page offers Clean up for its archive count and keeps the result af
   } finally { await board.close() }
 })
 
-test('Settings cleanup keeps button focus across redraws and keeps its result when crossing below the size limit', { timeout: 15_000 }, async () => {
-  const { seen } = largeManualBoard()
-  const bigFinished = `## Synthetic\n### Finished one\n> Context: ${'synthetic '.repeat(60_000)}\n- [x] Last step\n### Finished two\n- [x] Last step\n### Still open\n- [ ] Next step\n`
+test('Clean up keeps keyboard focus across a changed-board redraw', { timeout: 15_000 }, async () => {
   const board = await page('', {}, [], TIDY_NOW)
   try {
-    writeFileSync(board.path, bigFinished)
+    const { source, seen } = largeManualBoard()
+    writeFileSync(board.path, source)
     writeFileSync(join(board.dir, 'progress-seen.json'), seen)
-    let model = (await board.call('GET', '/api/board')).json().model
-    assert.equal(model.isLarge, true)
+    const model = (await board.call('GET', '/api/board')).json().model
     assert.equal(model.isCleanable, true)
     const html = (await board.call('GET', `/?t=${board.token}`)).body
-    const dom = await pageDom(html, model, {
-      currentModel: () => model,
-      post: async ({ path, body }) => {
-        if (path !== '/api/clean') return { ok: true, json: async () => ({ ok: true, agents: [] }) }
-        const response = await board.call('POST', path, { body })
-        model = (await board.call('GET', '/api/board')).json().model
-        return { ok: response.status === 200, json: async () => response.json() }
-      },
-    })
-    dom.node('settings-toggle').click()
-    const storageActs = dom.node('settings-storage-acts')
-    const button = pressWalk(storageActs).find(node => node.tag === 'button' && node.textContent === EN.cleanUp)
-    assert.ok(button)
-    button.focus()
-    assert.equal(dom.active(), button)
-    await dom.redraw({ ...model })
-    assert.equal(dom.active(), button, 'Clean up button keeps focus across board redraws')
-    const sameButton = pressWalk(storageActs).find(node => node.tag === 'button' && node.textContent === EN.cleanUp)
-    assert.equal(sameButton, button)
-
-    button.click()
-    await dom.settle()
-    assert.equal(model.isLarge, undefined)
-    assert.equal(dom.node('settings-storage').hidden, false, 'Settings keeps cleanup result visible after crossing below size limit')
-    assert.ok(storageActs.textContent.includes(EN.tidyMoved(2)))
-    assert.ok(!dom.node('board').textContent.includes(EN.tidyMoved(2)))
-    dom.node('settings-close').click()
-    assert.equal(dom.node('settings-storage').hidden, true)
+    let current = model
+    const dom = await pageDom(html, model, { currentModel: () => current })
+    const cleanButton = () => dom.buttons().find(button => button.textContent === EN.cleanUp)
+    const first = cleanButton()
+    first.focus()
+    assert.equal(dom.active(), first)
+    current = { ...model, pruned: 'Synthetic change' }
+    await dom.redraw(current)
+    assert.notEqual(cleanButton(), first, 'the board was drawn again')
+    assert.equal(dom.active(), cleanButton())
   } finally { await board.close() }
 })
 
-test('terminal and JSON size warnings keep translated numbers in the details line without a Clean up action', () => {
+test('terminal and JSON reads of a board past its size limit say only what Clean up can archive', () => {
   const { source, seen } = largeManualBoard()
   for (const [lang, s] of [['en', EN], ['zh-TW', ZH_TW], ['zh-CN', ZH_CN]]) {
-    const details = [s.progressLarge(Math.round(Buffer.byteLength(source) / 1024), 512), s.canArchive(2)].join(' · ')
     for (const args of [[], ['--chat']]) {
       const result = chatRun(args, { file: () => source, lang, beside: { 'progress-seen.json': seen }, change: text => `Date.now = () => ${TIDY_NOW}\n${text}` })
       assert.equal(result.status, 0, result.stderr)
-      assert.ok(result.stdout.includes(s.boardLarge), result.stdout)
-      assert.ok(result.stdout.includes(details), result.stdout)
+      assert.ok(result.stdout.includes(s.canArchive(2)), result.stdout)
       assert.ok(!result.stdout.includes(s.cleanUp), result.stdout)
       assert.deepEqual(result.modified, [])
       assert.deepEqual(result.wrote, [])
     }
     const document = jsonRun({ file: source, lang, beside: { 'progress-seen.json': seen }, now: TIDY_NOW })
-    assert.deepEqual(document.notices, [s.boardLarge, details])
+    assert.deepEqual(document.notices, [s.canArchive(2)])
   }
 })
 
@@ -14602,8 +14578,9 @@ test('the summary line counts what the tabs count', async () => {
   assert.equal(dom.node('jump-needs').getAttribute('aria-label'), EN.pgPulseNeeds(2))
   assert.equal(pill('jump-run'), dom.node('count-working').textContent)
   assert.equal(pill('jump-run'), '1')
+  assert.equal(pill('jump-stop'), dom.node('count-others').textContent)
   assert.equal(pill('jump-stop'), '1')
-  assert.equal(dom.node('jump-stop').getAttribute('aria-label'), EN.pgPulseStopped(1))
+  assert.equal(dom.node('jump-stop').getAttribute('aria-label'), `${EN.pgOthers} 1`)
   assert.equal(pill('jump-done'), '1')
   assert.equal(dom.node('jump-done').getAttribute('aria-label'), EN.pgPulseDone(1))
   // Each count is one press from its list; on Needs you itself, its own count steps aside.
@@ -14641,14 +14618,14 @@ test('idle and stopped sessions fold under a count and one press opens them', as
   await dom.settle()
   const idleAgain = shelfOf(dom.node('board').childNodes.find(node => node.getAttribute('data-sec') === 'others' && shownWords(node).includes(EN.pgOthers)))
   assert.equal(hasClassName(idleAgain, 'open'), true)
-  // Stopped sessions keep their own closed fold; the first line's Stopped count opens it and brings it into view.
+  // Stopped sessions keep their own closed fold; the first line's Other work count leads to the view that holds them (#2144).
   const stopped = () => shelfOf(dom.node('board').childNodes.find(node => node.getAttribute('data-sec') === 'others' && shownWords(node).includes(EN.pgStopped)))
   assert.equal(hasClassName(stopped(), 'open'), false)
   dom.node('jump-run').click()
   dom.node('jump-stop').click()
-  assert.equal(dom.node('shell').getAttribute('data-view'), 'all')
+  assert.equal(dom.node('shell').getAttribute('data-view'), 'others')
+  assert.equal(dom.node('jump-stop').getAttribute('aria-pressed'), 'true')
   assert.equal(hasClassName(stopped(), 'open'), true)
-  assert.equal(stopped().scrolled, true)
   assert.ok(shownWords(stopped()).includes('Stopped plan'))
   // The Other work view opens its fold by itself.
   const fresh = await pageDom(await sourcePage(), redesignModel(), { width: 1280 })
@@ -14857,9 +14834,9 @@ test('the page uses ink for actions and amber only for what needs you', async ()
   assert.ok(html.includes('--act:var(--ink)') && html.includes('--on-act:var(--surface)') && html.includes('--btn-line:'))
   const primary = rules.find(([selector]) => selector === 'button.primary')[1]
   assert.ok(primary.includes('var(--act)') && primary.includes('var(--on-act)'), primary)
-  // Amber marks only what needs the person: the badge, the Needs you flag and tab, the waiting words, the Needs you view, a progress-bar cell for a step that waits on the person (#1085),
-  // and on the first line the Needs you count and the stale pill that asks for a refresh (#1023).
-  assert.deepEqual(using('waiting'), ['.badge', '.flag', '.pbar .c-w', '.pbar.cont u.c-w', '.pulse-bar .p-need', '.pulse-bar .sync-btn.is-stale', '.s-n.hot,.side .badge', '.s-waiting,.k-confirm,.k-choose,.n-waiting', '.v-needs>svg.i'].sort())
+  // Amber marks only what needs the person: the dot beside a count that waits, the tab, the waiting words, the Needs you view, a progress-bar cell for a step that waits on the person (#1085),
+  // and on the first line the dot beside the Needs you count and the stale pill that asks for a refresh (#1023).
+  assert.deepEqual(using('waiting'), ['.badge:not(.bad)::before', '.pbar .c-w', '.pbar.cont u.c-w', '.pulse-bar .p-need::before', '.pulse-bar .sync-btn.is-stale', '.s-n.hot::before,.side .badge:not(.bad)::before', '.s-waiting,.k-confirm,.k-choose,.n-waiting', '.v-needs>svg.i'].sort())
   // The blue accent is on the live page only when the person picks the Blue progress-bar style (#1085), and on its swatch in the look menu.
   assert.deepEqual(using('accent'), ['[data-bar="blue"] .pbar .c-x,[data-bar="blue"] .pbar .c-c,[data-bar="blue"] .pbar.cont b,[data-bar="blue"] .pbar.cont u.c-c,[data-sw="blue"] .sw .c-x,[data-sw="blue"] .sw .c-c'], 'the blue accent is only the Blue bar style')
   // The question card's send arrow is an action, so it is ink on the page colour, like a primary button (#1107).
@@ -14868,7 +14845,7 @@ test('the page uses ink for actions and amber only for what needs you', async ()
   // Green is for what is alive, red for what is wrong, and a finished task is muted.
   assert.ok(html.includes('--alive:var(--done)'))
   // A progress-bar cell for a step that runs (CI, handed over) is alive too (#1085).
-  assert.deepEqual(using('alive'), ['.chip.working::after', '.chip[data-presence="open"]::after,.chip[data-presence="connected"]::after', '.pbar .c-r', '.pbar.cont u.c-r', '.s-agent.working .ag::after', '.s-agent[data-presence="open"] .ag::after,.s-agent[data-presence="connected"] .ag::after', '.s-running', '.v-working>svg.i'].sort())
+  assert.deepEqual(using('alive'), ['.chip.working::after', '.chip[data-presence="open"]::after,.chip[data-presence="connected"]::after', '.pbar .c-r', '.pbar.cont u.c-r', '.row[data-dot="run"] .row-btn::before', '.s-agent.working .ag::after', '.s-agent[data-presence="open"] .ag::after,.s-agent[data-presence="connected"] .ag::after', '.s-running', '.v-working>svg.i'].sort())
   for (const selector of ['#offline', '.t-alert', '.badge.bad', '.s-blocked']) assert.ok(using('alert').includes(selector), selector)
   assert.ok(rules.some(([selector, body]) => selector.includes('.s-done') && body.includes('var(--muted)')))
 })
@@ -15752,13 +15729,9 @@ test('the first screen of the synthetic big board shows nothing from the never-s
   const source = bigBoard(460) + '\n' + extra
   const projects = runtime.parseProgress(source)
   const ledger = runtime.observeQuestions(runtime.emptyQuestions(), projects, null, [], bigBoardNow).ledger
-  const sizes = { progress: Buffer.byteLength(source), store: 0 }
-  const warnings = runtime.sizeWarnings(sizes, EN)
   const health = runtime.cutBlockLines(runtime.cutOffBlocks(source), EN)
   const view = {
     ...runtime.buildView(projects, [], null, bigBoardNow, 0, {}, EN, [], {}, ledger),
-    ...(warnings.length === 0 ? {} : { warning: warnings.join(' · '), isLarge: true, isCleanable: true }),
-    details: runtime.storageDetails(sizes, 0, EN),
     ...(health.length === 0 ? {} : { health }),
   }
   const model = runtime.serveModel(view, [], EN, new Set(), false, undefined, false, { now: bigBoardNow, repoOf: () => null, versions: { board: '1.2.3', package: null }, unreadable: view.unreadable ?? [] })
@@ -16303,15 +16276,15 @@ test('#1085: a style picked on the page is written to the settings file with its
   } finally { await board.close() }
 })
 
-test('Settings has one labelled button and six accessible sections in every language and keeps focus inside until closed', async () => {
+test('Settings has one labelled button and five accessible sections in every language and keeps focus inside until closed', async () => {
   for (const [lang, words] of [['en', EN], ['zh-TW', ZH_TW], ['zh-CN', ZH_CN]]) {
     const html = await sourcePage(lang)
     assert.equal((html.match(/data-settings-toggle\b/g) ?? []).length, 2, 'one markup button and one head-script selector')
     assert.doesNotMatch(html, /data-theme-toggle|data-look-menu/)
     assert.match(html, /role="dialog" aria-modal="true" aria-labelledby="settings-title"/)
     const panel = html.match(/<div id="settings"[\s\S]*?(?=<script type="application\/json")/)[0]
-    for (const label of [words.settingsTitle, words.settingsLanguage, words.themeMenu, words.settingsNotifications, words.settingsApprovals, words.settingsStorage, words.settingsClose, 'English', '繁體中文', '简体中文']) assert.ok(panel.includes(label), label)
-    assert.equal((panel.match(/<section\b/g) ?? []).length, 6)
+    for (const label of [words.settingsTitle, words.settingsLanguage, words.themeMenu, words.settingsNotifications, words.settingsApprovals, words.settingsClose, 'English', '繁體中文', '简体中文']) assert.ok(panel.includes(label), label)
+    assert.equal((panel.match(/<section\b/g) ?? []).length, 5)
     const dom = await pageDom(html, redesignModel(), { width: 375 })
     assert.equal(dom.node('settings').hidden, true)
     dom.node('settings-toggle').click()
