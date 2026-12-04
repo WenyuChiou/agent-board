@@ -4118,6 +4118,7 @@ const PAGE_SCRIPT = String.raw`
     // The tab title counts what the page shows, so a filter that hides questions is not a count the page lacks.
     var waitingShown = isFiltered ? count.cards : pg.waitingNow;
     document.title = waitingShown ? w('pgTabTitle', waitingShown) : 'Agent Board';
+    frontTitle();
     if (pg.model && pg.model.view) setText(pg.nodes.workingEmpty, quietLine(pg.model.view.quiet, pg.model.view.now));
     reveal(pg.nodes.workingEmpty, count.working === 0 && !isFiltered);
     // The line counts every older question the filters allow, drawn or not. Its words count only those with no answer
@@ -5022,6 +5023,7 @@ const PAGE_SCRIPT = String.raw`
     var waitingNow = Math.max(0, view.needs.n - pg.sentTotal) + approvalsWaiting(latestApprovals);
     pg.waitingNow = waitingNow;
     document.title = waitingNow ? w('pgTabTitle', waitingNow) : 'Agent Board';
+    frontTitle();
     var version = view.versions;
     document.getElementById('versions').textContent = !version.package || version.package === version.board ? w('pgVersion', version.board) : w('pgVersions', version.board, version.package);
     var priorCards = pg.cardNodes;
@@ -5206,6 +5208,34 @@ const PAGE_SCRIPT = String.raw`
       lostResults.push(card);
     });
   }
+  // A board command brings this window forward (#2141): the board's mark sits in the title for a moment, so the command
+  // finds this window and not another board's. It goes when the window comes forward, or after 10 s; until then a redraw
+  // that sets the title puts it back (frontTitle).
+  var frontMark = null;
+  function frontTitle() {
+    if (!frontMark) return;
+    if (Date.now() >= frontMark.until) { clearFront(frontMark.mark); return; }
+    if (document.title.indexOf(frontMark.mark) < 0) document.title = document.title + ' ' + frontMark.mark;
+  }
+  function clearFront(mark) {
+    if (!frontMark || (mark && frontMark.mark !== mark)) return;
+    var gone = ' ' + frontMark.mark;
+    frontMark = null;
+    document.title = document.title.split(gone).join('');
+  }
+  // A mark is shown once: one the board still hands after it went (focus, 10 s) stays gone.
+  var frontSeen = '';
+  function showFront(mark) {
+    if (typeof mark !== 'string' || mark === frontSeen) return;
+    frontSeen = mark;
+    // A second command within 10 s: the first mark leaves the title now, since its own timer and the focus no longer
+    // match it once it is replaced.
+    if (frontMark) clearFront(frontMark.mark);
+    frontMark = { mark: mark, until: Date.now() + 10000 };
+    frontTitle();
+    setTimeout(function () { clearFront(mark); }, 10000);
+    if (typeof window.addEventListener === 'function') window.addEventListener('focus', function () { clearFront(''); }, { once: true });
+  }
   // isNow: the answer is wanted at once (a tab coming back), not when the board next changes.
   function refresh(isNow) {
     if (isClosed) return;
@@ -5259,6 +5289,8 @@ const PAGE_SCRIPT = String.raw`
           board.insertAdjacentElement('afterend', presence);
         }
       }
+      // After any render, which sets the title.
+      if (data.front) showFront(data.front);
       // The world on this refresh is the one the return is compared with.
       maybeShowAway();
       // A reply runs in the background; its answer comes with the board once the agent is done.
