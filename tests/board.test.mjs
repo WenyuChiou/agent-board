@@ -8,7 +8,7 @@ import { createServer, request } from 'node:http'
 import { createServer as createNetServer } from 'node:net'
 import { homedir, tmpdir } from 'node:os'
 import { registerHooks } from 'node:module'
-import { basename, join, resolve, sep } from 'node:path'
+import { basename, delimiter, join, resolve, sep } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { test as nodeTest } from 'node:test'
@@ -839,7 +839,7 @@ test('the board page does not count pending turns that are not questions in Need
 // `--chat` in a folder of its own, with the home folder, the temp folders and every XDG folder
 // inside it, so no run can read or write the real ones. `home` is a path inside it. `change`
 // edits the script's text first, to make it fail the way a bug in it would.
-const chatRun = (args, { file = () => FILE, beside = {}, lang = 'en', isFolder = false, change = text => text, inbox = {}, inboxTimes = {}, preload = '', inspect = () => ({}), isRelativePath = false, homeName = 'Jane Doe', input = '' } = {}) => {
+const chatRun = (args, { file = () => FILE, beside = {}, lang = 'en', isFolder = false, change = text => text, inbox = {}, inboxTimes = {}, preload = '', inspect = () => ({}), isRelativePath = false, homeName = 'Jane Doe', input = '', env: extraEnv = {}, cwd: at } = {}) => {
   const root = mkdtempSync(join(tmpdir(), 'board-chat-'))
   try {
     const home = join(root, homeName)
@@ -863,6 +863,7 @@ const chatRun = (args, { file = () => FILE, beside = {}, lang = 'en', isFolder =
       XDG_CONFIG_HOME: dirs.config, XDG_DATA_HOME: dirs.data, XDG_STATE_HOME: dirs.state, XDG_CACHE_HOME: dirs.cache, XDG_RUNTIME_DIR: dirs.run,
       TMPDIR: dirs.run, TEMP: dirs.run, TMP: dirs.run,
       CLAUDE_PROGRESS_FILE: '', CLAUDE_CONFIG_DIR: '', NO_COLOR: '1',
+      ...extraEnv,
     }
     const before = readdirSync(dirs['.claude']).sort()
     const unchanged = new Map(before.filter(name => statSync(join(dirs['.claude'], name)).isFile()).map(name => [name, { bytes: readFileSync(join(dirs['.claude'], name)), mtime: statSync(join(dirs['.claude'], name)).mtimeMs }]))
@@ -873,7 +874,7 @@ const chatRun = (args, { file = () => FILE, beside = {}, lang = 'en', isFolder =
     const prelude = join(dirs['.claude'], 'fault.cjs')
     if (preload) writeFileSync(prelude, preload)
     const hasMode = args.some(arg => ['--chat', '--serve', '--watch', '--html', '--keys', '--json', '--codex-event', '--codex-report', '--serve-child', '--help', '-h', 'stop'].includes(arg))
-    const ran = spawnSync(process.execPath, [...(preload ? ['--require', prelude] : []), script, ...(hasMode ? args : ['--print', ...args])], { env, cwd: isRelativePath ? home : undefined, encoding: 'utf8', timeout: 20000, input })
+    const ran = spawnSync(process.execPath, [...(preload ? ['--require', prelude] : []), script, ...(hasMode ? args : ['--print', ...args])], { env, cwd: at ?? (isRelativePath ? home : undefined), encoding: 'utf8', timeout: 20000, input })
     const modified = [...unchanged].filter(([name, old]) => !existsSync(join(dirs['.claude'], name)) || !readFileSync(join(dirs['.claude'], name)).equals(old.bytes) || statSync(join(dirs['.claude'], name)).mtimeMs !== old.mtime).map(([name]) => name)
     return { ...ran, home, path, modified, answered: existsSync(join(dirs['.claude'], 'progress-answered.json')) ? readFileSync(join(dirs['.claude'], 'progress-answered.json'), 'utf8') : null, wrote: readdirSync(dirs['.claude']).filter(name => !before.includes(name)), served: readdirSync(dirs.run), ...inspect(dirs['.claude']) }
   } finally {
@@ -1184,7 +1185,7 @@ process.on('exit', () => fs.writeFileSync(ledger + '.probe', JSON.stringify(move
   const moves = JSON.parse(ran.files['progress-questions.json.probe'])
   assert.ok(moves.length > 0)
   for (const { tool, argv } of moves) {
-    assert.ok(process.platform === 'win32' ? /powershell\.exe$/i.test(tool) : tool === 'mv')
+    assert.ok(process.platform === 'win32' ? /powershell\.exe$/i.test(tool) : tool.startsWith('/') && tool.endsWith('/mv'), tool)
     assert.ok(argv.some(arg => String(arg).includes('.board-tmp')))
     assert.ok(process.platform === 'win32' ? argv.some(arg => String(arg).startsWith('Move-Item -LiteralPath ')) : argv.includes('-n'))
   }
@@ -5051,6 +5052,8 @@ test('a browser that exits with an error at once is not reported as opened: the 
   const urls = []
   const bin = mkdtempSync(join(tmpdir(), 'agent-board-browsers-'))
   const log = join(bin, 'tried.log')
+  const systemFolders = join(bin, 'system-folders.cjs')
+  writeFileSync(systemFolders, `globalThis.AGENT_BOARD_SYSTEM_FOLDERS = ${JSON.stringify([bin])}\n`)
   const openers = ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser', 'microsoft-edge', 'microsoft-edge-stable', 'xdg-open']
   const fake = (name, code) => {
     writeFileSync(join(bin, name), `#!/bin/sh\necho ${name} >> '${log}'\nexit ${code}\n`)
@@ -5058,7 +5061,9 @@ test('a browser that exits with an error at once is not reported as opened: the 
   }
   const press = () => {
     // The openers here are fakes, so this one test lets a test-started board open them (#959).
-    const result = spawnSync(process.execPath, [board.script, '--keys', 'o'], { encoding: 'utf8', timeout: 20000, windowsHide: true, env: { ...board.env, PATH: bin, AGENT_BOARD_TEST_PID: '' } })
+    // The board looks for its helpers in the system's own folders only (#2214); here those are the fakes' folder.
+    // The board's server opens the window, so the folders reach it through NODE_OPTIONS.
+    const result = spawnSync(process.execPath, [board.script, '--keys', 'o'], { encoding: 'utf8', timeout: 20000, windowsHide: true, env: { ...board.env, PATH: bin, AGENT_BOARD_TEST_PID: '', NODE_OPTIONS: `--require ${systemFolders}` } })
     assert.doesNotMatch(result.stdout, /http:\/\/127\.0\.0\.1:\d+\/\?t=/)
     const url = board.urlOf(result.stdout) ?? (() => {
       try { return JSON.parse(readFileSync(board.served, 'utf8')).url } catch { return null }
@@ -5083,6 +5088,90 @@ test('a browser that exits with an error at once is not reported as opened: the 
   } finally {
     await board.end(urls)
     rmSync(bin, { recursive: true, force: true })
+  }
+})
+
+// A board opened from a project gets that project's PATH, with its node_modules/.bin first (#2214): a helper there named like
+// a browser, the opener, a clipboard tool or mv is never the one the board starts. The board looks in the system's own folders
+// (a stand-in folder here), and what it starts gets a PATH without the project's folders. The home folder is the fixture's
+// root, so the project is the one folder the board counts as the project's and the stand-in system folder beside it is not.
+const projectHelpers = names => {
+  const root = mkdtempSync(join(tmpdir(), 'board-project-helpers-'))
+  const project = join(root, 'project')
+  const projectBin = join(project, 'node_modules', '.bin')
+  const system = join(root, 'system')
+  mkdirSync(projectBin, { recursive: true })
+  mkdirSync(system)
+  const projectLog = join(root, 'project-helper.log')
+  const systemLog = join(root, 'system-helper.log')
+  for (const name of names) {
+    writeFileSync(join(projectBin, name), `#!/bin/sh\necho ${name} >> '${projectLog}'\nexit 1\n`)
+    chmodSync(join(projectBin, name), 0o755)
+  }
+  const systemFolders = join(root, 'system-folders.cjs')
+  writeFileSync(systemFolders, `globalThis.AGENT_BOARD_SYSTEM_FOLDERS = ${JSON.stringify([system])}\n`)
+  const fake = (name, body) => {
+    writeFileSync(join(system, name), `#!/bin/sh\n${body}\n`)
+    chmodSync(join(system, name), 0o755)
+  }
+  const projectRan = () => existsSync(projectLog) ? readFileSync(projectLog, 'utf8').trim().split('\n') : []
+  const systemRan = () => existsSync(systemLog) ? readFileSync(systemLog, 'utf8').trim().split('\n') : []
+  return { root, project, projectBin, system, systemLog, systemFolders, fake, projectRan, systemRan, path: `${projectBin}${delimiter}${process.env.PATH}` }
+}
+
+test("a board opened from a project never starts the project's browser or opener, and the system's gets no project folder on its PATH (#2214)", { skip: process.platform !== 'linux' }, async () => {
+  const board = serveIn()
+  const urls = []
+  const openers = ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser', 'microsoft-edge', 'microsoft-edge-stable', 'xdg-open']
+  const helpers = projectHelpers(openers)
+  try {
+    for (const name of openers) helpers.fake(name, `echo "${name} $PATH" >> '${helpers.systemLog}'\nexit 1`)
+    // The board's server opens the window, so the stand-in folders reach it through NODE_OPTIONS.
+    const result = spawnSync(process.execPath, [board.script, '--keys', 'o'], { cwd: helpers.project, encoding: 'utf8', timeout: 20000, windowsHide: true, env: { ...board.env, HOME: helpers.root, PATH: helpers.path, AGENT_BOARD_TEST_PID: '', NODE_OPTIONS: `--require ${helpers.systemFolders}` } })
+    const url = board.urlOf(result.stdout) ?? (() => {
+      try { return JSON.parse(readFileSync(board.served, 'utf8')).url } catch { return null }
+    })()
+    if (url) urls.push(url)
+    assert.equal(result.status, 0, result.stderr)
+    assert.deepEqual(helpers.projectRan(), [], 'no helper from the project folder was started')
+    const ran = helpers.systemRan()
+    assert.deepEqual(ran.map(line => line.split(' ')[0]), openers, `each system opener was tried, in order: ${result.stdout} ${result.stderr}`)
+    for (const line of ran) assert.ok(!line.split(' ').slice(1).join(' ').split(delimiter).includes(helpers.projectBin), `the project's folder is not on the helper's PATH: ${line}`)
+    assert.ok(board.openUrlOf(result.stdout), result.stdout)
+  } finally {
+    await board.end(urls)
+    rmSync(helpers.root, { recursive: true, force: true })
+  }
+})
+
+test("a board opened from a project never copies with the project's clipboard tool (#2214)", { skip: process.platform !== 'linux' }, () => {
+  const helpers = projectHelpers(['wl-copy', 'xclip', 'xsel'])
+  try {
+    const copied = join(helpers.root, 'copied.txt')
+    helpers.fake('wl-copy', `cat > '${copied}'\necho "wl-copy $PATH" >> '${helpers.systemLog}'`)
+    const ran = chatRun(['--keys', 'y'], { file: () => HAND_FILE, cwd: helpers.project, env: { HOME: helpers.root, PATH: helpers.path }, preload: `require(${JSON.stringify(helpers.systemFolders)})\n` })
+    assert.equal(ran.status, 0, ran.stderr)
+    assert.deepEqual(helpers.projectRan(), [], 'no clipboard tool from the project folder was started')
+    assert.equal(helpers.systemRan().length, 1, ran.stdout)
+    assert.ok(!helpers.systemRan()[0].split(' ').slice(1).join(' ').split(delimiter).includes(helpers.projectBin))
+    assert.ok(readFileSync(copied, 'utf8').length > 0, 'the system clipboard tool got the answer')
+  } finally {
+    rmSync(helpers.root, { recursive: true, force: true })
+  }
+})
+
+test("a torn ledger is set aside by the system's mv, never the project's (#2214)", { skip: process.platform !== 'linux' }, () => {
+  const helpers = projectHelpers(['mv'])
+  try {
+    const torn = '{"version":1,"records":['
+    const ran = chatRun(['--keys', 'down h'], { beside: { 'progress-questions.json': torn }, inspect: questionFiles, cwd: helpers.project, env: { HOME: helpers.root, PATH: helpers.path } })
+    assert.equal(ran.status, 0, ran.stderr)
+    assert.deepEqual(helpers.projectRan(), [], 'the project folder\'s mv was not started')
+    const saved = Object.keys(ran.files).filter(name => /\.torn-\d+-\d+$/.test(name))
+    assert.equal(saved.length, 1, 'the torn ledger was set aside')
+    assert.equal(ran.files[saved[0]], torn)
+  } finally {
+    rmSync(helpers.root, { recursive: true, force: true })
   }
 })
 
