@@ -11,6 +11,7 @@
     "scripts/setup-agent.mjs",
     "scripts/setup-discovery.mjs",
     "scripts/child-start.mjs",
+    "scripts/install-place.mjs",
     "scripts/setup-command.mjs",
     "scripts/setup-command.d.mts",
     "scripts/setup-codex.mjs",

@@ -25,9 +25,17 @@ const releaseFiles = (folder, version) => {
     throw new Error(`The tag ${tag} is not here: fetch the tags (git fetch --tags) and run again`)
   }
   const names = git('ls-tree', '-r', '--name-only', tag, 'package.json', 'bin', 'scripts', 'hooks').toString('utf8').split('\n').filter(Boolean)
+  // One git process reads every file: one per file took 7 s on Windows and held up the tests running beside it (#2228).
+  const batch = execFileSync('git', ['cat-file', '--batch'], { cwd: repository, input: names.map(name => `${tag}:${name}\n`).join(''), maxBuffer: 64 * 1024 * 1024 })
+  let at = 0
   for (const name of names) {
+    // Each answer is a "<hash> blob <bytes>" line, that many bytes and a newline.
+    const end = batch.indexOf('\n', at)
+    const size = Number(/^[0-9a-f]+ blob (\d+)$/.exec(batch.toString('utf8', at, end))?.[1])
+    assert.ok(Number.isInteger(size), `git gave no file ${tag}:${name}`)
     mkdirSync(dirname(join(folder, name)), { recursive: true })
-    writeFileSync(join(folder, name), git('show', `${tag}:${name}`))
+    writeFileSync(join(folder, name), batch.subarray(end + 1, end + 1 + size))
+    at = end + size + 2
   }
 }
 

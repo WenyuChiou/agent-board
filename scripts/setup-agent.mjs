@@ -1,6 +1,6 @@
 // Preview every selected target before applying any of them. Each target keeps its own
 // ownership record while sharing one script, skill and local progress file.
-import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, statSync } from 'node:fs'
+import { closeSync, existsSync, lstatSync, openSync, readFileSync, readSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isatty } from 'node:tty'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
@@ -161,6 +161,10 @@ const summaries = [
     "updateHook": "{host}: the {event} hook runs another command.\n    Now: {before}\n    New: {after}",
     "updateLoaded": "Code your agents run changes: {files}",
     "updateUse": "New: {use} Off switch: {off}",
+    "updateUses": "New: {uses}",
+    "updateDetails": "Details: {file}",
+    "updateDetailsFailed": "Details could not be saved to {file}.",
+    "updateKept": "Setup kept files you edited. Details: {file}",
     "updateQuestion": "Update now? Type y to update. [y/N] ",
     "updated": "Agent Board updated to {version}.",
     "updateCurrent": "Agent Board is up to date ({version}).",
@@ -254,6 +258,10 @@ const summaries = [
     "updateHook": "{host}：{event} hook 會改跑另一個命令。\n    現在：{before}\n    更新後：{after}",
     "updateLoaded": "agent 會執行的程式碼有變更：{files}",
     "updateUse": "新功能：{use}關閉方式：{off}",
+    "updateUses": "新功能：{uses}",
+    "updateDetails": "詳細資料：{file}",
+    "updateDetailsFailed": "詳細資料無法存到 {file}。",
+    "updateKept": "setup 保留了你改過的檔案。詳細資料：{file}",
     "updateQuestion": "現在更新嗎？輸入 y 更新。[y/N] ",
     "updated": "Agent Board 已更新到 {version}。",
     "updateCurrent": "Agent Board 已是最新版（{version}）。",
@@ -347,6 +355,10 @@ const summaries = [
     "updateHook": "{host}：{event} hook 会改为运行另一个命令。\n    现在：{before}\n    更新后：{after}",
     "updateLoaded": "agent 会运行的代码有变更：{files}",
     "updateUse": "新功能：{use}关闭方式：{off}",
+    "updateUses": "新功能：{uses}",
+    "updateDetails": "详细信息：{file}",
+    "updateDetailsFailed": "详细信息无法保存到 {file}。",
+    "updateKept": "setup 保留了你改过的文件。详细信息：{file}",
     "updateQuestion": "现在更新吗？输入 y 更新。[y/N] ",
     "updated": "Agent Board 已更新到 {version}。",
     "updateCurrent": "Agent Board 已是最新版（{version}）。",
@@ -568,7 +580,8 @@ const main = () => {
   const selected = isRemove
     ? (selector === 'all' ? [...removable] : selector === 'auto' ? touched : selector.split(','))
     // An update changes only agents setup installed: one the person removed stays removed.
-    : isUpdate ? (selector === 'auto' || selector === 'all' ? targets : selector.split(',')).filter(agent => targets.includes(agent) && existsSync(join(data, `install-${agent}.json`)))
+    // An Antigravity the connector manages counts too when it holds the sidecar's own record: its files are kept current (#2146).
+    : isUpdate ? (selector === 'auto' || selector === 'all' ? targets : selector.split(',')).filter(agent => targets.includes(agent) && (existsSync(join(data, `install-${agent}.json`)) || agent === 'antigravity' && existsSync(join(data, 'install-antigravity-sidecar.json'))))
     : (selector === 'all' ? [...targets] : selector === 'auto' ? discoverSetupAgents(home, data, hostDirs, homeAt < 0) : selector.split(','))
   const claudeDirectory = process.env.CLAUDE_CONFIG_DIR || join(home, '.claude')
   const claude = homeAt < 0 || resolve(home) === resolve(homedir()) ? findProgram('claude', { extensions: ['.exe', '.cmd'] }) : undefined
@@ -892,7 +905,10 @@ const main = () => {
   if (isUpdate) {
     // One plan, then the writes: every file is written only after the yes, or with nothing to ask, so a no, a closed input
     // or no terminal leaves the install as it was (#1314).
-    const own = available.filter(agent => plans[selected.indexOf(agent)].managedBy !== 'connector')
+    // Where the connector manages Antigravity, setup owns only the sidecar's files, and its plan holds only those (#2146). An
+    // Antigravity with only the sidecar's record whose connector is off plans a whole install: the update leaves it alone.
+    const isSidecarOnly = agent => agent === 'antigravity' && !existsSync(join(data, 'install-antigravity.json'))
+    const own = available.filter(agent => isSidecarOnly(agent) ? plans[selected.indexOf(agent)].managedBy === 'connector' : plans[selected.indexOf(agent)].managedBy !== 'connector')
     const planOf = agent => plans[selected.indexOf(agent)]
     const facts = agent => planOf(agent).update ?? { hooks: [], loaded: [] }
     // A host that trusts the hooks now is asked again only for hook commands that change. One whose trust cannot be read, or
@@ -913,16 +929,51 @@ const main = () => {
     const uses = newUses.filter(one => own.some(agent => typeof facts(agent).version !== 'string' || isNewer(one.version, facts(agent).version)))
     const hooks = own.flatMap(agent => facts(agent).hooks.map(hook => ({ agent, ...hook })))
     const files = [...new Set(own.flatMap(agent => facts(agent).loaded))]
+    // The release's own files, a hook's command among them, are the release's to change: only a host's approval and a new use
+    // are the person's to decide (#2146). The question says only those, in a few lines; the commands, the files and the
+    // files the person edited go to a file it names. That file is the one thing written before the yes.
     const asks = [
+      ...approvals.map(agent => waiting.includes(agent) ? words('trustPartAt', { host: names[agent], codex: shortPath(updateCodex) }) : words('trustPart', { host: names[agent] })),
+      ...(uses.length ? [words('updateUses', { uses: uses.map(one => words(one.use)).join(' ') })] : []),
+    ]
+    const kept = keptLines(own.map(planOf))
+    const details = [
       ...hooks.map(hook => words('updateHook', { host: names[hook.agent], event: hook.event, before: hook.before.join(' ; ') || '-', after: hook.after.join(' ; ') || '-' })),
       ...(files.length ? [words('updateLoaded', { files: files.map(shortPath).join(', ') })] : []),
       ...uses.map(one => words('updateUse', { use: words(one.use), off: words(one.off) })),
-      ...approvals.map(agent => waiting.includes(agent) ? words('trustPartAt', { host: names[agent], codex: updateCodex }) : words('trustPart', { host: names[agent] })),
+      ...kept,
     ]
-    const kept = keptLines(own.map(planOf))
+    const detailsFile = join(data, 'update-details.txt')
+    // Only a file setup wrote there is replaced: one that is no regular file (a link, a folder) or does not start as setup's
+    // does is kept, and the details are not saved. The new text goes in beside it, the old file is read again, and only
+    // when it is unchanged is the new one renamed over it and read back.
+    const saveDetails = key => {
+      const text = `${[words('updateAsk', { version: setupVersion }), ...details].join('\n')}\n`
+      const temporary = `${detailsFile}.${process.pid}.tmp`
+      try {
+        const current = () => {
+          let stat
+          try { stat = lstatSync(detailsFile) } catch (error) { if (error?.code === 'ENOENT') return null; throw error }
+          if (!stat.isFile()) throw new Error('NOT_SETUPS')
+          const old = readFileSync(detailsFile, 'utf8')
+          if (!old.startsWith('Agent Board ')) throw new Error('NOT_SETUPS')
+          return old
+        }
+        const before = current()
+        writeFileSync(temporary, text, { flag: 'wx' })
+        // Read again just before the rename: a file another writer put there meanwhile is kept.
+        if (current() !== before) throw new Error('CHANGED')
+        renameSync(temporary, detailsFile)
+        if (readFileSync(detailsFile, 'utf8') !== text) throw new Error('NOT_SAVED')
+        return words(key, { file: shortPath(detailsFile) })
+      } catch {
+        try { unlinkSync(temporary) } catch {}
+        return words('updateDetailsFailed', { file: shortPath(detailsFile) })
+      }
+    }
     const skipped = selected.filter((agent, i) => plans[i].conflicts.length)
     const again = setupCommand([...(selector === 'auto' ? [] : ['--agent', selected.join(',')]), '--update'])
-    const question = [words('updateAsk', { version: setupVersion }), ...asks.map(line => `- ${line}`), ...kept]
+    const question = asks.length ? [words('updateAsk', { version: setupVersion }), ...asks.map(line => `- ${line}`), saveDetails('updateDetails')] : []
     const out = []
     const failed = new Set()
     const part = (agent, name, isDone, next) => {
@@ -975,8 +1026,10 @@ const main = () => {
       ...missing.map(agent => words('codexMissing', { command: boardStep(planOf(agent), agent, ['--codex-trust'], { placeholder: words('codexPath') }).text, codex: quote(words('codexPath')) })),
     ]
     // A trust step that ran wrote too, so only an update that wrote nothing says it is up to date.
-    const lines = [...(failed.size || !own.length ? [] : [words(changed.length || approvals.length ? 'updated' : 'updateCurrent', { version: setupVersion })]), ...out, ...revokedLines, ...(asks.length ? [] : kept), ...skipped.map(agent => agentLines[selected.indexOf(agent)])]
+    const lines = [...(failed.size || !own.length ? [] : [words(changed.length || approvals.length ? 'updated' : 'updateCurrent', { version: setupVersion })]), ...out, ...revokedLines, ...(asks.length || !kept.length ? [] : [saveDetails('updateKept')]), ...skipped.map(agent => agentLines[selected.indexOf(agent)])]
     if (skipped.length) lines.push(words('retry', { command: setupCommand(['--agent', skipped.join(','), '--update']) }))
+    // Only an Antigravity left alone above: there is nothing of setup's here to update.
+    if (!own.length && !skipped.length) lines.push(words('updateNone', { command: setupCommand([]) }))
     if (failed.size || skipped.length) process.exitCode = 1
     process.stdout.write(`${isJson ? JSON.stringify({ mode: 'update', version: setupVersion, targets: selected, applied: own.length > 0 && !failed.size, failed: [...failed], revoked, unread, plans }, null, 2) : lines.join('\n')}\n`)
     return

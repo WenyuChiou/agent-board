@@ -40,8 +40,8 @@ was not installed. While your board script or hook runner stays, the other code 
 hook lines written for it stay too. When it is the hook runner that stays, `--codex-doctor`
 reports the agent as installed but not the current version. A board script you kept
 answers `--codex-doctor` itself, as the version it came from, so it does not say this;
-setup's own output names the kept file, and the `agent-board` command says on one line
-that the installed board script is a different build. While an older board script of
+setup's own output names the kept file, and the `agent-board` command runs that board
+script as it is, with no line about it. While an older board script of
 yours stays, setup also leaves your old `/board` command file in place and does not write
 the `/agent-board` command or a missing skill, because their words ask the board script
 for options an older one does not have. They arrive in the same run in which you take the
@@ -245,16 +245,33 @@ the page the installed copy serves. When the installed copy of an independent in
 from another release and you open the board in a terminal (no options, or only the options that
 open it and take no value: `--print`, `--watch`, `--html`, `--serve`, `--all`, `--plain`, `--no-color`,
 `--no-open`, `--quiet-board` and `--lan`, with `--data-dir`), `agent-board` first runs `setup --update`
-for the same agents and data folder, with the progress file its install recorded: it updates in one
-line, or asks its one question when something it must ask about changed. It does this only for an
-install laid out the way setup lays it out now: every file it recorded in your home or the data
-folder, and Codex and Grok in the folder setup picks now (`CODEX_HOME` or `GROK_HOME`, else the
-usual one). Answer anything but `y` and nothing
-changes; the board then opens on the copy that is there (Ctrl-C stops both). Outside a
+for the same agents and data folder, with the progress file its install recorded. It first prints
+`Checking update...`. The board's own files, the hook commands among them, are the release's, so it
+updates them and prints one line. It asks one short question only when a host must approve the board's
+hooks (Codex, Hermes) or the release adds a new use; the hook commands and files that change, and any
+file of yours it kept, are written to `update-details.txt` in the data folder, which the question names.
+An Antigravity sidecar setup installed is kept current too, also where the Claude Code plugin's
+connector manages Antigravity. It reads where the install
+is from its records (`scripts/install-place.mjs`): the home it was set up for and the folder of every
+agent, whatever `CODEX_HOME`, `GROK_HOME` and the like name now. It does this only when the records
+name one home, every recorded folder is still there, every recorded file is in that home, the data
+folder or the agent's own folder, and a record's `hostDir` and `config` agree; OpenCode, OpenClaw,
+DeepSeek and Hermes are updated only from the home they were set up in. The home is the one a record
+names (where its config sits, or the shared skill it recorded); with none named, an agent whose folder
+lies under this home is updated for this home, and any other keeps the notice, whose command still
+names this home's `setup --update`. When setup asks, answer anything but `y` and
+nothing changes; the board then opens on the copy that is there (Ctrl-C stops both). Outside a
 terminal, for anything but opening the board (`stop`, `--json`, a management command, an option
 that takes a value such as `--port`), for any other install, or when setup cannot start or leaves the board script as it was (a no included), `agent-board` says on stderr that the copy is from another release
-and names the command that updates it: a setup preview for the same agents and data folder;
-add `--apply` to update it, which still leaves files you edited alone. For the Claude Code
+and prints the command that updates it, the same one it would have run:
+`npx @wenyuchiou/agent-board setup --update --agent <agents>`, with `--home`, `--data-dir` and the
+folder option of every agent (`--codex-dir`, `--grok-dir` and the others) written out from the
+records, so it does not depend on the variables of the shell it is pasted into. Records for two homes
+get one command each, and a recorded folder that is gone is named. With `--chat`, every launcher
+message (the notice, "could not start", "not set up") shows a path under your home as `~` and any
+other path as "a folder outside this home"; a command that would hold a path outside it is not
+printed: the notice asks you to open the board in a terminal on that computer. An install with no records keeps the
+plain `setup` preview, to which you add `--apply`. For the Claude Code
 plugin's copy, it is updating the plugin, then `/progress connect`. Installing runs nothing: the package has no
 dependencies and no install scripts. Pre-releases are on the `next` tag
 (`npx @wenyuchiou/agent-board@next setup`); what makes a release stable is in [RELEASING.md](RELEASING.md).
