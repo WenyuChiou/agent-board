@@ -535,6 +535,40 @@ test('a board that stops during a run lets go of its connections, leaves the Cod
   assert.deepEqual(cb.said, ['starting', 'begin'])
 })
 
+// #2037, Greptile on c8966dd6: a registration can take over a queued answer before board.attach() returns. A board that stops
+// then must still say goodbye on that connection, and its stop waits for that goodbye, so the next board keeps the answer.
+test('a board that stops while a conversation is being attached waits for that attach and says goodbye on its connection', async () => {
+  const said = []
+  let open, called
+  const gate = new Promise(done => { open = done })
+  const isCalled = new Promise(done => { called = done })
+  const client = fakeClient()
+  const attach = client.attach
+  // The board checked the receiver and took the registration; its answer is still on the way when the board stops.
+  client.attach = async options => {
+    if (!await options.verify()) throw new Error('HOST_NOT_CONNECTED')
+    called()
+    await gate
+    const one = await attach({ ...options, verify: async () => true })
+    const close = one.close
+    one.close = async how => { said.push('goodbye'); return close(how) }
+    return one
+  }
+  const app = startCodexAppReceiver({
+    boardUrl: 'http://127.0.0.1:9/?t=synthetic', client, executable: EXE, tickMs: 60_000, sessions: () => [{ id: THREAD, dir: DIR }], stateOf: () => 'idle', env: {},
+    run: async () => answered,
+  })
+  const ticked = app.tick()
+  await isCalled
+  const stopped = app.kill().then(() => { said.push('stopped') })
+  await new Promise(done => setImmediate(done))
+  open()
+  await stopped
+  await ticked
+  assert.deepEqual(said, ['goodbye', 'stopped'])
+  assert.equal(client.attached.get(THREAD)?.isClosed(), true)
+})
+
 test('a conversation that leaves the board\'s list with no run in flight is let go, not read as ended', async () => {
   let listed = [{ id: THREAD, dir: DIR }]
   const { app, client } = receiver({ sessions: () => listed })
