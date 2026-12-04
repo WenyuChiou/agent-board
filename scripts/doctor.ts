@@ -1,4 +1,5 @@
 import { basename, dirname, join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { setupAgents, retiredAgents } from './setup-discovery.mjs'
 import { LOCAL_LOCK_STALE_MS, lockOwnerOf } from './local-lock'
 import { settingsPath } from '../hooks/history'
@@ -10,7 +11,7 @@ import type { Strings } from '../hooks/i18n'
 type Check = { check: string; status: 'ok' | 'finding' | 'unavailable'; code?: string; detail?: string; breaks?: string; fix?: string } & Record<string, unknown>
 type Versions = { script: string; launcher?: string }
 type ReadTrust = (groups: Record<string, unknown>, deadline: number) => Promise<boolean | 'unknown'>
-type Context = {
+export type Context = {
   home: string; data: string; progress: string; claude: string; now: number; words: Strings
   fs: { read: (file: string) => string | null; mtime: (file: string) => number | null; list: (dir: string) => string[] }
   owner: (pid: number) => 'alive' | 'dead' | 'unknown'
@@ -19,6 +20,9 @@ type Context = {
   server: () => Promise<{ state: 'absent' | 'gone' | 'running' | 'unknown'; version?: string }>
   versions: Versions
 }
+export type RepairCode = 'LOCK_STUCK' | 'RECOVERY_GATE_STUCK' | 'SETTINGS_LOCK_STALE' | 'TEMP_LEFTOVER'
+export type RepairTarget = { code: RepairCode; file: string }
+export const sharedLock = (progress: string): string => `${progress}.agent-board-lock`
 const agents = [...setupAgents, ...retiredAgents, 'claude']
 const versionOf = (value: unknown): string | undefined => typeof value === 'string' && /^\d{1,4}\.\d{1,4}\.\d{1,4}$/.test(value) ? value : undefined
 const versionNumber = (version: string): number => version.split('.').reduce((sum, part) => sum * 10_000 + Number(part), 0)
@@ -42,7 +46,20 @@ const readTrust = async (trust: ReadTrust, groups: Record<string, unknown>, trus
   } catch { return 'unknown' } finally { clearTimeout(timer) }
 }
 
-export const diagnose = async (c: Context): Promise<Check[]> => {
+const age = (now: number, stamp: number): number => Math.max(0, Math.floor(now - stamp))
+export const lockState = (c: Context, file: string, isSettings = false) => {
+  const stamp = c.fs.mtime(file)
+  if (stamp === null) return { exists: false as const }
+  const text = c.fs.read(file)
+  if (text === null) return { exists: false as const }
+  // The settings writer records a PID and timestamp, while the shared lock holds JSON.
+  const pid = isSettings ? /^(\d+)(?:\s|$)/.exec(text)?.[1] : undefined
+  const record = lockOwnerOf(pid === undefined ? text : JSON.stringify({ pid: Number(pid) }))
+  const owner = record.pid === undefined ? 'unreadable' : c.owner(record.pid)
+  return { exists: true as const, readable: record.isReadable || pid !== undefined && record.pid !== undefined, owner, ageMs: age(c.now, stamp) }
+}
+
+export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Check[]> => {
   const { fs, progress, now, words: { doctor: d } } = c
   const checks: Check[] = []
   const group = async (check: keyof typeof d.checks, run: (add: (data: Record<string, unknown>, problem?: readonly [string, string], code?: string, detail?: string) => void) => void | Promise<void>) => {
@@ -55,24 +72,17 @@ export const diagnose = async (c: Context): Promise<Check[]> => {
     try { await run(add) } catch { add({}, d.unavailable, 'CHECK_UNAVAILABLE') }
     if (start === checks.length) add({})
   }
-  const lock = `${progress}.agent-board-lock`
+  const lock = sharedLock(progress)
   const gate = `${lock}.recover`
-  const age = (stamp: number): number => Math.max(0, Math.floor(now - stamp))
-  const lockState = (file: string) => {
-    const stamp = fs.mtime(file)
-    if (stamp === null) return { exists: false as const }
-    const text = fs.read(file)
-    if (text === null) return { exists: false as const }
-    const record = lockOwnerOf(text)
-    const state = record.pid === undefined ? 'unreadable' : c.owner(record.pid)
-    return { exists: true as const, readable: record.isReadable, owner: state, ageMs: age(stamp) }
-  }
   await group('lock', add => {
-    const state = lockState(lock)
+    const state = lockState(c, lock)
     if (!state.exists) { add(state); return }
     const detail = `${d.owners[state.owner]}, ${state.ageMs} ms`
     if (state.owner === 'unknown') add(state, d.unavailable, 'CHECK_UNAVAILABLE', detail)
-    else if (state.owner !== 'alive' && state.ageMs >= LOCAL_LOCK_STALE_MS) add(state, d.lock, 'LOCK_STUCK', detail)
+    else if (state.owner !== 'alive' && state.ageMs >= LOCAL_LOCK_STALE_MS) {
+      add(state, d.lock, 'LOCK_STUCK', detail)
+      targets?.push({ code: 'LOCK_STUCK', file: lock })
+    }
     else add(state, undefined, undefined, detail)
   })
 
@@ -117,7 +127,19 @@ export const diagnose = async (c: Context): Promise<Check[]> => {
         const record = text === null ? undefined : object(json(text))
         const valid = text === null || object(record?.files) !== undefined
         if (!valid) throw new Error()
-        const trust = agent === 'codex' ? await readTrust(c.trust, object(record?.groups) ?? {}, c.trustMs) : undefined
+        const groups = object(record?.groups) ?? {}
+        if (typeof record?.config === 'string' && record.config !== '' && Object.keys(groups).length > 0) {
+          const config = fs.read(record.config)
+          const hooks = config !== null && /\.json$/i.test(record.config) ? object(object(json(config))?.hooks) ?? {} : undefined
+          if (config === null || config.trim() === '' || hooks !== undefined && Object.entries(groups).some(([event, expected]) => {
+            const entries = hooks[event]
+            return !Array.isArray(entries) || !entries.some(entry => isDeepStrictEqual(entry, expected))
+          })) {
+            add({ agent, lastHookRun }, d.missing, 'HOOKS_MISSING', agent)
+            continue
+          }
+        }
+        const trust = agent === 'codex' ? await readTrust(c.trust, groups, c.trustMs) : undefined
         const state = trust === true ? 'trusted' : trust === false ? 'untrusted' : trust
         const detail = `${agent} (${lastHookRun})${state === undefined ? '' : `, ${d.owners[state]}`}`
         const data = { agent, lastHookRun, installed: true, ...(state === undefined ? {} : { trust: state }) }
@@ -154,18 +176,32 @@ export const diagnose = async (c: Context): Promise<Check[]> => {
       ...fs.list(join(c.home, '.agent-board')).filter(name => /^hook-errors\.log\.\d+\.tmp$/.test(name)).map(name => join(c.home, '.agent-board', name)),
       ...fs.list(join(dir, 'progress-inbox')).filter(name => name.endsWith('.tmp')).map(name => join(dir, 'progress-inbox', name)),
     ]
-    const count = new Set(temps.filter(file => { const stamp = fs.mtime(file); return stamp !== null && age(stamp) >= LOCAL_LOCK_STALE_MS })).size
-    if (count > 0) add({ count }, d.temps, 'TEMP_LEFTOVER', `×${count}`)
+    const old = [...new Set(temps)].filter(file => {
+      if (basename(file).endsWith('.aside')) return false
+      const stamp = fs.mtime(file)
+      return stamp !== null && age(now, stamp) >= LOCAL_LOCK_STALE_MS
+    })
+    if (old.length > 0) {
+      add({ count: old.length }, d.temps, 'TEMP_LEFTOVER', `×${old.length}`)
+      for (const file of old) targets?.push({ code: 'TEMP_LEFTOVER', file })
+    }
   })
   await group('gate', add => {
-    const state = lockState(gate)
-    if (state.exists && state.owner === 'dead') add(state, d.gate, 'RECOVERY_GATE_STUCK')
-    else if (state.exists && (state.owner === 'unknown' || state.owner === 'unreadable')) add(state, d.unavailable, 'CHECK_UNAVAILABLE')
-    else add(state)
+    const state = lockState(c, gate)
+    if (state.exists && (state.owner === 'dead' || state.owner === 'unreadable' && state.ageMs >= LOCAL_LOCK_STALE_MS)) {
+      add(state, d.gate, 'RECOVERY_GATE_STUCK')
+      targets?.push({ code: 'RECOVERY_GATE_STUCK', file: gate })
+    } else if (state.exists && state.owner === 'unknown') add(state, d.unavailable, 'CHECK_UNAVAILABLE')
+    else add(state, undefined, undefined, state.exists ? d.owners[state.owner] : undefined)
   })
   await group('settings', add => {
-    const stamp = fs.mtime(`${settingsPath(progress)}.agent-board.lock`)
-    if (stamp !== null && age(stamp) >= LOCAL_LOCK_STALE_MS) add({ ageMs: age(stamp) }, d.settings, 'SETTINGS_LOCK_STALE')
+    const file = `${settingsPath(progress)}.agent-board.lock`
+    const state = lockState(c, file, true)
+    if (state.exists && state.owner === 'unknown') add(state, d.unavailable, 'CHECK_UNAVAILABLE')
+    else if (state.exists && state.owner !== 'alive' && state.ageMs >= LOCAL_LOCK_STALE_MS) {
+      add(state, d.settings, 'SETTINGS_LOCK_STALE')
+      targets?.push({ code: 'SETTINGS_LOCK_STALE', file })
+    } else if (state.exists) add(state, undefined, undefined, d.owners[state.owner])
   })
   await group('versions', async add => {
     const { state, version } = await serverCheck

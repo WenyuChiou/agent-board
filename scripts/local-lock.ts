@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path'
 import { performance } from 'node:perf_hooks'
 
 type Claim = { fd: number; text: string; device: number; inode: number }
-type Bounds = { waitMs?: number; staleMs?: number }
+type Bounds = { waitMs?: number; staleMs?: number; isRecoveryDisabled?: boolean }
 type Synchronous<T> = T extends PromiseLike<unknown> ? never : T
 // A process's start time in epoch ms; 'inaccessible' when its start time cannot be
 // read, null when the lookup failed or timed out.
@@ -338,7 +338,7 @@ export const withLocalLock = <T>(file: string, action: () => T & Synchronous<T>,
   for (;;) {
     owner = claim(file, busy)
     if (owner !== null) break
-    recover(file, staleMs, startedCache, Math.max(0, waitMs - (performance.now() - started)))
+    if (!bounds.isRecoveryDisabled) recover(file, staleMs, startedCache, Math.max(0, waitMs - (performance.now() - started)))
     owner = claim(file, busy)
     if (owner !== null) break
     if (performance.now() - started >= waitMs) {

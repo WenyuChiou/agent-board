@@ -90,6 +90,9 @@ import type { OpenclawSession } from './openclaw-receiver'
 import { runMcp } from './board-mcp'
 import { createSettingsAgents } from './settings-agents'
 import { diagnose, doctorOutput } from './doctor'
+import { fixDoctor } from './doctor-fix'
+import type { Context as DoctorContext } from './doctor'
+import type { DoctorTest } from './doctor-fix'
 
 // The line `/progress connect` puts above the bundle sets it.
 const BAKED = (globalThis as { AGENT_BOARD?: { path?: string; lang?: string; codexRoot?: string } }).AGENT_BOARD ?? {}
@@ -98,7 +101,7 @@ const args = process.argv.slice(2)
 const BOOL_FLAGS = new Set([
   '--all', '--allow-resume', '--antigravity-sidecar', '--agent-status', '--apply', '--awaits-ack', '--chat', '--check-conflicts', '--codex-doctor',
   '--codex-event', '--codex-version', '--codex-remove', '--codex-report', '--codex-send', '--codex-setup', '--codex-trust',
-  '--cross-project', '--deliver-only', '--doctor', '--no-codex-send',
+  '--cross-project', '--deliver-only', '--doctor', '--fix', '--no-codex-send',
   '--help', '-h', '--hermes-trust', '--hook-recovery-parent', '--hooks-approved', '--html', '--json', '--mcp',
   '--no-color', '--no-open', '--plain', '--plan-event', '--print', '--quiet-board',
   '--read-trust', '--recover-hooks', '--remove', '--report', '--serve', '--serve-child', '--status',
@@ -4029,10 +4032,14 @@ const doctor = async (): Promise<void> => {
   const optional = <T>(read: () => T): T | null => {
     try { return read() } catch (error) { if ((error as { code?: string }).code === 'ENOENT') return null; throw error }
   }
+  const isFix = hasFlag('--fix')
+  const test = isFix && process.env.AGENT_BOARD_TEST_PID === String(process.ppid)
+    ? (globalThis as { agentBoardDoctorTest?: DoctorTest }).agentBoardDoctorTest : undefined
   const owner = (pid: number) => {
+    if (test?.('owner', String(pid)) === 'unknown') return 'unknown' as const
     try { process.kill(pid, 0); return 'alive' as const } catch (error) { return (error as { code?: string }).code === 'ESRCH' ? 'dead' as const : 'unknown' as const }
   }
-  const checks = await diagnose({ home, data, progress: path, now: Date.now(), words: s, owner,
+  const context: DoctorContext = { home, data, progress: path, now: Date.now(), words: s, owner,
     claude: process.env.CLAUDE_CONFIG_DIR || join(home, '.claude'),
     // Only a test that started doctor and named its own process can give the stand-in Codex more time.
     trustMs: testTimeoutMs(process.env.AGENT_BOARD_TEST_PID, process.ppid, process.env.AGENT_BOARD_DOCTOR_TRUST_MS),
@@ -4045,8 +4052,19 @@ const doctor = async (): Promise<void> => {
       return host.hooks.every(hook => hook.trust === 'trusted')
     },
     versions: { script: boardVersion, launcher: process.env.AGENT_BOARD_PACKAGE_VERSION },
-    fs: { read: file => optional(() => { if (!lstatSync(file).isFile()) throw new Error(); return readFileSync(file, 'utf8') }),
-      mtime: file => optional(() => lstatSync(file).mtimeMs), list: dir => optional(() => readdirSync(dir, { withFileTypes: true }).filter(entry => entry.isFile()).map(entry => entry.name)) ?? [] },
+    fs: {
+      read: file => {
+        const found = readSettings(file)
+        if (found.kind === 'unsafe') throw new Error()
+        return found.kind === 'ok' ? found.text : null
+      },
+      mtime: file => optional(() => {
+        const stat = lstatSync(file)
+        if (!stat.isFile()) throw new Error()
+        return stat.mtimeMs
+      }),
+      list: dir => optional(() => readdirSync(dir, { withFileTypes: true }).filter(entry => entry.isFile()).map(entry => entry.name)) ?? [],
+    },
     server: async () => {
       const file = [join(folder, addressFileName(board(path))), oldServeFile].find(file => optional(() => lstatSync(file)) !== null)
       if (file === undefined) return { state: 'absent' }
@@ -4059,15 +4077,19 @@ const doctor = async (): Promise<void> => {
         : RELEASED.find(entry => entry.board.some(hash => hash === answer.built))?.version
       return { state: 'running', version }
     },
-  })
-  const output = doctorOutput(checks, s, hasFlag('--json'))
+  }
+  if (isFix) {
+    process.exitCode = await fixDoctor(context, hasFlag('--json'), text => process.stdout.write(text), test)
+    return
+  }
+  const output = doctorOutput(await diagnose(context), s, hasFlag('--json'))
   process.stdout.write(output.text)
   process.exitCode = output.status
 }
 const run = async (): Promise<void> => {
-  if (hasFlag('--doctor')) {
-    if (parsedCli.unknown !== undefined || parsedCli.valueless.size > 0 || parsedCli.positionals.length > 0 || hasFlag('--apply')) {
-      process.stderr.write('agent-board doctor [--json]\n')
+  if (hasFlag('--doctor') || hasFlag('--fix')) {
+    if (!hasFlag('--doctor') || parsedCli.unknown !== undefined || parsedCli.valueless.size > 0 || parsedCli.positionals.length > 0 || hasFlag('--apply')) {
+      process.stderr.write('agent-board doctor [--fix] [--json]\n')
       process.exitCode = 2
     } else await doctor()
     return

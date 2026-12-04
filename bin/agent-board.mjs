@@ -124,7 +124,7 @@ const usage = [
 Set up, once per computer:
   agent-board setup            preview setup; in a terminal, confirm once to apply
   agent-board setup --apply    make those changes
-  agent-board doctor [--json]  check Agent Board without changing files
+  agent-board doctor [--fix] [--json]  check Agent Board and optionally move stale files aside
   setup options: --agent <name>[,<name>] or all, --home <folder>, --data-dir <folder>
 
 The board:
@@ -143,7 +143,7 @@ Without installing: npx ${name} <the same options>`,
 設定（每台電腦一次）：
   agent-board setup            預覽設定；在終端機確認一次即可套用
   agent-board setup --apply    套用這些變更
-  agent-board doctor [--json]  檢查 Agent Board，無須變更檔案
+  agent-board doctor [--fix] [--json]  檢查 Agent Board，可選擇移開過期檔案
   setup 選項：--agent <名稱>[,<名稱>] 或 all、--home <資料夾>、--data-dir <資料夾>
 
 看板：
@@ -162,7 +162,7 @@ Without installing: npx ${name} <the same options>`,
 设置（每台电脑一次）：
   agent-board setup            预览设置；在终端确认一次即可应用
   agent-board setup --apply    应用这些更改
-  agent-board doctor [--json]  检查 Agent Board，无需更改文件
+  agent-board doctor [--fix] [--json]  检查 Agent Board，可选择移开过期文件
   setup 选项：--agent <名称>[,<名称>] 或 all、--home <文件夹>、--data-dir <文件夹>
 
 看板：
@@ -183,7 +183,7 @@ const usageAll = [
 Set up, once per computer:
   agent-board setup            preview setup; in a terminal, confirm once to apply
   agent-board setup --apply    make those changes
-  agent-board doctor [--json]  check Agent Board without changing files
+  agent-board doctor [--fix] [--json]  check Agent Board and optionally move stale files aside
   setup options: --agent <name>[,<name>] or all, --home <folder>, --data-dir <folder>
 
 The board:
@@ -211,7 +211,7 @@ Without installing: npx ${name} <the same options>`,
 設定（每台電腦一次）：
   agent-board setup            預覽設定；在終端機確認一次即可套用
   agent-board setup --apply    套用這些變更
-  agent-board doctor [--json]  檢查 Agent Board，無須變更檔案
+  agent-board doctor [--fix] [--json]  檢查 Agent Board，可選擇移開過期檔案
   setup 選項：--agent <名稱>[,<名稱>] 或 all、--home <資料夾>、--data-dir <資料夾>
 
 看板：
@@ -239,7 +239,7 @@ Without installing: npx ${name} <the same options>`,
 设置（每台电脑一次）：
   agent-board setup            预览设置；在终端确认一次即可应用
   agent-board setup --apply    应用这些更改
-  agent-board doctor [--json]  检查 Agent Board，无需更改文件
+  agent-board doctor [--fix] [--json]  检查 Agent Board，可选择移开过期文件
   setup 选项：--agent <名称>[,<名称>] 或 all、--home <文件夹>、--data-dir <文件夹>
 
 看板：
@@ -335,7 +335,9 @@ if (!installed && args.length === 0 && process.stdin.isTTY && process.stdout.isT
 }
 const unavailableDoctor = (detail, fix) => {
   const breaks = message('Doctor cannot run', '無法執行診斷', '无法运行诊断')
-  console.log(args.includes('--json') ? JSON.stringify({ checks: [{ check: 'script', status: 'unavailable', code: 'CHECK_UNAVAILABLE', detail, breaks, fix }] }) : [detail, breaks, fix].join(' — '))
+  const checks = [{ check: 'script', status: 'unavailable', code: 'CHECK_UNAVAILABLE', detail, breaks, fix }]
+  const repair = args.includes('--fix') ? { repairs: { planned: [], results: [], notRepaired: [] }, probe: { status: 'notRun' } } : {}
+  console.log(args.includes('--json') ? JSON.stringify({ checks, ...repair }) : [detail, breaks, fix].join(' — '))
   process.exit(2)
 }
 if (!installed && isDoctor) unavailableDoctor(message('Board script unavailable', '找不到看板程式', '找不到看板程序'), 'agent-board setup')
