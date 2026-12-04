@@ -1061,17 +1061,25 @@ const main = () => {
   // as `--remove --apply --json` would. --verbose shows each file first. Without a terminal, the preview and its command stay.
   if (isRemove && isTerminal && !apply && available.some(agent => plans[selected.indexOf(agent)].changes.length)) {
     const list = agents => agents.map(agent => names[agent]).join(message(', ', '、', '、'))
-    const removing = available.filter(agent => plans[selected.indexOf(agent)].changes.length)
-    const first = plans[selected.indexOf(removing[0])]
+    const going = available.filter(agent => plans[selected.indexOf(agent)].changes.length)
+    const first = plans[selected.indexOf(going[0])]
     const progress = shortPath(first.progress ?? join(first.data, 'progress.md'))
     const skippedAgents = selected.filter((agent, i) => plans[i].conflicts.length)
     const skippedLines = skippedAgents.map(agent => agentLines[selected.indexOf(agent)].split('\n')[0])
-    process.stdout.write(`${[...(isVerbose ? lines : skippedLines), words('removeWill', { agents: list(removing) }), words('removeKeeps', { progress })].join('\n')}\n`)
+    process.stdout.write(`${[...(isVerbose ? lines : skippedLines), words('removeWill', { agents: list(going) }), words('removeKeeps', { progress })].join('\n')}\n`)
     const isYes = askYes('removeAsk', false)
     process.stdout.write('\n')
     if (!isYes) return
-    // Planned again after the answer: a file the person edited meanwhile keeps its agent, and with it the board.
+    // Planned again after the answer, narrowed as the apply narrows: a file the person edited meanwhile keeps its agent, and
+    // the board script that agent still uses keeps the board running.
+    removing = selected
     const now = selected.map(agent => run(agent, false))
+    let left = selected.filter((agent, i) => !now[i].conflicts.length)
+    while (left.length < removing.length) {
+      removing = left
+      for (const [i, agent] of selected.entries()) if (removing.includes(agent)) now[i] = run(agent, false)
+      left = selected.filter((agent, i) => !now[i].conflicts.length)
+    }
     const isBoardGoing = now.filter(plan => !plan.conflicts.length).flatMap(plan => plan.changes).some(change => change.action === 'remove' && change.file.endsWith('agent-board.mjs'))
     let isStopped = true
     if (isBoardGoing) {
@@ -1082,7 +1090,8 @@ const main = () => {
     const removal = startOwn(fileURLToPath(import.meta.url), [...common, ...(selector === 'auto' ? [] : ['--agent', selector]), '--apply', '--json'], { encoding: 'utf8', windowsHide: true })
     let outcome = null
     try { outcome = JSON.parse(removal.stdout) } catch {}
-    if (removal.error || removal.status !== 0 || !Array.isArray(outcome?.plans)) {
+    // A removal whose every agent gained an edited file exits 1 with its plans: those name the files, like any skip.
+    if (removal.error || !Array.isArray(outcome?.plans) || !Array.isArray(outcome?.targets)) {
       process.exitCode = 1
       let said = ''
       try { said = JSON.parse((removal.stderr ?? '').trim().split(/\r?\n/).pop())?.error?.message ?? '' } catch {}
@@ -1091,7 +1100,7 @@ const main = () => {
     }
     const removed = outcome.targets.filter((agent, i) => !outcome.plans[i].conflicts.length && outcome.plans[i].changes.length)
     const kept = outcome.targets.filter((agent, i) => outcome.plans[i].conflicts.length)
-    if (kept.length) process.exitCode = 1
+    if (kept.length || removal.status !== 0) process.exitCode = 1
     const launcher = command ? command.replace(/\s+(?:setup|remove)\s*$/, '') : 'npx @wenyuchiou/agent-board'
     process.stdout.write(`${[
       ...(removed.length ? [words('removeDone', { agents: list(removed), progress })] : []),
