@@ -47,10 +47,15 @@ export const resolveInstall = (agent, record, root, ctx) => {
   const files = Object.keys(record.files ?? {})
   const config = isFull(record.config) ? p.resolve(record.config) : undefined
   const configFolder = config && (host.homeDepth ? p.dirname(config) : host.depth ? up(config, host.depth) : undefined)
-  // The home setup wrote for: the one the config sits under, else the one holding the shared skill each agent records.
-  const home = (host.homeDepth ? config && up(config, host.homeDepth) : folderOf(files, ['.agents', ...skill])) ?? ctx.home
+  // The home setup wrote for: the one the config sits under, else the one holding the shared skill each agent records. When
+  // neither names it, it is never guessed: this home only if the host folder lies under it.
+  let home = host.homeDepth ? config && up(config, host.homeDepth) : folderOf(files, ['.agents', ...skill])
   const named = isFull(record.hostDir) ? p.resolve(record.hostDir) : undefined
-  const hostFolder = named ?? configFolder ?? (host.tail ? folderOf(files, host.tail, p.join(home, '.agents', ...skill)) : undefined)
+  const hostFolder = named ?? configFolder ?? (host.tail ? folderOf(files, host.tail, p.join(home ?? ctx.home, '.agents', ...skill)) : undefined)
+  if (home === undefined) {
+    if (hostFolder !== undefined && !inside(ctx.home, hostFolder)) add('no-home', hostFolder)
+    home = ctx.home
+  }
   if (hostFolder === undefined) add('no-folder')
   if (named && configFolder && !same(named, configFolder)) add('outside', config)
   if (host.thisHome && !same(home, ctx.home)) add('notice-only-host', home)

@@ -259,6 +259,8 @@ const isJsonBoard = args.includes('--json') && !args.some(arg => managing.includ
 const isWin = process.platform === 'win32'
 // --chat output may be pasted into a chat app, so it shows the home folder as ~, as the board's own --chat does.
 const shown = path => isChat && home && (isWin ? path.toLowerCase().startsWith(home.toLowerCase()) : path.startsWith(home)) ? `~${path.slice(home.length)}` : path
+// A path in a notice: with --chat only one under this home, by its exact bytes, as ~...; anything else is not shown (#1790).
+const place = path => showPath(path, { platform: process.platform, isChat, home }) ?? message('a folder outside this home', '此家目錄之外的資料夾', '此主目录之外的文件夹')
 const isFolder = path => { try { return statSync(path).isDirectory() } catch { return false } }
 const code = error => error?.code ?? error?.name ?? 'UNKNOWN'
 const run = (path, passed, { isSetup = false, isRemove = false, env = process.env } = {}) => {
@@ -352,7 +354,7 @@ if ((!isChat && !args.includes('--status')) || args.includes('--json')) {
       }
       // Same version number, different bytes: a build from untagged source, not an older release.
       if (old === v) old = undefined
-      const path = shown(installed)
+      const path = place(installed)
       if (old && typeof prelude.codexRoot === 'string') {
         let root = resolve(prelude.codexRoot)
         // The agents setup installs: another install-*.json (a backup copy, or a retired agent's record, which setup
@@ -402,7 +404,7 @@ if ((!isChat && !args.includes('--status')) || args.includes('--json')) {
       if (old !== undefined && isJsonBoard) process.exit(1)
     }
   } catch (error) {
-    console.error(message(`agent-board ${v}: could not compare the board script at ${installed} with this package (${code(error)}). It runs as it is.`, `agent-board ${v}：無法比對 ${installed} 的看板程式與這個套件（${code(error)}），照原樣執行。`, `agent-board ${v}：无法比对 ${installed} 的看板程序与这个包（${code(error)}），照原样运行。`))
+    console.error(message(`agent-board ${v}: could not compare the board script at ${place(installed)} with this package (${code(error)}). It runs as it is.`, `agent-board ${v}：無法比對 ${installed} 的看板程式與這個套件（${code(error)}），照原樣執行。`, `agent-board ${v}：无法比对 ${installed} 的看板程序与这个包（${code(error)}），照原样运行。`))
   }
 }
 // A separate process preserves argv[1], which the installed page server identifies.

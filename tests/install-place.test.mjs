@@ -80,3 +80,13 @@ test('with --chat on Windows, a home recorded in another letter case is never re
   const exact = renderCommand(['setup', '--update', '--agent', 'cursor', '--home', 'C:\\Users\\x\\copy'], options)
   assert.equal(exact, 'setup --update --agent cursor --home "$env:USERPROFILE\\copy"')
 })
+
+test('a Codex record whose config and host folder are in another home, with no shared skill recorded, keeps the notice and starts nothing', () => {
+  const record = { hostDir: '/home/b/.codex', config: '/home/b/.codex/hooks.json', files: { '/home/b/.codex/hooks.json': 'h' } }
+  const plan = planUpdate([{ agent: 'codex', record }], '/home/b/.agent-board', posix())
+  assert.equal(plan.verdict, 'notice')
+  assert.ok(plan.reasons.some(one => one.code === 'no-home'), JSON.stringify(plan.reasons))
+  // Under this home, the home is this one.
+  const near = planUpdate([{ agent: 'codex', record: installs.codex.record && { ...installs.codex.record, files: { '/home/u/.codex/hooks.json': 'h' } } }], root, posix())
+  assert.equal(near.verdict, 'update', JSON.stringify(near.reasons))
+})
