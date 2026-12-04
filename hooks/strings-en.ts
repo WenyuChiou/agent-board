@@ -221,7 +221,7 @@ export const EN: Strings = {
     "updateHook": "{host}: the {event} hook runs another command.\n    Now: {before}\n    New: {after}",
     "updateLoaded": "Code your agents run changes: {files}",
     "updateUse": "New: {use} Off switch: {off}",
-    "updateUses": "New: {uses} How to switch each off is in the details file.",
+    "updateUses": "New: {uses}",
     "updateDetails": "Details: {file}",
     "updateDetailsFailed": "Details could not be saved to {file}.",
     "updateKept": "Setup kept files you edited. Details: {file}",
