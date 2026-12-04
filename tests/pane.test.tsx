@@ -2928,9 +2928,9 @@ test('/progress reuses a running live page and does not start a second one', asy
   const first = await $.command.run({ ...TIDY, args: '' })
   const ranBefore = world.ran?.length ?? 0
   const writtenBefore = world.written?.length ?? 0
-  // A page the person started with plain --serve is reused; the note that it keeps its own idle
-  // setting is not part of the reply.
-  world.liveOutput = `${EN.serveIdle}\n${EN.serveAt(url)}\n`
+  // A page already running with its own idle limit is reused; the note naming that limit is not
+  // part of the reply.
+  world.liveOutput = `${EN.serveIdleTimed(30)}\n${EN.serveAt(url)}\n`
   const again = await $.command.run({ ...TIDY, args: '' })
   expect(again.text).toBe(first.text)
   expect(again.text).toBe(`${EN.livePageOpened}\n<${url}>`)

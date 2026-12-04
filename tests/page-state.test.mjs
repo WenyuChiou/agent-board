@@ -17,12 +17,14 @@ test('a page poll that catches its shared state mid-write keeps processed inbox 
   } finally { await fixture.close() }
 })
 
-test('a page poll that catches its shared state mid-write keeps its measured storage notices', async () => {
+test('a page poll that catches its shared state mid-write keeps its cleared counts and says nothing about size', async () => {
   const state = { version: 1, inboxDone: {}, store: 2 * 1024 * 1024, pruned: { [new Date(PAGE_NOW).toISOString().slice(0, 10)]: { agent: 2, mirror: 3 } } }
   const fixture = await pageFixture('', {}, state)
   try {
     const before = await fixture.api()
-    assert.ok(before.warning && before.pruned)
+    assert.ok(before.pruned)
+    // A store past the old size limit says nothing (#2144).
+    assert.equal(before.warning, undefined)
     writeFileSync(join(fixture.root, 'progress-page-state.json'), '{"version":1,')
     const after = await fixture.api()
     assert.equal(after.warning, before.warning)

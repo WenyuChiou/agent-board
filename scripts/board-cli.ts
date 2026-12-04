@@ -66,7 +66,7 @@ import { inboxTime, LOG_TAIL, isInboxFile, keepInboxDone } from '../hooks/inbox'
 import { oldMonthFiles, OLD_MONTHS_FOLDER } from '../hooks/old-months'
 import { appendJournal, archivePath, countDay, journalLine, journalPath, localDay, nextPendingArchive, parseJournal, parsePendingArchive, pendingArchivePath, unwrittenEntries } from '../hooks/journal'
 import type { PendingArchiveRecord } from '../hooks/journal'
-import { currentPart, inboxDropped, monthParts, prunedNote, prunedSince, prunedTotal, RETENTION, sizeWarnings, storageDetails } from '../hooks/retention'
+import { currentPart, inboxDropped, monthParts, prunedNote, prunedSince, prunedTotal, RETENTION, storageDetails } from '../hooks/retention'
 import { parseProgress, parseStaleMs, progressTail } from '../hooks/parse'
 import { foldRuns } from '../hooks/runs'
 import { qrModules, qrText } from '../hooks/qr'
@@ -914,11 +914,9 @@ const readBoardView = (source: string, now: number) => {
   if (pendingQuestionCaptures.size > 0) scheduleQuestionCaptureFlush()
   // A question marked answered in a pane on this machine is kept off the board too.
   const tail = progressHealthCache.tail
-  const sizes = { progress: Buffer.byteLength(source), store: pageState.store }
-  const large = sizeWarnings(sizes, s)
-  const warnings = [...(tail === null ? [] : [s.progressIncomplete(tail.tasks)]), ...(isDoneSaveFailed ? [s.journalFailed] : []), ...large]
+  const warnings = [...(tail === null ? [] : [s.progressIncomplete(tail.tasks)]), ...(isDoneSaveFailed ? [s.journalFailed] : [])]
   const finished = countManualDone(projects, now, (_key, project, task) => handKeptSeenAt(seen, project, task, now))
-  const details = storageDetails(sizes, finished, s)
+  const details = storageDetails(finished, s)
   const health = progressHealthCache.lines
   const droppedAt = Date.now()
   if (droppedLogCache === null || droppedAt < droppedLogCache.at || droppedAt - droppedLogCache.at >= 60000) {
@@ -927,7 +925,7 @@ const readBoardView = (source: string, now: number) => {
   const dropped = inboxDropped(droppedLogCache.text, prunedSince(now))
   const pruned = prunedNote({ ...prunedTotal(pageState.pruned, now), turns: dropped.age + dropped.cap }, s)
   // Proof writes above refresh this snapshot; drawing need not list the directory again.
-  return { ...viewFor(projects, [basename(process.cwd())], now, countDay(journalToday(now, gone), now), manualDoneSeen(projects, seen, now, s), s, answered, seen, viewQuestions, proofs, turns, frozen, observeViewQuestions, gone), ...(warnings.length === 0 ? {} : { warning: warnings.join(' · ') }), ...(large.length === 0 ? {} : { isLarge: true as const }), ...(large.length === 0 && finished === 0 ? {} : { isCleanable: true as const }), ...(details === undefined ? {} : { details }), ...(pruned === null ? {} : { pruned }), ...(health.length === 0 ? {} : { health }) }
+  return { ...viewFor(projects, [basename(process.cwd())], now, countDay(journalToday(now, gone), now), manualDoneSeen(projects, seen, now, s), s, answered, seen, viewQuestions, proofs, turns, frozen, observeViewQuestions, gone), ...(warnings.length === 0 ? {} : { warning: warnings.join(' · ') }), ...(finished === 0 ? {} : { isCleanable: true as const }), ...(details === undefined ? {} : { details }), ...(pruned === null ? {} : { pruned }), ...(health.length === 0 ? {} : { health }) }
 }
 
 const view = (source = read(path), now = Date.now()) => {
@@ -3317,7 +3315,8 @@ const serveBoard = async (): Promise<void> => {
   // command and prints no text board before the address (#868). `--quiet-board` is now a no-op.
   const opened = await openBoard(mayLaunchHere())
   const actualIdle = opened.server?.idleMs
-  const idleNote = actualIdle !== undefined && actualIdle !== requestedIdle ? `${actualIdle === 0 ? s.serveIdle : s.serveIdleTimed(actualIdle / 60_000)}\n` : ''
+  // A running page that keeps another idle limit says so; one with no limit says nothing (#2144).
+  const idleNote = actualIdle !== undefined && actualIdle > 0 && actualIdle !== requestedIdle ? `${s.serveIdleTimed(actualIdle / 60_000)}\n` : ''
   const prefix = `\n${opened.server?.isKept === true ? `${s.serveKept}\n` : ''}${idleNote}`
   if (opened.kind === 'refused') {
     // A script that checks the exit status must not read success (#1292).

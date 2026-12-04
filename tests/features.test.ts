@@ -4019,8 +4019,6 @@ test('on the local network the page answers only its own address, with its own t
   // And it says when it closes, which is sooner than the computer's page.
   expect(servePage(STRINGS.en, 'n', true)).toContain('after 10 minutes unused')
   expect(servePage(STRINGS.en, 'n', false, 30 * 60000)).toContain('after 30 minutes unused')
-  // With no limit the footer says nothing about closing; the sentence that the board stays running is gone from the page.
-  expect(servePage(STRINGS.en, 'n')).not.toContain(STRINGS.en.serveIdle)
   for (const s of Object.values(STRINGS)) {
     expect(servePage(s, 'n', true)).toContain(s.serveLanIdle)
     expect(servePage(s, 'n', false, 30 * 60000)).toContain(s.serveIdleTimed(30))

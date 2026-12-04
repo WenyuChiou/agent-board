@@ -310,7 +310,8 @@ export const pageDom = async (source, first, post, { clipboard = true, legacyCop
     // A wait the page clears is no longer due.
     clearTimeout: wait => { const at = waiting.indexOf(wait); if (at !== -1) waiting.splice(at, 1) },
     fetch: async (target, options) => {
-      if (target.startsWith('/api/board')) return { ok: true, json: async () => ({ model, now: 1 }) }
+      // The board answers with the approvals beside the model, so a test hands them in with it.
+      if (target.startsWith('/api/board')) return { ok: true, json: async () => ({ model, now: 1, ...(model?.approvals && { approvals: model.approvals }) }) }
       const request = { path: target, body: JSON.parse(options.body) }
       requests.push(request)
       const promise = post(request)
