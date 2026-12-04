@@ -1,8 +1,8 @@
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { appendFileSync, chmodSync, copyFileSync, cpSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, copyFileSync, cpSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { request } from 'node:http'
-import { join, resolve } from 'node:path'
+import { delimiter, dirname, join, resolve } from 'node:path'
 import { registerHooks } from 'node:module'
 import { after, test as nodeTest } from 'node:test'
 import assert from 'node:assert/strict'
@@ -574,6 +574,23 @@ test('setup does not wait on a recorded program that ignores the stop signal, an
   assert.equal(readFileSync(config, 'utf8'), before, 'a probe that runs out of time keeps the commands (#625)')
 })
 
+test('the recorded Node is the only program asked before the yes', { skip: process.platform === 'win32' && 'POSIX stand-in' }, async () => {
+  const f = fixture(['.codex'])
+  const firstNode = copyNode(f, 'first-node')
+  await setupFrom(f, firstNode, ['--apply', '--json'])
+  // Where the recorded Node was, a stand-in that writes down the folder it runs in and its PATH, then answers as Node does.
+  const seen = join(f.world.root, 'probe-seen')
+  renameSync(firstNode, join(f.world.root, 'first-node', 'moved-away'))
+  writeFileSync(firstNode, `#!/bin/sh\necho "$PWD" >> '${seen}'\necho "$PATH" >> '${seen}'\nexec '${process.execPath}' "$@"\n`)
+  chmodSync(firstNode, 0o755)
+  const movedNode = copyNode(f, 'moved-node')
+  await setupFrom(f, movedNode, ['--apply', '--json'])
+  const [cwd, path] = readFileSync(seen, 'utf8').trim().split('\n')
+  assert.equal(realpathSync.native(cwd), realpathSync.native(join(f.home, '.agent-board')), 'the probe ran in the data folder')
+  assert.deepEqual(path.split(delimiter).slice(0, 2), [dirname(movedNode), dirname(firstNode)], 'with a PATH that names Node\'s folder, then its own')
+  assert.ok(!path.split(delimiter).some(entry => entry === '' || entry === '.'), 'and no empty or relative entry')
+})
+
 test('on Windows setup from a Node in another folder keeps the encoded launch it wrote for a Node whose path needs one (#1662)', { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
   const f = fixture(['.codex'])
   // Brackets are not among the characters a hook may start a program by, so the first install encodes the launch.
@@ -731,9 +748,9 @@ test('J11a: a 0.25.0 to this release upgrade that never had Codex trust keeps th
   assert.equal(upgradeSteps(output), 3, 'three steps: the upgrade, the trust preview, the trust apply')
 })
 
-// #1799: the preview before that apply reads Codex's trust from Codex itself, as the apply's read-back does,
-// and leaves the trust step out only when Codex trusts the hooks now and setup does not rewrite them.
-test('a setup preview of a 0.25.0 home whose hooks Codex trusts names no trust step, like the apply after it (#1799)', async t => {
+// #1799, changed by #2195: a preview starts no Codex, so it cannot know the hooks are trusted and keeps the trust step;
+// the quiet path comes back with a receipt (#2212).
+test('a setup preview of a 0.25.0 home whose hooks Codex trusts starts no Codex and keeps the trust step, while the apply after it reads Codex back (#1799, #2195)', async t => {
   const old = taggedRelease(t, 'agent-board--v0.25.0', '0.25.0')
   if (!old) return
   const f = await oldCodexHome(old)
@@ -743,10 +760,11 @@ test('a setup preview of a 0.25.0 home whose hooks Codex trusts names no trust s
   const hooks = readFileSync(join(f.home, '.codex', 'hooks.json'), 'utf8')
   const preview = await setup(f, ['--codex-bin', mock.executable])
   assert.match(preview, /--apply/, `the preview still names the apply\n${preview}`)
-  assert.doesNotMatch(preview, /--codex-trust/, `no trust step while Codex trusts the hooks\n${preview}`)
+  assert.match(preview, /--codex-trust/, `the trust step stays: no Codex is started to read it\n${preview}`)
   assert.equal(readFileSync(join(f.home, '.codex', 'hooks.json'), 'utf8'), hooks, 'the preview wrote no hook')
   assert.equal(existsSync(mock.writesFile), false, 'the preview wrote no approval')
   const output = await setup(f, ['--apply', '--codex-bin', mock.executable])
+  // The apply is the person's own explicit command with the Codex they named, and reads Codex back after it (unchanged by #2195).
   assert.ok(output.includes("Codex: the board's hooks are still trusted."), `the apply agrees\n${output}`)
   assert.doesNotMatch(output, /--codex-trust/, output)
 })
@@ -761,7 +779,7 @@ test('a setup preview of a 0.25.0 home whose hooks Codex does not trust still na
   assert.match(preview, /--codex-trust --codex-bin/, `the trust step stays while Codex does not trust the hooks\n${preview}`)
 })
 
-test('a setup repair preview whose hooks Codex trusts names no trust step (#1799)', async () => {
+test('a setup repair preview whose hooks Codex trusts starts no Codex and keeps the trust step (#1799, #2195)', async () => {
   const f = fixture(['.codex'])
   const mock = mockCodex(f)
   await apply(f, ['codex'])
@@ -770,7 +788,7 @@ test('a setup repair preview whose hooks Codex trusts names no trust step (#1799
   rmSync(f.script)
   const preview = await setup(f, ['--codex-bin', mock.executable])
   assert.match(preview, /--apply/, `the preview names the repair\n${preview}`)
-  assert.doesNotMatch(preview, /--codex-trust/, `no trust step while Codex trusts the hooks\n${preview}`)
+  assert.match(preview, /--codex-trust/, `the trust step stays: no Codex is started to read it\n${preview}`)
 })
 
 test('a setup repair preview keeps the trust step when the Codex it asks fails or never answers (#1799)', async () => {
@@ -826,16 +844,16 @@ test('a setup repair preview starts no Codex found only on PATH, and keeps the t
   assert.match(preview, /--codex-trust/, `the trust step stays without a named Codex\n${preview}`)
 })
 
-test('a setup preview of an unchanged install reads the trust of a Codex found only on PATH, and names no trust step (#1806)', { skip: process.platform === 'win32' && 'POSIX stand-in' }, async () => {
+test('a setup preview of an unchanged install starts no Codex found only on PATH, and names the trust step (#1806, #2195)', { skip: process.platform === 'win32' && 'POSIX stand-in' }, async () => {
   const f = fixture(['.codex'])
   const mock = mockCodex(f)
   await apply(f, ['codex'])
   checked(await run(f, [f.script, ...isolatedArgs(f), '--agent', 'codex', '--codex-trust', '--apply', '--json', '--codex-bin', mock.executable], { timeoutMs: 60000 }), 'the board approves its hooks')
-  // Nothing is removed: the plan has no pending changes, so the preview reads the PATH-found Codex as the doctor would.
+  // Nothing is removed, but a preview is never a yes: it starts no program, so trust is not known and the step stays (#2195).
   const codex = pathCodex(f, mock)
   const preview = await previewWith(f, codex.env)
-  assert.equal(existsSync(codex.log), true, `the preview read the Codex\n${preview}`)
-  assert.doesNotMatch(preview, /--codex-trust/, `no trust step while Codex trusts the hooks\n${preview}`)
+  assert.equal(existsSync(codex.log), false, `the preview started no Codex\n${preview}`)
+  assert.match(preview, /--codex-trust/, `the trust step stays\n${preview}`)
 })
 
 test('a setup preview of an install whose record only needs rewriting starts no Codex found only on PATH, and keeps the trust step (#1806)', { skip: process.platform === 'win32' && 'POSIX stand-in' }, async () => {
@@ -858,18 +876,17 @@ test('a setup preview of an install whose record only needs rewriting starts no 
   }
 })
 
-test('an update plan still reads the trust of a Codex found only on PATH, with no named path (#1806)', { skip: process.platform === 'win32' && 'POSIX stand-in' }, async () => {
+test('an update plan starts no Codex found only on PATH and reports the trust as not read (#1806, #2195)', { skip: process.platform === 'win32' && 'POSIX stand-in' }, async () => {
   const f = fixture(['.codex'])
   const mock = mockCodex(f)
   await apply(f, ['codex'])
   checked(await run(f, [f.script, ...isolatedArgs(f), '--agent', 'codex', '--codex-trust', '--apply', '--json', '--codex-bin', mock.executable], { timeoutMs: 60000 }), 'the board approves its hooks')
-  // The well-known-location discovery is a plain-preview fallback only (round-4 P1): an update still reads
-  // through a Codex found on PATH, so its question can list the approval it can run.
+  // The plan is made before any yes (#2195): it names the Codex it would ask and reads nothing from it.
   writeFileSync(mock.stateFile, JSON.stringify({ trusted: false }))
   const codex = pathCodex(f, mock)
   const plan = JSON.parse(checked(await run(f, [f.script, ...isolatedArgs(f), '--agent', 'codex', '--codex-setup', '--update', '--json', '--lang', 'en'], { timeoutMs: 120000, env: codex.env }), 'update plan'))
-  assert.equal(existsSync(codex.log), true, `the update read the Codex\n${JSON.stringify(plan.update)}`)
-  assert.equal(plan.update.trust, false, `the update reports untrusted hooks\n${JSON.stringify(plan.update)}`)
+  assert.equal(existsSync(codex.log), false, `the update started no Codex\n${JSON.stringify(plan.update)}`)
+  assert.equal(plan.update.trust, 'unknown', `the update reports the trust as not read\n${JSON.stringify(plan.update)}`)
 })
 
 test('a setup preview that rewrites the board\'s Codex hooks keeps the trust step even while Codex trusts them now (#1799)', async () => {
@@ -1077,24 +1094,28 @@ const olderSkill = f => {
 // S4: records from before the release that added the new uses, so the update names each one.
 const beforeUses = f => { for (const agent of installedAgents(f)) editRecord(f, agent, record => { delete record.version }) }
 
-test('J11b: an update with nothing to ask counts 0 steps and prints one line', async () => {
+// #2195: Codex's trust is not known before the yes, so an update with nothing else to ask asks the one Codex question.
+const askCodex = /- Ask Codex at .* whether it still trusts the board's hooks, and approve them if not\r?\n/
+test('J11b: an update with nothing else to ask asks only the one Codex question and counts 1 step (#2195)', async () => {
   const f = fixture(['.codex', '.config/opencode'])
   const mock = mockCodex(f)
   await apply(f, ['codex', 'opencode'])
-  const output = checked(await update(f, ['--codex-bin', mock.executable]), 'setup --update')
-  assert.equal(output, 'Agent Board updated to 99.0.0.\n')
-  assert.equal(updateSteps(output), 0, 'no step: nothing to ask')
+  const output = checked(await update(f, ['--codex-bin', mock.executable], { input: 'y\n' }), 'setup --update')
+  assert.match(output, askCodex, output)
+  assert.ok(output.endsWith('Agent Board updated to 99.0.0.\n'), output)
+  assert.equal(updateSteps(output), 1, 'one step: the yes')
   for (const agent of ['codex', 'opencode']) assert.equal(readRecord(f, agent).version, newestUse, `${agent}: the record names the newest use's version`)
 })
 
-test('a second update of a current home writes nothing and asks nothing', async () => {
+test('a second update of a current home writes nothing and asks only the one Codex question (#2195)', async () => {
   const f = fixture(['.codex'])
   const mock = mockCodex(f)
   await apply(f, ['codex'])
-  checked(await update(f, ['--codex-bin', mock.executable]), 'first update')
+  checked(await update(f, ['--codex-bin', mock.executable], { input: 'y\n' }), 'first update')
   const before = snapshot(f.home)
-  const output = checked(await update(f, ['--codex-bin', mock.executable]), 'second update')
-  assert.equal(output, 'Agent Board is up to date (99.0.0).\n')
+  const output = checked(await update(f, ['--codex-bin', mock.executable], { input: 'y\n' }), 'second update')
+  assert.match(output, askCodex, output)
+  assert.ok(output.endsWith('Agent Board is up to date (99.0.0).\n'), output)
   assert.deepEqual(snapshot(f.home), before, 'the second update writes nothing')
 })
 
@@ -1374,7 +1395,7 @@ test('several ask conditions at once make one question', async () => {
   assert.equal(questions(output), 1, output)
   assert.ok(output.includes(`Now: ${changed.older}`), output)
   assert.match(output, /Code your agents run changes: .*agent-board\.mjs/, output)
-  assert.match(output, /- Approve the board's hooks in Codex\r?\n/, output)
+  assert.match(output, askCodex, output)
   assert.equal(output.includes('Check for new versions'), false, output)
   assert.equal(updateSteps(output), 1, 'one step: the yes')
 })
@@ -1393,21 +1414,23 @@ test('every newUses entry has a matching switch on the Settings page', () => {
   assert.deepEqual(missingSwitches([{ id: 'notify', version: '0.25.0', use: 'useNotify', off: 'useNotifyOff', switchId: 'settings-notify' }], html), [])
 })
 
-test('updating a 0.25.0 or 0.25.1 home asks nothing about unshipped uses and keeps a 0.25.1 record version', async () => {
+test('updating a 0.25.0 or 0.25.1 home asks nothing about unshipped uses, only the one Codex question, and keeps a 0.25.1 record version (#2195)', async () => {
   const f = fixture(['.codex', '.config/opencode'])
   const mock = mockCodex(f)
   await apply(f, ['codex', 'opencode'])
   beforeUses(f)
-  const from0250 = checked(await update(f, ['--codex-bin', mock.executable]), 'update from 0.25.0 record')
-  assert.equal(questions(from0250), 0, from0250)
+  const from0250 = checked(await update(f, ['--codex-bin', mock.executable], { input: 'y\n' }), 'update from 0.25.0 record')
+  assert.equal(questions(from0250), 1, from0250)
+  assert.match(from0250, askCodex, from0250)
   for (const unshipped of ['Check for new versions', 'Show Codex sessions']) {
     assert.equal(from0250.includes(unshipped), false, from0250)
   }
 
   for (const agent of ['codex', 'opencode']) editRecord(f, agent, record => { record.version = '0.25.1' })
-  const from0251 = checked(await update(f, ['--codex-bin', mock.executable]), 'update from 0.25.1 record')
-  assert.equal(from0251, 'Agent Board is up to date (99.0.0).\n')
-  assert.equal(questions(from0251), 0, from0251)
+  const from0251 = checked(await update(f, ['--codex-bin', mock.executable], { input: 'y\n' }), 'update from 0.25.1 record')
+  assert.ok(from0251.endsWith('Agent Board is up to date (99.0.0).\n'), from0251)
+  assert.equal(questions(from0251), 1, from0251)
+  assert.match(from0251, askCodex, from0251)
   for (const agent of ['codex', 'opencode']) {
     assert.equal(readRecord(f, agent).version, '0.25.1', `${agent}: keep 0.25.1 instead of downgrading to ${newestUse}`)
   }
@@ -1444,19 +1467,23 @@ test('a 0.25.1 home is asked once when a later release ships a real new use and 
   assert.match(first, /Check for new versions/, first)
   assert.equal(readRecord(f, 'codex').version, '0.26.0')
 
-  const second = checked(await update(f, ['--codex-bin', mock.executable], { source: future }), 'second upgrade after accepting 0.26.0 use')
-  assert.equal(questions(second), 0, second)
-  assert.equal(second, 'Agent Board is up to date (99.0.0).\n')
+  const second = checked(await update(f, ['--codex-bin', mock.executable], { source: future, input: 'y\n' }), 'second upgrade after accepting 0.26.0 use')
+  // Only the Codex question is left (#2195); the new use is not asked again.
+  assert.equal(questions(second), 1, second)
+  assert.equal(second.includes('Check for new versions'), false, second)
+  assert.ok(second.endsWith('Agent Board is up to date (99.0.0).\n'), second)
 })
 
-test('an update from a Node in another folder asks nothing', async () => {
+test('an update from a Node in another folder asks only the one Codex question (#2195)', async () => {
   const f = fixture(['.codex'])
   const mock = mockCodex(f)
   await apply(f, ['codex'])
   const config = join(f.home, '.codex', 'hooks.json'), before = readFileSync(config, 'utf8')
   const node = copyNode(f, 'moved-node')
-  const result = await runWith(f, node, [join(nextBuild(), 'scripts', 'setup-agent.mjs'), ...isolatedArgs(f), '--lang', 'en', '--update', '--codex-bin', mock.executable], { input: '', timeoutMs: 180000, env: { AGENT_BOARD_SETUP_TTY: '1' } })
-  assert.equal(checked(result, 'setup --update from another Node'), 'Agent Board updated to 99.0.0.\n')
+  const result = await runWith(f, node, [join(nextBuild(), 'scripts', 'setup-agent.mjs'), ...isolatedArgs(f), '--lang', 'en', '--update', '--codex-bin', mock.executable], { input: 'y\n', timeoutMs: 180000, env: { AGENT_BOARD_SETUP_TTY: '1' } })
+  const output = checked(result, 'setup --update from another Node')
+  assert.match(output, askCodex, output)
+  assert.ok(output.endsWith('Agent Board updated to 99.0.0.\n'), output)
   assert.equal(readFileSync(config, 'utf8'), before, 'the hook commands stay as written')
 })
 
@@ -1467,7 +1494,7 @@ test("an update asks when the host has never approved the board's hooks", async 
   await apply(f, ['codex'])
   const output = checked(await update(f, ['--codex-bin', mock.executable], { input: 'y\n' }), 'setup --update')
   assert.equal(questions(output), 1, output)
-  assert.match(output, /- Approve the board's hooks in Codex\n/, output)
+  assert.match(output, askCodex, output)
   assert.match(output, /Approve the board's hooks in Codex: done\./, output)
   assert.ok(output.includes('Agent Board updated to 99.0.0.\n') && !output.includes('up to date'), `the trust step wrote, so the update is not "up to date"\n${output}`)
   assert.equal(writesOf(mock), 1, 'the trust step wrote the approval once')
@@ -1475,7 +1502,7 @@ test("an update asks when the host has never approved the board's hooks", async 
   assert.equal(readRecord(f, 'codex').approved, true, 'the record says the board approved them')
 })
 
-test('J11b: a revoked approval is still revoked after an update', async () => {
+test('J11b: a revoked approval is still revoked after an update, which asks Codex only after the yes (#2195)', async () => {
   const f = fixture(['.codex'])
   const mock = mockCodex(f)
   writeFileSync(mock.stateFile, JSON.stringify({ trusted: false }))
@@ -1487,15 +1514,18 @@ test('J11b: a revoked approval is still revoked after an update', async () => {
   // An earlier build wrote the skill, so the update has a file to write.
   const skill = olderSkill(f)
   const writes = writesOf(mock)
-  const output = checked(await update(f, ['--codex-bin', mock.executable]), 'setup --update')
-  assert.equal(questions(output), 0, output)
-  assert.ok(output.startsWith('Agent Board updated to 99.0.0.\n'), output)
+  const output = checked(await update(f, ['--codex-bin', mock.executable], { input: 'y\n' }), 'setup --update')
+  assert.equal(questions(output), 1, output)
+  assert.match(output, askCodex, output)
+  assert.ok(output.includes('Agent Board updated to 99.0.0.\n'), output)
   assert.ok(!readFileSync(skill, 'utf8').includes('an earlier build'), 'the update wrote the current skill')
   assert.match(output, /Codex: the board's hooks are not approved now.*--codex-trust/, output)
   assert.equal(writesOf(mock), writes, 'the update wrote no approval')
   assert.equal(JSON.parse(readFileSync(mock.stateFile, 'utf8')).trusted, false, 'still revoked')
-  const json = JSON.parse(checked(await update(f, ['--codex-bin', mock.executable, '--json']), 'setup --update --json'))
-  assert.deepEqual([json.revoked, json.unread], [['codex'], []], 'a refused approval is listed as revoked, not as unread')
+  // The question is waiting, so the run exits 1 (nothing changed); its JSON still says what it would ask.
+  const json = JSON.parse((await update(f, ['--codex-bin', mock.executable, '--json'])).stdout)
+  // A run with no yes starts no Codex (#2195): it lists the one Codex question and nothing as revoked or unread; the revoked answer came after the yes above.
+  assert.deepEqual([json.revoked, json.unread, json.question.trust], [[], [], ['codex']], 'a run that asked Codex nothing puts the Codex question in the list')
 })
 
 test("an update with no Codex program promises no approval, says the approval needs Codex's path, and reads no failure (#1801)", async () => {
@@ -1605,7 +1635,7 @@ test('an update keeps a removed hook group removed and an agent turned off', asy
   assert.equal(JSON.parse(readFileSync(config, 'utf8')).hooks[removed], undefined, 'a second update leaves it removed too')
 })
 
-test('an update keeps a removed Codex hook group removed and reads the approval of the hooks still there', async () => {
+test('an update keeps a removed Codex hook group removed and, after the one Codex question, reads the approval of the hooks still there (#2195)', async () => {
   const f = fixture(['.codex'])
   const mock = mockCodex(f)
   await apply(f, ['codex'])
@@ -1614,8 +1644,10 @@ test('an update keeps a removed Codex hook group removed and reads the approval 
   const removed = Object.keys(readRecord(f, 'codex').groups)[0]
   delete hooks.hooks[removed]
   writeFileSync(config, `${JSON.stringify(hooks, null, 2)}\n`)
-  const output = checked(await update(f, ['--codex-bin', mock.executable]), 'setup --update')
-  assert.equal(output, 'Agent Board is up to date (99.0.0).\n', 'the hooks still there are approved: no question, no line about approval, nothing written')
+  const output = checked(await update(f, ['--codex-bin', mock.executable], { input: 'y\n' }), 'setup --update')
+  assert.match(output, askCodex, output)
+  assert.ok(output.endsWith('Agent Board is up to date (99.0.0).\n'), 'the hooks still there are approved: no line about approval, nothing written')
+  assert.equal(output.includes('Approve the board'), false, output)
   assert.equal(JSON.parse(readFileSync(config, 'utf8')).hooks[removed], undefined, 'the removed hook group stays removed')
   assert.equal(readRecord(f, 'codex').approved, true)
 })

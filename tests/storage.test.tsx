@@ -411,7 +411,7 @@ for (const bytes of [1048575, 1048576]) {
   })
 }
 
-test('the board says when progress.md and the saved records pass their size limits, and keeps every task', async ($, on) => {
+test('a board and saved records past their old size limits say nothing about size, and every task stays', async ($, on) => {
   const source = `## synthetic-project\n### Synthetic task\n> Context: ${'synthetic '.repeat(53_000)}\n- [?] Synthetic step — Publish the synthetic page, OK?\n`
   expect(new TextEncoder().encode(source).length).toBeGreaterThan(512 * 1024)
   const store = `${STORE_DIR}/agent-board_agent-board-0a1b2c3d4e5f.json`
@@ -420,15 +420,13 @@ test('the board says when progress.md and the saved records pass their size limi
   await $.session.start({ cwd: '/work/other-project', surface: 'desktop', isInteractive: true })
   await clock.advance(1)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
-  const details = [EN.progressLarge(Math.round(source.length / 1024), 512), EN.storeLarge('1.2', '1.5')].join(' · ')
-  expect(await ui.find({ type: 'Text', text: EN.boardLarge })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: details })).toBeDefined()
-  // Over the limit, nothing is removed: the question and its task are still there, word for word.
+  expect(await ui.find({ type: 'Text', text: /\b[KM]B\b/ })).toBeUndefined()
+  // Over the old limit, nothing is removed: the question and its task are still there, word for word.
   expect(world.files.get(FILE)).toBe(source)
   await ui.unmount()
 })
 
-test("the pane's size warning is one sentence with one Clean up button that archives what is due", async ($, on) => {
+test("a large board's pane offers one Clean up button that archives what is due", async ($, on) => {
   const now = Date.parse('2026-10-16T12:00:00Z')
   const open = `### Still open\n> Context: ${'synthetic '.repeat(53_000)}\n- [x] Prepared\n- [ ] Next step\n`
   const source = `## synthetic-project\n### Finished task\n- [x] Finished\n- [-] Cancelled\n${open}`
@@ -445,16 +443,10 @@ test("the pane's size warning is one sentence with one Clean up button that arch
   await clock.advance(2000)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
   try {
-    const details = [EN.progressLarge(Math.round((source + block).length / 1024), 512), EN.canArchive(1)].join(' · ')
-    expect(await ui.findAll({ type: 'Text', text: EN.boardLarge })).toHaveLength(1)
+    expect(await ui.find({ type: 'Text', text: /\b[KM]B\b/ })).toBeUndefined()
     expect(await ui.findAll({ type: 'Button', text: EN.cleanUp })).toHaveLength(1)
     expect(await ui.find({ type: 'Button', key: 'clean', text: 'Clean up' })).toBeDefined()
-    const texts = await ui.findAll({ type: 'Text' })
-    const warningAt = texts.findIndex(node => node.text === EN.boardLarge)
-    const detailsAt = texts.findIndex(node => node.text === details)
-    expect(warningAt).toBeGreaterThanOrEqual(0)
-    expect(detailsAt).toBeGreaterThan(warningAt)
-    expect((await ui.find({ type: 'Text', text: details }))?.props).toMatchObject({ color: paletteFor('dark').muted })
+    expect((await ui.find({ type: 'Text', text: EN.canArchive(1) }))?.props).toMatchObject({ color: paletteFor('dark').muted })
     await ui.press({ key: 'clean' })
     expect(await ui.find({ type: 'Text', text: EN.tidyMoved(2) })).toBeDefined()
     const archive = world.files.get('/home/me/.claude/progress-archive-2026-10.md') ?? ''
@@ -463,12 +455,8 @@ test("the pane's size warning is one sentence with one Clean up button that arch
     expect(archive).not.toContain('Still open')
     expect(world.files.get(FILE)).toBe(`## synthetic-project\n${open}`)
     expect(await ui.find({ type: 'Text', text: /can be archived/ })).toBeUndefined()
-    // The next poll drops the moved task's entry from the seen record; the second press starts after it.
-    await clock.advance(2000)
-    const after = Object.fromEntries(world.files)
-    await ui.press({ key: 'clean' })
-    expect(await ui.find({ type: 'Text', text: EN.tidyScheduledNothing })).toBeDefined()
-    expect(Object.fromEntries(world.files)).toEqual(after)
+    // Nothing finished is left, so the offer goes with it, however large the board still is.
+    expect(await ui.find({ type: 'Button', key: 'clean' })).toBeUndefined()
   } finally {
     await ui.unmount()
   }
@@ -484,7 +472,6 @@ test('a small pane offers Clean up for its archive count and keeps the result af
   await clock.advance(1)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
   try {
-    expect(await ui.find({ type: 'Text', text: EN.boardLarge })).toBeUndefined()
     expect(await ui.find({ type: 'Text', text: EN.canArchive(1) })).toBeDefined()
     expect(await ui.findAll({ type: 'Button', key: 'clean' })).toHaveLength(1)
     await ui.press({ key: 'clean' })
@@ -541,7 +528,7 @@ test('Clean up in the pane changes no file when the seen file cannot be read', a
   } finally { await ui.unmount() }
 })
 
-test('Clean up keeps a finished hand-kept task during its upgrade grace and changes no file when no block is due', async ($, on) => {
+test('a finished hand-kept task in its upgrade grace is offered no Clean up and no file changes', async ($, on) => {
   const now = Date.parse('2026-10-16T12:00:00Z')
   const source = `## synthetic-project\n### Finished task\n- [x] Finished\n### Still open\n> Context: ${'synthetic '.repeat(60_000)}\n- [ ] Next step\n`
   // An older release saw it done long ago but did not arm the three-day rule.
@@ -552,14 +539,11 @@ test('Clean up keeps a finished hand-kept task during its upgrade grace and chan
   await clock.advance(1)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
   try {
-    expect(await ui.find({ type: 'Text', text: EN.progressLarge(Math.round(source.length / 1024), 512) })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /can be archived/ })).toBeUndefined()
+    expect(await ui.find({ type: 'Button', key: 'clean' })).toBeUndefined()
     const before = Object.fromEntries(world.files)
-    for (let press = 0; press < 2; press++) {
-      await ui.press({ key: 'clean' })
-      expect(await ui.find({ type: 'Text', text: EN.tidyScheduledNothing })).toBeDefined()
-      expect(Object.fromEntries(world.files)).toEqual(before)
-    }
+    await clock.advance(5000)
+    expect(Object.fromEntries(world.files)).toEqual(before)
     expect(world.files.get(FILE)).toBe(source)
     expect(world.files.get('/home/me/.claude/progress-archive-2026-10.md')).toBeUndefined()
   } finally { await ui.unmount() }
@@ -657,9 +641,6 @@ test("a store cap pass leaves this board's records when only another copy's stor
   await clock.advance(HOUR)
   for (const key of candidates) expect(store[key]).toBeDefined()
   expect(store.storeCapHeld).toBeUndefined()
-  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
-  expect(await ui.find({ type: 'Text', text: EN.storeLarge('1.5', '1.5') })).toBeUndefined()
-  await ui.unmount()
 })
 
 test("the store cap measures this copy's store when two copies are there", async ($, on) => {
@@ -709,7 +690,7 @@ test("the first start after the upgrade waits for the store id to reach the disk
   expect(store.prunedCounts).toEqual({ '2026-10-16': { agent: 2, mirror: 1 } })
 })
 
-test('the store cap and size warning wait when another store file is not JSON', async ($, on) => {
+test('the store cap waits when another store file is not JSON', async ($, on) => {
   const size = 1_600_000
   const world = capWorld(100_000)
   world.isArchiveClockOnly = true
@@ -735,12 +716,9 @@ test('the store cap and size warning wait when another store file is not JSON', 
   for (const key of candidates) expect(store[key]).toBeDefined()
   expect(store.storeCapHeld).toBeUndefined()
   expect(store.prunedCounts).toBeUndefined()
-  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
-  expect(await ui.find({ type: 'Text', text: EN.storeLarge('1.5', '1.5') })).toBeUndefined()
-  await ui.unmount()
 })
 
-test('the store cap and size warning wait when another store file cannot be read', async ($, on) => {
+test('the store cap waits when another store file cannot be read', async ($, on) => {
   const size = 1_600_000
   const world = capWorld(100_000)
   world.isArchiveClockOnly = true
@@ -766,13 +744,10 @@ test('the store cap and size warning wait when another store file cannot be read
   for (const key of candidates) expect(store[key]).toBeDefined()
   expect(store.storeCapHeld).toBeUndefined()
   expect(store.prunedCounts).toBeUndefined()
-  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
-  expect(await ui.find({ type: 'Text', text: EN.storeLarge('1.5', '1.5') })).toBeUndefined()
-  await ui.unmount()
 })
 
 // Distinct file names keep each ownership scenario explicit; session start resets its caches.
-test('the store cap and size warning wait when two store files carry the same store id', async ($, on) => {
+test('the store cap waits when two store files carry the same store id', async ($, on) => {
   const size = 1_600_000
   const world = capWorld(100_000)
   world.isArchiveClockOnly = true
@@ -791,9 +766,6 @@ test('the store cap and size warning wait when two store files carry the same st
   await clock.advance(HOUR)
   for (const key of candidates) expect(store[key]).toBeDefined()
   expect(store.prunedCounts).toBeUndefined()
-  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
-  expect(await ui.find({ type: 'Text', text: EN.storeLarge('1.5', '1.5') })).toBeUndefined()
-  await ui.unmount()
 })
 
 test("a store cap pass ignores this copy's id in another store's record text", async ($, on) => {
@@ -812,7 +784,7 @@ test("a store cap pass ignores this copy's id in another store's record text", a
   expect(store.prunedCounts).toBeUndefined()
 })
 
-test("the store cap and size warning wait when this copy's identified file disappears", async ($, on) => {
+test("the store cap waits when this copy's identified file disappears", async ($, on) => {
   const size = 1_600_000
   const world = capWorld(100_000)
   world.isArchiveClockOnly = true
@@ -838,12 +810,9 @@ test("the store cap and size warning wait when this copy's identified file disap
   for (const key of candidates) expect(store[key]).toBeDefined()
   expect(store.storeCapHeld).toBeUndefined()
   expect(store.prunedCounts).toBeUndefined()
-  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
-  expect(await ui.find({ type: 'Text', text: EN.storeLarge('1.5', '1.5') })).toBeUndefined()
-  await ui.unmount()
 })
 
-test("the store cap and size warning wait when identification fails and this copy's file disappears", async ($, on) => {
+test("the store cap waits when identification fails and this copy's file disappears", async ($, on) => {
   const size = 1_600_000
   const world = capWorld(100_000)
   world.isArchiveClockOnly = true
@@ -872,9 +841,6 @@ test("the store cap and size warning wait when identification fails and this cop
   for (const key of candidates) expect(store[key]).toBeDefined()
   expect(store.storeCapHeld).toBeUndefined()
   expect(store.prunedCounts).toBeUndefined()
-  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
-  expect(await ui.find({ type: 'Text', text: EN.storeLarge('1.5', '1.5') })).toBeUndefined()
-  await ui.unmount()
 })
 
 test('a remaining store file is checked as soon as it grows after the identified file leaves', async ($, on) => {
@@ -913,12 +879,9 @@ test('a remaining store file is checked as soon as it grows after the identified
   for (const key of candidates) expect(store[key]).toBeDefined()
   expect(store.storeCapHeld).toBeUndefined()
   expect(store.prunedCounts).toBeUndefined()
-  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
-  expect(await ui.find({ type: 'Text', text: EN.storeLarge('1.5', '1.5') })).toBeUndefined()
-  await ui.unmount()
 })
 
-test("the store cap and size warning wait when another copy's file comes back alone after a listing with no store file", async ($, on) => {
+test("the store cap waits when another copy's file comes back alone after a listing with no store file", async ($, on) => {
   const size = 1_600_000
   const world = capWorld(100_000)
   world.isArchiveClockOnly = true
@@ -951,9 +914,6 @@ test("the store cap and size warning wait when another copy's file comes back al
   for (const key of candidates) expect(store[key]).toBeDefined()
   expect(store.storeCapHeld).toBeUndefined()
   expect(store.prunedCounts).toBeUndefined()
-  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
-  expect(await ui.find({ type: 'Text', text: EN.storeLarge('1.5', '1.5') })).toBeUndefined()
-  await ui.unmount()
 })
 
 test('a failed store listing keeps the identified file for the next pass', async ($, on) => {
@@ -996,9 +956,6 @@ test('a failed store listing keeps the identified file for the next pass', async
   for (const key of candidates) expect(store[key]).toBeDefined()
   expect(store.storeCapHeld).toBeUndefined()
   expect(store.prunedCounts).toBeUndefined()
-  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
-  expect(await ui.find({ type: 'Text', text: EN.storeLarge('1.5', '1.5') })).toBeUndefined()
-  await ui.unmount()
 })
 
 test('a new session caps its lone store file after another session identified a different file', async ($, on) => {
@@ -1075,13 +1032,12 @@ test('a store that stays over 1572864 bytes keeps the records of blocks on the b
   const world = capWorld(5_000_000)
   await capStart($, on, world)
   const store = world.store ?? {}
-  // Everything the cap may take is gone and the store is still over, so it keeps warning.
+  // Everything the cap may take is gone and the store is still over: the pane says what it cleared, nothing about size.
   for (const key of [OLD_MIRROR, 'agent:0d0d0d02', 'agent:0d0d0d03', 'agent:0d0d0d04']) expect(store[key]).toBeUndefined()
   for (const key of ['agent:0b0b0b01', OPEN_MIRROR, 'agent:0d0d0d05']) expect(store[key]).toBeDefined()
   expect(store.prunedCounts).toEqual({ '2026-10-16': { agent: 3, mirror: 1 } })
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
-  expect(await ui.find({ type: 'Text', text: EN.storeLarge('4.8', '1.5') })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: EN.boardLarge })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /\b[KM]B\b/ })).toBeUndefined()
   expect(await ui.find({ type: 'Text', text: 'Cleared 3 old agent records and 1 old session task list in the last 7 days' })).toBeDefined()
   await ui.unmount()
 })

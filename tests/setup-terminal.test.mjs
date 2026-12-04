@@ -11,7 +11,7 @@ test('terminal setup accepts one yes for files, Codex and Hermes trust, and both
   const result = f.invoke(['--agent', 'codex,hermes', '--lang', 'en'], 'yes\n')
   succeeded(result)
   assert.equal(result.stdout.split('Set these up? [Y/n]').length - 1, 1)
-  assert.match(result.stdout, /This will:[\s\S]*Approve the board's hooks in Codex[\s\S]*Approve the board's hooks in Hermes Agent[\s\S]*Install the Claude Code plugin/)
+  assert.match(result.stdout, /This will:[\s\S]*Ask Codex at .* whether it still trusts the board's hooks, and approve them if not[\s\S]*Approve the board's hooks in Hermes Agent[\s\S]*Install the Claude Code plugin/)
   assert.match(result.stdout, /Codex files: done\./)
   assert.match(result.stdout, /Hermes Agent files: done\./)
   assertTrusted(f)
@@ -172,14 +172,18 @@ test('JSON setup ignores the terminal test seam and applies files without trust 
   }
 }))
 
-test('an unchanged terminal setup asks nothing and repeats no approval or installation that already succeeded', () => terminal(f => {
+test('an unchanged terminal setup asks only the one Codex question and repeats no approval or installation that already succeeded (#2195)', () => terminal(f => {
   const args = ['--agent', 'codex,hermes', '--lang', 'en']
   succeeded(f.invoke(args, 'y\n'))
   assertTrusted(f)
   f.commands.clear()
   const result = f.invoke(args, 'y\n')
   succeeded(result)
-  assert.doesNotMatch(result.stdout, /Set these up\?|Approve the board's hooks|Install the Claude Code plugin|failed/)
+  // Codex's trust is not known before the yes (#2195), so the one question left is whether it still trusts the hooks.
+  assert.equal(result.stdout.split('Set these up? [Y/n]').length - 1, 1)
+  assert.match(result.stdout, /Ask Codex at .* whether it still trusts the board's hooks, and approve them if not/)
+  assert.match(result.stdout, /Codex: the board's hooks are still trusted\./)
+  assert.doesNotMatch(result.stdout, /Approve the board's hooks|Install the Claude Code plugin|failed/)
   assert.equal(f.commands.calls().some(call => call.method === 'config/batchWrite'), false)
   assert.deepEqual(claudeCalls(f), [])
 }))
