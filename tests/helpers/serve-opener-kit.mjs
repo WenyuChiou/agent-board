@@ -58,7 +58,7 @@ export const STAND_IN_BOARD = {
   // The launcher says no: no window.
   refuses: 'done(false)',
 }
-export const standInBoard = (root, board, { isOlderPage = false } = {}) => {
+export const standInBoard = (root, board, { isOlderPage = false, isBefore2141 = false } = {}) => {
   const progress = join(root, 'progress.md')
   const script = join(root, 'agent-board.mjs')
   const log = join(root, 'launches.jsonl')
@@ -74,6 +74,16 @@ export const standInBoard = (root, board, { isOlderPage = false } = {}) => {
     const route = 'url.pathname === "/api/open-link"'
     assert.equal(text.split(route).length - 1, 1, 'locates the one-use link route')
     text = text.replace(route, () => 'url.pathname === "/api/open-link-not-in-this-release"')
+  }
+  if (isBefore2141) {
+    // A board from after one-use links but before #2141: its ping has no pageHeardAgo (only pageAgo, a page in sight
+    // within 10 s), and it has no /api/front route.
+    const heard = 'pageHeardAgo: pageHeardAgo(Date.now()), '
+    assert.equal(text.split(heard).length - 1, 1, 'locates pageHeardAgo in the ping answer')
+    text = text.replace(heard, () => '')
+    const front = 'url.pathname === "/api/front"'
+    assert.equal(text.split(front).length - 1, 1, 'locates the /api/front route')
+    text = text.replace(front, () => 'url.pathname === "/api/front-not-in-this-release"')
   }
   assert.ok(text.includes('var isNoWindowHere = () => false;') && !text.includes('openInBrowser = (target, done, asApp = false)'), 'the stand-ins replaced the real launchers')
   writeFileSync(script, `globalThis.AGENT_BOARD = ${JSON.stringify({ path: progress, lang: 'en' })}\n${text}`)

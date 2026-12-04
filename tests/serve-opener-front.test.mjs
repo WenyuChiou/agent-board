@@ -182,8 +182,8 @@ const expectFront = async (held, front, count) => {
 }
 
 // A board started with no window (`--no-open`), and a stand-in page of it.
-const boardWithPage = async (root, env, id, mode = 'opens') => {
-  const board = standInBoard(root, mode)
+const boardWithPage = async (root, env, id, mode = 'opens', kit = {}) => {
+  const board = standInBoard(root, mode, kit)
   const started = await runAsking(board.script, ['--html', '--no-open'], env)
   assert.equal(started.status, 0, started.stderr)
   const address = addressOf(root)
@@ -363,6 +363,41 @@ test('a page that stopped asking 150 s ago no longer counts as open', async () =
   }
 })
 
+test('a board from before #2141 keeps its 10 second rule: only a page in sight within it counts as open', async () => {
+  // The board answers pageAgo and no pageHeardAgo, and has one-use links but no /api/front.
+  const root = mkdtempSync(join(tmpdir(), 'board-before-2141-'))
+  const front = frontStandIn(root)
+  // 1 s stands for 10 s. Waits below are lower bounds only.
+  const env = isolatedEnv(root, { ...front.env, AGENT_BOARD_PAGE_OPEN_MS: '1000' })
+  const { board, page } = await boardWithPage(root, env, 'page-before-2141', 'opens', { isBefore2141: true })
+  try {
+    // A hidden page that still asks is not open on that board, whose rule counts only a page in sight: one window.
+    const hidden = await page.hold(false)
+    const unseen = await runAsking(board.script, ['--html'], env)
+    await hidden.stop()
+    assert.equal(unseen.status, 0, unseen.stderr)
+    assert.equal(unseen.stdout.trim(), EN.boardPageWindowOpened)
+    assert.deepEqual(board.launches().map(one => one.who), ['board'], 'one launch for the hidden page')
+    // Inside the limit: a page in sight counts as open; no window, the already-open link, nothing brought forward.
+    const inSight = await page.hold(true)
+    const open = await runAsking(board.script, ['--html'], env)
+    await inSight.stop()
+    assert.equal(open.status, 0, open.stderr)
+    const { link } = readPrintedLink(open, { wordings: [EN.boardPageAlreadyOpenLink] })
+    assert.equal(open.stdout.trim(), EN.boardPageAlreadyOpenLink(link))
+    assert.deepEqual(board.launches().map(one => one.who), ['board'], 'no window for the page in sight')
+    assert.deepEqual(front.marks(), [], 'that board hands no mark')
+    // Past the limit: the same page, silent since, no longer counts; the board opens a window again.
+    await pause(1500)
+    const past = await runAsking(board.script, ['--html'], env)
+    assert.equal(past.status, 0, past.stderr)
+    assert.equal(past.stdout.trim(), EN.boardPageWindowOpened)
+    assert.deepEqual(board.launches().map(one => one.who), ['board', 'board'], 'a second launch past the limit')
+  } finally {
+    await stopAsking(root, board.script, env)
+  }
+})
+
 test('a page that cannot be brought forward gets a link, not a second window', async () => {
   const frontWindowScript = needs('frontWindowScript')
   const watchStartLaunch = needs('watchStartLaunch')
@@ -536,6 +571,73 @@ test('a second run during a launch starts no second window', async () => {
     assert.deepEqual(board.launches().map(one => one.who), ['board'])
   } finally {
     await stopAsking(cliRoot, board.script, env)
+  }
+})
+
+test('an overlapping open request that fails does not end a launch still under way', async () => {
+  // codex_748's edge on a7d821ab: a request that does not ask to skip (another caller) starts its own
+  // launcher while the first is unanswered; when that one says no, the first is still under way.
+  const root = mkdtempSync(join(tmpdir(), 'board-launch-overlap-'))
+  const progress = join(root, 'progress.md')
+  writeFileSync(progress, '# Progress\n## Demo\n### Synthetic task\n- [ ] Task 1\n')
+  const folder = join(root, 'runtime')
+  mkdirSync(folder, { recursive: true, mode: 0o700 })
+  const messages = join(root, 'messages')
+  mkdirSync(messages)
+  const opened = []
+  const answers = []
+  let stopped
+  const isStopped = new Promise(done => { stopped = done })
+  let call = null
+  try {
+    const address = await new Promise((resolve, reject) => {
+      startServer({
+        port: 0, messagesDirectory: messages, routes: [], s: EN, ping: {}, addressFile: join(folder, 'board.json'),
+        view: () => buildView(parseProgress(readFileSync(progress, 'utf8')), [], null, Date.now(), 0, {}, EN),
+        pending: () => [], act: () => '', tidy: () => '', clean: () => '', sweep: () => {}, sweepMs: 60_000,
+        paste: () => ({ isAdded: false, note: '' }), failure: () => null, idleMs: 0,
+        openRedeemMs: 20, openingMs: 5_000,
+        // Each launcher's result is the next the test gives; no window loads its link.
+        open: url => { opened.push(url); return new Promise(done => answers.push(done)) },
+        onReady: url => { resolve(url); return true },
+        onListenError: reject,
+        onStop: () => { stopped(); reject(new Error('stopped before ready')) },
+      })
+    })
+    const origin = `http://127.0.0.1:${new URL(address).port}`
+    const token = new URL(address).searchParams.get('t')
+    call = async (path, body) => {
+      const response = await fetch(new URL(path, origin), { method: 'POST', headers: { 'x-board-token': token, 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(5000) })
+      const text = await response.text()
+      return { status: response.status, body: text === '' ? {} : JSON.parse(text) }
+    }
+    const ask = { asApp: true, waitRedeem: true, skipIfLaunching: true }
+    // The command's launch, unanswered.
+    const first = call('/api/open', ask)
+    for (let tries = 0; opened.length === 0 && tries < 100; tries++) await pause(20)
+    assert.equal(opened.length, 1)
+    // Another caller's request, which does not ask to skip, starts its own launcher, and it says no.
+    const other = call('/api/open', { asApp: true })
+    for (let tries = 0; opened.length === 1 && tries < 100; tries++) await pause(20)
+    assert.equal(opened.length, 2)
+    answers[1]('failed')
+    assert.equal((await other).body.isOpen, false)
+    // The first launch is still under way: the next command starts no third launcher.
+    const during = call('/api/open', ask)
+    // A third launcher, if one starts, shows up here; it is answered so the request ends either way.
+    for (let tries = 0; opened.length === 2 && tries < 10; tries++) await pause(20)
+    const launchers = opened.length
+    answers.slice(2).forEach(done => done('failed'))
+    assert.equal(launchers, 2, 'no launcher while the first is unanswered')
+    assert.deepEqual((await during).body, { isOpen: true, hasTried: true, isRedeemed: false }, 'the first launch still reads as under way')
+    answers[0]('failed')
+    assert.equal((await first).body.isOpen, false)
+  } finally {
+    if (call !== null) {
+      await call('/api/close', {}).catch(() => undefined)
+      await isStopped
+    }
+    rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 })
   }
 })
 
