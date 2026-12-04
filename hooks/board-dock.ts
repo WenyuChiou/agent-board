@@ -227,6 +227,20 @@ export const launchInOrder = (steps: ReadonlyArray<(settle: (result: LaunchResul
 const UNKNOWN_EXIT = 3
 export const exitResult = (code: number | null): LaunchResult => code === 0 ? 'started' : code === UNKNOWN_EXIT ? 'unknown' : 'failed'
 
+// Brings the board's own window forward, on Windows (#2141): the board has put `mark` into its
+// page's title, so the window is that board's and no other's (every board's window says Agent
+// Board). Looks through the top-level windows for up to waitMs, restores the one found if it is
+// minimized and asks Windows to put it in front. Exit 0: found; 1: no window holds the mark.
+// It compiles nothing (#1440).
+export const frontWindowScript = (mark: string, waitMs: number): string => [
+  WINDOWS_PS_PRELUDE,
+  `$tb=[AppDomain]::CurrentDomain.DefineDynamicAssembly([Reflection.AssemblyName]::new('BF'),[Reflection.Emit.AssemblyBuilderAccess]::Run).DefineDynamicModule('M').DefineType('F','Public, Abstract, Sealed')`,
+  `foreach($sp in @(@('FindWindowExW',[IntPtr],@([IntPtr],[IntPtr],[string],[string])),@('GetWindowTextW',[int],@([IntPtr],[Text.StringBuilder],[int])),@('IsIconic',[bool],@([IntPtr])),@('ShowWindowAsync',[bool],@([IntPtr],[int])),@('SetForegroundWindow',[bool],@([IntPtr])))){$tb.DefinePInvokeMethod($sp[0],'user32.dll','Public, Static, PinvokeImpl',[Reflection.CallingConventions]::Standard,$sp[1],$sp[2],[Runtime.InteropServices.CallingConvention]::Winapi,[Runtime.InteropServices.CharSet]::Unicode).SetImplementationFlags([Reflection.MethodImplAttributes]::PreserveSig)}`,
+  `$f=$tb.CreateType();$m=${psSingleQuote(mark)};$sb=[Text.StringBuilder]::new(512);$nl=[NullString]::Value;$end=[DateTime]::UtcNow.AddMilliseconds(${Math.round(waitMs)})`,
+  `do{$h=[IntPtr]::Zero;while(($h=$f::FindWindowExW([IntPtr]::Zero,$h,$nl,$nl)) -ne [IntPtr]::Zero){$null=$sb.Clear();$null=$f::GetWindowTextW($h,$sb,512);if($sb.ToString().Contains($m)){if($f::IsIconic($h)){$null=$f::ShowWindowAsync($h,9)};$null=$f::SetForegroundWindow($h);exit 0}};[Threading.Thread]::Sleep(100)}while([DateTime]::UtcNow -lt $end)`,
+  'exit 1',
+].join('\n')
+
 // The probe's one line: the foreground window's monitor work area, then every monitor's, each as
 // x,y,width,height, e.g. `0,0,2560,1392|0,0,2560,1392;-1920,0,1920,1040`. Null when it does not read.
 export const probeOf = (line: string): { foreground: Rect | null; works: Rect[] } | null => {
