@@ -109,17 +109,22 @@ test('a helper that exits on every start makes the read read as cannot be read a
 
 // The reader's own starts are counted, not the stand-in's `start` lines: a replacement that boots slower than the 200 ms limit is
 // stopped before it can write its line, and on Windows a stop ends it at once (#2234).
-test('a helper that does not answer within the limit is stopped and replaced, and that read reads as cannot be read', () => {
-  let started = 0
-  const start = (...given) => { started += 1; return spawn(...given) }
-  return withReader('never', async ({ reader, starts }) => {
-    const asked = performance.now()
-    await assert.rejects(reader.read())
-    assert.ok(performance.now() - asked < 1500, 'the read gave up at its limit')
-    assert.ok(await gone(starts()[0]), 'the helper that did not answer was stopped')
-    await assert.rejects(reader.read())
-    assert.equal(started, 2, 'one replacement was started')
-  }, { limitMs: 200, start })
+test('a helper that does not answer within the limit is stopped and replaced, and that read reads as cannot be read', async () => {
+  const children = []
+  const start = (...given) => { const child = spawn(...given); children.push(child); return child }
+  try {
+    await withReader('never', async ({ reader, starts }) => {
+      const asked = performance.now()
+      await assert.rejects(reader.read())
+      assert.ok(performance.now() - asked < 1500, 'the read gave up at its limit')
+      assert.ok(await gone(starts()[0]), 'the helper that did not answer was stopped')
+      await assert.rejects(reader.read())
+      assert.equal(children.length, 2, 'one replacement was started')
+    }, { limitMs: 200, start })
+  } finally {
+    for (const child of children) { try { child.kill('SIGKILL') } catch { /* Already gone. */ } }
+    for (const child of children) { if (child.pid !== undefined) await gone(child.pid) }
+  }
 })
 
 test('an answer a stopped helper writes late is not taken as the next read\'s answer', () => withReader('late', async ({ reader, starts }) => {
