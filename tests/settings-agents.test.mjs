@@ -225,7 +225,7 @@ test('Settings keeps every agent when the Codex doctor itself throws', { timeout
     const result = await board.call('GET', '/api/agents')
     assert.equal(result.status, 200, result.text)
     assert.deepEqual(result.json().rows.map(row => row.agent), setupAgents)
-    assert.equal(result.json().rows.find(row => row.agent === 'codex').state, EN.settingsAgentStart)
+    assert.equal(result.json().rows.find(row => row.agent === 'codex').state, EN.localSummary.trustUnknown)
   } finally { await board.close() }
 })
 

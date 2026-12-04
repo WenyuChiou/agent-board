@@ -495,6 +495,13 @@ test('an older plugin copy is told to update the plugin, and an older independen
   success(plugin)
   assert.equal(plugin.stderr, `agent-board ${manifest.version}: the board script at ${script} is from 0.0.1; the Claude Code plugin wrote it. To update it, update the agent-board plugin in Claude Code, then run /progress connect.\n`)
   assert.equal(plugin.stderr.includes('setup'), false)
+  const doctor = f.run(pkg, ['doctor', '--json', '--lang', 'zh-TW'])
+  assert.equal(doctor.status, 2, doctor.stderr)
+  assert.equal(doctor.stderr, '')
+  assert.deepEqual(JSON.parse(doctor.stdout), { checks: [{
+    check: 'script', status: 'unavailable', code: 'CHECK_UNAVAILABLE',
+    detail: '安裝的看板程式比這個套件舊', breaks: '無法執行診斷', fix: 'agent-board setup --update',
+  }] })
   const root = join(f.home, 'data dir')
   save(join(root, 'install-cursor.json'), '{}')
   save(join(root, 'install-codex.json'), '{}')
