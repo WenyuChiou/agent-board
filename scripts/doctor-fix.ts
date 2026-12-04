@@ -17,7 +17,14 @@ const repairState = (c: Context, { code, file }: RepairTarget): Result | null =>
   try {
     if (code === 'TEMP_LEFTOVER') {
       const stamp = c.fs.mtime(file)
-      return stamp === null ? 'gone' : Date.now() - stamp < LOCAL_LOCK_STALE_MS ? 'fresh' : null
+      if (stamp === null) return 'gone'
+      const pid = Number(/\.(\d+)(?:[.-][a-z0-9-]+\.tmp|\.[a-z0-9]+\.board-tmp|\.tmp)$/i.exec(basename(file))?.[1])
+      if (pid > 0 && pid <= 2 ** 31 - 1) {
+        const owner = c.owner(pid)
+        if (owner === 'alive') return 'inUse'
+        if (owner === 'unknown') return 'unavailable'
+      }
+      return Date.now() - stamp < LOCAL_LOCK_STALE_MS ? 'fresh' : null
     }
     const state = lockState({ ...c, now: Date.now() }, file, code === 'SETTINGS_LOCK_STALE')
     if (!state.exists) return 'gone'
@@ -87,28 +94,29 @@ const causeOf = ({ words: { doctor: { repair: r } } }: Context, error: unknown):
 
 const writeProbe = (c: Context, test?: DoctorTest): Probe => {
   const lock = sharedLock(c.progress)
-  try {
-    test?.('probe', lock)
-    withLocalLock(lock, () => {
-      const file = `${c.progress}.${randomUUID()}.board-tmp`
-      const fd = openSync(file, 'wx', 0o600)
-      try {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      test?.('probe', lock)
+      withLocalLock(lock, () => {
+        const file = `${c.progress}.${randomUUID()}.board-tmp`
+        const fd = openSync(file, 'wx', 0o600)
         try {
-          test?.('probe-write', file)
-          writeFileSync(fd, 'Agent Board\n')
-        } finally { closeSync(fd) }
-      } finally { unlinkSync(file) }
-    }, { waitMs: 0, isRecoveryDisabled: true })
-    return { status: 'passed' }
-  } catch (error) {
-    if (error instanceof Error && error.message === 'LOCK_BUSY') {
+          try {
+            test?.('probe-write', file)
+            writeFileSync(fd, 'Agent Board\n')
+          } finally { closeSync(fd) }
+        } finally { unlinkSync(file) }
+      }, { waitMs: 0, isRecoveryDisabled: true })
+      return { status: 'passed' }
+    } catch (error) {
+      if (!(error instanceof Error) || error.message !== 'LOCK_BUSY') return { status: 'failed', code: 'PROBE_FAILED', cause: causeOf(c, error) }
       try {
         const state = lockState(c, lock)
-        if (state.exists && state.owner === 'alive') return { status: 'inUse' }
         if (state.exists && state.owner === 'unknown') return { status: 'unavailable' }
+        if (state.exists && state.owner === 'dead') return { status: 'failed', code: 'PROBE_FAILED', cause: causeOf(c, error) }
+        if (state.exists || attempt === 3) return { status: 'inUse' }
       } catch { return { status: 'unavailable' } }
     }
-    return { status: 'failed', code: 'PROBE_FAILED', cause: causeOf(c, error) }
   }
 }
 

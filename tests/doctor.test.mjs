@@ -446,6 +446,48 @@ test('--fix does not move a lock taken by a live owner after the move', t => {
   assert.deepEqual(asideBytes(f.lock), [Buffer.alloc(92)])
 })
 
+test('a lock released between the busy probe and the re-read does not fail the probe', t => {
+  const f = fixture(t, {
+    testEnv: { AGENT_BOARD_TEST_PID: String(process.pid) },
+    testSource: `
+      import testFs from 'node:fs'
+      import { syncBuiltinESMExports } from 'node:module'
+      let isFirstProbe = true
+      globalThis.agentBoardDoctorTest = (stage, file) => {
+        if (stage !== 'probe' || !isFirstProbe) return
+        isFirstProbe = false
+        testFs.writeFileSync(file, ${JSON.stringify(owner(process.pid))})
+        const lstat = testFs.lstatSync
+        testFs.lstatSync = (path, ...args) => {
+          if (path === file) {
+            testFs.lstatSync = lstat
+            syncBuiltinESMExports()
+            testFs.unlinkSync(file)
+          }
+          return lstat(path, ...args)
+        }
+        syncBuiltinESMExports()
+      }
+    `,
+  })
+  expired(f.lock, Buffer.alloc(92))
+  const result = f.doctor('--fix', '--json')
+  assert.equal(JSON.parse(result.stdout).probe.status, 'passed')
+  fixJson(result, 0)
+  assert.equal(existsSync(f.lock), false)
+})
+
+test("a dead owner's lock found by the probe fails it", t => {
+  const deadOwner = owner(2 ** 31 - 1)
+  const f = fixFixture(t, `if (stage === 'probe') testWrite(file, ${JSON.stringify(deadOwner)})`)
+  expired(f.lock, Buffer.alloc(92))
+  const result = f.doctor('--fix', '--json')
+  const probe = JSON.parse(result.stdout).probe
+  assert.equal(probe.status, 'failed')
+  assert.equal(probe.code, 'PROBE_FAILED')
+  fixJson(result, 1)
+})
+
 test('two --fix runs at once leave one aside file and both exit 0', { timeout: 15_000 }, async t => {
   const f = fixFixture(t, `if (stage === 'planned') return new Promise(resolve => {
     process.once('message', resolve)
@@ -621,6 +663,31 @@ test('--fix moves old temp leftovers aside and leaves a fresh one', t => {
     assert.equal(existsSync(file), false)
   }
   assert.equal(readFileSync(fresh, 'utf8'), 'in flight')
+})
+
+test('--fix leaves a temp file whose writer is alive, whatever its age', t => {
+  const f = fixture(t)
+  const live = `${f.progress}.${process.pid}-00000000-0000-4000-8000-000000000000.tmp`
+  const dead = `${f.progress}.${2 ** 31 - 1}.aaa.board-tmp`
+  expired(live, 'live writer')
+  expired(dead, 'crashed writer')
+  const result = f.doctor('--fix', '--json')
+  assert.deepEqual(JSON.parse(result.stdout).repairs.results.map(entry => entry.status).sort(), ['inUse', 'moved'])
+  assert.equal(readFileSync(live, 'utf8'), 'live writer')
+  assert.deepEqual(asides(live), [])
+  assert.equal(existsSync(dead), false)
+  assert.deepEqual(asideBytes(dead), [Buffer.from('crashed writer')])
+})
+
+test('--fix does not move a temp file whose writer cannot be checked', t => {
+  const f = fixFixture(t, "if (stage === 'owner') return 'unknown'")
+  const temp = join(f.data, `hook-errors.log.${process.pid}.tmp`)
+  expired(temp, 'writer unavailable')
+  const result = f.doctor('--fix', '--json')
+  assert.equal(JSON.parse(result.stdout).repairs.results[0].status, 'unavailable')
+  fixJson(result, 2)
+  assert.equal(readFileSync(temp, 'utf8'), 'writer unavailable')
+  assert.deepEqual(asides(temp), [])
 })
 
 test('--fix reports a torn progress.md and leaves it unchanged', t => {
