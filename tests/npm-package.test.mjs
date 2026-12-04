@@ -485,6 +485,19 @@ test("the Claude plugin's copy of this exact build runs with no note", () => fix
   assert.equal(result.stderr, '')
 }))
 
+test('a released board with doctor support runs under a newer launcher', () => fixture(f => {
+  const pkg = packed(f)
+  save(join(pkg, 'package.json'), JSON.stringify({ ...manifest, version: '0.26.1' }))
+  const script = join(f.env.CLAUDE_CONFIG_DIR, 'agent-board.mjs')
+  const text = `globalThis.AGENT_BOARD = ${JSON.stringify({ path: join(dirname(script), 'progress.md'), lang: 'en' })}\n` +
+    "process.stdout.write(JSON.stringify({ doctor: process.argv.includes('--doctor'), launcher: process.env.AGENT_BOARD_PACKAGE_VERSION }))\n"
+  save(script, text)
+  save(join(pkg, 'hooks/released.ts'), `export const RELEASED = [{ version: '0.26.0', board: ['${bodyHash(text)}'] }]\n`)
+  const result = f.run(pkg, ['doctor', '--json'])
+  success(result)
+  assert.deepEqual(JSON.parse(result.stdout), { doctor: true, launcher: '0.26.1' })
+}))
+
 test('an older plugin copy is told to update the plugin, and an older independent install is told to preview setup', () => fixture(f => {
   const pkg = packed(f)
   const script = join(f.env.CLAUDE_CONFIG_DIR, 'agent-board.mjs')

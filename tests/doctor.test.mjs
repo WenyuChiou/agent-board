@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmdirSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { spawn, spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmdirSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { once } from 'node:events'
 import { registerHooks } from 'node:module'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, sep } from 'node:path'
+import { createInterface } from 'node:readline'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { BOARD_SCRIPT } from '../hooks/board-script.ts'
-import { setupPrograms } from './helpers/setup-programs.mjs'
 import { heavyProgress } from './kit/heavy-progress.mjs'
 
 const bin = fileURLToPath(new URL('../bin/agent-board.mjs', import.meta.url))
@@ -37,10 +38,18 @@ const fixture = (t, { timeout = 4000, testEnv = {} } = {}) => {
   mkdirSync(codex)
   writeFileSync(progress, '## synthetic\n')
   writeFileSync(script, `globalThis.AGENT_BOARD = ${JSON.stringify({ path: progress, codexRoot: data, lang: 'en' })}\n${BOARD_SCRIPT}`)
-  const env = { SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR, PATH: '', HOME: home, USERPROFILE: home,
+  const env = { SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR, PATH: '', HOME: home, USERPROFILE: home, TEMP: home, TMP: home,
     CODEX_HOME: codex, CLAUDE_CONFIG_DIR: join(home, '.claude'), LANG: 'en', ...testEnv }
   const cli = (args, entry = script, nodeArgs = []) => spawnSync(process.execPath, [...nodeArgs, entry, ...args], { cwd: home, env, encoding: 'utf8', timeout, windowsHide: true })
-  return { home, data, progress, lock, cli, codex, script, doctor: (...args) => cli(['--doctor', ...args]) }
+  return { home, data, progress, lock, cli, codex, script, env, doctor: (...args) => cli(['--doctor', ...args]) }
+}
+
+const installAgent = (f, agent) => {
+  const bootstrap = join(f.home, 'setup.mjs')
+  writeFileSync(bootstrap, readFileSync(f.script))
+  unlinkSync(f.script)
+  const result = f.cli(['--codex-setup', '--agent', agent, '--json', '--apply'], bootstrap)
+  assert.equal(result.status, 0, result.error?.message ?? result.stderr)
 }
 
 const expired = (path, contents) => {
@@ -49,7 +58,7 @@ const expired = (path, contents) => {
 }
 const owner = pid => JSON.stringify({ version: 1, pid, token })
 const readChecks = (result, code) => {
-  assert.equal(result.status, code, result.stderr)
+  assert.equal(result.status, code, result.error?.message ?? result.stderr)
   assert.equal(result.stderr, '')
   const { checks } = JSON.parse(result.stdout)
   assert.ok(Array.isArray(checks) && checks.length > 0, 'doctor emitted check data')
@@ -87,8 +96,7 @@ test("a live owner's lock is never reported stuck", t => {
 
 test('plain output is 12 lines or less', t => {
   const f = fixture(t)
-  writeFileSync(join(f.codex, 'config.toml'), '# synthetic configuration\n')
-  for (const agent of agents) writeFileSync(join(f.data, `install-${agent}.json`), JSON.stringify({ files: {} }))
+  writeFileSync(f.progress, heavyProgress('huge'))
   writeFileSync(join(f.data, 'hook-errors.log'), agents.map(agent => `${updated} ${agent} REPORTER_FAILED LOCK_BUSY\n`).join(''))
   expired(f.lock, Buffer.alloc(92))
   const at = performance.now()
@@ -96,10 +104,9 @@ test('plain output is 12 lines or less', t => {
   assert.ok(performance.now() - at <= 3000)
   assert.equal(result.status, 1, result.stderr)
   const lines = result.stdout.trim().split(/\r?\n/)
-  assert.ok(lines.length <= 12 && lines.every(line => /^(OK |.+ — .+ — .+)/u.test(line)))
-  assert.match(result.stdout, /not checked yet \(#1823\)/)
+  assert.ok(lines.length <= 12 && lines.every(line => /^(OK |Claude run markers \(not checked\)$|.+ — .+ — .+)/u.test(line)))
   const checks = readChecks(f.doctor('--json'), 1)
-  assert.deepEqual(checks.filter(check => check.lastHookRun !== undefined).map(check => check.agent).sort(), agents.slice().sort())
+  assert.deepEqual(checks.filter(check => check.check === 'hooks' && check.agent !== undefined).map(check => check.agent).sort(), agents.slice().sort())
 })
 
 test('doctor --json on huge is 2,000 ms or less', t => {
@@ -111,7 +118,6 @@ test('doctor --json on huge is 2,000 ms or less', t => {
   t.diagnostic(`huge doctor --json: ${ms} ms`)
   readChecks(result, 0)
   assert.ok(ms <= 2000, `doctor took ${ms} ms`)
-
 })
 
 test('output holds no home path, token or session id', t => {
@@ -151,80 +157,165 @@ test('a crashed recovery gate whose owner is dead is named', t => {
   writeFileSync(gate, owner(2 ** 31 - 1))
   assert.ok(readChecks(f.doctor('--json'), 1).some(check => check.code === 'RECOVERY_GATE_STUCK'))
   assert.equal(readFileSync(gate, 'utf8'), owner(2 ** 31 - 1))
+  expired(gate, '')
+  assert.ok(readChecks(f.doctor('--json'), 1).some(check => check.code === 'RECOVERY_GATE_STUCK' && check.owner === 'unreadable'))
+  assert.equal(readFileSync(gate, 'utf8'), '')
 })
 
-test('a failed trust check reads unknown and is not cached', async t => {
+test('a failed trust check reads unknown and is not cached', async () => {
+  const [{ diagnose, doctorOutput }, { EN }] = await loadSources('../scripts/doctor.ts', '../hooks/strings-en.ts')
+  const ctx = {
+    home: '/synthetic', data: '/synthetic', progress: '/synthetic/progress.md', claude: '/synthetic/.claude', now: Date.now(),
+    words: EN, owner: () => 'alive', connected: () => [], setup: async () => ({ installed: true }), trustMs: 10,
+    fs: { read: file => file.endsWith('install-codex.json') ? '{"files":{}}' : null, mtime: () => null, list: () => [] },
+    versions: { script: '0.26.0' }, server: async () => ({ state: 'absent' }),
+  }
+  let read = 0
+  const failedReads = [() => { throw new Error('synthetic read failure') }, () => new Promise(() => {})]
+  for (const failure of failedReads) {
+    const checks = await diagnose({ ...ctx, trust: () => { read++; return failure() } })
+    assert.ok(checks.some(check => check.agent === 'codex' && check.trust === 'unknown' && check.code === 'CHECK_UNAVAILABLE'))
+    assert.equal(doctorOutput(checks, EN, false).status, 2)
+  }
+  const checks = await diagnose({ ...ctx, trust: async () => { read++; return true } })
+  assert.ok(checks.some(check => check.agent === 'codex' && check.trust === 'trusted' && check.status === 'ok'))
+  assert.equal(read, 3)
+})
+
+test('doctor reports a removed reporter hook from the setup preview', t => {
+  const f = fixture(t, { timeout: 15_000 })
+  installAgent(f, 'cursor')
+  const hooks = join(f.home, '.cursor', 'hooks.json')
+  assert.ok(readChecks(f.doctor('--json'), 0).some(check => check.agent === 'cursor' && check.installed && check.status === 'ok'))
+  unlinkSync(hooks)
+  assert.ok(readChecks(f.doctor('--json'), 1).some(check => check.agent === 'cursor' && !check.installed && check.code === 'SETUP_INCOMPLETE'))
+  assert.equal(existsSync(hooks), false)
+})
+
+test('doctor checks a connector-only Codex setup and reads trust from files', async t => {
   const f = fixture(t)
-  const [{ createSettingsAgents }, { EN }] = await loadSources('../scripts/settings-agents.ts', '../hooks/strings-en.ts')
-  const manifest = join(f.data, 'install-codex.json')
-  writeFileSync(manifest, '{invalid')
-  const args = ['--home', f.home, '--data-dir', f.data, '--codex-dir', f.codex]
-  const control = createSettingsAgents({ args, progress: f.progress, script: f.script, words: () => EN, readProgress: () => '' })
-  const row = async () => (await control.rows()).find(agent => agent.agent === 'codex')
-  assert.equal((await row()).state, EN.localSummary.trustUnknown)
-  const checks = readChecks(f.doctor('--json'), 2)
-  assert.ok(checks.some(check => check.agent === 'codex' && check.trust === 'unknown'))
-  unlinkSync(manifest)
-  assert.equal((await row()).state, EN.settingsAgentNotSetUp)
-})
-
-test('a Codex install whose hooks Codex reports trusted gives exit 0', t => {
-  const f = fixture(t, { timeout: 30_000, testEnv: { AGENT_BOARD_TEST_PID: String(process.pid), AGENT_BOARD_DOCTOR_TRUST_MS: '20000' } })
-  const mock = setupPrograms(f.home, {}, ['codex'])
-  const executable = join(f.home, 'synthetic bin', process.platform === 'win32' ? 'codex.cmd' : 'codex')
-  const groups = { Stop: { hooks: [{ command: 'synthetic reporter' }] } }
-  writeFileSync(join(f.data, 'install-codex.json'), JSON.stringify({ files: {}, groups }))
-  writeFileSync(join(f.codex, 'hooks.json'), JSON.stringify({ hooks: { Stop: [groups.Stop] } }))
+  const [{ agentHooks }] = await loadSources('../hooks/connect-pure.ts')
+  const isWindows = process.platform === 'win32'
+  const reporter = join(f.data, isWindows ? 'progress-report.ps1' : 'progress-report.sh')
+  writeFileSync(reporter, '# synthetic reporter\n')
+  const ctx = { home: f.home, sep, isWindows, script: reporter, inbox: join(f.data, 'progress-inbox'),
+    codexHome: f.codex, grokHome: join(f.home, '.grok'), hermesHome: join(f.home, '.hermes'),
+    openclawHome: join(f.home, '.openclaw'), opencodeHome: join(f.home, '.config', 'opencode'),
+    board: f.script, progress: f.progress, node: process.execPath }
+  const hook = agentHooks(ctx).find(one => one.agent === 'codex')
+  writeFileSync(hook.file, hook.edit('{}', false))
+  writeFileSync(join(f.data, 'legacy-connect.json'), JSON.stringify({
+    version: 1, revision: 1, disabled: false, connectedProgress: f.progress, owned: {}, notified: [],
+    setup: { agents: [{ agent: 'codex', label: 'Codex', hook: 'configured', board: 'ready' }], problems: [], node: process.execPath },
+  }))
+  const untrusted = readChecks(f.doctor('--json'), 1)
+  assert.ok(untrusted.some(check => check.agent === 'codex' && check.installed && check.trust === 'untrusted' && check.code === 'HOOKS_UNTRUSTED'))
   const config = join(f.codex, 'config.toml')
   const toml = '[hooks.state.synthetic-0]\ntrusted_hash = "sha256:' + 'a'.repeat(64) + '"\n'
-  const approval = join(f.codex, 'synthetic-trust.json')
   writeFileSync(config, toml)
-  writeFileSync(approval, '{}')
-  const args = ['doctor', '--json', '--codex-bin', executable]
-  const checks = readChecks(f.cli(args, bin), 0)
-  assert.ok(checks.some(check => check.agent === 'codex' && check.trust === 'trusted' && check.status === 'ok'))
-  assert.deepEqual(mock.calls().flatMap(call => call.method ?? []), ['initialize', 'initialized', 'hooks/list'])
+  const unknown = readChecks(f.doctor('--json'), 0)
+  assert.ok(unknown.some(check => check.agent === 'codex' && check.installed && check.trust === 'unknown' && check.status === 'not-checked'))
   assert.equal(readFileSync(config, 'utf8'), toml)
-  const direct = readChecks(f.doctor('--json', '--codex-bin', executable), 0)
-  assert.ok(direct.some(check => check.agent === 'codex' && check.trust === 'trusted' && check.status === 'ok'))
-
-  unlinkSync(approval)
-  const untrusted = readChecks(f.cli(args, bin), 1)
-  assert.ok(untrusted.some(check => check.agent === 'codex' && check.trust === 'untrusted' && check.code === 'HOOKS_UNTRUSTED'))
+  unlinkSync(hook.file)
+  assert.ok(readChecks(f.doctor('--json'), 1).some(check => check.agent === 'codex' && !check.installed && check.code === 'SETUP_INCOMPLETE'))
+  assert.equal(existsSync(join(f.data, 'install-codex.json')), false)
 })
 
 test('a server running older code than the installed script is named', async t => {
-  const f = fixture(t)
-  const [{ diagnose, doctorOutput }, { EN }] = await loadSources('../scripts/doctor.ts', '../hooks/strings-en.ts')
-  const ctx = { ...f, now: Date.now(), words: EN, claude: join(f.home, '.claude'), owner: () => 'alive', trust: async () => 'unknown',
-    fs: { read: () => null, list: () => [], mtime: () => null }, versions: { script: '0.25.1', launcher: '0.26.0' } }
-  const checks = await diagnose({ ...ctx, server: async () => ({ state: 'running', version: '0.24.0' }) })
-  assert.ok(checks.some(check => check.code === 'SERVER_OLDER' && check.server === '0.24.0'))
-  const lines = doctorOutput(checks, EN, false).text.split('\n').filter(line => line.includes('SERVER_OLDER'))
-  assert.equal(lines.length, 1)
-  const missing = await diagnose({ ...ctx, server: async () => ({ state: 'gone' }) })
-  assert.ok(missing.some(check => check.code === 'STALE_ADDRESS'))
+  const f = fixture(t, { timeout: 30_000 })
+  const alternate = join(f.home, 'alternate-home')
+  mkdirSync(alternate)
+  const oldScript = join(f.data, 'older-board.mjs')
+  const source = readFileSync(f.script, 'utf8')
+  const older = source.replace(/\bversion: boardVersion, sending:/, 'version: "0.24.0", sending:')
+  assert.notEqual(older, source, 'the real server ping must have an older version')
+  writeFileSync(oldScript, older)
+  const page = spawn(process.execPath, [oldScript, '--serve-child'], {
+    cwd: f.home, env: { ...f.env, AGENT_BOARD_TEST_PID: String(process.pid) },
+    stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+  })
+  const closed = once(page, 'close')
+  const lines = createInterface({ input: page.stdout })
+  let errors = ''
+  page.stderr.setEncoding('utf8').on('data', text => { errors += text })
+  try {
+    const [url] = await Promise.race([
+      once(lines, 'line', { signal: AbortSignal.timeout(20_000) }),
+      closed.then(([code]) => { throw new Error(`Board server exited with ${code}: ${errors}`) }),
+    ])
+    assert.equal(new URL(url).hostname, '127.0.0.1')
+    const checks = readChecks(f.doctor('--json', '--home', alternate), 1)
+    assert.ok(checks.some(check => check.code === 'SERVER_OLDER' && check.server === '0.24.0'))
+    assert.equal(existsSync(join(alternate, '.cache')), false)
+  } finally {
+    lines.close()
+    if (page.exitCode === null && page.signalCode === null) page.kill()
+    await closed
+  }
 })
 
 test('a burst of hook errors is counted by agent and code', t => {
   const f = fixture(t)
-  const earlier = '2026-11-26T11:59:00.000Z'
-  writeFileSync(join(f.data, 'hook-errors.log'), `${`${earlier} codex REPORTER_FAILED LOCK_BUSY\n`.repeat(197)}${updated} codex REPORTER_FAILED LOCK_BUSY\n${updated} cursor REPORTER_FAILED LOCK_BUSY\n${updated} codex REPORTER_TIMEOUT\n`)
+  const log = join(f.data, 'hook-errors.log')
+  const older = '2026-11-25T12:00:00.000Z'
+  const recent = new Date(Date.now() - 60_000).toISOString()
+  const sh = recent.replace(/\.\d+Z$/, 'Z')
+  const ps = recent.replace(/Z$/, '1234Z')
+  writeFileSync(log, `${`${older} codex REPORTER_FAILED LOCK_BUSY\n`.repeat(194)}${updated} codex REPORTER_FAILED LOCK_BUSY\n`)
+  const old = readChecks(f.doctor('--json'), 0)
+  assert.ok(old.some(check => check.check === 'hooks' && check.agent === 'codex' && check.code === 'REPORTER_FAILED LOCK_BUSY' && check.count === 195 && check.lastAt === updated && check.status === 'ok'))
+  assert.ok(old.some(check => check.check === 'saves' && check.code === 'LOCK_BUSY' && check.status === 'ok'))
+
+  writeFileSync(log, readFileSync(log, 'utf8') +
+    `${sh} cursor turn REPORTER_FAILED\n${ps} cursor turn INPUT_TIMEOUT\n${ps} codex turn REPORTER_TIMEOUT\n` +
+    `${recent} codex REPORTER_FAILED LOCK_BUSY\n${recent} codex REPORTER_FAILED INPUT_TIMEOUT\n`)
   const checks = readChecks(f.doctor('--json'), 1)
-  assert.ok(checks.some(check => check.agent === 'codex' && check.code === 'REPORTER_FAILED LOCK_BUSY' && check.count === 198 && check.lastAt === updated))
-  assert.ok(checks.some(check => check.agent === 'cursor' && check.code === 'REPORTER_FAILED LOCK_BUSY' && check.count === 1))
-  assert.ok(checks.some(check => check.agent === 'codex' && check.code === 'REPORTER_TIMEOUT' && check.count === 1))
-  assert.ok(checks.some(check => check.check === 'saves' && check.code === 'LOCK_BUSY' && check.file.endsWith('progress.md')))
+  assert.ok(checks.some(check => check.agent === 'codex' && check.code === 'REPORTER_FAILED LOCK_BUSY' && check.count === 196 && check.lastAt === recent))
+  for (const [agent, code] of [['cursor', 'REPORTER_FAILED'], ['cursor', 'INPUT_TIMEOUT'], ['codex', 'REPORTER_TIMEOUT'], ['codex', 'REPORTER_FAILED INPUT_TIMEOUT']]) {
+    assert.ok(checks.some(check => check.agent === agent && check.code === code && check.count === 1 && check.status === 'finding'))
+  }
+  assert.ok(checks.some(check => check.check === 'saves' && check.code === 'LOCK_BUSY' && check.file.endsWith('progress.md') && check.status === 'finding'))
+})
+
+test('a failed hook log read also marks the saves check unavailable', t => {
+  const f = fixture(t)
+  mkdirSync(join(f.data, 'hook-errors.log'))
+  const checks = readChecks(f.doctor('--json'), 2)
+  for (const name of ['hooks', 'saves']) {
+    assert.ok(checks.some(check => check.check === name && check.code === 'CHECK_UNAVAILABLE'))
+  }
+})
+
+test('doctor localizes its unchecked status, version labels and usage', async t => {
+  const f = fixture(t)
+  const [{ ZH_TW }, { ZH_CN }] = await loadSources('../hooks/i18n.ts', '../hooks/strings-zh-cn.ts')
+  writeFileSync(join(f.data, 'install-cursor.json'), '{"files":{}}')
+  for (const [lang, strings] of [['zh-TW', ZH_TW], ['zh-CN', ZH_CN]]) {
+    const result = f.doctor('--lang', lang)
+    assert.equal(result.status, 1, result.stderr)
+    assert.ok(result.stdout.includes(strings.doctor.lastHookRun))
+    assert.ok(result.stdout.includes(strings.doctor.notChecked))
+    for (const label of Object.values(strings.doctor.versions)) assert.ok(result.stdout.includes(`${label} `))
+    const usage = f.doctor('--apply', '--lang', lang)
+    assert.equal(usage.status, 2)
+    assert.equal(usage.stderr, `${strings.doctor.usage}\n`)
+  }
 })
 
 test('a run-marked desktop Claude record is named with its fixing version', t => {
   const f = fixture(t)
   writeFileSync(f.progress, `## synthetic\n<!-- auto session=${session} agent=claude state=working updated=${updated} origin=run -->\n### Synthetic Claude desktop Code tab\n- [~] Review the sample\n<!-- /auto session=${session} -->\n`)
-  const checks = readChecks(f.doctor('--json'), 1)
-  assert.ok(checks.some(check => check.code === 'CLAUDE_RUN' && check.fixVersion === '0.26.0' && check.count === 1))
   const plugins = join(f.home, '.claude', 'plugins')
   mkdirSync(plugins, { recursive: true })
-  writeFileSync(join(plugins, 'installed_plugins.json'), JSON.stringify({ plugins: { 'agent-board@agent-board': [{ version: '0.26.0' }] } }))
+  const registry = join(plugins, 'installed_plugins.json')
+  writeFileSync(registry, '{"plugins":{}}')
+  const unversioned = readChecks(f.doctor('--json'), 0)
+  assert.ok(unversioned.some(check => check.check === 'claude' && check.status === 'not-checked'))
+  const version = version => writeFileSync(registry, JSON.stringify({ plugins: { 'agent-board@agent-board': [{ version }] } }))
+  version('0.25.0')
+  const checks = readChecks(f.doctor('--json'), 1)
+  assert.ok(checks.some(check => check.code === 'CLAUDE_RUN' && check.fixVersion === '0.26.0' && check.count === 1))
+  version('0.26.0')
   const fixed = readChecks(f.doctor('--json'), 0)
   assert.ok(fixed.some(check => check.check === 'claude' && check.status === 'ok'))
   assert.ok(fixed.every(check => check.code !== 'CLAUDE_RUN'))
