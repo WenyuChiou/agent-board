@@ -3,6 +3,7 @@ import { isAbsolute, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { ackLine, boardClient, deliveryPrompt } from './message-client.mjs'
 import { openWebSocketStdio } from './ws-stdio.mjs'
+import { codexChildOptions } from './setup-discovery.mjs'
 import { SURFACE_IDS } from '../hooks/messaging.ts'
 
 /** @type {import('./message-client.mjs').MessagingReceiverRecord} */
@@ -27,7 +28,9 @@ export const messagingReceiver = {
 export const connectCodexProxy = async ({ boardUrl, executable, thread, turn, surface = SURFACE_IDS.codexProxy, socket, reclaimMs = 10_000, onError }) => {
   if (!isAbsolute(executable) || !/^[a-f0-9-]{36}$/i.test(thread) || !/^[A-Za-z0-9_-]{1,128}$/.test(turn)) throw new Error('EXPLICIT_BINDING_REQUIRED')
   const args = ['app-server', 'proxy', ...(socket ? ['--sock', socket] : [])]
-  const child = /\.m?js$/i.test(executable) ? spawn(process.execPath, [executable, ...args], { windowsHide: true }) : spawn(executable, args, { windowsHide: true })
+  // The data folder and a PATH built for this Codex, never the project's (#2195).
+  const options = { windowsHide: true, ...codexChildOptions(executable) }
+  const child = /\.m?js$/i.test(executable) ? spawn(process.execPath, [executable, ...args], options) : spawn(executable, args, options)
   // A proxy that ignores the kill, or a grandchild holding its stdio, must not hang close().
   const closed = new Promise(done => child.once('close', done))
   const exited = Promise.race([closed, new Promise(done => setTimeout(done, 3000).unref())])

@@ -6,10 +6,7 @@ import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { bundleFromDir } from '../scripts/bundle-text.mjs'
-import { dropProjectFromPath, setupAgents } from '../scripts/setup-discovery.mjs'
-
-// The board opened here starts codex by itself, also after a declined update, so it gets the PATH setup does (#2195).
-dropProjectFromPath()
+import { setupAgents } from '../scripts/setup-discovery.mjs'
 
 const pkg = fileURLToPath(new URL('..', import.meta.url))
 const { name, version: v } = JSON.parse(readFileSync(join(pkg, 'package.json'), 'utf8'))

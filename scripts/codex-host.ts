@@ -3,6 +3,7 @@ import type { ChildProcess } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { closeSync, fstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { codexChildOptions, isUnderWorkingFolder } from './setup-discovery.mjs'
 
 type Json = Record<string, unknown>
 // The version a Codex names in its answer to `initialize` (`codex_cli_rs/0.169.0 (…)`), or null when it names none, read as
@@ -54,7 +55,7 @@ export const findCodexExecutable = (pathValue: string, platform: string, arch: s
     try {
       const file = realpathSync(join(directory, platform === 'win32' ? 'codex.exe' : 'codex'))
       const stat = statSync(file)
-      if (stat.isFile() && (platform === 'win32' ? /\.exe$/i.test(file) : (stat.mode & 0o111) !== 0)) return file
+      if (stat.isFile() && (platform === 'win32' ? /\.exe$/i.test(file) : (stat.mode & 0o111) !== 0) && !isUnderWorkingFolder(file)) return file
     } catch {}
     if (platform !== 'win32') continue
     try {
@@ -82,7 +83,7 @@ export const findCodexExecutable = (pathValue: string, platform: string, arch: s
       for (const base of [join(root, 'node_modules', '@openai', `codex-win32-${arch}`), root]) {
         try {
           const file = inside(join(base, 'vendor', triple, 'bin', 'codex.exe'))
-          if (file !== undefined) return file
+          if (file !== undefined && !isUnderWorkingFolder(file)) return file
         } catch {}
       }
     } catch {}
@@ -210,8 +211,10 @@ const client = (executable: string, timeoutMs = 5000, deadline?: number, initial
   const target = codexLaunchTarget(executable)
   // The app-server reads its home from CODEX_HOME: an explicit --codex-dir names another
   // directory, so the child must see that home or it answers for the inherited one (#1303).
-  const env = codexHome === undefined ? process.env : { ...process.env, CODEX_HOME: codexHome }
-  const child = /\.m?js$/i.test(target) ? spawn(process.execPath, [target, 'app-server', '--stdio'], { windowsHide: true, env }) : spawn(target, ['app-server', '--stdio'], { windowsHide: true, env })
+  // It runs in the data folder with a PATH built for it, never the project's folder or PATH (#2195).
+  const built = codexChildOptions(executable)
+  const options = { windowsHide: true, cwd: built.cwd, env: codexHome === undefined ? built.env : { ...built.env, CODEX_HOME: codexHome } }
+  const child = /\.m?js$/i.test(target) ? spawn(process.execPath, [target, 'app-server', '--stdio'], options) : spawn(target, ['app-server', '--stdio'], options)
   let next = 0, buffer = ''
   const pending = new Map<number, { resolve: (value: Json) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>()
   const fail = (): void => {
@@ -270,7 +273,7 @@ export const inspectCodexHooks = async (executable: string, config: string, expe
   const control = client(executable, timeoutMs, deadline, initializeMs, dirname(resolve(config)))
   try {
     await control.initialize()
-    const owned = ownedHooks(await control.request('hooks/list', { cwds: [process.cwd()] }), config, expected)
+    const owned = ownedHooks(await control.request('hooks/list', { cwds: [codexChildOptions(executable).cwd] }), config, expected)
     const problem = shapeProblem(owned, expected.length)
     // Codex calling one of our hooks anything but trusted is a no even in a shape this code does
     // not know: a new hash format untrusts the hooks without touching config.toml. A wrong no
@@ -304,7 +307,7 @@ export const trustCodex = async (executable: string, config: string, groups: Rec
   try {
     codexVersion = codexVersionOf(await control.initialize())
     const list = async (): Promise<Hook[]> => {
-      const response = await control.request('hooks/list', { cwds: [process.cwd()] })
+      const response = await control.request('hooks/list', { cwds: [codexChildOptions(executable).cwd] })
       return matchingHooks(response, config, expected)
     }
     const hooks = await list()

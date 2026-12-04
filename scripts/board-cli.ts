@@ -33,6 +33,7 @@ import type { ProgressProject } from '../types'
 import { boardVersion, startServer } from './board-serve'
 import { moveLockAside, readQueuedMessaging } from './board-messaging'
 import { explicitCodexExecutable, resolveCodexExecutable, testClients, testUnloadMs } from './codex-receiver.mjs'
+import { isUnderWorkingFolder, useCodexFolder } from './setup-discovery.mjs'
 import { readSettings, settingsLockName, updateSettings } from './settings-file'
 import { claimMessageStore, hasLiveClaims, holderDeps, ownerRecordOf, pageState as storePageState, patiently, settleStoreHolder, untilDeadline, type OwnerRead, type PageProbe, type PageState as StorePageState, type StartPass } from './message-store-claim'
 import { waitForPublishedRecord } from './backoff-publish'
@@ -2522,9 +2523,12 @@ const isCodexSendOn = (): boolean => !hasFlag('--no-codex-send')
 // so it never reaches the real ~/.codex.
 const codexReceiverExecutable = (): string | null => {
   if (!isCodexSendOn()) return null
+  // Every Codex the board starts runs in the data folder, and one it finds inside the folder it was started in, or above it, is not used (#2195).
+  useCodexFolder(settingsDataDir())
   const given = process.env.AGENT_BOARD_CODEX_BIN
   if (given !== undefined) return explicitCodexExecutable(given)
-  return process.env.AGENT_BOARD_TEST_PID === undefined ? resolveCodexExecutable() : null
+  if (process.env.AGENT_BOARD_TEST_PID !== undefined) return null
+  return resolveCodexExecutable({ isRefused: isUnderWorkingFolder })
 }
 // The Codex desktop app conversations (#557): Codex rows the board has not read as ended whose history file names the
 // desktop app as where they began (`originator`, read by readSessionMeta), each with the folder it runs in (the row's own,

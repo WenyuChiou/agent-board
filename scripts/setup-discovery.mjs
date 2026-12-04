@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 // Gemini CLI is retired (#1327): setup neither finds nor offers it. An install from an earlier release is still removable.
 export const retiredAgents = ['gemini']
@@ -25,29 +25,36 @@ const isInside = (folder, root) => {
   const rest = relative(root, folder)
   return rest !== '..' && !rest.startsWith(`..${sep}`) && !isAbsolute(rest)
 }
-const realOf = folder => { try { return realpathSync.native(folder) } catch { return resolve(folder) } }
-const isPackageBin = folder => basename(folder).toLowerCase() === '.bin' && basename(dirname(folder)).toLowerCase() === 'node_modules'
-// The project a folder is in: the outermost folder at or above it holding .git, else the nearest holding package.json.
-// The home folder, a folder above it and a drive's root are never one, so a marker there takes nothing off PATH.
-const projectOf = folder => {
-  const home = realOf(homedir()), above = []
-  for (let at = realOf(folder); at !== dirname(at) && !isInside(home, at); at = dirname(at)) above.push(at)
-  return above.findLast(at => existsSync(join(at, '.git'))) ?? above.find(at => existsSync(join(at, 'package.json')))
+const realOf = file => { try { return realpathSync.native(file) } catch { return resolve(file) } }
+// A Codex that setup finds by itself, which the person has not named, is refused when its real path lies in the folder
+// setup was started in or one above it, up to the home folder or a drive's root (neither is one): npx and a project's own
+// tools put a Codex there (#2195). A shim also names the package folder beside it.
+export const isUnderWorkingFolder = (file, cwd = process.cwd()) => {
+  const home = realOf(homedir()), folders = []
+  for (let at = realOf(cwd); at !== dirname(at) && !isInside(home, at); at = dirname(at)) folders.push(at)
+  const shipped = join(dirname(file), 'node_modules', '@openai', 'codex')
+  return [realOf(file), ...(existsSync(shipped) ? [realOf(shipped)] : [])].some(real => folders.some(folder => isInside(real, folder)))
 }
-// Setup starts codex before the person's yes, as that codex may start node, so setup, the npm launcher and the programs
-// they start search no folder of a project (#2195): no node_modules/.bin (npx and npm put those first), no empty or
-// relative entry (it is read from the folder a program is started in), and nothing in the project setup is started in.
-export const dropProjectFromPath = () => {
-  let project
-  try { project = projectOf(process.cwd()) } catch {}
-  const isKept = entry => {
-    const folder = process.platform === 'win32' ? entry.replace(/^"(.*)"$/, '$1') : entry
-    return isAbsolute(folder) && [resolve(folder), realOf(folder)].every(full => !isPackageBin(full) && !(project && isInside(full, project)))
+// Every Codex that setup or the board starts runs in the data folder, never the project (#2195, #2209). Until a caller names
+// it, the home's .agent-board is used, or the home folder itself where that does not exist yet.
+let codexFolder
+export const useCodexFolder = folder => { codexFolder = folder }
+// Where that Codex runs, and what it runs with: a PATH built here, never inherited and never empty (the system folders, the
+// folder of the running Node for a Codex that starts `env node`, and the folder of that Codex), and on Windows a lookup by
+// cmd.exe that skips the working folder.
+export const codexChildOptions = (executable, env = process.env) => {
+  const data = codexFolder ?? join(homedir(), '.agent-board')
+  const root = env.SystemRoot || 'C:\\Windows'
+  const system = process.platform === 'win32' ? [join(root, 'System32'), root] : ['/usr/bin', '/bin']
+  const kept = Object.fromEntries(Object.entries(env).filter(([key]) => key.toLowerCase() !== 'path'))
+  return {
+    cwd: existsSync(data) ? data : homedir(),
+    env: { ...kept, PATH: [...new Set([dirname(executable), dirname(process.execPath), ...system])].join(delimiter), ...(process.platform === 'win32' ? { NoDefaultCurrentDirectoryInExePath: '1' } : {}) },
   }
-  for (const key of Object.keys(process.env)) if (key.toLowerCase() === 'path') process.env[key] = (process.env[key] ?? '').split(delimiter).filter(isKept).join(delimiter)
 }
 
-export const findOnPath = (commands, extensions = ['.exe', '.cmd', '.bat', '.com', '.ps1']) => {
+// Finding a program by name is a file check, never a start; `refused` skips a file that must not be used.
+export const findOnPath = (commands, extensions = ['.exe', '.cmd', '.bat', '.com', '.ps1'], refused = () => false) => {
   const pathKey = Object.keys(process.env).find(key => key.toLowerCase() === 'path')
   const path = (pathKey ? process.env[pathKey] : '') || ''
   const filenames = process.platform === 'win32' ? commands.flatMap(command => extensions.map(extension => `${command}${extension}`)) : commands
@@ -58,7 +65,7 @@ export const findOnPath = (commands, extensions = ['.exe', '.cmd', '.bat', '.com
       const file = resolve(directory, name)
       try {
         const stat = statSync(file)
-        if (stat.isFile() && (process.platform === 'win32' || (stat.mode & 0o111) !== 0)) return file
+        if (stat.isFile() && (process.platform === 'win32' || (stat.mode & 0o111) !== 0) && !refused(file)) return file
       } catch {}
     }
   }
