@@ -438,6 +438,20 @@ test('an npm Codex is the native program it runs: another program or version und
   assert.equal(completed.status, 0, completed.stderr)
   assert.equal(s.isTrusted(), true, 'the yes still asked Codex')
   assert.equal(s.record().codexTrust, undefined, 'no record for a Codex setup cannot tell')
+  s.forget()
+  // A bundled install, as bin/codex.js falls back to (Greptile on a40b6153): no platform package, the native program in the
+  // package's own vendor folder, which the package's version covers.
+  rmSync(npm.platform, { recursive: true })
+  const bundled = join(npm.root, relative(npm.platform, npm.native))
+  save(bundled, 'bundled native\n', 0o755)
+  again()
+  assert.equal(s.record().codexTrust.program?.npm?.native?.path, realpathSync.native(bundled), 'the record holds the bundled program')
+  assert.equal(s.record().codexTrust.program.npm.platformVersion, null)
+  const bundledKept = s.ask('')
+  assert.doesNotMatch(bundledKept.stdout, /Ask Codex at/, `an unchanged bundled install needs no question\n${bundledKept.stdout}`)
+  assert.deepEqual(s.started(), [], 'no program started')
+  appendFileSync(bundled, 'another build\n')
+  asksCodex(s, 'another bundled native program')
 }))
 
 test('an update whose plan rewrites hooks.json reads the trust as unknown, though the record holds (#2212 review round 2)', () => fixture((_, f) => {

@@ -124,7 +124,7 @@ export const codexHookStates = (text: string): Map<string, { hash?: string; enab
 
 // What a Codex is, as the trust record keeps it (#2212), read from files only and never by starting it. npm's @openai/codex (its
 // bin/codex.js, reached through a PATH link or npm's Windows shim, codexLaunchTarget) runs a native program from the platform
-// package for this system, found the way bin/codex.js finds it: the launcher, the package's real folder and version, the
+// package for this system, or from its own vendor folder, found the way bin/codex.js finds it: the launcher, the package's real folder and version, the
 // platform package's version, and that program's real path, size and time. Any other file is itself: real path, size and time.
 // Undefined when any of it cannot be read, so the trust is then unknown.
 const CODEX_TARGETS: Record<string, [string, string]> = {
@@ -134,7 +134,7 @@ const CODEX_TARGETS: Record<string, [string, string]> = {
   'win32-x64': ['x86_64-pc-windows-msvc', '@openai/codex-win32-x64'], 'win32-arm64': ['aarch64-pc-windows-msvc', '@openai/codex-win32-arm64'],
 }
 type CodexFile = { path: string; size: number; mtimeMs: number }
-type CodexIdentity = CodexFile & { npm?: { root: string; version: string; platformVersion: string; native: CodexFile } }
+type CodexIdentity = CodexFile & { npm?: { root: string; version: string; platformVersion: string | null; native: CodexFile } }
 const codexFile = (file: string): CodexFile | undefined => {
   const path = realpathSync.native(file), stat = statSync(path)
   return stat.isFile() ? { path, size: stat.size, mtimeMs: stat.mtimeMs } : undefined
@@ -154,9 +154,12 @@ const codexIdentity = (executable: string): CodexIdentity | undefined => {
     const [triple, platformPackage] = CODEX_TARGETS[`${process.platform}-${process.arch}`] ?? []
     const version = versionOf(rootFile)
     if (triple === undefined || platformPackage === undefined || version === undefined) return undefined
-    const platformFile = createRequire(launcher.path).resolve(`${platformPackage}/package.json`)
-    const platformVersion = versionOf(platformFile)
-    const native = codexFile(join(dirname(platformFile), 'vendor', triple, 'bin', process.platform === 'win32' ? 'codex.exe' : 'codex'))
+    // As bin/codex.js: the platform package when it resolves, else the package's own vendor folder (a bundled install), whose
+    // program the package's version covers (platformVersion null). A platform package that resolves but has no version is unknown.
+    let platformFile: string | undefined
+    try { platformFile = createRequire(launcher.path).resolve(`${platformPackage}/package.json`) } catch { platformFile = undefined }
+    const platformVersion = platformFile === undefined ? null : versionOf(platformFile)
+    const native = codexFile(join(platformFile === undefined ? root : dirname(platformFile), 'vendor', triple, 'bin', process.platform === 'win32' ? 'codex.exe' : 'codex'))
     return platformVersion === undefined || native === undefined ? undefined : { ...launcher, npm: { root, version, platformVersion, native } }
   } catch { return undefined }
 }
