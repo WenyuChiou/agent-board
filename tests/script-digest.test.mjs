@@ -298,10 +298,11 @@ test('stop still stops the board when the script digest cannot be read', { timeo
     assert.equal(stopped.stdout.trim(), EN.serveStopped)
     assert.equal(existsSync(board.served), false, 'the board that stopped took its address file with it')
     // The address file goes whenever the board agrees to close, so the board itself is asked: it no longer answers.
-    // The tries are a bound on a board that never goes, not a wait the result depends on.
+    // Only a refused connection counts as gone: an answer that is not JSON or a request that times out is a board still
+    // there (#2236 review). The tries are a bound on a board that never goes, not a wait the result depends on.
     let isGone = false
     for (let tries = 0; tries < 100 && !isGone; tries++) {
-      isGone = await requestJson(url, 'GET', '/api/ping').then(() => false, () => true)
+      isGone = await requestJson(url, 'GET', '/api/ping').then(() => false, error => error?.code === 'ECONNREFUSED')
       if (!isGone) await new Promise(done => setTimeout(done, 100))
     }
     assert.ok(isGone, `the board at ${url} still answers`)
