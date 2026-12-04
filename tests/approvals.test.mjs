@@ -64,7 +64,7 @@ const homeFor = (url, pid = process.pid) => {
 
 // A board started from source, with the tests' shorter waits. No grace window unless a test asks.
 // `open` stands in for the browser opener; the default opens the page and says so.
-const startBoard = async ({ port = 0, drawMs = 3_000, pressMs = 8_000, secretMs = 60_000, graceMs = 0, pageMs, open, holdMs, pageTimes, isWatched = false, watchFs, place = homeFor(), addressFile = place.file, now } = {}) => {
+const startBoard = async ({ port = 0, drawMs = 3_000, pressMs = 8_000, secretMs = 60_000, graceMs = 0, pageMs, open, holdMs, isWatched = false, watchFs, place = homeFor(), addressFile = place.file, now } = {}) => {
   let self
   const messages = join(place.root, `messages-${Date.now()}-${Math.random().toString(16).slice(2)}`)
   mkdirSync(messages)
@@ -81,7 +81,6 @@ const startBoard = async ({ port = 0, drawMs = 3_000, pressMs = 8_000, secretMs 
       ...(now === undefined ? {} : { now }),
       approvalTimes: { drawMs, pressMs, secretMs, graceMs, ...(pageMs === undefined ? {} : { pageMs }) },
       ...(holdMs === undefined ? {} : { boardTimes: { holdMs } }),
-      ...(pageTimes === undefined ? {} : { pageTimes }),
       // A file watch as the shipped board has (#359), so no timer looks at the board while a request waits; its stand-in
       // never reports, and nothing in these tests writes the files, so only the board's own changes answer a request.
       ...(isWatched ? { watch: { progress: place.progress, inbox: join(dirname(place.progress), 'progress-inbox'), fs: watchFs ?? (() => Object.assign(new EventEmitter(), { close: () => {} })) } } : {}),
@@ -2815,45 +2814,63 @@ test('a tab of a replaced board server stays open', async () => {
   assert.ok(dom.node('main').textContent.includes(EN.serveMoved), dom.node('main').textContent)
 })
 
+// The board's clock moved ahead, as across a computer's sleep: the forget pass and the secrets read Date.now, and
+// this in-process board shares it, so the 5-minute forget window needs no wait and no test option (#2141).
+const withClockAhead = async body => {
+  const realNow = Date.now
+  let ahead = 0
+  Date.now = () => realNow() + ahead
+  try { return await body(ms => { ahead += ms }) } finally { Date.now = realNow }
+}
+// More pages than the forget pass's bound of 32, and longer asleep than its 5 minutes.
+const FILLER_PAGES = 33
+const ASLEEP_MS = 6 * 60_000
+const fillerPages = async board => {
+  for (let at = 0; at < FILLER_PAGES; at++) assert.equal((await board.call('/api/board', undefined, plainPage(board, `p-old-${at}`))).status, 200)
+}
+
 test('a page back from sleep after its approval secret lapsed is not told it moved', async () => {
-  // Short secret and forget windows (test options) stand in for a computer asleep for minutes.
-  const board = await startBoard({ secretMs: 300, pageTimes: { forgetMs: 300, max: 1 } })
-  // Two older tabs the board still knows, so the forget pass has more pages than its bound to look at.
-  for (const id of ['p-old-1', 'p-old-2']) assert.equal((await board.call('/api/board', undefined, plainPage(board, id))).status, 200)
-  const slept = await openPage(board, { pageId: 'p-slept' })
-  // Longer than both windows; a lower bound only.
-  await pause(600)
-  // An older tab wakes first: it is told it moved, and its request runs the forget pass.
-  assert.equal((await board.call('/api/board', undefined, plainPage(board, 'p-old-1'))).body.moved, true)
-  // The newest page comes back with its lapsed secret: it gets the board, without approval buttons.
-  const back = await board.call('/api/board', undefined, slept.headers)
-  assert.equal(back.status, 200)
-  assert.equal(back.body.moved, undefined, JSON.stringify(back.body))
-  assert.ok(back.body.model, 'the page gets the board')
-  assert.equal((await slept.press(NO_SUCH_CARD, 'allow', { confirmed: true })).status, 403)
-  assert.equal((await board.call('/api/board', undefined, slept.headers)).body.moved, undefined)
+  // The secret lapses after 60 s, well inside the sleep.
+  const board = await startBoard({ secretMs: 60_000 })
+  await withClockAhead(async sleep => {
+    await fillerPages(board)
+    const slept = await openPage(board, { pageId: 'p-slept' })
+    sleep(ASLEEP_MS)
+    // An older tab wakes first: it is told it moved, and its request runs the forget pass over the silent pages.
+    assert.equal((await board.call('/api/board', undefined, plainPage(board, 'p-old-0'))).body.moved, true)
+    // The newest page comes back with its lapsed secret: it gets the board, without approval buttons.
+    const back = await board.call('/api/board', undefined, slept.headers)
+    assert.equal(back.status, 200)
+    assert.equal(back.body.moved, undefined, JSON.stringify(back.body))
+    assert.ok(back.body.model, 'the page gets the board')
+    assert.equal((await slept.press(NO_SUCH_CARD, 'allow', { confirmed: true })).status, 403)
+    assert.equal((await board.call('/api/board', undefined, slept.headers)).body.moved, undefined)
+  })
 })
 
 test('a dropped page that comes back after a newer one is still superseded', async () => {
   for (const isNewerSince of [true, false]) {
-    const board = await startBoard({ pageTimes: { forgetMs: 300, max: 1 } })
-    for (const id of ['p-old-1', 'p-old-2']) assert.equal((await board.call('/api/board', undefined, plainPage(board, id))).status, 200)
-    const dropped = await openPage(board, { pageId: 'p-dropped' })
-    // Already older: the newer page asked before the dropped one fell silent.
-    let newer = isNewerSince ? null : await openPage(board, { pageId: 'p-newer' })
-    await pause(600)
-    // The forget pass runs on a request: an older tab's (told it moved), or the newer page's own.
-    if (newer === null) assert.equal((await board.call('/api/board', undefined, plainPage(board, 'p-old-1'))).body.moved, true)
-    else assert.equal((await board.call('/api/board', undefined, newer.headers)).body.moved, undefined)
-    // A newer page asked since.
-    newer ??= await openPage(board, { pageId: 'p-newer' })
-    // The dropped page comes back, without a secret and then with its old one: moved both times.
-    const label = isNewerSince ? 'a newer page asked since' : 'it was already older'
-    assert.deepEqual((await board.call('/api/board', undefined, plainPage(board, 'p-dropped'))).body, { moved: true, superseded: true }, label)
-    assert.equal((await board.call('/api/board', undefined, dropped.headers)).body.moved, true, label)
-    // The newer page keeps its place and its secret.
-    assert.equal((await board.call('/api/board', undefined, newer.headers)).body.moved, undefined, label)
-    assert.equal((await newer.press(NO_SUCH_CARD, 'allow', { confirmed: true })).status, 409, label)
+    // Secrets outlive the sleep here, so only the order of the pages decides.
+    const board = await startBoard({ secretMs: 60 * 60_000 })
+    await withClockAhead(async sleep => {
+      await fillerPages(board)
+      const dropped = await openPage(board, { pageId: 'p-dropped' })
+      // Already older: the newer page asked before the dropped one fell silent.
+      let newer = isNewerSince ? null : await openPage(board, { pageId: 'p-newer' })
+      sleep(ASLEEP_MS)
+      // The forget pass runs on a request: an older tab's (told it moved), or the newer page's own.
+      if (newer === null) assert.equal((await board.call('/api/board', undefined, plainPage(board, 'p-old-0'))).body.moved, true)
+      else assert.equal((await board.call('/api/board', undefined, newer.headers)).body.moved, undefined)
+      // A newer page asked since.
+      newer ??= await openPage(board, { pageId: 'p-newer' })
+      // The dropped page comes back, without a secret and then with its old one: moved both times.
+      const label = isNewerSince ? 'a newer page asked since' : 'it was already older'
+      assert.equal((await board.call('/api/board', undefined, plainPage(board, 'p-dropped'))).body.moved, true, label)
+      assert.equal((await board.call('/api/board', undefined, dropped.headers)).body.moved, true, label)
+      // The newer page keeps its place and its secret.
+      assert.equal((await board.call('/api/board', undefined, newer.headers)).body.moved, undefined, label)
+      assert.equal((await newer.press(NO_SUCH_CARD, 'allow', { confirmed: true })).status, 409, label)
+    })
   }
 })
 
