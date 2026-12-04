@@ -1380,6 +1380,7 @@ div.row-btn{cursor:default}
 .r-title{font-size:var(--text-sm);line-height:1.3;font-weight:600;overflow-wrap:anywhere}
 .row:not(.open) .r-title{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .row.open .r-title{white-space:normal;overflow:visible;text-overflow:clip}
+.row.open .r-meta .r-step{white-space:normal;overflow:visible;text-overflow:clip}
 .r-meta{font-size:var(--text-xs);line-height:1.4;color:var(--muted);display:flex;flex-wrap:wrap;align-items:center;gap:var(--s1) var(--s2)}
 .r-meta>span+span{margin-left:0}
 .surf-wrap{display:inline-flex;align-items:center;gap:var(--s1);flex:none}
@@ -3398,6 +3399,8 @@ const PAGE_SCRIPT = String.raw`
     node.setAttribute('aria-label', step ? w('pgBarLabel', done + '/' + total, step) : done + '/' + total);
     var cells = String(code).split('');
     var live = cells.filter(function (one) { return one !== '-'; }).length;
+    // Past 12 cells the cancelled steps get none, so the bar never holds more than 12 cells, open or folded (#2203).
+    if (cells.length > 12) cells = cells.filter(function (one) { return one !== '-'; });
     if (live > 1 && live <= 12) {
       var bar = el('span', 'pbar');
       cells.forEach(function (one) { add(bar, el('i', BAR_CELLS[one] || 'c-t')); });
