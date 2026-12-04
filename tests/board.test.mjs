@@ -4410,6 +4410,12 @@ const pressRuntime = async () => {
     }
     childProcess.spawnSync = (...args) => { copies.push(args.at(-1)?.input); return { status: gate.failing ? 1 : 0, stdout: '', stderr: '', signal: null, pid: 0, output: [] } }
     syncBuiltinESMExports()
+    // The board copies with a clipboard tool from the system's own folders (#2214): a stand-in folder holds one by each name.
+    // Outside root, which a reset empties of every file the fixture did not write.
+    const systemBin = mkdtempSync(join(tmpdir(), 'board-press-system-'))
+    for (const name of ['pbcopy', 'wl-copy']) { originalWrite(join(systemBin, name), '#!/bin/sh\n'); chmodSync(join(systemBin, name), 0o755) }
+    const previousFolders = globalThis.AGENT_BOARD_SYSTEM_FOLDERS
+    globalThis.AGENT_BOARD_SYSTEM_FOLDERS = [systemBin]
     const fullView = runtime.view()
     // The real Recent shelf shows only three entries. Inventory each finished card with the
     // same pure view builder, so the complete host table is independent of that display cap.
@@ -4428,6 +4434,8 @@ const pressRuntime = async () => {
         fs.unlinkSync = originalUnlink
         childProcess.spawnSync = originalSpawn
         syncBuiltinESMExports()
+        globalThis.AGENT_BOARD_SYSTEM_FOLDERS = previousFolders
+        rmSync(systemBin, { recursive: true, force: true })
         process.exitCode = 0
         assert.ok(resolve(root).startsWith(resolve(tmpdir()) + sep))
         // A held file on Windows refuses the delete; retry it the way the page fixture does (#991).
