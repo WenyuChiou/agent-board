@@ -104,6 +104,10 @@ const createBoardFixture = () => {
   const serveFailing = (scriptFile, extra = []) => new Promise(done => {
     execFile(process.execPath, [scriptFile, '--serve', '--no-open', ...extra], { env, encoding: 'utf8', timeout: 20_000 }, (error, out, err) => done({ status: error?.code ?? 1, stdout: out, stderr: err }))
   })
+  // Any command of a copy (`--stop`, say), with its exit status and both streams.
+  const command = (scriptFile, args) => new Promise(done => {
+    execFile(process.execPath, [scriptFile, ...args], { env, encoding: 'utf8', timeout: 20_000 }, (error, out, err) => done({ status: error?.code ?? 0, stdout: out, stderr: err }))
+  })
   const distinctPorts = async () => {
     const s1 = createNetServer()
     const s2 = createNetServer()
@@ -160,7 +164,7 @@ const createBoardFixture = () => {
     for (let tries = 0; isAlive(pid) && tries < 50; tries++) await new Promise(done => setTimeout(done, 100))
     try { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }) } catch {}
   }
-  return { dir, home, boardPath, served, writeCopy, serve, serveFailing, distinctPorts, tokens, recordOf, linkOf, pageOf, pingOf, boardPoll, end }
+  return { dir, home, boardPath, served, writeCopy, serve, serveFailing, command, distinctPorts, tokens, recordOf, linkOf, pageOf, pingOf, boardPoll, end }
 }
 
 test('two copies of the same release with different mtimes, preludes, and line endings reuse the running page (#1831)', { timeout: 60_000 }, async () => {
@@ -341,6 +345,103 @@ test('a same-release copy with a different baked codexRoot replaces the running 
     assert.equal((await board.pingOf(url2)).dataDirectory, otherData)
 
     assert.equal(await board.pageOf(await board.serve(copyC, ['--quiet-board'])), url2, 'matching baked codexRoot must reuse running page')
+  } finally {
+    await board.end(urls)
+  }
+})
+
+// #2141 rows 31 to 33: a copy whose script cannot read itself back (a scanner holding it, a permission fault). The read
+// in `built` throws, so its digest is empty, in the command and in a board it starts. With `busyMarker`, its board
+// refuses to close while that file exists, as a board still sending a reply does.
+const unreadableScript = (busyMarker = null) => {
+  const read = /const text = (readFileSync\d*)\(script, "utf8"\);/g
+  assert.equal((BOARD_SCRIPT.match(read) ?? []).length, 1, 'locates the read of the script in built()')
+  let text = BOARD_SCRIPT.replace(read, () => 'const text = (() => { throw Object.assign(new Error("synthetic unreadable script"), { code: "EACCES" }) })();')
+  if (busyMarker !== null) {
+    const busy = 'const isBusySending = () => '
+    assert.equal(text.split(busy).length - 1, 1, 'locates isBusySending')
+    text = text.replace(busy, () => `${busy}process.getBuiltinModule("node:fs").existsSync(${JSON.stringify(busyMarker)}) || `)
+  }
+  return text
+}
+
+test('an unreadable script digest never counts as the same build', { timeout: 60_000 }, async () => {
+  const board = createBoardFixture()
+  const urls = []
+  try {
+    const when = new Date('2026-11-26T07:00:00Z')
+    const readable = board.writeCopy('digest-readable.mjs', { path: board.boardPath, lang: 'en' }, BOARD_SCRIPT, when)
+    const blind = board.writeCopy('digest-blind.mjs', { path: board.boardPath, lang: 'en' }, unreadableScript(), when)
+    // The running board read its digest; the command cannot read its own. A copy of another build would look the
+    // same, so the board is not asked to close: it is used, and the command says it was kept and why.
+    const first = await board.pageOf(await board.serve(readable, ['--quiet-board']))
+    urls.push(first)
+    const firstPid = board.recordOf().pid
+    const keptFirst = await board.serve(blind, ['--quiet-board'])
+    assert.equal(await board.pageOf(keptFirst), first, 'the running board is used')
+    assert.equal(board.recordOf().pid, firstPid, 'the running board was not asked to close')
+    assert.ok(keptFirst.stdout.includes(EN.serveKeptUnreadable), keptFirst.stdout)
+    assert.ok(!keptFirst.stdout.includes(EN.serveKept), `kept for an unreadable script, not for a reply: ${keptFirst.stdout}`)
+    assert.equal((await board.command(readable, ['--stop'])).stdout.trim(), EN.serveStopped)
+    // Neither could read its digest: two empty digests are not the same build either.
+    const second = await board.pageOf(await board.serve(blind, ['--quiet-board']))
+    urls.push(second)
+    assert.equal((await board.pingOf(second)).built, '')
+    const secondPid = board.recordOf().pid
+    const keptSecond = await board.serve(blind, ['--quiet-board'])
+    assert.equal(await board.pageOf(keptSecond), second, 'the running board is used')
+    assert.equal(board.recordOf().pid, secondPid, 'the running board was not asked to close')
+    assert.ok(keptSecond.stdout.includes(EN.serveKeptUnreadable), keptSecond.stdout)
+  } finally {
+    await board.end(urls)
+  }
+})
+
+test('a board that could not read its own digest is replaced like any other build', { timeout: 60_000 }, async () => {
+  const board = createBoardFixture()
+  const urls = []
+  const busy = join(board.dir, 'synthetic-sending')
+  try {
+    const when = new Date('2026-11-26T08:00:00Z')
+    const readable = board.writeCopy('built-readable.mjs', { path: board.boardPath, lang: 'en' }, BOARD_SCRIPT, when)
+    const blind = board.writeCopy('built-blind.mjs', { path: board.boardPath, lang: 'en' }, unreadableScript(busy), when)
+    // A board that could not read itself reports an empty digest; a command that reads its own replaces it.
+    const first = await board.pageOf(await board.serve(blind, ['--quiet-board']))
+    urls.push(first)
+    assert.equal((await board.pingOf(first)).built, '')
+    const second = await board.pageOf(await board.serve(readable, ['--quiet-board']))
+    urls.push(second)
+    assert.notEqual(second, first, 'the board with an empty digest is replaced')
+    assert.match((await board.pingOf(second)).built, /^[0-9a-f]{64}$/)
+    assert.equal((await board.command(readable, ['--stop'])).stdout.trim(), EN.serveStopped)
+    // One still sending a reply refuses to close: it is kept, as today, and the command says so.
+    const third = await board.pageOf(await board.serve(blind, ['--quiet-board']))
+    urls.push(third)
+    const thirdPid = board.recordOf().pid
+    writeFileSync(busy, '')
+    const kept = await board.serve(readable, ['--quiet-board'])
+    assert.equal(await board.pageOf(kept), third, 'the board still sending is used')
+    assert.equal(board.recordOf().pid, thirdPid, 'the board still sending stays')
+    assert.ok(kept.stdout.includes(EN.serveKept), kept.stdout)
+  } finally {
+    rmSync(busy, { force: true })
+    await board.end(urls)
+  }
+})
+
+test('stop still stops the board when the script digest cannot be read', { timeout: 60_000 }, async () => {
+  const board = createBoardFixture()
+  const urls = []
+  try {
+    const when = new Date('2026-11-26T09:00:00Z')
+    const readable = board.writeCopy('stop-readable.mjs', { path: board.boardPath, lang: 'en' }, BOARD_SCRIPT, when)
+    const blind = board.writeCopy('stop-blind.mjs', { path: board.boardPath, lang: 'en' }, unreadableScript(), when)
+    const url = await board.pageOf(await board.serve(readable, ['--quiet-board']))
+    urls.push(url)
+    const stopped = await board.command(blind, ['--stop'])
+    assert.equal(stopped.status, 0, stopped.stderr)
+    assert.equal(stopped.stdout.trim(), EN.serveStopped)
+    assert.equal(existsSync(board.served), false, 'the board that stopped took its address file with it')
   } finally {
     await board.end(urls)
   }
