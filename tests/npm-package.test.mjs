@@ -1141,6 +1141,9 @@ test('a Codex record whose config sits outside its recorded folder keeps the not
   save(install.records.codex, `${JSON.stringify({ ...recordOf(install, 'codex'), config: join(stale, 'hooks.json') }, null, 2)}\n`)
   const result = openOlder(f, install)
   assertNotice(install, result)
+  const argv = argvOf(f, noticeCommands(result.stderr)[0])
+  assert.ok(argv.includes('--update'), result.stderr)
+  assert.equal(resolve(valueOf(argv, '--codex-dir') ?? ''), resolve(codex), result.stderr)
   assert.equal(existsSync(stale), false, 'nothing was created where the other config points')
 }))
 
