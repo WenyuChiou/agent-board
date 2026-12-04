@@ -384,7 +384,8 @@ test('the claude that installs the plugin gets the checked git\'s folder on its 
   // A system-like folder holds the git that setup may use; the project's git is first on PATH.
   const folder = join(f.root, 'system git')
   save(join(folder, isWindows ? 'git.cmd' : 'git'), isWindows ? '@echo off\r\nexit /b 0\r\n' : '#!/bin/sh\nexit 0\n', isWindows ? undefined : 0o755)
-  f.env.PATH = [f.env.PATH, folder].join(delimiter)
+  // Before the system folders, where a machine may hold a git of its own.
+  f.env.PATH = [folder, f.env.PATH].join(delimiter)
   const before = s.preview()
   assert.equal(before.status, 0, before.stderr)
   assert.deepEqual(s.commands.calls().filter(call => call.program.startsWith('claude')), [], 'before the yes no claude started')
@@ -398,4 +399,15 @@ test('the claude that installs the plugin gets the checked git\'s folder on its 
     assert.deepEqual(entries.filter(entry => isInside(realpathSync.native(entry), project) || s.bins.includes(entry)), [], 'no folder of the project is on claude\'s PATH')
   }
   assert.equal(s.ran(), '', 'nothing of the project ran')
+}))
+
+test('setup started from the home folder still finds a codex and claude installed under home', () => fixture((_, f) => {
+  const s = scene(f, { isBare: true })
+  // Tools a person installs for themselves (~/.local/bin, npm's folder in the user profile) lie under the home folder.
+  const bin = join(f.env.HOME, '.local', 'bin')
+  for (const name of ['codex', 'claude']) save(join(bin, isWindows ? `${name}.cmd` : name), isWindows ? '@echo off' : '#!/bin/sh\nexit 0', isWindows ? undefined : 0o755)
+  const find = url => `import { findProgram } from ${url('scripts/child-start.mjs')}
+console.log(JSON.stringify({ codex: findProgram('codex') ?? null, claude: findProgram('claude', { extensions: ['.exe', '.cmd'] }) ?? null }))`
+  const found = probe(s, f, find, { cwd: f.env.HOME, env: { PATH: [bin, s.path].join(delimiter) } })
+  for (const name of ['codex', 'claude']) assert.ok(found[name] !== null && isInside(realpathSync.native(found[name]), realpathSync.native(bin)), `${name} under home was found: ${found[name]}`)
 }))

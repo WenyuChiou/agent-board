@@ -77,13 +77,15 @@ syntheticSync()
 ` : ''
   writeFileSync(script, `globalThis.AGENT_BOARD = ${JSON.stringify({ path: progress, codexRoot: data, lang: 'en' })}\n${lanPrelude}${BOARD_SCRIPT}`)
   const common = ['--home', home, '--data-dir', data, '--progress-file', progress, '--lang', 'en', '--json']
+  // Started from the home folder, as a person's own start is: no folder above it is refused, so a runner whose temporary folder
+  // lies beside the checkout cannot make the synthetic installs look like a project's.
   const command = (file, args) => {
-    const result = spawnSync(process.execPath, [file, ...args], { env, encoding: 'utf8', windowsHide: true, timeout: 20_000 })
+    const result = spawnSync(process.execPath, [file, ...args], { cwd: home, env, encoding: 'utf8', windowsHide: true, timeout: 20_000 })
     assert.equal(result.status, 0, result.stderr || String(result.error))
     return JSON.parse(result.stdout)
   }
   const start = async (...args) => {
-    const child = spawn(process.execPath, [script, '--serve-child', ...args], { env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+    const child = spawn(process.execPath, [script, '--serve-child', ...args], { cwd: home, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
     let stderr = ''
     child.stderr.setEncoding('utf8')
     child.stderr.on('data', chunk => { stderr += chunk })

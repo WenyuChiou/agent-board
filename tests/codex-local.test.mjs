@@ -2157,7 +2157,7 @@ const detectedSetupFixture = fn => fixture(f => {
     chmodSync(file, 0o755)
   }
   const run = (...args) => observeSetupResult(() => spawnSync(process.execPath, [resolve('scripts/setup-agent.mjs'), ...args], {
-    cwd: bin, env, encoding: 'utf8', windowsHide: true, timeout: 30000,
+    cwd: f.home, env, encoding: 'utf8', windowsHide: true, timeout: 30000,
   }))
   try { return fn({ ...f, env, fake, run }) }
   finally { rmSync(bin, { recursive: true, force: true }) }
