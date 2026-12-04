@@ -484,15 +484,16 @@ console.log(JSON.stringify({ real: isRefused(${JSON.stringify(shim)}), alias: is
   assert.deepEqual(probe(s, f, ask), { real: true, alias: true })
 }))
 
-test('a cmd program takes no word holding a percent sign and starts nothing', { skip: !isWindows && 'only a .cmd run through cmd.exe expands %' }, () => fixture((_, f) => {
+test('a cmd program takes no word holding a percent sign or a line break, gets /v:off, and starts nothing', { skip: !isWindows && 'only a .cmd run through cmd.exe expands %' }, () => fixture((_, f) => {
   const s = scene(f)
   const marker = join(f.root, 'cmd-ran')
   const program = join(f.root, 'stand-in.cmd')
   writeFileSync(program, `@echo off\r\necho ran>>"${marker}"\r\n`)
-  const gate = url => `import { permitStarts, startProgramSync } from ${url('scripts/child-start.mjs')}
+  const gate = url => `import { permitStarts, prepare, startProgramSync } from ${url('scripts/child-start.mjs')}
 permitStarts()
 const tried = args => { try { startProgramSync(${JSON.stringify(program)}, args); return 'started' } catch (error) { return error.code } }
-console.log(JSON.stringify([tried(['%PATH%']), tried(['line' + String.fromCharCode(10)]), tried(['plain'])]))`
-  assert.deepEqual(probe(s, f, gate), ['START_UNSAFE_WORD', 'START_UNSAFE_WORD', 'started'])
+console.log(JSON.stringify([tried(['%PATH%']), tried(['line' + String.fromCharCode(10)]), tried(['line' + String.fromCharCode(13)]), tried(['plain']), prepare(${JSON.stringify(program)}, ['plain'])[1].slice(0, 4)]))`
+  // cmd also gets /v:off, so a !NAME! is never expanded either, whatever the registry says.
+  assert.deepEqual(probe(s, f, gate), ['START_UNSAFE_WORD', 'START_UNSAFE_WORD', 'START_UNSAFE_WORD', 'started', ['/d', '/v:off', '/s', '/c']])
   assert.equal(readFileSync(marker, 'utf8').trim().split(/\r?\n/).length, 1, 'only the plain start ran')
 }))

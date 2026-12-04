@@ -50,7 +50,8 @@ export const findProgram = (name, { named, extensions = ['.exe', '.cmd', '.ps1']
 }
 
 const systemRoot = env => env.SystemRoot || process.env.SystemRoot || 'C:\\Windows'
-const prepare = (file, args, { beforeYes, tools = [], ...options }) => {
+// The program, arguments and options a start hands to spawn; exported for its test (row 25).
+export const prepare = (file, args, { beforeYes, tools = [], ...options } = {}) => {
   if (!isPermitted && beforeYes !== 'recorded-node') throw Object.assign(new Error('START_BEFORE_YES'), { code: 'START_BEFORE_YES' })
   const env = options.env ?? process.env, root = systemRoot(env), isWindows = process.platform === 'win32'
   const kept = Object.fromEntries(Object.entries(env).filter(([key]) => key.toLowerCase() !== 'path'))

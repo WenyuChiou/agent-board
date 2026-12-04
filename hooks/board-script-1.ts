@@ -187,7 +187,7 @@ export const LINES = [
 "  return;",
 "};",
 "var systemRoot = (env) => env.SystemRoot || process.env.SystemRoot || \"C:\\\\Windows\";",
-"var prepare = (file, args, { beforeYes, tools = [], ...options }) => {",
+"var prepare = (file, args, { beforeYes, tools = [], ...options } = {}) => {",
 "  if (!isPermitted && beforeYes !== \"recorded-node\")",
 "    throw Object.assign(new Error(\"START_BEFORE_YES\"), { code: \"START_BEFORE_YES\" });",
 "  const env = options.env ?? process.env, root = systemRoot(env), isWindows = process.platform === \"win32\";",
