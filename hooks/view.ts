@@ -270,11 +270,9 @@ export type Overview = { waiting: number; active: number; due: number; today: nu
 export type View = {
   now: number
   warning?: string
-  // The size warning's numbers and finished hand-kept tasks Clean up can archive (#464).
+  // The finished hand-kept tasks Clean up can archive (#464).
   details?: string
-  // The size warning is up.
-  isLarge?: true
-  // A size warning or due finished tasks make Clean up available on the page and pane.
+  // Due finished tasks make Clean up available on the page and pane.
   isCleanable?: true
   // What the board cleared in the last 7 days (retention.ts); absent when it cleared nothing.
   pruned?: string
@@ -1078,11 +1076,13 @@ export const buildView = (
       twins.set(twin, (twins.get(twin) ?? 0) + 1)
     }
   }
-  // The AI that wrote a hand-kept task: its `<!-- session=<id> -->` trailer, matched to the block with
-  // that session (or its full resume id). A trailer that matches no block names no one, and so does a
-  // task with none: both stay '' and show only in Needs you and the full list (#1866). A Claude block
-  // gives 'claude', not '', because '' on a hand-kept task means no writer. An id that blocks of two
-  // different AIs carry names no one either, so the task stays in Needs you under no AI (#1916).
+  // The AI that wrote a hand-kept task: the trailer's `agent=` when it has one (#2142), else its
+  // `<!-- session=<id> -->` matched to the block with that session (or its full resume id). A Claude
+  // block gives 'claude', not '', because '' on a hand-kept task means no writer. An id that blocks of
+  // two different AIs carry names no one, so the task stays in Needs you under no AI (#1916). A plain id
+  // that matches no block was written before `agent=` existed, when only Claude Code wrote trailers by
+  // hand, so it reads as Claude Code (#2142); nothing more is guessed, and a task with no trailer names
+  // no one. The name only places the task in a group: it gives no AI a way to deliver to it.
   const writerAgents = new Map<string, string>()
   for (const project of projects) {
     for (const task of project.tasks) {
@@ -1095,7 +1095,7 @@ export const buildView = (
     }
   }
   const agentOf = (task: ProgressTask): string =>
-    task.auto === null ? (task.writer === undefined ? '' : writerAgents.get(task.writer) ?? '') : task.auto.agent === 'claude' ? '' : task.auto.agent
+    task.auto === null ? (task.writer === undefined ? '' : task.writerAgent ?? writerAgents.get(task.writer) ?? 'claude') : task.auto.agent === 'claude' ? '' : task.auto.agent
 
   for (const project of folded.projects) {
     const name = project.name || s.uncategorized

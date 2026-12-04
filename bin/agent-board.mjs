@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { bundleFromDir } from '../scripts/bundle-text.mjs'
+import { findProgram, startOwn } from '../scripts/child-start.mjs'
 import { setupAgents } from '../scripts/setup-discovery.mjs'
 
 const pkg = fileURLToPath(new URL('..', import.meta.url))
@@ -258,95 +258,10 @@ const isJsonBoard = args.includes('--json') && !args.some(arg => managing.includ
 const isWin = process.platform === 'win32'
 // --chat output may be pasted into a chat app, so it shows the home folder as ~, as the board's own --chat does.
 const shown = path => isChat && home && (isWin ? path.toLowerCase().startsWith(home.toLowerCase()) : path.startsWith(home)) ? `~${path.slice(home.length)}` : path
-// #1314, #1790: an install's records say which home and which host folders setup wrote. The board command's update,
-// and the command in its notice, read them there; a host's folder as setup --update reads it (scripts/setup-agent.mjs).
-const same = (one, other) => isWin ? resolve(one).toLowerCase() === resolve(other).toLowerCase() : resolve(one) === resolve(other)
-// A folder whose name starts with `..` (`..codex`) is inside; only `..` itself, or `..` and a separator, leaves it.
-const inside = (folder, path) => { const rest = relative(folder, path); return rest === '' || rest !== '..' && !rest.startsWith(`..${sep}`) && !isAbsolute(rest) }
-const isFull = value => typeof value === 'string' && isAbsolute(value)
-const isFolder = path => { try { return statSync(path).isDirectory() } catch { return false } }
-const up = (path, depth) => depth ? up(dirname(path), depth - 1) : path
-// The one folder the recorded files ending in `tail` sit in, a `.new` copy beside such a file included.
-const folderOf = (files, tail, skip) => {
-  const found = files.filter(isFull).map(one => resolve(one).replace(/(\.(?:toml|md))\.new$/, '$1'))
-    .filter(one => !(skip && same(one, skip)) && same(one, join(up(one, tail.length), ...tail)))
-    .map(one => up(one, tail.length))
-  return found.every(one => same(one, found[0])) ? found[0] : undefined
-}
-const skillTail = ['skills', 'agent-board', 'SKILL.md']
-// Cursor, Muse and Antigravity have no folder flag: their recorded config sits this many folders under their home.
-const homeDepth = { cursor: 2, muse: 3, antigravity: 3 }
-// Hermes Agent's folder when setup gets no --hermes-dir (keep in step with hermesHome in scripts/setup-agent.mjs).
-const hermesHome = base => {
-  const named = process.env.HERMES_HOME?.trim()
-  if (named) return named
-  if (!isWin) return join(base, '.hermes')
-  const local = process.env.LOCALAPPDATA?.trim()
-  const own = process.env.USERPROFILE ?? process.env.HOME
-  return local && own !== undefined && same(own, base) ? join(local, 'hermes') : join(base, 'AppData', 'Local', 'hermes')
-}
-// The hosts with a folder flag: the folder setup picks without it, and where a record shows the one it used: its
-// `hostDir` (#1785), else `depth` folders above its config, else around its file ending in `tail`.
-const hosts = {
-  codex: { usual: base => process.env.CODEX_HOME || join(base, '.codex'), depth: 1 },
-  grok: { usual: base => process.env.GROK_HOME || join(base, '.grok'), depth: 2 },
-  hermes: { usual: hermesHome, depth: 1, tail: skillTail },
-  opencode: { usual: base => process.env.OPENCODE_CONFIG_DIR || join(process.env.XDG_CONFIG_HOME || join(base, '.config'), 'opencode'), tail: ['plugins', 'agent-board-local.js'] },
-  openclaw: { usual: base => process.env.OPENCLAW_STATE_DIR || join(base, '.openclaw'), tail: skillTail },
-  deepseek: { usual: base => process.env.DSH_HOME || join(base, '.dsh'), tail: skillTail },
-}
-const installOf = (root, agent) => {
-  let owned
-  try { owned = JSON.parse(readFileSync(join(root, `install-${agent}.json`), 'utf8')) } catch {}
-  if (owned === null || typeof owned !== 'object') return { agent, base: home, isReachable: false }
-  const files = Object.keys(owned.files ?? {})
-  const config = isFull(owned.config) ? resolve(owned.config) : undefined
-  const depth = homeDepth[agent]
-  // The home setup wrote for: the one the config sits under, else the one holding the shared skill each agent records.
-  const base = (depth ? config && up(config, depth) : folderOf(files, ['.agents', ...skillTail])) ?? home
-  const host = hosts[agent]
-  const configFolder = host?.depth && config ? up(config, host.depth) : undefined
-  const folder = !host ? undefined : isFull(owned.hostDir) ? resolve(owned.hostDir)
-    : configFolder ?? (host.tail ? folderOf(files, host.tail, join(base, '.agents', ...skillTail)) : undefined)
-  // Codex, Grok, Cursor, Muse and Antigravity are reached in the home and folder their record names; OpenCode,
-  // OpenClaw, DeepSeek and Hermes only in this home, as before (#1790, Later).
-  const isThisHomeOnly = host?.tail !== undefined
-  const within = isThisHomeOnly ? [home, root] : [base, root, folder]
-  const paths = [...files, ...(owned.config === undefined ? [] : [owned.config])]
-  const isReachable = (isThisHomeOnly ? same(base, home) : !host || folder !== undefined)
-    && paths.every(path => isFull(path) && within.some(one => one && inside(one, path)))
-  return { agent, base, folder, isReachable }
-}
-// The options that say where an install is, for setup run from this account.
-const placeOf = (root, base) => [
-  ...(resolve(base) !== resolve(home) ? [['--home', base]] : []),
-  ...(root !== join(base, '.agent-board') ? [['--data-dir', root]] : []),
-]
-// Bare where no shell reads anything into it; in double quotes where those keep it as it is; else in the single
-// quotes of the shell the notice is written for. In PowerShell a list's commas need quotes too (npx.ps1 splits them).
-const quoted = value => !(isWin ? /[^\w.:\\/~@+=-]/ : /[^\w.:/~@+,=-]/).test(value) ? value
-  : !(isWin ? /[$`"\u201C-\u201E]/ : /[$`"\\!]/).test(value) ? `"${value}"`
-    : isWin ? `'${value.replace(/['\u2018-\u201B]/g, '$&$&')}'` : `'${value.replaceAll("'", "'\\''")}'`
-// --chat keeps the home out of the command in a form the shell still expands: `~/` before the quoted rest (a quoted
-// `~` stays a `~`), and in PowerShell, which passes `~` to a program as it is, the profile variable in double quotes.
-const argument = value => {
-  if (!isChat || !isAbsolute(value) || !inside(home, value)) return quoted(value)
-  const rest = relative(home, value)
-  if (isWin) return `"$env:USERPROFILE${rest && `\\${rest.replace(/[`$"\u201C-\u201E]/g, '`$&')}`}"`
-  return rest ? `~/${quoted(rest)}` : '~'
-}
-const setupCommand =(root, base, installs) => {
-  const options = [
-    ...(installs.length ? [['--agent', installs.map(one => one.agent).join(',')]] : []),
-    ...placeOf(root, base),
-    ...installs.filter(one => one.folder && !same(one.folder, hosts[one.agent].usual(base))).map(one => [`--${one.agent}-dir`, one.folder]),
-  ]
-  return `npx ${name}@${v} setup${options.map(([option, value]) => ` ${option} ${argument(value)}`).join('')}`
-}
 const code = error => error?.code ?? error?.name ?? 'UNKNOWN'
-const run =(path, passed, { isSetup = false, isRemove = false, env = process.env } = {}) => {
+const run = (path, passed, { isSetup = false, isRemove = false, env = process.env } = {}) => {
   const setupCmd = isRemove ? `npx ${name} remove` : `npx ${name} setup`
-  const result = spawnSync(process.execPath, [path, ...passed], { stdio: isSetup ? ['inherit', 'inherit', 'pipe'] : 'inherit', encoding: 'utf8', env: isSetup ? { ...env, AGENT_BOARD_SETUP_COMMAND: setupCmd } : env, windowsHide: true })
+  const result = startOwn(path, passed, { stdio: isSetup ? ['inherit', 'inherit', 'pipe'] : 'inherit', encoding: 'utf8', env: isSetup ? { ...env, AGENT_BOARD_SETUP_COMMAND: setupCmd } : env, windowsHide: true })
   if (result.error) {
     console.error(message(`agent-board: could not start ${shown(path)} (${code(result.error)}).`, `agent-board：無法啟動 ${shown(path)}（${code(result.error)}）。`, `agent-board：无法启动 ${shown(path)}（${code(result.error)}）。`))
     process.exit(1)
@@ -395,9 +310,9 @@ const candidates = candidatesFor(dataDir)
 let installed = isFileAt(candidates)
 // Setup owns the preview and the single consent question for both entry points.
 if (!installed && args.length === 0 && process.stdin.isTTY && process.stdout.isTTY) {
-  const setup = [join(pkg, 'scripts/setup-agent.mjs')]
+  const setup = join(pkg, 'scripts/setup-agent.mjs')
   const setupEnv = { ...process.env, AGENT_BOARD_SETUP_COMMAND: `npx ${name} setup` }
-  const result = spawnSync(process.execPath, setup, { stdio: ['inherit', 'inherit', 'pipe'], encoding: 'utf8', env: setupEnv, windowsHide: true })
+  const result = startOwn(setup, [], { stdio: ['inherit', 'inherit', 'pipe'], encoding: 'utf8', env: setupEnv, windowsHide: true })
   process.stderr.write(result.stderr ?? (result.error ? `${result.error.message}\n` : ''))
   if (result.status !== 0) process.exit(result.status ?? 1)
   installed = isFileAt(candidates)
@@ -411,6 +326,9 @@ if (!installed) {
 }
 const prelude = headOf(installed)
 language = chosenLang(prelude)
+// Set below when the installed board is not this package's build: it is then handed a checked Codex and a PATH that starts
+// with Node's folder (#2195).
+let isOlderBoard = false
 // The first line holds account settings, so it must not affect build comparisons.
 const hash = text => createHash('sha256').update(text.includes('\n') ? text.slice(text.indexOf('\n') + 1) : '').digest('hex')
 // --chat and --status read the board through the installed script, so on their own they skip
@@ -424,6 +342,7 @@ if ((!isChat && !args.includes('--status')) || args.includes('--json')) {
     const digest = hash(readFileSync(installed, 'utf8'))
     // Setup prepends account settings to the raw bundle; align that header here.
     if (digest !== hash(`\n${bundled}`)) {
+      isOlderBoard = true
       const releases = readFileSync(join(pkg, 'hooks/released.ts'), 'utf8')
       let old
       for (const match of releases.matchAll(/version:\s*'([^']+)'\s*,\s*board:\s*\[([^\]]*)\]/g)) {
@@ -440,30 +359,37 @@ if ((!isChat && !args.includes('--status')) || args.includes('--json')) {
         let agents = listed(root)
         // A moved data folder: the board script's own folder is where the board is now.
         if (!agents) { root = dirname(installed); agents = listed(root) ?? [] }
-        const installs = agents.map(agent => installOf(root, agent))
-        const homes = installs.map(one => one.base).filter((one, at, all) => all.findIndex(other => same(other, one)) === at)
-        const gone = [...new Set(installs.flatMap(one => [one.base, one.folder]).filter(one => one && !isFolder(one)))]
-        // One setup run covers one home, so records that name two get a command for each.
-        const commands = (homes.length ? homes : [home]).map(base => setupCommand(root, base, installs.filter(one => same(one.base, base))))
-        const lines = commands.join('\n  ')
-        const missing = gone.map(shown).join(', ')
-        const notice = (commands.length === 1
-          ? message(`agent-board ${v}: the board script at ${path} is from ${old}. To update it, preview: ${lines}, then add --apply.`, `agent-board ${v}：${path} 的看板程式是 ${old} 版。更新前先預覽：${lines}，再加上 --apply。`, `agent-board ${v}：${path} 的看板程序是 ${old} 版。更新前先预览：${lines}，再加上 --apply。`)
-          : message(`agent-board ${v}: the board script at ${path} is from ${old}, and its records name more than one home. To update it, preview each of these, then add --apply to it:\n  ${lines}`, `agent-board ${v}：${path} 的看板程式是 ${old} 版，安裝紀錄指向不只一個家目錄。更新前逐一預覽下面的指令，再各自加上 --apply：\n  ${lines}`, `agent-board ${v}：${path} 的看板程序是 ${old} 版，安装记录指向不止一个主目录。更新前逐一预览下面的命令，再各自加上 --apply：\n  ${lines}`))
-          + (gone.length ? `${commands.length === 1 ? ' ' : '\n'}${message(`A recorded folder is gone: ${missing}.`, `安裝紀錄裡的資料夾不在了：${missing}。`, `安装记录里的文件夹不在了：${missing}。`)}` : '')
+        const folder = shown(root)
+        const opts = (agents.length ? ` --agent ${agents.join(',')}` : '') + (root !== join(home, '.agent-board') ? ` --data-dir ${/[^\w.:\\/~@+,=-]/.test(folder) ? `"${folder}"` : folder}` : '')
+        const notice = message(`agent-board ${v}: the board script at ${path} is from ${old}. To update it, preview: npx ${name}@${v} setup${opts}, then add --apply.`, `agent-board ${v}：${path} 的看板程式是 ${old} 版。更新前先預覽：npx ${name}@${v} setup${opts}，再加上 --apply。`, `agent-board ${v}：${path} 的看板程序是 ${old} 版。更新前先预览：npx ${name}@${v} setup${opts}，再加上 --apply。`)
         // A person opening the board in a terminal gets the update itself, with setup's one question, in the install root
         // the script names (#1314). Declined or failed, the board still opens on the script that is there. Only opening
         // the board does this: stop, reports, hook events and management commands run as they are, with the notice (#1783).
-        // The whole list must read as a board view (boardViews) (#1783). It runs only where the records name one home,
-        // every recorded folder is there and every recorded file is where installOf looks; setup then takes each host's
-        // folder from its record itself (#1785). Any other install keeps the notice (#1790).
-        const isLaidOut = installs.every(one => one.isReachable) && homes.length < 2 && gone.length === 0
-        if (process.stdin.isTTY && process.stdout.isTTY && isBoardView(args) && isLaidOut) {
+        // The whole list must read as a board view (boardViews) (#1783). The install must be laid out as setup lays it
+        // out now: every file its records name in this home or the data folder, and Codex and Grok in the folder setup
+        // picks now (CODEX_HOME or GROK_HOME, else the usual one). Any other install keeps the notice (#1790).
+        const same = (one, other) => process.platform === 'win32' ? resolve(one).toLowerCase() === resolve(other).toLowerCase() : resolve(one) === resolve(other)
+        // A folder whose name starts with `..` (`..codex`) is inside; only `..` itself, or `..` and a separator, leaves it.
+        const inside = (folder, path) => { const rest = relative(folder, path); return rest === '' || rest !== '..' && !rest.startsWith(`..${sep}`) && !isAbsolute(rest) }
+        const hosts = { codex: ['CODEX_HOME', '.codex', 1], grok: ['GROK_HOME', '.grok', 2] }
+        const isLaidOut = () => agents.every(agent => {
+          let owned
+          try { owned = JSON.parse(readFileSync(join(root, `install-${agent}.json`), 'utf8')) } catch { return false }
+          if (owned === null || typeof owned !== 'object') return false
+          const paths = [...Object.keys(owned.files ?? {}), ...(owned.config === undefined ? [] : [owned.config])]
+          if (!paths.every(path => typeof path === 'string' && isAbsolute(path) && (inside(home, path) || inside(root, path)))) return false
+          const host = hosts[agent]
+          if (host === undefined) return true
+          const [variable, usual, depth] = host
+          if (typeof owned.config !== 'string') return false
+          return same(depth === 1 ? dirname(owned.config) : dirname(dirname(owned.config)), process.env[variable] || join(home, usual))
+        })
+        if (process.stdin.isTTY && process.stdout.isTTY && isBoardView(args) && isLaidOut()) {
           // The board is chosen already, so a progress file the environment names may be another board's: setup keeps
           // the one the install's own record names (#1783).
           const setupEnv = { ...process.env, AGENT_BOARD_SETUP_COMMAND: `npx ${name}@${v} setup` }
           for (const key of Object.keys(setupEnv)) if (key.toUpperCase() === 'CLAUDE_PROGRESS_FILE') delete setupEnv[key]
-          const update = spawnSync(process.execPath, [join(pkg, 'scripts/setup-agent.mjs'), '--update', '--from-launcher', ...(agents.length ? ['--agent', agents.join(',')] : []), ...placeOf(root, homes[0] ?? home).flat()], { stdio: 'inherit', env: setupEnv, windowsHide: true })
+          const update = startOwn(join(pkg, 'scripts/setup-agent.mjs'), ['--update', '--from-launcher', ...(agents.length ? ['--agent', agents.join(',')] : []), ...(root !== join(home, '.agent-board') ? ['--data-dir', root] : [])], { stdio: 'inherit', env: setupEnv, windowsHide: true })
           if (update.signal) { process.kill(process.pid, update.signal); process.exit(1) }
           // A setup that could not start printed nothing, and one that did not finish (a conflict, an install it does
           // not find from here) may leave the older script as it was: then the notice names the command too (#1783).
@@ -489,4 +415,8 @@ if ((!isChat && !args.includes('--status')) || args.includes('--json')) {
 const env = dataDir ? { ...process.env } : process.env
 if (dataDir) delete env.CLAUDE_PROGRESS_FILE
 // An explicit install root selects both the program and its records; progress may belong to another board.
-run(installed, [...passArgs, ...(dataDir ? ['--data-dir', dataDir] : [])], { env: { ...env, AGENT_BOARD_PACKAGE_VERSION: v } })
+// The older script looks for Codex itself, on the PATH of the folder it was opened from: it gets the one found here, by the same
+// check as setup's (or none, which turns Codex off), and Node's folder first, so a Codex that starts `env node` finds the real Node.
+const pathKey = Object.keys(env).find(key => key.toLowerCase() === 'path') ?? 'PATH'
+const older = isOlderBoard && env.AGENT_BOARD_CODEX_BIN === undefined ? { AGENT_BOARD_CODEX_BIN: findProgram('codex') ?? '', [pathKey]: [dirname(process.execPath), env[pathKey]].filter(Boolean).join(delimiter) } : {}
+run(installed, [...passArgs, ...(dataDir ? ['--data-dir', dataDir] : [])], { env: { ...env, ...older, AGENT_BOARD_PACKAGE_VERSION: v } })

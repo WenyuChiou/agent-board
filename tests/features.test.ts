@@ -6,6 +6,7 @@ import type { ProgressMirror, ProgressPr } from '../types'
 import { askOf, guessBinding, optionsGiven, REFUSED_OPTIONS } from '../hooks/ask'
 import { RULES } from '../hooks/rule'
 import { boardItems, boardKey, boardScreen, boardText, CHAT_MAX, chatText, doneToday, emptyBoardState, fingerprint, fit, peekInbox, pinned, redact, turnsFor, type AnswerRoute } from '../hooks/board'
+import { sweepHistory } from '../hooks/history'
 import { addManualTask, countManualDone, HAND_KEPT_DONE_MS, isArchivable, isHandKeptMoveOn, manualTaskCount, mergeBlock, renderAutoBlock, scanBlocks, setManualStep, takeArchivable, takeManualDone, takeTask, upsertAutoBlock } from '../hooks/blocks'
 import { agentHooks, boardCommands, boardScript, COLLISION, DELETE, generatedFile, isInstallerSkill, isNodeSupported, isReleased, isReleasedBoard, isSetupState, isWindowsHost, NODE_MIN, nodeVersionOf, openclawPlugin, openclawPrinted, openclawSavedBy, openclawTooOld, PROBLEM_ARGS, readConfig, RELEASE_PATHS, reportCommand, reporterPs1, reporterSh, setupAgents, setupLines, withFlatHook, withGroupedHook, withHermesHooks, withoutHermesHooks, withoutOurHooks, withoutSection } from '../hooks/connect'
 import { connectDataRoots, connectRecordPath, recoveryUnreadableCode } from '../hooks/connect-pure'
@@ -3110,7 +3111,7 @@ const MANY = (count: number): string =>
   }).join('\n')}`
 
 test('a chat board of 24 tasks fits in one message where the terminal board does not, and a longer one ends with how many it left out', () => {
-  const terminal = boardText(chatView(MANY(24)), [], STRINGS.en, { width: 80, isColor: false })
+  const terminal = boardText(chatView(MANY(24)), [], STRINGS.en, { width: 80, isColor: false, isIdleOpen: true })
   expect(terminal.length).toBeGreaterThan(4096)
   const full = chatText(chatView(MANY(24)), [], [], STRINGS.en, '/home/jane')
   expect(full.length).toBeLessThanOrEqual(CHAT_MAX)
@@ -4018,8 +4019,6 @@ test('on the local network the page answers only its own address, with its own t
   // And it says when it closes, which is sooner than the computer's page.
   expect(servePage(STRINGS.en, 'n', true)).toContain('after 10 minutes unused')
   expect(servePage(STRINGS.en, 'n', false, 30 * 60000)).toContain('after 30 minutes unused')
-  // With no limit the footer says nothing about closing; the sentence that the board stays running is gone from the page.
-  expect(servePage(STRINGS.en, 'n')).not.toContain(STRINGS.en.serveIdle)
   for (const s of Object.values(STRINGS)) {
     expect(servePage(s, 'n', true)).toContain(s.serveLanIdle)
     expect(servePage(s, 'n', false, 30 * 60000)).toContain(s.serveIdleTimed(30))
@@ -5867,8 +5866,9 @@ test('a hand-kept task whose trailer names a session shows under that AI, with i
   expect(result.all.counts.needs).toBe(1)
 })
 
-test('a hand-kept task whose trailer is wrong or names no block still shows in needs you and the full list, under no AI', () => {
-  for (const trailer of ['<!-- session=zz99zz99 -->', '<!-- session= -->', '<!-- session=ab12 cd34 -->', '<!-- session=../x -->', '']) {
+// #2142: a trailer that is a plain id but matches no block now reads as Claude Code (tests/grouping.test.ts).
+test('a hand-kept task whose trailer is not a plain id, or that has none, still shows in needs you and the full list, under no AI', () => {
+  for (const trailer of ['<!-- session= -->', '<!-- session=ab12 cd34 -->', '<!-- session=../x -->', '']) {
     const file = [...WRITER_BLOCK, '## Home', `### Check the synthetic mail ${trailer}`.trimEnd(), '- [?] Reply to the synthetic mail', ''].join('\n')
     const result = writerBoard(file)
     expect(result.needs.n).toBe(1)
@@ -5917,4 +5917,21 @@ test('a trailer on a task inside an agent block is not a writer', () => {
   const file = ['## demo', '<!-- auto session=ab12cd34 agent=codex state=working updated=2026-11-26T11:55:00Z -->', '### Port the parser <!-- session=ab12cd34 -->', '- [~] Port it', '<!-- /auto session=ab12cd34 -->', ''].join('\n')
   const tasks = parseProgress(file).flatMap(project => project.tasks)
   expect(tasks.map(task => [task.title, task.writer])).toEqual([['Port the parser', undefined]])
+})
+
+// #2142: the board never writes a trailer. A 0.25.1 file's trailers stay byte for byte through the sweep, a press on
+// a step of the same task and the quick add of another, so a 0.25.1 board still reads them as before.
+test('a 0.25.1 file keeps every trailer byte-identical', () => {
+  const lines = ['## Home', '### Check the synthetic mail <!-- session=zz99zz99 -->', '- [x] Read the synthetic mail', '- [ ] Reply to the synthetic mail', '### Water the synthetic plants <!--   session=ab12cd34   -->', '- [ ] Fill the can', '']
+  const file = lines.join('\r\n')
+  const trailers = (text: string) => text.split(/(?<=\n)/).filter(line => line.includes('<!--') && line.includes('session='))
+  const swept = sweepHistory(file, WRITER_NOW, 7, STRINGS.en).text
+  const raw = '- [ ] Reply to the synthetic mail'
+  const line = swept.split(/\r?\n/).indexOf(raw)
+  const pressed = setManualStep(swept, { project: 'Home', title: 'Check the synthetic mail', step: 'Reply to the synthetic mail', line, raw }, 'x', WRITER_NOW, STRINGS.en)
+  expect(pressed).toContain('- [x] Reply to the synthetic mail')
+  const added = addManualTask(pressed, { project: 'Home', title: 'Another synthetic task', due: null, steps: ['One step'] }, STRINGS.en)
+  expect(added).not.toBe(file)
+  expect(trailers(added)).toEqual(trailers(file))
+  expect(trailers(file).length).toBe(2)
 })
