@@ -130,8 +130,14 @@ const nativeCodex = f => {
   writeFileSync(executable, 'synthetic executable')
   const prelude = `import syntheticChild from 'node:child_process'
 import { syncBuiltinESMExports as syncSyntheticChild } from 'node:module'
+import { realpathSync as syntheticReal } from 'node:fs'
 const spawnSyntheticChild = syntheticChild.spawn
-syntheticChild.spawn = (file, args, options) => file === ${JSON.stringify(executable)}
+// The board starts the real file (links and 8.3 short names resolved), so the stand-in is matched by its real path too.
+const isSyntheticExecutable = file => {
+  if (file === ${JSON.stringify(executable)}) return true
+  try { return typeof file === 'string' && syntheticReal.native(file) === syntheticReal.native(${JSON.stringify(executable)}) } catch { return false }
+}
+syntheticChild.spawn = (file, args, options) => isSyntheticExecutable(file)
   ? spawnSyntheticChild(process.execPath, [${JSON.stringify(standIn)}, ...args], options)
   : spawnSyntheticChild(file, args, options)
 syncSyntheticChild()

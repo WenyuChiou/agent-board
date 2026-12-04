@@ -411,3 +411,22 @@ console.log(JSON.stringify({ codex: findProgram('codex') ?? null, claude: findPr
   const found = probe(s, f, find, { cwd: f.env.HOME, env: { PATH: [bin, s.path].join(delimiter) } })
   for (const name of ['codex', 'claude']) assert.ok(found[name] !== null && isInside(realpathSync.native(found[name]), realpathSync.native(bin)), `${name} under home was found: ${found[name]}`)
 }))
+
+test('a home and a start folder reached through a link are compared by their real paths', () => fixture((_, f) => {
+  const s = scene(f, { isBare: true })
+  // The person's home and project are named by links (a short 8.3 name, a linked profile folder): a codex under the real home
+  // is found, and the project's own, found through the link the setup was started in, is refused.
+  const bin = join(f.env.HOME, '.local', 'bin')
+  save(join(bin, isWindows ? 'codex.cmd' : 'codex'), isWindows ? '@echo off' : '#!/bin/sh\nexit 0', isWindows ? undefined : 0o755)
+  const homeLink = join(f.root, 'home link'), projectLink = join(f.root, 'project link')
+  symlinkSync(f.env.HOME, homeLink, isWindows ? 'junction' : 'dir')
+  symlinkSync(s.project, projectLink, isWindows ? 'junction' : 'dir')
+  const find = url => `import { findProgram } from ${url('scripts/child-start.mjs')}
+console.log(JSON.stringify(findProgram('codex') ?? null))`
+  const homeEnv = { HOME: homeLink, USERPROFILE: homeLink }
+  const home = join(homeLink, '.local', 'bin')
+  const both = probe(s, f, find, { cwd: projectLink, env: { ...homeEnv, PATH: [join(projectLink, 'node_modules', '.bin'), home, s.path].join(delimiter) } })
+  assert.ok(both !== null && isInside(realpathSync.native(both), realpathSync.native(bin)), `the codex under home was found: ${both}`)
+  const only = probe(s, f, find, { cwd: projectLink, env: { ...homeEnv, PATH: [join(projectLink, 'node_modules', '.bin'), s.path].join(delimiter) } })
+  assert.equal(only, null, 'the project\'s own codex, reached through the link, is refused')
+}))
