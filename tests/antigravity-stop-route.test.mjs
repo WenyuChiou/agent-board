@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { createRequire, registerHooks, syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -2316,17 +2316,24 @@ const giveBackWorld = (release, check) => fixture('antigravity-cli', async f => 
   let srv
   let isStopped = false
   let claimed = null
+  let claimRef = null
   const tries = []
   srv = await f.startStandInServer(100, {
-    onAction: (action, count) => {
-      if (action === 'mailbox-turn' && !isStopped && srv.storeState().messages.some(one => one.status === 'queued')) { isStopped = true; f.cancelInLog() }
-      if (action !== 'mailbox-release') return null
-      tries.push(count)
-      return release.before?.(count) ?? null
+    // Only the give-backs of the hold's claim, by its ref, are tries, counted from 1. A late take that claimed nothing hands its
+    // own ref back (#990), which gives back nothing and is applied as it comes, even when the board reads it after the claim.
+    onAction: (action, _count, body) => {
+      if (action !== 'mailbox-release' || claimRef === null || body.ref !== claimRef) return null
+      tries.push(tries.length + 1)
+      return release.before?.(tries.length) ?? null
     },
-    onApplied: (action, count) => {
-      if (action === 'mailbox-turn' && claimed === null) claimed = srv.storeState().messages.find(one => one.id === 'msg-given-back' && one.status === 'uncertain')?.claimed ?? null
-      return action === 'mailbox-release' ? release.after?.(count) ?? null : null
+    // The person takes the turn as the hold claims the answer, not as a look reaches the board: on a loaded runner a look can
+    // reach this board after its 150 ms, and the board then claims nothing (mailboxAction's `before`), so the hold looks again.
+    onApplied: (action, _count, body) => {
+      if (action === 'mailbox-turn' && claimed === null) {
+        claimed = srv.storeState().messages.find(one => one.id === 'msg-given-back' && one.status === 'uncertain' && one.ref === body.ref)?.claimed ?? null
+        if (claimed !== null) { isStopped = true; claimRef = body.ref; f.cancelInLog() }
+      }
+      return action === 'mailbox-release' && claimRef !== null && body.ref === claimRef ? release.after?.(tries.length) ?? null : null
     },
   })
   const pending = f.spawnAsync('StopWait', {}, { deadlineMs: 6000 })
@@ -2409,16 +2416,20 @@ describe('agy give-back when the hook ends with it unanswered (#2084)', { concur
     f.writeWaitingBlock()
     let srv
     let isStopped = false
+    let claimRef = null
     let releases = 0
     srv = await f.startStandInServer(100, {
-      onAction: action => {
-        if (action === 'mailbox-release') releases += 1
+      // Only a give-back of the hold's claim, by its ref: a late take that claimed nothing hands its own ref back (#990), and on
+      // a loaded runner the board may read that after the claim.
+      onAction: (action, count, body) => {
+        if (action === 'mailbox-release' && claimRef !== null && body.ref === claimRef) releases += 1
         return null
       },
       // The board stops right after it handed the hold the answer, as the person cancels the turn.
       onApplied: (action, count, body) => {
         if (action === 'mailbox-turn' && !isStopped && srv.storeState().messages.some(one => one.status === 'uncertain' && one.ref === body.ref)) {
           isStopped = true
+          claimRef = body.ref
           f.cancelInLog()
           srv.stop()
         }
@@ -2445,12 +2456,13 @@ test("agy hold gives back an answer queued before the turn ended when agy logs m
   f.writeWaitingBlock()
   let isBusy = false
   const srv = await f.startStandInServer(100, {
-    // More than 16 MiB of other work, then the person's own text, while the hook's first look waits for the board.
-    onAction: action => {
+    // agy's log grows by more than 16 MiB while the hook's first look waits for the board's answer: more than one look reads. It
+    // grows once the board took the look, and by setting its size, not by writing 17 MiB, so the board still answers within the
+    // look's 150 ms: a write of that size took up to 359 ms on a loaded machine, and the look then timed out (#2183).
+    onApplied: action => {
       if (action === 'mailbox-turn' && !isBusy) {
         isBusy = true
-        for (let i = 0; i < 17; i++) f.logLine(`synthetic busy line ${i} ${'x'.repeat(1_048_576)}`)
-        f.sendNowInLog()
+        truncateSync(f.agyLog, statSync(f.agyLog).size + 17 * 1_048_576)
       }
       return null
     },
@@ -2461,6 +2473,9 @@ test("agy hold gives back an answer queued before the turn ended when agy logs m
   assert.ok(isBusy)
   assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
   assert.ok(srv.mailboxTurnCalls[0]?.hasMessage, 'the first look claimed the answer')
+  // The hook read that claim, so it was the hold's give-back, not the look's own hand-back of a claim it stopped waiting for
+  // (#990), that put the answer back.
+  assert.doesNotMatch(res.stderr, /mailbox deferred/, 'the first look\'s answer reached the hook')
   assert.equal(srv.storeState().messages.find(one => one.id === 'msg-before-busy-log').status, 'queued')
   assert.equal(srv.pingCount, 0)
 }))

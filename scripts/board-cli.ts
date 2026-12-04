@@ -33,6 +33,7 @@ import type { ProgressProject } from '../types'
 import { boardVersion, startServer } from './board-serve'
 import { moveLockAside, readQueuedMessaging } from './board-messaging'
 import { explicitCodexExecutable, resolveCodexExecutable, testClients, testUnloadMs } from './codex-receiver.mjs'
+import { findProgram, permitStarts, startedIn, startOwnAsync, useDataFolder } from './child-start.mjs'
 import { readSettings, settingsLockName, updateSettings } from './settings-file'
 import { claimMessageStore, hasLiveClaims, holderDeps, ownerRecordOf, pageState as storePageState, patiently, settleStoreHolder, untilDeadline, type OwnerRead, type PageProbe, type PageState as StorePageState, type StartPass } from './message-store-claim'
 import { waitForPublishedRecord } from './backoff-publish'
@@ -495,7 +496,7 @@ const placeQuestionFile = (from: string, to: string): boolean => {
     // Move-Item, as the pane uses: a .NET method call is refused under Constrained Language Mode.
     ? [system32('WindowsPowerShell/v1.0/powershell.exe'), ['-NoProfile', '-NonInteractive', '-Command', `Move-Item -LiteralPath ${quote(source)} -Destination ${quote(target)} -ErrorAction Stop`]] as const
     : ['mv', ['-n', '--', source, target]] as const
-  const ran = spawnSync(tool, [...argv], { cwd: dirname(path), stdio: 'ignore', timeout: 10000, windowsHide: true })
+  const ran = spawnSync(tool, [...argv], { cwd: dirname(path), stdio: 'ignore', timeout: 10000, windowsHide: true }) // start-ok: board-server helper (#2214 changes how it is started)
   forget()
   const isMoved = ran.status === 0 && !existsSync(source)
   if (isMoved) writes += 1
@@ -1235,7 +1236,7 @@ const copy = (text: string): boolean => {
   // and runs hidden so no console window flashes.
   const isNative = tools.some(([tool, rest]) => {
     const isPowershell = tool === powershell()
-    return spawnSync(tool, rest, { cwd: dirname(path), input: isPowershell ? undefined : text, stdio: ['pipe', 'ignore', 'ignore'], timeout: isPowershell ? 5000 : 2000, windowsHide: isPowershell }).status === 0
+    return spawnSync(tool, rest, { cwd: dirname(path), input: isPowershell ? undefined : text, stdio: ['pipe', 'ignore', 'ignore'], timeout: isPowershell ? 5000 : 2000, windowsHide: isPowershell }).status === 0 // start-ok: board-server helper (#2214 changes how it is started)
   })
   return isNative || isOsc
 }
@@ -1289,7 +1290,7 @@ const windowsStart = (bins: string | string[], argv: string[], options: WindowsS
     graceMs: options.graceMs,
     allowExternalEscape: !(process.env.AGENT_BOARD_TEST_PID && process.env.AGENT_BOARD_TEST_NO_JOB_ESCAPE === '1'),
   })
-  return spawn(system32('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')], {
+  return spawn(system32('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')], { // start-ok: board-server helper (#2214 changes how it is started)
     cwd: dirname(path), stdio: options.isPiped ? ['ignore', 'pipe', 'pipe'] : 'ignore', windowsHide: true, env: options.env,
   })
 }
@@ -1318,7 +1319,7 @@ const dockLaunch = (programs: string[], target: string, done: (result: LaunchRes
   const command = dockCommand(list, psWildcardLiteral(dirname(path)), LAUNCH_GRACE_MS)
   let child: ChildProcess
   try {
-    child = spawn(system32('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')], {
+    child = spawn(system32('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')], { // start-ok: board-server helper (#2214 changes how it is started)
       cwd: dirname(path), stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true,
     })
   } catch {
@@ -1350,7 +1351,7 @@ const openInBrowser = (target: string, done: (result: LaunchResult) => void, asA
     // Waited on only for the launch grace: with no desktop, xdg-open can run a text browser that
     // never returns, and the agent's command would wait with it.
     try {
-      watchLaunch(spawn(opener[0] as string, opener[1] as string[], { cwd: dirname(path), detached: true, stdio: 'ignore', windowsHide: true }), finish)
+      watchLaunch(spawn(opener[0] as string, opener[1] as string[], { cwd: dirname(path), detached: true, stdio: 'ignore', windowsHide: true }), finish) // start-ok: board-server helper (#2214 changes how it is started)
     } catch {
       finish('failed')
     }
@@ -1413,7 +1414,7 @@ const openInBrowser = (target: string, done: (result: LaunchResult) => void, asA
     const bin = candidates[index]!
     try {
       if (!isInstalled(bin)) return tryCandidate(index + 1)
-      watchLaunch(spawn(bin, [`--app=${target}`], { cwd: dirname(path), detached: true, stdio: 'ignore', windowsHide: false }), result => result === 'failed' ? tryCandidate(index + 1) : done(result))
+      watchLaunch(spawn(bin, [`--app=${target}`], { cwd: dirname(path), detached: true, stdio: 'ignore', windowsHide: false }), result => result === 'failed' ? tryCandidate(index + 1) : done(result)) // start-ok: board-server helper (#2214 changes how it is started)
     } catch {
       tryCandidate(index + 1)
     }
@@ -2526,9 +2527,12 @@ const isCodexSendOn = (): boolean => !hasFlag('--no-codex-send')
 // so it never reaches the real ~/.codex.
 const codexReceiverExecutable = (): string | null => {
   if (!isCodexSendOn()) return null
+  // Every Codex the board starts runs in the data folder, and one it finds inside the folder it was started in, or above it, is not used (#2195).
+  useDataFolder(settingsDataDir())
   const given = process.env.AGENT_BOARD_CODEX_BIN
   if (given !== undefined) return explicitCodexExecutable(given)
-  return process.env.AGENT_BOARD_TEST_PID === undefined ? resolveCodexExecutable() : null
+  if (process.env.AGENT_BOARD_TEST_PID !== undefined) return null
+  return findProgram('codex', { searches: [[resolveCodexExecutable, {}]] }) ?? null
 }
 // The Codex desktop app conversations (#557): Codex rows the board has not read as ended whose history file names the
 // desktop app as where they began (`originator`, read by readSessionMeta), each with the folder it runs in (the row's own,
@@ -2625,6 +2629,8 @@ const storeFailureCode = (error: unknown): string => {
 }
 
 const serveChild = (): void => {
+  // The server starts Codex for the person who opened the board: from the data folder, by a file the start check allows.
+  permitStarts()
   // Resolve the protected address before asynchronous callbacks can run.
   const file = serveFile()
   // A child that could not protect the folder cannot start a page: its address file would
@@ -3039,6 +3045,8 @@ const ensureServer = async (failure?: ServeFailure): Promise<RunningServer | nul
   delete handed[MESSAGE_FOLDER_ENV]
   if (handoff !== undefined) handed[RUNTIME_FOLDER_ENV] = handoff
   if (messageHandoff !== undefined) handed[MESSAGE_FOLDER_ENV] = messageHandoff
+  // The server runs in the board's folder; the folder the person started in goes along, so the Codex it finds is checked against that one.
+  handed.AGENT_BOARD_STARTED_IN = startedIn
   const childEnv = serverMemoryEnv(handed)
   const startPage = async (): Promise<{ url: string | null; stderr: string; readyBy: number }> => {
     // In the board's own folder, not the agent's, so the server holds no project folder open.
@@ -3095,7 +3103,7 @@ const ensureServer = async (failure?: ServeFailure): Promise<RunningServer | nul
         for (const name of [ready, err]) { try { unlinkSync(name) } catch {} }
       }
     }
-    const child = spawn(process.execPath, [...serverMemoryArgs(process.execArgv, process.env.NODE_OPTIONS), script, '--serve-child', ...rest, ...codexSwitch()], { cwd: dirname(path), detached: true, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: childEnv })
+    const child = startOwnAsync(script, ['--serve-child', ...rest, ...codexSwitch()], { nodeArgs: serverMemoryArgs(process.execArgv, process.env.NODE_OPTIONS), cwd: dirname(path), detached: true, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: childEnv })
     let stderr = ''
     child.stderr?.on('data', (chunk: Buffer) => { stderr = (stderr + chunk.toString('utf8')).slice(-16_384) })
     // The child prints its address once it listens; it exits at once when it cannot.
@@ -4101,6 +4109,8 @@ const run = async (): Promise<void> => {
   if (request !== undefined) {
     const trusted = (globalThis as { AGENT_BOARD_WORKER_SOURCE?: string }).AGENT_BOARD_WORKER_SOURCE
     const bundle = (trusted ?? readFileSync(process.argv[1]!, 'utf8')).replace(/^globalThis\.AGENT_BOARD = [^\n]*\n/, '')
+    // /progress connect is the person's own command: it may read Codex's hooks, as the board's server may.
+    permitStarts()
     process.stdout.write(`${JSON.stringify(await legacyConnect(JSON.parse(request), bundle))}\n`)
     return
   }
