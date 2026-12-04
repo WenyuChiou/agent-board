@@ -5228,6 +5228,9 @@ const PAGE_SCRIPT = String.raw`
   function showFront(mark) {
     if (typeof mark !== 'string' || mark === frontSeen) return;
     frontSeen = mark;
+    // A second command within 10 s: the first mark leaves the title now, since its own timer and the focus no longer
+    // match it once it is replaced.
+    if (frontMark) clearFront(frontMark.mark);
     frontMark = { mark: mark, until: Date.now() + 10000 };
     frontTitle();
     setTimeout(function () { clearFront(mark); }, 10000);

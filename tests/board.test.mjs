@@ -14721,11 +14721,13 @@ test('a second bring-forward within 10 seconds replaces the first mark in the ti
   await dom.redraw(model)
   await dom.settle()
   assert.equal(dom.title(), `${EN.pgTabTitle(1)} ${second}`)
-  // After the second mark's 10 s the title is clean.
+  // After the second mark's 10 s, the next redraw that sets the title leaves it clean.
+  const more = redesignModel()
+  more.asks = [ask('codex', 'Alpha question', 'Alpha'), ask('gemini', 'Beta question', 'Beta')]
   dom.setNow(start + 13_001)
-  await dom.redraw(model)
+  await dom.redraw(more)
   await dom.settle()
-  assert.equal(dom.title(), EN.pgTabTitle(1))
+  assert.equal(dom.title(), EN.pgTabTitle(2))
 })
 
 test('a sent answer stops counting as waiting for you', async () => {

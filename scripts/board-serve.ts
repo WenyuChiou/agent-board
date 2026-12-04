@@ -613,8 +613,16 @@ export const startServer = (o: ServeOptions): void => {
   }
   // The mark the pages put into their title while a command brings their window forward.
   let front: { mark: string; until: number } | null = null
-  // A launch under way: its open link, and until when (Infinity while its launcher has not answered).
-  let launching: { code: string; until: number } | null = null
+  // Launches under way, by open link: until when each counts (Infinity while its launcher has not answered). Each
+  // request keeps its own, so an overlapping one that fails does not end another still under way.
+  const launching = new Map<string, number>()
+  const isLaunching = (now: number): boolean => {
+    for (const [code, until] of launching) {
+      if (now < until) return true
+      launching.delete(code)
+    }
+    return false
+  }
   let isStopping = false
   let isMoved = false
   let movedReleased = false
@@ -932,7 +940,7 @@ export const startServer = (o: ServeOptions): void => {
       if (entry.pairKey !== '') entry.used = true
       else openLinks.delete(code)
       redeemWaiters.get(code)?.()
-      if (launching?.code === code) launching = null
+      launching.delete(code)
       const session = mintPageSession(now)
       loadedAt = Date.now()
       lastSeen = loadedAt
@@ -1270,7 +1278,7 @@ export const startServer = (o: ServeOptions): void => {
         if (!isClientToken || req.headers.origin !== undefined) return json(res, 403, {})
         // A launch under way (#2141): a command that asks starts no second window, and hears that a
         // window was started.
-        if (body.skipIfLaunching === true && launching !== null && Date.now() < launching.until) return json(res, 200, { isOpen: true, hasTried: true, isRedeemed: false })
+        if (body.skipIfLaunching === true && isLaunching(Date.now())) return json(res, 200, { isOpen: true, hasTried: true, isRedeemed: false })
         for (const [key, one] of pairKeys) if (one.until < now) pairKeys.delete(key)
         // A used key stays known until it expires, so it is never pushed out early; past this many
         // in two minutes, or with approvals off, the page opens with no key.
@@ -1283,14 +1291,14 @@ export const startServer = (o: ServeOptions): void => {
         }
         let isRedeemed = false
         const redeemed = new Promise<void>(done => redeemWaiters.set(openCode, () => { isRedeemed = true; done() }))
-        const mine = { code: openCode, until: Infinity }
-        launching = mine
+        launching.set(openCode, Infinity)
         const tried = await o.open(`http://127.0.0.1:${port}/open/${openCode}${key === '' ? '' : `#k=${key}`}`, body.asApp === true).catch(() => false)
         // An 'unknown' launch may still bring a window: like 'started', its link and key are kept
         // until the window loads them or they expire (OPEN_LINK_MS, APPROVAL_KEY_MS), and the caller
         // launches no second window (#2141).
         const isOpen = tried === true || tried === 'started' || tried === 'unknown'
-        if (launching === mine) launching = isOpen && !isRedeemed ? { code: openCode, until: Date.now() + (o.openingMs ?? OPENING_MS) } : null
+        if (isOpen && !isRedeemed) launching.set(openCode, Date.now() + (o.openingMs ?? OPENING_MS))
+        else launching.delete(openCode)
         // A launcher that said yes is no proof of a window: a caller that asks (`waitRedeem`) hears
         // "opened" only when this window loaded its page, and prints a link otherwise. One that does
         // not ask gets the answer at once.
