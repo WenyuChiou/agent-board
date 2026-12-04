@@ -13,6 +13,7 @@ const { name, version: v } = JSON.parse(readFileSync(join(pkg, 'package.json'), 
 const args = process.argv.slice(2)
 if (args[0] === 'doctor') args[0] = '--doctor'
 const isDoctor = args.includes('--doctor')
+const DOCTOR_SINCE = '0.26.0'
 const flag = name => { const at = args.indexOf(name); return at < 0 ? undefined : args[at + 1] }
 const langOf = value => {
   if (typeof value !== 'string') return null
@@ -362,7 +363,7 @@ const releasedVersion = digest => {
 if (doctorScript?.path === installed) {
   let version
   try { version = releasedVersion(hash(doctorScript.text)) } catch {}
-  if (version && isNewer(v, version)) unavailableDoctor(message('The installed board script is older than this package', '安裝的看板程式比這個套件舊', '安装的看板程序比这个包旧'), 'agent-board setup --update')
+  if (version && isNewer(DOCTOR_SINCE, version)) unavailableDoctor(message('The installed board script is older than this package', '安裝的看板程式比這個套件舊', '安装的看板程序比这个包旧'), 'agent-board setup --update')
 }
 // --chat and --status read the board through the installed script, so on their own they skip
 // this comparison. With --json they read it as data, and the older-script guard covers them

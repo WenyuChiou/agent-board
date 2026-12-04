@@ -128,11 +128,12 @@ export const discoverCodexBinary = (env: Record<string, string | undefined> = pr
 // Inspects config.toml when Codex cannot be queried directly.
 // Returns false when config.toml is missing or has no trusted_hash entries;
 // otherwise returns 'unknown' because exact hook approval requires verification through Codex.
+export const codexTrustFromToml = (text: string): false | 'unknown' =>
+  /^\s*trusted_hash\s*=\s*['"][^'"]+['"]/m.test(text) ? 'unknown' : false
+
 export const inspectCodexConfigToml = (configToml: string): boolean | 'unknown' => {
   try {
-    const tomlText = readFileSync(configToml, 'utf8')
-    const hasTrustedHash = /^\s*trusted_hash\s*=\s*['"][^'"]+['"]/m.test(tomlText)
-    return hasTrustedHash ? 'unknown' : false
+    return codexTrustFromToml(readFileSync(configToml, 'utf8'))
   } catch {
     return false
   }
