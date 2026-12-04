@@ -38,7 +38,7 @@ import { readSettings, settingsLockName, updateSettings } from './settings-file'
 import { claimMessageStore, hasLiveClaims, holderDeps, ownerRecordOf, pageState as storePageState, patiently, settleStoreHolder, untilDeadline, type OwnerRead, type PageProbe, type PageState as StorePageState, type StartPass } from './message-store-claim'
 import { waitForPublishedRecord } from './backoff-publish'
 import { immutableQuestionFiles } from './question-files'
-import { pruneQuestionFiles } from './question-prune'
+import { pruneQuestionFiles, questionFilesLockPath } from './question-prune'
 import { reusableQuestionObservation } from './question-observation'
 import { recentInboxFiles } from './inbox-files'
 import { watchedReads } from './watched-reads'
@@ -585,8 +585,18 @@ const proofFiles = immutableQuestionFiles<{ kind: keyof QuestionProofs; hash: st
   },
 })
 let questionProofCache: { files: { kind: keyof QuestionProofs; hash: string }[]; proofs: QuestionProofs } | null = null
-const keepQuestionCapture = (record: QuestionRecord, disposition: QuestionCapture['disposition'], text = captureJson(record, disposition), capture: QuestionCapture = { version: 1, disposition, record }): void => {
-  notKeptChange()
+// Serializes question capture and proof writes with file pruning across processes (#254).
+const withQuestionFilesLock = <T>(action: () => T): T => {
+  const lockFile = questionFilesLockPath(path)
+  try {
+    return withLocalLock(lockFile, action)
+  } catch (error) {
+    if (error === STALE_READ || error instanceof BoardFileError) throw error
+    const isLockBusy = error instanceof Error && error.message === 'LOCK_BUSY'
+    throw fileError(lockFile, isLockBusy ? { code: 'EBUSY' } : error, isLockBusy)
+  }
+}
+const writeQuestionCapture = (record: QuestionRecord, disposition: QuestionCapture['disposition'], text: string, capture: QuestionCapture): void => {
   const file = capturePath(path, sha256(text))
   // The name is the hash of the bytes, so a file whose bytes differ is a
   // partial write from a process killed mid-flush (#921 T6): no valid capture
@@ -613,6 +623,10 @@ const keepQuestionCapture = (record: QuestionRecord, disposition: QuestionCaptur
     try { unlinkSync(file) } catch {}
   }
   throw fileError(file, { code: 'EAGAIN' })
+}
+const keepQuestionCapture = (record: QuestionRecord, disposition: QuestionCapture['disposition'], text = captureJson(record, disposition), capture: QuestionCapture = { version: 1, disposition, record }): void => {
+  notKeptChange()
+  withQuestionFilesLock(() => writeQuestionCapture(record, disposition, text, capture))
 }
 const readQuestionProofs = (): QuestionProofs | null => {
   if (pendingQuestionProofs.size > 0) return null
@@ -693,8 +707,7 @@ const flushQuestionCaptures = (budget: number): void => {
 const drainQuestionCaptures = (): void => {
   flushQuestionCaptures(Number.POSITIVE_INFINITY)
 }
-const keepQuestionProof = (kind: keyof QuestionProofs, hash: string): void => {
-  notKeptChange()
+const writeQuestionProof = (kind: keyof QuestionProofs, hash: string): void => {
   const file = questionProofPath(path, kind, hash)
   pendingQuestionProofs.set(file, { kind, hash })
   const text = questionProofJson(kind, hash)
@@ -712,6 +725,10 @@ const keepQuestionProof = (kind: keyof QuestionProofs, hash: string): void => {
   rememberOwnWrite(file, stamp)
   proofFiles.invalidate(basename(file))
   pendingQuestionProofs.delete(file)
+}
+const keepQuestionProof = (kind: keyof QuestionProofs, hash: string): void => {
+  notKeptChange()
+  withQuestionFilesLock(() => writeQuestionProof(kind, hash))
 }
 // Redundant captures, proofs and stale ledger leftovers are trimmed only on archive/tidy/sweep paths,
 // never during idle polls (#254).

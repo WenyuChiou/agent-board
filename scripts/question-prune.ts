@@ -3,13 +3,16 @@ import { basename, dirname, join } from 'node:path'
 import { captureCovers, captureHashOf, capturePath, isQuestionProof, isTornLedger, ledgerLeftovers, parseCapture, parseQuestions, prunableProofs, QUESTION_FILES_KEPT, questionProofOf, questionProofPath, questionsPath } from '../hooks/questions'
 import type { HeldCapture, HeldProof, QuestionProofs } from '../hooks/questions'
 import { answeredPath, parseAnswered } from '../hooks/view'
+import { withLocalLock } from './local-lock'
 
 // Cap removals per sweep so large cleanup passes finish promptly without starving other work.
 export const PRUNED_PER_SWEEP = 200
+export const questionFilesLockPath = (path: string): string => `${questionsPath(path)}.agent-board-lock`
 
 export type PruneQuestionFilesOptions = {
   path: string
   now: number
+  lockWaitMs?: number
   hasPending?: () => boolean
   beforeSweepCommit?: () => void
   beforeUnlink?: (file: string) => void
@@ -189,6 +192,7 @@ export const pruneQuestionFiles = (options: PruneQuestionFilesOptions): PruneQue
     }
   }
 
+  const initialCaptureSet = new Set(captureNames)
   const removedNames: string[] = []
   const leftoverPass = leftoverNames.length === 0 ? { removed: 0, aborted: false } : sweepLeftovers(dir, leftoverNames, options, removedNames)
   if (leftoverPass.aborted) return abortPrune(options, removedNames, leftoverPass.removed, 'leftover-error')
@@ -240,49 +244,80 @@ export const pruneQuestionFiles = (options: PruneQuestionFilesOptions): PruneQue
   }
 
   options.beforeSweepCommit?.()
-  if (options.hasPending?.()) return abortPrune(options, removedNames, leftoverPass.removed, 'pending')
 
-  for (const [checked, check] of checks) {
-    const body = readRegularText(checked)
-    const isValid = body.ok && (check.kind === null ? parseCapture(body.text, check.hash) !== null : isQuestionProof(body.text, check.kind, check.hash))
-    if (!isValid) {
-      if (check.kind === null) options.onInvalidCapture?.(check.name)
-      else options.onInvalidProof?.(check.name)
-      return abortPrune(options, removedNames, leftoverPass.removed, 'recheck-failed')
-    }
+  type CommitOutcome = {
+    aborted?: string
+    capturesRemoved: number
+    proofsRemoved: number
+  }
+  let commit: CommitOutcome
+  try {
+    commit = withLocalLock(questionFilesLockPath(options.path), (): CommitOutcome => {
+      if (options.hasPending?.()) return { aborted: 'pending', capturesRemoved: 0, proofsRemoved: 0 }
+
+      let latestNames: string[]
+      try {
+        latestNames = readdirSync(dir)
+      } catch {
+        return { aborted: 'list-failed', capturesRemoved: 0, proofsRemoved: 0 }
+      }
+      for (const name of latestNames) {
+        if (captureHashOf(options.path, name) !== null && !initialCaptureSet.has(name)) {
+          return { aborted: 'changed', capturesRemoved: 0, proofsRemoved: 0 }
+        }
+      }
+
+      for (const [checked, check] of checks) {
+        const body = readRegularText(checked)
+        const isValid = body.ok && (check.kind === null ? parseCapture(body.text, check.hash) !== null : isQuestionProof(body.text, check.kind, check.hash))
+        if (!isValid) {
+          if (check.kind === null) options.onInvalidCapture?.(check.name)
+          else options.onInvalidProof?.(check.name)
+          return { aborted: 'recheck-failed', capturesRemoved: 0, proofsRemoved: 0 }
+        }
+      }
+
+      const latestLedger = readRegularText(ledgerFile)
+      if (!latestLedger.ok || latestLedger.text !== ledgerRead.text) return { aborted: 'changed', capturesRemoved: 0, proofsRemoved: 0 }
+      const latestAnswered = readAnsweredSnapshot(answeredFile)
+      if (latestAnswered === null || latestAnswered.exists !== answeredState.exists || latestAnswered.text !== answeredState.text) {
+        return { aborted: 'changed', capturesRemoved: 0, proofsRemoved: 0 }
+      }
+
+      let capturesRemoved = 0
+      for (const one of plannedCaptures) {
+        const file = capturePath(options.path, one.hash)
+        const outcome = unlinkVerifiedFile(file, options)
+        if (outcome === 'removed') {
+          capturesRemoved += 1
+          removedNames.push(basename(file))
+        } else if (outcome === 'error') {
+          return { aborted: 'unlink-error', capturesRemoved, proofsRemoved: 0 }
+        }
+      }
+
+      let proofsRemoved = 0
+      for (const proof of plannedProofs) {
+        const file = questionProofPath(options.path, proof.kind, proof.hash)
+        const outcome = unlinkVerifiedFile(file, options)
+        if (outcome === 'removed') {
+          proofsRemoved += 1
+          removedNames.push(basename(file))
+        } else if (outcome === 'error') {
+          return { aborted: 'unlink-error', capturesRemoved, proofsRemoved }
+        }
+      }
+
+      return { capturesRemoved, proofsRemoved }
+    }, { waitMs: options.lockWaitMs ?? 50 })
+  } catch {
+    return abortPrune(options, removedNames, leftoverPass.removed, 'locked')
   }
 
-  const latestLedger = readRegularText(ledgerFile)
-  if (!latestLedger.ok || latestLedger.text !== ledgerRead.text) return abortPrune(options, removedNames, leftoverPass.removed, 'changed')
-  const latestAnswered = readAnsweredSnapshot(answeredFile)
-  if (latestAnswered === null || latestAnswered.exists !== answeredState.exists || latestAnswered.text !== answeredState.text) {
-    return abortPrune(options, removedNames, leftoverPass.removed, 'changed')
-  }
-
-  let capturesRemoved = 0
-  for (const one of plannedCaptures) {
-    const file = capturePath(options.path, one.hash)
-    const outcome = unlinkVerifiedFile(file, options)
-    if (outcome === 'removed') {
-      capturesRemoved += 1
-      removedNames.push(basename(file))
-    } else if (outcome === 'error') {
-      return abortPrune(options, removedNames, leftoverPass.removed, 'unlink-error', capturesRemoved, 0)
-    }
-  }
-
-  let proofsRemoved = 0
-  for (const proof of plannedProofs) {
-    const file = questionProofPath(options.path, proof.kind, proof.hash)
-    const outcome = unlinkVerifiedFile(file, options)
-    if (outcome === 'removed') {
-      proofsRemoved += 1
-      removedNames.push(basename(file))
-    } else if (outcome === 'error') {
-      return abortPrune(options, removedNames, leftoverPass.removed, 'unlink-error', capturesRemoved, proofsRemoved)
-    }
+  if (commit.aborted !== undefined) {
+    return abortPrune(options, removedNames, leftoverPass.removed, commit.aborted, commit.capturesRemoved, commit.proofsRemoved)
   }
 
   if (removedNames.length > 0) options.onRemoved?.(removedNames)
-  return resultOf(leftoverPass.removed, capturesRemoved, proofsRemoved)
+  return resultOf(leftoverPass.removed, commit.capturesRemoved, commit.proofsRemoved)
 }

@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { request } from 'node:http'
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { registerHooks } from 'node:module'
@@ -25,6 +25,7 @@ const [
   { captureHashOf, captureJson, capturePath, emptyQuestions, observeQuestions, questionProofJson, questionProofOf, questionProofPath, questionsJson, questionsPath },
   { answeredJson, answeredPath },
   { sha256 },
+  { withLocalLock },
 ] = await Promise.all([
   import('../hooks/tidy.ts'),
   import('../hooks/parse.ts'),
@@ -32,6 +33,7 @@ const [
   import('../hooks/questions.ts'),
   import('../hooks/view.ts'),
   import('../hooks/sha256.ts'),
+  import('../scripts/local-lock.ts'),
 ])
 
 const BOARD_CLI = fileURLToPath(new URL('../scripts/board-cli.ts', import.meta.url))
@@ -582,5 +584,61 @@ test('question-file pruning fast-paths at or below the floor of 16 without readi
     assert.equal(listCaptures(w.dir, w.path).length, 16)
     assert.equal(listProofs(w.dir, w.path, 'retired').length, 16)
     assert.equal(listProofs(w.dir, w.path, 'consumed').length, 16)
+  } finally { w.cleanup() }
+})
+
+test('question-file pruning aborts when a capture is added before commit or the question-files lock is held (#254)', async () => {
+  const { pruneQuestionFiles, questionFilesLockPath } = await import('../scripts/question-prune.ts')
+  const w = makeTempWorld('ab-prune-capture-race-')
+  try {
+    writeFileSync(questionsPath(w.path), questionsJson(emptyQuestions()))
+    writeFileSync(answeredPath(w.path), answeredJson([]))
+    const oldestRecord = {
+      id: 'ab-prune-race-0',
+      words: 'Approve migration?',
+      asked: '2026-11-01T10:00:00Z',
+      updated: '2026-11-01T10:01:00Z',
+      scope: JSON.stringify(['proj', 'claude', 'r0000001']),
+      resolved: 'answered',
+    }
+    for (let n = 0; n < 17; n += 1) {
+      const id = n === 0 ? oldestRecord.id : `ab-prune-race-${n}`
+      writeAt(questionProofPath(w.path, 'retired', sha256(id)), questionProofJson('retired', sha256(id)), now - 100_000 + n * 1_000)
+    }
+
+    const r1 = pruneQuestionFiles({
+      path: w.path,
+      now,
+      beforeSweepCommit: () => {
+        const capText = captureJson(oldestRecord, 'resolved')
+        writeFileSync(capturePath(w.path, sha256(capText)), capText)
+      },
+    })
+    assert.equal(r1.removed, 0)
+    assert.equal(r1.proofsRemoved, 0)
+    assert.equal(r1.abortedReason, 'changed')
+    assert.equal(existsSync(questionProofPath(w.path, 'retired', sha256(oldestRecord.id))), true)
+
+    rmSync(capturePath(w.path, sha256(captureJson(oldestRecord, 'resolved'))))
+    const lockFile = questionFilesLockPath(w.path)
+    const r2 = withLocalLock(lockFile, () => pruneQuestionFiles({ path: w.path, now, lockWaitMs: 0 }))
+    assert.equal(r2.removed, 0)
+    assert.equal(r2.proofsRemoved, 0)
+    assert.equal(r2.abortedReason, 'locked')
+    assert.equal(listProofs(w.dir, w.path, 'retired').length, 17)
+
+    let sawLock = false
+    const r3 = pruneQuestionFiles({
+      path: w.path,
+      now,
+      beforeUnlink: () => {
+        sawLock = existsSync(lockFile)
+      },
+    })
+    assert.equal(sawLock, true)
+    assert.equal(existsSync(lockFile), false)
+    assert.equal(r3.proofsRemoved, 1)
+    assert.equal(existsSync(questionProofPath(w.path, 'retired', sha256(oldestRecord.id))), false)
+    assert.equal(listProofs(w.dir, w.path, 'retired').length, 16)
   } finally { w.cleanup() }
 })
