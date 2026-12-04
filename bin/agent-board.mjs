@@ -256,10 +256,8 @@ const isChat = args.includes('--chat')
 // the older-script guard ends JSON board reads only, as scripts/board-cli.ts isJsonBoard does (#1304).
 const managing = ['--recover-hooks', '--codex-setup', '--codex-doctor', '--codex-remove', '--remove', '--codex-trust', '--hermes-trust']
 const isJsonBoard = args.includes('--json') && !args.some(arg => managing.includes(arg))
-const isWin = process.platform === 'win32'
-// --chat output may be pasted into a chat app, so it shows the home folder as ~, as the board's own --chat does.
-const shown = path => isChat && home && (isWin ? path.toLowerCase().startsWith(home.toLowerCase()) : path.startsWith(home)) ? `~${path.slice(home.length)}` : path
-// A path in a notice: with --chat only one under this home, by its exact bytes, as ~...; anything else is not shown (#1790).
+// A path in any message: with --chat only one under this home, by its exact bytes, as ~...; anything else is not shown (#1790).
+// This is the only function that turns a path into message text.
 const place = path => showPath(path, { platform: process.platform, isChat, home }) ?? message('a folder outside this home', '此家目錄之外的資料夾', '此主目录之外的文件夹')
 const isFolder = path => { try { return statSync(path).isDirectory() } catch { return false } }
 const code = error => error?.code ?? error?.name ?? 'UNKNOWN'
@@ -267,7 +265,7 @@ const run = (path, passed, { isSetup = false, isRemove = false, env = process.en
   const setupCmd = isRemove ? `npx ${name} remove` : `npx ${name} setup`
   const result = startOwn(path, passed, { stdio: isSetup ? ['inherit', 'inherit', 'pipe'] : 'inherit', encoding: 'utf8', env: isSetup ? { ...env, AGENT_BOARD_SETUP_COMMAND: setupCmd } : env, windowsHide: true })
   if (result.error) {
-    console.error(message(`agent-board: could not start ${shown(path)} (${code(result.error)}).`, `agent-board：無法啟動 ${shown(path)}（${code(result.error)}）。`, `agent-board：无法启动 ${shown(path)}（${code(result.error)}）。`))
+    console.error(message(`agent-board: could not start ${place(path)} (${code(result.error)}).`, `agent-board：無法啟動 ${place(path)}（${code(result.error)}）。`, `agent-board：无法启动 ${place(path)}（${code(result.error)}）。`))
     process.exit(1)
   }
   if (isSetup && result.stderr) {
@@ -324,7 +322,7 @@ if (!installed && args.length === 0 && process.stdin.isTTY && process.stdout.isT
   if (!installed) process.exit(0)
 }
 if (!installed) {
-  const list = candidates.map(path => `  ${shown(path)}`).join('\n')
+  const list = candidates.map(path => `  ${place(path)}`).join('\n')
   console.error(message(`Agent Board is not set up for this account yet. No board script at:\n${list}\nSee what setup would change: npx ${name} setup\nThen apply it:               npx ${name} setup --apply`, `這個帳號還沒設定 Agent Board。以下位置都沒有看板程式：\n${list}\n先看設定會改什麼：npx ${name} setup\n再套用：          npx ${name} setup --apply`, `这个账号还没设置 Agent Board。以下位置都没有看板程序：\n${list}\n先看设置会改什么：npx ${name} setup\n再应用：          npx ${name} setup --apply`))
   process.exit(1)
 }
@@ -385,7 +383,7 @@ if ((!isChat && !args.includes('--status')) || args.includes('--json')) {
         if (process.stdin.isTTY && process.stdout.isTTY && isBoardView(args) && plan.verdict === 'update') {
           // The board is chosen already, so a progress file the environment names may be another board's: setup keeps
           // the one the install's own record names (#1783).
-          const update = startOwn(join(pkg, 'scripts/setup-agent.mjs'), ['--update', '--from-launcher', ...plan.commands[0].argv.slice(2)], { stdio: 'inherit', env: updateEnv(process.env, `npx ${name}@${v} setup`), windowsHide: true })
+          const update = startOwn(join(pkg, 'scripts/setup-agent.mjs'), [...plan.commands[0].argv.slice(1), '--from-launcher'], { stdio: 'inherit', env: updateEnv(process.env, `npx ${name}@${v} setup`), windowsHide: true })
           if (update.signal) { process.kill(process.pid, update.signal); process.exit(1) }
           // A setup that could not start printed nothing, and one that did not finish (a conflict, an install it does
           // not find from here) may leave the older script as it was: then the notice names the command too (#1783).
@@ -404,7 +402,7 @@ if ((!isChat && !args.includes('--status')) || args.includes('--json')) {
       if (old !== undefined && isJsonBoard) process.exit(1)
     }
   } catch (error) {
-    console.error(message(`agent-board ${v}: could not compare the board script at ${place(installed)} with this package (${code(error)}). It runs as it is.`, `agent-board ${v}：無法比對 ${installed} 的看板程式與這個套件（${code(error)}），照原樣執行。`, `agent-board ${v}：无法比对 ${installed} 的看板程序与这个包（${code(error)}），照原样运行。`))
+    console.error(message(`agent-board ${v}: could not compare the board script at ${place(installed)} with this package (${code(error)}). It runs as it is.`, `agent-board ${v}：無法比對 ${place(installed)} 的看板程式與這個套件（${code(error)}），照原樣執行。`, `agent-board ${v}：无法比对 ${place(installed)} 的看板程序与这个包（${code(error)}），照原样运行。`))
   }
 }
 // A separate process preserves argv[1], which the installed page server identifies.

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { HOSTS, planUpdate, renderCommand } from '../scripts/install-place.mjs'
+import { HOSTS, planUpdate, renderCommand, resolveInstall } from '../scripts/install-place.mjs'
 import { setupAgents } from '../scripts/setup-discovery.mjs'
 
 // #1790: where an install is and what updates it, decided from its records alone, with made-up folders and no package start.
@@ -89,4 +89,50 @@ test('a Codex record whose config and host folder are in another home, with no s
   // Under this home, the home is this one.
   const near = planUpdate([{ agent: 'codex', record: installs.codex.record && { ...installs.codex.record, files: { '/home/u/.codex/hooks.json': 'h' } } }], root, posix())
   assert.equal(near.verdict, 'update', JSON.stringify(near.reasons))
+})
+
+test('the update starts only for a home the record names, or a host folder under this home', () => {
+  const ctx = posix()
+  const skillTail = '/.agents/skills/agent-board/SKILL.md'
+  // The oracle, from the record's own text: a home it names, by the config of a homeDepth host or by the recorded shared skill.
+  const named = (agent, record) => HOSTS[agent].homeDepth
+    ? (typeof record.config === 'string' && record.config.startsWith('/') ? record.config.split('/').slice(0, -HOSTS[agent].homeDepth).join('/') : undefined)
+    : Object.keys(record.files ?? {}).find(path => path.endsWith(skillTail))?.slice(0, -skillTail.length)
+  const without = (record, ...keys) => Object.fromEntries(Object.entries(record).filter(([key]) => !keys.includes(key)))
+  const elsewhere = text => JSON.parse(JSON.stringify(text).replaceAll('/home/u', '/home/b'))
+  const variants = {
+    whole: record => record,
+    'no hostDir': record => without(record, 'hostDir'),
+    'no config': record => without(record, 'config'),
+    'relative config': record => record.config && { ...record, config: record.config.slice(1) },
+    'no shared skill': record => ({ ...record, files: Object.fromEntries(Object.entries(record.files).filter(([path]) => !path.endsWith(skillTail))) }),
+    // From here every agent has nothing that names a home, and no folder under this one.
+    'no folder, a relative config': record => ({ config: 'hooks.json', files: {} }),
+    'another home, no shared skill, a relative config': record => {
+      const moved = elsewhere(record)
+      return { ...without(moved, 'config'), files: Object.fromEntries(Object.entries(moved.files).filter(([path]) => !path.endsWith(skillTail))), ...(moved.config && { config: moved.config.slice(1) }) }
+    },
+    'an empty record': () => ({}),
+  }
+  const names = Object.keys(variants)
+  for (const agent of setupAgents) {
+    names.forEach((name, at) => {
+      const record = variants[name](installs[agent].record)
+      if (record === undefined) return
+      const plan = planUpdate([{ agent, record }], root, ctx)
+      const where = resolveInstall(agent, record, root, ctx).hostFolder
+      if (plan.verdict === 'update') assert.ok(named(agent, record) !== undefined || where !== undefined && where.startsWith('/home/u'), `${agent}, ${name}: ${JSON.stringify(plan.reasons)}`)
+      if (name === 'whole') assert.equal(plan.verdict, 'update', agent)
+      if (at >= names.length - 3) assert.ok(plan.reasons.some(one => one.code === 'no-home'), `${agent}, ${name}: ${JSON.stringify(plan.reasons)}`)
+    })
+  }
+})
+
+test('a config that does not end in its own agent file keeps the notice, whatever home its folders would give', () => {
+  for (const agent of ['cursor', 'muse', 'antigravity']) {
+    const { record } = installs[agent]
+    const plan = planUpdate([{ agent, record: { ...record, config: record.config.replace(/[^/]+$/, 'other.json') } }], root, posix())
+    assert.equal(plan.verdict, 'notice', agent)
+    assert.ok(plan.reasons.some(one => one.code === 'outside'), `${agent}: ${JSON.stringify(plan.reasons)}`)
+  }
 })

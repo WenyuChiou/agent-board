@@ -543,10 +543,9 @@ const age = ({ pkg, root, script, records }) => {
 }
 // One setup run for each entry, all into one data folder. A test that sets up several homes or hosts puts only a
 // stand-in Codex on PATH, so no run starts a real program.
-const agedInstall = (f, runs, { isStubbed = true } = {}) => {
+const agedInstall = (f, runs, { isStubbed = true, root = join(f.home, 'data dir') } = {}) => {
   const pkg = packed(f)
   if (isStubbed) setupPrograms(f.box, f.env, ['codex'])
-  const root = join(f.home, 'data dir')
   for (const { agents, args = [], env = {} } of runs) success(f.run(pkg, ['setup', '--agent', agents, '--data-dir', root, ...args, '--apply'], env))
   const records = Object.fromEntries(runs.flatMap(run => run.agents.split(',')).map(agent => [agent, join(root, `install-${agent}.json`)]))
   const install = { pkg, root, script: join(root, 'agent-board.mjs'), records }
@@ -1155,15 +1154,17 @@ test('a recorded Antigravity config folder that is gone keeps the notice, and th
 }))
 
 test('the notice\'s command is the update the launcher would run, flag for flag', () => fixture(f => {
-  const install = agedInstall(f, [{ agents: 'codex,grok', args: ['--codex-dir', join(f.box, 'codex folder'), '--grok-dir', join(f.box, 'grok folder')] }])
+  // OpenCode in a folder inside this home: the update starts, so the launcher's argv and the notice's command compare whole.
+  const install = agedInstall(f, [{ agents: 'opencode', args: ['--opencode-dir', join(f.home, 'opencode folder')] }])
   // A stand-in setup writes down the argv the launcher started it with; the launcher then prints the notice too.
   const seen = join(f.box, 'started-argv.json')
   save(join(install.pkg, 'scripts/setup-agent.mjs'), ["import { writeFileSync } from 'node:fs'", `writeFileSync(${JSON.stringify(seen)}, JSON.stringify(process.argv.slice(2)))`, ''].join('\n'))
   const result = openOlder(f, install)
+  assert.ok(existsSync(seen), `the launcher started setup\n${result.stderr}`)
   const started = JSON.parse(readFileSync(seen, 'utf8'))
   const [command] = noticeCommands(result.stderr)
   assert.ok(command, result.stderr)
-  assert.deepEqual(started, ['--update', '--from-launcher', ...argvOf(f, command).slice(2)], result.stderr)
+  assert.deepEqual(argvOf(f, command), ['setup', ...started.filter(one => one !== '--from-launcher')], result.stderr)
 }))
 
 test('the notice\'s command keeps the install\'s own progress file when CLAUDE_PROGRESS_FILE names another board', () => fixture(f => {
@@ -1231,6 +1232,48 @@ test('with --chat, the older-script notice prints no absolute path outside this 
   assert.equal(result.status, 1, result.stderr)
   assert.ok(result.stderr.includes('is from 0.0.1.'), result.stderr)
   assert.equal(result.stderr.includes(f.box), false, result.stderr)
+}))
+
+test('a Codex install whose record names no home, in a data folder outside this home, keeps the notice, and no setup starts', () => {
+  // The record names its folder but no home (no shared skill recorded); then not even a folder (relative config, no hostDir).
+  for (const isRelative of [false, true]) {
+    fixture(f => {
+      const away = emptyFolder(join(f.box, 'another home')), root = join(f.box, 'data outside'), codex = join(root, 'codex')
+      const install = agedInstall(f, [{ agents: 'codex', args: ['--home', away, '--codex-dir', codex] }], { root })
+      const { hostDir, ...record } = recordOf(install, 'codex')
+      const files = Object.fromEntries(Object.entries(record.files).filter(([path]) => !/[\\/]\.agents[\\/]/.test(path)))
+      assert.ok(Object.keys(files).length < Object.keys(record.files).length, 'the shared skill entry is gone from the record')
+      save(install.records.codex, `${JSON.stringify(isRelative ? { ...record, files, config: relative(f.box, record.config) } : { ...record, files, hostDir }, null, 2)}\n`)
+      const seen = join(f.box, 'started.txt')
+      save(join(install.pkg, 'scripts/setup-agent.mjs'), ["import { writeFileSync } from 'node:fs'", `writeFileSync(${JSON.stringify(seen)}, 'started')`, ''].join('\n'))
+      const result = openOlder(f, install, { CODEX_HOME: codex })
+      assertNotice(install, result)
+      assert.ok(result.stderr.includes('setup --update --agent codex'), `the notice keeps this home's update command\n${result.stderr}`)
+      assert.equal(existsSync(seen), false, `no setup started\n${result.stderr}`)
+      assert.equal(existsSync(join(f.home, '.agents')), false, 'nothing under this home')
+    })
+  }
+})
+
+test('with --chat, no launcher message prints a path outside this home, in any language', () => fixture(f => {
+  const pkg = packed(f), data = emptyFolder(join(f.box, 'data outside')), released = join(pkg, 'hooks/released.ts')
+  const text = `globalThis.AGENT_BOARD = ${JSON.stringify({ path: join(data, 'progress.md'), lang: 'en', codexRoot: data })}\nprocess.stdout.write('the text board\\n')\n`
+  save(join(data, 'agent-board.mjs'), text)
+  const routes = {
+    'older notice': [['--data-dir', data, '--json', '--chat'], `export const RELEASED = [{ version: '0.0.1', board: ['${bodyHash(text)}'] }]\n`],
+    'different build': [['--data-dir', data, '--json', '--chat'], 'export const RELEASED = []\n'],
+    'not set up': [['--chat', '--data-dir', join(data, 'none')], 'export const RELEASED = []\n'],
+    'compare error': [['--data-dir', data, '--json', '--chat'], null],
+  }
+  for (const [route, [args, list]] of Object.entries(routes)) {
+    if (list === null) rmSync(released); else save(released, list)
+    for (const lang of ['en', 'zh-TW', 'zh-CN']) {
+      const result = f.run(pkg, [...args, '--lang', lang])
+      assert.ifError(result.error)
+      assert.ok(result.stderr.trim(), `${route} ${lang}: a message was printed`)
+      assert.equal(result.stderr.includes(f.box), false, `${route} ${lang}: ${result.stderr}`)
+    }
+  }
 }))
 
 test('--json through an older script prints the notice on stderr and exits 1', () => fixture(f => {

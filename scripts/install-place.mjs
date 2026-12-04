@@ -16,9 +16,9 @@ export const HOSTS = {
   opencode: { flag: '--opencode-dir', tail: ['plugins', 'agent-board-local.js'], thisHome: true },
   openclaw: { flag: '--openclaw-dir', tail: skill, thisHome: true },
   deepseek: { flag: '--deepseek-dir', tail: skill, thisHome: true },
-  cursor: { homeDepth: 2 },
-  muse: { homeDepth: 3 },
-  antigravity: { homeDepth: 3 },
+  cursor: { homeDepth: 2, configTail: ['.cursor', 'hooks.json'] },
+  muse: { homeDepth: 3, configTail: ['.config', 'muse', 'settings.json'] },
+  antigravity: { homeDepth: 3, configTail: ['.gemini', 'config', 'hooks.json'] },
 }
 
 const kit = ctx => {
@@ -42,20 +42,21 @@ export const resolveInstall = (agent, record, root, ctx) => {
   const { p, same, inside, up, isFull, folderOf } = kit(ctx), host = HOSTS[agent], reasons = []
   const add = (code, path) => reasons.push(path === undefined ? { agent, code } : { agent, code, path })
   const result = (home, hostFolder) => ({ agent, home, hostFolder, flag: host?.flag, mustExist: [home, hostFolder].filter(Boolean), reasons })
+  // These two return this home with a reason of their own: nothing was read that could name another home.
   if (host === undefined) { add('not-in-table'); return result(ctx.home) }
   if (record === null || typeof record !== 'object' || Array.isArray(record)) { add('unreadable'); return result(ctx.home) }
   const files = Object.keys(record.files ?? {})
   const config = isFull(record.config) ? p.resolve(record.config) : undefined
   const configFolder = config && (host.homeDepth ? p.dirname(config) : host.depth ? up(config, host.depth) : undefined)
   // The home setup wrote for: the one the config sits under, else the one holding the shared skill each agent records. When
-  // neither names it, it is never guessed: this home only if the host folder lies under it.
-  let home = host.homeDepth ? config && up(config, host.homeDepth) : folderOf(files, ['.agents', ...skill])
+  // neither names it, it is never guessed: this home only if the host folder lies under it, else `no-home`.
+  const fromRecord = host.homeDepth ? config && up(config, host.homeDepth) : folderOf(files, ['.agents', ...skill])
+  if (fromRecord && host.configTail && !same(config, p.join(fromRecord, ...host.configTail))) add('outside', config)
   const named = isFull(record.hostDir) ? p.resolve(record.hostDir) : undefined
-  const hostFolder = named ?? configFolder ?? (host.tail ? folderOf(files, host.tail, p.join(home ?? ctx.home, '.agents', ...skill)) : undefined)
-  if (home === undefined) {
-    if (hostFolder !== undefined && !inside(ctx.home, hostFolder)) add('no-home', hostFolder)
-    home = ctx.home
-  }
+  const hostFolder = named ?? configFolder ?? (host.tail ? folderOf(files, host.tail, p.join(fromRecord ?? ctx.home, '.agents', ...skill)) : undefined)
+  const isHere = hostFolder !== undefined && inside(ctx.home, hostFolder)
+  if (fromRecord === undefined && !isHere) add('no-home', hostFolder)
+  const home = fromRecord ?? ctx.home
   if (hostFolder === undefined) add('no-folder')
   if (named && configFolder && !same(named, configFolder)) add('outside', config)
   if (host.thisHome && !same(home, ctx.home)) add('notice-only-host', home)
