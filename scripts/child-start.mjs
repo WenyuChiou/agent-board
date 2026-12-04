@@ -41,8 +41,14 @@ export const isRefused = file => {
 // (`recorded`, #2212), while it is still a file and not refused. Otherwise each search runs with `isRefused` as its last
 // argument: `[function, ...arguments]`, or 'path' for a plain PATH scan, which looks only for a file and never starts one.
 // The result is link-resolved too.
-// Outside Windows the recorded file must still be one this user may run, as a PATH scan would require.
-const isFile = file => { try { if (process.platform !== 'win32') accessSync(file, constants.X_OK); return statSync(file).isFile() } catch { return false } }
+// Outside Windows the recorded file must still be one this user may run, as a PATH scan would require; a .js or .mjs entry
+// needs only to be readable, since prepare() runs it through Node.
+const isFile = file => {
+  try {
+    if (process.platform !== 'win32') accessSync(file, /\.m?js$/i.test(file) ? constants.R_OK : constants.X_OK)
+    return statSync(file).isFile()
+  } catch { return false }
+}
 export const findProgram = (name, { named, recorded, extensions = ['.exe', '.cmd', '.ps1'], searches = ['path'] } = {}) => {
   if (named) return linked(named)
   if (typeof recorded === 'string' && isAbsolute(recorded) && isFile(recorded) && !isRefused(recorded)) return linked(recorded)

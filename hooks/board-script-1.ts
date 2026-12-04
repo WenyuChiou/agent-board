@@ -179,7 +179,7 @@ export const LINES = [
 "var isFile = (file) => {",
 "  try {",
 "    if (process.platform !== \"win32\")",
-"      accessSync(file, constants.X_OK);",
+"      accessSync(file, /\\.m?js$/i.test(file) ? constants.R_OK : constants.X_OK);",
 "    return statSync2(file).isFile();",
 "  } catch {",
 "    return false;",

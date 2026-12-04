@@ -458,6 +458,17 @@ const probe = (s, f, text, { cwd = s.project, env = {} } = {}) => {
   return JSON.parse(result.stdout)
 }
 
+test('a recorded Codex that is a Node entry needs no execute bit, and any other recorded file outside Windows does (#2212 review)', { skip: isWindows && 'Windows has no execute bit' }, () => fixture((_, f) => {
+  const s = scene(f)
+  const entry = join(f.root, 'opt', 'codex', 'entry.js'), bare = join(f.root, 'opt', 'codex', 'codex')
+  save(entry, '', 0o644)
+  save(bare, '', 0o644)
+  const find = recorded => url => `import { findProgram } from ${url('scripts/child-start.mjs')}
+console.log(JSON.stringify(findProgram('codex', { recorded: ${JSON.stringify(recorded)}, searches: [] }) ?? null))`
+  assert.equal(probe(s, f, find(entry)), realpathSync.native(entry), 'a readable Node entry is taken')
+  assert.equal(probe(s, f, find(bare)), null, 'a file that cannot run is passed over')
+}))
+
 test('a board started from a project never takes that project\'s codex', () => fixture((_, f) => {
   const s = scene(f)
   // What the board's own start-up asks for its receiver (scripts/board-cli.ts codexReceiverExecutable), from the project's folder,
