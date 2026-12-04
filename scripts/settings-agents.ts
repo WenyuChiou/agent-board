@@ -7,11 +7,12 @@ import { hermesHome } from '../hooks/hermes-home'
 import type { Strings } from '../hooks/i18n'
 import { settingsAgentState } from '../hooks/settings-agents'
 import type { SettingsAgentRow } from '../hooks/settings-agents'
+import { findProgram } from './child-start.mjs'
 import { discoverCodexBinary } from './codex-host'
 import { runCodexLocal, setupFailure } from './codex-local'
 import type { LocalPlan } from './codex-local'
 import { ConnectTransaction } from './connect-transaction'
-import { discoverSetupAgents, findOnPath, hasBoardPlugin, isBoardPluginDisabled, retiredAgents, setupAgents, setupRecordChanges } from './setup-discovery.mjs'
+import { discoverSetupAgents, hasBoardPlugin, isBoardPluginDisabled, retiredAgents, setupAgents, setupRecordChanges } from './setup-discovery.mjs'
 
 type AgentPlan = LocalPlan & { data: string; installed?: boolean; hooksTrusted?: boolean | 'unknown'; managedBy?: string }
 type AgentResult = { status: number; note: string; count?: number }
@@ -44,7 +45,7 @@ export const createSettingsAgents = (o: { args: string[]; progress: string; scri
   const execute = async (agent: string, mode: string, isApplying = false): Promise<AgentPlan> => {
     let result: unknown
     const binary = agent === 'codex' && mode === '--codex-trust'
-      ? flag('--codex-bin') ?? discoverCodexBinary() ?? findOnPath(['codex'], ['.exe', '.cmd', '.ps1']) : undefined
+      ? findProgram('codex', { named: flag('--codex-bin'), searches: [[discoverCodexBinary, process.env, process.platform, process.arch], 'path'] }) : undefined
     const extra = binary === undefined ? [] : ['--codex-bin', binary]
     await runCodexLocal([...context, mode, '--agent', agent, ...extra, ...(isApplying ? ['--apply'] : [])], o.progress, o.words(), undefined, {
       output: value => { result = value },
