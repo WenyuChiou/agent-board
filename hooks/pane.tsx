@@ -24,6 +24,8 @@ import { barPieces, barRole, DEFAULT_BAR_STYLE } from './progress-bar'
 import type { BarStyle, Cell } from './progress-bar'
 import type { Focus, PrView, StepRef, TaskRow, Tone, View, ViewStep, WaitingItem } from './view'
 
+const shortContext = (text: string): string => text.length <= 400 ? text : `${text.slice(0, 399).trimEnd()}…`
+
 // The pane's drawing, from the view and a set of actions; it never touches the engine,
 // so every press goes through an action register.tsx wires up.
 //
@@ -499,7 +501,7 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
         {`${questionHead(item.project, item.task)}${item.agent !== '' || item.where !== 'manual' ? ` · ${agentLabel(item.agent || 'claude', s)}` : ''}`}
       </Text>
       {item.note !== '' && <Text wrap="wrap">{item.note}</Text>}
-      {item.note === '' && item.context !== '' && muted(s.contextLine(item.context))}
+      {item.note === '' && item.context !== '' && muted(s.contextLine(shortContext(item.context)))}
       {item.when !== '' && muted(item.when)}
       {item.canHide === false ? muted(s.questionReviewOnly) : isLiveAsk(item) && muted(s.archiveLive)}
       {askActions(item)}
@@ -597,7 +599,7 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
         {row.project}
       </Text>
       <Text wrap="wrap">{row.status}</Text>
-      {row.context !== '' && muted(s.contextLine(row.context))}
+      {row.context !== '' && muted(s.contextLine(shortContext(row.context)))}
       {row.handoff !== '' && muted(s.handoffLine(row.handoff))}
       {rowActions(row)}
       {cardResult(row.key)}
@@ -687,7 +689,7 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
         {isRowOpen && (
           <Box paddingLeft={2} flexDirection="column" marginTop={1}>
             {row.due !== null && bar(row.cells ?? [], row.done, row.total, 12)}
-            {row.context !== '' && muted(s.contextLine(row.context))}
+            {row.context !== '' && muted(s.contextLine(shortContext(row.context)))}
             {row.handoff !== '' && muted(s.handoffLine(row.handoff))}
             {steps(row.steps)}
             {repliedQuestions(row.key)}
@@ -790,7 +792,7 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
         </Text>
         {current.context !== '' && (
           <Text color={palette.muted} wrap={showAll ? 'wrap' : 'truncate-end'}>
-            {s.contextLine(current.context)}
+            {s.contextLine(shortContext(current.context))}
           </Text>
         )}
         {bar(current.cells ?? [], current.done, current.total, model.width)}

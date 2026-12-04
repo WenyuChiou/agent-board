@@ -896,7 +896,7 @@ test('the capped watch screen keeps a selected recent task visible before a key 
     return `<!-- auto session=${id} agent=codex state=waiting updated=${at(i + 1)} -->\n### Finished ${i + 1}\n- [ ] Waiting for the next instruction\n- [x] Done ${i + 1}\n<!-- /auto session=${id} -->\n`
   }).join('\n')}`
   const view = buildView(parseProgress(md), [], null, NOW, 0, {}, s)
-  const items = boardItems(view, [], s)
+  const items = boardItems(view, [], false)
   let state = emptyBoardState
   for (let i = 0; i < 6; i++) {
     state = pinned(state, items)
