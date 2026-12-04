@@ -586,10 +586,10 @@ const proofFiles = immutableQuestionFiles<{ kind: keyof QuestionProofs; hash: st
 })
 let questionProofCache: { files: { kind: keyof QuestionProofs; hash: string }[]; proofs: QuestionProofs } | null = null
 // Serializes question capture and proof writes with file pruning across processes (#254).
-const withQuestionFilesLock = <T>(action: () => T): T => {
+const withQuestionFilesLock = (action: () => void): void => {
   const lockFile = questionFilesLockPath(path)
   try {
-    return withLocalLock(lockFile, action)
+    withLocalLock(lockFile, action)
   } catch (error) {
     if (error === STALE_READ || error instanceof BoardFileError) throw error
     const isLockBusy = error instanceof Error && error.message === 'LOCK_BUSY'
