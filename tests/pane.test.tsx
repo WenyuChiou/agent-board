@@ -4538,7 +4538,8 @@ test('a large pane keeps warning and question alerts visible within 5 lines (#21
     const rendered = visiblePaneText(await ui.drawn())
     expect(rendered).toContain(EN.progressIncomplete(1))
     expect(rendered).toContain(EN.inboxQuestionNotKept)
-    expect(await ui.find({ type: 'Button', key: 'clean' })).toBeDefined()
+    // A big board alone offers no Clean up since #2144 (it tidies on its own); this board has no finished hand-kept task.
+    expect(await ui.find({ type: 'Button', key: 'clean' })).toBeUndefined()
     expect(await ui.find({ type: 'Button', key: 'section::others' })).toBeDefined()
     expect(await ui.find({ type: 'Button', key: 'section::stopped' })).toBeDefined()
   } finally { await ui.unmount() }
