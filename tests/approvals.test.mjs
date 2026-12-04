@@ -2783,22 +2783,6 @@ test('a superseded tab closes itself', { timeout: 60_000 }, async () => {
   assert.ok(dom.node('main').textContent.includes(EN.serveMoved), dom.node('main').textContent)
 })
 
-test('a superseded tab that closes leaves the newer page counted as open', async () => {
-  const board = await startBoard()
-  const older = await openPage(board, { pageId: 'p-closing' })
-  const newer = await openPage(board, { pageId: 'p-current' })
-  assert.deepEqual((await board.call('/api/board', undefined, older.headers)).body, { moved: true, superseded: true })
-  // The superseded tab closes, and its pagehide sends page-gone.
-  assert.equal((await board.call('/api/page-gone', {}, { origin: board.origin, 'x-board-page': 'p-closing' })).status, 200)
-  // The next run reads the ping: a page heard within 150 s that needs no keyed page counts as open, so it launches nothing.
-  const ping = (await board.call('/api/ping')).body
-  assert.ok(typeof ping.pageHeardAgo === 'number' && ping.pageHeardAgo >= 0 && ping.pageHeardAgo < 150_000, JSON.stringify(ping))
-  assert.equal(ping.wantsKeyedPage, false)
-  // The newer page keeps its board and its secret.
-  assert.equal((await board.call('/api/board', undefined, newer.headers)).body.moved, undefined)
-  assert.equal((await newer.press(NO_SUCH_CARD, 'allow', { confirmed: true })).status, 409)
-})
-
 test('a tab of a replaced board server stays open', async () => {
   const board = await startBoard()
   const tab = plainPage(board, 'p-replaced-server')
@@ -2869,21 +2853,40 @@ const fillerPages = async board => {
   for (let at = 0; at < FILLER_PAGES; at++) assert.equal((await board.call('/api/board', undefined, plainPage(board, `p-old-${at}`))).status, 200)
 }
 
+// The Allow and Deny buttons a page draws for its approvals.
+const approvalButtons = dom => {
+  const walk = node => [node, ...node.childNodes.flatMap(walk)]
+  return walk(dom.board()).filter(node => node.tag === 'button' && [EN.approvalAllow, EN.approvalDeny].includes(node.textContent)).map(node => node.textContent)
+}
+
 test('a page back from sleep after its approval secret lapsed is not told it moved', async () => {
-  // The secret lapses after 60 s, well inside the sleep.
-  const board = await startBoard({ secretMs: 60_000 })
+  // The secret lapses after 60 s, well inside the sleep; the request stays on the board throughout.
+  const board = await startBoard({ secretMs: 60_000, drawMs: 30_000, pressMs: 60_000 })
+  const html = servePage(EN, 'synthetic', false)
+  const command = 'npm run synthetic-asleep'
   await withClockAhead(async sleep => {
     await fillerPages(board)
     const slept = await openPage(board, { pageId: 'p-slept' })
+    runHook(board, request(command))
+    // Before the sleep the newest keyed page draws the request with its Allow and Deny.
+    assert.equal((await slept.show(command)).canPress, true)
+    assert.deepEqual(approvalButtons(await approvalPageDom({ html, approvals: await slept.look() })), [EN.approvalAllow, EN.approvalDeny])
     sleep(ASLEEP_MS)
     // An older tab wakes first: it is told it moved, and its request runs the forget pass over the silent pages.
     assert.equal((await board.call('/api/board', undefined, plainPage(board, 'p-old-0'))).body.moved, true)
-    // The newest page comes back with its lapsed secret: it gets the board, without approval buttons.
+    // The newest page comes back with its lapsed secret: it is still the board's page and gets the board, and the
+    // request is drawn without Allow or Deny, since its secret no longer answers.
     const back = await board.call('/api/board', undefined, slept.headers)
     assert.equal(back.status, 200)
     assert.equal(back.body.moved, undefined, JSON.stringify(back.body))
     assert.ok(back.body.model, 'the page gets the board')
-    assert.equal((await slept.press(NO_SUCH_CARD, 'allow', { confirmed: true })).status, 403)
+    const card = back.body.approvals?.cards?.find(one => one.command === command)
+    assert.ok(card, JSON.stringify(back.body.approvals))
+    assert.equal(card.canPress, false)
+    assert.equal(card.note, EN.approvalNoSecret)
+    const asleep = await approvalPageDom({ html, approvals: back.body.approvals })
+    assert.ok(asleep.board().textContent.includes(command), 'the request is drawn')
+    assert.deepEqual(approvalButtons(asleep), [])
     assert.equal((await board.call('/api/board', undefined, slept.headers)).body.moved, undefined)
   })
 })

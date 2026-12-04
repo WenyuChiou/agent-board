@@ -100,8 +100,9 @@ const createBoardFixture = () => {
     })
   })
   // Any command of a copy (`--stop`, say), with its exit status and both streams.
-  const command = (scriptFile, args) => new Promise(done => {
-    execFile(process.execPath, [scriptFile, ...args], { env, encoding: 'utf8', timeout: 20_000 }, (error, out, err) => done({ status: error?.code ?? 0, stdout: out, stderr: err }))
+  // `more`: variables added to this command's environment only (an SSH session, say).
+  const command = (scriptFile, args, more = {}) => new Promise(done => {
+    execFile(process.execPath, [scriptFile, ...args], { env: { ...env, ...more }, encoding: 'utf8', timeout: 20_000 }, (error, out, err) => done({ status: error?.code ?? 0, stdout: out, stderr: err }))
   })
   // #1650: the command prints a one-use link and never the page's token. The page a command left
   // running is the one its served record names (the record keeps the token); the printed link must
@@ -255,6 +256,34 @@ test('an empty board digest is kept by a command that cannot read its own and re
   }
 })
 
+test('a plain run that cannot read its own script says it kept the board, with a page open and over SSH', { timeout: 60_000 }, async () => {
+  const board = createBoardFixture()
+  const urls = []
+  try {
+    const when = new Date('2026-11-26T11:00:00Z')
+    const readable = board.writeCopy('plain-readable.mjs', { path: board.boardPath, lang: 'en' }, BOARD_SCRIPT, when)
+    const blind = board.writeCopy('plain-blind.mjs', { path: board.boardPath, lang: 'en' }, unreadableScript(), when)
+    const url = await board.pageOf(await board.serve(readable, ['--quiet-board']))
+    urls.push(url)
+    const pid = board.recordOf().pid
+    // A page of the board asked just now, so the plain run counts it as open and opens no window.
+    assert.equal((await board.boardPoll(url, 'tab-open')).status, 200)
+    const plain = await board.command(blind, [])
+    assert.equal(plain.status, 0, plain.stderr)
+    assert.equal(board.recordOf().pid, pid, 'the running board was not asked to close')
+    const lines = plain.stdout.trim().split(/\r?\n/)
+    assert.ok(lines.includes(EN.serveKeptUnreadable), plain.stdout)
+    assert.notEqual(lines.at(-1), EN.serveKeptUnreadable, 'the link stays the last line')
+    // Over SSH the run opens nothing and prints how to forward the port, then the link: it says kept there too.
+    const ssh = await board.command(blind, [], { SSH_CONNECTION: '203.0.113.10 50000 203.0.113.20 22' })
+    assert.equal(ssh.status, 0, ssh.stderr)
+    assert.equal(board.recordOf().pid, pid, 'the running board was not asked to close')
+    assert.ok(ssh.stdout.trim().split(/\r?\n/).includes(EN.serveKeptUnreadable), ssh.stdout)
+  } finally {
+    await board.end(urls)
+  }
+})
+
 test('stop still stops the board when the script digest cannot be read', { timeout: 60_000 }, async () => {
   const board = createBoardFixture()
   const urls = []
@@ -268,6 +297,14 @@ test('stop still stops the board when the script digest cannot be read', { timeo
     assert.equal(stopped.status, 0, stopped.stderr)
     assert.equal(stopped.stdout.trim(), EN.serveStopped)
     assert.equal(existsSync(board.served), false, 'the board that stopped took its address file with it')
+    // The address file goes whenever the board agrees to close, so the board itself is asked: it no longer answers.
+    // The tries are a bound on a board that never goes, not a wait the result depends on.
+    let isGone = false
+    for (let tries = 0; tries < 100 && !isGone; tries++) {
+      isGone = await requestJson(url, 'GET', '/api/ping').then(() => false, () => true)
+      if (!isGone) await new Promise(done => setTimeout(done, 100))
+    }
+    assert.ok(isGone, `the board at ${url} still answers`)
   } finally {
     await board.end(urls)
   }
