@@ -33,7 +33,7 @@ import type { UndoRecord } from '../hooks/undo'
 import type { ProgressProject } from '../types'
 import { boardVersion, startServer } from './board-serve'
 import { moveLockAside, readQueuedMessaging } from './board-messaging'
-import { explicitCodexExecutable, resolveCodexExecutable, testClients, testUnloadMs } from './codex-receiver.mjs'
+import { explicitCodexExecutable, resolveCodexExecutable, testClients, testTimeoutMs, testUnloadMs } from './codex-receiver.mjs'
 import { findProgram, permitStarts, startedIn, startOwnAsync, useDataFolder } from './child-start.mjs'
 import { readSettings, settingsLockName, updateSettings } from './settings-file'
 import { claimMessageStore, hasLiveClaims, holderDeps, ownerRecordOf, pageState as storePageState, patiently, settleStoreHolder, untilDeadline, type OwnerRead, type PageProbe, type PageState as StorePageState, type StartPass } from './message-store-claim'
@@ -4034,6 +4034,8 @@ const doctor = async (): Promise<void> => {
   }
   const checks = await diagnose({ home, data, progress: path, now: Date.now(), words: s, owner,
     claude: process.env.CLAUDE_CONFIG_DIR || join(home, '.claude'),
+    // Only a test that started doctor and named its own process can give the stand-in Codex more time.
+    trustMs: testTimeoutMs(process.env.AGENT_BOARD_TEST_PID, process.ppid, process.env.AGENT_BOARD_DOCTOR_TRUST_MS),
     trust: async (groups, deadline) => {
       const executable = codexProgram(flag('--codex-bin'))
       if (executable === undefined) return inspectCodexConfigToml(join(codex, 'config.toml'))

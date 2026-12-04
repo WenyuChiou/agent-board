@@ -15,6 +15,7 @@ type Context = {
   fs: { read: (file: string) => string | null; mtime: (file: string) => number | null; list: (dir: string) => string[] }
   owner: (pid: number) => 'alive' | 'dead' | 'unknown'
   trust: ReadTrust
+  trustMs?: number
   server: () => Promise<{ state: 'absent' | 'gone' | 'running' | 'unknown'; version?: string }>
   versions: Versions
 }
@@ -30,12 +31,12 @@ const progressName = '<board>/progress.md'
 const claudeRunFix = '0.26.0'
 const trustTimeoutMs = 1_500
 
-const readTrust = async (trust: ReadTrust, groups: Record<string, unknown>): Promise<boolean | 'unknown'> => {
+const readTrust = async (trust: ReadTrust, groups: Record<string, unknown>, trustMs = trustTimeoutMs): Promise<boolean | 'unknown'> => {
   let timer: ReturnType<typeof setTimeout> | undefined
-  const deadline = performance.now() + trustTimeoutMs
+  const deadline = performance.now() + trustMs
   try {
     return await Promise.race([
-      new Promise<'unknown'>(resolve => { timer = setTimeout(resolve, trustTimeoutMs, 'unknown') }),
+      new Promise<'unknown'>(resolve => { timer = setTimeout(resolve, trustMs, 'unknown') }),
       trust(groups, deadline),
     ])
   } catch { return 'unknown' } finally { clearTimeout(timer) }
@@ -116,7 +117,7 @@ export const diagnose = async (c: Context): Promise<Check[]> => {
         const record = text === null ? undefined : object(json(text))
         const valid = text === null || object(record?.files) !== undefined
         if (!valid) throw new Error()
-        const trust = agent === 'codex' ? await readTrust(c.trust, object(record?.groups) ?? {}) : undefined
+        const trust = agent === 'codex' ? await readTrust(c.trust, object(record?.groups) ?? {}, c.trustMs) : undefined
         const state = trust === true ? 'trusted' : trust === false ? 'untrusted' : trust
         const detail = `${agent} (${lastHookRun})${state === undefined ? '' : `, ${d.owners[state]}`}`
         const data = { agent, lastHookRun, installed: true, ...(state === undefined ? {} : { trust: state }) }

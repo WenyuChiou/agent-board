@@ -25,7 +25,7 @@ const removeFixture = dir => {
   rmdirSync(dir)
 }
 
-const fixture = t => {
+const fixture = (t, { timeout = 4000, testEnv = {} } = {}) => {
   const home = mkdtempSync(join(tmpdir(), 'ab-doctor-'))
   t.after(() => removeFixture(home))
   const data = join(home, '.agent-board')
@@ -38,8 +38,8 @@ const fixture = t => {
   writeFileSync(progress, '## synthetic\n')
   writeFileSync(script, `globalThis.AGENT_BOARD = ${JSON.stringify({ path: progress, codexRoot: data, lang: 'en' })}\n${BOARD_SCRIPT}`)
   const env = { SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR, PATH: '', HOME: home, USERPROFILE: home,
-    CODEX_HOME: codex, CLAUDE_CONFIG_DIR: join(home, '.claude'), LANG: 'en' }
-  const cli = (args, entry = script, nodeArgs = []) => spawnSync(process.execPath, [...nodeArgs, entry, ...args], { cwd: home, env, encoding: 'utf8', timeout: 4000, windowsHide: true })
+    CODEX_HOME: codex, CLAUDE_CONFIG_DIR: join(home, '.claude'), LANG: 'en', ...testEnv }
+  const cli = (args, entry = script, nodeArgs = []) => spawnSync(process.execPath, [...nodeArgs, entry, ...args], { cwd: home, env, encoding: 'utf8', timeout, windowsHide: true })
   return { home, data, progress, lock, cli, codex, script, doctor: (...args) => cli(['--doctor', ...args]) }
 }
 
@@ -169,7 +169,7 @@ test('a failed trust check reads unknown and is not cached', async t => {
 })
 
 test('a Codex install whose hooks Codex reports trusted gives exit 0', t => {
-  const f = fixture(t)
+  const f = fixture(t, { timeout: 30_000, testEnv: { AGENT_BOARD_TEST_PID: String(process.pid), AGENT_BOARD_DOCTOR_TRUST_MS: '20000' } })
   const mock = setupPrograms(f.home, {}, ['codex'])
   const executable = join(f.home, 'synthetic bin', process.platform === 'win32' ? 'codex.cmd' : 'codex')
   const groups = { Stop: { hooks: [{ command: 'synthetic reporter' }] } }
@@ -185,6 +185,8 @@ test('a Codex install whose hooks Codex reports trusted gives exit 0', t => {
   assert.ok(checks.some(check => check.agent === 'codex' && check.trust === 'trusted' && check.status === 'ok'))
   assert.deepEqual(mock.calls().flatMap(call => call.method ?? []), ['initialize', 'initialized', 'hooks/list'])
   assert.equal(readFileSync(config, 'utf8'), toml)
+  const direct = readChecks(f.doctor('--json', '--codex-bin', executable), 0)
+  assert.ok(direct.some(check => check.agent === 'codex' && check.trust === 'trusted' && check.status === 'ok'))
 
   unlinkSync(approval)
   const untrusted = readChecks(f.cli(args, bin), 1)
