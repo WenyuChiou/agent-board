@@ -1522,6 +1522,29 @@ test('a details file setup did not write is kept, and a link there is not follow
   assert.notEqual(readFileSync(detailsFile(f), 'utf8'), 'Agent Board 0.0.1 is ready.\n')
 })
 
+// Another writer can put its own file there after setup's first read: the read just before the rename sees it, and keeps it.
+test('a details file another writer changes during the update keeps its bytes', async () => {
+  const f = fixture(['.codex'])
+  const mock = mockCodex(f)
+  await apply(f, ['codex'])
+  writeFileSync(detailsFile(f), 'Agent Board 0.0.1 is ready.\n')
+  const preload = join(f.home, 'other-writer.cjs')
+  writeFileSync(preload, `const fs = require('node:fs')
+const write = fs.writeFileSync
+fs.writeFileSync = function (file, ...rest) {
+  const result = write.call(this, file, ...rest)
+  if (String(file).includes('update-details.txt.') && String(file).endsWith('.tmp')) write(String(file).replace(/\\.\\d+\\.tmp$/, ''), 'written by another writer\\n')
+  return result
+}
+require('node:module').syncBuiltinESMExports()
+`)
+  const result = await update(f, ['--codex-bin', mock.executable], { terminal: false, env: { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` } })
+  assert.equal(result.status, 3, `${result.stderr}\n${result.stdout}`)
+  assert.match(result.stdout, /could not be saved/, result.stdout)
+  assert.equal(readFileSync(detailsFile(f), 'utf8'), 'written by another writer\n')
+  assert.deepEqual(readdirSync(dirname(detailsFile(f))).filter(name => name.endsWith('.tmp')), [], 'no temporary file is left')
+})
+
 // The 0.25.1 home of the kit (tests/kit/home-0251.mjs), updated by this tree: what the person set stays as it was.
 test('a 0.25.1 home keeps its language, theme, window place, progress.md and queued messages byte-identical', async t => {
   if (!sharedRelease(t, 'agent-board--v0.25.1', '0.25.1')) return
