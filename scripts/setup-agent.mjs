@@ -17,7 +17,9 @@ const args = process.argv.slice(2)
   if (at >= 0 && args[at + 1]) args[at + 1] = findProgram('codex', { named: args[at + 1] })
 }
 // The Codex setup finds by itself or the person names with --codex-bin (#2195): a file check, never a start; see scripts/child-start.mjs.
-const codexOnPath = () => findProgram('codex', { named: args.includes('--codex-bin') ? args[args.indexOf('--codex-bin') + 1] : undefined })
+// Without --codex-bin, the one an earlier yes asked comes before PATH (#2212): the install record names it once the plans are read.
+let recordedCodex
+const codexOnPath = () => findProgram('codex', { named: args.includes('--codex-bin') ? args[args.indexOf('--codex-bin') + 1] : undefined, recorded: recordedCodex })
 const isRemove = args.includes('--remove')
 // setup --update (#1314): update what setup installed, with one question only when the person must decide.
 const isUpdate = !isRemove && args.includes('--update')
@@ -622,11 +624,9 @@ const main = () => {
   // Only inside a test run (as AGENT_BOARD_SETUP_TTY), a stand-in helper can report what a real one cannot on cue.
   const script = process.env.AGENT_BOARD_TEST_PID && process.env.AGENT_BOARD_SETUP_HELPER ? process.env.AGENT_BOARD_SETUP_HELPER : fileURLToPath(new URL('./setup-codex.mjs', import.meta.url))
   let removing = selected
-  // The Codex an update would ask about trust: the one the person named, else the one setup found. Nothing starts it before the
-  // person's yes (#2195); the yes starts only this one, from the data folder.
-  const updateCodex = isUpdate ? codexOnPath() : undefined
-  // Before the yes setup starts no program but its own Node scripts, so no preview reads Codex's trust: it is not known, the
-  // question says its yes also asks Codex, and the yes then reads it. An update's read after the yes passes --read-trust.
+  // Before the yes setup starts no program but its own Node scripts, so no preview asks Codex for its trust: it is known only
+  // from what an earlier yes recorded (#2212). Otherwise the question says its yes also asks Codex, and the yes then reads it.
+  // An update's read after the yes passes --read-trust.
   const run = (agent, isApplying, extra = []) => {
     const runArgs = isRemove ? ['--codex-remove', '--removing', removing.join(','), ...common.filter(arg => arg !== '--remove')]
       : [...common, '--setup-version', newestUse]
@@ -653,6 +653,10 @@ const main = () => {
     try { return JSON.parse(result.stdout) } catch { fallback() }
   }
   const plans = selected.map(agent => run(agent, false))
+  recordedCodex = plans[selected.indexOf('codex')]?.codexRecorded
+  // The Codex an update would ask about trust: the one the person named, else the one an earlier yes asked, else the one setup
+  // found. Nothing starts it before the person's yes (#2195); the yes starts only this one, from the data folder.
+  const updateCodex = isUpdate ? codexOnPath() : undefined
   let available = selected.filter((agent, i) => !plans[i].conflicts.length)
   // Preview again with only the agents whose removal goes ahead, until none of them newly conflicts, so the list
   // every removal is told matches what is applied.
@@ -877,6 +881,8 @@ const main = () => {
     if (!built.isRunnable) throw new Error('NON_RUNNABLE_INSTALL_COMMAND')
     return startOwn(plan.script ?? join(plan.data, 'agent-board.mjs'), built.argv, { encoding: 'utf8', windowsHide: true })
   }
+  // Whether Codex trusts the hooks as this plan leaves them, read from files only: what an earlier yes recorded (#2212).
+  const isKept = (plan, agent) => agent === 'codex' && plan.previewTrust === 'kept'
   // Whether the host trusts the hooks, read before any yes: only Hermes's, which is a file. Codex's is asked after the yes (#2195).
   const isTrusted = (plan, agent) => {
     if (agent !== 'hermes') return false
@@ -917,7 +923,8 @@ const main = () => {
       ...hooks.map(hook => words('updateHook', { host: names[hook.agent], event: hook.event, before: hook.before.join(' ; ') || '-', after: hook.after.join(' ; ') || '-' })),
       ...(files.length ? [words('updateLoaded', { files: files.map(shortPath).join(', ') })] : []),
       ...uses.map(one => words('updateUse', { use: words(one.use), off: words(one.off) })),
-      ...approvals.map(agent => waiting.includes(agent) ? words('trustPartAt', { host: names[agent], codex: updateCodex }) : words('trustPart', { host: names[agent] })),
+      // Every approval of Codex asks the one Codex named here, so the question names it (#2195).
+      ...approvals.map(agent => agent === 'codex' && updateCodex ? words('trustPartAt', { host: names[agent], codex: updateCodex }) : words('trustPart', { host: names[agent] })),
     ]
     const kept = keptLines(own.map(planOf))
     const skipped = selected.filter((agent, i) => plans[i].conflicts.length)
@@ -983,11 +990,13 @@ const main = () => {
   }
   if (isAsking) {
     const codex = codexOnPath()
-    // Codex's trust is not known before the yes (#2195): the yes asks Codex, and approves only what it does not trust.
+    // Codex's trust is read only from files before the yes (#2195, #2212): the hashes an earlier yes recorded, still in
+    // config.toml, for a hooks.json and a Codex program as they were then, and a plan that leaves hooks.json as it is. Then
+    // nothing is asked. Anything else is unknown: the yes asks Codex, and approves only what it does not trust.
     const needsApproval = available.filter(agent => ['codex', 'hermes'].includes(agent)).filter(agent => {
       const plan = plans[selected.indexOf(agent)]
       if (isRepair && !changedAgents.includes(agent)) return false
-      if (plan.managedBy === 'connector') return false
+      if (plan.managedBy === 'connector' || isKept(plan, agent)) return false
       return plan.changes.length || agent === 'codex' || !isTrusted(plan, agent)
     })
     // With no Codex program found, setup cannot approve Codex's hooks: it promises no approval and names the command
@@ -1227,8 +1236,9 @@ const main = () => {
       // Narrower than detection: this path goes to --codex-bin, which cannot start a .bat or .com.
       const codex = agent === 'codex' ? codexOnPath() : undefined
       // A repeat run of an unchanged install asks Hermes whether the board's hooks are trusted, and leaves out the trust step only
-      // on its yes (#808). Codex is asked only after a yes (#2195), so a preview keeps its trust step.
-      const hasTrustedHooks = agent === 'hermes' && (!hasAgentChanges || isRepair) && isTrusted(plan, agent)
+      // on its yes (#808). Codex is asked only after a yes (#2195), so a preview keeps its trust step unless the files show the
+      // trust an earlier yes recorded, for hooks this plan leaves as they are (#2212).
+      const hasTrustedHooks = isKept(plans[selected.indexOf(agent)], agent) || agent === 'hermes' && (!hasAgentChanges || isRepair) && isTrusted(plan, agent)
       if (!hasAgentChanges && hasTrustedHooks) continue
       if (agent === 'codex' && !codex) {
         if (!hasTrustedHooks) steps.push(words('codexMissing', { command: boardStep(plan, agent, ['--codex-trust'], { placeholder: words('codexPath') }).text, codex: quote(words('codexPath')) }))

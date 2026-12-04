@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, realpathSync } from 'node:fs'
+import { existsSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { findOnPath } from './setup-discovery.mjs'
@@ -37,11 +37,14 @@ export const isRefused = file => {
   return [realOf(file), ...shipped.map(realOf)].some(real => folders.some(folder => isInside(real, folder)))
 }
 
-// The only finder. A file the person named (--codex-bin) is used as named, link-resolved. Otherwise each search runs with
-// `isRefused` as its last argument: `[function, ...arguments]`, or 'path' for a plain PATH scan, which looks only for a file
-// and never starts one. The result is link-resolved too.
-export const findProgram = (name, { named, extensions = ['.exe', '.cmd', '.ps1'], searches = ['path'] } = {}) => {
+// The only finder. A file the person named (--codex-bin) is used as named, link-resolved. Next, the one an earlier yes used
+// (`recorded`, #2212), while it is still a file and not refused. Otherwise each search runs with `isRefused` as its last
+// argument: `[function, ...arguments]`, or 'path' for a plain PATH scan, which looks only for a file and never starts one.
+// The result is link-resolved too.
+const isFile = file => { try { return statSync(file).isFile() } catch { return false } }
+export const findProgram = (name, { named, recorded, extensions = ['.exe', '.cmd', '.ps1'], searches = ['path'] } = {}) => {
   if (named) return linked(named)
+  if (typeof recorded === 'string' && isAbsolute(recorded) && isFile(recorded) && !isRefused(recorded)) return linked(recorded)
   for (const search of searches) {
     const found = search === 'path' ? findOnPath([name], extensions, isRefused) : search[0](...search.slice(1), isRefused)
     if (found) return linked(found)

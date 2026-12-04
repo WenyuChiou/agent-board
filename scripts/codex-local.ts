@@ -88,6 +88,35 @@ export const removeCodexTrustEntries = (text: string, keys: string[]): { text: s
   return { text: lines.filter((_, index) => !deleted.has(index)).join(''), removed }
 }
 
+// The trust Codex keeps in config.toml, read as text, never as TOML (#2212): each `[hooks.state.<key>]` table's trusted_hash
+// and enabled flag, the shape Codex writes and removeCodexTrustEntries removes. A key written twice, or any other shape, is
+// left out, so the hook it names reads as unknown.
+export const codexHookStates = (text: string): Map<string, { hash?: string; enabled?: boolean }> => {
+  const states = new Map<string, { hash?: string; enabled?: boolean }>(), seen = new Set<string>()
+  let current: { hash?: string; enabled?: boolean } | undefined
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (trimmed.startsWith('[')) {
+      const match = /^\[\s*hooks\.state\.(?:([A-Za-z0-9_-]+)|'([^']*)'|"((?:[^"\\]|\\[\\"])*)")\s*\]\s*(?:#.*)?$/.exec(trimmed)
+      const key = match === null ? undefined : match[1] ?? match[2] ?? match[3]!.replace(/\\([\\"])/g, '$1')
+      current = undefined
+      if (key === undefined) continue
+      if (seen.has(key)) { states.delete(key); continue }
+      seen.add(key)
+      current = {}
+      states.set(key, current)
+      continue
+    }
+    if (current === undefined) continue
+    const hashLine = /^trusted_hash\s*=\s*(?:"([^"\\]*)"|'([^']*)')\s*(?:#.*)?$/.exec(trimmed)
+    // A key set twice is no TOML Codex reads: the hash then matches nothing, and the hook turns off.
+    if (hashLine !== null) current.hash = current.hash === undefined ? hashLine[1] ?? hashLine[2] : ''
+    const enabledLine = /^enabled\s*=\s*(true|false)\s*(?:#.*)?$/.exec(trimmed)
+    if (enabledLine !== null) current.enabled = current.enabled === undefined && enabledLine[1] === 'true'
+  }
+  return states
+}
+
 const hash = (text: string | Buffer): string => createHash('sha256').update(text).digest('hex')
 // A report agy's terminal sandbox refuses is printed as one marked line, which agy keeps with the command's output in the
 // conversation's transcript, for the conversation's next hook to bring in (#1384): the conversation, the board it was
@@ -2329,14 +2358,32 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     ? (typeof loaded.version === 'string' && isNewer(loaded.version, suppliedVersion) ? loaded.version : suppliedVersion)
     : (typeof loaded.version === 'string' ? loaded.version : initial(manifestFile) === null ? newestUse : undefined)
   // A kept /board file keeps its record entry, so it still goes as setup wrote it once the script is taken (#1698).
-  const manifestText = (approval: { approved?: boolean }): string => `${JSON.stringify({ files: Object.fromEntries([...Object.entries(files).flatMap(([file, text]) => !keptFiles.has(file) ? [[file, hash(text)]] : manifest.files[file] === undefined ? [] : [[file, manifest.files[file]]]), ...keptBoards.flatMap(file => manifest.files[file] === undefined ? [] : [[file, manifest.files[file]]])]), groups, foreignGroups, progress, ...(config === '' ? {} : { config }), ...(hostDir === undefined ? {} : { hostDir }), ...(createdConfig ? { createdConfig: true } : {}), ...(createdDirs.size ? { createdDirs: [...createdDirs].sort() } : {}), ...(setupVersion === undefined ? {} : { version: setupVersion }), ...approval }, null, 2)}\n`
+  const manifestText = (approval: { approved?: boolean }): string => `${JSON.stringify({ files: Object.fromEntries([...Object.entries(files).flatMap(([file, text]) => !keptFiles.has(file) ? [[file, hash(text)]] : manifest.files[file] === undefined ? [] : [[file, manifest.files[file]]]), ...keptBoards.flatMap(file => manifest.files[file] === undefined ? [] : [[file, manifest.files[file]]])]), groups, foreignGroups, progress, ...(config === '' ? {} : { config }), ...(hostDir === undefined ? {} : { hostDir }), ...(createdConfig ? { createdConfig: true } : {}), ...(createdDirs.size ? { createdDirs: [...createdDirs].sort() } : {}), ...(setupVersion === undefined ? {} : { version: setupVersion }), ...approval, ...(agent === 'codex' && loaded.codexTrust !== undefined ? { codexTrust: loaded.codexTrust } : {}) }, null, 2)}\n`
   // Whether the host trusts the board's hooks now, as an update reads it (#1314): Hermes from its trust file, Codex from
-  // Codex itself after the person's yes, never from config.toml. A Codex setup cannot ask is 'unknown', never trusted.
+  // Codex itself after the person's yes, or before it from the record an earlier yes left (#2212). Else 'unknown', never trusted.
   const hermesTrust = (): boolean | 'unknown' => {
     const approvals = readAllowlist(initial(allowlistFile), isUnreadable(allowlistFile))
     // An entry the person removed is not asked about, as for Codex; with every entry removed there is nothing left to approve.
     const recordedHooks = Object.entries(object(manifest.groups.hooks ?? {})), wanted = recordedHooks.filter(([event]) => !removedByPerson.has(event))
     return approvals === null ? 'unknown' : recordedHooks.length > 0 && wanted.every(([event, command]) => approvals.list.some(entry => entry.event === event && entry.command === command))
+  }
+  // Codex's trust as the files show it, before any program starts (#2212): the hashes Codex reported to the last yes that asked
+  // it, recorded with the Codex it asked, the bytes of hooks.json and that program's size and time. All still as recorded, and
+  // config.toml holding each hash as trusted_hash of a hook not turned off: trusted. Anything missing, unreadable or different
+  // is 'unknown', never untrusted: only Codex can say no. Codex's hash is never computed here, only compared.
+  const recordedTrust = (): true | 'unknown' => {
+    try {
+      const record = object(loaded.codexTrust)
+      const hooks = object(record.hooks), program = object(record.program)
+      const pairs = Object.entries(hooks)
+      if (typeof record.codex !== 'string' || !isAbsolute(record.codex) || typeof record.hooksJson !== 'string' || pairs.length === 0 || pairs.length !== Object.keys(manifest.groups).length || pairs.some(([, one]) => typeof one !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(one))) return 'unknown'
+      const hooksText = readBytes(config), now = statSync(record.codex)
+      if (hooksText === null || hash(hooksText) !== record.hooksJson || !now.isFile() || now.size !== program.size || now.mtimeMs !== program.mtimeMs) return 'unknown'
+      const bytes = readBytes(trustConfig)
+      if (bytes === null || !isPlain(bytes)) return 'unknown'
+      const states = codexHookStates(bytes.toString('utf8'))
+      return pairs.every(([key, one]) => states.get(key)?.hash === one && states.get(key)?.enabled !== false) ? true : 'unknown'
+    } catch { return 'unknown' }
   }
   let trustNow: boolean | 'unknown' | undefined
   // The version the Codex that read the trust names, or null when it names none; undefined when no Codex was asked (#2038).
@@ -2347,7 +2394,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     const executable = args.includes('--read-trust') ? flag('--codex-bin') : undefined
     try {
       if (agent === 'hermes') trustNow = hermesTrust()
-      else if (!executable) trustNow = 'unknown'
+      else if (!executable) trustNow = recordedTrust()
       else {
         const read = await trustCodex(executable, config, Object.fromEntries(Object.entries(manifest.groups).filter(([event]) => !removedByPerson.has(event))), false)
         trustNow = read.hooks.every(hook => hook.trust === 'trusted')
@@ -2419,8 +2466,15 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     hooks: [...new Set([...wasHooks.keys(), ...nowHooks.keys()])].filter(event => !isSame(wasHooks.get(event) ?? [], nowHooks.get(event) ?? [])).map(event => ({ event, before: wasHooks.get(event) ?? [], after: nowHooks.get(event) ?? [] })),
     loaded: changes.filter(change => change.action !== 'remove' && Object.hasOwn(files, change.file) && !isTextFile(change.file) && !change.file.endsWith('.new')).map(change => change.file),
   }
+  // A plain setup's preview (#1799, #2212): Codex trusts the hooks as recorded and this plan leaves hooks.json as it is, so the
+  // trust holds after the apply. A plan that rewrites hooks.json gives Codex definitions it has not seen: that is unknown.
+  const previewTrust = agent !== 'codex' || remove || isUpdate || mode !== '--codex-setup' ? undefined
+    : recordedTrust() === true && !changes.some(change => change.file === nativeConfig) ? 'kept' : 'unknown'
+  // The Codex the last yes asked, which setup takes after --codex-bin and before PATH (#2212).
+  const codexRecorded = agent === 'codex' && !remove && typeof object(loaded.codexTrust ?? {}).codex === 'string' && isAbsolute(object(loaded.codexTrust).codex as string) ? object(loaded.codexTrust).codex as string : undefined
   const plan = {
     mode: remove ? 'remove' : 'install', agent, progress, data: root, changes, conflicts, ...(update === undefined ? {} : { update }),
+    ...(previewTrust === undefined ? {} : { previewTrust }), ...(codexRecorded === undefined ? {} : { codexRecorded }),
     // setup's Codex line names it against the version messages from the board need (#2038).
     ...(codexVersion === undefined ? {} : { codexVersion, codexLeast: CODEX_LEAST_VERSION }), ...(daemonVersion === undefined ? {} : { daemonVersion }),
     alreadyGone, ...(keptShared.length ? { keptShared } : {}), ...(keptEdited.length ? { keptEdited } : {}), ...(keptText.length ? { keptText } : {}), ...(keptCode.length ? { keptCode } : {}), ...(keptHeld.length ? { keptHeld } : {}), ...(missingHeld.length ? { missingHeld } : {}), ...(opens === undefined ? {} : { opens }), notice: [agent === 'codex' ? s.codexTrust : s.localHostReview, ...(alreadyGone.length ? [s.setupAlreadyGone(alreadyGone.join(', '))] : [])].join(' '), privacy: s.codexPrivacy,
@@ -2445,8 +2499,23 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     if (agent !== 'codex' || conflicts.length || changes.length || readLocal(manifestFile) === null) throw new Error('OWNED_CODEX_INSTALL_REQUIRED')
     const executable = flag('--codex-bin')
     if (!executable) throw new Error('CODEX_BINARY_REQUIRED')
+    const hooksBefore = readBytes(config)
     const result = await trustCodex(executable, config, manifest.groups, args.includes('--apply'))
-    if (args.includes('--apply')) markApproved()
+    if (args.includes('--apply')) {
+      // The hashes Codex reported for hooks it now trusts, with the Codex asked and the hooks.json it read, so the next setup can
+      // tell an unchanged install from files alone (#2212). A hooks.json that changed during the read records nothing.
+      const hooksAfter = readBytes(config)
+      let program: { size: number; mtimeMs: number } | undefined
+      try { const stat = statSync(executable); program = { size: stat.size, mtimeMs: stat.mtimeMs } } catch {}
+      const isRecorded = isAbsolute(executable) && program !== undefined && hooksBefore !== null && hooksAfter !== null && hooksBefore.equals(hooksAfter) && result.hooks.length > 0
+        && result.hooks.every(hook => (result.applied || hook.trust === 'trusted') && /^sha256:[a-f0-9]{64}$/.test(hook.hash))
+      const codexTrust = isRecorded ? { codex: executable, program, hooksJson: hash(hooksBefore!), hooks: Object.fromEntries(result.hooks.map(hook => [hook.key, hook.hash])) } : undefined
+      if (loaded.approved !== true || !isSame(loaded.codexTrust, codexTrust)) withInstallLock(home, () => {
+        if (!isAsPlanned(manifestFile)) throw new Error('INSTALL_CHANGED')
+        const { codexTrust: _was, ...rest } = loaded
+        put(manifestFile, `${JSON.stringify({ ...rest, approved: true, ...(codexTrust === undefined ? {} : { codexTrust }) }, null, 2)}\n`)
+      })
+    }
     if (local) output(result)
     else if (args.includes('--json')) process.stdout.write(codexTrustOutput(result, s, true, home))
     else {
