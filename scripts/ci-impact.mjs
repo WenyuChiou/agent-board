@@ -219,10 +219,6 @@ export const BOARD_FILE_BUDGETS_MS = Object.freeze({
   // Grew with #2060's slow-board hold tests (two late-board waits raised to 1.9 s plus new tests): 43.7 s on Windows Node 24
   // (run 46985641448), over the 42 s line of the 60 s default. By the rule of #1715: 43.7 x 1.3 / 0.7, rounded up to five seconds.
   'tests/grok-stop-hold.test.mjs': 85_000, // slowest 43.7 s
-  // The life-cycle kit (#2228): 55.4 s on Windows Node 24 (run 47370368184), over the 42 s line of the 60 s default. By the
-  // rule of #1715: 55.4 x 1.3 / 0.7, rounded up to five seconds. That run is from before the file stopped blocking itself
-  // (25.6 s in the one timed run since, 47383743838); keep this budget until main's runs show its slowest again.
-  'tests/kit.test.mjs': 105_000, // slowest 55.4 s
 })
 export const BOARD_FILE_BUDGET_DEFAULT_MS = 60_000
 
