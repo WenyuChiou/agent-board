@@ -172,20 +172,17 @@ test('JSON setup ignores the terminal test seam and applies files without trust 
   }
 }))
 
-test('an unchanged terminal setup asks only the one Codex question and repeats no approval or installation that already succeeded (#2195)', () => terminal(f => {
+test('an unchanged terminal setup asks nothing, starts no Codex and repeats no approval or installation that already succeeded (#2195, #2212)', () => terminal(f => {
   const args = ['--agent', 'codex,hermes', '--lang', 'en']
   succeeded(f.invoke(args, 'y\n'))
   assertTrusted(f)
   f.commands.clear()
   const result = f.invoke(args, 'y\n')
   succeeded(result)
-  // Codex's trust is not known before the yes (#2195), so the one question left is whether it still trusts the hooks.
-  assert.equal(result.stdout.split('Set these up? [Y/n]').length - 1, 1)
-  assert.match(result.stdout, /Ask Codex at .* whether it still trusts the board's hooks, and approve them if not/)
-  assert.match(result.stdout, /Codex: the board's hooks are still trusted\./)
-  assert.doesNotMatch(result.stdout, /Approve the board's hooks|Install the Claude Code plugin|failed/)
-  assert.equal(f.commands.calls().some(call => call.method === 'config/batchWrite'), false)
-  assert.deepEqual(claudeCalls(f), [])
+  // The first yes recorded the hashes Codex reported, and config.toml still holds them, so nothing is left to ask (#2212).
+  assert.equal(result.stdout.split('Set these up? [Y/n]').length - 1, 0, result.stdout)
+  assert.doesNotMatch(result.stdout, /Ask Codex at|--codex-trust|Approve the board's hooks|Install the Claude Code plugin|failed/)
+  assert.deepEqual(f.commands.calls(), [], 'no program was started')
 }))
 
 test('terminal setup installs the plugin when only Claude Code is present', () => terminal(f => {
