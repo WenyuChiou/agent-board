@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { appendFileSync, chmodSync, copyFileSync, cpSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, copyFileSync, cpSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { request } from 'node:http'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { registerHooks } from 'node:module'
@@ -1493,6 +1493,33 @@ test('a details file that cannot be written still asks the short question and pr
   assert.match(question, askCodex)
   assert.match(question, /could not be saved/, question)
   assert.equal(plain.stdout.includes('Now: '), false, plain.stdout)
+})
+
+test('a details file setup did not write is kept, and a link there is not followed', async t => {
+  const f = fixture(['.codex'])
+  const mock = mockCodex(f)
+  await apply(f, ['codex'])
+  // The person's own file of that name keeps its bytes, and the question says the details were not saved.
+  writeFileSync(detailsFile(f), 'my own notes\n')
+  const mine = await update(f, ['--codex-bin', mock.executable], { terminal: false })
+  assert.equal(mine.status, 3, `${mine.stderr}\n${mine.stdout}`)
+  assert.match(mine.stdout, /could not be saved/, mine.stdout)
+  assert.equal(readFileSync(detailsFile(f), 'utf8'), 'my own notes\n')
+  if (process.platform === 'win32') return t.diagnostic('a link needs a privilege on Windows')
+  rmSync(detailsFile(f))
+  const target = join(f.home, 'elsewhere.txt')
+  writeFileSync(target, 'Agent Board notes somewhere else\n')
+  symlinkSync(target, detailsFile(f))
+  const linked = await update(f, ['--codex-bin', mock.executable], { terminal: false })
+  assert.equal(linked.status, 3, `${linked.stderr}\n${linked.stdout}`)
+  assert.match(linked.stdout, /could not be saved/, linked.stdout)
+  assert.equal(readFileSync(target, 'utf8'), 'Agent Board notes somewhere else\n', 'the link target keeps its bytes')
+  // A file setup wrote is replaced.
+  rmSync(detailsFile(f))
+  writeFileSync(detailsFile(f), 'Agent Board 0.0.1 is ready.\n')
+  const own = await update(f, ['--codex-bin', mock.executable], { terminal: false })
+  assert.match(own.stdout, /Details: /, own.stdout)
+  assert.notEqual(readFileSync(detailsFile(f), 'utf8'), 'Agent Board 0.0.1 is ready.\n')
 })
 
 // The 0.25.1 home of the kit (tests/kit/home-0251.mjs), updated by this tree: what the person set stays as it was.

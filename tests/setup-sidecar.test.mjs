@@ -1020,3 +1020,20 @@ test('an update refreshes an installed Antigravity sidecar', () => {
     assert.ok(!existsSync(join(root, 'install-antigravity.json')) && !existsSync(join(home, '.gemini', 'config', 'hooks.json')), 'the connector keeps its Antigravity')
   })
 })
+
+// #2146: with the connector off (`/progress connect remove`), the sidecar's record alone would plan a whole Antigravity
+// install: the update writes no hooks and no install record for it, and leaves its sidecar as it is.
+test('an update leaves an Antigravity alone whose connector is off and that has only the sidecar\'s record', () => withHome(({ home, run, dir }) => {
+  const { root } = connectorHome(home)
+  assert.equal(run(['--agent', 'antigravity'], { input: 'y\n', env: TTY }).status, 0)
+  ageSidecar(dir, join(root, 'install-antigravity-sidecar.json'))
+  const older = readFileSync(join(dir, 'sidecar.mjs'))
+  const connect = join(root, 'legacy-connect.json')
+  writeFileSync(connect, JSON.stringify({ ...JSON.parse(readFileSync(connect, 'utf8')), disabled: true, setup: { agents: [], problems: [], node: process.version } }))
+  const updated = run(['--update'], { input: '', env: TTY })
+  assert.equal(updated.status, 0, updated.stderr)
+  assert.match(updated.stdout, /nothing to update/, updated.stdout)
+  assert.ok(!existsSync(join(root, 'install-antigravity.json')), `no install record\n${updated.stdout}`)
+  assert.ok(!existsSync(join(home, '.gemini', 'config', 'hooks.json')), 'no hooks written')
+  assert.ok(readFileSync(join(dir, 'sidecar.mjs')).equals(older), 'the sidecar is left as it is')
+}))

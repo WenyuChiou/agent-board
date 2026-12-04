@@ -1,6 +1,6 @@
 // Preview every selected target before applying any of them. Each target keeps its own
 // ownership record while sharing one script, skill and local progress file.
-import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, statSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, lstatSync, openSync, readFileSync, readSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isatty } from 'node:tty'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
@@ -905,8 +905,10 @@ const main = () => {
   if (isUpdate) {
     // One plan, then the writes: every file is written only after the yes, or with nothing to ask, so a no, a closed input
     // or no terminal leaves the install as it was (#1314).
-    // Where the connector manages Antigravity, setup owns only the sidecar's files, and its plan holds only those (#2146).
-    const own = available.filter(agent => plans[selected.indexOf(agent)].managedBy !== 'connector' || agent === 'antigravity' && !existsSync(join(data, 'install-antigravity.json')) && existsSync(join(data, 'install-antigravity-sidecar.json')))
+    // Where the connector manages Antigravity, setup owns only the sidecar's files, and its plan holds only those (#2146). An
+    // Antigravity with only the sidecar's record whose connector is off plans a whole install: the update leaves it alone.
+    const isSidecarOnly = agent => agent === 'antigravity' && !existsSync(join(data, 'install-antigravity.json'))
+    const own = available.filter(agent => isSidecarOnly(agent) ? plans[selected.indexOf(agent)].managedBy === 'connector' : plans[selected.indexOf(agent)].managedBy !== 'connector')
     const planOf = agent => plans[selected.indexOf(agent)]
     const facts = agent => planOf(agent).update ?? { hooks: [], loaded: [] }
     // A host that trusts the hooks now is asked again only for hook commands that change. One whose trust cannot be read, or
@@ -942,11 +944,23 @@ const main = () => {
       ...kept,
     ]
     const detailsFile = join(data, 'update-details.txt')
+    // Only a file setup wrote there is replaced: one that is no regular file (a link, a folder) or does not start as setup's
+    // does is kept, and the details are not saved. The new text goes in beside it and is renamed over it, then read back.
     const saveDetails = key => {
+      const text = `${[words('updateAsk', { version: setupVersion }), ...details].join('\n')}\n`
+      const temporary = `${detailsFile}.${process.pid}.tmp`
       try {
-        writeFileSync(detailsFile, `${[words('updateAsk', { version: setupVersion }), ...details].join('\n')}\n`)
+        let stat
+        try { stat = lstatSync(detailsFile) } catch (error) { if (error?.code !== 'ENOENT') throw error }
+        if (stat && (!stat.isFile() || !readFileSync(detailsFile, 'utf8').startsWith('Agent Board '))) throw new Error('NOT_SETUPS')
+        writeFileSync(temporary, text, { flag: 'wx' })
+        renameSync(temporary, detailsFile)
+        if (readFileSync(detailsFile, 'utf8') !== text) throw new Error('NOT_SAVED')
         return words(key, { file: shortPath(detailsFile) })
-      } catch { return words('updateDetailsFailed', { file: shortPath(detailsFile) }) }
+      } catch {
+        try { unlinkSync(temporary) } catch {}
+        return words('updateDetailsFailed', { file: shortPath(detailsFile) })
+      }
     }
     const skipped = selected.filter((agent, i) => plans[i].conflicts.length)
     const again = setupCommand([...(selector === 'auto' ? [] : ['--agent', selected.join(',')]), '--update'])
@@ -1005,6 +1019,8 @@ const main = () => {
     // A trust step that ran wrote too, so only an update that wrote nothing says it is up to date.
     const lines = [...(failed.size || !own.length ? [] : [words(changed.length || approvals.length ? 'updated' : 'updateCurrent', { version: setupVersion })]), ...out, ...revokedLines, ...(asks.length || !kept.length ? [] : [saveDetails('updateKept')]), ...skipped.map(agent => agentLines[selected.indexOf(agent)])]
     if (skipped.length) lines.push(words('retry', { command: setupCommand(['--agent', skipped.join(','), '--update']) }))
+    // Only an Antigravity left alone above: there is nothing of setup's here to update.
+    if (!own.length && !skipped.length) lines.push(words('updateNone', { command: setupCommand([]) }))
     if (failed.size || skipped.length) process.exitCode = 1
     process.stdout.write(`${isJson ? JSON.stringify({ mode: 'update', version: setupVersion, targets: selected, applied: own.length > 0 && !failed.size, failed: [...failed], revoked, unread, plans }, null, 2) : lines.join('\n')}\n`)
     return
