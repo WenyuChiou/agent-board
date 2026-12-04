@@ -2254,9 +2254,9 @@ test('two files that report one file number are taken as one, and SECURITY.md na
 
 test('every line that starts the page server writes the board script directly before --serve-child', () => {
   const source = readFileSync(new URL('../scripts/board-cli.ts', import.meta.url), 'utf8')
-  const starts = source.split('\n').filter(line => /\b(?:windowsStart|spawn)\(/.test(line) && line.includes("'--serve-child'"))
+  const starts = source.split('\n').filter(line => /\b(?:windowsStart|spawn|startOwnAsync)\(/.test(line) && line.includes("'--serve-child'"))
   assert.equal(starts.length, 2, starts.join('\n'))
-  for (const line of starts) assert.match(line, /\bscript, '--serve-child'/, line)
+  for (const line of starts) assert.match(line, /\bscript, \[?'--serve-child'/, line)
   // The two words as those lines write them are what the hook accepts.
   const place = homeFor()
   const { script } = boardAt(place)

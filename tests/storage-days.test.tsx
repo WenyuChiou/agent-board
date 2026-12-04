@@ -201,8 +201,8 @@ test('thirty simulated days keep the storage caps and count every removed record
       if (!Object.hasOwn(store, key)) expect(removed.filter(one => one.key === key)).toHaveLength(1)
     }
     expect(Object.keys(store.told as Record<string, number> ?? {}).length).toBeLessThanOrEqual(500)
-    const warning = await dailyPane.find({ type: 'Text', text: /progress\.md is/ })
-    if ((warning !== undefined) !== (bytes(world.files.get(FILE) ?? '') > 524288)) throw new Error(`Day ${day}: progress.md has ${bytes(world.files.get(FILE) ?? '')} bytes; warning shown: ${warning !== undefined}`)
+    // The size notices are retired (#2144): however large progress.md grows, the pane says nothing about it.
+    expect(await dailyPane.find({ type: 'Text', text: /progress\.md is/ })).toBeUndefined()
     const captures = [...world.files].filter(([path]) => /progress-questions-source-[0-9a-f]+\.json$/.test(path))
     // Source copies and proofs are recovery evidence in this branch and have no deletion rule.
     expect(captures.length).toBeGreaterThan(0)
@@ -221,7 +221,7 @@ test('thirty simulated days keep the storage caps and count every removed record
   expect((world.ran ?? []).length).toBeGreaterThan(0)
 })
 
-test('a day on the large board shows agent work, size warnings and cleared counts in English and Traditional Chinese on the pane and page', { timeoutMs: 300000 }, async ($, on) => {
+test('a day on the large board shows agent work and cleared counts, and no size notice, in English and Traditional Chinese on the pane and page', { timeoutMs: 300000 }, async ($, on) => {
   const world = { ...bigWorld(), isArchiveClockOnly: true, ran: [] as string[][] }
   const store = world.store as Record<string, unknown>
   store.lang = 'en'
@@ -235,7 +235,7 @@ test('a day on the large board shows agent work, size warnings and cleared count
       delete store[key]
     }
   }
-  // Hand-kept context keeps the warning visible even after old blocks leave the large board.
+  // Hand-kept context keeps the board large even after old blocks leave it.
   const source = world.files.get(FILE) ?? ''
   const extra = '\n## synthetic-days\n### Synthetic hand-kept task\n> Context: '
   world.files.set(FILE, source + extra + 'Synthetic day\n- [ ] Synthetic manual step\n')
@@ -246,7 +246,7 @@ test('a day on the large board shows agent work, size warnings and cleared count
   for (const agent of ['codex', 'grok']) send(world, agent, 'turn', BIG_AT + 1000, 1, 'Synthetic report ready.')
   world.reply = prompt => prompt.includes('TITLE:') ? 'TITLE: Synthetic daily report\nCONTEXT: Synthetic day\nDONE: Prepared synthetic report\nNEXT: Review synthetic report\nASK: -' : undefined
   await clock.advance(22 * HOUR)
-  // Settings cannot be pruned; their bytes exercise the near-cap warning after the old records go.
+  // Settings cannot be pruned; their bytes keep the store near its cap after the old records go.
   store.syntheticSetting = 'x'.repeat(Math.max(0, 1300000 - bytes(JSON.stringify(store))))
   world.files.set(FILE, (world.files.get(FILE) ?? '').replace('> Context: Synthetic day\n- [ ] Synthetic manual step', `> Context: ${'x'.repeat(524289)}\n- [ ] Synthetic manual step`))
   world.mtime += 1
@@ -273,14 +273,9 @@ test('a day on the large board shows agent work, size warnings and cleared count
     expect(world.files.has('/home/me/.claude/progress.html')).toBe(false)
     expect(await ui.find({ type: 'Text', text: cleared })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /Synthetic daily report/ }) !== undefined || await ui.find({ type: 'Button', text: /Synthetic daily report/ }) !== undefined).toBe(true)
-    const size = bytes(world.files.get(FILE) ?? '')
-    const warning = lang === 'en' ? `progress.md is ${Math.round(size / 1024)} KB, over 512 KB` : `progress.md 已有 ${Math.round(size / 1024)} KB，超過 512 KB`
-    expect(size).toBeGreaterThan(524288)
-    if (await ui.find({ type: 'Text', text: new RegExp(warning.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')) }) === undefined) throw new Error(`Pane missing progress warning: ${warning}`)
-    expect(await ui.find({ type: 'Text', text: new RegExp(warning.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')) })).toBeDefined()
-    const storeWarning = lang === 'en' ? 'The board\'s saved records are 1.2 MB (limit 1.5 MB)' : '看板存的紀錄已有 1.2 MB（上限 1.5 MB）'
-    if (await ui.find({ type: 'Text', text: /1\.2 MB/ }) === undefined) throw new Error(`Pane missing store warning at ${bytes(JSON.stringify(store))} bytes`)
-    expect(await ui.find({ type: 'Text', text: storeWarning })).toBeDefined()
+    // Over both old limits, the pane says nothing about size (#2144).
+    expect(bytes(world.files.get(FILE) ?? '')).toBeGreaterThan(524288)
+    expect(await ui.find({ type: 'Text', text: /progress\.md (is|已有)|\d MB/ })).toBeUndefined()
   }
   await ui.unmount()
 })

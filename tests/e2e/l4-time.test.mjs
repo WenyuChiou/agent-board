@@ -683,8 +683,8 @@ describe('L4 time and scale', () => {
         assert.ok(minutes.every((one, at) => at === 0 || minutes[at - 1] <= one), `ages do not run from newest to oldest: ${minutes.join(' ')}`)
       })
       // The plain print stops at the cap, and says how to see the rest.
-      await knownFailure(2071, () => assert.ok(asksIn(capped).length <= ASK_LIST_CAP, `${asksIn(capped).length} asks printed under "${EN.sectionWaiting}", the cap is ${ASK_LIST_CAP}`))
-      await knownFailure(2071, () => assert.match(capped.join('\n'), /--all|show all/i, 'no "show all" in the waiting list'))
+      assert.ok(asksIn(capped).length <= ASK_LIST_CAP, `${asksIn(capped).length} asks printed under "${EN.sectionWaiting}", the cap is ${ASK_LIST_CAP}`)
+      assert.match(capped.join('\n'), /--all|show all/i, 'no "show all" in the waiting list')
     } finally { await world.close() }
   })
 

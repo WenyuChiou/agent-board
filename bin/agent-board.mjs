@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { bundleFromDir } from '../scripts/bundle-text.mjs'
+import { findProgram, startOwn } from '../scripts/child-start.mjs'
 import { setupAgents } from '../scripts/setup-discovery.mjs'
 
 const pkg = fileURLToPath(new URL('..', import.meta.url))
@@ -261,7 +261,7 @@ const shown = path => isChat && home && (isWin ? path.toLowerCase().startsWith(h
 const code = error => error?.code ?? error?.name ?? 'UNKNOWN'
 const run = (path, passed, { isSetup = false, isRemove = false, env = process.env } = {}) => {
   const setupCmd = isRemove ? `npx ${name} remove` : `npx ${name} setup`
-  const result = spawnSync(process.execPath, [path, ...passed], { stdio: isSetup ? ['inherit', 'inherit', 'pipe'] : 'inherit', encoding: 'utf8', env: isSetup ? { ...env, AGENT_BOARD_SETUP_COMMAND: setupCmd } : env, windowsHide: true })
+  const result = startOwn(path, passed, { stdio: isSetup ? ['inherit', 'inherit', 'pipe'] : 'inherit', encoding: 'utf8', env: isSetup ? { ...env, AGENT_BOARD_SETUP_COMMAND: setupCmd } : env, windowsHide: true })
   if (result.error) {
     console.error(message(`agent-board: could not start ${shown(path)} (${code(result.error)}).`, `agent-board：無法啟動 ${shown(path)}（${code(result.error)}）。`, `agent-board：无法启动 ${shown(path)}（${code(result.error)}）。`))
     process.exit(1)
@@ -310,9 +310,9 @@ const candidates = candidatesFor(dataDir)
 let installed = isFileAt(candidates)
 // Setup owns the preview and the single consent question for both entry points.
 if (!installed && args.length === 0 && process.stdin.isTTY && process.stdout.isTTY) {
-  const setup = [join(pkg, 'scripts/setup-agent.mjs')]
+  const setup = join(pkg, 'scripts/setup-agent.mjs')
   const setupEnv = { ...process.env, AGENT_BOARD_SETUP_COMMAND: `npx ${name} setup` }
-  const result = spawnSync(process.execPath, setup, { stdio: ['inherit', 'inherit', 'pipe'], encoding: 'utf8', env: setupEnv, windowsHide: true })
+  const result = startOwn(setup, [], { stdio: ['inherit', 'inherit', 'pipe'], encoding: 'utf8', env: setupEnv, windowsHide: true })
   process.stderr.write(result.stderr ?? (result.error ? `${result.error.message}\n` : ''))
   if (result.status !== 0) process.exit(result.status ?? 1)
   installed = isFileAt(candidates)
@@ -326,6 +326,9 @@ if (!installed) {
 }
 const prelude = headOf(installed)
 language = chosenLang(prelude)
+// Set below when the installed board is not this package's build: it is then handed a checked Codex and a PATH that starts
+// with Node's folder (#2195).
+let isOlderBoard = false
 // The first line holds account settings, so it must not affect build comparisons.
 const hash = text => createHash('sha256').update(text.includes('\n') ? text.slice(text.indexOf('\n') + 1) : '').digest('hex')
 // --chat and --status read the board through the installed script, so on their own they skip
@@ -339,6 +342,7 @@ if ((!isChat && !args.includes('--status')) || args.includes('--json')) {
     const digest = hash(readFileSync(installed, 'utf8'))
     // Setup prepends account settings to the raw bundle; align that header here.
     if (digest !== hash(`\n${bundled}`)) {
+      isOlderBoard = true
       const releases = readFileSync(join(pkg, 'hooks/released.ts'), 'utf8')
       let old
       for (const match of releases.matchAll(/version:\s*'([^']+)'\s*,\s*board:\s*\[([^\]]*)\]/g)) {
@@ -385,7 +389,7 @@ if ((!isChat && !args.includes('--status')) || args.includes('--json')) {
           // the one the install's own record names (#1783).
           const setupEnv = { ...process.env, AGENT_BOARD_SETUP_COMMAND: `npx ${name}@${v} setup` }
           for (const key of Object.keys(setupEnv)) if (key.toUpperCase() === 'CLAUDE_PROGRESS_FILE') delete setupEnv[key]
-          const update = spawnSync(process.execPath, [join(pkg, 'scripts/setup-agent.mjs'), '--update', '--from-launcher', ...(agents.length ? ['--agent', agents.join(',')] : []), ...(root !== join(home, '.agent-board') ? ['--data-dir', root] : [])], { stdio: 'inherit', env: setupEnv, windowsHide: true })
+          const update = startOwn(join(pkg, 'scripts/setup-agent.mjs'), ['--update', '--from-launcher', ...(agents.length ? ['--agent', agents.join(',')] : []), ...(root !== join(home, '.agent-board') ? ['--data-dir', root] : [])], { stdio: 'inherit', env: setupEnv, windowsHide: true })
           if (update.signal) { process.kill(process.pid, update.signal); process.exit(1) }
           // A setup that could not start printed nothing, and one that did not finish (a conflict, an install it does
           // not find from here) may leave the older script as it was: then the notice names the command too (#1783).
@@ -411,4 +415,8 @@ if ((!isChat && !args.includes('--status')) || args.includes('--json')) {
 const env = dataDir ? { ...process.env } : process.env
 if (dataDir) delete env.CLAUDE_PROGRESS_FILE
 // An explicit install root selects both the program and its records; progress may belong to another board.
-run(installed, [...passArgs, ...(dataDir ? ['--data-dir', dataDir] : [])], { env: { ...env, AGENT_BOARD_PACKAGE_VERSION: v } })
+// The older script looks for Codex itself, on the PATH of the folder it was opened from: it gets the one found here, by the same
+// check as setup's (or none, which turns Codex off), and Node's folder first, so a Codex that starts `env node` finds the real Node.
+const pathKey = Object.keys(env).find(key => key.toLowerCase() === 'path') ?? 'PATH'
+const older = isOlderBoard && env.AGENT_BOARD_CODEX_BIN === undefined ? { AGENT_BOARD_CODEX_BIN: findProgram('codex') ?? '', [pathKey]: [dirname(process.execPath), env[pathKey]].filter(Boolean).join(delimiter) } : {}
+run(installed, [...passArgs, ...(dataDir ? ['--data-dir', dataDir] : [])], { env: { ...env, ...older, AGENT_BOARD_PACKAGE_VERSION: v } })
