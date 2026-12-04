@@ -123,6 +123,8 @@ export const startCodexAppReceiver = ({
   const board = client ?? boardClient(boardUrl)
   const attached = new Map<string, Attached>()
   const attaching = new Set<string>()
+  // The attaches still waiting for the board's answer: a board that stops waits for them too, so each says its goodbye (#2037).
+  const pendingAttaches = new Set<Promise<void>>()
   // Conversations with a run in flight, and when one Codex refused may be tried again.
   const running = new Set<string>()
   const heldUntil = new Map<string, number>()
@@ -211,6 +213,13 @@ export const startCodexAppReceiver = ({
         }
       },
     })
+    // The board stopped while it answered: the registration may have taken over a queued answer, so this connection says
+    // goodbye now, as kill() has every attached one say it, and the next board keeps that answer queued (#2037).
+    if (isClosed) {
+      letGo(id, one)
+      await one.close().catch(onError)
+      return
+    }
     attached.set(id, one)
   }
 
@@ -238,7 +247,9 @@ export const startCodexAppReceiver = ({
       for (const id of listed.keys()) {
         if (attached.has(id) || attaching.has(id) || !isWanted(id) || !isStillListed(id)) continue
         attaching.add(id)
-        try { await attach(id) } catch (error) { if ((error as Error)?.message !== 'HOST_NOT_CONNECTED') onError(error) } finally { attaching.delete(id) }
+        const job = attach(id)
+        pendingAttaches.add(job)
+        try { await job } catch (error) { if ((error as Error)?.message !== 'HOST_NOT_CONNECTED') onError(error) } finally { attaching.delete(id); pendingAttaches.delete(job) }
       }
     } finally { isTicking = false }
   }
@@ -269,6 +280,8 @@ export const startCodexAppReceiver = ({
         goodbyes.push(one.close().catch(onError))
       }
       attached.clear()
+      // An attach still waiting closes its connection itself once the board answers (attach above); its error is the tick's.
+      for (const job of pendingAttaches) goodbyes.push(job.catch(() => undefined))
       return Promise.all(goodbyes).then(() => undefined)
     },
   }
