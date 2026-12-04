@@ -52,12 +52,15 @@ test('the Codex binary is found behind an npm shim as the vendor codex.exe insid
     const file = f.vendor(arch, bundled)
     assert.equal(findCodexExecutable(f.prefix, 'win32', arch), file)
     // A relative PATH entry depends on the current folder, so it is skipped even when it holds a codex.exe.
-    mkdirSync(join(f.prefix, 'relative'))
-    writeFileSync(join(f.prefix, 'relative', 'codex.exe'), '')
+    // The folder it is read from is not the install's: a Codex inside the working folder is refused (#2195).
+    const here = mkdtempSync(join(tmpdir(), 'codex-cwd-'))
+    mkdirSync(join(here, 'relative'))
+    writeFileSync(join(here, 'relative', 'codex.exe'), '')
     const cwd = process.cwd()
-    process.chdir(f.prefix)
-    try { assert.equal(findCodexExecutable('relative;' + f.prefix, 'win32', arch), file) }
-    finally { process.chdir(cwd) }
+    process.chdir(here)
+    // The install's folder sits inside an ancestor of that working folder (the temp folder), so it is refused too: only the relative entry is checked.
+    try { assert.equal(findCodexExecutable('relative', 'win32', arch), undefined) }
+    finally { process.chdir(cwd); rmSync(here, { recursive: true, force: true }) }
     const earlier = join(f.prefix, 'earlier')
     mkdirSync(earlier)
     const direct = join(earlier, 'codex.exe')
