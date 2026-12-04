@@ -527,6 +527,44 @@ describe('setup --remove', { concurrency: 4 }, () => {
     } finally { await stopBoard(home, makeEnv(home)) }
   }))
 
+  // A hook the person edits while remove waits at its question: a preload changes its timeout at the first read of the typed answer.
+  const editAtQuestion = (home, file) => {
+    const preload = join(home, 'edit-at-question.cjs')
+    writeFileSync(preload, [
+      "const fs = require('node:fs'); const { syncBuiltinESMExports } = require('node:module')",
+      "const a = process.argv; if ((a[1] || '').endsWith('setup-agent.mjs') && !a.includes('--apply')) {",
+      "  const read = fs.readSync; let isDone = false",
+      "  fs.readSync = (fd, ...rest) => { if (fd === 0 && !isDone) { isDone = true; const file = process.env.EDIT_AT_QUESTION; fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('\"timeout\": 3', '\"timeout\": 4')) } return read(fd, ...rest) }",
+      "  syncBuiltinESMExports()",
+      "}",
+    ].join('\n'))
+    return { ...makeEnv(home), ...TTY, EDIT_AT_QUESTION: file, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
+  }
+
+  test('terminal remove leaves the board running when an agent gains an edited file during the question and its board script stays', () => removeHome('setup-remove-2146-gain-', async ({ home }) => {
+    const hooks = join(home, '.codex', 'hooks.json')
+    const address = await serveBoard(home, makeEnv(home))
+    try {
+      const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env: editAtQuestion(home, hooks), input: 'y\n' })
+      const [, after] = splitAt(result.stdout)
+      assert.match(after.join('\n'), /Removed from: Cursor\./, result.stdout)
+      assert.match(after.join('\n'), /^Codex: skipped/m, result.stdout)
+      assert.ok(existsSync(join(home, '.agent-board', 'agent-board.mjs')), `the board script stays for Codex\n${result.stdout}`)
+      assert.equal(await answers(address), true, `the board Codex still uses keeps running\n${result.stdout}`)
+    } finally { await stopBoard(home, makeEnv(home)) }
+  }))
+
+  test('terminal remove of one agent that gains an edited file during the question names the file and the retry command', () => removeHome('setup-remove-2146-only-', async ({ home }) => {
+    const hooks = join(home, '.cursor', 'hooks.json')
+    const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove', '--agent', 'cursor'], { cwd: home, env: editAtQuestion(home, hooks), input: 'y\n' })
+    assert.equal(result.status, 1, result.stderr + result.stdout)
+    const [, after] = splitAt(result.stdout)
+    assert.match(after.join('\n'), /^Cursor: skipped/m, result.stdout)
+    assert.match(after.join('\n'), /hooks\.json/, result.stdout)
+    assert.match(after.join('\n'), /^Retry .*--agent cursor .*--apply$/m, result.stdout)
+    assert.ok(readFileSync(hooks, 'utf8').includes('"timeout": 4') && existsSync(join(home, '.agent-board', 'install-cursor.json')), result.stdout)
+  }))
+
   test('zh-TW and zh-CN terminal remove keep the English line counts', () => removeHome('setup-remove-2146-lang-', async ({ home }) => {
     const env = { ...makeEnv(home), ...TTY }
     const counts = {}
