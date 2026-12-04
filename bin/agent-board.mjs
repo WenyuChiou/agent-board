@@ -2,10 +2,11 @@
 import { createHash } from 'node:crypto'
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { bundleFromDir } from '../scripts/bundle-text.mjs'
 import { findProgram, startOwn } from '../scripts/child-start.mjs'
+import { planUpdate, renderCommand, showPath, updateEnv } from '../scripts/install-place.mjs'
 import { setupAgents } from '../scripts/setup-discovery.mjs'
 
 const pkg = fileURLToPath(new URL('..', import.meta.url))
@@ -255,15 +256,16 @@ const isChat = args.includes('--chat')
 // the older-script guard ends JSON board reads only, as scripts/board-cli.ts isJsonBoard does (#1304).
 const managing = ['--recover-hooks', '--codex-setup', '--codex-doctor', '--codex-remove', '--remove', '--codex-trust', '--hermes-trust']
 const isJsonBoard = args.includes('--json') && !args.some(arg => managing.includes(arg))
-const isWin = process.platform === 'win32'
-// --chat output may be pasted into a chat app, so it shows the home folder as ~, as the board's own --chat does.
-const shown = path => isChat && home && (isWin ? path.toLowerCase().startsWith(home.toLowerCase()) : path.startsWith(home)) ? `~${path.slice(home.length)}` : path
+// A path in any message: with --chat only one under this home, by its exact bytes, as ~...; anything else is not shown (#1790).
+// This is the only function that turns a path into message text.
+const place = path => showPath(path, { platform: process.platform, isChat, home }) ?? message('a folder outside this home', '此家目錄之外的資料夾', '此主目录之外的文件夹')
+const isFolder = path => { try { return statSync(path).isDirectory() } catch { return false } }
 const code = error => error?.code ?? error?.name ?? 'UNKNOWN'
 const run = (path, passed, { isSetup = false, isRemove = false, env = process.env } = {}) => {
   const setupCmd = isRemove ? `npx ${name} remove` : `npx ${name} setup`
   const result = startOwn(path, passed, { stdio: isSetup ? ['inherit', 'inherit', 'pipe'] : 'inherit', encoding: 'utf8', env: isSetup ? { ...env, AGENT_BOARD_SETUP_COMMAND: setupCmd } : env, windowsHide: true })
   if (result.error) {
-    console.error(message(`agent-board: could not start ${shown(path)} (${code(result.error)}).`, `agent-board：無法啟動 ${shown(path)}（${code(result.error)}）。`, `agent-board：无法启动 ${shown(path)}（${code(result.error)}）。`))
+    console.error(message(`agent-board: could not start ${place(path)} (${code(result.error)}).`, `agent-board：無法啟動 ${place(path)}（${code(result.error)}）。`, `agent-board：无法启动 ${place(path)}（${code(result.error)}）。`))
     process.exit(1)
   }
   if (isSetup && result.stderr) {
@@ -320,7 +322,7 @@ if (!installed && args.length === 0 && process.stdin.isTTY && process.stdout.isT
   if (!installed) process.exit(0)
 }
 if (!installed) {
-  const list = candidates.map(path => `  ${shown(path)}`).join('\n')
+  const list = candidates.map(path => `  ${place(path)}`).join('\n')
   console.error(message(`Agent Board is not set up for this account yet. No board script at:\n${list}\nSee what setup would change: npx ${name} setup\nThen apply it:               npx ${name} setup --apply`, `這個帳號還沒設定 Agent Board。以下位置都沒有看板程式：\n${list}\n先看設定會改什麼：npx ${name} setup\n再套用：          npx ${name} setup --apply`, `这个账号还没设置 Agent Board。以下位置都没有看板程序：\n${list}\n先看设置会改什么：npx ${name} setup\n再应用：          npx ${name} setup --apply`))
   process.exit(1)
 }
@@ -350,7 +352,7 @@ if ((!isChat && !args.includes('--status')) || args.includes('--json')) {
       }
       // Same version number, different bytes: a build from untagged source, not an older release.
       if (old === v) old = undefined
-      const path = shown(installed)
+      const path = place(installed)
       if (old && typeof prelude.codexRoot === 'string') {
         let root = resolve(prelude.codexRoot)
         // The agents setup installs: another install-*.json (a backup copy, or a retired agent's record, which setup
@@ -359,37 +361,29 @@ if ((!isChat && !args.includes('--status')) || args.includes('--json')) {
         let agents = listed(root)
         // A moved data folder: the board script's own folder is where the board is now.
         if (!agents) { root = dirname(installed); agents = listed(root) ?? [] }
-        const folder = shown(root)
-        const opts = (agents.length ? ` --agent ${agents.join(',')}` : '') + (root !== join(home, '.agent-board') ? ` --data-dir ${/[^\w.:\\/~@+,=-]/.test(folder) ? `"${folder}"` : folder}` : '')
-        const notice = message(`agent-board ${v}: the board script at ${path} is from ${old}. To update it, preview: npx ${name}@${v} setup${opts}, then add --apply.`, `agent-board ${v}：${path} 的看板程式是 ${old} 版。更新前先預覽：npx ${name}@${v} setup${opts}，再加上 --apply。`, `agent-board ${v}：${path} 的看板程序是 ${old} 版。更新前先预览：npx ${name}@${v} setup${opts}，再加上 --apply。`)
+        // One plan for what the update starts and what the notice prints: scripts/install-place.mjs (#1790).
+        const record = agent => { try { return JSON.parse(readFileSync(join(root, `install-${agent}.json`), 'utf8')) } catch { return undefined } }
+        const plan = planUpdate(agents.map(agent => ({ agent, record: record(agent) })), root, { home, platform: process.platform, exists: isFolder })
+        const chat = { platform: process.platform, isChat, home }
+        const lines = plan.commands.map(one => renderCommand(one.argv, { ...chat, profile: process.env.USERPROFILE }))
+        // With --chat no command holds a path outside this account's home: the notice then asks for a terminal on that computer.
+        const prefix = `npx ${name}@${v} `
+        const shownLines = lines.map(line => `${prefix}${line}`).join('\n  ')
+        const gone = plan.missing.map(one => showPath(one, chat)).filter(Boolean).join(', ')
+        const tail = lines.includes(null) ? message(' To update it, open the board in a terminal on that computer.', '更新請在那台電腦的終端機裡打開看板。', '更新请在那台电脑的终端里打开看板。')
+          : !agents.length ? message(` To update it, preview: ${shownLines}, then add --apply.`, `更新前先預覽：${shownLines}，再加上 --apply。`, `更新前先预览：${shownLines}，再加上 --apply。`)
+            : lines.length === 1 ? message(` To update it, run: ${shownLines}`, `更新請執行：${shownLines}`, `更新请运行：${shownLines}`)
+              : message(` Its records name more than one home. To update it, run each of these:\n  ${shownLines}`, `安裝紀錄指向不只一個家目錄。更新請逐一執行：\n  ${shownLines}`, `安装记录指向不止一个家目录。更新请逐个运行：\n  ${shownLines}`)
+        const notice = message(`agent-board ${v}: the board script at ${path} is from ${old}.`, `agent-board ${v}：${path} 的看板程式是 ${old} 版。`, `agent-board ${v}：${path} 的看板程序是 ${old} 版。`) + tail
+          + (gone ? `\n${message(`A recorded folder is gone: ${gone}.`, `安裝紀錄裡的資料夾不在了：${gone}。`, `安装记录里的文件夹不在了：${gone}。`)}` : '')
         // A person opening the board in a terminal gets the update itself, with setup's one question, in the install root
         // the script names (#1314). Declined or failed, the board still opens on the script that is there. Only opening
         // the board does this: stop, reports, hook events and management commands run as they are, with the notice (#1783).
-        // The whole list must read as a board view (boardViews) (#1783). The install must be laid out as setup lays it
-        // out now: every file its records name in this home or the data folder, and Codex and Grok in the folder setup
-        // picks now (CODEX_HOME or GROK_HOME, else the usual one). Any other install keeps the notice (#1790).
-        const same = (one, other) => process.platform === 'win32' ? resolve(one).toLowerCase() === resolve(other).toLowerCase() : resolve(one) === resolve(other)
-        // A folder whose name starts with `..` (`..codex`) is inside; only `..` itself, or `..` and a separator, leaves it.
-        const inside = (folder, path) => { const rest = relative(folder, path); return rest === '' || rest !== '..' && !rest.startsWith(`..${sep}`) && !isAbsolute(rest) }
-        const hosts = { codex: ['CODEX_HOME', '.codex', 1], grok: ['GROK_HOME', '.grok', 2] }
-        const isLaidOut = () => agents.every(agent => {
-          let owned
-          try { owned = JSON.parse(readFileSync(join(root, `install-${agent}.json`), 'utf8')) } catch { return false }
-          if (owned === null || typeof owned !== 'object') return false
-          const paths = [...Object.keys(owned.files ?? {}), ...(owned.config === undefined ? [] : [owned.config])]
-          if (!paths.every(path => typeof path === 'string' && isAbsolute(path) && (inside(home, path) || inside(root, path)))) return false
-          const host = hosts[agent]
-          if (host === undefined) return true
-          const [variable, usual, depth] = host
-          if (typeof owned.config !== 'string') return false
-          return same(depth === 1 ? dirname(owned.config) : dirname(dirname(owned.config)), process.env[variable] || join(home, usual))
-        })
-        if (process.stdin.isTTY && process.stdout.isTTY && isBoardView(args) && isLaidOut()) {
+        // The whole list must read as a board view (boardViews) (#1783), and the plan must have no reason against it (#1790).
+        if (process.stdin.isTTY && process.stdout.isTTY && isBoardView(args) && plan.verdict === 'update') {
           // The board is chosen already, so a progress file the environment names may be another board's: setup keeps
           // the one the install's own record names (#1783).
-          const setupEnv = { ...process.env, AGENT_BOARD_SETUP_COMMAND: `npx ${name}@${v} setup` }
-          for (const key of Object.keys(setupEnv)) if (key.toUpperCase() === 'CLAUDE_PROGRESS_FILE') delete setupEnv[key]
-          const update = startOwn(join(pkg, 'scripts/setup-agent.mjs'), ['--update', '--from-launcher', ...(agents.length ? ['--agent', agents.join(',')] : []), ...(root !== join(home, '.agent-board') ? ['--data-dir', root] : [])], { stdio: 'inherit', env: setupEnv, windowsHide: true })
+          const update = startOwn(join(pkg, 'scripts/setup-agent.mjs'), [...plan.commands[0].argv.slice(1), '--from-launcher'], { stdio: 'inherit', env: updateEnv(process.env, `npx ${name}@${v} setup`), windowsHide: true })
           if (update.signal) { process.kill(process.pid, update.signal); process.exit(1) }
           // A setup that could not start printed nothing, and one that did not finish (a conflict, an install it does
           // not find from here) may leave the older script as it was: then the notice names the command too (#1783).
@@ -408,7 +402,7 @@ if ((!isChat && !args.includes('--status')) || args.includes('--json')) {
       if (old !== undefined && isJsonBoard) process.exit(1)
     }
   } catch (error) {
-    console.error(message(`agent-board ${v}: could not compare the board script at ${installed} with this package (${code(error)}). It runs as it is.`, `agent-board ${v}：無法比對 ${installed} 的看板程式與這個套件（${code(error)}），照原樣執行。`, `agent-board ${v}：无法比对 ${installed} 的看板程序与这个包（${code(error)}），照原样运行。`))
+    console.error(message(`agent-board ${v}: could not compare the board script at ${place(installed)} with this package (${code(error)}). It runs as it is.`, `agent-board ${v}：無法比對 ${place(installed)} 的看板程式與這個套件（${code(error)}），照原樣執行。`, `agent-board ${v}：无法比对 ${place(installed)} 的看板程序与这个包（${code(error)}），照原样运行。`))
   }
 }
 // A separate process preserves argv[1], which the installed page server identifies.

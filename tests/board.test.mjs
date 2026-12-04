@@ -13357,11 +13357,19 @@ test('a sent message shows sending, then the reply or a failure with Send again'
   assert.deepEqual(refused.requests.map(request => request.body.text), ['No', 'No'])
   // And a reply that arrives as a rejected receipt waits for the person again, with the same two buttons.
   const rejected = redesignModel()
-  rejected.asks = [{ ...model.asks[0], receipt: { id: 'm2', status: 'rejected', reply: '', shown: { state: 'notDelivered', line: EN.statusNotDelivered(EN.statusWhyRefused), tone: 'alert' } } }]
+  // The server says whether a receipt failed (isFailed, hooks/receipt-view.ts, #2150); the page draws Send again by it.
+  rejected.asks = [{ ...model.asks[0], receipt: { id: 'm2', status: 'rejected', reply: '', isFailed: true, shown: { state: 'notDelivered', line: EN.statusNotDelivered(EN.statusWhyRefused), tone: 'alert' } } }]
   await refused.redraw(rejected)
   const line = descendants(card(refused)).find(node => node.className === 'receipt t-alert')
   assert.equal(line.textContent, EN.statusNotDelivered(EN.statusWhyRefused))
   assert.deepEqual(descendants(line.parentNode).filter(node => node.tag === 'button').map(node => node.textContent), [EN.serveRetry, EN.serveCopyMessage])
+  // A message whose turn ended uncertain failed too, as the server's receipt says: the same two buttons (#2150).
+  const ended = redesignModel()
+  ended.asks = [{ ...model.asks[0], receipt: { id: 'm3', status: 'uncertain', error: 'TURN_ABORTED', reply: '', isFailed: true, shown: { state: 'unsure', line: EN.statusUnsure(EN.statusWhyTurnStopped), tone: 'alert' } } }]
+  await refused.redraw(ended)
+  const endedLine = descendants(card(refused)).find(node => node.className === 'receipt t-alert')
+  assert.equal(endedLine.textContent, EN.statusUnsure(EN.statusWhyTurnStopped))
+  assert.deepEqual(descendants(endedLine.parentNode).filter(node => node.tag === 'button').map(node => node.textContent), [EN.serveRetry, EN.serveCopyMessage])
 })
 
 test('words sent again after a Claude message went nowhere are a new message, not the old one', async () => {
@@ -14670,6 +14678,64 @@ test('opening a view leaves the own-tasks filter as it was', async () => {
   await dom.settle()
   assert.deepEqual(pressed(), [])
   assert.equal(storage.has('agent-board.filter'), false)
+})
+
+test('a board redraw before the window is found keeps the bring-forward mark in the title (#2141)', async () => {
+  const model = redesignModel()
+  const ask = (agent, text, project) => ({ key: text, project, agent, task: 'Plan', text, answers: ['Yes'], kind: 'confirm', chip: 'Confirm', send: 'send', session: `${agent}-session`, fp: text, where: `in ${agent}`, canHide: true })
+  model.asks = [ask('codex', 'Alpha question', 'Alpha')]
+  let board = {}
+  const start = Date.now()
+  const dom = await pageDom(await sourcePage(), model, { width: 1280, now: start, currentBoard: () => board })
+  assert.equal(dom.title(), EN.pgTabTitle(1))
+  // A board command asks for the window: the mark comes with the board and goes into the title.
+  const mark = 'a1b2c3d4e5f6'
+  board = { front: mark }
+  await dom.redraw(model)
+  await dom.settle()
+  assert.equal(dom.title(), `${EN.pgTabTitle(1)} ${mark}`)
+  // The board changes before the window is found: the redraw sets the title, and the mark stays.
+  const more = redesignModel()
+  more.asks = [ask('codex', 'Alpha question', 'Alpha'), ask('gemini', 'Beta question', 'Beta')]
+  await dom.redraw(more)
+  await dom.settle()
+  assert.equal(dom.title(), `${EN.pgTabTitle(2)} ${mark}`)
+  // After 10 s the mark goes, even though the board still hands it.
+  dom.setNow(start + 10_001)
+  await dom.redraw(model)
+  await dom.settle()
+  assert.equal(dom.title(), EN.pgTabTitle(1))
+})
+
+test('a second bring-forward within 10 seconds replaces the first mark in the title, never adds to it (#2141)', async () => {
+  const model = redesignModel()
+  const ask = (agent, text, project) => ({ key: text, project, agent, task: 'Plan', text, answers: ['Yes'], kind: 'confirm', chip: 'Confirm', send: 'send', session: `${agent}-session`, fp: text, where: `in ${agent}`, canHide: true })
+  model.asks = [ask('codex', 'Alpha question', 'Alpha')]
+  let board = {}
+  const start = Date.now()
+  const dom = await pageDom(await sourcePage(), model, { width: 1280, now: start, currentBoard: () => board })
+  assert.equal(dom.title(), EN.pgTabTitle(1))
+  // The first board command's mark goes into the title.
+  const first = 'a1b2c3d4e5f6'
+  board = { front: first }
+  await dom.redraw(model)
+  await dom.settle()
+  assert.equal(dom.title(), `${EN.pgTabTitle(1)} ${first}`)
+  // A second command asks within 10 s, with the window already in front (no focus event comes): its mark takes the
+  // first one's place, so the first is not left in the title after its 10 s.
+  const second = '0f9e8d7c6b5a'
+  board = { front: second }
+  dom.setNow(start + 3_000)
+  await dom.redraw(model)
+  await dom.settle()
+  assert.equal(dom.title(), `${EN.pgTabTitle(1)} ${second}`)
+  // After the second mark's 10 s, the next redraw that sets the title leaves it clean.
+  const more = redesignModel()
+  more.asks = [ask('codex', 'Alpha question', 'Alpha'), ask('gemini', 'Beta question', 'Beta')]
+  dom.setNow(start + 13_001)
+  await dom.redraw(more)
+  await dom.settle()
+  assert.equal(dom.title(), EN.pgTabTitle(2))
 })
 
 test('a sent answer stops counting as waiting for you', async () => {
