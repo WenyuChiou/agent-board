@@ -945,15 +945,24 @@ const main = () => {
     ]
     const detailsFile = join(data, 'update-details.txt')
     // Only a file setup wrote there is replaced: one that is no regular file (a link, a folder) or does not start as setup's
-    // does is kept, and the details are not saved. The new text goes in beside it and is renamed over it, then read back.
+    // does is kept, and the details are not saved. The new text goes in beside it, the old file is read again, and only
+    // when it is unchanged is the new one renamed over it and read back.
     const saveDetails = key => {
       const text = `${[words('updateAsk', { version: setupVersion }), ...details].join('\n')}\n`
       const temporary = `${detailsFile}.${process.pid}.tmp`
       try {
-        let stat
-        try { stat = lstatSync(detailsFile) } catch (error) { if (error?.code !== 'ENOENT') throw error }
-        if (stat && (!stat.isFile() || !readFileSync(detailsFile, 'utf8').startsWith('Agent Board '))) throw new Error('NOT_SETUPS')
+        const current = () => {
+          let stat
+          try { stat = lstatSync(detailsFile) } catch (error) { if (error?.code === 'ENOENT') return null; throw error }
+          if (!stat.isFile()) throw new Error('NOT_SETUPS')
+          const old = readFileSync(detailsFile, 'utf8')
+          if (!old.startsWith('Agent Board ')) throw new Error('NOT_SETUPS')
+          return old
+        }
+        const before = current()
         writeFileSync(temporary, text, { flag: 'wx' })
+        // Read again just before the rename: a file another writer put there meanwhile is kept.
+        if (current() !== before) throw new Error('CHANGED')
         renameSync(temporary, detailsFile)
         if (readFileSync(detailsFile, 'utf8') !== text) throw new Error('NOT_SAVED')
         return words(key, { file: shortPath(detailsFile) })
