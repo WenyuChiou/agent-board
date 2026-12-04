@@ -707,6 +707,10 @@ const flushQuestionCaptures = (budget: number): void => {
 const drainQuestionCaptures = (): void => {
   flushQuestionCaptures(Number.POSITIVE_INFINITY)
 }
+const keepQuestionProof = (kind: keyof QuestionProofs, hash: string): void => {
+  notKeptChange()
+  withQuestionFilesLock(() => writeQuestionProof(kind, hash))
+}
 const writeQuestionProof = (kind: keyof QuestionProofs, hash: string): void => {
   const file = questionProofPath(path, kind, hash)
   pendingQuestionProofs.set(file, { kind, hash })
@@ -725,10 +729,6 @@ const writeQuestionProof = (kind: keyof QuestionProofs, hash: string): void => {
   rememberOwnWrite(file, stamp)
   proofFiles.invalidate(basename(file))
   pendingQuestionProofs.delete(file)
-}
-const keepQuestionProof = (kind: keyof QuestionProofs, hash: string): void => {
-  notKeptChange()
-  withQuestionFilesLock(() => writeQuestionProof(kind, hash))
 }
 // Redundant captures, proofs and stale ledger leftovers are trimmed only on archive/tidy/sweep paths,
 // never during idle polls (#254).
