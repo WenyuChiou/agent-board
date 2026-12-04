@@ -2163,6 +2163,7 @@
     "tests/board-entry.test.mjs": 14156,
     "tests/board-idle.test.mjs": 1103,
     "tests/board-json.test.mjs": 7183,
+    "tests/board-parts-size.test.mjs": 2000,
     "tests/board-status.test.mjs": 6901,
     "tests/board-storage.test.mjs": 15574,
     "tests/board-surfaces.test.mjs": 1219,
