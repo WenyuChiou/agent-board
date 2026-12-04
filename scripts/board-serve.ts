@@ -127,8 +127,6 @@ export type ServeOptions = {
   watch?: { progress: string; inbox: string; fs?: WatchFn; isOwn?: (name: string) => boolean }
   // The tests' shorter waits for an open board request; the board uses BOARD_HOLD_MS and BOARD_FALLBACK_MS.
   boardTimes?: { holdMs?: number; fallbackMs?: number }
-  // The tests' shorter forget pass for pages that stopped asking; the board uses PAGE_FORGET_MS and PAGE_FORGET_OVER.
-  pageTimes?: { forgetMs?: number; max?: number }
   // Address file path used to locate sibling approvals-off and approvals-refused state files.
   addressFile?: string
   // Wall clock override and one-use open-link lifetime override for tests.
@@ -600,8 +598,6 @@ export const startServer = (o: ServeOptions): void => {
   }
   // A page that has not asked for this long no longer stands for a newer page (a backgrounded tab asks about once a minute).
   const PAGE_STALE_MS = 150_000
-  const pageForgetMs = o.pageTimes?.forgetMs ?? PAGE_FORGET_MS
-  const pageForgetOver = o.pageTimes?.max ?? PAGE_FORGET_OVER
   const pageIdOf = (headers: IncomingMessage['headers']): string => {
     const id = text(headers['x-board-page'])
     return /^[\w-]{1,64}$/.test(id) ? id : ''
@@ -1086,9 +1082,9 @@ export const startServer = (o: ServeOptions): void => {
       // Pages that stopped asking long ago (a crashed window) are forgotten, but never the newest: a page back from
       // sleep must find its board, not be told it moved and close itself (#2141). A page forgotten is retired, so an
       // older one that comes back is still superseded and never takes the newest page's place.
-      if (pages.size > pageForgetOver) {
+      if (pages.size > PAGE_FORGET_OVER) {
         for (const [other, one] of pages) {
-          if (now - one.at <= pageForgetMs || one.seq >= activeMaxSeq) continue
+          if (now - one.at <= PAGE_FORGET_MS || one.seq >= activeMaxSeq) continue
           pages.delete(other)
           retirePage(other)
           dropPageSecrets(other)
