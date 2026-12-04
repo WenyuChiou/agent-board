@@ -405,6 +405,9 @@ test('a page that cannot be brought forward gets a link, not a second window', a
     if (realRun !== null) {
       const run = await realRun
       assert.equal(run.result, 'failed', `no window holds the mark: ${run.out}${run.err}`)
+      // Exit 1 with nothing on stderr is the script's own "no window holds the mark"; a script that broke (a bad
+      // P/Invoke name, a parse error) also exits 1, but PowerShell writes its error to stderr.
+      assert.equal(run.err.trim(), '', `the real lookup ran clean: ${run.err}`)
     }
   } finally {
     await stopAsking(root, board.script, env)
