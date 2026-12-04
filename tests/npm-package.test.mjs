@@ -334,15 +334,22 @@ test('with --chat, a missing board names the home folder as ~ and nothing else c
   assert.deepEqual(filesUnder(f.home), [])
 }))
 
-test('a board script whose bytes differ under the same version is a different build, not an update', () => fixture(f => {
+// #2146: a board script from no release, or one under this same version with other bytes (a build from untagged source, or
+// an edited copy), is not an update: it runs as it is, with no line about it.
+test('an unreleased or edited board script runs with no line', () => fixture(f => {
   const pkg = packed(f)
   const text = `${prelude(f)}${bundle(pkg)}\n// untagged`
   save(boardPath(f), text)
   save(join(pkg, 'hooks/released.ts'), `export const RELEASED = [{ version: '${manifest.version}', board: ['${bodyHash(text)}'] }]\n`)
   const result = f.run(pkg)
   success(result)
-  assert.ok(result.stderr.includes('a different build'), result.stderr)
-  assert.equal(result.stderr.includes('setup --apply'), false, result.stderr)
+  assert.ok(result.stdout.trim(), 'the board ran')
+  assert.equal(result.stderr, '')
+  save(join(pkg, 'hooks/released.ts'), 'export const RELEASED = []\n')
+  const unreleased = f.run(pkg, [], terminalLauncher(f))
+  success(unreleased)
+  assert.equal(unreleased.stderr, '')
+  assert.equal(unreleased.stdout.includes('Checking update'), false, unreleased.stdout)
 }))
 
 test('agent-board setup from the packed files previews, writes no file, and never names the package folder', t => fixture(f => {
@@ -398,8 +405,7 @@ test('an installed board script from another build gets a one-line note naming i
   save(boardPath(f), `${text}\n// another edit`)
   const edited = f.run(pkg)
   success(edited)
-  assert.ok(edited.stderr.includes('a different build'))
-  assert.equal(edited.stderr.trim().split('\n').length, 1)
+  assert.equal(edited.stderr, '')
   rmSync(join(pkg, 'hooks/board-script.ts'))
   const unreadable = f.run(pkg)
   success(unreadable)
@@ -552,7 +558,8 @@ const agedInstall = (f, runs, { isStubbed = true, root = join(f.home, 'data dir'
   install.text = age(install)
   return install
 }
-const olderInstall = (f, agent = 'opencode', extra = []) => {
+// Hermes by default: its hooks need the person's approval, so the launcher's update has a real question to ask (#2146).
+const olderInstall = (f, agent = 'hermes', extra = []) => {
   const install = agedInstall(f, [{ agents: agent, args: extra }], { isStubbed: false })
   return { ...install, record: install.records[agent] }
 }
@@ -560,11 +567,11 @@ const olderInstall = (f, agent = 'opencode', extra = []) => {
 // #1314: a person who opens the board in a terminal through an older setup-installed script gets the update itself,
 // with setup's one question, in the install root the script names; no command to copy.
 test('the launcher finds an older installed script and starts setup --update with its roots', () => fixture(f => {
-  const { pkg, root, script, record } = olderInstall(f)
-  const result = f.run(pkg, ['--data-dir', root, '--print'], terminalLauncher(f), 'y\n')
+  const { pkg, root, script, record } = olderInstall(f, 'opencode')
+  const result = f.run(pkg, ['--data-dir', root, '--print'], terminalLauncher(f), '')
   success(result)
-  assert.equal(result.stdout.split('[y/N]').length - 1, 1, result.stdout)
-  assert.match(result.stdout, /Code your agents run changes: .*agent-board\.mjs/, result.stdout)
+  // The board script and the hook runner are the release's own files: the update asks nothing about them (#2146).
+  assert.equal(result.stdout.split('[y/N]').length - 1, 0, result.stdout)
   for (const unshipped of ['"Check for new versions"', 'the list of your Codex sessions']) assert.equal(result.stdout.includes(unshipped), false, result.stdout)
   assert.equal(bodyHash(readFileSync(script, 'utf8')), bodyHash(`\n${bundle(pkg)}`), "the update wrote this package's board script")
   assert.equal(typeof JSON.parse(readFileSync(record, 'utf8')).version, 'string', 'the record names the version')
@@ -574,10 +581,26 @@ test('the launcher finds an older installed script and starts setup --update wit
   assert.deepEqual(existsSync(join(f.home, '.agent-board')) ? filesUnder(join(f.home, '.agent-board')) : [], [], 'the update stayed in the install root')
 }))
 
+// #2146: the launcher says it is checking before setup plans the update, which can take seconds on a busy computer.
+test('the first line comes within 300 ms', () => fixture(f => {
+  const { pkg, root } = olderInstall(f, 'opencode')
+  const env = terminalLauncher(f)
+  const timing = join(f.box, 'first-line.cjs'), log = join(f.box, 'first-line.json')
+  save(timing, `if (/[\\\\/]bin[\\\\/]agent-board\\.mjs$/.test(process.argv[1] || '')) { const write = process.stdout.write.bind(process.stdout); let isFirst = true; process.stdout.write = (chunk, ...rest) => { if (isFirst) { isFirst = false; require('node:fs').writeFileSync(${JSON.stringify(log)}, JSON.stringify({ ms: performance.now(), text: String(chunk) })) } return write(chunk, ...rest) } }\n`)
+  const result = f.run(pkg, ['--data-dir', root, '--print'], { ...env, NODE_OPTIONS: `${env.NODE_OPTIONS} --require ${JSON.stringify(timing)}` }, 'y\n')
+  success(result)
+  assert.ok(existsSync(log), `the launcher printed nothing itself\n${result.stdout}`)
+  const first = JSON.parse(readFileSync(log, 'utf8'))
+  assert.equal(first.text, 'Checking update...\n')
+  assert.ok(first.ms <= 300, `the first line came ${Math.round(first.ms)} ms after the start`)
+  assert.ok(result.stdout.startsWith('Checking update...\n'), result.stdout)
+  assert.match(result.stdout, /Agent Board updated to /, result.stdout)
+}))
+
 // #1314, #1802: declining is not an error for the board: the script stays as it was, setup already printed how to
 // update with --update, so the duplicate preview/--apply notice is not printed in the same run, and the board still opens.
 test('a person who declines the launcher\'s update keeps the older script and the board still opens', () => fixture(f => {
-  const { pkg, root, script, record, text } = olderInstall(f)
+  const { pkg, root, script, record, text } = olderInstall(f, 'hermes')
   for (const input of ['n\n', '']) {
     const result = f.run(pkg, ['--data-dir', root, '--print'], terminalLauncher(f), input)
     success(result)
@@ -597,7 +620,7 @@ test('a person who declines the launcher\'s update keeps the older script and th
 // #1802: the launcher tells setup `--update` via `--from-launcher` (never via env), and setup strips that flag
 // before starting its helper, the Codex bootstrap board, or any other child.
 test('the launcher passes --from-launcher to setup --update only, without leaking it to setup\'s children or the board', () => fixture(f => {
-  const { pkg, root, script } = olderInstall(f)
+  const { pkg, root, script } = olderInstall(f, 'hermes')
   const terminal = terminalLauncher(f)
   const logFile = join(f.box, 'child-spy.jsonl')
   const spy = join(f.box, 'child-spy.cjs')
@@ -630,7 +653,7 @@ test('the launcher passes --from-launcher to setup --update only, without leakin
   assertIsolated(declineEvents, 'declined')
 
   // Even with the old env variable set externally, direct `setup --update` without `--from-launcher` still exits 1 on decline.
-  const direct = f.run(pkg, ['setup', '--update', '--agent', 'opencode', '--data-dir', root], { AGENT_BOARD_SETUP_TTY: '1', AGENT_BOARD_TEST_PID: String(process.pid), AGENT_BOARD_LAUNCHER_UPDATE: '1' }, 'n\n')
+  const direct = f.run(pkg, ['setup', '--update', '--agent', 'hermes', '--data-dir', root], { AGENT_BOARD_SETUP_TTY: '1', AGENT_BOARD_TEST_PID: String(process.pid), AGENT_BOARD_LAUNCHER_UPDATE: '1' }, 'n\n')
   assert.ifError(direct.error)
   assert.equal(direct.status, 1, direct.stderr)
   takeSpy()
@@ -640,7 +663,8 @@ test('the launcher passes --from-launcher to setup --update only, without leakin
   const acceptEvents = takeSpy()
   assert.ok(acceptEvents.some(one => /[\\/]setup-codex\.mjs$/.test(one.script) && one.argv.includes('--apply')), 'apply helper ran')
   assert.ok(acceptEvents.some(one => one.argv.includes('--codex-setup') && one.argv.includes('--apply')), 'bootstrap board ran for apply')
-  assert.equal(acceptEvents.filter(one => resolve(one.script) === resolve(script)).length, 1, 'updated board opened')
+  // The yes also approves Hermes's hooks through the installed board (--hermes-trust); the board then opens once.
+  assert.equal(acceptEvents.filter(one => resolve(one.script) === resolve(script) && !one.argv.includes('--hermes-trust')).length, 1, 'updated board opened')
   assertIsolated(acceptEvents, 'accepted')
 }))
 
@@ -652,7 +676,7 @@ test('a launcher whose update is stopped by a signal stops with it and opens no 
   save(join(pkg, 'scripts/setup-agent.mjs'), "process.kill(process.pid, 'SIGINT')\n")
   const result = f.run(pkg, ['--data-dir', root, '--print'], terminalLauncher(f), '')
   assert.equal(result.signal, 'SIGINT', `status ${result.status}\n${result.stderr}`)
-  assert.equal(result.stdout, '', 'no board opened')
+  assert.equal(result.stdout, 'Checking update...\n', 'no board opened')
   assert.equal(readFileSync(script, 'utf8'), text, 'the older script is left as it was')
 }))
 
@@ -851,7 +875,9 @@ const openOlder = (f, { pkg, root }, env = {}, list = ['--print']) => {
 }
 const assertUpdated = ({ pkg, script }, result) => {
   success(result)
-  assert.equal(result.stdout.split('[y/N]').length - 1, 1, `${result.stdout}\n${result.stderr}`)
+  // The launcher started the update; only a real choice (Codex, Hermes) asks, and asks once (#2146).
+  assert.ok(result.stdout.startsWith('Checking update...\n'), `${result.stdout}\n${result.stderr}`)
+  assert.ok(result.stdout.split('[y/N]').length - 1 <= 1, `${result.stdout}\n${result.stderr}`)
   assert.equal(bodyHash(readFileSync(script, 'utf8')), bodyHash(`\n${bundle(pkg)}`), `the update wrote this package's board script\n${result.stdout}\n${result.stderr}`)
   assert.equal(hasNotice(result.stderr), false, `the updated script gets no notice\n${result.stderr}`)
   assert.ok(result.stdout.split('Agent Board updated to')[1]?.split('\n').slice(1).join('\n').trim(), `the board opened after the update\n${result.stdout}`)
@@ -1261,7 +1287,6 @@ test('with --chat, no launcher message prints a path outside this home, in any l
   save(join(data, 'agent-board.mjs'), text)
   const routes = {
     'older notice': [['--data-dir', data, '--json', '--chat'], `export const RELEASED = [{ version: '0.0.1', board: ['${bodyHash(text)}'] }]\n`],
-    'different build': [['--data-dir', data, '--json', '--chat'], 'export const RELEASED = []\n'],
     'not set up': [['--chat', '--data-dir', join(data, 'none')], 'export const RELEASED = []\n'],
     'compare error': [['--data-dir', data, '--json', '--chat'], null],
   }
@@ -1511,19 +1536,16 @@ test("messages follow the board's saved language", () => fixture(f => {
   const script = boardPath(f)
   save(script, `globalThis.AGENT_BOARD = ${JSON.stringify({ lang: 'zh-TW' })}\n${fake.slice(fake.indexOf('\n') + 1)}`)
   save(join(pkg, 'hooks/released.ts'), 'export const RELEASED = []\n')
-  const note = `agent-board ${manifest.version}：${script} 的看板程式是另一個版本（較新，或被改過），照原樣執行。\n`
+  // A board from no release runs with no line (#2146): the comparison that cannot run still speaks, in the saved language.
+  rmSync(join(pkg, 'hooks/board-script.ts'))
   for (const LANG of ['', 'en_US.UTF-8', 'zh_CN.UTF-8']) {
     const result = f.run(pkg, [], { LANG })
     success(result)
-    assert.equal(result.stderr, note)
+    assert.equal(result.stderr, `agent-board ${manifest.version}：無法比對 ${script} 的看板程式與這個套件（ENOENT），照原樣執行。\n`)
   }
   const explicit = f.run(pkg, ['--lang', 'zh-CN'], { LANG: '' })
   success(explicit)
-  assert.equal(explicit.stderr, `agent-board ${manifest.version}：${script} 的看板程序是另一个版本（较新，或被改过），照原样运行。\n`)
-  rmSync(join(pkg, 'hooks/board-script.ts'))
-  const unreadable = f.run(pkg, [], { LANG: '' })
-  success(unreadable)
-  assert.equal(unreadable.stderr, `agent-board ${manifest.version}：無法比對 ${script} 的看板程式與這個套件（ENOENT），照原樣執行。\n`)
+  assert.equal(explicit.stderr, `agent-board ${manifest.version}：无法比对 ${script} 的看板程序与这个包（ENOENT），照原样运行。\n`)
 }))
 
 test('npx guidance uses the package name while command examples keep the bin name', () => fixture(f => {

@@ -983,3 +983,40 @@ test('a Hermes remove keeps a dangling link where the install record goes', t =>
   assert.ok(lstatSync(record).isSymbolicLink(), 'the link is still there')
   assert.ok(readlinkSync(record).endsWith('missing-folder'), readlinkSync(record))
 }))
+
+// #2146: an update keeps an installed sidecar current, where setup installed Antigravity and where the connector manages it
+// (only the sidecar's own record), without asking: the sidecar's files are the release's own. sidecar.json, which holds the
+// person's switch, keeps its bytes when the release's text for it did not change.
+const ageSidecar = (dir, recordFile) => {
+  const file = join(dir, 'sidecar.mjs'), older = `${readFileSync(file, 'utf8')}\n// an earlier release\n`
+  writeFileSync(file, older)
+  const record = JSON.parse(readFileSync(recordFile, 'utf8'))
+  assert.equal(record.files[file], createHash('sha256').update(readFileSync(file).subarray(0, -'\n// an earlier release\n'.length)).digest('hex'), 'the record holds the hash of the bytes setup wrote')
+  record.files[file] = createHash('sha256').update(older).digest('hex')
+  writeFileSync(recordFile, `${JSON.stringify(record, null, 2)}\n`)
+}
+test('an update refreshes an installed Antigravity sidecar', () => {
+  withHome(({ home, run, dir }) => {
+    assert.equal(run(['--agent', 'antigravity', '--antigravity-sidecar', '--apply']).status, 0)
+    ageSidecar(dir, join(home, '.agent-board', 'install-antigravity.json'))
+    const config = readFileSync(join(dir, 'sidecar.json'))
+    const updated = run(['--update'], { input: '', env: TTY })
+    assert.equal(updated.status, 0, `${updated.stderr}\n${updated.stdout}`)
+    assert.equal(updated.stdout.includes('[y/N]'), false, updated.stdout)
+    assert.equal(readFileSync(join(dir, 'sidecar.mjs'), 'utf8'), antigravitySidecarSource())
+    assert.ok(readFileSync(join(dir, 'sidecar.json')).equals(config), 'sidecar.json keeps its bytes')
+  })
+  withHome(({ home, run, dir }) => {
+    const { root } = connectorHome(home)
+    assert.equal(run(['--agent', 'antigravity'], { input: 'y\n', env: TTY }).status, 0)
+    const recordFile = join(root, 'install-antigravity-sidecar.json')
+    ageSidecar(dir, recordFile)
+    const updated = run(['--update'], { input: '', env: TTY })
+    assert.equal(updated.status, 0, `${updated.stderr}\n${updated.stdout}`)
+    assert.equal(updated.stdout.includes('[y/N]'), false, updated.stdout)
+    assert.equal(readFileSync(join(dir, 'sidecar.mjs'), 'utf8'), antigravitySidecarSource(), updated.stdout)
+    const record = JSON.parse(readFileSync(recordFile, 'utf8'))
+    assert.equal(record.files[join(dir, 'sidecar.mjs')], createHash('sha256').update(antigravitySidecarSource()).digest('hex'), 'the record names the new bytes')
+    assert.ok(!existsSync(join(root, 'install-antigravity.json')) && !existsSync(join(home, '.gemini', 'config', 'hooks.json')), 'the connector keeps its Antigravity')
+  })
+})
