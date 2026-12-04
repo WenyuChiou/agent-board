@@ -4,15 +4,20 @@ import { boardAgents, boardItems, boardKey, boardLayout, boardScreen, boardText,
 import type { AnswerRoute } from '../hooks/board'
 import { codexEvent, codexLifecycleStep, isLifecycleStep, LIFECYCLE_STEPS, localAgentLifecycleStep, putCodexBlock } from '../hooks/codex'
 import { applyDigest, noteChatReply, settleChatReply } from '../hooks/digest'
+import { mailboxId } from '../hooks/hook-messages'
 import { answerAgentPrompt } from '../hooks/inbox'
+import { queueMessage } from '../hooks/messaging'
+import type { Connection } from '../hooks/messaging'
 import { applyTaskCreate, emptyMirror } from '../hooks/mirror'
 import { DARK, LIGHT } from '../hooks/palette'
 import { parseProgress } from '../hooks/parse'
+import { shownMessages } from '../hooks/queued-store'
 import { serveModel } from '../hooks/serve'
 import { emptyQuestions, observeQuestions, resolveQuestion } from '../hooks/questions'
 import type { QuestionLedger } from '../hooks/questions'
 import { STRINGS } from '../hooks/strings'
 import { buildView, rowNeedsYou } from '../hooks/view'
+import { heavyProgress, KIT_NOW } from './kit/heavy-text'
 
 // The terminal board (#545): the page's colours, order and keys. All data is made up.
 const NOW = Date.parse('2026-10-30T12:00:00Z')
@@ -768,4 +773,144 @@ test('the terminal board answers a mailbox card the way the page does, and copie
     { key: 'ask:nodelivery', send: 'mailbox', agent: 'deepseek', session: 's3', text: 'Q?', fp: 'h' },
   ] })
   expect(routes).toEqual({ 'ask:mailbox': { mode: 'connected', agent: 'deepseek', session: 's', asked: 'Blue or green?', fp: 'f', delivery } })
+})
+
+const lineList = (text: string): string[] => text.replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n')
+
+let cachedHugeBoard: { view: ReturnType<typeof buildView>; model: ReturnType<typeof serveModel> } | undefined
+const hugeBoard = () => {
+  if (cachedHugeBoard === undefined) {
+    const s = STRINGS['zh-TW']
+    const projects = parseProgress(heavyProgress('huge'))
+    const view = buildView(projects, [], null, KIT_NOW, 0, {}, s)
+    const model = serveModel(view, [], s, new Set(), false, undefined, false, { now: KIT_NOW, repoOf: () => null, versions: { board: '', package: null }, unreadable: [] })
+    cachedHugeBoard = { view, model }
+  }
+  return cachedHugeBoard
+}
+
+test('--print on huge is 40 lines or less', { timeoutMs: 30_000 }, () => {
+  const s = STRINGS['zh-TW']
+  const { view } = hugeBoard()
+  const text = boardText(view, [], s, { width: 80, isColor: false })
+  const lines = lineList(text)
+  expect(lines.length).toBeLessThanOrEqual(40)
+  expect(text).toContain(s.sectionWaiting)
+  expect(text).toContain(s.groupMore(70))
+  expect(text).toContain(s.stoppedCount(296))
+})
+
+test('--watch on huge is 24 lines or less', { timeoutMs: 30_000 }, () => {
+  const s = STRINGS['zh-TW']
+  const { view, model } = hugeBoard()
+  const screen = boardScreen(view, [], emptyBoardState, s, { width: 80, isColor: false })
+  const lines = lineList(screen)
+  expect(lines.length).toBeLessThanOrEqual(24)
+  expect(lines[0] ?? '').toContain(`● ${model.view!.n - model.view!.needs.handled.length}`)
+  expect(lines[0] ?? '').toContain(`▸ ${model.view!.working.length}`)
+  expect(screen).toContain(s.sectionWaiting)
+  expect(screen).toContain(s.boardKeysMove)
+})
+
+const parseBoardCounts = (line: string): { needs: number; queued: number; working: number; due: number; today: number } => {
+  const read = (re: RegExp): number => Number(re.exec(line)?.[1] ?? -1)
+  return {
+    needs: read(/●\s*(\d+)/),
+    queued: Math.max(0, read(/◌\s*(\d+)/)),
+    working: read(/▸\s*(\d+)/),
+    due: read(/⚑\s*(\d+)/),
+    today: read(/✓\s*(\d+)/),
+  }
+}
+
+test('the terminal board counts equal the page counts', { timeoutMs: 30_000 }, () => {
+  const s = STRINGS['zh-TW']
+  const { view: hugeView, model: hugeModel } = hugeBoard()
+  const hugePage = {
+    needs: hugeModel.view!.n - hugeModel.view!.needs.handled.length,
+    queued: hugeModel.view!.needs.handled.length,
+    working: hugeModel.view!.working.length,
+    due: hugeModel.counts.due,
+    today: hugeModel.counts.today,
+  }
+  const hugePrint = lineList(boardText(hugeView, [], s, { width: 80, isColor: false }))
+  const hugeWatch = lineList(boardScreen(hugeView, [], emptyBoardState, s, { width: 80, isColor: false }))
+  expect(parseBoardCounts(hugePrint[0] ?? '')).toEqual(hugePage)
+  expect(parseBoardCounts(hugeWatch[0] ?? '')).toEqual(hugePage)
+
+  const mixed = `# Progress
+
+## demo
+<!-- auto session=aa11bb22 agent=codex state=waiting updated=${at(5)} -->
+### Codex queued ask
+- [?] Deploy now?
+<!-- /auto session=aa11bb22 -->
+
+### Trailered hand ask <!-- session=aa11bb22 agent=codex -->
+- [?] Keep the trailered ask?
+
+### Bare manual ask
+- [?] Unattributed manual ask?
+
+<!-- auto session=cc33dd44 agent=claude state=working updated=${at(3)} -->
+### Active Claude task
+- [~] Implement handler
+<!-- /auto session=cc33dd44 -->
+`
+  const mixedView = buildView(parseProgress(mixed), [], null, NOW, 0, {}, s)
+  const box = { id: mailboxId('codex', 'aa11bb22'), agent: 'codex', session: 'aa11bb22', surface: 'CLI', turn: 'session' as const, scope: 'mailbox' as const, expires: NOW + 3_600_000 }
+  const sent = queueMessage({ messages: [], mailboxes: [box] }, { id: 'SYNTHETIC-QUEUED-1', text: 'Yes', target: box.id, turn: 'session' }, 'board', box, NOW - 1000).state
+  const messaging = { connections: [] as Connection[], mailboxes: sent.mailboxes ?? [], messages: shownMessages(sent) }
+  const mixedModel = serveModel(mixedView, [], s, new Set(), false, messaging, false, { now: NOW, repoOf: () => null, versions: { board: '', package: null }, unreadable: [] })
+  const expected = {
+    needs: mixedModel.view!.n - mixedModel.view!.needs.handled.length,
+    queued: mixedModel.view!.needs.handled.length,
+    working: mixedModel.view!.working.length,
+    due: mixedModel.counts.due,
+    today: mixedModel.counts.today,
+  }
+  expect(expected.queued).toBe(1)
+  const printText = boardText(mixedView, [], s, { width: 80, isColor: false, messaging })
+  const watchScreen = boardScreen(mixedView, [], emptyBoardState, s, { width: 80, isColor: false, messaging })
+  expect(parseBoardCounts(lineList(printText)[0] ?? '')).toEqual(expected)
+  expect(parseBoardCounts(lineList(watchScreen)[0] ?? '')).toEqual(expected)
+  const traileredLine = lineList(watchScreen).find(line => line.includes('Keep the trailered ask?')) ?? ''
+  expect(traileredLine).toContain('Codex')
+})
+
+test('--print caps a short list of step-heavy tasks to 40 lines or less (#2147)', { timeoutMs: 30_000 }, () => {
+  const s = STRINGS['zh-TW']
+  const steps = Array.from({ length: 6 }, (_, i) => `- [ ] Step ${i + 1}`).join('\n')
+  const md = `# Progress\n\n## heavy-steps\n${Array.from({ length: 5 }, (_, i) => `### Task ${i + 1}\n${steps}\n`).join('\n')}`
+  const view = buildView(parseProgress(md), [], null, NOW, 0, {}, s)
+  const printed = lineList(boardText(view, [], s, { width: 80, isColor: false }))
+  const full = lineList(boardText(view, [], s, { width: 80, isColor: false, isIdleOpen: true }))
+  expect(full.length).toBeGreaterThan(40)
+  expect(printed.length).toBeLessThanOrEqual(40)
+})
+
+test('the capped watch screen keeps a selected recent task visible before a key acts on it (#2147)', { timeoutMs: 30_000 }, () => {
+  const s = STRINGS['zh-TW']
+  const md = `# Progress\n\n## demo\n${Array.from({ length: 6 }, (_, i) => {
+    const id = `aa00000${i + 1}`
+    return `<!-- auto session=${id} agent=codex state=waiting updated=${at(i + 1)} -->\n### Finished ${i + 1}\n- [ ] Waiting for the next instruction\n- [x] Done ${i + 1}\n<!-- /auto session=${id} -->\n`
+  }).join('\n')}`
+  const view = buildView(parseProgress(md), [], null, NOW, 0, {}, s)
+  const items = boardItems(view, [], false)
+  let state = emptyBoardState
+  for (let i = 0; i < 6; i++) {
+    state = pinned(state, items)
+    const layout = boardLayout(view, [], state, s, { width: 80, isColor: false })
+    if (items[state.selected]?.key === 'row:demo::Finished 1') {
+      const screenLines = lineList(layout.screen)
+      expect(screenLines.length).toBeLessThanOrEqual(24)
+      expect(layout.focus).not.toBeNull()
+      expect(screenLines.some(line => line.includes('›') && line.includes('Finished 1'))).toBe(true)
+      const pressed = boardKey(state, 'a', items, s)
+      expect(pressed.action).toMatchObject({ type: 'archive', title: 'Finished 1' })
+      return
+    }
+    state = boardKey(state, 'j', items, s).state
+  }
+  throw new Error('Finished 1 was not reached in recent items')
 })

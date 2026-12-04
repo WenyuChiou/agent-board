@@ -8547,14 +8547,6 @@ export const LINES = [
 "    parts.push(monthPart(base, part));",
 "  return parts;",
 "};",
-"var sizeWarnings = (sizes, s = ZH_TW) => sizes.progress > RETENTION.progressSoftBytes || sizes.store > RETENTION.storeWarnBytes ? [s.boardLarge] : [];",
-"var sizeDetails = (sizes, s = ZH_TW) => [",
-"  ...sizes.progress > RETENTION.progressSoftBytes ? [s.progressLarge(Math.round(sizes.progress / KB), RETENTION.progressSoftBytes / KB)] : [],",
-"  ...sizes.store > RETENTION.storeWarnBytes ? [s.storeLarge((sizes.store / MB).toFixed(1), (RETENTION.storeCapBytes / MB).toFixed(1))] : []",
-"];",
-"var storageDetails = (sizes, finished, s = ZH_TW) => {",
-"  const details = [...sizeDetails(sizes, s), ...finished > 0 ? [s.canArchive(finished)] : []];",
-"  return details.length === 0 ? undefined : details.join(\" · \");",
-"};",
+"var storageDetails = (finished, s = ZH_TW) => finished > 0 ? s.canArchive(finished) : undefined;",
 ""
 ]
