@@ -8791,7 +8791,7 @@ export const LINES = [
 "  const limitMs = isTest && Number(process.env.AGENT_BOARD_FRONT_MS) > 0 ? Number(process.env.AGENT_BOARD_FRONT_MS) : FRONT_WAIT_MS + 4000;",
 "  await new Promise((done) => {",
 "    try {",
-"      const child = standIn ? spawn4(process.execPath, [standIn, shown], { stdio: \"ignore\", windowsHide: true }) : spawn4(system32(\"WindowsPowerShell\\\\v1.0\\\\powershell.exe\"), [\"-NoProfile\", \"-NonInteractive\", \"-EncodedCommand\", Buffer.from(frontWindowScript(shown, FRONT_WAIT_MS), \"utf16le\").toString(\"base64\")], { stdio: \"ignore\", windowsHide: true });",
+"      const child = standIn ? spawn5(process.execPath, [standIn, shown], { stdio: \"ignore\", windowsHide: true }) : spawn5(system32(\"WindowsPowerShell\\\\v1.0\\\\powershell.exe\"), [\"-NoProfile\", \"-NonInteractive\", \"-EncodedCommand\", Buffer.from(frontWindowScript(shown, FRONT_WAIT_MS), \"utf16le\").toString(\"base64\")], { stdio: \"ignore\", windowsHide: true });",
 "      watchStartLaunch(child, () => done(), { timers: realTimers, limitMs });",
 "    } catch {",
 "      done();",
