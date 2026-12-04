@@ -1046,6 +1046,9 @@ export const startServer = (o: ServeOptions): void => {
     }
     if (!isLan && isPage) loadedAt = Date.now()
     let isReplaced = false
+    // Only a page another page took over is told so and closes itself (#2141, ruling (a)). A page this board never saw
+    // that holds a secret it does not know may be a tab of a server this one replaced, which stays.
+    let isTakenOver = false
     if (!isLan && req.method === 'GET' && url.pathname === '/api/board' && pageIdOf(req.headers) !== '') {
       const now = Date.now()
       const id = pageIdOf(req.headers)
@@ -1056,11 +1059,13 @@ export const startServer = (o: ServeOptions): void => {
         // A retired page already dropped its secrets when it left or was replaced; keep its late poll
         // from allocating a fresh pageSeq or disturbing any other page's secret (#1378).
         isReplaced = true
+        isTakenOver = isRetiredPage(id)
         pages.delete(id)
       } else {
         const mine = pages.get(id)?.seq ?? ++pageSeq
         const superseded = activeMaxSeq > mine || [...pages.entries()].some(([other, one]) => other !== id && one.seq > mine && now - one.at < PAGE_STALE_MS)
         isReplaced = superseded
+        isTakenOver = superseded
         if (isReplaced) {
           pages.delete(id)
           retirePage(id)
@@ -1125,7 +1130,7 @@ export const startServer = (o: ServeOptions): void => {
       }
       if (url.pathname === '/api/board') {
         // An older page stops asking: it shows one line that the board moved to the newer page (#265).
-        if (isReplaced) return json(res, 200, SUPERSEDED)
+        if (isReplaced) return json(res, 200, isTakenOver ? SUPERSEDED : { moved: true })
         // A file the board cannot read is named on the page, which would otherwise say it is offline. The page
         // is always the grouped one; the old ?group=agent address asks for what every address gets now.
         const ifNoneMatch = req.headers['if-none-match']

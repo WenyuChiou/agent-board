@@ -855,7 +855,9 @@ test('a late poll from a retired page that the server has forgotten never displa
   }
   const qSecond = await openPage(board, { pageId: 'q-after-evict', pairWithPage: true })
   assert.equal((await board.call('/api/board', undefined, qSecond.headers)).body.moved, undefined)
-  assert.equal((await board.call('/api/board', undefined, pKeyed.headers)).body.moved, true)
+  // A page this board never saw, with a secret it does not know, may be a tab of a server this one replaced: it is told
+  // the board moved but not that another page took it over, so it does not close itself (#2141, rows 27 and 30).
+  assert.deepEqual((await board.call('/api/board', undefined, pKeyed.headers)).body, { moved: true })
   assert.equal((await board.call('/api/ping')).body.wantsKeyedPage, false)
   assert.equal((await board.call('/api/board', undefined, qSecond.headers)).body.moved, undefined)
   const askSecond = runHook(board, request('npm run synthetic-1474-keyed'))
