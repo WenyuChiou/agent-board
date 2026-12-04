@@ -372,3 +372,30 @@ startProgramSync(program, [])
 console.log(JSON.stringify({ before, ranBefore, ranRecorded, ranAfter: count() }))`
   assert.deepEqual(probe(s, f, gate), { before: ['START_BEFORE_YES', 'START_BEFORE_YES'], ranBefore: 0, ranRecorded: 1, ranAfter: 2 })
 }))
+
+test('the claude that installs the plugin gets the checked git\'s folder on its PATH and never the project\'s', () => fixture((_, f) => {
+  const s = scene(f, { claude: true, programs: ['git'] })
+  // The stand-in claude writes down the PATH it was started with.
+  const claude = isWindows ? join(f.root, 'synthetic bin', 'claude.cjs') : join(f.root, 'synthetic bin', 'claude')
+  const line = 'record({ program: "claude", args: process.argv.slice(2) })'
+  const text = readFileSync(claude, 'utf8')
+  assert.ok(text.includes(line), 'the stand-in claude records its calls')
+  writeFileSync(claude, text.replace(line, `${line}\nrecord({ program: 'claude-path', path: process.env.PATH })`), isWindows ? undefined : { mode: 0o755 })
+  // A system-like folder holds the git that setup may use; the project's git is first on PATH.
+  const folder = join(f.root, 'system git')
+  save(join(folder, isWindows ? 'git.cmd' : 'git'), isWindows ? '@echo off\r\nexit /b 0\r\n' : '#!/bin/sh\nexit 0\n', isWindows ? undefined : 0o755)
+  f.env.PATH = [f.env.PATH, folder].join(delimiter)
+  const before = s.preview()
+  assert.equal(before.status, 0, before.stderr)
+  assert.deepEqual(s.commands.calls().filter(call => call.program.startsWith('claude')), [], 'before the yes no claude started')
+  const asked = s.ask('y\n')
+  assert.equal(asked.status, 0, `${asked.stdout}\n${asked.stderr}`)
+  const paths = s.commands.calls().filter(call => call.program === 'claude-path').map(call => call.path.split(delimiter))
+  assert.ok(paths.length > 0, `claude ran after the yes\n${asked.stdout}`)
+  const project = realpathSync.native(s.project)
+  for (const entries of paths) {
+    assert.ok(entries.some(entry => realpathSync.native(entry) === realpathSync.native(folder)), `the checked git's folder is on claude's PATH: ${entries}`)
+    assert.deepEqual(entries.filter(entry => isInside(realpathSync.native(entry), project) || s.bins.includes(entry)), [], 'no folder of the project is on claude\'s PATH')
+  }
+  assert.equal(s.ran(), '', 'nothing of the project ran')
+}))

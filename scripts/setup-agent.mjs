@@ -1126,7 +1126,7 @@ const main = () => {
           ['pluginPart', ['plugin', 'install', 'agent-board@agent-board']],
         ]) {
           // A plugin install fetches from GitHub, so a stuck one ends after three minutes and counts as failed.
-          const result = startProgramSync(claude, argv, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 180_000 })
+          const result = startProgramSync(claude, argv, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 180_000, tools: ['git'] })
           // An install counts once Claude Code lists the plugin, not on its exit status alone.
           const isDone = !result.error && result.status === 0 && (part !== 'pluginPart' || hasPlugin(claudeDirectory))
           report(words(part), isDone, ['claude', ...argv].join(' '))

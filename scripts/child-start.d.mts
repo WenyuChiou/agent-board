@@ -12,7 +12,7 @@ export const findProgram: (name: string, options?: {
   searches?: ('path' | [(...given: any[]) => string | null | undefined, ...unknown[]])[]
 }) => string | undefined
 type Own = { nodeArgs?: string[] }
-export const startProgram: (file: string, args: string[], options?: SpawnOptions & { beforeYes?: 'recorded-node' }) => ChildProcessWithoutNullStreams
-export const startProgramSync: (file: string, args: string[], options?: SpawnSyncOptions & { beforeYes?: 'recorded-node' }) => SpawnSyncReturns<string>
+export const startProgram: (file: string, args: string[], options?: SpawnOptions & { beforeYes?: 'recorded-node', tools?: string[] }) => ChildProcessWithoutNullStreams
+export const startProgramSync: (file: string, args: string[], options?: SpawnSyncOptions & { beforeYes?: 'recorded-node', tools?: string[] }) => SpawnSyncReturns<string>
 export const startOwn: (script: string, args: string[], options?: SpawnSyncOptions & Own) => SpawnSyncReturns<string>
 export const startOwnAsync: (script: string, args: string[], options?: SpawnOptions & Own) => ChildProcess

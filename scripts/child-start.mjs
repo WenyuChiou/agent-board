@@ -49,13 +49,15 @@ export const findProgram = (name, { named, extensions = ['.exe', '.cmd', '.ps1']
 }
 
 const systemRoot = env => env.SystemRoot || process.env.SystemRoot || 'C:\\Windows'
-const prepare = (file, args, { beforeYes, ...options }) => {
+const prepare = (file, args, { beforeYes, tools = [], ...options }) => {
   if (!isPermitted && beforeYes !== 'recorded-node') throw Object.assign(new Error('START_BEFORE_YES'), { code: 'START_BEFORE_YES' })
   const env = options.env ?? process.env, root = systemRoot(env), isWindows = process.platform === 'win32'
   const kept = Object.fromEntries(Object.entries(env).filter(([key]) => key.toLowerCase() !== 'path'))
   // A PATH built here, never inherited and never empty: Node's folder for a program that starts `env node`, the program's own
-  // folder, then the system's. On Windows cmd.exe also skips the working folder.
-  const path = [...new Set([dirname(process.execPath), dirname(file), ...(isWindows ? [join(root, 'System32'), root] : ['/usr/bin', '/bin'])])].join(delimiter)
+  // folder, the folder of each tool it asked for by name (`tools`: found and checked like any program, so a project's is never
+  // there; one not found is left out), then the system's. On Windows cmd.exe also skips the working folder.
+  const asked = tools.map(name => findProgram(name)).filter(Boolean).map(found => dirname(found))
+  const path = [...new Set([dirname(process.execPath), dirname(file), ...asked, ...(isWindows ? [join(root, 'System32'), root] : ['/usr/bin', '/bin'])])].join(delimiter)
   const built = { windowsHide: true, ...options, cwd: options.cwd ?? dataFolder(), env: { ...kept, PATH: path, ...(isWindows ? { NoDefaultCurrentDirectoryInExePath: '1' } : {}) } }
   if (/\.m?js$/i.test(file)) return [process.execPath, [file, ...args], built]
   // npm's .cmd shims on Windows: each argument quoted for cmd, never a shell for every program.
