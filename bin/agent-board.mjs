@@ -278,7 +278,8 @@ const run = (path, passed, { isSetup = false, isRemove = false, env = process.en
   process.exit(result.status ?? 1)
 }
 const unknown = word => {
-  console.error(message(`agent-board: unknown command "${word}". The board takes options such as --print or --json; run agent-board --help.`, `agent-board：不認得的指令「${word}」。看板用的是 --print、--json 這類選項；請執行 agent-board --help。`, `agent-board：不认识的命令「${word}」。看板用的是 --print、--json 这类选项；请运行 agent-board --help。`))
+  const shown = isAbsolute(word) ? place(word) : word
+  console.error(message(`agent-board: unknown command "${shown}". The board takes options such as --print or --json; run agent-board --help.`, `agent-board：不認得的指令「${shown}」。看板用的是 --print、--json 這類選項；請執行 agent-board --help。`, `agent-board：不认识的命令「${shown}」。看板用的是 --print、--json 这类选项；请运行 agent-board --help。`))
   process.exit(2)
 }
 const isHelp = args.includes('--help') || args.includes('-h')
