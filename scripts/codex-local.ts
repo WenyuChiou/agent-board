@@ -2556,14 +2556,15 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     if (agent !== 'codex' || conflicts.length || changes.length || readLocal(manifestFile) === null) throw new Error('OWNED_CODEX_INSTALL_REQUIRED')
     const executable = flag('--codex-bin')
     if (!executable) throw new Error('CODEX_BINARY_REQUIRED')
-    const hooksBefore = readBytes(config)
+    const hooksBefore = readBytes(config), programBefore = codexIdentity(executable)
     const result = await trustCodex(executable, config, manifest.groups, args.includes('--apply'))
     if (args.includes('--apply')) {
       // The hashes Codex reported for hooks it now trusts, with the Codex asked and the hooks.json it read, so the next setup can
-      // tell an unchanged install from files alone (#2212). A hooks.json that changed during the read records nothing.
+      // tell an unchanged install from files alone (#2212). A hooks.json or a Codex that changed during the read (an upgrade in
+      // place) records nothing: the answer may be the old program's.
       const hooksAfter = readBytes(config)
       const program = codexIdentity(executable)
-      const isRecorded = isAbsolute(executable) && program !== undefined && hooksBefore !== null && hooksAfter !== null && hooksBefore.equals(hooksAfter) && result.hooks.length > 0
+      const isRecorded = isAbsolute(executable) && program !== undefined && isSame(program, programBefore) && hooksBefore !== null && hooksAfter !== null && hooksBefore.equals(hooksAfter) && result.hooks.length > 0
         && result.hooks.every(hook => (result.applied || hook.trust === 'trusted') && /^sha256:[a-f0-9]{64}$/.test(hook.hash))
       const codexTrust = isRecorded ? { codex: executable, program, hooksFile: resolve(config), hooksJson: hash(hooksBefore!), hooks: Object.fromEntries(result.hooks.map(hook => [hook.key, hook.hash])) } : undefined
       if (loaded.approved !== true || !isSame(loaded.codexTrust, codexTrust)) withInstallLock(home, () => {

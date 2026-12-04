@@ -226,7 +226,8 @@ Codex home, another Codex, an upgrade or a new native program reads as unknown; 
 reads as unknown once. The record survives an update and is removed with the Codex install.
 
 The record has two limits. A native program replaced by hand inside the same package version, with the same size
-and modification time, reads as the same program. And the Codex that runs the hooks may not be the one setup
+and modification time, reads as the same program, as does one replaced by hand behind an unchanged wrapper (such
+as pnpm's shell shim). And the Codex that runs the hooks may not be the one setup
 reads: the desktop app, an IDE's copy or another shell's PATH can use another Codex, with trust of its own. To see
 what Codex itself trusts, run the doctor (`--codex-doctor`, under Inspect, repair and remove), which asks Codex.
 

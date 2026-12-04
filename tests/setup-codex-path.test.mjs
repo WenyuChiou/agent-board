@@ -436,7 +436,7 @@ test('an npm Codex is the native program it runs: another program or version und
   asksCodex(s, 'a platform package that cannot be read')
   const completed = s.ask('y\n')
   assert.equal(completed.status, 0, completed.stderr)
-  assert.equal(s.isTrusted(), true, 'the yes still asked Codex')
+  assert.ok(s.started().length > 0, `this yes started Codex\n${completed.stdout}`)
   assert.equal(s.record().codexTrust, undefined, 'no record for a Codex setup cannot tell')
   s.forget()
   // A bundled install, as bin/codex.js falls back to (Greptile on a40b6153): no platform package, the native program in the
@@ -476,12 +476,35 @@ test('an update whose plan rewrites hooks.json reads the trust as unknown, thoug
   assert.equal(JSON.parse(json.stdout).plans[0].update?.trust, 'unknown', json.stdout)
 }))
 
+test('a Codex upgraded in place while the yes asks it records no trust (#2212 review round 3)', () => fixture((_, f) => {
+  const s = scene(f)
+  // The stand-in rewrites its own program each time it starts while the marker is there, as an upgrade during the read would.
+  const script = isWindows ? join(dirname(s.system), 'node_modules', '@openai', 'codex', 'bin', 'codex.js') : s.system
+  const marker = join(f.root, 'upgrade-while-asked'), text = readFileSync(script, 'utf8'), at = text.startsWith('#!') ? text.indexOf('\n') + 1 : 0
+  const upgrade = `if (require('node:fs').existsSync(${JSON.stringify(marker)})) require('node:fs').appendFileSync(__filename, '// upgraded\\n')\n`
+  writeFileSync(script, `${text.slice(0, at)}${upgrade}${text.slice(at)}`, isWindows ? undefined : { mode: 0o755 })
+  writeFileSync(marker, '')
+  const during = s.ask('y\n')
+  assert.equal(during.status, 0, during.stderr)
+  assert.equal(s.isTrusted(), true, 'the yes asked Codex and approved the hooks')
+  assert.equal(s.record().codexTrust, undefined, `a Codex that changed during the read records nothing\n${during.stdout}`)
+  rmSync(marker)
+  const after = s.ask('y\n')
+  assert.equal(after.status, 0, after.stderr)
+  assert.ok(s.record().codexTrust, 'with no upgrade the yes records the trust')
+}))
+
 test('the record survives an update and is removed with the Codex install', () => fixture((_, f) => {
   const s = scene(f)
   const recorded = trustedOnce(s)
-  s.age(true)
+  const aged = s.age(true)
   const update = s.update('y\n')
   assert.equal(update.status, 0, update.stderr)
+  // The update wrote its files: the board script an earlier release wrote is replaced, and the record holds the new bytes.
+  const written = readFileSync(s.script)
+  assert.notEqual(written.toString('utf8'), aged, `the update replaced the older board script\n${update.stdout}`)
+  const files = s.record().files, key = Object.keys(files).find(file => resolve(file) === resolve(s.script))
+  assert.equal(files[key], createHash('sha256').update(written).digest('hex'), 'the install record holds the new script\'s hash')
   assert.deepEqual(s.record().codexTrust, recorded, 'the update kept the record')
   assert.deepEqual(s.started(), [], `the record let the update start no Codex\n${update.stdout}`)
   const removed = s.remove()
@@ -506,6 +529,7 @@ test('a second run with no --codex-bin asks the Codex the first yes used, not on
   rmSync(join(f.root, 'recorded-starts.jsonl'), { force: true })
   const declined = s.ask('n\n')
   assert.ok(declined.stdout.includes(`Ask Codex at ${realpathSync.native(named)}`), `the question names the recorded Codex\n${declined.stdout}`)
+  assert.equal(existsSync(join(f.root, 'recorded-starts.jsonl')), false, 'the n started no Codex')
   const accepted = s.ask('y\n')
   assert.equal(accepted.status, 0, accepted.stderr)
   assert.ok(existsSync(join(f.root, 'recorded-starts.jsonl')), 'the yes started the recorded Codex')
