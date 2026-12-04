@@ -861,6 +861,7 @@ export const EN: Strings = {
   // in English in every language: it is the one tested live, and its markers are literal.
   serveAt: (url: string): string => `The board you can click (tick, archive, answer): ${url}`,
   serveKept: 'A reply may still be on its way to an agent, so the board server that is already running is kept; any page of it updates when the reply arrives. Run this again after that for the newest board.',
+  serveKeptUnreadable: 'This command cannot read its own script, so it cannot tell whether the board server already running is the same version; that server is kept, not closed. Run this again once the script can be read for the newest board.',
   serveKeptNoLink: 'The kept board server cannot create a one-use link. Once any reply finishes, run agent-board --stop and open the board again.',
   serveBusy: 'The board did not hand out a one-use link in time. Run agent-board again in a moment.',
   serveAlreadyRunning: 'The board page is already running.',

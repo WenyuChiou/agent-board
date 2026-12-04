@@ -854,6 +854,7 @@ export const ZH_CN: Strings = {
   // in English in every language: it is the one tested live, and its markers are literal.
   serveAt: (url: string): string => `可以点的看板（勾完成、归档、回答）：${url}`,
   serveKept: '可能还有一句正在发给 agent，所以先保留正在运行的看板服务；回复到了它的网页会自己更新。之后再运行一次，就会换成最新的看板。',
+  serveKeptUnreadable: '这个命令读不到自己的脚本，无法判断正在运行的看板服务是不是同一版，所以保留它，不关掉。脚本能读取后再运行一次，就会用上最新的看板。',
   serveKeptNoLink: '这个保留中的看板无法生成一次性链接。请等回复送完后运行 agent-board --stop，再重新打开看板。',
   serveBusy: '看板没有及时给出一次性链接。请稍后再运行一次 agent-board。',
   serveAlreadyRunning: '看板网页已经在运行中。',

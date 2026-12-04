@@ -2859,9 +2859,13 @@ const runningPage = async (isStarting = false, isReplacing = false, replaced?: {
   const answer = first !== null && first !== 'silent' ? first : isRunning(running.pid) ? await ping(running, 5000) : first
   // An idle preference must not close a page that may hold an unsent reply.
   const requestedStale = staleTimeoutMs()
+  // A run that cannot read its own script cannot tell its build from the board's (#2141): an empty digest is never the
+  // same build, and the board is not asked to close for it either, or every run would replace the board while the
+  // script stays unreadable. The board that answers is kept, and the run says why.
+  if (built() === '' && answer !== null && (answer !== 'silent' || isRunning(running.pid))) return { page: running, isKept: true }
   // Send to Codex (#318): a plain command keeps a page whether its receiver is on or off, so `/agent-board` never ends a page the
   // person turned it off for; `--codex-send` asks for a page with it on, `--no-codex-send` for one with it off.
-  if (answer !== null && answer !== 'silent' && typeof answer.path === 'string' && board(answer.path) === board(path) && answer.built === built() && (isStopping || ((!hasFlag('--port') || parseServePort(flag('--port')) === running.port) && (answer.lang === undefined || answer.lang === defaultLang()) && (answer.dataDirectory === undefined || (typeof answer.dataDirectory === 'string' && board(answer.dataDirectory) === board(settingsDataDir()))) && answer.allowResume === hasFlag('--allow-resume') && (hasFlag('--no-codex-send') ? answer.codexSend === false : !hasFlag('--codex-send') || answer.codexSend === true) && (flag('--messages-dir') === undefined || answer.messagesDirectory === messagesDirectory()) && (answer.staleMs === undefined || answer.staleMs === requestedStale)))) return { page: running, isKept: false, idleMs: typeof answer.idleMs === 'number' && Number.isFinite(answer.idleMs) && answer.idleMs >= 0 ? answer.idleMs : undefined }
+  if (answer !== null && answer !== 'silent' && typeof answer.path === 'string' && board(answer.path) === board(path) && built() !== '' && answer.built === built() && (isStopping || ((!hasFlag('--port') || parseServePort(flag('--port')) === running.port) && (answer.lang === undefined || answer.lang === defaultLang()) && (answer.dataDirectory === undefined || (typeof answer.dataDirectory === 'string' && board(answer.dataDirectory) === board(settingsDataDir()))) && answer.allowResume === hasFlag('--allow-resume') && (hasFlag('--no-codex-send') ? answer.codexSend === false : !hasFlag('--codex-send') || answer.codexSend === true) && (flag('--messages-dir') === undefined || answer.messagesDirectory === messagesDirectory()) && (answer.staleMs === undefined || answer.staleMs === requestedStale)))) return { page: running, isKept: false, idleMs: typeof answer.idleMs === 'number' && Number.isFinite(answer.idleMs) && answer.idleMs >= 0 ? answer.idleMs : undefined }
   if (await stays(running, serveFile(), isReplacing && replacementMove(running))) return { page: running, isKept: true }
   if (replaced !== undefined && answer !== null && answer !== 'silent' && answer.noCodexSend === true) replaced.isCodexSendOff = true
   return null
@@ -3372,6 +3376,9 @@ const sayOpening = (): void => {
 // Prints the board, then the address of its page, started in the background if no page of this
 // copy is running yet (and opened in the browser then, unless --no-open). It returns at once, so
 // an agent's command tool is not left waiting on the server.
+// Why a running board was kept: a reply on its way, or this run could not read its own script to compare builds.
+const keptNote = (): string => built() === '' ? s.serveKeptUnreadable : s.serveKept
+
 const serveBoard = async (): Promise<void> => {
   const requestedIdle = idleMs()
   // A --stale-ms that is not a positive number stops here with INVALID_STALE_MS, before any page starts.
@@ -3383,7 +3390,7 @@ const serveBoard = async (): Promise<void> => {
   const actualIdle = opened.server?.idleMs
   // A running page that keeps another idle limit says so; one with no limit says nothing (#2144).
   const idleNote = actualIdle !== undefined && actualIdle > 0 && actualIdle !== requestedIdle ? `${s.serveIdleTimed(actualIdle / 60_000)}\n` : ''
-  const prefix = `\n${opened.server?.isKept === true ? `${s.serveKept}\n` : ''}${idleNote}`
+  const prefix = `\n${opened.server?.isKept === true ? `${keptNote()}\n` : ''}${idleNote}`
   if (opened.kind === 'refused') {
     // A script that checks the exit status must not read success (#1292).
     process.exitCode = 1
@@ -3420,7 +3427,7 @@ const openPageSurface = async (): Promise<void> => {
     process.stdout.write(`${opened.note}\n`)
   } else if (opened.kind === 'opened') {
     // A window on a kept page shows that page, not this copy's: say so, as --serve does.
-    process.stdout.write(`${opened.server.isKept ? `${s.serveKept}\n` : ''}${s.boardPageWindowOpened}\n`)
+    process.stdout.write(`${opened.server.isKept ? `${keptNote()}\n` : ''}${s.boardPageWindowOpened}\n`)
   } else if (isSshHere()) {
     // Over SSH the address is on the remote computer: how to forward its port comes first, so the
     // address stays the last line an agent shows (#1283).
