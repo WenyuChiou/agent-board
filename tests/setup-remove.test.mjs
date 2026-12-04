@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -405,4 +405,136 @@ describe('setup --remove', { concurrency: 4 }, () => {
       rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
     }
   })
+
+  // #2146: remove in a terminal. The preview is 5 lines or less with the question, the answer defaults to no, and a yes
+  // stops the board this data folder runs (when the removal takes its script), removes, and says so in 2 lines or less.
+  const TTY = { AGENT_BOARD_SETUP_TTY: '1', AGENT_BOARD_TEST_PID: String(process.pid) }
+  const answered = (script, args, { env, cwd, input }) => new Promise((resolveRun, rejectRun) => {
+    const child = spawn(process.execPath, [script, ...args], { cwd, env, windowsHide: true })
+    let stdout = '', stderr = ''
+    const timer = setTimeout(() => child.kill(), 60000)
+    child.stdout.on('data', chunk => { stdout += chunk })
+    child.stderr.on('data', chunk => { stderr += chunk })
+    child.on('error', error => { clearTimeout(timer); rejectRun(error) })
+    child.on('close', status => { clearTimeout(timer); resolveRun({ status, stdout, stderr }) })
+    if (input === null) child.stdin.end()
+    else child.stdin.end(input)
+  })
+  const nonEmpty = text => text.split(/\r?\n/).filter(line => line.trim() !== '')
+  const splitAt = (stdout, question = 'Remove now? [y/N]') => {
+    const at = stdout.indexOf(question)
+    assert.ok(at >= 0, stdout)
+    return [nonEmpty(stdout.slice(0, at + question.length)), nonEmpty(stdout.slice(at + question.length))]
+  }
+  const setupFiles = home => ['agent-board.mjs', 'agent-board-hook.mjs', 'install-codex.json', 'install-cursor.json'].map(name => join(home, '.agent-board', name))
+  const keptBytes = home => {
+    const progress = join(home, '.agent-board', 'progress.md')
+    writeFileSync(progress, '## Home\n### Keep this task\n- [ ] A step\n')
+    writeFileSync(join(home, '.agent-board', 'progress-questions.json'), '{"synthetic":true}\n')
+    return () => Object.fromEntries(['progress.md', 'progress-questions.json'].map(name => [name, readFileSync(join(home, '.agent-board', name), 'utf8')]))
+  }
+  // A board served for the home's data folder, and whether its address still answers.
+  const serveBoard = async (home, env) => {
+    const started = await runNode(join(home, '.agent-board', 'agent-board.mjs'), ['--home', home, '--serve', '--no-open'], { cwd: home, env })
+    const address = started.stdout.match(/http:\/\/127\.0\.0\.1:\d+\/\S*/)?.[0]
+    assert.ok(address, `${started.stdout}${started.stderr}`)
+    return address
+  }
+  const answers = async address => { try { return (await fetch(address, { signal: AbortSignal.timeout(3000) })).ok } catch { return false } }
+  const stopBoard = (home, env) => runNode(launcher, ['--home', home, 'stop'], { cwd: home, env }).catch(() => {})
+
+  test('terminal remove previews in 5 lines or less, asks once, and a no, Enter or closed input removes nothing', () => removeHome('setup-remove-2146-no-', async ({ home }) => {
+    const env = { ...makeEnv(home), ...TTY }
+    const kept = keptBytes(home)()
+    for (const input of ['n\n', '\n', null]) {
+      const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env, input })
+      assert.equal(result.status, 0, result.stderr + result.stdout)
+      const [preview, after] = splitAt(result.stdout)
+      assert.ok(preview.length <= 5, `${preview.length} lines\n${result.stdout}`)
+      assert.equal(result.stdout.split('[y/N]').length - 1, 1, result.stdout)
+      assert.match(preview.join('\n'), /Codex, Cursor/, result.stdout)
+      assert.match(preview.join('\n'), /progress\.md/, result.stdout)
+      assert.ok(preview.every(line => !line.startsWith('  ')) && !result.stdout.includes('Apply this removal'), result.stdout)
+      assert.ok(after.length <= 1, result.stdout)
+      for (const file of setupFiles(home)) assert.ok(existsSync(file), `${file} is kept\n${result.stdout}`)
+    }
+    assert.deepEqual(keptBytes(home)(), kept)
+  }))
+
+  test('remove prints 2 lines or less after one question and keeps progress.md', () => removeHome('setup-remove-2146-yes-', async ({ home }) => {
+    const env = { ...makeEnv(home), ...TTY }
+    const read = keptBytes(home)
+    const before = read()
+    const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env, input: 'y\n' })
+    assert.equal(result.status, 0, result.stderr + result.stdout)
+    const [, after] = splitAt(result.stdout)
+    assert.ok(after.length <= 2, `${after.length} lines\n${result.stdout}`)
+    assert.equal(result.stdout.split('[y/N]').length - 1, 1, result.stdout)
+    assert.match(after.join('\n'), /Removed from: Codex, Cursor\./, result.stdout)
+    for (const file of setupFiles(home)) assert.ok(!existsSync(file), `${file} is removed\n${result.stdout}`)
+    assert.deepEqual(read(), before, 'progress.md and the file beside it keep their bytes')
+  }))
+
+  test('--verbose brings the file list back in terminal remove, with one question', () => removeHome('setup-remove-2146-verbose-', async ({ home }) => {
+    const env = { ...makeEnv(home), ...TTY }
+    const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove', '--verbose'], { cwd: home, env, input: 'n\n' })
+    assert.equal(result.status, 0, result.stderr + result.stdout)
+    const [preview] = splitAt(result.stdout)
+    assert.ok(preview.some(line => line.trim() === join('~', '.codex', 'hooks.json')), result.stdout)
+    assert.equal(result.stdout.split('[y/N]').length - 1, 1, result.stdout)
+  }))
+
+  test('terminal remove stops the board running for that data folder before it removes the files', () => removeHome('setup-remove-2146-stop-', async ({ home }) => {
+    const env = { ...makeEnv(home), ...TTY }
+    const address = await serveBoard(home, makeEnv(home))
+    try {
+      assert.equal(await answers(address), true, 'the board answers before the remove')
+      const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env, input: 'y\n' })
+      assert.equal(result.status, 0, result.stderr + result.stdout)
+      const [, after] = splitAt(result.stdout)
+      assert.ok(after.length <= 2, result.stdout)
+      assert.equal(await answers(address), false, `no page is left on the board's address\n${result.stdout}`)
+      for (const file of setupFiles(home)) assert.ok(!existsSync(file), file)
+    } finally { await stopBoard(home, makeEnv(home)) }
+  }))
+
+  test('terminal remove still removes when the board cannot be stopped, and its last line gives the stop command', () => removeHome('setup-remove-2146-stuck-', async ({ home }) => {
+    const preload = join(home, 'stuck-stop.cjs')
+    writeFileSync(preload, "const a = process.argv; if ((a[1] || '').endsWith('agent-board.mjs') && a.includes('stop')) process.exit(1)\n")
+    const env = { ...makeEnv(home), ...TTY, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
+    const read = keptBytes(home)
+    const before = read()
+    const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env, input: 'y\n' })
+    assert.equal(result.status, 0, result.stderr + result.stdout)
+    const [, after] = splitAt(result.stdout)
+    assert.ok(after.length <= 3, result.stdout)
+    assert.match(after.at(-1), /The board could not be stopped\. Run: npx @wenyuchiou\/agent-board stop$/, result.stdout)
+    for (const file of setupFiles(home)) assert.ok(!existsSync(file), file)
+    assert.deepEqual(read(), before)
+  }))
+
+  test('terminal remove leaves the board running when another agent stays', () => removeHome('setup-remove-2146-one-', async ({ home }) => {
+    const env = { ...makeEnv(home), ...TTY }
+    const address = await serveBoard(home, makeEnv(home))
+    try {
+      const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove', '--agent', 'codex'], { cwd: home, env, input: 'y\n' })
+      assert.equal(result.status, 0, result.stderr + result.stdout)
+      const [, after] = splitAt(result.stdout)
+      assert.ok(after.length <= 2, result.stdout)
+      assert.equal(await answers(address), true, `the board Cursor still uses keeps running\n${result.stdout}`)
+      assert.ok(!existsSync(join(home, '.agent-board', 'install-codex.json')))
+      assert.ok(existsSync(join(home, '.agent-board', 'agent-board.mjs')) && existsSync(join(home, '.agent-board', 'install-cursor.json')))
+    } finally { await stopBoard(home, makeEnv(home)) }
+  }))
+
+  test('zh-TW and zh-CN terminal remove keep the English line counts', () => removeHome('setup-remove-2146-lang-', async ({ home }) => {
+    const env = { ...makeEnv(home), ...TTY }
+    const counts = {}
+    for (const [lang, question] of [['en', 'Remove now? [y/N]'], ['zh-TW', '現在移除嗎？[y/N]'], ['zh-CN', '现在移除吗？[y/N]']]) {
+      const result = await answered(installer, ['--home', home, '--lang', lang, '--remove'], { cwd: home, env, input: 'n\n' })
+      assert.equal(result.status, 0, result.stderr + result.stdout)
+      counts[lang] = splitAt(result.stdout, question)[0].length
+    }
+    assert.deepEqual([counts['zh-TW'], counts['zh-CN']], [counts.en, counts.en], JSON.stringify(counts))
+  }))
 })

@@ -47,8 +47,10 @@ test('a terminal repair says already trusted hooks are still trusted without tru
     const result = f.invoke(['--agent', 'codex', '--lang', lang], 'y\n')
     assert.equal(result.status, 0, result.stderr)
     const part = bootstrap[index].trustPart.replace('{host}', 'Codex')
-    // The approval was listed; Codex says nothing is left to approve, so the line says the hooks are trusted, not done (#1806).
-    assert.ok(result.stdout.includes(bootstrap[index].codexTrustHeld), 'the promised approval part ends with what Codex said')
+    // The approval was listed; Codex says nothing is left to approve, which is a success like the others: Codex is on the one
+    // line of what was set up, and no approval line follows (#1806, #2146).
+    assert.ok(result.stdout.includes(bootstrap[index].setUpDone.replace('{parts}', 'Codex')), 'Codex is named as set up')
+    assert.ok(!result.stdout.split(bootstrap[index].question).pop().includes(part), `no approval line after the yes\n${result.stdout}`)
     assert.ok(!result.stdout.includes(bootstrap[index].partDone.replace('{part}', part)), 'no approval is called done that wrote nothing')
     assert.equal(f.commands.calls().some(call => call.method === 'config/batchWrite'), false, 'read-only confirmation avoids another trust write')
   }, ['codex'])

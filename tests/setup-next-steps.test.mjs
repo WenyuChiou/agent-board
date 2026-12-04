@@ -45,7 +45,11 @@ const connectorManages = (f, agent, label, progress) => {
 }
 // Whether a "then" line of the next steps names the agent, that is, gives it a way to open the board. An agent with no
 // way left, and Cursor, is named in none until #1714.
-const isNamedInThen = (next, host) => next.split('\n').some(line => /^\d+\. (?:Then|In|For) /.test(line) && line.includes(host))
+// #2146: after a yes in a terminal, the steps follow the question line with no heading or numbers, and the ways to open the
+// board share one line; without a terminal they stay numbered under "Next steps:".
+const afterOf = (stdout, heading = 'Next steps:') => stdout.includes('[Y/n] ') ? stdout.split('[Y/n] ').pop() : (stdout.split(heading)[1] ?? '')
+const isDone = (stdout, host) => (stdout.match(/^Set up: (.*)\.$/m)?.[1] ?? '').split(', ').includes(host)
+const isNamedInThen = (next, host) => next.split('\n').flatMap(line => line.replace(/^\d+\. /, '').split(/(?<=\.) /)).some(line => /^(?:Then|In|For) /.test(line) && line.includes(host))
 // Setup started with no progress file named, as from a shell: the connector's record says where its board script is.
 const installer = fileURLToPath(new URL('../scripts/setup-agent.mjs', import.meta.url))
 const unnamed = f => (args, input) => spawnSync(process.execPath, [installer, '--home', f.env.HOME, '--data-dir', join(f.root, 'data'), ...args], { env: f.env, input, encoding: 'utf8', windowsHide: true, timeout: 30_000 })
@@ -54,7 +58,7 @@ test('setup\'s next steps name /board, not /agent-board, for an agent whose comm
   const { commands } = olderHome(f, ['opencode', 'cursor'])
   const result = f.invoke(['--agent', 'opencode,cursor', '--lang', 'en'], 'yes\n')
   succeeded(result)
-  const next = result.stdout.split('Next steps:')[1] ?? ''
+  const next = afterOf(result.stdout)
   assert.match(next, /Then type \/agent-board in Claude Code\./, result.stdout)
   assert.match(next, /In OpenCode, type \/board\. \/agent-board comes once you move your edited agent-board\.mjs aside and run setup again\./, result.stdout)
   // Cursor has no command, so no way is named for it.
@@ -69,14 +73,14 @@ test('setup\'s next steps name no way for OpenCode, not /board, when the /board 
     const { commands } = olderHome(f, ['opencode', 'cursor'], { board: null })
     const result = f.invoke(['--agent', 'opencode,cursor', '--lang', lang], 'yes\n')
     succeeded(result)
-    const words = bootstrap[index], next = result.stdout.split(words.next)[1] ?? ''
+    const words = bootstrap[index], next = afterOf(result.stdout, words.next)
     // OpenCode and Cursor were both set up before and only OpenCode changes, so this run repairs OpenCode (#1278): its next
     // steps name OpenCode alone, and no other agent's first-time step, Claude Code's included. OpenCode, whose /board is
     // gone, is named only in its own setup step and where a new session opens.
     const open = words.openOne.replace('{agents}', 'OpenCode')
     assert.ok(next.includes(open), `${lang}: ${result.stdout}`)
     assert.doesNotMatch(next, /Cursor|Claude Code/, `${lang}: ${result.stdout}`)
-    for (const line of next.split('\n').filter(line => /OpenCode/.test(line))) assert.ok([open, words.opencode].some(step => line.includes(step)), `${lang}: ${result.stdout}`)
+    for (const line of next.split('\n').filter(line => /OpenCode/.test(line))) assert.ok([open, words.opencode, words.setUpDone.replace('{parts}', 'OpenCode')].some(step => line.includes(step)), `${lang}: ${result.stdout}`)
     assert.doesNotMatch(next, /\/board(?!-)/, `${lang}: ${result.stdout}`)
     assert.equal(existsSync(join(commands, 'board.md')), false)
     assert.equal(existsSync(join(commands, 'agent-board.md')), false)
@@ -93,7 +97,7 @@ test('setup\'s next steps follow what the apply did when the board script is edi
   try { result = f.invoke(['--agent', 'opencode,cursor', '--lang', 'en'], 'yes\n') } finally { delete f.env.NODE_OPTIONS }
   succeeded(result)
   assert.ok(existsSync(mark), 'setup read the answer')
-  const next = result.stdout.split('Next steps:')[1] ?? ''
+  const next = afterOf(result.stdout)
   assert.match(next, /In OpenCode, type \/board\./, result.stdout)
   assert.doesNotMatch(next, /\/agent-board in [^\n]*OpenCode/)
   assert.equal(existsSync(join(commands, 'agent-board.md')), false)
@@ -106,8 +110,8 @@ test('setup\'s next steps do not name /board when /board is deleted while setup 
   const record = join(f.root, 'data', 'install-opencode.json'), recorded = readFileSync(record, 'utf8')
   const result = invokeChanging(f, ['--agent', 'opencode', '--lang', 'en'], `fs.rmSync(${JSON.stringify(join(commands, 'board.md'))})`)
   succeeded(result)
-  assert.match(result.stdout, /OpenCode files: done\./)
-  const next = result.stdout.split('Next steps:')[1] ?? ''
+  assert.ok(isDone(result.stdout, 'OpenCode'), result.stdout)
+  const next = afterOf(result.stdout)
   assert.doesNotMatch(next, /\/board(?!-)/, result.stdout)
   assert.ok(!isNamedInThen(next, 'OpenCode'), result.stdout)
   assert.equal(readFileSync(record, 'utf8'), recorded, 'nothing was written for OpenCode')
@@ -121,7 +125,7 @@ test('setup\'s next steps do not name $agent-board or the skill when the skill w
     for (const agent of ['codex', 'hermes']) rmSync(skillOf(f, agent))
     const result = f.invoke(['--agent', 'codex,hermes', '--lang', 'en'], 'yes\n')
     succeeded(result)
-    const next = result.stdout.split('Next steps:')[1] ?? ''
+    const next = afterOf(result.stdout)
     assert.doesNotMatch(next, /\$agent-board|Agent Board skill/, result.stdout)
     for (const host of ['Codex', 'Hermes Agent']) assert.ok(!isNamedInThen(next, host), result.stdout)
     for (const agent of ['codex', 'hermes']) assert.equal(existsSync(skillOf(f, agent)), false, agent)
@@ -136,7 +140,7 @@ test('setup\'s next steps do not name $agent-board or the skill when the skill w
     rmSync(skillOf(f, 'codex'))
     const result = f.invoke(['--agent', 'codex', '--lang', 'en'], 'yes\n')
     succeeded(result)
-    assert.match(result.stdout.split('Next steps:')[1] ?? '', /In Codex, type \$agent-board\./, result.stdout)
+    assert.match(afterOf(result.stdout), /In Codex, type \$agent-board\./, result.stdout)
     assert.equal(existsSync(skillOf(f, 'codex')), true)
   })
   // Beside an older script the skill setup wrote stays, and it still opens the board.
@@ -144,7 +148,7 @@ test('setup\'s next steps do not name $agent-board or the skill when the skill w
     olderHome(f, ['codex'])
     const result = f.invoke(['--agent', 'codex', '--lang', 'en'], 'yes\n')
     succeeded(result)
-    assert.match(result.stdout.split('Next steps:')[1] ?? '', /In Codex, type \$agent-board\./, result.stdout)
+    assert.match(afterOf(result.stdout), /In Codex, type \$agent-board\./, result.stdout)
   })
 })
 
@@ -154,7 +158,7 @@ test('setup\'s next steps do not name $agent-board when the skill is deleted whi
   rmSync(join(f.env.CLAUDE_CONFIG_DIR, 'plugins', 'installed_plugins.json'))
   const result = invokeChanging(f, ['--agent', 'codex', '--lang', 'en'], `fs.rmSync(${JSON.stringify(skillOf(f, 'codex'))})`)
   succeeded(result)
-  const next = result.stdout.split('Next steps:')[1] ?? ''
+  const next = afterOf(result.stdout)
   assert.doesNotMatch(next, /\$agent-board/, result.stdout)
   assert.ok(!isNamedInThen(next, 'Codex'), result.stdout)
   assert.match(next, /Then type \/agent-board in Claude Code\./, result.stdout)
@@ -167,7 +171,7 @@ test('setup\'s next steps do not name /agent-board for OpenCode when its /agent-
   const command = join(f.env.OPENCODE_CONFIG_DIR, 'commands', 'agent-board.md')
   const result = invokeChanging(f, ['--agent', 'opencode', '--lang', 'en'], `fs.rmSync(${JSON.stringify(command)})`)
   succeeded(result)
-  const next = result.stdout.split('Next steps:')[1] ?? ''
+  const next = afterOf(result.stdout)
   assert.doesNotMatch(next, /\/agent-board in [^\n]*OpenCode|in any of them/, result.stdout)
   assert.ok(!isNamedInThen(next, 'OpenCode'), result.stdout)
   assert.match(next, /Then type \/agent-board in Claude Code\./, result.stdout)
@@ -178,7 +182,7 @@ test('setup\'s next steps do not name $agent-board when a folder takes the skill
   rmSync(skillOf(f, 'codex'))
   const result = invokeChanging(f, ['--agent', 'codex', '--lang', 'en'], `fs.mkdirSync(${JSON.stringify(skillOf(f, 'codex'))})`)
   succeeded(result)
-  const next = result.stdout.split('Next steps:')[1] ?? ''
+  const next = afterOf(result.stdout)
   assert.doesNotMatch(next, /\$agent-board/, result.stdout)
   assert.ok(!isNamedInThen(next, 'Codex'), result.stdout)
   assert.match(next, /Then type \/agent-board in Claude Code\./, result.stdout)
@@ -188,8 +192,9 @@ test('setup does not say an agent\'s files are done, or name a way to open the b
   const check = (f, script, result) => {
     assert.equal(result.status, 1, result.stderr + result.stdout)
     assert.match(result.stdout, /OpenClaw files: failed\. Run: \S[^\n]*--agent openclaw --apply/, result.stdout)
-    assert.doesNotMatch(result.stdout, /OpenClaw files: done/)
-    const next = result.stdout.split('Next steps:')[1] ?? ''
+    assert.ok(!isDone(result.stdout, 'OpenClaw'), result.stdout)
+    // The failed part's own line names it with its command; no step after it does.
+    const next = afterOf(result.stdout).split('\n').filter(line => !line.includes(': failed. Run: ')).join('\n')
     assert.doesNotMatch(next, /OpenClaw|in any of them/, result.stdout)
     assert.ok(!next.includes(script), result.stdout)
     assert.match(next, /Open a new session in Claude Code\./, result.stdout)
@@ -223,7 +228,7 @@ test('setup does not say an agent\'s files are done, or name a way to open the b
     const result = invokeChanging(f, ['--agent', 'openclaw,cursor', '--lang', 'en'], `fs.rmSync(${JSON.stringify(script)})`)
     check(f, script, result)
     assert.match(result.stdout, /Cursor files: failed\. Run: \S[^\n]*--agent cursor --apply/, result.stdout)
-    assert.doesNotMatch(result.stdout.split('Next steps:')[1] ?? '', /Cursor/, result.stdout)
+    assert.doesNotMatch(afterOf(result.stdout).split('\n').filter(line => !line.includes(': failed. Run: ')).join('\n'), /Cursor/, result.stdout)
   })
 })
 
@@ -236,10 +241,10 @@ test('setup calls an agent with nothing to apply done when a later agent\'s appl
     const script = join(f.root, 'data', 'agent-board.mjs')
     const result = invokeChanging(f, ['--agent', agents, '--lang', 'en'], `fs.rmSync(${JSON.stringify(script)})`)
     succeeded(result)
-    assert.match(result.stdout, /OpenClaw files: done\./, `${agents}: ${result.stdout}`)
-    assert.match(result.stdout, /Cursor files: done\./, `${agents}: ${result.stdout}`)
+    assert.ok(isDone(result.stdout, 'OpenClaw'), `${agents}: ${result.stdout}`)
+    assert.ok(isDone(result.stdout, 'Cursor'), `${agents}: ${result.stdout}`)
     assert.ok(statSync(script).isFile(), agents)
-    const next = result.stdout.split('Next steps:')[1] ?? ''
+    const next = afterOf(result.stdout)
     assert.match(next, /Then type \/agent-board in OpenClaw, Claude Code\./, `${agents}: ${result.stdout}`)
     assert.ok(!isNamedInThen(next, 'Cursor'), `${agents}: ${result.stdout}`)
   })
@@ -251,10 +256,11 @@ test('setup leaves an agent the connector manages as done, and no next step name
     connectorManages(f, 'antigravity', 'Antigravity')
     const result = f.invoke(['--agent', 'antigravity,cursor', '--lang', 'en'], 'yes\n')
     succeeded(result)
-    assert.match(result.stdout, /Antigravity files: done\./, result.stdout)
+    assert.ok(isDone(result.stdout, 'Antigravity'), result.stdout)
     assert.doesNotMatch(result.stdout, /failed/, result.stdout)
-    assert.match(result.stdout, /Also write the Antigravity sidecar/, result.stdout)
-    const next = result.stdout.split('Next steps:')[1] ?? ''
+    // The sidecar question is retired (#2146).
+    assert.doesNotMatch(result.stdout, /Antigravity sidecar|sidecar\.json|sidecar\.mjs/, result.stdout)
+    const next = afterOf(result.stdout)
     assert.ok(statSync(join(f.root, 'data', 'agent-board.mjs')).isFile(), result.stdout)
     assert.ok(!isNamedInThen(next, 'Cursor') && !isNamedInThen(next, 'Antigravity'), result.stdout)
   })
@@ -269,8 +275,8 @@ test('setup leaves an agent the connector manages as done, and no next step name
     f.env.AGENT_BOARD_SETUP_COMMAND = command
     const result = invokeChanging(f, ['--agent', 'codex,cursor', '--lang', 'en'], `fs.rmSync(${JSON.stringify(join(conn, 'agent-board.mjs'))})`, unnamed(f))
     succeeded(result)
-    assert.match(result.stdout, /Codex files: done\./, result.stdout)
-    const next = result.stdout.split('Next steps:')[1] ?? ''
+    assert.ok(isDone(result.stdout, 'Codex'), result.stdout)
+    const next = afterOf(result.stdout)
     assert.ok(!next.includes(conn), result.stdout)
     assert.ok(!isNamedInThen(next, 'Cursor') && !isNamedInThen(next, 'Codex'), result.stdout)
   })
@@ -285,7 +291,7 @@ test('setup\'s next steps name /board when the /board file is put back while set
   const record = join(f.root, 'data', 'install-opencode.json'), recorded = readFileSync(record, 'utf8')
   const result = invokeChanging(f, ['--agent', 'opencode', '--lang', 'en'], `fs.writeFileSync(${JSON.stringify(join(commands, 'board.md'))}, ${JSON.stringify(oldCommand)})`)
   succeeded(result)
-  const next = result.stdout.split('Next steps:')[1] ?? ''
+  const next = afterOf(result.stdout)
   assert.match(next, /In OpenCode, type \/board\./, result.stdout)
   assert.equal(next.split('\n').filter(line => isNamedInThen(line, 'OpenCode')).length, 1, result.stdout)
   assert.equal(readFileSync(record, 'utf8'), recorded, 'nothing was written for OpenCode')
@@ -296,7 +302,7 @@ test('setup\'s next steps do not name /agent-board for an agent whose skill wait
   for (const agent of ['openclaw', 'codex']) rmSync(skillOf(f, agent))
   const result = f.invoke(['--agent', 'openclaw', '--lang', 'en'], 'yes\n')
   succeeded(result)
-  const next = result.stdout.split('Next steps:')[1] ?? ''
+  const next = afterOf(result.stdout)
   assert.match(next, /Then type \/agent-board in Claude Code\./, result.stdout)
   assert.doesNotMatch(next, /\/agent-board in [^\n]*OpenClaw|in any of them/, result.stdout)
   assert.ok(!isNamedInThen(next, 'OpenClaw'), result.stdout)
