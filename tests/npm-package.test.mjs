@@ -1301,6 +1301,31 @@ test('with --chat, no launcher message prints a path outside this home, in any l
   }
 }))
 
+test('with --chat, an unknown command word that is a path outside this home is hidden, in any language', () => fixture(f => {
+  const pkg = packed(f)
+  const outside = join(f.box, 'outside-cmd')
+  const expected = { en: 'a folder outside this home', 'zh-TW': '此家目錄之外的資料夾', 'zh-CN': '此主目录之外的文件夹' }
+  for (const [lang, hidden] of Object.entries(expected)) {
+    const result = f.run(pkg, [outside, '--chat', '--lang', lang])
+    assert.ifError(result.error)
+    assert.equal(result.status, 2, `${lang}: ${result.stderr}`)
+    assert.equal(result.stdout, '')
+    assert.equal(result.stderr.includes(f.box), false, `${lang}: ${result.stderr}`)
+    assert.ok(result.stderr.includes(hidden), `${lang}: ${result.stderr}`)
+  }
+  // A path inside this home is shortened to ~, a plain word stays as typed, and without --chat the path stays.
+  const inside = f.run(pkg, [join(f.home, 'inside-cmd'), '--chat', '--lang', 'en'])
+  assert.equal(inside.status, 2, inside.stderr)
+  assert.equal(inside.stderr.includes(f.home), false, inside.stderr)
+  assert.ok(inside.stderr.includes('~') && inside.stderr.includes('inside-cmd'), inside.stderr)
+  const plain = f.run(pkg, ['serve', '--chat', '--lang', 'en'])
+  assert.equal(plain.status, 2, plain.stderr)
+  assert.ok(plain.stderr.includes('unknown command "serve"'), plain.stderr)
+  const direct = f.run(pkg, [outside, '--lang', 'en'])
+  assert.equal(direct.status, 2, direct.stderr)
+  assert.ok(direct.stderr.includes(outside), direct.stderr)
+}))
+
 test('--json through an older script prints the notice on stderr and exits 1', () => fixture(f => {
   const pkg = packed(f)
   // An older installed script that prints the text board, as a released 0.24.2 script would:
