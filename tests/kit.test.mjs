@@ -24,11 +24,12 @@ const execFileAsync = promisify(execFile)
 // inside its board time budget.
 describe('life-cycle kit', { concurrency: true }, () => {
   test('the huge preset is byte-identical on two runs', async () => {
-    // Two processes, so nothing kept in one run's memory can make the next one match. Neither blocks the tests beside this one.
+    // Two processes, so nothing kept in one run's memory can make the next one match, one after the other, so that the time
+    // of a run cannot either. Neither blocks the tests beside this one.
     // A run that does not exit 0 rejects, with what it wrote to stderr.
     const once = async () => (await execFileAsync(process.execPath, [generator, '--preset', 'huge'], { encoding: 'buffer', maxBuffer: 8 * 1024 * 1024 })).stdout
-    const [first, second] = await Promise.all([once(), once()])
-    assert.ok(first.equals(second), 'two runs differ')
+    const first = await once()
+    assert.ok(first.equals(await once()), 'two runs differ')
     assert.ok(Math.abs(first.length - 1_500_000) <= 15_000, `${first.length} bytes`)
     const text = first.toString('utf8')
     const rows = text.match(/^<!-- auto session=\S+ agent=codex state=ended /gm) ?? []
