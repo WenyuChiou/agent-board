@@ -59,6 +59,11 @@ export const findProgram = (name, { named, recorded, extensions = ['.exe', '.cmd
   return undefined
 }
 
+
+// The Codex setup uses now (#2212): the one named with --codex-bin, else the one an earlier yes asked while it is still a file
+// this user may run, else PATH's. setup-agent.mjs starts this one, and the trust record speaks only for it
+// (recordedTrust in scripts/codex-local.ts), so the two can never pick different programs.
+export const selectCodex = ({ named, recorded } = {}) => findProgram('codex', { named, recorded })
 const systemRoot = env => env.SystemRoot || process.env.SystemRoot || 'C:\\Windows'
 // The program, arguments and options a start hands to spawn; exported for its test (row 25).
 export const prepare = (file, args, { beforeYes, tools = [], ...options } = {}) => {

@@ -5,7 +5,7 @@ import { homedir } from 'node:os'
 import { isatty } from 'node:tty'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { findProgram, permitStarts, startOwn, startProgramSync, useDataFolder } from './child-start.mjs'
+import { findProgram, permitStarts, selectCodex, startOwn, startProgramSync, useDataFolder } from './child-start.mjs'
 import { discoverSetupAgents, hasBoardPlugin as hasPlugin, isBoardPluginDisabled as isPluginDisabled, isNewer, newestUse, newUses, retiredAgents, setupAgents as targets, setupRecordChanges } from './setup-discovery.mjs'
 import { installCommand, installContext } from './setup-command.mjs'
 
@@ -19,7 +19,7 @@ const args = process.argv.slice(2)
 // The Codex setup finds by itself or the person names with --codex-bin (#2195): a file check, never a start; see scripts/child-start.mjs.
 // Without --codex-bin, the one an earlier yes asked comes before PATH (#2212): the install record names it once the plans are read.
 let recordedCodex
-const codexOnPath = () => findProgram('codex', { named: args.includes('--codex-bin') ? args[args.indexOf('--codex-bin') + 1] : undefined, recorded: recordedCodex })
+const codexOnPath = () => selectCodex({ named: args.includes('--codex-bin') ? args[args.indexOf('--codex-bin') + 1] : undefined, recorded: recordedCodex })
 const isRemove = args.includes('--remove')
 // setup --update (#1314): update what setup installed, with one question only when the person must decide.
 const isUpdate = !isRemove && args.includes('--update')
