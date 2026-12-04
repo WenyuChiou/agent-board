@@ -453,8 +453,10 @@ test('two --fix runs at once leave one aside file and both exit 0', { timeout: 1
   })`)
   expired(f.lock, Buffer.alloc(92))
   const children = []
+  const started = []
   const start = () => new Promise((resolve, reject) => {
     const child = fork(f.script, ['--doctor', '--fix', '--json'], { cwd: f.home, env: f.env, execArgv: [], stdio: ['ignore', 'pipe', 'pipe', 'ipc'], timeout: 8000 })
+    started.push(child)
     let stdout = ''
     let stderr = ''
     child.stdout.setEncoding('utf8').on('data', data => { stdout += data })
@@ -467,12 +469,20 @@ test('two --fix runs at once leave one aside file and both exit 0', { timeout: 1
       if (children.length === 2) for (const pending of children) pending.send('continue')
     })
   })
-  const results = (await Promise.all([start(), start()])).map(result => fixJson(result, 0))
-  assert.deepEqual(results.map(result => result.repairs.planned.length), [1, 1])
-  assert.ok(results.some(result => result.repairs.results[0].status === 'moved'))
-  assert.ok(results.some(result => ['gone', 'inUse'].includes(result.repairs.results[0].status)))
-  assert.deepEqual(results.map(result => result.probe.status).sort(), ['notRun', 'passed'])
-  assert.deepEqual(asideBytes(f.lock), [Buffer.alloc(92)])
+  try {
+    const results = (await Promise.all([start(), start()])).map(result => fixJson(result, 0))
+    assert.deepEqual(results.map(result => result.repairs.planned.length), [1, 1])
+    assert.ok(results.some(result => result.repairs.results[0].status === 'moved'))
+    assert.ok(results.some(result => ['gone', 'inUse'].includes(result.repairs.results[0].status)))
+    assert.deepEqual(results.map(result => result.probe.status).sort(), ['notRun', 'passed'])
+    assert.deepEqual(asideBytes(f.lock), [Buffer.alloc(92)])
+  } finally {
+    await Promise.all(started.filter(child => child.exitCode === null && child.signalCode === null).map(child => {
+      const exited = once(child, 'exit')
+      child.kill()
+      return exited
+    }))
+  }
 })
 
 test('--fix never overwrites an aside file that already exists', t => {
