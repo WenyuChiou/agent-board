@@ -512,8 +512,7 @@ test('an older plugin copy is told to update the plugin, and an older independen
     const agents = process.platform === 'win32' ? '"codex,cursor"' : 'codex,cursor'
     assert.ok(result.stderr.trim().endsWith(`${lead}npx ${manifest.name}@${manifest.version} setup --update --agent ${agents} --data-dir "${root}"`), result.stderr)
     assert.equal(result.stderr.includes('setup --apply'), false)
-    assert.equal(result.stderr.trim().split('
-').length, 1)
+    assert.equal(result.stderr.trim().split('\n').length, 1)
   }
   const gone = join(f.home, 'moved')
   const other = join(f.home, 'other')
@@ -1029,8 +1028,7 @@ test('an install the launcher\'s update cannot reach gets a notice whose setup c
   assert.equal(resolve(valueOf(argv, '--opencode-dir') ?? ''), resolve(opencode), command)
   assert.equal(resolve(valueOf(argv, '--codex-dir') ?? ''), resolve(codex), command)
   // Copied as it is and answered no, the command asks about the install where it is, with nothing in conflict.
-  const preview = paste(f, command, join(install.pkg, 'bin/agent-board.mjs'), { env: terminalLauncher(f), input: 'n
-' })
+  const preview = paste(f, command, join(install.pkg, 'bin/agent-board.mjs'), { env: terminalLauncher(f), input: 'n\n' })
   assert.ifError(preview.error)
   assert.ok(preview.stdout.includes('[y/N]'), `${preview.stdout}
 ${preview.stderr}`)
