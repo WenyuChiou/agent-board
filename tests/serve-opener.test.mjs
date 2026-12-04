@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { spawn, spawnSync } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { registerHooks } from 'node:module'
@@ -28,14 +28,21 @@ const { buildView } = await import('../hooks/view.ts')
 // Missing on main: only the launch tests fail then.
 const watchers = await import('../scripts/launch-watch.ts').catch(() => ({}))
 
+// A run of the board script that does not block this process: a stand-in page keeps asking
+// meanwhile, as a real one does whatever the board answers, and other tests run beside it.
+const runAsking = (script, flags, env, extra = [], timeoutMs = 20000) => new Promise(resolve => {
+  const child = spawn(process.execPath, [...extra, script, ...flags], { env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+  let stdout = ''
+  let stderr = ''
+  child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk })
+  child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk })
+  const timer = setTimeout(() => child.kill(), timeoutMs)
+  child.once('close', status => { clearTimeout(timer); resolve({ status, stdout, stderr }) })
+})
+
 const closePage = async (url, script) => {
   if (script) {
-    spawnSync(process.execPath, [script, '--stop'], {
-      env: { ...withoutSsh(process.env), CLAUDE_PROGRESS_FILE: '', AGENT_BOARD_TEST_PID: '', NO_COLOR: '1' },
-      encoding: 'utf8',
-      timeout: 10000,
-      windowsHide: true,
-    })
+    await runAsking(script, ['--stop'], { ...withoutSsh(process.env), CLAUDE_PROGRESS_FILE: '', AGENT_BOARD_TEST_PID: '', NO_COLOR: '1' }, [], 10000)
   }
   if (!url) return
   try {
@@ -75,6 +82,9 @@ const cleanup = async (root, urls) => {
   }
 }
 
+// Every test has its own folder and board, and none blocks this process (runs and stops go through
+// runAsking), so they run side by side: CI's per-file time budget.
+describe('serve opener', { concurrency: true }, () => {
 test('synthetic opener spawn error produces an understandable manual-open instruction and leaves the address usable', async () => {
   const root = mkdtempSync(join(tmpdir(), 'board-opener-fail-'))
   let url = null
@@ -89,12 +99,7 @@ test('synthetic opener spawn error produces an understandable manual-open instru
     const mockedScript = `${BOARD_SCRIPT.slice(0, opening)}var openInBrowser = (target, done) => { done(false) }\n${BOARD_SCRIPT.slice(opened)}`
     writeFileSync(script, `globalThis.AGENT_BOARD = ${JSON.stringify({ path: progress, lang: 'en' })}\n${mockedScript}`)
 
-    const result = spawnSync(process.execPath, [script, '--html'], {
-      encoding: 'utf8',
-      timeout: 10000,
-      windowsHide: true,
-      env: { ...withoutSsh(process.env), CLAUDE_PROGRESS_FILE: '', AGENT_BOARD_TEST_PID: '', NO_COLOR: '1' },
-    })
+    const result = await runAsking(script, ['--html'], { ...withoutSsh(process.env), CLAUDE_PROGRESS_FILE: '', AGENT_BOARD_TEST_PID: '', NO_COLOR: '1' }, [], 10000)
 
     assert.equal(result.status, 0, result.stderr)
     // Produces understandable manual instruction
@@ -122,12 +127,7 @@ test('opener failure in --serve outputs manual-open instruction to stderr and pr
     const mockedScript = `${BOARD_SCRIPT.slice(0, opening)}var openInBrowser = (target, done) => { done(false) }\n${BOARD_SCRIPT.slice(opened)}`
     writeFileSync(script, `globalThis.AGENT_BOARD = ${JSON.stringify({ path: progress, lang: 'en' })}\n${mockedScript}`)
 
-    const result = spawnSync(process.execPath, [script, '--serve'], {
-      encoding: 'utf8',
-      timeout: 10000,
-      windowsHide: true,
-      env: { ...withoutSsh(process.env), CLAUDE_PROGRESS_FILE: '', AGENT_BOARD_TEST_PID: '', NO_COLOR: '1' },
-    })
+    const result = await runAsking(script, ['--serve'], { ...withoutSsh(process.env), CLAUDE_PROGRESS_FILE: '', AGENT_BOARD_TEST_PID: '', NO_COLOR: '1' }, [], 10000)
 
     assert.equal(result.status, 0, result.stderr)
     // Stderr outputs the manual fallback instruction plainly
@@ -158,12 +158,7 @@ test('a board that tried the browsers and opened none is not followed by a secon
     const mockedScript = `${BOARD_SCRIPT.slice(0, opening)}var openInBrowser = (target, done) => { process.getBuiltinModule('node:fs').appendFileSync(${JSON.stringify(log)}, 'tried\\n'); done(false) }\n${BOARD_SCRIPT.slice(opened)}`
     writeFileSync(script, `globalThis.AGENT_BOARD = ${JSON.stringify({ path: progress, lang: 'en' })}\n${mockedScript}`)
 
-    const result = spawnSync(process.execPath, [script, '--html'], {
-      encoding: 'utf8',
-      timeout: 20000,
-      windowsHide: true,
-      env: { ...withoutSsh(process.env), CLAUDE_PROGRESS_FILE: '', AGENT_BOARD_TEST_PID: '', NO_COLOR: '1' },
-    })
+    const result = await runAsking(script, ['--html'], { ...withoutSsh(process.env), CLAUDE_PROGRESS_FILE: '', AGENT_BOARD_TEST_PID: '', NO_COLOR: '1' }, [], 20000)
 
     assert.equal(result.status, 0, result.stderr)
     url = readPrintedLink(result, { wordings: [EN.serveBrowserNone] }).link
@@ -191,12 +186,7 @@ test('a launcher that starts or exits cleanly is not represented as confirmed br
     const mockedScript = `${BOARD_SCRIPT.slice(0, opening)}var openInBrowser = (target, done) => { done(true) }\n${BOARD_SCRIPT.slice(opened)}`
     writeFileSync(script, `globalThis.AGENT_BOARD = ${JSON.stringify({ path: progress, lang: 'en' })}\n${mockedScript}`)
 
-    const result = spawnSync(process.execPath, [script, '--html'], {
-      encoding: 'utf8',
-      timeout: 10000,
-      windowsHide: true,
-      env: { ...withoutSsh(process.env), CLAUDE_PROGRESS_FILE: '', AGENT_BOARD_TEST_PID: '', NO_COLOR: '1' },
-    })
+    const result = await runAsking(script, ['--html'], { ...withoutSsh(process.env), CLAUDE_PROGRESS_FILE: '', AGENT_BOARD_TEST_PID: '', NO_COLOR: '1' }, [], 10000)
     assert.equal(result.status, 0, result.stderr)
     // A launcher that said yes is no proof of a window: the window never loaded its page, so the
     // command says a window was started and leaves a fresh one-use link for when none appears.
@@ -235,12 +225,7 @@ test('--serve asks openInBrowser for the app window like the plain command and -
     writeFileSync(script, `globalThis.AGENT_BOARD = ${JSON.stringify({ path: progress, lang: 'en' })}\n${mockedScript}`)
 
     for (const mode of [['--serve'], ['--html'], []]) {
-      const result = spawnSync(process.execPath, [script, ...mode], {
-        encoding: 'utf8',
-        timeout: 15000,
-        windowsHide: true,
-        env: { ...withoutSsh(process.env), CLAUDE_PROGRESS_FILE: '', AGENT_BOARD_TEST_PID: '', NO_COLOR: '1', CI: '' },
-      })
+      const result = await runAsking(script, [...mode], { ...withoutSsh(process.env), CLAUDE_PROGRESS_FILE: '', AGENT_BOARD_TEST_PID: '', NO_COLOR: '1', CI: '' }, [], 15000)
       assert.equal(result.status, 0, `${mode.join(' ') || 'plain'}: ${result.stderr}`)
       assert.match(result.stdout, /Opened Agent Board in your browser/, `${mode.join(' ') || 'plain'} stdout:\n${result.stdout}`)
       assert.doesNotMatch(result.stdout, /\?t=|http:\/\/127\.0\.0\.1:/)
@@ -905,18 +890,6 @@ const expectFront = async (held, front, count) => {
   assert.ok(held.fronts.includes(marks.at(-1)), `the page that waits on the board heard the mark its window is found by: ${held.fronts}`)
 }
 
-// A run of the board script that does not block this process: a stand-in page keeps asking
-// meanwhile, as a real one does whatever the board answers, and other tests run beside it.
-const runAsking = (script, flags, env, extra = [], timeoutMs = 20000) => new Promise(resolve => {
-  const child = spawn(process.execPath, [...extra, script, ...flags], { env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
-  let stdout = ''
-  let stderr = ''
-  child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk })
-  child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk })
-  const timer = setTimeout(() => child.kill(), timeoutMs)
-  child.once('close', status => { clearTimeout(timer); resolve({ status, stdout, stderr }) })
-})
-
 // Stops a board without blocking this process (the tests below run side by side).
 const stopAsking = async (root, script, env) => {
   if (existsSync(script)) await runAsking(script, ['--stop'], env)
@@ -943,7 +916,7 @@ const boardWithPage = async (root, env, id, mode = 'opens') => {
 
 // Each test below has its own folder, home and board, and none blocks this process, so they run
 // side by side (CI's per-file time budget).
-describe('#2141 rows 1 to 12: what counts as open, bringing it forward, the first line, a launch under way', { concurrency: 4 }, () => {
+describe('#2141 rows 1 to 12: what counts as open, bringing it forward, the first line, a launch under way', { concurrency: 6 }, () => {
 test('--no-open prints the address without starting an opener and keeps stderr clean', async () => {
   const root = mkdtempSync(join(tmpdir(), 'board-no-open-'))
   const front = frontStandIn(root)
@@ -1403,5 +1376,6 @@ test('a page between two requests when the run asks still has its window brought
   } finally {
     await stopAsking(root, board.script, env)
   }
+})
 })
 })
