@@ -5,6 +5,8 @@ import { queueMessage } from '../hooks/messaging'
 import type { Message, MessageState } from '../hooks/messaging'
 import { queuedMessagingOf } from '../hooks/queued-store'
 import { visiblePaneText } from './fixtures/pane-world'
+import { heavyProgress, KIT_NOW } from './kit/heavy-text'
+import { paneLines } from './kit/pane-lines'
 import { parseQuestions } from '../hooks/questions'
 import {
   ARCHIVE,
@@ -4485,5 +4487,59 @@ test('finished waiting and ended blocks with open lifecycle steps offer Archive,
     await ui.press({ key: `${waitingKey}::archive` })
     expect(await ui.find({ type: 'Text', text: EN.archivedOne('Waiting finished pane row') })).toBeDefined()
     expect(world.files.get(FILE)).not.toContain('### Waiting finished pane row')
+  } finally { await ui.unmount() }
+})
+
+test('the pane shows 5 lines or less on huge', { timeoutMs: 30_000 }, async ($, on) => {
+  const huge = heavyProgress('huge', { now: KIT_NOW })
+  const world: World = { files: new Map([[FILE, huge]]), mtime: 1, at: KIT_NOW, hasTasks: true, store: { autoConnectOff: true, lang: 'en' } }
+  engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/elsewhere', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+  try {
+    const lines = paneLines(await ui.drawn())
+    expect(lines.length).toBeLessThanOrEqual(5)
+    const rendered = visiblePaneText(await ui.drawn())
+    expect(rendered).toContain('3')
+    expect(rendered).toContain('75')
+    expect(await ui.find({ type: 'Button', key: 'section::others' })).toBeDefined()
+    expect(await ui.find({ type: 'Button', key: 'section::stopped' })).toBeDefined()
+    await ui.press({ key: 'section::others' })
+    expect(await ui.find({ type: 'Button', key: 'section::othersAll' })).toBeDefined()
+  } finally { await ui.unmount() }
+})
+
+test('a large pane keeps warning and question alerts visible within 5 lines (#2147)', { timeoutMs: 30_000 }, async ($, on) => {
+  const hugeTorn = heavyProgress('huge', { now: KIT_NOW }) + '\n<!-- auto session=deadbeef agent=codex state=working updated=2026-10-16T12:00:00Z -->\n### Torn task\n- [ ] Step\n<!-- /auto se'
+  const world: World = {
+    files: new Map([[FILE, hugeTorn]]),
+    mtime: 1,
+    at: KIT_NOW,
+    hasTasks: true,
+    store: {
+      autoConnectOff: true,
+      lang: 'en',
+      [`pendingInboxQuestion:${sha256(FILE)}:turn-1`]: {
+        isQuestion: true,
+        id: 'turn-1',
+        text: 'Pending?',
+        agent: 'codex',
+        project: 'demo',
+        at: KIT_NOW - 1000,
+      },
+    },
+  }
+  engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/elsewhere', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+  try {
+    const lines = paneLines(await ui.drawn())
+    expect(lines.length).toBeLessThanOrEqual(5)
+    const rendered = visiblePaneText(await ui.drawn())
+    expect(rendered).toContain(EN.progressIncomplete(1))
+    expect(rendered).toContain(EN.inboxQuestionNotKept)
+    expect(await ui.find({ type: 'Button', key: 'clean' })).toBeDefined()
+    expect(await ui.find({ type: 'Button', key: 'section::others' })).toBeDefined()
+    expect(await ui.find({ type: 'Button', key: 'section::stopped' })).toBeDefined()
   } finally { await ui.unmount() }
 })

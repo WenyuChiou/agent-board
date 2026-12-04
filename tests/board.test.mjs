@@ -64,11 +64,16 @@ const tornChange = text => `Date.now = () => ${TORN_NOW}\n${text}`
 test('L5 torn tail: the board warns in one line and still shows every complete block', async () => {
   const file = tornDay()
   const warning = 'progress.md has a cut-off marker line; 1 task may be hidden'
-  for (const args of [[], ['--chat'], ['--keys', '']]) {
+  for (const args of [[], ['--all'], ['--chat'], ['--keys', '']]) {
     const ran = chatRun(args, { file: () => file, change: tornChange })
     assert.equal(ran.status, 0, ran.stderr)
     assert.equal(ran.stdout.split(warning).length - 1, 1, ran.stdout)
-    for (const title of ['Hand task alpha', 'Hand task beta', ...Array.from({ length: 7 }, (_, i) => `Day task ${i + 1}`)]) assert.ok(ran.stdout.includes(title), ran.stdout)
+    if (args.includes('--all') || args.includes('--chat')) {
+      for (const title of ['Hand task alpha', 'Hand task beta', ...Array.from({ length: 7 }, (_, i) => `Day task ${i + 1}`)]) assert.ok(ran.stdout.includes(title), ran.stdout)
+    } else {
+      assert.match(ran.stdout, /7 in progress/, ran.stdout)
+      assert.match(ran.stdout, /\+\d+ more/, ran.stdout)
+    }
   }
   for (const [lang, words] of [['en', warning], ['zh-TW', 'progress.md 有一行標記未寫完，可能有 1 項工作未顯示'], ['zh-CN', 'progress.md 有一行标记未写完，可能有 1 项工作未显示']]) {
     const ran = chatRun(['--chat'], { file: () => file, lang, change: tornChange })
@@ -109,7 +114,7 @@ test('an ordinary comment that starts with the word auto hides its lines as befo
     assert.equal(ran.status, 0, ran.stderr)
     assert.deepEqual(ran.files['progress.md'].subarray(0, Buffer.byteLength(file)), Buffer.from(file))
     assert.deepEqual(Object.keys(ran.files), ['progress.md'])
-    const board = chatRun([], { file: () => ran.files['progress.md'], change: tornChange })
+    const board = chatRun(['--all'], { file: () => ran.files['progress.md'], change: tornChange })
     assert.equal(board.status, 0, board.stderr)
     assert.ok(board.stdout.includes('Keep me'), board.stdout)
     assert.ok(!board.stdout.includes('Old task') && !board.stdout.includes('may be hidden'), board.stdout)
@@ -165,7 +170,7 @@ test('a cut end marker with later blocks after it still lets reporters write and
     assert.deepEqual(ran.files['progress.md'].subarray(0, Buffer.byteLength(file)), Buffer.from(file))
     assert.ok(ran.files['progress.md'].length > Buffer.byteLength(file))
     assert.deepEqual(Object.keys(ran.files), ['progress.md'])
-    const board = chatRun([], { file: () => ran.files['progress.md'], change: tornChange })
+    const board = chatRun(['--all'], { file: () => ran.files['progress.md'], change: tornChange })
     assert.equal(board.status, 0, board.stderr)
     assert.ok(board.stdout.includes('Later complete task') && board.stdout.includes('Later hand task'), board.stdout)
     assert.match(board.stdout, /cut-off marker line/)
@@ -184,7 +189,7 @@ test('an old-style comment that starts like an auto marker still lets reporters 
       assert.deepEqual(ran.files['progress.md'].subarray(0, Buffer.byteLength(file)), Buffer.from(file))
       assert.ok(ran.files['progress.md'].toString('utf8').includes('source='))
       assert.deepEqual(Object.keys(ran.files), ['progress.md'])
-      const board = chatRun([], { file: () => ran.files['progress.md'], change: tornChange })
+      const board = chatRun(['--all'], { file: () => ran.files['progress.md'], change: tornChange })
       assert.equal(board.status, 0, board.stderr)
       assert.ok(board.stdout.includes('Earlier task'), board.stdout)
       if (comment.includes('Open task')) assert.ok(board.stdout.includes('Open task'), board.stdout)
@@ -257,7 +262,7 @@ test('a block without an end marker at the end of the file stays on the board an
     assert.equal(ran.status, 0, ran.stderr)
     assert.ok(ran.files['progress.md'].toString('utf8').startsWith(file))
     assert.deepEqual(Object.keys(ran.files), ['progress.md'])
-    const board = chatRun([], { file: () => ran.files['progress.md'], change: tornChange })
+    const board = chatRun(['--all'], { file: () => ran.files['progress.md'], change: tornChange })
     assert.ok(board.stdout.includes('Aider task') && board.stdout.includes('Hand'), board.stdout)
     assert.ok(!board.stdout.includes('may be hidden'), board.stdout)
   }
@@ -2618,7 +2623,7 @@ test('the terminal and served boards show only the newest thirty inbox files', {
       const at = new Date(now - i * 1000)
       utimesSync(file, at, at)
     }
-    const terminal = execFileSync(process.execPath, [join(board.dir, 'agent-board.mjs'), '--print'], {
+    const terminal = execFileSync(process.execPath, [join(board.dir, 'agent-board.mjs'), '--print', '--all'], {
       env: { ...process.env, CLAUDE_PROGRESS_FILE: board.path, NO_COLOR: '1' },
       encoding: 'utf8',
     })
