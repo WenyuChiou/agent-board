@@ -97,6 +97,8 @@ const scene = (f, { programs = ['codex'], isBare = false, holds, isUnmarked = fa
     script: join(data, 'agent-board.mjs'),
     update,
     named: input => update(input, ['--codex-bin', system]),
+    // What the update of a named Codex runs with, for a test that has to act between the question and the yes.
+    spec: extra => ({ file: process.execPath, args: [join(pkg, 'scripts/setup-agent.mjs'), ...where, '--update', '--agent', 'codex', '--lang', 'en', ...extra], options: { cwd, env: { ...f.env, PATH: [...first, f.env.PATH].join(delimiter), ...terminal } } }),
     preview: () => fromProject('scripts/setup-agent.mjs', [...where, '--agent', 'codex', '--lang', 'en'], '', {}),
     ask: input => fromProject('scripts/setup-agent.mjs', [...where, '--agent', 'codex', '--lang', 'en'], input),
     // The launcher sees a terminal only here; setup has its own test seam.
@@ -429,4 +431,68 @@ console.log(JSON.stringify(findProgram('codex') ?? null))`
   assert.ok(both !== null && isInside(realpathSync.native(both), realpathSync.native(bin)), `the codex under home was found: ${both}`)
   const only = probe(s, f, find, { cwd: projectLink, env: { ...homeEnv, PATH: [join(projectLink, 'node_modules', '.bin'), s.path].join(delimiter) } })
   assert.equal(only, null, 'the project\'s own codex, reached through the link, is refused')
+}))
+
+test('a named codex link repointed between the question and the yes changes nothing that runs', () => fixture((_, f) => {
+  const s = scene(f)
+  const folder = join(f.root, 'a link'), other = join(f.root, 'other bin')
+  symlinkSync(dirname(s.system), folder, isWindows ? 'junction' : 'dir')
+  // Another codex that writes down that it ran, which the link is pointed at once the question is on the screen.
+  plant(other, 'codex', join(f.root, 'project-program-ran'))
+  s.age()
+  const wrapper = join(f.root, 'repoint.mjs')
+  writeFileSync(wrapper, `import { spawn } from 'node:child_process'
+import { rmdirSync, symlinkSync, unlinkSync } from 'node:fs'
+const c = JSON.parse(process.argv[2])
+const child = spawn(c.file, c.args, { ...c.options, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+let out = '', isDone = false
+child.stdout.on('data', chunk => {
+  out += chunk
+  if (isDone || !out.includes('[y/N]')) return
+  isDone = true
+  try { unlinkSync(c.link) } catch { rmdirSync(c.link) }
+  symlinkSync(c.other, c.link, c.type)
+  child.stdin.write('y' + String.fromCharCode(10))
+})
+child.stderr.on('data', chunk => { out += chunk })
+child.on('close', status => { process.stdout.write(JSON.stringify({ status, out })); process.exit(0) })
+setTimeout(() => { child.kill(); process.stdout.write(JSON.stringify({ status: 'timeout', out })); process.exit(0) }, 80000)
+`)
+  const spec = s.spec(['--codex-bin', join(folder, basename(s.system))])
+  const run = spawnSync(process.execPath, [wrapper, JSON.stringify({ ...spec, link: folder, other, type: isWindows ? 'junction' : 'dir' })], { encoding: 'utf8', windowsHide: true, timeout: 90_000 })
+  assert.notEqual(run.stdout, '', run.stderr)
+  const result = JSON.parse(run.stdout)
+  assert.equal(result.status, 0, result.out)
+  assert.equal(s.ran(), '', `the codex the link was repointed to never ran\n${result.out}`)
+  assert.equal(s.isTrusted(), true, 'the codex the question named was asked and approved the hooks')
+}))
+
+test('a link outside the start folder to a shim whose package is in the project is refused', t => fixture((_, f) => {
+  const s = scene(f, { isBare: true })
+  // The shim and its package lie outside the project; the package folder is a link into it. Another link names the shim.
+  const shimFolder = join(f.root, 'shim bin'), shim = join(shimFolder, isWindows ? 'codex.cmd' : 'codex')
+  save(shim, isWindows ? '@echo off' : '#!/bin/sh\nexit 0', isWindows ? undefined : 0o755)
+  const inside = join(s.project, 'shipped codex')
+  mkdirSync(inside, { recursive: true })
+  mkdirSync(join(shimFolder, 'node_modules', '@openai'), { recursive: true })
+  symlinkSync(inside, join(shimFolder, 'node_modules', '@openai', 'codex'), isWindows ? 'junction' : 'dir')
+  const alias = join(f.root, 'alias bin', basename(shim))
+  mkdirSync(dirname(alias), { recursive: true })
+  try { symlinkSync(shim, alias, 'file') } catch (error) { return t.skip(`file links are not allowed here: ${error.code}`) }
+  const ask = url => `import { isRefused } from ${url('scripts/child-start.mjs')}
+console.log(JSON.stringify({ real: isRefused(${JSON.stringify(shim)}), alias: isRefused(${JSON.stringify(alias)}) }))`
+  assert.deepEqual(probe(s, f, ask), { real: true, alias: true })
+}))
+
+test('a cmd program takes no word holding a percent sign and starts nothing', { skip: !isWindows && 'only a .cmd run through cmd.exe expands %' }, () => fixture((_, f) => {
+  const s = scene(f)
+  const marker = join(f.root, 'cmd-ran')
+  const program = join(f.root, 'stand-in.cmd')
+  writeFileSync(program, `@echo off\r\necho ran>>"${marker}"\r\n`)
+  const gate = url => `import { permitStarts, startProgramSync } from ${url('scripts/child-start.mjs')}
+permitStarts()
+const tried = args => { try { startProgramSync(${JSON.stringify(program)}, args); return 'started' } catch (error) { return error.code } }
+console.log(JSON.stringify([tried(['%PATH%']), tried(['line' + String.fromCharCode(10)]), tried(['plain'])]))`
+  assert.deepEqual(probe(s, f, gate), ['START_UNSAFE_WORD', 'START_UNSAFE_WORD', 'started'])
+  assert.equal(readFileSync(marker, 'utf8').trim().split(/\r?\n/).length, 1, 'only the plain start ran')
 }))

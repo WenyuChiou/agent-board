@@ -10,6 +10,12 @@ import { discoverSetupAgents, hasBoardPlugin as hasPlugin, isBoardPluginDisabled
 import { installCommand, installContext } from './setup-command.mjs'
 
 const args = process.argv.slice(2)
+// A Codex named with --codex-bin is resolved once, here, before the question: the question shows this real file, and the
+// trust read, every start and every command printed use it too, so a link repointed after the question changes nothing.
+{
+  const at = args.indexOf('--codex-bin')
+  if (at >= 0 && args[at + 1]) args[at + 1] = findProgram('codex', { named: args[at + 1] })
+}
 // The Codex setup finds by itself or the person names with --codex-bin (#2195): a file check, never a start; see scripts/child-start.mjs.
 const codexOnPath = () => findProgram('codex', { named: args.includes('--codex-bin') ? args[args.indexOf('--codex-bin') + 1] : undefined })
 const isRemove = args.includes('--remove')

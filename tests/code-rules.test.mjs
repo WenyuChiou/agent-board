@@ -36,7 +36,7 @@ test('a new start or finder in a setup, launcher or board file fails unless its 
   const alone = rows => checkAdded(rows, config, undefined, { readFile: () => undefined })
   const files = ['bin/agent-board.mjs', 'scripts/setup-agent.mjs', 'scripts/setup-codex.mjs', 'scripts/codex-local.ts', 'scripts/codex-host.ts', 'scripts/codex-receiver.mjs', 'scripts/codex-message-connector.mjs', 'scripts/settings-agents.ts', 'scripts/board-cli.ts']
   for (const path of files) {
-    for (const text of ['  const child = spawn(tool, [])', '  spawnSync(tool, args, { cwd })', '  execFile(tool, args, done)', '  execFileSync(tool, args)', '  exec(command)', '  execSync(command)', '  fork(script)', '  const found = findOnPath([\'codex\'])', '  discoverCodexBinary()', '  resolveCodexExecutable({})']) {
+    for (const text of ['  const child = spawn(tool, [])', '  spawnSync(tool, args, { cwd })', '  execFile(tool, args, done)', '  execFileSync(tool, args)', '  exec(command)', '  execSync(command)', '  fork(script)', '  const found = findOnPath([\'codex\'])', '  discoverCodexBinary()', '  resolveCodexExecutable({})', '  spawn (tool, [])', '  findOnPath ([\'codex\'])']) {
       const [failure, ...rest] = alone(added(path, text))
       assert.equal(failure?.rule, 'start-through-child-start', `${path}: ${text}`)
       assert.equal(rest.length, 0)

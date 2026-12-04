@@ -32,7 +32,8 @@ const linked = file => { try { return realpathSync.native(file) } catch { return
 export const isRefused = file => {
   const home = realOf(homedir()), folders = []
   for (let at = realOf(startedIn); at !== dirname(at) && !isInside(home, at); at = dirname(at)) folders.push(at)
-  const shipped = [['@openai', 'codex'], ['@anthropic-ai', 'claude-code']].map(name => join(dirname(file), 'node_modules', ...name)).filter(one => existsSync(one))
+  // Beside the file as named and beside the real file it resolves to: a link outside the folder to a shim inside it ships a package of its own.
+  const shipped = [...new Set([dirname(file), dirname(realOf(file))])].flatMap(beside => [['@openai', 'codex'], ['@anthropic-ai', 'claude-code']].map(name => join(beside, 'node_modules', ...name))).filter(one => existsSync(one))
   return [realOf(file), ...shipped.map(realOf)].some(real => folders.some(folder => isInside(real, folder)))
 }
 
@@ -61,7 +62,11 @@ const prepare = (file, args, { beforeYes, tools = [], ...options }) => {
   const built = { windowsHide: true, ...options, cwd: options.cwd ?? dataFolder(), env: { ...kept, PATH: path, ...(isWindows ? { NoDefaultCurrentDirectoryInExePath: '1' } : {}) } }
   if (/\.m?js$/i.test(file)) return [process.execPath, [file, ...args], built]
   // npm's .cmd shims on Windows: each argument quoted for cmd, never a shell for every program.
-  if (isWindows && /\.cmd$/i.test(file)) return [join(root, 'System32', 'cmd.exe'), ['/d', '/s', '/c', `"${[file, ...args].map(word => `"${word.replaceAll('"', '""')}"`).join(' ')}"`], { ...built, windowsVerbatimArguments: true }]
+  if (isWindows && /\.cmd$/i.test(file)) {
+    // cmd expands %NAME% even inside double quotes, so a word holding one could close the quoting and run a second command.
+    if ([file, ...args].some(word => /[%\r\n]/.test(word))) throw Object.assign(new Error('START_UNSAFE_WORD: a program run through cmd.exe takes no word holding %, a carriage return or a line feed'), { code: 'START_UNSAFE_WORD' })
+    return [join(root, 'System32', 'cmd.exe'), ['/d', '/v:off', '/s', '/c', `"${[file, ...args].map(word => `"${word.replaceAll('"', '""')}"`).join(' ')}"`], { ...built, windowsVerbatimArguments: true }]
+  }
   return [file, args, built]
 }
 // A program that is not ours, after the yes. `beforeYes: 'recorded-node'` is the one named exception (the probe of a Node the

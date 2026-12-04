@@ -267,7 +267,7 @@ export const codeLinesOf = (source, { jsx = false } = {}) => {
 
 // The files where a program is started or found: each start goes through scripts/child-start.mjs (#2195).
 export const startFiles = ['bin/agent-board.mjs', 'scripts/setup-agent.mjs', 'scripts/setup-codex.mjs', 'scripts/codex-local.ts', 'scripts/codex-host.ts', 'scripts/codex-receiver.mjs', 'scripts/codex-message-connector.mjs', 'scripts/settings-agents.ts', 'scripts/board-cli.ts']
-const START_CALL = /(?<![.\w$])(?:spawn|spawnSync|execFile|execFileSync|exec|execSync|fork|findOnPath|discoverCodexBinary|resolveCodexExecutable)\(/
+const START_CALL = /(?<![.\w$])(?:spawn|spawnSync|execFile|execFileSync|exec|execSync|fork|findOnPath|discoverCodexBinary|resolveCodexExecutable)\s*\(/
 
 export const rules = [
   {
