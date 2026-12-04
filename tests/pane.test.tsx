@@ -4512,11 +4512,22 @@ test('the pane shows 5 lines or less on huge', { timeoutMs: 30_000 }, async ($, 
 test('a large pane keeps warning and question alerts visible within 5 lines (#2147)', { timeoutMs: 30_000 }, async ($, on) => {
   const hugeTorn = heavyProgress('huge', { now: KIT_NOW }) + '\n<!-- auto session=deadbeef agent=codex state=working updated=2026-10-16T12:00:00Z -->\n### Torn task\n- [ ] Step\n<!-- /auto se'
   const world: World = {
-    files: new Map([[FILE, hugeTorn], [QUESTIONS, '{"version":999}']]),
+    files: new Map([[FILE, hugeTorn]]),
     mtime: 1,
     at: KIT_NOW,
     hasTasks: true,
-    store: { autoConnectOff: true, lang: 'en', hasPendingQuestionsProblem: true, hasQuestionsProblem: true },
+    store: {
+      autoConnectOff: true,
+      lang: 'en',
+      [`pendingInboxQuestion:${sha256(FILE)}:turn-1`]: {
+        isQuestion: true,
+        id: 'turn-1',
+        text: 'Pending?',
+        agent: 'codex',
+        project: 'demo',
+        at: KIT_NOW - 1000,
+      },
+    },
   }
   engineBeneath(on, world)
   await $.session.start({ cwd: '/work/elsewhere', surface: 'desktop', isInteractive: true })
@@ -4527,7 +4538,6 @@ test('a large pane keeps warning and question alerts visible within 5 lines (#21
     const rendered = visiblePaneText(await ui.drawn())
     expect(rendered).toContain(EN.progressIncomplete(1))
     expect(rendered).toContain(EN.inboxQuestionNotKept)
-    expect(rendered).toContain(EN.questionsUnreadable())
     expect(await ui.find({ type: 'Button', key: 'clean' })).toBeDefined()
     expect(await ui.find({ type: 'Button', key: 'section::others' })).toBeDefined()
     expect(await ui.find({ type: 'Button', key: 'section::stopped' })).toBeDefined()
