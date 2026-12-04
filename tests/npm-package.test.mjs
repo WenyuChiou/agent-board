@@ -1273,13 +1273,24 @@ test('a Codex install whose record names no home, in a data folder outside this 
       const seen = join(f.box, 'started.txt')
       save(join(install.pkg, 'scripts/setup-agent.mjs'), ["import { writeFileSync } from 'node:fs'", `writeFileSync(${JSON.stringify(seen)}, 'started')`, ''].join('\n'))
       const result = openOlder(f, install, { CODEX_HOME: codex })
+      assert.equal(existsSync(seen), false, `no setup started\n${result.stderr}`)
       assertNotice(install, result)
       assert.ok(result.stderr.includes('setup --update --agent codex'), `the notice keeps this home's update command\n${result.stderr}`)
-      assert.equal(existsSync(seen), false, `no setup started\n${result.stderr}`)
       assert.equal(existsSync(join(f.home, '.agents')), false, 'nothing under this home')
     })
   }
 })
+
+test('a Cursor record whose config does not end in hooks.json keeps the notice, and no setup starts', () => fixture(f => {
+  const install = agedInstall(f, [{ agents: 'cursor' }])
+  const record = recordOf(install, 'cursor')
+  save(install.records.cursor, `${JSON.stringify({ ...record, config: join(f.home, '.cursor', 'other.json') }, null, 2)}\n`)
+  const seen = join(f.box, 'started.txt')
+  save(join(install.pkg, 'scripts/setup-agent.mjs'), ["import { writeFileSync } from 'node:fs'", `writeFileSync(${JSON.stringify(seen)}, 'started')`, ''].join('\n'))
+  const result = openOlder(f, install)
+  assert.equal(existsSync(seen), false, `no setup started\n${result.stderr}`)
+  assertNotice(install, result)
+}))
 
 test('with --chat, no launcher message prints a path outside this home, in any language', () => fixture(f => {
   const pkg = packed(f), data = emptyFolder(join(f.box, 'data outside')), released = join(pkg, 'hooks/released.ts')
