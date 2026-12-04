@@ -110,8 +110,7 @@ const summaries = [
     "codexCurrentUnread": "version {version}, {least} or newer as messages from the board need; the running Codex service could not be read: if it started before Codex was updated, restart it",
     "codexRestart": "the running Codex service is {daemon}, older than the {least} that messages from the board need, though Codex itself is {version}: restart Codex's background service so it runs {version}",
     "codexTrustNeeded": "Codex: the board's hooks for {events} are not trusted. Approve them: preview with {command}, then run it again with --apply (in the Codex CLI, /hooks also works).",
-    "codexMissing": "Codex: setup could not find Codex. Approving the board's hooks needs its full path: find it with where.exe codex on Windows or command -v codex elsewhere, replace {codex} in this command to preview the approval, then run it again with --apply: {command}",
-    "codexRefused": "A Codex inside the folder setup was started in, or above it, is not used unless you name it with --codex-bin.",
+    "codexMissing": "Codex: setup could not find Codex. Approving the board's hooks needs its full path (a Codex inside the folder setup was started in, or above it, is not used unless you name it with --codex-bin): find it with where.exe codex on Windows or command -v codex elsewhere, replace {codex} in this command to preview the approval, then run it again with --apply: {command}",
     "codexPath": "<full path to codex>",
     "hermes": "Hermes Agent: Hermes asks once whether to trust the board's hooks; answer y. In a chat that cannot ask, preview {command}, then run it again with --apply.",
     "opencode": "OpenCode: restart OpenCode to load its generated agent-board plugin.",
@@ -131,7 +130,7 @@ const summaries = [
     "sidecarPart": "Antigravity sidecar files",
     "sidecarOptional": "Antigravity sidecar (optional, asked next): {status}",
     "trustPart": "Approve the board's hooks in {host}",
-    "trustPartAt": "Ask {host} at {codex} whether it trusts the board's hooks, and approve them if not",
+    "trustPartAt": "Ask {host} at {codex} whether it still trusts the board's hooks, and approve them if not",
     "installPlugin": "Install the Claude Code plugin",
     "enablePlugin": "Claude Code: the plugin is installed but turned off in your user settings. Run {command} to turn it back on.",
     "marketplacePart": "Claude Code marketplace",
@@ -204,8 +203,7 @@ const summaries = [
     "codexCurrentUnread": "版本 {version}，已是看板訊息需要的 {least} 以上；讀不到執行中的 Codex 服務：如果它是在 Codex 更新前啟動的，請重新啟動它",
     "codexRestart": "執行中的 Codex 服務是 {daemon}，比看板訊息需要的 {least} 舊，雖然 Codex 本身已是 {version}：請重新啟動 Codex 的背景服務，讓它跑 {version}",
     "codexTrustNeeded": "Codex：看板在 {events} 的 hooks 尚未受信任。請核准它們：先執行 {command} 預覽，再加上 --apply 重新執行同一命令（在 Codex CLI 中也可以使用 /hooks）。",
-    "codexMissing": "Codex：setup 找不到 Codex。核准看板的 hooks 需要它的完整路徑：Windows 用 where.exe codex，其他系統用 command -v codex 找到它，替換這個指令中的 {codex} 先預覽核准，再加上 --apply 重新執行同一指令：{command}",
-    "codexRefused": "位於執行 setup 的資料夾內或其上層的 Codex，除非用 --codex-bin 指定，否則不會使用。",
+    "codexMissing": "Codex：setup 找不到 Codex。核准看板的 hooks 需要它的完整路徑（位於執行 setup 的資料夾內或其上層的 Codex，除非用 --codex-bin 指定，否則不會使用）：Windows 用 where.exe codex，其他系統用 command -v codex 找到它，替換這個指令中的 {codex} 先預覽核准，再加上 --apply 重新執行同一指令：{command}",
     "codexPath": "<Codex 的完整路徑>",
     "hermes": "Hermes Agent：Hermes 會問一次是否信任看板的 hooks，請回答 y。在無法詢問的聊天通道中，先執行 {command} 預覽，再加上 --apply 重新執行同一命令。",
     "opencode": "OpenCode：重新啟動 OpenCode，載入 setup 產生的 agent-board 外掛。",
@@ -298,8 +296,7 @@ const summaries = [
     "codexCurrentUnread": "版本 {version}，已是看板消息需要的 {least} 以上；读不到运行中的 Codex 服务：如果它是在 Codex 更新前启动的，请重新启动它",
     "codexRestart": "运行中的 Codex 服务是 {daemon}，比看板消息需要的 {least} 旧，虽然 Codex 本身已是 {version}：请重新启动 Codex 的后台服务，让它跑 {version}",
     "codexTrustNeeded": "Codex：看板在 {events} 的 hooks 尚未受信任。请批准它们：先运行 {command} 预览，再加上 --apply 重新运行同一命令（在 Codex CLI 中也可以使用 /hooks）。",
-    "codexMissing": "Codex：setup 找不到 Codex。批准看板的 hooks 需要它的完整路径：Windows 用 where.exe codex，其他系统用 command -v codex 找到它，替换这个命令中的 {codex} 先预览批准，再加上 --apply 重新运行同一命令：{command}",
-    "codexRefused": "位于运行 setup 的文件夹内或其上层的 Codex，除非用 --codex-bin 指定，否则不会使用。",
+    "codexMissing": "Codex：setup 找不到 Codex。批准看板的 hooks 需要它的完整路径（位于运行 setup 的文件夹内或其上层的 Codex，除非用 --codex-bin 指定，否则不会使用）：Windows 用 where.exe codex，其他系统用 command -v codex 找到它，替换这个命令中的 {codex} 先预览批准，再加上 --apply 重新运行同一命令：{command}",
     "codexPath": "<Codex 的完整路径>",
     "hermes": "Hermes Agent：Hermes 会问一次是否信任看板的 hooks，请回答 y。在无法询问的聊天渠道中，先运行 {command} 预览，再加上 --apply 重新运行同一命令。",
     "opencode": "OpenCode：重新启动 OpenCode，加载 setup 生成的 agent-board 插件。",
@@ -979,7 +976,7 @@ const main = () => {
     }
     const revokedLines = [
       ...[...revoked, ...unread.filter(agent => !missing.includes(agent))].map(agent => words(unread.includes(agent) ? 'updateTrustUnread' : 'updateRevoked', { host: names[agent], command: boardStep(planOf(agent), agent, [`--${agent}-trust`], agent === 'codex' ? updateCodex || { placeholder: words('codexPath') } : undefined).text })),
-      ...missing.map(agent => words('codexMissing', { command: boardStep(planOf(agent), agent, ['--codex-trust'], { placeholder: words('codexPath') }).text, codex: quote(words('codexPath')) }) + ' ' + words('codexRefused')),
+      ...missing.map(agent => words('codexMissing', { command: boardStep(planOf(agent), agent, ['--codex-trust'], { placeholder: words('codexPath') }).text, codex: quote(words('codexPath')) })),
     ]
     // A trust step that ran wrote too, so only an update that wrote nothing says it is up to date.
     const lines = [...(failed.size || !own.length ? [] : [words(changed.length || approvals.length ? 'updated' : 'updateCurrent', { version: setupVersion })]), ...out, ...revokedLines, ...(asks.length ? [] : kept), ...skipped.map(agent => agentLines[selected.indexOf(agent)])]
@@ -1001,7 +998,7 @@ const main = () => {
     // the approval needs, with the program's path left to fill in (#1801).
     const approvals = needsApproval.filter(agent => agent !== 'codex' || codex)
     const codexMissing = needsApproval.includes('codex') && !codex
-      ? words('codexMissing', { command: boardStep(plans[selected.indexOf('codex')], 'codex', ['--codex-trust'], { placeholder: words('codexPath') }).text, codex: quote(words('codexPath')) }) + ' ' + words('codexRefused') : ''
+      ? words('codexMissing', { command: boardStep(plans[selected.indexOf('codex')], 'codex', ['--codex-trust'], { placeholder: words('codexPath') }).text, codex: quote(words('codexPath')) }) : ''
     // Keep file work and explicit host approvals separate: current files can still need trust.
     const will = [
       ...(sharedChanges.length ? [sharedLine] : []),
@@ -1237,7 +1234,7 @@ const main = () => {
       const hasTrustedHooks = agent === 'hermes' && (!hasAgentChanges || isRepair) && isTrusted(plan, agent)
       if (!hasAgentChanges && hasTrustedHooks) continue
       if (agent === 'codex' && !codex) {
-        if (!hasTrustedHooks) steps.push(words('codexMissing', { command: boardStep(plan, agent, ['--codex-trust'], { placeholder: words('codexPath') }).text, codex: quote(words('codexPath')) }) + ' ' + words('codexRefused'))
+        if (!hasTrustedHooks) steps.push(words('codexMissing', { command: boardStep(plan, agent, ['--codex-trust'], { placeholder: words('codexPath') }).text, codex: quote(words('codexPath')) }))
         continue
       }
       if (agent !== 'codex' && plan.capabilities.lifecycle === 'adapter-pending') {

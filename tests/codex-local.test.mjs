@@ -2136,6 +2136,9 @@ test('setup preserves malformed BOM-prefixed Codex hooks when it refuses install
 }))
 
 const setupAgent = (f, ...args) => observeSetupResult(() => spawnSync(process.execPath, [resolve('scripts/setup-agent.mjs'), '--home', f.home, '--codex-dir', join(f.home, '.codex'), '--grok-dir', join(f.home, '.grok'), '--hermes-dir', join(f.home, '.hermes'), ...args], { env: f.env, encoding: 'utf8', windowsHide: true, timeout: 30000 }))
+// A terminal setup answered yes (#2195): the one Codex setup starts runs after the yes, so the version line appears here, never in a preview.
+const setupAnswered = (f, ...args) => observeSetupResult(() => spawnSync(process.execPath, [resolve('scripts/setup-agent.mjs'), '--home', f.home, '--codex-dir', join(f.home, '.codex'), '--grok-dir', join(f.home, '.grok'), '--hermes-dir', join(f.home, '.hermes'), ...args], { env: { ...f.env, AGENT_BOARD_SETUP_TTY: '1' }, input: 'y\n', encoding: 'utf8', windowsHide: true, timeout: 30000 }))
+const saysAfterYes = (result, said) => result.stdout.split('\n').some(line => line.startsWith('Codex: ') && line.endsWith(said))
 
 const detectedSetupFixture = fn => fixture(f => {
   const bin = mkdtempSync(join(tmpdir(), 'setup commands-'))
@@ -6236,7 +6239,7 @@ test('the Codex trust preview names the config.toml it would change and changes 
   }
 }))
 
-test('a repeat setup preview after the hooks are trusted does not ask to trust them again', { skip: process.platform === 'win32' && 'setup finds Codex on the PATH only as a native .exe or an npm shim on Windows' }, () => fixture(f => {
+test('a repeat setup preview starts no Codex, so it keeps the trust step even after the hooks are trusted (#2195)', { skip: process.platform === 'win32' && 'setup finds Codex on the PATH only as a native .exe or an npm shim on Windows' }, () => fixture(f => {
   assert.equal(setupAgent(f, '--lang', 'en', '--agent', 'codex', '--apply').status, 0)
   const bin = join(f.home, 'bin')
   mkdirSync(bin, { recursive: true })
@@ -6247,9 +6250,9 @@ test('a repeat setup preview after the hooks are trusted does not ask to trust t
   const trusted = setupAgent(f, '--lang', 'en', '--agent', 'codex')
   assert.equal(trusted.status, 0, trusted.stderr)
   assert.match(trusted.stdout, /^Codex: already set up/m)
-  assert.doesNotMatch(trusted.stdout, /--codex-trust/)
+  // Trust is not known before a yes, and a preview is never one (#2195): the step stays, and the Codex on PATH is not started.
+  assert.match(trusted.stdout, /--codex-trust/)
   assert.doesNotMatch(trusted.stdout, /--serve/)
-  // Codex saying no keeps the step.
   writeFileSync(stateFile, JSON.stringify({ trusted: false }))
   const untrusted = setupAgent(f, '--lang', 'en', '--agent', 'codex')
   assert.equal(untrusted.status, 0, untrusted.stderr)
@@ -6325,14 +6328,16 @@ test('setup\'s Codex line names the version Codex gives against 0.169.0, and say
     f.save(executable, mockServerScript)
     writeFileSync(stateFile, JSON.stringify({ trusted: true }))
     for (const [lang, s] of [['en', EN], ['zh-TW', ZH_TW], ['zh-CN', ZH_CN]]) {
-      const preview = setupAgent(f, '--lang', lang, '--agent', 'codex', '--codex-bin', executable)
-      assert.equal(preview.status, 0, preview.stderr)
       const said = s.setupSummary[keys[version]].replaceAll('{version}', String(version)).replaceAll('{least}', '0.169.0')
       assert.ok(said.includes('0.169.0'), said)
-      // The line's status before the version differs by language: a board set up in English rewrites its files for another.
-      const line = preview.stdout.split('\n').find(one => one.startsWith('Codex: '))
-      assert.ok(line?.endsWith(`; ${said}`), `${lang} ${userAgent}: ${preview.stdout}`)
-      if (lang === 'en') assert.equal(line, `Codex: ${s.setupSummary.ready}; ${said}`)
+      // A preview starts no Codex (#2195), and this stand-in is no npm install whose package.json names the version: the
+      // line comes after the yes.
+      const preview = setupAgent(f, '--lang', lang, '--agent', 'codex', '--codex-bin', executable)
+      assert.equal(preview.status, 0, preview.stderr)
+      assert.ok(!preview.stdout.includes(said), `${lang} ${userAgent}: ${preview.stdout}`)
+      const answered = setupAnswered(f, '--lang', lang, '--agent', 'codex', '--codex-bin', executable)
+      assert.equal(answered.status, 0, answered.stderr)
+      assert.ok(saysAfterYes(answered, said), `${lang} ${userAgent}: ${answered.stdout}`)
     }
   }
 }))
@@ -6355,10 +6360,13 @@ test('the Codex doctor and setup keep the version Codex named when its hook chec
   assert.deepEqual([JSON.parse(json.stdout).hooksTrusted === true, JSON.parse(json.stdout).codexVersion], [false, '0.167.0'])
   const plain = f.command(['--codex-doctor', '--lang', 'en'], undefined, withBinOnPath)
   assert.ok(plain.stdout.split('\n').includes(old), plain.stdout)
+  const said = EN.setupSummary.codexOld.replaceAll('{version}', '0.167.0').replaceAll('{least}', '0.169.0')
   const preview = setupAgent(f, '--lang', 'en', '--agent', 'codex', '--codex-bin', join(bin, 'codex'))
   assert.equal(preview.status, 0, preview.stderr)
-  const said = EN.setupSummary.codexOld.replaceAll('{version}', '0.167.0').replaceAll('{least}', '0.169.0')
-  assert.ok(preview.stdout.split('\n').some(line => line.startsWith('Codex: ') && line.endsWith(`; ${said}`)), preview.stdout)
+  assert.ok(!preview.stdout.includes(said), 'a preview starts no Codex (#2195)')
+  const answered = setupAnswered(f, '--lang', 'en', '--agent', 'codex', '--codex-bin', join(bin, 'codex'))
+  assert.equal(answered.status, 0, answered.stderr)
+  assert.ok(saysAfterYes(answered, said), answered.stdout)
   // The version an apply prints is read without listing hooks, so the hook turned off does not hide it there either (Greptile on
   // PR #2043). The read is the one setup makes after an apply that read Codex back.
   const version = f.command(['--codex-version', '--agent', 'codex', '--codex-bin', join(bin, 'codex')])
@@ -6390,11 +6398,15 @@ test('the Codex doctor and setup name the running daemon\'s version, and tell an
     const saved = { ...f.env }
     Object.assign(f.env, env)
     try {
-      const preview = setupAgent(f, '--lang', 'en', '--agent', 'codex', '--codex-bin', executable)
-      assert.equal(preview.status, 0, preview.stderr)
       const said = daemon === '0.167.0' ? EN.setupSummary.codexRestart.replaceAll('{daemon}', '0.167.0').replaceAll('{version}', '0.172.0').replaceAll('{least}', '0.169.0')
         : EN.setupSummary.codexCurrent.replaceAll('{version}', '0.169.0').replaceAll('{least}', '0.169.0')
-      assert.ok(preview.stdout.split('\n').some(one => one.startsWith('Codex: ') && one.endsWith(`; ${said}`)), preview.stdout)
+      // Neither the program nor the daemon is reached before the yes (#2195), so the line comes after it.
+      const preview = setupAgent(f, '--lang', 'en', '--agent', 'codex', '--codex-bin', executable)
+      assert.equal(preview.status, 0, preview.stderr)
+      assert.ok(!preview.stdout.includes(said), preview.stdout)
+      const answered = setupAnswered(f, '--lang', 'en', '--agent', 'codex', '--codex-bin', executable)
+      assert.equal(answered.status, 0, answered.stderr)
+      assert.ok(saysAfterYes(answered, said), answered.stdout)
     } finally { for (const key of Object.keys(f.env)) delete f.env[key]; Object.assign(f.env, saved) }
   }
   // A daemon the probe cannot reach may still be an old one, so an updated program is not called current outright (codex_915).
@@ -6405,9 +6417,9 @@ test('the Codex doctor and setup name the running daemon\'s version, and tell an
     assert.ok(plain.stdout.split('\n').includes(s.localSummary.codexVersionCurrentUnread('0.172.0', '0.169.0')), `${lang}: ${plain.stdout}`)
     assert.ok(!plain.stdout.includes(s.localSummary.codexVersionCurrent('0.172.0', '0.169.0')), plain.stdout)
   }
-  const preview = setupAgent(f, '--lang', 'en', '--agent', 'codex', '--codex-bin', executable)
+  const answered = setupAnswered(f, '--lang', 'en', '--agent', 'codex', '--codex-bin', executable)
   const unread = EN.setupSummary.codexCurrentUnread.replaceAll('{version}', '0.172.0').replaceAll('{least}', '0.169.0')
-  assert.ok(preview.stdout.split('\n').some(one => one.startsWith('Codex: ') && one.endsWith(`; ${unread}`)), preview.stdout)
+  assert.ok(saysAfterYes(answered, unread), answered.stdout)
 }))
 
 // A first setup starts no Codex before the person's yes (#1806), so it names the version once it has applied (#2038, codex_912).
