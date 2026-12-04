@@ -1,5 +1,4 @@
 import { basename, dirname, join } from 'node:path'
-import { isDeepStrictEqual } from 'node:util'
 import { setupAgents, retiredAgents } from './setup-discovery.mjs'
 import { LOCAL_LOCK_STALE_MS, lockOwnerOf } from './local-lock'
 import { settingsPath } from '../hooks/history'
@@ -8,13 +7,16 @@ import { isTornLedger, questionsPath } from '../hooks/questions'
 import { answeredPath } from '../hooks/view'
 import type { Strings } from '../hooks/i18n'
 
-type Check = { check: string; status: 'ok' | 'finding' | 'unavailable'; code?: string; detail?: string; breaks?: string; fix?: string } & Record<string, unknown>
+type Check = { check: string; status: 'ok' | 'finding' | 'unavailable' | 'not-checked'; code?: string; detail?: string; breaks?: string; fix?: string } & Record<string, unknown>
 type Versions = { script: string; launcher?: string }
-type ReadTrust = (groups: Record<string, unknown>, deadline: number) => Promise<boolean | 'unknown'>
+type ReadTrust = (deadline: number) => Promise<boolean | 'unknown'>
+type Setup = { installed: boolean | null; hermesTrust?: boolean | 'unknown' }
 export type Context = {
   home: string; data: string; progress: string; claude: string; now: number; words: Strings
   fs: { read: (file: string) => string | null; mtime: (file: string) => number | null; list: (dir: string) => string[] }
   owner: (pid: number) => 'alive' | 'dead' | 'unknown'
+  connected: () => string[]
+  setup: (agent: string, connector: boolean) => Promise<Setup>
   trust: ReadTrust
   trustMs?: number
   server: () => Promise<{ state: 'absent' | 'gone' | 'running' | 'unknown'; version?: string }>
@@ -29,21 +31,22 @@ const versionNumber = (version: string): number => version.split('.').reduce((su
 const json = (text: string): unknown => JSON.parse(text.replace(/^\uFEFF/, ''))
 const object = (value: unknown): Record<string, unknown> | undefined => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
 const toTime = (value: string): string | undefined => Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : undefined
-const hookLine = /^(\S+) ([a-z][a-z-]*|unknown) (?:(?:[A-Za-z][A-Za-z_]*|unknown) (?=PENDING_DROPPED_))?((?:HOOK_|REPORTER_|GROK_|PENDING_DROPPED_)[A-Z_]{1,32}|INCOMPLETE_INPUT|CLEANUP_FAILED)(?: ([A-Z][A-Z_]{0,31}))?$/
+const hookLine = /^(\S+) ([a-z][a-z-]*) (?:[A-Za-z][\w-]* )??((?:HOOK_|REPORTER_|GROK_|PENDING_DROPPED_|INPUT_)[A-Z_]{1,32}|INCOMPLETE_INPUT|CLEANUP_FAILED|UNSUPPORTED_AGENT|BOARD_OLDER|ACK_CLAIM_UNSAVED)(?: ([A-Z][A-Z0-9_]{0,63}))?$/
+const hookWindowMs = 24 * 60 * 60 * 1000
 const reportSaveCodes = new Set(['LOCK_BUSY', 'LOCK_OWNERSHIP_LOST'])
 const progressName = '<board>/progress.md'
 const claudeRunFix = '0.26.0'
 const trustTimeoutMs = 1_500
 
-const readTrust = async (trust: ReadTrust, groups: Record<string, unknown>, trustMs = trustTimeoutMs): Promise<boolean | 'unknown'> => {
+const readTrust = async (trust: ReadTrust, trustMs = trustTimeoutMs): Promise<boolean | 'unknown' | 'unavailable'> => {
   let timer: ReturnType<typeof setTimeout> | undefined
   const deadline = performance.now() + trustMs
   try {
     return await Promise.race([
-      new Promise<'unknown'>(resolve => { timer = setTimeout(resolve, trustMs, 'unknown') }),
-      trust(groups, deadline),
+      new Promise<'unavailable'>(resolve => { timer = setTimeout(resolve, trustMs, 'unavailable') }),
+      trust(deadline),
     ])
-  } catch { return 'unknown' } finally { clearTimeout(timer) }
+  } catch { return 'unavailable' } finally { clearTimeout(timer) }
 }
 
 const age = (now: number, stamp: number): number => Math.max(0, Math.floor(now - stamp))
@@ -64,7 +67,7 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
   const checks: Check[] = []
   const group = async (check: keyof typeof d.checks, run: (add: (data: Record<string, unknown>, problem?: readonly [string, string], code?: string, detail?: string) => void) => void | Promise<void>) => {
     const add = (data: Record<string, unknown>, problem?: readonly [string, string], code?: string, detail?: string) => checks.push({
-      ...data, check, status: problem === undefined ? 'ok' : code === 'CHECK_UNAVAILABLE' ? 'unavailable' : 'finding',
+      ...data, check, status: code === 'NOT_CHECKED' ? 'not-checked' : problem === undefined ? 'ok' : code === 'CHECK_UNAVAILABLE' ? 'unavailable' : 'finding',
       ...(code === undefined ? {} : { code }), ...(detail === undefined ? {} : { detail }),
       ...(problem === undefined ? {} : { breaks: problem[0], fix: problem[1] }),
     })
@@ -87,8 +90,11 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
   })
 
   const errors = new Map<string, { agent: string; code: string; count: number; lastAt: string; saveCode?: string }>()
+  const isRecent = (at: string): boolean => age(c.now, Date.parse(at)) <= hookWindowMs
+  let isLogRead = false
   await group('hooks', add => {
     const log = fs.read(join(c.home, '.agent-board', 'hook-errors.log')) ?? ''
+    isLogRead = true
     for (const line of log.split(/\r?\n/)) {
       const match = hookLine.exec(line)
       if (!match?.[1] || !match[2] || !match[3] || !agents.includes(match[2]) && match[2] !== 'unknown') continue
@@ -100,11 +106,16 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
       const previous = errors.get(key)
       errors.set(key, { agent: match[2], code, count: (previous?.count ?? 0) + 1, lastAt: previous && previous.lastAt > at ? previous.lastAt : at, saveCode })
     }
-    for (const { agent, code, count, lastAt } of errors.values()) add({ agent, count, lastAt }, d.hooks, code, `${agent} ×${count} (${lastAt})`)
+    for (const { agent, code, count, lastAt } of errors.values()) {
+      const recent = isRecent(lastAt)
+      add({ agent, count, lastAt }, recent ? d.hooks : undefined, code, `${recent ? '' : `${code} `}${agent} ×${count} (${lastAt})`)
+    }
   })
   await group('saves', add => {
+    if (!isLogRead) { add({}, d.unavailable, 'CHECK_UNAVAILABLE'); return }
     for (const { agent, count, lastAt, saveCode } of errors.values()) if (saveCode !== undefined) {
-      add({ agent, count, lastAt, file: progressName }, d.saves, saveCode, `${progressName} (${agent} ×${count})`)
+      const recent = isRecent(lastAt)
+      add({ agent, count, lastAt, file: progressName }, recent ? d.saves : undefined, saveCode, `${recent ? '' : `${saveCode} `}${progressName} (${agent} ×${count}, ${lastAt})`)
     }
   })
 
@@ -114,45 +125,40 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
   const serverCheck = Promise.resolve().then(c.server).catch(() => ({ state: 'unknown' as const, version: undefined }))
   let plugin: string | undefined
   await group('setup', async add => {
-    const registry = fs.read(join(c.claude, 'plugins', 'installed_plugins.json'))
-    const entries = registry === null ? undefined : object(object(json(registry))?.plugins)?.['agent-board@agent-board']
-    const lastHookRun = 'not checked yet (#1823)'
-    const installs = Array.isArray(entries) ? entries : entries === undefined ? [] : [entries]
-    plugin = installs.map(entry => versionOf(object(entry)?.version)).filter((value): value is string => value !== undefined)
-      .sort((a, b) => versionNumber(b) - versionNumber(a))[0]
-    for (const agent of agents) {
+    const lastHookRun = d.lastHookRun
+    try {
+      const registry = fs.read(join(c.claude, 'plugins', 'installed_plugins.json'))
+      const entries = registry === null ? undefined : object(object(json(registry))?.plugins)?.['agent-board@agent-board']
+      const installs = Array.isArray(entries) ? entries : entries === undefined ? [] : [entries]
+      plugin = installs.map(entry => versionOf(object(entry)?.version)).filter((value): value is string => value !== undefined)
+        .sort((a, b) => versionNumber(b) - versionNumber(a))[0]
+      if (installs.length > 0) add({ agent: 'claude', lastHookRun }, undefined, 'NOT_CHECKED', `claude (${lastHookRun})`)
+    } catch { add({ agent: 'claude' }, d.unavailable, 'CHECK_UNAVAILABLE') }
+    let connected: string[] = []
+    try { connected = c.connected() } catch { add({}, d.unavailable, 'CHECK_UNAVAILABLE') }
+    for (const agent of [...setupAgents, ...retiredAgents]) {
       try {
         const text = fs.read(join(c.data, `install-${agent}.json`))
-        if (text === null && !(agent === 'claude' && installs.length > 0)) continue
-        const record = text === null ? undefined : object(json(text))
-        const valid = text === null || object(record?.files) !== undefined
-        if (!valid) throw new Error()
-        const groups = object(record?.groups) ?? {}
-        if (typeof record?.config === 'string' && record.config !== '' && Object.keys(groups).length > 0) {
-          const config = fs.read(record.config)
-          const hooks = config !== null && /\.json$/i.test(record.config) ? object(object(json(config))?.hooks) ?? {} : undefined
-          if (config === null || config.trim() === '' || hooks !== undefined && Object.entries(groups).some(([event, expected]) => {
-            const entries = hooks[event]
-            return !Array.isArray(entries) || !entries.some(entry => isDeepStrictEqual(entry, expected))
-          })) {
-            add({ agent, lastHookRun }, d.missing, 'HOOKS_MISSING', agent)
-            continue
-          }
-        }
-        const trust = agent === 'codex' ? await readTrust(c.trust, groups, c.trustMs) : undefined
-        const state = trust === true ? 'trusted' : trust === false ? 'untrusted' : trust
-        const detail = `${agent} (${lastHookRun})${state === undefined ? '' : `, ${d.owners[state]}`}`
-        const data = { agent, lastHookRun, installed: true, ...(state === undefined ? {} : { trust: state }) }
-        if (state === 'unknown') add(data, d.trust, 'CHECK_UNAVAILABLE', detail)
-        else if (state === 'untrusted') add(data, d.trust, 'HOOKS_UNTRUSTED', detail)
+        if (text === null && !connected.includes(agent)) continue
+        if (text !== null && object(object(json(text))?.files) === undefined) throw new Error()
+        const { installed, hermesTrust } = await c.setup(agent, text === null)
+        const trust = agent === 'codex' && installed ? await readTrust(c.trust, c.trustMs) : hermesTrust
+        const state = trust === true ? 'trusted' : trust === false ? 'untrusted' : trust === 'unavailable' ? 'unknown' : trust
+        const detail = `${agent} (${lastHookRun})${state === undefined ? '' : `, ${state === 'unknown' ? d.notChecked : d.owners[state]}`}`
+        const data = { agent, lastHookRun, installed, ...(state === undefined ? {} : { trust: state }) }
+        if (installed === false) add(data, d.setup, 'SETUP_INCOMPLETE', detail)
+        else if (trust === 'unavailable') add(data, d.unavailable, 'CHECK_UNAVAILABLE', detail)
+        else if (state === 'unknown' || installed === null) add(data, undefined, 'NOT_CHECKED', installed === null ? `${detail}, ${d.notChecked}` : detail)
+        else if (state === 'untrusted') add(data, agent === 'hermes' ? d.hermesTrust : d.trust, 'HOOKS_UNTRUSTED', detail)
         else add(data, undefined, undefined, detail)
       } catch {
-        add({ agent, lastHookRun, ...(agent === 'codex' ? { trust: 'unknown' } : {}) }, d.unavailable, 'CHECK_UNAVAILABLE', `${agent} (${lastHookRun})${agent === 'codex' ? `, ${d.owners.unknown}` : ''}`)
+        add({ agent, lastHookRun, ...(agent === 'codex' ? { trust: 'unknown' } : {}) }, d.unavailable, 'CHECK_UNAVAILABLE', `${agent} (${d.notChecked})`)
       }
     }
   })
   await group('claude', add => {
-    if (plugin !== undefined && versionNumber(plugin) >= versionNumber(claudeRunFix)) return
+    if (plugin === undefined) { add({}, undefined, 'NOT_CHECKED', d.notChecked); return }
+    if (versionNumber(plugin) >= versionNumber(claudeRunFix)) return
     const text = readProgress()
     if (!text?.includes('origin=run')) return
     const count = readable(text.split('\n')).filter(line => line !== null && /^\s*<!-- auto\s/.test(line) && /\bagent=claude\b/.test(line) && /\borigin=run\b/.test(line) && !/\bparent=/.test(line) && !/\bstate=(ended|done)\b/.test(line)).length
@@ -208,7 +214,7 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
     const installed = versionOf(c.versions.script)
     const server = versionOf(version)
     const versions = { plugin: plugin ?? null, script: installed ?? null, launcher: versionOf(c.versions.launcher) ?? null, server: server ?? null }
-    const detail = Object.entries(versions).map(([name, value]) => `${name} ${value ?? '—'}`).join(', ')
+    const detail = (Object.keys(versions) as (keyof typeof versions)[]).map(name => `${d.versions[name]} ${versions[name] ?? '—'}`).join(', ')
     if (state === 'gone') add(versions, d.address, 'STALE_ADDRESS', detail)
     else if (state === 'unknown' || state === 'running' && server === undefined) add(versions, d.unavailable, 'CHECK_UNAVAILABLE', detail)
     else if (server !== undefined && installed !== undefined && versionNumber(server) < versionNumber(installed)) add(versions, d.server, 'SERVER_OLDER', detail)
@@ -221,9 +227,9 @@ export const doctorOutput = (checks: Check[], s: Strings, isJson: boolean): { te
   const status = checks.some(check => check.status === 'unavailable') ? 2 : checks.some(check => check.status === 'finding') ? 1 : 0
   const text = isJson ? JSON.stringify({ checks }) : Object.entries(s.doctor.checks).map(([key, label]) => {
     const group = checks.filter(check => check.check === key)
-    const problems = group.filter(check => check.status !== 'ok')
-    const details = group.filter(check => check.status === 'ok' && check.detail).map(check => check.detail).join(', ')
-    if (problems.length === 0) return `OK ${label}${details ? ` (${details})` : ''}`
+    const problems = group.filter(check => check.status === 'finding' || check.status === 'unavailable')
+    const details = group.filter(check => check.status === 'ok' || check.status === 'not-checked').map(check => check.detail).filter(Boolean).join(', ')
+    if (problems.length === 0) return `${group.some(check => check.status === 'not-checked') ? '' : 'OK '}${label}${details ? ` (${details})` : ''}`
     const names = problems.map(check => `${check.code}${check.detail ? ` ${check.detail}` : ''}`).join(', ')
     return `${label} ${names}${details ? ` (${details})` : ''} — ${[...new Set(problems.map(check => check.breaks))].join(', ')} — ${[...new Set(problems.map(check => check.fix))].join(', ')}`
   }).join('\n')
