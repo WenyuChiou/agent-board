@@ -2814,6 +2814,46 @@ test('a tab of a replaced board server stays open', async () => {
   assert.ok(dom.node('main').textContent.includes(EN.serveMoved), dom.node('main').textContent)
 })
 
+test('a late poll from a page that left is told it was superseded, and a newer page keeps its place and secret', async () => {
+  const board = await startBoard()
+  const left = await openPage(board, { pageId: 'p-left' })
+  assert.equal((await board.call('/api/page-gone', {}, { origin: board.origin, 'x-board-page': 'p-left' })).status, 200)
+  // Its late poll: told it was superseded, so a page restored under that id closes rather than takes the board.
+  assert.deepEqual((await board.call('/api/board', undefined, left.headers)).body, { moved: true, superseded: true })
+  const newer = await openPage(board, { pageId: 'p-after-left' })
+  assert.deepEqual((await board.call('/api/board', undefined, left.headers)).body, { moved: true, superseded: true })
+  assert.equal((await board.call('/api/board', undefined, newer.headers)).body.moved, undefined)
+  assert.equal((await newer.press(NO_SUCH_CARD, 'allow', { confirmed: true })).status, 409)
+})
+
+test('a page this board never saw, holding an unknown secret, is told it was superseded and leaves the keyed page in place', async () => {
+  const board = await startBoard()
+  const keyed = await openPage(board, { pageId: 'p-keyed' })
+  const stranger = { ...plainPage(board, 'p-never-seen'), 'x-board-approve': 'synthetic-unknown-secret-0000000000' }
+  assert.deepEqual((await board.call('/api/board', undefined, stranger)).body, { moved: true, superseded: true })
+  assert.equal((await board.call('/api/board', undefined, keyed.headers)).body.moved, undefined)
+  assert.equal((await keyed.press(NO_SUCH_CARD, 'allow', { confirmed: true })).status, 409)
+})
+
+test('a tab of a replaced server stays open while a tab another page took over closes itself', async () => {
+  const board = await startBoard()
+  assert.equal((await board.call('/api/board', undefined, plainPage(board, 'p-taken-over'))).status, 200)
+  assert.equal((await board.call('/api/board', undefined, plainPage(board, 'p-current'))).status, 200)
+  // The older tab, taken over by a newer one on the same board, closes itself.
+  const superseded = (await board.call('/api/board', undefined, plainPage(board, 'p-taken-over'))).body
+  const taken = await approvalPageDom({ html: servePage(EN, 'synthetic', false), boardAnswer: () => superseded })
+  await taken.redraw(undefined)
+  assert.equal(taken.closes(), 1)
+  // Then a newer build replaces this server: the current tab is told the board moved, and stays.
+  assert.equal((await board.call('/api/close', { moved: true })).status, 200)
+  const replaced = (await board.call('/api/board', undefined, plainPage(board, 'p-current'))).body
+  assert.deepEqual(replaced, { moved: true })
+  const stays = await approvalPageDom({ html: servePage(EN, 'synthetic', false), boardAnswer: () => replaced })
+  await stays.redraw(undefined)
+  assert.equal(stays.closes(), 0)
+  assert.ok(stays.node('main').textContent.includes(EN.serveMoved), stays.node('main').textContent)
+})
+
 // The board's clock moved ahead, as across a computer's sleep: the forget pass and the secrets read Date.now, and
 // this in-process board shares it, so the 5-minute forget window needs no wait and no test option (#2141).
 const withClockAhead = async body => {

@@ -429,6 +429,32 @@ test('a board that could not read its own digest is replaced like any other buil
   }
 })
 
+test('an empty board digest is kept by a command that cannot read its own and replaced by one that can', { timeout: 60_000 }, async () => {
+  const board = createBoardFixture()
+  const urls = []
+  try {
+    const when = new Date('2026-11-26T10:00:00Z')
+    const readable = board.writeCopy('empty-readable.mjs', { path: board.boardPath, lang: 'en' }, BOARD_SCRIPT, when)
+    const blind = board.writeCopy('empty-blind.mjs', { path: board.boardPath, lang: 'en' }, unreadableScript(), when)
+    const first = await board.pageOf(await board.serve(blind, ['--quiet-board']))
+    urls.push(first)
+    assert.equal((await board.pingOf(first)).built, '')
+    const firstPid = board.recordOf().pid
+    // Two empty digests are no match, yet the command that cannot read its own keeps the board and says why.
+    const kept = await board.serve(blind, ['--quiet-board'])
+    assert.equal(await board.pageOf(kept), first)
+    assert.equal(board.recordOf().pid, firstPid)
+    assert.ok(kept.stdout.includes(EN.serveKeptUnreadable), kept.stdout)
+    // A command that reads its own digest replaces the board, as one of another build.
+    const second = await board.pageOf(await board.serve(readable, ['--quiet-board']))
+    urls.push(second)
+    assert.notEqual(second, first)
+    assert.match((await board.pingOf(second)).built, /^[0-9a-f]{64}$/)
+  } finally {
+    await board.end(urls)
+  }
+})
+
 test('stop still stops the board when the script digest cannot be read', { timeout: 60_000 }, async () => {
   const board = createBoardFixture()
   const urls = []
