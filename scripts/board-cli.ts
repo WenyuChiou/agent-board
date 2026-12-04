@@ -3422,8 +3422,11 @@ const openPage = async (): Promise<{ note: string; isOpen: boolean }> => {
 const openPageSurface = async (): Promise<void> => {
   sayOpening()
   const opened = await openBoard(mayLaunchHere())
-  // A kept board is said so on every way in, as --serve does: a window or a link then shows that board, not this copy's.
+  // A window on a kept page shows that page, not this copy's: say so, as --serve does. A run that cannot read its own
+  // script says so on every way in (#2141, row 31); a board reused without its address record (#1304) is not called
+  // kept on a link, as before.
   const kept = opened.kind !== 'refused' && opened.server.isKept ? `${keptNote()}\n` : ''
+  const keptOnLink = built() === '' ? kept : ''
   if (opened.kind === 'refused') {
     process.exitCode = 1
     process.stdout.write(`${opened.note}\n`)
@@ -3432,9 +3435,9 @@ const openPageSurface = async (): Promise<void> => {
   } else if (isSshHere()) {
     // Over SSH the address is on the remote computer: how to forward its port comes first, so the
     // address stays the last line an agent shows (#1283).
-    process.stdout.write(`${kept}${sshHintOf(opened.url)}\n${opened.url}\n`)
+    process.stdout.write(`${keptOnLink}${sshHintOf(opened.url)}\n${opened.url}\n`)
   } else {
-    process.stdout.write(`${kept}${linkNote(opened.url, opened.hint)}\n`)
+    process.stdout.write(`${keptOnLink}${linkNote(opened.url, opened.hint)}\n`)
   }
   // `--lan` without `--serve`: the phone's address follows, whatever happened here (#868), unless
   // the board said busy.
