@@ -301,6 +301,8 @@ test('a changed hook, a changed Codex, a missing record or an unreadable config.
   asksCodex(s, 'a trusted_hash that differs')
   writeFileSync(s.toml, toml.replace(/^enabled = .*$/m, '').replace(/(trusted_hash = .*)/, '$1\nenabled = false'))
   asksCodex(s, 'a hook turned off')
+  writeFileSync(s.toml, toml.replace(/(trusted_hash = .*)/, '$1\n"enabled" = false'))
+  asksCodex(s, 'a hook turned off with a quoted key')
   rmSync(s.toml)
   mkdirSync(s.toml)
   asksCodex(s, 'a config.toml that cannot be read')
@@ -310,6 +312,8 @@ test('a changed hook, a changed Codex, a missing record or an unreadable config.
   delete owned.codexTrust
   writeFileSync(join(s.data, 'install-codex.json'), `${JSON.stringify(owned, null, 2)}\n`)
   asksCodex(s, 'no record')
+  writeFileSync(join(s.data, 'install-codex.json'), `${JSON.stringify({ ...owned, codexTrust: 'invalid' }, null, 2)}\n`)
+  asksCodex(s, 'a record of another shape')
   writeFileSync(join(s.data, 'install-codex.json'), record)
   // Another tool's hook beside the board's: setup keeps it, and Codex hashes what it reads anew.
   const other = JSON.parse(hooks)

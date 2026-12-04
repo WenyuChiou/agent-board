@@ -107,12 +107,14 @@ export const codexHookStates = (text: string): Map<string, { hash?: string; enab
       states.set(key, current)
       continue
     }
-    if (current === undefined) continue
+    if (current === undefined || trimmed === '' || trimmed.startsWith('#')) continue
     const hashLine = /^trusted_hash\s*=\s*(?:"([^"\\]*)"|'([^']*)')\s*(?:#.*)?$/.exec(trimmed)
-    // A key set twice is no TOML Codex reads: the hash then matches nothing, and the hook turns off.
-    if (hashLine !== null) current.hash = current.hash === undefined ? hashLine[1] ?? hashLine[2] : ''
     const enabledLine = /^enabled\s*=\s*(true|false)\s*(?:#.*)?$/.exec(trimmed)
-    if (enabledLine !== null) current.enabled = current.enabled === undefined && enabledLine[1] === 'true'
+    // A key set twice is no TOML Codex reads, and any other line (a quoted key, another field) is one this reader does not
+    // understand: either way the hash then matches nothing, and the hook reads as unknown.
+    if (hashLine !== null && current.hash === undefined) current.hash = hashLine[1] ?? hashLine[2]
+    else if (enabledLine !== null && current.enabled === undefined) current.enabled = enabledLine[1] === 'true'
+    else current.hash = ''
   }
   return states
 }
@@ -2471,7 +2473,9 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   const previewTrust = agent !== 'codex' || remove || isUpdate || mode !== '--codex-setup' ? undefined
     : recordedTrust() === true && !changes.some(change => change.file === nativeConfig) ? 'kept' : 'unknown'
   // The Codex the last yes asked, which setup takes after --codex-bin and before PATH (#2212).
-  const codexRecorded = agent === 'codex' && !remove && typeof object(loaded.codexTrust ?? {}).codex === 'string' && isAbsolute(object(loaded.codexTrust).codex as string) ? object(loaded.codexTrust).codex as string : undefined
+  // A record of another shape names no Codex: it only makes the trust unknown (recordedTrust), never stops setup.
+  const trustRecord = loaded.codexTrust !== null && typeof loaded.codexTrust === 'object' && !Array.isArray(loaded.codexTrust) ? loaded.codexTrust as Json : {}
+  const codexRecorded = agent === 'codex' && !remove && typeof trustRecord.codex === 'string' && isAbsolute(trustRecord.codex) ? trustRecord.codex : undefined
   const plan = {
     mode: remove ? 'remove' : 'install', agent, progress, data: root, changes, conflicts, ...(update === undefined ? {} : { update }),
     ...(previewTrust === undefined ? {} : { previewTrust }), ...(codexRecorded === undefined ? {} : { codexRecorded }),
