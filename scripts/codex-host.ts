@@ -294,12 +294,12 @@ export const readCodexVersion = async (executable: string, codexHome?: string): 
   } catch { return undefined } finally { control?.close() }
 }
 
-export const trustCodex = async (executable: string, config: string, groups: Record<string, unknown>, apply: boolean) => {
+export const trustCodex = async (executable: string, config: string, groups: Record<string, unknown>, apply: boolean, deadline?: number) => {
   const before = readFileSync(config, 'utf8')
   const expected = Object.entries(groups).map(([event, group]) => ({ event: event[0]!.toLowerCase() + event.slice(1), command: (group as { hooks: { command: string }[] }).hooks[0]!.command }))
   // Trust is written only for all seven; a read may cover fewer, the groups an update finds still installed (#1314).
   if (apply ? expected.length !== 7 : expected.length === 0 || expected.length > 7) throw new Error('SEVEN_OWNED_HOOKS_REQUIRED')
-  const control = client(executable, undefined, undefined, undefined, dirname(resolve(config)))
+  const control = client(executable, undefined, deadline, undefined, dirname(resolve(config)))
   // The version this Codex names, or null: the receiver delivers only from MIN_DAEMON_VERSION on (#2038). Undefined until it answers.
   let codexVersion: string | null | undefined
   try {

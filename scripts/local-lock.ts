@@ -15,6 +15,7 @@ export type ProcessStart = number | 'inaccessible' | null
 // Reused process IDs after a crash or reboot start at a different epoch time than the lock owner (#1089).
 const START_DRIFT_MS = 3000
 const FRESH_OWNER_MS = 5000
+export const LOCAL_LOCK_STALE_MS = 30_000
 
 const isBusy = (error: unknown): boolean => {
   const code = (error as { code?: string }).code
@@ -217,6 +218,17 @@ const recordOf = (text: string): OwnerRecord | null => {
   } catch { return null }
 }
 
+const isLockPid = (pid: unknown): pid is number => typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0 && pid <= MAX_PID
+const isOwnerRecord = (owner: OwnerRecord | null): owner is { version: 1; pid: number; started?: number; token: string } =>
+  owner !== null && owner.version === 1 && isLockPid(owner.pid)
+  && (owner.started === undefined || typeof owner.started === 'number' && Number.isSafeInteger(owner.started) && owner.started > 0)
+  && typeof owner.token === 'string' && /^[a-f0-9]{32}$/.test(owner.token)
+
+export const lockOwnerOf = (text: string): { pid?: number; isReadable: boolean } => {
+  const record = recordOf(text)
+  return { ...(isLockPid(record?.pid) ? { pid: record.pid } : {}), isReadable: isOwnerRecord(record) }
+}
+
 // A writer fills in its record a moment after it creates the lock, so a record this version cannot read, kept
 // past the stale bound (and never under FRESH_OWNER_MS, so a writer between its create and its write keeps it),
 // was left by a writer that died first: kept, it would block every writer for good (#2134). One that still
@@ -224,7 +236,7 @@ const recordOf = (text: string): OwnerRecord | null => {
 const isDeadUnreadable = (owner: OwnerRecord | null, mtimeMs: number, staleMs: number): boolean => {
   if (Date.now() - mtimeMs < Math.max(staleMs, FRESH_OWNER_MS)) return false
   const pid = owner?.pid
-  if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0 || pid > MAX_PID) return true
+  if (!isLockPid(pid)) return true
   try { process.kill(pid, 0) } catch (error) {
     const code = (error as { code?: string }).code
     return code === 'ESRCH' || code === 'EPERM'
@@ -240,17 +252,7 @@ const isDeadOwner = (
   timeoutMs: number,
 ): boolean => {
   const owner = recordOf(text)
-  if (
-    owner === null ||
-    owner.version !== 1 ||
-    typeof owner.pid !== 'number' ||
-    !Number.isSafeInteger(owner.pid) ||
-    owner.pid <= 0 ||
-    owner.pid > MAX_PID ||
-    (owner.started !== undefined && (typeof owner.started !== 'number' || !Number.isSafeInteger(owner.started) || owner.started <= 0)) ||
-    typeof owner.token !== 'string' ||
-    !/^[a-f0-9]{32}$/.test(owner.token)
-  ) return isDeadUnreadable(owner, mtimeMs, staleMs)
+  if (!isOwnerRecord(owner)) return isDeadUnreadable(owner, mtimeMs, staleMs)
   try {
     try { process.kill(owner.pid, 0) } catch (error) {
       const code = (error as { code?: string }).code
@@ -324,7 +326,7 @@ const recover = (file: string, staleMs: number, startedCache: Map<number, Proces
 // asynchronous engine writes would let a paused owner write after replacement.
 export const withLocalLock = <T>(file: string, action: () => T & Synchronous<T>, bounds: Bounds = {}): T => {
   const waitMs = bounds.waitMs ?? 2000
-  const staleMs = bounds.staleMs ?? 30000
+  const staleMs = bounds.staleMs ?? LOCAL_LOCK_STALE_MS
   if (!Number.isFinite(waitMs) || waitMs < 0 || !Number.isFinite(staleMs) || staleMs < 0) throw new Error('INVALID_LOCK_BOUNDS')
   mkdirSync(dirname(file), { recursive: true })
   const started = performance.now()

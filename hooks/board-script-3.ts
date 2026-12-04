@@ -2911,7 +2911,7 @@ export const LINES = [
 "import { appendFileSync as fsAppendFileSync, chmodSync as chmodSync3, closeSync as closeSync14, existsSync as existsSync13, fsyncSync as fsyncSync3, linkSync as fsLinkSync, lstatSync as lstatSync12, mkdirSync as fsMkdirSync, openSync as fsOpenSync, readdirSync as readdirSync11, readFileSync as readFileSync21, readSync as readSync9, renameSync as fsRenameSync, rmdirSync as rmdirSync6, statSync as statSync14, unlinkSync as fsUnlinkSync, writeFileSync as fsWriteFileSync } from \"node:fs\";",
 "import { createHash as createHash9, randomBytes as randomBytes10, randomUUID as randomUUID2 } from \"node:crypto\";",
 "import { homedir as homedir7, tmpdir as tmpdir2 } from \"node:os\";",
-"import { basename as basename10, dirname as dirname14, isAbsolute as isAbsolute15, join as join27, resolve as resolve19 } from \"node:path\";",
+"import { basename as basename11, dirname as dirname15, isAbsolute as isAbsolute15, join as join28, resolve as resolve19 } from \"node:path\";",
 "",
 "// hooks/history.ts",
 "var HISTORY_DAYS = 7;",
