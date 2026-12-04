@@ -3343,8 +3343,8 @@ const bringForward = async (address: string): Promise<void> => {
   await new Promise<void>(done => {
     try {
       const child = standIn
-        ? spawn(process.execPath, [standIn, shown], { stdio: 'ignore', windowsHide: true })
-        : spawn(system32('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(frontWindowScript(shown, FRONT_WAIT_MS), 'utf16le').toString('base64')], { stdio: 'ignore', windowsHide: true })
+        ? spawn(process.execPath, [standIn, shown], { stdio: 'ignore', windowsHide: true }) // start-ok: a test process's stand-in, by the running Node (#2141)
+        : spawn(system32('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(frontWindowScript(shown, FRONT_WAIT_MS), 'utf16le').toString('base64')], { stdio: 'ignore', windowsHide: true }) // start-ok: board-server helper (#2214 changes how it is started)
       // A run that finds no window, fails or is stopped at the limit leaves the link as the way in.
       watchStartLaunch(child, () => done(), { timers: realTimers, limitMs })
     } catch {
