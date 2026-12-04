@@ -13,7 +13,7 @@ import { homedir, networkInterfaces } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { deliveryTargets } from '../hooks/hook-messages'
 import { placeOf } from '../hooks/board-dock'
-import type { Rect } from '../hooks/board-dock'
+import type { LaunchResult, Rect } from '../hooks/board-dock'
 import { boardItems } from '../hooks/board'
 import type { BoardAction, PendingTurn } from '../hooks/board'
 import type { Strings } from '../hooks/i18n'
@@ -114,7 +114,8 @@ export type ServeOptions = {
   // says whether a window opened. Absent: the board script opens the page itself, and that page
   // cannot answer approvals. `null`: this board opens no window where it runs (over SSH, a test's
   // board) and tried nothing. A rejection counts as tried, so the caller does not try again.
-  open?: (url: string, asApp: boolean) => Promise<boolean | null>
+  // true and false are 'started' and 'failed', as older stand-ins send them.
+  open?: (url: string, asApp: boolean) => Promise<LaunchResult | boolean | null>
   // A journal line for an approval answered on the board: its hash and first words only.
   journal?: (entry: { project: string; task: string; step: string }) => void
   // The tests' shorter waits; the board uses APPROVAL_DRAW_MS, APPROVAL_PRESS_MS, APPROVAL_SECRET_MS,
@@ -1263,7 +1264,10 @@ export const startServer = (o: ServeOptions): void => {
         let isRedeemed = false
         const redeemed = new Promise<void>(done => redeemWaiters.set(openCode, () => { isRedeemed = true; done() }))
         const tried = await o.open(`http://127.0.0.1:${port}/open/${openCode}${key === '' ? '' : `#k=${key}`}`, body.asApp === true).catch(() => false)
-        const isOpen = tried === true
+        // An 'unknown' launch may still bring a window: like 'started', its link and key are kept
+        // until the window loads them or they expire (OPEN_LINK_MS, APPROVAL_KEY_MS), and the caller
+        // launches no second window (#2141).
+        const isOpen = tried === true || tried === 'started' || tried === 'unknown'
         // A launcher that said yes is no proof of a window: a caller that asks (`waitRedeem`) hears
         // "opened" only when this window loaded its page, and prints a link otherwise. One that does
         // not ask gets the answer at once.

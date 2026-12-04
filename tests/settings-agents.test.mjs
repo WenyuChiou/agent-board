@@ -77,13 +77,15 @@ syntheticSync()
 ` : ''
   writeFileSync(script, `globalThis.AGENT_BOARD = ${JSON.stringify({ path: progress, codexRoot: data, lang: 'en' })}\n${lanPrelude}${BOARD_SCRIPT}`)
   const common = ['--home', home, '--data-dir', data, '--progress-file', progress, '--lang', 'en', '--json']
+  // Started from the home folder, as a person's own start is: no folder above it is refused, so a runner whose temporary folder
+  // lies beside the checkout cannot make the synthetic installs look like a project's.
   const command = (file, args) => {
-    const result = spawnSync(process.execPath, [file, ...args], { env, encoding: 'utf8', windowsHide: true, timeout: 20_000 })
+    const result = spawnSync(process.execPath, [file, ...args], { cwd: home, env, encoding: 'utf8', windowsHide: true, timeout: 20_000 })
     assert.equal(result.status, 0, result.stderr || String(result.error))
     return JSON.parse(result.stdout)
   }
   const start = async (...args) => {
-    const child = spawn(process.execPath, [script, '--serve-child', ...args], { env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+    const child = spawn(process.execPath, [script, '--serve-child', ...args], { cwd: home, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
     let stderr = ''
     child.stderr.setEncoding('utf8')
     child.stderr.on('data', chunk => { stderr += chunk })
@@ -128,8 +130,14 @@ const nativeCodex = f => {
   writeFileSync(executable, 'synthetic executable')
   const prelude = `import syntheticChild from 'node:child_process'
 import { syncBuiltinESMExports as syncSyntheticChild } from 'node:module'
+import { realpathSync as syntheticReal } from 'node:fs'
 const spawnSyntheticChild = syntheticChild.spawn
-syntheticChild.spawn = (file, args, options) => file === ${JSON.stringify(executable)}
+// The board starts the real file (links and 8.3 short names resolved), so the stand-in is matched by its real path too.
+const isSyntheticExecutable = file => {
+  if (file === ${JSON.stringify(executable)}) return true
+  try { return typeof file === 'string' && syntheticReal.native(file) === syntheticReal.native(${JSON.stringify(executable)}) } catch { return false }
+}
+syntheticChild.spawn = (file, args, options) => isSyntheticExecutable(file)
   ? spawnSyntheticChild(process.execPath, [${JSON.stringify(standIn)}, ...args], options)
   : spawnSyntheticChild(file, args, options)
 syncSyntheticChild()

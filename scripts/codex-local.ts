@@ -1,4 +1,3 @@
-import { spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { chmodSync, closeSync, constants, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, readSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -7,7 +6,8 @@ import { performance } from 'node:perf_hooks'
 import { pathToFileURL } from 'node:url'
 import { deflateRawSync, inflateRawSync } from 'node:zlib'
 import { installCommand, installContext } from './setup-command.mjs'
-import { findOnPath, isNewer, newestUse } from './setup-discovery.mjs'
+import { findProgram, permitStarts, startProgramSync, useDataFolder } from './child-start.mjs'
+import { isNewer, newestUse } from './setup-discovery.mjs'
 import { blockClaimOf, blockHostOf, boardConfirmedReport, claimText, cleanAntigravityIdentity, codexClaimOf, codexEvent, codexEvents, codexReport, dropCodexBlock, folderProject, isLifecycleStep, limitReport, localAgentLifecycleStep, planReport, hookParentClaim, putCodexBlock, questionSteps, resolveAntigravityIdentity, seenClaimOf, sessionTitle, validateCodexReport } from '../hooks/codex'
 import type { AntigravityIdentity, CodexReport } from '../hooks/codex'
 import { hermesHome } from '../hooks/hermes-home'
@@ -507,6 +507,8 @@ const codexVersionLines = (result: Pick<LocalPlan, 'codexVersion' | 'daemonVersi
   // A current program in front of a daemon the probe could not reach is not called current outright: an older daemon may still run.
   return codexVersion === undefined ? [] : [isCodexCurrent(codexVersion) ? words.codexVersionCurrentUnread(codexVersion, CODEX_LEAST_VERSION) : codexVersionLine(codexVersion, words)]
 }
+// The Codex the person named, else the one found on PATH or, on Windows, in %LOCALAPPDATA% (never one in the folder setup was started in).
+const codexProgram = (named?: string): string | undefined => findProgram('codex', { named, searches: [[discoverCodexBinary, process.env, process.platform, process.arch]] })
 // Asks the running daemon for its version through the Codex program at `executable`, as the receiver connects (#2038). npm's
 // codex.cmd or codex.ps1 goes through its checked launcher, as the trust read does; CODEX_HOME is the home that read used.
 const daemonVersionThrough = async (executable: string | undefined, codexHome: string): Promise<string | null | undefined> => {
@@ -633,6 +635,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   args = args.map(arg => arg === '--report' ? '--codex-report' : arg === '--remove' ? '--codex-remove' : arg)
   const mode = ['--recover-hooks', '--codex-setup', '--codex-doctor', '--codex-version', '--codex-remove', '--codex-trust', '--hermes-trust', '--codex-report', '--codex-event', '--agent-status', '--plan-event', '--mailbox'].find(one => args.includes(one))
   if (!mode) return false
+  // A start of Codex waits for the person's yes: the trust, version and doctor reads and an apply are what setup runs after it.
+  if (mode === '--codex-trust' || mode === '--codex-version' || mode === '--codex-doctor' || args.includes('--read-trust') || args.includes('--apply')) permitStarts()
   const flag = (name: string): string | undefined => {
     const index = args.indexOf(name)
     if (index < 0) return undefined
@@ -657,6 +661,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   }
   const home = resolve(flag('--home') ?? homedir())
   const root = resolve(flag('--data-dir') ?? baked?.codexRoot ?? join(home, '.agent-board'))
+  useDataFolder(root)
   const before = new Map<string, Snap>()
   const initial = (file: string): string | null => {
     if (!before.has(file)) before.set(file, take(file))
@@ -821,7 +826,10 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   const activeConnection = connection?.disabled === false ? connection : undefined
   const connectorProgress = activeConnection === undefined ? undefined : activeConnection.connectedProgress ?? join(process.env.CLAUDE_CONFIG_DIR || join(home, '.claude'), 'progress.md')
   const storedProgress = loaded.progress ?? otherManifests.find(one => typeof one.progress === 'string')?.progress ?? connectorProgress
-  const progress = localProgressPath(flag('--progress-file'), mode === '--codex-setup' ? join(root, 'progress.md') : boardPath, storedProgress)
+  // An update stays on the board the install was made for, as it stays in the folder it was made in (#1314, #1785): the
+  // record's board comes before CLAUDE_PROGRESS_FILE, and only --progress-file on the call moves it.
+  const isRecordedBoard = mode === '--codex-setup' && args.includes('--update') && flag('--progress-file') === undefined && typeof storedProgress === 'string'
+  const progress = isRecordedBoard ? resolve(storedProgress) : localProgressPath(flag('--progress-file'), mode === '--codex-setup' ? join(root, 'progress.md') : boardPath, storedProgress)
   // DeepSeek's plugin runs in the dsh process and hands a board message to its idle session itself (#725):
   // it takes the session's next message here (which also keeps the session's mailbox open, so its card
   // has a Send box), gives it to the session, then marks it delivered here. `watch` is the folder whose
@@ -956,7 +964,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     codex: resolve(flag('--codex-dir') ?? (process.env.CODEX_HOME || join(home, '.codex')), 'hooks.json'),
     cursor: join(home, '.cursor', 'hooks.json'),
     gemini: join(home, '.gemini', 'settings.json'),
-    grok: join(flag('--grok-dir') ?? (process.env.GROK_HOME || join(home, '.grok')), 'hooks', 'agent-board-local.json'),
+    // Resolved as Codex's is, so a relative --grok-dir is recorded as an absolute folder (#1785, V-U2).
+    grok: resolve(flag('--grok-dir') ?? (process.env.GROK_HOME || join(home, '.grok')), 'hooks', 'agent-board-local.json'),
     muse: join(home, '.config', 'muse', 'settings.json'),
     hermes: join(hermesDir, 'config.yaml'),
     antigravity: join(home, '.gemini', 'config', 'hooks.json'),
@@ -977,6 +986,12 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   const opencodeDir = resolve(flag('--opencode-dir') ?? (process.env.OPENCODE_CONFIG_DIR || join(process.env.XDG_CONFIG_HOME || join(home, '.config'), 'opencode')))
   const openclawDir = resolve(flag('--openclaw-dir') ?? (process.env.OPENCLAW_STATE_DIR || join(home, '.openclaw')))
   const deepseekDir = resolve(flag('--deepseek-dir') ?? (process.env.DSH_HOME || join(home, '.dsh')))
+  // The host folder this setup used, for each host with a folder flag of its own, so an update finds it again (#1785).
+  const hostDirs: Record<string, string> = {
+    codex: dirname(configs.codex!), grok: dirname(dirname(configs.grok!)), hermes: hermesDir,
+    opencode: opencodeDir, openclaw: openclawDir, deepseek: deepseekDir,
+  }
+  const hostDir: string | undefined = Object.hasOwn(hostDirs, agent) ? hostDirs[agent] : undefined
   const skill = join(home, '.agents', 'skills', 'agent-board', 'SKILL.md')
   // The sidecar's own record (see runSidecarOnly): where it exists, this install keeps and removes those files too.
   const sidecarRecord = join(root, 'install-antigravity-sidecar.json')
@@ -1856,8 +1871,9 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         if (kept.ino > 0n && kept.dev === running.dev && kept.ino === running.ino) return true
       } catch { return false }
       // Another program in that place is not kept. A probe that runs out of time keeps it, so a
-      // slow computer does not change the command (#625). SIGKILL, since a program may ignore SIGTERM.
-      const probe = spawnSync(path, ['-p', 'process.release.name'], { encoding: 'utf8', windowsHide: true, timeout: 5000, killSignal: 'SIGKILL', maxBuffer: 4096 })
+      // slow computer does not change the command (#625). SIGKILL, since a program may ignore SIGTERM. This is the one start
+      // allowed before the yes (`beforeYes`): its path is setup's own record, and it runs from the data folder with a built PATH (#2215).
+      const probe = startProgramSync(path, ['-p', 'process.release.name'], { beforeYes: 'recorded-node', encoding: 'utf8', windowsHide: true, timeout: 5000, killSignal: 'SIGKILL', maxBuffer: 4096 })
       if ((probe.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT') return true
       return probe.error === undefined && probe.status === 0 && probe.stdout.trim() === 'node'
     }
@@ -2315,15 +2331,9 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     ? (typeof loaded.version === 'string' && isNewer(loaded.version, suppliedVersion) ? loaded.version : suppliedVersion)
     : (typeof loaded.version === 'string' ? loaded.version : initial(manifestFile) === null ? newestUse : undefined)
   // A kept /board file keeps its record entry, so it still goes as setup wrote it once the script is taken (#1698).
-  const manifestText = (approval: { approved?: boolean }): string => `${JSON.stringify({ files: Object.fromEntries([...Object.entries(files).flatMap(([file, text]) => !keptFiles.has(file) ? [[file, hash(text)]] : manifest.files[file] === undefined ? [] : [[file, manifest.files[file]]]), ...keptBoards.flatMap(file => manifest.files[file] === undefined ? [] : [[file, manifest.files[file]]])]), groups, foreignGroups, progress, ...(config === '' ? {} : { config }), ...(createdConfig ? { createdConfig: true } : {}), ...(createdDirs.size ? { createdDirs: [...createdDirs].sort() } : {}), ...(setupVersion === undefined ? {} : { version: setupVersion }), ...approval }, null, 2)}\n`
-  // Whether the record itself is rewritten, decided from the record as the plan found it, before any Codex starts:
-  // an approval an update's trust read adds is the update's own, so it does not count here. A repair that only
-  // rewrites the record — compacted JSON, or a missing final newline — reads no trust through a program found
-  // on PATH, as a repair with other pending changes reads none (round-4 P1, #1806).
-  const approvalBeforeRead = agent !== 'codex' && agent !== 'hermes' ? {} : loaded.approved === true || args.includes('--hooks-approved') ? { approved: true } : loaded.approved === false || initial(manifestFile) === null && flag('--setup-version') !== undefined ? { approved: false } : {}
-  const isRecordRewrite = remove ? initial(manifestFile) !== null : initial(manifestFile) !== manifestText(approvalBeforeRead)
-  // Whether the host trusts the board's hooks now, as an update reads it before it asks (#1314): Hermes from its trust
-  // file, Codex from Codex itself, never from config.toml. A Codex setup cannot ask is 'unknown', never trusted.
+  const manifestText = (approval: { approved?: boolean }): string => `${JSON.stringify({ files: Object.fromEntries([...Object.entries(files).flatMap(([file, text]) => !keptFiles.has(file) ? [[file, hash(text)]] : manifest.files[file] === undefined ? [] : [[file, manifest.files[file]]]), ...keptBoards.flatMap(file => manifest.files[file] === undefined ? [] : [[file, manifest.files[file]]])]), groups, foreignGroups, progress, ...(config === '' ? {} : { config }), ...(hostDir === undefined ? {} : { hostDir }), ...(createdConfig ? { createdConfig: true } : {}), ...(createdDirs.size ? { createdDirs: [...createdDirs].sort() } : {}), ...(setupVersion === undefined ? {} : { version: setupVersion }), ...approval }, null, 2)}\n`
+  // Whether the host trusts the board's hooks now, as an update reads it (#1314): Hermes from its trust file, Codex from
+  // Codex itself after the person's yes, never from config.toml. A Codex setup cannot ask is 'unknown', never trusted.
   const hermesTrust = (): boolean | 'unknown' => {
     const approvals = readAllowlist(initial(allowlistFile), isUnreadable(allowlistFile))
     // An entry the person removed is not asked about, as for Codex; with every entry removed there is nothing left to approve.
@@ -2333,29 +2343,10 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   let trustNow: boolean | 'unknown' | undefined
   // The version the Codex that read the trust names, or null when it names none; undefined when no Codex was asked (#2038).
   let codexVersion: string | null | undefined, daemonVersion: string | null | undefined
-  // A plain setup preview asks the same of Codex (--read-trust, #1799), so its next steps name the trust step only when needed.
-  // A plan setup skips for a conflict is never asked about: setup did not start Codex for one before.
-  const isTrustRead = isUpdate || !remove && agent === 'codex' && args.includes('--read-trust') && conflicts.length === 0
-  if (isTrustRead && !args.includes('--apply') && (agent === 'codex' || agent === 'hermes') && initial(manifestFile) !== null) {
-    // A preview reads Codex's trust only through a path the person named, or through a Codex found on PATH when the
-    // whole plan writes nothing: an unchanged install, where the doctor already started one. A repair that only
-    // rewrites the record counts as writing: the record is added to the plan below, after this read, so the gate
-    // checks it above, before any Codex starts (round-4 P1, #1806). With pending changes and no named path there
-    // is no read, so the trust step stays: starting a PATH-found program before the person's yes, for a repair,
-    // is the round-3 P1 (#1806). An update always names its Codex, so its read is unchanged. The well-known-location
-    // discovery runs only for a plain preview: in an update it would return a trust the approval step cannot run,
-    // since setup never learns the path (round-4 P1, #1806; Greptile, "Update promises an unavailable approval").
-    // The doctor's discovery accepts only an npm-shaped codex.cmd; an unchanged install reads through any Codex on
-    // PATH, as setup's --codex-bin pass-through did before this change — a plain codex.cmd shim answers the read,
-    // and without the fallback the preview lists the approval and asks again (#1806, Windows CI).
-    let discovered: string | undefined
-    if (agent === 'codex' && changes.length === 0 && !isRecordRewrite) {
-      if (!isUpdate) {
-        try { discovered = discoverCodexBinary() } catch { discovered = undefined }
-      }
-      if (discovered === undefined) discovered = findOnPath(['codex'], ['.exe', '.cmd', '.ps1'])
-    }
-    const executable = flag('--codex-bin') ?? discovered
+  // An update's preview starts no program before the person's yes (#2195): Codex's trust is read only when setup says the yes
+  // came (--read-trust), through the one Codex it named (--codex-bin), and is otherwise not known. Hermes's is a file.
+  if (isUpdate && !args.includes('--apply') && (agent === 'codex' || agent === 'hermes') && initial(manifestFile) !== null) {
+    const executable = args.includes('--read-trust') ? flag('--codex-bin') : undefined
     try {
       if (agent === 'hermes') trustNow = hermesTrust()
       else if (!executable) trustNow = 'unknown'
@@ -2430,12 +2421,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     hooks: [...new Set([...wasHooks.keys(), ...nowHooks.keys()])].filter(event => !isSame(wasHooks.get(event) ?? [], nowHooks.get(event) ?? [])).map(event => ({ event, before: wasHooks.get(event) ?? [], after: nowHooks.get(event) ?? [] })),
     loaded: changes.filter(change => change.action !== 'remove' && Object.hasOwn(files, change.file) && !isTextFile(change.file) && !change.file.endsWith('.new')).map(change => change.file),
   }
-  // What a plain preview read (#1799): Codex trusts the hooks now and this plan leaves their definitions as they are, so the
-  // trust holds after the apply. A plan that rewrites hooks.json gives Codex definitions it has not seen: that is unknown.
-  const previewTrust = isUpdate || trustNow === undefined ? undefined
-    : trustNow === true ? (changes.some(change => change.file === nativeConfig) ? 'unknown' : 'kept') : trustNow === false ? 'untrusted' : 'unknown'
   const plan = {
-    mode: remove ? 'remove' : 'install', agent, progress, data: root, changes, conflicts, ...(update === undefined ? {} : { update }), ...(previewTrust === undefined ? {} : { previewTrust }),
+    mode: remove ? 'remove' : 'install', agent, progress, data: root, changes, conflicts, ...(update === undefined ? {} : { update }),
     // setup's Codex line names it against the version messages from the board need (#2038).
     ...(codexVersion === undefined ? {} : { codexVersion, codexLeast: CODEX_LEAST_VERSION }), ...(daemonVersion === undefined ? {} : { daemonVersion }),
     alreadyGone, ...(keptShared.length ? { keptShared } : {}), ...(keptEdited.length ? { keptEdited } : {}), ...(keptText.length ? { keptText } : {}), ...(keptCode.length ? { keptCode } : {}), ...(keptHeld.length ? { keptHeld } : {}), ...(missingHeld.length ? { missingHeld } : {}), ...(opens === undefined ? {} : { opens }), notice: [agent === 'codex' ? s.codexTrust : s.localHostReview, ...(alreadyGone.length ? [s.setupAlreadyGone(alreadyGone.join(', '))] : [])].join(' '), privacy: s.codexPrivacy,
@@ -2497,7 +2484,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   // Only the versions, read-only, for setup's line after it applied (#2038): the program's and the running daemon's. No hook is
   // listed, so a hook turned off cannot hide them, as it would end the doctor's own read through a named Codex.
   if (mode === '--codex-version') {
-    const executable = agent === 'codex' ? flag('--codex-bin') ?? discoverCodexBinary() : undefined
+    const executable = agent === 'codex' ? codexProgram(flag('--codex-bin')) : undefined
     const codexHome = dirname(configs.codex!)
     const codexVersion = executable === undefined || !isAbsolute(executable) ? undefined : await readCodexVersion(executable, codexHome)
     const daemonVersion = codexVersion === undefined ? undefined : await daemonVersionThrough(executable, codexHome)
@@ -2508,7 +2495,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     const installed = conflicts.length === 0 && changes.length === 0 && readLocal(manifestFile) !== null
     const configToml = join(dirname(configs.codex!), 'config.toml')
     const explicitBin = flag('--codex-bin')
-    const executable = installed && agent === 'codex' ? (explicitBin ?? discoverCodexBinary()) : undefined
+    const executable = installed && agent === 'codex' ? codexProgram(explicitBin) : undefined
     let host: { hooks: { trust: string }[]; codexVersion: string | null } | null = null
     // The version Codex named, kept when only its hook check failed afterwards (#2038).
     let codexVersion: string | null | undefined

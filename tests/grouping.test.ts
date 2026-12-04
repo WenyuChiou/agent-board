@@ -1,5 +1,9 @@
 import { test, expect } from 'claude-code/testing'
 import { groupBoard } from '../hooks/grouping'
+import { buildView } from '../hooks/view'
+import { parseProgress } from '../hooks/parse'
+import { serveModel } from '../hooks/serve'
+import { heavyProgress, KIT_NOW } from './kit/heavy-text'
 import type { Grouping, GroupingAsk, GroupingDone, GroupingInput, GroupingRetained, GroupingRow, GroupingTurn } from '../hooks/grouping'
 import type { ServeModel } from '../hooks/serve'
 import { EN } from '../hooks/strings-en'
@@ -992,4 +996,50 @@ test('uncategorized tasks and questions with empty project and dir do not add an
   )
   expect(mixed.projects).toEqual([{ name: 'demo', open: 1 }])
   expect(mixed.projects.some(project => project.name === '')).toBe(false)
+})
+
+// #2142: a hand-kept task's trailer names its AI even when no block in the file matches it. Parsed from a file, as
+// the page reads it: the file, the view and the groups.
+const TRAILER_NOW = Date.parse('2026-12-02T12:00:00Z')
+const boardOf = (projects: ReturnType<typeof parseProgress>, now: number) =>
+  groupBoard(serveModel(buildView(projects, [], null, now, 0, {}, EN), [], EN), now, () => null, EN)
+const trailerBoard = (file: string, now = TRAILER_NOW) => boardOf(parseProgress(file), now)
+const handKept = (trailer: string) => ['## Home', `### Check the synthetic mail ${trailer}`.trimEnd(), '- [?] Reply to the synthetic mail', '- [ ] File the synthetic receipt', ''].join('\n')
+const listed = (bucket: Grouping['all']) => [...bucket.cards, ...bucket.open, ...bucket.stopped, ...bucket.done, ...bucket.older, ...bucket.waitingOthers]
+const nameOf = (item: { task?: string; title?: string }) => item.task ?? item.title ?? ''
+
+test('a trailer with agent=claude and no live block lists under Claude Code', () => {
+  for (const [trailer, agent] of [['<!-- session=ab12cd34 agent=claude -->', 'claude'], ['<!-- session=ab12cd34 agent=codex -->', 'codex']] as const) {
+    const result = trailerBoard(handKept(trailer))
+    const group = result.agents.find(one => one.agent === agent)
+    expect(group?.cards.map(card => [card.agent, card.isOwn, card.task])).toEqual([[agent, true, 'Check the synthetic mail']])
+    expect(listed(result.all).filter(item => nameOf(item) === 'Check the synthetic mail').every(item => item.agent === agent)).toBe(true)
+    expect(result.needs.n).toBe(1)
+  }
+})
+
+test('an old trailer matching no block lists under Claude Code', () => {
+  const result = trailerBoard(handKept('<!-- session=zz99zz99 -->'))
+  const claude = result.agents.find(one => one.agent === 'claude')
+  expect(claude?.cards.map(card => [card.agent, card.isOwn, card.task])).toEqual([['claude', true, 'Check the synthetic mail']])
+  expect(result.needs.n).toBe(1)
+  // No guess beyond that: a task with no trailer, or one that is not a plain id, names no AI.
+  for (const trailer of ['', '<!-- session= -->', '<!-- session=ab12 cd34 -->', '<!-- session=../x -->']) {
+    const other = trailerBoard(handKept(trailer))
+    expect(listed(other.all).filter(item => nameOf(item) === 'Check the synthetic mail').map(item => item.agent)).toEqual([''])
+    expect(other.agents).toEqual([])
+    expect(other.needs.n).toBe(1)
+  }
+})
+
+// The kit's huge file is 1.5 MB, read once here: about 0.9 s alone, several seconds while the whole suite runs at once,
+// so it gets the budget the other whole-file tests have.
+test('no item on huge has an empty AI', { timeoutMs: 30_000 }, () => {
+  const projects = parseProgress(heavyProgress('huge'))
+  const trailered = new Set(projects.flatMap(project => project.tasks).filter(task => task.writer !== undefined).map(task => task.title))
+  expect(trailered.size).toBe(74)
+  const items = listed(boardOf(projects, KIT_NOW).all)
+  const orphans = items.filter(item => item.agent === '' && trailered.has(nameOf(item)))
+  expect(orphans.map(nameOf)).toEqual([])
+  expect(items.filter(item => trailered.has(nameOf(item))).length).toBeGreaterThanOrEqual(74)
 })

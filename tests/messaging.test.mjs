@@ -2357,7 +2357,7 @@ const start = async (dir, fault = '', args = ['--messages-dir', join(dir, 'messa
     }
     finally { if (child.exitCode === null && child.signalCode === null) child.kill(); await exited }
   }
-  return { address, call, close, exited, kill: signal => child.kill(signal), stderr: () => err }
+  return { address, call, close, exited, kill: signal => child.kill(signal), stderr: () => err, report: async () => `${await childReport()}; child: ${startTrace(trace)}` }
 }
 const readFileSyncSafe = file => { try { return readFileSync(file, 'utf8') } catch { return null } }
 // Transport sends need an exact progress row so the board can establish the receiver's state.
@@ -4258,8 +4258,22 @@ test('a handoff baseline holds when the server clock runs behind the test', asyn
 Date.now = () => originalNow() + (fs.existsSync(path.join(directory, 'message-clock-offset')) ? Number(fs.readFileSync(path.join(directory, 'message-clock-offset'), 'utf8')) : 0)
 `))
 
+// #2188: a Windows sample failed once with the client's own 5 s request bound ([TimeoutError], no frame from this file),
+// and nothing said which request it was. Each client call that can throw names itself, how long it took and what the
+// board child was doing. The error is the same failure, the call is made once, and no bound changes.
+const named = (board, name, call) => {
+  const at = performance.now()
+  return call().catch(async error => {
+    throw new Error(`${name} failed after ${Math.round(performance.now() - at)} ms: ${error?.name ?? 'Error'}: ${error?.message}; ${await board.report()}`, { cause: error })
+  })
+}
 const handoffDeadlineCase = async () => fixture(async (board, dir) => {
-  const client = boardClient(board.address)
+  const boardClientOf = boardClient(board.address)
+  const client = {
+    expect: body => named(board, 'expect', () => boardClientOf.expect(body)),
+    send: body => named(board, 'send', () => boardClientOf.send(body)),
+    attach: options => named(board, 'attach (register)', () => boardClientOf.attach(options)),
+  }
   const request = { id: 'link1', agent: 'antigravity', session: 'native1', surface: SURFACE_IDS.antigravityStream, timeoutMs: 1000 }
   const progress = updated => `## Synthetic\n<!-- auto session=12345678 agent=antigravity state=working updated=${new Date(updated).toISOString()} resume=native1 -->\n### Fixture\n- [~] Explicit report\n<!-- /auto session=12345678 -->\n`
   const old = Date.now() - 60000

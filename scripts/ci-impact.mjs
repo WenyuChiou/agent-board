@@ -181,6 +181,9 @@ export const BOARD_FILE_BUDGETS_MS = Object.freeze({
   // runs about 1.33 times as long on CI's Windows as there (73.4 s against 55 s). An estimate until CI times it, by the
   // rule of #1715: 29.7 x 1.33 x 1.3 / 0.7, rounded up to five seconds.
   'tests/setup-terminal-trust.test.mjs': 75_000, // estimate, about 40 s on CI
+  // New with #2195's case table (21 rows that start setup and the board): 43.4 s on Windows Node 24 (run 47262756827), over
+  // the 42 s line of the 60 s default. By the rule of #1715: 43.4 x 1.3 / 0.7, rounded up to five seconds.
+  'tests/setup-codex-path.test.mjs': 85_000, // slowest 43.4 s
   // Over the 42 s line (70%) of the 60 s default: up to 47.1 s on Windows Node 24 on #1709, which does not touch it, and
   // 42.5 s on main (run 44464805292); main's Node 22 runs report up to 46.0 s (#1715).
   'tests/approvals.test.mjs': 90_000, // slowest 46.6 s after #1957 (run 46104497226)
