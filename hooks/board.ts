@@ -4,7 +4,7 @@ import { boardCounts } from './board-status'
 import type { QueuedMessaging } from './board-status'
 import { formatMessageStatus, latestRowMessage } from './cli-send'
 import { lastQuestionInProse, normalizeReply } from './digest'
-import { heldStatus, latestMessage, messageStatus } from './message-status'
+import { receiptMessage, receiptStatus } from './receipt-view'
 import type { StatusTone } from './message-status'
 import { withoutStamp } from './done-stamp'
 import { inboxOrder, isBoardTurn, isTranscriptPath, readTurn, transcriptTail, turnOrder } from './inbox'
@@ -291,14 +291,14 @@ const needsWords = (needs: { kind: 'stuck' | 'question'; reason: string }, s: St
 const TONE_INK: Readonly<Record<StatusTone, Ink>> = { wait: 'quiet', done: 'done', alert: 'alert' }
 type Messaged = { agent: string; nativeSession?: string; at?: number; questionId?: string }
 const messageLine = (view: View, item: Messaged, s: Strings, o: BoardOptions): string | null => {
-  const one = latestMessage(o.messaging?.messages ?? [], item.agent, item.nativeSession, item.questionId)
-  const status = one === undefined ? null : messageStatus(heldStatus(one, o.messaging?.connections ?? [], view.now), view.now, s, item.at)
+  const one = receiptMessage(o.messaging?.messages ?? [], item.agent, item.nativeSession, item.questionId, view.waiting)
+  const status = one === undefined ? null : receiptStatus(one, view.now, s, item.at)
   return status === null ? null : `    ${paint(o)(TONE_INK[status.tone], fit(status.line, o.width - 6, isWideLang(s)))}`
 }
 
 const fallbackMessageLine = (view: View, row: TaskRow, s: Strings, o: BoardOptions): string | null => {
   if (o.messaging === undefined) return null
-  const shown = latestMessage(o.messaging.messages, row.agent, row.nativeSession)
+  const shown = receiptMessage(o.messaging.messages, row.agent, row.nativeSession)
   const rowMessage = latestRowMessage(o.messaging.messages, row)
   if (rowMessage === undefined || rowMessage.id === shown?.id) return null
   const status = formatMessageStatus(rowMessage, view.now, s, row.at)

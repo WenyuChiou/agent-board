@@ -762,6 +762,8 @@ export const EN: Strings = {
 
   // The board other agents show (the standalone script and each agent's board command)
   boardOpenPage: 'Open board page',
+  // The first line on a terminal, before the board is started or reached (#2141).
+  boardPageOpening: 'Opening Agent Board...',
   boardPageWindowOpened: 'Opened Agent Board in your browser.',
   boardPageLink: (url: string): string => url,
   boardPageAlreadyOpen: 'Agent Board is already open in your browser.',

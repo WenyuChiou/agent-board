@@ -997,18 +997,21 @@ test('codex-cli-ended: the card says the conversation will be resumed on the com
     // The terminal board and --json word the stored message the same way.
     assert.ok(messageStatus(shownMessages({ messages: [stored] })[0], Date.now(), s).line.includes(s.statusWhenBackground), lang)
     assert.equal(receiptOf({ ...stored, status: 'uncertain', claimed: Date.now() - 60_000, nonce: NONCE }).state, 'delivered', lang)
-    // Past the 20 s clock, the terminal board and --json read a claim the receiver still holds as the page does; with the
-    // receiver gone, all three read Unsure. The run's own hooks have the row working meanwhile.
+    // Past the 20 s clock, the page reads a claim the receiver still holds as delivered, and Unsure once the receiver is gone.
+    // The terminal board and --json read the store, which keeps no connection, so by #2199's receipt-view rule the stored
+    // facts decide there: delivered either way. The run's own hooks have the row working meanwhile.
     world.row(THREAD, 'working')
     const running = { ...stored, status: 'uncertain', claimed: Date.now() - 60_000, updated: Date.now() - 60_000, nonce: NONCE }
+    const held = rowOf(modelOf(world, { s, connections: [connectionOf()], messages: shownMessages({ messages: [running] }) })).receipt.shown
+    assert.equal(held.state, 'delivered', `${lang} page`)
     for (const [connections, state] of [[[connectionOf()], 'delivered'], [[], 'unsure']]) {
       const messaging = { connections, mailboxes: [], messages: shownMessages({ messages: [running] }) }
       const page = rowOf(modelOf(world, { s, connections, messages: messaging.messages })).receipt.shown
       assert.equal(page.state, state, `${lang} page`)
-      assert.ok(boardText(world.view(s), [], s, { width: 400, isColor: false, messaging }).includes(page.line), `${lang} terminal ${state}`)
+      assert.ok(boardText(world.view(s), [], s, { width: 400, isColor: false, messaging }).includes(held.line), `${lang} terminal, page ${state}`)
       const doc = boardDocument(world.view(s), [], [], s, join(world.dir, 'nobody'), false, Date.now(), undefined, undefined, messaging)
       const said = [...doc.working, ...doc.waiting, ...doc.stopped, ...doc.needs, ...doc.queued].find(one => one.message !== undefined)?.message
-      assert.deepEqual([said?.state, said?.line], [state, page.line], `${lang} --json`)
+      assert.deepEqual([said?.state, said?.line], ['delivered', held.line], `${lang} --json, page ${state}`)
     }
     candidate(world)
   }

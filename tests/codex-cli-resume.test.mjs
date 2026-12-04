@@ -396,7 +396,8 @@ test('codex-cli-resume: the daemon receiver skips a thread the resume receiver h
       const d = f.daemon(`skip-${isHeld}`, { loaded: [THREAD] })
       const errors = []
       f.startDaemon(d, { isTaken: () => isHeld, onError: error => errors.push(error.message) })
-      await new Promise(done => setTimeout(done, 800))
+      // The idle stand-in gets config/read once the tick is past the thread: skipped while held, registered when free (#2231).
+      await waitFor(() => d.saw('config/read'), 10_000, 'daemon sample')
       const daemonConn = f.snapshot().connections.find(one => one.session === THREAD && one.surface === SURFACE_IDS.codexDaemon)
       assert.equal(daemonConn === undefined, isHeld, `held ${isHeld}`)
     })
@@ -438,7 +439,7 @@ const mockDaemon = (dir, name, config) => {
   mkdirSync(sub, { recursive: true })
   const file = join(sub, 'mock.json'), log = join(sub, 'rpc.log')
   writeFileSync(file, JSON.stringify({ log, status: 'idle', start: 'ack', turn: 'turn-busy', unloadDelay: 150, ...config }))
-  return { executable: codexMock, env: { ...process.env, CODEX_MOCK_CONFIG: file, AGENT_BOARD_TEST_PID: String(process.pid) }, starts: () => readCalls(log).filter(one => one.method === 'turn/start').length }
+  return { executable: codexMock, env: { ...process.env, CODEX_MOCK_CONFIG: file, AGENT_BOARD_TEST_PID: String(process.pid) }, starts: () => readCalls(log).filter(one => one.method === 'turn/start').length, saw: method => readCalls(log).some(call => call.method === method) }
 }
 const withHub = async fn => {
   const dir = mkdtempSync(join(tmpdir(), 'codex-cli-resume-'))

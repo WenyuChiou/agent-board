@@ -1,7 +1,7 @@
 import { ZH_TW } from './i18n'
 import type { Strings } from './i18n'
-import { BOARD_RESTARTED, HOLDER_LOST, MOVED_ON, UNCONFIRMED, address, agentOf, isEndedUncertain, isMailboxTarget } from './messaging'
-import type { Connection, Message } from './messaging'
+import { BOARD_RESTARTED, HOLDER_LOST, MOVED_ON, UNCONFIRMED, agentOf, isEndedUncertain, isMailboxTarget } from './messaging'
+import type { Message } from './messaging'
 import { relativeTime } from './view'
 
 // One status line for a message the board sent (plan-0.26.0.md B4, #1843), read from its stored receipt alone, so the
@@ -16,25 +16,6 @@ export type StatusMessage = Pick<Message, 'id' | 'status' | 'error' | 'reply' | 
 // A claim, and a message on a route that goes in now, read Unsure this long after their last event. A route that waits
 // for a step's end or a turn has no clock and shows its age (owner, #1843 answers 2 and 3).
 export const NOW_ROUTE_MS = 20_000
-
-// A claim whose receiver said `starting` and still holds the connection it was sent to, with nothing back yet: a background
-// turn the receiver keeps its connection for until the receipt is in (#557, #2037), so it is running, not unconfirmed.
-export const isRunHeld = (one: StatusMessage & Partial<Pick<Message, 'turn' | 'awaitsStart'>>, connections: readonly Pick<Connection, 'id' | 'turn' | 'contested' | 'expires'>[], now: number): boolean =>
-  one.status === 'uncertain' && one.error === '' && one.hasAccepted !== true && one.reply === ''
-  && one.claimed > 0 && one.awaitsStart !== true
-  && connections.some(c => c.id === one.target && c.turn === one.turn && !c.contested && c.expires > now)
-// The status the terminal board and --json read a message by: a closed Codex terminal session's resume run its receiver still
-// holds reads as the page reads it, delivered (#2037). Every other message reads its stored receipt.
-export const heldStatus = <T extends StatusMessage & Partial<Pick<Message, 'turn' | 'awaitsStart'>>>(one: T, connections: readonly Pick<Connection, 'id' | 'turn' | 'contested' | 'expires'>[], now: number): T =>
-  one.isCliResume === true && isRunHeld(one, connections, now) ? { ...one, status: 'accepted' } : one
-
-// The last message the board sent to a session, or with no session the one that answers a question: the message whose
-// receipt the page shows on that card.
-export const latestMessage = <T extends Pick<Message, 'to'> & { answers?: string }>(messages: readonly T[], agent: string, session: string | undefined, answers?: string): T | undefined => {
-  if (session === undefined) return answers === undefined ? undefined : messages.filter(one => one.answers === answers).at(-1)
-  const to = address(agent || 'claude', session)
-  return messages.filter(one => one.to === to && (answers === undefined || one.answers === undefined || one.answers === answers)).at(-1)
-}
 
 const isNowRoute = (one: StatusMessage): boolean => one.line === 'now' || one.line === undefined && !isMailboxTarget(one.target)
 const whenOf = (one: StatusMessage, s: Strings): string =>

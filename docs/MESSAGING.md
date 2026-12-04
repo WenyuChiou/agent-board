@@ -461,10 +461,15 @@ out of Needs you; the receipt still distinguishes delivery from a confirmed mode
 
 ### The status line
 
-The page, the terminal board (`--watch`), `--print` and `--json` give the last message the board sent to
-a session one status line, read from its stored receipt alone (`hooks/message-status.ts`, #1843). Every
-agent gets the same words, and the server words the page's line, so two pages show the same one. A kept
-question shows only the answer sent to it, never another message to its session.
+The page, the terminal board (`--watch`), `--print`, `--json` and the Claude pane give the last message the
+board sent to a session one status line, read from its stored receipt alone (`hooks/message-status.ts`, #1843).
+Every agent gets the same words, and the server words the page's line, so two pages show the same one. A kept
+question shows only the answer sent to it, never another message to its session. Each surface reads a message
+by the same rules (`hooks/receipt-view.ts`, #2150): a message that ended its turn uncertain, was refused, lost
+its surface or timed out before anything took it failed, and the page offers Send again for it; a message held
+for a running app turn (the Codex desktop app, a Codex terminal session's resume, an OpenClaw turn) reads
+Delivered; and a board message tied to no question is a question card's receipt only while its session has that
+one question open.
 
 | Line | When |
 | --- | --- |

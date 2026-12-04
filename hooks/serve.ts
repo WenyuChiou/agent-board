@@ -10,7 +10,8 @@ import { dockScript } from './board-dock'
 import type { SettingsLang } from './board-settings'
 import { ZH_TW } from './i18n'
 import type { Strings } from './i18n'
-import { isRunHeld, messageStatus } from './message-status'
+import { messageStatus } from './message-status'
+import { answersQuestion as boundAnswers, isFailedReceipt, isAppTurnRunning, isUncertainEnded, openInSession as openQuestions, receiptMessage } from './receipt-view'
 import type { StatusState, StatusTone } from './message-status'
 import { agentLabel, STRINGS } from './strings'
 import { sha256 } from './sha256'
@@ -22,7 +23,7 @@ import type { RowState as DerivedRowState } from './row-state'
 import type { AgentTarget, StepRef, TaskRef, View, WaitingItem } from './view'
 import type { Connection, HoldReason, Message, ReceiverRoutes, RouteLine, RowState, SendDecision } from './messaging'
 import { deliveryTargets } from './hook-messages'
-import { address, agentOf, CODEX_LEAST_VERSION, ENDED_UNCERTAIN_ERRORS, holdRoutes, isEndedUncertain, isMailboxSurfaceLost, isMailboxTarget, isOpen, isRecordedRoute, sendDecision, sidecarRoutes, SURFACE_IDS } from './messaging'
+import { address, CODEX_LEAST_VERSION, ENDED_UNCERTAIN_ERRORS, holdRoutes, isEndedUncertain, isMailboxSurfaceLost, isMailboxTarget, isOpen, isRecordedRoute, sendDecision, sidecarRoutes, SURFACE_IDS } from './messaging'
 import { RECEIVER_ROUTES } from './receiver-routes'
 
 // The board's page: what `agent-board` shows in a browser for agents other than
@@ -42,7 +43,7 @@ type Delivery = { id: string; turn: string; agent: string; isAfterAppQuit?: true
 // wake: what the card says of an Antigravity sidecar wake (shownWake in hooks/hook-messages.ts).
 type ShownMessage = Omit<Message, 'nonce' | 'hash' | 'wake' | 'wakeError'> & { isSurfaceLost?: boolean; isAfterAppQuit?: boolean; isCliResume?: boolean; wake?: 'sent' | 'failed' | 'started' | 'off' | 'held' }
 // shown: the card's one status line, from hooks/message-status.ts (#1843); none for a message taken back after it was handed out.
-type Receipt = Pick<Message, 'id' | 'status' | 'reply' | 'error' | 'text' | 'hasAccepted' | 'line'> & { when: string; isMailbox: boolean; isSurfaceLost?: true; isAfterAppQuit?: true; wake?: ShownMessage['wake']; shown?: { state: StatusState; line: string; tone: StatusTone } }
+type Receipt = Pick<Message, 'id' | 'status' | 'reply' | 'error' | 'text' | 'hasAccepted' | 'line'> & { when: string; isMailbox: boolean; isSurfaceLost?: true; isFailed?: true; isAfterAppQuit?: true; wake?: ShownMessage['wake']; shown?: { state: StatusState; line: string; tone: StatusTone } }
 // sidecar: whether the Antigravity sidecar polls the board now (#1396).
 // holds: the mailboxes of the agy TUI turn-end holds that are looking at the board now (#2045); longHolds: those of them that end
 // when the person types in agy (`StopHold`).
@@ -57,26 +58,16 @@ const reachable = (agent: string, session: string | undefined, target: AgentTarg
   const found = liveTarget(agent, session, targets)
   return found?.scope === 'mailbox' && target?.isClosed === true ? undefined : found
 }
-// A Codex desktop app turn (#557), a closed Codex terminal session's resume (#2037), or an OpenClaw session turn (#2039), the receiver said `starting` for runs in the
-// background for as long as the model takes, and the receiver keeps its connection until the receipt is in: while it
-// does, the turn is running, not unconfirmed.
-const isBackgroundTurn = (one: ShownMessage): boolean => one.isAfterAppQuit === true || one.isCliResume === true || one.line === 'reopen' && agentOf(one.to) === 'openclaw'
-const isAppTurnRunning = (one: ShownMessage, connections: readonly Connection[], now: number): boolean =>
-  isBackgroundTurn(one) && isRunHeld(one, connections, now)
 // reportedAt: when the card's session last reported, so an answer handed over before it reads Answered.
-export const rowReceipt = (agent: string, session: string | undefined, messages: readonly ShownMessage[], now: number, s: Strings, answers?: string, isSurfaceLost: (one: ShownMessage) => boolean = one => one.isSurfaceLost === true, connections: readonly Connection[] = [], reportedAt?: number, routeLine = ''): { receipt?: Receipt } => {
-  // A kept question (no live session here) is found by the one message the board sent to answer it; a message
-  // with no such link is no receipt for it. Only the board sets that link, so the question id alone names the
-  // message. On a live question's card, an answer to another question is no receipt for this one (#725), while
-  // a message that answers no question still is.
-  const to = session === undefined ? undefined : address(agent || 'claude', session)
-  const one = to === undefined
-    ? answers === undefined ? undefined : messages.filter(message => message.answers === answers).at(-1)
-    : messages.filter(message => message.to === to && (answers === undefined || message.answers === undefined || message.answers === answers)).at(-1)
+export const rowReceipt = (agent: string, session: string | undefined, messages: readonly ShownMessage[], now: number, s: Strings, answers?: string, isSurfaceLost: (one: ShownMessage) => boolean = one => one.isSurfaceLost === true, connections: readonly Connection[] = [], reportedAt?: number, routeLine = '', waiting: readonly WaitingItem[] = []): { receipt?: Receipt } => {
+  // A kept question (no live session here) is found by the one message the board sent to answer it. On a live question's
+  // card, an answer to another question is no receipt for this one (#725), and a message that answers no question is one
+  // only while its session has this question alone open (hooks/receipt-view.ts, #2150).
+  const one = receiptMessage(messages, agent, session, answers, waiting)
   if (one === undefined) return {}
   // A claim reads from its stored receipt alone, live connection or not (owner, #1843 answer 2); a Codex app turn the
   // receiver still holds is the one reading only the page makes.
-  const status = isAppTurnRunning(one, connections, now) ? 'accepted' : one.status
+  const status = isAppTurnRunning(one, now, connections) ? 'accepted' : one.status
   const said = messageStatus({ ...one, status, isSurfaceLost: isSurfaceLost(one) }, now, s, reportedAt)
   // A message the receiver holds says why beside Queued, since a card with a receipt hides its route line (#1511). Only the
   // live connection it was sent to counts, and only while the receipt reads Queued (not Unsure, nor a wake's own line).
@@ -84,7 +75,7 @@ export const rowReceipt = (agent: string, session: string | undefined, messages:
   const holder = one.status === 'queued' && said?.state === 'queued' && one.wake === undefined ? connections.find(c => c.id === one.target && !c.contested && c.expires > now) : undefined
   const held = holder?.reason === undefined ? '' : holdText(holder.reason, s)
   const shown = said !== null && held !== '' && !routeLine.includes(held) ? { ...said, line: `${said.line} ${held}` } : said
-  return { receipt: { id: one.id, status, reply: one.reply, error: one.error, text: one.text, ...(one.line === undefined ? {} : { line: one.line }), ...(one.wake === undefined ? {} : { wake: one.wake }), ...(one.hasAccepted === true ? { hasAccepted: true } : {}), ...(isSurfaceLost(one) ? { isSurfaceLost: true as const } : {}), ...(one.isAfterAppQuit === true ? { isAfterAppQuit: true as const } : {}), isMailbox: isMailboxTarget(one.target), when: relativeTime(one.updated, now, s), ...(shown === null ? {} : { shown: { state: shown.state, line: shown.line, tone: shown.tone } }) } }
+  return { receipt: { id: one.id, status, reply: one.reply, error: one.error, text: one.text, ...(one.line === undefined ? {} : { line: one.line }), ...(one.wake === undefined ? {} : { wake: one.wake }), ...(one.hasAccepted === true ? { hasAccepted: true } : {}), ...(isSurfaceLost(one) ? { isSurfaceLost: true as const } : {}), ...(isFailedReceipt({ ...one, isSurfaceLost: isSurfaceLost(one) }) ? { isFailed: true as const } : {}), ...(one.isAfterAppQuit === true ? { isAfterAppQuit: true as const } : {}), isMailbox: isMailboxTarget(one.target), when: relativeTime(one.updated, now, s), ...(shown === null ? {} : { shown: { state: shown.state, line: shown.line, tone: shown.tone } }) } }
 }
 // The person's answer to this question reached its session: the session took it, or replied.
 const isAnswerHanded = (messages: readonly Pick<ShownMessage, 'answers' | 'status' | 'hasAccepted'>[], questionId: string): boolean =>
@@ -485,19 +476,14 @@ const retainedOf = (item: WaitingItem, receipt: { receipt?: Receipt } = {}): Ser
   ...(item.questionId === undefined ? {} : { questionId: item.questionId }),
 })
 
-// `handledOnly` collapses exact turn-ended codes to 'ENDED_UNCERTAIN' so LAN stays in sync with local state without exposing adapter codes.
-const isUncertainEnded = (one: Pick<Message, 'status' | 'error'>): boolean =>
-  isEndedUncertain(one) || one.status === 'uncertain' && one.error === 'ENDED_UNCERTAIN'
 // An answer that was sent, or queued for the session's next turn, no longer waits for the person (#1296). A message
-// that timed out, was refused, or ended its turn uncertain waits again. The page, the terminal board, --status and --json all count from this.
-const isFailedReceipt = (receipt: (Pick<Message, 'status' | 'error' | 'hasAccepted'> & { isSurfaceLost?: boolean }) | undefined): boolean =>
-  receipt !== undefined && (receipt.isSurfaceLost === true || receipt.status === 'rejected' || isUncertainEnded(receipt) || receipt.status === 'uncertain' && receipt.hasAccepted !== true && /TIMEOUT/.test(receipt.error))
+// that timed out, was refused, or ended its turn uncertain waits again (isFailedReceipt, hooks/receipt-view.ts).
 // A question counts as handled by the message bound to it, not by any message to its session (#1296): with two
 // questions in one session, one queued answer hands over one. `holder` is true when a message still held for
 // the session's next turn answers this question. A message bound to no question answers one only when the session
 // has exactly one open question (`openInSession`); with two or more it answers none, and the card keeps waiting.
 const answersQuestion = (one: ShownMessage, to: string | undefined, questionId: string | undefined, openInSession: number): boolean =>
-  to !== undefined && one.from === 'board' && one.to === to && (one.answers === undefined ? openInSession === 1 : one.answers === questionId)
+  to !== undefined && one.from === 'board' && one.to === to && boundAnswers(one, questionId, openInSession)
 const holdsAnswer = (messages: readonly ShownMessage[], to: string | undefined, questionId: string | undefined, openInSession: number): boolean =>
   messages.some(one => answersQuestion(one, to, questionId, openInSession) && isOpen(one) && !isUncertainEnded(one) && !(one.status === 'accepted' && isMailboxTarget(one.target)))
 // Whether the board's latest message for this very question failed. A later message to the same session from
@@ -629,13 +615,6 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
     const connection = ask.where === 'manual' || isLan ? undefined : reachable(ask.agent, ask.nativeSession, ask.target, targets)
     return { connection, heldBy: connection !== undefined ? address(connection.agent, connection.session) : ask.nativeSession === undefined ? undefined : address(ask.agent || 'claude', ask.nativeSession) }
   }
-  // How many questions each session has open on the board, so a message bound to none can tell whether it can only mean one.
-  const openBy = new Map<string, number>()
-  for (const item of items) {
-    if (item.type !== 'ask') continue
-    const { heldBy } = holderOf(item.ask)
-    if (heldBy !== undefined) openBy.set(heldBy, (openBy.get(heldBy) ?? 0) + 1)
-  }
   for (const item of items) {
     if (item.type === 'ask') {
       const { ask } = item
@@ -686,7 +665,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
       const hint = replyHint(ask, s, !isLan, true)
       const label = ask.step === null ? undefined : clipped(ask.text, LABEL_ROOM)
       const { heldBy } = holderOf(ask)
-      const openInSession = heldBy === undefined ? 0 : openBy.get(heldBy) ?? 0
+      const openInSession = heldBy === undefined ? 0 : openQuestions(view.waiting, heldBy)
       held.set(item.key, sending.has(cardSendKey(item.key)) || holdsAnswer(messaging?.messages ?? [], heldBy, ask.questionId, openInSession))
       if (answerFailed(messaging?.messages ?? [], heldBy, ask.questionId, openInSession, isMessageSurfaceLost)) failed.add(item.key)
       const liveSurface = found?.surface ?? (isManual ? undefined : surfaceOf(ask.agent, ask.nativeSession, ask.target))
@@ -695,7 +674,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
         ...(connection === undefined ? {} : { delivery: { id: connection.id, turn: connection.turn, agent: connection.agent, ...(connection.surface === SURFACE_IDS.codexApp ? { isAfterAppQuit: true as const } : {}) } }),
         // A question the board knows gets the receipt of the answer sent to it, not of an earlier message
         // to the same session.
-        ...(isLan ? {} : rowReceipt(ask.agent, ask.nativeSession, messaging?.messages ?? [], group?.now ?? 0, s, ask.questionId, isMessageSurfaceLost, messaging?.connections, ask.at)),
+        ...(isLan ? {} : rowReceipt(ask.agent, ask.nativeSession, messaging?.messages ?? [], group?.now ?? 0, s, ask.questionId, isMessageSurfaceLost, messaging?.connections, ask.at, '', view.waiting)),
         key: item.key,
         ...(ask.questionId === undefined ? {} : { questionId: ask.questionId }),
         project: ask.project,
@@ -761,7 +740,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
       // is), so the network page, which has no connection, counts it as the local page does. A message bound to no
       // question is the row's only when the session has no open question to take it.
       const heldBy = connection !== undefined ? address(connection.agent, connection.session) : row.nativeSession === undefined ? undefined : address(row.agent || 'claude', row.nativeSession)
-      const rowTurn = heldBy !== undefined && (openBy.get(heldBy) ?? 0) === 0 ? 1 : 0
+      const rowTurn = heldBy !== undefined && openQuestions(view.waiting, heldBy) === 0 ? 1 : 0
       held.set(item.key, isSending(row.target) || holdsAnswer(messaging?.messages ?? [], heldBy, undefined, rowTurn))
       if (answerFailed(messaging?.messages ?? [], heldBy, undefined, rowTurn, isMessageSurfaceLost)) failed.add(item.key)
       const rows = idleKeys.has(row.key) ? idle : stoppedKeys.has(row.key) ? stopped : (groups.get(row.project) ?? [])
@@ -1379,6 +1358,7 @@ div.row-btn{cursor:default}
 .r-title{font-size:var(--text-sm);line-height:1.3;font-weight:600;overflow-wrap:anywhere}
 .row:not(.open) .r-title{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .row.open .r-title{white-space:normal;overflow:visible;text-overflow:clip}
+.row.open .r-meta .r-step{white-space:normal;overflow:visible;text-overflow:clip}
 .r-meta{font-size:var(--text-xs);line-height:1.4;color:var(--muted);display:flex;flex-wrap:wrap;align-items:center;gap:var(--s1) var(--s2)}
 .r-meta>span+span{margin-left:0}
 .surf-wrap{display:inline-flex;align-items:center;gap:var(--s1);flex:none}
@@ -2540,7 +2520,8 @@ const PAGE_SCRIPT = String.raw`
     var lineEl = shownLine(receipt);
     if (!lineEl) return null;
     var isSurfaceLost = receipt.isSurfaceLost === true;
-    var isFailed = receiptFailed(receipt);
+    // Whether it failed, and so offers a retry, is the server's to say (hooks/receipt-view.ts, #2150).
+    var isFailed = receipt.isFailed === true;
     // A wake the board saw start and nothing confirmed after 30 minutes (OpenCode): it is not sent again, and its words stay to copy.
     var isSentUnconfirmed = receipt.status === 'uncertain' && receipt.error === 'UNCONFIRMED';
     var last = key && sentLast[key];
@@ -2931,9 +2912,6 @@ const PAGE_SCRIPT = String.raw`
   }
   function matches(id, project, iface, hay, tokens) {
     return matchesAgent(id) && matchesProject(project) && matchesInterface(iface) && matchesTokens(hay, tokens !== undefined ? tokens : queryTokens());
-  }
-  function receiptFailed(receipt) {
-    return !!receipt && (receipt.isSurfaceLost === true || receipt.status === 'rejected' || receipt.status === 'uncertain' && receipt.hasAccepted !== true && /TIMEOUT/.test(receipt.error || ''));
   }
   // A sent answer is on its way: its card stays on the sheet with its line, but it no longer waits for the person.
   // A message that timed out or was refused waits for the person again.
@@ -3397,6 +3375,8 @@ const PAGE_SCRIPT = String.raw`
     node.setAttribute('aria-label', step ? w('pgBarLabel', done + '/' + total, step) : done + '/' + total);
     var cells = String(code).split('');
     var live = cells.filter(function (one) { return one !== '-'; }).length;
+    // Past 12 cells the cancelled steps get none, so the bar never holds more than 12 cells, open or folded (#2203).
+    if (cells.length > 12) cells = cells.filter(function (one) { return one !== '-'; });
     if (live > 1 && live <= 12) {
       var bar = el('span', 'pbar');
       cells.forEach(function (one) { add(bar, el('i', BAR_CELLS[one] || 'c-t')); });
@@ -4117,6 +4097,7 @@ const PAGE_SCRIPT = String.raw`
     // The tab title counts what the page shows, so a filter that hides questions is not a count the page lacks.
     var waitingShown = isFiltered ? count.cards : pg.waitingNow;
     document.title = waitingShown ? w('pgTabTitle', waitingShown) : 'Agent Board';
+    frontTitle();
     if (pg.model && pg.model.view) setText(pg.nodes.workingEmpty, quietLine(pg.model.view.quiet, pg.model.view.now));
     reveal(pg.nodes.workingEmpty, count.working === 0 && !isFiltered);
     // The line counts every older question the filters allow, drawn or not. Its words count only those with no answer
@@ -5021,6 +5002,7 @@ const PAGE_SCRIPT = String.raw`
     var waitingNow = Math.max(0, view.needs.n - pg.sentTotal) + approvalsWaiting(latestApprovals);
     pg.waitingNow = waitingNow;
     document.title = waitingNow ? w('pgTabTitle', waitingNow) : 'Agent Board';
+    frontTitle();
     var version = view.versions;
     document.getElementById('versions').textContent = !version.package || version.package === version.board ? w('pgVersion', version.board) : w('pgVersions', version.board, version.package);
     var priorCards = pg.cardNodes;
@@ -5205,6 +5187,34 @@ const PAGE_SCRIPT = String.raw`
       lostResults.push(card);
     });
   }
+  // A board command brings this window forward (#2141): the board's mark sits in the title for a moment, so the command
+  // finds this window and not another board's. It goes when the window comes forward, or after 10 s; until then a redraw
+  // that sets the title puts it back (frontTitle).
+  var frontMark = null;
+  function frontTitle() {
+    if (!frontMark) return;
+    if (Date.now() >= frontMark.until) { clearFront(frontMark.mark); return; }
+    if (document.title.indexOf(frontMark.mark) < 0) document.title = document.title + ' ' + frontMark.mark;
+  }
+  function clearFront(mark) {
+    if (!frontMark || (mark && frontMark.mark !== mark)) return;
+    var gone = ' ' + frontMark.mark;
+    frontMark = null;
+    document.title = document.title.split(gone).join('');
+  }
+  // A mark is shown once: one the board still hands after it went (focus, 10 s) stays gone.
+  var frontSeen = '';
+  function showFront(mark) {
+    if (typeof mark !== 'string' || mark === frontSeen) return;
+    frontSeen = mark;
+    // A second command within 10 s: the first mark leaves the title now, since its own timer and the focus no longer
+    // match it once it is replaced.
+    if (frontMark) clearFront(frontMark.mark);
+    frontMark = { mark: mark, until: Date.now() + 10000 };
+    frontTitle();
+    setTimeout(function () { clearFront(mark); }, 10000);
+    if (typeof window.addEventListener === 'function') window.addEventListener('focus', function () { clearFront(''); }, { once: true });
+  }
   // isNow: the answer is wanted at once (a tab coming back), not when the board next changes.
   function refresh(isNow) {
     if (isClosed) return;
@@ -5258,6 +5268,8 @@ const PAGE_SCRIPT = String.raw`
           board.insertAdjacentElement('afterend', presence);
         }
       }
+      // After any render, which sets the title.
+      if (data.front) showFront(data.front);
       // The world on this refresh is the one the return is compared with.
       maybeShowAway();
       // A reply runs in the background; its answer comes with the board once the agent is done.

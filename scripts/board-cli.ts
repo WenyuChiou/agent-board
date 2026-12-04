@@ -44,7 +44,7 @@ import { watchedReads } from './watched-reads'
 import { dropServerMemoryEnv, serverMemoryArgs, serverMemoryEnv } from './server-runtime'
 import { defaultMessagesDirectory, isOwnFolder, MESSAGE_FOLDER_ENV, migratePrivateRuntimeFile, privateRuntimeFolder, privateRuntimeFolderAsync, readPrivateRuntimeFile, readPrivateRuntimeFileAsync, RUNTIME_FOLDER_ENV, isAccessRefused, RuntimeFolderDeniedError, RuntimeFolderError, RuntimeFolderTimeoutError, runtimeFolderHandoff, unprotectedRuntimeFolder, writePrivateRuntimeFile } from './runtime-folder'
 import { isTimeout, privateFolder, privateFolderHandoff } from './private-folder'
-import { dockArguments, dockCommand, launchInOrder, probeOf, windowsStartScript, windowPath, windowPlaceOf } from '../hooks/board-dock'
+import { dockArguments, dockCommand, frontWindowScript, launchInOrder, probeOf, windowsStartScript, windowPath, windowPlaceOf } from '../hooks/board-dock'
 import type { LaunchResult, Rect } from '../hooks/board-dock'
 import { watchDockLaunch, watchStartLaunch } from './launch-watch'
 import { addressFileName } from '../hooks/receiver'
@@ -2419,7 +2419,8 @@ const launchThroughBoard = async (address: string, canLaunchHere: boolean): Prom
       method: 'POST',
       headers: { 'x-board-token': tokenOf(address), 'content-type': 'application/json' },
       // `waitRedeem`: the board waits for the window to load its code, and says whether it did.
-      body: JSON.stringify({ asApp: true, waitRedeem: true }),
+      // `skipIfLaunching`: a launch already under way is not doubled (#2141).
+      body: JSON.stringify({ asApp: true, waitRedeem: true, skipIfLaunching: true }),
       signal: AbortSignal.timeout(openWaitMs(20_000)),
     })
     if (answer.ok) {
@@ -2496,11 +2497,13 @@ const ping = async (running: Running, waitMs = 1500): Promise<Record<string, unk
   }
 }
 
-// A board page counts as an open window only if it reported itself visible within this long. A visible page keeps a
-// board request open, and the server counts a waiting page as having asked just now (#359); a hidden or minimized one
-// does not count, so opening the board then shows a window (#265). Only a test process may shorten it.
-const PAGE_OPEN_MS = (): number => (process.env.AGENT_BOARD_TEST_PID && Number(process.env.AGENT_BOARD_PAGE_OPEN_MS) > 0 ? Math.min(Number(process.env.AGENT_BOARD_PAGE_OPEN_MS), 10_000) : 10_000)
-// 'open': a page reported itself in front lately. 'unkeyed': one did, but a host is asking for
+// A board page counts as an open window when it asked within this long, in sight or not (#2141): a page keeps a board
+// request open, and the server counts a waiting page as having asked just now (#359); a hidden one still asks. The run
+// brings it forward instead of opening a second window. A board from before #2141 reports no pageHeardAgo: there only a
+// page that reported itself visible within 10 s counts (#265). Only a test process may shorten either limit.
+const PAGE_OPEN_MS = (limit = 10_000): number => (process.env.AGENT_BOARD_TEST_PID && Number(process.env.AGENT_BOARD_PAGE_OPEN_MS) > 0 ? Math.min(Number(process.env.AGENT_BOARD_PAGE_OPEN_MS), limit) : limit)
+const PAGE_HEARD_MS = 150_000
+// 'open': a page asked lately, in sight or not. 'unkeyed': one did, but a host is asking for
 // approvals and that page cannot answer them (opened from the printed address, or reloaded, which
 // drops its secret), so the board is asked to open one that can (D3, #1318). Over SSH the board opens
 // nothing, so an open page counts as open. 'none': no page.
@@ -2508,7 +2511,10 @@ type PageState = 'none' | 'open' | 'unkeyed'
 const openPageState = async (server: RunningServer): Promise<PageState> => {
   if (server.isNew) return 'none'
   const answer = await ping({ pid: 0, port: server.port, url: server.url, path: '', built: '' })
-  if (answer === null || answer === 'silent' || typeof answer.pageAgo !== 'number' || answer.pageAgo < 0 || answer.pageAgo >= PAGE_OPEN_MS()) return 'none'
+  if (answer === null || answer === 'silent') return 'none'
+  const isHeard = typeof answer.pageHeardAgo === 'number'
+  const ago = isHeard ? answer.pageHeardAgo : answer.pageAgo
+  if (typeof ago !== 'number' || ago < 0 || ago >= PAGE_OPEN_MS(isHeard ? PAGE_HEARD_MS : 10_000)) return 'none'
   return answer.wantsKeyedPage === true && !(process.env.SSH_CONNECTION || process.env.SSH_TTY) ? 'unkeyed' : 'open'
 }
 
@@ -3260,9 +3266,13 @@ const openBoard = async (mayLaunch: boolean): Promise<OpenResult> => {
     return { kind: 'refused', server, note: s.serveKeptNoLink, isBusy: false }
   }
   if (!mayLaunch) return { kind: 'link', server, url: link.url, hint: 'plain' }
-  // A page in front: no second window, and the link is there in case it is not the person's.
+  // An open page: no second window, it is brought forward, and the link is there in case it is not
+  // the person's.
   const page = await openPageState(server)
-  if (page === 'open') return { kind: 'link', server, url: link.url, hint: 'already' }
+  if (page === 'open') {
+    await bringForward(server.url)
+    return { kind: 'link', server, url: link.url, hint: 'already' }
+  }
   const launch = await launchThroughBoard(server.url, page === 'none')
   if (launch === 'busy' || launch === 'nolink') return { kind: 'refused', server, note: s.serveBusy, isBusy: launch === 'busy' }
   if (launch === 'redeemed') return { kind: 'opened', server }
@@ -3270,6 +3280,47 @@ const openBoard = async (mayLaunch: boolean): Promise<OpenResult> => {
   if (page === 'unkeyed') return { kind: 'link', server, url: link.url, hint: 'already' }
   // A board a test started opens no window, so there is no browser to name.
   return { kind: 'link', server, url: link.url, hint: isNoWindowHere() ? 'plain' : 'none' }
+}
+
+// Brings the board's open window forward, on Windows only (#2141): macOS and Linux print the
+// already-open link and start no window. The board hands its pages a fresh mark for their title,
+// and a PowerShell run (hooks/board-dock.ts, frontWindowScript) restores the window that holds it.
+// Whether a window came forward or not, the run prints the same line with its link. A test process
+// runs no PowerShell: AGENT_BOARD_TEST_FRONT names the program that stands in for it, if any.
+const FRONT_WAIT_MS = 3000
+const bringForward = async (address: string): Promise<void> => {
+  if (process.platform !== 'win32') return
+  const isTest = Boolean(process.env.AGENT_BOARD_TEST_PID)
+  const standIn = isTest ? process.env.AGENT_BOARD_TEST_FRONT : undefined
+  if (isTest && !standIn) return
+  let mark: unknown
+  try {
+    const answer = await fetch(`http://127.0.0.1:${new URL(address).port}/api/front`, {
+      method: 'POST',
+      headers: { 'x-board-token': tokenOf(address), 'content-type': 'application/json' },
+      body: '{}',
+      signal: AbortSignal.timeout(3000),
+    })
+    // A board from before #2141 has no such route: nothing is brought forward.
+    if (answer.ok) mark = ((await answer.json()) as { mark?: unknown }).mark
+    else await answer.arrayBuffer()
+  } catch { return }
+  // A page between two requests puts the mark up with its next one, so the lookup waits for it
+  // (FRONT_WAIT_MS); one that never does (frozen, asleep) leaves the link as the way in.
+  if (typeof mark !== 'string' || !/^[0-9a-f]{12}$/.test(mark)) return
+  const shown = mark
+  const limitMs = isTest && Number(process.env.AGENT_BOARD_FRONT_MS) > 0 ? Number(process.env.AGENT_BOARD_FRONT_MS) : FRONT_WAIT_MS + 4000
+  await new Promise<void>(done => {
+    try {
+      const child = standIn
+        ? spawn(process.execPath, [standIn, shown], { stdio: 'ignore', windowsHide: true }) // start-ok: a test process's stand-in, by the running Node (#2141)
+        : spawn(system32('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(frontWindowScript(shown, FRONT_WAIT_MS), 'utf16le').toString('base64')], { stdio: 'ignore', windowsHide: true }) // start-ok: board-server helper (#2214 changes how it is started)
+      // A run that finds no window, fails or is stopped at the limit leaves the link as the way in.
+      watchStartLaunch(child, () => done(), { timers: realTimers, limitMs })
+    } catch {
+      done()
+    }
+  })
 }
 
 const sshHintOf = (url: string): string => s.serveSshHint(pagePortOf(url), sshTargetOf(process.env), url)
@@ -3282,6 +3333,12 @@ const linkNote = (url: string, hint: LinkHint): string =>
         : hint === 'none' ? s.serveBrowserNone(url)
           : s.boardPageLink(url)
 
+// The first line on a terminal (#2141), before the board is started or reached, so a cold start is
+// not silent. Only where a window may open; an agent's tool, a pipe or a log keeps one bare line.
+const sayOpening = (): void => {
+  if (mayLaunchHere() && process.stdout.isTTY === true) process.stdout.write(`${s.boardPageOpening}\n`)
+}
+
 // Prints the board, then the address of its page, started in the background if no page of this
 // copy is running yet (and opened in the browser then, unless --no-open). It returns at once, so
 // an agent's command tool is not left waiting on the server.
@@ -3291,6 +3348,7 @@ const serveBoard = async (): Promise<void> => {
   staleTimeoutMs()
   // `--serve` is what older command files and scripts still run: it opens the page like the plain
   // command and prints no text board before the address (#868). `--quiet-board` is now a no-op.
+  sayOpening()
   const opened = await openBoard(mayLaunchHere())
   const actualIdle = opened.server?.idleMs
   // A running page that keeps another idle limit says so; one with no limit says nothing (#2144).
@@ -3325,6 +3383,7 @@ const openPage = async (): Promise<{ note: string; isOpen: boolean }> => {
 }
 
 const openPageSurface = async (): Promise<void> => {
+  sayOpening()
   const opened = await openBoard(mayLaunchHere())
   if (opened.kind === 'refused') {
     process.exitCode = 1

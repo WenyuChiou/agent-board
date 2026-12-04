@@ -137,6 +137,8 @@ export type ServeOptions = {
   openRedeemMs?: number
   // The tests' smaller cap on one-use open links kept at once; the board keeps OPEN_LINK_MAX.
   openLinkMax?: number
+  // The tests' shorter time a launch stays under way with no window; the board uses OPENING_MS.
+  openingMs?: number
 }
 
 type Result = { ok: boolean; note: string }
@@ -172,6 +174,11 @@ const PAGE_SESSION_MAX = 64
 // After its opener says yes, /api/open waits this long for the window to load the page, so a board
 // command says "opened" only when the page really was (#1650).
 const OPEN_REDEEM_MS = 5000
+// A launcher that said yes or could not tell (#2141): until its window loads its link, or this long
+// after, the launch is under way and a command that asks starts no second window.
+const OPENING_MS = 30_000
+// How long the pages are handed the mark that brings their window forward (#2141, /api/front).
+const FRONT_MARK_MS = 10_000
 
 type RawRefusal = { reason: ApprovalRefusalReason; at: string } | 'unreadable' | null
 
@@ -545,7 +552,8 @@ export const startServer = (o: ServeOptions): void => {
   // Which board pages are open (#265). A page names itself in x-board-page on every poll; loading the page counts until its
   // first poll. The terminal board and other scripts read GET /api/board without that header and do not count. A page that
   // says it left is dropped alone, so another page that is still open stays counted. Only a page that reported itself visible
-  // counts as a window the person can see; a hidden or minimized one does not. When a newer page has asked, an older page is
+  // counts as a window the person can see (pageAgo); the board command counts a hidden one that still asks as open too
+  // (pageHeardAgo, #2141). When a newer page has asked, an older page is
   // told it was replaced and stops asking.
   const pages = new Map<string, { seq: number; at: number; visible: boolean }>()
   let loadedAt = 0
@@ -601,6 +609,26 @@ export const startServer = (o: ServeOptions): void => {
     let latest = loadedAt
     for (const one of pages.values()) if (one.visible && one.at > latest) latest = one.at
     return latest === 0 ? null : now - latest
+  }
+  // How long ago any page, in sight or not, last loaded or asked (#2141): the board command counts
+  // it as open, and brings it forward, for PAGE_STALE_MS. pageAgo keeps its meaning for hooks.
+  const pageHeardAgo = (now: number): number | null => {
+    touchWaiting(now)
+    let latest = loadedAt
+    for (const one of pages.values()) if (one.at > latest) latest = one.at
+    return latest === 0 ? null : now - latest
+  }
+  // The mark the pages put into their title while a command brings their window forward.
+  let front: { mark: string; until: number } | null = null
+  // Launches under way, by open link: until when each counts (Infinity while its launcher has not answered). Each
+  // request keeps its own, so an overlapping one that fails does not end another still under way.
+  const launching = new Map<string, number>()
+  const isLaunching = (now: number): boolean => {
+    for (const [code, until] of launching) {
+      if (now < until) return true
+      launching.delete(code)
+    }
+    return false
   }
   let isStopping = false
   let isMoved = false
@@ -924,6 +952,7 @@ export const startServer = (o: ServeOptions): void => {
       if (entry.pairKey !== '') entry.used = true
       else openLinks.delete(code)
       redeemWaiters.get(code)?.()
+      launching.delete(code)
       const session = mintPageSession(now)
       loadedAt = Date.now()
       lastSeen = loadedAt
@@ -1105,7 +1134,7 @@ export const startServer = (o: ServeOptions): void => {
             if (!isLan) refreshApprovalFiles(now)
             const refusal = !isLan ? formatRefusal(rawRefusal, lastPassedAskAt, o.s) : undefined
             const approvalsShown = approvalsPayload([...approvals.values()].map(one => one.item), view, isLan, !isLan && secretOf(req.headers, now) !== '', o.s, { isLockdown: isApprovalOff, isOff: !isLan && isUserOff, refusal })
-            const payload = { model: serveModel(view, o.pending(false), o.s, sending, isLan, isLan ? handledOnly(state) : state, o.allowResume, group, o.routes), replies: [...replies.values()], messaging: isLan ? undefined : state, barStyle: o.barStyle?.() ?? 'ink', lang: o.language?.() ?? 'auto', now, ...(approvalsShown === undefined ? {} : { approvals: approvalsShown }) }
+            const payload = { model: serveModel(view, o.pending(false), o.s, sending, isLan, isLan ? handledOnly(state) : state, o.allowResume, group, o.routes), replies: [...replies.values()], messaging: isLan ? undefined : state, barStyle: o.barStyle?.() ?? 'ink', lang: o.language?.() ?? 'auto', now, ...(approvalsShown === undefined ? {} : { approvals: approvalsShown }), ...(!isLan && front !== null && now < front.until ? { front: front.mark } : {}) }
             // The page already compares its clock at minute precision. Keep that refresh boundary
             // without treating each millisecond as changed content; replies and receipts stay exact.
             const fingerprint = JSON.stringify(payload, (key, value) => key === 'now' ? Math.floor(value / 60000) : value)
@@ -1161,7 +1190,7 @@ export const startServer = (o: ServeOptions): void => {
           // line stays `now` but the card's text changes, so the pages that wait are woken too.
           if (messaging.holdIsLong(hold, now) !== wasLong) wakeAll()
         }
-        return json(res, 200, { ...o.ping, sending: [...sending].filter(one => !one.startsWith('card:')).length + (codexReceiver?.sending() ?? 0) + (codexAppReceiver?.sending() ?? 0) + (codexCliReceiver?.sending() ?? 0) + (openclawReceiver?.sending() ?? 0), pageAgo: pageAgo(Date.now()), wantsKeyedPage: o.open !== undefined && !isApprovalOff && (hasAsked || isUserOff || isSwitchWanted) && !hasLiveSecret(Date.now()) })
+        return json(res, 200, { ...o.ping, sending: [...sending].filter(one => !one.startsWith('card:')).length + (codexReceiver?.sending() ?? 0) + (codexAppReceiver?.sending() ?? 0) + (codexCliReceiver?.sending() ?? 0) + (openclawReceiver?.sending() ?? 0), pageAgo: pageAgo(Date.now()), pageHeardAgo: pageHeardAgo(Date.now()), wantsKeyedPage: o.open !== undefined && !isApprovalOff && (hasAsked || isUserOff || isSwitchWanted) && !hasLiveSecret(Date.now()) })
       }
       return json(res, 404, {})
     }
@@ -1172,6 +1201,14 @@ export const startServer = (o: ServeOptions): void => {
       const code = mintOpenLink(clockNow())
       if (code === null) return json(res, 503, { error: 'busy' })
       return json(res, 200, { url: `http://127.0.0.1:${port}/open/${code}` })
+    }
+    // A board command brings this board's window forward (#2141): a fresh mark goes to the pages
+    // with the board (the answer to any POST wakes the waiting ones), and the command looks for it
+    // in the windows' titles.
+    if (url.pathname === '/api/front') {
+      if (isLan || !isClientToken || req.headers.origin !== undefined) return json(res, 403, {})
+      front = { mark: randomBytes(6).toString('hex'), until: Date.now() + FRONT_MARK_MS }
+      return json(res, 200, { mark: front.mark })
     }
     if (url.pathname === '/api/page-gone' && !isLan) {
       // The page is gone for good: a poll of it that was already on its way must not bring it back as an open page.
@@ -1251,6 +1288,9 @@ export const startServer = (o: ServeOptions): void => {
         // Only the board script on the computer asks the board to open its page.
         if (o.open === undefined) return json(res, 404, {})
         if (!isClientToken || req.headers.origin !== undefined) return json(res, 403, {})
+        // A launch under way (#2141): a command that asks starts no second window, and hears that a
+        // window was started.
+        if (body.skipIfLaunching === true && isLaunching(Date.now())) return json(res, 200, { isOpen: true, hasTried: true, isRedeemed: false })
         for (const [key, one] of pairKeys) if (one.until < now) pairKeys.delete(key)
         // A used key stays known until it expires, so it is never pushed out early; past this many
         // in two minutes, or with approvals off, the page opens with no key.
@@ -1263,11 +1303,14 @@ export const startServer = (o: ServeOptions): void => {
         }
         let isRedeemed = false
         const redeemed = new Promise<void>(done => redeemWaiters.set(openCode, () => { isRedeemed = true; done() }))
+        launching.set(openCode, Infinity)
         const tried = await o.open(`http://127.0.0.1:${port}/open/${openCode}${key === '' ? '' : `#k=${key}`}`, body.asApp === true).catch(() => false)
         // An 'unknown' launch may still bring a window: like 'started', its link and key are kept
         // until the window loads them or they expire (OPEN_LINK_MS, APPROVAL_KEY_MS), and the caller
         // launches no second window (#2141).
         const isOpen = tried === true || tried === 'started' || tried === 'unknown'
+        if (isOpen && !isRedeemed) launching.set(openCode, Date.now() + (o.openingMs ?? OPENING_MS))
+        else launching.delete(openCode)
         // A launcher that said yes is no proof of a window: a caller that asks (`waitRedeem`) hears
         // "opened" only when this window loaded its page, and prints a link otherwise. One that does
         // not ask gets the answer at once.
