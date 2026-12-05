@@ -82,6 +82,7 @@ import type { QuestionCapture, QuestionLedger, QuestionProofs, QuestionRecord } 
 import { sha256 } from '../hooks/sha256'
 import { currentTidyCandidate, previewTidy, tidySelector, type TidyCandidate, type TidyPreview, type TidySelector } from '../hooks/tidy'
 import { codexSignal, isStrongRun, runLookupId } from '../hooks/runs'
+import { runMarked } from '../hooks/codex'
 import { findSessionFile, readSessionFolder, readSessionMeta } from './codex-history'
 import { CODEX_APP_ORIGINATOR } from './codex-app-receiver'
 import type { CodexAppSession } from './codex-app-receiver'
@@ -1888,6 +1889,8 @@ const tidyCount = (isNow: boolean, isStrict = false, isCleanUp = false, counted?
   // The blocks that ask which a try has archived, by session, with the lines they had then.
   const moved = new Map<string, string>()
   const runCache = new Map<string, boolean>()
+  // The ids among them whose history proves a run that names no parent (#2272).
+  const looseRuns = new Set<string>()
   const codexHome = resolve(flag('--codex-dir') ?? (process.env.CODEX_HOME || join(homedir(), '.codex')))
   const cursorPath = `${path.replace(/\.md$/i, '')}-run-cursor.txt`
   const cursor = read(cursorPath).trim()
@@ -1905,9 +1908,9 @@ const tidyCount = (isNow: boolean, isStrict = false, isCleanUp = false, counted?
       historyDays = historyDaysOf(found.kind === 'ok' ? found.text : '')
     } catch {}
   }
-  const count = archiveOut((text, isLast) => {
+  const count = archiveOut((given, isLast) => {
     closing = []
-    const lines = text.split(/\r?\n/)
+    const lines = given.split(/\r?\n/)
     const spans = scanBlocks(lines)
     const runs = new Set<number>()
     const ids = [...new Set([...spans].sort((a, b) => b.updated - a.updated || b.start - a.start).flatMap(span => {
@@ -1923,10 +1926,27 @@ const tidyCount = (isNow: boolean, isStrict = false, isCleanUp = false, counted?
       if (runCache.size >= 50) break
       const file = findSessionFile(codexHome, id)
       const signal = file === null ? undefined : codexSignal(true, file, readSessionMeta(file, id))
-      runCache.set(id, signal !== undefined && isStrongRun(signal))
+      // Only a run another session started goes at once; a run with no parent stays on the board (#2272).
+      runCache.set(id, signal !== undefined && isStrongRun(signal) && signal.parent !== undefined)
+      if (signal !== undefined && isStrongRun(signal) && signal.parent === undefined) looseRuns.add(id)
       nextCursor = lookupKey(id)
     }
     for (const span of spans) if (span.isClosed && runCache.get(runLookupId(lines[span.start] ?? '') ?? '') === true) runs.add(span.start)
+    // A block its history proves a run with no parent stays, marked as a run, so the board counts it
+    // on the Background runs line instead of drawing it as a person's row (#2272). Only its marker
+    // line changes; every other byte stays.
+    const raw = given.split('\n')
+    let isMarked = false
+    for (const span of spans) {
+      const line = raw[span.start] ?? ''
+      if (!span.isClosed || !looseRuns.has(runLookupId(line) ?? '')) continue
+      const marked = runMarked(line)
+      if (marked !== line) {
+        raw[span.start] = marked
+        isMarked = true
+      }
+    }
+    const text = isMarked ? raw.join('\n') : given
     if (!isNow && counted) counted(countManualDone(parseProgress(text), now, (_key, project, task) => handKeptSeenAt(seen, project, task, now)))
     // A block that still asks goes only when the explicit archive's own check passes for it (#174).
     // A board busy enough to change on every try would skip the whole sweep, so the last try checks
@@ -1951,7 +1971,7 @@ const tidyCount = (isNow: boolean, isStrict = false, isCleanUp = false, counted?
       // Another agent's write during the question check (a new `[?]` step) is read again before
       // anything is archived. One that lands after this read is caught by `rewrite` once the
       // archive is written, and the next try starts again from it.
-      if (asking.length > 0 && read(path) !== text) return AGAIN
+      if (asking.length > 0 && read(path) !== given) return AGAIN
     }
     const blocks = takeArchivable(text, now, undefined, s, isNow, span => kept.has(span.start), span => runs.has(span.start), { staleMs: staleTimeoutMs(), gone: goneBlocksOf(parseProgress(text)) })
     const manual = !isNow && !isCleanUp && !isHandKeptMoveOn
@@ -1961,7 +1981,7 @@ const tidyCount = (isNow: boolean, isStrict = false, isCleanUp = false, counted?
     // and moves the ones dated more than the history days ago (#922).
     const history = isNow || isCleanUp ? null : sweepHistory(manual.text, now, historyDays, s)
     const entries = [...blocks.entries, ...manual.entries, ...(history?.entries ?? [])]
-    if (entries.length === 0) return history === null || history.text === manual.text ? null : { text: history.text, entries: [] }
+    if (entries.length === 0) return history === null || history.text === manual.text ? isMarked ? { text: manual.text, entries: [] } : null : { text: history.text, entries: [] }
     // A verified run goes without keeping its questions, so they close with its block (#511); the
     // ledger would otherwise keep them open with no block left to hide them. A try that does not land
     // (another session's write, a retry) closes none.

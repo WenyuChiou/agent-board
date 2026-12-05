@@ -8,7 +8,7 @@ import { deflateRawSync, inflateRawSync } from 'node:zlib'
 import { installCommand, installContext } from './setup-command.mjs'
 import { findProgram, permitStarts, startProgramSync, useDataFolder } from './child-start.mjs'
 import { isNewer, newestUse } from './setup-discovery.mjs'
-import { blockClaimOf, blockHostOf, boardConfirmedReport, claimText, cleanAntigravityIdentity, codexClaimOf, codexEvent, codexEvents, codexReport, dropCodexBlock, folderProject, isLifecycleStep, limitReport, localAgentLifecycleStep, planReport, hookParentClaim, putCodexBlock, questionSteps, resolveAntigravityIdentity, seenClaimOf, sessionTitle, validateCodexReport } from '../hooks/codex'
+import { blockClaimOf, blockHostOf, boardConfirmedReport, claimText, cleanAntigravityIdentity, codexClaimOf, codexEvent, codexEvents, codexReport, dropCodexBlock, folderProject, markCodexRunBlock, isLifecycleStep, limitReport, localAgentLifecycleStep, planReport, hookParentClaim, putCodexBlock, questionSteps, resolveAntigravityIdentity, seenClaimOf, sessionTitle, validateCodexReport } from '../hooks/codex'
 import type { AntigravityIdentity, CodexReport } from '../hooks/codex'
 import { hermesHome } from '../hooks/hermes-home'
 import { agentHooks, BOARD_FOR, editHermesSetup, hasInstallerAntigravityHook, hermesEvents as connectorHermesEvents, HOOK_WORKER, isReleased, readConfig } from '../hooks/connect-pure'
@@ -1319,6 +1319,36 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       const next = Buffer.from(dropCodexBlock(before.toString('latin1'), owner), 'latin1')
       if (!next.equals(before)) atomic(progress, next, checkDeadline)
     }
+    // Other writers (the Claude plugin, the page) do not take this lock: read the file again just
+    // before the replace and after it, and mark the fresh bytes when it moved, so their write survives.
+    // The mark is idempotent, and checkDeadline bounds the retries.
+    const markRunBlock = (owner: string): void => {
+      const changed = new Error('PROGRESS_CHANGED')
+      let hasRaced = false
+      for (;;) {
+        checkDeadline()
+        const before = readBytes(progress)
+        if (before === null) return
+        const next = Buffer.from(markCodexRunBlock(before.toString('latin1'), owner), 'latin1')
+        if (next.equals(before)) return
+        // Test-only seam: lands one line from another writer between this read and the replace.
+        const racing = process.env.AGENT_BOARD_TEST_PROGRESS_RACE
+        if (racing !== undefined && !hasRaced) {
+          hasRaced = true
+          writeFileSync(progress, Buffer.concat([before, Buffer.from(racing, 'latin1')]))
+        }
+        try {
+          atomic(progress, next, () => {
+            checkDeadline()
+            if (!(readBytes(progress) ?? Buffer.alloc(0)).equals(before)) throw changed
+          })
+        } catch (error) {
+          if (error === changed) continue
+          throw error
+        }
+        if ((readBytes(progress) ?? Buffer.alloc(0)).equals(next)) return
+      }
+    }
     let isFirstSessionEvent = false
     let reportCut = 0
     let reportDropped = 0
@@ -1352,18 +1382,23 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       if (mode !== '--codex-report' && original !== null && sourceAt < (original.appliedAt ?? Date.parse(original.updated))) {
         const signal = cleanSignal(run)
         // A newer explicit person statement is never undone by older run proof.
-        if (signal === undefined || !isStrongRun(signal) || isStrongRun(original) || original.origin === 'person' && original.isWeak !== true) return original
-        // Origin proof can arrive late without reopening an older lifecycle event.
-        const { isWeak: _isWeak, ...kept } = original
+        // A strong record with no parent still takes a late proof that names one (#2272).
+        if (signal === undefined || !isStrongRun(signal) || isStrongRun(original) && (original.parent !== undefined || signal.parent === undefined) || original.origin === 'person' && original.isWeak !== true) return original
+        // Origin proof can arrive late without reopening an older lifecycle event. A hint's parent was a guess.
+        const { isWeak: _isWeak, parent: _parent, ...kept } = original
         const report = { ...kept, origin: 'run' as const, ...(signal.parent === undefined ? {} : { parent: signal.parent }) }
-        withdrawRunBlock(owner)
+        // A run that names no parent keeps its block, marked as a run, so it counts with the background runs.
+        if (signal.parent === undefined) markRunBlock(owner)
+        else withdrawRunBlock(owner)
         atomic(recordFile, `${JSON.stringify(report, null, 2)}\n`, checkDeadline, true)
         return report
       }
       const history = agent === 'codex' && mode === '--codex-report' && original === null ? findSessionFile(dirname(configs.codex!), session) : null
       const meta = history === null ? null : readSessionMeta(history, session)
       const origin = withSignal(original, cleanSignal(run) ?? (meta === null ? undefined : codexSignal(true, history, meta)))
-      const isRun = isStrongRun(origin)
+      // A run another session started writes no block: its parent's row counts it. A run that names
+      // no parent writes one, marked as a run, and shows in the Background runs line (#2272).
+      const isRun = isStrongRun(origin) && origin.parent !== undefined
       const bytes = isRun ? Buffer.alloc(0) : readBytes(progress) ?? Buffer.alloc(0)
       const text = bytes.toString('utf8')
       const previous = original === null || mode === '--codex-report' || isRun ? original : boardConfirmedReport(text, original, owner)
@@ -1431,8 +1466,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
           : 'report' as const,
       } : base
       const priorActivity = previous?.activity ?? []
-      // Only a weak hint needs a parent; a strong run keeps its record without a block.
-      const parent = origin.origin !== 'run' ? undefined : isRun ? origin.parent : origin.parent ?? pickParent(parseProgress(text), initial.project, Date.parse(clock), [owner, owner.slice(0, 8), session]) ?? undefined
+      // Only a weak hint guesses a parent; a strong run keeps the one its host named, or none.
+      const parent = origin.origin !== 'run' ? undefined : isStrongRun(origin) ? origin.parent : origin.parent ?? pickParent(parseProgress(text), initial.project, Date.parse(clock), [owner, owner.slice(0, 8), session]) ?? undefined
       const marked = { ...(origin.origin === undefined ? {} : { origin: origin.origin }), ...(parent === undefined ? {} : { parent }), ...(origin.isWeak === true ? { isWeak: true as const } : {}) }
       const { origin: _origin, parent: _parent, isWeak: _isWeak, ...lifecycle } = initial
       const directory = agent === 'codex' && mode === '--codex-event' && name !== ''
@@ -1491,7 +1526,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         // A lazy history file can prove that a block written from a hint is a run.
         // Once the record is strong, later reports still never read the board.
         saveFullText()
-        if (original !== null && !isStrongRun(original)) withdrawRunBlock(owner)
+        if (original !== null && (!isStrongRun(original) || original.parent === undefined)) withdrawRunBlock(owner)
         atomic(recordFile, `${JSON.stringify(report, null, 2)}\n`, checkDeadline, true)
         return report
       }
