@@ -20,7 +20,8 @@ const echo = (words, expected) => fixture((unused, f) => {
   writeFileSync(join(data, 'agent-board.mjs'), 'process.stdout.write(JSON.stringify(process.argv.slice(2)))\n')
   const result = invoke(f, launcher, words(data, f.env.CLAUDE_PROGRESS_FILE))
   succeeded(result)
-  assert.match(result.stderr, /is a different build \(newer, or edited\)\. It runs as it is\./)
+  // #2146: a board from no release runs with no line about it.
+  assert.equal(result.stderr, '')
   const argv = JSON.parse(result.stdout)
   assert.deepEqual(argv, expected(data, f.env.CLAUDE_PROGRESS_FILE))
   assert.equal(argv[0], 'stop')

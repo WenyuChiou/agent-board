@@ -20,6 +20,7 @@ import assert from 'node:assert/strict'
 import { pickSurface, AGENT_ENV_VARS, sshTargetOf, pagePortOf } from '../hooks/surface.ts'
 import { BOARD_SCRIPT } from '../hooks/board-script.ts'
 import { replaceEntryCall } from './page-reader-fixture.mjs'
+import { openBoardView } from './e2e/lib/surfaces.mjs'
 import { boardRun, geminiBoardCommand, normalizeCommandPath, opencodeBoardCommand } from '../hooks/board-commands.ts'
 import { RELEASED } from '../hooks/released.ts'
 import { makeFolderCommand, moveFileCommand } from '../hooks/old-months-run.ts'
@@ -2491,6 +2492,7 @@ test('live blocks of every agent refuse forged web archives without writes and t
       const response = await board.call('POST', request.path, { body: request.body })
       return { ok: response.status < 300, json: async () => response.json() }
     } })
+    openBoardView(dom, 'all', /^\+\d+$/, EN.pgOthers, /^\+\d+ more$/)
     // A running task keeps its Archive button and says why it cannot be archived only once it is pressed.
     assert.ok(!dom.node('board').textContent.includes('Still running'), dom.node('board').textContent)
     const archives = dom.buttons().filter(button => button.textContent === 'Archive')
@@ -2519,6 +2521,7 @@ test('live blocks of every agent refuse forged web archives without writes and t
 
 test('page Confirm done buttons act once with exact fingerprints and journal all new ticks in three languages', { timeout: 30_000 }, async () => {
   const labels = { en: 'Confirm done', 'zh-TW': '確認完成', 'zh-CN': '确认完成' }
+  const strings = { en: EN, 'zh-TW': ZH_TW, 'zh-CN': ZH_CN }
   for (const lang of Object.keys(labels)) {
     const board = await page('', {}, ['--lang', lang])
     try {
@@ -2534,6 +2537,7 @@ test('page Confirm done buttons act once with exact fingerprints and journal all
         assert.equal(response.status, 200, response.body)
         return { ok: true, json: async () => response.json() }
       } })
+      openBoardView(dom, 'all', strings[lang].pgStopped)
       const buttons = node => node.childNodes.flatMap(child => [...(child.tag === 'button' ? [child] : []), ...buttons(child)])
       const confirms = buttons(dom.node('board')).filter(button => button.textContent === labels[lang])
       // The hand-kept Manual task has an open question, so it sits on the Needs you sheet and offers Done there:
@@ -3818,6 +3822,9 @@ const pageDom = async (html, first, { post, confirm, messaging, copyAllowed = fa
     getAttribute(name) {
       return this.attributes[name] ?? null
     }
+    removeAttribute(name) {
+      delete this.attributes[name]
+    }
     addEventListener(name, run) {
       this.events[name] = run
     }
@@ -4619,6 +4626,16 @@ test('every serve page action on every card kind from every agent answers with a
             return { ok: false, json: async () => ({ note: serverNote }) }
           } finally { fixture.disable(); refreshed = runtime.serveModel(runtime.view(), runtime.pending(), runtime.s) }
         } })
+        const model = projected.model
+        const s = runtime.s
+        const folds = [
+          model.groups.length && s.pgOthers,
+          (model.idle.length || model.stopped.length) && s.pgStopped,
+          model.recent.length && s.pgDone,
+          (model.older.length || model.reminder.length) && s.groupOlderCount(model.older.length + model.reminder.length),
+          model.hidden.length && s.hiddenCount(model.hidden.length),
+        ].filter(Boolean)
+        openBoardView(dom, 'all', ...folds)
         // Copy again lives inside .state and only appears once something was copied; it is not an offered action.
         const afterLine = [runtime.s.serveMore, runtime.s.pgCopyAgain]
         const actionButtons = dom.buttons().filter(button => !afterLine.includes(button.textContent) && !String(button.className ?? '').split(' ').includes('q-toggle')).flatMap(button =>
@@ -4817,6 +4834,7 @@ test("a background reply's result on the page appears next to its card", { timeo
           return { ok: response.status < 400, json: async () => response.json() }
         },
       })
+      openBoardView(dom, 'all', EN.pgStopped)
       const box = dom.boxes().find(node => node.getAttribute('data-key').startsWith(`${ask.key}\u0001`))
       assert.ok(box, agent)
       box.value = 'Synthetic reply'
@@ -4928,7 +4946,7 @@ test("a refusal caused by another agent's change stays next to the page card aft
   } finally { await board.close() }
 })
 
-test('the page line for questions in stopped sessions opens the Older shelf, and Show all draws the rest without the server', async () => {
+test('one press on the Older line draws every older question without the server', async () => {
   const board = await page()
   try {
     const html = (await board.call('GET', `/?t=${board.token}`)).body
@@ -4940,23 +4958,15 @@ test('the page line for questions in stopped sessions opens the Older shelf, and
     const shown = () => walk(dom.node('board')).filter(node => node.className === 'q').length
     const navigation = () => walk(dom.node('board')).filter(node => node.tag === 'button' && node.getAttribute('data-nav') !== null)
     // The Needs you sheet's foot says how many old questions are kept for review and opens them in place.
-    const line = walk(dom.node('board')).find(node => node.tag === 'p' && node.textContent === words.pgOlder.replace('\u0001', '12'))
-    assert.ok(line, 'the line for the questions of stopped sessions')
-    const showAll = words.showAllQuestions.replace('\u0001', '12')
-    const seeAll = navigation().find(button => button.textContent === words.pgSeeAll)
+    const earlier = words.groupOlderCount.replace('\u0001', '12')
+    const seeAll = navigation().find(button => button.textContent === earlier)
     assert.ok(seeAll)
     assert.equal(seeAll.getAttribute('aria-expanded'), 'false')
-    assert.deepEqual(navigation().map(button => button.textContent), [words.pgSeeAll, showAll])
-    assert.equal(shown(), 10)
+    assert.equal(shown(), 0)
     seeAll.click()
     await dom.flush()
     assert.equal(seeAll.getAttribute('aria-expanded'), 'true')
-    const all = navigation().find(button => button.textContent === showAll)
-    assert.ok(all)
-    all.click()
-    await dom.flush()
     assert.equal(shown(), 12)
-    assert.equal(navigation().some(button => button.textContent === showAll), false)
     // The choice survives the next redraw, and none of this reached the server.
     await dom.redraw({ ...model })
     assert.equal(shown(), 12)
@@ -4972,6 +4982,7 @@ test('the page offers Already answered, hide on an Older question that can be hi
     const entry = (index, canHide) => ({ key: `older:retained::synthetic-${index}@synthetic-${index}`, canHide, project: 'Demo', agent: 'codex', task: `Plan ${index}`, text: `Synthetic question ${index}, OK?`, note: '', context: '', when: '9 days ago', questionId: `synthetic-${index}` })
     const model = { counts: { waiting: 0, active: 0, due: 0, today: 0 }, groups: [], hidden: [], idle: [], stopped: [], turns: [], recent: [], asks: [], reminder: [], older: [entry(0, true), entry(1, false)], stoppedAsking: 2 }
     const dom = await pageDom(html, model, { post: async () => ({ ok: true, json: async () => ({ ok: true, note: 'Hidden' }) }) })
+    openBoardView(dom, 'needs', EN.groupOlderCount(2))
     const walk = node => node.childNodes.flatMap(child => [child, ...walk(child)])
     const cards = walk(dom.node('board')).filter(node => node.tag === 'div' && node.getAttribute('data-card-key') !== null)
     const textOf = card => walk(card).filter(node => node.tag === 'button' || node.className === 'note').map(node => node.textContent)
@@ -5616,6 +5627,8 @@ test('every press on a page whose server restarted with a new key shows the offl
         },
         post: async () => { isRestarted = true; return rejected() },
       })
+      if (action === 'tick') openBoardView(dom, 'all', EN.pgOthers)
+      if (action === 'tidy') openBoardView(dom, 'all', EN.pgDone)
       await dom.settle()
       const words = JSON.parse(dom.node('words').textContent)
       assert.equal(dom.node('offline').textContent, '', action)
@@ -5786,6 +5799,8 @@ test('L5 restarted server: an old page tab disables its buttons and says how to 
           post: async request => response(await board.call('POST', request.path, { body: request.body })),
         })
         await dom.settle()
+        if (failure === 'tick') openBoardView(dom, 'all', EN.pgOthers)
+        if (failure === 'tidy') openBoardView(dom, 'all', EN.pgDone)
         let phone
         if (failure === 'poll') {
           const opened = await board.call('POST', '/api/lan', { body: {} })
@@ -5887,6 +5902,7 @@ test('an old page tab keeps its copy buttons working while the board is unreacha
       if (!isReachable) throw new Error('Synthetic connection refused')
       return { ok: true, json: async () => ({ model, now: 1 }) }
     } })
+    openBoardView(dom, 'all', EN.pgStopped)
     dom.boxes()[0].value = 'Synthetic copied reply'
     isReachable = false
     await dom.redraw(model)
@@ -6076,6 +6092,7 @@ test('a reachable file error replaces the offline line and restores the previous
 
 test('the page keeps actionable progress delays without connection inventory or native identifiers', async () => {
   const model = { counts: { waiting: 0, active: 0, due: 0, today: 0 }, asks: [], hidden: [], idle: [], stopped: [], groups: [], turns: [], recent: [] }
+  const strings = { en: EN, 'zh-TW': ZH_TW, 'zh-CN': ZH_CN }
   for (const lang of ['en', 'zh-TW', 'zh-CN']) {
     const board = await page('', {}, ['--lang', lang])
     try {
@@ -6117,6 +6134,7 @@ test('the page keeps actionable progress delays without connection inventory or 
           asks: [{ key: 'question', project: 'Synthetic', agent: 'codex', text: 'Review the route?', answers: [], canTick: true, receipt }],
           stopped: [{ key: 'task', agent: 'codex', title: 'Review the route', status: '', steps: [], receipt }],
         })
+        openBoardView(dom, 'all', strings[lang].pgStopped)
         const lines = []
         const collect = node => {
           if (node.tag === 'p' && String(node.className).split(' ').includes('receipt')) lines.push(node.textContent)
@@ -6140,6 +6158,7 @@ test('a reply typed for one session is dropped when the box is redrawn for anoth
     const model = async () => (await call('GET', '/api/board')).json().model
     const first = await model()
     const dom = await pageDom(html, first)
+    openBoardView(dom, 'all', EN.pgStopped)
     const [boxA] = dom.boxes()
     boxA.value = 'Synthetic draft meant for session A'
     // The same session drawn again, with a count changed: what is typed stays.
@@ -12506,9 +12525,11 @@ const cardMore = card => pressWalk(card).filter(node => node.tag === 'button' &&
 
 test('the page names each agent by its brand name on questions, older questions, the hidden shelf and the agent row', async () => {
   for (const lang of ['en', 'zh-TW', 'zh-CN']) {
+    const s = { en: EN, 'zh-TW': ZH_TW, 'zh-CN': ZH_CN }[lang]
     const html = await sourcePage(lang)
     for (const [agent, name] of Object.entries(EN.agentNames)) {
       const dom = await pageDom(html, cardsModel(agent))
+      openBoardView(dom, 'needs', s.groupOlderCount(2), s.hiddenCount(1))
       const markTitleOf = key => pressWalk(cardRoot(cardWithKey(dom, key))).find(node => node.className?.startsWith('ag '))?.getAttribute('title')
       assert.equal(markTitleOf('ask'), name)
       assert.equal(markTitleOf('retained'), name)
@@ -12532,6 +12553,7 @@ test('a Claude Code card says Claude Code, a hand-kept card shows a round check 
   model.asks.push({ ...model.asks[0], key: 'own-codex-ask', project: 'reservoir-paper', task: 'Paper sync', text: 'Reconnect the board', agent: 'codex', isOwn: true, canTick: true, tickFp: 'fp-codex-ask', fileLine: 25, answers: [] })
   model.groups[0].rows.push({ ...model.groups[0].rows[0], key: 'own-row', title: 'My task', agent: '', isOwn: true })
   const dom = await pageDom(await sourcePage(), model)
+  openBoardView(dom, 'all', EN.pgOthers)
   const markTitleOf = key => pressWalk(cardRoot(cardWithKey(dom, key))).find(node => node.className?.startsWith('ag '))?.getAttribute('title')
   assert.equal(markTitleOf('ask'), 'Claude Code')
   assert.equal(pressWalk(cardRoot(cardWithKey(dom, 'ask'))).some(node => node.className === 'who'), false)
@@ -12590,6 +12612,7 @@ test('an agent without a brand name keeps its own name', async () => {
 
 test("every card kind on the page carries its agent's mark", async () => {
   const dom = await pageDom(await sourcePage(), cardsModel())
+  openBoardView(dom, 'all', EN.groupOlderCount(2), EN.pgOthers, EN.pgStopped, EN.hiddenCount(1))
   // Questions (open and older) and task rows (open, idle and stopped) carry the mark once.
   for (const key of ['ask', 'retained', 'reminder', 'row', 'idle', 'stopped']) {
     const root = cardRoot(cardWithKey(dom, key))
@@ -12603,6 +12626,7 @@ test("every card kind on the page carries its agent's mark", async () => {
 
 test('a question card puts choices before its copy button and the hide button last', async () => {
   const dom = await pageDom(await sourcePage(), cardsModel())
+  openBoardView(dom, 'all', EN.pgOthers)
   const card = cardWithKey(dom, 'ask')
   // The answers come first; what More holds follows: the command, the link, the resume command, then Already answered, hide.
   assert.deepEqual(cardActionNodes(card).map(node => node.textContent), [EN.pgCopyChoice, EN.serveCopyCommand, EN.serveOpenLink, EN.serveCopyResume, EN.answeredHide])
@@ -12631,6 +12655,7 @@ test('a "#" followed by a number stays as written in card text, notes, folded st
   const model = viewed(base)
   model.view.working = model.view.all.open
   const dom = await pageDom(await sourcePage(), model)
+  openBoardView(dom, 'all')
   const askCard = cardWithKey(dom, 'ask')
   const question = pressWalk(askCard).find(node => node.className === 'q')
   const note = pressWalk(askCard).find(node => String(node.className).includes('note'))
@@ -12659,6 +12684,7 @@ test('a card with more than three actions shows two choices plus Copy/Send and t
   const model = cardsModel()
   model.asks[0] = { ...model.asks[0], answers: ['Yes', 'No', 'Maybe'] }
   const dom = await pageDom(await sourcePage(), model)
+  openBoardView(dom, 'all', EN.pgOthers)
   const card = cardWithKey(dom, 'ask')
   const actions = cardActionNodes(card)
   // Two choices + Copy choice show on line 2 (at most 3 controls); remaining choices, command, link, resume and hide wait behind the fold.
@@ -12735,6 +12761,7 @@ test('a card with nothing behind More shows no More button', async () => {
     model.asks[0] = { ...model.asks[0], command: null, reopen: null, link: null, canHide }
     model.groups[0].rows[0] = { ...model.groups[0].rows[0], resume: null, canConfirm: canHide }
     const dom = await pageDom(html, model)
+    openBoardView(dom, 'all', EN.pgOthers)
     const card = cardWithKey(dom, 'ask')
     assert.deepEqual(pressWalk(card).filter(node => node.className === 'choice' && isPageVisible(node)).map(node => node.textContent), ['Yes', 'No'])
     assert.deepEqual(cardActionNodes(card).filter(isPageVisible).map(node => node.textContent), [EN.pgCopyChoice])
@@ -13033,14 +13060,20 @@ const projectBoard = () => groupedPage([
   '## shared-fix-project\n### Hand-kept shared plan\n- [ ] Compare\n',
 ].join('\n'))
 
-test("the page opens on Needs you, then Working now, then projects, with each card's agent mark", async () => {
+test("the page opens on Needs you and All shows Working now, then projects, with each card's agent mark", async () => {
   const { board, model, html } = await groupedPage(`${groupedSource()}\n## manual-project\n### Review the hand-kept plan\n- [ ] Compare the options\n`)
   try {
-    // The page opens on the Overview, and the board holds the sections in this order.
-    assert.match(html, /id="shell" data-view="all"/)
+    // The page opens on Needs you. All holds the sections in this order.
+    assert.match(html, /id="shell" data-view="needs"/)
     const dom = await pageDom(html, model)
+    dom.node('view-all').click()
+    dom.node('jump-stop').click()
     // (Other work and the Stopped list under it are both the projects' section.)
-    assert.deepEqual([...new Set(dom.node('board').childNodes.map(node => node.getAttribute('data-sec')))], ['needs', 'working', 'others', 'done'])
+    const sections = dom.node('board').childNodes
+    const nonSections = sections.filter(node => node.getAttribute('data-sec') === null)
+    assert.equal(nonSections.length, 1, 'the filter message is the only item outside the sections')
+    assert.equal(nonSections[0].inert, true, 'the filter message stays hidden without a filter')
+    assert.deepEqual([...new Set(sections.map(node => node.getAttribute('data-sec')).filter(Boolean))], ['needs', 'working', 'others', 'done'])
     const words = shownWords(dom.node('board'))
     assert.ok(words.indexOf(EN.pgNeeds) >= 0 && words.indexOf(EN.pgNeeds) < words.indexOf(EN.pgWorking), words)
     assert.ok(words.indexOf(EN.pgWorking) < words.indexOf(EN.pgOthers), words)
@@ -13139,7 +13172,9 @@ test('a working Codex session with no block of its own names its project once an
   const lifecycle = state => groupedBlock('61200003', 'codex', state, 'demo-garden', 'Demo-Garden', [`- [ ] ${EN.codexLifecycle}`], 2)
   const { board, model, html } = await groupedPage(lifecycle('working'))
   try {
-    const working = sectionWords(await pageDom(html, model), 'working')
+    const dom = await pageDom(html, model)
+    dom.node('view-working').click()
+    const working = sectionWords(dom, 'working')
     assert.equal(working.toLowerCase().split('demo-garden').length - 1, 1, working)
     assert.ok(!working.includes(EN.codexLifecycle), working)
   } finally { await board.close() }
@@ -13147,6 +13182,7 @@ test('a working Codex session with no block of its own names its project once an
   const waiting = await groupedPage(lifecycle('waiting'))
   try {
     const dom = await pageDom(waiting.html, waiting.model)
+    dom.node('jump-stop').click()
     assert.ok(!sectionWords(dom, 'working').includes(EN.codexLifecycle), sectionWords(dom, 'working'))
     assert.ok(sectionWords(dom, 'others').includes(EN.codexLifecycle), sectionWords(dom, 'others'))
   } finally { await waiting.board.close() }
@@ -13290,7 +13326,7 @@ test('the page on the local network gets update advice without the data folder (
   }
 })
 
-test('the empty page lists the connected agents and how their work appears', async () => {
+test('the empty page gives two lines about starting a session', async () => {
   const runtime = await sourceBoard()
   const options = { now: groupedNow, repoOf: () => null, versions: { board: '1.2.3', package: null } }
   for (const words of [EN, ZH_TW, ZH_CN]) {
@@ -13299,19 +13335,19 @@ test('the empty page lists the connected agents and how their work appears', asy
     // Nothing reported and nothing connected: the page names no agent and marks none connected.
     const fresh = await pageDom(html, empty)
     const drawn = fresh.node('board').textContent
-    assert.ok(drawn.includes(words.pgReady), drawn)
+    assert.ok(drawn.includes(words.pgStartSession), drawn)
     assert.deepEqual(markNames(fresh.node('board')), [])
     assert.ok(!drawn.includes(words.pgConnected), drawn)
     assert.ok(!drawn.includes(words.agentNames.claude) && !drawn.includes(words.agentNames.codex), drawn)
-    // And how to start, in one line, and the command that connects the first agent (#256).
+    // One heading line and one instruction line.
     assert.ok(drawn.includes(words.pgStartAny), drawn)
-    assert.ok(drawn.includes(words.pgConnect), drawn)
+    assert.deepEqual(descendants(fresh.node('board')).filter(node => node.tag === 'p').map(node => node.textContent), [words.pgStartSession, words.pgStartAny])
     assert.equal(fresh.node('chips').childNodes.length, 0)
-    // An agent that has a delivery connection joins the list, marked connected.
+    // An agent with a delivery connection is named in the instruction.
     const joined = await pageDom(html, empty, { messaging: { connections: [{ agent: 'gemini', id: 'gemini-1', session: 'synthetic' }], messages: [] } })
     await joined.settle()
     const listed = joined.node('board').textContent
-    assert.equal(listed.split(words.pgConnected).length - 1, 1, listed)
+    assert.deepEqual(descendants(joined.node('board')).filter(node => node.tag === 'p').map(node => node.textContent), [words.pgStartSession, words.pgStartIn(words.agentNames.gemini)])
     assert.ok(listed.includes(words.pgStartIn(words.agentNames.gemini)), listed)
     assert.ok(!listed.includes(words.pgStartAny), listed)
   }
@@ -13495,11 +13531,19 @@ test('a sent message shows sending, then the reply or a failure with Send again'
   assert.deepEqual(refused.requests.map(request => request.body.text), ['No', 'No'])
   // And a reply that arrives as a rejected receipt waits for the person again, with the same two buttons.
   const rejected = redesignModel()
-  rejected.asks = [{ ...model.asks[0], receipt: { id: 'm2', status: 'rejected', reply: '', shown: { state: 'notDelivered', line: EN.statusNotDelivered(EN.statusWhyRefused), tone: 'alert' } } }]
+  // The server says whether a receipt failed (isFailed, hooks/receipt-view.ts, #2150); the page draws Send again by it.
+  rejected.asks = [{ ...model.asks[0], receipt: { id: 'm2', status: 'rejected', reply: '', isFailed: true, shown: { state: 'notDelivered', line: EN.statusNotDelivered(EN.statusWhyRefused), tone: 'alert' } } }]
   await refused.redraw(rejected)
   const line = descendants(card(refused)).find(node => node.className === 'receipt t-alert')
   assert.equal(line.textContent, EN.statusNotDelivered(EN.statusWhyRefused))
   assert.deepEqual(descendants(line.parentNode).filter(node => node.tag === 'button').map(node => node.textContent), [EN.serveRetry, EN.serveCopyMessage])
+  // A message whose turn ended uncertain failed too, as the server's receipt says: the same two buttons (#2150).
+  const ended = redesignModel()
+  ended.asks = [{ ...model.asks[0], receipt: { id: 'm3', status: 'uncertain', error: 'TURN_ABORTED', reply: '', isFailed: true, shown: { state: 'unsure', line: EN.statusUnsure(EN.statusWhyTurnStopped), tone: 'alert' } } }]
+  await refused.redraw(ended)
+  const endedLine = descendants(card(refused)).find(node => node.className === 'receipt t-alert')
+  assert.equal(endedLine.textContent, EN.statusUnsure(EN.statusWhyTurnStopped))
+  assert.deepEqual(descendants(endedLine.parentNode).filter(node => node.tag === 'button').map(node => node.textContent), [EN.serveRetry, EN.serveCopyMessage])
 })
 
 test('words sent again after a Claude message went nowhere are a new message, not the old one', async () => {
@@ -13815,6 +13859,7 @@ test('a hand-written own task with one unfinished step shows no Last: for it and
     }],
   }]
   const dom = await pageDom(await sourcePage(), model, { width: 1280 })
+  dom.node('jump-stop').click()
   const board = dom.node('board').textContent
   assert.ok(!board.includes('Last: Draft the notes'), board)
   assert.equal(dom.buttons().filter(button => button.textContent === 'Done: Draft the notes').length, 1)
@@ -13834,6 +13879,7 @@ test('an own task with a finished step still shows Last: for the finished step',
     }],
   }]
   const dom = await pageDom(await sourcePage(), model, { width: 1280 })
+  dom.node('jump-stop').click()
   const board = dom.node('board').textContent
   assert.ok(board.includes('Last: Draft the outline'), board)
   assert.ok(!board.includes('Last: Draft the notes'), board)
@@ -13844,6 +13890,7 @@ test('an own task with a finished step still shows Last: for the finished step',
 test('a hand-written own task with two open steps with the same text shows one Done button per step, and each press names its own step', async () => {
   const text = `## home\n### Draft the notes\n- [ ] Draft the notes\n- [ ] Draft the notes\n`
   const dom = await pageDom(await sourcePage('en'), await sourceModel(text, ONE_LINE_NOW))
+  dom.node('jump-stop').click()
   const done = dom.buttons().filter(button => button.textContent === 'Done: Draft the notes')
   assert.equal(done.length, 2, dom.buttons().map(button => button.textContent).join(' | '))
   for (const button of done) button.click()
@@ -14116,9 +14163,9 @@ test('new question cards get the arrive glow once', async () => {
 test('on a wide screen the sidebar lists views, agents and projects', async () => {
   const { board, model, html } = await groupedPage()
   try {
-    // The markup: the five views in order (Overview pressed), then the agents, the projects and the foot.
-    assert.deepEqual([...html.matchAll(/<button[^>]*id="view-(\w+)"/g)].map(found => found[1]), ['all', 'needs', 'working', 'others', 'done'])
-    assert.match(html, /id="view-all"[^>]*aria-pressed="true"/)
+    // The markup: three views in order (Needs you pressed), then the agents, the projects and the foot.
+    assert.deepEqual([...html.matchAll(/<button[^>]*id="view-(\w+)"/g)].map(found => found[1]), ['needs', 'working', 'all'])
+    assert.match(html, /id="view-needs"[^>]*aria-pressed="true"/)
     const at = id => html.indexOf(`id="${id}"`)
     assert.ok(at('side-views') < at('side-agent-group') && at('side-agent-group') < at('side-project-group') && at('side-project-group') < at('side-foot'))
     // From 560px the sidebar shows (a rail of icons first, 232px from 800px); below that the icon row stays.
@@ -14132,7 +14179,6 @@ test('on a wide screen the sidebar lists views, agents and projects', async () =
     const heading = name => descendants(dom.node(name)).find(node => node.className === 'count')?.textContent
     assert.equal(dom.node('count-needs').textContent, String(model.view.needs.n))
     assert.equal(dom.node('count-working').textContent, heading('working-now'))
-    assert.ok(Number(dom.node('count-others').textContent) > 0)
     // The agents of the icon row, with the same labels and numbers, and the projects that have something open.
     assert.deepEqual(dom.node('side-agents').querySelectorAll('[data-agent]').map(node => node.getAttribute('data-agent')), ['codex', 'gemini', 'cursor'])
     for (const id of ['codex', 'gemini', 'cursor']) assert.equal(sideAgent(dom, id).getAttribute('aria-label'), rowAgent(dom, id).getAttribute('aria-label'), id)
@@ -14148,21 +14194,21 @@ test('picking a view shows only that section', async () => {
   const { board, model, html } = await groupedPage()
   try {
     const dom = await pageDom(html, model, { width: 1280 })
-    // The page hides every section but the chosen one at every width (outside the 560px+ block); Overview shows them all.
+    // The page hides every section but the chosen one at every width (outside the 560px+ block); All shows every section.
     const wideAt = html.indexOf('@media (min-width:560px)')
-    for (const view of ['needs', 'working', 'others', 'done']) {
+    for (const view of ['needs', 'working']) {
       const rule = `.shell[data-view="${view}"] #board>[data-sec]:not([data-sec="${view}"])`
       const at = html.indexOf(rule)
       assert.ok(at !== -1 && at < wideAt, `${view} view rule applies below 560px too`)
     }
-    for (const name of ['needs', 'working', 'others', 'done', 'all']) {
+    for (const name of ['needs', 'working', 'all']) {
       dom.node(`view-${name}`).click()
       await dom.flush()
       assert.equal(dom.node('shell').getAttribute('data-view'), name)
-      for (const one of ['all', 'needs', 'working', 'others', 'done']) assert.equal(dom.node(`view-${one}`).getAttribute('aria-pressed'), String(one === name), `${name}: ${one}`)
+      for (const one of ['needs', 'working', 'all']) assert.equal(dom.node(`view-${one}`).getAttribute('aria-pressed'), String(one === name), `${name}: ${one}`)
     }
     // Done opens its list so the finished work is in view.
-    dom.node('view-done').click()
+    dom.node('jump-done').click()
     const shelf = descendants(dom.node('board').childNodes.find(node => node.getAttribute('data-sec') === 'done')).find(node => node.tag === 'section' && String(node.className).split(' ').includes('shelf'))
     assert.ok(String(shelf.className).split(' ').includes('open'))
     // A view press changes only what is shown: the filter and the counts stay as they were.
@@ -14196,7 +14242,8 @@ test('a project and an agent filter combine', async () => {
   const { board, model, html } = await projectBoard()
   try {
     const dom = await pageDom(html, model, { width: 1280 })
-    const open = () => ['needs', 'working', 'others'].map(name => dom.node(`count-${name}`).textContent)
+    dom.node('view-all').click()
+    const open = () => [dom.node('count-needs').textContent, dom.node('count-working').textContent, dom.node('jump-stop').textContent.replace(/^0$/, '')]
     assert.deepEqual(open(), ['3', '2', '2'])
     // The project filter keeps that project's questions, tasks and other work.
     sideProject(dom, 'shared-fix-project').click()
@@ -14385,7 +14432,8 @@ test('completed Codex desktop task keeps App classification in Done shelf', asyn
   assert.equal(ifaceOpt(EN.pgInterfaceApp).childNodes[1].textContent, '2')
   assert.equal(ifaceOpt(EN.pgInterfaceCli).childNodes[1].textContent, '0')
   ifaceOpt(EN.pgInterfaceApp).click()
-  assert.equal(dom.node('count-done').textContent, '1')
+  assert.equal(dom.node('jump-done').textContent, '1')
+  dom.node('jump-done').click()
   assert.ok(sectionWords(dom, 'done').includes('Desktop refactor finished'))
 })
 
@@ -14438,7 +14486,7 @@ test('a project in the sidebar counts its questions, working tasks and other wor
     assert.deepEqual(dom.node('side-projects').querySelectorAll('[data-project]').map(node => `${node.getAttribute('data-project')}:${projectCount(dom, node.getAttribute('data-project'))}`), ['other-fix-project:1', 'shared-fix-project:5'])
     assert.equal(model.view.all.stopped.length, 1)
     // The Other work view counts the stopped task apart from its open one.
-    assert.equal(dom.node('count-others').textContent, '2')
+    assert.equal(dom.node('jump-stop').textContent, '2')
     // A stopped task with a question: the question is a card on the sheet, counted once as waiting, and the task is not also a row.
     const runtime = await sourceBoard()
     const project = 'stopped-question-project'
@@ -14455,15 +14503,15 @@ test('a project in the sidebar counts its questions, working tasks and other wor
   } finally { await board.close() }
 })
 
-test('the tab title, the Needs you flag, the agent badges and the sidebar show the same count', async () => {
+test('the tab title, the Needs you heading, the agent badges and the sidebar show the same count', async () => {
   const { board, model, html } = await groupedPage()
   try {
     const dom = await pageDom(html, model, { width: 1280 })
     const expected = model.view.needs.n
     assert.equal(dom.title(), EN.pgTabTitle(expected))
     assert.equal(dom.node('count-needs').textContent, String(expected))
-    const flags = dom.node('board').querySelectorAll('[data-needs-count]')
-    assert.ok(flags.length > 0 && flags.every(flag => Number(flag.getAttribute('data-needs-count')) === expected))
+    const headings = dom.node('board').querySelectorAll('[data-needs-count]')
+    assert.ok(headings.length > 0 && headings.every(heading => Number(heading.getAttribute('data-needs-count')) === expected))
     const badges = ['codex', 'gemini', 'cursor'].map(id => Number(badgeOf(rowAgent(dom, id))?.textContent ?? 0))
     assert.equal(badges.reduce((sum, one) => sum + one, 0), expected)
     // Nothing waiting: the title goes back to the plain name, the sidebar number and the badges leave, and the icons keep their order.
@@ -14483,28 +14531,20 @@ test('the tab title, the Needs you flag, the agent badges and the sidebar show t
   } finally { await board.close() }
 })
 
-test('the Other work view shows its rows or says there are none', async () => {
+test('All shows an Other work fold when there are idle rows', async () => {
   const model = redesignModel()
   model.groups = []
   model.stopped = []
   const dom = await pageDom(await sourcePage(), model, { width: 1280 })
-  const others = () => dom.node('board').childNodes.find(node => node.getAttribute('data-sec') === 'others')
-  // Overview leaves an empty Other work out; the view says there is none.
-  assert.equal(String(others().className).split(' ').includes('gone'), true)
-  dom.node('view-others').click()
-  await dom.settle()
-  assert.equal(dom.node('shell').getAttribute('data-view'), 'others')
-  assert.equal(String(others().className).split(' ').includes('gone'), false)
-  assert.ok(shownWords(others()).includes(EN.pgNoOthers), shownWords(others()))
-  // With no filter on, there is nothing to clear.
-  assert.ok(!shownWords(others()).includes(EN.clearFilters), shownWords(others()))
-  // With rows, the view lists them and no empty line.
+  dom.node('view-all').click()
+  const other = board => board.node('board').childNodes.find(node => node.getAttribute('data-sec') === 'others')
+  assert.equal(other(dom), undefined)
   const full = await pageDom(await sourcePage(), redesignModel(), { width: 1280 })
-  full.node('view-others').click()
-  await full.settle()
-  const sec = full.node('board').childNodes.find(node => node.getAttribute('data-sec') === 'others' && shownWords(node).includes('Due plan'))
-  assert.ok(sec)
-  assert.ok(!shownWords(sec).includes(EN.pgNoOthers))
+  full.node('view-all').click()
+  assert.ok(other(full))
+  assert.ok(!shownWords(other(full)).includes('Due plan'))
+  full.node('jump-stop').click()
+  assert.ok(shownWords(other(full)).includes('Due plan'))
 })
 
 test('a project with more than 5 blocks shows the 5 most recent and folds the rest under +N more', async () => {
@@ -14521,12 +14561,10 @@ test('a project with more than 5 blocks shows the 5 most recent and folds the re
   const withTimes = viewed(model)
   withTimes.view.all.open = withTimes.view.all.open.map(ref => ({ ...ref, at: at[ref.key] }))
   const dom = await pageDom(await sourcePage(), withTimes, { now, width: 1280 })
-  dom.node('view-others').click()
+  dom.node('jump-stop').click()
   await dom.settle()
   const others = () => dom.node('board').childNodes.find(node => node.getAttribute('data-sec') === 'others')
   const shown = () => shownWords(others())
-  // The precondition: every block was drawn, and the section is open.
-  for (let n = 1; n <= 7; n += 1) assert.ok(descendants(others()).map(node => node.text).join('').includes(`Plan ${n}`), `Plan ${n} is drawn`)
   for (let n = 1; n <= 5; n += 1) assert.ok(shown().includes(`Plan ${n}`), `Plan ${n} shows: ${shown()}`)
   assert.ok(!shown().includes('Plan 6') && !shown().includes('Plan 7'), shown())
   assert.ok(shown().includes(EN.groupMore(2)), shown())
@@ -14553,7 +14591,7 @@ test('with a search on, a project over 5 blocks shows its 5 newest matching bloc
   const withTimes = viewed(model)
   withTimes.view.all.open = withTimes.view.all.open.map(ref => ({ ...ref, at: at[ref.key] })).sort((a, b) => b.at - a.at)
   const dom = await pageDom(await sourcePage(), withTimes, { now, width: 1280 })
-  dom.node('view-others').click()
+  dom.node('jump-stop').click()
   await dom.settle()
   const others = () => dom.node('board').childNodes.find(node => node.getAttribute('data-sec') === 'others')
   const shown = () => shownWords(others())
@@ -14581,7 +14619,7 @@ test('a block that becomes the newest shows under its project even while an open
   }
   const first = [1, 2, 3, 4, 5, 6].map(n => row(`Plan ${n}`, n * 10))
   const dom = await pageDom(await sourcePage(), withTimes(first), { now, width: 1280 })
-  dom.node('view-others').click()
+  dom.node('jump-stop').click()
   await dom.settle()
   const others = () => dom.node('board').childNodes.find(node => node.getAttribute('data-sec') === 'others')
   const shown = () => shownWords(others())
@@ -14598,9 +14636,9 @@ test('a block that becomes the newest shows under its project even while an open
   // Plan 6 reports again and is now the newest; Plan 5 is now the oldest.
   await dom.redraw(withTimes([...first.slice(0, 5), row('Plan 6', 1)]))
   await dom.settle()
-  // The state under test: Plan 1 is still open, so the list keeps its drawn order and Plan 6 is still drawn last.
+  // Plan 1 stays open, the visible rows keep their order, and Plan 6 takes the last spot.
   assert.equal(isOpen('Plan 1'), true)
-  assert.deepEqual(drawnOrder(), ['Plan 1', 'Plan 2', 'Plan 3', 'Plan 4', 'Plan 5', 'Plan 6'])
+  assert.deepEqual(drawnOrder(), ['Plan 1', 'Plan 2', 'Plan 3', 'Plan 4', 'Plan 6'])
   assert.ok(shown().includes('Plan 6'), shown())
   assert.ok(!shown().includes('Plan 5'), shown())
   assert.ok(shown().includes(EN.groupMore(1)), shown())
@@ -14704,7 +14742,7 @@ test('a page whose board answers only with a note for 10 s says its data may be 
   assert.equal(sync.textContent, EN.justNow)
 })
 
-test('the summary line counts what the tabs count', async () => {
+test('the summary line counts the views and folded shelves', async () => {
   const model = viewed(redesignModel())
   const due = model.view.all.open.find(ref => ref.key === 'Due plan')
   model.view.working = [due]
@@ -14716,7 +14754,6 @@ test('the summary line counts what the tabs count', async () => {
   assert.equal(dom.node('jump-needs').getAttribute('aria-label'), EN.pgPulseNeeds(2))
   assert.equal(pill('jump-run'), dom.node('count-working').textContent)
   assert.equal(pill('jump-run'), '1')
-  assert.equal(pill('jump-stop'), dom.node('count-others').textContent)
   assert.equal(pill('jump-stop'), '1')
   assert.equal(dom.node('jump-stop').getAttribute('aria-label'), `${EN.pgOthers} 1`)
   assert.equal(pill('jump-done'), '1')
@@ -14738,10 +14775,11 @@ test('the summary line counts what the tabs count', async () => {
 
 test('idle and stopped sessions fold under a count and one press opens them', async () => {
   const dom = await pageDom(await sourcePage(), redesignModel(), { width: 1280 })
+  dom.node('view-all').click()
   const shelfOf = node => [node, ...pulseWalk(node)].find(one => hasClassName(one, 'shelf'))
   const headOf = node => pulseWalk(node).find(one => hasClassName(one, 'shelf-head'))
   const foldOf = node => pulseWalk(node).find(one => hasClassName(one, 'fold'))
-  // On the Overview, only Needs you and Working are open: idle work folds under its count, closed.
+  // In All, idle work starts folded.
   const idle = shelfOf(dom.node('board').childNodes.find(node => node.getAttribute('data-sec') === 'others' && shownWords(node).includes(EN.pgOthers)))
   assert.ok(idle)
   assert.equal(headOf(idle).textContent, EN.pgOthers + '1')
@@ -14761,13 +14799,12 @@ test('idle and stopped sessions fold under a count and one press opens them', as
   assert.equal(hasClassName(stopped(), 'open'), false)
   dom.node('jump-run').click()
   dom.node('jump-stop').click()
-  assert.equal(dom.node('shell').getAttribute('data-view'), 'others')
-  assert.equal(dom.node('jump-stop').getAttribute('aria-pressed'), 'true')
+  assert.equal(dom.node('shell').getAttribute('data-view'), 'all')
   assert.equal(hasClassName(stopped(), 'open'), true)
   assert.ok(shownWords(stopped()).includes('Stopped plan'))
-  // The Other work view opens its fold by itself.
+  // The strip control opens Other work in All.
   const fresh = await pageDom(await sourcePage(), redesignModel(), { width: 1280 })
-  fresh.node('view-others').click()
+  fresh.node('jump-stop').click()
   const othersFold = () => shelfOf(fresh.node('board').childNodes.find(node => node.getAttribute('data-sec') === 'others' && shownWords(node).includes(EN.pgOthers)))
   assert.equal(hasClassName(othersFold(), 'open'), true)
   // Closed there by hand, it stays closed after the next poll.
@@ -14791,23 +14828,77 @@ test('opening a view leaves the own-tasks filter as it was', async () => {
   assert.deepEqual(pressed(), ['gemini'])
   const shownNeeds = Number(dom.node('count-needs').textContent || 0)
   assert.equal(dom.title(), shownNeeds ? EN.pgTabTitle(shownNeeds) : 'Agent Board')
-  for (const view of ['others', 'working', 'done', 'needs', 'all']) {
+  for (const view of ['working', 'needs', 'all']) {
     dom.node(`view-${view}`).click()
     await dom.settle()
     assert.deepEqual(pressed(), ['gemini'], view)
     assert.equal(storage.get('agent-board.filter'), 'gemini', view)
   }
-  // Next to an empty list, one press clears it.
-  dom.node('view-others').click()
-  await dom.settle()
-  const others = dom.node('board').childNodes.find(node => node.getAttribute('data-sec') === 'others')
-  assert.ok(shownWords(others).includes(EN.pgNoOthersFor(EN.agentNames.gemini)), shownWords(others))
-  const clear = others.querySelectorAll('button').find(button => button.textContent === EN.clearFilters)
+  // The filter bar still clears the filter after a view change.
+  const clear = dom.node('filter-bar').querySelectorAll('button').find(button => button.textContent === EN.pgFilterClear)
   assert.ok(clear)
   clear.click()
   await dom.settle()
   assert.deepEqual(pressed(), [])
   assert.equal(storage.has('agent-board.filter'), false)
+})
+
+test('a board redraw before the window is found keeps the bring-forward mark in the title (#2141)', async () => {
+  const model = redesignModel()
+  const ask = (agent, text, project) => ({ key: text, project, agent, task: 'Plan', text, answers: ['Yes'], kind: 'confirm', chip: 'Confirm', send: 'send', session: `${agent}-session`, fp: text, where: `in ${agent}`, canHide: true })
+  model.asks = [ask('codex', 'Alpha question', 'Alpha')]
+  let board = {}
+  const start = Date.now()
+  const dom = await pageDom(await sourcePage(), model, { width: 1280, now: start, currentBoard: () => board })
+  assert.equal(dom.title(), EN.pgTabTitle(1))
+  // A board command asks for the window: the mark comes with the board and goes into the title.
+  const mark = 'a1b2c3d4e5f6'
+  board = { front: mark }
+  await dom.redraw(model)
+  await dom.settle()
+  assert.equal(dom.title(), `${EN.pgTabTitle(1)} ${mark}`)
+  // The board changes before the window is found: the redraw sets the title, and the mark stays.
+  const more = redesignModel()
+  more.asks = [ask('codex', 'Alpha question', 'Alpha'), ask('gemini', 'Beta question', 'Beta')]
+  await dom.redraw(more)
+  await dom.settle()
+  assert.equal(dom.title(), `${EN.pgTabTitle(2)} ${mark}`)
+  // After 10 s the mark goes, even though the board still hands it.
+  dom.setNow(start + 10_001)
+  await dom.redraw(model)
+  await dom.settle()
+  assert.equal(dom.title(), EN.pgTabTitle(1))
+})
+
+test('a second bring-forward within 10 seconds replaces the first mark in the title, never adds to it (#2141)', async () => {
+  const model = redesignModel()
+  const ask = (agent, text, project) => ({ key: text, project, agent, task: 'Plan', text, answers: ['Yes'], kind: 'confirm', chip: 'Confirm', send: 'send', session: `${agent}-session`, fp: text, where: `in ${agent}`, canHide: true })
+  model.asks = [ask('codex', 'Alpha question', 'Alpha')]
+  let board = {}
+  const start = Date.now()
+  const dom = await pageDom(await sourcePage(), model, { width: 1280, now: start, currentBoard: () => board })
+  assert.equal(dom.title(), EN.pgTabTitle(1))
+  // The first board command's mark goes into the title.
+  const first = 'a1b2c3d4e5f6'
+  board = { front: first }
+  await dom.redraw(model)
+  await dom.settle()
+  assert.equal(dom.title(), `${EN.pgTabTitle(1)} ${first}`)
+  // A second command asks within 10 s, with the window already in front (no focus event comes): its mark takes the
+  // first one's place, so the first is not left in the title after its 10 s.
+  const second = '0f9e8d7c6b5a'
+  board = { front: second }
+  dom.setNow(start + 3_000)
+  await dom.redraw(model)
+  await dom.settle()
+  assert.equal(dom.title(), `${EN.pgTabTitle(1)} ${second}`)
+  // After the second mark's 10 s, the next redraw that sets the title leaves it clean.
+  const more = redesignModel()
+  more.asks = [ask('codex', 'Alpha question', 'Alpha'), ask('gemini', 'Beta question', 'Beta')]
+  dom.setNow(start + 13_001)
+  await dom.redraw(more)
+  await dom.settle()
+  assert.equal(dom.title(), EN.pgTabTitle(2))
 })
 
 test('a sent answer stops counting as waiting for you', async () => {
@@ -14858,7 +14949,7 @@ test('a filter or a view press keeps hidden-question and recent-action results b
   assert.equal(pageCardResults(dom, 'hidden-demo')[0].textContent, 'Synthetic refusal')
   await dom.redraw({ ...model, warning: 'Synthetic warning' })
   assert.equal(pageCardResults(dom, 'hidden-demo')[0].textContent, 'Synthetic refusal')
-  dom.node('view-done').click()
+  dom.node('jump-done').click()
   // A view press changes only what is shown: the hidden question's result is still there.
   assert.equal(pageCardResults(dom, 'hidden-demo')[0].textContent, 'Synthetic refusal')
   const archive = dom.buttons().find(button => button.textContent === EN.archiveNow)
@@ -14874,6 +14965,7 @@ test("one press on an agent shows only that agent's work, and a refresh keeps it
   const { board, model, html } = await groupedPage()
   try {
     const dom = await pageDom(html, model, { width: 1280 })
+    dom.node('view-all').click()
     rowAgent(dom, 'codex').click()
     await dom.flush()
     const needs = shownWords(dom.node('needs'))
@@ -14923,7 +15015,8 @@ test('the sidebar and the theme button keep working while the board is unreachab
   await dom.settle()
   assert.ok(dom.node('offline').textContent.includes("Can't reach the board"))
   // Every view, agent and project button works on what is already drawn, and none sends anything.
-  const buttons = [...['all', 'needs', 'working', 'others', 'done'].map(name => dom.node(`view-${name}`)), ...dom.node('side-agents').querySelectorAll('button'), ...dom.node('side-projects').querySelectorAll('button')]
+  const views = ['all', 'needs', 'working'].flatMap(name => [dom.node(`view-${name}`), dom.node(`tab-${name}`)])
+  const buttons = [...views, ...dom.node('side-agents').querySelectorAll('button'), ...dom.node('side-projects').querySelectorAll('button')]
   assert.ok(buttons.length >= 9)
   for (const node of buttons) assert.ok(!node.disabled && node.getAttribute('data-local') !== null, node.getAttribute('id') ?? node.getAttribute('data-agent') ?? node.getAttribute('data-project'))
   sideProject(dom, 'Beta').click()
@@ -14947,7 +15040,7 @@ test('the page uses ink for actions and amber only for what needs you', async ()
   assert.ok(primary.includes('var(--act)') && primary.includes('var(--on-act)'), primary)
   // Amber marks only what needs the person: the dot beside a count that waits, the tab, the waiting words, the Needs you view, a progress-bar cell for a step that waits on the person (#1085),
   // and on the first line the dot beside the Needs you count and the stale pill that asks for a refresh (#1023).
-  assert.deepEqual(using('waiting'), ['.badge:not(.bad)::before', '.pbar .c-w', '.pbar.cont u.c-w', '.pulse-bar .p-need::before', '.pulse-bar .sync-btn.is-stale', '.s-n.hot::before,.side .badge:not(.bad)::before', '.s-waiting,.k-confirm,.k-choose,.n-waiting', '.v-needs>svg.i'].sort())
+  assert.deepEqual(using('waiting'), ['.badge:not(.bad)::before', '.pbar .c-w', '.pbar.cont u.c-w', '.pulse-bar .p-need::before', '.pulse-bar .sync-btn.is-stale', '.side .badge:not(.bad)::before', '.s-waiting,.k-confirm,.k-choose,.n-waiting', '.v-needs .inbox-dot'].sort())
   // The blue accent is on the live page only when the person picks the Blue progress-bar style (#1085), and on its swatch in the look menu.
   assert.deepEqual(using('accent'), ['[data-bar="blue"] .pbar .c-x,[data-bar="blue"] .pbar .c-c,[data-bar="blue"] .pbar.cont b,[data-bar="blue"] .pbar.cont u.c-c,[data-sw="blue"] .sw .c-x,[data-sw="blue"] .sw .c-c'], 'the blue accent is only the Blue bar style')
   // The question card's send arrow is an action, so it is ink on the page colour, like a primary button (#1107).
@@ -15029,6 +15122,7 @@ test('a row whose title is its current step shows the step once', async () => {
     groupedBlock('48800002', 'codex', 'ended', 'shared-repo', 'Build the page', ['- [~] Run tests']),
   ].join('\n')
   const dom = await pageDom(await sourcePage('en'), await sourceModel(text, groupedNow))
+  dom.node('jump-stop').click()
   const rows = pressWalk(dom.node('board')).filter(node => node.tag === 'li' && pressWalk(node).some(one => one.className === 'r-title'))
   const metaOf = title => pressWalk(rows.find(row => pressWalk(row).some(one => one.className === 'r-title' && one.textContent === title))).filter(one => one.className === 'r-meta').flatMap(pressWalk).map(one => one.textContent ?? '').join(' ')
   assert.doesNotMatch(metaOf('Run tests'), /Run tests/)
@@ -15318,6 +15412,7 @@ test('L2 page: a step circle either ticks the step or does not look clickable', 
   row.total = 3
   row.done = 1
   const dom = await pageDom(html, model)
+  openBoardView(dom, 'all', EN.pgOthers)
   // The step marks only; a card's line after a copy carries a check mark of its own.
   const marks = descendants(dom.node('board')).filter(node => node.className?.startsWith('mk s-'))
   assert.equal(marks.length, 3)
@@ -15671,6 +15766,7 @@ test('the page of a grouped board draws each question once, copies an answer and
     assert.equal(model.view.needs.questions, 2)
     assert.equal(model.view.needs.stuck, 1)
     const dom = await pageDom(html, model, { copyAllowed: true })
+    openBoardView(dom, 'all', { root: 'working-now', label: /^\+\d+$/ })
     const drawn = dom.node('board').textContent
     for (const question of ['Blue or green?', 'Short or detailed?']) assert.equal(drawn.split(question).length - 1, 1, drawn)
     assert.ok(drawn.includes('Waiting for a fixture token'), drawn)
@@ -15710,7 +15806,7 @@ test('the page of a grouped board draws each question once, copies an answer and
       const empty = runtime.serveModel(runtime.buildView([], [], null, groupedNow, 0, {}, words), [], words, new Set(), false, undefined, false, { ...options, unreadable: [] })
       const fresh = await pageDom(runtime.servePage(words, 'synthetic', false), empty)
       assert.equal(fresh.node('chips').childNodes.length, 0)
-      assert.ok(fresh.node('board').textContent.includes(words.pgReady))
+      assert.ok(fresh.node('board').textContent.includes(words.pgStartSession))
       // With nothing connected the empty board names no agent and tells how to start.
       assert.ok(fresh.node('board').textContent.includes(words.pgStartAny))
       // (The version label and the project's name on GitHub are the same in every language.)
@@ -15810,6 +15906,7 @@ test('a worktree whose repository was moved shows its own folder name again with
     const model = runtime.serveModel(view, [], EN, new Set(), false, undefined, false, { now: groupedNow, repoOf, versions: { board: '1.2.3', package: null }, unreadable: [] })
     assert.deepEqual(model.view.projects.map(project => project.name), ['feature folder'])
     const dom = await pageDom(runtime.servePage(EN, 'synthetic', false, 0, true), model)
+    openBoardView(dom, 'working')
     // Working now names the project of each task: the folder's own name now that its repository is not found.
     const rows = pressWalk(dom.node('working-now')).filter(node => node.tag === 'li' && node.getAttribute('data-k') !== null)
     assert.equal(rows.length, 1)
@@ -15850,6 +15947,7 @@ test('the first screen of the synthetic big board shows nothing from the never-s
   const dom = await pageDom(html, model)
   assert.deepEqual(neverShown(['board', 'chips', 'agent-note', 'versions'].map(id => firstScreenText(dom.node(id))).join('\n')), [])
   // Working now draws the tasks with activity in the last half hour, and the Stopped and Done shelves start closed.
+  openBoardView(dom, 'all', { root: 'working-now', label: /^\+\d+$/ })
   const working = pressWalk(dom.node('working-now')).filter(node => node.tag === 'li' && node.getAttribute('data-k') !== null)
   assert.ok(working.length >= 20)
   assert.equal(working.length, model.view.working.length)
@@ -15964,6 +16062,7 @@ test('the agent first page keeps step notes and card notes on one line with thei
   const { board, model, html } = await groupedPage(source)
   try {
     const dom = await pageDom(html, model)
+    openBoardView(dom, 'all')
     const clips = clipsOf(dom)
     const row = model.groups.flatMap(group => group.rows).find(row => row.title === 'Review the plan')
     const fullStep = `${row.steps[0].text} — ${row.steps[0].note}`
@@ -15993,6 +16092,7 @@ test('closing a clipped step or step fold right before a redraw stays closed and
   const { board, model, html } = await groupedPage(source)
   try {
     const dom = await pageDom(html, model)
+    openBoardView(dom, 'working')
     const findClip = () => clipsOf(dom).find(node => pressWalk(node).some(child => child.className === 'whole' && child.textContent?.includes(step)))
     const findFold = () => pressWalk(dom.node('board')).find(node => node.tag === 'details' && !node.className?.includes('clip') && pressWalk(node).some(child => child.textContent?.includes('Second synthetic open step')))
     const clip = findClip()
@@ -16033,6 +16133,7 @@ test('closing a clipped step or step fold right before a redraw stays closed and
 
 test('a step longer than one line shows one line on the card and its full text on open', async () => {
   const dom = await pageDom(await sourcePage('en'), await sourceModel(ONE_LINE_FILE, ONE_LINE_NOW))
+  openBoardView(dom, 'all', EN.pgOthers, EN.pgDone)
   const steps = pressWalk(dom.node('board')).filter(node => node.tag === 'li' && node.parentNode?.className === 'steps')
   assert.equal(steps.length, 3)
   // Every step has a keyboard-reachable expand, including text that happens to fit.
@@ -16060,6 +16161,7 @@ test('a step longer than one line shows one line on the card and its full text o
 test('a Done button names a long step by its first words', async () => {
   const text = `## Home\n### Weekly plan\n- [ ] ${LONG_STEP}\n- [ ] Send it\n\n### Ask\n- [?] ${LONG_STEP}?\n`
   const dom = await pageDom(await sourcePage('en'), await sourceModel(text, ONE_LINE_NOW))
+  openBoardView(dom, 'all', EN.pgOthers)
   // The task rows' own Done buttons (the primary ones) name the next step.
   const done = dom.buttons().filter(button => button.className === 'primary' && button.textContent.startsWith('Done: '))
   assert.ok(done.length >= 1, dom.buttons().map(button => button.textContent).join(' | '))
@@ -16087,6 +16189,7 @@ test('a Done button names a long step by its first words', async () => {
 test('a clipped step keeps its open state across a refresh', async () => {
   const model = await sourceModel(ONE_LINE_FILE, ONE_LINE_NOW)
   const dom = await pageDom(await sourcePage('en'), model)
+  openBoardView(dom, 'all', EN.pgOthers)
   // The page draws the board again only when it changed, so each draw here changes a count.
   const drawn = count => ({ ...model, counts: { ...model.counts, active: count } })
   // The clips of the Weekly plan's steps, in order: its finished step first, then the next one.
@@ -16126,6 +16229,7 @@ test("a card's notes show as one line with the full text on open", async () => {
   const row = model.groups.flatMap(group => group.rows).find(row => row.title === 'Weekly plan')
   for (const note of notes) assert.ok(row.context.includes(note))
   const dom = await pageDom(await sourcePage('en'), model)
+  openBoardView(dom, 'all', EN.pgOthers, EN.pgStopped)
   const contexts = () => clipsOf(dom).filter(node => node.className.includes('context'))
   for (const whole of [row.context, context, stoppedContext]) {
     const matches = contexts().filter(node => node.childNodes[0].childNodes.find(node => node.className === 'whole').textContent === whole)
@@ -16345,6 +16449,7 @@ test('#1085: the page draws a cell per step up to 12, one fill with a mark at th
     rowOf('One step', '~', 0, 1),
   ]
   const dom = await pageDom(html, model)
+  openBoardView(dom, 'all', EN.pgOthers)
   const all = pressWalk(dom.node('board'))
   const progress = title => {
     const row = all.find(node => node.tag === 'li' && pressWalk(node).some(one => one.className === 'r-title' && one.textContent === title))

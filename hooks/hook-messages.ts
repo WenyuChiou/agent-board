@@ -233,9 +233,30 @@ export const startOrdinal = (text: string, token: string): number | undefined =>
   return index < 0 ? undefined : index + 1
 }
 // The board keeps the highest number a take sent, so a turn whose file write failed still reads as started.
-export const markBusy = (state: MessageState, agent: string, session: string, seq: number): MessageState => {
+// Only a read of the turn log itself (`isClearingUnknown`) clears `isBusyUnknown`, so a delayed older `seq` never clears it (#2116).
+export const markBusy = (state: MessageState, agent: string, session: string, seq: number, isClearingUnknown = false): MessageState => {
   const id = mailboxId(agent, session), mailboxes = state.mailboxes ?? []
-  return mailboxes.some(one => one.id === id) ? { ...state, mailboxes: mailboxes.map(one => one.id === id ? { ...one, busySeq: Math.max(one.busySeq ?? 0, seq) } : one) } : state
+  return mailboxes.some(one => one.id === id) ? { ...state, mailboxes: mailboxes.map(one => {
+    if (one.id !== id) return one
+    const { isBusyUnknown: unknown, ...rest } = one
+    return { ...rest, ...(unknown === true && !isClearingUnknown ? { isBusyUnknown: true as const } : {}), busySeq: Math.max(one.busySeq ?? 0, seq) }
+  }) } : state
+}
+// An Antigravity app take whose turn log could not be read holds wakes until a poll reads the log and raises busySeq (#2116).
+export const markBusyUnknown = (state: MessageState, agent: string, session: string): MessageState => {
+  const id = mailboxId(agent, session), mailboxes = state.mailboxes ?? []
+  return mailboxes.some(one => one.id === id) ? { ...state, mailboxes: mailboxes.map(one => one.id === id ? { ...one, isBusyUnknown: true as const } : one) } : state
+}
+// Clears pending `isBusyUnknown` flags once the conversation's turn log becomes readable, pinning busySeq to started + 1 (#2116).
+export const resolveBusyUnknown = (state: MessageState, now: number, turnsOfSession?: TurnsOfSession): MessageState => {
+  const pending = (state.mailboxes ?? []).filter(box => box.isBusyUnknown === true && box.agent === 'antigravity' && box.expires > now)
+  if (pending.length === 0 || turnsOfSession === undefined) return state
+  let next = state
+  for (const box of pending) {
+    const turns = turnsOfSession(box.agent, box.session)
+    if (turns !== undefined) next = markBusy(next, box.agent, box.session, turns.started + 1, true)
+  }
+  return next
 }
 // A message the board sent on the app's route that goes in at once; agy TUI runs no sidecar.
 const isWakeMessage = (one: Message): boolean => one.to.startsWith('antigravity:') && one.line === 'now' && one.surface === SURFACE_IDS.antigravityIde
@@ -251,13 +272,13 @@ const PROBE_NONCE = '000000'
 const wakeStop = (state: MessageState, one: Message, now: number, turnsOfSession: TurnsOfSession): number | undefined => {
   if (one.status !== 'queued' || one.woke !== undefined || !isWakeMessage(one)) return undefined
   const box = state.mailboxes?.find(mailbox => mailbox.id === one.target && mailbox.surface === one.surface && mailbox.expires > now)
-  if (box === undefined) return undefined
-  // Idle only when the last start has had its Stop, by the log and by every take the board saw, and for the idle wait since.
+  if (box === undefined || box.isBusyUnknown === true) return undefined
+  // Idle only when every recorded turn (and any Stop-before-start conversation) has settled without an active turn or unread log.
   // Not covered (an Edge): a Stop whose size read comes after the next turn's start line landed ends that turn while it runs;
   // only a turn number in the Stop's own input, or the app waiting for its Stop hook, closes that. Antigravity 2.36.0 started
   // no turn during a slowed Stop in a live run (2026-12-02), and its hook inputs carry no turn id.
   const turns = turnsOfSession(box.agent, box.session)
-  if (turns === undefined || turns.stopped <= 0 || turns.stopped !== Math.max(turns.started, box.busySeq ?? 0) || turns.idle === undefined || turns.idle < WAKE_IDLE_MS) return undefined
+  if (turns === undefined || turns.stops.length === 0 || turns.stopped !== Math.max(turns.started, box.busySeq ?? 0) || turns.idle === undefined || turns.idle < WAKE_IDLE_MS) return undefined
   // One wake per Stop: a wake started since then has its turn to run. One that never reached Antigravity started no turn,
   // so it holds no other message's wake; while its own message stays queued, the take order below still keeps that one
   // first, and once it is dismissed the next message gets its own wake (#1609).

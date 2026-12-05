@@ -121,8 +121,9 @@ describe('L3 across agents and sessions', () => {
       assert.equal(windows(await serving()), 1)
       // A page that left stays gone: a poll that was already on its way does not make it an open page again.
       assert.equal((await (await poll('page-zero')).json()).moved, true, 'a page that left must not come back')
-      // A page in a hidden or minimized window does not stand for a window the person can see.
-      assert.equal(windows(await keeping([['page-one', '0']], () => command(world, ['--html']))), 1, 'a hidden page must not stop a window')
+      // A page in a hidden or minimized window that still asks is an open window too: the run brings it forward instead
+      // of starting a second one (#2141).
+      assert.equal(windows(await keeping([['page-one', '0']], () => command(world, ['--html']))), 0, 'a hidden page that still asks is an open window')
       // A visible page does.
       assert.equal(windows(await keeping([['page-one', '1']], () => command(world, ['--html']))), 0)
       // A newer page takes over: the older one is told it was replaced and stays replaced; the newer one keeps its board.
@@ -233,6 +234,7 @@ describe('L3 across agents and sessions', () => {
       assert.equal(before.stopped.filter(one => one.title === 'Resume gateway publishing').length, 1)
       block(world, { agent: 'codex', state: 'working', title: 'Resume gateway publishing', steps: ['- [~] Publish routes'] })
       // The resumed task is a row under Working now, in place of its line on the shelf of stopped work.
+      await server.openView('working')
       await seenPageWithin(server, text => text.includes('Resume gateway publishing'), PAGE_MS, { read: async () => { await server.page(); return server.dom.section('working') } })
       const after = (await server.get('/api/board')).json().model
       const rows = [...after.groups.flatMap(group => group.rows), ...after.stopped]

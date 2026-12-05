@@ -31,7 +31,7 @@ try {
   ])
 } finally { loader.deregister() }
 
-const [{ pageTokens, BOARD_PATH: boardPath }, { serveModel, servePage, pagePolicy, handledOnly }, { STRINGS }, { AGENT_ICONS }, { FONT_LICENSE }, { storageDetails }, { buildView }, { parseProgress }, { observeQuestions }, { boardCounts }, { boardDocument }, { pageDom }, { browserPath, measurePage }, { rowBoard, ROW_NAMES, ROW_VIEWS, SWEEP_VIEWS }] = source
+const [{ pageTokens, BOARD_PATH: boardPath }, { serveModel, servePage, pagePolicy, handledOnly }, { STRINGS }, { AGENT_ICONS }, { FONT_LICENSE }, { storageDetails }, { buildView }, { parseProgress }, { observeQuestions }, { boardCounts }, { boardDocument }, { pageDom }, { browserPath, measurePage }, { rowBoard, ROW_NAMES, ROW_VIEWS, SWEEP_VIEWS, SHOW_ROWS }] = source
 const SANS = 'Inter,"PingFang TC","Noto Sans TC","Microsoft JhengHei UI","Microsoft JhengHei","Hiragino Sans","PingFang SC","Noto Sans SC","Microsoft YaHei",system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans",sans-serif'
 const SANS_SC = 'Inter,"PingFang SC","Noto Sans SC","Microsoft YaHei UI","Microsoft YaHei","PingFang TC","Noto Sans TC","Microsoft JhengHei UI","Microsoft JhengHei","Hiragino Sans",system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans",sans-serif'
 const MONO = 'ui-monospace,"SF Mono","Cascadia Mono","Segoe UI Mono",Menlo,Consolas,"Liberation Mono",monospace'
@@ -509,7 +509,7 @@ test('a board over every size limit shows no storage notice on the first screen'
   }
 })
 
-test("a waiting question's folded item is two lines at 1280 px", async () => {
+test("a waiting question's folded item is one line at 1280 px", async () => {
   const s = STRINGS.en
   const html = servePage(s, 'n')
   const now = Date.UTC(2026, 10, 24, 12, 0, 0)
@@ -543,6 +543,10 @@ test("a waiting question's folded item is two lines at 1280 px", async () => {
   assert.equal(descendants.some(node => String(node.className ?? '').split(' ').includes('who')), false, 'folded item carries no inline AI name word')
   const toggle = descendants.find(node => node.tag === 'button' && String(node.className ?? '').split(' ').includes('q-toggle'))
   assert.ok(toggle, 'line 1 question uses a collapsible toggle button')
+  const arrow = toggle.childNodes.find(node => node.className === 'q-arrow')
+  assert.ok(arrow, 'question toggle draws a disclosure arrow')
+  assert.equal(arrow.textContent, '▸')
+  assert.equal(arrow.getAttribute('aria-hidden'), 'true')
   assert.equal(toggle.getAttribute('aria-expanded'), 'false', 'waiting question item starts folded')
   const qNode = descendants.find(node => String(node.className ?? '').split(' ').includes('q'))
   assert.ok(qNode?.textContent.includes('Choose model for'), qNode?.textContent)
@@ -615,8 +619,10 @@ test('no text inside an item is over 14 px', () => {
   assert.notEqual(qRule?.declarations.find(d => d.property === 'white-space')?.value, 'nowrap', '.q without .q-toggle (Older cards) wraps instead of truncating')
   const toggleQRule = rules.find(rule => rule.selector === '.q-toggle .q')
   assert.equal(toggleQRule?.declarations.find(d => d.property === 'white-space')?.value, 'nowrap', '.q-toggle .q folded question stays one line')
+  const compact = rules.find(rule => rule.selector === '.card:not(.open) .c-body:has(>.q-toggle)')
+  assert.equal(compact?.declarations.find(d => d.property === 'grid-template-columns')?.value, 'minmax(0,1fr) minmax(0,1fr)')
   const line2Rule = rules.find(rule => rule.selector === '.c-line2')
-  assert.equal(resolveFontPx(line2Rule?.declarations.find(d => d.property === 'font-size')?.value), 13, '.c-line2 second line is 13 px')
+  assert.equal(resolveFontPx(line2Rule?.declarations.find(d => d.property === 'font-size')?.value), 13, '.c-line2 metadata is 13 px')
   const headingRule = rules.find(one => one.selector === '.sec-head h2')
   assert.equal(resolveFontPx(headingRule?.declarations.find(d => d.property === 'font-size')?.value), 12, 'a section heading is 12 px')
 })
@@ -804,8 +810,8 @@ test('parseProgress -> buildView -> serveModel orders cards by updated= age, put
   const activeCardsList = walk(dom.node('needs')).find(node => node.tag === 'ul' && String(node.className ?? '').split(' ').includes('cards'))
   const cardQuestions = walk(activeCardsList).filter(node => String(node.className ?? '').split(' ').includes('q')).map(node => node.textContent)
   assert.deepEqual(cardQuestions, ['Thirty-day-old AI question?', 'Newer AI question?', 'Manual checklist question?'])
-  const olderToggle = walk(dom.node('needs')).find(node => node.tag === 'button' && node.textContent === s.pgSeeAll)
-  assert.ok(olderToggle, 'See all toggle renders for older questions')
+  const olderToggle = walk(dom.node('needs')).find(node => node.tag === 'button' && node.textContent === s.groupOlderCount(2))
+  assert.ok(olderToggle, 'Earlier 2 opens the older questions')
   const olderFold = olderToggle.parentNode.parentNode.childNodes.find(node => String(node.className ?? '').split(' ').includes('fold'))
   assert.equal(olderFold.inert, true)
   olderToggle.click()
@@ -946,6 +952,7 @@ test('Redesign 2 uses icon-only AI identity, distinct CLI/App .surf-pill badges,
   const cardMeta = walk(dom.node('needs')).find(n => hasClass(n, 'c-meta'))
   assert.ok(walk(cardMeta).some(n => hasClass(n, 'surf-cli') && n.textContent.includes('CLI')))
   assert.ok(!cardMeta.textContent.includes('Codex'))
+  dom.node('view-all').click()
   const rowMeta = walk(dom.node('working-now')).find(n => hasClass(n, 'r-meta'))
   assert.ok(walk(rowMeta).some(n => hasClass(n, 'surf-app') && n.textContent.includes('App')))
   assert.ok(!rowMeta.textContent.includes('Antigravity'))
@@ -997,6 +1004,7 @@ test('narrow cockpit HUD promotes live working steps, toggles idle filters, and 
 
   // Test live step order, stale heartbeat class, HUD filter toggle, and live Done shelf auto-open.
   const dom = await pageDom(html, model)
+  dom.node('view-all').click()
   const workingChildren = dom.node('working-now').querySelectorAll('li.row')
   const evalRow = workingChildren.find(li => li.textContent.includes('Evaluate 4 retrieval methods'))
   assert.ok(evalRow, 'working row renders')
@@ -1089,7 +1097,7 @@ test('row summaries clamp cleanly, phantom gaps collapse, and chrome controls re
   assert.equal(ruleFor('.r-meta .r-step')?.declarations.find(d => d.property === 'white-space')?.value, 'nowrap')
   assert.equal(ruleFor('.r-meta .r-proj')?.declarations.find(d => d.property === 'white-space')?.value, 'nowrap')
   assert.equal(ruleFor('#board')?.declarations.find(d => d.property === 'gap')?.value, '0')
-  assert.ok(ruleFor('.shell[data-view="all"] #board>:not(.gone)~:not(.gone),.shell[data-view="needs"] #board>[data-sec="needs"]:not(.gone)~[data-sec="needs"]:not(.gone),.shell[data-view="others"] #board>[data-sec="others"]:not(.gone)~[data-sec="others"]:not(.gone)'), 'uses visible-sibling margin scoped to multi-section views')
+  assert.ok(ruleFor('.shell[data-view="all"] #board>:not(.gone)~:not(.gone),.shell[data-view="needs"] #board>[data-sec="needs"]:not(.gone)~[data-sec="needs"]:not(.gone)'), 'uses visible-sibling margin scoped to multi-section views')
   assert.equal(ruleFor('.sec>.fx.gone,.sheet>.fx.gone')?.declarations.find(d => d.property === 'display')?.value, 'none')
   assert.equal(ruleFor('.side .pfoot .set-row')?.declarations.find(d => d.property === 'margin-left')?.value, 'auto')
   assert.ok(!ruleFor('.side .pfoot .set-row')?.declarations.some(d => d.property === 'flex-basis'), 'sidebar footer keeps single-row layout')
@@ -1142,6 +1150,7 @@ test('row summaries clamp cleanly, phantom gaps collapse, and chrome controls re
 
   const view = buildView(parseProgress(md), ['synthetic-long-repo'], null, now, 0, {}, s, [], {}, { version: 1, next: 1, records: [], legacy: {} })
   const dom = await pageDom(html, serveModel(view, [], s, new Set(), false, undefined, false, { now, versions: { board: '0.26.0', package: null }, unreadable: [], repoOf: () => '' }))
+  dom.node('view-all').click()
   const walk = node => [node, ...(node.childNodes ?? []).flatMap(walk)]
   const hasClass = (node, name) => String(node?.className ?? '').split(/\s+/).includes(name)
 
@@ -1217,7 +1226,7 @@ test('delivery badges, secondary copy button, coarse-pointer labels, interactive
   assert.equal(copyRule?.declarations.find(d => d.property === 'border-color')?.value, 'var(--btn-line)')
   assert.equal(copyRule?.declarations.find(d => d.property === 'color')?.value, 'var(--ink)')
   assert.equal(copyHoverRule?.declarations.find(d => d.property === 'border-color')?.value, 'var(--btn-line)')
-  assert.ok(ruleFor('.q-toggle::after'), 'card question toggle renders disclosure chevron')
+  assert.ok(ruleFor('.q-toggle .q-arrow'), 'card question toggle renders disclosure chevron')
   assert.ok(ruleFor('.fold-in>.fx.gone,.row-open>.fx.gone'), 'hidden slots inside folds leave zero grid gap')
   assert.match(html, new RegExp(`<button[^>]*id="settings-toggle"[^>]*aria-label="${s.settingsTitle}"`))
 
@@ -1283,7 +1292,7 @@ test('delivery badges, secondary copy button, coarse-pointer labels, interactive
   const walk = node => [node, ...(node.childNodes ?? []).flatMap(walk)]
   const hasClass = (node, name) => String(node?.className ?? '').split(/\s+/).includes(name)
 
-  // Route pills mark deferred queue vs copy-only vs +2 hidden options, stale row carries tooltip, and Done starts collapsed.
+  // Route pills mark a deferred queue, a required paste, and +2 hidden options.
   const dom = await pageDom(html, model)
   const cardNamed = needle => walk(dom.node('needs')).find(n => n.tag === 'article' && n.textContent.includes(needle))
   const liveCard = cardNamed('Proceed with live rollout?')
@@ -1294,11 +1303,12 @@ test('delivery badges, secondary copy button, coarse-pointer labels, interactive
   assert.equal(walk(liveMailboxCard).some(n => hasClass(n, 'route-pill')), false, 'immediate mailbox route (line: now) omits Queued badge')
   const queuePill = walk(queueCard).find(n => hasClass(n, 'route-queue'))
   const morePill = walk(queueCard).find(n => hasClass(n, 'route-more'))
-  const copyPill = walk(copyCard).find(n => hasClass(n, 'route-copy'))
+  const pasteTag = walk(copyCard).find(n => hasClass(n, 'route-paste'))
   assert.equal(queuePill?.textContent, s.pgRouteQueue)
   assert.equal(morePill?.textContent, '+2')
-  assert.equal(copyPill?.textContent, s.pgRouteCopy)
+  assert.equal(pasteTag?.textContent, s.pgPasteNeeded)
 
+  dom.node('view-all').click()
   const staleRight = walk(dom.node('working-now')).find(n => hasClass(n, 'r-right') && hasClass(n, 't-stale'))
   assert.equal(staleRight?.getAttribute('title'), s.pgRowStaleHint)
 
@@ -1334,7 +1344,7 @@ test('delivery badges, secondary copy button, coarse-pointer labels, interactive
 
 // #2144: a quiet, editor-like page. The synthetic board below has a question, a working session, an idle plan, two
 // stopped plans and a refused approval, so every section heading and every count is on it.
-const quietBoard = async (lang = 'en') => {
+const quietBoard = async (lang = 'en', { questions = 1, working = 1, routes = [] } = {}) => {
   const s = STRINGS[lang]
   const now = Date.UTC(2026, 10, 24, 12, 0, 0)
   const block = (id, agent, state, minutes, title, steps) => [
@@ -1342,8 +1352,8 @@ const quietBoard = async (lang = 'en') => {
     `### ${title}`, ...steps, `<!-- /auto session=${id} -->`,
   ].join('\n')
   const md = ['## weather-model',
-    block('aa11bb22', 'codex', 'waiting', 7, 'Compare model errors', ['- [x] Load', '- [?] Choose model?']),
-    block('bb11bb22', 'claude', 'working', 1, 'Tune the loader', ['- [x] Read', '- [~] Measure']),
+    ...Array.from({ length: questions }, (_, i) => block((0xaa11bb22 + i).toString(16), 'codex', 'waiting', 7 + i, `Compare model errors ${i}`, ['- [x] Load', '- [?] Choose model?'])),
+    ...Array.from({ length: working }, (_, i) => block((0xbb11bb22 + i).toString(16), 'claude', 'working', 1 + i, `Tune the loader ${i}`, ['- [x] Read', '- [~] Measure'])),
     block('cc11bb22', 'codex', 'waiting', 200, 'Idle plan', ['- [x] Read', '- [ ] Write']),
     block('dd11bb22', 'gemini', 'ended', 400, 'Stopped plan', ['- [x] Read', '- [ ] Write']),
     block('ee11bb22', 'gemini', 'ended', 500, 'Second stopped plan', ['- [x] Read', '- [ ] Write']),
@@ -1351,6 +1361,7 @@ const quietBoard = async (lang = 'en') => {
   ].join('\n')
   const view = buildView(parseProgress(md), ['weather-model'], null, now, 0, {}, s, [], {}, { version: 1, next: 1, records: [], legacy: {} })
   const model = serveModel(view, [], s, new Set(), false, undefined, false, { now, versions: { board: '0.26.0', package: null }, unreadable: [], repoOf: () => '' })
+  routes.forEach((send, index) => { model.asks.find(ask => ask.task === `Compare model errors ${index}`).send = send })
   const approvals = { cards: [], refusal: { note: 'Synthetic refusal', reason: 'synthetic' }, note: '', isOff: false }
   const html = servePage(s, 'n')
   return { s, html, dom: await pageDom(html, { ...model, approvals }, undefined) }
@@ -1362,6 +1373,116 @@ const declared = (rules, selector, property) => rules.filter(rule => rule.ancest
   .flatMap(rule => rule.declarations).filter(item => item.property === property).at(-1)?.value
 const floorPx = value => Number(/^max\((\d+)px/.exec(String(value ?? ''))?.[1] ?? NaN)
 const sizeOf = value => floorPx(light[/var\(--(text-[\w-]+)\)/.exec(String(value ?? ''))?.[1]])
+
+test('the page opens on 需要你', async () => {
+  const { dom, html } = await quietBoard('zh-TW')
+  assert.match(html, /id="shell" data-view="needs"/)
+  assert.deepEqual([...html.matchAll(/id="view-(needs|working|all|others|done)"[^>]*aria-pressed="(true|false)"/g)].map(match => match.slice(1)), [
+    ['needs', 'true'], ['working', 'false'], ['all', 'false'],
+  ])
+})
+
+const byClass = (node, name) => nodesUnder(node).filter(child => classList(child).includes(name))
+const control = (node, text) => nodesUnder(node).find(child => child.tag === 'button' && child.textContent === text)
+
+test('需要你 draws 7 then +N', async () => {
+  const { dom } = await quietBoard('zh-TW', { questions: 9, working: 6 })
+  const board = dom.node('board')
+  assert.equal(byClass(dom.node('needs'), 'card').length, 7)
+  control(dom.node('needs'), '+2').click()
+  assert.equal(byClass(dom.node('needs'), 'card').length, 9)
+  assert.equal(control(dom.node('needs'), '+2'), undefined)
+  dom.node('view-working').click()
+  assert.equal(byClass(board, 'row').length, 5)
+  control(board, '+1').click()
+  assert.equal(byClass(board, 'row').length, 6)
+})
+
+test('no row shows a Copy-only pill', async () => {
+  const { dom } = await quietBoard('zh-TW', { questions: 3, routes: ['none', 'send', 'mailbox'] })
+  dom.node('view-all').click()
+  const board = dom.node('board')
+  const rows = [...byClass(board, 'row'), ...byClass(dom.node('needs'), 'card')]
+  assert.equal(rows.filter(node => node.tag === 'article').length, 3)
+  assert.ok(rows.some(node => node.tag === 'li'), 'All also draws working rows')
+  const pasteRows = rows.filter(row => byClass(row, 'route-pill').some(tag => tag.textContent === '需貼上' && !tag.hidden))
+  assert.equal(pasteRows.length, 1)
+  assert.match(pasteRows[0].textContent, /Compare model errors 0/)
+  const tags = rows.flatMap(row => byClass(row, 'route-pill'))
+  assert.equal(tags.filter(tag => tag.textContent === '需貼上').length, 1)
+  assert.doesNotMatch(board.textContent, /Copy[ -]only|僅複製|仅复制/i)
+})
+
+test('every view explains an empty search or filter and lets the person clear it', async () => {
+  const { dom, s } = await quietBoard()
+  const board = dom.node('board')
+  const search = dom.node('side-search')
+  const query = 'synthetic no match'
+  const expectEmpty = (message, view) => {
+    const empty = byClass(board, 'empty').find(node => !node.parentNode.parentNode.inert && node.visibleText.includes(message))
+    assert.ok(empty, `${view}: ${message}`)
+    const clear = control(empty, s.clearFilters)
+    assert.ok(clear, `${view}: clear is beside the message`)
+    clear.click()
+    assert.ok(!board.visibleText.includes(message), `${view}: clearing removes the empty message`)
+  }
+  for (const view of ['needs', 'working', 'all']) {
+    dom.node(`view-${view}`).click()
+    search.value = query
+    search.events.input()
+    expectEmpty(s.pgSearchEmpty(query), view)
+    assert.equal(search.value, '')
+
+    const app = byClass(dom.node('filter-bar'), 'f-opt').find(node => byClass(node, 'f-opt-lbl')[0]?.textContent === s.pgInterfaceApp)
+    app.click()
+    expectEmpty(s.pgNoOthersFor(s.pgInterfaceApp), view)
+    assert.equal(app.getAttribute('aria-checked'), 'false')
+  }
+})
+
+test('a closed fold draws no rows', async () => {
+  const { dom, s } = await quietBoard()
+  dom.node('view-all').click()
+  const stopped = byClass(dom.node('board'), 'shelf').find(node => byClass(node, 'shelf-head')[0]?.textContent.trimStart().startsWith(s.pgStopped))
+  assert.ok(stopped, 'All shows the stopped heading')
+  const toggle = byClass(stopped, 'shelf-head')[0]
+  assert.equal(toggle.getAttribute('aria-expanded'), 'false')
+  assert.equal(byClass(stopped, 'row').length, 0)
+  toggle.click()
+  assert.equal(toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(byClass(stopped, 'row').length, 2)
+  toggle.click()
+  assert.equal(byClass(stopped, 'row').length, 0)
+})
+
+test('the sidebar shows no flag icon', async () => {
+  const { html } = await quietBoard()
+  const needs = html.match(/<button[^>]*id="view-needs"[^>]*>[\s\S]*?<\/button>/)?.[0]
+  assert.ok(needs)
+  assert.doesNotMatch(needs, /M4 14V2\.5|\bflag\b/i)
+})
+
+test('the 需要你 view icon shows a dot only while something waits', async () => {
+  const waiting = await quietBoard('zh-TW')
+  const quiet = await quietBoard('zh-TW', { questions: 0 })
+  for (const one of [waiting, quiet]) {
+    assert.match(one.html, /<svg[^>]*><path[^>]*\/><circle class="inbox-dot" id="needs-dot"[^>]* data-waiting="false"\/>/)
+    assert.equal(declared(styleRules(one.html), '.v-needs .inbox-dot', 'fill'), 'var(--waiting)')
+  }
+  assert.equal(waiting.dom.node('needs-dot').getAttribute('data-waiting'), 'true')
+  assert.equal(quiet.dom.node('needs-dot').getAttribute('data-waiting'), 'false')
+})
+
+test('each view shows its title at 18 px', async () => {
+  const { dom, html } = await quietBoard('zh-TW')
+  const rules = styleRules(html)
+  assert.equal(sizeOf(declared(rules, '.view-title', 'font-size')), 18)
+  assert.deepEqual(rules.filter(rule => !isTokenRule(rule) && !rule.selector.startsWith('.settings-') && rule.declarations.some(item => item.property === 'font-size' && sizeOf(item.value) === 18)).map(rule => rule.selector), ['.view-title'])
+  for (const [id, label] of [['needs', '需要你'], ['working', '進行中'], ['all', '全部']]) {
+    dom.node(`view-${id}`).click()
+    assert.equal(dom.node('view-title').textContent, label)
+  }
+})
 
 test('the 需要你 heading has the same style as the other section headings', async () => {
   for (const lang of ['zh-TW', 'en', 'zh-CN']) {
@@ -1455,24 +1576,20 @@ test('every removed string is gone from all three tables', () => {
   }
 })
 
-test('the strip and the sidebar show the same counts', async () => {
+test('the strip and sidebar agree on working rows and the strip counts idle and stopped rows', async () => {
   const { s, dom } = await quietBoard()
   const shown = id => dom.node(id).textContent.replace(/\D/g, '') || '0'
   assert.equal(shown('jump-run'), shown('count-working'), 'working')
-  assert.equal(shown('jump-stop'), shown('count-others'), 'other work')
-  assert.equal(shown('jump-done'), shown('count-done'), 'done')
   assert.equal(shown('jump-stop'), '3', 'the idle plan and both stopped plans')
   assert.equal(dom.node('jump-stop').getAttribute('aria-label'), `${s.pgOthers} 3`)
   dom.node('jump-stop').click()
-  assert.equal(dom.node('shell').getAttribute('data-view'), 'others', 'the count opens the view it counts')
+  assert.equal(dom.node('shell').getAttribute('data-view'), 'all', 'the count opens the corresponding shelves in All')
 })
 
-// The count holds idle and stopped rows, so a press must not leave the stopped ones behind a closed fold: on a board
-// with only stopped work it would show no row at all.
 test('pressing the strip grey count shows the stopped rows it counts', async () => {
   const { dom } = await quietBoard()
-  const stopped = () => nodesUnder(dom.node('board')).find(node => classList(node).includes('shelf') && node.textContent.includes('Second stopped plan'))
-  assert.equal(classList(stopped()).includes('open'), false, 'the stopped fold starts closed')
+  const stopped = () => byClass(dom.node('board'), 'shelf').find(node => node.textContent.includes('Second stopped plan'))
+  assert.equal(stopped(), undefined, 'the stopped fold starts without its rows')
   dom.node('jump-stop').click()
   assert.equal(classList(stopped()).includes('open'), true)
 })
@@ -1513,6 +1630,38 @@ test('sixty-four cancelled steps add no cell to a folded row', { skip: noBrowser
     const [live, first, second] = rowsOf(views, load, ['R2', 'R3', 'R6'])
     assert.deepEqual([first.cells, second.cells], [2, 2], `${load}: only the two live steps have a cell`)
     assert.equal(first.bar.width, live.bar.width, load)
+  }
+})
+
+// An open row draws its bar with the cancelled steps' cells unless CSS hides them, so 64 of them made the bar some
+// 460 px wide (#2203). The rows with two live and 64 cancelled steps (R3, R6) are opened by a press at each width.
+const READ_OPEN = `(() => {
+  ${SHOW_ROWS}
+  const box = node => { if (!node || node.getClientRects().length === 0) return null; const { left, right, width } = node.getBoundingClientRect(); return { left, right, width } }
+  const rows = [...document.querySelectorAll('.row')].filter(row => row.querySelector('.r-meta .pcount')?.textContent === '1/2' &&
+    row.querySelector('.r-meta .r-step')?.textContent === 'Check the second sample batch against the list')
+  rows.forEach(row => { if (!row.classList.contains('open')) row.querySelector('.row-btn').click() })
+  return rows.map(row => {
+    const step = row.querySelector('.r-meta .r-step')
+    return {
+      isOpen: row.classList.contains('open'), text: box(row.querySelector('.r-text')), bar: box(row.querySelector('.r-meta .pbar')),
+      step: box(step), isStepCut: !step || step.scrollWidth > step.clientWidth + 1, cells: row.querySelectorAll('.r-meta .pbar i').length,
+    }
+  })
+})()`
+test('an open row with sixty-four cancelled steps keeps its bar inside the row and its step in full', { skip: noBrowser }, async () => {
+  const loads = [['wide', 1280], ['side', 800], ['phone', 480]]
+  const { views } = await measurePage({ text: rowBoard, requests: 1, width: 1280, views: loads.map(([name, width]) => ({ name, width, read: READ_OPEN })) })
+  for (const [load] of loads) {
+    assert.equal(views[load].length, 2, `${load}: both rows with 64 cancelled steps are drawn`)
+    for (const [index, row] of views[load].entries()) {
+      const name = `${load} ${index ? 'R6' : 'R3'}`
+      assert.equal(row.isOpen, true, `${name}: the press opens the row`)
+      assert.equal(row.cells, 2, `${name}: only the two live steps have a cell`)
+      if (row.bar) assert.ok(row.bar.width <= row.text.width + 0.5 && isInside(row.bar, row.text), `${name}: the bar is inside the row, ${JSON.stringify(row.bar)} in ${JSON.stringify(row.text)}`)
+      assert.ok(isInside(row.step, row.text), `${name}: the step is inside the row, ${JSON.stringify(row.step)}`)
+      assert.equal(row.isStepCut, false, `${name}: the step shows in full`)
+    }
   }
 })
 

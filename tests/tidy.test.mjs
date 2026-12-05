@@ -1,28 +1,170 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { spawn, spawnSync } from 'node:child_process'
+import { request } from 'node:http'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
 import { registerHooks } from 'node:module'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+
+const resolveLocal = (specifier, context, nextResolve) => {
+  try { return nextResolve(specifier, context) } catch (error) {
+    if (error.code !== 'ERR_MODULE_NOT_FOUND' || !specifier.startsWith('.') || /\.[a-z]+$/i.test(specifier)) throw error
+    return nextResolve(`${specifier}.ts`, context)
+  }
+}
 
 // Exercise the source modules, not the generated board bundle.
-const loader = registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (context.parentURL?.startsWith(new URL('../hooks/', import.meta.url).href) && /^\.\.?\//.test(specifier) && !/\.[a-z]+$/i.test(specifier)) return nextResolve(`${specifier}.ts`, context)
-    return nextResolve(specifier, context)
-  },
-})
+registerHooks({ resolve: resolveLocal })
 
-let source
-try {
-  source = await Promise.all([
-    import('../hooks/tidy.ts'),
-    import('../hooks/parse.ts'),
-    import('../hooks/strings-en.ts'),
-  ])
-} finally { loader.deregister() }
+const [
+  { previewTidy, currentTidyCandidate },
+  { parseProgress },
+  { EN },
+  { captureHashOf, captureJson, capturePath, emptyQuestions, observeQuestions, questionProofJson, questionProofOf, questionProofPath, questionsJson, questionsPath },
+  { answeredJson, answeredPath },
+  { sha256 },
+  { withLocalLock },
+] = await Promise.all([
+  import('../hooks/tidy.ts'),
+  import('../hooks/parse.ts'),
+  import('../hooks/strings-en.ts'),
+  import('../hooks/questions.ts'),
+  import('../hooks/view.ts'),
+  import('../hooks/sha256.ts'),
+  import('../scripts/local-lock.ts'),
+])
 
-const [{ previewTidy, currentTidyCandidate }, { parseProgress }, { EN }] = source
+const BOARD_CLI = fileURLToPath(new URL('../scripts/board-cli.ts', import.meta.url))
+const LOADER_CODE = `import { registerHooks } from 'node:module'\nregisterHooks({ resolve: ${resolveLocal.toString()} })\n`
+const DAY = 24 * 60 * 60 * 1000
+const HOUR = 60 * 60 * 1000
 const now = Date.parse('2026-11-06T12:00:00Z')
 const block = (session, agent, state, updated, body = `### Synthetic ${session}\n- [x] Finished step`) =>
   `<!-- auto session=${session} agent=${agent} state=${state} updated=${updated} -->\n${body}\n<!-- /auto session=${session} -->\n`
+const isoAgo = ms => new Date(Date.now() - ms).toISOString()
+
+const makeTempWorld = (prefix = 'ab-tidy-prune-') => {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  const run = join(dir, 'run')
+  const loader = join(dir, 'ts-loader.mjs')
+  mkdirSync(run, { mode: 0o700 })
+  writeFileSync(loader, LOADER_CODE)
+  const path = join(dir, 'progress.md')
+  const env = {
+    ...process.env,
+    CLAUDE_PROGRESS_FILE: '',
+    HOME: dir,
+    USERPROFILE: dir,
+    TEMP: dir,
+    TMP: dir,
+    APPDATA: dir,
+    LOCALAPPDATA: dir,
+    NO_COLOR: '1',
+    AGENT_BOARD_TEST_PID: String(process.pid),
+    XDG_RUNTIME_DIR: run,
+  }
+  return {
+    dir,
+    loader,
+    path,
+    env,
+    cleanup: () => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }),
+  }
+}
+
+const seedResolved = (world, n, baseMs) => {
+  const scope = JSON.stringify(['Synthetic project', 'codex', `res${String(n).padStart(5, '0')}`])
+  const words = `Resolved synthetic ask ${n}, OK?`
+  const incarnation = 'seed'
+  const binding = sha256(JSON.stringify([scope, words, 1, 1, incarnation]))
+  const id = `question:${binding}:${n + 1}`
+  const source = { project: 'Synthetic project', task: `Resolved task ${n}`, context: '', text: words, agent: 'codex', session: `res${String(n).padStart(5, '0')}`, kind: 'block', data: JSON.stringify({ n }) }
+  const open = { id, scope, words, occurrence: 1, copies: 1, isWaiting: true, isPresent: true, isUnresolved: true, firstObserved: baseMs - 10_000, incarnation, source }
+  const closed = { ...open, isWaiting: false, isPresent: false, isUnresolved: false, resolvedAt: baseMs - 5_000 }
+  return { open, closed }
+}
+
+const writeAt = (file, content, mtimeMs) => {
+  writeFileSync(file, content)
+  const at = new Date(mtimeMs)
+  utimesSync(file, at, at)
+  return file
+}
+
+const listCaptures = (dir, progress) => readdirSync(dir).filter(name => captureHashOf(progress, name) !== null)
+const listProofs = (dir, progress, kind) => readdirSync(dir).filter(name => questionProofOf(progress, name)?.kind === kind)
+
+const startCliServe = async (world, extraEnv = {}) => {
+  const child = spawn(process.execPath, ['--experimental-transform-types', '--import', pathToFileURL(world.loader).href, BOARD_CLI, '--progress-file', world.path, '--lang', 'en', '--serve-child'], {
+    env: { ...world.env, ...extraEnv },
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  })
+  let stderr = ''
+  child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk })
+  const exited = new Promise(done => {
+    child.once('exit', code => done(code))
+    child.once('error', () => done(null))
+  })
+  const cleanupStartup = async () => {
+    if (child.exitCode === null) {
+      try { child.kill() } catch {}
+    }
+    child.stdout?.destroy()
+    child.stderr?.destroy()
+    await Promise.race([exited, new Promise(resolveWait => setTimeout(resolveWait, 3_000))])
+  }
+  let url
+  try {
+    url = await new Promise((resolveUrl, rejectUrl) => {
+      let out = ''
+      const timer = setTimeout(() => rejectUrl(new Error(`Timed out waiting for serve-child URL: ${stderr}`)), 15_000)
+      child.once('error', error => { clearTimeout(timer); rejectUrl(error) })
+      child.stdout.setEncoding('utf8').on('data', chunk => {
+        out += chunk
+        if (!out.includes('\n')) return
+        clearTimeout(timer)
+        try {
+          resolveUrl(new URL(out.split('\n')[0].trim()))
+        } catch (error) {
+          rejectUrl(error)
+        }
+      })
+      exited.then(code => { clearTimeout(timer); rejectUrl(new Error(`serve-child exited early (${code}): ${stderr}`)) })
+    })
+  } catch (error) {
+    await cleanupStartup()
+    throw error
+  }
+  const port = Number(url.port)
+  const token = url.searchParams.get('t')
+  const call = (method, target, body) => new Promise((resolveReq, rejectReq) => {
+    const req = request({
+      host: '127.0.0.1', port, method, path: target, agent: false,
+      headers: { host: `127.0.0.1:${port}`, 'x-board-token': token, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+    }, res => {
+      let data = ''
+      res.setEncoding('utf8').on('data', chunk => { data += chunk })
+      res.on('end', () => resolveReq({ status: res.statusCode, body: data, json: () => JSON.parse(data) }))
+    })
+    req.setTimeout(5_000, () => req.destroy(new Error('HTTP request timed out')))
+    req.on('error', rejectReq)
+    req.end(body === undefined ? undefined : JSON.stringify(body))
+  })
+  const stop = async () => {
+    await call('POST', '/api/close', {}).catch(() => undefined)
+    const done = await Promise.race([exited, new Promise(resolveWait => setTimeout(() => resolveWait(null), 3_000))])
+    if (done === null && child.exitCode === null) {
+      try { child.kill() } catch {}
+      await Promise.race([exited, new Promise(resolveWait => setTimeout(resolveWait, 1_000))])
+    }
+    child.stdout?.destroy()
+    child.stderr?.destroy()
+  }
+  return { call, stop }
+}
 
 test('tidy skips a hand-kept heading with null auto inside a closed block', () => {
   // The heading-less owner consumes the marker; the only explicit heading is manual.
@@ -50,4 +192,486 @@ test('tidy preserves owner eligibility and agent and age filters after narrowing
   assert.equal(candidate.asks, false)
   assert.deepEqual(currentTidyCandidate(text, preview, candidate, EN), candidate)
   assert.equal(currentTidyCandidate(text.replace('state=ended', 'state=working').replace('updated=2026-11-01T12:00:00Z', 'updated=2026-11-06T11:59:00Z'), preview, candidate, EN), undefined)
+})
+
+test('board tidy prunes retired captures and superseded copies beyond 16 while preserving archived unanswered questions (#254)', () => {
+  const w = makeTempWorld('ab-tidy-cli-')
+  try {
+    const baseMs = Date.now()
+    const board = '## Synthetic project\n'
+      + block('open0001', 'codex', 'waiting', isoAgo(HOUR), '### Open task\n- [?] Publish first plan, OK?')
+      + block('arch0001', 'codex', 'ended', isoAgo(4 * DAY), '### Ended asking task\n- [x] Draft the plan\n- [?] Keep archived ask, OK?')
+    writeFileSync(w.path, board)
+    const initial = observeQuestions(emptyQuestions(), parseProgress(board), null, [], baseMs - 60_000, true, 'seed').ledger
+    const open = initial.records.find(record => record.words === 'Publish first plan, OK?')
+    const arch = initial.records.find(record => record.words === 'Keep archived ask, OK?')
+    assert.ok(open && arch)
+
+    const resolved = [0, 1, 2].map(i => seedResolved(w, i, baseMs - 120_000))
+    const ledger = { ...initial, next: initial.next + 10, records: [...initial.records, ...resolved.map(r => r.closed)] }
+    writeFileSync(questionsPath(w.path), questionsJson(ledger))
+
+    for (const [i, pair] of resolved.entries()) {
+      const openText = captureJson(pair.open, 'unresolved')
+      const closedText = captureJson(pair.closed, 'resolved')
+      const proofText = questionProofJson('retired', sha256(pair.closed.id))
+      writeAt(capturePath(w.path, sha256(openText)), openText, baseMs - 500_000 + i * 2_000)
+      writeAt(capturePath(w.path, sha256(closedText)), closedText, baseMs - 500_000 + i * 2_000 + 1_000)
+      writeAt(questionProofPath(w.path, 'retired', sha256(pair.closed.id)), proofText, baseMs - 500_000 + i * 2_000)
+    }
+    for (let n = 0; n < 20; n += 1) {
+      const rId = `question:${'0'.repeat(63)}${n % 10}:${n + 50}`
+      writeAt(questionProofPath(w.path, 'retired', sha256(rId)), questionProofJson('retired', sha256(rId)), baseMs - 400_000 + n * 1_000)
+      const cKey = `old acknowledgement ${n}`
+      writeAt(questionProofPath(w.path, 'consumed', sha256(cKey)), questionProofJson('consumed', sha256(cKey)), baseMs - 400_000 + n * 1_000)
+    }
+
+    const openCurrentText = captureJson(open, 'unresolved')
+    const archCurrentText = captureJson(arch, 'unresolved')
+    writeAt(capturePath(w.path, sha256(openCurrentText)), openCurrentText, baseMs - 10_000)
+    writeAt(capturePath(w.path, sha256(archCurrentText)), archCurrentText, baseMs - 9_000)
+    const versions = Array.from({ length: 20 }, (_, version) => ({ ...open, source: { ...open.source, data: JSON.stringify({ version }) } }))
+    versions.forEach((record, version) => {
+      const txt = captureJson(record, 'unresolved')
+      writeAt(capturePath(w.path, sha256(txt)), txt, baseMs - 300_000 + version * 1_000)
+    })
+
+    const ran = spawnSync(process.execPath, ['--experimental-transform-types', '--import', pathToFileURL(w.loader).href, BOARD_CLI, '--progress-file', w.path, '--lang', 'en', '--tidy'], {
+      env: w.env, encoding: 'utf8', windowsHide: true, timeout: 15_000,
+    })
+    assert.equal(ran.status, 0, ran.stderr || ran.stdout)
+
+    const updatedProgress = readFileSync(w.path, 'utf8')
+    assert.equal(updatedProgress.includes('session=arch0001'), false)
+    assert.equal(listCaptures(w.dir, w.path).length, 16)
+    assert.equal(listProofs(w.dir, w.path, 'retired').length, 19)
+    assert.equal(listProofs(w.dir, w.path, 'consumed').length, 16)
+    for (const pair of resolved) {
+      assert.equal(readdirSync(w.dir).includes(`progress-questions-source-${sha256(captureJson(pair.closed, 'resolved'))}.json`), false)
+      assert.equal(readdirSync(w.dir).includes(`progress-questions-retired-${sha256(pair.closed.id)}.json`), true)
+    }
+    const stored = JSON.parse(readFileSync(questionsPath(w.path), 'utf8'))
+    assert.ok(stored.records.some(record => record.id === open.id && record.isUnresolved))
+    assert.ok(stored.records.some(record => record.id === arch.id && record.isUnresolved))
+    const archArchiveText = captureJson(arch, 'archived')
+    assert.equal(readdirSync(w.dir).includes(`progress-questions-source-${sha256(archArchiveText)}.json`), true)
+  } finally { w.cleanup() }
+})
+
+test('page server archive and tidy prune redundant question files while keeping archived unanswered questions recoverable (#254)', async () => {
+  const w = makeTempWorld('ab-tidy-serve-')
+  let server
+  try {
+    const baseMs = Date.now()
+    const board = '## Synthetic project\n'
+      + block('open0002', 'codex', 'waiting', isoAgo(HOUR), '### Open serve task\n- [?] Keep live ask, OK?')
+      + block('arch0002', 'codex', 'ended', isoAgo(4 * DAY), '### Archived serve task\n- [x] Done\n- [?] Recoverable archive ask, OK?')
+    writeFileSync(w.path, board)
+    const initial = observeQuestions(emptyQuestions(), parseProgress(board), null, [], baseMs - 60_000, true, 'seed').ledger
+    const open = initial.records.find(record => record.words === 'Keep live ask, OK?')
+    const arch = initial.records.find(record => record.words === 'Recoverable archive ask, OK?')
+    assert.ok(open && arch)
+    writeFileSync(questionsPath(w.path), questionsJson(initial))
+
+    const openCurrentText = captureJson(open, 'unresolved')
+    const archCurrentText = captureJson(arch, 'unresolved')
+    writeAt(capturePath(w.path, sha256(openCurrentText)), openCurrentText, baseMs - 10_000)
+    writeAt(capturePath(w.path, sha256(archCurrentText)), archCurrentText, baseMs - 9_000)
+    const versions = Array.from({ length: 20 }, (_, version) => ({ ...open, source: { ...open.source, data: JSON.stringify({ version }) } }))
+    versions.forEach((record, version) => {
+      const txt = captureJson(record, 'unresolved')
+      writeAt(capturePath(w.path, sha256(txt)), txt, baseMs - 300_000 + version * 1_000)
+    })
+    for (let n = 0; n < 20; n += 1) {
+      const cKey = `serve old acknowledgement ${n}`
+      writeAt(questionProofPath(w.path, 'consumed', sha256(cKey)), questionProofJson('consumed', sha256(cKey)), baseMs - 400_000 + n * 1_000)
+    }
+
+    server = await startCliServe(w)
+    const first = (await server.call('GET', '/api/board')).json().model
+    const archRow = [...first.groups.flatMap(g => g.rows), ...(first.stopped ?? [])].find(r => r.title === 'Archived serve task')
+    assert.ok(archRow, 'expected Archived serve task row on initial board')
+    const act = await server.call('POST', '/api/act', { key: archRow.key, type: 'archive', text: '', session: '', asked: '', fp: archRow.fp })
+    assert.equal(act.status, 200, act.body)
+
+    assert.equal(listCaptures(w.dir, w.path).length, 16)
+    assert.equal(listProofs(w.dir, w.path, 'consumed').length, 16)
+    const afterBoard = (await server.call('GET', '/api/board')).json().model
+    const asks = [...(afterBoard.asks ?? []), ...(afterBoard.reminder ?? []), ...(afterBoard.older ?? []), ...(afterBoard.hidden ?? [])]
+    assert.ok(asks.some(q => q.text === 'Recoverable archive ask, OK?' && q.questionId === arch.id), 'archived unanswered question must remain recoverable on board')
+    assert.ok(asks.some(q => q.text === 'Keep live ask, OK?' && q.questionId === open.id))
+
+    for (let n = 20; n < 25; n += 1) {
+      const cKey = `serve extra acknowledgement ${n}`
+      writeAt(questionProofPath(w.path, 'consumed', sha256(cKey)), questionProofJson('consumed', sha256(cKey)), baseMs - 200_000 + n * 1_000)
+    }
+    assert.equal(listProofs(w.dir, w.path, 'consumed').length, 21)
+    const tidied = await server.call('POST', '/api/tidy', {})
+    assert.equal(tidied.status, 200, tidied.body)
+    assert.equal(listProofs(w.dir, w.path, 'consumed').length, 16)
+  } finally {
+    await server?.stop().catch(() => undefined)
+    w.cleanup()
+  }
+})
+
+test('page server periodic sweep prunes redundant question files beyond 16 (#254)', async () => {
+  const w = makeTempWorld('ab-tidy-sweep-')
+  let server
+  try {
+    const baseMs = Date.now()
+    const board = '## Synthetic project\n' + block('open0003', 'codex', 'waiting', isoAgo(HOUR), '### Periodic sweep task\n- [?] Sweep ask stays, OK?')
+    writeFileSync(w.path, board)
+    const ledger = observeQuestions(emptyQuestions(), parseProgress(board), null, [], baseMs - 60_000, true, 'seed').ledger
+    const open = ledger.records[0]
+    assert.ok(open)
+    writeFileSync(questionsPath(w.path), questionsJson(ledger))
+
+    const openText = captureJson(open, 'unresolved')
+    writeAt(capturePath(w.path, sha256(openText)), openText, baseMs - 10_000)
+    for (let version = 0; version < 22; version += 1) {
+      const txt = captureJson({ ...open, source: { ...open.source, data: JSON.stringify({ version }) } }, 'unresolved')
+      writeAt(capturePath(w.path, sha256(txt)), txt, baseMs - 300_000 + version * 1_000)
+    }
+    for (let n = 0; n < 20; n += 1) {
+      const cKey = `sweep old acknowledgement ${n}`
+      writeAt(questionProofPath(w.path, 'consumed', sha256(cKey)), questionProofJson('consumed', sha256(cKey)), baseMs - 300_000 + n * 1_000)
+    }
+
+    server = await startCliServe(w, { AGENT_BOARD_SWEEP_MS: '20' })
+    const deadline = Date.now() + 5_000
+    while (Date.now() < deadline && (listCaptures(w.dir, w.path).length > 16 || listProofs(w.dir, w.path, 'consumed').length > 16)) {
+      await new Promise(done => setTimeout(done, 25))
+    }
+    assert.equal(listCaptures(w.dir, w.path).length, 16)
+    assert.equal(listProofs(w.dir, w.path, 'consumed').length, 16)
+    assert.equal(readdirSync(w.dir).includes(`progress-questions-source-${sha256(openText)}.json`), true)
+  } finally {
+    await server?.stop().catch(() => undefined)
+    w.cleanup()
+  }
+})
+
+// #2251: a page killed while it held the question-file lock left the lock for 30 s, and the restarted page wrote no
+// capture in that time (#921 T6 on Linux). The kill timing is not needed: the lock of an exited process stands in.
+test('a restarted page writes its missing capture at once when the page that held the question lock is gone (#2251)', async () => {
+  const { questionFilesLockPath } = await import('../scripts/question-prune.ts')
+  const w = makeTempWorld('ab-capture-dead-lock-')
+  let server
+  try {
+    const board = '## Synthetic project\n' + block('open0005', 'codex', 'waiting', isoAgo(HOUR), '### Restart task\n- [?] Restart ask, OK?')
+    writeFileSync(w.path, board)
+    const ledger = observeQuestions(emptyQuestions(), parseProgress(board), null, [], Date.now() - 60_000, true, 'seed').ledger
+    assert.equal(ledger.records.length, 1)
+    writeFileSync(questionsPath(w.path), questionsJson(ledger))
+    const text = captureJson(ledger.records[0], 'unresolved')
+    const capture = capturePath(w.path, sha256(text))
+    server = await startCliServe(w)
+    const exited = spawnSync(process.execPath, ['-e', ''])
+    assert.equal(exited.status, 0)
+    const lock = questionFilesLockPath(w.path)
+    writeFileSync(lock, JSON.stringify({ version: 1, pid: exited.pid, started: Date.now(), token: '0'.repeat(32) }))
+    assert.equal(existsSync(capture), false)
+    const reply = await server.call('GET', '/api/board')
+    assert.equal(reply.status, 200, reply.body)
+    const deadline = Date.now() + 5_000
+    // The capture lands by rename and the lock goes when the write ends: wait for both.
+    while (Date.now() < deadline && (!existsSync(capture) || existsSync(lock))) await new Promise(done => setTimeout(done, 25))
+    assert.equal(existsSync(capture) ? readFileSync(capture, 'utf8') : null, text, 'the capture lands well inside the old 30 s')
+    assert.equal(existsSync(lock), false, 'the exited owner\'s lock is gone')
+  } finally {
+    await server?.stop().catch(() => undefined)
+    w.cleanup()
+  }
+})
+
+test('question-file pruning removes stale torn ledgers and day-old temps only when verified and ledger is readable (#254)', async () => {
+  const { pruneQuestionFiles } = await import('../scripts/question-prune.ts')
+  const w = makeTempWorld('ab-prune-leftovers-')
+  try {
+    const ledgerName = 'progress-questions.json'
+    writeFileSync(questionsPath(w.path), questionsJson(emptyQuestions()))
+    const torn = [1, 2, 3, 4, 5].map(n => join(w.dir, `${ledgerName}.torn-${now - n * HOUR}-synthetic`))
+    torn.forEach((file, index) => writeAt(file, index === 3 ? questionsJson(emptyQuestions()) : '{"version":1,"rec', now - index * 1_000))
+    const weekOld = writeAt(join(w.dir, `${ledgerName}.torn-${now - 8 * DAY}-old`), '{"version":1,"rec', now - 8 * DAY)
+    const oldTemp = writeAt(join(w.dir, `${ledgerName}.tmp-1234-1`), '{"version":1}', now - 2 * DAY)
+    const youngTemp = writeAt(join(w.dir, `${ledgerName}.tmp-1234-2`), '{"version":1}', now - HOUR)
+
+    const res1 = pruneQuestionFiles({ path: w.path, now })
+    assert.equal(res1.leftoversRemoved, 3)
+    assert.equal(readdirSync(w.dir).includes(`${ledgerName}.torn-${now - 4 * HOUR}-synthetic`), true) // valid ledger kept
+    assert.equal(readdirSync(w.dir).includes(`${ledgerName}.torn-${now - 5 * HOUR}-synthetic`), false)
+    assert.equal(readdirSync(w.dir).includes(`${ledgerName}.torn-${now - 8 * DAY}-old`), false)
+    assert.equal(readdirSync(w.dir).includes(`${ledgerName}.tmp-1234-1`), false)
+    assert.equal(readdirSync(w.dir).includes(`${ledgerName}.tmp-1234-2`), true)
+
+    // Without a readable main ledger, a day-old temp copy must stay.
+    writeFileSync(questionsPath(w.path), '{"version":1,"broken":')
+    const keptTemp = writeAt(join(w.dir, `${ledgerName}.4321.1.board-tmp`), '{"version":1}', now - 2 * DAY)
+    const res2 = pruneQuestionFiles({ path: w.path, now })
+    assert.equal(res2.leftoversRemoved, 0)
+    assert.equal(readdirSync(w.dir).includes(`${ledgerName}.4321.1.board-tmp`), true)
+    assert.ok(keptTemp && oldTemp && weekOld && youngTemp)
+  } finally { w.cleanup() }
+})
+
+test('question-file pruning caps removals at 200 per sweep across leftovers, captures and proofs (#254)', async () => {
+  const { PRUNED_PER_SWEEP, pruneQuestionFiles } = await import('../scripts/question-prune.ts')
+  const w = makeTempWorld('ab-prune-cap-')
+  try {
+    assert.equal(PRUNED_PER_SWEEP, 200)
+    const ledgerName = 'progress-questions.json'
+    writeFileSync(questionsPath(w.path), questionsJson(emptyQuestions()))
+    writeFileSync(answeredPath(w.path), answeredJson([]))
+    for (let n = 0; n < 150; n += 1) {
+      writeAt(join(w.dir, `${ledgerName}.torn-${now - 8 * DAY - n}-${4000 + n}`), '{"version":1,"rec', 1000 + n)
+    }
+    for (let n = 0; n < 96; n += 1) {
+      const cKey = `cap proof ${n}`
+      writeAt(questionProofPath(w.path, 'consumed', sha256(cKey)), questionProofJson('consumed', sha256(cKey)), 2000 + n * 10)
+    }
+    const first = pruneQuestionFiles({ path: w.path, now })
+    assert.equal(first.removed, 200)
+    assert.equal(first.leftoversRemoved, 150)
+    assert.equal(first.proofsRemoved, 50)
+    assert.equal(listProofs(w.dir, w.path, 'consumed').length, 46)
+
+    const second = pruneQuestionFiles({ path: w.path, now })
+    assert.equal(second.removed, 30)
+    assert.equal(second.proofsRemoved, 30)
+    assert.equal(listProofs(w.dir, w.path, 'consumed').length, 16)
+  } finally { w.cleanup() }
+})
+
+test('question-file pruning re-reads covers and proofs before unlink and aborts when damaged (#254)', async () => {
+  const { pruneQuestionFiles } = await import('../scripts/question-prune.ts')
+  const w = makeTempWorld('ab-prune-recheck-')
+  try {
+    const board = '## Synthetic project\n' + block('recheck1', 'codex', 'waiting', isoAgo(HOUR), '### Recheck\n- [?] Recheck ask, OK?')
+    const ledger = observeQuestions(emptyQuestions(), parseProgress(board), null, [], now - 10_000, true, 'seed').ledger
+    const open = ledger.records[0]
+    assert.ok(open)
+    writeFileSync(questionsPath(w.path), questionsJson(ledger))
+    writeFileSync(answeredPath(w.path), answeredJson([]))
+
+    const versions = Array.from({ length: 20 }, (_, version) => ({ ...open, source: { ...open.source, data: JSON.stringify({ version }) } }))
+    const files = versions.map((record, version) => {
+      const text = captureJson(record, 'unresolved')
+      return writeAt(capturePath(w.path, sha256(text)), text, now - 100_000 + version * 1_000)
+    })
+    const coverFile = files[19]
+    const damagedRes = pruneQuestionFiles({
+      path: w.path,
+      now,
+      beforeSweepCommit: () => writeFileSync(coverFile, '{"broken":true'),
+    })
+    assert.equal(damagedRes.removed, 0)
+    assert.equal(damagedRes.abortedReason, 'recheck-failed')
+    assert.equal(listCaptures(w.dir, w.path).length, 20)
+
+    // Restore valid cover and instead damage a redundant proof mid-sweep.
+    const validCoverText = captureJson(versions[19], 'unresolved')
+    writeAt(coverFile, validCoverText, now - 100_000 + 19 * 1_000)
+    const proofFiles = Array.from({ length: 20 }, (_, n) => {
+      const cKey = `recheck proof ${n}`
+      return writeAt(questionProofPath(w.path, 'consumed', sha256(cKey)), questionProofJson('consumed', sha256(cKey)), now - 100_000 + n * 1_000)
+    })
+    const badProof = proofFiles[0]
+    const damagedProofRes = pruneQuestionFiles({
+      path: w.path,
+      now,
+      beforeSweepCommit: () => writeFileSync(badProof, '{"broken":true'),
+    })
+    assert.equal(damagedProofRes.removed, 0)
+    assert.equal(damagedProofRes.abortedReason, 'recheck-failed')
+    assert.equal(listProofs(w.dir, w.path, 'consumed').length, 20)
+    assert.equal(listCaptures(w.dir, w.path).length, 20)
+  } finally { w.cleanup() }
+})
+
+test('question-file pruning aborts when ledger or answered changes mid-sweep or answered is unreadable (#254)', async () => {
+  const { pruneQuestionFiles } = await import('../scripts/question-prune.ts')
+  const w = makeTempWorld('ab-prune-abort-')
+  try {
+    writeFileSync(questionsPath(w.path), questionsJson(emptyQuestions()))
+    writeFileSync(answeredPath(w.path), '{"broken":')
+    for (let n = 0; n < 20; n += 1) {
+      const cKey = `abort proof ${n}`
+      writeAt(questionProofPath(w.path, 'consumed', sha256(cKey)), questionProofJson('consumed', sha256(cKey)), now - 100_000 + n * 1_000)
+    }
+    const invalidAns = pruneQuestionFiles({ path: w.path, now })
+    assert.equal(invalidAns.removed, 0)
+    assert.equal(invalidAns.abortedReason, 'answered-unreadable')
+    assert.equal(listProofs(w.dir, w.path, 'consumed').length, 20)
+
+    writeFileSync(answeredPath(w.path), answeredJson([]))
+    const changedLedger = pruneQuestionFiles({
+      path: w.path,
+      now,
+      beforeSweepCommit: () => writeFileSync(questionsPath(w.path), questionsJson({ ...emptyQuestions(), next: 2 })),
+    })
+    assert.equal(changedLedger.removed, 0)
+    assert.equal(changedLedger.abortedReason, 'changed')
+    assert.equal(listProofs(w.dir, w.path, 'consumed').length, 20)
+
+    const changedAnswered = pruneQuestionFiles({
+      path: w.path,
+      now,
+      beforeSweepCommit: () => writeFileSync(answeredPath(w.path), answeredJson(['another-key'])),
+    })
+    assert.equal(changedAnswered.removed, 0)
+    assert.equal(changedAnswered.abortedReason, 'changed')
+    assert.equal(listProofs(w.dir, w.path, 'consumed').length, 20)
+  } finally { w.cleanup() }
+})
+
+test('question-file pruning skips while question captures or proofs are pending (#254)', async () => {
+  const { pruneQuestionFiles } = await import('../scripts/question-prune.ts')
+  const w = makeTempWorld('ab-prune-pending-')
+  try {
+    writeFileSync(questionsPath(w.path), questionsJson(emptyQuestions()))
+    writeFileSync(answeredPath(w.path), answeredJson([]))
+    for (let n = 0; n < 20; n += 1) {
+      const cKey = `pending proof ${n}`
+      writeAt(questionProofPath(w.path, 'consumed', sha256(cKey)), questionProofJson('consumed', sha256(cKey)), now - 100_000 + n * 1_000)
+    }
+    const r1 = pruneQuestionFiles({ path: w.path, now, hasPending: () => true })
+    assert.equal(r1.removed, 0)
+    assert.equal(r1.abortedReason, 'pending')
+
+    let pendingNow = false
+    const r2 = pruneQuestionFiles({
+      path: w.path,
+      now,
+      hasPending: () => pendingNow,
+      beforeSweepCommit: () => { pendingNow = true },
+    })
+    assert.equal(r2.removed, 0)
+    assert.equal(r2.abortedReason, 'pending')
+    assert.equal(listProofs(w.dir, w.path, 'consumed').length, 20)
+  } finally { w.cleanup() }
+})
+
+test('question-file pruning refuses to unlink non-regular entries and continues safely when a target vanishes with ENOENT (#254)', async () => {
+  const { pruneQuestionFiles } = await import('../scripts/question-prune.ts')
+  const w = makeTempWorld('ab-prune-nonreg-')
+  try {
+    writeFileSync(questionsPath(w.path), questionsJson(emptyQuestions()))
+    writeFileSync(answeredPath(w.path), answeredJson([]))
+    const dirLeftover = join(w.dir, `progress-questions.json.torn-${now - 8 * DAY}-dir`)
+    mkdirSync(dirLeftover)
+
+    const outside = join(w.dir, 'outside-target.txt')
+    writeFileSync(outside, 'keep-me')
+    const symlinkLeftover = join(w.dir, `progress-questions.json.torn-${now - 8 * DAY}-link`)
+    let symlinkMade = false
+    try {
+      symlinkSync(outside, symlinkLeftover)
+      symlinkMade = true
+    } catch {}
+
+    const proofPaths = Array.from({ length: 19 }, (_, n) => {
+      const cKey = `vanish proof ${n}`
+      return writeAt(questionProofPath(w.path, 'consumed', sha256(cKey)), questionProofJson('consumed', sha256(cKey)), now - 100_000 + n * 1_000)
+    })
+    const removedCallbacks = []
+    let firstDeleted = false
+    const res = pruneQuestionFiles({
+      path: w.path,
+      now,
+      beforeUnlink: target => {
+        if (!firstDeleted && target === proofPaths[0]) {
+          firstDeleted = true
+          rmSync(target)
+        }
+      },
+      onRemoved: names => removedCallbacks.push(...names),
+    })
+    assert.equal(res.proofsRemoved, 2)
+    assert.equal(readdirSync(w.dir).includes(`progress-questions.json.torn-${now - 8 * DAY}-dir`), true)
+    if (symlinkMade) {
+      assert.equal(readdirSync(w.dir).includes(`progress-questions.json.torn-${now - 8 * DAY}-link`), true)
+      assert.equal(readFileSync(outside, 'utf8'), 'keep-me')
+    }
+    assert.equal(listProofs(w.dir, w.path, 'consumed').length, 16)
+    assert.equal(removedCallbacks.length, 2)
+  } finally { w.cleanup() }
+})
+
+test('question-file pruning fast-paths at or below the floor of 16 without reading captures or proofs (#254)', async () => {
+  const { pruneQuestionFiles } = await import('../scripts/question-prune.ts')
+  const w = makeTempWorld('ab-prune-floor-')
+  try {
+    // Deliberately unreadable ledger and corrupt capture at floor: fast path must skip Phase B reads.
+    writeFileSync(questionsPath(w.path), '{"corrupt":')
+    writeFileSync(answeredPath(w.path), '{"corrupt":')
+    for (let n = 0; n < 16; n += 1) {
+      const hash = `${n.toString(16).padStart(2, '0')}${'a'.repeat(62)}`
+      writeAt(capturePath(w.path, hash), '{"corrupt":', now - 10_000 + n * 100)
+      writeAt(questionProofPath(w.path, 'retired', hash), '{"corrupt":', now - 10_000 + n * 100)
+      writeAt(questionProofPath(w.path, 'consumed', hash), '{"corrupt":', now - 10_000 + n * 100)
+    }
+    const res = pruneQuestionFiles({ path: w.path, now })
+    assert.equal(res.removed, 0)
+    assert.equal(res.abortedReason, undefined)
+    assert.equal(listCaptures(w.dir, w.path).length, 16)
+    assert.equal(listProofs(w.dir, w.path, 'retired').length, 16)
+    assert.equal(listProofs(w.dir, w.path, 'consumed').length, 16)
+  } finally { w.cleanup() }
+})
+
+test('question-file pruning aborts when a capture is added before commit or the question-files lock is held (#254)', async () => {
+  const { pruneQuestionFiles, questionFilesLockPath } = await import('../scripts/question-prune.ts')
+  const w = makeTempWorld('ab-prune-capture-race-')
+  try {
+    writeFileSync(questionsPath(w.path), questionsJson(emptyQuestions()))
+    writeFileSync(answeredPath(w.path), answeredJson([]))
+    const oldestRecord = {
+      id: 'ab-prune-race-0',
+      words: 'Approve migration?',
+      asked: '2026-11-01T10:00:00Z',
+      updated: '2026-11-01T10:01:00Z',
+      scope: JSON.stringify(['proj', 'claude', 'r0000001']),
+      resolved: 'answered',
+    }
+    for (let n = 0; n < 17; n += 1) {
+      const id = n === 0 ? oldestRecord.id : `ab-prune-race-${n}`
+      writeAt(questionProofPath(w.path, 'retired', sha256(id)), questionProofJson('retired', sha256(id)), now - 100_000 + n * 1_000)
+    }
+
+    const r1 = pruneQuestionFiles({
+      path: w.path,
+      now,
+      beforeSweepCommit: () => {
+        const capText = captureJson(oldestRecord, 'resolved')
+        writeFileSync(capturePath(w.path, sha256(capText)), capText)
+      },
+    })
+    assert.equal(r1.removed, 0)
+    assert.equal(r1.proofsRemoved, 0)
+    assert.equal(r1.abortedReason, 'changed')
+    assert.equal(existsSync(questionProofPath(w.path, 'retired', sha256(oldestRecord.id))), true)
+
+    rmSync(capturePath(w.path, sha256(captureJson(oldestRecord, 'resolved'))))
+    const lockFile = questionFilesLockPath(w.path)
+    const r2 = withLocalLock(lockFile, () => pruneQuestionFiles({ path: w.path, now, lockWaitMs: 0 }))
+    assert.equal(r2.removed, 0)
+    assert.equal(r2.proofsRemoved, 0)
+    assert.equal(r2.abortedReason, 'locked')
+    assert.equal(listProofs(w.dir, w.path, 'retired').length, 17)
+
+    let sawLock = false
+    const r3 = pruneQuestionFiles({
+      path: w.path,
+      now,
+      beforeUnlink: () => {
+        sawLock = existsSync(lockFile)
+      },
+    })
+    assert.equal(sawLock, true)
+    assert.equal(existsSync(lockFile), false)
+    assert.equal(r3.proofsRemoved, 1)
+    assert.equal(existsSync(questionProofPath(w.path, 'retired', sha256(oldestRecord.id))), false)
+    assert.equal(listProofs(w.dir, w.path, 'retired').length, 16)
+  } finally { w.cleanup() }
 })

@@ -1,6 +1,6 @@
 import { ZH_TW } from './i18n'
 import type { Strings } from './i18n'
-import { BOARD_RESTARTED, HOLDER_LOST, MOVED_ON, UNCONFIRMED, address, agentOf, isEndedUncertain, isMailboxTarget } from './messaging'
+import { BOARD_RESTARTED, HOLDER_LOST, MOVED_ON, UNCONFIRMED, agentOf, isEndedUncertain, isMailboxTarget } from './messaging'
 import type { Message } from './messaging'
 import { relativeTime } from './view'
 
@@ -16,14 +16,6 @@ export type StatusMessage = Pick<Message, 'id' | 'status' | 'error' | 'reply' | 
 // A claim, and a message on a route that goes in now, read Unsure this long after their last event. A route that waits
 // for a step's end or a turn has no clock and shows its age (owner, #1843 answers 2 and 3).
 export const NOW_ROUTE_MS = 20_000
-
-// The last message the board sent to a session, or with no session the one that answers a question: the message whose
-// receipt the page shows on that card.
-export const latestMessage = <T extends Pick<Message, 'to'> & { answers?: string }>(messages: readonly T[], agent: string, session: string | undefined, answers?: string): T | undefined => {
-  if (session === undefined) return answers === undefined ? undefined : messages.filter(one => one.answers === answers).at(-1)
-  const to = address(agent || 'claude', session)
-  return messages.filter(one => one.to === to && (answers === undefined || one.answers === undefined || one.answers === answers)).at(-1)
-}
 
 const isNowRoute = (one: StatusMessage): boolean => one.line === 'now' || one.line === undefined && !isMailboxTarget(one.target)
 const whenOf = (one: StatusMessage, s: Strings): string =>

@@ -1,8 +1,12 @@
 // Line and character caps of what the board prints (#2140, #2147): the printed board, --watch, the pane, its JSON,
 // the doctor's report and the setup preview. Each runs in an isolated world of its own.
 //   node tests/kit/check-caps.mjs --preset heavy|huge --print|--watch|--pane|--json|--doctor|--setup [--max-lines n] [--max-chars n]
+// The update of a 0.25.1 home (#2146), through this tree's npm launcher in a stand-in terminal, answering y if it asks:
+//   node tests/kit/check-caps.mjs --mode update-0251
+// prints `PASS update lines<=6 chars<=400 first_ms<=300 open_ms<=4000` with the measured values, or FAIL.
 // With a cap given, the line begins PASS or FAIL. A cap exceeded, or a command that did not exit 0, is a FAIL and exits 1.
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -138,12 +142,73 @@ export const outputOf = async (kind, preset) => {
   } finally { await world.close() }
 }
 
+// One update of a 0.25.1 home: what it shows before the answer (the question, or the lines up to the result when it asks
+// nothing), ms from the start to its first line, and ms from the yes (or the result line) to the board's address.
+export const updateOf = async () => {
+  const { home0251 } = await import('./home-0251.mjs')
+  const { world, board } = await home0251()
+  try {
+    // The launcher reads a terminal only through isTTY; setup through its own test seam, which the world's test pid opens.
+    const terminal = join(world.root, 'terminal.cjs')
+    writeFileSync(terminal, `if (/[\\\\/]bin[\\\\/]agent-board\\.mjs$/.test(process.argv[1] || '')) { process.stdin.isTTY = true; process.stdout.isTTY = true }\n`)
+    const env = { ...world.env, NODE_OPTIONS: `--require ${JSON.stringify(terminal)}`, AGENT_BOARD_SETUP_TTY: '1' }
+    // This tree as the next release: a package still numbered 0.25.1 would take the 0.25.1 board for its own build.
+    const pkg = join(world.root, 'next-package')
+    for (const part of ['bin', 'scripts', 'hooks']) cpSync(join(repoRoot, part), join(pkg, part), { recursive: true })
+    const manifest = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8'))
+    if (manifest.version === '0.25.1') manifest.version = '0.25.2'
+    writeFileSync(join(pkg, 'package.json'), `${JSON.stringify(manifest, null, 2)}\n`)
+    const launcher = join(pkg, 'bin', 'agent-board.mjs')
+    return await new Promise((done, failed) => {
+      const began = performance.now()
+      const child = spawn(process.execPath, [launcher, '--data-dir', dirname(board), '--serve', '--no-open'], { env, cwd: world.root, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+      let out = '', errors = '', firstMs, answeredAt, openMs, shown
+      const timer = setTimeout(() => child.kill(), 120_000)
+      child.stdout.setEncoding('utf8').on('data', chunk => {
+        firstMs ??= performance.now() - began
+        out += chunk
+        if (shown === undefined && out.includes('[y/N]')) {
+          shown = out.slice(0, out.indexOf('[y/N]') + 5)
+          answeredAt = performance.now()
+          child.stdin.end('y\n')
+        }
+        if (shown === undefined && /\n(Agent Board .*\n)/.test(out)) {
+          shown = out.slice(0, out.search(/\nAgent Board /) + 1) + /\n(Agent Board .*)\n/.exec(out)[1]
+          answeredAt = performance.now()
+          child.stdin.end()
+        }
+        if (answeredAt !== undefined && openMs === undefined && /http:\/\/127\.0\.0\.1:\d+/.test(out.slice(out.indexOf(shown) + shown.length))) openMs = performance.now() - answeredAt
+      })
+      child.stderr.setEncoding('utf8').on('data', chunk => { errors += chunk })
+      child.once('error', failed)
+      child.once('close', status => {
+        clearTimeout(timer)
+        done({ status, text: shown ?? out, firstMs, openMs, errors, all: out })
+      })
+    })
+  } finally { await world.close() }
+}
+
+export const updateVerdict = ({ status, text, firstMs, openMs }) => {
+  const { lines, chars } = capsOf(text)
+  const isClean = !text.includes('eval(') && !/[A-Za-z0-9+/=_-]{40,}/.test(text)
+  const isPassing = status === 0 && isClean && lines <= 6 && chars <= 400 && firstMs !== undefined && firstMs <= 300 && openMs !== undefined && openMs <= 4000
+  const ms = value => value === undefined ? 'none' : Math.round(value)
+  return { isPassing, line: `${isPassing ? 'PASS' : 'FAIL'} update lines<=6 chars<=400 first_ms<=300 open_ms<=4000 status=${status} lines=${lines} chars=${chars} clean=${isClean} first_ms=${ms(firstMs)} open_ms=${ms(openMs)}` }
+}
+
 const argument = name => {
   const at = process.argv.indexOf(name)
   return at < 0 ? undefined : process.argv[at + 1]
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1] && argument('--mode') === 'update-0251') {
+  const result = await updateOf()
+  const { isPassing, line } = updateVerdict(result)
+  process.stdout.write(`${line}\n`)
+  if (!isPassing) process.stderr.write(`${result.all}\n${result.errors}`)
+  if (!isPassing) process.exitCode = 1
+} else if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const preset = argument('--preset') ?? 'huge'
   const kind = Object.keys(OUTPUTS).find(name => process.argv.includes(`--${name}`)) ?? 'print'
   const number = name => argument(name) === undefined ? undefined : Number(argument(name))
