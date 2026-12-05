@@ -6957,10 +6957,10 @@ require('node:module').syncBuiltinESMExports()
     const origin = new URL(url).origin
     for (let tries = 0; !existsSync(opened) && tries < 50; tries++) await delay(100)
     // The board opens a one-use link with its one-time approval key after the # (D3, #1318), which it
-    // never prints: the origin matches the server, the path is /open/<code>, and nothing gains backticks.
+    // never prints: the origin matches the server, the code is after the # too (#2273), and nothing gains backticks.
     const recorded = readFileSync(opened, 'utf8').split(/\r?\n/).filter(Boolean)
     assert.equal(recorded.length, 1, `one launch: ${JSON.stringify(recorded)}`)
-    assert.match(recorded[0], new RegExp(`^${origin.replace(/\./g, '\\.')}/open/[\\w-]+#k=[\\w-]{32}$`), `the one-use address must not gain backticks: ${recorded[0]}`)
+    assert.match(recorded[0], new RegExp(`^${origin.replace(/\./g, '\\.')}/#o=[\\w-]+&k=[\\w-]{32}$`), `the one-use address must not gain backticks: ${recorded[0]}`)
   } finally {
     await board.end(url ? [url] : [])
   }

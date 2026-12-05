@@ -11,6 +11,7 @@ import { BOARD_SCRIPT } from '../hooks/board-script.ts'
 import { EN } from '../hooks/strings-en.ts'
 import { liveBoardPage } from '../hooks/live-page.ts'
 import { readPrintedLink, withoutSsh } from './helpers/printed-link.mjs'
+import { BROWSER_LOAD, openParts, redeem } from './helpers/open-code.mjs'
 import { isolatedEnv, needs, runAsking, runWatched, standInBoard, stopAsking } from './helpers/serve-opener-kit.mjs'
 
 // The server module uses the host's extensionless imports; resolve only those local paths, as
@@ -203,7 +204,7 @@ test('--serve asks openInBrowser for the app window like the plain command and -
     const opened = BOARD_SCRIPT.indexOf('var isRegularFile =', opening)
     assert.ok(opening > 0 && opened > opening, 'locates openInBrowser')
     // The stand-in browser loads the page it is handed, as a window that opened does.
-    const mockedScript = `${BOARD_SCRIPT.slice(0, opening)}var openInBrowser = (target, done, asApp = false) => { process.getBuiltinModule('node:fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify({ asApp: asApp === true }) + '\\n'); fetch(String(target).split('#')[0]).then(res => res.text()).catch(() => {}); done(true) }\n${BOARD_SCRIPT.slice(opened)}`
+    const mockedScript = `${BOARD_SCRIPT.slice(0, opening)}var openInBrowser = (target, done, asApp = false) => { process.getBuiltinModule('node:fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify({ asApp: asApp === true }) + '\\n'); ${BROWSER_LOAD}.then(res => res.text()).catch(() => {}); done(true) }\n${BOARD_SCRIPT.slice(opened)}`
     writeFileSync(script, `globalThis.AGENT_BOARD = ${JSON.stringify({ path: progress, lang: 'en' })}\n${mockedScript}`)
 
     for (const mode of [['--serve'], ['--html'], []]) {
@@ -323,13 +324,14 @@ test('a window that loads after its launcher timed out still gets its page', asy
     const asked = await call('/api/open', { asApp: true, waitRedeem: true })
     assert.equal(asked.status, 200, asked.text)
     assert.equal(opened.length, 1)
-    const [link, key] = opened[0].split('#k=')
-    assert.ok(key, `the board opened its page with a one-time key: ${opened[0]}`)
+    const { code, key } = openParts(opened[0])
+    assert.ok(code && key, `the board opened its page with its code and a one-time key: ${opened[0]}`)
 
-    // The open request is answered; only now does the window load its link.
-    const page = await fetch(link)
-    await page.arrayBuffer()
-    assert.equal(page.status, 200, 'the late window gets the board page, not the used-link page')
+    // The open request is answered; only now does the window load its page and trade its code.
+    const page = await redeem(origin, code)
+    const traded = await page.json()
+    assert.equal(page.status, 200, 'the late window gets its session, not the used-link screen')
+    assert.equal(typeof traded.session, 'string')
     const paired = await call('/api/approvals/pair', { key }, { origin, 'x-board-page': 'p-late' })
     assert.equal(paired.status, 200, `the late page pairs with its key, and approvals stay on: ${paired.text}`)
     assert.equal(typeof paired.body.secret, 'string')
