@@ -2750,7 +2750,9 @@ const PAGE_SCRIPT = String.raw`
     var retry = null;
     var load = function () {
       var kept = contexts[item.contextFp];
-      if (box.open !== true || kept && kept.text) return;
+      if (box.open !== true) return;
+      // Notes another box of the same fingerprint loaded since this one was drawn fill it from the cache.
+      if (kept && kept.text) { setText(whole, kept.text); return; }
       if (retry) retry.hidden = true;
       loadContext(item).then(function (text) { setText(whole, text); }, function () {
         if (!retry) {

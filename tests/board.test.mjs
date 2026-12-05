@@ -16326,6 +16326,35 @@ test('a search\'s notes that load under a held press draw the board only once th
   } finally { await board.close() }
 })
 
+test('a second box of the same notes, drawn before the first one loaded them, opens to the whole notes with no second request (#2143)', async () => {
+  const context = `${'Background for the synthetic choice '.repeat(8).trim()} wombat-ledger ${'and more synthetic words '.repeat(4).trim()}`
+  const source = groupedBlock('47700941', 'codex', 'waiting', 'clip-repo', 'Choose the plan', [`> Context: ${context}`, '- [?] Approve the synthetic plan?', '- [?] Ship it on Friday?'])
+  const { board, model, html } = await groupedPage(source)
+  try {
+    const items = [...model.asks, ...model.groups.flatMap(group => group.rows)].filter(one => (one.task || one.title) === 'Choose the plan')
+    assert.ok(items.length >= 2 && items.every(one => one.isContextCut && one.contextFp === items[0].contextFp), JSON.stringify(items.map(one => one.key)))
+    const row = items[0]
+    const dom = await pageDom(html, model, { post: async request => {
+      const answer = await board.call('GET', request.path)
+      return { ok: answer.status < 400, json: async () => answer.json() }
+    } })
+    openBoardView(dom, 'all')
+    const boxes = clipsOf(dom).filter(node => node.childNodes[0].childNodes.some(child => child.className === 'short' && child.textContent === row.contextLine))
+    assert.ok(boxes.length >= 2, `${boxes.length} boxes of the notes`)
+    const wholeOf = clip => clip.childNodes[0].childNodes.find(child => child.className === 'whole').textContent
+    const asked = () => dom.requests.filter(request => request.path.startsWith('/api/item'))
+    boxes[0].open = true
+    boxes[0].events.toggle()
+    await dom.settle()
+    assert.equal(wholeOf(boxes[0]), context)
+    boxes[1].open = true
+    boxes[1].events.toggle()
+    await dom.settle()
+    assert.equal(wholeOf(boxes[1]), context)
+    assert.equal(asked().length, 1)
+  } finally { await board.close() }
+})
+
 test('notes the person opened are searched at once, with no second request (#2143)', async () => {
   const { board, dom, clipOf, items } = await cutNotesPage()
   try {
