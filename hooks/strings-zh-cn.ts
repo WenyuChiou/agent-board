@@ -230,6 +230,7 @@ export const ZH_CN: Strings = {
     "removeKeeps": "看板若在运行会先停止。你的 progress.md 与历史记录会保留：{progress}",
     "removeAsk": "现在移除吗？[y/N] ",
     "removeDone": "已从这些 AI 移除：{agents}。{progress} 与历史记录都保留。",
+    "removeAsides": "doctor 移开的锁文件也会保留：{files}",
     "removeStopFailed": "无法停止看板，所以没有移除任何文件。请先运行 {command} 停止看板，再重新移除。",
     "updateQuestion": "现在更新吗？输入 y 更新。[y/N] ",
     "updated": "Agent Board 已更新到 {version}。",
