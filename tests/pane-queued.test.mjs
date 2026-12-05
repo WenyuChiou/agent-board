@@ -85,8 +85,8 @@ test('the pane counts a queued answer as handled and queued, as the page, --stat
   assert.equal(shown.overview.waiting, 1)
   assert.equal(shown.overview.queued, counts.queued)
   assert.equal(shown.overview.queued, 1)
-  assert.deepEqual(shown.waiting.map(item => item.text), ['Keep the draft?'])
-  assert.deepEqual(shown.older.map(item => item.text), ['Blue or green?'])
+  // The cards stay listed; only the count moves.
+  assert.equal(shown.waiting.length, 2)
   const line = statusLine(shown, EN)
   assert.ok(line.startsWith(`● ${EN.statusWaiting(1)}`), line)
   assert.ok(line.includes(EN.boardQueuedCount(1)), line)

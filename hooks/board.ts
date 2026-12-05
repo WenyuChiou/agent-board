@@ -705,7 +705,7 @@ export type BoardItem = (
   | { type: 'ask'; key: string; ask: WaitingItem }
   | { type: 'row'; key: string; row: TaskRow }
   | { type: 'turn'; key: string; turn: PendingTurn }
-) & { shelf?: 'earlier' | 'waitingOthers'; isHandled?: true }
+) & { shelf?: 'earlier' | 'waitingOthers'; isReviewOnly?: true }
 
 // `key` is the chosen line's, so the choice stays on it when lines above it come or go. `seen`
 // holds each line's fingerprint as the last draw showed it (null before the first draw).
@@ -800,14 +800,13 @@ export const boardItems = (view: View, pending: readonly PendingTurn[], isIdleOp
 const boardShelves = (view: View, pending: readonly PendingTurn[], s: Strings, messaging?: QueuedMessaging, isIdleOpen = false, routes?: BoardOptions['routes']) => {
   const model = currentBoardModel(view, pending, s, view.now, messaging, routes === undefined ? undefined : new Set(Object.keys(routes)))
   const needs = model.view!.needs
-  const handled = new Set(model.asks.filter(ask => ask.isHandled).map(ask => ask.key))
   const raw = boardItems(view, pending, isIdleOpen, true)
   const byKey = new Map(raw.map(item => [item.key, item]))
   const cards = (refs: typeof needs.cards, shelf?: BoardItem['shelf']): BoardItem[] => refs.flatMap(ref => {
     const item = byKey.get(ref.sourceKey ?? ref.key.replace(/^stuck:/, ''))
-    return item === undefined ? [] : [{ ...item, shelf, ...(handled.has(item.key) ? { isHandled: true as const } : {}) }]
+    return item === undefined ? [] : [{ ...item, shelf, ...(shelf === 'earlier' && ref.isAnswerableEarlier !== true ? { isReviewOnly: true as const } : {}) }]
   })
-  const current = cards(needs.cards.filter(ref => !needs.handled.includes(ref.key)))
+  const current = cards(needs.cards)
   const earlier = cards(needs.older, 'earlier')
   const waitingOthers = cards(needs.waitingOthers, 'waitingOthers')
   const currentKeys = new Set(current.map(item => item.key))
@@ -941,21 +940,21 @@ export const boardKey = (state: BoardState, key: string, items: readonly BoardIt
   if (key === 'enter' || key === ' ') return { state: { ...state, selected: at, key: item.key, open: state.open === item.key ? null : item.key, note: state.open === item.key ? s.pressClosed : s.pressOpened, tone: 'done' }, action: null }
   if (item.type === 'ask') {
     const { ask } = item
-    if (key === 'x' && ask.step !== null) {
+    if (key === 'x' && item.isReviewOnly !== true && ask.step !== null) {
       if (state.seen !== null && state.seenTicks?.[item.key] !== fingerprint(item, items, true)) return changed
       return { state, action: { type: 'tick', ref: guardStep(ask.step, items) } }
     }
     if (key === 'h' && ask.hideKey !== '' && ask.canHide !== false) return { state, action: { type: 'hide', key: ask.hideKey, text: ask.text } }
-    if (key === 'c' && (ask.command ?? ask.link) !== null) return { state, action: { type: 'copy', text: plain((ask.command ?? ask.link) as string) } }
+    if (key === 'c' && item.isReviewOnly !== true && (ask.command ?? ask.link) !== null) return { state, action: { type: 'copy', text: plain((ask.command ?? ask.link) as string) } }
     // Copy an actionable command on demand; a raw session id is not a clipboard action.
     const back = replyHint(ask, s).reopen
-    if (key === 'c' && back !== null) return { state, action: { type: 'copy', text: plain(back) } }
-    const answers = item.isHandled === true ? [] : answersOf(ask, s)
+    if (key === 'c' && item.isReviewOnly !== true && back !== null) return { state, action: { type: 'copy', text: plain(back) } }
+    const answers = item.isReviewOnly === true ? [] : answersOf(ask, s)
     const pick = ask.kind === 'confirm' ? ['y', 'n'].indexOf(key) : /^[1-9]$/.test(key) ? Number(key) - 1 : -1
     const answer = pick >= 0 ? answers[pick] : undefined
     // Where the running page can answer into the session, the key sends the answer, as the
     // page's button does; elsewhere it copies it to paste into the agent.
-    const route = item.shelf === 'earlier' ? undefined : routes[item.key]
+    const route = routes[item.key]
     if (answer !== undefined) {
       if (!isSeen) return changed
       return route !== undefined ? { state, action: { type: 'send', key: item.key, text: plain(answer), route } } : { state, action: { type: 'copy', text: plain(answer) } }
@@ -983,12 +982,12 @@ const keysFor = (item: BoardItem | undefined, s: Strings, routes: Readonly<Recor
   if (item === undefined) return []
   if (item.type === 'ask') {
     const { ask } = item
-    const answers = item.isHandled === true ? [] : answersOf(ask, s)
-    const isSent = item.shelf !== 'earlier' && routes[item.key] !== undefined
+    const answers = item.isReviewOnly === true ? [] : answersOf(ask, s)
+    const isSent = routes[item.key] !== undefined
     return [
-      ...(ask.step !== null ? [s.boardKeyTick] : []),
+      ...(item.isReviewOnly !== true && ask.step !== null ? [s.boardKeyTick] : []),
       ...(answers.length === 0 ? [] : ask.kind === 'confirm' ? [isSent ? s.boardKeyConfirmSend : s.boardKeyConfirm] : [isSent ? s.boardKeyOptionsSend(answers.length) : s.boardKeyOptions(answers.length)]),
-      ...((ask.command ?? ask.link) !== null
+      ...(item.isReviewOnly === true ? [] : (ask.command ?? ask.link) !== null
         ? [s.boardKeyCopyCommand]
         : replyHint(ask, s).reopen !== null
           ? [s.boardKeyCopyResume]
@@ -1222,25 +1221,25 @@ export const boardLayout = (view: View, pending: readonly PendingTurn[], state: 
           if (ask.mayBeClosed === true) lines.push(`    ${c('quiet', cut(s.windowMayBeClosed, o.width - 6))}`)
         }
         if (isOpen || isHere) {
-          if (ask.canHide === false) lines.push(`    ${c('quiet', cut(s.questionReviewOnly, o.width - 6))}`)
+          if (item.isReviewOnly === true || ask.canHide === false) lines.push(`    ${c('quiet', cut(s.questionReviewOnly, o.width - 6))}`)
           if (ask.note) lines.push(`    ${cut(ask.note, o.width - 6)}`)
           // Answered in the agent's own window: its options are listed as plain text, with no key that sends or copies one.
           if (ask.native !== undefined) {
             ask.native.options.forEach(option => lines.push(`    · ${cut(option, o.width - 8)}`))
             lines.push(...muted(s.nativeAnswerIn(agentLabel(ask.native.agent, s)), '    '))
           }
-          const answers = item.isHandled === true ? [] : answersOf(ask, s)
+          const answers = item.isReviewOnly === true ? [] : answersOf(ask, s)
           answers.forEach((answer, n) => lines.push(`    ${c('accent', ask.kind === 'confirm' ? (n === 0 ? 'y' : 'n') : String(n + 1), true)} ${cut(answer, o.width - 8)}`))
           // Whether the key answers or only copies, said on the line: without a session that takes
           // it, the question stays until the person answers in the agent and hides it here.
           if (answers.length > 0) {
             const keys = ask.kind === 'confirm' ? 'y/n' : `1–${answers.length}`
-            const route = item.shelf === 'earlier' ? undefined : routes[item.key]
+            const route = routes[item.key]
             lines.push(...muted(route !== undefined ? s.boardAnswerSends(keys, agentOf(route.agent, true, s)) : name === '' ? s.boardAnswerCopies(keys) : s.boardAnswerCopiesTo(keys, name), '    '))
           }
-          if (ask.command !== null) lines.push(`    ${c('accent', cut(`$ ${ask.command}`, o.width - 6))}`)
+          if (item.isReviewOnly !== true && ask.command !== null) lines.push(`    ${c('accent', cut(`$ ${ask.command}`, o.width - 6))}`)
           // The way back to the session, never cut, with which command c copies.
-          if (ask.where === 'other' && ask.native === undefined) {
+          if (item.isReviewOnly !== true && ask.where === 'other' && ask.native === undefined) {
             // Its folder and session id stay off the screen, as everywhere on the board; c copies
             // the whole command.
             const back = (ask.command ?? ask.link) === null ? replyHint(ask, s).reopen : null

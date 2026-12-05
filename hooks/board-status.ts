@@ -80,7 +80,7 @@ export const withQueuedAnswers = (view: View, pending: readonly PendingTurn[], s
   const waiting = page.needs.cards.flatMap(ref => asks.get(ref.key) ?? [])
   const older = page.needs.older.flatMap(ref => {
     const ask = asks.get(ref.key)
-    return ask === undefined ? [] : [{ ...ask, ageStage: 'older' as const }]
+    return ask === undefined ? [] : ref.isAnswerableEarlier === true ? [ask] : [{ ...ask, ageStage: 'older' as const }]
   })
   const waitingOthers = page.needs.waitingOthers.flatMap(ref => asks.get(ref.key) ?? [])
   const top = waiting[0]
@@ -88,5 +88,5 @@ export const withQueuedAnswers = (view: View, pending: readonly PendingTurn[], s
     ? (top === undefined ? null : { type: 'ask' as const, item: top })
     : view.focus
   const queued = [...handled].filter(key => asks.has(key)).length
-  return { ...view, focus, waiting, waitingOthers, reminder: [], older, overview: { ...view.overview, waiting: waiting.length, ...(queued > 0 ? { queued } : {}) } }
+  return { ...view, focus, waiting, waitingOthers, reminder: [], older, overview: { ...view.overview, waiting: waiting.length - queued, ...(queued > 0 ? { queued } : {}) } }
 }

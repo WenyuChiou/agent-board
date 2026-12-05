@@ -367,7 +367,7 @@ export const boardDocument = (
     }
   }
   const needs = needsRefs.filter(ref => !handled.has(ref.key)).map(asNeed)
-  const queued = [...needsRefs, ...page.needs.older].filter(ref => handled.has(ref.key)).map(asNeed)
+  const queued = needsRefs.filter(ref => handled.has(ref.key)).map(asNeed)
   const byTime = (left: Ref, right: Ref): number => right.at - left.at
   const workingKeys = new Set(page.working.map(ref => ref.key))
   const working = page.working.map(row)

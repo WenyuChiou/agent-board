@@ -18,7 +18,7 @@ const { EN } = await import('../hooks/strings-en.ts')
 const { pageDom } = await import('./e2e/lib/surfaces.mjs')
 
 // #1579: a Claude session ends its turn on a question. On its card the person opens Write your own and sends a
-// message; the board delivers it and Claude takes it in a turn of its own. The question is kept under Earlier.
+// message; the board delivers it and Claude takes it in a turn of its own. The question stays open (#1334).
 const now = Date.now()
 const connection = { id: 'c1', agent: 'claude', session: 'claude-session', surface: SURFACE_IDS.claude, turn: 'session', scope: 'session', expires: now + 120_000 }
 const file = state => `## Synthetic\n<!-- auto session=abcdef01 agent=claude resume=claude-session state=${state} updated=${new Date(now).toISOString()} -->\n### Synthetic port\n- [?] Port 3000 or 8080?\n<!-- /auto session=abcdef01 -->\n`
@@ -49,15 +49,17 @@ const sendOwnMessage = async () => {
   return { page, accepted, acknowledged }
 }
 
-test('a handed reply keeps its question under Earlier without offering answers again', async () => {
+test('#1579 after a message from the card has been taken and the question is still open, the card offers its answers again', async () => {
   const { page, acknowledged } = await sendOwnMessage()
   const after = modelOf(acknowledged.messages)
-  assert.equal(after.view.needs.n, 0)
+  // The board counts the question as waiting again: the message is no longer on its way.
   assert.deepEqual(after.view.needs.handled, [])
-  assert.deepEqual(after.view.needs.older.map(ref => ref.key), [after.asks[0].key])
   await page.redraw(after)
   const labels = visibleLabels(page)
-  assert.ok(!labels.includes('Port 3000') && !labels.includes('8080'), labels.join(' | '))
+  assert.ok(labels.includes('Port 3000') && labels.includes('8080'), labels.join(' | '))
+  // Already answered, hide is not put forward while the board itself says the question waits for the person.
+  const receiptHide = page.cards().flatMap(card => page.buttons(card)).filter(one => one.textContent === EN.answeredHide && shown(page, one) && one.parentNode?.parentNode?.className === 'receipt-box')
+  assert.deepEqual(receiptHide, [])
 })
 
 test('#1579 while the message from the card is being taken, the page says why the question left the Needs you count', async () => {
@@ -66,8 +68,7 @@ test('#1579 while the message from the card is being taken, the page says why th
   await page.redraw(during)
   // The working turn does not hide the question: the view still holds it. It leaves the count because the board
   // counts a message bound to it as an answer on its way (#1296), as --status and the terminal board do.
-  assert.equal(during.view.needs.n, 0)
-  assert.deepEqual(during.view.needs.older.map(ref => ref.key), [during.asks[0].key])
+  assert.equal(during.view.needs.n, 1)
   assert.deepEqual(during.view.needs.handled, [during.asks[0].key])
   // The Needs you heading says why it reads 0, in the words the status line uses for the same count.
   const flag = page.text()
@@ -94,18 +95,16 @@ test('#1579 a picked answer whose receipt is acknowledged stays answered while t
   // The session is still working on the answer it took: the question is open, but the message is no longer on its way.
   const after = modelOf(acknowledged.messages, 'working')
   assert.deepEqual(after.view.needs.handled, [])
-  assert.equal(after.view.needs.n, 0)
-  assert.deepEqual(after.view.needs.older.map(ref => ref.key), [after.asks[0].key])
   await page.redraw(after)
   // The card does not offer the answers again: the person already picked one and the agent is working on it.
   const labels = visibleLabels(page)
   assert.ok(!labels.includes('Port 3000') && !labels.includes('8080'), labels.join(' | '))
-  const earlier = page.buttons(page.node('board')).find(one => one.getAttribute('data-shelf') === 'older')
-  earlier.click()
-  assert.ok(visibleLabels(page).includes(EN.answeredHide))
+  // Already answered, hide is put forward in the receipt box, as on the merge base.
+  const receiptHide = page.cards().flatMap(card => page.buttons(card)).filter(one => one.textContent === EN.answeredHide && shown(page, one) && one.parentNode?.parentNode?.className === 'receipt-box')
+  assert.equal(receiptHide.length, 1)
 })
 
-test('a receipt moves its question to Earlier even when the original POST response never arrived', async () => {
+test('#1579 a message whose POST replies never arrive still offers its answers again once its receipt is acknowledged', async () => {
   const model = modelOf([])
   assert.equal(model.asks.length, 1)
   // The board stores the message, but no answer of any try reaches the page.
@@ -135,14 +134,12 @@ test('a receipt moves its question to Earlier even when the original POST respon
   assert.equal(page.requests.length, 15)
   assert.equal(new Set(page.requests.map(one => one.body.id)).size, 1)
   assert.ok(!page.text().includes(EN.statusUnreachable), page.text())
-  // Acknowledgement is sufficient to keep the question in Earlier after the pending count clears.
+  // The receipt is acknowledged and the question is still open: the card offers its answers again.
   const after = modelOf(acknowledged.messages)
   assert.deepEqual(after.view.needs.handled, [])
-  assert.equal(after.view.needs.n, 0)
-  assert.deepEqual(after.view.needs.older.map(ref => ref.key), [after.asks[0].key])
   await page.redraw(after)
   const labels = visibleLabels(page)
-  assert.ok(!labels.includes('Port 3000') && !labels.includes('8080'), labels.join(' | '))
+  assert.ok(labels.includes('Port 3000') && labels.includes('8080'), labels.join(' | '))
   const receiptHide = page.cards().flatMap(card => page.buttons(card)).filter(one => one.textContent === EN.answeredHide && shown(page, one) && one.parentNode?.parentNode?.className === 'receipt-box')
   assert.deepEqual(receiptHide, [])
 })

@@ -150,8 +150,7 @@ export type WaitingItem = {
   // The state of that session's block as the row shows it (a stopped or silent one is ended), so the
   // receiver's route is read for the state the session is in, not always for idle (#1351).
   auto?: 'working' | 'waiting' | 'ended'
-  // A Codex card with no process record, quiet past two minutes (#1092): it says the window may be
-  // closed and offers Archive of its task, the only way the person can see to clear it. It still counts.
+  // A quiet Codex session without a process record (#1092) keeps its answers and Archive in Earlier.
   mayBeClosed?: true
   archive?: TaskRef
 }

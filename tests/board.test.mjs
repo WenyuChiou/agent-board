@@ -4535,6 +4535,14 @@ test('every terminal board key on every card kind from every agent answers with 
         const width = Math.max(160, note.length + 4)
         const screen = runtime.boardScreen(view, pending, pressed.state, runtime.s, { width, isColor: false })
         const context = `${cell.title} / ${key} / ${failing ? 'refused' : 'normal'}`
+        if (cell.kind === 'retained' && (key === 'y' || key === 'n')) {
+          // The retained fixture is ten days old. Its old answer keys must leave the clipboard alone.
+          assert.equal(note, runtime.s.pressNothing, context)
+          assert.ok(screen.includes(note), context)
+          assert.deepEqual(fixture.copies, [], context)
+          actions += 1
+          continue
+        }
         const failedFile = offered.action?.type === 'hide' || offered.action?.type === 'unhide' ? 'progress-answered.json'
           : offered.action?.type === 'archive' ? 'progress-archive-2026-10.md' : 'progress-journal-2026-10.md'
         const expected = runtime.s.boardStorageFailed(runtime.s.fileNamed(failedFile), runtime.s.storageReadOnly)
@@ -15644,6 +15652,33 @@ test('an ask from a session that may be closed sits under Earlier and leaves the
   assert.equal(runtime.boardWatchItems(view, [], { ...runtime.emptyBoardState, isOlderOpen: true }, EN)[0].shelf, 'earlier')
 })
 
+test('an ask from a session that may be closed still offers its answers under Earlier', async () => {
+  const source = groupedBlock('49920002', 'codex', 'waiting', 'release-plan', 'Review the release', ['- [?] Blue or green?'], 31, undefined, 'synthetic-codex-session')
+  const { runtime, view, model } = await currentAskPage(source)
+  const dom = await pageDom(runtime.servePage(EN, 'synthetic', false, 0, true), model, { clipboard: true })
+  const earlier = dom.node('needs').querySelectorAll('[data-shelf]').find(node => node.getAttribute('data-shelf') === 'older')
+  earlier.click()
+  const card = cardWithKey(dom, model.view.needs.older[0].key)
+  assert.deepEqual(pressWalk(card).filter(node => node.className === 'choice' && isPageVisible(node)).map(node => node.textContent), ['Blue', 'green'])
+  selectAnswer(card, 'Blue').click()
+  await dom.settle()
+  assert.deepEqual(dom.copied, ['Blue'])
+  card.querySelectorAll('button').find(node => node.className === 'q-toggle').click()
+  const resume = card.querySelectorAll('button').find(node => node.textContent === EN.serveCopyResume)
+  assert.ok(resume && isPageVisible(resume))
+  const reopen = model.asks[0].reopen
+  assert.ok(reopen.includes('synthetic-codex-session'))
+  resume.click()
+  await dom.settle()
+  assert.deepEqual(dom.copied, ['Blue', reopen])
+
+  const state = { ...runtime.emptyBoardState, isOlderOpen: true }
+  const items = runtime.boardWatchItems(view, [], state, EN)
+  assert.deepEqual(runtime.boardKey(state, '1', items, EN).action, { type: 'copy', text: 'Blue' })
+  assert.deepEqual(runtime.boardKey(state, 'c', items, EN).action, { type: 'copy', text: reopen })
+  assert.equal(runtime.withQueuedAnswers(view, [], EN, undefined).older[0].ageStage, 'pending')
+})
+
 test('a six-day-old inbox question sits under Earlier', async () => {
   const at = groupedNow - 6 * 24 * 60 * 60 * 1000
   const pending = [{ id: 'synthetic-inbox', agent: 'gemini', project: 'release-plan', text: 'Blue or green?', at, isQuestion: true }]
@@ -15671,24 +15706,6 @@ test('an approval still comes first ahead of sendable and paste-only asks', asyn
   assert.ok(shown.indexOf('Approve the release') >= 0 && shown.indexOf('Approve the release') < shown.indexOf('Paste this first?'), shown)
   assert.equal(dom.title(), EN.pgTabTitle(4))
 })
-
-test('an answer in flight leaves Needs you while a separate wait stays under Waiting on others', async () => {
-  const source = [
-    groupedBlock('49940001', 'gemini', 'waiting', 'release-plan', 'Review the release', ['- [?] Blue or green?']),
-    groupedBlock('49940002', 'gemini', 'waiting', 'release-plan', 'Wait for feedback', ['- [?] Waiting for reviewer reply']),
-  ].join('\n')
-  const { runtime, view, group, model } = await currentAskPage(source)
-  const key = model.view.needs.cards[0].key
-  const sending = new Set([runtime.cardSendKey(key)])
-  const onWay = runtime.serveModel(view, [], EN, sending, false, undefined, false, group)
-  const dom = await pageDom(runtime.servePage(EN, 'synthetic', false, 0, true), onWay)
-  assert.equal(dom.title(), 'Agent Board')
-  assert.equal(onWay.view.needs.n, 0)
-  assert.deepEqual(onWay.view.needs.older.map(ref => ref.key), [key])
-  assert.deepEqual(onWay.view.needs.handled, [key])
-  assert.equal(onWay.view.needs.waitingOthers.length, 1)
-})
-
 
 test('Needs you keeps a bracketed question and reads the text from a JSON question', async () => {
   const source = [

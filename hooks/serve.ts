@@ -79,8 +79,8 @@ export const rowReceipt = (agent: string, session: string | undefined, messages:
   return { receipt: { id: one.id, status, reply: one.reply, error: one.error, text: one.text, ...(one.line === undefined ? {} : { line: one.line }), ...(one.wake === undefined ? {} : { wake: one.wake }), ...(one.hasAccepted === true ? { hasAccepted: true } : {}), ...(isSurfaceLost(one) ? { isSurfaceLost: true as const } : {}), ...(isFailedReceipt({ ...one, isSurfaceLost: isSurfaceLost(one) }) ? { isFailed: true as const } : {}), ...(one.isAfterAppQuit === true ? { isAfterAppQuit: true as const } : {}), isMailbox: isMailboxTarget(one.target), when: relativeTime(one.updated, now, s), ...(shown === null ? {} : { shown: { state: shown.state, line: shown.line, tone: shown.tone } }) } }
 }
 // The person's answer to this question reached its session: the session took it, or replied.
-const isAnswerHanded = (message: Pick<ShownMessage, 'status' | 'hasAccepted'>): boolean =>
-  message.status === 'acknowledged' || message.status === 'accepted' || message.status === 'uncertain' && message.hasAccepted === true
+const isAnswerHanded = (messages: readonly Pick<ShownMessage, 'answers' | 'status' | 'hasAccepted'>[], questionId: string): boolean =>
+  messages.some(message => message.answers === questionId && (message.status === 'acknowledged' || message.status === 'accepted' || message.status === 'uncertain' && message.hasAccepted === true))
 const isClaudeAgent = (agent: string): boolean => agent === '' || agent.toLowerCase() === 'claude'
 // The state a card's route is read for: a session whose progress record ended or whose target is closed is
 // ended, one at work is working, any other (waiting on a question, done) is idle.
@@ -211,7 +211,6 @@ export type ServeAsk = {
   askedAt?: number
   isApproval?: true
   isUnsure?: true
-  isHandled?: true
   at?: number
   dir?: string | null
   when?: string
@@ -355,7 +354,7 @@ export type ServeTurn = { key: string; project: string; agent: string; text: str
 
 export type GroupOptions = { now: number; repoOf: RepoOf; versions: { board: string; package: string | null }; unreadable: readonly string[]; sendable?: ReadonlySet<string>; olderScript?: { update: 'setup' | 'plugin'; command?: string; lanCommand?: string } }
 type ServeDone = { project: string; title: string; line?: string; when: string; questions?: string[]; key?: string; agent?: string; isOwn?: true; surface?: string; dir?: string | null; at?: number; canArchive?: boolean; canConfirm?: boolean; resume?: string | null; fp?: string }
-type PageRef = { key: string; kind: 'question' | 'stuck' | 'task'; agent: string; project: string; repo: string; at: number; sourceKey?: string; waitsOnOthers?: true }
+type PageRef = { key: string; kind: 'question' | 'stuck' | 'task'; agent: string; project: string; repo: string; at: number; sourceKey?: string; waitsOnOthers?: true; isAnswerableEarlier?: true }
 type PageBucket = { counts: Bucket['counts']; cards: PageRef[]; open: PageRef[]; stopped: PageRef[]; done: PageRef[]; older: PageRef[]; olderLabel: string; waitingOthers: PageRef[]; waitingOthersLabel: string }
 type PageView = {
   now: number
@@ -364,7 +363,6 @@ type PageView = {
   stuck: number
   versions: GroupOptions['versions']
   agents: Array<PageBucket & { agent: string; name: string; icon: string; last: number; isUnreadable: boolean }>
-  // Handled keys retain the queued count after the question moves to Earlier (#1296).
   needs: { n: number; questions: number; stuck: number; cards: PageRef[]; older: PageRef[]; olderLabel: string; waitingOthers: PageRef[]; waitingOthersLabel: string; handled: string[] }
   working: PageRef[]
   // Rows whose derived state is 'unsure' (#1317). They stay on their shelf in
@@ -623,6 +621,8 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
   for (const item of items) {
     if (item.type === 'ask') {
       const { ask } = item
+      // A retained copy has lost its live source. An answer the session took settles that copy.
+      if (ask.key.startsWith('retained::') && ask.questionId !== undefined && isAnswerHanded(messaging?.messages ?? [], ask.questionId)) continue
       const manualKey = ask.key.replace(/::\d+$/, '')
       const matchingRow = ask.key.startsWith('retained::')
         ? (ask.nativeSession !== undefined && ask.nativeSession !== ''
@@ -670,10 +670,6 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
       const openInSession = heldBy === undefined ? 0 : openQuestions(view.waiting, heldBy)
       held.set(item.key, sending.has(cardSendKey(item.key)) || holdsAnswer(messaging?.messages ?? [], heldBy, ask.questionId, openInSession))
       if (answerFailed(messaging?.messages ?? [], heldBy, ask.questionId, openInSession, isMessageSurfaceLost)) failed.add(item.key)
-      const isHanded = messaging?.messages.some(message => isAnswerHanded(message) && message.from === 'board'
-        && (ask.questionId !== undefined && message.answers === ask.questionId || answersQuestion(message, heldBy, ask.questionId, openInSession))) ?? false
-      if (group === undefined && isHanded && ask.key.startsWith('retained::')) continue
-      const isHandled = isHanded || held.get(item.key) === true && !failed.has(item.key)
       const liveSurface = found?.surface ?? (isManual ? undefined : surfaceOf(ask.agent, ask.nativeSession, ask.target))
       asks.push({
         ...(group === undefined ? {} : { ...(ask.at === undefined ? {} : { at: ask.at }), ...(ask.askedAt === undefined ? {} : { askedAt: ask.askedAt }), dir: ask.dir ?? null, when: ask.when }),
@@ -724,7 +720,6 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
         ...(ask.target?.isClosed === true || ask.auto === 'ended' ? { isClosed: true as const } : {}),
         ...(ask.mayBeClosed === true ? { mayBeClosed: true as const } : {}),
         ...(ask.nativeSession !== undefined && unsureSessions.has(address(ask.agent || 'claude', ask.nativeSession)) ? { isUnsure: true as const } : {}),
-        ...(isHandled ? { isHandled: true as const } : {}),
       })
       continue
     }
@@ -912,12 +907,13 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
     at: one.at,
     ...('shelf' in one && one.source.key !== one.key ? { sourceKey: one.source.key } : {}),
     ...('waitsOnOthers' in one && one.waitsOnOthers ? { waitsOnOthers: true as const } : {}),
+    ...('isAnswerableEarlier' in one && one.isAnswerableEarlier ? { isAnswerableEarlier: true as const } : {}),
   })
   const bucket = (one: Bucket): PageBucket => ({ counts: one.counts, cards: one.cards.map(ref), open: one.open.map(ref), stopped: one.stopped.map(ref), done: one.done.map(ref), older: one.older.map(ref), olderLabel: one.olderLabel, waitingOthers: one.waitingOthers.map(ref), waitingOthersLabel: one.waitingOthersLabel })
   const cards = grouped.needs.cards.map(ref)
   const older = grouped.needs.older.map(ref)
   const waitingOthers = grouped.needs.waitingOthers.map(ref)
-  const handled = handledKeys(model, [...cards, ...older.filter(one => held.has(one.key))], held, failed)
+  const handled = handledKeys(model, cards, held, failed)
   model.counts.waiting = cards.filter(card => !handled.includes(card.key)).length
   model.view = {
     now: group.now,
@@ -2984,7 +2980,7 @@ const PAGE_SCRIPT = String.raw`
   }
   function hasOlderAnswer(ref) {
     var receipt = source(ref).receipt;
-    return !!receipt && (receipt.status === 'accepted' || receipt.status === 'acknowledged' || receipt.status === 'uncertain' && receipt.hasAccepted === true);
+    return ref.isAnswerableEarlier !== true && !!receipt && (receipt.status === 'accepted' || receipt.status === 'acknowledged' || receipt.status === 'uncertain' && receipt.hasAccepted === true);
   }
   function byTime(a, b) { return (b.at || 0) - (a.at || 0); }
   function keepCopyFocus(redraw) {
@@ -3384,7 +3380,8 @@ const PAGE_SCRIPT = String.raw`
     }
     add(isCardSheetSelected ? detailHost : body, parts.after);
     if (ask.receipt && (ask.receipt.error === 'DISMISSED' || ask.receipt.isSurfaceLost === true || !isClaudeAgent(ask.agent) && (ask.receipt.status === 'rejected' || isEndedUncertainReceipt(ask.receipt))) && cardState[key] && (cardState[key].mode === 'sent' || cardState[key].mode === 'queued')) delete cardState[key];
-    // A finished free-text send can release its transient picker state. Earlier keeps its own review actions.
+    // Once the session takes a free-text message, its still-open question offers answers again (#1579).
+    // A picked answer keeps its receipt and hide control. Only Write your own records sentIds.
     if (ask.receipt && ask.receipt.status === 'acknowledged' && ask.receipt.id === sentIds[key] && !isSent(ref) && cardState[key] && (cardState[key].mode === 'sent' || cardState[key].mode === 'queued')) {
       delete cardState[key];
       delete pressNotes[key];
@@ -4128,7 +4125,7 @@ const PAGE_SCRIPT = String.raw`
     setText(pg.nodes.needsCount, needsCount);
     if (pg.nodes.needsCount) pg.nodes.needsTitle.setAttribute('data-needs-count', String(needsCount));
     if (pg.nodes.needsOnWay) {
-      var onWay = (pg.model.view.needs.handled || []).length;
+      var onWay = count.shown - count.cards;
       setText(pg.nodes.needsOnWay, onWay > 0 ? w('boardQueuedCount', onWay) : '');
       pg.nodes.needsOnWay.hidden = onWay <= 0;
     }
@@ -4606,7 +4603,7 @@ const PAGE_SCRIPT = String.raw`
     toggle.setAttribute('data-shelf', name);
     toggle.setAttribute('aria-expanded', String(opened[key] === true));
     var isOpen = function () { return opened[key] === true; };
-    listGroup(list, refs, name, function (ref) { return cardItem(ref, isOlder); }, { sec: 'needs', isOpen: isOpen });
+    listGroup(list, refs, name, function (ref) { return cardItem(ref, isOlder && ref.isAnswerableEarlier !== true); }, { sec: 'needs', isOpen: isOpen });
     pg.nodes[name + 'Toggle'] = toggle;
     fold.inert = !isOpen();
     var block = fx(add(wrap, add(el('div', 'older-line'), toggle), add(fold, add(el('div', 'fold-in'), list, extra))));

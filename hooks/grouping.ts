@@ -117,8 +117,9 @@ export type GroupedQuestion = Tagged & {
   key: string
   task: string
   text: string
-  // `pending` is a card; the other two are the older line.
+  // `pending` is on the main sheet. Recent asks from uncertain sessions are answerable in Earlier.
   stage: 'pending' | 'reminder' | 'older'
+  isAnswerableEarlier?: true
   isApproval?: true
   source: GroupingAsk | GroupingRetained | GroupingTurn | GroupingApproval
 }
@@ -431,13 +432,16 @@ export const groupBoard = (model: GroupingInput, now: number, repoOf: RepoOf, s:
   for (const ask of model.asks) {
     const at = questionTime(ask.askedAt ?? parseUpdated(ask.updated) ?? ask.at, ask.firstObserved)
     const isWait = ask.kind === 'wait'
-    const isOlder = !isWait && (ask.isClosed === true || ask.mayBeClosed === true || ask.isUnsure === true || ask.isHandled === true || isEarlierQuestion(at, now))
+    const isForReview = ask.isClosed === true || isEarlierQuestion(at, now)
+    const isAnswerableEarlier = !isWait && !isForReview && (ask.mayBeClosed === true || ask.isUnsure === true)
+    const isOlder = !isWait && (isForReview || isAnswerableEarlier)
     const item: GroupedQuestion = {
       ...tag(ownerOf(ask), ask.project, ask.dir, at),
       key: ask.key,
       task: ask.task,
       text: ask.text,
       stage: isOlder ? 'older' : 'pending',
+      ...(isAnswerableEarlier ? { isAnswerableEarlier: true as const } : {}),
       ...(ask.isApproval === true ? { isApproval: true as const } : {}),
       source: ask,
     }
