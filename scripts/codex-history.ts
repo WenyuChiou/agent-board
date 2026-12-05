@@ -1,4 +1,4 @@
-import { closeSync, openSync, readSync, readdirSync } from 'node:fs'
+import { closeSync, fstatSync, openSync, readSync, readdirSync } from 'node:fs'
 import type { Dirent } from 'node:fs'
 import { basename, isAbsolute, join } from 'node:path'
 import { RESUME } from '../hooks/parse'
@@ -19,10 +19,13 @@ const object = (value: unknown): Record<string, unknown> => {
 // file is ever decoded, looked at or kept. A path that is not the session's history file, or a
 // record that is not readable, gives null and the session keeps its default.
 const SESSION_FILE_TIME = /^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-/
+const isSessionHistoryFile = (path: string, session: string): boolean => {
+  const name = basename(path)
+  return SESSION_FILE_TIME.test(name) && name.replace(SESSION_FILE_TIME, '') === `${session}.jsonl`
+}
 // The first record's payload, read as above; only the two readers below look at it, and each keeps only its own fields.
 const firstPayload = (path: string, session: string): Record<string, unknown> | null => {
-  const name = basename(path)
-  if (!SESSION_FILE_TIME.test(name) || name.replace(SESSION_FILE_TIME, '') !== `${session}.jsonl`) return null
+  if (!isSessionHistoryFile(path, session)) return null
   let fd: number | undefined
   try {
     fd = openSync(path, 'r')
@@ -47,6 +50,25 @@ const firstPayload = (path: string, session: string): Record<string, unknown> | 
   } catch { return null } finally {
     if (fd !== undefined) try { closeSync(fd) } catch {}
   }
+}
+
+// Route H reads only the end of the same session's file, to tell whether the model acted after the hand-over.
+export const readSessionTail = (path: unknown, session: string): string[] | null => {
+  if (typeof path !== 'string' || !isSessionHistoryFile(path, session)) return null
+  let fd: number | undefined
+  try {
+    fd = openSync(path, 'r')
+    const size = fstatSync(fd).size
+    const start = Math.max(0, size - 262_144)
+    const bytes = Buffer.alloc(size - start)
+    let read = 0
+    while (read < bytes.length) {
+      const got = readSync(fd, bytes, read, bytes.length - read, start + read)
+      if (got === 0) return null
+      read += got
+    }
+    return bytes.toString('utf8').split(/\r?\n/).slice(start === 0 ? 0 : 1).filter(Boolean)
+  } catch { return null } finally { if (fd !== undefined) try { closeSync(fd) } catch {} }
 }
 export const readSessionMeta = (path: string, session: string): CodexMeta | null => {
   try {

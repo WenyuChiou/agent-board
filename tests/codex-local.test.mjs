@@ -1831,6 +1831,7 @@ test('a Codex Stop whose store ACK outlives the hook deadline still keeps the ma
   const deliveryUrl = new URL('../scripts/hook-delivery.ts?ack-past-deadline=1', import.meta.url)
   const messagingUrl = new URL('../scripts/board-messaging.ts', import.meta.url)
   const injected = 'data:text/javascript,' + encodeURIComponent(`import { hookMailbox as original } from ${JSON.stringify(messagingUrl.href)}
+export * from ${JSON.stringify(messagingUrl.href)}
 export const hookMailbox = (...openArgs) => {
   const box = original(...openArgs)
   return new Proxy(box, {

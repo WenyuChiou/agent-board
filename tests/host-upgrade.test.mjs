@@ -605,7 +605,15 @@ test('on Windows setup from a Node in another folder keeps the encoded launch it
   assert.equal(readFileSync(config, 'utf8'), before, 'the encoded launches stay byte-identical')
 })
 
-const codexHookSlots = async source => {
+// The board's hook declarations in this release, by event: everything but the command, which names the fixture's paths.
+const codexDeclarations = async () => {
+  const f = fixture(['.codex'])
+  await apply(f, ['codex'])
+  const { hooks } = JSON.parse(readFileSync(join(f.home, '.codex', 'hooks.json'), 'utf8'))
+  return Object.fromEntries(Object.entries(hooks).map(([event, [group]]) => [event, group.hooks.map(({ command, ...declared }) => declared)]))
+}
+
+const codexHookSlots = async (source, isOlder = false) => {
   const f = fixture(['.codex'])
   await apply(f, ['codex'], source)
   const config = join(f.home, '.codex', 'hooks.json')
@@ -620,9 +628,17 @@ const codexHookSlots = async source => {
   }
   const text = JSON.stringify(before, null, 2) + '\n'
   writeFileSync(config, text)
+  const declarations = isOlder ? await codexDeclarations() : null
   await apply(f, ['codex'])
-  assert.deepEqual(JSON.parse(readFileSync(config, 'utf8')), before, 'The board and every foreign hook keep their original slots and declarations')
-  assert.equal(readFileSync(config, 'utf8'), text, 'An unchanged hook configuration stays byte-identical')
+  // After an older release, the board's hooks keep their slots and commands and take this release's declarations
+  // (#1840: the Codex app's Stop waits up to 600 s for the board's answer, so its limit is 610 s); foreign hooks stay as they were.
+  const expected = declarations === null ? before : {
+    ...before,
+    hooks: Object.fromEntries(Object.entries(before.hooks).map(([event, groups]) => [event, groups.map(group =>
+      group.hooks.some(hook => hook.command.startsWith('synthetic-')) ? group : { ...group, hooks: group.hooks.map((hook, i) => ({ ...declarations[event][i], command: hook.command })) })])),
+  }
+  assert.deepEqual(JSON.parse(readFileSync(config, 'utf8')), expected, 'The board and every foreign hook keep their original slots and declarations')
+  if (declarations === null) assert.equal(readFileSync(config, 'utf8'), text, 'An unchanged hook configuration stays byte-identical')
   assertRepeat(await repeatApply(f), ['codex'])
 }
 
@@ -630,7 +646,7 @@ test('Codex setup keeps every hook group in its original slot', () => codexHookS
 
 test('Codex 0.25.0 upgrade keeps every hook group in its original slot', async t => {
   const old = oldRelease(t, 'agent-board--v0.25.0')
-  if (old) await codexHookSlots(old)
+  if (old) await codexHookSlots(old, true)
 })
 
 // J11a of #1303: the 0.25.0 to this release upgrade, with a Codex that answers hooks/list.

@@ -200,6 +200,20 @@ setup, and works for closed sessions even with the message hub running. It is no
 Reopening without the option replaces an idle server that had it enabled. LAN sends remain
 refused. Review the native agent's permissions before choosing this legacy mode.
 
+### Codex app same-turn answers
+
+Route H applies to the Windows Codex app build 26.1120.6357.0. When a turn ends with a
+question, the board page must be visible when `Stop` fires and must draw that question's
+card. Each card gets one wait. The countdown and **Let go** share one line. Hiding the page
+for 30 seconds, reaching 600 seconds, pressing **Let go**, or pressing **Stop** in the app
+ends the wait. If the wait ends without an answer, the card says the answer will stay
+queued until you fully quit the app. The CLI keeps its existing routes.
+
+The app holds text you type during the wait. If you also answer on the board, the typed
+message follows the board's answer in the same turn. The hook checks the end of that session's
+history and tells Codex to follow your typed message if it has yet to act on the board's
+answer. Updating the 610-second `Stop` definition requires trusting that definition once.
+
 ## Background resume
 
 For CLIs that have no external wake transport into an already-open session, a board message
