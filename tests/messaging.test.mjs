@@ -211,6 +211,24 @@ test('route H: a visible page that has not drawn a new question cannot claim its
   assert.deepEqual(c.hub.codexWait.offers(), [])
 }, { drawnInitially: false }))
 
+test('route H: an answer sent before the Codex app wait binds is handed to that wait when its card is drawn', () => appWaitCase(async c => {
+  assert.ok(c.waiter)
+  // The page has not drawn the card yet: the answer misses the same-turn route and is saved as queued.
+  assert.deepEqual([c.press(c.now + 2).status, c.deliveries.length], ['queued', 0])
+  // The drawn report binds the wait. The answer goes to it on the next turn of the event loop, not inside the call that bound it.
+  c.page(true, c.now + 3)
+  assert.equal(c.deliveries.length, 0)
+  await new Promise(done => setImmediate(done))
+  assert.deepEqual(c.deliveries.map(one => [one.id, one.text, one.ref]), [['AB-APP-H', 'Use blue.', c.waiter.ref]])
+  assert.deepEqual([c.message(c.now + 3).status, c.message(c.now + 3).claimed], ['uncertain', c.now + 3])
+  // The claim is the wait's: its printed mark is taken, and a later report or the 600 s tick hands nothing out again.
+  c.mark(c.deliveries[0], c.now + 4)
+  c.page(true, c.now + 5)
+  await new Promise(done => setImmediate(done))
+  c.tick(c.now + 600_001)
+  assert.deepEqual([c.deliveries.length, c.releases.length, c.drawn(c.now + 600_001)], [1, 0, []])
+}, { drawnInitially: false }))
+
 test('repeated page messaging snapshots check the store without starting Windows ACL commands', t => {
   const dir = mkdtempSync(join(tmpdir(), 'message-snapshot-acl-'))
   let hub
