@@ -411,6 +411,8 @@ if (!isDoctor && ((!isChat && !args.includes('--status')) || args.includes('--js
         // the board does this: stop, reports, hook events and management commands run as they are, with the notice (#1783).
         // The whole list must read as a board view (boardViews) (#1783), and the plan must have no reason against it (#1790).
         if (process.stdin.isTTY && process.stdout.isTTY && isBoardView(args) && plan.verdict === 'update') {
+          // Setup plans before it prints, which can take seconds on a busy computer: the person hears at once (#2146).
+          console.log(message('Checking update...', '正在檢查更新...', '正在检查更新...'))
           // The board is chosen already, so a progress file the environment names may be another board's: setup keeps
           // the one the install's own record names (#1783).
           const update = startOwn(join(pkg, 'scripts/setup-agent.mjs'), [...plan.commands[0].argv.slice(1), '--from-launcher'], { stdio: 'inherit', env: updateEnv(process.env, `npx ${name}@${v} setup`), windowsHide: true })
@@ -421,11 +423,11 @@ if (!isDoctor && ((!isChat && !args.includes('--status')) || args.includes('--js
           const stillOld = () => { try { return hash(readFileSync(installed, 'utf8')) === digest } catch { return true } }
           if (update.error || (update.status !== 4 && stillOld())) console.error(notice)
         } else console.error(notice)
-      } else {
-        console.error(old
-          ? message(`agent-board ${v}: the board script at ${path} is from ${old}; the Claude Code plugin wrote it. To update it, update the agent-board plugin in Claude Code, then run /progress connect.`, `agent-board ${v}：${path} 的看板程式是 ${old} 版，由 Claude Code 外掛寫入。更新：先在 Claude Code 更新 agent-board 外掛，再執行 /progress connect。`, `agent-board ${v}：${path} 的看板程序是 ${old} 版，由 Claude Code 插件写入。更新：先在 Claude Code 更新 agent-board 插件，再运行 /progress connect。`)
-          : message(`agent-board ${v}: the board script at ${path} is a different build (newer, or edited). It runs as it is.`, `agent-board ${v}：${path} 的看板程式是另一個版本（較新，或被改過），照原樣執行。`, `agent-board ${v}：${path} 的看板程序是另一个版本（较新，或被改过），照原样运行。`))
+      } else if (old) {
+        console.error(message(`agent-board ${v}: the board script at ${path} is from ${old}; the Claude Code plugin wrote it. To update it, update the agent-board plugin in Claude Code, then run /progress connect.`, `agent-board ${v}：${path} 的看板程式是 ${old} 版，由 Claude Code 外掛寫入。更新：先在 Claude Code 更新 agent-board 外掛，再執行 /progress connect。`, `agent-board ${v}：${path} 的看板程序是 ${old} 版，由 Claude Code 插件写入。更新：先在 Claude Code 更新 agent-board 插件，再运行 /progress connect。`))
       }
+      // A board from no release, or this version's number with other bytes (a newer build, or an edited copy), runs as it
+      // is with no line about it (#2146).
       // --json through an older script must not hand its text board to an agent that expects JSON:
       // the notice above is the whole answer, and the run ends here (#1304). Management
       // commands return their own JSON, so they still run: only a JSON board read ends here.

@@ -1,10 +1,11 @@
 // The life-cycle kit in tests/kit (#2140), on which the 0.26.0 fixes measure what they change. All data is made up.
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { execFile } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 import { parseProgress } from '../hooks/parse.ts'
 import { EN } from '../hooks/strings-en.ts'
 import { KIT_BASELINE_REF, KIT_OWNER_HUGE, KIT_TOLERANCE } from './e2e/lib/budget.mjs'
@@ -17,19 +18,18 @@ import { standIn } from './kit/open-count.mjs'
 import { boardScriptAt, closeBrowser, devtools, measurePage, settledDraw } from './kit/page-measure.mjs'
 
 const generator = fileURLToPath(new URL('./kit/heavy-progress.mjs', import.meta.url))
+const execFileAsync = promisify(execFile)
 
 // Each test has worlds and a browser profile of its own and none asserts a time, so they run side by side: the file stays
 // inside its board time budget.
 describe('life-cycle kit', { concurrency: true }, () => {
-  test('the huge preset is byte-identical on two runs', () => {
-    // Two processes, so nothing kept in one run's memory can make the next one match.
-    const once = () => {
-      const result = spawnSync(process.execPath, [generator, '--preset', 'huge'], { maxBuffer: 8 * 1024 * 1024 })
-      assert.equal(result.status, 0, String(result.stderr))
-      return result.stdout
-    }
-    const first = once()
-    assert.ok(first.equals(once()), 'two runs differ')
+  test('the huge preset is byte-identical on two runs', async () => {
+    // Two processes, so nothing kept in one run's memory can make the next one match, one after the other, so that the time
+    // of a run cannot either. Neither blocks the tests beside this one.
+    // A run that does not exit 0 rejects, with what it wrote to stderr.
+    const once = async () => (await execFileAsync(process.execPath, [generator, '--preset', 'huge'], { encoding: 'buffer', maxBuffer: 8 * 1024 * 1024 })).stdout
+    const first = await once()
+    assert.ok(first.equals(await once()), 'two runs differ')
     assert.ok(Math.abs(first.length - 1_500_000) <= 15_000, `${first.length} bytes`)
     const text = first.toString('utf8')
     const rows = text.match(/^<!-- auto session=\S+ agent=codex state=ended /gm) ?? []
