@@ -48,6 +48,8 @@ import type { SettingsAgentControl } from './settings-agents'
 import { APPROVAL_DRAW_MS, APPROVAL_GRACE_MS, APPROVAL_KEY_MS, APPROVAL_MAX, APPROVAL_PAGE_MS, APPROVAL_PRESS_MS, APPROVAL_SECRET_MS, APPROVAL_WINDOW_MS, approvalOf, approvalPlace, approvalsOffFile, approvalsPayload, approvalsRefusedFile, approvalRefusalNote, approvalTitle, decisionOf, isAskingMode, journalStep, parseApprovalRefusal, pressProblem, readAsk, readPress } from '../hooks/approvals'
 import type { Approval, ApprovalDecision, ApprovalRefusal, ApprovalRefusalReason } from '../hooks/approvals'
 
+import type { LockRepair } from './doctor-fix'
+
 export type ServeOptions = {
   allowResume?: boolean
   // The receivers' records in place of the built-in ones (the tests' stand-in, see board-cli.ts).
@@ -101,6 +103,7 @@ export type ServeOptions = {
   // write (the note the terminal board shows), or null for an error of any other kind. A phone
   // on the network is told the file's name only, as it is never told progress.md's path.
   failure: (error: unknown, isLan: boolean) => string | null
+  repairLock?: () => LockRepair
   // False when the server cannot be found again (its address file could not be written): it
   // stops then, rather than run on where no one can reach it.
   onReady: (url: string, port: number) => boolean
@@ -1446,6 +1449,11 @@ export const startServer = (o: ServeOptions): void => {
     // A press that met a file the board could not read or write is answered with why; any other
     // error stays a bare server error.
     try {
+      if (url.pathname === '/api/repair-lock') {
+        if (isLan || !req.headers.origin) return json(res, 403, {})
+        const result = o.repairLock?.() ?? { status: 'failed', note: o.s.sharedLockRepairFailed }
+        return json(res, result.status === 'repaired' ? 200 : result.status === 'busy' ? 409 : 500, { note: result.note })
+      }
       if (url.pathname === '/api/agents/setup' || url.pathname === '/api/agents/remove') {
         if (isLan) return json(res, 403, {})
         if (o.agents === undefined) return json(res, 400, { note: o.s.settingsAgentInvalid })
@@ -1572,13 +1580,14 @@ export const startServer = (o: ServeOptions): void => {
       }
     } catch (error) {
       const code = (error as { code?: unknown } | null)?.code
+      if (url.pathname === '/api/repair-lock') return json(res, 500, { note: o.s.sharedLockRepairFailed })
       if (url.pathname === '/api/act' && body.type === 'message' && ['EPERM', 'EBUSY', 'EAGAIN'].includes(String(code))) return json(res, 503, { error: 'MESSAGE_STORE_BUSY' })
       const note = o.failure(error, isLan)
       if (note === null) {
         process.stderr.write(`${error instanceof Error ? error.stack : String(error)}\n`)
         return json(res, 500, { note: o.s.pressFailed })
       }
-      return json(res, 409, { note })
+      return json(res, 409, { note, ...((error as { isSharedLockBlocked?: boolean } | null)?.isSharedLockBlocked === true ? { isSharedLockBlocked: true } : {}) })
     }
     // Only the board script on the computer opens the page to the network: it asks with the
     // computer's token and no Origin, which a script on a web page always sends.

@@ -1952,6 +1952,60 @@ test('a synthetic journal read failure preserves the count only until the local 
   await ui.unmount()
 })
 
+test('the pane names doctor --fix for a busy lock', async ($, on) => {
+  const at = Date.parse('2026-10-16T12:00:00.000Z')
+  const world: World = {
+    files: new Map([[FILE, '## demo-1\n### Demo task\n- [?] Demo step\n']]),
+    mtime: 1,
+    at,
+    hasTasks: true,
+    store: { lang: 'en', autoConnectOff: true, inboxDone: {}, notifyOff: true },
+  }
+  engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/demo-1', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+  const lock = `${FILE}.agent-board-lock`
+  // A crash mid-write: no owner can be read and the lock is a minute old. The
+  // plugin host may have no process to ask about a pid, so this lock needs none.
+  world.files.set(lock, '{"version":1')
+  world.mtimes = { ...world.mtimes, [lock]: at - 60_000 }
+  await ui.press({ key: 'demo-1::Demo task::0::done' })
+  expect(await ui.find({ type: 'Text', text: 'Saving is blocked by a lock that a crash left behind. Run agent-board doctor --fix.' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: EN.journalFailed })).toBeUndefined()
+  expect(world.files.get(JOURNAL)).toBeUndefined()
+  world.files.delete(lock)
+  await $.turn.start({ text: 'Continue demo', turnId: 'shared-lock-journal-retry' })
+  expect(world.files.get(JOURNAL)).toContain(' · Demo step')
+  await ui.unmount()
+})
+
+test("a journal run while a lock taken a moment ago is held leaves the pane's crash banner off", async ($, on) => {
+  const at = Date.parse('2026-10-16T12:00:00.000Z')
+  const lock = `${FILE}.agent-board-lock`
+  const world: World = {
+    files: new Map([[FILE, '## demo-1\n### Demo task\n- [?] Demo step\n']]),
+    mtime: 1,
+    at,
+    hasTasks: true,
+    store: { lang: 'en', autoConnectOff: true, inboxDone: {}, notifyOff: true },
+  }
+  engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/demo-1', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+  // A writer took the lock this instant and has not finished its record. The owner
+  // cannot be read, as in the stuck row above, so only the lock's age keeps the banner off.
+  world.files.set(lock, '{"version":1')
+  world.mtimes = { ...world.mtimes, [lock]: at }
+  await ui.press({ key: 'demo-1::Demo task::0::done' })
+  expect(await ui.find({ type: 'Text', text: EN.sharedLockTerminal })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: EN.journalFailed })).toBeUndefined()
+  expect(world.files.get(JOURNAL)).toBeUndefined()
+  world.files.delete(lock)
+  await $.turn.start({ text: 'Continue demo', turnId: 'live-lock-journal-retry' })
+  expect(world.files.get(JOURNAL)).toContain(' · Demo step')
+  await ui.unmount()
+})
+
 // Synthetic file failures use only the in-memory engine.
 for (const [language, words] of [['en', EN], ['zh-TW', ZH_TW], ['zh-CN', ZH_CN]] as const) {
   for (const failure of ['read', 'write'] as const) {
@@ -4432,7 +4486,7 @@ test('the pane reads a message held for a running app turn as delivered, as the 
   const box = { id: mailboxId('codex', ROW_LATE), agent: 'codex', session: ROW_LATE, surface: SURFACE_IDS.codexApp, turn: 'session' as const, scope: 'mailbox' as const, expires: ROW_AT + 3_600_000 }
   const sent = ROW_AT - 10 * 60_000
   const queued = queueMessage({ messages: [], mailboxes: [box] }, { id: 'SYNTHETIC-APP-TURN', text: 'Blue', target: box.id, turn: 'session' }, 'board', box, sent).state
-  const messages = queued.messages.map(one => ({ ...one, surface: SURFACE_IDS.codexApp, status: 'uncertain' as const, error: '', claimed: sent + 1000, updated: sent + 2000 }))
+  const messages = queued.messages.map(one => ({ ...one, surface: SURFACE_IDS.codexApp, status: 'uncertain' as const, error: '', claimed: sent + 1000, updated: sent + 2000, holdUntil: ROW_AT + 60_000 }))
   const store = JSON.stringify({ version: 2, ...queued, messages })
   const world: World = { files: new Map([[FILE, rowBoard], [RECEIPT_STORE, store]]), mtime: 1, hasTasks: true, store: { lang: 'en', autoConnectOff: true, opened: ['others'] } }
   const clock = engineBeneath(on, world)
@@ -4449,6 +4503,28 @@ test('the pane reads a message held for a running app turn as delivered, as the 
     expect(drawn).toContain('Synthetic late row')
     expect(drawn).toContain(EN.statusDelivered(relativeTime(sent + 2000, now, EN)))
     expect(drawn).not.toContain(messageStatus(one, now, EN)!.line)
+  } finally { await ui.unmount() }
+})
+
+// #2221: once a running app turn's receiver loses its hold (`holdUntil` cleared on contest or expired), the pane reads Unsure too.
+test('the pane reads a running app turn as Unsure once its receiver hold is lost (#2221)', async ($, on) => {
+  const box = { id: mailboxId('codex', ROW_LATE), agent: 'codex', session: ROW_LATE, surface: SURFACE_IDS.codexApp, turn: 'session' as const, scope: 'mailbox' as const, expires: ROW_AT + 3_600_000 }
+  const sent = ROW_AT - 10 * 60_000
+  const queued = queueMessage({ messages: [], mailboxes: [box] }, { id: 'SYNTHETIC-APP-TURN-LOST', text: 'Blue', target: box.id, turn: 'session' }, 'board', box, sent).state
+  const messages = queued.messages.map(one => ({ ...one, surface: SURFACE_IDS.codexApp, status: 'uncertain' as const, error: '', claimed: sent + 1000, updated: sent + 2000 }))
+  const store = JSON.stringify({ version: 2, ...queued, messages })
+  const world: World = { files: new Map([[FILE, rowBoard], [RECEIPT_STORE, store]]), mtime: 1, hasTasks: true, store: { lang: 'en', autoConnectOff: true, opened: ['others'] } }
+  const clock = engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/persona_framework', surface: 'desktop', isInteractive: true })
+  await clock.advance(5100)
+  const now = ROW_AT + 5100
+  const one = queuedMessagingOf(store, now).messages[0]!
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+  try {
+    const drawn = visiblePaneText(await ui.drawn())
+    expect(drawn).toContain('Synthetic late row')
+    expect(drawn).toContain(messageStatus(one, now, EN)!.line)
+    expect(drawn).not.toContain(EN.statusDelivered(relativeTime(sent + 2000, now, EN)))
   } finally { await ui.unmount() }
 })
 

@@ -12,7 +12,7 @@ import type { SettingsLang } from './board-settings'
 import { ZH_TW } from './i18n'
 import type { Strings } from './i18n'
 import { messageStatus } from './message-status'
-import { answersQuestion as boundAnswers, isFailedReceipt, isAppTurnRunning, isUncertainEnded, openInSession as openQuestions, receiptMessage } from './receipt-view'
+import { answersQuestion as boundAnswers, isFailedReceipt, isUncertainEnded, openInSession as openQuestions, receiptMessage, viewedStatus } from './receipt-view'
 import type { StatusState, StatusTone } from './message-status'
 import { agentLabel, STRINGS } from './strings'
 import { sha256 } from './sha256'
@@ -66,9 +66,9 @@ export const rowReceipt = (agent: string, session: string | undefined, messages:
   // only while its session has this question alone open (hooks/receipt-view.ts, #2150).
   const one = receiptMessage(messages, agent, session, answers, waiting)
   if (one === undefined) return {}
-  // A claim reads from its stored receipt alone, live connection or not (owner, #1843 answer 2); a Codex app turn the
-  // receiver still holds is the one reading only the page makes.
-  const status = isAppTurnRunning(one, now, connections) ? 'accepted' : one.status
+  // A claim reads from its stored receipt alone (owner, #1843 answer 2); a running background turn keeps `holdUntil` in
+  // the store while its receiver holds it, so `viewedStatus` reads it identically on every surface (#2221).
+  const status = viewedStatus(one, now)
   const said = messageStatus({ ...one, status, isSurfaceLost: isSurfaceLost(one) }, now, s, reportedAt)
   // A message the receiver holds says why beside Queued, since a card with a receipt hides its route line (#1511). Only the
   // live connection it was sent to counts, and only while the receipt reads Queued (not Unsure, nor a wake's own line).
@@ -397,6 +397,8 @@ export const worktreeRepoName = (dir: string, gitFile: string, commonDir: string
 
 export type ServeModel = {
   warning?: string
+  isSharedLockBlocked?: true
+  canRepairSharedLock?: true
   details?: string
   pruned?: string
   health?: string[]
@@ -840,6 +842,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
   const model: ServeModel = {
     counts: { ...view.overview, waiting: view.overview.waiting + remainingInbox(view, pending).filter(turn => turn.isQuestion).length },
     warning: view.warning,
+    ...(view.isSharedLockBlocked ? { isSharedLockBlocked: true, ...(!isLan ? { canRepairSharedLock: true } : {}) } : {}),
     ...(view.details === undefined ? {} : { details: view.details }),
     ...(view.pruned === undefined ? {} : { pruned: view.pruned }),
     ...(view.health === undefined ? {} : { health: [...view.health] }),
@@ -1179,6 +1182,7 @@ export const requestProblem = (request: PageRequest, hosts: readonly string[], t
 
 // The words the page's script fills in itself, each with its blanks as \u0001 and \u0002.
 const PAGE_WORDS = [
+  'sharedLockBanner', 'sharedLockRepair', 'sharedLockRepairFailed',
   'importNoBlock', 'pasteReview',
   'claudeSendWorking', 'messageTakeBack', 'messageDismiss', 'boardQueuedCount',
   'serveLineStepEnd', 'serveReopenRunning', 'serveReopenWaitingCodexApp', 'serveQueueNextTurn', 'serveQueuingNextTurn', 'serveQueuedNextTurn', 'serveQueueNextOpen', 'serveQueuingNextOpen', 'serveQueuedNextOpen', 'pressFailed', 'messagesQueued', 'messagesFailed', 'statusSending', 'statusRetrying', 'statusUnreachable',
@@ -2340,7 +2344,11 @@ const PAGE_SCRIPT = String.raw`
       clearTimeout(waitTimer);
       delete hideWaiting[key];
       var offerUndo = myPress === pressSeq && data.ok && data.canUndo && (type === 'archive' || type === 'done') && data.undoToken;
-      say(data.note || w(data.ok ? 'pressDone' : 'pressFailed'), data.ok ? 'done' : 'alert', key, undefined, type === 'send' && !data.ok, data.ok && type === 'hide' && unhideKey ? unhideKey : undefined, offerUndo ? key : undefined, offerUndo ? data.undoToken : undefined);
+      if (data.isSharedLockBlocked) {
+        clearResultSlot(key);
+        lockRepair.note = data.note || '';
+        paintLockRepair();
+      } else say(data.note || w(data.ok ? 'pressDone' : 'pressFailed'), data.ok ? 'done' : 'alert', key, undefined, type === 'send' && !data.ok, data.ok && type === 'hide' && unhideKey ? unhideKey : undefined, offerUndo ? key : undefined, offerUndo ? data.undoToken : undefined);
       busyOff(go, data.ok);
       return data.ok;
     }, function () {
@@ -4967,6 +4975,40 @@ const PAGE_SCRIPT = String.raw`
     if (drawn.length) setTimeout(function () { confirmDrawn(drawn); }, 0);
     return wrap;
   }
+  var lockRepair = { note: '', isPending: false, button: null, feedback: null };
+  function paintLockRepair() {
+    if (lockRepair.feedback) lockRepair.feedback.textContent = lockRepair.note;
+    if (lockRepair.button) lockRepair.button.disabled = lockRepair.isPending || isUnreachable;
+  }
+  function sharedLockBanner(isBlocked, canRepair) {
+    lockRepair.button = null;
+    lockRepair.feedback = null;
+    if (!isBlocked) { lockRepair.note = ''; return null; }
+    var banner = add(el('div', 'notices'), el('p', 't-alert', w('sharedLockBanner')));
+    lockRepair.feedback = el('p', 't-alert');
+    lockRepair.feedback.setAttribute('role', 'status');
+    if (canRepair) {
+      lockRepair.button = button(w('sharedLockRepair'), function () {
+        if (lockRepair.isPending) return;
+        lockRepair.isPending = true;
+        lockRepair.note = '';
+        paintLockRepair();
+        call('/api/repair-lock', {}, undefined, false, true).then(function (data) {
+          lockRepair.note = data.note || w('sharedLockRepairFailed');
+        }, function () {
+          lockRepair.note = w('sharedLockRepairFailed');
+        }).then(function () {
+          lockRepair.isPending = false;
+          paintLockRepair();
+          refresh(true);
+        });
+      }, 'btn', false, true);
+      add(banner, add(el('div', 'acts'), lockRepair.button));
+    }
+    add(banner, lockRepair.feedback);
+    paintLockRepair();
+    return banner;
+  }
   function draw(model) {
     if (!model.view) return;
     syncDetails();
@@ -5076,6 +5118,8 @@ const PAGE_SCRIPT = String.raw`
     agentPresence = presenceMap(view);
     drawChips(view);
     var parts = [];
+    var lockBanner = sharedLockBanner(model.isSharedLockBlocked, model.canRepairSharedLock);
+    if (lockBanner) parts.push(lockBanner);
     if (model.warning) parts.push(el('p', 't-alert', String(model.warning)));
     pg.approvalCount = latestApprovals && latestApprovals.cards ? approvalsWaiting(latestApprovals) : 0;
     pg.hasEarlierWait = view.needs.older.some(function (ref) { return !hasOlderAnswer(ref); });

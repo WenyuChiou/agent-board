@@ -877,6 +877,7 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
     const more = Math.max(0, view.overview.waiting - (top?.type === 'ask' ? 1 : 0))
     const othersLabel = view.current === null ? s.sectionActive : s.sectionOther
     const alerts = [
+      view.isSharedLockBlocked ? s.sharedLockTerminal : undefined,
       view.warning,
       model.hasPendingQuestionsProblem ? s.inboxQuestionNotKept : undefined,
       model.hasQuestionsProblem ? s.questionsUnreadable() : undefined,
@@ -987,6 +988,7 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
   return (
     <Box flexDirection="column">
       <Text bold>{s.paneTitle}</Text>
+      {view.isSharedLockBlocked && <Text color={palette.alert}>{s.sharedLockTerminal}</Text>}
       {view.warning && <Text color={palette.alert}>{view.warning}</Text>}
       {view.isCleanable && (
         <Box flexDirection="column">

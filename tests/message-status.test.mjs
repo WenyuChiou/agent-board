@@ -461,10 +461,11 @@ test('a fresh claim on the page reads from its stored receipt only, live connect
       assert.equal(receipt?.shown?.line, statusOf(one, NOW + later)?.line, where)
     }
   }
-  // A Codex app turn the receiver still holds is the one reading only the page makes: delivered while it holds it.
+  // A Codex app turn reads delivered while its stored hold lasts, and unsure once lost, with or without live connections.
   const app = at(one, { isAfterAppQuit: true })
-  assert.equal(serve.rowReceipt('codex', 's1', [app], NOW + MINUTE, en, undefined, undefined, [connection]).receipt?.shown?.state, 'delivered')
-  assert.equal(serve.rowReceipt('codex', 's1', [app], NOW + MINUTE, en, undefined, undefined, []).receipt?.shown?.state, 'unsure')
+  assert.equal(serve.rowReceipt('codex', 's1', [at(app, { holdUntil: NOW + 10 * MINUTE })], NOW + MINUTE, en, undefined, undefined, []).receipt?.shown?.state, 'delivered')
+  assert.equal(serve.rowReceipt('codex', 's1', [app], NOW + MINUTE, en, undefined, undefined, [connection]).receipt?.shown?.state, 'unsure')
+  assert.equal(serve.rowReceipt('codex', 's1', [at(app, { holdUntil: NOW + MINUTE })], NOW + MINUTE, en, undefined, undefined, [connection]).receipt?.shown?.state, 'unsure')
 })
 
 test('the page, the terminal board, --print and --json say the same words for every delivery state', () => {

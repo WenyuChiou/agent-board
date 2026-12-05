@@ -36,7 +36,8 @@ test('a terminal repair ends with only the repaired agent session steps in every
     rmSync(join(f.env.CODEX_HOME, 'hooks.json'))
     const repaired = f.invoke(args, 'y\n')
     assert.equal(repaired.status, 0, repaired.stderr)
-    const next = repaired.stdout.split(bootstrap[index].next)[1] ?? ''
+    // After a yes the steps follow the question line, with no heading (#2146).
+    const next = repaired.stdout.split('[Y/n] ').pop()
     assert.ok(next.includes('Codex'))
     for (const host of ['Cursor', 'OpenCode', 'Antigravity', 'Claude Code']) assert.ok(!next.includes(host), `unrepaired ${host} needs no session step`)
   }, ['codex'])
@@ -53,7 +54,8 @@ test('a preview that adds a new agent beside an untrusted Codex keeps the Codex 
     assert.equal(f.invoke(['--agent', 'codex', '--lang', 'en', '--apply']).status, 0)
     const asked = f.invoke(['--agent', 'codex,cursor', '--lang', 'en'], 'n\n')
     assert.equal(asked.status, 0, asked.stderr)
-    const list = asked.stdout.split(bootstrap[0].thisWill)[1] ?? ''
+    // The preview names each approval on its own line before the question, with no "This will:" block (#2146).
+    const list = asked.stdout.split(bootstrap[0].question)[0] ?? ''
     // Trust is not known before the yes (#2195): the list says what the yes does, asking Codex at the one path printed.
     const [before, after] = bootstrap[0].trustPartAt.replace('{host}', 'Codex').split('{codex}')
     assert.ok(list.includes(before) && list.includes(after), asked.stdout)
