@@ -2188,8 +2188,7 @@ const PAGE_SCRIPT = String.raw`
     movedMain.textContent = '';
     add(movedMain, el('p', '', w('serveMoved')));
     document.getElementById('side').hidden = true;
-    var detailRail = document.getElementById('detail-rail');
-    if (detailRail) detailRail.hidden = true;
+    clearClosedDetail();
   }
   function endSession() {
     token = '';
@@ -2207,13 +2206,13 @@ const PAGE_SCRIPT = String.raw`
     lostMain.textContent = '';
     add(lostMain, el('p', '', w('serveSessionLost')));
     document.getElementById('side').hidden = true;
+    clearClosedDetail();
+  }
+  function clearClosedDetail() {
     // The wide-window detail panel sits outside main, with the reply controls of the row it shows: it
-    // goes too, and no row stays selected, so a redraw (a resize across the wide width) cannot open it again.
+    // goes too. Clearing the selection also releases the phone sheet and prevents a resize reopening it.
     selectedKey = '';
-    var lostRail = document.getElementById('detail-rail');
-    if (lostRail) { lostRail.textContent = ''; lostRail.hidden = true; }
-    var lostShell = document.getElementById('shell');
-    if (lostShell) lostShell.setAttribute('data-detail', '');
+    renderDetailRail();
   }
   // A page that is going away tells the board, so opening the board again opens a window instead of pointing at this one (#265).
   if (typeof window.addEventListener === 'function') window.addEventListener('pagehide', function () {
@@ -4529,6 +4528,12 @@ const PAGE_SCRIPT = String.raw`
     if (group.heading) reveal(group.heading, shown.length > 0);
     if (hasClass(group.ul, 'rows')) toggleClass(group.ul, 'bare', !nodes.length);
   }
+  function layoutFold() {
+    keepCopyFocus(function () {
+      layout();
+      if (lostResults.length) drawLostResults();
+    });
+  }
   function capButton(foldKey, redraw) {
     var more = navButton('', function () {
       opened[foldKey] = true;
@@ -4557,7 +4562,7 @@ const PAGE_SCRIPT = String.raw`
       toggleClass(wrap, 'open', opened[key]);
       toggle.setAttribute('aria-expanded', String(opened[key]));
       fold.inert = !opened[key];
-      layout();
+      layoutFold();
     });
     toggle.className = 'link';
     toggle.setAttribute('aria-expanded', String(opened[key] === true));
@@ -4670,7 +4675,7 @@ const PAGE_SCRIPT = String.raw`
       toggleClass(box, 'open', now);
       head.setAttribute('aria-expanded', String(now));
       fold.inert = !now;
-      layout();
+      layoutFold();
     };
     var head = navButton('', function () { setOpen(!isOpen()); });
     pg.openShelf[name] = setOpen;
@@ -5049,7 +5054,7 @@ const PAGE_SCRIPT = String.raw`
       });
       pg.titleCounts = titleCounts;
       var workingKeys = {};
-      parts.push(needsSection(view));
+      if (hasWork || view.agents.length || pg.approvalCount) parts.push(needsSection(view));
       parts.push(sectionBlock(workingSection(view, workingKeys), 'working'));
       var others = othersSection(view, workingKeys);
       if (others) parts.push(sectionBlock(others, 'others'));
@@ -5120,9 +5125,13 @@ const PAGE_SCRIPT = String.raw`
     if (selectedKey && !railItems[selectedKey]) selectedKey = '';
     renderDetailRail();
     drawLostResults();
-    // A result with no slot in this update was drawn apart from its card, if at all. It
-    // stays for this update, and is dropped when a slot for its card is drawn again.
-    Object.keys(results).forEach(function (key) { if (!resultSlots[key] || (results[key].canUndo && isSlotHidden(resultSlots[key].node))) results[key].orphaned = true; });
+    // A folded or filtered row can lack a slot while its card still exists. Keep the result
+    // for reopening it. A card gone from the model still gets a fresh notice when it returns.
+    Object.keys(results).forEach(function (key) {
+      var slot = resultSlots[key];
+      var hasCard = slot || pg.lis.some(function (one) { return (source(one.ref).key || one.key) === key; });
+      if (!hasCard || (slot && results[key].canUndo && isSlotHidden(slot.node))) results[key].orphaned = true;
+    });
     if (railFocus && selectedKey && hasDetailPanel(railItems[selectedKey]) && detailRailEl) {
       var nextRailTarget = railFocus.id ? document.getElementById(railFocus.id) : null;
       if (!nextRailTarget && !railFocus.id) {
