@@ -230,7 +230,7 @@ export const EN: Strings = {
     "removeKeeps": "Stops the board if it is running. Your progress.md and its history stay: {progress}",
     "removeAsk": "Remove now? [y/N] ",
     "removeDone": "Removed from: {agents}. {progress} and its history stay.",
-    "removeStopFailed": "The board could not be stopped. Run: {command}",
+    "removeStopFailed": "The board could not be stopped, so nothing was removed. Stop it with {command}, then run remove again.",
     "updateQuestion": "Update now? Type y to update. [y/N] ",
     "updated": "Agent Board updated to {version}.",
     "updateCurrent": "Agent Board is up to date ({version}).",

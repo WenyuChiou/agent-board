@@ -172,7 +172,7 @@ const summaries = [
     "removeKeeps": "Stops the board if it is running. Your progress.md and its history stay: {progress}",
     "removeAsk": "Remove now? [y/N] ",
     "removeDone": "Removed from: {agents}. {progress} and its history stay.",
-    "removeStopFailed": "The board could not be stopped. Run: {command}",
+    "removeStopFailed": "The board could not be stopped, so nothing was removed. Stop it with {command}, then run remove again.",
     "updateQuestion": "Update now? Type y to update. [y/N] ",
     "updated": "Agent Board updated to {version}.",
     "updateCurrent": "Agent Board is up to date ({version}).",
@@ -275,7 +275,7 @@ const summaries = [
     "removeKeeps": "看板若在執行會先停止。你的 progress.md 與歷史紀錄會保留：{progress}",
     "removeAsk": "現在移除嗎？[y/N] ",
     "removeDone": "已從這些 AI 移除：{agents}。{progress} 與歷史紀錄都保留。",
-    "removeStopFailed": "無法停止看板。請執行：{command}",
+    "removeStopFailed": "無法停止看板，所以沒有移除任何檔案。請先執行 {command} 停止看板，再重新移除。",
     "updateQuestion": "現在更新嗎？輸入 y 更新。[y/N] ",
     "updated": "Agent Board 已更新到 {version}。",
     "updateCurrent": "Agent Board 已是最新版（{version}）。",
@@ -378,7 +378,7 @@ const summaries = [
     "removeKeeps": "看板若在运行会先停止。你的 progress.md 与历史记录会保留：{progress}",
     "removeAsk": "现在移除吗？[y/N] ",
     "removeDone": "已从这些 AI 移除：{agents}。{progress} 与历史记录都保留。",
-    "removeStopFailed": "无法停止看板。请运行：{command}",
+    "removeStopFailed": "无法停止看板，所以没有移除任何文件。请先运行 {command} 停止看板，再重新移除。",
     "updateQuestion": "现在更新吗？输入 y 更新。[y/N] ",
     "updated": "Agent Board 已更新到 {version}。",
     "updateCurrent": "Agent Board 已是最新版（{version}）。",
@@ -1081,13 +1081,19 @@ const main = () => {
       left = selected.filter((agent, i) => !now[i].conflicts.length)
     }
     const isBoardGoing = now.filter(plan => !plan.conflicts.length).flatMap(plan => plan.changes).some(change => change.action === 'remove' && change.file.endsWith('agent-board.mjs'))
-    let isStopped = true
+    const launcher = command ? command.replace(/\s+(?:setup|remove)\s*$/, '') : 'npx @wenyuchiou/agent-board'
     if (isBoardGoing) {
       const stop = startOwn(first.script ?? join(first.data, 'agent-board.mjs'), [...boardStep(first, undefined, []).argv, 'stop'], { encoding: 'utf8', windowsHide: true })
-      isStopped = !stop.error && stop.status === 0
+      // A board left running keeps its script, so the stop command named here can still run it.
+      if (stop.error || stop.status !== 0) {
+        process.exitCode = 1
+        process.stdout.write(`${words('removeStopFailed', { command: `${launcher} stop` })}\n`)
+        return
+      }
     }
-    // The agents this run named go with it: main took --agent out of the arguments.
-    const removal = startOwn(fileURLToPath(import.meta.url), [...common, ...(selector === 'auto' ? [] : ['--agent', selector]), '--apply', '--json'], { encoding: 'utf8', windowsHide: true })
+    // Only the agents the question named: main took --agent out of the arguments, and an agent another setup added while
+    // the question waited was not part of the yes.
+    const removal = startOwn(fileURLToPath(import.meta.url), [...common, '--agent', selected.join(','), '--apply', '--json'], { encoding: 'utf8', windowsHide: true })
     let outcome = null
     try { outcome = JSON.parse(removal.stdout) } catch {}
     // A removal whose every agent gained an edited file exits 1 with its plans: those name the files, like any skip.
@@ -1101,12 +1107,10 @@ const main = () => {
     const removed = outcome.targets.filter((agent, i) => !outcome.plans[i].conflicts.length && outcome.plans[i].changes.length)
     const kept = outcome.targets.filter((agent, i) => outcome.plans[i].conflicts.length)
     if (kept.length || removal.status !== 0) process.exitCode = 1
-    const launcher = command ? command.replace(/\s+(?:setup|remove)\s*$/, '') : 'npx @wenyuchiou/agent-board'
     process.stdout.write(`${[
       ...(removed.length ? [words('removeDone', { agents: list(removed), progress })] : []),
       ...kept.map(agent => `${names[agent]}: ${words('skipped', { files: outcome.plans[outcome.targets.indexOf(agent)].conflicts.map(shortPath).join(', ') })}`),
       ...(kept.length ? [words('retry', { command: setupCommand(['--remove', '--agent', kept.join(','), '--apply']) })] : []),
-      ...(isStopped ? [] : [words('removeStopFailed', { command: `${launcher} stop` })]),
     ].join('\n')}\n`)
     return
   }

@@ -268,7 +268,7 @@ export const ZH_TW = {
     "removeKeeps": "看板若在執行會先停止。你的 progress.md 與歷史紀錄會保留：{progress}",
     "removeAsk": "現在移除嗎？[y/N] ",
     "removeDone": "已從這些 AI 移除：{agents}。{progress} 與歷史紀錄都保留。",
-    "removeStopFailed": "無法停止看板。請執行：{command}",
+    "removeStopFailed": "無法停止看板，所以沒有移除任何檔案。請先執行 {command} 停止看板，再重新移除。",
     "updateQuestion": "現在更新嗎？輸入 y 更新。[y/N] ",
     "updated": "Agent Board 已更新到 {version}。",
     "updateCurrent": "Agent Board 已是最新版（{version}）。",
