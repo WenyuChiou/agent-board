@@ -11,7 +11,7 @@ import type { SettingsLang } from './board-settings'
 import { ZH_TW } from './i18n'
 import type { Strings } from './i18n'
 import { messageStatus } from './message-status'
-import { answersQuestion as boundAnswers, isFailedReceipt, isAppTurnRunning, isUncertainEnded, openInSession as openQuestions, receiptMessage } from './receipt-view'
+import { answersQuestion as boundAnswers, isFailedReceipt, isUncertainEnded, openInSession as openQuestions, receiptMessage, viewedStatus } from './receipt-view'
 import type { StatusState, StatusTone } from './message-status'
 import { agentLabel, STRINGS } from './strings'
 import { sha256 } from './sha256'
@@ -65,9 +65,9 @@ export const rowReceipt = (agent: string, session: string | undefined, messages:
   // only while its session has this question alone open (hooks/receipt-view.ts, #2150).
   const one = receiptMessage(messages, agent, session, answers, waiting)
   if (one === undefined) return {}
-  // A claim reads from its stored receipt alone, live connection or not (owner, #1843 answer 2); a Codex app turn the
-  // receiver still holds is the one reading only the page makes.
-  const status = isAppTurnRunning(one, now, connections) ? 'accepted' : one.status
+  // A claim reads from its stored receipt alone (owner, #1843 answer 2); a running background turn keeps `holdUntil` in
+  // the store while its receiver holds it, so `viewedStatus` reads it identically on every surface (#2221).
+  const status = viewedStatus(one, now)
   const said = messageStatus({ ...one, status, isSurfaceLost: isSurfaceLost(one) }, now, s, reportedAt)
   // A message the receiver holds says why beside Queued, since a card with a receipt hides its route line (#1511). Only the
   // live connection it was sent to counts, and only while the receipt reads Queued (not Unsure, nor a wake's own line).

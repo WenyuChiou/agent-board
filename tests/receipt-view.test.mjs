@@ -145,8 +145,8 @@ test('an ended-uncertain receipt reads failed on the page and offers a retry', (
 test('a message held for a running app turn reads accepted in the terminal board, the pane and --json', () => {
   const now = NOW + MINUTE
   const v = viewAt(now, WORKING)
-  // A Codex desktop app turn its receiver said `starting` for: claimed, no error, no receipt yet.
-  const messaging = messagingOf('claimed', { isAfterAppQuit: true })
+  // A Codex desktop app turn its receiver said `starting` for: claimed, no error, hold active, no receipt yet.
+  const messaging = messagingOf('claimed', { isAfterAppQuit: true, holdUntil: now + 10 * MINUTE })
   const one = messaging.messages[0]
   assert.equal(one.status, 'uncertain')
   assert.ok(one.claimed > 0 && one.awaitsStart !== true && one.error === '')
@@ -201,9 +201,9 @@ test('the four surfaces give the same status word for one message', () => {
   const v = viewAt(now, WORKING)
   const row = v.groups.flatMap(g => g.rows).find(r => r.agent === 'codex')
   const words = new Set()
-  for (const [name, fields] of [['claimed', { isAfterAppQuit: true }], ['claimed', { isCliResume: true }], ['turnEnded', {}], ['accepted', {}], ['rejected', {}]]) {
+  for (const [name, fields] of [['claimed', { isAfterAppQuit: true, holdUntil: now + 10 * MINUTE }], ['claimed', { isCliResume: true, holdUntil: now + 10 * MINUTE }], ['turnEnded', {}], ['accepted', {}], ['rejected', {}]]) {
     const stored = messagingOf(name, fields)
-    // The page's server holds the receiver's live connection, as it does while the app turn runs.
+    // The page reads the same stored receipt as the other surfaces.
     const one = stored.messages[0]
     const live = { ...stored, connections: [{ id: one.target, agent: 'codex', session: SESSION, turn: one.turn, surface: 'synthetic', expires: now + 10 * MINUTE }] }
     const read = surfacesOf(v, stored, now, live)

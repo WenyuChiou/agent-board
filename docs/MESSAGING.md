@@ -484,8 +484,10 @@ one question open.
 | Not delivered · why | `rejected` (refused, stopped, the app stayed open, the conversation moved on, taken back); a queued mailbox message whose session now reads another surface; one given up at the open limit before anything took it |
 
 The 20 seconds count from the receipt's last change, so the line reads the same with or without a live
-connection, and reading it changes nothing in the store. The one exception is a Codex app turn the receiver
-still holds: the page reads it as delivered while the receiver keeps its connection. A route that waits on a step, a turn or the
+connection, and reading it changes nothing in the store. The one exception is a running background turn (Codex app,
+Codex CLI resume or OpenClaw): the hub records the receiver's hold expiry (`holdUntil`) on the message and clears it if
+another receiver contests the session or the connection goes away, so every surface reads Delivered while the hold lasts
+and Unsure once it is lost. A route that waits on a step, a turn or the
 app has no such clock. A message taken back after it was handed out shows no line. When a message on that clock turns
 Unsure with no event of its own, the server wakes every page waiting on the board, so each shows the line as it turns.
 

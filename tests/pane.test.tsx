@@ -4436,7 +4436,7 @@ test('the pane reads a message held for a running app turn as delivered, as the 
   const box = { id: mailboxId('codex', ROW_LATE), agent: 'codex', session: ROW_LATE, surface: SURFACE_IDS.codexApp, turn: 'session' as const, scope: 'mailbox' as const, expires: ROW_AT + 3_600_000 }
   const sent = ROW_AT - 10 * 60_000
   const queued = queueMessage({ messages: [], mailboxes: [box] }, { id: 'SYNTHETIC-APP-TURN', text: 'Blue', target: box.id, turn: 'session' }, 'board', box, sent).state
-  const messages = queued.messages.map(one => ({ ...one, surface: SURFACE_IDS.codexApp, status: 'uncertain' as const, error: '', claimed: sent + 1000, updated: sent + 2000 }))
+  const messages = queued.messages.map(one => ({ ...one, surface: SURFACE_IDS.codexApp, status: 'uncertain' as const, error: '', claimed: sent + 1000, updated: sent + 2000, holdUntil: ROW_AT + 60_000 }))
   const store = JSON.stringify({ version: 2, ...queued, messages })
   const world: World = { files: new Map([[FILE, rowBoard], [RECEIPT_STORE, store]]), mtime: 1, hasTasks: true, store: { lang: 'en', autoConnectOff: true, opened: ['others'] } }
   const clock = engineBeneath(on, world)
@@ -4453,6 +4453,28 @@ test('the pane reads a message held for a running app turn as delivered, as the 
     expect(drawn).toContain('Synthetic late row')
     expect(drawn).toContain(EN.statusDelivered(relativeTime(sent + 2000, now, EN)))
     expect(drawn).not.toContain(messageStatus(one, now, EN)!.line)
+  } finally { await ui.unmount() }
+})
+
+// #2221: once a running app turn's receiver loses its hold (`holdUntil` cleared on contest or expired), the pane reads Unsure too.
+test('the pane reads a running app turn as Unsure once its receiver hold is lost (#2221)', async ($, on) => {
+  const box = { id: mailboxId('codex', ROW_LATE), agent: 'codex', session: ROW_LATE, surface: SURFACE_IDS.codexApp, turn: 'session' as const, scope: 'mailbox' as const, expires: ROW_AT + 3_600_000 }
+  const sent = ROW_AT - 10 * 60_000
+  const queued = queueMessage({ messages: [], mailboxes: [box] }, { id: 'SYNTHETIC-APP-TURN-LOST', text: 'Blue', target: box.id, turn: 'session' }, 'board', box, sent).state
+  const messages = queued.messages.map(one => ({ ...one, surface: SURFACE_IDS.codexApp, status: 'uncertain' as const, error: '', claimed: sent + 1000, updated: sent + 2000 }))
+  const store = JSON.stringify({ version: 2, ...queued, messages })
+  const world: World = { files: new Map([[FILE, rowBoard], [RECEIPT_STORE, store]]), mtime: 1, hasTasks: true, store: { lang: 'en', autoConnectOff: true, opened: ['others'] } }
+  const clock = engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/persona_framework', surface: 'desktop', isInteractive: true })
+  await clock.advance(5100)
+  const now = ROW_AT + 5100
+  const one = queuedMessagingOf(store, now).messages[0]!
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+  try {
+    const drawn = visiblePaneText(await ui.drawn())
+    expect(drawn).toContain('Synthetic late row')
+    expect(drawn).toContain(messageStatus(one, now, EN)!.line)
+    expect(drawn).not.toContain(EN.statusDelivered(relativeTime(sent + 2000, now, EN)))
   } finally { await ui.unmount() }
 })
 
