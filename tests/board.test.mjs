@@ -15552,6 +15552,45 @@ test('the terminal board keeps group headings, --all question shelves and the du
   }
 })
 
+test('the compact terminal summary shows each key hint once and drops whole parts', async t => {
+  const { boardScreen, emptyBoardState, buildView, parseProgress, BOARD_ACTIVE_SHOWN, emptyQuestions, observeQuestions } = await sourceBoard()
+  const s = EN
+  const now = Date.parse('2026-10-25T12:00:00Z')
+  const blocks = [
+    ['ended', 'Stopped question', '[?] Keep the draft, OK?'],
+    ['ended', 'Stopped work', '[ ] Review the draft'],
+    ['waiting', 'Answered question', '[?] Use the shorter title, OK?'],
+    ...Array.from({ length: BOARD_ACTIVE_SHOWN + 1 }, (_, i) => ['working', `Active task ${i + 1}`, '[~] Compare the totals']),
+  ].map(([state, title, step], i) => {
+    const id = String(38300001 + i)
+    return `<!-- auto session=${id} agent=codex state=${state} updated=2026-10-25T11:59:00Z -->\n### ${title}\n- ${step}\n<!-- /auto session=${id} -->\n`
+  })
+  const projects = parseProgress(`## Synthetic project\n${blocks.join('')}`)
+  const ledger = observeQuestions(emptyQuestions(), projects, null, [], now - 60_000).ledger
+  const initial = buildView(projects, [], null, now, 0, {}, s, [], {}, ledger)
+  assert.equal(initial.waiting.length, 1)
+  const background = s.backgroundRuns(2, 'just now')
+  const view = { ...buildView(projects, [], null, now, 0, {}, s, [initial.waiting[0].hideKey], {}, ledger), background }
+  assert.equal(view.stoppedAsking, 1)
+  assert.equal(view.older.length, 1)
+  assert.equal(view.hidden.length, 1)
+  assert.equal(view.stopped.length, 2)
+
+  const counts = [s.stoppedAsking(1), s.groupOlderCount(2), s.hiddenCount(1), s.stoppedCount(2)]
+  const hints = [s.boardKeyOlder, s.boardKeyShowHidden, s.boardKeyIdle]
+  for (const [width, expected] of [
+    [80, [...counts.slice(0, 3), '…']],
+    [130, [...counts, s.boardKeyOlder, s.boardKeyShowHidden, '…']],
+    [200, [...counts, ...hints, background]],
+  ]) await t.test(`${width} columns`, () => {
+    const screen = boardScreen(view, [], emptyBoardState, s, { width, isColor: false })
+    const summary = screen.split('\n').find(line => line.startsWith(counts[0]))
+    assert.ok(summary, screen)
+    assert.ok(terminalWidth(summary) <= width, summary)
+    assert.deepEqual(summary.split(' · '), expected)
+  })
+})
+
 // One finished task with no questions is still a report: the printed board must not say
 // no agent has reported yet, while a board with nothing on it still names the setup command.
 test('a finished task with no questions keeps the printed board from saying no agent has reported yet', async () => {
