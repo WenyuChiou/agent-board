@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { join, sep } from 'node:path'
 import { createInterface } from 'node:readline'
 import { test } from 'node:test'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { BOARD_SCRIPT } from '../hooks/board-script.ts'
 import { heavyProgress } from './kit/heavy-progress.mjs'
 
@@ -192,12 +192,14 @@ test('doctor reports a removed reporter hook from the setup preview', t => {
   assert.equal(existsSync(hooks), false)
 })
 
-test('doctor checks a connector-only Codex setup and reads trust from files', async t => {
+const connectorCodex = async t => {
   const f = fixture(t)
-  const [{ agentHooks }] = await loadSources('../hooks/connect-pure.ts')
+  const [{ agentHooks, HOOK_WORKER }] = await loadSources('../hooks/connect-pure.ts')
   const isWindows = process.platform === 'win32'
   const reporter = join(f.data, isWindows ? 'progress-report.ps1' : 'progress-report.sh')
+  const worker = join(f.data, HOOK_WORKER)
   writeFileSync(reporter, '# synthetic reporter\n')
+  writeFileSync(worker, '// synthetic hook worker\n')
   const ctx = { home: f.home, sep, isWindows, script: reporter, inbox: join(f.data, 'progress-inbox'),
     codexHome: f.codex, grokHome: join(f.home, '.grok'), hermesHome: join(f.home, '.hermes'),
     openclawHome: join(f.home, '.openclaw'), opencodeHome: join(f.home, '.config', 'opencode'),
@@ -208,6 +210,11 @@ test('doctor checks a connector-only Codex setup and reads trust from files', as
     version: 1, revision: 1, disabled: false, connectedProgress: f.progress, owned: {}, notified: [],
     setup: { agents: [{ agent: 'codex', label: 'Codex', hook: 'configured', board: 'ready' }], problems: [], node: process.execPath },
   }))
+  return { ...f, hook: hook.file, worker }
+}
+
+test('doctor checks a connector-only Codex setup and reads trust from files', async t => {
+  const f = await connectorCodex(t)
   const untrusted = readChecks(f.doctor('--json'), 1)
   assert.ok(untrusted.some(check => check.agent === 'codex' && check.installed && check.trust === 'untrusted' && check.code === 'HOOKS_UNTRUSTED'))
   const config = join(f.codex, 'config.toml')
@@ -216,15 +223,42 @@ test('doctor checks a connector-only Codex setup and reads trust from files', as
   const unknown = readChecks(f.doctor('--json'), 0)
   assert.ok(unknown.some(check => check.agent === 'codex' && check.installed && check.trust === 'unknown' && check.status === 'not-checked'))
   assert.equal(readFileSync(config, 'utf8'), toml)
-  unlinkSync(hook.file)
+  unlinkSync(f.hook)
   assert.ok(readChecks(f.doctor('--json'), 1).some(check => check.agent === 'codex' && !check.installed && check.code === 'SETUP_INCOMPLETE'))
   assert.equal(existsSync(join(f.data, 'install-codex.json')), false)
 })
 
+test('doctor reports SETUP_INCOMPLETE for a missing connector hook worker', async t => {
+  const f = await connectorCodex(t)
+  unlinkSync(f.worker)
+  assert.ok(readChecks(f.doctor('--json'), 1).some(check => check.agent === 'codex' && !check.installed && check.code === 'SETUP_INCOMPLETE'))
+  assert.equal(existsSync(f.worker), false)
+})
+
 test('a server running older code than the installed script is named', async t => {
   const f = fixture(t, { timeout: 30_000 })
+  const [{ addressFileName }] = await loadSources('../hooks/receiver.ts')
+  const address = join(f.home, '.cache', 'agent-board', addressFileName(f.progress))
   const alternate = join(f.home, 'alternate-home')
   mkdirSync(alternate)
+  const childGuard = join(f.home, 'forbid-child-processes.mjs')
+  const attemptedStart = join(f.home, 'attempted-child-start')
+  writeFileSync(childGuard, `import child from 'node:child_process'
+import { writeFileSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+for (const method of ['exec', 'execSync', 'execFile', 'execFileSync', 'fork', 'spawn', 'spawnSync']) {
+  child[method] = () => {
+    writeFileSync(${JSON.stringify(attemptedStart)}, method)
+    throw new Error('doctor tried to start a program')
+  }
+}
+syncBuiltinESMExports()
+`)
+  const checkServer = (...args) => {
+    const result = f.cli(['--doctor', '--home', alternate, ...args], f.script, ['--import', pathToFileURL(childGuard).href])
+    assert.equal(existsSync(attemptedStart), false, 'doctor tried to start a program during its server check')
+    return result
+  }
   const oldScript = join(f.data, 'older-board.mjs')
   const source = readFileSync(f.script, 'utf8')
   const older = source.replace(/\bversion: boardVersion, sending:/, 'version: "0.24.0", sending:')
@@ -237,6 +271,7 @@ test('a server running older code than the installed script is named', async t =
   const closed = once(page, 'close')
   const lines = createInterface({ input: page.stdout })
   let errors = ''
+  let addressContents
   page.stderr.setEncoding('utf8').on('data', text => { errors += text })
   try {
     const [url] = await Promise.race([
@@ -244,14 +279,21 @@ test('a server running older code than the installed script is named', async t =
       closed.then(([code]) => { throw new Error(`Board server exited with ${code}: ${errors}`) }),
     ])
     assert.equal(new URL(url).hostname, '127.0.0.1')
-    const checks = readChecks(f.doctor('--json', '--home', alternate), 1)
+    addressContents = readFileSync(address)
+    const checks = readChecks(checkServer('--json'), 1)
     assert.ok(checks.some(check => check.code === 'SERVER_OLDER' && check.server === '0.24.0'))
+    const plain = checkServer()
+    assert.equal(plain.status, 1, plain.stderr)
+    assert.equal(plain.stdout.split(/\r?\n/).filter(line => line.includes('SERVER_OLDER')).length, 1)
     assert.equal(existsSync(join(alternate, '.cache')), false)
   } finally {
     lines.close()
     if (page.exitCode === null && page.signalCode === null) page.kill()
     await closed
   }
+  if (!existsSync(address)) writeFileSync(address, addressContents, { flag: 'wx', mode: 0o600 })
+  assert.ok(readChecks(checkServer('--json'), 1).some(check => check.code === 'STALE_ADDRESS'))
+  assert.deepEqual(readFileSync(address), addressContents)
 })
 
 test('a burst of hook errors is counted by agent and code', t => {
