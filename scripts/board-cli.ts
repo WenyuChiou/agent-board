@@ -589,7 +589,9 @@ let questionProofCache: { files: { kind: keyof QuestionProofs; hash: string }[];
 const withQuestionFilesLock = (action: () => void): void => {
   const lockFile = questionFilesLockPath(path)
   try {
-    withLocalLock(lockFile, action)
+    // staleMs 0: a lock whose owner is gone is taken back at once, not after 30 s. A page killed while it held this
+    // lock otherwise left its restart writing no capture for that long (#2251). A live owner still keeps it.
+    withLocalLock(lockFile, action, { staleMs: 0 })
   } catch (error) {
     if (error === STALE_READ || error instanceof BoardFileError) throw error
     const isLockBusy = error instanceof Error && error.message === 'LOCK_BUSY'
