@@ -9150,7 +9150,7 @@ test('a moved server lets codexReceiver disconnect before closing messaging so q
 
 test('a page that stops, is replaced, or exits idle while a Codex delivery turn waits on an approval interrupts it and settles uncertain on the card (#1516)', async () => {
   const { servePage } = await import('../hooks/serve.ts')
-  const { pageDom } = await import('./e2e/lib/surfaces.mjs')
+  const { openBoardView, pageDom } = await import('./e2e/lib/surfaces.mjs')
   for (const mode of ['replaced', 'stop', 'idle']) {
     const dir = mkdtempSync(join(tmpdir(), `board-codex-approval-${mode}-`))
     const progress = join(dir, 'progress.md')
@@ -9193,6 +9193,7 @@ test('a page that stops, is replaced, or exits idle while a Codex delivery turn 
       const view = buildView(parseProgress(content), [], null, Date.now(), 0, {}, EN)
       const model = serveModel(view, [], EN, new Set(), false, { ...stored, enabled: true, mailboxes: stored.mailboxes ?? [], connections: [] }, false, { now: Date.now(), repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] })
       const page = await pageDom(servePage(EN, 'synthetic'), model, async () => ({ ok: true, json: async () => ({ ok: true }) }))
+      openBoardView(page, 'all', EN.pgOthers)
       assert.ok(page.text().includes(EN.statusUnsure(EN.statusWhyDelivered)), page.text())
     } finally {
       delete process.env.AGENT_BOARD_CODEX_BIN; delete process.env.CODEX_MOCK_CONFIG; codexShortWait(false)
@@ -9204,7 +9205,7 @@ test('a page that stops, is replaced, or exits idle while a Codex delivery turn 
 
 test('a page that stops, is replaced, or reaches idle while a Codex delivery is under way waits for it to settle (#1516)', async () => {
   const { servePage } = await import('../hooks/serve.ts')
-  const { pageDom } = await import('./e2e/lib/surfaces.mjs')
+  const { openBoardView, pageDom } = await import('./e2e/lib/surfaces.mjs')
   const dir = mkdtempSync(join(tmpdir(), 'board-codex-delivery-close-'))
   const progress = join(dir, 'progress.md')
   const messagesDir = join(dir, 'messages')
@@ -9283,6 +9284,7 @@ globalThis.fetch = async (url, init) => {
     const view = buildView(parseProgress(content), [], null, Date.now(), 0, {}, EN)
     const model = serveModel(view, [], EN, new Set(), false, { ...snap, enabled: true }, false, { now: Date.now(), repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] })
     const page = await pageDom(servePage(EN, 'synthetic'), model, async () => ({ ok: true, json: async () => ({ ok: true }) }))
+    openBoardView(page, 'all', EN.pgOthers)
     // The board words the settled line (hooks/message-status.ts): Read, and the page draws it.
     const shown = []
     JSON.stringify(model, (key, value) => { if (key === 'shown' && value?.line) shown.push(value); return value })
@@ -9619,7 +9621,7 @@ test('1139 a timeout before Antigravity acceptance remains uncertain', async t =
 
 test('1486 a Codex card clears sending and accepts another message after a delivery turn ends uncertain', async () => {
   const { servePage, handledOnly } = await import('../hooks/serve.ts')
-  const { pageDom } = await import('./e2e/lib/surfaces.mjs')
+  const { openBoardView, pageDom } = await import('./e2e/lib/surfaces.mjs')
   const now = Date.now(), connection = { ...target, session: 'session1', expires: now + 120000 }
   const askFile = `## Synthetic\n<!-- auto session=abcdef01 agent=codex resume=session1 state=waiting updated=${new Date(now).toISOString()} -->\n### Ask delivery\n- [?] Continue?\n<!-- /auto session=abcdef01 -->\n`
   const rowFile = `## Synthetic\n<!-- auto session=abcdef01 agent=codex resume=session1 state=waiting updated=${new Date(now).toISOString()} -->\n### Row delivery\n- [ ] Next step\n<!-- /auto session=abcdef01 -->\n`
@@ -9630,6 +9632,7 @@ test('1486 a Codex card clears sending and accepts another message after a deliv
 
   for (const error of ['TURN_NOT_COMPLETED', 'TURN_STATUS_UNKNOWN', 'ACK_MISSING']) {
     const rowPage = await pageDom(servePage(EN, 'synthetic'), modelOf(rowView, []), async () => ({ ok: true, json: async () => ({ ok: true }) }))
+    openBoardView(rowPage, 'all', EN.pgOthers)
     const initialRowCard = rowPage.cards().find(one => rowPage.inputs(one).length)
     rowPage.inputs(initialRowCard)[0].value = 'Continue'
     rowPage.buttons(initialRowCard).find(one => one.textContent === EN.serveSend('Codex')).click()
@@ -9707,7 +9710,7 @@ test('1486 a Codex card clears sending and accepts another message after a deliv
 
 test('1486 OWNER_TIMEOUT preserves retry attempt id and keeps blocking duplicate claims', async () => {
   const { servePage, handledOnly } = await import('../hooks/serve.ts')
-  const { pageDom } = await import('./e2e/lib/surfaces.mjs')
+  const { openBoardView, pageDom } = await import('./e2e/lib/surfaces.mjs')
   const now = Date.now(), connection = { ...target, session: 'session1', expires: now + 120000 }
   const askFile = `## Synthetic\n<!-- auto session=abcdef01 agent=codex resume=session1 state=waiting updated=${new Date(now).toISOString()} -->\n### Ask timeout\n- [?] Continue?\n<!-- /auto session=abcdef01 -->\n`
   const rowFile = `## Synthetic\n<!-- auto session=abcdef01 agent=codex resume=session1 state=waiting updated=${new Date(now).toISOString()} -->\n### Row timeout\n- [ ] Next step\n<!-- /auto session=abcdef01 -->\n`
@@ -9717,6 +9720,7 @@ test('1486 OWNER_TIMEOUT preserves retry attempt id and keeps blocking duplicate
   const modelOf = (view, messages, isLan = false) => serveModel(view, [], EN, new Set(), isLan, { connections: isLan ? [] : [connection], messages }, false, group)
 
   const rowPage = await pageDom(servePage(EN, 'synthetic'), modelOf(rowView, []), async () => ({ ok: true, json: async () => ({ ok: true }) }))
+  openBoardView(rowPage, 'all', EN.pgOthers)
   const initialRowCard = rowPage.cards().find(one => rowPage.inputs(one).length)
   rowPage.inputs(initialRowCard)[0].value = 'Continue'
   rowPage.buttons(initialRowCard).find(one => one.textContent === EN.serveSend('Codex')).click()
@@ -9772,7 +9776,7 @@ test('1486 OWNER_TIMEOUT preserves retry attempt id and keeps blocking duplicate
 
 test('1486 a Claude row allocates a fresh id after ACK_MISSING and stays blocked on DELIVERY_UNCERTAIN', async () => {
   const { servePage } = await import('../hooks/serve.ts')
-  const { pageDom } = await import('./e2e/lib/surfaces.mjs')
+  const { openBoardView, pageDom } = await import('./e2e/lib/surfaces.mjs')
   const now = Date.now(), connection = { id: 'c1', agent: 'claude', session: 'claude-session', surface: SURFACE_IDS.claude, turn: 'session', scope: 'session', expires: now + 120000 }
   const rowFile = `## Synthetic\n<!-- auto session=abcdef01 agent=claude resume=claude-session state=waiting updated=${new Date(now).toISOString()} -->\n### Claude row delivery\n- [ ] Next step\n<!-- /auto session=abcdef01 -->\n`
   const group = { now, repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] }
@@ -9780,6 +9784,7 @@ test('1486 a Claude row allocates a fresh id after ACK_MISSING and stays blocked
   const modelOf = messages => serveModel(rowView, [], EN, new Set(), false, { connections: [connection], messages }, false, group)
 
   const page = await pageDom(servePage(EN, 'synthetic'), modelOf([]), async () => ({ ok: true, json: async () => ({ ok: true }) }))
+  openBoardView(page, 'all', EN.pgOthers)
   const initialCard = page.cards().find(one => page.inputs(one).length)
   page.inputs(initialCard)[0].value = 'Continue'
   page.buttons(initialCard).find(one => one.textContent === EN.serveSend('Claude')).click()
@@ -9813,6 +9818,7 @@ test('1486 a Claude row allocates a fresh id after ACK_MISSING and stays blocked
   const afterUncertain = modelOf(uncertainDelivery.messages)
   assert.equal(afterUncertain.groups[0].rows[0].isSending, true)
   const uncertainPage = await pageDom(servePage(EN, 'synthetic'), afterUncertain, async () => ({ ok: true, json: async () => ({ ok: true }) }))
+  openBoardView(uncertainPage, 'all', EN.pgOthers)
   const blockedCard = uncertainPage.cards().find(one => uncertainPage.inputs(one).length)
   assert.equal(uncertainPage.buttons(blockedCard).find(one => one.textContent === EN.serveSend('Claude')).disabled, true)
   assert.throws(() => queueMessage(uncertainDelivery, { id: 'AB-BLOCKED', target: connection.id, turn: connection.turn, text: 'Continue' }, 'board', connection, now + 4), /PAIR_BUSY/)
@@ -10507,7 +10513,7 @@ test('Copy-only Codex cards use the same honest hint before and after the board 
 
 test('every receiver record against idle, working and ended shows its line, with Send only where a live note is named and Copy otherwise, in en, zh-TW and zh-CN', async () => {
   const { servePage } = await import('../hooks/serve.ts')
-  const { pageDom } = await import('./e2e/lib/surfaces.mjs')
+  const { openBoardView, pageDom } = await import('./e2e/lib/surfaces.mjs')
   const { agentLabel } = await import('../hooks/strings.ts')
   const session = '11111111-2222-4333-8444-555555555555'
   let sendable = 0, copyOnly = 0
@@ -10529,6 +10535,8 @@ test('every receiver record against idle, working and ended shows its line, with
     const canSend = !isGone && line !== 'none' && isNote(routeRecord(route, surface))
     assert.equal(card.canSend, canSend, label)
     const page = await pageDom(servePage(s, 'synthetic-nonce'), model, async () => ({ ok: true, json: async () => ({ ok: true }) }))
+    if (state === 'working') openBoardView(page, 'working')
+    if (state === 'ended') openBoardView(page, 'all', s.pgStopped)
     page.cards().flatMap(one => page.buttons(one)).find(one => one.textContent === s.pgWriteOwn)?.click()
     const labels = page.cards().flatMap(one => page.buttons(one)).map(one => one.textContent)
     const name = record.agent === 'claude' ? 'Claude' : agentLabel(record.agent, s)
