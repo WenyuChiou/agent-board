@@ -543,6 +543,10 @@ test("a waiting question's folded item is one line at 1280 px", async () => {
   assert.equal(descendants.some(node => String(node.className ?? '').split(' ').includes('who')), false, 'folded item carries no inline AI name word')
   const toggle = descendants.find(node => node.tag === 'button' && String(node.className ?? '').split(' ').includes('q-toggle'))
   assert.ok(toggle, 'line 1 question uses a collapsible toggle button')
+  const arrow = toggle.childNodes.find(node => node.className === 'q-arrow')
+  assert.ok(arrow, 'question toggle draws a disclosure arrow')
+  assert.equal(arrow.textContent, '▸')
+  assert.equal(arrow.getAttribute('aria-hidden'), 'true')
   assert.equal(toggle.getAttribute('aria-expanded'), 'false', 'waiting question item starts folded')
   const qNode = descendants.find(node => String(node.className ?? '').split(' ').includes('q'))
   assert.ok(qNode?.textContent.includes('Choose model for'), qNode?.textContent)
@@ -1222,7 +1226,7 @@ test('delivery badges, secondary copy button, coarse-pointer labels, interactive
   assert.equal(copyRule?.declarations.find(d => d.property === 'border-color')?.value, 'var(--btn-line)')
   assert.equal(copyRule?.declarations.find(d => d.property === 'color')?.value, 'var(--ink)')
   assert.equal(copyHoverRule?.declarations.find(d => d.property === 'border-color')?.value, 'var(--btn-line)')
-  assert.ok(ruleFor('.q-toggle::after'), 'card question toggle renders disclosure chevron')
+  assert.ok(ruleFor('.q-toggle .q-arrow'), 'card question toggle renders disclosure chevron')
   assert.ok(ruleFor('.fold-in>.fx.gone,.row-open>.fx.gone'), 'hidden slots inside folds leave zero grid gap')
   assert.match(html, new RegExp(`<button[^>]*id="settings-toggle"[^>]*aria-label="${s.settingsTitle}"`))
 
@@ -1288,7 +1292,7 @@ test('delivery badges, secondary copy button, coarse-pointer labels, interactive
   const walk = node => [node, ...(node.childNodes ?? []).flatMap(walk)]
   const hasClass = (node, name) => String(node?.className ?? '').split(/\s+/).includes(name)
 
-  // Route pills mark deferred queue vs copy-only vs +2 hidden options, stale row carries tooltip, and Done starts collapsed.
+  // Route pills mark a deferred queue, a required paste, and +2 hidden options.
   const dom = await pageDom(html, model)
   const cardNamed = needle => walk(dom.node('needs')).find(n => n.tag === 'article' && n.textContent.includes(needle))
   const liveCard = cardNamed('Proceed with live rollout?')
@@ -1299,10 +1303,10 @@ test('delivery badges, secondary copy button, coarse-pointer labels, interactive
   assert.equal(walk(liveMailboxCard).some(n => hasClass(n, 'route-pill')), false, 'immediate mailbox route (line: now) omits Queued badge')
   const queuePill = walk(queueCard).find(n => hasClass(n, 'route-queue'))
   const morePill = walk(queueCard).find(n => hasClass(n, 'route-more'))
-  const copyPill = walk(copyCard).find(n => hasClass(n, 'route-copy'))
+  const pasteTag = walk(copyCard).find(n => hasClass(n, 'route-paste'))
   assert.equal(queuePill?.textContent, s.pgRouteQueue)
   assert.equal(morePill?.textContent, '+2')
-  assert.equal(copyPill?.textContent, s.pgRouteCopy)
+  assert.equal(pasteTag?.textContent, s.pgPasteNeeded)
 
   dom.node('view-all').click()
   const staleRight = walk(dom.node('working-now')).find(n => hasClass(n, 'r-right') && hasClass(n, 't-stale'))
@@ -1340,7 +1344,7 @@ test('delivery badges, secondary copy button, coarse-pointer labels, interactive
 
 // #2144: a quiet, editor-like page. The synthetic board below has a question, a working session, an idle plan, two
 // stopped plans and a refused approval, so every section heading and every count is on it.
-const quietBoard = async (lang = 'en', { questions = 1, working = 1 } = {}) => {
+const quietBoard = async (lang = 'en', { questions = 1, working = 1, routes = [] } = {}) => {
   const s = STRINGS[lang]
   const now = Date.UTC(2026, 10, 24, 12, 0, 0)
   const block = (id, agent, state, minutes, title, steps) => [
@@ -1357,6 +1361,7 @@ const quietBoard = async (lang = 'en', { questions = 1, working = 1 } = {}) => {
   ].join('\n')
   const view = buildView(parseProgress(md), ['weather-model'], null, now, 0, {}, s, [], {}, { version: 1, next: 1, records: [], legacy: {} })
   const model = serveModel(view, [], s, new Set(), false, undefined, false, { now, versions: { board: '0.26.0', package: null }, unreadable: [], repoOf: () => '' })
+  routes.forEach((send, index) => { model.asks.find(ask => ask.task === `Compare model errors ${index}`).send = send })
   const approvals = { cards: [], refusal: { note: 'Synthetic refusal', reason: 'synthetic' }, note: '', isOff: false }
   const html = servePage(s, 'n')
   return { s, html, dom: await pageDom(html, { ...model, approvals }, undefined) }
@@ -1391,6 +1396,21 @@ test('需要你 draws 7 then +N', async () => {
   assert.equal(byClass(board, 'row').length, 5)
   control(board, '+1').click()
   assert.equal(byClass(board, 'row').length, 6)
+})
+
+test('no row shows a Copy-only pill', async () => {
+  const { dom } = await quietBoard('zh-TW', { questions: 3, routes: ['none', 'send', 'mailbox'] })
+  dom.node('view-all').click()
+  const board = dom.node('board')
+  const rows = [...byClass(board, 'row'), ...byClass(dom.node('needs'), 'card')]
+  assert.equal(rows.filter(node => node.tag === 'article').length, 3)
+  assert.ok(rows.some(node => node.tag === 'li'), 'All also draws working rows')
+  const pasteRows = rows.filter(row => byClass(row, 'route-pill').some(tag => tag.textContent === '需貼上' && !tag.hidden))
+  assert.equal(pasteRows.length, 1)
+  assert.match(pasteRows[0].textContent, /Compare model errors 0/)
+  const tags = rows.flatMap(row => byClass(row, 'route-pill'))
+  assert.equal(tags.filter(tag => tag.textContent === '需貼上').length, 1)
+  assert.doesNotMatch(board.textContent, /Copy[ -]only|僅複製|仅复制/i)
 })
 
 test('every view explains an empty search or filter and lets the person clear it', async () => {

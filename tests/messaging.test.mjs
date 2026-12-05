@@ -1618,13 +1618,14 @@ test('a question the board has no receiver for still says on its card why it is 
 
 test('the same text queued again after the first was handed over is a new message', async () => {
   const { servePage } = await import('../hooks/serve.ts')
-  const { pageDom } = await import('./e2e/lib/surfaces.mjs')
+  const { pageDom, openBoardView } = await import('./e2e/lib/surfaces.mjs')
   const now = Date.now(), seed = mailboxSeed(now), mailbox = seed.mailboxes[0]
   const file = `## Synthetic\n<!-- auto session=abcdef01 agent=codex resume=mailbox-session state=working updated=${new Date(now).toISOString()} -->\n### Mailbox page\n- [~] Keep going\n<!-- /auto session=abcdef01 -->\n`
   const view = buildView(parseProgress(file), [], null, now, 0, {}, EN)
   const group = { now, repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] }
   const model = messages => serveModel(view, [], EN, new Set(), false, { connections: [], mailboxes: [mailbox], messages }, false, group)
   const page = await pageDom(servePage(EN, 'synthetic-nonce'), model([]), async () => ({ ok: true, json: async () => ({ ok: true }) }))
+  openBoardView(page, 'working')
   const press = async () => {
     const card = page.cards().find(one => page.buttons(one).some(button => button.textContent === EN.serveQueueNextTurn('Codex')))
     page.inputs(card)[0].value = 'Continue'
@@ -5890,7 +5891,7 @@ test('an overlapping poll leaves the page waiting for a reply at the deadline de
     const message = snapshot.messages.find(one => one.id === 'AB-overlap')
     assert.equal(received, 1, 'the actual native turn and its correlated ACK already completed')
     const { servePage } = await import('../hooks/serve.ts')
-    const { pageDom } = await import('./e2e/lib/surfaces.mjs')
+    const { pageDom, openBoardView } = await import('./e2e/lib/surfaces.mjs')
     const file = `## Synthetic
 <!-- auto session=abcdef01 agent=codex resume=${thread} state=working updated=${new Date(Date.now()).toISOString()} -->
 ### Poll overlap
@@ -5900,6 +5901,7 @@ test('an overlapping poll leaves the page waiting for a reply at the deadline de
     const view = buildView(parseProgress(file), [], null, Date.now(), 0, {}, EN)
     const model = serveModel(view, [], EN, new Set(), false, snapshot, false, { now: Date.now(), repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] })
     const page = await pageDom(servePage(EN, 'synthetic'), model, async () => ({ ok: true, json: async () => ({ ok: true }) }))
+    openBoardView(page, 'working')
     // At the old next tick the native ACK is immediate, but even a 15 ms
     // accepted-response round trip now pushes acknowledgment past the budget.
     t.mock.timers.tick(6)
@@ -9820,13 +9822,14 @@ test('1486 a Claude row allocates a fresh id after ACK_MISSING and stays blocked
 // One page with one Claude row, for the page's own retry of a send (#1843, B3.1).
 const retryPage = async (post, connection) => {
   const { servePage } = await import('../hooks/serve.ts')
-  const { pageDom } = await import('./e2e/lib/surfaces.mjs')
+  const { pageDom, openBoardView } = await import('./e2e/lib/surfaces.mjs')
   const now = Date.now()
   const rowFile = `## Synthetic\n<!-- auto session=abcdef01 agent=claude resume=claude-session state=waiting updated=${new Date(now).toISOString()} -->\n### Claude row delivery\n- [ ] Next step\n<!-- /auto session=abcdef01 -->\n`
   const group = { now, repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] }
   const rowView = buildView(parseProgress(rowFile), [], null, now, 0, {}, EN)
   const modelOf = (messages, live = connection) => serveModel(rowView, [], EN, new Set(), false, { connections: [live], messages }, false, group)
   const page = await pageDom(servePage(EN, 'synthetic'), modelOf([]), post)
+  openBoardView(page, 'all', EN.pgOthers)
   const press = async text => {
     const card = page.cards().find(one => page.inputs(one).length)
     page.inputs(card)[0].value = text
@@ -10468,7 +10471,7 @@ const sendLabels = (s, name) => [s.serveSend(name), s.serveQueueNextTurn(name), 
 
 test('Copy-only Codex cards use the same honest hint before and after the board starts, in all three languages', async () => {
   const { servePage } = await import('../hooks/serve.ts')
-  const { pageDom } = await import('./e2e/lib/surfaces.mjs')
+  const { pageDom, openBoardView } = await import('./e2e/lib/surfaces.mjs')
   const session = '11111111-2222-4333-8444-555555555555'
   const words = [
     [EN, "The board can't send to this conversation yet, so copy this into its chat and send it there."],
@@ -10492,6 +10495,7 @@ test('Copy-only Codex cards use the same honest hint before and after the board 
       assert.equal(card.delivery, undefined, label)
       assert.equal(card.line, order === 'session first' ? 'none' : 'nextTurn', label)
       const page = await pageDom(servePage(s, 'synthetic-nonce'), model, async () => assert.fail('Copy-only cards cannot send'))
+      if (state === 'working') openBoardView(page, 'working')
       page.cards().flatMap(one => page.buttons(one)).find(one => one.textContent === s.pgWriteOwn)?.click()
       const labels = page.cards().flatMap(one => page.buttons(one)).map(one => one.textContent)
       assert.ok(labels.includes(s.pgCopyAnswer), label)

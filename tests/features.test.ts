@@ -5034,8 +5034,9 @@ test('the board page shows stopped tasks in a closed shelf', () => {
   const page = servePage(STRINGS.en, 'nonce')
   // page-titles.test.mjs checks this fixture's rendered title through the production page reader.
   expect(page).toContain("shelf('stopped', w('pgStopped')")
-  expect(page).toContain("fold.inert = opened['shelf:' + name] !== true;")
-  expect(page).toContain('var one = rowItem(ref, name, section, true);')
+  expect(page).toContain('fold.inert = !isOpen();')
+  expect(page).toContain('var isShown = (!group.isOpen || group.isOpen())')
+  expect(page).toContain('var nodes = isShown ? chosen.map')
   const grouped = serveModel(view, [], STRINGS.en, new Set(), false, undefined, false, { now: NOW, repoOf: () => null, versions: { board: '', package: null }, unreadable: [] }).view
   expect(grouped?.all.stopped.map(one => one.key)).toEqual([row?.key])
 })

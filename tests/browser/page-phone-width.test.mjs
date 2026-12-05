@@ -93,6 +93,67 @@ test('at phone widths nothing on the page runs past its edge', { timeout: 180_00
   })
 })
 
+test('pressing a waiting question opens its sheet with its answers', { timeout: 120_000 }, async () => {
+  await browserFixture('phone-question-sheet', async ({ page, progress, startServer }) => {
+    writeProgress(progress, [
+      '## Synthetic phone review',
+      `<!-- auto session=47710101 agent=codex state=waiting updated=${new Date().toISOString()} -->`,
+      '### Choose the launch window',
+      '- [?] Which window works?',
+      '<!-- options=["Morning","Afternoon","Evening"] -->',
+      '<!-- /auto session=47710101 -->',
+    ].join('\n'))
+    await page.setViewportSize({ width: 375, height: 812 })
+    const board = new BoardPage(page)
+    await board.open(await startServer())
+    const question = board.question('Which window works?').getByRole('button', { name: 'Which window works?', exact: true })
+    await question.click()
+
+    const sheet = page.getByRole('dialog', { name: 'Which window works?' })
+    await sheet.waitFor({ state: 'visible' })
+    const bounds = await sheet.boundingBox()
+    assert.equal(await sheet.evaluate(node => getComputedStyle(node).position), 'fixed')
+    assert.ok(bounds.y > 0 && Math.abs(bounds.y + bounds.height - 812) <= 1, JSON.stringify(bounds))
+    for (const name of ['Morning', 'Afternoon', 'Evening']) {
+      const answer = sheet.getByRole('button', { name, exact: true })
+      await answer.waitFor({ state: 'visible' })
+      const target = await answer.boundingBox()
+      assert.ok(target.height >= 44, `${name}: ${target.height}px`)
+    }
+  })
+})
+
+test('below 640 px the three views are tabs', { timeout: 120_000 }, async () => {
+  await browserFixture('phone-view-tabs', async ({ page, progress, startServer }) => {
+    writeProgress(progress, block(0, 'codex'))
+    await page.setViewportSize({ width: 639, height: 812 })
+    const board = new BoardPage(page)
+    await board.open(await startServer())
+
+    const tablist = page.getByRole('tablist')
+    const tabs = tablist.getByRole('tab')
+    await tablist.waitFor({ state: 'visible' })
+    assert.equal(await tabs.count(), 3)
+    assert.deepEqual(await tabs.allTextContents(), ['Needs you', 'In progress', 'All'])
+    const panel = page.getByRole('tabpanel')
+    const needs = tablist.getByRole('tab', { name: 'Needs you' })
+    assert.equal(await needs.getAttribute('aria-selected'), 'true')
+    await panel.getByText('Choose synthetic option 0 A or B?', { exact: true }).waitFor({ state: 'visible' })
+    const working = tablist.getByRole('tab', { name: 'In progress' })
+    await working.click()
+    assert.equal(await working.getAttribute('aria-selected'), 'true')
+    assert.equal(await needs.getAttribute('aria-selected'), 'false')
+    assert.equal(await panel.getAttribute('aria-labelledby'), 'tab-working')
+    await panel.getByText('Choose synthetic option 0 A or B?', { exact: true }).waitFor({ state: 'hidden' })
+    await tablist.getByRole('tab', { name: 'All', exact: true }).click()
+    await panel.getByText('Choose synthetic option 0 A or B?', { exact: true }).waitFor({ state: 'visible' })
+
+    await page.setViewportSize({ width: 640, height: 812 })
+    await tablist.waitFor({ state: 'hidden' })
+    await page.locator('#side-views').waitFor({ state: 'visible' })
+  })
+})
+
 test('an agent active on both CLI and App exposes CLI · App in aria-label and paints non-overlapping badges on desktop and phone', { timeout: 180_000 }, async () => {
   await browserFixture('page-multi-surface', async ({ page, progress, root, startServer }) => {
     const cliSession = '88888888-8888-4888-8888-888888888881'

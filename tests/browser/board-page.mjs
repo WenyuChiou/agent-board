@@ -19,8 +19,8 @@ export class BoardPage {
   async openQuestion(words) {
     const card = this.question(words)
     const rail = this.page.locator('#detail-rail')
-    const isWide = await this.page.evaluate(() => window.innerWidth >= 1440)
-    if (isWide) {
+    const hasDetailPanel = await this.page.evaluate(() => window.innerWidth < 640 || window.innerWidth >= 1440)
+    if (hasDetailPanel) {
       if (!(await card.evaluate(node => node.classList.contains('selected')))) {
         await card.locator('button.q-toggle').click()
       }
