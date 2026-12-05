@@ -177,7 +177,9 @@ test('the page loads the full model’s folded shelf rows on open and on search'
     const toggle = (dom, name) => dom.buttons(dom.node('board')).find(button => button.getAttribute('data-shelf') === name)
     const rowKeys = dom => dom.node('board').querySelectorAll('li[data-k]').map(node => node.getAttribute('data-k'))
     for (const [name, refs, words] of shelves) {
-      assert.ok(!valuesOf(model, 'title').includes(words) && !valuesOf(model, 'text').some(text => typeof text === 'string' && text.includes(words)), `${name} rows are omitted from the first answer`)
+      // The questions stay in asks (the terminal board's answer routes read them); only the shelf rows wait.
+      const rows = { ...model, asks: [] }
+      assert.ok(!valuesOf(rows, 'title').includes(words) && !valuesOf(rows, 'text').some(text => typeof text === 'string' && text.includes(words)), `${name} rows are omitted from the first answer`)
       const button = toggle(page, name)
       assert.equal(button?.getAttribute('aria-expanded'), 'false', name)
       const before = page.requests.length
@@ -202,5 +204,30 @@ test('the page loads the full model’s folded shelf rows on open and on search'
     await searching.flush()
     assert.ok(searching.visible().includes('Older-marker'))
     assert.ok(!searching.visible().includes('Wait-marker'))
+  } finally { await world.close() }
+})
+
+// The terminal board learns which questions the page can answer from the asks of a plain GET /api/board (board-cli.ts
+// updateRoutes); a question on a folded shelf keeps its answer route there, and the page keeps its choice drafts.
+test("a question on a folded shelf stays in the first answer's asks, so the terminal board can still answer it (#2291)", async () => {
+  const world = makeWorld()
+  try {
+    const stamp = new Date(world.now - 5 * 60_000).toISOString()
+    writeFileSync(world.path, `## Synthetic project
+<!-- auto session=aa001111 agent=codex state=ended updated=${stamp} -->
+### Synthetic stopped title
+- [ ] Stop-marker
+- [?] Older-marker?
+<!-- /auto session=aa001111 -->
+### Synthetic wait title
+- [ ] Prepare draft
+- [?] Waiting for Wait-marker sign-off
+`)
+    const server = await serve.start(world)
+    const full = (await server.get('/api/board?shelves=all')).json().model
+    assert.ok(full.view.needs.older.length && full.view.needs.waitingOthers.length, 'the full model has older and waiting questions')
+    const first = (await server.get('/api/board', { first: true })).json().model
+    const keys = asks => asks.map(ask => ask.key).sort()
+    assert.deepEqual(keys(first.asks), keys(full.asks))
   } finally { await world.close() }
 })
