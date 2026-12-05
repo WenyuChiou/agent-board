@@ -1177,7 +1177,7 @@ const PAGE_WORDS = [
   'serveOpenLink', 'serveMore', 'serveReplyPlaceholder', 'serveMessagePlaceholder', 'serveSend', 'serveSending',
   'copied', 'pressDone', 'pressFailed', 'pressTimedOut', 'pressEmpty', 'pressPending', 'boardCopyFailedBelow',
   'pgNeeds', 'pgAgents', 'pgDone', 'pgTabTitle', 'pgWorking', 'pgNoWorking', 'pgQuietAsking', 'pgQuietStopped', 'pgNothing', 'pgNothingHint',
-  'pgPulse', 'pgPulseNeeds', 'pgPulseWorking', 'pgPulseDone', 'pgSyncHint', 'pgStaleShort', 'pgStaleHint', 'pgRouteQueue', 'pgRouteCopy', 'pgRowStaleHint', 'justNow', 'minutesAgo',
+  'pgPulse', 'pgPulseNeeds', 'pgPulseWorking', 'pgPulseDone', 'pgSyncHint', 'pgStaleShort', 'pgStaleHint', 'pgRouteQueue', 'pgPasteNeeded', 'pgRowStaleHint', 'justNow', 'minutesAgo',
   'pgOlder', 'pgOlderOne', 'pgOlderAnswered', 'pgOlderAnsweredOne', 'pgSeeAll', 'pgMore', 'pgWriteOwn', 'pgCopyAnswer', 'pgStuck', 'pgTodo', 'pgLast', 'pgStoppedAt', 'pgBarLabel', 'barStyleInk', 'barStyleBlue', 'barStyleGreen', 'barStyleHead', 'themeLight', 'themeDark', 'themeSystem', 'themeMenu',
   'settingsLanguageChanged', 'settingsLanguageOverridden', 'settingsNotifications', 'settingsOn', 'settingsOff', 'settingsDenied', 'settingsUnavailable', 'settingsChanged', 'settingsLanguage',
   'settingsAgentSetup', 'settingsAgentRemove', 'settingsAgentConfirm', 'settingsAgentCancel', 'settingsAgentsBusy', 'settingsAgentsReadFailed',
@@ -1263,14 +1263,14 @@ ${sheetCss}
 .c-meta .who{color:var(--ink);font-weight:600}
 .q-toggle{display:flex;align-items:baseline;gap:var(--s2);width:100%;max-width:100%;min-width:0;padding:0;border:0;background:transparent;text-align:left;cursor:pointer}
 .q-toggle:hover{background:transparent}
-.q-toggle::after{content:"▸";flex:none;font-size:var(--text-xs);color:var(--muted);transition:transform var(--dur-base) var(--ease-out)}
-.q-toggle[aria-expanded="true"]::after{transform:rotate(90deg)}
+.q-toggle .q-arrow{flex:none;font-size:var(--text-xs);color:var(--muted);transition:transform var(--dur-base) var(--ease-out)}
+.q-toggle[aria-expanded="true"] .q-arrow{transform:rotate(90deg)}
 .q{margin:0;font-size:var(--text-sm);line-height:1.3;font-weight:600;overflow-wrap:anywhere}
 .q-toggle .q{flex:1 1 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .card.open .q-toggle .q{white-space:normal;overflow:visible;text-overflow:clip}
 .route-pill{display:inline-flex;align-items:center;padding:0 var(--s1);border:1px solid var(--line-strong);border-radius:var(--radius-s);background:var(--inset);color:var(--muted);font:600 var(--text-xs)/1.3 var(--font-sans);white-space:nowrap;flex:none}
 .route-pill.route-queue{border-color:color-mix(in srgb,var(--soon) 45%,var(--line-strong));color:var(--soon)}
-.route-pill.route-copy{border-color:var(--line-strong);color:var(--muted)}
+.route-pill.route-paste{border-color:var(--line-strong);color:var(--muted)}
 .route-pill.route-more{border-color:var(--line);color:var(--muted)}
 .c-line2{display:flex;align-items:center;gap:var(--s2);min-width:0;font-size:var(--text-xs);line-height:1.4;color:var(--muted)}
 .c-line2 .c-meta{flex:1 1 auto;min-width:0;flex-wrap:nowrap;gap:var(--s2);overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
@@ -1454,6 +1454,7 @@ ${CLIP_CSS}
 .side{display:none}
 .stage{min-width:0}
 .detail-rail{display:none}
+.view-tabs,.detail-backdrop{display:none}
 .d-head{display:flex;align-items:center;gap:var(--s2);padding:var(--s3) var(--s3) var(--s3) var(--s4);border-bottom:1px solid var(--line);font-size:var(--text-xs);color:var(--muted)}
 .d-head .ag{flex:none}
 .d-meta{flex:1 1 auto;min-width:0;overflow-wrap:anywhere}
@@ -1570,6 +1571,19 @@ button.f-chip[aria-expanded="true"]::after{transform:translateY(2px) rotate(-135
 /* one view at a time; Overview shows them all */
 .shell[data-view="needs"] #board>[data-sec]:not([data-sec="needs"]),
 .shell[data-view="working"] #board>[data-sec]:not([data-sec="working"]){display:none}
+
+@media (max-width:639px){
+  .view-tabs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--s1)}
+  .view-tabs .s-item{justify-content:center;min-height:44px}
+  .view-tabs .s-item[aria-selected="true"]{background:var(--current);color:var(--ink)}
+  .shell[data-empty="1"] .view-tabs{display:none}
+  body:has(.shell[data-sheet="1"]){overflow:hidden}
+  .shell[data-sheet="1"] .detail-backdrop{display:block;position:fixed;inset:0;z-index:9;background:color-mix(in srgb,var(--ink) 45%,transparent)}
+  .shell[data-sheet="1"] .detail-rail:not([hidden]){display:flex;flex-direction:column;position:fixed;inset:auto 0 0;max-height:85dvh;overflow:auto;overscroll-behavior:contain;z-index:10;border-top:1px solid var(--line-strong);border-radius:var(--radius-m) var(--radius-m) 0 0;background:var(--ground);padding-bottom:env(safe-area-inset-bottom,0px)}
+  .detail-rail :is(.answers button,.acts button,.composer button,.d-close){min-height:44px}
+  .detail-rail .answers .answer-send{min-width:44px}
+}
+@media (min-width:560px) and (max-width:639px){#side-views{display:none}}
 
 @media (min-width:560px){
   .shell{display:grid;grid-template-columns:232px minmax(0,1fr);align-items:start;transition:grid-template-columns var(--dur-layout) var(--ease-out)}
@@ -1700,6 +1714,9 @@ const VIEW_ICONS = {
 const sideView = (id: keyof typeof VIEW_ICONS, label: string, hasCount: boolean): string =>
   `<button type="button" class="s-item v-${id}" id="view-${id}" data-view="${id}" data-local data-nav title="${esc(label)}" aria-pressed="${id === 'needs'}"><svg class="i" viewBox="0 0 16 16" aria-hidden="true">${VIEW_ICONS[id]}</svg><span class="s-txt">${esc(label)}</span>${hasCount ? `<span class="s-n${id === 'needs' ? ' hot' : ''}" id="count-${id}"></span>` : ''}</button>`
 
+const viewTab = (id: keyof typeof VIEW_ICONS, label: string): string =>
+  `<button type="button" class="s-item" id="tab-${id}" role="tab" aria-controls="board" aria-selected="${id === 'needs'}" tabindex="${id === 'needs' ? 0 : -1}" data-local data-nav>${esc(label)}</button>`
+
 // `isLan`: the page a phone opens on the local network, which closes sooner.
 export const servePage = (s: Strings, nonce: string, isLan = false, idleMs = 0, language: SettingsLang = 'auto', isLangOverridden = false, pageSession = ''): string => `<!doctype html>
 <html lang="${htmlLang(s)}">
@@ -1730,12 +1747,13 @@ ${settingsCss}
 <div class="s-foot" id="side-foot"></div>
 </aside>
 <div class="drawer-backdrop" id="drawer-backdrop"></div>
-<div class="stage">
+<div class="stage" id="stage">
 <header class="head" id="head"><div class="col topbar"><button type="button" class="icon-btn drawer-btn" id="drawer-btn" data-local aria-expanded="false" aria-controls="side" aria-label="${esc(s.sideTitle)}" title="${esc(s.sideTitle)}"><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4h11M2.5 8h11M2.5 12h11"/></svg><span class="drawer-label">${esc(s.sideTitle)}</span></button><div class="brand"><h1>${boardLogo(esc(s.serveLiveHint))}</h1></div><button type="button" class="icon-btn hud-filter-btn" id="hud-filter-btn" data-local aria-expanded="false" aria-controls="filter-bar" aria-label="${esc(s.pgFilterBar)}" title="${esc(s.pgFilterBar)}"><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4h11M4.5 8h7M6.5 12h3"/></svg></button></div></header>
 <template id="fresh-mark">${boardIcon(44, '', true, ' is-arriving')}</template>
 <div id="offline" role="status" aria-live="polite"></div>
 <nav class="agents" id="agents" aria-label="${esc(s.pgAgents)}" hidden><div class="col agents-in" id="chips"></div><div class="col agent-note fx gone" id="away-line" role="status" hidden><div class="fx-in" id="away-line-in"></div></div><div class="col agent-note" id="agent-note"></div></nav>
 <main class="col page">
+<div class="view-tabs" role="tablist" aria-label="${esc(s.pgViews)}">${viewTab('needs', s.pgNeeds)}${viewTab('working', s.pgViewWorking)}${viewTab('all', s.pgViewAll)}</div>
 <div class="f-row"><div class="f-bar" id="filter-bar" role="region" aria-label="${esc(s.pgFilterBar)}"></div><div class="pulse-bar" id="pulse" role="group" aria-label="${esc(s.pgPulse)}"></div></div>
 <h1 id="view-title" class="view-title">${esc(s.pgNeeds)}</h1>
 <div id="board"></div>
@@ -1743,6 +1761,7 @@ ${settingsCss}
 <div id="note" role="status" aria-live="polite"></div>
 </main>
 </div>
+<div class="detail-backdrop" id="detail-backdrop" aria-hidden="true"></div>
 <aside class="detail-rail" id="detail-rail" aria-label="${esc(s.pgDetailRail)}" hidden></aside>
 <template id="pulse-run-icon"><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><path d="M5 3.6 12.2 8 5 12.4Z" fill="currentColor" stroke="none"/></svg></template>
 <template id="pulse-stop-icon"><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><rect x="3.8" y="3.8" width="8.4" height="8.4" rx="1.6" fill="currentColor" stroke="none"/></svg></template>
@@ -2628,7 +2647,11 @@ const PAGE_SCRIPT = String.raw`
   var railTransferredKey = '';
   var railItems = Object.create(null);
   function isWideDetail() { return typeof window.innerWidth === 'number' && window.innerWidth >= 1440; }
-  var wasWideDetail = isWideDetail();
+  function isPhoneDetail() { return typeof window.innerWidth === 'number' && window.innerWidth < 640; }
+  function hasCardPanel() { return isWideDetail() || isPhoneDetail(); }
+  function hasDetailPanel(entry) { return isWideDetail() || (isPhoneDetail() && entry && entry.kind === 'card'); }
+  function detailLayout() { return isWideDetail() ? 'rail' : isPhoneDetail() ? 'sheet' : 'inline'; }
+  var lastDetailLayout = detailLayout();
   var railDraftFocus = null;
   function syncRailDraftFocus() {
     var rail = document.getElementById('detail-rail');
@@ -2683,7 +2706,7 @@ const PAGE_SCRIPT = String.raw`
     if (pg.model) draw(pg.model);
     else { renderDetailRail(); keepCopyFocus(drawLostResults); }
     var restored = prevKey && railItems[prevKey];
-    if (restoreFocus && wasInRail && restored && restored.trigger && typeof restored.trigger.focus === 'function') {
+    if (restoreFocus && (wasInRail || isPhoneDetail()) && restored && restored.trigger && typeof restored.trigger.focus === 'function') {
       restored.trigger.focus({ preventScroll: true });
     }
     railTriggerKind = '';
@@ -2722,7 +2745,20 @@ const PAGE_SCRIPT = String.raw`
     if (!shell || !rail) return;
     document.querySelectorAll('.row.selected, .card.selected').forEach(function (node) { toggleClass(node, 'selected', false); });
     var entry = selectedKey && railItems[selectedKey];
-    if (!isWideDetail() || !entry) {
+    var isSheet = Boolean(entry && isPhoneDetail() && entry.kind === 'card');
+    shell.setAttribute('data-sheet', isSheet ? '1' : '');
+    document.getElementById('stage').inert = isSheet;
+    document.getElementById('side').inert = isSheet || (window.innerWidth < 560 && !drawerOpen);
+    if (isSheet) {
+      rail.setAttribute('role', 'dialog');
+      rail.setAttribute('aria-modal', 'true');
+      rail.setAttribute('aria-labelledby', 'detail-title');
+    } else if (rail.getAttribute('role') === 'dialog') {
+      rail.removeAttribute('role');
+      rail.removeAttribute('aria-modal');
+      rail.removeAttribute('aria-labelledby');
+    }
+    if (!entry || !hasDetailPanel(entry)) {
       rail.textContent = '';
       rail.hidden = true;
       shell.setAttribute('data-detail', '');
@@ -2737,7 +2773,9 @@ const PAGE_SCRIPT = String.raw`
     if (tpl && tpl.content) closeBtn.appendChild(tpl.content.cloneNode(true));
     var head = add(el('div', 'd-head'), markOf(entry.ref), surfaceBadge(interfaceOf(entry.ref), false), el('span', 'd-meta', entry.meta || ''), closeBtn);
     var body = el('div', 'd-body');
-    add(body, el('h2', 'd-title', entry.title));
+    var title = el('h2', 'd-title', entry.title);
+    title.id = 'detail-title';
+    add(body, title);
     if (entry.renderBody) add(body, entry.renderBody());
     add(rail, head, body);
     rail.hidden = false;
@@ -2955,7 +2993,7 @@ const PAGE_SCRIPT = String.raw`
     if (!parts) return;
     var hasReceiptAfter = parts.hasReceipt && (state.mode === 'sent' || state.mode === 'queued');
     var isAfter = state.mode === 'copied' || state.mode === 'sent' || state.mode === 'queued';
-    if (state.mode === 'write' && !isWideDetail() && parts.openCard) parts.openCard();
+    if (state.mode === 'write' && !hasCardPanel() && parts.openCard) parts.openCard();
     reveal(parts.ask, state.mode === 'ask');
     if (parts.askMore) reveal(parts.askMore, state.mode === 'ask');
     reveal(parts.reply, state.mode === 'write');
@@ -3004,7 +3042,7 @@ const PAGE_SCRIPT = String.raw`
     paintMode(key);
     if (mode === 'write') {
       var parts = cardParts[key];
-      if (isWideDetail() && parts && parts.openCard) { parts.openCard(); parts = cardParts[key]; }
+      if (hasCardPanel() && parts && parts.openCard) { parts.openCard(); parts = cardParts[key]; }
       var box = parts && parts.reply.querySelector('textarea');
       if (box) { if (moving()) setTimeout(function () { box.focus({ preventScroll: true }); }, 120); else box.focus({ preventScroll: true }); }
     }
@@ -3052,7 +3090,8 @@ const PAGE_SCRIPT = String.raw`
     var agent = ref.agent;
     var isOwnCard = !isStuck && !isOlder && !ask.native && !!ask.isOwn;
     var cardOpenKey = 'card:' + ref.key;
-    var isCardRailSelected = !isOlder && isWideDetail() && selectedKey === ref.key;
+    var isCardRailSelected = !isOlder && hasCardPanel() && selectedKey === ref.key;
+    var isCardSheetSelected = isCardRailSelected && isPhoneDetail();
     var isCardOpen = !isOlder && !isCardRailSelected && opened[cardOpenKey] === true;
     var card = el('article', 'card' + (isCardOpen ? ' open' : ''));
     card.setAttribute('data-ref-key', ref.key);
@@ -3101,7 +3140,7 @@ const PAGE_SCRIPT = String.raw`
       add(body, question);
     } else {
       qToggle = navButton('', function () {
-        if (isWideDetail()) {
+        if (hasCardPanel()) {
           selectDetailRail(ref.key, true, 'q');
           return;
         }
@@ -3109,7 +3148,9 @@ const PAGE_SCRIPT = String.raw`
       });
       qToggle.className = 'q-toggle';
       qToggle.setAttribute('aria-expanded', String(isCardOpen || isCardRailSelected));
-      add(qToggle, question);
+      var arrow = el('span', 'q-arrow', '▸');
+      arrow.setAttribute('aria-hidden', 'true');
+      add(qToggle, question, arrow);
       add(body, qToggle);
     }
     var cardSurf = surfaceBadge(interfaceOf(ref), false);
@@ -3119,7 +3160,7 @@ const PAGE_SCRIPT = String.raw`
     if (!isStuck && !isOlder && !ask.native && !ask.isOwn) {
       var isDeferredRoute = sends(mode) && ((ask.line ? ask.line !== 'now' : mode === 'mailbox') || !!(ask.delivery && ask.delivery.isAfterAppQuit));
       if (!sends(mode)) {
-        routePill = el('span', 'route-pill route-copy', w('pgRouteCopy'));
+        routePill = el('span', 'route-pill route-paste', w('pgPasteNeeded'));
         if (ask.info) routePill.setAttribute('title', ask.info);
       } else if (isDeferredRoute) {
         routePill = el('span', 'route-pill route-queue', w('pgRouteQueue'));
@@ -3217,8 +3258,11 @@ const PAGE_SCRIPT = String.raw`
           choiceNodes.push(node);
           return node;
         };
-        options.slice(0, 2).forEach(function (answer, index) { add(choiceArea, makeChoice(answer, index)); });
-        options.slice(2).forEach(function (answer, index) { askExtras.push(makeChoice(answer, index + 2)); });
+        options.forEach(function (answer, index) {
+          var choice = makeChoice(answer, index);
+          if (isCardSheetSelected || index < 2) add(choiceArea, choice);
+          else askExtras.push(choice);
+        });
         var isCopyMode = !sends(mode);
         if (isCopyMode) {
           pickerSend = button('', function () { if (selected >= 0) pressAnswer(ask, key, options[selected], pickerSend); }, 'answer-send', true);
@@ -3270,8 +3314,8 @@ const PAGE_SCRIPT = String.raw`
       hasReceipt: false,
       receiptActs: null,
       openCard: function () {
-        if (isWideDetail()) {
-          if (selectedKey !== ref.key) selectDetailRail(ref.key, false, '');
+        if (hasCardPanel()) {
+          if (selectedKey !== ref.key) selectDetailRail(ref.key, isPhoneDetail(), isPhoneDetail() ? 'q' : '');
           return;
         }
         setCardOpen(true);
@@ -3280,7 +3324,8 @@ const PAGE_SCRIPT = String.raw`
     cardParts[key] = parts;
     if (pickerSend) add(answers, pickerSend);
     parts.ask = fx(answers);
-    add(body, add(el('div', 'c-line2'), meta, parts.ask));
+    add(body, add(el('div', 'c-line2'), meta, isCardSheetSelected ? null : parts.ask));
+    if (isCardSheetSelected) add(detailHost, parts.ask);
     if (askExtras.length) {
       parts.askMore = fx(add.apply(null, [el('div', 'acts')].concat(askExtras)), true);
       add(detailHost, parts.askMore);
@@ -3318,7 +3363,7 @@ const PAGE_SCRIPT = String.raw`
       add(body, cardFold);
       if (qToggle) pg.mores.push({ openKey: cardOpenKey, key: ref.key, box: card, fold: cardFold, toggle: qToggle });
     }
-    add(body, parts.after);
+    add(isCardSheetSelected ? detailHost : body, parts.after);
     if (ask.receipt && (ask.receipt.error === 'DISMISSED' || ask.receipt.isSurfaceLost === true || !isClaudeAgent(ask.agent) && (ask.receipt.status === 'rejected' || isEndedUncertainReceipt(ask.receipt))) && cardState[key] && (cardState[key].mode === 'sent' || cardState[key].mode === 'queued')) delete cardState[key];
     // The message this card sent was taken and its turn is over, yet the question is still open and the board counts
     // it as waiting again (#1334, #1296): the card offers its answers again rather than Already answered, hide (#1579).
@@ -3336,7 +3381,7 @@ const PAGE_SCRIPT = String.raw`
         parts.receiptActs = el('div', 'acts');
         receiptEl = add(el('div', 'receipt-box'), receiptEl, parts.receiptActs);
       }
-      add(body, receiptEl);
+      add(isCardSheetSelected ? detailHost : body, receiptEl);
     }
     paintMode(key);
     resultSlot(isCardRailSelected ? detailIn : body, key, ask.fp || ask.text, ask.task || ask.title || ref.repo);
@@ -3353,12 +3398,12 @@ const PAGE_SCRIPT = String.raw`
         renderBody: function () { return detailIn; },
       };
       card.addEventListener('click', function (event) {
-        if (!isWideDetail()) return;
+        if (!hasCardPanel()) return;
         var target = event && event.target;
         if (target && target.closest && target.closest('button, a, input, textarea, select, summary, label, details')) return;
         var sel = typeof window.getSelection === 'function' ? window.getSelection() : null;
         if (sel && String(sel)) return;
-        selectDetailRail(ref.key, false, '');
+        selectDetailRail(ref.key, isPhoneDetail(), isPhoneDetail() ? 'q' : '');
       });
     }
     return card;
@@ -3529,6 +3574,7 @@ const PAGE_SCRIPT = String.raw`
     var block = el('div', 'fx');
     add(block, add(el('div', 'fx-in'), head, isExpandable ? fold : null));
     add(li, block);
+    if (isExpandable) pg.mores.push({ openKey: ref.key, key: ref.key, box: li, fold: fold, toggle: head });
     var railProject = clean(ref.repo || row.project);
     if (sameName(railProject, title)) railProject = '';
     railItems[ref.key] = {
@@ -4296,7 +4342,14 @@ const PAGE_SCRIPT = String.raw`
     pg.view = name;
     var shell = document.getElementById('shell');
     shell.setAttribute('data-view', name);
-    VIEWS.forEach(function (one) { document.getElementById('view-' + one).setAttribute('aria-pressed', String(one === name)); });
+    VIEWS.forEach(function (one) {
+      var selected = one === name;
+      document.getElementById('view-' + one).setAttribute('aria-pressed', String(selected));
+      var tab = document.getElementById('tab-' + one);
+      tab.setAttribute('aria-selected', String(selected));
+      tab.setAttribute('tabindex', selected ? '0' : '-1');
+    });
+    if (isPhoneDetail()) board.setAttribute('aria-labelledby', 'tab-' + name);
     setText(document.getElementById('view-title'), w(name === 'needs' ? 'pgNeeds' : name === 'working' ? 'pgViewWorking' : 'pgViewAll'));
     if (pg.model) draw(pg.model);
     enter(board);
@@ -4381,25 +4434,33 @@ const PAGE_SCRIPT = String.raw`
     var drawerBtn = document.getElementById('drawer-btn');
     if (drawerBtn) drawerBtn.setAttribute('aria-expanded', String(drawerOpen));
     var side = document.getElementById('side');
-    if (side) side.inert = !hasSide && !drawerOpen;
-    var wideNow = isWideDetail();
-    if (wideNow !== wasWideDetail) {
-      wasWideDetail = wideNow;
-      if (board) board.querySelectorAll('.card-detail-btn').forEach(function (b) { b.hidden = !wideNow; });
+    if (side) side.inert = shell.getAttribute('data-sheet') === '1' || (!hasSide && !drawerOpen);
+    if (isPhoneDetail()) {
+      board.setAttribute('role', 'tabpanel');
+      board.setAttribute('aria-labelledby', 'tab-' + pg.view);
+    } else if (board.getAttribute('role') === 'tabpanel') {
+      board.removeAttribute('role');
+      board.removeAttribute('aria-labelledby');
+    }
+    var layoutNow = detailLayout();
+    if (layoutNow !== lastDetailLayout) {
+      lastDetailLayout = layoutNow;
+      if (board) board.querySelectorAll('.card-detail-btn').forEach(function (b) { b.hidden = layoutNow !== 'rail'; });
       if (selectedKey) {
-        if (!wideNow && railItems[selectedKey]) {
-          var selectedItem = railItems[selectedKey];
+        var selectedItem = railItems[selectedKey];
+        var hasPanel = hasDetailPanel(selectedItem);
+        if (!hasPanel && selectedItem) {
           var openKey = selectedItem.kind === 'card' ? 'card:' + selectedKey : selectedKey;
           if (!opened[openKey]) {
             opened[openKey] = true;
             railTransferredKey = openKey;
           }
-        } else if (wideNow && railTransferredKey) {
+        } else if (hasPanel && railTransferredKey) {
           delete opened[railTransferredKey];
           railTransferredKey = '';
         }
         if (pg.model) draw(pg.model);
-      } else if (wideNow && railTransferredKey) {
+      } else if (layoutNow !== 'inline' && railTransferredKey) {
         delete opened[railTransferredKey];
         railTransferredKey = '';
       }
@@ -4910,7 +4971,7 @@ const PAGE_SCRIPT = String.raw`
     var caret = focused ? [active.selectionStart, active.selectionEnd] : null;
     // Clean up is drawn again with each changed board; a keyboard user on it keeps it (#2144).
     var cleanFocus = Boolean(active && active.getAttribute && active.getAttribute('data-clean'));
-    if (!focused && railDraftFocus && selectedKey && !isWideDetail()) {
+    if (!focused && railDraftFocus && selectedKey && !hasDetailPanel(railItems[selectedKey])) {
       focused = railDraftFocus.key;
       caret = [railDraftFocus.start, railDraftFocus.end];
       railDraftFocus = null;
@@ -5011,9 +5072,11 @@ const PAGE_SCRIPT = String.raw`
       pg.rowKeys = workingKeys;
       pg.doneKeys = nextDone;
     }
-    pg.nodes.filterText = el('p', '');
-    pg.nodes.filterEmpty = fx(add(el('div', 'empty'), pg.nodes.filterText));
-    parts.push(pg.nodes.filterEmpty);
+    if (view.agents.length || hasWork || asked) {
+      pg.nodes.filterText = el('p', '');
+      pg.nodes.filterEmpty = fx(add(el('div', 'empty'), pg.nodes.filterText));
+      parts.push(pg.nodes.filterEmpty);
+    }
     var notices = el('div', 'notices');
     if (model.details) add(notices, el('p', 't-quiet', model.details));
     if (model.pruned) add(notices, el('p', 't-quiet', model.pruned));
@@ -5060,7 +5123,7 @@ const PAGE_SCRIPT = String.raw`
     // A result with no slot in this update was drawn apart from its card, if at all. It
     // stays for this update, and is dropped when a slot for its card is drawn again.
     Object.keys(results).forEach(function (key) { if (!resultSlots[key] || (results[key].canUndo && isSlotHidden(resultSlots[key].node))) results[key].orphaned = true; });
-    if (railFocus && selectedKey && isWideDetail() && detailRailEl) {
+    if (railFocus && selectedKey && hasDetailPanel(railItems[selectedKey]) && detailRailEl) {
       var nextRailTarget = railFocus.id ? document.getElementById(railFocus.id) : null;
       if (!nextRailTarget && !railFocus.id) {
         var nextBtns = detailRailEl.querySelectorAll(railFocus.tag || 'button');
@@ -5315,9 +5378,27 @@ const PAGE_SCRIPT = String.raw`
     // Let Settings own Escape and Tab while it sits modal above an open drawer.
     var settings = document.getElementById('settings');
     if (event.defaultPrevented || (settings && !settings.hidden)) return;
+    if (selectedKey && isPhoneDetail() && document.getElementById('shell').getAttribute('data-sheet') === '1') {
+      if (event.key === 'Escape') { event.preventDefault(); closeDetailRail(true); }
+      if (event.key === 'Tab') {
+        var rail = document.getElementById('detail-rail');
+        var controls = Array.from(rail.querySelectorAll('button, a[href], input, textarea, select, summary')).filter(function (node) {
+          return !node.disabled && node.getClientRects().length && !node.closest('[inert]');
+        });
+        var index = controls.indexOf(document.activeElement);
+        var end = event.shiftKey ? 0 : controls.length - 1;
+        if (controls.length && (index === -1 || index === end)) {
+          event.preventDefault();
+          controls[event.shiftKey ? controls.length - 1 : 0].focus();
+        }
+      }
+      return;
+    }
     var activeFocus = document.activeElement;
     var activeFocusTag = activeFocus && activeFocus.tagName ? activeFocus.tagName.toLowerCase() : '';
-    if (event.key === '/' && !event.ctrlKey && !event.metaKey && !event.altKey && activeFocusTag !== 'input' && activeFocusTag !== 'textarea' && activeFocusTag !== 'select' && !(activeFocus && activeFocus.isContentEditable)) {
+    var editing = activeFocusTag === 'input' || activeFocusTag === 'textarea' || activeFocusTag === 'select' || (activeFocus && activeFocus.isContentEditable);
+    var shortcut = !editing && !event.ctrlKey && !event.metaKey && !event.altKey;
+    if (event.key === '/' && shortcut) {
       var searchBox = document.getElementById('side-search');
       if (searchBox) {
         if (typeof event.preventDefault === 'function') event.preventDefault();
@@ -5344,6 +5425,19 @@ const PAGE_SCRIPT = String.raw`
       if (!wrap) return;
       wrap.focus({ preventScroll: true });
       if (typeof event.preventDefault === 'function') event.preventDefault();
+      return;
+    }
+    if (shortcut && !pg.openMenu && (event.key === 'j' || event.key === 'k')) {
+      var items = Array.from(board.querySelectorAll('.q-toggle, button.row-btn')).filter(function (node) {
+        return !node.disabled && node.getClientRects().length && !node.closest('[inert]');
+      });
+      var current = items.indexOf(activeFocus);
+      var forward = event.key === 'j';
+      var next = current < 0 ? (forward ? 0 : items.length - 1) : current + (forward ? 1 : -1);
+      if (items[next]) {
+        event.preventDefault();
+        items[next].focus();
+      }
       return;
     }
     if (event.key !== 'Escape') return;
@@ -5398,7 +5492,22 @@ const PAGE_SCRIPT = String.raw`
     var head = document.getElementById('head');
     new ResizeObserver(function () { document.documentElement.style.setProperty('--head-h', head.offsetHeight + 'px'); }).observe(head);
   }
-  VIEWS.forEach(function (name) { document.getElementById('view-' + name).addEventListener('click', function () { setView(name); }); });
+  VIEWS.forEach(function (name, index) {
+    document.getElementById('view-' + name).addEventListener('click', function () { setView(name); });
+    var tab = document.getElementById('tab-' + name);
+    tab.addEventListener('click', function () { setView(name); });
+    tab.addEventListener('keydown', function (event) {
+      var next = index;
+      if (event.key === 'ArrowRight') next = (index + 1) % VIEWS.length;
+      else if (event.key === 'ArrowLeft') next = (index + VIEWS.length - 1) % VIEWS.length;
+      else if (event.key === 'Home') next = 0;
+      else if (event.key === 'End') next = VIEWS.length - 1;
+      else return;
+      event.preventDefault();
+      setView(VIEWS[next]);
+      document.getElementById('tab-' + VIEWS[next]).focus();
+    });
+  });
   document.getElementById('side-toggle').addEventListener('click', function () {
     sidePick = document.getElementById('shell').getAttribute('data-rail') === '1' ? 'full' : 'rail';
     try { localStorage.setItem('agent-board.side', sidePick); } catch (e) {}
@@ -5408,6 +5517,7 @@ const PAGE_SCRIPT = String.raw`
   document.getElementById('drawer-btn').addEventListener('click', function () { setDrawer(!drawerOpen); });
   document.getElementById('drawer-close').addEventListener('click', function () { setDrawer(false); });
   document.getElementById('drawer-backdrop').addEventListener('click', function () { setDrawer(false); });
+  document.getElementById('detail-backdrop').addEventListener('click', function () { closeDetailRail(true); });
   var hudFilterBtn = document.getElementById('hud-filter-btn');
   if (hudFilterBtn) hudFilterBtn.addEventListener('click', function () {
     hudFilterOpen = !hudFilterOpen;
