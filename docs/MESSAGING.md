@@ -820,6 +820,8 @@ await receiver.send({ id, target: targetConnectionId, turn: targetTurnId, text }
 await receiver.close()
 ```
 
+The client also closes the connection itself (a lost lease, lost ownership, a refused poll). Every `close()` returns the first one's goodbye, so a call made while another is under way resolves only once the board has it; only the first call's `ended` reaches the board (#2037).
+
 `host` above is the integrating application's API, not a built-in connector. The
 API is agent-neutral; Claude Code, Cursor and other UI adapters still need their
 own supported transport and live acceptance. No shell typing, transcript scraping,
