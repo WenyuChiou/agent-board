@@ -1100,14 +1100,16 @@ const main = () => {
     }
     const isBoardGoing = now.filter(plan => !plan.conflicts.length).flatMap(plan => plan.changes).some(change => change.action === 'remove' && change.file.endsWith('agent-board.mjs'))
     const launcher = command ? command.replace(/\s+(?:setup|remove)\s*$/, '') : 'npx @wenyuchiou/agent-board'
+    // The board is the one the install recorded, not one CLAUDE_PROGRESS_FILE names, both for the stop and for the lock
+    // files named at the end (#2311). Read before the removal, which takes the record.
+    let recorded
+    try { recorded = JSON.parse(readFileSync(join(first.data, `install-${going[0]}.json`), 'utf8'))?.progress } catch {}
+    const boardProgress = typeof recorded === 'string' && recorded !== '' ? recorded : first.progress ?? join(first.data, 'progress.md')
     if (isBoardGoing) {
       // Stopped by setup's own request, never by a file from the data folder (#2146): one that another account could have
-      // written then sends at most an empty request to a port on this computer. The board is the one the install recorded,
-      // not one CLAUDE_PROGRESS_FILE names; a record that cannot say which board runs counts as not stopped.
-      let recorded
-      try { recorded = JSON.parse(readFileSync(join(first.data, `install-${going[0]}.json`), 'utf8'))?.progress } catch {}
-      const progress = typeof recorded === 'string' && recorded !== '' ? recorded : first.progress ?? join(first.data, 'progress.md')
-      const closing = startOwn(fileURLToPath(new URL('./setup-stop.mjs', import.meta.url)), [progress], { encoding: 'utf8', windowsHide: true })
+      // written then sends at most an empty request to a port on this computer. A record that cannot say which board runs
+      // counts as not stopped.
+      const closing = startOwn(fileURLToPath(new URL('./setup-stop.mjs', import.meta.url)), [boardProgress], { encoding: 'utf8', windowsHide: true })
       let board
       try { board = JSON.parse(closing.stdout).board } catch {}
       // A board left running keeps its script, so the stop command named here can still run it.
@@ -1133,11 +1135,11 @@ const main = () => {
     const removed = outcome.targets.filter((agent, i) => !outcome.plans[i].conflicts.length && outcome.plans[i].changes.length)
     const kept = outcome.targets.filter((agent, i) => outcome.plans[i].conflicts.length)
     if (kept.length || removal.status !== 0) process.exitCode = 1
-    const asides = doctorAsides(first.progress ?? join(first.data, 'progress.md'))
+    const asides = doctorAsides(boardProgress)
     process.stdout.write(`${[
       ...(removed.length ? [words('removeDone', { agents: list(removed), progress })] : []),
       // The sentence the --apply path ends with, in a terminal too (#2311): said only when this removal took the board script.
-      ...(outcome.plans.filter(plan => !plan.conflicts.length).flatMap(plan => plan.changes).some(change => change.action === 'remove' && basename(change.file) === 'agent-board.mjs') ? [words('directRemoved', { command: launcher })] : []),
+      ...(outcome.plans.filter(plan => !plan.conflicts.length).flatMap(plan => plan.changes).some(change => change.action === 'remove' && !change.folder && basename(change.file) === 'agent-board.mjs') ? [words('directRemoved', { command: launcher })] : []),
       // The lock files doctor moved aside stay, so the folder is not left with files nothing said were there (#2311).
       ...(asides.length ? [words('removeAsides', { files: asides.map(shortPath).join(', ') })] : []),
       ...kept.map(agent => `${names[agent]}: ${words('skipped', { files: outcome.plans[outcome.targets.indexOf(agent)].conflicts.map(shortPath).join(', ') })}`),
