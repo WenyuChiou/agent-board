@@ -32,6 +32,7 @@ const appReceiver = await import('../scripts/codex-app-receiver.ts')
 const { isDaemonsThread, startCodexAppReceiver } = appReceiver
 const { startCodexReceiver } = await import('../scripts/codex-receiver.mjs')
 const { openBoardView, pageDom } = await import('./e2e/lib/surfaces.mjs')
+const { boardClient } = await import('../scripts/message-client.mjs')
 
 const NONCE = 'AB12CD'
 const EXE = process.platform === 'win32' ? 'C:\\synthetic\\codex.exe' : '/synthetic/codex'
@@ -164,7 +165,7 @@ const withHub = fn => withWorld(async world => {
     }
     const on = surface => snapshot().connections.find(one => one.session === THREAD && one.surface === surface)
     await fn({
-      world, dir: world.dir, snapshot, receivers, startDaemon, startResume, on,
+      world, dir: world.dir, url, snapshot, receivers, startDaemon, startResume, on,
       daemon: (name, config) => mockDaemon(world.dir, name, config),
       send: (conn, id) => messaging.act('send', { id, target: conn.id, turn: 'session', text: 'Synthetic answer for an ended session' }, Date.now()),
       messageOf: id => snapshot().messages.find(one => one.id === id),
@@ -380,6 +381,31 @@ test('codex-cli-ended: an answer nobody can take over is refused by the leave ru
     assert.equal(held.line, 'reopen')
   })
 })
+
+test('codex-cli-ended: a later ended close waits for a close already under way, and the answer it left is still refused at the leave limit', { timeout: 30_000 }, () => withHub(async f => {
+  // The daemon receiver's connection (an automatic receiver, `unclaimed`), with the real board client against the board.
+  f.world.row(THREAD, 'waiting')
+  const one = await boardClient(f.url).attach({
+    agent: 'codex', session: THREAD, scope: 'session', turn: 'session', surface: DAEMON, unclaimed: true, marksStart: true, pollMs: 60_000,
+    verify: async () => true, canReceive: async () => false, deliver: async () => '',
+  })
+  f.send(await f.connectionOn(DAEMON), 'AB-END-RACE')
+  // The client closes the connection itself (a poll, a lost lease or lost ownership pass no `ended`), and while that goodbye is on
+  // its way the receiver reads the session as ended (scripts/codex-receiver.mjs, `drop(thread, true)`).
+  const first = one.close()
+  const later = one.close({ ended: true })
+  await later
+  // The later call returns only once the board has the first goodbye: the connection is gone and the answer is left queued.
+  assert.equal(f.on(DAEMON), undefined)
+  const left = f.messageOf('AB-END-RACE')
+  assert.equal(left.status, 'queued')
+  assert.equal(typeof left.leftAt, 'number')
+  await first
+  // Its `ended` cannot reach the board after that (the board ended the connection), so the answer is not refused at once; it
+  // is refused at the leave limit, as any answer an automatic receiver left is (#318), and never stays queued.
+  const end = f.snapshot(left.leftAt + LEFT_MS).messages.find(message => message.id === 'AB-END-RACE')
+  assert.deepEqual([end.status, end.error], ['rejected', 'DISCONNECTED'])
+}))
 
 test('codex-cli-ended: a thread listed again goes back to the daemon route and is never resumed', { timeout: 60_000 }, async () => {
   const reopened = withHub(async f => {
