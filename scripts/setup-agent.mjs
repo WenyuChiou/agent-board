@@ -1089,14 +1089,15 @@ const main = () => {
       let trusted
       try { trusted = realpathSync.native(first.script ?? join(first.data, 'agent-board.mjs')) } catch {}
       if (trusted !== undefined && typeof process.getuid === 'function') {
-        // POSIX: the script and every folder above it belong to this account or root, and none of those folders lets
-        // another account rename an entry (writable by others without the sticky bit, or by a group that is not ours).
+        // POSIX: the script is this account's and writable by it alone, and every folder above it belongs to this account
+        // or root and lets no group or other account rename an entry (a sticky folder such as /tmp lets them rename only
+        // their own entries).
         const me = process.getuid()
         try {
           for (let at = trusted; ; at = dirname(at)) {
             const stat = statSync(at)
             if (stat.uid !== me && stat.uid !== 0) throw new Error('owner')
-            if (at === trusted ? stat.uid !== me : (stat.mode & 0o1000) === 0 && ((stat.mode & 0o002) !== 0 || ((stat.mode & 0o020) !== 0 && stat.gid !== process.getgid()))) throw new Error('writable')
+            if (at === trusted ? stat.uid !== me || (stat.mode & 0o022) !== 0 : (stat.mode & 0o1000) === 0 && (stat.mode & 0o022) !== 0) throw new Error('writable')
             if (dirname(at) === at) break
           }
         } catch { trusted = undefined }
