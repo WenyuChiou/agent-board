@@ -596,22 +596,23 @@ describe('setup --remove', { concurrency: 4 }, () => {
     } finally { chmodSync(join(home, '.agent-board'), 0o700) }
   }))
 
-  for (const [what, target, mode] of [['a board script others can write', 'agent-board.mjs', 0o666], ['a data folder its group can write', '', 0o770]]) {
-    test(`terminal remove runs no board script when ${what}`, { skip: process.platform === 'win32' && 'POSIX modes' }, () => removeHome('setup-remove-2146-group-', async ({ home }) => {
-      const marker = join(home, 'ran.txt')
-      const preload = join(home, 'mark-run.cjs')
-      writeFileSync(preload, "const a = process.argv; if ((a[1] || '').endsWith('agent-board.mjs') && a.includes('stop')) { require('node:fs').writeFileSync(process.env.RAN_MARKER, 'ran'); process.exit(0) }\n")
-      const changed = join(home, '.agent-board', target)
-      chmodSync(changed, mode)
-      try {
-        const env = { ...makeEnv(home), ...TTY, RAN_MARKER: marker, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
-        const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env, input: 'y\n' })
-        assert.equal(result.status, 1, result.stderr + result.stdout)
-        assert.ok(!existsSync(marker), `the board script did not run\n${result.stdout}`)
-        for (const file of setupFiles(home)) assert.ok(existsSync(file), file)
-      } finally { chmodSync(changed, target ? 0o600 : 0o700) }
-    }))
-  }
+  // A script or folder that a group or another account can write: the board script is not run, and nothing is removed.
+  const writableNotRun = (target, mode) => () => removeHome('setup-remove-2146-group-', async ({ home }) => {
+    const marker = join(home, 'ran.txt')
+    const preload = join(home, 'mark-run.cjs')
+    writeFileSync(preload, "const a = process.argv; if ((a[1] || '').endsWith('agent-board.mjs') && a.includes('stop')) { require('node:fs').writeFileSync(process.env.RAN_MARKER, 'ran'); process.exit(0) }\n")
+    const changed = join(home, '.agent-board', target)
+    chmodSync(changed, mode)
+    try {
+      const env = { ...makeEnv(home), ...TTY, RAN_MARKER: marker, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
+      const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env, input: 'y\n' })
+      assert.equal(result.status, 1, result.stderr + result.stdout)
+      assert.ok(!existsSync(marker), `the board script did not run\n${result.stdout}`)
+      for (const file of setupFiles(home)) assert.ok(existsSync(file), file)
+    } finally { chmodSync(changed, target ? 0o600 : 0o700) }
+  })
+  test('terminal remove runs no board script that others can write', { skip: process.platform === 'win32' && 'POSIX modes' }, writableNotRun('agent-board.mjs', 0o666))
+  test('terminal remove runs no board script in a data folder its group can write', { skip: process.platform === 'win32' && 'POSIX modes' }, writableNotRun('', 0o770))
 
   test('terminal remove leaves the board running when another agent stays', () => removeHome('setup-remove-2146-one-', async ({ home }) => {
     const env = { ...makeEnv(home), ...TTY }
