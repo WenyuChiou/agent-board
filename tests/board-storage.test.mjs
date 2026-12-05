@@ -66,12 +66,27 @@ test('the terminal board names doctor --fix for a busy lock', () => fixture(({ p
   // A stuck lock, as tests/lock-banner.test.mjs makes one: a dead owner older than the stale time, behind a recovery gate
   // a dead owner holds (a live writer's lock shows no banner).
   const lock = `${paths.board}.agent-board-lock`
-  const dead = JSON.stringify({ version: 1, pid: 2 ** 31 - 1, token: 'a'.repeat(32) })
+  const deadPid = 2 ** 31 - 1
+  const dead = JSON.stringify({ version: 1, pid: deadPid, token: 'a'.repeat(32) })
   writeFileSync(lock, dead)
   // The CLI child measures lock age against the clock frozen by play().
   utimesSync(lock, new Date(NOW), new Date(NOW - 60_000))
   writeFileSync(`${lock}.recover`, dead)
-  const result = play('q')
+  // Each draw can try saving the journal. Let the real lock loop spend its budget
+  // on a virtual clock, and give the synthetic owner a deterministic dead-PID result.
+  const result = play('q', `
+const kill = process.kill
+process.kill = (pid, signal) => {
+  if (pid === ${deadPid} && signal === 0) throw Object.assign(new Error('synthetic dead lock owner'), { code: 'ESRCH' })
+  return kill(pid, signal)
+}
+const { performance } = require('node:perf_hooks')
+const now = performance.now.bind(performance)
+let waited = 0
+Object.defineProperty(performance, 'now', { value: () => now() + waited })
+Atomics.wait = (_array, _index, _value, ms) => { waited += ms; return 'timed-out' }
+`)
+  assert.equal(result.error, undefined)
   assert.equal(result.status, 0, result.stderr)
   assert.match(result.stdout, /Saving is blocked by a lock that a crash left behind\. Run agent-board doctor --fix\./)
   assert.doesNotMatch(result.stdout, /their history was not saved/)
