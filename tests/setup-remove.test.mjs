@@ -498,18 +498,19 @@ describe('setup --remove', { concurrency: 4 }, () => {
     } finally { await stopBoard(home, makeEnv(home)) }
   }))
 
-  test('terminal remove still removes when the board cannot be stopped, and its last line gives the stop command', () => removeHome('setup-remove-2146-stuck-', async ({ home }) => {
+  test('terminal remove removes nothing when the board cannot be stopped, and says to stop it and run remove again', () => removeHome('setup-remove-2146-stuck-', async ({ home }) => {
     const preload = join(home, 'stuck-stop.cjs')
     writeFileSync(preload, "const a = process.argv; if ((a[1] || '').endsWith('agent-board.mjs') && a.includes('stop')) process.exit(1)\n")
     const env = { ...makeEnv(home), ...TTY, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
     const read = keptBytes(home)
     const before = read()
     const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env, input: 'y\n' })
-    assert.equal(result.status, 0, result.stderr + result.stdout)
+    assert.equal(result.status, 1, result.stderr + result.stdout)
     const [, after] = splitAt(result.stdout)
-    assert.ok(after.length <= 3, result.stdout)
-    assert.match(after.at(-1), /The board could not be stopped\. Run: npx @wenyuchiou\/agent-board stop$/, result.stdout)
-    for (const file of setupFiles(home)) assert.ok(!existsSync(file), file)
+    assert.equal(after.length, 1, result.stdout)
+    assert.match(after[0], /^The board could not be stopped, so nothing was removed\. Stop it with npx @wenyuchiou\/agent-board stop, then run remove again\.$/, result.stdout)
+    // The stop command it names still runs: the board script it needs is kept.
+    for (const file of setupFiles(home)) assert.ok(existsSync(file), file)
     assert.deepEqual(read(), before)
   }))
 
@@ -564,6 +565,25 @@ describe('setup --remove', { concurrency: 4 }, () => {
     assert.match(after.join('\n'), /^Retry .*--agent cursor .*--apply$/m, result.stdout)
     assert.ok(readFileSync(hooks, 'utf8').includes('"timeout": 4') && existsSync(join(home, '.agent-board', 'install-cursor.json')), result.stdout)
   }))
+
+  test('terminal remove takes only the agents its question named when another setup adds one while it waits', () => removeHome('setup-remove-2146-scope-', async ({ home }) => {
+    const preload = join(home, 'install-at-question.cjs')
+    writeFileSync(preload, [
+      "const fs = require('node:fs'); const { execFileSync } = require('node:child_process'); const { syncBuiltinESMExports } = require('node:module')",
+      "const a = process.argv; if ((a[1] || '').endsWith('setup-agent.mjs') && !a.includes('--apply')) {",
+      "  const read = fs.readSync; let isDone = false",
+      "  fs.readSync = (fd, ...rest) => { if (fd === 0 && !isDone) { isDone = true; execFileSync(process.execPath, [a[1], '--home', process.env.INSTALL_HOME, '--lang', 'en', '--agent', 'cursor', '--apply'], { env: { ...process.env, NODE_OPTIONS: '' }, stdio: 'ignore' }) } return read(fd, ...rest) }",
+      "  syncBuiltinESMExports()",
+      "}",
+    ].join('\n'))
+    const env = { ...makeEnv(home), ...TTY, INSTALL_HOME: home, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
+    const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env, input: 'y\n' })
+    assert.equal(result.status, 0, result.stderr + result.stdout)
+    const [preview, after] = splitAt(result.stdout)
+    assert.match(preview.join('\n'), /from: Codex\.$/m, result.stdout)
+    assert.match(after.join('\n'), /^Removed from: Codex\./m, result.stdout)
+    assert.ok(existsSync(join(home, '.agent-board', 'install-cursor.json')) && existsSync(join(home, '.agent-board', 'agent-board.mjs')), `Cursor's new setup stays\n${result.stdout}`)
+  }, {}, 'codex'))
 
   test('zh-TW and zh-CN terminal remove keep the English line counts', () => removeHome('setup-remove-2146-lang-', async ({ home }) => {
     const env = { ...makeEnv(home), ...TTY }
