@@ -1046,8 +1046,13 @@ export const cutNotes = (model: ServeModel): Record<string, string> => {
 }
 
 // One item of the model by its key, whole, for /api/item: null when no item has that key.
-export const itemOf = (model: ServeModel, key: string): Record<string, unknown> | null =>
-  modelItems(model).find(one => one.key === key) ?? null
+// One item whole, with its notes' fingerprint as the list would send it now, so the page can tell notes that changed since
+// its list from the ones its fingerprint names (#2143).
+export const itemOf = (model: ServeModel, key: string): Record<string, unknown> | null => {
+  const item = modelItems(model).find(one => one.key === key)
+  if (!item) return null
+  return typeof item.context === 'string' && item.context ? { ...item, contextFp: textFp(item.context) } : item
+}
 
 // `asked`: with a reply, the question the page showed it under ('' for none). `fp`: the line's
 // fingerprint as the page drew it; a tick, an archive and a reply need it, hide and unhide do not.
@@ -1269,7 +1274,7 @@ const PAGE_WORDS = [
   'approvalHead', 'approvalAllow', 'approvalDeny', 'approvalDenyWhy', 'approvalReasonPlaceholder', 'approvalSendDeny', 'approvalSubagent', 'settingsApprovals', 'approvalSwitchFailed',
   'pgReady', 'pgUnreadableReply', 'pgUnknownAge', 'pgCopyChoice', 'pgSendChoice', 'pgPasteIn', 'pgSentTo', 'pgCopyAgain', 'pgCancel',
   'showAllQuestions', 'pgCopyFailed', 'pgOffline', 'pgNotSeen', 'pgNoOthers', 'pgNoOthersFor', 'clearFilters', 'pgStateOpen', 'pgWorkingHint', 'pgPasteLater', 'serveRetry', 'serveCopyMessage', 'serveSendBusy', 'pgNoQuestions', 'pgNoQuestionsElsewhere', 'pgOthers', 'pgStopped', 'pgDoneWeek', 'pgChipEmpty', 'pgStartIn', 'pgStartAny', 'pgConnect', 'pgConnected', 'pgTipNeeds', 'pgTipNeedsOne', 'pgTipWorking', 'pgTipOpen', 'pgTipOpenOne', 'pgTipCantRead', 'pgSideFold', 'pgSideOpen', 'sideClose', 'pgDetailRail',
-  'pgSearchPlaceholder', 'pgSearchLabel', 'pgFilterBar', 'pgFilterAgent', 'pgFilterProject', 'pgFilterInterface', 'pgInterfaceCli', 'pgInterfaceApp', 'pgFilterClear', 'pgSearchEmpty', 'groupWaitOthersCount', 'groupMore',
+  'pgSearchPlaceholder', 'pgSearchLabel', 'pgFilterBar', 'pgFilterAgent', 'pgFilterProject', 'pgFilterInterface', 'pgInterfaceCli', 'pgInterfaceApp', 'pgFilterClear', 'pgSearchEmpty', 'pgSearchNotesFailed', 'groupWaitOthersCount', 'groupMore',
 ] as const satisfies ReadonlyArray<keyof Strings>
 
 export const pageWords = (s: Strings): Record<string, string> => ({
@@ -1589,6 +1594,8 @@ ${ICON_CSS}
 .shell[data-empty="1"] :is(.s-views,.s-projects,.s-search,.f-bar,.pulse-bar,.hud-filter-btn){display:none}
 .hud-filter-btn{margin-left:auto}
 .hud-filter-btn[data-active="1"],.hud-filter-btn[aria-expanded="true"]{background:var(--current);color:var(--ink)}
+.s-search-retry{align-self:flex-start;padding:0 var(--s2);border:0;background:none;color:var(--muted);font:inherit;font-size:var(--text-xs);text-align:left;text-decoration:underline;cursor:pointer}
+.s-search-retry[hidden]{display:none}
 .s-search{position:relative;display:flex;align-items:center;gap:var(--s2);min-height:var(--hit);padding:0 var(--s2);border:1px solid var(--line-strong);border-radius:var(--radius-m);background:var(--inset)}
 .s-search:focus-within{border-color:var(--ink);outline:2px solid var(--ink);outline-offset:-1px}
 .s-search svg.i{flex:none;width:16px;height:16px;color:var(--muted)}
@@ -1823,6 +1830,7 @@ ${settingsCss}
 <button type="button" class="s-item drawer-close" id="drawer-close" data-local><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg><span class="s-txt">${esc(s.sideClose)}</span></button>
 <div class="s-brand"><span class="b-logo">${boardLogo(esc(s.serveLiveHint))}</span><span class="b-icon">${boardIcon(28, esc(s.serveLiveHint))}</span><button type="button" class="s-toggle" id="side-toggle" data-local aria-expanded="true" aria-label="${esc(s.pgSideFold)}" title="${esc(s.pgSideFold)}"><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M6.5 2.5v11"/></svg></button></div>
 <div class="s-search" id="side-search-wrap"><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 14 14"/></svg><input type="search" id="side-search" autocomplete="off" spellcheck="false" placeholder="${esc(s.pgSearchPlaceholder)}" aria-label="${esc(s.pgSearchLabel)}"><kbd class="s-search-key" aria-hidden="true">/</kbd></div>
+<button type="button" class="s-search-retry" id="side-search-retry" hidden>${esc(s.pgSearchNotesFailed)}</button>
 <nav class="s-group s-views" id="side-views" aria-label="${esc(s.pgViews)}">${sideView('needs', s.pgNeeds, true)}${sideView('working', s.pgViewWorking, true)}${sideView('all', s.pgViewAll, false)}</nav>
 <div class="s-group s-agents" id="side-agent-group" role="group" aria-labelledby="side-agents-label" hidden><p class="s-label" id="side-agents-label">${esc(s.pgAgents)}</p><div class="s-group" id="side-agents"></div></div>
 <div class="s-group s-projects" id="side-project-group" role="group" aria-labelledby="side-projects-label" hidden><p class="s-label" id="side-projects-label">${esc(s.pgProjects)}</p><div class="s-group" id="side-projects"></div></div>
@@ -2732,6 +2740,9 @@ const PAGE_SCRIPT = String.raw`
     var pending = call('/api/item?key=' + encodeURIComponent(item.key), undefined, undefined, false, true).then(function (data) {
       var text = data && data.ok && data.item && typeof data.item.context === 'string' ? data.item.context : '';
       if (!text) throw new Error('no notes');
+      // Notes that changed since the list are this item's now, but not the ones its fingerprint names: they fill this
+      // box and are not kept, so another item with the old notes asks for its own.
+      if (data.item.contextFp !== fp) { if (contexts[fp] && contexts[fp].pending === pending) delete contexts[fp]; return text; }
       contexts[fp] = { text: text };
       contextsLoaded += 1;
       return text;
@@ -2772,6 +2783,13 @@ const PAGE_SCRIPT = String.raw`
   var contextsLoaded = 0;
   var contextsDrawn = 0;
   var searchLoad = null;
+  // A search whose notes did not come says so under the search box, with a press that asks again.
+  var searchFailed = false;
+  function showSearchFailed(isFailed) {
+    searchFailed = isFailed;
+    var node = document.getElementById('side-search-retry');
+    if (node) node.hidden = !(isFailed && pg.query.trim());
+  }
   function drawForSearch() {
     if (isHeld()) { searchStale = true; return; }
     if (pg.model) keepCopyFocus(function () { draw(pg.model); });
@@ -2779,6 +2797,7 @@ const PAGE_SCRIPT = String.raw`
   function searchTyped() {
     if (pg.query.trim() && contextsDrawn !== contextsLoaded) drawForSearch();
     else layout();
+    showSearchFailed(searchFailed);
     loadSearchContexts();
   }
   function loadSearchContexts() {
@@ -2788,9 +2807,12 @@ const PAGE_SCRIPT = String.raw`
       return one && !one.context && one.isContextCut && one.contextFp && !(contexts[one.contextFp] && contexts[one.contextFp].text);
     });
     if (!isMissing) return;
+    var failed = function () { searchLoad = null; showSearchFailed(true); };
     searchLoad = call('/api/item?notes=cut', undefined, undefined, false, true).then(function (data) {
+      if (!data || !data.ok || !data.notes || typeof data.notes !== 'object') { failed(); return; }
       searchLoad = null;
-      var notes = data && data.ok && data.notes || {};
+      showSearchFailed(false);
+      var notes = data.notes;
       var count = 0;
       Object.keys(notes).forEach(function (fp) {
         if (typeof notes[fp] !== 'string' || contexts[fp] && contexts[fp].text) return;
@@ -2798,7 +2820,7 @@ const PAGE_SCRIPT = String.raw`
         count += 1;
       });
       if (count) { contextsLoaded += 1; drawForSearch(); }
-    }, function () { searchLoad = null; });
+    }, failed);
   }
   function agentMark(agent, label) {
     var first = String(agent || '').toLowerCase().split(/\s+/)[0];
@@ -5606,6 +5628,10 @@ const PAGE_SCRIPT = String.raw`
     importBlock(text, true);
   });
   var sideSearchInput = document.getElementById('side-search');
+  var sideSearchRetry = document.getElementById('side-search-retry');
+  if (sideSearchRetry && typeof sideSearchRetry.addEventListener === 'function') {
+    sideSearchRetry.addEventListener('click', function () { showSearchFailed(false); loadSearchContexts(); });
+  }
   if (sideSearchInput && typeof sideSearchInput.addEventListener === 'function') {
     sideSearchInput.addEventListener('input', function () {
       pg.query = sideSearchInput.value || '';
@@ -5619,6 +5645,7 @@ const PAGE_SCRIPT = String.raw`
         sideSearchInput.value = '';
         pg.query = '';
         layout();
+        showSearchFailed(searchFailed);
       } else {
         sideSearchInput.blur();
       }

@@ -16243,6 +16243,7 @@ const cutNotesPage = async () => {
   const asked = async request => {
     const how = answers.shift() ?? 'board'
     if (how === 'refuse') return { ok: false, json: async () => ({}) }
+    if (how === 'lose') throw new Error('Synthetic lost connection')
     const answer = await board.call('GET', request.path)
     if (how !== 'board') await how
     return { ok: answer.status < 400, json: async () => answer.json() }
@@ -16352,6 +16353,67 @@ test('a second box of the same notes, drawn before the first one loaded them, op
     await dom.settle()
     assert.equal(wholeOf(boxes[1]), context)
     assert.equal(asked().length, 1)
+  } finally { await board.close() }
+})
+
+test('a search whose notes are refused, or whose connection is lost, says so under the search box, and its press asks again (#2143)', async () => {
+  const { board, dom, answers, items } = await cutNotesPage()
+  try {
+    const retry = dom.node('side-search-retry')
+    assert.equal(retry.hidden, true)
+    answers.push('refuse')
+    const search = dom.node('side-search')
+    search.value = 'quokka'
+    search.events.input()
+    await dom.settle()
+    assert.equal(items().length, 1)
+    assert.equal(retry.hidden, false)
+    assert.ok(!shownWords(dom.node('board')).includes('Review the plan'))
+    answers.push('lose')
+    retry.events.click()
+    await dom.settle()
+    assert.equal(items().length, 2)
+    assert.equal(retry.hidden, false)
+    retry.events.click()
+    await dom.settle()
+    assert.equal(items().length, 3)
+    assert.equal(retry.hidden, true)
+    const shown = shownWords(dom.node('board'))
+    assert.ok(shown.includes('Review the plan') && !shown.includes('Other synthetic work'), shown)
+  } finally { await board.close() }
+})
+
+test('notes that changed since the list fill the box that asked, and another item with the old notes asks for its own (#2143)', async () => {
+  const context = `${'Background for the synthetic twins '.repeat(8).trim()} narwhal-index ${'and more synthetic words '.repeat(4).trim()}`
+  const changed = `${'Changed background for the synthetic twin '.repeat(8).trim()} pelican-index`
+  const blocks = notes => [
+    groupedBlock('47700951', 'codex', 'working', 'clip-repo', 'First twin', [`> Context: ${notes}`, '- [~] Read the synthetic plan']),
+    groupedBlock('47700952', 'codex', 'working', 'clip-repo', 'Second twin', [`> Context: ${context}`, '- [~] Read the synthetic plan']),
+  ].join('\n')
+  const { board, model, html } = await groupedPage(blocks(context))
+  try {
+    const rows = model.groups.flatMap(group => group.rows).filter(one => one.title.endsWith(' twin'))
+    assert.ok(rows.length === 2 && rows.every(one => one.isContextCut && one.contextFp === rows[0].contextFp), JSON.stringify(rows.map(one => one.contextFp)))
+    const dom = await pageDom(html, model, { post: async request => {
+      const answer = await board.call('GET', request.path)
+      return { ok: answer.status < 400, json: async () => answer.json() }
+    } })
+    openBoardView(dom, 'all')
+    const boxes = clipsOf(dom).filter(node => node.childNodes[0].childNodes.some(child => child.className === 'short' && child.textContent === rows[0].contextLine))
+    assert.equal(boxes.length, 2)
+    const wholeOf = clip => clip.childNodes[0].childNodes.find(child => child.className === 'whole').textContent
+    // The first twin's notes change before the page hears of it.
+    writeFileSync(board.path, blocks(changed))
+    const first = boxes.find(box => box.getAttribute?.('data-k')?.includes('First twin')) ?? boxes[0]
+    const second = boxes.find(box => box !== first)
+    first.open = true
+    first.events.toggle()
+    await dom.settle()
+    second.open = true
+    second.events.toggle()
+    await dom.settle()
+    assert.deepEqual([wholeOf(first), wholeOf(second)].sort(), [changed, context].sort())
+    assert.equal(dom.requests.filter(request => request.path.startsWith('/api/item')).length, 2)
   } finally { await board.close() }
 })
 
