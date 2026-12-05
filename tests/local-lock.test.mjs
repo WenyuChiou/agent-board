@@ -247,17 +247,28 @@ test('a killed native holder is recovered only after the stale bound', async () 
   assert.equal(existsSync(lock), false)
 }))
 
-// #2251: the question-file lock asks for staleMs 0, so only the owner check keeps a live owner's lock.
-test('with no stale bound a live owner keeps its lock and an exited owner loses it at once (#2251)', async () => fixture(async ({ lock }) => {
-  const live = JSON.stringify({ version: 1, pid: process.pid, started: Math.round(performance.timeOrigin), token: 'b'.repeat(32) })
-  writeFileSync(lock, live)
-  utimesSync(lock, new Date(0), new Date(0))
-  assert.throws(() => withLocalLock(lock, () => assert.fail('mutation ran'), { waitMs: 50, staleMs: 0 }), /LOCK_BUSY/)
-  assert.equal(readFileSync(lock, 'utf8'), live)
-  unlinkSync(lock)
-  writeFileSync(lock, JSON.stringify({ version: 1, pid: exitedPid(), started: Date.now(), token: 'c'.repeat(32) }))
+// #2251: the question-file lock asks for reclaimGone. Only a complete record whose pid no longer runs skips the age rule.
+test('reclaimGone takes back at once only a young lock whose complete record names an exited process (#2251)', async () => fixture(async ({ lock }) => {
+  const young = (text, ageMs) => {
+    writeFileSync(lock, text)
+    const at = new Date(Date.now() - ageMs)
+    utimesSync(lock, at, at)
+    return text
+  }
+  const kept = (record, bounds) => {
+    assert.throws(() => withLocalLock(lock, () => assert.fail('mutation ran'), { waitMs: 50, ...bounds }), /LOCK_BUSY/)
+    assert.equal(readFileSync(lock, 'utf8'), record)
+    unlinkSync(lock)
+  }
+  const exited = () => JSON.stringify({ version: 1, pid: exitedPid(), started: Date.now(), token: 'c'.repeat(32) })
+  // A writer paused between creating the lock and writing its record, for longer than the five-second floor.
+  kept(young('', 6000), { reclaimGone: true })
+  // A running owner, and the default rule for an exited one.
+  kept(young(JSON.stringify({ version: 1, pid: process.pid, started: Math.round(performance.timeOrigin), token: 'b'.repeat(32) }), 6000), { reclaimGone: true })
+  kept(young(exited(), 1000), {})
+  young(exited(), 1000)
   let called = false
-  withLocalLock(lock, () => { called = true }, { waitMs: 50, staleMs: 0 })
+  withLocalLock(lock, () => { called = true }, { waitMs: 50, reclaimGone: true })
   assert.equal(called, true)
   assert.equal(existsSync(lock), false)
 }))

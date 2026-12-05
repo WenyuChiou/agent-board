@@ -375,7 +375,8 @@ test('a restarted page writes its missing capture at once when the page that hel
     const reply = await server.call('GET', '/api/board')
     assert.equal(reply.status, 200, reply.body)
     const deadline = Date.now() + 5_000
-    while (Date.now() < deadline && !existsSync(capture)) await new Promise(done => setTimeout(done, 25))
+    // The capture lands by rename and the lock goes when the write ends: wait for both.
+    while (Date.now() < deadline && (!existsSync(capture) || existsSync(lock))) await new Promise(done => setTimeout(done, 25))
     assert.equal(existsSync(capture) ? readFileSync(capture, 'utf8') : null, text, 'the capture lands well inside the old 30 s')
     assert.equal(existsSync(lock), false, 'the exited owner\'s lock is gone')
   } finally {
