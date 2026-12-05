@@ -16248,6 +16248,7 @@ const cutNotesPage = async () => {
     return { ok: answer.status < 400, json: async () => answer.json() }
   }
   const dom = await pageDom(html, model, { post: asked })
+  openBoardView(dom, 'all')
   const clipOf = () => clipsOf(dom).find(node => node.childNodes[0].childNodes.some(child => child.className === 'short' && child.textContent === row.contextLine))
   const wholeOf = clip => clip.childNodes[0].childNodes.find(child => child.className === 'whole').textContent
   const items = () => dom.requests.filter(request => request.path.startsWith('/api/item'))
@@ -16308,18 +16309,16 @@ test('a search finds a word past the line the list sends of a task\'s notes (#21
 })
 
 test('a search\'s notes that load under a held press draw the board only once the press ends (#2143)', async () => {
-  const { board, dom } = await cutNotesPage()
+  const { board, dom, items } = await cutNotesPage()
   try {
-    const rowOf = () => pressWalk(dom.node('board')).find(node => node.tag === 'li' && String(node.getAttribute?.('data-k') ?? '').includes('Other synthetic work'))
-    assert.ok(rowOf())
-    const held = rowOf()
     dom.pointer('pointerdown', { pointerId: 1 })
     const search = dom.node('side-search')
     search.value = 'quokka'
     search.events.input()
     await dom.settle()
-    // The notes are in, but the row under the press is still the one drawn.
-    assert.equal(rowOf(), held)
+    // The notes are in, but while the press holds, the board drawn before they came stays: the word past the line finds nothing yet.
+    assert.equal(items().length, 1)
+    assert.ok(!shownWords(dom.node('board')).includes('Review the plan'), shownWords(dom.node('board')))
     dom.pointer('pointermove', { pointerId: 1, buttons: 0 })
     await dom.settle()
     const shown = shownWords(dom.node('board'))
