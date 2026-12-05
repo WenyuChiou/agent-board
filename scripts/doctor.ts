@@ -1,0 +1,236 @@
+import { basename, dirname, join } from 'node:path'
+import { setupAgents, retiredAgents } from './setup-discovery.mjs'
+import { isSharedLockStuck, LOCAL_LOCK_STALE_MS, lockOwnerOf } from '../hooks/lock-state'
+import { settingsPath, sharedLock } from '../hooks/history'
+import { progressTail, readable } from '../hooks/parse'
+import { isTornLedger, questionsPath } from '../hooks/questions'
+import { answeredPath } from '../hooks/view'
+import type { Strings } from '../hooks/i18n'
+
+type Check = { check: string; status: 'ok' | 'finding' | 'unavailable' | 'not-checked'; code?: string; detail?: string; breaks?: string; fix?: string } & Record<string, unknown>
+type Versions = { script: string; launcher?: string }
+type ReadTrust = (deadline: number) => Promise<boolean | 'unknown'>
+type Setup = { installed: boolean | null; hermesTrust?: boolean | 'unknown' }
+export type Context = {
+  home: string; data: string; progress: string; claude: string; now: number; words: Strings
+  fs: { read: (file: string) => string | null; mtime: (file: string) => number | null; list: (dir: string) => string[] }
+  owner: (pid: number) => 'alive' | 'dead' | 'unknown'
+  connected: () => string[]
+  setup: (agent: string, connector: boolean) => Promise<Setup>
+  trust: ReadTrust
+  trustMs?: number
+  server: () => Promise<{ state: 'absent' | 'gone' | 'running' | 'unknown'; version?: string }>
+  versions: Versions
+}
+export type RepairCode = 'LOCK_STUCK' | 'RECOVERY_GATE_STUCK' | 'SETTINGS_LOCK_STALE' | 'TEMP_LEFTOVER'
+export type RepairTarget = { code: RepairCode; file: string }
+const agents = [...setupAgents, ...retiredAgents, 'claude']
+const versionOf = (value: unknown): string | undefined => typeof value === 'string' && /^\d{1,4}\.\d{1,4}\.\d{1,4}$/.test(value) ? value : undefined
+const versionNumber = (version: string): number => version.split('.').reduce((sum, part) => sum * 10_000 + Number(part), 0)
+const json = (text: string): unknown => JSON.parse(text.replace(/^\uFEFF/, ''))
+const object = (value: unknown): Record<string, unknown> | undefined => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
+const toTime = (value: string): string | undefined => Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : undefined
+const hookLine = /^(\S+) ([a-z][a-z-]*) (?:[A-Za-z][\w-]* )??((?:HOOK_|REPORTER_|GROK_|PENDING_DROPPED_|INPUT_)[A-Z_]{1,32}|INCOMPLETE_INPUT|CLEANUP_FAILED|UNSUPPORTED_AGENT|BOARD_OLDER|ACK_CLAIM_UNSAVED)(?: ([A-Z][A-Z0-9_]{0,63}))?$/
+const hookWindowMs = 24 * 60 * 60 * 1000
+const reportSaveCodes = new Set(['LOCK_BUSY', 'LOCK_OWNERSHIP_LOST'])
+const progressName = '<board>/progress.md'
+const claudeRunFix = '0.26.0'
+const trustTimeoutMs = 1_500
+
+const readTrust = async (trust: ReadTrust, trustMs = trustTimeoutMs): Promise<boolean | 'unknown' | 'unavailable'> => {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = performance.now() + trustMs
+  try {
+    return await Promise.race([
+      new Promise<'unavailable'>(resolve => { timer = setTimeout(resolve, trustMs, 'unavailable') }),
+      trust(deadline),
+    ])
+  } catch { return 'unavailable' } finally { clearTimeout(timer) }
+}
+
+const age = (now: number, stamp: number): number => Math.max(0, Math.floor(now - stamp))
+export const lockState = (c: Pick<Context, 'fs' | 'now' | 'owner'>, file: string, isSettings = false) => {
+  const stamp = c.fs.mtime(file)
+  if (stamp === null) return { exists: false as const }
+  const text = c.fs.read(file)
+  if (text === null) return { exists: false as const }
+  // The settings writer records a PID and timestamp, while the shared lock holds JSON.
+  const pid = isSettings ? /^(\d+)(?:\s|$)/.exec(text)?.[1] : undefined
+  const record = lockOwnerOf(pid === undefined ? text : JSON.stringify({ pid: Number(pid) }))
+  const owner = record.pid === undefined ? 'unreadable' : c.owner(record.pid)
+  return { exists: true as const, readable: record.isReadable || pid !== undefined && record.pid !== undefined, owner, ageMs: age(c.now, stamp) }
+}
+
+export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Check[]> => {
+  const { fs, progress, now, words: { doctor: d } } = c
+  const checks: Check[] = []
+  const group = async (check: keyof typeof d.checks, run: (add: (data: Record<string, unknown>, problem?: readonly [string, string], code?: string, detail?: string) => void) => void | Promise<void>) => {
+    const add = (data: Record<string, unknown>, problem?: readonly [string, string], code?: string, detail?: string) => checks.push({
+      ...data, check, status: code === 'NOT_CHECKED' ? 'not-checked' : problem === undefined ? 'ok' : code === 'CHECK_UNAVAILABLE' ? 'unavailable' : 'finding',
+      ...(code === undefined ? {} : { code }), ...(detail === undefined ? {} : { detail }),
+      ...(problem === undefined ? {} : { breaks: problem[0], fix: problem[1] }),
+    })
+    const start = checks.length
+    try { await run(add) } catch { add({}, d.unavailable, 'CHECK_UNAVAILABLE') }
+    if (start === checks.length) add({})
+  }
+  const lock = sharedLock(progress)
+  const gate = `${lock}.recover`
+  await group('lock', add => {
+    const state = lockState(c, lock)
+    if (!state.exists) { add(state); return }
+    const detail = `${d.owners[state.owner]}, ${state.ageMs} ms`
+    if (state.owner === 'unknown') add(state, d.unavailable, 'CHECK_UNAVAILABLE', detail)
+    else if (isSharedLockStuck(state.owner, state.ageMs)) {
+      add(state, d.lock, 'LOCK_STUCK', detail)
+      targets?.push({ code: 'LOCK_STUCK', file: lock })
+    }
+    else add(state, undefined, undefined, detail)
+  })
+
+  const errors = new Map<string, { agent: string; code: string; count: number; lastAt: string; saveCode?: string }>()
+  const isRecent = (at: string): boolean => age(c.now, Date.parse(at)) <= hookWindowMs
+  let isLogRead = false
+  await group('hooks', add => {
+    const log = fs.read(join(c.home, '.agent-board', 'hook-errors.log')) ?? ''
+    isLogRead = true
+    for (const line of log.split(/\r?\n/)) {
+      const match = hookLine.exec(line)
+      if (!match?.[1] || !match[2] || !match[3] || !agents.includes(match[2]) && match[2] !== 'unknown') continue
+      const at = toTime(match[1])
+      if (at === undefined) continue
+      const saveCode = match[3] === 'REPORTER_FAILED' && reportSaveCodes.has(match[4] ?? '') ? match[4] : undefined
+      const code = match[3] + (match[4] ? ` ${match[4]}` : '')
+      const key = `${match[2]} ${code}`
+      const previous = errors.get(key)
+      errors.set(key, { agent: match[2], code, count: (previous?.count ?? 0) + 1, lastAt: previous && previous.lastAt > at ? previous.lastAt : at, saveCode })
+    }
+    for (const { agent, code, count, lastAt } of errors.values()) {
+      const recent = isRecent(lastAt)
+      add({ agent, count, lastAt }, recent ? d.hooks : undefined, code, `${recent ? '' : `${code} `}${agent} ×${count} (${lastAt})`)
+    }
+  })
+  await group('saves', add => {
+    if (!isLogRead) { add({}, d.unavailable, 'CHECK_UNAVAILABLE'); return }
+    for (const { agent, count, lastAt, saveCode } of errors.values()) if (saveCode !== undefined) {
+      const recent = isRecent(lastAt)
+      add({ agent, count, lastAt, file: progressName }, recent ? d.saves : undefined, saveCode, `${recent ? '' : `${saveCode} `}${progressName} (${agent} ×${count}, ${lastAt})`)
+    }
+  })
+
+  let progressText: string | null | undefined
+  const readProgress = () => progressText === undefined ? (progressText = fs.read(progress)) : progressText
+  // The server and Codex reads can wait independently within doctor's time budget.
+  const serverCheck = Promise.resolve().then(c.server).catch(() => ({ state: 'unknown' as const, version: undefined }))
+  let plugin: string | undefined
+  await group('setup', async add => {
+    const lastHookRun = d.lastHookRun
+    try {
+      const registry = fs.read(join(c.claude, 'plugins', 'installed_plugins.json'))
+      const entries = registry === null ? undefined : object(object(json(registry))?.plugins)?.['agent-board@agent-board']
+      const installs = Array.isArray(entries) ? entries : entries === undefined ? [] : [entries]
+      plugin = installs.map(entry => versionOf(object(entry)?.version)).filter((value): value is string => value !== undefined)
+        .sort((a, b) => versionNumber(b) - versionNumber(a))[0]
+      if (installs.length > 0) add({ agent: 'claude', lastHookRun }, undefined, 'NOT_CHECKED', `claude (${lastHookRun})`)
+    } catch { add({ agent: 'claude' }, d.unavailable, 'CHECK_UNAVAILABLE') }
+    let connected: string[] = []
+    try { connected = c.connected() } catch { add({}, d.unavailable, 'CHECK_UNAVAILABLE') }
+    for (const agent of [...setupAgents, ...retiredAgents]) {
+      try {
+        const text = fs.read(join(c.data, `install-${agent}.json`))
+        if (text === null && !connected.includes(agent)) continue
+        if (text !== null && object(object(json(text))?.files) === undefined) throw new Error()
+        const { installed, hermesTrust } = await c.setup(agent, text === null)
+        const trust = agent === 'codex' && installed ? await readTrust(c.trust, c.trustMs) : hermesTrust
+        const state = trust === true ? 'trusted' : trust === false ? 'untrusted' : trust === 'unavailable' ? 'unknown' : trust
+        const detail = `${agent} (${lastHookRun})${state === undefined ? '' : `, ${state === 'unknown' ? d.notChecked : d.owners[state]}`}`
+        const data = { agent, lastHookRun, installed, ...(state === undefined ? {} : { trust: state }) }
+        if (installed === false) add(data, d.setup, 'SETUP_INCOMPLETE', detail)
+        else if (trust === 'unavailable') add(data, d.unavailable, 'CHECK_UNAVAILABLE', detail)
+        else if (state === 'unknown' || installed === null) add(data, undefined, 'NOT_CHECKED', installed === null ? `${detail}, ${d.notChecked}` : detail)
+        else if (state === 'untrusted') add(data, agent === 'hermes' ? d.hermesTrust : d.trust, 'HOOKS_UNTRUSTED', detail)
+        else add(data, undefined, undefined, detail)
+      } catch {
+        add({ agent, lastHookRun, ...(agent === 'codex' ? { trust: 'unknown' } : {}) }, d.unavailable, 'CHECK_UNAVAILABLE', `${agent} (${d.notChecked})`)
+      }
+    }
+  })
+  await group('claude', add => {
+    if (plugin === undefined) { add({}, undefined, 'NOT_CHECKED', d.notChecked); return }
+    if (versionNumber(plugin) >= versionNumber(claudeRunFix)) return
+    const text = readProgress()
+    if (!text?.includes('origin=run')) return
+    const count = readable(text.split('\n')).filter(line => line !== null && /^\s*<!-- auto\s/.test(line) && /\bagent=claude\b/.test(line) && /\borigin=run\b/.test(line) && !/\bparent=/.test(line) && !/\bstate=(ended|done)\b/.test(line)).length
+    // Before the fix, the run marker can also come from a desktop record.
+    if (count > 0) add({ count, fixVersion: claudeRunFix }, d.claude, 'CLAUDE_RUN', `Claude ×${count} (#1879)`)
+  })
+
+  await group('crash', add => {
+    const sources = [[progress, progressName], [questionsPath(progress), '<board>/progress-questions.json'], [answeredPath(progress), '<board>/progress-answered.json']] as const
+    for (const [path, file] of sources) {
+      const text = path === progress ? readProgress() : fs.read(path)
+      if (text === null) continue
+      if (text.includes('\0')) add({ file }, d.torn, 'NUL_BYTES', file)
+      else if (path === progress ? progressTail(text) !== null : isTornLedger(text)) add({ file }, d.torn, 'TORN_FILE', file)
+    }
+    const dir = dirname(progress)
+    const prefix = basename(progress).replace(/\.md$/i, '')
+    const temps = [
+      ...fs.list(dir).filter(name => name.startsWith(`${prefix}.`) || name.startsWith(`${prefix}-`))
+        .filter(name => /\.(?:board-tmp$|tmp(?:$|-))/.test(name)).map(name => join(dir, name)),
+      ...fs.list(join(c.home, '.agent-board')).filter(name => /^hook-errors\.log\.\d+\.tmp$/.test(name)).map(name => join(c.home, '.agent-board', name)),
+      ...fs.list(join(dir, 'progress-inbox')).filter(name => name.endsWith('.tmp')).map(name => join(dir, 'progress-inbox', name)),
+    ]
+    const old = [...new Set(temps)].filter(file => {
+      if (basename(file).endsWith('.aside')) return false
+      const stamp = fs.mtime(file)
+      return stamp !== null && age(now, stamp) >= LOCAL_LOCK_STALE_MS
+    })
+    if (old.length > 0) {
+      add({ count: old.length }, d.temps, 'TEMP_LEFTOVER', `×${old.length}`)
+      for (const file of old) targets?.push({ code: 'TEMP_LEFTOVER', file })
+    }
+  })
+  await group('gate', add => {
+    const state = lockState(c, gate)
+    if (state.exists && (state.owner === 'dead' || state.owner === 'unreadable' && state.ageMs >= LOCAL_LOCK_STALE_MS)) {
+      add(state, d.gate, 'RECOVERY_GATE_STUCK')
+      targets?.push({ code: 'RECOVERY_GATE_STUCK', file: gate })
+    } else if (state.exists && state.owner === 'unknown') add(state, d.unavailable, 'CHECK_UNAVAILABLE')
+    else add(state, undefined, undefined, state.exists ? d.owners[state.owner] : undefined)
+  })
+  await group('settings', add => {
+    const file = `${settingsPath(progress)}.agent-board.lock`
+    const state = lockState(c, file, true)
+    if (state.exists && state.owner === 'unknown') add(state, d.unavailable, 'CHECK_UNAVAILABLE')
+    else if (state.exists && state.owner !== 'alive' && state.ageMs >= LOCAL_LOCK_STALE_MS) {
+      add(state, d.settings, 'SETTINGS_LOCK_STALE')
+      targets?.push({ code: 'SETTINGS_LOCK_STALE', file })
+    } else if (state.exists) add(state, undefined, undefined, d.owners[state.owner])
+  })
+  await group('versions', async add => {
+    const { state, version } = await serverCheck
+    const installed = versionOf(c.versions.script)
+    const server = versionOf(version)
+    const versions = { plugin: plugin ?? null, script: installed ?? null, launcher: versionOf(c.versions.launcher) ?? null, server: server ?? null }
+    const detail = (Object.keys(versions) as (keyof typeof versions)[]).map(name => `${d.versions[name]} ${versions[name] ?? '—'}`).join(', ')
+    if (state === 'gone') add(versions, d.address, 'STALE_ADDRESS', detail)
+    else if (state === 'unknown' || state === 'running' && server === undefined) add(versions, d.unavailable, 'CHECK_UNAVAILABLE', detail)
+    else if (server !== undefined && installed !== undefined && versionNumber(server) < versionNumber(installed)) add(versions, d.server, 'SERVER_OLDER', detail)
+    else add(versions, undefined, undefined, detail)
+  })
+  return checks
+}
+
+export const doctorOutput = (checks: Check[], s: Strings, isJson: boolean): { text: string; status: number } => {
+  const status = checks.some(check => check.status === 'unavailable') ? 2 : checks.some(check => check.status === 'finding') ? 1 : 0
+  const text = isJson ? JSON.stringify({ checks }) : Object.entries(s.doctor.checks).map(([key, label]) => {
+    const group = checks.filter(check => check.check === key)
+    const problems = group.filter(check => check.status === 'finding' || check.status === 'unavailable')
+    const details = group.filter(check => check.status === 'ok' || check.status === 'not-checked').map(check => check.detail).filter(Boolean).join(', ')
+    if (problems.length === 0) return `${group.some(check => check.status === 'not-checked') ? '' : 'OK '}${label}${details ? ` (${details})` : ''}`
+    const names = problems.map(check => `${check.code}${check.detail ? ` ${check.detail}` : ''}`).join(', ')
+    return `${label} ${names}${details ? ` (${details})` : ''} — ${[...new Set(problems.map(check => check.breaks))].join(', ')} — ${[...new Set(problems.map(check => check.fix))].join(', ')}`
+  }).join('\n')
+  return { text: `${text}\n`, status }
+}

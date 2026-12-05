@@ -3,7 +3,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, watch, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
-import { dirname, join, relative, resolve } from 'node:path'
+import { dirname, join, relative, resolve, sep } from 'node:path'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { fileURLToPath } from 'node:url'
@@ -284,10 +284,10 @@ test('the bare terminal launcher accepts Enter once for files, trust and the Cla
   const result = f.run(packed(f), [], terminalLauncher(f), '\n')
   success(result)
   assert.equal(result.stdout.split('Set these up? [Y/n]').length - 1, 1)
-  assert.match(result.stdout, /Codex files: done\./)
-  assert.match(result.stdout, /Approve the board's hooks in Codex: done\./)
-  assert.match(result.stdout, /Approve the board's hooks in Hermes Agent: done\./)
-  assert.match(result.stdout, /Claude Code plugin: done\./)
+  // What succeeded is on one line (#2146); the approvals have no line of their own, and the calls below show they ran.
+  const setUp = (result.stdout.match(/^Set up: (.*)\.$/m)?.[1] ?? '').split(', ')
+  for (const part of ['Codex', 'Hermes Agent', 'Claude Code plugin']) assert.ok(setUp.includes(part), result.stdout)
+  assert.doesNotMatch(result.stdout, /failed/)
   assert.equal(statSync(boardPath(f)).isFile(), true)
   assert.ok(readFileSync(join(f.env.HERMES_HOME, 'shell-hooks-allowlist.json'), 'utf8').includes('approvals'))
   assert.equal(commands.calls().filter(call => call.method === 'config/batchWrite').length, 1)
@@ -314,8 +314,8 @@ test('the bare terminal launcher finishes a Claude-only setup before its next se
   const result = f.run(packed(f), [], terminalLauncher(f), '\n')
   success(result)
   assert.equal(result.stdout.split('Set these up? [Y/n]').length - 1, 1)
-  assert.match(result.stdout, /Claude Code plugin: done\./)
-  assert.match(result.stdout, /Open a new session in Claude Code\.\r?\n\d\. Then type \/agent-board there\./)
+  assert.match(result.stdout, /^Set up: Claude Code plugin\.$/m)
+  assert.match(result.stdout, /Open a new session in Claude Code\.\r?\nThen type \/agent-board there\./)
   assert.deepEqual(commands.calls().filter(call => call.program === 'claude').map(call => call.args), [
     ['plugin', 'marketplace', 'add', 'WenyuChiou/agent-board'],
     ['plugin', 'install', 'agent-board@agent-board'],
@@ -493,6 +493,19 @@ test("the Claude plugin's copy of this exact build runs with no note", () => fix
   assert.equal(result.stderr, '')
 }))
 
+test('a released board with doctor support runs under a newer launcher', () => fixture(f => {
+  const pkg = packed(f)
+  save(join(pkg, 'package.json'), JSON.stringify({ ...manifest, version: '0.26.1' }))
+  const script = join(f.env.CLAUDE_CONFIG_DIR, 'agent-board.mjs')
+  const text = `globalThis.AGENT_BOARD = ${JSON.stringify({ path: join(dirname(script), 'progress.md'), lang: 'en' })}\n` +
+    "process.stdout.write(JSON.stringify({ doctor: process.argv.includes('--doctor'), launcher: process.env.AGENT_BOARD_PACKAGE_VERSION }))\n"
+  save(script, text)
+  save(join(pkg, 'hooks/released.ts'), `export const RELEASED = [{ version: '0.26.0', board: ['${bodyHash(text)}'] }]\n`)
+  const result = f.run(pkg, ['doctor', '--json'])
+  success(result)
+  assert.deepEqual(JSON.parse(result.stdout), { doctor: true, launcher: '0.26.1' })
+}))
+
 test('an older plugin copy is told to update the plugin, and an older independent install is told to preview setup', () => fixture(f => {
   const pkg = packed(f)
   const script = join(f.env.CLAUDE_CONFIG_DIR, 'agent-board.mjs')
@@ -503,6 +516,13 @@ test('an older plugin copy is told to update the plugin, and an older independen
   success(plugin)
   assert.equal(plugin.stderr, `agent-board ${manifest.version}: the board script at ${script} is from 0.0.1; the Claude Code plugin wrote it. To update it, update the agent-board plugin in Claude Code, then run /progress connect.\n`)
   assert.equal(plugin.stderr.includes('setup'), false)
+  const doctor = f.run(pkg, ['doctor', '--json', '--lang', 'zh-TW'])
+  assert.equal(doctor.status, 2, doctor.stderr)
+  assert.equal(doctor.stderr, '')
+  assert.deepEqual(JSON.parse(doctor.stdout), { checks: [{
+    check: 'script', status: 'unavailable', code: 'CHECK_UNAVAILABLE',
+    detail: '安裝的看板程式比這個套件舊', breaks: '無法執行診斷', fix: 'agent-board setup --update',
+  }] })
   const root = join(f.home, 'data dir')
   save(join(root, 'install-cursor.json'), '{}')
   save(join(root, 'install-codex.json'), '{}')
@@ -832,7 +852,7 @@ test('every board option is classified as a view or not, and the view list is pi
     '--json', '--days', '--project', '--keys', '--stale-ms', '--allow-resume', '--codex-send', '--no-codex-send', '--cross-project', '--cwd', '--home',
     '--chat', '--send', '--status', '--tidy', '--mcp', '--report', '--stop', '--help', '-h', '--version', '-v', '--stopped', '--unsent',
     '--agent-status', '--apply', '--awaits-ack', '--check-conflicts', '--remove', '--update', '--antigravity-sidecar', '--hooks-approved',
-    '--codex-doctor', '--codex-event', '--deliver-only', '--codex-remove', '--codex-report', '--codex-setup', '--codex-trust', '--codex-version', '--hermes-trust', '--plan-event',
+    '--codex-doctor', '--doctor', '--fix', '--codex-event', '--deliver-only', '--codex-remove', '--codex-report', '--codex-setup', '--codex-trust', '--codex-version', '--hermes-trust', '--plan-event',
     '--read-trust', '--recover-hooks', '--hook-recovery-parent', '--serve-child',
     '--agent', '--codex-bin', '--codex-dir', '--data-dir', '--deepseek-dir', '--event', '--grok-dir', '--hermes-dir', '--hook-deadline',
     '--hook-event', '--hook-started', '--id', '--legacy-connect-request', '--mailbox', '--messages-dir', '--nonce', '--older', '--openclaw-dir',
@@ -1273,13 +1293,24 @@ test('a Codex install whose record names no home, in a data folder outside this 
       const seen = join(f.box, 'started.txt')
       save(join(install.pkg, 'scripts/setup-agent.mjs'), ["import { writeFileSync } from 'node:fs'", `writeFileSync(${JSON.stringify(seen)}, 'started')`, ''].join('\n'))
       const result = openOlder(f, install, { CODEX_HOME: codex })
+      assert.equal(existsSync(seen), false, `no setup started\n${result.stderr}`)
       assertNotice(install, result)
       assert.ok(result.stderr.includes('setup --update --agent codex'), `the notice keeps this home's update command\n${result.stderr}`)
-      assert.equal(existsSync(seen), false, `no setup started\n${result.stderr}`)
       assert.equal(existsSync(join(f.home, '.agents')), false, 'nothing under this home')
     })
   }
 })
+
+test('a Cursor record whose config does not end in hooks.json keeps the notice, and no setup starts', () => fixture(f => {
+  const install = agedInstall(f, [{ agents: 'cursor' }])
+  const record = recordOf(install, 'cursor')
+  save(install.records.cursor, `${JSON.stringify({ ...record, config: join(f.home, '.cursor', 'other.json') }, null, 2)}\n`)
+  const seen = join(f.box, 'started.txt')
+  save(join(install.pkg, 'scripts/setup-agent.mjs'), ["import { writeFileSync } from 'node:fs'", `writeFileSync(${JSON.stringify(seen)}, 'started')`, ''].join('\n'))
+  const result = openOlder(f, install)
+  assert.equal(existsSync(seen), false, `no setup started\n${result.stderr}`)
+  assertNotice(install, result)
+}))
 
 test('with --chat, no launcher message prints a path outside this home, in any language', () => fixture(f => {
   const pkg = packed(f), data = emptyFolder(join(f.box, 'data outside')), released = join(pkg, 'hooks/released.ts')
@@ -1299,6 +1330,35 @@ test('with --chat, no launcher message prints a path outside this home, in any l
       assert.equal(result.stderr.includes(f.box), false, `${route} ${lang}: ${result.stderr}`)
     }
   }
+}))
+
+test('with --chat, an unknown command word that is a path outside this home is hidden, in any language', () => fixture(f => {
+  const pkg = packed(f)
+  const outside = join(f.box, 'outside-cmd')
+  const traversal = `${f.home}${sep}..${sep}outside-cmd`
+  const expected = { en: 'a folder outside this home', 'zh-TW': '此家目錄之外的資料夾', 'zh-CN': '此主目录之外的文件夹' }
+  for (const [lang, hidden] of Object.entries(expected)) {
+    for (const arg of [outside, traversal]) {
+      const result = f.run(pkg, [arg, '--chat', '--lang', lang])
+      assert.ifError(result.error)
+      assert.equal(result.status, 2, `${lang} (${arg}): ${result.stderr}`)
+      assert.equal(result.stdout, '')
+      assert.equal(result.stderr.includes(f.box), false, `${lang} (${arg}): ${result.stderr}`)
+      assert.equal(result.stderr.includes('outside-cmd'), false, `${lang} (${arg}): ${result.stderr}`)
+      assert.ok(result.stderr.includes(hidden), `${lang} (${arg}): ${result.stderr}`)
+    }
+  }
+  // A path inside this home is shortened to ~, a plain word stays as typed, and without --chat the path stays.
+  const inside = f.run(pkg, [join(f.home, 'inside-cmd'), '--chat', '--lang', 'en'])
+  assert.equal(inside.status, 2, inside.stderr)
+  assert.equal(inside.stderr.includes(f.home), false, inside.stderr)
+  assert.ok(inside.stderr.includes('~') && inside.stderr.includes('inside-cmd'), inside.stderr)
+  const plain = f.run(pkg, ['serve', '--chat', '--lang', 'en'])
+  assert.equal(plain.status, 2, plain.stderr)
+  assert.ok(plain.stderr.includes('unknown command "serve"'), plain.stderr)
+  const direct = f.run(pkg, [outside, '--lang', 'en'])
+  assert.equal(direct.status, 2, direct.stderr)
+  assert.ok(direct.stderr.includes(outside), direct.stderr)
 }))
 
 test('--json through an older script prints the notice on stderr and exits 1', () => fixture(f => {

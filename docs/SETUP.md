@@ -41,7 +41,8 @@ run. You can also select a known target with `--agent <name>`.
 `--agent all` previews all supported targets; it does not install the AI applications.
 
 Setup prints a short summary in the board's language (`--lang en`, `zh-TW` or `zh-CN`):
-one line per agent, in a preview with the files it would change under that line, followed by numbered next steps. The lines say what would change,
+one line per agent, in a preview with the files it would change under that line, followed by numbered next steps. In a
+terminal, the preview before the question is one line per agent and per approval; `--verbose` lists the files again. The lines say what would change,
 what changed, what is already set up, or which conflicting files caused an agent to be
 skipped. With `--apply`, agents without conflicts are still set up; the next steps give
 one `--agent <names>` command that retries every skipped agent after you fix its files.
@@ -113,6 +114,12 @@ The installed skill opens the interactive web board. Reopen with:
 ```sh
 node "$HOME/.agent-board/agent-board.mjs"
 ```
+
+In a terminal, `remove` (`npx @wenyuchiou/agent-board remove`) says in two lines what goes and that `progress.md`
+and its history stay, asks once (`Remove now? [y/N]`; Enter means no), and after a yes stops the board this data folder
+runs when the removal takes its script, removes the files, and says so in a line or two; `--verbose` lists each file
+first. The board is the one the install recorded, not one `CLAUDE_PROGRESS_FILE` names, and setup stops it with its own close request, the one `agent-board stop` sends; it runs no file from the data folder. If that board does not stop (it is sending a reply), or its address record cannot say which board runs (it does not read, is a link, or names another board while its process runs), nothing is removed, so its stop command still works: stop it, then remove again. A record whose process has ended counts as no board. The yes covers only the
+agents the question named. Without a terminal it previews, and `remove --apply` removes, as before.
 
 This direct path works only while its script is installed. If `remove --apply`
 removes it, use `npx @wenyuchiou/agent-board` instead: the package entry gives setup
@@ -243,7 +250,7 @@ files: the board script lands at `~/.agent-board/agent-board.mjs`, and no hook p
 npm's cache, so clearing that cache breaks nothing. `npm install -g @wenyuchiou/agent-board` gives a
 lasting `agent-board` command in place of `npx`.
 
-In a terminal, setup prints its preview and, when there is something to set up, asks once: `Set these up? [Y/n]` (`要設定這些嗎？[Y/n]` on a Traditional Chinese system, `要设置这些吗？[Y/n]` on a Simplified Chinese one; Enter means yes). A yes writes the files, approves the board's hooks in Codex and Hermes Agent for the agents it set up, and, when `claude` is on the PATH and the plugin is not installed, runs `claude plugin marketplace add WenyuChiou/agent-board` (left out when Claude Code already knows that marketplace) and `claude plugin install agent-board@agent-board`. Each part prints done, or failed with the command to run by hand, and a failed part does not stop the others. A no writes nothing. Without a terminal (piped input, `--json`, an agent's shell tool that is not a terminal) setup only previews. `setup --apply` writes the files only, in a terminal too, and lists the approval and plugin commands: only a yes typed at the question approves hooks or installs the plugin. On a first plain `agent-board` run with nothing set up, the launcher hands over to the same question and opens the board after a yes. OpenCode uses `/agent-board`; setup removes an unchanged old `/board` file and keeps one you edited. Gemini CLI is retired, so setup does not touch its `/board` file (see [Gemini CLI is retired](#gemini-cli-is-retired)).
+In a terminal, setup prints its preview and, when there is something to set up, asks once: `Set these up? [Y/n]` (`要設定這些嗎？[Y/n]` on a Traditional Chinese system, `要设置这些吗？[Y/n]` on a Simplified Chinese one; Enter means yes). A yes writes the files, approves the board's hooks in Codex and Hermes Agent for the agents it set up, and, when `claude` is on the PATH and the plugin is not installed, runs `claude plugin marketplace add WenyuChiou/agent-board` (left out when Claude Code already knows that marketplace) and `claude plugin install agent-board@agent-board`. A failed part prints its own line with the command to run by hand, and does not stop the others; the parts that succeeded share one line (`Set up: Codex, Cursor.`), followed by the one or two steps that open the board, with no heading. Setup does not ask about the Antigravity sidecar: `--antigravity-sidecar` writes it. A no writes nothing. Without a terminal (piped input, `--json`, an agent's shell tool that is not a terminal) setup only previews. `setup --apply` writes the files only, in a terminal too, and lists the approval and plugin commands: only a yes typed at the question approves hooks or installs the plugin. On a first plain `agent-board` run with nothing set up, the launcher hands over to the same question and opens the board after a yes. OpenCode uses `/agent-board`; setup removes an unchanged old `/board` file and keeps one you edited. Gemini CLI is retired, so setup does not touch its `/board` file (see [Gemini CLI is retired](#gemini-cli-is-retired)).
 
 A plain `agent-board` call opens the interactive local page on a desktop, from an agent or
 in a non-interactive call. An interactive terminal over SSH or without a display opens the

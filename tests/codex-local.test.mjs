@@ -13,6 +13,7 @@ import { formatWriter } from './e2e/lib/faults.mjs'
 import { neverShown } from './fixtures/never-shown.mjs'
 import { hookOrDeferred, turnOrDeferred } from './helpers/deferred-turn.mjs'
 import { bundleFromDir } from '../scripts/bundle-text.mjs'
+import { startOwn } from '../scripts/child-start.mjs'
 import { reporterPs1, reporterSh } from '../hooks/hook-reporters.ts'
 import { deliveryText } from '../hooks/messaging.ts'
 import { EN } from '../hooks/strings-en.ts'
@@ -5172,6 +5173,24 @@ test('a reporter error is logged and the previous block is kept', () => fixture(
   assert.deepEqual(readFileSync(f.progress), held)
 }))
 
+test('a report stopped by the lock names agent-board doctor', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const lock = `${f.progress}.agent-board-lock`
+  const record = JSON.stringify({ version: 1, pid: process.pid, token: 'a'.repeat(32) })
+  f.save(lock, record)
+  const report = { session_id: session, title: 'Synthetic report', state: 'working', steps: ['- [~] Synthetic step'] }
+  const direct = f.command(['--codex-report', '--lang', 'en'], report)
+  assert.equal(direct.status, 1, direct.stderr)
+  assert.match(direct.stderr, /\(LOCK_BUSY\); run agent-board doctor to find out why\./)
+  const worker = join(f.root, 'agent-board-hook.mjs')
+  const hooked = startOwn(worker, ['--hook-version', '1', '--codex-report', '--agent', 'codex'], {
+    env: f.env, input: JSON.stringify(report), encoding: 'utf8', windowsHide: true, timeout: 10000,
+  })
+  assert.equal(hooked.status, 1, hooked.stderr)
+  assert.match(hookLog(f), /codex REPORTER_FAILED LOCK_BUSY\r?\n/)
+  assert.equal(readFileSync(lock, 'utf8'), record)
+}))
+
 test('every host\'s generated hook carries a timeout at or above its minimum', () => fixture(f => {
   const cases = [
     ['codex', ['.codex', 'hooks.json'], 3, 10],
@@ -6406,7 +6425,9 @@ test('the Codex doctor and setup name the running daemon\'s version, and tell an
       assert.ok(!preview.stdout.includes(said), preview.stdout)
       const answered = setupAnswered(f, '--lang', 'en', '--agent', 'codex', '--codex-bin', executable)
       assert.equal(answered.status, 0, answered.stderr)
-      assert.ok(saysAfterYes(answered, said), answered.stdout)
+      // A current daemon is folded into the line that says what was set up (#2146); an old one keeps its own line.
+      if (daemon === '0.167.0') assert.ok(saysAfterYes(answered, said), answered.stdout)
+      else assert.ok(!answered.stdout.includes(said) && /^Set up: Codex\.$/m.test(answered.stdout), answered.stdout)
     } finally { for (const key of Object.keys(f.env)) delete f.env[key]; Object.assign(f.env, saved) }
   }
   // A daemon the probe cannot reach may still be an old one, so an updated program is not called current outright (codex_915).
@@ -17519,7 +17540,7 @@ test('two Antigravity sessions with the same summary title show distinct start t
   const { serveModel, servePage } = await importTs('../hooks/serve.ts')
   const { STRINGS } = await importTs('../hooks/strings.ts')
   const { LANGS } = await importTs('../hooks/i18n.ts')
-  const { pageDom } = await import('./e2e/lib/surfaces.mjs')
+  const { openBoardView, pageDom } = await import('./e2e/lib/surfaces.mjs')
 
   // When only a single session uses that title (even appearing in both working and open),
   // collapsed rows do not surface its secondary Started context unnecessarily.
@@ -17530,6 +17551,7 @@ test('two Antigravity sessions with the same summary title show distinct start t
   assert.ok(singleScreen.includes('Shared Summary Title'))
   assert.ok(!singleScreen.includes(r1.context))
   const singleDom = await pageDom(servePage(STRINGS.en, 'synthetic-nonce'), serveModel(singleView, [], STRINGS.en, new Set(), false, undefined, false, webGroup))
+  openBoardView(singleDom, 'working')
   const singleVisible = singleDom.visible()
   assert.ok(singleVisible.includes('Shared Summary Title'))
   assert.ok(!singleVisible.includes(r1.context))
@@ -17551,6 +17573,7 @@ test('two Antigravity sessions with the same summary title show distinct start t
       assert.deepEqual(neverShown(drawn), [], lang)
     }
     const dom = await pageDom(servePage(s, 'synthetic-nonce'), serveModel(view, [], s, new Set(), false, undefined, false, webGroup))
+    openBoardView(dom, 'working')
     const visible = dom.visible()
     assert.ok(visible.includes(r1.context), `${lang}: first context visible on web`)
     assert.ok(visible.includes(r2.context), `${lang}: second context visible on web`)
@@ -17794,7 +17817,7 @@ test('asking Antigravity row and working twin with the same title show start tim
   const { boardScreen, emptyBoardState } = await importTs('../hooks/board.ts')
   const { serveModel, servePage } = await importTs('../hooks/serve.ts')
   const { STRINGS } = await importTs('../hooks/strings.ts')
-  const { pageDom } = await import('./e2e/lib/surfaces.mjs')
+  const { openBoardView, pageDom } = await import('./e2e/lib/surfaces.mjs')
 
   const view = buildView(parseProgress(readFileSync(f.progress, 'utf8')), [], null, Date.now(), 0, {}, STRINGS.en)
   const screen = boardScreen(view, [], emptyBoardState, STRINGS.en, { width: 100, isColor: false })
@@ -17803,6 +17826,7 @@ test('asking Antigravity row and working twin with the same title show start tim
   const dom = await pageDom(servePage(STRINGS.en, 'synthetic-nonce'), serveModel(view, [], STRINGS.en, new Set(), false, undefined, false, {
     now: view.now, repoOf: () => null, unreadable: [], versions: { board: 'synthetic', package: null },
   }))
+  openBoardView(dom, 'all')
   for (const btn of dom.buttons(dom.node('board')).filter(b => String(b.className ?? '').split(' ').includes('q-toggle'))) btn.click()
   const visible = dom.visible()
   assert.ok(visible.includes(rAsk.context), visible)

@@ -4,11 +4,13 @@ import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, unl
 import type { Stats } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { performance } from 'node:perf_hooks'
+import { isLockPid, isOwnerRecord, LOCAL_LOCK_STALE_MS, lockRecordOf } from '../hooks/lock-state.ts'
+import type { OwnerRecord } from '../hooks/lock-state.ts'
 
 type Claim = { fd: number; text: string; device: number; inode: number }
 // reclaimGone: a lock younger than staleMs is still taken back when its record is complete and its pid names no
 // running process (ESRCH). An empty or torn record, a running pid or an EPERM answer keeps the age rule (#2251).
-type Bounds = { waitMs?: number; staleMs?: number; reclaimGone?: boolean }
+type Bounds = { waitMs?: number; staleMs?: number; isRecoveryDisabled?: boolean; reclaimGone?: boolean }
 type Synchronous<T> = T extends PromiseLike<unknown> ? never : T
 // A process's start time in epoch ms; 'inaccessible' when its start time cannot be
 // read, null when the lookup failed or timed out.
@@ -204,36 +206,18 @@ export const cachedProcessStartedMany = (pids: readonly number[], cache: Map<num
   return out
 }
 
-// process.kill takes a pid only up to 2^31 - 1 and throws ERR_INVALID_ARG_TYPE on a larger one, so such a pid names no
-// process here, in any record.
-const MAX_PID = 0x7fffffff
-
 // A complete owner record whose pid names no running process. Only ESRCH counts: EPERM is a process that runs.
 const isGoneOwner = (text: string): boolean => {
-  const owner = recordOf(text)
+  const owner = lockRecordOf(text)
   if (
     owner === null ||
     owner.version !== 1 ||
-    typeof owner.pid !== 'number' ||
-    !Number.isSafeInteger(owner.pid) ||
-    owner.pid <= 0 ||
-    owner.pid > MAX_PID ||
+    !isLockPid(owner.pid) ||
     typeof owner.token !== 'string' ||
     !/^[a-f0-9]{32}$/.test(owner.token)
   ) return false
   try { process.kill(owner.pid, 0) } catch (error) { return (error as { code?: string }).code === 'ESRCH' }
   return false
-}
-
-type OwnerRecord = { version?: unknown; pid?: unknown; started?: unknown; token?: unknown }
-
-// The record's fields, or null when its text is no JSON object: empty, cut short, or all NUL bytes, as a reset
-// can leave a file whose length reached the disk but whose data did not (#2134).
-const recordOf = (text: string): OwnerRecord | null => {
-  try {
-    const value: unknown = JSON.parse(text)
-    return typeof value === 'object' && value !== null ? value as OwnerRecord : null
-  } catch { return null }
 }
 
 // A writer fills in its record a moment after it creates the lock, so a record this version cannot read, kept
@@ -243,7 +227,7 @@ const recordOf = (text: string): OwnerRecord | null => {
 const isDeadUnreadable = (owner: OwnerRecord | null, mtimeMs: number, staleMs: number): boolean => {
   if (Date.now() - mtimeMs < Math.max(staleMs, FRESH_OWNER_MS)) return false
   const pid = owner?.pid
-  if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0 || pid > MAX_PID) return true
+  if (!isLockPid(pid)) return true
   try { process.kill(pid, 0) } catch (error) {
     const code = (error as { code?: string }).code
     return code === 'ESRCH' || code === 'EPERM'
@@ -258,18 +242,8 @@ const isDeadOwner = (
   startedCache: Map<number, ProcessStart>,
   timeoutMs: number,
 ): boolean => {
-  const owner = recordOf(text)
-  if (
-    owner === null ||
-    owner.version !== 1 ||
-    typeof owner.pid !== 'number' ||
-    !Number.isSafeInteger(owner.pid) ||
-    owner.pid <= 0 ||
-    owner.pid > MAX_PID ||
-    (owner.started !== undefined && (typeof owner.started !== 'number' || !Number.isSafeInteger(owner.started) || owner.started <= 0)) ||
-    typeof owner.token !== 'string' ||
-    !/^[a-f0-9]{32}$/.test(owner.token)
-  ) return isDeadUnreadable(owner, mtimeMs, staleMs)
+  const owner = lockRecordOf(text)
+  if (!isOwnerRecord(owner)) return isDeadUnreadable(owner, mtimeMs, staleMs)
   try {
     try { process.kill(owner.pid, 0) } catch (error) {
       const code = (error as { code?: string }).code
@@ -361,7 +335,7 @@ const recover = (file: string, staleMs: number, startedCache: Map<number, Proces
 // asynchronous engine writes would let a paused owner write after replacement.
 export const withLocalLock = <T>(file: string, action: () => T & Synchronous<T>, bounds: Bounds = {}): T => {
   const waitMs = bounds.waitMs ?? 2000
-  const staleMs = bounds.staleMs ?? 30000
+  const staleMs = bounds.staleMs ?? LOCAL_LOCK_STALE_MS
   if (!Number.isFinite(waitMs) || waitMs < 0 || !Number.isFinite(staleMs) || staleMs < 0) throw new Error('INVALID_LOCK_BOUNDS')
   mkdirSync(dirname(file), { recursive: true })
   const started = performance.now()
@@ -373,7 +347,7 @@ export const withLocalLock = <T>(file: string, action: () => T & Synchronous<T>,
   for (;;) {
     owner = claim(file, busy)
     if (owner !== null) break
-    recover(file, staleMs, startedCache, Math.max(0, waitMs - (performance.now() - started)), bounds.reclaimGone === true)
+    if (!bounds.isRecoveryDisabled) recover(file, staleMs, startedCache, Math.max(0, waitMs - (performance.now() - started)), bounds.reclaimGone === true)
     owner = claim(file, busy)
     if (owner !== null) break
     if (performance.now() - started >= waitMs) {

@@ -7,20 +7,21 @@
 // beside progress.md (scripts/build-board.ts bundles it into hooks/board-script.ts and its parts), with the
 // progress file and language the Claude Code session uses set on its first line. `--keys
 // "down x"` plays keys without a terminal and prints the board after them, for tests and checks.
-import { spawn, spawnSync } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
 import { localProgressPath, runCodexLocal, setupFailure } from './codex-local'
+import { codexTrustFromToml } from './codex-host'
 import { withLocalLock } from './local-lock'
 import { goneBlocksOf } from './session-liveness'
 import { repoLookup } from './repo-lookup'
-import { legacyConnect } from './connect-transaction'
+import { ConnectTransaction, legacyConnect } from './connect-transaction'
 import { appendFileSync as fsAppendFileSync, chmodSync, closeSync, existsSync, fstatSync, fsyncSync, linkSync as fsLinkSync, lstatSync, mkdirSync as fsMkdirSync, openSync as fsOpenSync, readdirSync, readFileSync, readSync, renameSync as fsRenameSync, rmdirSync, statSync, unlinkSync as fsUnlinkSync, writeFileSync as fsWriteFileSync } from 'node:fs'
 import type { Stats } from 'node:fs'
+import { readFile as readFileAsync, stat as statAsync } from 'node:fs/promises'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { workspaceDigest } from './folder-identity'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
-import { HISTORY_DAYS, historyDaysOf, settingsPath, sweepHistory } from '../hooks/history'
+import { HISTORY_DAYS, historyDaysOf, settingsPath, sharedLock, sweepHistory } from '../hooks/history'
 import { boardLanguage, isLanguageOverridden, settingsLangOf, withBoardSettings } from '../hooks/board-settings'
 import type { SettingsLang } from '../hooks/board-settings'
 import { barStyleName, barStyleOf, nextBarStyle } from '../hooks/progress-bar'
@@ -33,7 +34,7 @@ import type { ProgressProject } from '../types'
 import { boardVersion, startServer } from './board-serve'
 import { moveLockAside, readQueuedMessaging } from './board-messaging'
 import { explicitCodexExecutable, resolveCodexExecutable, testClients, testUnloadMs } from './codex-receiver.mjs'
-import { findProgram, permitStarts, startedIn, startOwnAsync, useDataFolder } from './child-start.mjs'
+import { findProgram, permitStarts, startedIn, startHelper, startHelperSync, startOwnAsync, systemProgram, useDataFolder } from './child-start.mjs'
 import { readSettings, settingsLockName, updateSettings } from './settings-file'
 import { claimMessageStore, hasLiveClaims, holderDeps, ownerRecordOf, pageState as storePageState, patiently, settleStoreHolder, untilDeadline, type OwnerRead, type PageProbe, type PageState as StorePageState, type StartPass } from './message-store-claim'
 import { waitForPublishedRecord } from './backoff-publish'
@@ -59,7 +60,7 @@ import { idleTimeout, worktreeRepoName } from '../hooks/serve'
 import { pagePortOf, pickSurface, sshTargetOf } from '../hooks/surface'
 import { pageDoneHash, pageStatePath, readPageDone, readPageState } from '../hooks/live-page'
 import { boardStatus } from '../hooks/board-status'
-import { boardAgents, boardKey, boardLayout, boardScreen, boardText, CHAT_MAX, chatText, clipped, doneToday, emptyBoardState, frame, isEmptyBoard, mutedLine, peekInbox, pinned, plain, redact, boardItems, routesOf, SCREEN_ENTER, SCREEN_LEAVE, terminalLook } from '../hooks/board'
+import { boardAgents, boardKey, boardLayout, boardScreen, boardText, boardWatchItems, CHAT_MAX, chatText, clipped, doneToday, emptyBoardState, frame, isEmptyBoard, mutedLine, peekInbox, pinned, plain, redact, routesOf, SCREEN_ENTER, SCREEN_LEAVE, terminalLook } from '../hooks/board'
 import { BOARD_JSON_SCHEMA, boardDocument, collectFinished } from '../hooks/board-json'
 import type { FinishedTask } from '../hooks/board-json'
 import { RELEASED } from '../hooks/released'
@@ -89,6 +90,11 @@ import { openclawSessionsIn } from './openclaw-receiver'
 import type { OpenclawSession } from './openclaw-receiver'
 import { runMcp } from './board-mcp'
 import { createSettingsAgents } from './settings-agents'
+import { diagnose, doctorOutput, lockState } from './doctor'
+import { fixDoctor, repairSharedLock } from './doctor-fix'
+import { isSharedLockStuck } from '../hooks/lock-state'
+import type { Context as DoctorContext } from './doctor'
+import type { DoctorTest, LockRepairContext } from './doctor-fix'
 
 // The line `/progress connect` puts above the bundle sets it.
 const BAKED = (globalThis as { AGENT_BOARD?: { path?: string; lang?: string; codexRoot?: string } }).AGENT_BOARD ?? {}
@@ -97,7 +103,7 @@ const args = process.argv.slice(2)
 const BOOL_FLAGS = new Set([
   '--all', '--allow-resume', '--antigravity-sidecar', '--agent-status', '--apply', '--awaits-ack', '--chat', '--check-conflicts', '--codex-doctor',
   '--codex-event', '--codex-version', '--codex-remove', '--codex-report', '--codex-send', '--codex-setup', '--codex-trust',
-  '--cross-project', '--deliver-only', '--no-codex-send',
+  '--cross-project', '--deliver-only', '--doctor', '--fix', '--no-codex-send',
   '--help', '-h', '--hermes-trust', '--hook-recovery-parent', '--hooks-approved', '--html', '--json', '--mcp',
   '--no-color', '--no-open', '--plain', '--plan-event', '--print', '--quiet-board',
   '--read-trust', '--recover-hooks', '--remove', '--report', '--serve', '--serve-child', '--status',
@@ -186,7 +192,7 @@ const parsedCli = parseCliArgs(args)
 const hasFlag = (name: string): boolean => parsedCli.optionFlags.has(name)
 const hasAnyFlag = (names: readonly string[]): boolean => names.some(name => parsedCli.optionFlags.has(name))
 const flag = (name: string): string | undefined => parsedCli.flagValues.get(name)
-const isJsonBoard = hasFlag('--json') && !hasAnyFlag(['--recover-hooks', '--codex-setup', '--codex-doctor', '--codex-version', '--codex-remove', '--remove', '--codex-trust', '--hermes-trust'])
+const isJsonBoard = hasFlag('--json') && !hasAnyFlag(['--doctor', '--recover-hooks', '--codex-setup', '--codex-doctor', '--codex-version', '--codex-remove', '--remove', '--codex-trust', '--hermes-trust'])
 const idleMs = (): number => {
   const value = flag('--idle-minutes')
   if (hasFlag('--idle-minutes') && value === undefined) throw new Error('INVALID_IDLE_MINUTES')
@@ -228,6 +234,7 @@ let s = wordsNow()
 // cleared only after a full read, keeping writes made by that view, so a refresh right after a
 // press or view that wrote and then failed still says files may have changed.
 let writes = 0
+let isSharedLockBlocked = false
 
 class BoardFileError extends Error {
   readonly isLocked: boolean
@@ -237,10 +244,14 @@ class BoardFileError extends Error {
     super(code)
     this.isLocked = isRead && writes === 0 && (code === 'EBUSY' || code === 'EAGAIN')
   }
+  get isSharedLockBlocked(): boolean { return !this.isRead && this.code === 'LOCK_BUSY' }
 }
 
-const fileError = (file: string, error: unknown, isRead = false): BoardFileError =>
-  new BoardFileError(file, String((error as { code?: string } | null)?.code ?? 'UNKNOWN'), isRead)
+const fileError = (file: string, error: unknown, isRead = false): BoardFileError => {
+  const code = String((error as { code?: string } | null)?.code ?? 'UNKNOWN')
+  const isLockBusy = code === 'LOCK_BUSY' || (error instanceof Error && error.message === 'LOCK_BUSY')
+  return new BoardFileError(file, isLockBusy ? 'EBUSY' : code, isRead)
+}
 
 const plainFile = (file: string): string => {
   const full = resolve(file)
@@ -251,7 +262,8 @@ const plainFile = (file: string): string => {
 // The terminal board and the page say the same about a file they could not read or write. A held settings lock is
 // named as the writer names it (the folder's real path), so the note names the lock that blocks.
 const storageNote = (error: BoardFileError, isLan = false): string =>
-  error.code === 'SETTINGS_LOCKED' ? s.settingsLocked(isLan ? basename(settingsLockName(error.file)) : settingsLockName(error.file))
+  error.isSharedLockBlocked ? s.sharedLockTerminal
+    : error.code === 'SETTINGS_LOCKED' ? s.settingsLocked(isLan ? basename(settingsLockName(error.file)) : settingsLockName(error.file))
     : error.isLocked ? s.boardLocked(plainFile(error.file))
     : error.isUnchanged ? s.boardSaveFailed(plainFile(error.file), plainReason(s, error.code))
     : s.boardStorageFailed(plainFile(error.file), error.isRead ? plainReadReason(s, error.code) : plainReason(s, error.code))
@@ -359,19 +371,20 @@ const journalToday = (now: number, gone: ReadonlySet<string> = goneBlocksOf(done
 }
 
 // An interactive board also saves those lines to the month's journal, which the weekly report reads.
-let isDoneSaveFailed = false
+let doneSaveError: BoardFileError | null = null
 const saveDoneBlocks = (projects: readonly ProgressProject[], now: number, gone: ReadonlySet<string> = goneBlocksOf(projects)): void => {
   const staleMs = staleTimeoutMs()
+  const file = journalPath(path, now)
   try {
-    isDoneSaveFailed = false
+    doneSaveError = null
     if (doneBlockLines(projects, journalRaw(now), now, staleMs, gone).length === 0) return
-    rewrite(partOf(journalPath(path, now)), past => {
+    rewrite(partOf(file), past => {
       const missing = doneBlockLines(projects, `${journalRaw(now)}\n${past}`, now, staleMs, gone)
       return missing.length === 0 ? null : appendJournal(past, missing, s)
     })
-  } catch {
+  } catch (error) {
     // The board still counts the task through journalToday and tries again on the next read; the warning says the history is not saved.
-    isDoneSaveFailed = true
+    doneSaveError = error instanceof BoardFileError ? error : fileError(file, error)
   }
 }
 
@@ -493,11 +506,13 @@ const placeQuestionFile = (from: string, to: string): boolean => {
   const source = resolve(from)
   const target = resolve(to)
   const quote = (text: string): string => `'${text.replaceAll("'", "''")}'`
+  // mv from the system's own folders, never one a project put on PATH (#2214).
   const [tool, argv] = process.platform === 'win32'
     // Move-Item, as the pane uses: a .NET method call is refused under Constrained Language Mode.
     ? [system32('WindowsPowerShell/v1.0/powershell.exe'), ['-NoProfile', '-NonInteractive', '-Command', `Move-Item -LiteralPath ${quote(source)} -Destination ${quote(target)} -ErrorAction Stop`]] as const
-    : ['mv', ['-n', '--', source, target]] as const
-  const ran = spawnSync(tool, [...argv], { cwd: dirname(path), stdio: 'ignore', timeout: 10000, windowsHide: true }) // start-ok: board-server helper (#2214 changes how it is started)
+    : [systemProgram('mv'), ['-n', '--', source, target]] as const
+  if (tool === undefined) return false
+  const ran = startHelperSync(tool, [...argv], { cwd: dirname(path), stdio: 'ignore', timeout: 10000, windowsHide: true })
   forget()
   const isMoved = ran.status === 0 && !existsSync(source)
   if (isMoved) writes += 1
@@ -957,7 +972,8 @@ const readBoardView = (source: string, now: number) => {
   if (pendingQuestionCaptures.size > 0) scheduleQuestionCaptureFlush()
   // A question marked answered in a pane on this machine is kept off the board too.
   const tail = progressHealthCache.tail
-  const warnings = [...(tail === null ? [] : [s.progressIncomplete(tail.tasks)]), ...(isDoneSaveFailed ? [s.journalFailed] : [])]
+  if (isSharedLockBlocked) isSharedLockBlocked = hasStuckSharedLock()
+  const warnings = [...(tail === null ? [] : [s.progressIncomplete(tail.tasks)]), ...(doneSaveError !== null && !doneSaveError.isSharedLockBlocked ? [s.journalFailed] : [])]
   const finished = countManualDone(projects, now, (_key, project, task) => handKeptSeenAt(seen, project, task, now))
   const details = storageDetails(finished, s)
   const health = progressHealthCache.lines
@@ -968,7 +984,7 @@ const readBoardView = (source: string, now: number) => {
   const dropped = inboxDropped(droppedLogCache.text, prunedSince(now))
   const pruned = prunedNote({ ...prunedTotal(pageState.pruned, now), turns: dropped.age + dropped.cap }, s)
   // Proof writes above refresh this snapshot; drawing need not list the directory again.
-  return { ...viewFor(projects, [basename(process.cwd())], now, countDay(journalToday(now, gone), now), manualDoneSeen(projects, seen, now, s), s, answered, seen, viewQuestions, proofs, turns, frozen, observeViewQuestions, gone), ...(warnings.length === 0 ? {} : { warning: warnings.join(' · ') }), ...(finished === 0 ? {} : { isCleanable: true as const }), ...(details === undefined ? {} : { details }), ...(pruned === null ? {} : { pruned }), ...(health.length === 0 ? {} : { health }) }
+  return { ...viewFor(projects, [basename(process.cwd())], now, countDay(journalToday(now, gone), now), manualDoneSeen(projects, seen, now, s), s, answered, seen, viewQuestions, proofs, turns, frozen, observeViewQuestions, gone), ...(isSharedLockBlocked ? { isSharedLockBlocked: true as const } : {}), ...(warnings.length === 0 ? {} : { warning: warnings.join(' · ') }), ...(finished === 0 ? {} : { isCleanable: true as const }), ...(details === undefined ? {} : { details }), ...(pruned === null ? {} : { pruned }), ...(health.length === 0 ? {} : { health }) }
 }
 
 const view = (source = read(path), now = Date.now()) => {
@@ -1116,16 +1132,16 @@ const rewrite = (file: string, change: (text: string, isLast: boolean) => string
   const isSharedFile = file === path || file.startsWith(`${path.replace(/\.md$/i, '')}-journal-`)
   if (!isWriting && isSharedFile) {
     try {
-      return withLocalLock(`${path}.agent-board-lock`, () => {
+      return withLocalLock(sharedLock(path), () => {
+        isSharedLockBlocked = false
         isWriting = true
         try { return rewrite(file, change, onReplaced) } finally { isWriting = false }
       })
     } catch (error) {
       if (error instanceof BoardFileError) throw error
-      // Only a busy lock is a lock error: it still reads as locked (#342). Any other
-      // failure to take the lock is a write failure, so it must not say the file
-      // cannot be read.
       const isLockBusy = error instanceof Error && error.message === 'LOCK_BUSY'
+      if (isLockBusy) isSharedLockBlocked = hasStuckSharedLock()
+      if (isLockBusy && isSharedLockBlocked) throw new BoardFileError(file, 'LOCK_BUSY')
       throw fileError(file, isLockBusy ? { code: 'EBUSY' } : error, isLockBusy)
     }
   }
@@ -1271,14 +1287,16 @@ const copy = (text: string): boolean => {
   // On a terminal the OSC 52 write counts as copied: over SSH it is often the only way there is.
   const isOsc = process.stdout.isTTY === true
   if (isOsc) process.stdout.write(`\u001b]52;c;${Buffer.from(text).toString('base64')}\u0007`)
-  const tools: Array<[string, string[]]> =
-    process.platform === 'darwin' ? [['pbcopy', []]] : process.platform === 'win32' ? windowsClipboard(text) : [['wl-copy', []], ['xclip', ['-selection', 'clipboard']], ['xsel', ['-b', '-i']]]
+  // Each tool by its full path in the system's own folders, never one a project put on PATH (#2214).
+  const named: Array<[string, string[]]> = process.platform === 'darwin' ? [['pbcopy', []]] : [['wl-copy', []], ['xclip', ['-selection', 'clipboard']], ['xsel', ['-b', '-i']]]
+  const tools: Array<[string, string[]]> = process.platform === 'win32' ? windowsClipboard(text)
+    : named.flatMap(([name, rest]): Array<[string, string[]]> => { const file = systemProgram(name); return file === undefined ? [] : [[file, rest]] })
   // A clipboard tool that hangs (X forwarded over a slow link) must not freeze the board. PowerShell
   // takes about a second to start, so it gets 5 s; it reads the text from its command, not its input,
   // and runs hidden so no console window flashes.
   const isNative = tools.some(([tool, rest]) => {
     const isPowershell = tool === powershell()
-    return spawnSync(tool, rest, { cwd: dirname(path), input: isPowershell ? undefined : text, stdio: ['pipe', 'ignore', 'ignore'], timeout: isPowershell ? 5000 : 2000, windowsHide: isPowershell }).status === 0 // start-ok: board-server helper (#2214 changes how it is started)
+    return startHelperSync(tool, rest, { cwd: dirname(path), input: isPowershell ? undefined : text, stdio: ['pipe', 'ignore', 'ignore'], timeout: isPowershell ? 5000 : 2000, windowsHide: isPowershell }).status === 0
   })
   return isNative || isOsc
 }
@@ -1332,7 +1350,7 @@ const windowsStart = (bins: string | string[], argv: string[], options: WindowsS
     graceMs: options.graceMs,
     allowExternalEscape: !(process.env.AGENT_BOARD_TEST_PID && process.env.AGENT_BOARD_TEST_NO_JOB_ESCAPE === '1'),
   })
-  return spawn(system32('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')], { // start-ok: board-server helper (#2214 changes how it is started)
+  return startHelper(system32('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')], {
     cwd: dirname(path), stdio: options.isPiped ? ['ignore', 'pipe', 'pipe'] : 'ignore', windowsHide: true, env: options.env,
   })
 }
@@ -1361,7 +1379,7 @@ const dockLaunch = (programs: string[], target: string, done: (result: LaunchRes
   const command = dockCommand(list, psWildcardLiteral(dirname(path)), LAUNCH_GRACE_MS)
   let child: ChildProcess
   try {
-    child = spawn(system32('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')], { // start-ok: board-server helper (#2214 changes how it is started)
+    child = startHelper(system32('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')], {
       cwd: dirname(path), stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true,
     })
   } catch {
@@ -1389,11 +1407,13 @@ const openInBrowser = (target: string, done: (result: LaunchResult) => void, asA
       try { watchStartLaunch(windowsStart(target, []), finish, { timers: realTimers }) } catch { finish('failed') }
       return
     }
-    const opener = process.platform === 'darwin' ? ['open', [target]] : ['xdg-open', [target]]
+    // The system's own opener, never one a project put on PATH (#2214).
+    const opener = systemProgram(process.platform === 'darwin' ? 'open' : 'xdg-open')
+    if (opener === undefined) return finish('failed')
     // Waited on only for the launch grace: with no desktop, xdg-open can run a text browser that
     // never returns, and the agent's command would wait with it.
     try {
-      watchLaunch(spawn(opener[0] as string, opener[1] as string[], { cwd: dirname(path), detached: true, stdio: 'ignore', windowsHide: true }), finish) // start-ok: board-server helper (#2214 changes how it is started)
+      watchLaunch(startHelper(opener, [target], { cwd: dirname(path), detached: true, stdio: 'ignore', windowsHide: true }), finish)
     } catch {
       finish('failed')
     }
@@ -1412,7 +1432,6 @@ const openInBrowser = (target: string, done: (result: LaunchResult) => void, asA
     if (prog) candidates.push(join(prog, 'Google', 'Chrome', 'Application', 'chrome.exe'))
     if (progX86) candidates.push(join(progX86, 'Google', 'Chrome', 'Application', 'chrome.exe'))
     if (local) candidates.push(join(local, 'Google', 'Chrome', 'Application', 'chrome.exe'))
-    candidates.push('msedge', 'chrome')
   } else if (process.platform === 'darwin') {
     candidates.push(
       '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
@@ -1431,13 +1450,17 @@ const openInBrowser = (target: string, done: (result: LaunchResult) => void, asA
     )
   }
 
-  const isInstalled = (bin: string): boolean => !(bin.includes('/') || bin.includes('\\')) || existsSync(bin)
+  // A browser by its install path, or by its name in the system's own folders: never one a project put on PATH (#2214).
+  const installed = candidates.flatMap(bin => {
+    const file = isAbsolute(bin) ? bin : systemProgram(bin)
+    return file !== undefined && existsSync(file) ? [file] : []
+  })
 
   // On Windows every candidate goes into the one PowerShell run (#1158): a start for each would
   // keep the caller waiting a second per browser that is not there or cannot start, and the Edge
   // path repeats when only one Program Files folder is set.
   if (process.platform === 'win32') {
-    const programs = [...new Set(candidates)].filter(isInstalled)
+    const programs = [...new Set(installed)]
     if (programs.length === 0) return fallback()
     const asToday = (settle: (result: LaunchResult) => void): void => {
       try {
@@ -1452,11 +1475,10 @@ const openInBrowser = (target: string, done: (result: LaunchResult) => void, asA
   }
 
   const tryCandidate = (index: number): void => {
-    if (index >= candidates.length) return fallback()
-    const bin = candidates[index]!
+    if (index >= installed.length) return fallback()
+    const bin = installed[index]!
     try {
-      if (!isInstalled(bin)) return tryCandidate(index + 1)
-      watchLaunch(spawn(bin, [`--app=${target}`], { cwd: dirname(path), detached: true, stdio: 'ignore', windowsHide: false }), result => result === 'failed' ? tryCandidate(index + 1) : done(result)) // start-ok: board-server helper (#2214 changes how it is started)
+      watchLaunch(startHelper(bin, [`--app=${target}`], { cwd: dirname(path), detached: true, stdio: 'ignore', windowsHide: false }), result => result === 'failed' ? tryCandidate(index + 1) : done(result))
     } catch {
       tryCandidate(index + 1)
     }
@@ -2126,7 +2148,7 @@ type Send = Extract<BoardAction, { type: 'send' }>
 
 const press = (state: BoardState, key: string): { state: BoardState; isQuit: boolean; isHtml: boolean; isWrite: boolean; send?: Send } => {
   const shown = freshView()
-  const items = boardItems(shown, pending(), state.isIdleOpen ?? false, state.isOlderOpen ?? false)
+  const items = boardWatchItems(shown, pending(), state, s, queuedMessaging(), routes)
   // A bulk archive previews on the first A and confirms on the second; any other key
   // drops the pending preview and acts as usual.
   if (key === 'A') {
@@ -2201,12 +2223,17 @@ const screen = (state: BoardState): string => {
 }
 
 // What the screen shows is what the next key acts on.
-const pin = (state: BoardState): BoardState => pinned(state, boardItems(view(), pending(), state.isIdleOpen ?? false, state.isOlderOpen ?? false))
+const pin = (state: BoardState): BoardState => pinned(state, boardWatchItems(view(), pending(), state, s, queuedMessaging(), routes))
+
+const runtimeAddressFolder = (): string => {
+  const runtime = process.env.XDG_RUNTIME_DIR
+  if (runtime && process.platform === 'win32') return join(runtime, 'agent-board')
+  return runtime && isOwnFolder(runtime) ? runtime : join(homedir(), '.cache', 'agent-board')
+}
 
 // The running page, found without making its folder: the terminal board only looks for one.
 const runningAddress = async (): Promise<Running | null> => {
-  const runtime = process.env.XDG_RUNTIME_DIR
-  const folder = process.platform === 'win32' ? (runtime ? join(runtime, 'agent-board') : join(homedir(), '.cache', 'agent-board')) : runtime && isOwnFolder(runtime) ? runtime : join(homedir(), '.cache', 'agent-board')
+  const folder = runtimeAddressFolder()
   if (!existsSync(folder)) return null
   try {
     if (process.platform !== 'win32') return readRunning()
@@ -2319,21 +2346,19 @@ const readOnlyRunFolder = (folder: string, error: unknown): string => {
   return unprotectedRuntimeFolder(folder)
 }
 const runFolder = (name: string): string => {
-  const runtime = process.env.XDG_RUNTIME_DIR
+  const folder = runtimeAddressFolder()
   if (process.platform === 'win32') {
-    const folder = runtime ? join(runtime, 'agent-board') : join(homedir(), '.cache', 'agent-board')
     try {
       return privateRuntimeFolder(folder, [name])
     } catch (error) {
       return readOnlyRunFolder(folder, error)
     }
   }
-  if (runtime && isOwnFolder(runtime)) return runtime
-  const own = join(homedir(), '.cache', 'agent-board')
+  if (folder === process.env.XDG_RUNTIME_DIR) return folder
   try {
-    mkdirSync(own, { recursive: true, mode: 0o700 })
+    mkdirSync(folder, { recursive: true, mode: 0o700 })
   } catch {}
-  return own
+  return folder
 }
 
 // Where a running page leaves its address, so the next `--serve` opens that page instead of a
@@ -2762,7 +2787,14 @@ const serveChild = (): void => {
       // The page names a file it could not read or write the way the terminal board does, for a
       // press and for the board it shows. The page is answered, so the exit code and stderr are
       // left alone. File labels and reasons stay the same on local and network pages.
-      failure: (error, isLan) => (error instanceof BoardFileError ? storageNote(error, isLan) : null),
+      failure: (error, isLan) => error instanceof BoardFileError
+        ? error.isSharedLockBlocked ? s.sharedLockBusy : storageNote(error, isLan)
+        : null,
+      repairLock: () => {
+        const result = repairSharedLock(doctorLockContext())
+        if (result.status === 'repaired') isSharedLockBlocked = false
+        return result
+      },
       idleMs: idleMs(),
       // The page that can answer approvals is the one the board opens itself (D3, #1318).
       // A board that opens no window where it runs says it tried nothing, so the caller opens the page.
@@ -3394,8 +3426,8 @@ const bringForward = async (address: string): Promise<void> => {
   await new Promise<void>(done => {
     try {
       const child = standIn
-        ? spawn(process.execPath, [standIn, shown], { stdio: 'ignore', windowsHide: true }) // start-ok: a test process's stand-in, by the running Node (#2141)
-        : spawn(system32('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(frontWindowScript(shown, FRONT_WAIT_MS), 'utf16le').toString('base64')], { stdio: 'ignore', windowsHide: true }) // start-ok: board-server helper (#2214 changes how it is started)
+        ? startOwnAsync(standIn, [shown], { stdio: 'ignore', windowsHide: true })
+        : startHelper(system32('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(frontWindowScript(shown, FRONT_WAIT_MS), 'utf16le').toString('base64')], { stdio: 'ignore', windowsHide: true })
       // A run that finds no window, fails or is stopped at the limit leaves the link as the way in.
       watchStartLaunch(child, () => done(), { timers: realTimers, limitMs })
     } catch {
@@ -3653,7 +3685,7 @@ const runWatchTerminal = async (): Promise<void> => {
     try {
       const shown = freshView()
       const turns = pending()
-      state = pinned(state, boardItems(shown, turns, state.isIdleOpen ?? false, state.isOlderOpen ?? false))
+      state = pinned(state, boardWatchItems(shown, turns, state, s, queuedMessaging(), routes))
       // The window follows the selected line, so a key never acts on a line off the screen.
       const { screen, focus } = boardLayout(shown, turns, state, s, { ...options(), agents: agentsHere(shown, turns) })
       paintScreen(`${screen}${sshHint}`, focus)
@@ -4076,7 +4108,110 @@ const runCliSend = async (): Promise<void> => {
 const PATH_FLAGS: readonly string[] = ['--codex-bin', '--codex-dir', '--cwd', '--data-dir', '--deepseek-dir', '--grok-dir', '--hermes-dir', '--home', '--messages-dir', '--openclaw-dir', '--opencode-dir', '--progress-file', '--project', '--ready-file']
 const LOCAL_PATH_FLAGS: readonly string[] = ['--codex-bin', '--codex-dir', '--data-dir', '--deepseek-dir', '--grok-dir', '--hermes-dir', '--home', '--openclaw-dir', '--opencode-dir', '--progress-file']
 const LOCAL_MODES: readonly string[] = ['--recover-hooks', '--codex-setup', '--codex-doctor', '--codex-version', '--codex-remove', '--remove', '--codex-trust', '--hermes-trust', '--codex-report', '--report', '--codex-event', '--agent-status', '--plan-event', '--mailbox']
+const optionalDoctorFile = <T>(read: () => T): T | null => {
+  try { return read() } catch (error) { if ((error as { code?: string }).code === 'ENOENT') return null; throw error }
+}
+const doctorLockContext = (test?: DoctorTest): LockRepairContext => {
+  const owner = (pid: number) => {
+    if (test?.('owner', String(pid)) === 'unknown') return 'unknown' as const
+    try { process.kill(pid, 0); return 'alive' as const } catch (error) { return (error as { code?: string }).code === 'ESRCH' ? 'dead' as const : 'unknown' as const }
+  }
+  return { progress: path, now: Date.now(), words: s, owner, fs: {
+    read: file => {
+      const found = readSettings(file)
+      if (found.kind === 'unsafe') throw new Error()
+      return found.kind === 'ok' ? found.text : null
+    },
+    mtime: file => optionalDoctorFile(() => {
+      const stat = lstatSync(file)
+      if (!stat.isFile()) throw new Error()
+      return stat.mtimeMs
+    }),
+    list: dir => optionalDoctorFile(() => readdirSync(dir, { withFileTypes: true }).filter(entry => entry.isFile()).map(entry => entry.name)) ?? [],
+  } }
+}
+
+const hasStuckSharedLock = (): boolean => {
+  try {
+    const state = lockState(doctorLockContext(), sharedLock(path))
+    return state.exists && isSharedLockStuck(state.owner, state.ageMs)
+  } catch { return false }
+}
+
+const doctor = async (): Promise<void> => {
+  const home = resolve(flag('--home') ?? homedir())
+  const data = settingsDataDir()
+  const codex = resolve(flag('--codex-dir') ?? (process.env.CODEX_HOME || join(home, '.codex')))
+  const isFix = hasFlag('--fix')
+  const test = isFix && process.env.AGENT_BOARD_TEST_PID === String(process.ppid)
+    ? (globalThis as { agentBoardDoctorTest?: DoctorTest }).agentBoardDoctorTest : undefined
+  const lockContext = doctorLockContext(test)
+  let connector: ConnectTransaction['state'] | undefined
+  const setupArgs = ['--codex-doctor', '--home', home, '--data-dir', data, '--progress-file', path, '--json']
+  for (const name of ['--codex-dir', '--grok-dir', '--hermes-dir', '--opencode-dir', '--openclaw-dir', '--deepseek-dir']) {
+    const value = flag(name)
+    if (value !== undefined) setupArgs.push(name, value)
+  }
+  const context: DoctorContext = { ...lockContext, home, data,
+    claude: process.env.CLAUDE_CONFIG_DIR || join(home, '.claude'),
+    connected: () => {
+      if (!existsSync(home)) return []
+      connector = new ConnectTransaction(home, undefined).state
+      return connector.disabled ? [] : (connector.setup?.agents ?? []).filter(agent => agent.hook === 'configured').map(agent => agent.agent)
+    },
+    setup: async (agent, isConnector) => {
+      let result: { installed: boolean | null; hermesTrust?: boolean | 'unknown' } | undefined
+      await runCodexLocal([...setupArgs, '--agent', agent], path, s, undefined, {
+        output: () => { throw new Error() },
+        inspectSetup: value => { result = value },
+        connector: isConnector ? connector : undefined,
+      })
+      if (result === undefined) throw new Error()
+      return result
+    },
+    trust: async () => {
+      const file = join(codex, 'config.toml')
+      try {
+        if (!(await statAsync(file)).isFile()) throw new Error()
+        return codexTrustFromToml(await readFileAsync(file, 'utf8'))
+      } catch (error) {
+        if ((error as { code?: string }).code === 'ENOENT') return false
+        throw error
+      }
+    },
+    versions: { script: boardVersion, launcher: process.env.AGENT_BOARD_PACKAGE_VERSION },
+    server: async () => {
+      const file = [join(runtimeAddressFolder(), addressFileName(board(path))), oldServeFile].find(file => optionalDoctorFile(() => lstatSync(file)) !== null)
+      if (file === undefined) return { state: 'absent' }
+      const stamp = lstatSync(file)
+      // Doctor only pings loopback and must do so without starting an ownership or ACL probe.
+      if (!stamp.isFile() || stamp.isSymbolicLink() || stamp.nlink !== 1 || stamp.size > 16_384 || (process.getuid !== undefined && stamp.uid !== process.getuid())) return { state: 'unknown' }
+      const running = parseRunning(read(file))
+      if (running === null || new URL(running.url).port !== String(running.port)) return { state: 'unknown' }
+      const answer = await ping(running, 500)
+      if (answer === 'silent') return { state: lockContext.owner(running.pid) === 'dead' ? 'gone' : 'unknown' }
+      if (answer === null || typeof answer.path !== 'string' || board(answer.path) !== board(path)) return { state: 'gone' }
+      const version = typeof answer.version === 'string' ? answer.version : answer.built === built() ? boardVersion
+        : RELEASED.find(entry => entry.board.some(hash => hash === answer.built))?.version
+      return { state: 'running', version }
+    },
+  }
+  if (isFix) {
+    process.exitCode = await fixDoctor(context, hasFlag('--json'), text => process.stdout.write(text), test)
+    return
+  }
+  const output = doctorOutput(await diagnose(context), s, hasFlag('--json'))
+  process.stdout.write(output.text)
+  process.exitCode = output.status
+}
 const run = async (): Promise<void> => {
+  if (hasFlag('--doctor') || hasFlag('--fix')) {
+    if (!hasFlag('--doctor') || parsedCli.unknown !== undefined || parsedCli.valueless.size > 0 || parsedCli.positionals.length > 0 || hasFlag('--apply')) {
+      process.stderr.write(`${s.doctor.usage}\n`)
+      process.exitCode = 2
+    } else await doctor()
+    return
+  }
   const badFlag = parsedCli.unknown
   if (badFlag !== undefined) {
     process.stderr.write(`${s.boardUnknownFlag(badFlag)}\n`)

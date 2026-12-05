@@ -158,7 +158,7 @@ const scopeTables = (projects: readonly ProgressProject[], mine: ProgressMirror 
   }
 }
 export const questionScopes = (projects: readonly ProgressProject[], mine: ProgressMirror | null, ledger?: QuestionLedger): QuestionScopeOf => scopeTables(projects, mine, ledger).scopeOf
-const isFrozenQuestion = (record: QuestionRecord, frozen: ReadonlySet<string>): boolean => {
+export const isFrozenQuestion = (record: QuestionRecord, frozen: ReadonlySet<string>): boolean => {
   // With nothing frozen, neither half can match, so the scope string is never built.
   if (frozen.size === 0) return false
   return frozen.has(record.scope) || record.source !== undefined && frozen.has(questionScope(record.source.project, record.source.agent, record.source.session))
@@ -346,6 +346,12 @@ export const inboxQuestionOrigin = (source: QuestionSource): { session: string; 
   if (data === null || typeof data !== 'object' || !('session' in data) || typeof data.session !== 'string' || data.session === '') return null
   const at = 'sourceAt' in data ? data.sourceAt : 'at' in data ? data.at : undefined
   return typeof at === 'number' && Number.isFinite(at) && at > 0 ? { session: data.session, at } : null
+}
+
+export const isClosedInboxQuestion = (source: QuestionSource): boolean => {
+  if (source.kind !== 'inbox') return false
+  const data = parsedJson(source.data)
+  return data !== null && typeof data === 'object' && 'isClosed' in data && data.isClosed === true
 }
 // An inbox ask has no task title, so the block its session writes later is known by the full id alone.
 const isSameAsker = (source: QuestionSource | undefined, row: QuestionSource): boolean => {

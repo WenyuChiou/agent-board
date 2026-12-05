@@ -476,11 +476,11 @@ test('while the OpenClaw receiver runs a turn past the 20-second clock, the card
     const claimed = now - 25_000
     const taken = (over = {}) => [{ id: 'AB-OPENCLAW-9', target: 'c-openclaw', turn: 'session', from: 'board', to: `openclaw:${SESSION}`, text: 'Teal', hash: '0'.repeat(64), origin: 'local', status: 'uncertain', updated: claimed, reply: '', error: '', hops: 1, claimed, line: 'reopen', surface: SURFACE_IDS.cli, ...over }]
     const shown = (messages, expires = now + 60_000) => {
-      const connections = [{ id: 'c-openclaw', agent: 'openclaw', session: SESSION, surface: SURFACE_IDS.cli, turn: 'session', scope: 'session', expires }]
-      return rowReceipt('openclaw', SESSION, shownMessages({ messages, mailboxes: [] }), now, s, undefined, undefined, connections).receipt?.shown
+      const held = messages.map(one => ({ ...one, ...('holdUntil' in one ? {} : { holdUntil: expires }) }))
+      return rowReceipt('openclaw', SESSION, shownMessages({ messages: held, mailboxes: [] }), now, s).receipt?.shown
     }
     assert.equal(shown(taken())?.state, 'delivered')
-    for (const over of [{ awaitsStart: true }, { line: 'now' }]) assert.equal(shown(taken(over))?.state, 'unsure', JSON.stringify(over))
+    for (const over of [{ awaitsStart: true }, { line: 'now' }, { holdUntil: undefined }]) assert.equal(shown(taken(over))?.state, 'unsure', JSON.stringify(over))
     assert.equal(shown(taken(), now - 1)?.state, 'unsure', 'a lapsed connection')
   }
 })

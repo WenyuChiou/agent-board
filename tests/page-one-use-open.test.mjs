@@ -1100,6 +1100,7 @@ const runServedPageInOrigin = async (html, pageUrl, originStores, { throwStorage
     remove() { this.parentNode?.removeChild(this) },
     setAttribute(k, v) { this.attributes[k] = v; if (k === 'id') nodes.set(v, this) },
     getAttribute(k) { return this.attributes[k] ?? null },
+    removeAttribute(k) { delete this.attributes[k] },
     addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn) },
     querySelectorAll() { return [] },
     querySelector() { return makeEl('div') },
@@ -1205,6 +1206,7 @@ const runServedPageInOrigin = async (html, pageUrl, originStores, { throwStorage
     click: node => { for (const fn of node.listeners.click ?? []) fn({ preventDefault() {} }) },
     // The wide-window detail panel: whether it is hidden, what it holds, and the shell's `data-detail`.
     detailPanel: () => ({ isHidden: get('detail-rail').hidden === true, text: textOf(get('detail-rail')), detail: get('shell').getAttribute('data-detail') }),
+    sheetState: () => ({ sheet: get('shell').getAttribute('data-sheet'), inert: get('stage').inert, role: get('detail-rail').getAttribute('role') }),
     press: id => { for (const fn of get(id).listeners.click ?? []) fn({ preventDefault() {} }) },
     currentPath: () => currentPath,
     offlineText: () => textOf(get('offline')),
@@ -1832,6 +1834,11 @@ test('the session-lost screen closes the wide-window detail panel and a resize d
     const store = new Map()
     const page = await runServedPageInOrigin(html, link, new Map([[board.origin, store]]), { innerWidth: 1600 })
     assert.equal((await page.firstBoardPoll).status, 200)
+    await waitUntil(() => page.findByClass('shelf-head').length > 0, 'the board draws the Other work fold')
+    page.press('view-all')
+    const otherWork = page.findByClass('shelf-head')[0]
+    assert.equal(otherWork?.childNodes[1]?.textContent, EN.pgOthers)
+    page.click(otherWork)
     await waitUntil(() => page.findByClass('row-btn').length > 0, 'the board draws its rows')
     // The person opens a row's detail panel, as a click on the row does in a window this wide.
     page.click(page.findByClass('row-btn')[0])
@@ -1858,5 +1865,44 @@ test('the session-lost screen closes the wide-window detail panel and a resize d
     throw error
   } finally {
     try { await board.close() } catch (cleanupError) { if (!failed) throw cleanupError }
+  }
+})
+
+for (const reason of ['session is lost', 'page is moved']) test(`the phone leaves its question sheet when the ${reason}`, { timeout: 30_000 }, async () => {
+  const board = await startDirectBoard()
+  try {
+    writeFileSync(join(board.root, 'progress.md'), [
+      '## Demo',
+      `<!-- auto session=abcdef01 agent=codex state=waiting updated=${new Date().toISOString()} -->`,
+      '### Synthetic task',
+      '- [?] Check the routes?',
+      '<!-- /auto session=abcdef01 -->',
+    ].join('\n') + '\n')
+    const link = (await board.call('/api/open-link', {})).body.url
+    const html = await (await fetch(link)).text()
+    const store = new Map()
+    const page = await runServedPageInOrigin(html, link, new Map([[board.origin, store]]), { innerWidth: 375 })
+    assert.equal((await page.firstBoardPoll).status, 200)
+    await waitUntil(() => page.findByClass('q-toggle').length === 1, 'the board draws the question')
+    page.click(page.findByClass('q-toggle')[0])
+    assert.deepEqual(page.sheetState(), { sheet: '1', inert: true, role: 'dialog' })
+    assert.match(page.detailPanel().text, /Check the routes\?/)
+
+    if (reason === 'session is lost') {
+      store.delete('agent_board_session')
+      page.fireWindow('pageshow', { persisted: true })
+      assert.ok(page.mainText().includes(EN.serveSessionLost), page.mainText())
+    } else {
+      assert.equal((await board.call('/api/close', { moved: true })).status, 200)
+      page.runTimers()
+      await waitUntil(() => page.mainText().includes(EN.serveMoved), 'the old page shows the moved notice')
+    }
+    assert.deepEqual(page.sheetState(), { sheet: '', inert: false, role: null })
+    assert.deepEqual(page.detailPanel(), { isHidden: true, text: '', detail: '' })
+    page.setWidth(1600)
+    page.fireWindow('resize')
+    assert.deepEqual(page.detailPanel(), { isHidden: true, text: '', detail: '' })
+  } finally {
+    await board.close()
   }
 })
