@@ -575,6 +575,19 @@ test('one failed move does not stop the other repairs', t => {
   assert.deepEqual(asideBytes(temp), [Buffer.from('old temporary bytes')])
 })
 
+test('a failed stuck lock move reports the skipped probe in each language', async t => {
+  const tables = await loadSources('../hooks/strings-en.ts', '../hooks/i18n.ts', '../hooks/strings-zh-cn.ts')
+  for (const [lang, strings] of [['en', tables[0].EN], ['zh-TW', tables[1].ZH_TW], ['zh-CN', tables[2].ZH_CN]]) {
+    const f = fixFixture(t, "if (stage === 'move' && file === lock) deny()")
+    expired(f.lock, Buffer.alloc(92))
+    expired(join(f.data, 'hook-errors.log.123.tmp'), 'old')
+    const result = f.doctor('--fix', '--lang', lang)
+    assert.equal(result.status, 1, result.stderr)
+    assert.ok(result.stdout.includes(strings.doctor.repair.probe.stuck))
+    assert.ok(!result.stdout.includes(strings.doctor.repair.probe.inUse))
+  }
+})
+
 test('a failed write probe after a move is named and exits 1', t => {
   const f = fixFixture(t, "if (stage === 'probe-write') deny()")
   expired(f.lock, Buffer.alloc(92))
@@ -677,6 +690,26 @@ test('--fix leaves a temp file whose writer is alive, whatever its age', t => {
   assert.deepEqual(asides(live), [])
   assert.equal(existsSync(dead), false)
   assert.deepEqual(asideBytes(dead), [Buffer.from('crashed writer')])
+})
+
+test('--fix protects aged reporter temps with live owners and moves dead owners', t => {
+  const f = fixture(t)
+  const inbox = join(f.data, 'progress-inbox')
+  mkdirSync(inbox)
+  const live = join(inbox, `opencode-turn-${Date.now()}-${process.pid}.tmp`)
+  const unknown = join(inbox, `codex-unknown-${Math.floor(Date.now() / 1000)}-${process.pid}.tmp`)
+  const dead = join(inbox, `cursor-turn-${Date.now()}-${2 ** 31 - 1}.json.tmp`)
+  expired(live, 'live reporter')
+  expired(unknown, 'live unknown reporter')
+  expired(dead, 'dead reporter')
+  const result = fixJson(f.doctor('--fix', '--json'), 0)
+  assert.deepEqual(result.repairs.results.map(entry => entry.status).sort(), ['inUse', 'inUse', 'moved'])
+  assert.equal(readFileSync(live, 'utf8'), 'live reporter')
+  assert.deepEqual(asides(live), [])
+  assert.equal(readFileSync(unknown, 'utf8'), 'live unknown reporter')
+  assert.deepEqual(asides(unknown), [])
+  assert.equal(existsSync(dead), false)
+  assert.deepEqual(asideBytes(dead), [Buffer.from('dead reporter')])
 })
 
 test('--fix does not move a temp file whose writer cannot be checked', t => {
