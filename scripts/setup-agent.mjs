@@ -1,6 +1,6 @@
 // Preview every selected target before applying any of them. Each target keeps its own
 // ownership record while sharing one script, skill and local progress file.
-import { closeSync, existsSync, lstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, lstatSync, openSync, readFileSync, readSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isatty } from 'node:tty'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
@@ -1084,37 +1084,17 @@ const main = () => {
     const isBoardGoing = now.filter(plan => !plan.conflicts.length).flatMap(plan => plan.changes).some(change => change.action === 'remove' && change.file.endsWith('agent-board.mjs'))
     const launcher = command ? command.replace(/\s+(?:setup|remove)\s*$/, '') : 'npx @wenyuchiou/agent-board'
     if (isBoardGoing) {
-      // The script is run only when no other account could have put it there or swap it before it runs (a root or
-      // administrator `remove --home` for someone else's setup); otherwise its board counts as not stopped and nothing is
-      // removed. Its real path is checked and run, so a link cannot lead elsewhere.
-      let trusted
-      try { trusted = realpathSync.native(first.script ?? join(first.data, 'agent-board.mjs')) } catch {}
-      if (trusted !== undefined && typeof process.getuid === 'function') {
-        // POSIX: the script is this account's and writable by it alone, and every folder above it belongs to this account
-        // or root and lets no group or other account rename an entry (a sticky folder such as /tmp lets them rename only
-        // their own entries).
-        const me = process.getuid()
-        try {
-          for (let at = trusted; ; at = dirname(at)) {
-            const stat = statSync(at)
-            if (stat.uid !== me && stat.uid !== 0) throw new Error('owner')
-            if (at === trusted ? stat.uid !== me || (stat.mode & 0o022) !== 0 : (stat.mode & 0o1000) === 0 && (stat.mode & 0o022) !== 0) throw new Error('writable')
-            if (dirname(at) === at) break
-          }
-        } catch { trusted = undefined }
-      } else if (trusted !== undefined) {
-        // Without an account id to compare (Windows), only a script inside this account's own home, by real paths.
-        try {
-          const inside = relative(realpathSync.native(homedir()), trusted)
-          if (inside === '' || inside.split(sep)[0] === '..' || isAbsolute(inside)) trusted = undefined
-        } catch { trusted = undefined }
-      }
-      // As the launcher serves it: with --data-dir, that folder's board, not one CLAUDE_PROGRESS_FILE names.
-      const stopEnv = { ...process.env }
-      if (flag('--data-dir') !== undefined) delete stopEnv.CLAUDE_PROGRESS_FILE
-      const stop = trusted !== undefined ? startOwn(trusted, [...boardStep(first, undefined, []).argv, 'stop'], { encoding: 'utf8', windowsHide: true, env: stopEnv }) : undefined
+      // Stopped by setup's own request, never by a file from the data folder (#2146): one that another account could have
+      // written then sends at most an empty request to a port on this computer. The board is the one the install recorded,
+      // not one CLAUDE_PROGRESS_FILE names; a record that cannot say which board runs counts as not stopped.
+      let recorded
+      try { recorded = JSON.parse(readFileSync(join(first.data, `install-${going[0]}.json`), 'utf8'))?.progress } catch {}
+      const progress = typeof recorded === 'string' && recorded !== '' ? recorded : first.progress ?? join(first.data, 'progress.md')
+      const closing = startOwn(fileURLToPath(new URL('./setup-stop.mjs', import.meta.url)), [progress], { encoding: 'utf8', windowsHide: true })
+      let board
+      try { board = JSON.parse(closing.stdout).board } catch {}
       // A board left running keeps its script, so the stop command named here can still run it.
-      if (!stop || stop.error || stop.status !== 0) {
+      if (closing.error || (board !== 'none' && board !== 'stopped')) {
         process.exitCode = 1
         process.stdout.write(`${words('removeStopFailed', { command: `${launcher} stop` })}\n`)
         return

@@ -102,7 +102,7 @@ node "$HOME/.agent-board/agent-board.mjs"
 In a terminal, `remove` (`npx @wenyuchiou/agent-board remove`) says in two lines what goes and that `progress.md`
 and its history stay, asks once (`Remove now? [y/N]`; Enter means no), and after a yes stops the board this data folder
 runs when the removal takes its script, removes the files, and says so in a line or two; `--verbose` lists each file
-first: the board of that data folder (with `--data-dir`, not one `CLAUDE_PROGRESS_FILE` names). If that board cannot be stopped, or its address record cannot be read, nothing is removed, so its stop command still works. Remove runs the board script to stop it only when no other account could have put it there or change it: on POSIX the script is yours and writable by you alone, and no folder above it is writable by a group or other accounts (sticky folders such as `/tmp` aside); on Windows it is inside your home folder. Otherwise it removes nothing; stop the board yourself, then remove again. The yes covers only the
+first. The board is the one the install recorded, not one `CLAUDE_PROGRESS_FILE` names, and setup stops it with its own close request, the one `agent-board stop` sends; it runs no file from the data folder. If that board does not stop (it is sending a reply), or its address record cannot say which board runs (it does not read, is a link, or names another board while its process runs), nothing is removed, so its stop command still works: stop it, then remove again. A record whose process has ended counts as no board. The yes covers only the
 agents the question named. Without a terminal it previews, and `remove --apply` removes, as before.
 
 This direct path works only while its script is installed. If `remove --apply`
