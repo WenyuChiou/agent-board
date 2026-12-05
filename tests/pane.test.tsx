@@ -1953,6 +1953,60 @@ test('a synthetic journal read failure preserves the count only until the local 
   await ui.unmount()
 })
 
+test('the pane names doctor --fix for a busy lock', async ($, on) => {
+  const at = Date.parse('2026-10-16T12:00:00.000Z')
+  const world: World = {
+    files: new Map([[FILE, '## demo-1\n### Demo task\n- [?] Demo step\n']]),
+    mtime: 1,
+    at,
+    hasTasks: true,
+    store: { lang: 'en', autoConnectOff: true, inboxDone: {}, notifyOff: true },
+  }
+  engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/demo-1', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+  const lock = `${FILE}.agent-board-lock`
+  // A crash mid-write: no owner can be read and the lock is a minute old. The
+  // plugin host may have no process to ask about a pid, so this lock needs none.
+  world.files.set(lock, '{"version":1')
+  world.mtimes = { ...world.mtimes, [lock]: at - 60_000 }
+  await ui.press({ key: 'demo-1::Demo task::0::done' })
+  expect(await ui.find({ type: 'Text', text: 'Saving is blocked by a lock that a crash left behind. Run agent-board doctor --fix.' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: EN.journalFailed })).toBeUndefined()
+  expect(world.files.get(JOURNAL)).toBeUndefined()
+  world.files.delete(lock)
+  await $.turn.start({ text: 'Continue demo', turnId: 'shared-lock-journal-retry' })
+  expect(world.files.get(JOURNAL)).toContain(' · Demo step')
+  await ui.unmount()
+})
+
+test("a journal run while a lock taken a moment ago is held leaves the pane's crash banner off", async ($, on) => {
+  const at = Date.parse('2026-10-16T12:00:00.000Z')
+  const lock = `${FILE}.agent-board-lock`
+  const world: World = {
+    files: new Map([[FILE, '## demo-1\n### Demo task\n- [?] Demo step\n']]),
+    mtime: 1,
+    at,
+    hasTasks: true,
+    store: { lang: 'en', autoConnectOff: true, inboxDone: {}, notifyOff: true },
+  }
+  engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/demo-1', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+  // A writer took the lock this instant and has not finished its record. The owner
+  // cannot be read, as in the stuck row above, so only the lock's age keeps the banner off.
+  world.files.set(lock, '{"version":1')
+  world.mtimes = { ...world.mtimes, [lock]: at }
+  await ui.press({ key: 'demo-1::Demo task::0::done' })
+  expect(await ui.find({ type: 'Text', text: EN.sharedLockTerminal })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: EN.journalFailed })).toBeUndefined()
+  expect(world.files.get(JOURNAL)).toBeUndefined()
+  world.files.delete(lock)
+  await $.turn.start({ text: 'Continue demo', turnId: 'live-lock-journal-retry' })
+  expect(world.files.get(JOURNAL)).toContain(' · Demo step')
+  await ui.unmount()
+})
+
 // Synthetic file failures use only the in-memory engine.
 for (const [language, words] of [['en', EN], ['zh-TW', ZH_TW], ['zh-CN', ZH_CN]] as const) {
   for (const failure of ['read', 'write'] as const) {

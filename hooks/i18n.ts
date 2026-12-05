@@ -886,7 +886,9 @@ export const ZH_TW = {
   prunedTurns: (n: number): string => `${n} 則還沒讀的收件匣回合`,
   prunedJoin: (parts: readonly string[]): string => (parts.length < 2 ? parts.join('') : `${parts.slice(0, -1).join('、')}和 ${parts.at(-1)}`),
   prunedLine: (list: string, days: number): string => `最近 ${days} 天清掉了 ${list}`,
-  reporterFailed: (reason: string): string => `進度回報未能儲存（${reason}），請檢查進度檔後再試。`,
+  reporterFailed: (reason: string): string => reason === 'LOCK_BUSY'
+    ? `進度回報未能儲存（${reason}），請執行 agent-board doctor 查看原因。`
+    : `進度回報未能儲存（${reason}），請檢查進度檔後再試。`,
   reporterInvalidStep: (step: string): string => `無法讀取步驟「${step}」，請寫成「- [ ] 步驟」這種格式。`,
   reporterLockDenied: '無法在 progress.md 旁建立檔案（權限遭拒），請檢查資料夾權限後再試。',
   reportKept: '這裡無法寫入看板，所以回報已留在這段對話的輸出裡，會在對話的下一步送到看板，不用做任何事。',
@@ -903,6 +905,12 @@ export const ZH_TW = {
   storageUnknown: '系統回報了意外的錯誤',
   boardStorageFailed: (file: string, why: string): string => `無法安全讀取或更新${file}（${why}），部分改動可能已經存進去；請檢查看板和歷史紀錄，處理好檔案後再試。`,
   boardLocked: (file: string): string => `其他程式正在使用${file}，沒有改動任何檔案。`,
+  sharedLockBanner: '存檔被當機留下的鎖卡住了。按「修復」會把鎖移到一旁，不會刪除任何東西。',
+  sharedLockRepair: '修復',
+  sharedLockTerminal: '存檔被當機留下的鎖卡住了。請執行 agent-board doctor --fix。',
+  sharedLockBusy: '另一個 Agent Board 程式正在存檔，所以沒有移動任何東西。請稍後再按一次。',
+  sharedLockRepaired: '鎖已解除。請再試一次存檔。',
+  sharedLockRepairFailed: '修復沒有成功。請在終端機執行 agent-board doctor --fix 看原因。',
   boardSaveFailed: (file: string, why: string): string => `無法儲存${file}（${why}），沒有改動任何檔案。`,
   pendingNoteRemoveFailed: (file: string, why?: string): string =>
     why ? `無法移除暫存註記 ${file}（${why}）。` : `無法移除暫存註記 ${file}。`,

@@ -381,6 +381,7 @@ export const boardText = (view: View, pending: readonly PendingTurn[], s: String
   const cut = (raw: string, width: number): string => fit(raw, width, isWide)
   const headerLines = (): string[] => {
     const head: string[] = [countLine(view, pending, s, c, o.messaging), '']
+    if (view.isSharedLockBlocked) head.push(c('alert', s.sharedLockTerminal), '')
     if (view.warning) head.push(c('alert', view.warning), '')
     if (view.details) head.push(c('quiet', view.details), '')
     return head
@@ -625,6 +626,7 @@ export const chatText = (
   const rows = [...view.due.map(row => ({ row, mark: '⚑' })), ...view.groups.flatMap(group => group.rows.map(row => ({ row, mark: '▸' })))]
   // Each item is cut whole, never in the middle. A heading belongs to its first item.
   const items: string[] = [chatLine(countLine(view, pending, s, paint({ isColor: false }), messaging), 0, home, isWindows)]
+  if (view.isSharedLockBlocked) items[0] += `\n${s.sharedLockTerminal}`
   if (view.warning) items[0] += `\n${view.warning}`
   if (view.details) items[0] += `\n${view.details}`
   // Questions marked answered are left out and counted, as on the terminal board.
@@ -1086,6 +1088,7 @@ export const boardLayout = (view: View, pending: readonly PendingTurn[], state: 
     const lines: string[] = compactHeader
       ? [
           countLine(view, pending, s, c, o.messaging),
+          ...(view.isSharedLockBlocked ? [c('alert', s.sharedLockTerminal)] : []),
           ...(view.warning ? [c('alert', view.warning)] : []),
           ...(view.details ? [c('quiet', view.details)] : []),
           ...(() => {
@@ -1104,6 +1107,7 @@ export const boardLayout = (view: View, pending: readonly PendingTurn[], state: 
         ]
       : [
           countLine(view, pending, s, c, o.messaging),
+          ...(view.isSharedLockBlocked ? [c('alert', s.sharedLockTerminal)] : []),
           ...(view.warning ? [c('alert', view.warning)] : []),
           ...(view.details ? [c('quiet', view.details)] : []),
           ...((view.stoppedAsking ?? 0) > 0 ? [c('quiet', `${s.stoppedAsking(view.stoppedAsking!)} · ${s.boardKeyOlder}`)] : []),
@@ -1120,7 +1124,7 @@ export const boardLayout = (view: View, pending: readonly PendingTurn[], state: 
     const resultLines = (indent: string): void => {
       if (!hasResult) return
       if (state.copyText !== undefined) lines.push(`${indent}${c('alert', cut(s.boardCopyFailed(''), o.width - indent.length))}`, plain(state.copyText))
-      else if (state.note !== '') {
+      else if (state.note !== '' && !(view.isSharedLockBlocked && state.note === s.sharedLockTerminal)) {
         const notes = wrap(state.note, o.width - indent.length)
         lines.push(...notes.map(line => `${indent}${c(state.tone ?? 'done', line)}`))
       }

@@ -847,7 +847,9 @@ export const EN: Strings = {
   prunedTurns: (n: number): string => `${n} unread inbox ${n === 1 ? 'turn' : 'turns'}`,
   prunedJoin: (parts: readonly string[]): string => (parts.length < 2 ? parts.join('') : `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}`),
   prunedLine: (list: string, days: number): string => `Cleared ${list} in the last ${days} days`,
-  reporterFailed: (reason: string): string => `The report could not be saved (${reason}); check the progress file and retry.`,
+  reporterFailed: (reason: string): string => reason === 'LOCK_BUSY'
+    ? `The report could not be saved (${reason}); run agent-board doctor to find out why.`
+    : `The report could not be saved (${reason}); check the progress file and retry.`,
   reporterInvalidStep: (step: string): string => `Cannot read the step "${step}". Write it as "- [ ] step".`,
   reporterLockDenied: 'Can\'t create files next to progress.md (permission denied); check the folder permissions and retry.',
   reportKept: 'The board cannot be written from here, so the report is kept in this conversation\'s output and reaches the board at the conversation\'s next step. Nothing to do.',
@@ -864,6 +866,12 @@ export const EN: Strings = {
   storageUnknown: 'the system reported an unexpected error',
   boardStorageFailed: (file: string, why: string): string => `Couldn't safely read or update ${file} (${why}), and some changes may already be saved; check the board and history, fix the file, then try again.`,
   boardLocked: (file: string): string => `Another program has ${file} open; nothing was changed.`,
+  sharedLockBanner: 'Saving is blocked by a lock a crash left behind. Repair moves it aside, deleting nothing.',
+  sharedLockRepair: 'Repair',
+  sharedLockTerminal: 'Saving is blocked by a lock that a crash left behind. Run agent-board doctor --fix.',
+  sharedLockBusy: 'Another Agent Board program is saving right now, so nothing was moved. Press again soon.',
+  sharedLockRepaired: 'The lock is clear. Try saving again.',
+  sharedLockRepairFailed: 'Repair did not work. Run agent-board doctor --fix in a terminal to see why.',
   boardSaveFailed: (file: string, why: string): string => `Couldn't save ${file} (${why}); nothing was changed.`,
   pendingNoteRemoveFailed: (file: string, why?: string): string =>
     why ? `Could not remove pending note ${file} (${why}).` : `Could not remove pending note ${file}.`,

@@ -21,7 +21,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { workspaceDigest } from './folder-identity'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
-import { HISTORY_DAYS, historyDaysOf, settingsPath, sweepHistory } from '../hooks/history'
+import { HISTORY_DAYS, historyDaysOf, settingsPath, sharedLock, sweepHistory } from '../hooks/history'
 import { boardLanguage, isLanguageOverridden, settingsLangOf, withBoardSettings } from '../hooks/board-settings'
 import type { SettingsLang } from '../hooks/board-settings'
 import { barStyleName, barStyleOf, nextBarStyle } from '../hooks/progress-bar'
@@ -90,10 +90,11 @@ import { openclawSessionsIn } from './openclaw-receiver'
 import type { OpenclawSession } from './openclaw-receiver'
 import { runMcp } from './board-mcp'
 import { createSettingsAgents } from './settings-agents'
-import { diagnose, doctorOutput } from './doctor'
-import { fixDoctor } from './doctor-fix'
+import { diagnose, doctorOutput, lockState } from './doctor'
+import { fixDoctor, repairSharedLock } from './doctor-fix'
+import { isSharedLockStuck } from '../hooks/lock-state'
 import type { Context as DoctorContext } from './doctor'
-import type { DoctorTest } from './doctor-fix'
+import type { DoctorTest, LockRepairContext } from './doctor-fix'
 
 // The line `/progress connect` puts above the bundle sets it.
 const BAKED = (globalThis as { AGENT_BOARD?: { path?: string; lang?: string; codexRoot?: string } }).AGENT_BOARD ?? {}
@@ -233,6 +234,7 @@ let s = wordsNow()
 // cleared only after a full read, keeping writes made by that view, so a refresh right after a
 // press or view that wrote and then failed still says files may have changed.
 let writes = 0
+let isSharedLockBlocked = false
 
 class BoardFileError extends Error {
   readonly isLocked: boolean
@@ -242,10 +244,14 @@ class BoardFileError extends Error {
     super(code)
     this.isLocked = isRead && writes === 0 && (code === 'EBUSY' || code === 'EAGAIN')
   }
+  get isSharedLockBlocked(): boolean { return !this.isRead && this.code === 'LOCK_BUSY' }
 }
 
-const fileError = (file: string, error: unknown, isRead = false): BoardFileError =>
-  new BoardFileError(file, String((error as { code?: string } | null)?.code ?? 'UNKNOWN'), isRead)
+const fileError = (file: string, error: unknown, isRead = false): BoardFileError => {
+  const code = String((error as { code?: string } | null)?.code ?? 'UNKNOWN')
+  const isLockBusy = code === 'LOCK_BUSY' || (error instanceof Error && error.message === 'LOCK_BUSY')
+  return new BoardFileError(file, isLockBusy ? 'EBUSY' : code, isRead)
+}
 
 const plainFile = (file: string): string => {
   const full = resolve(file)
@@ -256,7 +262,8 @@ const plainFile = (file: string): string => {
 // The terminal board and the page say the same about a file they could not read or write. A held settings lock is
 // named as the writer names it (the folder's real path), so the note names the lock that blocks.
 const storageNote = (error: BoardFileError, isLan = false): string =>
-  error.code === 'SETTINGS_LOCKED' ? s.settingsLocked(isLan ? basename(settingsLockName(error.file)) : settingsLockName(error.file))
+  error.isSharedLockBlocked ? s.sharedLockTerminal
+    : error.code === 'SETTINGS_LOCKED' ? s.settingsLocked(isLan ? basename(settingsLockName(error.file)) : settingsLockName(error.file))
     : error.isLocked ? s.boardLocked(plainFile(error.file))
     : error.isUnchanged ? s.boardSaveFailed(plainFile(error.file), plainReason(s, error.code))
     : s.boardStorageFailed(plainFile(error.file), error.isRead ? plainReadReason(s, error.code) : plainReason(s, error.code))
@@ -364,19 +371,20 @@ const journalToday = (now: number, gone: ReadonlySet<string> = goneBlocksOf(done
 }
 
 // An interactive board also saves those lines to the month's journal, which the weekly report reads.
-let isDoneSaveFailed = false
+let doneSaveError: BoardFileError | null = null
 const saveDoneBlocks = (projects: readonly ProgressProject[], now: number, gone: ReadonlySet<string> = goneBlocksOf(projects)): void => {
   const staleMs = staleTimeoutMs()
+  const file = journalPath(path, now)
   try {
-    isDoneSaveFailed = false
+    doneSaveError = null
     if (doneBlockLines(projects, journalRaw(now), now, staleMs, gone).length === 0) return
-    rewrite(partOf(journalPath(path, now)), past => {
+    rewrite(partOf(file), past => {
       const missing = doneBlockLines(projects, `${journalRaw(now)}\n${past}`, now, staleMs, gone)
       return missing.length === 0 ? null : appendJournal(past, missing, s)
     })
-  } catch {
+  } catch (error) {
     // The board still counts the task through journalToday and tries again on the next read; the warning says the history is not saved.
-    isDoneSaveFailed = true
+    doneSaveError = error instanceof BoardFileError ? error : fileError(file, error)
   }
 }
 
@@ -964,7 +972,8 @@ const readBoardView = (source: string, now: number) => {
   if (pendingQuestionCaptures.size > 0) scheduleQuestionCaptureFlush()
   // A question marked answered in a pane on this machine is kept off the board too.
   const tail = progressHealthCache.tail
-  const warnings = [...(tail === null ? [] : [s.progressIncomplete(tail.tasks)]), ...(isDoneSaveFailed ? [s.journalFailed] : [])]
+  if (isSharedLockBlocked) isSharedLockBlocked = hasStuckSharedLock()
+  const warnings = [...(tail === null ? [] : [s.progressIncomplete(tail.tasks)]), ...(doneSaveError !== null && !doneSaveError.isSharedLockBlocked ? [s.journalFailed] : [])]
   const finished = countManualDone(projects, now, (_key, project, task) => handKeptSeenAt(seen, project, task, now))
   const details = storageDetails(finished, s)
   const health = progressHealthCache.lines
@@ -975,7 +984,7 @@ const readBoardView = (source: string, now: number) => {
   const dropped = inboxDropped(droppedLogCache.text, prunedSince(now))
   const pruned = prunedNote({ ...prunedTotal(pageState.pruned, now), turns: dropped.age + dropped.cap }, s)
   // Proof writes above refresh this snapshot; drawing need not list the directory again.
-  return { ...viewFor(projects, [basename(process.cwd())], now, countDay(journalToday(now, gone), now), manualDoneSeen(projects, seen, now, s), s, answered, seen, viewQuestions, proofs, turns, frozen, observeViewQuestions, gone), ...(warnings.length === 0 ? {} : { warning: warnings.join(' · ') }), ...(finished === 0 ? {} : { isCleanable: true as const }), ...(details === undefined ? {} : { details }), ...(pruned === null ? {} : { pruned }), ...(health.length === 0 ? {} : { health }) }
+  return { ...viewFor(projects, [basename(process.cwd())], now, countDay(journalToday(now, gone), now), manualDoneSeen(projects, seen, now, s), s, answered, seen, viewQuestions, proofs, turns, frozen, observeViewQuestions, gone), ...(isSharedLockBlocked ? { isSharedLockBlocked: true as const } : {}), ...(warnings.length === 0 ? {} : { warning: warnings.join(' · ') }), ...(finished === 0 ? {} : { isCleanable: true as const }), ...(details === undefined ? {} : { details }), ...(pruned === null ? {} : { pruned }), ...(health.length === 0 ? {} : { health }) }
 }
 
 const view = (source = read(path), now = Date.now()) => {
@@ -1123,16 +1132,16 @@ const rewrite = (file: string, change: (text: string, isLast: boolean) => string
   const isSharedFile = file === path || file.startsWith(`${path.replace(/\.md$/i, '')}-journal-`)
   if (!isWriting && isSharedFile) {
     try {
-      return withLocalLock(`${path}.agent-board-lock`, () => {
+      return withLocalLock(sharedLock(path), () => {
+        isSharedLockBlocked = false
         isWriting = true
         try { return rewrite(file, change, onReplaced) } finally { isWriting = false }
       })
     } catch (error) {
       if (error instanceof BoardFileError) throw error
-      // Only a busy lock is a lock error: it still reads as locked (#342). Any other
-      // failure to take the lock is a write failure, so it must not say the file
-      // cannot be read.
       const isLockBusy = error instanceof Error && error.message === 'LOCK_BUSY'
+      if (isLockBusy) isSharedLockBlocked = hasStuckSharedLock()
+      if (isLockBusy && isSharedLockBlocked) throw new BoardFileError(file, 'LOCK_BUSY')
       throw fileError(file, isLockBusy ? { code: 'EBUSY' } : error, isLockBusy)
     }
   }
@@ -2778,7 +2787,14 @@ const serveChild = (): void => {
       // The page names a file it could not read or write the way the terminal board does, for a
       // press and for the board it shows. The page is answered, so the exit code and stderr are
       // left alone. File labels and reasons stay the same on local and network pages.
-      failure: (error, isLan) => (error instanceof BoardFileError ? storageNote(error, isLan) : null),
+      failure: (error, isLan) => error instanceof BoardFileError
+        ? error.isSharedLockBlocked ? s.sharedLockBusy : storageNote(error, isLan)
+        : null,
+      repairLock: () => {
+        const result = repairSharedLock(doctorLockContext())
+        if (result.status === 'repaired') isSharedLockBlocked = false
+        return result
+      },
       idleMs: idleMs(),
       // The page that can answer approvals is the one the board opens itself (D3, #1318).
       // A board that opens no window where it runs says it tried nothing, so the caller opens the page.
@@ -4092,27 +4108,51 @@ const runCliSend = async (): Promise<void> => {
 const PATH_FLAGS: readonly string[] = ['--codex-bin', '--codex-dir', '--cwd', '--data-dir', '--deepseek-dir', '--grok-dir', '--hermes-dir', '--home', '--messages-dir', '--openclaw-dir', '--opencode-dir', '--progress-file', '--project', '--ready-file']
 const LOCAL_PATH_FLAGS: readonly string[] = ['--codex-bin', '--codex-dir', '--data-dir', '--deepseek-dir', '--grok-dir', '--hermes-dir', '--home', '--openclaw-dir', '--opencode-dir', '--progress-file']
 const LOCAL_MODES: readonly string[] = ['--recover-hooks', '--codex-setup', '--codex-doctor', '--codex-version', '--codex-remove', '--remove', '--codex-trust', '--hermes-trust', '--codex-report', '--report', '--codex-event', '--agent-status', '--plan-event', '--mailbox']
-const doctor = async (): Promise<void> => {
-  const home = resolve(flag('--home') ?? homedir())
-  const data = settingsDataDir()
-  const codex = resolve(flag('--codex-dir') ?? (process.env.CODEX_HOME || join(home, '.codex')))
-  const optional = <T>(read: () => T): T | null => {
-    try { return read() } catch (error) { if ((error as { code?: string }).code === 'ENOENT') return null; throw error }
-  }
-  const isFix = hasFlag('--fix')
-  const test = isFix && process.env.AGENT_BOARD_TEST_PID === String(process.ppid)
-    ? (globalThis as { agentBoardDoctorTest?: DoctorTest }).agentBoardDoctorTest : undefined
+const optionalDoctorFile = <T>(read: () => T): T | null => {
+  try { return read() } catch (error) { if ((error as { code?: string }).code === 'ENOENT') return null; throw error }
+}
+const doctorLockContext = (test?: DoctorTest): LockRepairContext => {
   const owner = (pid: number) => {
     if (test?.('owner', String(pid)) === 'unknown') return 'unknown' as const
     try { process.kill(pid, 0); return 'alive' as const } catch (error) { return (error as { code?: string }).code === 'ESRCH' ? 'dead' as const : 'unknown' as const }
   }
+  return { progress: path, now: Date.now(), words: s, owner, fs: {
+    read: file => {
+      const found = readSettings(file)
+      if (found.kind === 'unsafe') throw new Error()
+      return found.kind === 'ok' ? found.text : null
+    },
+    mtime: file => optionalDoctorFile(() => {
+      const stat = lstatSync(file)
+      if (!stat.isFile()) throw new Error()
+      return stat.mtimeMs
+    }),
+    list: dir => optionalDoctorFile(() => readdirSync(dir, { withFileTypes: true }).filter(entry => entry.isFile()).map(entry => entry.name)) ?? [],
+  } }
+}
+
+const hasStuckSharedLock = (): boolean => {
+  try {
+    const state = lockState(doctorLockContext(), sharedLock(path))
+    return state.exists && isSharedLockStuck(state.owner, state.ageMs)
+  } catch { return false }
+}
+
+const doctor = async (): Promise<void> => {
+  const home = resolve(flag('--home') ?? homedir())
+  const data = settingsDataDir()
+  const codex = resolve(flag('--codex-dir') ?? (process.env.CODEX_HOME || join(home, '.codex')))
+  const isFix = hasFlag('--fix')
+  const test = isFix && process.env.AGENT_BOARD_TEST_PID === String(process.ppid)
+    ? (globalThis as { agentBoardDoctorTest?: DoctorTest }).agentBoardDoctorTest : undefined
+  const lockContext = doctorLockContext(test)
   let connector: ConnectTransaction['state'] | undefined
   const setupArgs = ['--codex-doctor', '--home', home, '--data-dir', data, '--progress-file', path, '--json']
   for (const name of ['--codex-dir', '--grok-dir', '--hermes-dir', '--opencode-dir', '--openclaw-dir', '--deepseek-dir']) {
     const value = flag(name)
     if (value !== undefined) setupArgs.push(name, value)
   }
-  const context: DoctorContext = { home, data, progress: path, now: Date.now(), words: s, owner,
+  const context: DoctorContext = { ...lockContext, home, data,
     claude: process.env.CLAUDE_CONFIG_DIR || join(home, '.claude'),
     connected: () => {
       if (!existsSync(home)) return []
@@ -4140,21 +4180,8 @@ const doctor = async (): Promise<void> => {
       }
     },
     versions: { script: boardVersion, launcher: process.env.AGENT_BOARD_PACKAGE_VERSION },
-    fs: {
-      read: file => {
-        const found = readSettings(file)
-        if (found.kind === 'unsafe') throw new Error()
-        return found.kind === 'ok' ? found.text : null
-      },
-      mtime: file => optional(() => {
-        const stat = lstatSync(file)
-        if (!stat.isFile()) throw new Error()
-        return stat.mtimeMs
-      }),
-      list: dir => optional(() => readdirSync(dir, { withFileTypes: true }).filter(entry => entry.isFile()).map(entry => entry.name)) ?? [],
-    },
     server: async () => {
-      const file = [join(runtimeAddressFolder(), addressFileName(board(path))), oldServeFile].find(file => optional(() => lstatSync(file)) !== null)
+      const file = [join(runtimeAddressFolder(), addressFileName(board(path))), oldServeFile].find(file => optionalDoctorFile(() => lstatSync(file)) !== null)
       if (file === undefined) return { state: 'absent' }
       const stamp = lstatSync(file)
       // Doctor only pings loopback and must do so without starting an ownership or ACL probe.
@@ -4162,7 +4189,7 @@ const doctor = async (): Promise<void> => {
       const running = parseRunning(read(file))
       if (running === null || new URL(running.url).port !== String(running.port)) return { state: 'unknown' }
       const answer = await ping(running, 500)
-      if (answer === 'silent') return { state: owner(running.pid) === 'dead' ? 'gone' : 'unknown' }
+      if (answer === 'silent') return { state: lockContext.owner(running.pid) === 'dead' ? 'gone' : 'unknown' }
       if (answer === null || typeof answer.path !== 'string' || board(answer.path) !== board(path)) return { state: 'gone' }
       const version = typeof answer.version === 'string' ? answer.version : answer.built === built() ? boardVersion
         : RELEASED.find(entry => entry.board.some(hash => hash === answer.built))?.version
