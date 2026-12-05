@@ -205,7 +205,7 @@ const steps = [
     assert.ok(questions(result).length === 1 && result.includes(setupQuestion), 'Initial setup question count: ' + questions(result).length)
     assert.ok(lines(result) <= 8, 'Initial setup printed ' + lines(result) + ' lines')
   }),
-  check(2, 'first open launches once, is usable within 4,000 ms, and opens on 需要你', async state => {
+  check(2, 'first open launches once, is usable within 4,000 ms, and opens on 需要你', async (state, t) => {
     const { world } = state
     const board = state.board = await useBoard(world, state.shape)
     block(world, { agent: 'codex', resume: agentSession, dir: world.root, title, state: 'waiting', steps: ['- [?] ' + question] })
@@ -229,11 +229,13 @@ const steps = [
     // The limit covers a cold browser start too (slow on Linux runners); the draw is timed from navigation.
     const page = await readInBrowser(state.server.url, { limitMs: 30_000, pollMs: 40 })
     const failures = []
-    requireCap(failures, 'cold draw ms', launchMs + page.firstDrawnMs, 4000)
+    const coldMs = launchMs + page.firstDrawnMs
+    t.diagnostic('cold draw ms: ' + Math.round(coldMs))
+    requireCap(failures, 'cold draw ms', coldMs, 4000)
     if (!page.defaultView.some(view => view.startsWith(ZH_TW.pgNeeds))) failures.push('the active first view is not 需要你')
     assert.ok(!failures.length, failures.join(', '))
   }),
-  check(3, 'a second run with the page minimized launches nothing', async ({ board, server, launch, world, isColdBlocked }) => {
+  check(3, 'a second run with the page minimized launches nothing', async ({ board, server, launch, world, isColdBlocked }, t) => {
     if (isColdBlocked) return 'No cold-launched window to minimize in this sandbox'
     const page = await hidePage(server)
     try {
@@ -241,6 +243,7 @@ const steps = [
       const began = performance.now()
       ok(await launch([]), 'Warm open')
       const elapsed = performance.now() - began
+      t.diagnostic('warm return ms: ' + Math.round(elapsed))
       const failures = []
       requireCap(failures, 'extra launches', board.opened.read().launches - before, 0)
       requireCap(failures, 'warm return ms', elapsed, 1500)
@@ -250,13 +253,15 @@ const steps = [
         else {
           const focused = await page.held
           assert.ok(focused?.front === readFileSync(marker, 'utf8'), 'The existing window heard the front mark')
-          requireCap(failures, 'window front ms', focused.receivedAt - began, 1500)
+          const frontMs = focused.receivedAt - began
+          t.diagnostic('window front ms: ' + Math.round(frontMs))
+          requireCap(failures, 'window front ms', frontMs, 1500)
         }
       }
       assert.ok(!failures.length, failures.join(', '))
     } finally { await page.stop() }
   }),
-  check(4, 'the huge preset stays within the first reply and first draw caps', async ({ world, server, isColdBlocked }) => {
+  check(4, 'the huge preset stays within the first reply and first draw caps', async ({ world, server, isColdBlocked }, t) => {
     const original = world.read('progress.md')
     try {
       const huge = hugePreset ??= heavyProgress('huge', { now: world.now })
@@ -300,7 +305,7 @@ const steps = [
           chromiumUnavailable = 'Chromium debugging connection unavailable in this sandbox'
         }
       }
-      if (failures.length && chromiumUnavailable) failures.push(chromiumUnavailable)
+      if (chromiumUnavailable) t.diagnostic(chromiumUnavailable)
       assert.ok(!failures.length, failures.join(', '))
       return chromiumUnavailable
     } finally { world.write('progress.md', original) }
@@ -329,6 +334,7 @@ const steps = [
     block(world, { agent: 'codex', session: 'a1000002', resume: actor.session, dir: world.root, title: idleTitle, state: 'working', steps: ['- [~] Ready for the next synthetic instruction'] })
     const connector = await NATIVE_RECEIVERS.codex.attach({ world, server }, actor)
     try {
+      await server.openView('working')
       const id = await sendFromPage(server, idleTitle, instruction)
       await waitForReceipt(server, id, 'acknowledged')
       assert.equal(actor.received.length, 1, 'Turn starts after the instruction')
@@ -337,24 +343,37 @@ const steps = [
   }),
   check(7, 'a 92-NUL lock shows the banner and doctor --fix clears it', async ({ world, board, server }) => {
     const lock = world.path + '.agent-board-lock'
+    const gate = lock + '.recover'
+    const task = 'Verify board repair'
+    const step = 'Write after doctor'
+    const progress = world.read('progress.md') + '\n## Repair\n### ' + task + '\n- [ ] ' + step + '\n'
+    world.write('progress.md', progress)
+    await server.openView('all', ZH_TW.pgOthers)
+    // A gate left by a crash prevents automatic recovery from clearing the NUL lock before doctor can see it.
     writeFileSync(lock, Buffer.alloc(92))
+    writeFileSync(gate, Buffer.alloc(92))
     const stale = new Date(world.now - 60 * 60 * 1000)
     utimesSync(lock, stale, stale)
+    utimesSync(gate, stale, stale)
     try {
-      const hasBanner = /LOCK_STUCK|doctor --fix/.test(await server.page())
-      const fixed = await command(world, ['doctor', '--fix', ...board.viewArgs])
+      await server.press(task, ZH_TW.serveTickNext(step))
+      assert.equal(world.read('progress.md'), progress, 'The stuck lock blocked the board write')
+      const hasBanner = (await server.page()).includes(ZH_TW.sharedLockBanner)
+      const fixed = await command(world, ['doctor', '--fix', '--json', ...board.viewArgs])
+      const repair = JSON.parse(fixed.stdout)
       const failures = []
       if (!hasBanner) failures.push('no stuck-lock banner')
-      if (fixed.status !== 0 || existsSync(lock)) failures.push('doctor --fix did not clear the lock')
-      if (!existsSync(lock)) {
-        world.env.CODEX_THREAD_ID = idleSession
-        const report = await run(world, ['--codex-report'], {
-          input: JSON.stringify({ project: 'life', title: 'Write after doctor', state: 'working', steps: ['- [~] Verify the lock repair'] }),
-        })
-        if (report.status !== 0 || !world.read('progress.md').includes('Write after doctor')) failures.push('board write did not persist after repair')
+      if (existsSync(lock) || existsSync(gate) || !repair.repairs?.results.some(one => one.code === 'LOCK_STUCK' && one.status === 'moved') || repair.probe?.status !== 'passed') {
+        failures.push('doctor --fix did not clear the lock (exit ' + fixed.status + ')')
+      } else {
+        await server.press(task, ZH_TW.serveTickNext(step))
+        if (!world.read('progress.md').includes('- [x] ' + step)) failures.push('board write did not persist after repair')
       }
+      if (fixed.status !== 0) failures.push('doctor --fix exit ' + fixed.status + ' (' + repair.checks?.filter(one => one.status === 'finding' || one.status === 'unavailable').map(one => one.code + (one.agent ? ':' + one.agent : '')).join(' ') + ')')
       assert.ok(!failures.length, failures.join(', '))
-    } finally { if (existsSync(lock)) rmSync(lock) }
+    } finally {
+      for (const file of [lock, gate]) rmSync(file, { force: true })
+    }
   }),
   check(8, 'an update from 0.25.1 asks one question of 400 characters or less and keeps settings', async state => {
     const { world, board, shape } = state
@@ -403,10 +422,12 @@ const steps = [
     try {
       const result = shape === 'plugin'
         ? { status: 0, stdout: (await pluginConnect(world, 'remove')).text ?? '', stderr: '' }
-        : await command(world, ['remove', '--apply', ...installArgs(world)])
+        : await command(world, ['remove', ...installArgs(world)], 'y\n')
       const failures = []
       if (result.status !== 0) failures.push('remove exit ' + result.status)
-      requireCap(failures, 'remove lines', lines(output(result)), 2)
+      const [, afterPrompt] = output(result).split('[y/N]')
+      if (shape === 'setup' && (questions(output(result)).length !== 1 || afterPrompt === undefined)) failures.push('remove did not ask once')
+      requireCap(failures, 'remove lines', lines(shape === 'plugin' ? output(result) : afterPrompt ?? ''), 2)
       if (before !== hash(world.path)) failures.push('progress.md changed')
       if (server.isOwned()) failures.push('the owned page server is still running')
       if (existsSync(world.script)) failures.push('the installed board script remains')
@@ -419,12 +440,10 @@ const completed = new Map(steps.map(step => [step.id, 0]))
 const waiting = new Set()
 // Remove each entry when its missing behavior lands. Every TODO runs the same checks.
 const pending = {
-  1: { todo: 'waits for #2146 (short setup output)', symptom: /Initial setup printed/ },
-  2: { todo: 'waits for #2145 (opens on 需要你) and #2141 (cold open within 4,000 ms)', symptom: /active first view is not 需要你|cold draw ms/ },
-  3: { todo: 'waits for #2141 (window back within 1,500 ms)', symptom: /warm return ms|window front ms/ },
-  4: { todo: 'waits for #2202 (capped list and on-demand notes) and #2145 (first draw caps on 需要你)', symptom: /first API bytes|first API ms|list line characters|full notes|item open|DOM elements|visible characters|active first view is not 需要你|Chromium debugging connection unavailable/ },
-  7: { todo: 'waits for #2133 (stuck-lock banner and doctor --fix)', symptom: /no stuck-lock banner|doctor --fix did not clear/ },
-  9: { todo: 'waits for #2146 (short remove output and owned-window close)', symptom: /remove lines|owned page server is still running/ },
+  4: { todo: 'waits for #2143 (list latency and on-demand notes, PR #2202) and #2291 (200 KB list)', symptom: /first API bytes|first API ms|list line characters|full notes|item open/ },
+  // doctor --fix clears the lock in all four; it exits 1 only on setup findings (#2303).
+  7: { todo: 'waits for #2303 (doctor reads Cursor as not set up right after setup)', symptom: /^doctor --fix exit 1 \((SETUP_INCOMPLETE:cursor|HOOKS_UNTRUSTED:(codex|hermes))( (SETUP_INCOMPLETE:cursor|HOOKS_UNTRUSTED:(codex|hermes)))*\)$/ },
+  9: { shape: 'plugin', todo: 'waits for #2146 (plugin removal closes the owned window)', symptom: /^the owned page server is still running$/ },
 }
 
 test('the setup guide and README show the same setup, open and update on their first screens', () => {
@@ -451,11 +470,12 @@ for (const shape of ['setup', 'plugin']) {
         const state = { world, shape, start, previous: prior && readFileSync(prior.board, 'utf8') }
         const unexpected = []
         for (const step of steps) {
-          const known = pending[step.id]
+          const entry = pending[step.id]
+          const known = entry?.shape && entry.shape !== shape ? undefined : entry
           const todo = known?.todo
           await t.test(step.title, todo ? { todo } : {}, async tStep => {
             try {
-              const blocked = await step.runStep(state)
+              const blocked = await step.runStep(state, tStep)
               if (blocked) { return tStep.skip(blocked) }
               completed.set(step.id, completed.get(step.id) + 1)
             } catch (error) {
