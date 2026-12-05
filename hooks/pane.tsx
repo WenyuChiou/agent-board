@@ -13,6 +13,7 @@ import type { PressOutcome, ProgressAnswer, ProgressPressResult, ProgressStepSta
 import type { Strings } from './i18n'
 import { ZH_TW } from './i18n'
 import { displayColumns } from './board'
+import { NEEDS_SHOWN } from './question-aging'
 import { agentLabel } from './strings'
 import { askColor, stepColor, toneColor } from './palette'
 import type { Palette } from './palette'
@@ -40,7 +41,7 @@ const shortContext = (text: string): string => text.length <= 400 ? text : `${te
 // Secondary text takes the palette's `muted`, never the terminal's dim, so it stays
 // readable on a light background.
 
-export const PANE_WAITING_SHOWN = 7
+export const PANE_WAITING_SHOWN = NEEDS_SHOWN
 export const PANE_ACTIVE_SHOWN = 5
 export const PANE_MAX_LINES = 5
 
@@ -132,6 +133,7 @@ export const pressTarget = (view: View, button: string, s: Strings = ZH_TW): { k
   if (button === 'section::steps') return { key: button, revision: '', label: view.current?.title ?? '' }
   if (button === 'section::waiting') return { key: button, revision: '', label: s.sectionWaiting }
   if (button === 'section::waitingAll') return { key: button, revision: '', label: s.sectionWaiting }
+  if (button === 'section::waitingOthers') return { key: button, revision: '', label: s.groupWaitOthersCount(view.waitingOthers?.length ?? 0) }
   if (button === 'section::due') return { key: button, revision: '', label: s.sectionDue }
   if (button === 'section::recent') return { key: button, revision: '', label: s.sectionRecent }
   if (button.startsWith('section::more:project:')) return { key: button, revision: '', label: button.slice('section::more:project:'.length) }
@@ -146,7 +148,7 @@ export const pressTarget = (view: View, button: string, s: Strings = ZH_TW): { k
   if (button === 'continue' && view.current !== null) return { key: button, revision: JSON.stringify([view.current.title, view.current.steps]), label: view.current.title }
   if (button === 'clean') return { key: button, revision: '', label: s.cleanUp }
   if (button === 'archive') return { key: button, revision: '', label: view.recent.map(item => item.title).join(', ') }
-  const asks = [...view.waiting, ...view.hidden, ...(view.reminder ?? []), ...(view.older ?? [])]
+  const asks = [...view.waiting, ...view.hidden, ...(view.waitingOthers ?? []), ...(view.reminder ?? []), ...(view.older ?? [])]
   const ask = asks.sort((a, b) => b.key.length - a.key.length).find(item => button === `ask::${item.key}` || button.startsWith(`${item.key}::`))
   if (ask !== undefined) return { key: ask.key, revision: JSON.stringify([ask.questionId, ask.text, ask.note]), label: ask.task }
   const rows = [...view.due, ...view.active, ...view.idle, ...view.stopped, ...view.groups.flatMap(group => group.rows), ...(view.doneRows ?? []).filter(row => row.confirm != null)]
@@ -505,7 +507,7 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
       {item.note === '' && item.context !== '' && muted(s.contextLine(shortContext(item.context)))}
       {item.when !== '' && muted(item.when)}
       {item.canHide === false ? muted(s.questionReviewOnly) : isLiveAsk(item) && muted(s.archiveLive)}
-      {askActions(item)}
+      {item.ageStage !== 'older' && askActions(item)}
       {item.canHide === false && item.questionId !== undefined && item.key.startsWith('retained::') && (
         <Box marginTop={1} flexDirection="column">
           <Button key={`${item.key}::resolve`} onPress={() => actions.resolve(item)}>{s.resolveQuestion}</Button>
@@ -632,11 +634,7 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
               </Text>
             </Box>
             {messageLine(it.item)}
-            {!(model.expanded === it.item.key && (
-              isOpen('waiting') && view.waiting.some(item => item.key === it.item.key) ||
-              isOpen('reminder') && (view.reminder ?? []).some(item => item.key === it.item.key) ||
-              isOpen('older') && (view.older ?? []).some(item => item.key === it.item.key)
-            )) && askDetail(it.item)}
+            {askDetail(it.item)}
           </Box>
         )}
         {it.type === 'due' && rowFocus(it.row, `⚑ ${it.row.due?.left ?? ''}`, 'alert')}
@@ -835,6 +833,10 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
   const extraDone = [...unconfirmedDoneByKey.values()].filter(row => !view.recent.some(one => one.key === row.key))
   const recentCount = view.recent.length + extraDone.length
   const hasBulkArchivableRecent = view.recent.some(item => !unconfirmedDoneByKey.has(item.key))
+  const focusedAsk = view.focus?.type === 'ask' ? view.focus.item.key : undefined
+  const additionalWaiting = view.waiting.filter(item => item.key !== focusedAsk)
+  const waitingLimit = PANE_WAITING_SHOWN - Number(focusedAsk !== undefined)
+  const earlierCount = (view.older?.length ?? 0) + view.hidden.length
 
   const isEmpty =
     view.current === null &&
@@ -900,14 +902,9 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
           {`▸ ${s.sectionRecent} (${recentCount})`}
         </Button>
       ) : null,
-      view.hidden.length > 0 ? (
-        <Button key="section::hidden" plain onPress={buttonPress('section::hidden', () => actions.toggleSection('hidden'), true)}>
-          {`▸ ${s.hiddenCount(view.hidden.length)}`}
-        </Button>
-      ) : null,
-      (view.older?.length ?? 0) > 0 ? (
+      earlierCount > 0 ? (
         <Button key="section::older" plain onPress={buttonPress('section::older', () => actions.toggleSection('older'), true)}>
-          {`▸ ${s.sectionOlderQuestions} (${view.older!.length})`}
+          {`▸ ${s.groupOlderCount(earlierCount)}`}
         </Button>
       ) : null,
     ]
@@ -1023,16 +1020,22 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
       {card()}
       {view.current === null && view.pr !== null && <Box marginTop={1}>{prLine(view.pr)}</Box>}
 
-      {view.waiting.length > 0 && fold('waiting', s.sectionWaiting, view.waiting.length, 'warn', '')}
-      {isOpen('waiting') && (isOpen('waitingAll') ? view.waiting : view.waiting.slice(0, PANE_WAITING_SHOWN)).map(waitingRow)}
-      {isOpen('waiting') && !isOpen('waitingAll') && view.waiting.length > PANE_WAITING_SHOWN && (
+      {additionalWaiting.length > 0 && fold('waiting', s.sectionWaiting, view.waiting.length, 'warn', '')}
+      {isOpen('waiting') && (isOpen('waitingAll') ? additionalWaiting : additionalWaiting.slice(0, waitingLimit)).map(waitingRow)}
+      {isOpen('waiting') && !isOpen('waitingAll') && additionalWaiting.length > waitingLimit && (
         <Box flexDirection="column" paddingLeft={1}>
           <Button key="section::waitingAll" plain onPress={buttonPress('section::waitingAll', () => actions.toggleSection('waitingAll'), true)}>
-            {s.groupMore(view.waiting.length - PANE_WAITING_SHOWN)}
+            {s.groupMore(additionalWaiting.length - waitingLimit)}
           </Button>
           {cardResult('section::waitingAll')}
         </Box>
       )}
+      {(view.waitingOthers?.length ?? 0) > 0 && <Box flexDirection="column">
+        <Button key="section::waitingOthers" plain onPress={buttonPress('section::waitingOthers', () => actions.toggleSection('waitingOthers'), true)}>
+          {s.groupWaitOthersCount(view.waitingOthers!.length)}
+        </Button>
+        {isOpen('waitingOthers') && view.waitingOthers?.map(waitingRow)}
+      </Box>}
       {(view.stoppedAsking ?? 0) > 0 && <Box flexDirection="column">
         <Button key="section::stoppedAsking" plain onPress={buttonPress('section::stoppedAsking', () => actions.toggleSection('older'), true)}>
           {`${isOpen('older') ? '▾' : '▸'} ${s.stoppedAsking(view.stoppedAsking!)}`}
@@ -1041,9 +1044,10 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
       </Box>}
       {(['reminder', 'older'] as const).map(id => {
         const items = view[id] ?? []
+        const count = id === 'older' ? earlierCount : items.length
         const shownItems = id === 'older' && !isOpen('olderAll') ? items.slice(0, OLDER_SHOWN) : items
-        return items.length === 0 ? null : <Box flexDirection="column">
-          {fold(id, id === 'reminder' ? s.sectionQuestionReminders : s.sectionOlderQuestions, items.length, 'quiet', s.questionAgingHint)}
+        return count === 0 ? null : <Box flexDirection="column">
+          {fold(id, id === 'reminder' ? s.sectionQuestionReminders : s.sectionOlderQuestions, count, 'quiet', items.length === 0 ? '' : s.questionAgingHint)}
           {isOpen(id) && shownItems.map(item => <Box flexDirection="column">{waitingRow(item)}{muted(item.when)}</Box>)}
           {isOpen(id) && shownItems.length < items.length && <Button key="section::olderAll" plain onPress={buttonPress('section::olderAll', () => actions.toggleSection('olderAll'), true)}>{s.showAllQuestions(items.length)}</Button>}
           {cardResult('section::olderAll')}
@@ -1055,7 +1059,7 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
           {muted(model.resolveResult?.text ?? '')}
         </Box>
       )}
-      {view.hidden.length > 0 && (
+      {isOpen('older') && view.hidden.length > 0 && (
         <Box flexDirection="column" marginTop={1}>
           <Button key="section::hidden" plain onPress={buttonPress('section::hidden', () => actions.toggleSection('hidden'), true)}>
             {`${isOpen('hidden') ? '▾' : '▸'} ${s.hiddenCount(view.hidden.length)}`}
@@ -1063,7 +1067,7 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
           {cardResult('section::hidden')}
         </Box>
       )}
-      {isOpen('hidden') && view.hidden.map(hiddenRow)}
+      {isOpen('older') && isOpen('hidden') && view.hidden.map(hiddenRow)}
       {view.idle.length > 0 && (
         <Box flexDirection="column" marginTop={1}>
           <Button key="section::idle" plain onPress={buttonPress('section::idle', () => actions.toggleSection('idle'), true)}>

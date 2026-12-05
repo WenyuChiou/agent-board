@@ -1256,13 +1256,14 @@ const lookAtStore = async ($: EngineInterface, path: string): Promise<void> => {
 // read. A store that does not parse counts nothing as queued.
 // The last answer is kept for the same view and the same text: the view cache hands back one view for the same
 // inputs, so a redraw parses nothing again.
-let queuedLast: { view: View; text: string; lang: string; shown: View } | null = null
+let queuedLast: { view: View; text: string | null; lang: string; shown: View } | null = null
 const withQueued = async ($: EngineInterface, view: View, s: Strings): Promise<View> => {
   const text = await read($, queuedStore)
-  if (text === null) return view
   if (queuedLast !== null && queuedLast.view === view && queuedLast.text === text && queuedLast.lang === s.lang) return queuedLast.shown
   let shown = view
-  try { shown = withQueuedAnswers(view, await pendingTurns($), s, queuedMessagingOf(text, view.now)) } catch {}
+  try { shown = withQueuedAnswers(view, await pendingTurns($), s, text === null ? undefined : queuedMessagingOf(text, view.now)) } catch {
+    shown = withQueuedAnswers(view, [], s, undefined)
+  }
   queuedLast = { view, text, lang: s.lang, shown }
   return shown
 }

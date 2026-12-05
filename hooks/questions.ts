@@ -347,6 +347,12 @@ export const inboxQuestionOrigin = (source: QuestionSource): { session: string; 
   const at = 'sourceAt' in data ? data.sourceAt : 'at' in data ? data.at : undefined
   return typeof at === 'number' && Number.isFinite(at) && at > 0 ? { session: data.session, at } : null
 }
+
+export const isClosedInboxQuestion = (source: QuestionSource): boolean => {
+  if (source.kind !== 'inbox') return false
+  const data = parsedJson(source.data)
+  return data !== null && typeof data === 'object' && 'isClosed' in data && data.isClosed === true
+}
 // An inbox ask has no task title, so the block its session writes later is known by the full id alone.
 const isSameAsker = (source: QuestionSource | undefined, row: QuestionSource): boolean => {
   if (source?.kind !== 'inbox') return false

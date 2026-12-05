@@ -340,9 +340,7 @@ export const boardDocument = (
       ...(mine === undefined ? {} : messageOf(mine.agent, mine.nativeSession, mine.at)),
     }
   }
-  const needsRefs: Ref[] = group === undefined ? grouped.asks.map(ask => page.needs.cards.find(ref => ref.key === ask.key) ?? {
-    key: ask.key, kind: 'question', agent: ask.agent, project: ask.project, repo: ask.project, at: ask.at ?? 0,
-  }) : page.needs.cards
+  const needsRefs = page.needs.cards
   // An answer queued for the session's next turn is handled for the person, as on the page: it is listed under
   // `queued`, not under `needs`, and `counts.needs` leaves it out (#1296).
   const handled = new Set(page.needs.handled)
@@ -360,7 +358,7 @@ export const boardDocument = (
       text: clean(isStuck ? one.title || '' : one.text || ''),
       note: note ? clean(note) : null,
       options: (isStuck ? [] : one.answers ?? []).map(clean),
-      askedAt: iso(one.at ?? ref.at),
+      askedAt: iso(ref.at),
       age: age(ref),
       mayBeClosed: !isStuck && one.mayBeClosed === true,
       // A question's card shows what the page's does: the answer sent to it, or the last message to its session that
@@ -369,7 +367,7 @@ export const boardDocument = (
     }
   }
   const needs = needsRefs.filter(ref => !handled.has(ref.key)).map(asNeed)
-  const queued = needsRefs.filter(ref => handled.has(ref.key)).map(asNeed)
+  const queued = [...needsRefs, ...page.needs.older].filter(ref => handled.has(ref.key)).map(asNeed)
   const byTime = (left: Ref, right: Ref): number => right.at - left.at
   const workingKeys = new Set(page.working.map(ref => ref.key))
   const working = page.working.map(row)

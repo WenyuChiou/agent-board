@@ -85,13 +85,15 @@ test('the pane counts a queued answer as handled and queued, as the page, --stat
   assert.equal(shown.overview.waiting, 1)
   assert.equal(shown.overview.queued, counts.queued)
   assert.equal(shown.overview.queued, 1)
-  // The cards stay listed; only the count moves.
-  assert.equal(shown.waiting.length, 2)
+  assert.deepEqual(shown.waiting.map(item => item.text), ['Keep the draft?'])
+  assert.deepEqual(shown.older.map(item => item.text), ['Blue or green?'])
   const line = statusLine(shown, EN)
   assert.ok(line.startsWith(`● ${EN.statusWaiting(1)}`), line)
   assert.ok(line.includes(EN.boardQueuedCount(1)), line)
   assert.ok(line.indexOf(EN.statusWaiting(1)) < line.indexOf(EN.boardQueuedCount(1)), line)
-  // No store, or no message from the board: the view is the one built.
-  assert.equal(withQueuedAnswers(before, [], EN, undefined), before)
-  assert.equal(withQueuedAnswers(before, [], EN, { connections: [], mailboxes: [], messages: [] }), before)
+  for (const empty of [undefined, { connections: [], mailboxes: [], messages: [] }]) {
+    const current = withQueuedAnswers(before, [], EN, empty)
+    assert.equal(current.overview.waiting, 2)
+    assert.deepEqual(current.older, [])
+  }
 })

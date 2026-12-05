@@ -3,6 +3,7 @@ import { answersOf, boardItems, fingerprint, guardStep, olderKey, remainingInbox
 import type { BoardItem, PendingTurn } from './board'
 import { clipLine, LABEL_ROOM, LINE_ROOM } from './clip'
 import { groupBoard } from './grouping'
+import { NEEDS_SHOWN } from './question-aging'
 import type { Bucket, Card, GroupedQuestion, GroupedTask, Quiet, RepoOf } from './grouping'
 import { AGENT_ALIASES, agentFade, agentMarkCss, agentRowCss, boardIcon, boardLogo, faviconLink, ICON_CSS, LOGO_CSS, LOGO_STATES, filterStore, GITHUB_PATH, htmlLang, motionCss, pageBaseCss, pageTokens, POWER_PATH, sheetCss, themeHead } from './page-look'
 import { settingsCss, settingsPanel, settingsScript, settingsToggle } from './page-settings'
@@ -78,8 +79,8 @@ export const rowReceipt = (agent: string, session: string | undefined, messages:
   return { receipt: { id: one.id, status, reply: one.reply, error: one.error, text: one.text, ...(one.line === undefined ? {} : { line: one.line }), ...(one.wake === undefined ? {} : { wake: one.wake }), ...(one.hasAccepted === true ? { hasAccepted: true } : {}), ...(isSurfaceLost(one) ? { isSurfaceLost: true as const } : {}), ...(isFailedReceipt({ ...one, isSurfaceLost: isSurfaceLost(one) }) ? { isFailed: true as const } : {}), ...(one.isAfterAppQuit === true ? { isAfterAppQuit: true as const } : {}), isMailbox: isMailboxTarget(one.target), when: relativeTime(one.updated, now, s), ...(shown === null ? {} : { shown: { state: shown.state, line: shown.line, tone: shown.tone } }) } }
 }
 // The person's answer to this question reached its session: the session took it, or replied.
-const isAnswerHanded = (messages: readonly Pick<ShownMessage, 'answers' | 'status' | 'hasAccepted'>[], questionId: string): boolean =>
-  messages.some(message => message.answers === questionId && (message.status === 'acknowledged' || message.status === 'accepted' || message.status === 'uncertain' && message.hasAccepted === true))
+const isAnswerHanded = (message: Pick<ShownMessage, 'status' | 'hasAccepted'>): boolean =>
+  message.status === 'acknowledged' || message.status === 'accepted' || message.status === 'uncertain' && message.hasAccepted === true
 const isClaudeAgent = (agent: string): boolean => agent === '' || agent.toLowerCase() === 'claude'
 // The state a card's route is read for: a session whose progress record ended or whose target is closed is
 // ended, one at work is working, any other (waiting on a question, done) is idle.
@@ -207,6 +208,10 @@ export type ServeStep = {
 }
 
 export type ServeAsk = {
+  askedAt?: number
+  isApproval?: true
+  isUnsure?: true
+  isHandled?: true
   at?: number
   dir?: string | null
   when?: string
@@ -346,9 +351,9 @@ export type ServeHidden = { key: string; project: string; agent: string; isOwn?:
 // canArchive, fp: an ended session's question archives its task from the shelf, checked against the line as drawn (#155).
 export type ServeRetained = { key: string; canHide: boolean; unhideKey?: string; canArchive?: true; fp?: string; project: string; agent: string; isOwn?: true; surface?: string; task: string; text: string; note: string; context: string; contextLine?: string; when: string; questionId?: string; at?: number; dir?: string | null; receipt?: Receipt }
 
-export type ServeTurn = { key: string; project: string; agent: string; text: string; isQuestion: boolean; info: string; at?: number }
+export type ServeTurn = { key: string; project: string; agent: string; text: string; isQuestion: boolean; info: string; at?: number; isClosed?: true }
 
-export type GroupOptions = { now: number; repoOf: RepoOf; versions: { board: string; package: string | null }; unreadable: readonly string[]; olderScript?: { update: 'setup' | 'plugin'; command?: string; lanCommand?: string } }
+export type GroupOptions = { now: number; repoOf: RepoOf; versions: { board: string; package: string | null }; unreadable: readonly string[]; sendable?: ReadonlySet<string>; olderScript?: { update: 'setup' | 'plugin'; command?: string; lanCommand?: string } }
 type ServeDone = { project: string; title: string; line?: string; when: string; questions?: string[]; key?: string; agent?: string; isOwn?: true; surface?: string; dir?: string | null; at?: number; canArchive?: boolean; canConfirm?: boolean; resume?: string | null; fp?: string }
 type PageRef = { key: string; kind: 'question' | 'stuck' | 'task'; agent: string; project: string; repo: string; at: number; sourceKey?: string; waitsOnOthers?: true }
 type PageBucket = { counts: Bucket['counts']; cards: PageRef[]; open: PageRef[]; stopped: PageRef[]; done: PageRef[]; older: PageRef[]; olderLabel: string; waitingOthers: PageRef[]; waitingOthersLabel: string }
@@ -359,8 +364,7 @@ type PageView = {
   stuck: number
   versions: GroupOptions['versions']
   agents: Array<PageBucket & { agent: string; name: string; icon: string; last: number; isUnreadable: boolean }>
-  // handled: the cards whose answer is on its way (sent, or queued for the session's next turn). They stay on the
-  // sheet with their line and leave the count, on the page and on every other surface (#1296).
+  // Handled keys retain the queued count after the question moves to Earlier (#1296).
   needs: { n: number; questions: number; stuck: number; cards: PageRef[]; older: PageRef[]; olderLabel: string; waitingOthers: PageRef[]; waitingOthersLabel: string; handled: string[] }
   working: PageRef[]
   // Rows whose derived state is 'unsure' (#1317). They stay on their shelf in
@@ -609,6 +613,8 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
   const stoppedKeys = new Set(view.stopped.map(row => row.key))
   const turns: ServeTurn[] = []
   const items = boardItems(view, pending)
+  const unsureSessions = new Set(items.flatMap(item => item.type === 'row' && (item.row.rowState === 'unsure' || item.row.rowState === 'cannotTell') && item.row.nativeSession !== undefined
+    ? [address(item.row.agent || 'claude', item.row.nativeSession)] : []))
   // The session an answer is held for, per ask: the live connection's address, else the ask's own session.
   const holderOf = (ask: WaitingItem): { heldBy: string | undefined; connection: ReturnType<typeof reachable> | undefined } => {
     const connection = ask.where === 'manual' || isLan ? undefined : reachable(ask.agent, ask.nativeSession, ask.target, targets)
@@ -617,9 +623,6 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
   for (const item of items) {
     if (item.type === 'ask') {
       const { ask } = item
-      // A question gone from its agent's report is kept until it is answered; one the person answered
-      // here, and its session took, needs nothing more from the person.
-      if (ask.key.startsWith('retained::') && ask.questionId !== undefined && isAnswerHanded(messaging?.messages ?? [], ask.questionId)) continue
       const manualKey = ask.key.replace(/::\d+$/, '')
       const matchingRow = ask.key.startsWith('retained::')
         ? (ask.nativeSession !== undefined && ask.nativeSession !== ''
@@ -667,9 +670,13 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
       const openInSession = heldBy === undefined ? 0 : openQuestions(view.waiting, heldBy)
       held.set(item.key, sending.has(cardSendKey(item.key)) || holdsAnswer(messaging?.messages ?? [], heldBy, ask.questionId, openInSession))
       if (answerFailed(messaging?.messages ?? [], heldBy, ask.questionId, openInSession, isMessageSurfaceLost)) failed.add(item.key)
+      const isHanded = messaging?.messages.some(message => isAnswerHanded(message) && message.from === 'board'
+        && (ask.questionId !== undefined && message.answers === ask.questionId || answersQuestion(message, heldBy, ask.questionId, openInSession))) ?? false
+      if (group === undefined && isHanded && ask.key.startsWith('retained::')) continue
+      const isHandled = isHanded || held.get(item.key) === true && !failed.has(item.key)
       const liveSurface = found?.surface ?? (isManual ? undefined : surfaceOf(ask.agent, ask.nativeSession, ask.target))
       asks.push({
-        ...(group === undefined ? {} : { ...(ask.at === undefined ? {} : { at: ask.at }), dir: ask.dir ?? null, when: ask.when }),
+        ...(group === undefined ? {} : { ...(ask.at === undefined ? {} : { at: ask.at }), ...(ask.askedAt === undefined ? {} : { askedAt: ask.askedAt }), dir: ask.dir ?? null, when: ask.when }),
         ...(connection === undefined ? {} : { delivery: { id: connection.id, turn: connection.turn, agent: connection.agent, ...(connection.surface === SURFACE_IDS.codexApp ? { isAfterAppQuit: true as const } : {}) } }),
         // A question the board knows gets the receipt of the answer sent to it, not of an earlier message
         // to the same session.
@@ -687,6 +694,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
         context: ask.context,
         ...contextLined(ask.context),
         kind: ask.kind,
+        ...(ask.isApproval === true ? { isApproval: true as const } : {}),
         chip: s.chip(s.ask[ask.kind]),
         // A hand-kept question is the person's own: ticking it is the answer.
         answers: isManual ? [] : answersOf(ask, s),
@@ -713,8 +721,10 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
         sessionId: ask.where === 'other' ? ask.sessionId : null,
         reopen: hint.reopen,
         isSending: isSending(ask.target) || connection !== undefined && (messaging?.messages.some(one => one.to === address(connection.agent, connection.session) && isOpen(one) && !isUncertainEnded(one) && !(one.status === 'accepted' && isMailboxTarget(one.target)) && !isMessageSurfaceLost(one)) ?? false),
-        ...(ask.target?.isClosed === true ? { isClosed: true as const } : {}),
-        ...(ask.mayBeClosed === true && ask.archive !== undefined ? { mayBeClosed: true as const } : {}),
+        ...(ask.target?.isClosed === true || ask.auto === 'ended' ? { isClosed: true as const } : {}),
+        ...(ask.mayBeClosed === true ? { mayBeClosed: true as const } : {}),
+        ...(ask.nativeSession !== undefined && unsureSessions.has(address(ask.agent || 'claude', ask.nativeSession)) ? { isUnsure: true as const } : {}),
+        ...(isHandled ? { isHandled: true as const } : {}),
       })
       continue
     }
@@ -808,7 +818,8 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
     }
     const { turn } = item
     turns.push({
-      ...(group === undefined ? {} : { at: turn.at }),
+      ...(group === undefined ? {} : { at: turn.sourceAt ?? turn.at }),
+      ...(turn.isClosed === true ? { isClosed: true as const } : {}),
       key: item.key,
       project: turn.project,
       agent: turn.agent,
@@ -891,7 +902,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
     return { ...model.recent[index]!, key: `row:${item.key}`, ...(finished === undefined ? {} : { agent: finished.agent, ...(finished.isOwn ? { isOwn: true as const } : {}), ...(finished.surface === undefined ? {} : { surface: finished.surface }), dir: finished.dir, at: finished.at }), ...doneFields(item.key) }
   })
   model.agents = [...new Set(group.unreadable)].map(agent => ({ agent, unreadable: true }))
-  const grouped = groupBoard(model, group.now, group.repoOf, s)
+  const grouped = groupBoard(model, group.now, group.repoOf, s, group.sendable)
   const ref = (one: Card | GroupedTask | GroupedQuestion): PageRef => ({
     key: one.key,
     kind: 'type' in one ? one.type : 'stage' in one ? 'question' : 'task',
@@ -903,6 +914,11 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
     ...('waitsOnOthers' in one && one.waitsOnOthers ? { waitsOnOthers: true as const } : {}),
   })
   const bucket = (one: Bucket): PageBucket => ({ counts: one.counts, cards: one.cards.map(ref), open: one.open.map(ref), stopped: one.stopped.map(ref), done: one.done.map(ref), older: one.older.map(ref), olderLabel: one.olderLabel, waitingOthers: one.waitingOthers.map(ref), waitingOthersLabel: one.waitingOthersLabel })
+  const cards = grouped.needs.cards.map(ref)
+  const older = grouped.needs.older.map(ref)
+  const waitingOthers = grouped.needs.waitingOthers.map(ref)
+  const handled = handledKeys(model, [...cards, ...older.filter(one => held.has(one.key))], held, failed)
+  model.counts.waiting = cards.filter(card => !handled.includes(card.key)).length
   model.view = {
     now: group.now,
     n: grouped.needs.n,
@@ -910,7 +926,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
     stuck: grouped.needs.stuck,
     versions: group.versions,
     agents: grouped.agents.map(one => ({ ...bucket(one), agent: one.agent, name: one.name, icon: one.icon, last: one.last, isUnreadable: one.isUnreadable })),
-    needs: { ...grouped.needs, cards: grouped.needs.cards.map(ref), older: grouped.needs.older.map(ref), waitingOthers: grouped.needs.waitingOthers.map(ref), handled: handledKeys(model, grouped.needs.cards.map(ref), held, failed) },
+    needs: { ...grouped.needs, cards, older, waitingOthers, handled },
     working: grouped.working.map(ref),
     unsure: grouped.unsure.map(ref),
     quiet: grouped.quiet,
@@ -1184,7 +1200,7 @@ const PAGE_WORDS = [
   'awayForMinutes', 'awayForHours', 'awayAskedNamedOne', 'awayAskedNamed', 'awayAskedGenericOne', 'awayAskedGenericOneAgent', 'awayAskedGeneric',
   'awayFinished', 'awayFinishedOne', 'awayOfflineNamed', 'awayOffline', 'awayOfflineOne', 'awayUnreadableNamed', 'awayUnreadable', 'awayUnreadableOne', 'awayDismiss',
   'pgDoneSteps', 'pgDoneStepsOne', 'pgMoreSteps', 'pgMoreStepsOne', 'pgVersion', 'pgVersions', 'pgUnreadable', 'pgHowFix', 'pgFixAdvice',
-  'groupOlderCount', 'pgOverflow', 'pgStartSession', 'pgViewAll', 'pgViewWorking',
+  'groupOlderCount', 'groupMore', 'pgOverflow', 'pgStartSession', 'pgViewAll', 'pgViewWorking',
   'approvalHead', 'approvalAllow', 'approvalDeny', 'approvalDenyWhy', 'approvalReasonPlaceholder', 'approvalSendDeny', 'approvalSubagent', 'settingsApprovals', 'approvalSwitchFailed',
   'pgReady', 'pgUnreadableReply', 'pgUnknownAge', 'pgCopyChoice', 'pgSendChoice', 'pgPasteIn', 'pgSentTo', 'pgCopyAgain', 'pgCancel',
   'showAllQuestions', 'pgCopyFailed', 'pgOffline', 'pgNotSeen', 'pgNoOthers', 'pgNoOthersFor', 'clearFilters', 'pgStateOpen', 'pgWorkingHint', 'pgPasteLater', 'serveRetry', 'serveCopyMessage', 'serveSendBusy', 'pgNoQuestions', 'pgNoQuestionsElsewhere', 'pgOthers', 'pgStopped', 'pgDoneWeek', 'pgChipEmpty', 'pgStartIn', 'pgStartAny', 'pgConnect', 'pgConnected', 'pgTipNeeds', 'pgTipNeedsOne', 'pgTipWorking', 'pgTipOpen', 'pgTipOpenOne', 'pgTipCantRead', 'pgSideFold', 'pgSideOpen', 'sideClose', 'pgDetailRail',
@@ -3204,7 +3220,7 @@ const PAGE_SCRIPT = String.raw`
     if (!isStuck && !isOlder && ask.command) add(detailHost, el('code', '', '$ ' + ask.command));
     var answers = el('div', 'answers');
     // A Codex card with no process to check, quiet past thirty minutes (#1092): it may be closed, never closed.
-    if (!isStuck && !isOlder && ask.mayBeClosed === true) {
+    if (!isStuck && ask.mayBeClosed === true) {
       add(detailHost, el('p', 'note', w('windowMayBeClosed')));
     }
     var choiceArea = answers;
@@ -3324,7 +3340,7 @@ const PAGE_SCRIPT = String.raw`
         setCardOpen(true);
       },
     };
-    cardParts[key] = parts;
+    if (!isOlder) cardParts[key] = parts;
     if (pickerSend) add(answers, pickerSend);
     parts.ask = fx(answers);
     add(body, add(el('div', 'c-line2'), meta, isCardSheetSelected ? null : parts.ask));
@@ -3368,10 +3384,7 @@ const PAGE_SCRIPT = String.raw`
     }
     add(isCardSheetSelected ? detailHost : body, parts.after);
     if (ask.receipt && (ask.receipt.error === 'DISMISSED' || ask.receipt.isSurfaceLost === true || !isClaudeAgent(ask.agent) && (ask.receipt.status === 'rejected' || isEndedUncertainReceipt(ask.receipt))) && cardState[key] && (cardState[key].mode === 'sent' || cardState[key].mode === 'queued')) delete cardState[key];
-    // The message this card sent was taken and its turn is over, yet the question is still open and the board counts
-    // it as waiting again (#1334, #1296): the card offers its answers again rather than Already answered, hide (#1579).
-    // Only a message that is not a picked answer resets the card: a picked answer stays answered while the session
-    // works on it, and sentIds is recorded for Write your own sends alone.
+    // A finished free-text send can release its transient picker state. Earlier keeps its own review actions.
     if (ask.receipt && ask.receipt.status === 'acknowledged' && ask.receipt.id === sentIds[key] && !isSent(ref) && cardState[key] && (cardState[key].mode === 'sent' || cardState[key].mode === 'queued')) {
       delete cardState[key];
       delete pressNotes[key];
@@ -3386,7 +3399,7 @@ const PAGE_SCRIPT = String.raw`
       }
       add(isCardSheetSelected ? detailHost : body, receiptEl);
     }
-    paintMode(key);
+    if (!isOlder) paintMode(key);
     resultSlot(isCardRailSelected ? detailIn : body, key, ask.fp || ask.text, ask.task || ask.title || ref.repo);
     add(card, body);
     if (!isOlder) {
@@ -4110,10 +4123,12 @@ const PAGE_SCRIPT = String.raw`
       }
     });
     pg.groups.forEach(paintList);
-    setText(pg.nodes.needsCount, count.cards);
-    if (pg.nodes.needsCount) pg.nodes.needsTitle.setAttribute('data-needs-count', String(count.cards));
+    var approvalWaiting = approvalsWaiting(latestApprovals);
+    var needsCount = count.cards + approvalWaiting;
+    setText(pg.nodes.needsCount, needsCount);
+    if (pg.nodes.needsCount) pg.nodes.needsTitle.setAttribute('data-needs-count', String(needsCount));
     if (pg.nodes.needsOnWay) {
-      var onWay = count.shown - count.cards;
+      var onWay = (pg.model.view.needs.handled || []).length;
       setText(pg.nodes.needsOnWay, onWay > 0 ? w('boardQueuedCount', onWay) : '');
       pg.nodes.needsOnWay.hidden = onWay <= 0;
     }
@@ -4146,7 +4161,7 @@ const PAGE_SCRIPT = String.raw`
     reveal(pg.nodes.needsEmpty, needsIsEmpty);
     pg.nodes.needsClear = clearFilters(pg.nodes.needsEmpty, pg.nodes.needsClear, isFiltered && needsIsEmpty);
     // The tab title counts what the page shows, so a filter that hides questions is not a count the page lacks.
-    var waitingShown = isFiltered ? count.cards : pg.waitingNow;
+    var waitingShown = isFiltered ? needsCount : pg.waitingNow;
     document.title = waitingShown ? w('pgTabTitle', waitingShown) : 'Agent Board';
     frontTitle();
     if (pg.model && pg.model.view) setText(pg.nodes.workingEmpty, quietLine(pg.model.view.quiet, pg.model.view.now));
@@ -4154,16 +4169,16 @@ const PAGE_SCRIPT = String.raw`
     // A handed-over answer leaves the count of waiting questions, and its receipt stays in the fold (#1137).
     if (pg.nodes.olderToggle) {
       var waitingOlder = count.older - olderAnswered;
-      setText(pg.nodes.olderToggle, !olderAnswered ? w('groupOlderCount', waitingOlder) : waitingOlder ? plural('pgOlder', count.older - olderAnswered) : plural('pgOlderAnswered', olderAnswered));
+      setText(pg.nodes.olderToggle, pg.earlierExtras ? w('groupOlderCount', count.older + pg.earlierExtras) : !olderAnswered ? w('groupOlderCount', waitingOlder) : waitingOlder ? plural('pgOlder', waitingOlder) : plural('pgOlderAnswered', olderAnswered));
     }
-    reveal(pg.nodes.olderBlock, count.older > 0);
+    reveal(pg.nodes.olderBlock, count.older > 0 || pg.earlierExtras > 0);
     if (pg.nodes.waitingOthersToggle) setText(pg.nodes.waitingOthersToggle, w('groupWaitOthersCount', count.waitingOthers));
     reveal(pg.nodes.waitingOthersBlock, count.waitingOthers > 0);
     Object.keys(pg.nodes.counts).forEach(function (name) { setText(pg.nodes.counts[name], name === 'done' ? w('pgDoneWeek', count.done) : count[name]); });
     pg.sections.forEach(function (section) {
       reveal(section.block, count[section.list] > 0 || section.list === 'working' && !isFiltered);
     });
-    drawSide(count, projects, allProjects);
+    drawSide(Object.assign({}, count, { cards: needsCount }), projects, allProjects);
     drawFilterBar(tokens);
     paintPulse(count);
   }
@@ -4574,8 +4589,8 @@ const PAGE_SCRIPT = String.raw`
     if (!isOlder) pg.cardNodes[ref.key] = li;
     return { li: li, block: block };
   }
-  function cardShelf(refs, name, isOlder) {
-    if (!refs.length) return null;
+  function cardShelf(refs, name, isOlder, extra) {
+    if (!refs.length && !extra) return null;
     var key = 'shelf:' + name;
     var list = el('ul', 'cards');
     var wrap = el('div', opened[key] ? 'open' : '');
@@ -4594,7 +4609,7 @@ const PAGE_SCRIPT = String.raw`
     listGroup(list, refs, name, function (ref) { return cardItem(ref, isOlder); }, { sec: 'needs', isOpen: isOpen });
     pg.nodes[name + 'Toggle'] = toggle;
     fold.inert = !isOpen();
-    var block = fx(add(wrap, add(el('div', 'older-line'), toggle), add(fold, add(el('div', 'fold-in'), list))));
+    var block = fx(add(wrap, add(el('div', 'older-line'), toggle), add(fold, add(el('div', 'fold-in'), list, extra))));
     pg.nodes[name + 'Block'] = block;
     return block;
   }
@@ -4625,7 +4640,7 @@ const PAGE_SCRIPT = String.raw`
     pg.cardNodes = {};
     var more = capButton('needs:all', true);
     listGroup(list, settle('cards', view.needs.cards), 'cards', cardItem, {
-      sec: 'needs', foldKey: 'needs:all', more: more, limit: Math.max(0, 7 - pg.approvalCount), extra: Math.max(0, pg.approvalCount - 7),
+      sec: 'needs', foldKey: 'needs:all', more: more, moreWord: 'groupMore', limit: Math.max(0, ${NEEDS_SHOWN} - pg.approvalCount), extra: Math.max(0, pg.approvalCount - ${NEEDS_SHOWN}),
     });
     pg.nodes.needsText = el('p', '');
     pg.nodes.needsSub = el('p', 'sub');
@@ -4660,7 +4675,10 @@ const PAGE_SCRIPT = String.raw`
         }
       }
     });
-    add(foot, cardShelf(view.needs.older, 'older', true));
+    var hidden = hiddenShelf(pg.model);
+    var inWindow = latestApprovals && (latestApprovals.cards || []).filter(function (card) { return card.state === 'window'; });
+    pg.earlierExtras = (pg.model.hidden || []).length + (inWindow ? inWindow.length : 0);
+    add(foot, cardShelf(view.needs.older, 'older', true, pg.earlierExtras ? add(el('div'), hidden, inWindow && inWindow.length ? approvalSection({ cards: inWindow }, true) : null) : null));
     add(sheet, foot);
     add(wrap, add(el('div', 'sec-head'), needsTitle, total, onWay), sheet);
     return wrap;
@@ -4887,7 +4905,7 @@ const PAGE_SCRIPT = String.raw`
     var n = approvalsWaiting(approvals);
     return add(el('div', 'sec-head'), el('h2', '', w('approvalHead')), el('span', 'count', n > 0 ? String(n) : ''));
   }
-  function approvalSection(approvals) {
+  function approvalSection(approvals, isEarlier) {
     if (!approvals) return null;
     if (!approvals.cards) {
       var lanWrap = el('section', 'needs-wrap approvals');
@@ -4895,7 +4913,8 @@ const PAGE_SCRIPT = String.raw`
       add(lanWrap, approvalHeading(approvals));
       return add(lanWrap, el('p', 't-quiet', approvals.note));
     }
-    var hasCards = approvals.cards.length > 0;
+    var cards = approvals.cards.filter(function (card) { return (card.state === 'window') === !!isEarlier; });
+    var hasCards = cards.length > 0;
     var showNote = Boolean(approvals.note && (approvals.isLockdown || !approvals.isOff));
     if (!hasCards && !approvals.refusal && !showNote) return null;
     var wrap = el('section', 'needs-wrap approvals');
@@ -4911,14 +4930,14 @@ const PAGE_SCRIPT = String.raw`
     if (!hasCards) return wrap;
     var list = el('ul', 'cards');
     var drawn = [];
-    (opened['needs:all'] ? approvals.cards : approvals.cards.slice(0, 7)).forEach(function (card) {
+    (isEarlier || opened['needs:all'] ? cards : cards.slice(0, ${NEEDS_SHOWN})).forEach(function (card) {
       var box = el('article', 'card approval-card');
       var body = el('div', 'c-body');
       add(body, add(el('div', 'c-meta'), el('span', 'who', agentName(card.agent)), el('span', '', card.title), card.isSubagent ? el('span', '', w('approvalSubagent')) : null));
       var command = add(el('details', 'approval-detail'), el('summary', '', card.tool + ' · ' + clean(card.command)), el('pre', 'approval-command', card.command));
       if (card.command) add(body, command);
       else add(body, el('p', 'q', card.tool));
-      if (card.canPress) {
+      if (!isEarlier && card.canPress) {
         var acts = el('div', 'answers');
         var allow = button(w('approvalAllow'), function () { pressApproval(card, 'allow', '', allow); });
         var deny = button(w('approvalDeny'), function () { pressApproval(card, 'deny', '', deny); });
@@ -5056,7 +5075,7 @@ const PAGE_SCRIPT = String.raw`
     drawChips(view);
     var parts = [];
     if (model.warning) parts.push(el('p', 't-alert', String(model.warning)));
-    pg.approvalCount = latestApprovals ? (latestApprovals.cards || []).length : 0;
+    pg.approvalCount = latestApprovals && latestApprovals.cards ? approvalsWaiting(latestApprovals) : 0;
     pg.hasEarlierWait = view.needs.older.some(function (ref) { return !hasOlderAnswer(ref); });
     pg.cardList = null;
     var asked = pg.view === 'working' ? null : approvalSection(latestApprovals);
@@ -5079,7 +5098,7 @@ const PAGE_SCRIPT = String.raw`
       });
       pg.titleCounts = titleCounts;
       var workingKeys = {};
-      if (hasWork || view.agents.length || pg.approvalCount) parts.push(needsSection(view));
+      if (hasWork || view.agents.length || (model.hidden || []).length || (latestApprovals && (latestApprovals.cards || []).length)) parts.push(needsSection(view));
       parts.push(sectionBlock(workingSection(view, workingKeys), 'working'));
       var others = othersSection(view, workingKeys);
       if (others) parts.push(sectionBlock(others, 'others'));
@@ -5097,8 +5116,6 @@ const PAGE_SCRIPT = String.raw`
       }
       var done = shelf('done', w('pgDone'), finished, 'done', finished.length ? doneExtra() : null);
       if (done) parts.push(sectionBlock(done, 'done'));
-      var hidden = hiddenShelf(model);
-      if (hidden) parts.push(hidden);
       pg.rowKeys = workingKeys;
       pg.doneKeys = nextDone;
     }

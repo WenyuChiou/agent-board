@@ -67,15 +67,15 @@ const folderWithStore = () => {
 // answer as being sent, only on a route a record has shown live.
 const recorded = JSON.parse(readFileSync(new URL('./helpers/recorded-routes.json', import.meta.url), 'utf8'))
 
-test('the page model lists the queued question as handled and keeps it on the sheet', () => {
+test('the page model lists the queued question as handled under Earlier', () => {
   const model = serveModel(view(), [], EN, new Set(), false, shown(stored()), false, group, recorded)
-  assert.equal(model.view.needs.n, 2)
-  assert.equal(model.view.needs.cards.length, 2)
+  assert.equal(model.view.needs.n, 1)
+  assert.equal(model.view.needs.cards.length, 1)
   assert.equal(model.view.needs.handled.length, 1)
   const queued = model.asks.find(ask => ask.isSending === true)
   assert.ok(queued)
   assert.equal(queued.send, 'mailbox')
-  assert.ok(model.view.needs.cards.some(card => card.key === model.view.needs.handled[0]))
+  assert.ok(model.view.needs.older.some(card => card.key === model.view.needs.handled[0]))
   const none = serveModel(view(), [], EN, new Set(), false, undefined, false, group)
   assert.deepEqual(none.view.needs.handled, [])
 })
@@ -163,9 +163,9 @@ const storedFor = (questionId, box) => {
 test('one queued answer hands over its own question only: 1 needs you, 1 queued, on the page and on every other surface', () => {
   const messaging = shown(storedFor('Q-1', mailbox(first)))
   const model = serveModel(twoView(), [], EN, new Set(), false, messaging, false, group)
-  assert.equal(model.view.needs.n, 2)
+  assert.equal(model.view.needs.n, 1)
   assert.equal(model.view.needs.handled.length, 1)
-  const handled = model.view.needs.cards.find(card => card.key === model.view.needs.handled[0])
+  const handled = model.view.needs.older.find(card => card.key === model.view.needs.handled[0])
   assert.ok(model.asks.find(ask => ask.key === handled.key).text === 'Blue or green?')
   const counts = boardCounts(twoView(), [], EN, now, messaging)
   assert.deepEqual({ needs: counts.needs, queued: counts.queued }, { needs: 1, queued: 1 })
@@ -192,7 +192,7 @@ test('a question-bound message to a live connection the store file holds is coun
   const file = serveModel(twoView(), [], EN, new Set(), false, { connections: [], mailboxes: [], messages }, false, group)
   for (const model of [page, file]) {
     assert.equal(model.view.needs.handled.length, 1)
-    const handled = model.view.needs.cards.find(card => card.key === model.view.needs.handled[0])
+    const handled = model.view.needs.older.find(card => card.key === model.view.needs.handled[0])
     assert.equal(model.asks.find(ask => ask.key === handled.key).text, 'Keep the draft?')
   }
   const counts = boardCounts(twoView(), [], EN, now, { connections: [], mailboxes: [], messages })
@@ -208,7 +208,7 @@ const unboundFor = box => {
 test('a message bound to no question hands over the session\'s only question', () => {
   const model = serveModel(view(), [], EN, new Set(), false, unboundFor(mailbox(first)), false, group)
   assert.equal(model.view.needs.handled.length, 1)
-  const handled = model.view.needs.cards.find(card => card.key === model.view.needs.handled[0])
+  const handled = model.view.needs.older.find(card => card.key === model.view.needs.handled[0])
   assert.equal(model.asks.find(ask => ask.key === handled.key).text, 'Blue or green?')
 })
 
@@ -262,7 +262,7 @@ test('a reply being sent hands over its own card, not the other question of the 
   const sending = new Set([sendKey(one.target), cardSendKey(keyOne)])
   const model = serveModel(resumable, [], EN, sending, false, undefined, true, group)
   assert.deepEqual(model.view.needs.handled, [keyOne])
-  assert.equal(model.view.needs.n, 2)
+  assert.equal(model.view.needs.n, 1)
 })
 
 test('a message store folder that is a link is not read: every question waits, as the server refuses that folder', () => {
@@ -341,7 +341,7 @@ for (const row of kindsTable) {
     const one = buildView(parseProgress(row.source), [], null, now, 0, {}, EN)
     const local = serveModel(one, [], EN, new Set(), false, messaging, false, group)
     const phone = serveModel(one, [], EN, new Set(), true, handledOnly(messaging), false, group)
-    assert.equal(local.view.needs.cards.length, 1, row.kind)
+    assert.equal(local.view.needs.cards.length, row.kind === 'question' && row.handled ? 0 : 1, row.kind)
     assert.equal(local.view.needs.handled.length, row.handled, `local ${row.kind}`)
     assert.deepEqual(phone.view.needs.handled, local.view.needs.handled, `network ${row.kind}`)
     const counts = boardCounts(one, [], EN, now, messaging)
@@ -419,7 +419,7 @@ Server.prototype.listen = function (...args) { if (args[1] === '192.168.42.2') a
     assert.equal(JSON.parse(remote.body).messaging, undefined)
     const cli = spawnSync(process.execPath, [script, '--json', '--messages-dir', messages], { cwd: dir, env, timeout: 20_000, encoding: 'utf8' })
     const counts = JSON.parse(cli.stdout).counts
-    assert.deepEqual([counts.needs, counts.queued], [localNeeds.n - localNeeds.handled.length, localNeeds.handled.length])
+    assert.deepEqual([counts.needs, counts.queued], [localNeeds.n, localNeeds.handled.length])
   } finally {
     child.kill()
     await Promise.race([exited, delay(1000)])
