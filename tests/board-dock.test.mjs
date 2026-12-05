@@ -29,13 +29,26 @@ test('#1084: the open command carries the size and place for 1920, 1366 and 2560
     const argv = dockArguments(address, null, { foreground: work, works: [work] }, profile)
     assert.deepEqual(argv, [
       `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--disable-sync',
-      '--disable-features=msImplicitSignin,msEdgeSyncConsent', `--window-size=${size}`, `--window-position=${position}`, `--app=${address}&dock=1`,
+      '--disable-features=msImplicitSignin,msEdgeSyncConsent,Translate,msEdgeTranslate', `--window-size=${size}`, `--window-position=${position}`, `--app=${address}&dock=1`,
     ])
   }
   // Too narrow, no screen read, or no private profile folder: today's plain app window.
   assert.deepEqual(dockArguments(address, null, { foreground: screen(1200), works: [screen(1200)] }, profile), [`--app=${address}`])
   assert.deepEqual(dockArguments(address, null, null, profile), [`--app=${address}`])
   assert.deepEqual(dockArguments(address, null, { foreground: screen(1920), works: [screen(1920)] }, null), [`--app=${address}`])
+})
+
+test('#2273: the board window turns off the browser\'s translate offer in its one feature list, in the shipped board too', () => {
+  const work = screen(1920)
+  for (const remembered of [null, { x: 10, y: 10, width: 500, height: 600 }]) {
+    const argv = dockArguments(address, remembered, { foreground: work, works: [work] }, 'p')
+    // A browser keeps only the last --disable-features, so the translate switches join the sign-in ones.
+    const lists = argv.filter(one => one.startsWith('--disable-features='))
+    assert.equal(lists.length, 1, `one feature list: ${JSON.stringify(argv)}`)
+    const features = lists[0].slice('--disable-features='.length).split(',')
+    for (const name of ['Translate', 'msEdgeTranslate', 'msImplicitSignin', 'msEdgeSyncConsent']) assert.ok(features.includes(name), `${name} in ${lists[0]}`)
+  }
+  assert.ok(BOARD_SCRIPT.includes('--disable-features=msImplicitSignin,msEdgeSyncConsent,Translate,msEdgeTranslate'), 'the bundled board carries the same list')
 })
 
 test('#1084: a remembered place is used on the next open, and one on a monitor that is gone falls back to the dock', () => {
