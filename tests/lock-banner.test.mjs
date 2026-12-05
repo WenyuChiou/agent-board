@@ -13,7 +13,7 @@ import { ZH_TW } from '../hooks/i18n.ts'
 import { ZH_CN } from '../hooks/strings-zh-cn.ts'
 import { startOwnAsync } from '../scripts/child-start.mjs'
 import { identityOf, privateRuntimeFolderAsync, RUNTIME_FOLDER_ENV } from '../scripts/runtime-folder.ts'
-import { pageDom } from './e2e/lib/surfaces.mjs'
+import { openBoardView, pageDom } from './e2e/lib/surfaces.mjs'
 
 const banner = 'Saving is blocked by a lock a crash left behind. Repair moves it aside, deleting nothing.'
 const busy = 'Another Agent Board program is saving right now, so nothing was moved. Press again soon.'
@@ -119,6 +119,8 @@ describe('lock banner', { concurrency: 4 }, () => {
 
   test("a busy lock shows the banner, not 'another program has it open'", fixture(async f => {
     const page = await f.draw()
+    // The page opens on Needs you (#2254); the step's tick is under All.
+    openBoardView(page, 'all', EN.pgOthers)
     const tick = page.buttons(page.node('board')).find(button => button.textContent === EN.serveTickNext('Finish the step'))
     assert.ok(tick)
     assert.equal(page.reveal(tick), true)
