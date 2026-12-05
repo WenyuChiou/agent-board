@@ -1914,7 +1914,7 @@ for (const reason of ['session is lost', 'page is moved']) test(`the phone leave
   }
 })
 
-const HANDOFF_LINK_RE = /^http:\/\/127\.0\.0\.1:\d{1,5}\/open\/[A-Za-z0-9_-]{16,}(#k=[A-Za-z0-9_-]+)?$/
+const HANDOFF_LINK_RE = /^http:\/\/127\.0\.0\.1:\d{1,5}\/open\/[A-Za-z0-9_-]{16,}$/
 const syntheticHandoff = 'http://127.0.0.1:12345/open/synthetic-next-page'
 
 test('a moved server hands the new link to only the first waiting page (#2146)', async () => {
@@ -1963,7 +1963,7 @@ test('the moved-to route rejects invalid links, browser callers and LAN (#2146)'
   } finally { await board.close() }
 })
 
-test('an unredeemed handoff opens no window and drops its link and pair key (#2146)', async () => {
+test('a handoff link carries no pair key, opens no window, and is dropped when no tab redeems it (#2146)', async () => {
   const board = await startDirectBoard()
   try {
     const handoff = await board.call('/api/open', { handoff: true })
@@ -1972,13 +1972,11 @@ test('an unredeemed handoff opens no window and drops its link and pair key (#21
     assert.ok(HANDOFF_LINK_RE.test(handoff.body.url), 'the board mints a loopback one-use link')
     const url = new URL(handoff.body.url)
     const code = url.pathname.split('/').at(-1)
-    const key = new URLSearchParams(url.hash.slice(1)).get('k')
-    assert.ok(key, 'the link is keyed when approvals can be paired')
+    assert.equal(url.hash, '', 'the token holder gets no pair key, even when approvals can be paired')
     const waited = await board.call('/api/open', { waitHandoff: code })
     assert.equal(waited.status, 200)
     assert.equal(waited.body.isRedeemed, false)
     assert.equal((await fetch(url)).status, 403)
-    assert.equal((await board.call('/api/approvals/pair', { key }, { origin: board.origin })).status, 403)
   } finally { await board.close() }
 })
 
