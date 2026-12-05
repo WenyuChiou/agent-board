@@ -40,6 +40,7 @@ import { readSettings, settingsLockName, updateSettings } from './settings-file'
 import { claimMessageStore, hasLiveClaims, holderDeps, ownerRecordOf, pageState as storePageState, patiently, settleStoreHolder, untilDeadline, type OwnerRead, type PageProbe, type PageState as StorePageState, type StartPass } from './message-store-claim'
 import { waitForPublishedRecord } from './backoff-publish'
 import { immutableQuestionFiles } from './question-files'
+import { pruneQuestionFiles, questionFilesLockPath } from './question-prune'
 import { reusableQuestionObservation } from './question-observation'
 import { recentInboxFiles } from './inbox-files'
 import { watchedReads } from './watched-reads'
@@ -590,8 +591,18 @@ const proofFiles = immutableQuestionFiles<{ kind: keyof QuestionProofs; hash: st
   },
 })
 let questionProofCache: { files: { kind: keyof QuestionProofs; hash: string }[]; proofs: QuestionProofs } | null = null
-const keepQuestionCapture = (record: QuestionRecord, disposition: QuestionCapture['disposition'], text = captureJson(record, disposition), capture: QuestionCapture = { version: 1, disposition, record }): void => {
-  notKeptChange()
+// Serializes question capture and proof writes with file pruning across processes (#254).
+const withQuestionFilesLock = (action: () => void): void => {
+  const lockFile = questionFilesLockPath(path)
+  try {
+    withLocalLock(lockFile, action)
+  } catch (error) {
+    if (error === STALE_READ || error instanceof BoardFileError) throw error
+    const isLockBusy = error instanceof Error && error.message === 'LOCK_BUSY'
+    throw fileError(lockFile, isLockBusy ? { code: 'EBUSY' } : error, isLockBusy)
+  }
+}
+const writeQuestionCapture = (record: QuestionRecord, disposition: QuestionCapture['disposition'], text: string, capture: QuestionCapture): void => {
   const file = capturePath(path, sha256(text))
   // The name is the hash of the bytes, so a file whose bytes differ is a
   // partial write from a process killed mid-flush (#921 T6): no valid capture
@@ -618,6 +629,10 @@ const keepQuestionCapture = (record: QuestionRecord, disposition: QuestionCaptur
     try { unlinkSync(file) } catch {}
   }
   throw fileError(file, { code: 'EAGAIN' })
+}
+const keepQuestionCapture = (record: QuestionRecord, disposition: QuestionCapture['disposition'], text = captureJson(record, disposition), capture: QuestionCapture = { version: 1, disposition, record }): void => {
+  notKeptChange()
+  withQuestionFilesLock(() => writeQuestionCapture(record, disposition, text, capture))
 }
 const readQuestionProofs = (): QuestionProofs | null => {
   if (pendingQuestionProofs.size > 0) return null
@@ -700,6 +715,9 @@ const drainQuestionCaptures = (): void => {
 }
 const keepQuestionProof = (kind: keyof QuestionProofs, hash: string): void => {
   notKeptChange()
+  withQuestionFilesLock(() => writeQuestionProof(kind, hash))
+}
+const writeQuestionProof = (kind: keyof QuestionProofs, hash: string): void => {
   const file = questionProofPath(path, kind, hash)
   pendingQuestionProofs.set(file, { kind, hash })
   const text = questionProofJson(kind, hash)
@@ -717,6 +735,28 @@ const keepQuestionProof = (kind: keyof QuestionProofs, hash: string): void => {
   rememberOwnWrite(file, stamp)
   proofFiles.invalidate(basename(file))
   pendingQuestionProofs.delete(file)
+}
+// Redundant captures, proofs and stale ledger leftovers are trimmed only on archive/tidy/sweep paths,
+// never during idle polls (#254).
+const trimQuestionFiles = (now = Date.now()): void => {
+  try {
+    pruneQuestionFiles({
+      path,
+      now,
+      hasPending: () => pendingQuestionProofs.size > 0 || pendingQuestionCaptures.size > 0,
+      onInvalidCapture: name => { captureFiles.invalidate(name); capturedQuestionCache = null },
+      onInvalidProof: name => { proofFiles.invalidate(name); questionProofCache = null },
+      onRemoved: names => {
+        forget()
+        for (const name of names) {
+          captureFiles.invalidate(name)
+          proofFiles.invalidate(name)
+        }
+        questionProofCache = null
+        capturedQuestionCache = null
+      },
+    })
+  } catch {}
 }
 // A file that cannot be looked at is not settled, as view() reads it.
 const isCutSettledAt = (now: number): boolean => {
@@ -1723,6 +1763,7 @@ const act = (action: BoardAction, fallback?: { copyText?: string; tone?: 'done' 
     }
     // Not through view(), which may rewrite the question list and throw: a list another process holds
     // for a moment must not change what is said about an archive that has already happened.
+    let reply = s.archivedOne(action.title)
     try {
       const source = read(path)
       const after = parseProgress(source)
@@ -1730,10 +1771,10 @@ const act = (action: BoardAction, fallback?: { copyText?: string; tone?: 'done' 
       const proofs = readQuestionProofs()
       const frozen = cutOffScopes(after, cutOffSpans(source, isCutSettledAt(now)))
       const kept = latest === null || proofs === null ? 0 : keptQuestionCount(viewFor(after, [], now, 0, {}, s, parseAnswered(read(answeredPath(path))) ?? [], {}, latest, proofs, pending(), frozen), action.ref, s)
-      return done(kept > 0 ? s.archivedKeptQuestions(action.title, kept) : s.archivedOne(action.title))
-    } catch {
-      return done(s.archivedOne(action.title))
-    }
+      if (kept > 0) reply = s.archivedKeptQuestions(action.title, kept)
+    } catch {}
+    trimQuestionFiles(now)
+    return done(reply)
   }
   if (action.type === 'hide' || action.type === 'unhide') {
     // The list every pane on this machine reads too; nothing goes to the agent that asked.
@@ -1991,6 +2032,7 @@ const bulkTidy = (request: { kind: 'preview'; selector: TidySelector } | { kind:
     }
     moved += taken
   }
+  if (moved > 0) trimQuestionFiles(now)
   if (moved === 0 && refused > 0) return { ok: false, note: s.tidyPartial(moved, refused) }
   return { ok: true, note: refused > 0 ? s.tidyPartial(moved, refused) : s.tidyResult(moved), count: moved }
 }
@@ -2043,6 +2085,7 @@ const tidy = (isNow = true): string => {
   let finished = 0
   const count = tidyCount(isNow, false, false, count => { finished = count })
   if (!isNow) moveOldMonths()
+  if (count !== null) trimQuestionFiles(Date.now())
   if (count === null && !isNow) process.exitCode = 1
   return tidyNote(count, isNow, finished)
 }
@@ -2056,7 +2099,9 @@ const cleanUp = (): string => {
   } catch {
     return s.cleanSeenUnreadable
   }
-  return tidyNote(tidyCount(false, true, true), false)
+  const count = tidyCount(false, true, true)
+  if (count !== null) trimQuestionFiles(Date.now())
+  return tidyNote(count, false)
 }
 
 // Keys as the terminal sends them, named the way boardKey reads them. One read can hold more
@@ -2718,7 +2763,7 @@ const serveChild = (): void => {
       setWindow: saveWindow,
       isLangOverridden: () => isLanguageOverridden(langFlag, savedLanguage(), langOf(BAKED.lang), systemLang(process.env.LANG)),
       agents: createSettingsAgents({ args, progress: path, script: process.argv[1]!, words: () => s, readProgress: () => read(path) }),
-      sweep: () => { tidyCount(false, true); moveOldMonths() },
+      sweep: () => { tidyCount(false, true); moveOldMonths(); trimQuestionFiles(Date.now()) },
       // Tests can shorten the hourly interval without changing the sweep rules.
       sweepMs: Number.isInteger(Number(process.env.AGENT_BOARD_SWEEP_MS)) && Number(process.env.AGENT_BOARD_SWEEP_MS) >= 10 && Number(process.env.AGENT_BOARD_SWEEP_MS) <= 3_600_000 ? Number(process.env.AGENT_BOARD_SWEEP_MS) : 3_600_000,
       // The page names a file it could not read or write the way the terminal board does, for a
@@ -2868,9 +2913,13 @@ const runningPage = async (isStarting = false, isReplacing = false, replaced?: {
   const answer = first !== null && first !== 'silent' ? first : isRunning(running.pid) ? await ping(running, 5000) : first
   // An idle preference must not close a page that may hold an unsent reply.
   const requestedStale = staleTimeoutMs()
+  // A run that cannot read its own script cannot tell its build from the board's (#2141): an empty digest is never the
+  // same build, and the board is not asked to close for it either, or every run would replace the board while the
+  // script stays unreadable. The board that answers is kept, and the run says why.
+  if (built() === '' && answer !== null && (answer !== 'silent' || isRunning(running.pid))) return { page: running, isKept: true }
   // Send to Codex (#318): a plain command keeps a page whether its receiver is on or off, so `/agent-board` never ends a page the
   // person turned it off for; `--codex-send` asks for a page with it on, `--no-codex-send` for one with it off.
-  if (answer !== null && answer !== 'silent' && typeof answer.path === 'string' && board(answer.path) === board(path) && answer.built === built() && (isStopping || ((!hasFlag('--port') || parseServePort(flag('--port')) === running.port) && (answer.lang === undefined || answer.lang === defaultLang()) && (answer.dataDirectory === undefined || (typeof answer.dataDirectory === 'string' && board(answer.dataDirectory) === board(settingsDataDir()))) && answer.allowResume === hasFlag('--allow-resume') && (hasFlag('--no-codex-send') ? answer.codexSend === false : !hasFlag('--codex-send') || answer.codexSend === true) && (flag('--messages-dir') === undefined || answer.messagesDirectory === messagesDirectory()) && (answer.staleMs === undefined || answer.staleMs === requestedStale)))) return { page: running, isKept: false, idleMs: typeof answer.idleMs === 'number' && Number.isFinite(answer.idleMs) && answer.idleMs >= 0 ? answer.idleMs : undefined }
+  if (answer !== null && answer !== 'silent' && typeof answer.path === 'string' && board(answer.path) === board(path) && built() !== '' && answer.built === built() && (isStopping || ((!hasFlag('--port') || parseServePort(flag('--port')) === running.port) && (answer.lang === undefined || answer.lang === defaultLang()) && (answer.dataDirectory === undefined || (typeof answer.dataDirectory === 'string' && board(answer.dataDirectory) === board(settingsDataDir()))) && answer.allowResume === hasFlag('--allow-resume') && (hasFlag('--no-codex-send') ? answer.codexSend === false : !hasFlag('--codex-send') || answer.codexSend === true) && (flag('--messages-dir') === undefined || answer.messagesDirectory === messagesDirectory()) && (answer.staleMs === undefined || answer.staleMs === requestedStale)))) return { page: running, isKept: false, idleMs: typeof answer.idleMs === 'number' && Number.isFinite(answer.idleMs) && answer.idleMs >= 0 ? answer.idleMs : undefined }
   if (await stays(running, serveFile(), isReplacing && replacementMove(running))) return { page: running, isKept: true }
   if (replaced !== undefined && answer !== null && answer !== 'silent' && answer.noCodexSend === true) replaced.isCodexSendOff = true
   return null
@@ -3381,6 +3430,9 @@ const sayOpening = (): void => {
 // Prints the board, then the address of its page, started in the background if no page of this
 // copy is running yet (and opened in the browser then, unless --no-open). It returns at once, so
 // an agent's command tool is not left waiting on the server.
+// Why a running board was kept: a reply on its way, or this run could not read its own script to compare builds.
+const keptNote = (): string => built() === '' ? s.serveKeptUnreadable : s.serveKept
+
 const serveBoard = async (): Promise<void> => {
   const requestedIdle = idleMs()
   // A --stale-ms that is not a positive number stops here with INVALID_STALE_MS, before any page starts.
@@ -3392,7 +3444,7 @@ const serveBoard = async (): Promise<void> => {
   const actualIdle = opened.server?.idleMs
   // A running page that keeps another idle limit says so; one with no limit says nothing (#2144).
   const idleNote = actualIdle !== undefined && actualIdle > 0 && actualIdle !== requestedIdle ? `${s.serveIdleTimed(actualIdle / 60_000)}\n` : ''
-  const prefix = `\n${opened.server?.isKept === true ? `${s.serveKept}\n` : ''}${idleNote}`
+  const prefix = `\n${opened.server?.isKept === true ? `${keptNote()}\n` : ''}${idleNote}`
   if (opened.kind === 'refused') {
     // A script that checks the exit status must not read success (#1292).
     process.exitCode = 1
@@ -3424,18 +3476,22 @@ const openPage = async (): Promise<{ note: string; isOpen: boolean }> => {
 const openPageSurface = async (): Promise<void> => {
   sayOpening()
   const opened = await openBoard(mayLaunchHere())
+  // A window on a kept page shows that page, not this copy's: say so, as --serve does. A run that cannot read its own
+  // script says so on every way in (#2141, row 31); a board reused without its address record (#1304) is not called
+  // kept on a link, as before.
+  const kept = opened.kind !== 'refused' && opened.server.isKept ? `${keptNote()}\n` : ''
+  const keptOnLink = built() === '' ? kept : ''
   if (opened.kind === 'refused') {
     process.exitCode = 1
     process.stdout.write(`${opened.note}\n`)
   } else if (opened.kind === 'opened') {
-    // A window on a kept page shows that page, not this copy's: say so, as --serve does.
-    process.stdout.write(`${opened.server.isKept ? `${s.serveKept}\n` : ''}${s.boardPageWindowOpened}\n`)
+    process.stdout.write(`${kept}${s.boardPageWindowOpened}\n`)
   } else if (isSshHere()) {
     // Over SSH the address is on the remote computer: how to forward its port comes first, so the
     // address stays the last line an agent shows (#1283).
-    process.stdout.write(`${sshHintOf(opened.url)}\n${opened.url}\n`)
+    process.stdout.write(`${keptOnLink}${sshHintOf(opened.url)}\n${opened.url}\n`)
   } else {
-    process.stdout.write(`${linkNote(opened.url, opened.hint)}\n`)
+    process.stdout.write(`${keptOnLink}${linkNote(opened.url, opened.hint)}\n`)
   }
   // `--lan` without `--serve`: the phone's address follows, whatever happened here (#868), unless
   // the board said busy.

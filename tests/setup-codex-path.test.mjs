@@ -102,10 +102,10 @@ const scene = (f, { programs = ['codex'], isBare = false, holds, isUnmarked = fa
     preview: () => fromProject('scripts/setup-agent.mjs', [...where, '--agent', 'codex', '--lang', 'en'], '', {}),
     ask: input => fromProject('scripts/setup-agent.mjs', [...where, '--agent', 'codex', '--lang', 'en'], input),
     // The launcher sees a terminal only here; setup has its own test seam.
-    open: input => {
+    open: (input, args = ['--print']) => {
       const preload = join(f.root, 'terminal.cjs')
       save(preload, `if (/[\\\\/]bin[\\\\/]agent-board\\.mjs$/.test(process.argv[1] || '')) { process.stdin.isTTY = true; process.stdout.isTTY = true }\n`)
-      return fromProject('bin/agent-board.mjs', ['--data-dir', data, '--print', '--lang', 'en'], input, { ...terminal, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` })
+      return fromProject('bin/agent-board.mjs', ['--data-dir', data, ...args, '--lang', 'en'], input, { ...terminal, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` })
     },
     // The board script an earlier release wrote and recorded as setup's own, so an update has something to ask about.
     age: () => {
@@ -303,8 +303,9 @@ import { writeFileSync } from 'node:fs'
 writeFileSync(${JSON.stringify(handed)}, JSON.stringify({ codex: process.env.AGENT_BOARD_CODEX_BIN }))
 `)
   s.age()
-  const declined = s.open('n\n')
-  assert.equal(s.ran(), '', `${declined.stdout}\n${declined.stderr}`)
+  // With no Codex there is no choice to ask about, so opening the board would update it (#2146): `stop` runs the older board as it is.
+  const stopped = s.open('', ['stop'])
+  assert.equal(s.ran(), '', `${stopped.stdout}\n${stopped.stderr}`)
   assert.equal(JSON.parse(readFileSync(handed, 'utf8')).codex, '', 'an empty value turns Codex off for the older board')
 }))
 
