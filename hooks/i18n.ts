@@ -1041,7 +1041,7 @@ export const ZH_TW = {
     repair: {
       plan: (file: string): string => `將移開 ${file}`,
       outcome: { moved: '已移開', gone: '檔案已不存在', inUse: '略過，仍有程序使用', fresh: '略過，檔案最近才寫入', failed: '移動失敗', unavailable: '略過，無法檢查檔案或持有者' },
-      probe: { notRun: '已略過寫入測試', passed: '寫入測試通過', inUse: '已略過寫入測試，共用鎖使用中', failed: '寫入測試失敗', unavailable: '寫入測試無法檢查共用鎖' },
+      probe: { notRun: '已略過寫入測試', passed: '寫入測試通過', inUse: '已略過寫入測試，共用鎖使用中', stuck: '已略過寫入測試，共用鎖卡住', failed: '寫入測試失敗', unavailable: '寫入測試無法檢查共用鎖' },
       notRepaired: '此處未修復',
       denied: '權限不足',
       full: '磁碟已滿或已達配額',

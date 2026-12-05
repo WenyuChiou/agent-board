@@ -994,7 +994,7 @@ export const ZH_CN: Strings = {
     repair: {
       plan: (file: string): string => `将移开 ${file}`,
       outcome: { moved: '已移开', gone: '文件已不存在', inUse: '跳过，仍有进程使用', fresh: '跳过，文件刚写入不久', failed: '移动失败', unavailable: '跳过，无法检查文件或持有者' },
-      probe: { notRun: '已跳过写入测试', passed: '写入测试通过', inUse: '已跳过写入测试，共享锁正在使用', failed: '写入测试失败', unavailable: '写入测试无法检查共享锁' },
+      probe: { notRun: '已跳过写入测试', passed: '写入测试通过', inUse: '已跳过写入测试，共享锁正在使用', stuck: '已跳过写入测试，共享锁卡住', failed: '写入测试失败', unavailable: '写入测试无法检查共享锁' },
       notRepaired: '此处未修复',
       denied: '权限不足',
       full: '磁盘已满或已达配额',

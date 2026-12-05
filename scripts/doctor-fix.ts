@@ -10,7 +10,7 @@ type Stage = 'planned' | 'before-move' | 'move' | 'probe' | 'probe-write' | 'own
 export type DoctorTest = (stage: Stage, value: string) => unknown
 type Result = 'moved' | 'gone' | 'inUse' | 'fresh' | 'failed' | 'unavailable'
 type Outcome = { status: Result; aside?: string; cause?: string }
-type Probe = { status: 'notRun' | 'passed' | 'inUse' | 'failed' | 'unavailable'; code?: 'PROBE_FAILED'; cause?: string }
+type Probe = { status: 'notRun' | 'passed' | 'inUse' | 'stuck' | 'failed' | 'unavailable'; code?: 'PROBE_FAILED'; cause?: string }
 const errorCode = (error: unknown): string => (error as { code?: string } | null)?.code ?? ''
 
 const repairState = (c: Context, { code, file }: RepairTarget): Result | null => {
@@ -18,7 +18,9 @@ const repairState = (c: Context, { code, file }: RepairTarget): Result | null =>
     if (code === 'TEMP_LEFTOVER') {
       const stamp = c.fs.mtime(file)
       if (stamp === null) return 'gone'
-      const pid = Number(/\.(\d+)(?:[.-][a-z0-9-]+\.tmp|\.[a-z0-9]+\.board-tmp|\.tmp)$/i.exec(basename(file))?.[1])
+      const name = basename(file)
+      const pid = Number((/\.(\d+)(?:[.-][a-z0-9-]+\.tmp|\.[a-z0-9]+\.board-tmp|\.tmp)$/i.exec(name)
+        ?? /^[a-z][a-z0-9]*-(?:prompt|turn|end|unknown)-\d+-(\d+)(?:\.json)?\.tmp$/.exec(name))?.[1])
       if (pid > 0 && pid <= 2 ** 31 - 1) {
         const owner = c.owner(pid)
         if (owner === 'alive') return 'inUse'
@@ -92,7 +94,7 @@ const causeOf = ({ words: { doctor: { repair: r } } }: Context, error: unknown):
   return r.io
 }
 
-const writeProbe = (c: Context, test?: DoctorTest): Probe => {
+const writeProbe = (c: Context, isLockMoveFailed: boolean, test?: DoctorTest): Probe => {
   const lock = sharedLock(c.progress)
   for (let attempt = 1; ; attempt += 1) {
     try {
@@ -114,6 +116,7 @@ const writeProbe = (c: Context, test?: DoctorTest): Probe => {
         const state = lockState(c, lock)
         if (state.exists && state.owner === 'unknown') return { status: 'unavailable' }
         if (state.exists && state.owner === 'dead') return { status: 'failed', code: 'PROBE_FAILED', cause: causeOf(c, error) }
+        if (state.exists && state.owner === 'unreadable' && isLockMoveFailed && state.ageMs >= LOCAL_LOCK_STALE_MS) return { status: 'stuck' }
         if (state.exists || attempt === 3) return { status: 'inUse' }
       } catch { return { status: 'unavailable' } }
     }
@@ -147,9 +150,16 @@ export const fixDoctor = async (c: Context, isJson: boolean, write: (text: strin
     if (!isJson) write(`${r.outcome[outcome.status]} — ${file}${aside === undefined ? '' : ` → ${aside}`}${outcome.cause === undefined ? '' : ` — ${outcome.cause}`}\n`)
   }
   const isMoved = results.some(result => result.aside !== undefined)
-  const probe: Probe = isMoved ? writeProbe(c, test) : { status: 'notRun' }
+  const probe: Probe = isMoved ? writeProbe(c, results.some(result => result.code === 'LOCK_STUCK' && result.status === 'failed'), test) : { status: 'notRun' }
   if (isMoved && !isJson) write(`${probe.code === undefined ? '' : `${probe.code} — `}${r.probe[probe.status]}${probe.cause === undefined ? '' : ` — ${probe.cause}`}\n`)
-  if (targets.length > 0) checks = await diagnose({ ...c, now: Date.now() })
+  if (targets.length > 0) {
+    const remaining: RepairTarget[] = []
+    checks = await diagnose({ ...c, now: Date.now() }, remaining)
+    const temps = remaining.filter(target => target.code === 'TEMP_LEFTOVER')
+    if (temps.length > 0 && temps.every(target => repairState(c, target) === 'inUse')) {
+      checks = checks.filter(check => check.code !== 'TEMP_LEFTOVER')
+    }
+  }
   const notRepaired = checks.filter(check => check.status === 'finding' && !repairCodes.has(check.code ?? ''))
     .map(({ code, detail, fix }) => ({ code, detail, fix }))
   if (!isJson) for (const item of notRepaired) write(`${r.notRepaired} — ${item.code} ${item.detail ?? ''} — ${item.fix}\n`)

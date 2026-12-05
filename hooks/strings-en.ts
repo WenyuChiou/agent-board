@@ -1002,7 +1002,7 @@ export const EN: Strings = {
     repair: {
       plan: (file: string): string => `Will move aside ${file}`,
       outcome: { moved: 'Moved aside', gone: 'Already gone', inUse: 'Skipped, in use by a live owner', fresh: 'Skipped, the file is recent', failed: 'Move failed', unavailable: 'Skipped, could not check the file or its owner' },
-      probe: { notRun: 'Write probe skipped', passed: 'Write probe passed', inUse: 'Write probe skipped, shared lock is in use', failed: 'Write probe failed', unavailable: 'Write probe could not check the shared lock' },
+      probe: { notRun: 'Write probe skipped', passed: 'Write probe passed', inUse: 'Write probe skipped, shared lock is in use', stuck: 'Write probe skipped, shared lock is stuck', failed: 'Write probe failed', unavailable: 'Write probe could not check the shared lock' },
       notRepaired: 'Not repaired here',
       denied: 'Permission denied',
       full: 'The disk is full or its quota was reached',
