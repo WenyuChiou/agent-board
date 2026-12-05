@@ -434,6 +434,13 @@ describe('setup --remove', { concurrency: 4 }, () => {
     writeFileSync(join(home, '.agent-board', 'progress-questions.json'), '{"synthetic":true}\n')
     return () => Object.fromEntries(['progress.md', 'progress-questions.json'].map(name => [name, readFileSync(join(home, '.agent-board', name), 'utf8')]))
   }
+  // Every file of the setup a refusal must keep, with its bytes: the data folder (progress.md included, as keptBytes writes
+  // it) and the host files the preview names (Codex's and Cursor's hooks, the skill).
+  const keptTree = home => {
+    keptBytes(home)
+    const walk = folder => { try { return readdirSync(folder, { withFileTypes: true }).flatMap(entry => entry.isDirectory() ? walk(join(folder, entry.name)) : [join(folder, entry.name)]) } catch { return [] } }
+    return () => Object.fromEntries(['.agent-board', '.codex', '.cursor', '.agents'].flatMap(name => walk(join(home, name))).sort().map(file => [file, readFileSync(file, 'utf8')]))
+  }
   // A board served for the home's data folder, and whether its address still answers.
   const serveBoard = async (home, env) => {
     const started = await runNode(join(home, '.agent-board', 'agent-board.mjs'), ['--home', home, '--serve', '--no-open'], { cwd: home, env })
@@ -491,8 +498,18 @@ describe('setup --remove', { concurrency: 4 }, () => {
   test('terminal remove stops the board running for that data folder before it removes the files', () => removeHome('setup-remove-2146-stop-', async ({ home }) => {
     // A board script that ran would leave this marker: setup stops the board with its own request instead.
     const marker = join(home, 'board-script-ran')
+    // When setup's stop ends (setup waits for it before it removes anything), how many close requests it sent and how many
+    // setup files were still there: the board is stopped first, with one request.
+    const stopped = join(home, 'stop-ended.json')
     const preload = join(home, 'mark-board-script.cjs')
-    writeFileSync(preload, `const a = process.argv; if (a[1] === ${JSON.stringify(join(home, '.agent-board', 'agent-board.mjs'))}) require('node:fs').appendFileSync(${JSON.stringify(marker)}, a.slice(1).join(' ') + '\\n')\n`)
+    writeFileSync(preload, [
+      `const a = process.argv, fs = require('node:fs')`,
+      `if (a[1] === ${JSON.stringify(join(home, '.agent-board', 'agent-board.mjs'))}) fs.appendFileSync(${JSON.stringify(marker)}, a.slice(1).join(' ') + '\\n')`,
+      `if ((a[1] || '').endsWith('setup-stop.mjs')) {`,
+      `  let posts = 0; const send = globalThis.fetch; globalThis.fetch = (...args) => { if (String(args[0]).endsWith('/api/close')) posts += 1; return send(...args) }`,
+      `  process.on('exit', () => fs.writeFileSync(${JSON.stringify(stopped)}, JSON.stringify({ posts, files: ${JSON.stringify(setupFiles(home))}.filter(file => fs.existsSync(file)).length })))`,
+      `}`,
+    ].join('\n'))
     const env = { ...makeEnv(home), ...TTY, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
     const address = await serveBoard(home, makeEnv(home))
     try {
@@ -503,6 +520,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
       assert.ok(after.length <= 2, result.stdout)
       assert.equal(await answers(address), false, `no page is left on the board's address\n${result.stdout}`)
       assert.equal(existsSync(marker), false, `no board script ran: ${existsSync(marker) ? readFileSync(marker, 'utf8') : ''}`)
+      assert.deepEqual(JSON.parse(readFileSync(stopped, 'utf8')), { posts: 1, files: setupFiles(home).length }, 'one close request, sent while every setup file was there')
       for (const file of setupFiles(home)) assert.ok(!existsSync(file), file)
       // The board took its address record with it, and nothing started it again.
       await new Promise(done => setTimeout(done, 1500))
@@ -546,6 +564,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
   }
   const removeYes = (home, env = {}) => answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env: { ...makeEnv(home), ...TTY, ...env }, input: 'y\n' })
   const stoppedNothing = (home, result, read, before) => {
+    for (const host of ['.codex', '.cursor']) assert.ok(Object.keys(before).includes(join(home, host, 'hooks.json')), `${host} hooks are among the files checked`)
     assert.equal(result.status, 1, result.stderr + result.stdout)
     const [, after] = splitAt(result.stdout)
     assert.equal(after.length, 1, result.stdout)
@@ -557,7 +576,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
   test('terminal remove removes nothing when the board answers that it cannot close yet, and says to stop it and run remove again', () => removeHome('setup-remove-2146-busy-', async ({ home }) => {
     const board = await standIn(home, { status: 409 })
     try {
-      const read = keptBytes(home)
+      const read = keptTree(home)
       const before = read()
       stoppedNothing(home, await removeYes(home), read, before)
       assert.deepEqual(board.requests(), ['POST /api/close'])
@@ -567,7 +586,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
   test('terminal remove removes nothing while a running process holds a record that names another board', () => removeHome('setup-remove-2146-path-', async ({ home }) => {
     const board = await standIn(home, { path: join(home, 'other', 'progress.md') })
     try {
-      const read = keptBytes(home)
+      const read = keptTree(home)
       const before = read()
       stoppedNothing(home, await removeYes(home), read, before)
       assert.deepEqual(board.requests(), [], 'no request goes to a board the record does not name')
@@ -611,7 +630,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
     const board = await standIn(home, { file: real })
     try {
       symlinkSync(real, recordOf(home))
-      const read = keptBytes(home)
+      const read = keptTree(home)
       const before = read()
       stoppedNothing(home, await removeYes(home), read, before)
       assert.deepEqual(board.requests(), [])
@@ -761,7 +780,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
       assert.equal(records.length, 1, `one address record holds ${address}`)
       token = new URL(JSON.parse(readFileSync(records[0], 'utf8')).url).searchParams.get('t')
       writeFileSync(records[0], '{ not a record')
-      const read = keptBytes(home)
+      const read = keptTree(home)
       const before = read()
       const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env: { ...makeEnv(home), ...TTY }, input: 'y\n' })
       assert.equal(result.status, 1, result.stderr + result.stdout)

@@ -360,7 +360,11 @@ test('terminal setup prints 3 lines or less after a yes when every part succeeds
   assert.equal(after.filter(line => line === advice).length, 1, result.stdout)
   const parts = after.filter(line => line !== advice)
   assert.equal(parts.length, 3, result.stdout)
-  assert.equal(parts[0], 'Set up: Codex, Hermes Agent, Claude Code plugin.', result.stdout)
+  assert.deepEqual(parts, [
+    'Set up: Codex, Hermes Agent, Claude Code plugin.',
+    'Open a new session in each of: Codex, Hermes Agent, Claude Code.',
+    'Then type /agent-board in Claude Code. In Codex, type $agent-board. In Hermes Agent, ask it to run the Agent Board skill.',
+  ], result.stdout)
   assert.doesNotMatch(result.stdout, /: done\.|Next steps:|--codex-trust|--hermes-trust|claude plugin/)
   assertTrusted(f)
   assert.deepEqual(claudeCalls(f), pluginCommands)
