@@ -3810,7 +3810,8 @@ const pageDom = async (html, first, { post, confirm, messaging, copyAllowed = fa
       this.childNodes = this.childNodes.filter(one => one !== child)
     }
     insertAdjacentElement(position, child) {
-      assert.equal(position, 'afterend')
+      // Beside an element, before or after it: the tests read the page by part, not by order (#2327).
+      assert.ok(position === 'afterend' || position === 'beforebegin', position)
       get('main').appendChild(child)
     }
     get firstChild() { return this.childNodes[0] ?? null }
