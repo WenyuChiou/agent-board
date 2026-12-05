@@ -97,3 +97,60 @@ test('the default page scopes empty Waiting wording and preserves older-question
     }
   } finally { await browser.close() }
 })
+
+test('folded Needs you rows show whole answer buttons at 1280 and 375 px in all three languages', { timeout: 60_000 }, async () => {
+  const yesNo = {
+    en: ['Yes, go ahead', 'No, hold off'],
+    'zh-TW': ['好，照做', '不要，先別做'],
+    'zh-CN': ['好，照做', '不要，先别做'],
+  }
+  const clipped = []
+  const browser = await chromium.launch({ headless: true })
+  try {
+    for (const [lang, labels] of Object.entries(yesNo)) {
+      const s = STRINGS[lang]
+      const choices = [
+        ['abcd1234', 'Apply the synthetic forecast change?', labels],
+        ['abcd1235', 'Which naming style should the forecast use?', ['camelCase', 'snake_case']],
+      ]
+      const source = ['## Synthetic rainfall forecast and validation', ...choices.map(([id, question, options]) => [
+        `<!-- auto session=${id} agent=codex state=waiting updated=2026-10-30T11:59:00Z -->`,
+        '### Review the forecast',
+        `- [?] ${question}`,
+        `<!-- options=${JSON.stringify(options)} -->`,
+        `<!-- /auto session=${id} -->`,
+      ].join('\n')), ''].join('\n')
+      const model = modelOf(source, s)
+      const page = await browser.newPage({ reducedMotion: 'reduce' })
+      try {
+        await page.route('**/*', async route => {
+          const path = new URL(route.request().url()).pathname
+          if (path === '/api/board') await route.fulfill({ json: { model } })
+          else if (path === '/') await route.fulfill({ contentType: 'text/html', body: servePage(s, 'synthetic') })
+          else await route.fulfill({ status: 404, body: '' })
+        })
+        for (const width of [1280, 375]) {
+          await page.setViewportSize({ width, height: 800 })
+          await page.goto('https://agent-board.example.test/?t=synthetic')
+          const buttons = page.locator('#needs article.card:not(.open) .c-line2 .answers button:visible')
+          await buttons.first().waitFor()
+          await page.evaluate(() => document.fonts.ready)
+          const measured = await buttons.evaluateAll(nodes => nodes.map(button => {
+            const box = button.getBoundingClientRect()
+            const row = button.closest('article.card').getBoundingClientRect()
+            const isInsideRow = box.left >= row.left - 1 && box.right <= row.right + 1 &&
+              box.top >= row.top - 1 && box.bottom <= row.bottom + 1
+            return { label: button.textContent.trim(), isChoice: button.classList.contains('choice'),
+              scrollWidth: button.scrollWidth, clientWidth: button.clientWidth, isInsideRow }
+          }))
+          assert.deepEqual(measured.filter(button => button.isChoice).map(button => button.label).sort(),
+            choices.flatMap(([, , options]) => options).sort(), `${lang} at ${width}px renders the expected folded choices`)
+          for (const button of measured) {
+            if (button.scrollWidth > button.clientWidth + 1 || !button.isInsideRow) clipped.push({ lang, width, ...button })
+          }
+        }
+      } finally { await page.close() }
+    }
+  } finally { await browser.close() }
+  assert.deepEqual(clipped, [], 'answer text fits its button and each button fits its row')
+})
