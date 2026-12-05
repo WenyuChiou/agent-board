@@ -5138,7 +5138,9 @@ const PAGE_SCRIPT = String.raw`
     drawChips(view);
     var parts = [];
     var lockBanner = sharedLockBanner(model.isSharedLockBlocked, model.canRepairSharedLock);
-    parts.push(lockBanner || lockRefusal);
+    // The refusal note joins the board only while it has text: an empty one would be the board's first child.
+    if (lockBanner) parts.push(lockBanner);
+    else if (lockRepair.refusal) parts.push(lockRefusal);
     if (model.warning) parts.push(el('p', 't-alert', String(model.warning)));
     pg.approvalCount = latestApprovals && latestApprovals.cards ? approvalsWaiting(latestApprovals) : 0;
     pg.hasEarlierWait = view.needs.older.some(function (ref) { return !hasOlderAnswer(ref); });
