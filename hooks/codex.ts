@@ -599,12 +599,19 @@ export const markCodexRunBlock = (text: string, owner: string): string => {
   const line = lines[span.start] ?? ''
   const attrs = parseAttrs(line)
   if (attrs.owner !== owner || attrs.agent !== 'codex') return text
-  const bare = line.replace(/ (?:origin|parent)=\S+/g, '')
-  // The mark goes where putCodexBlock writes it: before the process attributes, else before the close.
-  const marked = bare.replace(/( agentpid=| host=| -->)/, ' origin=run$1')
-  if (marked === bare) return text
+  const marked = runMarked(line)
+  if (marked === line) return text
   lines[span.start] = marked
   return lines.join('\n')
+}
+
+// A block's marker line with ` origin=run` and no parent: the mark goes where putCodexBlock writes
+// it, before the process attributes, else before the close. A line already marked so stays as it is.
+export const runMarked = (line: string): string => {
+  const attrs = parseAttrs(line)
+  if (attrs.origin === 'run' && attrs.parent === undefined) return line
+  const bare = line.replace(/ (?:origin|parent)=\S+/g, '')
+  return bare.replace(/( agentpid=| host=| -->)/, ' origin=run$1')
 }
 
 export const dropCodexBlock = (text: string, owner: string): string => {

@@ -16085,6 +16085,30 @@ test('tidy keeps a parentless run block until the age rules archive it', () => f
   assert.doesNotMatch(shown.stdout, /Review it/)
 }))
 
+test('tidy marks an unmarked block whose history proves a run with no parent, and the board counts it as a background run', () => fixture(f => {
+  f.install('--apply')
+  const loose = 'synthetic-unmarked-loose-run'
+  rollout(f, loose, { originator: 'codex_exec', source: 'exec' })
+  rollout(f, session, { originator: 'Codex Desktop', source: 'vscode', thread_source: 'user' })
+  const person = oldBlock(session, 'Keep the person row')
+  const block = oldBlock(loose, 'Unmarked loose run')
+  f.save(f.progress, '## demo\r\n' + block.replace(/\n/g, '\r\n') + person)
+  const tidy = f.command(['--tidy'])
+  assert.equal(tidy.status, 0, tidy.stderr)
+  // Only the marker line changes (#2272): it gains the run mark, and every other byte stays.
+  const marker = block.split('\n')[0]
+  assert.equal(readFileSync(f.progress, 'utf8'), '## demo\r\n' + block.replace(/\n/g, '\r\n').replace(marker, marker.replace(/ -->$/, ' origin=run -->')) + person)
+  const shown = f.command(['--keys', 'j'])
+  assert.equal(shown.status, 0, shown.stderr)
+  assert.match(shown.stdout, /Background runs: 1/)
+  assert.doesNotMatch(shown.stdout, /Unmarked loose run/)
+  assert.match(shown.stdout, /Keep the person row/)
+  // A second tidy changes nothing.
+  const bytes = readFileSync(f.progress)
+  assert.equal(f.command(['--tidy']).status, 0)
+  assert.deepEqual(readFileSync(f.progress), bytes)
+}))
+
 test('a block whose session record cannot be read is kept', () => fixture(f => {
   f.install('--apply')
   rollout(f, execSession, { source: 'exec', parent_thread_id: session })
