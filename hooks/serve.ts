@@ -4988,6 +4988,9 @@ const PAGE_SCRIPT = String.raw`
   var lockRepair = { note: '', refusal: '', isPending: false, button: null, feedback: null };
   var lockRefusal = el('div', 'press-result alert gone');
   lockRefusal.setAttribute('role', 'status');
+  // Beside the board, not in it: a press refused while no banner is drawn shows its note even when the next read is
+  // unchanged and nothing is redrawn, and the hidden note is never the board's first child.
+  board.insertAdjacentElement('beforebegin', lockRefusal);
   function paintLockRepair() {
     if (lockRepair.feedback) lockRepair.feedback.textContent = lockRepair.note || lockRepair.refusal;
     if (lockRepair.button) lockRepair.button.disabled = lockRepair.isPending || isUnreachable;
@@ -5138,9 +5141,7 @@ const PAGE_SCRIPT = String.raw`
     drawChips(view);
     var parts = [];
     var lockBanner = sharedLockBanner(model.isSharedLockBlocked, model.canRepairSharedLock);
-    // The refusal note joins the board only while it has text: an empty one would be the board's first child.
     if (lockBanner) parts.push(lockBanner);
-    else if (lockRepair.refusal) parts.push(lockRefusal);
     if (model.warning) parts.push(el('p', 't-alert', String(model.warning)));
     pg.approvalCount = latestApprovals && latestApprovals.cards ? approvalsWaiting(latestApprovals) : 0;
     pg.hasEarlierWait = view.needs.older.some(function (ref) { return !hasOlderAnswer(ref); });

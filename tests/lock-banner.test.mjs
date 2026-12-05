@@ -156,6 +156,8 @@ describe('lock banner', { concurrency: 4 }, () => {
     assert.equal(press.body.isSharedLockBlocked, true)
     assert.equal(press.body.note, busy)
     assert.equal(repair.status, 200)
+    // Before any redraw: the next read may come back unchanged and draw nothing.
+    assert.ok(page.visible().includes(busy), 'the refused press shows its note before the board is drawn again')
     const recovered = await f.read()
     assert.equal(recovered.isSharedLockBlocked, undefined)
     await page.redraw(recovered)
