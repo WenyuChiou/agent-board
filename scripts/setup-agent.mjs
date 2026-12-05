@@ -1070,15 +1070,16 @@ const main = () => {
     const isYes = askYes('removeAsk', false)
     process.stdout.write('\n')
     if (!isYes) return
-    // Planned again after the answer, narrowed as the apply narrows: a file the person edited meanwhile keeps its agent, and
-    // the board script that agent still uses keeps the board running.
-    removing = selected
-    const now = selected.map(agent => run(agent, false))
-    let left = selected.filter((agent, i) => !now[i].conflicts.length)
+    // Planned again after the answer, for the agents the question named only, narrowed as the apply narrows: a file the
+    // person edited meanwhile keeps its agent, and the board script that agent, or one another setup added while the
+    // question waited, still uses keeps the board running.
+    removing = going
+    const now = going.map(agent => run(agent, false))
+    let left = going.filter((agent, i) => !now[i].conflicts.length)
     while (left.length < removing.length) {
       removing = left
-      for (const [i, agent] of selected.entries()) if (removing.includes(agent)) now[i] = run(agent, false)
-      left = selected.filter((agent, i) => !now[i].conflicts.length)
+      for (const [i, agent] of going.entries()) if (removing.includes(agent)) now[i] = run(agent, false)
+      left = going.filter((agent, i) => !now[i].conflicts.length)
     }
     const isBoardGoing = now.filter(plan => !plan.conflicts.length).flatMap(plan => plan.changes).some(change => change.action === 'remove' && change.file.endsWith('agent-board.mjs'))
     const launcher = command ? command.replace(/\s+(?:setup|remove)\s*$/, '') : 'npx @wenyuchiou/agent-board'
@@ -1108,7 +1109,10 @@ const main = () => {
           if (inside === '' || inside.split(sep)[0] === '..' || isAbsolute(inside)) trusted = undefined
         } catch { trusted = undefined }
       }
-      const stop = trusted !== undefined ? startOwn(trusted, [...boardStep(first, undefined, []).argv, 'stop'], { encoding: 'utf8', windowsHide: true }) : undefined
+      // As the launcher serves it: with --data-dir, that folder's board, not one CLAUDE_PROGRESS_FILE names.
+      const stopEnv = { ...process.env }
+      if (flag('--data-dir') !== undefined) delete stopEnv.CLAUDE_PROGRESS_FILE
+      const stop = trusted !== undefined ? startOwn(trusted, [...boardStep(first, undefined, []).argv, 'stop'], { encoding: 'utf8', windowsHide: true, env: stopEnv }) : undefined
       // A board left running keeps its script, so the stop command named here can still run it.
       if (!stop || stop.error || stop.status !== 0) {
         process.exitCode = 1
@@ -1118,7 +1122,7 @@ const main = () => {
     }
     // Only the agents the question named: main took --agent out of the arguments, and an agent another setup added while
     // the question waited was not part of the yes.
-    const removal = startOwn(fileURLToPath(import.meta.url), [...common, '--agent', selected.join(','), '--apply', '--json'], { encoding: 'utf8', windowsHide: true })
+    const removal = startOwn(fileURLToPath(import.meta.url), [...common, '--agent', going.join(','), '--apply', '--json'], { encoding: 'utf8', windowsHide: true })
     let outcome = null
     try { outcome = JSON.parse(removal.stdout) } catch {}
     // A removal whose every agent gained an edited file exits 1 with its plans: those name the files, like any skip.
