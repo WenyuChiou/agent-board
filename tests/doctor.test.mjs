@@ -11,6 +11,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { BOARD_SCRIPT } from '../hooks/board-script.ts'
 import { heavyProgress } from './kit/heavy-progress.mjs'
 
+// A pid no process has: a small one such as 999 can name a live process, and Windows ignores a pid's two low bits.
+const DEAD_PID = 2 ** 31 - 1
+
 const bin = fileURLToPath(new URL('../bin/agent-board.mjs', import.meta.url))
 const token = 'a'.repeat(32)
 const session = 'a1b2c3d4'
@@ -370,7 +373,7 @@ test('a torn progress.md is named', t => {
   writeFileSync(join(f.data, 'progress-questions.json'), '{"version":1,')
   writeFileSync(join(f.data, 'progress-answered.json'), '\0')
   expired(join(f.data, 'progress-settings.json.agent-board.lock'), owner(2 ** 31 - 1))
-  expired(join(f.data, 'progress.md.999.aaa.board-tmp'), 'synthetic crash leftover')
+  expired(join(f.data, `progress.md.${DEAD_PID}.aaa.board-tmp`), 'synthetic crash leftover')
   const checks = readChecks(f.doctor('--json'), 1)
   assert.ok(checks.some(check => check.code === 'TORN_FILE' && check.file.endsWith('progress.md')))
   assert.ok(checks.some(check => check.code === 'TORN_FILE' && check.file.endsWith('progress-questions.json')))
@@ -608,7 +611,7 @@ test('a failed move leaves the lock in place and exits 1', t => {
 
 test('one failed move does not stop the other repairs', t => {
   const f = fixFixture(t, "if (stage === 'move' && file === lock) deny()")
-  const temp = join(f.data, 'progress.md.999.aaa.board-tmp')
+  const temp = join(f.data, `progress.md.${DEAD_PID}.aaa.board-tmp`)
   expired(f.lock, Buffer.alloc(92))
   expired(temp, 'old temporary bytes')
   const result = fixJson(f.doctor('--fix', '--json'), 1)
@@ -622,7 +625,7 @@ test('a failed stuck lock move reports the skipped probe in each language', asyn
   for (const [lang, strings] of [['en', tables[0].EN], ['zh-TW', tables[1].ZH_TW], ['zh-CN', tables[2].ZH_CN]]) {
     const f = fixFixture(t, "if (stage === 'move' && file === lock) deny()")
     expired(f.lock, Buffer.alloc(92))
-    expired(join(f.data, 'hook-errors.log.123.tmp'), 'old')
+    expired(join(f.data, `hook-errors.log.${DEAD_PID}.tmp`), 'old')
     const result = f.doctor('--fix', '--lang', lang)
     assert.equal(result.status, 1, result.stderr)
     assert.ok(result.stdout.includes(strings.doctor.repair.probe.stuck))
@@ -707,8 +710,8 @@ test('--fix moves old temp leftovers aside and leaves a fresh one', t => {
   const f = fixture(t)
   const inbox = join(f.data, 'progress-inbox')
   mkdirSync(inbox)
-  const older = [join(f.data, 'progress.md.999.aaa.board-tmp'), join(f.data, 'hook-errors.log.123.tmp'), join(inbox, 'test.tmp')]
-  const fresh = join(f.data, 'progress.md.999.bbb.board-tmp')
+  const older = [join(f.data, `progress.md.${DEAD_PID}.aaa.board-tmp`), join(f.data, `hook-errors.log.${DEAD_PID}.tmp`), join(inbox, 'test.tmp')]
+  const fresh = join(f.data, `progress.md.${DEAD_PID}.bbb.board-tmp`)
   for (const file of older) expired(file, basename(file))
   writeFileSync(fresh, 'in flight')
   const result = fixJson(f.doctor('--fix', '--json'), 0)
