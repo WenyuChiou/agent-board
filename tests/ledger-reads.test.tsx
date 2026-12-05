@@ -855,13 +855,13 @@ test('a poll held by a read of progress.md gives way to a new one after 15 secon
   try {
     // The pane counts the work in progress: one session before the later read, three after it.
     await clock.advance(10_000)
-    expect(visiblePaneText(await ui.drawn())).toMatch(/▸\s+1\s+in progress/)
+    expect(visiblePaneText(await ui.drawn())).toMatch(/◐\s+1\s+in progress/)
     await clock.advance(6_000)
-    expect(visiblePaneText(await ui.drawn())).toMatch(/▸\s+3\s+in progress/)
+    expect(visiblePaneText(await ui.drawn())).toMatch(/◐\s+3\s+in progress/)
     // The held read answers with the two sessions it was asked about; the pane keeps three.
     release()
     await clock.advance(1)
-    expect(visiblePaneText(await ui.drawn())).toMatch(/▸\s+3\s+in progress/)
+    expect(visiblePaneText(await ui.drawn())).toMatch(/◐\s+3\s+in progress/)
   } finally { await ui.unmount() }
 })
 
@@ -900,7 +900,7 @@ for (const hasSavedQuestion of [false, true]) test(`a first read of progress.md 
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
   try {
     await clock.advance(2000)
-    expect(visiblePaneText(await ui.drawn())).toMatch(/▸\s+2\s+in progress/)
+    expect(visiblePaneText(await ui.drawn())).toMatch(/◐\s+2\s+in progress/)
   } finally { await ui.unmount() }
 })
 

@@ -84,11 +84,11 @@ test('a question on the terminal board is worded once, and a row that needs you 
 `)
   const screen = boardScreen(view, [], emptyBoardState, s, { width: 100, isColor: false })
   expect(screen.split(question).length - 1).toBe(1)
-  expect(screen).not.toContain(`● ${s.pgNeeds}`)
-  expect(screen).toContain(`▸ 0 ${s.countActive}`)
+  expect(screen).not.toContain(`⊗ ${s.pgNeeds}`)
+  expect(screen).toContain(`◐ 0 ${s.countActive}`)
   const text = boardText(view, [], s)
   expect(text).not.toContain(s.pgNeedsWhy(question))
-  expect(text).toContain(`▸ 0 ${s.countActive}`)
+  expect(text).toContain(`◐ 0 ${s.countActive}`)
   expect(text).not.toContain(s.groupWorking(1))
 })
 
@@ -102,10 +102,10 @@ test('a blocked row is counted once when it is both due and in its group, and no
 `)
   const row = view.groups[0]!.rows[0]!
   const count = (board: typeof view) => boardText(board, [], s).split('\n')[0]!
-  expect(count(view)).toContain(`● 1 ${s.countWaiting}`)
-  expect(count({ ...view, due: [row] })).toContain(`● 1 ${s.countWaiting}`)
-  expect(count({ ...view, idle: [row] })).toContain(`● 0 ${s.countWaiting}`)
-  expect(count({ ...view, stopped: [row] })).toContain(`● 0 ${s.countWaiting}`)
+  expect(count(view)).toContain(`⚠ 1 ${s.countWaiting}`)
+  expect(count({ ...view, due: [row] })).toContain(`⚠ 1 ${s.countWaiting}`)
+  expect(count({ ...view, idle: [row] })).toContain(`⚠ 0 ${s.countWaiting}`)
+  expect(count({ ...view, stopped: [row] })).toContain(`⚠ 0 ${s.countWaiting}`)
 })
 
 test('a row whose question merged into another card, or was covered by an answer, is in progress on the terminal board as on the page', () => {
@@ -131,8 +131,8 @@ ${first}`), null, [], NOW - 2000, true, 's1').ledger
     expect(onPage.needs.n).toBe(waiting)
     expect(onPage.working.length).toBe(active)
     for (const out of [boardText(view, [], s, { width: 100, isColor: false }), boardScreen(view, [], emptyBoardState, s, { width: 100, isColor: false })]) {
-      expect(out).toContain(`● ${waiting} ${s.countWaiting}`)
-      expect(out).toContain(`▸ ${active} ${s.countActive}`)
+      expect(out).toContain(`⚠ ${waiting} ${s.countWaiting}`)
+      expect(out).toContain(`◐ ${active} ${s.countActive}`)
       expect(out).not.toContain(`${s.pgNeeds}: `)
     }
     expect(view.groups[0]!.summary).toBe(`${s.groupCount(2)} · ${s.groupWorking(active)}`)
@@ -806,8 +806,8 @@ test('--watch on huge is 24 lines or less', { timeoutMs: 30_000 }, () => {
   const screen = boardScreen(view, [], emptyBoardState, s, { width: 80, isColor: false })
   const lines = lineList(screen)
   expect(lines.length).toBeLessThanOrEqual(24)
-  expect(lines[0] ?? '').toContain(`● ${model.view!.n - model.view!.needs.handled.length}`)
-  expect(lines[0] ?? '').toContain(`▸ ${model.view!.working.length}`)
+  expect(lines[0] ?? '').toContain(`⚠ ${model.view!.n - model.view!.needs.handled.length}`)
+  expect(lines[0] ?? '').toContain(`◐ ${model.view!.working.length}`)
   expect(screen).toContain(s.sectionWaiting)
   expect(screen).toContain(s.boardKeysMove)
 })
@@ -815,9 +815,9 @@ test('--watch on huge is 24 lines or less', { timeoutMs: 30_000 }, () => {
 const parseBoardCounts = (line: string): { needs: number; queued: number; working: number; due: number; today: number } => {
   const read = (re: RegExp): number => Number(re.exec(line)?.[1] ?? -1)
   return {
-    needs: read(/●\s*(\d+)/),
+    needs: read(/⚠\s*(\d+)/),
     queued: Math.max(0, read(/◌\s*(\d+)/)),
-    working: read(/▸\s*(\d+)/),
+    working: read(/◐\s*(\d+)/),
     due: read(/⚑\s*(\d+)/),
     today: read(/✓\s*(\d+)/),
   }
