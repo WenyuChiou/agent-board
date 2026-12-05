@@ -1678,9 +1678,8 @@ export const buildView = (
     // The task loop leaves matching frozen questions to their saved copies.
     const isFrozen = isFrozenQuestion(record, frozen)
     const isMissingManualAsk = !isFrozen && source.kind === 'manual'
-    const isMissingLiveBlockAsk = !isFrozen && source.kind === 'block' && liveScopes.has(record.scope)
     const rowStopped = record.isArchived || isInactiveSource || inactiveScopes.has(record.scope) || isClosedInboxQuestion(source)
-    const stage = rowStopped || isMissingManualAsk || isMissingLiveBlockAsk ? 'older' : age.stage
+    const stage = rowStopped || isMissingManualAsk ? 'older' : age.stage
     // An inbox turn carries no list, so its card reads the one its block gave (#1630); any other source reads its own.
     const retainedOptions = sourceOptions(source, record.occurrence) ?? (source.kind !== 'inbox' || record.options === undefined ? undefined : validOptions(record.options) ?? [])
     const item: WaitingItem = { key: `retained::${record.id}`, questionId: record.id, dir: recordFolder(record) ?? saved?.auto?.dir ?? null, ageStage: stage, project: source.project, task: source.task, context: source.context, ...parts, when: age.age === null ? s.questionAgeUnknown : relativeTime(at, now, s), at: record.firstObserved, askedAt: at, ...askOf(parts.text, parts.note, retainedOptions === undefined ? { guessed: record.guessed } : { options: optionsGiven(retainedOptions) }), where: 'other', agent: agent === 'claude' ? '' : agent, session: source.session, sessionId: null, resumeVia: null, reopen: null, hideKey: record.id, canHide: record.isArchived === true, ...(saved?.auto?.source === 'turns' ? { isNoteAsked: true as const } : {}), ...(record.isArchived === true ? { isKept: true as const } : {}), step: null, target: null }

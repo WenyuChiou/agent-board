@@ -442,36 +442,17 @@ test('a saved hand-kept ask moves to Earlier when its step is rewritten or its t
   }
 })
 
-test('a session block asking a new question moves its previous question to Earlier and counts only the new one', () => {
-  const projects = parse.parseProgress(ASKING)
+test('a question in a frozen scope keeps its saved card and its current placement', () => {
+  const projects = parse.parseProgress(`## synthetic-api\n${limitTask('Choose the limit')}`)
   const ledger = questions.observeQuestions(questions.emptyQuestions(), projects, null, [], NOW, true).ledger
   const [record] = ledger.records
-  const nextQuestion = 'Who reviews the trial?'
-  const changed = parse.parseProgress(ASKING.replace(/^- \[\?\].*$/m, `- [?] ${nextQuestion}`))
-  const read = questionSurfaces(view.buildView(changed, [], null, NOW + MINUTE, 0, {}, en, [], {}, ledger))
-  assert.deepEqual(read.page.older.map(ask => ask.questionId), [record.id])
-  assert.deepEqual(read.page.view.needs.older.map(ref => ref.key), read.page.older.map(ask => ask.key))
-  assert.deepEqual(read.json.needs.map(ask => ask.text), [nextQuestion])
+  assert.equal(record.source.kind, 'manual')
+  const frozen = new Set([record.scope])
+  const built = view.buildView(projects, [], null, NOW + MINUTE, 0, {}, en, [], {}, ledger, undefined, [], frozen)
+  assert.deepEqual(built.waiting.map(ask => [ask.key, ask.questionId]), [[`retained::${record.id}`, record.id]])
+  const read = questionSurfaces(built)
   assert.equal(read.json.counts.needs, 1)
-  assert.equal(read.page.counts.waiting, 1)
-  assert.equal(read.page.stoppedAsking ?? 0, 0)
-})
-
-test('a question in a frozen scope keeps its saved card and its current placement', async t => {
-  for (const [kind, source] of [['block', ASKING], ['manual', `## synthetic-api\n${limitTask('Choose the limit')}`]]) {
-    await t.test(kind, () => {
-      const projects = parse.parseProgress(source)
-      const ledger = questions.observeQuestions(questions.emptyQuestions(), projects, null, [], NOW, true).ledger
-      const [record] = ledger.records
-      assert.equal(record.source.kind, kind)
-      const frozen = new Set([record.scope])
-      const built = view.buildView(projects, [], null, NOW + MINUTE, 0, {}, en, [], {}, ledger, undefined, [], frozen)
-      assert.deepEqual(built.waiting.map(ask => [ask.key, ask.questionId]), [[`retained::${record.id}`, record.id]])
-      const read = questionSurfaces(built)
-      assert.equal(read.json.counts.needs, 1)
-      assert.deepEqual(read.page.view.needs.older, [])
-    })
-  }
+  assert.deepEqual(read.page.view.needs.older, [])
 })
 
 test("a question waiting on the person shows its answer's status on the page, the terminal board, --print and --json", () => {
