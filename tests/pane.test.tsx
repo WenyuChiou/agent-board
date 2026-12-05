@@ -1953,7 +1953,7 @@ test('a synthetic journal read failure preserves the count only until the local 
   await ui.unmount()
 })
 
-test('the terminal board and the pane name doctor --fix', async ($, on) => {
+test('the pane names doctor --fix for a busy lock', async ($, on) => {
   const world: World = {
     files: new Map([[FILE, '## demo-1\n### Demo task\n- [?] Demo step\n']]),
     mtime: 1,

@@ -61,7 +61,7 @@ const failed = (result, path, code, lang = 'en', isUnchanged = false, isRead = f
   if (isUnchanged) assert.ok(said.includes(s.boardSaveFailed(s.fileProgress, why)), said)
 }
 
-test('the terminal board and the pane name doctor --fix', () => fixture(({ paths, play }) => {
+test('the terminal board names doctor --fix for a busy lock', () => fixture(({ paths, play }) => {
   writeFileSync(paths.board, '## Synthetic\n<!-- auto session=a1b2c319 agent=codex state=done updated=2026-10-17T11:00:00Z -->\n### Completed work\n- [x] Saved step\n<!-- /auto session=a1b2c319 -->\n')
   writeFileSync(`${paths.board}.agent-board-lock`, JSON.stringify({ version: 1, pid: process.pid, token: 'a'.repeat(32) }))
   const result = play('q')
