@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
-import { chownSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chownSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, test } from 'node:test'
@@ -550,6 +550,35 @@ describe('setup --remove', { concurrency: 4 }, () => {
       for (const file of setupFiles(home)) assert.ok(existsSync(file), file)
     } finally { rmSync(other, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 }) }
   }))
+
+  test('without an account id to compare, terminal remove runs no board script that a link inside the home leads outside of', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'setup-remove-2146-link-'))
+    const other = mkdtempSync(join(tmpdir(), 'setup-remove-2146-runner-'))
+    try {
+      // A link inside the running account's home (a junction on Windows) that leads to another account's setup, which
+      // was set up through that link.
+      const link = join(other, 'linked-home')
+      symlinkSync(home, link, 'junction')
+      const install = await runNode(installer, ['--home', link, '--lang', 'en', '--agent', 'codex,cursor', '--apply'], { cwd: home, env: makeEnv(link) })
+      assert.equal(install.status, 0, install.stderr)
+      const marker = join(home, 'ran.txt')
+      const preload = join(other, 'no-uid.cjs')
+      writeFileSync(preload, [
+        "const a = process.argv",
+        "if ((a[1] || '').endsWith('setup-agent.mjs')) { delete process.getuid }",
+        "if ((a[1] || '').endsWith('agent-board.mjs') && a.includes('stop')) { require('node:fs').writeFileSync(process.env.RAN_MARKER, 'ran'); process.exit(0) }",
+      ].join('\n'))
+      const env = { ...makeEnv(link), ...TTY, HOME: other, USERPROFILE: other, RAN_MARKER: marker, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
+      const result = await answered(installer, ['--home', link, '--lang', 'en', '--remove'], { cwd: home, env, input: 'y\n' })
+      assert.equal(result.status, 1, result.stderr + result.stdout)
+      assert.ok(!existsSync(marker), `the board script behind the link did not run\n${result.stdout}`)
+      assert.match(splitAt(result.stdout)[1].join('\n'), /could not be stopped, so nothing was removed/, result.stdout)
+      for (const file of setupFiles(home)) assert.ok(existsSync(file), file)
+    } finally {
+      rmSync(other, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
+      rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
+    }
+  })
 
   test('terminal remove leaves the board running when another agent stays', () => removeHome('setup-remove-2146-one-', async ({ home }) => {
     const env = { ...makeEnv(home), ...TTY }
