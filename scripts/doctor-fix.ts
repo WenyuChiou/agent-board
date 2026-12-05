@@ -2,8 +2,9 @@ import { randomUUID } from 'node:crypto'
 import { closeSync, lstatSync, openSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { redact } from '../hooks/redact'
+import { sharedLock } from '../hooks/history'
 import { LOCAL_LOCK_STALE_MS, withLocalLock } from './local-lock'
-import { diagnose, doctorOutput, lockState, sharedLock } from './doctor'
+import { diagnose, doctorOutput, lockState } from './doctor'
 import type { Context, RepairTarget } from './doctor'
 
 type Stage = 'planned' | 'before-move' | 'move' | 'probe' | 'probe-write' | 'owner'
@@ -11,9 +12,11 @@ export type DoctorTest = (stage: Stage, value: string) => unknown
 type Result = 'moved' | 'gone' | 'inUse' | 'fresh' | 'failed' | 'unavailable'
 type Outcome = { status: Result; aside?: string; cause?: string }
 type Probe = { status: 'notRun' | 'passed' | 'inUse' | 'stuck' | 'failed' | 'unavailable'; code?: 'PROBE_FAILED'; cause?: string }
+export type LockRepairContext = Pick<Context, 'progress' | 'now' | 'words' | 'fs' | 'owner'>
+export type LockRepair = { status: 'repaired' | 'busy' | 'failed'; note: string }
 const errorCode = (error: unknown): string => (error as { code?: string } | null)?.code ?? ''
 
-const repairState = (c: Context, { code, file }: RepairTarget): Result | null => {
+const repairState = (c: LockRepairContext, { code, file }: RepairTarget): Result | null => {
   try {
     if (code === 'TEMP_LEFTOVER') {
       const stamp = c.fs.mtime(file)
@@ -38,7 +41,7 @@ const repairState = (c: Context, { code, file }: RepairTarget): Result | null =>
 }
 
 const statIfPresent = (file: string) => lstatSync(file, { throwIfNoEntry: false })
-const moveAside = (c: Context, target: RepairTarget, time: string, test?: DoctorTest): Outcome => {
+const moveAside = (c: LockRepairContext, target: RepairTarget, time: string, test?: DoctorTest): Outcome => {
   const { file, code } = target
   const shared = code === 'LOCK_STUCK'
   // The board's reclaimer uses the same gate. Other doctor moves take a per-file
@@ -86,7 +89,7 @@ const moveAside = (c: Context, target: RepairTarget, time: string, test?: Doctor
   }
 }
 
-const causeOf = ({ words: { doctor: { repair: r } } }: Context, error: unknown): string => {
+const causeOf = ({ words: { doctor: { repair: r } } }: LockRepairContext, error: unknown): string => {
   const code = errorCode(error)
   if (code === 'EACCES' || code === 'EPERM' || error instanceof Error && error.message === 'LOCK_DENIED') return r.denied
   if (code === 'ENOSPC' || code === 'EDQUOT') return r.full
@@ -94,7 +97,7 @@ const causeOf = ({ words: { doctor: { repair: r } } }: Context, error: unknown):
   return r.io
 }
 
-const writeProbe = (c: Context, isLockMoveFailed: boolean, test?: DoctorTest): Probe => {
+const writeProbe = (c: LockRepairContext, isLockMoveFailed: boolean, test?: DoctorTest): Probe => {
   const lock = sharedLock(c.progress)
   for (let attempt = 1; ; attempt += 1) {
     try {
@@ -121,6 +124,30 @@ const writeProbe = (c: Context, isLockMoveFailed: boolean, test?: DoctorTest): P
       } catch { return { status: 'unavailable' } }
     }
   }
+}
+
+export const repairSharedLock = (c: LockRepairContext): LockRepair => {
+  const file = sharedLock(c.progress)
+  const lock = { code: 'LOCK_STUCK', file } as const
+  const gate = { code: 'RECOVERY_GATE_STUCK', file: `${file}.recover` } as const
+  const time = new Date().toISOString().replace(/[-:.]/g, '')
+  const failed: LockRepair = { status: 'failed', note: c.words.sharedLockRepairFailed }
+  const busy: LockRepair = { status: 'busy', note: c.words.sharedLockBusy }
+  const repaired: LockRepair = { status: 'repaired', note: c.words.sharedLockRepaired }
+  const current = repairState(c, lock)
+  // A live or fresh lock needs no recovery, even if a gate was left by an earlier owner.
+  if (current === 'inUse' || current === 'fresh') return busy
+  if (current === 'unavailable') return failed
+  const gateMove = moveAside(c, gate, time)
+  if (gateMove.status === 'inUse' || gateMove.status === 'fresh') return busy
+  if (gateMove.status !== 'moved' && gateMove.status !== 'gone') return failed
+  const lockMove = moveAside(c, lock, time)
+  if (lockMove.status === 'inUse' || lockMove.status === 'fresh') return busy
+  if (lockMove.status !== 'moved' && lockMove.status !== 'gone') return failed
+  if (gateMove.status === 'gone' && lockMove.status === 'gone') return repaired
+  const probe = writeProbe(c, false)
+  if (probe.status === 'inUse') return busy
+  return probe.status === 'passed' ? repaired : failed
 }
 
 const repairCodes = new Set<string>(['LOCK_STUCK', 'RECOVERY_GATE_STUCK', 'SETTINGS_LOCK_STALE', 'TEMP_LEFTOVER'])

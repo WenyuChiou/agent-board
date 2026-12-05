@@ -1,7 +1,7 @@
 import { basename, dirname, join } from 'node:path'
 import { setupAgents, retiredAgents } from './setup-discovery.mjs'
 import { LOCAL_LOCK_STALE_MS, lockOwnerOf } from './local-lock'
-import { settingsPath } from '../hooks/history'
+import { settingsPath, sharedLock } from '../hooks/history'
 import { progressTail, readable } from '../hooks/parse'
 import { isTornLedger, questionsPath } from '../hooks/questions'
 import { answeredPath } from '../hooks/view'
@@ -24,7 +24,6 @@ export type Context = {
 }
 export type RepairCode = 'LOCK_STUCK' | 'RECOVERY_GATE_STUCK' | 'SETTINGS_LOCK_STALE' | 'TEMP_LEFTOVER'
 export type RepairTarget = { code: RepairCode; file: string }
-export const sharedLock = (progress: string): string => `${progress}.agent-board-lock`
 const agents = [...setupAgents, ...retiredAgents, 'claude']
 const versionOf = (value: unknown): string | undefined => typeof value === 'string' && /^\d{1,4}\.\d{1,4}\.\d{1,4}$/.test(value) ? value : undefined
 const versionNumber = (version: string): number => version.split('.').reduce((sum, part) => sum * 10_000 + Number(part), 0)
@@ -50,7 +49,7 @@ const readTrust = async (trust: ReadTrust, trustMs = trustTimeoutMs): Promise<bo
 }
 
 const age = (now: number, stamp: number): number => Math.max(0, Math.floor(now - stamp))
-export const lockState = (c: Context, file: string, isSettings = false) => {
+export const lockState = (c: Pick<Context, 'fs' | 'now' | 'owner'>, file: string, isSettings = false) => {
   const stamp = c.fs.mtime(file)
   if (stamp === null) return { exists: false as const }
   const text = c.fs.read(file)

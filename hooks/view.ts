@@ -270,6 +270,7 @@ export type Overview = { waiting: number; active: number; due: number; today: nu
 export type View = {
   now: number
   warning?: string
+  isSharedLockBlocked?: true
   // The finished hand-kept tasks Clean up can archive (#464).
   details?: string
   // Due finished tasks make Clean up available on the page and pane.

@@ -19,6 +19,7 @@ const MAX_DAYS = 3650
 const HEADING = /^#{2,3}\s/
 
 export const settingsPath = (progressPath: string): string => `${progressPath.replace(/\.md$/i, '')}-settings.json`
+export const sharedLock = (progress: string): string => `${progress}.agent-board-lock`
 
 // The days of history from the settings file's text. A file that is missing, does not read as
 // JSON or holds anything but a whole number of days from 1 to 3650 means 7.

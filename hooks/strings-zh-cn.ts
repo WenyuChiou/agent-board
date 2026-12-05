@@ -834,7 +834,9 @@ export const ZH_CN: Strings = {
   prunedTurns: (n: number): string => `${n} 条还没读的收件箱回合`,
   prunedJoin: (parts: readonly string[]): string => (parts.length < 2 ? parts.join('') : `${parts.slice(0, -1).join('、')}和 ${parts.at(-1)}`),
   prunedLine: (list: string, days: number): string => `最近 ${days} 天清掉了 ${list}`,
-  reporterFailed: (reason: string): string => `进度报告未能保存（${reason}），请检查进度文件后重试。`,
+  reporterFailed: (reason: string): string => reason === 'LOCK_BUSY'
+    ? `进度报告未能保存（${reason}），请运行 agent-board doctor 查看原因。`
+    : `进度报告未能保存（${reason}），请检查进度文件后重试。`,
   reporterInvalidStep: (step: string): string => `无法读取步骤“${step}”，请写成“- [ ] 步骤”这种格式。`,
   reporterLockDenied: '无法在 progress.md 旁创建文件（权限被拒绝），请检查文件夹权限后重试。',
   reportKept: '这里无法写入看板，所以汇报已留在这段对话的输出里，会在对话的下一步送到看板，无需任何操作。',
@@ -851,6 +853,12 @@ export const ZH_CN: Strings = {
   storageUnknown: '系统报告了意外的错误',
   boardStorageFailed: (file: string, why: string): string => `无法安全读取或更新${file}（${why}），部分改动可能已经存进去；请检查看板和历史记录，处理好文件后重试。`,
   boardLocked: (file: string): string => `其他程序正在使用${file}，没有改动任何文件。`,
+  sharedLockBanner: '保存被崩溃留下的锁卡住了。点“修复”会把锁移到一边，不会删除任何东西。',
+  sharedLockRepair: '修复',
+  sharedLockTerminal: '保存被崩溃留下的锁卡住了。请运行 agent-board doctor --fix。',
+  sharedLockBusy: '另一个 Agent Board 程序正在保存，所以没有移动任何东西。请稍后再点一次。',
+  sharedLockRepaired: '锁已解除。请再试一次保存。',
+  sharedLockRepairFailed: '修复没有成功。请在终端运行 agent-board doctor --fix 看原因。',
   boardSaveFailed: (file: string, why: string): string => `无法保存${file}（${why}），没有改动任何文件。`,
   pendingNoteRemoveFailed: (file: string, why?: string): string =>
     why ? `无法移除暂存注记 ${file}（${why}）。` : `无法移除暂存注记 ${file}。`,

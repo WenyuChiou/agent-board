@@ -395,6 +395,8 @@ export const worktreeRepoName = (dir: string, gitFile: string, commonDir: string
 
 export type ServeModel = {
   warning?: string
+  isSharedLockBlocked?: true
+  canRepairSharedLock?: true
   details?: string
   pruned?: string
   health?: string[]
@@ -833,6 +835,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
   const model: ServeModel = {
     counts: { ...view.overview, waiting: view.overview.waiting + remainingInbox(view, pending).filter(turn => turn.isQuestion).length },
     warning: view.warning,
+    ...(view.isSharedLockBlocked ? { isSharedLockBlocked: true, ...(!isLan ? { canRepairSharedLock: true } : {}) } : {}),
     ...(view.details === undefined ? {} : { details: view.details }),
     ...(view.pruned === undefined ? {} : { pruned: view.pruned }),
     ...(view.health === undefined ? {} : { health: [...view.health] }),
@@ -1166,6 +1169,7 @@ export const requestProblem = (request: PageRequest, hosts: readonly string[], t
 
 // The words the page's script fills in itself, each with its blanks as \u0001 and \u0002.
 const PAGE_WORDS = [
+  'sharedLockBanner', 'sharedLockRepair', 'sharedLockRepairFailed',
   'importNoBlock', 'pasteReview',
   'claudeSendWorking', 'messageTakeBack', 'messageDismiss', 'boardQueuedCount',
   'serveLineStepEnd', 'serveReopenRunning', 'serveReopenWaitingCodexApp', 'serveQueueNextTurn', 'serveQueuingNextTurn', 'serveQueuedNextTurn', 'serveQueueNextOpen', 'serveQueuingNextOpen', 'serveQueuedNextOpen', 'pressFailed', 'messagesQueued', 'messagesFailed', 'statusSending', 'statusRetrying', 'statusUnreachable',
@@ -2302,7 +2306,11 @@ const PAGE_SCRIPT = String.raw`
       clearTimeout(waitTimer);
       delete hideWaiting[key];
       var offerUndo = myPress === pressSeq && data.ok && data.canUndo && (type === 'archive' || type === 'done') && data.undoToken;
-      say(data.note || w(data.ok ? 'pressDone' : 'pressFailed'), data.ok ? 'done' : 'alert', key, undefined, type === 'send' && !data.ok, data.ok && type === 'hide' && unhideKey ? unhideKey : undefined, offerUndo ? key : undefined, offerUndo ? data.undoToken : undefined);
+      if (data.isSharedLockBlocked) {
+        clearResultSlot(key);
+        lockRepair.note = data.note || '';
+        paintLockRepair();
+      } else say(data.note || w(data.ok ? 'pressDone' : 'pressFailed'), data.ok ? 'done' : 'alert', key, undefined, type === 'send' && !data.ok, data.ok && type === 'hide' && unhideKey ? unhideKey : undefined, offerUndo ? key : undefined, offerUndo ? data.undoToken : undefined);
       busyOff(go, data.ok);
       return data.ok;
     }, function () {
@@ -4920,6 +4928,40 @@ const PAGE_SCRIPT = String.raw`
     if (drawn.length) setTimeout(function () { confirmDrawn(drawn); }, 0);
     return wrap;
   }
+  var lockRepair = { note: '', isPending: false, button: null, feedback: null };
+  function paintLockRepair() {
+    if (lockRepair.feedback) lockRepair.feedback.textContent = lockRepair.note;
+    if (lockRepair.button) lockRepair.button.disabled = lockRepair.isPending || isUnreachable;
+  }
+  function sharedLockBanner(isBlocked, canRepair) {
+    lockRepair.button = null;
+    lockRepair.feedback = null;
+    if (!isBlocked) { lockRepair.note = ''; return null; }
+    var banner = add(el('div', 'notices'), el('p', 't-alert', w('sharedLockBanner')));
+    lockRepair.feedback = el('p', 't-alert');
+    lockRepair.feedback.setAttribute('role', 'status');
+    if (canRepair) {
+      lockRepair.button = button(w('sharedLockRepair'), function () {
+        if (lockRepair.isPending) return;
+        lockRepair.isPending = true;
+        lockRepair.note = '';
+        paintLockRepair();
+        call('/api/repair-lock', {}, undefined, false, true).then(function (data) {
+          lockRepair.note = data.note || w('sharedLockRepairFailed');
+        }, function () {
+          lockRepair.note = w('sharedLockRepairFailed');
+        }).then(function () {
+          lockRepair.isPending = false;
+          paintLockRepair();
+          refresh(true);
+        });
+      }, 'btn', false, true);
+      add(banner, add(el('div', 'acts'), lockRepair.button));
+    }
+    add(banner, lockRepair.feedback);
+    paintLockRepair();
+    return banner;
+  }
   function draw(model) {
     if (!model.view) return;
     syncDetails();
@@ -5029,6 +5071,8 @@ const PAGE_SCRIPT = String.raw`
     agentPresence = presenceMap(view);
     drawChips(view);
     var parts = [];
+    var lockBanner = sharedLockBanner(model.isSharedLockBlocked, model.canRepairSharedLock);
+    if (lockBanner) parts.push(lockBanner);
     if (model.warning) parts.push(el('p', 't-alert', String(model.warning)));
     var asked = approvalSection(latestApprovals);
     if (asked) parts.push(asked);
