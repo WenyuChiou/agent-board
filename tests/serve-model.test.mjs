@@ -48,7 +48,7 @@ describe('the board page on the huge preset (#2143)', () => {
   })
   const probe = () => JSON.stringify(notes.slice(80_000, 81_000)).slice(1, -1)
 
-  test('/api/board on huge is 200 KB or less and 300 ms or less', async () => {
+  test('/api/board on huge is 650 KB or less and 300 ms or less', async () => {
     const times = []
     let bytes = 0
     for (let n = 0; n < 4; n++) {
