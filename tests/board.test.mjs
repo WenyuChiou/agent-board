@@ -3994,7 +3994,8 @@ const pageDom = async (html, first, { post, confirm, messaging, copyAllowed = fa
           return { ...answer, json: async () => { const data = await answer.json(); return data.model ? { ...data, model: viewed(data.model) } : data } }
         }
         if (target === '/api/agents') return { ok: true, json: async () => ({ rows: [] }) }
-        requests.push({ path: target, body: JSON.parse(options.body) })
+        // A GET (an item the page opens, #2143) has no body.
+        requests.push({ path: target, body: options.body === undefined ? undefined : JSON.parse(options.body) })
         sent.push({ path: target, headers: options.headers, keepalive: options.keepalive })
         if (post) return post(requests.at(-1))
         return { ok: true, json: async () => ({ note: '' }) }
@@ -16197,23 +16198,240 @@ test('the agent first page keeps step notes and card notes on one line with thei
   ].join('\n')
   const { board, model, html } = await groupedPage(source)
   try {
-    const dom = await pageDom(html, model)
+    // The page asks for an item's whole notes when they open (#2143); the board answers it.
+    const dom = await pageDom(html, model, { post: async request => {
+      const answer = await board.call('GET', request.path)
+      return { ok: answer.status < 400, json: async () => answer.json() }
+    } })
     openBoardView(dom, 'all')
     const clips = clipsOf(dom)
     const row = model.groups.flatMap(group => group.rows).find(row => row.title === 'Review the plan')
     const fullStep = `${row.steps[0].text} — ${row.steps[0].note}`
-    for (const whole of [note, context, fullStep]) {
-      const clip = clips.find(node => node.childNodes[0].childNodes.some(child => child.className === 'whole' && child.textContent === whole))
-      assert.ok(clip, whole)
+    // The list carries one line of the notes until they open.
+    assert.equal(row.context, undefined)
+    assert.ok(row.isContextCut && Array.from(row.contextLine).length <= 160 && context.startsWith(row.contextLine.slice(0, -1).trimEnd()), row.contextLine)
+    for (const [whole, shown] of [[note, note], [context, row.contextLine], [fullStep, fullStep]]) {
+      const clip = clips.find(node => node.childNodes[0].childNodes.some(child => child.className === 'whole' && child.textContent === shown))
+      assert.ok(clip, shown)
       assert.equal(clip.open, false)
       const short = clip.childNodes[0].childNodes.find(child => child.className === 'short').textContent
       assert.ok(Array.from(short).length <= 400 && !/[\r\n]/.test(short))
       clip.open = true
       clip.events.toggle()
+      await dom.settle()
+      assert.equal(clip.childNodes[0].childNodes.find(child => child.className === 'whole').textContent, whole)
     }
+    assert.deepEqual(dom.requests.map(request => request.path), [`/api/item?key=${encodeURIComponent(row.key)}`])
     assert.ok(html.includes('white-space:nowrap;overflow:hidden;text-overflow:ellipsis'))
     await dom.redraw(model)
     assert.ok(clipsOf(dom).filter(clip => clips.some(old => old.childNodes[0].textContent === clip.childNodes[0].textContent)).every(clip => clip.open))
+  } finally { await board.close() }
+})
+
+// Notes the list cut (#2143): one task's notes, with a word only past the list's line.
+const cutNotesPage = async () => {
+  const context = `${'Background for the synthetic review '.repeat(8).trim()} quokka-checklist ${'and more synthetic words '.repeat(4).trim()}`
+  const source = [
+    groupedBlock('47700931', 'codex', 'working', 'clip-repo', 'Review the plan', [`> Context: ${context}`, '- [~] Read the synthetic plan']),
+    groupedBlock('47700932', 'codex', 'working', 'clip-repo', 'Other synthetic work', ['- [~] Something else']),
+  ].join('\n')
+  const { board, model, html } = await groupedPage(source)
+  const row = model.groups.flatMap(group => group.rows).find(one => one.title === 'Review the plan')
+  assert.ok(row.isContextCut && !row.contextLine.includes('quokka'), row.contextLine)
+  // Each GET the page sends is answered by the board, or held, or refused, as a test says.
+  const answers = []
+  const asked = async request => {
+    const how = answers.shift() ?? 'board'
+    if (how === 'refuse') return { ok: false, json: async () => ({}) }
+    if (how === 'lose') throw new Error('Synthetic lost connection')
+    const answer = await board.call('GET', request.path)
+    if (how !== 'board') await how
+    return { ok: answer.status < 400, json: async () => answer.json() }
+  }
+  const dom = await pageDom(html, model, { post: asked })
+  openBoardView(dom, 'all')
+  const clipOf = () => clipsOf(dom).find(node => node.childNodes[0].childNodes.some(child => child.className === 'short' && child.textContent === row.contextLine))
+  const wholeOf = clip => clip.childNodes[0].childNodes.find(child => child.className === 'whole').textContent
+  const items = () => dom.requests.filter(request => request.path.startsWith('/api/item'))
+  return { board, model, dom, context, row, answers, clipOf, wholeOf, items }
+}
+
+test('notes still loading when the board is drawn again fill the new box, from one request (#2143)', async () => {
+  const { board, model, dom, context, answers, clipOf, wholeOf, items } = await cutNotesPage()
+  try {
+    let answer
+    answers.push(new Promise(done => { answer = done }))
+    const clip = clipOf()
+    clip.open = true
+    clip.events.toggle()
+    // A changed board, as the next poll brings it, is drawn again.
+    await dom.redraw({ ...model, warning: 'Synthetic change' })
+    const drawn = clipOf()
+    assert.notEqual(drawn, clip)
+    assert.equal(drawn.open, true)
+    answer()
+    await dom.settle()
+    assert.equal(wholeOf(clipOf()), context)
+    assert.equal(items().length, 1)
+  } finally { await board.close() }
+})
+
+test('notes that do not load say so in the open box, and its press asks again (#2143)', async () => {
+  const { board, dom, context, answers, clipOf, wholeOf, items } = await cutNotesPage()
+  try {
+    answers.push('refuse')
+    const clip = clipOf()
+    clip.open = true
+    clip.events.toggle()
+    await dom.settle()
+    const retry = clip.childNodes.find(child => child.tag === 'button')
+    assert.ok(retry && !retry.hidden && retry.textContent === EN.pressFailed, JSON.stringify(clip.childNodes.map(child => [child.tag, child.textContent])))
+    assert.notEqual(wholeOf(clip), context)
+    retry.events.click()
+    await dom.settle()
+    assert.equal(wholeOf(clip), context)
+    assert.equal(retry.hidden, true)
+    assert.equal(items().length, 2)
+  } finally { await board.close() }
+})
+
+test('a search finds a word past the line the list sends of a task\'s notes (#2143)', async () => {
+  const { board, dom, items } = await cutNotesPage()
+  try {
+    assert.ok(shownWords(dom.node('board')).includes('Other synthetic work'))
+    const search = dom.node('side-search')
+    search.value = 'quokka'
+    search.events.input()
+    await dom.settle()
+    const shown = shownWords(dom.node('board'))
+    assert.ok(shown.includes('Review the plan') && !shown.includes('Other synthetic work'), shown)
+    assert.equal(items().length, 1)
+  } finally { await board.close() }
+})
+
+test('a search\'s notes that load under a held press draw the board only once the press ends (#2143)', async () => {
+  const { board, dom, items } = await cutNotesPage()
+  try {
+    dom.pointer('pointerdown', { pointerId: 1 })
+    const search = dom.node('side-search')
+    search.value = 'quokka'
+    search.events.input()
+    await dom.settle()
+    // The notes are in, but while the press holds, the board drawn before they came stays: the word past the line finds nothing yet.
+    assert.equal(items().length, 1)
+    assert.ok(!shownWords(dom.node('board')).includes('Review the plan'), shownWords(dom.node('board')))
+    dom.pointer('pointermove', { pointerId: 1, buttons: 0 })
+    await dom.settle()
+    const shown = shownWords(dom.node('board'))
+    assert.ok(shown.includes('Review the plan') && !shown.includes('Other synthetic work'), shown)
+  } finally { await board.close() }
+})
+
+test('a second box of the same notes, drawn before the first one loaded them, opens to the whole notes with no second request (#2143)', async () => {
+  const context = `${'Background for the synthetic choice '.repeat(8).trim()} wombat-ledger ${'and more synthetic words '.repeat(4).trim()}`
+  const source = groupedBlock('47700941', 'codex', 'waiting', 'clip-repo', 'Choose the plan', [`> Context: ${context}`, '- [?] Approve the synthetic plan?', '- [?] Ship it on Friday?'])
+  const { board, model, html } = await groupedPage(source)
+  try {
+    const items = [...model.asks, ...model.groups.flatMap(group => group.rows)].filter(one => (one.task || one.title) === 'Choose the plan')
+    assert.ok(items.length >= 2 && items.every(one => one.isContextCut && one.contextFp === items[0].contextFp), JSON.stringify(items.map(one => one.key)))
+    const row = items[0]
+    const dom = await pageDom(html, model, { post: async request => {
+      const answer = await board.call('GET', request.path)
+      return { ok: answer.status < 400, json: async () => answer.json() }
+    } })
+    openBoardView(dom, 'all')
+    const boxes = clipsOf(dom).filter(node => node.childNodes[0].childNodes.some(child => child.className === 'short' && child.textContent === row.contextLine))
+    assert.ok(boxes.length >= 2, `${boxes.length} boxes of the notes`)
+    const wholeOf = clip => clip.childNodes[0].childNodes.find(child => child.className === 'whole').textContent
+    const asked = () => dom.requests.filter(request => request.path.startsWith('/api/item'))
+    boxes[0].open = true
+    boxes[0].events.toggle()
+    await dom.settle()
+    assert.equal(wholeOf(boxes[0]), context)
+    boxes[1].open = true
+    boxes[1].events.toggle()
+    await dom.settle()
+    assert.equal(wholeOf(boxes[1]), context)
+    assert.equal(asked().length, 1)
+  } finally { await board.close() }
+})
+
+test('a search whose notes are refused, or whose connection is lost, says so under the search box, and its press asks again (#2143)', async () => {
+  const { board, dom, answers, items } = await cutNotesPage()
+  try {
+    const retry = dom.node('side-search-retry')
+    assert.equal(retry.hidden, true)
+    answers.push('refuse')
+    const search = dom.node('side-search')
+    search.value = 'quokka'
+    search.events.input()
+    await dom.settle()
+    assert.equal(items().length, 1)
+    assert.equal(retry.hidden, false)
+    assert.ok(!shownWords(dom.node('board')).includes('Review the plan'))
+    answers.push('lose')
+    retry.events.click()
+    await dom.settle()
+    assert.equal(items().length, 2)
+    assert.equal(retry.hidden, false)
+    retry.events.click()
+    await dom.settle()
+    assert.equal(items().length, 3)
+    assert.equal(retry.hidden, true)
+    const shown = shownWords(dom.node('board'))
+    assert.ok(shown.includes('Review the plan') && !shown.includes('Other synthetic work'), shown)
+  } finally { await board.close() }
+})
+
+test('notes that changed since the list fill the box that asked, and another item with the old notes asks for its own (#2143)', async () => {
+  const context = `${'Background for the synthetic twins '.repeat(8).trim()} narwhal-index ${'and more synthetic words '.repeat(4).trim()}`
+  const changed = `${'Changed background for the synthetic twin '.repeat(8).trim()} pelican-index`
+  const blocks = notes => [
+    groupedBlock('47700951', 'codex', 'working', 'clip-repo', 'First twin', [`> Context: ${notes}`, '- [~] Read the synthetic plan']),
+    groupedBlock('47700952', 'codex', 'working', 'clip-repo', 'Second twin', [`> Context: ${context}`, '- [~] Read the synthetic plan']),
+  ].join('\n')
+  const { board, model, html } = await groupedPage(blocks(context))
+  try {
+    const rows = model.groups.flatMap(group => group.rows).filter(one => one.title.endsWith(' twin'))
+    assert.ok(rows.length === 2 && rows.every(one => one.isContextCut && one.contextFp === rows[0].contextFp), JSON.stringify(rows.map(one => one.contextFp)))
+    const dom = await pageDom(html, model, { post: async request => {
+      const answer = await board.call('GET', request.path)
+      return { ok: answer.status < 400, json: async () => answer.json() }
+    } })
+    openBoardView(dom, 'all')
+    const boxes = clipsOf(dom).filter(node => node.childNodes[0].childNodes.some(child => child.className === 'short' && child.textContent === rows[0].contextLine))
+    assert.equal(boxes.length, 2)
+    const wholeOf = clip => clip.childNodes[0].childNodes.find(child => child.className === 'whole').textContent
+    // The first twin's notes change before the page hears of it.
+    writeFileSync(board.path, blocks(changed))
+    const first = boxes.find(box => box.getAttribute?.('data-k')?.includes('First twin')) ?? boxes[0]
+    const second = boxes.find(box => box !== first)
+    first.open = true
+    first.events.toggle()
+    await dom.settle()
+    second.open = true
+    second.events.toggle()
+    await dom.settle()
+    assert.deepEqual([wholeOf(first), wholeOf(second)].sort(), [changed, context].sort())
+    assert.equal(dom.requests.filter(request => request.path.startsWith('/api/item')).length, 2)
+  } finally { await board.close() }
+})
+
+test('notes the person opened are searched at once, with no second request (#2143)', async () => {
+  const { board, dom, clipOf, items } = await cutNotesPage()
+  try {
+    const clip = clipOf()
+    clip.open = true
+    clip.events.toggle()
+    await dom.settle()
+    assert.equal(items().length, 1)
+    const search = dom.node('side-search')
+    search.value = 'quokka'
+    search.events.input()
+    await dom.settle()
+    const shown = shownWords(dom.node('board'))
+    assert.ok(shown.includes('Review the plan') && !shown.includes('Other synthetic work'), shown)
+    assert.equal(items().length, 1)
   } finally { await board.close() }
 })
 

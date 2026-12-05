@@ -1303,6 +1303,7 @@ export const ZH_TW = {
   pgRowStaleHint: '超過 10 分鐘未更新進度',
   pgFilterClear: '清除',
   pgSearchEmpty: (q: string): string => `找不到「${q}」`,
+  pgSearchNotesFailed: '部分備註沒能搜尋，點此重試。',
   matrixUsage: '用法：node scripts/matrix-runner.mjs [--shapes S,P] [--surfaces id1,id2] [--cli id=cmd] [--lang en|zh-TW|zh-CN] [--version ver] [--timeout-ms ms] [--json]',
   matrixColDate: '日期',
   matrixColVersion: '版本',
