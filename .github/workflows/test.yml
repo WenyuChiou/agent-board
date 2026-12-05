@@ -567,6 +567,8 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+          # The life-cycle rehearsal reads the pinned 0.25.1 release.
+          fetch-tags: true
       # Records what the runner did when it stalls for over a second: a 250 ms ticker (#1249).
       - name: Windows runner sampler
         if: runner.os == 'Windows'

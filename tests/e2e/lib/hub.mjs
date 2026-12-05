@@ -51,9 +51,14 @@ const ownedCodex = async (hub, actor) => {
         await pause(80)
         throw new Error('ACK_TIMEOUT')
       }
-      listener({ method: 'item/completed', params: { threadId: actor.session, turnId: turn, item: { type: 'agentMessage', text: ackReply(message, actor) } } })
-      current = { thread: actor.session, status: 'idle', turn: null }
-      listener({ method: 'turn/completed', params: { threadId: actor.session, turn: { id: turn, status: 'completed' } } })
+      const finish = () => {
+        listener?.({ method: 'item/completed', params: { threadId: actor.session, turnId: turn, item: { type: 'agentMessage', text: ackReply(message, actor) } } })
+        current = { thread: actor.session, status: 'idle', turn: null }
+        listener?.({ method: 'turn/completed', params: { threadId: actor.session, turn: { id: turn, status: 'completed' } } })
+      }
+      // The life-cycle page reads Delivered while the stand-in agent is still working.
+      if (actor.beforeReply) void actor.beforeReply().then(finish)
+      else finish()
       return { turn: { id: turn } }
     },
   }

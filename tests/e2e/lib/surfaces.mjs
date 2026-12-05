@@ -56,8 +56,9 @@ export const runProcess = (file, args, options) => new Promise((resolve, reject)
   })
   child.stdin.end(input)
 })
-export const run = (world, args = [], { input, code } = {}) => runProcess(process.execPath,
-  code === undefined ? [world.script, ...args] : ['--input-type=module', '-e', code, ...args],
+// `isCommonJs` runs `code` as a CommonJS script, as a host runs the connect worker's bootstrap.
+export const run = (world, args = [], { input, code, isCommonJs = false } = {}) => runProcess(process.execPath,
+  code === undefined ? [world.script, ...args] : [...(isCommonJs ? [] : ['--input-type=module']), '-e', code, ...args],
   { env: world.env, cwd: world.root, input },
 )
 const successful = result => {
@@ -406,7 +407,7 @@ export const serve = {
   // nobody stopped; idleMinutes: the page's own idle exit. A long run (the soak) raises both. The
   // default is well past the slowest journey on a slow Windows runner, so a healthy server is
   // never lost mid-journey.
-  start: async (world, args = [], { lifetimeMs = 90000, idleMinutes = 5 } = {}) => {
+  start: async (world, args = [], { lifetimeMs = 90000, idleMinutes = 5, launch } = {}) => {
     let pid, timer, url, recordPath, isStopped = false
     // The address file holds a `path` of its own (the progress.md it serves), so the file's own
     // place is kept as `file`, apart from what it holds.
@@ -464,9 +465,10 @@ export const serve = {
     }
     world.cleanups.push(stop)
     try {
-      const started = await run(world, ['--serve', '--no-open', '--idle-minutes', String(idleMinutes), ...args])
+      const started = await (launch ? launch() : run(world, ['--serve', '--no-open', '--idle-minutes', String(idleMinutes), ...args]))
       successful(started)
-      url = new URL(readPrintedLink(started, { wordings: wordingsOf(['serveAt']) }).link)
+      // A successful window launch can consume its link before there is anything to print.
+      if (!launch) url = new URL(readPrintedLink(started, { wordings: wordingsOf(['serveAt']) }).link)
       discover()
       assert.ok(pid && recordPath, 'The isolated runtime owns its server address file')
       timer = setTimeout(() => { void owner.killRecorded().catch(() => {}) }, lifetimeMs)
