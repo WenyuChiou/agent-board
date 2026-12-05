@@ -210,6 +210,7 @@ export type ServeStep = {
 export type ServeAsk = {
   askedAt?: number
   isApproval?: true
+  isAnswerableEarlier?: true
   isUnsure?: true
   at?: number
   dir?: string | null
@@ -721,6 +722,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
         reopen: hint.reopen,
         isSending: isSending(ask.target) || connection !== undefined && (messaging?.messages.some(one => one.to === address(connection.agent, connection.session) && isOpen(one) && !isUncertainEnded(one) && !(one.status === 'accepted' && isMailboxTarget(one.target)) && !isMessageSurfaceLost(one)) ?? false),
         ...(ask.target?.isClosed === true || ask.auto === 'ended' ? { isClosed: true as const } : {}),
+        ...(ask.isAnswerableEarlier === true ? { isAnswerableEarlier: true as const } : {}),
         ...(ask.mayBeClosed === true ? { mayBeClosed: true as const } : {}),
         ...(ask.nativeSession !== undefined && unsureSessions.has(address(ask.agent || 'claude', ask.nativeSession)) ? { isUnsure: true as const } : {}),
       })
@@ -1297,8 +1299,10 @@ ${sheetCss}
 .c-line2 .answers button.quiet{padding:0 var(--s1)}
 .card:not(.open) .c-body:has(>.q-toggle){display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);align-items:center}
 .card:not(.open) .c-body:has(>.q-toggle)>:not(.q-toggle,.c-line2){grid-column:1/-1}
+.card:not(.open) .c-line2:has(>.fx:not(.gone) .answer-picks){flex-wrap:wrap}
+.card:not(.open) .c-line2>.fx:not(.gone):has(.answer-picks){flex:none;max-width:100%;margin-left:auto}
 .card:not(.open) .c-line2 .answers{min-width:0;max-width:100%;flex-wrap:nowrap}
-.card:not(.open) .c-line2 .answers button{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.card:not(.open) .c-line2 .answer-picks{flex-wrap:wrap}
 .approval-card .c-body{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;align-items:center;gap:var(--s2)}
 .approval-card .c-meta{min-width:0;flex-wrap:nowrap;white-space:nowrap;overflow:hidden}
 .approval-card .c-meta>span,.approval-card summary{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
