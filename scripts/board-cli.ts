@@ -7,7 +7,6 @@
 // beside progress.md (scripts/build-board.ts bundles it into hooks/board-script.ts and its parts), with the
 // progress file and language the Claude Code session uses set on its first line. `--keys
 // "down x"` plays keys without a terminal and prints the board after them, for tests and checks.
-import { spawn, spawnSync } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
 import { localProgressPath, runCodexLocal, setupFailure } from './codex-local'
 import { codexTrustFromToml } from './codex-host'
@@ -35,7 +34,7 @@ import type { ProgressProject } from '../types'
 import { boardVersion, startServer } from './board-serve'
 import { moveLockAside, readQueuedMessaging } from './board-messaging'
 import { explicitCodexExecutable, resolveCodexExecutable, testClients, testUnloadMs } from './codex-receiver.mjs'
-import { findProgram, permitStarts, startedIn, startOwnAsync, useDataFolder } from './child-start.mjs'
+import { findProgram, permitStarts, startedIn, startHelper, startHelperSync, startOwnAsync, systemProgram, useDataFolder } from './child-start.mjs'
 import { readSettings, settingsLockName, updateSettings } from './settings-file'
 import { claimMessageStore, hasLiveClaims, holderDeps, ownerRecordOf, pageState as storePageState, patiently, settleStoreHolder, untilDeadline, type OwnerRead, type PageProbe, type PageState as StorePageState, type StartPass } from './message-store-claim'
 import { waitForPublishedRecord } from './backoff-publish'
@@ -499,11 +498,13 @@ const placeQuestionFile = (from: string, to: string): boolean => {
   const source = resolve(from)
   const target = resolve(to)
   const quote = (text: string): string => `'${text.replaceAll("'", "''")}'`
+  // mv from the system's own folders, never one a project put on PATH (#2214).
   const [tool, argv] = process.platform === 'win32'
     // Move-Item, as the pane uses: a .NET method call is refused under Constrained Language Mode.
     ? [system32('WindowsPowerShell/v1.0/powershell.exe'), ['-NoProfile', '-NonInteractive', '-Command', `Move-Item -LiteralPath ${quote(source)} -Destination ${quote(target)} -ErrorAction Stop`]] as const
-    : ['mv', ['-n', '--', source, target]] as const
-  const ran = spawnSync(tool, [...argv], { cwd: dirname(path), stdio: 'ignore', timeout: 10000, windowsHide: true }) // start-ok: board-server helper (#2214 changes how it is started)
+    : [systemProgram('mv'), ['-n', '--', source, target]] as const
+  if (tool === undefined) return false
+  const ran = startHelperSync(tool, [...argv], { cwd: dirname(path), stdio: 'ignore', timeout: 10000, windowsHide: true })
   forget()
   const isMoved = ran.status === 0 && !existsSync(source)
   if (isMoved) writes += 1
@@ -1277,14 +1278,16 @@ const copy = (text: string): boolean => {
   // On a terminal the OSC 52 write counts as copied: over SSH it is often the only way there is.
   const isOsc = process.stdout.isTTY === true
   if (isOsc) process.stdout.write(`\u001b]52;c;${Buffer.from(text).toString('base64')}\u0007`)
-  const tools: Array<[string, string[]]> =
-    process.platform === 'darwin' ? [['pbcopy', []]] : process.platform === 'win32' ? windowsClipboard(text) : [['wl-copy', []], ['xclip', ['-selection', 'clipboard']], ['xsel', ['-b', '-i']]]
+  // Each tool by its full path in the system's own folders, never one a project put on PATH (#2214).
+  const named: Array<[string, string[]]> = process.platform === 'darwin' ? [['pbcopy', []]] : [['wl-copy', []], ['xclip', ['-selection', 'clipboard']], ['xsel', ['-b', '-i']]]
+  const tools: Array<[string, string[]]> = process.platform === 'win32' ? windowsClipboard(text)
+    : named.flatMap(([name, rest]): Array<[string, string[]]> => { const file = systemProgram(name); return file === undefined ? [] : [[file, rest]] })
   // A clipboard tool that hangs (X forwarded over a slow link) must not freeze the board. PowerShell
   // takes about a second to start, so it gets 5 s; it reads the text from its command, not its input,
   // and runs hidden so no console window flashes.
   const isNative = tools.some(([tool, rest]) => {
     const isPowershell = tool === powershell()
-    return spawnSync(tool, rest, { cwd: dirname(path), input: isPowershell ? undefined : text, stdio: ['pipe', 'ignore', 'ignore'], timeout: isPowershell ? 5000 : 2000, windowsHide: isPowershell }).status === 0 // start-ok: board-server helper (#2214 changes how it is started)
+    return startHelperSync(tool, rest, { cwd: dirname(path), input: isPowershell ? undefined : text, stdio: ['pipe', 'ignore', 'ignore'], timeout: isPowershell ? 5000 : 2000, windowsHide: isPowershell }).status === 0
   })
   return isNative || isOsc
 }
@@ -1338,7 +1341,7 @@ const windowsStart = (bins: string | string[], argv: string[], options: WindowsS
     graceMs: options.graceMs,
     allowExternalEscape: !(process.env.AGENT_BOARD_TEST_PID && process.env.AGENT_BOARD_TEST_NO_JOB_ESCAPE === '1'),
   })
-  return spawn(system32('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')], { // start-ok: board-server helper (#2214 changes how it is started)
+  return startHelper(system32('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')], {
     cwd: dirname(path), stdio: options.isPiped ? ['ignore', 'pipe', 'pipe'] : 'ignore', windowsHide: true, env: options.env,
   })
 }
@@ -1367,7 +1370,7 @@ const dockLaunch = (programs: string[], target: string, done: (result: LaunchRes
   const command = dockCommand(list, psWildcardLiteral(dirname(path)), LAUNCH_GRACE_MS)
   let child: ChildProcess
   try {
-    child = spawn(system32('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')], { // start-ok: board-server helper (#2214 changes how it is started)
+    child = startHelper(system32('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')], {
       cwd: dirname(path), stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true,
     })
   } catch {
@@ -1395,11 +1398,13 @@ const openInBrowser = (target: string, done: (result: LaunchResult) => void, asA
       try { watchStartLaunch(windowsStart(target, []), finish, { timers: realTimers }) } catch { finish('failed') }
       return
     }
-    const opener = process.platform === 'darwin' ? ['open', [target]] : ['xdg-open', [target]]
+    // The system's own opener, never one a project put on PATH (#2214).
+    const opener = systemProgram(process.platform === 'darwin' ? 'open' : 'xdg-open')
+    if (opener === undefined) return finish('failed')
     // Waited on only for the launch grace: with no desktop, xdg-open can run a text browser that
     // never returns, and the agent's command would wait with it.
     try {
-      watchLaunch(spawn(opener[0] as string, opener[1] as string[], { cwd: dirname(path), detached: true, stdio: 'ignore', windowsHide: true }), finish) // start-ok: board-server helper (#2214 changes how it is started)
+      watchLaunch(startHelper(opener, [target], { cwd: dirname(path), detached: true, stdio: 'ignore', windowsHide: true }), finish)
     } catch {
       finish('failed')
     }
@@ -1418,7 +1423,6 @@ const openInBrowser = (target: string, done: (result: LaunchResult) => void, asA
     if (prog) candidates.push(join(prog, 'Google', 'Chrome', 'Application', 'chrome.exe'))
     if (progX86) candidates.push(join(progX86, 'Google', 'Chrome', 'Application', 'chrome.exe'))
     if (local) candidates.push(join(local, 'Google', 'Chrome', 'Application', 'chrome.exe'))
-    candidates.push('msedge', 'chrome')
   } else if (process.platform === 'darwin') {
     candidates.push(
       '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
@@ -1437,13 +1441,17 @@ const openInBrowser = (target: string, done: (result: LaunchResult) => void, asA
     )
   }
 
-  const isInstalled = (bin: string): boolean => !(bin.includes('/') || bin.includes('\\')) || existsSync(bin)
+  // A browser by its install path, or by its name in the system's own folders: never one a project put on PATH (#2214).
+  const installed = candidates.flatMap(bin => {
+    const file = isAbsolute(bin) ? bin : systemProgram(bin)
+    return file !== undefined && existsSync(file) ? [file] : []
+  })
 
   // On Windows every candidate goes into the one PowerShell run (#1158): a start for each would
   // keep the caller waiting a second per browser that is not there or cannot start, and the Edge
   // path repeats when only one Program Files folder is set.
   if (process.platform === 'win32') {
-    const programs = [...new Set(candidates)].filter(isInstalled)
+    const programs = [...new Set(installed)]
     if (programs.length === 0) return fallback()
     const asToday = (settle: (result: LaunchResult) => void): void => {
       try {
@@ -1458,11 +1466,10 @@ const openInBrowser = (target: string, done: (result: LaunchResult) => void, asA
   }
 
   const tryCandidate = (index: number): void => {
-    if (index >= candidates.length) return fallback()
-    const bin = candidates[index]!
+    if (index >= installed.length) return fallback()
+    const bin = installed[index]!
     try {
-      if (!isInstalled(bin)) return tryCandidate(index + 1)
-      watchLaunch(spawn(bin, [`--app=${target}`], { cwd: dirname(path), detached: true, stdio: 'ignore', windowsHide: false }), result => result === 'failed' ? tryCandidate(index + 1) : done(result)) // start-ok: board-server helper (#2214 changes how it is started)
+      watchLaunch(startHelper(bin, [`--app=${target}`], { cwd: dirname(path), detached: true, stdio: 'ignore', windowsHide: false }), result => result === 'failed' ? tryCandidate(index + 1) : done(result))
     } catch {
       tryCandidate(index + 1)
     }
@@ -3403,8 +3410,8 @@ const bringForward = async (address: string): Promise<void> => {
   await new Promise<void>(done => {
     try {
       const child = standIn
-        ? spawn(process.execPath, [standIn, shown], { stdio: 'ignore', windowsHide: true }) // start-ok: a test process's stand-in, by the running Node (#2141)
-        : spawn(system32('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(frontWindowScript(shown, FRONT_WAIT_MS), 'utf16le').toString('base64')], { stdio: 'ignore', windowsHide: true }) // start-ok: board-server helper (#2214 changes how it is started)
+        ? startOwnAsync(standIn, [shown], { stdio: 'ignore', windowsHide: true })
+        : startHelper(system32('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(frontWindowScript(shown, FRONT_WAIT_MS), 'utf16le').toString('base64')], { stdio: 'ignore', windowsHide: true })
       // A run that finds no window, fails or is stopped at the limit leaves the link as the way in.
       watchStartLaunch(child, () => done(), { timers: realTimers, limitMs })
     } catch {
