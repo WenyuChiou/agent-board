@@ -1319,11 +1319,35 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       const next = Buffer.from(dropCodexBlock(before.toString('latin1'), owner), 'latin1')
       if (!next.equals(before)) atomic(progress, next, checkDeadline)
     }
+    // Other writers (the Claude plugin, the page) do not take this lock: read the file again just
+    // before the replace and after it, and mark the fresh bytes when it moved, so their write survives.
+    // The mark is idempotent, and checkDeadline bounds the retries.
     const markRunBlock = (owner: string): void => {
-      const before = readBytes(progress)
-      if (before === null) return
-      const next = Buffer.from(markCodexRunBlock(before.toString('latin1'), owner), 'latin1')
-      if (!next.equals(before)) atomic(progress, next, checkDeadline)
+      const changed = new Error('PROGRESS_CHANGED')
+      let hasRaced = false
+      for (;;) {
+        checkDeadline()
+        const before = readBytes(progress)
+        if (before === null) return
+        const next = Buffer.from(markCodexRunBlock(before.toString('latin1'), owner), 'latin1')
+        if (next.equals(before)) return
+        // Test-only seam: lands one line from another writer between this read and the replace.
+        const racing = process.env.AGENT_BOARD_TEST_PROGRESS_RACE
+        if (racing !== undefined && !hasRaced) {
+          hasRaced = true
+          writeFileSync(progress, Buffer.concat([before, Buffer.from(racing, 'latin1')]))
+        }
+        try {
+          atomic(progress, next, () => {
+            checkDeadline()
+            if (!(readBytes(progress) ?? Buffer.alloc(0)).equals(before)) throw changed
+          })
+        } catch (error) {
+          if (error === changed) continue
+          throw error
+        }
+        if ((readBytes(progress) ?? Buffer.alloc(0)).equals(next)) return
+      }
     }
     let isFirstSessionEvent = false
     let reportCut = 0

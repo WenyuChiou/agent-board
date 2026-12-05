@@ -16261,6 +16261,26 @@ for (const delivery of ['direct', 'queued']) test(`an older ${delivery} parentle
   assert.deepEqual(pendingFiles(f), [])
 }))
 
+test('a late parentless run proof keeps a line another writer adds while it marks the block', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const cwd = join(f.home, 'demo')
+  const path = join(f.home, '.codex', 'sessions', '2026', '10', '27', `rollout-2026-10-27T12-00-00-${execSession}.jsonl`)
+  assert.equal(f.event('UserPromptSubmit', 'turn-newer', { session_id: execSession, cwd, transcript_path: path }).status, 0)
+  assert.equal(f.event('Stop', 'turn-newer', { session_id: execSession }).status, 0)
+  const before = sessionRecord(f, execSession)
+  assert.doesNotMatch(markerOf(f, execSession), /origin=/)
+  assert.equal(rollout(f, execSession, { source: 'exec' }), path)
+  const line = '\n## Synthetic other writer\n- [ ] Added while the mark was written\n'
+  const payload = { session_id: execSession, hook_event_name: 'UserPromptSubmit', turn_id: 'turn-older', cwd, transcript_path: path }
+  const proven = f.command(['--codex-event', '--hook-started', String(before.appliedAt - 1)], payload, { AGENT_BOARD_TEST_PROGRESS_RACE: line })
+  assert.equal(proven.status, 0, proven.stderr)
+  // The other writer's line lands between the read and the replace; the mark goes onto the fresh bytes (#2272).
+  const text = readFileSync(f.progress, 'utf8')
+  assert.ok(text.endsWith(line))
+  assert.match(markerOf(f, execSession), / origin=run -->$/)
+  assert.equal(sessionRecord(f, execSession).origin, 'run')
+}))
+
 for (const delivery of ['direct', 'queued']) test(`an older ${delivery} run proof does not undo a newer explicit person statement`, () => fixture(f => {
   assert.equal(f.install('--apply').status, 0)
   const cwd = join(f.home, 'demo')
