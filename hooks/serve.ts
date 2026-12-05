@@ -4138,7 +4138,9 @@ const PAGE_SCRIPT = String.raw`
     pg.nodes.filterClear = clearFilters(pg.nodes.filterEmpty, pg.nodes.filterClear, showFilterEmpty);
     var needsText = elsewhere > 0 ? w('pgNoQuestionsElsewhere', scope, elsewhere) : w('pgNoQuestions', scope);
     var withScopeHint = !searchOnly && elsewhere > 0;
-    var needsIsEmpty = showNeedsEmpty && (isFiltered ? filterIsEmpty || !hasNeedsMatch && withScopeHint : count.shown === 0 && !approvalsWaiting(latestApprovals));
+    // A filter that leaves no current question keeps its scoped empty line, also when an older one matches (#1144);
+    // a search alone names no scope, so it says nothing while something matches.
+    var needsIsEmpty = showNeedsEmpty && (isFiltered ? filterIsEmpty || count.shown === 0 && !searchOnly : count.shown === 0 && !approvalsWaiting(latestApprovals));
     setText(pg.nodes.needsText, !needsIsEmpty ? '' : !isFiltered ? w('pgNothing') : filterIsEmpty ? emptyText : needsText);
     setText(pg.nodes.needsSub, !needsIsEmpty ? '' : !isFiltered ? w('pgNothingHint') : filterIsEmpty && withScopeHint ? needsText : '');
     reveal(pg.nodes.needsEmpty, needsIsEmpty);
