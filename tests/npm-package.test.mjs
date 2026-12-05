@@ -493,6 +493,19 @@ test("the Claude plugin's copy of this exact build runs with no note", () => fix
   assert.equal(result.stderr, '')
 }))
 
+test('a released board with doctor support runs under a newer launcher', () => fixture(f => {
+  const pkg = packed(f)
+  save(join(pkg, 'package.json'), JSON.stringify({ ...manifest, version: '0.26.1' }))
+  const script = join(f.env.CLAUDE_CONFIG_DIR, 'agent-board.mjs')
+  const text = `globalThis.AGENT_BOARD = ${JSON.stringify({ path: join(dirname(script), 'progress.md'), lang: 'en' })}\n` +
+    "process.stdout.write(JSON.stringify({ doctor: process.argv.includes('--doctor'), launcher: process.env.AGENT_BOARD_PACKAGE_VERSION }))\n"
+  save(script, text)
+  save(join(pkg, 'hooks/released.ts'), `export const RELEASED = [{ version: '0.26.0', board: ['${bodyHash(text)}'] }]\n`)
+  const result = f.run(pkg, ['doctor', '--json'])
+  success(result)
+  assert.deepEqual(JSON.parse(result.stdout), { doctor: true, launcher: '0.26.1' })
+}))
+
 test('an older plugin copy is told to update the plugin, and an older independent install is told to preview setup', () => fixture(f => {
   const pkg = packed(f)
   const script = join(f.env.CLAUDE_CONFIG_DIR, 'agent-board.mjs')
@@ -503,6 +516,13 @@ test('an older plugin copy is told to update the plugin, and an older independen
   success(plugin)
   assert.equal(plugin.stderr, `agent-board ${manifest.version}: the board script at ${script} is from 0.0.1; the Claude Code plugin wrote it. To update it, update the agent-board plugin in Claude Code, then run /progress connect.\n`)
   assert.equal(plugin.stderr.includes('setup'), false)
+  const doctor = f.run(pkg, ['doctor', '--json', '--lang', 'zh-TW'])
+  assert.equal(doctor.status, 2, doctor.stderr)
+  assert.equal(doctor.stderr, '')
+  assert.deepEqual(JSON.parse(doctor.stdout), { checks: [{
+    check: 'script', status: 'unavailable', code: 'CHECK_UNAVAILABLE',
+    detail: '安裝的看板程式比這個套件舊', breaks: '無法執行診斷', fix: 'agent-board setup --update',
+  }] })
   const root = join(f.home, 'data dir')
   save(join(root, 'install-cursor.json'), '{}')
   save(join(root, 'install-codex.json'), '{}')
@@ -832,7 +852,7 @@ test('every board option is classified as a view or not, and the view list is pi
     '--json', '--days', '--project', '--keys', '--stale-ms', '--allow-resume', '--codex-send', '--no-codex-send', '--cross-project', '--cwd', '--home',
     '--chat', '--send', '--status', '--tidy', '--mcp', '--report', '--stop', '--help', '-h', '--version', '-v', '--stopped', '--unsent',
     '--agent-status', '--apply', '--awaits-ack', '--check-conflicts', '--remove', '--update', '--antigravity-sidecar', '--hooks-approved',
-    '--codex-doctor', '--codex-event', '--deliver-only', '--codex-remove', '--codex-report', '--codex-setup', '--codex-trust', '--codex-version', '--hermes-trust', '--plan-event',
+    '--codex-doctor', '--doctor', '--codex-event', '--deliver-only', '--codex-remove', '--codex-report', '--codex-setup', '--codex-trust', '--codex-version', '--hermes-trust', '--plan-event',
     '--read-trust', '--recover-hooks', '--hook-recovery-parent', '--serve-child',
     '--agent', '--codex-bin', '--codex-dir', '--data-dir', '--deepseek-dir', '--event', '--grok-dir', '--hermes-dir', '--hook-deadline',
     '--hook-event', '--hook-started', '--id', '--legacy-connect-request', '--mailbox', '--messages-dir', '--nonce', '--older', '--openclaw-dir',

@@ -10,12 +10,14 @@
 import { spawn, spawnSync } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
 import { localProgressPath, runCodexLocal, setupFailure } from './codex-local'
+import { codexTrustFromToml } from './codex-host'
 import { withLocalLock } from './local-lock'
 import { goneBlocksOf } from './session-liveness'
 import { repoLookup } from './repo-lookup'
-import { legacyConnect } from './connect-transaction'
+import { ConnectTransaction, legacyConnect } from './connect-transaction'
 import { appendFileSync as fsAppendFileSync, chmodSync, closeSync, existsSync, fstatSync, fsyncSync, linkSync as fsLinkSync, lstatSync, mkdirSync as fsMkdirSync, openSync as fsOpenSync, readdirSync, readFileSync, readSync, renameSync as fsRenameSync, rmdirSync, statSync, unlinkSync as fsUnlinkSync, writeFileSync as fsWriteFileSync } from 'node:fs'
 import type { Stats } from 'node:fs'
+import { readFile as readFileAsync, stat as statAsync } from 'node:fs/promises'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { workspaceDigest } from './folder-identity'
 import { homedir, tmpdir } from 'node:os'
@@ -89,6 +91,7 @@ import { openclawSessionsIn } from './openclaw-receiver'
 import type { OpenclawSession } from './openclaw-receiver'
 import { runMcp } from './board-mcp'
 import { createSettingsAgents } from './settings-agents'
+import { diagnose, doctorOutput } from './doctor'
 
 // The line `/progress connect` puts above the bundle sets it.
 const BAKED = (globalThis as { AGENT_BOARD?: { path?: string; lang?: string; codexRoot?: string } }).AGENT_BOARD ?? {}
@@ -97,7 +100,7 @@ const args = process.argv.slice(2)
 const BOOL_FLAGS = new Set([
   '--all', '--allow-resume', '--antigravity-sidecar', '--agent-status', '--apply', '--awaits-ack', '--chat', '--check-conflicts', '--codex-doctor',
   '--codex-event', '--codex-version', '--codex-remove', '--codex-report', '--codex-send', '--codex-setup', '--codex-trust',
-  '--cross-project', '--deliver-only', '--no-codex-send',
+  '--cross-project', '--deliver-only', '--doctor', '--no-codex-send',
   '--help', '-h', '--hermes-trust', '--hook-recovery-parent', '--hooks-approved', '--html', '--json', '--mcp',
   '--no-color', '--no-open', '--plain', '--plan-event', '--print', '--quiet-board',
   '--read-trust', '--recover-hooks', '--remove', '--report', '--serve', '--serve-child', '--status',
@@ -186,7 +189,7 @@ const parsedCli = parseCliArgs(args)
 const hasFlag = (name: string): boolean => parsedCli.optionFlags.has(name)
 const hasAnyFlag = (names: readonly string[]): boolean => names.some(name => parsedCli.optionFlags.has(name))
 const flag = (name: string): string | undefined => parsedCli.flagValues.get(name)
-const isJsonBoard = hasFlag('--json') && !hasAnyFlag(['--recover-hooks', '--codex-setup', '--codex-doctor', '--codex-version', '--codex-remove', '--remove', '--codex-trust', '--hermes-trust'])
+const isJsonBoard = hasFlag('--json') && !hasAnyFlag(['--doctor', '--recover-hooks', '--codex-setup', '--codex-doctor', '--codex-version', '--codex-remove', '--remove', '--codex-trust', '--hermes-trust'])
 const idleMs = (): number => {
   const value = flag('--idle-minutes')
   if (hasFlag('--idle-minutes') && value === undefined) throw new Error('INVALID_IDLE_MINUTES')
@@ -2203,10 +2206,15 @@ const screen = (state: BoardState): string => {
 // What the screen shows is what the next key acts on.
 const pin = (state: BoardState): BoardState => pinned(state, boardItems(view(), pending(), state.isIdleOpen ?? false, state.isOlderOpen ?? false))
 
+const runtimeAddressFolder = (): string => {
+  const runtime = process.env.XDG_RUNTIME_DIR
+  if (runtime && process.platform === 'win32') return join(runtime, 'agent-board')
+  return runtime && isOwnFolder(runtime) ? runtime : join(homedir(), '.cache', 'agent-board')
+}
+
 // The running page, found without making its folder: the terminal board only looks for one.
 const runningAddress = async (): Promise<Running | null> => {
-  const runtime = process.env.XDG_RUNTIME_DIR
-  const folder = process.platform === 'win32' ? (runtime ? join(runtime, 'agent-board') : join(homedir(), '.cache', 'agent-board')) : runtime && isOwnFolder(runtime) ? runtime : join(homedir(), '.cache', 'agent-board')
+  const folder = runtimeAddressFolder()
   if (!existsSync(folder)) return null
   try {
     if (process.platform !== 'win32') return readRunning()
@@ -2319,21 +2327,19 @@ const readOnlyRunFolder = (folder: string, error: unknown): string => {
   return unprotectedRuntimeFolder(folder)
 }
 const runFolder = (name: string): string => {
-  const runtime = process.env.XDG_RUNTIME_DIR
+  const folder = runtimeAddressFolder()
   if (process.platform === 'win32') {
-    const folder = runtime ? join(runtime, 'agent-board') : join(homedir(), '.cache', 'agent-board')
     try {
       return privateRuntimeFolder(folder, [name])
     } catch (error) {
       return readOnlyRunFolder(folder, error)
     }
   }
-  if (runtime && isOwnFolder(runtime)) return runtime
-  const own = join(homedir(), '.cache', 'agent-board')
+  if (folder === process.env.XDG_RUNTIME_DIR) return folder
   try {
-    mkdirSync(own, { recursive: true, mode: 0o700 })
+    mkdirSync(folder, { recursive: true, mode: 0o700 })
   } catch {}
-  return own
+  return folder
 }
 
 // Where a running page leaves its address, so the next `--serve` opens that page instead of a
@@ -4076,7 +4082,80 @@ const runCliSend = async (): Promise<void> => {
 const PATH_FLAGS: readonly string[] = ['--codex-bin', '--codex-dir', '--cwd', '--data-dir', '--deepseek-dir', '--grok-dir', '--hermes-dir', '--home', '--messages-dir', '--openclaw-dir', '--opencode-dir', '--progress-file', '--project', '--ready-file']
 const LOCAL_PATH_FLAGS: readonly string[] = ['--codex-bin', '--codex-dir', '--data-dir', '--deepseek-dir', '--grok-dir', '--hermes-dir', '--home', '--openclaw-dir', '--opencode-dir', '--progress-file']
 const LOCAL_MODES: readonly string[] = ['--recover-hooks', '--codex-setup', '--codex-doctor', '--codex-version', '--codex-remove', '--remove', '--codex-trust', '--hermes-trust', '--codex-report', '--report', '--codex-event', '--agent-status', '--plan-event', '--mailbox']
+const doctor = async (): Promise<void> => {
+  const home = resolve(flag('--home') ?? homedir())
+  const data = settingsDataDir()
+  const codex = resolve(flag('--codex-dir') ?? (process.env.CODEX_HOME || join(home, '.codex')))
+  const optional = <T>(read: () => T): T | null => {
+    try { return read() } catch (error) { if ((error as { code?: string }).code === 'ENOENT') return null; throw error }
+  }
+  const owner = (pid: number) => {
+    try { process.kill(pid, 0); return 'alive' as const } catch (error) { return (error as { code?: string }).code === 'ESRCH' ? 'dead' as const : 'unknown' as const }
+  }
+  let connector: ConnectTransaction['state'] | undefined
+  const setupArgs = ['--codex-doctor', '--home', home, '--data-dir', data, '--progress-file', path, '--json']
+  for (const name of ['--codex-dir', '--grok-dir', '--hermes-dir', '--opencode-dir', '--openclaw-dir', '--deepseek-dir']) {
+    const value = flag(name)
+    if (value !== undefined) setupArgs.push(name, value)
+  }
+  const checks = await diagnose({ home, data, progress: path, now: Date.now(), words: s, owner,
+    claude: process.env.CLAUDE_CONFIG_DIR || join(home, '.claude'),
+    connected: () => {
+      if (!existsSync(home)) return []
+      connector = new ConnectTransaction(home, undefined).state
+      return connector.disabled ? [] : (connector.setup?.agents ?? []).filter(agent => agent.hook === 'configured').map(agent => agent.agent)
+    },
+    setup: async (agent, isConnector) => {
+      let result: { installed: boolean | null; hermesTrust?: boolean | 'unknown' } | undefined
+      await runCodexLocal([...setupArgs, '--agent', agent], path, s, undefined, {
+        output: () => { throw new Error() },
+        inspectSetup: value => { result = value },
+        connector: isConnector ? connector : undefined,
+      })
+      if (result === undefined) throw new Error()
+      return result
+    },
+    trust: async () => {
+      const file = join(codex, 'config.toml')
+      try {
+        if (!(await statAsync(file)).isFile()) throw new Error()
+        return codexTrustFromToml(await readFileAsync(file, 'utf8'))
+      } catch (error) {
+        if ((error as { code?: string }).code === 'ENOENT') return false
+        throw error
+      }
+    },
+    versions: { script: boardVersion, launcher: process.env.AGENT_BOARD_PACKAGE_VERSION },
+    fs: { read: file => optional(() => { if (!lstatSync(file).isFile()) throw new Error(); return readFileSync(file, 'utf8') }),
+      mtime: file => optional(() => lstatSync(file).mtimeMs), list: dir => optional(() => readdirSync(dir, { withFileTypes: true }).filter(entry => entry.isFile()).map(entry => entry.name)) ?? [] },
+    server: async () => {
+      const file = [join(runtimeAddressFolder(), addressFileName(board(path))), oldServeFile].find(file => optional(() => lstatSync(file)) !== null)
+      if (file === undefined) return { state: 'absent' }
+      const stamp = lstatSync(file)
+      // Doctor only pings loopback and must do so without starting an ownership or ACL probe.
+      if (!stamp.isFile() || stamp.isSymbolicLink() || stamp.nlink !== 1 || stamp.size > 16_384 || (process.getuid !== undefined && stamp.uid !== process.getuid())) return { state: 'unknown' }
+      const running = parseRunning(read(file))
+      if (running === null || new URL(running.url).port !== String(running.port)) return { state: 'unknown' }
+      const answer = await ping(running, 500)
+      if (answer === 'silent') return { state: owner(running.pid) === 'dead' ? 'gone' : 'unknown' }
+      if (answer === null || typeof answer.path !== 'string' || board(answer.path) !== board(path)) return { state: 'gone' }
+      const version = typeof answer.version === 'string' ? answer.version : answer.built === built() ? boardVersion
+        : RELEASED.find(entry => entry.board.some(hash => hash === answer.built))?.version
+      return { state: 'running', version }
+    },
+  })
+  const output = doctorOutput(checks, s, hasFlag('--json'))
+  process.stdout.write(output.text)
+  process.exitCode = output.status
+}
 const run = async (): Promise<void> => {
+  if (hasFlag('--doctor')) {
+    if (parsedCli.unknown !== undefined || parsedCli.valueless.size > 0 || parsedCli.positionals.length > 0 || hasFlag('--apply')) {
+      process.stderr.write(`${s.doctor.usage}\n`)
+      process.exitCode = 2
+    } else await doctor()
+    return
+  }
   const badFlag = parsedCli.unknown
   if (badFlag !== undefined) {
     process.stderr.write(`${s.boardUnknownFlag(badFlag)}\n`)
