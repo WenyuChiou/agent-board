@@ -1999,6 +1999,27 @@ test('a page whose code is refused or whose redeem fails ends on the session-los
     assertSessionLostScreen(away, lost.store, 'no answer')
     assert.deepEqual(away.fetched(), ['/api/redeem'], 'no answer: no pair, no poll, no retry')
 
+    // A board that takes the trade and never answers: the page gives up when its limit passes, on the same
+    // screen, and nothing more is tried.
+    const silent = createHttpServer(() => {})
+    await new Promise(done => silent.listen(0, '127.0.0.1', done))
+    const silentOrigin = `http://127.0.0.1:${silent.address().port}`
+    try {
+      const held = await liveStore(board)
+      const stuck = await runServedPageInOrigin(html, `${silentOrigin}/#o=${'s'.repeat(32)}&k=${'t'.repeat(32)}`, new Map([[silentOrigin, held.store]]))
+      await waitUntil(() => stuck.fetched().length === 1, 'the trade is sent')
+      await delay(100)
+      assert.equal(stuck.mainText().includes(EN.serveSessionLost), false, 'still waiting for its answer')
+      // The page's limit passes.
+      await waitUntil(() => { stuck.runTimers(); return stuck.mainText().includes(EN.serveSessionLost) }, `an answer that never comes: ${stuck.mainText()}`)
+      for (let round = 0; round < 5; round += 1) { stuck.runTimers(); await delay(20) }
+      assertSessionLostScreen(stuck, held.store, 'an answer that never comes')
+      assert.deepEqual(stuck.fetched(), ['/api/redeem'], 'an answer that never comes: no pair, no poll, no retry')
+    } finally {
+      silent.closeAllConnections()
+      await new Promise(done => silent.close(done))
+    }
+
     // A board that moved to a newer one: the moved line, and nothing more.
     const moving = await startDirectBoard()
     try {
