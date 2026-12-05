@@ -1690,6 +1690,140 @@ test('an ACK the board could not take is read again at the next Stop', async () 
   assert.deepEqual(stopClaimFiles(f), [])
 }))
 
+test('a Codex Stop whose progress write is queued still records a first-line ACK and retains no assistant text', async () => stopFixture(async f => {
+  assert.ok(handedOver(await stepEndOrDeferred(f)))
+  const { nonce } = stopMessage(f)
+  const lock = `${f.progress}.agent-board-lock`
+  f.save(lock, 'held by another process')
+  try {
+    const busy = f.call('codex', 'Stop', { stop_hook_active: true, last_assistant_message: `ACK ${nonce} SyntheticPrivateBusyWord one.\nSyntheticPrivateBusyWord two.` }, ['--hook-deadline', String(Date.now() + 4000)])
+    assert.equal(busy.status, 0, busy.stderr)
+    assert.equal(busy.stdout, '')
+  } finally { unlinkSync(lock) }
+  // Replay the queued progress event on the next Stop with no ACK line; the message stays acknowledged and codex-acks stays gone.
+  const next = stopReply(f, 'Synthetic follow-up reply with no acknowledgement line.')
+  assert.equal(next.status, 0, next.stderr)
+  assert.deepEqual([stopMessage(f).status, stopMessage(f).reply], ['acknowledged', `ACK ${nonce}`])
+  assert.deepEqual(stopClaimFiles(f), [])
+  const kept = readdirSync(f.home, { recursive: true }).map(name => join(f.home, String(name))).filter(file => statSync(file).isFile() && statSync(file).size < 4_000_000)
+  for (const file of kept) assert.ok(!readFileSync(file, 'utf8').includes('SyntheticPrivateBusyWord'), file)
+}))
+
+test('a Codex Stop whose progress write and message store are both busy keeps the matched ACK for the next Stop', async () => stopFixture(async f => {
+  const { claimMessageStore } = await importTs('../scripts/message-store-claim.ts')
+  assert.ok(handedOver(await stepEndOrDeferred(f)))
+  const { nonce } = stopMessage(f)
+  const lock = `${f.progress}.agent-board-lock`
+  f.save(lock, 'held by another process')
+  const claim = claimMessageStore(f.directory)
+  const pendingNonce = 'e'.repeat(32)
+  const pending = join(f.directory, `.message-pending-${process.pid}-${pendingNonce}.json`)
+  f.save(pending, JSON.stringify({ version: 1, pid: process.pid, nonce: pendingNonce }) + '\n')
+  try {
+    const busy = f.call('codex', 'Stop', { stop_hook_active: true, last_assistant_message: `ACK ${nonce} SyntheticPrivateDualBusy.` }, ['--hook-deadline', String(Date.now() + 4000)])
+    assert.equal(busy.status, 0, busy.stderr)
+    assert.doesNotMatch(busy.stderr, /ACK_CLAIM_UNSAVED/)
+    assert.equal(stopMessage(f).status, 'accepted')
+    assert.equal(stopClaimFiles(f).length, 1)
+    assert.equal(JSON.parse(readFileSync(stopClaimFiles(f)[0], 'utf8')).claims[0].matched, true)
+  } finally {
+    claim.release()
+    try { unlinkSync(pending) } catch {}
+    try { unlinkSync(lock) } catch {}
+  }
+  const kept = readdirSync(f.home, { recursive: true }).map(name => join(f.home, String(name))).filter(file => statSync(file).isFile() && statSync(file).size < 4_000_000)
+  for (const file of kept) assert.ok(!readFileSync(file, 'utf8').includes('SyntheticPrivateDualBusy'), file)
+  const next = stopReply(f, 'Synthetic next reply without code.')
+  assert.equal(next.status, 0, next.stderr)
+  assert.deepEqual([stopMessage(f).status, stopMessage(f).reply], ['acknowledged', `ACK ${nonce}`])
+  assert.deepEqual(stopClaimFiles(f), [])
+}))
+
+test('a Codex Stop whose progress write is queued with under 300 ms left persists the matched ACK without calling the store', async () => stopFixture(async f => {
+  const { createServer } = await import('node:http')
+  assert.ok(handedOver(await stepEndOrDeferred(f)))
+  const { nonce } = stopMessage(f)
+  const calls = []
+  const server = createServer((req, res) => {
+    calls.push(req.url)
+    res.setHeader('content-type', 'application/json')
+    res.end(JSON.stringify({ ok: true }))
+  })
+  await new Promise(done => server.listen(0, '127.0.0.1', done))
+  const lock = `${f.progress}.agent-board-lock`
+  const serverLock = join(f.directory, 'server.lock')
+  const serverOwner = join(f.directory, 'server.owner')
+  try {
+    writeFileSync(serverLock, String(process.pid))
+    writeFileSync(serverOwner, JSON.stringify({ pid: process.pid, url: `http://127.0.0.1:${server.address().port}/?t=synthetic-token` }))
+    f.save(lock, 'held by another process')
+    const busy = f.call('codex', 'Stop', { stop_hook_active: true, last_assistant_message: `ACK ${nonce}` }, ['--hook-deadline', String(Date.now() + 1200)])
+    assert.equal(busy.status, 0, busy.stderr)
+    assert.doesNotMatch(busy.stderr, /ACK_CLAIM_UNSAVED/)
+    assert.equal(calls.length, 0)
+    assert.equal(stopMessage(f).status, 'accepted')
+    assert.equal(stopClaimFiles(f).length, 1)
+    assert.equal(JSON.parse(readFileSync(stopClaimFiles(f)[0], 'utf8')).claims[0].matched, true)
+  } finally {
+    try { unlinkSync(lock) } catch {}
+    try { unlinkSync(serverOwner) } catch {}
+    try { unlinkSync(serverLock) } catch {}
+    await new Promise(done => server.close(done))
+  }
+  const next = stopReply(f, 'Later reply with no code.')
+  assert.equal(next.status, 0, next.stderr)
+  assert.deepEqual([stopMessage(f).status, stopMessage(f).reply], ['acknowledged', `ACK ${nonce}`])
+  assert.deepEqual(stopClaimFiles(f), [])
+}))
+
+test('a Codex Stop whose progress write is queued records its ACK without claiming a second queued message', async () => stopFixture(async f => {
+  assert.ok(handedOver(await stepEndOrDeferred(f)))
+  const { nonce } = stopMessage(f)
+  await queueStop(f, 'hook-mailbox-second')
+  const lock = `${f.progress}.agent-board-lock`
+  f.save(lock, 'held by another process')
+  try {
+    const busy = stepEnd(f, { last_assistant_message: `ACK ${nonce}` }, ['--hook-deadline', String(Date.now() + 4500)])
+    assert.equal(busy.status, 0, busy.stderr)
+    assert.equal(handedOver(busy), null, busy.stdout)
+    assert.equal(stopMessage(f).status, 'acknowledged')
+    assert.equal(stopMessage(f, 'hook-mailbox-second').status, 'queued')
+    assert.deepEqual(stopClaimFiles(f), [])
+  } finally { unlinkSync(lock) }
+  assert.ok(handedOver(await stepEndOrDeferred(f))?.includes('Synthetic hook-mailbox-second'))
+}))
+
+test('a Codex Stop whose progress write is queued spends an unmatched claim before the deadline and leaves it untouched at the deadline', async () => stopFixture(async f => {
+  const { deliverTurnEvent } = await importTs('../scripts/hook-delivery.ts')
+  const { STRINGS } = await importTs('../hooks/strings.ts')
+  const { sha256 } = await importTs('../hooks/sha256.ts')
+  assert.ok(handedOver(await stepEndOrDeferred(f)))
+  const { nonce } = stopMessage(f)
+  assert.equal(stopClaimFiles(f).length, 1)
+  // At or past the write deadline, deliverTurnEvent leaves codex-acks untouched.
+  const handled = await deliverTurnEvent({
+    mode: '--codex-event', agent: 'codex', event: 'Stop', session, report: undefined,
+    raw: { stop_hook_active: true, last_assistant_message: 'No code here.' },
+    folder: '', base: null, progress: f.progress, home: f.home, root: f.root, hookDeadline: Date.now() - 1,
+    s: STRINGS.en, hash: text => sha256(text), readLocal: file => { try { return readFileSync(file, 'utf8') } catch { return null } },
+    atomic: (file, text) => f.save(file, text), checkDeadline: () => { throw new Error('HOOK_TIMEOUT') }, hereNames: () => [],
+  })
+  assert.equal(handled, false)
+  assert.equal(stopClaimFiles(f).length, 1)
+  // Before the deadline under a busy progress lock, an unmatched Stop spends and deletes the claim so a later Stop cannot ACK it.
+  const lock = `${f.progress}.agent-board-lock`
+  f.save(lock, 'held by another process')
+  try {
+    const busy = f.call('codex', 'Stop', { stop_hook_active: true, last_assistant_message: 'No acknowledgement code on this turn.' }, ['--hook-deadline', String(Date.now() + 4000)])
+    assert.equal(busy.status, 0, busy.stderr)
+    assert.equal(stopMessage(f).status, 'accepted')
+    assert.deepEqual(stopClaimFiles(f), [])
+  } finally { unlinkSync(lock) }
+  const later = stopReply(f, `ACK ${nonce}`)
+  assert.equal(later.status, 0, later.stderr)
+  assert.equal(stopMessage(f).status, 'accepted')
+}))
+
 test('a message that answers no question is handed over at a later turn\'s step end', async () => mailboxFixture(async f => {
   const { claimMessageStore } = await importTs('../scripts/message-store-claim.ts')
   // The first turn starts with the mailbox open, and the message is queued while it runs.
