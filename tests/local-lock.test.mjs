@@ -247,6 +247,21 @@ test('a killed native holder is recovered only after the stale bound', async () 
   assert.equal(existsSync(lock), false)
 }))
 
+// #2251: the question-file lock asks for staleMs 0, so only the owner check keeps a live owner's lock.
+test('with no stale bound a live owner keeps its lock and an exited owner loses it at once (#2251)', async () => fixture(async ({ lock }) => {
+  const live = JSON.stringify({ version: 1, pid: process.pid, started: Math.round(performance.timeOrigin), token: 'b'.repeat(32) })
+  writeFileSync(lock, live)
+  utimesSync(lock, new Date(0), new Date(0))
+  assert.throws(() => withLocalLock(lock, () => assert.fail('mutation ran'), { waitMs: 50, staleMs: 0 }), /LOCK_BUSY/)
+  assert.equal(readFileSync(lock, 'utf8'), live)
+  unlinkSync(lock)
+  writeFileSync(lock, JSON.stringify({ version: 1, pid: exitedPid(), started: Date.now(), token: 'c'.repeat(32) }))
+  let called = false
+  withLocalLock(lock, () => { called = true }, { waitMs: 50, staleMs: 0 })
+  assert.equal(called, true)
+  assert.equal(existsSync(lock), false)
+}))
+
 test('a stale lock whose pid is reused by a live process is recovered after the stale bound (#1089)', async () => fixture(async ({ root, lock }) => {
   const ready = join(root, 'unrelated-ready')
   const unrelated = spawn(process.execPath, ['-e', 'const fs = require("node:fs"); fs.writeFileSync(process.argv[1], String(process.pid)); setInterval(() => {}, 10000)', ready], { windowsHide: true, stdio: 'ignore' })
