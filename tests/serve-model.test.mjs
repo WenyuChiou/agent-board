@@ -5,8 +5,8 @@ import { writeFileSync } from 'node:fs'
 import { after, before, describe, test } from 'node:test'
 import { performance } from 'node:perf_hooks'
 import { parseProgress } from '../hooks/parse.ts'
-import { SERVE_JSON_MS, SERVE_LIST_BYTES, SERVE_LIST_MS } from './e2e/lib/budget.mjs'
-import { run, serve } from './e2e/lib/surfaces.mjs'
+import { SERVE_FIRST_BYTES, SERVE_JSON_MS, SERVE_LIST_MS } from './e2e/lib/budget.mjs'
+import { openBoardView, pageDom, run, serve } from './e2e/lib/surfaces.mjs'
 import { makeWorld } from './e2e/lib/world.mjs'
 import { heavyProgress } from './kit/heavy-progress.mjs'
 
@@ -48,33 +48,36 @@ describe('the board page on the huge preset (#2143)', () => {
   })
   const probe = () => JSON.stringify(notes.slice(80_000, 81_000)).slice(1, -1)
 
-  test('/api/board on huge is 650 KB or less and 300 ms or less', async () => {
+  test('the first /api/board on huge is 200 KB or less and warm requests take 300 ms or less', async () => {
     const times = []
-    let bytes = 0
+    let firstBytes
     for (let n = 0; n < 4; n++) {
       const began = performance.now()
-      const answer = await server.get('/api/board')
+      const answer = await server.get('/api/board', { first: true })
       times.push(Math.round(performance.now() - began))
       assert.equal(answer.status, 200)
-      bytes = Buffer.byteLength(answer.body, 'utf8')
+      firstBytes ??= Buffer.byteLength(answer.body, 'utf8')
     }
     const ms = median(times.slice(1))
-    assert.ok(bytes <= SERVE_LIST_BYTES, `api_bytes=${bytes} (budget ${SERVE_LIST_BYTES})`)
+    assert.ok(firstBytes <= SERVE_FIRST_BYTES, `api_bytes=${firstBytes} (budget ${SERVE_FIRST_BYTES})`)
     assert.ok(ms <= SERVE_LIST_MS, `api_ms=${ms} of ${times.join(', ')} (budget ${SERVE_LIST_MS})`)
   })
 
   test('no list line exceeds 160 characters', async () => {
-    const { model } = (await server.get('/api/board')).json()
-    // The whole notes are never in the list: only their line is.
-    assert.deepEqual(valuesOf(model, 'context'), [])
-    const lines = valuesOf(model, 'contextLine')
+    const { model } = (await server.get('/api/board', { first: true })).json()
+    const stopped = await server.get('/api/item?shelf=stopped')
+    assert.equal(stopped.status, 200)
+    // A shelf's list keeps the same one-line notes as the first answer.
+    const lists = [model, stopped.json().items]
+    assert.deepEqual(valuesOf(lists, 'context'), [])
+    const lines = valuesOf(lists, 'contextLine')
     assert.ok(lines.length >= 75, `${lines.length} lines of notes`)
     const long = lines.filter(line => Array.from(line).length > LIST_LINE)
     assert.deepEqual(long.map(line => Array.from(line).length), [])
   })
 
   test('a task\'s notes are sent once, on open', async () => {
-    const list = await server.get('/api/board')
+    const list = await server.get('/api/board', { first: true })
     assert.equal(occurrences(list.body, probe()), 0, 'the list holds the whole notes')
     const { model } = list.json()
     // The task's row and its three questions each carry one line of the notes, marked as cut, with one fingerprint.
@@ -95,7 +98,7 @@ describe('the board page on the huge preset (#2143)', () => {
     // A key no item has is not found.
     assert.equal((await server.get('/api/item?key=row%3Anowhere')).status, 404)
     // The next answer is the same list: the fingerprint does not change while the notes do not.
-    const again = (await server.get('/api/board')).json().model
+    const again = (await server.get('/api/board', { first: true })).json().model
     assert.equal(again.groups.flatMap(group => group.rows).find(one => one.title === 'Long notes').contextFp, cut[0].contextFp)
   })
 
@@ -128,4 +131,103 @@ describe('the board page on the huge preset (#2143)', () => {
     assert.equal(noted.length, 3)
     assert.ok(noted.every(need => Array.from(need.note).length > LIST_LINE && notes.startsWith(need.note.slice(0, 100))), JSON.stringify(noted.map(need => need.note.length)))
   })
+})
+
+test('the page loads the full model’s folded shelf rows on open and on search', async () => {
+  const world = makeWorld()
+  try {
+    const now = world.now
+    const stamp = new Date(now - 5 * 60_000).toISOString()
+    const md = `## Synthetic project
+<!-- auto session=aa001111 agent=codex state=ended updated=${stamp} -->
+### Synthetic stopped title
+- [ ] Stop-marker
+- [?] Older-marker?
+<!-- /auto session=aa001111 -->
+### Synthetic done title
+- [x] Done-marker
+### Synthetic wait title
+- [ ] Prepare draft
+- [?] Waiting for Wait-marker sign-off
+`
+    writeFileSync(world.path, md)
+    const server = await serve.start(world)
+    // Let the server record the synthetic questions before comparing the two representations.
+    assert.equal((await server.get('/api/board?shelves=all')).status, 200)
+    const list = await server.get('/api/board', { first: true })
+    assert.equal(list.status, 200)
+    const full = (await server.get('/api/board?shelves=all')).json().model
+    const shelves = [
+      ['stopped', full.view.all.stopped, 'Synthetic stopped title'],
+      ['done', full.view.all.done, 'Synthetic done title'],
+      ['waitingOthers', full.view.needs.waitingOthers, 'Wait-marker'],
+      ['older', full.view.needs.older, 'Older-marker'],
+    ]
+    for (const [name, refs] of shelves) assert.ok(refs.length, `The full model has ${name} rows`)
+    const url = new URL(server.url)
+    const html = (await server.get(url.pathname + url.search)).body
+    const model = list.json().model
+    const openPage = () => pageDom(html, model, async request => {
+      assert.equal(request.body, undefined)
+      const result = await server.get(request.path)
+      return { ok: result.status === 200, json: async () => result.json() }
+    })
+    const page = await openPage()
+    openBoardView(page, 'all')
+    const toggle = (dom, name) => dom.buttons(dom.node('board')).find(button => button.getAttribute('data-shelf') === name)
+    const rowKeys = dom => dom.node('board').querySelectorAll('li[data-k]').map(node => node.getAttribute('data-k'))
+    for (const [name, refs, words] of shelves) {
+      // The questions stay in asks (the terminal board's answer routes read them); only the shelf rows wait.
+      const rows = { ...model, asks: [] }
+      assert.ok(!valuesOf(rows, 'title').includes(words) && !valuesOf(rows, 'text').some(text => typeof text === 'string' && text.includes(words)), `${name} rows are omitted from the first answer`)
+      const button = toggle(page, name)
+      assert.equal(button?.getAttribute('aria-expanded'), 'false', name)
+      const before = page.requests.length
+      button.click()
+      await page.flush()
+      assert.equal(page.requests.length, before + 1, name)
+      assert.ok(page.visible().includes(words), name)
+      const expected = refs.map(ref => ref.key)
+      assert.deepEqual(rowKeys(page).filter(key => expected.includes(key)).sort(), expected.sort(), name)
+    }
+    const route = new URL(page.requests[0].path, url)
+    assert.equal((await fetch(route)).status, 403)
+
+    const searching = await openPage()
+    openBoardView(searching, 'all')
+    const input = searching.node('side-search')
+    input.value = 'Older-marker'
+    input.events.input()
+    await searching.flush()
+    assert.ok(searching.requests.length > 0, 'search loads folded rows')
+    toggle(searching, 'older').click()
+    await searching.flush()
+    assert.ok(searching.visible().includes('Older-marker'))
+    assert.ok(!searching.visible().includes('Wait-marker'))
+  } finally { await world.close() }
+})
+
+// The terminal board learns which questions the page can answer from the asks of a plain GET /api/board (board-cli.ts
+// updateRoutes); a question on a folded shelf keeps its answer route there, and the page keeps its choice drafts.
+test("a question on a folded shelf stays in the first answer's asks, so the terminal board can still answer it (#2291)", async () => {
+  const world = makeWorld()
+  try {
+    const stamp = new Date(world.now - 5 * 60_000).toISOString()
+    writeFileSync(world.path, `## Synthetic project
+<!-- auto session=aa001111 agent=codex state=ended updated=${stamp} -->
+### Synthetic stopped title
+- [ ] Stop-marker
+- [?] Older-marker?
+<!-- /auto session=aa001111 -->
+### Synthetic wait title
+- [ ] Prepare draft
+- [?] Waiting for Wait-marker sign-off
+`)
+    const server = await serve.start(world)
+    const full = (await server.get('/api/board?shelves=all')).json().model
+    assert.ok(full.view.needs.older.length && full.view.needs.waitingOthers.length, 'the full model has older and waiting questions')
+    const first = (await server.get('/api/board', { first: true })).json().model
+    const keys = asks => asks.map(ask => ask.key).sort()
+    assert.deepEqual(keys(first.asks), keys(full.asks))
+  } finally { await world.close() }
 })

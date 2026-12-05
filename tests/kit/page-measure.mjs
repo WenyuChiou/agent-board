@@ -250,7 +250,7 @@ export const measurePage = async ({ text, script = BOARD_SCRIPT, isDrawn = true,
       let apiBytes = 0
       for (let n = 0; n < requests; n++) {
         const began = performance.now()
-        const answer = await server.get('/api/board')
+        const answer = await server.get('/api/board', { first: true })
         times.push(Math.round(performance.now() - began))
         if (answer.status !== 200) throw new Error(`/api/board answered ${answer.status}`)
         apiBytes = Buffer.byteLength(answer.body, 'utf8')

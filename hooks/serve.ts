@@ -1034,6 +1034,110 @@ export const listModel = (model: ServeModel): ServeModel => {
   return list
 }
 
+const SHELF_NAMES = ['stopped', 'done', 'waitingOthers', 'older'] as const
+type ShelfName = typeof SHELF_NAMES[number]
+
+const shelfNameOf = (name: string): ShelfName | undefined => SHELF_NAMES.find(one => one === name)
+const sourceKeyOf = (ref: PageRef): string => ref.sourceKey ?? ref.key.replace(/^stuck:/, '')
+
+// Membership comes from the same refs the page draws. A source shared with a visible row stays in the list.
+const splitShelves = (model: ServeModel) => {
+  const view = model.view!
+  const visible = new Set([...view.needs.cards, ...view.all.open.filter(ref => !ref.waitsOnOthers)].map(sourceKeyOf))
+  const refs = {
+    stopped: view.all.stopped,
+    done: view.all.done,
+    waitingOthers: [...view.needs.waitingOthers, ...view.all.open.filter(ref => ref.waitsOnOthers)],
+    older: view.needs.older,
+  }
+  const memberships = new Map<string, ShelfName[]>()
+  for (const name of SHELF_NAMES) for (const ref of refs[name]) {
+    const key = sourceKeyOf(ref)
+    if (!visible.has(key)) memberships.set(key, [...(memberships.get(key) ?? []), name])
+  }
+  // Keep the page's source precedence, including a finished row that also has a recent entry.
+  const items = new Map<string, Record<string, unknown>>()
+  for (const item of modelItems(model)) if (typeof item.key === 'string' && memberships.has(item.key)) items.set(item.key, { ...items.get(item.key), ...item })
+  const shelves: Record<ShelfName, Record<string, unknown>[]> = { stopped: [], done: [], waitingOthers: [], older: [] }
+  for (const [key, item] of items) for (const name of new Set(memberships.get(key))) shelves[name].push(item)
+  return { shelves, items }
+}
+
+const shelfRevision = (items: Record<string, unknown>[]): string => textFp(JSON.stringify(items))
+
+export const shelfOf = (model: ServeModel, name: string) => {
+  const shelf = shelfNameOf(name)
+  if (shelf === undefined || model.view === undefined) return null
+  const items = splitShelves(listModel(model)).shelves[shelf]
+  return { items, revision: shelfRevision(items) }
+}
+
+export const pageListModel = (model: ServeModel) => {
+  const list = listModel(model)
+  const { view } = list
+  if (!view) return list
+  const { shelves, items } = splitShelves(list)
+  const keep = (item: { key?: string }): boolean => item.key === undefined || !items.has(item.key)
+  const revisions = Object.fromEntries(SHELF_NAMES.filter(name => shelves[name].length > 0).map(name => [name, shelfRevision(shelves[name])]))
+  const { all, agents, working, unsure, ...rest } = view
+  const workingKeys = new Set(working.map(ref => ref.key))
+  const waitKeys = new Set([...view.needs.waitingOthers, ...all.open.filter(ref => ref.waitsOnOthers)].map(sourceKeyOf))
+  const waitSources = new Map<string, Record<string, unknown>>()
+  for (const item of modelItems(list)) if (typeof item.key === 'string' && waitKeys.has(item.key)) waitSources.set(item.key, { ...waitSources.get(item.key), ...item })
+  // The page still needs enough information to count and filter a folded shelf without its rows.
+  const presence: Record<string, { closed?: number; isOpen?: true }> = Object.create(null)
+  for (const item of items.values()) {
+    if (item.isOwn) continue
+    const agent = String(item.agent || 'claude').toLowerCase()
+    const state = presence[agent] ??= {}
+    if (item.isClosed === true || item.state === 'ended') state.closed = Math.max(state.closed ?? 0, Number(item.at) || 0)
+    else if (item.send === 'open' || item.send === 'claude' || item.send === 'connected' || item.send === 'mailbox') state.isOpen = true
+  }
+  const hint = (ref: PageRef) => {
+    const key = sourceKeyOf(ref)
+    const item = items.get(key)
+    const wait = waitSources.get(key)
+    if (!item && !wait) return ref
+    const session = wait?.session || wait?.sessionId
+    const waitMatch = wait === undefined ? undefined : [textFp(JSON.stringify([wait.project, wait.task || wait.title])), session ? textFp(String(session)) : '']
+    if (!item) return { ...ref, waitMatch }
+    const receipt = item.receipt as Receipt | undefined
+    const isAnswered = receipt?.status === 'accepted' || receipt?.status === 'acknowledged' || receipt?.status === 'uncertain' && receipt.hasAccepted === true
+    return {
+      ...ref,
+      ...(item.isOwn ? { isOwn: true } : {}),
+      ...(item.surface ? { surface: item.surface } : {}),
+      ...((item.delivery as { isAfterAppQuit?: boolean } | undefined)?.isAfterAppQuit ? { isAppDelivery: true } : {}),
+      ...(isAnswered ? { isAnswered: true } : {}),
+      ...(waitMatch === undefined ? {} : { waitMatch }),
+    }
+  }
+  return {
+    ...list,
+    // Every question stays: the terminal board reads its answer routes from these asks (board-cli.ts updateRoutes),
+    // and the page keeps a card's choice drafts by them, folded shelf or not.
+    asks: list.asks,
+    reminder: list.reminder.filter(keep),
+    older: list.older.filter(keep),
+    idle: list.idle.filter(keep),
+    stopped: list.stopped.filter(keep),
+    groups: list.groups.map(group => ({ ...group, rows: group.rows.filter(keep) })).filter(group => group.rows.length > 0),
+    turns: list.turns.filter(keep),
+    recent: list.recent.filter(keep),
+    ...(list.finished === undefined ? {} : { finished: list.finished.filter(keep) }),
+    shelves: revisions,
+    shelfPresence: presence,
+    view: {
+      ...rest,
+      agents: agents.map(({ agent, counts, name, icon, last, isUnreadable }) => ({ agent, counts, name, icon, last, isUnreadable })),
+      working,
+      unsure: unsure.map(ref => ref.key),
+      needs: { ...view.needs, older: view.needs.older.map(hint), waitingOthers: view.needs.waitingOthers.map(hint) },
+      all: { counts: all.counts, isHidden: all.isHidden, open: all.open.filter(ref => !workingKeys.has(ref.key)).map(hint), stopped: all.stopped.map(hint), done: all.done.map(hint) },
+    },
+  }
+}
+
 // Every note the list cuts, by its fingerprint, for a search on the page (/api/item?notes=cut): one build of the board
 // answers them all, where one request per item would build it again for each.
 export const cutNotes = (model: ServeModel): Record<string, string> => {
@@ -2783,18 +2887,62 @@ const PAGE_SCRIPT = String.raw`
   var contextsLoaded = 0;
   var contextsDrawn = 0;
   var searchLoad = null;
+  var shelfLoads = Object.create(null);
+  function shelfRevision(name) { return pg.model && pg.model.shelves && pg.model.shelves[name]; }
+  function shelfLoad(name) {
+    var revision = shelfRevision(name);
+    var load = shelfLoads[name];
+    return revision && load && load.revision === revision ? load : null;
+  }
+  function shelfReady(name) { var load = shelfLoad(name); return !shelfRevision(name) || !!(load && load.items); }
+  function loadShelf(name, retry) {
+    var revision = shelfRevision(name);
+    var prior = shelfLoad(name);
+    if (!revision || prior && !(retry && prior.failed)) return;
+    var load = { revision: revision };
+    shelfLoads[name] = load;
+    var failed = function () {
+      if (shelfLoad(name) !== load) return;
+      load.failed = true;
+      drawForSearch();
+    };
+    call('/api/item?shelf=' + encodeURIComponent(name), undefined, undefined, false, true).then(function (data) {
+      if (shelfLoad(name) !== load) return;
+      if (!data.ok || !Array.isArray(data.items)) { failed(); return; }
+      if (data.revision !== revision) { failed(); refresh(true); return; }
+      load.items = data.items;
+      drawForSearch();
+    }, failed);
+  }
+  function searchShelves(retry) {
+    if (!pg.query.trim()) return;
+    Object.keys(pg.model && pg.model.shelves || {}).forEach(function (name) { loadShelf(name, retry); });
+  }
+  function shelfStatus(name) {
+    if (shelfReady(name)) return null;
+    var load = shelfLoad(name);
+    if (load && load.failed) return button(w('pressFailed'), function () { loadShelf(name, true); drawForSearch(); }, 'link', false, true);
+    var status = el('p', 't-quiet', w('pgShelfLoading'));
+    status.setAttribute('role', 'status');
+    return status;
+  }
   // A search whose notes did not come says so under the search box, with a press that asks again.
   var searchFailed = false;
   function showSearchFailed(isFailed) {
     searchFailed = isFailed;
     var node = document.getElementById('side-search-retry');
-    if (node) node.hidden = !(isFailed && pg.query.trim());
+    var shelfFailed = Object.keys(pg.model && pg.model.shelves || {}).some(function (name) { var load = shelfLoad(name); return load && load.failed; });
+    if (node) {
+      setText(node, w(shelfFailed ? 'pressFailed' : 'pgSearchNotesFailed'));
+      node.hidden = !((isFailed || shelfFailed) && pg.query.trim());
+    }
   }
   function drawForSearch() {
     if (isHeld()) { searchStale = true; return; }
     if (pg.model) keepCopyFocus(function () { draw(pg.model); });
   }
   function searchTyped() {
+    searchShelves(false);
     if (pg.query.trim() && contextsDrawn !== contextsLoaded) drawForSearch();
     else layout();
     showSearchFailed(searchFailed);
@@ -3064,13 +3212,13 @@ const PAGE_SCRIPT = String.raw`
   }
   function nameOf(id) { return agentName(id); }
   // The project a card or a row belongs to, as the page names it.
-  function projectOf(ref) { return clean(ref.repo || source(ref).project || ''); }
+  function projectOf(ref) { return clean(ref.repo || source(ref).project || ref.project || ''); }
   // Interface classification: app/IDE/web vs CLI/TUI. Cursor shares 'IDE (Composer)' between its IDE and
   // cursor-agent CLI, so shared/unqualified Cursor surfaces stay unclassified ('') rather than misreporting CLI work as App.
   function interfaceOf(ref) {
     var one = source(ref);
-    if (one.delivery && one.delivery.isAfterAppQuit) return 'app';
-    var surface = String(one.surface || '');
+    if (ref.isAppDelivery || one.delivery && one.delivery.isAfterAppQuit) return 'app';
+    var surface = String(one.surface || ref.surface || '');
     if (surface === 'IDE (Composer)') return '';
     if (surface === 'Codex desktop app' || surface === 'Claude Desktop Code' || surface === 'IDE' || surface === 'Web') return 'app';
     if (surface && surface !== 'unknown') return 'cli';
@@ -3164,7 +3312,7 @@ const PAGE_SCRIPT = String.raw`
   }
   function hasOlderAnswer(ref) {
     var receipt = source(ref).receipt;
-    return ref.isAnswerableEarlier !== true && !!receipt && (receipt.status === 'accepted' || receipt.status === 'acknowledged' || receipt.status === 'uncertain' && receipt.hasAccepted === true);
+    return ref.isAnswerableEarlier !== true && (ref.isAnswered || !!receipt && (receipt.status === 'accepted' || receipt.status === 'acknowledged' || receipt.status === 'uncertain' && receipt.hasAccepted === true));
   }
   function byTime(a, b) { return (b.at || 0) - (a.at || 0); }
   function keepCopyFocus(redraw) {
@@ -3799,9 +3947,10 @@ const PAGE_SCRIPT = String.raw`
       var group = view.agents.filter(function (one) { return one.agent === id; })[0];
       var isWorking = view.working.some(function (ref) { return agentOf(ref) === id; });
       var isRecent = !!group && group.last > 0 && view.now - group.last <= 30 * 60 * 1000;
-      var isOpen = isWorking;
-      var isClosed = false;
-      var closedAt = 0;
+      var shelf = pg.model.shelfPresence && pg.model.shelfPresence[id] || {};
+      var isOpen = isWorking || shelf.isOpen;
+      var isClosed = shelf.closed !== undefined;
+      var closedAt = shelf.closed || 0;
       Object.keys(pg.sources).forEach(function (key) {
         var one = pg.sources[key];
         if (!one || one.isOwn || String(one.agent || 'claude').toLowerCase() !== id) return;
@@ -4288,7 +4437,7 @@ const PAGE_SCRIPT = String.raw`
     var allProjects = Object.create(null);
     var tokens = queryTokens();
     pg.lis.forEach(function (one) {
-      one.show = matches(one.id, one.project, one.iface, one.hay, tokens);
+      one.show = matches(one.id, one.project, one.iface, one.hay, shelfReady(one.list) ? tokens : []);
       if (one.show) {
         // cards: the number that waits for the person leaves out an answer already sent; shown counts every card on the sheet
         if (one.list === 'cards') count.shown += 1;
@@ -4781,16 +4930,17 @@ const PAGE_SCRIPT = String.raw`
       toggleClass(wrap, 'open', opened[key]);
       toggle.setAttribute('aria-expanded', String(opened[key]));
       fold.inert = !opened[key];
+      if (opened[key]) loadShelf(name, true);
       layoutFold();
     });
     toggle.className = 'link';
     toggle.setAttribute('data-shelf', name);
     toggle.setAttribute('aria-expanded', String(opened[key] === true));
     var isOpen = function () { return opened[key] === true; };
-    listGroup(list, refs, name, function (ref) { return cardItem(ref, isOlder && ref.isAnswerableEarlier !== true); }, { sec: 'needs', isOpen: isOpen });
+    listGroup(list, refs, name, function (ref) { return cardItem(ref, isOlder && ref.isAnswerableEarlier !== true); }, { sec: 'needs', isOpen: function () { return isOpen() && shelfReady(name); } });
     pg.nodes[name + 'Toggle'] = toggle;
     fold.inert = !isOpen();
-    var block = fx(add(wrap, add(el('div', 'older-line'), toggle), add(fold, add(el('div', 'fold-in'), list, extra))));
+    var block = fx(add(wrap, add(el('div', 'older-line'), toggle), add(fold, add(el('div', 'fold-in'), shelfStatus(name), list, extra))));
     pg.nodes[name + 'Block'] = block;
     return block;
   }
@@ -4843,6 +4993,7 @@ const PAGE_SCRIPT = String.raw`
     });
     var matchesWaitRow = function (askRef, rowRef) {
       if ((askRef.agent || '') !== (rowRef.agent || '')) return false;
+      if (askRef.waitMatch && rowRef.waitMatch) return askRef.waitMatch[0] === rowRef.waitMatch[0] && (!askRef.waitMatch[1] || !rowRef.waitMatch[1] || askRef.waitMatch[1] === rowRef.waitMatch[1]);
       var askSrc = source(askRef);
       var rowSrc = source(rowRef);
       if (askSrc.project !== rowSrc.project || askSrc.task !== rowSrc.title) return false;
@@ -4902,6 +5053,7 @@ const PAGE_SCRIPT = String.raw`
       toggleClass(box, 'open', now);
       head.setAttribute('aria-expanded', String(now));
       fold.inert = !now;
+      if (now) loadShelf(name, true);
       layoutFold();
     };
     var head = navButton('', function () { setOpen(!isOpen()); });
@@ -4911,7 +5063,7 @@ const PAGE_SCRIPT = String.raw`
     head.setAttribute('aria-expanded', String(isOpen()));
     add(head, el('span', 'chev'), el('span', '', title), count);
     head.firstChild.setAttribute('aria-hidden', 'true');
-    var body = el('div', 'fold-in');
+    var body = add(el('div', 'fold-in'), shelfStatus(name));
     var groups = new Map();
     refs.forEach(function (ref) {
       var project = byProject ? clean(ref.repo || source(ref).project || '') : '';
@@ -4921,7 +5073,7 @@ const PAGE_SCRIPT = String.raw`
     groups.forEach(function (rows, project) {
       var list = el('ul', 'rows');
       var heading = project ? fx(el('p', 'proj', project)) : null;
-      var options = { sec: 'all', isOpen: isOpen, heading: heading };
+      var options = { sec: 'all', isOpen: function () { return isOpen() && shelfReady(name); }, heading: heading };
       if (byProject && rows.length > ${PROJECT_SHOWN}) {
         options.foldKey = 'more:project:' + project;
         options.more = capButton(options.foldKey, false);
@@ -4932,7 +5084,7 @@ const PAGE_SCRIPT = String.raw`
       listGroup(list, rows, name, function (ref) { return buildRow(ref, section, !byProject); }, options);
       add(body, heading, list, options.more);
     });
-    add(box, head, add(fold, add(body, extra)));
+    add(box, head, add(fold, add(body, shelfReady(name) ? extra : null)));
     return box;
   }
   function doneExtra() {
@@ -5193,6 +5345,7 @@ const PAGE_SCRIPT = String.raw`
       if (rootEl) rootEl.querySelectorAll('textarea[data-key]').forEach(function (box) { pg.drafts[box.getAttribute('data-key')] = box.value; });
     });
     var active = document.activeElement;
+    var shelfFocus = active && active.getAttribute && active.getAttribute('data-shelf');
     var focused = active && active.getAttribute && active.getAttribute('data-key');
     var railFocus = null;
     var boardTriggerFocus = null;
@@ -5249,6 +5402,13 @@ const PAGE_SCRIPT = String.raw`
     view.agents.forEach(function (agent) { if (pg.ids.indexOf(agent.agent) === -1) pg.ids.push(agent.agent); });
     pg.sources = {};
     [].concat(model.asks || [], model.reminder || [], model.older || [], model.idle || [], model.stopped || [], (model.groups || []).flatMap(function (group) { return group.rows; }), model.turns || [], model.recent || [], model.finished || []).forEach(function (item) { if (item.key) pg.sources[item.key] = Object.assign({}, pg.sources[item.key], item); });
+    Object.keys(model.shelves || {}).forEach(function (name) {
+      var load = shelfLoad(name);
+      if (load && load.items) load.items.forEach(function (item) { pg.sources[item.key] = item; });
+      else if (opened['shelf:' + name]) loadShelf(name, false);
+    });
+    searchShelves(false);
+    showSearchFailed(searchFailed);
     contextsDrawn = contextsLoaded;
     loadSearchContexts();
     var questionKeys = Object.create(null);
@@ -5338,6 +5498,7 @@ const PAGE_SCRIPT = String.raw`
         });
         if (justFinishedAi) opened['shelf:done'] = true;
       }
+      if (opened['shelf:done']) loadShelf('done', false);
       var done = shelf('done', w('pgDone'), finished, 'done', finished.length ? doneExtra() : null);
       if (done) parts.push(sectionBlock(done, 'done'));
       var hidden = hiddenShelf(model);
@@ -5391,7 +5552,7 @@ const PAGE_SCRIPT = String.raw`
       delete hideWaiting[key];
       if (!resultSlots[key] && results[key] && (results[key].pending || results[key].text === w('pressTimedOut'))) delete results[key];
     });
-    if (selectedKey && !railItems[selectedKey]) selectedKey = '';
+    if (selectedKey && !railItems[selectedKey] && !pg.lis.some(function (one) { return one.key === selectedKey && !shelfReady(one.list); })) selectedKey = '';
     renderDetailRail();
     drawLostResults();
     // A folded or filtered row can lack a slot while its card still exists. Keep the result
@@ -5422,6 +5583,10 @@ const PAGE_SCRIPT = String.raw`
       if (nextRailTarget && typeof nextRailTarget.focus === 'function') nextRailTarget.focus({ preventScroll: true });
     }
     if (cleanFocus && cleanButton) cleanButton.focus({ preventScroll: true });
+    if (shelfFocus) {
+      var shelfHead = board.querySelector('button[data-shelf="' + shelfFocus + '"]');
+      if (shelfHead) shelfHead.focus({ preventScroll: true });
+    }
     if (boardTriggerFocus && !railFocus && railItems[boardTriggerFocus.key] && railItems[boardTriggerFocus.key].node) {
       var trgBtns = railItems[boardTriggerFocus.key].node.querySelectorAll('button');
       for (var ti = 0; ti < trgBtns.length; ti++) {
@@ -5630,7 +5795,7 @@ const PAGE_SCRIPT = String.raw`
   var sideSearchInput = document.getElementById('side-search');
   var sideSearchRetry = document.getElementById('side-search-retry');
   if (sideSearchRetry && typeof sideSearchRetry.addEventListener === 'function') {
-    sideSearchRetry.addEventListener('click', function () { showSearchFailed(false); loadSearchContexts(); });
+    sideSearchRetry.addEventListener('click', function () { searchShelves(true); showSearchFailed(false); loadSearchContexts(); });
   }
   if (sideSearchInput && typeof sideSearchInput.addEventListener === 'function') {
     sideSearchInput.addEventListener('input', function () {
