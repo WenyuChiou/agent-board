@@ -464,6 +464,29 @@ describe('setup --remove', { concurrency: 4 }, () => {
     for (const name of [aside, second, manual]) assert.ok(existsSync(join(home, '.agent-board', name)), `${name} stays`)
   }))
 
+  test('a remove in a terminal names the doctor lock files of the board it removes, not those CLAUDE_PROGRESS_FILE names (#2311)', () => removeHome('setup-remove-2311-aside-other-', async ({ home }) => {
+    const own = 'progress.md.agent-board-lock.doctor-20261201T120000000Z.aside'
+    const others = 'progress.md.agent-board-lock.doctor-20261202T120000000Z.aside'
+    const other = join(home, 'other', 'progress.md')
+    mkdirSync(dirname(other), { recursive: true })
+    writeFileSync(other, '## Other\n')
+    writeFileSync(join(home, '.agent-board', own), 'previous lock contents\n')
+    writeFileSync(join(dirname(other), others), 'previous lock contents\n')
+    const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env: { ...makeEnv(home), ...TTY, CLAUDE_PROGRESS_FILE: other }, input: 'y\n' })
+    assert.equal(result.status, 0, result.stderr + result.stdout)
+    const text = splitAt(result.stdout)[1].join(' ')
+    assert.ok(text.includes(own), result.stdout)
+    assert.ok(!text.includes(others), `the other board's lock file is not named\n${result.stdout}`)
+  }))
+
+  test('removing one AI in a terminal says nothing about the direct command when its folder only shares the script\'s name (#2311)', () => removeHome('setup-remove-2311-folder-name-', async ({ home }) => {
+    const env = { ...makeEnv(home), ...TTY, CODEX_HOME: join(home, 'hosts', 'agent-board.mjs') }
+    const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove', '--agent', 'codex'], { cwd: home, env, input: 'y\n' })
+    assert.equal(result.status, 0, result.stderr + result.stdout)
+    assert.ok(existsSync(join(home, '.agent-board', 'agent-board.mjs')), `Cursor keeps the board script\n${result.stdout}`)
+    assert.ok(!result.stdout.includes('The direct node command stops working'), result.stdout)
+  }, { CODEX_HOME: join(tmpdir(), 'unused') }))
+
   test('with a progress file of another name, the kept list still names progress-inbox, the page state and its own run cursor', async () => {
     const home = mkdtempSync(join(tmpdir(), 'setup-remove-1244-custom-'))
     try {
