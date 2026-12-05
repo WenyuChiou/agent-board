@@ -3,7 +3,8 @@ import { closeSync, lstatSync, openSync, renameSync, unlinkSync, writeFileSync }
 import { basename, dirname, join } from 'node:path'
 import { redact } from '../hooks/redact'
 import { sharedLock } from '../hooks/history'
-import { LOCAL_LOCK_STALE_MS, withLocalLock } from './local-lock'
+import { isSharedLockStuck, LOCAL_LOCK_STALE_MS } from '../hooks/lock-state'
+import { withLocalLock } from './local-lock'
 import { diagnose, doctorOutput, lockState } from './doctor'
 import type { Context, RepairTarget } from './doctor'
 
@@ -36,7 +37,7 @@ const repairState = (c: LockRepairContext, { code, file }: RepairTarget): Result
     if (state.owner === 'alive') return 'inUse'
     if (state.owner === 'unknown') return 'unavailable'
     if (code === 'RECOVERY_GATE_STUCK' && state.owner === 'dead') return null
-    return state.ageMs < LOCAL_LOCK_STALE_MS ? 'fresh' : null
+    return isSharedLockStuck(state.owner, state.ageMs) ? null : 'fresh'
   } catch { return 'unavailable' }
 }
 

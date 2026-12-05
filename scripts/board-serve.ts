@@ -1587,7 +1587,7 @@ export const startServer = (o: ServeOptions): void => {
         process.stderr.write(`${error instanceof Error ? error.stack : String(error)}\n`)
         return json(res, 500, { note: o.s.pressFailed })
       }
-      return json(res, 409, { note, ...((error as { isSharedLockBusy?: boolean } | null)?.isSharedLockBusy === true ? { isSharedLockBlocked: true } : {}) })
+      return json(res, 409, { note, ...((error as { isSharedLockBlocked?: boolean } | null)?.isSharedLockBlocked === true ? { isSharedLockBlocked: true } : {}) })
     }
     // Only the board script on the computer opens the page to the network: it asks with the
     // computer's token and no Origin, which a script on a web page always sends.

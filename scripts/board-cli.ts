@@ -91,8 +91,9 @@ import { openclawSessionsIn } from './openclaw-receiver'
 import type { OpenclawSession } from './openclaw-receiver'
 import { runMcp } from './board-mcp'
 import { createSettingsAgents } from './settings-agents'
-import { diagnose, doctorOutput } from './doctor'
+import { diagnose, doctorOutput, lockState } from './doctor'
 import { fixDoctor, repairSharedLock } from './doctor-fix'
+import { isSharedLockStuck } from '../hooks/lock-state'
 import type { Context as DoctorContext } from './doctor'
 import type { DoctorTest, LockRepairContext } from './doctor-fix'
 
@@ -244,7 +245,7 @@ class BoardFileError extends Error {
     super(code)
     this.isLocked = isRead && writes === 0 && (code === 'EBUSY' || code === 'EAGAIN')
   }
-  get isSharedLockBusy(): boolean { return !this.isRead && this.code === 'LOCK_BUSY' }
+  get isSharedLockBlocked(): boolean { return !this.isRead && this.code === 'LOCK_BUSY' }
 }
 
 const fileError = (file: string, error: unknown, isRead = false): BoardFileError => {
@@ -262,7 +263,7 @@ const plainFile = (file: string): string => {
 // The terminal board and the page say the same about a file they could not read or write. A held settings lock is
 // named as the writer names it (the folder's real path), so the note names the lock that blocks.
 const storageNote = (error: BoardFileError, isLan = false): string =>
-  error.isSharedLockBusy ? s.sharedLockTerminal
+  error.isSharedLockBlocked ? s.sharedLockTerminal
     : error.code === 'SETTINGS_LOCKED' ? s.settingsLocked(isLan ? basename(settingsLockName(error.file)) : settingsLockName(error.file))
     : error.isLocked ? s.boardLocked(plainFile(error.file))
     : error.isUnchanged ? s.boardSaveFailed(plainFile(error.file), plainReason(s, error.code))
@@ -970,10 +971,8 @@ const readBoardView = (source: string, now: number) => {
   if (pendingQuestionCaptures.size > 0) scheduleQuestionCaptureFlush()
   // A question marked answered in a pane on this machine is kept off the board too.
   const tail = progressHealthCache.tail
-  if (isSharedLockBlocked) {
-    try { if (lstatSync(sharedLock(path), { throwIfNoEntry: false }) === undefined) isSharedLockBlocked = false } catch {}
-  }
-  const warnings = [...(tail === null ? [] : [s.progressIncomplete(tail.tasks)]), ...(doneSaveError !== null && !doneSaveError.isSharedLockBusy ? [s.journalFailed] : [])]
+  if (isSharedLockBlocked) isSharedLockBlocked = hasStuckSharedLock()
+  const warnings = [...(tail === null ? [] : [s.progressIncomplete(tail.tasks)]), ...(doneSaveError !== null && !doneSaveError.isSharedLockBlocked ? [s.journalFailed] : [])]
   const finished = countManualDone(projects, now, (_key, project, task) => handKeptSeenAt(seen, project, task, now))
   const details = storageDetails(finished, s)
   const health = progressHealthCache.lines
@@ -1139,11 +1138,10 @@ const rewrite = (file: string, change: (text: string, isLast: boolean) => string
       })
     } catch (error) {
       if (error instanceof BoardFileError) throw error
-      if (error instanceof Error && error.message === 'LOCK_BUSY') {
-        isSharedLockBlocked = true
-        throw new BoardFileError(file, 'LOCK_BUSY')
-      }
-      throw fileError(file, error)
+      const isLockBusy = error instanceof Error && error.message === 'LOCK_BUSY'
+      if (isLockBusy) isSharedLockBlocked = hasStuckSharedLock()
+      if (isLockBusy && isSharedLockBlocked) throw new BoardFileError(file, 'LOCK_BUSY')
+      throw fileError(file, isLockBusy ? { code: 'EBUSY' } : error, isLockBusy)
     }
   }
   let failure: unknown = { code: 'EAGAIN' }
@@ -2783,7 +2781,7 @@ const serveChild = (): void => {
       // press and for the board it shows. The page is answered, so the exit code and stderr are
       // left alone. File labels and reasons stay the same on local and network pages.
       failure: (error, isLan) => error instanceof BoardFileError
-        ? error.isSharedLockBusy ? s.sharedLockBusy : storageNote(error, isLan)
+        ? error.isSharedLockBlocked ? s.sharedLockBusy : storageNote(error, isLan)
         : null,
       repairLock: () => {
         const result = repairSharedLock(doctorLockContext())
@@ -4124,6 +4122,13 @@ const doctorLockContext = (test?: DoctorTest): LockRepairContext => {
     }),
     list: dir => optionalDoctorFile(() => readdirSync(dir, { withFileTypes: true }).filter(entry => entry.isFile()).map(entry => entry.name)) ?? [],
   } }
+}
+
+const hasStuckSharedLock = (): boolean => {
+  try {
+    const state = lockState(doctorLockContext(), sharedLock(path))
+    return state.exists && isSharedLockStuck(state.owner, state.ageMs)
+  } catch { return false }
 }
 
 const doctor = async (): Promise<void> => {

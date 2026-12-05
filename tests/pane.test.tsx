@@ -1964,13 +1964,38 @@ test('the pane names doctor --fix for a busy lock', async ($, on) => {
   await $.session.start({ cwd: '/work/demo-1', surface: 'desktop', isInteractive: true })
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
   const lock = `${FILE}.agent-board-lock`
-  world.files.set(lock, '{"version":1,"pid":1234,"token":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}')
+  world.files.set(lock, JSON.stringify({ version: 1, pid: 2 ** 31 - 1, token: 'a'.repeat(32) }))
   await ui.press({ key: 'demo-1::Demo task::0::done' })
   expect(await ui.find({ type: 'Text', text: 'Saving is blocked by a lock that a crash left behind. Run agent-board doctor --fix.' })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: EN.journalFailed })).toBeUndefined()
   expect(world.files.get(JOURNAL)).toBeUndefined()
   world.files.delete(lock)
   await $.turn.start({ text: 'Continue demo', turnId: 'shared-lock-journal-retry' })
+  expect(world.files.get(JOURNAL)).toContain(' · Demo step')
+  await ui.unmount()
+})
+
+test("a journal run while a live writer holds the lock leaves the pane's crash banner off", async ($, on) => {
+  const at = Date.parse('2026-10-16T12:00:00.000Z')
+  const lock = `${FILE}.agent-board-lock`
+  const world: World = {
+    files: new Map([[FILE, '## demo-1\n### Demo task\n- [?] Demo step\n']]),
+    mtime: 1,
+    at,
+    hasTasks: true,
+    store: { lang: 'en', autoConnectOff: true, inboxDone: {}, notifyOff: true },
+  }
+  engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/demo-1', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+  world.files.set(lock, JSON.stringify({ version: 1, pid: process.pid, token: 'a'.repeat(32) }))
+  world.mtimes = { ...world.mtimes, [lock]: at }
+  await ui.press({ key: 'demo-1::Demo task::0::done' })
+  expect(await ui.find({ type: 'Text', text: EN.sharedLockTerminal })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: EN.journalFailed })).toBeUndefined()
+  expect(world.files.get(JOURNAL)).toBeUndefined()
+  world.files.delete(lock)
+  await $.turn.start({ text: 'Continue demo', turnId: 'live-lock-journal-retry' })
   expect(world.files.get(JOURNAL)).toContain(' · Demo step')
   await ui.unmount()
 })

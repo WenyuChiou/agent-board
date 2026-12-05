@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { request } from 'node:http'
@@ -124,7 +125,7 @@ describe('lock banner', { concurrency: 4 }, () => {
     const tick = page.buttons(page.node('board')).find(button => button.textContent === EN.serveTickNext('Finish the step'))
     assert.ok(tick)
     assert.equal(page.reveal(tick), true)
-    writeFileSync(f.lock, owner(process.pid))
+    stuck(f.lock, f.gate)
     tick.click()
     await page.flush()
     const press = page.responses.find(response => response.path === '/api/act')
@@ -138,11 +139,45 @@ describe('lock banner', { concurrency: 4 }, () => {
     assert.ok(repairButton(page))
   }))
 
+  test('a fresh lock a live program holds shows no crash banner on the page', fixture(async f => {
+    const page = await f.draw()
+    openBoardView(page, 'all', EN.pgOthers)
+    const tick = page.buttons(page.node('board')).find(button => button.textContent === EN.serveTickNext('Finish the step'))
+    assert.ok(tick)
+    assert.equal(page.reveal(tick), true)
+    const writer = spawn(process.execPath, ['-e', `
+      require('node:fs').writeFileSync(process.argv[1], JSON.stringify({ version: 1, pid: process.pid, token: 'a'.repeat(32) }), { flag: 'wx' })
+      process.send('locked')
+      setInterval(() => {}, 1000)
+    `, f.lock], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'], windowsHide: true })
+    const closed = once(writer, 'close')
+    try {
+      const [ready] = await Promise.race([once(writer, 'message', { signal: AbortSignal.timeout(8000) }), closed])
+      assert.equal(ready, 'locked')
+      tick.click()
+      await page.flush()
+      const press = page.responses.find(response => response.path === '/api/act')
+      assert.equal(press.status, 409)
+      assert.equal(readFileSync(f.lock, 'utf8'), owner(writer.pid))
+      assert.equal(page.text().includes(banner), false)
+      assert.equal(press.body.isSharedLockBlocked, undefined)
+      const model = await f.read()
+      assert.equal(model.isSharedLockBlocked, undefined)
+      await page.redraw(model)
+      assert.equal(page.text().includes(banner), false)
+      assert.equal(repairButton(page), undefined)
+    } finally {
+      if (writer.exitCode === null && writer.signalCode === null) writer.kill()
+      await closed
+    }
+  }))
+
   test("the repair button never moves a live owner's lock", fixture(async f => {
-    writeFileSync(f.lock, owner(process.pid))
-    const original = readFileSync(f.lock)
+    stuck(f.lock, f.gate)
     assert.equal((await f.post('/api/act', await f.tickBody())).status, 409)
     const page = await f.draw()
+    writeFileSync(f.lock, owner(process.pid))
+    const original = readFileSync(f.lock)
     repairButton(page).click()
     await page.flush()
     assert.deepEqual(page.responses.find(response => response.path === '/api/repair-lock'),
@@ -226,7 +261,7 @@ process.kill = (pid, signal) => {
     const lan = await call(f.url, '/api/lan', { address: phone })
     assert.equal(lan.status, 200)
     const url = new URL(lan.body.url)
-    writeFileSync(f.lock, owner(process.pid))
+    stuck(f.lock, f.gate)
     assert.equal((await f.post('/api/act', await f.tickBody())).status, 409)
     const page = await f.draw(url)
     assert.ok(page.text().includes(banner))

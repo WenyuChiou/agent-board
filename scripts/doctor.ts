@@ -1,6 +1,6 @@
 import { basename, dirname, join } from 'node:path'
 import { setupAgents, retiredAgents } from './setup-discovery.mjs'
-import { LOCAL_LOCK_STALE_MS, lockOwnerOf } from './local-lock'
+import { isSharedLockStuck, LOCAL_LOCK_STALE_MS, lockOwnerOf } from '../hooks/lock-state'
 import { settingsPath, sharedLock } from '../hooks/history'
 import { progressTail, readable } from '../hooks/parse'
 import { isTornLedger, questionsPath } from '../hooks/questions'
@@ -81,7 +81,7 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
     if (!state.exists) { add(state); return }
     const detail = `${d.owners[state.owner]}, ${state.ageMs} ms`
     if (state.owner === 'unknown') add(state, d.unavailable, 'CHECK_UNAVAILABLE', detail)
-    else if (state.owner !== 'alive' && state.ageMs >= LOCAL_LOCK_STALE_MS) {
+    else if (isSharedLockStuck(state.owner, state.ageMs)) {
       add(state, d.lock, 'LOCK_STUCK', detail)
       targets?.push({ code: 'LOCK_STUCK', file: lock })
     }

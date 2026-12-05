@@ -41,6 +41,8 @@ import {
 } from './blocks'
 import type { ConfirmedTask, ConfirmRef } from './blocks'
 import { HISTORY_DAYS, historyDaysOf, settingsPath, sharedLock, sweepHistory } from './history'
+import { isSharedLockStuck, lockOwnerOf } from './lock-state'
+import type { LockOwnerState } from './lock-state'
 import { barStyleFrom, barStyleName, barStyleOf, DEFAULT_BAR_STYLE, withBarStyle } from './progress-bar'
 import type { BarStyle } from './progress-bar'
 import { isCodeTabEnv, isShellChildEnv, readEntryPoint, readMarker, type SessionEnv, withRunMark } from './runs'
@@ -1981,6 +1983,28 @@ const countToday = async ($: EngineInterface): Promise<void> => {
   await update($, today, () => countDay(text, at))
 }
 
+const sharedLockOwner = (pid: number | undefined): LockOwnerState => {
+  if (pid === undefined) return 'unreadable'
+  if (typeof process === 'undefined' || typeof process.kill !== 'function') return 'unknown'
+  try {
+    process.kill(pid, 0)
+    return 'alive'
+  } catch (error) {
+    return (error as { code?: string }).code === 'ESRCH' ? 'dead' : 'unknown'
+  }
+}
+
+const hasStuckSharedLock = async ($: EngineInterface, file: string, at: number): Promise<boolean> => {
+  const stat = await $.fs.stat(file).catch(() => undefined)
+  if (stat?.kind !== 'file' || stat.isLink) return false
+  const text = await $.fs.read(file).catch(() => null)
+  if (text === null) return false
+  // Do not pair the old lock's timestamp with a new writer's record.
+  const latest = await $.fs.stat(file).catch(() => undefined)
+  if (latest?.kind !== 'file' || latest.isLink || latest.mtimeMs !== stat.mtimeMs || latest.size !== stat.size) return false
+  return isSharedLockStuck(sharedLockOwner(lockOwnerOf(text).pid), at - stat.mtimeMs)
+}
+
 // Keep the original month and timestamp across retries, including a module reload.
 const journal = ($: EngineInterface, entries: ReadonlyArray<JournalRecord> = [], storedKey?: string, outcome?: { isSaved: boolean; isDeferred?: boolean }): Promise<void> => {
   let hasPending = entries.length > 0
@@ -2024,7 +2048,8 @@ const journal = ($: EngineInterface, entries: ReadonlyArray<JournalRecord> = [],
     }
     const verified: Record<string, string[]> = {}
     // Keep pending history while a reporter or the live board is writing under the shared lock.
-    if (hasPending) hasLockFailure = await $.fs.exists(sharedLock(await progressPath($))).catch(() => false)
+    const lock = hasPending ? sharedLock(await progressPath($)) : null
+    if (lock !== null) hasLockFailure = await $.fs.exists(lock).catch(() => false)
     for (const [path, lines] of Object.entries(pending)) {
       if (hasLockFailure) break
       try {
@@ -2063,8 +2088,9 @@ const journal = ($: EngineInterface, entries: ReadonlyArray<JournalRecord> = [],
         // Unsaved lines stay in memory when the store cannot be updated.
       }
     }
-    if (hasPending && (await read($, isSharedLockBlocked)) !== hasLockFailure) {
-      await update($, isSharedLockBlocked, () => hasLockFailure)
+    if (lock !== null) {
+      const isBlocked = hasLockFailure && await hasStuckSharedLock($, lock, at)
+      if ((await read($, isSharedLockBlocked)) !== isBlocked) await update($, isSharedLockBlocked, () => isBlocked)
     }
     if (hasFailed || hasLockFailure) throw new Error('JOURNAL_NOT_VERIFIED')
     if (hasPending) {
