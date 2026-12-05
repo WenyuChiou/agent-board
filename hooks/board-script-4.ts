@@ -10040,7 +10040,7 @@ export const LINES = [
 "      const file = [join29(runtimeAddressFolder(), addressFileName(board(path))), oldServeFile].find((file) => optional(() => lstatSync13(file)) !== null);",
 "      if (file === undefined)",
 "        return { state: \"absent\" };",
-"      const stamp = lstatSync12(file);",
+"      const stamp = lstatSync13(file);",
 "      if (!stamp.isFile() || stamp.isSymbolicLink() || stamp.nlink !== 1 || stamp.size > 16384 || process.getuid !== undefined && stamp.uid !== process.getuid())",
 "        return { state: \"unknown\" };",
 "      const running = parseRunning(read(file));",
