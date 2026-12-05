@@ -1114,7 +1114,7 @@ test('J11b: an update with nothing else to ask asks only the one Codex question 
   await apply(f, ['codex', 'opencode'])
   const output = checked(await update(f, ['--codex-bin', mock.executable], { input: 'y\n' }), 'setup --update')
   assert.match(output, askCodex, output)
-  assert.ok(output.endsWith('Agent Board updated to 99.0.0.\n'), output)
+  assert.ok(output.endsWith("Agent Board updated to 99.0.0.\nUpdated the board's files for Codex.\n"), output)
   assert.equal(updateSteps(output), 1, 'one step: the yes')
   for (const agent of ['codex', 'opencode']) assert.equal(readRecord(f, agent).version, newestUse, `${agent}: the record names the newest use's version`)
 })
@@ -1430,8 +1430,8 @@ test('an update of release-owned files asks nothing and prints one line of 90 ch
   const plain = await update(f, [], { terminal: false })
   assert.equal(plain.status, 0, `${plain.stderr}\n${plain.stdout}`)
   assert.equal(questions(plain.stdout), 0, plain.stdout)
-  assert.deepEqual(plain.stdout.split('\n'), ['Agent Board updated to 99.0.0.', ''])
-  assert.ok(plain.stdout.trim().length <= 90)
+  assert.deepEqual(plain.stdout.split('\n'), ['Agent Board updated to 99.0.0.', "Updated the board's files for Cursor and OpenCode.", ''])
+  assert.ok(plain.stdout.trim().split('\n').every(line => line.length <= 90))
   assert.equal(plain.stdout.includes('eval('), false, plain.stdout)
   const hooks = readFileSync(join(f.home, '.cursor', 'hooks.json'), 'utf8')
   assert.ok(hooks.includes(JSON.stringify(changed.now)) && !hooks.includes(JSON.stringify(changed.older)), 'the update wrote the new hook command')
@@ -1452,11 +1452,43 @@ test('a no-question update puts the kept-file lines in the details file and name
   const output = checked(await update(f, [], { input: '' }), 'setup --update')
   assert.equal(questions(output), 0, output)
   const lines = output.replace(/\n$/, '').split('\n')
-  assert.equal(lines.length, 2, output)
+  assert.equal(lines.length, 3, output)
   assert.equal(lines[0], 'Agent Board updated to 99.0.0.')
-  assert.ok(lines[1].length <= 90 && lines[1].includes(join('~', '.agent-board', 'update-details.txt')), output)
+  assert.equal(lines[1], "Updated the board's files for Cursor and OpenCode.")
+  assert.ok(lines[2].length <= 90 && lines[2].includes(join('~', '.agent-board', 'update-details.txt')), output)
   assert.ok(readFileSync(detailsFile(f), 'utf8').includes(join('~', '.agents', 'skills', 'agent-board', 'SKILL.md')), 'the details file names the kept file')
   assert.ok(readFileSync(skill, 'utf8').includes('My own note.'), 'the edited file is kept')
+})
+
+// #2317: the update asks nothing (#2242) and still says which AIs' files it wrote, on one line after the version line.
+test("an update names the AIs whose files it changed on one line, in each language (#2317)", async () => {
+  const lines = {
+    en: "Updated the board's files for Cursor and OpenCode.",
+    'zh-TW': '已更新 Cursor 和 OpenCode 的看板檔案。',
+    'zh-CN': '已更新 Cursor 和 OpenCode 的看板文件。',
+  }
+  for (const [lang, line] of Object.entries(lines)) {
+    const f = fixture(['.cursor', '.config/opencode'])
+    await apply(f, ['cursor', 'opencode'])
+    olderScript(f)
+    const result = await run(f, [join(nextBuild(), 'scripts', 'setup-agent.mjs'), ...isolatedArgs(f), '--lang', lang, '--update'], { input: '', timeoutMs: 180000, env: { AGENT_BOARD_SETUP_TTY: '1' } })
+    const output = checked(result, `setup --update in ${lang}`)
+    assert.equal(questions(output), 0, output)
+    const shown = output.replace(/\n$/, '').split('\n')
+    assert.equal(shown.length, 2, output)
+    assert.equal(shown[1], line, output)
+  }
+})
+
+test('an update that changed no AI\'s files prints no line naming AIs (#2317)', async () => {
+  const f = fixture(['.codex'])
+  const mock = mockCodex(f)
+  writeFileSync(mock.stateFile, JSON.stringify({ trusted: false }))
+  await apply(f, ['codex'])
+  // The same build again: only the approval is written, so the update says it updated and names no files.
+  const output = checked(await update(f, ['--codex-bin', mock.executable], { input: 'y\n', source: repoRoot }), 'setup --update with the same build')
+  assert.match(output, /Agent Board updated to [\d.]+\.\n/, output)
+  assert.equal(output.includes("Updated the board's files"), false, output)
 })
 
 test('a real choice is 6 lines or less, 400 characters or less, no eval( and no base64 run of 40 characters or more', async () => {
@@ -1566,9 +1598,23 @@ test('a 0.25.1 home keeps its language, theme, window place, progress.md and que
     const result = await runProcess(process.execPath, [join(repoRoot, 'scripts', 'setup-agent.mjs'), '--home', world.home, '--update'], { env: { ...world.env, AGENT_BOARD_SETUP_TTY: '1' }, cwd: world.root })
     assert.equal(result.status, 0, `${result.stderr}\n${result.stdout}`)
     assert.equal(questions(result.stdout), 0, result.stdout)
-    assert.match(result.stdout, /^Agent Board 已更新到 [\d.]+。\n$/, 'one line, in the language the person chose')
+    assert.match(result.stdout, /^Agent Board 已更新到 [\d.]+。\n已更新 OpenCode 的看板檔案。\n$/, 'the version line and the one naming the AI, in the language the person chose')
     assert.equal(isBoardOf(readFileSync(board, 'utf8')), false, 'the update replaced the 0.25.1 board')
     for (const [file, text] of Object.entries(kept)) assert.equal(readFileSync(file, 'utf8'), text, `${file} keeps its bytes`)
+  } finally { await world.close() }
+})
+
+test('an update from a 0.25.1 home names each AI whose files changed on one line after the version line (#2317)', async t => {
+  if (!sharedRelease(t, 'agent-board--v0.25.1', '0.25.1')) return
+  const { home0251, isBoardOf } = await import('./kit/home-0251.mjs')
+  const { runProcess } = await import('./e2e/lib/surfaces.mjs')
+  const { world, board } = await home0251({ agent: 'cursor,opencode', lang: 'en' })
+  try {
+    const result = await runProcess(process.execPath, [join(repoRoot, 'scripts', 'setup-agent.mjs'), '--home', world.home, '--update'], { env: { ...world.env, AGENT_BOARD_SETUP_TTY: '1' }, cwd: world.root })
+    assert.equal(result.status, 0, `${result.stderr}\n${result.stdout}`)
+    assert.equal(questions(result.stdout), 0, result.stdout)
+    assert.equal(isBoardOf(readFileSync(board, 'utf8')), false, 'the update replaced the 0.25.1 board')
+    assert.match(result.stdout, /^Agent Board updated to [\d.]+\.\nUpdated the board's files for Cursor and OpenCode\.\n$/, result.stdout)
   } finally { await world.close() }
 })
 
@@ -1657,7 +1703,7 @@ test('an update from a Node in another folder asks only the one Codex question (
   const result = await runWith(f, node, [join(nextBuild(), 'scripts', 'setup-agent.mjs'), ...isolatedArgs(f), '--lang', 'en', '--update', '--codex-bin', mock.executable], { input: 'y\n', timeoutMs: 180000, env: { AGENT_BOARD_SETUP_TTY: '1' } })
   const output = checked(result, 'setup --update from another Node')
   assert.match(output, askCodex, output)
-  assert.ok(output.endsWith('Agent Board updated to 99.0.0.\n'), output)
+  assert.ok(output.endsWith("Agent Board updated to 99.0.0.\nUpdated the board's files for Codex.\n"), output)
   assert.equal(readFileSync(config, 'utf8'), before, 'the hook commands stay as written')
 })
 
