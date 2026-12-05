@@ -9,14 +9,17 @@ import type { On } from 'claude-code'
 //
 // The line also gives wall-clock times (Date.now(), which the test kit leaves real under
 // mock.clock) for the build, the first call, the fire and the edges of the silences, so the lines
-// of two test processes running side by side can be laid next to each other. A silence still open
-// at the fire ends with a second line: at the next call, or, if none comes, at the next fixture.
+// of two test processes running side by side can be laid next to each other. The silence open at
+// the fire, and any later one of a second or more, gets a line when a call ends it, or when the
+// next fixture is built with no call since.
 const LIMIT_PROBE_MS = 4500
+// A partner test with its own longer limit runs past the fire, so its later silences count too.
+const LATER_SILENCE_MS = 1000
 let limitProbe: ReturnType<typeof setTimeout> | undefined
 // The running test's title, where the file's `test` hands it over (pane-helpers). A fixture built
 // without it prints no title.
 let limitProbeTitle: string | undefined
-// Says, when the next fixture is built, that no call came after the last fire.
+// Says, when the next fixture is built, that a fired probe's silence has had no call to end it.
 let unended: (() => void) | undefined
 
 export const nameLimitProbe = (title: string | undefined): void => {
@@ -37,8 +40,9 @@ const startLimitProbe = (): ((name: string) => void) => {
   let last: { name: string; at: number; wall: number } | undefined
   // The longest silence that a call has ended, from the build or the call before it.
   let longest: { ms: number; from: number; to: number } | undefined
-  // Set at the fire to the wall time the open silence began, until a call ends it.
-  let silentSince: number | undefined
+  let isFired = false
+  // The silence open at the fire, until a call ends it.
+  let isOpen = false
   limitProbe = setTimeout(() => {
     const now = performance.now()
     const nowWall = Date.now()
@@ -49,9 +53,12 @@ const startLimitProbe = (): ((name: string) => void) => {
     const firstWall = first === undefined ? 'none' : wall(first.wall)
     const longestEnded = longest === undefined ? 'none' : `${Math.round(longest.ms)} ms, ${wall(longest.from)} to ${wall(longest.to)}`
     console.error(`${tag} ${toFirst}, ${calls} calls, ${lastCall}, the ${LIMIT_PROBE_MS} ms timer fired ${late} ms late; built ${wall(builtWall)}, first call ${firstWall}, fired ${wall(nowWall)}; silent since ${wall(since)}; longest silence ended before that: ${longestEnded}`)
-    silentSince = since
+    isFired = true
+    isOpen = true
     unended = () => {
-      if (silentSince !== undefined) console.error(`${tag} no handler call after the fire; the next fixture was built at ${wall(Date.now())}`)
+      const from = last?.wall ?? builtWall
+      const until = Date.now()
+      if (isOpen || until - from >= LATER_SILENCE_MS) console.error(`${tag} no handler call since ${wall(from)}; the next fixture was built at ${wall(until)}`)
     }
   }, LIMIT_PROBE_MS)
   // The test kit's timer may be a plain number with no `unref`, so call it only where it exists.
@@ -60,9 +67,10 @@ const startLimitProbe = (): ((name: string) => void) => {
   return name => {
     const at = performance.now()
     const atWall = Date.now()
-    if (silentSince !== undefined) {
-      console.error(`${tag} silence since ${wall(silentSince)} ended at ${wall(atWall)} (${atWall - silentSince} ms) with ${name}`)
-      silentSince = undefined
+    const from = last?.wall ?? builtWall
+    if (isOpen || (isFired && atWall - from >= LATER_SILENCE_MS)) {
+      console.error(`${tag} silence since ${wall(from)} ended at ${wall(atWall)} (${atWall - from} ms) with ${name}`)
+      isOpen = false
     }
     const gap = at - (last?.at ?? built)
     if (longest === undefined || gap > longest.ms) longest = { ms: gap, from: last?.wall ?? builtWall, to: atWall }
