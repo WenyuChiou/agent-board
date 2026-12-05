@@ -14,7 +14,7 @@ import type { Strings } from './i18n'
 import { ZH_TW } from './i18n'
 import { displayColumns } from './board'
 import { agentLabel } from './strings'
-import { askColor, stepColor, toneColor } from './palette'
+import { askColor, MARK_GLYPH, stepColor, toneColor } from './palette'
 import type { Palette } from './palette'
 import { isLiveAsk, OLDER_SHOWN, PROJECT_SHOWN, questionHead, replyHint } from './view'
 import { receiptMessage, receiptStatus } from './receipt-view'
@@ -738,8 +738,9 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
   const overview = () => {
     const { waiting, active, due, today, queued = 0 } = view.overview
     const counts = [
-      { id: 'waiting', glyph: '●', n: waiting, word: s.countWaiting, hue: palette.waiting },
-      { id: 'others', glyph: '▸', n: active, word: s.countActive, hue: palette.accent },
+      // Waiting and in progress lead with the board's status marks (#2270).
+      { id: 'waiting', glyph: MARK_GLYPH.needs, n: waiting, word: s.countWaiting, hue: palette.markNeeds },
+      { id: 'others', glyph: MARK_GLYPH.working, n: active, word: s.countActive, hue: palette.markWork },
       { id: 'due', glyph: '⚑', n: due, word: s.countDue, hue: palette.soon },
       { id: 'recent', glyph: '✓', n: today, word: s.countToday, hue: palette.done },
     ]
@@ -916,8 +917,8 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
         <Box flexDirection="row" columnGap={2}>
           <Text bold>{s.paneTitle}</Text>
           {([
-            ['waiting', '●', waiting],
-            ['others', '▸', active],
+            ['waiting', MARK_GLYPH.needs, waiting],
+            ['others', MARK_GLYPH.working, active],
             ['due', '⚑', due],
             ['recent', '✓', today],
           ] as const).map(([id, glyph, n]) => (

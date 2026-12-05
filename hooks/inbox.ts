@@ -412,12 +412,13 @@ export const keepInboxFailed = (failed: Readonly<Record<string, string>>, max = 
 // Each count takes all its digits and each gap stops at the next mark, and only a short line is
 // tried: another agent writes the reply, and a long line of marks or digits with no ✓ at the
 // end must not keep the inbox busy.
-const BOARD_COUNTS = /●\s*\d+(?!\d)[^\n▸]*▸\s*\d+(?!\d)[^\n⚑]*⚑\s*\d+(?!\d)[^\n✓]*✓\s*\d+/
+// The marks before the counts are ⚠ and ◐ since #2270; a board shown before then has ● and ▸.
+const BOARD_COUNTS = /[●⚠]\s*\d+(?!\d)[^\n▸◐]*[▸◐]\s*\d+(?!\d)[^\n⚑]*⚑\s*\d+(?!\d)[^\n✓]*✓\s*\d+/
 const COUNTS_MAX = 400
 // What boardText prints below its count line: blank or indented lines, a section or project
 // under its mark, and the line for nothing waiting or nothing open.
 const BOARD_PLAIN = new Set(Object.values(STRINGS).flatMap(s => [s.nothingForYou, s.empty]))
-const isBoardLine = (line: string): boolean => /^(?:\s|[●▸⚑◐] |$)/.test(line) || BOARD_PLAIN.has(line.trim())
+const isBoardLine = (line: string): boolean => /^(?:\s|[●▸⚑◐⚠⊗] |$)/.test(line) || BOARD_PLAIN.has(line.trim())
 const BOARD_LEAD = 40
 const BOARD_ASIDE = 160
 const BOARD_LINK = /https?:\/\/(?:127\.0\.0\.1|localhost):\d{1,5}\/\?t=[\w-]{1,64}/

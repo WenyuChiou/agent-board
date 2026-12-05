@@ -153,13 +153,13 @@ ${rows}`)
   }
   const heads = (out: string, word: string): number => out.split('\n').filter(line => line.trim() === word).length
   const stuck = drawn(`${row('ab770009', 'working', 'At work one', '[~] Write')}${row('ab77000a', 'working', 'Blocked', '[!] Supply the synthetic key')}${row('ab77000b', 'working', 'At work two', '[~] Test')}`)
-  expect(heads(stuck, `● ${s.pgNeeds}`)).toBe(1)
-  expect(heads(stuck, `▸ ${s.sectionActive}`)).toBe(1)
+  expect(heads(stuck, `⊗ ${s.pgNeeds}`)).toBe(1)
+  expect(heads(stuck, `◐ ${s.sectionActive}`)).toBe(1)
   expect(stuck.indexOf('Blocked')).toBeLessThan(stuck.indexOf('At work one'))
   const asking = drawn(`${row('ab77000c', 'working', 'At work one', '[~] Write')}${row('ab77000d', 'working', 'Asking', '[?] Ship it, OK?')}${row('ab77000e', 'working', 'At work two', '[~] Test')}`)
-  expect(heads(asking, `▸ ${s.sectionActive}`)).toBe(1)
+  expect(heads(asking, `◐ ${s.sectionActive}`)).toBe(1)
   const waiting = drawn(`${row('ab77000f', 'waiting', 'Paused one', '[ ] Write')}${row('ab770010', 'waiting', 'Blocked', '[!] Supply the synthetic key')}${row('ab770011', 'waiting', 'Paused two', '[ ] Test')}`)
-  expect(heads(waiting, `● ${s.pgNeeds}`)).toBe(1)
+  expect(heads(waiting, `⊗ ${s.pgNeeds}`)).toBe(1)
   expect(heads(waiting, 'sample-api')).toBe(1)
 })
 
@@ -200,10 +200,10 @@ test('the terminal board paints with the page palette in 24-bit and 256 colours 
   for (const theme of ['dark', 'light'] as const) {
     const palette = theme === 'dark' ? DARK : LIGHT
     const deep = boardScreen(view, [], state, s, { width: 80, isColor: true, depth: 'truecolor', theme })
-    const [r, g, b] = [1, 3, 5].map(i => parseInt(palette.waiting.slice(i, i + 2), 16))
-    expect(deep).toContain(`${ESC}[1;38;2;${r};${g};${b}m● 1 waiting`)
+    const [r, g, b] = [1, 3, 5].map(i => parseInt(palette.markNeeds.slice(i, i + 2), 16))
+    expect(deep).toContain(`${ESC}[1;38;2;${r};${g};${b}m⚠ 1 waiting`)
     const near = boardScreen(view, [], state, s, { width: 80, isColor: true, depth: '256', theme })
-    expect(near).toContain(`${ESC}[1;${sgr(palette.waiting)}m● 1 waiting`)
+    expect(near).toContain(`${ESC}[1;${sgr(palette.markNeeds)}m⚠ 1 waiting`)
     // Secondary text is the palette's muted colour, project names bold in the project colour.
     expect(near).toContain(`${ESC}[${sgr(palette.muted)}m`)
     expect(near).toContain(`${ESC}[1;${sgr(palette.project)}mnotes`)
