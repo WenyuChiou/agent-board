@@ -49,6 +49,7 @@ export const createSettingsAgents = (o: { args: string[]; progress: string; scri
     const extra = binary === undefined ? [] : ['--codex-bin', binary]
     await runCodexLocal([...context, mode, '--agent', agent, ...extra, ...(isApplying ? ['--apply'] : [])], o.progress, o.words(), undefined, {
       output: value => { result = value },
+      inspectTrust: mode === '--codex-doctor',
       // This guard runs inside the installer's lock, after it checks its observed files.
       beforeApply: mode === '--codex-remove' ? plan => protectRemoval(agent, plan) : undefined,
     })

@@ -4073,9 +4073,10 @@ const doctor = async (): Promise<void> => {
     server: async () => {
       const file = [join(runtimeAddressFolder(), addressFileName(board(path))), oldServeFile].find(file => optional(() => lstatSync(file)) !== null)
       if (file === undefined) return { state: 'absent' }
-      if (!isOwnAddressFile(file)) return { state: 'unknown' }
-      const source = process.platform === 'win32' ? (await readPrivateRuntimeFileAsync(file))?.text : read(file)
-      const running = source === undefined ? null : parseRunning(source)
+      const stamp = lstatSync(file)
+      // Doctor only pings loopback and must do so without starting an ownership or ACL probe.
+      if (!stamp.isFile() || stamp.isSymbolicLink() || stamp.nlink !== 1 || stamp.size > 16_384 || (process.getuid !== undefined && stamp.uid !== process.getuid())) return { state: 'unknown' }
+      const running = parseRunning(read(file))
       if (running === null || new URL(running.url).port !== String(running.port)) return { state: 'unknown' }
       const answer = await ping(running, 500)
       if (answer === 'silent') return { state: owner(running.pid) === 'dead' ? 'gone' : 'unknown' }
