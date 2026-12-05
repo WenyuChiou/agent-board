@@ -142,7 +142,7 @@ try {
       }
     }
     if (options.result) writeFileSync(options.result, 'written')
-  }, { waitMs: options.waitMs ?? 2000, staleMs: options.staleMs ?? 0 })
+  }, { waitMs: options.waitMs ?? 2000, staleMs: options.staleMs ?? 0, reclaimGone: options.reclaimGone })
 } catch (error) {
   process.stderr.write(error.message)
   process.exitCode = 1
@@ -273,6 +273,92 @@ test('reclaimGone takes back at once only a young lock whose complete record nam
   assert.equal(existsSync(lock), false)
 }))
 
+// A complete record of a process that has exited, dated now, so it is young under the default stale bound.
+const goneRecord = () => JSON.stringify({ version: 1, pid: exitedPid(), started: Date.now(), token: 'c'.repeat(32) })
+
+// The record of a live owner that took the path after the earlier owner left it.
+const successorRecord = () => JSON.stringify({ version: 1, pid: process.pid, started: Math.round(performance.timeOrigin), token: 'd'.repeat(32) })
+
+// Replaces process.kill so that the first probe made while the recovery gate exists runs `during` and then answers
+// with `code`. That is the only way to fix the order of events inside the gate. Returns the function that restores it.
+const probeInGate = (lock, during, code) => {
+  const original = process.kill
+  let isDone = false
+  process.kill = (pid, signal) => {
+    if (!isDone && existsSync(`${lock}.recover`)) {
+      isDone = true
+      during()
+      throw Object.assign(new Error(code), { code })
+    }
+    return original.call(process, pid, signal)
+  }
+  return () => { process.kill = original }
+}
+
+test('reclaimGone keeps a young lock whose record is cut short or whose process cannot be signalled (#2251)', async () => fixture(async ({ lock }) => {
+  const whole = goneRecord()
+  const torn = whole.slice(0, Math.floor(whole.length / 2))
+  writeFileSync(lock, torn)
+  aged(lock, 6000)
+  assert.throws(() => withLocalLock(lock, () => assert.fail('mutation ran'), { waitMs: 50, staleMs: 30000, reclaimGone: true }), /LOCK_BUSY/)
+  assert.equal(readFileSync(lock, 'utf8'), torn)
+  assert.equal(existsSync(`${lock}.recover`), false)
+  // The probe answers EPERM for a pid that exists but belongs to someone else: that is a process that runs.
+  writeFileSync(lock, whole)
+  aged(lock, 1000)
+  const original = process.kill
+  process.kill = () => { throw Object.assign(new Error('EPERM'), { code: 'EPERM' }) }
+  try {
+    assert.throws(() => withLocalLock(lock, () => assert.fail('mutation ran'), { waitMs: 50, staleMs: 30000, reclaimGone: true }), /LOCK_BUSY/)
+  } finally {
+    process.kill = original
+  }
+  assert.equal(readFileSync(lock, 'utf8'), whole)
+  assert.equal(existsSync(`${lock}.recover`), false)
+}))
+
+test('reclaimGone keeps a lock that was released and taken again while its earlier owner was probed (#2251)', async () => fixture(async ({ lock }) => {
+  writeFileSync(lock, goneRecord())
+  aged(lock, 1000)
+  const successor = successorRecord()
+  const restore = probeInGate(lock, () => { unlinkSync(lock); writeFileSync(lock, successor) }, 'ESRCH')
+  try {
+    assert.throws(() => withLocalLock(lock, () => assert.fail('mutation ran'), { waitMs: 50, staleMs: 30000, reclaimGone: true }), /LOCK_BUSY/)
+  } finally {
+    restore()
+  }
+  assert.equal(readFileSync(lock, 'utf8'), successor)
+  assert.equal(existsSync(`${lock}.recover`), false)
+}))
+
+test('reclaimGone takes a lock path that was freed while its earlier owner was probed (#2251)', async () => fixture(async ({ lock }) => {
+  writeFileSync(lock, goneRecord())
+  aged(lock, 1000)
+  const restore = probeInGate(lock, () => unlinkSync(lock), 'ESRCH')
+  let calls = 0
+  try {
+    withLocalLock(lock, () => { calls += 1 }, { waitMs: 50, staleMs: 30000, reclaimGone: true })
+  } finally {
+    restore()
+  }
+  assert.equal(calls, 1)
+  assert.equal(existsSync(lock), false)
+  assert.equal(existsSync(`${lock}.recover`), false)
+}))
+
+test('an old lock released and taken again while its owner was probed is kept (#2251)', async () => fixture(async ({ lock }) => {
+  deadLock(lock)
+  const successor = successorRecord()
+  const restore = probeInGate(lock, () => { unlinkSync(lock); writeFileSync(lock, successor) }, 'ESRCH')
+  try {
+    assert.throws(() => withLocalLock(lock, () => assert.fail('mutation ran'), { waitMs: 50, staleMs: 0 }), /LOCK_BUSY/)
+  } finally {
+    restore()
+  }
+  assert.equal(readFileSync(lock, 'utf8'), successor)
+  assert.equal(existsSync(`${lock}.recover`), false)
+}))
+
 test('a stale lock whose pid is reused by a live process is recovered after the stale bound (#1089)', async () => fixture(async ({ root, lock }) => {
   const ready = join(root, 'unrelated-ready')
   const unrelated = spawn(process.execPath, ['-e', 'const fs = require("node:fs"); fs.writeFileSync(process.argv[1], String(process.pid)); setInterval(() => {}, 10000)', ready], { windowsHide: true, stdio: 'ignore' })
@@ -309,15 +395,15 @@ test('a stale lock whose pid is reused by a live process is recovered after the 
   }
 }))
 
-const twoReclaimers = async ({ root, lock, start }) => {
+const twoReclaimers = async ({ root, lock, start }, extra = {}) => {
   const reached = join(root, 'reached'), release = join(root, 'release')
   const recoverReached = join(root, 'recover-reached'), recoverRelease = join(root, 'recover-release')
-  const first = start({ lock, reached, release, recoverReached, recoverRelease, waitMs: 500 })
+  const first = start({ lock, reached, release, recoverReached, recoverRelease, waitMs: 500, ...extra })
   await until(() => existsSync(recoverReached))
   // The first reclaimer has observed the old owner and pauses before deletion.
   // The second sees that same dead owner while the exclusive recovery gate stays held.
   const busyObserved = join(root, 'busy-observed')
-  const second = start({ lock, reached, release, busyObserved, waitMs: 500 })
+  const second = start({ lock, reached, release, busyObserved, waitMs: 500, ...extra })
   await until(() => existsSync(busyObserved))
   writeFileSync(recoverRelease, '')
   await until(() => existsSync(reached))
@@ -342,6 +428,25 @@ test('two simultaneous reclaimers cannot replace the successor of a dead native 
 test('two simultaneous reclaimers cannot replace the successor of an unreadable lock (#2134)', async () => fixture(async context => {
   nulLock(context.lock)
   await twoReclaimers(context)
+}))
+
+test('two simultaneous reclaimers cannot replace the successor of a young lock whose owner has exited (#2251)', async () => fixture(async context => {
+  writeFileSync(context.lock, goneRecord())
+  await twoReclaimers(context, { reclaimGone: true, staleMs: 30000 })
+}))
+
+test('an abandoned recovery gate also blocks reclaimGone until it is removed (#2251)', async () => fixture(async ({ lock }) => {
+  const record = goneRecord()
+  writeFileSync(lock, record)
+  writeFileSync(`${lock}.recover`, 'abandoned')
+  assert.throws(() => withLocalLock(lock, () => assert.fail('mutation ran'), { waitMs: 0, staleMs: 30000, reclaimGone: true }), /LOCK_BUSY/)
+  assert.equal(readFileSync(lock, 'utf8'), record)
+  assert.equal(readFileSync(`${lock}.recover`, 'utf8'), 'abandoned')
+  unlinkSync(`${lock}.recover`)
+  let called = false
+  withLocalLock(lock, () => { called = true }, { waitMs: 100, staleMs: 30000, reclaimGone: true })
+  assert.equal(called, true)
+  assert.equal(existsSync(lock), false)
 }))
 
 test('an abandoned recovery gate is kept and blocks recovery of a dead or an unreadable lock until it is removed', async () => fixture(async ({ lock }) => {
@@ -451,6 +556,19 @@ test('an unreadable lock replaced before recovery takes its gate is judged again
     assert.match(skipped.stderr, /LOCK_BUSY/)
     assert.equal(readFileSync(lock, 'utf8'), swapAtGate)
     assert.equal(existsSync(`${lock}.recover`), false)
+  }
+}))
+
+test('a young lock of an exited process replaced before recovery takes its gate is judged again and kept (#2251)', async () => fixture(async ({ lock, start }) => {
+  const live = JSON.stringify({ version: 1, pid: process.pid, token: 'c'.repeat(32) })
+  for (const swapAtGate of [live, '']) {
+    writeFileSync(lock, goneRecord())
+    const skipped = await start({ lock, swapAtGate, waitMs: 100, staleMs: 30000, reclaimGone: true }).done
+    assert.equal(skipped.code, 1)
+    assert.match(skipped.stderr, /LOCK_BUSY/)
+    assert.equal(readFileSync(lock, 'utf8'), swapAtGate)
+    assert.equal(existsSync(`${lock}.recover`), false)
+    unlinkSync(lock)
   }
 }))
 
