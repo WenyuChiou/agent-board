@@ -76,28 +76,33 @@ export const prepare = (file, args, { beforeYes, tools = [], ...options } = {}) 
   }
   return [file, args, built]
 }
-// The system's own folders, the only ones the board's helpers are looked for in (#2214): the browsers, the opener, the
+// The system's own folders, where the board's helpers are looked for first (#2214): the browsers, the opener, the
 // clipboard tools and mv. A board opened from a project runs with that project's PATH, whose node_modules/.bin may hold a
 // program by any of those names. A test hands its stand-ins' folder in before the board's script runs.
 const SYSTEM_FOLDERS = ['/usr/bin', '/bin', '/usr/local/bin', '/snap/bin', '/run/current-system/sw/bin']
 const inFolders = (name, folders, refused) => folders.map(folder => join(folder, name)).find(file => {
   try { return statSync(file).isFile() && (accessSync(file, constants.X_OK), true) && !refused(file) } catch { return false }
 })
-// A helper by its full path in the system's folders, or undefined when none is there; never a PATH lookup. Unlike
-// findProgram's, the path is not link-resolved: a snap's /snap/bin/chromium and busybox's /bin/mv are links to one program
-// that reads the name it was started by.
-export const systemProgram = name => inFolders(name, globalThis.AGENT_BOARD_SYSTEM_FOLDERS ?? SYSTEM_FOLDERS, isRefused)
+// PATH's folders a helper may come from: absolute, and not the project's (the folder the person started in or one above it,
+// up to home), compared by real path. POSIX reads the exact `PATH` key: a `Path` beside it is another variable there.
+const keptPath = value => String(value ?? '').split(delimiter).filter(entry => {
+  if (!isAbsolute(entry)) return false
+  const folders = projectFolders(), real = realOf(entry)
+  return !folders.some(folder => isInside(real, folder))
+})
+// A helper by its full path: first in the system's folders, then in the kept folders of PATH (Linuxbrew, /opt, a Nix
+// profile), never in a project's, or undefined when none has it. Unlike findProgram's, the path is not link-resolved: a
+// snap's /snap/bin/chromium and busybox's /bin/mv are links to one program that reads the name it was started by.
+export const systemProgram = name => inFolders(name, [...(globalThis.AGENT_BOARD_SYSTEM_FOLDERS ?? SYSTEM_FOLDERS), ...keptPath(process.env.PATH)], isRefused)
 
-// The PATH a helper gets: the one the board has, less each relative folder and each folder a project could put a program in,
-// so a program the helper starts by name (xdg-open starts the desktop's own tools) is not the project's either. Windows
-// helpers are PowerShell by its System32 path, which starts each program by its full path: their PATH stays.
+// The PATH a helper gets: the kept folders of the board's PATH, so a program the helper starts by name (xdg-open starts the
+// desktop's own tools) is not the project's either; the system's own folders when none is kept, since an empty PATH reads
+// as the current folder. Windows helpers are PowerShell by its System32 path, which starts each program by its full path:
+// their PATH stays.
 const helperEnv = env => {
   if (process.platform === 'win32') return env
-  const key = Object.keys(env).find(name => name.toLowerCase() === 'path')
-  if (key === undefined) return env
-  const folders = projectFolders()
-  const kept = String(env[key]).split(delimiter).filter(entry => isAbsolute(entry) && !folders.some(folder => isInside(realOf(entry), folder)))
-  return { ...env, [key]: kept.join(delimiter) }
+  const kept = keptPath(env.PATH)
+  return { ...env, PATH: (kept.length > 0 ? kept : ['/usr/bin', '/bin']).join(delimiter) }
 }
 // A board helper: a program by its full path (systemProgram's, System32's or a browser's install path), at any time, since
 // the board copies, opens and sets files aside without a yes, in the folder and with the options the board gives, and the PATH

@@ -5168,6 +5168,47 @@ test("a board opened from a project never copies with the project's clipboard to
   }
 })
 
+test("a helper gets the exact PATH key less the project's folders, and the system's folders when nothing is left, never an empty PATH (#2214)", { skip: process.platform !== 'linux' }, async () => {
+  const board = serveIn()
+  const urls = []
+  const helpers = projectHelpers(['xdg-open'])
+  try {
+    helpers.fake('xdg-open', `echo "xdg-open $PATH" >> '${helpers.systemLog}'\nexit 1`)
+    // A `Path` key comes before `PATH`; on Linux it is another variable, and PATH names only the project's folder.
+    const { PATH: _path, ...rest } = board.env
+    const env = { Path: helpers.path, ...rest, HOME: helpers.root, PATH: helpers.projectBin, AGENT_BOARD_TEST_PID: '', NODE_OPTIONS: `--require ${helpers.systemFolders}` }
+    const result = spawnSync(process.execPath, [board.script, '--keys', 'o'], { cwd: helpers.project, encoding: 'utf8', timeout: 20000, windowsHide: true, env })
+    const url = board.urlOf(result.stdout) ?? (() => {
+      try { return JSON.parse(readFileSync(board.served, 'utf8')).url } catch { return null }
+    })()
+    if (url) urls.push(url)
+    assert.equal(result.status, 0, result.stderr)
+    assert.deepEqual(helpers.projectRan(), [], 'no helper from the project folder was started')
+    assert.deepEqual(helpers.systemRan(), [`xdg-open ${['/usr/bin', '/bin'].join(delimiter)}`], `${result.stdout} ${result.stderr}`)
+  } finally {
+    await board.end(urls)
+    rmSync(helpers.root, { recursive: true, force: true })
+  }
+})
+
+test("a clipboard tool installed outside the system's folders is found on PATH, past the project's own (#2214)", { skip: process.platform !== 'linux' }, () => {
+  const helpers = projectHelpers(['wl-copy', 'xclip', 'xsel'])
+  try {
+    // Linuxbrew, /opt or a Nix profile: an absolute folder on PATH that is not the project's.
+    const elsewhere = join(helpers.root, 'opt', 'bin')
+    mkdirSync(elsewhere, { recursive: true })
+    const copied = join(helpers.root, 'copied.txt')
+    writeFileSync(join(elsewhere, 'wl-copy'), `#!/bin/sh\ncat > '${copied}'\n`)
+    chmodSync(join(elsewhere, 'wl-copy'), 0o755)
+    const ran = chatRun(['--keys', 'y'], { file: () => HAND_FILE, cwd: helpers.project, env: { HOME: helpers.root, PATH: `${helpers.projectBin}${delimiter}${elsewhere}${delimiter}${process.env.PATH}` }, preload: `require(${JSON.stringify(helpers.systemFolders)})\n` })
+    assert.equal(ran.status, 0, ran.stderr)
+    assert.deepEqual(helpers.projectRan(), [], 'no clipboard tool from the project folder was started')
+    assert.ok(existsSync(copied) && readFileSync(copied, 'utf8').length > 0, `the clipboard tool on PATH got the answer: ${ran.stdout}`)
+  } finally {
+    rmSync(helpers.root, { recursive: true, force: true })
+  }
+})
+
 test("a torn ledger is set aside by the system's mv, never the project's (#2214)", { skip: process.platform !== 'linux' }, () => {
   const helpers = projectHelpers(['mv'])
   try {
