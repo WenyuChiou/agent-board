@@ -94,6 +94,8 @@ test('the pane counts a queued answer as handled and queued, as the page, --stat
   for (const empty of [undefined, { connections: [], mailboxes: [], messages: [] }]) {
     const current = withQueuedAnswers(before, [], EN, empty)
     assert.equal(current.overview.waiting, 2)
+    // The same two questions, unchanged: no store, or no message from the board, moves nothing.
+    assert.deepEqual(current.waiting, before.waiting)
     assert.deepEqual(current.older, [])
   }
 })
