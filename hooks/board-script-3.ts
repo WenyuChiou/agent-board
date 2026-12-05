@@ -6656,7 +6656,7 @@ export const LINES = [
 "  };",
 "  return {",
 "    ...list,",
-"    asks: list.asks.filter(keep),",
+"    asks: list.asks,",
 "    reminder: list.reminder.filter(keep),",
 "    older: list.older.filter(keep),",
 "    idle: list.idle.filter(keep),",

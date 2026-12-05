@@ -1114,7 +1114,9 @@ export const pageListModel = (model: ServeModel) => {
   }
   return {
     ...list,
-    asks: list.asks.filter(keep),
+    // Every question stays: the terminal board reads its answer routes from these asks (board-cli.ts updateRoutes),
+    // and the page keeps a card's choice drafts by them, folded shelf or not.
+    asks: list.asks,
     reminder: list.reminder.filter(keep),
     older: list.older.filter(keep),
     idle: list.idle.filter(keep),
