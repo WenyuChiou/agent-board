@@ -341,7 +341,7 @@ const steps = [
       assert.ok(actor.received[0]?.text === instruction, 'The new turn got the instruction')
     } finally { await connector.close() }
   }),
-  check(7, 'a 92-NUL lock shows the banner and doctor --fix clears it', async ({ world, board, server }) => {
+  check(7, 'a 92-NUL lock shows the banner and doctor --fix clears it', async ({ world, board, server, shape, start }) => {
     const lock = world.path + '.agent-board-lock'
     const gate = lock + '.recover'
     const task = 'Verify board repair'
@@ -359,7 +359,14 @@ const steps = [
       await server.press(task, ZH_TW.serveTickNext(step))
       assert.equal(world.read('progress.md'), progress, 'The stuck lock blocked the board write')
       const hasBanner = (await server.page()).includes(ZH_TW.sharedLockBanner)
-      const fixed = await command(world, ['doctor', '--fix', '--json', ...board.viewArgs])
+      // The stand-in browser rewrote the installed board script (tests/kit/open-count.mjs), so doctor would read
+      // the setup records as changed (#2303). Where setup wrote this release's script, doctor reads those bytes;
+      // a 0.25.1 setup home keeps the stand-in, since its own script is 0.25.1's. The stand-in comes back after.
+      const standing = readFileSync(world.script)
+      const isCurrent = start === 'fresh' || shape === 'plugin'
+      if (isCurrent) writeFileSync(world.script, board.owned)
+      let fixed
+      try { fixed = await command(world, ['doctor', '--fix', '--json', ...board.viewArgs]) } finally { writeFileSync(world.script, standing) }
       const repair = JSON.parse(fixed.stdout)
       const failures = []
       if (!hasBanner) failures.push('no stuck-lock banner')
@@ -369,7 +376,11 @@ const steps = [
         await server.press(task, ZH_TW.serveTickNext(step))
         if (!world.read('progress.md').includes('- [x] ' + step)) failures.push('board write did not persist after repair')
       }
-      if (fixed.status !== 0) failures.push('doctor --fix exit ' + fixed.status + ' (' + repair.checks?.filter(one => one.status === 'finding' || one.status === 'unavailable').map(one => one.code + (one.agent ? ':' + one.agent : '')).join(' ') + ')')
+      // A 0.25.1 home holds 0.25.1's Cursor files until step 8 updates them, and no scratch home approves Codex or
+      // Hermes hooks, so those findings are true there; a fresh home has none.
+      const expected = start === 'fresh' ? [] : shape === 'setup' ? ['SETUP_INCOMPLETE:cursor'] : ['HOOKS_UNTRUSTED:codex', 'HOOKS_UNTRUSTED:hermes', 'SETUP_INCOMPLETE:cursor']
+      const found = (repair.checks ?? []).filter(one => one.status === 'finding' || one.status === 'unavailable').map(one => one.code + (one.agent ? ':' + one.agent : '')).sort()
+      if (found.join(' ') !== expected.join(' ') || fixed.status !== (expected.length ? 1 : 0)) failures.push('doctor --fix exit ' + fixed.status + ' (' + found.join(' ') + '), expected (' + expected.join(' ') + ')')
       assert.ok(!failures.length, failures.join(', '))
     } finally {
       for (const file of [lock, gate]) rmSync(file, { force: true })
@@ -441,8 +452,6 @@ const waiting = new Set()
 // Remove each entry when its missing behavior lands. Every TODO runs the same checks.
 const pending = {
   4: { todo: 'waits for #2143 (list latency and on-demand notes, PR #2202) and #2291 (200 KB list)', symptom: /first API bytes|first API ms|list line characters|full notes|item open/ },
-  // doctor --fix clears the lock in all four; it exits 1 only on setup findings (#2303).
-  7: { todo: 'waits for #2303 (doctor reads Cursor as not set up right after setup)', symptom: /^doctor --fix exit 1 \((SETUP_INCOMPLETE:cursor|HOOKS_UNTRUSTED:(codex|hermes))( (SETUP_INCOMPLETE:cursor|HOOKS_UNTRUSTED:(codex|hermes)))*\)$/ },
   9: { shape: 'plugin', todo: 'waits for #2146 (plugin removal closes the owned window)', symptom: /^the owned page server is still running$/ },
 }
 
