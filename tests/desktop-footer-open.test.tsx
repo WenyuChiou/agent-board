@@ -1,3 +1,4 @@
+import type { On } from 'claude-code'
 import { EN, FILE, JOBS, LIVE_SCRIPT, engineBeneath, expect, installedBoard, outside, test, type Engine, type World } from './pane-helpers'
 
 // The desktop app's footer status line is plain text and cannot be pressed, so the Code tab draws one button
@@ -12,10 +13,20 @@ const codeTab = (more: Partial<World> = {}): World => ({
 
 const begin = ($: Engine) => $.session.start({ cwd: '/work/demo', surface: 'desktop', isInteractive: true })
 
+// The app's own row above the input box, which stands wherever the plugin draws nothing.
+const appRow = (on: On): void => {
+  on('ui.render', { component: 'AbovePrompt' }, ($, e) => {
+    const { Text } = $.ui.resolve(e)
+    return <Text>the app's own row</Text>
+  })
+}
+
 test('one press on the Code tab opens the pane while the footer status shows', async ($, on) => {
-  const world = codeTab()
+  // Closed by hand, so the pane is not opened at the start and the footer line is what the person sees.
+  const world = codeTab({ store: { autoConnectOff: true, closedByPerson: true, lang: 'en' } })
   const clock = engineBeneath(on, world)
   const seen = outside(on, world)
+  appRow(on)
   await begin($)
   await clock.advance(10)
   expect(seen.status.at(-1)).toContain(EN.statusBoardPage)
@@ -33,19 +44,21 @@ test('one press on the Code tab opens the board page when no pane can be placed,
   const world = codeTab({ paneReason: 'no attached surface places panes (desktop)', liveOutput: `${EN.serveAt(url)}\n` })
   const clock = engineBeneath(on, world)
   outside(on, world)
+  appRow(on)
   await begin($)
   await clock.advance(10)
   const ui = await $.ui.mount(ABOVE)
   await ui.press({ key: KEY })
   expect(world.ran?.filter(argv => argv.includes('--serve')).length).toBe(1)
-  expect(world.debugLog?.some(entry => entry.to === undefined && entry.text.includes(url))).toBe(true)
+  expect(world.debugLog?.some(entry => entry.to === 'transcript' && entry.text.includes(url))).toBe(true)
   await ui.unmount()
 })
 
 test('the open-board button is drawn only for the Code tab, and not over a survey', async ($, on) => {
-  const world = codeTab()
+  const world = codeTab({ store: { autoConnectOff: true, closedByPerson: true, lang: 'en' } })
   const clock = engineBeneath(on, world)
   outside(on, world)
+  appRow(on)
   await begin($)
   await clock.advance(10)
   for (const one of [{ ...ABOVE, surface: 'terminal' }, { ...ABOVE, props: { hasSurvey: true } }] as const) {
