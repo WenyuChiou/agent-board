@@ -1083,21 +1083,31 @@ const main = () => {
     const isBoardGoing = now.filter(plan => !plan.conflicts.length).flatMap(plan => plan.changes).some(change => change.action === 'remove' && change.file.endsWith('agent-board.mjs'))
     const launcher = command ? command.replace(/\s+(?:setup|remove)\s*$/, '') : 'npx @wenyuchiou/agent-board'
     if (isBoardGoing) {
-      const boardScript = first.script ?? join(first.data, 'agent-board.mjs')
-      // A script another account owns is not run with this account's rights (a root or administrator `remove --home` for
-      // someone else's setup): its board counts as not stopped, so nothing is removed. Without an account id to compare
-      // (Windows), only a script inside this account's own home is run.
-      let isOwnScript = false
-      if (typeof process.getuid === 'function') {
-        try { isOwnScript = statSync(boardScript).uid === process.getuid() } catch {}
-      } else {
-        // Both by their real paths, so a link or junction inside the home cannot lead the check outside it.
+      // The script is run only when no other account could have put it there or swap it before it runs (a root or
+      // administrator `remove --home` for someone else's setup); otherwise its board counts as not stopped and nothing is
+      // removed. Its real path is checked and run, so a link cannot lead elsewhere.
+      let trusted
+      try { trusted = realpathSync.native(first.script ?? join(first.data, 'agent-board.mjs')) } catch {}
+      if (trusted !== undefined && typeof process.getuid === 'function') {
+        // POSIX: the script and every folder above it belong to this account or root, and none of those folders lets
+        // another account rename an entry (writable by others without the sticky bit, or by a group that is not ours).
+        const me = process.getuid()
         try {
-          const inside = relative(realpathSync.native(homedir()), realpathSync.native(boardScript))
-          isOwnScript = inside !== '' && inside.split(sep)[0] !== '..' && !isAbsolute(inside)
-        } catch {}
+          for (let at = trusted; ; at = dirname(at)) {
+            const stat = statSync(at)
+            if (stat.uid !== me && stat.uid !== 0) throw new Error('owner')
+            if (at === trusted ? stat.uid !== me : (stat.mode & 0o1000) === 0 && ((stat.mode & 0o002) !== 0 || ((stat.mode & 0o020) !== 0 && stat.gid !== process.getgid()))) throw new Error('writable')
+            if (dirname(at) === at) break
+          }
+        } catch { trusted = undefined }
+      } else if (trusted !== undefined) {
+        // Without an account id to compare (Windows), only a script inside this account's own home, by real paths.
+        try {
+          const inside = relative(realpathSync.native(homedir()), trusted)
+          if (inside === '' || inside.split(sep)[0] === '..' || isAbsolute(inside)) trusted = undefined
+        } catch { trusted = undefined }
       }
-      const stop = isOwnScript ? startOwn(boardScript, [...boardStep(first, undefined, []).argv, 'stop'], { encoding: 'utf8', windowsHide: true }) : undefined
+      const stop = trusted !== undefined ? startOwn(trusted, [...boardStep(first, undefined, []).argv, 'stop'], { encoding: 'utf8', windowsHide: true }) : undefined
       // A board left running keeps its script, so the stop command named here can still run it.
       if (!stop || stop.error || stop.status !== 0) {
         process.exitCode = 1
