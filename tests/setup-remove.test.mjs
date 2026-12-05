@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chownSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, test } from 'node:test'
@@ -512,6 +512,23 @@ describe('setup --remove', { concurrency: 4 }, () => {
     // The stop command it names still runs: the board script it needs is kept.
     for (const file of setupFiles(home)) assert.ok(existsSync(file), file)
     assert.deepEqual(read(), before)
+  }))
+
+  // Only as root can the test give the board script to another account; CI runs as a plain account and skips it.
+  const isRoot = typeof process.getuid === 'function' && process.getuid() === 0
+  test('terminal remove does not run a board script another account owns, and removes nothing', { skip: !isRoot && 'needs root to give the script to another account' }, () => removeHome('setup-remove-2146-owner-', async ({ home }) => {
+    const script = join(home, '.agent-board', 'agent-board.mjs')
+    const marker = join(home, 'ran.txt')
+    const preload = join(home, 'mark-run.cjs')
+    writeFileSync(preload, "const a = process.argv; if ((a[1] || '').endsWith('agent-board.mjs') && a.includes('stop')) { require('node:fs').writeFileSync(process.env.RAN_MARKER, 'ran'); process.exit(0) }\n")
+    chownSync(script, 65534, 65534)
+    const env = { ...makeEnv(home), ...TTY, RAN_MARKER: marker, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
+    const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env, input: 'y\n' })
+    assert.equal(result.status, 1, result.stderr + result.stdout)
+    assert.ok(!existsSync(marker), `the board script of another account did not run\n${result.stdout}`)
+    const [, after] = splitAt(result.stdout)
+    assert.match(after.join('\n'), /could not be stopped, so nothing was removed/, result.stdout)
+    for (const file of setupFiles(home)) assert.ok(existsSync(file), file)
   }))
 
   test('terminal remove leaves the board running when another agent stays', () => removeHome('setup-remove-2146-one-', async ({ home }) => {
