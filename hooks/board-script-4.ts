@@ -6524,7 +6524,7 @@ export const LINES = [
 "var withQuestionFilesLock = (action) => {",
 "  const lockFile = questionFilesLockPath(path);",
 "  try {",
-"    withLocalLock(lockFile, action, { staleMs: 0 });",
+"    withLocalLock(lockFile, action, { reclaimGone: true });",
 "  } catch (error) {",
 "    if (error === STALE_READ || error instanceof BoardFileError)",
 "      throw error;",

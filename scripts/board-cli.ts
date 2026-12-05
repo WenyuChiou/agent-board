@@ -589,9 +589,9 @@ let questionProofCache: { files: { kind: keyof QuestionProofs; hash: string }[];
 const withQuestionFilesLock = (action: () => void): void => {
   const lockFile = questionFilesLockPath(path)
   try {
-    // staleMs 0: a lock whose owner is gone is taken back at once, not after 30 s. A page killed while it held this
-    // lock otherwise left its restart writing no capture for that long (#2251). A live owner still keeps it.
-    withLocalLock(lockFile, action, { staleMs: 0 })
+    // A page killed while it held this lock left its restart writing no capture for 30 s (#2251). A lock whose
+    // complete record names a process that no longer exists is taken back at once; any other keeps the 30 s rule.
+    withLocalLock(lockFile, action, { reclaimGone: true })
   } catch (error) {
     if (error === STALE_READ || error instanceof BoardFileError) throw error
     const isLockBusy = error instanceof Error && error.message === 'LOCK_BUSY'
