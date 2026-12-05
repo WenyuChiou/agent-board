@@ -1,4 +1,5 @@
 import { hookRecoverySource } from './hook-recovery.ts'
+import { EN } from './strings-en.ts'
 
 // Milliseconds internally; Gemini stores milliseconds, the other command hosts seconds.
 // Keep the existing per-event host floors until the host descriptors own this table.
@@ -29,9 +30,11 @@ export type GrokHoldCode = typeof GROK_HOLD_CODES[number]
 export const HOOK_WORKER_GRACE = 500
 // A worker that starts after its host's stop line still reads its input this long, then queues it.
 export const HOOK_LATE_INPUT_GRACE = 500
+// Keep the trusted Codex definition fixed while the app's wait policy evolves.
+export const CODEX_STOP_STATUS = EN.codexStopStatus
 export const HOOK_TIMEOUTS: Record<string, { timeout: number; events?: Record<string, number> }> = {
   // The plan hooks fire only on a plan update and take ~240 ms warm, but a cold Windows start can pass 3 s and would drop that update.
-  codex: { timeout: 3000, events: { Stop: 10000, UserPromptSubmit: 10000, PostToolUse: 10000 } },
+  codex: { timeout: 3000, events: { Stop: 610000, UserPromptSubmit: 10000, PostToolUse: 10000 } },
   cursor: { timeout: 3000 },
   gemini: { timeout: 5000, events: { AfterTool: 10000 } },
   // StopHold (#1404) keeps a turn that ended on a question open until the person answers: hours, and Grok honours it (live, 3600 s).

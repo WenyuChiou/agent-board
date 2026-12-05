@@ -19,7 +19,7 @@ import type { BoardAction, PendingTurn } from '../hooks/board'
 import type { Strings } from '../hooks/i18n'
 import { agentLabel } from '../hooks/strings'
 import type { ReceiverRoutes } from '../hooks/messaging'
-import { SURFACE_IDS, address, agentOf, isRecordedRoute } from '../hooks/messaging'
+import { SURFACE_IDS, address, agentOf, isHostTurn, isRecordedRoute } from '../hooks/messaging'
 import type { SendDecision } from '../hooks/messaging'
 import { RECEIVER_ROUTES } from '../hooks/receiver-routes'
 import { cardSendKey, handledOnly, isSame, lanAddress, localHosts, pagePolicy, replyText, requestProblem, routeText, sendKey, sendPlan, serveAction, serveModel, servePage, sessionState, worktreeRepoName } from '../hooks/serve'
@@ -27,6 +27,7 @@ import type { AgentTarget, View } from '../hooks/view'
 import { RELEASED } from '../hooks/released'
 import { checkLiveResumeRecord, isFolder, runSendPlan } from './background-resume'
 import { createMessaging, readTurnLog } from './board-messaging'
+import type { DrawnCodexQuestion } from './codex-app-wait'
 import { messageStatus, nextStatusDeadline } from '../hooks/message-status'
 import { watchBoard } from './board-watch'
 import { IDLE_RETRY_MS, idleStep } from './board-idle'
@@ -404,6 +405,7 @@ export const startServer = (o: ServeOptions): void => {
         turnsOfSession: (agent, session) => readTurnLog(o.messagesDirectory, agent, session),
         // Read only when the board sends an answer to a question (#1843, B3.2).
         reportedAt: (agent, session) => Math.max(-1, ...(o.reports?.() ?? []).filter(one => one.agent === agent && one.session === session).map(one => one.updated)),
+        codexWaitChanged: () => syncCodexWait(),
       })
     }
     // The code (EACCES, EPERM) goes along, so the person gets advice that fits the cause.
@@ -436,6 +438,14 @@ export const startServer = (o: ServeOptions): void => {
       wakeTimer = null
       for (const one of [...waiters]) one.wake()
     }, BOARD_WAKE_MS)
+  }
+  let codexWaitTimer: ReturnType<typeof setTimeout> | undefined
+  const syncCodexWait = (): void => {
+    clearTimeout(codexWaitTimer)
+    wakeAll()
+    const at = messaging.codexWait.next()
+    if (!Number.isFinite(at)) return
+    codexWaitTimer = setTimeout(() => { messaging.codexWait.tick(Date.now()); syncCodexWait() }, Math.max(1, at - Date.now()))
   }
   // An agy TUI turn-end hold changes its card's line with no write (#2045): the pages that wait on the board are woken when a
   // hold starts or ends, and when its looks stop, once HOLD_ALIVE_MS has passed since the last one. One timer per live hold.
@@ -777,6 +787,7 @@ export const startServer = (o: ServeOptions): void => {
   const closeNonServer = (): void => {
     // A lock a scanner holds for a moment must not stop the page from closing; the next start recovers the pid once this process is gone.
     try { messaging.close() } catch {}
+    clearTimeout(codexWaitTimer)
     closeLan()
   }
 
@@ -1066,6 +1077,7 @@ export const startServer = (o: ServeOptions): void => {
           dropPageSecrets(id)
         } else {
           pages.set(id, { seq: mine, at: now, visible: req.headers['x-board-visible'] !== '0' })
+          messaging.codexWait.page(id, req.headers['x-board-visible'] !== '0', undefined, now)
           // A newer page: an older one waiting on the board hears now that it was replaced.
           if (mine > activeMaxSeq) { activeMaxSeq = mine; wakeAll() }
           // Any secret bound to an older page is retired once a newer page asks for the board (#1378).
@@ -1140,7 +1152,7 @@ export const startServer = (o: ServeOptions): void => {
             if (!isLan) refreshApprovalFiles(now)
             const refusal = !isLan ? formatRefusal(rawRefusal, lastPassedAskAt, o.s) : undefined
             const approvalsShown = approvalsPayload([...approvals.values()].map(one => one.item), view, isLan, !isLan && secretOf(req.headers, now) !== '', o.s, { isLockdown: isApprovalOff, isOff: !isLan && isUserOff, refusal })
-            const payload = { model: serveModel(view, o.pending(false), o.s, sending, isLan, isLan ? handledOnly(state) : state, o.allowResume, group, o.routes), replies: [...replies.values()], messaging: isLan ? undefined : state, barStyle: o.barStyle?.() ?? 'ink', lang: o.language?.() ?? 'auto', now, ...(approvalsShown === undefined ? {} : { approvals: approvalsShown }), ...(!isLan && front !== null && now < front.until ? { front: front.mark } : {}) }
+            const payload = { model: serveModel(view, o.pending(false), o.s, sending, isLan, isLan ? handledOnly(state) : { ...state, codexWaits: messaging.codexWait.offers() }, o.allowResume, group, o.routes), replies: [...replies.values()], messaging: isLan ? undefined : state, barStyle: o.barStyle?.() ?? 'ink', lang: o.language?.() ?? 'auto', now, ...(approvalsShown === undefined ? {} : { approvals: approvalsShown }), ...(!isLan && front !== null && now < front.until ? { front: front.mark } : {}) }
             // The page already compares its clock at minute precision. Keep that refresh boundary
             // without treating each millisecond as changed content; replies and receipts stay exact.
             const fingerprint = JSON.stringify(payload, (key, value) => key === 'now' ? Math.floor(value / 60000) : value)
@@ -1220,6 +1232,7 @@ export const startServer = (o: ServeOptions): void => {
       // The page is gone for good: a poll of it that was already on its way must not bring it back as an open page.
       // Its approval secret retires at once so /api/ping asks for a keyed page right away (#1378).
       const gone = pageIdOf(req.headers)
+      if (pages.get(gone)?.seq === activeMaxSeq) messaging.codexWait.page(gone, false, [], Date.now())
       pages.delete(gone)
       if (gone !== '') {
         retirePage(gone)
@@ -1442,6 +1455,42 @@ export const startServer = (o: ServeOptions): void => {
       }
       return json(res, 404, {})
     }
+    if (url.pathname === '/api/messages/codex-wait') {
+      if (isLan || !isClientToken || req.headers.origin !== undefined) return json(res, 403, {})
+      if (req.aborted || res.destroyed) return
+      const { session, hostTurn, started, questionToken } = body
+      const now = Date.now()
+      if (!isHostTurn(session) || !isHostTurn(hostTurn) || typeof questionToken !== 'string' || !/^[a-f0-9]{64}:[1-9][0-9]*$/.test(questionToken)
+        || typeof started !== 'number' || !Number.isSafeInteger(started) || started > now || started <= 0) return json(res, 400, {})
+      try {
+        const waiter = messaging.codexWait.open({ session, hostTurn, started, questionToken }, now, {
+          deliver: message => { res.write(JSON.stringify({ message }) + '\n') },
+          release: () => { if (!res.destroyed && !res.writableEnded) res.end('{}\n') },
+        })
+        if (!waiter) { if (!res.writableEnded) return json(res, 200, {}); return }
+        res.once('close', () => messaging.codexWait.close(waiter, Date.now()))
+        res.writeHead(200, { ...HEADERS, 'content-type': 'application/x-ndjson' })
+        res.flushHeaders()
+      } catch { if (!res.headersSent) return json(res, 503, {}); res.destroy() }
+      return
+    }
+    if (url.pathname === '/api/codex-wait-page' || url.pathname === '/api/codex-wait-release') {
+      if (isLan) return json(res, 403, {})
+      const id = pageIdOf(req.headers), page = pages.get(id), now = Date.now()
+      if (!page || page.seq !== activeMaxSeq || isRetiredPage(id)) return json(res, 409, {})
+      if (url.pathname === '/api/codex-wait-release') {
+        if (!isHostTurn(body.question) || !isHostTurn(body.hostTurn)) return json(res, 400, {})
+        return json(res, 200, { ok: messaging.codexWait.release(body.question, body.hostTurn, now) })
+      }
+      if (!Array.isArray(body.drawn) || body.drawn.length > 100) return json(res, 400, {})
+      const offers = messaging.codexWait.offers()
+      const view = offers.length ? o.view() : undefined
+      const drawn = body.drawn.filter((one): one is DrawnCodexQuestion => one !== null && typeof one === 'object' &&
+        offers.some(wait => wait.hostTurn === one.hostTurn && wait.session === one.session &&
+          view?.waiting.some(ask => ask.agent === 'codex' && ask.nativeSession === one.session && ask.questionId === one.question && ask.questionToken === wait.questionToken)))
+      try { messaging.codexWait.page(id, req.headers['x-board-visible'] !== '0', drawn, now); return json(res, 200, {}) }
+      catch { return json(res, 503, {}) }
+    }
     if (url.pathname.startsWith('/api/messages/')) {
       if (isLan) return json(res, 403, {})
       return replyMessage(url.pathname.slice('/api/messages/'.length), body)
@@ -1482,7 +1531,7 @@ export const startServer = (o: ServeOptions): void => {
               const state = sessionState(o.view(), agent, text(body.session))
               return json(res, 409, { note: routeText(decision.line, false, agent, o.s, state, decision.reason) })
             }
-            const notes: Record<string, string> = { ID_CONFLICT: o.s.messagesConflict, TARGET_BUSY: o.s.messagesBusy, PAIR_BUSY: o.s.messagesBusy, TEXT_REFUSED: o.s.messagesTextRefused, CONTESTED: o.s.messagesContested }
+            const notes: Record<string, string> = { ID_CONFLICT: o.s.messagesConflict, TARGET_BUSY: o.s.messagesBusy, PAIR_BUSY: o.s.messagesBusy, TEXT_REFUSED: o.s.messagesTextRefused, CONTESTED: o.s.messagesContested, TURN_MOVED: o.s.boardLineChanged }
             return json(res, 409, { note: error instanceof Error ? notes[error.message] ?? o.s.messagesFailed : o.s.messagesFailed })
           }
         }
@@ -1513,7 +1562,7 @@ export const startServer = (o: ServeOptions): void => {
         if (action.type === 'message') {
           if (isLan) return json(res, 403, {})
           o.dropUndo?.()
-          return sendMessage({ id: body.id, target: action.connection.id, turn: action.connection.turn, text: action.text, ...(action.answers === undefined ? {} : { answers: action.answers }) }, action.connection.agent)
+          return sendMessage({ id: body.id, target: action.connection.id, turn: action.connection.turn, text: action.text, ...(action.answers === undefined ? {} : { answers: action.answers, ...(body.hostTurn === undefined ? {} : { hostTurn: body.hostTurn }) }) }, action.connection.agent)
         }
         if (action.type === 'send') {
           o.dropUndo?.()

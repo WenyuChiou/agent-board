@@ -38,7 +38,7 @@ import { RECEIVER_ROUTES } from './receiver-routes'
 // that Claude Code session; none: copied, then pasted into the agent's chat.
 export type SendMode = 'send' | 'connected' | 'mailbox' | 'open' | 'claude' | 'none'
 // isAfterAppQuit: the connection is a Codex desktop app conversation, whose message waits for the app to be quit (#557).
-type Delivery = { id: string; turn: string; agent: string; isAfterAppQuit?: true }
+type Delivery = { id: string; turn: string; agent: string; isAfterAppQuit?: true; hostTurn?: string }
 // isAfterAppQuit: a message to a Codex desktop app conversation, which runs only once the app has let go of it (#557).
 // isCliResume: a message to a closed Codex terminal session, whose resume runs in the background until the receipt (#2037).
 // wake: what the card says of an Antigravity sidecar wake (shownWake in hooks/hook-messages.ts).
@@ -48,7 +48,7 @@ type Receipt = Pick<Message, 'id' | 'status' | 'reply' | 'error' | 'text' | 'has
 // sidecar: whether the Antigravity sidecar polls the board now (#1396).
 // holds: the mailboxes of the agy TUI turn-end holds that are looking at the board now (#2045); longHolds: those of them that end
 // when the person types in agy (`StopHold`).
-type Messaging = { connections: readonly Connection[]; mailboxes?: readonly Connection[]; surfaces?: { connections: readonly Connection[]; mailboxes: readonly Connection[] }; messages: readonly ShownMessage[]; sidecar?: boolean; holds?: readonly string[]; longHolds?: readonly string[] }
+type Messaging = { connections: readonly Connection[]; mailboxes?: readonly Connection[]; surfaces?: { connections: readonly Connection[]; mailboxes: readonly Connection[] }; messages: readonly ShownMessage[]; sidecar?: boolean; holds?: readonly string[]; longHolds?: readonly string[]; codexWaits?: readonly { session: string; hostTurn: string; question?: string; questionToken?: string; until: number }[] }
 
 const liveTarget = (agent: string, session: string | undefined, connections: readonly Connection[]): Connection | undefined => {
   const matches = session === undefined ? [] : connections.filter(one => address(one.agent, one.session) === address(agent || 'claude', session))
@@ -215,6 +215,7 @@ export type ServeAsk = {
   dir?: string | null
   when?: string
   questionId?: string
+  codexWaitUntil?: number
   delivery?: Delivery
   receipt?: Receipt
   key: string
@@ -566,6 +567,12 @@ const isNewerVersion = (candidate: string, current: string): boolean => {
 
 
 // `routes`: the receivers' records, which say on each card when a message arrives and whether Send is offered.
+const codexWaitTime = (until: number, now: number): string => {
+  const seconds = Math.max(0, Math.ceil((until - now) / 1000))
+  return String(Math.floor(seconds / 60)) + ':' + String(seconds % 60).padStart(2, '0')
+}
+export const codexWaitLine = (until: number, now: number, s: Strings) => ({ line: s.codexWaitCountdown(codexWaitTime(until, now)), control: s.codexWaitRelease })
+
 export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strings = ZH_TW, sending: ReadonlySet<string> = new Set(), isLan = false, messaging?: Messaging, allowResume = false, group?: GroupOptions, routes: readonly ReceiverRoutes[] = RECEIVER_ROUTES): ServeModel => {
   const isSending = (target: AgentTarget | null): boolean => target !== null && sending.has(sendKey(target))
   const stateOfSession = (agent: string, session: string): RowState | undefined => sessionState(view, agent, session)
@@ -674,9 +681,12 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
       held.set(item.key, isHanded || sending.has(cardSendKey(item.key)) || holdsAnswer(messaging?.messages ?? [], heldBy, ask.questionId, openInSession))
       if (answerFailed(messaging?.messages ?? [], heldBy, ask.questionId, openInSession, isMessageSurfaceLost)) failed.add(item.key)
       const liveSurface = found?.surface ?? (isManual ? undefined : surfaceOf(ask.agent, ask.nativeSession, ask.target))
+      const appWait = !isLan && ask.agent === 'codex' && connection?.surface === SURFACE_IDS.codexApp && ask.questionId !== undefined
+        ? messaging?.codexWaits?.find(one => one.session === connection.session && one.questionToken === ask.questionToken && (one.question === undefined || one.question === ask.questionId)) : undefined
       asks.push({
         ...(group === undefined ? {} : { ...(ask.at === undefined ? {} : { at: ask.at }), ...(ask.askedAt === undefined ? {} : { askedAt: ask.askedAt }), dir: ask.dir ?? null, when: ask.when }),
-        ...(connection === undefined ? {} : { delivery: { id: connection.id, turn: connection.turn, agent: connection.agent, ...(connection.surface === SURFACE_IDS.codexApp ? { isAfterAppQuit: true as const } : {}) } }),
+        ...(connection === undefined ? {} : { delivery: { id: connection.id, turn: connection.turn, agent: connection.agent, ...(connection.surface === SURFACE_IDS.codexApp ? { isAfterAppQuit: true as const } : {}), ...(appWait === undefined ? {} : { hostTurn: appWait.hostTurn }) } }),
+        ...(appWait?.question === undefined ? {} : { codexWaitUntil: appWait.until }),
         // A question the board knows gets the receipt of the answer sent to it, not of an earlier message
         // to the same session.
         ...(isLan ? {} : rowReceipt(ask.agent, ask.nativeSession, messaging?.messages ?? [], group?.now ?? 0, s, ask.questionId, isMessageSurfaceLost, messaging?.connections, ask.at, '', view.waiting)),
@@ -1186,6 +1196,7 @@ const PAGE_WORDS = [
   'importNoBlock', 'pasteReview',
   'claudeSendWorking', 'messageTakeBack', 'messageDismiss', 'boardQueuedCount',
   'serveLineStepEnd', 'serveReopenRunning', 'serveReopenWaitingCodexApp', 'serveQueueNextTurn', 'serveQueuingNextTurn', 'serveQueuedNextTurn', 'serveQueueNextOpen', 'serveQueuingNextOpen', 'serveQueuedNextOpen', 'pressFailed', 'messagesQueued', 'messagesFailed', 'statusSending', 'statusRetrying', 'statusUnreachable',
+  'codexWaitCountdown', 'codexWaitRelease',
   'sessionsTitle', 'sessionsWaiting', 'sessionsTimedOut',
   'questionReviewOnly', 'hiddenCount', 'showAgain', 'answeredHide', 'answeredWaiting', 'rowUnsure', 'windowMayBeClosed',
   'archiveNow', 'cleanUp', 'stoppedCount',
@@ -1277,6 +1288,7 @@ ${sheetCss}
 .approval-why[hidden]{display:none}
 .c-meta,.r-meta,.note,.context{overflow-wrap:anywhere}
 .c-meta{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s1) var(--s3);font-size:var(--text-xs);line-height:1.4;color:var(--muted)}
+.codex-wait-line{flex-wrap:nowrap;white-space:nowrap}
 .c-meta .who{color:var(--ink);font-weight:600}
 .q-toggle{display:flex;align-items:baseline;gap:var(--s2);width:100%;max-width:100%;min-width:0;padding:0;border:0;background:transparent;text-align:left;cursor:pointer}
 .q-toggle:hover{background:transparent}
@@ -2142,6 +2154,24 @@ const PAGE_SCRIPT = String.raw`
   // Names this page to the board, so it can tell one open page from another (#265).
   function newPageId() { try { return 'p' + crypto.randomUUID(); } catch (error) { return 'p' + String(Math.random()).slice(2, 14); } }
   var pageId = newPageId();
+  var codexDrawn = '';
+  var codexCountdownTimer = null;
+  var codexWaitTime = ${codexWaitTime.toString()};
+  function tickCodexCountdown() {
+    document.querySelectorAll('[data-codex-wait-until]').forEach(function (node) {
+      node.textContent = w('codexWaitCountdown', codexWaitTime(Number(node.getAttribute('data-codex-wait-until')), Date.now()));
+    });
+  }
+  function codexCardsDrawn() {
+    var drawn = Array.from(board.querySelectorAll('[data-codex-wait-card]'), function (node) { return JSON.parse(node.getAttribute('data-codex-wait-card')); });
+    var stamp = JSON.stringify([pageId, !!document.hidden, drawn]);
+    if (stamp === codexDrawn || (!codexDrawn && !drawn.length)) return;
+    codexDrawn = stamp;
+    call('/api/codex-wait-page', { drawn: drawn }, undefined, false, true).catch(function () { if (codexDrawn === stamp) codexDrawn = ''; });
+    clearInterval(codexCountdownTimer);
+    tickCodexCountdown();
+    if (drawn.length) codexCountdownTimer = setInterval(tickCodexCountdown, 1000);
+  }
   // isQuiet: a send that will be tried again does not mark the page offline when one try gets no answer.
   function call(path, body, signal, isNow, isQuiet) {
     if (isUnreachable && body !== undefined) return Promise.reject();
@@ -2430,6 +2460,7 @@ const PAGE_SCRIPT = String.raw`
     say(w('statusSending'), 'wait', key);
     if (results[key]) results[key].messageId = attempt.id;
     var body = { key: key, type: 'message', id: attempt.id, text: text, connection: delivery.id, turn: delivery.turn, session: session, asked: asked || '', fp: fp };
+    if (delivery.hostTurn) body.hostTurn = delivery.hostTurn;
     // A press made again while its send still tries joins that send: one send per message on this page (#1843, B3.1).
     if (!attempt.sending) attempt.sending = sendTries(attempt, body, function () {
       if (attempt.isStopped || isReceiptShown(key, attempt.id)) return;
@@ -3119,6 +3150,9 @@ const PAGE_SCRIPT = String.raw`
     var isCardOpen = !isOlder && !isCardRailSelected && opened[cardOpenKey] === true;
     var card = el('article', 'card' + (isCardOpen ? ' open' : ''));
     card.setAttribute('data-ref-key', ref.key);
+    if (!isOlder && ask.questionId && ask.delivery && ask.delivery.hostTurn) {
+      card.setAttribute('data-codex-wait-card', JSON.stringify({ session: ask.session, hostTurn: ask.delivery.hostTurn, question: ask.questionId }));
+    }
     if (isOwnCard && ask.canTick) {
       card.setAttribute('data-card-key', key);
       var chk = button('', function () { act(key, 'tick', '', '', '', '', ask.tickFp, undefined, ask.fileLine); }, 'chk');
@@ -3186,7 +3220,7 @@ const PAGE_SCRIPT = String.raw`
       if (!sends(mode)) {
         routePill = el('span', 'route-pill route-paste', w('pgPasteNeeded'));
         if (ask.info) routePill.setAttribute('title', ask.info);
-      } else if (isDeferredRoute) {
+      } else if (isDeferredRoute && !ask.codexWaitUntil) {
         routePill = el('span', 'route-pill route-queue', w('pgRouteQueue'));
         if (ask.lineText) routePill.setAttribute('title', ask.lineText);
       }
@@ -3257,7 +3291,7 @@ const PAGE_SCRIPT = String.raw`
       canWrite = true;
       // When a message from the board reaches this agent, from its receiver's record. A question the board has
       // no receiver for (not connected, or on the local network) has no such line: its own words say why it is only copied.
-      var routeNote = ask.lineText ? fx(el('p', 'note', ask.lineText), true) : null;
+      var routeNote = ask.lineText && !ask.codexWaitUntil ? fx(el('p', 'note', ask.lineText), true) : null;
       if (routeNote) add(detailHost, routeNote);
       else if (ask.info) add(detailHost, el('p', 'note', ask.info));
       if (options.length) {
@@ -3407,6 +3441,14 @@ const PAGE_SCRIPT = String.raw`
     }
     if (!isOlder) paintMode(key);
     resultSlot(isCardRailSelected ? detailIn : body, key, ask.fp || ask.text, ask.task || ask.title || ref.repo);
+    if (ask.codexWaitUntil) {
+      var countdown = el('span', '', w('codexWaitCountdown', codexWaitTime(ask.codexWaitUntil, Date.now())));
+      countdown.setAttribute('data-codex-wait-until', String(ask.codexWaitUntil));
+      var letGo = button(w('codexWaitRelease'), function () {
+        call('/api/codex-wait-release', { question: ask.questionId, hostTurn: ask.delivery.hostTurn }).then(function () { refresh(true); }, function () {});
+      }, 'quiet', true);
+      add(body, add(el('div', 'c-meta codex-wait-line'), countdown, letGo));
+    }
     add(card, body);
     if (!isOlder) {
       railItems[ref.key] = {
@@ -5264,6 +5306,7 @@ const PAGE_SCRIPT = String.raw`
     });
     paintLight();
     hasDrawn = true;
+    codexCardsDrawn();
   }
   function render(model) {
     keepCopyFocus(function () { draw(model); });
@@ -5576,6 +5619,7 @@ const PAGE_SCRIPT = String.raw`
   // Going away starts a new away period: the line from before is gone, and the world as
   // it stands now is the snapshot the return is compared with.
   if (typeof document.addEventListener === 'function') document.addEventListener('visibilitychange', function () {
+    codexCardsDrawn();
     // The open request told the board whether this tab was in sight; a new one tells it now, and a tab coming back
     // gets its away line at once instead of when the board next changes (#359).
     if (!document.hidden) {

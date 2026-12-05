@@ -95,6 +95,7 @@ export type WaitingItem = {
   askedAt?: number
   isApproval?: true
   questionId?: string
+  questionToken?: string
   ageStage?: 'pending' | 'reminder' | 'older'
   nativeSession?: string
   at?: number
@@ -1288,6 +1289,7 @@ export const buildView = (
           reopen: task.auto?.resume ? resumeCommand(task.auto.resume, effectiveDir, task.auto.agent) : null,
           hideKey: isFrozen ? '' : keys[index] ?? '',
           questionId: isFrozen ? undefined : observed?.keys[slotAt(index)],
+          ...(step.questionToken === undefined ? {} : { questionToken: step.questionToken }),
           step: isManual ? { project: name, title, step: step.text, line: step.line, raw: step.raw } : null,
           target: effectiveTarget,
           ...(task.auto === null ? {} : { auto: task.auto.state === 'done' || isComplete || isGone || isSilence ? 'ended' as const : task.auto.state, nativeSession: task.auto.resume ?? task.auto.session }),

@@ -1,0 +1,97 @@
+import { randomBytes } from 'node:crypto'
+import type { Message } from '../hooks/messaging'
+
+export const CODEX_APP_WAIT_MS = 600_000
+const HIDDEN_MS = 30_000
+const DRAW_MS = 2_000
+const PAGE_MS = 65_000
+
+export type DrawnCodexQuestion = { session: string; hostTurn: string; question: string }
+type WaitInput = { session: string; hostTurn: string; started: number; questionToken?: string }
+type Sink = { deliver: (one: Message) => void; release: () => void }
+type Wait = WaitInput & { page: string; ref: string; until: number; drawBy: number; sink: Sink; question?: string; hiddenAt?: number; claimed?: true }
+
+// The HTTP response is the hook's lease. Only the page that was visible at Stop can start the wait by drawing its card.
+export const createCodexAppWait = (
+  spend: (one: Wait, question: string, now: number) => boolean,
+  giveBack: (one: Wait, now: number) => void,
+  changed: () => void = () => {},
+) => {
+  const waits = new Map<string, Wait>()
+  const returning = new Set<Wait>()
+  let page: { id: string; visibleSince: number | null; seen: number; drawn: readonly DrawnCodexQuestion[] } | undefined
+  const close = (one: Wait | null, now: number): void => {
+    if (!one || waits.get(one.session) !== one) return
+    waits.delete(one.session)
+    if (one.claimed) {
+      try { giveBack(one, now) } catch { returning.add(one) }
+    }
+    one.sink.release()
+    changed()
+  }
+  const endAt = (one: Wait): number => Math.min(one.until, one.question === undefined ? one.drawBy : Infinity, (one.hiddenAt ?? Infinity) + HIDDEN_MS)
+  const tick = (now: number): void => {
+    for (const one of waits.values()) if (!one.claimed && now >= endAt(one)) close(one, now)
+    for (const one of returning) {
+      try { giveBack(one, now); returning.delete(one) } catch {}
+    }
+  }
+  const bind = (one: Wait, now: number): void => {
+    if (one.question !== undefined || page?.id !== one.page || page.visibleSince === null || page.visibleSince > one.started) return
+    const found = page.drawn.filter(card => card.session === one.session && card.hostTurn === one.hostTurn)
+    const card = found.length === 1 ? found[0] : undefined
+    if (card === undefined) return
+    if (!spend(one, card.question, now)) return close(one, now)
+    one.question = card.question
+  }
+  return {
+    page: (id: string, visible: boolean, drawn: readonly DrawnCodexQuestion[] | undefined, now: number): void => {
+      tick(now)
+      const prior = page?.id === id ? page : undefined
+      page = { id, visibleSince: visible ? prior?.visibleSince ?? now : null, seen: now, drawn: drawn ?? prior?.drawn ?? [] }
+      for (const one of waits.values()) {
+        if (one.claimed) continue
+        if (one.page === id && visible) {
+          delete one.hiddenAt
+          bind(one, now)
+        } else one.hiddenAt ??= now
+      }
+      if (waits.size > 0 && (prior === undefined || (prior.visibleSince === null) !== !visible || drawn !== undefined)) changed()
+    },
+    open: (input: WaitInput, now: number, sink: Sink): Wait | null => {
+      tick(now)
+      if (!page || page.visibleSince === null || page.visibleSince > input.started || now - page.seen > PAGE_MS || waits.has(input.session) || now >= input.started + CODEX_APP_WAIT_MS) return null
+      const one: Wait = { ...input, page: page.id, ref: randomBytes(6).toString('hex'), until: input.started + CODEX_APP_WAIT_MS, drawBy: now + DRAW_MS, sink }
+      waits.set(one.session, one)
+      try { bind(one, now) } catch (error) { close(one, now); throw error }
+      if (waits.get(one.session) !== one) return null
+      changed()
+      return one
+    },
+    close,
+    tick,
+    end: (now: number): void => { for (const one of waits.values()) close(one, now) },
+    next: (): number => Math.min(...[...waits.values()].filter(one => !one.claimed).map(endAt)),
+    move: (session: string, hostTurn: string, now: number): void => {
+      const one = waits.get(session)
+      if (one && one.hostTurn !== hostTurn) close(one, now)
+    },
+    offers: () => [...waits.values()].filter(one => !one.claimed).map(({ session, hostTurn, question, until, questionToken }) => ({ session, hostTurn, question, until, questionToken })),
+    hasClaim: (session: string, ref: unknown): boolean => waits.get(session)?.claimed === true && waits.get(session)?.ref === ref,
+    cards: (now: number) => {
+      tick(now)
+      return [...waits.values()].flatMap(({ session, hostTurn, question, until, claimed }) => question === undefined || claimed ? [] : [{ session, hostTurn, question, until }])
+    },
+    current: (session: string): Wait | undefined => {
+      const one = waits.get(session)
+      return one?.question !== undefined && !one.claimed ? one : undefined
+    },
+    deliver: (one: Wait, message: Message): void => { one.claimed = true; one.sink.deliver(message); changed() },
+    release: (question: string, hostTurn: string, now: number): boolean => {
+      const one = [...waits.values()].find(wait => !wait.claimed && wait.question === question && wait.hostTurn === hostTurn)
+      if (!one) return false
+      close(one, now)
+      return true
+    },
+  }
+}
