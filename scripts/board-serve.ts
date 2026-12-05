@@ -948,9 +948,11 @@ export const startServer = (o: ServeOptions): void => {
       if (req.method !== 'POST') return json(res, 405, {})
       const origin = text(req.headers.origin)
       if (origin === '' || !hosts.some(host => origin.toLowerCase() === `http://${host}`)) return json(res, 403, {})
-      if (!/^application\/json\b/i.test(text(req.headers['content-type']))) return json(res, 415, {})
+      if (!/^application\/json\s*(?:;|$)/i.test(text(req.headers['content-type']))) return json(res, 415, {})
       if (isMoved) return json(res, 410, { moved: true })
       const body = await readBody(req)
+      // The board may have moved while the body arrived: a moved board uses no code.
+      if (isMoved) return json(res, 410, { moved: true })
       if (body === null) return json(res, 400, {})
       const session = redeemOpenCode(text(body.code))
       return session === '' ? json(res, 403, {}) : json(res, 200, { session })

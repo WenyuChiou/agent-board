@@ -1143,6 +1143,8 @@ const runServedPageInOrigin = async (html, pageUrl, originStores, { throwStorage
   let timerSeq = 0
   // Each delay the page asked for, in order.
   const delays = []
+  // Each answer the page got: its path, status and the token the call sent.
+  const answers = []
   const document = {
     body: get('body'),
     getElementById: id => nodes.get(id) ?? get(id),
@@ -1170,6 +1172,7 @@ const runServedPageInOrigin = async (html, pageUrl, originStores, { throwStorage
         headers: { ...(init.headers ?? {}), origin: url.origin },
       })
       if (String(target).startsWith('/api/board')) boardPollResolve({ status: res.status, tokenSent: init.headers?.['x-board-token'] ?? '' })
+      answers.push({ path: String(target), status: res.status, token: init.headers?.['x-board-token'] ?? '' })
       return res
     },
   }
@@ -1214,6 +1217,7 @@ const runServedPageInOrigin = async (html, pageUrl, originStores, { throwStorage
     press: id => { for (const fn of get(id).listeners.click ?? []) fn({ preventDefault() {} }) },
     currentPath: () => currentPath,
     delays: () => [...delays],
+    answers: () => [...answers],
     offlineText: () => textOf(get('offline')),
     mainText: () => textOf(mainEl),
   }
@@ -1947,6 +1951,10 @@ test('the board opens its window at an address with no code in its path, and the
     assert.notEqual(poll.tokenSent, older, 'the page polls with the traded session, not the stored one')
     assert.equal(store.get('agent_board_session'), poll.tokenSent, 'the traded session is the tab\'s session now')
     assert.deepEqual(page.fetched().slice(0, 3), ['/api/redeem', '/api/approvals/pair', '/api/board'], 'trade, then pair, then poll')
+    // The key pairs, and with the traded session.
+    const pairing = page.answers().find(one => one.path === '/api/approvals/pair')
+    assert.deepEqual(pairing, { path: '/api/approvals/pair', status: 200, token: poll.tokenSent }, 'the key pairs with the traded session')
+    assert.equal(await isLockedDown(board), false, 'one use of the key')
     assert.equal(page.currentPath(), '/?dock=1', 'the code and key leave the address')
 
     // A reload: no hash, so no trade and no pairing; the tab's session still polls.
@@ -1982,10 +1990,11 @@ test('a page whose code is refused or whose redeem fails ends on the session-los
     const refused = await liveStore(board)
     const unknown = `${board.origin}/#o=${'x'.repeat(32)}&k=${'y'.repeat(32)}`
     const page = await runServedPageInOrigin(html, unknown, new Map([[board.origin, refused.store]]))
-    // A page shown again from the cache while the trade is under way waits for it.
+    // A page shown again from the cache while the trade is under way waits for it. No timer runs, so the
+    // refusal itself, not the trade's limit, ends the page.
     page.fireWindow('pageshow', { persisted: true })
-    page.runTimers()
     await waitUntil(() => page.mainText().includes(EN.serveSessionLost), `a refused code: ${page.mainText()}`)
+    assert.deepEqual(page.answers().map(one => [one.path, one.status]), [['/api/redeem', 403]], 'the refusal arrived')
     for (let round = 0; round < 5; round += 1) { page.runTimers(); await delay(20) }
     assertSessionLostScreen(page, refused.store, 'a refused code')
     assert.deepEqual(page.fetched(), ['/api/redeem'], 'one trade, then nothing: no pair, no poll, no second try')
@@ -2002,9 +2011,10 @@ test('a page whose code is refused or whose redeem fails ends on the session-los
     assertSessionLostScreen(away, lost.store, 'no answer')
     assert.deepEqual(away.fetched(), ['/api/redeem'], 'no answer: no pair, no poll, no retry')
 
-    // A board that takes the trade and never answers: the page gives up when its limit passes, on the same
-    // screen, and nothing more is tried.
-    const silent = createHttpServer(() => {})
+    // A board that takes the trade and does not answer in time: the page gives up when its limit passes, on the
+    // same screen, and nothing more is tried; the session the board sends after that is not taken.
+    const heldAnswers = []
+    const silent = createHttpServer((req, res) => { req.resume(); heldAnswers.push(res) })
     await new Promise(done => silent.listen(0, '127.0.0.1', done))
     const silentOrigin = `http://127.0.0.1:${silent.address().port}`
     try {
@@ -2021,6 +2031,15 @@ test('a page whose code is refused or whose redeem fails ends on the session-los
       for (let round = 0; round < 5; round += 1) { stuck.runTimers(); await delay(20) }
       assertSessionLostScreen(stuck, held.store, 'an answer that never comes')
       assert.deepEqual(stuck.fetched(), ['/api/redeem'], 'an answer that never comes: no pair, no poll, no retry')
+      // The late answer: a good session, after the limit.
+      assert.equal(heldAnswers.length, 1)
+      heldAnswers[0].writeHead(200, { 'content-type': 'application/json' })
+      heldAnswers[0].end(JSON.stringify({ session: 'late'.repeat(8) }))
+      await waitUntil(() => stuck.answers().length === 1, 'the late answer reaches the page')
+      await delay(50)
+      for (let round = 0; round < 5; round += 1) { stuck.runTimers(); await delay(20) }
+      assertSessionLostScreen(stuck, held.store, 'a late answer')
+      assert.deepEqual(stuck.fetched(), ['/api/redeem'], 'a late answer: no pair, no poll')
     } finally {
       silent.closeAllConnections()
       await new Promise(done => silent.close(done))
@@ -2049,11 +2068,14 @@ test('a page whose code is refused or whose redeem fails ends on the session-los
 test('concurrent, repeated and mixed GET and POST uses of one code give one session', { timeout: 30_000 }, async () => {
   const board = await startDirectBoard()
   const other = await startDirectBoard()
+  const third = await startDirectBoard()
   let failed = false
   try {
     // Codes the command printed, with no key: either order, one use, and approvals stay on.
     const first = new URL((await board.call('/api/open-link', {})).body.url)
-    assert.equal((await fetch(first)).status, 200)
+    const got = await fetch(first)
+    assert.equal(got.status, 200)
+    sessionFromHtml(await got.text())
     assert.equal((await redeem(board.origin, first.pathname.slice('/open/'.length))).status, 403, 'GET, then POST')
     const second = new URL((await board.call('/api/open-link', {})).body.url)
     const traded = await redeem(board.origin, second.pathname.slice('/open/'.length))
@@ -2076,15 +2098,30 @@ test('concurrent, repeated and mixed GET and POST uses of one code give one sess
     // A keyed code used by GET first, then by the window's POST.
     await other.call('/api/open', { asApp: true })
     const keyed = openParts(other.opened.at(-1))
-    assert.equal((await fetch(keyed.openPath)).status, 200)
+    const keyedGet = await fetch(keyed.openPath)
+    assert.equal(keyedGet.status, 200)
+    sessionFromHtml(await keyedGet.text())
     assert.equal((await redeem(other.origin, keyed.code)).status, 403)
     assert.equal(await isLockedDown(other), true, 'GET, then POST of a keyed code turns approvals off')
+
+    // A keyed code used by the window's POST first, then by GET.
+    await third.call('/api/open', { asApp: true })
+    const posted = openParts(third.opened.at(-1))
+    const firstPost = await redeem(third.origin, posted.code)
+    assert.equal(firstPost.status, 200)
+    assert.equal(typeof (await firstPost.json()).session, 'string')
+    assert.equal(await isLockedDown(third), false)
+    const thenGet = await fetch(posted.openPath)
+    assert.equal(thenGet.status, 403)
+    assert.equal((await thenGet.text()).includes('id="page-session"'), false)
+    assert.equal(await isLockedDown(third), true, 'POST, then GET of a keyed code turns approvals off')
   } catch (error) {
     failed = true
     throw error
   } finally {
     try { await board.close() } catch (cleanupError) { if (!failed) throw cleanupError }
     try { await other.close() } catch (cleanupError) { if (!failed) throw cleanupError }
+    try { await third.close() } catch (cleanupError) { if (!failed) throw cleanupError }
   }
 })
 
@@ -2146,7 +2183,7 @@ test('replaying a keyed code through /api/redeem turns approvals off, and an exp
 
 test('a redeem the board refuses for its method, host, origin, content type or a moved board does not use up the code', { timeout: 30_000 }, async () => {
   const board = await startDirectBoard()
-  const moving = await startDirectBoard()
+  const moving = await startDirectBoard({ openRedeemMs: 1_500 })
   let failed = false
   try {
     await board.call('/api/open', { asApp: true })
@@ -2164,6 +2201,7 @@ test('a redeem the board refuses for its method, host, origin, content type or a
       ['no Origin', 403, { 'content-type': 'application/json' }],
       ['another Origin', 403, { origin: 'http://192.0.2.7:8080', 'content-type': 'application/json' }],
       ['text, not JSON', 415, { origin, 'content-type': 'text/plain' }],
+      ['a JSON sequence, not JSON', 415, { origin, 'content-type': 'application/json-seq' }],
     ]) {
       const res = await redeem(origin, code, headers, method)
       assert.equal(res.status, status, label)
@@ -2172,15 +2210,35 @@ test('a redeem the board refuses for its method, host, origin, content type or a
     assert.equal(await isLockedDown(board), false, 'no refusal is a use')
     assert.equal((await redeem(origin, code)).status, 200, 'the code still works for the window')
 
-    // A board that moved to a newer one says so, and its code stays unused.
-    await moving.call('/api/open', { asApp: true })
+    // A board that moved to a newer one says so, and its code stays unused: the open that waits for it never
+    // hears it used. One trade already under way when the board moves, its body still on the way, is refused too.
+    const waited = moving.call('/api/open', { asApp: true, waitRedeem: true })
+    await waitUntil(() => moving.opened.length === 1, 'the moving board started its window')
     const before = openParts(moving.opened[0])
+    const movingPort = Number(new URL(before.origin).port)
+    let slowReq = null
+    const slow = new Promise((done, fail) => {
+      slowReq = httpRequest({ host: '127.0.0.1', port: movingPort, path: '/api/redeem', method: 'POST', headers: { origin: before.origin, 'content-type': 'application/json' } }, res => {
+        let text = ''
+        res.setEncoding('utf8')
+        res.on('data', chunk => { text += chunk })
+        res.on('end', () => done({ status: res.statusCode, text }))
+      })
+      slowReq.on('error', fail)
+      slowReq.flushHeaders()
+    })
+    await delay(100)
     // An open tab keeps the moved board answering until it is told.
     assert.equal((await moving.call('/api/board', undefined, { 'x-board-page': 'p-tab', 'x-board-visible': '1' })).status, 200)
     assert.equal((await moving.call('/api/close', { moved: true })).status, 200)
+    slowReq.end(JSON.stringify({ code: before.code }))
+    const slowAnswer = await slow
+    assert.equal(slowAnswer.status, 410, `a trade whose body came after the move: ${slowAnswer.text}`)
+    assert.deepEqual(JSON.parse(slowAnswer.text), { moved: true })
     const told = await redeem(before.origin, before.code)
     assert.equal(told.status, 410)
     assert.deepEqual(await told.json(), { moved: true })
+    assert.equal((await waited).body.isRedeemed, false, 'the moved board\'s refusals used no code')
   } catch (error) {
     failed = true
     throw error
