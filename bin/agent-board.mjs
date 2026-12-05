@@ -12,6 +12,23 @@ import { isNewer, setupAgents } from '../scripts/setup-discovery.mjs'
 const pkg = fileURLToPath(new URL('..', import.meta.url))
 const { name, version: v } = JSON.parse(readFileSync(join(pkg, 'package.json'), 'utf8'))
 const args = process.argv.slice(2)
+// A command typed after options (`--lang zh-CN doctor`) runs as it does typed first (#2306). The option values
+// are skipped by the launcher's own grammar, so a value such as `--data-dir doctor` is never taken for the command.
+const COMMANDS = new Set(['setup', 'remove', 'doctor', 'stop', 'help'])
+const VALUE_OPTIONS = new Set(['--port', '--idle-minutes', '--lang', '--theme', '--data-dir', '--progress-file'])
+const commandAt = list => {
+  for (let i = 0; i < list.length; i++) {
+    const word = list[i]
+    if (word === '--') return -1
+    if (!word.startsWith('-')) return COMMANDS.has(word) ? i : -1
+    const next = list[i + 1]
+    // --lan takes an address only when one follows it.
+    if (VALUE_OPTIONS.has(word) || (word === '--lan' && next !== undefined && !next.startsWith('-') && !COMMANDS.has(next))) i++
+  }
+  return -1
+}
+const commandIndex = commandAt(args)
+if (commandIndex > 0) args.unshift(...args.splice(commandIndex, 1))
 if (args[0] === 'doctor') args[0] = '--doctor'
 const isDoctor = args.includes('--doctor')
 const DOCTOR_SINCE = '0.26.0'
