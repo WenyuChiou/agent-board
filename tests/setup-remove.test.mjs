@@ -519,7 +519,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
   }
   // A stand-in board in its own process: it writes the record for `path` at `file`, answers a POST to /api/close that carries
   // its token and JSON with `status`, and ends after a 200. Each request it takes is a line in `log`.
-  const standIn = async (home, { file = recordOf(home), path = join(home, '.agent-board', 'progress.md'), status = 200 } = {}) => {
+  const standIn = async (home, { file = recordOf(home), path = join(home, '.agent-board', 'progress.md'), status = 200, isUnreaped = false } = {}) => {
     const script = join(home, 'stand-in-board.cjs'), log = join(home, 'stand-in-requests.log')
     writeFileSync(script, [
       "const http = require('node:http'), fs = require('node:fs')",
@@ -532,7 +532,12 @@ describe('setup --remove', { concurrency: 4 }, () => {
       "}) })",
       "server.listen(0, '127.0.0.1', () => { const port = server.address().port; fs.writeFileSync(file, JSON.stringify({ pid: process.pid, port, url: 'http://127.0.0.1:' + port + '/?t=stand-in', path, built: '' })); process.stdout.write('ready\\n') })",
     ].join('\n'))
-    const child = spawn(process.execPath, [script, file, path, String(status), log], { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] })
+    // Unreaped: a parent that never waits (a shell that became `sleep`) keeps the ended board a zombie, as a container whose
+    // first process reaps nothing does.
+    const quote = word => `'${word.replaceAll("'", "'\\''")}'`
+    const child = isUnreaped
+      ? spawn('/bin/sh', ['-c', `${[process.execPath, script, file, path, String(status), log].map(quote).join(' ')} & exec sleep 60`], { stdio: ['ignore', 'pipe', 'ignore'] })
+      : spawn(process.execPath, [script, file, path, String(status), log], { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] })
     await new Promise((done, fail) => { child.stdout.once('data', done); child.once('exit', () => fail(new Error('the stand-in board ended before it was ready'))) })
     const requests = () => existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : []
     return { child, requests, stop: () => { try { child.kill() } catch {} } }
@@ -579,6 +584,17 @@ describe('setup --remove', { concurrency: 4 }, () => {
 
   test('terminal remove stops a board that checks only its token and JSON, as 0.25.0 does, and removes the files', () => removeHome('setup-remove-2146-old-', async ({ home }) => {
     const board = await standIn(home)
+    try {
+      const result = await removeYes(home)
+      assert.equal(result.status, 0, result.stderr + result.stdout)
+      assert.deepEqual(board.requests(), ['POST /api/close'])
+      assert.match(splitAt(result.stdout)[1].join('\n'), /^Removed from: Codex, Cursor\./m, result.stdout)
+      for (const file of setupFiles(home)) assert.ok(!existsSync(file), file)
+    } finally { board.stop() }
+  }))
+
+  test('terminal remove counts a board that ended but is not yet reaped as stopped, and removes the files', { skip: process.platform !== 'linux' && 'reads Linux process states' }, () => removeHome('setup-remove-2146-zombie-', async ({ home }) => {
+    const board = await standIn(home, { isUnreaped: true })
     try {
       const result = await removeYes(home)
       assert.equal(result.status, 0, result.stderr + result.stdout)
