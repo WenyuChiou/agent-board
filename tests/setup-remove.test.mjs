@@ -540,13 +540,14 @@ describe('setup --remove', { concurrency: 4 }, () => {
   }
   // A stand-in board in its own process: it writes the record for `path` at `file`, answers a POST to /api/close that carries
   // its token and JSON with `status`, and ends after a 200. Each request it takes is a line in `log`.
-  // `name`: the process name the board runs under (Linux), by starting Node through a link of that name. `exits`: whether a
-  // 200 ends it.
+  // `name`: the process name the board runs under (Linux), set in /proc/self/comm before it is ready (Node 24 names its main
+  // thread MainThread whatever the program's name). `exits`: whether a 200 ends it.
   const standIn = async (home, { file = recordOf(home), path = join(home, '.agent-board', 'progress.md'), status = 200, isUnreaped = false, name = '', exits = true } = {}) => {
     const script = join(home, 'stand-in-board.cjs'), log = join(home, 'stand-in-requests.log')
     writeFileSync(script, [
       "const http = require('node:http'), fs = require('node:fs')",
-      "const [file, path, status, log, exits] = process.argv.slice(2)",
+      "const [file, path, status, log, exits, name] = process.argv.slice(2)",
+      "if (name) fs.writeFileSync('/proc/self/comm', name)",
       "const server = http.createServer((req, res) => { let body = ''; req.on('data', chunk => { body += chunk }); req.on('end', () => {",
       "  fs.appendFileSync(log, req.method + ' ' + req.url + '\\n')",
       "  if (req.method !== 'POST' || req.url !== '/api/close' || req.headers['x-board-token'] !== 'stand-in') { res.writeHead(403); res.end('{}'); return }",
@@ -558,9 +559,8 @@ describe('setup --remove', { concurrency: 4 }, () => {
     // Unreaped: a parent that never waits (a shell that became `sleep`) keeps the ended board a zombie, as a container whose
     // first process reaps nothing does.
     const quote = word => `'${word.replaceAll("'", "'\\''")}'`
-    let node = process.execPath
-    if (name !== '') { const folder = join(home, 'stand-in-name'); mkdirSync(folder, { recursive: true }); node = join(folder, name); symlinkSync(process.execPath, node) }
-    const args = [script, file, path, String(status), log, exits ? 'yes' : 'no']
+    const node = process.execPath
+    const args = [script, file, path, String(status), log, exits ? 'yes' : 'no', name]
     const child = isUnreaped
       ? spawn('/bin/sh', ['-c', `${[node, ...args].map(quote).join(' ')} & exec sleep 60`], { stdio: ['ignore', 'pipe', 'ignore'] })
       : spawn(node, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] })
