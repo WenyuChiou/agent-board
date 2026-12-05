@@ -4,8 +4,10 @@
 // question was every question's receipt on a card, while the waiting count takes it as an answer only when one is open.
 // hooks/receipt-view.ts now holds those rules once, and every surface calls it. Synthetic data only.
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { registerHooks } from 'node:module'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
 import { runInNewContext } from 'node:vm'
 
@@ -15,18 +17,20 @@ const loader = registerHooks({
     return nextResolve(specifier, context)
   },
 })
-let receiptView, status, delivery, store, hooks, board, boardJson, view, parse, strings, serve
+let receiptView, status, delivery, store, hooks, messaging, boardMessaging, board, boardJson, view, parse, strings, serve
 try {
   // Before this change the module does not exist: every test here then fails on its own assertion or call.
   receiptView = await import('../hooks/receipt-view.ts').catch(() => ({}))
   status = await import('../hooks/message-status.ts')
-  ;[delivery, store, hooks, board, boardJson, view, parse, strings, serve] = await Promise.all([
-    import('../hooks/delivery-states.ts'), import('../hooks/queued-store.ts'), import('../hooks/hook-messages.ts'), import('../hooks/board.ts'), import('../hooks/board-json.ts'),
+  ;[delivery, store, hooks, messaging, boardMessaging, board, boardJson, view, parse, strings, serve] = await Promise.all([
+    import('../hooks/delivery-states.ts'), import('../hooks/queued-store.ts'), import('../hooks/hook-messages.ts'), import('../hooks/messaging.ts'), import('../scripts/board-messaging.ts'), import('../hooks/board.ts'), import('../hooks/board-json.ts'),
     import('../hooks/view.ts'), import('../hooks/parse.ts'), import('../hooks/strings.ts'), import('../hooks/serve.ts'),
   ])
 } finally { loader.deregister() }
 const { SAMPLE_NOW, sampleOf } = delivery
-const { shownMessages, queuedMessagingOf } = store
+const { SURFACE_IDS } = messaging
+const { createMessaging } = boardMessaging
+const { parseMessageStore, shownMessages, queuedMessagingOf } = store
 const en = strings.STRINGS.en
 
 const SECOND = 1000
@@ -217,4 +221,137 @@ test('the four surfaces give the same status word for one message', () => {
     words.add(`${where}=${want}`)
   }
   assert.equal(words.size, 5)
+})
+
+const workingFor = agent => `## synthetic-api
+<!-- auto session=b1000001 agent=${agent} resume=${SESSION} state=working updated=${new Date(BLOCK_AT).toISOString()} -->
+### Check the route
+- [x] Opened the fixture
+- [~] Compare the outputs
+<!-- /auto session=b1000001 -->
+`
+
+const backgroundRoutes = [
+  {
+    agent: 'codex',
+    kind: 'live',
+    routes: {
+      idle: { line: 'reopen', record: 'synthetic', surfaces: [SURFACE_IDS.codexApp, SURFACE_IDS.codexCli] },
+      working: { line: 'stepEnd', record: null, surfaces: [] },
+      ended: { line: 'none', record: null, surfaces: [] },
+    },
+  },
+  {
+    agent: 'openclaw',
+    kind: 'live',
+    routes: {
+      idle: { line: 'reopen', record: 'synthetic', surfaces: [SURFACE_IDS.cli] },
+      working: { line: 'stepEnd', record: null, surfaces: [] },
+      ended: { line: 'none', record: null, surfaces: [] },
+    },
+  },
+]
+
+const assertAllSurfacesAgree = (v, agent, storeMessaging, pageMessaging, now, wantState) => {
+  const row = v.groups.flatMap(g => g.rows).find(r => r.agent === agent)
+  const read = surfacesOf(v, storeMessaging, now, pageMessaging)
+  const pageRow = [...read.page.groups.flatMap(g => g.rows), ...read.page.idle, ...read.page.stopped].find(r => r.agent === agent)
+  const said = {
+    page: pageRow?.receipt?.shown?.state,
+    json: read.json.working.find(r => r.agent === agent)?.message?.state,
+    pane: read.pane(row)?.state,
+  }
+  assert.deepEqual(said, { page: wantState, json: wantState, pane: wantState })
+  const line = read.json.working.find(r => r.agent === agent)?.message?.line
+  assert.ok(line, `missing --json message line for ${agent}`)
+  assert.equal(pageRow?.receipt?.shown?.line, line, 'page line matches --json')
+  assert.equal(read.pane(row)?.line, line, 'pane line matches --json')
+  for (const surface of ['print', 'watch']) {
+    assert.ok(linesUnder(read[surface], 'Check the route').includes(line), `${surface} missing "${line}"\n${read[surface]}`)
+  }
+}
+
+test('a running app turn reads Unsure on all four surfaces once a second receiver contests its connection (#2221)', () => {
+  for (const { agent, surface } of [
+    { agent: 'codex', surface: SURFACE_IDS.codexApp },
+    { agent: 'codex', surface: SURFACE_IDS.codexCli },
+    { agent: 'openclaw', surface: SURFACE_IDS.cli },
+  ]) {
+    const dir = mkdtempSync(join(tmpdir(), 'receipt-contest-'))
+    const storeFile = join(dir, 'messages.json')
+    const hub = createMessaging(dir, false, { routes: backgroundRoutes, stateOfSession: () => 'idle' })
+    try {
+      const t0 = NOW
+      const c1 = hub.act('register', { agent, session: SESSION, surface, turn: 'session', scope: 'session', marksStart: true }, t0)
+      hub.act('send', { id: `SYNTH-${agent}-1`, target: c1.id, turn: c1.turn, text: 'Blue' }, t0)
+      const polled = hub.act('poll', { connection: c1.id, secret: c1.secret, turn: c1.turn }, t0)
+      assert.equal(polled.messages.length, 1)
+      hub.act('receipt', { connection: c1.id, secret: c1.secret, id: `SYNTH-${agent}-1`, nonce: polled.messages[0].nonce, status: 'starting' }, t0 + SECOND)
+      // Renew once so the hold lasts past 20 s; every surface must read Delivered.
+      const heldAt = t0 + 25 * SECOND
+      hub.act('poll', { connection: c1.id, secret: c1.secret, turn: c1.turn, receive: false }, t0 + 14 * SECOND)
+      const vHeld = viewAt(heldAt, workingFor(agent))
+      const storeHeld = queuedMessagingOf(readFileSync(storeFile, 'utf8'), heldAt)
+      assertAllSurfacesAgree(vHeld, agent, storeHeld, hub.snapshot(heldAt), heldAt, 'delivered')
+
+      // A second receiver registers for the same agent:session and contests c1; c1 keeps polling so its lease stays alive.
+      const c2 = hub.act('register', { agent, session: SESSION, surface, turn: 'session', scope: 'session', marksStart: true }, heldAt)
+      const contestedPoll = hub.act('poll', { connection: c1.id, secret: c1.secret, turn: c1.turn, receive: false }, heldAt + SECOND)
+      assert.equal(contestedPoll.contested, true)
+      assert.equal(hub.act('poll', { connection: c2.id, secret: c2.secret, turn: c2.turn, receive: false }, heldAt + SECOND).contested, true)
+
+      const afterContest = heldAt + 2 * SECOND
+      const vContested = viewAt(afterContest, workingFor(agent))
+      const storeContested = queuedMessagingOf(readFileSync(storeFile, 'utf8'), afterContest)
+      assertAllSurfacesAgree(vContested, agent, storeContested, hub.snapshot(afterContest), afterContest, 'unsure')
+    } finally {
+      hub.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+})
+
+test('a running app turn reads Unsure on all four surfaces once its receiver goes away without a receipt (#2221)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'receipt-gone-'))
+  const storeFile = join(dir, 'messages.json')
+  const hub = createMessaging(dir, false, { routes: backgroundRoutes, stateOfSession: () => 'idle' })
+  try {
+    const t0 = NOW
+    const c1 = hub.act('register', { agent: 'codex', session: SESSION, surface: SURFACE_IDS.codexApp, turn: 'session', scope: 'session', marksStart: true }, t0)
+    hub.act('send', { id: 'SYNTH-GONE-1', target: c1.id, turn: c1.turn, text: 'Teal' }, t0)
+    const polled = hub.act('poll', { connection: c1.id, secret: c1.secret, turn: c1.turn }, t0)
+    assert.equal(polled.messages.length, 1)
+    hub.act('receipt', { connection: c1.id, secret: c1.secret, id: 'SYNTH-GONE-1', nonce: polled.messages[0].nonce, status: 'starting' }, t0 + SECOND)
+    // Renew once at +12 s; at +22 s the lease is still valid and all four surfaces say Delivered.
+    const heldAt = t0 + 22 * SECOND
+    const renew = hub.act('poll', { connection: c1.id, secret: c1.secret, turn: c1.turn, receive: false }, t0 + 12 * SECOND)
+    assertAllSurfacesAgree(viewAt(heldAt, workingFor('codex')), 'codex', queuedMessagingOf(readFileSync(storeFile, 'utf8'), heldAt), hub.snapshot(heldAt), heldAt, 'delivered')
+
+    // Receiver stops polling without a receipt or disconnect. Past LEASE_MS, the lease has expired.
+    const lapsedAt = t0 + 12 * SECOND + renew.leaseMs + SECOND
+    const rawBeforeExpire = queuedMessagingOf(readFileSync(storeFile, 'utf8'), lapsedAt)
+    const pageWithExpiredConn = {
+      ...rawBeforeExpire,
+      connections: [{ id: c1.id, agent: 'codex', session: SESSION, surface: SURFACE_IDS.codexApp, turn: 'session', scope: 'session', expires: t0 + 12 * SECOND + renew.leaseMs }],
+    }
+    assertAllSurfacesAgree(viewAt(lapsedAt, workingFor('codex')), 'codex', rawBeforeExpire, pageWithExpiredConn, lapsedAt, 'unsure')
+
+    // Once the hub expires the dead connection, DISCONNECTED is written and all four surfaces still agree on Unsure.
+    const pageAfterExpire = hub.snapshot(lapsedAt)
+    const storeAfterExpire = queuedMessagingOf(readFileSync(storeFile, 'utf8'), lapsedAt)
+    assertAllSurfacesAgree(viewAt(lapsedAt, workingFor('codex')), 'codex', storeAfterExpire, pageAfterExpire, lapsedAt, 'unsure')
+  } finally {
+    hub.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('parseMessageStore preserves valid holdUntil and rejects invalid values (#2221)', () => {
+  const base = sampleOf('claimed').state
+  const valid = JSON.stringify({ version: 2, ...base, messages: base.messages.map(one => ({ ...one, holdUntil: NOW + 15_000 })) })
+  assert.equal(parseMessageStore(valid, NOW).messages[0].holdUntil, NOW + 15_000)
+  for (const bad of [0, -1, null, 'soon', true]) {
+    const invalid = JSON.stringify({ version: 2, ...base, messages: base.messages.map(one => ({ ...one, holdUntil: bad })) })
+    assert.throws(() => parseMessageStore(invalid, NOW), /INVALID_MESSAGE_STORE/, `rejected ${String(bad)}`)
+  }
 })
