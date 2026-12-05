@@ -7476,7 +7476,7 @@ export const LINES = [
 "</body>",
 "</html>",
 "`;",
-"var MOVED_LINK = /^http:\\/\\/127\\.0\\.0\\.1:\\d{1,5}\\/open\\/[A-Za-z0-9_-]{16,}(#k=[A-Za-z0-9_-]+)?$/;",
+"var MOVED_LINK = /^http:\\/\\/127\\.0\\.0\\.1:\\d{1,5}\\/open\\/[A-Za-z0-9_-]{16,}$/;",
 "var PAGE_SCRIPT = String.raw`",
 "(function () {",
 "  'use strict';",

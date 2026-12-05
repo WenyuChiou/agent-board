@@ -1339,8 +1339,10 @@ export const startServer = (o: ServeOptions): void => {
         if (body.skipIfLaunching === true && isLaunching(Date.now())) return json(res, 200, { isOpen: true, hasTried: true, isRedeemed: false })
         for (const [key, one] of pairKeys) if (one.until < now) pairKeys.delete(key)
         // A used key stays known until it expires, so it is never pushed out early; past this many
-        // in two minutes, or with approvals off, the page opens with no key.
-        const key = isApprovalOff || pairKeys.size >= 16 ? '' : randomBytes(24).toString('base64url')
+        // in two minutes, or with approvals off, the page opens with no key. A handoff link goes back in
+        // the reply to whoever holds the token, so it never carries one (#2146): the key only ever goes to
+        // the window the board opens itself.
+        const key = body.handoff === true || isApprovalOff || pairKeys.size >= 16 ? '' : randomBytes(24).toString('base64url')
         if (key !== '') pairKeys.set(key, { until: now + APPROVAL_KEY_MS, secret: '' })
         const openCode = mintOpenLink(clockNow(), key)
         if (openCode === null) {

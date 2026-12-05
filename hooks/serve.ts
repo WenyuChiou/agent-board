@@ -1804,7 +1804,7 @@ ${pageSession === '' ? '' : `<script type="application/json" id="page-session">$
 </html>
 `
 
-export const MOVED_LINK = /^http:\/\/127\.0\.0\.1:\d{1,5}\/open\/[A-Za-z0-9_-]{16,}(#k=[A-Za-z0-9_-]+)?$/
+export const MOVED_LINK = /^http:\/\/127\.0\.0\.1:\d{1,5}\/open\/[A-Za-z0-9_-]{16,}$/
 
 const PAGE_SCRIPT = String.raw`
 (function () {

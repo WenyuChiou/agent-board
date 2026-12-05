@@ -3387,8 +3387,11 @@ const handOffPage = async (from: string, to: string): Promise<boolean> => {
     if (!minted.ok) return false
     const { url } = await minted.json() as { url?: unknown }
     if (typeof url !== 'string' || !MOVED_LINK.test(url)) return false
-    // If the publish response was lost, the tab might still have the link. Wait for redemption or expiry before falling back.
-    await post(from, '/api/moved-to', { url }, 1500).then(res => res.arrayBuffer()).catch(() => undefined)
+    // The old board refused the link (no tab waiting, too late): open a window now. If its answer was lost,
+    // the tab might still have the link, so wait for redemption or expiry before falling back.
+    const published = await post(from, '/api/moved-to', { url }, 1500).catch(() => null)
+    await published?.arrayBuffer().catch(() => undefined)
+    if (published !== null && !published.ok) return false
     const waited = await post(to, '/api/open', { waitHandoff: new URL(url).pathname.slice('/open/'.length) }, 7000)
     return waited.ok && ((await waited.json()) as { isRedeemed?: unknown }).isRedeemed === true
   } catch { return false }
