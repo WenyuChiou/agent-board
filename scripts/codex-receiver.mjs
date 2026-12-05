@@ -500,14 +500,16 @@ export const unloadDelayOf = answer => {
   return Number.isSafeInteger(seconds) && seconds >= 0 && Number.isSafeInteger(seconds * 1000) ? seconds * 1000 : null
 }
 
+export const testTimeoutMs = (pid, parent, value) => {
+  const given = Number(value)
+  return typeof pid === 'string' && /^[1-9]\d*$/.test(pid) && Number(pid) === parent && Number.isInteger(given) && given >= 100 && given <= 65_000 ? given : undefined
+}
+
 // How long a page started by a test watches a thread before it reads it as a person's, in place of the daemon's own delay and
 // margin: the tests' stand-in daemon unloads sooner. Only a page that the test process started itself may take it. The test names
 // its own process id (AGENT_BOARD_TEST_PID), and that must be `parent`, the id of the process that started the page. Any other
 // id, or none, gives undefined, and the page waits as long as for a real daemon.
-export const testUnloadMs = (env, parent) => {
-  const pid = env.AGENT_BOARD_TEST_PID, given = Number(env.AGENT_BOARD_CODEX_UNLOAD_MS)
-  return typeof pid === 'string' && /^[1-9]\d*$/.test(pid) && Number(pid) === parent && Number.isInteger(given) && given >= 100 && given <= 65_000 ? given : undefined
-}
+export const testUnloadMs = (env, parent) => testTimeoutMs(env.AGENT_BOARD_TEST_PID, parent, env.AGENT_BOARD_CODEX_UNLOAD_MS)
 
 // What a page started by a test finds in the process list, in place of the real one: AGENT_BOARD_CODEX_CLIENTS is `none`, `one` or
 // `unreadable`, and is taken only from a test process that named itself (AGENT_BOARD_TEST_PID) and started the page, as testUnloadMs.

@@ -1385,7 +1385,7 @@ test('the board page shows the whole file: counts, questions, folded work, steps
   const model = serveModel(view, [], STRINGS['zh-TW'])
   const html = servePage(STRINGS['zh-TW'], 'synthetic')
   expect(html.startsWith('<!doctype html>')).toBe(true)
-  expect(html).toContain('<html lang="zh-Hant">')
+  expect(html).toContain('<html lang="zh-Hant" translate="no">')
   expect(html).toContain('@media (prefers-color-scheme:dark)')
   expect(model.counts.waiting).toBe(2)
   expect(model.counts.active).toBe(1)
@@ -1399,7 +1399,7 @@ test('the board page shows the whole file: counts, questions, folded work, steps
   expect(html).not.toContain('<script>alert(1)')
   expect(html).toContain("call('/api/board', undefined, boardAbort ? boardAbort.signal : undefined, isNow === true)")
   expect(html).toContain('timer = setTimeout(refresh, boardEtag ? 0 : 2000)')
-  expect(servePage(STRINGS.en, 'synthetic')).toContain('<html lang="en">')
+  expect(servePage(STRINGS.en, 'synthetic')).toContain('<html lang="en" translate="no">')
 })
 
 test('the away line sits above the can\'t-read line in the same block, and its words are in all three languages', () => {

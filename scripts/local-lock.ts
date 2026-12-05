@@ -6,7 +6,9 @@ import { dirname, join } from 'node:path'
 import { performance } from 'node:perf_hooks'
 
 type Claim = { fd: number; text: string; device: number; inode: number }
-type Bounds = { waitMs?: number; staleMs?: number }
+// reclaimGone: a lock younger than staleMs is still taken back when its record is complete and its pid names no
+// running process (ESRCH). An empty or torn record, a running pid or an EPERM answer keeps the age rule (#2251).
+type Bounds = { waitMs?: number; staleMs?: number; reclaimGone?: boolean }
 type Synchronous<T> = T extends PromiseLike<unknown> ? never : T
 // A process's start time in epoch ms; 'inaccessible' when its start time cannot be
 // read, null when the lookup failed or timed out.
@@ -15,6 +17,7 @@ export type ProcessStart = number | 'inaccessible' | null
 // Reused process IDs after a crash or reboot start at a different epoch time than the lock owner (#1089).
 const START_DRIFT_MS = 3000
 const FRESH_OWNER_MS = 5000
+export const LOCAL_LOCK_STALE_MS = 30_000
 
 const isBusy = (error: unknown): boolean => {
   const code = (error as { code?: string }).code
@@ -206,6 +209,23 @@ export const cachedProcessStartedMany = (pids: readonly number[], cache: Map<num
 // process here, in any record.
 const MAX_PID = 0x7fffffff
 
+// A complete owner record whose pid names no running process. Only ESRCH counts: EPERM is a process that runs.
+const isGoneOwner = (text: string): boolean => {
+  const owner = recordOf(text)
+  if (
+    owner === null ||
+    owner.version !== 1 ||
+    typeof owner.pid !== 'number' ||
+    !Number.isSafeInteger(owner.pid) ||
+    owner.pid <= 0 ||
+    owner.pid > MAX_PID ||
+    typeof owner.token !== 'string' ||
+    !/^[a-f0-9]{32}$/.test(owner.token)
+  ) return false
+  try { process.kill(owner.pid, 0) } catch (error) { return (error as { code?: string }).code === 'ESRCH' }
+  return false
+}
+
 type OwnerRecord = { version?: unknown; pid?: unknown; started?: unknown; token?: unknown }
 
 // The record's fields, or null when its text is no JSON object: empty, cut short, or all NUL bytes, as a reset
@@ -217,6 +237,17 @@ const recordOf = (text: string): OwnerRecord | null => {
   } catch { return null }
 }
 
+const isLockPid = (pid: unknown): pid is number => typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0 && pid <= MAX_PID
+const isOwnerRecord = (owner: OwnerRecord | null): owner is { version: 1; pid: number; started?: number; token: string } =>
+  owner !== null && owner.version === 1 && isLockPid(owner.pid)
+  && (owner.started === undefined || typeof owner.started === 'number' && Number.isSafeInteger(owner.started) && owner.started > 0)
+  && typeof owner.token === 'string' && /^[a-f0-9]{32}$/.test(owner.token)
+
+export const lockOwnerOf = (text: string): { pid?: number; isReadable: boolean } => {
+  const record = recordOf(text)
+  return { ...(isLockPid(record?.pid) ? { pid: record.pid } : {}), isReadable: isOwnerRecord(record) }
+}
+
 // A writer fills in its record a moment after it creates the lock, so a record this version cannot read, kept
 // past the stale bound (and never under FRESH_OWNER_MS, so a writer between its create and its write keeps it),
 // was left by a writer that died first: kept, it would block every writer for good (#2134). One that still
@@ -224,7 +255,7 @@ const recordOf = (text: string): OwnerRecord | null => {
 const isDeadUnreadable = (owner: OwnerRecord | null, mtimeMs: number, staleMs: number): boolean => {
   if (Date.now() - mtimeMs < Math.max(staleMs, FRESH_OWNER_MS)) return false
   const pid = owner?.pid
-  if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0 || pid > MAX_PID) return true
+  if (!isLockPid(pid)) return true
   try { process.kill(pid, 0) } catch (error) {
     const code = (error as { code?: string }).code
     return code === 'ESRCH' || code === 'EPERM'
@@ -240,17 +271,7 @@ const isDeadOwner = (
   timeoutMs: number,
 ): boolean => {
   const owner = recordOf(text)
-  if (
-    owner === null ||
-    owner.version !== 1 ||
-    typeof owner.pid !== 'number' ||
-    !Number.isSafeInteger(owner.pid) ||
-    owner.pid <= 0 ||
-    owner.pid > MAX_PID ||
-    (owner.started !== undefined && (typeof owner.started !== 'number' || !Number.isSafeInteger(owner.started) || owner.started <= 0)) ||
-    typeof owner.token !== 'string' ||
-    !/^[a-f0-9]{32}$/.test(owner.token)
-  ) return isDeadUnreadable(owner, mtimeMs, staleMs)
+  if (!isOwnerRecord(owner)) return isDeadUnreadable(owner, mtimeMs, staleMs)
   try {
     try { process.kill(owner.pid, 0) } catch (error) {
       const code = (error as { code?: string }).code
@@ -278,7 +299,25 @@ const isDeadOwner = (
   return false
 }
 
-const recover = (file: string, staleMs: number, startedCache: Map<number, ProcessStart>, timeoutMs: number): void => {
+// The judging of an owner (a probe of its pid, sometimes a process-start lookup) takes time, and the owner may have
+// released the lock and a new owner taken the path meanwhile. So the lock is read again after the probe and removed only
+// if it is still the same file with the same text. That is enough because of three facts: the text holds a random
+// token, so the same text is the same claim; it was judged after the probe, so its owner was gone at that point; and
+// only an owner (in release) or the holder of the gate removes a lock, so nothing changes the path before the unlink.
+// A lock that is no longer there needs no removal.
+const unlinkIfUnchanged = (file: string, judged: Stats, text: string): void => {
+  try {
+    const again = lstatSync(file)
+    if (!again.isFile() || again.dev !== judged.dev || again.ino !== judged.ino || readFileSync(file, 'utf8') !== text) return
+  } catch (error) {
+    if ((error as { code?: string }).code === 'ENOENT' || isVanishing(error)) return
+    throw error
+  }
+  unlinkSync(file)
+}
+
+const recover = (file: string, staleMs: number, startedCache: Map<number, ProcessStart>, timeoutMs: number, reclaimGone = false): void => {
+  const isYoung = (stat: Stats): boolean => Date.now() - stat.mtimeMs < staleMs
   // Probe outside the non-recoverable gate so an external timeout or SIGKILL during
   // a process-start lookup never leaves an abandoned .recover file behind.
   let observed
@@ -286,13 +325,13 @@ const recover = (file: string, staleMs: number, startedCache: Map<number, Proces
     if ((error as { code?: string }).code === 'ENOENT' || isVanishing(error)) return
     throw error
   }
-  if (!observed.isFile() || Date.now() - observed.mtimeMs < staleMs) return
+  if (!observed.isFile() || isYoung(observed) && !reclaimGone) return
   let observedText: string
   try { observedText = readFileSync(file, 'utf8') } catch (error) {
     if ((error as { code?: string }).code === 'ENOENT' || isVanishing(error)) return
     throw error
   }
-  if (!isDeadOwner(observedText, observed.mtimeMs, staleMs, startedCache, timeoutMs)) return
+  if (isYoung(observed) ? !isGoneOwner(observedText) : !isDeadOwner(observedText, observed.mtimeMs, staleMs, startedCache, timeoutMs)) return
   // A single recovery owner rereads the lock after taking this gate. A reclaimer
   // that waited for another must never act on its earlier observation. A crashed
   // recovery gate is deliberately retained: age cannot prove it safe to replace.
@@ -305,16 +344,16 @@ const recover = (file: string, staleMs: number, startedCache: Map<number, Proces
       if ((error as { code?: string }).code === 'ENOENT' || isVanishing(error)) return
       throw error
     }
-    if (!current.isFile() || Date.now() - current.mtimeMs < staleMs) return
+    if (!current.isFile() || isYoung(current) && !reclaimGone) return
     let text: string
     try { text = readFileSync(file, 'utf8') } catch (error) {
       if ((error as { code?: string }).code === 'ENOENT' || isVanishing(error)) return
       throw error
     }
-    if (!isDeadOwner(text, current.mtimeMs, staleMs, startedCache, 0)) return
+    if (isYoung(current) ? !isGoneOwner(text) : !isDeadOwner(text, current.mtimeMs, staleMs, startedCache, 0)) return
     // Every cooperating reclaimer holds the gate; a dead owner cannot resume its
     // release. Ordinary acquisition cannot replace the still-existing lock.
-    unlinkSync(file)
+    unlinkIfUnchanged(file, current, text)
   } finally {
     release(gate, owner)
   }
@@ -324,7 +363,7 @@ const recover = (file: string, staleMs: number, startedCache: Map<number, Proces
 // asynchronous engine writes would let a paused owner write after replacement.
 export const withLocalLock = <T>(file: string, action: () => T & Synchronous<T>, bounds: Bounds = {}): T => {
   const waitMs = bounds.waitMs ?? 2000
-  const staleMs = bounds.staleMs ?? 30000
+  const staleMs = bounds.staleMs ?? LOCAL_LOCK_STALE_MS
   if (!Number.isFinite(waitMs) || waitMs < 0 || !Number.isFinite(staleMs) || staleMs < 0) throw new Error('INVALID_LOCK_BOUNDS')
   mkdirSync(dirname(file), { recursive: true })
   const started = performance.now()
@@ -336,7 +375,7 @@ export const withLocalLock = <T>(file: string, action: () => T & Synchronous<T>,
   for (;;) {
     owner = claim(file, busy)
     if (owner !== null) break
-    recover(file, staleMs, startedCache, Math.max(0, waitMs - (performance.now() - started)))
+    recover(file, staleMs, startedCache, Math.max(0, waitMs - (performance.now() - started)), bounds.reclaimGone === true)
     owner = claim(file, busy)
     if (owner !== null) break
     if (performance.now() - started >= waitMs) {
