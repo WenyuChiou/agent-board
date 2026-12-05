@@ -1804,6 +1804,8 @@ ${pageSession === '' ? '' : `<script type="application/json" id="page-session">$
 </html>
 `
 
+export const MOVED_LINK = /^http:\/\/127\.0\.0\.1:\d{1,5}\/open\/[A-Za-z0-9_-]{16,}$/
+
 const PAGE_SCRIPT = String.raw`
 (function () {
   'use strict';
@@ -5342,7 +5344,13 @@ const PAGE_SCRIPT = String.raw`
     call('/api/board', undefined, boardAbort ? boardAbort.signal : undefined, isNow === true).then(function (data) {
       if (isClosed || pollPage !== pageId || ask !== boardAsk) return;
       // A newer page took over: this one stops asking and says so, once (#265).
-      if (data.moved) { showMoved(data.superseded === true); return; }
+      if (data.moved) {
+        if (data.superseded !== true && typeof data.next === 'string' && ${MOVED_LINK}.test(data.next)) {
+          isClosed = true;
+          location.replace(data.next);
+        } else showMoved(data.superseded === true);
+        return;
+      }
       if (data.unchanged) { reachable(); heardFromBoard(); maybeShowAway(); return; }
       if (!data.ok || !data.model) {
         // The board answered, but with no board to show: the rows on the page are as old as the last good read.
