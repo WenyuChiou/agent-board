@@ -848,7 +848,7 @@ export const EN: Strings = {
   prunedJoin: (parts: readonly string[]): string => (parts.length < 2 ? parts.join('') : `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}`),
   prunedLine: (list: string, days: number): string => `Cleared ${list} in the last ${days} days`,
   reporterFailed: (reason: string): string => reason === 'LOCK_BUSY'
-    ? `The report could not be saved (${reason}); run agent-board doctor to find out why.`
+    ? `The report could not be saved (${reason}): another program is saving, or one that just ended left its lock. Try again in 30 seconds; if it still fails, run agent-board doctor.`
     : `The report could not be saved (${reason}); check the progress file and retry.`,
   reporterInvalidStep: (step: string): string => `Cannot read the step "${step}". Write it as "- [ ] step".`,
   reporterLockDenied: 'Can\'t create files next to progress.md (permission denied); check the folder permissions and retry.',
@@ -1007,6 +1007,7 @@ export const EN: Strings = {
     owners: { alive: 'held by a live owner', dead: 'owner gone', unreadable: 'owner unreadable', unknown: 'unknown', untrusted: 'untrusted', trusted: 'trusted' },
     unavailable: ['This check could not finish', 'Check access to the board files or the running server'],
     lock: ['Board writes can be blocked', 'After confirming no writer holds the lock, move it aside'],
+    lockAging: ['Saves are refused until this lock is 30 seconds old', 'Try again in 30 seconds; the next save then clears it'],
     hooks: ['Agent reports may be missing', 'Check the named agent and error code'],
     saves: ['Progress could not be saved', 'Check the shared lock and retry the save'],
     claude: ['A desktop Code tab can be hidden as a run', 'Update Agent Board to 0.26.0 or later and reopen the session'],
