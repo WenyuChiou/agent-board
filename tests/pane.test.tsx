@@ -1954,9 +1954,11 @@ test('a synthetic journal read failure preserves the count only until the local 
 })
 
 test('the pane names doctor --fix for a busy lock', async ($, on) => {
+  const at = Date.parse('2026-10-16T12:00:00.000Z')
   const world: World = {
     files: new Map([[FILE, '## demo-1\n### Demo task\n- [?] Demo step\n']]),
     mtime: 1,
+    at,
     hasTasks: true,
     store: { lang: 'en', autoConnectOff: true, inboxDone: {}, notifyOff: true },
   }
@@ -1964,7 +1966,10 @@ test('the pane names doctor --fix for a busy lock', async ($, on) => {
   await $.session.start({ cwd: '/work/demo-1', surface: 'desktop', isInteractive: true })
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
   const lock = `${FILE}.agent-board-lock`
-  world.files.set(lock, JSON.stringify({ version: 1, pid: 2 ** 31 - 1, token: 'a'.repeat(32) }))
+  // A crash mid-write: no owner can be read and the lock is a minute old. The
+  // plugin host may have no process to ask about a pid, so this lock needs none.
+  world.files.set(lock, '{"version":1')
+  world.mtimes = { ...world.mtimes, [lock]: at - 60_000 }
   await ui.press({ key: 'demo-1::Demo task::0::done' })
   expect(await ui.find({ type: 'Text', text: 'Saving is blocked by a lock that a crash left behind. Run agent-board doctor --fix.' })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: EN.journalFailed })).toBeUndefined()
@@ -1988,7 +1993,8 @@ test("a journal run while a live writer holds the lock leaves the pane's crash b
   engineBeneath(on, world)
   await $.session.start({ cwd: '/work/demo-1', surface: 'desktop', isInteractive: true })
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
-  world.files.set(lock, JSON.stringify({ version: 1, pid: process.pid, token: 'a'.repeat(32) }))
+  // A writer that took the lock just now: whatever its pid, a fresh lock is not stuck.
+  world.files.set(lock, JSON.stringify({ version: 1, pid: 4242, token: 'a'.repeat(32) }))
   world.mtimes = { ...world.mtimes, [lock]: at }
   await ui.press({ key: 'demo-1::Demo task::0::done' })
   expect(await ui.find({ type: 'Text', text: EN.sharedLockTerminal })).toBeUndefined()
