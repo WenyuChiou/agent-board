@@ -25,3 +25,11 @@ export const lockOwnerOf = (text: string): { pid?: number; isReadable: boolean }
 
 export const isSharedLockStuck = (owner: LockOwnerState, ageMs: number): boolean =>
   (owner === 'dead' || owner === 'unreadable') && ageMs >= LOCAL_LOCK_STALE_MS
+
+// A lock whose owner is gone but that is younger than the stale time refuses every write until it ages out, and the
+// first write after that clears it (#2309). The writers do not take it back at once: "owner gone" is not yet proven the
+// same way by every lock reader (#2151: EPERM reads as dead in one and alive in others, and a pid from another pid
+// namespace can read as gone while its writer runs), so the age rule stays the only proof for progress.md. Doctor names
+// this state instead of calling the lock OK, and its fix is to wait.
+export const isSharedLockAging = (owner: LockOwnerState, ageMs: number): boolean =>
+  owner === 'dead' && ageMs < LOCAL_LOCK_STALE_MS
