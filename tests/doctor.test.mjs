@@ -449,6 +449,32 @@ test('--fix leaves a lock younger than the stale time', t => {
   assert.deepEqual(snapshot(f.home), before)
 })
 
+// #2309: a program that ended while it held the lock leaves a record whose process is gone. A report that meets it
+// within the stale time is refused; it must say to wait, and doctor must not call that lock OK meanwhile.
+test('a report that meets a just-ended program\'s lock says to wait, and doctor does not call that lock OK (#2309)', t => {
+  const f = fixture(t)
+  const record = owner(DEAD_PID)
+  writeFileSync(f.lock, record)
+  const report = spawnSync(process.execPath, [f.script, '--report', '--agent', 'codex', '--lang', 'en'], {
+    cwd: f.home, env: { ...f.env, CODEX_THREAD_ID: 'a1b2c3d4-0000-4000-8000-000000002309' }, encoding: 'utf8', timeout: 15_000, windowsHide: true,
+    input: JSON.stringify({ title: 'Synthetic report', state: 'working', steps: ['- [~] Synthetic step'] }),
+  })
+  assert.equal(report.status, 1, report.stderr)
+  assert.match(report.stderr, /\(LOCK_BUSY\): .*Try again in 30 seconds; if it still fails, run agent-board doctor\./)
+  assert.equal(readFileSync(f.progress, 'utf8'), '## synthetic\n')
+  const lock = readChecks(f.doctor('--json'), 1).find(check => check.check === 'lock')
+  assert.equal(lock.owner, 'dead')
+  assert.ok(lock.ageMs < 30_000, `lock age ${lock.ageMs} ms`)
+  assert.equal(lock.status, 'finding')
+  assert.equal(lock.code, 'LOCK_OWNER_GONE')
+  const plain = f.doctor()
+  assert.equal(plain.status, 1, plain.stderr)
+  assert.doesNotMatch(plain.stdout, /^OK Shared lock/m)
+  assert.match(plain.stdout, /^Shared lock LOCK_OWNER_GONE .* — Try again in 30 seconds; the next save then clears it$/m)
+  // Doctor waits like the writers do: a lock this young is never moved, whoever made it.
+  assert.equal(readFileSync(f.lock, 'utf8'), record)
+})
+
 test('--fix does not move a lock whose owner cannot be checked', t => {
   const f = fixFixture(t, "if (stage === 'owner') return 'unknown'")
   expired(f.lock, owner(2 ** 31 - 1))
