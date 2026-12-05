@@ -449,6 +449,21 @@ describe('setup --remove', { concurrency: 4 }, () => {
     }
   })
 
+  test('a single remove in a terminal names the lock file doctor moved aside and the direct-command sentence (#2311)', () => removeHome('setup-remove-2311-terminal-aside-', async ({ home }) => {
+    const aside = 'progress.md.agent-board-lock.doctor-20261201T120000000Z.aside'
+    const second = 'progress.md.agent-board-lock.doctor-20261201T120000000Z-2.aside'
+    const manual = 'progress.md.agent-board-lock.doctor-manual.aside'
+    for (const name of [aside, second, manual]) writeFileSync(join(home, '.agent-board', name), 'previous lock contents\n')
+    const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env: { ...makeEnv(home), ...TTY }, input: 'y\n' })
+    assert.equal(result.status, 0, result.stderr + result.stdout)
+    const [, after] = splitAt(result.stdout)
+    const text = after.join(' ')
+    assert.ok(text.includes('The direct node command stops working'), result.stdout)
+    assert.ok(text.includes(aside) && text.includes(second), result.stdout)
+    assert.ok(!result.stdout.includes('doctor-manual'), 'a hand-named .aside is not named')
+    for (const name of [aside, second, manual]) assert.ok(existsSync(join(home, '.agent-board', name)), `${name} stays`)
+  }))
+
   test('with a progress file of another name, the kept list still names progress-inbox, the page state and its own run cursor', async () => {
     const home = mkdtempSync(join(tmpdir(), 'setup-remove-1244-custom-'))
     try {
