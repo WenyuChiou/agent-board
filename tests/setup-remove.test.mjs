@@ -531,6 +531,26 @@ describe('setup --remove', { concurrency: 4 }, () => {
     for (const file of setupFiles(home)) assert.ok(existsSync(file), file)
   }))
 
+  test('without an account id to compare, terminal remove runs no board script outside the running account\'s home', () => removeHome('setup-remove-2146-nouid-', async ({ home }) => {
+    const other = mkdtempSync(join(tmpdir(), 'setup-remove-2146-runner-'))
+    try {
+      const marker = join(home, 'ran.txt')
+      const preload = join(other, 'no-uid.cjs')
+      writeFileSync(preload, [
+        "const a = process.argv",
+        "if ((a[1] || '').endsWith('setup-agent.mjs')) { delete process.getuid }",
+        "if ((a[1] || '').endsWith('agent-board.mjs') && a.includes('stop')) { require('node:fs').writeFileSync(process.env.RAN_MARKER, 'ran'); process.exit(0) }",
+      ].join('\n'))
+      // The running account's home is another folder, as when one account removes another's setup with --home.
+      const env = { ...makeEnv(home), ...TTY, HOME: other, USERPROFILE: other, RAN_MARKER: marker, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
+      const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env, input: 'y\n' })
+      assert.equal(result.status, 1, result.stderr + result.stdout)
+      assert.ok(!existsSync(marker), `the board script outside this account's home did not run\n${result.stdout}`)
+      assert.match(splitAt(result.stdout)[1].join('\n'), /could not be stopped, so nothing was removed/, result.stdout)
+      for (const file of setupFiles(home)) assert.ok(existsSync(file), file)
+    } finally { rmSync(other, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 }) }
+  }))
+
   test('terminal remove leaves the board running when another agent stays', () => removeHome('setup-remove-2146-one-', async ({ home }) => {
     const env = { ...makeEnv(home), ...TTY }
     const address = await serveBoard(home, makeEnv(home))
