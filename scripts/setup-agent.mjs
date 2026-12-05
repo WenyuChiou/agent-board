@@ -1,6 +1,6 @@
 // Preview every selected target before applying any of them. Each target keeps its own
 // ownership record while sharing one script, skill and local progress file.
-import { closeSync, existsSync, lstatSync, openSync, readFileSync, readSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, lstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isatty } from 'node:tty'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
@@ -1091,8 +1091,11 @@ const main = () => {
       if (typeof process.getuid === 'function') {
         try { isOwnScript = statSync(boardScript).uid === process.getuid() } catch {}
       } else {
-        const inside = relative(resolve(homedir()), resolve(boardScript))
-        isOwnScript = inside !== '' && inside.split(sep)[0] !== '..' && !isAbsolute(inside)
+        // Both by their real paths, so a link or junction inside the home cannot lead the check outside it.
+        try {
+          const inside = relative(realpathSync.native(homedir()), realpathSync.native(boardScript))
+          isOwnScript = inside !== '' && inside.split(sep)[0] !== '..' && !isAbsolute(inside)
+        } catch {}
       }
       const stop = isOwnScript ? startOwn(boardScript, [...boardStep(first, undefined, []).argv, 'stop'], { encoding: 'utf8', windowsHide: true }) : undefined
       // A board left running keeps its script, so the stop command named here can still run it.
