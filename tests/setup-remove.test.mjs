@@ -540,7 +540,9 @@ describe('setup --remove', { concurrency: 4 }, () => {
       : spawn(process.execPath, [script, file, path, String(status), log], { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] })
     await new Promise((done, fail) => { child.stdout.once('data', done); child.once('exit', () => fail(new Error('the stand-in board ended before it was ready'))) })
     const requests = () => existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : []
-    return { child, requests, stop: () => { try { child.kill() } catch {} } }
+    // The stand-in itself too: under a shell it is not the child, and one left running would keep the test file open.
+    const pid = JSON.parse(readFileSync(file, 'utf8')).pid
+    return { child, requests, stop: () => { for (const one of [pid, child.pid]) { try { process.kill(one) } catch {} } } }
   }
   const removeYes = (home, env = {}) => answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env: { ...makeEnv(home), ...TTY, ...env }, input: 'y\n' })
   const stoppedNothing = (home, result, read, before) => {
