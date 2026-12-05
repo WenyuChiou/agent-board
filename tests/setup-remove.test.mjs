@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
-import { chownSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, chownSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, test } from 'node:test'
@@ -579,6 +579,22 @@ describe('setup --remove', { concurrency: 4 }, () => {
       rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
     }
   })
+
+  test('terminal remove runs no board script in a folder another account could swap it in', { skip: process.platform === 'win32' && 'POSIX folder modes' }, () => removeHome('setup-remove-2146-swap-', async ({ home }) => {
+    const marker = join(home, 'ran.txt')
+    const preload = join(home, 'mark-run.cjs')
+    writeFileSync(preload, "const a = process.argv; if ((a[1] || '').endsWith('agent-board.mjs') && a.includes('stop')) { require('node:fs').writeFileSync(process.env.RAN_MARKER, 'ran'); process.exit(0) }\n")
+    // Any account may rename files in the data folder, so the script checked could be another one when it runs.
+    chmodSync(join(home, '.agent-board'), 0o777)
+    try {
+      const env = { ...makeEnv(home), ...TTY, RAN_MARKER: marker, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
+      const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env, input: 'y\n' })
+      assert.equal(result.status, 1, result.stderr + result.stdout)
+      assert.ok(!existsSync(marker), `the board script in a folder others can write did not run\n${result.stdout}`)
+      assert.match(splitAt(result.stdout)[1].join('\n'), /could not be stopped, so nothing was removed/, result.stdout)
+      for (const file of setupFiles(home)) assert.ok(existsSync(file), file)
+    } finally { chmodSync(join(home, '.agent-board'), 0o700) }
+  }))
 
   test('terminal remove leaves the board running when another agent stays', () => removeHome('setup-remove-2146-one-', async ({ home }) => {
     const env = { ...makeEnv(home), ...TTY }
