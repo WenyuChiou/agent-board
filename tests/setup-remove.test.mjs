@@ -477,13 +477,11 @@ describe('setup --remove', { concurrency: 4 }, () => {
     let pid
     try { pid = JSON.parse(readFileSync(recordOf(home, progress), 'utf8')).pid } catch {}
     if (!Number.isInteger(pid) || pid <= 0) {
-      // The board runs but cannot be waited for. Ask it to close by the address it printed as well as by `stop` (which
-      // reads the same record), keep the home since its exit is unconfirmed, and fail.
+      // The board runs but cannot be waited for. `stop` is tried, though it reads the same record and may not reach the
+      // board (the printed address is a one-use link that carries no close token), so the home is kept and the test fails.
       unconfirmedHomes.add(home)
       await runNode(script, ['--home', home, 'stop'], { cwd: home, env }).catch(() => {})
-      const token = new URL(address).searchParams.get('t')
-      if (token) await fetch(new URL('/api/close', address), { method: 'POST', headers: { 'x-board-token': token, 'content-type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(3000) }).catch(() => {})
-      assert.fail(`the board's address record names no process: ${pid}; ${home} is kept`)
+      assert.fail(`the board's address record names no process: ${pid}; it may still run, and ${home} is kept`)
     }
     startedBoards.set(home, [...startedBoards.get(home) ?? [], pid])
     return address
