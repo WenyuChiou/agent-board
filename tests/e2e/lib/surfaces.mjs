@@ -383,6 +383,24 @@ export const pageDom = async (source, first, post, { clipboard = true, legacyCop
   }
 }
 
+// Open the same view and folds a person uses before reading their rows.
+export const openBoardView = (dom, view, ...folds) => {
+  const shell = dom.node('shell')
+  if (shell.getAttribute('data-view') !== view) dom.node('view-' + view).click()
+  assert.equal(shell.getAttribute('data-view'), view)
+  const buttons = node => node.childNodes.flatMap(child => [...(child.tag === 'button' ? [child] : []), ...buttons(child)])
+  for (const fold of folds) {
+    const { root = 'board', label = fold } = fold
+    const toggle = buttons(dom.node(root)).find(button =>
+      (button.getAttribute('aria-expanded') !== null || button.className === 'link list-more') &&
+      (typeof label === 'string' ? button.textContent.trim().startsWith(label) : label.test(button.textContent.trim())))
+    assert.ok(toggle, `Fold missing: ${label}`)
+    const isClosed = toggle.getAttribute('aria-expanded') === 'false'
+    const hasMore = toggle.className === 'link list-more' && !toggle.hidden
+    if (isClosed || hasMore) toggle.click()
+  }
+}
+
 export const serve = {
   // lifetimeMs: how long the kill check waits, from the server's start, before it stops a server
   // nobody stopped; idleMinutes: the page's own idle exit. A long run (the soak) raises both. The
@@ -503,7 +521,8 @@ export const serve = {
       // does not ask the server, so after a hard crash a leftover file and a reused pid would pass:
       // a caller that ends the server itself first asks it (as killRecorded and the soak do).
       const visible = async () => { await page(); return dom.visible() }
-      return { url: url.href, get, post, page, visible, press, pressPage, stop, pid, isOwned: () => isRecorded() && alive(), get dom() { return dom }, get pollMs() { return dom?.pollMs } }
+      const openView = async (view, ...folds) => { await page(); openBoardView(dom, view, ...folds) }
+      return { url: url.href, get, post, page, visible, openView, press, pressPage, stop, pid, isOwned: () => isRecorded() && alive(), get dom() { return dom }, get pollMs() { return dom?.pollMs } }
     } catch (error) {
       await stop()
       throw error

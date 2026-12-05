@@ -234,6 +234,7 @@ describe('L3 across agents and sessions', () => {
       assert.equal(before.stopped.filter(one => one.title === 'Resume gateway publishing').length, 1)
       block(world, { agent: 'codex', state: 'working', title: 'Resume gateway publishing', steps: ['- [~] Publish routes'] })
       // The resumed task is a row under Working now, in place of its line on the shelf of stopped work.
+      await server.openView('working')
       await seenPageWithin(server, text => text.includes('Resume gateway publishing'), PAGE_MS, { read: async () => { await server.page(); return server.dom.section('working') } })
       const after = (await server.get('/api/board')).json().model
       const rows = [...after.groups.flatMap(group => group.rows), ...after.stopped]

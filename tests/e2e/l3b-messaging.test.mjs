@@ -7,7 +7,7 @@ import { performance } from 'node:perf_hooks'
 import { CONNECTOR_POLL_MS, GAPS, NATIVE_RECEIVERS, RECEIVERS, SENDERS, openHub, receiptBudget, withHub } from './lib/hub.mjs'
 import { knownFailure } from './lib/known.mjs'
 import { noMachineIds, noSilentPress, seenWithin } from './lib/expect.mjs'
-import { pageDom, print, run, serve, terminal } from './lib/surfaces.mjs'
+import { pageDom, print, run, serve, terminal, openBoardView } from './lib/surfaces.mjs'
 import { makeWorld } from './lib/world.mjs'
 import { EN } from '../../hooks/strings-en.ts'
 import { BLOCKS, LIVE_SESSIONS, PAGE_MS } from './lib/budget.mjs'
@@ -39,6 +39,7 @@ test('messages: a Codex session with no poller takes a page message on its next 
       const response = await server.post(request.path, request.body)
       return { ok: response.status < 400, json: async () => response.json() }
     })
+    openBoardView(page, 'all', EN.pgOthers)
     const card = page.cards().find(one => page.buttons(one).some(button => button.textContent.startsWith('Queue for Codex')))
     assert.ok(card, page.text())
     assert.ok(page.buttons(card).some(button => button.textContent === EN.pgCopyAnswer))

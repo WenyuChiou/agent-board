@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process'
 import test from 'node:test'
 import { BOARD_SCRIPT } from '../hooks/board-script.ts'
 import { pageFixture as fixture, PAGE_NOW } from './page-reader-fixture.mjs'
-import { pageDom } from './e2e/lib/surfaces.mjs'
+import { openBoardView, pageDom } from './e2e/lib/surfaces.mjs'
 
 registerHooks({ resolve(specifier, context, next) {
   try { return next(specifier, context) } catch (error) {
@@ -404,6 +404,7 @@ test('the page and JSON keep completions five minutes and two days old on the sa
     assert.equal(refs.length, 2)
     assert.deepEqual(refs.map(ref => model.finished.find(one => one.key === ref.key).title).sort(), [...titles].sort())
     const dom = await pageDom(f.runtime.servePage(EN, 'synthetic'), model)
+    openBoardView(dom, 'all', EN.pgDone)
     for (const title of titles) assert.ok(dom.node('board').readText.includes(title))
     writeFileSync(join(f.root, 'fresh-reader.mjs'), `globalThis.AGENT_BOARD = ${JSON.stringify({ path: f.path, lang: 'en' })}\n${BOARD_SCRIPT}`)
     writeFileSync(join(f.root, 'clock.cjs'), `Date.now = () => ${NOW}\n`)
@@ -535,6 +536,8 @@ test('the production page API and rendered page retain cut-off block notices', a
     const model = await f.api()
     assert.ok(model.health?.some(line => /cut off when its session crashed/.test(line)), JSON.stringify(model))
     const dom = await pageDom(f.runtime.servePage(EN, 'synthetic'), model)
+    for (const line of model.health) assert.ok(dom.visible().includes(line))
+    openBoardView(dom, 'all', EN.pgStopped)
     assert.match(dom.node('board').readText, /Cut-off task/)
     for (const line of model.health) assert.ok(dom.node('board').readText.includes(line))
   } finally { await f.close() }
@@ -585,6 +588,7 @@ test('a hand-kept task with no due date shows no time rather than "Unknown time"
   try {
     const model = await f.api()
     const dom = await pageDom(f.runtime.servePage(EN, 'synthetic'), model)
+    openBoardView(dom, 'all', EN.pgOthers)
     const text = dom.node('board').readText
     assert.ok(text.includes('Renew the synthetic passport'), text)
     assert.ok(!text.includes(EN.pgUnknownAge), text)
@@ -598,6 +602,7 @@ test('a hand-kept task with a due date shows it on its row in place of the unkno
     const row = model.groups.flatMap(group => group.rows).find(one => one.title === 'Pay the synthetic invoice')
     assert.ok(row?.due, JSON.stringify(model.groups))
     const dom = await pageDom(f.runtime.servePage(EN, 'synthetic'), model)
+    openBoardView(dom, 'all', EN.pgOthers)
     const text = dom.node('board').readText
     assert.ok(text.includes(row.due), text)
     assert.ok(!text.includes(EN.pgUnknownAge), text)
