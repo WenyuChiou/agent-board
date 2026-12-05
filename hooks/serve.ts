@@ -138,7 +138,8 @@ export const routeText = (line: RouteLine, canSend: boolean, agent: string, s: S
     // The Codex desktop app receiver runs the turn only once the app has let go of the conversation (#557): its card says so.
     // An OpenClaw chat that is open does not show a background turn until it is opened again (#2039).
     // A Codex terminal session whose window closed is resumed the same way, and its reply waits while Codex holds it (#2037).
-    : line === 'reopen' ? (agent === 'codex' && surface === SURFACE_IDS.codexApp ? s.serveLineReopenCodexApp : agent === 'codex' && surface === SURFACE_IDS.codexCli ? s.serveLineReopenCodexCli : agent === 'openclaw' ? s.serveLineReopenOpenClaw : s.serveLineReopen)
+    // One the daemon ended says what Send does, not that its window is closed, which the board cannot know.
+    : line === 'reopen' ? (agent === 'codex' && surface === SURFACE_IDS.codexApp ? s.serveLineReopenCodexApp : agent === 'codex' && surface === SURFACE_IDS.codexCli ? (state === 'ended' ? s.serveLineReopenCodexEnded : s.serveLineReopenCodexCli) : agent === 'openclaw' ? s.serveLineReopenOpenClaw : s.serveLineReopen)
     : s.serveLineNone
   return canSend || line === 'none' ? text : `${text} ${s.serveLineUnrecorded}`
 }

@@ -1090,6 +1090,7 @@ export const ZH_CN: Strings = {
   serveLineStepEnd: '它正在工作，这一步结束后会收到。',
   serveLineReopen: '发送会在后台执行这一轮；打开它的窗口就能看到。',
   serveLineReopenCodexApp: '发送后会等 app 完全退出（只关窗口不算）再在后台执行这一轮，在那之前回复会在这里等待；之后打开这段对话就能看到。',
+  serveLineReopenCodexEnded: '发送会在电脑上恢复这段对话，并在后台执行这一轮；对话还被占着时回复会在这里等待并重试，没有时间上限，之后打开这段对话就能看到。',
   serveLineReopenCodexCli: '它的窗口已关闭，发送会在后台执行这一轮；对话还被占着时回复会在这里等待并重试，没有时间上限，之后打开这段对话就能看到。',
   serveLineReopenOpenClaw: '发送会在后台执行这一轮；重新打开对话就能看到。',
   serveReopenRunning: '正在后台执行这一轮；打开它的窗口就能看到。',
