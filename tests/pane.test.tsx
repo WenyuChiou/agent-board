@@ -1980,7 +1980,7 @@ test('the pane names doctor --fix for a busy lock', async ($, on) => {
   await ui.unmount()
 })
 
-test("a journal run while a live writer holds the lock leaves the pane's crash banner off", async ($, on) => {
+test("a journal run while a lock taken a moment ago is held leaves the pane's crash banner off", async ($, on) => {
   const at = Date.parse('2026-10-16T12:00:00.000Z')
   const lock = `${FILE}.agent-board-lock`
   const world: World = {
@@ -1993,8 +1993,9 @@ test("a journal run while a live writer holds the lock leaves the pane's crash b
   engineBeneath(on, world)
   await $.session.start({ cwd: '/work/demo-1', surface: 'desktop', isInteractive: true })
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
-  // A writer that took the lock just now: whatever its pid, a fresh lock is not stuck.
-  world.files.set(lock, JSON.stringify({ version: 1, pid: 4242, token: 'a'.repeat(32) }))
+  // A writer took the lock this instant and has not finished its record. The owner
+  // cannot be read, as in the stuck row above, so only the lock's age keeps the banner off.
+  world.files.set(lock, '{"version":1')
   world.mtimes = { ...world.mtimes, [lock]: at }
   await ui.press({ key: 'demo-1::Demo task::0::done' })
   expect(await ui.find({ type: 'Text', text: EN.sharedLockTerminal })).toBeUndefined()
