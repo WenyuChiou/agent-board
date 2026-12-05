@@ -235,6 +235,16 @@ let s = wordsNow()
 // press or view that wrote and then failed still says files may have changed.
 let writes = 0
 let isSharedLockBlocked = false
+// The shared lock as a write of this run found it stuck (its time and record). Later writes skip
+// the 2 s wait on that same lock, so a stuck lock costs one wait per run, not one per view (#2293);
+// a lock that changed or went is tried as usual.
+let stuckLock: string | null = null
+const sharedLockMark = (): string | null => {
+  try {
+    const file = sharedLock(path)
+    return `${statSync(file).mtimeMs}:${readFileSync(file, 'utf8')}`
+  } catch { return null }
+}
 
 class BoardFileError extends Error {
   readonly isLocked: boolean
@@ -1131,16 +1141,23 @@ const rewrite = (file: string, change: (text: string, isLast: boolean) => string
   // ledgers keeps their existing optimistic writes. Nested journal writes retain it.
   const isSharedFile = file === path || file.startsWith(`${path.replace(/\.md$/i, '')}-journal-`)
   if (!isWriting && isSharedFile) {
+    if (isSharedLockBlocked && stuckLock !== null && stuckLock === sharedLockMark()) throw new BoardFileError(file, 'LOCK_BUSY')
     try {
       return withLocalLock(sharedLock(path), () => {
         isSharedLockBlocked = false
+        stuckLock = null
         isWriting = true
         try { return rewrite(file, change, onReplaced) } finally { isWriting = false }
       })
     } catch (error) {
       if (error instanceof BoardFileError) throw error
       const isLockBusy = error instanceof Error && error.message === 'LOCK_BUSY'
-      if (isLockBusy) isSharedLockBlocked = hasStuckSharedLock()
+      if (isLockBusy) {
+        // Kept only when the lock read the same before and after the check, so a live writer's new lock is never kept as stuck.
+        const mark = sharedLockMark()
+        isSharedLockBlocked = hasStuckSharedLock()
+        stuckLock = isSharedLockBlocked && mark !== null && mark === sharedLockMark() ? mark : null
+      }
       if (isLockBusy && isSharedLockBlocked) throw new BoardFileError(file, 'LOCK_BUSY')
       throw fileError(file, isLockBusy ? { code: 'EBUSY' } : error, isLockBusy)
     }
