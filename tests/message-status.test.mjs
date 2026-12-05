@@ -372,7 +372,8 @@ const askSurfaces = (messaging, now = NOW + MINUTE, questionId = QUESTION) => {
   if (questionId !== null) v.waiting[0].questionId = questionId
   const o = { width: 120, isColor: false, messaging }
   return {
-    print: board.boardText(v, [], en, o),
+    print: board.boardText(v, [], en, { ...o, isQuestionsOpen: true }),
+    printDefault: board.boardText(v, [], en, o),
     watch: board.boardLayout(v, [], board.emptyBoardState, en, o).screen,
     json: boardJson.boardDocument(v, [], [], en, '/synthetic-home', false, now, group(now), undefined, messaging),
     page: serve.serveModel(v, [], en, new Set(), false, messaging, false, group(now)),
@@ -384,19 +385,27 @@ test("a question waiting on the person shows its answer's status on the page, th
   const cases = [
     // The answer to it, refused.
     ['rejected', { ...toSession, answers: QUESTION }, 'notDelivered', 'Not delivered · refused'],
-    // A message to its session that answers no question, as the page's card shows it.
-    ['accepted', toSession, 'delivered', `Delivered · ${en.minutesAgo(1)}`],
+    // An unbound message can be matched to the session's only open question.
+    ['accepted', toSession, 'delivered', `Delivered · ${en.minutesAgo(1)}`, true],
+    // An in-flight answer leaves Needs you and remains visible with its receipt.
+    ['queuedForHook', { ...toSession, answers: QUESTION }, 'queued', `Queued · at its next turn · ${en.minutesAgo(1)}`, true],
     // The answer, accepted before the session last reported.
-    ['accepted', { ...toSession, answers: QUESTION, updated: BLOCK_AT - MINUTE }, 'answered', 'Answered · on the board'],
+    ['accepted', { ...toSession, answers: QUESTION, updated: BLOCK_AT - MINUTE }, 'answered', 'Answered · on the board', true],
   ]
-  for (const [name, fields, state, line] of cases) {
+  for (const [name, fields, state, line, isHandled = false] of cases) {
     const read = askSurfaces(messagingOf(name, undefined, fields))
     const where = `${name} ${JSON.stringify(fields)}`
     for (const surface of ['print', 'watch']) assert.ok(linesUnder(read[surface], 'Choose the limit').includes(line), `${surface}, ${where}: no "${line}"
 ${read[surface]}`)
-    const card = [...read.json.needs, ...read.json.queued][0]
+    // A card still in current asks shows its line in the default --print too.
+    if (!isHandled) assert.ok(linesUnder(read.printDefault, 'Choose the limit').includes(line), `default print, ${where}: no "${line}"
+${read.printDefault}`)
+    const card = (isHandled ? read.json.queued : read.json.needs)[0]
     assert.equal(card?.message?.state, state, where)
     assert.equal(card?.message?.line, line, where)
+    assert.equal(read.json.counts.needs, isHandled ? 0 : 1, where)
+    assert.deepEqual(read.page.view.needs.handled, isHandled ? [read.page.asks[0].key] : [], where)
+    assert.equal(read.page.counts.waiting, isHandled ? 0 : 1, where)
     assert.equal(read.page.asks[0]?.receipt?.shown?.state, state, `page, ${where}`)
     assert.equal(read.page.asks[0]?.receipt?.shown?.line, line, `page, ${where}`)
   }
@@ -452,10 +461,11 @@ test('a fresh claim on the page reads from its stored receipt only, live connect
       assert.equal(receipt?.shown?.line, statusOf(one, NOW + later)?.line, where)
     }
   }
-  // A Codex app turn the receiver still holds is the one reading only the page makes: delivered while it holds it.
+  // A Codex app turn reads delivered while its stored hold lasts, and unsure once lost, with or without live connections.
   const app = at(one, { isAfterAppQuit: true })
-  assert.equal(serve.rowReceipt('codex', 's1', [app], NOW + MINUTE, en, undefined, undefined, [connection]).receipt?.shown?.state, 'delivered')
-  assert.equal(serve.rowReceipt('codex', 's1', [app], NOW + MINUTE, en, undefined, undefined, []).receipt?.shown?.state, 'unsure')
+  assert.equal(serve.rowReceipt('codex', 's1', [at(app, { holdUntil: NOW + 10 * MINUTE })], NOW + MINUTE, en, undefined, undefined, []).receipt?.shown?.state, 'delivered')
+  assert.equal(serve.rowReceipt('codex', 's1', [app], NOW + MINUTE, en, undefined, undefined, [connection]).receipt?.shown?.state, 'unsure')
+  assert.equal(serve.rowReceipt('codex', 's1', [at(app, { holdUntil: NOW + MINUTE })], NOW + MINUTE, en, undefined, undefined, [connection]).receipt?.shown?.state, 'unsure')
 })
 
 test('the page, the terminal board, --print and --json say the same words for every delivery state', () => {

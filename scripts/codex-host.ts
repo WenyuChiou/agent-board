@@ -3,6 +3,7 @@ import type { ChildProcess } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { closeSync, fstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { dataFolder, isRefused, startProgram } from './child-start.mjs'
 
 type Json = Record<string, unknown>
 // The version a Codex names in its answer to `initialize` (`codex_cli_rs/0.169.0 (…)`), or null when it names none, read as
@@ -46,7 +47,7 @@ export const codexConfigHash = (codexHome: string): string | null | undefined =>
 
 // npm installs on Windows put only shims on PATH; run the package's own native
 // binary directly and never a .cmd through a shell.
-export const findCodexExecutable = (pathValue: string, platform: string, arch: string): string | undefined => {
+export const findCodexExecutable = (pathValue: string, platform: string, arch: string, refused: (file: string) => boolean = isRefused): string | undefined => {
   for (const entry of pathValue.split(platform === 'win32' ? ';' : ':')) {
     // Windows allows a PATH entry in quotes.
     const directory = platform === 'win32' ? entry.replace(/^"(.*)"$/, '$1') : entry
@@ -54,7 +55,7 @@ export const findCodexExecutable = (pathValue: string, platform: string, arch: s
     try {
       const file = realpathSync(join(directory, platform === 'win32' ? 'codex.exe' : 'codex'))
       const stat = statSync(file)
-      if (stat.isFile() && (platform === 'win32' ? /\.exe$/i.test(file) : (stat.mode & 0o111) !== 0)) return file
+      if (stat.isFile() && (platform === 'win32' ? /\.exe$/i.test(file) : (stat.mode & 0o111) !== 0) && !refused(file)) return file
     } catch {}
     if (platform !== 'win32') continue
     try {
@@ -82,7 +83,7 @@ export const findCodexExecutable = (pathValue: string, platform: string, arch: s
       for (const base of [join(root, 'node_modules', '@openai', `codex-win32-${arch}`), root]) {
         try {
           const file = inside(join(base, 'vendor', triple, 'bin', 'codex.exe'))
-          if (file !== undefined) return file
+          if (file !== undefined && !refused(file)) return file
         } catch {}
       }
     } catch {}
@@ -92,10 +93,10 @@ export const findCodexExecutable = (pathValue: string, platform: string, arch: s
 
 // Auto-discovers the installed Codex binary: checks PATH, and on Windows
 // %LOCALAPPDATA%\OpenAI\Codex\bin (picking the newest version subdirectory by mtime).
-export const discoverCodexBinary = (env: Record<string, string | undefined> = process.env, platform = process.platform, arch = process.arch): string | undefined => {
+export const discoverCodexBinary = (env: Record<string, string | undefined> = process.env, platform = process.platform, arch = process.arch, refused: (file: string) => boolean = isRefused): string | undefined => {
   const pathKey = Object.keys(env).find(key => key.toLowerCase() === 'path')
   const pathValue = (pathKey ? env[pathKey] : undefined) ?? env.PATH ?? env.Path ?? ''
-  const fromPath = findCodexExecutable(pathValue, platform, arch)
+  const fromPath = findCodexExecutable(pathValue, platform, arch, refused)
   if (fromPath) return fromPath
   if (platform === 'win32' && env.LOCALAPPDATA) {
     const base = join(env.LOCALAPPDATA, 'OpenAI', 'Codex', 'bin')
@@ -118,7 +119,7 @@ export const discoverCodexBinary = (env: Record<string, string | undefined> = pr
           } catch {}
         }
       }
-      if (newest) return newest.file
+      if (newest && !refused(newest.file)) return newest.file
     } catch {}
   }
   return undefined
@@ -127,11 +128,12 @@ export const discoverCodexBinary = (env: Record<string, string | undefined> = pr
 // Inspects config.toml when Codex cannot be queried directly.
 // Returns false when config.toml is missing or has no trusted_hash entries;
 // otherwise returns 'unknown' because exact hook approval requires verification through Codex.
+export const codexTrustFromToml = (text: string): false | 'unknown' =>
+  /^\s*trusted_hash\s*=\s*['"][^'"]+['"]/m.test(text) ? 'unknown' : false
+
 export const inspectCodexConfigToml = (configToml: string): boolean | 'unknown' => {
   try {
-    const tomlText = readFileSync(configToml, 'utf8')
-    const hasTrustedHash = /^\s*trusted_hash\s*=\s*['"][^'"]+['"]/m.test(tomlText)
-    return hasTrustedHash ? 'unknown' : false
+    return codexTrustFromToml(readFileSync(configToml, 'utf8'))
   } catch {
     return false
   }
@@ -172,7 +174,7 @@ const matchingHooks = (response: Json, config: string, expected: readonly CodexH
 const killTree = (child: ChildProcess): void => {
   if (process.platform === 'win32' && child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
     try {
-      spawn(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe'), ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).on('error', () => child.kill()).on('exit', code => { if (code !== 0) child.kill() })
+      spawn(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe'), ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).on('error', () => child.kill()).on('exit', code => { if (code !== 0) child.kill() }) // start-ok: Windows taskkill by full path, ending a child that was started
       return
     } catch {}
   }
@@ -210,8 +212,8 @@ const client = (executable: string, timeoutMs = 5000, deadline?: number, initial
   const target = codexLaunchTarget(executable)
   // The app-server reads its home from CODEX_HOME: an explicit --codex-dir names another
   // directory, so the child must see that home or it answers for the inherited one (#1303).
-  const env = codexHome === undefined ? process.env : { ...process.env, CODEX_HOME: codexHome }
-  const child = /\.m?js$/i.test(target) ? spawn(process.execPath, [target, 'app-server', '--stdio'], { windowsHide: true, env }) : spawn(target, ['app-server', '--stdio'], { windowsHide: true, env })
+  // It runs in the data folder with a PATH built for it, never the project's folder or PATH (#2195).
+  const child = startProgram(target, ['app-server', '--stdio'], codexHome === undefined ? {} : { env: { ...process.env, CODEX_HOME: codexHome } })
   let next = 0, buffer = ''
   const pending = new Map<number, { resolve: (value: Json) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>()
   const fail = (): void => {
@@ -270,7 +272,7 @@ export const inspectCodexHooks = async (executable: string, config: string, expe
   const control = client(executable, timeoutMs, deadline, initializeMs, dirname(resolve(config)))
   try {
     await control.initialize()
-    const owned = ownedHooks(await control.request('hooks/list', { cwds: [process.cwd()] }), config, expected)
+    const owned = ownedHooks(await control.request('hooks/list', { cwds: [dataFolder()] }), config, expected)
     const problem = shapeProblem(owned, expected.length)
     // Codex calling one of our hooks anything but trusted is a no even in a shape this code does
     // not know: a new hash format untrusts the hooks without touching config.toml. A wrong no
@@ -293,18 +295,18 @@ export const readCodexVersion = async (executable: string, codexHome?: string): 
   } catch { return undefined } finally { control?.close() }
 }
 
-export const trustCodex = async (executable: string, config: string, groups: Record<string, unknown>, apply: boolean) => {
+export const trustCodex = async (executable: string, config: string, groups: Record<string, unknown>, apply: boolean, deadline?: number) => {
   const before = readFileSync(config, 'utf8')
   const expected = Object.entries(groups).map(([event, group]) => ({ event: event[0]!.toLowerCase() + event.slice(1), command: (group as { hooks: { command: string }[] }).hooks[0]!.command }))
   // Trust is written only for all seven; a read may cover fewer, the groups an update finds still installed (#1314).
   if (apply ? expected.length !== 7 : expected.length === 0 || expected.length > 7) throw new Error('SEVEN_OWNED_HOOKS_REQUIRED')
-  const control = client(executable, undefined, undefined, undefined, dirname(resolve(config)))
+  const control = client(executable, undefined, deadline, undefined, dirname(resolve(config)))
   // The version this Codex names, or null: the receiver delivers only from MIN_DAEMON_VERSION on (#2038). Undefined until it answers.
   let codexVersion: string | null | undefined
   try {
     codexVersion = codexVersionOf(await control.initialize())
     const list = async (): Promise<Hook[]> => {
-      const response = await control.request('hooks/list', { cwds: [process.cwd()] })
+      const response = await control.request('hooks/list', { cwds: [dataFolder()] })
       return matchingHooks(response, config, expected)
     }
     const hooks = await list()

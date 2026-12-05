@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process'
 import test from 'node:test'
 import { BOARD_SCRIPT } from '../hooks/board-script.ts'
 import { pageFixture as fixture, PAGE_NOW } from './page-reader-fixture.mjs'
-import { pageDom } from './e2e/lib/surfaces.mjs'
+import { openBoardView, pageDom } from './e2e/lib/surfaces.mjs'
 
 registerHooks({ resolve(specifier, context, next) {
   try { return next(specifier, context) } catch (error) {
@@ -19,7 +19,7 @@ const livePage = await import('../hooks/live-page.ts')
 const { liveBoardArgv, liveBoardPage, pageStatePath } = livePage
 const { keepInboxDone, isInboxFile } = await import('../hooks/inbox.ts')
 const { LEDGER_RENAMES } = await import('../hooks/ledger-move.ts')
-const { addPruned, sizeWarnings, storageDetails, prunedNote } = await import('../hooks/retention.ts')
+const { addPruned, storageDetails, prunedNote } = await import('../hooks/retention.ts')
 const { turnsFor, redact } = await import('../hooks/board.ts')
 const { countManualDone, cutBlockLines } = await import('../hooks/blocks.ts')
 const { handKeptSeenAt } = await import('../hooks/view.ts')
@@ -59,9 +59,9 @@ const publisher = () => {
     extract('const inboxFailure =', '\n\n// A claim can expire'),
     extract('const stalePageDone =', '\n\n// When each inbox file'),
   ].join('\n')
-  return new Function('d', `const { pageStatePath, pageDonePath, pageDoneHash, readPageDone, readPageState, keepInboxDone, addPruned, progressPath, inboxPath, turnsFor, wordsOf, isInboxFile, sepOf, redact, isWindows, sha256, psQuote, sizeWarnings, storageDetails, prunedNote, countManualDone, cutBlockLines, handKeptSeenAt, messageOf } = d;\n${stripTypeScriptTypes(selected)}\nreturn { syncPageState, pendingTurns, stalePageDone, isVerified: file => verifiedPageDone.has(file), warning: () => warningOf({ size: 0, projects: [] }, d.s, {}, d.at).warning }`)({
+  return new Function('d', `const { pageStatePath, pageDonePath, pageDoneHash, readPageDone, readPageState, keepInboxDone, addPruned, progressPath, inboxPath, turnsFor, wordsOf, isInboxFile, sepOf, redact, isWindows, sha256, psQuote, storageDetails, prunedNote, countManualDone, cutBlockLines, handKeptSeenAt, messageOf } = d;\n${stripTypeScriptTypes(selected)}\nreturn { syncPageState, pendingTurns, stalePageDone, isVerified: file => verifiedPageDone.has(file), warning: () => warningOf({ size: 0, projects: [] }, d.s, {}, d.at).warning }`)({
     ...livePage, LEDGER_RENAMES, keepInboxDone, addPruned, turnsFor, redact, isInboxFile, sha256, psQuote,
-    sizeWarnings, storageDetails, prunedNote, countManualDone, cutBlockLines, handKeptSeenAt,
+    storageDetails, prunedNote, countManualDone, cutBlockLines, handKeptSeenAt,
     progressPath: async engine => engine.taskPath,
     inboxPath: path => join(dirname(path), 'progress-inbox'),
     sepOf: path => path.includes('\\') ? '\\' : '/',
@@ -404,6 +404,7 @@ test('the page and JSON keep completions five minutes and two days old on the sa
     assert.equal(refs.length, 2)
     assert.deepEqual(refs.map(ref => model.finished.find(one => one.key === ref.key).title).sort(), [...titles].sort())
     const dom = await pageDom(f.runtime.servePage(EN, 'synthetic'), model)
+    openBoardView(dom, 'all', EN.pgDone)
     for (const title of titles) assert.ok(dom.node('board').readText.includes(title))
     writeFileSync(join(f.root, 'fresh-reader.mjs'), `globalThis.AGENT_BOARD = ${JSON.stringify({ path: f.path, lang: 'en' })}\n${BOARD_SCRIPT}`)
     writeFileSync(join(f.root, 'clock.cjs'), `Date.now = () => ${NOW}\n`)
@@ -535,23 +536,25 @@ test('the production page API and rendered page retain cut-off block notices', a
     const model = await f.api()
     assert.ok(model.health?.some(line => /cut off when its session crashed/.test(line)), JSON.stringify(model))
     const dom = await pageDom(f.runtime.servePage(EN, 'synthetic'), model)
+    for (const line of model.health) assert.ok(dom.visible().includes(line))
+    openBoardView(dom, 'all', EN.pgStopped)
     assert.match(dom.node('board').readText, /Cut-off task/)
     for (const line of model.health) assert.ok(dom.node('board').readText.includes(line))
   } finally { await f.close() }
 })
 
-test('the production page API renders the measured store warning and cleared counts', async () => {
+test('the production page API says nothing about a store past its old size limit and still shows what was cleared', async () => {
   const f = await fixture('', {}, { version: 1, at: NOW, inboxDone: {}, store: 2 * 1024 * 1024, pruned: { [TODAY]: { agent: 2, mirror: 3 } } })
   try {
     const model = await f.api()
-    assert.equal(model.warning, EN.boardLarge)
+    assert.equal(model.warning, undefined)
+    assert.equal(model.details, undefined)
     assert.ok(model.pruned?.includes(EN.prunedAgents(2)), JSON.stringify(model))
     assert.ok(model.pruned?.includes(EN.prunedSessions(3)), JSON.stringify(model))
-    const dom = await pageDom(f.runtime.servePage(EN, 'synthetic'), model)
-    assert.ok(!dom.node('board').readText.includes(model.warning))
-    assert.ok(!dom.node('board').readText.includes(EN.storeLarge('2.0', '1.5')))
-    assert.equal(dom.node('settings-storage').hidden, false)
-    assert.equal(dom.node('settings-storage-line').textContent, EN.storeLarge('2.0', '1.5'))
+    const html = f.runtime.servePage(EN, 'synthetic')
+    assert.doesNotMatch(html, /settings-storage/)
+    const dom = await pageDom(html, model)
+    assert.doesNotMatch(dom.node('board').readText, /\bMB\b/)
     assert.ok(dom.node('board').readText.includes(model.pruned))
   } finally { await f.close() }
 })
@@ -585,6 +588,7 @@ test('a hand-kept task with no due date shows no time rather than "Unknown time"
   try {
     const model = await f.api()
     const dom = await pageDom(f.runtime.servePage(EN, 'synthetic'), model)
+    openBoardView(dom, 'all', EN.pgOthers)
     const text = dom.node('board').readText
     assert.ok(text.includes('Renew the synthetic passport'), text)
     assert.ok(!text.includes(EN.pgUnknownAge), text)
@@ -598,6 +602,7 @@ test('a hand-kept task with a due date shows it on its row in place of the unkno
     const row = model.groups.flatMap(group => group.rows).find(one => one.title === 'Pay the synthetic invoice')
     assert.ok(row?.due, JSON.stringify(model.groups))
     const dom = await pageDom(f.runtime.servePage(EN, 'synthetic'), model)
+    openBoardView(dom, 'all', EN.pgOthers)
     const text = dom.node('board').readText
     assert.ok(text.includes(row.due), text)
     assert.ok(!text.includes(EN.pgUnknownAge), text)

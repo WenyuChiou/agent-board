@@ -1,7 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { createRequire, registerHooks } from 'node:module'
-import { appendFileSync, chmodSync, closeSync, copyFileSync, existsSync, linkSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, rmdirSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, closeSync, copyFileSync, existsSync, linkSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { availableParallelism, constants, setPriority, tmpdir } from 'node:os'
 import { basename, delimiter, dirname, join, resolve } from 'node:path'
 import { beforeEach, test as nodeTest } from 'node:test'
@@ -13,6 +13,7 @@ import { formatWriter } from './e2e/lib/faults.mjs'
 import { neverShown } from './fixtures/never-shown.mjs'
 import { hookOrDeferred, turnOrDeferred } from './helpers/deferred-turn.mjs'
 import { bundleFromDir } from '../scripts/bundle-text.mjs'
+import { startOwn } from '../scripts/child-start.mjs'
 import { reporterPs1, reporterSh } from '../hooks/hook-reporters.ts'
 import { deliveryText } from '../hooks/messaging.ts'
 import { EN } from '../hooks/strings-en.ts'
@@ -2136,6 +2137,9 @@ test('setup preserves malformed BOM-prefixed Codex hooks when it refuses install
 }))
 
 const setupAgent = (f, ...args) => observeSetupResult(() => spawnSync(process.execPath, [resolve('scripts/setup-agent.mjs'), '--home', f.home, '--codex-dir', join(f.home, '.codex'), '--grok-dir', join(f.home, '.grok'), '--hermes-dir', join(f.home, '.hermes'), ...args], { env: f.env, encoding: 'utf8', windowsHide: true, timeout: 30000 }))
+// A terminal setup answered yes (#2195): the one Codex setup starts runs after the yes, so the version line appears here, never in a preview.
+const setupAnswered = (f, ...args) => observeSetupResult(() => spawnSync(process.execPath, [resolve('scripts/setup-agent.mjs'), '--home', f.home, '--codex-dir', join(f.home, '.codex'), '--grok-dir', join(f.home, '.grok'), '--hermes-dir', join(f.home, '.hermes'), ...args], { env: { ...f.env, AGENT_BOARD_SETUP_TTY: '1' }, input: 'y\n', encoding: 'utf8', windowsHide: true, timeout: 30000 }))
+const saysAfterYes = (result, said) => result.stdout.split('\n').some(line => line.startsWith('Codex: ') && line.endsWith(said))
 
 const detectedSetupFixture = fn => fixture(f => {
   const bin = mkdtempSync(join(tmpdir(), 'setup commands-'))
@@ -2154,7 +2158,7 @@ const detectedSetupFixture = fn => fixture(f => {
     chmodSync(file, 0o755)
   }
   const run = (...args) => observeSetupResult(() => spawnSync(process.execPath, [resolve('scripts/setup-agent.mjs'), ...args], {
-    cwd: bin, env, encoding: 'utf8', windowsHide: true, timeout: 30000,
+    cwd: f.home, env, encoding: 'utf8', windowsHide: true, timeout: 30000,
   }))
   try { return fn({ ...f, env, fake, run }) }
   finally { rmSync(bin, { recursive: true, force: true }) }
@@ -2547,7 +2551,7 @@ test('setup prints a plain summary with each agent and the next steps, and --jso
     const codexStep = result.stdout.split(/\r?\n/).find(line => /^\d+\.\s+Codex[：:]/.test(line))
     assert.ok(codexStep, result.stdout)
     for (const text of ['--codex-trust', '--codex-bin', f.script, '/hooks']) assert.ok(codexStep.includes(text), codexStep)
-    assert.ok(codexStep.includes(`--codex-bin '${codex}'`), codexStep)
+    assert.ok(codexStep.includes(`--codex-bin '${realpathSync.native(codex)}'`), codexStep)
     assert.doesNotMatch(codexStep, /<full path to codex>/, 'a found executable replaces the placeholder')
     assert.match(result.stdout, /--apply/)
     assert.match(result.stdout, /agent-board/)
@@ -5169,6 +5173,24 @@ test('a reporter error is logged and the previous block is kept', () => fixture(
   assert.deepEqual(readFileSync(f.progress), held)
 }))
 
+test('a report stopped by the lock names agent-board doctor', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const lock = `${f.progress}.agent-board-lock`
+  const record = JSON.stringify({ version: 1, pid: process.pid, token: 'a'.repeat(32) })
+  f.save(lock, record)
+  const report = { session_id: session, title: 'Synthetic report', state: 'working', steps: ['- [~] Synthetic step'] }
+  const direct = f.command(['--codex-report', '--lang', 'en'], report)
+  assert.equal(direct.status, 1, direct.stderr)
+  assert.match(direct.stderr, /\(LOCK_BUSY\); run agent-board doctor to find out why\./)
+  const worker = join(f.root, 'agent-board-hook.mjs')
+  const hooked = startOwn(worker, ['--hook-version', '1', '--codex-report', '--agent', 'codex'], {
+    env: f.env, input: JSON.stringify(report), encoding: 'utf8', windowsHide: true, timeout: 10000,
+  })
+  assert.equal(hooked.status, 1, hooked.stderr)
+  assert.match(hookLog(f), /codex REPORTER_FAILED LOCK_BUSY\r?\n/)
+  assert.equal(readFileSync(lock, 'utf8'), record)
+}))
+
 test('every host\'s generated hook carries a timeout at or above its minimum', () => fixture(f => {
   const cases = [
     ['codex', ['.codex', 'hooks.json'], 3, 10],
@@ -6236,7 +6258,7 @@ test('the Codex trust preview names the config.toml it would change and changes 
   }
 }))
 
-test('a repeat setup preview after the hooks are trusted does not ask to trust them again', { skip: process.platform === 'win32' && 'setup finds Codex on the PATH only as a native .exe or an npm shim on Windows' }, () => fixture(f => {
+test('a repeat setup preview starts no Codex, so it keeps the trust step even after the hooks are trusted (#2195)', { skip: process.platform === 'win32' && 'setup finds Codex on the PATH only as a native .exe or an npm shim on Windows' }, () => fixture(f => {
   assert.equal(setupAgent(f, '--lang', 'en', '--agent', 'codex', '--apply').status, 0)
   const bin = join(f.home, 'bin')
   mkdirSync(bin, { recursive: true })
@@ -6247,9 +6269,9 @@ test('a repeat setup preview after the hooks are trusted does not ask to trust t
   const trusted = setupAgent(f, '--lang', 'en', '--agent', 'codex')
   assert.equal(trusted.status, 0, trusted.stderr)
   assert.match(trusted.stdout, /^Codex: already set up/m)
-  assert.doesNotMatch(trusted.stdout, /--codex-trust/)
+  // Trust is not known before a yes, and a preview is never one (#2195): the step stays, and the Codex on PATH is not started.
+  assert.match(trusted.stdout, /--codex-trust/)
   assert.doesNotMatch(trusted.stdout, /--serve/)
-  // Codex saying no keeps the step.
   writeFileSync(stateFile, JSON.stringify({ trusted: false }))
   const untrusted = setupAgent(f, '--lang', 'en', '--agent', 'codex')
   assert.equal(untrusted.status, 0, untrusted.stderr)
@@ -6325,14 +6347,16 @@ test('setup\'s Codex line names the version Codex gives against 0.169.0, and say
     f.save(executable, mockServerScript)
     writeFileSync(stateFile, JSON.stringify({ trusted: true }))
     for (const [lang, s] of [['en', EN], ['zh-TW', ZH_TW], ['zh-CN', ZH_CN]]) {
-      const preview = setupAgent(f, '--lang', lang, '--agent', 'codex', '--codex-bin', executable)
-      assert.equal(preview.status, 0, preview.stderr)
       const said = s.setupSummary[keys[version]].replaceAll('{version}', String(version)).replaceAll('{least}', '0.169.0')
       assert.ok(said.includes('0.169.0'), said)
-      // The line's status before the version differs by language: a board set up in English rewrites its files for another.
-      const line = preview.stdout.split('\n').find(one => one.startsWith('Codex: '))
-      assert.ok(line?.endsWith(`; ${said}`), `${lang} ${userAgent}: ${preview.stdout}`)
-      if (lang === 'en') assert.equal(line, `Codex: ${s.setupSummary.ready}; ${said}`)
+      // A preview starts no Codex (#2195), and this stand-in is no npm install whose package.json names the version: the
+      // line comes after the yes.
+      const preview = setupAgent(f, '--lang', lang, '--agent', 'codex', '--codex-bin', executable)
+      assert.equal(preview.status, 0, preview.stderr)
+      assert.ok(!preview.stdout.includes(said), `${lang} ${userAgent}: ${preview.stdout}`)
+      const answered = setupAnswered(f, '--lang', lang, '--agent', 'codex', '--codex-bin', executable)
+      assert.equal(answered.status, 0, answered.stderr)
+      assert.ok(saysAfterYes(answered, said), `${lang} ${userAgent}: ${answered.stdout}`)
     }
   }
 }))
@@ -6355,10 +6379,13 @@ test('the Codex doctor and setup keep the version Codex named when its hook chec
   assert.deepEqual([JSON.parse(json.stdout).hooksTrusted === true, JSON.parse(json.stdout).codexVersion], [false, '0.167.0'])
   const plain = f.command(['--codex-doctor', '--lang', 'en'], undefined, withBinOnPath)
   assert.ok(plain.stdout.split('\n').includes(old), plain.stdout)
+  const said = EN.setupSummary.codexOld.replaceAll('{version}', '0.167.0').replaceAll('{least}', '0.169.0')
   const preview = setupAgent(f, '--lang', 'en', '--agent', 'codex', '--codex-bin', join(bin, 'codex'))
   assert.equal(preview.status, 0, preview.stderr)
-  const said = EN.setupSummary.codexOld.replaceAll('{version}', '0.167.0').replaceAll('{least}', '0.169.0')
-  assert.ok(preview.stdout.split('\n').some(line => line.startsWith('Codex: ') && line.endsWith(`; ${said}`)), preview.stdout)
+  assert.ok(!preview.stdout.includes(said), 'a preview starts no Codex (#2195)')
+  const answered = setupAnswered(f, '--lang', 'en', '--agent', 'codex', '--codex-bin', join(bin, 'codex'))
+  assert.equal(answered.status, 0, answered.stderr)
+  assert.ok(saysAfterYes(answered, said), answered.stdout)
   // The version an apply prints is read without listing hooks, so the hook turned off does not hide it there either (Greptile on
   // PR #2043). The read is the one setup makes after an apply that read Codex back.
   const version = f.command(['--codex-version', '--agent', 'codex', '--codex-bin', join(bin, 'codex')])
@@ -6390,11 +6417,17 @@ test('the Codex doctor and setup name the running daemon\'s version, and tell an
     const saved = { ...f.env }
     Object.assign(f.env, env)
     try {
-      const preview = setupAgent(f, '--lang', 'en', '--agent', 'codex', '--codex-bin', executable)
-      assert.equal(preview.status, 0, preview.stderr)
       const said = daemon === '0.167.0' ? EN.setupSummary.codexRestart.replaceAll('{daemon}', '0.167.0').replaceAll('{version}', '0.172.0').replaceAll('{least}', '0.169.0')
         : EN.setupSummary.codexCurrent.replaceAll('{version}', '0.169.0').replaceAll('{least}', '0.169.0')
-      assert.ok(preview.stdout.split('\n').some(one => one.startsWith('Codex: ') && one.endsWith(`; ${said}`)), preview.stdout)
+      // Neither the program nor the daemon is reached before the yes (#2195), so the line comes after it.
+      const preview = setupAgent(f, '--lang', 'en', '--agent', 'codex', '--codex-bin', executable)
+      assert.equal(preview.status, 0, preview.stderr)
+      assert.ok(!preview.stdout.includes(said), preview.stdout)
+      const answered = setupAnswered(f, '--lang', 'en', '--agent', 'codex', '--codex-bin', executable)
+      assert.equal(answered.status, 0, answered.stderr)
+      // A current daemon is folded into the line that says what was set up (#2146); an old one keeps its own line.
+      if (daemon === '0.167.0') assert.ok(saysAfterYes(answered, said), answered.stdout)
+      else assert.ok(!answered.stdout.includes(said) && /^Set up: Codex\.$/m.test(answered.stdout), answered.stdout)
     } finally { for (const key of Object.keys(f.env)) delete f.env[key]; Object.assign(f.env, saved) }
   }
   // A daemon the probe cannot reach may still be an old one, so an updated program is not called current outright (codex_915).
@@ -6405,9 +6438,9 @@ test('the Codex doctor and setup name the running daemon\'s version, and tell an
     assert.ok(plain.stdout.split('\n').includes(s.localSummary.codexVersionCurrentUnread('0.172.0', '0.169.0')), `${lang}: ${plain.stdout}`)
     assert.ok(!plain.stdout.includes(s.localSummary.codexVersionCurrent('0.172.0', '0.169.0')), plain.stdout)
   }
-  const preview = setupAgent(f, '--lang', 'en', '--agent', 'codex', '--codex-bin', executable)
+  const answered = setupAnswered(f, '--lang', 'en', '--agent', 'codex', '--codex-bin', executable)
   const unread = EN.setupSummary.codexCurrentUnread.replaceAll('{version}', '0.172.0').replaceAll('{least}', '0.169.0')
-  assert.ok(preview.stdout.split('\n').some(one => one.startsWith('Codex: ') && one.endsWith(`; ${unread}`)), preview.stdout)
+  assert.ok(saysAfterYes(answered, unread), answered.stdout)
 }))
 
 // A first setup starts no Codex before the person's yes (#1806), so it names the version once it has applied (#2038, codex_912).
@@ -17507,7 +17540,7 @@ test('two Antigravity sessions with the same summary title show distinct start t
   const { serveModel, servePage } = await importTs('../hooks/serve.ts')
   const { STRINGS } = await importTs('../hooks/strings.ts')
   const { LANGS } = await importTs('../hooks/i18n.ts')
-  const { pageDom } = await import('./e2e/lib/surfaces.mjs')
+  const { openBoardView, pageDom } = await import('./e2e/lib/surfaces.mjs')
 
   // When only a single session uses that title (even appearing in both working and open),
   // collapsed rows do not surface its secondary Started context unnecessarily.
@@ -17518,6 +17551,7 @@ test('two Antigravity sessions with the same summary title show distinct start t
   assert.ok(singleScreen.includes('Shared Summary Title'))
   assert.ok(!singleScreen.includes(r1.context))
   const singleDom = await pageDom(servePage(STRINGS.en, 'synthetic-nonce'), serveModel(singleView, [], STRINGS.en, new Set(), false, undefined, false, webGroup))
+  openBoardView(singleDom, 'working')
   const singleVisible = singleDom.visible()
   assert.ok(singleVisible.includes('Shared Summary Title'))
   assert.ok(!singleVisible.includes(r1.context))
@@ -17539,6 +17573,7 @@ test('two Antigravity sessions with the same summary title show distinct start t
       assert.deepEqual(neverShown(drawn), [], lang)
     }
     const dom = await pageDom(servePage(s, 'synthetic-nonce'), serveModel(view, [], s, new Set(), false, undefined, false, webGroup))
+    openBoardView(dom, 'working')
     const visible = dom.visible()
     assert.ok(visible.includes(r1.context), `${lang}: first context visible on web`)
     assert.ok(visible.includes(r2.context), `${lang}: second context visible on web`)
@@ -17782,7 +17817,7 @@ test('asking Antigravity row and working twin with the same title show start tim
   const { boardScreen, emptyBoardState } = await importTs('../hooks/board.ts')
   const { serveModel, servePage } = await importTs('../hooks/serve.ts')
   const { STRINGS } = await importTs('../hooks/strings.ts')
-  const { pageDom } = await import('./e2e/lib/surfaces.mjs')
+  const { openBoardView, pageDom } = await import('./e2e/lib/surfaces.mjs')
 
   const view = buildView(parseProgress(readFileSync(f.progress, 'utf8')), [], null, Date.now(), 0, {}, STRINGS.en)
   const screen = boardScreen(view, [], emptyBoardState, STRINGS.en, { width: 100, isColor: false })
@@ -17791,6 +17826,7 @@ test('asking Antigravity row and working twin with the same title show start tim
   const dom = await pageDom(servePage(STRINGS.en, 'synthetic-nonce'), serveModel(view, [], STRINGS.en, new Set(), false, undefined, false, {
     now: view.now, repoOf: () => null, unreadable: [], versions: { board: 'synthetic', package: null },
   }))
+  openBoardView(dom, 'all')
   for (const btn of dom.buttons(dom.node('board')).filter(b => String(b.className ?? '').split(' ').includes('q-toggle'))) btn.click()
   const visible = dom.visible()
   assert.ok(visible.includes(rAsk.context), visible)

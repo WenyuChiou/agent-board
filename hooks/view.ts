@@ -17,9 +17,9 @@ import { cellsOf } from './progress-bar'
 import type { Cell } from './progress-bar'
 import { sha256 } from './sha256'
 import { splitStepText } from './step-words'
-import { emptyQuestions, inboxQuestionOrigin, observeQuestions, partsKey2, partsKey3, pendingQuestionSlot, questionScope, questionScopes, questionSlot, questionWords, sourceOptions, sourceSnapshot } from './questions'
+import { emptyQuestions, inboxQuestionOrigin, isClosedInboxQuestion, observeQuestions, partsKey2, partsKey3, pendingQuestionSlot, questionScope, questionScopes, questionSlot, questionWords, sourceOptions, sourceSnapshot } from './questions'
 import type { QuestionLedger, QuestionProofs } from './questions'
-import { questionAge } from './question-aging'
+import { questionAge, questionTime } from './question-aging'
 import { identity, isSilenceTask, isWorkingTask } from './grouping'
 import { deriveRowState, livenessOf } from './row-state'
 import type { RowState } from './row-state'
@@ -92,6 +92,8 @@ const targetOf = (auto: ProgressAuto | null): AgentTarget | null =>
 export const questionHead = (project: string, task: string): string => task === '' ? project : `${project} › ${task}`
 
 export type WaitingItem = {
+  askedAt?: number
+  isApproval?: true
   questionId?: string
   ageStage?: 'pending' | 'reminder' | 'older'
   nativeSession?: string
@@ -148,8 +150,7 @@ export type WaitingItem = {
   // The state of that session's block as the row shows it (a stopped or silent one is ended), so the
   // receiver's route is read for the state the session is in, not always for idle (#1351).
   auto?: 'working' | 'waiting' | 'ended'
-  // A Codex card with no process record, quiet past two minutes (#1092): it says the window may be
-  // closed and offers Archive of its task, the only way the person can see to clear it. It still counts.
+  // A quiet Codex session without a process record (#1092) keeps its answers and Archive in Earlier.
   mayBeClosed?: true
   archive?: TaskRef
 }
@@ -268,13 +269,14 @@ export type RowGroup = { project: string; isHere: boolean; rows: TaskRow[]; summ
 export type Overview = { waiting: number; active: number; due: number; today: number; idle: number; stopped: number; queued?: number }
 
 export type View = {
+  waitingOthers?: WaitingItem[]
+  handledQuestions?: string[]
   now: number
   warning?: string
-  // The size warning's numbers and finished hand-kept tasks Clean up can archive (#464).
+  isSharedLockBlocked?: true
+  // The finished hand-kept tasks Clean up can archive (#464).
   details?: string
-  // The size warning is up.
-  isLarge?: true
-  // A size warning or due finished tasks make Clean up available on the page and pane.
+  // Due finished tasks make Clean up available on the page and pane.
   isCleanable?: true
   // What the board cleared in the last 7 days (retention.ts); absent when it cleared nothing.
   pruned?: string
@@ -676,6 +678,7 @@ const ownWaiting = (mine: ProgressMirror, stable?: Readonly<Record<string, strin
     .filter(({ task }) => waitsOnYou(mine, task))
     .map(({ task, hideKey }) => ({
       key: `mine::${task.id}`,
+      ...(task.id === 'approval' ? { isApproval: true as const } : {}),
       project: mine.project,
       dir: mine.cwd || null,
       task: title,
@@ -998,8 +1001,11 @@ export const buildView = (
   }
   // When a question was asked: its block's write time in the saved copy, else when the board first saw it.
   const askedAt = (record: QuestionRecord): number => {
-    const written = record.source?.kind === 'block' ? sourceSnapshot(record.source.data)?.auto?.updated : undefined
-    return written !== undefined && Number.isFinite(written) ? Math.min(written, record.firstObserved) : record.firstObserved
+    const source = record.source
+    const written = source?.kind === 'block' ? sourceSnapshot(source.data)?.auto?.updated : undefined
+    const sourceAt = source === undefined ? undefined : inboxQuestionOrigin(source)?.at
+    const known = questionTime(written ?? sourceAt, record.firstObserved)
+    return record.firstObserved > 0 ? Math.min(known, record.firstObserved) : known
   }
   const marked = new Set(proofs === null ? [] : observed?.marked ?? answered)
   const records = observed?.ledger.records ?? []
@@ -1233,7 +1239,8 @@ export const buildView = (
         }
         const id = observed?.keys[slotAt(index)]
         if (counts !== undefined) counts.indexLookups += 1
-        const stage = questionAge(recordsById.get(id ?? '')?.firstObserved ?? 0, now).stage
+        const record = recordsById.get(id ?? '')
+        const stage = questionAge(record === undefined ? updated : askedAt(record), now).stage
         stageMemo[index] = stage
         return stage
       }
@@ -1265,6 +1272,7 @@ export const buildView = (
           ...parts,
           when,
           ...(lastActive === undefined ? {} : { at: lastActive }),
+          ...(updated > 0 && updated <= now ? {} : { askedAt: 0 }),
           dir: effectiveDir,
           ...(taskSteps !== undefined && taskSteps.length > 0 ? { steps: taskSteps } : {}),
           ...askOf(parts.text, parts.note, step.options === undefined ? { guessed: guessedFor(bound.keys[slotAt(index)]), producer: step.questionToken ?? '' } : { options: optionsGiven(validOptions(step.options)) }),
@@ -1593,7 +1601,7 @@ export const buildView = (
     // a first-seen inbox turn gets the reply box (#1500).
     const keptRecord = observed?.ledger.records.find(record => record.id === id)
     const kept = keptRecord?.options
-    return [{ key: `inbox::${id}`, questionId: id, dir: turn.dir ?? null, project: turn.project, task: '', context: '', ...parts, when: '', at: turn.at, ...askOf(parts.text, parts.note, kept === undefined ? { guessed: keptRecord?.guessed } : { options: optionsGiven(validOptions(kept)) }), where: 'other' as const, agent: turn.agent, session: turn.id ?? '', sessionId: null, resumeVia: null, reopen: null, hideKey: id, step: null, target: null }]
+    return [{ key: `inbox::${id}`, questionId: id, dir: turn.dir ?? null, project: turn.project, task: '', context: '', ...parts, when: '', at: turn.at, askedAt: turn.sourceAt ?? turn.at, ...(turn.isClosed === true ? { auto: 'ended' as const } : {}), ...askOf(parts.text, parts.note, kept === undefined ? { guessed: keptRecord?.guessed } : { options: optionsGiven(validOptions(kept)) }), where: 'other' as const, agent: turn.agent, session: turn.id ?? '', sessionId: null, resumeVia: null, reopen: null, hideKey: id, step: null, target: null }]
   })
   const isRepliedMine = mine !== null && mine.replied !== undefined && Number.isFinite(mine.replied) && (mine.updated === null || mine.replied >= (mine.updated ?? 0))
   const own = mine === null || mine.isRun === true ? [] : ownWaiting(mine, observed?.keys, scopeOf(mine.project, mine.agent || 'claude', shortId(mine.sessionId), mine.resume ?? (mine.sessionId.length > 8 ? mine.sessionId : null))).flatMap(item => {
@@ -1618,13 +1626,10 @@ export const buildView = (
   const seenAs = (item: WaitingItem) => ({ at: firstSeen(item), rank: rankOf.get(item.questionId ?? '') ?? -1, scope: recordScopeOf(item) })
   const aged = (item: WaitingItem): WaitingItem => {
     const record = recordOf.get(item.questionId ?? '')
-    const age = questionAge(firstSeen(item), now)
-    // The page cannot have seen a question before its block's last write, so a question is never
-    // shown as newer than the block's own time (the same cap the Older list uses below). The
-    // aging stage keeps reading the ledger's first sighting.
-    const first = firstSeen(item)
-    const askedAt = item.at !== undefined && item.at > 0 && item.at < first ? item.at : first
-    return { ...item, ageStage: age.stage, when: age.age === null ? s.questionAgeUnknown : relativeTime(askedAt, now, s), ...(item.at === undefined && record !== undefined ? { at: record.firstObserved } : {}), dir: item.dir ?? recordFolder(record) ?? null }
+    const at = record === undefined ? questionTime(item.askedAt ?? item.at) : questionTime(item.askedAt !== undefined && item.askedAt <= now ? item.askedAt : undefined, askedAt(record))
+    const age = questionAge(at, now)
+    // Waiting on others has its own shelf in the shared board model.
+    return { ...item, askedAt: at, ageStage: item.kind === 'wait' ? 'pending' : age.stage, when: age.age === null ? s.questionAgeUnknown : relativeTime(at, now, s), ...(item.at === undefined && record !== undefined ? { at: record.firstObserved } : {}), dir: item.dir ?? recordFolder(record) ?? null }
   }
   const all = [...own, ...waiting, ...inbox].filter(item => !isResolved(item)).map(aged).sort(
     (a, b) => whereRank(a) - whereRank(b) || askRank(a.kind) - askRank(b.kind),
@@ -1661,7 +1666,8 @@ export const buildView = (
       if (starter !== null) agent = starter.agent
     }
     const parts = splitNote(source.text)
-    const age = questionAge(record.firstObserved, now)
+    const at = askedAt(record)
+    const age = questionAge(at, now)
     // A source copy still knows a stopped session after its block was removed or replaced.
     // Keep that orphaned copy for review without offering it as a live question again.
     let isInactiveSource = false
@@ -1669,11 +1675,11 @@ export const buildView = (
       // Unknown historical source shapes retain the existing review behavior.
       isInactiveSource = saved !== null && saved.auto !== null && (saved.auto.state === 'ended' || saved.auto.state === 'done' || isStopped(saved.auto, now, observedTime(saved.auto, now, seen).updated, staleMs, gone) || isMarksComplete(saved.steps))
     }
-    const rowStopped = record.isArchived || isInactiveSource || inactiveScopes.has(record.scope)
+    const rowStopped = record.isArchived || isInactiveSource || inactiveScopes.has(record.scope) || isClosedInboxQuestion(source)
     const stage = rowStopped ? 'older' : age.stage
     // An inbox turn carries no list, so its card reads the one its block gave (#1630); any other source reads its own.
     const retainedOptions = sourceOptions(source, record.occurrence) ?? (source.kind !== 'inbox' || record.options === undefined ? undefined : validOptions(record.options) ?? [])
-    const item: WaitingItem = { key: `retained::${record.id}`, questionId: record.id, dir: recordFolder(record) ?? saved?.auto?.dir ?? null, ageStage: stage, project: source.project, task: source.task, context: source.context, ...parts, when: age.age === null ? s.questionAgeUnknown : relativeTime(record.firstObserved, now, s), at: record.firstObserved, ...askOf(parts.text, parts.note, retainedOptions === undefined ? { guessed: record.guessed } : { options: optionsGiven(retainedOptions) }), where: 'other', agent: agent === 'claude' ? '' : agent, session: source.session, sessionId: null, resumeVia: null, reopen: null, hideKey: record.id, canHide: record.isArchived === true, ...(saved?.auto?.source === 'turns' ? { isNoteAsked: true as const } : {}), ...(record.isArchived === true ? { isKept: true as const } : {}), step: null, target: null }
+    const item: WaitingItem = { key: `retained::${record.id}`, questionId: record.id, dir: recordFolder(record) ?? saved?.auto?.dir ?? null, ageStage: stage, project: source.project, task: source.task, context: source.context, ...parts, when: age.age === null ? s.questionAgeUnknown : relativeTime(at, now, s), at: record.firstObserved, askedAt: at, ...askOf(parts.text, parts.note, retainedOptions === undefined ? { guessed: record.guessed } : { options: optionsGiven(retainedOptions) }), where: 'other', agent: agent === 'claude' ? '' : agent, session: source.session, sessionId: null, resumeVia: null, reopen: null, hideKey: record.id, canHide: record.isArchived === true, ...(saved?.auto?.source === 'turns' ? { isNoteAsked: true as const } : {}), ...(record.isArchived === true ? { isKept: true as const } : {}), step: null, target: null }
     // The inbox file can be gone while its ledger copy still waits for the report.
     // Require the full binding and a newer source clock before moving its Resolve action.
     const origin = replyRows.size > 0 && !rowStopped ? inboxQuestionOrigin(source) : null
@@ -1700,16 +1706,17 @@ export const buildView = (
   for (const { questions, updated } of askedOn) {
     for (const question of questions) {
       const id = question.questionId
-      if (id === undefined || marked.has(id)) continue
+      if (marked.has(id ?? question.hideKey)) continue
       if (counts !== undefined) counts.indexLookups += 1
-      const record = recordsById.get(id)
+      const record = recordsById.get(id ?? '')
       if (record?.isUnresolved === false) continue
-      stoppedQuestions.add(id)
-      if (olderIds.has(id)) continue
-      const first = record?.firstObserved ?? 0
-      const askedAt = updated > 0 && updated < first ? updated : first
-      onRows.push({ ...question, dir: question.dir ?? recordFolder(record), key: `older::${question.key}`, ageStage: 'older', when: questionAge(first, now).age === null ? s.questionAgeUnknown : relativeTime(askedAt, now, s) })
-      olderIds.add(id)
+      if (id !== undefined) {
+        stoppedQuestions.add(id)
+        if (olderIds.has(id)) continue
+        olderIds.add(id)
+      }
+      const at = record === undefined ? questionTime(question.at, updated) : askedAt(record)
+      onRows.push({ ...question, dir: question.dir ?? recordFolder(record), key: `older::${question.key}`, ageStage: 'older', askedAt: at, when: record?.firstObserved ? relativeTime(at, now, s) : s.questionAgeUnknown })
     }
   }
   // The same question asked in several blocks or captures is one card (#463): the newest copy that

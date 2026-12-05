@@ -1267,7 +1267,13 @@ test('terminal print and --chat show the latest message state without exposing s
     assert.equal(typeof queueMessage, 'function')
     writeFileSync(join(messagesDir, 'messages.json'), JSON.stringify({ version: 2, messages, mailboxes: [] }))
 
-    const printRes = await runCli(root, ['--lang', 'en', '--print', '--no-color', '--progress-file', progressPath, '--messages-dir', messagesDir])
+    const printCapped = await runCli(root, ['--lang', 'en', '--print', '--no-color', '--progress-file', progressPath, '--messages-dir', messagesDir])
+    assert.equal(printCapped.status, 0, printCapped.stderr)
+    assert.ok(printCapped.stdout.includes(EN.groupMore(1)), printCapped.stdout)
+    assert.ok(printCapped.stdout.includes(EN.statusQueued(EN.statusWhenNow)), printCapped.stdout)
+    assert.equal(printCapped.stdout.includes('sess-leak-'), false, printCapped.stdout)
+
+    const printRes = await runCli(root, ['--lang', 'en', '--print', '--all', '--no-color', '--progress-file', progressPath, '--messages-dir', messagesDir])
     assert.equal(printRes.status, 0, printRes.stderr)
     const chatRes = await runCli(root, ['--lang', 'en', '--chat', '--no-color', '--progress-file', progressPath, '--messages-dir', messagesDir])
     assert.equal(chatRes.status, 0, chatRes.stderr)

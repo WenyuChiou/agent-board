@@ -46,6 +46,7 @@ describe('confirmed browser journeys', { concurrency: 1 }, () => {
       await page.evaluate(text => navigator.clipboard.writeText(text), report)
       await page.locator('body').click({ position: { x: 2, y: 2 } })
       await page.keyboard.press('ControlOrMeta+V')
+      await board.openView('working')
       await board.task(title).waitFor()
       assert.deepEqual(requests, [report])
       await page.evaluate(text => navigator.clipboard.writeText(text), 'not a block')
@@ -65,8 +66,12 @@ describe('confirmed browser journeys', { concurrency: 1 }, () => {
     test(`a real clipboard paste naming itself claude explains the refusal and accepts claude-web in ${lang}`, { concurrency: false, timeout: 120_000 }, async () => {
       await browserFixture(`reserved-agent-clipboard-${lang}`, async ({ page, progress, evidence, startServer }) => {
         await page.context().grantPermissions(['clipboard-read', 'clipboard-write'])
+        const existing = 'Existing synthetic clipboard task'
+        writeProgress(progress, block('a823cafd', 'muse', 'working', 'Synthetic clipboard', existing, ['- [~] Check the existing report']))
         const board = new BoardPage(page)
         await board.open(await startServer({ language: lang }))
+        await board.openView('working')
+        await board.task(existing).waitFor()
         const before = readFileSync(progress)
         const title = 'Synthetic corrected web chat report'
         const report = block('a823cafe', 'claude', 'working', 'Synthetic clipboard', title, ['- [~] Check synthetic relay'])
@@ -123,11 +128,11 @@ describe('confirmed browser journeys', { concurrency: 1 }, () => {
       writeProgress(progress, `## Synthetic phone\n### Read every step\n- [ ] ${chinese}\n- [ ] ${english}\n- [ ] ${unbroken}\n\n### Read card notes\n${notes.map(note => `> ${note}`).join('\n')}\n- [ ] ${review}\n\n${block('a61ce021', 'codex', 'ended', 'Synthetic phone', 'Stopped phone task', [`- [ ] ${stopped}`])}`)
       const board = new BoardPage(page)
       await board.open(await startServer())
+      await board.openView('all', 'others', 'stopped')
       const task = await board.openTask('Read every step')
       const noted = await board.openTask('Read card notes')
       // A row shows its current step; the others sit in a fold, which has to be open to be measured.
       await task.getByText('2 more steps', { exact: true }).click()
-      await page.locator('.shelf-head').filter({ hasText: 'Stopped' }).click()
       await board.openTask('Stopped phone task')
       const stepClips = page.locator('.steps .clip')
       assert.equal(await stepClips.count(), 5)
@@ -227,19 +232,40 @@ describe('confirmed browser journeys', { concurrency: 1 }, () => {
   test('a fold of finished or further steps the person opened stays open when the board redraws', { concurrency: false, timeout: 120_000 }, async () => {
     await browserFixture('fold-stays-open', async ({ page, progress, startServer }) => {
       const steps = ['- [x] Synthetic first finished step', '- [x] Synthetic second finished step', '- [ ] Synthetic current step', '- [ ] Synthetic second open step', '- [ ] Synthetic third open step']
-      writeProgress(progress, `## Synthetic folds\n### Keep the folds open\n${steps.join('\n')}\n`)
+      const stoppedTitle = 'Synthetic stopped shelf task'
+      const source = `## Synthetic folds\n### Keep the folds open\n${steps.join('\n')}\n\n${block('a61ce024', 'codex', 'ended', 'Synthetic folds', stoppedTitle, ['- [ ] Inspect the stopped fold'])}`
+      writeProgress(progress, source)
       const board = new BoardPage(page)
       await board.open(await startServer())
+      await board.openView('all', 'others', 'stopped')
       const task = await board.openTask('Keep the folds open')
+      const shelf = page.locator('button[data-shelf="stopped"]')
+      const stopped = board.task(stoppedTitle)
+      await stopped.waitFor()
       const folds = ['2 steps done', '2 more steps'].map(label => task.getByText(label, { exact: true }))
       for (const fold of folds) await fold.click()
       const openFolds = () => Promise.all(folds.map(fold => fold.evaluate(node => node.parentElement.open)))
       assert.deepEqual(await openFolds(), [true, true])
       // Another task in the file changes the board, and the page draws every row again.
-      writeProgress(progress, readFileSync(progress, 'utf8') + '\n### Synthetic task added later\n- [ ] Synthetic later step\n')
+      const withLaterTask = `${source}\n### Synthetic task added later\n- [ ] Synthetic later step\n`
+      replaceProgress(progress, withLaterTask)
       await board.task('Synthetic task added later').waitFor()
       assert.deepEqual(await openFolds(), [true, true])
       assert.equal(await task.getByText('Synthetic third open step').first().isVisible(), true)
+      assert.equal(await shelf.getAttribute('aria-expanded'), 'true')
+      await stopped.waitFor()
+
+      await shelf.click()
+      await stopped.waitFor({ state: 'detached' })
+      replaceProgress(progress, withLaterTask.replace('Synthetic task added later', 'Synthetic task added again'))
+      await board.task('Synthetic task added again').waitFor()
+      assert.equal(await shelf.getAttribute('aria-expanded'), 'false')
+      await board.openView('working')
+      await board.openView('all')
+      assert.equal(await shelf.getAttribute('aria-expanded'), 'false')
+      assert.equal(await stopped.count(), 0)
+      await board.openTask('Keep the folds open')
+      assert.deepEqual(await openFolds(), [true, true])
     })
   })
 
@@ -282,6 +308,7 @@ describe('confirmed browser journeys', { concurrency: 1 }, () => {
       ].join('\n'))
       const board = new BoardPage(page)
       await board.open(await startServer())
+      await board.openView('working')
       for (const title of ['Codex fixture card', 'Antigravity fixture card', 'Gemini fixture card']) await page.getByText(title, { exact: true }).waitFor()
 
       await board.selectAgent('antigravity')
@@ -322,13 +349,13 @@ ${block('a11ce023', 'gemini', 'done', 'Synthetic archive', 'Completed synthetic 
       await hiddenDetail.getByRole('button', { name: 'Already answered, hide', exact: true }).click()
       await page.getByText('1 answered, hidden', { exact: true }).waitFor()
 
+      await board.openView('all', 'others')
       const task = await board.openTask('Check the installation checklist')
       await task.getByRole('button', { name: 'Done: Preview installation', exact: true }).first().click()
       await waitFor(() => readFileSync(progress, 'utf8').includes('- [x] Preview installation'))
       await task.getByRole('button', { name: 'Done: Verify existing settings survive', exact: true }).first().click()
       // A finished task moves to the closed Done shelf, which holds Archive now.
-      const done = page.getByRole('button', { name: /^Done/ }).filter({ has: page.locator('.count') })
-      await done.click()
+      await board.openView('all', 'done')
       // The row, not the line that keeps the last press's result, which names the task too.
       const finished = page.locator('li.row').filter({ has: page.getByText('Check the installation checklist', { exact: true }) })
       await finished.waitFor()
@@ -368,6 +395,7 @@ ${block('a11ce023', 'gemini', 'done', 'Synthetic archive', 'Completed synthetic 
       assert.equal(before.state, 'working')
       const board = new BoardPage(page)
       await board.open(await startServer())
+      await board.openView('working')
       const card = board.task(before.title)
       await card.waitFor()
       assert.equal(await board.main.locator('li.row').count(), 1)
@@ -395,6 +423,7 @@ ${block('a11ce023', 'gemini', 'done', 'Synthetic archive', 'Completed synthetic 
       // The page has no separate "is working" label any more (a task in Working now is working); after the queued Stop
       // is applied it still shows the one task, once, with the lifecycle step the record now holds.
       await page.reload()
+      await board.openView('all', 'others')
       await card.waitFor()
       assert.equal(await board.main.locator('li.row').count(), 1)
       assert.match(await card.innerText(), /Waiting for the next instruction/)
@@ -422,7 +451,7 @@ ${block('a11ce023', 'gemini', 'done', 'Synthetic archive', 'Completed synthetic 
       while (Date.now() < until && (!existsSync(ledger) || !record())) await new Promise(done => setTimeout(done, 100))
       const before = record()
       assert.ok(before)
-      await page.locator('.shelf-head').filter({ hasText: 'Stopped' }).click()
+      await board.openView('all', 'stopped')
       // The question shows on its Stopped row (the step it stopped at) and in the Older line on the Needs you sheet.
       const stoppedRow = await board.openTask(title)
       await board.task(title).locator('.r-meta').getByText(words).waitFor()
@@ -431,12 +460,12 @@ ${block('a11ce023', 'gemini', 'done', 'Synthetic archive', 'Completed synthetic 
       await stoppedRow.getByRole('button', { name: 'Archive', exact: true }).click()
       assert.equal((await pressed).status(), 200)
       await board.task(title).waitFor({ state: 'detached' })
-      await page.getByText('1 older question still unanswered (its chat has stopped)', { exact: true }).waitFor()
-      await page.getByRole('button', { name: 'See all', exact: true }).click()
+      await page.getByRole('button', { name: 'Earlier 1', exact: true }).waitFor()
+      await board.openView('all', 'older')
       await page.getByText(words, { exact: true }).waitFor()
       await board.task('Keep the active fixture visible').waitFor()
       await page.reload()
-      await page.getByRole('button', { name: 'See all', exact: true }).click()
+      await board.openView('needs', 'older')
       await page.getByText(words, { exact: true }).waitFor()
       const after = record()
       assert.equal(after.id, before.id)
@@ -458,8 +487,8 @@ ${block('a11ce023', 'gemini', 'done', 'Synthetic archive', 'Completed synthetic 
       writeProgress(progress, block('a155e001', 'codex', 'ended', 'Synthetic ended', title, ['- [x] Synthetic preparation', `- [?] ${words}`]))
       const board = new BoardPage(page)
       await board.open(await startServer())
-      await page.getByText('1 older question still unanswered (its chat has stopped)', { exact: true }).waitFor()
-      await page.getByRole('button', { name: 'See all', exact: true }).click()
+      await page.getByRole('button', { name: 'Earlier 1', exact: true }).waitFor()
+      await board.openView('needs', 'older')
       await page.getByText(words, { exact: true }).first().click()
       const archive = page.getByRole('button', { name: 'Archive', exact: true })
       await archive.first().waitFor()
@@ -480,6 +509,7 @@ ${block('a11ce023', 'gemini', 'done', 'Synthetic archive', 'Completed synthetic 
       writeProgress(progress, `## Synthetic race\n### Close before toggle\n${steps.join('\n')}\n`)
       const board = new BoardPage(page)
       await board.open(await startServer())
+      await board.openView('all', 'others')
       const task = await board.openTask('Close before toggle')
       const fold = task.locator('details:not(.clip)').filter({ has: page.locator('summary', { hasText: '2 more steps' }) })
       const clip = task.locator('.steps details.clip').first()
@@ -586,7 +616,7 @@ ${block('a11ce023', 'gemini', 'done', 'Synthetic archive', 'Completed synthetic 
       writeProgress(progress, [stopped, working('- [~] Inspect the first synthetic step')].join('\n'))
       const board = new BoardPage(page)
       await board.open(await startServer())
-      await page.locator('.shelf-head').filter({ hasText: 'Stopped' }).click()
+      await board.openView('all', 'stopped')
       const row = await board.openTask(title)
       const archive = row.getByRole('button', { name: 'Archive', exact: true })
       // The opened row settles a moment after it opens; press only once the button has stayed put for a second,
@@ -625,7 +655,9 @@ ${block('a11ce023', 'gemini', 'done', 'Synthetic archive', 'Completed synthetic 
     await browserFixture(name, async ({ page, progress, startServer }) => {
       const working = step => block('a63ce003', 'antigravity', 'working', 'Synthetic presses', 'Keep the board moving', [step])
       writeProgress(progress, working('- [~] Inspect the first synthetic step'))
-      await new BoardPage(page).open(await startServer())
+      const board = new BoardPage(page)
+      await board.open(await startServer())
+      await board.openView('working')
       await page.getByText('Inspect the first synthetic step').first().waitFor()
       await page.evaluate(`(() => { ${pointerSource} ${hold} })()`)
       writeProgress(progress, working('- [~] Inspect the second synthetic step'))
@@ -708,7 +740,7 @@ process.stdout.write('Redis it is; wiring it up now.\\n')
       const board = new BoardPage(page)
       await board.open(url)
       // Send the second question's answer first: any later press would clear the first question's lost result.
-      await page.locator('.shelf-head').filter({ hasText: 'Stopped' }).click()
+      await board.openView('all', 'stopped')
       const secondRow = await board.openTask('Choose the second synthetic plan')
       await secondRow.getByRole('textbox', { name: 'What to tell Grok Build…', exact: true }).fill('Use the synthetic small plan.')
       await secondRow.getByRole('button', { name: 'Send to Grok Build', exact: true }).click()
@@ -801,6 +833,7 @@ process.stdout.write('Redis it is; wiring it up now.\\n')
       writeProgress(progress, `# Progress\n\n${stoppedBlock}\n${liveBlock}`)
       const board = new BoardPage(page)
       await board.open(await startServer())
+      await board.openView('all', 'stopped')
 
       // 1. Confirm done on a stopped row offers Undo for 8 s and restores the task when pressed.
       const rail = page.locator('#detail-rail')
@@ -812,7 +845,7 @@ process.stdout.write('Redis it is; wiring it up now.\\n')
       await undoFromDone.click()
       await waitFor(() => /state=ended/.test(readFileSync(progress, 'utf8')) && /- \[ \] Finish synthetic handoff/.test(readFileSync(progress, 'utf8')))
       await page.locator('.shelf-head').filter({ hasText: 'Stopped' }).waitFor()
-      if ((await board.task(stoppedTitle).count()) === 0) await page.locator('.shelf-head').filter({ hasText: 'Stopped' }).click()
+      await board.openView('all', 'stopped')
       await board.task(stoppedTitle).waitFor({ state: 'visible' })
 
       // 2. Archive removes the stopped row, surfaces Undo on a lost result card, and restores both board and archive.
@@ -824,7 +857,7 @@ process.stdout.write('Redis it is; wiring it up now.\\n')
       assert.match(monthlyArchive(progress), /Stopped synthetic task for undo/)
       await undoFromArchive.click()
       await waitFor(() => !monthlyArchive(progress).includes(stoppedTitle))
-      if ((await board.task(stoppedTitle).count()) === 0) await page.locator('.shelf-head').filter({ hasText: 'Stopped' }).click()
+      await board.openView('all', 'stopped')
       await board.task(stoppedTitle).waitFor({ state: 'visible' })
 
       // 3. The Undo offer expires automatically after 8 s.

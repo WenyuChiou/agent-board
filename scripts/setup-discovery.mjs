@@ -20,7 +20,8 @@ export const isNewer = (one, other) => {
 // read it from this list, so each way to set up writes the same record.
 export const newestUse = newUses.reduce((newest, one) => isNewer(one.version, newest) ? one.version : newest, '0.0.0')
 
-export const findOnPath = (commands, extensions = ['.exe', '.cmd', '.bat', '.com', '.ps1']) => {
+// Finding a program by name is a file check, never a start; `refused` skips a file that must not be used.
+export const findOnPath = (commands, extensions = ['.exe', '.cmd', '.bat', '.com', '.ps1'], refused = () => false) => {
   const pathKey = Object.keys(process.env).find(key => key.toLowerCase() === 'path')
   const path = (pathKey ? process.env[pathKey] : '') || ''
   const filenames = process.platform === 'win32' ? commands.flatMap(command => extensions.map(extension => `${command}${extension}`)) : commands
@@ -31,7 +32,7 @@ export const findOnPath = (commands, extensions = ['.exe', '.cmd', '.bat', '.com
       const file = resolve(directory, name)
       try {
         const stat = statSync(file)
-        if (stat.isFile() && (process.platform === 'win32' || (stat.mode & 0o111) !== 0)) return file
+        if (stat.isFile() && (process.platform === 'win32' || (stat.mode & 0o111) !== 0) && !refused(file)) return file
       } catch {}
     }
   }

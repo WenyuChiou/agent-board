@@ -310,7 +310,8 @@ export const pageDom = async (source, first, post, { clipboard = true, legacyCop
     // A wait the page clears is no longer due.
     clearTimeout: wait => { const at = waiting.indexOf(wait); if (at !== -1) waiting.splice(at, 1) },
     fetch: async (target, options) => {
-      if (target.startsWith('/api/board')) return { ok: true, json: async () => ({ model, now: 1 }) }
+      // The board answers with the approvals beside the model, so a test hands them in with it.
+      if (target.startsWith('/api/board')) return { ok: true, json: async () => ({ model, now: 1, ...(model?.approvals && { approvals: model.approvals }) }) }
       const request = { path: target, body: JSON.parse(options.body) }
       requests.push(request)
       const promise = post(request)
@@ -379,6 +380,24 @@ export const pageDom = async (source, first, post, { clipboard = true, legacyCop
     // checks read it); visible(): only what is on screen now (a press must change this).
     text: () => PAGE_PARTS.map(id => get(id).readText).join('\n'),
     visible: () => PAGE_PARTS.map(id => get(id).visibleText).join('\n'),
+  }
+}
+
+// Open the same view and folds a person uses before reading their rows.
+export const openBoardView = (dom, view, ...folds) => {
+  const shell = dom.node('shell')
+  if (shell.getAttribute('data-view') !== view) dom.node('view-' + view).click()
+  assert.equal(shell.getAttribute('data-view'), view)
+  const buttons = node => node.childNodes.flatMap(child => [...(child.tag === 'button' ? [child] : []), ...buttons(child)])
+  for (const fold of folds) {
+    const { root = 'board', label = fold } = fold
+    const toggle = buttons(dom.node(root)).find(button =>
+      (button.getAttribute('aria-expanded') !== null || button.className === 'link list-more') &&
+      (typeof label === 'string' ? button.textContent.trim().startsWith(label) : label.test(button.textContent.trim())))
+    assert.ok(toggle, `Fold missing: ${label}`)
+    const isClosed = toggle.getAttribute('aria-expanded') === 'false'
+    const hasMore = toggle.className === 'link list-more' && !toggle.hidden
+    if (isClosed || hasMore) toggle.click()
   }
 }
 
@@ -502,7 +521,8 @@ export const serve = {
       // does not ask the server, so after a hard crash a leftover file and a reused pid would pass:
       // a caller that ends the server itself first asks it (as killRecorded and the soak do).
       const visible = async () => { await page(); return dom.visible() }
-      return { url: url.href, get, post, page, visible, press, pressPage, stop, pid, isOwned: () => isRecorded() && alive(), get dom() { return dom }, get pollMs() { return dom?.pollMs } }
+      const openView = async (view, ...folds) => { await page(); openBoardView(dom, view, ...folds) }
+      return { url: url.href, get, post, page, visible, openView, press, pressPage, stop, pid, isOwned: () => isRecorded() && alive(), get dom() { return dom }, get pollMs() { return dom?.pollMs } }
     } catch (error) {
       await stop()
       throw error

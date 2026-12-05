@@ -1,6 +1,17 @@
 import type { QuestionRecord } from '../types'
 
 export const QUESTION_DAY = 24 * 60 * 60 * 1000
+export const NEEDS_SHOWN = 5
+
+export const questionTime = (asked: number | undefined, firstObserved = 0): number =>
+  asked !== undefined && Number.isFinite(asked) && asked > 0 ? asked : firstObserved
+
+export const isEarlierQuestion = (at: number, now: number): boolean =>
+  Number.isFinite(at) && at > 0 && now - at > 5 * QUESTION_DAY
+
+export const isSendableQuestion = (send: string | undefined): boolean =>
+  send === 'send' || send === 'connected' || send === 'mailbox'
+
 export type QuestionStage = 'pending' | 'reminder' | 'older'
 export type QuestionAge = { stage: QuestionStage; age: number | null }
 
@@ -9,7 +20,7 @@ export type QuestionAge = { stage: QuestionStage; age: number | null }
 export const questionAge = (firstObserved: number, now: number): QuestionAge => {
   if (!Number.isFinite(firstObserved) || firstObserved <= 0 || !Number.isFinite(now) || now < firstObserved) return { stage: 'pending', age: null }
   const age = now - firstObserved
-  return { stage: age > 7 * QUESTION_DAY ? 'older' : age > 3 * QUESTION_DAY ? 'reminder' : 'pending', age }
+  return { stage: isEarlierQuestion(firstObserved, now) ? 'older' : 'pending', age }
 }
 
 export type AgedQuestions<T> = { pending: T[]; reminder: T[]; older: T[]; hidden: T[] }

@@ -13,7 +13,7 @@ import { homedir, networkInterfaces } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { deliveryTargets } from '../hooks/hook-messages'
 import { placeOf } from '../hooks/board-dock'
-import type { Rect } from '../hooks/board-dock'
+import type { LaunchResult, Rect } from '../hooks/board-dock'
 import { boardItems } from '../hooks/board'
 import type { BoardAction, PendingTurn } from '../hooks/board'
 import type { Strings } from '../hooks/i18n'
@@ -47,6 +47,8 @@ import type { SettingsLang } from '../hooks/board-settings'
 import type { SettingsAgentControl } from './settings-agents'
 import { APPROVAL_DRAW_MS, APPROVAL_GRACE_MS, APPROVAL_KEY_MS, APPROVAL_MAX, APPROVAL_PAGE_MS, APPROVAL_PRESS_MS, APPROVAL_SECRET_MS, APPROVAL_WINDOW_MS, approvalOf, approvalPlace, approvalsOffFile, approvalsPayload, approvalsRefusedFile, approvalRefusalNote, approvalTitle, decisionOf, isAskingMode, journalStep, parseApprovalRefusal, pressProblem, readAsk, readPress } from '../hooks/approvals'
 import type { Approval, ApprovalDecision, ApprovalRefusal, ApprovalRefusalReason } from '../hooks/approvals'
+
+import type { LockRepair } from './doctor-fix'
 
 export type ServeOptions = {
   allowResume?: boolean
@@ -101,6 +103,7 @@ export type ServeOptions = {
   // write (the note the terminal board shows), or null for an error of any other kind. A phone
   // on the network is told the file's name only, as it is never told progress.md's path.
   failure: (error: unknown, isLan: boolean) => string | null
+  repairLock?: () => LockRepair
   // False when the server cannot be found again (its address file could not be written): it
   // stops then, rather than run on where no one can reach it.
   onReady: (url: string, port: number) => boolean
@@ -113,7 +116,8 @@ export type ServeOptions = {
   // says whether a window opened. Absent: the board script opens the page itself, and that page
   // cannot answer approvals. `null`: this board opens no window where it runs (over SSH, a test's
   // board) and tried nothing. A rejection counts as tried, so the caller does not try again.
-  open?: (url: string, asApp: boolean) => Promise<boolean | null>
+  // true and false are 'started' and 'failed', as older stand-ins send them.
+  open?: (url: string, asApp: boolean) => Promise<LaunchResult | boolean | null>
   // A journal line for an approval answered on the board: its hash and first words only.
   journal?: (entry: { project: string; task: string; step: string }) => void
   // The tests' shorter waits; the board uses APPROVAL_DRAW_MS, APPROVAL_PRESS_MS, APPROVAL_SECRET_MS,
@@ -135,6 +139,8 @@ export type ServeOptions = {
   openRedeemMs?: number
   // The tests' smaller cap on one-use open links kept at once; the board keeps OPEN_LINK_MAX.
   openLinkMax?: number
+  // The tests' shorter time a launch stays under way with no window; the board uses OPENING_MS.
+  openingMs?: number
 }
 
 type Result = { ok: boolean; note: string }
@@ -155,6 +161,12 @@ const BOARD_HOLD_MS = 10_000
 const BOARD_FALLBACK_MS = 2000
 // Changes within this long of each other wake the waiting requests once.
 const BOARD_WAKE_MS = 25
+// Once more than PAGE_FORGET_OVER pages are known, pages silent for PAGE_FORGET_MS are forgotten.
+const PAGE_FORGET_MS = 300_000
+const PAGE_FORGET_OVER = 32
+// What a page a newer page took over is told. Only that page closes itself (#2141): a tab of a server that a newer
+// build replaced is told `{ moved: true }` alone and stays, so #2146 can reload it in place.
+const SUPERSEDED = { moved: true, superseded: true }
 // While a request waits on a working watch, the two watched paths are stat-ed this often (no file is read), so a watch
 // that set up but never reports is found and the timer takes over: the change still shows within 3 s.
 const BOARD_PROBE_MS = 1500
@@ -170,6 +182,11 @@ const PAGE_SESSION_MAX = 64
 // After its opener says yes, /api/open waits this long for the window to load the page, so a board
 // command says "opened" only when the page really was (#1650).
 const OPEN_REDEEM_MS = 5000
+// A launcher that said yes or could not tell (#2141): until its window loads its link, or this long
+// after, the launch is under way and a command that asks starts no second window.
+const OPENING_MS = 30_000
+// How long the pages are handed the mark that brings their window forward (#2141, /api/front).
+const FRONT_MARK_MS = 10_000
 
 type RawRefusal = { reason: ApprovalRefusalReason; at: string } | 'unreadable' | null
 
@@ -520,7 +537,7 @@ export const startServer = (o: ServeOptions): void => {
         if (isMoved || isSuperseded) {
           if (isMoved && id !== '') movedWaiting.delete(id)
           if (isMoved) res.once('finish', () => { if (movedWaiting.size === 0 && movedReleased) setImmediate(finish) })
-          json(res, 200, { moved: true })
+          json(res, 200, isSuperseded ? SUPERSEDED : { moved: true })
         } else isAnswered = answer()
       } catch {
         if (!res.headersSent) json(res, 500, {})
@@ -537,7 +554,8 @@ export const startServer = (o: ServeOptions): void => {
   // Which board pages are open (#265). A page names itself in x-board-page on every poll; loading the page counts until its
   // first poll. The terminal board and other scripts read GET /api/board without that header and do not count. A page that
   // says it left is dropped alone, so another page that is still open stays counted. Only a page that reported itself visible
-  // counts as a window the person can see; a hidden or minimized one does not. When a newer page has asked, an older page is
+  // counts as a window the person can see (pageAgo); the board command counts a hidden one that still asks as open too
+  // (pageHeardAgo, #2141). When a newer page has asked, an older page is
   // told it was replaced and stops asking.
   const pages = new Map<string, { seq: number; at: number; visible: boolean }>()
   let loadedAt = 0
@@ -593,6 +611,26 @@ export const startServer = (o: ServeOptions): void => {
     let latest = loadedAt
     for (const one of pages.values()) if (one.visible && one.at > latest) latest = one.at
     return latest === 0 ? null : now - latest
+  }
+  // How long ago any page, in sight or not, last loaded or asked (#2141): the board command counts
+  // it as open, and brings it forward, for PAGE_STALE_MS. pageAgo keeps its meaning for hooks.
+  const pageHeardAgo = (now: number): number | null => {
+    touchWaiting(now)
+    let latest = loadedAt
+    for (const one of pages.values()) if (one.at > latest) latest = one.at
+    return latest === 0 ? null : now - latest
+  }
+  // The mark the pages put into their title while a command brings their window forward.
+  let front: { mark: string; until: number } | null = null
+  // Launches under way, by open link: until when each counts (Infinity while its launcher has not answered). Each
+  // request keeps its own, so an overlapping one that fails does not end another still under way.
+  const launching = new Map<string, number>()
+  const isLaunching = (now: number): boolean => {
+    for (const [code, until] of launching) {
+      if (now < until) return true
+      launching.delete(code)
+    }
+    return false
   }
   let isStopping = false
   let isMoved = false
@@ -911,6 +949,7 @@ export const startServer = (o: ServeOptions): void => {
       if (entry.pairKey !== '') entry.used = true
       else openLinks.delete(code)
       redeemWaiters.get(code)?.()
+      launching.delete(code)
       const session = mintPageSession(now)
       loadedAt = Date.now()
       lastSeen = loadedAt
@@ -1043,8 +1082,17 @@ export const startServer = (o: ServeOptions): void => {
         held.seen = now
         if (req.headers['x-board-visible'] !== '0') held.watched = now
       }
-      // Pages that stopped asking long ago (a crashed window) are forgotten.
-      if (pages.size > 32) for (const [other, one] of pages) if (now - one.at > 300_000) pages.delete(other)
+      // Pages that stopped asking long ago (a crashed window) are forgotten, but never the newest: a page back from
+      // sleep must find its board, not be told it moved and close itself (#2141). A page forgotten is retired, so an
+      // older one that comes back is still superseded and never takes the newest page's place.
+      if (pages.size > PAGE_FORGET_OVER) {
+        for (const [other, one] of pages) {
+          if (now - one.at <= PAGE_FORGET_MS || one.seq >= activeMaxSeq) continue
+          pages.delete(other)
+          retirePage(other)
+          dropPageSecrets(other)
+        }
+      }
     }
     // A hidden tab waiting on the board (#359) is not someone using it: a tab left open behind others does not keep an idle
     // server, or the address a phone was given, alive. A tab in sight still counts while it waits, so the server does not
@@ -1076,7 +1124,7 @@ export const startServer = (o: ServeOptions): void => {
       }
       if (url.pathname === '/api/board') {
         // An older page stops asking: it shows one line that the board moved to the newer page (#265).
-        if (isReplaced) return json(res, 200, { moved: true })
+        if (isReplaced) return json(res, 200, SUPERSEDED)
         // A file the board cannot read is named on the page, which would otherwise say it is offline. The page
         // is always the grouped one; the old ?group=agent address asks for what every address gets now.
         const ifNoneMatch = req.headers['if-none-match']
@@ -1092,7 +1140,7 @@ export const startServer = (o: ServeOptions): void => {
             if (!isLan) refreshApprovalFiles(now)
             const refusal = !isLan ? formatRefusal(rawRefusal, lastPassedAskAt, o.s) : undefined
             const approvalsShown = approvalsPayload([...approvals.values()].map(one => one.item), view, isLan, !isLan && secretOf(req.headers, now) !== '', o.s, { isLockdown: isApprovalOff, isOff: !isLan && isUserOff, refusal })
-            const payload = { model: listModel(serveModel(view, o.pending(false), o.s, sending, isLan, isLan ? handledOnly(state) : state, o.allowResume, group, o.routes)), replies: [...replies.values()], messaging: isLan ? undefined : state, barStyle: o.barStyle?.() ?? 'ink', lang: o.language?.() ?? 'auto', now, ...(approvalsShown === undefined ? {} : { approvals: approvalsShown }) }
+            const payload = { model: listModel(serveModel(view, o.pending(false), o.s, sending, isLan, isLan ? handledOnly(state) : state, o.allowResume, group, o.routes)), replies: [...replies.values()], messaging: isLan ? undefined : state, barStyle: o.barStyle?.() ?? 'ink', lang: o.language?.() ?? 'auto', now, ...(approvalsShown === undefined ? {} : { approvals: approvalsShown }), ...(!isLan && front !== null && now < front.until ? { front: front.mark } : {}) }
             // The page already compares its clock at minute precision. Keep that refresh boundary
             // without treating each millisecond as changed content; replies and receipts stay exact.
             const fingerprint = JSON.stringify(payload, (key, value) => key === 'now' ? Math.floor(value / 60000) : value)
@@ -1170,7 +1218,7 @@ export const startServer = (o: ServeOptions): void => {
           // line stays `now` but the card's text changes, so the pages that wait are woken too.
           if (messaging.holdIsLong(hold, now) !== wasLong) wakeAll()
         }
-        return json(res, 200, { ...o.ping, sending: [...sending].filter(one => !one.startsWith('card:')).length + (codexReceiver?.sending() ?? 0) + (codexAppReceiver?.sending() ?? 0) + (codexCliReceiver?.sending() ?? 0) + (openclawReceiver?.sending() ?? 0), pageAgo: pageAgo(Date.now()), wantsKeyedPage: o.open !== undefined && !isApprovalOff && (hasAsked || isUserOff || isSwitchWanted) && !hasLiveSecret(Date.now()) })
+        return json(res, 200, { ...o.ping, version: boardVersion, sending: [...sending].filter(one => !one.startsWith('card:')).length + (codexReceiver?.sending() ?? 0) + (codexAppReceiver?.sending() ?? 0) + (codexCliReceiver?.sending() ?? 0) + (openclawReceiver?.sending() ?? 0), pageAgo: pageAgo(Date.now()), pageHeardAgo: pageHeardAgo(Date.now()), wantsKeyedPage: o.open !== undefined && !isApprovalOff && (hasAsked || isUserOff || isSwitchWanted) && !hasLiveSecret(Date.now()) })
       }
       return json(res, 404, {})
     }
@@ -1181,6 +1229,14 @@ export const startServer = (o: ServeOptions): void => {
       const code = mintOpenLink(clockNow())
       if (code === null) return json(res, 503, { error: 'busy' })
       return json(res, 200, { url: `http://127.0.0.1:${port}/open/${code}` })
+    }
+    // A board command brings this board's window forward (#2141): a fresh mark goes to the pages
+    // with the board (the answer to any POST wakes the waiting ones), and the command looks for it
+    // in the windows' titles.
+    if (url.pathname === '/api/front') {
+      if (isLan || !isClientToken || req.headers.origin !== undefined) return json(res, 403, {})
+      front = { mark: randomBytes(6).toString('hex'), until: Date.now() + FRONT_MARK_MS }
+      return json(res, 200, { mark: front.mark })
     }
     if (url.pathname === '/api/page-gone' && !isLan) {
       // The page is gone for good: a poll of it that was already on its way must not bring it back as an open page.
@@ -1260,6 +1316,9 @@ export const startServer = (o: ServeOptions): void => {
         // Only the board script on the computer asks the board to open its page.
         if (o.open === undefined) return json(res, 404, {})
         if (!isClientToken || req.headers.origin !== undefined) return json(res, 403, {})
+        // A launch under way (#2141): a command that asks starts no second window, and hears that a
+        // window was started.
+        if (body.skipIfLaunching === true && isLaunching(Date.now())) return json(res, 200, { isOpen: true, hasTried: true, isRedeemed: false })
         for (const [key, one] of pairKeys) if (one.until < now) pairKeys.delete(key)
         // A used key stays known until it expires, so it is never pushed out early; past this many
         // in two minutes, or with approvals off, the page opens with no key.
@@ -1272,8 +1331,14 @@ export const startServer = (o: ServeOptions): void => {
         }
         let isRedeemed = false
         const redeemed = new Promise<void>(done => redeemWaiters.set(openCode, () => { isRedeemed = true; done() }))
+        launching.set(openCode, Infinity)
         const tried = await o.open(`http://127.0.0.1:${port}/open/${openCode}${key === '' ? '' : `#k=${key}`}`, body.asApp === true).catch(() => false)
-        const isOpen = tried === true
+        // An 'unknown' launch may still bring a window: like 'started', its link and key are kept
+        // until the window loads them or they expire (OPEN_LINK_MS, APPROVAL_KEY_MS), and the caller
+        // launches no second window (#2141).
+        const isOpen = tried === true || tried === 'started' || tried === 'unknown'
+        if (isOpen && !isRedeemed) launching.set(openCode, Date.now() + (o.openingMs ?? OPENING_MS))
+        else launching.delete(openCode)
         // A launcher that said yes is no proof of a window: a caller that asks (`waitRedeem`) hears
         // "opened" only when this window loaded its page, and prints a link otherwise. One that does
         // not ask gets the answer at once.
@@ -1406,6 +1471,11 @@ export const startServer = (o: ServeOptions): void => {
     // A press that met a file the board could not read or write is answered with why; any other
     // error stays a bare server error.
     try {
+      if (url.pathname === '/api/repair-lock') {
+        if (isLan || !req.headers.origin) return json(res, 403, {})
+        const result = o.repairLock?.() ?? { status: 'failed', note: o.s.sharedLockRepairFailed }
+        return json(res, result.status === 'repaired' ? 200 : result.status === 'busy' ? 409 : 500, { note: result.note })
+      }
       if (url.pathname === '/api/agents/setup' || url.pathname === '/api/agents/remove') {
         if (isLan) return json(res, 403, {})
         if (o.agents === undefined) return json(res, 400, { note: o.s.settingsAgentInvalid })
@@ -1532,13 +1602,14 @@ export const startServer = (o: ServeOptions): void => {
       }
     } catch (error) {
       const code = (error as { code?: unknown } | null)?.code
+      if (url.pathname === '/api/repair-lock') return json(res, 500, { note: o.s.sharedLockRepairFailed })
       if (url.pathname === '/api/act' && body.type === 'message' && ['EPERM', 'EBUSY', 'EAGAIN'].includes(String(code))) return json(res, 503, { error: 'MESSAGE_STORE_BUSY' })
       const note = o.failure(error, isLan)
       if (note === null) {
         process.stderr.write(`${error instanceof Error ? error.stack : String(error)}\n`)
         return json(res, 500, { note: o.s.pressFailed })
       }
-      return json(res, 409, { note })
+      return json(res, 409, { note, ...((error as { isSharedLockBlocked?: boolean } | null)?.isSharedLockBlocked === true ? { isSharedLockBlocked: true } : {}) })
     }
     // Only the board script on the computer opens the page to the network: it asks with the
     // computer's token and no Origin, which a script on a web page always sends.

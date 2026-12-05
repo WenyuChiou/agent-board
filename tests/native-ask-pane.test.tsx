@@ -19,8 +19,10 @@ test('the pane lists a native question\'s options and says where to answer it, w
   await waiting
   try {
     const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+    expect(await ui.find({ type: 'Text', text: 'Blue or green?' })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: "Answer in Claude Code's window." })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: '· Green' })).toBeDefined()
+    expect(await ui.find({ type: 'Button', text: 'Blue or green?' })).toBeUndefined()
     expect(await ui.find({ type: 'Button', text: 'Blue' })).toBeUndefined()
     expect(await ui.find({ type: 'Button', text: 'Green' })).toBeUndefined()
     // The pane's own box stays; no reply box is offered for the question.

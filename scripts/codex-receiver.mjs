@@ -4,6 +4,7 @@ import { readdir, readFile } from 'node:fs/promises'
 import { isAbsolute, posix, win32 } from 'node:path'
 import { ackLine, boardClient, deliveryPrompt } from './message-client.mjs'
 import { openWebSocketStdio } from './ws-stdio.mjs'
+import { permitStarts, startProgram } from './child-start.mjs'
 
 /** @type {import('./message-client.mjs').MessagingReceiverRecord} */
 export const messagingReceiver = {
@@ -216,7 +217,7 @@ export const parsePsClients = text => {
 // The process list, asked without blocking the page's server (never execFileSync), with a limit. Any error, timeout or odd output
 // rejects: the list cannot be read, and the receiver then keeps the 10-minute wait.
 const askProcesses = (program, args, options, parse) => new Promise((done, fail) => {
-  const child = execFile(program, args, { windowsHide: true, timeout: CLIENTS_LIMIT_MS, maxBuffer: 16_000_000, encoding: 'utf8', ...options }, (error, stdout) => {
+  const child = execFile(program, args, { windowsHide: true, timeout: CLIENTS_LIMIT_MS, maxBuffer: 16_000_000, encoding: 'utf8', ...options }, (error, stdout) => { // start-ok: the board server asks the system's own process list by full path
     if (error) { fail(error); return }
     try { done(parse(stdout)) } catch (odd) { fail(odd) }
   })
@@ -352,8 +353,8 @@ export const createCodexClientsReader = ({ platform = process.platform, shell = 
 
 // The Codex program to run, as a path that needs no shell: an `.exe` or a script Node runs. On Windows
 // the `codex.cmd` an npm install leaves is a shell script, so its Codex script is run by Node instead,
-// and a `.cmd` with no script beside it is refused (null).
-export const resolveCodexExecutable = ({ env = process.env, platform = process.platform, exists = existsSync } = {}) => {
+// and a `.cmd` with no script beside it is refused (null). A program `isRefused` names is skipped, as is its folder's other file.
+export const resolveCodexExecutable = ({ env = process.env, platform = process.platform, exists = existsSync } = {}, isRefused = () => false) => {
   // The platform asked about decides how a path is read, not the one the board runs on.
   const flavor = platform === 'win32' ? win32 : posix
   const path = env.PATH ?? env.Path ?? ''
@@ -362,13 +363,13 @@ export const resolveCodexExecutable = ({ env = process.env, platform = process.p
     const join = flavor.join
     if (platform !== 'win32') {
       const file = join(folder, 'codex')
-      if (exists(file)) return file
+      if (exists(file) && !isRefused(file)) return file
       continue
     }
     const exe = join(folder, 'codex.exe')
-    if (exists(exe)) return exe
+    if (exists(exe) && !isRefused(exe)) return exe
     const script = join(folder, 'node_modules', '@openai', 'codex', 'bin', 'codex.js')
-    if (exists(join(folder, 'codex.cmd')) && exists(script)) return script
+    if (exists(join(folder, 'codex.cmd')) && exists(script) && !isRefused(script)) return script
   }
   return null
 }
@@ -389,9 +390,11 @@ const childEnvironment = env => Object.fromEntries(Object.entries(env).filter(([
 
 const connectDaemon = async ({ executable, socket, env, onMessage, onClose, readyMs }) => {
   if (!isAbsolute(executable)) throw new Error('EXPLICIT_EXECUTABLE_REQUIRED')
+  // The receiver runs for a board the person opened, and the daemon version is read only after setup's yes: a start here is allowed.
+  permitStarts()
   const args = ['app-server', 'proxy', ...(socket ? ['--sock', socket] : [])]
-  const options = { windowsHide: true, env: childEnvironment(env) }
-  const child = /\.m?js$/i.test(executable) ? spawn(process.execPath, [executable, ...args], options) : spawn(executable, args, options)
+  // The data folder and a PATH built for this Codex, never the project's (#2195).
+  const child = startProgram(executable, args, { env: childEnvironment(env) })
   const closed = new Promise(done => child.once('close', done))
   const exited = Promise.race([closed, new Promise(done => setTimeout(done, 3000).unref())])
   const requests = new Map()
@@ -497,14 +500,16 @@ export const unloadDelayOf = answer => {
   return Number.isSafeInteger(seconds) && seconds >= 0 && Number.isSafeInteger(seconds * 1000) ? seconds * 1000 : null
 }
 
+export const testTimeoutMs = (pid, parent, value) => {
+  const given = Number(value)
+  return typeof pid === 'string' && /^[1-9]\d*$/.test(pid) && Number(pid) === parent && Number.isInteger(given) && given >= 100 && given <= 65_000 ? given : undefined
+}
+
 // How long a page started by a test watches a thread before it reads it as a person's, in place of the daemon's own delay and
 // margin: the tests' stand-in daemon unloads sooner. Only a page that the test process started itself may take it. The test names
 // its own process id (AGENT_BOARD_TEST_PID), and that must be `parent`, the id of the process that started the page. Any other
 // id, or none, gives undefined, and the page waits as long as for a real daemon.
-export const testUnloadMs = (env, parent) => {
-  const pid = env.AGENT_BOARD_TEST_PID, given = Number(env.AGENT_BOARD_CODEX_UNLOAD_MS)
-  return typeof pid === 'string' && /^[1-9]\d*$/.test(pid) && Number(pid) === parent && Number.isInteger(given) && given >= 100 && given <= 65_000 ? given : undefined
-}
+export const testUnloadMs = (env, parent) => testTimeoutMs(env.AGENT_BOARD_TEST_PID, parent, env.AGENT_BOARD_CODEX_UNLOAD_MS)
 
 // What a page started by a test finds in the process list, in place of the real one: AGENT_BOARD_CODEX_CLIENTS is `none`, `one` or
 // `unreadable`, and is taken only from a test process that named itself (AGENT_BOARD_TEST_PID) and started the page, as testUnloadMs.

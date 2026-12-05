@@ -335,6 +335,7 @@ declare module 'claude-code' {
       questionLedger: QuestionLedger
       hasQuestionsProblem: boolean
       hasPendingQuestionsProblem: boolean
+      isSharedLockBlocked: boolean
       firstSeen: Record<string, number>
       revising: string
       lang: string

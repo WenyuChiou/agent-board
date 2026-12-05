@@ -2,7 +2,7 @@ import { boardItems, clipped, plain, redact } from './board'
 import type { PendingTurn } from './board'
 import { stampOf, withoutStamp } from './done-stamp'
 import type { Lang, Strings } from './i18n'
-import { latestMessage, messageStatus } from './message-status'
+import { receiptMessage, receiptStatus } from './receipt-view'
 import type { StatusState } from './message-status'
 import { localDay, parseJournal } from './journal'
 import { isLifecycleStep, isWorkDone } from './lifecycle-steps'
@@ -311,8 +311,8 @@ export const boardDocument = (
   // A question card's session, keyed as the page keys its cards (`ask:<key>@<hideKey>`, and the older ones' own keys).
   const asked = new Map(boardItems(view, pending, true, true).flatMap(item => item.type === 'ask' ? [[item.key, item.ask] as const] : []))
   const messageOf = (agent: string, session: string | undefined, reportedAt: number | undefined, answers?: string): { message?: BoardMessage } => {
-    const one = latestMessage(messaging?.messages ?? [], agent, session, answers)
-    const status = one === undefined ? null : messageStatus(one, now, s, reportedAt)
+    const one = receiptMessage(messaging?.messages ?? [], agent, session, answers, view.waiting)
+    const status = one === undefined ? null : receiptStatus(one, now, s, reportedAt)
     return status === null ? {} : { message: { state: status.state, line: clean(status.line), updatedAt: iso(status.updatedAt) } }
   }
   const row = (ref: Ref): BoardRow => {
@@ -340,9 +340,7 @@ export const boardDocument = (
       ...(mine === undefined ? {} : messageOf(mine.agent, mine.nativeSession, mine.at)),
     }
   }
-  const needsRefs: Ref[] = group === undefined ? grouped.asks.map(ask => page.needs.cards.find(ref => ref.key === ask.key) ?? {
-    key: ask.key, kind: 'question', agent: ask.agent, project: ask.project, repo: ask.project, at: ask.at ?? 0,
-  }) : page.needs.cards
+  const needsRefs = group === undefined ? page.needs.cards.filter(ref => ref.kind === 'question') : page.needs.cards
   // An answer queued for the session's next turn is handled for the person, as on the page: it is listed under
   // `queued`, not under `needs`, and `counts.needs` leaves it out (#1296).
   const handled = new Set(page.needs.handled)
@@ -360,7 +358,7 @@ export const boardDocument = (
       text: clean(isStuck ? one.title || '' : one.text || ''),
       note: note ? clean(note) : null,
       options: (isStuck ? [] : one.answers ?? []).map(clean),
-      askedAt: iso(one.at ?? ref.at),
+      askedAt: iso(ref.at),
       age: age(ref),
       mayBeClosed: !isStuck && one.mayBeClosed === true,
       // A question's card shows what the page's does: the answer sent to it, or the last message to its session that

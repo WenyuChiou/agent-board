@@ -25,7 +25,8 @@ run. You can also select a known target with `--agent <name>`.
 `--agent all` previews all supported targets; it does not install the AI applications.
 
 Setup prints a short summary in the board's language (`--lang en`, `zh-TW` or `zh-CN`):
-one line per agent, in a preview with the files it would change under that line, followed by numbered next steps. The lines say what would change,
+one line per agent, in a preview with the files it would change under that line, followed by numbered next steps. In a
+terminal, the preview before the question is one line per agent and per approval; `--verbose` lists the files again. The lines say what would change,
 what changed, what is already set up, or which conflicting files caused an agent to be
 skipped. With `--apply`, agents without conflicts are still set up; the next steps give
 one `--agent <names>` command that retries every skipped agent after you fix its files.
@@ -40,8 +41,8 @@ was not installed. While your board script or hook runner stays, the other code 
 hook lines written for it stay too. When it is the hook runner that stays, `--codex-doctor`
 reports the agent as installed but not the current version. A board script you kept
 answers `--codex-doctor` itself, as the version it came from, so it does not say this;
-setup's own output names the kept file, and the `agent-board` command says on one line
-that the installed board script is a different build. While an older board script of
+setup's own output names the kept file, and the `agent-board` command runs that board
+script as it is, with no line about it. While an older board script of
 yours stays, setup also leaves your old `/board` command file in place and does not write
 the `/agent-board` command or a missing skill, because their words ask the board script
 for options an older one does not have. They arrive in the same run in which you take the
@@ -97,6 +98,12 @@ The installed skill opens the interactive web board. Reopen with:
 ```sh
 node "$HOME/.agent-board/agent-board.mjs"
 ```
+
+In a terminal, `remove` (`npx @wenyuchiou/agent-board remove`) says in two lines what goes and that `progress.md`
+and its history stay, asks once (`Remove now? [y/N]`; Enter means no), and after a yes stops the board this data folder
+runs when the removal takes its script, removes the files, and says so in a line or two; `--verbose` lists each file
+first. The board is the one the install recorded, not one `CLAUDE_PROGRESS_FILE` names, and setup stops it with its own close request, the one `agent-board stop` sends; it runs no file from the data folder. If that board does not stop (it is sending a reply), or its address record cannot say which board runs (it does not read, is a link, or names another board while its process runs), nothing is removed, so its stop command still works: stop it, then remove again. A record whose process has ended counts as no board. The yes covers only the
+agents the question named. Without a terminal it previews, and `remove --apply` removes, as before.
 
 This direct path works only while its script is installed. If `remove --apply`
 removes it, use `npx @wenyuchiou/agent-board` instead: the package entry gives setup
@@ -227,7 +234,7 @@ files: the board script lands at `~/.agent-board/agent-board.mjs`, and no hook p
 npm's cache, so clearing that cache breaks nothing. `npm install -g @wenyuchiou/agent-board` gives a
 lasting `agent-board` command in place of `npx`.
 
-In a terminal, setup prints its preview and, when there is something to set up, asks once: `Set these up? [Y/n]` (`要設定這些嗎？[Y/n]` on a Traditional Chinese system, `要设置这些吗？[Y/n]` on a Simplified Chinese one; Enter means yes). A yes writes the files, approves the board's hooks in Codex and Hermes Agent for the agents it set up, and, when `claude` is on the PATH and the plugin is not installed, runs `claude plugin marketplace add WenyuChiou/agent-board` (left out when Claude Code already knows that marketplace) and `claude plugin install agent-board@agent-board`. Each part prints done, or failed with the command to run by hand, and a failed part does not stop the others. A no writes nothing. Without a terminal (piped input, `--json`, an agent's shell tool that is not a terminal) setup only previews. `setup --apply` writes the files only, in a terminal too, and lists the approval and plugin commands: only a yes typed at the question approves hooks or installs the plugin. On a first plain `agent-board` run with nothing set up, the launcher hands over to the same question and opens the board after a yes. OpenCode uses `/agent-board`; setup removes an unchanged old `/board` file and keeps one you edited. Gemini CLI is retired, so setup does not touch its `/board` file (see [Gemini CLI is retired](#gemini-cli-is-retired)).
+In a terminal, setup prints its preview and, when there is something to set up, asks once: `Set these up? [Y/n]` (`要設定這些嗎？[Y/n]` on a Traditional Chinese system, `要设置这些吗？[Y/n]` on a Simplified Chinese one; Enter means yes). A yes writes the files, approves the board's hooks in Codex and Hermes Agent for the agents it set up, and, when `claude` is on the PATH and the plugin is not installed, runs `claude plugin marketplace add WenyuChiou/agent-board` (left out when Claude Code already knows that marketplace) and `claude plugin install agent-board@agent-board`. A failed part prints its own line with the command to run by hand, and does not stop the others; the parts that succeeded share one line (`Set up: Codex, Cursor.`), followed by the one or two steps that open the board, with no heading. Setup does not ask about the Antigravity sidecar: `--antigravity-sidecar` writes it. A no writes nothing. Without a terminal (piped input, `--json`, an agent's shell tool that is not a terminal) setup only previews. `setup --apply` writes the files only, in a terminal too, and lists the approval and plugin commands: only a yes typed at the question approves hooks or installs the plugin. On a first plain `agent-board` run with nothing set up, the launcher hands over to the same question and opens the board after a yes. OpenCode uses `/agent-board`; setup removes an unchanged old `/board` file and keeps one you edited. Gemini CLI is retired, so setup does not touch its `/board` file (see [Gemini CLI is retired](#gemini-cli-is-retired)).
 
 A plain `agent-board` call opens the interactive local page on a desktop, from an agent or
 in a non-interactive call. An interactive terminal over SSH or without a display opens the
@@ -245,16 +252,33 @@ the page the installed copy serves. When the installed copy of an independent in
 from another release and you open the board in a terminal (no options, or only the options that
 open it and take no value: `--print`, `--watch`, `--html`, `--serve`, `--all`, `--plain`, `--no-color`,
 `--no-open`, `--quiet-board` and `--lan`, with `--data-dir`), `agent-board` first runs `setup --update`
-for the same agents and data folder, with the progress file its install recorded: it updates in one
-line, or asks its one question when something it must ask about changed. It does this only for an
-install laid out the way setup lays it out now: every file it recorded in your home or the data
-folder, and Codex and Grok in the folder setup picks now (`CODEX_HOME` or `GROK_HOME`, else the
-usual one). Answer anything but `y` and nothing
-changes; the board then opens on the copy that is there (Ctrl-C stops both). Outside a
+for the same agents and data folder, with the progress file its install recorded. It first prints
+`Checking update...`. The board's own files, the hook commands among them, are the release's, so it
+updates them and prints one line. It asks one short question only when a host must approve the board's
+hooks (Codex, Hermes) or the release adds a new use; the hook commands and files that change, and any
+file of yours it kept, are written to `update-details.txt` in the data folder, which the question names.
+An Antigravity sidecar setup installed is kept current too, also where the Claude Code plugin's
+connector manages Antigravity. It reads where the install
+is from its records (`scripts/install-place.mjs`): the home it was set up for and the folder of every
+agent, whatever `CODEX_HOME`, `GROK_HOME` and the like name now. It does this only when the records
+name one home, every recorded folder is still there, every recorded file is in that home, the data
+folder or the agent's own folder, and a record's `hostDir` and `config` agree; OpenCode, OpenClaw,
+DeepSeek and Hermes are updated only from the home they were set up in. The home is the one a record
+names (where its config sits, or the shared skill it recorded); with none named, an agent whose folder
+lies under this home is updated for this home, and any other keeps the notice, whose command still
+names this home's `setup --update`. When setup asks, answer anything but `y` and
+nothing changes; the board then opens on the copy that is there (Ctrl-C stops both). Outside a
 terminal, for anything but opening the board (`stop`, `--json`, a management command, an option
 that takes a value such as `--port`), for any other install, or when setup cannot start or leaves the board script as it was (a no included), `agent-board` says on stderr that the copy is from another release
-and names the command that updates it: a setup preview for the same agents and data folder;
-add `--apply` to update it, which still leaves files you edited alone. For the Claude Code
+and prints the command that updates it, the same one it would have run:
+`npx @wenyuchiou/agent-board setup --update --agent <agents>`, with `--home`, `--data-dir` and the
+folder option of every agent (`--codex-dir`, `--grok-dir` and the others) written out from the
+records, so it does not depend on the variables of the shell it is pasted into. Records for two homes
+get one command each, and a recorded folder that is gone is named. With `--chat`, every launcher
+message (the notice, "could not start", "not set up") shows a path under your home as `~` and any
+other path as "a folder outside this home"; a command that would hold a path outside it is not
+printed: the notice asks you to open the board in a terminal on that computer. An install with no records keeps the
+plain `setup` preview, to which you add `--apply`. For the Claude Code
 plugin's copy, it is updating the plugin, then `/progress connect`. Installing runs nothing: the package has no
 dependencies and no install scripts. Pre-releases are on the `next` tag
 (`npx @wenyuchiou/agent-board@next setup`); what makes a release stable is in [RELEASING.md](RELEASING.md).
