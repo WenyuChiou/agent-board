@@ -336,6 +336,7 @@ test('terminal setup preview is one line per AI and per approval, with no file l
   for (const heading of [/^Shared: would create \d+ setup files?$/, /^Codex: would create \d+ setup files?/, /^Hermes Agent: would create \d+ setup files?/]) assert.equal(preview.filter(line => heading.test(line)).length, 1, result.stdout)
   assert.equal(preview.filter(line => /^Ask Codex at .* whether it still trusts the board's hooks, and approve them if not$/.test(line)).length, 1, result.stdout)
   assert.equal(preview.filter(line => line === "Approve the board's hooks in Hermes Agent").length, 1, result.stdout)
+  assert.equal(preview.filter(line => line === 'Install the Claude Code plugin').length, 1, result.stdout)
   assert.equal(preview.at(-1), 'Set these up? [Y/n]', result.stdout)
   assert.equal(existsSync(join(f.root, 'data')), false)
 }))
@@ -351,10 +352,15 @@ test('--verbose brings the file list back in terminal setup, with one question',
 test('terminal setup prints 3 lines or less after a yes when every part succeeds', () => terminal(f => {
   const result = f.invoke(['--agent', 'codex,hermes', '--lang', 'en'], 'y\n')
   succeeded(result)
-  // The stand-in Codex names no version, so its line saying to update Codex stays: that is advice, not a part.
-  const after = linesOf(afterYes(result.stdout)).filter(line => !line.startsWith('Codex: names no version'))
-  assert.ok(after.length <= 3, `${after.length} lines\n${result.stdout}`)
-  assert.equal(after[0], 'Set up: Codex, Hermes Agent, Claude Code plugin.', result.stdout)
+  // The stand-in Codex names no version, so one line says to update Codex: that is advice, not a part. It is counted: the
+  // parts take 3 lines, and that line is the one more.
+  const after = linesOf(afterYes(result.stdout))
+  const advice = 'Codex: names no version, so the board reads it as older than the 0.169.0 that messages from the board need: update Codex to 0.169.0 or newer'
+  assert.equal(after.length, 4, `${after.length} lines\n${result.stdout}`)
+  assert.equal(after.filter(line => line === advice).length, 1, result.stdout)
+  const parts = after.filter(line => line !== advice)
+  assert.equal(parts.length, 3, result.stdout)
+  assert.equal(parts[0], 'Set up: Codex, Hermes Agent, Claude Code plugin.', result.stdout)
   assert.doesNotMatch(result.stdout, /: done\.|Next steps:|--codex-trust|--hermes-trust|claude plugin/)
   assertTrusted(f)
   assert.deepEqual(claudeCalls(f), pluginCommands)
@@ -406,14 +412,17 @@ test('terminal setup never asks the sidecar question, and a plain yes writes no 
   assert.equal(existsSync(join(f.env.HOME, '.gemini', 'config', 'sidecars', 'agent-board')), false)
 }))
 
+// Hermes's approval and the plugin install answer the same way on any runner: no Codex is asked, so no Codex timeout or
+// version probe can add a line in one language and not another.
 test('zh-TW and zh-CN terminal setup keep the English line counts', () => {
   const counts = {}
   for (const [i, lang] of locales.entries()) terminal(f => {
-    const result = f.invoke(['--agent', 'codex,hermes', '--lang', lang], 'y\n')
+    const result = f.invoke(['--agent', 'hermes', '--lang', lang], 'y\n')
     succeeded(result)
     const [asked, after] = result.stdout.split(bootstrap[i].question)
     assert.doesNotMatch(result.stdout, /This will:|會做這幾件事：|会做这几件事：/)
     counts[lang] = [linesOf(asked).length, linesOf(after).length]
-  })
+    assert.ok(!f.commands.calls().some(call => call.program === 'codex'), result.stdout)
+  }, ['hermes', 'claude'])
   assert.deepEqual([counts['zh-TW'], counts['zh-CN']], [counts.en, counts.en], JSON.stringify(counts))
 })
