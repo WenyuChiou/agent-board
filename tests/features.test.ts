@@ -2799,6 +2799,9 @@ test('a reply that is the printed board and a sentence is a look at the board, a
   expect(isBoardTurn(said('where do things stand?', `${marked}\nThe rate limit question needs you first.`)!)).toBe(true)
   expect(isBoardTurn(said('看進度', `\`\`\`\n${'進度  ⚠ 0 等你  ◐ 0 進行中  ⚑ 0 快到期  ✓ 0 今天完成'}\n\n${ZH_TW.nothingForYou}\n\`\`\``)!)).toBe(true)
   expect(isBoardTurn(said('add rate limiting', `Added the token bucket middleware and its tests; the limit is in config now.\n\n\`\`\`\n${marked}\`\`\``)!)).toBe(false)
+  // An agent's own warning after the board is not a board line, so a long one is still work told beside it.
+  const warning = `⚠ ${'The staging deploy failed twice on the migration step, so I rolled it back, pinned the driver, and the release now waits for your call on the schema change. '.repeat(2)}`
+  expect(isBoardTurn(said('where do things stand?', `${marked}\n${warning}`)!)).toBe(false)
   // Work done in the same turn is told before the board, or at more length after it.
   const report = 'Added the token bucket middleware to every public route, wrote tests for the 429 path and the Retry-After header, and moved the limits into config so staging and production can differ. The per-key limit still needs your call.'
   expect(isBoardTurn(said('add rate limiting, then show me the board', `${report}\n\n\`\`\`\n${board}\`\`\``)!)).toBe(false)

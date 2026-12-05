@@ -418,7 +418,9 @@ const COUNTS_MAX = 400
 // What boardText prints below its count line: blank or indented lines, a section or project
 // under its mark, and the line for nothing waiting or nothing open.
 const BOARD_PLAIN = new Set(Object.values(STRINGS).flatMap(s => [s.nothingForYou, s.empty]))
-const isBoardLine = (line: string): boolean => /^(?:\s|[●▸⚑◐⚠⊗] |$)/.test(line) || BOARD_PLAIN.has(line.trim())
+// ⚠ and ⊗ lead only the board's own headings (#2270): an agent's own warning line after the board stays outside it.
+const BOARD_MARK_HEADS = new Set(Object.values(STRINGS).flatMap(s => [s.sectionWaiting, s.sectionOlderQuestions, s.sectionQuestionReminders].map(word => `⚠ ${word}`).concat(`⊗ ${s.pgNeeds}`)))
+const isBoardLine = (line: string): boolean => /^(?:\s|[●▸⚑◐] |$)/.test(line) || BOARD_PLAIN.has(line.trim()) || BOARD_MARK_HEADS.has(line.trim())
 const BOARD_LEAD = 40
 const BOARD_ASIDE = 160
 const BOARD_LINK = /https?:\/\/(?:127\.0\.0\.1|localhost):\d{1,5}\/\?t=[\w-]{1,64}/

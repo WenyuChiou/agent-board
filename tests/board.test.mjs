@@ -14002,6 +14002,37 @@ test('tasks done on the away line opens the Done list', async () => {
   assert.ok(shelf && String(shelf.className).includes('open'), 'the Done list is open')
 })
 
+test('status marks: a task that finished while away carries the new mark through a refresh until the away line goes', async () => {
+  const base = cardsModel('codex')
+  const later = {
+    ...base,
+    asks: [...base.asks, { ...base.asks[0], key: 'ask-2', task: 'Second plan', text: 'Second, OK?' }],
+    groups: [],
+    recent: [{ ...base.groups[0].rows[0] }],
+  }
+  const dom = await awayAfter(base, later, 42)
+  assert.equal(awayLine(dom), 'Away for 42 min · Codex asked a question · 1 task done')
+  const markOf = () => {
+    const row = dom.query('[data-k="row"]')[0]
+    assert.ok(row, 'the finished row is on the page')
+    const under = node => node ? [node, ...(node.childNodes ?? []).flatMap(under)] : []
+    const mark = under(row).find(node => node.className === 'stmk')
+    return { row: row.getAttribute('data-mark'), mark: mark?.getAttribute('data-mark'), name: mark?.getAttribute('aria-label'), hidden: mark?.getAttribute('aria-hidden') }
+  }
+  dom.node('away-line-in').querySelectorAll('button').find(button => button.className === 'link').click()
+  await dom.settle()
+  assert.deepEqual(markOf(), { row: 'fresh', mark: 'fresh', name: 'New', hidden: 'false' }, 'the row that finished while away is new')
+  // A refresh that redraws the Done list keeps the mark while the away line shows.
+  await dom.redraw({ ...later, asks: later.asks.map(one => one.key === 'ask-2' ? { ...one, text: 'Second, still OK?' } : one) })
+  await dom.settle()
+  assert.equal(markOf().row, 'fresh', 'a refresh keeps the new mark')
+  // The × folds the line away, and the row is no longer new.
+  dom.node('away-line-in').querySelectorAll('button').find(button => button.className === 'away-x').click()
+  await dom.settle()
+  assert.equal(awayLine(dom), '')
+  assert.deepEqual(markOf(), { row: '', mark: '', name: '', hidden: 'true' }, 'the new mark goes with the away line')
+})
+
 test('new question cards get the arrive glow once', async () => {
   const base = cardsModel('codex')
   const later = {
