@@ -642,7 +642,7 @@ export const editHermesSetup = (text: string, events: HermesEvents, recorded: Re
   return next === null ? null : { text: next, hasOwned, isComplete, missing, refused: [...refused] }
 }
 
-const hermesEvents = (ctx: ConnectContext): HermesEvents => {
+export const hermesEvents = (ctx: ConnectContext): HermesEvents => {
   const folder = ctx.script.replace(/[\\/][^\\/]*$/, '')
   const progress = ctx.progress ?? [folder, 'progress.md'].join(ctx.sep)
   const plan = planEvents.hermes!

@@ -9,17 +9,8 @@ const block = (session, agent, state, project, title, steps) => `## ${project}
 ${steps.join('\n')}
 <!-- /auto session=${session} -->`
 
-const cardHidden = async (page, questionText) => page.waitForFunction(text => {
-  const li = [...document.querySelectorAll('#needs ul.cards > li')].find(one => one.textContent.includes(text))
-  const fx = li?.firstElementChild
-  return !!fx && fx.classList.contains('gone') && fx.inert === true
-}, questionText)
-
-const cardShown = async (page, questionText) => page.waitForFunction(text => {
-  const li = [...document.querySelectorAll('#needs ul.cards > li')].find(one => one.textContent.includes(text))
-  const fx = li?.firstElementChild
-  return !!fx && !fx.classList.contains('gone') && fx.inert !== true
-}, questionText)
+const cardHidden = (board, questionText) => board.question(questionText).waitFor({ state: 'hidden' })
+const cardShown = (board, questionText) => board.question(questionText).waitFor({ state: 'visible' })
 
 test('one word finds a card by project name', { concurrency: false, timeout: 120_000 }, async () => {
   await browserFixture('search-by-project', async ({ page, progress, startServer }) => {
@@ -40,27 +31,26 @@ test('one word finds a card by project name', { concurrency: false, timeout: 120
     assert.equal(await search.evaluate(node => document.activeElement === node), true, '/ focuses the sidebar search box')
 
     await search.fill('weather')
-    await cardShown(page, 'Use ECMWF or GFS grid?')
-    await cardHidden(page, 'Round totals per line or invoice?')
+    await cardShown(board, 'Use ECMWF or GFS grid?')
+    await cardHidden(board, 'Round totals per line or invoice?')
     await page.locator('#filter-clear').waitFor({ state: 'visible' })
 
+    await page.locator('#view-all').click()
+    assert.equal(await search.inputValue(), 'weather', 'All keeps the existing search')
+    await cardShown(board, 'Use ECMWF or GFS grid?')
     await search.fill('UTF-8 phrases')
-    await cardHidden(page, 'Use ECMWF or GFS grid?')
-    await cardHidden(page, 'Round totals per line or invoice?')
-    await page.waitForFunction(() => {
-      const row = [...document.querySelectorAll('li.row')].find(one => one.textContent.includes('Rebuild stemming cache'))
-      const fx = row?.firstElementChild
-      return !!fx && !fx.classList.contains('gone') && fx.inert !== true
-    })
+    await cardHidden(board, 'Use ECMWF or GFS grid?')
+    await cardHidden(board, 'Round totals per line or invoice?')
+    await board.task('Rebuild stemming cache').waitFor({ state: 'visible' })
 
     await search.fill('Invoice tax audit')
-    await cardShown(page, 'Round totals per line or invoice?')
-    await cardHidden(page, 'Use ECMWF or GFS grid?')
+    await cardShown(board, 'Round totals per line or invoice?')
+    await cardHidden(board, 'Use ECMWF or GFS grid?')
 
     await search.press('Escape')
     assert.equal(await search.inputValue(), '', 'Esc clears the search query')
-    await cardShown(page, 'Use ECMWF or GFS grid?')
-    await cardShown(page, 'Round totals per line or invoice?')
+    await cardShown(board, 'Use ECMWF or GFS grid?')
+    await cardShown(board, 'Round totals per line or invoice?')
   })
 })
 
@@ -85,16 +75,16 @@ test("the AI chip set to Codex hides the other AIs' cards", { concurrency: false
     const codexOpt = aiMenu.getByRole('menuitemcheckbox', { name: /Codex/ })
     await codexOpt.click()
 
-    await cardShown(page, 'Deploy Codex artifacts?')
-    await cardHidden(page, 'Approve Claude diff?')
-    await cardHidden(page, 'Merge Antigravity fix?')
+    await cardShown(board, 'Deploy Codex artifacts?')
+    await cardHidden(board, 'Approve Claude diff?')
+    await cardHidden(board, 'Merge Antigravity fix?')
     assert.equal(await page.locator('#side-agents [data-agent="codex"]').getAttribute('aria-pressed'), 'true')
     await page.locator('#filter-clear').waitFor({ state: 'visible' })
 
     await aiMenu.getByRole('menuitemcheckbox', { name: /Claude/ }).click()
-    await cardShown(page, 'Deploy Codex artifacts?')
-    await cardShown(page, 'Approve Claude diff?')
-    await cardHidden(page, 'Merge Antigravity fix?')
+    await cardShown(board, 'Deploy Codex artifacts?')
+    await cardShown(board, 'Approve Claude diff?')
+    await cardHidden(board, 'Merge Antigravity fix?')
 
     const interfaceChip = page.locator('#filter-bar [data-filter-kind="interface"] button.f-chip')
     await interfaceChip.click()
@@ -104,19 +94,19 @@ test("the AI chip set to Codex hides the other AIs' cards", { concurrency: false
     await ifaceMenu.getByRole('menuitemcheckbox', { name: /App/ }).waitFor()
 
     await page.locator('#filter-clear').click()
-    await cardShown(page, 'Deploy Codex artifacts?')
-    await cardShown(page, 'Approve Claude diff?')
-    await cardShown(page, 'Merge Antigravity fix?')
+    await cardShown(board, 'Deploy Codex artifacts?')
+    await cardShown(board, 'Approve Claude diff?')
+    await cardShown(board, 'Merge Antigravity fix?')
     await page.locator('#filter-clear').waitFor({ state: 'hidden' })
 
-    // Narrow drawer: Tab moves forward and backward across Close <-> #side-search <-> Overview without trapping.
+    // Narrow drawer: Tab moves forward and backward across Close, search and Needs you without trapping.
     await page.setViewportSize({ width: 400, height: 800 })
     await page.locator('#drawer-btn').click()
     assert.equal(await page.evaluate(() => document.activeElement?.id), 'drawer-close')
     await page.keyboard.press('Tab')
     assert.equal(await page.evaluate(() => document.activeElement?.id), 'side-search')
     await page.keyboard.press('Tab')
-    assert.equal(await page.evaluate(() => document.activeElement?.id), 'view-all')
+    assert.equal(await page.evaluate(() => document.activeElement?.id), 'view-needs')
     await page.keyboard.press('Shift+Tab')
     assert.equal(await page.evaluate(() => document.activeElement?.id), 'side-search')
     await page.keyboard.press('Shift+Tab')
@@ -133,7 +123,8 @@ test('done-only project selection persists and stays uncheckable when zero-count
     await page.setViewportSize({ width: 1280, height: 800 })
     const board = new BoardPage(page)
     await board.open(await startServer())
-    await board.question('Merge PR now?').waitFor({ state: 'visible' })
+    await page.locator('#view-all').click()
+    await cardShown(board, 'Merge PR now?')
 
     const projectChip = page.locator('#filter-bar [data-filter-kind="project"] button.f-chip')
     const projectMenu = page.locator('#filter-bar [data-filter-kind="project"] .f-menu')
@@ -142,15 +133,20 @@ test('done-only project selection persists and stays uncheckable when zero-count
     await doneOpt.click()
     assert.equal(await doneOpt.getAttribute('aria-checked'), 'true')
     assert.equal(await projectChip.getAttribute('data-active'), '1')
-    await cardHidden(page, 'Merge PR now?')
+    await cardHidden(board, 'Merge PR now?')
+    await page.locator('[data-sec="done"] .shelf-head').click()
+    await board.task('Completed migration').waitFor({ state: 'visible' })
 
     await page.locator('#filter-bar [data-filter-kind="agent"] button.f-chip').click()
     await page.locator('#filter-bar [data-filter-kind="agent"] .f-menu').getByRole('menuitemcheckbox', { name: /Claude/ }).click()
     await projectChip.click()
     await doneOpt.waitFor({ state: 'visible' })
     assert.equal(await doneOpt.getAttribute('aria-checked'), 'true')
+    assert.equal(await doneOpt.locator('.f-opt-n').textContent(), '0')
+    await board.task('Completed migration').waitFor({ state: 'hidden' })
+    await cardHidden(board, 'Merge PR now?')
     await doneOpt.click()
     assert.equal(await projectChip.getAttribute('data-active'), '0')
-    await cardShown(page, 'Merge PR now?')
+    await cardShown(board, 'Merge PR now?')
   })
 })

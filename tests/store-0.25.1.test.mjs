@@ -128,3 +128,25 @@ test('a Codex daemon message read back from the store still says it goes in when
   assert.ok(one)
   assert.match(messageStatus(one, now, EN).line, new RegExp(EN.statusWhenAfterWait))
 })
+
+test('0.25.1 reads and preserves a message store with wakeAfter 0 and isBusyUnknown true (#2116)', () => {
+  const id = hookMessages.mailboxId('antigravity', '11111111-2222-4333-8444-555555555599')
+  const state = {
+    messages: [{ id: 'SYNTHETIC-PRE-0', target: id, turn: 'session', from: 'board', to: 'antigravity:11111111-2222-4333-8444-555555555599', text: 'Synthetic pre-folder note', hash: messaging.textHash('Synthetic pre-folder note'), origin: 'local', hops: 1, claimed: 0, nonce: '', status: 'queued', updated: now, reply: '', error: '', line: 'now', surface: SURFACE_IDS.antigravityIde, woke: now, wakeAfter: 0 }],
+    mailboxes: [{ id, agent: 'antigravity', session: '11111111-2222-4333-8444-555555555599', surface: SURFACE_IDS.antigravityIde, turn: 'session', scope: 'mailbox', expires: now + 60_000, origin: 'local', isBusyUnknown: true }],
+  }
+  const text = JSON.stringify({ version: 2, ...storedMessageState(state) })
+  const old = parseMessageStore0251(text, now)
+  const rewritten = JSON.stringify({ version: 2, ...old })
+  const reparsed = parseMessageStore(rewritten, now)
+  assert.equal(reparsed.messages[0].wakeAfter, 0)
+  assert.equal(reparsed.mailboxes[0].isBusyUnknown, true)
+})
+
+test('0.25.1 reads and preserves a message store with holdUntil (#2221)', () => {
+  const one = { id: 'SYNTHETIC-HOLD-0251', target: 'c-1', turn: 'session', from: 'board', to: 'codex:11111111-2222-4333-8444-555555555598', text: 'Synthetic hold note', hash: messaging.textHash('Synthetic hold note'), origin: 'local', hops: 1, claimed: now, nonce: 'abcdef', status: 'uncertain', updated: now, reply: '', error: '', surface: SURFACE_IDS.codexApp, holdUntil: now + 15_000 }
+  const text = JSON.stringify({ version: 2, ...storedMessageState({ messages: [one] }) })
+  const old = parseMessageStore0251(text, now)
+  const reparsed = parseMessageStore(JSON.stringify({ version: 2, ...old }), now)
+  assert.equal(reparsed.messages[0].holdUntil, now + 15_000)
+})

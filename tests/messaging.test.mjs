@@ -1618,13 +1618,14 @@ test('a question the board has no receiver for still says on its card why it is 
 
 test('the same text queued again after the first was handed over is a new message', async () => {
   const { servePage } = await import('../hooks/serve.ts')
-  const { pageDom } = await import('./e2e/lib/surfaces.mjs')
+  const { pageDom, openBoardView } = await import('./e2e/lib/surfaces.mjs')
   const now = Date.now(), seed = mailboxSeed(now), mailbox = seed.mailboxes[0]
   const file = `## Synthetic\n<!-- auto session=abcdef01 agent=codex resume=mailbox-session state=working updated=${new Date(now).toISOString()} -->\n### Mailbox page\n- [~] Keep going\n<!-- /auto session=abcdef01 -->\n`
   const view = buildView(parseProgress(file), [], null, now, 0, {}, EN)
   const group = { now, repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] }
   const model = messages => serveModel(view, [], EN, new Set(), false, { connections: [], mailboxes: [mailbox], messages }, false, group)
   const page = await pageDom(servePage(EN, 'synthetic-nonce'), model([]), async () => ({ ok: true, json: async () => ({ ok: true }) }))
+  openBoardView(page, 'working')
   const press = async () => {
     const card = page.cards().find(one => page.buttons(one).some(button => button.textContent === EN.serveQueueNextTurn('Codex')))
     page.inputs(card)[0].value = 'Continue'
@@ -1704,7 +1705,8 @@ test('an answered question kept on the Older shelf still says its answer was del
   assert.equal(model.older[0].receipt.isMailbox, true)
   assert.equal(model.older[0].receipt.shown.state, 'delivered')
   const page = await pageDom(servePage(EN, 'synthetic-nonce'), model, async () => ({ ok: true, json: async () => ({ ok: true }) }))
-  assert.ok(page.text().includes(model.older[0].receipt.shown.line), page.text())
+  page.buttons(page.node('needs')).find(button => button.textContent === EN.pgOlderAnsweredOne(1)).click()
+  assert.ok(page.visible().includes(model.older[0].receipt.shown.line), page.visible())
 })
 
 test('the Older line counts only questions with no answer handed over, and an answered one still shows its receipt below it (#1137)', async () => {
@@ -1720,7 +1722,8 @@ test('the Older line counts only questions with no answer handed over, and an an
   const text = page.text()
   assert.ok(text.includes('1 older question still unanswered (its chat has stopped)'), text)
   assert.ok(!text.includes('2 older questions still unanswered'), text)
-  assert.ok(text.includes(model.older[0].receipt.shown.line), text)
+  page.buttons(page.node('needs')).find(button => button.textContent === EN.pgOlderOne(1)).click()
+  assert.ok(page.visible().includes(model.older[0].receipt.shown.line), page.visible())
 })
 
 test('when every Older question was answered the Older line says so and does not call the chats stopped (#1137)', async () => {
@@ -1735,8 +1738,9 @@ test('when every Older question was answered the Older line says so and does not
   assert.ok(text.includes('2 older questions already answered from the board (receipts below)'), text)
   assert.ok(!text.includes('unanswered'), text)
   assert.ok(!text.includes('have stopped'), text)
-  assert.ok(text.includes(model.older[0].receipt.shown.line), text)
-  assert.ok(text.includes(model.older[1].receipt.shown.line), text)
+  page.buttons(page.node('needs')).find(button => button.textContent === EN.pgOlderAnswered(2)).click()
+  assert.ok(page.visible().includes(model.older[0].receipt.shown.line), page.visible())
+  assert.ok(page.visible().includes(model.older[1].receipt.shown.line), page.visible())
 })
 
 test('an Older answer the session took still counts as answered on the Older line after the open limit makes its receipt uncertain (#1137)', async () => {
@@ -1764,7 +1768,9 @@ test('a question kept on the Older shelf shows no delivery line when nothing was
   const model = keptModel([], Date.now())
   assert.equal(model.older[0].receipt, undefined)
   const page = await pageDom(servePage(EN, 'synthetic-nonce'), model, async () => ({ ok: true, json: async () => ({ ok: true }) }))
-  assert.ok(!page.text().includes(EN.statusDelivered('')), page.text())
+  page.buttons(page.node('needs')).find(button => button.textContent === EN.groupOlderCount(1)).click()
+  assert.ok(page.visible().includes(model.older[0].text), page.visible())
+  assert.ok(!page.visible().includes(EN.statusDelivered('')), page.visible())
 })
 
 test('of two answered questions from one session, each kept card shows the receipt of its own answer and no card borrows the other\'s', () => {
@@ -5885,7 +5891,7 @@ test('an overlapping poll leaves the page waiting for a reply at the deadline de
     const message = snapshot.messages.find(one => one.id === 'AB-overlap')
     assert.equal(received, 1, 'the actual native turn and its correlated ACK already completed')
     const { servePage } = await import('../hooks/serve.ts')
-    const { pageDom } = await import('./e2e/lib/surfaces.mjs')
+    const { pageDom, openBoardView } = await import('./e2e/lib/surfaces.mjs')
     const file = `## Synthetic
 <!-- auto session=abcdef01 agent=codex resume=${thread} state=working updated=${new Date(Date.now()).toISOString()} -->
 ### Poll overlap
@@ -5895,6 +5901,7 @@ test('an overlapping poll leaves the page waiting for a reply at the deadline de
     const view = buildView(parseProgress(file), [], null, Date.now(), 0, {}, EN)
     const model = serveModel(view, [], EN, new Set(), false, snapshot, false, { now: Date.now(), repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] })
     const page = await pageDom(servePage(EN, 'synthetic'), model, async () => ({ ok: true, json: async () => ({ ok: true }) }))
+    openBoardView(page, 'working')
     // At the old next tick the native ACK is immediate, but even a 15 ms
     // accepted-response round trip now pushes acknowledgment past the budget.
     t.mock.timers.tick(6)
@@ -9143,7 +9150,7 @@ test('a moved server lets codexReceiver disconnect before closing messaging so q
 
 test('a page that stops, is replaced, or exits idle while a Codex delivery turn waits on an approval interrupts it and settles uncertain on the card (#1516)', async () => {
   const { servePage } = await import('../hooks/serve.ts')
-  const { pageDom } = await import('./e2e/lib/surfaces.mjs')
+  const { openBoardView, pageDom } = await import('./e2e/lib/surfaces.mjs')
   for (const mode of ['replaced', 'stop', 'idle']) {
     const dir = mkdtempSync(join(tmpdir(), `board-codex-approval-${mode}-`))
     const progress = join(dir, 'progress.md')
@@ -9186,6 +9193,7 @@ test('a page that stops, is replaced, or exits idle while a Codex delivery turn 
       const view = buildView(parseProgress(content), [], null, Date.now(), 0, {}, EN)
       const model = serveModel(view, [], EN, new Set(), false, { ...stored, enabled: true, mailboxes: stored.mailboxes ?? [], connections: [] }, false, { now: Date.now(), repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] })
       const page = await pageDom(servePage(EN, 'synthetic'), model, async () => ({ ok: true, json: async () => ({ ok: true }) }))
+      openBoardView(page, 'all', EN.pgOthers)
       assert.ok(page.text().includes(EN.statusUnsure(EN.statusWhyDelivered)), page.text())
     } finally {
       delete process.env.AGENT_BOARD_CODEX_BIN; delete process.env.CODEX_MOCK_CONFIG; codexShortWait(false)
@@ -9197,7 +9205,7 @@ test('a page that stops, is replaced, or exits idle while a Codex delivery turn 
 
 test('a page that stops, is replaced, or reaches idle while a Codex delivery is under way waits for it to settle (#1516)', async () => {
   const { servePage } = await import('../hooks/serve.ts')
-  const { pageDom } = await import('./e2e/lib/surfaces.mjs')
+  const { openBoardView, pageDom } = await import('./e2e/lib/surfaces.mjs')
   const dir = mkdtempSync(join(tmpdir(), 'board-codex-delivery-close-'))
   const progress = join(dir, 'progress.md')
   const messagesDir = join(dir, 'messages')
@@ -9276,6 +9284,7 @@ globalThis.fetch = async (url, init) => {
     const view = buildView(parseProgress(content), [], null, Date.now(), 0, {}, EN)
     const model = serveModel(view, [], EN, new Set(), false, { ...snap, enabled: true }, false, { now: Date.now(), repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] })
     const page = await pageDom(servePage(EN, 'synthetic'), model, async () => ({ ok: true, json: async () => ({ ok: true }) }))
+    openBoardView(page, 'all', EN.pgOthers)
     // The board words the settled line (hooks/message-status.ts): Read, and the page draws it.
     const shown = []
     JSON.stringify(model, (key, value) => { if (key === 'shown' && value?.line) shown.push(value); return value })
@@ -9612,7 +9621,7 @@ test('1139 a timeout before Antigravity acceptance remains uncertain', async t =
 
 test('1486 a Codex card clears sending and accepts another message after a delivery turn ends uncertain', async () => {
   const { servePage, handledOnly } = await import('../hooks/serve.ts')
-  const { pageDom } = await import('./e2e/lib/surfaces.mjs')
+  const { openBoardView, pageDom } = await import('./e2e/lib/surfaces.mjs')
   const now = Date.now(), connection = { ...target, session: 'session1', expires: now + 120000 }
   const askFile = `## Synthetic\n<!-- auto session=abcdef01 agent=codex resume=session1 state=waiting updated=${new Date(now).toISOString()} -->\n### Ask delivery\n- [?] Continue?\n<!-- /auto session=abcdef01 -->\n`
   const rowFile = `## Synthetic\n<!-- auto session=abcdef01 agent=codex resume=session1 state=waiting updated=${new Date(now).toISOString()} -->\n### Row delivery\n- [ ] Next step\n<!-- /auto session=abcdef01 -->\n`
@@ -9623,6 +9632,7 @@ test('1486 a Codex card clears sending and accepts another message after a deliv
 
   for (const error of ['TURN_NOT_COMPLETED', 'TURN_STATUS_UNKNOWN', 'ACK_MISSING']) {
     const rowPage = await pageDom(servePage(EN, 'synthetic'), modelOf(rowView, []), async () => ({ ok: true, json: async () => ({ ok: true }) }))
+    openBoardView(rowPage, 'all', EN.pgOthers)
     const initialRowCard = rowPage.cards().find(one => rowPage.inputs(one).length)
     rowPage.inputs(initialRowCard)[0].value = 'Continue'
     rowPage.buttons(initialRowCard).find(one => one.textContent === EN.serveSend('Codex')).click()
@@ -9700,7 +9710,7 @@ test('1486 a Codex card clears sending and accepts another message after a deliv
 
 test('1486 OWNER_TIMEOUT preserves retry attempt id and keeps blocking duplicate claims', async () => {
   const { servePage, handledOnly } = await import('../hooks/serve.ts')
-  const { pageDom } = await import('./e2e/lib/surfaces.mjs')
+  const { openBoardView, pageDom } = await import('./e2e/lib/surfaces.mjs')
   const now = Date.now(), connection = { ...target, session: 'session1', expires: now + 120000 }
   const askFile = `## Synthetic\n<!-- auto session=abcdef01 agent=codex resume=session1 state=waiting updated=${new Date(now).toISOString()} -->\n### Ask timeout\n- [?] Continue?\n<!-- /auto session=abcdef01 -->\n`
   const rowFile = `## Synthetic\n<!-- auto session=abcdef01 agent=codex resume=session1 state=waiting updated=${new Date(now).toISOString()} -->\n### Row timeout\n- [ ] Next step\n<!-- /auto session=abcdef01 -->\n`
@@ -9710,6 +9720,7 @@ test('1486 OWNER_TIMEOUT preserves retry attempt id and keeps blocking duplicate
   const modelOf = (view, messages, isLan = false) => serveModel(view, [], EN, new Set(), isLan, { connections: isLan ? [] : [connection], messages }, false, group)
 
   const rowPage = await pageDom(servePage(EN, 'synthetic'), modelOf(rowView, []), async () => ({ ok: true, json: async () => ({ ok: true }) }))
+  openBoardView(rowPage, 'all', EN.pgOthers)
   const initialRowCard = rowPage.cards().find(one => rowPage.inputs(one).length)
   rowPage.inputs(initialRowCard)[0].value = 'Continue'
   rowPage.buttons(initialRowCard).find(one => one.textContent === EN.serveSend('Codex')).click()
@@ -9765,7 +9776,7 @@ test('1486 OWNER_TIMEOUT preserves retry attempt id and keeps blocking duplicate
 
 test('1486 a Claude row allocates a fresh id after ACK_MISSING and stays blocked on DELIVERY_UNCERTAIN', async () => {
   const { servePage } = await import('../hooks/serve.ts')
-  const { pageDom } = await import('./e2e/lib/surfaces.mjs')
+  const { openBoardView, pageDom } = await import('./e2e/lib/surfaces.mjs')
   const now = Date.now(), connection = { id: 'c1', agent: 'claude', session: 'claude-session', surface: SURFACE_IDS.claude, turn: 'session', scope: 'session', expires: now + 120000 }
   const rowFile = `## Synthetic\n<!-- auto session=abcdef01 agent=claude resume=claude-session state=waiting updated=${new Date(now).toISOString()} -->\n### Claude row delivery\n- [ ] Next step\n<!-- /auto session=abcdef01 -->\n`
   const group = { now, repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] }
@@ -9773,6 +9784,7 @@ test('1486 a Claude row allocates a fresh id after ACK_MISSING and stays blocked
   const modelOf = messages => serveModel(rowView, [], EN, new Set(), false, { connections: [connection], messages }, false, group)
 
   const page = await pageDom(servePage(EN, 'synthetic'), modelOf([]), async () => ({ ok: true, json: async () => ({ ok: true }) }))
+  openBoardView(page, 'all', EN.pgOthers)
   const initialCard = page.cards().find(one => page.inputs(one).length)
   page.inputs(initialCard)[0].value = 'Continue'
   page.buttons(initialCard).find(one => one.textContent === EN.serveSend('Claude')).click()
@@ -9806,6 +9818,7 @@ test('1486 a Claude row allocates a fresh id after ACK_MISSING and stays blocked
   const afterUncertain = modelOf(uncertainDelivery.messages)
   assert.equal(afterUncertain.groups[0].rows[0].isSending, true)
   const uncertainPage = await pageDom(servePage(EN, 'synthetic'), afterUncertain, async () => ({ ok: true, json: async () => ({ ok: true }) }))
+  openBoardView(uncertainPage, 'all', EN.pgOthers)
   const blockedCard = uncertainPage.cards().find(one => uncertainPage.inputs(one).length)
   assert.equal(uncertainPage.buttons(blockedCard).find(one => one.textContent === EN.serveSend('Claude')).disabled, true)
   assert.throws(() => queueMessage(uncertainDelivery, { id: 'AB-BLOCKED', target: connection.id, turn: connection.turn, text: 'Continue' }, 'board', connection, now + 4), /PAIR_BUSY/)
@@ -9815,13 +9828,14 @@ test('1486 a Claude row allocates a fresh id after ACK_MISSING and stays blocked
 // One page with one Claude row, for the page's own retry of a send (#1843, B3.1).
 const retryPage = async (post, connection) => {
   const { servePage } = await import('../hooks/serve.ts')
-  const { pageDom } = await import('./e2e/lib/surfaces.mjs')
+  const { pageDom, openBoardView } = await import('./e2e/lib/surfaces.mjs')
   const now = Date.now()
   const rowFile = `## Synthetic\n<!-- auto session=abcdef01 agent=claude resume=claude-session state=waiting updated=${new Date(now).toISOString()} -->\n### Claude row delivery\n- [ ] Next step\n<!-- /auto session=abcdef01 -->\n`
   const group = { now, repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] }
   const rowView = buildView(parseProgress(rowFile), [], null, now, 0, {}, EN)
   const modelOf = (messages, live = connection) => serveModel(rowView, [], EN, new Set(), false, { connections: [live], messages }, false, group)
   const page = await pageDom(servePage(EN, 'synthetic'), modelOf([]), post)
+  openBoardView(page, 'all', EN.pgOthers)
   const press = async text => {
     const card = page.cards().find(one => page.inputs(one).length)
     page.inputs(card)[0].value = text
@@ -10463,7 +10477,7 @@ const sendLabels = (s, name) => [s.serveSend(name), s.serveQueueNextTurn(name), 
 
 test('Copy-only Codex cards use the same honest hint before and after the board starts, in all three languages', async () => {
   const { servePage } = await import('../hooks/serve.ts')
-  const { pageDom } = await import('./e2e/lib/surfaces.mjs')
+  const { pageDom, openBoardView } = await import('./e2e/lib/surfaces.mjs')
   const session = '11111111-2222-4333-8444-555555555555'
   const words = [
     [EN, "The board can't send to this conversation yet, so copy this into its chat and send it there."],
@@ -10487,6 +10501,7 @@ test('Copy-only Codex cards use the same honest hint before and after the board 
       assert.equal(card.delivery, undefined, label)
       assert.equal(card.line, order === 'session first' ? 'none' : 'nextTurn', label)
       const page = await pageDom(servePage(s, 'synthetic-nonce'), model, async () => assert.fail('Copy-only cards cannot send'))
+      if (state === 'working') openBoardView(page, 'working')
       page.cards().flatMap(one => page.buttons(one)).find(one => one.textContent === s.pgWriteOwn)?.click()
       const labels = page.cards().flatMap(one => page.buttons(one)).map(one => one.textContent)
       assert.ok(labels.includes(s.pgCopyAnswer), label)
@@ -10498,7 +10513,7 @@ test('Copy-only Codex cards use the same honest hint before and after the board 
 
 test('every receiver record against idle, working and ended shows its line, with Send only where a live note is named and Copy otherwise, in en, zh-TW and zh-CN', async () => {
   const { servePage } = await import('../hooks/serve.ts')
-  const { pageDom } = await import('./e2e/lib/surfaces.mjs')
+  const { openBoardView, pageDom } = await import('./e2e/lib/surfaces.mjs')
   const { agentLabel } = await import('../hooks/strings.ts')
   const session = '11111111-2222-4333-8444-555555555555'
   let sendable = 0, copyOnly = 0
@@ -10520,6 +10535,8 @@ test('every receiver record against idle, working and ended shows its line, with
     const canSend = !isGone && line !== 'none' && isNote(routeRecord(route, surface))
     assert.equal(card.canSend, canSend, label)
     const page = await pageDom(servePage(s, 'synthetic-nonce'), model, async () => ({ ok: true, json: async () => ({ ok: true }) }))
+    if (state === 'working') openBoardView(page, 'working')
+    if (state === 'ended') openBoardView(page, 'all', s.pgStopped)
     page.cards().flatMap(one => page.buttons(one)).find(one => one.textContent === s.pgWriteOwn)?.click()
     const labels = page.cards().flatMap(one => page.buttons(one)).map(one => one.textContent)
     const name = record.agent === 'claude' ? 'Claude' : agentLabel(record.agent, s)

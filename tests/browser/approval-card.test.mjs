@@ -32,6 +32,7 @@ test('an approval card gives its command and buttons the full width of the card 
     const board = new BoardPage(page)
     await board.open(url)
     await askBoard(url)
+    await page.locator('.approvals .approval-detail summary').click()
     await page.locator('.approvals .approval-command').waitFor({ state: 'visible' })
 
     for (const width of [1440, 1024, 800, 375, 320]) {

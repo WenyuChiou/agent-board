@@ -2,9 +2,9 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { type BigIntStats, closeSync, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
 import { request } from 'node:http'
 import { dirname, join, resolve } from 'node:path'
-import { acceptMailboxMessage, attemptMailboxMessage, endMailbox, enrollMailbox, enrollMcp, expireMailboxes, heldWakes, HOLD_ALIVE_MS, MAILBOX_CAP, mailboxId, markBusy, releaseMailboxMessage, shownWake, SIDECAR_ALIVE_MS, startOrdinal, takeMailboxMessage, turnsOfLog, wakeAction, type TurnLog, type TurnsOfSession, idleOfStop, sightOfStop, type StopSight } from '../hooks/hook-messages'
+import { acceptMailboxMessage, attemptMailboxMessage, endMailbox, enrollMailbox, enrollMcp, expireMailboxes, heldWakes, HOLD_ALIVE_MS, MAILBOX_CAP, mailboxId, markBusy, markBusyUnknown, releaseMailboxMessage, resolveBusyUnknown, shownWake, SIDECAR_ALIVE_MS, startOrdinal, takeMailboxMessage, turnsOfLog, wakeAction, type TurnLog, type TurnsOfSession, idleOfStop, sightOfStop, type StopSight } from '../hooks/hook-messages'
 import { HOOK_TIMEOUTS } from '../hooks/hook-safety'
-import { address, claimMessages, deliveryText, disconnectMessages, dismissMessage, FINISHED_KEEP_COUNT, HOLD_REASONS, holdRoutes, HOP_LIMIT, isAnswersId, isFinished, isHostTurn, isMailboxSurfaceLost, isMailboxTarget, MAILBOX_REDELIVERIES, messageFields, messageId, messageReceipt, messageText, observeSession, OPEN_CAP, openAnswer, originOf, pruneMessages, queueMessage, rebindMessages, restartMessages, ROUTE_LINES, sendDecision, shownMessage, sidecarRoutes, SURFACE_IDS, textHash } from '../hooks/messaging'
+import { address, claimMessages, deliveryText, disconnectMessages, dismissMessage, dropTurnHolds, FINISHED_KEEP_COUNT, HOLD_REASONS, holdRoutes, HOP_LIMIT, isAnswersId, isFinished, isHostTurn, isMailboxSurfaceLost, isMailboxTarget, MAILBOX_REDELIVERIES, messageFields, messageId, messageReceipt, messageText, observeSession, OPEN_CAP, openAnswer, originOf, pruneMessages, queueMessage, rebindMessages, renewTurnHolds, restartMessages, ROUTE_LINES, sendDecision, shownMessage, sidecarRoutes, SURFACE_IDS, textHash } from '../hooks/messaging'
 import type { TakeTurn } from '../hooks/hook-messages'
 import type { ReceiverRoutes, RouteLine, RowState } from '../hooks/messaging'
 import type { Connection, HoldReason, Message, MessageState, ProgressBinding, SessionExpectation } from '../hooks/messaging'
@@ -30,7 +30,7 @@ const peerSender = (from: unknown): string => {
   } catch { throw new Error('INVALID_SENDER') }
 }
 
-export const mailboxAction = (state: MessageState, action: string, body: Record<string, unknown>, now: number) => {
+export const mailboxAction = (state: MessageState, action: string, body: Record<string, unknown>, now: number, turnsOfSession?: TurnsOfSession) => {
   const agent = messageId(body.agent), session = messageId(body.session)
   if (action === 'mcp-enroll') {
     messageFields(body, ['agent', 'session', 'surface', 'owner', 'folderDigest', 'until'])
@@ -45,10 +45,21 @@ export const mailboxAction = (state: MessageState, action: string, body: Record<
     // The turn a hook names and whether it takes at a step end (#319). A step-end take always names its claim.
     if (body.hostTurn !== undefined && !isHostTurn(body.hostTurn) || body.stepEnd !== undefined && (body.stepEnd !== true || body.ref === undefined)) throw new Error('INVALID_TURN')
     if (body.isRestricted === true && (state.mailboxes?.find(one => one.id === mailboxId(agent, session))?.mcpLeaseUntil ?? 0) > now) throw new Error('NO_LEASE')
-    // Antigravity's turn has started, whether or not this take still reaches its hook in time (#1396).
-    const busy = (changed: MessageState): MessageState => typeof body.seq === 'number' ? markBusy(changed, agent, session, body.seq) : changed
-    if (body.before !== undefined && (typeof body.before !== 'number' || now > body.before)) return { state: busy(state), result: { message: null } }
-    const next = takeMailboxMessage(state, agent, session, messageText(body.surface, 100), now, STALE_MS, randomBytes(3).toString('hex'), body.ref, {
+    const surface = messageText(body.surface, 100)
+    const isUnnumberedApp = agent === 'antigravity' && body.seq === undefined && (surface === SURFACE_IDS.antigravityIde || surface === SURFACE_IDS.unknown)
+    // Antigravity's turn has started, whether or not this take still reaches its hook in time (#1396, #2116).
+    const busy = (changed: MessageState): MessageState => {
+      if (typeof body.seq === 'number') return markBusy(changed, agent, session, body.seq)
+      if (!isUnnumberedApp) return changed
+      const turns = turnsOfSession?.(agent, session)
+      return turns === undefined ? markBusyUnknown(changed, agent, session) : markBusy(changed, agent, session, turns.started + 1, true)
+    }
+    if (body.before !== undefined && (typeof body.before !== 'number' || now > body.before)) {
+      const hasLive = state.mailboxes?.some(one => one.id === mailboxId(agent, session) && one.expires > now) === true
+      const base = !hasLive && (typeof body.seq === 'number' || isUnnumberedApp) ? enrollMailbox(state, agent, session, surface, now, STALE_MS) : state
+      return { state: busy(base), result: { message: null } }
+    }
+    const next = takeMailboxMessage(state, agent, session, surface, now, STALE_MS, randomBytes(3).toString('hex'), body.ref, {
       ...(body.hostTurn === undefined ? {} : { hostTurn: body.hostTurn }), ...(body.stepEnd === true ? { isStepEnd: true } : {}),
     })
     return { state: busy(next.state), result: { message: next.message } }
@@ -547,6 +558,7 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
         // An automatic receiver asks to join only a session nobody holds, so it never marks a person's own connection contested.
         if (body.unclaimed !== undefined && typeof body.unclaimed !== 'boolean' || body.marksStart !== undefined && typeof body.marksStart !== 'boolean') throw new Error('INVALID_CONNECTION_REQUEST')
         if (body.unclaimed === true && matches.length > 0) throw new Error('TARGET_CLAIMED')
+        if (matches.length > 0) save(dropTurnHolds(state, new Set(matches.map(live => live.id))), now)
         for (const live of matches) connections.set(live.id, { ...live, contested: true })
         const one: Live = { id: randomBytes(16).toString('hex'), secret: randomBytes(24).toString('base64url'), agent, session, surface, turn, scope, origin, expires: now + LEASE_MS, contested: matches.length > 0, ...(body.unclaimed === true ? { keepsQueued: true } : {}), ...(body.marksStart === true ? { marksStart: true } : {}) }
         // It takes over what an earlier automatic receiver of this session left queued, before it can be polled.
@@ -594,8 +606,12 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
       if (action === 'wake-poll' || action === 'wake-attempt' || action === 'wake-report') {
         // The log as the decision read it: its length is what the attempt compares with the log's size once its start is saved.
         let read: TurnLog | undefined
+        if (action === 'wake-poll') {
+          lookAtStops(now)
+          const resolved = resolveBusyUnknown(state, now, gate?.turnsOfSession)
+          if (resolved !== state) save(resolved, now)
+        }
         const before = state
-        if (action === 'wake-poll') lookAtStops(now)
         const next = wakeAction(state, action, body, now, (agent, session) => (read = waitedTurns(agent, session)))
         if (action === 'wake-poll') sidecarSeen = now
         if (next.state === state) return next.result
@@ -618,7 +634,7 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
         return next.result
       }
       if (['mailbox-turn', 'mailbox-release', 'mailbox-attempt', 'mailbox-open', 'mailbox-accept', 'mailbox-end', 'mailbox-ack', 'mcp-enroll'].includes(action)) {
-        const next = mailboxAction(state, action, body, now)
+        const next = mailboxAction(state, action, body, now, gate?.turnsOfSession)
         save(next.state, now)
         return next.result
       }
@@ -643,10 +659,12 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
       // without one, or with receive true, leaves none on the connection.
       if (body.reason !== undefined && (body.receive !== false || !(HOLD_REASONS as readonly unknown[]).includes(body.reason))) throw new Error('INVALID_RECEIVE')
       const { reason: _said, ...rest } = one
-      connections.set(one.id, { ...rest, expires: now + LEASE_MS, ...(body.reason === undefined ? {} : { reason: body.reason as HoldReason }) })
-      const claimed = one.contested || body.receive === false ? { state, messages: [] } : claimMessages(state, one, now, randomBytes(3).toString('hex'), undefined, one.marksStart === true)
+      const next = { ...rest, expires: now + LEASE_MS, ...(body.reason === undefined ? {} : { reason: body.reason as HoldReason }) }
+      const renewed = one.contested ? state : renewTurnHolds(state, one.id, one.turn, next.expires)
+      const claimed = one.contested || body.receive === false ? { state: renewed, messages: [] } : claimMessages(renewed, next, now, randomBytes(3).toString('hex'), undefined, one.marksStart === true)
       // Claim reaches disk before a connector can perform any external delivery.
       save(claimed.state, now)
+      connections.set(one.id, next)
       return { messages: claimed.messages.map(message => ({ ...message, prompt: deliveryText(message) })), leaseMs: LEASE_MS, contested: one.contested === true }
     },
   }
@@ -813,7 +831,7 @@ const mailboxAccess = (directory: string, budget: number, storeBudget = budget, 
         }
         if (existsSync(file) && (!lstatSync(file).isFile() || lstatSync(file).isSymbolicLink())) throw new Error('UNSAFE_MESSAGE_FILE')
         let state = existsSync(file) ? parseStored(readFileSync(file, 'utf8'), now) : { messages: [] }
-        const next = mailboxAction(state, action, body, now)
+        const next = mailboxAction(state, action, body, now, (agentName, sessionId) => readTurnLog(root, agentName, sessionId))
         state = next.state
         // A recheck that fails on a damaged claim is a store error; any other failure defers,
         // so a message whose write never happened stays queued for the next turn (#1484). The

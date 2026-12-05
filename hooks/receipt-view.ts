@@ -2,7 +2,7 @@ import type { Strings } from './i18n'
 import { messageStatus } from './message-status'
 import type { MessageStatus, StatusMessage } from './message-status'
 import { address, agentOf, isEndedUncertain } from './messaging'
-import type { Connection, Message } from './messaging'
+import type { Message } from './messaging'
 
 // How a message the board sent reads, by the same rules on every surface that shows it (#2150): the page, the terminal
 // board, the Claude pane and --json. Each surface used to keep its own copy of these rules, and they drifted apart.
@@ -19,16 +19,16 @@ export const isFailedReceipt = (receipt: Failable | undefined): boolean =>
 
 // b. A Codex desktop app turn (#557), a closed Codex terminal session's resume (#2037), or an OpenClaw session turn (#2039):
 // the receiver said `starting`, the turn runs in the background for as long as the model takes, and while it does the
-// message reads accepted, not unconfirmed. The page also knows the live connections and asks that the receiver still holds
-// it; the terminal board, the pane and --json read the store, which keeps no connection, so the stored facts decide there.
-type Turned = Pick<Message, 'status' | 'error' | 'reply' | 'claimed' | 'target'> & Partial<Pick<Message, 'hasAccepted' | 'turn' | 'awaitsStart' | 'line' | 'to'>> & { isAfterAppQuit?: boolean; isCliResume?: boolean }
+// message reads accepted, not unconfirmed. The hub records the receiver's hold expiry (`holdUntil`) in the store when the
+// turn begins, renews it on uncontested polls, and clears it on contest or disconnect, so every surface reads the stored
+// fact identically without a live connection (#2221).
+type Turned = Pick<Message, 'status' | 'error' | 'reply' | 'claimed' | 'target'> & Partial<Pick<Message, 'hasAccepted' | 'turn' | 'awaitsStart' | 'line' | 'to' | 'holdUntil'>> & { isAfterAppQuit?: boolean; isCliResume?: boolean }
 const isBackgroundTurn = (one: Turned): boolean => one.isAfterAppQuit === true || one.isCliResume === true || one.line === 'reopen' && one.to !== undefined && agentOf(one.to) === 'openclaw'
-export const isAppTurnRunning = (one: Turned, now: number, connections?: readonly Connection[]): boolean =>
+export const isAppTurnRunning = (one: Turned, now: number): boolean =>
   isBackgroundTurn(one) && one.status === 'uncertain' && one.error === '' && one.hasAccepted !== true && one.reply === ''
-  && one.claimed > 0 && one.awaitsStart !== true
-  && (connections === undefined || connections.some(c => c.id === one.target && c.turn === one.turn && !c.contested && c.expires > now))
-export const viewedStatus = (one: Turned, now: number, connections?: readonly Connection[]): Message['status'] =>
-  isAppTurnRunning(one, now, connections) ? 'accepted' : one.status
+  && one.claimed > 0 && one.awaitsStart !== true && one.holdUntil !== undefined && one.holdUntil > now
+export const viewedStatus = (one: Turned, now: number): Message['status'] =>
+  isAppTurnRunning(one, now) ? 'accepted' : one.status
 
 // c. Which message is a card's receipt. A row's is the last message to its session. A question's is the one the board sent
 // to answer it; a message tied to no question answers it only when its session has exactly one question open, since with
@@ -46,5 +46,5 @@ export const receiptMessage = <T extends Pick<Message, 'to'> & { answers?: strin
 }
 
 // The one status line a surface shows for a message, with the rules above applied.
-export const receiptStatus = (one: StatusMessage & Turned, now: number, s: Strings, reportedAt?: number, connections?: readonly Connection[]): MessageStatus | null =>
-  messageStatus({ ...one, status: viewedStatus(one, now, connections) }, now, s, reportedAt)
+export const receiptStatus = (one: StatusMessage & Turned, now: number, s: Strings, reportedAt?: number): MessageStatus | null =>
+  messageStatus({ ...one, status: viewedStatus(one, now) }, now, s, reportedAt)

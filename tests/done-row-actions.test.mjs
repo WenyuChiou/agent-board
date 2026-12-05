@@ -7,7 +7,7 @@ import { spawn } from 'node:child_process'
 import { join } from 'node:path'
 import test from 'node:test'
 import { BOARD_SCRIPT } from '../hooks/board-script.ts'
-import { pageDom } from './e2e/lib/surfaces.mjs'
+import { openBoardView, pageDom } from './e2e/lib/surfaces.mjs'
 
 registerHooks({ resolve(specifier, context, next) {
   try { return next(specifier, context) } catch (error) {
@@ -157,6 +157,7 @@ test('finished waiting antigravity block with placeholder confirms done without 
   assert.deepEqual(confirmed.entries, [])
 
   const dom = await pageDom(servePage(EN, 'synthetic'), model)
+  openBoardView(dom, 'all', EN.pgDone)
   const buttons = dom.buttons(dom.node('board')).map(n => n.textContent)
   assert.ok(buttons.includes(EN.serveArchive))
   assert.ok(buttons.includes(EN.confirmDone))
@@ -227,6 +228,7 @@ test('finished ended block derives toCheck on done with archive confirm and resu
   assert.equal(collectFinished(source, [], [], 7, NOW).length, 1)
 
   const dom = await pageDom(servePage(EN, 'synthetic'), model)
+  openBoardView(dom, 'all', EN.pgDone)
   const buttons = dom.buttons(dom.node('board')).map(n => n.textContent)
   assert.ok(buttons.includes(EN.serveCopyResume))
   assert.ok(buttons.includes(EN.serveArchive))
@@ -304,6 +306,7 @@ test('already done auto block and manual done task offer archive without confirm
   }
 
   const dom = await pageDom(servePage(EN, 'synthetic'), model)
+  openBoardView(dom, 'all', EN.pgDone)
   const buttons = dom.buttons(dom.node('board')).map(n => n.textContent)
   assert.equal(buttons.filter(text => text === EN.serveArchive).length, 2)
   assert.equal(buttons.filter(text => text === EN.confirmDone).length, 0)
@@ -443,6 +446,7 @@ test('terminal board retains unconfirmed done rows past 7 days and executes d a 
   assert.deepEqual(view.finished.map(item => item.title).sort(), ['Eight day ended done', 'Recent waiting done'])
   assert.ok(model.view.all.done.some(ref => ref.key.includes('Eight day ended done')))
   const dom = await pageDom(servePage(EN, 'synthetic'), model)
+  openBoardView(dom, 'all', EN.pgDone)
   assert.ok(dom.node('board').readText.includes('Eight day ended done'))
   assert.equal(dom.buttons(dom.node('board')).filter(n => n.textContent === EN.confirmDone).length, 2)
   assert.equal(dom.buttons(dom.node('board')).filter(n => n.textContent === EN.serveArchive).length, 2)

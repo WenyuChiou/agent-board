@@ -9,6 +9,8 @@
   "files": [
     "bin/agent-board.mjs",
     "scripts/setup-agent.mjs",
+    "scripts/setup-stop.mjs",
+    "scripts/claude-approval.mjs",
     "scripts/setup-discovery.mjs",
     "scripts/child-start.mjs",
     "scripts/install-place.mjs",

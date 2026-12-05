@@ -17,9 +17,10 @@ registerHooks({ resolve(specifier, context, next) {
     return next(`${specifier}.ts`, context)
   }
 } })
-const { createMessaging, readQueuedMessaging, readTurnLog, startSeq, appendTurnStop } = await import('../scripts/board-messaging.ts')
+const { appendTurnStop, createMessaging, hookMailbox, parseMessageStore, readQueuedMessaging, readTurnLog, startSeq } = await import('../scripts/board-messaging.ts')
 const { RECEIVER_ROUTES } = await import('../hooks/receiver-routes.ts')
-const { mailboxId, SIDECAR_ALIVE_MS, WAKE_IDLE_MS, startOrdinal, turnsOfLog } = await import('../hooks/hook-messages.ts')
+const { heldWakes, idleOfStop, mailboxId, SIDECAR_ALIVE_MS, sightOfStop, startOrdinal, turnsOfLog, WAKE_IDLE_MS } = await import('../hooks/hook-messages.ts')
+const { MCP_SURFACE, SURFACE_IDS, textHash } = await import('../hooks/messaging.ts')
 const { HOOK_TIMEOUTS, TURN_LOG_SOURCE } = await import('../hooks/hook-safety.ts')
 const { sha256 } = await import('../hooks/sha256.ts')
 const { ANTIGRAVITY_POLL_MS } = await import('../hooks/antigravity-sidecar.ts')
@@ -2079,3 +2080,373 @@ test('the card says woken, wake failed, waking, sidecar not on or held by a fail
   assert.equal(ZH_TW.agyWakeHeld, '先前一次喚醒可能已經送到 Antigravity，這則訊息會等它的下一回合。')
   assert.equal(ZH_CN.agyWakeHeld, '先前一次唤醒可能已经送到 Antigravity，这条消息会等它的下一回合。')
 })
+
+// Case table of #2116: an Antigravity desktop app conversation whose first turn started before any board made the
+// messages folder writes `E 0 ...` (0 started, 0 stopped) and opens its mailbox; unnumbered app takes hold wakes
+// against a running turn whether the turn log is readable or transiently unreadable.
+test('a pre-folder Antigravity IDE Stop with no start line wakes 10 s after its first poll and saves wakeAfter 0 (#2116)', () => using(w => {
+  w.hub.act('mailbox-open', { agent: 'antigravity', session: APP, surface: IDE }, T - 20_000)
+  w.stop(APP, T - 20_000)
+  assert.deepEqual(turnsOfLog(w.text(APP)), { started: 0, stopped: 0, stops: stopsOf(w.text(APP)), size: w.sizeOf(APP) })
+  w.poll(T)
+  assert.equal(w.send(APP, 'm-pre', T).line, 'now')
+  assert.deepEqual(ids(w.poll(T + IDLE - 1)), [])
+  assert.deepEqual(ids(w.poll(T + IDLE)), ['m-pre'])
+  assert.deepEqual(attempt(w, 'm-pre', T + IDLE), { ok: true })
+  assert.equal(w.saved('m-pre').wakeAfter, 0)
+  assert.deepEqual(w.hub.act('wake-report', { id: 'm-pre', nonce: w.nonceOf('m-pre'), status: 'sent' }, T + IDLE + 100), { ok: true })
+  w.restart(T + IDLE + 200)
+  assert.equal(w.saved('m-pre').wakeAfter, 0)
+  assert.deepEqual(ids(w.poll(T + 60_000)), [])
+}))
+
+test('a pre-folder Stop with no end mark or missing trailing newline waits out the hook timeout plus 10 s and wakes without modifying the turn log (#2116)', async () => {
+  await using(w => {
+    w.hub.act('mailbox-open', { agent: 'antigravity', session: APP, surface: IDE }, T - 20_000)
+    w.stop(APP, T - 20_000, false, { isMarkLost: true })
+    const kept = w.text(APP)
+    w.poll(T)
+    w.send(APP, 'm-nomark', T)
+    assert.deepEqual(ids(w.poll(T + NO_MARK - 1)), [])
+    assert.deepEqual(ids(w.poll(T + NO_MARK)), ['m-nomark'])
+    assert.deepEqual(attempt(w, 'm-nomark', T + NO_MARK), { ok: true })
+    assert.equal(w.saved('m-nomark').wakeAfter, 0)
+    assert.equal(w.text(APP), kept)
+  })
+  await using(w => {
+    w.hub.act('mailbox-open', { agent: 'antigravity', session: APP, surface: IDE }, T - 20_000)
+    w.append(APP, `\nE 0 ${T - 20_000} ${'a'.repeat(32)}`)
+    const kept = w.text(APP)
+    w.poll(T)
+    w.send(APP, 'm-nonl', T)
+    assert.deepEqual(ids(w.poll(T + NO_MARK - 1)), [])
+    assert.deepEqual(ids(w.poll(T + NO_MARK)), ['m-nonl'])
+    assert.deepEqual(attempt(w, 'm-nonl', T + NO_MARK), { ok: true })
+    assert.equal(w.saved('m-nonl').wakeAfter, 0)
+    assert.equal(w.text(APP), kept)
+  })
+})
+
+test('a pre-folder wakeAfter 0 holds a later message until the next turn stops while an unsent pre-folder wake does not (#2116)', async () => {
+  await using(w => {
+    w.hub.act('mailbox-open', { agent: 'antigravity', session: APP, surface: IDE }, T - 20_000)
+    w.stop(APP, T - 20_000)
+    w.poll(T)
+    w.send(APP, 'm-fail-pre', T)
+    assert.deepEqual(ids(w.poll(T + IDLE)), ['m-fail-pre'])
+    assert.deepEqual(attempt(w, 'm-fail-pre', T + IDLE), { ok: true })
+    assert.equal(w.saved('m-fail-pre').wakeAfter, 0)
+    w.hub.act('wake-report', { id: 'm-fail-pre', nonce: w.nonceOf('m-fail-pre'), status: 'failed', error: 'EXIT_1' }, T + IDLE + 100)
+    w.hub.act('dismiss', { id: 'm-fail-pre' }, T + IDLE + 200)
+    w.send(APP, 'm-held-pre', T + IDLE + 300)
+    assert.deepEqual(ids(w.poll(T + IDLE + 400)), [])
+    assert.equal(w.shown('m-held-pre', T + IDLE + 400).wake, 'held')
+    assert.equal(readQueuedMessaging(w.messages, T + IDLE + 400, (a, s) => readTurnLog(w.messages, a, s)).messages.find(one => one.id === 'm-held-pre').wake, 'held')
+    // Turn 1 starts (`S` -> `seq: 1`, no numbering shift), takes m-held-pre, and a queued m-after-t1 still stays held until Stop 1 (`stopped: 1`), then wakes 10 s later with wakeAfter 1.
+    const taken = w.enroll(APP, IDE, T + 20_000)
+    assert.equal(taken?.id, 'm-held-pre')
+    w.hub.act('mailbox-accept', { agent: 'antigravity', session: APP, id: taken.id, nonce: taken.nonce }, T + 20_100)
+    w.send(APP, 'm-after-t1', T + 21_000)
+    assert.deepEqual(turnsOfLog(w.text(APP)), { started: 1, stopped: 0, stops: stopsOf(w.text(APP)), size: w.sizeOf(APP) })
+    assert.equal(w.shown('m-after-t1', T + 21_500).wake, 'held')
+    w.stopSeen(APP, T + 25_000)
+    assert.equal(turnsOfLog(w.text(APP)).stopped, 1)
+    assert.deepEqual(ids(w.poll(T + 25_000 + IDLE)), ['m-after-t1'])
+    assert.deepEqual(attempt(w, 'm-after-t1', T + 25_000 + IDLE), { ok: true })
+    assert.equal(w.saved('m-after-t1').wakeAfter, 1)
+  })
+  // An unsent wake (`SPAWN_FAILED`) with wakeAfter 0 does not hold a subsequent message.
+  await using(w => {
+    w.hub.act('mailbox-open', { agent: 'antigravity', session: APP_2, surface: IDE }, T - 20_000)
+    w.stop(APP_2, T - 20_000)
+    w.poll(T)
+    w.send(APP_2, 'm-unsent-pre', T)
+    assert.deepEqual(ids(w.poll(T + IDLE)), ['m-unsent-pre'])
+    assert.deepEqual(attempt(w, 'm-unsent-pre', T + IDLE), { ok: true })
+    w.hub.act('wake-report', { id: 'm-unsent-pre', nonce: w.nonceOf('m-unsent-pre'), status: 'failed', error: 'SPAWN_FAILED' }, T + IDLE + 100)
+    w.hub.act('dismiss', { id: 'm-unsent-pre' }, T + IDLE + 200)
+    w.send(APP_2, 'm-free-pre', T + IDLE + 300)
+    assert.deepEqual(ids(w.poll(T + IDLE + 400)), ['m-free-pre'])
+    assert.deepEqual(attempt(w, 'm-free-pre', T + IDLE + 400), { ok: true })
+    assert.equal(w.saved('m-free-pre').wakeAfter, 0)
+  })
+})
+
+test('a second pre-folder Stop with no start between restarts the 10 s wait, refuses an in-flight attempt, and never wakes twice (#2116)', () => using(w => {
+  w.hub.act('mailbox-open', { agent: 'antigravity', session: APP, surface: IDE }, T - 20_000)
+  w.stop(APP, T - 20_000)
+  w.poll(T)
+  w.send(APP, 'm-two-stops', T)
+  assert.deepEqual(ids(w.poll(T + 8_000)), [])
+  // Stop 2 arrives at T + 8_000 with no start line between: the 10 s idle wait restarts from the poll that first sees Stop 2.
+  w.stop(APP, T + 8_000)
+  assert.deepEqual(ids(w.poll(T + 8_000)), [])
+  assert.deepEqual(ids(w.poll(T + 10_000)), [])
+  assert.deepEqual(ids(w.poll(T + 8_000 + IDLE - 1)), [])
+  assert.deepEqual(ids(w.poll(T + 8_000 + IDLE)), ['m-two-stops'])
+  // Stop 3 lands between wake-poll and wake-attempt: the re-size check refuses the attempt and clears woke/wakeAfter.
+  w.stop(APP, T + 18_000)
+  assert.deepEqual(attempt(w, 'm-two-stops', T + 18_000), { ok: false, code: 'NOT_HELD' })
+  assert.equal(w.saved('m-two-stops').woke, undefined)
+  assert.equal(w.saved('m-two-stops').wakeAfter, undefined)
+  assert.deepEqual(ids(w.poll(T + 18_000)), [])
+  assert.deepEqual(ids(w.poll(T + 18_000 + IDLE)), ['m-two-stops'])
+  assert.deepEqual(attempt(w, 'm-two-stops', T + 18_000 + IDLE), { ok: true })
+  assert.equal(w.saved('m-two-stops').wakeAfter, 0)
+  w.hub.act('wake-report', { id: 'm-two-stops', nonce: w.nonceOf('m-two-stops'), status: 'sent' }, T + 28_100)
+  w.hub.act('dismiss', { id: 'm-two-stops' }, T + 28_200)
+  // Another pre-folder Stop with no start between does not wake a second message.
+  w.send(APP, 'm-after-two', T + 28_300)
+  w.stopSeen(APP, T + 29_000)
+  assert.deepEqual(ids(w.poll(T + 29_000 + IDLE)), [])
+}))
+
+test('a start appended while a pre-folder wake-attempt decides undoes wakeAfter 0 and refuses the attempt (#2116)', () => {
+  let isStarting = false, seq
+  const w = world(undefined, undefined, (_agent, session) => { if (isStarting) { isStarting = false; seq = w.appendStart(session) } })
+  try {
+    w.hub.act('mailbox-open', { agent: 'antigravity', session: APP, surface: IDE }, T - 20_000)
+    w.stop(APP, T - 20_000)
+    w.poll(T)
+    w.send(APP, 'm-undo-pre', T)
+    const [wake] = w.poll(T + IDLE).wakes
+    assert.equal(wake.id, 'm-undo-pre')
+    isStarting = true
+    assert.deepEqual(attempt(w, 'm-undo-pre', T + IDLE), { ok: false, code: 'NOT_HELD' })
+    assert.equal(isStarting, false)
+    assert.equal(w.saved('m-undo-pre').woke, undefined)
+    assert.equal(w.saved('m-undo-pre').wakeAfter, undefined)
+    assert.deepEqual(ids(w.poll(T + IDLE + 100)), [])
+    assert.equal(w.enroll(APP, IDE, T + IDLE + 200, undefined, { seq }).id, 'm-undo-pre')
+  } finally { w.close() }
+})
+
+test('an unnumbered Antigravity IDE take with a readable turn log raises busySeq to started plus one and holds the wake through the running turn (#2116)', async () => {
+  for (const expired of [false, true]) await using(w => {
+    w.hub.act('mailbox-open', { agent: 'antigravity', session: APP, surface: IDE }, T - 20_000)
+    w.stop(APP, T - 20_000)
+    w.poll(T)
+    w.send(APP, 'm-unnum', T)
+    const body = { agent: 'antigravity', session: APP, surface: IDE, ...(expired ? { before: T - 1 } : {}) }
+    const took = w.hub.act('mailbox-turn', body, T + 100).message
+    if (expired) assert.equal(took, null)
+    else {
+      assert.equal(took?.id, 'm-unnum')
+      w.hub.act('mailbox-accept', { agent: 'antigravity', session: APP, id: took.id, nonce: took.nonce }, T + 120)
+      w.send(APP, 'm-unnum-next', T + 150)
+    }
+    const targetId = expired ? 'm-unnum' : 'm-unnum-next'
+    const box = w.hub.snapshot(T + 150).mailboxes.find(one => one.session === APP)
+    assert.equal(box.busySeq, 1)
+    assert.equal(box.isBusyUnknown, undefined)
+    assert.deepEqual(ids(w.poll(T + IDLE)), [])
+    assert.deepEqual(attempt(w, targetId, T + IDLE), { ok: false, code: 'NOT_HELD' })
+    // Even after Turn B's own Stop (`stopped: 0`), busySeq 1 holds the wake until a real turn C starts (`S`) and stops (`E`).
+    w.stopSeen(APP, T + 20_000)
+    assert.deepEqual(ids(w.poll(T + 20_000 + IDLE)), [])
+    const taken = w.enroll(APP, IDE, T + 31_000)
+    assert.equal(taken.id, targetId)
+    w.hub.act('mailbox-accept', { agent: 'antigravity', session: APP, id: taken.id, nonce: taken.nonce }, T + 31_100)
+    w.stopSeen(APP, T + 40_000)
+    w.send(APP, 'm-after-c', T + 40_500)
+    assert.deepEqual(ids(w.poll(T + 40_000 + IDLE)), ['m-after-c'])
+  })
+  // After Turn 1 (`S` + `E`, stopped: 1), an unnumbered Turn 2 IDE take raises busySeq to 2 and holds wakes through Turn 2.
+  await using(w => {
+    w.ready(APP)
+    w.poll(T)
+    w.send(APP, 'm-t2', T)
+    assert.equal(w.hub.act('mailbox-turn', { agent: 'antigravity', session: APP, surface: IDE }, T + 100).message?.id, 'm-t2')
+    w.hub.act('dismiss', { id: 'm-t2' }, T + 150)
+    w.send(APP, 'm-during-t2', T + 200)
+    assert.equal(w.hub.snapshot(T + 200).mailboxes.find(one => one.session === APP).busySeq, 2)
+    assert.deepEqual(ids(w.poll(T + IDLE)), [])
+  })
+})
+
+test('an unnumbered Antigravity IDE take during a log read denial sets isBusyUnknown across restart and resolves to busySeq on wake-poll without waking inside the running turn (#2116)', async () => {
+  for (const expired of [false, true]) await using(w => {
+    w.hub.act('mailbox-open', { agent: 'antigravity', session: APP, surface: IDE }, T - 20_000)
+    w.stop(APP, T - 20_000)
+    const keptLog = w.text(APP)
+    w.poll(T)
+    w.send(APP, 'm-denial', T)
+    // Transient denial on the turn log: replace file with directory.
+    rmSync(w.log(APP))
+    mkdirSync(w.log(APP))
+    const body = { agent: 'antigravity', session: APP, surface: IDE, ...(expired ? { before: T - 1 } : {}) }
+    const took = w.hub.act('mailbox-turn', body, T + 100).message
+    if (expired) assert.equal(took, null)
+    else {
+      assert.equal(took?.id, 'm-denial')
+      w.hub.act('mailbox-accept', { agent: 'antigravity', session: APP, id: took.id, nonce: took.nonce }, T + 120)
+      w.send(APP, 'm-denial-next', T + 150)
+    }
+    const targetId = expired ? 'm-denial' : 'm-denial-next'
+    assert.equal(w.hub.snapshot(T + 150).mailboxes.find(one => one.session === APP).isBusyUnknown, true)
+    // Preserved across mailbox-open and board restart.
+    w.hub.act('mailbox-open', { agent: 'antigravity', session: APP, surface: IDE }, T + 200)
+    assert.equal(w.hub.snapshot(T + 200).mailboxes.find(one => one.session === APP).isBusyUnknown, true)
+    w.restart(T + 300)
+    assert.equal(w.hub.snapshot(T + 300).mailboxes.find(one => one.session === APP).isBusyUnknown, true)
+    assert.deepEqual(attempt(w, targetId, T + IDLE), { ok: false, code: 'NOT_HELD' })
+    // Denial clears: wake-poll resolves isBusyUnknown -> busySeq: 1 (`started + 1`), persists it, and still holds wakes.
+    rmdirSync(w.log(APP))
+    writeFileSync(w.log(APP), keptLog, 'latin1')
+    assert.deepEqual(ids(w.poll(T + IDLE + 1000)), [])
+    const resolvedBox = w.hub.snapshot(T + IDLE + 1000).mailboxes.find(one => one.session === APP)
+    assert.equal(resolvedBox.busySeq, 1)
+    assert.equal(resolvedBox.isBusyUnknown, undefined)
+    // Turn B's own Stop leaves started 0, stopped 0 < busySeq 1: wake stays held until Turn C starts and stops.
+    w.stopSeen(APP, T + 20_000)
+    assert.deepEqual(ids(w.poll(T + 20_000 + IDLE)), [])
+    const taken = w.enroll(APP, IDE, T + 31_000)
+    w.hub.act('mailbox-accept', { agent: 'antigravity', session: APP, id: taken.id, nonce: taken.nonce }, T + 31_100)
+    w.stopSeen(APP, T + 40_000)
+    w.send(APP, 'm-after-denial', T + 40_500)
+    assert.deepEqual(ids(w.poll(T + 40_000 + IDLE)), ['m-after-denial'])
+  })
+})
+
+test('a delayed numbered take does not clear isBusyUnknown before wake-poll reads the turn log (#2116)', () => using(w => {
+  // Turn 1 started (`S tok1`, started: 1) and stopped (`E 35`, stopped: 1), but its `mailbox-turn(seq: 1)` is delayed.
+  const t1Seq = w.appendStart(APP)
+  assert.equal(t1Seq, 1)
+  w.hub.act('mailbox-open', { agent: 'antigravity', session: APP, surface: IDE }, T - 20_000)
+  w.stop(APP, T - 20_000)
+  const keptLog = w.text(APP)
+  w.poll(T)
+  w.send(APP, 'm-stale-seq', T)
+  // Turn 2 hits log denial -> unnumbered IDE take sets isBusyUnknown: true.
+  rmSync(w.log(APP))
+  mkdirSync(w.log(APP))
+  w.hub.act('mailbox-turn', { agent: 'antigravity', session: APP, surface: IDE, before: T - 1 }, T + 100)
+  assert.equal(w.hub.snapshot(T + 100).mailboxes.find(one => one.session === APP).isBusyUnknown, true)
+  // Delayed Turn 1 take (`seq: 1`) arrives now: it must NOT clear isBusyUnknown!
+  w.hub.act('mailbox-turn', { agent: 'antigravity', session: APP, surface: IDE, seq: 1, before: T - 1 }, T + 200)
+  const box = w.hub.snapshot(T + 200).mailboxes.find(one => one.session === APP)
+  assert.equal(box.busySeq, 1)
+  assert.equal(box.isBusyUnknown, true)
+  assert.deepEqual(attempt(w, 'm-stale-seq', T + IDLE), { ok: false, code: 'NOT_HELD' })
+  // Denial clears -> wake-poll resolves isBusyUnknown to `started + 1` (= 2) and returns no wake inside running Turn 2.
+  rmdirSync(w.log(APP))
+  writeFileSync(w.log(APP), keptLog, 'latin1')
+  assert.deepEqual(ids(w.poll(T + IDLE + 1000)), [])
+  const resolved = w.hub.snapshot(T + IDLE + 1000).mailboxes.find(one => one.session === APP)
+  assert.equal(resolved.busySeq, 2)
+  assert.equal(resolved.isBusyUnknown, undefined)
+}))
+
+test('a late Antigravity IDE take arriving before mailbox-open enrolls the mailbox and keeps busySeq or isBusyUnknown across the open (#2116)', () => using(w => {
+  // Subcase A: readable log, unnumbered expired IDE take arrives before Stop A's mailbox-open.
+  w.stop(APP, T - 20_000)
+  w.hub.act('mailbox-turn', { agent: 'antigravity', session: APP, surface: IDE, before: T - 1 }, T)
+  assert.equal(w.hub.snapshot(T).mailboxes.find(one => one.session === APP).busySeq, 1)
+  w.hub.act('mailbox-open', { agent: 'antigravity', session: APP, surface: IDE }, T + 100)
+  assert.equal(w.hub.snapshot(T + 100).mailboxes.find(one => one.session === APP).busySeq, 1)
+  w.poll(T + 200)
+  w.send(APP, 'm-late-a', T + 200)
+  assert.deepEqual(ids(w.poll(T + IDLE + 1000)), [])
+  // Subcase B: unreadable log on APP_2 before mailbox-open.
+  mkdirSync(w.log(APP_2))
+  w.hub.act('mailbox-turn', { agent: 'antigravity', session: APP_2, surface: IDE, before: T - 1 }, T)
+  assert.equal(w.hub.snapshot(T).mailboxes.find(one => one.session === APP_2).isBusyUnknown, true)
+  w.hub.act('mailbox-open', { agent: 'antigravity', session: APP_2, surface: IDE }, T + 100)
+  assert.equal(w.hub.snapshot(T + 100).mailboxes.find(one => one.session === APP_2).isBusyUnknown, true)
+  rmdirSync(w.log(APP_2))
+  w.stop(APP_2, T - 20_000)
+  w.send(APP_2, 'm-late-b', T + 200)
+  assert.deepEqual(ids(w.poll(T + IDLE + 1000)), [])
+  assert.equal(w.hub.snapshot(T + IDLE + 1000).mailboxes.find(one => one.session === APP_2).busySeq, 1)
+  assert.equal(w.hub.snapshot(T + IDLE + 1000).mailboxes.find(one => one.session === APP_2).isBusyUnknown, undefined)
+  // Subcase C: expired numbered take arriving before mailbox-open.
+  const third = '3e9a0b3b-9276-4f3e-8d8b-6b4d0b6d4f44'
+  w.hub.act('mailbox-turn', { agent: 'antigravity', session: third, surface: IDE, seq: 1, before: T - 1 }, T)
+  assert.equal(w.hub.snapshot(T).mailboxes.find(one => one.session === third).busySeq, 1)
+  w.hub.act('mailbox-open', { agent: 'antigravity', session: third, surface: IDE }, T + 100)
+  assert.equal(w.hub.snapshot(T + 100).mailboxes.find(one => one.session === third).busySeq, 1)
+}))
+
+test('an offline unnumbered Antigravity IDE take records busySeq or isBusyUnknown directly in the message store (#2116)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-offline-'))
+  try {
+    const messages = join(dir, 'messages')
+    const now = Date.now()
+    // Seed an open IDE mailbox and close the board so hookMailbox uses the offline store path.
+    let board = createMessaging(messages, false, { routes: RECEIVER_ROUTES, stateOfSession: () => 'idle', turnsOfSession: (a, s) => readTurnLog(messages, a, s) })
+    board.act('mailbox-open', { agent: 'antigravity', session: APP, surface: IDE }, now)
+    board.act('mailbox-open', { agent: 'antigravity', session: APP_2, surface: IDE }, now)
+    board.close()
+    // Case 1: readable log with pre-folder Stop on APP -> offline unnumbered take writes busySeq: 1.
+    writeFileSync(join(messages, `${mailboxId('antigravity', APP)}.turns.log`), `\nE 0 ${now - 10_000} ${'a'.repeat(32)}\n\nER 0 ${'a'.repeat(32)}\n`, 'latin1')
+    assert.equal(await hookMailbox(messages, 500, 150, 120).turn('antigravity', APP, IDE, now + 10), null)
+    // Case 2: unreadable log (directory) on APP_2 -> offline unnumbered take writes isBusyUnknown: true.
+    mkdirSync(join(messages, `${mailboxId('antigravity', APP_2)}.turns.log`))
+    assert.equal(await hookMailbox(messages, 500, 150, 120).turn('antigravity', APP_2, IDE, now + 20), null)
+    const savedBoxes = JSON.parse(readFileSync(join(messages, 'messages.json'), 'utf8')).mailboxes
+    assert.equal(savedBoxes.find(one => one.session === APP).busySeq, 1)
+    assert.equal(savedBoxes.find(one => one.session === APP).isBusyUnknown, undefined)
+    assert.equal(savedBoxes.find(one => one.session === APP_2).isBusyUnknown, true)
+    // Restarting board loads both and holds wakes through Turn B.
+    let mono = now - T
+    board = createMessaging(messages, false, { routes: RECEIVER_ROUTES, stateOfSession: () => 'idle', turnsOfSession: (a, s) => readTurnLog(messages, a, s), clock: () => mono })
+    try {
+      board.act('wake-poll', { agent: 'antigravity' }, now + 30)
+      board.act('send', { id: 'm-off-1', target: mailboxId('antigravity', APP), turn: 'session', text: 'Synthetic offline 1' }, now + 40)
+      board.act('send', { id: 'm-off-2', target: mailboxId('antigravity', APP_2), turn: 'session', text: 'Synthetic offline 2' }, now + 40)
+      mono += IDLE + 5000
+      assert.deepEqual(board.act('wake-poll', { agent: 'antigravity' }, now + IDLE + 5000).wakes, [])
+    } finally { board.close() }
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('an unnumbered Antigravity unknown-surface take holds an IDE wake while agy TUI and mcp unnumbered takes leave busy state untouched (#2116)', async () => {
+  await using(w => {
+    w.hub.act('mailbox-open', { agent: 'antigravity', session: APP, surface: IDE }, T - 20_000)
+    w.stop(APP, T - 20_000)
+    w.poll(T)
+    w.send(APP, 'm-ctrl', T)
+    assert.equal(w.hub.act('mailbox-turn', { agent: 'antigravity', session: APP, surface: TUI, before: T - 1 }, T + 100).message, null)
+    assert.equal(w.hub.act('mailbox-turn', { agent: 'antigravity', session: APP, surface: MCP_SURFACE, before: T - 1 }, T + 200).message, null)
+    const box = w.hub.snapshot(T + 200).mailboxes.find(one => one.session === APP)
+    assert.equal(box.busySeq, undefined)
+    assert.equal(box.isBusyUnknown, undefined)
+    assert.deepEqual(ids(w.poll(T + IDLE)), ['m-ctrl'])
+  })
+  await using(w => {
+    w.hub.act('mailbox-open', { agent: 'antigravity', session: APP, surface: IDE }, T - 20_000)
+    w.stop(APP, T - 20_000)
+    w.poll(T)
+    w.send(APP, 'm-unknown-surf', T)
+    assert.equal(w.hub.act('mailbox-turn', { agent: 'antigravity', session: APP, surface: SURFACE_IDS.unknown, before: T - 1 }, T + 100).message, null)
+    assert.equal(w.hub.snapshot(T + 100).mailboxes.find(one => one.session === APP).busySeq, 1)
+    assert.deepEqual(ids(w.poll(T + IDLE)), [])
+  })
+})
+
+test('parseMessageStore accepts wakeAfter 0 and isBusyUnknown true, rejects invalid wakeAfter or busy fields, and keeps E 0 then S then E aligned with wakeAfter 1 (#2116)', () => using(w => {
+  const target = mailboxId('antigravity', APP)
+  const msgBase = { id: 'm-parse', target, turn: 'session', from: 'board', to: `antigravity:${APP}`, text: 'Synthetic', hash: textHash('Synthetic'), origin: 'local', status: 'queued', updated: T, reply: '', error: '', hops: 1, claimed: 0, nonce: '', line: 'now', surface: IDE, woke: T }
+  const boxBase = { id: target, agent: 'antigravity', session: APP, surface: IDE, turn: 'session', scope: 'mailbox', expires: T + 60_000, origin: 'local' }
+  const storeText = (messages, mailboxes = []) => JSON.stringify({ version: 2, messages, mailboxes })
+  assert.equal(parseMessageStore(storeText([{ ...msgBase, wakeAfter: 0 }], [{ ...boxBase, isBusyUnknown: true }]), T).messages[0].wakeAfter, 0)
+  assert.equal(parseMessageStore(storeText([], [{ ...boxBase, isBusyUnknown: true }]), T).mailboxes[0].isBusyUnknown, true)
+  for (const wakeAfter of [-1, 1.5, '0', null]) assert.throws(() => parseMessageStore(storeText([{ ...msgBase, wakeAfter }]), T), /INVALID_MESSAGE_STORE/)
+  for (const busySeq of [0, -1, 1.5, '1']) assert.throws(() => parseMessageStore(storeText([], [{ ...boxBase, busySeq }]), T), /INVALID_MESSAGE_STORE/)
+  for (const isBusyUnknown of [false, 1, 'true', null]) assert.throws(() => parseMessageStore(storeText([], [{ ...boxBase, isBusyUnknown }]), T), /INVALID_MESSAGE_STORE/)
+  // Upgrade compatibility: `E 0` followed by `S` + `E` still reads started: 1, stopped: 1 (matches wakeAfter: 1).
+  w.stop(APP, T - 30_000)
+  w.enroll(APP, IDE, T - 20_000)
+  w.stop(APP, T - 10_000)
+  assert.deepEqual(turnsOfLog(w.text(APP)), { started: 1, stopped: 1, stops: stopsOf(w.text(APP)), size: w.sizeOf(APP) })
+  w.poll(T)
+  w.send(APP, 'm-upg-1', T)
+  const [wake] = w.poll(T + IDLE).wakes
+  assert.deepEqual(attempt(w, wake.id, T + IDLE), { ok: true })
+  assert.equal(w.saved('m-upg-1').wakeAfter, 1)
+  w.hub.act('wake-report', { id: 'm-upg-1', nonce: w.nonceOf('m-upg-1'), status: 'failed', error: 'EXIT_1' }, T + IDLE + 10)
+  w.hub.act('dismiss', { id: 'm-upg-1' }, T + IDLE + 20)
+  w.send(APP, 'm-upg-2', T + IDLE + 30)
+  assert.deepEqual(ids(w.poll(T + IDLE + 40)), [])
+  assert.equal(w.shown('m-upg-2', T + IDLE + 40).wake, 'held')
+}))

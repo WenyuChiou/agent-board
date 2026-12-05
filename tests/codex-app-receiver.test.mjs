@@ -206,15 +206,15 @@ test('while the receiver runs a Codex app turn past the 20-second clock, the car
     const claimed = now - 25_000
     const taken = (over = {}) => [{ id: 'AB-APP-3', target: 'conn-app', turn: 'session', from: 'board', to: `codex:${THREAD}`, text: 'Teal', hash: '0'.repeat(64), origin: 'local', status: 'uncertain', updated: claimed, reply: '', error: '', hops: 1, claimed, line: 'reopen', surface: SURFACE_IDS.codexApp, ...over }]
     const card = async (messages, expires = now + 60_000) => {
-      const connections = [{ id: 'conn-app', agent: 'codex', session: THREAD, surface: SURFACE_IDS.codexApp, turn: 'session', scope: 'session', expires }]
-      const model = serveModel(view, [], s, new Set(), false, { connections, mailboxes: [], messages: shownMessages({ messages, mailboxes: [] }) }, false, group, RECEIVER_ROUTES)
+      const held = messages.map(one => ({ ...one, ...('holdUntil' in one ? {} : { holdUntil: expires }) }))
+      const model = serveModel(view, [], s, new Set(), false, { connections: [], mailboxes: [], messages: shownMessages({ messages: held, mailboxes: [] }) }, false, group, RECEIVER_ROUTES)
       return { text: (await pageDom(servePage(s, 'synthetic-nonce'), model, ok)).text(), shown: model.asks[0]?.receipt?.shown }
     }
     const running = await card(taken())
     assert.equal(running.shown?.state, 'delivered')
     assert.ok(running.text.includes(running.shown.line), running.text)
     // A claim the receiver never said `starting` for was not run here, and a receiver that let go no longer vouches for the turn.
-    for (const { text, shown } of [await card(taken({ awaitsStart: true })), await card(taken(), now - 1)]) {
+    for (const { text, shown } of [await card(taken({ awaitsStart: true })), await card(taken({ holdUntil: undefined })), await card(taken(), now - 1)]) {
       assert.equal(shown?.state, 'unsure')
       assert.ok(text.includes(shown.line), text)
       assert.ok(!text.includes(running.shown.line), text)

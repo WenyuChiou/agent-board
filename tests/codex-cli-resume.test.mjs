@@ -124,14 +124,15 @@ test('codex-cli-resume: a run the resume receiver still holds reads delivered on
   const { state } = sampleOf('claimed')
   const stored = state.messages[0]
   const live = { id: stored.target, agent: 'codex', session: 's1', turn: stored.turn, surface: CLI, expires: SAMPLE_NOW + 10 * 60_000 }
-  const stateOn = surface => rowReceipt('codex', 's1', shownMessages({ ...state, messages: [{ ...stored, surface }] }), SAMPLE_NOW + 60_000, EN, undefined, undefined, [{ ...live, surface }]).receipt?.shown?.state
-  // A minute after `starting`, Codex is still running the turn in the background while the receiver holds the connection.
+  const stateOn = (surface, holdUntil = live.expires) => rowReceipt('codex', 's1', shownMessages({ ...state, messages: [{ ...stored, surface, ...(holdUntil === null ? {} : { holdUntil }) }] }), SAMPLE_NOW + 60_000, EN, undefined, undefined, []).receipt?.shown?.state
+  // A minute after `starting`, Codex is still running the turn in the background while the stored hold lasts.
   assert.equal(stateOn(CLI), 'delivered')
   assert.equal(stateOn(SURFACE_IDS.codexApp), 'delivered')
   // The daemon route has no background turn: a minute with no answer is unsure there, as before.
   assert.equal(stateOn(SURFACE_IDS.codexDaemon), 'unsure')
-  // With the connection gone, nothing holds the run: unsure.
-  assert.equal(rowReceipt('codex', 's1', shownMessages({ ...state, messages: [{ ...stored, surface: CLI }] }), SAMPLE_NOW + 60_000, EN, undefined, undefined, []).receipt?.shown?.state, 'unsure')
+  // With the hold cleared or expired, nothing holds the run: unsure.
+  assert.equal(stateOn(CLI, null), 'unsure')
+  assert.equal(stateOn(CLI, SAMPLE_NOW + 60_000), 'unsure')
 })
 
 test('codex-cli-resume: a queued answer on the resume route reads runs in the background, never once the app quits, in every language', async () => {
