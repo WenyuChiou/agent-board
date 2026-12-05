@@ -2,10 +2,304 @@
 
 What changed for the person using Agent Board, one line per change, newest version first. How a change was built and tested is in its pull request. Entries up to 0.24.0 were shortened to this form on 2026-11-02; their full text is in `git show ddbef2a:CHANGELOG.md`.
 
-## Unreleased
+## 0.26.0 — 2026-12-06
 
-- A board answer reaches an idle OpenClaw chat session as a background turn (#2039).
-  Tests: `an answer to an idle OpenClaw session runs one openclaw agent turn in that session, and its ACK settles the card (#2039)`, `an answer that waited for the transcript lock runs once after the lock is free, never twice (#2039)`.
+- A question you wrote by hand leaves Needs you once a later step in its task is under way, done or handed over, or once the step itself was rewritten; it stays answerable under Earlier (#2292).
+
+- Needs you shows only current asks: the last 5 days, at most 5 cards, newest first (#2274).
+
+- An idle board page no longer reads every board file each time it checks for changes (#1977).
+
+- Archiving and sweeping the board now remove question files that are no longer needed, without losing an open question (#2204).
+
+- The board's Edge window no longer offers to translate the page (#2276).
+
+- A lock a crash left behind shows one banner with a Repair button that moves it aside (#2262).
+
+- Agent Board starts its helper programs (browser, file opener, clipboard and mv) by their full path (#2229).
+
+- When a Codex app turn loses its connection to the board, every surface shows it, not only the page (#2268).
+
+- Terminal setup and remove print one line per AI, ask once, and say the result in a few lines (#2248).
+
+- With --chat, an unrecognized command word that is a path outside your home folder is no longer printed in full (#2249).
+
+- The board page opens on the questions waiting for you, with All and Working one press away (#2254).
+
+- A message to an Antigravity app conversation that began before the board made its messages folder now reaches it 10 s after its turn ends (#2261).
+
+- Agent-board doctor --fix moves aside what a crash left behind, nothing deleted (#2245).
+
+- Agent-board doctor checks every installed agent in one run and changes no file (#2238).
+
+- A restarted page writes its questions at once when the page holding their lock is gone (#2252).
+
+- A superseded board tab closes itself, a page back from sleep keeps its board, and a run that cannot read its script keeps the running board (#2236).
+
+- An update of the board's own files asks nothing, and its question fits in six lines (#2242).
+
+- The board command's update and its notice come from one plan, for every agent and home its records name (#2186).
+
+- The page, the terminal board, the Claude pane and --json show one status for a message (#2199).
+
+- An open row's step bar stays inside the row however many steps were cancelled (#2226).
+
+- A run brings the open board window forward on Windows instead of opening another, and says Opening first on a terminal (#2210).
+
+- Setup starts no program before the yes, then only the Codex the person approved, from the data folder (#2208).
+
+- The terminal board and the pane keep the same caps as the page (#2207).
+
+- The board page uses four text sizes, quiet section headings, one matching count and no storage notices (#2194).
+
+- A launcher stopped after a browser could have started no longer opens a second window (#2189).
+
+- A hand-kept task shows under its AI even when no running session matches it (#2184).
+
+- An update finds every host's folder from the install record, Codex and Grok included (#2001).
+
+- The 10 s idle wait before a board message wakes an Antigravity conversation runs on the board's own clock, so a change of the computer's clock neither delays nor hurries it (#2166).
+
+- Finished tasks move to Done, and each Done row has Archive and Confirm done (#2178).
+
+- The Antigravity CLI keeps its turn open while a board runs, so an answer sent later reaches the session with nothing typed (#2139).
+
+- A slow file read no longer stops the board page from seeing changes for good (#2176).
+
+- A damaged saved message record is reported as damaged, at board start and on a mailbox call (#2138).
+
+- The board page no longer wakes itself with the files it saves while reading (#2162).
+
+- A Grok session's turn-end hold waits longer for a slow board to answer, so a queued answer is handed over at that turn end (#2117).
+
+- A working Antigravity CLI session offers Send, and the message reaches it at its next turn (#2158).
+
+- A lock file a crash left unreadable is recovered once it is old instead of blocking every write (#2135).
+
+- If Windows briefly refuses a file the page needs at start, the page tries again instead of exiting (#2130).
+
+- A board answer reaches a session in the Claude desktop app's Code tab, which the board lists as Desktop Code (#1879).
+
+- A board answer reaches an idle Hermes classic CLI session through the board's plugin (#2057).
+
+- The Codex connect record stays under its home limit, keeps an unreadable home, and follows a hand-edited hooks.json (#2123).
+
+- A summed-up question's buttons answer only that question (#2126).
+
+- When an Antigravity CLI turn-end hold ends early, the board keeps watching it, so the page still wakes when it ends (#2122).
+
+- The Claude pane shows what became of the last message the board sent a session (#2079).
+
+- One question shows as one card for Codex and Cursor (#2097).
+
+- A queued message reaches a Codex session at its next turn start (#2114).
+
+- A conversation that started before the board existed can take board messages once its first turn ends (#2112).
+
+- Reading the process list no longer fails when a helper program is slow to start (#2113).
+
+- A wake-up that never reached Antigravity no longer delays the next message's wake-up (#2108).
+
+- A Claude desktop Code-tab turn that ends on a question shows its card (#2109).
+
+- The hook records a failure to hand a message to the agent, so the message no longer reads Unsure with no trace (#2111).
+
+- A carried question never offers the answered question's buttons after an options update (#2107).
+
+- Under each project the 5 most recent blocks show and the rest fold under +N more (#2092).
+
+- A queued message outlives a lapsed mailbox and is handed over when the same session comes back (#2091).
+
+- The terminal board and --chat show Unsure once when a session's connection to the board drops (#2085).
+
+- Answer buttons guessed from a question's words appear only for that exact question, on every surface (#2022).
+
+- Antigravity CLI: once you stop the turn or send your own text, the board stops holding the turn and sends nothing (#2081).
+
+- The Antigravity CLI card says Send works now while the CLI holds its turn open for a board answer (#2078).
+
+- A board answer to an older question no longer settles the question a task was rewritten to (#2080).
+
+- A Codex approval card names the command and its description (#1805).
+
+- A Grok turn that ends on a question stays open until you answer on the board, and only the window that started it takes the answer (#2059).
+
+- Each card's line on how an answer arrives names no AI and is one short sentence (#2051).
+
+- A question card keeps its answers after a board message, and Needs you says how many are queued (#1920).
+
+- A new Grok or Hermes session is filed under its project folder (#2052).
+
+- A board answer reaches a Codex CLI session whose terminal window closed, by a background resume (#2054).
+
+- An OpenClaw session that stops on a question shows that question on its card (#2048).
+
+- A Codex older than 0.169.0, or naming no version, is told on its card, in doctor and in setup to update to 0.169.0 (#2043).
+
+- A board answer that Claude acknowledges settles only the question it answers, and the message asks Claude to act on it (#2023).
+
+- Agent Board can send a message from the command line with --send, and the terminal board and --chat show its status (#1776).
+
+- A Codex card says why a message is waiting, on its route line and beside Queued (#2016).
+
+- A message shows Delivered only after it was written to the agent (#2013).
+
+- A turn that ran one PowerShell command is tracked on the board (#2020).
+
+- A question kept only for review can be resolved from the pane, keeping its copy (#1960).
+
+- When Codex holds a message back, it says why, and the board shows the reason on the connection (#1999).
+
+- The Older line counts only unanswered questions and no longer calls answered chats stopped (#1901).
+
+- On Windows a board message reaches Codex sooner, because one PowerShell stays open for the process-list read (#1998).
+
+- When the prompt checker cannot run, only a prompt's details are saved, never its words (#2002).
+
+- Setup names the Codex trust step only when it is needed, and never promises it when Codex is not installed (#1806).
+
+- Undo puts back the last Archive or Confirm done, and refuses when the block changed since (#1976).
+
+- A board started before an update hands out no message and says to restart the board (#2000).
+
+- A Codex window whose prompt names a server command still counts as a window (#1990).
+
+- The Codex quick route is no longer held up for 5 s when Codex does not answer a configuration read (#1991).
+
+- An "A or B?" question whose first amount holds a comma offers no button that drops part of it (#1978).
+
+- The Claude Code approval hook gives up on the board inside its 45 s limit, so Claude Code's own prompt never cuts it off (#1988).
+
+- A DeepSeek session that works longer than the lease gets a board message once at its next idle, never Unsure (#1968).
+
+- Remove's preview counts files only, lists every board file it keeps, and prints remove once (#1994).
+
+- The terminal board opens over SSH when only an agent's config-folder variable is set (#1946).
+
+- Setup's preview lists the Antigravity helper program and asks before anything is called done (#1973).
+
+- The board shows one row per conversation and lists finished blocks under Done (#1944).
+
+- A turn that began before the board handed over a message no longer takes the next turn's confirmation (#1965).
+
+- A sent draft no longer erases newer words typed in the other box of the same card (#1985).
+
+- A hand-kept task whose session id matches blocks of two different AIs shows under no AI (#1984).
+
+- A finished block leaves waiting and is shown as Done, not Stopped (#1864).
+
+- In the Claude pane, ticking a step no longer ticks another identical step (#1979).
+
+- A board that is busy for a moment while polled no longer stops itself as idle (#1967).
+
+- The board command and plugin print a one-use link, never the page's token (#1955).
+
+- Reading a session's closing question is limited to that session's own folder (#1947).
+
+- An inline "A or B?" question about amounts offers the amounts, not the question's words (#1935).
+
+- Waiting cards show how answers arrive, open in the wide rail, and keep narrow working rows in view (#1948).
+
+- An ended session's question archives its task from Older, and only a live session's question says Still running (#1954).
+
+- A board message to an idle Antigravity app conversation goes in at once while the Antigravity helper is on (#1952).
+
+- The board page opens through one-use links (#1951).
+
+- A late unclear confirmation no longer keeps an OpenCode session waiting another 30 minutes after a message shown as sent, not confirmed (#1949).
+
+- An empty board says how to connect the first agent (#1929).
+
+- Setup, --help and remove keep the language a person chose (#1945).
+
+- A Codex terminal session on the background service gets a board message within a moment while a Codex window is open (#1894).
+
+- Version 0.25.1 can still read the board's messages after an answer was sent to a Codex background session (#1943).
+
+- The first line shows what needs you, what runs, and whether the page is current (#1937).
+
+- Long row summaries are cut short, stray gaps are gone, and the page's controls are icons (#1930).
+
+- The status line follows live steps, and a narrow terminal shows a compact status panel (#1923).
+
+- A confirmation that came late, after a dropped connection or a busy board, is still delivered (#1909).
+
+- A second copy of the same release reuses the board that is already running (#1899).
+
+- A hand-kept task shows under the AI named in its session line (#1902).
+
+- The page uses a pale paper-colored palette, shows each AI by icon only, and marks CLI and App (#1895).
+
+- A typed answer is kept when the AI it goes to reconnects (#1900).
+
+- A board reply to a waiting Antigravity CLI session reaches it when its turn ends (#1882).
+
+- The update's list of files it asks about no longer names files from the unshipped 0.25.1 (#1891).
+
+- A board start waits for an address file that another start is still writing, instead of failing on the empty file (#1889).
+
+- A working Codex CLI card sends at its step end, with the live run that shows it (#1887).
+
+- Codex receives one queued message at the end of a step, and its confirmation is read at the next step end (#1885).
+
+- The Chinese page says 詳情, AI, CLI and App, and Simplified Chinese says 已发送 (#1883).
+
+- A press says when it is trying again or cannot reach the board, and an open page shows Unsure at 20 s (#1881).
+
+- In Needs you, questions that wait on someone else fold away and old ones move to Earlier (#1876; #2274 later set the order and the age limit).
+
+- The page shows the same one status line as the terminal board, --print and --json (#1877).
+
+- The sidebar has a search box and filters by AI, project and interface (#1873).
+
+- Folded items take two lines, and item text is at most 14 px (#1871).
+
+- One status line for a message on the terminal board, --print and --json (#1874).
+
+- The page has one work column with a detail panel at the side (#1863).
+
+- Each question has one open answer, and a message the agent did not accept is never handed out again (#1872).
+
+- A retried send keeps one message across a lost answer and a reconnect (#1869).
+
+- A message handed out before a board start, or accepted once, is never handed out again (#1867).
+
+- The 你的待辦 group is gone: hand-kept steps show under their AI (#1858).
+
+- Storage-size notices left the first screen (#1855); #2194 later removed them from the page.
+
+- A Codex card without a process record waits 30 minutes before it shows may-be-closed (#1862).
+
+- #number references in card text, notes and steps stay whole (#1861).
+
+- The sidebar footer sits flush with the bottom of the window (#1854).
+
+- A hidden question keeps its Show again when the board redraws before the hide answers (#1857).
+
+- Answered, hide ends in a result or a reason instead of staying at Working… (#1852).
+
+- The board command's update check accepts board view options that take a value, and a declined update prints its notice once (#1809).
+
+- A background Codex run that failed after it started is no longer reported as not started (#1811).
+
+- A board answer reaches an idle OpenClaw chat session as a background turn (#2042).
+
+Maintenance (no change you will notice):
+
+- The CHANGELOG fold names a squash merge that has no type before its number (#2073).
+- A time record for the question card test on Windows keeps main's time budget check passing (#2062).
+- A pull request approval counts only when it names the full commit id (#1983).
+- The merge check and the review queue count no bot verdict and no Review: line inside a code block or an HTML comment (#1996).
+- The daily review line and the review queue no longer count a bot's or an outsider's approval as a verdict (#1995).
+- A GitHub request for changes, or a second verdict line, holds even after an approving comment (#1989).
+- A lane's own reviewer may approve a risk-tier pull request once the Codex review bot reviewed the same commit (#1975).
+- The review queue prints the milestone's really-free work (#1910).
+- The pull request check catches Claude session links and local_ ids, in commit messages too (#1972).
+- The test of a Codex claim given back from a busy thread no longer times out on a slow Windows runner (#1932).
+- Team stats count review rounds by reviewed commit, and the pull request check warns at rounds 2 and 3 (#1922).
+- The Windows parts of the board's upgrade test weigh the same share of the test run (#1925).
+- A test runner walks the reply journey across both install shapes (#1856).
+- The CI time check fails on missing timings (#1803).
 
 ## 0.25.1 — 2026-11-24
 
