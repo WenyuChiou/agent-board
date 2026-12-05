@@ -6,30 +6,69 @@ import type { On } from 'claude-code'
 // and at 4500 ms (before the limit) prints one line saying where the time went. It changes no
 // outcome: it only reads clocks and names. The previous test's timer is cleared when the next
 // fixture is built, and it never keeps the process alive.
+//
+// The line also gives wall-clock times (Date.now(), which the test kit leaves real under
+// mock.clock) for the build, the first call, the fire and the edges of the silences, so the lines
+// of two test processes running side by side can be laid next to each other. A silence still open
+// at the fire ends with a second line: at the next call, or, if none comes, at the next fixture.
 const LIMIT_PROBE_MS = 4500
 let limitProbe: ReturnType<typeof setTimeout> | undefined
+// The running test's title, where the file's `test` hands it over (pane-helpers). A fixture built
+// without it prints no title.
+let limitProbeTitle: string | undefined
+// Says, when the next fixture is built, that no call came after the last fire.
+let unended: (() => void) | undefined
+
+export const nameLimitProbe = (title: string | undefined): void => {
+  limitProbeTitle = title
+}
+
+const wall = (ms: number): string => new Date(ms).toISOString()
 
 const startLimitProbe = (): ((name: string) => void) => {
   if (limitProbe !== undefined) clearTimeout(limitProbe)
+  unended?.()
+  unended = undefined
   const built = performance.now()
+  const builtWall = Date.now()
+  const tag = limitProbeTitle === undefined ? '[#1786 pane timing]' : `[#1786 pane timing] "${limitProbeTitle}"`
   let calls = 0
-  let first: number | undefined
-  let last: { name: string; at: number } | undefined
+  let first: { at: number; wall: number } | undefined
+  let last: { name: string; at: number; wall: number } | undefined
+  // The longest silence that a call has ended, from the build or the call before it.
+  let longest: { ms: number; from: number; to: number } | undefined
+  // Set at the fire to the wall time the open silence began, until a call ends it.
+  let silentSince: number | undefined
   limitProbe = setTimeout(() => {
     const now = performance.now()
+    const nowWall = Date.now()
     const late = Math.round(now - built - LIMIT_PROBE_MS)
-    const toFirst = first === undefined ? 'no handler called yet' : `${Math.round(first - built)} ms to the first handler call`
+    const toFirst = first === undefined ? 'no handler called yet' : `${Math.round(first.at - built)} ms to the first handler call`
     const lastCall = last === undefined ? 'no last call' : `last call ${last.name} ${Math.round(now - last.at)} ms ago`
-    console.error(`[#1786 pane timing] ${toFirst}, ${calls} calls, ${lastCall}, the ${LIMIT_PROBE_MS} ms timer fired ${late} ms late`)
+    const since = last?.wall ?? builtWall
+    const firstWall = first === undefined ? 'none' : wall(first.wall)
+    const longestEnded = longest === undefined ? 'none' : `${Math.round(longest.ms)} ms, ${wall(longest.from)} to ${wall(longest.to)}`
+    console.error(`${tag} ${toFirst}, ${calls} calls, ${lastCall}, the ${LIMIT_PROBE_MS} ms timer fired ${late} ms late; built ${wall(builtWall)}, first call ${firstWall}, fired ${wall(nowWall)}; silent since ${wall(since)}; longest silence ended before that: ${longestEnded}`)
+    silentSince = since
+    unended = () => {
+      if (silentSince !== undefined) console.error(`${tag} no handler call after the fire; the next fixture was built at ${wall(Date.now())}`)
+    }
   }, LIMIT_PROBE_MS)
   // The test kit's timer may be a plain number with no `unref`, so call it only where it exists.
   const timer: { unref?: () => void } = limitProbe as never
   timer.unref?.()
   return name => {
     const at = performance.now()
-    first ??= at
+    const atWall = Date.now()
+    if (silentSince !== undefined) {
+      console.error(`${tag} silence since ${wall(silentSince)} ended at ${wall(atWall)} (${atWall - silentSince} ms) with ${name}`)
+      silentSince = undefined
+    }
+    const gap = at - (last?.at ?? built)
+    if (longest === undefined || gap > longest.ms) longest = { ms: gap, from: last?.wall ?? builtWall, to: atWall }
+    first ??= { at, wall: atWall }
     calls += 1
-    last = { name, at }
+    last = { name, at, wall: atWall }
   }
 }
 
