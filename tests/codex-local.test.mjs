@@ -1824,6 +1824,81 @@ test('a Codex Stop whose progress write is queued spends an unmatched claim befo
   assert.equal(stopMessage(f).status, 'accepted')
 }))
 
+test('a Codex Stop whose store ACK outlives the hook deadline still keeps the matched ACK saved before the store call', async () => stopFixture(async f => {
+  const { claimMessageStore } = await importTs('../scripts/message-store-claim.ts')
+  const { STRINGS } = await importTs('../hooks/strings.ts')
+  const { sha256 } = await importTs('../hooks/sha256.ts')
+  const deliveryUrl = new URL('../scripts/hook-delivery.ts?ack-past-deadline=1', import.meta.url)
+  const messagingUrl = new URL('../scripts/board-messaging.ts', import.meta.url)
+  const injected = 'data:text/javascript,' + encodeURIComponent(`import { hookMailbox as original } from ${JSON.stringify(messagingUrl.href)}
+export const hookMailbox = (...openArgs) => {
+  const box = original(...openArgs)
+  return new Proxy(box, {
+    get: (target, prop) => prop === 'ack'
+      ? async (...args) => { try { return await target.ack(...args) } finally { globalThis.syntheticAfterAck?.() } }
+      : Reflect.get(target, prop, target),
+  })
+}`)
+  const resolver = registerHooks({ resolve(specifier, context, next) {
+    return next((specifier === './board-messaging.ts' || specifier === './board-messaging') && context.parentURL === deliveryUrl.href ? injected : specifier, context)
+  } })
+  const { deliverTurnEvent } = await (async () => { try { return await importTs(deliveryUrl.href) } finally { resolver.deregister() } })()
+  assert.ok(handedOver(await stepEndOrDeferred(f)))
+  const { nonce } = stopMessage(f)
+  const claim = claimMessageStore(f.directory)
+  const pendingNonce = 'f'.repeat(32)
+  const pending = join(f.directory, `.message-pending-${process.pid}-${pendingNonce}.json`)
+  f.save(pending, JSON.stringify({ version: 1, pid: process.pid, nonce: pendingNonce }) + '\n')
+  const realNow = Date.now
+  let currentNow = realNow()
+  const deadline = currentNow + 350
+  let afterAckCalls = 0
+  let stderr = ''
+  const originalWrite = process.stderr.write.bind(process.stderr)
+  const priorRuntime = process.env.XDG_RUNTIME_DIR
+  try {
+    process.env.XDG_RUNTIME_DIR = f.env.XDG_RUNTIME_DIR
+    Date.now = () => currentNow
+    globalThis.syntheticAfterAck = () => {
+      afterAckCalls += 1
+      currentNow = deadline + 50
+    }
+    process.stderr.write = (chunk, ...rest) => {
+      stderr += String(chunk)
+      const cb = rest.find(arg => typeof arg === 'function')
+      cb?.()
+      return true
+    }
+    const checkDeadline = () => { if (Date.now() >= deadline) throw new Error('HOOK_TIMEOUT') }
+    const handled = await deliverTurnEvent({
+      mode: '--codex-event', agent: 'codex', event: 'Stop', session, report: undefined,
+      raw: { stop_hook_active: true, last_assistant_message: `ACK ${nonce}` },
+      folder: '', base: null, progress: f.progress, home: f.home, root: f.root, hookDeadline: deadline,
+      s: STRINGS.en, hash: text => sha256(text), readLocal: file => { try { return readFileSync(file, 'utf8') } catch { return null } },
+      atomic: (file, text, current) => { current?.(); f.save(file, text) }, checkDeadline, hereNames: () => [],
+    })
+    assert.equal(handled, false)
+    assert.equal(afterAckCalls, 1)
+    assert.match(stderr, /mailbox deferred/)
+    assert.doesNotMatch(stderr, /ACK_CLAIM_UNSAVED/)
+    assert.equal(stopMessage(f).status, 'accepted')
+    assert.equal(stopClaimFiles(f).length, 1)
+    assert.equal(JSON.parse(readFileSync(stopClaimFiles(f)[0], 'utf8')).claims[0].matched, true)
+  } finally {
+    Date.now = realNow
+    delete globalThis.syntheticAfterAck
+    process.stderr.write = originalWrite
+    if (priorRuntime === undefined) delete process.env.XDG_RUNTIME_DIR
+    else process.env.XDG_RUNTIME_DIR = priorRuntime
+    claim.release()
+    try { unlinkSync(pending) } catch {}
+  }
+  const next = stopReply(f, 'Later reply without code.')
+  assert.equal(next.status, 0, next.stderr)
+  assert.deepEqual([stopMessage(f).status, stopMessage(f).reply], ['acknowledged', `ACK ${nonce}`])
+  assert.deepEqual(stopClaimFiles(f), [])
+}))
+
 test('a message that answers no question is handed over at a later turn\'s step end', async () => mailboxFixture(async f => {
   const { claimMessageStore } = await importTs('../scripts/message-store-claim.ts')
   // The first turn starts with the mailbox open, and the message is queued while it runs.

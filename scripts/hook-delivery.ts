@@ -180,33 +180,51 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
     if (claims.length > 0) {
       const reply = raw.last_assistant_message
       const first = typeof reply === 'string' ? reply.split(/\r?\n/).find(line => line.trim() !== '')?.trim() : undefined
-      const canCallStore = hookDeadline - Date.now() >= 300
-      const kept: AckClaim[] = []
-      let isAckFailed = false, isDeferred = false, ackError: string | null = null
-      for (const claim of claims) {
-        if (claim.matched !== true && !(first !== undefined && (first === `ACK ${claim.nonce}` || first.startsWith(`ACK ${claim.nonce} `)))) continue
-        const ackBudget = canCallStore ? hookDeadline - Date.now() - 100 : 0
-        if (ackBudget <= 0) {
-          kept.push({ id: claim.id, nonce: claim.nonce, matched: true })
+      const matched: AckClaim[] = claims
+        .filter(claim => claim.matched === true || first !== undefined && (first === `ACK ${claim.nonce}` || first.startsWith(`ACK ${claim.nonce} `)))
+        .map(claim => ({ id: claim.id, nonce: claim.nonce, matched: true as const }))
+      if (matched.length === 0) {
+        if (!saveAckClaims(codexAckFiles, [], atomic, checkDeadline)) process.stderr.write(`${s.localAgentMailboxFailed('ACK_CLAIM_UNSAVED')}\n`)
+      } else {
+        // Save matched claims before calling the store, so synchronous store contention past hookDeadline cannot drop the ACK.
+        const isAlreadySaved = claims.length === matched.length && claims.every(one => one.matched === true)
+        const isPreSaved = isAlreadySaved || saveAckClaims(codexAckFiles, matched, atomic, checkDeadline)
+        const kept: AckClaim[] = []
+        let isAckFailed = false, isDeferred = false, ackError: string | null = null
+        if (hookDeadline - Date.now() < 300) {
+          kept.push(...matched)
           isDeferred = true
-          continue
-        }
-        let ackBox: ReturnType<typeof hookMailbox> | undefined
-        try {
-          ackBox = hookMailbox(messages, ackBudget)
-          await ackBox.ack(agent, session, claim.id, claim.nonce, `ACK ${claim.nonce}`, Date.now())
-        } catch (error) {
-          kept.push({ id: claim.id, nonce: claim.nonce, matched: true })
-          if (ackBox?.hasDeferred) isDeferred = true
-          else {
-            isAckFailed = true
-            ackError = ackBox?.error ?? (error instanceof Error && error.message ? error.message : 'MAILBOX_FAILED')
+        } else {
+          for (const [index, claim] of matched.entries()) {
+            const ackBudget = hookDeadline - Date.now() - 100
+            if (ackBudget <= 0) {
+              kept.push(...matched.slice(index))
+              isDeferred = true
+              break
+            }
+            let ackBox: ReturnType<typeof hookMailbox> | undefined
+            try {
+              ackBox = hookMailbox(messages, ackBudget)
+              await ackBox.ack(agent, session, claim.id, claim.nonce, `ACK ${claim.nonce}`, Date.now())
+            } catch (error) {
+              kept.push(claim)
+              if (ackBox?.hasDeferred) isDeferred = true
+              else {
+                isAckFailed = true
+                ackError = ackBox?.error ?? (error instanceof Error && error.message ? error.message : 'MAILBOX_FAILED')
+              }
+            }
           }
         }
+        if (isAckFailed) process.stderr.write(`${s.localAgentMailboxFailed(ackError ?? 'MAILBOX_FAILED')}\n`)
+        else if (isDeferred) process.stderr.write(`${s.localAgentMailboxDeferred}\n`)
+        const isSaved = kept.length === 0
+          ? saveAckClaims(codexAckFiles, [], atomic, checkDeadline)
+          : kept.length === matched.length
+            ? isPreSaved || saveAckClaims(codexAckFiles, kept, atomic, checkDeadline)
+            : (Date.now() < hookDeadline && saveAckClaims(codexAckFiles, kept, atomic, checkDeadline)) || isPreSaved
+        if (!isSaved) process.stderr.write(`${s.localAgentMailboxFailed('ACK_CLAIM_UNSAVED')}\n`)
       }
-      if (isAckFailed) process.stderr.write(`${s.localAgentMailboxFailed(ackError ?? 'MAILBOX_FAILED')}\n`)
-      else if (isDeferred) process.stderr.write(`${s.localAgentMailboxDeferred}\n`)
-      if (!saveAckClaims(codexAckFiles, kept, atomic, checkDeadline)) process.stderr.write(`${s.localAgentMailboxFailed('ACK_CLAIM_UNSAVED')}\n`)
     }
   }
   // Only the live event has a host reading stdout. A queued event and recovery never claim.
