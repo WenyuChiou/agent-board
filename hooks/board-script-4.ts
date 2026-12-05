@@ -8217,7 +8217,7 @@ export const LINES = [
 "        break;",
 "      const file = findSessionFile(codexHome, id);",
 "      const signal = file === null ? undefined : codexSignal(true, file, readSessionMeta(file, id));",
-"      runCache.set(id, signal !== undefined && isStrongRun(signal));",
+"      runCache.set(id, signal !== undefined && isStrongRun(signal) && signal.parent !== undefined);",
 "      nextCursor = lookupKey(id);",
 "    }",
 "    for (const span of spans)",

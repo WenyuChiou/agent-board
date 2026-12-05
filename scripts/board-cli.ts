@@ -1890,7 +1890,8 @@ const tidyCount = (isNow: boolean, isStrict = false, isCleanUp = false, counted?
       if (runCache.size >= 50) break
       const file = findSessionFile(codexHome, id)
       const signal = file === null ? undefined : codexSignal(true, file, readSessionMeta(file, id))
-      runCache.set(id, signal !== undefined && isStrongRun(signal))
+      // Only a run another session started goes at once; a run with no parent stays on the board (#2272).
+      runCache.set(id, signal !== undefined && isStrongRun(signal) && signal.parent !== undefined)
       nextCursor = lookupKey(id)
     }
     for (const span of spans) if (span.isClosed && runCache.get(runLookupId(lines[span.start] ?? '') ?? '') === true) runs.add(span.start)

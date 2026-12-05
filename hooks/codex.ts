@@ -587,6 +587,26 @@ export const putCodexBlock = (text: string, report: CodexReport, owner: string, 
   return next
 }
 
+// A late proof that the session is a run with no parent (#2272): its block stays where it is and
+// only its marker changes, to ` origin=run` with no parent, so the board counts it with the
+// background runs. Every other byte, the block's own lines included, stays as it was.
+export const markCodexRunBlock = (text: string, owner: string): string => {
+  if (!/^[a-f0-9]{64}$/.test(owner)) return text
+  const lines = text.split('\n')
+  const spans = localBlockSpans(lines, owner, 'codex')
+  const span = spans?.[0]
+  if (spans?.length !== 1 || span === undefined) return text
+  const line = lines[span.start] ?? ''
+  const attrs = parseAttrs(line)
+  if (attrs.owner !== owner || attrs.agent !== 'codex') return text
+  const bare = line.replace(/ (?:origin|parent)=\S+/g, '')
+  // The mark goes where putCodexBlock writes it: before the process attributes, else before the close.
+  const marked = bare.replace(/( agentpid=| host=| -->)/, ' origin=run$1')
+  if (marked === bare) return text
+  lines[span.start] = marked
+  return lines.join('\n')
+}
+
 export const dropCodexBlock = (text: string, owner: string): string => {
   if (!/^[a-f0-9]{64}$/.test(owner)) return text
   const lines = text.split('\n')
