@@ -288,15 +288,38 @@ describe('setup --remove', { concurrency: 4 }, () => {
   // board file that stays, and a command copied from `npx … remove` says remove once.
   const removeHome = async (prefix, body, extraEnv = {}, agents = 'codex,cursor') => {
     const home = mkdtempSync(join(tmpdir(), prefix))
+    let isPassed = false
     try {
       const env = { ...makeEnv(home), ...extraEnv }
       const run = (...args) => runNode(installer, ['--home', home, '--lang', 'en', ...args], { cwd: home, env })
       const install = await run('--agent', agents, '--apply')
       assert.equal(install.status, 0, install.stderr)
-      return await body({ home, run })
+      const result = await body({ home, run })
+      isPassed = true
+      return result
     } finally {
+      // A stop returns once the board answers its close request, before its process has ended, and on Windows that
+      // process still holds the data folder it watches (#2280). Each board the test served must end before the home goes.
+      const left = await boardsLeft(startedBoards.get(home) ?? [])
+      startedBoards.delete(home)
       rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
+      if (isPassed) assert.deepEqual(left, [], 'every board the test served ended within 10 s of its stop')
     }
+  }
+  // The boards each test home served (serveBoard), by home.
+  const startedBoards = new Map()
+  const hasEnded = pid => {
+    try { process.kill(pid, 0) } catch (error) { if (error.code === 'ESRCH') return true; throw error }
+    // A Linux process that ended and is not yet reaped still answers the signal.
+    try { const stat = readFileSync(`/proc/${pid}/stat`, 'utf8'); return /^[ZX]$/.test(stat.slice(stat.lastIndexOf(')') + 2)[0] ?? '') } catch { return false }
+  }
+  // Waits up to 10 s for these processes to end; any still running then is ended here and returned.
+  const boardsLeft = async pids => {
+    for (const until = Date.now() + 10_000; Date.now() < until && !pids.every(hasEnded);) await new Promise(done => setTimeout(done, 100))
+    const left = pids.filter(pid => !hasEnded(pid))
+    for (const pid of left) { try { process.kill(pid) } catch {} }
+    for (const until = Date.now() + 5000; Date.now() < until && !left.every(hasEnded);) await new Promise(done => setTimeout(done, 100))
+    return left
   }
   const succeededRun = result => {
     assert.equal(result.status, 0, result.stderr)
@@ -442,11 +465,15 @@ describe('setup --remove', { concurrency: 4 }, () => {
     const walk = folder => { try { return readdirSync(folder, { withFileTypes: true }).flatMap(entry => entry.isDirectory() ? walk(join(folder, entry.name)) : [join(folder, entry.name)]) } catch { return [] } }
     return () => Object.fromEntries(['.agent-board', '.codex', '.cursor', '.agents'].flatMap(name => walk(join(home, name))).sort().map(file => [file, readFileSync(file, 'utf8')]))
   }
-  // A board served for the home's data folder, and whether its address still answers.
-  const serveBoard = async (home, env) => {
-    const started = await runNode(join(home, '.agent-board', 'agent-board.mjs'), ['--home', home, '--serve', '--no-open'], { cwd: home, env })
+  // A board served for a data folder (the home's own unless named), and whether its address still answers. Its process is
+  // kept for the home's removal, which waits for it to end (#2280).
+  const serveBoard = async (home, env, script = join(home, '.agent-board', 'agent-board.mjs'), progress = join(home, '.agent-board', 'progress.md')) => {
+    const started = await runNode(script, ['--home', home, '--serve', '--no-open'], { cwd: home, env })
     const address = started.stdout.match(/http:\/\/127\.0\.0\.1:\d+\/\S*/)?.[0]
     assert.ok(address, `${started.stdout}${started.stderr}`)
+    const pid = JSON.parse(readFileSync(recordOf(home, progress), 'utf8')).pid
+    assert.ok(Number.isInteger(pid) && pid > 0, `the board's address record names its process: ${pid}`)
+    startedBoards.set(home, [...startedBoards.get(home) ?? [], pid])
     return address
   }
   // Any answer from the board's port counts: the printed address is a one-use link, so a second visit is refused but answered.
@@ -773,9 +800,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
     // The other board runs from its own copy of the script, which this remove leaves.
     copyFileSync(join(home, '.agent-board', 'agent-board.mjs'), join(dirname(other), 'agent-board.mjs'))
     const own = await serveBoard(home, makeEnv(home))
-    const started = await runNode(join(dirname(other), 'agent-board.mjs'), ['--home', home, '--serve', '--no-open'], { cwd: home, env: { ...makeEnv(home), CLAUDE_PROGRESS_FILE: other } })
-    const elsewhere = started.stdout.match(/http:\/\/127\.0\.0\.1:\d+\/\S*/)?.[0]
-    assert.ok(elsewhere, `${started.stdout}${started.stderr}`)
+    const elsewhere = await serveBoard(home, { ...makeEnv(home), CLAUDE_PROGRESS_FILE: other }, join(dirname(other), 'agent-board.mjs'), other)
     try {
       assert.notEqual(own, elsewhere)
       assert.equal(await answers(own), true)
