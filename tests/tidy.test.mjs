@@ -352,6 +352,39 @@ test('page server periodic sweep prunes redundant question files beyond 16 (#254
   }
 })
 
+// #2251: a page killed while it held the question-file lock left the lock for 30 s, and the restarted page wrote no
+// capture in that time (#921 T6 on Linux). The kill timing is not needed: the lock of an exited process stands in.
+test('a restarted page writes its missing capture at once when the page that held the question lock is gone (#2251)', async () => {
+  const { questionFilesLockPath } = await import('../scripts/question-prune.ts')
+  const w = makeTempWorld('ab-capture-dead-lock-')
+  let server
+  try {
+    const board = '## Synthetic project\n' + block('open0005', 'codex', 'waiting', isoAgo(HOUR), '### Restart task\n- [?] Restart ask, OK?')
+    writeFileSync(w.path, board)
+    const ledger = observeQuestions(emptyQuestions(), parseProgress(board), null, [], Date.now() - 60_000, true, 'seed').ledger
+    assert.equal(ledger.records.length, 1)
+    writeFileSync(questionsPath(w.path), questionsJson(ledger))
+    const text = captureJson(ledger.records[0], 'unresolved')
+    const capture = capturePath(w.path, sha256(text))
+    server = await startCliServe(w)
+    const exited = spawnSync(process.execPath, ['-e', ''])
+    assert.equal(exited.status, 0)
+    const lock = questionFilesLockPath(w.path)
+    writeFileSync(lock, JSON.stringify({ version: 1, pid: exited.pid, started: Date.now(), token: '0'.repeat(32) }))
+    assert.equal(existsSync(capture), false)
+    const reply = await server.call('GET', '/api/board')
+    assert.equal(reply.status, 200, reply.body)
+    const deadline = Date.now() + 5_000
+    // The capture lands by rename and the lock goes when the write ends: wait for both.
+    while (Date.now() < deadline && (!existsSync(capture) || existsSync(lock))) await new Promise(done => setTimeout(done, 25))
+    assert.equal(existsSync(capture) ? readFileSync(capture, 'utf8') : null, text, 'the capture lands well inside the old 30 s')
+    assert.equal(existsSync(lock), false, 'the exited owner\'s lock is gone')
+  } finally {
+    await server?.stop().catch(() => undefined)
+    w.cleanup()
+  }
+})
+
 test('question-file pruning removes stale torn ledgers and day-old temps only when verified and ledger is readable (#254)', async () => {
   const { pruneQuestionFiles } = await import('../scripts/question-prune.ts')
   const w = makeTempWorld('ab-prune-leftovers-')

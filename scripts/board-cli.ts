@@ -589,7 +589,9 @@ let questionProofCache: { files: { kind: keyof QuestionProofs; hash: string }[];
 const withQuestionFilesLock = (action: () => void): void => {
   const lockFile = questionFilesLockPath(path)
   try {
-    withLocalLock(lockFile, action)
+    // A page killed while it held this lock left its restart writing no capture for 30 s (#2251). A lock whose
+    // complete record names a process that no longer exists is taken back at once; any other keeps the 30 s rule.
+    withLocalLock(lockFile, action, { reclaimGone: true })
   } catch (error) {
     if (error === STALE_READ || error instanceof BoardFileError) throw error
     const isLockBusy = error instanceof Error && error.message === 'LOCK_BUSY'
