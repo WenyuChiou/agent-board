@@ -1291,20 +1291,20 @@ ${sheetCss}
 .route-pill.route-queue{border-color:color-mix(in srgb,var(--soon) 45%,var(--line-strong));color:var(--soon)}
 .route-pill.route-paste{border-color:var(--line-strong);color:var(--muted)}
 .route-pill.route-more{border-color:var(--line);color:var(--muted)}
-.c-line2{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s2);min-width:0;font-size:var(--text-xs);line-height:1.4;color:var(--muted)}
-.c-line2 .c-meta{flex:1 1 auto;min-width:0;gap:var(--s2);white-space:nowrap}
-.c-line2 .c-meta>span:not(.surf-pill,.ag){max-width:100%;overflow:hidden;text-overflow:ellipsis}
-.c-line2 .c-project{flex:none}
+.c-line2{display:flex;align-items:center;gap:var(--s2);min-width:0;font-size:var(--text-xs);line-height:1.4;color:var(--muted)}
+.c-line2 .c-meta{flex:1 1 auto;min-width:min(56%,12rem);flex-wrap:nowrap;gap:var(--s2);white-space:nowrap}
+.c-line2 .c-meta>span:not(.surf-pill,.ag){min-width:0;overflow:hidden;text-overflow:ellipsis}
+.c-line2 .c-meta>span:not(.surf-pill,.ag,.c-project){flex-shrink:8}
+.c-line2 .c-meta>span.c-project{min-width:min(8em,54%)}
 .card.open .c-project{white-space:normal}
 .c-line2 .answers{margin-left:auto;flex:none;padding-top:0;gap:var(--s1)}
 .c-line2 .answers button{min-height:28px;padding:0 var(--s2);font-size:var(--text-xs)}
 .c-line2 .answers button.quiet{padding:0 var(--s1)}
 .card:not(.open) .c-body:has(>.q-toggle){display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);align-items:center}
 .card:not(.open) .c-body:has(>.q-toggle)>:not(.q-toggle,.c-line2){grid-column:1/-1}
-.card:not(.open) .c-line2>.fx:not(.gone):has(.answer-picks){flex:none;max-width:100%;margin-left:auto}
+.card:not(.open) .c-line2>.fx:not(.gone):has(.answer-picks){min-width:0;max-width:100%;margin-left:auto}
 .card:not(.open) .c-line2 .answers{min-width:0;max-width:100%;flex-wrap:nowrap}
 .card:not(.open) .c-line2 .answer-picks{flex-wrap:wrap}
-.c-line2 .answer-picks>.choice:nth-child(n+3){display:none}
 .approval-card .c-body{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;align-items:center;gap:var(--s2)}
 .approval-card .c-meta{min-width:0;flex-wrap:nowrap;white-space:nowrap;overflow:hidden}
 .approval-card .c-meta>span,.approval-card summary{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -1659,6 +1659,8 @@ button.f-chip[aria-expanded="true"]::after{transform:translateY(2px) rotate(-135
 }
 @media (max-width:799px){
   .col{padding-left:max(var(--s4),env(safe-area-inset-left,0px));padding-right:max(var(--s4),env(safe-area-inset-right,0px))}
+  .c-line2{flex-wrap:wrap}
+  .c-line2 .c-meta{min-width:min(100%,11rem)}
   .page{gap:var(--s3);padding-top:var(--s2);padding-bottom:var(--s3)}
   .shell[data-view="all"] #board>:not(.gone)~:not(.gone),.shell[data-view="needs"] #board>[data-sec="needs"]:not(.gone)~[data-sec="needs"]:not(.gone){margin-top:var(--s4)}
   .row-btn{padding:var(--s2)}
@@ -1702,6 +1704,7 @@ button.f-chip[aria-expanded="true"]::after{transform:translateY(2px) rotate(-135
   .agents{top:0}
   #offline:not(:empty){top:0}
   .card{padding:var(--s3)}
+  .card:not(.open) .c-body:has(>.q-toggle){grid-template-columns:minmax(0,1fr)}
   .row-open{padding-left:var(--s2)}
   .pfoot{gap:var(--s2)}
 }
@@ -3239,7 +3242,9 @@ const PAGE_SCRIPT = String.raw`
       add(detailHost, el('p', 'note', w('windowMayBeClosed')));
     }
     var detailAnswers = null;
-    var hasChoicePicker = false;
+    var choicePicks = null;
+    var overflowPicks = null;
+    var overflowChoices = [];
     var extraWrite = null;
     var others = [];
     var canWrite = false;
@@ -3271,7 +3276,6 @@ const PAGE_SCRIPT = String.raw`
       if (routeNote) add(detailHost, routeNote);
       else if (ask.info) add(detailHost, el('p', 'note', ask.info));
       if (options.length) {
-        hasChoicePicker = true;
         var identity = JSON.stringify([ask.session || '', ask.text || '', ask.fp || '', ask.delivery ? [ask.delivery.id, ask.delivery.turn] : '', options]);
         var savedChoice = cardChoices[key];
         var selected = savedChoice && savedChoice.identity === identity ? savedChoice.index : -1;
@@ -3290,10 +3294,10 @@ const PAGE_SCRIPT = String.raw`
             node.disabled = selected < 0 || isSending || !isCopyMode && isUnreachable;
           });
         };
-        var addChoicePicker = function (container) {
+        var addChoicePicker = function (container, limit, overflow) {
           var picks = el('div', 'answer-picks');
           // Keep the exact choice text: cleaning it could make "Fix #123" and "Fix #456" read the same (#1629).
-          options.forEach(function (answer, index) {
+          (overflow ? options : options.slice(0, limit)).forEach(function (answer, index) {
             var node = navButton(String(answer), function () {
               selected = index;
               cardChoices[key] = { identity: identity, index: index };
@@ -3301,7 +3305,8 @@ const PAGE_SCRIPT = String.raw`
             });
             node.className = 'choice';
             choiceNodes.push({ node: node, index: index });
-            add(picks, node);
+            if (overflow && index >= 2) overflowChoices.push(node);
+            add(index < limit ? picks : overflow, node);
           });
           var send = button(isCopyMode ? '' : '↑', function () {
             if (selected < 0 || isPickerBusy) return;
@@ -3322,11 +3327,13 @@ const PAGE_SCRIPT = String.raw`
           }
           sendNodes.push(send);
           add(container, picks, send);
+          return picks;
         };
-        addChoicePicker(answers);
+        if (!isCardRailSelected) overflowPicks = el('div', 'acts');
+        choicePicks = addChoicePicker(answers, isCardOpen || isCardSheetSelected ? options.length : 2, overflowPicks);
         if (isCardRailSelected && !isCardSheetSelected) {
           detailAnswers = el('div', 'answers');
-          addChoicePicker(detailAnswers);
+          addChoicePicker(detailAnswers, options.length, null);
         }
         syncPickers();
       }
@@ -3379,13 +3386,13 @@ const PAGE_SCRIPT = String.raw`
     parts.ask = fx(answers);
     var line2 = add(el('div', 'c-line2'), meta);
     add(body, line2);
-    add(isCardSheetSelected || isCardOpen && hasChoicePicker ? detailHost : line2, parts.ask);
+    add(isCardSheetSelected || isCardOpen && choicePicks ? detailHost : line2, parts.ask);
     if (detailAnswers) {
       parts.askDetail = fx(detailAnswers);
       add(detailHost, parts.askDetail);
     }
     if (extraWrite) {
-      parts.askMore = fx(add(el('div', 'acts'), extraWrite), true);
+      parts.askMore = fx(add(overflowPicks || el('div', 'acts'), extraWrite), true);
       add(detailHost, parts.askMore);
     }
     if (others.length) {
@@ -3401,10 +3408,17 @@ const PAGE_SCRIPT = String.raw`
         onDone: function (value) { setMode(key, postMode, value); },
       }), false);
     } else parts.reply = fx(el('div'), false);
-    if (hasChoicePicker && !isCardRailSelected) {
+    if (choicePicks && overflowPicks && !isOlder) {
       moveChoicePicker = function (isOpen) {
-        if (isOpen) detailHost.insertBefore(parts.ask, parts.askMore || parts.reply);
-        else add(line2, parts.ask);
+        var parent = isOpen ? detailHost : line2;
+        if (parts.ask.parentNode === parent) return;
+        parts.ask.parentNode.removeChild(parts.ask);
+        parent.insertBefore(parts.ask, isOpen ? parts.askMore || parts.reply : null);
+        overflowChoices.forEach(function (choice) {
+          choice.parentNode.removeChild(choice);
+          if (isOpen) choicePicks.appendChild(choice);
+          else overflowPicks.insertBefore(choice, extraWrite);
+        });
       };
     }
     var after = el('div', 'state');
