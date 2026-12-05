@@ -299,27 +299,28 @@ describe('setup --remove', { concurrency: 4 }, () => {
       return result
     } finally {
       // A stop returns once the board answers its close request, before its process has ended, and on Windows that
-      // process still holds the data folder it watches (#2280). Each board the test served must end before the home goes.
+      // process still holds the data folder it watches (#2280). The home goes only once each board the test served has
+      // ended; one still running is named, and its home kept, rather than ended here (its number may be another
+      // process's by then).
       const left = await boardsLeft(startedBoards.get(home) ?? [])
       startedBoards.delete(home)
-      rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
-      if (isPassed) assert.deepEqual(left, [], 'every board the test served ended within 10 s of its stop')
+      if (left.length === 0) rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
+      if (isPassed) assert.deepEqual(left, [], `every board the test served ended within 10 s of its stop; ${home} is kept`)
     }
   }
   // The boards each test home served (serveBoard), by home.
   const startedBoards = new Map()
+  // EPERM: the number now belongs to another account's process, so the board itself has ended. Any other answer is
+  // read as still running, and the wait goes on.
   const hasEnded = pid => {
-    try { process.kill(pid, 0) } catch (error) { if (error.code === 'ESRCH') return true; throw error }
+    try { process.kill(pid, 0) } catch (error) { return error.code === 'ESRCH' || error.code === 'EPERM' }
     // A Linux process that ended and is not yet reaped still answers the signal.
     try { const stat = readFileSync(`/proc/${pid}/stat`, 'utf8'); return /^[ZX]$/.test(stat.slice(stat.lastIndexOf(')') + 2)[0] ?? '') } catch { return false }
   }
-  // Waits up to 10 s for these processes to end; any still running then is ended here and returned.
+  // Waits up to 10 s for these processes to end and returns those still running.
   const boardsLeft = async pids => {
     for (const until = Date.now() + 10_000; Date.now() < until && !pids.every(hasEnded);) await new Promise(done => setTimeout(done, 100))
-    const left = pids.filter(pid => !hasEnded(pid))
-    for (const pid of left) { try { process.kill(pid) } catch {} }
-    for (const until = Date.now() + 5000; Date.now() < until && !left.every(hasEnded);) await new Promise(done => setTimeout(done, 100))
-    return left
+    return pids.filter(pid => !hasEnded(pid))
   }
   const succeededRun = result => {
     assert.equal(result.status, 0, result.stderr)
@@ -471,8 +472,13 @@ describe('setup --remove', { concurrency: 4 }, () => {
     const started = await runNode(script, ['--home', home, '--serve', '--no-open'], { cwd: home, env })
     const address = started.stdout.match(/http:\/\/127\.0\.0\.1:\d+\/\S*/)?.[0]
     assert.ok(address, `${started.stdout}${started.stderr}`)
-    const pid = JSON.parse(readFileSync(recordOf(home, progress), 'utf8')).pid
-    assert.ok(Number.isInteger(pid) && pid > 0, `the board's address record names its process: ${pid}`)
+    let pid
+    try { pid = JSON.parse(readFileSync(recordOf(home, progress), 'utf8')).pid } catch {}
+    if (!Number.isInteger(pid) || pid <= 0) {
+      // The board runs but cannot be waited for: stop it before the test fails, so it is not left running.
+      await runNode(script, ['--home', home, 'stop'], { cwd: home, env }).catch(() => {})
+      assert.fail(`the board's address record names no process: ${pid}`)
+    }
     startedBoards.set(home, [...startedBoards.get(home) ?? [], pid])
     return address
   }
