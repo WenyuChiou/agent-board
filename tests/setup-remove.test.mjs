@@ -428,6 +428,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
     return [nonEmpty(stdout.slice(0, at + question.length)), nonEmpty(stdout.slice(at + question.length))]
   }
   const setupFiles = home => ['agent-board.mjs', 'agent-board-hook.mjs', 'install-codex.json', 'install-cursor.json'].map(name => join(home, '.agent-board', name))
+  const hookFiles = home => ['.codex', '.cursor'].map(host => join(home, host, 'hooks.json'))
   const keptBytes = home => {
     const progress = join(home, '.agent-board', 'progress.md')
     writeFileSync(progress, '## Home\n### Keep this task\n- [ ] A step\n')
@@ -507,10 +508,12 @@ describe('setup --remove', { concurrency: 4 }, () => {
       `if (a[1] === ${JSON.stringify(join(home, '.agent-board', 'agent-board.mjs'))}) fs.appendFileSync(${JSON.stringify(marker)}, a.slice(1).join(' ') + '\\n')`,
       `if ((a[1] || '').endsWith('setup-stop.mjs')) {`,
       `  let posts = 0; const send = globalThis.fetch; globalThis.fetch = (...args) => { if (String(args[0]).endsWith('/api/close')) posts += 1; return send(...args) }`,
-      `  process.on('exit', () => fs.writeFileSync(${JSON.stringify(stopped)}, JSON.stringify({ posts, files: ${JSON.stringify(setupFiles(home))}.filter(file => fs.existsSync(file)).length })))`,
+      `  const hooks = ${JSON.stringify(hookFiles(home))}, read = file => { try { return fs.readFileSync(file, 'utf8') } catch { return null } }`,
+      `  process.on('exit', () => fs.writeFileSync(${JSON.stringify(stopped)}, JSON.stringify({ posts, files: ${JSON.stringify(setupFiles(home))}.filter(file => fs.existsSync(file)).length, hooks: hooks.map(read) })))`,
       `}`,
     ].join('\n'))
     const env = { ...makeEnv(home), ...TTY, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
+    const hooksBefore = hookFiles(home).map(file => readFileSync(file, 'utf8'))
     const address = await serveBoard(home, makeEnv(home))
     try {
       assert.equal(await answers(address), true, 'the board answers before the remove')
@@ -520,7 +523,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
       assert.ok(after.length <= 2, result.stdout)
       assert.equal(await answers(address), false, `no page is left on the board's address\n${result.stdout}`)
       assert.equal(existsSync(marker), false, `no board script ran: ${existsSync(marker) ? readFileSync(marker, 'utf8') : ''}`)
-      assert.deepEqual(JSON.parse(readFileSync(stopped, 'utf8')), { posts: 1, files: setupFiles(home).length }, 'one close request, sent while every setup file was there')
+      assert.deepEqual(JSON.parse(readFileSync(stopped, 'utf8')), { posts: 1, files: setupFiles(home).length, hooks: hooksBefore }, 'one close request, sent while every setup file and both hosts\' hooks were there as before')
       for (const file of setupFiles(home)) assert.ok(!existsSync(file), file)
       // The board took its address record with it, and nothing started it again.
       await new Promise(done => setTimeout(done, 1500))
@@ -537,25 +540,30 @@ describe('setup --remove', { concurrency: 4 }, () => {
   }
   // A stand-in board in its own process: it writes the record for `path` at `file`, answers a POST to /api/close that carries
   // its token and JSON with `status`, and ends after a 200. Each request it takes is a line in `log`.
-  const standIn = async (home, { file = recordOf(home), path = join(home, '.agent-board', 'progress.md'), status = 200, isUnreaped = false } = {}) => {
+  // `name`: the process name the board runs under (Linux), by starting Node through a link of that name. `exits`: whether a
+  // 200 ends it.
+  const standIn = async (home, { file = recordOf(home), path = join(home, '.agent-board', 'progress.md'), status = 200, isUnreaped = false, name = '', exits = true } = {}) => {
     const script = join(home, 'stand-in-board.cjs'), log = join(home, 'stand-in-requests.log')
     writeFileSync(script, [
       "const http = require('node:http'), fs = require('node:fs')",
-      "const [file, path, status, log] = process.argv.slice(2)",
+      "const [file, path, status, log, exits] = process.argv.slice(2)",
       "const server = http.createServer((req, res) => { let body = ''; req.on('data', chunk => { body += chunk }); req.on('end', () => {",
       "  fs.appendFileSync(log, req.method + ' ' + req.url + '\\n')",
       "  if (req.method !== 'POST' || req.url !== '/api/close' || req.headers['x-board-token'] !== 'stand-in') { res.writeHead(403); res.end('{}'); return }",
       "  try { JSON.parse(body) } catch { res.writeHead(400); res.end('{}'); return }",
-      "  res.writeHead(Number(status), { 'content-type': 'application/json' }); res.end('{}', () => { if (status === '200') process.exit(0) })",
+      "  res.writeHead(Number(status), { 'content-type': 'application/json' }); res.end('{}', () => { if (status === '200' && exits === 'yes') process.exit(0) })",
       "}) })",
       "server.listen(0, '127.0.0.1', () => { const port = server.address().port; fs.writeFileSync(file, JSON.stringify({ pid: process.pid, port, url: 'http://127.0.0.1:' + port + '/?t=stand-in', path, built: '' })); process.stdout.write('ready\\n') })",
     ].join('\n'))
     // Unreaped: a parent that never waits (a shell that became `sleep`) keeps the ended board a zombie, as a container whose
     // first process reaps nothing does.
     const quote = word => `'${word.replaceAll("'", "'\\''")}'`
+    let node = process.execPath
+    if (name !== '') { const folder = join(home, 'stand-in-name'); mkdirSync(folder, { recursive: true }); node = join(folder, name); symlinkSync(process.execPath, node) }
+    const args = [script, file, path, String(status), log, exits ? 'yes' : 'no']
     const child = isUnreaped
-      ? spawn('/bin/sh', ['-c', `${[process.execPath, script, file, path, String(status), log].map(quote).join(' ')} & exec sleep 60`], { stdio: ['ignore', 'pipe', 'ignore'] })
-      : spawn(process.execPath, [script, file, path, String(status), log], { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] })
+      ? spawn('/bin/sh', ['-c', `${[node, ...args].map(quote).join(' ')} & exec sleep 60`], { stdio: ['ignore', 'pipe', 'ignore'] })
+      : spawn(node, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] })
     await new Promise((done, fail) => { child.stdout.once('data', done); child.once('exit', () => fail(new Error('the stand-in board ended before it was ready'))) })
     const requests = () => existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : []
     // The stand-in itself too: under a shell it is not the child, and one left running would keep the test file open.
@@ -622,6 +630,19 @@ describe('setup --remove', { concurrency: 4 }, () => {
       assert.deepEqual(board.requests(), ['POST /api/close'])
       assert.match(splitAt(result.stdout)[1].join('\n'), /^Removed from: Codex, Cursor\./m, result.stdout)
       for (const file of setupFiles(home)) assert.ok(!existsSync(file), file)
+    } finally { board.stop() }
+  }))
+
+  test('terminal remove does not count a running board as ended when its process name holds ") Z", and removes nothing', { skip: process.platform !== 'linux' && 'reads Linux process states' }, () => removeHome('setup-remove-2146-name-', async ({ home }) => {
+    // /proc/<pid>/stat reads `<pid> (a) Z b) S …`: only the state after the last ")" says the board has ended.
+    const board = await standIn(home, { name: 'a) Z b', exits: false })
+    try {
+      const pid = JSON.parse(readFileSync(recordOf(home), 'utf8')).pid
+      assert.match(readFileSync(`/proc/${pid}/stat`, 'utf8'), /^\d+ \(a\) Z b\) [RS] /, 'the stand-in runs under the odd name')
+      const read = keptTree(home)
+      const before = read()
+      stoppedNothing(home, await removeYes(home), read, before)
+      assert.deepEqual(board.requests(), ['POST /api/close'], 'the running board is asked to close')
     } finally { board.stop() }
   }))
 
@@ -782,12 +803,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
       writeFileSync(records[0], '{ not a record')
       const read = keptTree(home)
       const before = read()
-      const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env: { ...makeEnv(home), ...TTY }, input: 'y\n' })
-      assert.equal(result.status, 1, result.stderr + result.stdout)
-      const [, after] = splitAt(result.stdout)
-      assert.match(after.join('\n'), /^The board could not be stopped, so nothing was removed\./m, result.stdout)
-      for (const file of setupFiles(home)) assert.ok(existsSync(file), file)
-      assert.deepEqual(read(), before)
+      stoppedNothing(home, await removeYes(home), read, before)
       assert.equal(await answers(address), true, 'the board still runs')
     } finally {
       await fetch(new URL('/api/close', address), { method: 'POST', headers: { 'x-board-token': token, 'content-type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(3000) }).catch(() => {})
