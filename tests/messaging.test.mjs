@@ -71,6 +71,146 @@ const { computerName, isPrivateDacl, localAliases, privateFolder, runningAccount
 
 const nonceOf = prompt => prompt.match(/Start your reply with the line ACK ([0-9a-f]{6}), then carry on/)[1]
 
+// #1840. The stand-in keeps the Stop connection open until it receives a claim or is released.
+// Move the board's clock directly at the boundaries rather than sleeping through either cap.
+const appWaitCase = async (run, { visible = true, drawnInitially = true, originator = 'Codex Desktop' } = {}) => {
+  const dir = mkdtempSync(join(tmpdir(), 'codex-app-stop-'))
+  const session = '11111111-2222-4333-8444-100000000001', hostTurn = 'fixture-turn', question = 'fixture-question'
+  const transcript = join(dir, `rollout-2026-12-02T00-00-00-${session}.jsonl`)
+  writeFileSync(transcript, JSON.stringify({ type: 'session_meta', payload: { originator, source: originator === 'codex-tui' ? 'cli' : 'vscode' } }) + '\n')
+  const now = Date.now()
+  const hub = openTestMessaging(dir, false, { routes: RECEIVER_ROUTES, stateOfSession: () => 'idle' })
+  try {
+    const live = hub.act('register', { agent: 'codex', session, surface: SURFACE_IDS.codexApp, turn: 'session', scope: 'session' }, now)
+    const modes = await import('../scripts/hook-delivery.ts')
+    const deliveries = [], releases = []
+    const page = (isVisible, at, drawnQuestion = question) => hub.codexWait?.page('fixture-page', isVisible, drawnQuestion === null ? [] : [{ session, hostTurn, question: drawnQuestion }], at)
+    const open = at => {
+      const surface = modes.codexAppStopSurface?.(transcript, session, '26.1120.6357.0')
+      if (surface !== SURFACE_IDS.codexApp) return null
+      return hub.codexWait?.open({ session, hostTurn, started: at }, at, { deliver: one => deliveries.push(one), release: () => releases.push(true) }) ?? null
+    }
+    page(visible, now, drawnInitially ? question : null)
+    const waiter = open(now + 1)
+    const tick = at => hub.codexWait?.tick(at)
+    const drawn = at => hub.codexWait?.cards(at) ?? []
+    const close = at => hub.codexWait?.close(waiter, at)
+    const press = (at, turn = hostTurn) => hub.act('send', { id: 'AB-APP-H', target: live.id, turn: live.turn, answers: question, hostTurn: turn, text: 'Use blue.' }, at)
+    const message = at => hub.snapshot(at).messages.find(one => one.id === 'AB-APP-H')
+    const mark = (one, at) => hub.act('mailbox-printed', { agent: 'codex', session, id: one.id, nonce: one.nonce, ref: one.ref }, at)
+    await run({ now, waiter, open, page, tick, drawn, close, press, message, mark, deliveries, releases, modes, live, hub, transcript, session })
+  } finally { hub.close(); rmSync(dir, { recursive: true, force: true }) }
+}
+
+test('route H: a message typed during the app wait follows its answer with the note', () => appWaitCase(async c => {
+  assert.equal(c.drawn(c.now + 1).length, 1)
+  assert.throws(() => c.press(c.now + 2, 'former-turn'), /TURN_MOVED/)
+  c.press(c.now + 3)
+  const [answer] = c.deliveries
+  assert.equal(answer.text, 'Use blue.')
+  const handed = deliveryText(answer, EN)
+  const lines = [JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: handed }] } }), JSON.stringify({ type: 'event_msg', payload: { type: 'user_message', message: 'Use green.' } })]
+  const note = c.modes.codexWaitPromptNote(lines, answer.nonce, EN)
+  assert.match(note, /so it replaces that answer/)
+  assert.equal(c.modes.codexWaitPromptNote([lines[0], JSON.stringify({ type: 'response_item', payload: { type: 'reasoning' } }), lines[1]], answer.nonce, EN), null)
+}))
+
+test('route H: a hidden page lets go at 30 s and its answer stays queued for app quit', () => appWaitCase(c => {
+  assert.ok(c.waiter)
+  c.page(false, c.now + 2)
+  c.tick(c.now + 30_001)
+  assert.equal(c.releases.length, 0)
+  c.tick(c.now + 30_002)
+  assert.equal(c.releases.length, 1)
+  const at = c.now + 30_003
+  const target = c.hub.act('register', { agent: 'codex', session: c.session, surface: SURFACE_IDS.codexApp, turn: 'session', scope: 'session' }, at)
+  const one = c.hub.act('send', { id: 'AB-APP-H', target: target.id, turn: target.turn, answers: 'fixture-question', hostTurn: 'fixture-turn', text: 'Use blue.' }, at)
+  assert.deepEqual([one.status, one.line], ['queued', 'reopen'])
+  assert.deepEqual(c.deliveries, [])
+}))
+
+test('route H: 600 s without a press releases the app wait', () => appWaitCase(c => {
+  assert.ok(c.waiter)
+  c.page(true, c.now + 599_999)
+  c.tick(c.now + 600_000)
+  assert.equal(c.releases.length, 0)
+  c.tick(c.now + 600_001)
+  assert.equal(c.releases.length, 1)
+  assert.deepEqual(c.deliveries, [])
+}))
+
+test('route H: Stop pressed in the app releases the wait at once', () => appWaitCase(c => {
+  assert.equal(c.drawn(c.now + 1).length, 1)
+  c.close(c.now + 2)
+  assert.deepEqual(c.drawn(c.now + 2), [])
+}))
+
+test('route H: a host killed before the claim leaves the answer queued for app quit', () => appWaitCase(c => {
+  assert.ok(c.waiter)
+  c.close(c.now + 2)
+  c.press(c.now + 3)
+  assert.deepEqual([c.message(c.now + 3).status, c.message(c.now + 3).line, c.deliveries.length], ['queued', 'reopen', 0])
+}))
+
+test('route H: a host killed after the printed mark leaves Unsure and never hands it out again', () => appWaitCase(c => {
+  assert.ok(c.waiter)
+  c.press(c.now + 2)
+  c.mark(c.deliveries[0], c.now + 3)
+  c.close(c.now + 4)
+  const at = c.now + MAILBOX_LEASE_MS + 5
+  assert.deepEqual([c.message(at).status, c.message(at).error], ['uncertain', 'HOLDER_LOST'])
+  // The original receiver's shorter registration lease expired while the claim settled.
+  const receiver = c.hub.act('register', { agent: 'codex', session: c.session, surface: SURFACE_IDS.codexApp, turn: 'session', scope: 'session' }, at)
+  assert.deepEqual(c.hub.act('poll', { connection: receiver.id, secret: receiver.secret, turn: receiver.turn }, at).messages, [])
+  assert.deepEqual([c.message(at).status, c.message(at).error], ['uncertain', 'HOLDER_LOST'])
+}))
+
+test('route H: a CLI session never waits even on the measured app build', async () => {
+  await appWaitCase(c => assert.ok(c.waiter))
+  await appWaitCase(c => assert.equal(c.waiter, null), { originator: 'codex-tui' })
+})
+
+test('route H: the card line is 40 characters or less and shows the countdown and release control', () => appWaitCase(async c => {
+  assert.ok(c.waiter)
+  const { codexWaitLine } = await import('../hooks/serve.ts')
+  for (const [s, expected] of [[EN, 'Codex is waiting · 9:42 · Let go'], [ZH_TW, '保留回合中·9:42·[放開]'], [ZH_CN, '保留回合中·9:42·[放开]']]) {
+    const { line, control } = codexWaitLine(c.drawn(c.now + 18_001)[0].until, c.now + 18_001, s)
+    assert.equal(line + control, expected)
+    assert.ok([...(line + control)].length <= 40)
+  }
+  assert.equal(c.hub.codexWait.release('fixture-question', 'fixture-turn', c.now + 19_001), true)
+  assert.deepEqual(c.drawn(c.now + 19_001), [])
+}))
+
+test('route H: a page hidden at Stop starts no wait', async () => {
+  await appWaitCase(c => assert.ok(c.waiter))
+  await appWaitCase(c => {
+    assert.equal(c.waiter, null)
+    c.press(c.now + 2)
+    assert.deepEqual([c.message(c.now + 2).status, c.message(c.now + 2).line], ['queued', 'reopen'])
+  }, { visible: false })
+})
+
+test('route H: a second Stop on the same card starts no second wait', () => appWaitCase(c => {
+  assert.ok(c.waiter)
+  assert.equal(c.open(c.now + 2), null)
+  c.close(c.now + 3)
+  assert.equal(c.open(c.now + 4), null)
+  c.page(true, c.now + 5, 'new-question-in-same-turn')
+  assert.ok(c.open(c.now + 6))
+  assert.equal(c.drawn(c.now + 6)[0].question, 'new-question-in-same-turn')
+}))
+
+test('route H: a visible page that has not drawn a new question cannot claim its answer', () => appWaitCase(c => {
+  assert.ok(c.waiter)
+  assert.deepEqual(c.drawn(c.now + 1), [])
+  const answer = c.press(c.now + 2)
+  assert.deepEqual([answer.status, answer.line, c.deliveries.length], ['queued', 'reopen', 0])
+  c.tick(c.now + 2_001)
+  assert.equal(c.releases.length, 1)
+  assert.deepEqual(c.hub.codexWait.offers(), [])
+}, { drawnInitially: false }))
+
 test('repeated page messaging snapshots check the store without starting Windows ACL commands', t => {
   const dir = mkdtempSync(join(tmpdir(), 'message-snapshot-acl-'))
   let hub
