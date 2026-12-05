@@ -1141,6 +1141,8 @@ const runServedPageInOrigin = async (html, pageUrl, originStores, { throwStorage
   const firstBoardPoll = new Promise(resolve => { boardPollResolve = resolve })
   const timers = new Map()
   let timerSeq = 0
+  // Each delay the page asked for, in order.
+  const delays = []
   const document = {
     body: get('body'),
     getElementById: id => nodes.get(id) ?? get(id),
@@ -1159,7 +1161,7 @@ const runServedPageInOrigin = async (html, pageUrl, originStores, { throwStorage
     crypto: { randomUUID },
     window: windowObject,
     navigator: {},
-    setTimeout: fn => { timerSeq += 1; timers.set(timerSeq, fn); return timerSeq },
+    setTimeout: (fn, ms) => { timerSeq += 1; timers.set(timerSeq, fn); delays.push(ms); return timerSeq },
     clearTimeout: id => { timers.delete(id) },
     fetch: async (target, init = {}) => {
       fetched.push(String(target))
@@ -1211,6 +1213,7 @@ const runServedPageInOrigin = async (html, pageUrl, originStores, { throwStorage
     sheetState: () => ({ sheet: get('shell').getAttribute('data-sheet'), inert: get('stage').inert, role: get('detail-rail').getAttribute('role') }),
     press: id => { for (const fn of get(id).listeners.click ?? []) fn({ preventDefault() {} }) },
     currentPath: () => currentPath,
+    delays: () => [...delays],
     offlineText: () => textOf(get('offline')),
     mainText: () => textOf(mainEl),
   }
@@ -2010,6 +2013,9 @@ test('a page whose code is refused or whose redeem fails ends on the session-los
       await waitUntil(() => stuck.fetched().length === 1, 'the trade is sent')
       await delay(100)
       assert.equal(stuck.mainText().includes(EN.serveSessionLost), false, 'still waiting for its answer')
+      // Its limit is ten seconds, set before the trade starts (a limit read too early would be no wait at all).
+      assert.ok(stuck.delays().includes(10_000), `the trade's limit: ${JSON.stringify(stuck.delays())}`)
+      assert.equal(stuck.delays().some(ms => ms === undefined || ms === 0), false, `no timer without a wait: ${JSON.stringify(stuck.delays())}`)
       // The page's limit passes.
       await waitUntil(() => { stuck.runTimers(); return stuck.mainText().includes(EN.serveSessionLost) }, `an answer that never comes: ${stuck.mainText()}`)
       for (let round = 0; round < 5; round += 1) { stuck.runTimers(); await delay(20) }
