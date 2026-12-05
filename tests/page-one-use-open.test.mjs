@@ -2024,9 +2024,7 @@ registerHooks({ resolve(specifier, context, next) {
 await import(cli)
 `
 
-for (const isWaiting of [true, false]) test(isWaiting
-  ? 'replacing an older board gives its waiting tab the link and opens no new window (#2146)'
-  : 'replacing an older board with no waiting tab opens a window as before (#2146)', { timeout: 30_000 }, async () => {
+const replaceOlderBoard = isWaiting => async () => {
   await withCliFixture({}, async ({ run, env, progress, script }) => {
     writeFileSync(script, handoffLauncher(progress))
     const old = await startDirectBoard({ isOlder: true, boardPath: progress })
@@ -2061,4 +2059,7 @@ for (const isWaiting of [true, false]) test(isWaiting
       await updated.close()
     }
   })
-})
+}
+
+test('replacing an older board gives its waiting tab the link and opens no new window (#2146)', { timeout: 30_000 }, replaceOlderBoard(true))
+test('replacing an older board with no waiting tab opens a window as before (#2146)', { timeout: 30_000 }, replaceOlderBoard(false))
