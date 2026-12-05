@@ -109,7 +109,7 @@ test('a word that is a launcher option\'s value is never read as the command (#2
   assert.deepEqual(run(['--home', 'doctor', 'setup', '--agent', 'codex', '--lang', 'en']), run(['setup', '--home', 'doctor', '--agent', 'codex', '--lang', 'en']))
 }))
 
-test('--version, --help and -- before a command keep the meaning they had (#2306)', () => fixture((unused, f) => {
+test('a line with --version or --help, or a command after --, runs as it did before (#2306)', () => fixture((unused, f) => {
   const data = join(f.root, 'chosen data')
   mkdirSync(data)
   writeFileSync(join(data, 'agent-board.mjs'), 'process.stdout.write(JSON.stringify(process.argv.slice(2)))\n')
@@ -119,11 +119,15 @@ test('--version, --help and -- before a command keep the meaning they had (#2306
     return result
   }
   const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-  for (const words of [['--version', 'setup'], ['--version', '--help', 'setup']]) {
+  // --version wins wherever it stands, as before, also after a leading option and the command.
+  for (const words of [['--version', 'setup'], ['--version', '--help', 'setup'], ['--home', 'sandbox', 'setup', '--version', '--help']]) {
     const result = run(words)
     assert.equal(result.status, 0, result.stderr)
     assert.equal(result.stdout.trim(), `agent-board ${version}`, words.join(' '))
   }
+  const help = run(['--lang', 'en', 'setup', '--help'])
+  assert.equal(help.status, 0, help.stderr)
+  assert.ok(help.stdout.includes('agent-board --help all'), help.stdout)
   // After --, help is the board's word, not the launcher's command.
   const result = run(['--data-dir', data, '--lang', '--', 'help'])
   assert.equal(result.stdout.includes('agent-board --help all'), false, result.stdout)
