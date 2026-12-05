@@ -2826,8 +2826,12 @@ test('a hub removes an owner record left from before it took the lock, so a --se
 
     const result = spawnSync(process.execPath, [script, '--serve', '--no-open'], options)
     assert.equal(result.error, undefined)
-    assert.ok(result.stdout.includes(EN.serveStoreFailed('MESSAGE_STORE_IN_USE', folder)), result.stdout + result.stderr)
+    assert.equal(result.status, 1, result.stdout + result.stderr)
+    // If the process lookup cannot identify the hub, --serve refuses and names its PID.
+    const refusals = [EN.serveStoreFailed('MESSAGE_STORE_IN_USE', folder), EN.serveStoreHeld(Number(hubPid), false)]
+    assert.ok(refusals.includes(result.stdout.trim()), result.stdout + result.stderr)
     assert.ok(!result.stdout.includes('http://127.0.0.1:'))
+    assert.equal(existsSync(addressFile), false)
     assert.equal(readFileSync(lock, 'utf8'), hubPid)
     assert.equal((await hub.call('/api/board')).status, 200)
   } finally {
@@ -11158,7 +11162,9 @@ const shapeStart = async () => {
   })
   const url = new URL(address)
   const call = async (path, body) => {
-    const response = await fetch(new URL(path, url), { method: body === undefined ? 'GET' : 'POST', headers: { 'x-board-token': url.searchParams.get('t'), 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) })
+    // A long synchronous test can leave Undici's idle socket timer behind the server's.
+    const headers = { 'x-board-token': url.searchParams.get('t'), 'content-type': 'application/json', connection: 'close' }
+    const response = await fetch(new URL(path, url), { method: body === undefined ? 'GET' : 'POST', headers, body: body === undefined ? undefined : JSON.stringify(body) })
     return { status: response.status, body: await response.json() }
   }
   shapeServer = { dir, messages, call, stoppedPromise }
@@ -11478,7 +11484,7 @@ test('shape 24: an expiry store lock returns 503 for card and direct sends', asy
     pressed = await w.call('/api/act', { type: 'message', id: 'shape-busy-card', key: visible.key, fp: visible.fp, session: w.session, connection: w.target.id, turn: w.target.turn, asked: visible.text, text: 'Synthetic answer' })
   } finally { Date.now = realNow; fs.writeFileSync = write; syncBuiltinESMExports() }
   assert.deepEqual([direct.status, direct.body.error], [503, 'MESSAGE_STORE_BUSY'])
-  assert.equal(pressed.status, 503)
+  assert.deepEqual([pressed.status, pressed.body.error], [503, 'MESSAGE_STORE_BUSY'])
 })
 test('shape 25: a retry keeps the queued message after a state change and rejects different text', async () => {
   const w = await shapeCase({ agent: 'deepseek', kind: 'mailbox', surface: 'Web' })

@@ -158,7 +158,7 @@ const scopeTables = (projects: readonly ProgressProject[], mine: ProgressMirror 
   }
 }
 export const questionScopes = (projects: readonly ProgressProject[], mine: ProgressMirror | null, ledger?: QuestionLedger): QuestionScopeOf => scopeTables(projects, mine, ledger).scopeOf
-const isFrozenQuestion = (record: QuestionRecord, frozen: ReadonlySet<string>): boolean => {
+export const isFrozenQuestion = (record: QuestionRecord, frozen: ReadonlySet<string>): boolean => {
   // With nothing frozen, neither half can match, so the scope string is never built.
   if (frozen.size === 0) return false
   return frozen.has(record.scope) || record.source !== undefined && frozen.has(questionScope(record.source.project, record.source.agent, record.source.session))

@@ -217,11 +217,69 @@ const acceptHandOver = async (mailbox: ReturnType<typeof hookMailbox>, workerAcc
 // with its own output.
 export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean> => {
   const { mode, agent, event, session, report, raw, folder, base, progress, home, root, hookDeadline, hookStarted, s, seq, workerAccepts, isDeliverOnly, isAppQuestionWritten, hash, readLocal, atomic, checkDeadline, hereNames } = delivery
+  const messages = mode === '--codex-report' ? '' : defaultMessagesDirectory(progress, home, process.env, process.platform)
+  // A Codex Stop whose progress write was queued behind a busy lock (#2304) still sees this turn's `last_assistant_message`
+  // in memory, so it settles `codex-acks` before the write deadline closes without claiming a new step-end message until
+  // the progress write lands (`report !== undefined || isDeliverOnly === true`).
+  const codexAckFiles = mode !== '--codex-report' && agent === 'codex' && event === 'Stop'
+    ? ackClaimsFiles(root, messages, hash(`${agent}:${session}`), 'codex-acks')
+    : []
+  if (codexAckFiles.length > 0 && Date.now() < hookDeadline) {
+    const claims = readAckClaims(codexAckFiles, readLocal)
+    if (claims.length > 0) {
+      const reply = raw.last_assistant_message
+      const first = typeof reply === 'string' ? reply.split(/\r?\n/).find(line => line.trim() !== '')?.trim() : undefined
+      const matched: AckClaim[] = claims
+        .filter(claim => claim.matched === true || first !== undefined && (first === `ACK ${claim.nonce}` || first.startsWith(`ACK ${claim.nonce} `)))
+        .map(claim => ({ id: claim.id, nonce: claim.nonce, matched: true as const }))
+      if (matched.length === 0) {
+        if (!saveAckClaims(codexAckFiles, [], atomic, checkDeadline)) process.stderr.write(`${s.localAgentMailboxFailed('ACK_CLAIM_UNSAVED')}\n`)
+      } else {
+        // Save matched claims before calling the store, so synchronous store contention past hookDeadline cannot drop the ACK.
+        const isAlreadySaved = claims.length === matched.length && claims.every(one => one.matched === true)
+        const isPreSaved = isAlreadySaved || saveAckClaims(codexAckFiles, matched, atomic, checkDeadline)
+        const kept: AckClaim[] = []
+        let isAckFailed = false, isDeferred = false, ackError: string | null = null
+        if (hookDeadline - Date.now() < 300) {
+          kept.push(...matched)
+          isDeferred = true
+        } else {
+          for (const [index, claim] of matched.entries()) {
+            const ackBudget = hookDeadline - Date.now() - 100
+            if (ackBudget <= 0) {
+              kept.push(...matched.slice(index))
+              isDeferred = true
+              break
+            }
+            let ackBox: ReturnType<typeof hookMailbox> | undefined
+            try {
+              ackBox = hookMailbox(messages, ackBudget)
+              await ackBox.ack(agent, session, claim.id, claim.nonce, `ACK ${claim.nonce}`, Date.now())
+            } catch (error) {
+              kept.push(claim)
+              if (ackBox?.hasDeferred) isDeferred = true
+              else {
+                isAckFailed = true
+                ackError = ackBox?.error ?? (error instanceof Error && error.message ? error.message : 'MAILBOX_FAILED')
+              }
+            }
+          }
+        }
+        if (isAckFailed) process.stderr.write(`${s.localAgentMailboxFailed(ackError ?? 'MAILBOX_FAILED')}\n`)
+        else if (isDeferred) process.stderr.write(`${s.localAgentMailboxDeferred}\n`)
+        const isSaved = kept.length === 0
+          ? saveAckClaims(codexAckFiles, [], atomic, checkDeadline)
+          : kept.length === matched.length
+            ? isPreSaved || saveAckClaims(codexAckFiles, kept, atomic, checkDeadline)
+            : (Date.now() < hookDeadline && saveAckClaims(codexAckFiles, kept, atomic, checkDeadline)) || isPreSaved
+        if (!isSaved) process.stderr.write(`${s.localAgentMailboxFailed('ACK_CLAIM_UNSAVED')}\n`)
+      }
+    }
+  }
   // Only the live event has a host reading stdout. A queued event and recovery never claim.
   if (mode !== '--codex-report' && (report !== undefined || isDeliverOnly === true) && hookDeadline - Date.now() >= 300) {
     let mailbox: ReturnType<typeof hookMailbox> | undefined
     let setupError: string | null = null
-    const messages = defaultMessagesDirectory(progress, home, process.env, process.platform)
     try { mailbox = hookMailbox(messages, hookDeadline - Date.now()) } catch (error) {
       setupError = error instanceof Error && error.message ? error.message : 'MAILBOX_FAILED'
     }
@@ -278,30 +336,6 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
         }
       }
     } else if (agent === 'codex' && event === 'Stop') {
-      // A step end (#319). First the reply: its first line acknowledges a message an earlier Stop handed over. It is read at
-      // every Stop, one that hands nothing over too, and only its code is kept, never the rest of the reply. A claim is spent
-      // at the first Stop after its hand-over, matched or not; only an acknowledgement the board did not take is kept, as matched.
-      const owner = hash(`${agent}:${session}`)
-      const files = ackClaimsFiles(root, messages, owner, 'codex-acks')
-      const claims = readAckClaims(files, readLocal)
-      if (claims.length > 0) {
-        const reply = raw.last_assistant_message
-        const first = typeof reply === 'string' ? reply.split(/\r?\n/).find(line => line.trim() !== '')?.trim() : undefined
-        const kept: AckClaim[] = []
-        let isAckFailed = false
-        for (const claim of claims) {
-          if (claim.matched !== true && !(first !== undefined && (first === `ACK ${claim.nonce}` || first.startsWith(`ACK ${claim.nonce} `)))) continue
-          try {
-            if (mailbox === undefined) throw new Error(setupError ?? 'MAILBOX_FAILED')
-            await mailbox.ack(agent, session, claim.id, claim.nonce, `ACK ${claim.nonce}`, Date.now())
-          } catch { kept.push({ id: claim.id, nonce: claim.nonce, matched: true }); isAckFailed = true }
-        }
-        if (isAckFailed) {
-          if (mailbox?.hasDeferred) process.stderr.write(`${s.localAgentMailboxDeferred}\n`)
-          else process.stderr.write(`${s.localAgentMailboxFailed(mailbox?.error ?? setupError ?? 'MAILBOX_FAILED')}\n`)
-        }
-        if (!saveAckClaims(files, kept, atomic, checkDeadline)) process.stderr.write(`${s.localAgentMailboxFailed('ACK_CLAIM_UNSAVED')}\n`)
-      }
       // Then one message, only at a Stop no hook has continued yet and with the time to take, print and accept it. This runs
       // after the progress write, as a turn start does (#319, question 1): a hook stopped before it claims nothing.
       if (!isStepEnd(agent, event, raw) || hookDeadline - Date.now() < STEP_END_MIN_MS || mailbox === undefined) return false
@@ -310,6 +344,7 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
       // Only Codex in a terminal is shown to continue a turn this way; anywhere else (the desktop app, an editor, the
       // background service, or no transcript to tell) takes nothing, even a message that names no surface.
       const turnId = raw.turn_id
+      const owner = hash(`${agent}:${session}`)
       const started = hookStarted ?? Date.now()
       const waited = isAppQuestionWritten && workerAccepts && isHostTurn(turnId) && report?.askedRevision !== undefined
         ? await waitForCodexAnswer(messages, { session, hostTurn: turnId, started, questionToken: `${hash(`${owner}:asked`)}:${report.askedRevision}` }, Math.min(started + CODEX_APP_WAIT_MS, hookDeadline - 2000)) : null
@@ -331,7 +366,7 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
       // A handed-over message holds nothing until its ACK, as every hook's (#319, question 2).
       let isSaved = false
       if (/^[0-9a-f]{6}$/.test(message.nonce)) {
-        try { isSaved = saveAckClaims(files, [...readAckClaims(files, readLocal).filter(one => one.id !== message.id), { id: message.id, nonce: message.nonce, ...(waited && isHostTurn(turnId) ? { turn: turnId } : {}) }].slice(-ACK_CLAIMS_KEEP), atomic, checkDeadline) } catch {}
+        try { isSaved = saveAckClaims(codexAckFiles, [...readAckClaims(codexAckFiles, readLocal).filter(one => one.id !== message.id), { id: message.id, nonce: message.nonce, ...(waited && isHostTurn(turnId) ? { turn: turnId } : {}) }].slice(-ACK_CLAIMS_KEEP), atomic, checkDeadline) } catch {}
       }
       if (!isSaved) process.stderr.write(`${s.localAgentMailboxFailed('ACK_CLAIM_UNSAVED')}\n`)
       try { await acceptHandOver(mailbox, workerAccepts, agent, session, message) } catch {}

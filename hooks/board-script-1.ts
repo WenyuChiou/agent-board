@@ -7147,7 +7147,7 @@ export const LINES = [
 "    const at = questionTime(ask.askedAt ?? parseUpdated(ask.updated) ?? ask.at, ask.firstObserved);",
 "    const isWait = ask.kind === \"wait\";",
 "    const isForReview = ask.isClosed === true || isEarlierQuestion(at, now);",
-"    const isAnswerableEarlier = !isWait && !isForReview && (ask.mayBeClosed === true || ask.isUnsure === true);",
+"    const isAnswerableEarlier = !isWait && !isForReview && (ask.isAnswerableEarlier === true || ask.mayBeClosed === true || ask.isUnsure === true);",
 "    const isOlder = !isWait && (isForReview || isAnswerableEarlier);",
 "    const item = {",
 "      ...tag(ownerOf(ask), ask.project, ask.dir, at),",
