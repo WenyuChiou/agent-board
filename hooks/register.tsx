@@ -1257,12 +1257,12 @@ const lookAtStore = async ($: EngineInterface, path: string): Promise<void> => {
 // The last answer is kept for the same view and the same text: the view cache hands back one view for the same
 // inputs, so a redraw parses nothing again.
 let queuedLast: { view: View; text: string | null; lang: string; shown: View } | null = null
-const withQueued = async ($: EngineInterface, view: View, s: Strings): Promise<View> => {
+const withQueued = async ($: EngineInterface, view: View, s: Strings, turns: readonly PendingTurn[]): Promise<View> => {
   const text = await read($, queuedStore)
   if (queuedLast !== null && queuedLast.view === view && queuedLast.text === text && queuedLast.lang === s.lang) return queuedLast.shown
   let shown = view
-  try { shown = withQueuedAnswers(view, await pendingTurns($), s, text === null ? undefined : queuedMessagingOf(text, view.now)) } catch {
-    shown = withQueuedAnswers(view, [], s, undefined)
+  try { shown = withQueuedAnswers(view, turns, s, text === null ? undefined : queuedMessagingOf(text, view.now)) } catch {
+    shown = withQueuedAnswers(view, turns, s, undefined)
   }
   queuedLast = { view, text, lang: s.lang, shown }
   return shown
@@ -1767,6 +1767,7 @@ const refreshStatus = async ($: EngineInterface): Promise<void> => {
   }
   const s = await wordsOf($)
   const snap = await read($, snapshot)
+  const turns = isPaneOpen ? [] : await pendingTurns($)
   let text = isPaneOpen
     ? undefined
     : statusLine(
@@ -1782,11 +1783,11 @@ const refreshStatus = async ($: EngineInterface): Promise<void> => {
           await read($, firstSeen),
           await read($, questionLedger),
           await questionProofsFor($, await progressPath($)),
-          await pendingTurns($),
+          turns,
           cutOffScopes(snap.projects, snap.cutSpans ?? []),
           new Set(await read($, goneSessions)),
           true,
-        ), s),
+        ), s, turns),
         s,
       )
   if (!isPaneOpen) {
@@ -5088,7 +5089,8 @@ export const register: Register = (on, options) => {
       const latest = await read($, snapshot)
       const currentAt = (await read($, now)) || (await $.clock.now())
       const seen = await read($, firstSeen)
-      const built = await withQueued($, boardView(latest.projects, await read($, here), await read($, mine), currentAt, await read($, today), await read($, doneSeen), s, await read($, hiddenAsks), seen, await read($, questionLedger), await questionProofsFor($, latest.path || (await progressPath($))), await pendingTurns($), cutOffScopes(latest.projects, latest.cutSpans ?? []), new Set(await read($, goneSessions)), true), s)
+      const turns = await pendingTurns($)
+      const built = await withQueued($, boardView(latest.projects, await read($, here), await read($, mine), currentAt, await read($, today), await read($, doneSeen), s, await read($, hiddenAsks), seen, await read($, questionLedger), await questionProofsFor($, latest.path || (await progressPath($))), turns, cutOffScopes(latest.projects, latest.cutSpans ?? []), new Set(await read($, goneSessions)), true), s, turns)
       return { ...built, ...warningOf(latest, s, seen, currentAt) }
     }
     const view = await paneView()

@@ -384,6 +384,7 @@ export const boardText = (view: View, pending: readonly PendingTurn[], s: String
   const shelves = boardShelves(view, pending, s, o.messaging)
   const asks = asksOf(shelves.current, s, project => project, agent => agentLabel(agent, s))
   const otherShelves = [
+    { title: s.boardQueuedCount(shelves.handled.length), items: shelves.handled },
     { title: s.groupOlderCount(shelves.earlier.length), items: shelves.earlier },
     { title: s.groupWaitOthersCount(shelves.waitingOthers.length), items: shelves.waitingOthers },
   ]
@@ -481,6 +482,7 @@ export const boardText = (view: View, pending: readonly PendingTurn[], s: String
       lines.push(`  ${cut(when ? `${head} · ${when}` : head, o.width - 4)}`, `    ${cut(item.text, o.width - 6)}`)
       const message = item.source === undefined ? null : messageLine(view, { ...item.source, nativeSession: undefined }, s, o)
       if (message !== null) lines.push(message)
+      if (item.mayBeClosed === true) lines.push(`    ${c('quiet', cut(s.windowMayBeClosed, o.width - 6))}`)
     }
   }
   // Questions marked answered in a pane are left out, and counted so they are not lost.
@@ -705,7 +707,7 @@ export type BoardItem = (
   | { type: 'ask'; key: string; ask: WaitingItem }
   | { type: 'row'; key: string; row: TaskRow }
   | { type: 'turn'; key: string; turn: PendingTurn }
-) & { shelf?: 'earlier' | 'waitingOthers'; isReviewOnly?: true }
+) & { shelf?: 'earlier' | 'waitingOthers' | 'handled'; isReviewOnly?: true }
 
 // `key` is the chosen line's, so the choice stays on it when lines above it come or go. `seen`
 // holds each line's fingerprint as the last draw showed it (null before the first draw).
@@ -806,16 +808,20 @@ const boardShelves = (view: View, pending: readonly PendingTurn[], s: Strings, m
     const item = byKey.get(ref.sourceKey ?? ref.key.replace(/^stuck:/, ''))
     return item === undefined ? [] : [{ ...item, shelf, ...(shelf === 'earlier' && ref.isAnswerableEarlier !== true ? { isReviewOnly: true as const } : {}) }]
   })
-  const current = cards(needs.cards)
+  const handledKeys = new Set(needs.handled)
+  const current = cards(needs.cards.filter(ref => !handledKeys.has(ref.key)))
+  const handled = cards(needs.cards.filter(ref => handledKeys.has(ref.key)), 'handled')
   const earlier = cards(needs.older, 'earlier')
   const waitingOthers = cards(needs.waitingOthers, 'waitingOthers')
   const currentKeys = new Set(current.map(item => item.key))
-  const rest = raw.filter(item => !currentKeys.has(item.key) && (item.type === 'row' || item.type === 'turn' && !item.turn.isQuestion))
-  return { current, earlier, waitingOthers, rest, currentKeys }
+  const listedKeys = new Set([...current, ...handled].map(item => item.key))
+  const rest = raw.filter(item => !listedKeys.has(item.key) && (item.type === 'row' || item.type === 'turn' && !item.turn.isQuestion))
+  return { current, handled, earlier, waitingOthers, rest, currentKeys }
 }
 
-const watchItems = ({ current, earlier, waitingOthers, rest }: ReturnType<typeof boardShelves>, state: BoardState): BoardItem[] => {
-  return [...current, ...(state.isOlderOpen ? [...earlier, ...waitingOthers] : []), ...rest]
+const watchItems = ({ current, handled, earlier, waitingOthers, rest }: ReturnType<typeof boardShelves>, state: BoardState): BoardItem[] => {
+  const receipts = state.isOlderOpen || state.isIdleOpen ? handled : handled.slice(0, BOARD_WAITING_SHOWN)
+  return [...current, ...receipts, ...(state.isOlderOpen ? [...earlier, ...waitingOthers] : []), ...rest]
 }
 
 export const boardWatchItems = (view: View, pending: readonly PendingTurn[], state: BoardState, s: Strings, messaging?: QueuedMessaging, routes?: BoardOptions['routes']): BoardItem[] =>
@@ -1199,7 +1205,7 @@ export const boardLayout = (view: View, pending: readonly PendingTurn[], state: 
       // A question has its own line under Waiting on you, so its row stays with its project.
       const isStuck = needs?.kind === 'stuck'
       const head =
-        item.shelf === 'earlier' ? `● ${s.sectionOlderQuestions}` : item.shelf === 'waitingOthers' ? `● ${s.groupWaitOthersCount(shelves.waitingOthers.length)}` : shelves.currentKeys.has(item.key) ? `● ${s.pgNeeds}` : item.type === 'row' ? (isWorking || compactMode !== 'none' ? `▸ ${s.sectionActive}` : item.row.project) : `◐ ${s.boardInbox}`
+        item.shelf === 'handled' ? s.boardQueuedCount(shelves.handled.length) : item.shelf === 'earlier' ? `● ${s.sectionOlderQuestions}` : item.shelf === 'waitingOthers' ? `● ${s.groupWaitOthersCount(shelves.waitingOthers.length)}` : shelves.currentKeys.has(item.key) ? `● ${isStuck ? s.pgNeeds : s.sectionWaiting}` : item.type === 'row' ? (isWorking || compactMode !== 'none' ? `▸ ${s.sectionActive}` : item.row.project) : `◐ ${s.boardInbox}`
       const headKey = item.type === 'row' && !isWorking && !isStuck && compactMode === 'none' ? `project:${head}` : head
       if (headKey !== section) {
         if (section !== '' && compactMode === 'none') lines.push('')
@@ -1221,7 +1227,7 @@ export const boardLayout = (view: View, pending: readonly PendingTurn[], state: 
           if (ask.mayBeClosed === true) lines.push(`    ${c('quiet', cut(s.windowMayBeClosed, o.width - 6))}`)
         }
         if (isOpen || isHere) {
-          if (item.isReviewOnly === true || ask.canHide === false) lines.push(`    ${c('quiet', cut(s.questionReviewOnly, o.width - 6))}`)
+          if (ask.canHide === false || item.isReviewOnly === true && ask.isKept !== true) lines.push(`    ${c('quiet', cut(s.questionReviewOnly, o.width - 6))}`)
           if (ask.note) lines.push(`    ${cut(ask.note, o.width - 6)}`)
           // Answered in the agent's own window: its options are listed as plain text, with no key that sends or copies one.
           if (ask.native !== undefined) {
@@ -1289,7 +1295,7 @@ export const boardLayout = (view: View, pending: readonly PendingTurn[], state: 
     }
     items.forEach((item, index) => {
       if (item.type === 'row' && recentRowKeys.has(item.row.key)) return
-      if ((shelves.currentKeys.has(item.key) || item.type === 'row') && !shownKeys.has(item.key)) return
+      if (item.shelf !== 'handled' && (shelves.currentKeys.has(item.key) || item.type === 'row') && !shownKeys.has(item.key)) return
       const from = lines.length
       drawItem(item, index)
       if (index === at) focus = [from, lines.length - 1]

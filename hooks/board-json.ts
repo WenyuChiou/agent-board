@@ -340,7 +340,7 @@ export const boardDocument = (
       ...(mine === undefined ? {} : messageOf(mine.agent, mine.nativeSession, mine.at)),
     }
   }
-  const needsRefs = page.needs.cards
+  const needsRefs = group === undefined ? page.needs.cards.filter(ref => ref.kind === 'question') : page.needs.cards
   // An answer queued for the session's next turn is handled for the person, as on the page: it is listed under
   // `queued`, not under `needs`, and `counts.needs` leaves it out (#1296).
   const handled = new Set(page.needs.handled)

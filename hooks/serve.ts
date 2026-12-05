@@ -668,7 +668,8 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
       const label = ask.step === null ? undefined : clipped(ask.text, LABEL_ROOM)
       const { heldBy } = holderOf(ask)
       const openInSession = heldBy === undefined ? 0 : openQuestions(view.waiting, heldBy)
-      held.set(item.key, sending.has(cardSendKey(item.key)) || holdsAnswer(messaging?.messages ?? [], heldBy, ask.questionId, openInSession))
+      const isHanded = ask.questionId !== undefined && isAnswerHanded(messaging?.messages ?? [], ask.questionId)
+      held.set(item.key, isHanded || sending.has(cardSendKey(item.key)) || holdsAnswer(messaging?.messages ?? [], heldBy, ask.questionId, openInSession))
       if (answerFailed(messaging?.messages ?? [], heldBy, ask.questionId, openInSession, isMessageSurfaceLost)) failed.add(item.key)
       const liveSurface = found?.surface ?? (isManual ? undefined : surfaceOf(ask.agent, ask.nativeSession, ask.target))
       asks.push({
@@ -4166,9 +4167,9 @@ const PAGE_SCRIPT = String.raw`
     // A handed-over answer leaves the count of waiting questions, and its receipt stays in the fold (#1137).
     if (pg.nodes.olderToggle) {
       var waitingOlder = count.older - olderAnswered;
-      setText(pg.nodes.olderToggle, pg.earlierExtras ? w('groupOlderCount', count.older + pg.earlierExtras) : !olderAnswered ? w('groupOlderCount', waitingOlder) : waitingOlder ? plural('pgOlder', waitingOlder) : plural('pgOlderAnswered', olderAnswered));
+      setText(pg.nodes.olderToggle, !olderAnswered ? w('groupOlderCount', waitingOlder) : waitingOlder ? plural('pgOlder', count.older - olderAnswered) : plural('pgOlderAnswered', olderAnswered));
     }
-    reveal(pg.nodes.olderBlock, count.older > 0 || pg.earlierExtras > 0);
+    reveal(pg.nodes.olderBlock, count.older > 0);
     if (pg.nodes.waitingOthersToggle) setText(pg.nodes.waitingOthersToggle, w('groupWaitOthersCount', count.waitingOthers));
     reveal(pg.nodes.waitingOthersBlock, count.waitingOthers > 0);
     Object.keys(pg.nodes.counts).forEach(function (name) { setText(pg.nodes.counts[name], name === 'done' ? w('pgDoneWeek', count.done) : count[name]); });
@@ -4636,13 +4637,20 @@ const PAGE_SCRIPT = String.raw`
     pg.cardList = list;
     pg.cardNodes = {};
     var more = capButton('needs:all', true);
-    listGroup(list, settle('cards', view.needs.cards), 'cards', cardItem, {
+    var current = view.needs.cards.filter(function (ref) { return !isSent(ref); });
+    listGroup(list, settle('cards', current), 'cards', cardItem, {
       sec: 'needs', foldKey: 'needs:all', more: more, moreWord: 'groupMore', limit: Math.max(0, ${NEEDS_SHOWN} - pg.approvalCount), extra: Math.max(0, pg.approvalCount - ${NEEDS_SHOWN}),
     });
     pg.nodes.needsText = el('p', '');
     pg.nodes.needsSub = el('p', 'sub');
     pg.nodes.needsEmpty = fx(add(el('div', 'empty'), pg.nodes.needsText, pg.nodes.needsSub));
     add(sheet, list, more, pg.nodes.needsEmpty);
+    var handled = view.needs.cards.filter(isSent);
+    if (handled.length) {
+      var receipts = el('ul', 'cards');
+      listGroup(receipts, handled, 'cards', cardItem, { sec: 'needs' });
+      add(sheet, receipts);
+    }
     var foot = el('div', 'sheet-foot');
     var soloWaitKeys = Object.create(null);
     var waitOpenRows = [];
@@ -4672,10 +4680,7 @@ const PAGE_SCRIPT = String.raw`
         }
       }
     });
-    var hidden = hiddenShelf(pg.model);
-    var inWindow = latestApprovals && (latestApprovals.cards || []).filter(function (card) { return card.state === 'window'; });
-    pg.earlierExtras = (pg.model.hidden || []).length + (inWindow ? inWindow.length : 0);
-    add(foot, cardShelf(view.needs.older, 'older', true, pg.earlierExtras ? add(el('div'), hidden, inWindow && inWindow.length ? approvalSection({ cards: inWindow }, true) : null) : null));
+    add(foot, cardShelf(view.needs.older, 'older', true));
     add(sheet, foot);
     add(wrap, add(el('div', 'sec-head'), needsTitle, total, onWay), sheet);
     return wrap;
@@ -4915,7 +4920,7 @@ const PAGE_SCRIPT = String.raw`
     var showNote = Boolean(approvals.note && (approvals.isLockdown || !approvals.isOff));
     if (!hasCards && !approvals.refusal && !showNote) return null;
     var wrap = el('section', 'needs-wrap approvals');
-    wrap.setAttribute('data-sec', 'needs');
+    wrap.setAttribute('data-sec', isEarlier ? 'others' : 'needs');
     add(wrap, approvalHeading(approvals));
     // Approvals turned off on key-replay lockdown: said once above any waiting cards or hook refusal.
     if (showNote) add(wrap, el('p', 't-alert', approvals.note));
@@ -5113,6 +5118,10 @@ const PAGE_SCRIPT = String.raw`
       }
       var done = shelf('done', w('pgDone'), finished, 'done', finished.length ? doneExtra() : null);
       if (done) parts.push(sectionBlock(done, 'done'));
+      var hidden = hiddenShelf(model);
+      if (hidden) parts.push(hidden);
+      var inWindow = approvalSection(latestApprovals && latestApprovals.cards ? { cards: latestApprovals.cards } : null, true);
+      if (inWindow) parts.push(inWindow);
       pg.rowKeys = workingKeys;
       pg.doneKeys = nextDone;
     }

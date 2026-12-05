@@ -83,10 +83,11 @@ export const withQueuedAnswers = (view: View, pending: readonly PendingTurn[], s
     return ask === undefined ? [] : ref.isAnswerableEarlier === true ? [ask] : [{ ...ask, ageStage: 'older' as const }]
   })
   const waitingOthers = page.needs.waitingOthers.flatMap(ref => asks.get(ref.key) ?? [])
-  const top = waiting[0]
+  const handledQuestions = page.needs.cards.filter(ref => handled.has(ref.key)).flatMap(ref => asks.get(ref.key)?.key ?? [])
+  const top = waiting.find(item => !handledQuestions.includes(item.key))
   const focus = view.focus?.type === 'ask' || view.focus === null || top?.isApproval === true
     ? (top === undefined ? null : { type: 'ask' as const, item: top })
     : view.focus
   const queued = [...handled].filter(key => asks.has(key)).length
-  return { ...view, focus, waiting, waitingOthers, reminder: [], older, overview: { ...view.overview, waiting: waiting.length - queued, ...(queued > 0 ? { queued } : {}) } }
+  return { ...view, focus, waiting, waitingOthers, ...(handledQuestions.length > 0 ? { handledQuestions } : {}), reminder: [], older, overview: { ...view.overview, waiting: waiting.length - queued, ...(queued > 0 ? { queued } : {}) } }
 }

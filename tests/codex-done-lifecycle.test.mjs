@@ -592,14 +592,14 @@ test('an open question on a folded twin appears once under Needs you and clears 
   const forwardDoc = boardDocument(forwardView, [], [], s, '', false, now, group)
   assert.equal(forwardDoc.needs.length, 1)
 
-  // Real ledger aging moves the carried-over ask to reminder (> 3 days) without losing its id.
+  // The four-day carried ask stays current and keeps its ID.
   const agedObserved = observeQuestions(emptyQuestions(), parseProgress(loserAskingProgress), null, [], now - 4 * 86_400_000, true, 'writer:1').ledger
   const agedRecL = agedObserved.records.find(r => r.source?.session === localId)
   assert.ok(agedRecL)
   const agedView = buildView(parseProgress(loserAskingProgress), [], null, now, 0, {}, s, [], {}, agedObserved)
-  assert.equal(agedView.reminder?.length, 1)
-  assert.equal(agedView.reminder?.[0]?.questionId, agedRecL.id)
-  assert.equal(agedView.reminder?.[0]?.ageStage, 'reminder')
+  assert.equal(agedView.waiting.length, 1)
+  assert.equal(agedView.waiting[0]?.questionId, agedRecL.id)
+  assert.equal(agedView.waiting[0]?.ageStage, 'pending')
 
   // Duplicate identical [?] on both twins is still asked only once.
   const bothAskingProgress = loserAskingProgress.replace(

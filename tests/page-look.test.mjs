@@ -788,28 +788,28 @@ test('parseProgress -> buildView -> serveModel orders cards by updated= age, put
   ledger = observeQuestions(ledger, olderOnly, null, [], now - 10 * day).ledger
   ledger = observeQuestions(ledger, projects, null, [], now).ledger
 
-  // With staleMs covering the 30-day block, observedTime flows updated= into ask.at so it ranks before the 5-min AI card and manual step.
+  // Keep the 30-day block live so the five-day rule alone moves its question.
   const view = buildView(projects, ['alpha-repo'], null, now, 0, {}, s, [], {}, ledger, undefined, [], new Set(), undefined, 60 * day)
   const model = serveModel(view, [], s, new Set(), false, undefined, false, group)
   const askText = ref => model.asks.find(one => one.key === ref.key)?.text
 
   assert.deepEqual(
     model.view.needs.cards.map(askText),
-    ['Thirty-day-old AI question?', 'Newer AI question?', 'Manual checklist question?'],
-    '30-day updated= AI card precedes 5-min AI card, and AI questions precede hand-kept manual steps',
+    ['Newer AI question?', 'Four-day-old reminder question?', 'Manual checklist question?'],
+    'current AI questions are newest first, ahead of the hand-kept step',
   )
   assert.equal(model.view.needs.olderLabel, 'Earlier 2')
   assert.deepEqual(
     model.view.needs.older.map(ref => [...model.reminder, ...model.older].find(one => one.key === (ref.sourceKey ?? ref.key))?.text),
-    ['Ten-day-old stopped question?', 'Four-day-old reminder question?'],
-    'both >7d stopped/older and 3-7d reminder questions flow into model.view.needs.older',
+    ['Thirty-day-old AI question?', 'Ten-day-old stopped question?'],
+    'both questions past five days flow into model.view.needs.older',
   )
 
   const dom = await pageDom(servePage(s, 'n'), model)
   const walk = node => [node, ...(node.childNodes ?? []).flatMap(walk)]
   const activeCardsList = walk(dom.node('needs')).find(node => node.tag === 'ul' && String(node.className ?? '').split(' ').includes('cards'))
   const cardQuestions = walk(activeCardsList).filter(node => String(node.className ?? '').split(' ').includes('q')).map(node => node.textContent)
-  assert.deepEqual(cardQuestions, ['Thirty-day-old AI question?', 'Newer AI question?', 'Manual checklist question?'])
+  assert.deepEqual(cardQuestions, ['Newer AI question?', 'Four-day-old reminder question?', 'Manual checklist question?'])
   const olderToggle = walk(dom.node('needs')).find(node => node.tag === 'button' && node.textContent === s.groupOlderCount(2))
   assert.ok(olderToggle, 'Earlier 2 opens the older questions')
   const olderFold = olderToggle.parentNode.parentNode.childNodes.find(node => String(node.className ?? '').split(' ').includes('fold'))
@@ -817,7 +817,7 @@ test('parseProgress -> buildView -> serveModel orders cards by updated= age, put
   olderToggle.click()
   assert.equal(olderFold.inert, false)
   assert.ok(olderFold.visibleText.includes('Ten-day-old stopped question?'))
-  assert.ok(olderFold.visibleText.includes('Four-day-old reminder question?'))
+  assert.ok(olderFold.visibleText.includes('Thirty-day-old AI question?'))
 })
 
 test('Redesign 2 pale washi & Yamabuki palette tokens keep terminal LIGHT/DARK untouched', async () => {
@@ -1388,10 +1388,10 @@ const control = (node, text) => nodesUnder(node).find(child => child.tag === 'bu
 test('需要你 draws 7 then +N', async () => {
   const { dom } = await quietBoard('zh-TW', { questions: 9, working: 6 })
   const board = dom.node('board')
-  assert.equal(byClass(dom.node('needs'), 'card').length, 7)
-  control(dom.node('needs'), '+2').click()
+  assert.equal(byClass(dom.node('needs'), 'card').length, 5)
+  control(dom.node('needs'), STRINGS['zh-TW'].groupMore(4)).click()
   assert.equal(byClass(dom.node('needs'), 'card').length, 9)
-  assert.equal(control(dom.node('needs'), '+2'), undefined)
+  assert.equal(control(dom.node('needs'), STRINGS['zh-TW'].groupMore(4)), undefined)
   dom.node('view-working').click()
   assert.equal(byClass(board, 'row').length, 5)
   control(board, '+1').click()

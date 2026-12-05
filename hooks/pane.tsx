@@ -620,7 +620,7 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
         </Box>
       )
     }
-    const more = view.waiting.length - (it.type === 'ask' ? 1 : 0)
+    const more = view.overview.waiting - (it.type === 'ask' ? 1 : 0)
 
     return (
       <Box flexDirection="column" marginTop={1}>
@@ -629,9 +629,9 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
           <Box flexDirection="column">
             <Box flexDirection="row">
               {chip(it.item)}
-              <Text bold wrap="wrap">
-                {it.item.text}
-              </Text>
+              <Button key={`ask::${it.item.key}`} plain onPress={buttonPress(`ask::${it.item.key}`, () => actions.toggle(it.item.key), true)}>
+                <Text bold wrap="wrap">{it.item.text}</Text>
+              </Button>
             </Box>
             {messageLine(it.item)}
             {askDetail(it.item)}
@@ -702,21 +702,27 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
 
   // A waiting step folded to a line; opened, the same detail the focus shows. Folded, a failed
   // fold says why beside its line, since there is no open card to hold it.
-  const waitingRow = (item: WaitingItem) => (
-    <Box flexDirection="column" marginTop={1}>
-      <Box flexDirection="row">
-        {chip(item)}
-        <Button key={`ask::${item.key}`} plain onPress={buttonPress(`ask::${item.key}`, () => actions.toggle(item.key), true)}>
-          {item.text}
-        </Button>
-        {spacer()}
-        <Text color={palette.muted} wrap="truncate-end">{` ${item.project}`}</Text>
+  const isMainWait = (item: WaitingItem): boolean =>
+    item.where === 'manual' && item.step !== null || view.focus === null && view.waitingOthers?.[0]?.key === item.key
+  const waitingRow = (item: WaitingItem) => {
+    const isMain = view.waitingOthers?.includes(item) === true && isMainWait(item)
+    const isCardOpen = isMain || model.expanded === item.key
+    return (
+      <Box flexDirection="column" marginTop={1}>
+        <Box flexDirection="row">
+          {chip(item)}
+          <Button key={`ask::${item.key}`} plain onPress={buttonPress(`ask::${item.key}`, () => actions.toggle(item.key), true)}>
+            {isMain ? <Text>{item.text}</Text> : item.text}
+          </Button>
+          {spacer()}
+          <Text color={palette.muted} wrap="truncate-end">{` ${item.project}`}</Text>
+        </Box>
+        {messageLine(item, 2)}
+        {!isCardOpen && cardResult(item.key)}
+        {isCardOpen && <Box paddingLeft={2}>{askDetail(item)}</Box>}
       </Box>
-      {messageLine(item, 2)}
-      {model.expanded !== item.key && cardResult(item.key)}
-      {model.expanded === item.key && <Box paddingLeft={2}>{askDetail(item)}</Box>}
-    </Box>
-  )
+    )
+  }
 
   // A question marked answered, muted, with the way to list it again.
   const hiddenRow = (item: WaitingItem) => (
@@ -834,9 +840,10 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
   const recentCount = view.recent.length + extraDone.length
   const hasBulkArchivableRecent = view.recent.some(item => !unconfirmedDoneByKey.has(item.key))
   const focusedAsk = view.focus?.type === 'ask' ? view.focus.item.key : undefined
-  const additionalWaiting = view.waiting.filter(item => item.key !== focusedAsk)
+  const handled = new Set(view.handledQuestions ?? [])
+  const additionalWaiting = view.waiting.filter(item => item.key !== focusedAsk && !handled.has(item.key))
   const waitingLimit = PANE_WAITING_SHOWN - Number(focusedAsk !== undefined)
-  const earlierCount = (view.older?.length ?? 0) + view.hidden.length
+  const earlierCount = view.older?.length ?? 0
 
   const isEmpty =
     view.current === null &&
@@ -865,7 +872,7 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
   if (isCompactLarge) {
     const { waiting, active, due, today, queued = 0 } = view.overview
     const top = view.focus
-    const more = Math.max(0, view.waiting.length - (top?.type === 'ask' ? 1 : 0))
+    const more = Math.max(0, view.overview.waiting - (top?.type === 'ask' ? 1 : 0))
     const othersLabel = view.current === null ? s.sectionActive : s.sectionOther
     const alerts = [
       view.warning,
@@ -905,6 +912,11 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
       earlierCount > 0 ? (
         <Button key="section::older" plain onPress={buttonPress('section::older', () => actions.toggleSection('older'), true)}>
           {`▸ ${s.groupOlderCount(earlierCount)}`}
+        </Button>
+      ) : null,
+      view.hidden.length > 0 ? (
+        <Button key="section::hidden" plain onPress={buttonPress('section::hidden', () => actions.toggleSection('hidden'), true)}>
+          {`▸ ${s.hiddenCount(view.hidden.length)}`}
         </Button>
       ) : null,
     ]
@@ -1020,7 +1032,7 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
       {card()}
       {view.current === null && view.pr !== null && <Box marginTop={1}>{prLine(view.pr)}</Box>}
 
-      {additionalWaiting.length > 0 && fold('waiting', s.sectionWaiting, view.waiting.length, 'warn', '')}
+      {view.overview.waiting > 0 && fold('waiting', s.sectionWaiting, view.overview.waiting, 'warn', '')}
       {isOpen('waiting') && (isOpen('waitingAll') ? additionalWaiting : additionalWaiting.slice(0, waitingLimit)).map(waitingRow)}
       {isOpen('waiting') && !isOpen('waitingAll') && additionalWaiting.length > waitingLimit && (
         <Box flexDirection="column" paddingLeft={1}>
@@ -1030,11 +1042,15 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
           {cardResult('section::waitingAll')}
         </Box>
       )}
+      {handled.size > 0 && <Box flexDirection="column">
+        {muted(s.boardQueuedCount(handled.size))}
+        {view.waiting.filter(item => handled.has(item.key)).map(waitingRow)}
+      </Box>}
       {(view.waitingOthers?.length ?? 0) > 0 && <Box flexDirection="column">
         <Button key="section::waitingOthers" plain onPress={buttonPress('section::waitingOthers', () => actions.toggleSection('waitingOthers'), true)}>
           {s.groupWaitOthersCount(view.waitingOthers!.length)}
         </Button>
-        {isOpen('waitingOthers') && view.waitingOthers?.map(waitingRow)}
+        {view.waitingOthers?.filter(item => isOpen('waitingOthers') || isMainWait(item)).map(waitingRow)}
       </Box>}
       {(view.stoppedAsking ?? 0) > 0 && <Box flexDirection="column">
         <Button key="section::stoppedAsking" plain onPress={buttonPress('section::stoppedAsking', () => actions.toggleSection('older'), true)}>
@@ -1059,7 +1075,7 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
           {muted(model.resolveResult?.text ?? '')}
         </Box>
       )}
-      {isOpen('older') && view.hidden.length > 0 && (
+      {view.hidden.length > 0 && (
         <Box flexDirection="column" marginTop={1}>
           <Button key="section::hidden" plain onPress={buttonPress('section::hidden', () => actions.toggleSection('hidden'), true)}>
             {`${isOpen('hidden') ? '▾' : '▸'} ${s.hiddenCount(view.hidden.length)}`}
@@ -1067,7 +1083,7 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
           {cardResult('section::hidden')}
         </Box>
       )}
-      {isOpen('older') && isOpen('hidden') && view.hidden.map(hiddenRow)}
+      {isOpen('hidden') && view.hidden.map(hiddenRow)}
       {view.idle.length > 0 && (
         <Box flexDirection="column" marginTop={1}>
           <Button key="section::idle" plain onPress={buttonPress('section::idle', () => actions.toggleSection('idle'), true)}>

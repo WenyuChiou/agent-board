@@ -270,6 +270,7 @@ export type Overview = { waiting: number; active: number; due: number; today: nu
 
 export type View = {
   waitingOthers?: WaitingItem[]
+  handledQuestions?: string[]
   now: number
   warning?: string
   // The finished hand-kept tasks Clean up can archive (#464).
@@ -1267,6 +1268,7 @@ export const buildView = (
           ...parts,
           when,
           ...(lastActive === undefined ? {} : { at: lastActive }),
+          ...(updated > 0 && updated <= now ? {} : { askedAt: 0 }),
           dir: effectiveDir,
           ...(taskSteps !== undefined && taskSteps.length > 0 ? { steps: taskSteps } : {}),
           ...askOf(parts.text, parts.note, step.options === undefined ? { guessed: guessedFor(bound.keys[slotAt(index)]), producer: step.questionToken ?? '' } : { options: optionsGiven(validOptions(step.options)) }),
@@ -1620,7 +1622,7 @@ export const buildView = (
   const seenAs = (item: WaitingItem) => ({ at: firstSeen(item), rank: rankOf.get(item.questionId ?? '') ?? -1, scope: recordScopeOf(item) })
   const aged = (item: WaitingItem): WaitingItem => {
     const record = recordOf.get(item.questionId ?? '')
-    const at = questionTime(item.askedAt !== undefined && item.askedAt <= now ? item.askedAt : undefined, record === undefined ? questionTime(item.at) : askedAt(record))
+    const at = record === undefined ? questionTime(item.askedAt ?? item.at) : questionTime(item.askedAt !== undefined && item.askedAt <= now ? item.askedAt : undefined, askedAt(record))
     const age = questionAge(at, now)
     // Waiting on others has its own shelf in the shared board model.
     return { ...item, askedAt: at, ageStage: item.kind === 'wait' ? 'pending' : age.stage, when: age.age === null ? s.questionAgeUnknown : relativeTime(at, now, s), ...(item.at === undefined && record !== undefined ? { at: record.firstObserved } : {}), dir: item.dir ?? recordFolder(record) ?? null }
@@ -1710,7 +1712,7 @@ export const buildView = (
         olderIds.add(id)
       }
       const at = record === undefined ? questionTime(question.at, updated) : askedAt(record)
-      onRows.push({ ...question, dir: question.dir ?? recordFolder(record), key: `older::${question.key}`, ageStage: 'older', askedAt: at, when: questionAge(at, now).age === null ? s.questionAgeUnknown : relativeTime(at, now, s) })
+      onRows.push({ ...question, dir: question.dir ?? recordFolder(record), key: `older::${question.key}`, ageStage: 'older', askedAt: at, when: record?.firstObserved ? relativeTime(at, now, s) : s.questionAgeUnknown })
     }
   }
   // The same question asked in several blocks or captures is one card (#463): the newest copy that
