@@ -11,7 +11,23 @@ import { isNewer, setupAgents } from '../scripts/setup-discovery.mjs'
 
 const pkg = fileURLToPath(new URL('..', import.meta.url))
 const { name, version: v } = JSON.parse(readFileSync(join(pkg, 'package.json'), 'utf8'))
+const boardValueViews = new Set(['--port', '--idle-minutes', '--lang', '--theme'])
+const commands = new Set(['setup', 'remove', 'doctor', 'stop', 'help'])
 const args = process.argv.slice(2)
+// Dispatch needs the command first, even when the caller put options before it.
+for (let i = 0; i < args.length; i++) {
+  const word = args[i]
+  if (word === '--') break
+  if (!word.startsWith('-')) {
+    if (i > 0 && commands.has(word)) args.unshift(...args.splice(i, 1))
+    break
+  }
+  if (boardValueViews.has(word) || word === '--data-dir' || word === '--progress-file') i++
+  else if (word === '--lan') {
+    const next = args[i + 1]
+    if (next !== undefined && !next.startsWith('-') && !commands.has(next)) i++
+  }
+}
 if (args[0] === 'doctor') args[0] = '--doctor'
 const isDoctor = args.includes('--doctor')
 const DOCTOR_SINCE = '0.26.0'
@@ -31,7 +47,6 @@ const langOf = value => {
 // (BOOL_FLAGS, VALUE_FLAGS); tests/npm-package.test.mjs keeps the two in step. Every other option,
 // which picks a board, reads data, presses keys or manages something, is not one (#1783; #1789).
 const boardViews = new Set(['--print', '--watch', '--html', '--serve', '--all', '--plain', '--no-color', '--no-open', '--quiet-board', '--lan'])
-const boardValueViews = new Set(['--port', '--idle-minutes', '--lang', '--theme'])
 const isPort = value => typeof value === 'string' && /^[1-9]\d*$/.test(value) && Number(value) >= 1 && Number(value) <= 65535
 const isIdleMinutes = value => typeof value === 'string' && /^\d+(?:\.\d+)?$/.test(value) && Number.isFinite(Number(value)) && Number(value) <= 525600
 // Read in the original argument order with --data-dir <folder> taken where it stands, checking each value
