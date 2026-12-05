@@ -17,7 +17,7 @@ import { cellsOf } from './progress-bar'
 import type { Cell } from './progress-bar'
 import { sha256 } from './sha256'
 import { splitStepText } from './step-words'
-import { emptyQuestions, inboxQuestionOrigin, isClosedInboxQuestion, observeQuestions, partsKey2, partsKey3, pendingQuestionSlot, questionScope, questionScopes, questionSlot, questionWords, sourceOptions, sourceSnapshot } from './questions'
+import { emptyQuestions, inboxQuestionOrigin, isClosedInboxQuestion, isFrozenQuestion, observeQuestions, partsKey2, partsKey3, pendingQuestionSlot, questionScope, questionScopes, questionSlot, questionWords, sourceOptions, sourceSnapshot } from './questions'
 import type { QuestionLedger, QuestionProofs } from './questions'
 import { questionAge, questionTime } from './question-aging'
 import { identity, isSilenceTask, isWorkingTask } from './grouping'
@@ -150,6 +150,7 @@ export type WaitingItem = {
   // The state of that session's block as the row shows it (a stopped or silent one is ended), so the
   // receiver's route is read for the state the session is in, not always for idle (#1351).
   auto?: 'working' | 'waiting' | 'ended'
+  isAnswerableEarlier?: true
   // A quiet Codex session without a process record (#1092) keeps its answers and Archive in Earlier.
   mayBeClosed?: true
   archive?: TaskRef
@@ -1257,6 +1258,7 @@ export const buildView = (
       const effectiveDir = task.auto === null ? null : task.auto.dir ?? losers.find(one => one.task.auto?.dir !== null)?.task.auto?.dir ?? null
       const effectiveTarget = targetOf(task.auto === null ? null : { ...task.auto, dir: effectiveDir })
       const taskSteps = task.steps.some(step => step.status === 'waiting') ? rowSteps(task, s, isRepliedTask) : undefined
+      const lastProgressIndex = isManual ? task.steps.findLastIndex(step => step.status === 'doing' || step.status === 'done' || step.status === 'running') : -1
       task.steps.forEach((step, index) => {
         if (step.status !== 'waiting') return
         if (isFrozen && savedAt(index) !== undefined) return
@@ -1290,6 +1292,7 @@ export const buildView = (
           questionId: isFrozen ? undefined : observed?.keys[slotAt(index)],
           step: isManual ? { project: name, title, step: step.text, line: step.line, raw: step.raw } : null,
           target: effectiveTarget,
+          ...(index < lastProgressIndex ? { isAnswerableEarlier: true as const } : {}),
           ...(task.auto === null ? {} : { auto: task.auto.state === 'done' || isComplete || isGone || isSilence ? 'ended' as const : task.auto.state, nativeSession: task.auto.resume ?? task.auto.session }),
           ...(mayBeClosed && task.auto !== null ? { mayBeClosed: true as const, archive: { project: name, title: task.title, line: task.line, session: task.auto.session } } : {}),
           // An ended session's question archives its task where it is shown, as the row's Archive
@@ -1672,8 +1675,12 @@ export const buildView = (
       // Unknown historical source shapes retain the existing review behavior.
       isInactiveSource = saved !== null && saved.auto !== null && (saved.auto.state === 'ended' || saved.auto.state === 'done' || isStopped(saved.auto, now, observedTime(saved.auto, now, seen).updated, staleMs, gone) || isMarksComplete(saved.steps))
     }
+    // The task loop leaves matching frozen questions to their saved copies.
+    const isFrozen = isFrozenQuestion(record, frozen)
+    const isMissingManualAsk = !isFrozen && source.kind === 'manual'
+    const isMissingLiveBlockAsk = !isFrozen && source.kind === 'block' && liveScopes.has(record.scope)
     const rowStopped = record.isArchived || isInactiveSource || inactiveScopes.has(record.scope) || isClosedInboxQuestion(source)
-    const stage = rowStopped ? 'older' : age.stage
+    const stage = rowStopped || isMissingManualAsk || isMissingLiveBlockAsk ? 'older' : age.stage
     // An inbox turn carries no list, so its card reads the one its block gave (#1630); any other source reads its own.
     const retainedOptions = sourceOptions(source, record.occurrence) ?? (source.kind !== 'inbox' || record.options === undefined ? undefined : validOptions(record.options) ?? [])
     const item: WaitingItem = { key: `retained::${record.id}`, questionId: record.id, dir: recordFolder(record) ?? saved?.auto?.dir ?? null, ageStage: stage, project: source.project, task: source.task, context: source.context, ...parts, when: age.age === null ? s.questionAgeUnknown : relativeTime(at, now, s), at: record.firstObserved, askedAt: at, ...askOf(parts.text, parts.note, retainedOptions === undefined ? { guessed: record.guessed } : { options: optionsGiven(retainedOptions) }), where: 'other', agent: agent === 'claude' ? '' : agent, session: source.session, sessionId: null, resumeVia: null, reopen: null, hideKey: record.id, canHide: record.isArchived === true, ...(saved?.auto?.source === 'turns' ? { isNoteAsked: true as const } : {}), ...(record.isArchived === true ? { isKept: true as const } : {}), step: null, target: null }

@@ -210,6 +210,7 @@ export type ServeStep = {
 export type ServeAsk = {
   askedAt?: number
   isApproval?: true
+  isAnswerableEarlier?: true
   isUnsure?: true
   at?: number
   dir?: string | null
@@ -721,6 +722,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
         reopen: hint.reopen,
         isSending: isSending(ask.target) || connection !== undefined && (messaging?.messages.some(one => one.to === address(connection.agent, connection.session) && isOpen(one) && !isUncertainEnded(one) && !(one.status === 'accepted' && isMailboxTarget(one.target)) && !isMessageSurfaceLost(one)) ?? false),
         ...(ask.target?.isClosed === true || ask.auto === 'ended' ? { isClosed: true as const } : {}),
+        ...(ask.isAnswerableEarlier === true ? { isAnswerableEarlier: true as const } : {}),
         ...(ask.mayBeClosed === true ? { mayBeClosed: true as const } : {}),
         ...(ask.nativeSession !== undefined && unsureSessions.has(address(ask.agent || 'claude', ask.nativeSession)) ? { isUnsure: true as const } : {}),
       })
