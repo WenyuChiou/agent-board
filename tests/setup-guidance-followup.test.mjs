@@ -56,14 +56,34 @@ test('a terminal repair says already trusted hooks are still trusted without tru
   }, ['codex'])
 })
 
-test('a terminal missing-Codex trust command quotes the translated path placeholder in every language', () => {
+test('a setup with no Codex program says so once, in one short line that repeats the setup command as run and has no path to fill in, in every language', () => {
   for (const [index, lang] of locales.entries()) terminal(f => {
-    const result = f.invoke(['--agent', 'codex', '--lang', lang], 'y\n')
-    assert.equal(result.status, 0, result.stderr)
-    // No Codex program: no approval part is promised (#1801); the line naming the approval's path carries the command.
+    // No Codex program: no approval part is promised (#1801), and the one line says to install Codex and run setup again (#2310).
     const missing = bootstrap[index].codexMissing
-    const line = result.stdout.split(/\r?\n/).find(one => one.startsWith(missing.slice(0, missing.indexOf('{')))) ?? ''
-    assert.ok(line.includes(`--codex-bin '${bootstrap[index].codexPath}'`), 'the command contains a nonempty localized path protected from shell redirection')
+    const start = missing.slice(0, missing.indexOf('{'))
+    const end = missing.slice(missing.indexOf('}') + 1)
+    const custom = join(f.root, 'custom Codex configuration')
+    // Nos first: a yes writes the files, and a later run would have nothing left to ask.
+    const runs = {
+      'a custom Codex folder': f.invoke(['--agent', 'codex', '--codex-dir', custom, '--lang', lang], 'n\n'),
+      'a no': f.invoke(['--agent', 'codex', '--lang', lang], 'n\n'),
+      'a yes': f.invoke(['--agent', 'codex', '--lang', lang], 'y\n'),
+      'an apply': f.invoke(['--agent', 'codex', '--lang', lang, '--apply']),
+    }
+    for (const [name, result] of Object.entries(runs)) {
+      assert.equal(result.stderr, '', name)
+      const said = result.stdout.split(/\r?\n/).filter(one => one.includes(start))
+      assert.equal(said.length, 1, `${name} says it once\n${result.stdout}`)
+      assert.ok(said[0].endsWith(end), said[0])
+      const command = said[0].slice(said[0].indexOf(start) + start.length, said[0].length - end.length)
+      // The words are short; the setup command is the person's own, so it keeps their folders and language once each.
+      assert.ok(said[0].length - command.length < 100, `${name}: ${said[0].length - command.length} characters besides the command`)
+      for (const flag of ['--home', '--data-dir', '--progress-file', '--lang', '--agent']) assert.equal(command.split(flag).length - 1, 1, `${name}: ${flag} once in ${command}`)
+      assert.ok(command.includes(`--lang ${lang}`) && command.includes('--agent codex'), command)
+      assert.equal(command.split('--codex-dir').length - 1, name === 'a custom Codex folder' ? 1 : 0, command)
+      assert.equal(command.endsWith(' --apply'), name === 'an apply', command)
+      assert.ok(!result.stdout.includes('--codex-bin') && !result.stdout.includes(bootstrap[index].codexPath), `${name} leaves no placeholder to edit\n${result.stdout}`)
+    }
     assert.equal(f.commands.calls().length, 0, 'no real host is reached')
   }, [])
 })

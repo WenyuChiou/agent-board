@@ -2532,8 +2532,8 @@ test('setup prints a plain summary with each agent and the next steps, and --jso
 
   const noCodex = setupAgent(f, '--lang', 'en', '--agent', 'codex')
   assert.equal(noCodex.status, 0, noCodex.stderr)
-  assert.match(noCodex.stdout, /where\.exe codex.*command -v codex/)
-  assert.match(noCodex.stdout, /--codex-trust --codex-bin ['"]<full path to codex>['"]/, 'missing Codex names the complete preview with an editable path')
+  assert.match(noCodex.stdout, /Codex's program was not found\. Install Codex, then run .* again\./)
+  assert.doesNotMatch(noCodex.stdout, /--codex-bin|<full path to codex>/, 'missing Codex leaves no path to edit')
   const bin = join(f.home, 'synthetic bin')
   mkdirSync(bin)
   const codex = join(bin, process.platform === 'win32' ? 'codex.cmd' : 'codex')
