@@ -4,7 +4,7 @@ import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { after, before, describe, test } from 'node:test'
 import { performance } from 'node:perf_hooks'
-import { CONNECTOR_POLL_MS, GAPS, NATIVE_RECEIVERS, RECEIVERS, SENDERS, openHub, receiptBudget, withHub } from './lib/hub.mjs'
+import { CONNECTOR_POLL_MS, GAPS, NATIVE_RECEIVERS, RECEIVERS, SENDERS, openHub, receiptBudget, receiptTimeline, withHub, withReceiptTimeline } from './lib/hub.mjs'
 import { knownFailure } from './lib/known.mjs'
 import { noMachineIds, noSilentPress, seenWithin } from './lib/expect.mjs'
 import { pageDom, print, run, serve, terminal, openBoardView } from './lib/surfaces.mjs'
@@ -234,10 +234,15 @@ describe('L3b messages between sessions and agents', { timeout: 90000, concurren
     const sent = await hub.send('page', receiver, text)
     const budget = await receiptBudget(hub)
     let message
-    await seenWithin(async () => {
-      message = (await hub.snapshot()).messaging.messages.find(one => one.id === sent.id)
-      return (await hub.card(receiver)).textContent
-    }, card => message?.status === 'uncertain' && message.error === 'ACK_TIMEOUT' && card.includes(EN.statusUnsure(message.hasAccepted === true ? EN.statusWhyDelivered : EN.statusWhyTimedOut)), Math.max(1, budget.measuredMs - budget.pagePollMs - (performance.now() - sent.started)))
+    try {
+      await seenWithin(async () => {
+        message = (await hub.snapshot()).messaging.messages.find(one => one.id === sent.id)
+        return (await hub.card(receiver)).textContent
+      }, card => message?.status === 'uncertain' && message.error === 'ACK_TIMEOUT' && card.includes(EN.statusUnsure(message.hasAccepted === true ? EN.statusWhyDelivered : EN.statusWhyTimedOut)), Math.max(1, budget.measuredMs - budget.pagePollMs - (performance.now() - sent.started)))
+    } catch (error) {
+      // #2286: says whether the claim, the receipt post or the board's write was late.
+      throw withReceiptTimeline(error, receiptTimeline(hub, receiver, sent, message))
+    }
     const elapsed = performance.now() - sent.started + budget.pagePollMs
     assert.ok(elapsed <= budget.measuredMs, `${elapsed} ms including the page poll exceeds ${budget.measuredMs} ms`)
     assert.equal(receiver.received.length, 1)
@@ -250,7 +255,7 @@ describe('L3b messages between sessions and agents', { timeout: 90000, concurren
     await new Promise(done => setTimeout(done, CONNECTOR_POLL_MS + 100))
     assert.equal(receiver.received.length, 1)
     await hub.cleanPage()
-  }))
+  }, { traceReceipt: true }))
 })
 
 // The matrix shares one world: its server, page and every sender and receiver are set up once,
