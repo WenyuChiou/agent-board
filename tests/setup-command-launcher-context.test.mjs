@@ -50,6 +50,41 @@ test('the launcher forwards an explicit data root once to the selected installed
   assert.equal(argv[argv.indexOf('--progress-file') + 1], f.env.CLAUDE_PROGRESS_FILE)
 }))
 
+// A person types the option first as often as last (#2306): the launcher runs the same command either way.
+test('an option before doctor or setup gives the same result as after it (#2306)', () => fixture((unused, f) => {
+  const data = join(f.root, 'chosen data')
+  mkdirSync(data)
+  // A stand-in board script that prints what the launcher passed it, so a wrong dispatch shows in its output.
+  writeFileSync(join(data, 'agent-board.mjs'), 'process.stdout.write(JSON.stringify(process.argv.slice(2)))\n')
+  const run = words => {
+    const result = spawnSync(process.execPath, [launcher, ...words], { cwd: f.root, env: f.env, encoding: 'utf8', windowsHide: true, timeout: 30_000 })
+    assert.ifError(result.error)
+    return { status: result.status, stdout: result.stdout.replaceAll(f.root, '<root>'), stderr: result.stderr.replaceAll(f.root, '<root>') }
+  }
+  const doctorAfter = run(['doctor', '--data-dir', data, '--lang', 'zh-CN'])
+  assert.equal(doctorAfter.status, 0, doctorAfter.stderr)
+  assert.ok(JSON.parse(doctorAfter.stdout).includes('--doctor'), doctorAfter.stdout)
+  assert.deepEqual(run(['--data-dir', data, '--lang', 'zh-CN', 'doctor']), doctorAfter)
+  assert.deepEqual(run(['--lang', 'zh-CN', '--data-dir', data, 'doctor']), doctorAfter)
+  const setupAfter = run(['setup', '--lang', 'zh-CN', '--agent', 'codex'])
+  assert.equal(setupAfter.status, 0, setupAfter.stderr)
+  assert.ok(setupAfter.stdout.includes('--apply'), setupAfter.stdout)
+  assert.deepEqual(run(['--lang', 'zh-CN', 'setup', '--agent', 'codex']), setupAfter)
+}))
+
+test('a word that is a launcher option\'s value is never read as the command (#2306)', () => fixture((unused, f) => {
+  const data = join(f.root, 'doctor')
+  mkdirSync(data)
+  writeFileSync(join(data, 'agent-board.mjs'), 'process.stdout.write(JSON.stringify(process.argv.slice(2)))\n')
+  // The folder is named doctor and given relative to the working folder: it stays the --data-dir value.
+  const result = spawnSync(process.execPath, [launcher, '--data-dir', 'doctor', '--print'], { cwd: f.root, env: f.env, encoding: 'utf8', windowsHide: true, timeout: 30_000 })
+  assert.ifError(result.error)
+  assert.equal(result.status, 0, result.stderr)
+  const argv = JSON.parse(result.stdout)
+  assert.equal(argv.includes('--doctor'), false, result.stdout)
+  assert.ok(argv.includes('--print'), result.stdout)
+}))
+
 test('a copied board command after the sidecar setup of a plugin-connected Antigravity runs the board beside progress (#1356)', () => fixture((unused, f) => {
   // The plugin connected Antigravity: its board sits beside progress, and --data-dir only names where setup keeps its records.
   const control = join(realpathSync(f.env.HOME), '.agent-board')
