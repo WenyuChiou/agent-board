@@ -77,6 +77,9 @@ export type Message = {
   // When the Codex desktop app first refused this message, with nothing sent, because it held the conversation (#557).
   // Later refusals keep it: from the open limit after it, the message is never handed out or begun, and is refused as not sent.
   heldSince?: number
+  // When the live receiver's hold on a running background turn expires (#2221), renewed on each uncontested poll and cleared
+  // when contested, disconnected, expired, or settled so every surface sees the same status without live connections.
+  holdUntil?: number
 }
 export type MessageState = { messages: Message[]; mailboxes?: Connection[]; pausePeerMessages?: boolean }
 // When a message from the board reaches an agent, as the receiver's own record states it (#1351). `line`:
@@ -321,6 +324,21 @@ export const isOpen = (one: Pick<Message, 'status' | 'error'>): boolean => !isFi
 // "sent, not confirmed" keeps its record/text for history, but no longer holds the session's next message (#1486, #1366).
 // Only the board writes UNCONFIRMED, and only for an OpenCode wake, so any other message in it still counts.
 const isHolding = (one: Pick<Message, 'status' | 'error' | 'to' | 'ref'>): boolean => isOpen(one) && !isEndedUncertain(one) && !(one.error === UNCONFIRMED && isAtMostOnce(one))
+export const isBackgroundTurnMessage = (one: Pick<Message, 'surface' | 'line' | 'to'>): boolean =>
+  one.surface === SURFACE_IDS.codexApp || one.surface === SURFACE_IDS.codexCli || one.line === 'reopen' && agentOf(one.to) === 'openclaw'
+export const renewTurnHolds = (state: MessageState, target: string, turn: string, expires: number): MessageState => {
+  const isHeldTurn = (one: Message): boolean =>
+    one.target === target && one.turn === turn && one.holdUntil !== undefined
+    && one.status === 'uncertain' && one.error === '' && one.hasAccepted !== true && one.reply === ''
+    && one.claimed > 0 && one.awaitsStart !== true && one.holdUntil < expires
+  return state.messages.some(isHeldTurn)
+    ? { ...state, messages: state.messages.map(one => isHeldTurn(one) ? { ...one, holdUntil: expires } : one) }
+    : state
+}
+export const dropTurnHolds = (state: MessageState, targets: ReadonlySet<string>): MessageState =>
+  state.messages.some(one => targets.has(one.target) && one.holdUntil !== undefined)
+    ? { ...state, messages: state.messages.map(one => { if (!targets.has(one.target) || one.holdUntil === undefined) return one; const { holdUntil: _holdUntil, ...rest } = one; return rest }) }
+    : state
 // A finished message keeps its hash, not its text, and no more of its reply than an ACK line holds.
 const settled = (one: Message): Message => isFinished(one) && (one.text !== '' || one.reply.length > ACK_MAX) ? { ...one, text: '', reply: one.reply.slice(0, ACK_MAX) } : one
 export const pruneMessages = (state: MessageState, now: number): MessageState => {
@@ -339,7 +357,7 @@ export const pruneMessages = (state: MessageState, now: number): MessageState =>
     // A reply the Codex desktop app held for the whole open limit is refused as not sent, with no receiver to ask (#557).
     if (one.status === 'queued' && isHeldTooLong(one, now)) return settled({ ...one, status: 'rejected' as const, error: 'APP_STILL_OPEN', updated: now })
     return settled((one.status === 'uncertain' || one.status === 'accepted' && (one.error !== '' || isMailboxTarget(one.target))) && !isFinished(one) && now - one.updated > OPEN_LIMIT_MS
-      ? { ...one, status: 'uncertain' as const, error: 'EXPIRED', updated: now, ...(one.status === 'accepted' ? { hasAccepted: true } : {}) } : one)
+      ? (() => { const { holdUntil: _holdUntil, ...expired } = one; return { ...expired, status: 'uncertain' as const, error: 'EXPIRED', updated: now, ...(one.status === 'accepted' ? { hasAccepted: true } : {}) } })() : one)
   })
   // Past the count, the oldest finished go first; their ids can then be used again. Two kinds wait for
   // the age limit instead: a message handed out and then expired or dismissed, since the page sends its
@@ -427,8 +445,9 @@ export const dismissMessage = (state: MessageState, id: string, now: number): Me
   if (isFinished(one)) throw new Error('MESSAGE_FINISHED')
   // A message its host accepted keeps the mark, so a question it answers still counts as answered (#1407).
   const isAccepted = isAcceptedOnce(one)
+  const { holdUntil: _holdUntil, ...rest } = one
   return { ...state, messages: state.messages.map(message => message === one ? settled({
-    ...one, status: one.status === 'queued' && !isAccepted ? 'rejected' : 'uncertain', error: 'DISMISSED', updated: now, ...(isAccepted ? { hasAccepted: true } : {}),
+    ...rest, status: one.status === 'queued' && !isAccepted ? 'rejected' : 'uncertain', error: 'DISMISSED', updated: now, ...(isAccepted ? { hasAccepted: true } : {}),
   }) : message) }
 }
 
@@ -498,10 +517,10 @@ export const claimMessages = (state: MessageState, target: Connection, now: numb
   // A message handed out before keeps its ACK code, so a host that saw it can tell the repeat. Only OpenCode's claims are taken
   // again (#724), with no repeat count; nothing else is (#1843, #1870).
   // A claim no longer waits for its session to come back (#1432): whoever it went to, the stamp goes with the wait.
-  const claimed = messages.map(({ ref: _previous, lapsedAt: _lapsedAt, ...one }) => ({
+  const claimed = messages.map(({ ref: _previous, lapsedAt: _lapsedAt, holdUntil: _holdUntil, ...one }) => ({
     ...one, target: target.id, turn: target.turn, status: 'uncertain' as const, claimed: now, nonce: one.nonce || nonce, updated: now,
     ...(ref === undefined ? {} : { ref }),
-    ...(marksStart ? { awaitsStart: true as const } : {}),
+    ...(marksStart ? { awaitsStart: true as const } : !isMailboxTarget(target.id) && isBackgroundTurnMessage(one) && Number.isFinite(target.expires) && target.expires > 0 ? { holdUntil: target.expires } : {}),
   }))
   return { state: { ...current, messages: current.messages.map(one => claimed.find(message => message.id === one.id) ?? one) }, messages: claimed }
 }
@@ -525,13 +544,14 @@ export const messageReceipt = (state: MessageState, target: Connection, input: R
     // held: an unsent the Codex desktop app's receiver says when Codex refused the writer, and the only receipt that starts the
     // message's clock; later ones keep the first time, and a plain unsent neither starts nor clears it (#557).
     if (input.status === 'held' && !HELD_CLOCK_SURFACES.includes(target.surface)) throw new Error('INVALID_RECEIPT')
-    const { awaitsStart: _awaitsStart, ...rest } = one
+    const { awaitsStart: _awaitsStart, holdUntil: _holdUntil, ...rest } = one
     // starting: the receiver is about to ask its host for the message, so from now on a connection that ends leaves it in doubt.
     // Said twice it changes nothing. It changes nothing else either: the claim still waits for its accept. A reply the Codex
     // desktop app has held for the open limit is not begun: its receiver runs nothing when this is refused (#557).
     if (input.status === 'starting') {
       if (isHeldTooLong(one, now)) throw new Error('APP_STILL_OPEN')
-      return one.awaitsStart === true ? { ...state, messages: state.messages.map(message => message === one ? rest : message) } : state
+      const holdUntil = isBackgroundTurnMessage(one) && Number.isFinite(target.expires) && target.expires > 0 ? { holdUntil: target.expires } : {}
+      return one.awaitsStart === true ? { ...state, messages: state.messages.map(message => message === one ? { ...rest, ...holdUntil } : message) } : state
     }
     const heldSince = input.status === 'held' ? { heldSince: one.heldSince ?? now } : {}
     return { ...state, messages: state.messages.map(message => message === one ? { ...rest, status: 'queued' as const, claimed: 0, updated: now, ...heldSince } : message) }
@@ -560,7 +580,7 @@ export const messageReceipt = (state: MessageState, target: Connection, input: R
     if (status === 'accepted') return one.hasAccepted === true ? state : { ...state, messages: state.messages.map(message => message === one ? { ...one, hasAccepted: true } : message) }
     if (status === 'uncertain' && !isEndedUncertain({ status, error })) return state
   }
-  const { awaitsStart: _awaitsStart, ...rest } = one
+  const { awaitsStart: _awaitsStart, holdUntil: _holdUntil, ...rest } = one
   // An uncertain receipt with no error says nothing new of a message a board start or a lease's end made Unsure (#1407, #1843).
   const kept = status === 'uncertain' && error === '' && one.status === 'uncertain' && (one.error === BOARD_RESTARTED || one.error === HOLDER_LOST) ? one.error : error
   return { ...state, messages: state.messages.map(message => message === one ? settled({ ...rest, status, reply, error: kept, updated: now, ...(one.status === 'accepted' && status === 'uncertain' ? { hasAccepted: true } : {}) }) : message) }
@@ -581,7 +601,7 @@ export const disconnectMessages = (state: MessageState, target: string, now: num
     if (keepQueued === 'lapsed' && one.status === 'queued') return one.lapsedAt === undefined ? { ...one, lapsedAt: now } : one
     // A claim its receiver never said `starting` for was never asked of the host: it ends as a queued message does (#1507).
     // One past the open limit is left to expire as before: its claim's time is up, whatever ended the connection.
-    const { awaitsStart, leftAt: _leftAt, lapsedAt: _lapsedAt, ...rest } = one
+    const { awaitsStart, leftAt: _leftAt, lapsedAt: _lapsedAt, holdUntil: _holdUntil, ...rest } = one
     const isUnstarted = awaitsStart === true && one.status === 'uncertain' && now - one.updated <= OPEN_LIMIT_MS
     if (keepQueued === true && isUnstarted) return { ...rest, status: 'queued', claimed: 0, updated: now, leftAt: now }
     if (keepQueued === true && one.status === 'queued') return one.leftAt === undefined ? { ...one, leftAt: now } : one

@@ -142,3 +142,11 @@ test('0.25.1 reads and preserves a message store with wakeAfter 0 and isBusyUnkn
   assert.equal(reparsed.messages[0].wakeAfter, 0)
   assert.equal(reparsed.mailboxes[0].isBusyUnknown, true)
 })
+
+test('0.25.1 reads and preserves a message store with holdUntil (#2221)', () => {
+  const one = { id: 'SYNTHETIC-HOLD-0251', target: 'c-1', turn: 'session', from: 'board', to: 'codex:11111111-2222-4333-8444-555555555598', text: 'Synthetic hold note', hash: messaging.textHash('Synthetic hold note'), origin: 'local', hops: 1, claimed: now, nonce: 'abcdef', status: 'uncertain', updated: now, reply: '', error: '', surface: SURFACE_IDS.codexApp, holdUntil: now + 15_000 }
+  const text = JSON.stringify({ version: 2, ...storedMessageState({ messages: [one] }) })
+  const old = parseMessageStore0251(text, now)
+  const reparsed = parseMessageStore(JSON.stringify({ version: 2, ...old }), now)
+  assert.equal(reparsed.messages[0].holdUntil, now + 15_000)
+})
