@@ -368,7 +368,22 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
       const { awaitsStart: _unprinted, ...queued } = message
       return queued
     }) }, now)
-  }, gate?.codexWaitChanged)
+  }, gate?.codexWaitChanged, (one, question, now) => {
+    // The answer a bound wait takes over (#1840): the board's queued answer to this question for this session, claimed into
+    // the wait as `send` claims one on the same-turn route. An answer bound to another turn stays queued.
+    const box = codexBox(one.session)
+    if (box === undefined || box.hostTurn !== one.hostTurn) return undefined
+    const answer = state.messages.find(message => message.from === 'board' && message.to === address('codex', one.session) && message.answers === question
+      && message.status === 'queued' && message.surface === SURFACE_IDS.codexApp && (message.boundTurn === undefined || message.boundTurn === one.hostTurn))
+    if (answer === undefined) return undefined
+    const candidate = { ...answer, target: box.id, turn: box.turn, boundTurn: one.hostTurn }
+    const claimed = claimMessages({ ...state, messages: [candidate, ...state.messages.filter(message => message.id !== candidate.id)] }, box, now, randomBytes(3).toString('hex'), one.ref, true)
+    const taken = claimed.messages[0]
+    if (taken?.id !== candidate.id) return undefined
+    // Put first only so the claim picks it; the store keeps the answer where it was.
+    save({ ...claimed.state, messages: state.messages.map(message => message.id === taken.id ? taken : message) }, now)
+    return taken
+  })
   // A store that cannot be read gives its lock back, so fixing the file is all a retry needs.
   try {
     // A hub killed between writing and renaming leaves its temp file; with the lock held, none is in use.

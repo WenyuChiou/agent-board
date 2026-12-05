@@ -12,10 +12,12 @@ type Sink = { deliver: (one: Message) => void; release: () => void }
 type Wait = WaitInput & { page: string; ref: string; until: number; drawBy: number; sink: Sink; question?: string; hiddenAt?: number; claimed?: true }
 
 // The HTTP response is the hook's lease. Only the page that was visible at Stop can start the wait by drawing its card.
+// `take` claims an answer to the bound question that the board saved before the bind, or returns undefined.
 export const createCodexAppWait = (
   spend: (one: Wait, question: string, now: number) => boolean,
   giveBack: (one: Wait, now: number) => void,
   changed: () => void = () => {},
+  take: (one: Wait, question: string, now: number) => Message | undefined = () => undefined,
 ) => {
   const waits = new Map<string, Wait>()
   const returning = new Set<Wait>()
@@ -36,13 +38,29 @@ export const createCodexAppWait = (
       try { giveBack(one, now); returning.delete(one) } catch {}
     }
   }
+  const deliver = (one: Wait, message: Message): void => { one.claimed = true; one.sink.deliver(message); changed() }
   const bind = (one: Wait, now: number): void => {
     if (one.question !== undefined || page?.id !== one.page || page.visibleSince === null || page.visibleSince > one.started) return
     const found = page.drawn.filter(card => card.session === one.session && card.hostTurn === one.hostTurn)
     const card = found.length === 1 ? found[0] : undefined
     if (card === undefined) return
     if (!spend(one, card.question, now)) return close(one, now)
-    one.question = card.question
+    const question = card.question
+    one.question = question
+    // An answer sent before the Stop opened this wait, or before the page drew its card, missed the same-turn route and
+    // was saved as queued; it is handed to the wait now (#1840). Not inside this call: open() binds before the server has
+    // written the hook's response headers, and a write before them would break that response after the answer was
+    // claimed. The next turn of the event loop comes after the headers, so the wait is checked again there: it may have
+    // closed or been claimed by a press meanwhile.
+    setImmediate(() => {
+      if (waits.get(one.session) !== one || one.claimed || one.question !== question) return
+      // A take that fails saved nothing: the answer stays queued and the wait runs on, as before this bind. A throw here,
+      // outside any request, would end the board's server.
+      try {
+        const message = take(one, question, now)
+        if (message !== undefined) deliver(one, message)
+      } catch {}
+    })
   }
   return {
     page: (id: string, visible: boolean, drawn: readonly DrawnCodexQuestion[] | undefined, now: number): void => {
@@ -86,7 +104,7 @@ export const createCodexAppWait = (
       const one = waits.get(session)
       return one?.question !== undefined && !one.claimed ? one : undefined
     },
-    deliver: (one: Wait, message: Message): void => { one.claimed = true; one.sink.deliver(message); changed() },
+    deliver,
     release: (question: string, hostTurn: string, now: number): boolean => {
       const one = [...waits.values()].find(wait => !wait.claimed && wait.question === question && wait.hostTurn === hostTurn)
       if (!one) return false
