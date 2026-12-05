@@ -3528,7 +3528,7 @@ export const LINES = [
 "  \"--no-first-run\",",
 "  \"--no-default-browser-check\",",
 "  \"--disable-sync\",",
-"  \"--disable-features=msImplicitSignin,msEdgeSyncConsent\"",
+"  \"--disable-features=msImplicitSignin,msEdgeSyncConsent,Translate,msEdgeTranslate\"",
 "];",
 "var dockArguments = (address, remembered, probe, profile) => {",
 "  const place = probe === null ? null : launchPlace(remembered, probe.foreground, probe.works);",
