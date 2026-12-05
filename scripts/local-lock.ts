@@ -297,6 +297,23 @@ const isDeadOwner = (
   return false
 }
 
+// The judging of an owner (a probe of its pid, sometimes a process-start lookup) takes time, and the owner may have
+// released the lock and a new owner taken the path meanwhile. So the lock is read again after the probe and removed only
+// if it is still the same file with the same text. That is enough because of three facts: the text holds a random
+// token, so the same text is the same claim; it was judged after the probe, so its owner was gone at that point; and
+// only an owner (in release) or the holder of the gate removes a lock, so nothing changes the path before the unlink.
+// A lock that is no longer there needs no removal.
+const unlinkIfUnchanged = (file: string, judged: Stats, text: string): void => {
+  try {
+    const again = lstatSync(file)
+    if (!again.isFile() || again.dev !== judged.dev || again.ino !== judged.ino || readFileSync(file, 'utf8') !== text) return
+  } catch (error) {
+    if ((error as { code?: string }).code === 'ENOENT' || isVanishing(error)) return
+    throw error
+  }
+  unlinkSync(file)
+}
+
 const recover = (file: string, staleMs: number, startedCache: Map<number, ProcessStart>, timeoutMs: number, reclaimGone = false): void => {
   const isYoung = (stat: Stats): boolean => Date.now() - stat.mtimeMs < staleMs
   // Probe outside the non-recoverable gate so an external timeout or SIGKILL during
@@ -334,7 +351,7 @@ const recover = (file: string, staleMs: number, startedCache: Map<number, Proces
     if (isYoung(current) ? !isGoneOwner(text) : !isDeadOwner(text, current.mtimeMs, staleMs, startedCache, 0)) return
     // Every cooperating reclaimer holds the gate; a dead owner cannot resume its
     // release. Ordinary acquisition cannot replace the still-existing lock.
-    unlinkSync(file)
+    unlinkIfUnchanged(file, current, text)
   } finally {
     release(gate, owner)
   }
