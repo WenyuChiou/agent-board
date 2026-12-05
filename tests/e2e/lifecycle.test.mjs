@@ -60,8 +60,7 @@ const installArgs = world => ['--home', world.home, '--progress-file', world.pat
 // The same release-owned file writer that /progress connect runs through its host.
 const pluginConnect = async (world, mode) => {
   const digest = createHash('sha256').update(BOARD_SCRIPT).digest('hex')
-  const bootstrap = "import { createRequire } from 'node:module'\nconst require = createRequire(import.meta.url)\n" + CONNECT_BOOTSTRAP
-  const created = await run(world, [digest], { code: bootstrap })
+  const created = await run(world, [digest], { code: CONNECT_BOOTSTRAP, isCommonJs: true })
   ok(created, 'Claude worker bootstrap')
   const stage = workerStage(JSON.parse(created.stdout), digest)
   assert.ok(stage, 'Claude worker stage')
@@ -227,7 +226,8 @@ const steps = [
     const { launches, windows, lines: records } = board.opened.read()
     assert.deepEqual([launches, windows], [1, 1], 'Cold launch and window counts')
     const launchMs = Number(BigInt(records.find(one => one.kind === 'launch').at) - began) / 1e6
-    const page = await readInBrowser(state.server.url, { limitMs: 8000, pollMs: 40 })
+    // The limit covers a cold browser start too (slow on Linux runners); the draw is timed from navigation.
+    const page = await readInBrowser(state.server.url, { limitMs: 30_000, pollMs: 40 })
     const failures = []
     requireCap(failures, 'cold draw ms', launchMs + page.firstDrawnMs, 4000)
     if (!page.defaultView.some(view => view.startsWith(ZH_TW.pgNeeds))) failures.push('the active first view is not 需要你')
@@ -290,7 +290,7 @@ const steps = [
       requireCap(failures, 'JSON ms', performance.now() - jsonStart, 1000)
       if (!chromiumUnavailable) {
         try {
-          const page = await readInBrowser(server.url, { limitMs: isColdBlocked ? 4000 : 8000, pollMs: 40 })
+          const page = await readInBrowser(server.url, { limitMs: isColdBlocked ? 4000 : 30_000, pollMs: 40 })
           requireCap(failures, 'DOM elements', page.elements, 1500)
           requireCap(failures, 'visible characters', page.visibleChars, 6000)
           if (!page.defaultView.some(view => view.startsWith(ZH_TW.pgNeeds))) failures.push('the active first view is not 需要你')
@@ -422,7 +422,7 @@ const pending = {
   1: { todo: 'waits for #2146 (short setup output)', symptom: /Initial setup printed/ },
   2: { todo: 'waits for #2145 (opens on 需要你) and #2141 (cold open within 4,000 ms)', symptom: /active first view is not 需要你|cold draw ms/ },
   3: { todo: 'waits for #2141 (window back within 1,500 ms)', symptom: /warm return ms|window front ms/ },
-  4: { todo: 'waits for #2202 (capped list and on-demand notes)', symptom: /first API bytes|first API ms|list line characters|full notes|item open/ },
+  4: { todo: 'waits for #2202 (capped list and on-demand notes) and #2145 (first draw caps on 需要你)', symptom: /first API bytes|first API ms|list line characters|full notes|item open|DOM elements|visible characters|active first view is not 需要你|Chromium debugging connection unavailable/ },
   7: { todo: 'waits for #2133 (stuck-lock banner and doctor --fix)', symptom: /no stuck-lock banner|doctor --fix did not clear/ },
   9: { todo: 'waits for #2146 (short remove output and owned-window close)', symptom: /remove lines|owned page server is still running/ },
 }
@@ -466,7 +466,8 @@ for (const shape of ['setup', 'plugin']) {
                 .replaceAll(agentSession, '<stand-in session>')
                 .replaceAll(idleSession, '<stand-in session>')
                 .replaceAll(world.root, '<world>')
-              if (known?.symptom.test(message)) for (const issue of todo.match(/#\d+/g) ?? []) waiting.add(issue)
+              // A step joins its failures with ', ': each one must be a known symptom, so a known one cannot hide a new one.
+              if (known && message.split(', ').every(part => known.symptom.test(part))) for (const issue of todo.match(/#\d+/g) ?? []) waiting.add(issue)
               else if (known) unexpected.push(step.id)
               throw Object.assign(new Error(message || 'Unexpected assertion in the life-cycle driver'), { stack: undefined })
             }

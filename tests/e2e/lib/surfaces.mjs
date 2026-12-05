@@ -56,8 +56,9 @@ export const runProcess = (file, args, options) => new Promise((resolve, reject)
   })
   child.stdin.end(input)
 })
-export const run = (world, args = [], { input, code } = {}) => runProcess(process.execPath,
-  code === undefined ? [world.script, ...args] : ['--input-type=module', '-e', code, ...args],
+// `isCommonJs` runs `code` as a CommonJS script, as a host runs the connect worker's bootstrap.
+export const run = (world, args = [], { input, code, isCommonJs = false } = {}) => runProcess(process.execPath,
+  code === undefined ? [world.script, ...args] : [...(isCommonJs ? [] : ['--input-type=module']), '-e', code, ...args],
   { env: world.env, cwd: world.root, input },
 )
 const successful = result => {
