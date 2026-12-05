@@ -8,7 +8,7 @@ import { performance } from 'node:perf_hooks'
 type Claim = { fd: number; text: string; device: number; inode: number }
 // reclaimGone: a lock younger than staleMs is still taken back when its record is complete and its pid names no
 // running process (ESRCH). An empty or torn record, a running pid or an EPERM answer keeps the age rule (#2251).
-type Bounds = { waitMs?: number; staleMs?: number; reclaimGone?: boolean }
+type Bounds = { waitMs?: number; staleMs?: number; isRecoveryDisabled?: boolean; reclaimGone?: boolean }
 type Synchronous<T> = T extends PromiseLike<unknown> ? never : T
 // A process's start time in epoch ms; 'inaccessible' when its start time cannot be
 // read, null when the lookup failed or timed out.
@@ -375,7 +375,7 @@ export const withLocalLock = <T>(file: string, action: () => T & Synchronous<T>,
   for (;;) {
     owner = claim(file, busy)
     if (owner !== null) break
-    recover(file, staleMs, startedCache, Math.max(0, waitMs - (performance.now() - started)), bounds.reclaimGone === true)
+    if (!bounds.isRecoveryDisabled) recover(file, staleMs, startedCache, Math.max(0, waitMs - (performance.now() - started)), bounds.reclaimGone === true)
     owner = claim(file, busy)
     if (owner !== null) break
     if (performance.now() - started >= waitMs) {

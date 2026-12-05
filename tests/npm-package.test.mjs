@@ -852,7 +852,7 @@ test('every board option is classified as a view or not, and the view list is pi
     '--json', '--days', '--project', '--keys', '--stale-ms', '--allow-resume', '--codex-send', '--no-codex-send', '--cross-project', '--cwd', '--home',
     '--chat', '--send', '--status', '--tidy', '--mcp', '--report', '--stop', '--help', '-h', '--version', '-v', '--stopped', '--unsent',
     '--agent-status', '--apply', '--awaits-ack', '--check-conflicts', '--remove', '--update', '--antigravity-sidecar', '--hooks-approved',
-    '--codex-doctor', '--doctor', '--codex-event', '--deliver-only', '--codex-remove', '--codex-report', '--codex-setup', '--codex-trust', '--codex-version', '--hermes-trust', '--plan-event',
+    '--codex-doctor', '--doctor', '--fix', '--codex-event', '--deliver-only', '--codex-remove', '--codex-report', '--codex-setup', '--codex-trust', '--codex-version', '--hermes-trust', '--plan-event',
     '--read-trust', '--recover-hooks', '--hook-recovery-parent', '--serve-child',
     '--agent', '--codex-bin', '--codex-dir', '--data-dir', '--deepseek-dir', '--event', '--grok-dir', '--hermes-dir', '--hook-deadline',
     '--hook-event', '--hook-started', '--id', '--legacy-connect-request', '--mailbox', '--messages-dir', '--nonce', '--older', '--openclaw-dir',
