@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
-import { chmodSync, chownSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
@@ -488,7 +489,11 @@ describe('setup --remove', { concurrency: 4 }, () => {
   }))
 
   test('terminal remove stops the board running for that data folder before it removes the files', () => removeHome('setup-remove-2146-stop-', async ({ home }) => {
-    const env = { ...makeEnv(home), ...TTY }
+    // A board script that ran would leave this marker: setup stops the board with its own request instead.
+    const marker = join(home, 'board-script-ran')
+    const preload = join(home, 'mark-board-script.cjs')
+    writeFileSync(preload, `const a = process.argv; if (a[1] === ${JSON.stringify(join(home, '.agent-board', 'agent-board.mjs'))}) require('node:fs').appendFileSync(${JSON.stringify(marker)}, a.slice(1).join(' ') + '\\n')\n`)
+    const env = { ...makeEnv(home), ...TTY, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
     const address = await serveBoard(home, makeEnv(home))
     try {
       assert.equal(await answers(address), true, 'the board answers before the remove')
@@ -497,125 +502,118 @@ describe('setup --remove', { concurrency: 4 }, () => {
       const [, after] = splitAt(result.stdout)
       assert.ok(after.length <= 2, result.stdout)
       assert.equal(await answers(address), false, `no page is left on the board's address\n${result.stdout}`)
+      assert.equal(existsSync(marker), false, `no board script ran: ${existsSync(marker) ? readFileSync(marker, 'utf8') : ''}`)
       for (const file of setupFiles(home)) assert.ok(!existsSync(file), file)
+      // The board took its address record with it, and nothing started it again.
+      await new Promise(done => setTimeout(done, 1500))
+      assert.equal(existsSync(recordOf(home)), false, 'the address record is gone')
+      assert.equal(await answers(address), false, 'no board came back on the address')
     } finally { await stopBoard(home, makeEnv(home)) }
   }))
 
-  test('terminal remove removes nothing when the board cannot be stopped, and says to stop it and run remove again', () => removeHome('setup-remove-2146-stuck-', async ({ home }) => {
-    const preload = join(home, 'stuck-stop.cjs')
-    writeFileSync(preload, "const a = process.argv; if ((a[1] || '').endsWith('agent-board.mjs') && a.includes('stop')) process.exit(1)\n")
-    const env = { ...makeEnv(home), ...TTY, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
-    const read = keptBytes(home)
-    const before = read()
-    const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env, input: 'y\n' })
+  // Where the board leaves the address of the home's board (no XDG_RUNTIME_DIR in these tests), named as board-cli.ts names it.
+  const recordOf = (home, progress = join(home, '.agent-board', 'progress.md')) => {
+    const folder = join(home, '.cache', 'agent-board')
+    mkdirSync(folder, { recursive: true, mode: 0o700 })
+    return join(folder, `agent-board-${createHash('sha256').update(resolve(progress), 'utf8').digest('hex').slice(0, 16)}.json`)
+  }
+  // A stand-in board in its own process: it writes the record for `path` at `file`, answers a POST to /api/close that carries
+  // its token and JSON with `status`, and ends after a 200. Each request it takes is a line in `log`.
+  const standIn = async (home, { file = recordOf(home), path = join(home, '.agent-board', 'progress.md'), status = 200 } = {}) => {
+    const script = join(home, 'stand-in-board.cjs'), log = join(home, 'stand-in-requests.log')
+    writeFileSync(script, [
+      "const http = require('node:http'), fs = require('node:fs')",
+      "const [file, path, status, log] = process.argv.slice(2)",
+      "const server = http.createServer((req, res) => { let body = ''; req.on('data', chunk => { body += chunk }); req.on('end', () => {",
+      "  fs.appendFileSync(log, req.method + ' ' + req.url + '\\n')",
+      "  if (req.method !== 'POST' || req.url !== '/api/close' || req.headers['x-board-token'] !== 'stand-in') { res.writeHead(403); res.end('{}'); return }",
+      "  try { JSON.parse(body) } catch { res.writeHead(400); res.end('{}'); return }",
+      "  res.writeHead(Number(status), { 'content-type': 'application/json' }); res.end('{}', () => { if (status === '200') process.exit(0) })",
+      "}) })",
+      "server.listen(0, '127.0.0.1', () => { const port = server.address().port; fs.writeFileSync(file, JSON.stringify({ pid: process.pid, port, url: 'http://127.0.0.1:' + port + '/?t=stand-in', path, built: '' })); process.stdout.write('ready\\n') })",
+    ].join('\n'))
+    const child = spawn(process.execPath, [script, file, path, String(status), log], { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] })
+    await new Promise((done, fail) => { child.stdout.once('data', done); child.once('exit', () => fail(new Error('the stand-in board ended before it was ready'))) })
+    const requests = () => existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : []
+    return { child, requests, stop: () => { try { child.kill() } catch {} } }
+  }
+  const removeYes = (home, env = {}) => answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env: { ...makeEnv(home), ...TTY, ...env }, input: 'y\n' })
+  const stoppedNothing = (home, result, read, before) => {
     assert.equal(result.status, 1, result.stderr + result.stdout)
     const [, after] = splitAt(result.stdout)
     assert.equal(after.length, 1, result.stdout)
     assert.match(after[0], /^The board could not be stopped, so nothing was removed\. Stop it with npx @wenyuchiou\/agent-board stop, then run remove again\.$/, result.stdout)
-    // The stop command it names still runs: the board script it needs is kept.
     for (const file of setupFiles(home)) assert.ok(existsSync(file), file)
     assert.deepEqual(read(), before)
+  }
+
+  test('terminal remove removes nothing when the board answers that it cannot close yet, and says to stop it and run remove again', () => removeHome('setup-remove-2146-busy-', async ({ home }) => {
+    const board = await standIn(home, { status: 409 })
+    try {
+      const read = keptBytes(home)
+      const before = read()
+      stoppedNothing(home, await removeYes(home), read, before)
+      assert.deepEqual(board.requests(), ['POST /api/close'])
+    } finally { board.stop() }
   }))
 
-  // Only as root can the test give the board script to another account; CI runs as a plain account and skips it.
-  const isRoot = typeof process.getuid === 'function' && process.getuid() === 0
-  test('terminal remove does not run a board script another account owns, and removes nothing', { skip: !isRoot && 'needs root to give the script to another account' }, () => removeHome('setup-remove-2146-owner-', async ({ home }) => {
-    const script = join(home, '.agent-board', 'agent-board.mjs')
-    const marker = join(home, 'ran.txt')
-    const preload = join(home, 'mark-run.cjs')
-    writeFileSync(preload, "const a = process.argv; if ((a[1] || '').endsWith('agent-board.mjs') && a.includes('stop')) { require('node:fs').writeFileSync(process.env.RAN_MARKER, 'ran'); process.exit(0) }\n")
-    chownSync(script, 65534, 65534)
-    const env = { ...makeEnv(home), ...TTY, RAN_MARKER: marker, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
-    const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env, input: 'y\n' })
-    assert.equal(result.status, 1, result.stderr + result.stdout)
-    assert.ok(!existsSync(marker), `the board script of another account did not run\n${result.stdout}`)
-    const [, after] = splitAt(result.stdout)
-    assert.match(after.join('\n'), /could not be stopped, so nothing was removed/, result.stdout)
-    for (const file of setupFiles(home)) assert.ok(existsSync(file), file)
+  test('terminal remove removes nothing while a running process holds a record that names another board', () => removeHome('setup-remove-2146-path-', async ({ home }) => {
+    const board = await standIn(home, { path: join(home, 'other', 'progress.md') })
+    try {
+      const read = keptBytes(home)
+      const before = read()
+      stoppedNothing(home, await removeYes(home), read, before)
+      assert.deepEqual(board.requests(), [], 'no request goes to a board the record does not name')
+    } finally { board.stop() }
   }))
 
-  test('without an account id to compare, terminal remove runs no board script outside the running account\'s home', () => removeHome('setup-remove-2146-nouid-', async ({ home }) => {
-    const other = mkdtempSync(join(tmpdir(), 'setup-remove-2146-runner-'))
-    try {
-      const marker = join(home, 'ran.txt')
-      const preload = join(other, 'no-uid.cjs')
-      writeFileSync(preload, [
-        "const a = process.argv",
-        "if ((a[1] || '').endsWith('setup-agent.mjs')) { delete process.getuid }",
-        "if ((a[1] || '').endsWith('agent-board.mjs') && a.includes('stop')) { require('node:fs').writeFileSync(process.env.RAN_MARKER, 'ran'); process.exit(0) }",
-      ].join('\n'))
-      // The running account's home is another folder, as when one account removes another's setup with --home.
-      const env = { ...makeEnv(home), ...TTY, HOME: other, USERPROFILE: other, RAN_MARKER: marker, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
-      const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env, input: 'y\n' })
-      assert.equal(result.status, 1, result.stderr + result.stdout)
-      assert.ok(!existsSync(marker), `the board script outside this account's home did not run\n${result.stdout}`)
-      assert.match(splitAt(result.stdout)[1].join('\n'), /could not be stopped, so nothing was removed/, result.stdout)
-      for (const file of setupFiles(home)) assert.ok(existsSync(file), file)
-    } finally { rmSync(other, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 }) }
+  test('terminal remove counts a record whose process has ended as no board and removes the files', () => removeHome('setup-remove-2146-dead-', async ({ home }) => {
+    const ended = spawn(process.execPath, ['-e', ''], { windowsHide: true })
+    await new Promise(done => ended.once('exit', done))
+    writeFileSync(recordOf(home), JSON.stringify({ pid: ended.pid, port: 9, url: 'http://127.0.0.1:9/?t=gone', path: join(home, '.agent-board', 'progress.md'), built: '' }))
+    const result = await removeYes(home)
+    assert.equal(result.status, 0, result.stderr + result.stdout)
+    assert.match(splitAt(result.stdout)[1].join('\n'), /^Removed from: Codex, Cursor\./m, result.stdout)
+    for (const file of setupFiles(home)) assert.ok(!existsSync(file), file)
   }))
 
-  test('without an account id to compare, terminal remove runs no board script that a link inside the home leads outside of', async () => {
-    const home = mkdtempSync(join(tmpdir(), 'setup-remove-2146-link-'))
-    const other = mkdtempSync(join(tmpdir(), 'setup-remove-2146-runner-'))
+  test('terminal remove stops a board that checks only its token and JSON, as 0.25.0 does, and removes the files', () => removeHome('setup-remove-2146-old-', async ({ home }) => {
+    const board = await standIn(home)
     try {
-      // A link inside the running account's home (a junction on Windows) that leads to another account's setup, which
-      // was set up through that link.
-      const link = join(other, 'linked-home')
-      symlinkSync(home, link, 'junction')
-      const install = await runNode(installer, ['--home', link, '--lang', 'en', '--agent', 'codex,cursor', '--apply'], { cwd: home, env: makeEnv(link) })
-      assert.equal(install.status, 0, install.stderr)
-      const marker = join(home, 'ran.txt')
-      const preload = join(other, 'no-uid.cjs')
-      writeFileSync(preload, [
-        "const a = process.argv",
-        "if ((a[1] || '').endsWith('setup-agent.mjs')) { delete process.getuid }",
-        "if ((a[1] || '').endsWith('agent-board.mjs') && a.includes('stop')) { require('node:fs').writeFileSync(process.env.RAN_MARKER, 'ran'); process.exit(0) }",
-      ].join('\n'))
-      const env = { ...makeEnv(link), ...TTY, HOME: other, USERPROFILE: other, RAN_MARKER: marker, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
-      const result = await answered(installer, ['--home', link, '--lang', 'en', '--remove'], { cwd: home, env, input: 'y\n' })
-      assert.equal(result.status, 1, result.stderr + result.stdout)
-      assert.ok(!existsSync(marker), `the board script behind the link did not run\n${result.stdout}`)
-      assert.match(splitAt(result.stdout)[1].join('\n'), /could not be stopped, so nothing was removed/, result.stdout)
-      for (const file of setupFiles(home)) assert.ok(existsSync(file), file)
-    } finally {
-      rmSync(other, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
-      rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
-    }
-  })
-
-  test('terminal remove runs no board script in a folder another account could swap it in', { skip: process.platform === 'win32' && 'POSIX folder modes' }, () => removeHome('setup-remove-2146-swap-', async ({ home }) => {
-    const marker = join(home, 'ran.txt')
-    const preload = join(home, 'mark-run.cjs')
-    writeFileSync(preload, "const a = process.argv; if ((a[1] || '').endsWith('agent-board.mjs') && a.includes('stop')) { require('node:fs').writeFileSync(process.env.RAN_MARKER, 'ran'); process.exit(0) }\n")
-    // Any account may rename files in the data folder, so the script checked could be another one when it runs.
-    chmodSync(join(home, '.agent-board'), 0o777)
-    try {
-      const env = { ...makeEnv(home), ...TTY, RAN_MARKER: marker, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
-      const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env, input: 'y\n' })
-      assert.equal(result.status, 1, result.stderr + result.stdout)
-      assert.ok(!existsSync(marker), `the board script in a folder others can write did not run\n${result.stdout}`)
-      assert.match(splitAt(result.stdout)[1].join('\n'), /could not be stopped, so nothing was removed/, result.stdout)
-      for (const file of setupFiles(home)) assert.ok(existsSync(file), file)
-    } finally { chmodSync(join(home, '.agent-board'), 0o700) }
+      const result = await removeYes(home)
+      assert.equal(result.status, 0, result.stderr + result.stdout)
+      assert.deepEqual(board.requests(), ['POST /api/close'])
+      assert.match(splitAt(result.stdout)[1].join('\n'), /^Removed from: Codex, Cursor\./m, result.stdout)
+      for (const file of setupFiles(home)) assert.ok(!existsSync(file), file)
+    } finally { board.stop() }
   }))
 
-  // A script or folder that a group or another account can write: the board script is not run, and nothing is removed.
-  const writableNotRun = (target, mode) => () => removeHome('setup-remove-2146-group-', async ({ home }) => {
-    const marker = join(home, 'ran.txt')
-    const preload = join(home, 'mark-run.cjs')
-    writeFileSync(preload, "const a = process.argv; if ((a[1] || '').endsWith('agent-board.mjs') && a.includes('stop')) { require('node:fs').writeFileSync(process.env.RAN_MARKER, 'ran'); process.exit(0) }\n")
-    const changed = join(home, '.agent-board', target)
-    chmodSync(changed, mode)
+  test('terminal remove does not follow a board record that is a link, and removes nothing', { skip: process.platform === 'win32' && 'making a link needs rights a Windows runner may not have' }, () => removeHome('setup-remove-2146-link-', async ({ home }) => {
+    const real = join(home, 'elsewhere.json')
+    const board = await standIn(home, { file: real })
     try {
-      const env = { ...makeEnv(home), ...TTY, RAN_MARKER: marker, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
-      const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env, input: 'y\n' })
-      assert.equal(result.status, 1, result.stderr + result.stdout)
-      assert.ok(!existsSync(marker), `the board script did not run\n${result.stdout}`)
-      for (const file of setupFiles(home)) assert.ok(existsSync(file), file)
-    } finally { chmodSync(changed, target ? 0o600 : 0o700) }
-  })
-  test('terminal remove runs no board script that others can write', { skip: process.platform === 'win32' && 'POSIX modes' }, writableNotRun('agent-board.mjs', 0o666))
-  test('terminal remove runs no board script in a data folder its group can write', { skip: process.platform === 'win32' && 'POSIX modes' }, writableNotRun('', 0o770))
+      symlinkSync(real, recordOf(home))
+      const read = keptBytes(home)
+      const before = read()
+      stoppedNothing(home, await removeYes(home), read, before)
+      assert.deepEqual(board.requests(), [])
+    } finally { board.stop() }
+  }))
+
+  test('terminal remove stops the board in a data folder its group can write, and runs no file from that folder', { skip: process.platform === 'win32' && 'POSIX modes' }, () => removeHome('setup-remove-2146-group-', async ({ home }) => {
+    chmodSync(join(home, '.agent-board'), 0o770)
+    const address = await serveBoard(home, makeEnv(home))
+    try {
+      const marker = join(home, 'board-script-ran')
+      const preload = join(home, 'mark-board-script.cjs')
+      writeFileSync(preload, `const a = process.argv; if (a[1] === ${JSON.stringify(join(home, '.agent-board', 'agent-board.mjs'))}) require('node:fs').appendFileSync(${JSON.stringify(marker)}, a.slice(1).join(' ') + '\\n')\n`)
+      const result = await removeYes(home, { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` })
+      assert.equal(result.status, 0, result.stderr + result.stdout)
+      assert.equal(await answers(address), false, `the board is stopped\n${result.stdout}`)
+      assert.equal(existsSync(marker), false, `no board script ran: ${existsSync(marker) ? readFileSync(marker, 'utf8') : ''}`)
+      for (const file of setupFiles(home)) assert.ok(!existsSync(file), file)
+    } finally { await stopBoard(home, makeEnv(home)) }
+  }))
 
   test('terminal remove leaves the board running when another agent stays', () => removeHome('setup-remove-2146-one-', async ({ home }) => {
     const env = { ...makeEnv(home), ...TTY }
@@ -725,7 +723,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
       assert.equal(await answers(own), true)
       assert.equal(await answers(elsewhere), true)
       const env = { ...makeEnv(home), ...TTY, CLAUDE_PROGRESS_FILE: other }
-      const result = await answered(installer, ['--home', home, '--data-dir', join(home, '.agent-board'), '--lang', 'en', '--remove'], { cwd: home, env, input: 'y\n' })
+      const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env, input: 'y\n' })
       assert.equal(result.status, 0, result.stderr + result.stdout)
       assert.equal(await answers(elsewhere), true, `the other board keeps running\n${result.stdout}`)
       assert.equal(await answers(own), false, `the data folder's own board is stopped\n${result.stdout}`)

@@ -3479,17 +3479,8 @@ const openPageSurface = async (): Promise<void> => {
 }
 
 const stopBoard = async (): Promise<void> => {
-  // An address record that is there but does not read (cut short, or not this account's) cannot say whether a board still
-  // runs, so the stop does not say none runs: setup's remove takes "none" as leave to remove the board's files (#2146).
-  let isUnread = false
-  try { isUnread = existsSync(serveFile()) && readRunning() === null } catch {}
   const found = await runningPage(false, false, undefined, true)
   if (found === null) {
-    if (isUnread) {
-      process.stdout.write(`${s.serveNotStopped}\n`)
-      process.exitCode = 1
-      return
-    }
     process.stdout.write(`${s.serveNoneRunning}\n`)
     return
   }
