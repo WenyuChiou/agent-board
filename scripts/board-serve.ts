@@ -22,7 +22,7 @@ import type { ReceiverRoutes } from '../hooks/messaging'
 import { SURFACE_IDS, address, agentOf, isRecordedRoute } from '../hooks/messaging'
 import type { SendDecision } from '../hooks/messaging'
 import { RECEIVER_ROUTES } from '../hooks/receiver-routes'
-import { cardSendKey, cutNotes, handledOnly, isSame, itemOf, lanAddress, listModel, localHosts, pagePolicy, replyText, requestProblem, routeText, sendKey, sendPlan, serveAction, serveModel, servePage, sessionState, worktreeRepoName } from '../hooks/serve'
+import { cardSendKey, cutNotes, handledOnly, isSame, itemOf, lanAddress, listModel, localHosts, pageListModel, pagePolicy, replyText, requestProblem, routeText, sendKey, sendPlan, serveAction, serveModel, servePage, sessionState, shelfOf, worktreeRepoName } from '../hooks/serve'
 import type { AgentTarget, View } from '../hooks/view'
 import { RELEASED } from '../hooks/released'
 import { checkLiveResumeRecord, isFolder, runSendPlan } from './background-resume'
@@ -1128,6 +1128,8 @@ export const startServer = (o: ServeOptions): void => {
         // A file the board cannot read is named on the page, which would otherwise say it is offline. The page
         // is always the grouped one; the old ?group=agent address asks for what every address gets now.
         const ifNoneMatch = req.headers['if-none-match']
+        // Readers that compare complete snapshots can explicitly request the older, unfolded representation.
+        const projectModel = url.searchParams.get('shelves') === 'all' ? listModel : pageListModel
         // Answers with the board, or with the note of a file it could not read; an unchanged board is
         // answered (304) only when isLast, and otherwise left waiting. Says whether it answered.
         const answer = (isLast: boolean): boolean => {
@@ -1140,7 +1142,7 @@ export const startServer = (o: ServeOptions): void => {
             if (!isLan) refreshApprovalFiles(now)
             const refusal = !isLan ? formatRefusal(rawRefusal, lastPassedAskAt, o.s) : undefined
             const approvalsShown = approvalsPayload([...approvals.values()].map(one => one.item), view, isLan, !isLan && secretOf(req.headers, now) !== '', o.s, { isLockdown: isApprovalOff, isOff: !isLan && isUserOff, refusal })
-            const payload = { model: listModel(serveModel(view, o.pending(false), o.s, sending, isLan, isLan ? handledOnly(state) : state, o.allowResume, group, o.routes)), replies: [...replies.values()], messaging: isLan ? undefined : state, barStyle: o.barStyle?.() ?? 'ink', lang: o.language?.() ?? 'auto', now, ...(approvalsShown === undefined ? {} : { approvals: approvalsShown }), ...(!isLan && front !== null && now < front.until ? { front: front.mark } : {}) }
+            const payload = { model: projectModel(serveModel(view, o.pending(false), o.s, sending, isLan, isLan ? handledOnly(state) : state, o.allowResume, group, o.routes)), replies: [...replies.values()], messaging: isLan ? undefined : state, barStyle: o.barStyle?.() ?? 'ink', lang: o.language?.() ?? 'auto', now, ...(approvalsShown === undefined ? {} : { approvals: approvalsShown }), ...(!isLan && front !== null && now < front.until ? { front: front.mark } : {}) }
             // The page already compares its clock at minute precision. Keep that refresh boundary
             // without treating each millisecond as changed content; replies and receipts stay exact.
             const fingerprint = JSON.stringify(payload, (key, value) => key === 'now' ? Math.floor(value / 60000) : value)
@@ -1182,6 +1184,11 @@ export const startServer = (o: ServeOptions): void => {
           const state = messaging.snapshot(now, o.reports?.(false))
           const group = { now, repoOf, versions: { board: boardVersion, package: packageVersion }, unreadable: view.unreadable ?? [], ...(olderScript === undefined ? {} : { olderScript }) }
           const model = serveModel(view, o.pending(false), o.s, sending, isLan, isLan ? handledOnly(state) : state, o.allowResume, group, o.routes)
+          const shelf = url.searchParams.get('shelf')
+          if (shelf !== null) {
+            const rows = shelfOf(model, shelf)
+            return rows === null ? json(res, 404, {}) : json(res, 200, rows)
+          }
           // A search asks for every note the list cut, at once.
           if (url.searchParams.get('notes') === 'cut') return json(res, 200, { notes: cutNotes(model) })
           const item = itemOf(model, url.searchParams.get('key') ?? '')
