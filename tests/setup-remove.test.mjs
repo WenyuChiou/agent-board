@@ -479,13 +479,23 @@ describe('setup --remove', { concurrency: 4 }, () => {
     assert.ok(!text.includes(others), `the other board's lock file is not named\n${result.stdout}`)
   }))
 
-  test('removing one AI in a terminal says nothing about the direct command when its folder only shares the script\'s name (#2311)', () => removeHome('setup-remove-2311-folder-name-', async ({ home }) => {
-    const env = { ...makeEnv(home), ...TTY, CODEX_HOME: join(home, 'hosts', 'agent-board.mjs') }
-    const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove', '--agent', 'codex'], { cwd: home, env, input: 'y\n' })
-    assert.equal(result.status, 0, result.stderr + result.stdout)
-    assert.ok(existsSync(join(home, '.agent-board', 'agent-board.mjs')), `Cursor keeps the board script\n${result.stdout}`)
-    assert.ok(!result.stdout.includes('The direct node command stops working'), result.stdout)
-  }, { CODEX_HOME: join(tmpdir(), 'unused') }))
+  // A data folder setup made, named like the script: removing the empty folder is not removing the board script (#2311).
+  test('a terminal remove whose board script was already gone says nothing about the direct command when its data folder shares the script\'s name (#2311)', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'setup-remove-2311-folder-name-'))
+    try {
+      const data = join(home, 'boards', 'agent-board.mjs')
+      const place = ['--home', home, '--lang', 'en', '--data-dir', data, '--progress-file', join(home, 'notes', 'progress.md')]
+      const install = await runNode(installer, [...place, '--agent', 'codex', '--apply'], { cwd: home, env: makeEnv(home) })
+      assert.equal(install.status, 0, install.stderr)
+      rmSync(join(data, 'agent-board.mjs'))
+      const result = await answered(installer, [...place, '--remove'], { cwd: home, env: { ...makeEnv(home), ...TTY }, input: 'y\n' })
+      assert.equal(result.status, 0, result.stderr + result.stdout)
+      assert.ok(!existsSync(data), `the empty data folder goes\n${result.stdout}`)
+      assert.ok(!result.stdout.includes('The direct node command stops working'), result.stdout)
+    } finally {
+      rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
+    }
+  })
 
   test('with a progress file of another name, the kept list still names progress-inbox, the page state and its own run cursor', async () => {
     const home = mkdtempSync(join(tmpdir(), 'setup-remove-1244-custom-'))
