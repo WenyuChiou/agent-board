@@ -1083,9 +1083,16 @@ const main = () => {
     const isBoardGoing = now.filter(plan => !plan.conflicts.length).flatMap(plan => plan.changes).some(change => change.action === 'remove' && change.file.endsWith('agent-board.mjs'))
     const launcher = command ? command.replace(/\s+(?:setup|remove)\s*$/, '') : 'npx @wenyuchiou/agent-board'
     if (isBoardGoing) {
-      const stop = startOwn(first.script ?? join(first.data, 'agent-board.mjs'), [...boardStep(first, undefined, []).argv, 'stop'], { encoding: 'utf8', windowsHide: true })
+      const boardScript = first.script ?? join(first.data, 'agent-board.mjs')
+      // A script another account owns is not run with this account's rights (a root `remove --home` for someone else's
+      // setup): its board counts as not stopped, so nothing is removed.
+      let isOwnScript = true
+      if (typeof process.getuid === 'function') {
+        try { isOwnScript = statSync(boardScript).uid === process.getuid() } catch { isOwnScript = false }
+      }
+      const stop = isOwnScript ? startOwn(boardScript, [...boardStep(first, undefined, []).argv, 'stop'], { encoding: 'utf8', windowsHide: true }) : undefined
       // A board left running keeps its script, so the stop command named here can still run it.
-      if (stop.error || stop.status !== 0) {
+      if (!stop || stop.error || stop.status !== 0) {
         process.exitCode = 1
         process.stdout.write(`${words('removeStopFailed', { command: `${launcher} stop` })}\n`)
         return
