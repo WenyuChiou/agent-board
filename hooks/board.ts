@@ -1,6 +1,6 @@
 import { ZH_TW } from './i18n'
 import type { Strings } from './i18n'
-import { boardCounts } from './board-status'
+import { boardCounts, currentBoardModel } from './board-status'
 import type { QueuedMessaging } from './board-status'
 import { formatMessageStatus, latestRowMessage } from './cli-send'
 import { lastQuestionInProse, normalizeReply } from './digest'
@@ -11,6 +11,7 @@ import { inboxOrder, isBoardTurn, isTranscriptPath, readTurn, transcriptTail, tu
 import { localDay, parseJournal, progressReport } from './journal'
 import { DARK, LIGHT } from './palette'
 import { barPieces, barRole, DEFAULT_BAR_STYLE } from './progress-bar'
+import { NEEDS_SHOWN } from './question-aging'
 import type { BarRole, BarStyle } from './progress-bar'
 import type { Tone } from './palette'
 import { homeForms, redact } from './redact'
@@ -25,7 +26,7 @@ import type { TidyPreview } from './tidy'
 // `/progress connect` writes beside progress.md prints it in a terminal (once, or live with
 // --watch), and each agent's board command shows it. It reads; it never writes progress.md.
 
-export const BOARD_WAITING_SHOWN = 7
+export const BOARD_WAITING_SHOWN = NEEDS_SHOWN
 export const BOARD_ACTIVE_SHOWN = 5
 export const PRINT_MAX_LINES = 40
 export const WATCH_MAX_LINES = 24
@@ -354,26 +355,20 @@ const liveRows = (view: View): TaskRow[] => {
   return [...view.due, ...view.groups.flatMap(group => group.rows)].filter((row, index, all) => !shelved.has(row.key) && all.findIndex(one => one.key === row.key) === index)
 }
 
-const blockedRows = (view: View): TaskRow[] => liveRows(view).filter(row => rowNeedsYou(row)?.kind === 'stuck')
-
-// What waits on the person: the questions of the work on the board, then those in turns no
-// session has taken in yet. Questions marked answered are not in `view.waiting`. `named` says
-// how a project is told (the chat shows the home folder's name as `~`).
-const asksOf = (view: View, pending: readonly PendingTurn[], s: Strings, named: (project: string) => string = project => project, label: (agent: string) => string = agent => agent): Array<{ where: string; text: string; task: string; mayBeClosed?: true; source?: WaitingItem }> => [
-  ...view.waiting.map(item => ({
-    source: item,
-    where: [named(item.project), label(item.agent)].filter(part => part !== '').join(' · '),
-    text: `${s.chip(s.ask[item.kind])}${item.text}${item.note ? ` — ${item.note}` : ''}`,
-    task: item.task,
-    ...(item.mayBeClosed === true ? { mayBeClosed: true as const } : {}),
-  })),
-  ...remainingInbox(view, pending).filter(turn => turn.isQuestion).map(turn => ({ where: [named(turn.project), label(turn.agent)].filter(part => part !== '').join(' · '), text: turn.text, task: '' })),
-  ...blockedRows(view).map(row => ({
-    where: [named(row.project), label(row.agent)].filter(part => part !== '').join(' · '),
-    text: s.pgNeedsWhy(rowNeedsYou(row)!.reason),
-    task: row.title,
-  })),
-]
+// `named` describes the project as each reader sees it, including `~` in chat.
+const asksOf = (lines: readonly BoardItem[], s: Strings, named: (project: string) => string = project => project, label: (agent: string) => string = agent => agent): Array<{ where: string; text: string; task: string; mayBeClosed?: true; source?: WaitingItem }> =>
+  lines.map(line => {
+    if (line.type === 'turn') return { where: [named(line.turn.project), label(line.turn.agent)].filter(part => part !== '').join(' · '), text: line.turn.text, task: '' }
+    if (line.type === 'row') return { where: [named(line.row.project), label(line.row.agent)].filter(part => part !== '').join(' · '), text: s.pgNeedsWhy(rowNeedsYou(line.row)!.reason), task: line.row.title }
+    const item = line.ask
+    return {
+      source: item,
+      where: [named(item.project), label(item.agent)].filter(part => part !== '').join(' · '),
+      text: `${s.chip(s.ask[item.kind])}${item.text}${item.note ? ` — ${item.note}` : ''}`,
+      task: item.task,
+      ...(item.mayBeClosed === true ? { mayBeClosed: true as const } : {}),
+    }
+  })
 
 export const boardText = (view: View, pending: readonly PendingTurn[], s: Strings = ZH_TW, o: BoardOptions = { width: 80, isColor: false }, done: readonly string[] = []): string => {
   const c = paint(o)
@@ -387,7 +382,13 @@ export const boardText = (view: View, pending: readonly PendingTurn[], s: String
     return head
   }
 
-  const asks = asksOf(view, pending, s, project => project, agent => agentLabel(agent, s))
+  const shelves = boardShelves(view, pending, s, o.messaging)
+  const asks = asksOf(shelves.current, s, project => project, agent => agentLabel(agent, s))
+  const otherShelves = [
+    { title: s.boardQueuedCount(shelves.handled.length), items: shelves.handled, isHandled: true },
+    { title: s.groupOlderCount(shelves.earlier.length), items: shelves.earlier },
+    { title: s.groupWaitOthersCount(shelves.waitingOthers.length), items: shelves.waitingOthers },
+  ]
   const recentExtra = (view.doneRows ?? []).filter(row => row.confirm != null && !view.recent.some(one => one.key === row.key))
   const recentList = [...view.recent, ...recentExtra]
   const groupRows = view.groups.flatMap(group => group.rows)
@@ -397,8 +398,8 @@ export const boardText = (view: View, pending: readonly PendingTurn[], s: String
   const renderCapped = (): string => {
     const lines = headerLines()
     const capped = cappedLists(asks, groupRows)
-    for (const [title, items] of [[s.sectionQuestionReminders, view.reminder ?? []], [s.sectionOlderQuestions, view.older ?? []]] as const) {
-      if (items.length > 0) lines.push(c('quiet', `${title} (${items.length}) · --all`))
+    for (const { title, items } of otherShelves) {
+      if (items.length > 0) lines.push(c('quiet', `${title} · --all`))
     }
     if (asks.length === 0) {
       lines.push(c('done', s.nothingForYou), ...hidden, '')
@@ -472,15 +473,17 @@ export const boardText = (view: View, pending: readonly PendingTurn[], s: String
   }
   const lines = headerLines()
 
-  for (const [title, items] of [[s.sectionQuestionReminders, view.reminder ?? []], [s.sectionOlderQuestions, view.older ?? []]] as const) {
+  for (const { title, items, isHandled } of otherShelves) {
     if (items.length === 0) continue
     const isOpen = o.isIdleOpen || o.isQuestionsOpen
-    lines.push(`${title} (${items.length})${isOpen ? '' : ' · --all'}`)
-    if (isOpen) for (const item of items) {
-      lines.push(`  ${cut(`${questionHead(item.project, item.task)} · ${item.when}`, o.width - 4)}`, `    ${cut(`${item.text}${item.note ? ` — ${item.note}` : ''}`, o.width - 6)}`)
-      // A kept question shows only the answer sent to it, as the page's card does: its session has moved on.
-      const message = messageLine(view, { ...item, nativeSession: undefined }, s, o)
+    lines.push(`${title}${isOpen ? '' : ' · --all'}`)
+    if (isOpen) for (const item of asksOf(items, s)) {
+      const head = questionHead(item.where, item.task)
+      const when = item.source?.when
+      lines.push(`  ${cut(when ? `${head} · ${when}` : head, o.width - 4)}`, `    ${cut(item.text, o.width - 6)}`)
+      const message = item.source === undefined ? null : messageLine(view, isHandled ? item.source : { ...item.source, nativeSession: undefined }, s, o)
       if (message !== null) lines.push(message)
+      if (item.mayBeClosed === true) lines.push(`    ${c('quiet', cut(s.windowMayBeClosed, o.width - 6))}`)
     }
   }
   // Questions marked answered in a pane are left out, and counted so they are not lost.
@@ -622,7 +625,7 @@ export const chatText = (
   const folder = home.replace(/[\\/]+$/, '').split(/[\\/]/).at(-1) ?? ''
   const isHome = (name: string): boolean => folder !== '' && (isWindows ? name.toLowerCase() === folder.toLowerCase() : name === folder)
   const named = (project: string): string => (isHome(project) ? '~' : project)
-  const asks = asksOf(view, pending, s, named)
+  const asks = asksOf(boardShelves(view, pending, s, messaging).current, s, named)
   const rows = [...view.due.map(row => ({ row, mark: '⚑' })), ...view.groups.flatMap(group => group.rows.map(row => ({ row, mark: '▸' })))]
   // Each item is cut whole, never in the middle. A heading belongs to its first item.
   const items: string[] = [chatLine(countLine(view, pending, s, paint({ isColor: false }), messaging), 0, home, isWindows)]
@@ -702,10 +705,11 @@ export const chatText = (
 // to the agent that asked. What it can do is what the pane does; the writes themselves are
 // the script's, through the same pure functions the pane uses (setManualStep, takeTask).
 
-export type BoardItem =
+export type BoardItem = (
   | { type: 'ask'; key: string; ask: WaitingItem }
   | { type: 'row'; key: string; row: TaskRow }
   | { type: 'turn'; key: string; turn: PendingTurn }
+) & { shelf?: 'earlier' | 'waitingOthers' | 'handled'; isReviewOnly?: true }
 
 // `key` is the chosen line's, so the choice stays on it when lines above it come or go. `seen`
 // holds each line's fingerprint as the last draw showed it (null before the first draw).
@@ -735,8 +739,16 @@ export const emptyBoardState: BoardState = { selected: 0, key: null, open: null,
 // The line on screen that the keys act on. A line whose key is gone was replaced under the
 // cursor since the screen was drawn; isGone stops a key from acting on a line not yet seen.
 const chosen = (state: BoardState, items: readonly BoardItem[]): number => {
-  const byKey = state.key === null ? -1 : items.findIndex(item => item.key === state.key)
-  return byKey >= 0 ? byKey : Math.min(state.selected, Math.max(0, items.length - 1))
+  // A press can change the order or remove its card. Keep its result on screen after the redraw.
+  const result = state.result?.revision === null ? state.result : undefined
+  const key = state.key ?? result?.key
+  const byKey = key === undefined ? -1 : items.findIndex(item => item.key === key)
+  if (byKey >= 0) return byKey
+  if (state.key === null && result !== undefined) {
+    const hosts = items.filter(item => item.type === 'row' && item.row.title === result.label)
+    if (hosts.length === 1) return items.indexOf(hosts[0]!)
+  }
+  return Math.min(state.selected, Math.max(0, items.length - 1))
 }
 
 // In the order the screen shows them: what waits on you, each project's work, then turns
@@ -787,6 +799,35 @@ export const boardItems = (view: View, pending: readonly PendingTurn[], isIdleOp
     ...[...recentRows, ...extraDoneRows].map(row => ({ type: 'row' as const, key: `row:${row.key}`, row: guardedRow(row) })),
   ]
 }
+
+// The terminal draws the same cards as the page. The original item and key still guard each press.
+const boardShelves = (view: View, pending: readonly PendingTurn[], s: Strings, messaging?: QueuedMessaging, isIdleOpen = false, routes?: BoardOptions['routes']) => {
+  const model = currentBoardModel(view, pending, s, view.now, messaging, routes === undefined ? undefined : new Set(Object.keys(routes)))
+  const needs = model.view!.needs
+  const raw = boardItems(view, pending, isIdleOpen, true)
+  const byKey = new Map(raw.map(item => [item.key, item]))
+  const cards = (refs: typeof needs.cards, shelf?: BoardItem['shelf']): BoardItem[] => refs.flatMap(ref => {
+    const item = byKey.get(ref.sourceKey ?? ref.key.replace(/^stuck:/, ''))
+    return item === undefined ? [] : [{ ...item, shelf, ...(shelf === 'earlier' && ref.isAnswerableEarlier !== true ? { isReviewOnly: true as const } : {}) }]
+  })
+  const handledKeys = new Set(needs.handled)
+  const current = cards(needs.cards.filter(ref => !handledKeys.has(ref.key)))
+  const handled = cards(needs.cards.filter(ref => handledKeys.has(ref.key)), 'handled')
+  const earlier = cards(needs.older, 'earlier')
+  const waitingOthers = cards(needs.waitingOthers, 'waitingOthers')
+  const currentKeys = new Set(current.map(item => item.key))
+  const listedKeys = new Set([...current, ...handled].map(item => item.key))
+  const rest = raw.filter(item => !listedKeys.has(item.key) && (item.type === 'row' || item.type === 'turn' && !item.turn.isQuestion))
+  return { current, handled, earlier, waitingOthers, rest, currentKeys }
+}
+
+const watchItems = ({ current, handled, earlier, waitingOthers, rest }: ReturnType<typeof boardShelves>, state: BoardState): BoardItem[] => {
+  const receipts = state.isOlderOpen || state.isIdleOpen ? handled : handled.slice(0, BOARD_WAITING_SHOWN)
+  return [...current, ...receipts, ...(state.isOlderOpen ? [...earlier, ...waitingOthers] : []), ...rest]
+}
+
+export const boardWatchItems = (view: View, pending: readonly PendingTurn[], state: BoardState, s: Strings, messaging?: QueuedMessaging, routes?: BoardOptions['routes']): BoardItem[] =>
+  watchItems(boardShelves(view, pending, s, messaging, state.isIdleOpen, routes), state)
 
 // How many hand-kept tasks and questions of `items` share this one's project and title. Two
 // such tasks have no block id to tell them apart and the second one is keyed `#2`; once the
@@ -858,13 +899,13 @@ export const answersOf = (ask: WaitingItem, s: Strings): string[] =>
 // on screen, or on nothing if that line has gone, and with every line's fingerprint as drawn.
 // The script calls it each time it draws, and only then.
 export const pinned = (state: BoardState, items: readonly BoardItem[]): BoardState => {
+  const at = chosen(state, items)
   if (state.result !== undefined) {
     const item = items.find(item => item.key === state.result?.key)
     const revision = item === undefined ? '' : fingerprint(item, items)
     if (state.result.revision === null) state = { ...state, result: { ...state.result, revision } }
     else if (state.result.revision !== revision) state = { ...state, result: undefined, note: '', copyText: undefined }
   }
-  const at = chosen(state, items)
   if (state.key !== null && items[at]?.key !== state.key) return state
 
   return {
@@ -907,16 +948,16 @@ export const boardKey = (state: BoardState, key: string, items: readonly BoardIt
   if (key === 'enter' || key === ' ') return { state: { ...state, selected: at, key: item.key, open: state.open === item.key ? null : item.key, note: state.open === item.key ? s.pressClosed : s.pressOpened, tone: 'done' }, action: null }
   if (item.type === 'ask') {
     const { ask } = item
-    if (key === 'x' && ask.step !== null) {
+    if (key === 'x' && item.isReviewOnly !== true && ask.step !== null) {
       if (state.seen !== null && state.seenTicks?.[item.key] !== fingerprint(item, items, true)) return changed
       return { state, action: { type: 'tick', ref: guardStep(ask.step, items) } }
     }
     if (key === 'h' && ask.hideKey !== '' && ask.canHide !== false) return { state, action: { type: 'hide', key: ask.hideKey, text: ask.text } }
-    if (key === 'c' && (ask.command ?? ask.link) !== null) return { state, action: { type: 'copy', text: plain((ask.command ?? ask.link) as string) } }
+    if (key === 'c' && item.isReviewOnly !== true && (ask.command ?? ask.link) !== null) return { state, action: { type: 'copy', text: plain((ask.command ?? ask.link) as string) } }
     // Copy an actionable command on demand; a raw session id is not a clipboard action.
     const back = replyHint(ask, s).reopen
-    if (key === 'c' && back !== null) return { state, action: { type: 'copy', text: plain(back) } }
-    const answers = answersOf(ask, s)
+    if (key === 'c' && item.isReviewOnly !== true && back !== null) return { state, action: { type: 'copy', text: plain(back) } }
+    const answers = item.isReviewOnly === true ? [] : answersOf(ask, s)
     const pick = ask.kind === 'confirm' ? ['y', 'n'].indexOf(key) : /^[1-9]$/.test(key) ? Number(key) - 1 : -1
     const answer = pick >= 0 ? answers[pick] : undefined
     // Where the running page can answer into the session, the key sends the answer, as the
@@ -949,12 +990,12 @@ const keysFor = (item: BoardItem | undefined, s: Strings, routes: Readonly<Recor
   if (item === undefined) return []
   if (item.type === 'ask') {
     const { ask } = item
-    const answers = answersOf(ask, s)
+    const answers = item.isReviewOnly === true ? [] : answersOf(ask, s)
     const isSent = routes[item.key] !== undefined
     return [
-      ...(ask.step !== null ? [s.boardKeyTick] : []),
-      ...(ask.kind === 'confirm' && ask.native === undefined ? [isSent ? s.boardKeyConfirmSend : s.boardKeyConfirm] : answers.length > 0 ? [isSent ? s.boardKeyOptionsSend(answers.length) : s.boardKeyOptions(answers.length)] : []),
-      ...((ask.command ?? ask.link) !== null
+      ...(item.isReviewOnly !== true && ask.step !== null ? [s.boardKeyTick] : []),
+      ...(answers.length === 0 ? [] : ask.kind === 'confirm' ? [isSent ? s.boardKeyConfirmSend : s.boardKeyConfirm] : [isSent ? s.boardKeyOptionsSend(answers.length) : s.boardKeyOptions(answers.length)]),
+      ...(item.isReviewOnly === true ? [] : (ask.command ?? ask.link) !== null
         ? [s.boardKeyCopyCommand]
         : replyHint(ask, s).reopen !== null
           ? [s.boardKeyCopyResume]
@@ -1042,7 +1083,11 @@ export const boardLayout = (view: View, pending: readonly PendingTurn[], state: 
   const cols = (text: string): number => displayColumns(text, isWide)
   const wrap = (text: string, width: number): string[] => wrapNote(text, width, isWide)
   const routes = o.routes ?? {}
-  const items = boardItems(view, pending, state.isIdleOpen ?? false, state.isOlderOpen ?? false)
+  const shelves = boardShelves(view, pending, s, o.messaging, state.isIdleOpen, routes)
+  const items = watchItems(shelves, state)
+  const counts = countLine(view, pending, s, c, o.messaging)
+  const earlier = shelves.earlier.length + view.hidden.length
+  const shelfLabels = [earlier > 0 ? s.groupOlderCount(earlier) : '', shelves.waitingOthers.length > 0 ? s.groupWaitOthersCount(shelves.waitingOthers.length) : ''].filter(Boolean)
   const shelved = new Set([...view.idle, ...view.stopped].map(row => row.key))
   const titleCounts = new Map<string, number>()
   const seenTaskTitles = new Set<string>()
@@ -1080,14 +1125,14 @@ export const boardLayout = (view: View, pending: readonly PendingTurn[], state: 
   const extraDone = unconfirmedDone.filter(row => !view.recent.some(one => one.key === row.key))
   const recentList = [...view.recent, ...extraDone.map(row => ({ key: row.key, project: row.project, title: row.title, when: row.when, questions: row.questions }))]
   const recentRowKeys = new Set([...(view.recentAsking ?? []), ...unconfirmedDone].map(row => row.key))
-  const askItems = items.filter(one => one.type === 'ask' && !one.key.startsWith('older:'))
-  const rowItems = items.filter(one => one.type === 'row' && !recentRowKeys.has(one.row.key))
+  const askItems = shelves.current
+  const rowItems = shelves.rest.filter(one => one.type === 'row' && !recentRowKeys.has(one.row.key))
   const selectedItem = items[at]
 
   const renderWatch = (waitingCap: number, activeCap: number, compactMode: 'none' | 'rows' | 'all', compactHeader: boolean, maxRecent: number): { lines: string[]; focus: readonly [number, number] | null } => {
     const lines: string[] = compactHeader
       ? [
-          countLine(view, pending, s, c, o.messaging),
+          counts,
           ...(view.isSharedLockBlocked ? [c('alert', s.sharedLockTerminal)] : []),
           ...(view.warning ? [c('alert', view.warning)] : []),
           ...(view.details ? [c('quiet', view.details)] : []),
@@ -1095,7 +1140,7 @@ export const boardLayout = (view: View, pending: readonly PendingTurn[], state: 
             const folded = [
               (view.stoppedAsking ?? 0) > 0 ? `${s.stoppedAsking(view.stoppedAsking!)} · ${s.boardKeyOlder}` : '',
               view.hidden.length > 0 ? `${s.hiddenCount(view.hidden.length)} · ${s.boardKeyShowHidden}` : '',
-              (view.reminder?.length ?? 0) + (view.older?.length ?? 0) > 0 ? `${s.sectionQuestionReminders}: ${view.reminder?.length ?? 0} · ${s.sectionOlderQuestions}: ${view.older?.length ?? 0} · ${s.boardKeyOlder}` : '',
+              shelfLabels.length > 0 ? [...shelfLabels, s.boardKeyOlder].join(' · ') : '',
               view.idle.length > 0 ? s.idleCount(view.idle.length) : '',
               view.stopped.length > 0 ? s.stoppedCount(view.stopped.length) : '',
               view.idle.length + view.stopped.length > 0 ? s.boardKeyIdle : '',
@@ -1106,13 +1151,13 @@ export const boardLayout = (view: View, pending: readonly PendingTurn[], state: 
           '',
         ]
       : [
-          countLine(view, pending, s, c, o.messaging),
+          counts,
           ...(view.isSharedLockBlocked ? [c('alert', s.sharedLockTerminal)] : []),
           ...(view.warning ? [c('alert', view.warning)] : []),
           ...(view.details ? [c('quiet', view.details)] : []),
           ...((view.stoppedAsking ?? 0) > 0 ? [c('quiet', `${s.stoppedAsking(view.stoppedAsking!)} · ${s.boardKeyOlder}`)] : []),
           ...(view.hidden.length === 0 ? [] : [c('quiet', `${s.hiddenCount(view.hidden.length)} · ${s.boardKeyShowHidden}`)]),
-          ...((view.reminder?.length ?? 0) + (view.older?.length ?? 0) === 0 ? [] : [c('quiet', `${s.sectionQuestionReminders}: ${view.reminder?.length ?? 0} · ${s.sectionOlderQuestions}: ${view.older?.length ?? 0} · ${s.boardKeyOlder}`)]),
+          ...shelfLabels.map(label => c('quiet', cut(`${label} · ${s.boardKeyOlder}`, o.width))),
           ...(view.idle.length + view.stopped.length === 0 ? [] : [c('quiet', [
             view.idle.length === 0 ? '' : s.idleCount(view.idle.length),
             view.stopped.length === 0 ? '' : s.stoppedCount(view.stopped.length),
@@ -1147,8 +1192,8 @@ export const boardLayout = (view: View, pending: readonly PendingTurn[], state: 
     }
     const askIdx = selectedItem === undefined ? -1 : askItems.findIndex(one => one.key === selectedItem.key)
     const rowIdx = selectedItem === undefined ? -1 : rowItems.findIndex(one => one.key === selectedItem.key)
-    const isSelectedAsk = selectedItem?.type === 'ask' && !selectedItem.key.startsWith('older:')
-    const isSelectedActiveRow = selectedItem?.type === 'row' && !recentRowKeys.has(selectedItem.row.key)
+    const isSelectedAsk = askIdx >= 0
+    const isSelectedActiveRow = rowIdx >= 0
     const effWaiting = isSelectedAsk ? Math.max(1, waitingCap) : waitingCap
     const effActive = isSelectedActiveRow ? Math.max(1, activeCap) : activeCap
     const capped = cappedLists(askItems, rowItems, effWaiting, effActive, Math.max(0, askIdx - effWaiting + 1), Math.max(0, rowIdx - effActive + 1))
@@ -1164,7 +1209,7 @@ export const boardLayout = (view: View, pending: readonly PendingTurn[], state: 
       // A question has its own line under Waiting on you, so its row stays with its project.
       const isStuck = needs?.kind === 'stuck'
       const head =
-        item.type === 'ask' ? `● ${item.ask.ageStage === 'older' ? s.sectionOlderQuestions : item.ask.ageStage === 'reminder' ? s.sectionQuestionReminders : s.sectionWaiting}` : item.type === 'row' ? (isStuck ? `● ${s.pgNeeds}` : isWorking ? `▸ ${s.sectionActive}` : compactMode !== 'none' ? `▸ ${s.sectionActive}` : item.row.project) : `◐ ${s.boardInbox}`
+        item.shelf === 'handled' ? s.boardQueuedCount(shelves.handled.length) : item.shelf === 'earlier' ? `● ${s.sectionOlderQuestions}` : item.shelf === 'waitingOthers' ? `● ${s.groupWaitOthersCount(shelves.waitingOthers.length)}` : shelves.currentKeys.has(item.key) ? `● ${isStuck ? s.pgNeeds : s.sectionWaiting}` : item.type === 'row' ? (isWorking || compactMode !== 'none' ? `▸ ${s.sectionActive}` : item.row.project) : `◐ ${s.boardInbox}`
       const headKey = item.type === 'row' && !isWorking && !isStuck && compactMode === 'none' ? `project:${head}` : head
       if (headKey !== section) {
         if (section !== '' && compactMode === 'none') lines.push('')
@@ -1186,14 +1231,14 @@ export const boardLayout = (view: View, pending: readonly PendingTurn[], state: 
           if (ask.mayBeClosed === true) lines.push(`    ${c('quiet', cut(s.windowMayBeClosed, o.width - 6))}`)
         }
         if (isOpen || isHere) {
-          if (ask.canHide === false) lines.push(`    ${c('quiet', cut(s.questionReviewOnly, o.width - 6))}`)
+          if (ask.canHide === false || item.isReviewOnly === true && ask.isKept !== true) lines.push(`    ${c('quiet', cut(s.questionReviewOnly, o.width - 6))}`)
           if (ask.note) lines.push(`    ${cut(ask.note, o.width - 6)}`)
           // Answered in the agent's own window: its options are listed as plain text, with no key that sends or copies one.
           if (ask.native !== undefined) {
             ask.native.options.forEach(option => lines.push(`    · ${cut(option, o.width - 8)}`))
             lines.push(...muted(s.nativeAnswerIn(agentLabel(ask.native.agent, s)), '    '))
           }
-          const answers = answersOf(ask, s)
+          const answers = item.isReviewOnly === true ? [] : answersOf(ask, s)
           answers.forEach((answer, n) => lines.push(`    ${c('accent', ask.kind === 'confirm' ? (n === 0 ? 'y' : 'n') : String(n + 1), true)} ${cut(answer, o.width - 8)}`))
           // Whether the key answers or only copies, said on the line: without a session that takes
           // it, the question stays until the person answers in the agent and hides it here.
@@ -1202,9 +1247,9 @@ export const boardLayout = (view: View, pending: readonly PendingTurn[], state: 
             const route = routes[item.key]
             lines.push(...muted(route !== undefined ? s.boardAnswerSends(keys, agentOf(route.agent, true, s)) : name === '' ? s.boardAnswerCopies(keys) : s.boardAnswerCopiesTo(keys, name), '    '))
           }
-          if (ask.command !== null) lines.push(`    ${c('accent', cut(`$ ${ask.command}`, o.width - 6))}`)
+          if (item.isReviewOnly !== true && ask.command !== null) lines.push(`    ${c('accent', cut(`$ ${ask.command}`, o.width - 6))}`)
           // The way back to the session, never cut, with which command c copies.
-          if (ask.where === 'other' && ask.native === undefined) {
+          if (item.isReviewOnly !== true && ask.where === 'other' && ask.native === undefined) {
             // Its folder and session id stay off the screen, as everywhere on the board; c copies
             // the whole command.
             const back = (ask.command ?? ask.link) === null ? replyHint(ask, s).reopen : null
@@ -1254,7 +1299,7 @@ export const boardLayout = (view: View, pending: readonly PendingTurn[], state: 
     }
     items.forEach((item, index) => {
       if (item.type === 'row' && recentRowKeys.has(item.row.key)) return
-      if ((item.type === 'ask' && !item.key.startsWith('older:') || item.type === 'row') && !shownKeys.has(item.key)) return
+      if (item.shelf !== 'handled' && (shelves.currentKeys.has(item.key) || item.type === 'row') && !shownKeys.has(item.key)) return
       const from = lines.length
       drawItem(item, index)
       if (index === at) focus = [from, lines.length - 1]
@@ -1312,7 +1357,7 @@ export const boardLayout = (view: View, pending: readonly PendingTurn[], state: 
   }
 
   if (state.isIdleOpen || state.isOlderOpen) {
-    const out = renderWatch(askItems.length, rowItems.length, 'none', false, recentList.length)
+    const out = renderWatch(BOARD_WAITING_SHOWN, rowItems.length, 'none', false, recentList.length)
     return { screen: `${out.lines.join('\n')}\n`, focus: out.focus }
   }
   const shouldCap = askItems.length > BOARD_WAITING_SHOWN || rowItems.length > BOARD_ACTIVE_SHOWN || recentList.length > BOARD_ACTIVE_SHOWN

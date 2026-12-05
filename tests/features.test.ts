@@ -2733,7 +2733,7 @@ test('the board for other agents puts what waits on you first, then each project
   const now = Date.parse('2026-10-17T08:45:00Z')
   const pending = peekInbox([
     { name: 'gemini-turn-1-1.json', body: JSON.stringify({ session_id: 'g1', cwd: '/w/docs-site', prompt: 'Fix the links', prompt_response: 'Fixed 12 broken links.' }), at: 1 },
-    { name: 'openclaw-turn-2-1.json', body: JSON.stringify({ session_id: 'o1', cwd: '/h/.openclaw/workspace', last_assistant_message: 'Done. Ship it to staging now?' }), at: 2 },
+    { name: `openclaw-turn-${now}-1.json`, body: JSON.stringify({ session_id: 'o1', cwd: '/h/.openclaw/workspace', last_assistant_message: 'Done. Ship it to staging now?' }), at: now },
   ])
   const text = boardText(buildView(parseProgress(BOARD_FILE), [], null, now, 0, {}, STRINGS.en), pending, STRINGS.en, { width: 80, isColor: false })
   const at = (part: string): number => text.indexOf(part)
@@ -2999,7 +2999,7 @@ test('chat redaction masks the credential forms it knows, drops tokens from link
 })
 
 test('a chat board puts the questions first, each with its project and agent, and leaves answered and hidden ones out', () => {
-  const pending = peekInbox([{ name: 'openclaw-turn-2-1.json', body: JSON.stringify({ session_id: 'o1', cwd: '/h/.openclaw/workspace', last_assistant_message: 'Done. Ship it to staging now?' }), at: 2 }])
+  const pending = peekInbox([{ name: `openclaw-turn-${CHAT_NOW}-1.json`, body: JSON.stringify({ session_id: 'o1', cwd: '/h/.openclaw/workspace', last_assistant_message: 'Done. Ship it to staging now?' }), at: CHAT_NOW }])
   const text = chatText(chatView(CHAT_FILE), pending, [], STRINGS.en, '/home/jane')
   const at = (part: string): number => text.indexOf(part)
   expect(text.startsWith('Progress  ● 3 waiting  ▸ 1 in progress  ⚑ 0 due soon  ✓ 0 done today\n\n● Waiting on you\n')).toBe(true)
@@ -3157,7 +3157,7 @@ test('a token in a waiting reply is hidden before its question is picked and cut
     ['npm', 'abcdefghijklmnopqrstuvwxyz0123456789'].join('_'),
     ['hf', 'abcdefghijklmnopqrstuvwxyz0123456'].join('_'),
   ]
-  const reply = (answer: string) => [{ name: 'openclaw-turn-2-1.json', body: JSON.stringify({ session_id: 'o1', cwd: '/h/.openclaw/workspace', last_assistant_message: answer }), at: 2 }]
+  const reply = (answer: string) => [{ name: `openclaw-turn-${CHAT_NOW}-1.json`, body: JSON.stringify({ session_id: 'o1', cwd: '/h/.openclaw/workspace', last_assistant_message: answer }), at: CHAT_NOW }]
   const told = (answer: string): string => chatText(chatView(CHAT_FILE), peekInbox(reply(answer), undefined, text => redact(text, home)), [], STRINGS.en, home)
   for (const token of tokens) {
     const text = told(`Done.\n\nShould I set it to ${token} in CI?`)
@@ -3204,7 +3204,7 @@ test('a session started in the home folder is shown as ~, not by the person’s 
 ### Dark mode
 - [~] Settings page
 `
-  const pending = peekInbox([{ name: 'openclaw-turn-2-1.json', body: JSON.stringify({ session_id: 'o1', cwd: 'C:\\Users\\Jane Doe', last_assistant_message: 'Ship it now?' }), at: 2 }])
+  const pending = peekInbox([{ name: `openclaw-turn-${CHAT_NOW}-1.json`, body: JSON.stringify({ session_id: 'o1', cwd: 'C:\\Users\\Jane Doe', last_assistant_message: 'Ship it now?' }), at: CHAT_NOW }])
   const text = chatText(chatView(file), pending, ['Jane Doe · Tidy the notes: Sort the files', 'acme-web · Dark mode: Theme'], STRINGS.en, 'C:\\Users\\Jane Doe', true)
   expect(text).toContain('  ~ · hermes › Chat with Hermes\n')
   expect(text).toContain('  ~ · openclaw\n    Ship it now?\n')

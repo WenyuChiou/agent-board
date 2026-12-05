@@ -101,8 +101,8 @@ test('a retained question of a finished block whose copy was written by 0.24.0 o
   }
 })
 
-test('question age is pending at three days, a reminder through seven days, and older only after seven days', () => {
-  for (const [age, stage] of [[3 * QUESTION_DAY, 'pending'], [3 * QUESTION_DAY + 1, 'reminder'], [7 * QUESTION_DAY, 'reminder'], [7 * QUESTION_DAY + 1, 'older']] as const) {
+test('question age stays current through five days and moves to Earlier after five days', () => {
+  for (const [age, stage] of [[3 * QUESTION_DAY, 'pending'], [5 * QUESTION_DAY, 'pending'], [5 * QUESTION_DAY + 1, 'older'], [7 * QUESTION_DAY, 'older']] as const) {
     expect(questionAge(START, START + age)).toEqual({ stage, age })
   }
 })
@@ -139,12 +139,12 @@ test('restart, whitespace, a newer report timestamp and unrelated progress prese
   const next = board('- [x] Verify\n- [?] Publish?\n- [?] Keep   docs?', START + 6 * QUESTION_DAY)
   const observed = observeQuestions(restarted, parseProgress(next), null, [], START + 6 * QUESTION_DAY, true, 'writer:2').ledger
   expect(observed.records.map(row => row.firstObserved)).toEqual([START, START])
-  expect(ageQuestions(observed.records, START + 6 * QUESTION_DAY).reminder.length).toBe(2)
+  expect(ageQuestions(observed.records, START + 6 * QUESTION_DAY).older.length).toBe(2)
   const newAsk = board('- [x] Verify\n- [?] Publish to production?\n- [?] Keep docs?', START + 6 * QUESTION_DAY)
   const changed = observeQuestions(observed, parseProgress(newAsk), null, [], START + 6 * QUESTION_DAY, true, 'writer:3').ledger
   const open = changed.records.filter(row => row.isWaiting && row.isPresent)
   expect(ageQuestions(open, START + 6 * QUESTION_DAY).pending.map(row => row.words)).toEqual(['Publish to production?'])
-  expect(ageQuestions(open, START + 6 * QUESTION_DAY).reminder.map(row => row.words)).toEqual(['Keep docs?'])
+  expect(ageQuestions(open, START + 6 * QUESTION_DAY).older.map(row => row.words)).toEqual(['Keep docs?'])
 })
 
 test('explicit producer renewal refreshes only that question age while another unresolved ask keeps its baseline', () => {
@@ -170,7 +170,7 @@ test('own, live external, manual and inbox questions share exact age shelves and
   expect(saved.records.length).toBe(4)
   expect(saved.records.find(row => row.source?.kind === 'inbox')?.source?.data.includes('Complete original source')).toBe(true)
   for (const s of Object.values(STRINGS)) {
-    for (const [gap, shelf] of [[3 * QUESTION_DAY, 'waiting'], [3 * QUESTION_DAY + 1, 'reminder'], [7 * QUESTION_DAY, 'reminder'], [7 * QUESTION_DAY + 1, 'older']] as const) {
+    for (const [gap, shelf] of [[3 * QUESTION_DAY, 'waiting'], [5 * QUESTION_DAY, 'waiting'], [5 * QUESTION_DAY + 1, 'older'], [7 * QUESTION_DAY, 'older']] as const) {
       const now = START + gap
       const live = parseProgress(board('- [?] Publish?', now) + manual)
       const view = buildView(live, [], mine, now, 0, {}, s, [], {}, saved, undefined, pending)
@@ -178,7 +178,7 @@ test('own, live external, manual and inbox questions share exact age shelves and
       expect(view.overview.waiting).toBe(shelf === 'waiting' ? 4 : 0)
       expect(view.focus?.type === 'ask').toBe(shelf === 'waiting')
       if (shelf !== 'waiting') {
-        expect(view.current?.status).toBe(shelf === 'reminder' ? s.sectionQuestionReminders : s.sectionOlderQuestions)
+        expect(view.current?.status).toBe(s.sectionOlderQuestions)
         expect([...view.active, ...view.idle].every(row => row.question === null)).toBe(true)
       }
       const model = serveModel(view, pending, s)
@@ -253,13 +253,13 @@ test('unexpected source loss keeps unknown clocks prominent while explicit archi
     for (const s of Object.values(STRINGS)) {
       const lost = buildView([], [], null, START, 0, {}, s, [], {}, captured)
       expect(lost.waiting.length).toBe(2)
-      expect(lost.waiting.every(item => item.when === s.questionAgeUnknown)).toBe(true)
+      expect(lost.waiting.map(item => item.when === s.questionAgeUnknown)).toEqual([false, true])
       expect(serveModel(lost, [], s).counts.waiting).toBe(2)
       const archived = withCaptures(captured, captured.records.map(record => ({ version: 1, disposition: 'archived', record })))
       const recovered = buildView([], [], null, START, 0, {}, s, [], {}, archived)
       expect(recovered.waiting.length).toBe(0)
       expect(recovered.older?.length).toBe(2)
-      expect(recovered.older?.every(item => item.when === s.questionAgeUnknown)).toBe(true)
+      expect(recovered.older?.map(item => item.when === s.questionAgeUnknown)).toEqual([false, true])
       expect(recovered.older?.map(item => item.text)).toEqual(['Keep the complete original?', 'Ask Prof Lee?'])
     }
   }
@@ -292,9 +292,9 @@ test('unseen distinct inbox questions survive same-batch end, end-only payloads 
   const restarted = parseQuestions(questionsJson(initial))!
   const repeated = observeQuestions(restarted, [], null, [], START + 4 * QUESTION_DAY, true, 'writer:2', undefined, peekInbox([...files].reverse())).ledger
   expect(repeated.records.map(record => record.id)).toEqual(initial.records.map(record => record.id))
-  expect(buildView([], [], null, START + 4 * QUESTION_DAY, 0, {}, STRINGS.en, [], {}, repeated, undefined, pending).reminder?.length).toBe(3)
+  expect(buildView([], [], null, START + 6 * QUESTION_DAY, 0, {}, STRINGS.en, [], {}, repeated, undefined, pending).older?.length).toBe(3)
   // Losing the physical files without a processing/answer receipt cannot make them vanish.
-  expect(buildView([], [], null, START + QUESTION_DAY, 0, {}, STRINGS.en, [], {}, restarted).waiting.length).toBe(3)
+  expect(buildView([], [], null, START + QUESTION_DAY, 0, {}, STRINGS.en, [], {}, restarted).older?.length).toBe(3)
   const absent = observeQuestions(restarted, [], null, [], START + QUESTION_DAY, true, 'writer:3').ledger
   const reconnected = observeQuestions(absent, [], null, [], START + 2 * QUESTION_DAY, true, 'writer:4', undefined, pending).ledger
   expect(reconnected.records.map(record => [record.id, record.firstObserved])).toEqual(initial.records.map(record => [record.id, record.firstObserved]))
@@ -329,7 +329,7 @@ test('an inbox question transferred to an exact block preserves its original obs
   expect(next.records[0]?.id).toBe(record.id)
   expect(next.records[0]?.firstObserved).toBe(START)
   expect(next.records[0]?.source?.kind).toBe('block')
-  expect(buildView(projects, [], null, START + 6 * QUESTION_DAY, 0, {}, STRINGS.en, [], {}, next).reminder?.length).toBe(1)
+  expect(buildView(projects, [], null, START + 6 * QUESTION_DAY, 0, {}, STRINGS.en, [], {}, next).older?.length).toBe(1)
 })
 
 test('exact resolved producer revisions reject stale raw replay while new file or changed content remains a fresh ask', () => {
@@ -402,7 +402,7 @@ test('a resolved producer token rejects stale block and own-mirror replay while 
 test('aged shelf hide actions keep identity and stale fingerprints while retained sources are explicitly review only', () => {
   const projects = parseProgress(board('- [?] Publish?'))
   const first = observeQuestions(emptyQuestions(), projects, null, [], START, true, 'writer:1').ledger
-  for (const s of Object.values(STRINGS)) for (const days of [4, 8]) {
+  for (const s of Object.values(STRINGS)) for (const days of [6, 8]) {
     const now = START + days * QUESTION_DAY
     const live = parseProgress(board('- [?] Publish?', now))
     const view = buildView(live, [], null, now, 0, {}, s, [], {}, first)
@@ -481,7 +481,7 @@ test('archiving a block refuses when a step\'s question annotation changed or no
   expect(archiveQuestionsKept(parseProgress(twice.replace(`${'e'.repeat(64)}:1`, done)), ref, kept)).toBe(true)
 })
 
-test('folding a question whose agent window is closed keeps its first observation and its three and seven day stages (#1092)', () => {
+test('folding a question whose agent window is closed keeps its first observation (#1092)', () => {
   const host = '0'.repeat(64)
   const file = `## demo\n<!-- auto session=a1b2c3d4 agent=claude state=waiting updated=${new Date(START).toISOString()} agentpid=12345 agentstarted=${START - 1000} host=${host} -->\n### Release\n- [?] Publish the synthetic plan, OK?\n<!-- /auto session=a1b2c3d4 -->\n`
   const projects = parseProgress(file)
@@ -498,11 +498,10 @@ test('folding a question whose agent window is closed keeps its first observatio
   expect(record.firstObserved).toBe(START)
   // The age stages still read from the original first observation, not from the fold.
   expect(questionAge(record.firstObserved, START + 3 * QUESTION_DAY)).toEqual({ stage: 'pending', age: 3 * QUESTION_DAY })
-  expect(questionAge(record.firstObserved, START + 6 * QUESTION_DAY)).toEqual({ stage: 'reminder', age: 6 * QUESTION_DAY })
+  expect(questionAge(record.firstObserved, START + 6 * QUESTION_DAY)).toEqual({ stage: 'older', age: 6 * QUESTION_DAY })
   expect(questionAge(record.firstObserved, START + 7 * QUESTION_DAY + 1)).toEqual({ stage: 'older', age: 7 * QUESTION_DAY + 1 })
-  // The fold itself is the gone process, not the age: at six days the question is under Older
-  // because its process is gone, while its age stage is still only a reminder.
-  const view = buildView(projects, [], null, START + 6 * QUESTION_DAY, 0, {}, STRINGS.en, [], {}, folded, undefined, [], new Set(), undefined, 12 * 60 * 60 * 1000, undefined, gone)
+  // The gone process also folds the question while its age would still be current.
+  const view = buildView(projects, [], null, START + 60_000, 0, {}, STRINGS.en, [], {}, open, undefined, [], new Set(), undefined, 12 * 60 * 60 * 1000, undefined, gone)
   expect(view.waiting).toEqual([])
   expect(view.older.map(item => item.text)).toEqual(['Publish the synthetic plan, OK?'])
 })

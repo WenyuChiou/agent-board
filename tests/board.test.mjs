@@ -592,8 +592,8 @@ test('generated board commands pass literal shell-sensitive paths through Gemini
 // after 12 hours, and an ended one is archived after three days. A fixed date would stop
 // meaning the same thing the day after it was written, so each is an age from now.
 const ago = ms => new Date(Date.now() - ms).toISOString().replace(/\.\d{3}Z$/, 'Z')
-const WAITING_AT = ago(45 * 60 * 1000)
-const WRITTEN_AT = ago(44 * 60 * 1000)
+const WAITING_AT = ago(5 * 60 * 1000)
+const WRITTEN_AT = ago(4 * 60 * 1000)
 const ENDED_AT = ago(23 * 60 * 60 * 1000)
 
 const FILE = `# Progress
@@ -716,7 +716,8 @@ const jsonRun = ({ file = '', inbox = {}, age = 0, lang = 'en', home = dir => di
   }
 }
 
-const HTML_TURN = 'codex-turn-1792152000-1.json'
+const RECENT_INBOX_AT = Math.floor(Date.now() / 1000) - 60
+const HTML_TURN = `codex-turn-${RECENT_INBOX_AT}-1.json`
 const HTML_QUESTION = 'Use 100 or 300 a minute?'
 const htmlTurn = answer => JSON.stringify({ session_id: 'demo-1', cwd: '/work/api-gateway', last_assistant_message: answer })
 
@@ -729,14 +730,16 @@ test('the JSON board shows pending questions with an empty progress file', () =>
   }
 })
 
-test('the JSON board keeps a stale inbox question visible until it is processed', () => {
-  const document = jsonRun({ inbox: { [HTML_TURN]: htmlTurn(HTML_QUESTION) }, age: 7 * 24 * 60 * 60 * 1000 })
-  assert.equal(document.needs[0].text, HTML_QUESTION)
+test('the JSON board leaves a six-day-old inbox question out of Needs you', () => {
+  const stale = `codex-turn-${RECENT_INBOX_AT - 6 * 24 * 60 * 60}-1.json`
+  const document = jsonRun({ inbox: { [stale]: htmlTurn(HTML_QUESTION) } })
+  assert.equal(document.counts.needs, 0)
+  assert.deepEqual(document.needs, [])
 })
 
 test('the JSON board shows only the newest thirty inbox files', () => {
   const inbox = Object.fromEntries(Array.from({ length: 35 }, (_, i) => [
-    `codex-turn-1792152000-${i}.json`,
+    `codex-turn-${RECENT_INBOX_AT}-${i}.json`,
     JSON.stringify({ session_id: `demo-${i}`, cwd: '/work/api-gateway', last_assistant_message: `Use limit ${i}?` }),
   ]))
   const document = jsonRun({ inbox, age: name => Number(name.match(/-(\d+)\.json$/)[1]) * 1000 })
@@ -753,7 +756,7 @@ test('the JSON board skips malformed inbox files without losing a valid question
 test('the JSON board preserves pending turn text and project names as data', () => {
   const document = jsonRun({ inbox: {
     [HTML_TURN]: JSON.stringify({ session_id: 'demo-1', cwd: '/work/<img "demo" &>', last_assistant_message: '<script>alert("demo")</script> & done?' }),
-    'gemini-turn-1792152000-2.json': JSON.stringify({ session_id: 'demo-2', cwd: '/work/api-gateway', prompt_response: 'Use <demo> & "yes"?' }),
+    [`gemini-turn-${RECENT_INBOX_AT}-2.json`]: JSON.stringify({ session_id: 'demo-2', cwd: '/work/api-gateway', prompt_response: 'Use <demo> & "yes"?' }),
   } })
   assert.deepEqual(document.needs.map(item => [item.text, item.project]).sort(([a], [b]) => a.localeCompare(b)), [
     ['<script>alert("demo")</script> & done?', '<img "demo" &>'],
@@ -2583,11 +2586,16 @@ test('unseen inbox questions survive same-batch end and restart after a stale mu
     const inbox = join(board.dir, 'progress-inbox')
     mkdirSync(inbox)
     const texts = ['Keep option A?', 'Keep option B?', 'Keep the end-only original?']
-    const names = ['codex-turn-1792152000-1.json', 'codex-turn-1792152000-2.json', 'codex-end-1792152000-3.json']
+    const names = [`codex-turn-${RECENT_INBOX_AT}-1.json`, `codex-turn-${RECENT_INBOX_AT}-2.json`, `codex-end-${RECENT_INBOX_AT}-3.json`]
     names.forEach((name, index) => writeFileSync(join(inbox, name), JSON.stringify({ session_id: 'one-owner', cwd: '/work/api-gateway', last_assistant_message: texts[index] })))
     const model = async () => (await board.call('GET', '/api/board')).json().model
-    const asks = (await model()).asks.filter(one => one.agent === 'codex')
-    assert.deepEqual(asks.map(one => one.text).sort(), [...texts].sort())
+    const earlierTexts = async () => {
+      const snapshot = await model()
+      assert.equal(snapshot.view.needs.n, 0)
+      const earlier = new Set(snapshot.view.needs.older.map(ref => ref.key))
+      return [...snapshot.asks, ...snapshot.older].filter(one => one.agent === 'codex' && earlier.has(one.key)).map(one => one.text).sort()
+    }
+    assert.deepEqual(await earlierTexts(), [...texts].sort())
     const file = join(board.dir, 'progress-questions.json')
     const records = JSON.parse(readFileSync(file, 'utf8')).records.filter(one => texts.includes(one.words))
     assert.equal(records.length, 3)
@@ -2606,7 +2614,7 @@ test('unseen inbox questions survive same-batch end and restart after a stale mu
     for (const text of texts) assert.ok(captures.some(name => JSON.parse(readFileSync(join(board.dir, name), 'utf8')).record.source.text === text))
     for (const name of names) rmSync(join(inbox, name))
     writeFileSync(file, JSON.stringify({ version: 1, next: 1, records: [], legacy: {} }))
-    assert.deepEqual((await model()).asks.filter(one => one.agent === 'codex').map(one => one.text).sort(), [...texts].sort())
+    assert.deepEqual(await earlierTexts(), [...texts].sort())
     const restarted = execFileSync(process.execPath, [join(board.dir, 'agent-board.mjs'), '--chat'], { env: { ...process.env, CLAUDE_PROGRESS_FILE: board.path, NO_COLOR: '1' }, encoding: 'utf8' })
     for (const text of texts) assert.ok(restarted.includes(text), restarted)
     const recovered = JSON.parse(readFileSync(file, 'utf8')).records
@@ -2623,7 +2631,7 @@ test('the terminal and served boards show only the newest thirty inbox files', {
     mkdirSync(inbox)
     const now = Date.now()
     for (let i = 0; i < 35; i++) {
-      const file = join(inbox, `codex-turn-1792152000-${i}.json`)
+      const file = join(inbox, `codex-turn-${RECENT_INBOX_AT}-${i}.json`)
       writeFileSync(file, JSON.stringify({ session_id: `demo-${i}`, cwd: '/work/api-gateway', last_assistant_message: `Use limit ${i}?` }))
       const at = new Date(now - i * 1000)
       utimesSync(file, at, at)
@@ -4536,6 +4544,14 @@ test('every terminal board key on every card kind from every agent answers with 
         const width = Math.max(160, note.length + 4)
         const screen = runtime.boardScreen(view, pending, pressed.state, runtime.s, { width, isColor: false })
         const context = `${cell.title} / ${key} / ${failing ? 'refused' : 'normal'}`
+        if (cell.kind === 'retained' && (key === 'y' || key === 'n')) {
+          // The retained fixture is ten days old. Its old answer keys must leave the clipboard alone.
+          assert.equal(note, runtime.s.pressNothing, context)
+          assert.ok(screen.includes(note), context)
+          assert.deepEqual(fixture.copies, [], context)
+          actions += 1
+          continue
+        }
         const failedFile = offered.action?.type === 'hide' || offered.action?.type === 'unhide' ? 'progress-answered.json'
           : offered.action?.type === 'archive' ? 'progress-archive-2026-10.md' : 'progress-journal-2026-10.md'
         const expected = runtime.s.boardStorageFailed(runtime.s.fileNamed(failedFile), runtime.s.storageReadOnly)
@@ -4547,7 +4563,7 @@ test('every terminal board key on every card kind from every agent answers with 
         else if (failing && offered.action?.type === 'copy') {
           assert.ok(screen.includes(runtime.s.boardCopyFailed('').trim()), context)
           assert.ok(screen.includes(offered.action.text), `${context}: complete copy fallback`)
-        } else assert.ok(screen.includes(note), context)
+        } else assert.ok(screen.includes(note), `${context}\n${screen}`)
         if (pressed.state.result !== undefined) {
           const lines = screen.split('\n')
           const row = lines.findIndex(line => line.startsWith('› '))
@@ -5364,7 +5380,7 @@ test('terminal refusals and storage errors use the alert colour while successes 
       const pressed = runtime.press(runtime.pinned(state, items), 'x').state
       const shown = runtime.boardScreen(runtime.view(), [], pressed, runtime.s, { width: 1000, isColor: true })
       assert.equal(pressed.tone, failing ? 'alert' : 'done')
-      assert.ok(shown.includes(`${failing ? INK.alert : INK.done}${pressed.note}`))
+      assert.ok(shown.includes(`${failing ? INK.alert : INK.done}${pressed.note}`), shown)
       fixture.disable()
     }
   } finally { fixture.close() }
@@ -14487,18 +14503,32 @@ test('a project in the sidebar counts its questions, working tasks and other wor
     assert.equal(model.view.all.stopped.length, 1)
     // The Other work view counts the stopped task apart from its open one.
     assert.equal(dom.node('jump-stop').textContent, '2')
-    // A stopped task with a question: the question is a card on the sheet, counted once as waiting, and the task is not also a row.
+    // A task's idle time is not the age of its undated question. Only the question counts.
     const runtime = await sourceBoard()
     const project = 'stopped-question-project'
     const projects = runtime.parseProgress(`## ${project}\n### Review the idle hand-kept plan\n- [?] Blue or green?\n`)
     const seen = { [runtime.taskFingerprint(project, projects[0].tasks[0])]: groupedNow - runtime.IDLE_MS - 1 }
-    const view = runtime.buildView(projects, [], null, groupedNow, 0, {}, EN, [], seen)
-    const idle = runtime.serveModel(view, [], EN, new Set(), false, undefined, false, { now: groupedNow, repoOf: () => null, versions: { board: '1.2.3', package: null } })
+    const modelOf = (projects, seen) => runtime.serveModel(
+      runtime.buildView(projects, [], null, groupedNow, 0, {}, EN, [], seen), [], EN, new Set(), false, undefined, false,
+      { now: groupedNow, repoOf: () => null, versions: { board: '1.2.3', package: null } },
+    )
+    const pageOf = model => pageDom(runtime.servePage(EN, 'synthetic', false, 0, true), model, { width: 1280 })
+    const idle = modelOf(projects, seen)
     assert.equal(idle.view.all.stopped.length, 1)
     assert.equal(idle.view.all.open.length, 0)
-    const stopped = await pageDom(runtime.servePage(EN, 'synthetic', false, 0, true), idle, { width: 1280 })
-    assert.equal(projectCount(stopped, project), '1')
-    assert.equal(stopped.node('count-needs').textContent, '1')
+    const undated = await pageOf(idle)
+    assert.equal(projectCount(undated, project), '1')
+    assert.equal(undated.node('count-needs').textContent, '1')
+    assert.equal(undated.node('count-working').textContent, '')
+
+    // An ended session's question stays in Earlier even when it was asked recently.
+    const ended = modelOf(runtime.parseProgress(groupedBlock('47700203', 'codex', 'ended', project, 'Review the ended plan', ['- [?] Blue or green?'], 2)), {})
+    assert.equal(ended.view.all.stopped.length, 1)
+    assert.equal(ended.view.all.open.length, 0)
+    const stopped = await pageOf(ended)
+    assert.equal(sideProject(stopped, project), undefined)
+    assert.equal(stopped.node('count-needs').textContent, '')
+    assert.equal(ended.view.needs.older.length, 1)
     assert.equal(stopped.node('count-working').textContent, '')
   } finally { await board.close() }
 })
@@ -15484,8 +15514,8 @@ const sourceBoard = async () => {
     },
   })
   try {
-    const [board, view, parse, serve, questions, blocks, retention] = await Promise.all([import('../hooks/board.ts'), import('../hooks/view.ts'), import('../hooks/parse.ts'), import('../hooks/serve.ts'), import('../hooks/questions.ts'), import('../hooks/blocks.ts'), import('../hooks/retention.ts')])
-    return { ...board, ...view, ...parse, ...serve, ...questions, ...retention, cutOffSpans: blocks.cutOffSpans, cutOffBlocks: blocks.cutOffBlocks, cutBlockLines: blocks.cutBlockLines }
+    const [board, view, parse, serve, questions, blocks, retention, status] = await Promise.all([import('../hooks/board.ts'), import('../hooks/view.ts'), import('../hooks/parse.ts'), import('../hooks/serve.ts'), import('../hooks/questions.ts'), import('../hooks/blocks.ts'), import('../hooks/retention.ts'), import('../hooks/board-status.ts')])
+    return { ...board, ...view, ...parse, ...serve, ...questions, ...retention, ...status, cutOffSpans: blocks.cutOffSpans, cutOffBlocks: blocks.cutOffBlocks, cutBlockLines: blocks.cutBlockLines }
   } finally { loader.deregister() }
 }
 
@@ -15501,7 +15531,10 @@ test('the terminal board keeps group headings, --all question shelves and the du
     const parsed = buildView(parseProgress(source), [], null, now, 0, {}, s)
     assert.equal(parsed.due.length, 1, s.lang)
     assert.equal(parsed.groups.length, 1, 'a working group heading is rendered')
-    const view = { ...parsed, reminder: [{ project, task, text: `Reminder ${task}`, note: task, when: '4 days' }], older: [{ project, task, text: `Older ${task}`, note: task, when: '8 days' }] }
+    const view = { ...parsed, older: [
+      { key: 'earlier', hideKey: '', project, task, text: `Earlier ${task}`, note: task, when: '6 days' },
+      { key: 'older', hideKey: '', project, task, text: `Older ${task}`, note: task, when: '8 days' },
+    ] }
     for (const width of [100, 160]) for (const isColor of [false, true]) {
       const text = boardText(view, [], s, { width, isColor, isIdleOpen: true })
       const screen = boardScreen(view, [], emptyBoardState, s, { width, isColor })
@@ -15511,7 +15544,7 @@ test('the terminal board keeps group headings, --all question shelves and the du
         assert.ok(output.includes('…'), 'long fixture content is actually cut')
         for (const line of output.split('\n')) assert.ok(terminalWidth(line) <= width, `${s.lang} / ${width}: ${terminalWidth(line)} columns: ${line}`)
       }
-      assert.ok(text.includes('Reminder') && text.includes('Older'), 'both question shelves are rendered')
+      assert.ok(text.includes('Earlier Synthetic') && text.includes('Older Synthetic'), 'both earlier questions are rendered')
       const badge = `⚑ ${parsed.due[0].due.left}`
       const badgeLine = screen.split('\n').find(line => line.includes(badge))
       assert.ok(badgeLine?.includes('…'), `the complete due badge stays after the clipped status: ${screen}`)
@@ -15721,6 +15754,109 @@ const groupedPage = async (source = groupedSource(), env = {}, now = groupedNow)
   } catch (error) { await board.close(); throw error }
 }
 
+const currentAskPage = async (source, pending = []) => {
+  const runtime = await sourceBoard()
+  const view = runtime.buildView(runtime.parseProgress(source), [], null, groupedNow, 0, {}, EN)
+  const group = { now: groupedNow, repoOf: () => null, versions: { board: '0.26.0', package: null } }
+  const model = runtime.serveModel(view, pending, EN, new Set(), false, undefined, false, group)
+  const dom = await pageDom(runtime.servePage(EN, 'synthetic', false, 0, true), model)
+  return { runtime, view, group, model, dom }
+}
+
+test('with twelve open asks the newest shows first and only five show before expanding', async () => {
+  const source = Array.from({ length: 12 }, (_, index) => groupedBlock(
+    String(49910000 + index), 'gemini', 'waiting', 'release-plan', `Plan ${index + 1}`,
+    [`- [?] Review draft ${index + 1}?`], 12 - index,
+  )).join('\n')
+  const { runtime, view, dom } = await currentAskPage(source)
+  const questions = () => dom.node('needs').querySelectorAll('[data-ref-key]').map(card =>
+    pressWalk(card).find(node => node.className === 'q')?.textContent,
+  )
+  const expected = Array.from({ length: 12 }, (_, index) => `Review draft ${12 - index}?`)
+  assert.deepEqual(questions(), expected.slice(0, 5))
+  assert.equal(dom.title(), EN.pgTabTitle(12))
+  const more = pressWalk(dom.node('needs')).find(node => node.className === 'link list-more')
+  assert.equal(more.textContent, EN.groupMore(7))
+  more.click()
+  assert.deepEqual(questions(), expected)
+  const terminal = runtime.boardWatchItems(view, [], runtime.emptyBoardState, EN)
+  assert.deepEqual(terminal.map(item => item.ask.text), expected)
+  const pane = runtime.withQueuedAnswers(view, [], EN, undefined)
+  assert.deepEqual(pane.waiting.map(item => item.text), expected)
+  assert.equal(pane.focus.item.text, expected[0])
+  const printed = runtime.boardText(view, [], EN, { width: 120, isColor: false })
+  assert.deepEqual(printed.match(/Review draft \d+\?/g), expected.slice(0, 5))
+})
+
+test('an ask from a session that may be closed sits under Earlier and leaves the tab title plain', async () => {
+  const source = groupedBlock('49920001', 'codex', 'waiting', 'release-plan', 'Review the release', ['- [?] Blue or green?'], 31)
+  const { runtime, view, model, dom } = await currentAskPage(source)
+  assert.equal(dom.title(), 'Agent Board')
+  assert.equal(model.view.needs.n, 0)
+  assert.equal(model.view.needs.older.length, 1)
+  const earlier = dom.node('needs').querySelectorAll('[data-shelf]').find(node => node.getAttribute('data-shelf') === 'older')
+  assert.equal(earlier.textContent, EN.groupOlderCount(1))
+  earlier.click()
+  assert.ok(shownWords(dom.node('needs')).includes('Blue or green?'))
+  assert.deepEqual(runtime.withQueuedAnswers(view, [], EN, undefined).older.map(ask => ask.text), ['Blue or green?'])
+  assert.equal(runtime.boardWatchItems(view, [], runtime.emptyBoardState, EN).length, 0)
+  assert.equal(runtime.boardWatchItems(view, [], { ...runtime.emptyBoardState, isOlderOpen: true }, EN)[0].shelf, 'earlier')
+})
+
+test('an ask from a session that may be closed still offers its answers under Earlier', async () => {
+  const source = groupedBlock('49920002', 'codex', 'waiting', 'release-plan', 'Review the release', ['- [?] Blue or green?'], 31, undefined, 'synthetic-codex-session')
+  const { runtime, view, model } = await currentAskPage(source)
+  const dom = await pageDom(runtime.servePage(EN, 'synthetic', false, 0, true), model, { clipboard: true })
+  const earlier = dom.node('needs').querySelectorAll('[data-shelf]').find(node => node.getAttribute('data-shelf') === 'older')
+  earlier.click()
+  const card = cardWithKey(dom, model.view.needs.older[0].key)
+  assert.deepEqual(pressWalk(card).filter(node => node.className === 'choice' && isPageVisible(node)).map(node => node.textContent), ['Blue', 'green'])
+  selectAnswer(card, 'Blue').click()
+  await dom.settle()
+  assert.deepEqual(dom.copied, ['Blue'])
+  card.querySelectorAll('button').find(node => node.className === 'q-toggle').click()
+  const resume = card.querySelectorAll('button').find(node => node.textContent === EN.serveCopyResume)
+  assert.ok(resume && isPageVisible(resume))
+  const reopen = model.asks[0].reopen
+  assert.ok(reopen.includes('synthetic-codex-session'))
+  resume.click()
+  await dom.settle()
+  assert.deepEqual(dom.copied, ['Blue', reopen])
+
+  const state = { ...runtime.emptyBoardState, isOlderOpen: true }
+  const items = runtime.boardWatchItems(view, [], state, EN)
+  assert.deepEqual(runtime.boardKey(state, '1', items, EN).action, { type: 'copy', text: 'Blue' })
+  assert.deepEqual(runtime.boardKey(state, 'c', items, EN).action, { type: 'copy', text: reopen })
+  assert.equal(runtime.withQueuedAnswers(view, [], EN, undefined).older[0].ageStage, 'pending')
+})
+
+test('a six-day-old inbox question sits under Earlier', async () => {
+  const at = groupedNow - 6 * 24 * 60 * 60 * 1000
+  const pending = [{ id: 'synthetic-inbox', agent: 'gemini', project: 'release-plan', text: 'Blue or green?', at, isQuestion: true }]
+  const { model, dom } = await currentAskPage('', pending)
+  assert.equal(model.view.needs.n, 0)
+  assert.equal(model.view.needs.older.length, 1)
+  assert.equal(dom.title(), 'Agent Board')
+})
+
+test('an approval still comes first ahead of sendable and paste-only asks', async () => {
+  const source = [
+    groupedBlock('49930001', 'gemini', 'waiting', 'release-plan', 'Paste a reply', ['- [?] Paste this?'], 3),
+    groupedBlock('49930002', 'codex', 'waiting', 'release-plan', 'Send a reply', ['- [?] Send this?'], 2, undefined, 'codexthread01'),
+    groupedBlock('49930003', 'gemini', 'waiting', 'release-plan', 'Paste a newer reply', ['- [?] Paste this first?'], 1),
+  ].join('\n')
+  const { runtime, model } = await currentAskPage(source)
+  const { groupBoard } = await import('../hooks/grouping.ts')
+  const asks = model.asks.map(ask => ask.agent === 'codex' ? { ...ask, send: 'connected' } : ask)
+  const approvals = [{ id: 'synthetic-approval', agent: 'claude', text: 'Allow this?', at: groupedNow - 180_000 }]
+  const grouped = groupBoard({ ...model, asks, approvals }, groupedNow, () => null, EN)
+  assert.deepEqual(grouped.needs.cards.map(card => card.text), ['Allow this?', 'Send this?', 'Paste this first?', 'Paste this?'])
+  const cards = [{ id: 'synthetic-approval', agent: 'claude', title: 'Approve the release', tool: 'Review', state: 'shown' }]
+  const dom = await pageDom(runtime.servePage(EN, 'synthetic', false, 0, true), model, { currentBoard: () => ({ approvals: { cards } }) })
+  const shown = shownWords(dom.node('board'))
+  assert.ok(shown.indexOf('Approve the release') >= 0 && shown.indexOf('Approve the release') < shown.indexOf('Paste this first?'), shown)
+  assert.equal(dom.title(), EN.pgTabTitle(4))
+})
 
 test('Needs you keeps a bracketed question and reads the text from a JSON question', async () => {
   const source = [

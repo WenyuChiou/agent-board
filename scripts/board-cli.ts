@@ -60,7 +60,7 @@ import { idleTimeout, worktreeRepoName } from '../hooks/serve'
 import { pagePortOf, pickSurface, sshTargetOf } from '../hooks/surface'
 import { pageDoneHash, pageStatePath, readPageDone, readPageState } from '../hooks/live-page'
 import { boardStatus } from '../hooks/board-status'
-import { boardAgents, boardKey, boardLayout, boardScreen, boardText, CHAT_MAX, chatText, clipped, doneToday, emptyBoardState, frame, isEmptyBoard, mutedLine, peekInbox, pinned, plain, redact, boardItems, routesOf, SCREEN_ENTER, SCREEN_LEAVE, terminalLook } from '../hooks/board'
+import { boardAgents, boardKey, boardLayout, boardScreen, boardText, boardWatchItems, CHAT_MAX, chatText, clipped, doneToday, emptyBoardState, frame, isEmptyBoard, mutedLine, peekInbox, pinned, plain, redact, routesOf, SCREEN_ENTER, SCREEN_LEAVE, terminalLook } from '../hooks/board'
 import { BOARD_JSON_SCHEMA, boardDocument, collectFinished } from '../hooks/board-json'
 import type { FinishedTask } from '../hooks/board-json'
 import { RELEASED } from '../hooks/released'
@@ -2148,7 +2148,7 @@ type Send = Extract<BoardAction, { type: 'send' }>
 
 const press = (state: BoardState, key: string): { state: BoardState; isQuit: boolean; isHtml: boolean; isWrite: boolean; send?: Send } => {
   const shown = freshView()
-  const items = boardItems(shown, pending(), state.isIdleOpen ?? false, state.isOlderOpen ?? false)
+  const items = boardWatchItems(shown, pending(), state, s, queuedMessaging(), routes)
   // A bulk archive previews on the first A and confirms on the second; any other key
   // drops the pending preview and acts as usual.
   if (key === 'A') {
@@ -2223,7 +2223,7 @@ const screen = (state: BoardState): string => {
 }
 
 // What the screen shows is what the next key acts on.
-const pin = (state: BoardState): BoardState => pinned(state, boardItems(view(), pending(), state.isIdleOpen ?? false, state.isOlderOpen ?? false))
+const pin = (state: BoardState): BoardState => pinned(state, boardWatchItems(view(), pending(), state, s, queuedMessaging(), routes))
 
 const runtimeAddressFolder = (): string => {
   const runtime = process.env.XDG_RUNTIME_DIR
@@ -3685,7 +3685,7 @@ const runWatchTerminal = async (): Promise<void> => {
     try {
       const shown = freshView()
       const turns = pending()
-      state = pinned(state, boardItems(shown, turns, state.isIdleOpen ?? false, state.isOlderOpen ?? false))
+      state = pinned(state, boardWatchItems(shown, turns, state, s, queuedMessaging(), routes))
       // The window follows the selected line, so a key never acts on a line off the screen.
       const { screen, focus } = boardLayout(shown, turns, state, s, { ...options(), agents: agentsHere(shown, turns) })
       paintScreen(`${screen}${sshHint}`, focus)
