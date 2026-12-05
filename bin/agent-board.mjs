@@ -12,18 +12,26 @@ import { isNewer, setupAgents } from '../scripts/setup-discovery.mjs'
 const pkg = fileURLToPath(new URL('..', import.meta.url))
 const { name, version: v } = JSON.parse(readFileSync(join(pkg, 'package.json'), 'utf8'))
 const args = process.argv.slice(2)
-// A command typed after options (`--lang zh-CN doctor`) runs as it does typed first (#2306). The option values
-// are skipped by the launcher's own grammar, so a value such as `--data-dir doctor` is never taken for the command.
+// A command typed after options (`--lang zh-CN doctor`) runs as it does typed first (#2306). It moves only across
+// the options listed here, read with the board's own grammar (scripts/board-cli.ts), so an option's value, such as
+// `--data-dir doctor`, is never taken for the command. Any other word stops the search and the line runs as before:
+// `--`, `--help` and `--version` keep their meaning, and an action such as `--apply` never moves a command.
 const COMMANDS = new Set(['setup', 'remove', 'doctor', 'stop', 'help'])
-const VALUE_OPTIONS = new Set(['--port', '--idle-minutes', '--lang', '--theme', '--data-dir', '--progress-file'])
+const VALUE_OPTIONS = new Set(['--lang', '--theme', '--data-dir', '--progress-file', '--home', '--port', '--idle-minutes'])
+const PLAIN_OPTIONS = new Set(['--json', '--plain', '--no-color'])
 const commandAt = list => {
   for (let i = 0; i < list.length; i++) {
     const word = list[i]
-    if (word === '--') return -1
     if (!word.startsWith('-')) return COMMANDS.has(word) ? i : -1
     const next = list[i + 1]
-    // --lan takes an address only when one follows it.
-    if (VALUE_OPTIONS.has(word) || (word === '--lan' && next !== undefined && !next.startsWith('-') && !COMMANDS.has(next))) i++
+    if (VALUE_OPTIONS.has(word)) {
+      if (next === '--') return -1
+      // As the board reads it, a value option followed by another option has no value.
+      if (next !== undefined && !next.startsWith('-')) i++
+    } else if (word === '--lan') {
+      // --lan takes the next word only when it is an address, as in the board.
+      if (next !== undefined && /^[\d.]+$/.test(next)) i++
+    } else if (!PLAIN_OPTIONS.has(word)) return -1
   }
   return -1
 }
