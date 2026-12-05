@@ -9,7 +9,7 @@ import { deliveryText, SURFACE_IDS } from '../../../hooks/messaging.ts'
 import { makeWorld } from './world.mjs'
 import { block } from './writers.mjs'
 import { readStore } from './hub-wire.mjs'
-import { pageDom, serve } from './surfaces.mjs'
+import { pageDom, serve, openBoardView } from './surfaces.mjs'
 import { noMachineIds, noSilentPress, seenWithin } from './expect.mjs'
 import { PAGE_MS, RECEIPT_SLACK_MS } from './budget.mjs'
 import { receiptTrace } from './receipt-trace.mjs'
@@ -229,7 +229,12 @@ export const openHub = async (specs, { prepare, traceReceipt = false } = {}) => 
       },
       card: async actor => {
         const page = await hub.page()
-        const card = page.cards().find(one => one.textContent.includes(actor.title))
+        const findCard = () => page.cards().find(one => one.textContent.includes(actor.title))
+        const hasButton = pattern => page.buttons(page.node('board')).some(button => pattern.test(button.textContent.trim()))
+        openBoardView(page, 'all')
+        if (!findCard() && hasButton(/^\+\d+$/)) openBoardView(page, 'all', /^\+\d+$/)
+        if (!findCard() && hasButton(/^Other work\b/)) openBoardView(page, 'all', EN.pgOthers)
+        const card = findCard()
         assert.ok(card, 'Missing card: ' + actor.title + '\n' + page.text())
         return card
       },

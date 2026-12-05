@@ -370,6 +370,7 @@ test('an open Codex task row with a queued message names why the receiver holds 
     try {
       const board = new BoardPage(page)
       await board.open(url)
+      await board.openView('working')
       const detail = await board.openTask('Draft the synthetic plan')
       await detail.getByRole('textbox', { name: 'What to tell Codex…', exact: true }).fill('Use the synthetic outline.')
       await detail.getByRole('button', { name: 'Send to Codex', exact: true }).click()

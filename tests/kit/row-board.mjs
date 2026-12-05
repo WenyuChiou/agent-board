@@ -51,10 +51,17 @@ export const rowBoard = now => {
   })]).join('\n')
 }
 
+// Keep the row layout checks on every fixture row as the page starts in Needs you and caps Working.
+export const SHOW_ROWS = `
+  if (document.getElementById('shell').getAttribute('data-view') !== 'all') document.getElementById('view-all').click()
+  document.querySelector('#working-now .list-more:not([hidden])')?.click()
+  document.querySelectorAll('.shelf-head[aria-expanded="false"]').forEach(head => head.click())
+`
+
 // Evaluated in the page: each row's boxes (null for a part with no box), every direct child of its meta line, and how far
 // the page scrolls sideways. A row is named by IDENTITY, since two rows can share a title.
 export const READ_ROWS = `(() => {
-  document.querySelectorAll('.shelf-head[aria-expanded="false"]').forEach(head => head.click())
+  ${SHOW_ROWS}
   const identity = ${JSON.stringify(IDENTITY)}
   const box = node => {
     if (!node || node.getClientRects().length === 0) return null
@@ -97,7 +104,7 @@ export const ROW_VIEWS = [
 // is named by row, width and part. A part's edge is held to the text area's, and the step to its floor, to 1/64 px, the
 // unit the browser lays out in, so a sub-pixel overflow is a violation. The result also says, for each row, the text-area width at which it first drew one line.
 export const READ_SWEEP = (extraCss, from) => `(() => {
-  document.querySelectorAll('.shelf-head[aria-expanded="false"]').forEach(head => head.click())
+  ${SHOW_ROWS}
   const extra = new CSSStyleSheet()
   extra.replaceSync(${JSON.stringify(extraCss)})
   const kept = document.adoptedStyleSheets
@@ -153,4 +160,4 @@ export const SWEEP_VIEWS = [
   { name: 'phone', width: 480, read: READ_SWEEP('', 360) },
   { name: 'phoneFont', width: 480, read: READ_SWEEP(WIDE_FONT, 360) },
 ]
-
+

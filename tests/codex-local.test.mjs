@@ -17538,7 +17538,7 @@ test('two Antigravity sessions with the same summary title show distinct start t
   const { serveModel, servePage } = await importTs('../hooks/serve.ts')
   const { STRINGS } = await importTs('../hooks/strings.ts')
   const { LANGS } = await importTs('../hooks/i18n.ts')
-  const { pageDom } = await import('./e2e/lib/surfaces.mjs')
+  const { openBoardView, pageDom } = await import('./e2e/lib/surfaces.mjs')
 
   // When only a single session uses that title (even appearing in both working and open),
   // collapsed rows do not surface its secondary Started context unnecessarily.
@@ -17549,6 +17549,7 @@ test('two Antigravity sessions with the same summary title show distinct start t
   assert.ok(singleScreen.includes('Shared Summary Title'))
   assert.ok(!singleScreen.includes(r1.context))
   const singleDom = await pageDom(servePage(STRINGS.en, 'synthetic-nonce'), serveModel(singleView, [], STRINGS.en, new Set(), false, undefined, false, webGroup))
+  openBoardView(singleDom, 'working')
   const singleVisible = singleDom.visible()
   assert.ok(singleVisible.includes('Shared Summary Title'))
   assert.ok(!singleVisible.includes(r1.context))
@@ -17570,6 +17571,7 @@ test('two Antigravity sessions with the same summary title show distinct start t
       assert.deepEqual(neverShown(drawn), [], lang)
     }
     const dom = await pageDom(servePage(s, 'synthetic-nonce'), serveModel(view, [], s, new Set(), false, undefined, false, webGroup))
+    openBoardView(dom, 'working')
     const visible = dom.visible()
     assert.ok(visible.includes(r1.context), `${lang}: first context visible on web`)
     assert.ok(visible.includes(r2.context), `${lang}: second context visible on web`)
@@ -17813,7 +17815,7 @@ test('asking Antigravity row and working twin with the same title show start tim
   const { boardScreen, emptyBoardState } = await importTs('../hooks/board.ts')
   const { serveModel, servePage } = await importTs('../hooks/serve.ts')
   const { STRINGS } = await importTs('../hooks/strings.ts')
-  const { pageDom } = await import('./e2e/lib/surfaces.mjs')
+  const { openBoardView, pageDom } = await import('./e2e/lib/surfaces.mjs')
 
   const view = buildView(parseProgress(readFileSync(f.progress, 'utf8')), [], null, Date.now(), 0, {}, STRINGS.en)
   const screen = boardScreen(view, [], emptyBoardState, STRINGS.en, { width: 100, isColor: false })
@@ -17822,6 +17824,7 @@ test('asking Antigravity row and working twin with the same title show start tim
   const dom = await pageDom(servePage(STRINGS.en, 'synthetic-nonce'), serveModel(view, [], STRINGS.en, new Set(), false, undefined, false, {
     now: view.now, repoOf: () => null, unreadable: [], versions: { board: 'synthetic', package: null },
   }))
+  openBoardView(dom, 'all')
   for (const btn of dom.buttons(dom.node('board')).filter(b => String(b.className ?? '').split(' ').includes('q-toggle'))) btn.click()
   const visible = dom.visible()
   assert.ok(visible.includes(rAsk.context), visible)

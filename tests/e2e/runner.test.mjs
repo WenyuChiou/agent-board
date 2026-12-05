@@ -4,6 +4,7 @@ import { existsSync, readFileSync, readdirSync, statSync, utimesSync, writeFileS
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { homedir, userInfo } from 'node:os'
 import { fileURLToPath } from 'node:url'
+import { EN } from '../../hooks/strings-en.ts'
 import { makeWorld, modulePath } from './lib/world.mjs'
 import { ISOLATED_VARIABLES, spawnIsolated, within, worldOf } from './lib/spawn.mjs'
 import { block, turn, hook, hookHosts } from './lib/writers.mjs'
@@ -359,6 +360,7 @@ describe('scenario runner', () => {
       assert.match(JSON.stringify(await json(world)), /Prepare the gateway/)
       assert.match((await terminal.keys(world, '')), /Prepare the gateway/)
       server = await serve.start(world)
+      await server.openView('working')
       assert.match(await server.page(), /Prepare the gateway/)
       watch = terminal.watch(world)
       await watch.next(text => text.includes('Prepare the gateway'), 10000)
@@ -367,6 +369,7 @@ describe('scenario runner', () => {
       assert.ok(frame.elapsed <= PANE_MS)
       await seenPageWithin(server, text => text.includes('Refreshed gateway'), PAGE_MS)
       world.write('progress.md', world.read('progress.md') + '\n## docs-site\n### Publish docs\n- [ ] Check the links\n')
+      await server.openView('all', EN.pgOthers)
       const press = await server.press('Publish docs', /Check the links/)
       noSilentPress(press)
     } finally {

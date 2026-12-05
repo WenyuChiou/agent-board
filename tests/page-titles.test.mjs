@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { pageFixture, PAGE_NOW } from './page-reader-fixture.mjs'
-import { pageDom } from './e2e/lib/surfaces.mjs'
+import { openBoardView, pageDom } from './e2e/lib/surfaces.mjs'
 
 const descendants = node => [node, ...node.childNodes.flatMap(descendants)]
 
@@ -11,6 +11,7 @@ test('the shipped page renders hostile task titles as text through its productio
   try {
     const model = await fixture.api()
     const dom = await pageDom(fixture.runtime.servePage(fixture.runtime.s, 'synthetic'), model)
+    openBoardView(dom, 'all', fixture.runtime.s.pgOthers)
     assert.ok(dom.cards().some(card => card.textContent.includes(title)), dom.node('board').readText)
     assert.equal(descendants(dom.node('board')).some(node => node.tag === 'script'), false)
   } finally { await fixture.close() }
@@ -22,11 +23,13 @@ test('the shipped page renders the stopped shelf title through its production AP
   try {
     const model = await fixture.api()
     const dom = await pageDom(fixture.runtime.servePage(fixture.runtime.s, 'synthetic'), model)
-    assert.ok(dom.cards().some(card => card.textContent.includes(title)), dom.node('board').readText)
+    openBoardView(dom, 'all')
+    assert.equal(dom.cards().some(card => card.textContent.includes(title)), false, 'closed Stopped shelf draws no rows')
     const shelf = dom.buttons(dom.node('board')).find(button => button.textContent.includes(fixture.runtime.s.pgStopped))
     assert.ok(shelf)
-    shelf.click()
+    openBoardView(dom, 'all', fixture.runtime.s.pgStopped)
     await dom.flush()
+    assert.ok(dom.cards().some(card => card.textContent.includes(title)), dom.node('board').readText)
     assert.ok(dom.node('board').visibleText.includes(title), dom.node('board').visibleText)
   } finally { await fixture.close() }
 })

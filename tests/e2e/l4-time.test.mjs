@@ -66,6 +66,7 @@ describe('L4 time and scale', () => {
       // The board sees this block for the first time today. Only its own updated= says how old it is.
       block(world, { session: 'a4000001', state: 'waiting', updated: new Date(world.now - 30 * DAY).toISOString(), title: task, steps: ['- [x] Check routes', `- [?] ${ask}`] })
       const server = await serve.start(world)
+      await server.openView('all', EN.pgStopped)
       const screens = {
         // The stopped list is closed on the plain terminal print and opens with --all.
         terminal: await terminal.screen(world, ['--all']),
@@ -108,6 +109,7 @@ describe('L4 time and scale', () => {
         await new Promise(done => setTimeout(done, 100))
       }
       const unsure = EN.rowUnsure(EN.minutesAgo(31))
+      await server.openView('all', EN.pgOthers)
       const model = report.model
       const pageRow = model.groups.flatMap(group => group.rows).find(row => row.title === title)
       assert.ok(pageRow, 'the unsure row stays on its shelf, outside Needs you')
@@ -204,6 +206,7 @@ describe('L4 time and scale', () => {
       assert.ok(!world.read('progress.md').includes(title), 'Archive took the block out of progress.md')
       const after = (await server.get('/api/board')).json().model
       assert.equal(after.counts.waiting, 0, 'the archived card leaves the count')
+      await server.openView('needs', EN.groupOlderCount(1))
       assert.ok(squash(await server.page()).includes(ask), 'its question stays unanswered under Older')
     } finally { await world.close() }
   })
@@ -222,6 +225,7 @@ describe('L4 time and scale', () => {
       const server = await serve.start(world)
       const model = (await server.get('/api/board')).json().model
       assert.equal(model.counts.waiting, 0, 'a gone Codex card leaves the waiting count')
+      await server.openView('all', EN.groupOlderCount(1), EN.pgStopped)
       const page = squash(await server.page())
       assert.ok(page.includes(ask), 'its question stays unanswered under Older')
       assert.ok(!page.includes(EN.windowMayBeClosed), 'a proven close never shows the may-be-closed line')
@@ -263,6 +267,7 @@ describe('L4 time and scale', () => {
       assert.match(row.when, /future time/i)
       assert.ok(!row.when.includes(EN.justNow), row.when)
       const observed = world.read('progress-seen.json')
+      await server.openView('all', EN.pgStopped)
       const screens = {
         terminal: await terminal.screen(world, ['--all']),
         print: await print(world),
@@ -352,6 +357,7 @@ describe('L4 time and scale', () => {
       world.jump('1d')
       asking()
       const server = await serve.start(world)
+      await server.openView('all', EN.pgStopped, EN.groupOlderCount(1))
       const screens = {
         terminal: await terminal.screen(world),
         'terminal --all': await terminal.screen(world, ['--all']),
@@ -389,7 +395,8 @@ describe('L4 time and scale', () => {
       // reminder and an older question both stand; it counts the idle task, keeps the ask on a card
       // with its age and puts the idle task's age on its row.
       assert.ok(squash(screens.page).includes(`${EN.pgStopped} 1`), `page must count the idle task:\n${screens.page}`)
-      assert.ok(screens.page.includes(EN.pgOlderOne(1)), `page must show the waiting ask among its older questions:\n${screens.page}`)
+      const earlier = server.dom.buttons(server.dom.node('needs')).find(button => button.textContent.trim() === EN.groupOlderCount(1))
+      assert.equal(earlier?.getAttribute('aria-expanded'), 'true', `page must show the waiting ask among its older questions:\n${screens.page}`)
       const askCard = server.dom.cards().find(card => card.tag === 'article' && card.textContent.includes(ask))
       assert.ok(askCard, `page must show the ask:\n${screens.page}`)
       assert.match(askCard.textContent, ageOf(EN.daysAgo(5)), 'page: the ask must say it is 5 days old')

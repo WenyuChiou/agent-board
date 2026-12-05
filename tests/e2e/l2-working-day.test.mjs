@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { EN } from '../../hooks/strings-en.ts'
 import { makeWorld } from './lib/world.mjs'
 import { block } from './lib/writers.mjs'
-import { inspectSurfaces, terminal, seenPageWithin, print, serve, pageDom } from './lib/surfaces.mjs'
+import { inspectSurfaces, terminal, seenPageWithin, print, serve, pageDom, openBoardView } from './lib/surfaces.mjs'
 import { seenWithin, noSilentPress, noMachineIds } from './lib/expect.mjs'
 import { PANE_MS, PAGE_MS } from './lib/budget.mjs'
 
@@ -59,6 +59,7 @@ describe('L2 a working day', { concurrency: 2 }, () => {
       await server.page()
       const finishedAt = world.now - agents.length
       for (const [index, agent] of agents.entries()) block(world, { agent, session: `b100000${index}`, title: `Finish ${agent} report`, updated: new Date(finishedAt + index).toISOString(), state: 'done', steps: ['- [x] Check routes'] })
+      await server.openView('all', EN.pgDone)
       const screens = await inspectSurfaces(world, server)
       for (const [surface, text] of Object.entries(screens)) {
         // The page counts the week's finished work under Done and lists each title.
@@ -79,6 +80,7 @@ describe('L2 a working day', { concurrency: 2 }, () => {
       // Recent rows are ordered by timestamp, so a batch must not depend on millisecond ties.
       const finishedAt = world.now - agents.length
       for (const [index, agent] of agents.entries()) block(world, { agent, session: (0xb2000000 + index).toString(16), title: `Journal ${agent} report`, updated: new Date(finishedAt + index).toISOString(), state: 'done', steps: ['- [x] Check routes'] })
+      await server.openView('all', EN.pgDone)
       const first = await inspectSurfaces(world, server)
       // The Done shelf replaced the Done recently heading; its count is the week's finished work.
       assert.ok(squash(first.page).includes(`${EN.pgDone} ${EN.pgDoneWeek(agents.length)}`), first.page)
@@ -233,6 +235,7 @@ syncBuiltinESMExports()
       assert.equal(model.asks.length, 0)
       assert.equal(model.stopped.length, 1)
       const page = await pageDom((await server.get(new URL(server.url).pathname + new URL(server.url).search)).body, model, async () => { assert.fail('Rendering must not post an action') })
+      openBoardView(page, 'all', EN.pgStopped)
       const card = page.cards().find(one => one.textContent.includes('Stopped route review'))
       assert.ok(card)
       noMachineIds(page.text(), world)
@@ -249,11 +252,12 @@ syncBuiltinESMExports()
         const result = await server.post(request.path, request.body)
         return { ok: result.status < 400, json: async () => result.json() }
       })
+      openBoardView(page, 'all', EN.pgStopped)
       noMachineIds(page.text(), world)
       const card = page.cards().find(one => one.className?.split(' ').includes('row') && one.textContent.includes('Resume route review'))
       const button = page.buttons(card).find(one => /Copy resume/.test(one.textContent))
       assert.ok(button)
-      // The stopped task sits on the closed Other work shelf; a person opens it and the row first.
+      // Copy resume sits inside the stopped task's row.
       assert.ok(page.reveal(button), 'Copy resume must be reachable')
       const before = page.visible()
       button.click()
@@ -293,6 +297,7 @@ syncBuiltinESMExports()
     try {
       const sessions = seed(world)
       server = await serve.start(world)
+      await server.openView('all')
       const model = (await server.get('/api/board')).json().model
       const rows = [...model.asks.map(one => ({ ...one, title: one.task })), ...model.groups.flatMap(group => group.rows)]
       for (const one of sessions) {
@@ -329,6 +334,7 @@ syncBuiltinESMExports()
       const original = { title: 'Validate gateway routes', steps: ['- [~] Measure routes', '- [ ] Publish gateway'] }
       block(world, original)
       server = await serve.start(world)
+      await server.openView('working')
       watch = terminal.watch(world)
       await watch.next(text => text.includes(original.title), 10000)
       // Opening the row is a real TTY key; collapsed rows show only counts.
@@ -418,7 +424,9 @@ syncBuiltinESMExports()
       const pad = value => String(value).padStart(2, '0')
       const day = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
       world.write(`progress-journal-${day.slice(0, 7)}.md`, `- ${day} ${pad(date.getHours())}:${pad(date.getMinutes())} · research-hub · Prepare research summary · Summarize findings\n`)
-      const screens = await inspectSurfaces(world)
+      const server = await serve.start(world)
+      await server.openView('all', EN.pgDone)
+      const screens = await inspectSurfaces(world, server)
       assert.match(screens.page, /Prepare research summary/, 'page')
       assert.ok(squash(screens.page).includes(`${EN.pgDone} ${EN.pgDoneWeek(1)}`), screens.page)
       assert.match(screens.print, /\b1 done today\b/)
@@ -527,6 +535,7 @@ syncBuiltinESMExports()
     try {
       block(world, { state: 'ended', title: 'Stopped gateway release', steps: ['- [x] Publish routes', '- [?] Notify the team, OK?'] })
       const server = await serve.start(world)
+      await server.openView('all', EN.pgStopped)
       const pressed = await server.press('Stopped gateway release', 'Archive')
       assert.ok(pressed.requests.some(request => request.path === '/api/act' && request.body.type === 'archive'))
       assert.match(squash(await server.visible()), /Its unanswered question stays under Older unanswered questions/)
@@ -539,6 +548,7 @@ syncBuiltinESMExports()
     try {
       block(world, { state: 'done', title: 'Finished gateway release', steps: ['- [x] Publish routes', '- [?] Notify the team, OK?'] })
       const server = await serve.start(world)
+      await server.openView('all', EN.pgDone)
       const pressed = await server.press('Finished gateway release', 'Archive')
       assert.ok(pressed.requests.some(request => request.path === '/api/act' && request.body.type === 'archive'))
       assert.match(squash(await server.visible()), /Its unanswered question stays under Older unanswered questions/)
@@ -599,6 +609,7 @@ syncBuiltinESMExports()
     try {
       world.write('progress.md', '## docs-site\n### Publish docs\n- [ ] Check the links\n- [ ] Upload docs\n')
       server = await serve.start(world)
+      await server.openView('all', EN.pgOthers)
       for (const button of ['Check the links', 'Upload docs']) noSilentPress(await server.press('Publish docs', button))
       ask(world)
       noSilentPress(await server.press('Ship the gateway', 'Already answered, hide'))

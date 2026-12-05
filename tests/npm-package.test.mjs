@@ -3,7 +3,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, watch, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
-import { dirname, join, relative, resolve } from 'node:path'
+import { dirname, join, relative, resolve, sep } from 'node:path'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { fileURLToPath } from 'node:url'
@@ -1330,6 +1330,35 @@ test('with --chat, no launcher message prints a path outside this home, in any l
       assert.equal(result.stderr.includes(f.box), false, `${route} ${lang}: ${result.stderr}`)
     }
   }
+}))
+
+test('with --chat, an unknown command word that is a path outside this home is hidden, in any language', () => fixture(f => {
+  const pkg = packed(f)
+  const outside = join(f.box, 'outside-cmd')
+  const traversal = `${f.home}${sep}..${sep}outside-cmd`
+  const expected = { en: 'a folder outside this home', 'zh-TW': '此家目錄之外的資料夾', 'zh-CN': '此主目录之外的文件夹' }
+  for (const [lang, hidden] of Object.entries(expected)) {
+    for (const arg of [outside, traversal]) {
+      const result = f.run(pkg, [arg, '--chat', '--lang', lang])
+      assert.ifError(result.error)
+      assert.equal(result.status, 2, `${lang} (${arg}): ${result.stderr}`)
+      assert.equal(result.stdout, '')
+      assert.equal(result.stderr.includes(f.box), false, `${lang} (${arg}): ${result.stderr}`)
+      assert.equal(result.stderr.includes('outside-cmd'), false, `${lang} (${arg}): ${result.stderr}`)
+      assert.ok(result.stderr.includes(hidden), `${lang} (${arg}): ${result.stderr}`)
+    }
+  }
+  // A path inside this home is shortened to ~, a plain word stays as typed, and without --chat the path stays.
+  const inside = f.run(pkg, [join(f.home, 'inside-cmd'), '--chat', '--lang', 'en'])
+  assert.equal(inside.status, 2, inside.stderr)
+  assert.equal(inside.stderr.includes(f.home), false, inside.stderr)
+  assert.ok(inside.stderr.includes('~') && inside.stderr.includes('inside-cmd'), inside.stderr)
+  const plain = f.run(pkg, ['serve', '--chat', '--lang', 'en'])
+  assert.equal(plain.status, 2, plain.stderr)
+  assert.ok(plain.stderr.includes('unknown command "serve"'), plain.stderr)
+  const direct = f.run(pkg, [outside, '--lang', 'en'])
+  assert.equal(direct.status, 2, direct.stderr)
+  assert.ok(direct.stderr.includes(outside), direct.stderr)
 }))
 
 test('--json through an older script prints the notice on stderr and exits 1', () => fixture(f => {
