@@ -158,6 +158,12 @@ const BOARD_HOLD_MS = 10_000
 const BOARD_FALLBACK_MS = 2000
 // Changes within this long of each other wake the waiting requests once.
 const BOARD_WAKE_MS = 25
+// Once more than PAGE_FORGET_OVER pages are known, pages silent for PAGE_FORGET_MS are forgotten.
+const PAGE_FORGET_MS = 300_000
+const PAGE_FORGET_OVER = 32
+// What a page a newer page took over is told. Only that page closes itself (#2141): a tab of a server that a newer
+// build replaced is told `{ moved: true }` alone and stays, so #2146 can reload it in place.
+const SUPERSEDED = { moved: true, superseded: true }
 // While a request waits on a working watch, the two watched paths are stat-ed this often (no file is read), so a watch
 // that set up but never reports is found and the timer takes over: the change still shows within 3 s.
 const BOARD_PROBE_MS = 1500
@@ -528,7 +534,7 @@ export const startServer = (o: ServeOptions): void => {
         if (isMoved || isSuperseded) {
           if (isMoved && id !== '') movedWaiting.delete(id)
           if (isMoved) res.once('finish', () => { if (movedWaiting.size === 0 && movedReleased) setImmediate(finish) })
-          json(res, 200, { moved: true })
+          json(res, 200, isSuperseded ? SUPERSEDED : { moved: true })
         } else isAnswered = answer()
       } catch {
         if (!res.headersSent) json(res, 500, {})
@@ -1073,8 +1079,17 @@ export const startServer = (o: ServeOptions): void => {
         held.seen = now
         if (req.headers['x-board-visible'] !== '0') held.watched = now
       }
-      // Pages that stopped asking long ago (a crashed window) are forgotten.
-      if (pages.size > 32) for (const [other, one] of pages) if (now - one.at > 300_000) pages.delete(other)
+      // Pages that stopped asking long ago (a crashed window) are forgotten, but never the newest: a page back from
+      // sleep must find its board, not be told it moved and close itself (#2141). A page forgotten is retired, so an
+      // older one that comes back is still superseded and never takes the newest page's place.
+      if (pages.size > PAGE_FORGET_OVER) {
+        for (const [other, one] of pages) {
+          if (now - one.at <= PAGE_FORGET_MS || one.seq >= activeMaxSeq) continue
+          pages.delete(other)
+          retirePage(other)
+          dropPageSecrets(other)
+        }
+      }
     }
     // A hidden tab waiting on the board (#359) is not someone using it: a tab left open behind others does not keep an idle
     // server, or the address a phone was given, alive. A tab in sight still counts while it waits, so the server does not
@@ -1106,7 +1121,7 @@ export const startServer = (o: ServeOptions): void => {
       }
       if (url.pathname === '/api/board') {
         // An older page stops asking: it shows one line that the board moved to the newer page (#265).
-        if (isReplaced) return json(res, 200, { moved: true })
+        if (isReplaced) return json(res, 200, SUPERSEDED)
         // A file the board cannot read is named on the page, which would otherwise say it is offline. The page
         // is always the grouped one; the old ?group=agent address asks for what every address gets now.
         const ifNoneMatch = req.headers['if-none-match']
