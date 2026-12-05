@@ -1704,7 +1704,8 @@ test('an answered question kept on the Older shelf still says its answer was del
   assert.equal(model.older[0].receipt.isMailbox, true)
   assert.equal(model.older[0].receipt.shown.state, 'delivered')
   const page = await pageDom(servePage(EN, 'synthetic-nonce'), model, async () => ({ ok: true, json: async () => ({ ok: true }) }))
-  assert.ok(page.text().includes(model.older[0].receipt.shown.line), page.text())
+  page.buttons(page.node('needs')).find(button => button.textContent === EN.pgOlderAnsweredOne(1)).click()
+  assert.ok(page.visible().includes(model.older[0].receipt.shown.line), page.visible())
 })
 
 test('the Older line counts only questions with no answer handed over, and an answered one still shows its receipt below it (#1137)', async () => {
@@ -1720,7 +1721,8 @@ test('the Older line counts only questions with no answer handed over, and an an
   const text = page.text()
   assert.ok(text.includes('1 older question still unanswered (its chat has stopped)'), text)
   assert.ok(!text.includes('2 older questions still unanswered'), text)
-  assert.ok(text.includes(model.older[0].receipt.shown.line), text)
+  page.buttons(page.node('needs')).find(button => button.textContent === EN.pgOlderOne(1)).click()
+  assert.ok(page.visible().includes(model.older[0].receipt.shown.line), page.visible())
 })
 
 test('when every Older question was answered the Older line says so and does not call the chats stopped (#1137)', async () => {
@@ -1735,8 +1737,9 @@ test('when every Older question was answered the Older line says so and does not
   assert.ok(text.includes('2 older questions already answered from the board (receipts below)'), text)
   assert.ok(!text.includes('unanswered'), text)
   assert.ok(!text.includes('have stopped'), text)
-  assert.ok(text.includes(model.older[0].receipt.shown.line), text)
-  assert.ok(text.includes(model.older[1].receipt.shown.line), text)
+  page.buttons(page.node('needs')).find(button => button.textContent === EN.pgOlderAnswered(2)).click()
+  assert.ok(page.visible().includes(model.older[0].receipt.shown.line), page.visible())
+  assert.ok(page.visible().includes(model.older[1].receipt.shown.line), page.visible())
 })
 
 test('an Older answer the session took still counts as answered on the Older line after the open limit makes its receipt uncertain (#1137)', async () => {
@@ -1764,7 +1767,9 @@ test('a question kept on the Older shelf shows no delivery line when nothing was
   const model = keptModel([], Date.now())
   assert.equal(model.older[0].receipt, undefined)
   const page = await pageDom(servePage(EN, 'synthetic-nonce'), model, async () => ({ ok: true, json: async () => ({ ok: true }) }))
-  assert.ok(!page.text().includes(EN.statusDelivered('')), page.text())
+  page.buttons(page.node('needs')).find(button => button.textContent === EN.groupOlderCount(1)).click()
+  assert.ok(page.visible().includes(model.older[0].text), page.visible())
+  assert.ok(!page.visible().includes(EN.statusDelivered('')), page.visible())
 })
 
 test('of two answered questions from one session, each kept card shows the receipt of its own answer and no card borrows the other\'s', () => {

@@ -59,6 +59,7 @@ const READ_PAGE = `(() => {
     isBoardDrawn: Boolean(document.getElementById('board')?.childElementCount),
     elements: all.length,
     visibleChars: document.body.innerText.length,
+    view: document.getElementById('shell')?.getAttribute('data-view'),
     defaultView: [...document.querySelectorAll('[aria-current],[aria-selected="true"],[aria-pressed="true"]')].map(one => one.textContent.trim().slice(0, 40)),
     radii: values(style => style.borderTopLeftRadius),
     fontSizes: values(style => style.fontSize),
