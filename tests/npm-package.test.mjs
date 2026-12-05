@@ -284,10 +284,10 @@ test('the bare terminal launcher accepts Enter once for files, trust and the Cla
   const result = f.run(packed(f), [], terminalLauncher(f), '\n')
   success(result)
   assert.equal(result.stdout.split('Set these up? [Y/n]').length - 1, 1)
-  assert.match(result.stdout, /Codex files: done\./)
-  assert.match(result.stdout, /Approve the board's hooks in Codex: done\./)
-  assert.match(result.stdout, /Approve the board's hooks in Hermes Agent: done\./)
-  assert.match(result.stdout, /Claude Code plugin: done\./)
+  // What succeeded is on one line (#2146); the approvals have no line of their own, and the calls below show they ran.
+  const setUp = (result.stdout.match(/^Set up: (.*)\.$/m)?.[1] ?? '').split(', ')
+  for (const part of ['Codex', 'Hermes Agent', 'Claude Code plugin']) assert.ok(setUp.includes(part), result.stdout)
+  assert.doesNotMatch(result.stdout, /failed/)
   assert.equal(statSync(boardPath(f)).isFile(), true)
   assert.ok(readFileSync(join(f.env.HERMES_HOME, 'shell-hooks-allowlist.json'), 'utf8').includes('approvals'))
   assert.equal(commands.calls().filter(call => call.method === 'config/batchWrite').length, 1)
@@ -314,8 +314,8 @@ test('the bare terminal launcher finishes a Claude-only setup before its next se
   const result = f.run(packed(f), [], terminalLauncher(f), '\n')
   success(result)
   assert.equal(result.stdout.split('Set these up? [Y/n]').length - 1, 1)
-  assert.match(result.stdout, /Claude Code plugin: done\./)
-  assert.match(result.stdout, /Open a new session in Claude Code\.\r?\n\d\. Then type \/agent-board there\./)
+  assert.match(result.stdout, /^Set up: Claude Code plugin\.$/m)
+  assert.match(result.stdout, /Open a new session in Claude Code\.\r?\nThen type \/agent-board there\./)
   assert.deepEqual(commands.calls().filter(call => call.program === 'claude').map(call => call.args), [
     ['plugin', 'marketplace', 'add', 'WenyuChiou/agent-board'],
     ['plugin', 'install', 'agent-board@agent-board'],

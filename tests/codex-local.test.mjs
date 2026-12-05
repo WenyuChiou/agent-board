@@ -6406,7 +6406,9 @@ test('the Codex doctor and setup name the running daemon\'s version, and tell an
       assert.ok(!preview.stdout.includes(said), preview.stdout)
       const answered = setupAnswered(f, '--lang', 'en', '--agent', 'codex', '--codex-bin', executable)
       assert.equal(answered.status, 0, answered.stderr)
-      assert.ok(saysAfterYes(answered, said), answered.stdout)
+      // A current daemon is folded into the line that says what was set up (#2146); an old one keeps its own line.
+      if (daemon === '0.167.0') assert.ok(saysAfterYes(answered, said), answered.stdout)
+      else assert.ok(!answered.stdout.includes(said) && /^Set up: Codex\.$/m.test(answered.stdout), answered.stdout)
     } finally { for (const key of Object.keys(f.env)) delete f.env[key]; Object.assign(f.env, saved) }
   }
   // A daemon the probe cannot reach may still be an old one, so an updated program is not called current outright (codex_915).

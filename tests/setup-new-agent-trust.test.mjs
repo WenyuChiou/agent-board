@@ -25,7 +25,8 @@ test('terminal setup offers unchanged Codex trust when Cursor is new in every la
     f.commands.clear()
     const result = f.invoke(['--agent', 'codex,cursor', '--lang', lang], 'n\n')
     assert.equal(result.status, 0, result.stderr)
-    const will = result.stdout.split(bootstrap[index].thisWill)[1]?.split(bootstrap[index].question)[0] ?? ''
+    // The preview names the approval on its own line before the question, with no "This will:" block (#2146).
+    const will = result.stdout.split(bootstrap[index].question)[0] ?? ''
     // The list says what the yes does: ask the Codex at the path it prints, and approve if it does not trust the hooks (#2195).
     const [before, after] = bootstrap[index].trustPartAt.replace('{host}', 'Codex').split('{codex}')
     assert.ok(will.includes(before) && will.includes(after), 'the consent list retains the unchanged host as one question to Codex')
