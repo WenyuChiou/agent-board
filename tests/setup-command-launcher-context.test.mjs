@@ -50,6 +50,38 @@ test('the launcher forwards an explicit data root once to the selected installed
   assert.equal(argv[argv.indexOf('--progress-file') + 1], f.env.CLAUDE_PROGRESS_FILE)
 }))
 
+for (const [command, option] of [['doctor', '--lang'], ['setup', '--lang'], ['doctor', '--data-dir']]) {
+  test(`the launcher accepts ${option} before ${command}`, () => fixture((unused, f) => {
+    const data = join(f.root, 'selected install')
+    const options = [option, option === '--lang' ? 'zh-CN' : data]
+    const tail = command === 'setup' ? ['--agent', 'codex'] : []
+    if (command === 'doctor') {
+      const install = option === '--data-dir' ? data : f.root
+      if (install === data) mkdirSync(data)
+      // Exercise launcher dispatch without opening a board if it chooses the wrong path.
+      writeFileSync(join(install, 'agent-board.mjs'), 'process.stdout.write(process.argv.slice(2).join("\\n"))\n')
+    }
+    const run = args => {
+      const result = spawnSync(process.execPath, [launcher, ...args, ...tail], {
+        cwd: f.root, env: f.env, encoding: 'utf8', windowsHide: true, timeout: 30_000,
+      })
+      assert.ifError(result.error)
+      assert.equal(result.signal, null)
+      return result
+    }
+    const after = run([command, ...options])
+    const before = run([...options, command])
+    const mask = output => output.replaceAll(f.root, '<scratch>').replaceAll(f.root.replaceAll('\\', '/'), '<scratch>')
+    assert.equal(after.status, 0, mask(after.stderr))
+    if (command === 'doctor') assert.equal(after.stdout, ['--doctor', ...options].join('\n'))
+    else assert.ok(after.stdout.includes('--apply'), mask(after.stdout))
+    assert.deepEqual(
+      { status: before.status, stdout: mask(before.stdout), stderr: mask(before.stderr) },
+      { status: after.status, stdout: mask(after.stdout), stderr: mask(after.stderr) },
+    )
+  }))
+}
+
 test('a copied board command after the sidecar setup of a plugin-connected Antigravity runs the board beside progress (#1356)', () => fixture((unused, f) => {
   // The plugin connected Antigravity: its board sits beside progress, and --data-dir only names where setup keeps its records.
   const control = join(realpathSync(f.env.HOME), '.agent-board')
