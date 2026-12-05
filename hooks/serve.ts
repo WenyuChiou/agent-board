@@ -4520,14 +4520,31 @@ const PAGE_SCRIPT = String.raw`
     }
     var nodes = isShown ? chosen.map(function (one) {
       if (!one.li) Object.assign(one, group.build(one.ref));
+      if (hasClass(one.block, 'gone')) reveal(one.block, true);
       return one.li;
     }) : [];
     var keep = new Set(nodes);
-    Array.from(group.ul.childNodes).forEach(function (node) { if (!keep.has(node)) node.remove(); });
+    var leaving = new Set();
+    // A filter lets mounted rows fold out and makes them inert at once. A closed shelf still draws no rows.
+    if (isShown && moving()) group.entries.forEach(function (one) {
+      if (one.show || !one.li || one.li.parentNode !== group.ul) return;
+      leaving.add(one.li);
+      if (!hasClass(one.block, 'gone')) reveal(one.block, false, function () {
+        if (!one.show) one.li.remove();
+      });
+    });
+    Array.from(group.ul.childNodes).forEach(function (node) {
+      if (!keep.has(node) && !leaving.has(node)) node.remove();
+    });
+    var attached = Array.from(group.ul.childNodes).filter(function (node) { return keep.has(node); });
     nodes.forEach(function (node, index) {
-      if (group.ul.childNodes[index] === node) return;
-      if (node.parentNode === group.ul) node.remove();
-      group.ul.insertBefore(node, group.ul.childNodes[index] || null);
+      if (attached[index] === node) return;
+      if (node.parentNode === group.ul) {
+        attached.splice(attached.indexOf(node), 1);
+        node.remove();
+      }
+      group.ul.insertBefore(node, attached[index] || null);
+      attached.splice(index, 0, node);
     });
     if (group.heading) reveal(group.heading, shown.length > 0);
     if (hasClass(group.ul, 'rows')) toggleClass(group.ul, 'bare', !nodes.length);
@@ -4569,6 +4586,7 @@ const PAGE_SCRIPT = String.raw`
       layoutFold();
     });
     toggle.className = 'link';
+    toggle.setAttribute('data-shelf', name);
     toggle.setAttribute('aria-expanded', String(opened[key] === true));
     var isOpen = function () { return opened[key] === true; };
     listGroup(list, refs, name, function (ref) { return cardItem(ref, isOlder); }, { sec: 'needs', isOpen: isOpen });
@@ -4684,6 +4702,7 @@ const PAGE_SCRIPT = String.raw`
     var head = navButton('', function () { setOpen(!isOpen()); });
     pg.openShelf[name] = setOpen;
     head.className = 'shelf-head';
+    head.setAttribute('data-shelf', name);
     head.setAttribute('aria-expanded', String(isOpen()));
     add(head, el('span', 'chev'), el('span', '', title), count);
     head.firstChild.setAttribute('aria-hidden', 'true');
