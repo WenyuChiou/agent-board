@@ -6,6 +6,7 @@ import { sha256 } from './sha256.ts'
 export type Origin = 'local'
 // A connected session is a live lease from a host adapter, never a name in progress.md.
 // busySeq: the highest turn number an Antigravity mailbox's turn-start hook sent with its take (#1396).
+// isBusyUnknown: an Antigravity app turn-start take could not read its turn log, held until the board reads the log (#2116).
 // Why a live receiver holds its messages, as its last poll said (#1511): watching (the thread is not yet read idle with a person
 // on it, or its wait is not over), cannot-tell (the agent gives the receiver no way to tell, such as an unload delay it cannot
 // read), busy (a delivery or a start is under way) or needs-update (a Codex older than CODEX_LEAST_VERSION, or one that names no
@@ -14,7 +15,7 @@ export const HOLD_REASONS = ['watching', 'cannot-tell', 'busy', 'needs-update'] 
 // The oldest Codex whose daemon the receiver delivers to (MIN_DAEMON in scripts/codex-receiver.mjs; a test pins the two together).
 export const CODEX_LEAST_VERSION = '0.169.0'
 export type HoldReason = typeof HOLD_REASONS[number]
-export type Connection = { id: string; agent: string; session: string; surface: string; turn: string; scope?: 'turn' | 'session' | 'mailbox'; expires: number; contested?: boolean; origin?: Origin; folderDigest?: string; mcpOwner?: string; mcpLeaseUntil?: number; hostTurn?: string; busySeq?: number; reason?: HoldReason }
+export type Connection = { id: string; agent: string; session: string; surface: string; turn: string; scope?: 'turn' | 'session' | 'mailbox'; expires: number; contested?: boolean; origin?: Origin; folderDigest?: string; mcpOwner?: string; mcpLeaseUntil?: number; hostTurn?: string; busySeq?: number; isBusyUnknown?: true; reason?: HoldReason }
 export type Message = {
   id: string
   target: string
@@ -67,7 +68,7 @@ export type Message = {
   lapsedAt?: number
   // When the Antigravity sidecar started a wake for this message, and what it reported of it (#1396); the first report
   // stays. A field of its own, so OpenCode's `attempted` rules (release, lapse, settle) never read an Antigravity wake.
-  // wakeAfter: the number of the turn whose Stop the wake followed, so one Stop starts one wake.
+  // wakeAfter: the number of the turn whose Stop the wake followed (0 for a pre-folder Stop with no start line, #2116).
   woke?: number
   wakeAfter?: number
   wake?: 'sent' | 'failed'
