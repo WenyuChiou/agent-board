@@ -30,6 +30,8 @@ npx @wenyuchiou/agent-board@next
 - In that new session, type `/agent-board` (`$agent-board` in Codex; in Hermes, ask it for the Agent Board skill), or run the second command (Cursor has no such command).
 - Per-agent steps, language, options and other ways to install: [setup guide](docs/SETUP.md#after-setup-per-agent).
 
+Answer `Set these up? [Y/n]` to install. To update, run the second command again; it asks only when it needs a choice.
+
 ## What you get
 
 - **Questions first.** A question an agent is waiting on goes to the top, whichever agent asked, with a button for each choice: the choices the agent gives the board, or the two sides of a short `A or B?` question (`24 hours or 7 days?`). A numbered or bulleted list inside a reply gets no buttons. You can always write your own answer.
