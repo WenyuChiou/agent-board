@@ -2,7 +2,7 @@
 // are fault-injected. These are not live agent sessions or actual disk/permission failures.
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { test } from 'node:test'
@@ -63,7 +63,14 @@ const failed = (result, path, code, lang = 'en', isUnchanged = false, isRead = f
 
 test('the terminal board names doctor --fix for a busy lock', () => fixture(({ paths, play }) => {
   writeFileSync(paths.board, '## Synthetic\n<!-- auto session=a1b2c319 agent=codex state=done updated=2026-10-17T11:00:00Z -->\n### Completed work\n- [x] Saved step\n<!-- /auto session=a1b2c319 -->\n')
-  writeFileSync(`${paths.board}.agent-board-lock`, JSON.stringify({ version: 1, pid: process.pid, token: 'a'.repeat(32) }))
+  // A stuck lock, as tests/lock-banner.test.mjs makes one: a dead owner older than the stale time, behind a recovery gate
+  // a dead owner holds (a live writer's lock shows no banner).
+  const lock = `${paths.board}.agent-board-lock`
+  const dead = JSON.stringify({ version: 1, pid: 2 ** 31 - 1, token: 'a'.repeat(32) })
+  writeFileSync(lock, dead)
+  // The CLI child measures lock age against the clock frozen by play().
+  utimesSync(lock, new Date(NOW), new Date(NOW - 60_000))
+  writeFileSync(`${lock}.recover`, dead)
   const result = play('q')
   assert.equal(result.status, 0, result.stderr)
   assert.match(result.stdout, /Saving is blocked by a lock that a crash left behind\. Run agent-board doctor --fix\./)
