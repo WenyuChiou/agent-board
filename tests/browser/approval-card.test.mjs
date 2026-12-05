@@ -32,8 +32,12 @@ test('an approval card gives its command and buttons the full width of the card 
     const board = new BoardPage(page)
     await board.open(url)
     await askBoard(url)
-    await page.locator('.approvals .approval-detail summary').click()
-    await page.locator('.approvals .approval-command').waitFor({ state: 'visible' })
+    // The unpaired page leaves the approval in the host window, so its card is in All.
+    await board.openView('all')
+    const approvals = page.locator('.approvals[data-sec="others"]')
+    await approvals.locator('.approval-detail summary').click()
+    await approvals.locator('.approval-command').waitFor({ state: 'visible' })
+    assert.equal(await page.locator('.approvals[data-sec="needs"] .card').count(), 0)
 
     for (const width of [1440, 1024, 800, 375, 320]) {
       await page.setViewportSize({ width, height: 800 })

@@ -12407,7 +12407,7 @@ test('the page names each agent by its brand name on questions, older questions,
     const html = await sourcePage(lang)
     for (const [agent, name] of Object.entries(EN.agentNames)) {
       const dom = await pageDom(html, cardsModel(agent))
-      openBoardView(dom, 'needs', s.groupOlderCount(3), s.hiddenCount(1))
+      openBoardView(dom, 'needs', s.groupOlderCount(2), s.hiddenCount(1))
       const markTitleOf = key => pressWalk(cardRoot(cardWithKey(dom, key))).find(node => node.className?.startsWith('ag '))?.getAttribute('title')
       assert.equal(markTitleOf('ask'), name)
       assert.equal(markTitleOf('retained'), name)
@@ -12490,7 +12490,7 @@ test('an agent without a brand name keeps its own name', async () => {
 
 test("every card kind on the page carries its agent's mark", async () => {
   const dom = await pageDom(await sourcePage(), cardsModel())
-  openBoardView(dom, 'all', EN.groupOlderCount(3), EN.pgOthers, EN.pgStopped, EN.hiddenCount(1))
+  openBoardView(dom, 'all', EN.groupOlderCount(2), EN.pgOthers, EN.pgStopped, EN.hiddenCount(1))
   // Questions (open and older) and task rows (open, idle and stopped) carry the mark once.
   for (const key of ['ask', 'retained', 'reminder', 'row', 'idle', 'stopped']) {
     const root = cardRoot(cardWithKey(dom, key))
@@ -14365,19 +14365,32 @@ test('a project in the sidebar counts its questions, working tasks and other wor
     assert.equal(model.view.all.stopped.length, 1)
     // The Other work view counts the stopped task apart from its open one.
     assert.equal(dom.node('jump-stop').textContent, '2')
-    // An old question on an idle task stays reviewable in Earlier without adding to the open project count.
+    // A task's idle time is not the age of its undated question. Only the question counts.
     const runtime = await sourceBoard()
     const project = 'stopped-question-project'
     const projects = runtime.parseProgress(`## ${project}\n### Review the idle hand-kept plan\n- [?] Blue or green?\n`)
     const seen = { [runtime.taskFingerprint(project, projects[0].tasks[0])]: groupedNow - runtime.IDLE_MS - 1 }
-    const view = runtime.buildView(projects, [], null, groupedNow, 0, {}, EN, [], seen)
-    const idle = runtime.serveModel(view, [], EN, new Set(), false, undefined, false, { now: groupedNow, repoOf: () => null, versions: { board: '1.2.3', package: null } })
+    const modelOf = (projects, seen) => runtime.serveModel(
+      runtime.buildView(projects, [], null, groupedNow, 0, {}, EN, [], seen), [], EN, new Set(), false, undefined, false,
+      { now: groupedNow, repoOf: () => null, versions: { board: '1.2.3', package: null } },
+    )
+    const pageOf = model => pageDom(runtime.servePage(EN, 'synthetic', false, 0, true), model, { width: 1280 })
+    const idle = modelOf(projects, seen)
     assert.equal(idle.view.all.stopped.length, 1)
     assert.equal(idle.view.all.open.length, 0)
-    const stopped = await pageDom(runtime.servePage(EN, 'synthetic', false, 0, true), idle, { width: 1280 })
-    assert.ok(!stopped.node('side-projects').querySelectorAll('[data-project]').some(node => node.getAttribute('data-project') === project))
+    const undated = await pageOf(idle)
+    assert.equal(projectCount(undated, project), '1')
+    assert.equal(undated.node('count-needs').textContent, '1')
+    assert.equal(undated.node('count-working').textContent, '')
+
+    // An ended session's question stays in Earlier even when it was asked recently.
+    const ended = modelOf(runtime.parseProgress(groupedBlock('47700203', 'codex', 'ended', project, 'Review the ended plan', ['- [?] Blue or green?'], 2)), {})
+    assert.equal(ended.view.all.stopped.length, 1)
+    assert.equal(ended.view.all.open.length, 0)
+    const stopped = await pageOf(ended)
+    assert.equal(sideProject(stopped, project), undefined)
     assert.equal(stopped.node('count-needs').textContent, '')
-    assert.equal(idle.view.needs.older.length, 1)
+    assert.equal(ended.view.needs.older.length, 1)
     assert.equal(stopped.node('count-working').textContent, '')
   } finally { await board.close() }
 })

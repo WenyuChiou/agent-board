@@ -629,9 +629,11 @@ export const drawPane = (ui: PaneUi, model: PaneModel, actions: PaneActions): Re
           <Box flexDirection="column">
             <Box flexDirection="row">
               {chip(it.item)}
-              <Button key={`ask::${it.item.key}`} plain onPress={buttonPress(`ask::${it.item.key}`, () => actions.toggle(it.item.key), true)}>
-                <Text bold wrap="wrap">{it.item.text}</Text>
-              </Button>
+              {it.item.native !== undefined ? <Text bold wrap="wrap">{it.item.text}</Text> : (
+                <Button key={`ask::${it.item.key}`} plain onPress={buttonPress(`ask::${it.item.key}`, () => actions.toggle(it.item.key), true)}>
+                  <Text bold wrap="wrap">{it.item.text}</Text>
+                </Button>
+              )}
             </Box>
             {messageLine(it.item)}
             {askDetail(it.item)}

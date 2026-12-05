@@ -5081,9 +5081,10 @@ const PAGE_SCRIPT = String.raw`
     pg.hasEarlierWait = view.needs.older.some(function (ref) { return !hasOlderAnswer(ref); });
     pg.cardList = null;
     var asked = pg.view === 'working' ? null : approvalSection(latestApprovals);
+    var inWindow = approvalSection(latestApprovals && latestApprovals.cards ? { cards: latestApprovals.cards } : null, true);
     if (asked) parts.push(asked);
     var hasWork = Object.keys(view.all.counts).some(function (key) { return view.all.counts[key] > 0; });
-    document.getElementById('shell').setAttribute('data-empty', !view.agents.length && !hasWork ? '1' : '');
+    document.getElementById('shell').setAttribute('data-empty', !view.agents.length && !hasWork && !inWindow ? '1' : '');
     if (!view.agents.length && !hasWork && !asked) {
       parts.push(freshPage(view));
       pg.doneKeys = Object.create(null);
@@ -5120,11 +5121,10 @@ const PAGE_SCRIPT = String.raw`
       if (done) parts.push(sectionBlock(done, 'done'));
       var hidden = hiddenShelf(model);
       if (hidden) parts.push(hidden);
-      var inWindow = approvalSection(latestApprovals && latestApprovals.cards ? { cards: latestApprovals.cards } : null, true);
-      if (inWindow) parts.push(inWindow);
       pg.rowKeys = workingKeys;
       pg.doneKeys = nextDone;
     }
+    if (inWindow) parts.push(inWindow);
     if (view.agents.length || hasWork || asked) {
       pg.nodes.filterText = el('p', '');
       pg.nodes.filterEmpty = fx(add(el('div', 'empty'), pg.nodes.filterText));

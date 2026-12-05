@@ -384,7 +384,7 @@ export const boardText = (view: View, pending: readonly PendingTurn[], s: String
   const shelves = boardShelves(view, pending, s, o.messaging)
   const asks = asksOf(shelves.current, s, project => project, agent => agentLabel(agent, s))
   const otherShelves = [
-    { title: s.boardQueuedCount(shelves.handled.length), items: shelves.handled },
+    { title: s.boardQueuedCount(shelves.handled.length), items: shelves.handled, isHandled: true },
     { title: s.groupOlderCount(shelves.earlier.length), items: shelves.earlier },
     { title: s.groupWaitOthersCount(shelves.waitingOthers.length), items: shelves.waitingOthers },
   ]
@@ -472,7 +472,7 @@ export const boardText = (view: View, pending: readonly PendingTurn[], s: String
   }
   const lines = headerLines()
 
-  for (const { title, items } of otherShelves) {
+  for (const { title, items, isHandled } of otherShelves) {
     if (items.length === 0) continue
     const isOpen = o.isIdleOpen || o.isQuestionsOpen
     lines.push(`${title}${isOpen ? '' : ' · --all'}`)
@@ -480,7 +480,7 @@ export const boardText = (view: View, pending: readonly PendingTurn[], s: String
       const head = questionHead(item.where, item.task)
       const when = item.source?.when
       lines.push(`  ${cut(when ? `${head} · ${when}` : head, o.width - 4)}`, `    ${cut(item.text, o.width - 6)}`)
-      const message = item.source === undefined ? null : messageLine(view, { ...item.source, nativeSession: undefined }, s, o)
+      const message = item.source === undefined ? null : messageLine(view, isHandled ? item.source : { ...item.source, nativeSession: undefined }, s, o)
       if (message !== null) lines.push(message)
       if (item.mayBeClosed === true) lines.push(`    ${c('quiet', cut(s.windowMayBeClosed, o.width - 6))}`)
     }
