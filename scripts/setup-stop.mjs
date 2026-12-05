@@ -55,7 +55,7 @@ export const stopBoard = async (progress, env = process.env, platform = process.
   if (found.state !== 'running') return found.state
   let status = 0
   try {
-    const answer = await fetch(`${found.origin}/api/close`, { method: 'POST', headers: { 'x-board-token': found.token, 'content-type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(3000) })
+    const answer = await fetch(`${found.origin}/api/close`, { method: 'POST', headers: { 'x-board-token': found.token, 'content-type': 'application/json' }, body: '{}', redirect: 'error', signal: AbortSignal.timeout(3000) })
     status = answer.status
   } catch {}
   if (status !== 200) return 'unknown'
