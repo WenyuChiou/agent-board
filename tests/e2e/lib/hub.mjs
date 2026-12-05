@@ -200,6 +200,43 @@ export const receiptBudget = async hub => {
 // its tests opens it in before() and closes it in after().
 // prepare({ world, messages }) runs once the actors' blocks are written and before the server starts,
 // to put more on the board or in the message folder first; callers that pass none see no change.
+// #2286: where the time went when a receipt is late, as times after the send. A failed wait gets one line: the
+// stored message's status, claim and last update; the receiver's polls and receipt posts, each when it was sent and
+// when the board answered; and whether the receiver got this very delivery (by its nonce, never printed). It tells a
+// late claim (no poll near the send, or one the board answered late), a late receipt post, and a slow board write
+// apart. It reads only clocks and the store, and changes no outcome.
+const RECEIPT_CODES = new Set(['ACK_TIMEOUT', 'DELIVERY_UNCERTAIN', 'CONNECTION_EXPIRED', 'RECEIPT_CONFLICT', 'HOST_NOT_CONNECTED', 'SESSION_BUSY', 'INVALID_TURN_RESPONSE', 'CONNECTOR_NOT_CONNECTED', 'MESSAGE_STORE_BUSY'])
+export const receiptTimeline = (hub, actor, sent, observed, extra = {}) => {
+  let stored
+  try { stored = readStore(hub.messages).find(one => one.id === sent.id) } catch {}
+  const afterSend = wall => Number.isFinite(wall) && wall > 0 ? wall - sent.sentAt : null
+  const sinceSend = performance.now() - sent.started
+  const offset = hub.traceStarted === undefined ? 0 : sent.started - hub.traceStarted
+  const requests = hub.trace?.snapshot().map(one => ({
+    action: one.action, phase: one.phase, status: one.status,
+    sent: one.at - Math.round(offset), answered: one.after === undefined ? null : one.after - Math.round(offset),
+  })) ?? 'not traced'
+  return {
+    waitedMs: Math.round(sinceSend),
+    observedStatus: observed?.status ?? null,
+    observedError: observed?.error ?? null,
+    durableStatus: stored?.status ?? null,
+    durableError: stored?.error ?? null,
+    claimedAfterSendMs: afterSend(stored?.claimed),
+    updatedAfterSendMs: afterSend(stored?.updated),
+    transportReceived: stored?.nonce ? actor.received.some(one => one.nonce === stored.nonce) : false,
+    ...extra,
+    errors: actor.errors.map(one => RECEIPT_CODES.has(one) ? one : 'OTHER').slice(-4),
+    requests,
+  }
+}
+// The timeline as one line of JSON on the error itself, so a test report does not fold it into [Object].
+export const withReceiptTimeline = (error, timeline) => {
+  error.receiptDiagnostics = timeline
+  if (error instanceof Error) error.message += `\nreceipt timeline (ms after the send): ${JSON.stringify(timeline)}`
+  return error
+}
+
 export const openHub = async (specs, { prepare, traceReceipt = false } = {}) => {
   const world = makeWorld()
   // Messaging leases and latency use real clocks in both parent and server; with no jump,
@@ -213,10 +250,11 @@ export const openHub = async (specs, { prepare, traceReceipt = false } = {}) => 
     await prepare?.({ world, messages })
     server = await serve.start(world, ['--messages-dir', messages])
     const trace = traceReceipt ? receiptTrace(server.url) : undefined
+    const traceStarted = trace === undefined ? undefined : performance.now()
     if (trace) world.cleanups.push(trace.close)
     let dom
     const hub = {
-      world, server, actors, messages,
+      world, server, actors, messages, trace, traceStarted,
       snapshot: async () => (await server.get('/api/board')).json(),
       page: async () => {
         const model = (await hub.snapshot()).model
@@ -256,6 +294,8 @@ export const openHub = async (specs, { prepare, traceReceipt = false } = {}) => 
       },
       send: async (source, target, text, id = 'AB-synthetic-message') => {
         const started = performance.now()
+        // Wall time, to read the store's claim and update times against.
+        const sentAt = Date.now()
         if (source === 'page') {
           const draft = await hub.draft(target, text)
           const press = await hub.click(draft)
@@ -264,12 +304,12 @@ export const openHub = async (specs, { prepare, traceReceipt = false } = {}) => 
           noSilentPress({ ...press, after })
           const request = dom.requests.at(-1)
           assert.equal(request?.body.type, 'message')
-          return { id: request.body.id, text, started, from: 'board' }
+          return { id: request.body.id, text, started, sentAt, from: 'board' }
         }
         assert.ok(source.connector, 'Sender has no native connection')
         assert.ok(target.connector, 'Target has no native connection')
         await source.connector.send({ id, target: target.connector.id, turn: target.connector.turn, text })
-        return { id, text, started, from: source.agent + ':' + source.session }
+        return { id, text, started, sentAt, from: source.agent + ':' + source.session }
       },
       receipt: async (actor, sent, { extraMs = 0 } = {}) => {
         let receipt, card, received
@@ -287,22 +327,7 @@ export const openHub = async (specs, { prepare, traceReceipt = false } = {}) => 
             return card
           }, text => receipt?.status === 'acknowledged' && received && text.includes(receiptText(receipt)), Math.max(1, budget.measuredMs + extraMs - budget.pagePollMs - (performance.now() - sent.started)))
         } catch (error) {
-          if (trace) {
-            // These fields separate protocol progress from the page observation without
-            // dumping the synthetic message's prompt, nonce or connection credentials.
-            let durableStatus = 'unavailable'
-            try { durableStatus = readStore(hub.messages).find(one => one.id === sent.id)?.status ?? null } catch {}
-            const codes = new Set(['ACK_TIMEOUT', 'DELIVERY_UNCERTAIN', 'CONNECTION_EXPIRED', 'RECEIPT_CONFLICT', 'HOST_NOT_CONNECTED', 'SESSION_BUSY', 'INVALID_TURN_RESPONSE', 'CONNECTOR_NOT_CONNECTED', 'MESSAGE_STORE_BUSY'])
-            error.receiptDiagnostics = {
-              observedStatus: receipt?.status ?? null,
-              durableStatus,
-              transportReceived: actor.received.some(one => one.text === sent.text),
-              correlated: Boolean(received),
-              errors: actor.errors.map(one => codes.has(one) ? one : 'OTHER').slice(-4),
-              requests: trace.snapshot(),
-            }
-          }
-          throw error
+          throw withReceiptTimeline(error, receiptTimeline(hub, actor, sent, receipt, { correlated: Boolean(received) }))
         }
         const elapsed = performance.now() - sent.started + budget.pagePollMs
         assert.ok(elapsed <= budget.measuredMs + extraMs, `${elapsed} ms including the page poll exceeds ${budget.measuredMs + extraMs} ms`)
