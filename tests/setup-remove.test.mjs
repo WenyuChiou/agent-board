@@ -304,12 +304,14 @@ describe('setup --remove', { concurrency: 4 }, () => {
       // process's by then).
       const left = await boardsLeft(startedBoards.get(home) ?? [])
       startedBoards.delete(home)
-      if (left.length === 0) rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
+      const isUnconfirmed = unconfirmedHomes.delete(home)
+      if (left.length === 0 && !isUnconfirmed) rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
       if (isPassed) assert.deepEqual(left, [], `every board the test served ended within 10 s of its stop; ${home} is kept`)
     }
   }
-  // The boards each test home served (serveBoard), by home.
+  // The boards each test home served (serveBoard), by home, and the homes with a board whose process could not be read.
   const startedBoards = new Map()
+  const unconfirmedHomes = new Set()
   // EPERM: the number now belongs to another account's process, so the board itself has ended. Any other answer is
   // read as still running, and the wait goes on.
   const hasEnded = pid => {
@@ -475,9 +477,13 @@ describe('setup --remove', { concurrency: 4 }, () => {
     let pid
     try { pid = JSON.parse(readFileSync(recordOf(home, progress), 'utf8')).pid } catch {}
     if (!Number.isInteger(pid) || pid <= 0) {
-      // The board runs but cannot be waited for: stop it before the test fails, so it is not left running.
+      // The board runs but cannot be waited for. Ask it to close by the address it printed as well as by `stop` (which
+      // reads the same record), keep the home since its exit is unconfirmed, and fail.
+      unconfirmedHomes.add(home)
       await runNode(script, ['--home', home, 'stop'], { cwd: home, env }).catch(() => {})
-      assert.fail(`the board's address record names no process: ${pid}`)
+      const token = new URL(address).searchParams.get('t')
+      if (token) await fetch(new URL('/api/close', address), { method: 'POST', headers: { 'x-board-token': token, 'content-type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(3000) }).catch(() => {})
+      assert.fail(`the board's address record names no process: ${pid}; ${home} is kept`)
     }
     startedBoards.set(home, [...startedBoards.get(home) ?? [], pid])
     return address
