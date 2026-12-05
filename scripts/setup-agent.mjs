@@ -175,6 +175,7 @@ const summaries = [
     "removeStopFailed": "The board could not be stopped, so nothing was removed. Stop it with {command}, then run remove again.",
     "updateQuestion": "Update now? Type y to update. [y/N] ",
     "updated": "Agent Board updated to {version}.",
+    "updatedFiles": "Updated the board's files for {agents}.",
     "updateCurrent": "Agent Board is up to date ({version}).",
     "updateRevoked": "{host}: the board's hooks are not approved now, so the update left them unapproved. To approve them, preview {command}, then run it again with --apply.",
     "updateTrustUnread": "{host}: the update could not read whether the board's hooks are approved, so it changed no approval. To check, preview {command}; to approve them, run it again with --apply.",
@@ -278,6 +279,7 @@ const summaries = [
     "removeStopFailed": "無法停止看板，所以沒有移除任何檔案。請先執行 {command} 停止看板，再重新移除。",
     "updateQuestion": "現在更新嗎？輸入 y 更新。[y/N] ",
     "updated": "Agent Board 已更新到 {version}。",
+    "updatedFiles": "已更新 {agents} 的看板檔案。",
     "updateCurrent": "Agent Board 已是最新版（{version}）。",
     "updateRevoked": "{host}：看板的 hooks 現在沒有被批准，這次更新也沒有替你批准。要批准它們：先執行 {command} 預覽，再加上 --apply 重新執行同一命令。",
     "updateTrustUnread": "{host}：這次更新讀不到看板的 hooks 是否已被批准，所以沒有更動任何批准。要確認，先執行 {command} 預覽；要批准它們，再加上 --apply 重新執行同一命令。",
@@ -381,6 +383,7 @@ const summaries = [
     "removeStopFailed": "无法停止看板，所以没有移除任何文件。请先运行 {command} 停止看板，再重新移除。",
     "updateQuestion": "现在更新吗？输入 y 更新。[y/N] ",
     "updated": "Agent Board 已更新到 {version}。",
+    "updatedFiles": "已更新 {agents} 的看板文件。",
     "updateCurrent": "Agent Board 已是最新版（{version}）。",
     "updateRevoked": "{host}：看板的 hooks 现在没有被批准，这次更新也没有替你批准。要批准它们：先运行 {command} 预览，再加上 --apply 重新运行同一命令。",
     "updateTrustUnread": "{host}：这次更新读不到看板的 hooks 是否已被批准，所以没有更改任何批准。要确认，先运行 {command} 预览；要批准它们，再加上 --apply 重新运行同一命令。",
@@ -867,7 +870,9 @@ const main = () => {
     const stem = basename(progress).replace(/\.md$/i, '')
     const keptDataFiles = filesIn(progressDir, 0).filter(file => {
       const name = basename(file)
-      return name === basename(progress) || ([...new Set(['progress', stem])].some(prefix => name.startsWith(`${prefix}-`)) && /\.(?:json|md|log|txt)$/.test(name))
+      // A lock file that doctor --fix moved aside (<progress>.agent-board-lock.doctor-<time>.aside) is named too (#2311): remove
+      // keeps it, since deleting a file its plan never listed is not its call, and naming it says what is left in the folder.
+      return name === basename(progress) || ([...new Set(['progress', stem])].some(prefix => name.startsWith(`${prefix}-`)) && /\.(?:json|md|log|txt)$/.test(name)) || (name.startsWith(`${basename(progress)}.agent-board-lock.doctor-`) && name.endsWith('.aside'))
     })
     try { if (statSync(join(progressDir, 'progress-inbox')).isDirectory()) keptDataFiles.push(join(progressDir, 'progress-inbox')) } catch {}
     const keptFiles = keptDataFiles.filter(isKept)
@@ -1048,7 +1053,10 @@ const main = () => {
       ...missing.map(agent => words('codexMissing', { command: boardStep(planOf(agent), agent, ['--codex-trust'], { placeholder: words('codexPath') }).text, codex: quote(words('codexPath')) })),
     ]
     // A trust step that ran wrote too, so only an update that wrote nothing says it is up to date.
-    const lines = [...(failed.size || !own.length ? [] : [words(changed.length || approvals.length ? 'updated' : 'updateCurrent', { version: setupVersion })]), ...out, ...revokedLines, ...(asks.length || !kept.length ? [] : [saveDetails('updateKept')]), ...skipped.map(agent => agentLines[selected.indexOf(agent)])]
+    // One line naming the AIs whose files this update wrote, and none when it wrote none (#2317): the update still asks nothing.
+    const changedNames = changed.map(agent => names[agent])
+    const changedList = changedNames.length > 1 ? changedNames.slice(0, -1).join(message(', ', '、', '、')) + message(' and ', ' 和 ', ' 和 ') + changedNames.at(-1) : changedNames.join('')
+    const lines = [...(failed.size || !own.length ? [] : [words(changed.length || approvals.length ? 'updated' : 'updateCurrent', { version: setupVersion }), ...(changed.length ? [words('updatedFiles', { agents: changedList })] : [])]), ...out, ...revokedLines, ...(asks.length || !kept.length ? [] : [saveDetails('updateKept')]), ...skipped.map(agent => agentLines[selected.indexOf(agent)])]
     if (skipped.length) lines.push(words('retry', { command: setupCommand(['--agent', skipped.join(','), '--update']) }))
     // Only an Antigravity left alone above: there is nothing of setup's here to update.
     if (!own.length && !skipped.length) lines.push(words('updateNone', { command: setupCommand([]) }))
@@ -1118,6 +1126,8 @@ const main = () => {
     if (kept.length || removal.status !== 0) process.exitCode = 1
     process.stdout.write(`${[
       ...(removed.length ? [words('removeDone', { agents: list(removed), progress })] : []),
+      // The sentence the --apply path ends with, in a terminal too (#2311): said only when this removal took the board script.
+      ...(outcome.plans.filter(plan => !plan.conflicts.length).flatMap(plan => plan.changes).some(change => change.action === 'remove' && change.file.endsWith('agent-board.mjs')) ? [words('directRemoved', { command: launcher })] : []),
       ...kept.map(agent => `${names[agent]}: ${words('skipped', { files: outcome.plans[outcome.targets.indexOf(agent)].conflicts.map(shortPath).join(', ') })}`),
       ...(kept.length ? [words('retry', { command: setupCommand(['--remove', '--agent', kept.join(','), '--apply']) })] : []),
     ].join('\n')}\n`)
