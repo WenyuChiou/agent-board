@@ -13,6 +13,7 @@ import { formatWriter } from './e2e/lib/faults.mjs'
 import { neverShown } from './fixtures/never-shown.mjs'
 import { hookOrDeferred, turnOrDeferred } from './helpers/deferred-turn.mjs'
 import { bundleFromDir } from '../scripts/bundle-text.mjs'
+import { startOwn } from '../scripts/child-start.mjs'
 import { reporterPs1, reporterSh } from '../hooks/hook-reporters.ts'
 import { deliveryText } from '../hooks/messaging.ts'
 import { EN } from '../hooks/strings-en.ts'
@@ -5170,6 +5171,24 @@ test('a reporter error is logged and the previous block is kept', () => fixture(
   assert.equal(partial.status, 0, partial.stderr)
   assert.match(readFileSync(log, 'utf8'), /INCOMPLETE_INPUT/)
   assert.deepEqual(readFileSync(f.progress), held)
+}))
+
+test('a report stopped by the lock names agent-board doctor', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const lock = `${f.progress}.agent-board-lock`
+  const record = JSON.stringify({ version: 1, pid: process.pid, token: 'a'.repeat(32) })
+  f.save(lock, record)
+  const report = { session_id: session, title: 'Synthetic report', state: 'working', steps: ['- [~] Synthetic step'] }
+  const direct = f.command(['--codex-report', '--lang', 'en'], report)
+  assert.equal(direct.status, 1, direct.stderr)
+  assert.match(direct.stderr, /\(LOCK_BUSY\); run agent-board doctor to find out why\./)
+  const worker = join(f.root, 'agent-board-hook.mjs')
+  const hooked = startOwn(worker, ['--hook-version', '1', '--codex-report', '--agent', 'codex'], {
+    env: f.env, input: JSON.stringify(report), encoding: 'utf8', windowsHide: true, timeout: 10000,
+  })
+  assert.equal(hooked.status, 1, hooked.stderr)
+  assert.match(hookLog(f), /codex REPORTER_FAILED LOCK_BUSY\r?\n/)
+  assert.equal(readFileSync(lock, 'utf8'), record)
 }))
 
 test('every host\'s generated hook carries a timeout at or above its minimum', () => fixture(f => {

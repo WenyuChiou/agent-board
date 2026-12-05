@@ -1953,6 +1953,28 @@ test('a synthetic journal read failure preserves the count only until the local 
   await ui.unmount()
 })
 
+test('the terminal board and the pane name doctor --fix', async ($, on) => {
+  const world: World = {
+    files: new Map([[FILE, '## demo-1\n### Demo task\n- [?] Demo step\n']]),
+    mtime: 1,
+    hasTasks: true,
+    store: { lang: 'en', autoConnectOff: true, inboxDone: {}, notifyOff: true },
+  }
+  engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/demo-1', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+  const lock = `${FILE}.agent-board-lock`
+  world.files.set(lock, '{"version":1,"pid":1234,"token":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}')
+  await ui.press({ key: 'demo-1::Demo task::0::done' })
+  expect(await ui.find({ type: 'Text', text: 'Saving is blocked by a lock that a crash left behind. Run agent-board doctor --fix.' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: EN.journalFailed })).toBeUndefined()
+  expect(world.files.get(JOURNAL)).toBeUndefined()
+  world.files.delete(lock)
+  await $.turn.start({ text: 'Continue demo', turnId: 'shared-lock-journal-retry' })
+  expect(world.files.get(JOURNAL)).toContain(' · Demo step')
+  await ui.unmount()
+})
+
 // Synthetic file failures use only the in-memory engine.
 for (const [language, words] of [['en', EN], ['zh-TW', ZH_TW], ['zh-CN', ZH_CN]] as const) {
   for (const failure of ['read', 'write'] as const) {

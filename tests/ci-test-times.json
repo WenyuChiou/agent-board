@@ -49,6 +49,7 @@
     "tests/legacy-connect.test.mjs": 168642,
     "tests/local-agent-manifest.test.mjs": 12596,
     "tests/local-lock.test.mjs": 6486,
+    "tests/lock-banner.test.mjs": 16048,
     "tests/mcp-tools.test.mjs": 9496,
     "tests/merge-check.test.mjs": 43114,
     "tests/message-status.test.mjs": 1327,

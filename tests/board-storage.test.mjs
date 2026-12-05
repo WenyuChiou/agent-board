@@ -61,6 +61,16 @@ const failed = (result, path, code, lang = 'en', isUnchanged = false, isRead = f
   if (isUnchanged) assert.ok(said.includes(s.boardSaveFailed(s.fileProgress, why)), said)
 }
 
+test('the terminal board and the pane name doctor --fix', () => fixture(({ paths, play }) => {
+  writeFileSync(paths.board, '## Synthetic\n<!-- auto session=a1b2c319 agent=codex state=done updated=2026-10-17T11:00:00Z -->\n### Completed work\n- [x] Saved step\n<!-- /auto session=a1b2c319 -->\n')
+  writeFileSync(`${paths.board}.agent-board-lock`, JSON.stringify({ version: 1, pid: process.pid, token: 'a'.repeat(32) }))
+  const result = play('q')
+  assert.equal(result.status, 0, result.stderr)
+  assert.match(result.stdout, /Saving is blocked by a lock that a crash left behind\. Run agent-board doctor --fix\./)
+  assert.doesNotMatch(result.stdout, /their history was not saved/)
+  assert.equal(readFileSync(paths.journal, 'utf8'), HISTORY)
+}))
+
 test('--tidy reports failed persistence and retries an archive-first sweep without duplicate entries', () => fixture(({ paths, play }) => {
   const file = `## Synthetic\n<!-- auto session=a1b2c312 agent=codex state=done updated=${new Date(NOW - 13 * 3600000).toISOString()} -->\n### Old done\n- [x] Finished\n<!-- /auto session=a1b2c312 -->\n`
   writeFileSync(paths.board, file)
