@@ -711,7 +711,7 @@ test('the status line leads with cross-session waiting alerts and active step te
   const projects = parseProgress('## 求職\n### Google 暑期實習\n> 截止 10-18\n- [?] 推薦信\n')
   const line = statusLine(buildView(projects, [], { ...working(), pr: PR }, NOW))
   // Waiting & due alerts lead before the current session's step count + next step text.
-  expect(line).toBe('● 1 件等你 · 1 件快到期 · 1/2 · 寫 Mod · PR #12 · CI 失敗 2 · 要求修改')
+  expect(line).toBe('⚠ 1 件等你 · 1 件快到期 · 1/2 · 寫 Mod · PR #12 · CI 失敗 2 · 要求修改')
   expect(statusLine(buildView([], [], null, NOW))).toBe(undefined)
   // One open step shows progress count + step text without duplicating statusPrefix.
   let one = emptyMirror(SESSION, 'persona_framework', NOW, '/w/repo')
@@ -728,7 +728,7 @@ test('the status line leads with cross-session waiting alerts and active step te
   const waitingTwo = parseProgress('## repo-a\n<!-- auto session=aa110011 agent=codex state=waiting updated=2026-10-16T11:55:00Z -->\n### Task A\n- [?] First question?\n<!-- /auto session=aa110011 -->\n\n## repo-b\n<!-- auto session=bb220022 agent=gemini state=waiting updated=2026-10-16T11:55:00Z -->\n### Task B\n- [?] Second question?\n<!-- /auto session=bb220022 -->\n')
   for (const s of Object.values(STRINGS)) {
     const hud = statusLine(buildView(waitingTwo, [], { ...eight, title: '檢索四種做法評測', state: 'working' }, NOW, 0, {}, s), s)
-    expect(hud).toBe(`● ${s.statusWaiting(2)} · 6/8 · 跑 hybrid rerank 基準`)
+    expect(hud).toBe(`⚠ ${s.statusWaiting(2)} · 6/8 · 跑 hybrid rerank 基準`)
     expect(hud).not.toContain(s.statusPrefix)
     expect(hud).not.toMatch(/[━─╸]/)
   }
@@ -2737,7 +2737,7 @@ test('the board for other agents puts what waits on you first, then each project
   ])
   const text = boardText(buildView(parseProgress(BOARD_FILE), [], null, now, 0, {}, STRINGS.en), pending, STRINGS.en, { width: 80, isColor: false })
   const at = (part: string): number => text.indexOf(part)
-  expect(text.startsWith('Progress  ● 2 waiting')).toBe(true)
+  expect(text.startsWith('Progress  ⚠ 2 waiting')).toBe(true)
   expect(at('api-gateway · Codex › Rate-limit the public endpoints')).toBeGreaterThan(at('Waiting on you'))
   expect(text).toContain('[Choose] Per-key limit — 100 or 300 a minute?')
   expect(text).toContain('OpenClaw · OpenClaw\n    Ship it to staging now?')
@@ -2794,6 +2794,14 @@ test('a reply that is the printed board and a sentence is a look at the board, a
   expect(isBoardTurn(said('我想看一下目前所有專案的進度', `\`\`\`\n${zh}\`\`\`\n\n先回 persona_framework 的 T10：三個重判決定還等你拍板。`)!)).toBe(true)
   expect(isBoardTurn(said('where do things stand?', `${board}\nThe rate limit question needs you first.`)!)).toBe(true)
   expect(isBoardTurn(said('看進度', `${'進度  ● 0 等你  ▸ 0 進行中  ⚑ 0 快到期  ✓ 0 今天完成'}\n\n${ZH_TW.nothingForYou}\n\n${ZH_TW.empty}\n`)!)).toBe(true)
+  // The board's status marks since #2270 (⚠ ◐ ● ⊗): a board printed today is a look at the board too.
+  const marked = 'Progress  ⚠ 2 waiting  ◐ 5 in progress  ⚑ 0 due soon  ✓ 1 done today\n\n⚠ Waiting on you\n  api-gateway › Rate limits\n    [Choose] 100 or 300 a minute?\n\n⊗ Needs you\n  api-gateway › Deploy\n\n● Turns in the inbox not summed up yet\n'
+  expect(isBoardTurn(said('where do things stand?', `${marked}\nThe rate limit question needs you first.`)!)).toBe(true)
+  expect(isBoardTurn(said('看進度', `\`\`\`\n${'進度  ⚠ 0 等你  ◐ 0 進行中  ⚑ 0 快到期  ✓ 0 今天完成'}\n\n${ZH_TW.nothingForYou}\n\`\`\``)!)).toBe(true)
+  expect(isBoardTurn(said('add rate limiting', `Added the token bucket middleware and its tests; the limit is in config now.\n\n\`\`\`\n${marked}\`\`\``)!)).toBe(false)
+  // An agent's own warning after the board is not a board line, so a long one is still work told beside it.
+  const warning = `⚠ ${'The staging deploy failed twice on the migration step, so I rolled it back, pinned the driver, and the release now waits for your call on the schema change. '.repeat(2)}`
+  expect(isBoardTurn(said('where do things stand?', `${marked}\n${warning}`)!)).toBe(false)
   // Work done in the same turn is told before the board, or at more length after it.
   const report = 'Added the token bucket middleware to every public route, wrote tests for the 429 path and the Retry-After header, and moved the limits into config so staging and production can differ. The per-key limit still needs your call.'
   expect(isBoardTurn(said('add rate limiting, then show me the board', `${report}\n\n\`\`\`\n${board}\`\`\``)!)).toBe(false)
@@ -3002,7 +3010,7 @@ test('a chat board puts the questions first, each with its project and agent, an
   const pending = peekInbox([{ name: 'openclaw-turn-2-1.json', body: JSON.stringify({ session_id: 'o1', cwd: '/h/.openclaw/workspace', last_assistant_message: 'Done. Ship it to staging now?' }), at: 2 }])
   const text = chatText(chatView(CHAT_FILE), pending, [], STRINGS.en, '/home/jane')
   const at = (part: string): number => text.indexOf(part)
-  expect(text.startsWith('Progress  ● 3 waiting  ▸ 1 in progress  ⚑ 0 due soon  ✓ 0 done today\n\n● Waiting on you\n')).toBe(true)
+  expect(text.startsWith('Progress  ⚠ 3 waiting  ◐ 1 in progress  ⚑ 0 due soon  ✓ 0 done today\n\n⚠ Waiting on you\n')).toBe(true)
   expect(text).toContain('  api-gateway · codex › Rate-limit the public endpoints\n    [Choose] Per-key limit — 100 or 300 a minute?\n')
   expect(text).toContain('  docs-site · gemini › Fix the broken links\n    [Confirm] Publish the fixed pages, OK?\n')
   expect(text).toContain('  OpenClaw · openclaw\n    Ship it to staging now?\n')
@@ -3014,7 +3022,7 @@ test('a chat board puts the questions first, each with its project and agent, an
   const answered = chatText(chatView(CHAT_FILE, ['a1b2c3d4 2 Per-key limit — 100 or 300 a minute?']), [], [], STRINGS.en, '/home/jane')
   expect(answered).not.toContain('Per-key limit')
   expect(answered).toContain('[Confirm] Publish the fixed pages, OK?')
-  expect(answered.startsWith('Progress  ● 1 waiting  ▸ 1 in progress')).toBe(true)
+  expect(answered.startsWith('Progress  ⚠ 1 waiting  ◐ 1 in progress')).toBe(true)
   // They are counted, as on the terminal board, after the questions that remain.
   expect(answered).toContain('    [Confirm] Publish the fixed pages, OK?\n  1 answered, hidden\n')
   // Its task goes on with the work that is not waiting, and its next step is the one after the question.

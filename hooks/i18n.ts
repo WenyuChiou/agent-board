@@ -1242,6 +1242,11 @@ export const ZH_TW = {
   pgStateOpen: '開著',
   pgViewWorking: '進行中',
   pgViewAll: '全部',
+  // The status marks' names for screen readers (#2270); the visible label beside a mark stays.
+  markNeeds: '需要你回應',
+  markWorking: '進行中',
+  markNew: '新的',
+  markFailed: '失敗或卡住',
   pgOverflow: (n: number): string => `+${n}`,
   pgStartSession: '你的看板準備好了',
   pgOverview: '總覽',

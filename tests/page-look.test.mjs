@@ -1462,15 +1462,86 @@ test('the sidebar shows no flag icon', async () => {
   assert.doesNotMatch(needs, /M4 14V2\.5|\bflag\b/i)
 })
 
-test('the 需要你 view icon shows a dot only while something waits', async () => {
-  const waiting = await quietBoard('zh-TW')
-  const quiet = await quietBoard('zh-TW', { questions: 0 })
-  for (const one of [waiting, quiet]) {
-    assert.match(one.html, /<svg[^>]*><path[^>]*\/><circle class="inbox-dot" id="needs-dot"[^>]* data-waiting="false"\/>/)
-    assert.equal(declared(styleRules(one.html), '.v-needs .inbox-dot', 'fill'), 'var(--waiting)')
+const contrastOf = (one, two) => {
+  const lum = hex => {
+    const [r, g, b] = [1, 3, 5].map(at => parseInt(hex.slice(at, at + 2), 16) / 255).map(c => c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4)
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
   }
-  assert.equal(waiting.dom.node('needs-dot').getAttribute('data-waiting'), 'true')
-  assert.equal(quiet.dom.node('needs-dot').getAttribute('data-waiting'), 'false')
+  const [hi, lo] = [lum(one), lum(two)].sort((a, b) => b - a)
+  return (hi + 0.05) / (lo + 0.05)
+}
+
+test('status marks: with one waiting ask and one working session, the Needs you tab shows the triangle and 1 and In progress the ring and 1, each with an accessible name', async () => {
+  const { dom, html, s } = await quietBoard('en')
+  for (const where of ['tab', 'side']) {
+    const needs = dom.node(`${where}-mark-needs`)
+    const working = dom.node(`${where}-mark-working`)
+    assert.equal(needs.getAttribute('data-on'), '1', `${where}: the Needs you mark is coloured`)
+    assert.equal(needs.getAttribute('aria-hidden'), 'false', `${where}: screen readers hear the Needs you mark`)
+    assert.equal(working.getAttribute('data-on'), '1', `${where}: the In progress mark is coloured`)
+    assert.equal(working.getAttribute('aria-hidden'), 'false')
+  }
+  for (const [id, name] of [['side-mark-needs', s.markNeeds], ['side-mark-working', s.markWorking], ['tab-mark-working', s.markWorking]]) {
+    assert.ok(html.includes(`id="${id}" data-mark="${id.endsWith('needs') ? 'needs' : 'working'}" data-on="0" role="img" aria-hidden="true" aria-label="${name}"`), id)
+  }
+  assert.equal(dom.node('tab-count-needs').textContent, '1')
+  assert.equal(dom.node('tab-count-working').textContent, '1')
+  // The visible label stays beside the mark, and the mark carries its role in the markup.
+  assert.match(html, /id="tab-needs"[^>]*><span class="stmk" id="tab-mark-needs" data-mark="needs" data-on="0" role="img" aria-hidden="true" aria-label="Needs your input"><\/span><span>Needs you<\/span><span class="s-n" id="tab-count-needs"><\/span><\/button>/)
+  // Each mark is its own shape, so it reads without the colour.
+  const rules = styleRules(html)
+  const masks = ['needs', 'working', 'fresh', 'failed'].map(kind => new RegExp(`\\.stmk\\[data-mark="${kind}"\\]\\[data-on="1"\\]\\{-webkit-mask:url\\("([^"]+)"\\)`).exec(html)?.[1])
+  assert.ok(masks.every(Boolean), 'every mark has a shape')
+  assert.equal(new Set(masks).size, 4, 'no two marks share a shape')
+  assert.equal(declared(rules, '.stmk[data-mark="needs"][data-on="1"]', 'background'), 'var(--mark-needs)')
+  assert.equal(declared(rules, '.stmk[data-mark="working"][data-on="1"]', 'background'), 'var(--mark-work)')
+  assert.equal(declared(rules, '.stmk[data-mark="fresh"][data-on="1"]', 'background'), 'var(--mark-new)')
+  assert.equal(declared(rules, '.stmk[data-mark="failed"][data-on="1"]', 'background'), 'var(--mark-fail)')
+})
+
+test('status marks: at 0 neither tab shows a coloured mark', async () => {
+  const { dom, html } = await quietBoard('zh-TW', { questions: 0, working: 0 })
+  for (const id of ['tab-mark-needs', 'tab-mark-working', 'side-mark-needs', 'side-mark-working']) {
+    assert.equal(dom.node(id).getAttribute('data-on'), '0', `${id} is a muted outline`)
+    assert.equal(dom.node(id).getAttribute('aria-hidden'), 'true', `${id} says nothing to a screen reader`)
+  }
+  assert.equal(dom.node('tab-count-needs').textContent, '')
+  assert.equal(dom.node('tab-count-working').textContent, '')
+  const rules = styleRules(html)
+  assert.equal(declared(rules, '.stmk', 'background'), 'var(--muted)', 'a mark at 0 is muted')
+  assert.ok(declared(rules, '.stmk[data-mark="needs"]', 'mask'), 'Needs you keeps an outline at 0')
+  assert.ok(declared(rules, '.stmk[data-mark="working"]', 'mask'), 'In progress keeps an outline at 0')
+})
+
+test('status marks: each colour pair passes 3:1 against its theme\'s background', () => {
+  for (const [theme, values] of [['light', light], ['dark', dark]]) {
+    for (const mark of ['mark-needs', 'mark-work', 'mark-new', 'mark-fail']) {
+      assert.match(values[mark], /^#[\da-f]{6}$/i, `${theme} ${mark}`)
+      for (const ground of ['ground', 'surface', 'inset']) assert.ok(contrastOf(values[mark], values[ground]) >= 3, `${theme} ${mark} on ${ground}: ${contrastOf(values[mark], values[ground]).toFixed(2)}`)
+    }
+  }
+  assert.deepEqual([light['mark-needs'], dark['mark-needs'], light['mark-work'], dark['mark-work']], ['#B84A14', '#ED6D3D', '#8A5A2B', '#D4A373'])
+  assert.deepEqual([light['mark-new'], dark['mark-new'], light['mark-fail'], dark['mark-fail']], ['#1D4ED8', '#60A5FA', '#B0252B', '#EE5E75'])
+})
+
+test('status marks: a working row turns its ring, a stopped row has no mark', async () => {
+  const { dom, s } = await quietBoard('en')
+  dom.node('view-all').click()
+  const stopped = byClass(dom.node('board'), 'shelf').find(node => byClass(node, 'shelf-head')[0]?.textContent.trimStart().startsWith(s.pgStopped))
+  byClass(stopped, 'shelf-head')[0].click()
+  const markOfRow = title => {
+    const row = byClass(dom.node('board'), 'row').find(node => byClass(node, 'r-title')[0]?.textContent === title)
+    assert.ok(row, title)
+    assert.equal(byClass(row, 'stmk').length, 1, `${title}: one mark, in place of the old dot`)
+    return byClass(row, 'stmk')[0]
+  }
+  const working = markOfRow('Tune the loader 0')
+  assert.equal(working.getAttribute('data-mark'), 'working')
+  assert.equal(working.getAttribute('role'), 'img')
+  assert.equal(working.getAttribute('aria-label'), s.markWorking)
+  const idle = markOfRow('Stopped plan')
+  assert.equal(idle.getAttribute('data-mark'), '')
+  assert.equal(idle.getAttribute('aria-hidden'), 'true')
 })
 
 test('each view shows its title at 18 px', async () => {

@@ -822,7 +822,7 @@ test("a prompt removes another agent's question from Waiting on you until its re
   ]).map(turn => ({ ...turn, id: PROMPT_ID }))
   expect(preview([...pending, ...other]).waiting.map(row => row.text).sort()).toEqual(['Apply to the other database?', 'Wait for replication?'])
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
-  expect(await ui.find({ type: 'Text', text: '● 0' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: '⚠ 0' })).toBeDefined()
   expect(JSON.stringify(await ui.drawn())).not.toContain('Use staging?')
   world.reply = () => 'TITLE: Migration\nCONTEXT: fixture\nDONE: Chose staging\nNEXT: Continue migration\nASK: -'
   world.files.set(`${INBOX}/codex-turn-${PROMPT_AT + 2000}-77.json`, JSON.stringify({ session_id: PROMPT_SESSION, cwd: '/demo', last_assistant_message: 'Chose staging and will continue migration.' }))
@@ -1406,8 +1406,8 @@ test('Claude’s task calls fill the file and the pane by themselves', async ($,
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface, props: PROPS })
     // The counts at the top, a zero kept.
-    expect(await ui.find({ type: 'Text', text: '● 1' })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: '▸ 1' })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: '⚠ 1' })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: '◐ 1' })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: '⚑ 0' })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: '✓ 1' })).toBeDefined()
     // The one thing that needs the person: here a step that waits on someone else, with
@@ -3146,7 +3146,7 @@ test('session start survives an engine without session surfaces and shows no boa
   await clock.advance(10)
   expect(started.cwd).toBe('/work/demo')
   expect(world.paneOpenCalls).toBe(1)
-  expect(seen.status.at(-1)).toBe(`● ${EN.statusWaiting(1)}`)
+  expect(seen.status.at(-1)).toBe(`⚠ ${EN.statusWaiting(1)}`)
 })
 
 test('a terminal that binds after session start clears the board-page hint', async ($, on) => {
@@ -3154,7 +3154,7 @@ test('a terminal that binds after session start clears the board-page hint', asy
   const clock = engineBeneath(on, world)
   const seen = outside(on, world)
   await $.session.start({ cwd: '/work/demo', surface: 'terminal', isInteractive: true })
-  const normalStatus = `● ${EN.statusWaiting(1)}`
+  const normalStatus = `⚠ ${EN.statusWaiting(1)}`
   expect(seen.status.at(-1)).toBe(`${normalStatus} · ${EN.statusBoardPage}`)
   world.hasBrokenSurfaces = true
   await clock.advance(30000)
@@ -3176,7 +3176,7 @@ test('a terminal that binds after the pane found no surface at session start cle
   await $.session.start({ cwd: '/work/demo', surface: 'terminal', isInteractive: true })
   await clock.advance(10)
   expect(world.paneOpenCalls).toBe(1)
-  const normalStatus = `● ${EN.statusWaiting(1)}`
+  const normalStatus = `⚠ ${EN.statusWaiting(1)}`
   expect(seen.status.at(-1)).toBe(`${normalStatus} · ${EN.statusBoardPage}`)
   world.hasNoSurface = false
   await clock.advance(30000)
@@ -3188,7 +3188,7 @@ test('the footer status is unchanged when the pane is placed', async ($, on) => 
   engineBeneath(on, world)
   const seen = outside(on, world)
   await $.session.start({ cwd: '/work/demo', surface: 'terminal', isInteractive: true })
-  expect(seen.status.at(-1)).toBe(`● ${EN.statusWaiting(1)}`)
+  expect(seen.status.at(-1)).toBe(`⚠ ${EN.statusWaiting(1)}`)
   const opened = await $.command.run({ ...TIDY, args: '' })
   expect(opened.text).toBe(EN.paneOpened)
   expect(opened.text).not.toContain(FILE)
@@ -3259,7 +3259,7 @@ test('the footer status shows the waiting count and /agent-board when no surface
   for (const lang of ['en', 'zh-TW', 'zh-CN'] as const) {
     const s = STRINGS[lang]
     await $.command.run({ ...TIDY, args: `lang ${lang}` })
-    const normalStatus = `● ${s.statusWaiting(1)}`
+    const normalStatus = `⚠ ${s.statusWaiting(1)}`
     expect(seen.status.at(-1)).toBe(`${normalStatus} · ${s.statusBoardPage}`)
     expect(seen.status.at(-1)).toContain('/agent-board')
     expect(seen.status.at(-1)).toContain(s.statusWaiting(1))
@@ -3414,7 +3414,7 @@ test('with the pane closed, the line under the prompt carries the progress', asy
   const seen = outside(on, world)
   await start($, '幫我重做進度面板')
   await $.tool.call({ tool: 'TaskCreate', subject: '讀 API', description: '' })
-  expect(seen.status.at(-1)).toBe('● 1 件等你 · 0/1 · 讀 API')
+  expect(seen.status.at(-1)).toBe('⚠ 1 件等你 · 0/1 · 讀 API')
 
   // Opened, the pane says it all, so the line is cleared.
   await $.command.run({ ...TIDY, args: '' })
@@ -4064,7 +4064,7 @@ test('the pane hides idle tasks behind one toggle and shows them with their age 
   expect(await ui.find({ type: 'Button', key: 'demo::Old plan' })).toBeUndefined()
   expect(await ui.find({ type: 'Button', key: 'section::idle', text: '▸ 1 項超過 7 天沒動' })).toBeDefined()
   expect(await ui.find({ type: 'Button', key: 'section::waiting' })).toBeUndefined()
-  expect(await ui.find({ type: 'Text', text: '● 0' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: '⚠ 0' })).toBeDefined()
   await ui.press({ key: 'section::idle' })
   expect(await ui.find({ type: 'Button', key: 'demo::Old plan' })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /9 天前/ })).toBeDefined()
@@ -4193,7 +4193,7 @@ test('a Claude print-mode session writes no block and leaves its existing block 
   expect(seen.status.at(-1) ?? '').not.toContain(ZH_TW.statusWaiting(1))
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
   expect(await ui.find({ type: 'Button', key: 'mine::1::沒問題' })).toBeUndefined()
-  expect(await ui.find({ type: 'Text', text: '● 0' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: '⚠ 0' })).toBeDefined()
   await ui.unmount()
   world.files.set(FILE, '')
   world.mtime += 1
@@ -4204,9 +4204,9 @@ test('a Claude print-mode session writes no block and leaves its existing block 
 })
 
 // #857: on a first turn a host drew the count row as `0 g 0 n s 0 e n 0 e y`, likely at a near-zero
-// `bodyColumns`. The row wraps between counts, so it needs its widest count whole: `▸ 0 in progress`,
+// `bodyColumns`. The row wraps between counts, so it needs its widest count whole: `◐ 0 in progress`,
 // 15 columns, in English; `✓ 0 今天完成`, 13, in Chinese, where the board counts the glyphs two wide.
-const COUNT_GLYPHS = ['●', '▸', '⚑', '✓']
+const COUNT_GLYPHS = ['⚠', '◐', '⚑', '✓']
 const COUNT_KEYS = ['count::waiting', 'count::others', 'count::due', 'count::recent']
 const countWords = (s: typeof EN) => [s.countWaiting, s.countActive, s.countDue, s.countToday]
 const firstTurn = async ($: Engine, on: On, lang: 'en' | 'zh-TW') => {
