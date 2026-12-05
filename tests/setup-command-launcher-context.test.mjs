@@ -72,17 +72,62 @@ test('an option before doctor or setup gives the same result as after it (#2306)
   assert.deepEqual(run(['--lang', 'zh-CN', 'setup', '--agent', 'codex']), setupAfter)
 }))
 
+test('--lan before doctor, with or without an address, gives the same result as after it (#2306)', () => fixture((unused, f) => {
+  const data = join(f.root, 'chosen data')
+  mkdirSync(data)
+  writeFileSync(join(data, 'agent-board.mjs'), 'process.stdout.write(JSON.stringify(process.argv.slice(2)))\n')
+  const run = words => {
+    const result = spawnSync(process.execPath, [launcher, '--data-dir', data, ...words], { cwd: f.root, env: f.env, encoding: 'utf8', windowsHide: true, timeout: 30_000 })
+    assert.ifError(result.error)
+    return { status: result.status, stdout: result.stdout, stderr: result.stderr }
+  }
+  // As the board reads --lan, a following word is its address only when it is one, so doctor stays the command.
+  const bare = run(['doctor', '--lan'])
+  assert.ok(JSON.parse(bare.stdout).includes('--doctor'), bare.stdout)
+  assert.deepEqual(run(['--lan', 'doctor']), bare)
+  const addressed = run(['doctor', '--lan', '0.0.0.0'])
+  assert.ok(JSON.parse(addressed.stdout).includes('0.0.0.0'), addressed.stdout)
+  assert.deepEqual(run(['--lan', '0.0.0.0', 'doctor']), addressed)
+}))
+
 test('a word that is a launcher option\'s value is never read as the command (#2306)', () => fixture((unused, f) => {
   const data = join(f.root, 'doctor')
   mkdirSync(data)
   writeFileSync(join(data, 'agent-board.mjs'), 'process.stdout.write(JSON.stringify(process.argv.slice(2)))\n')
+  const run = words => {
+    const result = spawnSync(process.execPath, [launcher, ...words], { cwd: f.root, env: f.env, encoding: 'utf8', windowsHide: true, timeout: 30_000 })
+    assert.ifError(result.error)
+    return { status: result.status, stdout: result.stdout.replaceAll(f.root, '<root>'), stderr: result.stderr.replaceAll(f.root, '<root>') }
+  }
   // The folder is named doctor and given relative to the working folder: it stays the --data-dir value.
-  const result = spawnSync(process.execPath, [launcher, '--data-dir', 'doctor', '--print'], { cwd: f.root, env: f.env, encoding: 'utf8', windowsHide: true, timeout: 30_000 })
-  assert.ifError(result.error)
-  assert.equal(result.status, 0, result.stderr)
-  const argv = JSON.parse(result.stdout)
-  assert.equal(argv.includes('--doctor'), false, result.stdout)
-  assert.ok(argv.includes('--print'), result.stdout)
+  const board = run(['--data-dir', 'doctor', '--print'])
+  assert.equal(board.status, 0, board.stderr)
+  const argv = JSON.parse(board.stdout)
+  assert.equal(argv.includes('--doctor'), false, board.stdout)
+  assert.ok(argv.includes('--print'), board.stdout)
+  // A home folder named doctor: setup runs with it, as it does with the command first.
+  assert.deepEqual(run(['--home', 'doctor', 'setup', '--agent', 'codex', '--lang', 'en']), run(['setup', '--home', 'doctor', '--agent', 'codex', '--lang', 'en']))
+}))
+
+test('--version, --help and -- before a command keep the meaning they had (#2306)', () => fixture((unused, f) => {
+  const data = join(f.root, 'chosen data')
+  mkdirSync(data)
+  writeFileSync(join(data, 'agent-board.mjs'), 'process.stdout.write(JSON.stringify(process.argv.slice(2)))\n')
+  const run = words => {
+    const result = spawnSync(process.execPath, [launcher, ...words], { cwd: f.root, env: f.env, encoding: 'utf8', windowsHide: true, timeout: 30_000 })
+    assert.ifError(result.error)
+    return result
+  }
+  const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  for (const words of [['--version', 'setup'], ['--version', '--help', 'setup']]) {
+    const result = run(words)
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(result.stdout.trim(), `agent-board ${version}`, words.join(' '))
+  }
+  // After --, help is the board's word, not the launcher's command.
+  const result = run(['--data-dir', data, '--lang', '--', 'help'])
+  assert.equal(result.stdout.includes('agent-board --help all'), false, result.stdout)
+  assert.ok(JSON.parse(result.stdout).includes('help'), result.stdout)
 }))
 
 test('a copied board command after the sidecar setup of a plugin-connected Antigravity runs the board beside progress (#1356)', () => fixture((unused, f) => {
