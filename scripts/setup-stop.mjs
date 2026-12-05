@@ -24,6 +24,13 @@ const isOwnRuntime = dir => {
   }
 }
 
+// An ended process that no parent has reaped yet (a container whose first process reaps nothing) still takes signal 0, so
+// on Linux its state in /proc says whether it has ended.
+const hasEnded = pid => {
+  if (!isRunning(pid)) return true
+  try { return /^\d+ \(.*\) [ZX]/s.test(readFileSync(`/proc/${pid}/stat`, 'utf8')) } catch { return false }
+}
+
 export const boardRecord = (progress, env = process.env, platform = process.platform) => {
   const key = addressKey(resolve(progress))
   const runtime = env.XDG_RUNTIME_DIR
@@ -36,7 +43,7 @@ export const boardRecord = (progress, env = process.env, platform = process.plat
   let text, pid
   try { text = readFileSync(file, 'utf8'); pid = JSON.parse(text)?.pid } catch { return { state: 'unknown' } }
   if (!Number.isInteger(pid) || pid <= 0) return { state: 'unknown' }
-  if (!isRunning(pid)) return { state: 'none' }
+  if (hasEnded(pid)) return { state: 'none' }
   const address = parseAddress(text, key)
   return address === null ? { state: 'unknown' } : { state: 'running', pid, ...address }
 }
@@ -53,7 +60,7 @@ export const stopBoard = async (progress, env = process.env, platform = process.
   } catch {}
   if (status !== 200) return 'unknown'
   // The board answers before it closes: it counts as stopped once its process has ended.
-  for (const until = Date.now() + 5000; Date.now() < until; await sleep(100)) if (!isRunning(found.pid)) return 'stopped'
+  for (const until = Date.now() + 5000; Date.now() < until; await sleep(100)) if (hasEnded(found.pid)) return 'stopped'
   return 'unknown'
 }
 
