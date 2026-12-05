@@ -28,7 +28,8 @@ const isOwnRuntime = dir => {
 // on Linux its state in /proc says whether it has ended.
 const hasEnded = pid => {
   if (!isRunning(pid)) return true
-  try { return /^\d+ \(.*\) [ZX]/s.test(readFileSync(`/proc/${pid}/stat`, 'utf8')) } catch { return false }
+  // The name in brackets may hold ") Z" itself: the state is the field after the last ")".
+  try { const stat = readFileSync(`/proc/${pid}/stat`, 'utf8'); return /^[ZX]$/.test(stat.slice(stat.lastIndexOf(')') + 2)[0] ?? '') } catch { return false }
 }
 
 export const boardRecord = (progress, env = process.env, platform = process.platform) => {
