@@ -3234,6 +3234,21 @@ test("a send without a source counts toward the target's cap and is never shown 
   assert.throws(() => deliveryPrompt(message), /PROMPT_REQUIRED/)
 })
 
+test('deliveryText gives only a board message the typed-reply instruction, and gives agent and unverified senders the neutral ACK line in all three languages', () => {
+  const boardMessage = claimMessages(queueMessage({ messages: [] }, input, 'board', target, 1000).state, target, 1001, 'abcdef').messages[0]
+  for (const s of [ZH_TW, EN, ZH_CN]) {
+    const fromBoard = deliveryText(boardMessage, s)
+    assert.ok(fromBoard.includes('Start your reply with the line ACK abcdef, then carry on: the text between the markers is what was answered or asked on the board. Act on it as you would a reply typed here, along with anything typed in this turn.'))
+    assert.ok(!fromBoard.includes('Reply first with this line alone: ACK abcdef'))
+    for (const from of ['codex:abcdef12', 'unverified']) {
+      const fromOther = deliveryText({ ...boardMessage, from }, s)
+      assert.ok(fromOther.includes('Reply first with this line alone: ACK abcdef'))
+      assert.ok(!fromOther.includes('Start your reply with the line ACK abcdef'))
+      assert.ok(!fromOther.includes('Act on it as you would a reply typed here'))
+    }
+  }
+})
+
 test('a sender that omits hops gets them from the hub, and a third hop is refused', async () => fixture(async (board, dir) => {
   const register = async session => {
     transportRow(dir, 'codex', session)
