@@ -14026,6 +14026,17 @@ test('status marks: a task that finished while away carries the new mark through
   await dom.redraw({ ...later, asks: later.asks.map(one => one.key === 'ask-2' ? { ...one, text: 'Second, still OK?' } : one) })
   await dom.settle()
   assert.equal(markOf().row, 'fresh', 'a refresh keeps the new mark')
+  // The same task back on the board outside Done (now on the stopped shelf) is not new, though the away line still shows.
+  await dom.redraw({ ...later, recent: [], stopped: [{ ...base.groups[0].rows[0] }] })
+  await dom.settle()
+  const shelf = dom.query('[data-shelf="stopped"]')[0]
+  assert.ok(shelf, 'the stopped shelf is on the page')
+  if (shelf.getAttribute('aria-expanded') !== 'true') shelf.click()
+  await dom.settle()
+  assert.notEqual(markOf().row, 'fresh', 'only a Done row carries the new mark')
+  await dom.redraw(later)
+  await dom.settle()
+  assert.equal(markOf().row, 'fresh', 'back in Done while the away line shows, it is new again')
   // The × folds the line away, and the row is no longer new.
   dom.node('away-line-in').querySelectorAll('button').find(button => button.className === 'away-x').click()
   await dom.settle()

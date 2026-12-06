@@ -413,7 +413,16 @@ export const keepInboxFailed = (failed: Readonly<Record<string, string>>, max = 
 // tried: another agent writes the reply, and a long line of marks or digits with no ✓ at the
 // end must not keep the inbox busy.
 // The marks before the counts are ⚠ and ◐ since #2270; a board shown before then has ● and ▸.
-const BOARD_COUNTS = /[●⚠]\s*\d+(?!\d)[^\n▸◐]*[▸◐]\s*\d+(?!\d)[^\n⚑]*⚑\s*\d+(?!\d)[^\n✓]*✓\s*\d+/
+// ⚠ and ◐ also lead an agent's own report (`⚠ 2 deployments failed  ◐ 1 rollback running …`),
+// so a count line with them needs the board's own words after each count, in one language.
+const OLD_COUNTS = /●\s*\d+(?!\d)[^\n▸]*▸\s*\d+(?!\d)[^\n⚑]*⚑\s*\d+(?!\d)[^\n✓]*✓\s*\d+/
+const escapeWords = (words: string): string => words.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+const MARK_COUNTS = Object.values(STRINGS).map(s => {
+  const [waiting, active, due, today] = [s.countWaiting, s.countActive, s.countDue, s.countToday].map(escapeWords)
+
+  return new RegExp(`⚠\\s*\\d+(?!\\d)\\s*${waiting}[^\\n◐]*◐\\s*\\d+(?!\\d)\\s*${active}[^\\n⚑]*⚑\\s*\\d+(?!\\d)\\s*${due}[^\\n✓]*✓\\s*\\d+(?!\\d)\\s*${today}`)
+})
+const isCountLine = (line: string): boolean => OLD_COUNTS.test(line) || MARK_COUNTS.some(counts => counts.test(line))
 const COUNTS_MAX = 400
 // What boardText prints below its count line: blank or indented lines, a section or project
 // under its mark, and the line for nothing waiting or nothing open.
@@ -449,7 +458,7 @@ export const isBoardAnswer = (answer: string): boolean => {
   // The line with the board page's address (`--serve`) goes with the board, after it or inside
   // the code block the board is shown in.
   const lines = answer.replace(/\r\n/g, '\n').split('\n').filter(line => !BOARD_LINK.test(line))
-  const at = lines.findIndex(line => line.length <= COUNTS_MAX && BOARD_COUNTS.test(line))
+  const at = lines.findIndex(line => line.length <= COUNTS_MAX && isCountLine(line))
   if (at < 0) return false
   let end = at + 1
   while (end < lines.length && isBoardLine(lines[end] ?? '')) end += 1

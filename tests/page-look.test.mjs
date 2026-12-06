@@ -1344,7 +1344,7 @@ test('delivery badges, secondary copy button, coarse-pointer labels, interactive
 
 // #2144: a quiet, editor-like page. The synthetic board below has a question, a working session, an idle plan, two
 // stopped plans and a refused approval, so every section heading and every count is on it.
-const quietBoard = async (lang = 'en', { questions = 1, working = 1, routes = [] } = {}) => {
+const quietBoard = async (lang = 'en', { questions = 1, working = 1, routes = [], edit = () => {} } = {}) => {
   const s = STRINGS[lang]
   const now = Date.UTC(2026, 10, 24, 12, 0, 0)
   const block = (id, agent, state, minutes, title, steps) => [
@@ -1362,6 +1362,7 @@ const quietBoard = async (lang = 'en', { questions = 1, working = 1, routes = []
   const view = buildView(parseProgress(md), ['weather-model'], null, now, 0, {}, s, [], {}, { version: 1, next: 1, records: [], legacy: {} })
   const model = serveModel(view, [], s, new Set(), false, undefined, false, { now, versions: { board: '0.26.0', package: null }, unreadable: [], repoOf: () => '' })
   routes.forEach((send, index) => { model.asks.find(ask => ask.task === `Compare model errors ${index}`).send = send })
+  edit(model)
   const approvals = { cards: [], refusal: { note: 'Synthetic refusal', reason: 'synthetic' }, note: '', isOff: false }
   const html = servePage(s, 'n')
   return { s, html, dom: await pageDom(html, { ...model, approvals }, undefined) }
@@ -1539,9 +1540,48 @@ test('status marks: a working row turns its ring, a stopped row has no mark', as
   assert.equal(working.getAttribute('data-mark'), 'working')
   assert.equal(working.getAttribute('role'), 'img')
   assert.equal(working.getAttribute('aria-label'), s.markWorking)
+  assert.equal(working.getAttribute('data-on'), '1', 'the ring is the coloured, turning one')
+  assert.equal(working.getAttribute('aria-hidden'), 'false')
   const idle = markOfRow('Stopped plan')
   assert.equal(idle.getAttribute('data-mark'), '')
   assert.equal(idle.getAttribute('aria-hidden'), 'true')
+})
+
+test('status marks: the working ring turns a full circle, and with reduced motion it stands still as the same open ring', async () => {
+  const { html } = await quietBoard('en')
+  const rules = styleRules(html)
+  const on = '.stmk[data-mark="working"][data-on="1"]'
+  assert.equal(declared(rules, on, 'animation'), 'mk-turn var(--dur-dots) linear infinite', 'the coloured ring turns')
+  assert.ok(rules.some(rule => rule.selector === 'to' && rule.ancestors.some(ancestor => ancestor.includes('@keyframes mk-turn')) && rule.declarations.some(item => item.property === 'transform' && item.value === 'rotate(360deg)')), 'one turn is a full circle')
+  const shapeOf = selector => new RegExp(`${selector.replace(/[.[\]"=]/g, '\\$&')}\\{-webkit-mask:url\\("([^"]+)"\\)`).exec(html)?.[1]
+  assert.ok(shapeOf(on), 'the coloured ring has its shape')
+  assert.notEqual(shapeOf(on), shapeOf('.stmk[data-mark="working"]'), 'the coloured ring is not the muted outline at 0')
+  const reduced = rules.filter(rule => rule.ancestors.some(ancestor => ancestor.includes('prefers-reduced-motion:reduce')))
+  assert.ok(reduced.some(rule => rule.selector.split(',').map(part => part.trim()).includes('*') && rule.declarations.some(item => item.property === 'animation' && item.value === 'none')), 'reduced motion stops the turn')
+  // !important, so it outweighs the more specific rule that turns the ring.
+  assert.match(html, /prefers-reduced-motion:reduce\)\{\*,\*::before,\*::after\{[^}]*animation:none!important/)
+  // Nothing under reduced motion touches the mark's shape or colour, so the ring stays an open ¾ ring, standing still.
+  assert.deepEqual(reduced.filter(rule => rule.selector.includes('stmk')).map(rule => rule.selector), [])
+})
+
+test('status marks: a stuck row carries the red crossed circle, named for screen readers', async () => {
+  // The page reads a row's \`stuck\` field as the producer sends it; set it on a row the page draws as a row.
+  const { dom, s } = await quietBoard('en', { edit: model => { model.stopped.find(row => row.title === 'Stopped plan').stuck = { reason: 'The registry refuses the token' } } })
+  dom.node('view-all').click()
+  const stopped = byClass(dom.node('board'), 'shelf').find(node => byClass(node, 'shelf-head')[0]?.textContent.trimStart().startsWith(s.pgStopped))
+  byClass(stopped, 'shelf-head')[0].click()
+  const rowOf = title => byClass(dom.node('board'), 'row').find(node => byClass(node, 'r-title')[0]?.textContent === title)
+  const row = rowOf('Stopped plan')
+  assert.ok(row, 'the stuck row is on the board')
+  const marks = byClass(row, 'stmk')
+  assert.equal(marks.length, 1)
+  assert.equal(marks[0].getAttribute('data-mark'), 'failed')
+  assert.equal(marks[0].getAttribute('data-on'), '1')
+  assert.equal(marks[0].getAttribute('role'), 'img')
+  assert.equal(marks[0].getAttribute('aria-label'), s.markFailed)
+  assert.equal(marks[0].getAttribute('aria-hidden'), 'false')
+  // The row beside it, with no stuck field, has no mark.
+  assert.equal(byClass(rowOf('Second stopped plan'), 'stmk')[0].getAttribute('data-mark'), '')
 })
 
 test('each view shows its title at 18 px', async () => {

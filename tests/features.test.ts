@@ -2802,6 +2802,11 @@ test('a reply that is the printed board and a sentence is a look at the board, a
   // An agent's own warning after the board is not a board line, so a long one is still work told beside it.
   const warning = `⚠ ${'The staging deploy failed twice on the migration step, so I rolled it back, pinned the driver, and the release now waits for your call on the schema change. '.repeat(2)}`
   expect(isBoardTurn(said('where do things stand?', `${marked}\n${warning}`)!)).toBe(false)
+  // A one-line report of the agent's own work with the same marks has no board words after its counts, so it is work.
+  const rollout = '⚠ 2 deployments failed  ◐ 1 rollback running  ⚑ 3 follow-ups  ✓ 5 smoke tests passed'
+  expect(isBoardAnswer(rollout)).toBe(false)
+  expect(isBoardTurn(said('Summarize the rollout', rollout)!)).toBe(false)
+  expect(isBoardTurn(said('Summarize the rollout', `\`\`\`\n${rollout}\n\`\`\``)!)).toBe(false)
   // Work done in the same turn is told before the board, or at more length after it.
   const report = 'Added the token bucket middleware to every public route, wrote tests for the 429 path and the Retry-After header, and moved the limits into config so staging and production can differ. The per-key limit still needs your call.'
   expect(isBoardTurn(said('add rate limiting, then show me the board', `${report}\n\n\`\`\`\n${board}\`\`\``)!)).toBe(false)
