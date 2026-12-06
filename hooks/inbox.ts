@@ -422,7 +422,12 @@ const MARK_COUNTS = Object.values(STRINGS).map(s => {
 
   return new RegExp(`⚠\\s*\\d+(?!\\d)\\s*${waiting}[^\\n◐]*◐\\s*\\d+(?!\\d)\\s*${active}[^\\n⚑]*⚑\\s*\\d+(?!\\d)\\s*${due}[^\\n✓]*✓\\s*\\d+(?!\\d)\\s*${today}`)
 })
-const isCountLine = (line: string): boolean => OLD_COUNTS.test(line) || MARK_COUNTS.some(counts => counts.test(line))
+// The line is read into text once, however many forms are tried on it.
+const isCountLine = (line: string): boolean => {
+  const text = `${line}`
+
+  return OLD_COUNTS.test(text) || MARK_COUNTS.some(counts => counts.test(text))
+}
 const COUNTS_MAX = 400
 // What boardText prints below its count line: blank or indented lines, a section or project
 // under its mark, and the line for nothing waiting or nothing open.
