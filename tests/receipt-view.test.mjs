@@ -148,11 +148,11 @@ test('a Claude card offers Send again when its turn ended uncertain, keeps rejec
   v.waiting[0].questionId = QUESTION
   const claudeTarget = hooks.mailboxId('claude', SESSION)
   const claudeTo = `claude:${SESSION}`
-  const claudeReceiptOf = (name, fields = {}, dropMailbox = false) => {
+  const claudeReceiptOf = (name, fields = {}, mailboxSurface) => {
     const m = messagingOf(name, { from: 'board', to: claudeTo, target: claudeTarget, answers: QUESTION, ...fields })
     const msg = {
       ...m,
-      mailboxes: dropMailbox ? [] : m.mailboxes.map(one => ({ ...one, agent: 'claude', id: claudeTarget })),
+      mailboxes: m.mailboxes.map(one => ({ ...one, agent: 'claude', id: claudeTarget, ...(mailboxSurface === undefined ? {} : { surface: mailboxSurface }) })),
       messages: m.messages.map(one => ({ ...one, from: 'board', to: claudeTo, target: claudeTarget, answers: QUESTION, ...fields })),
     }
     return surfacesOf(v, msg, now).page.asks[0]?.receipt
@@ -176,7 +176,7 @@ test('a Claude card offers Send again when its turn ended uncertain, keeps rejec
   // 4. Queued keeps Take back, and queued whose surface was lost keeps Copy + Take back without Send again.
   const queued = claudeReceiptOf('queuedForHook')
   assert.deepEqual(pageButtons(queued, 'claude', true), ['messageTakeBack'])
-  const lost = claudeReceiptOf('queuedForHook', { surface: SURFACE_IDS.cli }, true)
+  const lost = claudeReceiptOf('queuedForHook', { surface: messaging.SURFACE_IDS.cli }, messaging.SURFACE_IDS.antigravityIde)
   assert.equal(lost?.isSurfaceLost, true)
   assert.equal(lost?.isFailed, true)
   assert.deepEqual(pageButtons(lost, 'claude', true), ['serveCopyMessage', 'messageTakeBack'])
@@ -185,7 +185,7 @@ test('a Claude card offers Send again when its turn ended uncertain, keeps rejec
   const expired = claudeReceiptOf('expired')
   assert.equal('isFailed' in expired, false)
   assert.deepEqual(pageButtons(expired, 'claude', true), ['serveCopyMessage'])
-  const unconfirmed = claudeReceiptOf('turnEnded', { error: 'ACK_MISSING' })
+  const unconfirmed = claudeReceiptOf('disconnected')
   assert.equal('isFailed' in unconfirmed, false)
   assert.deepEqual(pageButtons(unconfirmed, 'claude', true), ['serveCopyMessage', 'messageDismiss'])
 })
