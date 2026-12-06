@@ -1,6 +1,6 @@
 // Preview every selected target before applying any of them. Each target keeps its own
 // ownership record while sharing one script, skill and local progress file.
-import { closeSync, existsSync, lstatSync, openSync, readFileSync, readSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, lstatSync, openSync, readFileSync, readSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isatty } from 'node:tty'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
@@ -114,8 +114,11 @@ const summaries = [
     "codexCurrentUnread": "version {version}, {least} or newer as messages from the board need; the running Codex service could not be read: if it started before Codex was updated, restart it",
     "codexRestart": "the running Codex service is {daemon}, older than the {least} that messages from the board need, though Codex itself is {version}: restart Codex's background service so it runs {version}",
     "codexTrustNeeded": "Codex: the board's hooks for {events} are not trusted. Approve them: preview with {command}, then run it again with --apply (in the Codex CLI, /hooks also works).",
-    "codexMissing": "Codex: setup could not find Codex. Approving the board's hooks needs its full path (a Codex inside the folder setup was started in, or above it, is not used unless you name it with --codex-bin): find it with where.exe codex on Windows or command -v codex elsewhere, replace {codex} in this command to preview the approval, then run it again with --apply: {command}",
+    "codexMissing": "Codex's program was not found. Install Codex, then run the same setup command again.",
     "codexPath": "<full path to codex>",
+    "applyStartOne": "Setting up 1 AI…",
+    "applyStart": "Setting up {count} AIs…",
+    "applyAgentDone": "{host}: done",
     "hermes": "Hermes Agent: Hermes asks once whether to trust the board's hooks; answer y. In a chat that cannot ask, preview {command}, then run it again with --apply.",
     "opencode": "OpenCode: restart OpenCode to load its generated agent-board plugin.",
     "openclaw": "OpenClaw: restart OpenClaw to load its generated agent-board plugin.",
@@ -217,8 +220,11 @@ const summaries = [
     "codexCurrentUnread": "版本 {version}，已是看板訊息需要的 {least} 以上；讀不到執行中的 Codex 服務：如果它是在 Codex 更新前啟動的，請重新啟動它",
     "codexRestart": "執行中的 Codex 服務是 {daemon}，比看板訊息需要的 {least} 舊，雖然 Codex 本身已是 {version}：請重新啟動 Codex 的背景服務，讓它跑 {version}",
     "codexTrustNeeded": "Codex：看板在 {events} 的 hooks 尚未受信任。請核准它們：先執行 {command} 預覽，再加上 --apply 重新執行同一命令（在 Codex CLI 中也可以使用 /hooks）。",
-    "codexMissing": "Codex：setup 找不到 Codex。核准看板的 hooks 需要它的完整路徑（位於執行 setup 的資料夾內或其上層的 Codex，除非用 --codex-bin 指定，否則不會使用）：Windows 用 where.exe codex，其他系統用 command -v codex 找到它，替換這個指令中的 {codex} 先預覽核准，再加上 --apply 重新執行同一指令：{command}",
+    "codexMissing": "找不到 Codex 的程式。請先安裝 Codex，再執行一次同一個 setup 指令。",
     "codexPath": "<Codex 的完整路徑>",
+    "applyStartOne": "正在設定 1 個 AI…",
+    "applyStart": "正在設定 {count} 個 AI…",
+    "applyAgentDone": "{host}：完成",
     "hermes": "Hermes Agent：Hermes 會問一次是否信任看板的 hooks，請回答 y。在無法詢問的聊天通道中，先執行 {command} 預覽，再加上 --apply 重新執行同一命令。",
     "opencode": "OpenCode：重新啟動 OpenCode，載入 setup 產生的 agent-board 外掛。",
     "openclaw": "OpenClaw：重新啟動 OpenClaw，載入 setup 產生的 agent-board 外掛。",
@@ -320,8 +326,11 @@ const summaries = [
     "codexCurrentUnread": "版本 {version}，已是看板消息需要的 {least} 以上；读不到运行中的 Codex 服务：如果它是在 Codex 更新前启动的，请重新启动它",
     "codexRestart": "运行中的 Codex 服务是 {daemon}，比看板消息需要的 {least} 旧，虽然 Codex 本身已是 {version}：请重新启动 Codex 的后台服务，让它跑 {version}",
     "codexTrustNeeded": "Codex：看板在 {events} 的 hooks 尚未受信任。请批准它们：先运行 {command} 预览，再加上 --apply 重新运行同一命令（在 Codex CLI 中也可以使用 /hooks）。",
-    "codexMissing": "Codex：setup 找不到 Codex。批准看板的 hooks 需要它的完整路径（位于运行 setup 的文件夹内或其上层的 Codex，除非用 --codex-bin 指定，否则不会使用）：Windows 用 where.exe codex，其他系统用 command -v codex 找到它，替换这个命令中的 {codex} 先预览批准，再加上 --apply 重新运行同一命令：{command}",
+    "codexMissing": "找不到 Codex 的程序。请先安装 Codex，再运行一次同一个 setup 命令。",
     "codexPath": "<Codex 的完整路径>",
+    "applyStartOne": "正在设置 1 个 AI…",
+    "applyStart": "正在设置 {count} 个 AI…",
+    "applyAgentDone": "{host}：完成",
     "hermes": "Hermes Agent：Hermes 会问一次是否信任看板的 hooks，请回答 y。在无法询问的聊天渠道中，先运行 {command} 预览，再加上 --apply 重新运行同一命令。",
     "opencode": "OpenCode：重新启动 OpenCode，加载 setup 生成的 agent-board 插件。",
     "openclaw": "OpenClaw：重新启动 OpenClaw，加载 setup 生成的 agent-board 插件。",
@@ -685,6 +694,13 @@ const main = () => {
     }
     try { return JSON.parse(result.stdout) } catch { fallback() }
   }
+  // A plain --apply says it has started before its first helper runs, and each agent's line as that agent finishes (#2314): the
+  // helpers take seconds, and a person watching sees nothing until the whole result otherwise. Written straight to the
+  // stream, as a blocking child start would hold back a queued write.
+  const isProgressing = apply && !isJson && !isRemove
+  // A pipe full for a moment takes the line through the stream; a reader that has gone drops it, and the apply goes on.
+  const say = text => { try { writeSync(1, text + '\n') } catch (error) { if (error?.code === 'EAGAIN') process.stdout.write(text + '\n') } }
+  if (isProgressing) say(words(selected.length === 1 ? 'applyStartOne' : 'applyStart', { count: selected.length }))
   const plans = selected.map(agent => run(agent, false))
   let available = selected.filter((agent, i) => !plans[i].conflicts.length)
   // Preview again with only the agents whose removal goes ahead, until none of them newly conflicts, so the list
@@ -698,7 +714,10 @@ const main = () => {
   const results = plans.map((plan, i) => {
     if (!isShowingApplied || plan.conflicts.length) return plan
     // An unchanged install still rewrites its manifest; keep a second run read-only.
-    return plan.changes.length ? run(selected[i], true) : { ...plan, applied: true }
+    if (!plan.changes.length) return { ...plan, applied: true }
+    const applied = run(selected[i], true)
+    if (isProgressing) say(words('applyAgentDone', { host: names[selected[i]] }))
+    return applied
   })
   if (isJson && !isUpdate) {
     // Structured output carries the terms line too, whenever a plan writes the sidecar's files.
@@ -920,6 +939,12 @@ const main = () => {
   }
   const boardPlan = available.length ? results[selected.indexOf(available[0])] : null
   const boardCommand = boardPlan ? boardStep(boardPlan, undefined, []).text : ''
+  // With no Codex program, setup says so once and in one short line (#2310): the person installs Codex and runs setup again, with no
+  // path to fill in. The long form with --codex-bin stays with --codex-trust itself, where the person asked for the approval by name.
+  // It names no command: the person's own command already holds their folders, language and mode, and a copy of it with
+  // paths would not fit one short line.
+  const codexMissingText = () => words('codexMissing', {})
+  let isCodexMissingSaid = false
   const changedAgents = available.filter(agent => plans[selected.indexOf(agent)].changes.length > 0)
   const hasChanges = changedAgents.length > 0
   const isRepair = hasChanges && changedAgents.every(agent => touched.includes(agent))
@@ -1045,7 +1070,7 @@ const main = () => {
     }
     const revokedLines = [
       ...[...revoked, ...unread.filter(agent => !missing.includes(agent))].map(agent => words(unread.includes(agent) ? 'updateTrustUnread' : 'updateRevoked', { host: names[agent], command: boardStep(planOf(agent), agent, [`--${agent}-trust`], agent === 'codex' ? updateCodex || { placeholder: words('codexPath') } : undefined).text })),
-      ...missing.map(agent => words('codexMissing', { command: boardStep(planOf(agent), agent, ['--codex-trust'], { placeholder: words('codexPath') }).text, codex: quote(words('codexPath')) })),
+      ...missing.map(() => codexMissingText()),
     ]
     // A trust step that ran wrote too, so only an update that wrote nothing says it is up to date.
     const lines = [...(failed.size || !own.length ? [] : [words(changed.length || approvals.length ? 'updated' : 'updateCurrent', { version: setupVersion })]), ...out, ...revokedLines, ...(asks.length || !kept.length ? [] : [saveDetails('updateKept')]), ...skipped.map(agent => agentLines[selected.indexOf(agent)])]
@@ -1136,7 +1161,7 @@ const main = () => {
     // the approval needs, with the program's path left to fill in (#1801).
     const approvals = needsApproval.filter(agent => agent !== 'codex' || codex)
     const codexMissing = needsApproval.includes('codex') && !codex
-      ? words('codexMissing', { command: boardStep(plans[selected.indexOf('codex')], 'codex', ['--codex-trust'], { placeholder: words('codexPath') }).text, codex: quote(words('codexPath')) }) : ''
+      ? codexMissingText() : ''
     // Keep file work and explicit host approvals separate: current files can still need trust.
     const will = [
       ...(sharedChanges.length ? [sharedLine] : []),
@@ -1159,6 +1184,7 @@ const main = () => {
       const brief = isVerbose ? lines : lines.flatMap(line => line.split('\n')).filter(line => !line.startsWith('  '))
       const asks = [...approvals.map(agent => agent === 'codex' ? words('trustPartAt', { host: names[agent], codex }) : words('trustPart', { host: names[agent] })), ...(isPluginInstallNeeded ? [words('installPlugin')] : [])]
       process.stdout.write(`${[...brief, ...asks, ...(codexMissing ? [codexMissing] : [])].join('\n')}\n`)
+      isCodexMissingSaid = codexMissing !== ''
       hasConsent = askYes()
       process.stdout.write('\n')
     }
@@ -1236,7 +1262,8 @@ const main = () => {
           }
         }
       }
-      const next = [...(codexMissing && completed.includes('codex') ? [codexMissing] : [])]
+      // The line before the question already said it (#2310).
+      const next = []
       const sessions = []
       // How each agent opens the board (docs/SETUP.md, After setup): /agent-board, $agent-board in Codex, the skill in
       // Hermes Agent, and /board where /agent-board waits with an edited older board script. The plan names the way and
@@ -1319,7 +1346,7 @@ const main = () => {
       const hasTrustedHooks = agent === 'hermes' && (!hasAgentChanges || isRepair) && isTrusted(plan, agent)
       if (!hasAgentChanges && hasTrustedHooks) continue
       if (agent === 'codex' && !codex) {
-        if (!hasTrustedHooks) steps.push(words('codexMissing', { command: boardStep(plan, agent, ['--codex-trust'], { placeholder: words('codexPath') }).text, codex: quote(words('codexPath')) }))
+        if (!hasTrustedHooks && !isCodexMissingSaid) steps.push(codexMissingText())
         continue
       }
       if (agent !== 'codex' && plan.capabilities.lifecycle === 'adapter-pending') {
