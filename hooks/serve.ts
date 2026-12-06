@@ -1292,15 +1292,17 @@ ${sheetCss}
 .route-pill.route-paste{border-color:var(--line-strong);color:var(--muted)}
 .route-pill.route-more{border-color:var(--line);color:var(--muted)}
 .c-line2{display:flex;align-items:center;gap:var(--s2);min-width:0;font-size:var(--text-xs);line-height:1.4;color:var(--muted)}
-.c-line2 .c-meta{flex:1 1 auto;min-width:0;flex-wrap:nowrap;gap:var(--s2);overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
-.c-line2 .c-meta>span:not(.surf-pill):not(.ag){min-width:0;overflow:hidden;text-overflow:ellipsis}
+.c-line2 .c-meta{flex:1 1 auto;min-width:min(56%,12rem);flex-wrap:nowrap;gap:var(--s2);white-space:nowrap}
+.c-line2 .c-meta>span:not(.surf-pill,.ag){min-width:0;overflow:hidden;text-overflow:ellipsis}
+.c-line2 .c-meta>span:not(.surf-pill,.ag,.c-project){flex-shrink:8}
+.c-line2 .c-meta>span.c-project{min-width:min(8em,54%)}
+.card.open .c-project{white-space:normal}
 .c-line2 .answers{margin-left:auto;flex:none;padding-top:0;gap:var(--s1)}
 .c-line2 .answers button{min-height:28px;padding:0 var(--s2);font-size:var(--text-xs)}
 .c-line2 .answers button.quiet{padding:0 var(--s1)}
 .card:not(.open) .c-body:has(>.q-toggle){display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);align-items:center}
 .card:not(.open) .c-body:has(>.q-toggle)>:not(.q-toggle,.c-line2){grid-column:1/-1}
-.card:not(.open) .c-line2:has(>.fx:not(.gone) .answer-picks){flex-wrap:wrap}
-.card:not(.open) .c-line2>.fx:not(.gone):has(.answer-picks){flex:none;max-width:100%;margin-left:auto}
+.card:not(.open) .c-line2>.fx:not(.gone):has(.answer-picks){min-width:0;max-width:100%;margin-left:auto}
 .card:not(.open) .c-line2 .answers{min-width:0;max-width:100%;flex-wrap:nowrap}
 .card:not(.open) .c-line2 .answer-picks{flex-wrap:wrap}
 .approval-card .c-body{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;align-items:center;gap:var(--s2)}
@@ -1657,6 +1659,8 @@ button.f-chip[aria-expanded="true"]::after{transform:translateY(2px) rotate(-135
 }
 @media (max-width:799px){
   .col{padding-left:max(var(--s4),env(safe-area-inset-left,0px));padding-right:max(var(--s4),env(safe-area-inset-right,0px))}
+  .c-line2{flex-wrap:wrap}
+  .c-line2 .c-meta{min-width:min(100%,11rem)}
   .page{gap:var(--s3);padding-top:var(--s2);padding-bottom:var(--s3)}
   .shell[data-view="all"] #board>:not(.gone)~:not(.gone),.shell[data-view="needs"] #board>[data-sec="needs"]:not(.gone)~[data-sec="needs"]:not(.gone){margin-top:var(--s4)}
   .row-btn{padding:var(--s2)}
@@ -1700,7 +1704,7 @@ button.f-chip[aria-expanded="true"]::after{transform:translateY(2px) rotate(-135
   .agents{top:0}
   #offline:not(:empty){top:0}
   .card{padding:var(--s3)}
-  .c-line2{flex-wrap:wrap}
+  .card:not(.open) .c-body:has(>.q-toggle){grid-template-columns:minmax(0,1fr)}
   .row-open{padding-left:var(--s2)}
   .pfoot{gap:var(--s2)}
 }
@@ -3023,6 +3027,7 @@ const PAGE_SCRIPT = String.raw`
     var isAfter = state.mode === 'copied' || state.mode === 'sent' || state.mode === 'queued';
     if (state.mode === 'write' && !hasCardPanel() && parts.openCard) parts.openCard();
     reveal(parts.ask, state.mode === 'ask');
+    reveal(parts.askDetail, state.mode === 'ask');
     if (parts.askMore) reveal(parts.askMore, state.mode === 'ask');
     reveal(parts.reply, state.mode === 'write');
     reveal(parts.routeNote, !isAfter && !parts.hasReceipt);
@@ -3136,13 +3141,16 @@ const PAGE_SCRIPT = String.raw`
       add(card, markOf(ref));
     }
     var body = el('div', 'c-body');
-    var project = clean(ref.repo || ask.project);
+    var project = clean(ref.repo || ask.project, Infinity);
+    var projectName = project ? el('span', 'c-project', project) : null;
+    if (projectName) projectName.title = project;
     var text = clean(isStuck ? ask.title : ask.text);
     var question = el('p', 'q', text);
     question.setAttribute('title', text);
     var qToggle = null;
     var cardFold = null;
     var detailBtn = null;
+    var moveChoicePicker = null;
     if (!isOlder) {
       card.setAttribute('data-rail-item', '1');
       detailBtn = navButton('', function () {
@@ -3161,6 +3169,7 @@ const PAGE_SCRIPT = String.raw`
       if (isOlder) return;
       toggleClass(card, 'open', next);
       if (cardFold) cardFold.inert = !next;
+      if (moveChoicePicker) moveChoicePicker(next);
       opened[cardOpenKey] = next;
       if (qToggle) qToggle.setAttribute('aria-expanded', String(next));
     };
@@ -3203,9 +3212,9 @@ const PAGE_SCRIPT = String.raw`
       var smallMark = agent ? agentMark(agent, agentName(agent)) : null;
       if (smallMark) smallMark.className += ' ag-sm';
       var age = ageOf(ref);
-      meta = add(el('div', 'c-meta'), smallMark, cardSurf, project ? el('span', '', project) : null, age ? el('span', '', age) : null, detailBtn);
+      meta = add(el('div', 'c-meta'), smallMark, cardSurf, projectName, age ? el('span', '', age) : null, detailBtn);
     } else {
-      meta = add(el('div', 'c-meta'), cardSurf, routePill, morePill, project ? el('span', '', project) : null, el('span', '', ageOf(ref)), detailBtn);
+      meta = add(el('div', 'c-meta'), cardSurf, routePill, morePill, projectName, el('span', '', ageOf(ref)), detailBtn);
     }
     var detailIn = el('div', isCardRailSelected ? 'row-open' : 'fold-in');
     var detailHost = isOlder ? body : detailIn;
@@ -3232,9 +3241,11 @@ const PAGE_SCRIPT = String.raw`
     if (!isStuck && ask.mayBeClosed === true) {
       add(detailHost, el('p', 'note', w('windowMayBeClosed')));
     }
-    var choiceArea = answers;
-    var pickerSend = null;
-    var askExtras = [];
+    var detailAnswers = null;
+    var choicePicks = null;
+    var overflowPicks = null;
+    var overflowChoices = [];
+    var extraWrite = null;
     var others = [];
     var canWrite = false;
     var hideBtn = null;
@@ -3269,46 +3280,67 @@ const PAGE_SCRIPT = String.raw`
         var savedChoice = cardChoices[key];
         var selected = savedChoice && savedChoice.identity === identity ? savedChoice.index : -1;
         var choiceNodes = [];
-        choiceArea = el('div', 'answer-picks');
-        add(answers, choiceArea);
-        // A choice shows as it is sent: the prose cleanup would make "Fix #123" and "Fix #456" read the same (#1629).
-        var makeChoice = function (answer, index) {
-          var node = navButton(String(answer), function () {
-            if (pickerSend.dotsNode) return;
-            selected = index;
-            cardChoices[key] = { identity: identity, index: index };
-            choiceNodes.forEach(function (choice, i) { choice.setAttribute('aria-pressed', String(i === selected)); });
-            pickerSend.disabled = sends(mode) && (ask.isSending === true || isUnreachable);
-          });
-          node.className = 'choice';
-          node.setAttribute('aria-pressed', String(index === selected));
-          node.disabled = sends(mode) && ask.isSending === true;
-          choiceNodes.push(node);
-          return node;
-        };
-        options.forEach(function (answer, index) {
-          var choice = makeChoice(answer, index);
-          if (isCardSheetSelected || index < 2) add(choiceArea, choice);
-          else askExtras.push(choice);
-        });
+        var sendNodes = [];
+        var isPickerBusy = false;
         var isCopyMode = !sends(mode);
-        if (isCopyMode) {
-          pickerSend = button('', function () { if (selected >= 0) pressAnswer(ask, key, options[selected], pickerSend); }, 'answer-send', true);
-          var copySvg = cloneIcon('copy-icon');
-          if (copySvg) pickerSend.appendChild(copySvg);
-          pickerSend.appendChild(el('span', 'sr-lbl', w('pgCopyChoice')));
-        } else {
-          pickerSend = button('↑', function () { if (selected >= 0) pressAnswer(ask, key, options[selected], pickerSend); }, 'answer-send', false);
+        // The wide rail and the row answer one question, so they share its selection and pending send.
+        var syncPickers = function () {
+          var isSending = !isCopyMode && (isPickerBusy || ask.isSending === true);
+          choiceNodes.forEach(function (entry) {
+            entry.node.setAttribute('aria-pressed', String(entry.index === selected));
+            entry.node.disabled = isSending;
+          });
+          sendNodes.forEach(function (node) {
+            node.disabled = selected < 0 || isSending || !isCopyMode && isUnreachable;
+          });
+        };
+        var addChoicePicker = function (container, limit, overflow) {
+          var picks = el('div', 'answer-picks');
+          // Keep the exact choice text: cleaning it could make "Fix #123" and "Fix #456" read the same (#1629).
+          (overflow ? options : options.slice(0, limit)).forEach(function (answer, index) {
+            var node = navButton(String(answer), function () {
+              selected = index;
+              cardChoices[key] = { identity: identity, index: index };
+              syncPickers();
+            });
+            node.className = 'choice';
+            choiceNodes.push({ node: node, index: index });
+            if (overflow && index >= 2) overflowChoices.push(node);
+            add(index < limit ? picks : overflow, node);
+          });
+          var send = button(isCopyMode ? '' : '↑', function () {
+            if (selected < 0 || isPickerBusy) return;
+            if (isCopyMode) { pressAnswer(ask, key, options[selected], send); return; }
+            isPickerBusy = true;
+            syncPickers();
+            pressAnswer(ask, key, options[selected], send).finally(function () {
+              isPickerBusy = false;
+              syncPickers();
+            });
+          }, 'answer-send', isCopyMode);
+          var label = w(isCopyMode ? 'pgCopyChoice' : 'pgSendChoice');
+          send.setAttribute('aria-label', label);
+          send.title = label;
+          if (isCopyMode) {
+            send.setAttribute('data-copy', '1');
+            add(send, cloneIcon('copy-icon'), el('span', 'sr-lbl', label));
+          }
+          sendNodes.push(send);
+          add(container, picks, send);
+          return picks;
+        };
+        if (!isCardRailSelected) overflowPicks = el('div', 'acts');
+        choicePicks = addChoicePicker(answers, isCardOpen || isCardSheetSelected ? options.length : 2, overflowPicks);
+        if (isCardRailSelected && !isCardSheetSelected) {
+          detailAnswers = el('div', 'answers');
+          addChoicePicker(detailAnswers, options.length, null);
         }
-        pickerSend.setAttribute('aria-label', w(isCopyMode ? 'pgCopyChoice' : 'pgSendChoice'));
-        pickerSend.title = w(isCopyMode ? 'pgCopyChoice' : 'pgSendChoice');
-        if (isCopyMode) pickerSend.setAttribute('data-copy', '1');
-        pickerSend.disabled = selected < 0 || !isCopyMode && ask.isSending === true;
+        syncPickers();
       }
       var write = navButton(w('pgWriteOwn'), function () { setMode(key, 'write'); });
       write.className = 'quiet';
       if (options.length) {
-        askExtras.push(write);
+        extraWrite = write;
       } else {
         add(answers, write);
       }
@@ -3337,6 +3369,7 @@ const PAGE_SCRIPT = String.raw`
       routeNote: routeNote || null,
       routePill: routePill || null,
       hideBtn: hideBtn || null,
+      askDetail: null,
       askMore: null,
       detailActs: null,
       hasReceipt: false,
@@ -3350,12 +3383,16 @@ const PAGE_SCRIPT = String.raw`
       },
     };
     if (!isOlder) cardParts[key] = parts;
-    if (pickerSend) add(answers, pickerSend);
     parts.ask = fx(answers);
-    add(body, add(el('div', 'c-line2'), meta, isCardSheetSelected ? null : parts.ask));
-    if (isCardSheetSelected) add(detailHost, parts.ask);
-    if (askExtras.length) {
-      parts.askMore = fx(add.apply(null, [el('div', 'acts')].concat(askExtras)), true);
+    var line2 = add(el('div', 'c-line2'), meta);
+    add(body, line2);
+    add(isCardSheetSelected || isCardOpen && choicePicks ? detailHost : line2, parts.ask);
+    if (detailAnswers) {
+      parts.askDetail = fx(detailAnswers);
+      add(detailHost, parts.askDetail);
+    }
+    if (extraWrite) {
+      parts.askMore = fx(add(overflowPicks || el('div', 'acts'), extraWrite), true);
       add(detailHost, parts.askMore);
     }
     if (others.length) {
@@ -3371,6 +3408,19 @@ const PAGE_SCRIPT = String.raw`
         onDone: function (value) { setMode(key, postMode, value); },
       }), false);
     } else parts.reply = fx(el('div'), false);
+    if (choicePicks && overflowPicks && !isOlder) {
+      moveChoicePicker = function (isOpen) {
+        var parent = isOpen ? detailHost : line2;
+        if (parts.ask.parentNode === parent) return;
+        parts.ask.parentNode.removeChild(parts.ask);
+        parent.insertBefore(parts.ask, isOpen ? parts.askMore || parts.reply : null);
+        overflowChoices.forEach(function (choice) {
+          choice.parentNode.removeChild(choice);
+          if (isOpen) choicePicks.appendChild(choice);
+          else overflowPicks.insertBefore(choice, extraWrite);
+        });
+      };
+    }
     var after = el('div', 'state');
     after.setAttribute('role', 'status');
     var afterMk = el('span', 'mk ok', '✓');
@@ -3442,7 +3492,7 @@ const PAGE_SCRIPT = String.raw`
       return sent.then(function (ok) { if (ok) setMode(key, mode === 'connected' || mode === 'mailbox' || ask.line === 'stepEnd' ? 'queued' : 'sent', answer); return ok; });
     };
     sentLast[key] = { text: answer, again: run };
-    run();
+    return run();
   }
   // A task as one row: its mark, title, one line (the step, with the project where no heading stands above it,
   // and a status word only when the section does not already say it) and its age. Pressing it opens its steps and
