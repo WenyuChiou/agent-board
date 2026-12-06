@@ -6,7 +6,7 @@ import type { Strings } from './i18n'
 import { asData, dataBlock } from './mirror'
 import { countSteps, isHereProject, isTaskComplete } from './parse'
 import { questionWords } from './questions'
-import { foldRuns } from './runs'
+import { foldRuns, sessionIdentity } from './runs'
 import { sha256 } from './sha256'
 
 const DAY = 24 * 60 * 60 * 1000
@@ -88,10 +88,22 @@ export const sessionPushNote = (
   const seen = pushed instanceof Set ? pushed : new Set(Object.keys(pushed))
   const lines: string[] = []
   const keys: string[] = []
-  const add = (key: string, line: string): void => {
-    if (seen.has(key) || keys.includes(key)) return
+  const add = (key: string, line: string, legacyKeys: readonly string[] = []): void => {
+    if (seen.has(key) || legacyKeys.some(old => seen.has(old)) || keys.includes(key)) return
     keys.push(key)
     lines.push(line)
+  }
+
+  const twinSessions = new Map<string, Set<string>>()
+  for (const project of projects) {
+    for (const task of project.tasks) {
+      if (task.auto === null) continue
+      const id = sessionIdentity(task.auto)
+      if (id === null) continue
+      const sessions = twinSessions.get(id)
+      if (sessions === undefined) twinSessions.set(id, new Set([task.auto.session]))
+      else sessions.add(task.auto.session)
+    }
   }
 
   const dupWinner = new Map(foldRuns(projects, { now }).duplicates.map(one => [one.task, one.winner?.task]))
@@ -106,25 +118,31 @@ export const sessionPushNote = (
       const title = asData(task.title)
       const isDup = dupWinner.has(task)
       const winner = dupWinner.get(task)
-      const keySession = winner?.auto?.session ?? auto.session
+      const convId = sessionIdentity(auto)
+      const handoffScope = convId === null ? auto.session : `conv:${sha256(convId).slice(0, 16)}`
+      const legacyScopes = convId === null ? [] : [...(twinSessions.get(convId) ?? [auto.session])]
+      const addHandoff = (text: string, line: string): void => {
+        const digest = sha256(text).slice(0, 16)
+        add(`handoff:${handoffScope}:${digest}`, line, legacyScopes.map(scope => `handoff:${scope}:${digest}`))
+      }
       const canAsk = !isDup || (auto.state !== 'done' && auto.state !== 'ended' && !isTaskComplete(task) && winner?.auto?.state !== 'done' && !(winner && isTaskComplete(winner)) && replied(task) < auto.updated && replied(winner) < auto.updated)
       const seenWords = isDup ? new Set((winner?.steps ?? []).filter(st => st.status === 'waiting').map(st => questionWords(st.text))) : null
 
       for (const note of task.notes) {
         const match = HANDOFF.exec(note)
         if (match?.[1] !== undefined && namesTarget(match[1], agentTokens, exactIds)) {
-          add(`handoff:${keySession}:${sha256(match[1]).slice(0, 16)}`, s.othersPushHandoff(from, title, asData(match[1])))
+          addHandoff(match[1], s.othersPushHandoff(from, title, asData(match[1])))
         }
       }
 
       for (const step of task.steps) {
         const transferred = TRANSFERRED.exec(step.text)
         if (transferred?.[1] !== undefined && namesTarget(transferred[1], agentTokens, exactIds, true)) {
-          add(`handoff:${keySession}:${sha256(step.text).slice(0, 16)}`, s.othersPushHandoff(from, title, asData(step.text)))
+          addHandoff(step.text, s.othersPushHandoff(from, title, asData(step.text)))
           continue
         }
         if (step.status === 'running' && namesTarget(step.text, agentTokens, exactIds)) {
-          add(`handoff:${keySession}:${sha256(step.text).slice(0, 16)}`, s.othersPushHandoff(from, title, asData(step.text)))
+          addHandoff(step.text, s.othersPushHandoff(from, title, asData(step.text)))
           continue
         }
         if (step.status === 'waiting' && step.native === undefined && namesTarget(step.text, agentTokens, exactIds) && canAsk && !seenWords?.has(questionWords(step.text))) {
