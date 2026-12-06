@@ -1248,7 +1248,7 @@ test('sessionPushNote keeps handoff keys stable when the twin winner changes and
   const s = STRINGS.en
   const resume = '019a2307-1111-4222-8333-111111111111'
   const resumeOther = '019a2307-2222-4222-8333-222222222222'
-  const now = Date.parse('2026-12-06T00:00:00.000Z')
+  const now = Date.now()
   const tOld = new Date(now - 120_000).toISOString()
   const tMid = new Date(now - 60_000).toISOString()
   const tNew = new Date(now - 10_000).toISOString()
@@ -1294,13 +1294,50 @@ test('sessionPushNote keeps handoff keys stable when the twin winner changes and
   const call3 = sessionPushNote(archivedProjects, ['Demo'], own, new Set(call1.keys), now, s)
   assert.deepEqual(call3, { note: null, keys: [] })
 
-  // 2. Legacy block-id keys saved under the earlier twin block (aaaa1111) suppress the newer winner (bbbb2222).
+  // 2. Legacy block-id keys saved under the earlier twin block (aaaa1111) suppress the newer winner (bbbb2222),
+  //    migrate to conversation-scoped keys without emitting a note, and stay suppressed after aaaa1111 is archived.
   const legacyKeys = [
     '@reviewer — finish rollout',
     'Done step - Handed to reviewer',
     'Ping @reviewer for smoke check',
   ].map(text => `handoff:aaaa1111:${createHash('sha256').update(text).digest('hex').slice(0, 16)}`)
-  assert.deepEqual(sessionPushNote(flippedProjects, ['Demo'], own, new Set(legacyKeys), now, s), { note: null, keys: [] })
+  const migrated = sessionPushNote(flippedProjects, ['Demo'], own, new Set(legacyKeys), now, s)
+  assert.equal(migrated.note, null)
+  assert.deepEqual(migrated.keys, handoffKeys)
+  assert.deepEqual(sessionPushNote(archivedProjects, ['Demo'], own, new Set([...legacyKeys, ...migrated.keys]), now, s), { note: null, keys: [] })
+
+  // 2b. deliverTurnEvent persists migrated conversation keys when pushResult.note is null so archiving aaaa1111 stays silent.
+  const { deliverTurnEvent } = await import('../scripts/hook-delivery.ts')
+  const { sha256 } = await import('../hooks/sha256.ts')
+  const sandbox = mkdtempSync(join(tmpdir(), 'ab-2307-delivery-'))
+  try {
+    const geminiSession = '019a2307-9999-4222-8333-999999999999'
+    const owner = sha256(`gemini:${geminiSession}`)
+    const recordFile = join(sandbox, 'sessions', `${owner}.json`)
+    const progress = join(sandbox, 'progress.md')
+    const geminiTexts = ['@gemini — finish rollout', 'Done step - Handed to gemini', 'Ping @gemini for smoke check']
+    const geminiLegacyKeys = geminiTexts.map(text => `handoff:aaaa1111:${sha256(text).slice(0, 16)}`)
+    const expectedConvKeys = geminiTexts.map(text => `handoff:conv:${sha256(`codex\u0000${resume}`).slice(0, 16)}:${sha256(text).slice(0, 16)}`)
+    const files = new Map([
+      [progress, `# Progress\n\n## Demo\n${skillBlock.replaceAll('reviewer', 'gemini')}\n\n${hookWorking.replaceAll('reviewer', 'gemini')}\n`],
+      [recordFile, `${JSON.stringify({ pushed: geminiLegacyKeys }, null, 2)}\n`],
+    ])
+    const turnArgs = () => ({
+      mode: '--codex-event', agent: 'gemini', event: 'BeforeAgent', session: geminiSession,
+      report: { project: 'Demo', title: 'Review PR', steps: ['- [?] Waiting for Codex'] },
+      raw: {}, folder: sandbox, base: null, progress, home: sandbox, root: sandbox, hookDeadline: Date.now() + 5000,
+      s, hash: text => sha256(text), readLocal: file => files.get(file) ?? null,
+      atomic: (file, text) => { files.set(file, text) }, checkDeadline: () => {}, hereNames: () => ['Demo'],
+    })
+    assert.equal(await deliverTurnEvent(turnArgs()), false)
+    const persisted = JSON.parse(files.get(recordFile) ?? '{}').pushed ?? []
+    for (const key of expectedConvKeys) assert.ok(persisted.includes(key), `expected migrated key ${key}`)
+    files.set(progress, `# Progress\n\n## Demo\n${hookWorking.replaceAll('reviewer', 'gemini')}\n`)
+    assert.equal(await deliverTurnEvent(turnArgs()), false)
+    assert.deepEqual(JSON.parse(files.get(recordFile) ?? '{}').pushed, persisted)
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true })
+  }
 
   // 3. Block without resume falls back to auto.session and still deduplicates on Call 2.
   const noResumeBoard = parseProgress([

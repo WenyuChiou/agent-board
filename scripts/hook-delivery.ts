@@ -347,6 +347,17 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
           }, new Set(pushed), Date.now(), s)
         }
       } catch {}
+      const savePushed = (): void => {
+        if (pushResult.keys.length === 0) return
+        try {
+          const saved = readLocal(recordFile)
+          if (saved !== null) {
+            const record = JSON.parse(saved) as Json
+            const nextPushed = [...new Set([...pushed, ...pushResult.keys])].slice(-64)
+            atomic(recordFile, `${JSON.stringify({ ...record, pushed: nextPushed }, null, 2)}\n`, checkDeadline, true)
+          }
+        } catch {}
+      }
       if (message !== null || pushResult.note !== null) {
         let hasWritten = false
         try {
@@ -360,18 +371,10 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
             event === 'PreInvocation' && Number.isSafeInteger(raw.invocationNum) && (raw.invocationNum as number) > 0)
         }
         if (hasWritten && message !== null && mailbox !== undefined) try { await acceptHandOver(mailbox, workerAccepts, agent, session, message) } catch {}
-        if (hasWritten && pushResult.keys.length > 0) {
-          try {
-            const saved = readLocal(recordFile)
-            if (saved !== null) {
-              const record = JSON.parse(saved) as Json
-              const nextPushed = [...new Set([...pushed, ...pushResult.keys])].slice(-64)
-              atomic(recordFile, `${JSON.stringify({ ...record, pushed: nextPushed }, null, 2)}\n`, checkDeadline, true)
-            }
-          } catch {}
-        }
+        if (hasWritten || pushResult.note === null) savePushed()
         return true
       }
+      savePushed()
     }
   }
   return false
