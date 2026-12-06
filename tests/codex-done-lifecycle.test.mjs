@@ -1240,3 +1240,97 @@ test('folded twin handoffs, takeArchivable staleMs, and collectFinished foldOpti
   assert.equal(collectFinished(finishedBoard, [], [], 7, now, undefined, '', false, { staleMs: 60_000 }).length, 1)
   assert.equal(collectFinished(finishedBoard, [], [], 7, now, undefined, '', false, { gone: new Set([blockKey({ agent: 'codex', session: turnId, resume, agentPid: 43210, agentStarted: 1700000 })]) }).length, 1)
 })
+
+test('sessionPushNote keeps handoff keys stable when the twin winner changes and honours legacy block-id keys (#2307)', async () => {
+  const { parseProgress } = await import('../hooks/parse.ts')
+  const { sessionPushNote } = await import('../hooks/others.ts')
+
+  const s = STRINGS.en
+  const resume = '019a2307-1111-4222-8333-111111111111'
+  const resumeOther = '019a2307-2222-4222-8333-222222222222'
+  const now = Date.parse('2026-12-06T00:00:00.000Z')
+  const tOld = new Date(now - 120_000).toISOString()
+  const tMid = new Date(now - 60_000).toISOString()
+  const tNew = new Date(now - 10_000).toISOString()
+  const own = { sessionId: 'rev23070', agent: 'reviewer', title: 'Review PR', steps: ['- [?] Waiting for Codex'] }
+
+  const skillBlock = [
+    `<!-- auto session=aaaa1111 agent=codex source=codex-local owner=${'a'.repeat(64)} state=done updated=${tMid} resume=${resume} -->`,
+    '### Skill task',
+    '- [x] Done step - Handed to reviewer',
+    '- [>] Ping @reviewer for smoke check',
+    '> Handoff: @reviewer — finish rollout',
+    '<!-- /auto session=aaaa1111 -->',
+  ].join('\n')
+  const hookWaiting = [
+    `<!-- auto session=bbbb2222 agent=codex source=turns state=waiting updated=${tOld} resume=${resume} -->`,
+    '### Hook turn',
+    '- [?] Need another check',
+    '- [x] Done step - Handed to reviewer',
+    '- [>] Ping @reviewer for smoke check',
+    '> Handoff: @reviewer — finish rollout',
+    '<!-- /auto session=bbbb2222 -->',
+  ].join('\n')
+  const hookWorking = [
+    `<!-- auto session=bbbb2222 agent=codex source=turns state=working updated=${tNew} resume=${resume} -->`,
+    '### Hook turn',
+    `- [ ] ${s.codexLifecycleWorking}`,
+    '- [x] Done step - Handed to reviewer',
+    '- [>] Ping @reviewer for smoke check',
+    '> Handoff: @reviewer — finish rollout',
+    '<!-- /auto session=bbbb2222 -->',
+  ].join('\n')
+
+  // 1. Call 1 (skill winner aaaa1111) -> Call 2 (hook winner bbbb2222) -> Call 3 (skill block removed).
+  const call1 = sessionPushNote(parseProgress(`# Progress\n\n## Demo\n${skillBlock}\n\n${hookWaiting}\n`), ['Demo'], own, new Set(), now, s)
+  const handoffKeys = call1.keys.filter(k => k.startsWith('handoff:'))
+  assert.equal(handoffKeys.length, 3)
+
+  const flippedProjects = parseProgress(`# Progress\n\n## Demo\n${skillBlock}\n\n${hookWorking}\n`)
+  const call2 = sessionPushNote(flippedProjects, ['Demo'], own, new Set(call1.keys), now, s)
+  assert.deepEqual(call2, { note: null, keys: [] })
+
+  const archivedProjects = parseProgress(`# Progress\n\n## Demo\n${hookWorking}\n`)
+  const call3 = sessionPushNote(archivedProjects, ['Demo'], own, new Set(call1.keys), now, s)
+  assert.deepEqual(call3, { note: null, keys: [] })
+
+  // 2. Legacy block-id keys saved under the earlier twin block (aaaa1111) suppress the newer winner (bbbb2222).
+  const legacyKeys = [
+    '@reviewer — finish rollout',
+    'Done step - Handed to reviewer',
+    'Ping @reviewer for smoke check',
+  ].map(text => `handoff:aaaa1111:${createHash('sha256').update(text).digest('hex').slice(0, 16)}`)
+  assert.deepEqual(sessionPushNote(flippedProjects, ['Demo'], own, new Set(legacyKeys), now, s), { note: null, keys: [] })
+
+  // 3. Block without resume falls back to auto.session and still deduplicates on Call 2.
+  const noResumeBoard = parseProgress([
+    '# Progress',
+    '',
+    '## Demo',
+    `<!-- auto session=cccc3333 agent=codex state=working updated=${tNew} -->`,
+    '### No resume task',
+    '> Handoff: @reviewer — check legacy block',
+    '<!-- /auto session=cccc3333 -->',
+  ].join('\n'))
+  const noRes1 = sessionPushNote(noResumeBoard, ['Demo'], own, new Set(), now, s)
+  assert.equal(noRes1.keys.length, 1)
+  assert.ok(noRes1.keys[0].startsWith('handoff:cccc3333:'), noRes1.keys[0])
+  assert.deepEqual(sessionPushNote(noResumeBoard, ['Demo'], own, new Set(noRes1.keys), now, s), { note: null, keys: [] })
+
+  // 4. Separate conversation (resume=resumeOther) with identical handoff wording is not suppressed by resume's keys.
+  const otherConvBoard = parseProgress([
+    '# Progress',
+    '',
+    '## Demo',
+    `<!-- auto session=dddd4444 agent=codex source=turns state=working updated=${tNew} resume=${resumeOther} -->`,
+    '### Other conversation',
+    '- [x] Done step - Handed to reviewer',
+    '- [>] Ping @reviewer for smoke check',
+    '> Handoff: @reviewer — finish rollout',
+    '<!-- /auto session=dddd4444 -->',
+  ].join('\n'))
+  const otherCall = sessionPushNote(otherConvBoard, ['Demo'], own, new Set(call1.keys), now, s)
+  assert.equal(otherCall.keys.filter(k => k.startsWith('handoff:')).length, 3)
+  assert.ok(otherCall.note !== null)
+  for (const key of otherCall.keys) assert.ok(!call1.keys.includes(key))
+})
