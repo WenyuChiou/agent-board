@@ -1141,6 +1141,9 @@ export const buildView = (
       const isDue = task.due !== null && days !== null && days <= 14
       const isIdle = !isComplete && !isDue && hasTime(lastActive) && now - lastActive > IDLE_MS
       const context = contextOf(task)
+      // A task's confirm key hashes its notes and steps; its row asks for it twice, so it is worked out once (#2143).
+      let expected: string | undefined
+      const expectedKey = (): string => expected ??= confirmKey(name, task, twins.get(partsKey2(name, task.title)) ?? 0)
       // Questions travel with an inactive or gone session rather than asking for a live reply.
       const isSilence = task.auto?.state === 'working' && isSilenceTask(task.steps, hasTime(lastActive) ? lastActive : 0, now)
       const isInactive = !isManual && (isComplete || isGone || isSilence || task.auto?.state === 'ended')
@@ -1472,7 +1475,7 @@ export const buildView = (
         auto,
         rowState: derivedRowState,
         steps: rowSteps(shown, s, isRepliedTask),
-        ...(isManual || isDoneRow ? { ...(isManual ? { stepLines: task.steps.map(step => step.line) } : {}), stepTask: { project: name, title: task.title, line: task.line, session: task.auto?.session ?? null, expected: confirmKey(name, task, twins.get(partsKey2(name, task.title)) ?? 0) } } : {}),
+        ...(isManual || isDoneRow ? { ...(isManual ? { stepLines: task.steps.map(step => step.line) } : {}), stepTask: { project: name, title: task.title, line: task.line, session: task.auto?.session ?? null, expected: expectedKey() } } : {}),
         cells: rowCells(shown, isRepliedTask),
         left: task.steps.filter(step => step.status !== 'done' && step.status !== 'cancelled').map(step => step.text),
         questions: isInactive ? allUnresolved : [],
@@ -1500,7 +1503,7 @@ export const buildView = (
         confirm: ((isManual && task.line >= 0 && task.steps.some(step => step.status !== 'done' && step.status !== 'cancelled'))
           || (task.auto !== null && task.auto.state !== 'done' && auto === 'ended' && (!isSilence || isGone)
             && (isDoneRow ? task.steps.length > 0 : task.steps.some(step => step.status !== 'done' && step.status !== 'cancelled'))))
-          ? { project: name, title: task.title, line: task.line, session: task.auto?.session ?? null, expected: confirmKey(name, task, twins.get(partsKey2(name, task.title)) ?? 0) }
+          ? { project: name, title: task.title, line: task.line, session: task.auto?.session ?? null, expected: expectedKey() }
           : null,
         archive:
           isManual && task.line >= 0
