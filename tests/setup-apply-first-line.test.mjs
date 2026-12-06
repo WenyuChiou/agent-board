@@ -44,8 +44,31 @@ test('setup --apply prints its first line before a slow step ends, then each age
     const snapshots = readFileSync(seen, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
     assert.equal(snapshots.length, 2, 'the helper applied two agents')
     const first = bootstrap[index].applyStart.replace('{count}', '2')
+    const done = host => bootstrap[index].applyAgentDone.replace('{host}', host)
     assert.equal(snapshots[0], `${first}\n`, 'the first line is on screen before the first slow apply')
-    assert.ok(snapshots[1].startsWith(`${first}\n`) && snapshots[1].trimEnd().split('\n').length === 2, `the first agent's line is on screen before the second apply\n${snapshots[1]}`)
-    assert.ok(readFileSync(out, 'utf8').startsWith(snapshots[1]), 'the final result follows the progress lines')
+    assert.equal(snapshots[1], `${first}\n${done('Codex')}\n`, 'Codex is called done before the second agent applies')
+    const progress = `${first}\n${done('Codex')}\n${done('Hermes Agent')}\n`
+    const final = readFileSync(out, 'utf8')
+    assert.ok(final.startsWith(progress), `the last agent is called done before the result\n${final}`)
+    const rest = final.slice(progress.length)
+    assert.ok(rest.trim().length > 0 && !rest.includes(done('Codex')), 'the result follows, and no agent is called done twice')
+  })
+})
+
+test('setup --apply goes on to every agent when whatever reads its output has gone', () => {
+  fixture((setup, f) => {
+    const out = join(f.root, 'stdout.txt'), seen = join(f.root, 'seen.jsonl')
+    writeFileSync(out, '')
+    writeFileSync(seen, '')
+    const helper = slowHelper(f, out, seen)
+    const args = [installer, '--home', f.env.HOME, '--data-dir', join(f.root, 'data'), '--progress-file', f.env.CLAUDE_PROGRESS_FILE, '--agent', 'codex,hermes', '--lang', 'en', '--apply']
+    // A parent closes its end of setup's output before setup writes a line, as a pipe into a program that has ended would.
+    const parent = `const child = require('node:child_process').spawn(process.execPath, ${JSON.stringify(args)}, { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true })
+child.stdout.destroy()
+child.on('close', () => {})`
+    const result = spawnSync(process.execPath, ['-e', parent], { env: { ...f.env, AGENT_BOARD_TEST_PID: String(process.pid), AGENT_BOARD_SETUP_HELPER: helper }, encoding: 'utf8', windowsHide: true, timeout: 60_000 })
+    assert.equal(result.error, undefined)
+    const applied = readFileSync(seen, 'utf8').trim().split('\n').filter(Boolean)
+    assert.equal(applied.length, 2, 'both agents were applied after the reader had gone')
   })
 })
