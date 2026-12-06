@@ -9642,6 +9642,30 @@ test('a queued SessionEnd keeps the board\'s background-turn mark when it is rep
   assert.equal(sessionRecord(f, session).state, 'ended')
 }))
 
+test('a SessionEnd that Codex\'s daemon ran marks the ended row, live and replayed, and any other SessionEnd does not (#2037)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const marker = () => readFileSync(f.progress, 'utf8').split('\n').find(line => line.startsWith('<!-- auto ')) ?? ''
+  const daemon = { CODEX_DAEMON_SHUTDOWN_SOCKET: 'synthetic-place' }, own = { CODEX_DAEMON_SHUTDOWN_SOCKET: '' }
+  assert.equal(f.event('UserPromptSubmit', 'turn-1', {}, daemon).status, 0)
+  assert.equal(f.event('Stop', 'turn-1', {}, daemon).status, 0)
+  assert.doesNotMatch(marker(), /endedby=/)
+  assert.equal(f.event('SessionEnd', 'turn-1', { turn_id: undefined }, daemon).status, 0)
+  assert.match(marker(), / state=ended .* endedby=daemon/)
+  // Opened again: the mark goes, and an in-process end brings none back.
+  assert.equal(f.event('SessionStart', 'turn-2', { turn_id: undefined }, daemon).status, 0)
+  assert.doesNotMatch(marker(), /endedby=/)
+  assert.equal(f.event('SessionEnd', 'turn-2', { turn_id: undefined }, own).status, 0)
+  assert.match(marker(), / state=ended /)
+  assert.doesNotMatch(marker(), /endedby=/)
+  // A queued one keeps its mark when it is replayed by another conversation's event.
+  assert.equal(f.event('UserPromptSubmit', 'turn-3', {}, own).status, 0)
+  f.save(join(f.root, 'pending', 'daemon.raw.json'), JSON.stringify({ version: 1, kind: 'raw', at: Date.now(), argv: ['--codex-event', '--agent', 'codex', '--hook-event', 'SessionEnd', '--progress-file', f.progress], env: { CODEX_DAEMON_SHUTDOWN_SOCKET: '1' }, payload: { session_id: session, hook_event_name: 'SessionEnd' } }))
+  assert.equal(f.event('UserPromptSubmit', 'other-turn', { session_id: 'other-codex-session-2037' }, own).status, 0)
+  assert.deepEqual(pendingFiles(f), [])
+  assert.doesNotMatch(hookLog(f), /PENDING_DROPPED/)
+  assert.match(marker(), / state=ended .* endedby=daemon/)
+}))
+
 test('a native Codex chat reply keeps the durable question open until the next work report', () => fixture(f => {
   f.install('--apply')
   assert.equal(f.event('UserPromptSubmit', 'turn-1').status, 0)
