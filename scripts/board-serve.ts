@@ -695,6 +695,31 @@ export const startServer = (o: ServeOptions): void => {
     pageSessions.set(candidate, now)
     return candidate
   }
+  // One use of a one-use code, by GET /open/<code> or POST /api/redeem (#2273): the page session it
+  // mints, or '' for a code used, expired or never made. A used code with a key is a replay of the
+  // board's own window's code, and turns approvals off.
+  const redeemOpenCode = (code: string): string => {
+    if (!/^[\w-]{16,128}$/.test(code)) return ''
+    const now = clockNow()
+    const entry = openLinks.get(code)
+    if (entry === undefined) return ''
+    if (entry.until < now) {
+      openLinks.delete(code)
+      return ''
+    }
+    if (entry.used) {
+      if (entry.pairKey !== '') turnApprovalsOff()
+      return ''
+    }
+    if (entry.pairKey !== '') entry.used = true
+    else openLinks.delete(code)
+    redeemWaiters.get(code)?.()
+    launching.delete(code)
+    const session = mintPageSession(now)
+    loadedAt = Date.now()
+    lastSeen = loadedAt
+    return session
+  }
   // A host asked for an approval since the board started: only then does an open page that cannot
   // answer one make the board script open another.
   let hasAsked = false
@@ -916,6 +941,25 @@ export const startServer = (o: ServeOptions): void => {
     const side = isLan ? lan : null
     if (isLan && side === null) return json(res, 404, {})
     const hosts = side === null ? localHosts(port) : [side.host]
+    // The board's own window carries its one-use code after the # (`/#o=<code>`, #2273), so no title
+    // shows it: the page trades it here for its session. Before the token check, as the page holds
+    // none yet; a browser page always sends its Origin with a POST. A refusal for the request's shape
+    // uses nothing up.
+    if (url.pathname === '/api/redeem') {
+      if (isLan) return json(res, 403, {})
+      if (!hosts.includes((req.headers.host ?? '').toLowerCase())) return json(res, 421, {})
+      if (req.method !== 'POST') return json(res, 405, {})
+      const origin = text(req.headers.origin)
+      if (origin === '' || !hosts.some(host => origin.toLowerCase() === `http://${host}`)) return json(res, 403, {})
+      if (!/^application\/json\s*(?:;|$)/i.test(text(req.headers['content-type']))) return json(res, 415, {})
+      if (isMoved) return json(res, 410, { moved: true })
+      const body = await readBody(req)
+      // The board may have moved while the body arrived: a moved board uses no code.
+      if (isMoved) return json(res, 410, { moved: true })
+      if (body === null) return json(res, 400, {})
+      const session = redeemOpenCode(text(body.code))
+      return session === '' ? json(res, 403, {}) : json(res, 200, { session })
+    }
     if (!isLan && url.pathname.startsWith('/open/')) {
       if (!hosts.includes((req.headers.host ?? '').toLowerCase())) return json(res, 421, {})
       if (req.method !== 'GET') return json(res, 405, {})
@@ -933,26 +977,8 @@ export const startServer = (o: ServeOptions): void => {
         })
         res.end(servePage(o.s, nonce, false, o.idleMs, o.language?.(), o.isLangOverridden?.() ?? false, ''))
       }
-      const code = url.pathname.slice('/open/'.length)
-      if (!/^[\w-]{16,128}$/.test(code)) return deadLink()
-      const now = clockNow()
-      const entry = openLinks.get(code)
-      if (entry === undefined) return deadLink()
-      if (entry.until < now) {
-        openLinks.delete(code)
-        return deadLink()
-      }
-      if (entry.used) {
-        if (entry.pairKey !== '') turnApprovalsOff()
-        return deadLink()
-      }
-      if (entry.pairKey !== '') entry.used = true
-      else openLinks.delete(code)
-      redeemWaiters.get(code)?.()
-      launching.delete(code)
-      const session = mintPageSession(now)
-      loadedAt = Date.now()
-      lastSeen = loadedAt
+      const session = redeemOpenCode(url.pathname.slice('/open/'.length))
+      if (session === '') return deadLink()
       const nonce = randomBytes(16).toString('base64')
       res.writeHead(200, {
         ...HEADERS,
@@ -1310,7 +1336,7 @@ export const startServer = (o: ServeOptions): void => {
         let isRedeemed = false
         const redeemed = new Promise<void>(done => redeemWaiters.set(openCode, () => { isRedeemed = true; done() }))
         launching.set(openCode, Infinity)
-        const tried = await o.open(`http://127.0.0.1:${port}/open/${openCode}${key === '' ? '' : `#k=${key}`}`, body.asApp === true).catch(() => false)
+        const tried = await o.open(`http://127.0.0.1:${port}/#o=${openCode}${key === '' ? '' : `&k=${key}`}`, body.asApp === true).catch(() => false)
         // An 'unknown' launch may still bring a window: like 'started', its link and key are kept
         // until the window loads them or they expire (OPEN_LINK_MS, APPROVAL_KEY_MS), and the caller
         // launches no second window (#2141).
