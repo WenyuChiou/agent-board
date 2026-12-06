@@ -218,7 +218,7 @@ export const LINES = [
 "  s.messagesDeliveryWarning,",
 "  ...message.from === \"board\" ? [] : [s.cliSendNoReplyLoop],",
 "  ...message.redelivered ? [s.messagesDeliveryRepeat] : agentOf(message.to) === \"codex\" ? [s.messagesDeliveryAnswered(message.nonce)] : [],",
-"  s.messagesDeliveryAck(message.nonce),",
+"  message.from === \"board\" ? s.messagesDeliveryAck(message.nonce) : s.messagesDeliveryAckAgent(message.nonce),",
 "  `<<<AB-${message.framingNonce ?? message.nonce}`,",
 "  message.text,",
 "  `AB-${message.framingNonce ?? message.nonce}>>>`",

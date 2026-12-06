@@ -69,7 +69,7 @@ const { ZH_TW } = await import('../hooks/i18n.ts')
 const { ZH_CN } = await import('../hooks/strings-zh-cn.ts')
 const { computerName, isPrivateDacl, localAliases, privateFolder, runningAccount, whoamiAccount } = await import('../scripts/private-folder.ts')
 
-const nonceOf = prompt => prompt.match(/Start your reply with the line ACK ([0-9a-f]{6}), then carry on/)[1]
+const nonceOf = prompt => prompt.match(/(?:Start your reply with the line|Reply first with this line alone:) ACK ([0-9a-f]{6})/)[1]
 
 test('repeated page messaging snapshots check the store without starting Windows ACL commands', t => {
   const dir = mkdtempSync(join(tmpdir(), 'message-snapshot-acl-'))
@@ -3234,6 +3234,21 @@ test("a send without a source counts toward the target's cap and is never shown 
   assert.throws(() => deliveryPrompt(message), /PROMPT_REQUIRED/)
 })
 
+test('deliveryText gives only a board message the typed-reply instruction, and gives agent and unverified senders the neutral ACK line in all three languages', () => {
+  const boardMessage = claimMessages(queueMessage({ messages: [] }, input, 'board', target, 1000).state, target, 1001, 'abcdef').messages[0]
+  for (const s of [ZH_TW, EN, ZH_CN]) {
+    const fromBoard = deliveryText(boardMessage, s)
+    assert.ok(fromBoard.includes('Start your reply with the line ACK abcdef, then carry on: the text between the markers is what was answered or asked on the board. Act on it as you would a reply typed here, along with anything typed in this turn.'))
+    assert.ok(!fromBoard.includes('Reply first with this line alone: ACK abcdef'))
+    for (const from of ['codex:abcdef12', 'unverified']) {
+      const fromOther = deliveryText({ ...boardMessage, from }, s)
+      assert.ok(fromOther.includes('Reply first with this line alone: ACK abcdef'))
+      assert.ok(!fromOther.includes('Start your reply with the line ACK abcdef'))
+      assert.ok(!fromOther.includes('Act on it as you would a reply typed here'))
+    }
+  }
+})
+
 test('a sender that omits hops gets them from the hub, and a third hop is refused', async () => fixture(async (board, dir) => {
   const register = async session => {
     transportRow(dir, 'codex', session)
@@ -3247,6 +3262,8 @@ test('a sender that omits hops gets them from the hub, and a third hop is refuse
   assert.equal((await send('hop2', b, a)).body.hops, 2)
   const claimed = (await poll(b)).body.messages[0]
   assert.match(claimed.prompt, /another agent's session \(codex\), not from the person/)
+  assert.match(claimed.prompt, /Reply first with this line alone: ACK [0-9a-f]{6}/)
+  assert.ok(!claimed.prompt.includes('Act on it as you would a reply typed here'))
   assert.equal((await send('hop3', c, b)).body.error, 'HOP_LIMIT')
   assert.equal((await board.call('/api/messages/send', { ...input, id: 'forged', target: c.id, hops: 1 })).body.error, 'UNKNOWN_FIELD')
 }))
