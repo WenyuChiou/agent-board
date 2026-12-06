@@ -348,6 +348,21 @@ export const inboxQuestionOrigin = (source: QuestionSource): { session: string; 
   return typeof at === 'number' && Number.isFinite(at) && at > 0 ? { session: data.session, at } : null
 }
 
+// A turn block's question reads as both its whole "label — question" line and the question after
+// the separator, while an agent block or inbox ask carries the question words alone (#463, #1829).
+export const askWords = (text: string, note: string, isNoteAsked = false): string[] => {
+  const whole = questionWords(note === '' ? text : `${text} — ${note}`)
+  const asked = isNoteAsked && note !== '' ? questionWords(note) : whole
+  return asked === whole ? [whole] : [whole, asked]
+}
+
+export const recordWords = (record: QuestionRecord): string[] => {
+  const text = record.source?.text ?? ''
+  const at = text.indexOf(' — ')
+  const isTurns = record.source?.kind === 'block' && sourceSnapshot(record.source.data)?.auto?.source === 'turns'
+  return at < 0 || !isTurns ? [record.words] : [record.words, ...askWords(text.slice(0, at).trim(), text.slice(at + 3).trim(), true).slice(1)]
+}
+
 export const isClosedInboxQuestion = (source: QuestionSource): boolean => {
   if (source.kind !== 'inbox') return false
   const data = parsedJson(source.data)
@@ -1044,6 +1059,7 @@ export const observeQuestions = (
     locations.set(key, places)
     scopeCounts.set(scope, (scopeCounts.get(scope) ?? 0) + 1)
   }
+  const moved = new Set<string>()
   for (const record of records) {
     const source = record.source
     if (!record.isUnresolved || assigned.has(record.id) || isFrozenQuestion(record, frozen) || source?.kind !== 'block') continue
@@ -1054,6 +1070,82 @@ export const observeQuestions = (
     if (destination === undefined || destination.project === source.project || frozen.has(destination.scope) || frozen.has(destination.alias) || scopeCounts.get(destination.scope) !== 1) continue
     // A unique live block with the saved full identity proves a project move. Keep the
     // former question's evidence, without treating a missing or colliding block as an answer.
+    record.isUnresolved = false
+    record.isPresent = false
+    record.isWaiting = false
+    moved.add(record.id)
+  }
+  // A Codex or Cursor conversation writes a skill block and a hooks turn block (#1829). Once the
+  // sibling twin has answered (`[x]` step at `updated >= asked`, or a closed non-moved twin record
+  // with `resolvedAt`/`updated >= asked`), any dropped copy of that ask is settled too (#2325),
+  // so archiving or removing both blocks cannot bring the answered question back.
+  const twinAnswers = new Map<string, Map<string, number>>()
+  const noteTwinAnswer = (agent: string, resume: string | null | undefined, session: string, words: readonly string[], at: number): void => {
+    if (resume === undefined || resume === null || resume === '' || !Number.isFinite(at)) return
+    const lowerAgent = agent.toLowerCase()
+    for (const word of words) {
+      const key = partsKey3(lowerAgent, resume, word)
+      let bySession = twinAnswers.get(key)
+      if (bySession === undefined) twinAnswers.set(key, (bySession = new Map()))
+      const prev = bySession.get(session)
+      if (prev === undefined || at > prev) bySession.set(session, at)
+    }
+  }
+  for (const project of projects) for (const task of project.tasks) {
+    const auto = task.auto
+    if (auto === null || auto.isRun === true || auto.resume === null || auto.updated === null || !Number.isFinite(auto.updated)) continue
+    const scope = scopeOf(project.name, auto.agent, auto.session, auto.resume)
+    const alias = frozen.size === 0 ? '' : questionScope(project.name, auto.agent, auto.session)
+    if (frozen.has(scope) || (alias !== '' && frozen.has(alias))) continue
+    const isTurns = auto.source === 'turns'
+    for (const step of task.steps) {
+      if (step.status !== 'done') continue
+      const { text, note } = splitStepText(step.text)
+      noteTwinAnswer(auto.agent, auto.resume, auto.session, askWords(text, note, isTurns), auto.updated)
+    }
+  }
+  const nextByRank = new Map<number, number>()
+  const lastByOwner = new Map<string, number>()
+  records.map((r, rank) => ({ r, rank }))
+    .sort((a, b) => a.r.firstObserved - b.r.firstObserved || a.rank - b.rank)
+    .forEach(({ r, rank }) => {
+      const owner = (r.producer ?? '').split(':')[0] ?? ''
+      if (owner === '') return
+      const key = partsKey2(r.scope, owner)
+      const before = lastByOwner.get(key)
+      if (before !== undefined) nextByRank.set(before, rank)
+      lastByOwner.set(key, rank)
+    })
+  const openScopeWords = new Set(records.filter(r => r.isUnresolved).map(r => partsKey2(r.scope, r.words)))
+  records.forEach((other, rank) => {
+    if (other.isUnresolved || moved.has(other.id) || isFrozenQuestion(other, frozen) || other.source?.kind !== 'block') return
+    const otherSnap = sourceSnapshot(other.source.data)
+    const otherAuto = otherSnap?.auto
+    if (otherSnap === null || otherAuto === undefined || otherAuto === null || otherAuto.resume === null) return
+    let at: number
+    if (other.resolvedAt !== undefined && Number.isFinite(other.resolvedAt)) {
+      at = other.resolvedAt
+    } else {
+      if (!otherSnap.steps.includes('done') || nextByRank.has(rank) || openScopeWords.has(partsKey2(other.scope, other.words)) || otherAuto.updated === null || !Number.isFinite(otherAuto.updated)) return
+      at = otherAuto.updated
+    }
+    noteTwinAnswer(otherAuto.agent, otherAuto.resume, otherAuto.session, recordWords(other), at)
+  })
+  for (const record of records) {
+    const source = record.source
+    if (!record.isUnresolved || assigned.has(record.id) || isFrozenQuestion(record, frozen) || source?.kind !== 'block') continue
+    const auto = sourceSnapshot(source.data)?.auto
+    if (auto === undefined || auto === null || auto.resume === null) continue
+    const known = auto.updated !== null && Number.isFinite(auto.updated) && auto.updated > 0 ? auto.updated : record.firstObserved
+    const asked = record.firstObserved > 0 && known > 0 ? Math.min(known, record.firstObserved) : known
+    const lowerAgent = auto.agent.toLowerCase()
+    const answered = recordWords(record).some(word => {
+      const bySession = twinAnswers.get(partsKey3(lowerAgent, auto.resume ?? '', word))
+      if (bySession === undefined) return false
+      for (const [session, at] of bySession) if (session !== auto.session && at >= asked) return true
+      return false
+    })
+    if (!answered) continue
     record.isUnresolved = false
     record.isPresent = false
     record.isWaiting = false

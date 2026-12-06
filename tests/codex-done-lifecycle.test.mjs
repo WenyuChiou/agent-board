@@ -1556,16 +1556,26 @@ test('a Codex or Cursor twin question whose skill block ticked while the hooks b
           `- [?] ${f.turnLine}`,
         ]
         const cutBoard = withSkillPresent
-          ? ['# Progress', '', '## board-sitting-2325', ...f.skillBlock('done', 30_000, [`- [x] ${f.question}`, f.doneLine]), '', ...hooksCut, ''].join('\n')
+          ? ['# Progress', '', '## board-sitting-2325', ...f.skillBlock('working', 60_000, [f.workingLine]), '', ...hooksCut, ''].join('\n')
           : ['# Progress', '', '## board-sitting-2325', ...hooksCut, ''].join('\n')
         const cutProjects = f.parseProgress(cutBoard)
-        const frozen = f.cutOffScopes(cutProjects, f.cutOffSpans(cutBoard))
+        const frozen = f.cutOffScopes(cutProjects, f.cutOffSpans(cutBoard, true))
         assert.equal(frozen.size, 1, `${f.name}: hooks scope frozen (withSkill=${withSkillPresent})`)
         const frozenLedger = f.observe(reportedLedger, cutBoard, f.now - 5_000, 'writer:7', frozen)
         assert.ok(frozenLedger.records.some(r => r.isUnresolved && r.source?.session === f.turnId), `${f.name}: frozen hooks record stays unresolved (withSkill=${withSkillPresent})`)
         const frozenView = f.buildView(cutProjects, [], null, f.now, 0, {}, f.s, [], {}, frozenLedger, undefined, [], frozen)
         assert.equal(f.cardsOf(frozenView).length, 1, `${f.name}: frozen hooks card stays visible (withSkill=${withSkillPresent})`)
       }
+
+      // Guard: changing [?] to unchecked [ ] (todo, not [x]) in skill block does not close hooks twin
+      const skillTodo = f.board([
+        f.skillBlock('working', 30_000, [`- [ ] ${f.question}`]),
+        f.hooksBlock('working', 20_000, [f.workingLine]),
+      ])
+      let todoLedger = f.observe(f.emptyQuestions(), asking, f.now - 50_000, 'writer:8')
+      todoLedger = f.observe(todoLedger, skillTodo, f.now - 20_000, 'writer:9')
+      const todoGone = f.observe(todoLedger, f.gone, f.now - 5_000, 'writer:10')
+      assert.equal(f.buildView(f.parseProgress(f.gone), [], null, f.now, 0, {}, f.s, [], {}, todoGone).waiting.filter(f.isAsk).length, 1, `${f.name}: unchecked [ ] in skill block does not close dropped hooks twin`)
     }
   }
 })
