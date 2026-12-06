@@ -2556,7 +2556,9 @@ const PAGE_SCRIPT = String.raw`
   // The buttons under a message to a Claude session, by what its receipt says (#316).
   function claudeReceipt(receipt, key, canSend) {
     var error = receipt.error || '';
-    var isStopped = receipt.status === 'rejected';
+    var isSurfaceLost = receipt.isSurfaceLost === true;
+    // Whether it failed, and so offers a retry, is the server's to say (hooks/receipt-view.ts, #2150, #2220).
+    var isStopped = !isSurfaceLost && receipt.isFailed === true;
     var isReplied = receipt.status === 'acknowledged';
     // Whatever went nowhere can be sent again, under an id of its own.
     releaseFinishedAttempt(receipt, true);
@@ -2567,7 +2569,8 @@ const PAGE_SCRIPT = String.raw`
     // The hub lets go of a finished message's words; this page may still hold them.
     var words = receipt.text || (last ? last.text : '');
     var copyIt = words ? button(w('serveCopyMessage'), function () { copy(words, key); }, '', true) : null;
-    var acts = isStopped ? add(el('div', 'acts'), last && canSend ? button(w('serveRetry'), function () { last.again(); }) : null, copyIt)
+    var acts = isSurfaceLost ? add(el('div', 'acts'), copyIt, dismissButton(w('messageTakeBack'), receipt, key))
+      : isStopped ? add(el('div', 'acts'), last && canSend ? button(w('serveRetry'), function () { last.again(); }) : null, copyIt)
       // The hub has already let go of an expired message: nothing is left to dismiss.
       : isUnconfirmed ? add(el('div', 'acts'), copyIt, error === 'EXPIRED' ? null : dismissButton(w('messageDismiss'), receipt, key))
       : isReplied ? null

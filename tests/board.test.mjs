@@ -13616,11 +13616,11 @@ test("a Claude card draws the line the board sends, its buttons follow its messa
   await dom.redraw(withReceipt({ status: 'uncertain', error: 'EXPIRED' }, { state: 'unsure', line: EN.statusUnsure(EN.statusWhyExpired), tone: 'alert' }))
   assert.deepEqual(buttons(), [EN.serveCopyMessage])
   const stopped = { state: 'notDelivered', line: EN.statusNotDelivered(EN.statusWhyStopped), tone: 'alert' }
-  await dom.redraw(withReceipt({ status: 'rejected', error: 'STOPPED' }, stopped))
+  await dom.redraw(withReceipt({ status: 'rejected', error: 'STOPPED', isFailed: true }, stopped))
   assert.equal(receipt().textContent, stopped.line)
   assert.ok(buttons().includes(EN.serveCopyMessage))
   // The hub lets go of a finished message's words: with none to copy, no Copy button.
-  await dom.redraw(withReceipt({ status: 'rejected', error: 'STOPPED', text: '' }, stopped))
+  await dom.redraw(withReceipt({ status: 'rejected', error: 'STOPPED', isFailed: true, text: '' }, stopped))
   assert.ok(!buttons().includes(EN.serveCopyMessage))
   await dom.redraw(withReceipt({ status: 'acknowledged', reply: 'on it' }, { state: 'read', line: EN.statusRead('on it'), tone: 'done' }))
   assert.equal(receipt().textContent, EN.statusRead('on it'))
