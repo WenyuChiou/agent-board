@@ -757,10 +757,11 @@ test('one turn asking in the skill report and in the hooks\' turn block shows on
       assert.equal(cardsOf(buildView(parseProgress(droppedAgain), [], null, now, 0, {}, s, [], {}, again)).length, 1, `${name}: asked again after an older tick`)
 
       // The board first sees the hooks' question only after the skill report ticked it: the tick
-      // is still newer than the ask, so no card stays once the hooks drop the step.
-      let late = observeQuestions(emptyQuestions(), parseProgress(reported), null, [], now - 20_000, true, 'writer:0').ledger
-      late = observeQuestions(late, parseProgress(answered), null, [], now - 5_000, true, 'writer:1').ledger
-      assert.ok(late.records.some(record => record.isUnresolved && record.firstObserved > now - 30_000), `${name}: first seen after the tick`)
+      // is still newer than the ask, so no card stays while both blocks remain or once the hooks drop the step.
+      const lateReported = observeQuestions(emptyQuestions(), parseProgress(reported), null, [], now - 20_000, true, 'writer:0').ledger
+      assert.ok(lateReported.records.some(record => record.isUnresolved && record.firstObserved > now - 30_000), `${name}: first seen after the tick`)
+      assert.deepEqual(cardsOf(buildView(parseProgress(reported), [], null, now, 0, {}, s, [], {}, lateReported)).map(card => card.text), [], `${name}: hidden while both blocks stay`)
+      const late = observeQuestions(lateReported, parseProgress(answered), null, [], now - 5_000, true, 'writer:1').ledger
       assert.deepEqual(cardsOf(buildView(parseProgress(answered), [], null, now, 0, {}, s, [], {}, late)).map(card => card.text), [], `${name}: first seen after the tick`)
 
       // The skill report ticks the question and works on, newer than the hooks' block that still
@@ -1408,4 +1409,387 @@ test('sessionPushNote keeps handoff keys stable when the twin winner changes and
   assert.equal(otherCall.keys.filter(k => k.startsWith('handoff:')).length, 3)
   assert.ok(otherCall.note !== null)
   for (const key of otherCall.keys) assert.ok(!call1.keys.includes(key))
+})
+
+const createTwinArchiveFixture = async (agent, turnLine, { dirPath = '/work/board-sitting-2325', resume = 'resume-2325-r1' } = {}) => {
+  const { blockId } = await import('../hooks/inbox.ts')
+  const { cutOffSpans, shortId } = await import('../hooks/blocks.ts')
+  const { parseProgress } = await import('../hooks/parse.ts')
+  const { buildView } = await import('../hooks/view.ts')
+  const { serveModel } = await import('../hooks/serve.ts')
+  const { cutOffScopes, emptyQuestions, observeQuestions, resolveQuestion, withCaptures } = await import('../hooks/questions.ts')
+
+  const question = 'Blue or green?'
+  const s = STRINGS.en
+  const now = Date.parse('2026-11-24T16:10:00.000Z')
+  const at = ms => new Date(now - ms).toISOString()
+  const dirAttr = dirPath === null ? '' : ` dir=${encodeURIComponent(dirPath)}`
+  const dir = dirAttr
+  const group = { now, repoOf: () => null, versions: { board: '0.26.0', package: null }, unreadable: [] }
+  const isAsk = card => card.text === question || card.note === question
+  const cardsOf = view => [...view.waiting, ...(view.reminder ?? []), ...(view.older ?? [])].filter(isAsk)
+  const localSession = createHash('sha256').update(`${agent}:${resume}`).digest('hex')
+  const localId = shortId(localSession)
+  const turnId = blockId(agent, resume)
+  const doneLine = `- [x] ${agent === 'cursor' ? s.localAgentLifecycle : s.codexLifecycle}`
+  const workingLine = `- [ ] ${agent === 'cursor' ? s.localAgentLifecycleWorking : s.codexLifecycleWorking}`
+  const name = `${agent}, hooks line "${turnLine}"`
+
+  const skillBlock = (state, ms, stepLines) => [
+    `<!-- auto session=${localId} agent=${agent} source=codex-local owner=${localSession}${dirAttr} state=${state} updated=${at(ms)} resume=${resume} -->`,
+    '### Colour question',
+    ...stepLines,
+    `<!-- /auto session=${localId} -->`,
+  ]
+  const hooksBlock = (state, ms, stepLines) => [
+    `<!-- auto session=${turnId} agent=${agent} state=${state}${dirAttr} updated=${at(ms)} resume=${resume} source=turns -->`,
+    '### Turn',
+    ...stepLines,
+    `<!-- /auto session=${turnId} -->`,
+  ]
+  const board = blocks => ['# Progress', '', '## board-sitting-2325', ...blocks.flatMap(b => [...b, ''])].join('\n')
+  const gone = '# Progress\n\n## board-sitting-2325\n'
+
+  const archiveOpen = ledger => withCaptures(
+    ledger,
+    ledger.records.filter(record => record.isUnresolved).map(record => ({ version: 1, disposition: 'archived', record })),
+  )
+  const assertNoCard = (progressText, ledger, label, checkStoppedAsking = false) => {
+    const view = buildView(parseProgress(progressText), [], null, now, 0, {}, s, [], {}, ledger)
+    assert.deepEqual(cardsOf(view).map(card => card.text), [], `${name}: ${label} view cards`)
+    if (checkStoppedAsking) assert.equal(view.stoppedAsking ?? 0, 0, `${name}: ${label} stoppedAsking`)
+    const model = serveModel(view, [], s, new Set(), false, undefined, false, group)
+    assert.deepEqual(model.asks.filter(isAsk), [], `${name}: ${label} serveModel asks`)
+  }
+  const observe = (ledger, text, seenAt, writer = 'writer:1', frozen) =>
+    observeQuestions(ledger, parseProgress(text), null, [], seenAt, true, writer, undefined, [], [], frozen).ledger
+
+  return {
+    agent,
+    turnLine,
+    question,
+    s,
+    now,
+    at,
+    dir,
+    group,
+    isAsk,
+    cardsOf,
+    localSession,
+    localId,
+    turnId,
+    doneLine,
+    workingLine,
+    name,
+    skillBlock,
+    hooksBlock,
+    board,
+    gone,
+    archiveOpen,
+    assertNoCard,
+    observe,
+    parseProgress,
+    buildView,
+    cutOffSpans,
+    cutOffScopes,
+    emptyQuestions,
+    resolveQuestion,
+  }
+}
+
+test('an answered Codex or Cursor twin question seen open in both blocks stays gone after both blocks leave progress.md or archive, while a re-ask after an older tick keeps its card (#2325)', async () => {
+  for (const agent of ['codex', 'cursor']) {
+    for (const turnLine of ['Blue or green? — Blue or green?', 'Pick a colour — Blue or green?']) {
+      const f = await createTwinArchiveFixture(agent, turnLine)
+      const asking = f.board([
+        f.skillBlock('waiting', 50_000, [f.workingLine, `- [?] ${f.question}`]),
+        f.hooksBlock('waiting', 45_000, [`- [?] ${f.turnLine}`]),
+      ])
+      const reported = f.board([
+        f.skillBlock('done', 30_000, [`- [x] ${f.question}`, f.doneLine]),
+        f.hooksBlock('waiting', 45_000, [`- [?] ${f.turnLine}`]),
+      ])
+      const answered = f.board([
+        f.skillBlock('done', 30_000, [`- [x] ${f.question}`, f.doneLine]),
+        f.hooksBlock('done', 10_000, [`- [x] Turn complete`]),
+      ])
+
+      let after = f.observe(f.emptyQuestions(), asking, f.now - 50_000, 'writer:0')
+      after = f.observe(after, reported, f.now - 30_000, 'writer:1')
+      after = f.observe(after, answered, f.now - 5_000, 'writer:2')
+
+      // Row 1: unarchived removal of both twin blocks
+      const removed = f.observe(after, f.gone, f.now - 2_000, 'writer:3')
+      f.assertNoCard(f.gone, removed, 'after-order removed')
+
+      // Row 2: archive retention of remaining unresolved twin records
+      const archived = f.archiveOpen(after)
+      f.assertNoCard(f.gone, archived, 'after-order archived', true)
+
+      // Row 8 guard: re-ask after an older tick MUST keep its card when blocks leave
+      const reAskEarlyDone = f.board([
+        f.skillBlock('done', 60_000, [`- [x] ${f.question}`, f.doneLine]),
+        f.hooksBlock('waiting', 40_000, [`- [?] ${f.turnLine}`]),
+      ])
+      const reAskDropped = f.board([
+        f.skillBlock('done', 60_000, [`- [x] ${f.question}`, f.doneLine]),
+        f.hooksBlock('working', 10_000, [f.workingLine]),
+      ])
+      let reAskLate = f.observe(f.emptyQuestions(), reAskEarlyDone, f.now - 35_000, 'writer:4')
+      reAskLate = f.observe(reAskLate, reAskDropped, f.now - 8_000, 'writer:5')
+      const reAskLateGone = f.observe(reAskLate, f.gone, f.now - 2_000, 'writer:6')
+      const reAskLateView = f.buildView(f.parseProgress(f.gone), [], null, f.now, 0, {}, f.s, [], {}, reAskLateGone)
+      assert.equal(reAskLateView.waiting.filter(f.isAsk).length, 1, `${f.name}: re-ask after older tick keeps pending card`)
+      const reAskLateArchView = f.buildView(f.parseProgress(f.gone), [], null, f.now, 0, {}, f.s, [], {}, f.archiveOpen(reAskLate))
+      assert.equal(reAskLateArchView.older?.filter(c => f.isAsk(c) && c.canHide).length, 1, `${f.name}: archived re-ask after older tick keeps Older card`)
+
+      // Subcase B of Row 8: first asked & ticked at T1, then hooks re-asked at T2 > T1 and dropped at T3
+      const earlierAsking = f.board([
+        f.skillBlock('waiting', 70_000, [`- [?] ${f.question}`]),
+      ])
+      const earlierTicked = f.board([
+        f.skillBlock('done', 60_000, [`- [x] ${f.question}`, f.doneLine]),
+      ])
+      let reAskOpen = f.observe(f.emptyQuestions(), earlierAsking, f.now - 70_000, 'writer:7')
+      reAskOpen = f.observe(reAskOpen, earlierTicked, f.now - 55_000, 'writer:8')
+      reAskOpen = f.observe(reAskOpen, reAskEarlyDone, f.now - 35_000, 'writer:9')
+      reAskOpen = f.observe(reAskOpen, reAskDropped, f.now - 8_000, 'writer:10')
+      const reAskOpenGone = f.observe(reAskOpen, f.gone, f.now - 2_000, 'writer:11')
+      assert.equal(f.buildView(f.parseProgress(f.gone), [], null, f.now, 0, {}, f.s, [], {}, reAskOpenGone).waiting.filter(f.isAsk).length, 1, `${f.name}: re-ask after prior tick keeps pending card`)
+    }
+  }
+})
+
+test('an answered Codex or Cursor twin question first seen after the skill report ticked it stays gone after both blocks leave progress.md or archive, while another session keeps its card (#2325)', async () => {
+  for (const agent of ['codex', 'cursor']) {
+    for (const turnLine of ['Blue or green? — Blue or green?', 'Pick a colour — Blue or green?']) {
+      const f = await createTwinArchiveFixture(agent, turnLine)
+      const reported = f.board([
+        f.skillBlock('done', 30_000, [`- [x] ${f.question}`, f.doneLine]),
+        f.hooksBlock('waiting', 45_000, [`- [?] ${f.turnLine}`]),
+      ])
+      const answered = f.board([
+        f.skillBlock('done', 30_000, [`- [x] ${f.question}`, f.doneLine]),
+        f.hooksBlock('done', 10_000, [`- [x] Turn complete`]),
+      ])
+
+      let late = f.observe(f.emptyQuestions(), reported, f.now - 20_000, 'writer:0')
+      late = f.observe(late, answered, f.now - 5_000, 'writer:1')
+
+      // Row 3: unarchived removal
+      const removed = f.observe(late, f.gone, f.now - 2_000, 'writer:2')
+      f.assertNoCard(f.gone, removed, 'late-order removed')
+
+      // Row 4: archive retention
+      const archived = f.archiveOpen(late)
+      f.assertNoCard(f.gone, archived, 'late-order archived', true)
+
+      // Row 10 guard: non-twin ticks never close R1's unanswered hooks question
+      const otherAgent = agent === 'codex' ? 'cursor' : 'codex'
+      const makeTickVariant = (session, blockAgent, extraAttrs) => [
+        `<!-- auto session=${session} agent=${blockAgent} source=codex-local${extraAttrs} state=done updated=${f.at(30_000)} -->`,
+        '### Non-twin block',
+        `- [x] ${f.question}`,
+        `<!-- /auto session=${session} -->`,
+      ]
+      const variants = [
+        [
+          'other resume R2 already done',
+          [
+            `<!-- auto session=other222 agent=${agent} source=codex-local${f.dir} state=done updated=${f.at(30_000)} resume=resume-2325-r2 -->`,
+            '### Other session',
+            `- [x] ${f.question}`,
+            `<!-- /auto session=other222 -->`,
+          ],
+        ],
+        ['resume=null block', makeTickVariant('null3333', agent, f.dir)],
+        ['different dir block', makeTickVariant('dir44444', agent, ` dir=${encodeURIComponent('/work/other-2325')}`)],
+        ['other project dir=null', makeTickVariant('nodir555', agent, '')],
+        ['other agent block', makeTickVariant('ag666666', otherAgent, `${f.dir} resume=resume-2325-r1`)],
+      ]
+      for (const [label, tickBlock] of variants) {
+        const both = label === 'other project dir=null'
+          ? [
+            '# Progress',
+            '',
+            '## board-sitting-2325',
+            ...f.hooksBlock('working', 10_000, [f.workingLine]),
+            '',
+            '## other-project',
+            ...tickBlock,
+            '',
+          ].join('\n')
+          : f.board([f.hooksBlock('working', 10_000, [f.workingLine]), tickBlock])
+        const withR1Ask = f.board([f.hooksBlock('waiting', 50_000, [`- [?] ${f.turnLine}`])])
+        let guardLedger = f.observe(f.emptyQuestions(), withR1Ask, f.now - 50_000, 'writer:3')
+        guardLedger = f.observe(guardLedger, both, f.now - 10_000, 'writer:4')
+        assert.equal(f.buildView(f.parseProgress(both), [], null, f.now, 0, {}, f.s, [], {}, guardLedger).waiting.filter(f.isAsk).length, 1, `${f.name}: ${label} keeps card while blocks remain`)
+        const afterLeave = f.observe(guardLedger, f.gone, f.now - 2_000, 'writer:5')
+        assert.equal(f.buildView(f.parseProgress(f.gone), [], null, f.now, 0, {}, f.s, [], {}, afterLeave).waiting.filter(f.isAsk).length, 1, `${f.name}: ${label} keeps pending card after leaving`)
+        assert.equal(f.buildView(f.parseProgress(f.gone), [], null, f.now, 0, {}, f.s, [], {}, f.archiveOpen(guardLedger)).older?.filter(c => f.isAsk(c) && c.canHide).length, 1, `${f.name}: ${label} keeps Older card after archiving`)
+      }
+    }
+  }
+})
+
+test('an answered Codex or Cursor twin question shows no card when the hooks block leaves or archives first and none when the skill block leaves later (#2325)', async () => {
+  for (const agent of ['codex', 'cursor']) {
+    for (const turnLine of ['Blue or green? — Blue or green?', 'Pick a colour — Blue or green?']) {
+      const f = await createTwinArchiveFixture(agent, turnLine)
+      const asking = f.board([
+        f.skillBlock('waiting', 50_000, [`- [?] ${f.question}`]),
+        f.hooksBlock('waiting', 45_000, [`- [?] ${f.turnLine}`]),
+      ])
+      const reported = f.board([
+        f.skillBlock('done', 30_000, [`- [x] ${f.question}`, f.doneLine]),
+        f.hooksBlock('waiting', 45_000, [`- [?] ${f.turnLine}`]),
+      ])
+      const answered = f.board([
+        f.skillBlock('done', 30_000, [`- [x] ${f.question}`, f.doneLine]),
+        f.hooksBlock('done', 10_000, [`- [x] Turn complete`]),
+      ])
+      const skillOnly = f.board([f.skillBlock('done', 30_000, [`- [x] ${f.question}`, f.doneLine])])
+      const hooksOnly = f.board([f.hooksBlock('done', 10_000, [`- [x] Turn complete`])])
+
+      for (const order of ['after', 'late']) {
+        let baseLedger = order === 'after'
+          ? f.observe(f.emptyQuestions(), asking, f.now - 50_000, 'writer:0')
+          : f.emptyQuestions()
+        baseLedger = f.observe(baseLedger, reported, f.now - 20_000, 'writer:1')
+        baseLedger = f.observe(baseLedger, answered, f.now - 5_000, 'writer:2')
+
+        // Pass 1: hooks leaves first (unarchived and archived), skill stays; Pass 2: skill leaves
+        const pass1HooksGone = f.observe(baseLedger, skillOnly, f.now - 3_000, 'writer:3')
+        f.assertNoCard(skillOnly, pass1HooksGone, `${order} hooks leaves first pass 1`)
+        f.assertNoCard(skillOnly, f.archiveOpen(baseLedger), `${order} hooks archives first pass 1`)
+        const pass2Gone = f.observe(pass1HooksGone, f.gone, f.now - 1_000, 'writer:4')
+        f.assertNoCard(f.gone, pass2Gone, `${order} skill leaves later pass 2`)
+        f.assertNoCard(f.gone, f.archiveOpen(pass1HooksGone), `${order} skill leaves later archived`)
+
+        // Symmetrical: skill leaves first, hooks leaves later
+        const pass1SkillGone = f.observe(baseLedger, hooksOnly, f.now - 3_000, 'writer:5')
+        f.assertNoCard(hooksOnly, pass1SkillGone, `${order} skill leaves first pass 1`)
+        const pass2SymGone = f.observe(pass1SkillGone, f.gone, f.now - 1_000, 'writer:6')
+        f.assertNoCard(f.gone, pass2SymGone, `${order} hooks leaves later pass 2`)
+      }
+    }
+  }
+})
+
+test('a Codex or Cursor twin question whose skill block ticked while the hooks block still asked stays open while asked or frozen and leaves when both blocks leave progress.md together (#2325)', async () => {
+  for (const agent of ['codex', 'cursor']) {
+    for (const turnLine of ['Blue or green? — Blue or green?', 'Pick a colour — Blue or green?']) {
+      const f = await createTwinArchiveFixture(agent, turnLine)
+      const asking = f.board([
+        f.skillBlock('waiting', 50_000, [`- [?] ${f.question}`]),
+        f.hooksBlock('waiting', 45_000, [`- [?] ${f.turnLine}`]),
+      ])
+      const reportedAsking = f.board([
+        f.skillBlock('done', 30_000, [`- [x] ${f.question}`, f.doneLine]),
+        f.hooksBlock('waiting', 45_000, [`- [?] ${f.turnLine}`]),
+      ])
+
+      // Row 6: skill ticks while hooks still asked, then both leave together before answered is observed
+      let reportedLedger = f.observe(f.emptyQuestions(), asking, f.now - 50_000, 'writer:0')
+      reportedLedger = f.observe(reportedLedger, reportedAsking, f.now - 20_000, 'writer:1')
+      const bothGoneAtOnce = f.observe(reportedLedger, f.gone, f.now - 5_000, 'writer:2')
+      f.assertNoCard(f.gone, bothGoneAtOnce, 'both leave together after tick')
+      f.assertNoCard(f.gone, f.archiveOpen(reportedLedger), 'both archive together after tick')
+
+      // Row 9a: active working skill tick while hooks still asks keeps card open
+      const workingAndAsking = f.board([
+        f.skillBlock('working', 30_000, [`- [x] ${f.question}`, f.workingLine]),
+        f.hooksBlock('waiting', 45_000, [`- [?] ${f.turnLine}`]),
+      ])
+      let activeLedger = f.observe(f.emptyQuestions(), asking, f.now - 50_000, 'writer:3')
+      activeLedger = f.observe(activeLedger, workingAndAsking, f.now - 20_000, 'writer:4')
+      assert.equal(f.buildView(f.parseProgress(workingAndAsking), [], null, f.now, 0, {}, f.s, [], {}, activeLedger).waiting.filter(f.isAsk).length, 1, `${f.name}: working skill tick keeps active ask open`)
+
+      // Row 9b: #2102 old tick + newer hooks re-ask + unrelated working skill rewrite keeps card open
+      const oldTickAndReAsk = f.board([
+        f.skillBlock('working', 10_000, [f.workingLine]),
+        f.hooksBlock('waiting', 40_000, [`- [?] ${f.turnLine}`]),
+      ])
+      let ledger2102 = f.observe(f.emptyQuestions(), f.board([
+        f.skillBlock('done', 60_000, [`- [x] ${f.question}`, f.doneLine]),
+        f.hooksBlock('waiting', 40_000, [`- [?] ${f.turnLine}`]),
+      ]), f.now - 35_000, 'writer:5')
+      ledger2102 = f.observe(ledger2102, oldTickAndReAsk, f.now - 10_000, 'writer:6')
+      assert.equal(f.buildView(f.parseProgress(oldTickAndReAsk), [], null, f.now, 0, {}, f.s, [], {}, ledger2102).waiting.filter(f.isAsk).length, 1, `${f.name}: #2102 re-ask stays open`)
+
+      // Row 9c: cut-off hooks block (frozen scope) keeps unresolved record and card open
+      for (const withSkillPresent of [true, false]) {
+        const hooksCut = [
+          `<!-- auto session=${f.turnId} agent=${agent} state=waiting${f.dir} updated=${f.at(45_000)} resume=resume-2325-r1 source=turns -->`,
+          '### Turn',
+          `- [?] ${f.turnLine}`,
+        ]
+        const cutBoard = withSkillPresent
+          ? ['# Progress', '', '## board-sitting-2325', ...f.skillBlock('working', 60_000, [f.workingLine]), '', ...hooksCut, ''].join('\n')
+          : ['# Progress', '', '## board-sitting-2325', ...hooksCut, ''].join('\n')
+        const cutProjects = f.parseProgress(cutBoard)
+        const frozen = f.cutOffScopes(cutProjects, f.cutOffSpans(cutBoard, true))
+        assert.equal(frozen.size, 1, `${f.name}: hooks scope frozen (withSkill=${withSkillPresent})`)
+        const frozenLedger = f.observe(reportedLedger, cutBoard, f.now - 5_000, 'writer:7', frozen)
+        assert.ok(frozenLedger.records.some(r => r.isUnresolved && r.source?.session === f.turnId), `${f.name}: frozen hooks record stays unresolved (withSkill=${withSkillPresent})`)
+        const frozenView = f.buildView(cutProjects, [], null, f.now, 0, {}, f.s, [], {}, frozenLedger, undefined, [], frozen)
+        assert.equal(f.cardsOf(frozenView).length, 1, `${f.name}: frozen hooks card stays visible (withSkill=${withSkillPresent})`)
+      }
+
+      // Guard: changing [?] to unchecked [ ] (todo, not [x]) in skill block alongside an
+      // unrelated [x] Read files step does not close hooks twin (with or without dir)
+      for (const todoDir of [null, '/work/board-sitting-2325']) {
+        const tf = await createTwinArchiveFixture(agent, turnLine, { dirPath: todoDir })
+        const todoAsking = tf.board([
+          tf.skillBlock('waiting', 50_000, [`- [x] Read files`, `- [?] ${tf.question}`]),
+          tf.hooksBlock('waiting', 45_000, [`- [?] ${tf.turnLine}`]),
+        ])
+        const skillTodo = tf.board([
+          tf.skillBlock('working', 30_000, [`- [x] Read files`, `- [ ] ${tf.question}`]),
+          tf.hooksBlock('working', 20_000, [tf.workingLine]),
+        ])
+        let todoLedger = tf.observe(tf.emptyQuestions(), todoAsking, tf.now - 50_000, 'writer:8')
+        todoLedger = tf.observe(todoLedger, skillTodo, tf.now - 20_000, 'writer:9')
+        assert.equal(tf.buildView(tf.parseProgress(skillTodo), [], null, tf.now, 0, {}, tf.s, [], {}, todoLedger).waiting.filter(tf.isAsk).length, 1, `${tf.name}: unchecked [ ] + [x] Read files keeps card while blocks remain (dir=${todoDir ?? 'none'})`)
+        const todoGone = tf.observe(todoLedger, tf.gone, tf.now - 5_000, 'writer:10')
+        assert.equal(tf.buildView(tf.parseProgress(tf.gone), [], null, tf.now, 0, {}, tf.s, [], {}, todoGone).waiting.filter(tf.isAsk).length, 1, `${tf.name}: unchecked [ ] + [x] Read files keeps pending card after leaving (dir=${todoDir ?? 'none'})`)
+        assert.equal(tf.buildView(tf.parseProgress(tf.gone), [], null, tf.now, 0, {}, tf.s, [], {}, tf.archiveOpen(todoLedger)).older?.filter(c => tf.isAsk(c) && c.canHide).length, 1, `${tf.name}: unchecked [ ] + [x] Read files keeps Older card after archiving (dir=${todoDir ?? 'none'})`)
+      }
+    }
+  }
+})
+
+test('a Codex or Cursor twin question resolved on the board stays gone after both blocks leave progress.md even without dir (#2325)', async () => {
+  for (const agent of ['codex', 'cursor']) {
+    for (const turnLine of ['Blue or green? — Blue or green?', 'Pick a colour — Blue or green?']) {
+      for (const dirPath of [null, '/work/board-sitting-2325']) {
+        for (const resolvedCopy of ['hooks', 'skill']) {
+          const f = await createTwinArchiveFixture(agent, turnLine, { dirPath })
+          const asking = f.board([
+            f.skillBlock('waiting', 50_000, [`- [?] ${f.question}`]),
+            f.hooksBlock('waiting', 45_000, [`- [?] ${f.turnLine}`]),
+          ])
+          const closedBoth = f.board([
+            f.skillBlock('done', 10_000, [f.doneLine]),
+            f.hooksBlock('done', 10_000, [`- [x] Turn complete`]),
+          ])
+
+          const openLedger = f.observe(f.emptyQuestions(), asking, f.now - 50_000, 'writer:0')
+          const targetSession = resolvedCopy === 'hooks' ? f.turnId : f.localId
+          const target = openLedger.records.find(r => r.isUnresolved && r.source?.session === targetSession)
+          assert.ok(target, `${f.name}: found ${resolvedCopy} record`)
+          const resolvedLedger = f.resolveQuestion(openLedger, target.id, f.now - 30_000)
+          const droppedBoth = f.observe(resolvedLedger, closedBoth, f.now - 10_000, 'writer:1')
+
+          // Unarchived settled removal after both blocks drop & leave
+          const removed = f.observe(droppedBoth, f.gone, f.now - 2_000, 'writer:2')
+          f.assertNoCard(f.gone, removed, `resolved-${resolvedCopy}-dir-${dirPath ?? 'none'} removed`)
+
+          // Archive retention on open sibling record before gone
+          const archived = f.archiveOpen(droppedBoth)
+          f.assertNoCard(f.gone, archived, `resolved-${resolvedCopy}-dir-${dirPath ?? 'none'} archived`, true)
+        }
+      }
+    }
+  }
 })
