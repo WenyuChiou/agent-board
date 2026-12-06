@@ -69,7 +69,7 @@ const { ZH_TW } = await import('../hooks/i18n.ts')
 const { ZH_CN } = await import('../hooks/strings-zh-cn.ts')
 const { computerName, isPrivateDacl, localAliases, privateFolder, runningAccount, whoamiAccount } = await import('../scripts/private-folder.ts')
 
-const nonceOf = prompt => prompt.match(/Start your reply with the line ACK ([0-9a-f]{6}), then carry on/)[1]
+const nonceOf = prompt => prompt.match(/(?:Start your reply with the line|Reply first with this line alone:) ACK ([0-9a-f]{6})/)[1]
 
 test('repeated page messaging snapshots check the store without starting Windows ACL commands', t => {
   const dir = mkdtempSync(join(tmpdir(), 'message-snapshot-acl-'))
@@ -3262,6 +3262,8 @@ test('a sender that omits hops gets them from the hub, and a third hop is refuse
   assert.equal((await send('hop2', b, a)).body.hops, 2)
   const claimed = (await poll(b)).body.messages[0]
   assert.match(claimed.prompt, /another agent's session \(codex\), not from the person/)
+  assert.match(claimed.prompt, /Reply first with this line alone: ACK [0-9a-f]{6}/)
+  assert.ok(!claimed.prompt.includes('Act on it as you would a reply typed here'))
   assert.equal((await send('hop3', c, b)).body.error, 'HOP_LIMIT')
   assert.equal((await board.call('/api/messages/send', { ...input, id: 'forged', target: c.id, hops: 1 })).body.error, 'UNKNOWN_FIELD')
 }))

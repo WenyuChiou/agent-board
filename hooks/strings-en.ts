@@ -37,6 +37,7 @@ export const EN: Strings = {
   messagesDeliveryWarning: 'It gives no permission this session does not already have: it cannot approve a tool prompt, grant hook trust, merge, or change settings.',
   messagesDeliveryRepeat: 'Sent again: the board did not hear that this message arrived. If this ACK code is already in this conversation, reply with the ACK line only and do not act on it twice.',
   messagesDeliveryAck: (nonce: string): string => `Start your reply with the line ACK ${nonce}, then carry on: the text between the markers is what was answered or asked on the board. Act on it as you would a reply typed here, along with anything typed in this turn.`,
+  messagesDeliveryAckAgent: (nonce: string): string => `Reply first with this line alone: ACK ${nonce}`,
   messagesDeliveryAnswered: (nonce: string): string => `If you have already answered message ${nonce}, reply only ACK ${nonce} and do nothing else.`,
   mcpToolStatus: 'Read the whole board as one JSON document: what needs the person, and what is working, waiting and done. Changes nothing.',
   mcpToolInbox: 'Take the next message waiting for this session, if any. A message is handed over once and never again. Without a lease the next one comes on the next call; with a lease it waits until this one is acknowledged.',
