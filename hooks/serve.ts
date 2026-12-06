@@ -2075,6 +2075,11 @@ const PAGE_SCRIPT = String.raw`
     resetTidy(false);
     note.textContent = '';
     note.className = '';
+    if (lockRepair.refusal) {
+      lockRepair.refusal = '';
+      if (!lockRepair.feedback) lockRepair.note = '';
+      paintLockRepair();
+    }
     lostResults.forEach(function (card) { card.remove(); });
     lostResults = [];
     Object.keys(results).forEach(function (key) {
@@ -2355,6 +2360,7 @@ const PAGE_SCRIPT = String.raw`
       if (data.isSharedLockBlocked) {
         clearResultSlot(key);
         lockRepair.note = data.note || '';
+        lockRepair.refusal = lockRepair.note;
         paintLockRepair();
       } else say(data.note || w(data.ok ? 'pressDone' : 'pressFailed'), data.ok ? 'done' : 'alert', key, undefined, type === 'send' && !data.ok, data.ok && type === 'hide' && unhideKey ? unhideKey : undefined, offerUndo ? key : undefined, offerUndo ? data.undoToken : undefined);
       busyOff(go, data.ok);
@@ -5029,15 +5035,26 @@ const PAGE_SCRIPT = String.raw`
     if (drawn.length) setTimeout(function () { confirmDrawn(drawn); }, 0);
     return wrap;
   }
-  var lockRepair = { note: '', isPending: false, button: null, feedback: null };
+  var lockRepair = { note: '', refusal: '', isPending: false, button: null, feedback: null };
+  var lockRefusal = el('div', 'press-result alert gone');
+  lockRefusal.setAttribute('role', 'status');
+  // Beside the board, not in it: a press refused while no banner is drawn shows its note even when the next read is
+  // unchanged and nothing is redrawn, and the hidden note is never the board's first child.
+  board.insertAdjacentElement('beforebegin', lockRefusal);
   function paintLockRepair() {
-    if (lockRepair.feedback) lockRepair.feedback.textContent = lockRepair.note;
+    if (lockRepair.feedback) lockRepair.feedback.textContent = lockRepair.note || lockRepair.refusal;
     if (lockRepair.button) lockRepair.button.disabled = lockRepair.isPending || isUnreachable;
+    // A healthy read can remove the banner while the refused press still needs its answer.
+    var refusal = lockRepair.feedback ? '' : lockRepair.refusal;
+    if (lockRefusal.textContent !== refusal) {
+      lockRefusal.textContent = refusal;
+      toggleClass(lockRefusal, 'gone', !refusal);
+    }
   }
   function sharedLockBanner(isBlocked, canRepair) {
     lockRepair.button = null;
     lockRepair.feedback = null;
-    if (!isBlocked) { lockRepair.note = ''; return null; }
+    if (!isBlocked) { lockRepair.note = ''; paintLockRepair(); return null; }
     var banner = add(el('div', 'notices'), el('p', 't-alert', w('sharedLockBanner')));
     lockRepair.feedback = el('p', 't-alert');
     lockRepair.feedback.setAttribute('role', 'status');
@@ -5046,6 +5063,7 @@ const PAGE_SCRIPT = String.raw`
         if (lockRepair.isPending) return;
         lockRepair.isPending = true;
         lockRepair.note = '';
+        lockRepair.refusal = '';
         paintLockRepair();
         call('/api/repair-lock', {}, undefined, false, true).then(function (data) {
           lockRepair.note = data.note || w('sharedLockRepairFailed');
