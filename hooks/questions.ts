@@ -433,6 +433,7 @@ export const parseQuestions = (text: string, isMissing = false): QuestionLedger 
       if (row.isUnresolved !== undefined && typeof row.isUnresolved !== 'boolean') return null
       if (row.resolvedAt !== undefined && (!Number.isFinite(row.resolvedAt) || row.resolvedAt < 0)) return null
       if (row.isArchived !== undefined && typeof row.isArchived !== 'boolean') return null
+      if (row.isDone !== undefined && typeof row.isDone !== 'boolean') return null
       if (row.producerRevisions !== undefined && (!Array.isArray(row.producerRevisions) || row.producerRevisions.some(revision => typeof revision !== 'string' || !/^[a-f0-9]{64}$/.test(revision)))) return null
       if (row.producerSources !== undefined && (!Array.isArray(row.producerSources) || row.producerSources.some(source => typeof source !== 'string'))) return null
       if (row.options !== undefined && (!Array.isArray(row.options) || row.options.some(option => typeof option !== 'string'))) return null
@@ -519,6 +520,7 @@ export const withCaptures = (ledger: QuestionLedger, captures: readonly Question
     if (capture.disposition === 'archived') record.isArchived = true
     if (capture.disposition === 'resolved') {
       if (capture.record.resolvedAt !== undefined) record.resolvedAt = capture.record.resolvedAt
+      if (capture.record.isDone !== undefined) record.isDone = capture.record.isDone
       record.isUnresolved = false
       record.isWaiting = false
       record.isPresent = false
@@ -726,7 +728,7 @@ export const questionStatsKey = (
   return files.some(([, , mtimeMs]) => now - mtimeMs < freshMs) ? null : files
 }
 
-type Observation = { scope: string; session: string; index: number | string; text: string; words: string; isWaiting: boolean; producer: string; producerRevisions?: string[]; producerSources?: string[]; source: QuestionSource }
+type Observation = { scope: string; session: string; index: number | string; text: string; words: string; isWaiting: boolean; isDone?: boolean; producer: string; producerRevisions?: string[]; producerSources?: string[]; source: QuestionSource }
 
 const ownObservations = (mine: ProgressMirror, scopeOf: QuestionScopeOf = questionScope): Observation[] => {
   if (mine.isRun === true) return []
@@ -775,7 +777,7 @@ const observations = (projects: readonly ProgressProject[], mine: ProgressMirror
       // are worked out once per task rather than once per step (#371).
       const context = task.notes.find(note => /^(?:背景|Context|Background)\s*[:：]/i.test(note))?.replace(/^(?:背景|Context|Background)\s*[:：]\s*/i, '') ?? (task.auto === null ? task.notes.join('\n') : '')
       const data = sourceData(task)
-      task.steps.forEach((step, index) => rows.push({ scope, session: task.auto?.session ?? '', index, text: step.text, words: questionWords(step.text), isWaiting: step.status === 'waiting', producer: step.questionToken ?? '', source: { kind: task.auto === null ? 'manual' : 'block', project: project.name, task: task.title, context, text: step.text, agent: task.auto?.agent ?? '', session: task.auto?.session ?? '', data } }))
+      task.steps.forEach((step, index) => rows.push({ scope, session: task.auto?.session ?? '', index, text: step.text, words: questionWords(step.text), isWaiting: step.status === 'waiting', isDone: step.status === 'done', producer: step.questionToken ?? '', source: { kind: task.auto === null ? 'manual' : 'block', project: project.name, task: task.title, context, text: step.text, agent: task.auto?.agent ?? '', session: task.auto?.session ?? '', data } }))
     }
   }
   if (mine !== null) rows.push(...ownObservations(mine, scopeOf))
@@ -1002,6 +1004,8 @@ export const observeQuestions = (
       if (record === undefined) return
       record.isWaiting = row.isWaiting
       record.isUnresolved = row.isWaiting
+      if (!row.isWaiting && row.isDone !== undefined) record.isDone = row.isDone
+      else delete record.isDone
       if (row.producerRevisions !== undefined) record.producerRevisions = [...new Set([...(record.producerRevisions ?? []), ...row.producerRevisions])]
       if (row.producerSources !== undefined) record.producerSources = [...new Set([...(record.producerSources ?? []), ...row.producerSources])]
       // The checked list stays with this incarnation when its block gives way to the matching inbox turn (#1630).
@@ -1126,7 +1130,8 @@ export const observeQuestions = (
     if (other.resolvedAt !== undefined && Number.isFinite(other.resolvedAt)) {
       at = other.resolvedAt
     } else {
-      if (!otherSnap.steps.includes('done') || nextByRank.has(rank) || openScopeWords.has(partsKey2(other.scope, other.words)) || otherAuto.updated === null || !Number.isFinite(otherAuto.updated)) return
+      const stepDone = other.isDone ?? (otherSnap.steps.length > 0 && otherSnap.steps.every(status => status === 'done'))
+      if (!stepDone || nextByRank.has(rank) || openScopeWords.has(partsKey2(other.scope, other.words)) || otherAuto.updated === null || !Number.isFinite(otherAuto.updated)) return
       at = otherAuto.updated
     }
     noteTwinAnswer(otherAuto.agent, otherAuto.resume, otherAuto.session, recordWords(other), at)

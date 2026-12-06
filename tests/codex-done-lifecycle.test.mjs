@@ -1736,15 +1736,25 @@ test('a Codex or Cursor twin question whose skill block ticked while the hooks b
         assert.equal(f.cardsOf(frozenView).length, 1, `${f.name}: frozen hooks card stays visible (withSkill=${withSkillPresent})`)
       }
 
-      // Guard: changing [?] to unchecked [ ] (todo, not [x]) in skill block does not close hooks twin
-      const skillTodo = f.board([
-        f.skillBlock('working', 30_000, [`- [ ] ${f.question}`]),
-        f.hooksBlock('working', 20_000, [f.workingLine]),
-      ])
-      let todoLedger = f.observe(f.emptyQuestions(), asking, f.now - 50_000, 'writer:8')
-      todoLedger = f.observe(todoLedger, skillTodo, f.now - 20_000, 'writer:9')
-      const todoGone = f.observe(todoLedger, f.gone, f.now - 5_000, 'writer:10')
-      assert.equal(f.buildView(f.parseProgress(f.gone), [], null, f.now, 0, {}, f.s, [], {}, todoGone).waiting.filter(f.isAsk).length, 1, `${f.name}: unchecked [ ] in skill block does not close dropped hooks twin`)
+      // Guard: changing [?] to unchecked [ ] (todo, not [x]) in skill block alongside an
+      // unrelated [x] Read files step does not close hooks twin (with or without dir)
+      for (const todoDir of [null, '/work/board-sitting-2325']) {
+        const tf = await createTwinArchiveFixture(agent, turnLine, { dirPath: todoDir })
+        const todoAsking = tf.board([
+          tf.skillBlock('waiting', 50_000, [`- [x] Read files`, `- [?] ${tf.question}`]),
+          tf.hooksBlock('waiting', 45_000, [`- [?] ${tf.turnLine}`]),
+        ])
+        const skillTodo = tf.board([
+          tf.skillBlock('working', 30_000, [`- [x] Read files`, `- [ ] ${tf.question}`]),
+          tf.hooksBlock('working', 20_000, [tf.workingLine]),
+        ])
+        let todoLedger = tf.observe(tf.emptyQuestions(), todoAsking, tf.now - 50_000, 'writer:8')
+        todoLedger = tf.observe(todoLedger, skillTodo, tf.now - 20_000, 'writer:9')
+        assert.equal(tf.buildView(tf.parseProgress(skillTodo), [], null, tf.now, 0, {}, tf.s, [], {}, todoLedger).waiting.filter(tf.isAsk).length, 1, `${tf.name}: unchecked [ ] + [x] Read files keeps card while blocks remain (dir=${todoDir ?? 'none'})`)
+        const todoGone = tf.observe(todoLedger, tf.gone, tf.now - 5_000, 'writer:10')
+        assert.equal(tf.buildView(tf.parseProgress(tf.gone), [], null, tf.now, 0, {}, tf.s, [], {}, todoGone).waiting.filter(tf.isAsk).length, 1, `${tf.name}: unchecked [ ] + [x] Read files keeps pending card after leaving (dir=${todoDir ?? 'none'})`)
+        assert.equal(tf.buildView(tf.parseProgress(tf.gone), [], null, tf.now, 0, {}, tf.s, [], {}, tf.archiveOpen(todoLedger)).older?.filter(c => tf.isAsk(c) && c.canHide).length, 1, `${tf.name}: unchecked [ ] + [x] Read files keeps Older card after archiving (dir=${todoDir ?? 'none'})`)
+      }
     }
   }
 })
