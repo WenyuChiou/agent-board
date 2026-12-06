@@ -1242,6 +1242,175 @@ test('folded twin handoffs, takeArchivable staleMs, and collectFinished foldOpti
   assert.equal(collectFinished(finishedBoard, [], [], 7, now, undefined, '', false, { gone: new Set([blockKey({ agent: 'codex', session: turnId, resume, agentPid: 43210, agentStarted: 1700000 })]) }).length, 1)
 })
 
+test('sessionPushNote keeps handoff keys stable when the twin winner changes and honours legacy block-id keys (#2307)', async () => {
+  const { parseProgress } = await import('../hooks/parse.ts')
+  const { sessionPushNote } = await import('../hooks/others.ts')
+
+  const s = STRINGS.en
+  const resume = '019a2307-1111-4222-8333-111111111111'
+  const resumeOther = '019a2307-2222-4222-8333-222222222222'
+  const now = Date.now()
+  const tOld = new Date(now - 120_000).toISOString()
+  const tMid = new Date(now - 60_000).toISOString()
+  const tNew = new Date(now - 10_000).toISOString()
+  const own = { sessionId: 'rev23070', agent: 'reviewer', title: 'Review PR', steps: ['- [?] Waiting for Codex'] }
+
+  const skillBlock = [
+    `<!-- auto session=aaaa1111 agent=codex source=codex-local owner=${'a'.repeat(64)} state=done updated=${tMid} resume=${resume} -->`,
+    '### Skill task',
+    '- [x] Done step - Handed to reviewer',
+    '- [>] Ping @reviewer for smoke check',
+    '> Handoff: @reviewer — finish rollout',
+    '<!-- /auto session=aaaa1111 -->',
+  ].join('\n')
+  const hookWaiting = [
+    `<!-- auto session=bbbb2222 agent=codex source=turns state=waiting updated=${tOld} resume=${resume} -->`,
+    '### Hook turn',
+    '- [?] Need another check',
+    '- [x] Done step - Handed to reviewer',
+    '- [>] Ping @reviewer for smoke check',
+    '> Handoff: @reviewer — finish rollout',
+    '<!-- /auto session=bbbb2222 -->',
+  ].join('\n')
+  const hookWorking = [
+    `<!-- auto session=bbbb2222 agent=codex source=turns state=working updated=${tNew} resume=${resume} -->`,
+    '### Hook turn',
+    `- [ ] ${s.codexLifecycleWorking}`,
+    '- [x] Done step - Handed to reviewer',
+    '- [>] Ping @reviewer for smoke check',
+    '> Handoff: @reviewer — finish rollout',
+    '<!-- /auto session=bbbb2222 -->',
+  ].join('\n')
+
+  // 1. Call 1 (skill winner aaaa1111) -> Call 2 (hook winner bbbb2222) -> Call 3 (skill block removed).
+  const call1 = sessionPushNote(parseProgress(`# Progress\n\n## Demo\n${skillBlock}\n\n${hookWaiting}\n`), ['Demo'], own, new Set(), now, s)
+  const handoffKeys = call1.keys.filter(k => k.startsWith('handoff:'))
+  assert.equal(handoffKeys.length, 3)
+
+  const flippedProjects = parseProgress(`# Progress\n\n## Demo\n${skillBlock}\n\n${hookWorking}\n`)
+  const call2 = sessionPushNote(flippedProjects, ['Demo'], own, new Set(call1.keys), now, s)
+  assert.deepEqual(call2, { note: null, keys: [] })
+
+  const archivedProjects = parseProgress(`# Progress\n\n## Demo\n${hookWorking}\n`)
+  const call3 = sessionPushNote(archivedProjects, ['Demo'], own, new Set(call1.keys), now, s)
+  assert.deepEqual(call3, { note: null, keys: [] })
+
+  // 2. Legacy block-id keys saved under the earlier twin block (aaaa1111) suppress the newer winner (bbbb2222),
+  //    migrate to conversation-scoped keys without emitting a note, and stay suppressed after aaaa1111 is archived.
+  const legacyKeys = [
+    '@reviewer — finish rollout',
+    'Done step - Handed to reviewer',
+    'Ping @reviewer for smoke check',
+  ].map(text => `handoff:aaaa1111:${createHash('sha256').update(text).digest('hex').slice(0, 16)}`)
+  const migrated = sessionPushNote(flippedProjects, ['Demo'], own, new Set(legacyKeys), now, s)
+  assert.equal(migrated.note, null)
+  assert.deepEqual(migrated.keys, handoffKeys)
+  assert.deepEqual(sessionPushNote(archivedProjects, ['Demo'], own, new Set([...legacyKeys, ...migrated.keys]), now, s), { note: null, keys: [] })
+
+  // 2b. deliverTurnEvent persists migrated conversation keys when pushResult.note is null so archiving aaaa1111 stays silent.
+  const { deliverTurnEvent } = await import('../scripts/hook-delivery.ts')
+  const { sha256 } = await import('../hooks/sha256.ts')
+  const sandbox = mkdtempSync(join(tmpdir(), 'ab-2307-delivery-'))
+  try {
+    const geminiSession = '019a2307-9999-4222-8333-999999999999'
+    const owner = sha256(`gemini:${geminiSession}`)
+    const recordFile = join(sandbox, 'sessions', `${owner}.json`)
+    const progress = join(sandbox, 'progress.md')
+    const geminiTexts = ['@gemini — finish rollout', 'Done step - Handed to gemini', 'Ping @gemini for smoke check']
+    const geminiLegacyKeys = geminiTexts.map(text => `handoff:aaaa1111:${sha256(text).slice(0, 16)}`)
+    const expectedConvKeys = geminiTexts.map(text => `handoff:conv:${sha256(`codex\u0000${resume}`).slice(0, 16)}:${sha256(text).slice(0, 16)}`)
+    const files = new Map([
+      [progress, `# Progress\n\n## Demo\n${skillBlock.replaceAll('reviewer', 'gemini')}\n\n${hookWorking.replaceAll('reviewer', 'gemini')}\n`],
+      [recordFile, `${JSON.stringify({ pushed: geminiLegacyKeys }, null, 2)}\n`],
+    ])
+    const turnArgs = () => ({
+      mode: '--codex-event', agent: 'gemini', event: 'BeforeAgent', session: geminiSession,
+      report: { project: 'Demo', title: 'Review PR', steps: ['- [?] Waiting for Codex'] },
+      raw: {}, folder: sandbox, base: null, progress, home: sandbox, root: sandbox, hookDeadline: Date.now() + 5000,
+      s, hash: text => sha256(text), readLocal: file => files.get(file) ?? null,
+      atomic: (file, text) => { files.set(file, text) }, checkDeadline: () => {}, hereNames: () => ['Demo'],
+    })
+    assert.equal(await deliverTurnEvent(turnArgs()), false)
+    const persisted = JSON.parse(files.get(recordFile) ?? '{}').pushed ?? []
+    for (const old of geminiLegacyKeys) assert.ok(!persisted.includes(old), `expected replaced legacy key ${old} removed`)
+    for (const key of expectedConvKeys) assert.ok(persisted.includes(key), `expected migrated key ${key}`)
+    files.set(progress, `# Progress\n\n## Demo\n${hookWorking.replaceAll('reviewer', 'gemini')}\n`)
+    assert.equal(await deliverTurnEvent(turnArgs()), false)
+    assert.deepEqual(JSON.parse(files.get(recordFile) ?? '{}').pushed, persisted)
+
+    // 2c. Full 64-entry pushed history replaces legacy keys in place without evicting an older question key.
+    const askText = '@gemini — approve merge?'
+    const questionKey = `ask:qqqq0000:${sha256(askText).slice(0, 16)}`
+    const askBlock = [
+      `<!-- auto session=qqqq0000 agent=codex source=codex-local state=waiting updated=${tNew} -->`,
+      '### Open ask',
+      `- [?] ${askText}`,
+      '<!-- /auto session=qqqq0000 -->',
+    ].join('\n')
+    const manySteps = Array.from({ length: 63 }, (_, i) => `- [>] Ping @gemini item ${i}`).join('\n')
+    const fullLegacyKeys = Array.from({ length: 63 }, (_, i) => `handoff:aaaa1111:${sha256(`Ping @gemini item ${i}`).slice(0, 16)}`)
+    const fullConvKeys = Array.from({ length: 63 }, (_, i) => `handoff:conv:${sha256(`codex\u0000${resume}`).slice(0, 16)}:${sha256(`Ping @gemini item ${i}`).slice(0, 16)}`)
+    const skillFull = [
+      `<!-- auto session=aaaa1111 agent=codex source=codex-local owner=${'a'.repeat(64)} state=done updated=${tMid} resume=${resume} -->`,
+      '### Skill full',
+      manySteps,
+      '<!-- /auto session=aaaa1111 -->',
+    ].join('\n')
+    const hookFull = [
+      `<!-- auto session=bbbb2222 agent=codex source=turns state=working updated=${tNew} resume=${resume} -->`,
+      '### Hook full',
+      `- [ ] ${s.codexLifecycleWorking}`,
+      manySteps,
+      '<!-- /auto session=bbbb2222 -->',
+    ].join('\n')
+    files.set(progress, `# Progress\n\n## Demo\n${askBlock}\n\n${skillFull}\n\n${hookFull}\n`)
+    files.set(recordFile, `${JSON.stringify({ pushed: [questionKey, ...fullLegacyKeys] }, null, 2)}\n`)
+    assert.equal(await deliverTurnEvent(turnArgs()), false)
+    const migratedFull = JSON.parse(files.get(recordFile) ?? '{}').pushed ?? []
+    assert.equal(migratedFull.length, 64)
+    assert.equal(migratedFull[0], questionKey)
+    for (const old of fullLegacyKeys) assert.ok(!migratedFull.includes(old), `expected full-history legacy key ${old} replaced`)
+    for (const key of fullConvKeys) assert.ok(migratedFull.includes(key), `expected full-history conv key ${key}`)
+    files.set(progress, `# Progress\n\n## Demo\n${askBlock}\n\n${hookFull}\n`)
+    assert.equal(await deliverTurnEvent(turnArgs()), false)
+    assert.deepEqual(JSON.parse(files.get(recordFile) ?? '{}').pushed, migratedFull)
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true })
+  }
+
+  // 3. Block without resume falls back to auto.session and still deduplicates on Call 2.
+  const noResumeBoard = parseProgress([
+    '# Progress',
+    '',
+    '## Demo',
+    `<!-- auto session=cccc3333 agent=codex state=working updated=${tNew} -->`,
+    '### No resume task',
+    '> Handoff: @reviewer — check legacy block',
+    '<!-- /auto session=cccc3333 -->',
+  ].join('\n'))
+  const noRes1 = sessionPushNote(noResumeBoard, ['Demo'], own, new Set(), now, s)
+  assert.equal(noRes1.keys.length, 1)
+  assert.ok(noRes1.keys[0].startsWith('handoff:cccc3333:'), noRes1.keys[0])
+  assert.deepEqual(sessionPushNote(noResumeBoard, ['Demo'], own, new Set(noRes1.keys), now, s), { note: null, keys: [] })
+
+  // 4. Separate conversation (resume=resumeOther) with identical handoff wording is not suppressed by resume's keys.
+  const otherConvBoard = parseProgress([
+    '# Progress',
+    '',
+    '## Demo',
+    `<!-- auto session=dddd4444 agent=codex source=turns state=working updated=${tNew} resume=${resumeOther} -->`,
+    '### Other conversation',
+    '- [x] Done step - Handed to reviewer',
+    '- [>] Ping @reviewer for smoke check',
+    '> Handoff: @reviewer — finish rollout',
+    '<!-- /auto session=dddd4444 -->',
+  ].join('\n'))
+  const otherCall = sessionPushNote(otherConvBoard, ['Demo'], own, new Set(call1.keys), now, s)
+  assert.equal(otherCall.keys.filter(k => k.startsWith('handoff:')).length, 3)
+  assert.ok(otherCall.note !== null)
+  for (const key of otherCall.keys) assert.ok(!call1.keys.includes(key))
+})
+
 const createTwinArchiveFixture = async (agent, turnLine, { dirPath = '/work/board-sitting-2325', resume = 'resume-2325-r1' } = {}) => {
   const { blockId } = await import('../hooks/inbox.ts')
   const { cutOffSpans, shortId } = await import('../hooks/blocks.ts')
