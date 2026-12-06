@@ -3861,6 +3861,7 @@ const sessionPushNoteFor = async ($: EngineInterface): Promise<string | null> =>
     await wordsOf($),
   )
   if (result.keys.length > 0) {
+    for (const old of Object.keys(result.replaced ?? {})) seen.delete(old)
     for (const key of result.keys) seen.add(key)
     pushedBySession.set(mirror.sessionId, seen)
   }
