@@ -172,7 +172,7 @@ export const ZH_CN: Strings = {
     "codexCurrentUnread": "版本 {version}，已是看板消息需要的 {least} 以上；读不到运行中的 Codex 服务：如果它是在 Codex 更新前启动的，请重新启动它",
     "codexRestart": "运行中的 Codex 服务是 {daemon}，比看板消息需要的 {least} 旧，虽然 Codex 本身已是 {version}：请重新启动 Codex 的后台服务，让它跑 {version}",
     "codexTrustNeeded": "Codex：看板在 {events} 的 hooks 尚未受信任。请批准它们：先运行 {command} 预览，再加上 --apply 重新运行同一命令（在 Codex CLI 中也可以使用 /hooks）。",
-    "codexMissing": "找不到 Codex 的程序。请先安装 Codex，再运行 {command} 一次。",
+    "codexMissing": "找不到 Codex 的程序。请先安装 Codex，再运行一次同一个 setup 命令。",
     "codexPath": "<Codex 的完整路径>",
     "applyStartOne": "正在设置 1 个 AI…",
     "applyStart": "正在设置 {count} 个 AI…",

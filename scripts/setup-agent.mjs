@@ -114,7 +114,7 @@ const summaries = [
     "codexCurrentUnread": "version {version}, {least} or newer as messages from the board need; the running Codex service could not be read: if it started before Codex was updated, restart it",
     "codexRestart": "the running Codex service is {daemon}, older than the {least} that messages from the board need, though Codex itself is {version}: restart Codex's background service so it runs {version}",
     "codexTrustNeeded": "Codex: the board's hooks for {events} are not trusted. Approve them: preview with {command}, then run it again with --apply (in the Codex CLI, /hooks also works).",
-    "codexMissing": "Codex's program was not found. Install Codex, then run {command} again.",
+    "codexMissing": "Codex's program was not found. Install Codex, then run the same setup command again.",
     "codexPath": "<full path to codex>",
     "applyStartOne": "Setting up 1 AI…",
     "applyStart": "Setting up {count} AIs…",
@@ -220,7 +220,7 @@ const summaries = [
     "codexCurrentUnread": "版本 {version}，已是看板訊息需要的 {least} 以上；讀不到執行中的 Codex 服務：如果它是在 Codex 更新前啟動的，請重新啟動它",
     "codexRestart": "執行中的 Codex 服務是 {daemon}，比看板訊息需要的 {least} 舊，雖然 Codex 本身已是 {version}：請重新啟動 Codex 的背景服務，讓它跑 {version}",
     "codexTrustNeeded": "Codex：看板在 {events} 的 hooks 尚未受信任。請核准它們：先執行 {command} 預覽，再加上 --apply 重新執行同一命令（在 Codex CLI 中也可以使用 /hooks）。",
-    "codexMissing": "找不到 Codex 的程式。請先安裝 Codex，再執行 {command} 一次。",
+    "codexMissing": "找不到 Codex 的程式。請先安裝 Codex，再執行一次同一個 setup 指令。",
     "codexPath": "<Codex 的完整路徑>",
     "applyStartOne": "正在設定 1 個 AI…",
     "applyStart": "正在設定 {count} 個 AI…",
@@ -326,7 +326,7 @@ const summaries = [
     "codexCurrentUnread": "版本 {version}，已是看板消息需要的 {least} 以上；读不到运行中的 Codex 服务：如果它是在 Codex 更新前启动的，请重新启动它",
     "codexRestart": "运行中的 Codex 服务是 {daemon}，比看板消息需要的 {least} 旧，虽然 Codex 本身已是 {version}：请重新启动 Codex 的后台服务，让它跑 {version}",
     "codexTrustNeeded": "Codex：看板在 {events} 的 hooks 尚未受信任。请批准它们：先运行 {command} 预览，再加上 --apply 重新运行同一命令（在 Codex CLI 中也可以使用 /hooks）。",
-    "codexMissing": "找不到 Codex 的程序。请先安装 Codex，再运行 {command} 一次。",
+    "codexMissing": "找不到 Codex 的程序。请先安装 Codex，再运行一次同一个 setup 命令。",
     "codexPath": "<Codex 的完整路径>",
     "applyStartOne": "正在设置 1 个 AI…",
     "applyStart": "正在设置 {count} 个 AI…",
@@ -698,7 +698,8 @@ const main = () => {
   // helpers take seconds, and a person watching sees nothing until the whole result otherwise. Written straight to the
   // stream, as a blocking child start would hold back a queued write.
   const isProgressing = apply && !isJson && !isRemove
-  const say = text => { try { writeSync(1, text + '\n') } catch { process.stdout.write(text + '\n') } }
+  // A pipe full for a moment takes the line through the stream; a reader that has gone drops it, and the apply goes on.
+  const say = text => { try { writeSync(1, text + '\n') } catch (error) { if (error?.code === 'EAGAIN') process.stdout.write(text + '\n') } }
   if (isProgressing) say(words(selected.length === 1 ? 'applyStartOne' : 'applyStart', { count: selected.length }))
   const plans = selected.map(agent => run(agent, false))
   let available = selected.filter((agent, i) => !plans[i].conflicts.length)
@@ -940,8 +941,9 @@ const main = () => {
   const boardCommand = boardPlan ? boardStep(boardPlan, undefined, []).text : ''
   // With no Codex program, setup says so once and in one short line (#2310): the person installs Codex and runs setup again, with no
   // path to fill in. The long form with --codex-bin stays with --codex-trust itself, where the person asked for the approval by name.
-  // The setup command keeps the person's --home, --codex-dir and --lang, so it sets up the same Codex they asked for.
-  const codexMissingText = () => words('codexMissing', { command: setupCommand(['--agent', 'codex', ...(apply ? ['--apply'] : [])]) })
+  // It names no command: the person's own command already holds their folders, language and mode, and a copy of it with
+  // paths would not fit one short line.
+  const codexMissingText = () => words('codexMissing', {})
   let isCodexMissingSaid = false
   const changedAgents = available.filter(agent => plans[selected.indexOf(agent)].changes.length > 0)
   const hasChanges = changedAgents.length > 0
