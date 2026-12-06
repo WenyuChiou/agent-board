@@ -27,6 +27,7 @@ export type PushIdentity = string | {
 export type PushResult = {
   note: string | null
   keys: string[]
+  replaced?: Record<string, string>
 }
 
 const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -89,10 +90,13 @@ export const sessionPushNote = (
   const lines: string[] = []
   const keys: string[] = []
   const migratedKeys: string[] = []
+  const replaced: Record<string, string> = {}
   const add = (key: string, line: string, legacyKeys: readonly string[] = []): void => {
     if (seen.has(key) || keys.includes(key)) return
-    if (legacyKeys.some(old => seen.has(old))) {
+    const matched = legacyKeys.filter(old => seen.has(old))
+    if (matched.length > 0) {
       if (!migratedKeys.includes(key)) migratedKeys.push(key)
+      for (const old of matched) replaced[old] = key
       return
     }
     keys.push(key)
@@ -173,13 +177,15 @@ export const sessionPushNote = (
     }
   }
 
-  if (lines.length === 0) return { note: null, keys: migratedKeys }
+  const migrated = Object.keys(replaced).length > 0 ? { replaced } : {}
+  if (lines.length === 0) return { note: null, keys: migratedKeys, ...migrated }
   const more = lines.length > OTHERS_CAP ? [s.othersMore(lines.length - OTHERS_CAP)] : []
   // Only the lines sent count as pushed: a change past the cap stays unpushed and is sent at
   // the next step, instead of being saved as delivered and never shown.
   return {
     note: [s.othersPushHead, ...dataBlock(lines.slice(0, OTHERS_CAP), s), ...more, s.othersPushTail].join('\n'),
     keys: [...keys.slice(0, OTHERS_CAP), ...migratedKeys],
+    ...migrated,
   }
 }
 

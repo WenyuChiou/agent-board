@@ -1331,10 +1331,48 @@ test('sessionPushNote keeps handoff keys stable when the twin winner changes and
     })
     assert.equal(await deliverTurnEvent(turnArgs()), false)
     const persisted = JSON.parse(files.get(recordFile) ?? '{}').pushed ?? []
+    for (const old of geminiLegacyKeys) assert.ok(!persisted.includes(old), `expected replaced legacy key ${old} removed`)
     for (const key of expectedConvKeys) assert.ok(persisted.includes(key), `expected migrated key ${key}`)
     files.set(progress, `# Progress\n\n## Demo\n${hookWorking.replaceAll('reviewer', 'gemini')}\n`)
     assert.equal(await deliverTurnEvent(turnArgs()), false)
     assert.deepEqual(JSON.parse(files.get(recordFile) ?? '{}').pushed, persisted)
+
+    // 2c. Full 64-entry pushed history replaces legacy keys in place without evicting an older question key.
+    const askText = '@gemini — approve merge?'
+    const questionKey = `ask:qqqq0000:${sha256(askText).slice(0, 16)}`
+    const askBlock = [
+      `<!-- auto session=qqqq0000 agent=codex source=codex-local state=waiting updated=${tNew} -->`,
+      '### Open ask',
+      `- [?] ${askText}`,
+      '<!-- /auto session=qqqq0000 -->',
+    ].join('\n')
+    const manySteps = Array.from({ length: 63 }, (_, i) => `- [>] Ping @gemini item ${i}`).join('\n')
+    const fullLegacyKeys = Array.from({ length: 63 }, (_, i) => `handoff:aaaa1111:${sha256(`Ping @gemini item ${i}`).slice(0, 16)}`)
+    const fullConvKeys = Array.from({ length: 63 }, (_, i) => `handoff:conv:${sha256(`codex\u0000${resume}`).slice(0, 16)}:${sha256(`Ping @gemini item ${i}`).slice(0, 16)}`)
+    const skillFull = [
+      `<!-- auto session=aaaa1111 agent=codex source=codex-local owner=${'a'.repeat(64)} state=done updated=${tMid} resume=${resume} -->`,
+      '### Skill full',
+      manySteps,
+      '<!-- /auto session=aaaa1111 -->',
+    ].join('\n')
+    const hookFull = [
+      `<!-- auto session=bbbb2222 agent=codex source=turns state=working updated=${tNew} resume=${resume} -->`,
+      '### Hook full',
+      `- [ ] ${s.codexLifecycleWorking}`,
+      manySteps,
+      '<!-- /auto session=bbbb2222 -->',
+    ].join('\n')
+    files.set(progress, `# Progress\n\n## Demo\n${askBlock}\n\n${skillFull}\n\n${hookFull}\n`)
+    files.set(recordFile, `${JSON.stringify({ pushed: [questionKey, ...fullLegacyKeys] }, null, 2)}\n`)
+    assert.equal(await deliverTurnEvent(turnArgs()), false)
+    const migratedFull = JSON.parse(files.get(recordFile) ?? '{}').pushed ?? []
+    assert.equal(migratedFull.length, 64)
+    assert.equal(migratedFull[0], questionKey)
+    for (const old of fullLegacyKeys) assert.ok(!migratedFull.includes(old), `expected full-history legacy key ${old} replaced`)
+    for (const key of fullConvKeys) assert.ok(migratedFull.includes(key), `expected full-history conv key ${key}`)
+    files.set(progress, `# Progress\n\n## Demo\n${askBlock}\n\n${hookFull}\n`)
+    assert.equal(await deliverTurnEvent(turnArgs()), false)
+    assert.deepEqual(JSON.parse(files.get(recordFile) ?? '{}').pushed, migratedFull)
   } finally {
     rmSync(sandbox, { recursive: true, force: true })
   }

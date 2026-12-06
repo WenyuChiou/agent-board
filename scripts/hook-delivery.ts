@@ -6,6 +6,7 @@ import { join, posix } from 'node:path'
 import { deliveryText, isHostTurn, MAILBOX_LEASE_MS, SURFACE_IDS } from '../hooks/messaging.ts'
 import { isSessionEnd, isStepEnd, isTurnStart, mailboxId, STEP_END_MIN_MS, stepEndEnvelope, stopWaitStep, turnStartEnvelope } from '../hooks/hook-messages.ts'
 import { sessionPushNote } from '../hooks/others.ts'
+import type { PushResult } from '../hooks/others.ts'
 import { parseProgress } from '../hooks/parse.ts'
 import { STRINGS } from '../hooks/strings.ts'
 import type { CodexReport } from '../hooks/codex.ts'
@@ -335,7 +336,7 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
         const parsed = saved === null ? null : JSON.parse(saved) as { pushed?: unknown }
         if (Array.isArray(parsed?.pushed)) pushed = parsed.pushed.filter((one): one is string => typeof one === 'string')
       } catch {}
-      let pushResult: { note: string | null; keys: string[] } = { note: null, keys: [] }
+      let pushResult: PushResult = { note: null, keys: [] }
       try {
         const text = isDeliverOnly === true ? null : readLocal(progress)
         if (text !== null && report !== undefined) {
@@ -353,7 +354,11 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
           const saved = readLocal(recordFile)
           if (saved !== null) {
             const record = JSON.parse(saved) as Json
-            const nextPushed = [...new Set([...pushed, ...pushResult.keys])].slice(-64)
+            const replaced = pushResult.replaced ?? {}
+            const current = Array.isArray((record as { pushed?: unknown }).pushed)
+              ? ((record as { pushed?: unknown }).pushed as unknown[]).filter((one): one is string => typeof one === 'string')
+              : pushed
+            const nextPushed = [...new Set([...current.map(one => (Object.hasOwn(replaced, one) ? replaced[one]! : one)), ...pushResult.keys])].slice(-64)
             atomic(recordFile, `${JSON.stringify({ ...record, pushed: nextPushed }, null, 2)}\n`, checkDeadline, true)
           }
         } catch {}
