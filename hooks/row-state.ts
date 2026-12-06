@@ -69,8 +69,7 @@ export type RowStateInput = {
   // Ledger-resolved: an open [?] step the person has not answered. The caller
   // works this out from the question ledger (`isAsked` in view.ts); a [?]
   // step alone does not say it, since the person may have marked it answered.
-  // An open ask keeps its card in Needs you even on an unsure session (Q5):
-  // 'unsure' is not confirmed ended, so the ask is never folded by it.
+  // The row can record an unresolved ask while the board files its card under Earlier.
   hasOpenAsk: boolean
   // A pending approval from the host's permission event only (D3, #1318).
   // False until D3 wires it; reply text never counts as an approval.

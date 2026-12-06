@@ -289,7 +289,7 @@ export const approvalsPayload = (items: readonly Approval[], view: View, isLan: 
 }
 
 export const approvalCards = (items: readonly Approval[], view: View, isPaired: boolean, s: Strings = ZH_TW): ApprovalCard[] =>
-  items.map(item => {
+  [...items].sort((a, b) => Number(a.state === 'window') - Number(b.state === 'window') || b.at - a.at).map(item => {
     const canPress = isPaired && item.turn !== '' && !item.isCut && item.state === 'shown'
     const note = item.turn === '' ? s.approvalAnswerInWindow : item.isCut ? s.approvalTooLong : item.state === 'window' ? s.approvalAskedInWindow : !isPaired ? s.approvalNoSecret : item.state === 'asking' ? s.approvalShowing : ''
 

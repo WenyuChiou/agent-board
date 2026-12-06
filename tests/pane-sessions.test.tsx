@@ -1525,7 +1525,7 @@ test('the live page model and reminders remain available when inboxDone is malfo
   expect(inNeeds(page, 'Ship the demo build, OK?')).toBe(true)
   expect(world.storeReads).toContain('told')
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal', props: PROPS })
-  expect(await ui.find({ type: 'Text', text: '⚠ 2' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: '⚠ 1' })).toBeDefined()
   await ui.unmount()
 })
 
@@ -1539,7 +1539,7 @@ test('the live page model and reminders remain available when reading inboxDone 
   expect(inNeeds(page, 'Ship the demo build, OK?')).toBe(true)
   expect(world.storeReads).toContain('told')
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal', props: PROPS })
-  expect(await ui.find({ type: 'Text', text: '⚠ 2' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: '⚠ 1' })).toBeDefined()
   await ui.unmount()
 })
 
@@ -1656,7 +1656,7 @@ test('on the phone (no input box) the pane still draws, focus first, with its bu
   await start($, '幫我重做進度面板')
   await $.tool.call({ tool: 'TaskCreate', subject: '讀 API', description: '' })
   const ui = await $.ui.mount({ ...PANE, surface: 'mobile', props: PROPS })
-  expect(await ui.find({ type: 'Text', text: '現在最需要你' })).toBeDefined()
+  expect(await ui.find({ type: 'Button', key: 'section::waitingOthers' })).toBeDefined()
   expect(await ui.find({ type: 'Input' })).toBeUndefined()
   await ui.press({ key: '求職::Google 暑期實習::1::done' })
   expect(world.files.get(FILE)).toContain('- [x] 推薦信 — 等教授回覆')
@@ -1688,6 +1688,7 @@ test('another agent’s question is answered there, but its command can be copie
   await $.session.start({ cwd: '/work/persona_framework', surface: 'desktop', isInteractive: true })
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
 
+  await ui.press({ key: "ask::data-pipeline::Backfill last year's events::1" })
   expect(await ui.find({ type: 'Text', text: '$ gcloud auth login' })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /到「Backfill last year's events」那個對話（Gemini CLI）回覆/ })).toBeDefined()
   // A block that left no session id offers none to copy, and says there is no way back.
@@ -1730,6 +1731,7 @@ test('another session shows its task without ids and copies only an actionable r
 
   // Two sessions in one folder: the folder alone would send the person to either.
   expect(await ui.find({ type: 'Text', text: /到 data-pipeline 的對話/ })).toBeUndefined()
+  await ui.press({ key: "ask::data-pipeline::Backfill last year's events::0" })
   expect(await ui.find({ type: 'Text', text: /到「Backfill last year's events」那個對話回覆，這裡回不了/ })).toBeDefined()
   await ui.press({ key: 'ask::data-pipeline::Rename the export job::0' })
   expect(await ui.find({ type: 'Text', text: /到「Rename the export job」那個對話回覆，這裡回不了/ })).toBeDefined()

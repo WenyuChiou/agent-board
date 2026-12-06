@@ -810,7 +810,7 @@ test('a question file written within the last poll is read again at the next pol
 })
 
 test('a question file whose read never answers does not keep the line under the prompt from being drawn', async ($, on) => {
-  const board = `## demo\n${block('a1b2c301', 'waiting', 1, '- [?] Publish the first plan, OK?')}`
+  const board = `## demo\n${block('a1b2c301', 'waiting', 1 / 60, '- [?] Publish the first plan, OK?')}`
   const world = makeWorld([[FILE, board]])
   world.env = english
   // With the pane closed, the line under the prompt holds the board's counts.
@@ -826,7 +826,7 @@ test('a question file whose read never answers does not keep the line under the 
   const before = status.at(-1)
   expect(before).toBeDefined()
   world.holdRead = path => (path === LEDGER ? new Promise(() => undefined) : undefined)
-  world.files.set(FILE, `${board}${block('a1b2c302', 'waiting', 1, '- [?] Publish the second plan, OK?')}`)
+  world.files.set(FILE, `${board}${block('a1b2c302', 'waiting', 1 / 60, '- [?] Publish the second plan, OK?')}`)
   world.mtime += 1
   // The poll that sees the change waits one poll for the question pass, then draws without it.
   await clock.advance(2000)
@@ -1075,7 +1075,7 @@ test('a ledger read held for a minute shows the question-list error after 15 sec
 })
 
 test('a caller waiting behind two successive ten-second question passes gives up within 15 seconds in total', async ($, on) => {
-  const world = makeWorld([[FILE, `## demo\n${block('a1b2c301', 'waiting', 1, '- [?] Publish the first plan, OK?', 'Add a shelf')}`]])
+  const world = makeWorld([[FILE, `## demo\n${block('a1b2c301', 'waiting', 1 / 60, '- [?] Publish the first plan, OK?', 'Add a shelf')}`]])
   world.env = english
   world.store = { lang: 'en', autoConnectOff: true, inboxDone: {}, opened: ['waiting'] }
   let isArmed = false
@@ -1219,7 +1219,7 @@ test('a board with no ledger, two torn ledgers days old and a block cut off in t
 
 test('a progress.md with a mid-file cut-off block writes the ledger and shows no error line', async ($, on) => {
   const cut = '<!-- auto session=55fb44cb agent=codex state=waiting updated=2026-10-15T01:17:08.128Z source=turns -->'
-  const board = `# Progress\n\n## demo-152\n\n${cut}\n### Add a shelf\n> waiting on your repl\n\n## demo\n${block('a1b2c301', 'waiting', 1, '- [?] Publish the first plan, OK?')}\n${block('9a9a9a9a', 'done', 2, '- [x] Finished step', 'A finished plan')}`
+  const board = `# Progress\n\n## demo-152\n\n${cut}\n### Add a shelf\n> waiting on your repl\n\n## demo\n${block('a1b2c301', 'waiting', 1 / 60, '- [?] Publish the first plan, OK?')}\n${block('9a9a9a9a', 'done', 2, '- [x] Finished step', 'A finished plan')}`
   const world = makeWorld([[FILE, board]])
   world.env = english
   world.hasTasks = true

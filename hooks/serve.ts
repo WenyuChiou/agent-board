@@ -3,6 +3,7 @@ import { answersOf, boardItems, fingerprint, guardStep, olderKey, remainingInbox
 import type { BoardItem, PendingTurn } from './board'
 import { clipLine, LABEL_ROOM, LINE_ROOM } from './clip'
 import { groupBoard } from './grouping'
+import { NEEDS_SHOWN } from './question-aging'
 import type { Bucket, Card, GroupedQuestion, GroupedTask, Quiet, RepoOf } from './grouping'
 import { AGENT_ALIASES, agentFade, agentMarkCss, agentRowCss, boardIcon, boardLogo, faviconLink, ICON_CSS, LOGO_CSS, LOGO_STATES, filterStore, GITHUB_PATH, htmlLang, motionCss, pageBaseCss, pageTokens, POWER_PATH, sheetCss, statusMark, statusMarkCss, themeHead } from './page-look'
 import { settingsCss, settingsPanel, settingsScript, settingsToggle } from './page-settings'
@@ -207,6 +208,10 @@ export type ServeStep = {
 }
 
 export type ServeAsk = {
+  askedAt?: number
+  isApproval?: true
+  isAnswerableEarlier?: true
+  isUnsure?: true
   at?: number
   dir?: string | null
   when?: string
@@ -346,11 +351,11 @@ export type ServeHidden = { key: string; project: string; agent: string; isOwn?:
 // canArchive, fp: an ended session's question archives its task from the shelf, checked against the line as drawn (#155).
 export type ServeRetained = { key: string; canHide: boolean; unhideKey?: string; canArchive?: true; fp?: string; project: string; agent: string; isOwn?: true; surface?: string; task: string; text: string; note: string; context: string; contextLine?: string; when: string; questionId?: string; at?: number; dir?: string | null; receipt?: Receipt }
 
-export type ServeTurn = { key: string; project: string; agent: string; text: string; isQuestion: boolean; info: string; at?: number }
+export type ServeTurn = { key: string; project: string; agent: string; text: string; isQuestion: boolean; info: string; at?: number; isClosed?: true }
 
-export type GroupOptions = { now: number; repoOf: RepoOf; versions: { board: string; package: string | null }; unreadable: readonly string[]; olderScript?: { update: 'setup' | 'plugin'; command?: string; lanCommand?: string } }
+export type GroupOptions = { now: number; repoOf: RepoOf; versions: { board: string; package: string | null }; unreadable: readonly string[]; sendable?: ReadonlySet<string>; olderScript?: { update: 'setup' | 'plugin'; command?: string; lanCommand?: string } }
 type ServeDone = { project: string; title: string; line?: string; when: string; questions?: string[]; key?: string; agent?: string; isOwn?: true; surface?: string; dir?: string | null; at?: number; canArchive?: boolean; canConfirm?: boolean; resume?: string | null; fp?: string }
-type PageRef = { key: string; kind: 'question' | 'stuck' | 'task'; agent: string; project: string; repo: string; at: number; sourceKey?: string; waitsOnOthers?: true }
+type PageRef = { key: string; kind: 'question' | 'stuck' | 'task'; agent: string; project: string; repo: string; at: number; sourceKey?: string; waitsOnOthers?: true; isAnswerableEarlier?: true }
 type PageBucket = { counts: Bucket['counts']; cards: PageRef[]; open: PageRef[]; stopped: PageRef[]; done: PageRef[]; older: PageRef[]; olderLabel: string; waitingOthers: PageRef[]; waitingOthersLabel: string }
 type PageView = {
   now: number
@@ -359,8 +364,6 @@ type PageView = {
   stuck: number
   versions: GroupOptions['versions']
   agents: Array<PageBucket & { agent: string; name: string; icon: string; last: number; isUnreadable: boolean }>
-  // handled: the cards whose answer is on its way (sent, or queued for the session's next turn). They stay on the
-  // sheet with their line and leave the count, on the page and on every other surface (#1296).
   needs: { n: number; questions: number; stuck: number; cards: PageRef[]; older: PageRef[]; olderLabel: string; waitingOthers: PageRef[]; waitingOthersLabel: string; handled: string[] }
   working: PageRef[]
   // Rows whose derived state is 'unsure' (#1317). They stay on their shelf in
@@ -395,6 +398,8 @@ export const worktreeRepoName = (dir: string, gitFile: string, commonDir: string
 
 export type ServeModel = {
   warning?: string
+  isSharedLockBlocked?: true
+  canRepairSharedLock?: true
   details?: string
   pruned?: string
   health?: string[]
@@ -609,6 +614,8 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
   const stoppedKeys = new Set(view.stopped.map(row => row.key))
   const turns: ServeTurn[] = []
   const items = boardItems(view, pending)
+  const unsureSessions = new Set(items.flatMap(item => item.type === 'row' && (item.row.rowState === 'unsure' || item.row.rowState === 'cannotTell') && item.row.nativeSession !== undefined
+    ? [address(item.row.agent || 'claude', item.row.nativeSession)] : []))
   // The session an answer is held for, per ask: the live connection's address, else the ask's own session.
   const holderOf = (ask: WaitingItem): { heldBy: string | undefined; connection: ReturnType<typeof reachable> | undefined } => {
     const connection = ask.where === 'manual' || isLan ? undefined : reachable(ask.agent, ask.nativeSession, ask.target, targets)
@@ -617,8 +624,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
   for (const item of items) {
     if (item.type === 'ask') {
       const { ask } = item
-      // A question gone from its agent's report is kept until it is answered; one the person answered
-      // here, and its session took, needs nothing more from the person.
+      // A retained copy has lost its live source. An answer the session took settles that copy.
       if (ask.key.startsWith('retained::') && ask.questionId !== undefined && isAnswerHanded(messaging?.messages ?? [], ask.questionId)) continue
       const manualKey = ask.key.replace(/::\d+$/, '')
       const matchingRow = ask.key.startsWith('retained::')
@@ -665,11 +671,12 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
       const label = ask.step === null ? undefined : clipped(ask.text, LABEL_ROOM)
       const { heldBy } = holderOf(ask)
       const openInSession = heldBy === undefined ? 0 : openQuestions(view.waiting, heldBy)
-      held.set(item.key, sending.has(cardSendKey(item.key)) || holdsAnswer(messaging?.messages ?? [], heldBy, ask.questionId, openInSession))
+      const isHanded = ask.questionId !== undefined && isAnswerHanded(messaging?.messages ?? [], ask.questionId)
+      held.set(item.key, isHanded || sending.has(cardSendKey(item.key)) || holdsAnswer(messaging?.messages ?? [], heldBy, ask.questionId, openInSession))
       if (answerFailed(messaging?.messages ?? [], heldBy, ask.questionId, openInSession, isMessageSurfaceLost)) failed.add(item.key)
       const liveSurface = found?.surface ?? (isManual ? undefined : surfaceOf(ask.agent, ask.nativeSession, ask.target))
       asks.push({
-        ...(group === undefined ? {} : { ...(ask.at === undefined ? {} : { at: ask.at }), dir: ask.dir ?? null, when: ask.when }),
+        ...(group === undefined ? {} : { ...(ask.at === undefined ? {} : { at: ask.at }), ...(ask.askedAt === undefined ? {} : { askedAt: ask.askedAt }), dir: ask.dir ?? null, when: ask.when }),
         ...(connection === undefined ? {} : { delivery: { id: connection.id, turn: connection.turn, agent: connection.agent, ...(connection.surface === SURFACE_IDS.codexApp ? { isAfterAppQuit: true as const } : {}) } }),
         // A question the board knows gets the receipt of the answer sent to it, not of an earlier message
         // to the same session.
@@ -687,6 +694,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
         context: ask.context,
         ...contextLined(ask.context),
         kind: ask.kind,
+        ...(ask.isApproval === true ? { isApproval: true as const } : {}),
         chip: s.chip(s.ask[ask.kind]),
         // A hand-kept question is the person's own: ticking it is the answer.
         answers: isManual ? [] : answersOf(ask, s),
@@ -713,8 +721,10 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
         sessionId: ask.where === 'other' ? ask.sessionId : null,
         reopen: hint.reopen,
         isSending: isSending(ask.target) || connection !== undefined && (messaging?.messages.some(one => one.to === address(connection.agent, connection.session) && isOpen(one) && !isUncertainEnded(one) && !(one.status === 'accepted' && isMailboxTarget(one.target)) && !isMessageSurfaceLost(one)) ?? false),
-        ...(ask.target?.isClosed === true ? { isClosed: true as const } : {}),
-        ...(ask.mayBeClosed === true && ask.archive !== undefined ? { mayBeClosed: true as const } : {}),
+        ...(ask.target?.isClosed === true || ask.auto === 'ended' ? { isClosed: true as const } : {}),
+        ...(ask.isAnswerableEarlier === true ? { isAnswerableEarlier: true as const } : {}),
+        ...(ask.mayBeClosed === true ? { mayBeClosed: true as const } : {}),
+        ...(ask.nativeSession !== undefined && unsureSessions.has(address(ask.agent || 'claude', ask.nativeSession)) ? { isUnsure: true as const } : {}),
       })
       continue
     }
@@ -808,7 +818,8 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
     }
     const { turn } = item
     turns.push({
-      ...(group === undefined ? {} : { at: turn.at }),
+      ...(group === undefined ? {} : { at: turn.sourceAt ?? turn.at }),
+      ...(turn.isClosed === true ? { isClosed: true as const } : {}),
       key: item.key,
       project: turn.project,
       agent: turn.agent,
@@ -833,6 +844,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
   const model: ServeModel = {
     counts: { ...view.overview, waiting: view.overview.waiting + remainingInbox(view, pending).filter(turn => turn.isQuestion).length },
     warning: view.warning,
+    ...(view.isSharedLockBlocked ? { isSharedLockBlocked: true, ...(!isLan ? { canRepairSharedLock: true } : {}) } : {}),
     ...(view.details === undefined ? {} : { details: view.details }),
     ...(view.pruned === undefined ? {} : { pruned: view.pruned }),
     ...(view.health === undefined ? {} : { health: [...view.health] }),
@@ -891,7 +903,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
     return { ...model.recent[index]!, key: `row:${item.key}`, ...(finished === undefined ? {} : { agent: finished.agent, ...(finished.isOwn ? { isOwn: true as const } : {}), ...(finished.surface === undefined ? {} : { surface: finished.surface }), dir: finished.dir, at: finished.at }), ...doneFields(item.key) }
   })
   model.agents = [...new Set(group.unreadable)].map(agent => ({ agent, unreadable: true }))
-  const grouped = groupBoard(model, group.now, group.repoOf, s)
+  const grouped = groupBoard(model, group.now, group.repoOf, s, group.sendable)
   const ref = (one: Card | GroupedTask | GroupedQuestion): PageRef => ({
     key: one.key,
     kind: 'type' in one ? one.type : 'stage' in one ? 'question' : 'task',
@@ -901,8 +913,14 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
     at: one.at,
     ...('shelf' in one && one.source.key !== one.key ? { sourceKey: one.source.key } : {}),
     ...('waitsOnOthers' in one && one.waitsOnOthers ? { waitsOnOthers: true as const } : {}),
+    ...('isAnswerableEarlier' in one && one.isAnswerableEarlier ? { isAnswerableEarlier: true as const } : {}),
   })
   const bucket = (one: Bucket): PageBucket => ({ counts: one.counts, cards: one.cards.map(ref), open: one.open.map(ref), stopped: one.stopped.map(ref), done: one.done.map(ref), older: one.older.map(ref), olderLabel: one.olderLabel, waitingOthers: one.waitingOthers.map(ref), waitingOthersLabel: one.waitingOthersLabel })
+  const cards = grouped.needs.cards.map(ref)
+  const older = grouped.needs.older.map(ref)
+  const waitingOthers = grouped.needs.waitingOthers.map(ref)
+  const handled = handledKeys(model, cards, held, failed)
+  model.counts.waiting = cards.filter(card => !handled.includes(card.key)).length
   model.view = {
     now: group.now,
     n: grouped.needs.n,
@@ -910,7 +928,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
     stuck: grouped.needs.stuck,
     versions: group.versions,
     agents: grouped.agents.map(one => ({ ...bucket(one), agent: one.agent, name: one.name, icon: one.icon, last: one.last, isUnreadable: one.isUnreadable })),
-    needs: { ...grouped.needs, cards: grouped.needs.cards.map(ref), older: grouped.needs.older.map(ref), waitingOthers: grouped.needs.waitingOthers.map(ref), handled: handledKeys(model, grouped.needs.cards.map(ref), held, failed) },
+    needs: { ...grouped.needs, cards, older, waitingOthers, handled },
     working: grouped.working.map(ref),
     unsure: grouped.unsure.map(ref),
     quiet: grouped.quiet,
@@ -1166,6 +1184,7 @@ export const requestProblem = (request: PageRequest, hosts: readonly string[], t
 
 // The words the page's script fills in itself, each with its blanks as \u0001 and \u0002.
 const PAGE_WORDS = [
+  'sharedLockBanner', 'sharedLockRepair', 'sharedLockRepairFailed',
   'importNoBlock', 'pasteReview',
   'claudeSendWorking', 'messageTakeBack', 'messageDismiss', 'boardQueuedCount',
   'serveLineStepEnd', 'serveReopenRunning', 'serveReopenWaitingCodexApp', 'serveQueueNextTurn', 'serveQueuingNextTurn', 'serveQueuedNextTurn', 'serveQueueNextOpen', 'serveQueuingNextOpen', 'serveQueuedNextOpen', 'pressFailed', 'messagesQueued', 'messagesFailed', 'statusSending', 'statusRetrying', 'statusUnreachable',
@@ -1184,7 +1203,7 @@ const PAGE_WORDS = [
   'awayForMinutes', 'awayForHours', 'awayAskedNamedOne', 'awayAskedNamed', 'awayAskedGenericOne', 'awayAskedGenericOneAgent', 'awayAskedGeneric',
   'awayFinished', 'awayFinishedOne', 'awayOfflineNamed', 'awayOffline', 'awayOfflineOne', 'awayUnreadableNamed', 'awayUnreadable', 'awayUnreadableOne', 'awayDismiss',
   'pgDoneSteps', 'pgDoneStepsOne', 'pgMoreSteps', 'pgMoreStepsOne', 'pgVersion', 'pgVersions', 'pgUnreadable', 'pgHowFix', 'pgFixAdvice',
-  'groupOlderCount', 'pgOverflow', 'pgStartSession', 'pgViewAll', 'pgViewWorking', 'markNeeds', 'markWorking', 'markNew', 'markFailed',
+  'groupOlderCount', 'groupMore', 'pgOverflow', 'pgStartSession', 'pgViewAll', 'pgViewWorking', 'markNeeds', 'markWorking', 'markNew', 'markFailed',
   'approvalHead', 'approvalAllow', 'approvalDeny', 'approvalDenyWhy', 'approvalReasonPlaceholder', 'approvalSendDeny', 'approvalSubagent', 'settingsApprovals', 'approvalSwitchFailed',
   'pgReady', 'pgUnreadableReply', 'pgUnknownAge', 'pgCopyChoice', 'pgSendChoice', 'pgPasteIn', 'pgSentTo', 'pgCopyAgain', 'pgCancel',
   'showAllQuestions', 'pgCopyFailed', 'pgOffline', 'pgNotSeen', 'pgNoOthers', 'pgNoOthersFor', 'clearFilters', 'pgStateOpen', 'pgWorkingHint', 'pgPasteLater', 'serveRetry', 'serveCopyMessage', 'serveSendBusy', 'pgNoQuestions', 'pgNoQuestionsElsewhere', 'pgOthers', 'pgStopped', 'pgDoneWeek', 'pgChipEmpty', 'pgStartIn', 'pgStartAny', 'pgConnect', 'pgConnected', 'pgTipNeeds', 'pgTipNeedsOne', 'pgTipWorking', 'pgTipOpen', 'pgTipOpenOne', 'pgTipCantRead', 'pgSideFold', 'pgSideOpen', 'sideClose', 'pgDetailRail',
@@ -1273,15 +1292,19 @@ ${sheetCss}
 .route-pill.route-paste{border-color:var(--line-strong);color:var(--muted)}
 .route-pill.route-more{border-color:var(--line);color:var(--muted)}
 .c-line2{display:flex;align-items:center;gap:var(--s2);min-width:0;font-size:var(--text-xs);line-height:1.4;color:var(--muted)}
-.c-line2 .c-meta{flex:1 1 auto;min-width:0;flex-wrap:nowrap;gap:var(--s2);overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
-.c-line2 .c-meta>span:not(.surf-pill):not(.ag){min-width:0;overflow:hidden;text-overflow:ellipsis}
+.c-line2 .c-meta{flex:1 1 auto;min-width:min(56%,12rem);flex-wrap:nowrap;gap:var(--s2);white-space:nowrap}
+.c-line2 .c-meta>span:not(.surf-pill,.ag){min-width:0;overflow:hidden;text-overflow:ellipsis}
+.c-line2 .c-meta>span:not(.surf-pill,.ag,.c-project){flex-shrink:8}
+.c-line2 .c-meta>span.c-project{min-width:min(8em,54%)}
+.card.open .c-project{white-space:normal}
 .c-line2 .answers{margin-left:auto;flex:none;padding-top:0;gap:var(--s1)}
 .c-line2 .answers button{min-height:28px;padding:0 var(--s2);font-size:var(--text-xs)}
 .c-line2 .answers button.quiet{padding:0 var(--s1)}
 .card:not(.open) .c-body:has(>.q-toggle){display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);align-items:center}
 .card:not(.open) .c-body:has(>.q-toggle)>:not(.q-toggle,.c-line2){grid-column:1/-1}
+.card:not(.open) .c-line2>.fx:not(.gone):has(.answer-picks){min-width:0;max-width:100%;margin-left:auto}
 .card:not(.open) .c-line2 .answers{min-width:0;max-width:100%;flex-wrap:nowrap}
-.card:not(.open) .c-line2 .answers button{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.card:not(.open) .c-line2 .answer-picks{flex-wrap:wrap}
 .approval-card .c-body{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;align-items:center;gap:var(--s2)}
 .approval-card .c-meta{min-width:0;flex-wrap:nowrap;white-space:nowrap;overflow:hidden}
 .approval-card .c-meta>span,.approval-card summary{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -1634,6 +1657,8 @@ button.f-chip[aria-expanded="true"]::after{transform:translateY(2px) rotate(-135
 }
 @media (max-width:799px){
   .col{padding-left:max(var(--s4),env(safe-area-inset-left,0px));padding-right:max(var(--s4),env(safe-area-inset-right,0px))}
+  .c-line2{flex-wrap:wrap}
+  .c-line2 .c-meta{min-width:min(100%,11rem)}
   .page{gap:var(--s3);padding-top:var(--s2);padding-bottom:var(--s3)}
   .shell[data-view="all"] #board>:not(.gone)~:not(.gone),.shell[data-view="needs"] #board>[data-sec="needs"]:not(.gone)~[data-sec="needs"]:not(.gone){margin-top:var(--s4)}
   .row-btn{padding:var(--s2)}
@@ -1677,7 +1702,7 @@ button.f-chip[aria-expanded="true"]::after{transform:translateY(2px) rotate(-135
   .agents{top:0}
   #offline:not(:empty){top:0}
   .card{padding:var(--s3)}
-  .c-line2{flex-wrap:wrap}
+  .card:not(.open) .c-body:has(>.q-toggle){grid-template-columns:minmax(0,1fr)}
   .row-open{padding-left:var(--s2)}
   .pfoot{gap:var(--s2)}
 }
@@ -2050,6 +2075,11 @@ const PAGE_SCRIPT = String.raw`
     resetTidy(false);
     note.textContent = '';
     note.className = '';
+    if (lockRepair.refusal) {
+      lockRepair.refusal = '';
+      if (!lockRepair.feedback) lockRepair.note = '';
+      paintLockRepair();
+    }
     lostResults.forEach(function (card) { card.remove(); });
     lostResults = [];
     Object.keys(results).forEach(function (key) {
@@ -2327,7 +2357,12 @@ const PAGE_SCRIPT = String.raw`
       clearTimeout(waitTimer);
       delete hideWaiting[key];
       var offerUndo = myPress === pressSeq && data.ok && data.canUndo && (type === 'archive' || type === 'done') && data.undoToken;
-      say(data.note || w(data.ok ? 'pressDone' : 'pressFailed'), data.ok ? 'done' : 'alert', key, undefined, type === 'send' && !data.ok, data.ok && type === 'hide' && unhideKey ? unhideKey : undefined, offerUndo ? key : undefined, offerUndo ? data.undoToken : undefined);
+      if (data.isSharedLockBlocked) {
+        clearResultSlot(key);
+        lockRepair.note = data.note || '';
+        lockRepair.refusal = lockRepair.note;
+        paintLockRepair();
+      } else say(data.note || w(data.ok ? 'pressDone' : 'pressFailed'), data.ok ? 'done' : 'alert', key, undefined, type === 'send' && !data.ok, data.ok && type === 'hide' && unhideKey ? unhideKey : undefined, offerUndo ? key : undefined, offerUndo ? data.undoToken : undefined);
       busyOff(go, data.ok);
       return data.ok;
     }, function () {
@@ -2521,7 +2556,9 @@ const PAGE_SCRIPT = String.raw`
   // The buttons under a message to a Claude session, by what its receipt says (#316).
   function claudeReceipt(receipt, key, canSend) {
     var error = receipt.error || '';
-    var isStopped = receipt.status === 'rejected';
+    var isSurfaceLost = receipt.isSurfaceLost === true;
+    // Whether it failed, and so offers a retry, is the server's to say (hooks/receipt-view.ts, #2150, #2220).
+    var isStopped = !isSurfaceLost && receipt.isFailed === true;
     var isReplied = receipt.status === 'acknowledged';
     // Whatever went nowhere can be sent again, under an id of its own.
     releaseFinishedAttempt(receipt, true);
@@ -2532,7 +2569,8 @@ const PAGE_SCRIPT = String.raw`
     // The hub lets go of a finished message's words; this page may still hold them.
     var words = receipt.text || (last ? last.text : '');
     var copyIt = words ? button(w('serveCopyMessage'), function () { copy(words, key); }, '', true) : null;
-    var acts = isStopped ? add(el('div', 'acts'), last && canSend ? button(w('serveRetry'), function () { last.again(); }) : null, copyIt)
+    var acts = isSurfaceLost ? add(el('div', 'acts'), copyIt, dismissButton(w('messageTakeBack'), receipt, key))
+      : isStopped ? add(el('div', 'acts'), last && canSend ? button(w('serveRetry'), function () { last.again(); }) : null, copyIt)
       // The hub has already let go of an expired message: nothing is left to dismiss.
       : isUnconfirmed ? add(el('div', 'acts'), copyIt, error === 'EXPIRED' ? null : dismissButton(w('messageDismiss'), receipt, key))
       : isReplied ? null
@@ -2968,7 +3006,7 @@ const PAGE_SCRIPT = String.raw`
   }
   function hasOlderAnswer(ref) {
     var receipt = source(ref).receipt;
-    return !!receipt && (receipt.status === 'accepted' || receipt.status === 'acknowledged' || receipt.status === 'uncertain' && receipt.hasAccepted === true);
+    return ref.isAnswerableEarlier !== true && !!receipt && (receipt.status === 'accepted' || receipt.status === 'acknowledged' || receipt.status === 'uncertain' && receipt.hasAccepted === true);
   }
   function byTime(a, b) { return (b.at || 0) - (a.at || 0); }
   function keepCopyFocus(redraw) {
@@ -2998,6 +3036,7 @@ const PAGE_SCRIPT = String.raw`
     var isAfter = state.mode === 'copied' || state.mode === 'sent' || state.mode === 'queued';
     if (state.mode === 'write' && !hasCardPanel() && parts.openCard) parts.openCard();
     reveal(parts.ask, state.mode === 'ask');
+    reveal(parts.askDetail, state.mode === 'ask');
     if (parts.askMore) reveal(parts.askMore, state.mode === 'ask');
     reveal(parts.reply, state.mode === 'write');
     reveal(parts.routeNote, !isAfter && !parts.hasReceipt);
@@ -3111,13 +3150,16 @@ const PAGE_SCRIPT = String.raw`
       add(card, markOf(ref));
     }
     var body = el('div', 'c-body');
-    var project = clean(ref.repo || ask.project);
+    var project = clean(ref.repo || ask.project, Infinity);
+    var projectName = project ? el('span', 'c-project', project) : null;
+    if (projectName) projectName.title = project;
     var text = clean(isStuck ? ask.title : ask.text);
     var question = el('p', 'q', text);
     question.setAttribute('title', text);
     var qToggle = null;
     var cardFold = null;
     var detailBtn = null;
+    var moveChoicePicker = null;
     if (!isOlder) {
       card.setAttribute('data-rail-item', '1');
       detailBtn = navButton('', function () {
@@ -3136,6 +3178,7 @@ const PAGE_SCRIPT = String.raw`
       if (isOlder) return;
       toggleClass(card, 'open', next);
       if (cardFold) cardFold.inert = !next;
+      if (moveChoicePicker) moveChoicePicker(next);
       opened[cardOpenKey] = next;
       if (qToggle) qToggle.setAttribute('aria-expanded', String(next));
     };
@@ -3178,9 +3221,9 @@ const PAGE_SCRIPT = String.raw`
       var smallMark = agent ? agentMark(agent, agentName(agent)) : null;
       if (smallMark) smallMark.className += ' ag-sm';
       var age = ageOf(ref);
-      meta = add(el('div', 'c-meta'), smallMark, cardSurf, project ? el('span', '', project) : null, age ? el('span', '', age) : null, detailBtn);
+      meta = add(el('div', 'c-meta'), smallMark, cardSurf, projectName, age ? el('span', '', age) : null, detailBtn);
     } else {
-      meta = add(el('div', 'c-meta'), cardSurf, routePill, morePill, project ? el('span', '', project) : null, el('span', '', ageOf(ref)), detailBtn);
+      meta = add(el('div', 'c-meta'), cardSurf, routePill, morePill, projectName, el('span', '', ageOf(ref)), detailBtn);
     }
     var detailIn = el('div', isCardRailSelected ? 'row-open' : 'fold-in');
     var detailHost = isOlder ? body : detailIn;
@@ -3204,12 +3247,14 @@ const PAGE_SCRIPT = String.raw`
     if (!isStuck && !isOlder && ask.command) add(detailHost, el('code', '', '$ ' + ask.command));
     var answers = el('div', 'answers');
     // A Codex card with no process to check, quiet past thirty minutes (#1092): it may be closed, never closed.
-    if (!isStuck && !isOlder && ask.mayBeClosed === true) {
+    if (!isStuck && ask.mayBeClosed === true) {
       add(detailHost, el('p', 'note', w('windowMayBeClosed')));
     }
-    var choiceArea = answers;
-    var pickerSend = null;
-    var askExtras = [];
+    var detailAnswers = null;
+    var choicePicks = null;
+    var overflowPicks = null;
+    var overflowChoices = [];
+    var extraWrite = null;
     var others = [];
     var canWrite = false;
     var hideBtn = null;
@@ -3244,46 +3289,67 @@ const PAGE_SCRIPT = String.raw`
         var savedChoice = cardChoices[key];
         var selected = savedChoice && savedChoice.identity === identity ? savedChoice.index : -1;
         var choiceNodes = [];
-        choiceArea = el('div', 'answer-picks');
-        add(answers, choiceArea);
-        // A choice shows as it is sent: the prose cleanup would make "Fix #123" and "Fix #456" read the same (#1629).
-        var makeChoice = function (answer, index) {
-          var node = navButton(String(answer), function () {
-            if (pickerSend.dotsNode) return;
-            selected = index;
-            cardChoices[key] = { identity: identity, index: index };
-            choiceNodes.forEach(function (choice, i) { choice.setAttribute('aria-pressed', String(i === selected)); });
-            pickerSend.disabled = sends(mode) && (ask.isSending === true || isUnreachable);
-          });
-          node.className = 'choice';
-          node.setAttribute('aria-pressed', String(index === selected));
-          node.disabled = sends(mode) && ask.isSending === true;
-          choiceNodes.push(node);
-          return node;
-        };
-        options.forEach(function (answer, index) {
-          var choice = makeChoice(answer, index);
-          if (isCardSheetSelected || index < 2) add(choiceArea, choice);
-          else askExtras.push(choice);
-        });
+        var sendNodes = [];
+        var isPickerBusy = false;
         var isCopyMode = !sends(mode);
-        if (isCopyMode) {
-          pickerSend = button('', function () { if (selected >= 0) pressAnswer(ask, key, options[selected], pickerSend); }, 'answer-send', true);
-          var copySvg = cloneIcon('copy-icon');
-          if (copySvg) pickerSend.appendChild(copySvg);
-          pickerSend.appendChild(el('span', 'sr-lbl', w('pgCopyChoice')));
-        } else {
-          pickerSend = button('↑', function () { if (selected >= 0) pressAnswer(ask, key, options[selected], pickerSend); }, 'answer-send', false);
+        // The wide rail and the row answer one question, so they share its selection and pending send.
+        var syncPickers = function () {
+          var isSending = !isCopyMode && (isPickerBusy || ask.isSending === true);
+          choiceNodes.forEach(function (entry) {
+            entry.node.setAttribute('aria-pressed', String(entry.index === selected));
+            entry.node.disabled = isSending;
+          });
+          sendNodes.forEach(function (node) {
+            node.disabled = selected < 0 || isSending || !isCopyMode && isUnreachable;
+          });
+        };
+        var addChoicePicker = function (container, limit, overflow) {
+          var picks = el('div', 'answer-picks');
+          // Keep the exact choice text: cleaning it could make "Fix #123" and "Fix #456" read the same (#1629).
+          (overflow ? options : options.slice(0, limit)).forEach(function (answer, index) {
+            var node = navButton(String(answer), function () {
+              selected = index;
+              cardChoices[key] = { identity: identity, index: index };
+              syncPickers();
+            });
+            node.className = 'choice';
+            choiceNodes.push({ node: node, index: index });
+            if (overflow && index >= 2) overflowChoices.push(node);
+            add(index < limit ? picks : overflow, node);
+          });
+          var send = button(isCopyMode ? '' : '↑', function () {
+            if (selected < 0 || isPickerBusy) return;
+            if (isCopyMode) { pressAnswer(ask, key, options[selected], send); return; }
+            isPickerBusy = true;
+            syncPickers();
+            pressAnswer(ask, key, options[selected], send).finally(function () {
+              isPickerBusy = false;
+              syncPickers();
+            });
+          }, 'answer-send', isCopyMode);
+          var label = w(isCopyMode ? 'pgCopyChoice' : 'pgSendChoice');
+          send.setAttribute('aria-label', label);
+          send.title = label;
+          if (isCopyMode) {
+            send.setAttribute('data-copy', '1');
+            add(send, cloneIcon('copy-icon'), el('span', 'sr-lbl', label));
+          }
+          sendNodes.push(send);
+          add(container, picks, send);
+          return picks;
+        };
+        if (!isCardRailSelected) overflowPicks = el('div', 'acts');
+        choicePicks = addChoicePicker(answers, isCardOpen || isCardSheetSelected ? options.length : 2, overflowPicks);
+        if (isCardRailSelected && !isCardSheetSelected) {
+          detailAnswers = el('div', 'answers');
+          addChoicePicker(detailAnswers, options.length, null);
         }
-        pickerSend.setAttribute('aria-label', w(isCopyMode ? 'pgCopyChoice' : 'pgSendChoice'));
-        pickerSend.title = w(isCopyMode ? 'pgCopyChoice' : 'pgSendChoice');
-        if (isCopyMode) pickerSend.setAttribute('data-copy', '1');
-        pickerSend.disabled = selected < 0 || !isCopyMode && ask.isSending === true;
+        syncPickers();
       }
       var write = navButton(w('pgWriteOwn'), function () { setMode(key, 'write'); });
       write.className = 'quiet';
       if (options.length) {
-        askExtras.push(write);
+        extraWrite = write;
       } else {
         add(answers, write);
       }
@@ -3312,6 +3378,7 @@ const PAGE_SCRIPT = String.raw`
       routeNote: routeNote || null,
       routePill: routePill || null,
       hideBtn: hideBtn || null,
+      askDetail: null,
       askMore: null,
       detailActs: null,
       hasReceipt: false,
@@ -3324,13 +3391,17 @@ const PAGE_SCRIPT = String.raw`
         setCardOpen(true);
       },
     };
-    cardParts[key] = parts;
-    if (pickerSend) add(answers, pickerSend);
+    if (!isOlder) cardParts[key] = parts;
     parts.ask = fx(answers);
-    add(body, add(el('div', 'c-line2'), meta, isCardSheetSelected ? null : parts.ask));
-    if (isCardSheetSelected) add(detailHost, parts.ask);
-    if (askExtras.length) {
-      parts.askMore = fx(add.apply(null, [el('div', 'acts')].concat(askExtras)), true);
+    var line2 = add(el('div', 'c-line2'), meta);
+    add(body, line2);
+    add(isCardSheetSelected || isCardOpen && choicePicks ? detailHost : line2, parts.ask);
+    if (detailAnswers) {
+      parts.askDetail = fx(detailAnswers);
+      add(detailHost, parts.askDetail);
+    }
+    if (extraWrite) {
+      parts.askMore = fx(add(overflowPicks || el('div', 'acts'), extraWrite), true);
       add(detailHost, parts.askMore);
     }
     if (others.length) {
@@ -3346,6 +3417,19 @@ const PAGE_SCRIPT = String.raw`
         onDone: function (value) { setMode(key, postMode, value); },
       }), false);
     } else parts.reply = fx(el('div'), false);
+    if (choicePicks && overflowPicks && !isOlder) {
+      moveChoicePicker = function (isOpen) {
+        var parent = isOpen ? detailHost : line2;
+        if (parts.ask.parentNode === parent) return;
+        parts.ask.parentNode.removeChild(parts.ask);
+        parent.insertBefore(parts.ask, isOpen ? parts.askMore || parts.reply : null);
+        overflowChoices.forEach(function (choice) {
+          choice.parentNode.removeChild(choice);
+          if (isOpen) choicePicks.appendChild(choice);
+          else overflowPicks.insertBefore(choice, extraWrite);
+        });
+      };
+    }
     var after = el('div', 'state');
     after.setAttribute('role', 'status');
     var afterMk = el('span', 'mk ok', '✓');
@@ -3368,10 +3452,8 @@ const PAGE_SCRIPT = String.raw`
     }
     add(isCardSheetSelected ? detailHost : body, parts.after);
     if (ask.receipt && (ask.receipt.error === 'DISMISSED' || ask.receipt.isSurfaceLost === true || !isClaudeAgent(ask.agent) && (ask.receipt.status === 'rejected' || isEndedUncertainReceipt(ask.receipt))) && cardState[key] && (cardState[key].mode === 'sent' || cardState[key].mode === 'queued')) delete cardState[key];
-    // The message this card sent was taken and its turn is over, yet the question is still open and the board counts
-    // it as waiting again (#1334, #1296): the card offers its answers again rather than Already answered, hide (#1579).
-    // Only a message that is not a picked answer resets the card: a picked answer stays answered while the session
-    // works on it, and sentIds is recorded for Write your own sends alone.
+    // Once the session takes a free-text message, its still-open question offers answers again (#1579).
+    // A picked answer keeps its receipt and hide control. Only Write your own records sentIds.
     if (ask.receipt && ask.receipt.status === 'acknowledged' && ask.receipt.id === sentIds[key] && !isSent(ref) && cardState[key] && (cardState[key].mode === 'sent' || cardState[key].mode === 'queued')) {
       delete cardState[key];
       delete pressNotes[key];
@@ -3386,7 +3468,7 @@ const PAGE_SCRIPT = String.raw`
       }
       add(isCardSheetSelected ? detailHost : body, receiptEl);
     }
-    paintMode(key);
+    if (!isOlder) paintMode(key);
     resultSlot(isCardRailSelected ? detailIn : body, key, ask.fp || ask.text, ask.task || ask.title || ref.repo);
     add(card, body);
     if (!isOlder) {
@@ -3419,7 +3501,7 @@ const PAGE_SCRIPT = String.raw`
       return sent.then(function (ok) { if (ok) setMode(key, mode === 'connected' || mode === 'mailbox' || ask.line === 'stepEnd' ? 'queued' : 'sent', answer); return ok; });
     };
     sentLast[key] = { text: answer, again: run };
-    run();
+    return run();
   }
   // A task as one row: its mark, title, one line (the step, with the project where no heading stands above it,
   // and a status word only when the section does not already say it) and its age. Pressing it opens its steps and
@@ -4137,8 +4219,10 @@ const PAGE_SCRIPT = String.raw`
       }
     });
     pg.groups.forEach(paintList);
-    setText(pg.nodes.needsCount, count.cards);
-    if (pg.nodes.needsCount) pg.nodes.needsTitle.setAttribute('data-needs-count', String(count.cards));
+    var approvalWaiting = approvalsWaiting(latestApprovals);
+    var needsCount = count.cards + approvalWaiting;
+    setText(pg.nodes.needsCount, needsCount);
+    if (pg.nodes.needsCount) pg.nodes.needsTitle.setAttribute('data-needs-count', String(needsCount));
     if (pg.nodes.needsOnWay) {
       var onWay = count.shown - count.cards;
       setText(pg.nodes.needsOnWay, onWay > 0 ? w('boardQueuedCount', onWay) : '');
@@ -4173,7 +4257,7 @@ const PAGE_SCRIPT = String.raw`
     reveal(pg.nodes.needsEmpty, needsIsEmpty);
     pg.nodes.needsClear = clearFilters(pg.nodes.needsEmpty, pg.nodes.needsClear, isFiltered && needsIsEmpty);
     // The tab title counts what the page shows, so a filter that hides questions is not a count the page lacks.
-    var waitingShown = isFiltered ? count.cards : pg.waitingNow;
+    var waitingShown = isFiltered ? needsCount : pg.waitingNow;
     document.title = waitingShown ? w('pgTabTitle', waitingShown) : 'Agent Board';
     frontTitle();
     if (pg.model && pg.model.view) setText(pg.nodes.workingEmpty, quietLine(pg.model.view.quiet, pg.model.view.now));
@@ -4190,7 +4274,7 @@ const PAGE_SCRIPT = String.raw`
     pg.sections.forEach(function (section) {
       reveal(section.block, count[section.list] > 0 || section.list === 'working' && !isFiltered);
     });
-    drawSide(count, projects, allProjects);
+    drawSide(Object.assign({}, count, { cards: needsCount }), projects, allProjects);
     drawFilterBar(tokens);
     paintPulse(count);
   }
@@ -4605,8 +4689,8 @@ const PAGE_SCRIPT = String.raw`
     if (!isOlder) pg.cardNodes[ref.key] = li;
     return { li: li, block: block };
   }
-  function cardShelf(refs, name, isOlder) {
-    if (!refs.length) return null;
+  function cardShelf(refs, name, isOlder, extra) {
+    if (!refs.length && !extra) return null;
     var key = 'shelf:' + name;
     var list = el('ul', 'cards');
     var wrap = el('div', opened[key] ? 'open' : '');
@@ -4622,10 +4706,10 @@ const PAGE_SCRIPT = String.raw`
     toggle.setAttribute('data-shelf', name);
     toggle.setAttribute('aria-expanded', String(opened[key] === true));
     var isOpen = function () { return opened[key] === true; };
-    listGroup(list, refs, name, function (ref) { return cardItem(ref, isOlder); }, { sec: 'needs', isOpen: isOpen });
+    listGroup(list, refs, name, function (ref) { return cardItem(ref, isOlder && ref.isAnswerableEarlier !== true); }, { sec: 'needs', isOpen: isOpen });
     pg.nodes[name + 'Toggle'] = toggle;
     fold.inert = !isOpen();
-    var block = fx(add(wrap, add(el('div', 'older-line'), toggle), add(fold, add(el('div', 'fold-in'), list))));
+    var block = fx(add(wrap, add(el('div', 'older-line'), toggle), add(fold, add(el('div', 'fold-in'), list, extra))));
     pg.nodes[name + 'Block'] = block;
     return block;
   }
@@ -4655,13 +4739,20 @@ const PAGE_SCRIPT = String.raw`
     pg.cardList = list;
     pg.cardNodes = {};
     var more = capButton('needs:all', true);
-    listGroup(list, settle('cards', view.needs.cards), 'cards', cardItem, {
-      sec: 'needs', foldKey: 'needs:all', more: more, limit: Math.max(0, 7 - pg.approvalCount), extra: Math.max(0, pg.approvalCount - 7),
+    var current = view.needs.cards.filter(function (ref) { return !isSent(ref); });
+    listGroup(list, settle('cards', current), 'cards', cardItem, {
+      sec: 'needs', foldKey: 'needs:all', more: more, moreWord: 'groupMore', limit: Math.max(0, ${NEEDS_SHOWN} - pg.approvalCount), extra: Math.max(0, pg.approvalCount - ${NEEDS_SHOWN}),
     });
     pg.nodes.needsText = el('p', '');
     pg.nodes.needsSub = el('p', 'sub');
     pg.nodes.needsEmpty = fx(add(el('div', 'empty'), pg.nodes.needsText, pg.nodes.needsSub));
     add(sheet, list, more, pg.nodes.needsEmpty);
+    var handled = view.needs.cards.filter(isSent);
+    if (handled.length) {
+      var receipts = el('ul', 'cards');
+      listGroup(receipts, handled, 'cards', cardItem, { sec: 'needs' });
+      add(sheet, receipts);
+    }
     var foot = el('div', 'sheet-foot');
     var soloWaitKeys = Object.create(null);
     var waitOpenRows = [];
@@ -4918,7 +5009,7 @@ const PAGE_SCRIPT = String.raw`
     var n = approvalsWaiting(approvals);
     return add(el('div', 'sec-head'), el('h2', '', w('approvalHead')), el('span', 'count', n > 0 ? String(n) : ''));
   }
-  function approvalSection(approvals) {
+  function approvalSection(approvals, isEarlier) {
     if (!approvals) return null;
     if (!approvals.cards) {
       var lanWrap = el('section', 'needs-wrap approvals');
@@ -4926,11 +5017,12 @@ const PAGE_SCRIPT = String.raw`
       add(lanWrap, approvalHeading(approvals));
       return add(lanWrap, el('p', 't-quiet', approvals.note));
     }
-    var hasCards = approvals.cards.length > 0;
+    var cards = approvals.cards.filter(function (card) { return (card.state === 'window') === !!isEarlier; });
+    var hasCards = cards.length > 0;
     var showNote = Boolean(approvals.note && (approvals.isLockdown || !approvals.isOff));
     if (!hasCards && !approvals.refusal && !showNote) return null;
     var wrap = el('section', 'needs-wrap approvals');
-    wrap.setAttribute('data-sec', 'needs');
+    wrap.setAttribute('data-sec', isEarlier ? 'others' : 'needs');
     add(wrap, approvalHeading(approvals));
     // Approvals turned off on key-replay lockdown: said once above any waiting cards or hook refusal.
     if (showNote) add(wrap, el('p', 't-alert', approvals.note));
@@ -4942,14 +5034,14 @@ const PAGE_SCRIPT = String.raw`
     if (!hasCards) return wrap;
     var list = el('ul', 'cards');
     var drawn = [];
-    (opened['needs:all'] ? approvals.cards : approvals.cards.slice(0, 7)).forEach(function (card) {
+    (isEarlier || opened['needs:all'] ? cards : cards.slice(0, ${NEEDS_SHOWN})).forEach(function (card) {
       var box = el('article', 'card approval-card');
       var body = el('div', 'c-body');
       add(body, add(el('div', 'c-meta'), el('span', 'who', agentName(card.agent)), el('span', '', card.title), card.isSubagent ? el('span', '', w('approvalSubagent')) : null));
       var command = add(el('details', 'approval-detail'), el('summary', '', card.tool + ' · ' + clean(card.command)), el('pre', 'approval-command', card.command));
       if (card.command) add(body, command);
       else add(body, el('p', 'q', card.tool));
-      if (card.canPress) {
+      if (!isEarlier && card.canPress) {
         var acts = el('div', 'answers');
         var allow = button(w('approvalAllow'), function () { pressApproval(card, 'allow', '', allow); });
         var deny = button(w('approvalDeny'), function () { pressApproval(card, 'deny', '', deny); });
@@ -4976,6 +5068,52 @@ const PAGE_SCRIPT = String.raw`
     // The board waits for a press only once this page says it drew the request.
     if (drawn.length) setTimeout(function () { confirmDrawn(drawn); }, 0);
     return wrap;
+  }
+  var lockRepair = { note: '', refusal: '', isPending: false, button: null, feedback: null };
+  var lockRefusal = el('div', 'press-result alert gone');
+  lockRefusal.setAttribute('role', 'status');
+  // Beside the board, not in it: a press refused while no banner is drawn shows its note even when the next read is
+  // unchanged and nothing is redrawn, and the hidden note is never the board's first child.
+  board.insertAdjacentElement('beforebegin', lockRefusal);
+  function paintLockRepair() {
+    if (lockRepair.feedback) lockRepair.feedback.textContent = lockRepair.note || lockRepair.refusal;
+    if (lockRepair.button) lockRepair.button.disabled = lockRepair.isPending || isUnreachable;
+    // A healthy read can remove the banner while the refused press still needs its answer.
+    var refusal = lockRepair.feedback ? '' : lockRepair.refusal;
+    if (lockRefusal.textContent !== refusal) {
+      lockRefusal.textContent = refusal;
+      toggleClass(lockRefusal, 'gone', !refusal);
+    }
+  }
+  function sharedLockBanner(isBlocked, canRepair) {
+    lockRepair.button = null;
+    lockRepair.feedback = null;
+    if (!isBlocked) { lockRepair.note = ''; paintLockRepair(); return null; }
+    var banner = add(el('div', 'notices'), el('p', 't-alert', w('sharedLockBanner')));
+    lockRepair.feedback = el('p', 't-alert');
+    lockRepair.feedback.setAttribute('role', 'status');
+    if (canRepair) {
+      lockRepair.button = button(w('sharedLockRepair'), function () {
+        if (lockRepair.isPending) return;
+        lockRepair.isPending = true;
+        lockRepair.note = '';
+        lockRepair.refusal = '';
+        paintLockRepair();
+        call('/api/repair-lock', {}, undefined, false, true).then(function (data) {
+          lockRepair.note = data.note || w('sharedLockRepairFailed');
+        }, function () {
+          lockRepair.note = w('sharedLockRepairFailed');
+        }).then(function () {
+          lockRepair.isPending = false;
+          paintLockRepair();
+          refresh(true);
+        });
+      }, 'btn', false, true);
+      add(banner, add(el('div', 'acts'), lockRepair.button));
+    }
+    add(banner, lockRepair.feedback);
+    paintLockRepair();
+    return banner;
   }
   function draw(model) {
     if (!model.view) return;
@@ -5086,14 +5224,17 @@ const PAGE_SCRIPT = String.raw`
     agentPresence = presenceMap(view);
     drawChips(view);
     var parts = [];
+    var lockBanner = sharedLockBanner(model.isSharedLockBlocked, model.canRepairSharedLock);
+    if (lockBanner) parts.push(lockBanner);
     if (model.warning) parts.push(el('p', 't-alert', String(model.warning)));
-    pg.approvalCount = latestApprovals ? (latestApprovals.cards || []).length : 0;
+    pg.approvalCount = latestApprovals && latestApprovals.cards ? approvalsWaiting(latestApprovals) : 0;
     pg.hasEarlierWait = view.needs.older.some(function (ref) { return !hasOlderAnswer(ref); });
     pg.cardList = null;
     var asked = pg.view === 'working' ? null : approvalSection(latestApprovals);
+    var inWindow = approvalSection(latestApprovals && latestApprovals.cards ? { cards: latestApprovals.cards } : null, true);
     if (asked) parts.push(asked);
     var hasWork = Object.keys(view.all.counts).some(function (key) { return view.all.counts[key] > 0; });
-    document.getElementById('shell').setAttribute('data-empty', !view.agents.length && !hasWork ? '1' : '');
+    document.getElementById('shell').setAttribute('data-empty', !view.agents.length && !hasWork && !inWindow ? '1' : '');
     if (!view.agents.length && !hasWork && !asked) {
       parts.push(freshPage(view));
       pg.doneKeys = Object.create(null);
@@ -5110,7 +5251,7 @@ const PAGE_SCRIPT = String.raw`
       });
       pg.titleCounts = titleCounts;
       var workingKeys = {};
-      if (hasWork || view.agents.length || pg.approvalCount) parts.push(needsSection(view));
+      if (hasWork || view.agents.length || (model.hidden || []).length || (latestApprovals && (latestApprovals.cards || []).length)) parts.push(needsSection(view));
       parts.push(sectionBlock(workingSection(view, workingKeys), 'working'));
       var others = othersSection(view, workingKeys);
       if (others) parts.push(sectionBlock(others, 'others'));
@@ -5133,6 +5274,7 @@ const PAGE_SCRIPT = String.raw`
       pg.rowKeys = workingKeys;
       pg.doneKeys = nextDone;
     }
+    if (inWindow) parts.push(inWindow);
     if (view.agents.length || hasWork || asked) {
       pg.nodes.filterText = el('p', '');
       pg.nodes.filterEmpty = fx(add(el('div', 'empty'), pg.nodes.filterText));

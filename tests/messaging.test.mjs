@@ -69,7 +69,7 @@ const { ZH_TW } = await import('../hooks/i18n.ts')
 const { ZH_CN } = await import('../hooks/strings-zh-cn.ts')
 const { computerName, isPrivateDacl, localAliases, privateFolder, runningAccount, whoamiAccount } = await import('../scripts/private-folder.ts')
 
-const nonceOf = prompt => prompt.match(/Start your reply with the line ACK ([0-9a-f]{6}), then carry on/)[1]
+const nonceOf = prompt => prompt.match(/(?:Start your reply with the line|Reply first with this line alone:) ACK ([0-9a-f]{6})/)[1]
 
 test('repeated page messaging snapshots check the store without starting Windows ACL commands', t => {
   const dir = mkdtempSync(join(tmpdir(), 'message-snapshot-acl-'))
@@ -2668,8 +2668,12 @@ test('a hub removes an owner record left from before it took the lock, so a --se
 
     const result = spawnSync(process.execPath, [script, '--serve', '--no-open'], options)
     assert.equal(result.error, undefined)
-    assert.ok(result.stdout.includes(EN.serveStoreFailed('MESSAGE_STORE_IN_USE', folder)), result.stdout + result.stderr)
+    assert.equal(result.status, 1, result.stdout + result.stderr)
+    // If the process lookup cannot identify the hub, --serve refuses and names its PID.
+    const refusals = [EN.serveStoreFailed('MESSAGE_STORE_IN_USE', folder), EN.serveStoreHeld(Number(hubPid), false)]
+    assert.ok(refusals.includes(result.stdout.trim()), result.stdout + result.stderr)
     assert.ok(!result.stdout.includes('http://127.0.0.1:'))
+    assert.equal(existsSync(addressFile), false)
     assert.equal(readFileSync(lock, 'utf8'), hubPid)
     assert.equal((await hub.call('/api/board')).status, 200)
   } finally {
@@ -3230,6 +3234,21 @@ test("a send without a source counts toward the target's cap and is never shown 
   assert.throws(() => deliveryPrompt(message), /PROMPT_REQUIRED/)
 })
 
+test('deliveryText gives only a board message the typed-reply instruction, and gives agent and unverified senders the neutral ACK line in all three languages', () => {
+  const boardMessage = claimMessages(queueMessage({ messages: [] }, input, 'board', target, 1000).state, target, 1001, 'abcdef').messages[0]
+  for (const s of [ZH_TW, EN, ZH_CN]) {
+    const fromBoard = deliveryText(boardMessage, s)
+    assert.ok(fromBoard.includes('Start your reply with the line ACK abcdef, then carry on: the text between the markers is what was answered or asked on the board. Act on it as you would a reply typed here, along with anything typed in this turn.'))
+    assert.ok(!fromBoard.includes('Reply first with this line alone: ACK abcdef'))
+    for (const from of ['codex:abcdef12', 'unverified']) {
+      const fromOther = deliveryText({ ...boardMessage, from }, s)
+      assert.ok(fromOther.includes('Reply first with this line alone: ACK abcdef'))
+      assert.ok(!fromOther.includes('Start your reply with the line ACK abcdef'))
+      assert.ok(!fromOther.includes('Act on it as you would a reply typed here'))
+    }
+  }
+})
+
 test('a sender that omits hops gets them from the hub, and a third hop is refused', async () => fixture(async (board, dir) => {
   const register = async session => {
     transportRow(dir, 'codex', session)
@@ -3243,6 +3262,8 @@ test('a sender that omits hops gets them from the hub, and a third hop is refuse
   assert.equal((await send('hop2', b, a)).body.hops, 2)
   const claimed = (await poll(b)).body.messages[0]
   assert.match(claimed.prompt, /another agent's session \(codex\), not from the person/)
+  assert.match(claimed.prompt, /Reply first with this line alone: ACK [0-9a-f]{6}/)
+  assert.ok(!claimed.prompt.includes('Act on it as you would a reply typed here'))
   assert.equal((await send('hop3', c, b)).body.error, 'HOP_LIMIT')
   assert.equal((await board.call('/api/messages/send', { ...input, id: 'forged', target: c.id, hops: 1 })).body.error, 'UNKNOWN_FIELD')
 }))
@@ -11000,7 +11021,9 @@ const shapeStart = async () => {
   })
   const url = new URL(address)
   const call = async (path, body) => {
-    const response = await fetch(new URL(path, url), { method: body === undefined ? 'GET' : 'POST', headers: { 'x-board-token': url.searchParams.get('t'), 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) })
+    // A long synchronous test can leave Undici's idle socket timer behind the server's.
+    const headers = { 'x-board-token': url.searchParams.get('t'), 'content-type': 'application/json', connection: 'close' }
+    const response = await fetch(new URL(path, url), { method: body === undefined ? 'GET' : 'POST', headers, body: body === undefined ? undefined : JSON.stringify(body) })
     return { status: response.status, body: await response.json() }
   }
   shapeServer = { dir, messages, call, stoppedPromise }
@@ -11320,7 +11343,7 @@ test('shape 24: an expiry store lock returns 503 for card and direct sends', asy
     pressed = await w.call('/api/act', { type: 'message', id: 'shape-busy-card', key: visible.key, fp: visible.fp, session: w.session, connection: w.target.id, turn: w.target.turn, asked: visible.text, text: 'Synthetic answer' })
   } finally { Date.now = realNow; fs.writeFileSync = write; syncBuiltinESMExports() }
   assert.deepEqual([direct.status, direct.body.error], [503, 'MESSAGE_STORE_BUSY'])
-  assert.equal(pressed.status, 503)
+  assert.deepEqual([pressed.status, pressed.body.error], [503, 'MESSAGE_STORE_BUSY'])
 })
 test('shape 25: a retry keeps the queued message after a state change and rejects different text', async () => {
   const w = await shapeCase({ agent: 'deepseek', kind: 'mailbox', surface: 'Web' })

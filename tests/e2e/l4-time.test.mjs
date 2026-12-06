@@ -22,9 +22,8 @@ const squash = text => text.replace(/\s+/g, ' ')
 const HOUR = 3600000
 const DAY = 24 * HOUR
 // The most asks the terminal should print under "Waiting on you" before it says how to see the
-// rest. #269 found 66 asks filling 134 lines of an 805-line print. Ten is a list the eye takes in
-// at once, and the line that follows says how many more there are.
-const ASK_LIST_CAP = 10
+// rest. #269 found 66 asks filling 134 lines of an 805-line print. #2269 caps the first view at five.
+const ASK_LIST_CAP = 5
 const FIVE_MB = 5 * 1024 * 1024
 
 // The age words the board uses (hooks/view.ts relativeTime), as one pattern and as minutes. The
@@ -191,22 +190,23 @@ describe('L4 time and scale', () => {
       assert.equal((await json(world)).needs.find(one => one.kind === 'question')?.mayBeClosed, false, 'json says false at 3 minutes')
       world.jump('28m')
       const report = await takeJump(world, server)
-      assert.equal(report.model.counts.waiting, 1, 'the card still counts in Needs you')
+      assert.equal(report.model.counts.waiting, 0, 'the uncertain card leaves the Needs you count')
+      await server.openView('needs', EN.groupOlderCount(1))
       const screens = { terminal: await terminal.screen(world, ['--all']), print: await print(world), page: await server.page() }
       for (const [surface, text] of Object.entries(screens)) {
         assert.ok(text.includes(ask) && squash(text).includes(EN.windowMayBeClosed), `${surface} must keep the card and say the window may be closed:\n${text}`)
         assert.ok(!/window (?:is |was )?closed\b/i.test(text.replace(EN.windowMayBeClosed, '')), `${surface} must never say the window closed:\n${text}`)
       }
       const document = await json(world)
-      const need = document.needs.find(one => one.kind === 'question')
-      assert.equal(need?.mayBeClosed, true)
+      assert.equal(document.needs.some(one => one.kind === 'question'), false)
+      const earlier = report.model.view.needs.older[0]
+      assert.equal(report.model.asks.find(one => one.key === earlier?.key)?.mayBeClosed, true)
       assert.ok(!JSON.stringify(document).includes('agentpid'), '--json carries no process identity')
       const pressed = await server.press(ask, EN.archiveThis)
       assert.ok(pressed.requests.some(request => request.path === '/api/act' && request.body.type === 'archive'))
       assert.ok(!world.read('progress.md').includes(title), 'Archive took the block out of progress.md')
       const after = (await server.get('/api/board')).json().model
       assert.equal(after.counts.waiting, 0, 'the archived card leaves the count')
-      await server.openView('needs', EN.groupOlderCount(1))
       assert.ok(squash(await server.page()).includes(ask), 'its question stays unanswered under Older')
     } finally { await world.close() }
   })
@@ -379,8 +379,8 @@ describe('L4 time and scale', () => {
         // Both shelves are named on every surface. The plain terminal print only names them, and
         // --all opens them.
         assert.ok(text.includes(EN.idleCount(1)), `${surface} must count the idle task:\n${text}`)
-        assert.ok(text.includes(EN.sectionQuestionReminders), `${surface} must show the reminders:\n${text}`)
-        assert.ok(!text.includes(EN.sectionOlderQuestions), `${surface} puts a 5-day-old ask on the older shelf:\n${text}`)
+        assert.ok(!text.includes(EN.sectionQuestionReminders), `${surface} still shows the former reminder shelf:\n${text}`)
+        assert.ok(text.includes(EN.groupOlderCount(1)), `${surface} puts an ask just past five days under Earlier:\n${text}`)
         if (surface === 'terminal') continue
         const waiting = around(surface, text, task)
         assert.match(waiting, ageOf(EN.daysAgo(5)), `${surface}: the ask must say it is 5 days old`)
@@ -405,9 +405,9 @@ describe('L4 time and scale', () => {
       assert.match(quietRow.textContent, ageOf(EN.daysAgo(7)), 'page: the idle task must say when it was last active')
       assert.ok(!quietRow.textContent.includes(EN.justNow), `page calls the idle task "just now": ${quietRow.textContent}`)
       assert.deepEqual(model.idle.map(row => [row.title, row.status, row.when]), [[quiet, EN.sessionStopped(EN.daysAgo(7)), EN.daysAgo(7)]])
-      assert.deepEqual((model.reminder ?? []).map(item => [item.task, item.text, item.when]), [[task, ask, EN.daysAgo(5)]])
-      assert.deepEqual(model.older ?? [], [])
-      assert.deepEqual(model.asks, [], 'a reminder is not also in the waiting list')
+      assert.deepEqual(model.reminder ?? [], [])
+      assert.deepEqual((model.older ?? []).map(item => [item.task, item.text, item.when]), [[task, ask, EN.daysAgo(5)]])
+      assert.deepEqual(model.view.needs.cards, [], 'an Earlier card is absent from the current list')
     } finally { await world.close() }
   })
 
@@ -657,7 +657,9 @@ describe('L4 time and scale', () => {
 
       const shown = await terminal.screen(world)
       const everything = await terminal.screen(world, ['--all'])
-      for (const text of [shown, everything]) assert.match(text, new RegExp(`${waitingAsks} ${EN.countWaiting}`))
+      // Nine Codex asks in the older batch have no process record and may be closed.
+      const needsYou = waitingAsks - 9
+      for (const text of [shown, everything]) assert.match(text, new RegExp(`${needsYou} ${EN.countWaiting}`))
       // Every ask is on the board. The cap may hide some of them from the plain print.
       for (const ask of asks) assert.ok(everything.includes(ask.text), `${ask.text} is missing from the --all print`)
 
@@ -673,25 +675,25 @@ describe('L4 time and scale', () => {
       // Without the cap the --all print is the whole list, one entry per ask.
       const everyone = section(everything)
       const listed = asksIn(everyone)
-      assert.equal(listed.length, waitingAsks)
+      assert.equal(listed.length, needsYou)
       // The plain print, read before the holds: a missing "Waiting on you" fails plainly.
       const capped = section(shown)
       // #2071 (the waiting list at scale) expects all of these; they share its marker until it is built.
       await knownFailure(2071, () => {
         const ages = everyone.join('\n').match(AGE) ?? []
-        assert.ok(ages.length >= waitingAsks, `the waiting list shows ${ages.length} ages for ${waitingAsks} asks`)
+        assert.ok(ages.length >= needsYou, `the waiting list shows ${ages.length} ages for ${needsYou} asks`)
       })
-      await knownFailure(2071, () => {
+      {
         // Newest batch first: the batch number never goes up from one ask to the next.
         const rounds = listed.map(ask => ask.round)
         assert.ok(rounds.every((round, at) => at === 0 || rounds[at - 1] >= round), `asks are not newest first (batch numbers in print order: ${rounds.slice(0, 12).join(' ')} ...)`)
         // The ages it prints read in the same order, shortest first.
         const minutes = (everyone.join('\n').match(AGE) ?? []).map(minutesOf)
         assert.ok(minutes.every((one, at) => at === 0 || minutes[at - 1] <= one), `ages do not run from newest to oldest: ${minutes.join(' ')}`)
-      })
+      }
       // The plain print stops at the cap, and says how to see the rest.
       assert.ok(asksIn(capped).length <= ASK_LIST_CAP, `${asksIn(capped).length} asks printed under "${EN.sectionWaiting}", the cap is ${ASK_LIST_CAP}`)
-      assert.match(capped.join('\n'), /--all|show all/i, 'no "show all" in the waiting list')
+      assert.ok(capped.join('\n').includes(EN.groupMore(needsYou - ASK_LIST_CAP)), 'no +N more in the waiting list')
     } finally { await world.close() }
   })
 

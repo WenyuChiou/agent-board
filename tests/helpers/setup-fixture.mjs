@@ -65,9 +65,10 @@ export const succeeded = result => {
 }
 export const claudeCalls = f => f.commands.calls().filter(call => call.program === 'claude').map(call => call.args)
 export const pluginCommands = [['plugin', 'marketplace', 'add', 'WenyuChiou/agent-board'], ['plugin', 'install', 'agent-board@agent-board']]
-export const assertTrusted = f => {
-  const calls = f.commands.calls().filter(call => call.method === 'config/batchWrite')
-  assert.equal(calls.length, 1)
+export const assertTrusted = (f, stdout = '') => {
+  const methods = f.commands.calls().filter(call => call.program === 'codex' && call.method)
+  const calls = methods.filter(call => call.method === 'config/batchWrite')
+  assert.equal(calls.length, 1, `Codex requests: ${methods.map(call => call.method).join(', ') || '(none)'}\n${stdout}`)
   assert.equal(calls[0].params.edits[0].keyPath, 'hooks.state')
   assert.equal(Object.keys(calls[0].params.edits[0].value).length, 7)
   assert.equal((readFileSync(join(f.env.CODEX_HOME, 'config.toml'), 'utf8').match(/trusted_hash/g) ?? []).length, 7)

@@ -1406,13 +1406,12 @@ test('Claude’s task calls fill the file and the pane by themselves', async ($,
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface, props: PROPS })
     // The counts at the top, a zero kept.
-    expect(await ui.find({ type: 'Text', text: '⚠ 1' })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: '⚠ 0' })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: '◐ 1' })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: '⚑ 0' })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: '✓ 1' })).toBeDefined()
-    // The one thing that needs the person: here a step that waits on someone else, with
-    // the task it belongs to and why.
-    expect(await ui.find({ type: 'Text', text: '現在最需要你' })).toBeDefined()
+    // The step that waits on someone else keeps its task and reason on its own shelf.
+    expect(await ui.find({ type: 'Button', key: 'section::waitingOthers' })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: '〔等別人〕' })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /^推薦信$/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: '求職 › Google 暑期實習' })).toBeDefined()
@@ -1950,6 +1949,60 @@ test('a synthetic journal read failure preserves the count only until the local 
   expect(await ui.find({ type: 'Text', text: '✓ 1' })).toBeDefined()
   await clock.advance(30000)
   expect(await ui.find({ type: 'Text', text: '✓ 0' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('the pane names doctor --fix for a busy lock', async ($, on) => {
+  const at = Date.parse('2026-10-16T12:00:00.000Z')
+  const world: World = {
+    files: new Map([[FILE, '## demo-1\n### Demo task\n- [?] Demo step\n']]),
+    mtime: 1,
+    at,
+    hasTasks: true,
+    store: { lang: 'en', autoConnectOff: true, inboxDone: {}, notifyOff: true },
+  }
+  engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/demo-1', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+  const lock = `${FILE}.agent-board-lock`
+  // A crash mid-write: no owner can be read and the lock is a minute old. The
+  // plugin host may have no process to ask about a pid, so this lock needs none.
+  world.files.set(lock, '{"version":1')
+  world.mtimes = { ...world.mtimes, [lock]: at - 60_000 }
+  await ui.press({ key: 'demo-1::Demo task::0::done' })
+  expect(await ui.find({ type: 'Text', text: 'Saving is blocked by a lock that a crash left behind. Run agent-board doctor --fix.' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: EN.journalFailed })).toBeUndefined()
+  expect(world.files.get(JOURNAL)).toBeUndefined()
+  world.files.delete(lock)
+  await $.turn.start({ text: 'Continue demo', turnId: 'shared-lock-journal-retry' })
+  expect(world.files.get(JOURNAL)).toContain(' · Demo step')
+  await ui.unmount()
+})
+
+test("a journal run while a lock taken a moment ago is held leaves the pane's crash banner off", async ($, on) => {
+  const at = Date.parse('2026-10-16T12:00:00.000Z')
+  const lock = `${FILE}.agent-board-lock`
+  const world: World = {
+    files: new Map([[FILE, '## demo-1\n### Demo task\n- [?] Demo step\n']]),
+    mtime: 1,
+    at,
+    hasTasks: true,
+    store: { lang: 'en', autoConnectOff: true, inboxDone: {}, notifyOff: true },
+  }
+  engineBeneath(on, world)
+  await $.session.start({ cwd: '/work/demo-1', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
+  // A writer took the lock this instant and has not finished its record. The owner
+  // cannot be read, as in the stuck row above, so only the lock's age keeps the banner off.
+  world.files.set(lock, '{"version":1')
+  world.mtimes = { ...world.mtimes, [lock]: at }
+  await ui.press({ key: 'demo-1::Demo task::0::done' })
+  expect(await ui.find({ type: 'Text', text: EN.sharedLockTerminal })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: EN.journalFailed })).toBeUndefined()
+  expect(world.files.get(JOURNAL)).toBeUndefined()
+  world.files.delete(lock)
+  await $.turn.start({ text: 'Continue demo', turnId: 'live-lock-journal-retry' })
+  expect(world.files.get(JOURNAL)).toContain(' · Demo step')
   await ui.unmount()
 })
 
@@ -3119,7 +3172,7 @@ test('the footer status names /progress when no surface places panes', async ($,
   world.files.set(FILE, JOBS)
   world.mtime += 1
   await clock.advance(2000)
-  expect(seen.status.at(-1)).toContain(' · ')
+  expect(seen.status.at(-1)).not.toContain(' · ')
   expect(seen.status.at(-1)).toContain(ZH_CN.statusBoardPage)
   expect(world.surfaceCalls).toBe(surfaceCalls)
 })
@@ -3146,7 +3199,7 @@ test('session start survives an engine without session surfaces and shows no boa
   await clock.advance(10)
   expect(started.cwd).toBe('/work/demo')
   expect(world.paneOpenCalls).toBe(1)
-  expect(seen.status.at(-1)).toBe(`⚠ ${EN.statusWaiting(1)}`)
+  expect(seen.status.at(-1)).toBeUndefined()
 })
 
 test('a terminal that binds after session start clears the board-page hint', async ($, on) => {
@@ -3154,15 +3207,14 @@ test('a terminal that binds after session start clears the board-page hint', asy
   const clock = engineBeneath(on, world)
   const seen = outside(on, world)
   await $.session.start({ cwd: '/work/demo', surface: 'terminal', isInteractive: true })
-  const normalStatus = `⚠ ${EN.statusWaiting(1)}`
-  expect(seen.status.at(-1)).toBe(`${normalStatus} · ${EN.statusBoardPage}`)
+  expect(seen.status.at(-1)).toBe(EN.statusBoardPage)
   world.hasBrokenSurfaces = true
   await clock.advance(30000)
-  expect(seen.status.at(-1)).toBe(`${normalStatus} · ${EN.statusBoardPage}`)
+  expect(seen.status.at(-1)).toBe(EN.statusBoardPage)
   world.hasBrokenSurfaces = false
   world.hasNoSurface = false
   await clock.advance(30000)
-  expect(seen.status.at(-1)).toBe(normalStatus)
+  expect(seen.status.at(-1)).toBeUndefined()
   expect(world.paneOpenCalls ?? 0).toBe(0)
   const surfaceCalls = world.surfaceCalls
   await clock.advance(30000)
@@ -3176,11 +3228,10 @@ test('a terminal that binds after the pane found no surface at session start cle
   await $.session.start({ cwd: '/work/demo', surface: 'terminal', isInteractive: true })
   await clock.advance(10)
   expect(world.paneOpenCalls).toBe(1)
-  const normalStatus = `⚠ ${EN.statusWaiting(1)}`
-  expect(seen.status.at(-1)).toBe(`${normalStatus} · ${EN.statusBoardPage}`)
+  expect(seen.status.at(-1)).toBe(EN.statusBoardPage)
   world.hasNoSurface = false
   await clock.advance(30000)
-  expect(seen.status.at(-1)).toBe(normalStatus)
+  expect(seen.status.at(-1)).toBeUndefined()
 })
 
 test('the footer status is unchanged when the pane is placed', async ($, on) => {
@@ -3188,7 +3239,7 @@ test('the footer status is unchanged when the pane is placed', async ($, on) => 
   engineBeneath(on, world)
   const seen = outside(on, world)
   await $.session.start({ cwd: '/work/demo', surface: 'terminal', isInteractive: true })
-  expect(seen.status.at(-1)).toBe(`⚠ ${EN.statusWaiting(1)}`)
+  expect(seen.status.at(-1)).toBeUndefined()
   const opened = await $.command.run({ ...TIDY, args: '' })
   expect(opened.text).toBe(EN.paneOpened)
   expect(opened.text).not.toContain(FILE)
@@ -3259,10 +3310,9 @@ test('the footer status shows the waiting count and /agent-board when no surface
   for (const lang of ['en', 'zh-TW', 'zh-CN'] as const) {
     const s = STRINGS[lang]
     await $.command.run({ ...TIDY, args: `lang ${lang}` })
-    const normalStatus = `⚠ ${s.statusWaiting(1)}`
-    expect(seen.status.at(-1)).toBe(`${normalStatus} · ${s.statusBoardPage}`)
+    expect(seen.status.at(-1)).toBe(s.statusBoardPage)
     expect(seen.status.at(-1)).toContain('/agent-board')
-    expect(seen.status.at(-1)).toContain(s.statusWaiting(1))
+    expect(seen.status.at(-1)).not.toContain(s.statusWaiting(1))
   }
 })
 
@@ -3414,7 +3464,7 @@ test('with the pane closed, the line under the prompt carries the progress', asy
   const seen = outside(on, world)
   await start($, '幫我重做進度面板')
   await $.tool.call({ tool: 'TaskCreate', subject: '讀 API', description: '' })
-  expect(seen.status.at(-1)).toBe('⚠ 1 件等你 · 0/1 · 讀 API')
+  expect(seen.status.at(-1)).toBe('0/1 · 讀 API')
 
   // Opened, the pane says it all, so the line is cleared.
   await $.command.run({ ...TIDY, args: '' })
