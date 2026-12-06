@@ -95,7 +95,7 @@ const surfacesOf = (v, messaging, now, page = messaging) => {
 
 // The page's own card line (receiptLine in hooks/serve.ts), run on the receipt the board sends, as
 // tests/delivery-states.test.mjs runs it. A card whose message failed offers Send again (`serveRetry`).
-const pageButtons = receipt => {
+const pageButtons = (receipt, agent = 'codex', canSend = true) => {
   const page = serve.servePage(en, 'synthetic')
   const pageFunction = name => {
     const start = page.indexOf(`\n  function ${name}(`)
@@ -103,7 +103,7 @@ const pageButtons = receipt => {
     return page.slice(start, page.indexOf('\n  }\n', start) + 4)
   }
   // Before #2150 the page kept its own failed rule, receiptFailed.
-  const names = ['isEndedUncertainReceipt', 'releaseFinishedAttempt', ...(page.includes('\n  function receiptFailed(') ? ['receiptFailed'] : []), 'shownLine', 'receiptLine']
+  const names = ['isEndedUncertainReceipt', 'releaseFinishedAttempt', ...(page.includes('\n  function receiptFailed(') ? ['receiptFailed'] : []), 'shownLine', 'claudeReceipt', 'receiptLine']
   const node = (tag, cls, text) => {
     const one = { tag, cls, text, children: [], attributes: {} }
     one.setAttribute = (name, value) => { one.attributes[name] = value }
@@ -111,12 +111,12 @@ const pageButtons = receipt => {
   }
   const scope = {
     el: node, add: (parent, ...kids) => { parent.children.push(...kids.filter(Boolean)); return parent }, w: key => key, button: label => node('button', '', label),
-    dismissButton: label => node('button', '', label), copy() {}, clearEnqueueResult() {}, isClaudeAgent: agent => agent === 'claude', agentName: agent => agent,
+    dismissButton: label => node('button', '', label), copy() {}, clearEnqueueResult() {}, isClaudeAgent: a => a === 'claude', agentName: a => a,
     sentLast: { k: { text: 'Synthetic answer', again() {} } }, messageAttempts: {},
   }
   runInNewContext(page.match(/\n {2}var ENDED_UNCERTAIN_ERRORS = .*;\n/)[0] + names.map(pageFunction).join('\n'), scope)
   const buttons = one => one === null ? [] : [...(one.tag === 'button' ? [one.text] : []), ...one.children.flatMap(buttons)]
-  return buttons(scope.receiptLine(receipt, 'k', 'codex', true))
+  return buttons(scope.receiptLine(receipt, 'k', agent, canSend))
 }
 
 test('an ended-uncertain receipt reads failed on the page and offers a retry', () => {
@@ -140,6 +140,54 @@ test('an ended-uncertain receipt reads failed on the page and offers a retry', (
   assert.equal(queued?.shown?.state, 'queued')
   assert.equal('isFailed' in queued, false)
   assert.deepEqual(pageButtons(queued), [])
+})
+
+test('a Claude card offers Send again when its turn ended uncertain, keeps rejected retry, and preserves other branches (#2220)', () => {
+  const now = NOW + MINUTE
+  const v = viewAt(now, asking(1).replace('agent=codex', 'agent=claude'))
+  v.waiting[0].questionId = QUESTION
+  const claudeTarget = hooks.mailboxId('claude', SESSION)
+  const claudeTo = `claude:${SESSION}`
+  const claudeReceiptOf = (name, fields = {}, dropMailbox = false) => {
+    const m = messagingOf(name, { from: 'board', to: claudeTo, target: claudeTarget, answers: QUESTION, ...fields })
+    const msg = {
+      ...m,
+      mailboxes: dropMailbox ? [] : m.mailboxes.map(one => ({ ...one, agent: 'claude', id: claudeTarget })),
+      messages: m.messages.map(one => ({ ...one, from: 'board', to: claudeTo, target: claudeTarget, answers: QUESTION, ...fields })),
+    }
+    return surfacesOf(v, msg, now).page.asks[0]?.receipt
+  }
+
+  // 1. Ended uncertain offers Send again when canSend is true, and keeps Copy when canSend is false.
+  const ended = claudeReceiptOf('turnEnded')
+  assert.equal(ended?.isFailed, true)
+  assert.deepEqual(pageButtons(ended, 'claude', true), ['serveRetry', 'serveCopyMessage'])
+  assert.deepEqual(pageButtons(ended, 'claude', false), ['serveCopyMessage'])
+
+  // 2. Rejected keeps Send again and Copy message.
+  const rejected = claudeReceiptOf('rejected')
+  assert.equal(rejected?.isFailed, true)
+  assert.deepEqual(pageButtons(rejected, 'claude', true), ['serveRetry', 'serveCopyMessage'])
+
+  // 3. Acknowledged shows no buttons.
+  const acked = claudeReceiptOf('acknowledged')
+  assert.deepEqual(pageButtons(acked, 'claude', true), [])
+
+  // 4. Queued keeps Take back, and queued whose surface was lost keeps Copy + Take back without Send again.
+  const queued = claudeReceiptOf('queuedForHook')
+  assert.deepEqual(pageButtons(queued, 'claude', true), ['messageTakeBack'])
+  const lost = claudeReceiptOf('queuedForHook', { surface: SURFACE_IDS.cli }, true)
+  assert.equal(lost?.isSurfaceLost, true)
+  assert.equal(lost?.isFailed, true)
+  assert.deepEqual(pageButtons(lost, 'claude', true), ['serveCopyMessage', 'messageTakeBack'])
+
+  // 5. Expired and unconfirmed non-failed preserve Copy-only and Copy + Dismiss respectively.
+  const expired = claudeReceiptOf('expired')
+  assert.equal('isFailed' in expired, false)
+  assert.deepEqual(pageButtons(expired, 'claude', true), ['serveCopyMessage'])
+  const unconfirmed = claudeReceiptOf('turnEnded', { error: 'ACK_MISSING' })
+  assert.equal('isFailed' in unconfirmed, false)
+  assert.deepEqual(pageButtons(unconfirmed, 'claude', true), ['serveCopyMessage', 'messageDismiss'])
 })
 
 test('a message held for a running app turn reads accepted in the terminal board, the pane and --json', () => {
