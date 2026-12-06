@@ -52,6 +52,112 @@ test('a new start or finder in a setup, launcher or board file fails unless its 
   assert.deepEqual(alone(added('scripts/setup-agent.mjs', '  const child = startOwn(script, [])')), [])
 })
 
+test('a start or finder split across lines fails unless marked, while multi-line imports, member calls and comments pass (#2219)', () => {
+  const alone = rows => checkAdded(rows, config, undefined, { readFile: () => undefined })
+  const rows = (path, ...texts) => texts.map((text, i) => ({ path, line: 7 + i, text }))
+  const checkFile = (path, source, addedLineNums) => {
+    const lines = source.split(/\r?\n/)
+    return checkAdded(
+      addedLineNums.map(line => ({ path, line, text: lines[line - 1] })),
+      config,
+      undefined,
+      { files: { [path]: source } },
+    )
+  }
+
+  // 1. Standalone split calls fail on the name line.
+  {
+    const hits = alone(rows('scripts/board-cli.ts', '  const child = spawn', '    (file, args)'))
+    assert.equal(hits.length, 1)
+    assert.equal(hits[0].rule, 'start-through-child-start')
+    assert.equal(hits[0].line, 7)
+  }
+  {
+    const hits = alone(rows('scripts/setup-agent.mjs', '  const found = findOnPath', "    (['codex'])"))
+    assert.equal(hits.length, 1)
+    assert.equal(hits[0].rule, 'start-through-child-start')
+    assert.equal(hits[0].line, 7)
+  }
+  for (const pair of [['  const child = spawn', '    ?.(file, args)'], ['  const child = spawn?.', '    (file, args)']]) {
+    const hits = alone(rows('scripts/board-cli.ts', ...pair))
+    assert.equal(hits.length, 1, pair.join(' / '))
+    assert.equal(hits[0].line, 7)
+  }
+  {
+    const hits = alone(rows('scripts/board-cli.ts', '  const child = spawn', '    // comment', '    (file, args)'))
+    assert.equal(hits.length, 1)
+    assert.equal(hits[0].line, 7)
+  }
+
+  // 2. Marked split calls.
+  assert.deepEqual(alone(rows('scripts/board-cli.ts', '  const child = spawn // start-ok: helper', '    (file, args)')), [])
+  {
+    const hits = alone(rows('scripts/board-cli.ts', '  const child = spawn // start-ok:', '    (file, args)'))
+    assert.equal(hits.length, 1)
+    assert.equal(hits[0].line, 7)
+  }
+
+  // 3. Full-file context (options.files).
+  {
+    const src = 'const child = spawn\n  (file, args)\n'
+    const both = checkFile('scripts/board-cli.ts', src, [1, 2])
+    assert.equal(both.length, 1)
+    assert.equal(both[0].line, 1)
+    const headOnly = checkFile('scripts/board-cli.ts', src, [1])
+    assert.equal(headOnly.length, 1)
+    assert.equal(headOnly[0].line, 1)
+    const openOnly = checkFile('scripts/board-cli.ts', src, [2])
+    assert.equal(openOnly.length, 1)
+    assert.equal(openOnly[0].line, 2)
+  }
+  assert.deepEqual(checkFile('scripts/board-cli.ts', 'const child = spawn // start-ok: helper\n  (file, args)\n', [2]), [])
+  assert.deepEqual(checkFile('scripts/board-cli.ts', 'const child = spawn\n  (file, args) // start-ok: helper\n', [2]), [])
+  {
+    const blockSrc = 'const child = spawn /* note\n  */ (file, args)\n'
+    const hits = checkFile('scripts/board-cli.ts', blockSrc, [1, 2])
+    assert.equal(hits.length, 1)
+    assert.equal(hits[0].line, 1)
+  }
+
+  // 4. Passing cases (must NOT false-positive).
+  assert.deepEqual(alone(rows('scripts/board-cli.ts', 'import {', '  spawn,', '  spawnSync', "} from 'node:child_process'")), [])
+  assert.deepEqual(alone(rows('scripts/board-cli.ts', '  const fn = spawn', '  return fn')), [])
+  assert.deepEqual(alone(rows('scripts/board-cli.ts', '  const m = /x/.exec', '    (text)')), [])
+  assert.deepEqual(alone(rows('scripts/board-cli.ts', '  const m = /x/.', '    exec', '    (text)')), [])
+  assert.deepEqual(alone(rows('scripts/board-cli.ts', '// spawn', '(a + b)')), [])
+  assert.deepEqual(alone(rows('scripts/board-cli.ts', "'spawn'", '(a + b)')), [])
+  assert.deepEqual(alone(rows('scripts/board-cli.ts', '  const fn = spawn', '  // (not a call)')), [])
+  assert.deepEqual(alone(rows('scripts/board-cli.ts', '  const fn = spawn', '  "(not a call)"')), [])
+  assert.deepEqual(alone([{ path: 'scripts/board-cli.ts', line: 7, text: '  const fn = spawn' }, { path: 'scripts/board-cli.ts', line: 20, text: '  (a + b)' }]), [])
+  assert.deepEqual(alone([{ path: 'scripts/board-cli.ts', line: 7, text: '  const fn = spawn' }, { path: 'scripts/setup-agent.mjs', line: 8, text: '  (a + b)' }]), [])
+
+  // 5. CLI end-to-end check in a temp git repo.
+  const dir = mkdtempSync(join(tmpdir(), 'code-rules-split-'))
+  try {
+    const git = (...args) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', ...args], { cwd: dir, encoding: 'utf8' })
+    const run = head => spawnSync(process.execPath, [script, '--repo-dir', dir, '--base', 'main', '--head', head], { encoding: 'utf8' })
+    git('init', '-q', '-b', 'main')
+    mkdirSync(join(dir, 'scripts'))
+    writeFileSync(join(dir, 'scripts', 'code-rules.json'), JSON.stringify({ setTimeoutFiles: [] }))
+    writeFileSync(join(dir, 'scripts', 'board-cli.ts'), 'export const a = 1\n')
+    git('add', '.'); git('commit', '-q', '-m', 'base')
+
+    git('checkout', '-q', '-b', 'bad-split', 'main')
+    writeFileSync(join(dir, 'scripts', 'board-cli.ts'), 'const child = spawn\n  (file, args)\n')
+    git('add', '.'); git('commit', '-q', '-m', 'bad-split')
+
+    git('checkout', '-q', '-b', 'good-import', 'main')
+    writeFileSync(join(dir, 'scripts', 'board-cli.ts'), "import {\n  spawn,\n  spawnSync\n} from 'node:child_process'\n")
+    git('add', '.'); git('commit', '-q', '-m', 'good-import')
+
+    const bad = run('bad-split')
+    assert.equal(bad.status, 1)
+    assert.match(bad.stderr, /FAIL scripts\/board-cli\.ts:1: \[start-through-child-start\]/)
+    const good = run('good-import')
+    assert.equal(good.status, 0, good.stderr)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
 test('a committed .only in a test file fails and a normal test passes', () => {
   const [failure] = check(added('tests/x.test.mjs', `test${ONLY}('one', () => {})`))
   assert.equal(failure.rule, 'only-in-tests')
