@@ -770,6 +770,22 @@ describe('setup --remove', { concurrency: 4 }, () => {
    } catch (error) { const log = join(home, 'temp-exits.log'); error.message += `\nTEMP exits:\n${existsSync(log) ? readFileSync(log, 'utf8') : 'none'}`; throw error }
   }))
 
+  // TEMP (#2329): the remove preview, 160 times with 8 at once, to load the runner; every failed run's stderr is kept.
+  test('TEMP remove preview under load', { timeout: 600000 }, () => removeHome('setup-remove-2329-load-', async ({ home }) => {
+    const env = makeEnv(home)
+    const failed = []
+    let next = 0
+    const worker = async () => {
+      while (next < 160) {
+        next += 1
+        const result = await runNode(installer, ['--home', home, '--lang', 'en', '--remove', '--agent', 'cursor', '--json'], { cwd: home, env, timeout: 120000 })
+        if (result.status !== 0) failed.push(`exit ${result.status}: ${String(result.stderr).split(tmpdir()).join('<tmp>').slice(0, 1500)}`)
+      }
+    }
+    await Promise.all(Array.from({ length: 8 }, worker))
+    assert.deepEqual(failed, [], `${failed.length} of 160 previews failed:\n${failed.slice(0, 5).join('\n---\n')}`)
+  }))
+
   test('terminal remove takes only the agents its question named when another setup adds one while it waits', () => removeHome('setup-remove-2146-scope-', async ({ home }) => {
     const preload = join(home, 'install-at-question.cjs')
     writeFileSync(preload, [
