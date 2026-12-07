@@ -97,7 +97,7 @@ const fixture = async (folder, fn) => {
     const spawnAsync = (event, fields = {}, opts = {}) => new Promise((resolve, reject) => {
       const child = spawn(process.execPath, [script, '--home', home, '--data-dir', root, '--progress-file', progress,
         '--agent', 'antigravity', '--agent-status', '--state', 'waiting', '--event', event,
-        '--hook-deadline', String(opts.deadline ?? Date.now() + (opts.deadlineMs ?? 6000)),
+        '--hook-deadline', String(opts.deadline ?? Date.now() + (opts.deadlineMs ?? 6000)), ...(opts.args ?? []),
       ], { cwd: home, env: { ...env, ...opts.env }, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
       children.add(child)
       let stdout = '', stderr = ''
@@ -1376,9 +1376,14 @@ test('isAgyPrintRun reads print mode from agy\'s own command line only', () => {
     assert.equal(delivery.isAgyPrintRun(line), true, line)
   }
   for (const line of ['agy', 'agy -i "Blue or green?"', 'agy --prompt-interactive "ask -p"', 'agy --continue -i hi', 'agy -i hi -- -p',
-    'node agy.js -p hi', 'C:\\Windows\\system32\\cmd.exe /d /s /c "agy -p hi"', 'agy-helper -p', '']) {
+    'node agy.js -p hi', 'C:\\Windows\\system32\\cmd.exe /d /s /c "agy -p hi"', 'agy-helper -p', '',
+    // Windows quotes inside one word (CommandLineToArgvW): an escaped quote, a doubled one, backslashes before a quote.
+    'agy -i "Explain \\" -p \\" now"', 'agy -i "say ""-p"" twice"', 'agy -i "C:\\dir\\\\" -- -p', 'agy -i a\\\\\\"b" -p"']) {
     assert.equal(delivery.isAgyPrintRun(line), false, line)
   }
+  assert.deepEqual(delivery.commandWords('agy -i "Explain \\" -p \\" now"'), ['agy', '-i', 'Explain " -p " now'])
+  assert.deepEqual(delivery.commandWords('agy -i "say ""-p"" twice" x'), ['agy', '-i', 'say "-p" twice', 'x'])
+  assert.deepEqual(delivery.commandWords('"C:\\Program Files\\agy\\agy.exe" -i "C:\\dir\\\\" "" a\\\\\\"b'), ['C:\\Program Files\\agy\\agy.exe', '-i', 'C:\\dir\\', '', 'a\\"b'])
 })
 
 test('agy StopHold does not hold a headless agy -p run when no board page was seen, and still holds an interactive agy window', async () => {
@@ -1447,6 +1452,25 @@ test('agy StopHold holds a headless agy -p run only as the 30 s hold does: while
       assert.ok(srv.pingHolds.some(one => one !== undefined), `${layout.name}: the short hold did look`)
       assert.ok(srv.pingLongs.every(one => one === undefined), `${layout.name}: no look said it was the long hold`)
       assert.equal(srv.pingEnds.filter(one => one === '1').length, 1, layout.name)
+    })
+  }
+})
+
+test("agy StopHold ends a headless agy -p run at StopWait's own end, counted from the hook's start, however long the reads before it took", async () => {
+  for (const layout of agyLayouts) {
+    await fixture('antigravity-cli', async f => {
+      f.say('Blue or green?')
+      f.writeWaitingBlock()
+      const srv = await f.startStandInServer(100)
+      const run = await agyRun(f, layout, 'agy -p "Ask me one question and nothing else: Blue or green?"')
+      // The hook started 25 s ago (a slow start, slow process reads): StopWait's end, 29 s from it, is 4 s away, well within its 28 s cap.
+      const started = Date.now() - 25_000
+      const res = await f.spawnAsync('StopHold', {}, { deadlineMs: 60_000, args: ['--hook-started', String(started)], env: { AGENT_BOARD_HOOK_PARENT: String(run.parent) } })
+      run.kill()
+      assert.equal(res.status, 0, res.stderr)
+      assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {}, layout.name)
+      assert.ok(srv.pingHolds.some(one => one !== undefined), `${layout.name}: the short hold did look`)
+      assert.ok(Date.now() - started < 30_000, `${layout.name}: ended ${Date.now() - started} ms after the hook started`)
     })
   }
 })

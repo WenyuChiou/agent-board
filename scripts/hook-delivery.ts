@@ -613,7 +613,9 @@ export const deliverAntigravityStopWait = async (
 ): Promise<boolean> => {
   // Turned off before the hold starts when the run turns out headless; read at each use, below.
   let isLong = isLongAsked
-  const { session, raw, progress, home, root, hookDeadline, s, workerAccepts, hash, readLocal, atomic, checkDeadline } = delivery
+  const { session, raw, progress, home, root, hookStarted, s, workerAccepts, hash, readLocal, atomic, checkDeadline } = delivery
+  // Brought forward to StopWait's own end when a headless run gets the 30 s hold (#2322); read at each use, below.
+  let { hookDeadline } = delivery
   if (antigravitySurface(raw.transcriptPath, raw.artifactDirectoryPath) !== SURFACE_IDS.antigravityTui) return false
   const termination = raw.terminationReason
   if (termination !== undefined && termination !== '' && termination !== 'NO_TOOL_CALL') return false
@@ -741,7 +743,12 @@ export const deliverAntigravityStopWait = async (
     // A headless run (#2322) is held as StopWait holds: up to its cap, and only while a page was seen. What the long hold
     // read to start stays as it is: the settled mark is a mark the 30 s hold compares as well, and agy's log watch, which also
     // ends the hold when agy reads typed text or quits, reads only what agy logs from now on.
-    if (run.isPrint) isLong = false
+    // Its end is StopWait's, counted from the hook's start as the hook worker counts it (its timeout less a second), so the
+    // reads before the hold do not lengthen it.
+    if (run.isPrint) {
+      isLong = false
+      hookDeadline = Math.min(hookDeadline, (hookStarted ?? Date.now()) + hookTimeout('antigravity', 'StopWait') - 1000)
+    }
   }
   // The hold tells the board it is looking (#2045) only once a page was seen, so a hold that is about to end never makes the board read `now`.
   const holdId = mailboxId('antigravity', session)
@@ -841,14 +848,32 @@ const isAlive = (pid: number): boolean => {
   try { process.kill(pid, 0); return true } catch (error) { return (error as NodeJS.ErrnoException).code === 'EPERM' }
 }
 
-// A command line's words: white space splits them, except inside double quotes, which are dropped (Windows' CommandLine and a
-// test's table; Linux gives the words themselves).
-const commandWords = (line: string): string[] => {
+// A command line's words as a Windows program reads its own (CommandLineToArgvW, Windows' CommandLine and a test's table; Linux
+// gives the words themselves): white space splits them outside double quotes; 2n backslashes before a quote are n and the
+// quote opens or closes, 2n+1 are n and a quote that is text; `""` inside quotes is a quote that is text; other backslashes
+// are text.
+export const commandWords = (line: string): string[] => {
   const words: string[] = []
   let word: string | null = null
   let isQuoted = false
-  for (const char of line) {
-    if (char === '"') { isQuoted = !isQuoted; word ??= ''; continue }
+  for (let at = 0; at < line.length; at += 1) {
+    const char = line[at] as string
+    if (char === '\\') {
+      let count = 0
+      while (line[at + count] === '\\') count += 1
+      if (line[at + count] !== '"') { word = (word ?? '') + '\\'.repeat(count); at += count - 1; continue }
+      word = (word ?? '') + '\\'.repeat(Math.floor(count / 2))
+      at += count
+      if (count % 2 === 1) word += '"'
+      else isQuoted = !isQuoted
+      continue
+    }
+    if (char === '"') {
+      if (isQuoted && line[at + 1] === '"') { word = (word ?? '') + '"'; at += 1; continue }
+      isQuoted = !isQuoted
+      word ??= ''
+      continue
+    }
     if (!isQuoted && /\s/.test(char)) { if (word !== null) words.push(word); word = null; continue }
     word = (word ?? '') + char
   }

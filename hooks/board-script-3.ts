@@ -1688,6 +1688,7 @@ export const LINES = [
 "        home,",
 "        root,",
 "        hookDeadline,",
+"        hookStarted: started,",
 "        s,",
 "        workerAccepts,",
 "        hash: hash2,",

@@ -1667,7 +1667,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     }
     if (mode === '--agent-status' && agent === 'antigravity' && (current?.event === 'StopWait' || current?.event === 'StopHold')) {
       const delivered = await deliverAntigravityStopWait({
-        session: current.session, raw, progress, home, root, hookDeadline, s, workerAccepts, hash, readLocal, atomic, checkDeadline,
+        session: current.session, raw, progress, home, root, hookDeadline, hookStarted: started, s, workerAccepts, hash, readLocal, atomic, checkDeadline,
       }, current.event === 'StopHold')
       if (!delivered) output({})
       return true
