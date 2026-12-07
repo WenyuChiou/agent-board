@@ -57,8 +57,8 @@ export const findProgram = (name, { named, extensions = ['.exe', '.cmd', '.ps1']
 
 const systemRoot = env => env.SystemRoot || process.env.SystemRoot || 'C:\\Windows'
 // The program, arguments and options a start hands to spawn; exported for its test (row 25).
-export const prepare = (file, args, { beforeYes, tools = [], ...options } = {}) => {
-  if (!isPermitted && beforeYes !== 'recorded-node') throw Object.assign(new Error('START_BEFORE_YES'), { code: 'START_BEFORE_YES' })
+export const prepare = (file, args, { tools = [], ...options } = {}) => {
+  if (!isPermitted) throw Object.assign(new Error('START_BEFORE_YES'), { code: 'START_BEFORE_YES' })
   const env = options.env ?? process.env, root = systemRoot(env), isWindows = process.platform === 'win32'
   const kept = Object.fromEntries(Object.entries(env).filter(([key]) => key.toLowerCase() !== 'path'))
   // A PATH built here, never inherited and never empty: Node's folder for a program that starts `env node`, the program's own
@@ -114,8 +114,7 @@ const helper = (file, args, options = {}) => {
 export const startHelper = (file, args, options) => spawn(...helper(file, args, options))
 export const startHelperSync = (file, args, options) => spawnSync(...helper(file, args, options))
 
-// A program that is not ours, after the yes. `beforeYes: 'recorded-node'` is the one named exception (the probe of a Node the
-// install record names, #2215).
+// A program that is not ours, only after the yes.
 export const startProgram = (file, args, options = {}) => spawn(...prepare(file, args, options))
 export const startProgramSync = (file, args, options = {}) => spawnSync(...prepare(file, args, options))
 

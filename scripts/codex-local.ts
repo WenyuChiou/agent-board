@@ -6,7 +6,8 @@ import { performance } from 'node:perf_hooks'
 import { pathToFileURL } from 'node:url'
 import { deflateRawSync, inflateRawSync } from 'node:zlib'
 import { installCommand, installContext } from './setup-command.mjs'
-import { findProgram, permitStarts, startProgramSync, useDataFolder } from './child-start.mjs'
+import { findProgram, permitStarts, useDataFolder } from './child-start.mjs'
+import { isNodeExecutable } from './node-executable'
 import { isNewer, newestUse } from './setup-discovery.mjs'
 import { blockClaimOf, blockHostOf, boardConfirmedReport, claimText, cleanAntigravityIdentity, codexClaimOf, codexEvent, codexEvents, codexReport, dropCodexBlock, folderProject, isLifecycleStep, limitReport, localAgentLifecycleStep, planReport, hookParentClaim, putCodexBlock, questionSteps, resolveAntigravityIdentity, seenClaimOf, sessionTitle, validateCodexReport } from '../hooks/codex'
 import type { AntigravityIdentity, CodexReport } from '../hooks/codex'
@@ -1859,7 +1860,6 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   // rewriting a command would drop the approval its host bound to it (#1662). Every path asked
   // about here comes from setup's own records, so it was a working Node by any name when written.
   const keptNodes = new Map<string, boolean>()
-  let needsNodeProbe = false
   const isKeptNode = (path: string): boolean => {
     if (!isAbsolute(path)) return false
     const known = keptNodes.get(path)
@@ -1870,17 +1870,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         if (!kept.isFile()) return false
         if (kept.ino > 0n && kept.dev === running.dev && kept.ino === running.ino) return true
       } catch { return false }
-      if (isInspectOnly) {
-        if (realOf(path) === realOf(process.execPath)) return true
-        needsNodeProbe = true
-        return true
-      }
-      // Another program in that place is not kept. A probe that runs out of time keeps it, so a
-      // slow computer does not change the command (#625). SIGKILL, since a program may ignore SIGTERM. This is the one start
-      // allowed before the yes (`beforeYes`): its path is setup's own record, and it runs from the data folder with a built PATH (#2215).
-      const probe = startProgramSync(path, ['-p', 'process.release.name'], { beforeYes: 'recorded-node', encoding: 'utf8', windowsHide: true, timeout: 5000, killSignal: 'SIGKILL', maxBuffer: 4096 })
-      if ((probe.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT') return true
-      return probe.error === undefined && probe.status === 0 && probe.stdout.trim() === 'node'
+      return isNodeExecutable(path)
     }
     const isKept = decide()
     keptNodes.set(path, isKept)
@@ -2516,7 +2506,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     if (local?.inspectSetup !== undefined) {
       const connector = local.connector
       if (connector === undefined) {
-        local.inspectSetup({ installed: installed && needsNodeProbe ? null : installed, ...(installed && agent === 'hermes' ? { hermesTrust: hermesTrust() } : {}) })
+        local.inspectSetup({ installed, ...(installed && agent === 'hermes' ? { hermesTrust: hermesTrust() } : {}) })
       } else {
         const connectedPath = (agent === 'hermes' ? connector.hermesProgress : undefined) ?? connector.connectedProgress ?? progress
         const ctx = connectorContext(connectedPath, connector.codexCommands?.[configs.codex!])
