@@ -60,10 +60,10 @@ const fixture = async (folder, fn) => {
       AGENT_BOARD_TEST_PID: String(process.pid), XDG_RUNTIME_DIR: join(home, 'runtime'),
       LOCALAPPDATA: join(home, 'AppData', 'Local'), APPDATA: join(home, 'AppData', 'Roaming'),
       // The process agy started the hook worker from, as the worker names it, and its row in a synthetic process table (`pid
-      // ppid startMs`): here the test process, its own parent, so the long hold sees agy alive (#2045).
+      // ppid startMs [command line]`): here the test process, its own parent, so the long hold sees agy alive (#2045).
       AGENT_BOARD_HOOK_PARENT: String(process.pid), AGENT_BOARD_TEST_PROCESS_TABLE: join(home, 'process-table.txt'),
     }
-    const addProcess = (pid, ppid, started = Date.now()) => appendFileSync(env.AGENT_BOARD_TEST_PROCESS_TABLE, `${pid} ${ppid} ${started}
+    const addProcess = (pid, ppid, started = Date.now(), command = '') => appendFileSync(env.AGENT_BOARD_TEST_PROCESS_TABLE, `${pid} ${ppid} ${started}${command ? ` ${command}` : ''}
 `)
     writeFileSync(env.AGENT_BOARD_TEST_PROCESS_TABLE, '')
     addProcess(process.pid, process.pid)
@@ -1348,6 +1348,105 @@ test('agy StopHold does not start when the hook worker names no process it was s
       assert.equal(res.status, 0, res.stderr)
       assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {}, parent)
       assert.ok(srv.pingHolds.every(one => one === undefined), `no hold with parent ${JSON.stringify(parent)}`)
+    })
+  }
+})
+
+// A headless `agy -p` run (#2322): no window to type into, so the four-hour hold would block the script that ran it. agy's
+// command line says so; the run gets the 30 s hold instead, which holds only while a board page was seen. The two layouts:
+// agy runs the hook through a shell (Windows: cmd), or starts the hook worker itself.
+const agyLayouts = [
+  { name: 'through cmd', rows: (agy, shell, line) => [[agy, process.pid, line], [shell, agy, 'C:\\Windows\\system32\\cmd.exe /d /s /c "node agent-board-hook.mjs"']] },
+  { name: 'started by agy', rows: (agy, shell, line) => [[shell, process.pid, '/bin/bash ./ask.sh'], [agy, shell, line]], parent: (agy, shell) => [agy, shell] },
+]
+const agyRun = async (f, layout, line) => {
+  const one = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true })
+  const two = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true })
+  f.children.add(one); f.children.add(two)
+  // `through cmd`: one is agy, two the shell under it (the hook worker's parent). `started by agy`: two is agy, under one.
+  const [agy, shell] = layout.parent ? layout.parent(two.pid, one.pid) : [one.pid, two.pid]
+  let at = Date.now() - 3000
+  for (const [pid, ppid, command] of layout.rows(agy, shell, line)) f.addProcess(pid, ppid, at += 1000, command)
+  return { parent: layout.parent ? agy : shell, kill: () => { one.kill('SIGKILL'); two.kill('SIGKILL') } }
+}
+
+test('isAgyPrintRun reads print mode from agy\'s own command line only', () => {
+  for (const line of ['agy -p "Blue or green?"', 'agy -p="Blue or green?"', '"C:\\Program Files\\agy\\agy.exe" --print "Blue?"',
+    '/usr/local/bin/agy --conversation abc -p hi', 'AGY.EXE --prompt=hi', 'agy --input-format stream-json --output-format stream-json -p=']) {
+    assert.equal(delivery.isAgyPrintRun(line), true, line)
+  }
+  for (const line of ['agy', 'agy -i "Blue or green?"', 'agy --prompt-interactive "ask -p"', 'agy --continue -i hi', 'agy -i hi -- -p',
+    'node agy.js -p hi', 'C:\\Windows\\system32\\cmd.exe /d /s /c "agy -p hi"', 'agy-helper -p', '']) {
+    assert.equal(delivery.isAgyPrintRun(line), false, line)
+  }
+})
+
+test('agy StopHold does not hold a headless agy -p run when no board page was seen, and still holds an interactive agy window', async () => {
+  for (const layout of agyLayouts) {
+    await fixture('antigravity-cli', async f => {
+      f.say('Blue or green?')
+      f.writeWaitingBlock()
+      const srv = await f.startStandInServer(null)
+      const run = await agyRun(f, layout, 'agy -p "Ask me one question and nothing else: Blue or green?"')
+      const t0 = Date.now()
+      const res = await f.spawnAsync('StopHold', {}, { deadlineMs: 9000, env: { AGENT_BOARD_HOOK_PARENT: String(run.parent) } })
+      run.kill()
+      assert.equal(res.status, 0, res.stderr)
+      assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {}, layout.name)
+      assert.ok(Date.now() - t0 < 4000, `${layout.name}: the run returned at once, not at its deadline`)
+      assert.ok(srv.pingHolds.every(one => one === undefined), `${layout.name}: no hold told the board it was looking`)
+      srv.queueReply('msg-after-print', 'Blue after the run')
+      assert.equal(srv.storeState().messages.find(one => one.id === 'msg-after-print').status, 'queued')
+    })
+    // The same rows with an interactive agy: the long hold holds, so the command line is what tells them apart.
+    await fixture('antigravity-cli', async f => {
+      f.say('Blue or green?')
+      f.writeWaitingBlock()
+      const srv = await f.startStandInServer(null)
+      const run = await agyRun(f, layout, 'agy -i "Ask me one question and nothing else: Blue or green?"')
+      const pending = f.spawnAsync('StopHold', {}, { deadlineMs: 9000, env: { AGENT_BOARD_HOOK_PARENT: String(run.parent) } })
+      await waitFor(() => srv.pingLongs.some(one => one === '1'))
+      srv.queueReply('msg-interactive', 'Blue in the window')
+      const res = await pending
+      run.kill()
+      assert.equal(res.status, 0, res.stderr)
+      assert.match(JSON.parse(res.stdout.trim()).reason, /Blue in the window/, layout.name)
+    })
+  }
+})
+
+test('agy StopHold holds a headless agy -p run only as the 30 s hold does: while a page was seen, up to its cap', async () => {
+  for (const layout of agyLayouts) {
+    // An answer sent while the page is open goes into the run's turn.
+    await fixture('antigravity-cli', async f => {
+      f.say('Blue or green?')
+      f.writeWaitingBlock()
+      const srv = await f.startStandInServer(100)
+      const run = await agyRun(f, layout, 'agy -p "Ask me one question and nothing else: Blue or green?"')
+      const pending = f.spawnAsync('StopHold', {}, { deadlineMs: 9000, env: { AGENT_BOARD_HOOK_PARENT: String(run.parent) } })
+      await waitFor(() => srv.pingHolds.some(one => one !== undefined))
+      srv.queueReply('msg-print-page', 'Blue from the page')
+      const res = await pending
+      run.kill()
+      assert.equal(res.status, 0, res.stderr)
+      assert.match(JSON.parse(res.stdout.trim()).reason, /Blue from the page/, layout.name)
+      assert.ok(srv.pingLongs.every(one => one === undefined), `${layout.name}: no look said it was the long hold`)
+    })
+    // No answer: the run returns at the 30 s hold's cap (1 s here), not at the four-hour hook's end.
+    await fixture('antigravity-cli', async f => {
+      f.say('Blue or green?')
+      f.writeWaitingBlock()
+      const srv = await f.startStandInServer(100)
+      const run = await agyRun(f, layout, 'agy -p "Ask me one question and nothing else: Blue or green?"')
+      const t0 = Date.now()
+      const res = await f.spawnAsync('StopHold', {}, { deadlineMs: 15_000, env: { AGENT_BOARD_HOOK_PARENT: String(run.parent), AGENT_BOARD_STOP_WAIT_CAP_MS: '1000' } })
+      run.kill()
+      assert.equal(res.status, 0, res.stderr)
+      assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {}, layout.name)
+      assert.ok(Date.now() - t0 < 6000, `${layout.name}: ended at the short cap, ${Date.now() - t0} ms`)
+      assert.ok(srv.pingHolds.some(one => one !== undefined), `${layout.name}: the short hold did look`)
+      assert.ok(srv.pingLongs.every(one => one === undefined), `${layout.name}: no look said it was the long hold`)
+      assert.equal(srv.pingEnds.filter(one => one === '1').length, 1, layout.name)
     })
   }
 })
