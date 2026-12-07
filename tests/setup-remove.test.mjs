@@ -443,15 +443,17 @@ describe('setup --remove', { concurrency: 4 }, () => {
     child.stdout.on('data', chunk => { stdout += chunk })
     child.stderr.on('data', chunk => { stderr += chunk })
     child.on('error', error => { clearTimeout(timer); rejectRun(error) })
-    child.on('close', status => { clearTimeout(timer); resolveRun({ status, stdout, stderr }) })
+    // A run with EXIT_LOG set (editAtQuestion) also brings back every Node process of it that failed, since setup's own stderr
+    // only says to run again with --json (#2329).
+    child.on('close', status => { clearTimeout(timer); resolveRun({ status, stdout, stderr, exits: env.EXIT_LOG && existsSync(env.EXIT_LOG) ? readFileSync(env.EXIT_LOG, 'utf8') : '' }) })
     if (input === null) child.stdin.end()
     else child.stdin.end(input)
   })
   const nonEmpty = text => text.split(/\r?\n/).filter(line => line.trim() !== '')
   // Takes the whole run, so a remove that ends before its question shows why: its stderr goes in the message (#2329).
-  const splitAt = ({ stdout, stderr }, question = 'Remove now? [y/N]') => {
+  const splitAt = ({ stdout, stderr, exits = '' }, question = 'Remove now? [y/N]') => {
     const at = stdout.indexOf(question)
-    assert.ok(at >= 0, `no question in stdout:\n${stdout}\nstderr:\n${stderr}`)
+    assert.ok(at >= 0, `no question in stdout:\n${stdout}\nstderr:\n${stderr}${exits ? `\nfailed processes:\n${exits}` : ''}`)
     return [nonEmpty(stdout.slice(0, at + question.length)), nonEmpty(stdout.slice(at + question.length))]
   }
   const setupFiles = home => ['agent-board.mjs', 'agent-board-hook.mjs', 'install-codex.json', 'install-cursor.json'].map(name => join(home, '.agent-board', name))
@@ -726,17 +728,21 @@ describe('setup --remove', { concurrency: 4 }, () => {
   }))
 
   // A hook the person edits while remove waits at its question: a preload changes its timeout at the first read of the typed answer.
+  // It also logs every Node process of the run that fails, for a run that ends before its question (#2329).
   const editAtQuestion = (home, file) => {
     const preload = join(home, 'edit-at-question.cjs')
     writeFileSync(preload, [
       "const fs = require('node:fs'); const { syncBuiltinESMExports } = require('node:module')",
+      "const log = process.env.EXIT_LOG; const name = process.argv.slice(1).map(arg => require('node:path').basename(arg)).join(' ').slice(0, 200)",
+      "const say = line => { try { fs.appendFileSync(log, String(line).split(require('node:os').tmpdir()).join('<tmp>') + '\\n') } catch {} }",
+      "process.on('uncaughtExceptionMonitor', error => say(`${name} threw ${error?.stack ?? error}`)); process.on('exit', code => { if (code) say(`${name} exit ${code}`) })",
       "const a = process.argv; if ((a[1] || '').endsWith('setup-agent.mjs') && !a.includes('--apply')) {",
       "  const read = fs.readSync; let isDone = false",
       "  fs.readSync = (fd, ...rest) => { if (fd === 0 && !isDone) { isDone = true; const file = process.env.EDIT_AT_QUESTION; fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('\"timeout\": 3', '\"timeout\": 4')) } return read(fd, ...rest) }",
       "  syncBuiltinESMExports()",
       "}",
     ].join('\n'))
-    return { ...makeEnv(home), ...TTY, EDIT_AT_QUESTION: file, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
+    return { ...makeEnv(home), ...TTY, EDIT_AT_QUESTION: file, EXIT_LOG: join(home, 'failed-processes.log'), NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
   }
 
   test('terminal remove leaves the board running when an agent gains an edited file during the question and its board script stays', () => removeHome('setup-remove-2146-gain-', async ({ home }) => {
