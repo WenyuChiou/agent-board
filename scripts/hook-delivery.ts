@@ -883,11 +883,14 @@ export const commandWords = (line: string): string[] => {
 
 // Whether a command line is a headless agy run (#2322): agy itself (`agy`, `agy.exe`, any folder) with its print flag (`-p`,
 // `--print`, `--prompt`, alone or with `=`) before any `--`. Such a run has no window to type into, and a script may wait on it.
-export const isAgyPrintRun = (command: string | readonly string[] | null | undefined): boolean => {
-  const words = typeof command === 'string' ? commandWords(command) : command ?? []
+// A line whose words lost their bounds (`spaced`: ps's line, macOS) may hold a prompt's words as flags, so only the word right
+// after the program counts there: `agy -p "..."` reads as a print run, `agy -i "Explain the -p option"` as a window.
+export const isAgyPrintRun = (command: string | readonly string[] | { spaced: string } | null | undefined): boolean => {
+  const isSpaced = typeof command === 'object' && command !== null && 'spaced' in command
+  const words = isSpaced ? command.spaced.trim().split(/\s+/) : typeof command === 'string' ? commandWords(command) : command ?? []
   const program = (words[0] ?? '').split(/[\\/]/).pop()?.toLowerCase()
   if (program !== 'agy' && program !== 'agy.exe') return false
-  for (const word of words.slice(1)) {
+  for (const word of isSpaced ? words.slice(1, 2) : words.slice(1)) {
     if (word === '--') return false
     if (/^(?:-p|--print|--prompt)(?:=|$)/.test(word)) return true
   }
@@ -942,7 +945,7 @@ const grokWindows = (session: string, home: string, readLocal: (file: string) =>
 // its parent's (Windows: two CIM rows by pid; elsewhere `ps -p`); null when the shell's row could not be read, and a start of
 // null where one could not. A test process may give a file of `pid ppid startMs` lines instead, so a test pays no system read.
 // `withCommands` (#2322) also reads both command lines (null when one cannot be read).
-type Command = string | string[] | null
+type Command = string | string[] | { spaced: string } | null
 type ShellRow = { ppid: number; started: number | null; parentStarted: number | null; command: Command; parentCommand: Command }
 const shellRow = (shellPid: number, withCommands = false): ShellRow | null => {
   const rows = new Map<number, { ppid: number; started: number | null; command: Command }>()
@@ -994,8 +997,8 @@ const shellRow = (shellPid: number, withCommands = false): ShellRow | null => {
   return { ppid: shell.ppid, started: shell.started, parentStarted: parentRow?.started ?? null, command: shell.command, parentCommand: parentRow?.command ?? null }
 }
 
-// A process's command line off Windows: Linux's own words (/proc), else ps's line, whose words lose their quotes; null when
-// neither can be read.
+// A process's command line off Windows: Linux's own words (/proc), else ps's line (macOS), whose words lose their bounds
+// (`spaced`, read only in part by isAgyPrintRun); null when neither can be read.
 const commandOf = (pid: number): Command => {
   try {
     const words = readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0')
@@ -1003,7 +1006,8 @@ const commandOf = (pid: number): Command => {
     if (words.length > 0) return words
   } catch {}
   try {
-    return execFileSync('/bin/ps', ['-o', 'args=', '-p', String(pid)], { encoding: 'utf8', timeout: GROK_ROW_TIMEOUT_MS, stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, LC_ALL: 'C' } }).trim() || null
+    const line = execFileSync('/bin/ps', ['-o', 'args=', '-p', String(pid)], { encoding: 'utf8', timeout: GROK_ROW_TIMEOUT_MS, stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, LC_ALL: 'C' } }).trim()
+    return line === '' ? null : { spaced: line }
   } catch { return null }
 }
 

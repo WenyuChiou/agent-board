@@ -1381,6 +1381,11 @@ test('isAgyPrintRun reads print mode from agy\'s own command line only', () => {
     'agy -i "Explain \\" -p \\" now"', 'agy -i "say ""-p"" twice"', 'agy -i "C:\\dir\\\\" -- -p', 'agy -i a\\\\\\"b" -p"']) {
     assert.equal(delivery.isAgyPrintRun(line), false, line)
   }
+  // ps's line (macOS) has lost its words' bounds: only the word right after agy counts.
+  for (const [spaced, isPrint] of [['agy -p Blue or green?', true], ['/usr/local/bin/agy --print=hi', true], ['agy --prompt-interactive Explain the -p option', false],
+    ['agy --conversation abc -p hi', false], ['agy -i hi -p', false], ['bash ./ask.sh -p', false]]) {
+    assert.equal(delivery.isAgyPrintRun({ spaced }), isPrint, spaced)
+  }
   assert.deepEqual(delivery.commandWords('agy -i "Explain \\" -p \\" now"'), ['agy', '-i', 'Explain " -p " now'])
   assert.deepEqual(delivery.commandWords('agy -i "say ""-p"" twice" x'), ['agy', '-i', 'say "-p" twice', 'x'])
   assert.deepEqual(delivery.commandWords('"C:\\Program Files\\agy\\agy.exe" -i "C:\\dir\\\\" "" a\\\\\\"b'), ['C:\\Program Files\\agy\\agy.exe', '-i', 'C:\\dir\\', '', 'a\\"b'])
