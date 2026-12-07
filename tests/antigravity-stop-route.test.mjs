@@ -1420,8 +1420,9 @@ test('agy StopHold does not hold a headless agy -p run when no board page was se
   }
 })
 
+// One layout each from here: test 2 covers telling a print run apart in both, and these tests time real holds (CI budget).
 test('agy StopHold holds a headless agy -p run only as the 30 s hold does: while a page was seen, up to its cap', async () => {
-  for (const layout of agyLayouts) {
+  for (const layout of agyLayouts.slice(1)) {
     // An answer sent while the page is open goes into the run's turn.
     await fixture('antigravity-cli', async f => {
       f.say('Blue or green?')
@@ -1457,14 +1458,14 @@ test('agy StopHold holds a headless agy -p run only as the 30 s hold does: while
 })
 
 test("agy StopHold ends a headless agy -p run at StopWait's own end, counted from the hook's start, however long the reads before it took", async () => {
-  for (const layout of agyLayouts) {
+  for (const layout of agyLayouts.slice(0, 1)) {
     await fixture('antigravity-cli', async f => {
       f.say('Blue or green?')
       f.writeWaitingBlock()
       const srv = await f.startStandInServer(100)
       const run = await agyRun(f, layout, 'agy -p "Ask me one question and nothing else: Blue or green?"')
-      // The hook started 25 s ago (a slow start, slow process reads): StopWait's end, 29 s from it, is 4 s away, well within its 28 s cap.
-      const started = Date.now() - 25_000
+      // The hook started 26.5 s ago (a slow start, slow process reads): StopWait's end, 29 s from it, is 2.5 s away, well within its 28 s cap.
+      const started = Date.now() - 26_500
       const res = await f.spawnAsync('StopHold', {}, { deadlineMs: 60_000, args: ['--hook-started', String(started)], env: { AGENT_BOARD_HOOK_PARENT: String(run.parent) } })
       run.kill()
       assert.equal(res.status, 0, res.stderr)
