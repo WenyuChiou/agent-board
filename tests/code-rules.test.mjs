@@ -91,8 +91,14 @@ test('a start or finder split across lines fails unless marked, while multi-line
 
   // 2. Marked split calls.
   assert.deepEqual(alone(rows('scripts/board-cli.ts', '  const child = spawn // start-ok: helper', '    (file, args)')), [])
+  assert.deepEqual(alone(rows('scripts/board-cli.ts', '  const child = spawn', '    (file, args) // start-ok: helper')), [])
   {
     const hits = alone(rows('scripts/board-cli.ts', '  const child = spawn // start-ok:', '    (file, args)'))
+    assert.equal(hits.length, 1)
+    assert.equal(hits[0].line, 7)
+  }
+  {
+    const hits = alone(rows('scripts/board-cli.ts', '  const child = spawn', '    (file, args) // start-ok:'))
     assert.equal(hits.length, 1)
     assert.equal(hits[0].line, 7)
   }
@@ -112,6 +118,8 @@ test('a start or finder split across lines fails unless marked, while multi-line
   }
   assert.deepEqual(checkFile('scripts/board-cli.ts', 'const child = spawn // start-ok: helper\n  (file, args)\n', [2]), [])
   assert.deepEqual(checkFile('scripts/board-cli.ts', 'const child = spawn\n  (file, args) // start-ok: helper\n', [2]), [])
+  assert.deepEqual(checkFile('scripts/board-cli.ts', 'const child = spawn\n  (file, args) // start-ok: helper\n', [1, 2]), [])
+  assert.deepEqual(checkFile('scripts/board-cli.ts', 'const child = spawn\n  (file, args) // start-ok: helper\n', [1]), [])
   {
     const blockSrc = 'const child = spawn /* note\n  */ (file, args)\n'
     const hits = checkFile('scripts/board-cli.ts', blockSrc, [1, 2])

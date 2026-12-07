@@ -291,7 +291,7 @@ export const rules = [
       if (START_OK.test(item?.text ?? '')) return false
       if (START_CALL.test(text)) return true
       const next = context.nextCode?.()
-      if (next && isSplitStartCall(text, next.code, context.prevCode?.()?.code)) return true
+      if (next && !START_OK.test(next.raw ?? '') && isSplitStartCall(text, next.code, context.prevCode?.()?.code)) return true
       if (OPEN_CALL_HEAD.test(text)) {
         const prev = context.prevCode?.()
         if (prev && !prev.added && !START_OK.test(prev.raw ?? '') && isSplitStartCall(prev.code, text, context.prevCode?.(prev.line)?.code)) return true
