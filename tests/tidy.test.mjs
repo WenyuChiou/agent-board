@@ -405,8 +405,9 @@ const runCliFlushScript = (world, worker, lockFile, scriptBody) => {
   const driver = join(world.dir, 'run-flush-driver.mjs')
   writeFileSync(driver, `
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import { spawn, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -577,6 +578,95 @@ test('a background capture flush backs off on a busy question lock without spinn
     `)
   } finally {
     w2.cleanup()
+  }
+
+  // Row 1: lock free, 6 queued -> 5 land in first tick, setImmediate drains 6th.
+  const w3 = makeTempWorld('ab-capture-free-')
+  try {
+    const worker3 = writeCliFlushWorker(w3, source6)
+    runCliFlushScript(w3, worker3, questionFilesLockPath(w3.path), `
+      runtime.view()
+      runtime.flushQuestionCaptures(5)
+      assert.equal(landed().length, 5, 'free lock lands budget (5) in same tick')
+      assert.equal(runtime.pendingQuestionCaptures.size, 1, '6th remains queued for next setImmediate tick')
+      const deadline = Date.now() + 5_000
+      while (Date.now() < deadline && (runtime.pendingQuestionCaptures.size > 0 || landed().length < 6)) await delay(25)
+      assert.equal(runtime.pendingQuestionCaptures.size, 0)
+      assert.equal(landed().length, 6)
+    `)
+  } finally {
+    w3.cleanup()
+  }
+
+  // Row 2: exited-pid lock reclaimed immediately under waitMs: 0.
+  const w4 = makeTempWorld('ab-capture-dead-')
+  try {
+    const worker4 = writeCliFlushWorker(w4, source5)
+    runCliFlushScript(w4, worker4, questionFilesLockPath(w4.path), `
+      const exited = spawnSync(process.execPath, ['-e', ''])
+      assert.equal(exited.status, 0)
+      writeFileSync(lockFile, JSON.stringify({ version: 1, pid: exited.pid, started: Date.now(), token: '0'.repeat(32) }))
+      runtime.view()
+      const failures = countCaptureBusyLines(() => runtime.flushQuestionCaptures(5))
+      assert.equal(failures, 0, 'exited lock must be reclaimed under waitMs: 0')
+      assert.equal(existsSync(lockFile), false, 'stale lock must be removed')
+      assert.equal(runtime.pendingQuestionCaptures.size, 0)
+      assert.equal(landed().length, 5)
+    `)
+  } finally {
+    w4.cleanup()
+  }
+
+  // Row 9: non-lock-busy error (EISDIR) counts 5 attempts, stops without arming retry timer, and drains on next view.
+  const w5 = makeTempWorld('ab-capture-eisdir-')
+  try {
+    const worker5 = writeCliFlushWorker(w5, source5)
+    runCliFlushScript(w5, worker5, questionFilesLockPath(w5.path), `
+      runtime.view()
+      const blocked = []
+      try {
+        for (const key of runtime.pendingQuestionCaptures.keys()) {
+          const dir = join(workDir, 'progress-questions-source-' + createHash('sha256').update(key).digest('hex') + '.json')
+          mkdirSync(dir)
+          blocked.push(dir)
+        }
+        let tickFailures = 0
+        const realWriteTick = process.stderr.write.bind(process.stderr)
+        process.stderr.write = (chunk, ...rest) => {
+          if (String(chunk).includes('could not write queued question capture')) tickFailures += 1
+          return realWriteTick(chunk, ...rest)
+        }
+        try {
+          await delay(50)
+        } finally {
+          process.stderr.write = realWriteTick
+        }
+        assert.equal(tickFailures, 5, 'non-busy errors count toward full budget of 5')
+        assert.equal(runtime.pendingQuestionCaptures.size, 5)
+
+        let extraStderr = 0
+        const realWrite = process.stderr.write.bind(process.stderr)
+        process.stderr.write = (chunk, ...rest) => {
+          if (String(chunk).includes('could not write queued question capture')) extraStderr += 1
+          return realWrite(chunk, ...rest)
+        }
+        try {
+          await delay(200)
+        } finally {
+          process.stderr.write = realWrite
+        }
+        assert.equal(extraStderr, 0, 'non-busy errors must not arm retry timer or spin setImmediate')
+      } finally {
+        for (const dir of blocked) try { rmdirSync(dir) } catch {}
+      }
+      runtime.view()
+      const deadline = Date.now() + 5_000
+      while (Date.now() < deadline && (runtime.pendingQuestionCaptures.size > 0 || landed().length < 5)) await delay(25)
+      assert.equal(runtime.pendingQuestionCaptures.size, 0)
+      assert.equal(landed().length, 5)
+    `)
+  } finally {
+    w5.cleanup()
   }
 })
 
