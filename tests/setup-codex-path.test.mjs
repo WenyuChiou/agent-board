@@ -366,14 +366,12 @@ import { permitStarts, startProgram, startProgramSync } from ${url('scripts/chil
 const program = ${JSON.stringify(standIn)}, marker = ${JSON.stringify(marker)}
 const tried = fn => { try { fn(); return 'started' } catch (error) { return error.code } }
 const count = () => existsSync(marker) ? readFileSync(marker, 'utf8').trim().split('\\n').length : 0
-const before = [tried(() => startProgramSync(program, [])), tried(() => startProgram(program, []))]
+const before = [tried(() => startProgramSync(program, [])), tried(() => startProgram(program, [])), tried(() => startProgramSync(program, [], { beforeYes: 'recorded-node' }))]
 const ranBefore = count()
-startProgramSync(program, [], { beforeYes: 'recorded-node' })
-const ranRecorded = count()
 permitStarts()
 startProgramSync(program, [])
-console.log(JSON.stringify({ before, ranBefore, ranRecorded, ranAfter: count() }))`
-  assert.deepEqual(probe(s, f, gate), { before: ['START_BEFORE_YES', 'START_BEFORE_YES'], ranBefore: 0, ranRecorded: 1, ranAfter: 2 })
+console.log(JSON.stringify({ before, ranBefore, ranAfter: count() }))`
+  assert.deepEqual(probe(s, f, gate), { before: ['START_BEFORE_YES', 'START_BEFORE_YES', 'START_BEFORE_YES'], ranBefore: 0, ranAfter: 1 })
 }))
 
 test('the claude that installs the plugin gets the checked git\'s folder on its PATH and never the project\'s', () => fixture((_, f) => {

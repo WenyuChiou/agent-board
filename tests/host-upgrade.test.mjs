@@ -558,37 +558,93 @@ test('setup from a Node in another folder keeps the hook commands it wrote for a
   assert.equal(readFileSync(sharedSkill(f), 'utf8'), before.skill, 'the shared skill still names the Node it was set up from')
 })
 
-test('setup does not wait on a recorded program that ignores the stop signal, and keeps its commands as for a slow Node (#1662, #625)', { skip: process.platform === 'win32' && 'POSIX signals only' }, async () => {
+test('setup does not start or wait on a recorded non-Node script that ignores stop signals, and replaces it (#1662, #625, #2215)', { skip: process.platform === 'win32' && 'POSIX signals only' }, async () => {
   const f = fixture(['.codex'])
   const firstNode = copyNode(f, 'first-node')
   await setupFrom(f, firstNode, ['--apply', '--json'])
   const config = join(f.home, '.codex', 'hooks.json')
-  const before = readFileSync(config, 'utf8')
-  // Where the Node was, a program that ignores SIGTERM and never answers: only SIGKILL ends its probe.
+  // Where the Node was, a non-Node script that ignores SIGTERM and never answers: file inspection never starts it (#2215).
   renameSync(firstNode, join(f.world.root, 'first-node', 'moved-away'))
   writeFileSync(firstNode, "#!/bin/sh\ntrap '' TERM\nexec sleep 90\n")
   chmodSync(firstNode, 0o755)
   const started = performance.now()
-  await setupFrom(f, copyNode(f, 'moved-node'), ['--apply', '--json'])
-  assert.ok(performance.now() - started < 60_000, 'setup ends the probe at its time limit instead of waiting for the program')
-  assert.equal(readFileSync(config, 'utf8'), before, 'a probe that runs out of time keeps the commands (#625)')
+  const movedNode = copyNode(f, 'moved-node')
+  const plan = await setupFrom(f, movedNode, ['--apply', '--json'])
+  assert.ok(performance.now() - started < 30_000, 'setup inspects the file without waiting for the program')
+  assert.ok(plan.plans[0].changes.length > 0, 'the non-Node script is replaced')
+  assert.ok(hookCommands(config).every(command => !command.includes(firstNode) && command.includes(movedNode)), 'hook commands switch to the running Node')
 })
 
-test('the recorded Node is the only program asked before the yes', { skip: process.platform === 'win32' && 'POSIX stand-in' }, async () => {
+test('setup preview and interactive question start no recorded Node stand-in and reject a non-Node file in its place (#2215)', async () => {
   const f = fixture(['.codex'])
   const firstNode = copyNode(f, 'first-node')
   await setupFrom(f, firstNode, ['--apply', '--json'])
-  // Where the recorded Node was, a stand-in that writes down the folder it runs in and its PATH, then answers as Node does.
-  const seen = join(f.world.root, 'probe-seen')
-  renameSync(firstNode, join(f.world.root, 'first-node', 'moved-away'))
-  writeFileSync(firstNode, `#!/bin/sh\necho "$PWD" >> '${seen}'\necho "$PATH" >> '${seen}'\nexec '${process.execPath}' "$@"\n`)
-  chmodSync(firstNode, 0o755)
+  const config = join(f.home, '.codex', 'hooks.json')
+  const beforeConfig = readFileSync(config, 'utf8')
   const movedNode = copyNode(f, 'moved-node')
-  await setupFrom(f, movedNode, ['--apply', '--json'])
-  const [cwd, path] = readFileSync(seen, 'utf8').trim().split('\n')
-  assert.equal(realpathSync.native(cwd), realpathSync.native(join(f.home, '.agent-board')), 'the probe ran in the data folder')
-  assert.deepEqual(path.split(delimiter).slice(0, 2), [dirname(movedNode), dirname(firstNode)], 'with a PATH that names Node\'s folder, then its own')
-  assert.ok(!path.split(delimiter).some(entry => entry === '' || entry === '.'), 'and no empty or relative entry')
+
+  // Part A: valid recorded Node in another folder keeps hook commands unchanged in both preview and declined interactive setup, without starting it.
+  const validPreview = await setupFrom(f, movedNode, ['--json'])
+  assert.deepEqual(validPreview.plans[0].changes, [], 'valid moved Node preview reports no changes')
+  const declined = await runWith(f, movedNode, [join(repoRoot, 'scripts', 'setup-agent.mjs'), '--home', f.home, '--codex-dir', join(f.home, '.codex'), '--grok-dir', join(f.home, '.grok'), '--hermes-dir', join(f.home, '.hermes'), '--lang', 'en'], { input: 'n\n', timeoutMs: 60000, env: { AGENT_BOARD_SETUP_TTY: '1' } })
+  assert.equal(declined.status, 0, `${declined.stdout}\n${declined.stderr}`)
+  assert.equal(readFileSync(config, 'utf8'), beforeConfig, 'declined question keeps hooks unchanged')
+
+  // Part B: marker-writing stand-in at the recorded Node path must never start before the yes and must be rejected.
+  const marker = join(f.world.root, 'stand-in-ran')
+  const standIn = process.platform === 'win32' ? join(f.world.root, 'first-node', 'stand-in.cmd') : firstNode
+  if (process.platform === 'win32') {
+    writeFileSync(standIn, `@echo off\r\necho ran>>"${marker}"\r\necho node\r\n`)
+    writeFileSync(config, readFileSync(config, 'utf8').replaceAll(JSON.stringify(firstNode).slice(1, -1), JSON.stringify(standIn).slice(1, -1)))
+    const manifestPath = join(f.home, '.agent-board', 'install-codex.json')
+    writeFileSync(manifestPath, readFileSync(manifestPath, 'utf8').replaceAll(JSON.stringify(firstNode).slice(1, -1), JSON.stringify(standIn).slice(1, -1)))
+    renameSync(firstNode, join(f.world.root, 'first-node', 'moved-away'))
+    writeFileSync(firstNode, 'not a program\n')
+  } else {
+    renameSync(firstNode, join(f.world.root, 'first-node', 'moved-away'))
+    writeFileSync(firstNode, `#!/bin/sh\necho ran >> '${marker}'\necho node\n`)
+    chmodSync(firstNode, 0o755)
+  }
+  const rejectedPreview = await setupFrom(f, movedNode, ['--json'])
+  const rejectedQuestion = await runWith(f, movedNode, [join(repoRoot, 'scripts', 'setup-agent.mjs'), '--home', f.home, '--codex-dir', join(f.home, '.codex'), '--grok-dir', join(f.home, '.grok'), '--hermes-dir', join(f.home, '.hermes'), '--lang', 'en'], { input: 'n\n', timeoutMs: 60000, env: { AGENT_BOARD_SETUP_TTY: '1' } })
+  assert.equal(rejectedQuestion.status, 0, `${rejectedQuestion.stdout}\n${rejectedQuestion.stderr}`)
+  assert.equal(existsSync(marker), false, 'recorded Node stand-in must never run during preview or before the yes')
+  assert.ok(rejectedPreview.plans[0].changes.some(change => change.file === config), 'non-Node stand-in in recorded path is rejected and scheduled for replacement')
+})
+
+test('doctor checks a recorded Node in another folder from files only without starting any program (#2215)', async () => {
+  const f = fixture(['.codex'])
+  const firstNode = copyNode(f, 'first-node')
+  await setupFrom(f, firstNode, ['--apply', '--json'])
+  const movedNode = copyNode(f, 'moved-node')
+  const runDoctor = async () => {
+    const res = await runWith(f, movedNode, [f.script, '--doctor', '--home', f.home, '--codex-dir', join(f.home, '.codex'), '--grok-dir', join(f.home, '.grok'), '--hermes-dir', join(f.home, '.hermes'), '--json'], { timeoutMs: 60000 })
+    const parsed = JSON.parse(res.stdout)
+    return parsed.checks.find(check => check.check === 'setup' && check.agent === 'codex')
+  }
+  const okCheck = await runDoctor()
+  assert.equal(okCheck?.installed, true, `doctor must inspect valid recorded Node from files as installed: ${JSON.stringify(okCheck)}`)
+  assert.notEqual(okCheck?.code, 'NOT_CHECKED', 'doctor must not defer recorded Node check to NOT_CHECKED')
+
+  const marker = join(f.world.root, 'doctor-stand-in-ran')
+  const standIn = process.platform === 'win32' ? join(f.world.root, 'first-node', 'doctor-stand-in.cmd') : firstNode
+  if (process.platform === 'win32') {
+    writeFileSync(standIn, `@echo off\r\necho ran>>"${marker}"\r\necho node\r\n`)
+    const config = join(f.home, '.codex', 'hooks.json')
+    writeFileSync(config, readFileSync(config, 'utf8').replaceAll(JSON.stringify(firstNode).slice(1, -1), JSON.stringify(standIn).slice(1, -1)))
+    const manifestPath = join(f.home, '.agent-board', 'install-codex.json')
+    writeFileSync(manifestPath, readFileSync(manifestPath, 'utf8').replaceAll(JSON.stringify(firstNode).slice(1, -1), JSON.stringify(standIn).slice(1, -1)))
+    renameSync(firstNode, join(f.world.root, 'first-node', 'moved-away-doctor'))
+    writeFileSync(firstNode, 'not a program\n')
+  } else {
+    renameSync(firstNode, join(f.world.root, 'first-node', 'moved-away-doctor'))
+    writeFileSync(firstNode, `#!/bin/sh\necho ran >> '${marker}'\necho node\n`)
+    chmodSync(firstNode, 0o755)
+  }
+  const badCheck = await runDoctor()
+  assert.equal(existsSync(marker), false, 'doctor must never execute the recorded Node stand-in')
+  assert.equal(badCheck?.installed, false, `non-Node recorded path must report installed=false: ${JSON.stringify(badCheck)}`)
+  assert.equal(badCheck?.code, 'SETUP_INCOMPLETE', `non-Node recorded path must report SETUP_INCOMPLETE: ${JSON.stringify(badCheck)}`)
 })
 
 test('on Windows setup from a Node in another folder keeps the encoded launch it wrote for a Node whose path needs one (#1662)', { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
