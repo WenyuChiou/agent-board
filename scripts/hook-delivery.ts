@@ -883,16 +883,24 @@ export const commandWords = (line: string): string[] => {
 
 // Whether a command line is a headless agy run (#2322): agy itself (`agy`, `agy.exe`, any folder) with its print flag (`-p`,
 // `--print`, `--prompt`, alone or with `=`) before any `--`. Such a run has no window to type into, and a script may wait on it.
-// A line whose words lost their bounds (`spaced`: ps's line, macOS) may hold a prompt's words as flags, so only the word right
-// after the program counts there: `agy -p "..."` reads as a print run, `agy -i "Explain the -p option"` as a window.
+// A line whose words lost their bounds (`spaced`: ps's line, macOS) may hold a prompt's words as flags, so there the flags are
+// read only up to the first word that is not one: a flag agy documents as taking a value (AGY_VALUE_FLAGS) passes its value
+// over, and `-i` / `--prompt-interactive`, whose value is the prompt, ends the read. So `agy --conversation abc -p hi` reads as
+// a print run and `agy -i Explain the -p option` as a window; an unknown flag with a value before `-p` reads as a window, as on
+// main.
+const AGY_VALUE_FLAGS = new Set(['--conversation', '--input-format', '--output-format'])
 export const isAgyPrintRun = (command: string | readonly string[] | { spaced: string } | null | undefined): boolean => {
   const isSpaced = typeof command === 'object' && command !== null && 'spaced' in command
   const words = isSpaced ? command.spaced.trim().split(/\s+/) : typeof command === 'string' ? commandWords(command) : command ?? []
   const program = (words[0] ?? '').split(/[\\/]/).pop()?.toLowerCase()
   if (program !== 'agy' && program !== 'agy.exe') return false
-  for (const word of isSpaced ? words.slice(1, 2) : words.slice(1)) {
+  for (let at = 1; at < words.length; at += 1) {
+    const word = words[at] as string
     if (word === '--') return false
     if (/^(?:-p|--print|--prompt)(?:=|$)/.test(word)) return true
+    if (!isSpaced) continue
+    if (!word.startsWith('-') || /^(?:-i|--prompt-interactive)(?:=|$)/.test(word)) return false
+    if (AGY_VALUE_FLAGS.has(word)) at += 1
   }
   return false
 }
