@@ -730,16 +730,20 @@ describe('setup --remove', { concurrency: 4 }, () => {
     const preload = join(home, 'edit-at-question.cjs')
     writeFileSync(preload, [
       "const fs = require('node:fs'); const { syncBuiltinESMExports } = require('node:module')",
+      "const tempLog = process.env.TEMP_EXIT_LOG; const tempName = process.argv.slice(1).map(x => require('node:path').basename(x)).join(' ').slice(0, 200)",
+      "const tempClean = text => String(text).split(require('node:os').tmpdir()).join('<tmp>')",
+      "if (tempLog) { process.on('uncaughtExceptionMonitor', e => fs.appendFileSync(tempLog, `${tempName} threw ${tempClean(e && e.stack)}\\n`)); process.on('exit', c => { if (c) fs.appendFileSync(tempLog, `${tempName} exit ${c}\\n`) }) }",
       "const a = process.argv; if ((a[1] || '').endsWith('setup-agent.mjs') && !a.includes('--apply')) {",
       "  const read = fs.readSync; let isDone = false",
       "  fs.readSync = (fd, ...rest) => { if (fd === 0 && !isDone) { isDone = true; const file = process.env.EDIT_AT_QUESTION; fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('\"timeout\": 3', '\"timeout\": 4')) } return read(fd, ...rest) }",
       "  syncBuiltinESMExports()",
       "}",
     ].join('\n'))
-    return { ...makeEnv(home), ...TTY, EDIT_AT_QUESTION: file, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
+    return { ...makeEnv(home), ...TTY, EDIT_AT_QUESTION: file, TEMP_EXIT_LOG: join(home, 'temp-exits.log'), NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
   }
 
-  test('terminal remove leaves the board running when an agent gains an edited file during the question and its board script stays', () => removeHome('setup-remove-2146-gain-', async ({ home }) => {
+  for (let tempRun = 0; tempRun <= 20; tempRun += 1) test('terminal remove leaves the board running when an agent gains an edited file during the question and its board script stays' + (tempRun ? ' [TEMP repeat ' + tempRun + ']' : ''), () => removeHome('setup-remove-2146-gain-', async ({ home }) => {
+   try {
     const hooks = join(home, '.codex', 'hooks.json')
     const address = await serveBoard(home, makeEnv(home))
     try {
@@ -750,9 +754,11 @@ describe('setup --remove', { concurrency: 4 }, () => {
       assert.ok(existsSync(join(home, '.agent-board', 'agent-board.mjs')), `the board script stays for Codex\n${result.stdout}`)
       assert.equal(await answers(address), true, `the board Codex still uses keeps running\n${result.stdout}`)
     } finally { await stopBoard(home, makeEnv(home)) }
+   } catch (error) { const log = join(home, 'temp-exits.log'); error.message += `\nTEMP exits:\n${existsSync(log) ? readFileSync(log, 'utf8') : 'none'}`; throw error }
   }))
 
-  test('terminal remove of one agent that gains an edited file during the question names the file and the retry command', () => removeHome('setup-remove-2146-only-', async ({ home }) => {
+  for (let tempRun = 0; tempRun <= 20; tempRun += 1) test('terminal remove of one agent that gains an edited file during the question names the file and the retry command' + (tempRun ? ' [TEMP repeat ' + tempRun + ']' : ''), () => removeHome('setup-remove-2146-only-', async ({ home }) => {
+   try {
     const hooks = join(home, '.cursor', 'hooks.json')
     const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove', '--agent', 'cursor'], { cwd: home, env: editAtQuestion(home, hooks), input: 'y\n' })
     assert.equal(result.status, 1, result.stderr + result.stdout)
@@ -761,6 +767,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
     assert.match(after.join('\n'), /hooks\.json/, result.stdout)
     assert.match(after.join('\n'), /^Retry .*--agent cursor .*--apply$/m, result.stdout)
     assert.ok(readFileSync(hooks, 'utf8').includes('"timeout": 4') && existsSync(join(home, '.agent-board', 'install-cursor.json')), result.stdout)
+   } catch (error) { const log = join(home, 'temp-exits.log'); error.message += `\nTEMP exits:\n${existsSync(log) ? readFileSync(log, 'utf8') : 'none'}`; throw error }
   }))
 
   test('terminal remove takes only the agents its question named when another setup adds one while it waits', () => removeHome('setup-remove-2146-scope-', async ({ home }) => {
