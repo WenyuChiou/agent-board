@@ -24,7 +24,7 @@ import type { RowState as DerivedRowState } from './row-state'
 import type { AgentTarget, StepRef, TaskRef, View, WaitingItem } from './view'
 import type { Connection, HoldReason, Message, ReceiverRoutes, RouteLine, RowState, SendDecision } from './messaging'
 import { deliveryTargets } from './hook-messages'
-import { address, CODEX_LEAST_VERSION, ENDED_UNCERTAIN_ERRORS, holdRoutes, isEndedUncertain, isMailboxSurfaceLost, isMailboxTarget, isOpen, isRecordedRoute, sendDecision, sidecarRoutes, SURFACE_IDS } from './messaging'
+import { address, CODEX_LEAST_VERSION, ENDED_UNCERTAIN_ERRORS, holdRoutes, isEndedUncertain, isMailboxSurfaceLost, isMailboxTarget, isOpen, isRecordedRoute, sendDecision, sidecarRoutes, SURFACE_IDS, UNCONFIRMED } from './messaging'
 import { RECEIVER_ROUTES } from './receiver-routes'
 
 // The board's page: what `agent-board` shows in a browser for agents other than
@@ -44,7 +44,7 @@ type Delivery = { id: string; turn: string; agent: string; isAfterAppQuit?: true
 // wake: what the card says of an Antigravity sidecar wake (shownWake in hooks/hook-messages.ts).
 type ShownMessage = Omit<Message, 'nonce' | 'hash' | 'wake' | 'wakeError'> & { isSurfaceLost?: boolean; isAfterAppQuit?: boolean; isCliResume?: boolean; wake?: 'sent' | 'failed' | 'started' | 'off' | 'held' }
 // shown: the card's one status line, from hooks/message-status.ts (#1843); none for a message taken back after it was handed out.
-type Receipt = Pick<Message, 'id' | 'status' | 'reply' | 'error' | 'text' | 'hasAccepted' | 'line'> & { when: string; isMailbox: boolean; isSurfaceLost?: true; isFailed?: true; isAfterAppQuit?: true; wake?: ShownMessage['wake']; shown?: { state: StatusState; line: string; tone: StatusTone } }
+type Receipt = Pick<Message, 'id' | 'status' | 'reply' | 'error' | 'text' | 'hasAccepted' | 'line'> & { when: string; isMailbox: boolean; awaitsAck?: true; isSurfaceLost?: true; isFailed?: true; isAfterAppQuit?: true; wake?: ShownMessage['wake']; shown?: { state: StatusState; line: string; tone: StatusTone } }
 // sidecar: whether the Antigravity sidecar polls the board now (#1396).
 // holds: the mailboxes of the agy TUI turn-end holds that are looking at the board now (#2045); longHolds: those of them that end
 // when the person types in agy (`StopHold`).
@@ -76,7 +76,7 @@ export const rowReceipt = (agent: string, session: string | undefined, messages:
   const holder = one.status === 'queued' && said?.state === 'queued' && one.wake === undefined ? connections.find(c => c.id === one.target && !c.contested && c.expires > now) : undefined
   const held = holder?.reason === undefined ? '' : holdText(holder.reason, s)
   const shown = said !== null && held !== '' && !routeLine.includes(held) ? { ...said, line: `${said.line} ${held}` } : said
-  return { receipt: { id: one.id, status, reply: one.reply, error: one.error, text: one.text, ...(one.line === undefined ? {} : { line: one.line }), ...(one.wake === undefined ? {} : { wake: one.wake }), ...(one.hasAccepted === true ? { hasAccepted: true } : {}), ...(isSurfaceLost(one) ? { isSurfaceLost: true as const } : {}), ...(isFailedReceipt({ ...one, isSurfaceLost: isSurfaceLost(one) }) ? { isFailed: true as const } : {}), ...(one.isAfterAppQuit === true ? { isAfterAppQuit: true as const } : {}), isMailbox: isMailboxTarget(one.target), when: relativeTime(one.updated, now, s), ...(shown === null ? {} : { shown: { state: shown.state, line: shown.line, tone: shown.tone } }) } }
+  return { receipt: { id: one.id, status, reply: one.reply, error: one.error, text: one.text, ...(one.line === undefined ? {} : { line: one.line }), ...(one.wake === undefined ? {} : { wake: one.wake }), ...(one.hasAccepted === true ? { hasAccepted: true } : {}), ...(one.awaitsAck === true ? { awaitsAck: true as const } : {}), ...(isSurfaceLost(one) ? { isSurfaceLost: true as const } : {}), ...(isFailedReceipt({ ...one, isSurfaceLost: isSurfaceLost(one) }) ? { isFailed: true as const } : {}), ...(one.isAfterAppQuit === true ? { isAfterAppQuit: true as const } : {}), isMailbox: isMailboxTarget(one.target), when: relativeTime(one.updated, now, s), ...(shown === null ? {} : { shown: { state: shown.state, line: shown.line, tone: shown.tone } }) } }
 }
 // The person's answer to this question reached its session: the session took it, or replied.
 const isAnswerHanded = (messages: readonly Pick<ShownMessage, 'answers' | 'status' | 'hasAccepted'>[], questionId: string): boolean =>
@@ -274,6 +274,7 @@ export type ServeAsk = {
   // The command that reopens that session once it is closed, in its folder; never to a phone.
   reopen: string | null
   isSending: boolean
+  isAskReset?: true
   // That session has ended, as its progress record says: the page shows its agent as offline when no other
   // session of it is open.
   isClosed?: true
@@ -340,6 +341,7 @@ export type ServeRow = {
   canSend: boolean
   lineText: string
   isSending: boolean
+  isAskReset?: true
   // On the local network, where a reply that would be sent here is written and copied instead.
   hasCopyBox: boolean
   isClosed?: true
@@ -420,6 +422,7 @@ export type ServeModel = {
   recent: ServeDone[]
   finished?: ServeDone[]
   agents?: Array<{ agent: string; unreadable?: true }>
+  holdingIds?: string[]
   view?: PageView
 }
 
@@ -486,15 +489,25 @@ const retainedOf = (item: WaitingItem, receipt: { receipt?: Receipt } = {}): Ser
 // questions in one session, one queued answer hands over one. `holder` is true when a message still held for
 // the session's next turn answers this question. A message bound to no question answers one only when the session
 // has exactly one open question (`openInSession`); with two or more it answers none, and the card keeps waiting.
+const isUnconfirmedWake = (one: Pick<ShownMessage, 'status' | 'error' | 'to'>): boolean =>
+  one.status === 'uncertain' && one.error === UNCONFIRMED && one.to.startsWith('opencode:')
+const isHookHanded = (one: Pick<ShownMessage, 'status' | 'target' | 'awaitsAck'>): boolean =>
+  one.status === 'accepted' && isMailboxTarget(one.target) && one.awaitsAck !== true
+const holdsSession = (one: Pick<ShownMessage, 'status' | 'error' | 'to' | 'target' | 'awaitsAck'>): boolean =>
+  isOpen(one) && !isUncertainEnded(one) && !isUnconfirmedWake(one) && !isHookHanded(one)
 const answersQuestion = (one: ShownMessage, to: string | undefined, questionId: string | undefined, openInSession: number): boolean =>
   to !== undefined && one.from === 'board' && one.to === to && boundAnswers(one, questionId, openInSession)
 const holdsAnswer = (messages: readonly ShownMessage[], to: string | undefined, questionId: string | undefined, openInSession: number): boolean =>
-  messages.some(one => answersQuestion(one, to, questionId, openInSession) && isOpen(one) && !isUncertainEnded(one) && !(one.status === 'accepted' && isMailboxTarget(one.target)))
+  messages.some(one => answersQuestion(one, to, questionId, openInSession) && holdsSession(one))
 // Whether the board's latest message for this very question failed. A later message to the same session from
 // anyone else says nothing about the answer being counted.
 const answerFailed = (messages: readonly ShownMessage[], to: string | undefined, questionId: string | undefined, openInSession: number, isSurfaceLost: (one: ShownMessage) => boolean = one => one.isSurfaceLost === true): boolean => {
   const last = messages.filter(one => answersQuestion(one, to, questionId, openInSession)).at(-1)
   return last !== undefined && (isFailedReceipt(last) || isSurfaceLost(last))
+}
+const answerReset = (messages: readonly ShownMessage[], to: string | undefined, questionId: string | undefined, openInSession: number, isClaude: boolean, isSurfaceLost: (one: ShownMessage) => boolean = one => one.isSurfaceLost === true): boolean => {
+  const last = messages.filter(one => answersQuestion(one, to, questionId, openInSession)).at(-1)
+  return last !== undefined && (isSurfaceLost(last) || !holdsSession(last) && (last.error === 'DISMISSED' || !isClaude && (last.status === 'rejected' || isUncertainEnded(last) || isUnconfirmedWake(last))))
 }
 // What the page on the local network is given of the messaging state: enough to tell which answers are queued and which
 // interface (CLI vs App) each session runs on, and no connection id, turn, owner, folder digest, text or reply.
@@ -527,8 +540,9 @@ export const handledOnly = (messaging: Messaging): Messaging => ({
       status: one.status,
       updated: one.updated,
       reply: '',
-      error: /^(TIMEOUT|EXPIRED|DISMISSED)/.exec(one.error)?.[0] ?? (isEndedUncertain(one) ? 'ENDED_UNCERTAIN' : /TIMEOUT/.test(one.error) ? 'TIMEOUT' : ''),
+      error: /^(TIMEOUT|EXPIRED|DISMISSED)/.exec(one.error)?.[0] ?? (isUnconfirmedWake(one) ? UNCONFIRMED : isEndedUncertain(one) ? 'ENDED_UNCERTAIN' : /TIMEOUT/.test(one.error) ? 'TIMEOUT' : ''),
       ...(one.hasAccepted === true ? { hasAccepted: true } : {}),
+      ...(one.awaitsAck === true ? { awaitsAck: true } : {}),
       ...(isSurfaceLost ? { isSurfaceLost: true as const } : {}),
       // A lapsed mailbox's message reads the same on the phone as on the computer: it waits for its session (#1432).
       ...(one.lapsedAt === undefined ? {} : { lapsedAt: one.lapsedAt }),
@@ -720,7 +734,8 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
         back: wayBackText(hint),
         sessionId: ask.where === 'other' ? ask.sessionId : null,
         reopen: hint.reopen,
-        isSending: isSending(ask.target) || connection !== undefined && (messaging?.messages.some(one => one.to === address(connection.agent, connection.session) && isOpen(one) && !isUncertainEnded(one) && !(one.status === 'accepted' && isMailboxTarget(one.target)) && !isMessageSurfaceLost(one)) ?? false),
+        isSending: isSending(ask.target) || connection !== undefined && (messaging?.messages.some(one => one.to === address(connection.agent, connection.session) && holdsSession(one)) ?? false),
+        ...(!isLan && answerReset(messaging?.messages ?? [], heldBy, ask.questionId, openInSession, isClaudeAgent(ask.agent), isMessageSurfaceLost) ? { isAskReset: true as const } : {}),
         ...(ask.target?.isClosed === true || ask.auto === 'ended' ? { isClosed: true as const } : {}),
         ...(ask.isAnswerableEarlier === true ? { isAnswerableEarlier: true as const } : {}),
         ...(ask.mayBeClosed === true ? { mayBeClosed: true as const } : {}),
@@ -807,7 +822,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
         // A row says why only when a reply could otherwise be expected here.
         info: found ? '' : lanInfo(baseMode, row.agent) ?? ((!isLan ? codexCopyHint(row.agent, state, s) : '') || (send === 'open' || isOpenClaude ? infoOf(send, row.agent, row.title, '', s) : '')),
         ...lineOf,
-        isSending: isSending(row.target) || connection !== undefined && (messaging?.messages.some(one => one.to === address(connection.agent, connection.session) && isOpen(one) && !isUncertainEnded(one) && !(one.status === 'accepted' && isMailboxTarget(one.target)) && !isMessageSurfaceLost(one)) ?? false),
+        isSending: isSending(row.target) || connection !== undefined && (messaging?.messages.some(one => one.to === address(connection.agent, connection.session) && holdsSession(one)) ?? false),
         // A stopped task with no question and no way to reach it has nothing to answer and nobody to take a reply (#260).
         hasCopyBox: !(row.auto === 'ended' && row.question === null && send === 'none') && (isContested || lanInfo(baseMode, row.agent) !== null || isOpenClaude || !allowResume && row.auto !== null && connection === undefined || found !== undefined && connection === undefined),
         // A Claude row has no target, so its closed session is the block's own state=ended. A row whose process the board
@@ -860,6 +875,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
     groups: [...groups].map(([project, rows]) => ({ project, rows })),
     turns,
     recent: view.recent.map(item => ({ project: item.project, title: item.title, ...lined(item.title), when: item.when, questions: item.questions?.map(question => [question.text, question.note].filter(Boolean).join(' — ')), ...askingFp(item.key) })),
+    ...(!isLan && messaging !== undefined ? { holdingIds: messaging.messages.filter(one => one.from === 'board' && holdsSession(one)).map(one => one.id) } : {}),
   }
   if (group === undefined) return model
   let doneItems: ReturnType<typeof boardItems> | undefined
@@ -1980,6 +1996,7 @@ const PAGE_SCRIPT = String.raw`
   var pressNotes = {};
   // The id of the message each card sent last, so its card can tell that message's receipt from an earlier one (#1579).
   var sentIds = {};
+  var storedIds = {};
   var agentPresence = {};
   var resultSlots = {};
   var lostResults = [];
@@ -2450,8 +2467,11 @@ const PAGE_SCRIPT = String.raw`
       say(w('statusRetrying'), 'wait', key);
       if (results[key]) results[key].messageId = attempt.id;
     });
+    var hasStoredReceipt = false;
     return attempt.sending.then(function (data) {
       if (attempt.isStopped || !data) { busyOff(go, false); return false; }
+      hasStoredReceipt = !!(data.ok && data.receipt && data.receipt.id === attempt.id);
+      if (data.ok && data.receipt) releaseFinishedAttempt(data.receipt, isClaudeAgent(delivery && delivery.agent), delivery && delivery.agent);
       var receiptStatus = data.receipt && data.receipt.status;
       var tone = !data.ok || receiptStatus === 'rejected'
         ? 'alert'
@@ -2477,13 +2497,13 @@ const PAGE_SCRIPT = String.raw`
         results[key].messageId = attempt.id;
         clearEnqueueResult(key, pg.sources[key] && pg.sources[key].receipt);
       }
-      busyOff(go, data.ok || isUnreachable);
+      busyOff(go, (data.ok && !!messageAttempts[slot]) || isUnreachable);
       return data.ok;
     }, function () {
       // No answer in 30 s, but a read of the board drew this message's receipt: the board has it and answers, so the
       // press went in and the page stays online. The receipt is this message's, so remember its id when it is not a
       // picked answer: the card's reset matches it once the receipt is acknowledged, the same as the POST-reply path (#1579).
-      if (isReceiptShown(key, attempt.id)) { if (!isAnswer) sentIds[key] = attempt.id; busyOff(go, false); return true; }
+      if (isReceiptShown(key, attempt.id)) { storedIds[attempt.id] = true; attempt.isStored = true; if (!isAnswer) sentIds[key] = attempt.id; busyOff(go, false); return true; }
       // No answer in 30 s: the board cannot be reached, the words stay in the box, and the board may still have stored
       // the message, so its receipt replaces this line once the board answers again (owner, #1843 B4).
       say(w('statusUnreachable'), 'alert', key, undefined, true);
@@ -2491,7 +2511,17 @@ const PAGE_SCRIPT = String.raw`
       busyOff(go, false);
       unreachable();
       return false;
-    }).then(function (ok) { refresh(); return ok; });
+    }).then(function (ok) {
+      if (ok && !attempt.isStopped) {
+        attempt.isAnsweredOk = true;
+        if (hasStoredReceipt) {
+          storedIds[attempt.id] = true;
+          if (messageAttempts[slot] === attempt) attempt.isStored = true;
+        }
+      }
+      refresh();
+      return ok;
+    });
   }
   // A draft that was sent is gone from the box on the page now, whatever redraw happened since it was pressed.
   // Only text equal to what was sent goes: words typed after the press, or kept across a new connection, stay (#782).
@@ -2534,14 +2564,16 @@ const PAGE_SCRIPT = String.raw`
   // timeouts or uncertain mid-flight failures preserve the attempt id so Retry returns the existing receipt rather than
   // executing the same request twice; confirmed turn-ended uncertain receipts release it for an explicit new send (#1486).
   var ENDED_UNCERTAIN_ERRORS = ${JSON.stringify(ENDED_UNCERTAIN_ERRORS)};
-  function isEndedUncertainReceipt(receipt) {
-    return !!receipt && receipt.status === 'uncertain' && (receipt.error === 'EXPIRED' || receipt.error === 'DISMISSED' || ENDED_UNCERTAIN_ERRORS.indexOf(receipt.error || '') !== -1);
+  function isEndedUncertainReceipt(receipt, agent) {
+    var isOpenCode = String(agent || '').toLowerCase() === 'opencode' || !!receipt && String(receipt.to || '').indexOf('opencode:') === 0;
+    return !!receipt && receipt.status === 'uncertain' && (receipt.error === 'EXPIRED' || receipt.error === 'DISMISSED' || receipt.error === 'ENDED_UNCERTAIN' || isOpenCode && receipt.error === 'UNCONFIRMED' || ENDED_UNCERTAIN_ERRORS.indexOf(receipt.error || '') !== -1);
   }
-  function releaseFinishedAttempt(receipt, isClaude) {
-    var isDone = receipt.status === 'rejected'
+  function releaseFinishedAttempt(receipt, isClaude, agent) {
+    var isMailbox = !!(receipt && (receipt.isMailbox === true || /^mailbox_[0-9a-f]{24}$/.test(receipt.target || '')));
+    var isDone = !!receipt && (receipt.status === 'rejected'
       || receipt.status === 'acknowledged'
-      || !isClaude && receipt.status === 'accepted' && receipt.isMailbox
-      || isEndedUncertainReceipt(receipt);
+      || isMailbox && receipt.status === 'accepted' && receipt.awaitsAck !== true
+      || isEndedUncertainReceipt(receipt, agent));
     if (isDone) Object.keys(messageAttempts).forEach(function (slot) { if (messageAttempts[slot].id === receipt.id) delete messageAttempts[slot]; });
   }
   // The card's one status line, as the server read it from the stored receipt (hooks/message-status.ts, #1843): the same
@@ -2561,7 +2593,7 @@ const PAGE_SCRIPT = String.raw`
     var isStopped = !isSurfaceLost && receipt.isFailed === true;
     var isReplied = receipt.status === 'acknowledged';
     // Whatever went nowhere can be sent again, under an id of its own.
-    releaseFinishedAttempt(receipt, true);
+    releaseFinishedAttempt(receipt, true, 'claude');
     var line = shownLine(receipt);
     if (!line) return null;
     var isUnconfirmed = receipt.status === 'uncertain' || receipt.status === 'accepted' && error === 'DISCONNECTED';
@@ -2582,7 +2614,7 @@ const PAGE_SCRIPT = String.raw`
     clearEnqueueResult(key, receipt);
     if (isClaudeAgent(agent)) return claudeReceipt(receipt, key, canSend);
     // A mailbox message that was handed over gets no ACK, so its id is done with here: the next send is a new message.
-    releaseFinishedAttempt(receipt, false);
+    releaseFinishedAttempt(receipt, false, agent);
     var lineEl = shownLine(receipt);
     if (!lineEl) return null;
     var isSurfaceLost = receipt.isSurfaceLost === true;
@@ -3451,12 +3483,14 @@ const PAGE_SCRIPT = String.raw`
       if (qToggle) pg.mores.push({ openKey: cardOpenKey, key: ref.key, box: card, fold: cardFold, toggle: qToggle });
     }
     add(isCardSheetSelected ? detailHost : body, parts.after);
-    if (ask.receipt && (ask.receipt.error === 'DISMISSED' || ask.receipt.isSurfaceLost === true || !isClaudeAgent(ask.agent) && (ask.receipt.status === 'rejected' || isEndedUncertainReceipt(ask.receipt))) && cardState[key] && (cardState[key].mode === 'sent' || cardState[key].mode === 'queued')) delete cardState[key];
+    if ((ask.isAskReset === true || ask.receipt && (ask.receipt.error === 'DISMISSED' || ask.receipt.isSurfaceLost === true || !isClaudeAgent(ask.agent) && (ask.receipt.status === 'rejected' || isEndedUncertainReceipt(ask.receipt, ask.agent)))) && cardState[key] && (cardState[key].mode === 'sent' || cardState[key].mode === 'queued')) delete cardState[key];
     // Once the session takes a free-text message, its still-open question offers answers again (#1579).
     // A picked answer keeps its receipt and hide control. Only Write your own records sentIds.
-    if (ask.receipt && ask.receipt.status === 'acknowledged' && ask.receipt.id === sentIds[key] && !isSent(ref) && cardState[key] && (cardState[key].mode === 'sent' || cardState[key].mode === 'queued')) {
+    var isOwnSentSettled = sentIds[key] && (ask.receipt && ask.receipt.status === 'acknowledged' && ask.receipt.id === sentIds[key] || storedIds[sentIds[key]] && Array.isArray(pg.model && pg.model.holdingIds) && pg.model.holdingIds.indexOf(sentIds[key]) === -1);
+    if (isOwnSentSettled && !isSent(ref) && cardState[key] && (cardState[key].mode === 'sent' || cardState[key].mode === 'queued')) {
       delete cardState[key];
       delete pressNotes[key];
+      delete sentIds[key];
     }
     var receiptEl = ask.receipt ? receiptLine(ask.receipt, key, ask.agent, !!ask.delivery) : null;
     if (receiptEl) {
@@ -5146,6 +5180,7 @@ const PAGE_SCRIPT = String.raw`
     }
     pg.model = model;
     latest = model;
+    if (Array.isArray(model.holdingIds)) model.holdingIds.forEach(function (id) { storedIds[id] = true; });
     view.agents.forEach(function (agent) { if (pg.ids.indexOf(agent.agent) === -1) pg.ids.push(agent.agent); });
     pg.sources = {};
     [].concat(model.asks || [], model.reminder || [], model.older || [], model.idle || [], model.stopped || [], (model.groups || []).flatMap(function (group) { return group.rows; }), model.turns || [], model.recent || [], model.finished || []).forEach(function (item) { if (item.key) pg.sources[item.key] = Object.assign({}, pg.sources[item.key], item); });
@@ -5399,6 +5434,24 @@ const PAGE_SCRIPT = String.raw`
     setTimeout(function () { clearFront(mark); }, 10000);
     if (typeof window.addEventListener === 'function') window.addEventListener('focus', function () { clearFront(''); }, { once: true });
   }
+  function reconcileAttempts(model, isChanged) {
+    if (!model) return;
+    [].concat(model.asks || [], model.reminder || [], model.older || [], model.idle || [], model.stopped || [], (model.groups || []).flatMap(function (group) { return group.rows; }), model.turns || [], model.recent || [], model.finished || []).forEach(function (item) {
+      if (!item || !item.receipt) return;
+      storedIds[item.receipt.id] = true;
+      Object.keys(messageAttempts).forEach(function (slot) { if (messageAttempts[slot].id === item.receipt.id) messageAttempts[slot].isStored = true; });
+      releaseFinishedAttempt(item.receipt, isClaudeAgent(item.agent), item.agent);
+    });
+    if (!Array.isArray(model.holdingIds)) return;
+    model.holdingIds.forEach(function (id) { storedIds[id] = true; });
+    if (isChanged) Object.keys(sentIds).forEach(function (k) { if (sentIds[k]) storedIds[sentIds[k]] = true; });
+    Object.keys(messageAttempts).forEach(function (slot) {
+      var one = messageAttempts[slot];
+      if (model.holdingIds.indexOf(one.id) !== -1) { one.isStored = true; return; }
+      if (isChanged && one.isAnsweredOk) one.isStored = true;
+      if (one.isStored && !one.sending) delete messageAttempts[slot];
+    });
+  }
   // isNow: the answer is wanted at once (a tab coming back), not when the board next changes.
   function refresh(isNow) {
     if (isClosed) return;
@@ -5414,7 +5467,7 @@ const PAGE_SCRIPT = String.raw`
       if (isClosed || pollPage !== pageId || ask !== boardAsk) return;
       // A newer page took over: this one stops asking and says so, once (#265).
       if (data.moved) { showMoved(data.superseded === true); return; }
-      if (data.unchanged) { reachable(); heardFromBoard(); maybeShowAway(); return; }
+      if (data.unchanged) { reconcileAttempts(latest, false); reachable(); heardFromBoard(); maybeShowAway(); return; }
       if (!data.ok || !data.model) {
         // The board answered, but with no board to show: the rows on the page are as old as the last good read.
         if (data.note) { reachable(); isReadFailing = true; paintFresh(); say(data.note, 'alert'); }
@@ -5430,11 +5483,10 @@ const PAGE_SCRIPT = String.raw`
       latestApprovals = data.approvals || null;
       approvalsSwitchShown(latestApprovals);
       var text = JSON.stringify([data.model, data.messaging && data.messaging.sessions, connections.map(function (one) { return one.agent; }), latestApprovals], function (key, value) { return key === 'now' ? Math.floor(value / 60000) : value; });
+      reconcileAttempts(data.model, text !== last);
       // Under a press this answer is not drawn, and the next poll asks for the whole board again (#1468).
       if (text !== last && isHeld()) {
         boardEtag = '';
-        // Only the bookkeeping render would do: a finished message must not keep its id while nothing is drawn.
-        [].concat(data.model.asks || [], data.model.reminder || [], data.model.older || [], data.model.idle || [], data.model.stopped || [], (data.model.groups || []).flatMap(function (group) { return group.rows; }), data.model.turns || [], data.model.recent || [], data.model.finished || []).forEach(function (item) { if (item.receipt) releaseFinishedAttempt(item.receipt, isClaudeAgent(item.agent)); });
       }
       else if (text !== last) {
         last = text;

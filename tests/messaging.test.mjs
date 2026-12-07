@@ -12305,8 +12305,6 @@ test('a row sends a new message id for the same words after its earlier message 
   bareStore = claimMessages(bareStore, connection, now + 1, 'd4e5f6').state
   bareStore = messageReceipt(bareStore, connection, { id: bareId, nonce: 'd4e5f6', status: 'uncertain', error: 'OWNER_TIMEOUT' }, now + 2)
   bareStore = queueMessage(bareStore, { id: 'AB-PEER-3', target: connection.id, turn: connection.turn, text: 'Peer ping' }, 'codex:peer-1', connection, now + 3).state
-  bareStore = claimMessages(bareStore, connection, now + 3, 'p3c4d5').state
-  bareStore = messageReceipt(bareStore, connection, { id: 'AB-PEER-3', nonce: 'p3c4d5', status: 'acknowledged', reply: 'ACK p3c4d5' }, now + 3)
   const holdingModel = modelOf(bareStore.messages)
   assert.equal(holdingModel.groups[0].rows[0].receipt.id, 'AB-PEER-3')
   assert.equal(holdingModel.holdingIds.includes(bareId), true)
@@ -12314,6 +12312,8 @@ test('a row sends a new message id for the same words after its earlier message 
 
   // Once M1 is dismissed while M2 still tops the row, M1 leaves holdingIds and the next send gets a fresh id.
   bareStore = dismissMessage(bareStore, bareId, now + 4)
+  bareStore = claimMessages(bareStore, connection, now + 4, 'p3c4d5').state
+  bareStore = messageReceipt(bareStore, connection, { id: 'AB-PEER-3', nonce: 'p3c4d5', status: 'acknowledged', reply: 'ACK p3c4d5' }, now + 4)
   const dismissedModel = modelOf(bareStore.messages)
   assert.equal(dismissedModel.groups[0].rows[0].receipt.id, 'AB-PEER-3')
   assert.equal(dismissedModel.holdingIds.includes(bareId), false)
@@ -12367,14 +12367,16 @@ test('an ask card sends a new message id for the same words after its earlier an
   page.buttons(askBox2).find(one => one.textContent === EN.serveSend('Claude')).click()
   await page.flush()
   assert.equal(page.requests.length, 2)
-  assert.notEqual(page.requests[1].body.id, firstId)
-  assert.deepEqual(store.messages.filter(one => one.from === 'board').map(one => one.text), ['Continue', 'Continue'])
+  const secondId = page.requests[1].body.id
+  assert.notEqual(secondId, firstId)
+  assert.deepEqual(store.messages.filter(one => one.from === 'board').map(one => one.id), [firstId, secondId])
+  assert.equal(store.messages.find(one => one.id === secondId)?.text, 'Continue')
 
   // Non-Claude picked choice: rejected / turn-ended M1 behind peer M2 resets choices & mints new id; acknowledged choice stays answered.
   const codexConn = { id: 'c-codex-ask', agent: 'codex', session: 'ask-codex', surface: SURFACE_IDS.codexDaemon, turn: 'session', scope: 'session', expires: now + 120000 }
-  const codexFile = `## Synthetic\n<!-- auto session=abcdef03 agent=codex resume=ask-codex state=waiting updated=${new Date(now).toISOString()} -->\n### Codex ask card\n- [?] Pick one — Yes or No\n<!-- /auto session=abcdef03 -->\n`
+  const codexFile = `## Synthetic\n<!-- auto session=abcdef03 agent=codex resume=ask-codex state=waiting updated=${new Date(now).toISOString()} -->\n### Codex ask card\n- [?] Yes or No?\n<!-- /auto session=abcdef03 -->\n`
   const codexView = buildView(parseProgress(codexFile), [], null, now, 0, {}, EN)
-  const codexModelOf = messages => serveModel(codexView, [], EN, new Set(), false, { connections: [codexConn], messages }, false, group)
+  const codexModelOf = messages => serveModel(codexView, [], EN, new Set(), false, { connections: [codexConn], messages }, false, group, RECEIVER_ROUTES)
   let codexStore = { messages: [] }
   const codexPage = await pageDom(servePage(EN, 'synthetic'), codexModelOf(codexStore.messages), async request => {
     const { id, text, connection: target, turn, asked } = request.body
@@ -12384,8 +12386,16 @@ test('an ask card sends a new message id for the same words after its earlier an
     codexStore = queueMessage(codexStore, { id, target, turn, text, ...(answers === undefined ? {} : { answers }) }, 'board', codexConn, now).state
     return { ok: true, json: async () => ({ note: EN.messagesQueued, receipt: shownMessage(codexStore.messages.find(one => one.id === id)) }) }
   })
-  const pickYes = () => codexPage.cards().flatMap(one => codexPage.buttons(one)).find(one => one.textContent === 'Yes')
-  pickYes().click()
+  const shownBtn = btn => { for (let one = btn; one; one = one.parentNode) if (one.hidden === true || one.inert === true && one !== btn) return false; return true }
+  const pickYesBtn = () => codexPage.cards().flatMap(one => codexPage.buttons(one)).find(one => one.className === 'choice' && one.textContent === 'Yes' && shownBtn(one))
+  const sendChoice = () => {
+    const choice = pickYesBtn()
+    const sendBtn = codexPage.cards().flatMap(one => codexPage.buttons(one)).find(one => one.className === 'answer-send')
+    assert.ok(choice && sendBtn, 'Yes choice and answer-send button must be shown')
+    choice.click()
+    sendBtn.click()
+  }
+  sendChoice()
   await codexPage.flush()
   const pick1 = codexPage.requests[0].body.id
   codexStore = claimMessages(codexStore, codexConn, now + 1, '445566').state
@@ -12394,8 +12404,8 @@ test('an ask card sends a new message id for the same words after its earlier an
   codexStore = claimMessages(codexStore, codexConn, now + 3, 'pc1122').state
   codexStore = messageReceipt(codexStore, codexConn, { id: 'AB-CODEX-PEER', nonce: 'pc1122', status: 'acknowledged', reply: 'ACK pc1122' }, now + 3)
   await codexPage.redraw(codexModelOf(codexStore.messages))
-  assert.ok(pickYes(), 'failed picked choice behind peer M2 must re-expose Yes button')
-  pickYes().click()
+  assert.ok(pickYesBtn(), 'failed picked choice behind peer M2 must re-expose Yes button')
+  sendChoice()
   await codexPage.flush()
   const pick2 = codexPage.requests[1].body.id
   assert.notEqual(pick2, pick1)
@@ -12407,7 +12417,7 @@ test('an ask card sends a new message id for the same words after its earlier an
   codexStore = claimMessages(codexStore, codexConn, now + 6, 'pc3344').state
   codexStore = messageReceipt(codexStore, codexConn, { id: 'AB-CODEX-PEER-2', nonce: 'pc3344', status: 'acknowledged', reply: 'ACK pc3344' }, now + 6)
   await codexPage.redraw(codexModelOf(codexStore.messages))
-  assert.equal(pickYes(), undefined)
+  assert.equal(pickYesBtn(), undefined)
 })
 
 test('a settled message releases its attempt id when the row is hidden from receipt rendering or the poll lands under a held pointer or 304', async () => {
@@ -12425,18 +12435,11 @@ test('a settled message releases its attempt id when the row is hidden from rece
   // Sub-cases A, B, C: hidden Done shelf (no receiptLine), held pointer (isHeld), resize draw(pg.model), out-of-order poll + 304 unchanged.
   let store = { messages: [] }
   let boardAnswer = null
-  const heldActs = []
-  let holdNextAct = false
-  let modelRef
   const page = await runHarnessPage(servePage(EN, 'synthetic'), modelOf(openView, []), async (target, arg) => {
     if (target.startsWith('/api/board')) return boardAnswer ?? { ok: true, json: async () => ({ ok: true, model: arg, now: 1 }) }
     const { id, text, connection: targetId, turn } = arg.body
     store = queueMessage(store, { id, target: targetId, turn, text }, 'board', connection, now).state
-    const payload = { ok: true, json: async () => ({ ok: true, note: EN.messagesQueued, receipt: shownMessage(store.messages.find(one => one.id === id)) }) }
-    if (!holdNextAct) return payload
-    holdNextAct = false
-    const deferred = { isHeld: true, then(res, rej) { return new Promise((r, j) => heldActs.push({ res: () => r(payload) })).then(res, rej) } }
-    return deferred
+    return { ok: true, json: async () => ({ ok: true, note: EN.messagesQueued, receipt: shownMessage(store.messages.find(one => one.id === id)) }) }
   })
   page.openView('all', EN.pgOthers)
   const sendOnRow = async words => {
@@ -12472,14 +12475,17 @@ test('a settled message releases its attempt id when the row is hidden from rece
   await page.poll(modelOf(openView, store.messages))
   page.documentEvents.pointerup?.forEach(fn => fn({ pointerId: 1 }))
   await page.flush()
+  // Next poll after release draws the row enabled again; omit holdingIds to prove the held-pointer poll itself deleted idB.
+  const { holdingIds: _omitted, ...reEnableOnly } = modelOf(openView, store.messages)
+  await page.poll(reEnableOnly)
   await sendOnRow('Continue')
   const idC = page.requests[2].body.id
   assert.notEqual(idC, idB, 'held-pointer poll must reconcile holdingIds and release settled attempt id')
 
   // Sub-case C part 2: post-settlement poll lands BEFORE in-flight /api/act resolves, then nativeAct refresh() gets 304 unchanged -> still releases!
+  store = { messages: [] }
   let resolveHeld
-  holdNextAct = false
-  const delayedPage = await runHarnessPage(servePage(EN, 'synthetic'), modelOf(openView, []), async (target, arg) => {
+  const delayedPage = await runHarnessPage(servePage(EN, 'synthetic'), modelOf(openView, []), (target, arg) => {
     if (target.startsWith('/api/board')) return boardAnswer ?? { ok: true, json: async () => ({ ok: true, model: arg, now: 1 }) }
     const { id, text, connection: targetId, turn } = arg.body
     store = queueMessage(store, { id, target: targetId, turn, text }, 'board', connection, now + 10).state
