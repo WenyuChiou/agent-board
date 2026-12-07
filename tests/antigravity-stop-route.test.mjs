@@ -1384,6 +1384,7 @@ test('isAgyPrintRun reads print mode from agy\'s own command line only', () => {
   // ps's line (macOS) has lost its words' bounds: flags are read up to the first word that is not one (a documented value is passed over).
   for (const [spaced, isPrint] of [['agy -p Blue or green?', true], ['/usr/local/bin/agy --print=hi', true], ['agy --conversation abc -p hi', true],
     ['agy --continue -p hi', true], ['agy --input-format stream-json --output-format stream-json -p=', true],
+    ['agy --project example -p Blue or green?', true], ['agy --project=example --conversation=abc -p hi', true],
     ['agy --prompt-interactive Explain the -p option', false], ['agy -i hi -p', false], ['agy Explain the -p option', false],
     ['agy --unknown value -p hi', false], ['agy --conversation abc -i hi -p', false], ['bash ./ask.sh -p', false]]) {
     assert.equal(delivery.isAgyPrintRun({ spaced }), isPrint, spaced)
@@ -1463,6 +1464,41 @@ test('agy StopHold holds a headless agy -p run only as the 30 s hold does: while
     })
   }
 })
+
+test("cimRows reads a Windows command line as one field, whatever lines or tabs it holds", () => {
+  const encode = text => `c:${Buffer.from(text, 'utf8').toString('base64')}`
+  // A prompt with a line break that, read as raw text, would start a row for pid 4242 of its own.
+  const prompt = 'agy -i "first line\n4242 1 133000000000000000\tsecond line"'
+  const out = [`4242 900 133000000000000000 ${encode('C:\\Windows\\system32\\cmd.exe /d /s /c "node hook.mjs"')}`,
+    `900 800 133000000000000000 ${encode(prompt)}`, '901 800 ', `902 800  ${encode('agy -p hi')}`, '', 'not a row', '903 800 1 c:%%%'].join('\r\n')
+  const rows = delivery.cimRows(out)
+  assert.deepEqual(rows.map(row => row.pid), [4242, 900, 901, 902])
+  assert.equal(rows[0].ppid, 900)
+  assert.equal(rows[0].started, 133000000000000000 / 10000 - 11644473600000)
+  assert.equal(rows[1].command, prompt)
+  assert.equal(delivery.isAgyPrintRun(rows[1].command), false)
+  assert.equal(rows[2].started, null)
+  assert.equal(rows[2].command, null)
+  assert.equal(rows[3].started, null)
+  assert.equal(delivery.isAgyPrintRun(rows[3].command), true)
+})
+
+test("agy StopHold reads agy's processes only until StopWait's own end, so a slow read does not carry a headless run past it", () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  const srv = await f.startStandInServer(100)
+  const run = await agyRun(f, agyLayouts[0], 'agy -p "Ask me one question and nothing else: Blue or green?"')
+  // The hook started 27 s ago and its process read never answers (a gate nobody opens): it gives up at StopWait's end.
+  const started = Date.now() - 27_000
+  const gate = join(f.home, 'process-gate-never')
+  const res = await f.spawnAsync('StopHold', {}, { deadlineMs: 60_000, args: ['--hook-started', String(started)], env: { AGENT_BOARD_HOOK_PARENT: String(run.parent), AGENT_BOARD_TEST_PROCESS_GATE: gate } })
+  run.kill()
+  assert.equal(res.status, 0, res.stderr)
+  assert.ok(existsSync(`${gate}.waiting`), 'the read was waiting on the gate')
+  assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
+  assert.ok(Date.now() - started < 30_000, `ended ${Date.now() - started} ms after the hook started`)
+  assert.ok(srv.pingHolds.every(one => one === undefined), 'no hold started')
+}))
 
 test("agy StopHold ends a headless agy -p run at StopWait's own end, counted from the hook's start, however long the reads before it took", async () => {
   for (const layout of agyLayouts.slice(0, 1)) {
