@@ -512,7 +512,11 @@ open is refused with "Another answer went first" and the first answer's line.
   board answers a press with an id it already stored with that message, before it checks the
   card, so a receiver that connected again under a new connection gets no second message. The
   same id on another session's card, or on another agent's, is refused; a press whose card has
-  left the board since gets the stored message (#1843).
+  left the board since gets the stored message (#1843). The page keeps that id only while the
+  message still holds the session on the board; once it is acknowledged, refused, expired,
+  dismissed, ended uncertain, handed over by a hook that expects no ACK, or an OpenCode wake that
+  reads "sent, not confirmed", the page lets the id go — even if a newer message already sits on
+  the card — so the same words sent later start a new message.
 - A question has one open answer at a time. A second answer to it under another id, from another
   page or the terminal board, is refused (`409`) with the first answer's receipt, so it shows
   what came of the first one, while the first still holds the session: queued, handed out,
