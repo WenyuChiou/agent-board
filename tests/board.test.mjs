@@ -16440,6 +16440,9 @@ test('notes that changed under one item while another with the same notes waits 
     // The second box asked for its own notes and shows them; the first shows no one's notes and the board is asked again.
     assert.equal(wholeOf(second), context)
     assert.notEqual(wholeOf(first), context)
+    assert.notEqual(wholeOf(first), changed)
+    // The first box keeps its line and offers the press.
+    assert.equal(first.childNodes.find(child => child.tag === 'button')?.hidden, false)
     assert.ok(asked('/api/item').length >= 2)
     assert.ok(asked('/api/board').length > boardsBefore)
   } finally { await board.close() }
@@ -16458,15 +16461,17 @@ test('a card opened after its task left, whose key now names a twin, does not sh
     assert.notEqual(gone.key, rows.find(row => row !== gone).key)
     // The first task leaves the file; its key now names the twin before the page redraws.
     writeFileSync(board.path, two)
+    // The server now answers the old key with the twin's notes.
     const answer = (await board.call('GET', `/api/item?key=${encodeURIComponent(gone.key)}`))
-    assert.ok(answer.status === 404 || answer.json().item.context === second, answer.body.slice(0, 200))
+    assert.equal(answer.status, 200, answer.body.slice(0, 200))
+    assert.equal(answer.json().item.context, second)
     const boardsBefore = asked('/api/board').length
     const [box] = boxesOf(gone.contextLine)
     openBox(box)
     await dom.settle()
     assert.notEqual(wholeOf(box), second)
     assert.equal(asked('/api/item').length, 1)
-    if (answer.status !== 404) assert.ok(asked('/api/board').length > boardsBefore)
+    assert.ok(asked('/api/board').length > boardsBefore)
   } finally { await board.close() }
 })
 
@@ -16496,15 +16501,20 @@ test('a notes request that does not answer says the notes are loading, then offe
     await turns()
     assert.equal(loadingOf().hidden, true)
     assert.equal(retryOf().hidden, false)
-    // The press asks again, and its answer fills the box.
-    release()
-    await dom.settle()
+    // The press asks again while the first request still hangs, and the second answer fills the box.
     retryOf().events.click()
-    await dom.settle()
+    await turns()
+    assert.equal(items().length, 2)
+    assert.equal(loadingOf().hidden, false)
+    // Settle the second request only; the first is still held.
+    for (let n = 0; n < 200 && wholeOf(clip) !== context; n++) await delay(10)
     assert.equal(wholeOf(clip), context)
     assert.equal(loadingOf().hidden, true)
     assert.equal(retryOf().hidden, true)
-    assert.ok(items().length <= 2, String(items().length))
+    release()
+    await dom.settle()
+    assert.equal(wholeOf(clip), context)
+    assert.equal(items().length, 2)
   } finally { await board.close() }
 })
 
