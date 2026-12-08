@@ -251,8 +251,13 @@ export const hookCodeKinds: Readonly<Record<string, HookKind>> = {
   REPORTER_QUEUED: 'quiet', CLEANUP_FAILED: 'quiet', GROK_NOT_OWNER: 'quiet', GROK_OWNER_UNKNOWN: 'quiet', GROK_GONE_GIVEN_BACK: 'quiet',
   GROK_HOLD_NO_BOARD: 'noBoard',
 }
-// A dropped queued entry (PENDING_DROPPED_*) is a report the board refused or found too old, so it is a failed report.
-const hookKind = (code: string): HookKind => code.startsWith('PENDING_DROPPED_') ? 'report' : hookCodeKinds[code.split(' ')[0] ?? ''] ?? 'report'
+// Codes a hook puts together at run time, by their fixed start. A dropped queued entry (PENDING_DROPPED_*) is a report
+// the board refused or found too old, so it is a failed report.
+export const hookCodePrefixes: Readonly<Record<string, HookKind>> = { PENDING_DROPPED_: 'report' }
+const hookKind = (code: string): HookKind => {
+  const name = code.split(' ')[0] ?? ''
+  return hookCodeKinds[name] ?? Object.entries(hookCodePrefixes).find(([prefix]) => name.startsWith(prefix))?.[1] ?? 'report'
+}
 // Whether the hook log reader takes a code at all.
 export const readsHookCode = (code: string): boolean => hookLine.test(`2026-01-01T00:00:00.000Z codex ${code}`)
 const agentName = (s: Strings, agent: string): string => (s.agentNames as Record<string, string>)[agent] ?? agent
