@@ -2843,17 +2843,30 @@ test('a reply that is the printed board and a sentence is a look at the board, a
   expect(isBoardAnswer(`\`\`\`\nProgress  ⚠ 1 waiting  ◐ 0 in progress  ⚑ 0 due soon  ✓ 3 done today\n\`\`\`\n\u001b[2K- Deployed the canary`)).toBe(false)
   // A one-byte control (here the 8-bit CSI) is not the board's either, beside a board whose count line is colored.
   expect(isBoardAnswer(`\`\`\`\n\u001b[38:2::255:0:0mProgress  ⚠ 1 waiting  ◐ 0 in progress  ⚑ 0 due soon  ✓ 3 done today\u001b[0m\n\`\`\`\n\u009b2K- Deployed the canary`)).toBe(false)
-  // A color code with colons for separators is a color code too.
+  // A color code in a form the board never prints (colons for separators) is the agent's own.
   expect(isBoardAnswer(`\`\`\`\nProgress  ⚠ 1 waiting  ◐ 0 in progress  ⚑ 0 due soon  ✓ 3 done today\n\`\`\`\n\u001b[38:2::255:0:0m- Deployed the canary\u001b[0m`)).toBe(false)
   // Text a terminal does not show is read as gone, as the color codes are: a zero-width or blank character cannot hide
-  // a list item, a fence or an indent behind a color code beside a board whose count line is colored.
-  const paintedCounts = '\u001b[38:2::255:0:0mProgress  ⚠ 1 waiting  ◐ 0 in progress  ⚑ 0 due soon  ✓ 3 done today\u001b[0m'
-  expect(isBoardAnswer(`\`\`\`\n${paintedCounts}\n\`\`\`\n\u200b- Deployed the canary`)).toBe(false)
-  expect(isBoardAnswer(`\`\`\`\n${paintedCounts}\n\`\`\`\n\u2800- Deployed the canary`)).toBe(false)
-  expect(isBoardAnswer(`${paintedCounts}\n\n\`\u200b\`\`\nok 12 rate limit\n\`\u200b\`\``)).toBe(false)
-  expect(isBoardAnswer(`${paintedCounts}\n\u200b\u001b[33m  - Deployed the canary\u001b[0m`)).toBe(false)
+  // a list item, a fence or an indent behind a color code beside a colored board.
+  expect(isBoardAnswer(`\`\`\`\n${painted}\n\`\`\`\n\u200b- Deployed the canary`)).toBe(false)
+  expect(isBoardAnswer(`\`\`\`\n${painted}\n\`\`\`\n\u2800- Deployed the canary`)).toBe(false)
+  expect(isBoardAnswer(`${painted}\n\n\`\u200b\`\`\nok 12 rate limit\n\`\u200b\`\``)).toBe(false)
+  expect(isBoardAnswer(`${painted}\n\u200b\u001b[33m  - Deployed the canary\u001b[0m`)).toBe(false)
   // A joined emoji or a variation selector in a title is still the board.
-  expect(isBoardAnswer(`${paintedCounts}\n  ▸ Pair on the 👩\u200d💻 rollout ☕\ufe0f`)).toBe(true)
+  expect(isBoardAnswer(`${painted}\n  ▸ Pair on the 👩\u200d💻 rollout ☕\ufe0f`)).toBe(true)
+  // The board prints only its own colors, and only on its own lines: hidden or same-color text, a code before or after
+  // the board, a line after it that starts with something other than a word or a number, and a lone carriage return
+  // are the agent's own, and the turn is kept as work.
+  const countWords = 'Progress  ⚠ 1 waiting  ◐ 0 in progress  ⚑ 0 due soon  ✓ 3 done today'
+  const boardInk = painted.slice(0, painted.indexOf('m') + 1)
+  expect(isBoardAnswer(`\u001b[8m${countWords}\u001b[0m\nPatched the 429 handler and reran the suite, all green.`)).toBe(false)
+  expect(isBoardAnswer(`\u001b[38;2;0;0;0m${countWords}\u001b[0m\nPatched the 429 handler and reran the suite.`)).toBe(false)
+  expect(isBoardAnswer(`\u001b[8mHere \u001b[0mpatched the 429 handler\u001b[8m:\u001b[0m\n${countWords}`)).toBe(false)
+  expect(isBoardAnswer(`${painted}\n${boardInk}Deployed the canary.\u001b[0m`)).toBe(false)
+  expect(isBoardAnswer(`${painted}\n\n\ufff9- Deployed the canary`)).toBe(false)
+  expect(isBoardAnswer(`Here is the board:\rDeployed the canary:\n${countWords}`)).toBe(false)
+  // A short line after the board that starts with a word, bold or not, is still an aside.
+  expect(isBoardAnswer(`${painted}\nWant me to archive the done ones?`)).toBe(true)
+  expect(isBoardAnswer(`${painted}\n**Two** are waiting on you.`)).toBe(true)
   // Work done in the same turn is told before the board, or at more length after it.
   const report = 'Added the token bucket middleware to every public route, wrote tests for the 429 path and the Retry-After header, and moved the limits into config so staging and production can differ. The per-key limit still needs your call.'
   expect(isBoardTurn(said('add rate limiting, then show me the board', `${report}\n\n\`\`\`\n${board}\`\`\``)!)).toBe(false)
