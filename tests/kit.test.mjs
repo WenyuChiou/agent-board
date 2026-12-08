@@ -11,7 +11,7 @@ import { EN } from '../hooks/strings-en.ts'
 import { KIT_BASELINE_REF, KIT_OWNER_HUGE, KIT_TOLERANCE } from './e2e/lib/budget.mjs'
 import { run, serve } from './e2e/lib/surfaces.mjs'
 import { makeWorld } from './e2e/lib/world.mjs'
-import { verdictOf } from './kit/check-caps.mjs'
+import { finishWorld, reportUpdate, verdictOf } from './kit/check-caps.mjs'
 import { heavyProgress } from './kit/heavy-progress.mjs'
 import { home0251, isBoardOf } from './kit/home-0251.mjs'
 import { standIn } from './kit/open-count.mjs'
@@ -58,6 +58,27 @@ describe('life-cycle kit', { concurrency: true }, () => {
     // A checkout without the release's tag fails by name; it is not skipped.
     await assert.rejects(home0251({ version: '0.0.0' }), /The tag agent-board--v0\.0\.0 is not here/)
     await assert.rejects(boardScriptAt('0000000000000000000000000000000000000000'), /is not here/)
+  })
+
+  test('an update stops the board it served before its world is closed, and a failed cleanup still prints the verdict', async () => {
+    const calls = []
+    const world = { close: async () => { calls.push('close') } }
+    assert.equal(await finishWorld({ world, stop: async () => { calls.push('stop') } }), undefined)
+    assert.deepEqual(calls, ['stop', 'close'])
+    // A failed stop still closes the world, and a failed close is returned, not thrown.
+    calls.length = 0
+    const busy = new Error("EBUSY: resource busy or locked, rmdir 'home/.claude'")
+    const failing = { close: async () => { calls.push('close'); throw busy } }
+    assert.equal(await finishWorld({ world: failing, stop: async () => { calls.push('stop'); throw new Error('no stop') } }), busy)
+    assert.deepEqual(calls, ['stop', 'close'])
+    const out = [], err = []
+    const passing = { status: 0, text: 'Agent Board 0.25.2', firstMs: 100, openMs: 1000, errors: '', all: '', cleanupError: busy }
+    assert.equal(reportUpdate(passing, { out: text => out.push(text), err: text => err.push(text) }), 1)
+    assert.match(out.join(''), /^PASS update /)
+    assert.match(err.join(''), /Cleanup failed after the verdict: .*EBUSY/)
+    out.length = err.length = 0
+    assert.equal(reportUpdate({ ...passing, cleanupError: undefined }, { out: text => out.push(text), err: text => err.push(text) }), 0)
+    assert.deepEqual(err, [])
   })
 
   test('the stand-in browser counts launches and windows', async () => {
