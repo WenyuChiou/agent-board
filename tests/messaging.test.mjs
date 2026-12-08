@@ -98,7 +98,7 @@ const appWaitCase = async (run, { visible = true, drawnInitially = true, origina
     const press = (at, turn = hostTurn) => hub.act('send', { id: 'AB-APP-H', target: live.id, turn: live.turn, answers: question, hostTurn: turn, text: 'Use blue.' }, at)
     const message = at => hub.snapshot(at).messages.find(one => one.id === 'AB-APP-H')
     const mark = (one, at) => hub.act('mailbox-printed', { agent: 'codex', session, id: one.id, nonce: one.nonce, ref: one.ref }, at)
-    await run({ now, waiter, open, page, tick, drawn, close, press, message, mark, deliveries, releases, modes, live, hub, transcript, session })
+    await run({ now, waiter, open, page, tick, drawn, close, press, message, mark, deliveries, releases, modes, live, hub, transcript, session, dir })
   } finally { hub.close(); rmSync(dir, { recursive: true, force: true }) }
 }
 
@@ -227,6 +227,79 @@ test('route H: an answer sent before the Codex app wait binds is handed to that 
   await new Promise(done => setImmediate(done))
   c.tick(c.now + 600_001)
   assert.deepEqual([c.deliveries.length, c.releases.length, c.drawn(c.now + 600_001)], [1, 0, []])
+}, { drawnInitially: false }))
+
+test('route H: a lost answer to the printed mark is asked again, and a mark never confirmed gives the answer back unprinted', async () => {
+  // The board saved the first mark and its answer was lost: the same live claim answers the repeat as it answered the first,
+  // so the hook prints once, and after that nothing hands the answer out again.
+  await appWaitCase(async c => {
+    c.press(c.now + 2)
+    const [one] = c.deliveries
+    let asks = 0
+    const isPrinted = await c.modes.markPrinted?.(async () => {
+      asks += 1
+      c.mark(one, c.now + 2 + asks)
+      if (asks === 1) throw new Error('ECONNRESET')
+    }, async () => assert.fail('a confirmed mark gives nothing back'), () => true)
+    assert.deepEqual([isPrinted, asks], [true, 2])
+    c.close(c.now + 5)
+    const at = c.now + MAILBOX_LEASE_MS + 5
+    assert.deepEqual([c.message(at).status, c.message(at).error, c.deliveries.length], ['uncertain', 'HOLDER_LOST', 1])
+  })
+  // The board saved the mark and then answers nothing: the hook prints nothing and, while its wait still holds the claim,
+  // gives it back as unsent, so the answer waits for app quit instead of reading Unsure for a text the host never got.
+  await appWaitCase(async c => {
+    c.press(c.now + 2)
+    const [one] = c.deliveries
+    let asks = 0
+    const isPrinted = await c.modes.markPrinted?.(async () => {
+      asks += 1
+      if (asks === 1) c.mark(one, c.now + 3)
+      throw new Error('ETIMEDOUT')
+    }, async () => { c.hub.act('mailbox-release', { agent: 'codex', session: c.session, ref: one.ref, unsent: true }, c.now + 4) }, () => true)
+    assert.equal(isPrinted, false)
+    c.close(c.now + 5)
+    const back = c.message(c.now + 5)
+    assert.deepEqual([back.status, back.line, back.ref, back.attempted, c.deliveries.length], ['queued', 'reopen', undefined, undefined, 1])
+  })
+})
+
+test('route H: a draw kept from the last question cannot end a new wait in the same host turn', () => appWaitCase(c => {
+  // The first wait bound the question the page drew and ended; the page's report of that draw stays until its next one.
+  assert.equal(c.drawn(c.now + 1)[0].question, 'fixture-question')
+  c.close(c.now + 2)
+  // The next Stop of the same host turn offers a new question revision. The kept draw is of the last one, so the new wait
+  // stays open for the page to draw its own card.
+  const next = c.hub.codexWait.open({ session: c.session, hostTurn: 'fixture-turn', started: c.now + 3, questionToken: 'fixture-token-2' }, c.now + 3, { deliver: () => assert.fail('nothing is handed out'), release: () => {} })
+  assert.ok(next)
+  assert.deepEqual(c.drawn(c.now + 3), [])
+  c.hub.codexWait.page('fixture-page', true, [{ session: c.session, hostTurn: 'fixture-turn', question: 'fixture-question-2', questionToken: 'fixture-token-2' }], c.now + 4)
+  assert.deepEqual(c.drawn(c.now + 4).map(one => one.question), ['fixture-question-2'])
+}))
+
+test('route H: a failed store write while the wait takes its early answer is tried again within the wait', () => appWaitCase(async c => {
+  assert.ok(c.waiter)
+  assert.equal(c.press(c.now + 2).status, 'queued')
+  c.page(true, c.now + 3)
+  // A folder where the board writes its temp file makes the write that would claim the answer into the wait fail.
+  const temp = join(c.dir, `messages.json.${process.pid}.tmp`)
+  mkdirSync(temp)
+  await new Promise(done => setImmediate(done))
+  assert.equal(c.deliveries.length, 0)
+  rmSync(temp, { recursive: true, force: true })
+  c.tick(c.now + 1_004)
+  assert.deepEqual(c.deliveries.map(one => [one.id, one.ref]), [['AB-APP-H', c.waiter.ref]])
+  assert.equal(c.message(c.now + 1_004).status, 'uncertain')
+}, { drawnInitially: false }))
+
+test('route H: the app-quit receiver takes nothing while a Codex app wait can still take the answer', () => appWaitCase(async c => {
+  assert.ok(c.waiter)
+  assert.equal(c.press(c.now + 2).status, 'queued')
+  // The receiver polls before the page reports its draw: it claims nothing, so the answer is still queued for the wait.
+  assert.deepEqual(c.hub.act('poll', { connection: c.live.id, secret: c.live.secret, turn: c.live.turn }, c.now + 3).messages, [])
+  c.page(true, c.now + 4)
+  await new Promise(done => setImmediate(done))
+  assert.deepEqual(c.deliveries.map(one => [one.id, one.ref]), [['AB-APP-H', c.waiter.ref]])
 }, { drawnInitially: false }))
 
 test('repeated page messaging snapshots check the store without starting Windows ACL commands', t => {
