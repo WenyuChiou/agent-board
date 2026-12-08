@@ -443,14 +443,17 @@ describe('setup --remove', { concurrency: 4 }, () => {
     child.stdout.on('data', chunk => { stdout += chunk })
     child.stderr.on('data', chunk => { stderr += chunk })
     child.on('error', error => { clearTimeout(timer); rejectRun(error) })
-    child.on('close', status => { clearTimeout(timer); resolveRun({ status, stdout, stderr }) })
+    // A run with EXIT_LOG set (editAtQuestion) also brings back every Node process of it that failed, since setup's own stderr
+    // only says to run again with --json (#2329).
+    child.on('close', status => { clearTimeout(timer); resolveRun({ status, stdout, stderr, exits: env.EXIT_LOG && existsSync(env.EXIT_LOG) ? readFileSync(env.EXIT_LOG, 'utf8') : '' }) })
     if (input === null) child.stdin.end()
     else child.stdin.end(input)
   })
   const nonEmpty = text => text.split(/\r?\n/).filter(line => line.trim() !== '')
-  const splitAt = (stdout, question = 'Remove now? [y/N]') => {
+  // Takes the whole run, so a remove that ends before its question shows why: its stderr goes in the message (#2329).
+  const splitAt = ({ stdout, stderr, exits = '' }, question = 'Remove now? [y/N]') => {
     const at = stdout.indexOf(question)
-    assert.ok(at >= 0, stdout)
+    assert.ok(at >= 0, `no question in stdout:\n${stdout}\nstderr:\n${stderr}${exits ? `\nfailed processes:\n${exits}` : ''}`)
     return [nonEmpty(stdout.slice(0, at + question.length)), nonEmpty(stdout.slice(at + question.length))]
   }
   const setupFiles = home => ['agent-board.mjs', 'agent-board-hook.mjs', 'install-codex.json', 'install-cursor.json'].map(name => join(home, '.agent-board', name))
@@ -497,7 +500,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
     for (const input of ['n\n', '\n', null]) {
       const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env, input })
       assert.equal(result.status, 0, result.stderr + result.stdout)
-      const [preview, after] = splitAt(result.stdout)
+      const [preview, after] = splitAt(result)
       assert.ok(preview.length <= 5, `${preview.length} lines\n${result.stdout}`)
       assert.equal(result.stdout.split('[y/N]').length - 1, 1, result.stdout)
       assert.match(preview.join('\n'), /Codex, Cursor/, result.stdout)
@@ -516,7 +519,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
     const before = read()
     const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env, input: 'y\n' })
     assert.equal(result.status, 0, result.stderr + result.stdout)
-    const [, after] = splitAt(result.stdout)
+    const [, after] = splitAt(result)
     assert.ok(after.length <= 2, `${after.length} lines\n${result.stdout}`)
     assert.equal(result.stdout.split('[y/N]').length - 1, 1, result.stdout)
     assert.match(after.join('\n'), /Removed from: Codex, Cursor\./, result.stdout)
@@ -528,7 +531,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
     const env = { ...makeEnv(home), ...TTY }
     const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove', '--verbose'], { cwd: home, env, input: 'n\n' })
     assert.equal(result.status, 0, result.stderr + result.stdout)
-    const [preview] = splitAt(result.stdout)
+    const [preview] = splitAt(result)
     assert.ok(preview.some(line => line.trim() === join('~', '.codex', 'hooks.json')), result.stdout)
     assert.equal(result.stdout.split('[y/N]').length - 1, 1, result.stdout)
   }))
@@ -556,7 +559,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
       assert.equal(await answers(address), true, 'the board answers before the remove')
       const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env, input: 'y\n' })
       assert.equal(result.status, 0, result.stderr + result.stdout)
-      const [, after] = splitAt(result.stdout)
+      const [, after] = splitAt(result)
       assert.ok(after.length <= 2, result.stdout)
       assert.equal(await answers(address), false, `no page is left on the board's address\n${result.stdout}`)
       assert.equal(existsSync(marker), false, `no board script ran: ${existsSync(marker) ? readFileSync(marker, 'utf8') : ''}`)
@@ -611,7 +614,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
   const stoppedNothing = (home, result, read, before) => {
     for (const host of ['.codex', '.cursor']) assert.ok(Object.keys(before).includes(join(home, host, 'hooks.json')), `${host} hooks are among the files checked`)
     assert.equal(result.status, 1, result.stderr + result.stdout)
-    const [, after] = splitAt(result.stdout)
+    const [, after] = splitAt(result)
     assert.equal(after.length, 1, result.stdout)
     assert.match(after[0], /^The board could not be stopped, so nothing was removed\. Stop it with npx @wenyuchiou\/agent-board stop, then run remove again\.$/, result.stdout)
     for (const file of setupFiles(home)) assert.ok(existsSync(file), file)
@@ -644,7 +647,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
     writeFileSync(recordOf(home), JSON.stringify({ pid: ended.pid, port: 9, url: 'http://127.0.0.1:9/?t=gone', path: join(home, '.agent-board', 'progress.md'), built: '' }))
     const result = await removeYes(home)
     assert.equal(result.status, 0, result.stderr + result.stdout)
-    assert.match(splitAt(result.stdout)[1].join('\n'), /^Removed from: Codex, Cursor\./m, result.stdout)
+    assert.match(splitAt(result)[1].join('\n'), /^Removed from: Codex, Cursor\./m, result.stdout)
     for (const file of setupFiles(home)) assert.ok(!existsSync(file), file)
   }))
 
@@ -654,7 +657,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
       const result = await removeYes(home)
       assert.equal(result.status, 0, result.stderr + result.stdout)
       assert.deepEqual(board.requests(), ['POST /api/close'])
-      assert.match(splitAt(result.stdout)[1].join('\n'), /^Removed from: Codex, Cursor\./m, result.stdout)
+      assert.match(splitAt(result)[1].join('\n'), /^Removed from: Codex, Cursor\./m, result.stdout)
       for (const file of setupFiles(home)) assert.ok(!existsSync(file), file)
     } finally { board.stop() }
   }))
@@ -665,7 +668,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
       const result = await removeYes(home)
       assert.equal(result.status, 0, result.stderr + result.stdout)
       assert.deepEqual(board.requests(), ['POST /api/close'])
-      assert.match(splitAt(result.stdout)[1].join('\n'), /^Removed from: Codex, Cursor\./m, result.stdout)
+      assert.match(splitAt(result)[1].join('\n'), /^Removed from: Codex, Cursor\./m, result.stdout)
       for (const file of setupFiles(home)) assert.ok(!existsSync(file), file)
     } finally { board.stop() }
   }))
@@ -716,7 +719,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
     try {
       const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove', '--agent', 'codex'], { cwd: home, env, input: 'y\n' })
       assert.equal(result.status, 0, result.stderr + result.stdout)
-      const [, after] = splitAt(result.stdout)
+      const [, after] = splitAt(result)
       assert.ok(after.length <= 2, result.stdout)
       assert.equal(await answers(address), true, `the board Cursor still uses keeps running\n${result.stdout}`)
       assert.ok(!existsSync(join(home, '.agent-board', 'install-codex.json')))
@@ -725,17 +728,21 @@ describe('setup --remove', { concurrency: 4 }, () => {
   }))
 
   // A hook the person edits while remove waits at its question: a preload changes its timeout at the first read of the typed answer.
+  // It also logs every Node process of the run that fails, for a run that ends before its question (#2329).
   const editAtQuestion = (home, file) => {
     const preload = join(home, 'edit-at-question.cjs')
     writeFileSync(preload, [
       "const fs = require('node:fs'); const { syncBuiltinESMExports } = require('node:module')",
+      "const log = process.env.EXIT_LOG; const name = process.argv.slice(1).map(arg => require('node:path').basename(arg)).join(' ').slice(0, 200)",
+      "const say = line => { try { fs.appendFileSync(log, String(line).split(require('node:os').tmpdir()).join('<tmp>') + '\\n') } catch {} }",
+      "process.on('uncaughtExceptionMonitor', error => say(`${name} threw ${error?.stack ?? error}`)); process.on('exit', code => { if (code) say(`${name} exit ${code}`) })",
       "const a = process.argv; if ((a[1] || '').endsWith('setup-agent.mjs') && !a.includes('--apply')) {",
       "  const read = fs.readSync; let isDone = false",
       "  fs.readSync = (fd, ...rest) => { if (fd === 0 && !isDone) { isDone = true; const file = process.env.EDIT_AT_QUESTION; fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('\"timeout\": 3', '\"timeout\": 4')) } return read(fd, ...rest) }",
       "  syncBuiltinESMExports()",
       "}",
     ].join('\n'))
-    return { ...makeEnv(home), ...TTY, EDIT_AT_QUESTION: file, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
+    return { ...makeEnv(home), ...TTY, EDIT_AT_QUESTION: file, EXIT_LOG: join(home, 'failed-processes.log'), NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
   }
 
   test('terminal remove leaves the board running when an agent gains an edited file during the question and its board script stays', () => removeHome('setup-remove-2146-gain-', async ({ home }) => {
@@ -743,7 +750,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
     const address = await serveBoard(home, makeEnv(home))
     try {
       const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env: editAtQuestion(home, hooks), input: 'y\n' })
-      const [, after] = splitAt(result.stdout)
+      const [, after] = splitAt(result)
       assert.match(after.join('\n'), /Removed from: Cursor\./, result.stdout)
       assert.match(after.join('\n'), /^Codex: skipped/m, result.stdout)
       assert.ok(existsSync(join(home, '.agent-board', 'agent-board.mjs')), `the board script stays for Codex\n${result.stdout}`)
@@ -755,7 +762,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
     const hooks = join(home, '.cursor', 'hooks.json')
     const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove', '--agent', 'cursor'], { cwd: home, env: editAtQuestion(home, hooks), input: 'y\n' })
     assert.equal(result.status, 1, result.stderr + result.stdout)
-    const [, after] = splitAt(result.stdout)
+    const [, after] = splitAt(result)
     assert.match(after.join('\n'), /^Cursor: skipped/m, result.stdout)
     assert.match(after.join('\n'), /hooks\.json/, result.stdout)
     assert.match(after.join('\n'), /^Retry .*--agent cursor .*--apply$/m, result.stdout)
@@ -775,7 +782,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
     const env = { ...makeEnv(home), ...TTY, INSTALL_HOME: home, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
     const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env, input: 'y\n' })
     assert.equal(result.status, 0, result.stderr + result.stdout)
-    const [preview, after] = splitAt(result.stdout)
+    const [preview, after] = splitAt(result)
     assert.match(preview.join('\n'), /from: Codex\.$/m, result.stdout)
     assert.match(after.join('\n'), /^Removed from: Codex\./m, result.stdout)
     assert.ok(existsSync(join(home, '.agent-board', 'install-cursor.json')) && existsSync(join(home, '.agent-board', 'agent-board.mjs')), `Cursor's new setup stays\n${result.stdout}`)
@@ -796,7 +803,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
     assert.ok(!existsSync(join(home, '.agent-board', 'install-cursor.json')))
     const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove', '--agent', 'codex,cursor'], { cwd: home, env, input: 'y\n' })
     assert.equal(result.status, 0, result.stderr + result.stdout)
-    const [preview, after] = splitAt(result.stdout)
+    const [preview, after] = splitAt(result)
     assert.match(preview.join('\n'), /from: Codex\.$/m, result.stdout)
     assert.match(after.join('\n'), /^Removed from: Codex\./m, result.stdout)
     assert.ok(existsSync(join(home, '.agent-board', 'install-cursor.json')) && existsSync(join(home, '.agent-board', 'agent-board.mjs')), `Cursor's new setup stays\n${result.stdout}`)
@@ -851,7 +858,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
     for (const [lang, question] of [['en', 'Remove now? [y/N]'], ['zh-TW', '現在移除嗎？[y/N]'], ['zh-CN', '现在移除吗？[y/N]']]) {
       const result = await answered(installer, ['--home', home, '--lang', lang, '--remove'], { cwd: home, env, input: 'n\n' })
       assert.equal(result.status, 0, result.stderr + result.stdout)
-      counts[lang] = splitAt(result.stdout, question)[0].length
+      counts[lang] = splitAt(result, question)[0].length
     }
     assert.deepEqual([counts['zh-TW'], counts['zh-CN']], [counts.en, counts.en], JSON.stringify(counts))
   }))
