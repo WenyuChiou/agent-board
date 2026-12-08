@@ -413,14 +413,17 @@ export const keepInboxFailed = (failed: Readonly<Record<string, string>>, max = 
 // tried: another agent writes the reply, and a long line of marks or digits with no ✓ at the
 // end must not keep the inbox busy.
 // The marks before the counts are ⚠ and ◐ since #2270; a board shown before then has ● and ▸.
-// ⚠ and ◐ also lead an agent's own report (`⚠ 2 deployments failed  ◐ 1 rollback running …`),
-// so a count line with them needs the board's own words after each count, in one language.
+// ⚠ and ◐ also lead an agent's own report (`⚠ 2 waiting for approval  ◐ 1 in progress on staging …`),
+// so a count line with them must be the whole line the board prints, in one language: its title,
+// each mark with its count and word, the queued count after the waiting one, and nothing else.
 const OLD_COUNTS = /●\s*\d+(?!\d)[^\n▸]*▸\s*\d+(?!\d)[^\n⚑]*⚑\s*\d+(?!\d)[^\n✓]*✓\s*\d+/
 const escapeWords = (words: string): string => words.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+const COUNT_SLOT = 987654321
 const MARK_COUNTS = Object.values(STRINGS).map(s => {
-  const [waiting, active, due, today] = [s.countWaiting, s.countActive, s.countDue, s.countToday].map(escapeWords)
+  const [title, waiting, active, due, today] = [s.paneTitle, s.countWaiting, s.countActive, s.countDue, s.countToday].map(escapeWords)
+  const queued = escapeWords(s.boardQueuedCount(COUNT_SLOT)).replace(String(COUNT_SLOT), '\\d+')
 
-  return new RegExp(`⚠\\s*\\d+(?!\\d)\\s*${waiting}[^\\n◐]*◐\\s*\\d+(?!\\d)\\s*${active}[^\\n⚑]*⚑\\s*\\d+(?!\\d)\\s*${due}[^\\n✓]*✓\\s*\\d+(?!\\d)\\s*${today}`)
+  return new RegExp(`^\\s*(?:${title}\\s+)?⚠\\s*\\d+\\s+${waiting}(?:\\s+◌\\s*${queued})?\\s+◐\\s*\\d+\\s+${active}\\s+⚑\\s*\\d+\\s+${due}\\s+✓\\s*\\d+\\s+${today}\\s*$`)
 })
 // The line is read into text once, however many forms are tried on it.
 const isCountLine = (line: string): boolean => {

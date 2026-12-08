@@ -2807,6 +2807,14 @@ test('a reply that is the printed board and a sentence is a look at the board, a
   expect(isBoardAnswer(rollout)).toBe(false)
   expect(isBoardTurn(said('Summarize the rollout', rollout)!)).toBe(false)
   expect(isBoardTurn(said('Summarize the rollout', `\`\`\`\n${rollout}\n\`\`\``)!)).toBe(false)
+  // The board's own words with more words after them are a report too: a count line is the whole line the board prints.
+  const worded = '⚠ 2 waiting for approval  ◐ 1 in progress on staging  ⚑ 3 due soon for production  ✓ 5 done today after fixing deployment retries'
+  expect(isBoardAnswer(worded)).toBe(false)
+  expect(isBoardTurn(said('Summarize the rollout', worded)!)).toBe(false)
+  expect(isBoardTurn(said('Summarize the rollout', `Progress  ${worded}`)!)).toBe(false)
+  // The line the board prints, its queued count included, is still the board.
+  expect(isBoardAnswer('Progress  ⚠ 1 waiting  ◌ 2 queued  ◐ 0 in progress  ⚑ 0 due soon  ✓ 3 done today')).toBe(true)
+  expect(isBoardAnswer('进度  ⚠ 1 等你  ◌ 2 项排队中  ◐ 0 进行中  ⚑ 0 快到期  ✓ 3 今天完成')).toBe(true)
   // Work done in the same turn is told before the board, or at more length after it.
   const report = 'Added the token bucket middleware to every public route, wrote tests for the 429 path and the Retry-After header, and moved the limits into config so staging and production can differ. The per-key limit still needs your call.'
   expect(isBoardTurn(said('add rate limiting, then show me the board', `${report}\n\n\`\`\`\n${board}\`\`\``)!)).toBe(false)
