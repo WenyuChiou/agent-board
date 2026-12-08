@@ -417,6 +417,8 @@ export const keepInboxFailed = (failed: Readonly<Record<string, string>>, max = 
 // so a count line with them must be the whole line the board prints, in one language: its title,
 // each mark with its count and word, the queued count after the waiting one, and nothing else.
 const OLD_COUNTS = /●\s*\d+(?!\d)[^\n▸]*▸\s*\d+(?!\d)[^\n⚑]*⚑\s*\d+(?!\d)[^\n✓]*✓\s*\d+/
+// The color codes `boardText` paints a terminal's board with (hooks/board.ts).
+const PAINT = /\u001b\[[0-9;]*m/g
 const escapeWords = (words: string): string => words.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 const COUNT_SLOT = 987654321
 const MARK_COUNTS = Object.values(STRINGS).map(s => {
@@ -464,8 +466,9 @@ const isLeadIn = (text: string): boolean => {
 
 export const isBoardAnswer = (answer: string): boolean => {
   // The line with the board page's address (`--serve`) goes with the board, after it or inside
-  // the code block the board is shown in.
-  const lines = answer.replace(/\r\n/g, '\n').split('\n').filter(line => !BOARD_LINK.test(line))
+  // the code block the board is shown in. A board printed for a color terminal is the same board:
+  // its color codes are taken out before its lines are read.
+  const lines = answer.replace(/\r\n/g, '\n').replace(PAINT, '').split('\n').filter(line => !BOARD_LINK.test(line))
   const at = lines.findIndex(line => line.length <= COUNTS_MAX && isCountLine(line))
   if (at < 0) return false
   let end = at + 1
