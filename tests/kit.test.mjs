@@ -15,7 +15,8 @@ import { verdictOf } from './kit/check-caps.mjs'
 import { heavyProgress } from './kit/heavy-progress.mjs'
 import { home0251, isBoardOf } from './kit/home-0251.mjs'
 import { standIn } from './kit/open-count.mjs'
-import { boardScriptAt, closeBrowser, devtools, measurePage, settledDraw } from './kit/page-measure.mjs'
+import { isReleaseScript, itemFault, itemRoute, workerText } from './kit/lifecycle-checks.mjs'
+import { BrowserStartError, boardScriptAt, closeBrowser, coldOpenMs, devtools, measurePage, readInBrowser, settledDraw } from './kit/page-measure.mjs'
 
 const generator = fileURLToPath(new URL('./kit/heavy-progress.mjs', import.meta.url))
 const execFileAsync = promisify(execFile)
@@ -136,5 +137,34 @@ describe('life-cycle kit', { concurrency: true }, () => {
     // A first process that already went (it handed over to another) leaves only the request to close.
     await closeBrowser(child(0), Promise.resolve(), send, { platform: 'win32', ...ends })
     assert.deepEqual(done.splice(0), ['Browser.close', 'child'])
+  })
+
+  test('the cold-open total runs from before the browser launch through the first drawn frame', () => {
+    assert.equal(coldOpenMs({ beforeLaunchMs: 1200, startMs: 800, firstDrawnMs: 1500 }), 3500)
+    assert.equal(coldOpenMs({ startMs: 800, firstDrawnMs: 1500 }), 2300)
+  })
+
+  test('only a browser that never started or connected is a start failure', async () => {
+    // Node refuses the browser's flags and exits at once, before any debugging port exists.
+    await assert.rejects(readInBrowser('http://127.0.0.1:1/', { executable: process.execPath, limitMs: 3000, pollMs: 10 }), error => error instanceof BrowserStartError)
+    await assert.rejects(readInBrowser('http://127.0.0.1:1/', { executable: '' }), error => !(error instanceof BrowserStartError))
+  })
+
+  test('the item route is the known missing one only when it answers 404 with an empty object', () => {
+    assert.equal(itemRoute({ status: 200, body: '{}' }), 'served')
+    assert.equal(itemRoute({ status: 404, body: '{}' }), 'absent')
+    for (const fault of [{ status: 500, body: '{}' }, { status: 404, body: 'Not found' }, { status: 400, body: '{}' }, null]) assert.equal(itemRoute(fault), 'error')
+    assert.doesNotMatch(itemFault({ status: 500 }), /first API bytes|first API ms|list line characters|full notes|item open|JSON ms/)
+  })
+
+  test('the plugin worker text is read from result.text and a top-level text is refused', () => {
+    assert.equal(workerText({ state: {}, result: { text: 'done\n' } }), 'done\n')
+    for (const bad of [{ text: 'done' }, { state: {}, result: null }, { state: {}, result: {} }, null]) assert.throws(() => workerText(bad), /result\.text/)
+  })
+
+  test('the installed script is the release bytes below its header line, and not an older release', () => {
+    assert.ok(isReleaseScript('// header\nbody\n', 'body\n'))
+    assert.ok(isReleaseScript('// header\nbody\n', 'globalThis.AGENT_BOARD = {}\nbody\n'))
+    assert.ok(!isReleaseScript('// header\nbody 0.25.1\n', 'body 0.26.0\n'))
   })
 })

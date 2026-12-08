@@ -13,12 +13,13 @@ import { capsOf } from '../kit/check-caps.mjs'
 import { heavyProgress } from '../kit/heavy-progress.mjs'
 import { home0251, isBoardOf } from '../kit/home-0251.mjs'
 import { standIn } from '../kit/open-count.mjs'
-import { boardScriptAt, readInBrowser } from '../kit/page-measure.mjs'
+import { isReleaseScript, itemFault, itemRoute, workerText } from '../kit/lifecycle-checks.mjs'
+import { boardScriptAt, BrowserStartError, coldOpenMs, readInBrowser } from '../kit/page-measure.mjs'
 import { PAGE_OPEN_MS } from './lib/budget.mjs'
 import { seenWithin } from './lib/expect.mjs'
 import { NATIVE_RECEIVERS } from './lib/hub.mjs'
 import { spawnIsolated } from './lib/spawn.mjs'
-import { run, runProcess, serve } from './lib/surfaces.mjs'
+import { isZombie, run, runProcess, serve } from './lib/surfaces.mjs'
 import { makeWorld } from './lib/world.mjs'
 import { block } from './lib/writers.mjs'
 
@@ -33,12 +34,13 @@ const title = 'Rehearse the gateway'
 const agentSession = '60300000-2222-4333-8444-555555555555'
 const idleSession = '60300000-2222-4333-8444-555555555556'
 const setupHome = () => makeWorld({ lang })
-let hugePreset, chromiumUnavailable
+let hugePreset
 const command = (world, args, input, entry = launcher) => runProcess(process.execPath, [entry, ...args], {
   cwd: world.root, env: world.env, input,
 })
 const output = result => result.stdout + result.stderr
 const lines = text => capsOf(text).lines
+const isRunning = pid => { try { process.kill(pid, 0) } catch { return false } return !isZombie(pid) }
 const hash = path => existsSync(path) ? createHash('sha256').update(readFileSync(path)).digest('hex') : undefined
 const questions = text => text.split(/\r?\n/).filter(line => /\[(?:Y\/n|y\/N)\]/.test(line))
 const ok = (result, action) => {
@@ -70,7 +72,10 @@ const pluginConnect = async (world, mode) => {
     const request = workerRequest({ mode, home: world.home, progress: world.path, lang, node: process.version })
     const result = await run(world, [digest, JSON.stringify(stage), request], { code: CONNECT_EXECUTE })
     ok(result, 'Claude /progress connect ' + mode)
-    return JSON.parse(result.stdout)
+    // The worker writes { state, result } and the text a person reads is result.text.
+    const reply = JSON.parse(result.stdout)
+    workerText(reply)
+    return reply
   } finally { if (existsSync(stage.directory)) rmSync(stage.directory, { recursive: true, force: true }) }
 }
 
@@ -227,12 +232,13 @@ const steps = [
     const { launches, windows, lines: records } = board.opened.read()
     assert.deepEqual([launches, windows], [1, 1], 'Cold launch and window counts')
     const launchMs = Number(BigInt(records.find(one => one.kind === 'launch').at) - began) / 1e6
-    // The limit covers a cold browser start too (slow on Linux runners); the draw is timed from navigation.
-    const page = await readInBrowser(state.server.url, { limitMs: 30_000, pollMs: 40 })
+    // The limit covers a cold browser start too (slow on Linux runners). The browser reports the time from `began`,
+    // before the board's launch, to its own start, so the total below runs from before the launch through the first drawn frame.
+    const page = await readInBrowser(state.server.url, { limitMs: 30_000, pollMs: 40, since: began })
     const failures = []
-    const coldMs = launchMs + page.firstDrawnMs
-    // Both parts are printed, so a stall shows whether it was in the launch or in the first draw.
-    t.diagnostic(`cold draw ms: ${Math.round(coldMs)} (launch ${Math.round(launchMs)}, first draw ${Math.round(page.firstDrawnMs)})`)
+    const coldMs = coldOpenMs(page)
+    // The parts are printed too, so a stall shows whether it was in the launch, the browser start or the first draw.
+    t.diagnostic(`cold draw ms: ${Math.round(coldMs)} (launch ${Math.round(launchMs)}, browser start ${Math.round(page.startMs)}, first draw ${Math.round(page.firstDrawnMs)})`)
     // G3 (#2190) is 4,000 ms on the owner's computer; a shared CI runner gets the page-open budget the start-up journey
     // uses (budget.ts), since 4,000 ms left Windows runners almost no headroom (3,633 to 4,191 ms in one run).
     requireCap(failures, 'cold draw ms', coldMs, process.env.CI ? PAGE_OPEN_MS : 4000)
@@ -293,25 +299,28 @@ const steps = [
         if (error.name !== 'TimeoutError') throw error
         return null
       })
-      if (item?.status !== 200 || item.body.split(probe).length !== 2) failures.push('the item open did not return the notes once')
+      // Only the route's expected absence is the known TODO (#2143). An HTTP 500 or another answer is a fault with its own label.
+      const route = itemRoute(item)
+      if (route === 'error') failures.push(itemFault(item))
+      else if (route === 'absent' || item.body.split(probe).length !== 2) failures.push('the item open did not return the notes once')
       const jsonStart = performance.now()
       ok(await run(world, ['--json']), 'Huge JSON')
       requireCap(failures, 'JSON ms', performance.now() - jsonStart, 1000)
-      if (!chromiumUnavailable) {
-        try {
-          const page = await readInBrowser(server.url, { limitMs: isColdBlocked ? 4000 : 30_000, pollMs: 40 })
-          requireCap(failures, 'DOM elements', page.elements, 1500)
-          requireCap(failures, 'visible characters', page.visibleChars, 6000)
-          if (!page.defaultView.some(view => view.startsWith(ZH_TW.pgNeeds))) failures.push('the active first view is not 需要你')
-        } catch (error) {
-          // A Windows job that also refused cold opening only needs one failed Chromium probe.
-          if (!isColdBlocked) throw error
-          chromiumUnavailable = 'Chromium debugging connection unavailable in this sandbox'
-        }
+      let browserSkipped
+      try {
+        const page = await readInBrowser(server.url, { limitMs: isColdBlocked ? 4000 : 30_000, pollMs: 40 })
+        requireCap(failures, 'DOM elements', page.elements, 1500)
+        requireCap(failures, 'visible characters', page.visibleChars, 6000)
+        if (!page.defaultView.some(view => view.startsWith(ZH_TW.pgNeeds))) failures.push('the active first view is not 需要你')
+      } catch (error) {
+        // Only a Windows run that refused cold opening and whose browser never started or connected skips the draw checks,
+        // for this run alone. A page that connected and never drew, or any other error, fails.
+        if (!isColdBlocked || !(error instanceof BrowserStartError)) throw error
+        browserSkipped = 'Chromium debugging connection unavailable in this sandbox'
       }
-      if (chromiumUnavailable) t.diagnostic(chromiumUnavailable)
+      if (browserSkipped) t.diagnostic(browserSkipped)
       assert.ok(!failures.length, failures.join(', '))
-      return chromiumUnavailable
+      return browserSkipped
     } finally { world.write('progress.md', original) }
   }),
   check(5, 'answering an agent clears the question from 需要你 and shows 已送達', async state => {
@@ -407,8 +416,7 @@ const steps = [
     let result
     try {
       if (shape === 'plugin') {
-        const reply = await pluginConnect(world, 'connect')
-        result = { status: 0, stdout: reply.text ?? '', stderr: '' }
+        result = { status: 0, stdout: workerText(await pluginConnect(world, 'connect')), stderr: '' }
       } else {
         // The checkout still calls itself 0.25.1. Rehearse the next package with this tree's code.
         const next = join(world.root, 'next-package')
@@ -419,9 +427,12 @@ const steps = [
         result = await command(world, [...board.viewArgs, '--print'], 'y\n', join(next, 'bin', 'agent-board.mjs'))
       }
       const asked = questions(output(result))
-      const prompt = asked.length ? output(result).slice(0, output(result).indexOf(asked[0]) + asked[0].length) : ''
+      // The plugin's reply is the whole text the person reads, so all of it counts against the caps.
+      const prompt = shape === 'plugin' ? output(result) : asked.length ? output(result).slice(0, output(result).indexOf(asked[0]) + asked[0].length) : ''
       const failures = []
-      if (result.status !== 0 || isBoardOf(readFileSync(world.script, 'utf8'))) failures.push('the installed 0.25.1 board was not updated')
+      const installed = readFileSync(world.script, 'utf8')
+      if (result.status !== 0 || isBoardOf(installed)) failures.push('the installed 0.25.1 board was not updated')
+      else if (!isReleaseScript(installed, BOARD_SCRIPT)) failures.push('the installed board is not the release bytes')
       if (asked.length > 1 || lines(prompt) > 6 || capsOf(prompt).chars > 400) failures.push('upgrade prompted ' + asked.length + ' times in ' + capsOf(prompt).chars + ' characters')
       if (!before.every((value, index) => hash(files[index]) === value)) failures.push('saved settings or progress changed')
       assert.ok(!failures.length, failures.join(', '))
@@ -432,11 +443,13 @@ const steps = [
   }),
   check(9, 'remove keeps progress.md and closes owned windows', async ({ world, server, shape }) => {
     assert.ok(server.isOwned(), 'The test owns a live page before removal')
+    const ownedPid = server.pid
+    assert.ok(Number.isInteger(ownedPid) && ownedPid > 0, 'The owned server has a process id')
     const before = hash(world.path)
     const page = await hidePage(server)
     try {
       const result = shape === 'plugin'
-        ? { status: 0, stdout: (await pluginConnect(world, 'remove')).text ?? '', stderr: '' }
+        ? { status: 0, stdout: workerText(await pluginConnect(world, 'remove')), stderr: '' }
         : await command(world, ['remove', ...installArgs(world)], 'y\n')
       const failures = []
       if (result.status !== 0) failures.push('remove exit ' + result.status)
@@ -444,7 +457,8 @@ const steps = [
       if (shape === 'setup' && (questions(output(result)).length !== 1 || afterPrompt === undefined)) failures.push('remove did not ask once')
       requireCap(failures, 'remove lines', lines(shape === 'plugin' ? output(result) : afterPrompt ?? ''), 2)
       if (before !== hash(world.path)) failures.push('progress.md changed')
-      if (server.isOwned()) failures.push('the owned page server is still running')
+      // The address file alone can go while the server runs on, so the original process itself must be gone.
+      if (server.isOwned() || isRunning(ownedPid)) failures.push('the owned page server is still running')
       if (existsSync(world.script)) failures.push('the installed board script remains')
       assert.ok(!failures.length, failures.join(', '))
     } finally { await page.stop() }
@@ -465,11 +479,14 @@ test('the setup guide and README show the same setup, open and update on their f
   const guide = read('docs/SETUP.md').split('\n## Set up from a checkout')[0]
   const commands = ['npx @wenyuchiou/agent-board@next setup', 'npx @wenyuchiou/agent-board@next']
   const newSession = 'Then open a new session of your agent and run:'
-  const guidance = 'Answer `Set these up? [Y/n]` to install. To update, run the second command again; it asks only when it needs a choice.'
+  const guidance = 'Answer `Set these up? [Y/n]` to install. To update a setup install, run the second command again; it asks only when it needs a choice.'
+  // A Claude Code plugin board keeps its old version when the command runs again (bin/agent-board.mjs prints the plugin update notice).
+  const pluginGuidance = 'If you installed the Claude Code plugin, update the plugin in Claude Code and reload it, then run `/progress connect`.'
   for (const [name, screen] of [['README.md', readme], ['docs/SETUP.md', guide]]) {
     assert.deepEqual(screen.split(/\r?\n/).filter(line => line.startsWith('npx ')), commands, name + ' first commands')
     assert.ok(screen.split(/\r?\n/).includes(newSession), name + ' new-session instruction')
     assert.ok(screen.split(/\r?\n/).includes(guidance), name + ' setup question and update guidance')
+    assert.ok(screen.split(/\r?\n/).includes(pluginGuidance), name + ' plugin update guidance')
   }
 })
 
