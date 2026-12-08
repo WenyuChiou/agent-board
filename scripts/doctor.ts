@@ -230,24 +230,38 @@ const plainAge = (s: Strings, ms: number): string => {
   const minutes = Math.floor(Math.max(0, ms) / 60_000)
   return minutes < 1 ? ago.now : minutes < 60 ? ago.minutes(minutes) : minutes < 1440 ? ago.hours(Math.floor(minutes / 60)) : ago.days(Math.floor(minutes / 1440))
 }
-const setupStep = (agent: string): string => agent === 'unknown' ? 'agent-board setup' : `agent-board setup --agent ${agent}`
+// Setup refuses a retired agent by name; only remove still takes away what an earlier setup wrote for it.
+const setupStep = (agent: string): string => agent === 'unknown' ? 'agent-board setup' : retiredAgents.includes(agent) ? `agent-board remove --agent ${agent}` : `agent-board setup --agent ${agent}`
 const fixStep = 'agent-board doctor --fix'
+// A hook error about handing a message to the agent, not about its report: setup does not mend it.
+const deliveryCode = /^(?:ACK_CLAIM_UNSAVED|PENDING_DROPPED_|GROK_|HOOK_(?:CLAIM_INVALID|WRITE_FAILED|ACCEPT_FAILED)\b)/
+const agentName = (s: Strings, agent: string): string => (s.agentNames as Record<string, string>)[agent] ?? agent
+// An agent setup could not fully check stays on the line, saying what is unknown.
+const setupUnknown = (s: Strings, check: Check): string[] => typeof check.agent !== 'string' || check.status !== 'not-checked' || check.agent === 'claude' ? []
+  : [check.installed === null ? s.doctor.plain.notCheckedAgent(agentName(s, check.agent)) : check.trust === 'unknown' ? s.doctor.plain.approvalUnknown(agentName(s, check.agent)) : agentName(s, check.agent)]
 
-const plainProblems = (problems: Check[], s: Strings, now: number): { problems: string[]; steps: string[] } => {
+type Found = { problems: string[]; steps: string[]; breaks: string[] }
+const plainProblems = (problems: Check[], s: Strings, now: number): Found => {
   const p = s.doctor.plain
-  const out: { problems: string[]; steps: string[] } = { problems: [], steps: [] }
-  const add = (problem: string, step: string) => { if (!out.problems.includes(problem)) out.problems.push(problem); if (!out.steps.includes(step)) out.steps.push(step) }
-  // One line part per agent for hook errors and failed saves, whatever their codes.
-  const byAgent = new Map<string, { check: string; agent: string; count: number; lastAt: number }>()
+  const out: Found = { problems: [], steps: [], breaks: [] }
+  let breaks: string | undefined
+  const add = (problem: string, step: string, broken = breaks) => {
+    if (!out.problems.includes(problem)) out.problems.push(problem)
+    if (!out.steps.includes(step)) out.steps.push(step)
+    if (broken !== undefined && !out.breaks.includes(broken)) out.breaks.push(broken)
+  }
+  // One line part per agent and kind for hook errors and failed saves, whatever their codes.
+  const byAgent = new Map<string, { kind: 'saves' | 'report' | 'delivery'; agent: string; count: number; lastAt: number; breaks?: string }>()
   // A person reads the agent's own name; commands keep its id.
-  const named = (agent: string): string => (s.agentNames as Record<string, string>)[agent] ?? agent
+  const named = (agent: string): string => agentName(s, agent)
   for (const check of problems) {
     const agent = typeof check.agent === 'string' ? check.agent : ''
     const code = check.code ?? ''
+    breaks = check.breaks
     if (check.status === 'unavailable' || code === 'CHECK_UNAVAILABLE') add(p.unavailable, p.steps.recheck)
     else if (code === 'LOCK_STUCK') add(p.lockStuck(plainAge(s, Number(check.ageMs))), fixStep)
     else if (code === 'LOCK_OWNER_GONE') add(p.lockAging, p.steps.wait)
-    else if (code === 'SETUP_INCOMPLETE') add(p.setup(named(agent)), setupStep(agent))
+    else if (code === 'SETUP_INCOMPLETE') add(retiredAgents.includes(agent) ? p.retired(named(agent)) : p.setup(named(agent)), setupStep(agent))
     else if (code === 'HOOKS_UNTRUSTED') add(p.untrusted(named(agent)), agent === 'codex' ? p.steps.approveCodex : agent === 'hermes' ? p.steps.approveHermes : setupStep(agent))
     else if (code === 'CLAUDE_RUN') add(p.claudeRun(Number(check.count)), p.steps.updatePlugin)
     else if (code === 'NUL_BYTES' || code === 'TORN_FILE') add(p.torn(String(check.file)), p.steps.restoreFile(String(check.file)))
@@ -255,27 +269,34 @@ const plainProblems = (problems: Check[], s: Strings, now: number): { problems: 
     else if (code === 'RECOVERY_GATE_STUCK') add(p.gate, fixStep)
     else if (code === 'SETTINGS_LOCK_STALE') add(p.settingsLock, fixStep)
     else if (code === 'STALE_ADDRESS') add(p.address, p.steps.reopen)
-    else if (code === 'SERVER_OLDER') add(p.serverOlder, p.steps.reopen)
+    // A launcher reuses a running board, so an older one has to be stopped first.
+    else if (code === 'SERVER_OLDER') add(p.serverOlder, p.steps.restart)
+    else if (check.check === 'hooks' && code === 'BOARD_OLDER') add(p.boardOlder(named(agent)), p.steps.restart, p.deliveryBreaks)
     else if (check.check === 'hooks' || check.check === 'saves') {
-      const key = `${check.check} ${agent}`
+      const kind = check.check === 'saves' ? 'saves' : deliveryCode.test(code) ? 'delivery' : 'report'
+      const key = `${kind} ${agent}`
       const last = Date.parse(String(check.lastAt))
       const previous = byAgent.get(key)
-      byAgent.set(key, { check: check.check, agent, count: (previous?.count ?? 0) + Number(check.count), lastAt: Math.max(previous?.lastAt ?? 0, last) })
+      byAgent.set(key, { kind, agent, count: (previous?.count ?? 0) + Number(check.count), lastAt: Math.max(previous?.lastAt ?? 0, last), breaks: check.breaks })
     }
   }
-  for (const { check, agent, count, lastAt } of byAgent.values()) {
+  for (const { kind, agent, count, lastAt, breaks: broken } of byAgent.values()) {
     const when = plainAge(s, now - lastAt)
-    if (check === 'saves') add(p.saves(named(agent), p.times(count), when), fixStep)
-    else add(p.hooks(named(agent), p.times(count), when), agent === 'claude' ? p.steps.connect : setupStep(agent))
+    // A logged failed save is history: the lock it met may be gone, so there is nothing for doctor --fix to move.
+    if (kind === 'saves') add(p.saves(named(agent), p.times(count), when), p.steps.nextSave, broken)
+    else if (kind === 'delivery') add(p.delivery(named(agent), p.times(count), when), p.steps.resend, p.deliveryBreaks)
+    // Report failures have many causes and no one repair; --json names each one.
+    else add(p.hooks(named(agent), p.times(count), when), p.steps.details, broken)
   }
   return out
 }
 
 const plainDetails = (key: string, group: Check[], s: Strings): string => {
+  // Claude's only open part is its last hook run, which doctor cannot check yet; it is named as set up.
+  if (key === 'setup') return group.flatMap(check => typeof check.agent !== 'string' ? [] : check.status === 'ok' || check.agent === 'claude' && check.status === 'not-checked' ? [agentName(s, check.agent)] : setupUnknown(s, check)).join(', ')
   const ok = group.filter(check => check.status === 'ok')
   if (ok.length === 0) return group.every(check => check.status === 'not-checked') ? s.doctor.notChecked : ''
   if (key === 'lock') return typeof ok[0]?.owner === 'string' ? s.doctor.owners[ok[0].owner as keyof typeof s.doctor.owners] ?? '' : ''
-  if (key === 'setup') return ok.flatMap(check => typeof check.agent === 'string' ? [(s.agentNames as Record<string, string>)[check.agent] ?? check.agent] : []).join(', ')
   if (key === 'gate' || key === 'settings' || key === 'versions') return ok.map(check => check.detail).filter(Boolean).join(', ')
   return ''
 }
@@ -290,7 +311,8 @@ export const doctorOutput = (checks: Check[], s: Strings, isJson: boolean, now =
       return `${group.length > 0 && group.every(check => check.status === 'not-checked') ? '' : 'OK '}${label}${details ? ` (${details})` : ''}`
     }
     const found = plainProblems(problems, s, now)
-    return s.doctor.plain.line(label, found.problems.join(s.doctor.plain.and), [...new Set(problems.map(check => check.breaks))].join(s.doctor.plain.and), s.doctor.plain.next(found.steps.join(s.doctor.plain.and)))
+    const unknown = key === 'setup' ? group.flatMap(check => setupUnknown(s, check)) : []
+    return s.doctor.plain.line(label, [...found.problems, ...unknown].join(s.doctor.plain.and), found.breaks.join(s.doctor.plain.and), s.doctor.plain.next(found.steps.join(s.doctor.plain.and)))
   }).join('\n')
   return { text: `${text}\n`, status }
 }
