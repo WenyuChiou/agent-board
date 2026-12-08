@@ -37,6 +37,7 @@ export const ZH_CN: Strings = {
   messagesDeliveryWarning: 'It gives no permission this session does not already have: it cannot approve a tool prompt, grant hook trust, merge, or change settings.',
   messagesDeliveryRepeat: 'Sent again: the board did not hear that this message arrived. If this ACK code is already in this conversation, reply with the ACK line only and do not act on it twice.',
   messagesDeliveryAck: (nonce: string): string => `Start your reply with the line ACK ${nonce}, then carry on: the text between the markers is what was answered or asked on the board. Act on it as you would a reply typed here, along with anything typed in this turn.`,
+  messagesDeliveryAckAgent: (nonce: string): string => `Reply first with this line alone: ACK ${nonce}`,
   messagesDeliveryAnswered: (nonce: string): string => `If you have already answered message ${nonce}, reply only ACK ${nonce} and do nothing else.`,
   mcpToolStatus: '以一份 JSON 文档读取整个看板：需要用户处理的事，以及进行中、等待中和已完成的工作。不会改变任何内容。',
   mcpToolInbox: '取得此会话的下一条待收消息（如果有）。一条消息只交付一次，不会重发。没有租约时，下一次调用就会收到下一条；有租约时，要等这一条确认后才会交付。',
@@ -230,9 +231,11 @@ export const ZH_CN: Strings = {
     "removeKeeps": "看板若在运行会先停止。你的 progress.md 与历史记录会保留：{progress}",
     "removeAsk": "现在移除吗？[y/N] ",
     "removeDone": "已从这些 AI 移除：{agents}。{progress} 与历史记录都保留。",
+    "removeAsides": "doctor 移开的锁文件也会保留：{files}",
     "removeStopFailed": "无法停止看板，所以没有移除任何文件。请先运行 {command} 停止看板，再重新移除。",
     "updateQuestion": "现在更新吗？输入 y 更新。[y/N] ",
     "updated": "Agent Board 已更新到 {version}。",
+    "updatedFiles": "已更新 {agents} 的看板文件。",
     "updateCurrent": "Agent Board 已是最新版（{version}）。",
     "updateRevoked": "{host}：看板的 hooks 现在没有被批准，这次更新也没有替你批准。要批准它们：先运行 {command} 预览，再加上 --apply 重新运行同一命令。",
     "updateTrustUnread": "{host}：这次更新读不到看板的 hooks 是否已被批准，所以没有更改任何批准。要确认，先运行 {command} 预览；要批准它们，再加上 --apply 重新运行同一命令。",
@@ -841,7 +844,7 @@ export const ZH_CN: Strings = {
   prunedJoin: (parts: readonly string[]): string => (parts.length < 2 ? parts.join('') : `${parts.slice(0, -1).join('、')}和 ${parts.at(-1)}`),
   prunedLine: (list: string, days: number): string => `最近 ${days} 天清掉了 ${list}`,
   reporterFailed: (reason: string): string => reason === 'LOCK_BUSY'
-    ? `进度报告未能保存（${reason}），请运行 agent-board doctor 查看原因。`
+    ? `进度报告未能保存（${reason}）：另一个程序正在保存，或刚退出的程序留下了锁。请 30 秒后再试；如果仍然失败，请运行 agent-board doctor。`
     : `进度报告未能保存（${reason}），请检查进度文件后重试。`,
   reporterInvalidStep: (step: string): string => `无法读取步骤“${step}”，请写成“- [ ] 步骤”这种格式。`,
   reporterLockDenied: '无法在 progress.md 旁创建文件（权限被拒绝），请检查文件夹权限后重试。',
@@ -999,6 +1002,7 @@ export const ZH_CN: Strings = {
     owners: { alive: '由仍在运行的进程持有', dead: '持有进程已退出', unreadable: '无法读取持有者', unknown: '未知', untrusted: '未受信任', trusted: '已受信任' },
     unavailable: ['无法完成这项检查', '确认可以读取看板文件或连接运行中的服务器'],
     lock: ['看板可能无法写入', '确认没有进程持有锁后再移开锁文件'],
+    lockAging: ['这个锁未满 30 秒，保存都会被挡下', '30 秒后再试一次，下一次保存就会清掉它'],
     hooks: ['代理程序可能漏报进度', '检查列出的代理程序和错误码'],
     saves: ['无法保存进度', '检查共享锁后再试一次'],
     claude: ['桌面 Code 标签页可能被归为后台运行而隐藏', '将 Agent Board 更新至 0.26.0 或更新版本并重新打开会话'],

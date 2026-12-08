@@ -172,9 +172,11 @@ const summaries = [
     "removeKeeps": "Stops the board if it is running. Your progress.md and its history stay: {progress}",
     "removeAsk": "Remove now? [y/N] ",
     "removeDone": "Removed from: {agents}. {progress} and its history stay.",
+    "removeAsides": "Lock files that doctor moved aside stay too: {files}",
     "removeStopFailed": "The board could not be stopped, so nothing was removed. Stop it with {command}, then run remove again.",
     "updateQuestion": "Update now? Type y to update. [y/N] ",
     "updated": "Agent Board updated to {version}.",
+    "updatedFiles": "Updated the board's files for {agents}.",
     "updateCurrent": "Agent Board is up to date ({version}).",
     "updateRevoked": "{host}: the board's hooks are not approved now, so the update left them unapproved. To approve them, preview {command}, then run it again with --apply.",
     "updateTrustUnread": "{host}: the update could not read whether the board's hooks are approved, so it changed no approval. To check, preview {command}; to approve them, run it again with --apply.",
@@ -275,9 +277,11 @@ const summaries = [
     "removeKeeps": "看板若在執行會先停止。你的 progress.md 與歷史紀錄會保留：{progress}",
     "removeAsk": "現在移除嗎？[y/N] ",
     "removeDone": "已從這些 AI 移除：{agents}。{progress} 與歷史紀錄都保留。",
+    "removeAsides": "doctor 移開的鎖檔也會保留：{files}",
     "removeStopFailed": "無法停止看板，所以沒有移除任何檔案。請先執行 {command} 停止看板，再重新移除。",
     "updateQuestion": "現在更新嗎？輸入 y 更新。[y/N] ",
     "updated": "Agent Board 已更新到 {version}。",
+    "updatedFiles": "已更新 {agents} 的看板檔案。",
     "updateCurrent": "Agent Board 已是最新版（{version}）。",
     "updateRevoked": "{host}：看板的 hooks 現在沒有被批准，這次更新也沒有替你批准。要批准它們：先執行 {command} 預覽，再加上 --apply 重新執行同一命令。",
     "updateTrustUnread": "{host}：這次更新讀不到看板的 hooks 是否已被批准，所以沒有更動任何批准。要確認，先執行 {command} 預覽；要批准它們，再加上 --apply 重新執行同一命令。",
@@ -378,9 +382,11 @@ const summaries = [
     "removeKeeps": "看板若在运行会先停止。你的 progress.md 与历史记录会保留：{progress}",
     "removeAsk": "现在移除吗？[y/N] ",
     "removeDone": "已从这些 AI 移除：{agents}。{progress} 与历史记录都保留。",
+    "removeAsides": "doctor 移开的锁文件也会保留：{files}",
     "removeStopFailed": "无法停止看板，所以没有移除任何文件。请先运行 {command} 停止看板，再重新移除。",
     "updateQuestion": "现在更新吗？输入 y 更新。[y/N] ",
     "updated": "Agent Board 已更新到 {version}。",
+    "updatedFiles": "已更新 {agents} 的看板文件。",
     "updateCurrent": "Agent Board 已是最新版（{version}）。",
     "updateRevoked": "{host}：看板的 hooks 现在没有被批准，这次更新也没有替你批准。要批准它们：先运行 {command} 预览，再加上 --apply 重新运行同一命令。",
     "updateTrustUnread": "{host}：这次更新读不到看板的 hooks 是否已被批准，所以没有更改任何批准。要确认，先运行 {command} 预览；要批准它们，再加上 --apply 重新运行同一命令。",
@@ -525,6 +531,12 @@ const askYes = (key = 'question', isDefaultYes = true) => {
 // question, or an earlier setup's copy of one is being brought up to date.
 const hasSidecar = plans => plans.some(plan => !plan.conflicts.length && plan.changes.some(change => change.action !== 'remove' && /sidecars[\\/]agent-board[\\/]sidecar\.(?:json|mjs)$/.test(change.file)))
 
+// The lock file that doctor --fix moved aside, by the name scripts/doctor-fix.ts gives it (<progress>.agent-board-lock.doctor-<time>[-n].aside);
+// a hand-named .aside is not doctor's and is never named (#2311).
+const doctorAsides = progress => {
+  const pattern = new RegExp(`^${basename(progress).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.agent-board-lock\\.doctor-\\d{8}T\\d{9}Z(?:-\\d+)?\\.aside$`)
+  try { return readdirSync(dirname(progress)).filter(name => pattern.test(name)).sort().map(name => join(dirname(progress), name)) } catch { return [] }
+}
 const main = () => {
   const at = args.indexOf('--agent')
   const selector = at < 0 ? 'auto' : args[at + 1]
@@ -867,7 +879,9 @@ const main = () => {
     const stem = basename(progress).replace(/\.md$/i, '')
     const keptDataFiles = filesIn(progressDir, 0).filter(file => {
       const name = basename(file)
-      return name === basename(progress) || ([...new Set(['progress', stem])].some(prefix => name.startsWith(`${prefix}-`)) && /\.(?:json|md|log|txt)$/.test(name))
+      // A lock file that doctor --fix moved aside (<progress>.agent-board-lock.doctor-<time>.aside) is named too (#2311): remove
+      // keeps it, since deleting a file its plan never listed is not its call, and naming it says what is left in the folder.
+      return name === basename(progress) || ([...new Set(['progress', stem])].some(prefix => name.startsWith(`${prefix}-`)) && /\.(?:json|md|log|txt)$/.test(name)) || doctorAsides(progress).some(aside => basename(aside) === name)
     })
     try { if (statSync(join(progressDir, 'progress-inbox')).isDirectory()) keptDataFiles.push(join(progressDir, 'progress-inbox')) } catch {}
     const keptFiles = keptDataFiles.filter(isKept)
@@ -1048,7 +1062,10 @@ const main = () => {
       ...missing.map(agent => words('codexMissing', { command: boardStep(planOf(agent), agent, ['--codex-trust'], { placeholder: words('codexPath') }).text, codex: quote(words('codexPath')) })),
     ]
     // A trust step that ran wrote too, so only an update that wrote nothing says it is up to date.
-    const lines = [...(failed.size || !own.length ? [] : [words(changed.length || approvals.length ? 'updated' : 'updateCurrent', { version: setupVersion })]), ...out, ...revokedLines, ...(asks.length || !kept.length ? [] : [saveDetails('updateKept')]), ...skipped.map(agent => agentLines[selected.indexOf(agent)])]
+    // One line naming the AIs whose files this update wrote, and none when it wrote none (#2317): the update still asks nothing.
+    const changedNames = changed.map(agent => names[agent])
+    const changedList = changedNames.length > 1 ? changedNames.slice(0, -1).join(message(', ', '、', '、')) + message(' and ', ' 和 ', ' 和 ') + changedNames.at(-1) : changedNames.join('')
+    const lines = [...(failed.size || !own.length ? [] : [words(changed.length || approvals.length ? 'updated' : 'updateCurrent', { version: setupVersion }), ...(changed.length ? [words('updatedFiles', { agents: changedList })] : [])]), ...out, ...revokedLines, ...(asks.length || !kept.length ? [] : [saveDetails('updateKept')]), ...skipped.map(agent => agentLines[selected.indexOf(agent)])]
     if (skipped.length) lines.push(words('retry', { command: setupCommand(['--agent', skipped.join(','), '--update']) }))
     // Only an Antigravity left alone above: there is nothing of setup's here to update.
     if (!own.length && !skipped.length) lines.push(words('updateNone', { command: setupCommand([]) }))
@@ -1083,14 +1100,16 @@ const main = () => {
     }
     const isBoardGoing = now.filter(plan => !plan.conflicts.length).flatMap(plan => plan.changes).some(change => change.action === 'remove' && change.file.endsWith('agent-board.mjs'))
     const launcher = command ? command.replace(/\s+(?:setup|remove)\s*$/, '') : 'npx @wenyuchiou/agent-board'
+    // The board is the one the install recorded, not one CLAUDE_PROGRESS_FILE names, both for the stop and for the lock
+    // files named at the end (#2311). Read before the removal, which takes the record.
+    let recorded
+    try { recorded = JSON.parse(readFileSync(join(first.data, `install-${going[0]}.json`), 'utf8'))?.progress } catch {}
+    const boardProgress = typeof recorded === 'string' && recorded !== '' ? recorded : first.progress ?? join(first.data, 'progress.md')
     if (isBoardGoing) {
       // Stopped by setup's own request, never by a file from the data folder (#2146): one that another account could have
-      // written then sends at most an empty request to a port on this computer. The board is the one the install recorded,
-      // not one CLAUDE_PROGRESS_FILE names; a record that cannot say which board runs counts as not stopped.
-      let recorded
-      try { recorded = JSON.parse(readFileSync(join(first.data, `install-${going[0]}.json`), 'utf8'))?.progress } catch {}
-      const progress = typeof recorded === 'string' && recorded !== '' ? recorded : first.progress ?? join(first.data, 'progress.md')
-      const closing = startOwn(fileURLToPath(new URL('./setup-stop.mjs', import.meta.url)), [progress], { encoding: 'utf8', windowsHide: true })
+      // written then sends at most an empty request to a port on this computer. A record that cannot say which board runs
+      // counts as not stopped.
+      const closing = startOwn(fileURLToPath(new URL('./setup-stop.mjs', import.meta.url)), [boardProgress], { encoding: 'utf8', windowsHide: true })
       let board
       try { board = JSON.parse(closing.stdout).board } catch {}
       // A board left running keeps its script, so the stop command named here can still run it.
@@ -1116,8 +1135,13 @@ const main = () => {
     const removed = outcome.targets.filter((agent, i) => !outcome.plans[i].conflicts.length && outcome.plans[i].changes.length)
     const kept = outcome.targets.filter((agent, i) => outcome.plans[i].conflicts.length)
     if (kept.length || removal.status !== 0) process.exitCode = 1
+    const asides = doctorAsides(boardProgress)
     process.stdout.write(`${[
       ...(removed.length ? [words('removeDone', { agents: list(removed), progress })] : []),
+      // The sentence the --apply path ends with, in a terminal too (#2311): said only when this removal took the board script.
+      ...(outcome.plans.filter(plan => !plan.conflicts.length).flatMap(plan => plan.changes).some(change => change.action === 'remove' && !change.folder && basename(change.file) === 'agent-board.mjs') ? [words('directRemoved', { command: launcher })] : []),
+      // The lock files doctor moved aside stay, so the folder is not left with files nothing said were there (#2311).
+      ...(asides.length ? [words('removeAsides', { files: asides.map(shortPath).join(', ') })] : []),
       ...kept.map(agent => `${names[agent]}: ${words('skipped', { files: outcome.plans[outcome.targets.indexOf(agent)].conflicts.map(shortPath).join(', ') })}`),
       ...(kept.length ? [words('retry', { command: setupCommand(['--remove', '--agent', kept.join(','), '--apply']) })] : []),
     ].join('\n')}\n`)

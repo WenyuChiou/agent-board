@@ -17,14 +17,14 @@ const loader = registerHooks({
     return nextResolve(specifier, context)
   },
 })
-let status, delivery, store, hooks, board, boardJson, view, parse, strings, bundle, serve
+let status, delivery, store, hooks, board, boardJson, view, parse, strings, bundle, serve, questions
 try {
   // Before this change the module does not exist: every test here then fails on its own assertion or call.
   status = await import('../hooks/message-status.ts').catch(() => ({}))
-  ;[delivery, store, hooks, board, boardJson, view, parse, strings, bundle, serve] = await Promise.all([
+  ;[delivery, store, hooks, board, boardJson, view, parse, strings, bundle, serve, questions] = await Promise.all([
     import('../hooks/delivery-states.ts'), import('../hooks/queued-store.ts'), import('../hooks/hook-messages.ts'), import('../hooks/board.ts'), import('../hooks/board-json.ts'),
     import('../hooks/view.ts'), import('../hooks/parse.ts'), import('../hooks/strings.ts'), import('../hooks/board-script.ts'),
-    import('../hooks/serve.ts'),
+    import('../hooks/serve.ts'), import('../hooks/questions.ts'),
   ])
 } finally { loader.deregister() }
 const { MESSAGE_STATES, NOW_ROUTE_MS, messageStatus, nextStatusDeadline } = status
@@ -257,6 +257,8 @@ test('every delivery state and shape reads one of the seven states', () => {
 // The surfaces: a board with one working row for each agent the samples use, each row bound to session `synthetic-s1`.
 const SESSION = 'synthetic-s1'
 const BLOCK_AT = NOW - MINUTE
+const FUTURE_BLOCK_AT = NOW + 60 * MINUTE
+const withBlockAt = (source, updated) => source.replace(`updated=${new Date(BLOCK_AT).toISOString()}`, `updated=${new Date(updated).toISOString()}`)
 const blockOf = (id, agent, title) => `<!-- auto session=${id} agent=${agent} resume=${SESSION} state=working updated=${new Date(BLOCK_AT).toISOString()} -->
 ### ${title}
 - [x] Opened the fixture
@@ -269,7 +271,7 @@ ${blockOf('b1000002', 'opencode', 'Check the opencode route')}
 ${blockOf('b1000003', 'deepseek', 'Check the deepseek route')}
 `
 const TITLES = { codex: 'Check the codex route', opencode: 'Check the opencode route', deepseek: 'Check the deepseek route' }
-const viewAt = (now = NOW, source = SOURCE, s = en) => view.buildView(parse.parseProgress(source), [], null, now, 0, {}, s)
+const viewAt = (now = NOW, source = SOURCE, s = en, seen = {}) => view.buildView(parse.parseProgress(source), [], null, now, 0, {}, s, [], seen)
 const group = now => ({ now, repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] })
 // The messaging the board script reads, with the samples' session (and its mailbox) renamed to the rows' own.
 const messagingOf = (name, shape, fields = {}) => {
@@ -279,8 +281,8 @@ const messagingOf = (name, shape, fields = {}) => {
   return { connections: [], mailboxes: (state.mailboxes ?? []).map(one => ({ ...one, id: renamed.get(one.id), session: SESSION })), messages }
 }
 const agentOfSample = (name, shape) => sampleOf(name, shape).message.to.split(':')[0]
-const surfaces = (messaging, now = NOW, s = en) => {
-  const v = viewAt(now, SOURCE, s)
+const surfaces = (messaging, now = NOW, s = en, source = SOURCE) => {
+  const v = viewAt(now, source, s)
   const o = { width: 120, isColor: false, messaging }
   return {
     print: board.boardText(v, [], s, o),
@@ -367,18 +369,93 @@ const ASKING = `## synthetic-api
 <!-- /auto session=c1000001 -->
 `
 const QUESTION = 'Q-synthetic-2'
-const askSurfaces = (messaging, now = NOW + MINUTE, questionId = QUESTION) => {
-  const v = viewAt(now, ASKING)
-  if (questionId !== null) v.waiting[0].questionId = questionId
+const questionSurfaces = (v, messaging) => {
   const o = { width: 120, isColor: false, messaging }
   return {
     print: board.boardText(v, [], en, { ...o, isQuestionsOpen: true }),
     printDefault: board.boardText(v, [], en, o),
     watch: board.boardLayout(v, [], board.emptyBoardState, en, o).screen,
-    json: boardJson.boardDocument(v, [], [], en, '/synthetic-home', false, now, group(now), undefined, messaging),
-    page: serve.serveModel(v, [], en, new Set(), false, messaging, false, group(now)),
+    json: boardJson.boardDocument(v, [], [], en, '/synthetic-home', false, v.now, group(v.now), undefined, messaging),
+    page: serve.serveModel(v, [], en, new Set(), false, messaging, false, group(v.now)),
   }
 }
+const askSurfaces = (messaging, now = NOW + MINUTE, questionId = QUESTION) => {
+  const v = viewAt(now, ASKING)
+  if (questionId !== null) v.waiting[0].questionId = questionId
+  return questionSurfaces(v, messaging)
+}
+
+const limitTask = (title, later = '') => `### ${title}
+- [?] Which limit should we use?
+${later}`
+const assertEarlierLimit = (read, title) => {
+  assert.deepEqual(read.page.view.needs.older.map(ref => ref.isAnswerableEarlier), [true], title)
+  const ask = read.page.asks.find(ask => ask.key === read.page.view.needs.older[0].key)
+  assert.equal(ask?.task, title)
+  assert.equal(ask?.text, 'Which limit should we use?')
+  assert.equal(ask?.canTick, true)
+}
+
+test('a hand-kept ask with a later doing, done or handed-over step stays answerable in Earlier and leaves the Needs you count', () => {
+  for (const mark of ['~', 'x', '>']) {
+    const task = limitTask('Choose the limit', `- [${mark}] Try a limit\n- [?] Who reviews the trial?\n- [ ] Record the result\n`)
+    const read = questionSurfaces(viewAt(NOW, `## synthetic-api\n${task}`))
+    assertEarlierLimit(read, 'Choose the limit')
+    assert.deepEqual(read.json.needs.map(ask => ask.text), ['Who reviews the trial?'], mark)
+    assert.equal(read.json.counts.needs, 1, mark)
+    assert.equal(read.page.counts.waiting, 1, mark)
+  }
+})
+
+test('an ask from an agent session stays in Needs you when the same steps in a hand-kept task move to Earlier', () => {
+  const later = '- [~] Try a limit\n'
+  const read = questionSurfaces(viewAt(NOW, `## synthetic-api
+${limitTask('Hand-kept limit', later)}
+<!-- auto session=b1000001 agent=claude state=waiting updated=${new Date(BLOCK_AT).toISOString()} -->
+${limitTask('Session limit', later)}<!-- /auto session=b1000001 -->
+`))
+  assert.deepEqual(read.json.needs.map(ask => ask.task), ['Session limit'])
+  assert.equal(read.page.counts.waiting, 1)
+  assertEarlierLimit(read, 'Hand-kept limit')
+})
+
+test('a saved hand-kept ask moves to Earlier when its step is rewritten or its task is removed or renamed', async t => {
+  const heading = '## synthetic-api\n'
+  const title = 'Choose the limit'
+  const renamed = 'Choose the trial limit'
+  const asked = parse.parseProgress(heading + limitTask(title))
+  const ledger = questions.observeQuestions(questions.emptyQuestions(), asked, null, [], NOW, true).ledger
+  const [record] = ledger.records
+  assert.equal(record.isUnresolved, true)
+  for (const [name, body, active] of [
+    ['step rewritten', `### ${title}\n- [x] Set the limit to ten\n`, []],
+    ['whole task removed', '', []],
+    ['task renamed with the same steps', limitTask(renamed), [renamed]],
+  ]) {
+    await t.test(name, () => {
+      const read = questionSurfaces(view.buildView(parse.parseProgress(heading + body), [], null, NOW + MINUTE, 0, {}, en, [], {}, ledger))
+      assert.deepEqual(read.page.older.map(ask => [ask.questionId, ask.text]), [[record.id, 'Which limit should we use?']])
+      assert.deepEqual(read.page.view.needs.older.map(ref => ref.key), read.page.older.map(ask => ask.key))
+      assert.deepEqual(read.json.needs.map(ask => ask.task), active)
+      assert.equal(read.json.counts.needs, active.length)
+      assert.equal(read.page.counts.waiting, active.length)
+      assert.equal(read.page.stoppedAsking ?? 0, 0)
+    })
+  }
+})
+
+test('a question in a frozen scope keeps its saved card and its current placement', () => {
+  const projects = parse.parseProgress(`## synthetic-api\n${limitTask('Choose the limit')}`)
+  const ledger = questions.observeQuestions(questions.emptyQuestions(), projects, null, [], NOW, true).ledger
+  const [record] = ledger.records
+  assert.equal(record.source.kind, 'manual')
+  const frozen = new Set([record.scope])
+  const built = view.buildView(projects, [], null, NOW + MINUTE, 0, {}, en, [], {}, ledger, undefined, [], frozen)
+  assert.deepEqual(built.waiting.map(ask => [ask.key, ask.questionId]), [[`retained::${record.id}`, record.id]])
+  const read = questionSurfaces(built)
+  assert.equal(read.json.counts.needs, 1)
+  assert.deepEqual(read.page.view.needs.older, [])
+})
 
 test("a question waiting on the person shows its answer's status on the page, the terminal board, --print and --json", () => {
   const toSession = { from: 'board', to: `codex:${SESSION}` }
@@ -420,6 +497,44 @@ ${read.printDefault}`)
   assert.deepEqual(unknown.json.needs[0].message, { state: 'notDelivered', line: 'Not delivered · refused', updatedAt: new Date(NOW).toISOString() })
   assert.equal(unknown.page.asks[0]?.receipt?.shown?.line, 'Not delivered · refused')
   for (const surface of ['print', 'watch']) assert.ok(linesUnder(unknown[surface], 'Choose the limit').includes('Not delivered · refused'), unknown[surface])
+})
+
+test('a question with an unobserved future report keeps its just-accepted answer Delivered', () => {
+  const v = viewAt(NOW, withBlockAt(ASKING, FUTURE_BLOCK_AT))
+  v.waiting[0].questionId = QUESTION
+  const read = questionSurfaces(v, messagingOf('accepted', undefined, { answers: QUESTION, from: 'board', updated: NOW }))
+  assert.equal(read.json.queued[0].message.state, 'delivered')
+  assert.equal(read.json.queued[0].message.line, 'Delivered · just now')
+  assert.ok(linesUnder(read.print, 'Choose the limit').includes('Delivered · just now'))
+})
+
+test('a task row with an unobserved future report keeps its just-accepted answer Delivered', () => {
+  const messaging = messagingOf('accepted', undefined, { answers: QUESTION, from: 'board', updated: NOW })
+  const read = surfaces(messaging, NOW, en, withBlockAt(SOURCE, FUTURE_BLOCK_AT))
+  const row = read.json.working.find(one => one.agent === 'codex')
+  assert.equal(row.message.state, 'delivered')
+  assert.equal(row.message.line, 'Delivered · just now')
+  assert.ok(linesUnder(read.print, TITLES.codex).includes('Delivered · just now'))
+})
+
+test('a task row reads Answered after a report with a correct clock or within the allowed skew', () => {
+  const messaging = messagingOf('accepted', undefined, { answers: QUESTION, from: 'board', updated: BLOCK_AT })
+  for (const updated of [NOW, NOW + parse.FUTURE_SKEW_MS]) {
+    const read = surfaces(messaging, NOW, en, withBlockAt(SOURCE, updated))
+    assert.equal(read.json.working.find(one => one.agent === 'codex').message.state, 'answered')
+    assert.ok(linesUnder(read.print, TITLES.codex).includes('Answered · on the board'))
+  }
+})
+
+test('a future report uses its recorded first-seen time to decide if the answer is Answered', () => {
+  const source = withBlockAt(ASKING, FUTURE_BLOCK_AT)
+  const projects = parse.parseProgress(source)
+  const messaging = messagingOf('accepted', undefined, { answers: QUESTION, from: 'board', updated: NOW })
+  for (const [firstSeen, state] of [[NOW - SECOND, 'delivered'], [NOW + SECOND, 'answered']]) {
+    const v = viewAt(NOW + SECOND, source, en, view.withSeen({}, projects, firstSeen))
+    v.waiting[0].questionId = QUESTION
+    assert.equal(questionSurfaces(v, messaging).json.queued[0].message.state, state)
+  }
 })
 
 // A kept question: its session has moved on, so a message to the session is no news of the person's answer.
