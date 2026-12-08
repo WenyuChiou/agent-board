@@ -60,7 +60,15 @@ if (argv[1] === 'install' && failure !== 'silent') {
       const script = program === 'codex' ? join(bin, 'node_modules', '@openai', 'codex', 'bin', 'codex.js') : join(bin, `${program}.cjs`)
       mkdirSync(dirname(script), { recursive: true })
       writeFileSync(script, text)
-      if (program === 'codex') writeFileSync(join(dirname(dirname(script)), 'package.json'), '{"name":"@openai/codex"}')
+      if (program === 'codex') {
+        // npm's package as setup reads it (#2212): a version, and the platform package's native program the launcher runs.
+        writeFileSync(join(dirname(dirname(script)), 'package.json'), '{"name":"@openai/codex","version":"0.0.1"}')
+        const [triple, platformPackage] = process.arch === 'arm64' ? ['aarch64-pc-windows-msvc', 'codex-win32-arm64'] : ['x86_64-pc-windows-msvc', 'codex-win32-x64']
+        const platform = join(bin, 'node_modules', '@openai', platformPackage)
+        mkdirSync(join(platform, 'vendor', triple, 'bin'), { recursive: true })
+        writeFileSync(join(platform, 'package.json'), `{"name":"@openai/codex","version":"0.0.1-${platformPackage.slice(6)}"}`)
+        writeFileSync(join(platform, 'vendor', triple, 'bin', 'codex.exe'), 'native stand-in, never started\n')
+      }
       const target = program === 'codex' ? '%dp0%/node_modules/@openai/codex/bin/codex.js' : `%dp0%/${program}.cjs`
       writeFileSync(join(bin, `${program}.cmd`), `@echo off\r\nset "dp0=%~dp0"\r\n"${process.execPath}" "${target}" %*\r\n`)
     } else writeFileSync(join(bin, program), `#!${process.execPath}\n${text}`, { mode: 0o755 })
