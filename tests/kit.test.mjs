@@ -11,7 +11,7 @@ import { EN } from '../hooks/strings-en.ts'
 import { KIT_BASELINE_REF, KIT_OWNER_HUGE, KIT_TOLERANCE } from './e2e/lib/budget.mjs'
 import { run, serve } from './e2e/lib/surfaces.mjs'
 import { makeWorld } from './e2e/lib/world.mjs'
-import { finishWorld, reportUpdate, verdictOf } from './kit/check-caps.mjs'
+import { cleanupUpdate, finishWorld, reportUpdate, runUpdateMode, verdictOf } from './kit/check-caps.mjs'
 import { heavyProgress } from './kit/heavy-progress.mjs'
 import { home0251, isBoardOf } from './kit/home-0251.mjs'
 import { standIn } from './kit/open-count.mjs'
@@ -69,7 +69,12 @@ describe('life-cycle kit', { concurrency: true }, () => {
     calls.length = 0
     const busy = new Error("EBUSY: resource busy or locked, rmdir 'home/.claude'")
     const failing = { close: async () => { calls.push('close'); throw busy } }
-    assert.equal(await finishWorld({ world: failing, stop: async () => { calls.push('stop'); throw new Error('no stop') } }), busy)
+    assert.equal(await finishWorld({ world: failing, stop: async () => { calls.push('stop') } }), busy)
+    assert.deepEqual(calls, ['stop', 'close'])
+    // When both fail, both errors are kept.
+    calls.length = 0
+    const both = await finishWorld({ world: failing, stop: async () => { calls.push('stop'); throw new Error('no stop') } })
+    assert.match(String(both?.message), /stop failed: no stop; close failed: EBUSY/)
     assert.deepEqual(calls, ['stop', 'close'])
     const out = [], err = []
     const passing = { status: 0, text: 'Agent Board 0.25.2', firstMs: 100, openMs: 1000, errors: '', all: '', cleanupError: busy }
@@ -79,6 +84,23 @@ describe('life-cycle kit', { concurrency: true }, () => {
     out.length = err.length = 0
     assert.equal(reportUpdate({ ...passing, cleanupError: undefined }, { out: text => out.push(text), err: text => err.push(text) }), 0)
     assert.deepEqual(err, [])
+    // The run mode: the verdict line is written before the cleanup error, and a failed cleanup exits 1.
+    const order = []
+    assert.equal(await runUpdateMode({ update: async () => passing, out: text => order.push(['out', text]), err: text => order.push(['err', text]) }), 1)
+    assert.deepEqual(order.map(([kind]) => kind), ['out', 'err'])
+    assert.match(order[0][1], /^PASS update /)
+  })
+
+  test('an update stops the board of its own data folder in its world, and a stop that exits non-zero is a cleanup failure (#2246)', async () => {
+    const calls = []
+    const world = { env: { KIT: '1' }, root: 'world-root', close: async () => { calls.push(['close']) } }
+    const run = status => async (file, args, options) => { calls.push(['run', args, options]); return { status, stdout: '', stderr: status ? 'no board answered' : '' } }
+    assert.equal(await cleanupUpdate({ world, launcher: 'launcher.mjs', dataDir: 'data', run: run(0) }), undefined)
+    assert.deepEqual(calls, [['run', ['launcher.mjs', '--stop', '--data-dir', 'data'], { env: { KIT: '1' }, cwd: 'world-root' }], ['close']])
+    calls.length = 0
+    const failed = await cleanupUpdate({ world, launcher: 'launcher.mjs', dataDir: 'data', run: run(1) })
+    assert.match(String(failed?.message), /--stop exited 1: no board answered/)
+    assert.deepEqual(calls.map(([kind]) => kind), ['run', 'close'], 'a failed stop still closes the world')
   })
 
   test('the stand-in browser counts launches and windows', async () => {
