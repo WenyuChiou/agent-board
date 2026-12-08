@@ -475,24 +475,28 @@ const isLeadIn = (text: string): boolean => {
 export const isBoardAnswer = (answer: string): boolean => {
   // The line with the board page's address (`--serve`) goes with the board, after it or inside
   // the code block the board is shown in. A board printed for a color terminal is the same board:
-  // its color codes are taken out of each line before it is read.
-  const lines = answer.replace(/\r\n/g, '\n').split('\n').map(unpaint).filter(line => !BOARD_LINK.test(line))
+  // the board is read from each line with its codes taken off (an indent hidden behind a code keeps
+  // them), and what is told beside it from each line with every code gone, so a colored list or
+  // fence there is still seen.
+  const raw = answer.replace(/\r\n/g, '\n').split('\n').filter(line => !BOARD_LINK.test(line.replace(PAINT, '')))
+  const lines = raw.map(unpaint)
+  const plain = raw.map(line => line.replace(PAINT, ''))
   const at = lines.findIndex(line => line.length <= COUNTS_MAX && isCountLine(line))
   if (at < 0) return false
   let end = at + 1
   while (end < lines.length && isBoardLine(lines[end] ?? '')) end += 1
   let from = at
   let open = at - 1
-  while (open >= 0 && (lines[open] ?? '').trim() === '') open -= 1
+  while (open >= 0 && (plain[open] ?? '').trim() === '') open -= 1
   // A fence goes with the board only when it holds the board and nothing else; blank lines
   // inside it are the board's.
-  if (/^\s*```/.test(lines[open] ?? '')) {
-    if (!/^\s*```\s*$/.test(lines[end] ?? '')) return false
+  if (/^\s*```/.test(plain[open] ?? '')) {
+    if (!/^\s*```\s*$/.test(plain[end] ?? '')) return false
     from = open
     end += 1
   }
-  const before = lines.slice(0, from).join('\n')
-  const after = lines.slice(end).join('\n')
+  const before = plain.slice(0, from).join('\n')
+  const after = plain.slice(end).join('\n')
   // A code block or a list beside the board (a test log, a diff, what was done) is work.
   // The indent stays on its line, so a run of blank lines is not crossed again from each one.
   const isAside = (text: string): boolean => !/```|^[ \t]*(?:[-*+]|\d+[.)])\s/m.test(text)
