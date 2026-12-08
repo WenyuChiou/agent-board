@@ -87,7 +87,10 @@ export const mailboxAction = (state: MessageState, action: string, body: Record<
     messageFields(body, ['agent', 'session', 'ref', 'id', 'nonce'])
     const one = state.messages.find(message => message.id === body.id && message.to === address(agent, session))
     if (agent !== 'codex' || one?.surface !== SURFACE_IDS.codexApp || !isClaimRef(body.ref) || one.ref !== body.ref || one.nonce !== body.nonce
-      || one.status !== 'uncertain' || one.error !== '' || one.awaitsStart !== true || isLeaseOver(one, now)) throw new Error('CLAIM_LOST')
+      || one.status !== 'uncertain' || one.error !== '' || one.awaitsStart !== true && one.attempted === undefined || isLeaseOver(one, now)) throw new Error('CLAIM_LOST')
+    // The board saves the mark before it answers, so a hook whose answer was lost asks again: the same live claim, already
+    // marked, is answered as the first ask was, and keeps its first mark (#1840).
+    if (one.attempted !== undefined) return { state, result: { ok: true } }
     const { awaitsStart: _unprinted, ...printed } = one
     return { state: { ...state, messages: state.messages.map(message => message === one ? { ...printed, attempted: now } : message) }, result: { ok: true } }
   }
@@ -354,21 +357,23 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
     }
   }
   const codexBox = (session: string) => state.mailboxes?.find(one => one.id === mailboxId('codex', session))
-  const codexWait = createCodexAppWait((one, question, now) => {
-    const box = codexBox(one.session)
-    if (box?.waitedQuestion === question || box?.hostTurn !== undefined && box.hostTurn !== one.hostTurn || box?.contested) return false
-    const enrolled = enrollMailbox(state, 'codex', one.session, SURFACE_IDS.codexApp, now, STALE_MS)
-    save({ ...enrolled, mailboxes: enrolled.mailboxes!.map(box => box.id === mailboxId('codex', one.session) ? { ...box, hostTurn: one.hostTurn, waitedQuestion: question } : box) }, now)
-    return true
-  }, (one, now) => {
-    const released = releaseMailboxMessage(state, 'codex', one.session, one.ref, now)
+  // A Codex app wait's claim goes back to the queue for app quit, without the mark that it was never printed.
+  const giveBackCodex = (session: string, ref: string, now: number, isUnsent = false): void => {
+    const released = releaseMailboxMessage(state, 'codex', session, ref, now, isUnsent)
     if (released === state) return
     save({ ...released, messages: released.messages.map((message, index) => {
       if (message === state.messages[index]) return message
       const { awaitsStart: _unprinted, ...queued } = message
       return queued
     }) }, now)
-  }, gate?.codexWaitChanged, (one, question, now) => {
+  }
+  const codexWait = createCodexAppWait((one, question, now) => {
+    const box = codexBox(one.session)
+    if (box?.waitedQuestion === question || box?.hostTurn !== undefined && box.hostTurn !== one.hostTurn || box?.contested) return false
+    const enrolled = enrollMailbox(state, 'codex', one.session, SURFACE_IDS.codexApp, now, STALE_MS)
+    save({ ...enrolled, mailboxes: enrolled.mailboxes!.map(box => box.id === mailboxId('codex', one.session) ? { ...box, hostTurn: one.hostTurn, waitedQuestion: question } : box) }, now)
+    return true
+  }, (one, now) => giveBackCodex(one.session, one.ref, now), gate?.codexWaitChanged, (one, question, now) => {
     // The answer a bound wait takes over (#1840): the board's queued answer to this question for this session, claimed into
     // the wait as `send` claims one on the same-turn route. An answer bound to another turn stays queued.
     const box = codexBox(one.session)
@@ -681,6 +686,14 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
       }
       if (['mailbox-turn', 'mailbox-release', 'mailbox-attempt', 'mailbox-printed', 'mailbox-open', 'mailbox-accept', 'mailbox-end', 'mailbox-ack', 'mcp-enroll'].includes(action)) {
         if (action === 'mailbox-printed' && (typeof body.session !== 'string' || !codexWait.hasClaim(body.session, body.ref))) throw new Error('CLAIM_LOST')
+        // A Stop hook whose printed mark it could not see confirmed gives the claim back as unsent (#1840): the mark may be saved,
+        // but only this hook knows nothing reached the host, it asks only before it prints, and it prints nothing after. Only
+        // the holder of the live wait's claim can; any other unsent release of a marked Codex app claim is still refused.
+        if (action === 'mailbox-release' && body.agent === 'codex' && body.unsent === true && typeof body.session === 'string' && codexWait.hasClaim(body.session, body.ref)) {
+          messageFields(body, ['agent', 'session', 'ref', 'unsent'])
+          giveBackCodex(body.session, body.ref as string, now, true)
+          return { ok: true }
+        }
         if (action === 'mailbox-turn' && body.agent === 'codex' && typeof body.session === 'string' && isHostTurn(body.hostTurn)) codexWait.move(body.session, body.hostTurn, now)
         const next = mailboxAction(state, action, body, now, gate?.turnsOfSession)
         save(next.state, now)
@@ -709,7 +722,10 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
       const { reason: _said, ...rest } = one
       const next = { ...rest, expires: now + LEASE_MS, ...(body.reason === undefined ? {} : { reason: body.reason as HoldReason }) }
       const renewed = one.contested ? state : renewTurnHolds(state, one.id, one.turn, next.expires)
-      const claimed = one.contested || body.receive === false ? { state: renewed, messages: [] } : claimMessages(renewed, next, now, randomBytes(3).toString('hex'), undefined, one.marksStart === true)
+      // While a Codex app wait for this conversation can still take an answer (#1840), its app-quit receiver takes nothing: a
+      // claim would hide the answer from the wait, and the Stop hook holds the app's turn, so a resume would only be refused.
+      const isWaitedOn = one.agent === 'codex' && one.surface === SURFACE_IDS.codexApp && codexWait.isOpen(one.session)
+      const claimed = one.contested || body.receive === false || isWaitedOn ? { state: renewed, messages: [] } : claimMessages(renewed, next, now, randomBytes(3).toString('hex'), undefined, one.marksStart === true)
       // Claim reaches disk before a connector can perform any external delivery.
       save(claimed.state, now)
       connections.set(one.id, next)

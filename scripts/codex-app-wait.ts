@@ -5,11 +5,13 @@ export const CODEX_APP_WAIT_MS = 600_000
 const HIDDEN_MS = 30_000
 const DRAW_MS = 2_000
 const PAGE_MS = 65_000
+const RETAKE_MS = 1_000
 
-export type DrawnCodexQuestion = { session: string; hostTurn: string; question: string }
+// questionToken: the question revision of the offer the page drew this card for; the board's page route adds it.
+export type DrawnCodexQuestion = { session: string; hostTurn: string; question: string; questionToken?: string }
 type WaitInput = { session: string; hostTurn: string; started: number; questionToken?: string }
 type Sink = { deliver: (one: Message) => void; release: () => void }
-type Wait = WaitInput & { page: string; ref: string; until: number; drawBy: number; sink: Sink; question?: string; hiddenAt?: number; claimed?: true }
+type Wait = WaitInput & { page: string; ref: string; until: number; drawBy: number; sink: Sink; question?: string; hiddenAt?: number; claimed?: true; retakeAt?: number }
 
 // The HTTP response is the hook's lease. Only the page that was visible at Stop can start the wait by drawing its card.
 // `take` claims an answer to the bound question that the board saved before the bind, or returns undefined.
@@ -32,16 +34,33 @@ export const createCodexAppWait = (
     changed()
   }
   const endAt = (one: Wait): number => Math.min(one.until, one.question === undefined ? one.drawBy : Infinity, (one.hiddenAt ?? Infinity) + HIDDEN_MS)
+  const deliver = (one: Wait, message: Message): void => { one.claimed = true; one.sink.deliver(message); changed() }
+  // A take that fails saved nothing: the answer stays queued, so the wait asks again a second later for as long as it lasts,
+  // rather than showing its countdown over an answer it never takes. A throw here, outside any request, would end the server.
+  const takeOver = (one: Wait, question: string, now: number): void => {
+    try {
+      const message = take(one, question, now)
+      delete one.retakeAt
+      if (message !== undefined) deliver(one, message)
+    } catch {
+      one.retakeAt = now + RETAKE_MS
+      changed()
+    }
+  }
   const tick = (now: number): void => {
     for (const one of waits.values()) if (!one.claimed && now >= endAt(one)) close(one, now)
+    for (const one of waits.values()) {
+      if (!one.claimed && one.question !== undefined && one.retakeAt !== undefined && now >= one.retakeAt) takeOver(one, one.question, now)
+    }
     for (const one of returning) {
       try { giveBack(one, now); returning.delete(one) } catch {}
     }
   }
-  const deliver = (one: Wait, message: Message): void => { one.claimed = true; one.sink.deliver(message); changed() }
   const bind = (one: Wait, now: number): void => {
     if (one.question !== undefined || page?.id !== one.page || page.visibleSince === null || page.visibleSince > one.started) return
-    const found = page.drawn.filter(card => card.session === one.session && card.hostTurn === one.hostTurn)
+    // A draw binds only the offer whose question revision it shows: one kept from a wait that ended would otherwise bind the
+    // next wait of the same host turn to a question that wait never offered, and the one-wait-per-card rule would end it.
+    const found = page.drawn.filter(card => card.session === one.session && card.hostTurn === one.hostTurn && card.questionToken === one.questionToken)
     const card = found.length === 1 ? found[0] : undefined
     if (card === undefined) return
     if (!spend(one, card.question, now)) return close(one, now)
@@ -54,12 +73,7 @@ export const createCodexAppWait = (
     // closed or been claimed by a press meanwhile.
     setImmediate(() => {
       if (waits.get(one.session) !== one || one.claimed || one.question !== question) return
-      // A take that fails saved nothing: the answer stays queued and the wait runs on, as before this bind. A throw here,
-      // outside any request, would end the board's server.
-      try {
-        const message = take(one, question, now)
-        if (message !== undefined) deliver(one, message)
-      } catch {}
+      takeOver(one, question, now)
     })
   }
   return {
@@ -89,13 +103,15 @@ export const createCodexAppWait = (
     close,
     tick,
     end: (now: number): void => { for (const one of waits.values()) close(one, now) },
-    next: (): number => Math.min(...[...waits.values()].filter(one => !one.claimed).map(endAt)),
+    next: (): number => Math.min(...[...waits.values()].filter(one => !one.claimed).map(one => Math.min(endAt(one), one.retakeAt ?? Infinity))),
     move: (session: string, hostTurn: string, now: number): void => {
       const one = waits.get(session)
       if (one && one.hostTurn !== hostTurn) close(one, now)
     },
     offers: () => [...waits.values()].filter(one => !one.claimed).map(({ session, hostTurn, question, until, questionToken }) => ({ session, hostTurn, question, until, questionToken })),
     hasClaim: (session: string, ref: unknown): boolean => waits.get(session)?.claimed === true && waits.get(session)?.ref === ref,
+    // Whether a wait for this conversation can still take an answer.
+    isOpen: (session: string): boolean => waits.get(session)?.claimed === undefined && waits.has(session),
     cards: (now: number) => {
       tick(now)
       return [...waits.values()].flatMap(({ session, hostTurn, question, until, claimed }) => question === undefined || claimed ? [] : [{ session, hostTurn, question, until }])

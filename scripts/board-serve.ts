@@ -1511,9 +1511,13 @@ export const startServer = (o: ServeOptions): void => {
       if (!Array.isArray(body.drawn) || body.drawn.length > 100) return json(res, 400, {})
       const offers = messaging.codexWait.offers()
       const view = offers.length ? o.view() : undefined
-      const drawn = body.drawn.filter((one): one is DrawnCodexQuestion => one !== null && typeof one === 'object' &&
-        offers.some(wait => wait.hostTurn === one.hostTurn && wait.session === one.session &&
-          view?.waiting.some(ask => ask.agent === 'codex' && ask.nativeSession === one.session && ask.questionId === one.question && ask.questionToken === wait.questionToken)))
+      // Each draw carries the question revision of the offer it was drawn for, so a later wait never binds to it (#1840).
+      const drawn = body.drawn.flatMap((one): DrawnCodexQuestion[] => {
+        if (one === null || typeof one !== 'object') return []
+        const wait = offers.find(offer => offer.hostTurn === one.hostTurn && offer.session === one.session &&
+          view?.waiting.some(ask => ask.agent === 'codex' && ask.nativeSession === one.session && ask.questionId === one.question && ask.questionToken === offer.questionToken))
+        return wait === undefined ? [] : [{ session: wait.session, hostTurn: wait.hostTurn, question: String(one.question), ...(wait.questionToken === undefined ? {} : { questionToken: wait.questionToken }) }]
+      })
       try { messaging.codexWait.page(id, req.headers['x-board-visible'] !== '0', drawn, now); return json(res, 200, {}) }
       catch { return json(res, 503, {}) }
     }

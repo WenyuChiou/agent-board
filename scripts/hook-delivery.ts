@@ -125,6 +125,22 @@ export const isCodexAppStop = (raw: Json, session: string): boolean =>
   && typeof raw.transcript_path === 'string' && readSessionMeta(raw.transcript_path, session)?.originator === CODEX_APP_ORIGINATOR
   && codexAppStopSurface(raw.transcript_path, session, codexAppBuild()) === SURFACE_IDS.codexApp
 
+// The board saves the printed mark before it answers, so a lost answer may hide a saved mark: a mark is asked again while
+// there is time, and the same live claim answers the repeat as it answered the first (#1840). A mark never seen confirmed
+// may still be saved, but the hook knows it printed nothing, so it gives the claim back as unsent instead of leaving an
+// answer the host never got to read Unsure. It asks that only before it prints, and prints nothing after.
+const PRINTED_ASKS = 3
+const PRINTED_PAUSE_MS = 100
+export const markPrinted = async (mark: () => Promise<void>, unsent: () => Promise<void>, hasTime: () => boolean): Promise<boolean> => {
+  for (let ask = 1; ; ask += 1) {
+    try { await mark(); return true } catch {}
+    if (ask >= PRINTED_ASKS || !hasTime()) break
+    await new Promise(done => setTimeout(done, PRINTED_PAUSE_MS))
+  }
+  try { await unsent() } catch {}
+  return false
+}
+
 // #2014: the answer's own ACK and fence establish adjacency. Every later model item counts, including native tools.
 export const codexWaitPromptNote = (lines: readonly string[], nonce: string, s: Strings): string | null => {
   if (!/^[0-9a-f]{6}$/.test(nonce)) return null
@@ -355,8 +371,11 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
       else if (mailbox.error !== null) process.stderr.write(`${mailboxFailedLine(s, mailbox.error)}\n`)
       if (message === null) return false
       if (waited !== null) {
-        try { await hookMailbox(messages, Math.min(1000, hookDeadline - Date.now()), 1000).printed(agent, session, message, Date.now()) }
-        catch { waited.close(); return false }
+        const isPrinted = await markPrinted(
+          () => hookMailbox(messages, Math.min(1000, hookDeadline - Date.now()), 1000).printed(agent, session, message, Date.now()),
+          () => hookMailbox(messages, Math.min(1000, hookDeadline - Date.now()), 1000).release(agent, session, message.ref ?? '', Date.now(), true),
+          () => hookDeadline - Date.now() >= 500)
+        if (!isPrinted) { waited.close(); return false }
       }
       // Printed before anything says it was handed over: a write that fails leaves the claim unaccepted, so it reads Unsure
       // after its lease and is never handed out again, rather than Delivered for a message Codex never got.
