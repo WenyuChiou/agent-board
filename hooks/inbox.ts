@@ -417,15 +417,15 @@ export const keepInboxFailed = (failed: Readonly<Record<string, string>>, max = 
 // so a count line with them must be the whole line the board prints, in one language: its title,
 // each mark with its count and word, the queued count after the waiting one, and nothing else.
 const OLD_COUNTS = /●\s*\d+(?!\d)[^\n▸]*▸\s*\d+(?!\d)[^\n⚑]*⚑\s*\d+(?!\d)[^\n✓]*✓\s*\d+/
-// The color codes `boardText` paints a terminal's board with (hooks/board.ts). The board indents a
-// line before it paints it, so a line whose indent shows only once its codes are gone is not the
-// board's: it keeps its codes, and so stays outside the board.
-const PAINT = /\u001b\[[0-9;]*m/g
-const unpaint = (line: string): string => {
-  const indent = /^[ \t]*/.exec(line)?.[0] ?? ''
-  const rest = line.slice(indent.length).replace(PAINT, '')
+// The color codes `boardText` paints a terminal's board with (hooks/board.ts), with either separator.
+// The board prints no other code, and it indents a line before it paints it: a line with any other
+// code, or whose indent shows only once its codes are gone, is the agent's own.
+const PAINT = /\u001b\[[0-9;:]*m/g
+const isOwnCode = (line: string): boolean => {
+  const rest = line.slice((/^[ \t]*/.exec(line)?.[0] ?? '').length)
+  const plain = rest.replace(PAINT, '')
 
-  return /^\s/.test(rest) ? line : indent + rest
+  return plain.includes('\u001b') || (rest.startsWith('\u001b') && /^\s/.test(plain))
 }
 const escapeWords = (words: string): string => words.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 const COUNT_SLOT = 987654321
@@ -474,29 +474,29 @@ const isLeadIn = (text: string): boolean => {
 
 export const isBoardAnswer = (answer: string): boolean => {
   // The line with the board page's address (`--serve`) goes with the board, after it or inside
-  // the code block the board is shown in. A board printed for a color terminal is the same board:
-  // the board is read from each line with its codes taken off (an indent hidden behind a code keeps
-  // them), and what is told beside it from each line with every code gone, so a colored list or
-  // fence there is still seen.
-  const raw = answer.replace(/\r\n/g, '\n').split('\n').filter(line => !BOARD_LINK.test(line.replace(PAINT, '')))
-  const lines = raw.map(unpaint)
-  const plain = raw.map(line => line.replace(PAINT, ''))
+  // the code block the board is shown in. A board printed for a color terminal is the same board
+  // once its color codes are gone. A code the board would not print is the agent's own, and that
+  // turn is kept as work: a look taken for work leaves a block the person archives, while work
+  // taken for a look is lost.
+  const raw = answer.replace(/\r\n/g, '\n').split('\n')
+  if (raw.some(isOwnCode)) return false
+  const lines = raw.map(line => line.replace(PAINT, '')).filter(line => !BOARD_LINK.test(line))
   const at = lines.findIndex(line => line.length <= COUNTS_MAX && isCountLine(line))
   if (at < 0) return false
   let end = at + 1
   while (end < lines.length && isBoardLine(lines[end] ?? '')) end += 1
   let from = at
   let open = at - 1
-  while (open >= 0 && (plain[open] ?? '').trim() === '') open -= 1
+  while (open >= 0 && (lines[open] ?? '').trim() === '') open -= 1
   // A fence goes with the board only when it holds the board and nothing else; blank lines
   // inside it are the board's.
-  if (/^\s*```/.test(plain[open] ?? '')) {
-    if (!/^\s*```\s*$/.test(plain[end] ?? '')) return false
+  if (/^\s*```/.test(lines[open] ?? '')) {
+    if (!/^\s*```\s*$/.test(lines[end] ?? '')) return false
     from = open
     end += 1
   }
-  const before = plain.slice(0, from).join('\n')
-  const after = plain.slice(end).join('\n')
+  const before = lines.slice(0, from).join('\n')
+  const after = lines.slice(end).join('\n')
   // A code block or a list beside the board (a test log, a diff, what was done) is work.
   // The indent stays on its line, so a run of blank lines is not crossed again from each one.
   const isAside = (text: string): boolean => !/```|^[ \t]*(?:[-*+]|\d+[.)])\s/m.test(text)
