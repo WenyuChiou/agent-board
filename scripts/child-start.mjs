@@ -45,11 +45,16 @@ export const isRefused = file => {
 
 // The only finder. A file the person named (--codex-bin) is used as named, link-resolved. Otherwise each search runs with
 // `isRefused` as its last argument: `[function, ...arguments]`, or 'path' for a plain PATH scan, which looks only for a file
-// and never starts one. The result is link-resolved too.
-export const findProgram = (name, { named, extensions = ['.exe', '.cmd', '.ps1'], searches = ['path'] } = {}) => {
+// and never starts one. The result is link-resolved too. `onRefused` hears each file this same scan refused.
+export const findProgram = (name, { named, extensions = ['.exe', '.cmd', '.ps1'], searches = ['path'], onRefused } = {}) => {
   if (named) return linked(named)
+  const refuse = onRefused === undefined ? isRefused : file => {
+    const isOut = isRefused(file)
+    if (isOut) onRefused(file)
+    return isOut
+  }
   for (const search of searches) {
-    const found = search === 'path' ? findOnPath([name], extensions, isRefused) : search[0](...search.slice(1), isRefused)
+    const found = search === 'path' ? findOnPath([name], extensions, refuse) : search[0](...search.slice(1), refuse)
     if (found) return linked(found)
   }
   return undefined

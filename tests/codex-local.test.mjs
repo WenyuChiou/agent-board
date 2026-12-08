@@ -2741,8 +2741,8 @@ test('setup prints a plain summary with each agent and the next steps, and --jso
 
   const noCodex = setupAgent(f, '--lang', 'en', '--agent', 'codex')
   assert.equal(noCodex.status, 0, noCodex.stderr)
-  assert.match(noCodex.stdout, /where\.exe codex.*command -v codex/)
-  assert.match(noCodex.stdout, /--codex-trust --codex-bin ['"]<full path to codex>['"]/, 'missing Codex names the complete preview with an editable path')
+  assert.match(noCodex.stdout, /Codex's program was not found\. Install Codex, then run .* again\./)
+  assert.doesNotMatch(noCodex.stdout, /--codex-bin|<full path to codex>/, 'missing Codex leaves no path to edit')
   const bin = join(f.home, 'synthetic bin')
   mkdirSync(bin)
   const codex = join(bin, process.platform === 'win32' ? 'codex.cmd' : 'codex')
@@ -5390,7 +5390,7 @@ test('a report stopped by the lock names agent-board doctor', () => fixture(f =>
   const report = { session_id: session, title: 'Synthetic report', state: 'working', steps: ['- [~] Synthetic step'] }
   const direct = f.command(['--codex-report', '--lang', 'en'], report)
   assert.equal(direct.status, 1, direct.stderr)
-  assert.match(direct.stderr, /\(LOCK_BUSY\); run agent-board doctor to find out why\./)
+  assert.match(direct.stderr, /\(LOCK_BUSY\): .*Try again in 30 seconds; if it still fails, run agent-board doctor\./)
   const worker = join(f.root, 'agent-board-hook.mjs')
   const hooked = startOwn(worker, ['--hook-version', '1', '--codex-report', '--agent', 'codex'], {
     env: f.env, input: JSON.stringify(report), encoding: 'utf8', windowsHide: true, timeout: 10000,
