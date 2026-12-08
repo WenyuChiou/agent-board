@@ -6,7 +6,7 @@ import { isatty } from 'node:tty'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { findProgram, permitStarts, startOwn, startProgramSync, useDataFolder } from './child-start.mjs'
-import { discoverSetupAgents, hasBoardPlugin as hasPlugin, isBoardPluginDisabled as isPluginDisabled, isNewer, newestUse, newUses, retiredAgents, setupAgents as targets, setupRecordChanges } from './setup-discovery.mjs'
+import { discoverSetupAgents, findOnPath, hasBoardPlugin as hasPlugin, isBoardPluginDisabled as isPluginDisabled, isNewer, newestUse, newUses, retiredAgents, setupAgents as targets, setupRecordChanges } from './setup-discovery.mjs'
 import { installCommand, installContext } from './setup-command.mjs'
 
 const args = process.argv.slice(2)
@@ -115,6 +115,7 @@ const summaries = [
     "codexRestart": "the running Codex service is {daemon}, older than the {least} that messages from the board need, though Codex itself is {version}: restart Codex's background service so it runs {version}",
     "codexTrustNeeded": "Codex: the board's hooks for {events} are not trusted. Approve them: preview with {command}, then run it again with --apply (in the Codex CLI, /hooks also works).",
     "codexMissing": "Codex's program was not found. Install Codex, then run the same setup command again.",
+    "codexProjectOnly": "The only Codex found is inside this project, and it is not used unless you name it with --codex-bin. Install Codex, then run the same setup command again.",
     "codexPath": "<full path to codex>",
     "applyStartOne": "Setting up 1 AI…",
     "applyStart": "Setting up {count} AIs…",
@@ -221,6 +222,7 @@ const summaries = [
     "codexRestart": "執行中的 Codex 服務是 {daemon}，比看板訊息需要的 {least} 舊，雖然 Codex 本身已是 {version}：請重新啟動 Codex 的背景服務，讓它跑 {version}",
     "codexTrustNeeded": "Codex：看板在 {events} 的 hooks 尚未受信任。請核准它們：先執行 {command} 預覽，再加上 --apply 重新執行同一命令（在 Codex CLI 中也可以使用 /hooks）。",
     "codexMissing": "找不到 Codex 的程式。請先安裝 Codex，再執行一次同一個 setup 指令。",
+    "codexProjectOnly": "只在這個專案裡找到 Codex，除非用 --codex-bin 指定，否則不會使用。請先安裝 Codex，再執行一次同一個 setup 指令。",
     "codexPath": "<Codex 的完整路徑>",
     "applyStartOne": "正在設定 1 個 AI…",
     "applyStart": "正在設定 {count} 個 AI…",
@@ -327,6 +329,7 @@ const summaries = [
     "codexRestart": "运行中的 Codex 服务是 {daemon}，比看板消息需要的 {least} 旧，虽然 Codex 本身已是 {version}：请重新启动 Codex 的后台服务，让它跑 {version}",
     "codexTrustNeeded": "Codex：看板在 {events} 的 hooks 尚未受信任。请批准它们：先运行 {command} 预览，再加上 --apply 重新运行同一命令（在 Codex CLI 中也可以使用 /hooks）。",
     "codexMissing": "找不到 Codex 的程序。请先安装 Codex，再运行一次同一个 setup 命令。",
+    "codexProjectOnly": "只在这个项目里找到 Codex，除非用 --codex-bin 指定，否则不会使用。请先安装 Codex，再运行一次同一个 setup 命令。",
     "codexPath": "<Codex 的完整路径>",
     "applyStartOne": "正在设置 1 个 AI…",
     "applyStart": "正在设置 {count} 个 AI…",
@@ -943,7 +946,9 @@ const main = () => {
   // path to fill in. The long form with --codex-bin stays with --codex-trust itself, where the person asked for the approval by name.
   // It names no command: the person's own command already holds their folders, language and mode, and a copy of it with
   // paths would not fit one short line.
-  const codexMissingText = () => words('codexMissing', {})
+  // A Codex that only the project's folders hold is refused before the yes (#2195): the line says why it is not used, as the
+  // person may know it is there.
+  const codexMissingText = () => words(findOnPath(['codex'], ['.exe', '.cmd', '.ps1']) ? 'codexProjectOnly' : 'codexMissing', {})
   let isCodexMissingSaid = false
   const changedAgents = available.filter(agent => plans[selected.indexOf(agent)].changes.length > 0)
   const hasChanges = changedAgents.length > 0

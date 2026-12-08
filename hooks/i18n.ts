@@ -211,6 +211,7 @@ export const ZH_TW = {
     "codexRestart": "執行中的 Codex 服務是 {daemon}，比看板訊息需要的 {least} 舊，雖然 Codex 本身已是 {version}：請重新啟動 Codex 的背景服務，讓它跑 {version}",
     "codexTrustNeeded": "Codex：看板在 {events} 的 hooks 尚未受信任。請核准它們：先執行 {command} 預覽，再加上 --apply 重新執行同一命令（在 Codex CLI 中也可以使用 /hooks）。",
     "codexMissing": "找不到 Codex 的程式。請先安裝 Codex，再執行一次同一個 setup 指令。",
+    "codexProjectOnly": "只在這個專案裡找到 Codex，除非用 --codex-bin 指定，否則不會使用。請先安裝 Codex，再執行一次同一個 setup 指令。",
     "codexPath": "<Codex 的完整路徑>",
     "applyStartOne": "正在設定 1 個 AI…",
     "applyStart": "正在設定 {count} 個 AI…",

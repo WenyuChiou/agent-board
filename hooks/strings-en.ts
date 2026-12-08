@@ -173,6 +173,7 @@ export const EN: Strings = {
     "codexRestart": "the running Codex service is {daemon}, older than the {least} that messages from the board need, though Codex itself is {version}: restart Codex's background service so it runs {version}",
     "codexTrustNeeded": "Codex: the board's hooks for {events} are not trusted. Approve them: preview with {command}, then run it again with --apply (in the Codex CLI, /hooks also works).",
     "codexMissing": "Codex's program was not found. Install Codex, then run the same setup command again.",
+    "codexProjectOnly": "The only Codex found is inside this project, and it is not used unless you name it with --codex-bin. Install Codex, then run the same setup command again.",
     "codexPath": "<full path to codex>",
     "applyStartOne": "Setting up 1 AI…",
     "applyStart": "Setting up {count} AIs…",
