@@ -148,9 +148,20 @@ export const outputOf = async (kind, preset) => {
 export const finishWorld = async ({ world, stop }) => {
   let stopError
   try { await stop() } catch (error) { stopError = error }
-  try { await world.close() } catch (error) { return error }
+  try { await world.close() } catch (error) { return stopError ? new Error(`stop failed: ${stopError.message}; close failed: ${error.message}`) : error }
   return stopError
 }
+
+// Stops the board of the update's data folder, then closes the world. A stop that exits non-zero is a cleanup failure, not a
+// pass (#2246). `run` is the process runner, a stand-in in the tests.
+export const cleanupUpdate = ({ world, launcher, dataDir, run = runProcess }) => finishWorld({
+  world,
+  stop: async () => {
+    if (!launcher) return
+    const stopped = await run(process.execPath, [launcher, '--stop', '--data-dir', dataDir], { env: world.env, cwd: world.root })
+    if (stopped.status !== 0) throw new Error(`--stop exited ${stopped.status}: ${`${stopped.stderr ?? ''}${stopped.stdout ?? ''}`.trim()}`)
+  },
+})
 
 // The verdict line first, then any cleanup error after it. Returns the exit code.
 export const reportUpdate = (result, { out, err }) => {
@@ -160,6 +171,9 @@ export const reportUpdate = (result, { out, err }) => {
   if (result.cleanupError) err(`Cleanup failed after the verdict: ${result.cleanupError.stack ?? result.cleanupError}\n`)
   return isPassing && !result.cleanupError ? 0 : 1
 }
+
+// The `--mode update-0251` run: one update, then its report. Returns the exit code.
+export const runUpdateMode = async ({ update = updateOf, out, err }) => reportUpdate(await update(), { out, err })
 
 // One update of a 0.25.1 home: what it shows before the answer (the question, or the lines up to the result when it asks
 // nothing), ms from the start to its first line, and ms from the yes (or the result line) to the board's address.
@@ -208,11 +222,7 @@ export const updateOf = async () => {
     })
     return result
   } finally {
-    const stop = async () => {
-      if (!launcher) return
-      await runProcess(process.execPath, [launcher, '--stop', '--data-dir', dirname(board)], { env: world.env, cwd: world.root })
-    }
-    const cleanupError = await finishWorld({ world, stop })
+    const cleanupError = await cleanupUpdate({ world, launcher, dataDir: dirname(board) })
     if (cleanupError && result) result.cleanupError = cleanupError
     // On a failed update there is no verdict to carry it: say it here.
     else if (cleanupError) process.stderr.write(`Cleanup failed: ${cleanupError.stack ?? cleanupError}\n`)
@@ -233,8 +243,7 @@ const argument = name => {
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1] && argument('--mode') === 'update-0251') {
-  const result = await updateOf()
-  process.exitCode = reportUpdate(result, { out: text => process.stdout.write(text), err: text => process.stderr.write(text) })
+  process.exitCode = await runUpdateMode({ out: text => process.stdout.write(text), err: text => process.stderr.write(text) })
 } else if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const preset = argument('--preset') ?? 'huge'
   const kind = Object.keys(OUTPUTS).find(name => process.argv.includes(`--${name}`)) ?? 'print'
