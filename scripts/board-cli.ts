@@ -3389,10 +3389,15 @@ const handOffPage = async (from: string, to: string): Promise<boolean> => {
     if (typeof url !== 'string' || !MOVED_LINK.test(url)) return false
     // The old board refused the link (no tab waiting, too late): open a window now. If its answer was lost,
     // the tab might still have the link, so wait for redemption or expiry before falling back.
+    const code = new URL(url).pathname.slice('/open/'.length)
     const published = await post(from, '/api/moved-to', { url }, 1500).catch(() => null)
     await published?.arrayBuffer().catch(() => undefined)
-    if (published !== null && !published.ok) return false
-    const waited = await post(to, '/api/open', { waitHandoff: new URL(url).pathname.slice('/open/'.length) }, 7000)
+    if (published !== null && !published.ok) {
+      // The new board holds the link as a launch under way: let it go, so the window opened next is not refused as a second one.
+      await post(to, '/api/open', { dropHandoff: code }, 1500).then(answer => answer.arrayBuffer()).catch(() => undefined)
+      return false
+    }
+    const waited = await post(to, '/api/open', { waitHandoff: code }, 7000)
     return waited.ok && ((await waited.json()) as { isRedeemed?: unknown }).isRedeemed === true
   } catch { return false }
 }

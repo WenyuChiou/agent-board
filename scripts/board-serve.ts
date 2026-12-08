@@ -185,6 +185,9 @@ const OPEN_REDEEM_MS = 5000
 // A launcher that said yes or could not tell (#2141): until its window loads its link, or this long
 // after, the launch is under way and a command that asks starts no second window.
 const OPENING_MS = 30_000
+// After an update moves the board (#2146), how long its open tabs wait for the new board's link: one deadline, for
+// the wait and for the link alike. It covers the new board's start (10 s in board-cli.ts) and its handoff.
+const MOVED_GRACE_MS = 15_000
 // How long the pages are handed the mark that brings their window forward (#2141, /api/front).
 const FRONT_MARK_MS = 10_000
 
@@ -853,7 +856,7 @@ export const startServer = (o: ServeOptions): void => {
     if (isMoved) {
       pages.clear()
       for (const one of [...waiters]) one.wake()
-      movedTimer = setTimeout(expireMoved, o.movedGraceMs ?? 5_000)
+      movedTimer = setTimeout(expireMoved, Math.max(0, movedDeadline - performance.now()))
       const released = (): void => {
         movedReleased = true
         closeNonServer()
@@ -1333,6 +1336,17 @@ export const startServer = (o: ServeOptions): void => {
           handoffWaits.delete(body.waitHandoff)
           return json(res, 200, { isRedeemed })
         }
+        // The old board refused the link, so no tab will load it: it goes now, and so does the launch it held, so
+        // the window the board script opens instead is not taken for a second one.
+        if (typeof body.dropHandoff === 'string') {
+          const code = body.dropHandoff
+          if (handoffWaits.has(code)) {
+            redeemWaiters.delete(code)
+            openLinks.delete(code)
+            launching.delete(code)
+          }
+          return json(res, 200, {})
+        }
         if (o.open === undefined && body.handoff !== true) return json(res, 404, {})
         // A launch under way (#2141): a command that asks starts no second window, and hears that a
         // window was started.
@@ -1352,17 +1366,22 @@ export const startServer = (o: ServeOptions): void => {
         const openUrl = `http://127.0.0.1:${port}/open/${openCode}${key === '' ? '' : `#k=${key}`}`
         if (body.handoff === true) {
           const waitMs = o.openRedeemMs ?? OPEN_REDEEM_MS
+          // The old tab is the window this launch brings: until it loads the link or the link goes, a command that
+          // asks starts no second one (#2141).
+          launching.set(openCode, Infinity)
           handoffWaits.set(openCode, new Promise<boolean>(done => {
             const timer = setTimeout(() => {
               handoffWaits.delete(openCode)
               redeemWaiters.delete(openCode)
               openLinks.delete(openCode)
+              launching.delete(openCode)
               if (pairKeys.get(key)?.secret) turnApprovalsOff()
               pairKeys.delete(key)
               done(false)
             }, waitMs).unref()
             redeemWaiters.set(openCode, () => {
               redeemWaiters.delete(openCode)
+              launching.delete(openCode)
               clearTimeout(timer)
               // A fast tab can redeem before the launcher asks for the outcome.
               setTimeout(() => { handoffWaits.delete(openCode) }, waitMs).unref()
@@ -1676,7 +1695,7 @@ export const startServer = (o: ServeOptions): void => {
       if (isBusySending()) return json(res, 409, { note: o.s.serveCloseBusy })
       if (body.moved === true) {
         const now = Date.now()
-        movedDeadline = performance.now() + 15_000
+        movedDeadline = performance.now() + (o.movedGraceMs ?? MOVED_GRACE_MS)
         touchWaiting(now)
         for (const [id, one] of pages) if (now - one.at < PAGE_STALE_MS) movedWaiting.add(id)
         json(res, 200, { waiting: movedWaiting.size })
@@ -1688,6 +1707,8 @@ export const startServer = (o: ServeOptions): void => {
       }
       return
     }
+    // A link for a board that is not moving: no tab waits for one.
+    if (url.pathname === '/api/moved-to') return json(res, 409, {})
     return json(res, 404, {})
   }
 
