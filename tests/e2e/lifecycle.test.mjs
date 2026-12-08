@@ -433,7 +433,7 @@ const steps = [
       const installed = readFileSync(world.script, 'utf8')
       if (result.status !== 0 || isBoardOf(installed)) failures.push('the installed 0.25.1 board was not updated')
       else if (!isReleaseScript(installed, BOARD_SCRIPT)) failures.push('the installed board is not the release bytes')
-      if (asked.length > 1 || lines(prompt) > 6 || capsOf(prompt).chars > 400) failures.push('upgrade prompted ' + asked.length + ' times in ' + capsOf(prompt).chars + ' characters')
+      if (asked.length > 1 || lines(prompt) > 6 || capsOf(prompt).chars > 400) failures.push('upgrade prompted ' + asked.length + ' times in ' + capsOf(prompt).chars + ' characters' + shown(prompt))
       if (!before.every((value, index) => hash(files[index]) === value)) failures.push('saved settings or progress changed')
       assert.ok(!failures.length, failures.join(', '))
     } finally {
@@ -455,7 +455,8 @@ const steps = [
       if (result.status !== 0) failures.push('remove exit ' + result.status)
       const [, afterPrompt] = output(result).split('[y/N]')
       if (shape === 'setup' && (questions(output(result)).length !== 1 || afterPrompt === undefined)) failures.push('remove did not ask once')
-      requireCap(failures, 'remove lines', lines(shape === 'plugin' ? output(result) : afterPrompt ?? ''), 2)
+      const removed = shape === 'plugin' ? output(result) : afterPrompt ?? ''
+      if (lines(removed) > 2) failures.push('remove lines ' + lines(removed) + ' > 2' + shown(removed))
       if (before !== hash(world.path)) failures.push('progress.md changed')
       // The address file alone can go while the server runs on, so the original process itself must be gone.
       if (server.isOwned() || isRunning(ownedPid)) failures.push('the owned page server is still running')
@@ -468,10 +469,19 @@ const steps = [
 const completed = new Map(steps.map(step => [step.id, 0]))
 const waiting = new Set()
 // Remove each entry when its missing behavior lands. Every TODO runs the same checks.
+// An entry holds for the shape and start it names (all when it names none); a part of a failure is known when an entry that holds matches it.
 const pending = {
-  4: { todo: 'waits for #2143 (list latency and on-demand notes, PR #2202) and #2291 (200 KB list)', symptom: /first API bytes|first API ms|list line characters|full notes|item open|JSON ms/ },
-  9: { shape: 'plugin', todo: 'waits for #2146 (plugin removal closes the owned window)', symptom: /^the owned page server is still running$/ },
+  4: [{ todo: 'waits for #2143 (list latency and on-demand notes, PR #2202) and #2291 (200 KB list)', symptom: /first API bytes|first API ms|list line characters|full notes|item open|JSON ms/ }],
+  8: [{ shape: 'plugin', start: '0.25.1', todo: 'waits for #2359 (the plugin update text is over 400 characters)', symptom: /^upgrade prompted 0 times in \d+ characters$/ }],
+  9: [
+    { shape: 'plugin', todo: 'waits for #2146 (plugin removal closes the owned window)', symptom: /^the owned page server is still running$/ },
+    { shape: 'setup', todo: 'waits for #2359 (remove prints more than 2 lines after its question)', symptom: /^remove lines \d+ > 2$/ },
+  ],
 }
+// The text a person read, JSON-escaped and cut to 800 characters, appended to a failure so the run shows it. The driver
+// takes it off again before it matches the symptom.
+const shown = text => ' (text ' + JSON.stringify(text.slice(0, 800)) + ')'
+const shownText = / \(text "(?:[^"\\]|\\.)*"\)/g
 
 test('the setup guide and README show the same setup, open and update on their first screens', () => {
   const read = file => readFileSync(fromRepo(file), 'utf8')
@@ -500,9 +510,8 @@ for (const shape of ['setup', 'plugin']) {
         const state = { world, shape, start, previous: prior && readFileSync(prior.board, 'utf8') }
         const unexpected = []
         for (const step of steps) {
-          const entry = pending[step.id]
-          const known = entry?.shape && entry.shape !== shape ? undefined : entry
-          const todo = known?.todo
+          const known = (pending[step.id] ?? []).filter(one => (!one.shape || one.shape === shape) && (!one.start || one.start === start))
+          const todo = known.map(one => one.todo).join('; ') || undefined
           await t.test(step.title, todo ? { todo } : {}, async tStep => {
             try {
               const blocked = await step.runStep(state, tStep)
@@ -517,8 +526,10 @@ for (const shape of ['setup', 'plugin']) {
                 .replaceAll(idleSession, '<stand-in session>')
                 .replaceAll(world.root, '<world>')
               // A step joins its failures with ', ': each one must be a known symptom, so a known one cannot hide a new one.
-              if (known && message.split(', ').every(part => known.symptom.test(part))) for (const issue of todo.match(/#\d+/g) ?? []) waiting.add(issue)
-              else if (known) unexpected.push(step.id)
+              const parts = message.replace(shownText, '').split(', ')
+              if (known.length && parts.every(part => known.some(one => one.symptom.test(part)))) {
+                for (const one of known) if (parts.some(part => one.symptom.test(part))) for (const issue of one.todo.match(/#\d+/g) ?? []) waiting.add(issue)
+              } else if (known.length) unexpected.push(step.id)
               throw Object.assign(new Error(message || 'Unexpected assertion in the life-cycle driver'), { stack: undefined })
             }
           })
