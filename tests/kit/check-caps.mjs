@@ -176,57 +176,66 @@ export const reportUpdate = (result, { out, err }) => {
 export const runUpdateMode = async ({ update = updateOf, out, err }) => reportUpdate(await update(), { out, err })
 
 // One update of a 0.25.1 home: what it shows before the answer (the question, or the lines up to the result when it asks
-// nothing), ms from the start to its first line, and ms from the yes (or the result line) to the board's address.
-export const updateOf = async () => {
-  const { home0251 } = await import('./home-0251.mjs')
-  const { world, board } = await home0251()
-  let launcher, result
+// nothing), ms from the start to its first line, and ms from the yes (or the result line) to the board's address. `home`,
+// `launch` and `cleanup` are stand-ins in the tests; `launch` sets `at.launcher` once the launcher it starts exists, so the
+// cleanup stops that launcher's board even when the run fails after that (#2246).
+export const updateOf = async ({ home = homeOf0251, launch = launchUpdate, cleanup = cleanupUpdate } = {}) => {
+  const { world, board } = await home()
+  const at = {}
+  let result
   try {
-    // The launcher reads a terminal only through isTTY; setup through its own test seam, which the world's test pid opens.
-    const terminal = join(world.root, 'terminal.cjs')
-    writeFileSync(terminal, `if (/[\\\\/]bin[\\\\/]agent-board\\.mjs$/.test(process.argv[1] || '')) { process.stdin.isTTY = true; process.stdout.isTTY = true }\n`)
-    const env = { ...world.env, NODE_OPTIONS: `--require ${JSON.stringify(terminal)}`, AGENT_BOARD_SETUP_TTY: '1' }
-    // This tree as the next release: a package still numbered 0.25.1 would take the 0.25.1 board for its own build.
-    const pkg = join(world.root, 'next-package')
-    for (const part of ['bin', 'scripts', 'hooks']) cpSync(join(repoRoot, part), join(pkg, part), { recursive: true })
-    const manifest = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8'))
-    if (manifest.version === '0.25.1') manifest.version = '0.25.2'
-    writeFileSync(join(pkg, 'package.json'), `${JSON.stringify(manifest, null, 2)}\n`)
-    launcher = join(pkg, 'bin', 'agent-board.mjs')
-    result = await new Promise((done, failed) => {
-      const began = performance.now()
-      const child = spawn(process.execPath, [launcher, '--data-dir', dirname(board), '--serve', '--no-open'], { env, cwd: world.root, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
-      let out = '', errors = '', firstMs, answeredAt, openMs, shown
-      const timer = setTimeout(() => child.kill(), 120_000)
-      child.stdout.setEncoding('utf8').on('data', chunk => {
-        firstMs ??= performance.now() - began
-        out += chunk
-        if (shown === undefined && out.includes('[y/N]')) {
-          shown = out.slice(0, out.indexOf('[y/N]') + 5)
-          answeredAt = performance.now()
-          child.stdin.end('y\n')
-        }
-        if (shown === undefined && /\n(Agent Board .*\n)/.test(out)) {
-          shown = out.slice(0, out.search(/\nAgent Board /) + 1) + /\n(Agent Board .*)\n/.exec(out)[1]
-          answeredAt = performance.now()
-          child.stdin.end()
-        }
-        if (answeredAt !== undefined && openMs === undefined && /http:\/\/127\.0\.0\.1:\d+/.test(out.slice(out.indexOf(shown) + shown.length))) openMs = performance.now() - answeredAt
-      })
-      child.stderr.setEncoding('utf8').on('data', chunk => { errors += chunk })
-      child.once('error', failed)
-      child.once('close', status => {
-        clearTimeout(timer)
-        done({ status, text: shown ?? out, firstMs, openMs, errors, all: out })
-      })
-    })
+    result = await launch({ world, board, at })
     return result
   } finally {
-    const cleanupError = await cleanupUpdate({ world, launcher, dataDir: dirname(board) })
+    const cleanupError = await cleanup({ world, launcher: at.launcher, dataDir: dirname(board) })
     if (cleanupError && result) result.cleanupError = cleanupError
     // On a failed update there is no verdict to carry it: say it here.
     else if (cleanupError) process.stderr.write(`Cleanup failed: ${cleanupError.stack ?? cleanupError}\n`)
   }
+}
+
+const homeOf0251 = async () => (await import('./home-0251.mjs')).home0251()
+
+// Starts this tree's launcher on the 0.25.1 home's board and answers its update question.
+const launchUpdate = async ({ world, board, at }) => {
+  // The launcher reads a terminal only through isTTY; setup through its own test seam, which the world's test pid opens.
+  const terminal = join(world.root, 'terminal.cjs')
+  writeFileSync(terminal, `if (/[\\\\/]bin[\\\\/]agent-board\\.mjs$/.test(process.argv[1] || '')) { process.stdin.isTTY = true; process.stdout.isTTY = true }\n`)
+  const env = { ...world.env, NODE_OPTIONS: `--require ${JSON.stringify(terminal)}`, AGENT_BOARD_SETUP_TTY: '1' }
+  // This tree as the next release: a package still numbered 0.25.1 would take the 0.25.1 board for its own build.
+  const pkg = join(world.root, 'next-package')
+  for (const part of ['bin', 'scripts', 'hooks']) cpSync(join(repoRoot, part), join(pkg, part), { recursive: true })
+  const manifest = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8'))
+  if (manifest.version === '0.25.1') manifest.version = '0.25.2'
+  writeFileSync(join(pkg, 'package.json'), `${JSON.stringify(manifest, null, 2)}\n`)
+  const launcher = at.launcher = join(pkg, 'bin', 'agent-board.mjs')
+  return await new Promise((done, failed) => {
+    const began = performance.now()
+    const child = spawn(process.execPath, [launcher, '--data-dir', dirname(board), '--serve', '--no-open'], { env, cwd: world.root, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+    let out = '', errors = '', firstMs, answeredAt, openMs, shown
+    const timer = setTimeout(() => child.kill(), 120_000)
+    child.stdout.setEncoding('utf8').on('data', chunk => {
+      firstMs ??= performance.now() - began
+      out += chunk
+      if (shown === undefined && out.includes('[y/N]')) {
+        shown = out.slice(0, out.indexOf('[y/N]') + 5)
+        answeredAt = performance.now()
+        child.stdin.end('y\n')
+      }
+      if (shown === undefined && /\n(Agent Board .*\n)/.test(out)) {
+        shown = out.slice(0, out.search(/\nAgent Board /) + 1) + /\n(Agent Board .*)\n/.exec(out)[1]
+        answeredAt = performance.now()
+        child.stdin.end()
+      }
+      if (answeredAt !== undefined && openMs === undefined && /http:\/\/127\.0\.0\.1:\d+/.test(out.slice(out.indexOf(shown) + shown.length))) openMs = performance.now() - answeredAt
+    })
+    child.stderr.setEncoding('utf8').on('data', chunk => { errors += chunk })
+    child.once('error', failed)
+    child.once('close', status => {
+      clearTimeout(timer)
+      done({ status, text: shown ?? out, firstMs, openMs, errors, all: out })
+    })
+  })
 }
 
 export const updateVerdict = ({ status, text, firstMs, openMs }) => {

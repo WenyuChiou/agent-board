@@ -11,7 +11,7 @@ import { EN } from '../hooks/strings-en.ts'
 import { KIT_BASELINE_REF, KIT_OWNER_HUGE, KIT_TOLERANCE } from './e2e/lib/budget.mjs'
 import { run, serve } from './e2e/lib/surfaces.mjs'
 import { makeWorld } from './e2e/lib/world.mjs'
-import { cleanupUpdate, finishWorld, reportUpdate, runUpdateMode, verdictOf } from './kit/check-caps.mjs'
+import { cleanupUpdate, finishWorld, reportUpdate, runUpdateMode, updateOf, verdictOf } from './kit/check-caps.mjs'
 import { heavyProgress } from './kit/heavy-progress.mjs'
 import { home0251, isBoardOf } from './kit/home-0251.mjs'
 import { standIn } from './kit/open-count.mjs'
@@ -101,6 +101,25 @@ describe('life-cycle kit', { concurrency: true }, () => {
     const failed = await cleanupUpdate({ world, launcher: 'launcher.mjs', dataDir: 'data', run: run(1) })
     assert.match(String(failed?.message), /--stop exited 1: no board answered/)
     assert.deepEqual(calls.map(([kind]) => kind), ['run', 'close'], 'a failed stop still closes the world')
+  })
+
+  test('an update cleans up after its launch in the same world and data folder, even when the launch fails, and the command runs through the run mode (#2246)', async () => {
+    const calls = []
+    const world = { root: 'world-root' }
+    const home = async () => ({ world, board: 'data/board.json' })
+    const cleanup = async ({ world: cleaned, launcher, dataDir }) => { calls.push(['cleanup', cleaned, launcher, dataDir]) }
+    const passing = { status: 0, text: 'Agent Board 0.25.2' }
+    const started = async ({ at }) => { at.launcher = 'launcher.mjs'; calls.push(['launch']); return passing }
+    assert.equal(await updateOf({ home, launch: started, cleanup }), passing)
+    assert.deepEqual(calls, [['launch'], ['cleanup', world, 'launcher.mjs', 'data']])
+    calls.length = 0
+    await assert.rejects(updateOf({ home, launch: async ({ at }) => { at.launcher = 'launcher.mjs'; throw new Error('no board') }, cleanup }), /no board/)
+    assert.deepEqual(calls, [['cleanup', world, 'launcher.mjs', 'data']], 'a failed launch is still cleaned up')
+    const busy = new Error('EBUSY')
+    assert.equal((await updateOf({ home, launch: async () => ({ ...passing }), cleanup: async () => busy })).cleanupError, busy)
+    // The command line: `--mode update-0251` sets the exit code from the run mode, nothing else.
+    const source = readFileSync(new URL('./kit/check-caps.mjs', import.meta.url), 'utf8')
+    assert.ok(source.includes("argument('--mode') === 'update-0251') {\n  process.exitCode = await runUpdateMode({ out: "), '--mode update-0251 runs through runUpdateMode')
   })
 
   test('the stand-in browser counts launches and windows', async () => {
