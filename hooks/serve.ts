@@ -5,7 +5,7 @@ import { clipLine, LABEL_ROOM, LINE_ROOM } from './clip'
 import { groupBoard } from './grouping'
 import { NEEDS_SHOWN } from './question-aging'
 import type { Bucket, Card, GroupedQuestion, GroupedTask, Quiet, RepoOf } from './grouping'
-import { AGENT_ALIASES, agentFade, agentMarkCss, agentRowCss, boardIcon, boardLogo, faviconLink, ICON_CSS, LOGO_CSS, LOGO_STATES, filterStore, GITHUB_PATH, htmlLang, motionCss, pageBaseCss, pageTokens, POWER_PATH, sheetCss, themeHead } from './page-look'
+import { AGENT_ALIASES, agentFade, agentMarkCss, agentRowCss, boardIcon, boardLogo, faviconLink, ICON_CSS, LOGO_CSS, LOGO_STATES, filterStore, GITHUB_PATH, htmlLang, motionCss, pageBaseCss, pageTokens, POWER_PATH, sheetCss, statusMark, statusMarkCss, themeHead } from './page-look'
 import { settingsCss, settingsPanel, settingsScript, settingsToggle } from './page-settings'
 import { dockScript } from './board-dock'
 import type { SettingsLang } from './board-settings'
@@ -1219,7 +1219,7 @@ const PAGE_WORDS = [
   'awayForMinutes', 'awayForHours', 'awayAskedNamedOne', 'awayAskedNamed', 'awayAskedGenericOne', 'awayAskedGenericOneAgent', 'awayAskedGeneric',
   'awayFinished', 'awayFinishedOne', 'awayOfflineNamed', 'awayOffline', 'awayOfflineOne', 'awayUnreadableNamed', 'awayUnreadable', 'awayUnreadableOne', 'awayDismiss',
   'pgDoneSteps', 'pgDoneStepsOne', 'pgMoreSteps', 'pgMoreStepsOne', 'pgVersion', 'pgVersions', 'pgUnreadable', 'pgHowFix', 'pgFixAdvice',
-  'groupOlderCount', 'groupMore', 'pgOverflow', 'pgStartSession', 'pgViewAll', 'pgViewWorking',
+  'groupOlderCount', 'groupMore', 'pgOverflow', 'pgStartSession', 'pgViewAll', 'pgViewWorking', 'markNeeds', 'markWorking', 'markNew', 'markFailed',
   'approvalHead', 'approvalAllow', 'approvalDeny', 'approvalDenyWhy', 'approvalReasonPlaceholder', 'approvalSendDeny', 'approvalSubagent', 'settingsApprovals', 'approvalSwitchFailed',
   'pgReady', 'pgUnreadableReply', 'pgUnknownAge', 'pgCopyChoice', 'pgSendChoice', 'pgPasteIn', 'pgSentTo', 'pgCopyAgain', 'pgCancel',
   'showAllQuestions', 'pgCopyFailed', 'pgOffline', 'pgNotSeen', 'pgNoOthers', 'pgNoOthersFor', 'clearFilters', 'pgStateOpen', 'pgWorkingHint', 'pgPasteLater', 'serveRetry', 'serveCopyMessage', 'serveSendBusy', 'pgNoQuestions', 'pgNoQuestionsElsewhere', 'pgOthers', 'pgStopped', 'pgDoneWeek', 'pgChipEmpty', 'pgStartIn', 'pgStartAny', 'pgConnect', 'pgConnected', 'pgTipNeeds', 'pgTipNeedsOne', 'pgTipWorking', 'pgTipOpen', 'pgTipOpenOne', 'pgTipCantRead', 'pgSideFold', 'pgSideOpen', 'sideClose', 'pgDetailRail',
@@ -1397,9 +1397,7 @@ textarea:focus{border-color:var(--ink);outline:2px solid var(--ink);outline-offs
 .row-btn:focus-visible{outline-offset:-2px}
 div.row-btn{cursor:default}
 .rows>li+li>.fx>.fx-in{border-top:1px solid var(--line)}
-.row-btn{width:100%;display:grid;grid-template-columns:8px 24px minmax(0,1fr) auto 16px;gap:var(--s2);align-items:center;text-align:left;border:0;background:transparent;padding:var(--s1) var(--s2);min-height:var(--hit);cursor:pointer;border-radius:var(--radius-s);color:inherit;transition:background-color var(--dur-fast) var(--ease-out)}
-.row-btn::before{content:"";width:7px;height:7px;border-radius:var(--radius-round);background:var(--muted)}
-.row[data-dot="run"] .row-btn::before{background:var(--alive)}
+.row-btn{width:100%;display:grid;grid-template-columns:12px 24px minmax(0,1fr) auto 16px;gap:var(--s2);align-items:center;text-align:left;border:0;background:transparent;padding:var(--s1) var(--s2);min-height:var(--hit);cursor:pointer;border-radius:var(--radius-s);color:inherit;transition:background-color var(--dur-fast) var(--ease-out)}
 .row.open .row-btn{background:var(--current);border-radius:var(--radius-s) var(--radius-s) 0 0}
 .r-text{min-width:0}
 .r-in{min-width:0;display:flex;flex-direction:column;gap:var(--s1)}
@@ -1524,9 +1522,9 @@ ${ICON_CSS}
 .s-item[aria-pressed="true"]{background:var(--current);font-weight:600}
 .s-item>svg.i{width:18px;height:18px;margin-inline:var(--s1)}
 .s-item .ag{position:relative;width:24px;height:24px;border-radius:var(--radius-s);flex:none}
-.v-needs>svg.i{color:var(--muted)}.v-working>svg.i{color:var(--alive)}
-.v-needs .inbox-dot{fill:var(--waiting);stroke:var(--ground)}
-.inbox-dot[data-waiting="false"]{display:none}
+
+.s-item>.stmk{width:18px;height:18px;margin-inline:var(--s1)}
+.s-item>.stmk[data-mark][data-on]{-webkit-mask-size:14px;mask-size:14px}
 .list-more{margin:var(--s1) var(--s2);align-self:start}
 .s-project::before{content:"";flex:none;width:18px;height:18px;margin-inline:var(--s1);background:var(--muted);-webkit-mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.6' stroke-linejoin='round'%3E%3Cpath d='M2 4.5h4l1.5 1.5H14v6.5H2z'/%3E%3C/svg%3E") center/contain no-repeat;mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.6' stroke-linejoin='round'%3E%3Cpath d='M2 4.5h4l1.5 1.5H14v6.5H2z'/%3E%3C/svg%3E") center/contain no-repeat}
 .s-txt{flex:1 1 auto;min-width:0;overflow-wrap:anywhere}
@@ -1613,7 +1611,7 @@ button.f-chip[aria-expanded="true"]::after{transform:translateY(2px) rotate(-135
 
 @media (max-width:639px){
   .view-tabs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--s1)}
-  .view-tabs .s-item{justify-content:center;min-height:44px}
+  .view-tabs .s-item{justify-content:center;gap:var(--s2);min-height:44px}
   .view-tabs .s-item[aria-selected="true"]{background:var(--current);color:var(--ink)}
   .shell[data-empty="1"] .view-tabs{display:none}
   body:has(.shell[data-sheet="1"]){overflow:hidden}
@@ -1639,7 +1637,7 @@ button.f-chip[aria-expanded="true"]::after{transform:translateY(2px) rotate(-135
   .shell[data-rail="1"] .s-group{align-items:center;width:100%}
   .shell[data-rail="1"] :is(.s-views,.s-views+.s-group){border-top:1px solid var(--line);padding-top:var(--s3)}
   .shell[data-rail="1"] .s-item{width:44px;height:44px;min-height:44px;padding:0;justify-content:center}
-  .shell[data-rail="1"] .s-item>svg.i{margin:0}
+  .shell[data-rail="1"] .s-item>:is(svg.i,.stmk){margin:0}
   .shell[data-rail="1"] .s-txt{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
   .shell[data-rail="1"] .s-agent .surf-wrap{display:none}
   .shell[data-rail="1"] .s-n:not(.hot){display:none}
@@ -1745,18 +1743,19 @@ button.f-chip[aria-expanded="true"]::after{transform:translateY(2px) rotate(-135
 ${motionCss}
 `
 
-const VIEW_ICONS = {
-  all: '<rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="9" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="2.5" y="9" width="4.5" height="4.5" rx="1"/><rect x="9" y="9" width="4.5" height="4.5" rx="1"/>',
-  needs: '<path d="M2 8 4.5 3.5h7L14 8v5H2zM2 8h3.5l1 2h3l1-2H14"/><circle class="inbox-dot" id="needs-dot" cx="13" cy="3" r="2.5" data-waiting="false"/>',
-  working: '<path d="M5 3.5v9l7-4.5z" fill="currentColor" stroke="none"/>',
-} as const
+const ALL_ICON = '<svg class="i" viewBox="0 0 16 16" aria-hidden="true"><rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="9" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="2.5" y="9" width="4.5" height="4.5" rx="1"/><rect x="9" y="9" width="4.5" height="4.5" rx="1"/></svg>'
+type ViewId = 'needs' | 'working' | 'all'
+// Needs you and In progress lead with their status mark (#2270); All keeps its grid icon.
+const viewMark = (s: Strings, id: ViewId, where: 'side' | 'tab'): string =>
+  id === 'all' ? (where === 'side' ? ALL_ICON : '') : statusMark(id, `${where}-mark-${id}`, esc(id === 'needs' ? s.markNeeds : s.markWorking))
 
 // One view in the sidebar: pressing it selects the matching view. It works without the server.
-const sideView = (id: keyof typeof VIEW_ICONS, label: string, hasCount: boolean): string =>
-  `<button type="button" class="s-item v-${id}" id="view-${id}" data-view="${id}" data-local data-nav title="${esc(label)}" aria-pressed="${id === 'needs'}"><svg class="i" viewBox="0 0 16 16" aria-hidden="true">${VIEW_ICONS[id]}</svg><span class="s-txt">${esc(label)}</span>${hasCount ? `<span class="s-n${id === 'needs' ? ' hot' : ''}" id="count-${id}"></span>` : ''}</button>`
+const sideView = (s: Strings, id: ViewId, label: string): string =>
+  `<button type="button" class="s-item v-${id}" id="view-${id}" data-view="${id}" data-local data-nav title="${esc(label)}" aria-pressed="${id === 'needs'}">${viewMark(s, id, 'side')}<span class="s-txt">${esc(label)}</span>${id === 'all' ? '' : `<span class="s-n${id === 'needs' ? ' hot' : ''}" id="count-${id}"></span>`}</button>`
 
-const viewTab = (id: keyof typeof VIEW_ICONS, label: string): string =>
-  `<button type="button" class="s-item" id="tab-${id}" role="tab" aria-controls="board" aria-selected="${id === 'needs'}" tabindex="${id === 'needs' ? 0 : -1}" data-local data-nav>${esc(label)}</button>`
+// One view in the narrow window's tabs: its mark, its label and, above 0, its count.
+const viewTab = (s: Strings, id: ViewId, label: string): string =>
+  `<button type="button" class="s-item" id="tab-${id}" role="tab" aria-controls="board" aria-selected="${id === 'needs'}" tabindex="${id === 'needs' ? 0 : -1}" data-local data-nav>${viewMark(s, id, 'tab')}<span>${esc(label)}</span>${id === 'all' ? '' : `<span class="s-n" id="tab-count-${id}"></span>`}</button>`
 
 // `isLan`: the page a phone opens on the local network, which closes sooner.
 export const servePage = (s: Strings, nonce: string, isLan = false, idleMs = 0, language: SettingsLang = 'auto', isLangOverridden = false, pageSession = ''): string => `<!doctype html>
@@ -1773,6 +1772,7 @@ ${faviconLink}
 ${pageTokens('56px')}
 ${pageBaseCss}
 ${agentMarkCss()}
+${statusMarkCss}
 ${PAGE_CSS}
 ${settingsCss}
 </style>
@@ -1783,7 +1783,7 @@ ${settingsCss}
 <button type="button" class="s-item drawer-close" id="drawer-close" data-local><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg><span class="s-txt">${esc(s.sideClose)}</span></button>
 <div class="s-brand"><span class="b-logo">${boardLogo(esc(s.serveLiveHint))}</span><span class="b-icon">${boardIcon(28, esc(s.serveLiveHint))}</span><button type="button" class="s-toggle" id="side-toggle" data-local aria-expanded="true" aria-label="${esc(s.pgSideFold)}" title="${esc(s.pgSideFold)}"><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M6.5 2.5v11"/></svg></button></div>
 <div class="s-search" id="side-search-wrap"><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 14 14"/></svg><input type="search" id="side-search" autocomplete="off" spellcheck="false" placeholder="${esc(s.pgSearchPlaceholder)}" aria-label="${esc(s.pgSearchLabel)}"><kbd class="s-search-key" aria-hidden="true">/</kbd></div>
-<nav class="s-group s-views" id="side-views" aria-label="${esc(s.pgViews)}">${sideView('needs', s.pgNeeds, true)}${sideView('working', s.pgViewWorking, true)}${sideView('all', s.pgViewAll, false)}</nav>
+<nav class="s-group s-views" id="side-views" aria-label="${esc(s.pgViews)}">${sideView(s, 'needs', s.pgNeeds)}${sideView(s, 'working', s.pgViewWorking)}${sideView(s, 'all', s.pgViewAll)}</nav>
 <div class="s-group s-agents" id="side-agent-group" role="group" aria-labelledby="side-agents-label" hidden><p class="s-label" id="side-agents-label">${esc(s.pgAgents)}</p><div class="s-group" id="side-agents"></div></div>
 <div class="s-group s-projects" id="side-project-group" role="group" aria-labelledby="side-projects-label" hidden><p class="s-label" id="side-projects-label">${esc(s.pgProjects)}</p><div class="s-group" id="side-projects"></div></div>
 <div class="s-foot" id="side-foot"></div>
@@ -1795,7 +1795,7 @@ ${settingsCss}
 <div id="offline" role="status" aria-live="polite"></div>
 <nav class="agents" id="agents" aria-label="${esc(s.pgAgents)}" hidden><div class="col agents-in" id="chips"></div><div class="col agent-note fx gone" id="away-line" role="status" hidden><div class="fx-in" id="away-line-in"></div></div><div class="col agent-note" id="agent-note"></div></nav>
 <main class="col page">
-<div class="view-tabs" role="tablist" aria-label="${esc(s.pgViews)}">${viewTab('needs', s.pgNeeds)}${viewTab('working', s.pgViewWorking)}${viewTab('all', s.pgViewAll)}</div>
+<div class="view-tabs" role="tablist" aria-label="${esc(s.pgViews)}">${viewTab(s, 'needs', s.pgNeeds)}${viewTab(s, 'working', s.pgViewWorking)}${viewTab(s, 'all', s.pgViewAll)}</div>
 <div class="f-row"><div class="f-bar" id="filter-bar" role="region" aria-label="${esc(s.pgFilterBar)}"></div><div class="pulse-bar" id="pulse" role="group" aria-label="${esc(s.pgPulse)}"></div></div>
 <h1 id="view-title" class="view-title">${esc(s.pgNeeds)}</h1>
 <div id="board"></div>
@@ -2723,7 +2723,7 @@ const PAGE_SCRIPT = String.raw`
     }
     return node;
   }
-  var pg = { filter: '', project: '', query: '', filters: { agents: [], projects: [], interfaces: [] }, openMenu: '', view: 'needs', chips: Object.create(null), sideChips: Object.create(null), projectNodes: Object.create(null), openShelf: {}, sentBy: Object.create(null), sentTotal: 0, ids: [], model: null, sources: {}, order: {}, lis: [], groups: [], drafts: {}, shown: {}, nodes: {}, items: {}, mores: [], cardNodes: {}, cardList: null, rowKeys: {}, doneKeys: null };
+  var pg = { filter: '', project: '', query: '', filters: { agents: [], projects: [], interfaces: [] }, openMenu: '', view: 'needs', chips: Object.create(null), sideChips: Object.create(null), projectNodes: Object.create(null), openShelf: {}, sentBy: Object.create(null), sentTotal: 0, ids: [], model: null, sources: {}, order: {}, lis: [], groups: [], drafts: {}, shown: {}, nodes: {}, items: {}, mores: [], cardNodes: {}, cardList: null, rowKeys: {}, doneKeys: null, unseen: Object.create(null) };
   var cardState = {};
   var cardParts = {};
   var cardChoices = Object.create(null);
@@ -3699,9 +3699,12 @@ const PAGE_SCRIPT = String.raw`
     var rightCls = 'r-right' + (dueOf(ref) && source(ref).dueTone === 'alert' ? ' t-alert' : isStaleWorking ? ' t-stale' : '');
     var rightEl = el('span', rightCls, dueOf(ref) || ageOf(ref));
     if (isStaleWorking) rightEl.setAttribute('title', w('pgRowStaleHint'));
-    // The dot is green only for a task the board has heard from lately; every other row's is grey.
-    if (section === 'working' && !isStaleWorking && !isUnsureRow) li.setAttribute('data-dot', 'run');
-    add(head, markOf(ref), add(el('span', 'r-text'), add(el('span', 'r-in'), titleNode, meta)), rightEl, el('span', 'r-chev'));
+    // The row's status mark (#2270): failed or stuck, in progress for a task the board has heard from
+    // lately, new for a Done task that finished while the person was away (only Done rows, as markUnseen repaints
+    // them); an idle or quiet row has none.
+    var markKind = ref.kind === 'stuck' || row.stuck ? 'failed' : section === 'working' && !isStaleWorking && !isUnsureRow ? 'working' : section === 'done' && pg.unseen[ref.key] ? 'fresh' : '';
+    var rowMarkNode = paintRowMark(el('span', 'stmk'), li, markKind);
+    add(head, rowMarkNode, markOf(ref), add(el('span', 'r-text'), add(el('span', 'r-in'), titleNode, meta)), rightEl, el('span', 'r-chev'));
     var block = el('div', 'fx');
     add(block, add(el('div', 'fx-in'), head, isExpandable ? fold : null));
     add(li, block);
@@ -3717,7 +3720,17 @@ const PAGE_SCRIPT = String.raw`
       meta: [railProject, dueOf(ref) || ageOf(ref)].filter(Boolean).join(' · '),
       renderBody: isExpandable ? function () { return inner; } : null,
     };
-    return { li: li, block: block };
+    return { li: li, block: block, mark: rowMarkNode };
+  }
+  var MARK_NAMES = { needs: 'markNeeds', working: 'markWorking', fresh: 'markNew', failed: 'markFailed' };
+  function paintRowMark(mark, li, kind) {
+    li.setAttribute('data-mark', kind);
+    mark.setAttribute('data-mark', kind);
+    mark.setAttribute('data-on', '1');
+    mark.setAttribute('role', 'img');
+    mark.setAttribute('aria-label', kind ? w(MARK_NAMES[kind]) : '');
+    mark.setAttribute('aria-hidden', String(!kind));
+    return mark;
   }
   function setText(node, text) { if (node && node.textContent !== String(text)) node.textContent = String(text); }
   // The pieces of the agent row: one icon button per agent on the board and one for the person's own to-dos.
@@ -3960,7 +3973,20 @@ const PAGE_SCRIPT = String.raw`
     }
     return segs;
   }
+  // The rows that finished while the person was away carry the new mark until the away line goes (#2270).
+  function markUnseen(keys) {
+    pg.unseen = Object.create(null);
+    (keys || []).forEach(function (key) { pg.unseen[key] = true; });
+    pg.lis.forEach(function (one) {
+      if (one.list !== 'done' || !one.li || !one.mark) return;
+      var kind = one.li.getAttribute('data-mark');
+      if (kind === 'failed' || kind === 'working') return;
+      var next = pg.unseen[one.key] ? 'fresh' : '';
+      if (kind !== next) paintRowMark(one.mark, one.li, next);
+    });
+  }
   function clearAwayLine() {
+    markUnseen([]);
     var box = document.getElementById('away-line');
     var inner = document.getElementById('away-line-in');
     if (inner) inner.textContent = '';
@@ -4020,6 +4046,7 @@ const PAGE_SCRIPT = String.raw`
     var hasChange = !!diff && (Object.keys(diff.questions).length > 0 || diff.finished > 0 || (Object.keys(diff.bad).length > 0 && diff.badChanged));
     if (!hasChange) { clearAwayLine(); return; }
     showAway(awayParts(diff, minutes), diff);
+    markUnseen(diff.finishedKeys);
     // New question cards get the arrive glow once.
     if (moving()) diff.newKeys.forEach(function (key) {
       var li = pg.cardNodes[key];
@@ -4404,11 +4431,15 @@ const PAGE_SCRIPT = String.raw`
   // The sidebar's numbers come from the same counts as the headings, so every number on the page agrees.
   function drawSide(count, projects, allProjects) {
     var shown = { needs: count.cards, working: count.working };
-    var dot = document.getElementById('needs-dot');
-    if (dot) dot.setAttribute('data-waiting', String(Boolean(pg.waitingNow || pg.hasEarlierWait)));
+    // Each view's mark is coloured, and named for screen readers, only while it counts something (#2270).
     Object.keys(shown).forEach(function (name) {
-      var node = document.getElementById('count-' + name);
-      if (node) setText(node, shown[name] > 0 ? shown[name] : '');
+      ['count-', 'tab-count-'].forEach(function (prefix) { setText(document.getElementById(prefix + name), shown[name] > 0 ? shown[name] : ''); });
+      ['side-mark-', 'tab-mark-'].forEach(function (prefix) {
+        var mark = document.getElementById(prefix + name);
+        if (!mark) return;
+        mark.setAttribute('data-on', shown[name] > 0 ? '1' : '0');
+        mark.setAttribute('aria-hidden', String(!(shown[name] > 0)));
+      });
     });
     var group = document.getElementById('side-project-group');
     var list = document.getElementById('side-projects');

@@ -30,14 +30,14 @@ test('#1296: the pane counts an answer queued for the next turn as handled and s
   await clock.advance(5100)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
   try {
-    expect(await ui.find({ type: 'Text', text: '● 1' })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: '⚠ 1' })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: `◌ ${EN.boardQueuedCount(1)}` })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: '● 2' })).toBeUndefined()
+    expect(await ui.find({ type: 'Text', text: '⚠ 2' })).toBeUndefined()
 
     // The page's store leaves: every question waits again, at the next inbox look (every 5 s).
     world.files.delete(STORE)
     await clock.advance(5100)
-    expect(await ui.find({ type: 'Text', text: '● 2' })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: '⚠ 2' })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: `◌ ${EN.boardQueuedCount(1)}` })).toBeUndefined()
   } finally { await ui.unmount() }
 })
@@ -49,7 +49,7 @@ test('#1296: a store that is a link or not a plain file is not read, and every q
   await clock.advance(5100)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
   try {
-    expect(await ui.find({ type: 'Text', text: '● 2' })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: '⚠ 2' })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: `◌ ${EN.boardQueuedCount(1)}` })).toBeUndefined()
   } finally { await ui.unmount() }
 })
@@ -64,10 +64,10 @@ test('#1296: a failed read of the store is tried again at the next look, with th
   await clock.advance(5100)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
   try {
-    expect(await ui.find({ type: 'Text', text: '● 2' })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: '⚠ 2' })).toBeDefined()
     world.failedReads = new Set()
     await clock.advance(5100)
-    expect(await ui.find({ type: 'Text', text: '● 1' })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: '⚠ 1' })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: `◌ ${EN.boardQueuedCount(1)}` })).toBeDefined()
   } finally { await ui.unmount() }
 })
