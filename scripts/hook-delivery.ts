@@ -885,22 +885,26 @@ export const commandWords = (line: string): string[] => {
 
 // Whether a command line is a headless agy run (#2322): agy itself (`agy`, `agy.exe`, any folder) with its print flag (`-p`,
 // `--print`, `--prompt`, alone or with `=`) before any `--`. Such a run has no window to type into, and a script may wait on it.
-// A line whose words lost their bounds (`spaced`: ps's line, macOS) may hold a prompt's words as flags. agy takes its prompt
-// only as a flag's value (`-p`, or `-i` / `--prompt-interactive` for a window), so there `-i` / `--prompt-interactive` ends
-// the read, and any other word is a flag or a flag's value, documented or not (`--effort low`, `--project My project`): so
-// `agy --effort low -p hi` reads as a print run and `agy -i Explain the -p option` as a window.
+// A line whose words lost their bounds (`spaced`: ps's line, macOS) may hold a prompt's or a folder's words as flags, so there
+// it reads as a print run only when a print flag comes before any `--` and no `-i` / `--prompt-interactive` does: agy takes its
+// prompt only as a flag's value, so any other word is a flag or a value, documented or not (`--effort low -p hi` is a print run),
+// while a line that holds both (`--add-dir "/tmp/a -p b" -i hi`, or a print prompt that names `-i`) keeps the long hold, as on main.
 export const isAgyPrintRun = (command: string | readonly string[] | { spaced: string } | null | undefined): boolean => {
   const isSpaced = typeof command === 'object' && command !== null && 'spaced' in command
   const words = isSpaced ? command.spaced.trim().split(/\s+/) : typeof command === 'string' ? commandWords(command) : command ?? []
   const program = (words[0] ?? '').split(/[\\/]/).pop()?.toLowerCase()
   if (program !== 'agy' && program !== 'agy.exe') return false
+  let isPrint = false
   for (let at = 1; at < words.length; at += 1) {
     const word = words[at] as string
-    if (word === '--') return false
-    if (/^(?:-p|--print|--prompt)(?:=|$)/.test(word)) return true
+    if (word === '--') break
+    if (/^(?:-p|--print|--prompt)(?:=|$)/.test(word)) {
+      if (!isSpaced) return true
+      isPrint = true
+    }
     if (isSpaced && /^(?:-i|--prompt-interactive)(?:=|$)/.test(word)) return false
   }
-  return false
+  return isPrint
 }
 
 // agy's processes for its long hold (#2045): the one the hook worker names (AGENT_BOARD_HOOK_PARENT) and that one's parent
@@ -992,16 +996,17 @@ const shellRow = (shellPid: number, isCommandRead = false, readBy = Infinity): S
         while (!existsSync(gate) && Date.now() < until) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20)
         left()
       }
-      // And may hold only the command line reads, last, as a slow `ps -o args=` on macOS: one that does not answer reads none.
+      // And may hold only the command line reads, last, as a slow `ps -o args=` on macOS.
       const commandGate = isCommandRead ? process.env.AGENT_BOARD_TEST_COMMAND_GATE : undefined
       if (commandGate) {
         const until = Math.min(Date.now() + 5000, readBy)
         while (!existsSync(commandGate) && Date.now() < until) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20)
       }
-      const isCommandSeen = commandGate === undefined || existsSync(commandGate)
+      // A gate still shut is a read that ran out of time: its own (5 s here), or StopWait's end.
+      if (commandGate && !existsSync(commandGate)) throw new Error('PROCESS_READ_TIMEOUT')
       for (const line of readFileSync(seam, 'utf8').split(/\r?\n/)) {
         const [pid, ppid, started] = line.trim().split(/\s+/).map(Number)
-        const command = isCommandSeen ? /^\s*\S+\s+\S+\s+\S+\s+(.+)$/.exec(line)?.[1] ?? null : null
+        const command = /^\s*\S+\s+\S+\s+\S+\s+(.+)$/.exec(line)?.[1] ?? null
         add(pid, ppid, Number.isFinite(started) ? started : null, command)
       }
     } else if (process.platform === 'win32') {
@@ -1022,8 +1027,8 @@ const shellRow = (shellPid: number, isCommandRead = false, readBy = Infinity): S
       const parent = rows.get(shellPid)?.ppid
       if (parent !== undefined && parent > 1) read(parent)
     }
-    // A command line read that ran out of time reads as none (commandOf), and none reads as a window (isAgyPrintRun): so when
-    // the reads took all the time there was, the row is not given, as for a read that failed, and no hold starts on it.
+    // A command line read that fails or runs out of its own time throws (commandOf); reads that end past StopWait's end give
+    // no row either, as for a read that failed, so no hold starts on a command line that came too late to count.
     if (isCommandRead) left()
   } catch { return null }
   const shell = rows.get(shellPid)
@@ -1033,17 +1038,17 @@ const shellRow = (shellPid: number, isCommandRead = false, readBy = Infinity): S
 }
 
 // A process's command line off Windows: Linux's own words (/proc), else ps's line (macOS), whose words lose their bounds
-// (`spaced`, read only in part by isAgyPrintRun); null when neither can be read.
+// (`spaced`, read only in part by isAgyPrintRun); null when ps gives an empty line, and a throw when ps fails or runs out of time.
 const commandOf = (pid: number, timeout: number): Command => {
   try {
     const words = readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0')
     if (words.at(-1) === '') words.pop()
     if (words.length > 0) return words
   } catch {}
-  try {
-    const line = execFileSync('/bin/ps', ['-o', 'args=', '-p', String(pid)], { encoding: 'utf8', timeout, stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, LC_ALL: 'C' } }).trim()
-    return line === '' ? null : { spaced: line }
-  } catch { return null }
+  // A ps read that fails or runs out of its time (its own, before StopWait's end) throws, so shellRow gives no row: a command
+  // line it could not read must not read as a window and start the long hold on a headless run.
+  const line = execFileSync('/bin/ps', ['-o', 'args=', '-p', String(pid)], { encoding: 'utf8', timeout, stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, LC_ALL: 'C' } }).trim()
+  return line === '' ? null : { spaced: line }
 }
 
 // Who may take for this Stop, decided before anything touches the mailbox (#1404). Every Grok on a session has the same session
