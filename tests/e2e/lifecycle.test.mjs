@@ -506,7 +506,7 @@ test('the setup guide and README show the same setup, open and update on their f
 
 // The measuring browser starts once before any timed open, so the first world does not pay for the runner's first
 // read of the browser's files; each world's board launch, browser start and first draw are still timed in full.
-before(() => { warmBrowser() })
+before(async () => { await warmBrowser() })
 
 for (const shape of ['setup', 'plugin']) {
   for (const start of ['fresh', '0.25.1']) {

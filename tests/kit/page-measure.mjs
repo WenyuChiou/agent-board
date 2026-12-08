@@ -187,18 +187,28 @@ export class BrowserStartError extends Error {
 
 // Starts the measuring browser once and lets it exit, so its own program files are read from disk before any timed
 // read. A person's browser has started before; a fresh runner's first start of it took 1.6 s where later ones took 0.5 s.
-// The board's own launch stays cold. Returns whether the browser ran and exited on its own.
-export const warmBrowser = ({ executable = browserPath(), limitMs = 60_000 } = {}) => {
+// The board's own launch stays cold. Best effort: it never throws, and a browser that outlives `limitMs` is closed with
+// its whole process tree, like a measuring read's. Resolves whether the browser ran and exited on its own.
+export const warmBrowser = async ({ executable = browserPath(), limitMs = 60_000 } = {}) => {
   if (!executable) return false
   const profile = mkdtempSync(join(tmpdir(), 'agent-board-kit-browser-'))
+  let isClean = false
   try {
     const args = ['--headless=new', `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-gpu', '--dump-dom', 'about:blank']
     if (process.platform === 'linux') args.unshift('--no-sandbox')
-    const ran = spawnSync(executable, args, { stdio: 'ignore', env: browserEnv(profile), timeout: limitMs, windowsHide: true })
-    return !ran.error && ran.status === 0
+    const child = spawn(executable, args, { stdio: 'ignore', env: browserEnv(profile), detached: process.platform !== 'win32', windowsHide: true })
+    const exited = new Promise(done => { child.once('exit', done); child.once('error', done) })
+    const waited = new AbortController()
+    await Promise.race([exited, pause(limitMs, undefined, { signal: waited.signal }).catch(() => {})])
+    waited.abort()
+    isClean = child.exitCode === 0
+    await closeBrowser(child, exited)
+  } catch {
+    isClean = false
   } finally {
-    rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+    try { rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }) } catch {}
   }
+  return isClean
 }
 
 // The cold-open total of a `readInBrowser` read made with `since`: from that moment (before the launch) to the browser's
