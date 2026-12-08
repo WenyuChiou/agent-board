@@ -460,6 +460,8 @@ describe('setup --remove', { concurrency: 4 }, () => {
     const text = after.join(' ')
     assert.ok(text.includes('The direct node command stops working'), result.stdout)
     assert.ok(text.includes(aside) && text.includes(second), result.stdout)
+    // Both facts fit the two lines the life cycle allows after the question (#2359): the aside files are said in the removal line.
+    assert.ok(after.length <= 2, `two lines after the question\n${result.stdout}`)
     assert.ok(!result.stdout.includes('doctor-manual'), 'a hand-named .aside is not named')
     for (const name of [aside, second, manual]) assert.ok(existsSync(join(home, '.agent-board', name)), `${name} stays`)
   }))
