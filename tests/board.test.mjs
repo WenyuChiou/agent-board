@@ -3949,6 +3949,7 @@ const pageDom = async (html, first, { post, confirm, messaging, copyAllowed = fa
   let scheduled, pollMs
   const delays = []
   const timedOut = []
+  const notesTimedOut = []
   // A send to a connected session that gets no answer is tried again every 2 s (#1843); a test fires the next try.
   const retries = []
   const windowEvents = {}
@@ -3982,6 +3983,7 @@ const pageDom = async (html, first, { post, confirm, messaging, copyAllowed = fa
       if (run.name === 'refresh') { scheduled = run; pollMs = delay }
       // A press that gets no answer sets its own timer (#1830); a test fires it by name.
       if (run.name === 'actTimedOut') timedOut.push(run)
+      if (run.name === 'contextTimedOut') notesTimedOut.push(run)
       if (run.name === 'retrySend') retries.push(run)
       return 1
     },
@@ -4046,6 +4048,7 @@ const pageDom = async (html, first, { post, confirm, messaging, copyAllowed = fa
     title: () => document.title,
     delays,
     timePress: () => { timedOut.splice(0).forEach(run => run()) },
+    timeNotes: () => { notesTimedOut.splice(0).forEach(run => run()) },
     retrySend: () => { retries.splice(0).forEach(run => run()) },
     get pollMs() { return pollMs },
     resize: next => { win.innerWidth = next; windowEvents.resize?.() },
@@ -16383,37 +16386,125 @@ test('a search whose notes are refused, or whose connection is lost, says so und
   } finally { await board.close() }
 })
 
-test('notes that changed since the list fill the box that asked, and another item with the old notes asks for its own (#2143)', async () => {
+// A page whose GETs the board answers, each held until the test lets it go when it asks to.
+const heldNotesPage = async source => {
+  const { board, model, html } = await groupedPage(source)
+  const holds = []
+  const boardReads = []
+  const dom = await pageDom(html, model, {
+    post: async request => {
+      const answer = await board.call('GET', request.path)
+      const hold = holds.shift()
+      if (hold) await hold
+      return { ok: answer.status < 400, json: async () => answer.json() }
+    },
+    // Each board read the page asks for is counted; it answers with the board the page first drew.
+    currentModel: () => { boardReads.push(1); return model },
+  })
+  openBoardView(dom, 'all')
+  const boxesOf = line => clipsOf(dom).filter(node => node.childNodes[0].childNodes.some(child => child.className === 'short' && child.textContent === line))
+  const wholeOf = clip => clip.childNodes[0].childNodes.find(child => child.className === 'whole').textContent
+  const asked = prefix => prefix === '/api/board' ? boardReads : dom.requests.filter(request => request.path.startsWith(prefix))
+  const openBox = box => { box.open = true; box.events.toggle() }
+  // A few turns of the event loop, for while a held request keeps dom.settle() waiting.
+  const turns = async () => { for (let n = 0; n < 5; n++) await new Promise(done => setImmediate(done)) }
+  return { board, model, dom, holds, boxesOf, wholeOf, asked, openBox, turns }
+}
+
+test('notes that changed under one item while another with the same notes waits on its request fill neither box with the wrong notes (#2143)', async () => {
   const context = `${'Background for the synthetic twins '.repeat(8).trim()} narwhal-index ${'and more synthetic words '.repeat(4).trim()}`
   const changed = `${'Changed background for the synthetic twin '.repeat(8).trim()} pelican-index`
   const blocks = notes => [
     groupedBlock('47700951', 'codex', 'working', 'clip-repo', 'First twin', [`> Context: ${notes}`, '- [~] Read the synthetic plan']),
     groupedBlock('47700952', 'codex', 'working', 'clip-repo', 'Second twin', [`> Context: ${context}`, '- [~] Read the synthetic plan']),
   ].join('\n')
-  const { board, model, html } = await groupedPage(blocks(context))
+  const { board, model, dom, holds, boxesOf, wholeOf, asked, openBox, turns } = await heldNotesPage(blocks(context))
   try {
     const rows = model.groups.flatMap(group => group.rows).filter(one => one.title.endsWith(' twin'))
     assert.ok(rows.length === 2 && rows.every(one => one.isContextCut && one.contextFp === rows[0].contextFp), JSON.stringify(rows.map(one => one.contextFp)))
-    const dom = await pageDom(html, model, { post: async request => {
-      const answer = await board.call('GET', request.path)
-      return { ok: answer.status < 400, json: async () => answer.json() }
-    } })
-    openBoardView(dom, 'all')
-    const boxes = clipsOf(dom).filter(node => node.childNodes[0].childNodes.some(child => child.className === 'short' && child.textContent === rows[0].contextLine))
+    const boxes = boxesOf(rows[0].contextLine)
     assert.equal(boxes.length, 2)
-    const wholeOf = clip => clip.childNodes[0].childNodes.find(child => child.className === 'whole').textContent
-    // The first twin's notes change before the page hears of it.
-    writeFileSync(board.path, blocks(changed))
-    const first = boxes.find(box => box.getAttribute?.('data-k')?.includes('First twin')) ?? boxes[0]
+    const first = boxes.find(box => String(box.getAttribute?.('data-k') ?? '').includes('First twin')) ?? boxes[0]
     const second = boxes.find(box => box !== first)
-    first.open = true
-    first.events.toggle()
+    // The first twin's notes change before the page hears of it; its request is held while the second box opens.
+    writeFileSync(board.path, blocks(changed))
+    let release
+    holds.push(new Promise(done => { release = done }))
+    const boardsBefore = asked('/api/board').length
+    openBox(first)
+    await turns()
+    openBox(second)
+    await turns()
+    release()
     await dom.settle()
-    second.open = true
-    second.events.toggle()
+    // The second box asked for its own notes and shows them; the first shows no one's notes and the board is asked again.
+    assert.equal(wholeOf(second), context)
+    assert.notEqual(wholeOf(first), context)
+    assert.ok(asked('/api/item').length >= 2)
+    assert.ok(asked('/api/board').length > boardsBefore)
+  } finally { await board.close() }
+})
+
+test('a card opened after its task left, whose key now names a twin, does not show the twin\'s notes (#2143)', async () => {
+  const first = `${'Background for the first synthetic twin '.repeat(8).trim()} walrus-index`
+  const second = `${'Background for the second synthetic twin '.repeat(8).trim()} heron-index`
+  const one = groupedBlock('47700961', 'codex', 'working', 'clip-repo', 'Same title', [`> Context: ${first}`, '- [~] Read the synthetic plan'])
+  const two = groupedBlock('47700962', 'cursor', 'working', 'clip-repo', 'Same title', [`> Context: ${second}`, '- [~] Read the other plan'])
+  const { board, model, dom, boxesOf, wholeOf, asked, openBox } = await heldNotesPage([one, two].join('\n'))
+  try {
+    const rows = model.groups.flatMap(group => group.rows).filter(row => row.title === 'Same title')
+    assert.equal(rows.length, 2)
+    const gone = rows.find(row => row.contextLine.startsWith('Background for the first'))
+    assert.notEqual(gone.key, rows.find(row => row !== gone).key)
+    // The first task leaves the file; its key now names the twin before the page redraws.
+    writeFileSync(board.path, two)
+    const answer = (await board.call('GET', `/api/item?key=${encodeURIComponent(gone.key)}`))
+    assert.ok(answer.status === 404 || answer.json().item.context === second, answer.body.slice(0, 200))
+    const boardsBefore = asked('/api/board').length
+    const [box] = boxesOf(gone.contextLine)
+    openBox(box)
     await dom.settle()
-    assert.deepEqual([wholeOf(first), wholeOf(second)].sort(), [changed, context].sort())
-    assert.equal(dom.requests.filter(request => request.path.startsWith('/api/item')).length, 2)
+    assert.notEqual(wholeOf(box), second)
+    assert.equal(asked('/api/item').length, 1)
+    if (answer.status !== 404) assert.ok(asked('/api/board').length > boardsBefore)
+  } finally { await board.close() }
+})
+
+test('a notes request that does not answer says the notes are loading, then offers a press that asks again (#2143)', async () => {
+  const { board, dom, context, answers, clipOf, wholeOf, items } = await cutNotesPage()
+  try {
+    let release
+    answers.push(new Promise(done => { release = done }))
+    const turns = async () => { for (let n = 0; n < 5; n++) await new Promise(done => setImmediate(done)) }
+    const clip = clipOf()
+    const loadingOf = () => clip.childNodes.find(child => child.className === 'context-loading')
+    const retryOf = () => clip.childNodes.find(child => child.tag === 'button')
+    clip.open = true
+    clip.events.toggle()
+    await turns()
+    assert.equal(loadingOf().hidden, false)
+    assert.equal(retryOf(), undefined)
+    // Reopening the box while the request hangs does not look complete either.
+    clip.open = false
+    clip.events.toggle()
+    clip.open = true
+    clip.events.toggle()
+    await turns()
+    assert.equal(loadingOf().hidden, false)
+    assert.notEqual(wholeOf(clip), context)
+    dom.timeNotes()
+    await turns()
+    assert.equal(loadingOf().hidden, true)
+    assert.equal(retryOf().hidden, false)
+    // The press asks again, and its answer fills the box.
+    release()
+    await dom.settle()
+    retryOf().events.click()
+    await dom.settle()
+    assert.equal(wholeOf(clip), context)
+    assert.equal(loadingOf().hidden, true)
+    assert.equal(retryOf().hidden, true)
+    assert.ok(items().length <= 2, String(items().length))
   } finally { await board.close() }
 })
 

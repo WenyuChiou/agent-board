@@ -1274,7 +1274,7 @@ const PAGE_WORDS = [
   'approvalHead', 'approvalAllow', 'approvalDeny', 'approvalDenyWhy', 'approvalReasonPlaceholder', 'approvalSendDeny', 'approvalSubagent', 'settingsApprovals', 'approvalSwitchFailed',
   'pgReady', 'pgUnreadableReply', 'pgUnknownAge', 'pgCopyChoice', 'pgSendChoice', 'pgPasteIn', 'pgSentTo', 'pgCopyAgain', 'pgCancel',
   'showAllQuestions', 'pgCopyFailed', 'pgOffline', 'pgNotSeen', 'pgNoOthers', 'pgNoOthersFor', 'clearFilters', 'pgStateOpen', 'pgWorkingHint', 'pgPasteLater', 'serveRetry', 'serveCopyMessage', 'serveSendBusy', 'pgNoQuestions', 'pgNoQuestionsElsewhere', 'pgOthers', 'pgStopped', 'pgDoneWeek', 'pgChipEmpty', 'pgStartIn', 'pgStartAny', 'pgConnect', 'pgConnected', 'pgTipNeeds', 'pgTipNeedsOne', 'pgTipWorking', 'pgTipOpen', 'pgTipOpenOne', 'pgTipCantRead', 'pgSideFold', 'pgSideOpen', 'sideClose', 'pgDetailRail',
-  'pgSearchPlaceholder', 'pgSearchLabel', 'pgFilterBar', 'pgFilterAgent', 'pgFilterProject', 'pgFilterInterface', 'pgInterfaceCli', 'pgInterfaceApp', 'pgFilterClear', 'pgSearchEmpty', 'pgSearchNotesFailed', 'groupWaitOthersCount', 'groupMore',
+  'pgSearchPlaceholder', 'pgSearchLabel', 'pgFilterBar', 'pgFilterAgent', 'pgFilterProject', 'pgFilterInterface', 'pgInterfaceCli', 'pgInterfaceApp', 'pgFilterClear', 'pgSearchEmpty', 'pgSearchNotesFailed', 'pgNotesLoading', 'groupWaitOthersCount', 'groupMore',
 ] as const satisfies ReadonlyArray<keyof Strings>
 
 export const pageWords = (s: Strings): Record<string, string> => ({
@@ -1594,6 +1594,8 @@ ${ICON_CSS}
 .shell[data-empty="1"] :is(.s-views,.s-projects,.s-search,.f-bar,.pulse-bar,.hud-filter-btn){display:none}
 .hud-filter-btn{margin-left:auto}
 .hud-filter-btn[data-active="1"],.hud-filter-btn[aria-expanded="true"]{background:var(--current);color:var(--ink)}
+.context-loading{margin:var(--s1) 0 0;color:var(--muted);font-size:var(--text-xs)}
+.context-loading[hidden]{display:none}
 .s-search-retry{align-self:flex-start;padding:0 var(--s2);border:0;background:none;color:var(--muted);font:inherit;font-size:var(--text-xs);text-align:left;text-decoration:underline;cursor:pointer}
 .s-search-retry[hidden]{display:none}
 .s-search{position:relative;display:flex;align-items:center;gap:var(--s2);min-height:var(--hit);padding:0 var(--s2);border:1px solid var(--line-strong);border-radius:var(--radius-m);background:var(--inset)}
@@ -2733,23 +2735,42 @@ const PAGE_SCRIPT = String.raw`
     var kept = item.contextFp ? contexts[item.contextFp] : null;
     return item.context || (kept && kept.text) || item.contextLine || '';
   }
+  // A notes request that has not answered in this long counts as failed, so the open box offers its press again.
+  var CONTEXT_WAIT_MS = 15000;
+  // The answer is the item's notes as the board holds them now, with their fingerprint: a box shows them only when that
+  // fingerprint is its own. Notes kept under a fingerprint are always the notes it names.
   function loadContext(item) {
     var fp = item.contextFp;
     var kept = contexts[fp];
-    if (kept) return kept.pending || Promise.resolve(kept.text);
-    var pending = call('/api/item?key=' + encodeURIComponent(item.key), undefined, undefined, false, true).then(function (data) {
+    if (kept) return kept.pending || Promise.resolve({ text: kept.text, fp: fp, key: item.key });
+    var abort = typeof AbortController === 'function' ? new AbortController() : null;
+    var timer = 0;
+    var asked = call('/api/item?key=' + encodeURIComponent(item.key), undefined, abort ? abort.signal : undefined, false, true).then(function (data) {
       var text = data && data.ok && data.item && typeof data.item.context === 'string' ? data.item.context : '';
       if (!text) throw new Error('no notes');
-      // Notes that changed since the list are this item's now, but not the ones its fingerprint names: they fill this
-      // box and are not kept, so another item with the old notes asks for its own.
-      if (data.item.contextFp !== fp) { if (contexts[fp] && contexts[fp].pending === pending) delete contexts[fp]; return text; }
-      contexts[fp] = { text: text };
-      contextsLoaded += 1;
-      return text;
+      var answered = typeof data.item.contextFp === 'string' ? data.item.contextFp : '';
+      if (answered === fp) {
+        contexts[fp] = { text: text };
+        contextsLoaded += 1;
+      }
+      return { text: text, fp: answered, key: item.key };
     });
+    var waited = new Promise(function (resolve, reject) {
+      timer = setTimeout(function contextTimedOut() {
+        if (abort) abort.abort();
+        reject(new Error('notes took too long'));
+      }, CONTEXT_WAIT_MS);
+    });
+    var pending = Promise.race([asked, waited]);
+    pending.then(function () { clearTimeout(timer); }, function () { clearTimeout(timer); });
+    asked.catch(function () {});
     contexts[fp] = { pending: pending };
-    // A failed request is forgotten, so the next open or search asks again.
-    pending.catch(function () { if (contexts[fp] && contexts[fp].pending === pending) delete contexts[fp]; });
+    // A failed, slow or changed answer is forgotten, so the next open or search asks again.
+    pending.then(function () {
+      if (contexts[fp] && contexts[fp].pending === pending) delete contexts[fp];
+    }, function () {
+      if (contexts[fp] && contexts[fp].pending === pending) delete contexts[fp];
+    });
     return pending;
   }
   function contextBox(item, ref) {
@@ -2757,23 +2778,45 @@ const PAGE_SCRIPT = String.raw`
     var whole = el('span', 'whole', wholeContext(item));
     add(box, add(el('summary'), el('span', 'short', clean(item.contextLine || item.context)), whole));
     if (item.context || !item.isContextCut) return box;
-    // Notes that did not load say so in the open box, with a press that asks again.
+    // While the whole notes are on their way the open box says so; notes that did not come, or came changed, say so
+    // too, with a press that asks again.
+    var loading = el('p', 'context-loading', w('pgNotesLoading'));
+    loading.hidden = true;
+    add(box, loading);
     var retry = null;
-    var load = function () {
+    var failed = function () {
+      loading.hidden = true;
+      if (!retry) {
+        retry = button(w('pressFailed'), function () { load(); }, 'context', false, true);
+        add(box, retry);
+      }
+      retry.hidden = false;
+    };
+    var load = function (isAgain) {
       var kept = contexts[item.contextFp];
       if (box.open !== true) return;
       // Notes another box of the same fingerprint loaded since this one was drawn fill it from the cache.
-      if (kept && kept.text) { setText(whole, kept.text); return; }
+      if (kept && kept.text) { setText(whole, kept.text); loading.hidden = true; if (retry) retry.hidden = true; return; }
       if (retry) retry.hidden = true;
-      loadContext(item).then(function (text) { setText(whole, text); }, function () {
-        if (!retry) {
-          retry = button(w('pressFailed'), load, 'context', false, true);
-          add(box, retry);
+      loading.hidden = false;
+      loadContext(item).then(function (answer) {
+        if (answer.fp !== item.contextFp && answer.key !== item.key && isAgain !== true) {
+          // Another item's request, with the same fingerprint, answered with notes that changed: this box asks for its own.
+          load(true);
+          return;
         }
-        retry.hidden = false;
-      });
+        if (answer.fp !== item.contextFp) {
+          // The notes changed, or the key now names another item: this box was drawn from an older board. It keeps its
+          // line, and the board is asked again so the box comes back with the notes it names.
+          failed();
+          refresh(true);
+          return;
+        }
+        loading.hidden = true;
+        setText(whole, answer.text);
+      }, failed);
     };
-    box.addEventListener('toggle', load);
+    box.addEventListener('toggle', function () { load(); });
     load();
     return box;
   }
