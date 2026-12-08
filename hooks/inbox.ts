@@ -417,8 +417,16 @@ export const keepInboxFailed = (failed: Readonly<Record<string, string>>, max = 
 // so a count line with them must be the whole line the board prints, in one language: its title,
 // each mark with its count and word, the queued count after the waiting one, and nothing else.
 const OLD_COUNTS = /●\s*\d+(?!\d)[^\n▸]*▸\s*\d+(?!\d)[^\n⚑]*⚑\s*\d+(?!\d)[^\n✓]*✓\s*\d+/
-// The color codes `boardText` paints a terminal's board with (hooks/board.ts).
+// The color codes `boardText` paints a terminal's board with (hooks/board.ts). The board indents a
+// line before it paints it, so a line whose indent shows only once its codes are gone is not the
+// board's: it keeps its codes, and so stays outside the board.
 const PAINT = /\u001b\[[0-9;]*m/g
+const unpaint = (line: string): string => {
+  const indent = /^[ \t]*/.exec(line)?.[0] ?? ''
+  const rest = line.slice(indent.length).replace(PAINT, '')
+
+  return /^\s/.test(rest) ? line : indent + rest
+}
 const escapeWords = (words: string): string => words.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 const COUNT_SLOT = 987654321
 const MARK_COUNTS = Object.values(STRINGS).map(s => {
@@ -467,8 +475,8 @@ const isLeadIn = (text: string): boolean => {
 export const isBoardAnswer = (answer: string): boolean => {
   // The line with the board page's address (`--serve`) goes with the board, after it or inside
   // the code block the board is shown in. A board printed for a color terminal is the same board:
-  // its color codes are taken out before its lines are read.
-  const lines = answer.replace(/\r\n/g, '\n').replace(PAINT, '').split('\n').filter(line => !BOARD_LINK.test(line))
+  // its color codes are taken out of each line before it is read.
+  const lines = answer.replace(/\r\n/g, '\n').split('\n').map(unpaint).filter(line => !BOARD_LINK.test(line))
   const at = lines.findIndex(line => line.length <= COUNTS_MAX && isCountLine(line))
   if (at < 0) return false
   let end = at + 1
