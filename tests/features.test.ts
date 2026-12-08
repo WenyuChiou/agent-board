@@ -2815,6 +2815,13 @@ test('a reply that is the printed board and a sentence is a look at the board, a
   // The line the board prints, its queued count included, is still the board.
   expect(isBoardAnswer('Progress  ⚠ 1 waiting  ◌ 2 queued  ◐ 0 in progress  ⚑ 0 due soon  ✓ 3 done today')).toBe(true)
   expect(isBoardAnswer('进度  ⚠ 1 等你  ◌ 2 项排队中  ◐ 0 进行中  ⚑ 0 快到期  ✓ 3 今天完成')).toBe(true)
+  // Extra words in one middle field are a report too, not only after the last count.
+  expect(isBoardAnswer('Progress  ⚠ 1 waiting  ◐ 0 in progress on staging  ⚑ 0 due soon  ✓ 3 done today')).toBe(false)
+  // The count line as printed for a color terminal (FORCE_COLOR or a TTY) is still the board.
+  const painted = boardText(buildView(parseProgress(BOARD_FILE), [], null, Date.parse('2026-10-17T08:45:00Z'), 0, {}, STRINGS.en), [], STRINGS.en, { width: 80, isColor: true }).split('\n')[0] ?? ''
+  expect(painted).toContain('\u001b[')
+  expect(isBoardAnswer(painted)).toBe(true)
+  expect(isBoardTurn(said('how many tasks are open?', painted)!)).toBe(true)
   // Work done in the same turn is told before the board, or at more length after it.
   const report = 'Added the token bucket middleware to every public route, wrote tests for the 429 path and the Retry-After header, and moved the limits into config so staging and production can differ. The per-key limit still needs your call.'
   expect(isBoardTurn(said('add rate limiting, then show me the board', `${report}\n\n\`\`\`\n${board}\`\`\``)!)).toBe(false)
