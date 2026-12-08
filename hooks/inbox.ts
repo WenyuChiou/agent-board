@@ -423,6 +423,10 @@ const OLD_COUNTS = /●\s*\d+(?!\d)[^\n▸]*▸\s*\d+(?!\d)[^\n⚑]*⚑\s*\d+(?!
 // are gone, is the agent's own.
 const PAINT = /\u001b\[[0-9;:]*m/g
 const CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/
+// Text a terminal does not show (zero-width and other default-ignorable characters, and the blank
+// braille cell) is read as gone, as the color codes are: an answer is judged by what the person
+// sees, so nothing unseen can hide a list, a fence or an indent beside the board.
+const UNSEEN = /[\p{Default_Ignorable_Code_Point}\u2800]/gu
 const isOwnCode = (line: string): boolean => {
   const rest = line.slice((/^[ \t]*/.exec(line)?.[0] ?? '').length)
   const plain = rest.replace(PAINT, '')
@@ -477,10 +481,10 @@ const isLeadIn = (text: string): boolean => {
 export const isBoardAnswer = (answer: string): boolean => {
   // The line with the board page's address (`--serve`) goes with the board, after it or inside
   // the code block the board is shown in. A board printed for a color terminal is the same board
-  // once its color codes are gone. A code the board would not print is the agent's own, and that
-  // turn is kept as work: a look taken for work leaves a block the person archives, while work
-  // taken for a look is lost.
-  const raw = answer.replace(/\r\n/g, '\n').split('\n')
+  // once its color codes and unseen text are gone. A code the board would not print is the
+  // agent's own, and that turn is kept as work: a look taken for work leaves a block the person
+  // archives, while work taken for a look is lost.
+  const raw = answer.replace(/\r\n/g, '\n').replace(UNSEEN, '').split('\n')
   if (raw.some(isOwnCode)) return false
   const lines = raw.map(line => line.replace(PAINT, '')).filter(line => !BOARD_LINK.test(line))
   const at = lines.findIndex(line => line.length <= COUNTS_MAX && isCountLine(line))
