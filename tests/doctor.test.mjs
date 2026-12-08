@@ -942,7 +942,8 @@ test('plain doctor counts a recent hook error by agent without its code or times
   const result = f.cli(['doctor'], bin)
   assert.equal(result.status, 1, result.stderr)
   noInternals(result.stdout)
-  assert.match(result.stdout, /codex.*5 times.*20 minutes ago/)
+  assert.match(result.stdout, /Codex could not report to the board 5 times, last 20 minutes ago/)
+  assert.doesNotMatch(result.stdout, /undefined/)
   assert.match(result.stdout, /Next: agent-board setup --agent codex/)
 })
 
