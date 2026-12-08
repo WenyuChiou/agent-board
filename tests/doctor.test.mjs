@@ -1048,22 +1048,29 @@ test('plain doctor gives old hook files setup, a hook that lost nothing no step,
 // unseen. A quoted name the reader would take but no hook logs is named here with its reason, as is a logged code the
 // reader cannot take yet (#2133).
 test('every code a hook writer can log has a kind in doctor\'s table, and every row is still written (#2133)', async () => {
-  const [{ hookCodeKinds, readsHookCode }, { GROK_HOLD_CODES }] = await loadSources('../scripts/doctor.ts', '../hooks/hook-safety.ts')
+  const [{ hookCodeKinds, hookCodePrefixes, readsHookCode }, { GROK_HOLD_CODES }] = await loadSources('../scripts/doctor.ts', '../hooks/hook-safety.ts')
   const notLogged = { HOOK_TIMEOUT: 'an error a hook throws inside itself and logs as REPORTER_TIMEOUT', GROK_SESSION_ID: 'an environment name' }
   const unread = { MAILBOX_FAILED: 'a receiver mailbox write; the reader does not take it yet', HOST_METADATA_FAILED: 'a host lookup; the reader does not take it yet' }
   const root = fileURLToPath(new URL('../', import.meta.url))
-  const writers = ['hooks', 'scripts'].flatMap(dir => readdirSync(join(root, dir), { recursive: true }).map(name => join(dir, String(name))))
+  // A writer logs through a helper or appends its own line to hook-errors.log.
+  const writers = ['hooks', 'scripts'].flatMap(dir => readdirSync(join(root, dir), { recursive: true }).map(name => join(dir, String(name)).split(sep).join('/')))
     .filter(file => /\.(?:ts|mjs)$/.test(file) && !/board-script-\d|doctor\.ts$/.test(file))
-    .map(file => readFileSync(join(root, file), 'utf8')).filter(source => /hookError\(|Write-HookError|log_error /.test(source))
-  assert.ok(writers.length >= 8, `found ${writers.length} hook writers`)
+    .map(file => ({ file, source: readFileSync(join(root, file), 'utf8') })).filter(({ source }) => /hookError\(|Write-HookError|log_error |hook-errors\.log/.test(source))
+  for (const file of ['hooks/hook-safety.ts', 'hooks/hook-reporters.ts', 'scripts/codex-local.ts']) assert.ok(writers.some(writer => writer.file === file), `${file} is not read as a hook writer`)
   const quoted = new Set(GROK_HOLD_CODES)
   const logged = new Set()
-  for (const source of writers) {
+  const prefixes = new Set()
+  for (const { source } of writers) {
     for (const [, code] of source.matchAll(/['"`]([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)['"`]/g)) if (readsHookCode(code)) quoted.add(code)
-    for (const [, code] of source.matchAll(/(?:hookError\(|Write-HookError |log_error |fail\(|\bphase=)['"]?([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)\b/g)) logged.add(code)
+    // Through a helper, a shell phase, or a log line the writer builds itself (`${at} ${agent} CODE`).
+    for (const [, code] of source.matchAll(/(?:hookError\(|Write-HookError |log_error |fail\(|\bphase=|\} )['"]?([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)\b/g)) logged.add(code)
+    // A code put together at run time (`PENDING_DROPPED_${code}`, 'X_' + code) is held to the prefix table.
+    for (const [, prefix] of source.matchAll(/\b([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*_)(?:\$\{|['"`] *\+)/g)) if (readsHookCode(`${prefix}X`)) prefixes.add(prefix)
   }
+  for (const prefix of prefixes) assert.ok(prefix in hookCodePrefixes, `codes starting ${prefix} are logged but have no kind in doctor's prefix table`)
+  for (const prefix of Object.keys(hookCodePrefixes)) assert.ok(prefixes.has(prefix), `${prefix} has a kind in doctor's prefix table but no hook builds it`)
   const written = new Set([...quoted, ...logged].filter(code => !(code in notLogged) && !(code in unread)))
-  for (const code of written) assert.ok(code in hookCodeKinds, `${code} is logged by a hook but has no kind in doctor's table`)
+  for (const code of written) assert.ok(code in hookCodeKinds || Object.keys(hookCodePrefixes).some(prefix => code.startsWith(prefix)), `${code} is logged by a hook but has no kind in doctor's table`)
   for (const code of Object.keys(hookCodeKinds)) assert.ok(written.has(code), `${code} has a kind in doctor's table but no hook writes it`)
   for (const code of logged) assert.ok(readsHookCode(code) || code in unread, `${code} is logged but the reader does not take it`)
   for (const code of Object.keys(notLogged)) assert.ok(quoted.has(code), `${code} is no longer quoted by a hook writer`)
