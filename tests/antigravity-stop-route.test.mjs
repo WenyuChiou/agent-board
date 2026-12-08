@@ -1381,12 +1381,14 @@ test('isAgyPrintRun reads print mode from agy\'s own command line only', () => {
     'agy -i "Explain \\" -p \\" now"', 'agy -i "say ""-p"" twice"', 'agy -i "C:\\dir\\\\" -- -p', 'agy -i a\\\\\\"b" -p"']) {
     assert.equal(delivery.isAgyPrintRun(line), false, line)
   }
-  // ps's line (macOS) has lost its words' bounds: flags are read up to the first word that is not one (a documented value is passed over).
+  // ps's line (macOS) has lost its words' bounds: read up to `-i` / `--prompt-interactive`, whose value is the prompt; any other
+  // word is a flag or a flag's value, documented or not (agy takes no bare prompt).
   for (const [spaced, isPrint] of [['agy -p Blue or green?', true], ['/usr/local/bin/agy --print=hi', true], ['agy --conversation abc -p hi', true],
     ['agy --continue -p hi', true], ['agy --input-format stream-json --output-format stream-json -p=', true],
     ['agy --project example -p Blue or green?', true], ['agy --project=example --conversation=abc -p hi', true],
-    ['agy --prompt-interactive Explain the -p option', false], ['agy -i hi -p', false], ['agy Explain the -p option', false],
-    ['agy --unknown value -p hi', false], ['agy --conversation abc -i hi -p', false], ['bash ./ask.sh -p', false]]) {
+    ['agy --effort low -p Hi', true], ['agy --project My big project -p hi', true], ['agy --unknown value -p hi', true],
+    ['agy --prompt-interactive Explain the -p option', false], ['agy -i hi -p', false], ['agy --effort low -i Explain the -p option', false],
+    ['agy --effort low', false], ['agy --conversation abc -i hi -p', false], ['agy --effort low -- -p', false], ['bash ./ask.sh -p', false]]) {
     assert.equal(delivery.isAgyPrintRun({ spaced }), isPrint, spaced)
   }
   assert.deepEqual(delivery.commandWords('agy -i "Explain \\" -p \\" now"'), ['agy', '-i', 'Explain " -p " now'])
@@ -1495,6 +1497,24 @@ test("agy StopHold reads agy's processes only until StopWait's own end, so a slo
   run.kill()
   assert.equal(res.status, 0, res.stderr)
   assert.ok(existsSync(`${gate}.waiting`), 'the read was waiting on the gate')
+  assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
+  assert.ok(Date.now() - started < 30_000, `ended ${Date.now() - started} ms after the hook started`)
+  assert.ok(srv.pingHolds.every(one => one === undefined), 'no hold started')
+}))
+
+// The rows read in time and only agy's command line read runs out (a slow `ps -o args=`, macOS): a command line that could
+// not be read reads as a window, so a read that took all of StopWait's time must not start the long hold on it.
+test("agy StopHold starts no hold when agy's command line read runs out at StopWait's own end", () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  const srv = await f.startStandInServer(100)
+  // agy's own row has no command line: the one its read would have given, had it answered.
+  const run = await agyRun(f, agyLayouts[0], '')
+  const started = Date.now() - 27_000
+  const gate = join(f.home, 'command-gate-never')
+  const res = await f.spawnAsync('StopHold', {}, { deadlineMs: 60_000, args: ['--hook-started', String(started)], env: { AGENT_BOARD_HOOK_PARENT: String(run.parent), AGENT_BOARD_TEST_COMMAND_GATE: gate } })
+  run.kill()
+  assert.equal(res.status, 0, res.stderr)
   assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
   assert.ok(Date.now() - started < 30_000, `ended ${Date.now() - started} ms after the hook started`)
   assert.ok(srv.pingHolds.every(one => one === undefined), 'no hold started')

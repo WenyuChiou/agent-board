@@ -885,12 +885,10 @@ export const commandWords = (line: string): string[] => {
 
 // Whether a command line is a headless agy run (#2322): agy itself (`agy`, `agy.exe`, any folder) with its print flag (`-p`,
 // `--print`, `--prompt`, alone or with `=`) before any `--`. Such a run has no window to type into, and a script may wait on it.
-// A line whose words lost their bounds (`spaced`: ps's line, macOS) may hold a prompt's words as flags, so there the flags are
-// read only up to the first word that is not one: a flag agy documents as taking a value (AGY_VALUE_FLAGS) passes its value
-// over, and `-i` / `--prompt-interactive`, whose value is the prompt, ends the read. So `agy --conversation abc -p hi` reads as
-// a print run and `agy -i Explain the -p option` as a window; an unknown flag with a value before `-p` reads as a window, as on
-// main.
-const AGY_VALUE_FLAGS = new Set(['--conversation', '--input-format', '--output-format', '--project'])
+// A line whose words lost their bounds (`spaced`: ps's line, macOS) may hold a prompt's words as flags. agy takes its prompt
+// only as a flag's value (`-p`, or `-i` / `--prompt-interactive` for a window), so there `-i` / `--prompt-interactive` ends
+// the read, and any other word is a flag or a flag's value, documented or not (`--effort low`, `--project My project`): so
+// `agy --effort low -p hi` reads as a print run and `agy -i Explain the -p option` as a window.
 export const isAgyPrintRun = (command: string | readonly string[] | { spaced: string } | null | undefined): boolean => {
   const isSpaced = typeof command === 'object' && command !== null && 'spaced' in command
   const words = isSpaced ? command.spaced.trim().split(/\s+/) : typeof command === 'string' ? commandWords(command) : command ?? []
@@ -900,9 +898,7 @@ export const isAgyPrintRun = (command: string | readonly string[] | { spaced: st
     const word = words[at] as string
     if (word === '--') return false
     if (/^(?:-p|--print|--prompt)(?:=|$)/.test(word)) return true
-    if (!isSpaced) continue
-    if (!word.startsWith('-') || /^(?:-i|--prompt-interactive)(?:=|$)/.test(word)) return false
-    if (AGY_VALUE_FLAGS.has(word)) at += 1
+    if (isSpaced && /^(?:-i|--prompt-interactive)(?:=|$)/.test(word)) return false
   }
   return false
 }
@@ -970,7 +966,7 @@ export const cimRows = (out: string): { pid: number; ppid: number; started: numb
 // its parent's (Windows: two CIM rows by pid; elsewhere `ps -p`); null when the shell's row could not be read, and a start of
 // null where one could not. A test process may give a file of `pid ppid startMs` lines instead, so a test pays no system read.
 // `isCommandRead` (#2322) also reads both command lines (null when one cannot be read). Each read waits at most until `readBy`,
-// and none starts after it: the row is then null, as for a read that failed.
+// and none starts after it: the row is then null, as for a read that failed, and so is a command line read that ends after it.
 type Command = string | string[] | { spaced: string } | null
 type ShellRow = { ppid: number; started: number | null; parentStarted: number | null; command: Command; parentCommand: Command }
 const shellRow = (shellPid: number, isCommandRead = false, readBy = Infinity): ShellRow | null => {
@@ -996,9 +992,16 @@ const shellRow = (shellPid: number, isCommandRead = false, readBy = Infinity): S
         while (!existsSync(gate) && Date.now() < until) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20)
         left()
       }
+      // And may hold only the command line reads, last, as a slow `ps -o args=` on macOS: one that does not answer reads none.
+      const commandGate = isCommandRead ? process.env.AGENT_BOARD_TEST_COMMAND_GATE : undefined
+      if (commandGate) {
+        const until = Math.min(Date.now() + 5000, readBy)
+        while (!existsSync(commandGate) && Date.now() < until) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20)
+      }
+      const isCommandSeen = commandGate === undefined || existsSync(commandGate)
       for (const line of readFileSync(seam, 'utf8').split(/\r?\n/)) {
         const [pid, ppid, started] = line.trim().split(/\s+/).map(Number)
-        const command = /^\s*\S+\s+\S+\s+\S+\s+(.+)$/.exec(line)?.[1] ?? null
+        const command = isCommandSeen ? /^\s*\S+\s+\S+\s+\S+\s+(.+)$/.exec(line)?.[1] ?? null : null
         add(pid, ppid, Number.isFinite(started) ? started : null, command)
       }
     } else if (process.platform === 'win32') {
@@ -1019,6 +1022,9 @@ const shellRow = (shellPid: number, isCommandRead = false, readBy = Infinity): S
       const parent = rows.get(shellPid)?.ppid
       if (parent !== undefined && parent > 1) read(parent)
     }
+    // A command line read that ran out of time reads as none (commandOf), and none reads as a window (isAgyPrintRun): so when
+    // the reads took all the time there was, the row is not given, as for a read that failed, and no hold starts on it.
+    if (isCommandRead) left()
   } catch { return null }
   const shell = rows.get(shellPid)
   if (shell === undefined) return null
