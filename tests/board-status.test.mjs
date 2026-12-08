@@ -292,8 +292,8 @@ test('the status line counts a turn waiting in the inbox, like the page and the 
   // Terminal board surface, from the same root and the same turns.
   const terminalText = boardText(view, turns, s, { width: 100, isColor: false })
   const countLine = terminalText.split('\n')[0]
-  assert.ok(countLine.includes('● 3 waiting'), `terminal waiting count line: ${countLine}`)
-  assert.ok(countLine.includes('▸ 3 in progress'), `terminal active count line: ${countLine}`)
+  assert.ok(countLine.includes('⚠ 3 waiting'), `terminal waiting count line: ${countLine}`)
+  assert.ok(countLine.includes('◐ 3 in progress'), `terminal active count line: ${countLine}`)
 })
 
 test('one count across all three surfaces: page, terminal board and --status match exactly (#832)', async () => {
@@ -327,8 +327,8 @@ test('one count across all three surfaces: page, terminal board and --status mat
   // 3. Status surface (already verified 1 need you · 3 working)
   assert.equal(pageNeeds, 1, 'page needs count matches')
   assert.equal(pageWorking, 3, 'page working count matches')
-  assert.ok(countLine.includes('● 1 waiting'), `terminal waiting count line: ${countLine}`)
-  assert.ok(countLine.includes('▸ 3 in progress'), `terminal active count line: ${countLine}`)
+  assert.ok(countLine.includes('⚠ 1 waiting'), `terminal waiting count line: ${countLine}`)
+  assert.ok(countLine.includes('◐ 3 in progress'), `terminal active count line: ${countLine}`)
 })
 
 test('the status line counts a new inbox question when a valid questions ledger exists (#1000)', async () => {
@@ -362,8 +362,8 @@ test('the status line counts a new inbox question when a valid questions ledger 
   // Terminal board surface, from the same root and the same turns.
   const terminalText = boardText(view, turns, s, { width: 100, isColor: false })
   const countLine = terminalText.split('\n')[0]
-  assert.ok(countLine.includes('● 3 waiting'), `terminal waiting count line: ${countLine}`)
-  assert.ok(countLine.includes('▸ 3 in progress'), `terminal active count line: ${countLine}`)
+  assert.ok(countLine.includes('⚠ 3 waiting'), `terminal waiting count line: ${countLine}`)
+  assert.ok(countLine.includes('◐ 3 in progress'), `terminal active count line: ${countLine}`)
 })
 
 test('the status line drops a waiting approval whose agent window is closed, and keeps a live one (#1092)', async () => {

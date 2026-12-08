@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -99,9 +99,15 @@ export const makeWorld = ({ lang = 'en' } = {}) => {
     writeFileSync(env.E2E_CLOCK_FILE, clockText(world.clock))
     const preload = clockPreload(world)
     env.E2E_CLIPBOARD = join(root, 'clipboard.txt')
+    // The board looks for a clipboard tool in the system's own folders only (#2214), and this machine may have none: a
+    // stand-in folder holds one file by each name, which the preload below hands the board and then answers for.
+    env.E2E_SYSTEM_BIN = join(root, 'system-bin')
+    mkdirSync(env.E2E_SYSTEM_BIN)
+    for (const name of ['pbcopy', 'wl-copy', 'xclip', 'xsel']) { writeFileSync(join(env.E2E_SYSTEM_BIN, name), '#!/bin/sh\nexit 1\n'); chmodSync(join(env.E2E_SYSTEM_BIN, name), 0o755) }
     const clipboard = world.write('clipboard-preload.mjs', `import cp from 'node:child_process'
 import { writeFileSync } from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
+globalThis.AGENT_BOARD_SYSTEM_FOLDERS = [process.env.E2E_SYSTEM_BIN]
 const original = cp.spawnSync
 cp.spawnSync = (file, args, options) => {
   if (/(?:^|[\\\\/])(?:clip(?:\\.exe)?|pbcopy|wl-copy|xclip|xsel)$/.test(String(file))) {

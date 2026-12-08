@@ -54,7 +54,12 @@ const FINISHED_CAP = 1000
 const HELD = 30
 const JUMP = '25h'
 
-const AGENTS = ['codex', 'antigravity', 'hermes', 'grok', 'gemini', 'cursor', 'opencode', 'muse']
+// Since #1354 the page sends only on a route the receivers' record holds (tests/helpers/recorded-routes.json,
+// through AGENT_BOARD_ROUTES). Codex is the one agent with a recorded route for a turn connection, the kind every
+// session here registers, so every session is a Codex one (#2390).
+const AGENTS = ['codex']
+// A surface the record lists for that route; a name it does not list is refused NO_RECORDED_ROUTE.
+const SURFACE = 'CLI'
 const PROJECTS = ['api-gateway', 'docs-site', 'research-hub', 'billing-core', 'mobile-app', 'infra-tools', 'data-pipeline', 'search-service']
 const TOPICS = ['routes', 'cache', 'invoices', 'login', 'exports', 'search index', 'retries', 'metrics', 'templates', 'queue', 'backups', 'rate limits']
 const HOOKS = [['codex', 'SessionStart'], ['codex', 'UserPromptSubmit'], ['grok', 'SessionStart'], ['grok', 'UserPromptSubmit'], ['antigravity', 'SessionStart'], ['antigravity', 'PreInvocation']]
@@ -430,7 +435,9 @@ const soak = async ({ minutes, out }) => {
     const writeBlock = (session, state) => {
       try {
         block(sw, {
-          project: session.project, agent: session.agent, session: session.blockId, state, title: session.title,
+          // `resume=` is how a row names its conversation (`nativeSession`), so the page finds the session's state by
+          // the id its receiver registered with.
+          project: session.project, agent: session.agent, session: session.blockId, resume: session.id, state, title: session.title,
           steps: [state === 'working' ? '- [~] Answer the synthetic message' : '- [ ] Answer the synthetic message'],
         })
       } catch (error) { problem(`A writer failed: ${String(error.message).split('\n')[0]}`) }
@@ -587,7 +594,7 @@ const soak = async ({ minutes, out }) => {
 
     // One registration with the hub; the connection and its secret come back (undefined when refused).
     const register = async session => {
-      const answer = await hub('register', { agent: session.agent, session: session.id, surface: 'Synthetic soak receiver', turn: session.turn })
+      const answer = await hub('register', { agent: session.agent, session: session.id, surface: SURFACE, turn: session.turn })
       if (answer.status !== 200) { unexpected('register', answer); return undefined }
       return { id: answer.json.id, secret: answer.json.secret, contested: answer.json.contested === true }
     }
