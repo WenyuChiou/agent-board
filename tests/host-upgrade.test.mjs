@@ -1287,10 +1287,10 @@ test('an update of a record from before hostDir takes the folder of its recorded
   assert.equal(readRecord(f, 'opencode').config, undefined, 'the OpenCode record names no config')
   olderScript(f)
   const result = await bareUpdate(f, [], { terminal: false, env: { CODEX_HOME: other } })
-  // With no Codex program there is nothing to ask (#2146): the update writes, and the approval command it prints names both folders.
+  // With no Codex program there is nothing to ask (#2146): the update writes, and each record names the folder it updated.
   assert.match(result.stdout, /^Agent Board updated to 99\.0\.0\.\n/, `${result.stderr}\n${result.stdout}`)
-  assert.ok(result.stdout.includes('--codex-dir') && result.stdout.includes(codexFolder), result.stdout)
-  assert.ok(result.stdout.includes('--opencode-dir') && result.stdout.includes(opencodeFolder), result.stdout)
+  assert.equal(readRecord(f, 'codex').hostDir, codexFolder, result.stdout)
+  assert.equal(readRecord(f, 'opencode').hostDir, opencodeFolder, result.stdout)
   assert.deepEqual(readdirSync(other), [], 'nothing was written in the folder CODEX_HOME names')
 })
 
