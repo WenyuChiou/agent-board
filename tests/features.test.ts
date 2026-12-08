@@ -2845,6 +2845,15 @@ test('a reply that is the printed board and a sentence is a look at the board, a
   expect(isBoardAnswer(`\`\`\`\n\u001b[38:2::255:0:0mProgress  ⚠ 1 waiting  ◐ 0 in progress  ⚑ 0 due soon  ✓ 3 done today\u001b[0m\n\`\`\`\n\u009b2K- Deployed the canary`)).toBe(false)
   // A color code with colons for separators is a color code too.
   expect(isBoardAnswer(`\`\`\`\nProgress  ⚠ 1 waiting  ◐ 0 in progress  ⚑ 0 due soon  ✓ 3 done today\n\`\`\`\n\u001b[38:2::255:0:0m- Deployed the canary\u001b[0m`)).toBe(false)
+  // Text a terminal does not show is read as gone, as the color codes are: a zero-width or blank character cannot hide
+  // a list item, a fence or an indent behind a color code beside a board whose count line is colored.
+  const paintedCounts = '\u001b[38:2::255:0:0mProgress  ⚠ 1 waiting  ◐ 0 in progress  ⚑ 0 due soon  ✓ 3 done today\u001b[0m'
+  expect(isBoardAnswer(`\`\`\`\n${paintedCounts}\n\`\`\`\n\u200b- Deployed the canary`)).toBe(false)
+  expect(isBoardAnswer(`\`\`\`\n${paintedCounts}\n\`\`\`\n\u2800- Deployed the canary`)).toBe(false)
+  expect(isBoardAnswer(`${paintedCounts}\n\n\`\u200b\`\`\nok 12 rate limit\n\`\u200b\`\``)).toBe(false)
+  expect(isBoardAnswer(`${paintedCounts}\n\u200b\u001b[33m  - Deployed the canary\u001b[0m`)).toBe(false)
+  // A joined emoji or a variation selector in a title is still the board.
+  expect(isBoardAnswer(`${paintedCounts}\n  ▸ Pair on the 👩\u200d💻 rollout ☕\ufe0f`)).toBe(true)
   // Work done in the same turn is told before the board, or at more length after it.
   const report = 'Added the token bucket middleware to every public route, wrote tests for the 429 path and the Retry-After header, and moved the limits into config so staging and production can differ. The per-key limit still needs your call.'
   expect(isBoardTurn(said('add rate limiting, then show me the board', `${report}\n\n\`\`\`\n${board}\`\`\``)!)).toBe(false)
