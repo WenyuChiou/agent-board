@@ -257,6 +257,8 @@ test('every delivery state and shape reads one of the seven states', () => {
 // The surfaces: a board with one working row for each agent the samples use, each row bound to session `synthetic-s1`.
 const SESSION = 'synthetic-s1'
 const BLOCK_AT = NOW - MINUTE
+const FUTURE_BLOCK_AT = NOW + 60 * MINUTE
+const withBlockAt = (source, updated) => source.replace(`updated=${new Date(BLOCK_AT).toISOString()}`, `updated=${new Date(updated).toISOString()}`)
 const blockOf = (id, agent, title) => `<!-- auto session=${id} agent=${agent} resume=${SESSION} state=working updated=${new Date(BLOCK_AT).toISOString()} -->
 ### ${title}
 - [x] Opened the fixture
@@ -269,7 +271,7 @@ ${blockOf('b1000002', 'opencode', 'Check the opencode route')}
 ${blockOf('b1000003', 'deepseek', 'Check the deepseek route')}
 `
 const TITLES = { codex: 'Check the codex route', opencode: 'Check the opencode route', deepseek: 'Check the deepseek route' }
-const viewAt = (now = NOW, source = SOURCE, s = en) => view.buildView(parse.parseProgress(source), [], null, now, 0, {}, s)
+const viewAt = (now = NOW, source = SOURCE, s = en, seen = {}) => view.buildView(parse.parseProgress(source), [], null, now, 0, {}, s, [], seen)
 const group = now => ({ now, repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] })
 // The messaging the board script reads, with the samples' session (and its mailbox) renamed to the rows' own.
 const messagingOf = (name, shape, fields = {}) => {
@@ -279,8 +281,8 @@ const messagingOf = (name, shape, fields = {}) => {
   return { connections: [], mailboxes: (state.mailboxes ?? []).map(one => ({ ...one, id: renamed.get(one.id), session: SESSION })), messages }
 }
 const agentOfSample = (name, shape) => sampleOf(name, shape).message.to.split(':')[0]
-const surfaces = (messaging, now = NOW, s = en) => {
-  const v = viewAt(now, SOURCE, s)
+const surfaces = (messaging, now = NOW, s = en, source = SOURCE) => {
+  const v = viewAt(now, source, s)
   const o = { width: 120, isColor: false, messaging }
   return {
     print: board.boardText(v, [], s, o),
@@ -495,6 +497,44 @@ ${read.printDefault}`)
   assert.deepEqual(unknown.json.needs[0].message, { state: 'notDelivered', line: 'Not delivered · refused', updatedAt: new Date(NOW).toISOString() })
   assert.equal(unknown.page.asks[0]?.receipt?.shown?.line, 'Not delivered · refused')
   for (const surface of ['print', 'watch']) assert.ok(linesUnder(unknown[surface], 'Choose the limit').includes('Not delivered · refused'), unknown[surface])
+})
+
+test('a question with an unobserved future report keeps its just-accepted answer Delivered', () => {
+  const v = viewAt(NOW, withBlockAt(ASKING, FUTURE_BLOCK_AT))
+  v.waiting[0].questionId = QUESTION
+  const read = questionSurfaces(v, messagingOf('accepted', undefined, { answers: QUESTION, from: 'board', updated: NOW }))
+  assert.equal(read.json.queued[0].message.state, 'delivered')
+  assert.equal(read.json.queued[0].message.line, 'Delivered · just now')
+  assert.ok(linesUnder(read.print, 'Choose the limit').includes('Delivered · just now'))
+})
+
+test('a task row with an unobserved future report keeps its just-accepted answer Delivered', () => {
+  const messaging = messagingOf('accepted', undefined, { answers: QUESTION, from: 'board', updated: NOW })
+  const read = surfaces(messaging, NOW, en, withBlockAt(SOURCE, FUTURE_BLOCK_AT))
+  const row = read.json.working.find(one => one.agent === 'codex')
+  assert.equal(row.message.state, 'delivered')
+  assert.equal(row.message.line, 'Delivered · just now')
+  assert.ok(linesUnder(read.print, TITLES.codex).includes('Delivered · just now'))
+})
+
+test('a task row reads Answered after a report with a correct clock or within the allowed skew', () => {
+  const messaging = messagingOf('accepted', undefined, { answers: QUESTION, from: 'board', updated: BLOCK_AT })
+  for (const updated of [NOW, NOW + parse.FUTURE_SKEW_MS]) {
+    const read = surfaces(messaging, NOW, en, withBlockAt(SOURCE, updated))
+    assert.equal(read.json.working.find(one => one.agent === 'codex').message.state, 'answered')
+    assert.ok(linesUnder(read.print, TITLES.codex).includes('Answered · on the board'))
+  }
+})
+
+test('a future report uses its recorded first-seen time to decide if the answer is Answered', () => {
+  const source = withBlockAt(ASKING, FUTURE_BLOCK_AT)
+  const projects = parse.parseProgress(source)
+  const messaging = messagingOf('accepted', undefined, { answers: QUESTION, from: 'board', updated: NOW })
+  for (const [firstSeen, state] of [[NOW - SECOND, 'delivered'], [NOW + SECOND, 'answered']]) {
+    const v = viewAt(NOW + SECOND, source, en, view.withSeen({}, projects, firstSeen))
+    v.waiting[0].questionId = QUESTION
+    assert.equal(questionSurfaces(v, messaging).json.queued[0].message.state, state)
+  }
 })
 
 // A kept question: its session has moved on, so a message to the session is no news of the person's answer.

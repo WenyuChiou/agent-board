@@ -79,13 +79,14 @@ const fixture = (run, fault = '') => async t => {
       assert.equal(response.status, 200)
       return response.body.model
     }
-    const draw = async (from = url) => {
+    const draw = async (from = url, beforeActReply) => {
       const page = await call(from)
       assert.equal(page.status, 200)
       const responses = []
       const dom = await pageDom(page.body, await read(from), async ({ path, body }) => {
         const response = await call(from, path, body, { origin: from.origin })
         responses.push({ path, ...response, body: { ...response.body } })
+        if (path === '/api/act' && beforeActReply) await beforeActReply()
         return { ok: response.status < 400, status: response.status, json: async () => response.body }
       })
       return Object.assign(dom, { responses })
@@ -137,6 +138,32 @@ describe('lock banner', { concurrency: 4 }, () => {
     assert.equal(page.text().split(banner).length, 2)
     assert.equal(page.text().split(busy).length, 2)
     assert.ok(repairButton(page))
+  }))
+
+  test('a refused press shows its note after the lock clears before the next read', fixture(async f => {
+    let repair
+    const page = await f.draw(f.url, async () => { repair = await f.post('/api/repair-lock') })
+    assert.equal(page.visible().includes(banner), false)
+    openBoardView(page, 'all', EN.pgOthers)
+    const tick = page.buttons(page.node('board')).find(button => button.textContent === EN.serveTickNext('Finish the step'))
+    assert.ok(tick)
+    assert.equal(page.reveal(tick), true)
+    stuck(f.lock, f.gate)
+    tick.click()
+    await page.flush()
+    const press = page.responses.find(response => response.path === '/api/act')
+    assert.equal(press.status, 409)
+    assert.equal(press.body.isSharedLockBlocked, true)
+    assert.equal(press.body.note, busy)
+    assert.equal(repair.status, 200)
+    // Before any redraw: the next read may come back unchanged and draw nothing.
+    assert.ok(page.visible().includes(busy), 'the refused press shows its note before the board is drawn again')
+    const recovered = await f.read()
+    assert.equal(recovered.isSharedLockBlocked, undefined)
+    await page.redraw(recovered)
+    assert.equal(page.visible().includes(banner), false)
+    assert.match(readFileSync(f.progress, 'utf8'), /\[ \] Finish the step/)
+    assert.ok(page.visible().includes(busy), 'the refused press should still show its note')
   }))
 
   test('a fresh lock a live program holds shows no crash banner on the page', fixture(async f => {

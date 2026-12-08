@@ -1,6 +1,6 @@
 import { basename, dirname, join } from 'node:path'
 import { setupAgents, retiredAgents } from './setup-discovery.mjs'
-import { isSharedLockStuck, LOCAL_LOCK_STALE_MS, lockOwnerOf } from '../hooks/lock-state'
+import { isSharedLockAging, isSharedLockStuck, LOCAL_LOCK_STALE_MS, lockOwnerOf } from '../hooks/lock-state'
 import { settingsPath, sharedLock } from '../hooks/history'
 import { progressTail, readable } from '../hooks/parse'
 import { isTornLedger, questionsPath } from '../hooks/questions'
@@ -85,6 +85,8 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
       add(state, d.lock, 'LOCK_STUCK', detail)
       targets?.push({ code: 'LOCK_STUCK', file: lock })
     }
+    // Writes are refused until this lock ages out, so it is not OK; --fix leaves it, as the writers do (#2309).
+    else if (isSharedLockAging(state.owner, state.ageMs)) add(state, d.lockAging, 'LOCK_OWNER_GONE', detail)
     else add(state, undefined, undefined, detail)
   })
 
