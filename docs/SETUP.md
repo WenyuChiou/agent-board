@@ -12,7 +12,9 @@ Then open a new session of your agent and run:
 npx @wenyuchiou/agent-board@next
 ```
 
-Answer `Set these up? [Y/n]` to install. To update, run the second command again; it asks only when it needs a choice.
+Answer `Set these up? [Y/n]` to install. To update a setup install, run the second command again; it asks only when it needs a choice.
+
+If you installed the Claude Code plugin, update the plugin in Claude Code and reload it, then run `/progress connect`.
 
 ## Set up from a checkout
 

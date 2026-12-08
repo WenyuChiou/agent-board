@@ -30,7 +30,9 @@ npx @wenyuchiou/agent-board@next
 - In that new session, type `/agent-board` (`$agent-board` in Codex; in Hermes, ask it for the Agent Board skill), or run the second command (Cursor has no such command).
 - Per-agent steps, language, options and other ways to install: [setup guide](docs/SETUP.md#after-setup-per-agent).
 
-Answer `Set these up? [Y/n]` to install. To update, run the second command again; it asks only when it needs a choice.
+Answer `Set these up? [Y/n]` to install. To update a setup install, run the second command again; it asks only when it needs a choice.
+
+If you installed the Claude Code plugin, update the plugin in Claude Code and reload it, then run `/progress connect`.
 
 ## What you get
 

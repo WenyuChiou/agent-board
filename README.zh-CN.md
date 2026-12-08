@@ -30,7 +30,9 @@ npx @wenyuchiou/agent-board@next
 - 在新对话里输入 `/agent-board`（Codex 是 `$agent-board`；Hermes 让它执行 Agent Board skill），或运行第二个命令（Cursor 没有这种命令）。
 - 各 agent 的步骤、语言、选项和其他安装方式：[安装指南](docs/SETUP.md#after-setup-per-agent)（英文）。
 
-回答 `要设置这些吗？[Y/n]` 即可安装。要更新时，再运行一次第二个命令；只有需要你选择时才会问。
+回答 `要设置这些吗？[Y/n]` 即可安装。用 setup 安装的，要更新时再运行一次第二个命令；只有需要你选择时才会问。
+
+如果你安装的是 Claude Code 插件，请在 Claude Code 里更新插件并重新加载，再运行 `/progress connect`。
 
 ## 你会得到什么
 
