@@ -15,7 +15,7 @@ import { home0251, isBoardOf } from '../kit/home-0251.mjs'
 import { standIn } from '../kit/open-count.mjs'
 import { isReleaseScript, itemFault, itemRoute, workerText } from '../kit/lifecycle-checks.mjs'
 import { boardScriptAt, BrowserStartError, coldOpenMs, readInBrowser, warmBrowser } from '../kit/page-measure.mjs'
-import { PAGE_OPEN_MS } from './lib/budget.mjs'
+import { COLD_DRAW_CI_MS } from './lib/budget.mjs'
 import { seenWithin } from './lib/expect.mjs'
 import { NATIVE_RECEIVERS } from './lib/hub.mjs'
 import { spawnIsolated } from './lib/spawn.mjs'
@@ -239,9 +239,9 @@ const steps = [
     const coldMs = coldOpenMs(page)
     // The parts are printed too, so a stall shows whether it was in the launch, the browser start or the first draw.
     t.diagnostic(`cold draw ms: ${Math.round(coldMs)} (launch ${Math.round(launchMs)}, browser start ${Math.round(page.startMs)}, first draw ${Math.round(page.firstDrawnMs)})`)
-    // G3 (#2190) is 4,000 ms on the owner's computer; a shared CI runner gets the page-open budget the start-up journey
-    // uses (budget.ts), since 4,000 ms left Windows runners almost no headroom (3,633 to 4,191 ms in one run).
-    requireCap(failures, 'cold draw ms', coldMs, process.env.CI ? PAGE_OPEN_MS : 4000)
+    // G3 (#2190) is 4,000 ms on the owner's computer. A shared CI runner gets COLD_DRAW_CI_MS (budget.ts): this total holds
+    // the launch and a real browser's start and first draw, more than the page-open time the start-up journey takes.
+    requireCap(failures, 'cold draw ms', coldMs, process.env.CI ? COLD_DRAW_CI_MS : 4000)
     if (!page.defaultView.some(view => view.startsWith(ZH_TW.pgNeeds))) failures.push('the active first view is not 需要你')
     assert.ok(!failures.length, failures.join(', '))
   }),
