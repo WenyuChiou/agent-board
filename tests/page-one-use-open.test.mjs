@@ -2103,3 +2103,54 @@ const replaceOlderBoard = isWaiting => async () => {
 
 test('replacing an older board gives its waiting tab the link and opens no new window (#2146)', { timeout: 30_000 }, replaceOlderBoard(true))
 test('replacing an older board with no waiting tab opens a window as before (#2146)', { timeout: 30_000 }, replaceOlderBoard(false))
+
+test('when the old board has a waiting tab but refuses the new link, the launcher drops the link and opens one window (#2146)', { timeout: 30_000 }, async () => {
+  await withCliFixture({}, async ({ run, env, progress, script }) => {
+    writeFileSync(script, handoffLauncher(progress))
+    const old = await startDirectBoard({ isOlder: true, boardPath: progress, movedGraceMs: 1500 })
+    const updated = await startDirectBoard({ open: async target => {
+      const loaded = await fetch(target)
+      await loaded.text()
+      return loaded.ok
+    } })
+    // In front of the old board: every call passes through, except that it refuses the new board's link, as a board past its moment would.
+    const refused = []
+    const front = createHttpServer(async (req, res) => {
+      const chunks = []
+      for await (const chunk of req) chunks.push(chunk)
+      if (req.url === '/api/moved-to') {
+        refused.push(req.method)
+        res.writeHead(409, { 'content-type': 'application/json' })
+        res.end('{}')
+        return
+      }
+      const headers = Object.fromEntries(Object.entries(req.headers).filter(([name]) => name !== 'host' && name !== 'content-length' && name !== 'connection'))
+      const answer = await fetch(new URL(req.url, old.origin), { method: req.method, headers, body: chunks.length ? Buffer.concat(chunks) : undefined }).catch(() => null)
+      if (answer === null) { res.writeHead(502); res.end(); return }
+      res.writeHead(answer.status, { 'content-type': answer.headers.get('content-type') ?? 'application/json' })
+      res.end(Buffer.from(await answer.arrayBuffer()))
+    })
+    await new Promise(done => front.listen(0, '127.0.0.1', done))
+    try {
+      const port = front.address().port
+      writeAddressFile(run, progress, JSON.stringify({ pid: process.pid, port, url: `http://127.0.0.1:${port}/?t=${old.token}`, path: progress, built: '0' }))
+      const page = { 'x-board-page': 'open-before-update' }
+      await old.call('/api/board', undefined, page)
+      // Caught here, so a failed assertion below is what the test reports, not the cut poll of a board closed early.
+      const asked = old.call('/api/board', undefined, { ...page, 'x-board-wait': '1', 'if-none-match': '*' }).catch(error => ({ status: 0, body: { error: String(error) } }))
+      const result = await runCli(script, ['--serve'], { ...env, AB_TEST_READY: `${updated.origin}/?t=${updated.token}` })
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`)
+      assert.deepEqual(refused, ['POST'], 'the launcher offered the link to the old board once')
+      assert.equal(updated.opened.length, 1, 'the refused handoff did not hold back the window')
+      assert.ok(result.stdout.trim().endsWith(EN.boardPageWindowOpened), result.stdout)
+      assert.equal(OPEN_LINK_RE.test(result.stdout), false, 'opening the page prints no link')
+      const moved = (await asked).body
+      assert.equal(moved.moved, true)
+      assert.equal(moved.next, undefined, 'the old tab never got a link the old board refused')
+    } finally {
+      await new Promise(done => front.close(done))
+      await old.close()
+      await updated.close()
+    }
+  })
+})
