@@ -1025,3 +1025,47 @@ test('plain doctor does not send a logged save failure to doctor --fix (#2133)',
   const line = text.split('\n').find(one => one.startsWith('Logged board save failures'))
   assert.ok(line && !line.includes('doctor --fix') && line.includes('the next report saves again'), text)
 })
+
+test('plain doctor gives old hook files setup, a hook that lost nothing no step, and a Grok hold with no board the open command (#2133)', async () => {
+  const at = minutesAgo(20)
+  const log = [`${at} codex REPORTER_UPGRADE_REQUIRED`, `${at} cursor REPORTER_QUEUED`, `${at} cursor GROK_GONE_GIVEN_BACK`, `${at} grok Stop GROK_HOLD_NO_BOARD`, `${at} unknown UNSUPPORTED_AGENT`].join('\n')
+  const { text } = await plainDoctor({ 'hook-errors.log': `${log}\n` }, async () => ({ installed: true }))
+  noInternals(text)
+  const line = text.split('\n').find(one => one.startsWith('Hook errors'))
+  assert.match(line, /Codex setup is incomplete/)
+  assert.match(line, /agent-board setup --agent codex/)
+  assert.match(line, /Cursor's hooks hit a snag 2 times, last 20 minutes ago/)
+  assert.match(line, /Nothing was lost/)
+  assert.match(line, /nothing to do/)
+  assert.match(line, /Grok Build found no board running once, last 20 minutes ago/)
+  assert.match(line, /run agent-board to open the board again/)
+  assert.match(line, /a hook ran for an agent the board does not know/)
+  assert.match(line, /agent-board setup(?! --agent)/)
+  assert.doesNotMatch(line, /(?:Codex|Cursor|Grok Build) could not report/)
+})
+
+// Every code a hook can write to hook-errors.log has a place in doctor's table, so a new code cannot fall to the wrong step
+// unseen. A quoted name the reader would take but no hook logs is named here with its reason, as is a logged code the
+// reader cannot take yet (#2133).
+test('every code a hook writer can log has a kind in doctor\'s table, and every row is still written (#2133)', async () => {
+  const [{ hookCodeKinds, readsHookCode }, { GROK_HOLD_CODES }] = await loadSources('../scripts/doctor.ts', '../hooks/hook-safety.ts')
+  const notLogged = { HOOK_TIMEOUT: 'an error a hook throws inside itself and logs as REPORTER_TIMEOUT', GROK_SESSION_ID: 'an environment name' }
+  const unread = { MAILBOX_FAILED: 'a receiver mailbox write; the reader does not take it yet', HOST_METADATA_FAILED: 'a host lookup; the reader does not take it yet' }
+  const root = fileURLToPath(new URL('../', import.meta.url))
+  const writers = ['hooks', 'scripts'].flatMap(dir => readdirSync(join(root, dir), { recursive: true }).map(name => join(dir, String(name))))
+    .filter(file => /\.(?:ts|mjs)$/.test(file) && !/board-script-\d|doctor\.ts$/.test(file))
+    .map(file => readFileSync(join(root, file), 'utf8')).filter(source => /hookError\(|Write-HookError|log_error /.test(source))
+  assert.ok(writers.length >= 8, `found ${writers.length} hook writers`)
+  const quoted = new Set(GROK_HOLD_CODES)
+  const logged = new Set()
+  for (const source of writers) {
+    for (const [, code] of source.matchAll(/['"`]([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)['"`]/g)) if (readsHookCode(code)) quoted.add(code)
+    for (const [, code] of source.matchAll(/(?:hookError\(|Write-HookError |log_error |fail\(|\bphase=)['"]?([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)\b/g)) logged.add(code)
+  }
+  const written = new Set([...quoted, ...logged].filter(code => !(code in notLogged) && !(code in unread)))
+  for (const code of written) assert.ok(code in hookCodeKinds, `${code} is logged by a hook but has no kind in doctor's table`)
+  for (const code of Object.keys(hookCodeKinds)) assert.ok(written.has(code), `${code} has a kind in doctor's table but no hook writes it`)
+  for (const code of logged) assert.ok(readsHookCode(code) || code in unread, `${code} is logged but the reader does not take it`)
+  for (const code of Object.keys(notLogged)) assert.ok(quoted.has(code), `${code} is no longer quoted by a hook writer`)
+  for (const code of Object.keys(unread)) assert.ok(logged.has(code) && !readsHookCode(code), `${code} is no longer an unread logged code`)
+})
