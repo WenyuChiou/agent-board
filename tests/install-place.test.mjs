@@ -159,3 +159,21 @@ test('a home-depth record whose config is a bare relative name keeps the notice 
     assert.equal(plan.reasons.some(one => one.code === 'outside'), false, `${agent}: ${JSON.stringify(plan.reasons)}`)
   }
 })
+
+// #2227: a host that updates only from this home keeps the notice when its folder lies under a data folder outside this home.
+test('a this-home host folder under a data folder outside this home keeps the notice; the board\'s own files there do not', () => {
+  const out = '/tmp/b'
+  // (a) OpenCode set up in the data folder, the shared skill in this home.
+  const inData = { hostDir: '/tmp/b/oc', files: { '/tmp/b/oc/plugins/agent-board-local.js': 'h', [shared]: 'h' } }
+  const a = planUpdate([{ agent: 'opencode', record: inData }], out, posix())
+  assert.equal(a.verdict, 'notice', JSON.stringify(a.reasons))
+  assert.ok(a.reasons.some(one => one.code === 'outside' && one.path === '/tmp/b/oc/plugins/agent-board-local.js'), JSON.stringify(a.reasons))
+  // (b) Host files in this home, the adapters the board wrote in the data folder: still updated without asking.
+  const adapters = { hostDir: '/home/u/.openclaw', files: { '/home/u/.openclaw/skills/agent-board/SKILL.md': 'h', '/tmp/b/adapters/openclaw/agent-board-local.mjs': 'h', '/tmp/b/adapters/openclaw/openclaw.plugin.json': 'h', [shared]: 'h' } }
+  const b = planUpdate([{ agent: 'openclaw', record: adapters }], out, posix())
+  assert.equal(b.verdict, 'update', JSON.stringify(b.reasons))
+  // (c) A data folder inside this home behaves as before, a host folder under it included.
+  const inside = { hostDir: '/home/u/data/oc', files: { '/home/u/data/oc/plugins/agent-board-local.js': 'h', [shared]: 'h' } }
+  const c = planUpdate([{ agent: 'opencode', record: inside }], '/home/u/data', posix())
+  assert.equal(c.verdict, 'update', JSON.stringify(c.reasons))
+})

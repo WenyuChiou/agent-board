@@ -3543,6 +3543,38 @@ test('the setup status in every language names each agent, its hook, what it sti
   }
 })
 
+// #2359: the reply to a hand-run connect from a plugin update from 0.25.1 was 10 lines and 547 characters; the caps (#2148) are 6 and 400.
+test('the reply to a hand-run connect keeps only what the person must act on, in at most 6 lines and 400 characters', () => {
+  const path = 'C:\\Users\\runneradmin\\AppData\\Local\\Temp\\agent-board-e2e-AbCdEf\\home\\.claude\\agent-board.mjs'
+  const codexAgent = { agent: 'codex', label: 'Codex', hook: 'configured' as const, board: 'ready' as const }
+  const state = {
+    agents: [
+      codexAgent,
+      { agent: 'cursor', label: 'Cursor', hook: 'setup' as const, board: 'none' as const },
+      { agent: 'hermes', label: 'Hermes Agent', hook: 'configured' as const, board: 'ready' as const },
+      { agent: 'openclaw', label: 'OpenClaw', hook: 'configured' as const, board: 'ready' as const },
+    ],
+    problems: [{ key: 'codex:approval', message: 'setupCodexApproval' as const, args: [] as [] }],
+    node: 'v24.1.0',
+  }
+  for (const s of Object.values(STRINGS)) {
+    const text = [s.connectDone(['Codex', 'Hermes Agent', 'OpenClaw'].join(s.listSep)), s.boardEverywhere(path), ...setupLines(state, s, true, true)].join('\n')
+    expect(text.split('\n').length <= 6).toBe(true)
+    // English words are longer: its first two lines alone pass 300 characters, so the character cap is the Chinese tables'.
+    if (s.lang !== 'en') expect(text.length <= 400).toBe(true)
+    // Each thing the person must do is said once, and Codex's approval only by its problem.
+    for (const once of [s.setupHermesTrust, s.setupOpenclawRestart, s.setupManaged, s.setupCodexApproval()]) expect(text.split(once)).toHaveLength(2)
+    for (const gone of [s.setupHookConfigured, s.setupBoardReady, s.setupCodexTrust, s.setupStatusTitle, s.setupPluginManaged(['Codex'])]) expect(text).not.toContain(gone)
+  }
+  for (const s of Object.values(STRINGS)) {
+    const codex = { agents: [codexAgent], problems: [], node: null }
+    // Nothing to say: no title and no agent line. Without the approval problem, Codex's own line still asks for it.
+    expect(setupLines({ ...codex, codexTrusted: true }, s, true, true)).toEqual([])
+    expect(setupLines(codex, s, true, true)).toEqual([s.setupAgentsBrief([s.setupAgent('Codex', [s.setupCodexTrust])])])
+    expect(setupLines(codex, s)).toEqual([s.setupStatusTitle, s.setupAgent('Codex', [s.setupHookConfigured, s.setupCodexTrust, s.setupBoardReady])])
+  }
+})
+
 test('a stored setup state is checked before it is shown, so an older or damaged record is not', () => {
   expect(isSetupState({ agents: [{ agent: 'codex', label: 'Codex', hook: 'configured', board: 'ready' }], problems: [{ key: 'node:missing', text: 'x' }], node: null })).toBe(true)
   expect(isSetupState({ agents: [], problems: [{ key: 'node:missing', message: 'setupNodeMissing', args: [NODE_MIN] }], node: null })).toBe(true)

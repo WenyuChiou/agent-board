@@ -263,7 +263,7 @@ is from its records (`scripts/install-place.mjs`): the home it was set up for an
 agent, whatever `CODEX_HOME`, `GROK_HOME` and the like name now. It does this only when the records
 name one home, every recorded folder is still there, every recorded file is in that home, the data
 folder or the agent's own folder, and a record's `hostDir` and `config` agree; OpenCode, OpenClaw,
-DeepSeek and Hermes are updated only from the home they were set up in. The home is the one a record
+DeepSeek and Hermes are updated only from the home they were set up in, and only when their own files lie in this home: a folder of one of them under a data folder outside this home keeps the notice (the board's own files in that data folder are fine). The home is the one a record
 names (where its config sits, or the shared skill it recorded); with none named, an agent whose folder
 lies under this home is updated for this home, and any other keeps the notice, whose command still
 names this home's `setup --update`. When setup asks, answer anything but `y` and
