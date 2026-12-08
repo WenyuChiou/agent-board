@@ -84,7 +84,9 @@ test('/progress connect hooks the installed agents into the pane once, keeps the
   const first = await $.command.run({ ...TIDY, args: 'connect' })
   expect(first.text).toContain('已接上：Codex、Cursor、Grok Build。')
   expect(world.files.get('/home/me/.grok/hooks/agent-board.json')).toContain("progress-report.sh' grok turn || true")
-  expect(first.text).toContain(ZH_TW.setupCodexTrust)
+  // Codex's approval is said once, by the problem, not again in its own line (#2359).
+  expect(first.text).toContain(ZH_TW.setupCodexApproval())
+  expect(first.text).not.toContain(ZH_TW.setupCodexTrust)
   expect(first.text).toContain('Gemini CLI 的設定檔讀不懂，沒有動它：/home/me/.gemini/settings.json')
   expect(world.files.get('/home/me/.claude/progress-report.sh')).toContain("dir='/home/me/.claude/progress-inbox'")
   const codex = JSON.parse(world.files.get('/home/me/.codex/hooks.json') ?? '{}')
@@ -599,11 +601,13 @@ for (const s of Object.values(STRINGS)) test(`a hand-run connect names each appr
   await $.command.run({ ...TIDY, args: `lang ${s.lang}` })
   for (let run = 0; run < 2; run++) {
     const connected = await $.command.run({ ...TIDY, args: 'connect' })
-    expect(connected.text.split(s.setupCodexTrust)).toHaveLength(2)
+    expect(connected.text.split(s.setupCodexApproval())).toHaveLength(2)
     expect(connected.text.split(s.setupHermesTrust)).toHaveLength(2)
     expect(connected.text.split('--accept-hooks')).toHaveLength(2)
-    expect(connected.text).toContain(s.setupCodexTrust)
-    expect(connected.text).toContain(s.setupHermesTrust)
+    expect(connected.text).not.toContain(s.setupCodexTrust)
+    expect(connected.text).not.toContain(s.setupHookConfigured)
+    expect(connected.text).not.toContain(s.setupBoardReady)
+    expect(connected.text.split('\n').length <= 6).toBe(true)
     expect(connected.text).not.toContain(s.connectCodexTrust)
     expect(connected.text).not.toContain(s.connectHermesTrust)
   }

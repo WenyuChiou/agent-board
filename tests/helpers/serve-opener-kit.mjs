@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import * as dock from '../../hooks/board-dock.ts'
 import { BOARD_SCRIPT } from '../../hooks/board-script.ts'
 import { withoutSsh } from './printed-link.mjs'
+import { BROWSER_LOAD } from './open-code.mjs'
 // Missing on main: only the launch tests fail then.
 const watchers = await import('../../scripts/launch-watch.ts').catch(() => ({}))
 
@@ -54,7 +55,7 @@ export const STAND_IN_BOARD = {
   // The board took the request; the command's connection is then cut, and the board answers anyway.
   drop: "for (const one of process._getActiveHandles()) if (one && typeof one.destroy === 'function' && typeof one.remotePort === 'number') one.destroy(); done(true)",
   // The window opens and loads its link, as a real one does.
-  opens: "fetch(String(target).split('#')[0]).then(res => res.text()).catch(() => {}).finally(() => done(true))",
+  opens: `${BROWSER_LOAD}.then(res => res.text()).catch(() => {}).finally(() => done(true))`,
   // The launcher says no: no window.
   refuses: 'done(false)',
 }

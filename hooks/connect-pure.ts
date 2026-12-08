@@ -1455,25 +1455,30 @@ export const setupAgents = (
 
 // The status, agent by agent: its hook, what the agent still asks of the person (Codex's
 // approval, Hermes Agent's question, OpenClaw's restart), its board command, then the problems.
-export const setupLines = (state: StoredSetupState, s: Strings = ZH_TW, withProblems = true): string[] => {
+// `brief` is the reply to a hand-run connect (#2359): its first line already says which agents are connected, so each
+// agent keeps only what the person must act on or would not otherwise know, all in one line (no agent with nothing to
+// say, no line naming the plugin's agents); Codex's approval is said once, by its problem, when that problem is listed.
+export const setupLines = (state: StoredSetupState, s: Strings = ZH_TW, withProblems = true, brief = false): string[] => {
   const problems = state.problems.filter(isSetupProblem)
+  const isApprovalListed = withProblems && problems.some(one => 'message' in one && one.message === 'setupCodexApproval')
   const hookWords = (one: AgentSetup): string[] => {
     if (one.hook === 'setup') return [s.setupManaged]
     // Its skill opens the board, but none of its turns reach it (#285).
     if (one.hook === null) return one.board === 'ready' || one.board === 'runtime' ? [s.setupSkillOnly] : []
     if (one.hook !== 'configured') return [one.hook === 'unreadable' ? s.setupHookUnreadable : one.hook === 'tooOld' ? s.setupHookTooOld : s.setupHookFailed]
-    const needs = one.agent === 'codex' ? (state.codexTrusted === true ? [] : [s.setupCodexTrust]) : one.agent === 'hermes' ? [s.setupHermesTrust] : one.agent === 'openclaw' ? [s.setupOpenclawRestart] : []
-    return [s.setupHookConfigured, ...needs]
+    const needs = one.agent === 'codex' ? (state.codexTrusted === true || (brief && isApprovalListed) ? [] : [s.setupCodexTrust]) : one.agent === 'hermes' ? [s.setupHermesTrust] : one.agent === 'openclaw' ? [s.setupOpenclawRestart] : []
+    return brief ? needs : [s.setupHookConfigured, ...needs]
   }
   const plugin = state.agents.filter(one => one.hook === 'configured').map(one => one.label)
   const boardWords = (one: AgentSetup): string[] =>
-    one.board === 'ready' ? [s.setupBoardReady] : one.board === 'runtime' ? [s.setupBoardNeedsNode(NODE_MIN)] : one.board === 'failed' ? [s.setupBoardFailed] : []
+    one.board === 'ready' ? (brief ? [] : [s.setupBoardReady]) : one.board === 'runtime' ? [s.setupBoardNeedsNode(NODE_MIN)] : one.board === 'failed' ? [s.setupBoardFailed] : []
+  const briefAgents = state.agents.map(one => ({ one, parts: [...hookWords(one), ...boardWords(one)] })).filter(({ parts }) => parts.length > 0).map(({ one, parts }) => s.setupAgent(one.label, parts))
 
   return [
-    s.setupStatusTitle,
-    ...(state.agents.length === 0 ? (withProblems && problems.length > 0 ? [] : [s.connectNone]) : state.agents.map(one => s.setupAgent(one.label, [...hookWords(one), ...boardWords(one)]))),
+    ...(brief && state.agents.length > 0 ? [] : [s.setupStatusTitle]),
+    ...(state.agents.length === 0 ? (withProblems && problems.length > 0 ? [] : [s.connectNone]) : brief ? (briefAgents.length > 0 ? [s.setupAgentsBrief(briefAgents)] : []) : state.agents.map(one => s.setupAgent(one.label, [...hookWords(one), ...boardWords(one)]))),
     // Only where the two installers share a computer does it matter which one has an agent.
-    ...(state.agents.some(one => one.hook === 'setup') && plugin.length > 0 ? [s.setupPluginManaged(plugin)] : []),
+    ...(!brief && state.agents.some(one => one.hook === 'setup') && plugin.length > 0 ? [s.setupPluginManaged(plugin)] : []),
     ...(withProblems ? problems.map(one => setupProblemText(one, s)) : []),
   ]
 }

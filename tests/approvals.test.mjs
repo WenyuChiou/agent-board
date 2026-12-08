@@ -104,7 +104,7 @@ const startBoard = async ({ port = 0, drawMs = 3_000, pressMs = 8_000, secretMs 
   const board = {
     ...place, place, address, origin, token, opened, journal, call,
     // The key the board last opened its page with.
-    lastKey: () => /#k=([\w-]+)$/.exec(opened.at(-1) ?? '')?.[1],
+    lastKey: () => /[#&]k=([\w-]+)$/.exec(opened.at(-1) ?? '')?.[1],
     close: async () => {
       await call('/api/close', {}).catch(() => undefined)
       await isStopped
@@ -716,7 +716,7 @@ test('a pairing key used twice turns approvals off, and neither page can press',
   // Off until the board restarts: a new request falls back at once, a new page opens with no key.
   assert.equal((await runHook(board, request('npm run synthetic-after-off')).done).decision, null)
   assert.equal((await board.call('/api/open', { asApp: true })).body.isOpen, true)
-  assert.doesNotMatch(board.opened.at(-1), /#k=/)
+  assert.doesNotMatch(board.opened.at(-1), /[#&]k=/)
   assert.equal((await board.call('/api/ping')).body.wantsKeyedPage, false)
 })
 
@@ -896,7 +896,7 @@ test('a key used though no window opened turns approvals off, so whoever paired 
   let stolen = ''
   const board = await startBoard({
     open: async (url, self) => {
-      const key = /#k=([\w-]+)$/.exec(url)?.[1]
+      const key = /[#&]k=([\w-]+)$/.exec(url)?.[1]
       stolen = (await self.call('/api/approvals/pair', { key }, { origin: self.origin, 'x-board-page': 'p-stolen' })).body.secret ?? ''
       return false
     },
