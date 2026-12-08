@@ -1,6 +1,5 @@
 import { baseName } from './parse'
 import { STRINGS } from './strings'
-import { PAINT_CODES } from './palette'
 import type { ProgressMirror } from '../types'
 import { boardRequestWords, deliveryRequestWords, HOST_TURN_KEYS, inboxTurnKey, isBoardRequest, RECEIPT_FOLDER_KEYS, RECEIPT_SESSION_KEYS } from './board-commands'
 
@@ -418,22 +417,14 @@ export const keepInboxFailed = (failed: Readonly<Record<string, string>>, max = 
 // so a count line with them must be the whole line the board prints, in one language: its title,
 // each mark with its count and word, the queued count after the waiting one, and nothing else.
 const OLD_COUNTS = /●\s*\d+(?!\d)[^\n▸]*▸\s*\d+(?!\d)[^\n⚑]*⚑\s*\d+(?!\d)[^\n✓]*✓\s*\d+/
-// The color codes `boardText` paints a terminal's board with (PAINT_CODES, hooks/palette.ts). The
-// board prints no other code or control character, paints only its own lines, and indents a line
-// before it paints it: any other code or control (ESC, an 8-bit CSI, a lone carriage return…), or
-// an indent that shows only once its codes are gone, is the agent's own.
-const PAINT = /\u001b\[([0-9;:]*)m/g
+// The board's own text holds no control character but tab and line feed (a carriage return only
+// before a line feed). Any other, such as the ESC of a color code, an 8-bit CSI or a lone carriage
+// return, is the agent's own (#2270): rounds 4 to 9 each found a way one could hide work beside
+// the board.
 const CONTROL = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/
-// Text a terminal does not show (zero-width and other default-ignorable characters, and the blank
-// braille cell) is read as gone, as the color codes are: an answer is judged by what the person
-// sees, so nothing unseen can hide a list, a fence or an indent beside the board.
-const UNSEEN = /[\p{Default_Ignorable_Code_Point}\u2800]/gu
-const isOwnCode = (line: string): boolean => {
-  const rest = line.slice((/^[ \t]*/.exec(line)?.[0] ?? '').length)
-  const plain = rest.replace(PAINT, '')
-
-  return CONTROL.test(plain) || [...rest.matchAll(PAINT)].some(code => !PAINT_CODES.has(code[1] ?? '')) || (rest.startsWith('\u001b') && /^\s/.test(plain))
-}
+// Text a terminal does not show: default-ignorable and other format characters, and the blank
+// braille cell.
+const UNSEEN = /[\p{Default_Ignorable_Code_Point}\p{Cf}\u2800]/u
 const escapeWords = (words: string): string => words.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 const COUNT_SLOT = 987654321
 const MARK_COUNTS = Object.values(STRINGS).map(s => {
@@ -454,9 +445,7 @@ const COUNTS_MAX = 400
 const BOARD_PLAIN = new Set(Object.values(STRINGS).flatMap(s => [s.nothingForYou, s.empty]))
 // ⚠ and ⊗ lead only the board's own headings (#2270): an agent's own warning line after the board stays outside it.
 const BOARD_MARK_HEADS = new Set(Object.values(STRINGS).flatMap(s => [s.sectionWaiting, s.sectionOlderQuestions, s.sectionQuestionReminders].map(word => `⚠ ${word}`).concat(`⊗ ${s.pgNeeds}`)))
-// The chat board's last line when it leaves items out (`+12 more`, chatMore).
-const CHAT_MORE = Object.values(STRINGS).map(s => new RegExp(`^${escapeWords(s.chatMore(COUNT_SLOT)).replace(String(COUNT_SLOT), '\\d+')}$`))
-const isBoardLine = (line: string): boolean => /^(?:\s|[●▸⚑◐] |$)/.test(line) || BOARD_PLAIN.has(line.trim()) || BOARD_MARK_HEADS.has(line.trim()) || CHAT_MORE.some(more => more.test(line.trim()))
+const isBoardLine = (line: string): boolean => /^(?:\s|[●▸⚑◐] |$)/.test(line) || BOARD_PLAIN.has(line.trim()) || BOARD_MARK_HEADS.has(line.trim())
 const BOARD_LEAD = 40
 const BOARD_ASIDE = 160
 const BOARD_LINK = /https?:\/\/(?:127\.0\.0\.1|localhost):\d{1,5}\/\?t=[\w-]{1,64}/
@@ -481,26 +470,10 @@ const isLeadIn = (text: string): boolean => {
   return lead === '' || (weight(lead) <= BOARD_LEAD && LEAD_WORDS.test(lead) && /^[^\n,，、;；.。!！?？—–]*[:：]$/.test(lead) && !/\s-\s/.test(lead) && !DONE_WORDS.test(lead))
 }
 
-export const isBoardAnswer = (answer: string): boolean => {
+const readsAsBoard = (answer: string): boolean => {
   // The line with the board page's address (`--serve`) goes with the board, after it or inside
-  // the code block the board is shown in. A board printed for a color terminal is the same board
-  // once its color codes and unseen text are gone. A code the board would not print is the
-  // agent's own, and that turn is kept as work: a look taken for work leaves a block the person
-  // archives, while work taken for a look is lost.
-  // Each line is read once, so a long reply costs linear work: it loses its color codes, the line
-  // with the board's address is left blank, and the lines that held a code are noted, since the
-  // board paints only its own lines.
-  let isOwn = false
-  const painted: number[] = []
-  const lines = answer.replace(/\r\n/g, '\n').replace(UNSEEN, '').split('\n').map((line, index) => {
-    const plain = line.replace(PAINT, '')
-    if (BOARD_LINK.test(plain)) return ''
-    if (isOwnCode(line)) isOwn = true
-    if (plain !== line) painted.push(index)
-
-    return plain
-  })
-  if (isOwn) return false
+  // the code block the board is shown in.
+  const lines = answer.split('\n').filter(line => !BOARD_LINK.test(line))
   const at = lines.findIndex(line => line.length <= COUNTS_MAX && isCountLine(line))
   if (at < 0) return false
   let end = at + 1
@@ -516,18 +489,25 @@ export const isBoardAnswer = (answer: string): boolean => {
     end += 1
   }
   const before = lines.slice(0, from).join('\n')
-  const told = lines.slice(end)
-  const after = told.join('\n')
+  const after = lines.slice(end).join('\n')
   // A code block or a list beside the board (a test log, a diff, what was done) is work.
   // The indent stays on its line, so a run of blank lines is not crossed again from each one.
   const isAside = (text: string): boolean => !/```|^[ \t]*(?:[-*+]|\d+[.)])\s/m.test(text)
-  // The board paints only its own lines: a code before or after it is the agent's own. A line told
-  // after it starts with a word or a number, bold or not: one that starts with anything else (a
-  // mark, a quote, a character the person may not see) could be a list or a fence, and is work.
-  if (painted.some(index => index < from || index >= end)) return false
-  const isToldLine = (line: string): boolean => line.trim() === '' || /^[*_]*[\p{L}\p{N}]/u.test(line)
 
-  return isLeadIn(before) && weight(after) <= BOARD_ASIDE && isAside(before) && isAside(after) && told.every(isToldLine)
+  return isLeadIn(before) && weight(after) <= BOARD_ASIDE && isAside(before) && isAside(after)
+}
+
+// A board answer reads as the board as written and again with the text a terminal does not show
+// gone, so nothing the person cannot see can hide a list, a fence or an indent beside it. An answer
+// with a code or a control character is work, a board printed for a color terminal included: an
+// agent's tool output is a pipe, printed with no colors, and a look taken for work leaves a block
+// the person archives, while work taken for a look is lost.
+export const isBoardAnswer = (answer: string): boolean => {
+  const text = answer.replace(/\r\n/g, '\n')
+  if (CONTROL.test(text)) return false
+
+  // It is read a second time only when it holds such text, so a plain answer is read once.
+  return readsAsBoard(text) && (!UNSEEN.test(text) || readsAsBoard(text.replace(new RegExp(UNSEEN, 'gu'), '')))
 }
 
 export const isBoardTurn = (turn: AgentTurn): boolean =>

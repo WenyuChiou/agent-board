@@ -9,7 +9,7 @@ import type { StatusTone } from './message-status'
 import { withoutStamp } from './done-stamp'
 import { inboxOrder, isBoardTurn, isTranscriptPath, readTurn, transcriptTail, turnOrder } from './inbox'
 import { localDay, parseJournal, progressReport } from './journal'
-import { DARK, LIGHT, MARK_GLYPH, nearest256, rgbOf } from './palette'
+import { DARK, LIGHT, MARK_GLYPH } from './palette'
 import { barPieces, barRole, DEFAULT_BAR_STYLE } from './progress-bar'
 import { NEEDS_SHOWN } from './question-aging'
 import type { BarRole, BarStyle } from './progress-bar'
@@ -156,8 +156,20 @@ export const terminalLook = (env: Readonly<Record<string, string | undefined>>, 
   return { isColor, depth, theme: asked === 'light' || asked === 'dark' ? asked : isLightGround ? 'light' : 'dark' }
 }
 
-// The xterm colour nearest a page colour lives in palette.ts, beside the codes the inbox accepts.
-export { nearest256 }
+const rgbOf = (hex: string): number[] => [1, 3, 5].map(at => parseInt(hex.slice(at, at + 2), 16))
+const LEVELS = [0, 95, 135, 175, 215, 255]
+
+// The xterm colour nearest a page colour: one of the 6×6×6 cube or of the 24 greys.
+export const nearest256 = (hex: string): number => {
+  const [r = 0, g = 0, b = 0] = rgbOf(hex)
+  const distance = (x: number, y: number, z: number): number => (r - x) ** 2 + (g - y) ** 2 + (b - z) ** 2
+  const level = (value: number): number => LEVELS.reduce((best, one, index) => (Math.abs(one - value) < Math.abs((LEVELS[best] ?? 0) - value) ? index : best), 0)
+  const [i, j, k] = [level(r), level(g), level(b)]
+  const grey = Math.max(0, Math.min(23, Math.round(((r + g + b) / 3 - 8) / 10)))
+  const shade = 8 + 10 * grey
+
+  return distance(shade, shade, shade) < distance(LEVELS[i] ?? 0, LEVELS[j] ?? 0, LEVELS[k] ?? 0) ? 232 + grey : 16 + 36 * i + 6 * j + k
+}
 
 // Each ink is a role of the page's palette. Secondary text is `muted`, never the terminal's own
 // dim, which turns faint grey on a light background.
