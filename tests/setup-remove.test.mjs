@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { describe, test } from 'node:test'
@@ -309,7 +309,8 @@ describe('setup --remove', { concurrency: 4 }, () => {
       if (isPassed) assert.deepEqual(left, [], `every board the test served ended within 10 s of its stop; ${home} is kept`)
     }
   }
-  // The boards each test home served (serveBoard), by home, and the homes with a board whose process could not be read.
+  // The boards each test home served (serveBoard), by home, each with its process number and its own check that it has
+  // ended, and the homes with a board whose process could not be read.
   const startedBoards = new Map()
   const unconfirmedHomes = new Set()
   // EPERM: the number now belongs to another account's process, so the board itself has ended. Any other answer is
@@ -319,10 +320,10 @@ describe('setup --remove', { concurrency: 4 }, () => {
     // A Linux process that ended and is not yet reaped still answers the signal.
     try { const stat = readFileSync(`/proc/${pid}/stat`, 'utf8'); return /^[ZX]$/.test(stat.slice(stat.lastIndexOf(')') + 2)[0] ?? '') } catch { return false }
   }
-  // Waits up to 10 s for these processes to end and returns those still running.
-  const boardsLeft = async pids => {
-    for (const until = Date.now() + 10_000; Date.now() < until && !pids.every(hasEnded);) await new Promise(done => setTimeout(done, 100))
-    return pids.filter(pid => !hasEnded(pid))
+  // Waits up to 10 s for these boards to end and returns the process numbers of those still running.
+  const boardsLeft = async boards => {
+    for (const until = Date.now() + 10_000; Date.now() < until && !boards.every(board => board.isEnded());) await new Promise(done => setTimeout(done, 100))
+    return boards.filter(board => !board.isEnded()).map(board => board.pid)
   }
   const succeededRun = result => {
     assert.equal(result.status, 0, result.stderr)
@@ -569,7 +570,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
       await runNode(script, ['--home', home, 'stop'], { cwd: home, env }).catch(() => {})
       assert.fail(`the board's address record names no process: ${pid}; it may still run, and ${home} is kept`)
     }
-    startedBoards.set(home, [...startedBoards.get(home) ?? [], pid])
+    startedBoards.set(home, [...startedBoards.get(home) ?? [], { pid, isEnded: () => hasEnded(pid) }])
     return address
   }
   // Any answer from the board's port counts: the printed address is a one-use link, so a second visit is refused but answered.
@@ -933,6 +934,26 @@ describe('setup --remove', { concurrency: 4 }, () => {
     } finally {
       await fetch(new URL('/api/close', address), { method: 'POST', headers: { 'x-board-token': token, 'content-type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(3000) }).catch(() => {})
     }
+  }))
+
+  // #2387: the board runs in its data folder. Windows reads a process as ended once its exit code is set, a few
+  // milliseconds before it closes the process's handles, its current folder among them, and a home removed in that gap
+  // fails with EBUSY. Asked as often as the event loop turns, the cleanup's end check must not count the board as ended
+  // while it still holds the folder.
+  test('a served board counts as ended for the cleanup only once it has let go of its data folder (#2387)', { skip: process.platform !== 'win32' && 'only Windows keeps a folder a process runs in from being removed' }, () => removeHome('setup-remove-2387-ended-', async ({ home }) => {
+    const address = await serveBoard(home, makeEnv(home))
+    const board = startedBoards.get(home).at(-1)
+    const token = new URL(JSON.parse(readFileSync(recordOf(home), 'utf8')).url).searchParams.get('t')
+    const closed = await fetch(new URL('/api/close', address), { method: 'POST', headers: { 'x-board-token': token, 'content-type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(3000) })
+    assert.equal(closed.status, 200, 'the board agrees to close')
+    for (const until = Date.now() + 10_000; Date.now() < until && !board.isEnded();) await new Promise(done => setImmediate(done))
+    assert.ok(board.isEnded(), 'the board ended within 10 s of its close')
+    // Moving the folder needs what removing it needs: no process may hold it open as its current folder.
+    const folder = join(home, '.agent-board')
+    let held = null
+    try { renameSync(folder, `${folder}-moved`) } catch (error) { held = error.code }
+    if (held === null) renameSync(`${folder}-moved`, folder)
+    assert.equal(held, null, 'the data folder is free when the board counts as ended')
   }))
 
   test('zh-TW and zh-CN terminal remove keep the English line counts', () => removeHome('setup-remove-2146-lang-', async ({ home }) => {
