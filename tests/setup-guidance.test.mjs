@@ -95,6 +95,9 @@ test('setup with one agent asks for one new session, without "each of"', () => {
   })
 })
 
+// setup --apply first says how many AIs it sets up, then each one as it finishes (#2314); its result follows those lines.
+const applyResult = (text, agents) => text.split(/\r?\n/).slice(1 + agents)
+
 test('setup separates newly created and updated files in its preview and apply (#1246)', () => fixture((setup, { env }) => {
   writeFileSync(join(env.CODEX_HOME, 'hooks.json'), '{"hooks":{},"synthetic":true}\n')
   const args = ['--agent', 'codex', '--lang', 'en']
@@ -107,7 +110,7 @@ test('setup separates newly created and updated files in its preview and apply (
   const previewUpdateMsg = updated === 1 ? bootstrap[0].previewOne : bootstrap[0].preview
   assert.ok(line.includes(previewCreateMsg.replace('{count}', created)), line)
   assert.ok(line.includes(previewUpdateMsg.replace('{count}', updated)), line)
-  const appliedLine = setup(...args, '--apply').split(/\r?\n/)[0]
+  const appliedLine = applyResult(setup(...args, '--apply'), 1)[0]
   const appliedCreateMsg = created === 1 ? bootstrap[0].appliedCreateOne : bootstrap[0].appliedCreate
   const appliedUpdateMsg = updated === 1 ? bootstrap[0].appliedOne : bootstrap[0].applied
   assert.ok(appliedLine.includes(appliedCreateMsg.replace('{count}', created)), appliedLine)
@@ -173,7 +176,7 @@ test('the Antigravity apply summary accounts for every file counted by its previ
   for (const [lang, targets] of runs) fixture(setup => {
     const args = ['--agent', targets, '--lang', lang]
     const preview = setup(...args)
-    const applied = setup(...args, '--apply')
+    const applied = applyResult(setup(...args, '--apply'), 2).join('\n')
     const counts = text => text.split(/\r?\n/).find(line => line.startsWith('Antigravity:')).match(/\d+/g)?.map(Number) ?? []
     const before = counts(preview)
     const after = counts(applied)

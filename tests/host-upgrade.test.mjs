@@ -733,7 +733,7 @@ test('J11a: a 0.25.0 to this release upgrade with no Codex to ask keeps the trus
   // This VM has a real Codex on PATH, so the upgrade runs with a PATH that has no codex on it.
   const output = checked(await run(f, [join(repoRoot, 'scripts', 'setup-agent.mjs'), ...isolatedArgs(f), '--lang', 'en', '--apply'], { timeoutMs: 120000, env: { PATH: '/usr/bin:/bin' } }), 'setup --apply')
   assert.doesNotMatch(output, /still trusted/, `unconfirmed trust is never claimed held\n${output}`)
-  assert.match(output, /Codex: setup could not find Codex/, `the question names the missing Codex\n${output}`)
+  assert.match(output, /Codex's program was not found\./, `the question names the missing Codex\n${output}`)
 })
 
 test('J11a: a 0.25.0 to this release upgrade that never had Codex trust keeps the trust step (#1303)', async t => {
@@ -1287,10 +1287,10 @@ test('an update of a record from before hostDir takes the folder of its recorded
   assert.equal(readRecord(f, 'opencode').config, undefined, 'the OpenCode record names no config')
   olderScript(f)
   const result = await bareUpdate(f, [], { terminal: false, env: { CODEX_HOME: other } })
-  // With no Codex program there is nothing to ask (#2146): the update writes, and the approval command it prints names both folders.
+  // With no Codex program there is nothing to ask (#2146): the update writes, and each record names the folder it updated.
   assert.match(result.stdout, /^Agent Board updated to 99\.0\.0\.\n/, `${result.stderr}\n${result.stdout}`)
-  assert.ok(result.stdout.includes('--codex-dir') && result.stdout.includes(codexFolder), result.stdout)
-  assert.ok(result.stdout.includes('--opencode-dir') && result.stdout.includes(opencodeFolder), result.stdout)
+  assert.equal(readRecord(f, 'codex').hostDir, codexFolder, result.stdout)
+  assert.equal(readRecord(f, 'opencode').hostDir, opencodeFolder, result.stdout)
   assert.deepEqual(readdirSync(other), [], 'nothing was written in the folder CODEX_HOME names')
 })
 
@@ -1748,7 +1748,7 @@ test('J11b: a revoked approval is still revoked after an update, which asks Code
   assert.deepEqual([json.revoked, json.unread, json.question.trust], [[], [], ['codex']], 'a run that asked Codex nothing puts the Codex question in the list')
 })
 
-test("an update with no Codex program promises no approval, says the approval needs Codex's path, and reads no failure (#1801)", async () => {
+test("an update with no Codex program promises no approval, says Codex was not found, and reads no failure (#1801)", async () => {
   const f = fixture(['.codex'])
   await apply(f, ['codex'])
   // This VM has a real Codex on PATH, so the update runs with a PATH that has no codex on it.
@@ -1756,7 +1756,8 @@ test("an update with no Codex program promises no approval, says the approval ne
   assert.equal(result.status, 0, `the files are updated and nothing failed\n${result.stdout}\n${result.stderr}`)
   assert.doesNotMatch(result.stdout, /Approve the board's hooks in Codex/, `no approval is promised or reported\n${result.stdout}`)
   assert.doesNotMatch(result.stdout, /failed|still trusted|could not read whether/, result.stdout)
-  assert.match(result.stdout, /Codex: setup could not find Codex\. Approving the board's hooks needs its full path.*--codex-trust --codex-bin '<full path to codex>'/, result.stdout)
+  assert.match(result.stdout, /Codex's program was not found\. Install Codex, then run .* again\./, result.stdout)
+  assert.doesNotMatch(result.stdout, /--codex-bin|<full path to codex>/, result.stdout)
 })
 
 test("an update with no Codex program after the board approved the hooks says Codex was not found and changes no approval (#1801)", async () => {
@@ -1769,7 +1770,7 @@ test("an update with no Codex program after the board approved the hooks says Co
   // No codex on PATH and none named: the update cannot read whether Codex still trusts the hooks.
   const output = checked(await update(f, [], { env: { PATH: '/usr/bin:/bin' } }), 'setup --update')
   assert.equal(questions(output), 0, output)
-  assert.match(output, /Codex: setup could not find Codex\. Approving the board's hooks needs its full path.*--codex-trust --codex-bin '<full path to codex>'/, output)
+  assert.match(output, /Codex's program was not found\. Install Codex, then run .* again\./, output)
   assert.doesNotMatch(output, /not approved now|still trusted|could not read whether|failed/, output)
   assert.equal(readRecord(f, 'codex').approved, true, 'the record keeps the approval the board gave')
   const json = JSON.parse(checked(await update(f, ['--json'], { env: { PATH: '/usr/bin:/bin' } }), 'setup --update --json'))
