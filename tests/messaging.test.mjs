@@ -37,7 +37,7 @@ registerHooks({ resolve(specifier, context, next) {
 } })
 const { createMessaging: openTestMessaging, mailboxAction, moveLockAside } = await import('../scripts/board-messaging.ts')
 const { hookMailbox, parseMessageStore } = await import('../scripts/board-messaging.ts')
-const { acceptMailboxMessage, deliveryTargets, endMailbox, enrollMailbox, expireMailboxes, mailboxId, releaseMailboxMessage, takeMailboxMessage } = await import('../hooks/hook-messages.ts')
+const { acceptMailboxMessage, attemptMailboxMessage, deliveryTargets, endMailbox, enrollMailbox, expireMailboxes, mailboxId, releaseMailboxMessage, takeMailboxMessage } = await import('../hooks/hook-messages.ts')
 const { serveModel: realServeModel, serveAction: realServeAction } = await import('../hooks/serve.ts')
 const { boardRequestWords, deliveryRequestWords, isBoardRequest } = await import('../hooks/board-commands.ts')
 const { isBoardTurn, readTurn } = await import('../hooks/inbox.ts')
@@ -69,7 +69,7 @@ const { ZH_TW } = await import('../hooks/i18n.ts')
 const { ZH_CN } = await import('../hooks/strings-zh-cn.ts')
 const { computerName, isPrivateDacl, localAliases, privateFolder, runningAccount, whoamiAccount } = await import('../scripts/private-folder.ts')
 
-const nonceOf = prompt => prompt.match(/Start your reply with the line ACK ([0-9a-f]{6}), then carry on/)[1]
+const nonceOf = prompt => prompt.match(/(?:Start your reply with the line|Reply first with this line alone:) ACK ([0-9a-f]{6})/)[1]
 
 // #1840. The stand-in keeps the Stop connection open until it receives a claim or is released.
 // Move the board's clock directly at the boundaries rather than sleeping through either cap.
@@ -3392,6 +3392,21 @@ test("a send without a source counts toward the target's cap and is never shown 
   assert.throws(() => deliveryPrompt(message), /PROMPT_REQUIRED/)
 })
 
+test('deliveryText gives only a board message the typed-reply instruction, and gives agent and unverified senders the neutral ACK line in all three languages', () => {
+  const boardMessage = claimMessages(queueMessage({ messages: [] }, input, 'board', target, 1000).state, target, 1001, 'abcdef').messages[0]
+  for (const s of [ZH_TW, EN, ZH_CN]) {
+    const fromBoard = deliveryText(boardMessage, s)
+    assert.ok(fromBoard.includes('Start your reply with the line ACK abcdef, then carry on: the text between the markers is what was answered or asked on the board. Act on it as you would a reply typed here, along with anything typed in this turn.'))
+    assert.ok(!fromBoard.includes('Reply first with this line alone: ACK abcdef'))
+    for (const from of ['codex:abcdef12', 'unverified']) {
+      const fromOther = deliveryText({ ...boardMessage, from }, s)
+      assert.ok(fromOther.includes('Reply first with this line alone: ACK abcdef'))
+      assert.ok(!fromOther.includes('Start your reply with the line ACK abcdef'))
+      assert.ok(!fromOther.includes('Act on it as you would a reply typed here'))
+    }
+  }
+})
+
 test('a sender that omits hops gets them from the hub, and a third hop is refused', async () => fixture(async (board, dir) => {
   const register = async session => {
     transportRow(dir, 'codex', session)
@@ -3405,6 +3420,8 @@ test('a sender that omits hops gets them from the hub, and a third hop is refuse
   assert.equal((await send('hop2', b, a)).body.hops, 2)
   const claimed = (await poll(b)).body.messages[0]
   assert.match(claimed.prompt, /another agent's session \(codex\), not from the person/)
+  assert.match(claimed.prompt, /Reply first with this line alone: ACK [0-9a-f]{6}/)
+  assert.ok(!claimed.prompt.includes('Act on it as you would a reply typed here'))
   assert.equal((await send('hop3', c, b)).body.error, 'HOP_LIMIT')
   assert.equal((await board.call('/api/messages/send', { ...input, id: 'forged', target: c.id, hops: 1 })).body.error, 'UNKNOWN_FIELD')
 }))
@@ -12267,3 +12284,495 @@ test('messaging-matrix shows Claude Code Desktop Code as Verified by its own liv
   assert.ok(desktopRow && desktopRow.includes('| Verified |') && desktopRow.includes('2026-12-02-claude-code-desktop-tab-live.md') && !desktopRow.includes('2026-11-16-send-to-claude-live.md'), desktopRow)
   assert.ok(cliRow.includes('2026-11-16-send-to-claude-live.md') && !cliRow.includes('2026-12-02-claude-code-desktop-tab-live.md'), cliRow)
 })
+
+const runHarnessPage = async (source, first, onFetch) => {
+  const { runInNewContext } = await import('node:vm')
+  const { openBoardView } = await import('./e2e/lib/surfaces.mjs')
+  const { randomUUID } = await import('node:crypto')
+  const nodes = new Map()
+  const matches = (node, selector) => {
+    if (selector.includes(',')) return selector.split(',').some(one => matches(node, one.trim()))
+    if (selector === 'button') return node.tag === 'button'
+    const tag = selector.match(/^[a-z]+/)?.[0]
+    const attrs = [...selector.matchAll(/\[([^=\]]+)(?:=["']?([^\]"']+)["']?)?\]/g)]
+    if (tag && node.tag !== tag) return false
+    if (attrs.length) return attrs.every(([, name, value]) => node.getAttribute(name) !== null && (value === undefined || node.getAttribute(name) === value))
+    return tag ? true : selector === 'textarea[data-key]' && node.tag === 'textarea' && node.getAttribute('data-key') !== null
+  }
+  class Element {
+    constructor(tag) { this.tag = tag; this.childNodes = []; this.attributes = {}; this.events = {}; this.value = ''; this.text = ''; this.style = {}; this.className = '' }
+    set id(value) { this.attributes.id = value; nodes.set(value, this) }
+    get id() { return this.attributes.id ?? '' }
+    set textContent(value) { this.text = value; this.childNodes = [] }
+    get textContent() { return this.text + this.childNodes.map(child => child.textContent).join(' ') }
+    set innerHTML(value) { this.text = value; this.childNodes = [] }
+    get innerHTML() { return this.text }
+    set className(value) { this.attributes.class = value }
+    get className() { return this.attributes.class ?? '' }
+    get firstChild() { return this.childNodes[0] ?? null }
+    get lastChild() { return this.childNodes.at(-1) ?? null }
+    appendChild(child) { child.parentNode = this; this.childNodes.push(child); return child }
+    insertBefore(child, before) {
+      child.parentNode = this
+      const at = before ? this.childNodes.indexOf(before) : -1
+      if (at === -1) this.childNodes.push(child)
+      else this.childNodes.splice(at, 0, child)
+      return child
+    }
+    insertAdjacentElement(_where, child) { this.parentNode?.appendChild(child) }
+    removeChild(child) {
+      const at = this.childNodes.indexOf(child)
+      if (at !== -1) this.childNodes.splice(at, 1)
+      child.parentNode = null
+    }
+    remove() { this.parentNode?.removeChild(this) }
+    setAttribute(name, value) { this.attributes[name] = String(value); if (name === 'id') nodes.set(String(value), this) }
+    getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attributes, name) ? this.attributes[name] : null }
+    removeAttribute(name) { delete this.attributes[name] }
+    hasAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attributes, name) }
+    addEventListener(name, run) { this.events[name] = run }
+    click() { if (!this.disabled) this.events.click?.({ target: this }) }
+    focus() {}
+    blur() {}
+    setSelectionRange() {}
+    closest() { return null }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null }
+    querySelectorAll(selector) { return this.childNodes.flatMap(child => [...(matches(child, selector) ? [child] : []), ...child.querySelectorAll(selector)]) }
+    cloneNode() { const copy = new Element(this.tag); for (const [k, v] of Object.entries(this.attributes)) copy.setAttribute(k, v); return copy }
+  }
+  const get = id => { if (!nodes.has(id)) nodes.set(id, new Element(id)); return nodes.get(id) }
+  get('words').textContent = source.match(/<script[^>]*id="words"[^>]*>([\s\S]*?)<\/script>/)[1]
+  get('.pfoot').appendChild(get('close'))
+  get('close').tag = 'button'
+  const documentEvents = {}
+  const windowEvents = {}
+  let scheduled = null
+  const immediate = []
+  const pending = []
+  const requests = []
+  const script = [...source.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)].map(match => match[1]).find(code => code.includes('(function ()'))
+  const document = {
+    body: get('body'), getElementById: get, createElement: tag => new Element(tag),
+    createTextNode: text => { const node = new Element('text'); node.textContent = text; return node },
+    querySelector: selector => selector.startsWith('#') ? get(selector.slice(1)) : get('body'),
+    querySelectorAll: selector => [...nodes.values()].flatMap(node => [...(matches(node, selector) ? [node] : []), ...node.querySelectorAll(selector)]),
+    addEventListener(name, run) { (documentEvents[name] ??= []).push(run) },
+    title: '', activeElement: null,
+  }
+  let model = first
+  runInNewContext(script, {
+    document, location: { search: '?t=synthetic' }, URLSearchParams, navigator: {},
+    crypto: { randomUUID },
+    window: { confirm: () => true, isSecureContext: true, innerWidth: 1200, addEventListener(name, run) { (windowEvents[name] ??= []).push(run) } },
+    setTimeout: (callback, ms) => {
+      if (callback.name === 'refresh') scheduled = callback
+      else if (!ms) immediate.push(callback)
+      return 1
+    },
+    clearTimeout: () => {},
+    fetch: async (target, options) => {
+      if (target.startsWith('/api/board')) {
+        const answer = onFetch ? await onFetch(target, model) : { ok: true, json: async () => ({ ok: true, model, now: 1 }) }
+        if (answer?.isHeld !== true) pending.push(Promise.resolve(answer))
+        return answer
+      }
+      const request = { path: target, body: JSON.parse(options.body) }
+      requests.push(request)
+      const promise = onFetch(target, request)
+      if (promise?.isHeld !== true) pending.push(promise)
+      return promise
+    },
+  }, { timeout: 1000 })
+  const flush = async () => {
+    await new Promise(done => setImmediate(done))
+    while (immediate.length) immediate.shift()()
+    await Promise.allSettled(pending)
+    while (immediate.length) immediate.shift()()
+    await new Promise(done => setImmediate(done))
+  }
+  await flush()
+  const descendants = node => [node, ...node.childNodes.flatMap(descendants)]
+  const isCard = node => { const names = String(node.className ?? '').split(' '); return names.includes('card') || names.includes('row') || names.includes('lost') }
+  return {
+    node: get, requests, flush, documentEvents, windowEvents,
+    poll: async next => { if (next !== undefined) model = next; scheduled(); await flush() },
+    openView: (view, ...folds) => openBoardView({ node: get }, view, ...folds),
+    inputs: node => descendants(node).filter(one => one.tag === 'textarea'),
+    cards: () => descendants(get('board')).filter(isCard),
+    buttons: node => descendants(node).filter(one => one.tag === 'button'),
+  }
+}
+
+test('a row sends a new message id for the same words after its earlier message settled behind a newer message', async () => {
+  const { servePage } = await import('../hooks/serve.ts')
+  const { shownMessage } = await import('../hooks/messaging.ts')
+  const { openBoardView, pageDom } = await import('./e2e/lib/surfaces.mjs')
+  const now = Date.now()
+  const connection = { id: 'c-row', agent: 'claude', session: 'row-session', surface: SURFACE_IDS.claude, turn: 'session', scope: 'session', expires: now + 120000 }
+  const rowFile = `## Synthetic\n<!-- auto session=abcdef01 agent=claude resume=row-session state=waiting updated=${new Date(now).toISOString()} -->\n### Row delivery\n- [ ] Next step\n<!-- /auto session=abcdef01 -->\n`
+  const group = { now, repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] }
+  const rowView = buildView(parseProgress(rowFile), [], null, now, 0, {}, EN)
+  const modelOf = messages => serveModel(rowView, [], EN, new Set(), false, { connections: [connection], messages }, false, group)
+
+  // Path 1: M1 acknowledged and superseded by peer M2 before the page polls -> second press with same words sends new id.
+  let store = { messages: [] }
+  const page = await pageDom(servePage(EN, 'synthetic'), modelOf(store.messages), async request => {
+    const { id, text, connection: target, turn } = request.body
+    const existing = store.messages.find(one => one.id === id)
+    if (existing) return { ok: true, json: async () => ({ note: EN.messagesQueued, receipt: shownMessage(existing) }) }
+    store = queueMessage(store, { id, target, turn, text }, 'board', connection, now).state
+    return { ok: true, json: async () => ({ note: EN.messagesQueued, receipt: shownMessage(store.messages.find(one => one.id === id)) }) }
+  })
+  openBoardView(page, 'all', EN.pgOthers)
+  const sendWords = async words => {
+    const card = page.cards().find(one => page.inputs(one).length)
+    page.inputs(card)[0].value = words
+    page.buttons(card).find(one => one.textContent === EN.serveSend('Claude')).click()
+    await page.flush()
+  }
+  await sendWords('Continue')
+  const firstId = page.requests[0].body.id
+  const claimed = claimMessages(store, connection, now + 1, 'a1b2c3').state
+  store = messageReceipt(claimed, connection, { id: firstId, nonce: 'a1b2c3', status: 'acknowledged', reply: 'ACK a1b2c3' }, now + 2)
+  store = queueMessage(store, { id: 'AB-PEER-2', target: connection.id, turn: connection.turn, text: 'Peer note' }, 'codex:peer-1', connection, now + 3).state
+  store = claimMessages(store, connection, now + 3, 'p2a1b2').state
+  store = messageReceipt(store, connection, { id: 'AB-PEER-2', nonce: 'p2a1b2', status: 'acknowledged', reply: 'ACK p2a1b2' }, now + 3)
+  const supersededModel = modelOf(store.messages)
+  assert.equal(supersededModel.groups[0].rows[0].receipt.id, 'AB-PEER-2')
+  assert.equal(supersededModel.holdingIds?.includes(firstId), false)
+  await page.redraw(supersededModel)
+  await sendWords('Continue')
+  assert.equal(page.requests.length, 2)
+  const secondId = page.requests[1].body.id
+  assert.notEqual(secondId, firstId)
+  assert.deepEqual(store.messages.filter(one => one.from === 'board').map(one => one.id), [firstId, secondId])
+
+  // Holding uncertain receipt (OWNER_TIMEOUT) superseded by peer M2 keeps id X until M1 settles (dismissed / expired).
+  let bareStore = { messages: [] }
+  const barePage = await pageDom(servePage(EN, 'synthetic'), modelOf(bareStore.messages), async () => ({ ok: true, json: async () => ({ ok: true }) }))
+  openBoardView(barePage, 'all', EN.pgOthers)
+  const bareSend = async words => {
+    const card = barePage.cards().find(one => barePage.inputs(one).length)
+    barePage.inputs(card)[0].value = words
+    barePage.buttons(card).find(one => one.textContent === EN.serveSend('Claude')).click()
+    await barePage.flush()
+  }
+  await bareSend('Continue')
+  const bareId = barePage.requests[0].body.id
+  bareStore = queueMessage(bareStore, { id: bareId, target: connection.id, turn: connection.turn, text: 'Continue' }, 'board', connection, now).state
+  bareStore = claimMessages(bareStore, connection, now + 1, 'd4e5f6').state
+  bareStore = messageReceipt(bareStore, connection, { id: bareId, nonce: 'd4e5f6', status: 'uncertain', error: 'OWNER_TIMEOUT' }, now + 2)
+  bareStore = queueMessage(bareStore, { id: 'AB-PEER-3', target: connection.id, turn: connection.turn, text: 'Peer ping' }, 'codex:peer-1', connection, now + 3).state
+  const holdingModel = modelOf(bareStore.messages)
+  assert.equal(holdingModel.groups[0].rows[0].receipt.id, 'AB-PEER-3')
+  assert.equal(holdingModel.holdingIds.includes(bareId), true)
+  await barePage.redraw(holdingModel)
+
+  // Once M1 is dismissed while M2 still tops the row, M1 leaves holdingIds and the next send gets a fresh id.
+  bareStore = dismissMessage(bareStore, bareId, now + 4)
+  bareStore = claimMessages(bareStore, connection, now + 4, 'p3c4d5').state
+  bareStore = messageReceipt(bareStore, connection, { id: 'AB-PEER-3', nonce: 'p3c4d5', status: 'acknowledged', reply: 'ACK p3c4d5' }, now + 4)
+  const dismissedModel = modelOf(bareStore.messages)
+  assert.equal(dismissedModel.groups[0].rows[0].receipt.id, 'AB-PEER-3')
+  assert.equal(dismissedModel.holdingIds.includes(bareId), false)
+  await barePage.redraw(dismissedModel)
+  await bareSend('Continue')
+  assert.equal(barePage.requests.length, 2)
+  assert.notEqual(barePage.requests[1].body.id, bareId)
+})
+
+test('an ask card sends a new message id for the same words after its earlier answer settled behind a peer message', async () => {
+  const { servePage } = await import('../hooks/serve.ts')
+  const { shownMessage } = await import('../hooks/messaging.ts')
+  const { pageDom } = await import('./e2e/lib/surfaces.mjs')
+  const now = Date.now()
+
+  // Write your own on a connected Claude ask card: acknowledged M1 behind peer M2 releases both cardState and messageAttempts.
+  const claudeConn = { id: 'c-ask', agent: 'claude', session: 'ask-claude', surface: SURFACE_IDS.claude, turn: 'session', scope: 'session', expires: now + 120000 }
+  const askFile = `## Synthetic\n<!-- auto session=abcdef02 agent=claude resume=ask-claude state=waiting updated=${new Date(now).toISOString()} -->\n### Ask card\n- [?] Continue?\n<!-- /auto session=abcdef02 -->\n`
+  const group = { now, repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] }
+  const askView = buildView(parseProgress(askFile), [], null, now, 0, {}, EN)
+  const claudeModelOf = messages => serveModel(askView, [], EN, new Set(), false, { connections: [claudeConn], messages }, false, group)
+  let store = { messages: [] }
+  const post = async request => {
+    const { id, text, connection: target, turn, asked } = request.body
+    const existing = store.messages.find(one => one.id === id)
+    if (existing) return { ok: true, json: async () => ({ note: EN.messagesQueued, receipt: shownMessage(existing) }) }
+    const answers = claudeModelOf(store.messages).asks.find(one => one.text === asked)?.questionId
+    store = queueMessage(store, { id, target, turn, text, ...(answers === undefined ? {} : { answers }) }, 'board', claudeConn, now).state
+    return { ok: true, json: async () => ({ note: EN.messagesQueued, receipt: shownMessage(store.messages.find(one => one.id === id)) }) }
+  }
+  const page = await pageDom(servePage(EN, 'synthetic'), claudeModelOf(store.messages), post)
+  page.cards().flatMap(one => page.buttons(one)).find(one => one.textContent === EN.pgWriteOwn).click()
+  const askBox = page.cards().find(one => page.inputs(one).length)
+  page.inputs(askBox)[0].value = 'Continue'
+  page.buttons(askBox).find(one => one.textContent === EN.serveSend('Claude')).click()
+  await page.flush()
+  const firstId = page.requests[0].body.id
+  store = claimMessages(store, claudeConn, now + 1, '112233').state
+  store = messageReceipt(store, claudeConn, { id: firstId, nonce: '112233', status: 'acknowledged', reply: 'ACK 112233' }, now + 2)
+  store = queueMessage(store, { id: 'AB-ASK-PEER', target: claudeConn.id, turn: claudeConn.turn, text: 'Peer ask note' }, 'codex:peer-1', claudeConn, now + 3).state
+  store = claimMessages(store, claudeConn, now + 3, 'pa1122').state
+  store = messageReceipt(store, claudeConn, { id: 'AB-ASK-PEER', nonce: 'pa1122', status: 'acknowledged', reply: 'ACK pa1122' }, now + 3)
+  const superseded = claudeModelOf(store.messages)
+  assert.equal(superseded.asks[0].receipt.id, 'AB-ASK-PEER')
+  await page.redraw(superseded)
+  const writeAgain = page.cards().flatMap(one => page.buttons(one)).find(one => one.textContent === EN.pgWriteOwn)
+  assert.ok(writeAgain, 'Write your own ask card must reset to ask mode when M1 acknowledged behind peer M2')
+  writeAgain.click()
+  const askBox2 = page.cards().find(one => page.inputs(one).length)
+  page.inputs(askBox2)[0].value = 'Continue'
+  page.buttons(askBox2).find(one => one.textContent === EN.serveSend('Claude')).click()
+  await page.flush()
+  assert.equal(page.requests.length, 2)
+  const secondId = page.requests[1].body.id
+  assert.notEqual(secondId, firstId)
+  assert.deepEqual(store.messages.filter(one => one.from === 'board').map(one => one.id), [firstId, secondId])
+  assert.equal(store.messages.find(one => one.id === secondId)?.text, 'Continue')
+
+  // Non-Claude picked choice: rejected / turn-ended M1 behind peer M2 resets choices & mints new id; acknowledged choice stays answered.
+  const codexConn = { id: 'c-codex-ask', agent: 'codex', session: 'ask-codex', surface: SURFACE_IDS.codexDaemon, turn: 'session', scope: 'session', expires: now + 120000 }
+  const codexFile = `## Synthetic\n<!-- auto session=abcdef03 agent=codex resume=ask-codex state=waiting updated=${new Date(now).toISOString()} -->\n### Codex ask card\n- [?] Yes or No?\n<!-- /auto session=abcdef03 -->\n`
+  const codexView = buildView(parseProgress(codexFile), [], null, now, 0, {}, EN)
+  const codexModelOf = messages => serveModel(codexView, [], EN, new Set(), false, { connections: [codexConn], messages }, false, group, RECEIVER_ROUTES)
+  let codexStore = { messages: [] }
+  const codexPage = await pageDom(servePage(EN, 'synthetic'), codexModelOf(codexStore.messages), async request => {
+    const { id, text, connection: target, turn, asked } = request.body
+    const existing = codexStore.messages.find(one => one.id === id)
+    if (existing) return { ok: true, json: async () => ({ note: EN.messagesQueued, receipt: shownMessage(existing) }) }
+    const answers = codexModelOf(codexStore.messages).asks.find(one => one.text === asked)?.questionId
+    codexStore = queueMessage(codexStore, { id, target, turn, text, ...(answers === undefined ? {} : { answers }) }, 'board', codexConn, now).state
+    return { ok: true, json: async () => ({ note: EN.messagesQueued, receipt: shownMessage(codexStore.messages.find(one => one.id === id)) }) }
+  })
+  const shownBtn = btn => { for (let one = btn; one; one = one.parentNode) if (one.hidden === true || one.inert === true && one !== btn) return false; return true }
+  const pickYesBtn = () => codexPage.cards().flatMap(one => codexPage.buttons(one)).find(one => one.className === 'choice' && one.textContent === 'Yes' && shownBtn(one))
+  const sendChoice = () => {
+    const choice = pickYesBtn()
+    const sendBtn = codexPage.cards().flatMap(one => codexPage.buttons(one)).find(one => one.className === 'answer-send')
+    assert.ok(choice && sendBtn, 'Yes choice and answer-send button must be shown')
+    choice.click()
+    sendBtn.click()
+  }
+  sendChoice()
+  await codexPage.flush()
+  const pick1 = codexPage.requests[0].body.id
+  codexStore = claimMessages(codexStore, codexConn, now + 1, '445566').state
+  codexStore = messageReceipt(codexStore, codexConn, { id: pick1, nonce: '445566', status: 'rejected', error: 'STOPPED' }, now + 2)
+  codexStore = queueMessage(codexStore, { id: 'AB-CODEX-PEER', target: codexConn.id, turn: codexConn.turn, text: 'Peer codex note' }, 'claude:peer-2', codexConn, now + 3).state
+  codexStore = claimMessages(codexStore, codexConn, now + 3, 'pc1122').state
+  codexStore = messageReceipt(codexStore, codexConn, { id: 'AB-CODEX-PEER', nonce: 'pc1122', status: 'acknowledged', reply: 'ACK pc1122' }, now + 3)
+  await codexPage.redraw(codexModelOf(codexStore.messages))
+  assert.ok(pickYesBtn(), 'failed picked choice behind peer M2 must re-expose Yes button')
+  sendChoice()
+  await codexPage.flush()
+  const pick2 = codexPage.requests[1].body.id
+  assert.notEqual(pick2, pick1)
+
+  // Acknowledged picked choice behind a new peer message keeps answered state (does not reset).
+  codexStore = claimMessages(codexStore, codexConn, now + 4, '778899').state
+  codexStore = messageReceipt(codexStore, codexConn, { id: pick2, nonce: '778899', status: 'acknowledged', reply: 'ACK 778899' }, now + 5)
+  codexStore = queueMessage(codexStore, { id: 'AB-CODEX-PEER-2', target: codexConn.id, turn: codexConn.turn, text: 'Peer codex note 2' }, 'claude:peer-2', codexConn, now + 6).state
+  codexStore = claimMessages(codexStore, codexConn, now + 6, 'pc3344').state
+  codexStore = messageReceipt(codexStore, codexConn, { id: 'AB-CODEX-PEER-2', nonce: 'pc3344', status: 'acknowledged', reply: 'ACK pc3344' }, now + 6)
+  await codexPage.redraw(codexModelOf(codexStore.messages))
+  assert.equal(pickYesBtn(), undefined)
+})
+
+test('a settled message releases its attempt id when the row is hidden from receipt rendering or the poll lands under a held pointer or 304', async () => {
+  const { servePage } = await import('../hooks/serve.ts')
+  const { shownMessage } = await import('../hooks/messaging.ts')
+  const now = Date.now()
+  const connection = { id: 'c-hid', agent: 'claude', session: 'hidden-session', surface: SURFACE_IDS.claude, turn: 'session', scope: 'session', expires: now + 120000 }
+  const openFile = `## Synthetic\n<!-- auto session=abcdef04 agent=claude resume=hidden-session state=waiting updated=${new Date(now).toISOString()} -->\n### Hidden row\n- [ ] Step one\n<!-- /auto session=abcdef04 -->\n`
+  const doneFile = `## Synthetic\n<!-- auto session=abcdef04 agent=claude resume=hidden-session state=waiting updated=${new Date(now).toISOString()} -->\n### Hidden row\n- [x] Step one\n<!-- /auto session=abcdef04 -->\n`
+  const group = { now, repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] }
+  const openView = buildView(parseProgress(openFile), [], null, now, 0, {}, EN)
+  const doneView = buildView(parseProgress(doneFile), [], null, now, 0, {}, EN)
+  const modelOf = (view, messages) => serveModel(view, [], EN, new Set(), false, { connections: [connection], messages }, false, group)
+
+  // Sub-cases A, B, C: hidden Done shelf (no receiptLine), held pointer (isHeld), resize draw(pg.model), out-of-order poll + 304 unchanged.
+  let store = { messages: [] }
+  let boardAnswer = null
+  const page = await runHarnessPage(servePage(EN, 'synthetic'), modelOf(openView, []), async (target, arg) => {
+    if (target.startsWith('/api/board')) return boardAnswer ?? { ok: true, json: async () => ({ ok: true, model: arg, now: 1 }) }
+    const { id, text, connection: targetId, turn } = arg.body
+    store = queueMessage(store, { id, target: targetId, turn, text }, 'board', connection, now).state
+    return { ok: true, json: async () => ({ ok: true, note: EN.messagesQueued, receipt: shownMessage(store.messages.find(one => one.id === id)) }) }
+  })
+  page.openView('all', EN.pgOthers)
+  const sendOnRow = async words => {
+    const card = page.cards().find(one => page.inputs(one).length)
+    page.inputs(card)[0].value = words
+    page.buttons(card).find(one => one.textContent === EN.serveSend('Claude')).click()
+    await page.flush()
+  }
+
+  // Sub-case A: row moves to Done while M1 settles behind peer M2 (no receiptLine called on Done), then reopens -> new id.
+  await sendOnRow('Continue')
+  const idA = page.requests[0].body.id
+  store = claimMessages(store, connection, now + 1, 'aa1122').state
+  store = messageReceipt(store, connection, { id: idA, nonce: 'aa1122', status: 'acknowledged', reply: 'ACK aa1122' }, now + 2)
+  store = queueMessage(store, { id: 'AB-DONE-PEER', target: connection.id, turn: connection.turn, text: 'Peer done' }, 'codex:peer-1', connection, now + 2).state
+  store = claimMessages(store, connection, now + 2, 'pd1122').state
+  store = messageReceipt(store, connection, { id: 'AB-DONE-PEER', nonce: 'pd1122', status: 'acknowledged', reply: 'ACK pd1122' }, now + 2)
+  await page.poll(modelOf(doneView, store.messages))
+  await page.poll(modelOf(openView, store.messages))
+  await sendOnRow('Continue')
+  const idB = page.requests[1].body.id
+  assert.notEqual(idB, idA, 'Done shelf without receiptLine must still release settled attempt id')
+
+  // Sub-case B & C part 1: resize draw(pg.model) while holding keeps idB; held pointer (isHeld) poll releases settled idB.
+  page.windowEvents.resize?.forEach(fn => fn())
+  await page.flush()
+  store = claimMessages(store, connection, now + 3, 'bb3344').state
+  store = messageReceipt(store, connection, { id: idB, nonce: 'bb3344', status: 'acknowledged', reply: 'ACK bb3344' }, now + 4)
+  store = queueMessage(store, { id: 'AB-HELD-PEER', target: connection.id, turn: connection.turn, text: 'Peer held' }, 'codex:peer-1', connection, now + 5).state
+  store = claimMessages(store, connection, now + 5, 'ph1122').state
+  store = messageReceipt(store, connection, { id: 'AB-HELD-PEER', nonce: 'ph1122', status: 'acknowledged', reply: 'ACK ph1122' }, now + 5)
+  page.documentEvents.pointerdown?.forEach(fn => fn({ pointerId: 1 }))
+  await page.poll(modelOf(openView, store.messages))
+  page.documentEvents.pointerup?.forEach(fn => fn({ pointerId: 1 }))
+  await page.flush()
+  // Next poll after release draws the row enabled again; omit holdingIds to prove the held-pointer poll itself deleted idB.
+  const { holdingIds: _omitted, ...reEnableOnly } = modelOf(openView, store.messages)
+  await page.poll(reEnableOnly)
+  await sendOnRow('Continue')
+  const idC = page.requests[2].body.id
+  assert.notEqual(idC, idB, 'held-pointer poll must reconcile holdingIds and release settled attempt id')
+
+  // Sub-case C part 2: post-settlement poll lands BEFORE in-flight /api/act resolves, then nativeAct refresh() gets 304 unchanged -> still releases!
+  store = { messages: [] }
+  let resolveHeld
+  const delayedPage = await runHarnessPage(servePage(EN, 'synthetic'), modelOf(openView, []), (target, arg) => {
+    if (target.startsWith('/api/board')) return boardAnswer ?? { ok: true, json: async () => ({ ok: true, model: arg, now: 1 }) }
+    const { id, text, connection: targetId, turn } = arg.body
+    store = queueMessage(store, { id, target: targetId, turn, text }, 'board', connection, now + 10).state
+    const queuedSnap = shownMessage(store.messages.find(one => one.id === id))
+    if (resolveHeld === undefined) {
+      const p = new Promise(resolve => { resolveHeld = () => resolve({ ok: true, json: async () => ({ ok: true, note: EN.messagesQueued, receipt: queuedSnap }) }) })
+      p.isHeld = true
+      return p
+    }
+    return { ok: true, json: async () => ({ ok: true, note: EN.messagesQueued, receipt: shownMessage(store.messages.find(one => one.id === id)) }) }
+  })
+  delayedPage.openView('all', EN.pgOthers)
+  const sendDelayed = async words => {
+    const card = delayedPage.cards().find(one => delayedPage.inputs(one).length)
+    delayedPage.inputs(card)[0].value = words
+    delayedPage.buttons(card).find(one => one.textContent === EN.serveSend('Claude')).click()
+    await delayedPage.flush()
+  }
+  await sendDelayed('Continue')
+  const idRace = delayedPage.requests[0].body.id
+  store = claimMessages(store, connection, now + 11, 'cc5566').state
+  store = messageReceipt(store, connection, { id: idRace, nonce: 'cc5566', status: 'acknowledged', reply: 'ACK cc5566' }, now + 12)
+  store = queueMessage(store, { id: 'AB-RACE-PEER', target: connection.id, turn: connection.turn, text: 'Peer race' }, 'codex:peer-1', connection, now + 13).state
+  store = claimMessages(store, connection, now + 13, 'pr1122').state
+  store = messageReceipt(store, connection, { id: 'AB-RACE-PEER', nonce: 'pr1122', status: 'acknowledged', reply: 'ACK pr1122' }, now + 13)
+  // Post-settlement poll arrives first while attempt.sending is still open!
+  await delayedPage.poll(modelOf(openView, store.messages))
+  // Now /api/act resolves with earlier queued receipt, and its refresh() receives 304 unchanged!
+  boardAnswer = { ok: false, status: 304 }
+  resolveHeld()
+  await delayedPage.flush()
+  boardAnswer = null
+  await sendDelayed('Continue')
+  assert.notEqual(delayedPage.requests.at(-1).body.id, idRace, '304 refresh after out-of-order settlement poll must release attempt id')
+
+  // Sub-case D: /api/act immediately returns a settled shownMessage receipt (target/to fields, no isMailbox boolean).
+  const codexConn = { id: 'c-imm', agent: 'codex', session: 'imm-s1', surface: SURFACE_IDS.codexDaemon, turn: 'session', scope: 'session', expires: now + 120000 }
+  const mailboxIdImm = mailboxId('codex', 'imm-s1')
+  const immCases = [
+    { label: 'acknowledged', agent: 'claude', conn: connection, receipt: id => ({ id, target: connection.id, to: 'claude:hidden-session', status: 'acknowledged', error: '', awaitsAck: undefined }) },
+    { label: 'rejected', agent: 'codex', conn: codexConn, receipt: id => ({ id, target: codexConn.id, to: 'codex:imm-s1', status: 'rejected', error: 'STOPPED' }) },
+    { label: 'TURN_ABORTED', agent: 'codex', conn: codexConn, receipt: id => ({ id, target: codexConn.id, to: 'codex:imm-s1', status: 'uncertain', error: 'TURN_ABORTED' }) },
+    { label: 'opencode UNCONFIRMED', agent: 'opencode', conn: { id: mailboxId('opencode', 'imm-oc'), agent: 'opencode', session: 'imm-oc', surface: SURFACE_IDS.cli, turn: 'session', scope: 'mailbox', expires: now + 120000 }, receipt: id => ({ id, target: mailboxId('opencode', 'imm-oc'), to: 'opencode:imm-oc', status: 'uncertain', error: 'UNCONFIRMED' }) },
+    { label: 'mailbox handed', agent: 'codex', conn: { id: mailboxIdImm, agent: 'codex', session: 'imm-s1', surface: SURFACE_IDS.cli, turn: 'session', scope: 'mailbox', expires: now + 120000 }, receipt: id => ({ id, target: mailboxIdImm, to: 'codex:imm-s1', status: 'accepted', error: '' }) },
+  ]
+  for (const one of immCases) {
+    const immFile = `## Synthetic\n<!-- auto session=abcdef05 agent=${one.agent} resume=${one.conn.session} state=waiting updated=${new Date(now).toISOString()} -->\n### Immediate ${one.label}\n- [ ] Step\n<!-- /auto session=abcdef05 -->\n`
+    const immView = buildView(parseProgress(immFile), [], null, now, 0, {}, EN)
+    const immMsgArg = one.conn.scope === 'mailbox' ? { connections: [], mailboxes: [one.conn], messages: [] } : { connections: [one.conn], messages: [] }
+    const immModel = serveModel(immView, [], EN, new Set(), false, immMsgArg, false, group, RECEIVER_ROUTES)
+    const immPage = await runHarnessPage(servePage(EN, 'synthetic'), immModel, async (target, req) => {
+      if (target.startsWith('/api/board')) return { ok: true, json: async () => ({ ok: true, model: immModel, now: 1 }) }
+      return { ok: true, json: async () => ({ ok: true, note: EN.messagesQueued, receipt: one.receipt(req.body.id) }) }
+    })
+    immPage.openView('all', EN.pgOthers)
+    const sendImm = async () => {
+      const card = immPage.cards().find(cardNode => immPage.inputs(cardNode).length)
+      immPage.inputs(card)[0].value = 'Continue'
+      immPage.buttons(card).find(btn => /Send|Queue/.test(btn.textContent)).click()
+      await immPage.flush()
+    }
+    await sendImm()
+    await sendImm()
+    assert.notEqual(immPage.requests[1].body.id, immPage.requests[0].body.id, `immediate ${one.label} receipt must release attempt id`)
+  }
+})
+
+test('an OpenCode unconfirmed wake frees its card and attempt id for the same words while another agent in UNCONFIRMED still holds', async () => {
+  const { servePage, handledOnly } = await import('../hooks/serve.ts')
+  const { UNCONFIRMED, shownMessage } = await import('../hooks/messaging.ts')
+  const { openBoardView, pageDom } = await import('./e2e/lib/surfaces.mjs')
+  const now = Date.now()
+  const ocFile = `## Synthetic\n<!-- auto session=abcdef06 agent=opencode resume=oc-session1 state=waiting updated=${new Date(now).toISOString()} -->\n### OpenCode wake\n- [?] Continue?\n<!-- /auto session=abcdef06 -->\n`
+  const cxFile = `## Synthetic\n<!-- auto session=abcdef07 agent=codex resume=cx-session2 state=waiting updated=${new Date(now).toISOString()} -->\n### Codex ask\n- [?] Hold?\n<!-- /auto session=abcdef07 -->\n`
+  const group = { now, repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] }
+  const ocView = buildView(parseProgress(ocFile), [], null, now, 0, {}, EN)
+  const cxView = buildView(parseProgress(cxFile), [], null, now, 0, {}, EN)
+  const ocBox = enrollMailbox({ messages: [] }, 'opencode', 'oc-session1', SURFACE_IDS.cli, now, 43_200_000).mailboxes[0]
+  const cxBox = enrollMailbox({ messages: [] }, 'codex', 'cx-session2', SURFACE_IDS.cli, now, 43_200_000).mailboxes[0]
+
+  const ocModelOf = (messages, isLan = false) => serveModel(ocView, [], EN, new Set(), isLan, isLan ? handledOnly({ connections: [], mailboxes: [ocBox], messages }) : { connections: [], mailboxes: [ocBox], messages }, false, group, RECEIVER_ROUTES)
+  let store = { messages: [], mailboxes: [ocBox] }
+  const ocPage = await pageDom(servePage(EN, 'synthetic'), ocModelOf(store.messages), async request => {
+    const { id, text, connection: target, turn, asked } = request.body
+    const existing = store.messages.find(one => one.id === id)
+    if (existing) return { ok: true, json: async () => ({ note: EN.messagesQueued, receipt: shownMessage(existing) }) }
+    const answers = ocModelOf(store.messages).asks.find(one => one.text === asked)?.questionId
+    store = queueMessage(store, { id, target, turn, text, ...(answers === undefined ? {} : { answers }) }, 'board', ocBox, now).state
+    return { ok: true, json: async () => ({ note: EN.messagesQueued, receipt: shownMessage(store.messages.find(one => one.id === id)) }) }
+  })
+  ocPage.cards().flatMap(one => ocPage.buttons(one)).find(one => one.textContent === EN.pgWriteOwn).click()
+  const ocCard0 = ocPage.cards().find(one => ocPage.inputs(one).length)
+  ocPage.inputs(ocCard0)[0].value = 'Continue'
+  ocPage.cards().flatMap(one => ocPage.buttons(one)).find(one => one.textContent === EN.serveSend('OpenCode')).click()
+  await ocPage.flush()
+  const firstId = ocPage.requests[0].body.id
+  const taken = takeMailboxMessage(store, 'opencode', 'oc-session1', SURFACE_IDS.cli, now + 1, 43_200_000, '123456', 'a1b2c3d4e5f6')
+  const attempted = attemptMailboxMessage(taken.state, 'opencode', 'oc-session1', 'a1b2c3d4e5f6', now + 2)
+  const unconfirmed = pruneMessages(attempted, now + 31 * 60_000)
+  assert.deepEqual([unconfirmed.messages[0].status, unconfirmed.messages[0].error], ['uncertain', UNCONFIRMED])
+  const localAfter = ocModelOf(unconfirmed.messages, false)
+  const lanAfter = ocModelOf(unconfirmed.messages, true)
+  assert.equal(localAfter.asks[0].isSending, false)
+  assert.deepEqual(localAfter.holdingIds, [])
+  assert.deepEqual(localAfter.view.needs.handled, [])
+  assert.deepEqual(lanAfter.view.needs.handled, [])
+
+  await ocPage.redraw(localAfter)
+  assert.ok(ocPage.cards().flatMap(one => ocPage.buttons(one)).some(one => one.textContent === EN.serveCopyMessage))
+  const writeOwnBtn = ocPage.cards().flatMap(one => ocPage.buttons(one)).find(one => one.textContent === EN.pgWriteOwn)
+  assert.ok(writeOwnBtn, 'UNCONFIRMED OpenCode ask card must reset to offer answers again')
+  writeOwnBtn.click()
+  const ocCard1 = ocPage.cards().find(one => ocPage.inputs(one).length)
+  ocPage.inputs(ocCard1)[0].value = 'Continue'
+  ocPage.cards().flatMap(one => ocPage.buttons(one)).find(one => one.textContent === EN.serveSend('OpenCode')).click()
+  await ocPage.flush()
+  assert.equal(ocPage.requests.length, 2)
+  assert.notEqual(ocPage.requests[1].body.id, firstId)
+
+  // Non-OpenCode (codex) in UNCONFIRMED (B18) must still hold its session on local and LAN.
+  const cxAskId = serveModel(cxView, [], EN, new Set(), false, { connections: [], mailboxes: [cxBox], messages: [] }, false, group, RECEIVER_ROUTES).asks[0].questionId
+  const cxQueued = queueMessage({ messages: [], mailboxes: [cxBox] }, { id: 'm-cx-unc', target: cxBox.id, turn: 'session', text: 'Hold', ...(cxAskId === undefined ? {} : { answers: cxAskId }) }, 'board', cxBox, now).state
+  const cxTaken = takeMailboxMessage(cxQueued, 'codex', 'cx-session2', SURFACE_IDS.cli, now + 1, 43_200_000, '654321', 'f6e5d4c3b2a1').state
+  const cxHeld = cxTaken.messages.map(one => ({ ...one, status: 'uncertain', error: UNCONFIRMED }))
+  const cxLocal = serveModel(cxView, [], EN, new Set(), false, { connections: [], mailboxes: [cxBox], messages: cxHeld }, false, group, RECEIVER_ROUTES)
+  const cxLan = serveModel(cxView, [], EN, new Set(), true, handledOnly({ connections: [], mailboxes: [cxBox], messages: cxHeld }), false, group, RECEIVER_ROUTES)
+  assert.equal(cxLocal.asks[0].isSending, true)
+  assert.equal(cxLocal.view.needs.handled.length, 1)
+  assert.equal(cxLan.view.needs.handled.length, 1)
+  assert.deepEqual(cxLocal.holdingIds, ['m-cx-unc'])
+})
+

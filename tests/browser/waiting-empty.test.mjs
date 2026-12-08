@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { registerHooks } from 'node:module'
 import { test } from 'node:test'
+import { BoardPage } from './board-page.mjs'
 import { chromium } from './fixture.mjs'
 
 const loader = registerHooks({ resolve(specifier, context, next) {
@@ -153,4 +154,111 @@ test('folded Needs you rows show whole answer buttons at 1280 and 375 px in all 
     }
   } finally { await browser.close() }
   assert.deepEqual(clipped, [], 'answer text fits its button and each button fits its row')
+})
+
+const historyQuestion = '24 hours or 7 days of history?'
+const historyChoices = ['24 hours', '7 days']
+const waitingProjects = [
+  ['Synthetic analytics', historyQuestion, historyChoices],
+  ['Ocean model', 'Which synthetic forecast should we use?', ['Use the short-range ocean forecast', 'Use the long-range ocean forecast']],
+  ['Chart review and validation', 'Which synthetic figures should we review?', ['Review the preliminary charts', 'Review the comparison charts']],
+]
+
+const withWaitingProjects = async run => {
+  const source = waitingProjects.map(([project, question, options], index) => [
+    `## ${project}`,
+    `<!-- auto session=abcd123${index} agent=codex state=waiting updated=2026-10-30T11:59:00Z -->`,
+    '### Review the synthetic report',
+    `- [?] ${question}`,
+    `<!-- options=${JSON.stringify(options)} -->`,
+    `<!-- /auto session=abcd123${index} -->`,
+  ].join('\n')).join('\n\n')
+  const model = modelOf(source, STRINGS.en)
+  const historyAsk = model.asks.find(ask => ask.text === historyQuestion)
+  historyAsk.send = 'send'
+  const browser = await chromium.launch({ headless: true })
+  try {
+    const page = await browser.newPage({ reducedMotion: 'reduce' })
+    const requests = []
+    await page.route('**/*', async route => {
+      const request = route.request()
+      const path = new URL(request.url()).pathname
+      if (path === '/api/board') await route.fulfill({ json: { model } })
+      else if (path === '/') await route.fulfill({ contentType: 'text/html', body: servePage(STRINGS.en, 'synthetic') })
+      else if (path === '/api/act') {
+        requests.push({ method: request.method(), path, body: request.postDataJSON() })
+        await route.fulfill({ json: { ok: true, note: 'Synthetic send accepted.' } })
+      } else await route.fulfill({ status: 404, body: '' })
+    })
+    await run(page, new BoardPage(page), requests)
+  } finally { await browser.close() }
+}
+
+test('Needs you rows keep project names readable at 1280 and 1600 px', { timeout: 60_000 }, async () => {
+  await withWaitingProjects(async (page, board) => {
+    const obscured = []
+    for (const width of [1280, 1600]) {
+      await page.setViewportSize({ width, height: 800 })
+      await board.open('https://agent-board.example.test/?t=synthetic')
+      await page.evaluate(() => document.fonts.ready)
+      for (const [project, question] of waitingProjects) {
+        const row = board.question(question)
+        const name = row.locator('.c-meta > span').filter({ hasText: project.slice(0, 8) })
+        const measured = await name.evaluate((node, fullName) => {
+          const range = document.createRange()
+          range.setStart(node.firstChild, 0)
+          range.setEnd(node.firstChild, Math.min(8, fullName.length))
+          const prefix = range.getBoundingClientRect()
+          const clipRight = Math.min(node.getBoundingClientRect().right, node.parentElement.getBoundingClientRect().right)
+          range.selectNodeContents(node)
+          const whole = node.textContent === fullName && range.getBoundingClientRect().right <= clipRight + 1
+          const canvas = document.createElement('canvas').getContext('2d')
+          canvas.font = getComputedStyle(node).font
+          const ellipsis = getComputedStyle(node).textOverflow === 'ellipsis' ? canvas.measureText('…').width : 0
+          return { whole, prefixFits: prefix.right + ellipsis <= clipRight + 1, title: node.title }
+        }, project)
+        if (!measured.whole && (!measured.prefixFits || measured.title !== project)) obscured.push({ width, project, ...measured })
+      }
+      const detail = await board.openQuestion(historyQuestion)
+      const meta = detail.locator(width === 1280 ? '.c-meta' : '.d-meta')
+      assert.ok((await meta.innerText()).includes(waitingProjects[0][0]), `full project in the opened card at ${width}px`)
+    }
+    assert.deepEqual(obscured, [], 'each row shows the whole project or at least eight characters with a full tooltip')
+  })
+})
+
+test('opened Needs you cards show every choice and send the same answer as the row', { timeout: 60_000 }, async () => {
+  await withWaitingProjects(async (page, board, requests) => {
+    const open = () => board.open('https://agent-board.example.test/?t=synthetic')
+    const sendChoice = async container => {
+      const choice = container.getByRole('button', { name: '7 days', exact: true })
+      await choice.click()
+      assert.equal(await choice.getAttribute('aria-pressed'), 'true')
+      const send = container.getByRole('button', { name: 'Send', exact: true })
+      assert.equal(await send.isEnabled(), true)
+      const response = page.waitForResponse(result => new URL(result.url()).pathname === '/api/act')
+      await send.click()
+      assert.equal((await response).ok(), true)
+      assert.equal(requests.length, 1)
+      return requests.pop()
+    }
+    await page.setViewportSize({ width: 1280, height: 800 })
+    await open()
+    const rowRequest = await sendChoice(board.question(historyQuestion).locator('.c-line2'))
+    assert.equal(rowRequest.method, 'POST')
+    assert.equal(rowRequest.body.type, 'send')
+    assert.equal(rowRequest.body.text, '7 days')
+
+    const missing = []
+    for (const width of [1280, 1600]) {
+      await page.setViewportSize({ width, height: 800 })
+      await open()
+      const detail = await board.openQuestion(historyQuestion)
+      const contents = width === 1280 ? detail.locator('.card-fold') : detail
+      const labels = await contents.locator('button.choice:visible').allTextContents()
+      if (labels.join('|') === historyChoices.join('|')) assert.deepEqual(await sendChoice(contents), rowRequest)
+      else missing.push({ width, labels })
+    }
+    assert.deepEqual(missing, [], 'the opened card has one button per choice')
+  })
 })

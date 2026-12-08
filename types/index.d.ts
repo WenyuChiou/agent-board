@@ -76,6 +76,7 @@ export type QuestionRecord = {
   isUnresolved?: boolean
   resolvedAt?: number
   isArchived?: boolean
+  isDone?: boolean
 }
 
 export type QuestionLedger = {

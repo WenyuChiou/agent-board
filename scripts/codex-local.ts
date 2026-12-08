@@ -340,9 +340,9 @@ const isYamlMapping = (text: string): boolean => {
 // A name that was free when setup planned (`isFresh`) is created, never written over (#1693): a rename would replace a
 // file that landed there after the last check. A hard link of the finished temporary file places it whole in one step
 // and fails when the name is taken, and setup then stops as busy. Where a link is refused for any other reason, as on a
-// disk with no hard links, setup checks once more and renames, as for any other file: a file that lands between that
-// check and the rename is written over there, a stated limit.
-const atomic = (file: string, text: string | Buffer, current: () => void = () => {}, retryRecord = false, isFresh = false): void => {
+// disk with no hard links, setup checks again before falling back to a rename. A file that lands between that check
+// and the rename can be written over, a stated limit.
+const atomic = (file: string, text: string | Buffer, current: () => void = () => {}, isRenameRetryEnabled = false, isFresh = false): void => {
   mkdirSync(dirname(file), { recursive: true })
   const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`
   const fd = openSync(temporary, 'wx', 0o600)
@@ -364,7 +364,8 @@ const atomic = (file: string, text: string | Buffer, current: () => void = () =>
           isFree = false
           continue
         }
-        if (!retryRecord || process.platform !== 'win32' || !['EPERM', 'EACCES', 'EBUSY'].includes(String((error as { code?: string }).code)) || waited >= 250) throw error
+        // Windows can briefly refuse a rename while another program holds the file open.
+        if (!isRenameRetryEnabled || process.platform !== 'win32' || !['EPERM', 'EACCES', 'EBUSY'].includes(String((error as { code?: string }).code)) || waited >= 250) throw error
         const wait = Math.min(delay, 250 - waited)
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, wait)
         waited += wait
@@ -740,7 +741,7 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     // Last line of defence: whatever the plan, a path holding bytes that are not valid UTF-8 is not written over (#1607).
     if (now.bytes !== null && !isPlain(now.bytes)) throw new Error('INSTALL_CHANGED')
     if (isOurs(target, now, text)) return
-    atomic(target, text, () => unchanged(file, text), false, target.endsWith('.new') && (before.get(file) ?? NO_PATH).kind === 'none')
+    atomic(target, text, () => unchanged(file, text), true, target.endsWith('.new') && (before.get(file) ?? NO_PATH).kind === 'none')
     written(target, text)
     const real = realOf(target)
     if (real !== null) ours.add(real)

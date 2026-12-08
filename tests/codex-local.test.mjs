@@ -5391,7 +5391,7 @@ test('a report stopped by the lock names agent-board doctor', () => fixture(f =>
   const report = { session_id: session, title: 'Synthetic report', state: 'working', steps: ['- [~] Synthetic step'] }
   const direct = f.command(['--codex-report', '--lang', 'en'], report)
   assert.equal(direct.status, 1, direct.stderr)
-  assert.match(direct.stderr, /\(LOCK_BUSY\); run agent-board doctor to find out why\./)
+  assert.match(direct.stderr, /\(LOCK_BUSY\): .*Try again in 30 seconds; if it still fails, run agent-board doctor\./)
   const worker = join(f.root, 'agent-board-hook.mjs')
   const hooked = startOwn(worker, ['--hook-version', '1', '--codex-report', '--agent', 'codex'], {
     env: f.env, input: JSON.stringify(report), encoding: 'utf8', windowsHide: true, timeout: 10000,

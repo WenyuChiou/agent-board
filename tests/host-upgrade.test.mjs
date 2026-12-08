@@ -1808,6 +1808,46 @@ test('an update given --apply still asks first and writes nothing without a yes'
   assert.deepEqual(withoutDetails(snapshot(f.home)), before, 'no file changed on a no')
 })
 
+test('an update write that Windows refuses for a moment is retried and lands', { skip: process.platform !== 'win32' && 'setup retries refused renames only on Windows' }, async () => {
+  const person = '// another program changed this file\n'
+  for (const hasOutsideWrite of [false, true]) {
+    const f = fixture(['.config/opencode'])
+    await apply(f, ['opencode'])
+    const wanted = readFileSync(f.script)
+    olderScript(f)
+    const calls = join(f.world.root, 'rename-calls.txt')
+    const preload = f.world.write('update-fault.cjs', `const fs = require('node:fs')
+const rename = fs.renameSync
+let tries = 0
+fs.renameSync = (from, to) => {
+  if (to === ${JSON.stringify(f.script)}) {
+    fs.writeFileSync(${JSON.stringify(calls)}, String(++tries))
+    if (tries === 1) {
+      if (${hasOutsideWrite}) fs.writeFileSync(to, ${JSON.stringify(person)})
+      throw Object.assign(new Error('busy update target'), { code: 'EPERM' })
+    }
+  }
+  return rename(from, to)
+}
+require('node:module').syncBuiltinESMExports()
+`)
+    const env = { NODE_OPTIONS: `${f.env.NODE_OPTIONS} --require ${JSON.stringify(preload)}` }
+    if (hasOutsideWrite) {
+      const result = await run(f, [join(nextBuild(), 'scripts', 'setup-codex.mjs'), ...isolatedArgs(f), '--lang', 'en', '--agent', 'opencode', '--update', '--apply', '--json'], { timeoutMs: 60000, env })
+      assert.equal(result.status, 1, result.stderr)
+      assert.equal(JSON.parse(result.stderr).error.code, 'INSTALL_CHANGED')
+      assert.equal(readFileSync(f.script, 'utf8'), person)
+      assert.equal(readFileSync(calls, 'utf8'), '1')
+    } else {
+      const result = await update(f, [], { input: 'y\n', env })
+      const tries = readFileSync(calls, 'utf8')
+      checked(result, `setup --update after ${tries} rename attempts`)
+      assert.deepEqual(readFileSync(f.script), wanted)
+      assert.equal(tries, '2')
+    }
+  }
+})
+
 test('an update keeps a removed hook group removed and an agent turned off', async () => {
   const f = fixture(['.cursor', '.config/opencode'])
   await apply(f, ['cursor', 'opencode'])

@@ -2,6 +2,7 @@ import { ZH_TW } from './i18n'
 import type { Strings } from './i18n'
 import { BOARD_RESTARTED, HOLDER_LOST, MOVED_ON, UNCONFIRMED, agentOf, isEndedUncertain, isMailboxTarget } from './messaging'
 import type { Message } from './messaging'
+import { FUTURE_SKEW_MS } from './parse'
 import { relativeTime } from './view'
 
 // One status line for a message the board sent (plan-0.26.0.md B4, #1843), read from its stored receipt alone, so the
@@ -41,7 +42,8 @@ const unsureWhy = (one: StatusMessage, s: Strings): string =>
               : one.error === 'DISCONNECTED' || one.error === 'CONNECTION_LOST' ? s.statusWhyConnectionLost
                 : s.statusWhyNoAnswer
 
-// `reportedAt` is when the session last reported: an answer handed over before it reads Answered (owner, #1843 answer 5).
+// An answer handed over before a trusted report reads Answered (owner, #1843 answer 5).
+// A far-ahead stamp can reach here when the board has no first-seen time for the report.
 // Null for a message dismissed after it was handed out, which shows no line (answer 4).
 export const messageStatus = (one: StatusMessage, now: number, s: Strings = ZH_TW, reportedAt?: number): MessageStatus | null => {
   const shown = (state: StatusState, line: string, tone: StatusTone): MessageStatus => ({ state, line, tone, updatedAt: one.updated })
@@ -49,7 +51,8 @@ export const messageStatus = (one: StatusMessage, now: number, s: Strings = ZH_T
   const notDelivered = (why: string): MessageStatus => shown('notDelivered', s.statusNotDelivered(why), 'alert')
   if (one.error === 'DISMISSED') return one.status === 'rejected' ? notDelivered(s.statusWhyTakenBack) : null
   const isHanded = one.status === 'acknowledged' || one.status === 'accepted' || one.hasAccepted === true
-  if (one.answers !== undefined && isHanded && reportedAt !== undefined && reportedAt > one.updated) return shown('answered', s.statusAnswered, 'done')
+  const hasLaterReport = reportedAt !== undefined && reportedAt > one.updated && reportedAt - now <= FUTURE_SKEW_MS
+  if (one.answers !== undefined && isHanded && hasLaterReport) return shown('answered', s.statusAnswered, 'done')
   if (one.status === 'acknowledged') return shown('read', s.statusRead(replyOf(one)), 'done')
   // Once something took it, it is never said to be undelivered: a refusal after an acceptance reads Unsure (answer 4).
   if (one.status === 'rejected') return one.hasAccepted === true ? unsure(s.statusWhyDelivered)
