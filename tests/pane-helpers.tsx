@@ -26,7 +26,7 @@ import { emptyQuestions, migrationKey, observeQuestions, questionProofPath, ques
 import { sha256 } from '../hooks/sha256'
 import { RELEASE_0_18_1, RELEASE_0_20_5 } from './fixtures/released'
 import { memoryConnect } from './fixtures/connect-memory'
-import { traceHandlers } from './fixtures/limit-probe'
+import { nameLimitProbe, traceHandlers } from './fixtures/limit-probe'
 import { CONNECT_BOOTSTRAP, CONNECT_EXECUTE } from '../hooks/connect-worker'
 import { SETTINGS_CHANGED, SETTINGS_LOCKED, SETTINGS_LOCK_LEFT, SETTINGS_READ, SETTINGS_UNSAFE, SETTINGS_WRITE } from '../hooks/settings-script'
 import { LEDGER_LINK, LINK_EXISTS, LINK_KEPT_SOURCE, LINK_UNSUPPORTED, PENDING_COMMIT, PENDING_STAGE } from '../hooks/ledger-move'
@@ -45,7 +45,13 @@ const test = (name: string, configOrBody: TestConfig | TestBody, body?: TestBody
   const options = { autoConnect: false, ...config.options }
   pluginTest(name, { ...config, options }, async ($, on) => {
     if (options.autoConnect) automaticSetup.add(on)
-    await run($, on)
+    // #1786: the fixture's timing probe names the test it measures.
+    nameLimitProbe(name)
+    try {
+      await run($, on)
+    } finally {
+      nameLimitProbe(undefined)
+    }
   })
 }
 

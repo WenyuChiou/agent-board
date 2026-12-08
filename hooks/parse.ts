@@ -484,8 +484,8 @@ export const isStopped = (auto: ProgressAuto | null, now: number, updated = auto
 export const CODEX_MAY_BE_CLOSED_MS = 30 * 60_000
 
 // A waiting Codex block with a question that names no process and has been quiet
-// past CODEX_MAY_BE_CLOSED_MS (#1092). Its card stays in Needs you and only adds the
-// may-be-closed line and Archive: it is never a proof that the window closed. A
+// past CODEX_MAY_BE_CLOSED_MS (#1092). Its card moves to Earlier with Archive
+// available for review. This inference does not prove that the window closed. A
 // block with a process record, even one from another machine, is the process
 // check's to judge; a future or unknown time never qualifies.
 export const isMaybeClosed = (auto: ProgressAuto | null, steps: readonly { status: string }[], now: number, updated = auto?.updated ?? 0, isFuture = false): boolean =>

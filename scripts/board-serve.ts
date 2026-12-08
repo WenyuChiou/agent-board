@@ -48,6 +48,8 @@ import type { SettingsAgentControl } from './settings-agents'
 import { APPROVAL_DRAW_MS, APPROVAL_GRACE_MS, APPROVAL_KEY_MS, APPROVAL_MAX, APPROVAL_PAGE_MS, APPROVAL_PRESS_MS, APPROVAL_SECRET_MS, APPROVAL_WINDOW_MS, approvalOf, approvalPlace, approvalsOffFile, approvalsPayload, approvalsRefusedFile, approvalRefusalNote, approvalTitle, decisionOf, isAskingMode, journalStep, parseApprovalRefusal, pressProblem, readAsk, readPress } from '../hooks/approvals'
 import type { Approval, ApprovalDecision, ApprovalRefusal, ApprovalRefusalReason } from '../hooks/approvals'
 
+import type { LockRepair } from './doctor-fix'
+
 export type ServeOptions = {
   allowResume?: boolean
   // The receivers' records in place of the built-in ones (the tests' stand-in, see board-cli.ts).
@@ -101,6 +103,7 @@ export type ServeOptions = {
   // write (the note the terminal board shows), or null for an error of any other kind. A phone
   // on the network is told the file's name only, as it is never told progress.md's path.
   failure: (error: unknown, isLan: boolean) => string | null
+  repairLock?: () => LockRepair
   // False when the server cannot be found again (its address file could not be written): it
   // stops then, rather than run on where no one can reach it.
   onReady: (url: string, port: number) => boolean
@@ -158,6 +161,12 @@ const BOARD_HOLD_MS = 10_000
 const BOARD_FALLBACK_MS = 2000
 // Changes within this long of each other wake the waiting requests once.
 const BOARD_WAKE_MS = 25
+// Once more than PAGE_FORGET_OVER pages are known, pages silent for PAGE_FORGET_MS are forgotten.
+const PAGE_FORGET_MS = 300_000
+const PAGE_FORGET_OVER = 32
+// What a page a newer page took over is told. Only that page closes itself (#2141): a tab of a server that a newer
+// build replaced is told `{ moved: true }` alone and stays, so #2146 can reload it in place.
+const SUPERSEDED = { moved: true, superseded: true }
 // While a request waits on a working watch, the two watched paths are stat-ed this often (no file is read), so a watch
 // that set up but never reports is found and the timer takes over: the change still shows within 3 s.
 const BOARD_PROBE_MS = 1500
@@ -528,7 +537,7 @@ export const startServer = (o: ServeOptions): void => {
         if (isMoved || isSuperseded) {
           if (isMoved && id !== '') movedWaiting.delete(id)
           if (isMoved) res.once('finish', () => { if (movedWaiting.size === 0 && movedReleased) setImmediate(finish) })
-          json(res, 200, { moved: true })
+          json(res, 200, isSuperseded ? SUPERSEDED : { moved: true })
         } else isAnswered = answer()
       } catch {
         if (!res.headersSent) json(res, 500, {})
@@ -1073,8 +1082,17 @@ export const startServer = (o: ServeOptions): void => {
         held.seen = now
         if (req.headers['x-board-visible'] !== '0') held.watched = now
       }
-      // Pages that stopped asking long ago (a crashed window) are forgotten.
-      if (pages.size > 32) for (const [other, one] of pages) if (now - one.at > 300_000) pages.delete(other)
+      // Pages that stopped asking long ago (a crashed window) are forgotten, but never the newest: a page back from
+      // sleep must find its board, not be told it moved and close itself (#2141). A page forgotten is retired, so an
+      // older one that comes back is still superseded and never takes the newest page's place.
+      if (pages.size > PAGE_FORGET_OVER) {
+        for (const [other, one] of pages) {
+          if (now - one.at <= PAGE_FORGET_MS || one.seq >= activeMaxSeq) continue
+          pages.delete(other)
+          retirePage(other)
+          dropPageSecrets(other)
+        }
+      }
     }
     // A hidden tab waiting on the board (#359) is not someone using it: a tab left open behind others does not keep an idle
     // server, or the address a phone was given, alive. A tab in sight still counts while it waits, so the server does not
@@ -1106,7 +1124,7 @@ export const startServer = (o: ServeOptions): void => {
       }
       if (url.pathname === '/api/board') {
         // An older page stops asking: it shows one line that the board moved to the newer page (#265).
-        if (isReplaced) return json(res, 200, { moved: true })
+        if (isReplaced) return json(res, 200, SUPERSEDED)
         // A file the board cannot read is named on the page, which would otherwise say it is offline. The page
         // is always the grouped one; the old ?group=agent address asks for what every address gets now.
         const ifNoneMatch = req.headers['if-none-match']
@@ -1178,7 +1196,7 @@ export const startServer = (o: ServeOptions): void => {
           // line stays `now` but the card's text changes, so the pages that wait are woken too.
           if (messaging.holdIsLong(hold, now) !== wasLong) wakeAll()
         }
-        return json(res, 200, { ...o.ping, sending: [...sending].filter(one => !one.startsWith('card:')).length + (codexReceiver?.sending() ?? 0) + (codexAppReceiver?.sending() ?? 0) + (codexCliReceiver?.sending() ?? 0) + (openclawReceiver?.sending() ?? 0), pageAgo: pageAgo(Date.now()), pageHeardAgo: pageHeardAgo(Date.now()), wantsKeyedPage: o.open !== undefined && !isApprovalOff && (hasAsked || isUserOff || isSwitchWanted) && !hasLiveSecret(Date.now()) })
+        return json(res, 200, { ...o.ping, version: boardVersion, sending: [...sending].filter(one => !one.startsWith('card:')).length + (codexReceiver?.sending() ?? 0) + (codexAppReceiver?.sending() ?? 0) + (codexCliReceiver?.sending() ?? 0) + (openclawReceiver?.sending() ?? 0), pageAgo: pageAgo(Date.now()), pageHeardAgo: pageHeardAgo(Date.now()), wantsKeyedPage: o.open !== undefined && !isApprovalOff && (hasAsked || isUserOff || isSwitchWanted) && !hasLiveSecret(Date.now()) })
       }
       return json(res, 404, {})
     }
@@ -1431,6 +1449,11 @@ export const startServer = (o: ServeOptions): void => {
     // A press that met a file the board could not read or write is answered with why; any other
     // error stays a bare server error.
     try {
+      if (url.pathname === '/api/repair-lock') {
+        if (isLan || !req.headers.origin) return json(res, 403, {})
+        const result = o.repairLock?.() ?? { status: 'failed', note: o.s.sharedLockRepairFailed }
+        return json(res, result.status === 'repaired' ? 200 : result.status === 'busy' ? 409 : 500, { note: result.note })
+      }
       if (url.pathname === '/api/agents/setup' || url.pathname === '/api/agents/remove') {
         if (isLan) return json(res, 403, {})
         if (o.agents === undefined) return json(res, 400, { note: o.s.settingsAgentInvalid })
@@ -1557,13 +1580,14 @@ export const startServer = (o: ServeOptions): void => {
       }
     } catch (error) {
       const code = (error as { code?: unknown } | null)?.code
+      if (url.pathname === '/api/repair-lock') return json(res, 500, { note: o.s.sharedLockRepairFailed })
       if (url.pathname === '/api/act' && body.type === 'message' && ['EPERM', 'EBUSY', 'EAGAIN'].includes(String(code))) return json(res, 503, { error: 'MESSAGE_STORE_BUSY' })
       const note = o.failure(error, isLan)
       if (note === null) {
         process.stderr.write(`${error instanceof Error ? error.stack : String(error)}\n`)
         return json(res, 500, { note: o.s.pressFailed })
       }
-      return json(res, 409, { note })
+      return json(res, 409, { note, ...((error as { isSharedLockBlocked?: boolean } | null)?.isSharedLockBlocked === true ? { isSharedLockBlocked: true } : {}) })
     }
     // Only the board script on the computer opens the page to the network: it asks with the
     // computer's token and no Origin, which a script on a web page always sends.

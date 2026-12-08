@@ -108,10 +108,10 @@ const scene = (f, { programs = ['codex'], isBare = false, holds, isUnmarked = fa
     hooks: join(f.env.CODEX_HOME, 'hooks.json'),
     forget: () => rmSync(starts, { force: true }),
     // The launcher sees a terminal only here; setup has its own test seam.
-    open: input => {
+    open: (input, args = ['--print']) => {
       const preload = join(f.root, 'terminal.cjs')
       save(preload, `if (/[\\\\/]bin[\\\\/]agent-board\\.mjs$/.test(process.argv[1] || '')) { process.stdin.isTTY = true; process.stdout.isTTY = true }\n`)
-      return fromProject('bin/agent-board.mjs', ['--data-dir', data, '--print', '--lang', 'en'], input, { ...terminal, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` })
+      return fromProject('bin/agent-board.mjs', ['--data-dir', data, ...args, '--lang', 'en'], input, { ...terminal, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` })
     },
     // The board script an earlier release wrote and recorded as setup's own, so an update has something to ask about. That
     // release kept no record of Codex's trust (#2212), unless the test `keeps` the one a yes wrote.
@@ -468,7 +468,8 @@ test('an update whose plan rewrites hooks.json reads the trust as unknown, thoug
   writeFileSync(join(s.data, 'install-codex.json'), `${JSON.stringify(owned, null, 2)}\n`)
   s.age(true)
   const update = s.update('n\n')
-  assert.match(update.stdout, /the SessionStart hook runs another command/, `the update rewrites hooks.json\n${update.stdout}`)
+  // The commands it changes go to the details file the question names (#2146).
+  assert.match(readFileSync(join(s.data, 'update-details.txt'), 'utf8'), /the SessionStart hook runs another command/, `the update rewrites hooks.json\n${update.stdout}`)
   assert.ok(update.stdout.includes(`Ask Codex at ${realpathSync.native(s.system)}`), `Codex has not seen the new definitions: unknown\n${update.stdout}`)
   assert.deepEqual(s.started(), [], update.stderr)
   // The update's plan, as the board's page reads it, says the same.
@@ -596,8 +597,9 @@ import { writeFileSync } from 'node:fs'
 writeFileSync(${JSON.stringify(handed)}, JSON.stringify({ codex: process.env.AGENT_BOARD_CODEX_BIN }))
 `)
   s.age()
-  const declined = s.open('n\n')
-  assert.equal(s.ran(), '', `${declined.stdout}\n${declined.stderr}`)
+  // With no Codex there is no choice to ask about, so opening the board would update it (#2146): `stop` runs the older board as it is.
+  const stopped = s.open('', ['stop'])
+  assert.equal(s.ran(), '', `${stopped.stdout}\n${stopped.stderr}`)
   assert.equal(JSON.parse(readFileSync(handed, 'utf8')).codex, '', 'an empty value turns Codex off for the older board')
 }))
 

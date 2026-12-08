@@ -8,7 +8,7 @@ import { ZH_TW } from '../../hooks/i18n.ts'
 import { ZH_CN } from '../../hooks/strings-zh-cn.ts'
 import { makeWorld } from './lib/world.mjs'
 import { block, turn } from './lib/writers.mjs'
-import { inspectSurfaces, pageDom, plain, run, serve, terminal } from './lib/surfaces.mjs'
+import { inspectSurfaces, openBoardView, pageDom, plain, run, serve, terminal } from './lib/surfaces.mjs'
 import { knownFailure } from './lib/known.mjs'
 import { noMachineIds } from './lib/expect.mjs'
 import { storageFault } from './lib/faults.mjs'
@@ -112,18 +112,26 @@ test('L7 page: the copy status never shows a session id, and a refused copy leav
       assert.equal(dom.activeElement, elsewhere)
       assert.equal(dom.inputs(reviewSlot())[0].focusOptions, undefined)
       // A hidden-slot result without Undo (e.g. refused copy inside a closed fold) keeps its field across redraws (#566).
+      await server.openView('all', s.pgStopped)
       const findMissingRow = () => dom.cards().find(card => card.className?.split(' ').includes('row') && card.textContent.includes('Missing project'))
       dom.buttons(findMissingRow()).find(button => button.textContent === s.serveCopyResume).click()
       await dom.flush()
       const missingField0 = dom.inputs(resultSlot(findMissingRow()))[0]
       assert.ok(missingField0 && missingField0.value.includes('32345678-1234-4234-8234-123456789abc'))
+      const stopped = dom.buttons(dom.node('board')).find(button => button.className === 'shelf-head' && button.textContent.trim().startsWith(s.pgStopped))
+      assert.equal(stopped?.getAttribute('aria-expanded'), 'true')
+      stopped.click()
+      assert.equal(stopped.getAttribute('aria-expanded'), 'false')
       await dom.redraw({ ...model, counts: { ...model.counts, active: model.counts.active + 3 } })
       await dom.redraw({ ...model, counts: { ...model.counts, active: model.counts.active + 4 } })
+      openBoardView(dom, 'all', s.pgStopped)
       assert.equal(dom.inputs(resultSlot(findMissingRow()))[0]?.value, missingField0.value)
+      assert.ok(!dom.cards().some(one => one.className === 'lost' && one.textContent.includes('Missing project')))
       const source = (await server.get(new URL(server.url).pathname + new URL(server.url).search)).body
       assert.doesNotMatch(source, /id="copy-text"/)
       let finishSend
       const late = await pageDom(source, model, async () => ({ ok: true, json: () => new Promise(resolve => { finishSend = resolve }) }), { clipboard: false })
+      openBoardView(late, 'all', s.pgStopped)
       const missing = late.cards().find(card => card.className?.split(' ').includes('row') && card.textContent.includes('Missing project'))
       late.inputs(missing)[0].value = 'Continue the synthetic work'
       late.buttons(missing).find(button => button.textContent === s.serveSend('Codex')).click()
@@ -225,7 +233,7 @@ test('L7 errors: every error is one plain sentence with no stack trace and no fu
       world.write('progress.md', '## Synthetic\n### Check routes\n- [ ] Review routes\n')
       const fault = storageFault(world)
       const server = await serve.start(world)
-      await server.page()
+      await server.openView('all', s.pgOthers)
       fault.enable('write')
       const result = await run(world, ['--keys', 'x'])
       assert.equal(result.status, 1, result.stdout + result.stderr)

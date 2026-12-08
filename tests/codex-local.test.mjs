@@ -13,6 +13,7 @@ import { formatWriter } from './e2e/lib/faults.mjs'
 import { neverShown } from './fixtures/never-shown.mjs'
 import { hookOrDeferred, turnOrDeferred } from './helpers/deferred-turn.mjs'
 import { bundleFromDir } from '../scripts/bundle-text.mjs'
+import { startOwn } from '../scripts/child-start.mjs'
 import { reporterPs1, reporterSh } from '../hooks/hook-reporters.ts'
 import { deliveryText } from '../hooks/messaging.ts'
 import { EN } from '../hooks/strings-en.ts'
@@ -1684,6 +1685,215 @@ test('an ACK the board could not take is read again at the next Stop', async () 
   }
   // The next Stop records the ACK it kept, though its own reply carries none.
   const next = stopReply(f, 'Synthetic answer with no acknowledgement line.')
+  assert.equal(next.status, 0, next.stderr)
+  assert.deepEqual([stopMessage(f).status, stopMessage(f).reply], ['acknowledged', `ACK ${nonce}`])
+  assert.deepEqual(stopClaimFiles(f), [])
+}))
+
+test('a Codex Stop whose progress write is queued still records a first-line ACK and retains no assistant text', async () => stopFixture(async f => {
+  assert.ok(handedOver(await stepEndOrDeferred(f)))
+  const { nonce } = stopMessage(f)
+  const lock = `${f.progress}.agent-board-lock`
+  f.save(lock, 'held by another process')
+  try {
+    const busy = f.call('codex', 'Stop', { stop_hook_active: true, last_assistant_message: `ACK ${nonce} SyntheticPrivateBusyWord one.\nSyntheticPrivateBusyWord two.` }, ['--hook-deadline', String(Date.now() + 4000)])
+    assert.equal(busy.status, 0, busy.stderr)
+    assert.equal(busy.stdout, '')
+  } finally { unlinkSync(lock) }
+  // Replay the queued progress event on the next Stop with no ACK line; the message stays acknowledged and codex-acks stays gone.
+  const next = stopReply(f, 'Synthetic follow-up reply with no acknowledgement line.')
+  assert.equal(next.status, 0, next.stderr)
+  assert.deepEqual([stopMessage(f).status, stopMessage(f).reply], ['acknowledged', `ACK ${nonce}`])
+  assert.deepEqual(stopClaimFiles(f), [])
+  const kept = readdirSync(f.home, { recursive: true }).map(name => join(f.home, String(name))).filter(file => statSync(file).isFile() && statSync(file).size < 4_000_000)
+  for (const file of kept) assert.ok(!readFileSync(file, 'utf8').includes('SyntheticPrivateBusyWord'), file)
+}))
+
+test('a Codex Stop whose progress write and message store are both busy keeps the matched ACK for the next Stop', async () => stopFixture(async f => {
+  const { claimMessageStore } = await importTs('../scripts/message-store-claim.ts')
+  assert.ok(handedOver(await stepEndOrDeferred(f)))
+  const { nonce } = stopMessage(f)
+  const lock = `${f.progress}.agent-board-lock`
+  f.save(lock, 'held by another process')
+  const claim = claimMessageStore(f.directory)
+  const pendingNonce = 'e'.repeat(32)
+  const pending = join(f.directory, `.message-pending-${process.pid}-${pendingNonce}.json`)
+  f.save(pending, JSON.stringify({ version: 1, pid: process.pid, nonce: pendingNonce }) + '\n')
+  try {
+    const busy = f.call('codex', 'Stop', { stop_hook_active: true, last_assistant_message: `ACK ${nonce} SyntheticPrivateDualBusy.` }, ['--hook-deadline', String(Date.now() + 4000)])
+    assert.equal(busy.status, 0, busy.stderr)
+    assert.doesNotMatch(busy.stderr, /ACK_CLAIM_UNSAVED/)
+    assert.equal(stopMessage(f).status, 'accepted')
+    assert.equal(stopClaimFiles(f).length, 1)
+    assert.equal(JSON.parse(readFileSync(stopClaimFiles(f)[0], 'utf8')).claims[0].matched, true)
+  } finally {
+    claim.release()
+    try { unlinkSync(pending) } catch {}
+    try { unlinkSync(lock) } catch {}
+  }
+  const kept = readdirSync(f.home, { recursive: true }).map(name => join(f.home, String(name))).filter(file => statSync(file).isFile() && statSync(file).size < 4_000_000)
+  for (const file of kept) assert.ok(!readFileSync(file, 'utf8').includes('SyntheticPrivateDualBusy'), file)
+  const next = stopReply(f, 'Synthetic next reply without code.')
+  assert.equal(next.status, 0, next.stderr)
+  assert.deepEqual([stopMessage(f).status, stopMessage(f).reply], ['acknowledged', `ACK ${nonce}`])
+  assert.deepEqual(stopClaimFiles(f), [])
+}))
+
+test('a Codex Stop whose progress write is queued with under 300 ms left persists the matched ACK without calling the store', async () => stopFixture(async f => {
+  const { createServer } = await import('node:http')
+  assert.ok(handedOver(await stepEndOrDeferred(f)))
+  const { nonce } = stopMessage(f)
+  const calls = []
+  const server = createServer((req, res) => {
+    calls.push(req.url)
+    res.setHeader('content-type', 'application/json')
+    res.end(JSON.stringify({ ok: true }))
+  })
+  await new Promise(done => server.listen(0, '127.0.0.1', done))
+  const lock = `${f.progress}.agent-board-lock`
+  const serverLock = join(f.directory, 'server.lock')
+  const serverOwner = join(f.directory, 'server.owner')
+  try {
+    writeFileSync(serverLock, String(process.pid))
+    writeFileSync(serverOwner, JSON.stringify({ pid: process.pid, url: `http://127.0.0.1:${server.address().port}/?t=synthetic-token` }))
+    f.save(lock, 'held by another process')
+    const busy = f.call('codex', 'Stop', { stop_hook_active: true, last_assistant_message: `ACK ${nonce}` }, ['--hook-deadline', String(Date.now() + 1200)])
+    assert.equal(busy.status, 0, busy.stderr)
+    assert.doesNotMatch(busy.stderr, /ACK_CLAIM_UNSAVED/)
+    assert.equal(calls.length, 0)
+    assert.equal(stopMessage(f).status, 'accepted')
+    assert.equal(stopClaimFiles(f).length, 1)
+    assert.equal(JSON.parse(readFileSync(stopClaimFiles(f)[0], 'utf8')).claims[0].matched, true)
+  } finally {
+    try { unlinkSync(lock) } catch {}
+    try { unlinkSync(serverOwner) } catch {}
+    try { unlinkSync(serverLock) } catch {}
+    await new Promise(done => server.close(done))
+  }
+  const next = stopReply(f, 'Later reply with no code.')
+  assert.equal(next.status, 0, next.stderr)
+  assert.deepEqual([stopMessage(f).status, stopMessage(f).reply], ['acknowledged', `ACK ${nonce}`])
+  assert.deepEqual(stopClaimFiles(f), [])
+}))
+
+test('a Codex Stop whose progress write is queued records its ACK without claiming a second queued message', async () => stopFixture(async f => {
+  assert.ok(handedOver(await stepEndOrDeferred(f)))
+  const { nonce } = stopMessage(f)
+  await queueStop(f, 'hook-mailbox-second')
+  const lock = `${f.progress}.agent-board-lock`
+  f.save(lock, 'held by another process')
+  try {
+    const busy = stepEnd(f, { last_assistant_message: `ACK ${nonce}` }, ['--hook-deadline', String(Date.now() + 4500)])
+    assert.equal(busy.status, 0, busy.stderr)
+    assert.equal(handedOver(busy), null, busy.stdout)
+    assert.equal(stopMessage(f).status, 'acknowledged')
+    assert.equal(stopMessage(f, 'hook-mailbox-second').status, 'queued')
+    assert.deepEqual(stopClaimFiles(f), [])
+  } finally { unlinkSync(lock) }
+  assert.ok(handedOver(await stepEndOrDeferred(f))?.includes('Synthetic hook-mailbox-second'))
+}))
+
+test('a Codex Stop whose progress write is queued spends an unmatched claim before the deadline and leaves it untouched at the deadline', async () => stopFixture(async f => {
+  const { deliverTurnEvent } = await importTs('../scripts/hook-delivery.ts')
+  const { STRINGS } = await importTs('../hooks/strings.ts')
+  const { sha256 } = await importTs('../hooks/sha256.ts')
+  assert.ok(handedOver(await stepEndOrDeferred(f)))
+  const { nonce } = stopMessage(f)
+  assert.equal(stopClaimFiles(f).length, 1)
+  // At or past the write deadline, deliverTurnEvent leaves codex-acks untouched.
+  const handled = await deliverTurnEvent({
+    mode: '--codex-event', agent: 'codex', event: 'Stop', session, report: undefined,
+    raw: { stop_hook_active: true, last_assistant_message: 'No code here.' },
+    folder: '', base: null, progress: f.progress, home: f.home, root: f.root, hookDeadline: Date.now() - 1,
+    s: STRINGS.en, hash: text => sha256(text), readLocal: file => { try { return readFileSync(file, 'utf8') } catch { return null } },
+    atomic: (file, text) => f.save(file, text), checkDeadline: () => { throw new Error('HOOK_TIMEOUT') }, hereNames: () => [],
+  })
+  assert.equal(handled, false)
+  assert.equal(stopClaimFiles(f).length, 1)
+  // Before the deadline under a busy progress lock, an unmatched Stop spends and deletes the claim so a later Stop cannot ACK it.
+  const lock = `${f.progress}.agent-board-lock`
+  f.save(lock, 'held by another process')
+  try {
+    const busy = f.call('codex', 'Stop', { stop_hook_active: true, last_assistant_message: 'No acknowledgement code on this turn.' }, ['--hook-deadline', String(Date.now() + 4000)])
+    assert.equal(busy.status, 0, busy.stderr)
+    assert.equal(stopMessage(f).status, 'accepted')
+    assert.deepEqual(stopClaimFiles(f), [])
+  } finally { unlinkSync(lock) }
+  const later = stopReply(f, `ACK ${nonce}`)
+  assert.equal(later.status, 0, later.stderr)
+  assert.equal(stopMessage(f).status, 'accepted')
+}))
+
+test('a Codex Stop whose store ACK outlives the hook deadline still keeps the matched ACK saved before the store call', async () => stopFixture(async f => {
+  const { claimMessageStore } = await importTs('../scripts/message-store-claim.ts')
+  const { STRINGS } = await importTs('../hooks/strings.ts')
+  const { sha256 } = await importTs('../hooks/sha256.ts')
+  const deliveryUrl = new URL('../scripts/hook-delivery.ts?ack-past-deadline=1', import.meta.url)
+  const messagingUrl = new URL('../scripts/board-messaging.ts', import.meta.url)
+  const injected = 'data:text/javascript,' + encodeURIComponent(`import { hookMailbox as original } from ${JSON.stringify(messagingUrl.href)}
+export const hookMailbox = (...openArgs) => {
+  const box = original(...openArgs)
+  return new Proxy(box, {
+    get: (target, prop) => prop === 'ack'
+      ? async (...args) => { try { return await target.ack(...args) } finally { globalThis.syntheticAfterAck?.() } }
+      : Reflect.get(target, prop, target),
+  })
+}`)
+  const resolver = registerHooks({ resolve(specifier, context, next) {
+    return next((specifier === './board-messaging.ts' || specifier === './board-messaging') && context.parentURL === deliveryUrl.href ? injected : specifier, context)
+  } })
+  const { deliverTurnEvent } = await (async () => { try { return await importTs(deliveryUrl.href) } finally { resolver.deregister() } })()
+  assert.ok(handedOver(await stepEndOrDeferred(f)))
+  const { nonce } = stopMessage(f)
+  const claim = claimMessageStore(f.directory)
+  const pendingNonce = 'f'.repeat(32)
+  const pending = join(f.directory, `.message-pending-${process.pid}-${pendingNonce}.json`)
+  f.save(pending, JSON.stringify({ version: 1, pid: process.pid, nonce: pendingNonce }) + '\n')
+  const realNow = Date.now
+  let currentNow = realNow()
+  const deadline = currentNow + 350
+  let afterAckCalls = 0
+  let stderr = ''
+  const originalWrite = process.stderr.write.bind(process.stderr)
+  const priorRuntime = process.env.XDG_RUNTIME_DIR
+  try {
+    process.env.XDG_RUNTIME_DIR = f.env.XDG_RUNTIME_DIR
+    Date.now = () => currentNow
+    globalThis.syntheticAfterAck = () => {
+      afterAckCalls += 1
+      currentNow = deadline + 50
+    }
+    process.stderr.write = (chunk, ...rest) => {
+      stderr += String(chunk)
+      const cb = rest.find(arg => typeof arg === 'function')
+      cb?.()
+      return true
+    }
+    const checkDeadline = () => { if (Date.now() >= deadline) throw new Error('HOOK_TIMEOUT') }
+    const handled = await deliverTurnEvent({
+      mode: '--codex-event', agent: 'codex', event: 'Stop', session, report: undefined,
+      raw: { stop_hook_active: true, last_assistant_message: `ACK ${nonce}` },
+      folder: '', base: null, progress: f.progress, home: f.home, root: f.root, hookDeadline: deadline,
+      s: STRINGS.en, hash: text => sha256(text), readLocal: file => { try { return readFileSync(file, 'utf8') } catch { return null } },
+      atomic: (file, text, current) => { current?.(); f.save(file, text) }, checkDeadline, hereNames: () => [],
+    })
+    assert.equal(handled, false)
+    assert.equal(afterAckCalls, 1)
+    assert.match(stderr, /mailbox deferred/)
+    assert.doesNotMatch(stderr, /ACK_CLAIM_UNSAVED/)
+    assert.equal(stopMessage(f).status, 'accepted')
+    assert.equal(stopClaimFiles(f).length, 1)
+    assert.equal(JSON.parse(readFileSync(stopClaimFiles(f)[0], 'utf8')).claims[0].matched, true)
+  } finally {
+    Date.now = realNow
+    delete globalThis.syntheticAfterAck
+    process.stderr.write = originalWrite
+    if (priorRuntime === undefined) delete process.env.XDG_RUNTIME_DIR
+    else process.env.XDG_RUNTIME_DIR = priorRuntime
+    claim.release()
+    try { unlinkSync(pending) } catch {}
+  }
+  const next = stopReply(f, 'Later reply without code.')
   assert.equal(next.status, 0, next.stderr)
   assert.deepEqual([stopMessage(f).status, stopMessage(f).reply], ['acknowledged', `ACK ${nonce}`])
   assert.deepEqual(stopClaimFiles(f), [])
@@ -5172,6 +5382,24 @@ test('a reporter error is logged and the previous block is kept', () => fixture(
   assert.deepEqual(readFileSync(f.progress), held)
 }))
 
+test('a report stopped by the lock names agent-board doctor', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const lock = `${f.progress}.agent-board-lock`
+  const record = JSON.stringify({ version: 1, pid: process.pid, token: 'a'.repeat(32) })
+  f.save(lock, record)
+  const report = { session_id: session, title: 'Synthetic report', state: 'working', steps: ['- [~] Synthetic step'] }
+  const direct = f.command(['--codex-report', '--lang', 'en'], report)
+  assert.equal(direct.status, 1, direct.stderr)
+  assert.match(direct.stderr, /\(LOCK_BUSY\): .*Try again in 30 seconds; if it still fails, run agent-board doctor\./)
+  const worker = join(f.root, 'agent-board-hook.mjs')
+  const hooked = startOwn(worker, ['--hook-version', '1', '--codex-report', '--agent', 'codex'], {
+    env: f.env, input: JSON.stringify(report), encoding: 'utf8', windowsHide: true, timeout: 10000,
+  })
+  assert.equal(hooked.status, 1, hooked.stderr)
+  assert.match(hookLog(f), /codex REPORTER_FAILED LOCK_BUSY\r?\n/)
+  assert.equal(readFileSync(lock, 'utf8'), record)
+}))
+
 test('every host\'s generated hook carries a timeout at or above its minimum', () => fixture(f => {
   const cases = [
     ['codex', ['.codex', 'hooks.json'], 3, 10],
@@ -6406,7 +6634,9 @@ test('the Codex doctor and setup name the running daemon\'s version, and tell an
       assert.ok(!preview.stdout.includes(said), preview.stdout)
       const answered = setupAnswered(f, '--lang', 'en', '--agent', 'codex', '--codex-bin', executable)
       assert.equal(answered.status, 0, answered.stderr)
-      assert.ok(saysAfterYes(answered, said), answered.stdout)
+      // A current daemon is folded into the line that says what was set up (#2146); an old one keeps its own line.
+      if (daemon === '0.167.0') assert.ok(saysAfterYes(answered, said), answered.stdout)
+      else assert.ok(!answered.stdout.includes(said) && /^Set up: Codex\.$/m.test(answered.stdout), answered.stdout)
     } finally { for (const key of Object.keys(f.env)) delete f.env[key]; Object.assign(f.env, saved) }
   }
   // A daemon the probe cannot reach may still be an old one, so an updated program is not called current outright (codex_915).
@@ -17519,7 +17749,7 @@ test('two Antigravity sessions with the same summary title show distinct start t
   const { serveModel, servePage } = await importTs('../hooks/serve.ts')
   const { STRINGS } = await importTs('../hooks/strings.ts')
   const { LANGS } = await importTs('../hooks/i18n.ts')
-  const { pageDom } = await import('./e2e/lib/surfaces.mjs')
+  const { openBoardView, pageDom } = await import('./e2e/lib/surfaces.mjs')
 
   // When only a single session uses that title (even appearing in both working and open),
   // collapsed rows do not surface its secondary Started context unnecessarily.
@@ -17530,6 +17760,7 @@ test('two Antigravity sessions with the same summary title show distinct start t
   assert.ok(singleScreen.includes('Shared Summary Title'))
   assert.ok(!singleScreen.includes(r1.context))
   const singleDom = await pageDom(servePage(STRINGS.en, 'synthetic-nonce'), serveModel(singleView, [], STRINGS.en, new Set(), false, undefined, false, webGroup))
+  openBoardView(singleDom, 'working')
   const singleVisible = singleDom.visible()
   assert.ok(singleVisible.includes('Shared Summary Title'))
   assert.ok(!singleVisible.includes(r1.context))
@@ -17551,6 +17782,7 @@ test('two Antigravity sessions with the same summary title show distinct start t
       assert.deepEqual(neverShown(drawn), [], lang)
     }
     const dom = await pageDom(servePage(s, 'synthetic-nonce'), serveModel(view, [], s, new Set(), false, undefined, false, webGroup))
+    openBoardView(dom, 'working')
     const visible = dom.visible()
     assert.ok(visible.includes(r1.context), `${lang}: first context visible on web`)
     assert.ok(visible.includes(r2.context), `${lang}: second context visible on web`)
@@ -17794,7 +18026,7 @@ test('asking Antigravity row and working twin with the same title show start tim
   const { boardScreen, emptyBoardState } = await importTs('../hooks/board.ts')
   const { serveModel, servePage } = await importTs('../hooks/serve.ts')
   const { STRINGS } = await importTs('../hooks/strings.ts')
-  const { pageDom } = await import('./e2e/lib/surfaces.mjs')
+  const { openBoardView, pageDom } = await import('./e2e/lib/surfaces.mjs')
 
   const view = buildView(parseProgress(readFileSync(f.progress, 'utf8')), [], null, Date.now(), 0, {}, STRINGS.en)
   const screen = boardScreen(view, [], emptyBoardState, STRINGS.en, { width: 100, isColor: false })
@@ -17803,6 +18035,7 @@ test('asking Antigravity row and working twin with the same title show start tim
   const dom = await pageDom(servePage(STRINGS.en, 'synthetic-nonce'), serveModel(view, [], STRINGS.en, new Set(), false, undefined, false, {
     now: view.now, repoOf: () => null, unreadable: [], versions: { board: 'synthetic', package: null },
   }))
+  openBoardView(dom, 'all')
   for (const btn of dom.buttons(dom.node('board')).filter(b => String(b.className ?? '').split(' ').includes('q-toggle'))) btn.click()
   const visible = dom.visible()
   assert.ok(visible.includes(rAsk.context), visible)

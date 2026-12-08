@@ -131,11 +131,12 @@ describe('L2 a busy board', () => {
     // seconds a real host took to list it are not reproduced here.
     expect(names.indexOf('command.register')).toBeGreaterThan(-1)
     expect(names.indexOf('command.register')).toBeLessThan(names.indexOf('fs.read progress.md'))
-    // The heavy work ran: the old blocks went to the archive, and the line under the prompt counts
-    // the questions of the sessions still going (23 of the 63; the rest are stopped sessions').
+    // The heavy work ran: the old blocks went to the archive. Of the 63 questions, 23 come from
+    // sessions still going; the line under the prompt counts 16 of them, since seven quiet Codex
+    // sessions may be closed and their questions belong in Earlier (#2269 rule 2).
     expect(world.files.get(ARCHIVE)?.match(/^## /gm)?.length).toBe(board.archivable)
     expect(board.waitingNow).toBe(23)
-    expect(statuses).toContain(`● ${EN.statusWaiting(board.waitingNow)}`)
+    expect(statuses).toContain(`● ${EN.statusWaiting(16)}`)
     expect(within(longest, BUDGET_MS, at)).toBe('within')
   })
 

@@ -11,6 +11,17 @@ export class BoardPage {
     await this.page.locator('#board > *').first().waitFor()
   }
 
+  async openView(view, ...shelves) {
+    if ((await this.page.locator('#shell').getAttribute('data-view')) !== view) {
+      await this.page.locator(`#view-${view}:visible, #tab-${view}:visible`).click()
+    }
+    for (const shelf of shelves) {
+      const head = this.main.locator(`button[data-shelf="${shelf}"]`)
+      await head.waitFor()
+      if (await head.getAttribute('aria-expanded') === 'false') await head.click()
+    }
+  }
+
   // A question or stuck task on the Needs you sheet.
   question(words) {
     return this.main.getByRole('article').filter({ hasText: words })
@@ -19,8 +30,8 @@ export class BoardPage {
   async openQuestion(words) {
     const card = this.question(words)
     const rail = this.page.locator('#detail-rail')
-    const isWide = await this.page.evaluate(() => window.innerWidth >= 1440)
-    if (isWide) {
+    const hasDetailPanel = await this.page.evaluate(() => window.innerWidth < 640 || window.innerWidth >= 1440)
+    if (hasDetailPanel) {
       if (!(await card.evaluate(node => node.classList.contains('selected')))) {
         await card.locator('button.q-toggle').click()
       }
@@ -39,9 +50,6 @@ export class BoardPage {
 
   async openTask(title) {
     const task = this.task(title)
-    // Idle, stopped and done rows sit in a closed fold on the Overview (#1023): open the one that holds this row first.
-    const shelf = this.main.locator('.shelf:not(.open)').filter({ has: this.page.locator('li.row').filter({ hasText: title }) })
-    if (await shelf.count()) await shelf.first().locator(':scope > .shelf-head').click()
     await task.locator('.row-btn').first().click()
     const rail = this.page.locator('#detail-rail')
     if (await rail.isVisible()) return rail

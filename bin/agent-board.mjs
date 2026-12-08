@@ -2,16 +2,46 @@
 import { createHash } from 'node:crypto'
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { bundleFromDir } from '../scripts/bundle-text.mjs'
-import { findProgram, startOwn } from '../scripts/child-start.mjs'
+import { findProgram, startedIn, startOwn } from '../scripts/child-start.mjs'
 import { planUpdate, renderCommand, showPath, updateEnv } from '../scripts/install-place.mjs'
-import { setupAgents } from '../scripts/setup-discovery.mjs'
+import { isNewer, setupAgents } from '../scripts/setup-discovery.mjs'
 
 const pkg = fileURLToPath(new URL('..', import.meta.url))
 const { name, version: v } = JSON.parse(readFileSync(join(pkg, 'package.json'), 'utf8'))
 const args = process.argv.slice(2)
+// A command typed after options (`--lang zh-CN doctor`) runs as it does typed first (#2306). It moves only across
+// the options listed here, read with the board's own grammar (scripts/board-cli.ts), so an option's value, such as
+// `--data-dir doctor`, is never taken for the command. Any other word stops the search and the line runs as before:
+// `--` keeps its meaning, and an action such as `--apply` never moves a command. A line with --help or --version
+// anywhere runs as before too, since the launcher reads those two wherever they stand.
+const COMMANDS = new Set(['setup', 'remove', 'doctor', 'stop', 'help'])
+const VALUE_OPTIONS = new Set(['--lang', '--theme', '--data-dir', '--progress-file', '--home', '--port', '--idle-minutes'])
+const PLAIN_OPTIONS = new Set(['--json', '--plain', '--no-color'])
+const commandAt = list => {
+  if (list.some(word => word === '--help' || word === '-h' || word === '--version' || word === '-v')) return -1
+  for (let i = 0; i < list.length; i++) {
+    const word = list[i]
+    if (!word.startsWith('-')) return COMMANDS.has(word) ? i : -1
+    const next = list[i + 1]
+    if (VALUE_OPTIONS.has(word)) {
+      if (next === '--') return -1
+      // As the board reads it, a value option followed by another option has no value.
+      if (next !== undefined && !next.startsWith('-')) i++
+    } else if (word === '--lan') {
+      // --lan takes the next word only when it is an address, as in the board.
+      if (next !== undefined && /^[\d.]+$/.test(next)) i++
+    } else if (!PLAIN_OPTIONS.has(word)) return -1
+  }
+  return -1
+}
+const commandIndex = commandAt(args)
+if (commandIndex > 0) args.unshift(...args.splice(commandIndex, 1))
+if (args[0] === 'doctor') args[0] = '--doctor'
+const isDoctor = args.includes('--doctor')
+const DOCTOR_SINCE = '0.26.0'
 const flag = name => { const at = args.indexOf(name); return at < 0 ? undefined : args[at + 1] }
 const langOf = value => {
   if (typeof value !== 'string') return null
@@ -101,15 +131,21 @@ const chosenLang = head => {
   const picked = (flag('--lang') === 'auto' ? 'auto' : langOf(flag('--lang'))) ?? saved ?? langOf(head?.lang)
   return (picked === 'auto' ? null : picked) ?? systemLang(process.env.LANG) ?? 'en'
 }
+let doctorScript
 const headOf = path => {
-  try { return JSON.parse(readFileSync(path, 'utf8').split('\n', 1)[0].replace(/^globalThis\.AGENT_BOARD = /, '')) ?? {} } catch { return {} }
+  try {
+    const text = readFileSync(path, 'utf8')
+    if (isDoctor) doctorScript = { path, text }
+    return JSON.parse(text.split('\n', 1)[0].replace(/^globalThis\.AGENT_BOARD = /, '')) ?? {}
+  } catch { return {} }
 }
 // Help and setup's own messages come before the board script is found, so they look for it here.
 // Setup and remove look where setup-agent.mjs does: --data-dir, else the .agent-board of --home.
 const early = isSetupCommand && (flag('--data-dir') || flag('--home'))
   ? join(resolve(flag('--data-dir') || join(flag('--home'), '.agent-board')), 'agent-board.mjs')
   : isFileAt(candidatesFor(flag('--data-dir')))
-let language = chosenLang(early ? headOf(early) : {})
+const earlyHead = early ? headOf(early) : {}
+let language = chosenLang(earlyHead)
 const at = ['en', 'zh-TW', 'zh-CN'].indexOf(language)
 const usage = [
   `agent-board ${v}: a local board for coding agents.
@@ -117,6 +153,7 @@ const usage = [
 Set up, once per computer:
   agent-board setup            preview setup; in a terminal, confirm once to apply
   agent-board setup --apply    make those changes
+  agent-board doctor [--fix] [--json]  check Agent Board and optionally move stale files aside
   setup options: --agent <name>[,<name>] or all, --home <folder>, --data-dir <folder>
 
 The board:
@@ -135,6 +172,7 @@ Without installing: npx ${name} <the same options>`,
 設定（每台電腦一次）：
   agent-board setup            預覽設定；在終端機確認一次即可套用
   agent-board setup --apply    套用這些變更
+  agent-board doctor [--fix] [--json]  檢查 Agent Board，可選擇移開過期檔案
   setup 選項：--agent <名稱>[,<名稱>] 或 all、--home <資料夾>、--data-dir <資料夾>
 
 看板：
@@ -153,6 +191,7 @@ Without installing: npx ${name} <the same options>`,
 设置（每台电脑一次）：
   agent-board setup            预览设置；在终端确认一次即可应用
   agent-board setup --apply    应用这些更改
+  agent-board doctor [--fix] [--json]  检查 Agent Board，可选择移开过期文件
   setup 选项：--agent <名称>[,<名称>] 或 all、--home <文件夹>、--data-dir <文件夹>
 
 看板：
@@ -173,6 +212,7 @@ const usageAll = [
 Set up, once per computer:
   agent-board setup            preview setup; in a terminal, confirm once to apply
   agent-board setup --apply    make those changes
+  agent-board doctor [--fix] [--json]  check Agent Board and optionally move stale files aside
   setup options: --agent <name>[,<name>] or all, --home <folder>, --data-dir <folder>
 
 The board:
@@ -200,6 +240,7 @@ Without installing: npx ${name} <the same options>`,
 設定（每台電腦一次）：
   agent-board setup            預覽設定；在終端機確認一次即可套用
   agent-board setup --apply    套用這些變更
+  agent-board doctor [--fix] [--json]  檢查 Agent Board，可選擇移開過期檔案
   setup 選項：--agent <名稱>[,<名稱>] 或 all、--home <資料夾>、--data-dir <資料夾>
 
 看板：
@@ -227,6 +268,7 @@ Without installing: npx ${name} <the same options>`,
 设置（每台电脑一次）：
   agent-board setup            预览设置；在终端确认一次即可应用
   agent-board setup --apply    应用这些更改
+  agent-board doctor [--fix] [--json]  检查 Agent Board，可选择移开过期文件
   setup 选项：--agent <名称>[,<名称>] 或 all、--home <文件夹>、--data-dir <文件夹>
 
 看板：
@@ -254,7 +296,7 @@ const message = (en, tw, cn) => [en, tw, cn][['en', 'zh-TW', 'zh-CN'].indexOf(la
 const isChat = args.includes('--chat')
 // Management commands return their own JSON (doctor, removal, setup, trust, recovery):
 // the older-script guard ends JSON board reads only, as scripts/board-cli.ts isJsonBoard does (#1304).
-const managing = ['--recover-hooks', '--codex-setup', '--codex-doctor', '--codex-remove', '--remove', '--codex-trust', '--hermes-trust']
+const managing = ['--doctor', '--recover-hooks', '--codex-setup', '--codex-doctor', '--codex-remove', '--remove', '--codex-trust', '--hermes-trust']
 const isJsonBoard = args.includes('--json') && !args.some(arg => managing.includes(arg))
 // A path in any message: with --chat only one under this home, by its exact bytes, as ~...; anything else is not shown (#1790).
 // This is the only function that turns a path into message text.
@@ -278,7 +320,8 @@ const run = (path, passed, { isSetup = false, isRemove = false, env = process.en
   process.exit(result.status ?? 1)
 }
 const unknown = word => {
-  console.error(message(`agent-board: unknown command "${word}". The board takes options such as --print or --json; run agent-board --help.`, `agent-board：不認得的指令「${word}」。看板用的是 --print、--json 這類選項；請執行 agent-board --help。`, `agent-board：不认识的命令「${word}」。看板用的是 --print、--json 这类选项；请运行 agent-board --help。`))
+  const shown = isChat && isAbsolute(word) ? place(resolve(word)) : word
+  console.error(message(`agent-board: unknown command "${shown}". The board takes options such as --print or --json; run agent-board --help.`, `agent-board：不認得的指令「${shown}」。看板用的是 --print、--json 這類選項；請執行 agent-board --help。`, `agent-board：不认识的命令「${shown}」。看板用的是 --print、--json 这类选项；请运行 agent-board --help。`))
   process.exit(2)
 }
 const isHelp = args.includes('--help') || args.includes('-h')
@@ -321,23 +364,44 @@ if (!installed && args.length === 0 && process.stdin.isTTY && process.stdout.isT
   // A plugin-only setup opens its board in the next Claude session; a declined preview also ends here.
   if (!installed) process.exit(0)
 }
+const unavailableDoctor = (detail, fix) => {
+  const breaks = message('Doctor cannot run', '無法執行診斷', '无法运行诊断')
+  const checks = [{ check: 'script', status: 'unavailable', code: 'CHECK_UNAVAILABLE', detail, breaks, fix }]
+  const repair = args.includes('--fix') ? { repairs: { planned: [], results: [], notRepaired: [] }, probe: { status: 'notRun' } } : {}
+  console.log(args.includes('--json') ? JSON.stringify({ checks, ...repair }) : [detail, breaks, fix].join(' — '))
+  process.exit(2)
+}
+if (!installed && isDoctor) unavailableDoctor(message('Board script unavailable', '找不到看板程式', '找不到看板程序'), 'agent-board setup')
 if (!installed) {
   const list = candidates.map(path => `  ${place(path)}`).join('\n')
   console.error(message(`Agent Board is not set up for this account yet. No board script at:\n${list}\nSee what setup would change: npx ${name} setup\nThen apply it:               npx ${name} setup --apply`, `這個帳號還沒設定 Agent Board。以下位置都沒有看板程式：\n${list}\n先看設定會改什麼：npx ${name} setup\n再套用：          npx ${name} setup --apply`, `这个账号还没设置 Agent Board。以下位置都没有看板程序：\n${list}\n先看设置会改什么：npx ${name} setup\n再应用：          npx ${name} setup --apply`))
   process.exit(1)
 }
-const prelude = headOf(installed)
-language = chosenLang(prelude)
+const prelude = doctorScript?.path === installed ? earlyHead : headOf(installed)
+if (prelude !== earlyHead) language = chosenLang(prelude)
 // Set below when the installed board is not this package's build: it is then handed a checked Codex and a PATH that starts
 // with Node's folder (#2195).
 let isOlderBoard = false
 // The first line holds account settings, so it must not affect build comparisons.
 const hash = text => createHash('sha256').update(text.includes('\n') ? text.slice(text.indexOf('\n') + 1) : '').digest('hex')
+const releasedVersion = digest => {
+  const releases = readFileSync(join(pkg, 'hooks/released.ts'), 'utf8')
+  let version
+  for (const match of releases.matchAll(/version:\s*'([^']+)'\s*,\s*board:\s*\[([^\]]*)\]/g)) {
+    if ([...match[2].matchAll(/'([a-f0-9]{64})'/g)].some(one => one[1] === digest)) version = match[1]
+  }
+  return version
+}
+if (doctorScript?.path === installed) {
+  let version
+  try { version = releasedVersion(hash(doctorScript.text)) } catch {}
+  if (version && isNewer(DOCTOR_SINCE, version)) unavailableDoctor(message('The installed board script is older than this package', '安裝的看板程式比這個套件舊', '安装的看板程序比这个包旧'), 'agent-board setup --update')
+}
 // --chat and --status read the board through the installed script, so on their own they skip
 // this comparison. With --json they read it as data, and the older-script guard covers them
 // too: a mixed --json --chat or --json --status through an older script must fail the same
 // way plain --json does (#1304).
-if ((!isChat && !args.includes('--status')) || args.includes('--json')) {
+if (!isDoctor && ((!isChat && !args.includes('--status')) || args.includes('--json'))) {
   try {
     // The bundle is kept in hooks/board-script.ts and its parts; the shared reader joins them.
     const bundled = bundleFromDir(pkg)
@@ -345,11 +409,7 @@ if ((!isChat && !args.includes('--status')) || args.includes('--json')) {
     // Setup prepends account settings to the raw bundle; align that header here.
     if (digest !== hash(`\n${bundled}`)) {
       isOlderBoard = true
-      const releases = readFileSync(join(pkg, 'hooks/released.ts'), 'utf8')
-      let old
-      for (const match of releases.matchAll(/version:\s*'([^']+)'\s*,\s*board:\s*\[([^\]]*)\]/g)) {
-        if ([...match[2].matchAll(/'([a-f0-9]{64})'/g)].some(one => one[1] === digest)) old = match[1]
-      }
+      let old = releasedVersion(digest)
       // Same version number, different bytes: a build from untagged source, not an older release.
       if (old === v) old = undefined
       const path = place(installed)
@@ -381,6 +441,8 @@ if ((!isChat && !args.includes('--status')) || args.includes('--json')) {
         // the board does this: stop, reports, hook events and management commands run as they are, with the notice (#1783).
         // The whole list must read as a board view (boardViews) (#1783), and the plan must have no reason against it (#1790).
         if (process.stdin.isTTY && process.stdout.isTTY && isBoardView(args) && plan.verdict === 'update') {
+          // Setup plans before it prints, which can take seconds on a busy computer: the person hears at once (#2146).
+          console.log(message('Checking update...', '正在檢查更新...', '正在检查更新...'))
           // The board is chosen already, so a progress file the environment names may be another board's: setup keeps
           // the one the install's own record names (#1783).
           const update = startOwn(join(pkg, 'scripts/setup-agent.mjs'), [...plan.commands[0].argv.slice(1), '--from-launcher'], { stdio: 'inherit', env: updateEnv(process.env, `npx ${name}@${v} setup`), windowsHide: true })
@@ -391,11 +453,11 @@ if ((!isChat && !args.includes('--status')) || args.includes('--json')) {
           const stillOld = () => { try { return hash(readFileSync(installed, 'utf8')) === digest } catch { return true } }
           if (update.error || (update.status !== 4 && stillOld())) console.error(notice)
         } else console.error(notice)
-      } else {
-        console.error(old
-          ? message(`agent-board ${v}: the board script at ${path} is from ${old}; the Claude Code plugin wrote it. To update it, update the agent-board plugin in Claude Code, then run /progress connect.`, `agent-board ${v}：${path} 的看板程式是 ${old} 版，由 Claude Code 外掛寫入。更新：先在 Claude Code 更新 agent-board 外掛，再執行 /progress connect。`, `agent-board ${v}：${path} 的看板程序是 ${old} 版，由 Claude Code 插件写入。更新：先在 Claude Code 更新 agent-board 插件，再运行 /progress connect。`)
-          : message(`agent-board ${v}: the board script at ${path} is a different build (newer, or edited). It runs as it is.`, `agent-board ${v}：${path} 的看板程式是另一個版本（較新，或被改過），照原樣執行。`, `agent-board ${v}：${path} 的看板程序是另一个版本（较新，或被改过），照原样运行。`))
+      } else if (old) {
+        console.error(message(`agent-board ${v}: the board script at ${path} is from ${old}; the Claude Code plugin wrote it. To update it, update the agent-board plugin in Claude Code, then run /progress connect.`, `agent-board ${v}：${path} 的看板程式是 ${old} 版，由 Claude Code 外掛寫入。更新：先在 Claude Code 更新 agent-board 外掛，再執行 /progress connect。`, `agent-board ${v}：${path} 的看板程序是 ${old} 版，由 Claude Code 插件写入。更新：先在 Claude Code 更新 agent-board 插件，再运行 /progress connect。`))
       }
+      // A board from no release, or this version's number with other bytes (a newer build, or an edited copy), runs as it
+      // is with no line about it (#2146).
       // --json through an older script must not hand its text board to an agent that expects JSON:
       // the notice above is the whole answer, and the run ends here (#1304). Management
       // commands return their own JSON, so they still run: only a JSON board read ends here.
@@ -413,4 +475,12 @@ if (dataDir) delete env.CLAUDE_PROGRESS_FILE
 // check as setup's (or none, which turns Codex off), and Node's folder first, so a Codex that starts `env node` finds the real Node.
 const pathKey = Object.keys(env).find(key => key.toLowerCase() === 'path') ?? 'PATH'
 const older = isOlderBoard && env.AGENT_BOARD_CODEX_BIN === undefined ? { AGENT_BOARD_CODEX_BIN: findProgram('codex') ?? '', [pathKey]: [dirname(process.execPath), env[pathKey]].filter(Boolean).join(delimiter) } : {}
-run(installed, [...passArgs, ...(dataDir ? ['--data-dir', dataDir] : [])], { env: { ...env, ...older, AGENT_BOARD_PACKAGE_VERSION: v } })
+const forwarded = [...passArgs, ...(dataDir ? ['--data-dir', dataDir] : [])]
+if (isDoctor) {
+  // Doctor can share the launcher's process while keeping the installed entry in argv.
+  if (dataDir) delete process.env.CLAUDE_PROGRESS_FILE
+  process.env.AGENT_BOARD_STARTED_IN = startedIn
+  process.env.AGENT_BOARD_PACKAGE_VERSION = v
+  process.argv.splice(1, process.argv.length - 1, installed, ...forwarded)
+  await import(pathToFileURL(installed).href)
+} else run(installed, forwarded, { env: { ...env, ...older, AGENT_BOARD_PACKAGE_VERSION: v } })

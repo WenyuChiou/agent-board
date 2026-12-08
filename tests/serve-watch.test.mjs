@@ -595,7 +595,8 @@ describe('serve: independent wait-bound checks run side by side (#2168)', { conc
     await board.ask(undefined, { page: 'p-newer' })
     const moved = await settledWithin(waiting, 2000)
     assert.ok(moved !== undefined, 'the replaced page was still waiting')
-    assert.deepEqual(JSON.parse(moved.text), { moved: true })
+    // Superseded by a newer page, not by a newer server: the page closes itself on this (#2141).
+    assert.deepEqual(JSON.parse(moved.text), { moved: true, superseded: true })
     await board.close()
   })
 

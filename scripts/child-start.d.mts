@@ -20,3 +20,6 @@ export const startProgram: (file: string, args: string[], options?: SpawnOptions
 export const startProgramSync: (file: string, args: string[], options?: SpawnSyncOptions & { beforeYes?: 'recorded-node', tools?: string[] }) => SpawnSyncReturns<string>
 export const startOwn: (script: string, args: string[], options?: SpawnSyncOptions & Own) => SpawnSyncReturns<string>
 export const startOwnAsync: (script: string, args: string[], options?: SpawnOptions & Own) => ChildProcess
+export const systemProgram: (name: string) => string | undefined
+export const startHelper: (file: string, args: string[], options?: SpawnOptions) => ChildProcess
+export const startHelperSync: (file: string, args: string[], options?: SpawnSyncOptions) => SpawnSyncReturns<string | Buffer>

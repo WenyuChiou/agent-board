@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { appendFileSync, chmodSync, copyFileSync, cpSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, copyFileSync, cpSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { request } from 'node:http'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { registerHooks } from 'node:module'
@@ -1047,6 +1047,18 @@ const update = (f, args = [], { source = nextBuild(), input = '', terminal = tru
 // command count too (J11a); from 0.25.1 on the board starts the update itself (M3), so J11b counts neither.
 const updateSteps = (output, isFrom025 = false) => (isFrom025 ? 2 : 0) + output.split('[y/N]').length - 1 + (output.includes('--codex-trust') ? 2 : 0)
 const questions = output => output.split('[y/N]').length - 1
+// #2146: what an update shows before its answer, and the file that holds what the question leaves out (the old and new hook
+// commands, the files the hosts load, the files the person edited). The file is the one thing a question writes before a yes.
+const questionText = output => `${output.split('[y/N]')[0]}[y/N]`
+const detailsFile = f => join(f.home, '.agent-board', 'update-details.txt')
+const withoutDetails = entries => entries.filter(([name]) => name !== '.agent-board/update-details.txt')
+const assertShort = text => {
+  const lines = text.replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n')
+  assert.ok(lines.length <= 6, `${lines.length} lines\n${text}`)
+  assert.ok([...lines.join('\n')].length <= 400, `${[...lines.join('\n')].length} characters\n${text}`)
+  assert.equal(text.includes('eval('), false, text)
+  assert.doesNotMatch(text, /[A-Za-z0-9+/=_-]{40,}/, 'no base64 run of 40 characters or more')
+}
 const sha256 = text => createHash('sha256').update(text).digest('hex')
 const recordOf = (f, agent) => join(f.home, '.agent-board', `install-${agent}.json`)
 const readRecord = (f, agent) => JSON.parse(readFileSync(recordOf(f, agent), 'utf8'))
@@ -1128,8 +1140,8 @@ test('an update of an OpenCode installed in a folder setup was given updates it 
   const plugin = join(folder, 'plugins', 'agent-board-local.js')
   assert.ok(existsSync(plugin), 'setup wrote the plugin in the folder it was given')
   olderScript(f)
-  const output = checked(await update(f, [], { input: 'y\n' }), 'setup --update')
-  assert.equal(questions(output), 1, output)
+  const output = checked(await update(f, [], { input: '' }), 'setup --update')
+  assert.equal(questions(output), 0, output)
   assert.ok(output.includes('Agent Board updated to 99.0.0'), output)
   assert.equal(output.includes('conflict'), false, output)
   assert.equal(readFileSync(f.script, 'utf8').includes('// an earlier build'), false, 'the board script was updated')
@@ -1275,7 +1287,8 @@ test('an update of a record from before hostDir takes the folder of its recorded
   assert.equal(readRecord(f, 'opencode').config, undefined, 'the OpenCode record names no config')
   olderScript(f)
   const result = await bareUpdate(f, [], { terminal: false, env: { CODEX_HOME: other } })
-  assert.match(result.stdout, /To update, run this in a terminal and answer y: .*--update/, `${result.stderr}\n${result.stdout}`)
+  // With no Codex program there is nothing to ask (#2146): the update writes, and the approval command it prints names both folders.
+  assert.match(result.stdout, /^Agent Board updated to 99\.0\.0\.\n/, `${result.stderr}\n${result.stdout}`)
   assert.ok(result.stdout.includes('--codex-dir') && result.stdout.includes(codexFolder), result.stdout)
   assert.ok(result.stdout.includes('--opencode-dir') && result.stdout.includes(opencodeFolder), result.stdout)
   assert.deepEqual(readdirSync(other), [], 'nothing was written in the folder CODEX_HOME names')
@@ -1339,16 +1352,18 @@ test("an update that approves Codex's hooks keeps the record's board when CLAUDE
   assert.equal(existsSync(otherBoard), false, 'nothing was written for the other board')
 })
 
-test('J11b: a changed hook command asks once and shows the exact commands', async () => {
+test('J11b: a changed hook command asks once, through the Codex approval, and the details file shows the exact commands', async () => {
   const f = fixture(['.codex', '.cursor'])
   const mock = mockCodex(f)
   await apply(f, ['codex', 'cursor'])
   const changed = { codex: olderHook(f, 'codex', '.codex/hooks.json'), cursor: olderHook(f, 'cursor', '.cursor/hooks.json') }
   const output = checked(await update(f, ['--codex-bin', mock.executable], { input: 'y\n' }), 'setup --update')
   assert.equal(questions(output), 1, output)
+  assertShort(questionText(output))
+  const details = readFileSync(detailsFile(f), 'utf8')
   for (const [agent, one] of Object.entries(changed)) {
-    assert.ok(output.includes(`Now: ${one.older}`), `${agent}: the question shows the old command\n${output}`)
-    assert.ok(output.includes(`New: ${one.now}`), `${agent}: the question shows the new command\n${output}`)
+    assert.ok(details.includes(`Now: ${one.older}`), `${agent}: the details file shows the old command\n${details}`)
+    assert.ok(details.includes(`New: ${one.now}`), `${agent}: the details file shows the new command\n${details}`)
     const hooks = readFileSync(join(f.home, agent === 'codex' ? '.codex' : '.cursor', 'hooks.json'), 'utf8')
     assert.ok(hooks.includes(JSON.stringify(one.now)) && !hooks.includes(JSON.stringify(one.older)), `${agent}: the yes wrote the new command`)
   }
@@ -1356,14 +1371,15 @@ test('J11b: a changed hook command asks once and shows the exact commands', asyn
   assert.equal(updateSteps(output), 1, 'one step: the yes')
 })
 
-test('a changed host-loaded file asks once and names the file', async () => {
+test('a changed host-loaded file is named in the details file, not in the question', async () => {
   const f = fixture(['.codex'])
   const mock = mockCodex(f)
   await apply(f, ['codex'])
   olderScript(f)
   const output = checked(await update(f, ['--codex-bin', mock.executable], { input: 'y\n' }), 'setup --update')
   assert.equal(questions(output), 1, output)
-  assert.match(output, /Code your agents run changes: .*agent-board\.mjs/, output)
+  assert.doesNotMatch(output, /agent-board\.mjs/, output)
+  assert.match(readFileSync(detailsFile(f), 'utf8'), /agent-board\.mjs/)
   assert.ok(!readFileSync(f.script, 'utf8').includes('// an earlier build'), 'the yes wrote the new board script')
   assert.equal(updateSteps(output), 1, 'one step: the yes')
 })
@@ -1375,7 +1391,8 @@ test('J11a: 0.25.0 to current release asks one question for the changed board sc
   const mock = mockCodex(f)
   const output = checked(await update(f, ['--codex-bin', mock.executable], { source: repoRoot, input: 'y\n' }), 'setup --update')
   assert.equal(questions(output), 1, output)
-  assert.match(output, /Code your agents run changes: .*agent-board\.mjs/, output)
+  assertShort(questionText(output))
+  assert.match(readFileSync(detailsFile(f), 'utf8'), /agent-board\.mjs/)
   for (const unshipped of ['Once a day, the board asks npm for the newest version number.', '"Check for new versions"', 'the list of your Codex sessions', '"Show Codex sessions"']) {
     assert.equal(output.includes(unshipped), false, `unshipped use must not appear: ${unshipped}\n${output}`)
   }
@@ -1393,11 +1410,166 @@ test('several ask conditions at once make one question', async () => {
   editRecord(f, 'codex', record => { record.approved = false })
   const output = checked(await update(f, ['--codex-bin', mock.executable], { input: 'y\n' }), 'setup --update')
   assert.equal(questions(output), 1, output)
-  assert.ok(output.includes(`Now: ${changed.older}`), output)
-  assert.match(output, /Code your agents run changes: .*agent-board\.mjs/, output)
+  assertShort(questionText(output))
+  const details = readFileSync(detailsFile(f), 'utf8')
+  assert.ok(details.includes(`Now: ${changed.older}`), details)
+  assert.match(details, /agent-board\.mjs/)
   assert.match(output, askCodex, output)
   assert.equal(output.includes('Check for new versions'), false, output)
   assert.equal(updateSteps(output), 1, 'one step: the yes')
+})
+
+// #2146: the board's own files are the release's, so an update of them asks nothing: it writes them and prints one line.
+// Only a host approval or a new use is a real choice, and its question is short; the rest goes to the details file.
+test('an update of release-owned files asks nothing and prints one line of 90 characters or less', async () => {
+  const f = fixture(['.cursor', '.config/opencode'])
+  await apply(f, ['cursor', 'opencode'])
+  const changed = olderHook(f, 'cursor', '.cursor/hooks.json')
+  olderScript(f)
+  // No terminal first: with nothing to ask it updates as it would in one.
+  const plain = await update(f, [], { terminal: false })
+  assert.equal(plain.status, 0, `${plain.stderr}\n${plain.stdout}`)
+  assert.equal(questions(plain.stdout), 0, plain.stdout)
+  assert.deepEqual(plain.stdout.split('\n'), ['Agent Board updated to 99.0.0.', ''])
+  assert.ok(plain.stdout.trim().length <= 90)
+  assert.equal(plain.stdout.includes('eval('), false, plain.stdout)
+  const hooks = readFileSync(join(f.home, '.cursor', 'hooks.json'), 'utf8')
+  assert.ok(hooks.includes(JSON.stringify(changed.now)) && !hooks.includes(JSON.stringify(changed.older)), 'the update wrote the new hook command')
+  assert.ok(!readFileSync(f.script, 'utf8').includes('// an earlier build'), 'the update wrote the new board script')
+  const before = snapshot(f.home)
+  const again = await update(f, [], { input: '' })
+  assert.equal(again.status, 0, again.stderr)
+  assert.equal(again.stdout, 'Agent Board is up to date (99.0.0).\n')
+  assert.deepEqual(snapshot(f.home), before, 'a second update writes nothing')
+})
+
+test('a no-question update puts the kept-file lines in the details file and names it on one line', async () => {
+  const f = fixture(['.cursor', '.config/opencode'])
+  await apply(f, ['cursor', 'opencode'])
+  olderScript(f)
+  const skill = sharedSkill(f)
+  writeFileSync(skill, `${readFileSync(skill, 'utf8')}\nMy own note.\n`)
+  const output = checked(await update(f, [], { input: '' }), 'setup --update')
+  assert.equal(questions(output), 0, output)
+  const lines = output.replace(/\n$/, '').split('\n')
+  assert.equal(lines.length, 2, output)
+  assert.equal(lines[0], 'Agent Board updated to 99.0.0.')
+  assert.ok(lines[1].length <= 90 && lines[1].includes(join('~', '.agent-board', 'update-details.txt')), output)
+  assert.ok(readFileSync(detailsFile(f), 'utf8').includes(join('~', '.agents', 'skills', 'agent-board', 'SKILL.md')), 'the details file names the kept file')
+  assert.ok(readFileSync(skill, 'utf8').includes('My own note.'), 'the edited file is kept')
+})
+
+test('a real choice is 6 lines or less, 400 characters or less, no eval( and no base64 run of 40 characters or more', async () => {
+  const f = fixture(['.codex', '.cursor'])
+  const mock = mockCodex(f)
+  await apply(f, ['codex', 'cursor'])
+  const changed = { codex: olderHook(f, 'codex', '.codex/hooks.json'), cursor: olderHook(f, 'cursor', '.cursor/hooks.json') }
+  olderScript(f)
+  const before = snapshot(f.home)
+  const result = await update(f, ['--codex-bin', mock.executable], { input: 'n\n' })
+  assert.equal(result.status, 1, result.stderr)
+  assert.equal(questions(result.stdout), 1, result.stdout)
+  const question = questionText(result.stdout)
+  assertShort(question)
+  assert.match(question, askCodex)
+  assert.ok(question.includes(join('~', '.agent-board', 'update-details.txt')), `the question names the details file\n${question}`)
+  const details = readFileSync(detailsFile(f), 'utf8')
+  for (const one of Object.values(changed)) assert.ok(details.includes(`Now: ${one.older}`) && details.includes(`New: ${one.now}`), details)
+  assert.match(details, /agent-board\.mjs/)
+  assert.deepEqual(withoutDetails(snapshot(f.home)), before, 'a no writes nothing but the details file')
+  assert.equal(writesOf(mock), 0, 'no approval was written')
+})
+
+test('a details file that cannot be written still asks the short question and prints no hook command', async () => {
+  const f = fixture(['.codex'])
+  const mock = mockCodex(f)
+  await apply(f, ['codex'])
+  olderHook(f, 'codex', '.codex/hooks.json')
+  mkdirSync(detailsFile(f))
+  const plain = await update(f, ['--codex-bin', mock.executable], { terminal: false })
+  assert.equal(plain.status, 3, `${plain.stderr}\n${plain.stdout}`)
+  const question = plain.stdout.split('\nNothing changed.')[0]
+  assertShort(question)
+  assert.match(question, askCodex)
+  assert.match(question, /could not be saved/, question)
+  assert.equal(plain.stdout.includes('Now: '), false, plain.stdout)
+})
+
+test('a details file setup did not write is kept, and a link there is not followed', async t => {
+  const f = fixture(['.codex'])
+  const mock = mockCodex(f)
+  await apply(f, ['codex'])
+  // The person's own file of that name keeps its bytes, and the question says the details were not saved.
+  writeFileSync(detailsFile(f), 'my own notes\n')
+  const mine = await update(f, ['--codex-bin', mock.executable], { terminal: false })
+  assert.equal(mine.status, 3, `${mine.stderr}\n${mine.stdout}`)
+  assert.match(mine.stdout, /could not be saved/, mine.stdout)
+  assert.equal(readFileSync(detailsFile(f), 'utf8'), 'my own notes\n')
+  if (process.platform === 'win32') return t.diagnostic('a link needs a privilege on Windows')
+  rmSync(detailsFile(f))
+  const target = join(f.home, 'elsewhere.txt')
+  writeFileSync(target, 'Agent Board notes somewhere else\n')
+  symlinkSync(target, detailsFile(f))
+  const linked = await update(f, ['--codex-bin', mock.executable], { terminal: false })
+  assert.equal(linked.status, 3, `${linked.stderr}\n${linked.stdout}`)
+  assert.match(linked.stdout, /could not be saved/, linked.stdout)
+  assert.equal(readFileSync(target, 'utf8'), 'Agent Board notes somewhere else\n', 'the link target keeps its bytes')
+  // A file setup wrote is replaced.
+  rmSync(detailsFile(f))
+  writeFileSync(detailsFile(f), 'Agent Board 0.0.1 is ready.\n')
+  const own = await update(f, ['--codex-bin', mock.executable], { terminal: false })
+  assert.match(own.stdout, /Details: /, own.stdout)
+  assert.notEqual(readFileSync(detailsFile(f), 'utf8'), 'Agent Board 0.0.1 is ready.\n')
+})
+
+// Another writer can put its own file there after setup's first read: the read just before the rename sees it, and keeps it.
+test('a details file another writer changes during the update keeps its bytes', async () => {
+  const f = fixture(['.codex'])
+  const mock = mockCodex(f)
+  await apply(f, ['codex'])
+  writeFileSync(detailsFile(f), 'Agent Board 0.0.1 is ready.\n')
+  const preload = join(f.home, 'other-writer.cjs')
+  writeFileSync(preload, `const fs = require('node:fs')
+const write = fs.writeFileSync
+fs.writeFileSync = function (file, ...rest) {
+  const result = write.call(this, file, ...rest)
+  if (String(file).includes('update-details.txt.') && String(file).endsWith('.tmp')) write(String(file).replace(/\\.\\d+\\.tmp$/, ''), 'written by another writer\\n')
+  return result
+}
+require('node:module').syncBuiltinESMExports()
+`)
+  const result = await update(f, ['--codex-bin', mock.executable], { terminal: false, env: { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` } })
+  assert.equal(result.status, 3, `${result.stderr}\n${result.stdout}`)
+  assert.match(result.stdout, /could not be saved/, result.stdout)
+  assert.equal(readFileSync(detailsFile(f), 'utf8'), 'written by another writer\n')
+  assert.deepEqual(readdirSync(dirname(detailsFile(f))).filter(name => name.endsWith('.tmp')), [], 'no temporary file is left')
+})
+
+// The 0.25.1 home of the kit (tests/kit/home-0251.mjs), updated by this tree: what the person set stays as it was.
+test('a 0.25.1 home keeps its language, theme, window place, progress.md and queued messages byte-identical', async t => {
+  if (!sharedRelease(t, 'agent-board--v0.25.1', '0.25.1')) return
+  const { home0251, isBoardOf } = await import('./kit/home-0251.mjs')
+  const { runProcess } = await import('./e2e/lib/surfaces.mjs')
+  const { defaultMessagesDirectory } = await import('../scripts/runtime-folder.ts')
+  const { world, board } = await home0251({ agent: 'opencode', lang: 'en' })
+  try {
+    const stem = world.path.replace(/\.md$/i, '')
+    const queued = join(defaultMessagesDirectory(world.path, world.home, world.env, process.platform), 'queued-0001.json')
+    mkdirSync(dirname(queued), { recursive: true })
+    const kept = {
+      [world.path]: `${readFileSync(world.path, 'utf8')}\n## Home\n### Keep this task\n- [ ] A step\n`,
+      [`${stem}-settings.json`]: `${JSON.stringify({ lang: 'zh-TW', theme: 'light' })}\n`,
+      [`${stem}-window.json`]: `${JSON.stringify({ x: 40, y: 30, width: 900, height: 700 })}\n`,
+      [queued]: `${JSON.stringify({ id: 'm1', text: 'a queued message' })}\n`,
+    }
+    for (const [file, text] of Object.entries(kept)) writeFileSync(file, text)
+    const result = await runProcess(process.execPath, [join(repoRoot, 'scripts', 'setup-agent.mjs'), '--home', world.home, '--update'], { env: { ...world.env, AGENT_BOARD_SETUP_TTY: '1' }, cwd: world.root })
+    assert.equal(result.status, 0, `${result.stderr}\n${result.stdout}`)
+    assert.equal(questions(result.stdout), 0, result.stdout)
+    assert.match(result.stdout, /^Agent Board 已更新到 [\d.]+。\n$/, 'one line, in the language the person chose')
+    assert.equal(isBoardOf(readFileSync(board, 'utf8')), false, 'the update replaced the 0.25.1 board')
+    for (const [file, text] of Object.entries(kept)) assert.equal(readFileSync(file, 'utf8'), text, `${file} keeps its bytes`)
+  } finally { await world.close() }
 })
 
 const hasSettingsSwitch = (html, switchId) => {
@@ -1464,7 +1636,9 @@ test('a 0.25.1 home is asked once when a later release ships a real new use and 
 
   const first = checked(await update(f, ['--codex-bin', mock.executable], { source: future, input: 'y\n' }), 'first upgrade to 0.26.0 use')
   assert.equal(questions(first), 1, first)
-  assert.match(first, /Check for new versions/, first)
+  assertShort(questionText(first))
+  assert.match(questionText(first), /Once a day, the board asks npm/, first)
+  assert.match(readFileSync(detailsFile(f), 'utf8'), /Check for new versions/)
   assert.equal(readRecord(f, 'codex').version, '0.26.0')
 
   const second = checked(await update(f, ['--codex-bin', mock.executable], { source: future, input: 'y\n' }), 'second upgrade after accepting 0.26.0 use')
@@ -1572,7 +1746,7 @@ test('an update the person declines changes no file and the old hooks still repo
     assert.equal(result.status, 1, `${JSON.stringify(input)}: ${result.stderr}`)
     assert.equal(questions(result.stdout), 1, result.stdout)
     assert.match(result.stdout, /Nothing changed\. To update, run this in a terminal and answer y: .*--update/, result.stdout)
-    assert.deepEqual(snapshot(f.home), before, `${JSON.stringify(input)}: no file changed`)
+    assert.deepEqual(withoutDetails(snapshot(f.home)), before, `${JSON.stringify(input)}: no file changed but the details file`)
   }
   await report(f, 'codex', 'waiting')
   assertWaiting(await board(f, '--chat'), 'codex')
@@ -1587,10 +1761,12 @@ test('an update with no terminal and something to ask writes nothing and prints 
   const before = snapshot(f.home)
   const plain = await update(f, ['--codex-bin', mock.executable], { terminal: false })
   assert.equal(plain.status, 3, `${plain.stderr}\n${plain.stdout}`)
-  assert.ok(plain.stdout.includes(`Now: ${changed.older}`) && plain.stdout.includes(`New: ${changed.now}`), plain.stdout)
-  assert.match(plain.stdout, /Code your agents run changes: .*agent-board\.mjs/, plain.stdout)
+  assert.equal(plain.stdout.includes('Now: '), false, plain.stdout)
+  assertShort(plain.stdout.split('\nNothing changed.')[0])
+  const details = readFileSync(detailsFile(f), 'utf8')
+  assert.ok(details.includes(`Now: ${changed.older}`) && details.includes(`New: ${changed.now}`) && /agent-board\.mjs/.test(details), details)
   assert.match(plain.stdout, /To update, run this in a terminal and answer y: .*--update/, plain.stdout)
-  assert.deepEqual(snapshot(f.home), before, 'no file changed')
+  assert.deepEqual(withoutDetails(snapshot(f.home)), before, 'no file changed but the details file')
   const json = await update(f, ['--codex-bin', mock.executable, '--json'], { terminal: false })
   assert.equal(json.status, 3, json.stderr)
   const answer = JSON.parse(json.stdout)
@@ -1598,7 +1774,8 @@ test('an update with no terminal and something to ask writes nothing and prints 
   assert.deepEqual(answer.question.hooks, [{ agent: 'codex', event: changed.event, before: [changed.older], after: [changed.now] }])
   assert.ok(answer.question.files.some(file => resolve(file) === resolve(f.script)), json.stdout)
   assert.match(answer.question.command, /--update/)
-  assert.deepEqual(snapshot(f.home), before, 'no file changed')
+  assertShort(answer.question.text.join('\n'))
+  assert.deepEqual(withoutDetails(snapshot(f.home)), before, 'no file changed but the details file')
 })
 
 test('an update given --apply still asks first and writes nothing without a yes', async () => {
@@ -1611,11 +1788,51 @@ test('an update given --apply still asks first and writes nothing without a yes'
   // --apply is no yes for --update: with no terminal it prints the question, and in a terminal a no still writes nothing.
   const plain = await update(f, ['--codex-bin', mock.executable, '--apply'], { terminal: false })
   assert.equal(plain.status, 3, `${plain.stderr}\n${plain.stdout}`)
-  assert.deepEqual(snapshot(f.home), before, 'no file changed with no terminal')
+  assert.deepEqual(withoutDetails(snapshot(f.home)), before, 'no file changed with no terminal')
   const declined = await update(f, ['--codex-bin', mock.executable, '--apply'], { input: 'n\n' })
   assert.equal(declined.status, 1, declined.stderr)
   assert.equal(questions(declined.stdout), 1, declined.stdout)
-  assert.deepEqual(snapshot(f.home), before, 'no file changed on a no')
+  assert.deepEqual(withoutDetails(snapshot(f.home)), before, 'no file changed on a no')
+})
+
+test('an update write that Windows refuses for a moment is retried and lands', { skip: process.platform !== 'win32' && 'setup retries refused renames only on Windows' }, async () => {
+  const person = '// another program changed this file\n'
+  for (const hasOutsideWrite of [false, true]) {
+    const f = fixture(['.config/opencode'])
+    await apply(f, ['opencode'])
+    const wanted = readFileSync(f.script)
+    olderScript(f)
+    const calls = join(f.world.root, 'rename-calls.txt')
+    const preload = f.world.write('update-fault.cjs', `const fs = require('node:fs')
+const rename = fs.renameSync
+let tries = 0
+fs.renameSync = (from, to) => {
+  if (to === ${JSON.stringify(f.script)}) {
+    fs.writeFileSync(${JSON.stringify(calls)}, String(++tries))
+    if (tries === 1) {
+      if (${hasOutsideWrite}) fs.writeFileSync(to, ${JSON.stringify(person)})
+      throw Object.assign(new Error('busy update target'), { code: 'EPERM' })
+    }
+  }
+  return rename(from, to)
+}
+require('node:module').syncBuiltinESMExports()
+`)
+    const env = { NODE_OPTIONS: `${f.env.NODE_OPTIONS} --require ${JSON.stringify(preload)}` }
+    if (hasOutsideWrite) {
+      const result = await run(f, [join(nextBuild(), 'scripts', 'setup-codex.mjs'), ...isolatedArgs(f), '--lang', 'en', '--agent', 'opencode', '--update', '--apply', '--json'], { timeoutMs: 60000, env })
+      assert.equal(result.status, 1, result.stderr)
+      assert.equal(JSON.parse(result.stderr).error.code, 'INSTALL_CHANGED')
+      assert.equal(readFileSync(f.script, 'utf8'), person)
+      assert.equal(readFileSync(calls, 'utf8'), '1')
+    } else {
+      const result = await update(f, [], { input: 'y\n', env })
+      const tries = readFileSync(calls, 'utf8')
+      checked(result, `setup --update after ${tries} rename attempts`)
+      assert.deepEqual(readFileSync(f.script), wanted)
+      assert.equal(tries, '2')
+    }
+  }
 })
 
 test('an update keeps a removed hook group removed and an agent turned off', async () => {
@@ -1627,10 +1844,11 @@ test('an update keeps a removed hook group removed and an agent turned off', asy
   delete hooks.hooks[removed]
   writeFileSync(config, `${JSON.stringify(hooks, null, 2)}\n`)
   const changed = olderHook(f, 'cursor', '.cursor/hooks.json', 1)
-  const output = checked(await update(f, [], { input: 'y\n' }), 'setup --update')
-  assert.equal(questions(output), 1, output)
-  assert.ok(output.includes(`New: ${changed.now}`), output)
-  assert.ok(!output.includes(removedCommand), `the removed hook is not in the question\n${output}`)
+  const output = checked(await update(f, [], { input: '' }), 'setup --update')
+  assert.equal(questions(output), 0, output)
+  const written = readFileSync(config, 'utf8')
+  assert.ok(written.includes(JSON.stringify(changed.now)) && !written.includes(JSON.stringify(changed.older)), 'the update wrote the changed hook')
+  assert.ok(!written.includes(JSON.stringify(removedCommand)), 'the removed hook is not written back')
   assert.doesNotMatch(output, /OpenCode/, output)
   assert.equal(JSON.parse(readFileSync(config, 'utf8')).hooks[removed], undefined, 'the removed hook group stays removed')
   assert.ok(!existsSync(recordOf(f, 'opencode')) && !existsSync(join(f.home, '.config', 'opencode', 'plugins', 'agent-board-local.js')), 'OpenCode stays off')
@@ -1798,7 +2016,7 @@ test('an update keeps an edited hook runner with its hooks and still updates the
   assert.equal(questions(output), 1, output)
   assert.equal(readFileSync(worker, 'utf8'), mine, 'the edited runner stays')
   assert.equal(readFileSync(config, 'utf8'), hooks, 'the hooks written for it stay')
-  assert.ok(output.includes('you edited it and the agent runs it'), output)
+  assert.ok(readFileSync(detailsFile(f), 'utf8').includes('you edited it and the agent runs it'), 'the details file names the kept runner')
   const script = readFileSync(f.script, 'utf8')
   assert.ok(!script.includes('// an earlier build'), 'the shared board script still updates')
   for (const agent of ['codex', 'opencode']) {

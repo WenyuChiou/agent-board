@@ -158,7 +158,7 @@ const scopeTables = (projects: readonly ProgressProject[], mine: ProgressMirror 
   }
 }
 export const questionScopes = (projects: readonly ProgressProject[], mine: ProgressMirror | null, ledger?: QuestionLedger): QuestionScopeOf => scopeTables(projects, mine, ledger).scopeOf
-const isFrozenQuestion = (record: QuestionRecord, frozen: ReadonlySet<string>): boolean => {
+export const isFrozenQuestion = (record: QuestionRecord, frozen: ReadonlySet<string>): boolean => {
   // With nothing frozen, neither half can match, so the scope string is never built.
   if (frozen.size === 0) return false
   return frozen.has(record.scope) || record.source !== undefined && frozen.has(questionScope(record.source.project, record.source.agent, record.source.session))
@@ -347,6 +347,27 @@ export const inboxQuestionOrigin = (source: QuestionSource): { session: string; 
   const at = 'sourceAt' in data ? data.sourceAt : 'at' in data ? data.at : undefined
   return typeof at === 'number' && Number.isFinite(at) && at > 0 ? { session: data.session, at } : null
 }
+
+// A turn block's question reads as both its whole "label — question" line and the question after
+// the separator, while an agent block or inbox ask carries the question words alone (#463, #1829).
+export const askWords = (text: string, note: string, isNoteAsked = false): string[] => {
+  const whole = questionWords(note === '' ? text : `${text} — ${note}`)
+  const asked = isNoteAsked && note !== '' ? questionWords(note) : whole
+  return asked === whole ? [whole] : [whole, asked]
+}
+
+export const recordWords = (record: QuestionRecord): string[] => {
+  const text = record.source?.text ?? ''
+  const at = text.indexOf(' — ')
+  const isTurns = record.source?.kind === 'block' && sourceSnapshot(record.source.data)?.auto?.source === 'turns'
+  return at < 0 || !isTurns ? [record.words] : [record.words, ...askWords(text.slice(0, at).trim(), text.slice(at + 3).trim(), true).slice(1)]
+}
+
+export const isClosedInboxQuestion = (source: QuestionSource): boolean => {
+  if (source.kind !== 'inbox') return false
+  const data = parsedJson(source.data)
+  return data !== null && typeof data === 'object' && 'isClosed' in data && data.isClosed === true
+}
 // An inbox ask has no task title, so the block its session writes later is known by the full id alone.
 const isSameAsker = (source: QuestionSource | undefined, row: QuestionSource): boolean => {
   if (source?.kind !== 'inbox') return false
@@ -412,6 +433,7 @@ export const parseQuestions = (text: string, isMissing = false): QuestionLedger 
       if (row.isUnresolved !== undefined && typeof row.isUnresolved !== 'boolean') return null
       if (row.resolvedAt !== undefined && (!Number.isFinite(row.resolvedAt) || row.resolvedAt < 0)) return null
       if (row.isArchived !== undefined && typeof row.isArchived !== 'boolean') return null
+      if (row.isDone !== undefined && typeof row.isDone !== 'boolean') return null
       if (row.producerRevisions !== undefined && (!Array.isArray(row.producerRevisions) || row.producerRevisions.some(revision => typeof revision !== 'string' || !/^[a-f0-9]{64}$/.test(revision)))) return null
       if (row.producerSources !== undefined && (!Array.isArray(row.producerSources) || row.producerSources.some(source => typeof source !== 'string'))) return null
       if (row.options !== undefined && (!Array.isArray(row.options) || row.options.some(option => typeof option !== 'string'))) return null
@@ -498,6 +520,7 @@ export const withCaptures = (ledger: QuestionLedger, captures: readonly Question
     if (capture.disposition === 'archived') record.isArchived = true
     if (capture.disposition === 'resolved') {
       if (capture.record.resolvedAt !== undefined) record.resolvedAt = capture.record.resolvedAt
+      if (capture.record.isDone !== undefined) record.isDone = capture.record.isDone
       record.isUnresolved = false
       record.isWaiting = false
       record.isPresent = false
@@ -705,7 +728,7 @@ export const questionStatsKey = (
   return files.some(([, , mtimeMs]) => now - mtimeMs < freshMs) ? null : files
 }
 
-type Observation = { scope: string; session: string; index: number | string; text: string; words: string; isWaiting: boolean; producer: string; producerRevisions?: string[]; producerSources?: string[]; source: QuestionSource }
+type Observation = { scope: string; session: string; index: number | string; text: string; words: string; isWaiting: boolean; isDone?: boolean; producer: string; producerRevisions?: string[]; producerSources?: string[]; source: QuestionSource }
 
 const ownObservations = (mine: ProgressMirror, scopeOf: QuestionScopeOf = questionScope): Observation[] => {
   if (mine.isRun === true) return []
@@ -754,7 +777,7 @@ const observations = (projects: readonly ProgressProject[], mine: ProgressMirror
       // are worked out once per task rather than once per step (#371).
       const context = task.notes.find(note => /^(?:背景|Context|Background)\s*[:：]/i.test(note))?.replace(/^(?:背景|Context|Background)\s*[:：]\s*/i, '') ?? (task.auto === null ? task.notes.join('\n') : '')
       const data = sourceData(task)
-      task.steps.forEach((step, index) => rows.push({ scope, session: task.auto?.session ?? '', index, text: step.text, words: questionWords(step.text), isWaiting: step.status === 'waiting', producer: step.questionToken ?? '', source: { kind: task.auto === null ? 'manual' : 'block', project: project.name, task: task.title, context, text: step.text, agent: task.auto?.agent ?? '', session: task.auto?.session ?? '', data } }))
+      task.steps.forEach((step, index) => rows.push({ scope, session: task.auto?.session ?? '', index, text: step.text, words: questionWords(step.text), isWaiting: step.status === 'waiting', isDone: step.status === 'done', producer: step.questionToken ?? '', source: { kind: task.auto === null ? 'manual' : 'block', project: project.name, task: task.title, context, text: step.text, agent: task.auto?.agent ?? '', session: task.auto?.session ?? '', data } }))
     }
   }
   if (mine !== null) rows.push(...ownObservations(mine, scopeOf))
@@ -981,6 +1004,8 @@ export const observeQuestions = (
       if (record === undefined) return
       record.isWaiting = row.isWaiting
       record.isUnresolved = row.isWaiting
+      if (!row.isWaiting && row.isDone !== undefined) record.isDone = row.isDone
+      else delete record.isDone
       if (row.producerRevisions !== undefined) record.producerRevisions = [...new Set([...(record.producerRevisions ?? []), ...row.producerRevisions])]
       if (row.producerSources !== undefined) record.producerSources = [...new Set([...(record.producerSources ?? []), ...row.producerSources])]
       // The checked list stays with this incarnation when its block gives way to the matching inbox turn (#1630).
@@ -1038,6 +1063,7 @@ export const observeQuestions = (
     locations.set(key, places)
     scopeCounts.set(scope, (scopeCounts.get(scope) ?? 0) + 1)
   }
+  const moved = new Set<string>()
   for (const record of records) {
     const source = record.source
     if (!record.isUnresolved || assigned.has(record.id) || isFrozenQuestion(record, frozen) || source?.kind !== 'block') continue
@@ -1048,6 +1074,83 @@ export const observeQuestions = (
     if (destination === undefined || destination.project === source.project || frozen.has(destination.scope) || frozen.has(destination.alias) || scopeCounts.get(destination.scope) !== 1) continue
     // A unique live block with the saved full identity proves a project move. Keep the
     // former question's evidence, without treating a missing or colliding block as an answer.
+    record.isUnresolved = false
+    record.isPresent = false
+    record.isWaiting = false
+    moved.add(record.id)
+  }
+  // A Codex or Cursor conversation writes a skill block and a hooks turn block (#1829). Once the
+  // sibling twin has answered (`[x]` step at `updated >= asked`, or a closed non-moved twin record
+  // with `resolvedAt`/`updated >= asked`), any dropped copy of that ask is settled too (#2325),
+  // so archiving or removing both blocks cannot bring the answered question back.
+  const twinAnswers = new Map<string, Map<string, number>>()
+  const noteTwinAnswer = (agent: string, resume: string | null | undefined, session: string, words: readonly string[], at: number): void => {
+    if (resume === undefined || resume === null || resume === '' || !Number.isFinite(at)) return
+    const lowerAgent = agent.toLowerCase()
+    for (const word of words) {
+      const key = partsKey3(lowerAgent, resume, word)
+      let bySession = twinAnswers.get(key)
+      if (bySession === undefined) twinAnswers.set(key, (bySession = new Map()))
+      const prev = bySession.get(session)
+      if (prev === undefined || at > prev) bySession.set(session, at)
+    }
+  }
+  for (const project of projects) for (const task of project.tasks) {
+    const auto = task.auto
+    if (auto === null || auto.isRun === true || auto.resume === null || auto.updated === null || !Number.isFinite(auto.updated)) continue
+    const scope = scopeOf(project.name, auto.agent, auto.session, auto.resume)
+    const alias = frozen.size === 0 ? '' : questionScope(project.name, auto.agent, auto.session)
+    if (frozen.has(scope) || (alias !== '' && frozen.has(alias))) continue
+    const isTurns = auto.source === 'turns'
+    for (const step of task.steps) {
+      if (step.status !== 'done') continue
+      const { text, note } = splitStepText(step.text)
+      noteTwinAnswer(auto.agent, auto.resume, auto.session, askWords(text, note, isTurns), auto.updated)
+    }
+  }
+  const nextByRank = new Map<number, number>()
+  const lastByOwner = new Map<string, number>()
+  records.map((r, rank) => ({ r, rank }))
+    .sort((a, b) => a.r.firstObserved - b.r.firstObserved || a.rank - b.rank)
+    .forEach(({ r, rank }) => {
+      const owner = (r.producer ?? '').split(':')[0] ?? ''
+      if (owner === '') return
+      const key = partsKey2(r.scope, owner)
+      const before = lastByOwner.get(key)
+      if (before !== undefined) nextByRank.set(before, rank)
+      lastByOwner.set(key, rank)
+    })
+  const openScopeWords = new Set(records.filter(r => r.isUnresolved).map(r => partsKey2(r.scope, r.words)))
+  records.forEach((other, rank) => {
+    if (other.isUnresolved || moved.has(other.id) || isFrozenQuestion(other, frozen) || other.source?.kind !== 'block') return
+    const otherSnap = sourceSnapshot(other.source.data)
+    const otherAuto = otherSnap?.auto
+    if (otherSnap === null || otherAuto === undefined || otherAuto === null || otherAuto.resume === null) return
+    let at: number
+    if (other.resolvedAt !== undefined && Number.isFinite(other.resolvedAt)) {
+      at = other.resolvedAt
+    } else {
+      const stepDone = other.isDone ?? (otherSnap.steps.length > 0 && otherSnap.steps.every(status => status === 'done'))
+      if (!stepDone || nextByRank.has(rank) || openScopeWords.has(partsKey2(other.scope, other.words)) || otherAuto.updated === null || !Number.isFinite(otherAuto.updated)) return
+      at = otherAuto.updated
+    }
+    noteTwinAnswer(otherAuto.agent, otherAuto.resume, otherAuto.session, recordWords(other), at)
+  })
+  for (const record of records) {
+    const source = record.source
+    if (!record.isUnresolved || assigned.has(record.id) || isFrozenQuestion(record, frozen) || source?.kind !== 'block') continue
+    const auto = sourceSnapshot(source.data)?.auto
+    if (auto === undefined || auto === null || auto.resume === null) continue
+    const known = auto.updated !== null && Number.isFinite(auto.updated) && auto.updated > 0 ? auto.updated : record.firstObserved
+    const asked = record.firstObserved > 0 && known > 0 ? Math.min(known, record.firstObserved) : known
+    const lowerAgent = auto.agent.toLowerCase()
+    const answered = recordWords(record).some(word => {
+      const bySession = twinAnswers.get(partsKey3(lowerAgent, auto.resume ?? '', word))
+      if (bySession === undefined) return false
+      for (const [session, at] of bySession) if (session !== auto.session && at >= asked) return true
+      return false
+    })
+    if (!answered) continue
     record.isUnresolved = false
     record.isPresent = false
     record.isWaiting = false

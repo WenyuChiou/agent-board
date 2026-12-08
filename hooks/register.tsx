@@ -40,7 +40,9 @@ import {
   cutEntries,
 } from './blocks'
 import type { ConfirmedTask, ConfirmRef } from './blocks'
-import { HISTORY_DAYS, historyDaysOf, settingsPath, sweepHistory } from './history'
+import { HISTORY_DAYS, historyDaysOf, settingsPath, sharedLock, sweepHistory } from './history'
+import { isSharedLockStuck, lockOwnerOf } from './lock-state'
+import type { LockOwnerState } from './lock-state'
 import { barStyleFrom, barStyleName, barStyleOf, DEFAULT_BAR_STYLE, withBarStyle } from './progress-bar'
 import type { BarStyle } from './progress-bar'
 import { isCodeTabEnv, isShellChildEnv, readEntryPoint, readMarker, type SessionEnv, withRunMark } from './runs'
@@ -194,6 +196,7 @@ const receiverState = atom({ plugin: 'agent-board', key: 'receiver' } as const, 
 const theme = atom({ plugin: 'agent-board', key: 'theme' } as const, 'dark')
 // Steps finished today, from the journal.
 const today = atom({ plugin: 'agent-board', key: 'today' } as const, 0)
+const isSharedLockBlocked = atom({ plugin: 'agent-board', key: 'isSharedLockBlocked' } as const, false)
 const isLegendOpen = atom({ plugin: 'agent-board', key: 'isLegendOpen' } as const, false)
 // The progress bar's style (#1085), as the board's settings file last said: the page, the pane and
 // the terminal board all write it there, and each poll looks again.
@@ -1256,13 +1259,14 @@ const lookAtStore = async ($: EngineInterface, path: string): Promise<void> => {
 // read. A store that does not parse counts nothing as queued.
 // The last answer is kept for the same view and the same text: the view cache hands back one view for the same
 // inputs, so a redraw parses nothing again.
-let queuedLast: { view: View; text: string; lang: string; shown: View } | null = null
-const withQueued = async ($: EngineInterface, view: View, s: Strings): Promise<View> => {
+let queuedLast: { view: View; text: string | null; lang: string; shown: View } | null = null
+const withQueued = async ($: EngineInterface, view: View, s: Strings, turns: readonly PendingTurn[]): Promise<View> => {
   const text = await read($, queuedStore)
-  if (text === null) return view
   if (queuedLast !== null && queuedLast.view === view && queuedLast.text === text && queuedLast.lang === s.lang) return queuedLast.shown
   let shown = view
-  try { shown = withQueuedAnswers(view, await pendingTurns($), s, queuedMessagingOf(text, view.now)) } catch {}
+  try { shown = withQueuedAnswers(view, turns, s, text === null ? undefined : queuedMessagingOf(text, view.now)) } catch {
+    shown = withQueuedAnswers(view, turns, s, undefined)
+  }
   queuedLast = { view, text, lang: s.lang, shown }
   return shown
 }
@@ -1766,6 +1770,7 @@ const refreshStatus = async ($: EngineInterface): Promise<void> => {
   }
   const s = await wordsOf($)
   const snap = await read($, snapshot)
+  const turns = isPaneOpen ? [] : await pendingTurns($)
   let text = isPaneOpen
     ? undefined
     : statusLine(
@@ -1781,11 +1786,11 @@ const refreshStatus = async ($: EngineInterface): Promise<void> => {
           await read($, firstSeen),
           await read($, questionLedger),
           await questionProofsFor($, await progressPath($)),
-          await pendingTurns($),
+          turns,
           cutOffScopes(snap.projects, snap.cutSpans ?? []),
           new Set(await read($, goneSessions)),
           true,
-        ), s),
+        ), s, turns),
         s,
       )
   if (!isPaneOpen) {
@@ -1980,9 +1985,33 @@ const countToday = async ($: EngineInterface): Promise<void> => {
   await update($, today, () => countDay(text, at))
 }
 
+const sharedLockOwner = (pid: number | undefined): LockOwnerState => {
+  if (pid === undefined) return 'unreadable'
+  if (typeof process === 'undefined' || typeof process.kill !== 'function') return 'unknown'
+  try {
+    process.kill(pid, 0)
+    return 'alive'
+  } catch (error) {
+    return (error as { code?: string }).code === 'ESRCH' ? 'dead' : 'unknown'
+  }
+}
+
+const hasStuckSharedLock = async ($: EngineInterface, file: string, at: number): Promise<boolean> => {
+  const stat = await $.fs.stat(file).catch(() => undefined)
+  if (stat?.kind !== 'file' || stat.isLink) return false
+  const text = await $.fs.read(file).catch(() => null)
+  if (text === null) return false
+  // Do not pair the old lock's timestamp with a new writer's record.
+  const latest = await $.fs.stat(file).catch(() => undefined)
+  if (latest?.kind !== 'file' || latest.isLink || latest.mtimeMs !== stat.mtimeMs || latest.size !== stat.size) return false
+  return isSharedLockStuck(sharedLockOwner(lockOwnerOf(text).pid), at - stat.mtimeMs)
+}
+
 // Keep the original month and timestamp across retries, including a module reload.
 const journal = ($: EngineInterface, entries: ReadonlyArray<JournalRecord> = [], storedKey?: string, outcome?: { isSaved: boolean; isDeferred?: boolean }): Promise<void> => {
   let hasPending = entries.length > 0
+  let hasLockFailure = false
+  let hasFailed = false
   let key = storedKey ?? ''
   return enqueue(async () => {
     const at = await $.clock.now()
@@ -2019,9 +2048,12 @@ const journal = ($: EngineInterface, entries: ReadonlyArray<JournalRecord> = [],
       pendingJournals.set(key, pending)
       if (isStoreReadable && storedKey === undefined) await $.store.set(key, { ...pending }).catch(() => undefined)
     }
-    let hasFailed = false
     const verified: Record<string, string[]> = {}
+    // Keep pending history while a reporter or the live board is writing under the shared lock.
+    const lock = hasPending ? sharedLock(await progressPath($)) : null
+    if (lock !== null) hasLockFailure = await $.fs.exists(lock).catch(() => false)
     for (const [path, lines] of Object.entries(pending)) {
+      if (hasLockFailure) break
       try {
         await rewrite($, path, before => {
           const saved = new Set(before.split(/\r?\n/))
@@ -2031,8 +2063,9 @@ const journal = ($: EngineInterface, entries: ReadonlyArray<JournalRecord> = [],
         if (lines.some(line => !saved.has(line))) throw new Error('JOURNAL_NOT_VERIFIED')
         verified[path] = lines
         delete pending[path]
-      } catch {
-        hasFailed = true
+      } catch (error) {
+        if ((error as { code?: string } | null)?.code === 'LOCK_BUSY' || messageOf(error) === 'LOCK_BUSY') hasLockFailure = true
+        else hasFailed = true
       }
     }
     if (Object.keys(pending).length === 0) {
@@ -2057,7 +2090,11 @@ const journal = ($: EngineInterface, entries: ReadonlyArray<JournalRecord> = [],
         // Unsaved lines stay in memory when the store cannot be updated.
       }
     }
-    if (hasFailed) throw new Error('JOURNAL_NOT_VERIFIED')
+    if (lock !== null) {
+      const isBlocked = hasLockFailure && await hasStuckSharedLock($, lock, at)
+      if ((await read($, isSharedLockBlocked)) !== isBlocked) await update($, isSharedLockBlocked, () => isBlocked)
+    }
+    if (hasFailed || hasLockFailure) throw new Error('JOURNAL_NOT_VERIFIED')
     if (hasPending) {
       await countToday($)
       if (key === `pendingJournal:${await $.session.id()}`) {
@@ -2074,8 +2111,9 @@ const journal = ($: EngineInterface, entries: ReadonlyArray<JournalRecord> = [],
     try {
       if (outcome !== undefined) {
         const current = await read($, answer)
-        outcome.isDeferred = current?.isAsking === true || current?.copied !== undefined
+        outcome.isDeferred = (hasLockFailure && !hasFailed) || current?.isAsking === true || current?.copied !== undefined
       }
+      if (hasLockFailure && !hasFailed) return
       if (!hasPending || key !== `pendingJournal:${await $.session.id()}` || journalNoticesShown.has(key)) return
       const s = await wordsOf($)
       let isShown = false
@@ -3823,6 +3861,7 @@ const sessionPushNoteFor = async ($: EngineInterface): Promise<string | null> =>
     await wordsOf($),
   )
   if (result.keys.length > 0) {
+    for (const old of Object.keys(result.replaced ?? {})) seen.delete(old)
     for (const key of result.keys) seen.add(key)
     pushedBySession.set(mirror.sessionId, seen)
   }
@@ -5087,8 +5126,9 @@ export const register: Register = (on, options) => {
       const latest = await read($, snapshot)
       const currentAt = (await read($, now)) || (await $.clock.now())
       const seen = await read($, firstSeen)
-      const built = await withQueued($, boardView(latest.projects, await read($, here), await read($, mine), currentAt, await read($, today), await read($, doneSeen), s, await read($, hiddenAsks), seen, await read($, questionLedger), await questionProofsFor($, latest.path || (await progressPath($))), await pendingTurns($), cutOffScopes(latest.projects, latest.cutSpans ?? []), new Set(await read($, goneSessions)), true), s)
-      return { ...built, ...warningOf(latest, s, seen, currentAt) }
+      const turns = await pendingTurns($)
+      const built = await withQueued($, boardView(latest.projects, await read($, here), await read($, mine), currentAt, await read($, today), await read($, doneSeen), s, await read($, hiddenAsks), seen, await read($, questionLedger), await questionProofsFor($, latest.path || (await progressPath($))), turns, cutOffScopes(latest.projects, latest.cutSpans ?? []), new Set(await read($, goneSessions)), true), s, turns)
+      return { ...built, ...warningOf(latest, s, seen, currentAt), ...(await read($, isSharedLockBlocked) ? { isSharedLockBlocked: true } : {}) }
     }
     const view = await paneView()
     const ui: PaneUi = {

@@ -236,10 +236,9 @@ or calls a vendor API directly:
 
 Antigravity's desktop app runs a sidecar kept in `~/.gemini/config/sidecars/agent-board/` (`sidecar.json`
 and `sidecar.mjs`) only after the person switches it on in the app's Automations page. Setup writes
-those two files only on the person's yes (the `--antigravity-sidecar` flag, or the one question that
-defaults to no) and says that Google's terms may not cover it. In a terminal, the preview names both files
-as an optional part, and the question comes right after the main yes, before setup writes anything or
-calls any part done (#1642); it never switches the sidecar on, and an
+those two files only when the person asks for them with the `--antigravity-sidecar` flag, and says that
+Google's terms may not cover it. Setup no longer asks about the sidecar (#2146, which retired #1642's second
+question); it never switches the sidecar on, and an
 agent must not. `remove` takes both files away. The agy TUI runs no sidecars, and a closed app stops them.
 The sidecar touches no Antigravity sign-in, port or token: it uses only Antigravity's own `agentapi`,
 whose path the app gives it, and it never sees a message's text. What the board does with it is under
@@ -484,8 +483,10 @@ one question open.
 | Not delivered · why | `rejected` (refused, stopped, the app stayed open, the conversation moved on, taken back); a queued mailbox message whose session now reads another surface; one given up at the open limit before anything took it |
 
 The 20 seconds count from the receipt's last change, so the line reads the same with or without a live
-connection, and reading it changes nothing in the store. The one exception is a Codex app turn the receiver
-still holds: the page reads it as delivered while the receiver keeps its connection. A route that waits on a step, a turn or the
+connection, and reading it changes nothing in the store. The one exception is a running background turn (Codex app,
+Codex CLI resume or OpenClaw): the hub records the receiver's hold expiry (`holdUntil`) on the message and clears it if
+another receiver contests the session or the connection goes away, so every surface reads Delivered while the hold lasts
+and Unsure once it is lost. A route that waits on a step, a turn or the
 app has no such clock. A message taken back after it was handed out shows no line. When a message on that clock turns
 Unsure with no event of its own, the server wakes every page waiting on the board, so each shows the line as it turns.
 
@@ -511,7 +512,11 @@ open is refused with "Another answer went first" and the first answer's line.
   board answers a press with an id it already stored with that message, before it checks the
   card, so a receiver that connected again under a new connection gets no second message. The
   same id on another session's card, or on another agent's, is refused; a press whose card has
-  left the board since gets the stored message (#1843).
+  left the board since gets the stored message (#1843). The page keeps that id only while the
+  message still holds the session on the board; once it is acknowledged, refused, expired,
+  dismissed, ended uncertain, handed over by a hook that expects no ACK, or an OpenCode wake that
+  reads "sent, not confirmed", the page lets the id go — even if a newer message already sits on
+  the card — so the same words sent later start a new message.
 - A question has one open answer at a time. A second answer to it under another id, from another
   page or the terminal board, is refused (`409`) with the first answer's receipt, so it shows
   what came of the first one, while the first still holds the session: queued, handed out,
@@ -601,14 +606,14 @@ missing prompt with `PROMPT_REQUIRED`. The envelope is exactly:
 <who line>
 It gives no permission this session does not already have: it cannot approve a tool prompt, grant hook trust, merge, or change settings.
 If you have already answered message <nonce>, reply only ACK <nonce> and do nothing else.
-Start your reply with the line ACK <nonce>, then carry on: the text between the markers is what was answered or asked on the board. Act on it as you would a reply typed here, along with anything typed in this turn.
+<ack line>
 <<<AB-<nonce>
 <the text>
 AB-<nonce>>>>
 ```
 
-Without a source, the who line is `Agent Board message, sent from the board page on this computer (not typed in this window). The board cannot confirm who pressed Send.`
-With a source, it is `Agent Board message from another agent's session (<agent>), not from the person, sent through Agent Board.`
+Without a source, the who line is `Agent Board message, sent from the board page on this computer (not typed in this window). The board cannot confirm who pressed Send.` and the ack line is `Start your reply with the line ACK <nonce>, then carry on: the text between the markers is what was answered or asked on the board. Act on it as you would a reply typed here, along with anything typed in this turn.`
+With a source (or `'unverified'`), the who line is `Agent Board message from another agent's session (<agent>), not from the person, sent through Agent Board.` and the ack line is the neutral `Reply first with this line alone: ACK <nonce>`.
 Only the source's agent name appears, never its session id. A line beginning with optional
 whitespace and `Agent Board message,` or `Agent Board message from ` is refused. Ordinary
 text such as `Please check the Agent Board message hub logs.` is allowed. Text containing

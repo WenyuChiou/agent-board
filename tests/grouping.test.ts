@@ -349,10 +349,10 @@ test('two folders asking the same words under one agent show two Needs you cards
     const result = groupBoard(board({ asks, groups: grouped(open) }), NOW, none, EN)
     expect(result.needs.n).toBe(2)
     expect(result.needs.questions).toBe(2)
-    expect(result.needs.cards.map(card => card.key)).toEqual(['ask:one', 'ask:two'])
+    expect(result.needs.cards.map(card => card.key)).toEqual(['ask:two', 'ask:one'])
     const codex = result.agents.find(group => group.agent === 'codex')
     expect(codex?.counts).toEqual({ open: 2, needs: 2, stopped: 0, done: 0, older: 0 })
-    expect(codex?.cards.map(card => card.key)).toEqual(['ask:one', 'ask:two'])
+    expect(codex?.cards.map(card => card.key)).toEqual(['ask:two', 'ask:one'])
     expect(codex?.open).toEqual([])
     expect(result.all.counts.open).toBe(2)
     expect(result.all.counts.needs).toBe(2)
@@ -367,7 +367,7 @@ test('two questions in one task and folder that differ only in their note show t
   ]
   const result = groupBoard(board({ asks, groups: grouped([]) }), NOW, none, EN)
   expect(result.needs.questions).toBe(2)
-  expect(result.needs.cards.map(card => card.key)).toEqual(['ask:staging', 'ask:production'])
+  expect(result.needs.cards.map(card => card.key)).toEqual(['ask:production', 'ask:staging'])
 })
 
 test('grouping lists each unanswered question once in Needs you and leaves a carded task out of Open', () => {
@@ -403,8 +403,8 @@ test('grouping lists each unanswered question once in Needs you and leaves a car
   expect(result.needs.questions).toBe(6)
   expect(result.needs.stuck).toBe(1)
   expect(result.needs.n).toBe(7)
-  // Longest wait first within each tier; the two at 20 min keep input order.
-  expect(result.needs.cards.map(card => card.key)).toEqual([first.key, second.key, alike.key, metric.key, inbox.key, again.key, 'stuck:row:demo::Build the synthetic image'])
+  // Newest first within each tier. The two at 20 minutes keep input order.
+  expect(result.needs.cards.map(card => card.key)).toEqual([again.key, inbox.key, metric.key, alike.key, first.key, second.key, 'stuck:row:demo::Build the synthetic image'])
   expect(result.needs.cards.map(card => card.type)).toEqual(['question', 'question', 'question', 'question', 'question', 'question', 'stuck'])
   expect(result.needs.older.map(one => [one.text, one.stage])).toEqual([['Old question two?', 'older'], ['Old question one?', 'older']])
 
@@ -500,7 +500,7 @@ test('grouping keeps a helper run\'s question under its starter\'s agent', () =>
 
   const cursor = result.agents.find(group => group.agent === 'cursor')
   const codex = result.agents.find(group => group.agent === 'codex')
-  expect(cursor?.cards.map(card => (card.type === 'question' ? card.text : ''))).toEqual(['Use the synthetic fixture?', 'Should the helper rename the synthetic file?'])
+  expect(cursor?.cards.map(card => (card.type === 'question' ? card.text : ''))).toEqual(['Should the helper rename the synthetic file?', 'Use the synthetic fixture?'])
   expect(cursor?.counts.needs).toBe(2)
   expect(cursor?.cards.every(card => card.agent === 'cursor')).toBe(true)
   expect(codex?.cards.map(card => (card.type === 'question' ? card.text : ''))).toEqual(['Which synthetic folder?'])
@@ -738,8 +738,8 @@ test('two asking sessions with the same title and question keep separate cards (
   expect(result.needs.n).toBe(2)
   expect(result.needs.questions).toBe(2)
   expect(result.needs.cards.map(card => card.key)).toEqual([
-    'ask:antigravity::Shared asking title::1',
     'ask:antigravity::Shared asking title#2::1',
+    'ask:antigravity::Shared asking title::1',
   ])
   expect(result.needs.older).toEqual([])
   const ag = result.agents.find(group => group.agent === 'antigravity')
@@ -791,17 +791,17 @@ test("an AI's question comes before a hand-kept step", () => {
   const result = groupBoard(model, NOW, none, EN)
 
   expect(result.needs.cards.map(card => card.key)).toEqual([
-    aiOld.key,
     aiNew.key,
+    aiOld.key,
     'stuck:row:demo::Blocked synthetic task',
-    ownOlder.key,
     ownNew.key,
+    ownOlder.key,
   ])
   const codex = result.agents.find(group => group.agent === 'codex')
   expect(codex?.cards.map(card => card.key)).toEqual([aiOld.key, ownNew.key])
 })
 
-test('the oldest waiting question comes first', () => {
+test('the newest waiting question comes first with stable ties and unknown time last', () => {
   const unknown = ask('claude', 'demo', 'Undated ask', 'Which undated option?')
   const recent = ask('codex', 'demo', 'Recent ask', 'Which recent option?', { at: ago(5 * MIN) })
   const tieOne = ask('claude', 'demo', 'Tie first', 'First tied question?', { at: ago(10 * MIN) })
@@ -826,11 +826,11 @@ test('the oldest waiting question comes first', () => {
   const result = groupBoard(model, NOW, none, EN)
 
   expect(result.needs.cards.map(card => card.key)).toEqual([
-    oldest.key,
-    middle.key,
+    recent.key,
     tieOne.key,
     tieTwo.key,
-    recent.key,
+    middle.key,
+    oldest.key,
     unknown.key,
   ])
   expect(titles(result.working)).toEqual(['Newer open row', 'Older open row'])
@@ -859,9 +859,9 @@ test('waiting approvals come before AI questions and own steps; window approvals
   expect(result.needs.questions).toBe(5)
   expect(result.needs.stuck).toBe(1)
   expect(result.needs.cards.map(card => card.key)).toEqual([
-    'approval:apr-old',
-    askApproval.key,
     'approval:apr-new',
+    askApproval.key,
+    'approval:apr-old',
     aiOld.key,
     'stuck:row:demo::Stuck AI task',
     ownOld.key,
@@ -918,21 +918,21 @@ test('steps waiting on others fold out of Needs you into waitingOthers with loca
   expect(empty.needs.waitingOthersLabel).toBe('')
 })
 
-test('questions first seen over three days ago fold into older with localized labels', () => {
-  const exactlyThreeDays = ask('claude', 'demo', 'Boundary task', 'Still within 3 days?', { firstObserved: ago(3 * DAY), at: ago(3 * MIN) })
-  const overThreeDays = ask('codex', 'demo', 'Overdue task', 'Seen over 3 days ago?', { firstObserved: ago(3 * DAY + 1), at: ago(5 * MIN) })
+test('questions older than five days fold into Earlier using the ask time or first observation', () => {
+  const exactlyFiveDays = ask('claude', 'demo', 'Boundary task', 'Still within five days?', { firstObserved: ago(4 * DAY), askedAt: ago(5 * DAY), at: ago(3 * MIN) })
+  const overFiveDays = ask('codex', 'demo', 'Overdue task', 'Seen over five days ago?', { firstObserved: ago(5 * DAY + 1) })
   const rem = retained('codex', 'demo', 'Rem task', 'Reminder question?', { at: ago(4 * DAY) })
   const old = retained('gemini', 'demo', 'Old task', 'Oldest retained question?', { at: ago(6 * DAY) })
   const model = board({
-    asks: [exactlyThreeDays, overThreeDays],
+    asks: [exactlyFiveDays, overFiveDays],
     reminder: [rem],
     older: [old],
   })
 
   const tw = groupBoard(model, NOW, none, ZH_TW)
   expect(tw.needs.n).toBe(1)
-  expect(tw.needs.cards.map(card => card.key)).toEqual([exactlyThreeDays.key])
-  expect(tw.needs.older.map(item => item.key)).toEqual([old.key, rem.key, overThreeDays.key])
+  expect(tw.needs.cards.map(card => card.key)).toEqual([exactlyFiveDays.key])
+  expect(tw.needs.older.map(item => item.key)).toEqual([old.key, overFiveDays.key, rem.key])
   expect(tw.needs.olderLabel).toBe('更早 3')
 
   const cn = groupBoard(model, NOW, none, ZH_CN)
@@ -955,10 +955,10 @@ test('item timestamp and age prefer updated over at and clamp future timestamps 
   const result = groupBoard(board({ asks: [byMs, byIso, invalidIso, future, undated] }), NOW, none, EN)
 
   expect(result.needs.cards.map(card => [card.key, card.at, card.age])).toEqual([
-    [invalidIso.key, ago(12 * MIN), 12 * MIN],
-    [byIso.key, ago(7 * MIN), 7 * MIN],
-    [byMs.key, ago(4 * MIN), 4 * MIN],
     [future.key, NOW, 0],
+    [byMs.key, ago(4 * MIN), 4 * MIN],
+    [byIso.key, ago(7 * MIN), 7 * MIN],
+    [invalidIso.key, ago(12 * MIN), 12 * MIN],
     [undated.key, 0, null],
   ])
 })
