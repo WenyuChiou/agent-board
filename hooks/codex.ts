@@ -610,8 +610,10 @@ export const markCodexRunBlock = (text: string, owner: string): string => {
 export const runMarked = (line: string): string => {
   const attrs = parseAttrs(line)
   if (attrs.origin === 'run' && attrs.parent === undefined) return line
-  const bare = line.replace(/ (?:origin|parent)=\S+/g, '')
-  return bare.replace(/( agentpid=| host=| -->)/, ' origin=run$1')
+  // A marker may close right after its last value (`parent=aaaa1111-->`): a value ends before `-->`,
+  // so the close is never taken with it.
+  const bare = line.replace(/ (?:origin|parent)=(?:(?!-->)\S)+/g, '')
+  return bare.replace(/( agentpid=| host=|\s*-->)/, ' origin=run$1')
 }
 
 export const dropCodexBlock = (text: string, owner: string): string => {

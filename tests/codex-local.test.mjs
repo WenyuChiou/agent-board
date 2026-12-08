@@ -16092,16 +16092,22 @@ test('tidy marks an unmarked block whose history proves a run with no parent, an
   rollout(f, session, { originator: 'Codex Desktop', source: 'vscode', thread_source: 'user' })
   const person = oldBlock(session, 'Keep the person row')
   const block = oldBlock(loose, 'Unmarked loose run')
-  f.save(f.progress, '## demo\r\n' + block.replace(/\n/g, '\r\n') + person)
+  // A marker may close right after its last value; its parent is one an older writer guessed.
+  const compactId = 'synthetic-compact-loose-run'
+  rollout(f, compactId, { originator: 'codex_exec', source: 'exec' })
+  const compact = oldBlock(compactId, 'Compact loose run', ` origin=run parent=${session}`).replace(/ -->\n/, '-->\n')
+  f.save(f.progress, '## demo\r\n' + block.replace(/\n/g, '\r\n') + person + compact)
   const tidy = f.command(['--tidy'])
   assert.equal(tidy.status, 0, tidy.stderr)
-  // Only the marker line changes (#2272): it gains the run mark, and every other byte stays.
+  // Only the marker lines change (#2272): each gains the run mark with no parent and keeps its close, and every other byte stays.
   const marker = block.split('\n')[0]
-  assert.equal(readFileSync(f.progress, 'utf8'), '## demo\r\n' + block.replace(/\n/g, '\r\n').replace(marker, marker.replace(/ -->$/, ' origin=run -->')) + person)
+  const compactMarker = compact.split('\n')[0]
+  assert.match(compactMarker, /parent=\S+-->$/)
+  assert.equal(readFileSync(f.progress, 'utf8'), '## demo\r\n' + block.replace(/\n/g, '\r\n').replace(marker, marker.replace(/ -->$/, ' origin=run -->')) + person + compact.replace(compactMarker, compactMarker.replace(` origin=run parent=${session}-->`, ' origin=run-->')))
   const shown = f.command(['--keys', 'j'])
   assert.equal(shown.status, 0, shown.stderr)
-  assert.match(shown.stdout, /Background runs: 1/)
-  assert.doesNotMatch(shown.stdout, /Unmarked loose run/)
+  assert.match(shown.stdout, /Background runs: 2/)
+  assert.doesNotMatch(shown.stdout, /Unmarked loose run|Compact loose run/)
   assert.match(shown.stdout, /Keep the person row/)
   // A second tidy changes nothing.
   const bytes = readFileSync(f.progress)
