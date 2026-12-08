@@ -2841,6 +2841,8 @@ test('a reply that is the printed board and a sentence is a look at the board, a
   expect(isBoardAnswer(colorFence)).toBe(false)
   expect(isBoardTurn(said('Summarize the rollout', colorFence)!)).toBe(false)
   expect(isBoardAnswer(`\`\`\`\nProgress  ⚠ 1 waiting  ◐ 0 in progress  ⚑ 0 due soon  ✓ 3 done today\n\`\`\`\n\u001b[2K- Deployed the canary`)).toBe(false)
+  // A one-byte control (here the 8-bit CSI) is not the board's either, beside a board whose count line is colored.
+  expect(isBoardAnswer(`\`\`\`\n\u001b[38:2::255:0:0mProgress  ⚠ 1 waiting  ◐ 0 in progress  ⚑ 0 due soon  ✓ 3 done today\u001b[0m\n\`\`\`\n\u009b2K- Deployed the canary`)).toBe(false)
   // A color code with colons for separators is a color code too.
   expect(isBoardAnswer(`\`\`\`\nProgress  ⚠ 1 waiting  ◐ 0 in progress  ⚑ 0 due soon  ✓ 3 done today\n\`\`\`\n\u001b[38:2::255:0:0m- Deployed the canary\u001b[0m`)).toBe(false)
   // Work done in the same turn is told before the board, or at more length after it.
