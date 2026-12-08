@@ -164,7 +164,8 @@ const setupThenProbe = agent => withSetup(agent, ({ f, run, owned, before }) => 
     assert.equal(state.agents.find(one => one.agent === agent).hook, 'setup')
     const { text } = run('connect', lang).result
     assert.match(text, /managed by setup|由 setup 管理/)
-    assert.match(text, /Connected by the plugin: |由(?:外掛|插件)連?连?接：/)
+    // The plugin's own agents are named by the first line, so the reply does not list them again (#2359).
+    assert.doesNotMatch(text, /Connected by the plugin: |由(?:外掛|插件)連?连?接：/)
     assert.equal(state.problems.some(one => one.key === `missingBoard:${agent}` || agent === 'codex' && one.key === 'codex:approval'), false)
   }
   if (agent === 'grok') {

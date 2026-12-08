@@ -561,7 +561,7 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
   }
 
   // Connecting by hand also shows where each agent stands, with the problems below it.
-  const status = mode === 'connect' && state.agents.length > 0 ? setupLines(state, s) : [
+  const status = mode === 'connect' && state.agents.length > 0 ? setupLines(state, s, true, true) : [
     ...state.agents.filter(one => one.hook === 'setup').map(one => s.setupAgent(one.label, [s.setupManaged])),
     ...problems.map(one => setupProblemText(one, s)),
   ]

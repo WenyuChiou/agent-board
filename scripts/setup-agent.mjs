@@ -184,6 +184,7 @@ const summaries = [
     "removeAsk": "Remove now? [y/N] ",
     "removeDone": "Removed from: {agents}. {progress} and its history stay.",
     "removeAsides": "Lock files that doctor moved aside stay too: {files}",
+    "removeDoneAsides": "Removed from: {agents}. {progress}, its history and the lock files doctor moved aside ({files}) stay.",
     "removeStopFailed": "The board could not be stopped, so nothing was removed. Stop it with {command}, then run remove again.",
     "updateQuestion": "Update now? Type y to update. [y/N] ",
     "updated": "Agent Board updated to {version}.",
@@ -293,6 +294,7 @@ const summaries = [
     "removeAsk": "現在移除嗎？[y/N] ",
     "removeDone": "已從這些 AI 移除：{agents}。{progress} 與歷史紀錄都保留。",
     "removeAsides": "doctor 移開的鎖檔也會保留：{files}",
+    "removeDoneAsides": "已從這些 AI 移除：{agents}。{progress}、歷史紀錄與 doctor 移開的鎖檔（{files}）都保留。",
     "removeStopFailed": "無法停止看板，所以沒有移除任何檔案。請先執行 {command} 停止看板，再重新移除。",
     "updateQuestion": "現在更新嗎？輸入 y 更新。[y/N] ",
     "updated": "Agent Board 已更新到 {version}。",
@@ -402,6 +404,7 @@ const summaries = [
     "removeAsk": "现在移除吗？[y/N] ",
     "removeDone": "已从这些 AI 移除：{agents}。{progress} 与历史记录都保留。",
     "removeAsides": "doctor 移开的锁文件也会保留：{files}",
+    "removeDoneAsides": "已从这些 AI 移除：{agents}。{progress}、历史记录与 doctor 移开的锁文件（{files}）都保留。",
     "removeStopFailed": "无法停止看板，所以没有移除任何文件。请先运行 {command} 停止看板，再重新移除。",
     "updateQuestion": "现在更新吗？输入 y 更新。[y/N] ",
     "updated": "Agent Board 已更新到 {version}。",
@@ -1174,11 +1177,12 @@ const main = () => {
     if (kept.length || removal.status !== 0) process.exitCode = 1
     const asides = doctorAsides(boardProgress)
     process.stdout.write(`${[
-      ...(removed.length ? [words('removeDone', { agents: list(removed), progress })] : []),
+      // Something removed and asides to name: one line says both, so the closing text stays within two lines (#2359).
+      ...(removed.length ? [asides.length ? words('removeDoneAsides', { agents: list(removed), progress, files: asides.map(shortPath).join(', ') }) : words('removeDone', { agents: list(removed), progress })] : []),
       // The sentence the --apply path ends with, in a terminal too (#2311): said only when this removal took the board script.
       ...(outcome.plans.filter(plan => !plan.conflicts.length).flatMap(plan => plan.changes).some(change => change.action === 'remove' && !change.folder && basename(change.file) === 'agent-board.mjs') ? [words('directRemoved', { command: launcher })] : []),
       // The lock files doctor moved aside stay, so the folder is not left with files nothing said were there (#2311).
-      ...(asides.length ? [words('removeAsides', { files: asides.map(shortPath).join(', ') })] : []),
+      ...(asides.length && !removed.length ? [words('removeAsides', { files: asides.map(shortPath).join(', ') })] : []),
       ...kept.map(agent => `${names[agent]}: ${words('skipped', { files: outcome.plans[outcome.targets.indexOf(agent)].conflicts.map(shortPath).join(', ') })}`),
       ...(kept.length ? [words('retry', { command: setupCommand(['--remove', '--agent', kept.join(','), '--apply']) })] : []),
     ].join('\n')}\n`)
