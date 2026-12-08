@@ -142,11 +142,31 @@ export const outputOf = async (kind, preset) => {
   } finally { await world.close() }
 }
 
+// Stops the board an update served (--serve --no-open leaves one running in the world's home) and then closes the world:
+// on Windows an open handle in the home blocks its removal (#2246). A failed stop does not skip the close, and a failed
+// close is returned, not thrown, so the caller can print its verdict first.
+export const finishWorld = async ({ world, stop }) => {
+  let stopError
+  try { await stop() } catch (error) { stopError = error }
+  try { await world.close() } catch (error) { return error }
+  return stopError
+}
+
+// The verdict line first, then any cleanup error after it. Returns the exit code.
+export const reportUpdate = (result, { out, err }) => {
+  const { isPassing, line } = updateVerdict(result)
+  out(`${line}\n`)
+  if (!isPassing) err(`${result.all}\n${result.errors}`)
+  if (result.cleanupError) err(`Cleanup failed after the verdict: ${result.cleanupError.stack ?? result.cleanupError}\n`)
+  return isPassing && !result.cleanupError ? 0 : 1
+}
+
 // One update of a 0.25.1 home: what it shows before the answer (the question, or the lines up to the result when it asks
 // nothing), ms from the start to its first line, and ms from the yes (or the result line) to the board's address.
 export const updateOf = async () => {
   const { home0251 } = await import('./home-0251.mjs')
   const { world, board } = await home0251()
+  let launcher, result
   try {
     // The launcher reads a terminal only through isTTY; setup through its own test seam, which the world's test pid opens.
     const terminal = join(world.root, 'terminal.cjs')
@@ -158,8 +178,8 @@ export const updateOf = async () => {
     const manifest = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8'))
     if (manifest.version === '0.25.1') manifest.version = '0.25.2'
     writeFileSync(join(pkg, 'package.json'), `${JSON.stringify(manifest, null, 2)}\n`)
-    const launcher = join(pkg, 'bin', 'agent-board.mjs')
-    return await new Promise((done, failed) => {
+    launcher = join(pkg, 'bin', 'agent-board.mjs')
+    result = await new Promise((done, failed) => {
       const began = performance.now()
       const child = spawn(process.execPath, [launcher, '--data-dir', dirname(board), '--serve', '--no-open'], { env, cwd: world.root, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
       let out = '', errors = '', firstMs, answeredAt, openMs, shown
@@ -186,7 +206,17 @@ export const updateOf = async () => {
         done({ status, text: shown ?? out, firstMs, openMs, errors, all: out })
       })
     })
-  } finally { await world.close() }
+    return result
+  } finally {
+    const stop = async () => {
+      if (!launcher) return
+      await runProcess(process.execPath, [launcher, '--stop', '--data-dir', dirname(board)], { env: world.env, cwd: world.root })
+    }
+    const cleanupError = await finishWorld({ world, stop })
+    if (cleanupError && result) result.cleanupError = cleanupError
+    // On a failed update there is no verdict to carry it: say it here.
+    else if (cleanupError) process.stderr.write(`Cleanup failed: ${cleanupError.stack ?? cleanupError}\n`)
+  }
 }
 
 export const updateVerdict = ({ status, text, firstMs, openMs }) => {
@@ -204,10 +234,7 @@ const argument = name => {
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1] && argument('--mode') === 'update-0251') {
   const result = await updateOf()
-  const { isPassing, line } = updateVerdict(result)
-  process.stdout.write(`${line}\n`)
-  if (!isPassing) process.stderr.write(`${result.all}\n${result.errors}`)
-  if (!isPassing) process.exitCode = 1
+  process.exitCode = reportUpdate(result, { out: text => process.stdout.write(text), err: text => process.stderr.write(text) })
 } else if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const preset = argument('--preset') ?? 'huge'
   const kind = Object.keys(OUTPUTS).find(name => process.argv.includes(`--${name}`)) ?? 'print'
