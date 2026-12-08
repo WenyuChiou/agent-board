@@ -18,7 +18,8 @@ test('terminal setup accepts one yes for files, Codex and Hermes trust, and both
   assert.doesNotMatch(result.stdout, /This will:/)
   assert.match(result.stdout, /Ask Codex at .* whether it still trusts the board's hooks, and approve them if not[\s\S]*Approve the board's hooks in Hermes Agent[\s\S]*Install the Claude Code plugin/)
   for (const part of ['Codex', 'Hermes Agent', 'Claude Code plugin']) assert.ok(isSetUp(result.stdout, part), result.stdout)
-  assertTrusted(f)
+  assertTrusted(f, result.stdout)
+  assert.doesNotMatch(afterYes(result.stdout), /^Approve the board's hooks in Codex: failed\./m)
   assert.deepEqual(claudeCalls(f), pluginCommands)
   const next = afterYes(result.stdout)
   assert.match(next, /^Open a new session in each of: Codex, Hermes Agent, Claude Code\.$/m)
@@ -100,15 +101,15 @@ test('a failed Claude plugin part keeps files and both trust applies and does no
   })
 })
 
-test('terminal setup with no Codex program promises no Codex approval, says it needs the path, and reads no failure (#1801)', () => terminal(f => {
+test('terminal setup with no Codex program promises no Codex approval, says Codex was not found, and reads no failure (#1801)', () => terminal(f => {
   const result = f.invoke(['--agent', 'codex', '--lang', 'en'], 'y\n')
   succeeded(result)
   const [asked, after = ''] = result.stdout.split('Set these up? [Y/n]')
   assert.doesNotMatch(asked, /Approve the board's hooks in Codex|Ask Codex at/, `the list does not promise the approval\n${result.stdout}`)
-  assert.match(asked, /Codex: setup could not find Codex\. Approving the board's hooks needs its full path.*--codex-trust --codex-bin '<full path to codex>'/, `before the question, the approval's path is named\n${result.stdout}`)
+  assert.match(asked, /Codex's program was not found\. Install Codex, then run .* again\./, `before the question, the missing program is named\n${result.stdout}`)
   assert.ok(isSetUp(after, 'Codex'), result.stdout)
   assert.doesNotMatch(result.stdout, /failed/, `nothing reads failed\n${result.stdout}`)
-  assert.match(after, /--codex-trust --codex-bin '<full path to codex>'/, `the next steps keep the approval command\n${result.stdout}`)
+  assert.doesNotMatch(after, /Codex's program was not found/, `the result and next steps do not say it again\n${result.stdout}`)
   assert.equal(f.commands.calls().length, 0)
 }, []))
 
@@ -396,12 +397,12 @@ test('terminal setup preview names an edited file without --verbose and lists no
   assert.ok(isSetUp(result.stdout, 'Hermes Agent'), result.stdout)
 }))
 
-test('terminal setup with no Codex program names the approval command once before the question and once after, in 4 lines or less', () => terminal(f => {
+test('terminal setup with no Codex program says so once, before the question, and the lines after are 4 or less', () => terminal(f => {
   const result = f.invoke(['--agent', 'codex', '--lang', 'en'], 'y\n')
   succeeded(result)
   const [asked, after] = [result.stdout.split('[Y/n] ')[0], afterYes(result.stdout)]
-  assert.equal(linesOf(asked).filter(line => line.includes("--codex-trust --codex-bin '<full path to codex>'")).length, 1, result.stdout)
-  assert.equal(linesOf(after).filter(line => line.includes("--codex-trust --codex-bin '<full path to codex>'")).length, 1, result.stdout)
+  assert.equal(linesOf(asked).filter(line => line.includes("Codex's program was not found")).length, 1, result.stdout)
+  assert.equal(linesOf(after).filter(line => line.includes("Codex's program was not found")).length, 0, result.stdout)
   assert.ok(linesOf(after).length <= 4, result.stdout)
   assert.doesNotMatch(result.stdout, /failed/)
 }, []))

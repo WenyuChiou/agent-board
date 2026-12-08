@@ -1,6 +1,6 @@
 // Preview every selected target before applying any of them. Each target keeps its own
 // ownership record while sharing one script, skill and local progress file.
-import { closeSync, existsSync, lstatSync, openSync, readFileSync, readSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, lstatSync, openSync, readFileSync, readSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isatty } from 'node:tty'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
@@ -17,7 +17,14 @@ const args = process.argv.slice(2)
   if (at >= 0 && args[at + 1]) args[at + 1] = findProgram('codex', { named: args[at + 1] })
 }
 // The Codex setup finds by itself or the person names with --codex-bin (#2195): a file check, never a start; see scripts/child-start.mjs.
-const codexOnPath = () => findProgram('codex', { named: args.includes('--codex-bin') ? args[args.indexOf('--codex-bin') + 1] : undefined })
+// The same scan says whether it found only a Codex inside the project, which it refused, so the missing-Codex line can say why (#2310).
+let isCodexOnlyInProject = false
+const codexOnPath = () => {
+  let isRefusedSeen = false
+  const found = findProgram('codex', { named: args.includes('--codex-bin') ? args[args.indexOf('--codex-bin') + 1] : undefined, onRefused: () => { isRefusedSeen = true } })
+  isCodexOnlyInProject = found === undefined && isRefusedSeen
+  return found
+}
 const isRemove = args.includes('--remove')
 // In a terminal the preview names one line per AI; --verbose brings back each file (#2146). No child sees the flag.
 const isVerbose = args.includes('--verbose')
@@ -114,8 +121,12 @@ const summaries = [
     "codexCurrentUnread": "version {version}, {least} or newer as messages from the board need; the running Codex service could not be read: if it started before Codex was updated, restart it",
     "codexRestart": "the running Codex service is {daemon}, older than the {least} that messages from the board need, though Codex itself is {version}: restart Codex's background service so it runs {version}",
     "codexTrustNeeded": "Codex: the board's hooks for {events} are not trusted. Approve them: preview with {command}, then run it again with --apply (in the Codex CLI, /hooks also works).",
-    "codexMissing": "Codex: setup could not find Codex. Approving the board's hooks needs its full path (a Codex inside the folder setup was started in, or above it, is not used unless you name it with --codex-bin): find it with where.exe codex on Windows or command -v codex elsewhere, replace {codex} in this command to preview the approval, then run it again with --apply: {command}",
+    "codexMissing": "Codex's program was not found. Install Codex, then run the same setup command again.",
+    "codexProjectOnly": "The only Codex found is inside this project, and it is not used unless you name it with --codex-bin. Install Codex, then run the same setup command again.",
     "codexPath": "<full path to codex>",
+    "applyStartOne": "Setting up 1 AI…",
+    "applyStart": "Setting up {count} AIs…",
+    "applyAgentDone": "{host}: done",
     "hermes": "Hermes Agent: Hermes asks once whether to trust the board's hooks; answer y. In a chat that cannot ask, preview {command}, then run it again with --apply.",
     "opencode": "OpenCode: restart OpenCode to load its generated agent-board plugin.",
     "openclaw": "OpenClaw: restart OpenClaw to load its generated agent-board plugin.",
@@ -172,9 +183,11 @@ const summaries = [
     "removeKeeps": "Stops the board if it is running. Your progress.md and its history stay: {progress}",
     "removeAsk": "Remove now? [y/N] ",
     "removeDone": "Removed from: {agents}. {progress} and its history stay.",
+    "removeAsides": "Lock files that doctor moved aside stay too: {files}",
     "removeStopFailed": "The board could not be stopped, so nothing was removed. Stop it with {command}, then run remove again.",
     "updateQuestion": "Update now? Type y to update. [y/N] ",
     "updated": "Agent Board updated to {version}.",
+    "updatedFiles": "Updated the board's files for {agents}.",
     "updateCurrent": "Agent Board is up to date ({version}).",
     "updateRevoked": "{host}: the board's hooks are not approved now, so the update left them unapproved. To approve them, preview {command}, then run it again with --apply.",
     "updateTrustUnread": "{host}: the update could not read whether the board's hooks are approved, so it changed no approval. To check, preview {command}; to approve them, run it again with --apply.",
@@ -217,8 +230,12 @@ const summaries = [
     "codexCurrentUnread": "版本 {version}，已是看板訊息需要的 {least} 以上；讀不到執行中的 Codex 服務：如果它是在 Codex 更新前啟動的，請重新啟動它",
     "codexRestart": "執行中的 Codex 服務是 {daemon}，比看板訊息需要的 {least} 舊，雖然 Codex 本身已是 {version}：請重新啟動 Codex 的背景服務，讓它跑 {version}",
     "codexTrustNeeded": "Codex：看板在 {events} 的 hooks 尚未受信任。請核准它們：先執行 {command} 預覽，再加上 --apply 重新執行同一命令（在 Codex CLI 中也可以使用 /hooks）。",
-    "codexMissing": "Codex：setup 找不到 Codex。核准看板的 hooks 需要它的完整路徑（位於執行 setup 的資料夾內或其上層的 Codex，除非用 --codex-bin 指定，否則不會使用）：Windows 用 where.exe codex，其他系統用 command -v codex 找到它，替換這個指令中的 {codex} 先預覽核准，再加上 --apply 重新執行同一指令：{command}",
+    "codexMissing": "找不到 Codex 的程式。請先安裝 Codex，再執行一次同一個 setup 指令。",
+    "codexProjectOnly": "只在這個專案裡找到 Codex，除非用 --codex-bin 指定，否則不會使用。請先安裝 Codex，再執行一次同一個 setup 指令。",
     "codexPath": "<Codex 的完整路徑>",
+    "applyStartOne": "正在設定 1 個 AI…",
+    "applyStart": "正在設定 {count} 個 AI…",
+    "applyAgentDone": "{host}：完成",
     "hermes": "Hermes Agent：Hermes 會問一次是否信任看板的 hooks，請回答 y。在無法詢問的聊天通道中，先執行 {command} 預覽，再加上 --apply 重新執行同一命令。",
     "opencode": "OpenCode：重新啟動 OpenCode，載入 setup 產生的 agent-board 外掛。",
     "openclaw": "OpenClaw：重新啟動 OpenClaw，載入 setup 產生的 agent-board 外掛。",
@@ -275,9 +292,11 @@ const summaries = [
     "removeKeeps": "看板若在執行會先停止。你的 progress.md 與歷史紀錄會保留：{progress}",
     "removeAsk": "現在移除嗎？[y/N] ",
     "removeDone": "已從這些 AI 移除：{agents}。{progress} 與歷史紀錄都保留。",
+    "removeAsides": "doctor 移開的鎖檔也會保留：{files}",
     "removeStopFailed": "無法停止看板，所以沒有移除任何檔案。請先執行 {command} 停止看板，再重新移除。",
     "updateQuestion": "現在更新嗎？輸入 y 更新。[y/N] ",
     "updated": "Agent Board 已更新到 {version}。",
+    "updatedFiles": "已更新 {agents} 的看板檔案。",
     "updateCurrent": "Agent Board 已是最新版（{version}）。",
     "updateRevoked": "{host}：看板的 hooks 現在沒有被批准，這次更新也沒有替你批准。要批准它們：先執行 {command} 預覽，再加上 --apply 重新執行同一命令。",
     "updateTrustUnread": "{host}：這次更新讀不到看板的 hooks 是否已被批准，所以沒有更動任何批准。要確認，先執行 {command} 預覽；要批准它們，再加上 --apply 重新執行同一命令。",
@@ -320,8 +339,12 @@ const summaries = [
     "codexCurrentUnread": "版本 {version}，已是看板消息需要的 {least} 以上；读不到运行中的 Codex 服务：如果它是在 Codex 更新前启动的，请重新启动它",
     "codexRestart": "运行中的 Codex 服务是 {daemon}，比看板消息需要的 {least} 旧，虽然 Codex 本身已是 {version}：请重新启动 Codex 的后台服务，让它跑 {version}",
     "codexTrustNeeded": "Codex：看板在 {events} 的 hooks 尚未受信任。请批准它们：先运行 {command} 预览，再加上 --apply 重新运行同一命令（在 Codex CLI 中也可以使用 /hooks）。",
-    "codexMissing": "Codex：setup 找不到 Codex。批准看板的 hooks 需要它的完整路径（位于运行 setup 的文件夹内或其上层的 Codex，除非用 --codex-bin 指定，否则不会使用）：Windows 用 where.exe codex，其他系统用 command -v codex 找到它，替换这个命令中的 {codex} 先预览批准，再加上 --apply 重新运行同一命令：{command}",
+    "codexMissing": "找不到 Codex 的程序。请先安装 Codex，再运行一次同一个 setup 命令。",
+    "codexProjectOnly": "只在这个项目里找到 Codex，除非用 --codex-bin 指定，否则不会使用。请先安装 Codex，再运行一次同一个 setup 命令。",
     "codexPath": "<Codex 的完整路径>",
+    "applyStartOne": "正在设置 1 个 AI…",
+    "applyStart": "正在设置 {count} 个 AI…",
+    "applyAgentDone": "{host}：完成",
     "hermes": "Hermes Agent：Hermes 会问一次是否信任看板的 hooks，请回答 y。在无法询问的聊天渠道中，先运行 {command} 预览，再加上 --apply 重新运行同一命令。",
     "opencode": "OpenCode：重新启动 OpenCode，加载 setup 生成的 agent-board 插件。",
     "openclaw": "OpenClaw：重新启动 OpenClaw，加载 setup 生成的 agent-board 插件。",
@@ -378,9 +401,11 @@ const summaries = [
     "removeKeeps": "看板若在运行会先停止。你的 progress.md 与历史记录会保留：{progress}",
     "removeAsk": "现在移除吗？[y/N] ",
     "removeDone": "已从这些 AI 移除：{agents}。{progress} 与历史记录都保留。",
+    "removeAsides": "doctor 移开的锁文件也会保留：{files}",
     "removeStopFailed": "无法停止看板，所以没有移除任何文件。请先运行 {command} 停止看板，再重新移除。",
     "updateQuestion": "现在更新吗？输入 y 更新。[y/N] ",
     "updated": "Agent Board 已更新到 {version}。",
+    "updatedFiles": "已更新 {agents} 的看板文件。",
     "updateCurrent": "Agent Board 已是最新版（{version}）。",
     "updateRevoked": "{host}：看板的 hooks 现在没有被批准，这次更新也没有替你批准。要批准它们：先运行 {command} 预览，再加上 --apply 重新运行同一命令。",
     "updateTrustUnread": "{host}：这次更新读不到看板的 hooks 是否已被批准，所以没有更改任何批准。要确认，先运行 {command} 预览；要批准它们，再加上 --apply 重新运行同一命令。",
@@ -525,6 +550,12 @@ const askYes = (key = 'question', isDefaultYes = true) => {
 // question, or an earlier setup's copy of one is being brought up to date.
 const hasSidecar = plans => plans.some(plan => !plan.conflicts.length && plan.changes.some(change => change.action !== 'remove' && /sidecars[\\/]agent-board[\\/]sidecar\.(?:json|mjs)$/.test(change.file)))
 
+// The lock file that doctor --fix moved aside, by the name scripts/doctor-fix.ts gives it (<progress>.agent-board-lock.doctor-<time>[-n].aside);
+// a hand-named .aside is not doctor's and is never named (#2311).
+const doctorAsides = progress => {
+  const pattern = new RegExp(`^${basename(progress).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.agent-board-lock\\.doctor-\\d{8}T\\d{9}Z(?:-\\d+)?\\.aside$`)
+  try { return readdirSync(dirname(progress)).filter(name => pattern.test(name)).sort().map(name => join(dirname(progress), name)) } catch { return [] }
+}
 const main = () => {
   const at = args.indexOf('--agent')
   const selector = at < 0 ? 'auto' : args[at + 1]
@@ -685,6 +716,13 @@ const main = () => {
     }
     try { return JSON.parse(result.stdout) } catch { fallback() }
   }
+  // A plain --apply says it has started before its first helper runs, and each agent's line as that agent finishes (#2314): the
+  // helpers take seconds, and a person watching sees nothing until the whole result otherwise. Written straight to the
+  // stream, as a blocking child start would hold back a queued write.
+  const isProgressing = apply && !isJson && !isRemove
+  // A pipe full for a moment takes the line through the stream; a reader that has gone drops it, and the apply goes on.
+  const say = text => { try { writeSync(1, text + '\n') } catch (error) { if (error?.code === 'EAGAIN') process.stdout.write(text + '\n') } }
+  if (isProgressing) say(words(selected.length === 1 ? 'applyStartOne' : 'applyStart', { count: selected.length }))
   const plans = selected.map(agent => run(agent, false))
   let available = selected.filter((agent, i) => !plans[i].conflicts.length)
   // Preview again with only the agents whose removal goes ahead, until none of them newly conflicts, so the list
@@ -698,7 +736,10 @@ const main = () => {
   const results = plans.map((plan, i) => {
     if (!isShowingApplied || plan.conflicts.length) return plan
     // An unchanged install still rewrites its manifest; keep a second run read-only.
-    return plan.changes.length ? run(selected[i], true) : { ...plan, applied: true }
+    if (!plan.changes.length) return { ...plan, applied: true }
+    const applied = run(selected[i], true)
+    if (isProgressing) say(words('applyAgentDone', { host: names[selected[i]] }))
+    return applied
   })
   if (isJson && !isUpdate) {
     // Structured output carries the terms line too, whenever a plan writes the sidecar's files.
@@ -867,7 +908,9 @@ const main = () => {
     const stem = basename(progress).replace(/\.md$/i, '')
     const keptDataFiles = filesIn(progressDir, 0).filter(file => {
       const name = basename(file)
-      return name === basename(progress) || ([...new Set(['progress', stem])].some(prefix => name.startsWith(`${prefix}-`)) && /\.(?:json|md|log|txt)$/.test(name))
+      // A lock file that doctor --fix moved aside (<progress>.agent-board-lock.doctor-<time>.aside) is named too (#2311): remove
+      // keeps it, since deleting a file its plan never listed is not its call, and naming it says what is left in the folder.
+      return name === basename(progress) || ([...new Set(['progress', stem])].some(prefix => name.startsWith(`${prefix}-`)) && /\.(?:json|md|log|txt)$/.test(name)) || doctorAsides(progress).some(aside => basename(aside) === name)
     })
     try { if (statSync(join(progressDir, 'progress-inbox')).isDirectory()) keptDataFiles.push(join(progressDir, 'progress-inbox')) } catch {}
     const keptFiles = keptDataFiles.filter(isKept)
@@ -920,6 +963,14 @@ const main = () => {
   }
   const boardPlan = available.length ? results[selected.indexOf(available[0])] : null
   const boardCommand = boardPlan ? boardStep(boardPlan, undefined, []).text : ''
+  // With no Codex program, setup says so once and in one short line (#2310): the person installs Codex and runs setup again, with no
+  // path to fill in. The long form with --codex-bin stays with --codex-trust itself, where the person asked for the approval by name.
+  // It names no command: the person's own command already holds their folders, language and mode, and a copy of it with
+  // paths would not fit one short line.
+  // A Codex that only the project's folders hold is refused before the yes (#2195): the line says why it is not used, as the
+  // person may know it is there. It reads the lookup that found no Codex, never a scan of its own.
+  const codexMissingText = () => words(isCodexOnlyInProject ? 'codexProjectOnly' : 'codexMissing', {})
+  let isCodexMissingSaid = false
   const changedAgents = available.filter(agent => plans[selected.indexOf(agent)].changes.length > 0)
   const hasChanges = changedAgents.length > 0
   const isRepair = hasChanges && changedAgents.every(agent => touched.includes(agent))
@@ -1045,10 +1096,13 @@ const main = () => {
     }
     const revokedLines = [
       ...[...revoked, ...unread.filter(agent => !missing.includes(agent))].map(agent => words(unread.includes(agent) ? 'updateTrustUnread' : 'updateRevoked', { host: names[agent], command: boardStep(planOf(agent), agent, [`--${agent}-trust`], agent === 'codex' ? updateCodex || { placeholder: words('codexPath') } : undefined).text })),
-      ...missing.map(agent => words('codexMissing', { command: boardStep(planOf(agent), agent, ['--codex-trust'], { placeholder: words('codexPath') }).text, codex: quote(words('codexPath')) })),
+      ...missing.map(() => codexMissingText()),
     ]
     // A trust step that ran wrote too, so only an update that wrote nothing says it is up to date.
-    const lines = [...(failed.size || !own.length ? [] : [words(changed.length || approvals.length ? 'updated' : 'updateCurrent', { version: setupVersion })]), ...out, ...revokedLines, ...(asks.length || !kept.length ? [] : [saveDetails('updateKept')]), ...skipped.map(agent => agentLines[selected.indexOf(agent)])]
+    // One line naming the AIs whose files this update wrote, and none when it wrote none (#2317): the update still asks nothing.
+    const changedNames = changed.map(agent => names[agent])
+    const changedList = changedNames.length > 1 ? changedNames.slice(0, -1).join(message(', ', '、', '、')) + message(' and ', ' 和 ', ' 和 ') + changedNames.at(-1) : changedNames.join('')
+    const lines = [...(failed.size || !own.length ? [] : [words(changed.length || approvals.length ? 'updated' : 'updateCurrent', { version: setupVersion }), ...(changed.length ? [words('updatedFiles', { agents: changedList })] : [])]), ...out, ...revokedLines, ...(asks.length || !kept.length ? [] : [saveDetails('updateKept')]), ...skipped.map(agent => agentLines[selected.indexOf(agent)])]
     if (skipped.length) lines.push(words('retry', { command: setupCommand(['--agent', skipped.join(','), '--update']) }))
     // Only an Antigravity left alone above: there is nothing of setup's here to update.
     if (!own.length && !skipped.length) lines.push(words('updateNone', { command: setupCommand([]) }))
@@ -1083,14 +1137,16 @@ const main = () => {
     }
     const isBoardGoing = now.filter(plan => !plan.conflicts.length).flatMap(plan => plan.changes).some(change => change.action === 'remove' && change.file.endsWith('agent-board.mjs'))
     const launcher = command ? command.replace(/\s+(?:setup|remove)\s*$/, '') : 'npx @wenyuchiou/agent-board'
+    // The board is the one the install recorded, not one CLAUDE_PROGRESS_FILE names, both for the stop and for the lock
+    // files named at the end (#2311). Read before the removal, which takes the record.
+    let recorded
+    try { recorded = JSON.parse(readFileSync(join(first.data, `install-${going[0]}.json`), 'utf8'))?.progress } catch {}
+    const boardProgress = typeof recorded === 'string' && recorded !== '' ? recorded : first.progress ?? join(first.data, 'progress.md')
     if (isBoardGoing) {
       // Stopped by setup's own request, never by a file from the data folder (#2146): one that another account could have
-      // written then sends at most an empty request to a port on this computer. The board is the one the install recorded,
-      // not one CLAUDE_PROGRESS_FILE names; a record that cannot say which board runs counts as not stopped.
-      let recorded
-      try { recorded = JSON.parse(readFileSync(join(first.data, `install-${going[0]}.json`), 'utf8'))?.progress } catch {}
-      const progress = typeof recorded === 'string' && recorded !== '' ? recorded : first.progress ?? join(first.data, 'progress.md')
-      const closing = startOwn(fileURLToPath(new URL('./setup-stop.mjs', import.meta.url)), [progress], { encoding: 'utf8', windowsHide: true })
+      // written then sends at most an empty request to a port on this computer. A record that cannot say which board runs
+      // counts as not stopped.
+      const closing = startOwn(fileURLToPath(new URL('./setup-stop.mjs', import.meta.url)), [boardProgress], { encoding: 'utf8', windowsHide: true })
       let board
       try { board = JSON.parse(closing.stdout).board } catch {}
       // A board left running keeps its script, so the stop command named here can still run it.
@@ -1116,8 +1172,13 @@ const main = () => {
     const removed = outcome.targets.filter((agent, i) => !outcome.plans[i].conflicts.length && outcome.plans[i].changes.length)
     const kept = outcome.targets.filter((agent, i) => outcome.plans[i].conflicts.length)
     if (kept.length || removal.status !== 0) process.exitCode = 1
+    const asides = doctorAsides(boardProgress)
     process.stdout.write(`${[
       ...(removed.length ? [words('removeDone', { agents: list(removed), progress })] : []),
+      // The sentence the --apply path ends with, in a terminal too (#2311): said only when this removal took the board script.
+      ...(outcome.plans.filter(plan => !plan.conflicts.length).flatMap(plan => plan.changes).some(change => change.action === 'remove' && !change.folder && basename(change.file) === 'agent-board.mjs') ? [words('directRemoved', { command: launcher })] : []),
+      // The lock files doctor moved aside stay, so the folder is not left with files nothing said were there (#2311).
+      ...(asides.length ? [words('removeAsides', { files: asides.map(shortPath).join(', ') })] : []),
       ...kept.map(agent => `${names[agent]}: ${words('skipped', { files: outcome.plans[outcome.targets.indexOf(agent)].conflicts.map(shortPath).join(', ') })}`),
       ...(kept.length ? [words('retry', { command: setupCommand(['--remove', '--agent', kept.join(','), '--apply']) })] : []),
     ].join('\n')}\n`)
@@ -1136,7 +1197,7 @@ const main = () => {
     // the approval needs, with the program's path left to fill in (#1801).
     const approvals = needsApproval.filter(agent => agent !== 'codex' || codex)
     const codexMissing = needsApproval.includes('codex') && !codex
-      ? words('codexMissing', { command: boardStep(plans[selected.indexOf('codex')], 'codex', ['--codex-trust'], { placeholder: words('codexPath') }).text, codex: quote(words('codexPath')) }) : ''
+      ? codexMissingText() : ''
     // Keep file work and explicit host approvals separate: current files can still need trust.
     const will = [
       ...(sharedChanges.length ? [sharedLine] : []),
@@ -1159,6 +1220,7 @@ const main = () => {
       const brief = isVerbose ? lines : lines.flatMap(line => line.split('\n')).filter(line => !line.startsWith('  '))
       const asks = [...approvals.map(agent => agent === 'codex' ? words('trustPartAt', { host: names[agent], codex }) : words('trustPart', { host: names[agent] })), ...(isPluginInstallNeeded ? [words('installPlugin')] : [])]
       process.stdout.write(`${[...brief, ...asks, ...(codexMissing ? [codexMissing] : [])].join('\n')}\n`)
+      isCodexMissingSaid = codexMissing !== ''
       hasConsent = askYes()
       process.stdout.write('\n')
     }
@@ -1236,7 +1298,8 @@ const main = () => {
           }
         }
       }
-      const next = [...(codexMissing && completed.includes('codex') ? [codexMissing] : [])]
+      // The line before the question already said it (#2310).
+      const next = []
       const sessions = []
       // How each agent opens the board (docs/SETUP.md, After setup): /agent-board, $agent-board in Codex, the skill in
       // Hermes Agent, and /board where /agent-board waits with an edited older board script. The plan names the way and
@@ -1319,7 +1382,7 @@ const main = () => {
       const hasTrustedHooks = agent === 'hermes' && (!hasAgentChanges || isRepair) && isTrusted(plan, agent)
       if (!hasAgentChanges && hasTrustedHooks) continue
       if (agent === 'codex' && !codex) {
-        if (!hasTrustedHooks) steps.push(words('codexMissing', { command: boardStep(plan, agent, ['--codex-trust'], { placeholder: words('codexPath') }).text, codex: quote(words('codexPath')) }))
+        if (!hasTrustedHooks && !isCodexMissingSaid) steps.push(codexMissingText())
         continue
       }
       if (agent !== 'codex' && plan.capabilities.lifecycle === 'adapter-pending') {

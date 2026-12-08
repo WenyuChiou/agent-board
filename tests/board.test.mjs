@@ -3810,7 +3810,8 @@ const pageDom = async (html, first, { post, confirm, messaging, copyAllowed = fa
       this.childNodes = this.childNodes.filter(one => one !== child)
     }
     insertAdjacentElement(position, child) {
-      assert.equal(position, 'afterend')
+      // Beside an element, before or after it: the tests read the page by part, not by order (#2327).
+      assert.ok(position === 'afterend' || position === 'beforebegin', position)
       get('main').appendChild(child)
     }
     get firstChild() { return this.childNodes[0] ?? null }
@@ -13615,11 +13616,11 @@ test("a Claude card draws the line the board sends, its buttons follow its messa
   await dom.redraw(withReceipt({ status: 'uncertain', error: 'EXPIRED' }, { state: 'unsure', line: EN.statusUnsure(EN.statusWhyExpired), tone: 'alert' }))
   assert.deepEqual(buttons(), [EN.serveCopyMessage])
   const stopped = { state: 'notDelivered', line: EN.statusNotDelivered(EN.statusWhyStopped), tone: 'alert' }
-  await dom.redraw(withReceipt({ status: 'rejected', error: 'STOPPED' }, stopped))
+  await dom.redraw(withReceipt({ status: 'rejected', error: 'STOPPED', isFailed: true }, stopped))
   assert.equal(receipt().textContent, stopped.line)
   assert.ok(buttons().includes(EN.serveCopyMessage))
   // The hub lets go of a finished message's words: with none to copy, no Copy button.
-  await dom.redraw(withReceipt({ status: 'rejected', error: 'STOPPED', text: '' }, stopped))
+  await dom.redraw(withReceipt({ status: 'rejected', error: 'STOPPED', isFailed: true, text: '' }, stopped))
   assert.ok(!buttons().includes(EN.serveCopyMessage))
   await dom.redraw(withReceipt({ status: 'acknowledged', reply: 'on it' }, { state: 'read', line: EN.statusRead('on it'), tone: 'done' }))
   assert.equal(receipt().textContent, EN.statusRead('on it'))
@@ -15550,6 +15551,45 @@ test('the terminal board keeps group headings, --all question shelves and the du
       assert.ok(badgeLine?.includes('…'), `the complete due badge stays after the clipped status: ${screen}`)
     }
   }
+})
+
+test('the compact terminal summary shows each key hint once and drops whole parts', async t => {
+  const { boardScreen, emptyBoardState, buildView, parseProgress, BOARD_ACTIVE_SHOWN, emptyQuestions, observeQuestions } = await sourceBoard()
+  const s = EN
+  const now = Date.parse('2026-10-25T12:00:00Z')
+  const blocks = [
+    ['ended', 'Stopped question', '[?] Keep the draft, OK?'],
+    ['ended', 'Stopped work', '[ ] Review the draft'],
+    ['waiting', 'Answered question', '[?] Use the shorter title, OK?'],
+    ...Array.from({ length: BOARD_ACTIVE_SHOWN + 1 }, (_, i) => ['working', `Active task ${i + 1}`, '[~] Compare the totals']),
+  ].map(([state, title, step], i) => {
+    const id = String(38300001 + i)
+    return `<!-- auto session=${id} agent=codex state=${state} updated=2026-10-25T11:59:00Z -->\n### ${title}\n- ${step}\n<!-- /auto session=${id} -->\n`
+  })
+  const projects = parseProgress(`## Synthetic project\n${blocks.join('')}`)
+  const ledger = observeQuestions(emptyQuestions(), projects, null, [], now - 60_000).ledger
+  const initial = buildView(projects, [], null, now, 0, {}, s, [], {}, ledger)
+  assert.equal(initial.waiting.length, 1)
+  const background = s.backgroundRuns(2, 'just now')
+  const view = { ...buildView(projects, [], null, now, 0, {}, s, [initial.waiting[0].hideKey], {}, ledger), background }
+  assert.equal(view.stoppedAsking, 1)
+  assert.equal(view.older.length, 1)
+  assert.equal(view.hidden.length, 1)
+  assert.equal(view.stopped.length, 2)
+
+  const counts = [s.stoppedAsking(1), s.groupOlderCount(2), s.hiddenCount(1), s.stoppedCount(2)]
+  const hints = [s.boardKeyOlder, s.boardKeyShowHidden, s.boardKeyIdle]
+  for (const [width, expected] of [
+    [80, [...counts.slice(0, 3), '…']],
+    [130, [...counts, s.boardKeyOlder, s.boardKeyShowHidden, '…']],
+    [200, [...counts, ...hints, background]],
+  ]) await t.test(`${width} columns`, () => {
+    const screen = boardScreen(view, [], emptyBoardState, s, { width, isColor: false })
+    const summary = screen.split('\n').find(line => line.startsWith(counts[0]))
+    assert.ok(summary, screen)
+    assert.ok(terminalWidth(summary) <= width, summary)
+    assert.deepEqual(summary.split(' · '), expected)
+  })
 })
 
 // One finished task with no questions is still a report: the printed board must not say

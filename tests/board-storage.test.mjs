@@ -61,21 +61,79 @@ const failed = (result, path, code, lang = 'en', isUnchanged = false, isRead = f
   if (isUnchanged) assert.ok(said.includes(s.boardSaveFailed(s.fileProgress, why)), said)
 }
 
-test('the terminal board names doctor --fix for a busy lock', () => fixture(({ paths, play }) => {
-  writeFileSync(paths.board, '## Synthetic\n<!-- auto session=a1b2c319 agent=codex state=done updated=2026-10-17T11:00:00Z -->\n### Completed work\n- [x] Saved step\n<!-- /auto session=a1b2c319 -->\n')
-  // A stuck lock, as tests/lock-banner.test.mjs makes one: a dead owner older than the stale time, behind a recovery gate
-  // a dead owner holds (a live writer's lock shows no banner).
+// A stuck lock, as tests/lock-banner.test.mjs makes one: a dead owner older than the stale time, behind a recovery gate
+// a dead owner holds (a live writer's lock shows no banner).
+const stuckLockAt = paths => {
   const lock = `${paths.board}.agent-board-lock`
-  const dead = JSON.stringify({ version: 1, pid: 2 ** 31 - 1, token: 'a'.repeat(32) })
+  const deadPid = 2 ** 31 - 1
+  const dead = JSON.stringify({ version: 1, pid: deadPid, token: 'a'.repeat(32) })
   writeFileSync(lock, dead)
   // The CLI child measures lock age against the clock frozen by play().
   utimesSync(lock, new Date(NOW), new Date(NOW - 60_000))
   writeFileSync(`${lock}.recover`, dead)
-  const result = play('q')
+  return { lock, deadPid }
+}
+// Each draw can try saving the journal. Let the real lock loop spend its budget on a virtual
+// clock, give the synthetic owner a deterministic dead-PID result, and print the time waited.
+const stuckLockPreload = (deadPid, extra = '') => `
+const kill = process.kill
+process.kill = (pid, signal) => {
+  if (pid === ${deadPid} && signal === 0) throw Object.assign(new Error('synthetic dead lock owner'), { code: 'ESRCH' })
+  return kill(pid, signal)
+}
+const { performance } = require('node:perf_hooks')
+const now = performance.now.bind(performance)
+let waited = 0
+Object.defineProperty(performance, 'now', { value: () => now() + waited })
+Atomics.wait = (_array, _index, _value, ms) => { waited += ms; return 'timed-out' }
+process.on('exit', () => process.stderr.write('WAITED_MS ' + Math.round(waited) + ' '))
+${extra}`
+const waitedMs = result => Number(/WAITED_MS (\d+)/.exec(result.stderr)?.[1] ?? NaN)
+const DONE_BLOCK = '## Synthetic\n<!-- auto session=a1b2c319 agent=codex state=done updated=2026-10-17T11:00:00Z -->\n### Completed work\n- [x] Saved step\n<!-- /auto session=a1b2c319 -->\n'
+
+test('the terminal board names doctor --fix for a busy lock', () => fixture(({ paths, play }) => {
+  writeFileSync(paths.board, DONE_BLOCK)
+  const { deadPid } = stuckLockAt(paths)
+  const result = play('q', stuckLockPreload(deadPid))
+  assert.equal(result.error, undefined)
   assert.equal(result.status, 0, result.stderr)
   assert.match(result.stdout, /Saving is blocked by a lock that a crash left behind\. Run agent-board doctor --fix\./)
   assert.doesNotMatch(result.stdout, /their history was not saved/)
   assert.equal(readFileSync(paths.journal, 'utf8'), HISTORY)
+}))
+
+test('a stuck lock costs the terminal board one lock wait per run, not one per view (#2293)', () => fixture(({ paths, play }) => {
+  writeFileSync(paths.board, DONE_BLOCK)
+  const { deadPid } = stuckLockAt(paths)
+  const result = play('q', stuckLockPreload(deadPid))
+  assert.equal(result.status, 0, result.stderr)
+  // The lock's wait budget is 2,000 ms; every view after the first finds the same stuck lock and does not wait again.
+  const waited = waitedMs(result)
+  assert.ok(waited >= 1_000 && waited <= 2_500, `waited ${waited} ms`)
+  assert.match(result.stdout, /Saving is blocked by a lock that a crash left behind\. Run agent-board doctor --fix\./)
+}))
+
+test('the terminal board saves its journal once the stuck lock is gone, in the same run (#2293)', () => fixture(({ dir, paths, play }) => {
+  writeFileSync(paths.board, DONE_BLOCK)
+  const { lock, deadPid } = stuckLockAt(paths)
+  // Each view reads the page state once. The first view waits on the stuck lock, the second finds the same lock and
+  // does not wait; as the third view starts, the lock is moved aside, as doctor --fix does, and that view must save.
+  const pageState = join(dir, 'progress-page-state.json')
+  const result = play('j q', stuckLockPreload(deadPid, `
+let views = 0
+const readFileSync = fs.readFileSync
+fs.readFileSync = (file, ...rest) => {
+  if (String(file) === ${JSON.stringify(pageState)} && ++views === 3) {
+    for (const one of [${JSON.stringify(lock)}, ${JSON.stringify(lock + '.recover')}]) fs.renameSync(one, one + '.moved')
+  }
+  return readFileSync(file, ...rest)
+}`))
+  assert.equal(result.status, 0, result.stderr)
+  const waited = waitedMs(result)
+  assert.ok(waited >= 1_000 && waited <= 2_500, `waited ${waited} ms`)
+  const journal = readFileSync(paths.journal, 'utf8')
+  assert.ok(journal.startsWith(HISTORY), journal)
+  assert.equal(journal.split('Completed work').length - 1, 1, journal)
 }))
 
 test('--tidy reports failed persistence and retries an archive-first sweep without duplicate entries', () => fixture(({ paths, play }) => {
