@@ -61,10 +61,14 @@ export const resolveInstall = (agent, record, root, ctx) => {
   if (named && configFolder && !same(named, configFolder)) add('outside', config)
   if (host.thisHome && !same(home, ctx.home)) add('notice-only-host', home)
   const paths = [...files, ...(record.config === undefined ? [] : [record.config])]
-  const within = host.thisHome ? [ctx.home, root] : [home, root, hostFolder]
+  // A `thisHome` host's own files must lie in this home. The data folder only covers the board's own files recorded there
+  // (OpenClaw and DeepSeek adapters), never the host's folder: with a data folder outside this home, a host folder under it
+  // keeps the notice (#2227). A data folder inside this home is covered by the home itself.
+  const within = host.thisHome ? [ctx.home] : [home, root, hostFolder]
+  const isBoards = path => host.thisHome && inside(root, path) && !(hostFolder && inside(hostFolder, path))
   const relativePath = paths.find(path => !isFull(path))
   if (relativePath !== undefined) add('relative-path', String(relativePath))
-  const outside = paths.find(path => isFull(path) && !within.some(one => one && inside(one, path)))
+  const outside = paths.find(path => isFull(path) && !isBoards(path) && !within.some(one => one && inside(one, path)))
   if (outside !== undefined) add('outside', outside)
   return result(home, hostFolder)
 }
