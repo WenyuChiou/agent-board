@@ -842,7 +842,7 @@ export const ZH_CN: Strings = {
   prunedJoin: (parts: readonly string[]): string => (parts.length < 2 ? parts.join('') : `${parts.slice(0, -1).join('、')}和 ${parts.at(-1)}`),
   prunedLine: (list: string, days: number): string => `最近 ${days} 天清掉了 ${list}`,
   reporterFailed: (reason: string): string => reason === 'LOCK_BUSY'
-    ? `进度报告未能保存（${reason}），请运行 agent-board doctor 查看原因。`
+    ? `进度报告未能保存（${reason}）：另一个程序正在保存，或刚退出的程序留下了锁。请 30 秒后再试；如果仍然失败，请运行 agent-board doctor。`
     : `进度报告未能保存（${reason}），请检查进度文件后重试。`,
   reporterInvalidStep: (step: string): string => `无法读取步骤“${step}”，请写成“- [ ] 步骤”这种格式。`,
   reporterLockDenied: '无法在 progress.md 旁创建文件（权限被拒绝），请检查文件夹权限后重试。',
@@ -1000,6 +1000,7 @@ export const ZH_CN: Strings = {
     owners: { alive: '由仍在运行的进程持有', dead: '持有进程已退出', unreadable: '无法读取持有者', unknown: '未知', untrusted: '未受信任', trusted: '已受信任' },
     unavailable: ['无法完成这项检查', '确认可以读取看板文件或连接运行中的服务器'],
     lock: ['看板可能无法写入', '确认没有进程持有锁后再移开锁文件'],
+    lockAging: ['这个锁未满 30 秒，保存都会被挡下', '30 秒后再试一次，下一次保存就会清掉它'],
     hooks: ['代理程序可能漏报进度', '检查列出的代理程序和错误码'],
     saves: ['无法保存进度', '检查共享锁后再试一次'],
     claude: ['桌面 Code 标签页可能被归为后台运行而隐藏', '将 Agent Board 更新至 0.26.0 或更新版本并重新打开会话'],

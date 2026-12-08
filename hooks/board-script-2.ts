@@ -2693,6 +2693,7 @@ export const LINES = [
 "  return { ...isLockPid(record?.pid) ? { pid: record.pid } : {}, isReadable: isOwnerRecord(record) };",
 "};",
 "var isSharedLockStuck = (owner, ageMs) => (owner === \"dead\" || owner === \"unreadable\") && ageMs >= LOCAL_LOCK_STALE_MS;",
+"var isSharedLockAging = (owner, ageMs) => owner === \"dead\" && ageMs < LOCAL_LOCK_STALE_MS;",
 "",
 "// scripts/local-lock.ts",
 "var START_DRIFT_MS = 3000;",
