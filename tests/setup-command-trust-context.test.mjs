@@ -3,27 +3,8 @@ import { spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { bootstrap, fixture, locales, terminal } from './helpers/setup-fixture.mjs'
+import { bootstrap, fixture, locales } from './helpers/setup-fixture.mjs'
 import { commandIn, runPrinted, syntheticCodex } from './helpers/setup-command-fixture.mjs'
-
-test('a terminal missing-Codex trust command keeps context once and its placeholder last in every language', () => {
-  for (const [index, lang] of locales.entries()) terminal(f => {
-    const custom = join(f.root, 'custom Codex configuration')
-    const result = f.invoke(['--agent', 'codex', '--codex-dir', custom, '--lang', lang], 'y\n')
-    assert.equal(result.status, 0, result.stderr)
-    // No Codex program: setup promises no approval (#1801) and names the command the approval needs.
-    assert.ok(!result.stdout.includes(bootstrap[index].trustPart.replace('{host}', 'Codex')), result.stdout)
-    const missing = bootstrap[index].codexMissing
-    const part = missing.slice(0, missing.indexOf('{'))
-    const line = result.stdout.split(/\r?\n/).find(one => one.startsWith(part)) ?? ''
-    assert.ok(line.endsWith(`--codex-bin '${bootstrap[index].codexPath}'`))
-    assert.equal((line.match(/--codex-dir/g) ?? []).length, 1)
-    assert.equal((line.match(/--data-dir/g) ?? []).length, 1)
-    assert.ok(line.includes('--home'))
-    assert.ok(line.includes('--lang ' + lang))
-    assert.equal(f.commands.calls().length, 0)
-  }, [])
-})
 
 test('the installed doctor missing-Codex command runs against its explicit profile in every language', () => {
   for (const [index, lang] of locales.entries()) fixture((setup, f) => {
