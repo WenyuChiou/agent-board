@@ -416,6 +416,87 @@ describe('setup --remove', { concurrency: 4 }, () => {
     assert.ok(!apply.includes('notes.txt'), apply)
   }))
 
+  test('the kept list after a remove names the lock file doctor moved aside (#2311)', () => removeHome('setup-remove-2311-aside-', async ({ home, run }) => {
+    const aside = 'progress.md.agent-board-lock.doctor-20261201T120000000Z.aside'
+    writeFileSync(join(home, '.agent-board', aside), 'previous lock contents\n')
+    writeFileSync(join(home, '.agent-board', 'other.aside'), 'not the board\'s\n')
+    const preview = succeededRun(await run('--remove'))
+    const apply = succeededRun(await run('--remove', '--apply'))
+    for (const output of [preview, apply]) {
+      assert.ok(output.includes(aside), `${aside}: ${output}`)
+      assert.ok(!output.includes('other.aside'), output)
+    }
+    assert.ok(existsSync(join(home, '.agent-board', aside)), 'remove keeps the file it names')
+  }))
+
+  // #2311: the terminal path ends with the same sentence as --apply: the direct node command stops working. The Linux terminal
+  // run of 0.26.0 lacked it because only the --apply path said it.
+  test('a remove in a terminal ends with the line that the direct node command stops working (#2311)', async () => {
+    const closings = {
+      en: ['Remove now? [y/N]', 'The direct node command stops working; use npx @wenyuchiou/agent-board instead.'],
+      'zh-TW': ['現在移除嗎？[y/N]', '直接執行的 node 指令已無法使用；請改用 npx @wenyuchiou/agent-board。'],
+      'zh-CN': ['现在移除吗？[y/N]', '直接运行的 node 命令已无法使用；请改用 npx @wenyuchiou/agent-board。'],
+    }
+    for (const [lang, [question, sentence]] of Object.entries(closings)) {
+      await removeHome(`setup-remove-2311-${lang}-`, async ({ home }) => {
+        const result = await answered(installer, ['--home', home, '--lang', lang, '--remove'], { cwd: home, env: { ...makeEnv(home), ...TTY }, input: 'y\n' })
+        assert.equal(result.status, 0, result.stderr + result.stdout)
+        const [, after] = splitAt(result.stdout, question)
+        assert.ok(after.includes(sentence), `${lang}: ${result.stdout}`)
+        assert.ok(after.length <= 2, `${lang}: two lines after the question\n${result.stdout}`)
+        assert.ok(!existsSync(join(home, '.agent-board', 'agent-board.mjs')), 'the board script is gone')
+      })
+    }
+  })
+
+  test('a single remove in a terminal names the lock file doctor moved aside and the direct-command sentence (#2311)', () => removeHome('setup-remove-2311-terminal-aside-', async ({ home }) => {
+    const aside = 'progress.md.agent-board-lock.doctor-20261201T120000000Z.aside'
+    const second = 'progress.md.agent-board-lock.doctor-20261201T120000000Z-2.aside'
+    const manual = 'progress.md.agent-board-lock.doctor-manual.aside'
+    for (const name of [aside, second, manual]) writeFileSync(join(home, '.agent-board', name), 'previous lock contents\n')
+    const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env: { ...makeEnv(home), ...TTY }, input: 'y\n' })
+    assert.equal(result.status, 0, result.stderr + result.stdout)
+    const [, after] = splitAt(result.stdout)
+    const text = after.join(' ')
+    assert.ok(text.includes('The direct node command stops working'), result.stdout)
+    assert.ok(text.includes(aside) && text.includes(second), result.stdout)
+    assert.ok(!result.stdout.includes('doctor-manual'), 'a hand-named .aside is not named')
+    for (const name of [aside, second, manual]) assert.ok(existsSync(join(home, '.agent-board', name)), `${name} stays`)
+  }))
+
+  test('a remove in a terminal names the doctor lock files of the board it removes, not those CLAUDE_PROGRESS_FILE names (#2311)', () => removeHome('setup-remove-2311-aside-other-', async ({ home }) => {
+    const own = 'progress.md.agent-board-lock.doctor-20261201T120000000Z.aside'
+    const others = 'progress.md.agent-board-lock.doctor-20261202T120000000Z.aside'
+    const other = join(home, 'other', 'progress.md')
+    mkdirSync(dirname(other), { recursive: true })
+    writeFileSync(other, '## Other\n')
+    writeFileSync(join(home, '.agent-board', own), 'previous lock contents\n')
+    writeFileSync(join(dirname(other), others), 'previous lock contents\n')
+    const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env: { ...makeEnv(home), ...TTY, CLAUDE_PROGRESS_FILE: other }, input: 'y\n' })
+    assert.equal(result.status, 0, result.stderr + result.stdout)
+    const text = splitAt(result.stdout)[1].join(' ')
+    assert.ok(text.includes(own), result.stdout)
+    assert.ok(!text.includes(others), `the other board's lock file is not named\n${result.stdout}`)
+  }))
+
+  // A data folder setup made, named like the script: removing the empty folder is not removing the board script (#2311).
+  test('a terminal remove whose board script was already gone says nothing about the direct command when its data folder shares the script\'s name (#2311)', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'setup-remove-2311-folder-name-'))
+    try {
+      const data = join(home, 'boards', 'agent-board.mjs')
+      const place = ['--home', home, '--lang', 'en', '--data-dir', data, '--progress-file', join(home, 'notes', 'progress.md')]
+      const install = await runNode(installer, [...place, '--agent', 'codex', '--apply'], { cwd: home, env: makeEnv(home) })
+      assert.equal(install.status, 0, install.stderr)
+      rmSync(join(data, 'agent-board.mjs'))
+      const result = await answered(installer, [...place, '--remove'], { cwd: home, env: { ...makeEnv(home), ...TTY }, input: 'y\n' })
+      assert.equal(result.status, 0, result.stderr + result.stdout)
+      assert.ok(!existsSync(data), `the empty data folder goes\n${result.stdout}`)
+      assert.ok(!result.stdout.includes('The direct node command stops working'), result.stdout)
+    } finally {
+      rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
+    }
+  })
+
   test('with a progress file of another name, the kept list still names progress-inbox, the page state and its own run cursor', async () => {
     const home = mkdtempSync(join(tmpdir(), 'setup-remove-1244-custom-'))
     try {
