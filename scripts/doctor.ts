@@ -30,7 +30,7 @@ const versionNumber = (version: string): number => version.split('.').reduce((su
 const json = (text: string): unknown => JSON.parse(text.replace(/^\uFEFF/, ''))
 const object = (value: unknown): Record<string, unknown> | undefined => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
 const toTime = (value: string): string | undefined => Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : undefined
-const hookLine = /^(\S+) ([a-z][a-z-]*) (?:[A-Za-z][\w-]* )??((?:HOOK_|REPORTER_|GROK_|PENDING_DROPPED_|INPUT_)[A-Z_]{1,32}|INCOMPLETE_INPUT|CLEANUP_FAILED|UNSUPPORTED_AGENT|BOARD_OLDER|ACK_CLAIM_UNSAVED|MAILBOX_FAILED|HOST_METADATA_FAILED)(?: ([A-Z][A-Z0-9_]{0,63}))?$/
+const hookLine = /^(\S+) ([a-z][a-z-]*) (?:([A-Za-z][\w-]*) )??((?:HOOK_|REPORTER_|GROK_|PENDING_DROPPED_|INPUT_)[A-Z_]{1,32}|INCOMPLETE_INPUT|CLEANUP_FAILED|UNSUPPORTED_AGENT|BOARD_OLDER|ACK_CLAIM_UNSAVED|MAILBOX_FAILED|HOST_METADATA_FAILED)(?: ([A-Z][A-Z0-9_]{0,63}))?$/
 const hookWindowMs = 24 * 60 * 60 * 1000
 const reportSaveCodes = new Set(['LOCK_BUSY', 'LOCK_OWNERSHIP_LOST'])
 const progressName = '<board>/progress.md'
@@ -90,7 +90,7 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
     else add(state, undefined, undefined, detail)
   })
 
-  const errors = new Map<string, { agent: string; code: string; count: number; lastAt: string; saveCode?: string }>()
+  const errors = new Map<string, { agent: string; code: string; count: number; lastAt: string; saveCode?: string; event?: string }>()
   const isRecent = (at: string): boolean => age(c.now, Date.parse(at)) <= hookWindowMs
   let isLogRead = false
   await group('hooks', add => {
@@ -98,18 +98,20 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
     isLogRead = true
     for (const line of log.split(/\r?\n/)) {
       const match = hookLine.exec(line)
-      if (!match?.[1] || !match[2] || !match[3] || !agents.includes(match[2]) && match[2] !== 'unknown') continue
+      if (!match?.[1] || !match[2] || !match[4] || !agents.includes(match[2]) && match[2] !== 'unknown') continue
       const at = toTime(match[1])
       if (at === undefined) continue
-      const saveCode = match[3] === 'REPORTER_FAILED' && reportSaveCodes.has(match[4] ?? '') ? match[4] : undefined
-      const code = match[3] + (match[4] ? ` ${match[4]}` : '')
-      const key = `${match[2]} ${code}`
+      const saveCode = match[4] === 'REPORTER_FAILED' && reportSaveCodes.has(match[5] ?? '') ? match[5] : undefined
+      const code = match[4] + (match[5] ? ` ${match[5]}` : '')
+      // A wait, hold or hand-over run's line is counted apart from a report's of the same code (#2392).
+      const event = waitEvents.includes(match[3] ?? '') ? match[3] : undefined
+      const key = `${match[2]} ${event ?? ''} ${code}`
       const previous = errors.get(key)
-      errors.set(key, { agent: match[2], code, count: (previous?.count ?? 0) + 1, lastAt: previous && previous.lastAt > at ? previous.lastAt : at, saveCode })
+      errors.set(key, { agent: match[2], code, count: (previous?.count ?? 0) + 1, lastAt: previous && previous.lastAt > at ? previous.lastAt : at, saveCode, event })
     }
-    for (const { agent, code, count, lastAt } of errors.values()) {
+    for (const { agent, code, count, lastAt, event } of errors.values()) {
       const recent = isRecent(lastAt)
-      add({ agent, count, lastAt }, recent ? d.hooks : undefined, code, `${recent ? '' : `${code} `}${agent} ×${count} (${lastAt})`)
+      add({ agent, count, lastAt, ...(event ? { event } : {}) }, recent ? d.hooks : undefined, code, `${recent ? '' : `${code} `}${agent}${event ? ` ${event}` : ''} ×${count} (${lastAt})`)
     }
   })
   await group('saves', add => {
@@ -258,9 +260,13 @@ export const hookCodeKinds: Readonly<Record<string, HookKind>> = {
 // Codes a hook puts together at run time, by their fixed start. A dropped queued entry (PENDING_DROPPED_*) is a report
 // the board refused or found too old, so it is a failed report.
 export const hookCodePrefixes: Readonly<Record<string, HookKind>> = { PENDING_DROPPED_: 'report' }
-const hookKind = (code: string): HookKind => {
+// The events of a hook run that waits for, holds or hands over an answer: what goes wrong there may be an answer that did
+// not reach the agent, so a code that otherwise means a failed report reads as delivery (#2392).
+const waitEvents: readonly string[] = ['StopWait', 'StopHold', 'Deliver']
+const hookKind = (code: string, event?: unknown): HookKind => {
   const name = code.split(' ')[0] ?? ''
-  return hookCodeKinds[name] ?? Object.entries(hookCodePrefixes).find(([prefix]) => name.startsWith(prefix))?.[1] ?? 'report'
+  const kind = hookCodeKinds[name] ?? Object.entries(hookCodePrefixes).find(([prefix]) => name.startsWith(prefix))?.[1] ?? 'report'
+  return kind === 'report' && typeof event === 'string' && waitEvents.includes(event) ? 'delivery' : kind
 }
 // Whether the hook log reader takes a code at all.
 export const readsHookCode = (code: string): boolean => hookLine.test(`2026-01-01T00:00:00.000Z codex ${code}`)
@@ -303,7 +309,7 @@ const plainProblems = (problems: Check[], s: Strings, now: number): Found => {
     else if (check.check === 'hooks' && hookKind(code) === 'older') add(p.boardOlder(named(agent)), p.steps.restart, p.deliveryBreaks)
     else if (check.check === 'hooks' && hookKind(code) === 'setup') add(agent === 'unknown' ? p.unknownHook : p.setup(named(agent)), setupStep(agent))
     else if (check.check === 'hooks' || check.check === 'saves') {
-      const found = hookKind(code)
+      const found = hookKind(code, check.event)
       const kind = check.check === 'saves' ? 'saves' : found === 'older' || found === 'setup' ? 'report' : found
       const key = `${kind} ${agent}`
       const last = Date.parse(String(check.lastAt))
