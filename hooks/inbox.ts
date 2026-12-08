@@ -1,5 +1,6 @@
 import { baseName } from './parse'
 import { STRINGS } from './strings'
+import { PAINT_CODES } from './palette'
 import type { ProgressMirror } from '../types'
 import { boardRequestWords, deliveryRequestWords, HOST_TURN_KEYS, inboxTurnKey, isBoardRequest, RECEIPT_FOLDER_KEYS, RECEIPT_SESSION_KEYS } from './board-commands'
 
@@ -417,12 +418,12 @@ export const keepInboxFailed = (failed: Readonly<Record<string, string>>, max = 
 // so a count line with them must be the whole line the board prints, in one language: its title,
 // each mark with its count and word, the queued count after the waiting one, and nothing else.
 const OLD_COUNTS = /●\s*\d+(?!\d)[^\n▸]*▸\s*\d+(?!\d)[^\n⚑]*⚑\s*\d+(?!\d)[^\n✓]*✓\s*\d+/
-// The color codes `boardText` paints a terminal's board with (hooks/board.ts), with either separator.
-// The board prints no other code or control character, and it indents a line before it paints it: a
-// line with any other control (ESC, an 8-bit CSI, BEL…), or whose indent shows only once its codes
-// are gone, is the agent's own.
-const PAINT = /\u001b\[[0-9;:]*m/g
-const CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/
+// The color codes `boardText` paints a terminal's board with (PAINT_CODES, hooks/palette.ts). The
+// board prints no other code or control character, paints only its own lines, and indents a line
+// before it paints it: any other code or control (ESC, an 8-bit CSI, a lone carriage return…), or
+// an indent that shows only once its codes are gone, is the agent's own.
+const PAINT = /\u001b\[([0-9;:]*)m/g
+const CONTROL = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/
 // Text a terminal does not show (zero-width and other default-ignorable characters, and the blank
 // braille cell) is read as gone, as the color codes are: an answer is judged by what the person
 // sees, so nothing unseen can hide a list, a fence or an indent beside the board.
@@ -431,7 +432,7 @@ const isOwnCode = (line: string): boolean => {
   const rest = line.slice((/^[ \t]*/.exec(line)?.[0] ?? '').length)
   const plain = rest.replace(PAINT, '')
 
-  return CONTROL.test(plain) || (rest.startsWith('\u001b') && /^\s/.test(plain))
+  return CONTROL.test(plain) || [...rest.matchAll(PAINT)].some(code => !PAINT_CODES.has(code[1] ?? '')) || (rest.startsWith('\u001b') && /^\s/.test(plain))
 }
 const escapeWords = (words: string): string => words.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 const COUNT_SLOT = 987654321
@@ -453,7 +454,9 @@ const COUNTS_MAX = 400
 const BOARD_PLAIN = new Set(Object.values(STRINGS).flatMap(s => [s.nothingForYou, s.empty]))
 // ⚠ and ⊗ lead only the board's own headings (#2270): an agent's own warning line after the board stays outside it.
 const BOARD_MARK_HEADS = new Set(Object.values(STRINGS).flatMap(s => [s.sectionWaiting, s.sectionOlderQuestions, s.sectionQuestionReminders].map(word => `⚠ ${word}`).concat(`⊗ ${s.pgNeeds}`)))
-const isBoardLine = (line: string): boolean => /^(?:\s|[●▸⚑◐] |$)/.test(line) || BOARD_PLAIN.has(line.trim()) || BOARD_MARK_HEADS.has(line.trim())
+// The chat board's last line when it leaves items out (`+12 more`, chatMore).
+const CHAT_MORE = Object.values(STRINGS).map(s => new RegExp(`^${escapeWords(s.chatMore(COUNT_SLOT)).replace(String(COUNT_SLOT), '\\d+')}$`))
+const isBoardLine = (line: string): boolean => /^(?:\s|[●▸⚑◐] |$)/.test(line) || BOARD_PLAIN.has(line.trim()) || BOARD_MARK_HEADS.has(line.trim()) || CHAT_MORE.some(more => more.test(line.trim()))
 const BOARD_LEAD = 40
 const BOARD_ASIDE = 160
 const BOARD_LINK = /https?:\/\/(?:127\.0\.0\.1|localhost):\d{1,5}\/\?t=[\w-]{1,64}/
@@ -484,9 +487,20 @@ export const isBoardAnswer = (answer: string): boolean => {
   // once its color codes and unseen text are gone. A code the board would not print is the
   // agent's own, and that turn is kept as work: a look taken for work leaves a block the person
   // archives, while work taken for a look is lost.
-  const raw = answer.replace(/\r\n/g, '\n').replace(UNSEEN, '').split('\n')
-  if (raw.some(isOwnCode)) return false
-  const lines = raw.map(line => line.replace(PAINT, '')).filter(line => !BOARD_LINK.test(line))
+  // Each line is read once, so a long reply costs linear work: it loses its color codes, the line
+  // with the board's address is left blank, and the lines that held a code are noted, since the
+  // board paints only its own lines.
+  let isOwn = false
+  const painted: number[] = []
+  const lines = answer.replace(/\r\n/g, '\n').replace(UNSEEN, '').split('\n').map((line, index) => {
+    const plain = line.replace(PAINT, '')
+    if (BOARD_LINK.test(plain)) return ''
+    if (isOwnCode(line)) isOwn = true
+    if (plain !== line) painted.push(index)
+
+    return plain
+  })
+  if (isOwn) return false
   const at = lines.findIndex(line => line.length <= COUNTS_MAX && isCountLine(line))
   if (at < 0) return false
   let end = at + 1
@@ -502,12 +516,18 @@ export const isBoardAnswer = (answer: string): boolean => {
     end += 1
   }
   const before = lines.slice(0, from).join('\n')
-  const after = lines.slice(end).join('\n')
+  const told = lines.slice(end)
+  const after = told.join('\n')
   // A code block or a list beside the board (a test log, a diff, what was done) is work.
   // The indent stays on its line, so a run of blank lines is not crossed again from each one.
   const isAside = (text: string): boolean => !/```|^[ \t]*(?:[-*+]|\d+[.)])\s/m.test(text)
+  // The board paints only its own lines: a code before or after it is the agent's own. A line told
+  // after it starts with a word or a number, bold or not: one that starts with anything else (a
+  // mark, a quote, a character the person may not see) could be a list or a fence, and is work.
+  if (painted.some(index => index < from || index >= end)) return false
+  const isToldLine = (line: string): boolean => line.trim() === '' || /^[*_]*[\p{L}\p{N}]/u.test(line)
 
-  return isLeadIn(before) && weight(after) <= BOARD_ASIDE && isAside(before) && isAside(after)
+  return isLeadIn(before) && weight(after) <= BOARD_ASIDE && isAside(before) && isAside(after) && told.every(isToldLine)
 }
 
 export const isBoardTurn = (turn: AgentTurn): boolean =>

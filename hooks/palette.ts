@@ -69,6 +69,30 @@ export const LIGHT: Palette = {
 
 // The person's /config theme: `light`, `light-daltonized`, `light-ansi` take the light set;
 // everything else (dark, auto, a custom theme) the dark one.
+export const rgbOf = (hex: string): number[] => [1, 3, 5].map(at => parseInt(hex.slice(at, at + 2), 16))
+const LEVELS = [0, 95, 135, 175, 215, 255]
+
+// The xterm colour nearest a page colour: one of the 6×6×6 cube or of the 24 greys.
+export const nearest256 = (hex: string): number => {
+  const [r = 0, g = 0, b = 0] = rgbOf(hex)
+  const distance = (x: number, y: number, z: number): number => (r - x) ** 2 + (g - y) ** 2 + (b - z) ** 2
+  const level = (value: number): number => LEVELS.reduce((best, one, index) => (Math.abs(one - value) < Math.abs((LEVELS[best] ?? 0) - value) ? index : best), 0)
+  const [i, j, k] = [level(r), level(g), level(b)]
+  const grey = Math.max(0, Math.min(23, Math.round(((r + g + b) / 3 - 8) / 10)))
+  const shade = 8 + 10 * grey
+
+  return distance(shade, shade, shade) < distance(LEVELS[i] ?? 0, LEVELS[j] ?? 0, LEVELS[k] ?? 0) ? 232 + grey : 16 + 36 * i + 6 * j + k
+}
+
+// The codes `paint` (hooks/board.ts) colors a terminal's board with: bold, a colour of either
+// palette at either depth, both, and the reset. The inbox reads any other code as the agent's own
+// (#2270), so hidden or same-colour text cannot pass for the board.
+export const PAINT_CODES: ReadonlySet<string> = new Set(['0', '1', ...[DARK, LIGHT].flatMap(palette => Object.values(palette)).flatMap(hex => {
+  const [r = 0, g = 0, b = 0] = rgbOf(hex)
+
+  return [`38;2;${r};${g};${b}`, `38;5;${nearest256(hex)}`]
+}).flatMap(code => [code, `1;${code}`])])
+
 export const paletteFor = (theme: string): Palette => (/light/i.test(theme) ? LIGHT : DARK)
 
 export type Tone = 'accent' | 'warn' | 'alert' | 'quiet' | 'done' | 'running' | 'soon'
