@@ -6,7 +6,7 @@ import { isatty } from 'node:tty'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { findProgram, permitStarts, startOwn, startProgramSync, useDataFolder } from './child-start.mjs'
-import { discoverSetupAgents, findOnPath, hasBoardPlugin as hasPlugin, isBoardPluginDisabled as isPluginDisabled, isNewer, newestUse, newUses, retiredAgents, setupAgents as targets, setupRecordChanges } from './setup-discovery.mjs'
+import { discoverSetupAgents, hasBoardPlugin as hasPlugin, isBoardPluginDisabled as isPluginDisabled, isNewer, newestUse, newUses, retiredAgents, setupAgents as targets, setupRecordChanges } from './setup-discovery.mjs'
 import { installCommand, installContext } from './setup-command.mjs'
 
 const args = process.argv.slice(2)
@@ -17,7 +17,14 @@ const args = process.argv.slice(2)
   if (at >= 0 && args[at + 1]) args[at + 1] = findProgram('codex', { named: args[at + 1] })
 }
 // The Codex setup finds by itself or the person names with --codex-bin (#2195): a file check, never a start; see scripts/child-start.mjs.
-const codexOnPath = () => findProgram('codex', { named: args.includes('--codex-bin') ? args[args.indexOf('--codex-bin') + 1] : undefined })
+// The same scan says whether it found only a Codex inside the project, which it refused, so the missing-Codex line can say why (#2310).
+let isCodexOnlyInProject = false
+const codexOnPath = () => {
+  let isRefusedSeen = false
+  const found = findProgram('codex', { named: args.includes('--codex-bin') ? args[args.indexOf('--codex-bin') + 1] : undefined, onRefused: () => { isRefusedSeen = true } })
+  isCodexOnlyInProject = found === undefined && isRefusedSeen
+  return found
+}
 const isRemove = args.includes('--remove')
 // In a terminal the preview names one line per AI; --verbose brings back each file (#2146). No child sees the flag.
 const isVerbose = args.includes('--verbose')
@@ -947,8 +954,8 @@ const main = () => {
   // It names no command: the person's own command already holds their folders, language and mode, and a copy of it with
   // paths would not fit one short line.
   // A Codex that only the project's folders hold is refused before the yes (#2195): the line says why it is not used, as the
-  // person may know it is there.
-  const codexMissingText = () => words(findOnPath(['codex'], ['.exe', '.cmd', '.ps1']) ? 'codexProjectOnly' : 'codexMissing', {})
+  // person may know it is there. It reads the lookup that found no Codex, never a scan of its own.
+  const codexMissingText = () => words(isCodexOnlyInProject ? 'codexProjectOnly' : 'codexMissing', {})
   let isCodexMissingSaid = false
   const changedAgents = available.filter(agent => plans[selected.indexOf(agent)].changes.length > 0)
   const hasChanges = changedAgents.length > 0
