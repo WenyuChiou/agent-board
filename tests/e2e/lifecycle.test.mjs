@@ -433,7 +433,10 @@ const steps = [
       const installed = readFileSync(world.script, 'utf8')
       if (result.status !== 0 || isBoardOf(installed)) failures.push('the installed 0.25.1 board was not updated')
       else if (!isReleaseScript(installed, BOARD_SCRIPT)) failures.push('the installed board is not the release bytes')
-      if (asked.length > 1 || lines(prompt) > 6 || capsOf(prompt).chars > 400) failures.push('upgrade prompted ' + asked.length + ' times in ' + capsOf(prompt).chars + ' characters' + shown(prompt))
+      // Each cap fails by its own name, so a known symptom of one cap never hides another.
+      if (asked.length > 1) failures.push('upgrade asked ' + asked.length + ' times' + shown(prompt))
+      if (lines(prompt) > 6) failures.push('upgrade lines ' + lines(prompt) + ' > 6' + shown(prompt))
+      if (capsOf(prompt).chars > 400) failures.push('upgrade characters ' + capsOf(prompt).chars + ' > 400' + shown(prompt))
       if (!before.every((value, index) => hash(files[index]) === value)) failures.push('saved settings or progress changed')
       assert.ok(!failures.length, failures.join(', '))
     } finally {
@@ -455,7 +458,8 @@ const steps = [
       if (result.status !== 0) failures.push('remove exit ' + result.status)
       const [, afterPrompt] = output(result).split('[y/N]')
       if (shape === 'setup' && (questions(output(result)).length !== 1 || afterPrompt === undefined)) failures.push('remove did not ask once')
-      const removed = shape === 'plugin' ? output(result) : afterPrompt ?? ''
+      // The rest of the question's own line holds the person's answer in a terminal, so it is not a line after the question.
+      const removed = shape === 'plugin' ? output(result) : (afterPrompt ?? '').replace(/^[^\n]*\n?/, '')
       if (lines(removed) > 2) failures.push('remove lines ' + lines(removed) + ' > 2' + shown(removed))
       if (before !== hash(world.path)) failures.push('progress.md changed')
       // The address file alone can go while the server runs on, so the original process itself must be gone.
@@ -472,7 +476,7 @@ const waiting = new Set()
 // An entry holds for the shape and start it names (all when it names none); a part of a failure is known when an entry that holds matches it.
 const pending = {
   4: [{ todo: 'waits for #2143 (list latency and on-demand notes, PR #2202) and #2291 (200 KB list)', symptom: /first API bytes|first API ms|list line characters|full notes|item open|JSON ms/ }],
-  8: [{ shape: 'plugin', start: '0.25.1', todo: 'waits for #2359 (the plugin update text is over 400 characters)', symptom: /^upgrade prompted 0 times in \d+ characters$/ }],
+  8: [{ shape: 'plugin', start: '0.25.1', todo: 'waits for #2359 (the plugin update text is over 6 lines and 400 characters)', symptom: /^upgrade (lines \d+ > 6|characters \d+ > 400)$/ }],
   9: [
     { shape: 'plugin', todo: 'waits for #2146 (plugin removal closes the owned window)', symptom: /^the owned page server is still running$/ },
     { shape: 'setup', todo: 'waits for #2359 (remove prints more than 2 lines after its question)', symptom: /^remove lines \d+ > 2$/ },
