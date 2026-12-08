@@ -1698,7 +1698,8 @@ export const startServer = (o: ServeOptions): void => {
       if (body.moved === true) {
         const now = Date.now()
         movedDeadline = performance.now() + (o.movedGraceMs ?? MOVED_GRACE_MS)
-        isHandoffComing = body.handoff === true
+        // Only ever turned on: a close whose body was still arriving when another launcher announced a link must not cancel it.
+        if (body.handoff === true) isHandoffComing = true
         touchWaiting(now)
         for (const [id, one] of pages) if (now - one.at < PAGE_STALE_MS) movedWaiting.add(id)
         json(res, 200, { waiting: movedWaiting.size })

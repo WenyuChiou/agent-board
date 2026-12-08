@@ -2019,6 +2019,31 @@ test('a moved board whose launcher hands off no link answers a waiting tab at on
   } finally { await board.close() }
 })
 
+test('a close still arriving when another launcher announced a link does not cancel the hand-off (#2146)', async () => {
+  const board = await startDirectBoard({ movedGraceMs: 5000 })
+  const page = { 'x-board-page': 'open-tab' }
+  try {
+    await board.call('/api/board', undefined, page)
+    // A --no-open launcher's close: its headers are in, its body is not, so it passed the moved check before the other close.
+    const rest = JSON.stringify({ moved: true })
+    let late
+    const answered = new Promise((done, fail) => {
+      late = httpRequest(new URL('/api/close', board.origin), { method: 'POST', agent: false, headers: { 'x-board-token': board.token, 'content-type': 'application/json', 'content-length': Buffer.byteLength(rest) } }, res => { res.resume(); res.on('end', () => done(res.statusCode)) })
+      late.on('error', fail)
+    })
+    late.write(rest.slice(0, 1))
+    await delay(150)
+    assert.equal((await board.call('/api/close', { moved: true, handoff: true })).body.waiting, 1)
+    late.end(rest.slice(1))
+    assert.equal(await answered, 200)
+    const held = board.call('/api/board', undefined, page)
+    const first = await Promise.race([held.then(() => 'answered'), delay(400).then(() => 'held')])
+    assert.equal(first, 'held', 'the tab still waits for the announced link')
+    assert.equal((await board.call('/api/moved-to', { url: syntheticHandoff })).status, 200)
+    assert.deepEqual((await held).body, { moved: true, next: syntheticHandoff })
+  } finally { await board.close() }
+})
+
 test('while a handoff link waits, a command that asks opens no second window, and once the link is dropped it opens one (#2146)', async () => {
   const board = await startDirectBoard({ openRedeemMs: 5000 })
   try {
