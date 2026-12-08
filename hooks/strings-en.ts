@@ -1011,6 +1011,7 @@ export const EN: Strings = {
     plain: {
       line: (label: string, problem: string, breaks: string, next: string): string => `${label}: ${problem} — ${breaks} — ${next}`,
       next: (steps: string): string => `Next: ${steps}`,
+      and: "; ",
       ago: { now: 'just now', minutes: (n: number): string => `${n} ${n === 1 ? 'minute' : 'minutes'} ago`, hours: (n: number): string => `${n} ${n === 1 ? 'hour' : 'hours'} ago`, days: (n: number): string => `${n} ${n === 1 ? 'day' : 'days'} ago` },
       times: (n: number): string => n === 1 ? 'once' : `${n} times`,
       lockStuck: (ago: string): string => `a crash left it behind (${ago})`,

@@ -239,14 +239,16 @@ const plainProblems = (problems: Check[], s: Strings, now: number): { problems: 
   const add = (problem: string, step: string) => { if (!out.problems.includes(problem)) out.problems.push(problem); if (!out.steps.includes(step)) out.steps.push(step) }
   // One line part per agent for hook errors and failed saves, whatever their codes.
   const byAgent = new Map<string, { check: string; agent: string; count: number; lastAt: number }>()
+  // A person reads the agent's own name; commands keep its id.
+  const named = (agent: string): string => (s.agentNames as Record<string, string>)[agent] ?? agent
   for (const check of problems) {
     const agent = typeof check.agent === 'string' ? check.agent : ''
     const code = check.code ?? ''
     if (check.status === 'unavailable' || code === 'CHECK_UNAVAILABLE') add(p.unavailable, p.steps.recheck)
     else if (code === 'LOCK_STUCK') add(p.lockStuck(plainAge(s, Number(check.ageMs))), fixStep)
     else if (code === 'LOCK_OWNER_GONE') add(p.lockAging, p.steps.wait)
-    else if (code === 'SETUP_INCOMPLETE') add(p.setup(agent), setupStep(agent))
-    else if (code === 'HOOKS_UNTRUSTED') add(p.untrusted(agent), agent === 'codex' ? p.steps.approveCodex : agent === 'hermes' ? p.steps.approveHermes : setupStep(agent))
+    else if (code === 'SETUP_INCOMPLETE') add(p.setup(named(agent)), setupStep(agent))
+    else if (code === 'HOOKS_UNTRUSTED') add(p.untrusted(named(agent)), agent === 'codex' ? p.steps.approveCodex : agent === 'hermes' ? p.steps.approveHermes : setupStep(agent))
     else if (code === 'CLAUDE_RUN') add(p.claudeRun(Number(check.count)), p.steps.updatePlugin)
     else if (code === 'NUL_BYTES' || code === 'TORN_FILE') add(p.torn(String(check.file)), p.steps.restoreFile(String(check.file)))
     else if (code === 'TEMP_LEFTOVER') add(p.temps(Number(check.count)), fixStep)
@@ -263,8 +265,8 @@ const plainProblems = (problems: Check[], s: Strings, now: number): { problems: 
   }
   for (const { check, agent, count, lastAt } of byAgent.values()) {
     const when = plainAge(s, now - lastAt)
-    if (check === 'saves') add(p.saves(agent, p.times(count), when), fixStep)
-    else add(p.hooks(agent, p.times(count), when), agent === 'claude' ? p.steps.connect : setupStep(agent))
+    if (check === 'saves') add(p.saves(named(agent), p.times(count), when), fixStep)
+    else add(p.hooks(named(agent), p.times(count), when), agent === 'claude' ? p.steps.connect : setupStep(agent))
   }
   return out
 }
@@ -273,7 +275,7 @@ const plainDetails = (key: string, group: Check[], s: Strings): string => {
   const ok = group.filter(check => check.status === 'ok')
   if (ok.length === 0) return group.every(check => check.status === 'not-checked') ? s.doctor.notChecked : ''
   if (key === 'lock') return typeof ok[0]?.owner === 'string' ? s.doctor.owners[ok[0].owner as keyof typeof s.doctor.owners] ?? '' : ''
-  if (key === 'setup') return ok.map(check => String(check.agent)).join(', ')
+  if (key === 'setup') return ok.flatMap(check => typeof check.agent === 'string' ? [(s.agentNames as Record<string, string>)[check.agent] ?? check.agent] : []).join(', ')
   if (key === 'gate' || key === 'settings' || key === 'versions') return ok.map(check => check.detail).filter(Boolean).join(', ')
   return ''
 }
@@ -288,7 +290,7 @@ export const doctorOutput = (checks: Check[], s: Strings, isJson: boolean, now =
       return `${group.length > 0 && group.every(check => check.status === 'not-checked') ? '' : 'OK '}${label}${details ? ` (${details})` : ''}`
     }
     const found = plainProblems(problems, s, now)
-    return s.doctor.plain.line(label, found.problems.join('; '), [...new Set(problems.map(check => check.breaks))].join(', '), s.doctor.plain.next(found.steps.join('; ')))
+    return s.doctor.plain.line(label, found.problems.join(s.doctor.plain.and), [...new Set(problems.map(check => check.breaks))].join(s.doctor.plain.and), s.doctor.plain.next(found.steps.join(s.doctor.plain.and)))
   }).join('\n')
   return { text: `${text}\n`, status }
 }
