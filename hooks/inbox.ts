@@ -418,14 +418,16 @@ export const keepInboxFailed = (failed: Readonly<Record<string, string>>, max = 
 // each mark with its count and word, the queued count after the waiting one, and nothing else.
 const OLD_COUNTS = /●\s*\d+(?!\d)[^\n▸]*▸\s*\d+(?!\d)[^\n⚑]*⚑\s*\d+(?!\d)[^\n✓]*✓\s*\d+/
 // The color codes `boardText` paints a terminal's board with (hooks/board.ts), with either separator.
-// The board prints no other code, and it indents a line before it paints it: a line with any other
-// code, or whose indent shows only once its codes are gone, is the agent's own.
+// The board prints no other code or control character, and it indents a line before it paints it: a
+// line with any other control (ESC, an 8-bit CSI, BEL…), or whose indent shows only once its codes
+// are gone, is the agent's own.
 const PAINT = /\u001b\[[0-9;:]*m/g
+const CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/
 const isOwnCode = (line: string): boolean => {
   const rest = line.slice((/^[ \t]*/.exec(line)?.[0] ?? '').length)
   const plain = rest.replace(PAINT, '')
 
-  return plain.includes('\u001b') || (rest.startsWith('\u001b') && /^\s/.test(plain))
+  return CONTROL.test(plain) || (rest.startsWith('\u001b') && /^\s/.test(plain))
 }
 const escapeWords = (words: string): string => words.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 const COUNT_SLOT = 987654321
