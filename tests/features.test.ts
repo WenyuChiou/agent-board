@@ -2835,6 +2835,14 @@ test('a reply that is the printed board and a sentence is a look at the board, a
   const colorDone = `\`\`\`\nProgress  ⚠ 1 waiting  ◐ 0 in progress  ⚑ 0 due soon  ✓ 3 done today\n\`\`\`\n\u001b[33m  - Deployed the canary\u001b[0m`
   expect(isBoardAnswer(colorDone)).toBe(false)
   expect(isBoardTurn(said('Summarize the rollout', colorDone)!)).toBe(false)
+  // The board prints only color codes, and indents a line before it paints it: any other code, or a line whose indent
+  // hides behind a code, is the agent's own, and the turn is kept as work.
+  const colorFence = `\`\`\`\nProgress  ⚠ 1 waiting  ◐ 0 in progress  ⚑ 0 due soon  ✓ 3 done today\n\u001b[33m  \`\`\`\u001b[0m\nDeployed the canary.`
+  expect(isBoardAnswer(colorFence)).toBe(false)
+  expect(isBoardTurn(said('Summarize the rollout', colorFence)!)).toBe(false)
+  expect(isBoardAnswer(`\`\`\`\nProgress  ⚠ 1 waiting  ◐ 0 in progress  ⚑ 0 due soon  ✓ 3 done today\n\`\`\`\n\u001b[2K- Deployed the canary`)).toBe(false)
+  // A color code with colons for separators is a color code too.
+  expect(isBoardAnswer(`\`\`\`\nProgress  ⚠ 1 waiting  ◐ 0 in progress  ⚑ 0 due soon  ✓ 3 done today\n\`\`\`\n\u001b[38:2::255:0:0m- Deployed the canary\u001b[0m`)).toBe(false)
   // Work done in the same turn is told before the board, or at more length after it.
   const report = 'Added the token bucket middleware to every public route, wrote tests for the 429 path and the Retry-After header, and moved the limits into config so staging and production can differ. The per-key limit still needs your call.'
   expect(isBoardTurn(said('add rate limiting, then show me the board', `${report}\n\n\`\`\`\n${board}\`\`\``)!)).toBe(false)
