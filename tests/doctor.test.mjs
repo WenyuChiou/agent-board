@@ -1045,11 +1045,12 @@ test('plain doctor gives old hook files setup, a hook that lost nothing no step,
 })
 
 // The codes a hook can write to hook-errors.log have a place in doctor's table, so a new code cannot fall to the wrong step
-// unseen. The scan sees a code written as a literal at a log call, every code prefix a writer builds at run time, and a
-// quoted name the reader would take; a code that reaches the log only through a variable and that the reader does not
-// take is not seen (#2393). A name the scan finds that no hook logs is named here with its reason, as is a logged code
-// or built prefix the reader cannot take yet (#2133).
-test('every code literal and built prefix a hook writer logs has a kind in doctor\'s table, and every row is still written (#2133)', async () => {
+// unseen. The scan sees a code written as a literal directly after a log call's opening, every code prefix a writer
+// builds at run time, and a quoted name the reader would take. A code the reader does not take is not seen when it
+// reaches the log through a variable or a condition (`hookError(ok ? 'A' : 'B')`); one code list the helpers check
+// is #2393. A name the scan finds that no hook logs is named here with its reason, as is a logged code or built prefix
+// the reader cannot take yet (#2133).
+test('every code a hook writer logs as a literal right after the log call or builds as a prefix has a kind in doctor\'s table, and every row is still written (#2133)', async () => {
   const [{ hookCodeKinds, hookCodePrefixes, readsHookCode }, { GROK_HOLD_CODES }] = await loadSources('../scripts/doctor.ts', '../hooks/hook-safety.ts')
   const notLogged = { HOOK_TIMEOUT: 'an error a hook throws inside itself and logs as REPORTER_TIMEOUT', GROK_SESSION_ID: 'an environment name' }
   const unread = { MAILBOX_FAILED: 'a receiver mailbox write; the reader does not take it yet', HOST_METADATA_FAILED: 'a host lookup; the reader does not take it yet' }
