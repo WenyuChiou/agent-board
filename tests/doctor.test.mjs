@@ -131,7 +131,7 @@ test('output holds no home path, token or session id', t => {
   for (const args of [[], ['--json']]) {
     const result = f.cli(['doctor', ...args], bin)
     assert.equal(result.status, 1, result.stderr)
-    assert.match(result.stdout, /LOCK_STUCK/)
+    assert.match(result.stdout, args.length === 0 ? /^Shared lock: .* — Next: agent-board doctor --fix$/m : /LOCK_STUCK/)
     for (const secret of [f.home, JSON.stringify(f.home).slice(1, -1), token, session]) {
       assert.ok(!result.stdout.includes(secret) && !result.stderr.includes(secret), 'diagnostics copied a private value')
     }
@@ -287,7 +287,7 @@ syncBuiltinESMExports()
     assert.ok(checks.some(check => check.code === 'SERVER_OLDER' && check.server === '0.24.0'))
     const plain = checkServer()
     assert.equal(plain.status, 1, plain.stderr)
-    assert.equal(plain.stdout.split(/\r?\n/).filter(line => line.includes('SERVER_OLDER')).length, 1)
+    assert.equal(plain.stdout.split(/\r?\n/).filter(line => /^Versions: .*Next: /.test(line)).length, 1)
     assert.equal(existsSync(join(alternate, '.cache')), false)
   } finally {
     lines.close()
@@ -338,7 +338,7 @@ test('doctor localizes its unchecked status, version labels and usage', async t 
   for (const [lang, strings] of [['zh-TW', ZH_TW], ['zh-CN', ZH_CN]]) {
     const result = f.doctor('--lang', lang)
     assert.equal(result.status, 1, result.stderr)
-    assert.ok(result.stdout.includes(strings.doctor.lastHookRun))
+    assert.ok(!result.stdout.includes("#1823"))
     assert.ok(result.stdout.includes(strings.doctor.notChecked))
     for (const label of Object.values(strings.doctor.versions)) assert.ok(result.stdout.includes(`${label} `))
     const usage = f.doctor('--apply', '--lang', lang)
@@ -470,7 +470,7 @@ test('a report that meets a just-ended program\'s lock says to wait, and doctor 
   const plain = f.doctor()
   assert.equal(plain.status, 1, plain.stderr)
   assert.doesNotMatch(plain.stdout, /^OK Shared lock/m)
-  assert.match(plain.stdout, /^Shared lock LOCK_OWNER_GONE .* — Try again in 30 seconds; the next save then clears it$/m)
+  assert.match(plain.stdout, /^Shared lock: a program that just ended left it behind — .* — Next: run agent-board doctor again in 30 seconds$/m)
   // Doctor waits like the writers do: a lock this young is never moved, whoever made it.
   assert.equal(readFileSync(f.lock, 'utf8'), record)
 })
