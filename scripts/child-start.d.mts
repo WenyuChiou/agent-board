@@ -13,7 +13,7 @@ export const findProgram: (name: string, options?: {
   searches?: ('path' | [(...given: any[]) => string | null | undefined, ...unknown[]])[]
 }) => string | undefined
 // The Codex setup uses now: --codex-bin, else the recorded one while it can still run, else PATH's (#2212).
-export const selectCodex: (options?: { named?: string | undefined, recorded?: string | undefined }) => string | undefined
+export const selectCodex: (options?: { named?: string | undefined, recorded?: string | undefined, onRefused?: (file: string) => void }) => string | undefined
 type Own = { nodeArgs?: string[] }
 export const prepare: (file: string, args: string[], options?: SpawnOptions & { beforeYes?: 'recorded-node', tools?: string[] }) => [string, string[], SpawnOptions]
 export const startProgram: (file: string, args: string[], options?: SpawnOptions & { beforeYes?: 'recorded-node', tools?: string[] }) => ChildProcessWithoutNullStreams
