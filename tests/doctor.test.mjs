@@ -944,7 +944,7 @@ test('plain doctor counts a recent hook error by agent without its code or times
   noInternals(result.stdout)
   assert.match(result.stdout, /Codex could not report to the board 5 times, last 20 minutes ago/)
   assert.doesNotMatch(result.stdout, /undefined/)
-  assert.match(result.stdout, /Next: agent-board setup --agent codex/)
+  assert.match(result.stdout, /Next: see what failed: agent-board doctor --json/)
 })
 
 test('--json keeps its codes and fields beside the plain wording (#2133)', t => {
@@ -957,4 +957,55 @@ test('--json keeps its codes and fields beside the plain wording (#2133)', t => 
   assert.ok(lock && lock.owner === 'unreadable' && lock.ageMs >= 3 * 3_600_000 && /ms/.test(lock.detail))
   const setup = checks.find(check => check.code === 'SETUP_INCOMPLETE')
   assert.ok(setup && setup.agent === 'cursor' && setup.lastHookRun === 'not checked yet (#1823)')
+})
+
+// The plain line keeps every agent it found, says which kind of hook failure it was, and names a command that works (#2133).
+const plainDoctor = async (files, setup) => {
+  const [{ diagnose, doctorOutput }, { EN }] = await loadSources('../scripts/doctor.ts', '../hooks/strings-en.ts')
+  const now = Date.now()
+  const checks = await diagnose({
+    home: '/synthetic', data: '/synthetic', progress: '/synthetic/progress.md', claude: '/synthetic/.claude', now,
+    words: EN, owner: () => 'alive', connected: () => [], setup, trustMs: 10, trust: async () => 'unknown',
+    fs: { read: file => files[basename(file)] ?? null, mtime: () => null, list: () => [] },
+    versions: { script: '0.26.0' }, server: async () => ({ state: 'absent' }),
+  })
+  return doctorOutput(checks, EN, false, now)
+}
+const minutesAgo = minutes => new Date(Date.now() - minutes * 60_000).toISOString()
+
+test('plain doctor keeps an agent whose hook approval it could not tell on the setup line beside an OK one (#2133)', async () => {
+  const record = '{"files":{}}'
+  const { text } = await plainDoctor({ 'install-codex.json': record, 'install-cursor.json': record }, async () => ({ installed: true }))
+  noInternals(text)
+  const line = text.split('\n').find(one => one.startsWith('OK Agent setup'))
+  assert.ok(line?.includes('Cursor') && line.includes('Codex: hook approval unknown'), text)
+})
+
+test('plain doctor offers remove, not setup, for a retired agent left half set up (#2133)', async () => {
+  const { text, status } = await plainDoctor({ 'install-gemini.json': '{"files":{}}' }, async () => ({ installed: false }))
+  assert.equal(status, 1)
+  noInternals(text)
+  assert.match(text, /Gemini CLI is retired/)
+  assert.match(text, /Next: agent-board remove --agent gemini/)
+  assert.doesNotMatch(text, /setup --agent gemini/)
+})
+
+test('plain doctor tells a message hand-over failure and an older board apart from a failed report (#2133)', async () => {
+  const at = minutesAgo(20)
+  const log = [`${at} codex HOOK_WRITE_FAILED`, `${at} codex HOOK_WRITE_FAILED`, `${at} codex BOARD_OLDER`, ...Array(3).fill(`${at} codex REPORTER_FAILED MISSING_TURN`)].join('\n')
+  const { text } = await plainDoctor({ 'hook-errors.log': `${log}\n` }, async () => ({ installed: true }))
+  noInternals(text)
+  assert.match(text, /Codex may not have received a message 2 times, last 20 minutes ago/)
+  assert.match(text, /the running board is too old to hand Codex its messages/)
+  assert.match(text, /Codex could not report to the board 3 times, last 20 minutes ago/)
+  assert.match(text, /restart the board: agent-board --stop, then agent-board/)
+  assert.match(text, /see what failed: agent-board doctor --json/)
+  assert.doesNotMatch(text, /setup --agent codex/)
+})
+
+test('plain doctor does not send a logged save failure to doctor --fix (#2133)', async () => {
+  const { text } = await plainDoctor({ 'hook-errors.log': `${minutesAgo(20)} codex REPORTER_FAILED LOCK_BUSY\n` }, async () => ({ installed: true }))
+  noInternals(text)
+  const line = text.split('\n').find(one => one.startsWith('Logged board save failures'))
+  assert.ok(line && !line.includes('doctor --fix') && line.includes('the next report saves again'), text)
 })
