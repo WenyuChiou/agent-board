@@ -4,7 +4,7 @@ import { cpSync, existsSync, readFileSync, rmdirSync, rmSync, utimesSync, writeF
 import { dirname, join } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { after, test } from 'node:test'
+import { after, before, test } from 'node:test'
 import { BOARD_SCRIPT } from '../../hooks/board-script.ts'
 import { CONNECT_BOOTSTRAP, CONNECT_EXECUTE, workerRequest, workerStage } from '../../hooks/connect-worker.ts'
 import { ZH_TW } from '../../hooks/i18n.ts'
@@ -14,7 +14,7 @@ import { heavyProgress } from '../kit/heavy-progress.mjs'
 import { home0251, isBoardOf } from '../kit/home-0251.mjs'
 import { standIn } from '../kit/open-count.mjs'
 import { isReleaseScript, itemFault, itemRoute, workerText } from '../kit/lifecycle-checks.mjs'
-import { boardScriptAt, BrowserStartError, coldOpenMs, readInBrowser } from '../kit/page-measure.mjs'
+import { boardScriptAt, BrowserStartError, coldOpenMs, readInBrowser, warmBrowser } from '../kit/page-measure.mjs'
 import { PAGE_OPEN_MS } from './lib/budget.mjs'
 import { seenWithin } from './lib/expect.mjs'
 import { NATIVE_RECEIVERS } from './lib/hub.mjs'
@@ -503,6 +503,10 @@ test('the setup guide and README show the same setup, open and update on their f
     assert.ok(screen.split(/\r?\n/).includes(pluginGuidance), name + ' plugin update guidance')
   }
 })
+
+// The measuring browser starts once before any timed open, so the first world does not pay for the runner's first
+// read of the browser's files; each world's board launch, browser start and first draw are still timed in full.
+before(() => { warmBrowser() })
 
 for (const shape of ['setup', 'plugin']) {
   for (const start of ['fresh', '0.25.1']) {

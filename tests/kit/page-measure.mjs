@@ -185,6 +185,22 @@ export class BrowserStartError extends Error {
   constructor(message, options) { super(message, options); this.name = 'BrowserStartError' }
 }
 
+// Starts the measuring browser once and lets it exit, so its own program files are read from disk before any timed
+// read. A person's browser has started before; a fresh runner's first start of it took 1.6 s where later ones took 0.5 s.
+// The board's own launch stays cold. Returns whether the browser ran and exited on its own.
+export const warmBrowser = ({ executable = browserPath(), limitMs = 60_000 } = {}) => {
+  if (!executable) return false
+  const profile = mkdtempSync(join(tmpdir(), 'agent-board-kit-browser-'))
+  try {
+    const args = ['--headless=new', `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-gpu', '--dump-dom', 'about:blank']
+    if (process.platform === 'linux') args.unshift('--no-sandbox')
+    const ran = spawnSync(executable, args, { stdio: 'ignore', env: browserEnv(profile), timeout: limitMs, windowsHide: true })
+    return !ran.error && ran.status === 0
+  } finally {
+    rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  }
+}
+
 // The cold-open total of a `readInBrowser` read made with `since`: from that moment (before the launch) to the browser's
 // start, and from its start through the first drawn frame.
 export const coldOpenMs = ({ beforeLaunchMs = 0, startMs, firstDrawnMs }) => beforeLaunchMs + startMs + firstDrawnMs
