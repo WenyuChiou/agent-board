@@ -2823,11 +2823,18 @@ test('a reply that is the printed board and a sentence is a look at the board, a
   expect(isBoardAnswer(painted)).toBe(true)
   expect(isBoardTurn(said('how many tasks are open?', painted)!)).toBe(true)
   // The whole board printed for a color terminal is the board too: it indents a line before it paints it.
-  expect(isBoardAnswer(boardText(buildView(parseProgress(BOARD_FILE), [], null, Date.parse('2026-10-17T08:45:00Z'), 0, {}, STRINGS.en), [], STRINGS.en, { width: 80, isColor: true }))).toBe(true)
+  const paintedBoard = boardText(buildView(parseProgress(BOARD_FILE), [], null, Date.parse('2026-10-17T08:45:00Z'), 0, {}, STRINGS.en), [], STRINGS.en, { width: 80, isColor: true })
+  expect(isBoardAnswer(paintedBoard)).toBe(true)
+  // In a code block too: no line of it is left outside the fence.
+  expect(isBoardAnswer(`\`\`\`\n${paintedBoard}\`\`\``)).toBe(true)
   // A colored line whose indent sits behind its color code is not the board's: a long one after the count line is work.
   const colorLog = `Progress  ⚠ 1 waiting  ◐ 0 in progress  ⚑ 0 due soon  ✓ 3 done today\n\u001b[33m    deploy: ${'rolled out api-gateway to staging, retried the health check three times and promoted the canary; '.repeat(2)}\u001b[0m`
   expect(isBoardAnswer(colorLog)).toBe(false)
   expect(isBoardTurn(said('Summarize the rollout', colorLog)!)).toBe(false)
+  // What is told beside the board is read with every code gone: a colored list item after a board in a code block is work.
+  const colorDone = `\`\`\`\nProgress  ⚠ 1 waiting  ◐ 0 in progress  ⚑ 0 due soon  ✓ 3 done today\n\`\`\`\n\u001b[33m  - Deployed the canary\u001b[0m`
+  expect(isBoardAnswer(colorDone)).toBe(false)
+  expect(isBoardTurn(said('Summarize the rollout', colorDone)!)).toBe(false)
   // Work done in the same turn is told before the board, or at more length after it.
   const report = 'Added the token bucket middleware to every public route, wrote tests for the 429 path and the Retry-After header, and moved the limits into config so staging and production can differ. The per-key limit still needs your call.'
   expect(isBoardTurn(said('add rate limiting, then show me the board', `${report}\n\n\`\`\`\n${board}\`\`\``)!)).toBe(false)
