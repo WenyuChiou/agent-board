@@ -532,7 +532,8 @@ test('StopWait worker preserves complete continue stdout when child exits non-ze
     assert.equal(out.reason, 'Accepted board reply')
     const logFile = join(root, 'hook-errors.log')
     assert.equal(existsSync(logFile), true)
-    assert.match(readFileSync(logFile, 'utf8'), /antigravity REPORTER_FAILED\r?\n/)
+    // A wait run names its event, so doctor reads its failure as an answer that may not have arrived (#2392).
+    assert.match(readFileSync(logFile, 'utf8'), /antigravity StopWait REPORTER_FAILED\r?\n/)
     const pendingDir = join(root, 'pending')
     const queued = existsSync(pendingDir) ? readdirSync(pendingDir).filter(name => name.endsWith('.json')) : []
     assert.deepEqual(queued, [])
@@ -546,7 +547,14 @@ test('StopWait worker preserves complete continue stdout when child exits non-ze
     const timeoutOut = JSON.parse(resTimeout.stdout.trim())
     assert.equal(timeoutOut.decision, 'continue')
     assert.equal(timeoutOut.reason, 'Accepted before timeout')
-    assert.match(readFileSync(logFile, 'utf8'), /antigravity REPORTER_TIMEOUT\r?\n/)
+    assert.match(readFileSync(logFile, 'utf8'), /antigravity StopWait REPORTER_TIMEOUT\r?\n/)
+    // A deliver-only run (Codex's connector, #1838) is held like a wait, and its line says Deliver (#2392).
+    const resDeliver = spawnSync(process.execPath, [
+      worker, '--hook-version', String(tsMod.HOOK_VERSION), '--hook-event', 'Stop', '--hook-deadline', String(Date.now() + 800),
+      '--agent-status', '--agent', 'antigravity', '--state', 'waiting', '--event', 'StopWait', '--progress-file', progress, '--deliver-only',
+    ], { cwd: home, encoding: 'utf8', windowsHide: true, timeout: 10000, input: JSON.stringify({ conversationId: session, hook_event_name: 'Stop' }) })
+    assert.equal(resDeliver.status, 0, resDeliver.stderr)
+    assert.match(readFileSync(logFile, 'utf8'), /antigravity Deliver REPORTER_TIMEOUT\r?\n/)
     const queuedAfterTimeout = existsSync(pendingDir) ? readdirSync(pendingDir).filter(name => name.endsWith('.json')) : []
     assert.deepEqual(queuedAfterTimeout, [])
   } finally {
