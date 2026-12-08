@@ -2933,13 +2933,14 @@ const routesStandIn = (): ReceiverRoutes[] | undefined => {
 // Whether replacing this running server will listen on a different port, so the old page may stay open briefly to report the move (#1335).
 const replacementMove = (running: Running): boolean => !hasFlag('--port') || parseServePort(flag('--port')) !== running.port
 
-type ReplacedPage = { isCodexSendOff: boolean; movedFrom?: string | undefined }
+// `mayHandOff`: this launch may open a window, so it hands an open tab a link instead, and the old board holds that tab for it.
+type ReplacedPage = { isCodexSendOff: boolean; mayHandOff?: boolean; movedFrom?: string | undefined }
 
 // The page at that address is asked to close, and whether it agreed is answered. It refuses while
 // a reply is on its way (and then stops by itself once idle). Its file goes only when it agreed,
 // and while it still names that page: another `--serve` may have started a new one since.
 const letGo = async (running: Running, file: string, isMoved = false, replaced?: ReplacedPage): Promise<boolean> => {
-  const isClosed = await fetch(`http://127.0.0.1:${running.port}/api/close`, { method: 'POST', headers: { 'x-board-token': tokenOf(running.url), 'content-type': 'application/json' }, body: isMoved ? '{"moved":true}' : '{}', signal: AbortSignal.timeout(1500) }).then(
+  const isClosed = await fetch(`http://127.0.0.1:${running.port}/api/close`, { method: 'POST', headers: { 'x-board-token': tokenOf(running.url), 'content-type': 'application/json' }, body: !isMoved ? '{}' : replaced?.mayHandOff === true ? '{"moved":true,"handoff":true}' : '{"moved":true}', signal: AbortSignal.timeout(1500) }).then(
     async res => {
       if (res.ok && isMoved && replaced !== undefined) {
         const reply = await res.json().catch(() => null) as { waiting?: unknown } | null
@@ -3109,7 +3110,7 @@ const ownerPageState = async (pid: number, file: string): Promise<StorePageState
   return storePageState({ pid, store, record, probe, hasAddressFile: existsSync(file), hasOwnClaim })
 }
 
-const ensureServer = async (failure?: ServeFailure): Promise<RunningServer | null> => {
+const ensureServer = async (failure?: ServeFailure, mayHandOff = false): Promise<RunningServer | null> => {
   const file = serveFile()
   // A folder that could not be protected is read-only: no legacy address is ever moved into
   // it, and no page is ever started from it. Only a page already running is reused.
@@ -3137,7 +3138,7 @@ const ensureServer = async (failure?: ServeFailure): Promise<RunningServer | nul
       return null
     }
   }
-  const replaced: ReplacedPage = { isCodexSendOff: false }
+  const replaced: ReplacedPage = { isCodexSendOff: false, mayHandOff }
   const old = readRunning(oldServeFile)
   if (old !== null && (await stays(old, oldServeFile, replacementMove(old), replaced))) {
     await refreshServerPackage(old.url)
@@ -3458,7 +3459,7 @@ const handOffPage = async (from: string, to: string): Promise<boolean> => {
 
 const openBoard = async (mayLaunch: boolean): Promise<OpenResult> => {
   const failure: ServeFailure = {}
-  const server = await ensureServer(failure)
+  const server = await ensureServer(failure, mayLaunch)
   if (server === null) return { kind: 'refused', server: null, note: serveFailureNote(failure), isBusy: false }
   if (mayLaunch && server.movedFrom !== undefined && await handOffPage(server.movedFrom, server.url)) return { kind: 'opened', server }
   // The link comes first, so every outcome below has a way in, or says why not.

@@ -639,6 +639,8 @@ export const startServer = (o: ServeOptions): void => {
   let movedTimer: ReturnType<typeof setTimeout> | null = null
   let movedDeadline = 0
   let hasMovedTarget = false
+  // Whether the launcher that replaced this board will hand its tab a link; only then is a waiting tab held for it.
+  let isHandoffComing = false
   let movedNext = ''
   const movedWaiting = new Set<string>()
   const movedPolls = new Set<() => void>()
@@ -823,8 +825,8 @@ export const startServer = (o: ServeOptions): void => {
       finishIfMoved(res)
       json(res, 200, next === '' ? { moved: true } : { moved: true, next })
     }
-    // A live tab may already be polling when the newer server starts. Hold its answer for the link or the grace deadline.
-    if (!hasMovedTarget && movedWaiting.has(id)) {
+    // A live tab may already be polling when the newer server starts. When a link is coming, hold its answer for it or the grace deadline.
+    if (isHandoffComing && !hasMovedTarget && movedWaiting.has(id)) {
       movedPolls.add(reply)
       res.once('close', () => { movedPolls.delete(reply) })
     } else reply()
@@ -1696,6 +1698,7 @@ export const startServer = (o: ServeOptions): void => {
       if (body.moved === true) {
         const now = Date.now()
         movedDeadline = performance.now() + (o.movedGraceMs ?? MOVED_GRACE_MS)
+        isHandoffComing = body.handoff === true
         touchWaiting(now)
         for (const [id, one] of pages) if (now - one.at < PAGE_STALE_MS) movedWaiting.add(id)
         json(res, 200, { waiting: movedWaiting.size })

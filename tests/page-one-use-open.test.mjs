@@ -1994,7 +1994,7 @@ test('a waiting tab gets a late link, and the old board ends at the same deadlin
     await board.call('/api/board', undefined, page('first'))
     await board.call('/api/board', undefined, page('other'))
     const closedAt = performance.now()
-    assert.equal((await board.call('/api/close', { moved: true })).body.waiting, 2)
+    assert.equal((await board.call('/api/close', { moved: true, handoff: true })).body.waiting, 2)
     const held = board.call('/api/board', undefined, page('first'))
     // The new board starts slowly: its link comes well after the close, inside the deadline.
     await new Promise(done => setTimeout(done, 300))
@@ -2003,6 +2003,19 @@ test('a waiting tab gets a late link, and the old board ends at the same deadlin
     // The other tab never asks again. The link does not start a new wait: the old board ends at the deadline it took the link by.
     await new Promise(done => setTimeout(done, Math.max(0, graceMs + 400 - (performance.now() - closedAt))))
     assert.equal(await board.call('/api/board', undefined, page('probe')).then(() => 'answers', () => 'gone'), 'gone')
+  } finally { await board.close() }
+})
+
+test('a moved board whose launcher hands off no link answers a waiting tab at once (#2146)', async () => {
+  // --no-open, a remote terminal, or an older launcher: no link is coming, so holding the tab would only delay the moved notice.
+  const board = await startDirectBoard({ movedGraceMs: 10_000 })
+  const page = { 'x-board-page': 'open-tab' }
+  try {
+    await board.call('/api/board', undefined, page)
+    assert.equal((await board.call('/api/close', { moved: true })).body.waiting, 1)
+    const askedAt = performance.now()
+    assert.deepEqual((await board.call('/api/board', undefined, page)).body, { moved: true })
+    assert.ok(performance.now() - askedAt < 2000, 'the tab is not held for the grace deadline')
   } finally { await board.close() }
 })
 
