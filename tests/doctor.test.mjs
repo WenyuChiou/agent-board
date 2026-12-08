@@ -888,3 +888,72 @@ test('--fix output holds no home path, token or session id', t => {
     assert.deepEqual(asideBytes(temp), [Buffer.from('old temporary bytes')])
   }
 })
+
+// Plain doctor output says each problem in words a person reads, and names the one command to run (#2133).
+const hoursAgo = hours => new Date(Date.now() - hours * 3_600_000)
+const agedLock = (f, hours) => {
+  writeFileSync(f.lock, Buffer.alloc(92))
+  utimesSync(f.lock, hoursAgo(hours), hoursAgo(hours))
+}
+const noInternals = text => {
+  assert.doesNotMatch(text, /\b[A-Z]{2,}(?:_[A-Z0-9]+)+\b/, 'a code name reached the plain output')
+  assert.doesNotMatch(text, /#\d{3,}/, 'an issue number reached the plain output')
+  assert.doesNotMatch(text, /\d\s?ms\b/, 'milliseconds reached the plain output')
+  assert.doesNotMatch(text, /\d{4}-\d\d-\d\dT\d\d:/, 'a timestamp reached the plain output')
+}
+
+test('plain doctor names an agent whose hooks file is missing, with its setup command (#2133)', t => {
+  const f = fixture(t, { timeout: 15_000 })
+  installAgent(f, 'cursor')
+  unlinkSync(join(f.home, '.cursor', 'hooks.json'))
+  const result = f.cli(['doctor'], bin)
+  assert.equal(result.status, 1, result.stderr)
+  noInternals(result.stdout)
+  assert.ok(result.stdout.trim().split(/\r?\n/).length <= 12)
+  assert.match(result.stdout, /cursor/)
+  assert.match(result.stdout, /Next: agent-board setup --agent cursor/)
+})
+
+test('plain doctor says how long ago a stuck lock was left and names doctor --fix (#2133)', t => {
+  const f = fixture(t)
+  agedLock(f, 3)
+  const result = f.cli(['doctor'], bin)
+  assert.equal(result.status, 1, result.stderr)
+  noInternals(result.stdout)
+  assert.match(result.stdout, /3 hours ago/)
+  assert.match(result.stdout, /Next: agent-board doctor --fix/)
+  assert.ok(result.stdout.split(/\r?\n/).filter(line => /^Shared lock/.test(line)).every(line => line.split(' — ').length === 3))
+})
+
+test('plain doctor says a stuck lock in Traditional Chinese, with its age and doctor --fix (#2133)', t => {
+  const f = fixture(t)
+  agedLock(f, 3)
+  const result = f.cli(['doctor', '--lang', 'zh-TW'], bin)
+  assert.equal(result.status, 1, result.stderr)
+  noInternals(result.stdout)
+  assert.match(result.stdout, /3 小時前/)
+  assert.match(result.stdout, /下一步：agent-board doctor --fix/)
+})
+
+test('plain doctor counts a recent hook error by agent without its code or timestamp (#2133)', t => {
+  const f = fixture(t)
+  const at = new Date(Date.now() - 20 * 60_000).toISOString()
+  writeFileSync(join(f.data, 'hook-errors.log'), `${at} codex REPORTER_FAILED MISSING_TURN\n`.repeat(5))
+  const result = f.cli(['doctor'], bin)
+  assert.equal(result.status, 1, result.stderr)
+  noInternals(result.stdout)
+  assert.match(result.stdout, /codex.*5 times.*20 minutes ago/)
+  assert.match(result.stdout, /Next: agent-board setup --agent codex/)
+})
+
+test('--json keeps its codes and fields beside the plain wording (#2133)', t => {
+  const f = fixture(t, { timeout: 15_000 })
+  agedLock(f, 3)
+  installAgent(f, 'cursor')
+  unlinkSync(join(f.home, '.cursor', 'hooks.json'))
+  const checks = readChecks(f.cli(['doctor', '--json'], bin), 1)
+  const lock = checks.find(check => check.code === 'LOCK_STUCK')
+  assert.ok(lock && lock.owner === 'unreadable' && lock.ageMs >= 3 * 3_600_000 && /ms/.test(lock.detail))
+  const setup = checks.find(check => check.code === 'SETUP_INCOMPLETE')
+  assert.ok(setup && setup.agent === 'cursor' && setup.lastHookRun === 'not checked yet (#1823)')
+})
