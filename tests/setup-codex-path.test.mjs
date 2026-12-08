@@ -191,6 +191,11 @@ test('with only a project\'s codex on PATH, setup starts none and names --codex-
   assert.deepEqual(s.started(), [])
   assert.match(accepted.stdout, /--codex-bin/, 'the step names --codex-bin')
   assert.match(accepted.stdout, /not used unless you name it with --codex-bin/, 'and says why')
+  // One short line with nothing to look up or fill in, not the missing-Codex line's lookup commands (#2310).
+  const said = accepted.stdout.split(/\r?\n/).filter(line => line.includes('--codex-bin'))
+  assert.equal(said.length, 1, accepted.stdout)
+  assert.ok(said[0].length < 160, said[0])
+  assert.doesNotMatch(said[0], /where\.exe|command -v/, said[0])
   assert.notEqual(readFileSync(s.script, 'utf8'), before, accepted.stderr)
 }))
 
