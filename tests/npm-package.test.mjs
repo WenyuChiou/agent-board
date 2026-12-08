@@ -1088,6 +1088,8 @@ test('an OpenCode folder under a data folder outside this home keeps the notice,
   const install = agedInstall(f, [{ agents: 'opencode', args: ['--opencode-dir', opencode] }], { root })
   const result = openOlder(f, install)
   assertNotice(install, result)
+  // The launcher prints this line only when it starts setup: a setup that exits before asking or writing still fails here.
+  assert.equal(result.stdout.includes('Checking update'), false, result.stdout)
   assert.equal(resolve(valueOf(argvOf(f, noticeCommands(result.stderr)[0]), '--opencode-dir') ?? ''), resolve(opencode), result.stderr)
 }))
 
