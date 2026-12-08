@@ -118,7 +118,7 @@ describe('life-cycle kit', { concurrency: true }, () => {
     const busy = new Error('EBUSY')
     assert.equal((await updateOf({ home, launch: async () => ({ ...passing }), cleanup: async () => busy })).cleanupError, busy)
     // The command line: `--mode update-0251` sets the exit code from the run mode, nothing else.
-    const source = readFileSync(new URL('./kit/check-caps.mjs', import.meta.url), 'utf8')
+    const source = readFileSync(new URL('./kit/check-caps.mjs', import.meta.url), 'utf8').replace(/\r\n/g, '\n')  // a CRLF checkout reads the same
     assert.ok(source.includes("argument('--mode') === 'update-0251') {\n  process.exitCode = await runUpdateMode({ out: "), '--mode update-0251 runs through runUpdateMode')
   })
 
