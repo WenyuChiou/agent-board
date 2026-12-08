@@ -1082,6 +1082,21 @@ ${preview.stderr}`)
   assert.equal(readFileSync(install.script, 'utf8'), install.text, 'a declined update writes nothing')
 }))
 
+// #2227: a host that updates only from this home keeps the notice when its folder lies under a data folder outside this home.
+test('an OpenCode folder under a data folder outside this home keeps the notice, and the launcher starts no setup', () => fixture(f => {
+  const root = join(f.box, 'outside data'), opencode = join(root, 'opencode folder')
+  const install = agedInstall(f, [{ agents: 'opencode', args: ['--opencode-dir', opencode] }], { root })
+  const result = openOlder(f, install)
+  assertNotice(install, result)
+  assert.equal(resolve(valueOf(argvOf(f, noticeCommands(result.stderr)[0]), '--opencode-dir') ?? ''), resolve(opencode), result.stderr)
+}))
+
+test('an OpenCode folder in this home updates without asking, whatever data folder outside this home holds it', () => fixture(f => {
+  const root = join(f.box, 'outside data')
+  const install = agedInstall(f, [{ agents: 'opencode' }], { root })
+  assertUpdated(install, openOlder(f, install))
+}))
+
 test('records made for two homes in one data folder keep the notice, and the launcher starts no setup', () => fixture(f => {
   const other = emptyFolder(join(f.box, 'another home'))
   const codex = join(f.box, 'codex folder'), opencode = join(f.home, 'opencode folder')
