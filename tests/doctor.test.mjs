@@ -1044,6 +1044,20 @@ test('plain doctor gives old hook files setup, a hook that lost nothing no step,
   assert.doesNotMatch(line, /(?:Codex|Cursor|Grok Build) could not report/)
 })
 
+test('plain doctor reads a failed receiver mailbox call as a message that may not have arrived and a failed host lookup as a failed report (#2391)', async () => {
+  const at = minutesAgo(20)
+  const log = [`${at} deepseek MAILBOX_FAILED`, `${at} opencode MAILBOX_FAILED`, `${at} opencode HOST_METADATA_FAILED`].join('\n')
+  const { text } = await plainDoctor({ 'hook-errors.log': `${log}\n` }, async () => ({ installed: true }))
+  noInternals(text)
+  const line = text.split('\n').find(one => one.startsWith('Hook errors'))
+  assert.ok(line, 'the two codes give a hook errors line instead of reading as OK')
+  assert.match(line, /DeepSeek may not have received a message once, last 20 minutes ago/)
+  assert.match(line, /OpenCode may not have received a message once, last 20 minutes ago/)
+  assert.match(line, /send again any message the board shows as not delivered: agent-board/)
+  assert.match(line, /OpenCode could not report to the board once, last 20 minutes ago/)
+  assert.match(line, /agent-board doctor --json/)
+})
+
 // The codes a hook can write to hook-errors.log have a place in doctor's table, so a new code cannot fall to the wrong step
 // unseen. The scan sees a code written as a literal directly after a log call's opening, every code prefix a writer
 // builds at run time, and a quoted name the reader would take. A code the reader does not take is not seen when it
@@ -1053,7 +1067,7 @@ test('plain doctor gives old hook files setup, a hook that lost nothing no step,
 test('every code a hook writer logs as a literal right after the log call or builds as a prefix has a kind in doctor\'s table, and every row is still written (#2133)', async () => {
   const [{ hookCodeKinds, hookCodePrefixes, readsHookCode }, { GROK_HOLD_CODES }] = await loadSources('../scripts/doctor.ts', '../hooks/hook-safety.ts')
   const notLogged = { HOOK_TIMEOUT: 'an error a hook throws inside itself and logs as REPORTER_TIMEOUT', GROK_SESSION_ID: 'an environment name' }
-  const unread = { MAILBOX_FAILED: 'a receiver mailbox write; the reader does not take it yet', HOST_METADATA_FAILED: 'a host lookup; the reader does not take it yet' }
+  const unread = {}
   const unreadPrefixes = {}
   const root = fileURLToPath(new URL('../', import.meta.url))
   // A writer logs through a helper or appends its own line to hook-errors.log.

@@ -30,7 +30,7 @@ const versionNumber = (version: string): number => version.split('.').reduce((su
 const json = (text: string): unknown => JSON.parse(text.replace(/^\uFEFF/, ''))
 const object = (value: unknown): Record<string, unknown> | undefined => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
 const toTime = (value: string): string | undefined => Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : undefined
-const hookLine = /^(\S+) ([a-z][a-z-]*) (?:[A-Za-z][\w-]* )??((?:HOOK_|REPORTER_|GROK_|PENDING_DROPPED_|INPUT_)[A-Z_]{1,32}|INCOMPLETE_INPUT|CLEANUP_FAILED|UNSUPPORTED_AGENT|BOARD_OLDER|ACK_CLAIM_UNSAVED)(?: ([A-Z][A-Z0-9_]{0,63}))?$/
+const hookLine = /^(\S+) ([a-z][a-z-]*) (?:[A-Za-z][\w-]* )??((?:HOOK_|REPORTER_|GROK_|PENDING_DROPPED_|INPUT_)[A-Z_]{1,32}|INCOMPLETE_INPUT|CLEANUP_FAILED|UNSUPPORTED_AGENT|BOARD_OLDER|ACK_CLAIM_UNSAVED|MAILBOX_FAILED|HOST_METADATA_FAILED)(?: ([A-Z][A-Z0-9_]{0,63}))?$/
 const hookWindowMs = 24 * 60 * 60 * 1000
 const reportSaveCodes = new Set(['LOCK_BUSY', 'LOCK_OWNERSHIP_LOST'])
 const progressName = '<board>/progress.md'
@@ -240,11 +240,15 @@ export const hookCodeKinds: Readonly<Record<string, HookKind>> = {
   // The report did not reach the board; the causes are many, and --json names each one.
   REPORTER_FAILED: 'report', REPORTER_TIMEOUT: 'report', REPORTER_INTERRUPTED: 'report', INPUT_TIMEOUT: 'report',
   INPUT_TOO_LARGE: 'report', INCOMPLETE_INPUT: 'report', HOOK_RECOVERY_NEEDED: 'report',
+  // OpenCode could not look its session up, so the turn was not reported.
+  HOST_METADATA_FAILED: 'report',
   // The hook files are older than the board, miss a part, or name an agent it does not know: setup writes them again.
   REPORTER_UPGRADE_REQUIRED: 'setup', HOOK_WORKER_UNAVAILABLE: 'setup', UNSUPPORTED_AGENT: 'setup',
   // Handing a message to the agent failed, so it may not have arrived; setup does not mend it.
   HOOK_CLAIM_INVALID: 'delivery', HOOK_WRITE_FAILED: 'delivery', HOOK_ACCEPT_FAILED: 'delivery', GROK_MAILBOX_FAILED: 'delivery',
   GROK_ACCEPT_FAILED: 'delivery', GROK_GONE_NOT_GIVEN_BACK: 'delivery', ACK_CLAIM_UNSAVED: 'delivery',
+  // A DeepSeek or OpenCode receiver's call to its mailbox failed, so an answer may not have arrived.
+  MAILBOX_FAILED: 'delivery',
   BOARD_OLDER: 'older',
   // The hook stopped without losing anything: a report kept to send later, an answer given back to the queue, a hold
   // that was another session's, or a temporary file it could not remove.
