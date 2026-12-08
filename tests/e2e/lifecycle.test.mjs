@@ -476,11 +476,7 @@ const waiting = new Set()
 // An entry holds for the shape and start it names (all when it names none); a part of a failure is known when an entry that holds matches it.
 const pending = {
   4: [{ todo: 'waits for #2143 (list latency and on-demand notes, PR #2202) and #2291 (200 KB list)', symptom: /first API bytes|first API ms|list line characters|full notes|item open|JSON ms/ }],
-  8: [{ shape: 'plugin', start: '0.25.1', todo: 'waits for #2359 (the plugin update text is over 6 lines and 400 characters)', symptom: /^upgrade (lines \d+ > 6|characters \d+ > 400)$/ }],
-  9: [
-    { shape: 'plugin', todo: 'waits for #2146 (plugin removal closes the owned window)', symptom: /^the owned page server is still running$/ },
-    { shape: 'setup', todo: 'waits for #2359 (remove prints more than 2 lines after its question)', symptom: /^remove lines \d+ > 2$/ },
-  ],
+  9: [{ shape: 'plugin', todo: 'waits for #2146 (plugin removal closes the owned window)', symptom: /^the owned page server is still running$/ }],
 }
 // The text a person read, JSON-escaped and cut to 800 characters, appended to a failure so the run shows it. The driver
 // takes it off again before it matches the symptom.
