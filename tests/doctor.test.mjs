@@ -960,14 +960,14 @@ test('--json keeps its codes and fields beside the plain wording (#2133)', t => 
 })
 
 // The plain line keeps every agent it found, says which kind of hook failure it was, and names a command that works (#2133).
-const plainDoctor = async (files, setup) => {
+const plainDoctor = async (files, setup, extra = {}) => {
   const [{ diagnose, doctorOutput }, { EN }] = await loadSources('../scripts/doctor.ts', '../hooks/strings-en.ts')
   const now = Date.now()
   const checks = await diagnose({
     home: '/synthetic', data: '/synthetic', progress: '/synthetic/progress.md', claude: '/synthetic/.claude', now,
     words: EN, owner: () => 'alive', connected: () => [], setup, trustMs: 10, trust: async () => 'unknown',
     fs: { read: file => files[basename(file)] ?? null, mtime: () => null, list: () => [] },
-    versions: { script: '0.26.0' }, server: async () => ({ state: 'absent' }),
+    versions: { script: '0.26.0' }, server: async () => ({ state: 'absent' }), ...extra,
   })
   return doctorOutput(checks, EN, false, now)
 }
@@ -1001,6 +1001,22 @@ test('plain doctor tells a message hand-over failure and an older board apart fr
   assert.match(text, /restart the board: agent-board --stop, then agent-board/)
   assert.match(text, /see what failed: agent-board doctor --json/)
   assert.doesNotMatch(text, /setup --agent codex/)
+})
+
+test('plain doctor reads a dropped queued report as a failed report, not a lost message (#2133)', async () => {
+  const at = minutesAgo(20)
+  const { text } = await plainDoctor({ 'hook-errors.log': [`${at} codex Stop PENDING_DROPPED_MARK_OUTSIDE_OUTPUT`, `${at} codex Stop PENDING_DROPPED_OVERDUE`].join('\n') + '\n' }, async () => ({ installed: true }))
+  noInternals(text)
+  assert.match(text, /Codex could not report to the board 2 times, last 20 minutes ago/)
+  assert.match(text, /Next: see what failed: agent-board doctor --json/)
+  assert.doesNotMatch(text, /may not have received a message/)
+})
+
+test('plain doctor tells an older open page to stop the running board before opening it again (#2133)', async () => {
+  const { text, status } = await plainDoctor({}, async () => ({ installed: true }), { server: async () => ({ state: 'running', version: '0.25.0' }) })
+  assert.equal(status, 1)
+  noInternals(text)
+  assert.match(text, /^Versions: the open page runs an older version — .* — Next: restart the board: agent-board --stop, then agent-board$/m)
 })
 
 test('plain doctor does not send a logged save failure to doctor --fix (#2133)', async () => {
