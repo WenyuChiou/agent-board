@@ -1942,24 +1942,30 @@ test('the moved-to route rejects invalid links, browser callers and LAN (#2146)'
   try {
     const localPage = { 'x-board-page': 'waiting' }
     await board.call('/api/board', undefined, localPage)
+    // A board that is not moving has no tab to hand a link to.
+    assert.equal((await board.call('/api/moved-to', { url: syntheticHandoff })).status, 409)
+    const lanMovedTo = address => fetch(new URL('/api/moved-to', address), {
+      method: 'POST',
+      headers: { 'x-board-token': address.searchParams.get('t'), 'content-type': 'application/json' },
+      body: JSON.stringify({ url: syntheticHandoff }),
+    })
+    const lan = await board.call('/api/lan', {})
     await t.test('the LAN listener rejects moved-to (#2146)', async t => {
-      const lan = await board.call('/api/lan', {})
       if (lan.status === 409) return t.skip('no private IPv4 listener available')
       assert.equal(lan.status, 200)
-      const address = new URL(lan.body.url)
-      const res = await fetch(new URL('/api/moved-to', address), {
-        method: 'POST',
-        headers: { 'x-board-token': address.searchParams.get('t'), 'content-type': 'application/json' },
-        body: JSON.stringify({ url: syntheticHandoff }),
-      })
-      assert.equal(res.status, 403)
+      assert.equal((await lanMovedTo(new URL(lan.body.url))).status, 403)
     })
-    await board.call('/api/close', { moved: true })
+    assert.equal((await board.call('/api/close', { moved: true })).body.waiting, 1)
+    // Moving closes the LAN listener: from there, nothing answers at all.
+    if (lan.status === 200) assert.equal(await lanMovedTo(new URL(lan.body.url)).then(res => res.status, () => 'closed'), 'closed')
     for (const url of ['http://localhost:12345/open/synthetic-next-page', `${syntheticHandoff}?other=1`, `${syntheticHandoff}\n`, 123]) {
       assert.equal((await board.call('/api/moved-to', { url })).status, 400)
     }
     assert.equal((await board.call('/api/moved-to', { url: syntheticHandoff }, { origin: board.origin })).status, 403)
     assert.equal((await board.call('/api/moved-to', { url: syntheticHandoff }, { 'x-board-token': 'wrong' })).status, 403)
+    // No refused link was kept: the board still takes one, and the waiting tab gets exactly that one.
+    assert.equal((await board.call('/api/moved-to', { url: syntheticHandoff })).status, 200)
+    assert.deepEqual((await board.call('/api/board', undefined, localPage)).body, { moved: true, next: syntheticHandoff })
   } finally { await board.close() }
 })
 
@@ -1977,6 +1983,42 @@ test('a handoff link carries no pair key, opens no window, and is dropped when n
     assert.equal(waited.status, 200)
     assert.equal(waited.body.isRedeemed, false)
     assert.equal((await fetch(url)).status, 403)
+  } finally { await board.close() }
+})
+
+test('a waiting tab gets a late link, and the old board ends at the same deadline (#2146)', async () => {
+  const graceMs = 800
+  const board = await startDirectBoard({ movedGraceMs: graceMs })
+  const page = id => ({ 'x-board-page': id })
+  try {
+    await board.call('/api/board', undefined, page('first'))
+    await board.call('/api/board', undefined, page('other'))
+    const closedAt = performance.now()
+    assert.equal((await board.call('/api/close', { moved: true })).body.waiting, 2)
+    const held = board.call('/api/board', undefined, page('first'))
+    // The new board starts slowly: its link comes well after the close, inside the deadline.
+    await new Promise(done => setTimeout(done, 300))
+    assert.equal((await board.call('/api/moved-to', { url: syntheticHandoff })).status, 200)
+    assert.deepEqual((await held).body, { moved: true, next: syntheticHandoff })
+    // The other tab never asks again. The link does not start a new wait: the old board ends at the deadline it took the link by.
+    await new Promise(done => setTimeout(done, Math.max(0, graceMs + 400 - (performance.now() - closedAt))))
+    assert.equal(await board.call('/api/board', undefined, page('probe')).then(() => 'answers', () => 'gone'), 'gone')
+  } finally { await board.close() }
+})
+
+test('while a handoff link waits, a command that asks opens no second window, and once the link is dropped it opens one (#2146)', async () => {
+  const board = await startDirectBoard({ openRedeemMs: 5000 })
+  try {
+    const handoff = await board.call('/api/open', { handoff: true })
+    const code = new URL(handoff.body.url).pathname.split('/').at(-1)
+    const asked = await board.call('/api/open', { asApp: true, skipIfLaunching: true })
+    assert.deepEqual(asked.body, { isOpen: true, hasTried: true, isRedeemed: false })
+    assert.equal(board.opened.length, 0, 'the tab waiting for the link is the window: no second one')
+    // The old board refused the link (the launcher's fallback): the link goes, and so does the launch it held.
+    assert.equal((await board.call('/api/open', { dropHandoff: code })).status, 200)
+    assert.equal((await fetch(handoff.body.url)).status, 403, 'a dropped link opens nothing')
+    assert.equal((await board.call('/api/open', { asApp: true, skipIfLaunching: true })).status, 200)
+    assert.equal(board.opened.length, 1, 'the window opened instead is not taken for a second one')
   } finally { await board.close() }
 })
 
