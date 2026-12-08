@@ -233,9 +233,28 @@ const plainAge = (s: Strings, ms: number): string => {
 // Setup refuses a retired agent by name; only remove still takes away what an earlier setup wrote for it.
 const setupStep = (agent: string): string => agent === 'unknown' ? 'agent-board setup' : retiredAgents.includes(agent) ? `agent-board remove --agent ${agent}` : `agent-board setup --agent ${agent}`
 const fixStep = 'agent-board doctor --fix'
-// A hook error about handing a message to the agent, not about its report: setup does not mend it. A dropped queued
-// entry (PENDING_DROPPED_*) is a report the board refused or found too old, so it stays a report failure.
-const deliveryCode = /^(?:ACK_CLAIM_UNSAVED|GROK_|HOOK_(?:CLAIM_INVALID|WRITE_FAILED|ACCEPT_FAILED)\b)/
+type HookKind = 'report' | 'setup' | 'delivery' | 'older' | 'quiet' | 'noBoard'
+// What each code a hook writes to hook-errors.log means for the person. A test holds every code a hook can log to this
+// table, so a new code gets its own place; a code that is still missing reads as a failed report.
+export const hookCodeKinds: Readonly<Record<string, HookKind>> = {
+  // The report did not reach the board; the causes are many, and --json names each one.
+  REPORTER_FAILED: 'report', REPORTER_TIMEOUT: 'report', REPORTER_INTERRUPTED: 'report', INPUT_TIMEOUT: 'report',
+  INPUT_TOO_LARGE: 'report', INCOMPLETE_INPUT: 'report', HOOK_RECOVERY_NEEDED: 'report',
+  // The hook files are older than the board, miss a part, or name an agent it does not know: setup writes them again.
+  REPORTER_UPGRADE_REQUIRED: 'setup', HOOK_WORKER_UNAVAILABLE: 'setup', UNSUPPORTED_AGENT: 'setup',
+  // Handing a message to the agent failed, so it may not have arrived; setup does not mend it.
+  HOOK_CLAIM_INVALID: 'delivery', HOOK_WRITE_FAILED: 'delivery', HOOK_ACCEPT_FAILED: 'delivery', GROK_MAILBOX_FAILED: 'delivery',
+  GROK_ACCEPT_FAILED: 'delivery', GROK_GONE_NOT_GIVEN_BACK: 'delivery', ACK_CLAIM_UNSAVED: 'delivery',
+  BOARD_OLDER: 'older',
+  // The hook stopped without losing anything: a report kept to send later, an answer given back to the queue, a hold
+  // that was another session's, or a temporary file it could not remove.
+  REPORTER_QUEUED: 'quiet', CLEANUP_FAILED: 'quiet', GROK_NOT_OWNER: 'quiet', GROK_OWNER_UNKNOWN: 'quiet', GROK_GONE_GIVEN_BACK: 'quiet',
+  GROK_HOLD_NO_BOARD: 'noBoard',
+}
+// A dropped queued entry (PENDING_DROPPED_*) is a report the board refused or found too old, so it is a failed report.
+const hookKind = (code: string): HookKind => code.startsWith('PENDING_DROPPED_') ? 'report' : hookCodeKinds[code.split(' ')[0] ?? ''] ?? 'report'
+// Whether the hook log reader takes a code at all.
+export const readsHookCode = (code: string): boolean => hookLine.test(`2026-01-01T00:00:00.000Z codex ${code}`)
 const agentName = (s: Strings, agent: string): string => (s.agentNames as Record<string, string>)[agent] ?? agent
 // An agent setup could not fully check stays on the line, saying what is unknown.
 const setupUnknown = (s: Strings, check: Check): string[] => typeof check.agent !== 'string' || check.status !== 'not-checked' || check.agent === 'claude' ? []
@@ -252,7 +271,7 @@ const plainProblems = (problems: Check[], s: Strings, now: number): Found => {
     if (broken !== undefined && !out.breaks.includes(broken)) out.breaks.push(broken)
   }
   // One line part per agent and kind for hook errors and failed saves, whatever their codes.
-  const byAgent = new Map<string, { kind: 'saves' | 'report' | 'delivery'; agent: string; count: number; lastAt: number; breaks?: string }>()
+  const byAgent = new Map<string, { kind: 'saves' | 'report' | 'delivery' | 'quiet' | 'noBoard'; agent: string; count: number; lastAt: number; breaks?: string }>()
   // A person reads the agent's own name; commands keep its id.
   const named = (agent: string): string => agentName(s, agent)
   for (const check of problems) {
@@ -272,9 +291,11 @@ const plainProblems = (problems: Check[], s: Strings, now: number): Found => {
     else if (code === 'STALE_ADDRESS') add(p.address, p.steps.reopen)
     // A launcher reuses a running board, so an older one has to be stopped first.
     else if (code === 'SERVER_OLDER') add(p.serverOlder, p.steps.restart)
-    else if (check.check === 'hooks' && code === 'BOARD_OLDER') add(p.boardOlder(named(agent)), p.steps.restart, p.deliveryBreaks)
+    else if (check.check === 'hooks' && hookKind(code) === 'older') add(p.boardOlder(named(agent)), p.steps.restart, p.deliveryBreaks)
+    else if (check.check === 'hooks' && hookKind(code) === 'setup') add(agent === 'unknown' ? p.unknownHook : p.setup(named(agent)), setupStep(agent))
     else if (check.check === 'hooks' || check.check === 'saves') {
-      const kind = check.check === 'saves' ? 'saves' : deliveryCode.test(code) ? 'delivery' : 'report'
+      const found = hookKind(code)
+      const kind = check.check === 'saves' ? 'saves' : found === 'older' || found === 'setup' ? 'report' : found
       const key = `${kind} ${agent}`
       const last = Date.parse(String(check.lastAt))
       const previous = byAgent.get(key)
@@ -286,6 +307,8 @@ const plainProblems = (problems: Check[], s: Strings, now: number): Found => {
     // A logged failed save is history: the lock it met may be gone, so there is nothing for doctor --fix to move.
     if (kind === 'saves') add(p.saves(named(agent), p.times(count), when), p.steps.nextSave, broken)
     else if (kind === 'delivery') add(p.delivery(named(agent), p.times(count), when), p.steps.resend, p.deliveryBreaks)
+    else if (kind === 'quiet') add(p.quiet(named(agent), p.times(count), when), p.steps.none, p.nothingLost)
+    else if (kind === 'noBoard') add(p.noBoard(named(agent), p.times(count), when), p.steps.reopen, p.deliveryBreaks)
     // Report failures have many causes and no one repair; --json names each one.
     else add(p.hooks(named(agent), p.times(count), when), p.steps.details, broken)
   }
