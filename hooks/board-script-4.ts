@@ -6317,7 +6317,7 @@ export const LINES = [
 "};",
 "var setupStep = (agent) => agent === \"unknown\" ? \"agent-board setup\" : retiredAgents.includes(agent) ? `agent-board remove --agent ${agent}` : `agent-board setup --agent ${agent}`;",
 "var fixStep = \"agent-board doctor --fix\";",
-"var deliveryCode = /^(?:ACK_CLAIM_UNSAVED|PENDING_DROPPED_|GROK_|HOOK_(?:CLAIM_INVALID|WRITE_FAILED|ACCEPT_FAILED)\\b)/;",
+"var deliveryCode = /^(?:ACK_CLAIM_UNSAVED|GROK_|HOOK_(?:CLAIM_INVALID|WRITE_FAILED|ACCEPT_FAILED)\\b)/;",
 "var agentName2 = (s, agent) => s.agentNames[agent] ?? agent;",
 "var setupUnknown = (s, check) => typeof check.agent !== \"string\" || check.status !== \"not-checked\" || check.agent === \"claude\" ? [] : [check.installed === null ? s.doctor.plain.notCheckedAgent(agentName2(s, check.agent)) : check.trust === \"unknown\" ? s.doctor.plain.approvalUnknown(agentName2(s, check.agent)) : agentName2(s, check.agent)];",
 "var plainProblems = (problems, s, now) => {",

@@ -233,8 +233,9 @@ const plainAge = (s: Strings, ms: number): string => {
 // Setup refuses a retired agent by name; only remove still takes away what an earlier setup wrote for it.
 const setupStep = (agent: string): string => agent === 'unknown' ? 'agent-board setup' : retiredAgents.includes(agent) ? `agent-board remove --agent ${agent}` : `agent-board setup --agent ${agent}`
 const fixStep = 'agent-board doctor --fix'
-// A hook error about handing a message to the agent, not about its report: setup does not mend it.
-const deliveryCode = /^(?:ACK_CLAIM_UNSAVED|PENDING_DROPPED_|GROK_|HOOK_(?:CLAIM_INVALID|WRITE_FAILED|ACCEPT_FAILED)\b)/
+// A hook error about handing a message to the agent, not about its report: setup does not mend it. A dropped queued
+// entry (PENDING_DROPPED_*) is a report the board refused or found too old, so it stays a report failure.
+const deliveryCode = /^(?:ACK_CLAIM_UNSAVED|GROK_|HOOK_(?:CLAIM_INVALID|WRITE_FAILED|ACCEPT_FAILED)\b)/
 const agentName = (s: Strings, agent: string): string => (s.agentNames as Record<string, string>)[agent] ?? agent
 // An agent setup could not fully check stays on the line, saying what is unknown.
 const setupUnknown = (s: Strings, check: Check): string[] => typeof check.agent !== 'string' || check.status !== 'not-checked' || check.agent === 'claude' ? []
