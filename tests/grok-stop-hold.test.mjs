@@ -309,7 +309,8 @@ test('grok hold asks the board for nothing but its looks at the mailbox, so a cl
 test('grok hold goes on through a board that is gone for two polls and takes the answer queued meanwhile', () => fixture(async f => {
   f.writeWaitingBlock()
   const first = await f.startBoard()
-  const poll = 700
+  // Long enough to start the next board between two polls, short enough for the file's CI time budget (#2402).
+  const poll = 450
   const hold = f.run('StopHold', {}, 14000, { AGENT_BOARD_GROK_HOLD_POLL_MS: String(poll), ...readLog(f) })
   await holding(first)
   // The board stops right after a look: no server, no lock, and the answer queued next goes where the real board keeps its store,
@@ -370,7 +371,8 @@ test('grok Stop that finds the question waiting and no board holds nothing and s
 test('grok hold ends after three polls in a row that cannot read the board lock', () => fixture(async f => {
   f.writeWaitingBlock()
   const board = await f.startBoard()
-  const hold = f.run('StopHold', {}, 12000, { AGENT_BOARD_GROK_HOLD_POLL_MS: '600', ...readLog(f) })
+  // The fixture's 250 ms poll: the test changes nothing between polls, so it needs no longer one (#2402).
+  const hold = f.run('StopHold', {}, 12000, readLog(f))
   const ended = hold.then(res => ({ res, at: Date.now() }))
   await holding(board)
   // The lock goes during the board's handling of a look, so the next polls are the first to find it missing.
@@ -418,7 +420,8 @@ test('grok hold ends within two polls once the board lock names a process that h
 test('grok hold counts a lock, a row and a list that fail in three polls in a row as one run of misses', () => fixture(async f => {
   f.writeWaitingBlock()
   const board = await f.startBoard()
-  const hold = f.run('StopHold', {}, 12000, { AGENT_BOARD_GROK_HOLD_POLL_MS: '700', ...readLog(f) })
+  // 450 ms between polls: time to put each file right before the next poll, and within the file's CI time budget (#2402).
+  const hold = f.run('StopHold', {}, 12000, { AGENT_BOARD_GROK_HOLD_POLL_MS: '450', ...readLog(f) })
   const ended = hold.then(res => ({ res, at: Date.now() }))
   await holding(board)
   const lock = join(f.directory, 'server.lock'), list = join(f.env.GROK_HOME, 'active_sessions.json')
@@ -455,7 +458,8 @@ test('grok hold counts a lock, a row and a list that fail in three polls in a ro
 test('grok hold starts counting again after a poll that read everything', () => fixture(async f => {
   f.writeWaitingBlock()
   const board = await f.startBoard()
-  const hold = f.run('StopHold', {}, 14000, { AGENT_BOARD_GROK_HOLD_POLL_MS: '700', ...readLog(f) })
+  // 450 ms between polls: time to put the lock back or take it away before the next poll, and within the file's CI time budget (#2402).
+  const hold = f.run('StopHold', {}, 14000, { AGENT_BOARD_GROK_HOLD_POLL_MS: '450', ...readLog(f) })
   await holding(board)
   const lock = join(f.directory, 'server.lock')
   // Two polls with no lock, one with it back, two more with none, and one with it back again: four misses in all, but never three

@@ -25,8 +25,9 @@ test('grok claim lost to a board restart reads Unsure', () => fixture(async f =>
   assert.deepEqual(restarted, ['uncertain', 'BOARD_RESTARTED'])
   assert.equal(board.one('m-restart').status, 'accepted')
   assert.equal(accepts, 1, 'the acceptance is made once')
-  // Never handed out again.
-  const again = await f.run('StopHold', { lastAssistantMessage: 'No question here.' })
+  // Never handed out again. The row still waits, so this Stop holds until 1.3 s before its deadline: 3.5 s, not the default
+  // 6 s, leaves it its first take and a few polls (#2402), and the store's own take below checks the same without a hook.
+  const again = await f.run('StopHold', { lastAssistantMessage: 'No question here.' }, 3500)
   assert.equal(again.stdout, '')
   assert.equal(accepts, 1)
   assert.equal(tsMod.takeMailboxMessage(board.store, 'grok', session, 'CLI', Date.now() + 1000, 43_200_000, '222222', 'b1b2c3d4e5f6').message, null)
@@ -386,7 +387,8 @@ test('grok hold whose shell started late ends before Grok stops it', () => fixtu
 test('grok hold ends after three polls in a row that cannot read its row', () => fixture(async f => {
   f.writeWaitingBlock()
   const board = await f.startBoard()
-  const hold = f.run('StopHold', {}, 12000, { AGENT_BOARD_GROK_HOLD_POLL_MS: '700', ...readLog(f) })
+  // The fixture's 250 ms poll: the test changes nothing between polls, so it needs no longer one (#2402).
+  const hold = f.run('StopHold', {}, 12000, readLog(f))
   const ended = hold.then(res => ({ res, at: Date.now() }))
   await holding(board)
   // progress.md cannot be read from the board's next look on (a folder stands where it was): the next polls each miss.
