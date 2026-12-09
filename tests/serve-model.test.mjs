@@ -358,13 +358,15 @@ test('a row that moved to another open shelf waits for that shelf\'s new rows in
   const world = makeWorld()
   try {
     const stamp = new Date(world.now - 5 * 60_000).toISOString()
-    const block = (session, state, mark) => `<!-- auto session=${session} agent=codex state=${state} updated=${stamp} -->
-### Synthetic ${session} title
-- [${mark}] Step of ${session}
+    // Titles and steps carry plain words: the page draws a hex-looking word such as a session id as …, so a title holding
+    // one is never on screen.
+    const block = (session, label, state, mark) => `<!-- auto session=${session} agent=codex state=${state} updated=${stamp} -->
+### Synthetic ${label} title
+- [${mark}] Step of ${label}
 <!-- /auto session=${session} -->
 `
     const md = isDone => `## Synthetic project
-${block('aa001111', isDone ? 'done' : 'ended', isDone ? 'x' : ' ')}${block('bb002222', 'ended', ' ')}### Synthetic done title
+${block('aa001111', 'moving', isDone ? 'done' : 'ended', isDone ? 'x' : ' ')}${block('bb002222', 'staying', 'ended', ' ')}### Synthetic done title
 - [x] Done-marker
 `
     writeFileSync(world.path, md(false))
@@ -376,17 +378,18 @@ ${block('aa001111', isDone ? 'done' : 'ended', isDone ? 'x' : ' ')}${block('bb00
     await page.flush()
     toggle('done').click()
     await page.flush()
-    assert.ok(page.visible().includes('Synthetic aa001111 title') && page.visible().includes('Synthetic done title'), 'both open shelves show their rows')
+    assert.ok(page.visible().includes('Synthetic moving title') && page.visible().includes('Synthetic done title'), 'both open shelves show their rows')
     writeFileSync(world.path, md(true))
     const next = (await server.get('/api/board', { first: true })).json().model
     assert.notEqual(next.shelves.done, first.shelves.done, 'the done rows changed')
     state.hold = true
     await page.redraw(next)
-    assert.ok(page.visible().includes('Synthetic bb002222 title'), 'the stopped shelf keeps the row that stayed')
-    assert.ok(!page.visible().includes('Synthetic aa001111 title'), 'the moved row is not drawn from its old copy')
-    await state.release()
+    assert.ok(page.visible().includes('Synthetic staying title'), 'the stopped shelf keeps the row that stayed')
+    assert.ok(!page.visible().includes('Synthetic moving title'), 'the moved row is not drawn from its old copy')
+    assert.ok(state.held.length > 0, 'the shelves asked for their new rows')
+    for (const release of state.held.splice(0)) await release()
     await page.flush()
-    assert.ok(page.visible().includes('Synthetic aa001111 title'), 'it shows once the done shelf has its new rows')
+    assert.ok(page.visible().includes('Synthetic moving title'), 'it shows once the done shelf has its new rows')
   } finally { await world.close() }
 })
 
