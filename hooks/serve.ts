@@ -2992,13 +2992,23 @@ const PAGE_SCRIPT = String.raw`
   var contextsDrawn = 0;
   var searchLoad = null;
   var shelfLoads = Object.create(null);
+  // The rows each shelf last loaded. A shelf whose rows changed on a tick keeps drawing them until its new rows
+  // come, so an open shelf does not empty, close the side panel on its row and drop the keyboard focus (#2291).
+  var shelfLast = Object.create(null);
   function shelfRevision(name) { return pg.model && pg.model.shelves && pg.model.shelves[name]; }
   function shelfLoad(name) {
     var revision = shelfRevision(name);
     var load = shelfLoads[name];
     return revision && load && load.revision === revision ? load : null;
   }
-  function shelfReady(name) { var load = shelfLoad(name); return !shelfRevision(name) || !!(load && load.items); }
+  function shelfItems(name) { var load = shelfLoad(name); return load && load.items || shelfLast[name] || null; }
+  function shelfReady(name) { return !shelfRevision(name) || !!shelfItems(name); }
+  // A row that came after the rows its shelf still draws waits, hidden, for the shelf's new rows.
+  function shelfWaits(one) {
+    var load = shelfLoad(one.list);
+    if (!shelfRevision(one.list) || !shelfLast[one.list] || load && load.items) return false;
+    return !pg.sources[one.ref.sourceKey || one.ref.key] && !pg.sources[one.ref.key.replace(/^stuck:/, '')];
+  }
   function loadShelf(name, retry) {
     var revision = shelfRevision(name);
     var prior = shelfLoad(name);
@@ -3015,6 +3025,7 @@ const PAGE_SCRIPT = String.raw`
       if (!data.ok || !Array.isArray(data.items)) { failed(); return; }
       if (data.revision !== revision) { failed(); refresh(true); return; }
       load.items = data.items;
+      shelfLast[name] = data.items;
       drawForSearch();
     }, failed);
   }
@@ -3023,9 +3034,10 @@ const PAGE_SCRIPT = String.raw`
     Object.keys(pg.model && pg.model.shelves || {}).forEach(function (name) { loadShelf(name, retry); });
   }
   function shelfStatus(name) {
-    if (shelfReady(name)) return null;
     var load = shelfLoad(name);
+    // A failed load says so above the rows the shelf still draws, with a press that asks again.
     if (load && load.failed) return button(w('pressFailed'), function () { loadShelf(name, true); drawForSearch(); }, 'link', false, true);
+    if (shelfReady(name)) return null;
     var status = el('p', 't-quiet', w('pgShelfLoading'));
     status.setAttribute('role', 'status');
     return status;
@@ -4632,7 +4644,7 @@ const PAGE_SCRIPT = String.raw`
     var allProjects = Object.create(null);
     var tokens = queryTokens();
     pg.lis.forEach(function (one) {
-      one.show = matches(one.id, one.project, one.iface, one.hay, shelfReady(one.list) ? tokens : []);
+      one.show = !shelfWaits(one) && matches(one.id, one.project, one.iface, one.hay, shelfReady(one.list) ? tokens : []);
       if (one.show) {
         // cards: the number that waits for the person leaves out an answer already sent; shown counts every card on the sheet
         if (one.list === 'cards') count.shown += 1;
@@ -5283,7 +5295,7 @@ const PAGE_SCRIPT = String.raw`
       listGroup(list, rows, name, function (ref) { return buildRow(ref, section, !byProject); }, options);
       add(body, heading, list, options.more);
     });
-    add(box, head, add(fold, add(body, shelfReady(name) ? extra : null)));
+    add(box, head, add(fold, add(body, extra)));
     return box;
   }
   function doneExtra() {
@@ -5617,7 +5629,11 @@ const PAGE_SCRIPT = String.raw`
     Object.keys(model.shelves || {}).forEach(function (name) {
       var load = shelfLoad(name);
       if (load && load.items) load.items.forEach(function (item) { pg.sources[item.key] = item; });
-      else if (opened['shelf:' + name]) loadShelf(name, false);
+      else {
+        // The rows it last loaded fill in only what this answer left out: a row that moved off the shelf keeps its new copy.
+        if (shelfLast[name]) shelfLast[name].forEach(function (item) { if (!pg.sources[item.key]) pg.sources[item.key] = item; });
+        if (opened['shelf:' + name]) loadShelf(name, false);
+      }
     });
     searchShelves(false);
     showSearchFailed(searchFailed);
