@@ -4645,17 +4645,13 @@ const PAGE_SCRIPT = String.raw`
   // lines and headings follow what is left, so every number on the page agrees with what is shown.
   function layout() {
     var count = { cards: 0, shown: 0, older: 0, waitingOthers: 0, working: 0, others: 0, stopped: 0, done: 0 };
-    var waiting = Object.create(null);
     var olderAnswered = 0;
     var projects = [];
     var byProject = Object.create(null);
     var allProjects = Object.create(null);
     var tokens = queryTokens();
     pg.lis.forEach(function (one) {
-      var waits = shelfWaits(one);
-      // A shelf whose every row waits stays on the board, open, with its failed press if its load fails.
-      if (waits) waiting[one.list] = true;
-      one.show = !waits && matches(one.id, one.project, one.iface, one.hay, shelfReady(one.list) ? tokens : []);
+      one.show = !shelfWaits(one) && matches(one.id, one.project, one.iface, one.hay, shelfReady(one.list) ? tokens : []);
       if (one.show) {
         // cards: the number that waits for the person leaves out an answer already sent; shown counts every card on the sheet
         if (one.list === 'cards') count.shown += 1;
@@ -4719,12 +4715,12 @@ const PAGE_SCRIPT = String.raw`
       var waitingOlder = count.older - olderAnswered;
       setText(pg.nodes.olderToggle, !olderAnswered ? w('groupOlderCount', waitingOlder) : waitingOlder ? plural('pgOlder', count.older - olderAnswered) : plural('pgOlderAnswered', olderAnswered));
     }
-    reveal(pg.nodes.olderBlock, count.older > 0 || waiting.older === true);
+    reveal(pg.nodes.olderBlock, count.older > 0);
     if (pg.nodes.waitingOthersToggle) setText(pg.nodes.waitingOthersToggle, w('groupWaitOthersCount', count.waitingOthers));
-    reveal(pg.nodes.waitingOthersBlock, count.waitingOthers > 0 || waiting.waitingOthers === true);
+    reveal(pg.nodes.waitingOthersBlock, count.waitingOthers > 0);
     Object.keys(pg.nodes.counts).forEach(function (name) { setText(pg.nodes.counts[name], name === 'done' ? w('pgDoneWeek', count.done) : count[name]); });
     pg.sections.forEach(function (section) {
-      reveal(section.block, count[section.list] > 0 || waiting[section.list] === true || section.list === 'working' && !isFiltered);
+      reveal(section.block, count[section.list] > 0 || section.list === 'working' && !isFiltered);
     });
     drawSide(Object.assign({}, count, { cards: needsCount }), projects, allProjects);
     drawFilterBar(tokens);
