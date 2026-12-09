@@ -3618,10 +3618,12 @@ const stopRemovedPage = async (): Promise<void> => {
 
 // The remove hands the stop to a child of its own, so the stop's checks never hold the remove's reply past the plugin's
 // limit (#2146). The child gets this script on its input: the board script is gone, and the plugin's staged copy goes when
-// this worker ends. A child that cannot start, or that did not take the script in time, stops nothing, as before.
+// this worker ends. A child that cannot start, or that did not take the script in time, stops nothing, as before. The child
+// runs in the temp folder, not beside progress.md: on Windows a process holds its working folder, and the person may
+// delete the project folder right after the remove.
 const handOffStop = async (code: string, progress: string): Promise<void> => {
   try {
-    const child = startHelper(process.execPath, ['--input-type=module', '-', '--progress-file', progress, '--stop-removed-page'], { cwd: dirname(progress), detached: true, stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true })
+    const child = startHelper(process.execPath, ['--input-type=module', '-', '--progress-file', progress, '--stop-removed-page'], { cwd: tmpdir(), detached: true, stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true })
     child.on('error', () => undefined)
     const input = child.stdin
     if (input !== null) {
@@ -4422,8 +4424,9 @@ const run = async (): Promise<void> => {
     const boardFile = progressFile === undefined ? '' : join(dirname(progressFile), 'agent-board.mjs')
     const hadBoard = boardFile !== '' && existsSync(boardFile)
     const done = await legacyConnect(asked, bundle)
-    // A remove that took the board script stops the page it served, as setup --remove does (#2146).
-    if (hadBoard && progressFile !== undefined && isGone(boardFile)) await handOffStop(source, progressFile)
+    // A remove that took the board script stops the page it served, as setup --remove does (#2146). With no address record
+    // for this board no page ran, so no child starts.
+    if (hadBoard && progressFile !== undefined && isGone(boardFile) && existsSync(join(runtimeAddressFolder(), addressFileName(board(progressFile))))) await handOffStop(source, progressFile)
     process.stdout.write(`${JSON.stringify(done)}\n`)
     return
   }
