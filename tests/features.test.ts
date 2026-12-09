@@ -157,7 +157,7 @@ test('Older keeps all questions for the page fold', () => {
   }
   const page = servePage(STRINGS.en, 'n')
   expect(page).toContain("cardShelf(view.needs.older, 'older', true)")
-  expect(page).toContain("{ sec: 'needs', isOpen: isOpen }")
+  expect(page).toContain("{ sec: 'needs', isOpen: function () { return isOpen() && shelfReady(name); } }")
 })
 
 test('the chat text tells the question of a stopped session once, under its row, and counts it in the stopped-sessions line', () => {

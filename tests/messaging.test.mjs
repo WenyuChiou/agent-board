@@ -2350,7 +2350,8 @@ const start = async (dir, fault = '', args = ['--messages-dir', join(dir, 'messa
   }
   const call = async (path, body, headers = {}) => {
     let response
-    try { response = await fetch(new URL(path, url), { method: body === undefined ? 'GET' : 'POST', headers: { 'x-board-token': url.searchParams.get('t'), 'content-type': 'application/json', ...headers }, body: body === undefined ? undefined : JSON.stringify(body) }) }
+    const requestPath = body === undefined && path === '/api/board' ? '/api/board?shelves=all' : path
+    try { response = await fetch(new URL(requestPath, url), { method: body === undefined ? 'GET' : 'POST', headers: { 'x-board-token': url.searchParams.get('t'), 'content-type': 'application/json', ...headers }, body: body === undefined ? undefined : JSON.stringify(body) }) }
     catch (error) { throw new Error(`${error.message}${error.cause?.code ? ' (' + error.cause.code + ')' : ''} on ${path}; ${await childReport()}`, { cause: error }) }
     return { status: response.status, body: await response.json() }
   }
@@ -11023,7 +11024,8 @@ const shapeStart = async () => {
   const call = async (path, body) => {
     // A long synchronous test can leave Undici's idle socket timer behind the server's.
     const headers = { 'x-board-token': url.searchParams.get('t'), 'content-type': 'application/json', connection: 'close' }
-    const response = await fetch(new URL(path, url), { method: body === undefined ? 'GET' : 'POST', headers, body: body === undefined ? undefined : JSON.stringify(body) })
+    const requestPath = body === undefined && path === '/api/board' ? '/api/board?shelves=all' : path
+    const response = await fetch(new URL(requestPath, url), { method: body === undefined ? 'GET' : 'POST', headers, body: body === undefined ? undefined : JSON.stringify(body) })
     return { status: response.status, body: await response.json() }
   }
   shapeServer = { dir, messages, call, stoppedPromise }

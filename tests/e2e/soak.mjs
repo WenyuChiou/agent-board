@@ -644,7 +644,7 @@ const soak = async ({ minutes, out }) => {
       }
       // One look at the board gives every stopped card's key and fingerprint; none of them changes meanwhile.
       let look = { status: 0, json: {} }
-      for (let attempt = 1; attempt <= 3 && isRunning() && look.json.model === undefined; attempt += 1) look = await call('/api/board')
+      for (let attempt = 1; attempt <= 3 && isRunning() && look.json.model === undefined; attempt += 1) look = await call('/api/board?shelves=all')
       const rows = look.json.model === undefined ? [] : [...look.json.model.groups.flatMap(group => group.rows), ...look.json.model.stopped, ...look.json.model.idle]
       for (const [at, number] of ended.entries()) {
         if (!isRunning()) break

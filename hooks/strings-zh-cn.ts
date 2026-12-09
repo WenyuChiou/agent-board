@@ -1318,6 +1318,7 @@ export const ZH_CN: Strings = {
   pgSearchEmpty: (q: string): string => `找不到“${q}”`,
   pgSearchNotesFailed: '部分备注没能搜索，点此重试。',
   pgNotesLoading: '正在载入完整备注…',
+  pgShelfLoading: '正在加载…',
   matrixUsage: '用法：node scripts/matrix-runner.mjs [--shapes S,P] [--surfaces id1,id2] [--cli id=cmd] [--lang en|zh-TW|zh-CN] [--version ver] [--timeout-ms ms] [--json]',
   matrixColDate: '日期',
   matrixColVersion: '版本',

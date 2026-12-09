@@ -1326,6 +1326,7 @@ export const EN: Strings = {
   pgSearchEmpty: (q: string): string => `Nothing matches "${q}"`,
   pgSearchNotesFailed: 'Some notes could not be searched. Press to try again.',
   pgNotesLoading: 'Loading full notes…',
+  pgShelfLoading: 'Loading…',
   matrixUsage: 'Usage: node scripts/matrix-runner.mjs [--shapes S,P] [--surfaces id1,id2] [--cli id=cmd] [--lang en|zh-TW|zh-CN] [--version ver] [--timeout-ms ms] [--json]',
   matrixColDate: 'Date',
   matrixColVersion: 'Version',
