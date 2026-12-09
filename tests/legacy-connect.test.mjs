@@ -2357,3 +2357,40 @@ Synthetic answer` })
   assert.ok(!(existsSync(f.progress) ? readFileSync(f.progress, 'utf8') : '').includes('<!-- auto '), 'no block in the board')
   assert.equal(existsSync(join(f.home, '.agent-board', 'sessions')), false, 'no session record')
 }))
+
+// The Claude Code plugin's removal is /progress connect remove. When it takes the board script away, the page that script
+// served stops with it, as agent-board remove stops it, so no window is left on a board that is gone (#2146).
+test('a connector remove that takes the board script also stops the page that board served (#2146)', () => fixture(async f => {
+  const env = { ...process.env, HOME: f.home, USERPROFILE: f.home, HERMES_HOME: join(f.home, '.hermes') }
+  delete env.XDG_RUNTIME_DIR
+  const run = value => {
+    const result = f.command(value, { env })
+    assert.equal(result.status, 0, result.stderr + result.stdout)
+    return JSON.parse(result.stdout)
+  }
+  mkdirSync(dirname(f.progress), { recursive: true })
+  writeFileSync(f.progress, '## Synthetic project\n### Synthetic task\n- [ ] Synthetic step\n')
+  run(f.request('connect'))
+  const board = join(dirname(f.progress), 'agent-board.mjs')
+  assert.ok(existsSync(board), 'connect wrote the board script')
+  const started = spawnSync(process.execPath, [board, '--progress-file', f.progress, '--serve', '--no-open'], { cwd: f.home, env, encoding: 'utf8', windowsHide: true, timeout: 20000 })
+  assert.equal(started.status, 0, started.stderr + started.stdout)
+  const folder = join(f.home, '.cache', 'agent-board')
+  const records = readdirSync(folder).filter(name => /^agent-board-[0-9a-f]{16}\.json$/.test(name))
+  assert.equal(records.length, 1, `one page record: ${records}`)
+  const record = join(folder, records[0])
+  const { pid } = JSON.parse(readFileSync(record, 'utf8'))
+  assert.ok(Number.isInteger(pid) && pid > 0, `the record names the page's process: ${pid}`)
+  const isAlive = () => { try { process.kill(pid, 0); return true } catch { return false } }
+  try {
+    assert.ok(isAlive(), 'the page runs before the removal')
+    const progress = readFileSync(f.progress, 'utf8')
+    run(f.request('remove'))
+    assert.ok(!existsSync(board), 'remove took the board script')
+    assert.equal(readFileSync(f.progress, 'utf8'), progress, 'progress.md stays as it was')
+    assert.ok(!isAlive(), 'the page it served has stopped')
+    assert.ok(!existsSync(record), 'and its address record is gone')
+  } finally {
+    if (isAlive()) try { process.kill(pid) } catch {}
+  }
+}))
