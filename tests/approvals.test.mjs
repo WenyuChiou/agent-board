@@ -209,8 +209,9 @@ const waitOn = async (board, page) => {
 }
 
 // These two run with a shorter watching window (the tests' `pageMs`, like `drawMs`) than the board's APPROVAL_PAGE_MS of
-// 8 s, and a hold longer than it, so the same order of events takes seconds instead of a test of 10 s or more.
-const PAGE_MS = 1500
+// 8 s, and a hold longer than it, so the same order of events takes seconds instead of a test of 10 s or more. 800 ms keeps
+// each test within the file's CI time budget (#2402); each waits a second past it, and starts no hook inside it.
+const PAGE_MS = 800
 
 test('a page in sight whose board request is waiting still counts as watching past its watching window (#359)', { timeout: 60_000 }, async () => {
   const board = await startBoard({ drawMs: 5_000, pressMs: 30_000, pageMs: PAGE_MS, holdMs: 30_000, isWatched: true })
@@ -311,23 +312,28 @@ test('the hook reads <XDG_RUNTIME_DIR>\\agent-board on Windows only when its ACL
       USERPROFILE: home,
     }
     assert.equal(hook.addressFile({ ...base, XDG_RUNTIME_DIR: own }, 'win32')?.folder, runtimeFolder)
-    const allowed = await runHook({ env: { ...base, XDG_RUNTIME_DIR: own } }, request('npm run synthetic-win-runtime')).done
-    assert.deepEqual(allowed.decision, ALLOW)
-    assert.equal(stand.seen.length, 1)
 
     // Linked runtime folder must not be trusted.
     symlinkSync(own, link, 'junction')
     assert.equal(hook.addressFile({ ...base, XDG_RUNTIME_DIR: link }, 'win32'), null)
-    const fromLink = await runHook({ env: { ...base, XDG_RUNTIME_DIR: link } }, request('npm run synthetic-win-link')).done
-    assert.equal(fromLink.decision, null)
 
     // Unprotected runtime folder (e.g. inherited %TEMP% ACLs) must not be trusted.
     const openFolder = join(shared, 'agent-board')
     mkdirSync(openFolder, { recursive: true })
     writeFileSync(join(openFolder, receiverFileName(receiverKey(progress))), payload)
     assert.equal(hook.addressFile({ ...base, XDG_RUNTIME_DIR: shared }, 'win32'), null)
-    const fromShared = await runHook({ env: { ...base, XDG_RUNTIME_DIR: shared } }, request('npm run synthetic-win-shared')).done
+
+    // These three leave the address file as it is, so they run side by side, within the file's CI time budget (#2402).
+    const [allowed, fromLink, fromShared] = await Promise.all([
+      runHook({ env: { ...base, XDG_RUNTIME_DIR: own } }, request('npm run synthetic-win-runtime')).done,
+      runHook({ env: { ...base, XDG_RUNTIME_DIR: link } }, request('npm run synthetic-win-link')).done,
+      runHook({ env: { ...base, XDG_RUNTIME_DIR: shared } }, request('npm run synthetic-win-shared')).done,
+    ])
+    assert.deepEqual(allowed.decision, ALLOW)
+    assert.equal(fromLink.decision, null)
     assert.equal(fromShared.decision, null)
+    assert.equal(stand.seen.length, 1)
+    assert.match(stand.bodies[0], /synthetic-win-runtime/, 'only the private runtime folder reached the board')
 
     // A second hard link or extra read grant on the address file inside a private folder must not be trusted.
     const linkedCopy = join(runtimeFolder, 'hardlink-copy.json')
@@ -865,16 +871,18 @@ test('a late poll from a retired page that the server has forgotten never displa
 
 test('a page paired a moment ago cannot press until the grace window has passed', async () => {
   assert.equal(APPROVAL_GRACE_MS, 10_000)
-  const board = await startBoard({ graceMs: 3_000 })
+  // 2 s of grace: the early press comes within a second of pairing even on a slow runner, and a shorter wait keeps the
+  // file within its CI time budget (#2402).
+  const board = await startBoard({ graceMs: 2_000 })
   const page = await openPage(board)
   const paired = Date.now()
   const waiting = runHook(board, request('npm run synthetic-grace'))
   const card = await page.show('npm run synthetic-grace')
   const early = await page.press(card, 'allow', { confirmed: true })
   assert.equal(early.status, 425)
-  assert.match(early.body.note, /^This page has just opened: press again in [123] seconds\.$/)
+  assert.match(early.body.note, /^This page has just opened: press again in [12] seconds\.$/)
   assert.equal(waiting.isRunning(), true)
-  await pause(Math.max(0, paired + 3_200 - Date.now()))
+  await pause(Math.max(0, paired + 2_200 - Date.now()))
   assert.equal((await page.press(card, 'allow', { confirmed: true })).status, 200)
   assert.equal((await waiting.done).decision.hookSpecificOutput.decision.behavior, 'allow')
 })
@@ -973,11 +981,14 @@ test('a request the page never draws, or never presses, falls back to the host p
   assert.equal(APPROVAL_DRAW_MS, 5_000)
   const board = await startBoard({ drawMs: 800, pressMs: 2_500 })
   const page = await openPage(board)
-  const undrawn = await runHook(board, request('npm run synthetic-undrawn')).done
-  assert.equal(undrawn.decision, null)
-  assert.ok(undrawn.ms < 2_500, `fell back in ${undrawn.ms} ms`)
+  // The page draws only the request it names, so the undrawn one waits beside the unpressed one, within the file's CI
+  // time budget (#2402).
+  const undrawnAsk = runHook(board, request('npm run synthetic-undrawn'))
   const waiting = runHook(board, request('npm run synthetic-unpressed'))
   const card = await page.show('npm run synthetic-unpressed')
+  const undrawn = await undrawnAsk.done
+  assert.equal(undrawn.decision, null)
+  assert.ok(undrawn.ms < 2_500, `fell back in ${undrawn.ms} ms`)
   const unpressed = await waiting.done
   assert.equal(unpressed.decision, null)
   assert.ok(unpressed.ms >= 2_000, `waited ${unpressed.ms} ms`)
@@ -1361,18 +1372,21 @@ test('an address file naming a process that does not listen on its port gets no 
 })
 
 test('a listener that is not the board script never sees the command', async () => {
-  const place = homeFor()
-  const own = join(place.root, 'run')
-  const runtime = isWindows ? privateRuntimeFolder(join(own, 'agent-board')) : own
-  if (!isWindows) mkdirSync(own, { mode: 0o700 })
   const layouts = [
     // Run 2: the plain folder. Then the right name in a folder no board is installed in, and run 3b: the private runtime folder.
-    { script: join(place.root, 'elsewhere', 'stand-in-board.mjs'), file: place.file, env: place.env },
-    { script: join(place.root, 'elsewhere', 'agent-board.mjs'), file: place.file, env: place.env },
-    { script: join(place.root, 'elsewhere', 'stand-in-run.mjs'), file: join(runtime, receiverFileName(receiverKey(place.progress))), env: { ...place.env, XDG_RUNTIME_DIR: own } },
+    place => ({ script: join(place.root, 'elsewhere', 'stand-in-board.mjs'), file: place.file, env: place.env }),
+    place => ({ script: join(place.root, 'elsewhere', 'agent-board.mjs'), file: place.file, env: place.env }),
+    place => {
+      const own = join(place.root, 'run')
+      const runtime = isWindows ? privateRuntimeFolder(join(own, 'agent-board')) : own
+      if (!isWindows) mkdirSync(own, { mode: 0o700 })
+      return { script: join(place.root, 'elsewhere', 'stand-in-run.mjs'), file: join(runtime, receiverFileName(receiverKey(place.progress))), env: { ...place.env, XDG_RUNTIME_DIR: own } }
+    },
   ]
   // F10's stand-in writes no board words; the same program that copies the launcher's word is refused by where it runs from.
-  for (const { script, file, env } of layouts) for (const words of [[], ['--serve-child']]) {
+  const standIns = layouts.flatMap(layout => [[], ['--serve-child']].map(async words => {
+    const place = homeFor()
+    const { script, file, env } = layout(place)
     rmSync(file, { force: true })
     const stand = await startStandIn(script, file, place.progress, words)
     try {
@@ -1381,16 +1395,21 @@ test('a listener that is not the board script never sees the command', async () 
       assert.equal(answer.out, '', script)
       assert.deepEqual(stand.seen(), [], `${script} was sent the command`)
     } finally { await stand.stop() }
-  }
+  }))
   // At an expected path, a program that does not write the launcher's word is still not the board.
+  const place = homeFor()
   const installed = join(place.home, '.claude', 'agent-board.mjs')
-  rmSync(place.file, { force: true })
-  const plain = await startStandIn(installed, place.file, place.progress, [])
-  try {
-    const answer = await runScript({ env: place.env }, request('echo synthetic-f10-expected-path')).done
-    assert.equal(answer.out, '', answer.err)
-    assert.deepEqual(plain.seen(), [], 'a program with no board words was sent the command')
-  } finally { await plain.stop() }
+  const atExpectedPath = (async () => {
+    rmSync(place.file, { force: true })
+    const plain = await startStandIn(installed, place.file, place.progress, [])
+    try {
+      const answer = await runScript({ env: place.env }, request('echo synthetic-f10-expected-path')).done
+      assert.equal(answer.out, '', answer.err)
+      assert.deepEqual(plain.seen(), [], 'a program with no board words was sent the command')
+    } finally { await plain.stop() }
+  })()
+  // Each case has a home of its own, so the seven run side by side, within the file's CI time budget (#2402).
+  await Promise.all([...standIns, atExpectedPath])
   // What each process would have to be, read from the same words the system gives.
   writeFileSync(installed, '// synthetic board\n')
   const other = join(place.root, 'elsewhere', 'agent-board.mjs')
