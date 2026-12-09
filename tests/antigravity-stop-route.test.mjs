@@ -44,6 +44,9 @@ const tsMod = await (async () => ({
 // The hold's loop with its clock and its board passed in (#2078): read through the module, so a missing export fails inside a test.
 const delivery = await importTs('../scripts/hook-delivery.ts')
 
+// The built board script, read once for the file: each fixture writes the same text into its own home (#2402).
+const boardScript = bundleFromDir(new URL('..', import.meta.url))
+
 const fixture = async (folder, fn) => {
   const home = mkdtempSync(join(tmpdir(), 'agy-stop-route-'))
   const servers = []
@@ -52,7 +55,7 @@ const fixture = async (folder, fn) => {
     const root = join(home, '.agent-board')
     const script = join(root, 'agent-board.mjs')
     mkdirSync(root, { recursive: true })
-    writeFileSync(script, bundleFromDir(new URL('..', import.meta.url)))
+    writeFileSync(script, boardScript)
     const progress = join(root, 'progress.md')
     writeFileSync(progress, '')
     const env = {
@@ -659,8 +662,10 @@ test('the hook worker accepts an Antigravity wait hand-over only after it wrote 
 
 test('a wait hook that timed out or failed after printing continue is forwarded to Antigravity and its claim is not accepted', async () => {
   for (const [ending, deadline] of [
-    // Stalls after the print until the worker stops it at its deadline.
-    [`process.on('exit', () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000))`, 7000],
+    // Stalls after the print until the worker stops it at its deadline. On Windows CI the print came at most 1.45 s after the
+    // start (this test's longest run less its 7 s deadline then), so 4 s leaves more than twice that, and keeps the file
+    // within its CI time budget (#2402).
+    [`process.on('exit', () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000))`, 4000],
     // Exits non-zero after the print.
     [`process.on('exit', () => { process.exitCode = 1 })`, undefined],
   ]) {
@@ -1274,9 +1279,11 @@ test('agy StopHold ends and claims nothing once the person types and sends text 
   assert.equal(srv.pingEnds.filter(one => one === '1').length, 1)
 }))
 
+// Cases that each wait on a hook's real time run side by side, each with its own home, stand-in board and process table, so
+// the file stays inside its CI time budget (#2402).
 test('agy StopHold ends and claims nothing once the person presses Esc or sends their own text with alt+m', async () => {
-  for (const key of ['cancelInLog', 'sendNowInLog']) {
-    await fixture('antigravity-cli', async f => {
+  await Promise.all(['cancelInLog', 'sendNowInLog'].map(key =>
+    fixture('antigravity-cli', async f => {
       f.say('Blue or green?')
       f.writeWaitingBlock()
       const srv = await f.startStandInServer(null)
@@ -1292,8 +1299,7 @@ test('agy StopHold ends and claims nothing once the person presses Esc or sends 
       assert.ok(Date.now() - keyAt < 3000, `the hold ended soon after ${key}`)
       assert.equal(srv.storeState().messages.find(one => one.id === `msg-after-${key}`).status, 'queued', key)
       assert.equal(srv.pingEnds.filter(one => one === '1').length, 1, key)
-    })
-  }
+    })))
 })
 
 // Reading agy's processes takes seconds on Windows; text the person sends with alt+m meanwhile must still end the hold. The
@@ -1407,7 +1413,7 @@ test('isAgyPrintRun reads print mode from agy\'s own command line only', () => {
 })
 
 test('agy StopHold does not hold a headless agy -p run when no board page was seen, and still holds an interactive agy window', async () => {
-  for (const layout of agyLayouts) {
+  await Promise.all(agyLayouts.map(async layout => {
     await fixture('antigravity-cli', async f => {
       f.say('Blue or green?')
       f.writeWaitingBlock()
@@ -1437,14 +1443,14 @@ test('agy StopHold does not hold a headless agy -p run when no board page was se
       assert.equal(res.status, 0, res.stderr)
       assert.match(JSON.parse(res.stdout.trim()).reason, /Blue in the window/, layout.name)
     })
-  }
+  }))
 })
 
 // One layout each from here: test 2 covers telling a print run apart in both, and these tests time real holds (CI budget).
 test('agy StopHold holds a headless agy -p run only as the 30 s hold does: while a page was seen, up to its cap', async () => {
-  for (const layout of agyLayouts.slice(1)) {
+  for (const layout of agyLayouts.slice(1)) await Promise.all([
     // An answer sent while the page is open goes into the run's turn.
-    await fixture('antigravity-cli', async f => {
+    fixture('antigravity-cli', async f => {
       f.say('Blue or green?')
       f.writeWaitingBlock()
       const srv = await f.startStandInServer(100)
@@ -1457,9 +1463,9 @@ test('agy StopHold holds a headless agy -p run only as the 30 s hold does: while
       assert.equal(res.status, 0, res.stderr)
       assert.match(JSON.parse(res.stdout.trim()).reason, /Blue from the page/, layout.name)
       assert.ok(srv.pingLongs.every(one => one === undefined), `${layout.name}: no look said it was the long hold`)
-    })
+    }),
     // No answer: the run returns at the 30 s hold's cap (1 s here), not at the four-hour hook's end.
-    await fixture('antigravity-cli', async f => {
+    fixture('antigravity-cli', async f => {
       f.say('Blue or green?')
       f.writeWaitingBlock()
       const srv = await f.startStandInServer(100)
@@ -1473,8 +1479,8 @@ test('agy StopHold holds a headless agy -p run only as the 30 s hold does: while
       assert.ok(srv.pingHolds.some(one => one !== undefined), `${layout.name}: the short hold did look`)
       assert.ok(srv.pingLongs.every(one => one === undefined), `${layout.name}: no look said it was the long hold`)
       assert.equal(srv.pingEnds.filter(one => one === '1').length, 1, layout.name)
-    })
-  }
+    }),
+  ])
 })
 
 test("cimRows reads a Windows command line as one field, whatever lines or tabs it holds", () => {
@@ -1634,8 +1640,8 @@ test("agy StopHold does not read agy's processes when no question waits or an an
 // A claim's lease is 30 s, and a try after it changes nothing; the long hold's end is hours away, so the give-back stops at
 // the lease, for both holds (#2045). The test shortens the lease to 2 s, as it may the 30 s hold's cap.
 test("agy give-back stops trying at the claim's lease when the board refuses every try, for both holds", async () => {
-  for (const event of ['StopWait', 'StopHold']) {
-    await fixture('antigravity-cli', async f => {
+  await Promise.all(['StopWait', 'StopHold'].map(event =>
+    fixture('antigravity-cli', async f => {
       f.say('Blue or green?')
       f.writeWaitingBlock()
       let srv
@@ -1659,15 +1665,14 @@ test("agy give-back stops trying at the claim's lease when the board refuses eve
       assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {}, event)
       assert.ok(releases >= 1, `${event}: give-backs ${releases}`)
       assert.ok(endedAt - claimedAt < 6000, `${event}: the give-back went on ${endedAt - claimedAt} ms past a claim with a 2 s lease`)
-    })
-  }
+    })))
 })
 
 // A key the person presses while the long hold's later claim is on its way: the claim is given back, so the answer waits for
 // the next turn rather than going into a turn the person took (#2045).
 test('agy StopHold gives back an answer its later claim took as the person pressed Esc or sent their own text with alt+m', async () => {
-  for (const key of ['cancelInLog', 'sendNowInLog']) {
-    await fixture('antigravity-cli', async f => {
+  await Promise.all(['cancelInLog', 'sendNowInLog'].map(key =>
+    fixture('antigravity-cli', async f => {
       f.say('Blue or green?')
       f.writeWaitingBlock()
       let srv
@@ -1688,8 +1693,7 @@ test('agy StopHold gives back an answer its later claim took as the person press
       assert.ok(srv.mailboxTurnCalls.some(one => one.hasMessage), `${key}: the hold claimed the answer`)
       assert.equal(srv.storeState().messages.find(one => one.id === `msg-in-flight-${key}`).status, 'queued', key)
       assert.equal(srv.pingEnds.filter(one => one === '1').length, 1, key)
-    })
-  }
+    })))
 })
 
 test('agy StopHold says it ended when the board took its first look but answered too late, so the card does not keep reading now', () => fixture('antigravity-cli', async f => {
@@ -1721,8 +1725,8 @@ test('agy StopHold does not start when agy logged more than one read after the p
 }))
 
 test("agy StopHold keeps holding past the 30 s hold's cap and takes a later answer, where StopWait has ended", async () => {
-  for (const event of ['StopWait', 'StopHold']) {
-    await fixture('antigravity-cli', async f => {
+  await Promise.all(['StopWait', 'StopHold'].map(event =>
+    fixture('antigravity-cli', async f => {
       f.say('Blue or green?')
       f.writeWaitingBlock()
       const srv = await f.startStandInServer(event === 'StopWait' ? 100 : null)
@@ -1747,8 +1751,7 @@ test("agy StopHold keeps holding past the 30 s hold's cap and takes a later answ
       assert.ok(looks.length > 0)
       assert.ok(looks.every(one => one === (event === 'StopHold' ? '1' : undefined)), `${event}: ${looks.join(',')}`)
       assert.ok(srv.pingEnds.every((one, i) => one !== '1' || srv.pingLongs[i] === undefined), `${event}: an end word said it was the long hold`)
-    })
-  }
+    })))
 })
 
 test('agy StopHold ends and claims nothing once agy logs that it is shutting down', () => fixture('antigravity-cli', async f => {
@@ -2095,8 +2098,8 @@ test("agy hold watches on over an unfinished line that can no longer take its tu
     ['StopWait', `${prefix}Cancelling in-progress response for conversation ${session}-later`],
     ['StopWait', `${prefix}CLI program exited, shutting down now`],
   ]
-  for (const [event, part] of cases) {
-    await fixture('antigravity-cli', async f => {
+  await Promise.all(cases.map(([event, part]) =>
+    fixture('antigravity-cli', async f => {
       f.say('Blue or green?')
       f.writeWaitingBlock()
       const srv = await f.startStandInServer(event === 'StopHold' ? null : 100)
@@ -2111,8 +2114,7 @@ test("agy hold watches on over an unfinished line that can no longer take its tu
       assert.equal(res.status, 0, res.stderr)
       assert.match(JSON.parse(res.stdout.trim() || '{}').reason ?? '', /Blue past a look-alike line/, `${name}: the hold ended early`)
       assert.notEqual(srv.storeState().messages.find(one => one.id === 'msg-look-alike').status, 'queued', `${name}: the answer was handed over`)
-    })
-  }
+    })))
 })
 
 test("agy StopHold gives back an answer its later claim took when agy logged Esc while the hook stalled after taking the log's size", () => fixture('antigravity-cli', async f => {
@@ -2142,8 +2144,8 @@ test("agy StopHold gives back an answer its later claim took when agy logged Esc
 }))
 
 test("agy hold gives back an answer its later claim took when agy had written only part of its Esc line at the look's last read, for both holds", async () => {
-  for (const event of ['StopHold', 'StopWait']) {
-    await fixture('antigravity-cli', async f => {
+  await Promise.all(['StopHold', 'StopWait'].map(event =>
+    fixture('antigravity-cli', async f => {
       f.say('Blue or green?')
       f.writeWaitingBlock()
       const trigger = join(f.home, 'fs-race.trigger')
@@ -2167,8 +2169,7 @@ test("agy hold gives back an answer its later claim took when agy had written on
       assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {}, `${event}: the answer went to the cancelled turn`)
       assert.ok(srv.mailboxTurnCalls.some(one => one.hasMessage), `${event}: the hold claimed the answer`)
       assert.equal(srv.storeState().messages.find(one => one.id === 'msg-half-esc').status, 'queued')
-    })
-  }
+    })))
 })
 
 test('agy StopHold does not start while text the person sent as the model wrote is still queued in agy, so their text runs first', () => fixture('antigravity-cli', async f => {

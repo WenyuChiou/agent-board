@@ -1275,11 +1275,11 @@ test('a pull request runs Node 22 on Ubuntu and Node 24 on Windows, and main, th
   // A full plan takes these lists as they are, not the base planner's matrices, so a pull request that changes a count
   // runs with its own count at once (#1912).
   // The board job and the journeys take the same pairs, with the Windows sets in serial parts so each
-  // keeps ten minutes: the board in fourteen (#1059, #1718, #1762, #1912, #2263), the journeys in three (#910, #1722). The Ubuntu board set runs in three
-  // parts, since a part lasts about as long as its share of codex-local (#1130, #1764).
+  // keeps ten minutes: the board in fifteen (#1059, #1718, #1762, #1912, #2263), the journeys in three (#910, #1722). The Ubuntu board set runs in four
+  // parts, since a part lasts about as long as its share of codex-local (#1130, #1764, #1912).
   const parts = (node, n, os = 'windows-latest') => Array.from({ length: n }, (_, i) => `{"os":"${os}","node":${node},"part":"${i + 1}/${n}"}`).join(',')
   const ubuntu = '{"os":"ubuntu-latest","node":22,"part":"1/1"}', ubuntu24 = '{"os":"ubuntu-latest","node":24,"part":"1/1"}'
-  assert.ok(text.includes(`board_matrix: \${{ (steps.plan.outputs.full != 'true' && steps.plan.outputs.board_matrix) || (${onPr} && '[${parts(22, 3, 'ubuntu-latest')},${parts(24, 14)}]' || '[${parts(22, 3, 'ubuntu-latest')},${parts(24, 3, 'ubuntu-latest')},${parts(22, 14)},${parts(24, 14)}]') }}`))
+  assert.ok(text.includes(`board_matrix: \${{ (steps.plan.outputs.full != 'true' && steps.plan.outputs.board_matrix) || (${onPr} && '[${parts(22, 4, 'ubuntu-latest')},${parts(24, 15)}]' || '[${parts(22, 4, 'ubuntu-latest')},${parts(24, 4, 'ubuntu-latest')},${parts(22, 15)},${parts(24, 15)}]') }}`))
   assert.ok(text.includes(`journeys_matrix: \${{ (steps.plan.outputs.full != 'true' && steps.plan.outputs.journeys_matrix) || (${onPr} && '[${ubuntu},${parts(24, 3)}]' || '[${ubuntu},${ubuntu24},${parts(22, 3)},${parts(24, 3)}]') }}`))
   // The local exchange job runs in two parts on Ubuntu and three on Windows: with the Codex delivery tests the whole
   // Ubuntu run took 92-94% of ten minutes and each Windows part of two up to 67% on main (#1445).
