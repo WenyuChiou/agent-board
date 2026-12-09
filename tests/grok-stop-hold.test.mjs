@@ -370,7 +370,8 @@ test('grok Stop that finds the question waiting and no board holds nothing and s
 test('grok hold ends after three polls in a row that cannot read the board lock', () => fixture(async f => {
   f.writeWaitingBlock()
   const board = await f.startBoard()
-  const hold = f.run('StopHold', {}, 12000, { AGENT_BOARD_GROK_HOLD_POLL_MS: '600', ...readLog(f) })
+  // The fixture's 250 ms poll: the test changes nothing between polls, so it needs no longer one (#2402).
+  const hold = f.run('StopHold', {}, 12000, readLog(f))
   const ended = hold.then(res => ({ res, at: Date.now() }))
   await holding(board)
   // The lock goes during the board's handling of a look, so the next polls are the first to find it missing.
