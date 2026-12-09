@@ -241,11 +241,13 @@ const shelfPage = async (server, model) => {
     const result = await server.get(request.path)
     return { ok: result.status === 200, json: async () => result.json() }
   }
-  const state = { hold: false, release: null, fail: null }
+  // `release` answers the last held request; `held` keeps every held request's release, for a test that holds two shelves.
+  const state = { hold: false, release: null, fail: null, held: [] }
   const page = await pageDom(html, model, request => {
     if (!state.hold || !request.path.includes('shelf=')) return answer(request)
     const held = new Promise((done, refuse) => {
       state.release = async () => done(await answer(request))
+      state.held.push(state.release)
       state.fail = () => refuse(new Error('synthetic lost response'))
     })
     held.isHeld = true
@@ -470,15 +472,23 @@ test('a loading row does not bring back a folded shelf that a filter hid (#2291)
     assert.ok(page.visible().includes('Synthetic done title'), 'the open Done shelf shows its row')
     agentChip(page, 'claude').click()
     assert.ok(isHidden(toggle('done')), 'under the Claude filter Done hides')
-    writeFileSync(world.path, twoAgents(stamp, 'done', 'Synthetic renamed title', 'Done-marker'))
+    // A Claude row comes to Done: the filter keeps its agent, but the page has none of its words until Done's rows load.
+    writeFileSync(world.path, `${twoAgents(stamp, 'done', 'Synthetic done title', 'Done-marker')}<!-- auto session=dd004444 agent=claude state=done updated=${stamp} -->
+### Synthetic claude done title
+- [ ] Claude-done-marker
+<!-- /auto session=dd004444 -->
+`)
     const next = (await server.get('/api/board', { first: true })).json().model
     assert.notEqual(next.shelves.done, first.shelves.done, 'the done rows changed')
     state.hold = true
     await page.redraw(next)
     assert.ok(isHidden(toggle('done')), 'its loading row does not bring it back')
-    if (state.release) await state.release()
+    assert.ok(state.release, 'Done asked for its new rows')
+    await state.release()
     await page.flush()
-    assert.ok(isHidden(toggle('done')), 'nor does its loaded row, which the filter leaves out')
+    assert.ok(shelfBoard(toggle('done')), 'once loaded, the Claude row the filter keeps brings Done back')
+    assert.ok(page.visible().includes('Synthetic claude done title'), 'with that row')
+    assert.ok(!page.visible().includes('Synthetic done title'), 'and not the Codex row the filter leaves out')
   } finally { await world.close() }
 })
 
@@ -486,27 +496,41 @@ test('a moved row does not reveal a folded shelf under a search its old text mat
   const world = makeWorld()
   try {
     const stamp = new Date(world.now - 5 * 60_000).toISOString()
-    writeFileSync(world.path, twoAgents(stamp, 'ended', 'Synthetic moving title', 'Stop-marker'))
+    // Both shelves are open and loaded, and Stopped keeps a row after the move, so the moved row's old copy (its old
+    // words) stays in Stopped's last rows while Done's new rows load.
+    const others = `<!-- auto session=ee005555 agent=codex state=ended updated=${stamp} -->
+### Synthetic staying title
+- [ ] Stay-marker
+<!-- /auto session=ee005555 -->
+<!-- auto session=ff006666 agent=claude state=done updated=${stamp} -->
+### Synthetic earlier done title
+- [ ] Done-marker
+<!-- /auto session=ff006666 -->
+`
+    writeFileSync(world.path, twoAgents(stamp, 'ended', 'Synthetic moving title', 'Stop-marker') + others)
     const server = await serve.start(world)
     const first = (await server.get('/api/board', { first: true })).json().model
     const { page, state, toggle } = await shelfPage(server, first)
     openBoardView(page, 'all')
     toggle('stopped').click()
-    toggle('done')?.click()
+    toggle('done').click()
     await page.flush()
+    assert.ok(page.visible().includes('Synthetic earlier done title'), 'Done is open with its row')
     const input = page.node('side-search')
     input.value = 'Stop-marker'
     input.events.input()
     await page.flush()
     assert.ok(shelfBoard(toggle('stopped')), 'the search finds the stopped row')
     assert.ok(isHidden(toggle('done')), 'Done has nothing that matches')
-    writeFileSync(world.path, twoAgents(stamp, 'done', 'Synthetic moving title', 'Other-marker'))
+    writeFileSync(world.path, twoAgents(stamp, 'done', 'Synthetic moving title', 'Other-marker') + others)
     const next = (await server.get('/api/board', { first: true })).json().model
     assert.notEqual(next.shelves.done, first.shelves.done, 'the row moved to Done')
+    assert.ok(next.shelves.stopped, 'Stopped still has a row')
     state.hold = true
     await page.redraw(next)
     assert.ok(isHidden(toggle('done')), 'the moved row, still loading, does not reveal Done')
-    if (state.release) await state.release()
+    assert.ok(state.held.length > 0, 'the shelves asked for their new rows')
+    for (const release of state.held.splice(0)) await release()
     await page.flush()
     assert.ok(isHidden(toggle('done')), 'and its new text does not match the search')
   } finally { await world.close() }
