@@ -2490,12 +2490,12 @@ const isOwnAddressFile = (file: string): boolean => {
   const own = lstatSync(file)
   return !own.isSymbolicLink() && (process.getuid === undefined || own.uid === process.getuid())
 }
-const readRunning = (file = serveFile(), forPath = path): Running | null => {
+const readRunning = (file = serveFile()): Running | null => {
   try {
     // Only a file of this account's own, never a link to one somewhere else.
     if (!isOwnAddressFile(file)) return null
     const source = process.platform === 'win32' ? readPrivateRuntimeFile(file)?.text : read(file)
-    return source === undefined ? null : parseRunning(source, forPath)
+    return source === undefined ? null : parseRunning(source)
   } catch {
     return null
   }
@@ -3597,18 +3597,35 @@ const openPageSurface = async (): Promise<void> => {
   if (hasFlag('--lan') && opened.server !== null && !(opened.kind === 'refused' && opened.isBusy)) await showLan(opened.server.url)
 }
 
-// The page that serves `progress`, asked to close as `agent-board stop` asks (#2146). Its folder is never made here. A
-// page that says no (409 while it sends a reply) keeps running, as every page did before this.
+// An ended process that no parent has reaped yet (a container whose first process reaps nothing) still takes signal 0, so
+// on Linux its state in /proc says whether it has ended (as scripts/setup-stop.mjs reads it).
+const hasEnded = (pid: number): boolean => {
+  if (!isRunning(pid)) return true
+  // The name in brackets may hold ") Z" itself: the state is the field after the last ")".
+  try { const stat = readFileSync(`/proc/${pid}/stat`, 'utf8'); return /^[ZX]$/.test(stat.slice(stat.lastIndexOf(')') + 2)[0] ?? '') } catch { return false }
+}
+
+// The page that serves `progress`, asked to close as `agent-board stop` asks and as scripts/setup-stop.mjs asks for
+// setup --remove (#2146). It only reads: no folder is made or checked, so a remove never waits on the account checks a page
+// start runs, and a record someone else wrote can at most send `{}` to a port on this computer, never through a redirect.
+// A page that says no (409 while it sends a reply) keeps running, as every page did before this; one that agrees removes
+// its own record as it ends. Nothing here can turn the finished remove into a failure.
 const stopPageOf = async (progress: string): Promise<void> => {
-  if (!existsSync(runtimeAddressFolder())) return
-  const name = addressFileName(board(progress))
-  const file = join(runFolder(name), name)
-  const running = readRunning(file, progress)
-  if (running === null || !isRunning(running.pid) || !await letGo(running, file)) return
-  // The page answers before it closes: its record goes once its process has ended.
-  for (const until = Date.now() + 3000; Date.now() < until; await new Promise(done => setTimeout(done, 100))) {
-    if (!isRunning(running.pid)) return unlinkIf(file, () => readRunning(file, progress)?.pid === running.pid)
-  }
+  try {
+    const file = join(runtimeAddressFolder(), addressFileName(board(progress)))
+    const found = lstatSync(file)
+    if (!found.isFile() || found.isSymbolicLink() || process.getuid !== undefined && found.uid !== process.getuid()) return
+    const running = parseRunning(readFileSync(file, 'utf8'), progress)
+    if (running === null || hasEnded(running.pid)) return
+    const answer = await fetch(`http://127.0.0.1:${running.port}/api/close`, { method: 'POST', headers: { 'x-board-token': tokenOf(running.url), 'content-type': 'application/json' }, body: '{}', redirect: 'error', signal: AbortSignal.timeout(1500) })
+    if (answer.status !== 200) return
+    for (const until = Date.now() + 3000; Date.now() < until && !hasEnded(running.pid);) await new Promise(done => setTimeout(done, 100))
+  } catch {}
+}
+
+// Gone only when nothing is there: a folder that can no longer be read says nothing about the file in it.
+const isGone = (file: string): boolean => {
+  try { lstatSync(file); return false } catch (error) { return (error as NodeJS.ErrnoException | null)?.code === 'ENOENT' }
 }
 
 const stopBoard = async (): Promise<void> => {
@@ -4398,7 +4415,7 @@ const run = async (): Promise<void> => {
     const hadBoard = boardFile !== '' && existsSync(boardFile)
     const done = await legacyConnect(asked, bundle)
     // A remove that took the board script stops the page it served, as setup --remove does (#2146).
-    if (hadBoard && progressFile !== undefined && !existsSync(boardFile)) await stopPageOf(progressFile)
+    if (hadBoard && progressFile !== undefined && isGone(boardFile)) await stopPageOf(progressFile)
     process.stdout.write(`${JSON.stringify(done)}\n`)
     return
   }
