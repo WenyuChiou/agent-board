@@ -20,8 +20,8 @@ test('/ j k Enter Esc work', { concurrency: false, timeout: 120_000 }, async () 
     const first = 'When should we run the first check?'
     const second = 'When should we run the second check?'
     writeProgress(progress, [
-      block('47710201', 'First check', first, { age: 60_000 }),
-      block('47710202', 'Second check', second),
+      block('47710201', 'First check', first),
+      block('47710202', 'Second check', second, { age: 60_000 }),
     ].join('\n\n'))
     await page.setViewportSize({ width: 1280, height: 800 })
     const board = new BoardPage(page)

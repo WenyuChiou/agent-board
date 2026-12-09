@@ -126,10 +126,10 @@ test('grok spent code that cannot be removed is reported', () => fixture(async f
   const saved = readFileSync(claimsFile(f), 'utf8')
   assert.equal(JSON.parse(saved).claims.length, 1)
   // Removing the file that holds the spent code fails (the outside fault, injected), so the code is still there; the hook worker
-  // keeps the code in the hook log.
+  // keeps the code in the hook log, after the hold's own event (#2392).
   const res = await f.run('StopHold', { stopHookActive: true, lastAssistantMessage: 'No acknowledgement.' }, 6000, unlinkFails(claimsFile(f)), { worker: true })
   assert.equal(res.status, 0, res.stderr)
-  assert.match(hookLog(f), /^\S+ grok ACK_CLAIM_UNSAVED$/m)
+  assert.match(hookLog(f), /^\S+ grok StopHold ACK_CLAIM_UNSAVED$/m)
   assert.equal(readFileSync(claimsFile(f), 'utf8'), saved)
 }))
 

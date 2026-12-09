@@ -71,13 +71,16 @@ export const placeFlags = (place: Rect | null): string[] => place === null ? [] 
 // A browser profile of the board's own, so its own browser process reads the size and place: a
 // shared profile hands the address to the browser already running, which drops them. A fresh Edge
 // profile signs in with the Windows account and asks about sync unless sync and implicit sign-in
-// are off (measured on #1084, 2026-11-10); Chrome ignores the Edge feature names.
+// are off (measured on #1084, 2026-11-10); Chrome ignores the Edge feature names. The page carries
+// translate="no", yet an installed Edge window still offered to translate it (#2273): Translate is
+// Chrome's offer and msEdgeTranslate Edge's. One --disable-features list, as a browser keeps only the
+// last of several.
 export const profileFlags = (dir: string): string[] => [
   `--user-data-dir=${dir}`,
   '--no-first-run',
   '--no-default-browser-check',
   '--disable-sync',
-  '--disable-features=msImplicitSignin,msEdgeSyncConsent',
+  '--disable-features=msImplicitSignin,msEdgeSyncConsent,Translate,msEdgeTranslate',
 ]
 
 // The browser's arguments for one open of the page's address: docked (`dock=1`) or at the
@@ -92,8 +95,8 @@ export const dockArguments = (address: string, remembered: Rect | null, probe: {
   return [...profileFlags(profile), ...placeFlags(place), `--app=${withQuery(address, mode)}`]
 }
 
-// The options go in the address's query, before any fragment: an open for an approval ends in
-// `#k=<key>` (#1368), which the page reads whole.
+// The options go in the address's query, before any fragment: the board's own open ends in
+// `#o=<code>`, with `&k=<key>` for approvals (#1368, #2273), which the page reads whole.
 const withQuery = (address: string, query: string): string => {
   const hash = address.indexOf('#')
   const base = hash < 0 ? address : address.slice(0, hash)

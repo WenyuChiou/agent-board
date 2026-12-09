@@ -4,6 +4,8 @@ import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, unl
 import type { Stats } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { performance } from 'node:perf_hooks'
+import { isLockPid, isOwnerRecord, LOCAL_LOCK_STALE_MS, lockRecordOf } from '../hooks/lock-state.ts'
+import type { OwnerRecord } from '../hooks/lock-state.ts'
 
 type Claim = { fd: number; text: string; device: number; inode: number }
 // reclaimGone: a lock younger than staleMs is still taken back when its record is complete and its pid names no
@@ -17,7 +19,6 @@ export type ProcessStart = number | 'inaccessible' | null
 // Reused process IDs after a crash or reboot start at a different epoch time than the lock owner (#1089).
 const START_DRIFT_MS = 3000
 const FRESH_OWNER_MS = 5000
-export const LOCAL_LOCK_STALE_MS = 30_000
 
 const isBusy = (error: unknown): boolean => {
   const code = (error as { code?: string }).code
@@ -205,47 +206,18 @@ export const cachedProcessStartedMany = (pids: readonly number[], cache: Map<num
   return out
 }
 
-// process.kill takes a pid only up to 2^31 - 1 and throws ERR_INVALID_ARG_TYPE on a larger one, so such a pid names no
-// process here, in any record.
-const MAX_PID = 0x7fffffff
-
 // A complete owner record whose pid names no running process. Only ESRCH counts: EPERM is a process that runs.
 const isGoneOwner = (text: string): boolean => {
-  const owner = recordOf(text)
+  const owner = lockRecordOf(text)
   if (
     owner === null ||
     owner.version !== 1 ||
-    typeof owner.pid !== 'number' ||
-    !Number.isSafeInteger(owner.pid) ||
-    owner.pid <= 0 ||
-    owner.pid > MAX_PID ||
+    !isLockPid(owner.pid) ||
     typeof owner.token !== 'string' ||
     !/^[a-f0-9]{32}$/.test(owner.token)
   ) return false
   try { process.kill(owner.pid, 0) } catch (error) { return (error as { code?: string }).code === 'ESRCH' }
   return false
-}
-
-type OwnerRecord = { version?: unknown; pid?: unknown; started?: unknown; token?: unknown }
-
-// The record's fields, or null when its text is no JSON object: empty, cut short, or all NUL bytes, as a reset
-// can leave a file whose length reached the disk but whose data did not (#2134).
-const recordOf = (text: string): OwnerRecord | null => {
-  try {
-    const value: unknown = JSON.parse(text)
-    return typeof value === 'object' && value !== null ? value as OwnerRecord : null
-  } catch { return null }
-}
-
-const isLockPid = (pid: unknown): pid is number => typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0 && pid <= MAX_PID
-const isOwnerRecord = (owner: OwnerRecord | null): owner is { version: 1; pid: number; started?: number; token: string } =>
-  owner !== null && owner.version === 1 && isLockPid(owner.pid)
-  && (owner.started === undefined || typeof owner.started === 'number' && Number.isSafeInteger(owner.started) && owner.started > 0)
-  && typeof owner.token === 'string' && /^[a-f0-9]{32}$/.test(owner.token)
-
-export const lockOwnerOf = (text: string): { pid?: number; isReadable: boolean } => {
-  const record = recordOf(text)
-  return { ...(isLockPid(record?.pid) ? { pid: record.pid } : {}), isReadable: isOwnerRecord(record) }
 }
 
 // A writer fills in its record a moment after it creates the lock, so a record this version cannot read, kept
@@ -270,7 +242,7 @@ const isDeadOwner = (
   startedCache: Map<number, ProcessStart>,
   timeoutMs: number,
 ): boolean => {
-  const owner = recordOf(text)
+  const owner = lockRecordOf(text)
   if (!isOwnerRecord(owner)) return isDeadUnreadable(owner, mtimeMs, staleMs)
   try {
     try { process.kill(owner.pid, 0) } catch (error) {

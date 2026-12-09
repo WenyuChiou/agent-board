@@ -181,7 +181,7 @@ are `SessionEnd` for Codex and Muse, and `sessionEnd` for Cursor.
 
 Antigravity's `Stop` hook (the end of every turn, in the app and in agy TUI) reads the model's ACK (#1416). The turn-start hook keeps the id and the `ACK` code of each message it hands over (in the board's data folder, or beside the message store when that write fails; no text); the `Stop` hook reads the first line of each reply the model gave in the turn from the conversation's own transcript, because the hook does not carry the reply. A line that is `ACK <code>` of a message handed over in that turn acknowledges it, and only that line is kept as the reply. A reply with no such line, or with another message's code, changes nothing, and neither does a turn that handed over no message. The kept code is spent at the first `Stop` after the hand-over; one the board did not take (busy or stopped) is tried again at the next `Stop`, and so is one a `Stop` could not read (no transcript path, or a transcript it cannot open), which the next `Stop` still reads only in the turn of its hand-over.
 
-agy TUI's turn-end hold (#2045, [hooks/receivers/hold-antigravity.ts](../hooks/receivers/hold-antigravity.ts)) keeps a turn that ended on a question open and hands the person's answer over the moment it is queued, however late it comes. The setup the board writes runs it as `StopHold`, with a four-hour hook timeout: it holds while a board runs, page open or not, and ends when the person types and sends anything in agy (their text then runs), stops the turn, quits agy, settles the question on the board, or when the board stops. A config written before it runs `StopWait`, which holds for up to 28 seconds and only while a board page was seen in the last 30 seconds, until the next connect rewrites it. When the person stops the turn (Esc, Ctrl+C) or sends their own text into it (alt+m) as the hold claims an answer, the hold prints nothing and gives the claim back, and tries again on a new connection while the hook has time; giving the same claim back twice changes nothing. What becomes of the answer depends on where the tries land (#2084):
+agy TUI's turn-end hold (#2045, [hooks/receivers/hold-antigravity.ts](../hooks/receivers/hold-antigravity.ts)) keeps a turn that ended on a question open and hands the person's answer over the moment it is queued, however late it comes. The setup the board writes runs it as `StopHold`, with a four-hour hook timeout: it holds while a board runs, page open or not, and ends when the person types and sends anything in agy (their text then runs), stops the turn, quits agy, settles the question on the board, or when the board stops. A config written before it runs `StopWait`, which holds for up to 28 seconds and only while a board page was seen in the last 30 seconds, until the next connect rewrites it. A headless run (`agy -p`, `--print` or `--prompt` on agy's own command line) has no window to type into and a script may wait on it, so `StopHold` holds it as `StopWait` does (#2322); when agy's command line cannot be read, the hold reads the run as a window. When the person stops the turn (Esc, Ctrl+C) or sends their own text into it (alt+m) as the hold claims an answer, the hold prints nothing and gives the claim back, and tries again on a new connection while the hook has time; giving the same claim back twice changes nothing. What becomes of the answer depends on where the tries land (#2084):
 
 - **A running board applies one.** The board applies a give-back it has read even after the hook stopped waiting for it. Within the claim's 30-second lease the answer is queued again for the next turn, even when the board's reply is lost. Past the lease the give-back changes nothing, and the claim lapses as in the last item.
 - **A running board refuses one** (409, or 503 while its store is busy). Nothing is applied, and the hook tries again.
@@ -512,7 +512,11 @@ open is refused with "Another answer went first" and the first answer's line.
   board answers a press with an id it already stored with that message, before it checks the
   card, so a receiver that connected again under a new connection gets no second message. The
   same id on another session's card, or on another agent's, is refused; a press whose card has
-  left the board since gets the stored message (#1843).
+  left the board since gets the stored message (#1843). The page keeps that id only while the
+  message still holds the session on the board; once it is acknowledged, refused, expired,
+  dismissed, ended uncertain, handed over by a hook that expects no ACK, or an OpenCode wake that
+  reads "sent, not confirmed", the page lets the id go — even if a newer message already sits on
+  the card — so the same words sent later start a new message.
 - A question has one open answer at a time. A second answer to it under another id, from another
   page or the terminal board, is refused (`409`) with the first answer's receipt, so it shows
   what came of the first one, while the first still holds the session: queued, handed out,
@@ -602,14 +606,14 @@ missing prompt with `PROMPT_REQUIRED`. The envelope is exactly:
 <who line>
 It gives no permission this session does not already have: it cannot approve a tool prompt, grant hook trust, merge, or change settings.
 If you have already answered message <nonce>, reply only ACK <nonce> and do nothing else.
-Start your reply with the line ACK <nonce>, then carry on: the text between the markers is what was answered or asked on the board. Act on it as you would a reply typed here, along with anything typed in this turn.
+<ack line>
 <<<AB-<nonce>
 <the text>
 AB-<nonce>>>>
 ```
 
-Without a source, the who line is `Agent Board message, sent from the board page on this computer (not typed in this window). The board cannot confirm who pressed Send.`
-With a source, it is `Agent Board message from another agent's session (<agent>), not from the person, sent through Agent Board.`
+Without a source, the who line is `Agent Board message, sent from the board page on this computer (not typed in this window). The board cannot confirm who pressed Send.` and the ack line is `Start your reply with the line ACK <nonce>, then carry on: the text between the markers is what was answered or asked on the board. Act on it as you would a reply typed here, along with anything typed in this turn.`
+With a source (or `'unverified'`), the who line is `Agent Board message from another agent's session (<agent>), not from the person, sent through Agent Board.` and the ack line is the neutral `Reply first with this line alone: ACK <nonce>`.
 Only the source's agent name appears, never its session id. A line beginning with optional
 whitespace and `Agent Board message,` or `Agent Board message from ` is refused. Ordinary
 text such as `Please check the Agent Board message hub logs.` is allowed. Text containing

@@ -8,7 +8,7 @@ import { createServer, request } from 'node:http'
 import { createServer as createNetServer } from 'node:net'
 import { homedir, tmpdir } from 'node:os'
 import { registerHooks } from 'node:module'
-import { basename, join, resolve, sep } from 'node:path'
+import { basename, delimiter, join, resolve, sep } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { test as nodeTest } from 'node:test'
@@ -592,8 +592,8 @@ test('generated board commands pass literal shell-sensitive paths through Gemini
 // after 12 hours, and an ended one is archived after three days. A fixed date would stop
 // meaning the same thing the day after it was written, so each is an age from now.
 const ago = ms => new Date(Date.now() - ms).toISOString().replace(/\.\d{3}Z$/, 'Z')
-const WAITING_AT = ago(45 * 60 * 1000)
-const WRITTEN_AT = ago(44 * 60 * 1000)
+const WAITING_AT = ago(5 * 60 * 1000)
+const WRITTEN_AT = ago(4 * 60 * 1000)
 const ENDED_AT = ago(23 * 60 * 60 * 1000)
 
 const FILE = `# Progress
@@ -628,10 +628,10 @@ const run = (lang, args = [], beside = {}, source = FILE, code = BOARD_SCRIPT) =
 
 test('the board script prints the board from the file it was written for, in its language', () => {
   const text = run('en')
-  assert.ok(text.startsWith('Progress  ● 1 waiting'), text)
+  assert.ok(text.startsWith('Progress  ⚠ 1 waiting'), text)
   assert.ok(text.includes('api-gateway · Codex › Rate-limit the public endpoints'), text)
   assert.ok(text.includes('docs-site · Gemini CLI: Fixed 12 broken links.'), text)
-  assert.ok(run('zh-TW').startsWith('進度  ● 1 等你'))
+  assert.ok(run('zh-TW').startsWith('進度  ⚠ 1 等你'))
   assert.ok(run('en', ['--lang', 'zh-CN']).startsWith('进度'))
 })
 
@@ -659,7 +659,7 @@ test('a --serve with an invalid --port says why and what to try without mentioni
 test("the board script does not count a stopped session's question", () => {
   for (const lang of ['en', 'zh-TW', 'zh-CN']) for (const source of [FILE.replace(WAITING_AT, ENDED_AT), FILE.replace('state=waiting', 'state=ended'), FILE.replace('state=waiting', 'state=done')]) {
     const text = run(lang, ['--all'], {}, source)
-    assert.ok(text.startsWith(({ en: 'Progress  ● 0 waiting', 'zh-TW': '進度  ● 0 等你', 'zh-CN': '进度  ● 0 等你' })[lang]), text)
+    assert.ok(text.startsWith(({ en: 'Progress  ⚠ 0 waiting', 'zh-TW': '進度  ⚠ 0 等你', 'zh-CN': '进度  ⚠ 0 等你' })[lang]), text)
     if (!source.includes('state=done')) {
       assert.ok(text.includes(({ en: '1 stopped', 'zh-TW': '1 項已停止', 'zh-CN': '1 项已停止' })[lang]), text)
     }
@@ -683,7 +683,7 @@ test("a done session's open question shows on the terminal board", () => {
 test('the board script leaves out a question a pane on this machine marked answered', () => {
   const answered = JSON.stringify({ answered: ['a1b2c3d4 2 Per-key limit — 100 or 300 a minute?'] })
   const text = run('en', [], { 'progress-answered.json': answered })
-  assert.ok(text.startsWith('Progress  ● 0 waiting'), text)
+  assert.ok(text.startsWith('Progress  ⚠ 0 waiting'), text)
   assert.ok(text.includes('Nothing needs you right now\n1 answered, hidden'), text)
   // Its task stays with the work in progress, no longer saying it waits on you.
   assert.ok(text.includes('Rate-limit the public endpoints') && !text.includes('waiting on you'), text)
@@ -716,7 +716,8 @@ const jsonRun = ({ file = '', inbox = {}, age = 0, lang = 'en', home = dir => di
   }
 }
 
-const HTML_TURN = 'codex-turn-1792152000-1.json'
+const RECENT_INBOX_AT = Math.floor(Date.now() / 1000) - 60
+const HTML_TURN = `codex-turn-${RECENT_INBOX_AT}-1.json`
 const HTML_QUESTION = 'Use 100 or 300 a minute?'
 const htmlTurn = answer => JSON.stringify({ session_id: 'demo-1', cwd: '/work/api-gateway', last_assistant_message: answer })
 
@@ -729,14 +730,16 @@ test('the JSON board shows pending questions with an empty progress file', () =>
   }
 })
 
-test('the JSON board keeps a stale inbox question visible until it is processed', () => {
-  const document = jsonRun({ inbox: { [HTML_TURN]: htmlTurn(HTML_QUESTION) }, age: 7 * 24 * 60 * 60 * 1000 })
-  assert.equal(document.needs[0].text, HTML_QUESTION)
+test('the JSON board leaves a six-day-old inbox question out of Needs you', () => {
+  const stale = `codex-turn-${RECENT_INBOX_AT - 6 * 24 * 60 * 60}-1.json`
+  const document = jsonRun({ inbox: { [stale]: htmlTurn(HTML_QUESTION) } })
+  assert.equal(document.counts.needs, 0)
+  assert.deepEqual(document.needs, [])
 })
 
 test('the JSON board shows only the newest thirty inbox files', () => {
   const inbox = Object.fromEntries(Array.from({ length: 35 }, (_, i) => [
-    `codex-turn-1792152000-${i}.json`,
+    `codex-turn-${RECENT_INBOX_AT}-${i}.json`,
     JSON.stringify({ session_id: `demo-${i}`, cwd: '/work/api-gateway', last_assistant_message: `Use limit ${i}?` }),
   ]))
   const document = jsonRun({ inbox, age: name => Number(name.match(/-(\d+)\.json$/)[1]) * 1000 })
@@ -753,7 +756,7 @@ test('the JSON board skips malformed inbox files without losing a valid question
 test('the JSON board preserves pending turn text and project names as data', () => {
   const document = jsonRun({ inbox: {
     [HTML_TURN]: JSON.stringify({ session_id: 'demo-1', cwd: '/work/<img "demo" &>', last_assistant_message: '<script>alert("demo")</script> & done?' }),
-    'gemini-turn-1792152000-2.json': JSON.stringify({ session_id: 'demo-2', cwd: '/work/api-gateway', prompt_response: 'Use <demo> & "yes"?' }),
+    [`gemini-turn-${RECENT_INBOX_AT}-2.json`]: JSON.stringify({ session_id: 'demo-2', cwd: '/work/api-gateway', prompt_response: 'Use <demo> & "yes"?' }),
   } })
   assert.deepEqual(document.needs.map(item => [item.text, item.project]).sort(([a], [b]) => a.localeCompare(b)), [
     ['<script>alert("demo")</script> & done?', '<img "demo" &>'],
@@ -840,7 +843,7 @@ test('the board page does not count pending turns that are not questions in Need
 // `--chat` in a folder of its own, with the home folder, the temp folders and every XDG folder
 // inside it, so no run can read or write the real ones. `home` is a path inside it. `change`
 // edits the script's text first, to make it fail the way a bug in it would.
-const chatRun = (args, { file = () => FILE, beside = {}, lang = 'en', isFolder = false, change = text => text, inbox = {}, inboxTimes = {}, preload = '', inspect = () => ({}), isRelativePath = false, homeName = 'Jane Doe', input = '' } = {}) => {
+const chatRun = (args, { file = () => FILE, beside = {}, lang = 'en', isFolder = false, change = text => text, inbox = {}, inboxTimes = {}, preload = '', inspect = () => ({}), isRelativePath = false, homeName = 'Jane Doe', input = '', env: extraEnv = {}, cwd: at } = {}) => {
   const root = mkdtempSync(join(tmpdir(), 'board-chat-'))
   try {
     const home = join(root, homeName)
@@ -864,6 +867,7 @@ const chatRun = (args, { file = () => FILE, beside = {}, lang = 'en', isFolder =
       XDG_CONFIG_HOME: dirs.config, XDG_DATA_HOME: dirs.data, XDG_STATE_HOME: dirs.state, XDG_CACHE_HOME: dirs.cache, XDG_RUNTIME_DIR: dirs.run,
       TMPDIR: dirs.run, TEMP: dirs.run, TMP: dirs.run,
       CLAUDE_PROGRESS_FILE: '', CLAUDE_CONFIG_DIR: '', NO_COLOR: '1',
+      ...extraEnv,
     }
     const before = readdirSync(dirs['.claude']).sort()
     const unchanged = new Map(before.filter(name => statSync(join(dirs['.claude'], name)).isFile()).map(name => [name, { bytes: readFileSync(join(dirs['.claude'], name)), mtime: statSync(join(dirs['.claude'], name)).mtimeMs }]))
@@ -874,7 +878,7 @@ const chatRun = (args, { file = () => FILE, beside = {}, lang = 'en', isFolder =
     const prelude = join(dirs['.claude'], 'fault.cjs')
     if (preload) writeFileSync(prelude, preload)
     const hasMode = args.some(arg => ['--chat', '--serve', '--watch', '--html', '--keys', '--json', '--codex-event', '--codex-report', '--serve-child', '--help', '-h', 'stop'].includes(arg))
-    const ran = spawnSync(process.execPath, [...(preload ? ['--require', prelude] : []), script, ...(hasMode ? args : ['--print', ...args])], { env, cwd: isRelativePath ? home : undefined, encoding: 'utf8', timeout: 20000, input })
+    const ran = spawnSync(process.execPath, [...(preload ? ['--require', prelude] : []), script, ...(hasMode ? args : ['--print', ...args])], { env, cwd: at ?? (isRelativePath ? home : undefined), encoding: 'utf8', timeout: 20000, input })
     const modified = [...unchanged].filter(([name, old]) => !existsSync(join(dirs['.claude'], name)) || !readFileSync(join(dirs['.claude'], name)).equals(old.bytes) || statSync(join(dirs['.claude'], name)).mtimeMs !== old.mtime).map(([name]) => name)
     return { ...ran, home, path, modified, answered: existsSync(join(dirs['.claude'], 'progress-answered.json')) ? readFileSync(join(dirs['.claude'], 'progress-answered.json'), 'utf8') : null, wrote: readdirSync(dirs['.claude']).filter(name => !before.includes(name)), served: readdirSync(dirs.run), ...inspect(dirs['.claude']) }
   } finally {
@@ -1185,7 +1189,7 @@ process.on('exit', () => fs.writeFileSync(ledger + '.probe', JSON.stringify(move
   const moves = JSON.parse(ran.files['progress-questions.json.probe'])
   assert.ok(moves.length > 0)
   for (const { tool, argv } of moves) {
-    assert.ok(process.platform === 'win32' ? /powershell\.exe$/i.test(tool) : tool === 'mv')
+    assert.ok(process.platform === 'win32' ? /powershell\.exe$/i.test(tool) : tool.startsWith('/') && tool.endsWith('/mv'), tool)
     assert.ok(argv.some(arg => String(arg).includes('.board-tmp')))
     assert.ok(process.platform === 'win32' ? argv.some(arg => String(arg).startsWith('Move-Item -LiteralPath ')) : argv.includes('-n'))
   }
@@ -1348,8 +1352,8 @@ test('--chat prints the board as plain text and starts nothing: no page, no brow
   for (const args of [['--chat'], ['--chat', '--serve'], ['--serve', '--chat', '--lan'], ['--chat', '--watch'], ['--chat', '--html'], ['--chat', '--keys', 'down x']]) {
     const ran = chatRun(args, { file: CHAT_PROGRESS })
     assert.equal(ran.status, 0, ran.stderr)
-    assert.ok(ran.stdout.startsWith('Progress  ● 1 waiting  ▸ 1 in progress'), ran.stdout)
-    assert.ok(ran.stdout.includes('● Waiting on you\n  api-gateway · codex › Rate-limit the public endpoints\n    [Choose] Per-key limit — 100 or 300 a minute?\n'), ran.stdout)
+    assert.ok(ran.stdout.startsWith('Progress  ⚠ 1 waiting  ◐ 1 in progress'), ran.stdout)
+    assert.ok(ran.stdout.includes('⚠ Waiting on you\n  api-gateway · codex › Rate-limit the public endpoints\n    [Choose] Per-key limit — 100 or 300 a minute?\n'), ran.stdout)
     assert.ok(ran.stdout.includes('\n▸ docs-site › Fix the broken links — next Open ~'), ran.stdout)
     assert.ok(ran.stdout.includes('set OPENAI_API_KEY=••• and check https://ci.example.com/run?page=2'), ran.stdout)
     assert.ok(!/127\.0\.0\.1|localhost|[?]t=|\u001b|board you can click/i.test(ran.stdout), ran.stdout)
@@ -1494,12 +1498,12 @@ test('--chat shows pending metadata without forwarding a raw user prompt', () =>
 test('--chat leaves out a question marked answered, and a damaged answered list drops none', () => {
   const answered = JSON.stringify({ answered: ['a1b2c3d4 2 Per-key limit — 100 or 300 a minute?'] })
   const hidden = chatRun(['--chat'], { file: CHAT_PROGRESS, beside: { 'progress-answered.json': answered } })
-  assert.ok(hidden.stdout.startsWith('Progress  ● 0 waiting'), hidden.stdout)
+  assert.ok(hidden.stdout.startsWith('Progress  ⚠ 0 waiting'), hidden.stdout)
   assert.ok(!hidden.stdout.includes('Per-key limit') && !hidden.stdout.includes('Waiting on you'), hidden.stdout)
   assert.ok(hidden.stdout.includes('✓ Nothing needs you right now\n1 answered, hidden\n'), hidden.stdout)
   for (const broken of ['{', '', 'not json at all', '{"answered": "a1b2c3d4 2 Per-key limit — 100 or 300 a minute?"}', '{"answered": [1, null]}']) {
     const shown = chatRun(['--chat'], { file: CHAT_PROGRESS, beside: { 'progress-answered.json': broken } })
-    assert.ok(shown.stdout.startsWith('Progress  ● 1 waiting'), `${broken}\n${shown.stdout}`)
+    assert.ok(shown.stdout.startsWith('Progress  ⚠ 1 waiting'), `${broken}\n${shown.stdout}`)
     assert.ok(shown.stdout.includes('[Choose] Per-key limit — 100 or 300 a minute?'), `${broken}\n${shown.stdout}`)
     // Reading it did not write over it.
     assert.deepEqual(shown.wrote, [])
@@ -1522,9 +1526,9 @@ test('--chat names what was done today from the journal, and keeps to one messag
   const small = chatRun(['--chat'], { file: CHAT_PROGRESS, beside: { [`progress-journal-${month}.md`]: journal } })
   assert.ok(small.stdout.includes('\n\n  ✓ docs-site · Fix the broken links: Read the list\n'), small.stdout)
   assert.ok(!small.stdout.includes('Old step') && !/more\n$/.test(small.stdout), small.stdout)
-  assert.ok(small.stdout.startsWith('Progress  ● 1 waiting  ▸ 1 in progress  ⚑ 0 due soon  ✓ 1 done today'), small.stdout)
+  assert.ok(small.stdout.startsWith('Progress  ⚠ 1 waiting  ◐ 1 in progress  ⚑ 0 due soon  ✓ 1 done today'), small.stdout)
   // In the language the board script was written for, or --lang.
-  assert.ok(chatRun(['--chat', '--lang', 'zh-CN'], { file: CHAT_PROGRESS }).stdout.startsWith('进度  ● 1 等你'))
+  assert.ok(chatRun(['--chat', '--lang', 'zh-CN'], { file: CHAT_PROGRESS }).stdout.startsWith('进度  ⚠ 1 等你'))
 })
 
 // Only the named filesystem calls fail, injected before the bundled script loads; not a real
@@ -2582,11 +2586,16 @@ test('unseen inbox questions survive same-batch end and restart after a stale mu
     const inbox = join(board.dir, 'progress-inbox')
     mkdirSync(inbox)
     const texts = ['Keep option A?', 'Keep option B?', 'Keep the end-only original?']
-    const names = ['codex-turn-1792152000-1.json', 'codex-turn-1792152000-2.json', 'codex-end-1792152000-3.json']
+    const names = [`codex-turn-${RECENT_INBOX_AT}-1.json`, `codex-turn-${RECENT_INBOX_AT}-2.json`, `codex-end-${RECENT_INBOX_AT}-3.json`]
     names.forEach((name, index) => writeFileSync(join(inbox, name), JSON.stringify({ session_id: 'one-owner', cwd: '/work/api-gateway', last_assistant_message: texts[index] })))
     const model = async () => (await board.call('GET', '/api/board')).json().model
-    const asks = (await model()).asks.filter(one => one.agent === 'codex')
-    assert.deepEqual(asks.map(one => one.text).sort(), [...texts].sort())
+    const earlierTexts = async () => {
+      const snapshot = await model()
+      assert.equal(snapshot.view.needs.n, 0)
+      const earlier = new Set(snapshot.view.needs.older.map(ref => ref.key))
+      return [...snapshot.asks, ...snapshot.older].filter(one => one.agent === 'codex' && earlier.has(one.key)).map(one => one.text).sort()
+    }
+    assert.deepEqual(await earlierTexts(), [...texts].sort())
     const file = join(board.dir, 'progress-questions.json')
     const records = JSON.parse(readFileSync(file, 'utf8')).records.filter(one => texts.includes(one.words))
     assert.equal(records.length, 3)
@@ -2605,7 +2614,7 @@ test('unseen inbox questions survive same-batch end and restart after a stale mu
     for (const text of texts) assert.ok(captures.some(name => JSON.parse(readFileSync(join(board.dir, name), 'utf8')).record.source.text === text))
     for (const name of names) rmSync(join(inbox, name))
     writeFileSync(file, JSON.stringify({ version: 1, next: 1, records: [], legacy: {} }))
-    assert.deepEqual((await model()).asks.filter(one => one.agent === 'codex').map(one => one.text).sort(), [...texts].sort())
+    assert.deepEqual(await earlierTexts(), [...texts].sort())
     const restarted = execFileSync(process.execPath, [join(board.dir, 'agent-board.mjs'), '--chat'], { env: { ...process.env, CLAUDE_PROGRESS_FILE: board.path, NO_COLOR: '1' }, encoding: 'utf8' })
     for (const text of texts) assert.ok(restarted.includes(text), restarted)
     const recovered = JSON.parse(readFileSync(file, 'utf8')).records
@@ -2622,7 +2631,7 @@ test('the terminal and served boards show only the newest thirty inbox files', {
     mkdirSync(inbox)
     const now = Date.now()
     for (let i = 0; i < 35; i++) {
-      const file = join(inbox, `codex-turn-1792152000-${i}.json`)
+      const file = join(inbox, `codex-turn-${RECENT_INBOX_AT}-${i}.json`)
       writeFileSync(file, JSON.stringify({ session_id: `demo-${i}`, cwd: '/work/api-gateway', last_assistant_message: `Use limit ${i}?` }))
       const at = new Date(now - i * 1000)
       utimesSync(file, at, at)
@@ -3801,7 +3810,8 @@ const pageDom = async (html, first, { post, confirm, messaging, copyAllowed = fa
       this.childNodes = this.childNodes.filter(one => one !== child)
     }
     insertAdjacentElement(position, child) {
-      assert.equal(position, 'afterend')
+      // Beside an element, before or after it: the tests read the page by part, not by order (#2327).
+      assert.ok(position === 'afterend' || position === 'beforebegin', position)
       get('main').appendChild(child)
     }
     get firstChild() { return this.childNodes[0] ?? null }
@@ -4416,6 +4426,12 @@ const pressRuntime = async () => {
     }
     childProcess.spawnSync = (...args) => { copies.push(args.at(-1)?.input); return { status: gate.failing ? 1 : 0, stdout: '', stderr: '', signal: null, pid: 0, output: [] } }
     syncBuiltinESMExports()
+    // The board copies with a clipboard tool from the system's own folders (#2214): a stand-in folder holds one by each name.
+    // Outside root, which a reset empties of every file the fixture did not write.
+    const systemBin = mkdtempSync(join(tmpdir(), 'board-press-system-'))
+    for (const name of ['pbcopy', 'wl-copy']) { originalWrite(join(systemBin, name), '#!/bin/sh\n'); chmodSync(join(systemBin, name), 0o755) }
+    const previousFolders = globalThis.AGENT_BOARD_SYSTEM_FOLDERS
+    globalThis.AGENT_BOARD_SYSTEM_FOLDERS = [systemBin]
     const fullView = runtime.view()
     // The real Recent shelf shows only three entries. Inventory each finished card with the
     // same pure view builder, so the complete host table is independent of that display cap.
@@ -4434,6 +4450,8 @@ const pressRuntime = async () => {
         fs.unlinkSync = originalUnlink
         childProcess.spawnSync = originalSpawn
         syncBuiltinESMExports()
+        globalThis.AGENT_BOARD_SYSTEM_FOLDERS = previousFolders
+        rmSync(systemBin, { recursive: true, force: true })
         process.exitCode = 0
         assert.ok(resolve(root).startsWith(resolve(tmpdir()) + sep))
         // A held file on Windows refuses the delete; retry it the way the page fixture does (#991).
@@ -4527,6 +4545,14 @@ test('every terminal board key on every card kind from every agent answers with 
         const width = Math.max(160, note.length + 4)
         const screen = runtime.boardScreen(view, pending, pressed.state, runtime.s, { width, isColor: false })
         const context = `${cell.title} / ${key} / ${failing ? 'refused' : 'normal'}`
+        if (cell.kind === 'retained' && (key === 'y' || key === 'n')) {
+          // The retained fixture is ten days old. Its old answer keys must leave the clipboard alone.
+          assert.equal(note, runtime.s.pressNothing, context)
+          assert.ok(screen.includes(note), context)
+          assert.deepEqual(fixture.copies, [], context)
+          actions += 1
+          continue
+        }
         const failedFile = offered.action?.type === 'hide' || offered.action?.type === 'unhide' ? 'progress-answered.json'
           : offered.action?.type === 'archive' ? 'progress-archive-2026-10.md' : 'progress-journal-2026-10.md'
         const expected = runtime.s.boardStorageFailed(runtime.s.fileNamed(failedFile), runtime.s.storageReadOnly)
@@ -4538,7 +4564,7 @@ test('every terminal board key on every card kind from every agent answers with 
         else if (failing && offered.action?.type === 'copy') {
           assert.ok(screen.includes(runtime.s.boardCopyFailed('').trim()), context)
           assert.ok(screen.includes(offered.action.text), `${context}: complete copy fallback`)
-        } else assert.ok(screen.includes(note), context)
+        } else assert.ok(screen.includes(note), `${context}\n${screen}`)
         if (pressed.state.result !== undefined) {
           const lines = screen.split('\n')
           const row = lines.findIndex(line => line.startsWith('› '))
@@ -5062,6 +5088,8 @@ test('a browser that exits with an error at once is not reported as opened: the 
   const urls = []
   const bin = mkdtempSync(join(tmpdir(), 'agent-board-browsers-'))
   const log = join(bin, 'tried.log')
+  const systemFolders = join(bin, 'system-folders.cjs')
+  writeFileSync(systemFolders, `globalThis.AGENT_BOARD_SYSTEM_FOLDERS = ${JSON.stringify([bin])}\n`)
   const openers = ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser', 'microsoft-edge', 'microsoft-edge-stable', 'xdg-open']
   const fake = (name, code) => {
     writeFileSync(join(bin, name), `#!/bin/sh\necho ${name} >> '${log}'\nexit ${code}\n`)
@@ -5069,7 +5097,9 @@ test('a browser that exits with an error at once is not reported as opened: the 
   }
   const press = () => {
     // The openers here are fakes, so this one test lets a test-started board open them (#959).
-    const result = spawnSync(process.execPath, [board.script, '--keys', 'o'], { encoding: 'utf8', timeout: 20000, windowsHide: true, env: { ...board.env, PATH: bin, AGENT_BOARD_TEST_PID: '' } })
+    // The board looks for its helpers in the system's own folders only (#2214); here those are the fakes' folder.
+    // The board's server opens the window, so the folders reach it through NODE_OPTIONS.
+    const result = spawnSync(process.execPath, [board.script, '--keys', 'o'], { encoding: 'utf8', timeout: 20000, windowsHide: true, env: { ...board.env, PATH: bin, AGENT_BOARD_TEST_PID: '', NODE_OPTIONS: `--require ${systemFolders}` } })
     assert.doesNotMatch(result.stdout, /http:\/\/127\.0\.0\.1:\d+\/\?t=/)
     const url = board.urlOf(result.stdout) ?? (() => {
       try { return JSON.parse(readFileSync(board.served, 'utf8')).url } catch { return null }
@@ -5094,6 +5124,131 @@ test('a browser that exits with an error at once is not reported as opened: the 
   } finally {
     await board.end(urls)
     rmSync(bin, { recursive: true, force: true })
+  }
+})
+
+// A board opened from a project gets that project's PATH, with its node_modules/.bin first (#2214): a helper there named like
+// a browser, the opener, a clipboard tool or mv is never the one the board starts. The board looks in the system's own folders
+// (a stand-in folder here), and what it starts gets a PATH without the project's folders. The home folder is the fixture's
+// root, so the project is the one folder the board counts as the project's and the stand-in system folder beside it is not.
+const projectHelpers = names => {
+  const root = mkdtempSync(join(tmpdir(), 'board-project-helpers-'))
+  const project = join(root, 'project')
+  const projectBin = join(project, 'node_modules', '.bin')
+  const system = join(root, 'system')
+  mkdirSync(projectBin, { recursive: true })
+  mkdirSync(system)
+  const projectLog = join(root, 'project-helper.log')
+  const systemLog = join(root, 'system-helper.log')
+  for (const name of names) {
+    writeFileSync(join(projectBin, name), `#!/bin/sh\necho ${name} >> '${projectLog}'\nexit 1\n`)
+    chmodSync(join(projectBin, name), 0o755)
+  }
+  const systemFolders = join(root, 'system-folders.cjs')
+  writeFileSync(systemFolders, `globalThis.AGENT_BOARD_SYSTEM_FOLDERS = ${JSON.stringify([system])}\n`)
+  const fake = (name, body) => {
+    writeFileSync(join(system, name), `#!/bin/sh\n${body}\n`)
+    chmodSync(join(system, name), 0o755)
+  }
+  const projectRan = () => existsSync(projectLog) ? readFileSync(projectLog, 'utf8').trim().split('\n') : []
+  const systemRan = () => existsSync(systemLog) ? readFileSync(systemLog, 'utf8').trim().split('\n') : []
+  return { root, project, projectBin, system, systemLog, systemFolders, fake, projectRan, systemRan, path: `${projectBin}${delimiter}${process.env.PATH}` }
+}
+
+test("a board opened from a project never starts the project's browser or opener, and the system's gets no project folder on its PATH (#2214)", { skip: process.platform !== 'linux' }, async () => {
+  const board = serveIn()
+  const urls = []
+  const openers = ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser', 'microsoft-edge', 'microsoft-edge-stable', 'xdg-open']
+  const helpers = projectHelpers(openers)
+  try {
+    for (const name of openers) helpers.fake(name, `echo "${name} $PATH" >> '${helpers.systemLog}'\nexit 1`)
+    // The board's server opens the window, so the stand-in folders reach it through NODE_OPTIONS.
+    const result = spawnSync(process.execPath, [board.script, '--keys', 'o'], { cwd: helpers.project, encoding: 'utf8', timeout: 20000, windowsHide: true, env: { ...board.env, HOME: helpers.root, PATH: helpers.path, AGENT_BOARD_TEST_PID: '', NODE_OPTIONS: `--require ${helpers.systemFolders}` } })
+    const url = board.urlOf(result.stdout) ?? (() => {
+      try { return JSON.parse(readFileSync(board.served, 'utf8')).url } catch { return null }
+    })()
+    if (url) urls.push(url)
+    assert.equal(result.status, 0, result.stderr)
+    assert.deepEqual(helpers.projectRan(), [], 'no helper from the project folder was started')
+    const ran = helpers.systemRan()
+    assert.deepEqual(ran.map(line => line.split(' ')[0]), openers, `each system opener was tried, in order: ${result.stdout} ${result.stderr}`)
+    for (const line of ran) assert.ok(!line.split(' ').slice(1).join(' ').split(delimiter).includes(helpers.projectBin), `the project's folder is not on the helper's PATH: ${line}`)
+    assert.ok(board.openUrlOf(result.stdout), result.stdout)
+  } finally {
+    await board.end(urls)
+    rmSync(helpers.root, { recursive: true, force: true })
+  }
+})
+
+test("a board opened from a project never copies with the project's clipboard tool (#2214)", { skip: process.platform !== 'linux' }, () => {
+  const helpers = projectHelpers(['wl-copy', 'xclip', 'xsel'])
+  try {
+    const copied = join(helpers.root, 'copied.txt')
+    helpers.fake('wl-copy', `cat > '${copied}'\necho "wl-copy $PATH" >> '${helpers.systemLog}'`)
+    const ran = chatRun(['--keys', 'y'], { file: () => HAND_FILE, cwd: helpers.project, env: { HOME: helpers.root, PATH: helpers.path }, preload: `require(${JSON.stringify(helpers.systemFolders)})\n` })
+    assert.equal(ran.status, 0, ran.stderr)
+    assert.deepEqual(helpers.projectRan(), [], 'no clipboard tool from the project folder was started')
+    assert.equal(helpers.systemRan().length, 1, ran.stdout)
+    assert.ok(!helpers.systemRan()[0].split(' ').slice(1).join(' ').split(delimiter).includes(helpers.projectBin))
+    assert.ok(readFileSync(copied, 'utf8').length > 0, 'the system clipboard tool got the answer')
+  } finally {
+    rmSync(helpers.root, { recursive: true, force: true })
+  }
+})
+
+test("a helper gets the exact PATH key less the project's folders, and the system's folders when nothing is left, never an empty PATH (#2214)", { skip: process.platform !== 'linux' }, async () => {
+  const board = serveIn()
+  const urls = []
+  const helpers = projectHelpers(['xdg-open'])
+  try {
+    helpers.fake('xdg-open', `echo "xdg-open $PATH" >> '${helpers.systemLog}'\nexit 1`)
+    // A `Path` key comes before `PATH`; on Linux it is another variable, and PATH names only the project's folder.
+    const { PATH: _path, ...rest } = board.env
+    const env = { Path: helpers.path, ...rest, HOME: helpers.root, PATH: helpers.projectBin, AGENT_BOARD_TEST_PID: '', NODE_OPTIONS: `--require ${helpers.systemFolders}` }
+    const result = spawnSync(process.execPath, [board.script, '--keys', 'o'], { cwd: helpers.project, encoding: 'utf8', timeout: 20000, windowsHide: true, env })
+    const url = board.urlOf(result.stdout) ?? (() => {
+      try { return JSON.parse(readFileSync(board.served, 'utf8')).url } catch { return null }
+    })()
+    if (url) urls.push(url)
+    assert.equal(result.status, 0, result.stderr)
+    assert.deepEqual(helpers.projectRan(), [], 'no helper from the project folder was started')
+    assert.deepEqual(helpers.systemRan(), [`xdg-open ${['/usr/bin', '/bin'].join(delimiter)}`], `${result.stdout} ${result.stderr}`)
+  } finally {
+    await board.end(urls)
+    rmSync(helpers.root, { recursive: true, force: true })
+  }
+})
+
+test("a clipboard tool installed outside the system's folders is found on PATH, past the project's own (#2214)", { skip: process.platform !== 'linux' }, () => {
+  const helpers = projectHelpers(['wl-copy', 'xclip', 'xsel'])
+  try {
+    // Linuxbrew, /opt or a Nix profile: an absolute folder on PATH that is not the project's.
+    const elsewhere = join(helpers.root, 'opt', 'bin')
+    mkdirSync(elsewhere, { recursive: true })
+    const copied = join(helpers.root, 'copied.txt')
+    writeFileSync(join(elsewhere, 'wl-copy'), `#!/bin/sh\ncat > '${copied}'\n`)
+    chmodSync(join(elsewhere, 'wl-copy'), 0o755)
+    const ran = chatRun(['--keys', 'y'], { file: () => HAND_FILE, cwd: helpers.project, env: { HOME: helpers.root, PATH: `${helpers.projectBin}${delimiter}${elsewhere}${delimiter}${process.env.PATH}` }, preload: `require(${JSON.stringify(helpers.systemFolders)})\n` })
+    assert.equal(ran.status, 0, ran.stderr)
+    assert.deepEqual(helpers.projectRan(), [], 'no clipboard tool from the project folder was started')
+    assert.ok(existsSync(copied) && readFileSync(copied, 'utf8').length > 0, `the clipboard tool on PATH got the answer: ${ran.stdout}`)
+  } finally {
+    rmSync(helpers.root, { recursive: true, force: true })
+  }
+})
+
+test("a torn ledger is set aside by the system's mv, never the project's (#2214)", { skip: process.platform !== 'linux' }, () => {
+  const helpers = projectHelpers(['mv'])
+  try {
+    const torn = '{"version":1,"records":['
+    const ran = chatRun(['--keys', 'down h'], { beside: { 'progress-questions.json': torn }, inspect: questionFiles, cwd: helpers.project, env: { HOME: helpers.root, PATH: helpers.path } })
+    assert.equal(ran.status, 0, ran.stderr)
+    assert.deepEqual(helpers.projectRan(), [], 'the project folder\'s mv was not started')
+    const saved = Object.keys(ran.files).filter(name => /\.torn-\d+-\d+$/.test(name))
+    assert.equal(saved.length, 1, 'the torn ledger was set aside')
+    assert.equal(ran.files[saved[0]], torn)
+  } finally {
+    rmSync(helpers.root, { recursive: true, force: true })
   }
 })
 
@@ -5226,7 +5381,7 @@ test('terminal refusals and storage errors use the alert colour while successes 
       const pressed = runtime.press(runtime.pinned(state, items), 'x').state
       const shown = runtime.boardScreen(runtime.view(), [], pressed, runtime.s, { width: 1000, isColor: true })
       assert.equal(pressed.tone, failing ? 'alert' : 'done')
-      assert.ok(shown.includes(`${failing ? INK.alert : INK.done}${pressed.note}`))
+      assert.ok(shown.includes(`${failing ? INK.alert : INK.done}${pressed.note}`), shown)
       fixture.disable()
     }
   } finally { fixture.close() }
@@ -6957,10 +7112,10 @@ require('node:module').syncBuiltinESMExports()
     const origin = new URL(url).origin
     for (let tries = 0; !existsSync(opened) && tries < 50; tries++) await delay(100)
     // The board opens a one-use link with its one-time approval key after the # (D3, #1318), which it
-    // never prints: the origin matches the server, the path is /open/<code>, and nothing gains backticks.
+    // never prints: the origin matches the server, the code is after the # too (#2273), and nothing gains backticks.
     const recorded = readFileSync(opened, 'utf8').split(/\r?\n/).filter(Boolean)
     assert.equal(recorded.length, 1, `one launch: ${JSON.stringify(recorded)}`)
-    assert.match(recorded[0], new RegExp(`^${origin.replace(/\./g, '\\.')}/open/[\\w-]+#k=[\\w-]{32}$`), `the one-use address must not gain backticks: ${recorded[0]}`)
+    assert.match(recorded[0], new RegExp(`^${origin.replace(/\./g, '\\.')}/#o=[\\w-]+&k=[\\w-]{32}$`), `the one-use address must not gain backticks: ${recorded[0]}`)
   } finally {
     await board.end(url ? [url] : [])
   }
@@ -12036,7 +12191,7 @@ test('the board script lists stopped tasks only with --all and names how many', 
     const ran = chatRun(args, fixture)
     assert.equal(ran.status, 0, ran.stderr)
     assert.ok(ran.stdout.includes('1 stopped'), ran.stdout)
-    assert.ok(ran.stdout.includes('▸ 0 in progress'), ran.stdout)
+    assert.ok(ran.stdout.includes('◐ 0 in progress'), ran.stdout)
     assert.equal(ran.stdout.includes('Stopped plan'), args.includes('--all') || args.includes('i'), ran.stdout)
     assert.deepEqual(ran.wrote, [])
     assert.deepEqual(ran.modified, [])
@@ -12048,7 +12203,7 @@ test('the board script leaves idle tasks off the board, names how many, and list
   const closed = idleRun([])
   assert.equal(closed.status, 0, closed.stderr)
   assert.ok(closed.stdout.includes('2 idle 7+ days'), closed.stdout)
-  assert.ok(closed.stdout.includes('● 0 waiting') && closed.stdout.includes('▸ 0 in progress'), closed.stdout)
+  assert.ok(closed.stdout.includes('⚠ 0 waiting') && closed.stdout.includes('◐ 0 in progress'), closed.stdout)
   // --print keeps the older-questions shelf open while idle rows stay folded.
   assert.ok(!closed.stdout.includes('Quiet block') && closed.stdout.includes('Publish, OK?'), closed.stdout)
   assert.deepEqual(closed.wrote, [])
@@ -13461,11 +13616,11 @@ test("a Claude card draws the line the board sends, its buttons follow its messa
   await dom.redraw(withReceipt({ status: 'uncertain', error: 'EXPIRED' }, { state: 'unsure', line: EN.statusUnsure(EN.statusWhyExpired), tone: 'alert' }))
   assert.deepEqual(buttons(), [EN.serveCopyMessage])
   const stopped = { state: 'notDelivered', line: EN.statusNotDelivered(EN.statusWhyStopped), tone: 'alert' }
-  await dom.redraw(withReceipt({ status: 'rejected', error: 'STOPPED' }, stopped))
+  await dom.redraw(withReceipt({ status: 'rejected', error: 'STOPPED', isFailed: true }, stopped))
   assert.equal(receipt().textContent, stopped.line)
   assert.ok(buttons().includes(EN.serveCopyMessage))
   // The hub lets go of a finished message's words: with none to copy, no Copy button.
-  await dom.redraw(withReceipt({ status: 'rejected', error: 'STOPPED', text: '' }, stopped))
+  await dom.redraw(withReceipt({ status: 'rejected', error: 'STOPPED', isFailed: true, text: '' }, stopped))
   assert.ok(!buttons().includes(EN.serveCopyMessage))
   await dom.redraw(withReceipt({ status: 'acknowledged', reply: 'on it' }, { state: 'read', line: EN.statusRead('on it'), tone: 'done' }))
   assert.equal(receipt().textContent, EN.statusRead('on it'))
@@ -14002,6 +14157,48 @@ test('tasks done on the away line opens the Done list', async () => {
   assert.ok(shelf && String(shelf.className).includes('open'), 'the Done list is open')
 })
 
+test('status marks: a task that finished while away carries the new mark through a refresh until the away line goes', async () => {
+  const base = cardsModel('codex')
+  const later = {
+    ...base,
+    asks: [...base.asks, { ...base.asks[0], key: 'ask-2', task: 'Second plan', text: 'Second, OK?' }],
+    groups: [],
+    recent: [{ ...base.groups[0].rows[0] }],
+  }
+  const dom = await awayAfter(base, later, 42)
+  assert.equal(awayLine(dom), 'Away for 42 min · Codex asked a question · 1 task done')
+  const markOf = () => {
+    const row = dom.query('[data-k="row"]')[0]
+    assert.ok(row, 'the finished row is on the page')
+    const under = node => node ? [node, ...(node.childNodes ?? []).flatMap(under)] : []
+    const mark = under(row).find(node => node.className === 'stmk')
+    return { row: row.getAttribute('data-mark'), mark: mark?.getAttribute('data-mark'), name: mark?.getAttribute('aria-label'), hidden: mark?.getAttribute('aria-hidden') }
+  }
+  dom.node('away-line-in').querySelectorAll('button').find(button => button.className === 'link').click()
+  await dom.settle()
+  assert.deepEqual(markOf(), { row: 'fresh', mark: 'fresh', name: 'New', hidden: 'false' }, 'the row that finished while away is new')
+  // A refresh that redraws the Done list keeps the mark while the away line shows.
+  await dom.redraw({ ...later, asks: later.asks.map(one => one.key === 'ask-2' ? { ...one, text: 'Second, still OK?' } : one) })
+  await dom.settle()
+  assert.equal(markOf().row, 'fresh', 'a refresh keeps the new mark')
+  // The same task back on the board outside Done (now on the stopped shelf) is not new, though the away line still shows.
+  await dom.redraw({ ...later, recent: [], stopped: [{ ...base.groups[0].rows[0] }] })
+  await dom.settle()
+  const shelf = dom.query('[data-shelf="stopped"]')[0]
+  assert.ok(shelf, 'the stopped shelf is on the page')
+  if (shelf.getAttribute('aria-expanded') !== 'true') shelf.click()
+  await dom.settle()
+  assert.notEqual(markOf().row, 'fresh', 'only a Done row carries the new mark')
+  await dom.redraw(later)
+  await dom.settle()
+  assert.equal(markOf().row, 'fresh', 'back in Done while the away line shows, it is new again')
+  // The × folds the line away, and the row is no longer new.
+  dom.node('away-line-in').querySelectorAll('button').find(button => button.className === 'away-x').click()
+  await dom.settle()
+  assert.equal(awayLine(dom), '')
+  assert.deepEqual(markOf(), { row: '', mark: '', name: '', hidden: 'true' }, 'the new mark goes with the away line')
+})
+
 test('new question cards get the arrive glow once', async () => {
   const base = cardsModel('codex')
   const later = {
@@ -14349,18 +14546,32 @@ test('a project in the sidebar counts its questions, working tasks and other wor
     assert.equal(model.view.all.stopped.length, 1)
     // The Other work view counts the stopped task apart from its open one.
     assert.equal(dom.node('jump-stop').textContent, '2')
-    // A stopped task with a question: the question is a card on the sheet, counted once as waiting, and the task is not also a row.
+    // A task's idle time is not the age of its undated question. Only the question counts.
     const runtime = await sourceBoard()
     const project = 'stopped-question-project'
     const projects = runtime.parseProgress(`## ${project}\n### Review the idle hand-kept plan\n- [?] Blue or green?\n`)
     const seen = { [runtime.taskFingerprint(project, projects[0].tasks[0])]: groupedNow - runtime.IDLE_MS - 1 }
-    const view = runtime.buildView(projects, [], null, groupedNow, 0, {}, EN, [], seen)
-    const idle = runtime.serveModel(view, [], EN, new Set(), false, undefined, false, { now: groupedNow, repoOf: () => null, versions: { board: '1.2.3', package: null } })
+    const modelOf = (projects, seen) => runtime.serveModel(
+      runtime.buildView(projects, [], null, groupedNow, 0, {}, EN, [], seen), [], EN, new Set(), false, undefined, false,
+      { now: groupedNow, repoOf: () => null, versions: { board: '1.2.3', package: null } },
+    )
+    const pageOf = model => pageDom(runtime.servePage(EN, 'synthetic', false, 0, true), model, { width: 1280 })
+    const idle = modelOf(projects, seen)
     assert.equal(idle.view.all.stopped.length, 1)
     assert.equal(idle.view.all.open.length, 0)
-    const stopped = await pageDom(runtime.servePage(EN, 'synthetic', false, 0, true), idle, { width: 1280 })
-    assert.equal(projectCount(stopped, project), '1')
-    assert.equal(stopped.node('count-needs').textContent, '1')
+    const undated = await pageOf(idle)
+    assert.equal(projectCount(undated, project), '1')
+    assert.equal(undated.node('count-needs').textContent, '1')
+    assert.equal(undated.node('count-working').textContent, '')
+
+    // An ended session's question stays in Earlier even when it was asked recently.
+    const ended = modelOf(runtime.parseProgress(groupedBlock('47700203', 'codex', 'ended', project, 'Review the ended plan', ['- [?] Blue or green?'], 2)), {})
+    assert.equal(ended.view.all.stopped.length, 1)
+    assert.equal(ended.view.all.open.length, 0)
+    const stopped = await pageOf(ended)
+    assert.equal(sideProject(stopped, project), undefined)
+    assert.equal(stopped.node('count-needs').textContent, '')
+    assert.equal(ended.view.needs.older.length, 1)
     assert.equal(stopped.node('count-working').textContent, '')
   } finally { await board.close() }
 })
@@ -14900,9 +15111,9 @@ test('the page uses ink for actions and amber only for what needs you', async ()
   assert.ok(html.includes('--act:var(--ink)') && html.includes('--on-act:var(--surface)') && html.includes('--btn-line:'))
   const primary = rules.find(([selector]) => selector === 'button.primary')[1]
   assert.ok(primary.includes('var(--act)') && primary.includes('var(--on-act)'), primary)
-  // Amber marks only what needs the person: the dot beside a count that waits, the tab, the waiting words, the Needs you view, a progress-bar cell for a step that waits on the person (#1085),
+  // Amber marks only what needs the person: the dot beside a count that waits, the tab, the waiting words, a progress-bar cell for a step that waits on the person (#1085),
   // and on the first line the dot beside the Needs you count and the stale pill that asks for a refresh (#1023).
-  assert.deepEqual(using('waiting'), ['.badge:not(.bad)::before', '.pbar .c-w', '.pbar.cont u.c-w', '.pulse-bar .p-need::before', '.pulse-bar .sync-btn.is-stale', '.side .badge:not(.bad)::before', '.s-waiting,.k-confirm,.k-choose,.n-waiting', '.v-needs .inbox-dot'].sort())
+  assert.deepEqual(using('waiting'), ['.badge:not(.bad)::before', '.pbar .c-w', '.pbar.cont u.c-w', '.pulse-bar .p-need::before', '.pulse-bar .sync-btn.is-stale', '.side .badge:not(.bad)::before', '.s-waiting,.k-confirm,.k-choose,.n-waiting'].sort())
   // The blue accent is on the live page only when the person picks the Blue progress-bar style (#1085), and on its swatch in the look menu.
   assert.deepEqual(using('accent'), ['[data-bar="blue"] .pbar .c-x,[data-bar="blue"] .pbar .c-c,[data-bar="blue"] .pbar.cont b,[data-bar="blue"] .pbar.cont u.c-c,[data-sw="blue"] .sw .c-x,[data-sw="blue"] .sw .c-c'], 'the blue accent is only the Blue bar style')
   // The question card's send arrow is an action, so it is ink on the page colour, like a primary button (#1107).
@@ -14910,8 +15121,9 @@ test('the page uses ink for actions and amber only for what needs you', async ()
   assert.ok(arrow.includes('var(--act)') && arrow.includes('var(--on-act)'), arrow)
   // Green is for what is alive, red for what is wrong, and a finished task is muted.
   assert.ok(html.includes('--alive:var(--done)'))
-  // A progress-bar cell for a step that runs (CI, handed over) is alive too (#1085).
-  assert.deepEqual(using('alive'), ['.chip.working::after', '.chip[data-presence="open"]::after,.chip[data-presence="connected"]::after', '.pbar .c-r', '.pbar.cont u.c-r', '.row[data-dot="run"] .row-btn::before', '.s-agent.working .ag::after', '.s-agent[data-presence="open"] .ag::after,.s-agent[data-presence="connected"] .ag::after', '.s-running', '.v-working>svg.i'].sort())
+  // A progress-bar cell for a step that runs (CI, handed over) is alive too (#1085). Rows and the Needs you and
+  // In progress views carry the status marks instead, each in its own colour (#2270).
+  assert.deepEqual(using('alive'), ['.chip.working::after', '.chip[data-presence="open"]::after,.chip[data-presence="connected"]::after', '.pbar .c-r', '.pbar.cont u.c-r', '.s-agent.working .ag::after', '.s-agent[data-presence="open"] .ag::after,.s-agent[data-presence="connected"] .ag::after', '.s-running'].sort())
   for (const selector of ['#offline', '.t-alert', '.badge.bad', '.s-blocked']) assert.ok(using('alert').includes(selector), selector)
   assert.ok(rules.some(([selector, body]) => selector.includes('.s-done') && body.includes('var(--muted)')))
 })
@@ -15346,8 +15558,8 @@ const sourceBoard = async () => {
     },
   })
   try {
-    const [board, view, parse, serve, questions, blocks, retention] = await Promise.all([import('../hooks/board.ts'), import('../hooks/view.ts'), import('../hooks/parse.ts'), import('../hooks/serve.ts'), import('../hooks/questions.ts'), import('../hooks/blocks.ts'), import('../hooks/retention.ts')])
-    return { ...board, ...view, ...parse, ...serve, ...questions, ...retention, cutOffSpans: blocks.cutOffSpans, cutOffBlocks: blocks.cutOffBlocks, cutBlockLines: blocks.cutBlockLines }
+    const [board, view, parse, serve, questions, blocks, retention, status] = await Promise.all([import('../hooks/board.ts'), import('../hooks/view.ts'), import('../hooks/parse.ts'), import('../hooks/serve.ts'), import('../hooks/questions.ts'), import('../hooks/blocks.ts'), import('../hooks/retention.ts'), import('../hooks/board-status.ts')])
+    return { ...board, ...view, ...parse, ...serve, ...questions, ...retention, ...status, cutOffSpans: blocks.cutOffSpans, cutOffBlocks: blocks.cutOffBlocks, cutBlockLines: blocks.cutBlockLines }
   } finally { loader.deregister() }
 }
 
@@ -15363,7 +15575,10 @@ test('the terminal board keeps group headings, --all question shelves and the du
     const parsed = buildView(parseProgress(source), [], null, now, 0, {}, s)
     assert.equal(parsed.due.length, 1, s.lang)
     assert.equal(parsed.groups.length, 1, 'a working group heading is rendered')
-    const view = { ...parsed, reminder: [{ project, task, text: `Reminder ${task}`, note: task, when: '4 days' }], older: [{ project, task, text: `Older ${task}`, note: task, when: '8 days' }] }
+    const view = { ...parsed, older: [
+      { key: 'earlier', hideKey: '', project, task, text: `Earlier ${task}`, note: task, when: '6 days' },
+      { key: 'older', hideKey: '', project, task, text: `Older ${task}`, note: task, when: '8 days' },
+    ] }
     for (const width of [100, 160]) for (const isColor of [false, true]) {
       const text = boardText(view, [], s, { width, isColor, isIdleOpen: true })
       const screen = boardScreen(view, [], emptyBoardState, s, { width, isColor })
@@ -15373,12 +15588,51 @@ test('the terminal board keeps group headings, --all question shelves and the du
         assert.ok(output.includes('…'), 'long fixture content is actually cut')
         for (const line of output.split('\n')) assert.ok(terminalWidth(line) <= width, `${s.lang} / ${width}: ${terminalWidth(line)} columns: ${line}`)
       }
-      assert.ok(text.includes('Reminder') && text.includes('Older'), 'both question shelves are rendered')
+      assert.ok(text.includes('Earlier Synthetic') && text.includes('Older Synthetic'), 'both earlier questions are rendered')
       const badge = `⚑ ${parsed.due[0].due.left}`
       const badgeLine = screen.split('\n').find(line => line.includes(badge))
       assert.ok(badgeLine?.includes('…'), `the complete due badge stays after the clipped status: ${screen}`)
     }
   }
+})
+
+test('the compact terminal summary shows each key hint once and drops whole parts', async t => {
+  const { boardScreen, emptyBoardState, buildView, parseProgress, BOARD_ACTIVE_SHOWN, emptyQuestions, observeQuestions } = await sourceBoard()
+  const s = EN
+  const now = Date.parse('2026-10-25T12:00:00Z')
+  const blocks = [
+    ['ended', 'Stopped question', '[?] Keep the draft, OK?'],
+    ['ended', 'Stopped work', '[ ] Review the draft'],
+    ['waiting', 'Answered question', '[?] Use the shorter title, OK?'],
+    ...Array.from({ length: BOARD_ACTIVE_SHOWN + 1 }, (_, i) => ['working', `Active task ${i + 1}`, '[~] Compare the totals']),
+  ].map(([state, title, step], i) => {
+    const id = String(38300001 + i)
+    return `<!-- auto session=${id} agent=codex state=${state} updated=2026-10-25T11:59:00Z -->\n### ${title}\n- ${step}\n<!-- /auto session=${id} -->\n`
+  })
+  const projects = parseProgress(`## Synthetic project\n${blocks.join('')}`)
+  const ledger = observeQuestions(emptyQuestions(), projects, null, [], now - 60_000).ledger
+  const initial = buildView(projects, [], null, now, 0, {}, s, [], {}, ledger)
+  assert.equal(initial.waiting.length, 1)
+  const background = s.backgroundRuns(2, 'just now')
+  const view = { ...buildView(projects, [], null, now, 0, {}, s, [initial.waiting[0].hideKey], {}, ledger), background }
+  assert.equal(view.stoppedAsking, 1)
+  assert.equal(view.older.length, 1)
+  assert.equal(view.hidden.length, 1)
+  assert.equal(view.stopped.length, 2)
+
+  const counts = [s.stoppedAsking(1), s.groupOlderCount(2), s.hiddenCount(1), s.stoppedCount(2)]
+  const hints = [s.boardKeyOlder, s.boardKeyShowHidden, s.boardKeyIdle]
+  for (const [width, expected] of [
+    [80, [...counts.slice(0, 3), '…']],
+    [130, [...counts, s.boardKeyOlder, s.boardKeyShowHidden, '…']],
+    [200, [...counts, ...hints, background]],
+  ]) await t.test(`${width} columns`, () => {
+    const screen = boardScreen(view, [], emptyBoardState, s, { width, isColor: false })
+    const summary = screen.split('\n').find(line => line.startsWith(counts[0]))
+    assert.ok(summary, screen)
+    assert.ok(terminalWidth(summary) <= width, summary)
+    assert.deepEqual(summary.split(' · '), expected)
+  })
 })
 
 // One finished task with no questions is still a report: the printed board must not say
@@ -15583,6 +15837,109 @@ const groupedPage = async (source = groupedSource(), env = {}, now = groupedNow)
   } catch (error) { await board.close(); throw error }
 }
 
+const currentAskPage = async (source, pending = []) => {
+  const runtime = await sourceBoard()
+  const view = runtime.buildView(runtime.parseProgress(source), [], null, groupedNow, 0, {}, EN)
+  const group = { now: groupedNow, repoOf: () => null, versions: { board: '0.26.0', package: null } }
+  const model = runtime.serveModel(view, pending, EN, new Set(), false, undefined, false, group)
+  const dom = await pageDom(runtime.servePage(EN, 'synthetic', false, 0, true), model)
+  return { runtime, view, group, model, dom }
+}
+
+test('with twelve open asks the newest shows first and only five show before expanding', async () => {
+  const source = Array.from({ length: 12 }, (_, index) => groupedBlock(
+    String(49910000 + index), 'gemini', 'waiting', 'release-plan', `Plan ${index + 1}`,
+    [`- [?] Review draft ${index + 1}?`], 12 - index,
+  )).join('\n')
+  const { runtime, view, dom } = await currentAskPage(source)
+  const questions = () => dom.node('needs').querySelectorAll('[data-ref-key]').map(card =>
+    pressWalk(card).find(node => node.className === 'q')?.textContent,
+  )
+  const expected = Array.from({ length: 12 }, (_, index) => `Review draft ${12 - index}?`)
+  assert.deepEqual(questions(), expected.slice(0, 5))
+  assert.equal(dom.title(), EN.pgTabTitle(12))
+  const more = pressWalk(dom.node('needs')).find(node => node.className === 'link list-more')
+  assert.equal(more.textContent, EN.groupMore(7))
+  more.click()
+  assert.deepEqual(questions(), expected)
+  const terminal = runtime.boardWatchItems(view, [], runtime.emptyBoardState, EN)
+  assert.deepEqual(terminal.map(item => item.ask.text), expected)
+  const pane = runtime.withQueuedAnswers(view, [], EN, undefined)
+  assert.deepEqual(pane.waiting.map(item => item.text), expected)
+  assert.equal(pane.focus.item.text, expected[0])
+  const printed = runtime.boardText(view, [], EN, { width: 120, isColor: false })
+  assert.deepEqual(printed.match(/Review draft \d+\?/g), expected.slice(0, 5))
+})
+
+test('an ask from a session that may be closed sits under Earlier and leaves the tab title plain', async () => {
+  const source = groupedBlock('49920001', 'codex', 'waiting', 'release-plan', 'Review the release', ['- [?] Blue or green?'], 31)
+  const { runtime, view, model, dom } = await currentAskPage(source)
+  assert.equal(dom.title(), 'Agent Board')
+  assert.equal(model.view.needs.n, 0)
+  assert.equal(model.view.needs.older.length, 1)
+  const earlier = dom.node('needs').querySelectorAll('[data-shelf]').find(node => node.getAttribute('data-shelf') === 'older')
+  assert.equal(earlier.textContent, EN.groupOlderCount(1))
+  earlier.click()
+  assert.ok(shownWords(dom.node('needs')).includes('Blue or green?'))
+  assert.deepEqual(runtime.withQueuedAnswers(view, [], EN, undefined).older.map(ask => ask.text), ['Blue or green?'])
+  assert.equal(runtime.boardWatchItems(view, [], runtime.emptyBoardState, EN).length, 0)
+  assert.equal(runtime.boardWatchItems(view, [], { ...runtime.emptyBoardState, isOlderOpen: true }, EN)[0].shelf, 'earlier')
+})
+
+test('an ask from a session that may be closed still offers its answers under Earlier', async () => {
+  const source = groupedBlock('49920002', 'codex', 'waiting', 'release-plan', 'Review the release', ['- [?] Blue or green?'], 31, undefined, 'synthetic-codex-session')
+  const { runtime, view, model } = await currentAskPage(source)
+  const dom = await pageDom(runtime.servePage(EN, 'synthetic', false, 0, true), model, { clipboard: true })
+  const earlier = dom.node('needs').querySelectorAll('[data-shelf]').find(node => node.getAttribute('data-shelf') === 'older')
+  earlier.click()
+  const card = cardWithKey(dom, model.view.needs.older[0].key)
+  assert.deepEqual(pressWalk(card).filter(node => node.className === 'choice' && isPageVisible(node)).map(node => node.textContent), ['Blue', 'green'])
+  selectAnswer(card, 'Blue').click()
+  await dom.settle()
+  assert.deepEqual(dom.copied, ['Blue'])
+  card.querySelectorAll('button').find(node => node.className === 'q-toggle').click()
+  const resume = card.querySelectorAll('button').find(node => node.textContent === EN.serveCopyResume)
+  assert.ok(resume && isPageVisible(resume))
+  const reopen = model.asks[0].reopen
+  assert.ok(reopen.includes('synthetic-codex-session'))
+  resume.click()
+  await dom.settle()
+  assert.deepEqual(dom.copied, ['Blue', reopen])
+
+  const state = { ...runtime.emptyBoardState, isOlderOpen: true }
+  const items = runtime.boardWatchItems(view, [], state, EN)
+  assert.deepEqual(runtime.boardKey(state, '1', items, EN).action, { type: 'copy', text: 'Blue' })
+  assert.deepEqual(runtime.boardKey(state, 'c', items, EN).action, { type: 'copy', text: reopen })
+  assert.equal(runtime.withQueuedAnswers(view, [], EN, undefined).older[0].ageStage, 'pending')
+})
+
+test('a six-day-old inbox question sits under Earlier', async () => {
+  const at = groupedNow - 6 * 24 * 60 * 60 * 1000
+  const pending = [{ id: 'synthetic-inbox', agent: 'gemini', project: 'release-plan', text: 'Blue or green?', at, isQuestion: true }]
+  const { model, dom } = await currentAskPage('', pending)
+  assert.equal(model.view.needs.n, 0)
+  assert.equal(model.view.needs.older.length, 1)
+  assert.equal(dom.title(), 'Agent Board')
+})
+
+test('an approval still comes first ahead of sendable and paste-only asks', async () => {
+  const source = [
+    groupedBlock('49930001', 'gemini', 'waiting', 'release-plan', 'Paste a reply', ['- [?] Paste this?'], 3),
+    groupedBlock('49930002', 'codex', 'waiting', 'release-plan', 'Send a reply', ['- [?] Send this?'], 2, undefined, 'codexthread01'),
+    groupedBlock('49930003', 'gemini', 'waiting', 'release-plan', 'Paste a newer reply', ['- [?] Paste this first?'], 1),
+  ].join('\n')
+  const { runtime, model } = await currentAskPage(source)
+  const { groupBoard } = await import('../hooks/grouping.ts')
+  const asks = model.asks.map(ask => ask.agent === 'codex' ? { ...ask, send: 'connected' } : ask)
+  const approvals = [{ id: 'synthetic-approval', agent: 'claude', text: 'Allow this?', at: groupedNow - 180_000 }]
+  const grouped = groupBoard({ ...model, asks, approvals }, groupedNow, () => null, EN)
+  assert.deepEqual(grouped.needs.cards.map(card => card.text), ['Allow this?', 'Send this?', 'Paste this first?', 'Paste this?'])
+  const cards = [{ id: 'synthetic-approval', agent: 'claude', title: 'Approve the release', tool: 'Review', state: 'shown' }]
+  const dom = await pageDom(runtime.servePage(EN, 'synthetic', false, 0, true), model, { currentBoard: () => ({ approvals: { cards } }) })
+  const shown = shownWords(dom.node('board'))
+  assert.ok(shown.indexOf('Approve the release') >= 0 && shown.indexOf('Approve the release') < shown.indexOf('Paste this first?'), shown)
+  assert.equal(dom.title(), EN.pgTabTitle(4))
+})
 
 test('Needs you keeps a bracketed question and reads the text from a JSON question', async () => {
   const source = [

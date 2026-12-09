@@ -142,51 +142,100 @@ export const outputOf = async (kind, preset) => {
   } finally { await world.close() }
 }
 
+// Stops the board an update served (--serve --no-open leaves one running in the world's home) and then closes the world:
+// on Windows an open handle in the home blocks its removal (#2246). A failed stop does not skip the close, and a failed
+// close is returned, not thrown, so the caller can print its verdict first.
+export const finishWorld = async ({ world, stop }) => {
+  let stopError
+  try { await stop() } catch (error) { stopError = error }
+  try { await world.close() } catch (error) { return stopError ? new Error(`stop failed: ${stopError.message}; close failed: ${error.message}`) : error }
+  return stopError
+}
+
+// Stops the board of the update's data folder, then closes the world. A stop that exits non-zero is a cleanup failure, not a
+// pass (#2246). `run` is the process runner, a stand-in in the tests.
+export const cleanupUpdate = ({ world, launcher, dataDir, run = runProcess }) => finishWorld({
+  world,
+  stop: async () => {
+    if (!launcher) return
+    const stopped = await run(process.execPath, [launcher, '--stop', '--data-dir', dataDir], { env: world.env, cwd: world.root })
+    if (stopped.status !== 0) throw new Error(`--stop exited ${stopped.status}: ${`${stopped.stderr ?? ''}${stopped.stdout ?? ''}`.trim()}`)
+  },
+})
+
+// The verdict line first, then any cleanup error after it. Returns the exit code.
+export const reportUpdate = (result, { out, err }) => {
+  const { isPassing, line } = updateVerdict(result)
+  out(`${line}\n`)
+  if (!isPassing) err(`${result.all}\n${result.errors}`)
+  if (result.cleanupError) err(`Cleanup failed after the verdict: ${result.cleanupError.stack ?? result.cleanupError}\n`)
+  return isPassing && !result.cleanupError ? 0 : 1
+}
+
+// The `--mode update-0251` run: one update, then its report. Returns the exit code.
+export const runUpdateMode = async ({ update = updateOf, out, err }) => reportUpdate(await update(), { out, err })
+
 // One update of a 0.25.1 home: what it shows before the answer (the question, or the lines up to the result when it asks
-// nothing), ms from the start to its first line, and ms from the yes (or the result line) to the board's address.
-export const updateOf = async () => {
-  const { home0251 } = await import('./home-0251.mjs')
-  const { world, board } = await home0251()
+// nothing), ms from the start to its first line, and ms from the yes (or the result line) to the board's address. `home`,
+// `launch` and `cleanup` are stand-ins in the tests; `launch` sets `at.launcher` once the launcher it starts exists, so the
+// cleanup stops that launcher's board even when the run fails after that (#2246).
+export const updateOf = async ({ home = homeOf0251, launch = launchUpdate, cleanup = cleanupUpdate } = {}) => {
+  const { world, board } = await home()
+  const at = {}
+  let result
   try {
-    // The launcher reads a terminal only through isTTY; setup through its own test seam, which the world's test pid opens.
-    const terminal = join(world.root, 'terminal.cjs')
-    writeFileSync(terminal, `if (/[\\\\/]bin[\\\\/]agent-board\\.mjs$/.test(process.argv[1] || '')) { process.stdin.isTTY = true; process.stdout.isTTY = true }\n`)
-    const env = { ...world.env, NODE_OPTIONS: `--require ${JSON.stringify(terminal)}`, AGENT_BOARD_SETUP_TTY: '1' }
-    // This tree as the next release: a package still numbered 0.25.1 would take the 0.25.1 board for its own build.
-    const pkg = join(world.root, 'next-package')
-    for (const part of ['bin', 'scripts', 'hooks']) cpSync(join(repoRoot, part), join(pkg, part), { recursive: true })
-    const manifest = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8'))
-    if (manifest.version === '0.25.1') manifest.version = '0.25.2'
-    writeFileSync(join(pkg, 'package.json'), `${JSON.stringify(manifest, null, 2)}\n`)
-    const launcher = join(pkg, 'bin', 'agent-board.mjs')
-    return await new Promise((done, failed) => {
-      const began = performance.now()
-      const child = spawn(process.execPath, [launcher, '--data-dir', dirname(board), '--serve', '--no-open'], { env, cwd: world.root, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
-      let out = '', errors = '', firstMs, answeredAt, openMs, shown
-      const timer = setTimeout(() => child.kill(), 120_000)
-      child.stdout.setEncoding('utf8').on('data', chunk => {
-        firstMs ??= performance.now() - began
-        out += chunk
-        if (shown === undefined && out.includes('[y/N]')) {
-          shown = out.slice(0, out.indexOf('[y/N]') + 5)
-          answeredAt = performance.now()
-          child.stdin.end('y\n')
-        }
-        if (shown === undefined && /\n(Agent Board .*\n)/.test(out)) {
-          shown = out.slice(0, out.search(/\nAgent Board /) + 1) + /\n(Agent Board .*)\n/.exec(out)[1]
-          answeredAt = performance.now()
-          child.stdin.end()
-        }
-        if (answeredAt !== undefined && openMs === undefined && /http:\/\/127\.0\.0\.1:\d+/.test(out.slice(out.indexOf(shown) + shown.length))) openMs = performance.now() - answeredAt
-      })
-      child.stderr.setEncoding('utf8').on('data', chunk => { errors += chunk })
-      child.once('error', failed)
-      child.once('close', status => {
-        clearTimeout(timer)
-        done({ status, text: shown ?? out, firstMs, openMs, errors, all: out })
-      })
+    result = await launch({ world, board, at })
+    return result
+  } finally {
+    const cleanupError = await cleanup({ world, launcher: at.launcher, dataDir: dirname(board) })
+    if (cleanupError && result) result.cleanupError = cleanupError
+    // On a failed update there is no verdict to carry it: say it here.
+    else if (cleanupError) process.stderr.write(`Cleanup failed: ${cleanupError.stack ?? cleanupError}\n`)
+  }
+}
+
+const homeOf0251 = async () => (await import('./home-0251.mjs')).home0251()
+
+// Starts this tree's launcher on the 0.25.1 home's board and answers its update question.
+const launchUpdate = async ({ world, board, at }) => {
+  // The launcher reads a terminal only through isTTY; setup through its own test seam, which the world's test pid opens.
+  const terminal = join(world.root, 'terminal.cjs')
+  writeFileSync(terminal, `if (/[\\\\/]bin[\\\\/]agent-board\\.mjs$/.test(process.argv[1] || '')) { process.stdin.isTTY = true; process.stdout.isTTY = true }\n`)
+  const env = { ...world.env, NODE_OPTIONS: `--require ${JSON.stringify(terminal)}`, AGENT_BOARD_SETUP_TTY: '1' }
+  // This tree as the next release: a package still numbered 0.25.1 would take the 0.25.1 board for its own build.
+  const pkg = join(world.root, 'next-package')
+  for (const part of ['bin', 'scripts', 'hooks']) cpSync(join(repoRoot, part), join(pkg, part), { recursive: true })
+  const manifest = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8'))
+  if (manifest.version === '0.25.1') manifest.version = '0.25.2'
+  writeFileSync(join(pkg, 'package.json'), `${JSON.stringify(manifest, null, 2)}\n`)
+  const launcher = at.launcher = join(pkg, 'bin', 'agent-board.mjs')
+  return await new Promise((done, failed) => {
+    const began = performance.now()
+    const child = spawn(process.execPath, [launcher, '--data-dir', dirname(board), '--serve', '--no-open'], { env, cwd: world.root, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+    let out = '', errors = '', firstMs, answeredAt, openMs, shown
+    const timer = setTimeout(() => child.kill(), 120_000)
+    child.stdout.setEncoding('utf8').on('data', chunk => {
+      firstMs ??= performance.now() - began
+      out += chunk
+      if (shown === undefined && out.includes('[y/N]')) {
+        shown = out.slice(0, out.indexOf('[y/N]') + 5)
+        answeredAt = performance.now()
+        child.stdin.end('y\n')
+      }
+      if (shown === undefined && /\n(Agent Board .*\n)/.test(out)) {
+        shown = out.slice(0, out.search(/\nAgent Board /) + 1) + /\n(Agent Board .*)\n/.exec(out)[1]
+        answeredAt = performance.now()
+        child.stdin.end()
+      }
+      if (answeredAt !== undefined && openMs === undefined && /http:\/\/127\.0\.0\.1:\d+/.test(out.slice(out.indexOf(shown) + shown.length))) openMs = performance.now() - answeredAt
     })
-  } finally { await world.close() }
+    child.stderr.setEncoding('utf8').on('data', chunk => { errors += chunk })
+    child.once('error', failed)
+    child.once('close', status => {
+      clearTimeout(timer)
+      done({ status, text: shown ?? out, firstMs, openMs, errors, all: out })
+    })
+  })
 }
 
 export const updateVerdict = ({ status, text, firstMs, openMs }) => {
@@ -203,11 +252,7 @@ const argument = name => {
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1] && argument('--mode') === 'update-0251') {
-  const result = await updateOf()
-  const { isPassing, line } = updateVerdict(result)
-  process.stdout.write(`${line}\n`)
-  if (!isPassing) process.stderr.write(`${result.all}\n${result.errors}`)
-  if (!isPassing) process.exitCode = 1
+  process.exitCode = await runUpdateMode({ out: text => process.stdout.write(text), err: text => process.stderr.write(text) })
 } else if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const preset = argument('--preset') ?? 'huge'
   const kind = Object.keys(OUTPUTS).find(name => process.argv.includes(`--${name}`)) ?? 'print'

@@ -48,6 +48,8 @@ import type { SettingsAgentControl } from './settings-agents'
 import { APPROVAL_DRAW_MS, APPROVAL_GRACE_MS, APPROVAL_KEY_MS, APPROVAL_MAX, APPROVAL_PAGE_MS, APPROVAL_PRESS_MS, APPROVAL_SECRET_MS, APPROVAL_WINDOW_MS, approvalOf, approvalPlace, approvalsOffFile, approvalsPayload, approvalsRefusedFile, approvalRefusalNote, approvalTitle, decisionOf, isAskingMode, journalStep, parseApprovalRefusal, pressProblem, readAsk, readPress } from '../hooks/approvals'
 import type { Approval, ApprovalDecision, ApprovalRefusal, ApprovalRefusalReason } from '../hooks/approvals'
 
+import type { LockRepair } from './doctor-fix'
+
 export type ServeOptions = {
   allowResume?: boolean
   // The receivers' records in place of the built-in ones (the tests' stand-in, see board-cli.ts).
@@ -102,6 +104,7 @@ export type ServeOptions = {
   // write (the note the terminal board shows), or null for an error of any other kind. A phone
   // on the network is told the file's name only, as it is never told progress.md's path.
   failure: (error: unknown, isLan: boolean) => string | null
+  repairLock?: () => LockRepair
   // False when the server cannot be found again (its address file could not be written): it
   // stops then, rather than run on where no one can reach it.
   onReady: (url: string, port: number) => boolean
@@ -699,6 +702,31 @@ export const startServer = (o: ServeOptions): void => {
     pageSessions.set(candidate, now)
     return candidate
   }
+  // One use of a one-use code, by GET /open/<code> or POST /api/redeem (#2273): the page session it
+  // mints, or '' for a code used, expired or never made. A used code with a key is a replay of the
+  // board's own window's code, and turns approvals off.
+  const redeemOpenCode = (code: string): string => {
+    if (!/^[\w-]{16,128}$/.test(code)) return ''
+    const now = clockNow()
+    const entry = openLinks.get(code)
+    if (entry === undefined) return ''
+    if (entry.until < now) {
+      openLinks.delete(code)
+      return ''
+    }
+    if (entry.used) {
+      if (entry.pairKey !== '') turnApprovalsOff()
+      return ''
+    }
+    if (entry.pairKey !== '') entry.used = true
+    else openLinks.delete(code)
+    redeemWaiters.get(code)?.()
+    launching.delete(code)
+    const session = mintPageSession(now)
+    loadedAt = Date.now()
+    lastSeen = loadedAt
+    return session
+  }
   // A host asked for an approval since the board started: only then does an open page that cannot
   // answer one make the board script open another.
   let hasAsked = false
@@ -925,6 +953,25 @@ export const startServer = (o: ServeOptions): void => {
     const side = isLan ? lan : null
     if (isLan && side === null) return json(res, 404, {})
     const hosts = side === null ? localHosts(port) : [side.host]
+    // The board's own window carries its one-use code after the # (`/#o=<code>`, #2273), so no title
+    // shows it: the page trades it here for its session. Before the token check, as the page holds
+    // none yet; a browser page always sends its Origin with a POST. A refusal for the request's shape
+    // uses nothing up.
+    if (url.pathname === '/api/redeem') {
+      if (isLan) return json(res, 403, {})
+      if (!hosts.includes((req.headers.host ?? '').toLowerCase())) return json(res, 421, {})
+      if (req.method !== 'POST') return json(res, 405, {})
+      const origin = text(req.headers.origin)
+      if (origin === '' || !hosts.some(host => origin.toLowerCase() === `http://${host}`)) return json(res, 403, {})
+      if (!/^application\/json\s*(?:;|$)/i.test(text(req.headers['content-type']))) return json(res, 415, {})
+      if (isMoved) return json(res, 410, { moved: true })
+      const body = await readBody(req)
+      // The board may have moved while the body arrived: a moved board uses no code.
+      if (isMoved) return json(res, 410, { moved: true })
+      if (body === null) return json(res, 400, {})
+      const session = redeemOpenCode(text(body.code))
+      return session === '' ? json(res, 403, {}) : json(res, 200, { session })
+    }
     if (!isLan && url.pathname.startsWith('/open/')) {
       if (!hosts.includes((req.headers.host ?? '').toLowerCase())) return json(res, 421, {})
       if (req.method !== 'GET') return json(res, 405, {})
@@ -942,26 +989,8 @@ export const startServer = (o: ServeOptions): void => {
         })
         res.end(servePage(o.s, nonce, false, o.idleMs, o.language?.(), o.isLangOverridden?.() ?? false, ''))
       }
-      const code = url.pathname.slice('/open/'.length)
-      if (!/^[\w-]{16,128}$/.test(code)) return deadLink()
-      const now = clockNow()
-      const entry = openLinks.get(code)
-      if (entry === undefined) return deadLink()
-      if (entry.until < now) {
-        openLinks.delete(code)
-        return deadLink()
-      }
-      if (entry.used) {
-        if (entry.pairKey !== '') turnApprovalsOff()
-        return deadLink()
-      }
-      if (entry.pairKey !== '') entry.used = true
-      else openLinks.delete(code)
-      redeemWaiters.get(code)?.()
-      launching.delete(code)
-      const session = mintPageSession(now)
-      loadedAt = Date.now()
-      lastSeen = loadedAt
+      const session = redeemOpenCode(url.pathname.slice('/open/'.length))
+      if (session === '') return deadLink()
       const nonce = randomBytes(16).toString('base64')
       res.writeHead(200, {
         ...HEADERS,
@@ -1319,7 +1348,7 @@ export const startServer = (o: ServeOptions): void => {
         let isRedeemed = false
         const redeemed = new Promise<void>(done => redeemWaiters.set(openCode, () => { isRedeemed = true; done() }))
         launching.set(openCode, Infinity)
-        const tried = await o.open(`http://127.0.0.1:${port}/open/${openCode}${key === '' ? '' : `#k=${key}`}`, body.asApp === true).catch(() => false)
+        const tried = await o.open(`http://127.0.0.1:${port}/#o=${openCode}${key === '' ? '' : `&k=${key}`}`, body.asApp === true).catch(() => false)
         // An 'unknown' launch may still bring a window: like 'started', its link and key are kept
         // until the window loads them or they expire (OPEN_LINK_MS, APPROVAL_KEY_MS), and the caller
         // launches no second window (#2141).
@@ -1458,6 +1487,11 @@ export const startServer = (o: ServeOptions): void => {
     // A press that met a file the board could not read or write is answered with why; any other
     // error stays a bare server error.
     try {
+      if (url.pathname === '/api/repair-lock') {
+        if (isLan || !req.headers.origin) return json(res, 403, {})
+        const result = o.repairLock?.() ?? { status: 'failed', note: o.s.sharedLockRepairFailed }
+        return json(res, result.status === 'repaired' ? 200 : result.status === 'busy' ? 409 : 500, { note: result.note })
+      }
       if (url.pathname === '/api/agents/setup' || url.pathname === '/api/agents/remove') {
         if (isLan) return json(res, 403, {})
         if (o.agents === undefined) return json(res, 400, { note: o.s.settingsAgentInvalid })
@@ -1584,13 +1618,14 @@ export const startServer = (o: ServeOptions): void => {
       }
     } catch (error) {
       const code = (error as { code?: unknown } | null)?.code
+      if (url.pathname === '/api/repair-lock') return json(res, 500, { note: o.s.sharedLockRepairFailed })
       if (url.pathname === '/api/act' && body.type === 'message' && ['EPERM', 'EBUSY', 'EAGAIN'].includes(String(code))) return json(res, 503, { error: 'MESSAGE_STORE_BUSY' })
       const note = o.failure(error, isLan)
       if (note === null) {
         process.stderr.write(`${error instanceof Error ? error.stack : String(error)}\n`)
         return json(res, 500, { note: o.s.pressFailed })
       }
-      return json(res, 409, { note })
+      return json(res, 409, { note, ...((error as { isSharedLockBlocked?: boolean } | null)?.isSharedLockBlocked === true ? { isSharedLockBlocked: true } : {}) })
     }
     // Only the board script on the computer opens the page to the network: it asks with the
     // computer's token and no Origin, which a script on a web page always sends.

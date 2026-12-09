@@ -711,7 +711,7 @@ test('the status line leads with cross-session waiting alerts and active step te
   const projects = parseProgress('## 求職\n### Google 暑期實習\n> 截止 10-18\n- [?] 推薦信\n')
   const line = statusLine(buildView(projects, [], { ...working(), pr: PR }, NOW))
   // Waiting & due alerts lead before the current session's step count + next step text.
-  expect(line).toBe('● 1 件等你 · 1 件快到期 · 1/2 · 寫 Mod · PR #12 · CI 失敗 2 · 要求修改')
+  expect(line).toBe('⚠ 1 件等你 · 1 件快到期 · 1/2 · 寫 Mod · PR #12 · CI 失敗 2 · 要求修改')
   expect(statusLine(buildView([], [], null, NOW))).toBe(undefined)
   // One open step shows progress count + step text without duplicating statusPrefix.
   let one = emptyMirror(SESSION, 'persona_framework', NOW, '/w/repo')
@@ -728,7 +728,7 @@ test('the status line leads with cross-session waiting alerts and active step te
   const waitingTwo = parseProgress('## repo-a\n<!-- auto session=aa110011 agent=codex state=waiting updated=2026-10-16T11:55:00Z -->\n### Task A\n- [?] First question?\n<!-- /auto session=aa110011 -->\n\n## repo-b\n<!-- auto session=bb220022 agent=gemini state=waiting updated=2026-10-16T11:55:00Z -->\n### Task B\n- [?] Second question?\n<!-- /auto session=bb220022 -->\n')
   for (const s of Object.values(STRINGS)) {
     const hud = statusLine(buildView(waitingTwo, [], { ...eight, title: '檢索四種做法評測', state: 'working' }, NOW, 0, {}, s), s)
-    expect(hud).toBe(`● ${s.statusWaiting(2)} · 6/8 · 跑 hybrid rerank 基準`)
+    expect(hud).toBe(`⚠ ${s.statusWaiting(2)} · 6/8 · 跑 hybrid rerank 基準`)
     expect(hud).not.toContain(s.statusPrefix)
     expect(hud).not.toMatch(/[━─╸]/)
   }
@@ -2733,11 +2733,11 @@ test('the board for other agents puts what waits on you first, then each project
   const now = Date.parse('2026-10-17T08:45:00Z')
   const pending = peekInbox([
     { name: 'gemini-turn-1-1.json', body: JSON.stringify({ session_id: 'g1', cwd: '/w/docs-site', prompt: 'Fix the links', prompt_response: 'Fixed 12 broken links.' }), at: 1 },
-    { name: 'openclaw-turn-2-1.json', body: JSON.stringify({ session_id: 'o1', cwd: '/h/.openclaw/workspace', last_assistant_message: 'Done. Ship it to staging now?' }), at: 2 },
+    { name: `openclaw-turn-${now}-1.json`, body: JSON.stringify({ session_id: 'o1', cwd: '/h/.openclaw/workspace', last_assistant_message: 'Done. Ship it to staging now?' }), at: now },
   ])
   const text = boardText(buildView(parseProgress(BOARD_FILE), [], null, now, 0, {}, STRINGS.en), pending, STRINGS.en, { width: 80, isColor: false })
   const at = (part: string): number => text.indexOf(part)
-  expect(text.startsWith('Progress  ● 2 waiting')).toBe(true)
+  expect(text.startsWith('Progress  ⚠ 2 waiting')).toBe(true)
   expect(at('api-gateway · Codex › Rate-limit the public endpoints')).toBeGreaterThan(at('Waiting on you'))
   expect(text).toContain('[Choose] Per-key limit — 100 or 300 a minute?')
   expect(text).toContain('OpenClaw · OpenClaw\n    Ship it to staging now?')
@@ -2794,6 +2794,83 @@ test('a reply that is the printed board and a sentence is a look at the board, a
   expect(isBoardTurn(said('我想看一下目前所有專案的進度', `\`\`\`\n${zh}\`\`\`\n\n先回 persona_framework 的 T10：三個重判決定還等你拍板。`)!)).toBe(true)
   expect(isBoardTurn(said('where do things stand?', `${board}\nThe rate limit question needs you first.`)!)).toBe(true)
   expect(isBoardTurn(said('看進度', `${'進度  ● 0 等你  ▸ 0 進行中  ⚑ 0 快到期  ✓ 0 今天完成'}\n\n${ZH_TW.nothingForYou}\n\n${ZH_TW.empty}\n`)!)).toBe(true)
+  // The board's status marks since #2270 (⚠ ◐ ● ⊗): a board printed today is a look at the board too.
+  const marked = 'Progress  ⚠ 2 waiting  ◐ 5 in progress  ⚑ 0 due soon  ✓ 1 done today\n\n⚠ Waiting on you\n  api-gateway › Rate limits\n    [Choose] 100 or 300 a minute?\n\n⊗ Needs you\n  api-gateway › Deploy\n\n● Turns in the inbox not summed up yet\n'
+  expect(isBoardTurn(said('where do things stand?', `${marked}\nThe rate limit question needs you first.`)!)).toBe(true)
+  expect(isBoardTurn(said('看進度', `\`\`\`\n${'進度  ⚠ 0 等你  ◐ 0 進行中  ⚑ 0 快到期  ✓ 0 今天完成'}\n\n${ZH_TW.nothingForYou}\n\`\`\``)!)).toBe(true)
+  expect(isBoardTurn(said('add rate limiting', `Added the token bucket middleware and its tests; the limit is in config now.\n\n\`\`\`\n${marked}\`\`\``)!)).toBe(false)
+  // An agent's own warning after the board is not a board line, so a long one is still work told beside it.
+  const warning = `⚠ ${'The staging deploy failed twice on the migration step, so I rolled it back, pinned the driver, and the release now waits for your call on the schema change. '.repeat(2)}`
+  expect(isBoardTurn(said('where do things stand?', `${marked}\n${warning}`)!)).toBe(false)
+  // A one-line report of the agent's own work with the same marks has no board words after its counts, so it is work.
+  const rollout = '⚠ 2 deployments failed  ◐ 1 rollback running  ⚑ 3 follow-ups  ✓ 5 smoke tests passed'
+  expect(isBoardAnswer(rollout)).toBe(false)
+  expect(isBoardTurn(said('Summarize the rollout', rollout)!)).toBe(false)
+  expect(isBoardTurn(said('Summarize the rollout', `\`\`\`\n${rollout}\n\`\`\``)!)).toBe(false)
+  // The board's own words with more words after them are a report too: a count line is the whole line the board prints.
+  const worded = '⚠ 2 waiting for approval  ◐ 1 in progress on staging  ⚑ 3 due soon for production  ✓ 5 done today after fixing deployment retries'
+  expect(isBoardAnswer(worded)).toBe(false)
+  expect(isBoardTurn(said('Summarize the rollout', worded)!)).toBe(false)
+  expect(isBoardTurn(said('Summarize the rollout', `Progress  ${worded}`)!)).toBe(false)
+  // The line the board prints, its queued count included, is still the board.
+  expect(isBoardAnswer('Progress  ⚠ 1 waiting  ◌ 2 queued  ◐ 0 in progress  ⚑ 0 due soon  ✓ 3 done today')).toBe(true)
+  expect(isBoardAnswer('进度  ⚠ 1 等你  ◌ 2 项排队中  ◐ 0 进行中  ⚑ 0 快到期  ✓ 3 今天完成')).toBe(true)
+  // Extra words in one middle field are a report too, not only after the last count.
+  expect(isBoardAnswer('Progress  ⚠ 1 waiting  ◐ 0 in progress on staging  ⚑ 0 due soon  ✓ 3 done today')).toBe(false)
+  // A board printed for a color terminal (FORCE_COLOR or a TTY) carries color codes, and an answer that holds a code or
+  // any other control character is the agent's own (#2270): rounds 4 to 9 each found a way a code or a control hid work
+  // beside the board. An agent's tool output is a pipe, printed with no colors, and a look taken for work only leaves a
+  // block the person archives.
+  const colorView = buildView(parseProgress(BOARD_FILE), [], null, Date.parse('2026-10-17T08:45:00Z'), 0, {}, STRINGS.en)
+  const painted = boardText(colorView, [], STRINGS.en, { width: 80, isColor: true }).split('\n')[0] ?? ''
+  expect(painted).toContain('\u001b[')
+  expect(isBoardAnswer(painted)).toBe(false)
+  const paintedBoard = boardText(colorView, [], STRINGS.en, { width: 80, isColor: true })
+  expect(isBoardAnswer(paintedBoard)).toBe(false)
+  expect(isBoardAnswer(`\`\`\`\n${paintedBoard}\`\`\``)).toBe(false)
+  // Every way a code or a control hid work beside the board is work: a colored log line, list item or fence, a code
+  // that is not a color, an 8-bit CSI, colons for separators, hidden or same-color text, a board color after the
+  // board, a code on the line with the board's address, and a lone carriage return.
+  const countWords = 'Progress  ⚠ 1 waiting  ◐ 0 in progress  ⚑ 0 due soon  ✓ 3 done today'
+  const boardInk = painted.slice(0, painted.indexOf('m') + 1)
+  const colorLog = `${countWords}\n\u001b[33m    deploy: ${'rolled out api-gateway to staging, retried the health check three times and promoted the canary; '.repeat(2)}\u001b[0m`
+  expect(isBoardAnswer(colorLog)).toBe(false)
+  expect(isBoardTurn(said('Summarize the rollout', colorLog)!)).toBe(false)
+  const colorDone = `\`\`\`\n${countWords}\n\`\`\`\n\u001b[33m  - Deployed the canary\u001b[0m`
+  expect(isBoardAnswer(colorDone)).toBe(false)
+  expect(isBoardTurn(said('Summarize the rollout', colorDone)!)).toBe(false)
+  expect(isBoardAnswer(`\`\`\`\n${countWords}\n\u001b[33m  \`\`\`\u001b[0m\nDeployed the canary.`)).toBe(false)
+  expect(isBoardAnswer(`\`\`\`\n${countWords}\n\`\`\`\n\u001b[2K- Deployed the canary`)).toBe(false)
+  expect(isBoardAnswer(`\`\`\`\n\u001b[38:2::255:0:0m${countWords}\u001b[0m\n\`\`\`\n\u009b2K- Deployed the canary`)).toBe(false)
+  expect(isBoardAnswer(`\`\`\`\n${countWords}\n\`\`\`\n\u001b[38:2::255:0:0m- Deployed the canary\u001b[0m`)).toBe(false)
+  expect(isBoardAnswer(`\u001b[8m${countWords}\u001b[0m\nPatched the 429 handler and reran the suite, all green.`)).toBe(false)
+  expect(isBoardAnswer(`\u001b[38;2;0;0;0m${countWords}\u001b[0m\nPatched the 429 handler and reran the suite.`)).toBe(false)
+  expect(isBoardAnswer(`\u001b[8mHere \u001b[0mpatched the 429 handler\u001b[8m:\u001b[0m\n${countWords}`)).toBe(false)
+  expect(isBoardAnswer(`${countWords}\n${boardInk}Deployed the canary.\u001b[0m`)).toBe(false)
+  expect(isBoardAnswer(`${countWords}\n\u001b[2K- Deployed the canary: http://127.0.0.1:47011/?t=abc123`)).toBe(false)
+  expect(isBoardAnswer(`Here is the board:\rDeployed the canary:\n${countWords}`)).toBe(false)
+  // The answer must read as the board both as written and with the text a terminal does not show gone, so a zero-width,
+  // blank or format character cannot hide a list item, a fence or an indent beside it.
+  expect(isBoardAnswer(`\`\`\`\n${countWords}\n\`\`\`\n\u200b- Deployed the canary`)).toBe(false)
+  expect(isBoardAnswer(`\`\`\`\n${countWords}\n\`\`\`\n\u2800- Deployed the canary`)).toBe(false)
+  expect(isBoardAnswer(`${countWords}\n\n\ufff9- Deployed the canary`)).toBe(false)
+  expect(isBoardAnswer(`${countWords}\n\n\`\u200b\`\`\nok 12 rate limit\n\`\u200b\`\``)).toBe(false)
+  expect(isBoardAnswer(`${countWords}\n\u200b    deploy: ${'rolled out api-gateway to staging and promoted the canary; '.repeat(4)}`)).toBe(false)
+  // A joined emoji or a variation selector in a title is still the board, as is a board with Windows line ends.
+  expect(isBoardAnswer(`${countWords}\n  ▸ Pair on the 👩\u200d💻 rollout ☕\ufe0f`)).toBe(true)
+  expect(isBoardAnswer(boardText(colorView, [], STRINGS.en, { width: 80, isColor: false }).replace(/\n/g, '\r\n'))).toBe(true)
+  // The chat board's `+N more` line is told after the board, so a list item after it is still work.
+  expect(isBoardAnswer(`${countWords}\n+1 more\n  - Deployed the canary`)).toBe(false)
+  // A short line after the board, bold or not, is still an aside.
+  expect(isBoardAnswer(`${countWords}\nWant me to archive the done ones?`)).toBe(true)
+  expect(isBoardAnswer(`${countWords}\n**Two** are waiting on you.`)).toBe(true)
+  // A short board with a task done lately, printed with no colors, is the board in every language.
+  const doneLately = `${BOARD_FILE}\n## docs\n<!-- auto session=77aa88bb agent=claude state=done updated=2026-10-17T08:20:00Z -->\n### Fix the README links\n- [x] Links fixed\n<!-- /auto session=77aa88bb -->\n`
+  for (const s of [STRINGS.en, STRINGS['zh-TW'], STRINGS['zh-CN']]) {
+    const recent = boardText(buildView(parseProgress(doneLately), [], null, Date.parse('2026-10-17T08:45:00Z'), 0, {}, s), [], s, { width: 80, isColor: false })
+    expect(recent).toContain(s.sectionRecent)
+    expect(isBoardAnswer(recent)).toBe(true)
+  }
   // Work done in the same turn is told before the board, or at more length after it.
   const report = 'Added the token bucket middleware to every public route, wrote tests for the 429 path and the Retry-After header, and moved the limits into config so staging and production can differ. The per-key limit still needs your call.'
   expect(isBoardTurn(said('add rate limiting, then show me the board', `${report}\n\n\`\`\`\n${board}\`\`\``)!)).toBe(false)
@@ -2999,10 +3076,10 @@ test('chat redaction masks the credential forms it knows, drops tokens from link
 })
 
 test('a chat board puts the questions first, each with its project and agent, and leaves answered and hidden ones out', () => {
-  const pending = peekInbox([{ name: 'openclaw-turn-2-1.json', body: JSON.stringify({ session_id: 'o1', cwd: '/h/.openclaw/workspace', last_assistant_message: 'Done. Ship it to staging now?' }), at: 2 }])
+  const pending = peekInbox([{ name: `openclaw-turn-${CHAT_NOW}-1.json`, body: JSON.stringify({ session_id: 'o1', cwd: '/h/.openclaw/workspace', last_assistant_message: 'Done. Ship it to staging now?' }), at: CHAT_NOW }])
   const text = chatText(chatView(CHAT_FILE), pending, [], STRINGS.en, '/home/jane')
   const at = (part: string): number => text.indexOf(part)
-  expect(text.startsWith('Progress  ● 3 waiting  ▸ 1 in progress  ⚑ 0 due soon  ✓ 0 done today\n\n● Waiting on you\n')).toBe(true)
+  expect(text.startsWith('Progress  ⚠ 3 waiting  ◐ 1 in progress  ⚑ 0 due soon  ✓ 0 done today\n\n⚠ Waiting on you\n')).toBe(true)
   expect(text).toContain('  api-gateway · codex › Rate-limit the public endpoints\n    [Choose] Per-key limit — 100 or 300 a minute?\n')
   expect(text).toContain('  docs-site · gemini › Fix the broken links\n    [Confirm] Publish the fixed pages, OK?\n')
   expect(text).toContain('  OpenClaw · openclaw\n    Ship it to staging now?\n')
@@ -3014,7 +3091,7 @@ test('a chat board puts the questions first, each with its project and agent, an
   const answered = chatText(chatView(CHAT_FILE, ['a1b2c3d4 2 Per-key limit — 100 or 300 a minute?']), [], [], STRINGS.en, '/home/jane')
   expect(answered).not.toContain('Per-key limit')
   expect(answered).toContain('[Confirm] Publish the fixed pages, OK?')
-  expect(answered.startsWith('Progress  ● 1 waiting  ▸ 1 in progress')).toBe(true)
+  expect(answered.startsWith('Progress  ⚠ 1 waiting  ◐ 1 in progress')).toBe(true)
   // They are counted, as on the terminal board, after the questions that remain.
   expect(answered).toContain('    [Confirm] Publish the fixed pages, OK?\n  1 answered, hidden\n')
   // Its task goes on with the work that is not waiting, and its next step is the one after the question.
@@ -3157,7 +3234,7 @@ test('a token in a waiting reply is hidden before its question is picked and cut
     ['npm', 'abcdefghijklmnopqrstuvwxyz0123456789'].join('_'),
     ['hf', 'abcdefghijklmnopqrstuvwxyz0123456'].join('_'),
   ]
-  const reply = (answer: string) => [{ name: 'openclaw-turn-2-1.json', body: JSON.stringify({ session_id: 'o1', cwd: '/h/.openclaw/workspace', last_assistant_message: answer }), at: 2 }]
+  const reply = (answer: string) => [{ name: `openclaw-turn-${CHAT_NOW}-1.json`, body: JSON.stringify({ session_id: 'o1', cwd: '/h/.openclaw/workspace', last_assistant_message: answer }), at: CHAT_NOW }]
   const told = (answer: string): string => chatText(chatView(CHAT_FILE), peekInbox(reply(answer), undefined, text => redact(text, home)), [], STRINGS.en, home)
   for (const token of tokens) {
     const text = told(`Done.\n\nShould I set it to ${token} in CI?`)
@@ -3204,7 +3281,7 @@ test('a session started in the home folder is shown as ~, not by the person’s 
 ### Dark mode
 - [~] Settings page
 `
-  const pending = peekInbox([{ name: 'openclaw-turn-2-1.json', body: JSON.stringify({ session_id: 'o1', cwd: 'C:\\Users\\Jane Doe', last_assistant_message: 'Ship it now?' }), at: 2 }])
+  const pending = peekInbox([{ name: `openclaw-turn-${CHAT_NOW}-1.json`, body: JSON.stringify({ session_id: 'o1', cwd: 'C:\\Users\\Jane Doe', last_assistant_message: 'Ship it now?' }), at: CHAT_NOW }])
   const text = chatText(chatView(file), pending, ['Jane Doe · Tidy the notes: Sort the files', 'acme-web · Dark mode: Theme'], STRINGS.en, 'C:\\Users\\Jane Doe', true)
   expect(text).toContain('  ~ · hermes › Chat with Hermes\n')
   expect(text).toContain('  ~ · openclaw\n    Ship it now?\n')
@@ -3540,6 +3617,38 @@ test('the setup status in every language names each agent, its hook, what it sti
     for (const text of [s.setupNodeMissing(NODE_MIN), s.setupNodeOld('v16.20.2', NODE_MIN), s.setupBoardNeedsNode(NODE_MIN)]) expect(text).toContain(String(NODE_MIN))
     expect(s.setupNodeOld('v16.20.2', NODE_MIN)).toContain('v16.20.2')
     expect(s.setupStatusHint).toContain('/progress connect status')
+  }
+})
+
+// #2359: the reply to a hand-run connect from a plugin update from 0.25.1 was 10 lines and 547 characters; the caps (#2148) are 6 and 400.
+test('the reply to a hand-run connect keeps only what the person must act on, in at most 6 lines and 400 characters', () => {
+  const path = 'C:\\Users\\runneradmin\\AppData\\Local\\Temp\\agent-board-e2e-AbCdEf\\home\\.claude\\agent-board.mjs'
+  const codexAgent = { agent: 'codex', label: 'Codex', hook: 'configured' as const, board: 'ready' as const }
+  const state = {
+    agents: [
+      codexAgent,
+      { agent: 'cursor', label: 'Cursor', hook: 'setup' as const, board: 'none' as const },
+      { agent: 'hermes', label: 'Hermes Agent', hook: 'configured' as const, board: 'ready' as const },
+      { agent: 'openclaw', label: 'OpenClaw', hook: 'configured' as const, board: 'ready' as const },
+    ],
+    problems: [{ key: 'codex:approval', message: 'setupCodexApproval' as const, args: [] as [] }],
+    node: 'v24.1.0',
+  }
+  for (const s of Object.values(STRINGS)) {
+    const text = [s.connectDone(['Codex', 'Hermes Agent', 'OpenClaw'].join(s.listSep)), s.boardEverywhere(path), ...setupLines(state, s, true, true)].join('\n')
+    expect(text.split('\n').length <= 6).toBe(true)
+    // English words are longer: its first two lines alone pass 300 characters, so the character cap is the Chinese tables'.
+    if (s.lang !== 'en') expect(text.length <= 400).toBe(true)
+    // Each thing the person must do is said once, and Codex's approval only by its problem.
+    for (const once of [s.setupHermesTrust, s.setupOpenclawRestart, s.setupManaged, s.setupCodexApproval()]) expect(text.split(once)).toHaveLength(2)
+    for (const gone of [s.setupHookConfigured, s.setupBoardReady, s.setupCodexTrust, s.setupStatusTitle, s.setupPluginManaged(['Codex'])]) expect(text).not.toContain(gone)
+  }
+  for (const s of Object.values(STRINGS)) {
+    const codex = { agents: [codexAgent], problems: [], node: null }
+    // Nothing to say: no title and no agent line. Without the approval problem, Codex's own line still asks for it.
+    expect(setupLines({ ...codex, codexTrusted: true }, s, true, true)).toEqual([])
+    expect(setupLines(codex, s, true, true)).toEqual([s.setupAgentsBrief([s.setupAgent('Codex', [s.setupCodexTrust])])])
+    expect(setupLines(codex, s)).toEqual([s.setupStatusTitle, s.setupAgent('Codex', [s.setupHookConfigured, s.setupCodexTrust, s.setupBoardReady])])
   }
 })
 

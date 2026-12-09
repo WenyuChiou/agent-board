@@ -788,28 +788,28 @@ test('parseProgress -> buildView -> serveModel orders cards by updated= age, put
   ledger = observeQuestions(ledger, olderOnly, null, [], now - 10 * day).ledger
   ledger = observeQuestions(ledger, projects, null, [], now).ledger
 
-  // With staleMs covering the 30-day block, observedTime flows updated= into ask.at so it ranks before the 5-min AI card and manual step.
+  // Keep the 30-day block live so the five-day rule alone moves its question.
   const view = buildView(projects, ['alpha-repo'], null, now, 0, {}, s, [], {}, ledger, undefined, [], new Set(), undefined, 60 * day)
   const model = serveModel(view, [], s, new Set(), false, undefined, false, group)
   const askText = ref => model.asks.find(one => one.key === ref.key)?.text
 
   assert.deepEqual(
     model.view.needs.cards.map(askText),
-    ['Thirty-day-old AI question?', 'Newer AI question?', 'Manual checklist question?'],
-    '30-day updated= AI card precedes 5-min AI card, and AI questions precede hand-kept manual steps',
+    ['Newer AI question?', 'Four-day-old reminder question?', 'Manual checklist question?'],
+    'current AI questions are newest first, ahead of the hand-kept step',
   )
   assert.equal(model.view.needs.olderLabel, 'Earlier 2')
   assert.deepEqual(
     model.view.needs.older.map(ref => [...model.reminder, ...model.older].find(one => one.key === (ref.sourceKey ?? ref.key))?.text),
-    ['Ten-day-old stopped question?', 'Four-day-old reminder question?'],
-    'both >7d stopped/older and 3-7d reminder questions flow into model.view.needs.older',
+    ['Thirty-day-old AI question?', 'Ten-day-old stopped question?'],
+    'both questions past five days flow into model.view.needs.older',
   )
 
   const dom = await pageDom(servePage(s, 'n'), model)
   const walk = node => [node, ...(node.childNodes ?? []).flatMap(walk)]
   const activeCardsList = walk(dom.node('needs')).find(node => node.tag === 'ul' && String(node.className ?? '').split(' ').includes('cards'))
   const cardQuestions = walk(activeCardsList).filter(node => String(node.className ?? '').split(' ').includes('q')).map(node => node.textContent)
-  assert.deepEqual(cardQuestions, ['Thirty-day-old AI question?', 'Newer AI question?', 'Manual checklist question?'])
+  assert.deepEqual(cardQuestions, ['Newer AI question?', 'Four-day-old reminder question?', 'Manual checklist question?'])
   const olderToggle = walk(dom.node('needs')).find(node => node.tag === 'button' && node.textContent === s.groupOlderCount(2))
   assert.ok(olderToggle, 'Earlier 2 opens the older questions')
   const olderFold = olderToggle.parentNode.parentNode.childNodes.find(node => String(node.className ?? '').split(' ').includes('fold'))
@@ -817,7 +817,7 @@ test('parseProgress -> buildView -> serveModel orders cards by updated= age, put
   olderToggle.click()
   assert.equal(olderFold.inert, false)
   assert.ok(olderFold.visibleText.includes('Ten-day-old stopped question?'))
-  assert.ok(olderFold.visibleText.includes('Four-day-old reminder question?'))
+  assert.ok(olderFold.visibleText.includes('Thirty-day-old AI question?'))
 })
 
 test('Redesign 2 pale washi & Yamabuki palette tokens keep terminal LIGHT/DARK untouched', async () => {
@@ -1344,7 +1344,7 @@ test('delivery badges, secondary copy button, coarse-pointer labels, interactive
 
 // #2144: a quiet, editor-like page. The synthetic board below has a question, a working session, an idle plan, two
 // stopped plans and a refused approval, so every section heading and every count is on it.
-const quietBoard = async (lang = 'en', { questions = 1, working = 1, routes = [] } = {}) => {
+const quietBoard = async (lang = 'en', { questions = 1, working = 1, routes = [], edit = () => {} } = {}) => {
   const s = STRINGS[lang]
   const now = Date.UTC(2026, 10, 24, 12, 0, 0)
   const block = (id, agent, state, minutes, title, steps) => [
@@ -1362,6 +1362,7 @@ const quietBoard = async (lang = 'en', { questions = 1, working = 1, routes = []
   const view = buildView(parseProgress(md), ['weather-model'], null, now, 0, {}, s, [], {}, { version: 1, next: 1, records: [], legacy: {} })
   const model = serveModel(view, [], s, new Set(), false, undefined, false, { now, versions: { board: '0.26.0', package: null }, unreadable: [], repoOf: () => '' })
   routes.forEach((send, index) => { model.asks.find(ask => ask.task === `Compare model errors ${index}`).send = send })
+  edit(model)
   const approvals = { cards: [], refusal: { note: 'Synthetic refusal', reason: 'synthetic' }, note: '', isOff: false }
   const html = servePage(s, 'n')
   return { s, html, dom: await pageDom(html, { ...model, approvals }, undefined) }
@@ -1388,10 +1389,10 @@ const control = (node, text) => nodesUnder(node).find(child => child.tag === 'bu
 test('需要你 draws 7 then +N', async () => {
   const { dom } = await quietBoard('zh-TW', { questions: 9, working: 6 })
   const board = dom.node('board')
-  assert.equal(byClass(dom.node('needs'), 'card').length, 7)
-  control(dom.node('needs'), '+2').click()
+  assert.equal(byClass(dom.node('needs'), 'card').length, 5)
+  control(dom.node('needs'), STRINGS['zh-TW'].groupMore(4)).click()
   assert.equal(byClass(dom.node('needs'), 'card').length, 9)
-  assert.equal(control(dom.node('needs'), '+2'), undefined)
+  assert.equal(control(dom.node('needs'), STRINGS['zh-TW'].groupMore(4)), undefined)
   dom.node('view-working').click()
   assert.equal(byClass(board, 'row').length, 5)
   control(board, '+1').click()
@@ -1462,15 +1463,125 @@ test('the sidebar shows no flag icon', async () => {
   assert.doesNotMatch(needs, /M4 14V2\.5|\bflag\b/i)
 })
 
-test('the 需要你 view icon shows a dot only while something waits', async () => {
-  const waiting = await quietBoard('zh-TW')
-  const quiet = await quietBoard('zh-TW', { questions: 0 })
-  for (const one of [waiting, quiet]) {
-    assert.match(one.html, /<svg[^>]*><path[^>]*\/><circle class="inbox-dot" id="needs-dot"[^>]* data-waiting="false"\/>/)
-    assert.equal(declared(styleRules(one.html), '.v-needs .inbox-dot', 'fill'), 'var(--waiting)')
+const contrastOf = (one, two) => {
+  const lum = hex => {
+    const [r, g, b] = [1, 3, 5].map(at => parseInt(hex.slice(at, at + 2), 16) / 255).map(c => c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4)
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
   }
-  assert.equal(waiting.dom.node('needs-dot').getAttribute('data-waiting'), 'true')
-  assert.equal(quiet.dom.node('needs-dot').getAttribute('data-waiting'), 'false')
+  const [hi, lo] = [lum(one), lum(two)].sort((a, b) => b - a)
+  return (hi + 0.05) / (lo + 0.05)
+}
+
+test('status marks: with one waiting ask and one working session, the Needs you tab shows the triangle and 1 and In progress the ring and 1, each with an accessible name', async () => {
+  const { dom, html, s } = await quietBoard('en')
+  for (const where of ['tab', 'side']) {
+    const needs = dom.node(`${where}-mark-needs`)
+    const working = dom.node(`${where}-mark-working`)
+    assert.equal(needs.getAttribute('data-on'), '1', `${where}: the Needs you mark is coloured`)
+    assert.equal(needs.getAttribute('aria-hidden'), 'false', `${where}: screen readers hear the Needs you mark`)
+    assert.equal(working.getAttribute('data-on'), '1', `${where}: the In progress mark is coloured`)
+    assert.equal(working.getAttribute('aria-hidden'), 'false')
+  }
+  for (const [id, name] of [['side-mark-needs', s.markNeeds], ['side-mark-working', s.markWorking], ['tab-mark-working', s.markWorking]]) {
+    assert.ok(html.includes(`id="${id}" data-mark="${id.endsWith('needs') ? 'needs' : 'working'}" data-on="0" role="img" aria-hidden="true" aria-label="${name}"`), id)
+  }
+  assert.equal(dom.node('tab-count-needs').textContent, '1')
+  assert.equal(dom.node('tab-count-working').textContent, '1')
+  // The visible label stays beside the mark, and the mark carries its role in the markup.
+  assert.match(html, /id="tab-needs"[^>]*><span class="stmk" id="tab-mark-needs" data-mark="needs" data-on="0" role="img" aria-hidden="true" aria-label="Needs your input"><\/span><span>Needs you<\/span><span class="s-n" id="tab-count-needs"><\/span><\/button>/)
+  // Each mark is its own shape, so it reads without the colour.
+  const rules = styleRules(html)
+  const masks = ['needs', 'working', 'fresh', 'failed'].map(kind => new RegExp(`\\.stmk\\[data-mark="${kind}"\\]\\[data-on="1"\\]\\{-webkit-mask:url\\("([^"]+)"\\)`).exec(html)?.[1])
+  assert.ok(masks.every(Boolean), 'every mark has a shape')
+  assert.equal(new Set(masks).size, 4, 'no two marks share a shape')
+  assert.equal(declared(rules, '.stmk[data-mark="needs"][data-on="1"]', 'background'), 'var(--mark-needs)')
+  assert.equal(declared(rules, '.stmk[data-mark="working"][data-on="1"]', 'background'), 'var(--mark-work)')
+  assert.equal(declared(rules, '.stmk[data-mark="fresh"][data-on="1"]', 'background'), 'var(--mark-new)')
+  assert.equal(declared(rules, '.stmk[data-mark="failed"][data-on="1"]', 'background'), 'var(--mark-fail)')
+})
+
+test('status marks: at 0 neither tab shows a coloured mark', async () => {
+  const { dom, html } = await quietBoard('zh-TW', { questions: 0, working: 0 })
+  for (const id of ['tab-mark-needs', 'tab-mark-working', 'side-mark-needs', 'side-mark-working']) {
+    assert.equal(dom.node(id).getAttribute('data-on'), '0', `${id} is a muted outline`)
+    assert.equal(dom.node(id).getAttribute('aria-hidden'), 'true', `${id} says nothing to a screen reader`)
+  }
+  assert.equal(dom.node('tab-count-needs').textContent, '')
+  assert.equal(dom.node('tab-count-working').textContent, '')
+  const rules = styleRules(html)
+  assert.equal(declared(rules, '.stmk', 'background'), 'var(--muted)', 'a mark at 0 is muted')
+  assert.ok(declared(rules, '.stmk[data-mark="needs"]', 'mask'), 'Needs you keeps an outline at 0')
+  assert.ok(declared(rules, '.stmk[data-mark="working"]', 'mask'), 'In progress keeps an outline at 0')
+})
+
+test('status marks: each colour pair passes 3:1 against its theme\'s background', () => {
+  for (const [theme, values] of [['light', light], ['dark', dark]]) {
+    for (const mark of ['mark-needs', 'mark-work', 'mark-new', 'mark-fail']) {
+      assert.match(values[mark], /^#[\da-f]{6}$/i, `${theme} ${mark}`)
+      for (const ground of ['ground', 'surface', 'inset']) assert.ok(contrastOf(values[mark], values[ground]) >= 3, `${theme} ${mark} on ${ground}: ${contrastOf(values[mark], values[ground]).toFixed(2)}`)
+    }
+  }
+  assert.deepEqual([light['mark-needs'], dark['mark-needs'], light['mark-work'], dark['mark-work']], ['#B84A14', '#ED6D3D', '#8A5A2B', '#D4A373'])
+  assert.deepEqual([light['mark-new'], dark['mark-new'], light['mark-fail'], dark['mark-fail']], ['#1D4ED8', '#60A5FA', '#B0252B', '#EE5E75'])
+})
+
+test('status marks: a working row turns its ring, a stopped row has no mark', async () => {
+  const { dom, s } = await quietBoard('en')
+  dom.node('view-all').click()
+  const stopped = byClass(dom.node('board'), 'shelf').find(node => byClass(node, 'shelf-head')[0]?.textContent.trimStart().startsWith(s.pgStopped))
+  byClass(stopped, 'shelf-head')[0].click()
+  const markOfRow = title => {
+    const row = byClass(dom.node('board'), 'row').find(node => byClass(node, 'r-title')[0]?.textContent === title)
+    assert.ok(row, title)
+    assert.equal(byClass(row, 'stmk').length, 1, `${title}: one mark, in place of the old dot`)
+    return byClass(row, 'stmk')[0]
+  }
+  const working = markOfRow('Tune the loader 0')
+  assert.equal(working.getAttribute('data-mark'), 'working')
+  assert.equal(working.getAttribute('role'), 'img')
+  assert.equal(working.getAttribute('aria-label'), s.markWorking)
+  assert.equal(working.getAttribute('data-on'), '1', 'the ring is the coloured, turning one')
+  assert.equal(working.getAttribute('aria-hidden'), 'false')
+  const idle = markOfRow('Stopped plan')
+  assert.equal(idle.getAttribute('data-mark'), '')
+  assert.equal(idle.getAttribute('aria-hidden'), 'true')
+})
+
+test('status marks: the working ring turns a full circle, and with reduced motion it stands still as the same open ring', async () => {
+  const { html } = await quietBoard('en')
+  const rules = styleRules(html)
+  const on = '.stmk[data-mark="working"][data-on="1"]'
+  assert.equal(declared(rules, on, 'animation'), 'mk-turn var(--dur-dots) linear infinite', 'the coloured ring turns')
+  assert.ok(rules.some(rule => rule.selector === 'to' && rule.ancestors.some(ancestor => ancestor.includes('@keyframes mk-turn')) && rule.declarations.some(item => item.property === 'transform' && item.value === 'rotate(360deg)')), 'one turn is a full circle')
+  const shapeOf = selector => new RegExp(`${selector.replace(/[.[\]"=]/g, '\\$&')}\\{-webkit-mask:url\\("([^"]+)"\\)`).exec(html)?.[1]
+  assert.ok(shapeOf(on), 'the coloured ring has its shape')
+  assert.notEqual(shapeOf(on), shapeOf('.stmk[data-mark="working"]'), 'the coloured ring is not the muted outline at 0')
+  const reduced = rules.filter(rule => rule.ancestors.some(ancestor => ancestor.includes('prefers-reduced-motion:reduce')))
+  assert.ok(reduced.some(rule => rule.selector.split(',').map(part => part.trim()).includes('*') && rule.declarations.some(item => item.property === 'animation' && item.value === 'none')), 'reduced motion stops the turn')
+  // !important, so it outweighs the more specific rule that turns the ring.
+  assert.match(html, /prefers-reduced-motion:reduce\)\{\*,\*::before,\*::after\{[^}]*animation:none!important/)
+  // Nothing under reduced motion touches the mark's shape or colour, so the ring stays an open ¾ ring, standing still.
+  assert.deepEqual(reduced.filter(rule => rule.selector.includes('stmk')).map(rule => rule.selector), [])
+})
+
+test('status marks: a stuck row carries the red crossed circle, named for screen readers', async () => {
+  // The page reads a row's \`stuck\` field as the producer sends it; set it on a row the page draws as a row.
+  const { dom, s } = await quietBoard('en', { edit: model => { model.stopped.find(row => row.title === 'Stopped plan').stuck = { reason: 'The registry refuses the token' } } })
+  dom.node('view-all').click()
+  const stopped = byClass(dom.node('board'), 'shelf').find(node => byClass(node, 'shelf-head')[0]?.textContent.trimStart().startsWith(s.pgStopped))
+  byClass(stopped, 'shelf-head')[0].click()
+  const rowOf = title => byClass(dom.node('board'), 'row').find(node => byClass(node, 'r-title')[0]?.textContent === title)
+  const row = rowOf('Stopped plan')
+  assert.ok(row, 'the stuck row is on the board')
+  const marks = byClass(row, 'stmk')
+  assert.equal(marks.length, 1)
+  assert.equal(marks[0].getAttribute('data-mark'), 'failed')
+  assert.equal(marks[0].getAttribute('data-on'), '1')
+  assert.equal(marks[0].getAttribute('role'), 'img')
+  assert.equal(marks[0].getAttribute('aria-label'), s.markFailed)
+  assert.equal(marks[0].getAttribute('aria-hidden'), 'false')
+  // The row beside it, with no stuck field, has no mark.
+  assert.equal(byClass(rowOf('Second stopped plan'), 'stmk')[0].getAttribute('data-mark'), '')
 })
 
 test('each view shows its title at 18 px', async () => {

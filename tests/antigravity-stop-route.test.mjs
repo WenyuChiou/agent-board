@@ -60,10 +60,10 @@ const fixture = async (folder, fn) => {
       AGENT_BOARD_TEST_PID: String(process.pid), XDG_RUNTIME_DIR: join(home, 'runtime'),
       LOCALAPPDATA: join(home, 'AppData', 'Local'), APPDATA: join(home, 'AppData', 'Roaming'),
       // The process agy started the hook worker from, as the worker names it, and its row in a synthetic process table (`pid
-      // ppid startMs`): here the test process, its own parent, so the long hold sees agy alive (#2045).
+      // ppid startMs [command line]`): here the test process, its own parent, so the long hold sees agy alive (#2045).
       AGENT_BOARD_HOOK_PARENT: String(process.pid), AGENT_BOARD_TEST_PROCESS_TABLE: join(home, 'process-table.txt'),
     }
-    const addProcess = (pid, ppid, started = Date.now()) => appendFileSync(env.AGENT_BOARD_TEST_PROCESS_TABLE, `${pid} ${ppid} ${started}
+    const addProcess = (pid, ppid, started = Date.now(), command = '') => appendFileSync(env.AGENT_BOARD_TEST_PROCESS_TABLE, `${pid} ${ppid} ${started}${command ? ` ${command}` : ''}
 `)
     writeFileSync(env.AGENT_BOARD_TEST_PROCESS_TABLE, '')
     addProcess(process.pid, process.pid)
@@ -97,7 +97,7 @@ const fixture = async (folder, fn) => {
     const spawnAsync = (event, fields = {}, opts = {}) => new Promise((resolve, reject) => {
       const child = spawn(process.execPath, [script, '--home', home, '--data-dir', root, '--progress-file', progress,
         '--agent', 'antigravity', '--agent-status', '--state', 'waiting', '--event', event,
-        '--hook-deadline', String(opts.deadline ?? Date.now() + (opts.deadlineMs ?? 6000)),
+        '--hook-deadline', String(opts.deadline ?? Date.now() + (opts.deadlineMs ?? 6000)), ...(opts.args ?? []),
       ], { cwd: home, env: { ...env, ...opts.env }, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
       children.add(child)
       let stdout = '', stderr = ''
@@ -532,7 +532,8 @@ test('StopWait worker preserves complete continue stdout when child exits non-ze
     assert.equal(out.reason, 'Accepted board reply')
     const logFile = join(root, 'hook-errors.log')
     assert.equal(existsSync(logFile), true)
-    assert.match(readFileSync(logFile, 'utf8'), /antigravity REPORTER_FAILED\r?\n/)
+    // A wait run names its event, so doctor reads its failure as an answer that may not have arrived (#2392).
+    assert.match(readFileSync(logFile, 'utf8'), /antigravity StopWait REPORTER_FAILED\r?\n/)
     const pendingDir = join(root, 'pending')
     const queued = existsSync(pendingDir) ? readdirSync(pendingDir).filter(name => name.endsWith('.json')) : []
     assert.deepEqual(queued, [])
@@ -546,7 +547,14 @@ test('StopWait worker preserves complete continue stdout when child exits non-ze
     const timeoutOut = JSON.parse(resTimeout.stdout.trim())
     assert.equal(timeoutOut.decision, 'continue')
     assert.equal(timeoutOut.reason, 'Accepted before timeout')
-    assert.match(readFileSync(logFile, 'utf8'), /antigravity REPORTER_TIMEOUT\r?\n/)
+    assert.match(readFileSync(logFile, 'utf8'), /antigravity StopWait REPORTER_TIMEOUT\r?\n/)
+    // A deliver-only run (Codex's connector, #1838) is held like a wait, and its line says Deliver (#2392).
+    const resDeliver = spawnSync(process.execPath, [
+      worker, '--hook-version', String(tsMod.HOOK_VERSION), '--hook-event', 'Stop', '--hook-deadline', String(Date.now() + 800),
+      '--agent-status', '--agent', 'antigravity', '--state', 'waiting', '--event', 'StopWait', '--progress-file', progress, '--deliver-only',
+    ], { cwd: home, encoding: 'utf8', windowsHide: true, timeout: 10000, input: JSON.stringify({ conversationId: session, hook_event_name: 'Stop' }) })
+    assert.equal(resDeliver.status, 0, resDeliver.stderr)
+    assert.match(readFileSync(logFile, 'utf8'), /antigravity Deliver REPORTER_TIMEOUT\r?\n/)
     const queuedAfterTimeout = existsSync(pendingDir) ? readdirSync(pendingDir).filter(name => name.endsWith('.json')) : []
     assert.deepEqual(queuedAfterTimeout, [])
   } finally {
@@ -1348,6 +1356,213 @@ test('agy StopHold does not start when the hook worker names no process it was s
       assert.equal(res.status, 0, res.stderr)
       assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {}, parent)
       assert.ok(srv.pingHolds.every(one => one === undefined), `no hold with parent ${JSON.stringify(parent)}`)
+    })
+  }
+})
+
+// A headless `agy -p` run (#2322): no window to type into, so the four-hour hold would block the script that ran it. agy's
+// command line says so; the run gets the 30 s hold instead, which holds only while a board page was seen. The two layouts:
+// agy runs the hook through a shell (Windows: cmd), or starts the hook worker itself.
+const agyLayouts = [
+  { name: 'through cmd', rows: (agy, shell, line) => [[agy, process.pid, line], [shell, agy, 'C:\\Windows\\system32\\cmd.exe /d /s /c "node agent-board-hook.mjs"']] },
+  { name: 'started by agy', rows: (agy, shell, line) => [[shell, process.pid, '/bin/bash ./ask.sh'], [agy, shell, line]], parent: (agy, shell) => [agy, shell] },
+]
+const agyRun = async (f, layout, line) => {
+  const one = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true })
+  const two = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true })
+  f.children.add(one); f.children.add(two)
+  // `through cmd`: one is agy, two the shell under it (the hook worker's parent). `started by agy`: two is agy, under one.
+  const [agy, shell] = layout.parent ? layout.parent(two.pid, one.pid) : [one.pid, two.pid]
+  let at = Date.now() - 3000
+  for (const [pid, ppid, command] of layout.rows(agy, shell, line)) f.addProcess(pid, ppid, at += 1000, command)
+  return { parent: layout.parent ? agy : shell, kill: () => { one.kill('SIGKILL'); two.kill('SIGKILL') } }
+}
+
+test('isAgyPrintRun reads print mode from agy\'s own command line only', () => {
+  for (const line of ['agy -p "Blue or green?"', 'agy -p="Blue or green?"', '"C:\\Program Files\\agy\\agy.exe" --print "Blue?"',
+    '/usr/local/bin/agy --conversation abc -p hi', 'AGY.EXE --prompt=hi', 'agy --input-format stream-json --output-format stream-json -p=']) {
+    assert.equal(delivery.isAgyPrintRun(line), true, line)
+  }
+  for (const line of ['agy', 'agy -i "Blue or green?"', 'agy --prompt-interactive "ask -p"', 'agy --continue -i hi', 'agy -i hi -- -p',
+    'node agy.js -p hi', 'C:\\Windows\\system32\\cmd.exe /d /s /c "agy -p hi"', 'agy-helper -p', '',
+    // Windows quotes inside one word (CommandLineToArgvW): an escaped quote, a doubled one, backslashes before a quote.
+    'agy -i "Explain \\" -p \\" now"', 'agy -i "say ""-p"" twice"', 'agy -i "C:\\dir\\\\" -- -p', 'agy -i a\\\\\\"b" -p"']) {
+    assert.equal(delivery.isAgyPrintRun(line), false, line)
+  }
+  // ps's line (macOS) has lost its words' bounds: a print flag and no `-i` / `--prompt-interactive` before `--`; any other word
+  // is a flag or a flag's value, documented or not (agy takes no bare prompt).
+  for (const [spaced, isPrint] of [['agy -p Blue or green?', true], ['/usr/local/bin/agy --print=hi', true], ['agy --conversation abc -p hi', true],
+    ['agy --continue -p hi', true], ['agy --input-format stream-json --output-format stream-json -p=', true],
+    ['agy --project example -p Blue or green?', true], ['agy --project=example --conversation=abc -p hi', true],
+    ['agy --effort low -p Hi', true], ['agy --project My big project -p hi', true], ['agy --unknown value -p hi', true],
+    ['agy --prompt-interactive Explain the -p option', false], ['agy -i hi -p', false], ['agy --effort low -i Explain the -p option', false],
+    ['agy --effort low', false], ['agy --conversation abc -i hi -p', false], ['agy --effort low -- -p', false], ['bash ./ask.sh -p', false],
+    // A folder's words before `-i`: `agy --add-dir "/tmp/Review -p Notes" -i "Ask one question"` is a window.
+    ['agy --add-dir /tmp/Review -p Notes -i Ask one question', false], ['agy --add-dir /tmp/a -p b --prompt-interactive=hi', false]]) {
+    assert.equal(delivery.isAgyPrintRun({ spaced }), isPrint, spaced)
+  }
+  assert.deepEqual(delivery.commandWords('agy -i "Explain \\" -p \\" now"'), ['agy', '-i', 'Explain " -p " now'])
+  assert.deepEqual(delivery.commandWords('agy -i "say ""-p"" twice" x'), ['agy', '-i', 'say "-p" twice', 'x'])
+  assert.deepEqual(delivery.commandWords('"C:\\Program Files\\agy\\agy.exe" -i "C:\\dir\\\\" "" a\\\\\\"b'), ['C:\\Program Files\\agy\\agy.exe', '-i', 'C:\\dir\\', '', 'a\\"b'])
+})
+
+test('agy StopHold does not hold a headless agy -p run when no board page was seen, and still holds an interactive agy window', async () => {
+  for (const layout of agyLayouts) {
+    await fixture('antigravity-cli', async f => {
+      f.say('Blue or green?')
+      f.writeWaitingBlock()
+      const srv = await f.startStandInServer(null)
+      const run = await agyRun(f, layout, 'agy -p "Ask me one question and nothing else: Blue or green?"')
+      const t0 = Date.now()
+      const res = await f.spawnAsync('StopHold', {}, { deadlineMs: 9000, env: { AGENT_BOARD_HOOK_PARENT: String(run.parent) } })
+      run.kill()
+      assert.equal(res.status, 0, res.stderr)
+      assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {}, layout.name)
+      assert.ok(Date.now() - t0 < 4000, `${layout.name}: the run returned at once, not at its deadline`)
+      assert.ok(srv.pingHolds.every(one => one === undefined), `${layout.name}: no hold told the board it was looking`)
+      srv.queueReply('msg-after-print', 'Blue after the run')
+      assert.equal(srv.storeState().messages.find(one => one.id === 'msg-after-print').status, 'queued')
+    })
+    // The same rows with an interactive agy: the long hold holds, so the command line is what tells them apart.
+    await fixture('antigravity-cli', async f => {
+      f.say('Blue or green?')
+      f.writeWaitingBlock()
+      const srv = await f.startStandInServer(null)
+      const run = await agyRun(f, layout, 'agy -i "Ask me one question and nothing else: Blue or green?"')
+      const pending = f.spawnAsync('StopHold', {}, { deadlineMs: 9000, env: { AGENT_BOARD_HOOK_PARENT: String(run.parent) } })
+      await waitFor(() => srv.pingLongs.some(one => one === '1'))
+      srv.queueReply('msg-interactive', 'Blue in the window')
+      const res = await pending
+      run.kill()
+      assert.equal(res.status, 0, res.stderr)
+      assert.match(JSON.parse(res.stdout.trim()).reason, /Blue in the window/, layout.name)
+    })
+  }
+})
+
+// One layout each from here: test 2 covers telling a print run apart in both, and these tests time real holds (CI budget).
+test('agy StopHold holds a headless agy -p run only as the 30 s hold does: while a page was seen, up to its cap', async () => {
+  for (const layout of agyLayouts.slice(1)) {
+    // An answer sent while the page is open goes into the run's turn.
+    await fixture('antigravity-cli', async f => {
+      f.say('Blue or green?')
+      f.writeWaitingBlock()
+      const srv = await f.startStandInServer(100)
+      const run = await agyRun(f, layout, 'agy -p "Ask me one question and nothing else: Blue or green?"')
+      const pending = f.spawnAsync('StopHold', {}, { deadlineMs: 9000, env: { AGENT_BOARD_HOOK_PARENT: String(run.parent) } })
+      await waitFor(() => srv.pingHolds.some(one => one !== undefined))
+      srv.queueReply('msg-print-page', 'Blue from the page')
+      const res = await pending
+      run.kill()
+      assert.equal(res.status, 0, res.stderr)
+      assert.match(JSON.parse(res.stdout.trim()).reason, /Blue from the page/, layout.name)
+      assert.ok(srv.pingLongs.every(one => one === undefined), `${layout.name}: no look said it was the long hold`)
+    })
+    // No answer: the run returns at the 30 s hold's cap (1 s here), not at the four-hour hook's end.
+    await fixture('antigravity-cli', async f => {
+      f.say('Blue or green?')
+      f.writeWaitingBlock()
+      const srv = await f.startStandInServer(100)
+      const run = await agyRun(f, layout, 'agy -p "Ask me one question and nothing else: Blue or green?"')
+      const t0 = Date.now()
+      const res = await f.spawnAsync('StopHold', {}, { deadlineMs: 15_000, env: { AGENT_BOARD_HOOK_PARENT: String(run.parent), AGENT_BOARD_STOP_WAIT_CAP_MS: '1000' } })
+      run.kill()
+      assert.equal(res.status, 0, res.stderr)
+      assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {}, layout.name)
+      assert.ok(Date.now() - t0 < 6000, `${layout.name}: ended at the short cap, ${Date.now() - t0} ms`)
+      assert.ok(srv.pingHolds.some(one => one !== undefined), `${layout.name}: the short hold did look`)
+      assert.ok(srv.pingLongs.every(one => one === undefined), `${layout.name}: no look said it was the long hold`)
+      assert.equal(srv.pingEnds.filter(one => one === '1').length, 1, layout.name)
+    })
+  }
+})
+
+test("cimRows reads a Windows command line as one field, whatever lines or tabs it holds", () => {
+  const encode = text => `c:${Buffer.from(text, 'utf8').toString('base64')}`
+  // A prompt with a line break that, read as raw text, would start a row for pid 4242 of its own.
+  const prompt = 'agy -i "first line\n4242 1 133000000000000000\tsecond line"'
+  const out = [`4242 900 133000000000000000 ${encode('C:\\Windows\\system32\\cmd.exe /d /s /c "node hook.mjs"')}`,
+    `900 800 133000000000000000 ${encode(prompt)}`, '901 800 ', `902 800  ${encode('agy -p hi')}`, '', 'not a row', '903 800 1 c:%%%'].join('\r\n')
+  const rows = delivery.cimRows(out)
+  assert.deepEqual(rows.map(row => row.pid), [4242, 900, 901, 902])
+  assert.equal(rows[0].ppid, 900)
+  assert.equal(rows[0].started, 133000000000000000 / 10000 - 11644473600000)
+  assert.equal(rows[1].command, prompt)
+  assert.equal(delivery.isAgyPrintRun(rows[1].command), false)
+  assert.equal(rows[2].started, null)
+  assert.equal(rows[2].command, null)
+  assert.equal(rows[3].started, null)
+  assert.equal(delivery.isAgyPrintRun(rows[3].command), true)
+})
+
+test("agy StopHold reads agy's processes only until StopWait's own end, so a slow read does not carry a headless run past it", () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  const srv = await f.startStandInServer(100)
+  const run = await agyRun(f, agyLayouts[0], 'agy -p "Ask me one question and nothing else: Blue or green?"')
+  // The hook started 27 s ago and its process read never answers (a gate nobody opens): it gives up at StopWait's end.
+  const started = Date.now() - 27_000
+  const gate = join(f.home, 'process-gate-never')
+  const res = await f.spawnAsync('StopHold', {}, { deadlineMs: 60_000, args: ['--hook-started', String(started)], env: { AGENT_BOARD_HOOK_PARENT: String(run.parent), AGENT_BOARD_TEST_PROCESS_GATE: gate } })
+  run.kill()
+  assert.equal(res.status, 0, res.stderr)
+  assert.ok(existsSync(`${gate}.waiting`), 'the read was waiting on the gate')
+  assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
+  assert.ok(Date.now() - started < 30_000, `ended ${Date.now() - started} ms after the hook started`)
+  assert.ok(srv.pingHolds.every(one => one === undefined), 'no hold started')
+}))
+
+// The rows read in time and only agy's command line read runs out (a slow `ps -o args=`, macOS): a command line that could
+// not be read reads as a window, so a read that took all of StopWait's time must not start the long hold on it.
+test("agy StopHold starts no hold when agy's command line read runs out at StopWait's own end", () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  const srv = await f.startStandInServer(100)
+  // agy's own row has no command line: the one its read would have given, had it answered.
+  const run = await agyRun(f, agyLayouts[0], '')
+  const started = Date.now() - 27_000
+  const gate = join(f.home, 'command-gate-never')
+  const res = await f.spawnAsync('StopHold', {}, { deadlineMs: 60_000, args: ['--hook-started', String(started)], env: { AGENT_BOARD_HOOK_PARENT: String(run.parent), AGENT_BOARD_TEST_COMMAND_GATE: gate } })
+  run.kill()
+  assert.equal(res.status, 0, res.stderr)
+  assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
+  assert.ok(Date.now() - started < 30_000, `ended ${Date.now() - started} ms after the hook started`)
+  assert.ok(srv.pingHolds.every(one => one === undefined), 'no hold started')
+}))
+
+// agy's command line read runs out of its own time well before StopWait's end (a hung `ps -o args=`, macOS): the read could not
+// say the run is headless, so it must not read as a window and start the long hold.
+test("agy StopHold starts no hold when agy's command line read runs out of its own time before StopWait's end", () => fixture('antigravity-cli', async f => {
+  f.say('Blue or green?')
+  f.writeWaitingBlock()
+  const srv = await f.startStandInServer(100)
+  const run = await agyRun(f, agyLayouts[0], '')
+  const started = Date.now()
+  const gate = join(f.home, 'command-gate-never')
+  const res = await f.spawnAsync('StopHold', {}, { deadlineMs: 60_000, args: ['--hook-started', String(started)], env: { AGENT_BOARD_HOOK_PARENT: String(run.parent), AGENT_BOARD_TEST_COMMAND_GATE: gate } })
+  run.kill()
+  assert.equal(res.status, 0, res.stderr)
+  assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
+  // The read's own time (5 s here) ends it, far from StopWait's end at 29 s.
+  assert.ok(Date.now() - started < 20_000, `ended ${Date.now() - started} ms after the hook started`)
+  assert.ok(srv.pingHolds.every(one => one === undefined), 'no hold started')
+}))
+
+test("agy StopHold ends a headless agy -p run at StopWait's own end, counted from the hook's start, however long the reads before it took", async () => {
+  for (const layout of agyLayouts.slice(0, 1)) {
+    await fixture('antigravity-cli', async f => {
+      f.say('Blue or green?')
+      f.writeWaitingBlock()
+      const srv = await f.startStandInServer(100)
+      const run = await agyRun(f, layout, 'agy -p "Ask me one question and nothing else: Blue or green?"')
+      // The hook started 26.5 s ago (a slow start, slow process reads): StopWait's end, 29 s from it, is 2.5 s away, well within its 28 s cap.
+      const started = Date.now() - 26_500
+      const res = await f.spawnAsync('StopHold', {}, { deadlineMs: 60_000, args: ['--hook-started', String(started)], env: { AGENT_BOARD_HOOK_PARENT: String(run.parent) } })
+      run.kill()
+      assert.equal(res.status, 0, res.stderr)
+      assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {}, layout.name)
+      assert.ok(srv.pingHolds.some(one => one !== undefined), `${layout.name}: the short hold did look`)
+      assert.ok(Date.now() - started < 30_000, `${layout.name}: ended ${Date.now() - started} ms after the hook started`)
     })
   }
 })

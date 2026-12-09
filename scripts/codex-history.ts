@@ -53,13 +53,17 @@ export const readSessionMeta = (path: string, session: string): CodexMeta | null
     const meta = firstPayload(path, session)
     if (meta === null) return null
     const source = meta.source
+    // A helper may name its parent only inside its source (#2272): a run with no parent gets a block
+    // of its own, so that id is kept as the parent, and nothing else of the source.
+    const spawn = typeof source === 'object' && source !== null && 'subagent' in source ? (source as { subagent?: { thread_spawn?: { parent_thread_id?: unknown } } }).subagent?.thread_spawn : undefined
+    const parent = typeof meta.parent_thread_id === 'string' ? meta.parent_thread_id : typeof spawn === 'object' && spawn !== null ? spawn.parent_thread_id : undefined
 
     return {
       originator: typeof meta.originator === 'string' ? meta.originator.slice(0, 64) : undefined,
       // A helper's source names its parent and role; only the fact that it is a helper is kept.
       source: typeof source === 'string' ? source.slice(0, 64) : typeof source === 'object' && source !== null && 'subagent' in source ? { subagent: true } : undefined,
       thread_source: typeof meta.thread_source === 'string' ? meta.thread_source.slice(0, 64) : undefined,
-      parent_thread_id: typeof meta.parent_thread_id === 'string' ? meta.parent_thread_id.slice(0, 128) : undefined,
+      parent_thread_id: typeof parent === 'string' ? parent.slice(0, 128) : undefined,
     }
   } catch { return null }
 }
