@@ -474,10 +474,7 @@ const completed = new Map(steps.map(step => [step.id, 0]))
 const waiting = new Set()
 // Remove each entry when its missing behavior lands. Every TODO runs the same checks.
 // An entry holds for the shape and start it names (all when it names none); a part of a failure is known when an entry that holds matches it.
-const pending = {
-  4: [{ todo: 'waits for #2143 (list latency and on-demand notes, PR #2202) and #2291 (200 KB list)', symptom: /first API bytes|first API ms|list line characters|full notes|item open|JSON ms/ }],
-  9: [{ shape: 'plugin', todo: 'waits for #2146 (plugin removal closes the owned window)', symptom: /^the owned page server is still running$/ }],
-}
+const pending = {}
 // The text a person read, JSON-escaped and cut to 800 characters, appended to a failure so the run shows it. The driver
 // takes it off again before it matches the symptom.
 const shown = text => ' (text ' + JSON.stringify(text.slice(0, 800)) + ')'
