@@ -5,6 +5,7 @@ import { writeFileSync } from 'node:fs'
 import { after, before, describe, test } from 'node:test'
 import { performance } from 'node:perf_hooks'
 import { parseProgress } from '../hooks/parse.ts'
+import { EN } from '../hooks/strings-en.ts'
 import { SERVE_FIRST_BYTES, SERVE_JSON_MS, SERVE_LIST_MS } from './e2e/lib/budget.mjs'
 import { openBoardView, pageDom, run, serve } from './e2e/lib/surfaces.mjs'
 import { makeWorld } from './e2e/lib/world.mjs'
@@ -229,5 +230,82 @@ test("a question on a folded shelf stays in the first answer's asks, so the term
     const first = (await server.get('/api/board', { first: true })).json().model
     const keys = asks => asks.map(ask => ask.key).sort()
     assert.deepEqual(keys(first.asks), keys(full.asks))
+  } finally { await world.close() }
+})
+
+// The page of a test that reads its folded rows from the real server, and can hold the next shelf request open.
+const shelfPage = async (server, model) => {
+  const url = new URL(server.url)
+  const html = (await server.get(url.pathname + url.search)).body
+  const answer = async request => {
+    const result = await server.get(request.path)
+    return { ok: result.status === 200, json: async () => result.json() }
+  }
+  const state = { hold: false, release: null }
+  const page = await pageDom(html, model, request => {
+    if (!state.hold || !request.path.includes('shelf=')) return answer(request)
+    const held = new Promise(done => { state.release = async () => done(await answer(request)) })
+    held.isHeld = true
+    return held
+  })
+  return { page, state, toggle: name => page.buttons(page.node('board')).find(button => button.getAttribute('data-shelf') === name) }
+}
+
+// A shelf whose rows changed on a tick used to empty until its new rows came: the side panel lost the row it showed,
+// and the keyboard focus fell to the page (#2291). It keeps the rows it has until then.
+test('an open folded shelf keeps its rows while their new version loads, then shows the new rows (#2291)', async () => {
+  const world = makeWorld()
+  try {
+    const stamp = new Date(world.now - 5 * 60_000).toISOString()
+    const second = `<!-- auto session=bb002222 agent=codex state=ended updated=${stamp} -->
+### Synthetic second title
+- [ ] Second-marker
+<!-- /auto session=bb002222 -->
+`
+    const md = (step, more = '') => `## Synthetic project
+<!-- auto session=aa001111 agent=codex state=ended updated=${stamp} -->
+### Synthetic stopped title
+- [ ] ${step}
+<!-- /auto session=aa001111 -->
+${more}`
+    writeFileSync(world.path, md('Stop-marker'))
+    const server = await serve.start(world)
+    const first = (await server.get('/api/board', { first: true })).json().model
+    const { page, state, toggle } = await shelfPage(server, first)
+    openBoardView(page, 'all')
+    toggle('stopped').click()
+    await page.flush()
+    assert.ok(page.visible().includes('Stop-marker'), 'the open shelf shows its row')
+    writeFileSync(world.path, md('Stop-marker-two', second))
+    const next = (await server.get('/api/board', { first: true })).json().model
+    assert.notEqual(next.shelves.stopped, first.shelves.stopped, 'the stopped rows changed')
+    state.hold = true
+    const asked = page.requests.length
+    await page.redraw(next)
+    assert.ok(page.requests.slice(asked).some(request => request.path.includes('shelf=stopped')), 'the page asks for the new rows')
+    assert.ok(page.visible().includes('Stop-marker'), 'the rows it has stay while the new ones load')
+    assert.ok(!page.visible().includes(EN.pgShelfLoading), 'no loading line takes their place')
+    assert.ok(!page.visible().includes('Second-marker'), 'a row the shelf has not loaded yet waits for its new rows')
+    await state.release()
+    await page.flush()
+    assert.ok(page.visible().includes('Stop-marker-two') && page.visible().includes('Second-marker'), 'the new rows replace them')
+  } finally { await world.close() }
+})
+
+// Archive now posts no rows (it archives what the file holds), so it does not wait for the Done rows to load (#2291).
+test('the Done shelf has its Archive now press before its rows load (#2291)', async () => {
+  const world = makeWorld()
+  try {
+    writeFileSync(world.path, `## Synthetic project
+### Synthetic done title
+- [x] Done-marker
+`)
+    const server = await serve.start(world)
+    const first = (await server.get('/api/board', { first: true })).json().model
+    const { page, toggle } = await shelfPage(server, first)
+    openBoardView(page, 'all')
+    assert.equal(toggle('done')?.getAttribute('aria-expanded'), 'false', 'the Done shelf is closed')
+    assert.ok(!page.requests.some(request => request.path.includes('shelf=done')), 'its rows have not loaded')
+    assert.ok(page.buttons(page.node('board')).some(button => button.getAttribute('aria-label') === EN.archiveNow), 'Archive now is there')
   } finally { await world.close() }
 })
