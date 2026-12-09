@@ -407,6 +407,112 @@ test('codex-cli-ended: a later ended close waits for a close already under way, 
   assert.deepEqual([end.status, end.error], ['rejected', 'DISCONNECTED'])
 }))
 
+// A board for the stop below: the real store behind a page server that can hold its first `/disconnect` until the test lets it
+// through, and counts them. Its close is the board's own stop: server and store close and its process ends, so a request still
+// held then is never answered and saves nothing.
+const openStopHub = async (world, dir, isHeld = false) => {
+  const token = 'synthetic-2037-stop'
+  const messaging = createMessaging(dir, false, { stateOfSession: (_agent, session) => world.stateOf(session), routes: ROUTES })
+  let isOpen = true, goodbyes = 0, release = () => undefined, onHeld = () => undefined
+  const held = new Promise(done => { onHeld = done })
+  const answer = (res, action, body) => {
+    if (!isOpen) return
+    try {
+      const result = messaging.act(action, body, Date.now())
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(result))
+    } catch (error) {
+      const code = error instanceof Error ? error.message : 'ERROR'
+      res.writeHead(code === 'MESSAGE_STORE_BUSY' ? 503 : 409, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: code }))
+    }
+  }
+  const server = createServer((req, res) => {
+    if (req.headers['x-board-token'] !== token || !req.url?.startsWith('/api/messages/') || req.method !== 'POST') { res.writeHead(404); return res.end('{}') }
+    let raw = ''
+    req.on('data', chunk => { raw += chunk })
+    req.on('end', () => {
+      const action = req.url.slice('/api/messages/'.length), body = JSON.parse(raw || '{}')
+      if (action === 'disconnect') goodbyes += 1
+      if (action === 'disconnect' && isHeld) { isHeld = false; release = () => answer(res, action, body); onHeld(); return }
+      answer(res, action, body)
+    })
+  })
+  await new Promise(done => server.listen(0, '127.0.0.1', done))
+  return {
+    url: `http://127.0.0.1:${server.address().port}/?t=${token}`, held, goodbyes: () => goodbyes, release: () => release(),
+    messageOf: id => messaging.snapshot(Date.now()).messages.find(one => one.id === id),
+    connection: () => messaging.snapshot(Date.now()).connections.find(one => one.session === THREAD && one.surface === CLI),
+    send: (conn, id, text) => messaging.act('send', { id, target: conn.id, turn: 'session', text }, Date.now()),
+    close: async () => {
+      if (!isOpen) return
+      isOpen = false
+      server.closeAllConnections?.()
+      await new Promise(done => server.close(done))
+      try { messaging.close?.() } catch {}
+    },
+  }
+}
+
+// Round 5's case (codex_803): the board stops while a connection the resume receiver has already let go of is still saying
+// goodbye, an answer it never took queued on it. `byClient`: the board client closed the connection itself (it lost ownership
+// at its poll: the daemon's listing named the thread again for a moment); otherwise the receiver's own look is closing it. The
+// board's stop waits for the receiver's goodbyes for at most 1.5 s (scripts/board-serve.ts); the goodbye is let through 200 ms
+// into it. The stop waits for it, so the board saves the leave, and the next board takes the answer with its words, once.
+const stopWhileLeaving = byClient => withWorld(async world => {
+  candidate(world)
+  const lists = world.lists()
+  const words = 'Kept while its goodbye was on its way.'
+  const dir = join(world.dir, 'messages')
+  const id = 'AB-END-LEAVING'
+  let isTaken = false
+  const firstRuns = [], runs = []
+  const first = await openStopHub(world, dir, true)
+  const r = startCodexAppReceiver({ boardUrl: first.url, executable: EXE, surface: CLI, tickMs: 60_000, pollMs: byClient ? 100 : 60_000, sessions: () => lists.cli(true), stateOf: one => world.stateOf(one), isTaken: () => isTaken, run: ackRun(firstRuns), env: {}, giveBackWaitMs: 0 })
+  let next = null, r2 = null
+  try {
+    await r.tick()
+    assert.deepEqual(r.attached(), [THREAD])
+    const conn = first.connection()
+    assert.ok(conn)
+    // The daemon takes the thread back for a moment: the receiver lets go of it, with an answer queued that it never took.
+    isTaken = true
+    first.send(conn, id, words)
+    // The board client's poll finds it no longer owns the session and closes it, then the receiver looks; or the receiver's look
+    // closes it. Either way the goodbye is held, and the connection is no longer the receiver's.
+    const looking = byClient ? first.held.then(() => r.tick()) : r.tick()
+    await first.held
+    await waitFor(() => r.attached().length === 0, 5000, 'let go')
+    // The board's stop, as scripts/board-serve.ts makes it.
+    const released = pause(200).then(() => first.release())
+    await Promise.race([r.kill(), pause(1500)])
+    await first.close()
+    await released
+    await looking
+    assert.equal(first.goodbyes(), 1, 'one goodbye, never a second')
+    assert.equal(firstRuns.length, 0)
+    // The next board on the same store: the answer is still queued with its words, taken over and run once, its ACK the receipt.
+    next = await openStopHub(world, dir)
+    const kept = next.messageOf(id)
+    assert.deepEqual([kept?.status, kept?.text], ['queued', words], 'kept for the next board')
+    isTaken = false
+    r2 = startCodexAppReceiver({ boardUrl: next.url, executable: EXE, surface: CLI, tickMs: 100, pollMs: 100, sessions: () => lists.cli(true), stateOf: one => world.stateOf(one), isTaken: () => false, run: ackRun(runs), env: {}, giveBackWaitMs: 0 })
+    await waitFor(() => next.messageOf(id)?.status === 'acknowledged', 15_000, 'acknowledged by the next board')
+    await pause(400)
+    assert.equal(runs.length, 1, 'run once')
+    assert.ok(runs[0].options.stdin.includes(words))
+  } finally {
+    await r.kill()
+    await r2?.kill()
+    await first.close()
+    await next?.close()
+  }
+})
+
+test('codex-cli-ended: a board that stops while the board client is still saying goodbye for a connection it closed itself waits for it, and the next board takes the answer once', { timeout: 30_000 }, () => stopWhileLeaving(true))
+
+test('codex-cli-ended: a board that stops while the receiver is closing a connection at its look waits for that goodbye, and the next board takes the answer once', { timeout: 30_000 }, () => stopWhileLeaving(false))
+
 test('codex-cli-ended: a thread listed again goes back to the daemon route and is never resumed', { timeout: 60_000 }, async () => {
   const reopened = withHub(async f => {
     // Nothing attached: the reopened window's thread is the daemon's, and the ended row asks for the reconnecting prompt first.
