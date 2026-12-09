@@ -2473,14 +2473,14 @@ const built = (): string => {
 
 type Running = { pid: number; port: number; url: string; path: string; built: string }
 
-const parseRunning = (text: string): Running | null => {
+const parseRunning = (text: string, forPath = path): Running | null => {
   try {
     const found = JSON.parse(text) as Partial<Running> | null
     if (found === null || typeof found !== 'object') return null
     // A private file can still have been renamed from another board's old shared folder.
     // Its token authorizes requests only after it is bound to the requested progress file.
     return typeof found.pid === 'number' && typeof found.port === 'number' && typeof found.url === 'string' && /^http:\/\/127\.0\.0\.1:\d+\/\?t=[\w-]+$/.test(found.url)
-      && typeof found.path === 'string' && board(found.path) === board(path)
+      && typeof found.path === 'string' && board(found.path) === board(forPath)
       ? { pid: found.pid, port: found.port, url: found.url, path: found.path, built: String(found.built ?? '') }
       : null
   } catch { return null }
@@ -2490,12 +2490,12 @@ const isOwnAddressFile = (file: string): boolean => {
   const own = lstatSync(file)
   return !own.isSymbolicLink() && (process.getuid === undefined || own.uid === process.getuid())
 }
-const readRunning = (file = serveFile()): Running | null => {
+const readRunning = (file = serveFile(), forPath = path): Running | null => {
   try {
     // Only a file of this account's own, never a link to one somewhere else.
     if (!isOwnAddressFile(file)) return null
     const source = process.platform === 'win32' ? readPrivateRuntimeFile(file)?.text : read(file)
-    return source === undefined ? null : parseRunning(source)
+    return source === undefined ? null : parseRunning(source, forPath)
   } catch {
     return null
   }
@@ -3597,6 +3597,24 @@ const openPageSurface = async (): Promise<void> => {
   if (hasFlag('--lan') && opened.server !== null && !(opened.kind === 'refused' && opened.isBusy)) await showLan(opened.server.url)
 }
 
+// The page that serves `progress`, stopped (#2146): true once none runs. Its folder is never made here.
+const stopPageOf = async (progress: string): Promise<boolean> => {
+  if (!existsSync(runtimeAddressFolder())) return true
+  const name = addressFileName(board(progress))
+  const file = join(runFolder(name), name)
+  const running = readRunning(file, progress)
+  if (running === null || !isRunning(running.pid)) return true
+  if (!await letGo(running, file)) return false
+  // The page answers before it closes: it counts as stopped once its process has ended.
+  for (const until = Date.now() + 3000; Date.now() < until; await new Promise(done => setTimeout(done, 100))) {
+    if (!isRunning(running.pid)) {
+      unlinkIf(file, () => readRunning(file, progress)?.pid === running.pid)
+      return true
+    }
+  }
+  return false
+}
+
 const stopBoard = async (): Promise<void> => {
   const found = await runningPage(false, false, undefined, true)
   if (found === null) {
@@ -4378,7 +4396,17 @@ const run = async (): Promise<void> => {
     const bundle = (trusted ?? readFileSync(process.argv[1]!, 'utf8')).replace(/^globalThis\.AGENT_BOARD = [^\n]*\n/, '')
     // /progress connect is the person's own command: it may read Codex's hooks, as the board's server may.
     permitStarts()
-    process.stdout.write(`${JSON.stringify(await legacyConnect(JSON.parse(request), bundle))}\n`)
+    const asked = JSON.parse(request) as { mode?: unknown; progress?: unknown; lang?: unknown } | null
+    const progressFile = asked?.mode === 'remove' && typeof asked.progress === 'string' && isAbsolute(asked.progress) ? asked.progress : undefined
+    const boardFile = progressFile === undefined ? '' : join(dirname(progressFile), 'agent-board.mjs')
+    const hadBoard = boardFile !== '' && existsSync(boardFile)
+    const done = await legacyConnect(asked, bundle)
+    // A remove that took the board script stops the page it served, as setup --remove does (#2146).
+    if (hadBoard && progressFile !== undefined && !existsSync(boardFile) && !await stopPageOf(progressFile) && done.result !== null) {
+      const line = STRINGS[langOf(asked?.lang) ?? 'en'].serveNotStopped
+      done.result = { ...done.result, text: `${done.result.text}\n${line}`, lines: [...done.result.lines, line] }
+    }
+    process.stdout.write(`${JSON.stringify(done)}\n`)
     return
   }
   if (await runCodexLocal(args, path, s)) return
