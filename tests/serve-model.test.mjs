@@ -309,3 +309,116 @@ test('the Done shelf has its Archive now press before its rows load (#2291)', as
     assert.ok(page.buttons(page.node('board')).some(button => button.getAttribute('aria-label') === EN.archiveNow), 'Archive now is there')
   } finally { await world.close() }
 })
+
+// A closed shelf draws no rows, so it hides none: a row that came while it was closed still counts, and the shelf stays
+// on the board to be opened (#2291).
+test('a closed shelf whose only row changed while it was closed keeps counting it, and opening it loads the new row (#2291)', async () => {
+  const world = makeWorld()
+  try {
+    const stamp = new Date(world.now - 5 * 60_000).toISOString()
+    const md = title => `## Synthetic project
+<!-- auto session=aa001111 agent=codex state=ended updated=${stamp} -->
+### ${title}
+- [ ] Stop-marker
+<!-- /auto session=aa001111 -->
+`
+    writeFileSync(world.path, md('Synthetic stopped title'))
+    const server = await serve.start(world)
+    const first = (await server.get('/api/board', { first: true })).json().model
+    const { page, toggle } = await shelfPage(server, first)
+    openBoardView(page, 'all')
+    toggle('stopped').click()
+    await page.flush()
+    assert.ok(page.visible().includes('Synthetic stopped title'), 'the open shelf shows its row')
+    toggle('stopped').click()
+    await page.flush()
+    assert.equal(toggle('stopped')?.getAttribute('aria-expanded'), 'false', 'the shelf is closed again')
+    writeFileSync(world.path, md('Synthetic renamed title'))
+    const next = (await server.get('/api/board', { first: true })).json().model
+    assert.notEqual(next.shelves.stopped, first.shelves.stopped, 'the stopped rows changed')
+    const asked = page.requests.length
+    await page.redraw(next)
+    const count = toggle('stopped')?.childNodes.find(child => child.className === 'count')
+    assert.equal(count?.textContent, '1', 'the closed shelf still counts its row')
+    assert.ok(!page.requests.slice(asked).some(request => request.path.includes('shelf=stopped')), 'a closed shelf does not load')
+    toggle('stopped').click()
+    await page.flush()
+    assert.ok(page.visible().includes('Synthetic renamed title'), 'opening it loads and shows the new row')
+  } finally { await world.close() }
+})
+
+// A row that moved from one open shelf to another is not drawn on the new shelf from the old shelf's copy of it, with
+// its old steps and presses; it waits for the new shelf's rows (#2291).
+test('a row that moved to another open shelf waits for that shelf\'s new rows instead of showing its old copy (#2291)', async () => {
+  const world = makeWorld()
+  try {
+    const stamp = new Date(world.now - 5 * 60_000).toISOString()
+    const block = (session, state, mark) => `<!-- auto session=${session} agent=codex state=${state} updated=${stamp} -->
+### Synthetic ${session} title
+- [${mark}] Step of ${session}
+<!-- /auto session=${session} -->
+`
+    const md = isDone => `## Synthetic project
+${block('aa001111', isDone ? 'done' : 'ended', isDone ? 'x' : ' ')}${block('bb002222', 'ended', ' ')}### Synthetic done title
+- [x] Done-marker
+`
+    writeFileSync(world.path, md(false))
+    const server = await serve.start(world)
+    const first = (await server.get('/api/board', { first: true })).json().model
+    const { page, state, toggle } = await shelfPage(server, first)
+    openBoardView(page, 'all')
+    toggle('stopped').click()
+    await page.flush()
+    toggle('done').click()
+    await page.flush()
+    assert.ok(page.visible().includes('Synthetic aa001111 title') && page.visible().includes('Synthetic done title'), 'both open shelves show their rows')
+    writeFileSync(world.path, md(true))
+    const next = (await server.get('/api/board', { first: true })).json().model
+    assert.notEqual(next.shelves.done, first.shelves.done, 'the done rows changed')
+    state.hold = true
+    await page.redraw(next)
+    assert.ok(page.visible().includes('Synthetic bb002222 title'), 'the stopped shelf keeps the row that stayed')
+    assert.ok(!page.visible().includes('Synthetic aa001111 title'), 'the moved row is not drawn from its old copy')
+    await state.release()
+    await page.flush()
+    assert.ok(page.visible().includes('Synthetic aa001111 title'), 'it shows once the done shelf has its new rows')
+  } finally { await world.close() }
+})
+
+// An open shelf whose only row changed has no row to draw until its new rows come. It stays on the board, open, so the
+// person does not lose the place they were looking at, and its failed press can show there if the load fails (#2291).
+test('an open shelf whose only row changed stays on the board while its new row loads (#2291)', async () => {
+  const world = makeWorld()
+  try {
+    const stamp = new Date(world.now - 5 * 60_000).toISOString()
+    const md = title => `## Synthetic project
+<!-- auto session=aa001111 agent=codex state=ended updated=${stamp} -->
+### ${title}
+- [ ] Stop-marker
+<!-- /auto session=aa001111 -->
+`
+    writeFileSync(world.path, md('Synthetic stopped title'))
+    const server = await serve.start(world)
+    const first = (await server.get('/api/board', { first: true })).json().model
+    const { page, state, toggle } = await shelfPage(server, first)
+    const onBoard = node => {
+      for (let one = node; one; one = one.parentNode) if (String(one.className).split(' ').includes('gone') || one.inert === true) return false
+      return true
+    }
+    openBoardView(page, 'all')
+    toggle('stopped').click()
+    await page.flush()
+    assert.ok(page.visible().includes('Synthetic stopped title'), 'the open shelf shows its row')
+    writeFileSync(world.path, md('Synthetic renamed title'))
+    const next = (await server.get('/api/board', { first: true })).json().model
+    assert.notEqual(next.shelves.stopped, first.shelves.stopped, 'the stopped rows changed')
+    state.hold = true
+    await page.redraw(next)
+    assert.ok(toggle('stopped') && onBoard(toggle('stopped')), 'the shelf stays on the board while its new row loads')
+    assert.equal(toggle('stopped').getAttribute('aria-expanded'), 'true', 'and stays open')
+    assert.ok(!page.visible().includes('Synthetic stopped title'), 'its old row is not drawn')
+    await state.release()
+    await page.flush()
+    assert.ok(page.visible().includes('Synthetic renamed title'), 'the new row shows once it loads')
+  } finally { await world.close() }
+})
