@@ -3,7 +3,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { sleep, fixture, savedClaims, holding, endedPid, hookLog, looks, readLog, polls, isFull, untilPolls, tsMod } from './helpers/grok-stop-hold.mjs'
+import { sleep, fixture, savedClaims, holding, endedPid, hookLog, looks, readLog, polls, isFull, untilPolls, stepTimes, tsMod } from './helpers/grok-stop-hold.mjs'
 
 // Grok Build's Stop hold (#1404): the hold, the continuation, the floor and the board's side (its page, its lock, the row the
 // hold waits on). Faults, Grok's windows, /quit and a late start: tests/grok-stop-hold-faults.test.mjs.
@@ -306,7 +306,7 @@ test('grok hold asks the board for nothing but its looks at the mailbox, so a cl
   assert.match(JSON.parse((await hold).stdout.trim()).reason, /After reopening/)
 }))
 
-test('grok hold goes on through a board that is gone for two polls and takes the answer queued meanwhile', () => fixture(async f => {
+test('grok hold goes on through a board that is gone for two polls and takes the answer queued meanwhile', t => fixture(async f => {
   f.writeWaitingBlock()
   const first = await f.startBoard()
   const poll = 700
@@ -314,8 +314,10 @@ test('grok hold goes on through a board that is gone for two polls and takes the
   await holding(first)
   // The board stops right after a look: no server, no lock, and the answer queued next goes where the real board keeps its store,
   // messages.json, which a hook that finds no live lock would take from.
-  await first.atLook(() => {})
+  let lookAt = 0
+  await first.atLook(() => { lookAt = Date.now() })
   await first.stop()
+  const stopped = Date.now()
   first.queue('m-after-restart', 'After restart')
   const bytes = readFileSync(first.storeFile)
   // The hold's own reads show two polls that could not read the lock; the next board starts before the third.
@@ -327,6 +329,7 @@ test('grok hold goes on through a board that is gone for two polls and takes the
   assert.deepEqual(readFileSync(first.storeFile), bytes)
   assert.equal(first.saved().messages.find(one => one.id === 'm-after-restart').status, 'queued')
   const second = await f.startBoard({ store: first.saved() })
+  stepTimes(t, f, [[lookAt, stopped], [failed(polls(f))[1].at, Date.now()]])
   const res = await hold
   assert.equal(res.status, 0, res.stderr)
   assert.equal(JSON.parse(res.stdout.trim()).decision, 'block')
@@ -416,7 +419,7 @@ test('grok hold ends within two polls once the board lock names a process that h
   assert.equal(board.one('m-after-stop').status, 'queued')
 }))
 
-test('grok hold counts a lock, a row and a list that fail in three polls in a row as one run of misses', () => fixture(async f => {
+test('grok hold counts a lock, a row and a list that fail in three polls in a row as one run of misses', t => fixture(async f => {
   f.writeWaitingBlock()
   const board = await f.startBoard()
   const hold = f.run('StopHold', {}, 12000, { AGENT_BOARD_GROK_HOLD_POLL_MS: '700', ...readLog(f) })
@@ -431,11 +434,14 @@ test('grok hold counts a lock, a row and a list that fail in three polls in a ro
   board.point()
   rmSync(f.progress)
   mkdirSync(f.progress)
+  const steps = [[polls(f)[base].at, Date.now()]]
   await untilPolls(f, all => all.length > base + 1 && isFull(all[base + 1]))
   rmSync(f.progress, { recursive: true })
   f.writeWaitingBlock()
   writeFileSync(list, '{ not json')
+  steps.push([polls(f)[base + 1].at, Date.now()])
   await untilPolls(f, all => all.length > base + 2 && isFull(all[base + 2]))
+  stepTimes(t, f, steps)
   const { res, at } = await ended
   assert.equal(res.status, 0, res.stderr)
   assert.equal(res.stdout, '')
@@ -453,7 +459,7 @@ test('grok hold counts a lock, a row and a list that fail in three polls in a ro
   assert.ok(hold.deadline - at >= 2500, `ended ${hold.deadline - at} ms before its deadline`)
 }))
 
-test('grok hold starts counting again after a poll that read everything', () => fixture(async f => {
+test('grok hold starts counting again after a poll that read everything', t => fixture(async f => {
   f.writeWaitingBlock()
   const board = await f.startBoard()
   const hold = f.run('StopHold', {}, 14000, { AGENT_BOARD_GROK_HOLD_POLL_MS: '700', ...readLog(f) })
@@ -464,13 +470,19 @@ test('grok hold starts counting again after a poll that read everything', () => 
   await board.atLook(() => rmSync(lock))
   const base = polls(f).length
   const seen = at => untilPolls(f, all => all.length > base + at && isFull(all[base + at]))
+  // Each step's time, from the start of the poll it waits on to its change, goes to the diagnostic below.
+  const step = at => [polls(f)[base + at].at, Date.now()]
   await seen(1)
   board.point()
+  const steps = [step(1)]
   await seen(2)
   rmSync(lock)
+  steps.push(step(2))
   await seen(4)
   board.point()
+  steps.push(step(4))
   await seen(5)
+  stepTimes(t, f, steps)
   const run = polls(f).slice(base, base + 6)
   assert.deepEqual(run.map(one => one.lock === 'ok'), [false, false, true, false, false, true])
   assert.ok(run.every(one => one.list === 'ok' && one.row === 'ok'))

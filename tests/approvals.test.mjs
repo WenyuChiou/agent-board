@@ -193,9 +193,15 @@ const runHook = (place, input, args = PAST_THE_CHECK) => {
 
 // The board's etag counts minutes, so a minute turning is a change that answers a waiting request. These tests check
 // which board answers one, so they start at least their own length before the next minute (the server shares this clock).
-const clearOfMinute = async ms => {
-  const left = 60_000 - (Date.now() % 60_000)
-  if (left < ms) await pause(left + 100)
+// With less than that left, the clock this process reads moves on by what is left, as the wait for the minute did, without
+// the wait (#2402; tests/serve-watch.test.mjs moves it the same way, #2168). It moves before the board starts, which keeps
+// the clock it was given (`o.now ?? Date.now`), and moves back when the test ends.
+const clearOfMinute = (t, ms) => {
+  const realNow = Date.now
+  const left = 60_000 - (realNow.call(Date) % 60_000)
+  if (left >= ms) return
+  Date.now = () => realNow.call(Date) + left + 100
+  t.after(() => { Date.now = realNow })
 }
 
 // The page's board request, holding the board it drew (its etag) and waiting on it, as the shipped page asks (#359).
@@ -214,10 +220,11 @@ const waitOn = async (board, page) => {
 // that must come inside it, the second test's ask after its hold ran out, took at most 40 ms on Windows CI.
 const PAGE_MS = 800
 
-test('a page in sight whose board request is waiting still counts as watching past its watching window (#359)', { timeout: 60_000 }, async () => {
+test('a page in sight whose board request is waiting still counts as watching past its watching window (#359)', { timeout: 60_000 }, async t => {
+  // 10 s: the test's 5 s, and the board and page starting first.
+  clearOfMinute(t, 10_000)
   const board = await startBoard({ drawMs: 5_000, pressMs: 30_000, pageMs: PAGE_MS, holdMs: 30_000, isWatched: true })
   const page = await openPage(board)
-  await clearOfMinute(5_000)
   const { waiting, isOpen } = await waitOn(board, page)
   // Longer than the window a page's last request counts as watching: on main the page asked every 2 s, inside it.
   await pause(PAGE_MS + 1000)
@@ -234,12 +241,12 @@ test('a page in sight whose board request is waiting still counts as watching pa
   assert.equal((await hook.done).decision?.hookSpecificOutput?.decision?.behavior, 'deny')
 })
 
-test('a page whose board request has just run out still counts as watching until it asks again (#359)', { timeout: 60_000 }, async () => {
+test('a page whose board request has just run out still counts as watching until it asks again (#359)', { timeout: 60_000 }, async t => {
   // The hold runs out past the watching window; the approval then arrives before the page asks again. It is the hook's
   // own request, sent here directly: starting a hook process can take longer than the window on a slow runner.
+  clearOfMinute(t, 10_000)
   const board = await startBoard({ drawMs: 5_000, pressMs: 30_000, pageMs: PAGE_MS, holdMs: PAGE_MS + 1000, isWatched: true })
   const page = await openPage(board)
-  await clearOfMinute(5_000)
   const { waiting } = await waitOn(board, page)
   const ended = await waiting
   assert.equal(ended.status, 304, 'the hold ran out with nothing changed')
@@ -2768,16 +2775,16 @@ const approvalPageDom = async ({ html, approvals, post, boardAnswer }) => {
 const plainPage = (board, id) => ({ origin: board.origin, 'x-board-page': id, 'x-board-visible': '1' })
 const NO_SUCH_CARD = { id: 'synthetic-no-card', turn: 't', state: 'shown' }
 
-test('a superseded tab closes itself', { timeout: 60_000 }, async () => {
+test('a superseded tab closes itself', { timeout: 60_000 }, async t => {
   // The page markup: the browser offers no translation of the board, so its words stay its own.
   for (const isLan of [false, true]) {
     const html = servePage(EN, 'synthetic', isLan)
     assert.match(html, /<html\b[^>]*\btranslate="no"/, 'the html element says translate="no"')
     assert.ok(html.includes('<meta name="google" content="notranslate">'), 'the notranslate meta is in the head')
   }
+  clearOfMinute(t, 10_000)
   const board = await startBoard({ holdMs: 30_000, isWatched: true })
   assert.equal((await board.call('/api/board', undefined, plainPage(board, 'p-older'))).status, 200)
-  await clearOfMinute(5_000)
   // The older page's request is waiting when a newer page asks: it is told at once that it was superseded.
   const { waiting } = await waitOn(board, { headers: plainPage(board, 'p-older') })
   assert.equal((await board.call('/api/board', undefined, plainPage(board, 'p-newer'))).body.moved, undefined)
