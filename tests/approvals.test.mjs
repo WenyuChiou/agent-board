@@ -1370,21 +1370,18 @@ test('an address file naming a process that does not listen on its port gets no 
 })
 
 test('a listener that is not the board script never sees the command', async () => {
+  const place = homeFor()
+  const own = join(place.root, 'run')
+  const runtime = isWindows ? privateRuntimeFolder(join(own, 'agent-board')) : own
+  if (!isWindows) mkdirSync(own, { mode: 0o700 })
   const layouts = [
     // Run 2: the plain folder. Then the right name in a folder no board is installed in, and run 3b: the private runtime folder.
-    place => ({ script: join(place.root, 'elsewhere', 'stand-in-board.mjs'), file: place.file, env: place.env }),
-    place => ({ script: join(place.root, 'elsewhere', 'agent-board.mjs'), file: place.file, env: place.env }),
-    place => {
-      const own = join(place.root, 'run')
-      const runtime = isWindows ? privateRuntimeFolder(join(own, 'agent-board')) : own
-      if (!isWindows) mkdirSync(own, { mode: 0o700 })
-      return { script: join(place.root, 'elsewhere', 'stand-in-run.mjs'), file: join(runtime, receiverFileName(receiverKey(place.progress))), env: { ...place.env, XDG_RUNTIME_DIR: own } }
-    },
+    { script: join(place.root, 'elsewhere', 'stand-in-board.mjs'), file: place.file, env: place.env },
+    { script: join(place.root, 'elsewhere', 'agent-board.mjs'), file: place.file, env: place.env },
+    { script: join(place.root, 'elsewhere', 'stand-in-run.mjs'), file: join(runtime, receiverFileName(receiverKey(place.progress))), env: { ...place.env, XDG_RUNTIME_DIR: own } },
   ]
   // F10's stand-in writes no board words; the same program that copies the launcher's word is refused by where it runs from.
-  const standIns = layouts.flatMap(layout => [[], ['--serve-child']].map(async words => {
-    const place = homeFor()
-    const { script, file, env } = layout(place)
+  for (const { script, file, env } of layouts) for (const words of [[], ['--serve-child']]) {
     rmSync(file, { force: true })
     const stand = await startStandIn(script, file, place.progress, words)
     try {
@@ -1393,21 +1390,16 @@ test('a listener that is not the board script never sees the command', async () 
       assert.equal(answer.out, '', script)
       assert.deepEqual(stand.seen(), [], `${script} was sent the command`)
     } finally { await stand.stop() }
-  }))
+  }
   // At an expected path, a program that does not write the launcher's word is still not the board.
-  const place = homeFor()
   const installed = join(place.home, '.claude', 'agent-board.mjs')
-  const atExpectedPath = (async () => {
-    rmSync(place.file, { force: true })
-    const plain = await startStandIn(installed, place.file, place.progress, [])
-    try {
-      const answer = await runScript({ env: place.env }, request('echo synthetic-f10-expected-path')).done
-      assert.equal(answer.out, '', answer.err)
-      assert.deepEqual(plain.seen(), [], 'a program with no board words was sent the command')
-    } finally { await plain.stop() }
-  })()
-  // Each case has a home of its own, so the seven run side by side, within the file's CI time budget (#2402).
-  await Promise.all([...standIns, atExpectedPath])
+  rmSync(place.file, { force: true })
+  const plain = await startStandIn(installed, place.file, place.progress, [])
+  try {
+    const answer = await runScript({ env: place.env }, request('echo synthetic-f10-expected-path')).done
+    assert.equal(answer.out, '', answer.err)
+    assert.deepEqual(plain.seen(), [], 'a program with no board words was sent the command')
+  } finally { await plain.stop() }
   // What each process would have to be, read from the same words the system gives.
   writeFileSync(installed, '// synthetic board\n')
   const other = join(place.root, 'elsewhere', 'agent-board.mjs')
