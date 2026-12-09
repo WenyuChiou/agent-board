@@ -364,20 +364,21 @@ describe('L6 soak arguments', () => {
     }
   })
 
-  test('L6 soak arguments: memory after a long archive that was not measured is the known slowness only while file operations fail, and a measured rise still fails', () => {
+  test('L6 soak arguments: memory after a long archive that was not measured is the known slowness only while file operations fail, and a measured climb still fails', () => {
     const megabyte = 1048576
-    const unmeasured = { before: 390 * megabyte, after: undefined, settled: 1, needed: 3, settleSeconds: 20, archiveMinutes: 15.5, hold }
+    const unmeasured = { before: 390 * megabyte, after: undefined, settled: 1, needed: 3, fewestRequests: 600, settleSeconds: 20, archiveMinutes: 15.5, hold }
     const known = levelOutcome({ ...unmeasured, isOpsHeld: true })
     assert.equal(known.ok, false)
     assert.equal(known.hold, hold)
     assert.match(known.line, /^Not measured: the archive ran 15\.5 min, so 1 memory lines came after it and 3 are needed; the page server's known slowness explains it, since the file-operation check fails\.$/)
     assert.deepEqual(levelOutcome({ ...unmeasured, isOpsHeld: false }), { skipped: 'Only 1 memory lines came from 20 s after the archive on, 3 are needed.' })
-    // Measured: a rise past the limit fails whatever the file-operation check says, and a level line passes.
-    const rise = levelOutcome({ ...unmeasured, after: 500 * megabyte, settled: 3, isOpsHeld: true })
-    assert.equal(rise.ok, false)
-    assert.equal(rise.hold, undefined)
-    assert.match(rise.line, /^The page server's highest memory was 390 MB up to the end of the archive and 500 MB after it \(limit 439 MB\)\.$/)
-    assert.equal(levelOutcome({ ...unmeasured, after: 379 * megabyte, settled: 3, isOpsHeld: true }).ok, true)
+    // Measured: a climb past the limit fails whatever the file-operation check says, and a level line passes.
+    const line = bytesPerRequest => Array.from({ length: 3 }, (_, one) => ({ requests: 5000 + one * 500, bytes: 300 * megabyte + bytesPerRequest * one * 500 }))
+    const climb = levelOutcome({ ...unmeasured, after: 500 * megabyte, settled: 3, points: line(8192), isOpsHeld: true })
+    assert.equal(climb.ok, false)
+    assert.equal(climb.hold, undefined)
+    assert.match(climb.line, /^The page server's highest memory was 390 MB up to the end of the archive and 500 MB after it; from 20 s after the archive on, a straight line through 3 memory lines over 1,000 requests, each taken after a full collection, rose 8,192 bytes per request \(limit 1,024\); the lines lay within 0\.0 KB of it\.$/)
+    assert.equal(levelOutcome({ ...unmeasured, after: 500 * megabyte, settled: 3, points: line(0), isOpsHeld: true }).ok, true)
   })
 
   // Eleven memory lines, 300 messages apart from the 2,000th to the 5,000th, around 20 MB with noise
@@ -443,7 +444,7 @@ describe('L6 soak arguments', () => {
     assert.equal(climb.ok, false, climb.line)
     assert.equal(climb.hold, undefined)
     assert.equal(climb.isUnheld, undefined)
-    assert.match(climb.line, /rose 30\d\d bytes per request \(limit 1,024\)/)
+    assert.match(climb.line, /rose 3,0\d\d bytes per request \(limit 1,024\)/)
     // A climb fails whatever the file-operation check says, since the slowness it holds does not explain it.
     assert.equal(levelOutcome({ ...serveRun, after: 150 * megabyte, points: serveLines(3072), isOpsHeld: true }).hold, undefined)
   })
