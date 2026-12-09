@@ -407,3 +407,21 @@ test('a parallel start that finds the default folder between mkdir and its permi
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+// A connector remove stops the page of a board whose script it took; a script it could not see, because its folder can no
+// longer be read, was not taken, so it is not counted as removed (#2146).
+test('a script in a folder that cannot be read is not counted as removed (#2146)', { skip: process.platform === 'win32' ? 'a test cannot deny a folder read on Windows without changing its access list' : process.getuid?.() === 0 ? 'root ignores the unreadable folder this test needs' : false }, async () => {
+  const { isGone } = await freshRuntime('gone')
+  const root = mkdtempSync(join(tmpdir(), 'ab-gone-'))
+  const locked = join(root, 'locked')
+  mkdirSync(locked)
+  writeFileSync(join(locked, 'agent-board.mjs'), '// synthetic\n')
+  try {
+    assert.equal(isGone(join(root, 'agent-board.mjs')), true, 'a missing file is gone')
+    fs.chmodSync(locked, 0o000)
+    assert.equal(isGone(join(locked, 'agent-board.mjs')), false, 'a file in a folder that cannot be read is not gone')
+  } finally {
+    fs.chmodSync(locked, 0o700)
+    rmSync(root, { recursive: true, force: true })
+  }
+})

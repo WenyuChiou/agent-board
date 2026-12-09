@@ -2393,6 +2393,8 @@ test('a connector remove that takes the board script also stops the page that bo
     run(f.request('remove'))
     assert.ok(!existsSync(board), 'remove took the board script')
     assert.equal(readFileSync(f.progress, 'utf8'), progress, 'progress.md stays as it was')
+    // A child of the remove asks the page to close after the remove has replied.
+    for (const until = Date.now() + 15000; (isAlive() || existsSync(record)) && Date.now() < until;) await delay(100)
     assert.ok(!isAlive(), 'the page it served has stopped')
     assert.ok(!existsSync(record), 'and its address record is gone')
   } finally {
@@ -2400,24 +2402,21 @@ test('a connector remove that takes the board script also stops the page that bo
   }
 }))
 
-test('a connector remove asks the recorded page port to close and never follows its redirect (#2146)', () => fixture(async f => {
+// The page stop that a connector remove hands to its child reads the removed board's address record and asks that port to
+// close. A record past 16 KiB is no record this board wrote and gets no request; the close goes only to the recorded port,
+// never through a redirect. On Windows a record written by hand fails the account and access list check (#2146).
+test('the removed board\'s page stop sends its close only to a record of at most 16 KiB, and never through a redirect (#2146)', { skip: process.platform === 'win32' && 'a hand-written record fails the Windows access list check' }, () => fixture(async f => {
   const env = { ...process.env, HOME: f.home, USERPROFILE: f.home, HERMES_HOME: join(f.home, '.hermes') }
   delete env.XDG_RUNTIME_DIR
-  const run = value => {
-    const result = f.command(value, { env })
-    assert.equal(result.status, 0, result.stderr + result.stdout)
-    return JSON.parse(result.stdout)
-  }
   mkdirSync(dirname(f.progress), { recursive: true })
   writeFileSync(f.progress, '## Synthetic project\n### Synthetic task\n- [ ] Synthetic step\n')
-  run(f.request('connect'))
   // The recorded port answers the close with a redirect to a second port; each request either one gets is printed.
   const ports = spawn(process.execPath, ['-e', [
     "const { createServer } = require('node:http')",
-    "const other = createServer((req, res) => { process.stdout.write('other ' + req.method + '\\n'); res.end('{}') })",
+    "const other = createServer((req, res) => { process.stdout.write('other ' + req.method + '\n'); res.end('{}') })",
     "other.listen(0, '127.0.0.1', () => {",
-    "  const page = createServer((req, res) => { process.stdout.write('page ' + req.method + ' ' + req.url + '\\n'); res.writeHead(307, { location: 'http://127.0.0.1:' + other.address().port + '/api/close' }); res.end() })",
-    "  page.listen(0, '127.0.0.1', () => process.stdout.write('ready ' + page.address().port + '\\n'))",
+    "  const page = createServer((req, res) => { process.stdout.write('page ' + req.method + ' ' + req.url + '\n'); res.writeHead(307, { location: 'http://127.0.0.1:' + other.address().port + '/api/close' }); res.end() })",
+    "  page.listen(0, '127.0.0.1', () => process.stdout.write('ready ' + page.address().port + '\n'))",
     '})',
   ].join('\n')], { stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true })
   try {
@@ -2428,13 +2427,20 @@ test('a connector remove asks the recorded page port to close and never follows 
     assert.ok(port > 0, `the synthetic page listens: ${seen}`)
     const folder = join(f.home, '.cache', 'agent-board')
     mkdirSync(folder, { recursive: true })
-    const name = `agent-board-${createHash('sha256').update(resolve(f.progress), 'utf8').digest('hex').slice(0, 16)}.json`
-    writeFileSync(join(folder, name), JSON.stringify({ pid: ports.pid, port, url: `http://127.0.0.1:${port}/?t=synthetic-token`, path: f.progress, built: '' }))
-    const reply = run(f.request('remove'))
-    assert.ok(reply.result !== undefined, 'the remove replies as before')
-    assert.ok(!existsSync(join(dirname(f.progress), 'agent-board.mjs')), 'remove took the board script')
+    const record = join(folder, `agent-board-${createHash('sha256').update(resolve(f.progress), 'utf8').digest('hex').slice(0, 16)}.json`)
+    const running = { pid: ports.pid, port, url: `http://127.0.0.1:${port}/?t=synthetic-token`, path: f.progress, built: '' }
+    const stop = () => {
+      const result = spawnSync(process.execPath, [f.script, '--progress-file', f.progress, '--stop-removed-page'], { cwd: f.home, env, encoding: 'utf8', windowsHide: true, timeout: 10000 })
+      assert.equal(result.status, 0, result.stderr + result.stdout)
+    }
+    writeFileSync(record, JSON.stringify({ ...running, built: 'x'.repeat(17000) }))
+    stop()
+    await delay(300)
+    assert.doesNotMatch(seen, /page |other /, 'a record past 16 KiB gets no request')
+    writeFileSync(record, JSON.stringify(running))
+    stop()
     for (const until = Date.now() + 2000; !/page POST/.test(seen) && Date.now() < until;) await delay(50)
-    assert.match(seen, /page POST \/api\/close/, 'the remove asked the recorded port to close')
+    assert.match(seen, /page POST \/api\/close/, 'the stop asked the recorded port to close')
     await delay(200)
     assert.doesNotMatch(seen, /other /, 'and did not follow its redirect')
   } finally {
