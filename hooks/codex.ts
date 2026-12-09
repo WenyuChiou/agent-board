@@ -587,6 +587,35 @@ export const putCodexBlock = (text: string, report: CodexReport, owner: string, 
   return next
 }
 
+// A late proof that the session is a run with no parent (#2272): its block stays where it is and
+// only its marker changes, to ` origin=run` with no parent, so the board counts it with the
+// background runs. Every other byte, the block's own lines included, stays as it was.
+export const markCodexRunBlock = (text: string, owner: string): string => {
+  if (!/^[a-f0-9]{64}$/.test(owner)) return text
+  const lines = text.split('\n')
+  const spans = localBlockSpans(lines, owner, 'codex')
+  const span = spans?.[0]
+  if (spans?.length !== 1 || span === undefined) return text
+  const line = lines[span.start] ?? ''
+  const attrs = parseAttrs(line)
+  if (attrs.owner !== owner || attrs.agent !== 'codex') return text
+  const marked = runMarked(line)
+  if (marked === line) return text
+  lines[span.start] = marked
+  return lines.join('\n')
+}
+
+// A block's marker line with ` origin=run` and no parent: the mark goes where putCodexBlock writes
+// it, before the process attributes, else before the close. A line already marked so stays as it is.
+export const runMarked = (line: string): string => {
+  const attrs = parseAttrs(line)
+  if (attrs.origin === 'run' && attrs.parent === undefined) return line
+  // A marker may close right after its last value (`parent=aaaa1111-->`): a value ends before `-->`,
+  // so the close is never taken with it.
+  const bare = line.replace(/ (?:origin|parent)=(?:(?!-->)\S)+/g, '')
+  return bare.replace(/( agentpid=| host=|\s*-->)/, ' origin=run$1')
+}
+
 export const dropCodexBlock = (text: string, owner: string): string => {
   if (!/^[a-f0-9]{64}$/.test(owner)) return text
   const lines = text.split('\n')
@@ -599,6 +628,13 @@ export const dropCodexBlock = (text: string, owner: string): string => {
   // raw span so mixed line endings and every other writer's bytes stay intact.
   const last = span.isClosed ? span.end : span.start
   const offset = (index: number): number => lines.slice(0, index).reduce((total, line) => total + line.length + 1, 0)
+  // A block's own title sits right under its marker. A second `###` that a person wrote inside the block
+  // reads as a hand-kept task (docs/FORMAT.md, Body), so it and every line after it up to the close stay;
+  // only the run's marker, title, notes and steps and the close go.
+  const kept = span.isClosed
+    ? parseProgress(text).flatMap(project => project.tasks).map(task => task.line).filter(line => line > span.start + 1 && line < span.end).sort((a, b) => a - b)[0]
+    : undefined
+  if (kept !== undefined) return text.slice(0, offset(span.start)) + text.slice(offset(kept), offset(span.end)) + text.slice(offset(span.end + 1))
   // putCodexBlock opens a section of its own for a new block: when this block is all that section
   // holds, its heading and the blank line before it go too, so nothing of the withdrawn run is left.
   let first = span.start
