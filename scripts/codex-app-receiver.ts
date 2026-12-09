@@ -125,6 +125,8 @@ export const startCodexAppReceiver = ({
   const attaching = new Set<string>()
   // The attaches still waiting for the board's answer: a board that stops waits for them too, so each says its goodbye (#2037).
   const pendingAttaches = new Set<Promise<void>>()
+  // The goodbyes of connections this receiver let go of, until each has settled: a board that stops waits for them too (#2037).
+  const leaving = new Set<Promise<unknown>>()
   // Conversations with a run in flight, and when one Codex refused may be tried again.
   const running = new Set<string>()
   const heldUntil = new Map<string, number>()
@@ -232,9 +234,14 @@ export const startCodexAppReceiver = ({
       } catch (error) { onError(error); return }
       for (const [id, one] of [...attached]) {
         if (one.isClosed() || !isKept(id)) {
+          const isGoing = one.isClosed()
           attached.delete(id)
           letGo(id, one)
-          if (!one.isClosed()) await one.close().catch(onError)
+          // One the board client closed itself is still saying goodbye: close() returns that goodbye, and sends no second one.
+          const goodbye = one.close().catch(onError)
+          leaving.add(goodbye)
+          void goodbye.then(() => leaving.delete(goodbye))
+          if (!isGoing) await goodbye
         }
       }
       for (const [id, until] of [...archived]) if (!listed.has(id) || stateOf(id) === 'working' || now() >= until) archived.delete(id)
@@ -282,6 +289,8 @@ export const startCodexAppReceiver = ({
       attached.clear()
       // An attach still waiting closes its connection itself once the board answers (attach above); its error is the tick's.
       for (const job of pendingAttaches) goodbyes.push(job.catch(() => undefined))
+      // A connection already let go of whose goodbye has not settled yet (#2037).
+      for (const goodbye of leaving) goodbyes.push(goodbye)
       return Promise.all(goodbyes).then(() => undefined)
     },
   }
