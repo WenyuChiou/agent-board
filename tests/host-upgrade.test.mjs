@@ -1783,6 +1783,9 @@ test("an update with no Codex program after the board approved the hooks says Co
   await apply(f, ['codex'])
   checked(await run(f, [f.script, ...isolatedArgs(f), '--agent', 'codex', '--codex-trust', '--apply', '--json', '--codex-bin', mock.executable], { timeoutMs: 60000 }), 'the board approves its hooks')
   assert.equal(readRecord(f, 'codex').approved, true, 'the record says the board approved them')
+  // The Codex that approval asked is gone since, and setup would ask it before PATH (#2212).
+  assert.equal(readRecord(f, 'codex').codexTrust?.codex, mock.executable, 'the record names the Codex the approval asked')
+  rmSync(mock.executable)
   // No codex on PATH and none named: the update cannot read whether Codex still trusts the hooks.
   const output = checked(await update(f, [], { env: { PATH: '/usr/bin:/bin' } }), 'setup --update')
   assert.equal(questions(output), 0, output)

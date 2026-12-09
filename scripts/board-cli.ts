@@ -4254,7 +4254,7 @@ const doctor = async (): Promise<void> => {
     process.exitCode = await fixDoctor(context, hasFlag('--json'), text => process.stdout.write(text), test)
     return
   }
-  const output = doctorOutput(await diagnose(context), s, hasFlag('--json'))
+  const output = doctorOutput(await diagnose(context), s, hasFlag('--json'), context.now)
   process.stdout.write(output.text)
   process.exitCode = output.status
 }
