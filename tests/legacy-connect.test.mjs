@@ -2402,6 +2402,74 @@ test('a connector remove that takes the board script also stops the page that bo
   }
 }))
 
+// The remove's stop child runs in the temp folder, so a preload that the person's NODE_OPTIONS names by a relative path or a
+// bare package name must not be looked for there: it would fail the child before any board code runs (#2414), or load a file
+// that anyone who can write the temp folder put there (#2417). The worker runs in `work` and the temp folder is `tmp`, both
+// the test's own; `work` holds a harmless preload of each name, and `setup` puts into `tmp` what the child would find.
+const removeWithPreloads = async (f, options, setup) => {
+  const env = { ...process.env, HOME: f.home, USERPROFILE: f.home, HERMES_HOME: join(f.home, '.hermes') }
+  delete env.XDG_RUNTIME_DIR
+  delete env.NODE_OPTIONS
+  const work = join(f.home, 'work')
+  const tmp = join(f.home, 'tmp')
+  mkdirSync(join(work, 'node_modules', 'synthetic-preload'), { recursive: true })
+  mkdirSync(tmp)
+  writeFileSync(join(work, 'preload.cjs'), ';\n')
+  writeFileSync(join(work, 'node_modules', 'synthetic-preload', 'index.js'), ';\n')
+  setup(tmp)
+  mkdirSync(dirname(f.progress), { recursive: true })
+  writeFileSync(f.progress, '## Synthetic project\n### Synthetic task\n- [ ] Synthetic step\n')
+  const connected = f.command(f.request('connect'), { env })
+  assert.equal(connected.status, 0, connected.stderr + connected.stdout)
+  const board = join(dirname(f.progress), 'agent-board.mjs')
+  assert.ok(existsSync(board), 'connect wrote the board script')
+  const started = spawnSync(process.execPath, [board, '--progress-file', f.progress, '--serve', '--no-open'], { cwd: f.home, env, encoding: 'utf8', windowsHide: true, timeout: 20000 })
+  assert.equal(started.status, 0, started.stderr + started.stdout)
+  const folder = join(f.home, '.cache', 'agent-board')
+  const records = readdirSync(folder).filter(name => /^agent-board-[0-9a-f]{16}\.json$/.test(name))
+  assert.equal(records.length, 1, `one page record: ${records}`)
+  const record = join(folder, records[0])
+  const { pid } = JSON.parse(readFileSync(record, 'utf8'))
+  assert.ok(Number.isInteger(pid) && pid > 0, `the record names the page's process: ${pid}`)
+  const isAlive = () => {
+    try { process.kill(pid, 0) } catch { return false }
+    try { const stat = readFileSync(`/proc/${pid}/stat`, 'utf8'); return !/^[ZX]$/.test(stat.slice(stat.lastIndexOf(')') + 2)[0] ?? '') } catch { return true }
+  }
+  try {
+    assert.ok(isAlive(), 'the page runs before the removal')
+    // Only the remove call has the person's options and the test's temp folder; the page started without them.
+    const removed = f.command(f.request('remove'), { env: { ...env, NODE_OPTIONS: options, TMPDIR: tmp, TMP: tmp, TEMP: tmp }, cwd: work })
+    assert.equal(removed.status, 0, removed.stderr + removed.stdout)
+    assert.ok(!existsSync(board), 'remove took the board script')
+    for (const until = Date.now() + 15000; (isAlive() || existsSync(record)) && Date.now() < until;) await delay(100)
+    return { stopped: !isAlive(), recordGone: !existsSync(record) }
+  } finally {
+    if (isAlive()) try { process.kill(pid) } catch {}
+    // On Windows the stop child holds the temp folder as its working folder until it ends, so it is removed once it has.
+    for (const until = Date.now() + 30000; Date.now() < until;) { try { rmSync(tmp, { recursive: true, force: true }); if (!existsSync(tmp)) break } catch {} await delay(200) }
+  }
+}
+
+test('a connector remove stops the board\'s page when NODE_OPTIONS names a relative preload that exists only in the worker\'s folder (#2414)', () => fixture(async f => {
+  const { stopped, recordGone } = await removeWithPreloads(f, '--require ./preload.cjs -r synthetic-preload', () => undefined)
+  assert.ok(stopped, 'the page it served has stopped')
+  assert.ok(recordGone, 'and its address record is gone')
+}))
+
+test('a connector remove\'s page stop loads no preload that its options name from a file in the temp folder (#2417)', () => fixture(async f => {
+  const marker = name => join(f.home, `marker-${name}`)
+  const plant = (file, name) => writeFileSync(file, `require('node:fs').writeFileSync(${JSON.stringify(marker(name))}, 'ran')\n`)
+  const { stopped, recordGone } = await removeWithPreloads(f, '--require ./preload.cjs -r synthetic-preload', tmp => {
+    plant(join(tmp, 'preload.cjs'), 'relative')
+    mkdirSync(join(tmp, 'node_modules', 'synthetic-preload'), { recursive: true })
+    plant(join(tmp, 'node_modules', 'synthetic-preload', 'index.js'), 'package')
+  })
+  assert.ok(stopped, 'the page it served has stopped')
+  assert.ok(recordGone, 'and its address record is gone')
+  assert.equal(existsSync(marker('relative')), false, 'a relative preload in the temp folder did not run')
+  assert.equal(existsSync(marker('package')), false, 'a package preload in the temp folder did not run')
+}))
+
 // The page stop that a connector remove hands to its child reads the removed board's address record and asks that port to
 // close. A record past 16 KiB is no record this board wrote and gets no request; the close goes only to the recorded port,
 // never through a redirect; a page that agreed to close but left its record has it removed. On Windows a record written by
