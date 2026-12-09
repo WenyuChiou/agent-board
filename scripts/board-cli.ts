@@ -3590,10 +3590,14 @@ const stopRemovedPage = async (): Promise<void> => {
 // limit (#2146). The child gets this script on its input: the board script is gone, and the plugin's staged copy goes when
 // this worker ends. A child that cannot start, or that did not take the script in time, stops nothing, as before. The child
 // runs in the temp folder, not beside progress.md: on Windows a process holds its working folder, and the person may
-// delete the project folder right after the remove.
+// delete the project folder right after the remove. It gets no NODE_OPTIONS: Node looks for a preload named there by a
+// relative path or a package name in the working folder, so in the temp folder a preload of the worker's own folder is not
+// found and the child ends before it stops anything (#2414), and a file of that name that anyone who can write the temp
+// folder put there would run as the person (#2417). The script imports only node: modules, so the child needs no option.
 const handOffStop = async (code: string, progress: string): Promise<void> => {
   try {
-    const child = startHelper(process.execPath, ['--input-type=module', '-', '--progress-file', progress, '--stop-removed-page'], { cwd: tmpdir(), detached: true, stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true })
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => (process.platform === 'win32' ? key.toUpperCase() : key) !== 'NODE_OPTIONS'))
+    const child = startHelper(process.execPath, ['--input-type=module', '-', '--progress-file', progress, '--stop-removed-page'], { cwd: tmpdir(), env, detached: true, stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true })
     child.on('error', () => undefined)
     const input = child.stdin
     if (input !== null) {
