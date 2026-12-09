@@ -38,6 +38,9 @@ export type CodexReport = Origin & {
   askedRevision?: string
   askedOptions?: string[]
   updated: string
+  // The session ended as Codex's daemon unloaded its thread (#2037): the board may resume it in the background. Only on an
+  // ended row; the next event of the session drops it.
+  isDaemonEnd?: true
   // ISO timestamp when a prompt replied to a waiting question in chat (#401).
   replied?: string
   // The current turn only looked at the board; its Stop is not a work report.
@@ -273,6 +276,7 @@ export const codexEvent = (previous: CodexReport | null, input: Record<string, u
     ...(askedRevision === undefined ? {} : { askedRevision }),
     ...(askedOptions === undefined ? {} : { askedOptions }),
     updated: now,
+    ...(event === 'SessionEnd' && state === 'ended' && input.daemon_end === true ? { isDaemonEnd: true as const } : {}),
     ...(replied === undefined ? {} : { replied }),
     ...(isBoardTurn ? { isBoardTurn: true } : {}),
     // A replayed event keeps the list as it was, so the replay changes no bytes.
@@ -531,11 +535,12 @@ export const putCodexBlock = (text: string, report: CodexReport, owner: string, 
   // Only a run is marked: a person's session is the default, so its block stays as it was.
   const run = report.origin === 'run' ? ` origin=run${report.parent !== undefined && RESUME.test(report.parent) ? ` parent=${report.parent}` : ''}` : ''
   const replied = report.replied ? ` replied=${report.replied}` : ''
+  const ended = agent === 'codex' && report.state === 'ended' && report.isDaemonEnd === true ? ' endedby=daemon' : ''
   const valid = agent === 'opencode' || agent === 'codex' || agent === 'antigravity' ? agentClaimOf(claim === null ? null : { agentPid: claim.pid, agentStarted: claim.started, host: claim.host }) : null
   const liveness = valid !== null
     ? ` agentpid=${valid.pid}${valid.started === undefined ? '' : ` agentstarted=${valid.started}`} host=${valid.host}`
     : agent === 'antigravity' && hostOnly !== null && HOST_HASH.test(hostOnly) ? ` host=${hostOnly}` : ''
-  const marker = `<!-- auto session=${id} agent=${agent} source=${agent}-local owner=${owner} state=${report.state} updated=${report.updated}${replied}${resume}${run}${liveness} -->`
+  const marker = `<!-- auto session=${id} agent=${agent} source=${agent}-local owner=${owner} state=${report.state} updated=${report.updated}${replied}${resume}${run}${ended}${liveness} -->`
   const eol = text.includes('\r\n') ? '\r\n' : '\n'
   const note = contextLine ?? (report.context === undefined ? undefined : STRINGS['zh-TW'].contextNote(report.context))
   const block = [marker, `### ${report.title}`, ...(note === undefined ? [] : [note]), ...stepLines(report, owner, true, report.approval, encode), `<!-- /auto session=${id} -->`].join(eol)
