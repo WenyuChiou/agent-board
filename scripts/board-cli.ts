@@ -2957,7 +2957,7 @@ const replacementMove = (running: Running): boolean => !hasFlag('--port') || par
 // a reply is on its way (and then stops by itself once idle). Its file goes only when it agreed,
 // and while it still names that page: another `--serve` may have started a new one since.
 const letGo = async (running: Running, file: string, isMoved = false): Promise<boolean> => {
-  const isClosed = await fetch(`http://127.0.0.1:${running.port}/api/close`, { method: 'POST', headers: { 'x-board-token': tokenOf(running.url), 'content-type': 'application/json' }, body: isMoved ? '{"moved":true}' : '{}', redirect: 'error', signal: AbortSignal.timeout(1500) }).then(
+  const isClosed = await fetch(`http://127.0.0.1:${running.port}/api/close`, { method: 'POST', headers: { 'x-board-token': tokenOf(running.url), 'content-type': 'application/json' }, body: isMoved ? '{"moved":true}' : '{}', signal: AbortSignal.timeout(1500) }).then(
     res => res.ok,
     () => false,
   )
@@ -3601,15 +3601,18 @@ const openPageSurface = async (): Promise<void> => {
 // asks (#2146). A child of the remove runs it after the remove has replied: on Windows its read of the address record checks
 // the account and the access list, which can take longer than the plugin gives the remove. It only reads: no folder is made,
 // and a record that is not one plain file of this account's, bound to this progress file and at most 16 KiB, is left alone.
-// The token goes only to 127.0.0.1 at the record's port, never through a redirect. A page that says no (409 while it sends a
-// reply) keeps running, as every page did before this.
+// The token goes only to 127.0.0.1 at the record's port, never through a redirect: the close is letGo's, without following
+// one, since the board that wrote the record is gone. A page that agrees has its record removed here too if it left it, as
+// letGo does; one that says no (409 while it sends a reply) keeps running, as every page did before this.
 const stopRemovedPage = async (): Promise<void> => {
   try {
     const file = join(runtimeAddressFolder(), addressFileName(board(path)))
     const found = lstatSync(file)
     if (!found.isFile() || found.isSymbolicLink() || found.nlink !== 1 || found.size > 16_384) return
     const running = readRunning(file)
-    if (running !== null && isRunning(running.pid)) await letGo(running, file)
+    if (running === null || !isRunning(running.pid)) return
+    const answer = await fetch(`http://127.0.0.1:${running.port}/api/close`, { method: 'POST', headers: { 'x-board-token': tokenOf(running.url), 'content-type': 'application/json' }, body: '{}', redirect: 'error', signal: AbortSignal.timeout(1500) })
+    if (answer.ok) unlinkIf(file, () => readRunning(file)?.pid === running.pid)
   } catch {}
 }
 
