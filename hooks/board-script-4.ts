@@ -10942,7 +10942,7 @@ export const LINES = [
 "    const boardFile = progressFile === undefined ? \"\" : join30(dirname17(progressFile), \"agent-board.mjs\");",
 "    const hadBoard = boardFile !== \"\" && existsSync13(boardFile);",
 "    const done = await legacyConnect(asked, bundle);",
-"    if (hadBoard && progressFile !== undefined && isGone(boardFile) && existsSync13(join30(runtimeAddressFolder(), addressFileName(board(progressFile)))))",
+"    if (hadBoard && progressFile !== undefined && isGone(boardFile))",
 "      await handOffStop(source, progressFile);",
 "    process.stdout.write(`${JSON.stringify(done)}",
 "`);",
