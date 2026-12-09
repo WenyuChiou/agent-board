@@ -44,7 +44,7 @@ import { reusableQuestionObservation } from './question-observation'
 import { recentInboxFiles } from './inbox-files'
 import { watchedReads } from './watched-reads'
 import { dropServerMemoryEnv, serverMemoryArgs, serverMemoryEnv } from './server-runtime'
-import { defaultMessagesDirectory, isOwnFolder, MESSAGE_FOLDER_ENV, migratePrivateRuntimeFile, privateRuntimeFolder, privateRuntimeFolderAsync, readPrivateRuntimeFile, readPrivateRuntimeFileAsync, RUNTIME_FOLDER_ENV, isAccessRefused, RuntimeFolderDeniedError, RuntimeFolderError, RuntimeFolderTimeoutError, runtimeFolderHandoff, unprotectedRuntimeFolder, writePrivateRuntimeFile } from './runtime-folder'
+import { defaultMessagesDirectory, isOwnFolder, MESSAGE_FOLDER_ENV, migratePrivateRuntimeFile, privateRuntimeFolder, privateRuntimeFolderAsync, readPrivateRuntimeFile, readPrivateRuntimeFileAsync, RUNTIME_FOLDER_ENV, isAccessRefused, isGone, RuntimeFolderDeniedError, RuntimeFolderError, RuntimeFolderTimeoutError, runtimeFolderHandoff, unprotectedRuntimeFolder, writePrivateRuntimeFile } from './runtime-folder'
 import { isTimeout, privateFolder, privateFolderHandoff } from './private-folder'
 import { dockArguments, dockCommand, frontWindowScript, launchInOrder, probeOf, windowsStartScript, windowPath, windowPlaceOf } from '../hooks/board-dock'
 import type { LaunchResult, Rect } from '../hooks/board-dock'
@@ -82,8 +82,9 @@ import type { QuestionCapture, QuestionLedger, QuestionProofs, QuestionRecord } 
 import { sha256 } from '../hooks/sha256'
 import { currentTidyCandidate, previewTidy, tidySelector, type TidyCandidate, type TidyPreview, type TidySelector } from '../hooks/tidy'
 import { codexSignal, isStrongRun, runLookupId } from '../hooks/runs'
-import { findSessionFile, readSessionFolder, readSessionMeta } from './codex-history'
-import { CODEX_APP_ORIGINATOR } from './codex-app-receiver'
+import { runMarked } from '../hooks/codex'
+import { findSessionFile, readSessionMeta } from './codex-history'
+import { createCodexSessions } from './codex-sessions'
 import type { CodexAppSession } from './codex-app-receiver'
 import { onPath } from './background-resume'
 import { openclawSessionsIn } from './openclaw-receiver'
@@ -107,7 +108,7 @@ const BOOL_FLAGS = new Set([
   '--help', '-h', '--hermes-trust', '--hook-recovery-parent', '--hooks-approved', '--html', '--json', '--mcp',
   '--no-color', '--no-open', '--plain', '--plan-event', '--print', '--quiet-board',
   '--read-trust', '--recover-hooks', '--remove', '--report', '--serve', '--serve-child', '--status',
-  '--stop', '--stopped', '--tidy', '--unsent', '--update', '--version', '-v', '--watch',
+  '--stop', '--stop-removed-page', '--stopped', '--tidy', '--unsent', '--update', '--version', '-v', '--watch',
 ])
 const VALUE_FLAGS = new Set([
   '--agent', '--codex-bin', '--codex-dir', '--cwd', '--data-dir', '--deepseek-dir', '--event',
@@ -1925,6 +1926,8 @@ const tidyCount = (isNow: boolean, isStrict = false, isCleanUp = false, counted?
   // The blocks that ask which a try has archived, by session, with the lines they had then.
   const moved = new Map<string, string>()
   const runCache = new Map<string, boolean>()
+  // The ids among them whose history proves a run that names no parent (#2272).
+  const looseRuns = new Set<string>()
   const codexHome = resolve(flag('--codex-dir') ?? (process.env.CODEX_HOME || join(homedir(), '.codex')))
   const cursorPath = `${path.replace(/\.md$/i, '')}-run-cursor.txt`
   const cursor = read(cursorPath).trim()
@@ -1942,9 +1945,9 @@ const tidyCount = (isNow: boolean, isStrict = false, isCleanUp = false, counted?
       historyDays = historyDaysOf(found.kind === 'ok' ? found.text : '')
     } catch {}
   }
-  const count = archiveOut((text, isLast) => {
+  const count = archiveOut((given, isLast) => {
     closing = []
-    const lines = text.split(/\r?\n/)
+    const lines = given.split(/\r?\n/)
     const spans = scanBlocks(lines)
     const runs = new Set<number>()
     const ids = [...new Set([...spans].sort((a, b) => b.updated - a.updated || b.start - a.start).flatMap(span => {
@@ -1960,10 +1963,27 @@ const tidyCount = (isNow: boolean, isStrict = false, isCleanUp = false, counted?
       if (runCache.size >= 50) break
       const file = findSessionFile(codexHome, id)
       const signal = file === null ? undefined : codexSignal(true, file, readSessionMeta(file, id))
-      runCache.set(id, signal !== undefined && isStrongRun(signal))
+      // Only a run another session started goes at once; a run with no parent stays on the board (#2272).
+      runCache.set(id, signal !== undefined && isStrongRun(signal) && signal.parent !== undefined)
+      if (signal !== undefined && isStrongRun(signal) && signal.parent === undefined) looseRuns.add(id)
       nextCursor = lookupKey(id)
     }
     for (const span of spans) if (span.isClosed && runCache.get(runLookupId(lines[span.start] ?? '') ?? '') === true) runs.add(span.start)
+    // A block its history proves a run with no parent stays, marked as a run, so the board counts it
+    // on the Background runs line instead of drawing it as a person's row (#2272). Only its marker
+    // line changes; every other byte stays.
+    const raw = given.split('\n')
+    let isMarked = false
+    for (const span of spans) {
+      const line = raw[span.start] ?? ''
+      if (!span.isClosed || !looseRuns.has(runLookupId(line) ?? '')) continue
+      const marked = runMarked(line)
+      if (marked !== line) {
+        raw[span.start] = marked
+        isMarked = true
+      }
+    }
+    const text = isMarked ? raw.join('\n') : given
     if (!isNow && counted) counted(countManualDone(parseProgress(text), now, (_key, project, task) => handKeptSeenAt(seen, project, task, now)))
     // A block that still asks goes only when the explicit archive's own check passes for it (#174).
     // A board busy enough to change on every try would skip the whole sweep, so the last try checks
@@ -1988,7 +2008,7 @@ const tidyCount = (isNow: boolean, isStrict = false, isCleanUp = false, counted?
       // Another agent's write during the question check (a new `[?]` step) is read again before
       // anything is archived. One that lands after this read is caught by `rewrite` once the
       // archive is written, and the next try starts again from it.
-      if (asking.length > 0 && read(path) !== text) return AGAIN
+      if (asking.length > 0 && read(path) !== given) return AGAIN
     }
     const blocks = takeArchivable(text, now, undefined, s, isNow, span => kept.has(span.start), span => runs.has(span.start), { staleMs: staleTimeoutMs(), gone: goneBlocksOf(parseProgress(text)) })
     const manual = !isNow && !isCleanUp && !isHandKeptMoveOn
@@ -1998,7 +2018,7 @@ const tidyCount = (isNow: boolean, isStrict = false, isCleanUp = false, counted?
     // and moves the ones dated more than the history days ago (#922).
     const history = isNow || isCleanUp ? null : sweepHistory(manual.text, now, historyDays, s)
     const entries = [...blocks.entries, ...manual.entries, ...(history?.entries ?? [])]
-    if (entries.length === 0) return history === null || history.text === manual.text ? null : { text: history.text, entries: [] }
+    if (entries.length === 0) return history === null || history.text === manual.text ? isMarked ? { text: manual.text, entries: [] } : null : { text: history.text, entries: [] }
     // A verified run goes without keeping its questions, so they close with its block (#511); the
     // ledger would otherwise keep them open with no block left to hide them. A try that does not land
     // (another session's write, a retry) closes none.
@@ -2660,45 +2680,16 @@ const codexReceiverExecutable = (): string | null => {
   if (process.env.AGENT_BOARD_TEST_PID !== undefined) return null
   return findProgram('codex', { searches: [[resolveCodexExecutable, {}]] }) ?? null
 }
-// The Codex desktop app conversations (#557): Codex rows the board has not read as ended whose history file names the
-// desktop app as where they began (`originator`, read by readSessionMeta), each with the folder it runs in (the row's own,
-// else the same record's `cwd`, read by readSessionFolder; nothing else of the file). Each conversation's answer is kept
-// once known; one whose file is not found or not readable is looked up again a minute later. A test run looks only in a
-// Codex home it names, never in the real ~/.codex.
-const appThreads = new Map<string, { isApp: boolean; isRead: boolean; dir: string | null; at: number }>()
-const APP_LOOKUP_AGAIN_MS = 60_000
+// The Codex home the background-resume receivers read conversations' history in. A test run looks only in one it names, never
+// in the real ~/.codex.
 const appCodexHome = (): string | null => {
   const given = flag('--codex-dir') ?? process.env.CODEX_HOME
   if (given) return resolve(given)
   return process.env.AGENT_BOARD_TEST_PID === undefined ? join(homedir(), '.codex') : null
 }
-const codexAppThread = (home: string, id: string, now: number): { isApp: boolean; isRead: boolean; dir: string | null } => {
-  const known = appThreads.get(id)
-  if (known !== undefined && (known.at < 0 || now - known.at < APP_LOOKUP_AGAIN_MS)) return known
-  const file = findSessionFile(home, id)
-  const meta = file === null ? null : readSessionMeta(file, id)
-  const isApp = meta?.originator === CODEX_APP_ORIGINATOR
-  // A file read whole settles the answer for good (at -1); a missing or unreadable one is asked again later.
-  const found = { isApp, isRead: meta !== null, dir: file !== null && meta !== null ? readSessionFolder(file, id) : null, at: meta === null ? now : -1 }
-  appThreads.set(id, found)
-  return found
-}
-// `isApp` false lists the Codex terminal sessions instead (#2037): those whose history file was read and names another origin,
-// for the receiver that resumes one once its window has closed.
-const codexAppSessions = (path: string, isApp = true): (() => CodexAppSession[]) | undefined => {
+const codexSessions = (path: string): ReturnType<typeof createCodexSessions> | undefined => {
   const home = appCodexHome()
-  if (home === null) return undefined
-  return () => {
-    const now = Date.now()
-    return parseProgress(readFileSync(path, 'utf8')).flatMap(project => project.tasks.flatMap(task => {
-      const auto = task.auto
-      if (auto?.agent !== 'codex' || auto.state === 'ended') return []
-      const id = auto.resume ?? auto.session
-      const found = codexAppThread(home, id, now)
-      const dir = auto.dir ?? found.dir
-      return found.isRead && found.isApp === isApp && dir ? [{ id, dir }] : []
-    }))
-  }
+  return home === null ? undefined : createCodexSessions({ home, read: () => readFileSync(path, 'utf8') })
 }
 // The OpenClaw terminal receiver (#2039). Its program: AGENT_BOARD_OPENCLAW_BIN when it names one by full path (set to
 // anything else, it turns the receiver off), else the one on PATH. On Windows npm installs a .cmd, which only a shell runs,
@@ -2798,8 +2789,7 @@ const serveChild = (): void => {
         // names a shorter wait for its stand-in daemon (`testUnloadMs`).
         unloadMs: testUnloadMs(process.env, process.ppid),
         clients: testClients(process.env, process.ppid),
-        appSessions: codexAppSessions(path),
-        cliSessions: codexAppSessions(path, false),
+        ...(() => { const lists = codexSessions(path); return lists === undefined ? {} : { appSessions: lists.app, cliSessions: lists.cli } })(),
         // Only a home `--codex-dir` names is handed on: without it the run keeps the CODEX_HOME of this environment, or none.
         ...(flag('--codex-dir') ? { appHome: resolve(flag('--codex-dir') as string) } : {}),
       },
@@ -3577,6 +3567,46 @@ const openPageSurface = async (): Promise<void> => {
   if (hasFlag('--lan') && opened.server !== null && !(opened.kind === 'refused' && opened.isBusy)) await showLan(opened.server.url)
 }
 
+// `--stop-removed-page`: the page of the board a connector remove just took away, asked to close as `agent-board stop`
+// asks (#2146). A child of the remove runs it after the remove has replied: on Windows its read of the address record checks
+// the account and the access list, which can take longer than the plugin gives the remove. It only reads: no folder is made,
+// and a record that is not one plain file of this account's, bound to this progress file and at most 16 KiB, is left alone.
+// The token goes only to 127.0.0.1 at the record's port, never through a redirect: the close is letGo's, without following
+// one, since the board that wrote the record is gone. A page that agrees has its record removed here too if it left it, as
+// letGo does; one that says no (409 while it sends a reply) keeps running, as every page did before this.
+const stopRemovedPage = async (): Promise<void> => {
+  try {
+    const file = join(runtimeAddressFolder(), addressFileName(board(path)))
+    const found = lstatSync(file)
+    if (!found.isFile() || found.isSymbolicLink() || found.nlink !== 1 || found.size > 16_384) return
+    const running = readRunning(file)
+    if (running === null || !isRunning(running.pid)) return
+    const answer = await fetch(`http://127.0.0.1:${running.port}/api/close`, { method: 'POST', headers: { 'x-board-token': tokenOf(running.url), 'content-type': 'application/json' }, body: '{}', redirect: 'error', signal: AbortSignal.timeout(1500) })
+    if (answer.ok) unlinkIf(file, () => readRunning(file)?.pid === running.pid)
+  } catch {}
+}
+
+// The remove hands the stop to a child of its own, so the stop's checks never hold the remove's reply past the plugin's
+// limit (#2146). The child gets this script on its input: the board script is gone, and the plugin's staged copy goes when
+// this worker ends. A child that cannot start, or that did not take the script in time, stops nothing, as before. The child
+// runs in the temp folder, not beside progress.md: on Windows a process holds its working folder, and the person may
+// delete the project folder right after the remove.
+const handOffStop = async (code: string, progress: string): Promise<void> => {
+  try {
+    const child = startHelper(process.execPath, ['--input-type=module', '-', '--progress-file', progress, '--stop-removed-page'], { cwd: tmpdir(), detached: true, stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true })
+    child.on('error', () => undefined)
+    const input = child.stdin
+    if (input !== null) {
+      input.on('error', () => undefined)
+      await new Promise<void>(done => {
+        const timer = setTimeout(() => { input.destroy(); done() }, 3000)
+        input.end(code, () => { clearTimeout(timer); done() })
+      })
+    }
+    child.unref()
+  } catch {}
+}
+
 const stopBoard = async (): Promise<void> => {
   const found = await runningPage(false, false, undefined, true)
   if (found === null) {
@@ -4254,7 +4284,7 @@ const doctor = async (): Promise<void> => {
     process.exitCode = await fixDoctor(context, hasFlag('--json'), text => process.stdout.write(text), test)
     return
   }
-  const output = doctorOutput(await diagnose(context), s, hasFlag('--json'))
+  const output = doctorOutput(await diagnose(context), s, hasFlag('--json'), context.now)
   process.stdout.write(output.text)
   process.exitCode = output.status
 }
@@ -4355,10 +4385,23 @@ const run = async (): Promise<void> => {
   const request = flag('--legacy-connect-request')
   if (request !== undefined) {
     const trusted = (globalThis as { AGENT_BOARD_WORKER_SOURCE?: string }).AGENT_BOARD_WORKER_SOURCE
-    const bundle = (trusted ?? readFileSync(process.argv[1]!, 'utf8')).replace(/^globalThis\.AGENT_BOARD = [^\n]*\n/, '')
+    const source = trusted ?? readFileSync(process.argv[1]!, 'utf8')
+    const bundle = source.replace(/^globalThis\.AGENT_BOARD = [^\n]*\n/, '')
     // /progress connect is the person's own command: it may read Codex's hooks, as the board's server may.
     permitStarts()
-    process.stdout.write(`${JSON.stringify(await legacyConnect(JSON.parse(request), bundle))}\n`)
+    const asked = JSON.parse(request) as { mode?: unknown; progress?: unknown } | null
+    const progressFile = asked?.mode === 'remove' && typeof asked.progress === 'string' && isAbsolute(asked.progress) ? asked.progress : undefined
+    const boardFile = progressFile === undefined ? '' : join(dirname(progressFile), 'agent-board.mjs')
+    const hadBoard = boardFile !== '' && existsSync(boardFile)
+    const done = await legacyConnect(asked, bundle)
+    // A remove that took the board script stops the page it served, as setup --remove does (#2146). The child looks for the
+    // page's address record itself, so no read of the address folder can hold this reply.
+    if (hadBoard && progressFile !== undefined && isGone(boardFile)) await handOffStop(source, progressFile)
+    process.stdout.write(`${JSON.stringify(done)}\n`)
+    return
+  }
+  if (hasFlag('--stop-removed-page')) {
+    await stopRemovedPage()
     return
   }
   if (await runCodexLocal(args, path, s)) return

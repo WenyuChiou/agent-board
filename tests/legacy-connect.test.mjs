@@ -2357,3 +2357,104 @@ Synthetic answer` })
   assert.ok(!(existsSync(f.progress) ? readFileSync(f.progress, 'utf8') : '').includes('<!-- auto '), 'no block in the board')
   assert.equal(existsSync(join(f.home, '.agent-board', 'sessions')), false, 'no session record')
 }))
+
+// The Claude Code plugin's removal is /progress connect remove. When it takes the board script away, the page that script
+// served stops with it, as agent-board remove stops it, so no window is left on a board that is gone (#2146).
+test('a connector remove that takes the board script also stops the page that board served (#2146)', () => fixture(async f => {
+  const env = { ...process.env, HOME: f.home, USERPROFILE: f.home, HERMES_HOME: join(f.home, '.hermes') }
+  delete env.XDG_RUNTIME_DIR
+  const run = value => {
+    const result = f.command(value, { env })
+    assert.equal(result.status, 0, result.stderr + result.stdout)
+    return JSON.parse(result.stdout)
+  }
+  mkdirSync(dirname(f.progress), { recursive: true })
+  writeFileSync(f.progress, '## Synthetic project\n### Synthetic task\n- [ ] Synthetic step\n')
+  run(f.request('connect'))
+  const board = join(dirname(f.progress), 'agent-board.mjs')
+  assert.ok(existsSync(board), 'connect wrote the board script')
+  const started = spawnSync(process.execPath, [board, '--progress-file', f.progress, '--serve', '--no-open'], { cwd: f.home, env, encoding: 'utf8', windowsHide: true, timeout: 20000 })
+  assert.equal(started.status, 0, started.stderr + started.stdout)
+  const folder = join(f.home, '.cache', 'agent-board')
+  const records = readdirSync(folder).filter(name => /^agent-board-[0-9a-f]{16}\.json$/.test(name))
+  assert.equal(records.length, 1, `one page record: ${records}`)
+  const record = join(folder, records[0])
+  const { pid } = JSON.parse(readFileSync(record, 'utf8'))
+  assert.ok(Number.isInteger(pid) && pid > 0, `the record names the page's process: ${pid}`)
+  // An ended page that no parent has reaped (a container whose first process reaps nothing) still takes signal 0; its
+  // state in /proc says it has ended.
+  const isAlive = () => {
+    try { process.kill(pid, 0) } catch { return false }
+    try { const stat = readFileSync(`/proc/${pid}/stat`, 'utf8'); return !/^[ZX]$/.test(stat.slice(stat.lastIndexOf(')') + 2)[0] ?? '') } catch { return true }
+  }
+  try {
+    assert.ok(isAlive(), 'the page runs before the removal')
+    const progress = readFileSync(f.progress, 'utf8')
+    run(f.request('remove'))
+    assert.ok(!existsSync(board), 'remove took the board script')
+    assert.equal(readFileSync(f.progress, 'utf8'), progress, 'progress.md stays as it was')
+    // A child of the remove asks the page to close after the remove has replied.
+    for (const until = Date.now() + 15000; (isAlive() || existsSync(record)) && Date.now() < until;) await delay(100)
+    assert.ok(!isAlive(), 'the page it served has stopped')
+    assert.ok(!existsSync(record), 'and its address record is gone')
+  } finally {
+    if (isAlive()) try { process.kill(pid) } catch {}
+  }
+}))
+
+// The page stop that a connector remove hands to its child reads the removed board's address record and asks that port to
+// close. A record past 16 KiB is no record this board wrote and gets no request; the close goes only to the recorded port,
+// never through a redirect; a page that agreed to close but left its record has it removed. On Windows a record written by
+// hand fails the account and access list check (#2146).
+test('the removed board\'s page stop closes only a record of at most 16 KiB, never through a redirect, and removes the record a closed page left (#2146)', { skip: process.platform === 'win32' && 'a hand-written record fails the Windows access list check' }, () => fixture(async f => {
+  const env = { ...process.env, HOME: f.home, USERPROFILE: f.home, HERMES_HOME: join(f.home, '.hermes') }
+  delete env.XDG_RUNTIME_DIR
+  mkdirSync(dirname(f.progress), { recursive: true })
+  writeFileSync(f.progress, '## Synthetic project\n### Synthetic task\n- [ ] Synthetic step\n')
+  // The recorded port answers its first close with a redirect to a second port and later ones with 200, leaving the record
+  // in place; each request either one gets is printed.
+  const ports = spawn(process.execPath, ['-e', [
+    "const { createServer } = require('node:http')",
+    "const other = createServer((req, res) => { process.stdout.write('other ' + req.method + '\\n'); res.end('{}') })",
+    "other.listen(0, '127.0.0.1', () => {",
+    "  let closes = 0",
+    "  const page = createServer((req, res) => {",
+    "    process.stdout.write('page ' + req.method + ' ' + req.url + '\\n')",
+    "    if (closes++ === 0) { res.writeHead(307, { location: 'http://127.0.0.1:' + other.address().port + '/api/close' }); res.end() } else res.end('{}')",
+    '  })',
+    "  page.listen(0, '127.0.0.1', () => process.stdout.write('ready ' + page.address().port + '\\n'))",
+    '})',
+  ].join('\n')], { stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true })
+  try {
+    let seen = ''
+    ports.stdout.setEncoding('utf8').on('data', text => { seen += text })
+    for (const until = Date.now() + 10000; !/ready \d+/.test(seen) && Date.now() < until;) await delay(50)
+    const port = Number(/ready (\d+)/.exec(seen)?.[1])
+    assert.ok(port > 0, `the synthetic page listens: ${seen}`)
+    const folder = join(f.home, '.cache', 'agent-board')
+    mkdirSync(folder, { recursive: true })
+    const record = join(folder, `agent-board-${createHash('sha256').update(resolve(f.progress), 'utf8').digest('hex').slice(0, 16)}.json`)
+    const running = { pid: ports.pid, port, url: `http://127.0.0.1:${port}/?t=synthetic-token`, path: f.progress, built: '' }
+    const stop = () => {
+      const result = spawnSync(process.execPath, [f.script, '--progress-file', f.progress, '--stop-removed-page'], { cwd: f.home, env, encoding: 'utf8', windowsHide: true, timeout: 10000 })
+      assert.equal(result.status, 0, result.stderr + result.stdout)
+    }
+    writeFileSync(record, JSON.stringify({ ...running, built: 'x'.repeat(17000) }))
+    stop()
+    await delay(300)
+    assert.doesNotMatch(seen, /page |other /, 'a record past 16 KiB gets no request')
+    writeFileSync(record, JSON.stringify(running))
+    stop()
+    for (const until = Date.now() + 2000; !/page POST/.test(seen) && Date.now() < until;) await delay(50)
+    assert.match(seen, /page POST \/api\/close/, 'the stop asked the recorded port to close')
+    await delay(200)
+    assert.doesNotMatch(seen, /other /, 'and did not follow its redirect')
+    assert.ok(existsSync(record), 'a close that was not answered keeps the record')
+    stop()
+    for (const until = Date.now() + 2000; (seen.match(/page POST/g) ?? []).length < 2 && Date.now() < until;) await delay(50)
+    assert.equal((seen.match(/page POST/g) ?? []).length, 2, 'the stop asked again')
+    assert.ok(!existsSync(record), 'a page that agreed to close has the record it left removed')
+  } finally {
+    ports.kill()
+  }
+}))

@@ -48,11 +48,11 @@ does `installers_os`. Pushes to main, the weekly run, a manual run and a release
 run Node 22 and 24 on both systems and plugin on both. Browser checks use
 Node 24/Chromium on both systems. Plugin checks keep the pinned offline Claude
 runner. Legacy installers and the Python reporter run without installing Claude.
-Board and messaging have separate ten-minute jobs. On Windows the board set runs in thirteen parts
+Board and messaging have separate ten-minute jobs. On Windows the board set runs in fifteen parts
 and the journeys in three (#1059: Windows runners vary 1.5-1.9x between jobs of one commit, and
 four parts left `tests/codex-local.test.mjs` too close to its budget; #1718: part 5 of six ran
 past its 480 s with every test passing; #1762: a part of seven ran over its 480 s in 4 of 11 runs, on runners
-up to 1.6x slower; #1912: part 6 of ten ran 484-501 s in four main runs in a row; #1722: journeys part 2 of two ran up to 545 s of its ten
+up to 1.6x slower; #1912: part 6 of ten ran 484-501 s in four main runs in a row; #2263: the table put each of thirteen parts at 299 s, and one new 16 s file took a part past 300 s; #1912 again: with the table refreshed from main's full run 48246137114, `tests/antigravity-stop-route.test.mjs` weighs its real 116 s, not 16 s, and fourteen parts came to 291-301 s, 482 s at 1.6x; #1722: journeys part 2 of two ran up to 545 s of its ten
 minutes and was once cancelled at the limit; `tests/e2e/l3c-message-store-ownership.test.mjs`
 took up to 294.4 s of such a part and now runs in a part of its own). Each Windows part runs its
 files one at a time (`CI_TEST_SERIAL`), and the other Windows jobs run at most two files at once. When
@@ -60,17 +60,17 @@ three spawn-heavy files ran side by side on the 4-vCPU runner, every test ran ab
 the tests with the tightest time limits failed, a different one each run (#910). Each part runs a share
 of the other files, dealt out slowest first, each to the part with the least time so far (`partFiles`, #1059):
 on Windows one file at a time, each in its own Node run, and on Ubuntu in one Node run. A file weighs its measured time in `tests/ci-test-times.json` (#1762), else about its slowest Windows time, read back from its time budget, and a file with no budget 5 s. `tests/codex-local.test.mjs`, `tests/board.test.mjs`, `tests/host-upgrade.test.mjs` (#1912), `tests/legacy-connect.test.mjs` and `tests/opencode-receiver.test.mjs` take
-far longer than the rest (about 8 and 5 minutes there), so every part runs them, each part taking the tests that the same table deals it: slowest first, each to the part with the least time so far, so every part gets the same time from them whatever the number of parts, and the parts together run each test once. A test the table does not know (added since it was made) goes to the part its title hashes to, and no other test moves. `tests/messaging.test.mjs` is dealt the same way in the local exchange job. Refresh the table, in the pull request that adds or removes many tests or a test file, with `node scripts/ci-test-times.mjs <job logs of a main run>`; `tests/ci-impact.test.mjs` also fails when the table says the heaviest Windows board part would take over the part budget on a runner 1.6 times slower than the table, which means adding a part or making tests faster. Before the table, the shares of seven parts were measured by hand and any other number of parts started every part from zero, so the slowest other file went to part 1, the part with the largest share, and part 1 ran over its 480 s (#1733). On Ubuntu the board set runs in three parts: files run side by side there, but
+far longer than the rest (about 8 and 5 minutes there), so every part runs them, each part taking the tests that the same table deals it: slowest first, each to the part with the least time so far, so every part gets the same time from them whatever the number of parts, and the parts together run each test once. A test the table does not know (added since it was made) goes to the part its title hashes to, and no other test moves. `tests/messaging.test.mjs` is dealt the same way in the local exchange job. Refresh the table, in the pull request that adds or removes many tests or a test file, with `node scripts/ci-test-times.mjs <job logs of a main run>`; `tests/ci-impact.test.mjs` also fails when the table says the heaviest Windows board part would take over the part budget on a runner 1.6 times slower than the table, which means adding a part or making tests faster. Before the table, the shares of seven parts were measured by hand and any other number of parts started every part from zero, so the slowest other file went to part 1, the part with the largest share, and part 1 ran over its 480 s (#1733). On Ubuntu the board set runs in four parts: files run side by side there, but
 Node runs one file's tests one after another, so a single part ran about as long as `codex-local` alone
 (449.9 s of that file in a 498.5 s run, over the 480 s part budget; #1130). In two parts a part still ran
-483.6 s on `main` 68980f8c with tests that had taken 358.7 s on the pull request's own run, so three (#1764). A serial run times one file at a time and records the times, and a step
+483.6 s on `main` 68980f8c with tests that had taken 358.7 s on the pull request's own run, so three (#1764), and in three, part 3 ran 481.4-494.7 s in five `main` runs on 12-09 with every test passing, so four (#1912). A serial run times one file at a time and records the times, and a step
 after the tests checks them against the budgets in `scripts/ci-impact.mjs` (#902 step 4): a file over
 its budget, or a part over 480 s, fails the job and names the slow files. The file budgets come from
 step 1 of #902 (each file's share of the Windows board logs, x 1.5); the part budget is re-derived
 from recent main runs, since a 420 s job wall already fails on main. A parallel run records no
 per-file times, so the file check only applies to serial parts.
 
-How many parts a job starts (#1917). The counts above (board 3 on Ubuntu and 13 on Windows, local exchange 2
+How many parts a job starts (#1917). The counts above (board 4 on Ubuntu and 15 on Windows, local exchange 2
 and 3, journeys 1 and 3) are the most a run starts, on every Node line. The planner writes the board, local
 exchange and journeys matrices itself (`partMatrices` in `scripts/ci-impact.mjs`), for the (system, Node)
 pairs the workflow gives it, so a part with no test file is never started. A full plan keeps every count: test.yml
@@ -81,7 +81,7 @@ those parts; so does a selection with a file that has no time of its own in `tes
 its weight is only a guess. Otherwise the count is the smallest whose heaviest part, dealing the selected files
 by the table as above, is predicted no longer than the heaviest part of today's full run of that group on that
 pair: a part CI already runs, so no new budget is needed. A pull request that changes one small board test starts
-two board jobs, one per pair, not thirteen. When the trusted base planner writes no matrices (an older base, or the
+two board jobs, one per pair, not fifteen. When the trusted base planner writes no matrices (an older base, or the
 bootstrap), test.yml uses the fixed counts above, so no run starts fewer tests than before.
 
 Every job that runs tests on Windows first tries to turn off Windows

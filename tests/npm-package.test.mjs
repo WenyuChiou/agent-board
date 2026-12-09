@@ -857,7 +857,7 @@ test('every board option is classified as a view or not, and the view list is pi
     '--agent', '--codex-bin', '--codex-dir', '--data-dir', '--deepseek-dir', '--event', '--grok-dir', '--hermes-dir', '--hook-deadline',
     '--hook-event', '--hook-started', '--id', '--legacy-connect-request', '--mailbox', '--messages-dir', '--nonce', '--older', '--openclaw-dir',
     '--opencode-dir', '--progress-file', '--ready-file', '--recovery-owner-created', '--recovery-owner-pid', '--recovery-owner-token',
-    '--recovery-previous-token', '--ref', '--removing', '--session', '--setup-version', '--state', '--summary-b64', '--surface',
+    '--recovery-previous-token', '--ref', '--removing', '--session', '--setup-version', '--state', '--stop-removed-page', '--summary-b64', '--surface',
   ]
   const allViews = new Set([...views, ...valueViews])
   assert.deepEqual(notViews.filter(option => allViews.has(option)), [], 'views and notViews do not overlap')
