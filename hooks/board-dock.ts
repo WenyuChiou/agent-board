@@ -95,8 +95,8 @@ export const dockArguments = (address: string, remembered: Rect | null, probe: {
   return [...profileFlags(profile), ...placeFlags(place), `--app=${withQuery(address, mode)}`]
 }
 
-// The options go in the address's query, before any fragment: an open for an approval ends in
-// `#k=<key>` (#1368), which the page reads whole.
+// The options go in the address's query, before any fragment: the board's own open ends in
+// `#o=<code>`, with `&k=<key>` for approvals (#1368, #2273), which the page reads whole.
 const withQuery = (address: string, query: string): string => {
   const hash = address.indexOf('#')
   const base = hash < 0 ? address : address.slice(0, hash)

@@ -5,7 +5,7 @@ import { clipLine, LABEL_ROOM, LINE_ROOM, LIST_ROOM } from './clip'
 import { groupBoard } from './grouping'
 import { NEEDS_SHOWN } from './question-aging'
 import type { Bucket, Card, GroupedQuestion, GroupedTask, Quiet, RepoOf } from './grouping'
-import { AGENT_ALIASES, agentFade, agentMarkCss, agentRowCss, boardIcon, boardLogo, faviconLink, ICON_CSS, LOGO_CSS, LOGO_STATES, filterStore, GITHUB_PATH, htmlLang, motionCss, pageBaseCss, pageTokens, POWER_PATH, sheetCss, themeHead } from './page-look'
+import { AGENT_ALIASES, agentFade, agentMarkCss, agentRowCss, boardIcon, boardLogo, faviconLink, ICON_CSS, LOGO_CSS, LOGO_STATES, filterStore, GITHUB_PATH, htmlLang, motionCss, pageBaseCss, pageTokens, POWER_PATH, sheetCss, statusMark, statusMarkCss, themeHead } from './page-look'
 import { settingsCss, settingsPanel, settingsScript, settingsToggle } from './page-settings'
 import { dockScript } from './board-dock'
 import type { SettingsLang } from './board-settings'
@@ -24,7 +24,7 @@ import type { RowState as DerivedRowState } from './row-state'
 import type { AgentTarget, StepRef, TaskRef, View, WaitingItem } from './view'
 import type { Connection, HoldReason, Message, ReceiverRoutes, RouteLine, RowState, SendDecision } from './messaging'
 import { deliveryTargets } from './hook-messages'
-import { address, CODEX_LEAST_VERSION, ENDED_UNCERTAIN_ERRORS, holdRoutes, isEndedUncertain, isMailboxSurfaceLost, isMailboxTarget, isOpen, isRecordedRoute, sendDecision, sidecarRoutes, SURFACE_IDS } from './messaging'
+import { address, CODEX_LEAST_VERSION, ENDED_UNCERTAIN_ERRORS, holdRoutes, isEndedUncertain, isMailboxSurfaceLost, isMailboxTarget, isOpen, isRecordedRoute, sendDecision, sidecarRoutes, SURFACE_IDS, UNCONFIRMED } from './messaging'
 import { RECEIVER_ROUTES } from './receiver-routes'
 
 // The board's page: what `agent-board` shows in a browser for agents other than
@@ -44,7 +44,7 @@ type Delivery = { id: string; turn: string; agent: string; isAfterAppQuit?: true
 // wake: what the card says of an Antigravity sidecar wake (shownWake in hooks/hook-messages.ts).
 type ShownMessage = Omit<Message, 'nonce' | 'hash' | 'wake' | 'wakeError'> & { isSurfaceLost?: boolean; isAfterAppQuit?: boolean; isCliResume?: boolean; wake?: 'sent' | 'failed' | 'started' | 'off' | 'held' }
 // shown: the card's one status line, from hooks/message-status.ts (#1843); none for a message taken back after it was handed out.
-type Receipt = Pick<Message, 'id' | 'status' | 'reply' | 'error' | 'text' | 'hasAccepted' | 'line'> & { when: string; isMailbox: boolean; isSurfaceLost?: true; isFailed?: true; isAfterAppQuit?: true; wake?: ShownMessage['wake']; shown?: { state: StatusState; line: string; tone: StatusTone } }
+type Receipt = Pick<Message, 'id' | 'status' | 'reply' | 'error' | 'text' | 'hasAccepted' | 'line'> & { when: string; isMailbox: boolean; awaitsAck?: true; isSurfaceLost?: true; isFailed?: true; isAfterAppQuit?: true; wake?: ShownMessage['wake']; shown?: { state: StatusState; line: string; tone: StatusTone } }
 // sidecar: whether the Antigravity sidecar polls the board now (#1396).
 // holds: the mailboxes of the agy TUI turn-end holds that are looking at the board now (#2045); longHolds: those of them that end
 // when the person types in agy (`StopHold`).
@@ -76,7 +76,7 @@ export const rowReceipt = (agent: string, session: string | undefined, messages:
   const holder = one.status === 'queued' && said?.state === 'queued' && one.wake === undefined ? connections.find(c => c.id === one.target && !c.contested && c.expires > now) : undefined
   const held = holder?.reason === undefined ? '' : holdText(holder.reason, s)
   const shown = said !== null && held !== '' && !routeLine.includes(held) ? { ...said, line: `${said.line} ${held}` } : said
-  return { receipt: { id: one.id, status, reply: one.reply, error: one.error, text: one.text, ...(one.line === undefined ? {} : { line: one.line }), ...(one.wake === undefined ? {} : { wake: one.wake }), ...(one.hasAccepted === true ? { hasAccepted: true } : {}), ...(isSurfaceLost(one) ? { isSurfaceLost: true as const } : {}), ...(isFailedReceipt({ ...one, isSurfaceLost: isSurfaceLost(one) }) ? { isFailed: true as const } : {}), ...(one.isAfterAppQuit === true ? { isAfterAppQuit: true as const } : {}), isMailbox: isMailboxTarget(one.target), when: relativeTime(one.updated, now, s), ...(shown === null ? {} : { shown: { state: shown.state, line: shown.line, tone: shown.tone } }) } }
+  return { receipt: { id: one.id, status, reply: one.reply, error: one.error, text: one.text, ...(one.line === undefined ? {} : { line: one.line }), ...(one.wake === undefined ? {} : { wake: one.wake }), ...(one.hasAccepted === true ? { hasAccepted: true } : {}), ...(one.awaitsAck === true ? { awaitsAck: true as const } : {}), ...(isSurfaceLost(one) ? { isSurfaceLost: true as const } : {}), ...(isFailedReceipt({ ...one, isSurfaceLost: isSurfaceLost(one) }) ? { isFailed: true as const } : {}), ...(one.isAfterAppQuit === true ? { isAfterAppQuit: true as const } : {}), isMailbox: isMailboxTarget(one.target), when: relativeTime(one.updated, now, s), ...(shown === null ? {} : { shown: { state: shown.state, line: shown.line, tone: shown.tone } }) } }
 }
 // The person's answer to this question reached its session: the session took it, or replied.
 const isAnswerHanded = (messages: readonly Pick<ShownMessage, 'answers' | 'status' | 'hasAccepted'>[], questionId: string): boolean =>
@@ -220,6 +220,7 @@ export type ServeStep = {
 export type ServeAsk = {
   askedAt?: number
   isApproval?: true
+  isAnswerableEarlier?: true
   isUnsure?: true
   at?: number
   dir?: string | null
@@ -283,6 +284,7 @@ export type ServeAsk = {
   // The command that reopens that session once it is closed, in its folder; never to a phone.
   reopen: string | null
   isSending: boolean
+  isAskReset?: true
   // That session has ended, as its progress record says: the page shows its agent as offline when no other
   // session of it is open.
   isClosed?: true
@@ -349,6 +351,7 @@ export type ServeRow = {
   canSend: boolean
   lineText: string
   isSending: boolean
+  isAskReset?: true
   // On the local network, where a reply that would be sent here is written and copied instead.
   hasCopyBox: boolean
   isClosed?: true
@@ -429,6 +432,7 @@ export type ServeModel = {
   recent: ServeDone[]
   finished?: ServeDone[]
   agents?: Array<{ agent: string; unreadable?: true }>
+  holdingIds?: string[]
   view?: PageView
 }
 
@@ -495,15 +499,25 @@ const retainedOf = (item: WaitingItem, receipt: { receipt?: Receipt } = {}): Ser
 // questions in one session, one queued answer hands over one. `holder` is true when a message still held for
 // the session's next turn answers this question. A message bound to no question answers one only when the session
 // has exactly one open question (`openInSession`); with two or more it answers none, and the card keeps waiting.
+const isUnconfirmedWake = (one: Pick<ShownMessage, 'status' | 'error' | 'to'>): boolean =>
+  one.status === 'uncertain' && one.error === UNCONFIRMED && one.to.startsWith('opencode:')
+const isHookHanded = (one: Pick<ShownMessage, 'status' | 'target' | 'awaitsAck'>): boolean =>
+  one.status === 'accepted' && isMailboxTarget(one.target) && one.awaitsAck !== true
+const holdsSession = (one: Pick<ShownMessage, 'status' | 'error' | 'to' | 'target' | 'awaitsAck'>): boolean =>
+  isOpen(one) && !isUncertainEnded(one) && !isUnconfirmedWake(one) && !isHookHanded(one)
 const answersQuestion = (one: ShownMessage, to: string | undefined, questionId: string | undefined, openInSession: number): boolean =>
   to !== undefined && one.from === 'board' && one.to === to && boundAnswers(one, questionId, openInSession)
 const holdsAnswer = (messages: readonly ShownMessage[], to: string | undefined, questionId: string | undefined, openInSession: number): boolean =>
-  messages.some(one => answersQuestion(one, to, questionId, openInSession) && isOpen(one) && !isUncertainEnded(one) && !(one.status === 'accepted' && isMailboxTarget(one.target)))
+  messages.some(one => answersQuestion(one, to, questionId, openInSession) && holdsSession(one))
 // Whether the board's latest message for this very question failed. A later message to the same session from
 // anyone else says nothing about the answer being counted.
 const answerFailed = (messages: readonly ShownMessage[], to: string | undefined, questionId: string | undefined, openInSession: number, isSurfaceLost: (one: ShownMessage) => boolean = one => one.isSurfaceLost === true): boolean => {
   const last = messages.filter(one => answersQuestion(one, to, questionId, openInSession)).at(-1)
   return last !== undefined && (isFailedReceipt(last) || isSurfaceLost(last))
+}
+const answerReset = (messages: readonly ShownMessage[], to: string | undefined, questionId: string | undefined, openInSession: number, isClaude: boolean, isSurfaceLost: (one: ShownMessage) => boolean = one => one.isSurfaceLost === true): boolean => {
+  const last = messages.filter(one => answersQuestion(one, to, questionId, openInSession)).at(-1)
+  return last !== undefined && (isSurfaceLost(last) || !holdsSession(last) && (last.error === 'DISMISSED' || !isClaude && (last.status === 'rejected' || isUncertainEnded(last) || isUnconfirmedWake(last))))
 }
 // What the page on the local network is given of the messaging state: enough to tell which answers are queued and which
 // interface (CLI vs App) each session runs on, and no connection id, turn, owner, folder digest, text or reply.
@@ -536,8 +550,9 @@ export const handledOnly = (messaging: Messaging): Messaging => ({
       status: one.status,
       updated: one.updated,
       reply: '',
-      error: /^(TIMEOUT|EXPIRED|DISMISSED)/.exec(one.error)?.[0] ?? (isEndedUncertain(one) ? 'ENDED_UNCERTAIN' : /TIMEOUT/.test(one.error) ? 'TIMEOUT' : ''),
+      error: /^(TIMEOUT|EXPIRED|DISMISSED)/.exec(one.error)?.[0] ?? (isUnconfirmedWake(one) ? UNCONFIRMED : isEndedUncertain(one) ? 'ENDED_UNCERTAIN' : /TIMEOUT/.test(one.error) ? 'TIMEOUT' : ''),
       ...(one.hasAccepted === true ? { hasAccepted: true } : {}),
+      ...(one.awaitsAck === true ? { awaitsAck: true } : {}),
       ...(isSurfaceLost ? { isSurfaceLost: true as const } : {}),
       // A lapsed mailbox's message reads the same on the phone as on the computer: it waits for its session (#1432).
       ...(one.lapsedAt === undefined ? {} : { lapsedAt: one.lapsedAt }),
@@ -729,8 +744,10 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
         back: wayBackText(hint),
         sessionId: ask.where === 'other' ? ask.sessionId : null,
         reopen: hint.reopen,
-        isSending: isSending(ask.target) || connection !== undefined && (messaging?.messages.some(one => one.to === address(connection.agent, connection.session) && isOpen(one) && !isUncertainEnded(one) && !(one.status === 'accepted' && isMailboxTarget(one.target)) && !isMessageSurfaceLost(one)) ?? false),
+        isSending: isSending(ask.target) || connection !== undefined && (messaging?.messages.some(one => one.to === address(connection.agent, connection.session) && holdsSession(one)) ?? false),
+        ...(!isLan && answerReset(messaging?.messages ?? [], heldBy, ask.questionId, openInSession, isClaudeAgent(ask.agent), isMessageSurfaceLost) ? { isAskReset: true as const } : {}),
         ...(ask.target?.isClosed === true || ask.auto === 'ended' ? { isClosed: true as const } : {}),
+        ...(ask.isAnswerableEarlier === true ? { isAnswerableEarlier: true as const } : {}),
         ...(ask.mayBeClosed === true ? { mayBeClosed: true as const } : {}),
         ...(ask.nativeSession !== undefined && unsureSessions.has(address(ask.agent || 'claude', ask.nativeSession)) ? { isUnsure: true as const } : {}),
       })
@@ -815,7 +832,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
         // A row says why only when a reply could otherwise be expected here.
         info: found ? '' : lanInfo(baseMode, row.agent) ?? ((!isLan ? codexCopyHint(row.agent, state, s) : '') || (send === 'open' || isOpenClaude ? infoOf(send, row.agent, row.title, '', s) : '')),
         ...lineOf,
-        isSending: isSending(row.target) || connection !== undefined && (messaging?.messages.some(one => one.to === address(connection.agent, connection.session) && isOpen(one) && !isUncertainEnded(one) && !(one.status === 'accepted' && isMailboxTarget(one.target)) && !isMessageSurfaceLost(one)) ?? false),
+        isSending: isSending(row.target) || connection !== undefined && (messaging?.messages.some(one => one.to === address(connection.agent, connection.session) && holdsSession(one)) ?? false),
         // A stopped task with no question and no way to reach it has nothing to answer and nobody to take a reply (#260).
         hasCopyBox: !(row.auto === 'ended' && row.question === null && send === 'none') && (isContested || lanInfo(baseMode, row.agent) !== null || isOpenClaude || !allowResume && row.auto !== null && connection === undefined || found !== undefined && connection === undefined),
         // A Claude row has no target, so its closed session is the block's own state=ended. A row whose process the board
@@ -868,6 +885,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
     groups: [...groups].map(([project, rows]) => ({ project, rows })),
     turns,
     recent: view.recent.map(item => ({ project: item.project, title: item.title, ...lined(item.title), when: item.when, questions: item.questions?.map(question => [question.text, question.note].filter(Boolean).join(' — ')), ...askingFp(item.key) })),
+    ...(!isLan && messaging !== undefined ? { holdingIds: messaging.messages.filter(one => one.from === 'board' && holdsSession(one)).map(one => one.id) } : {}),
   }
   if (group === undefined) return model
   let doneItems: ReturnType<typeof boardItems> | undefined
@@ -1270,7 +1288,7 @@ const PAGE_WORDS = [
   'awayForMinutes', 'awayForHours', 'awayAskedNamedOne', 'awayAskedNamed', 'awayAskedGenericOne', 'awayAskedGenericOneAgent', 'awayAskedGeneric',
   'awayFinished', 'awayFinishedOne', 'awayOfflineNamed', 'awayOffline', 'awayOfflineOne', 'awayUnreadableNamed', 'awayUnreadable', 'awayUnreadableOne', 'awayDismiss',
   'pgDoneSteps', 'pgDoneStepsOne', 'pgMoreSteps', 'pgMoreStepsOne', 'pgVersion', 'pgVersions', 'pgUnreadable', 'pgHowFix', 'pgFixAdvice',
-  'groupOlderCount', 'groupMore', 'pgOverflow', 'pgStartSession', 'pgViewAll', 'pgViewWorking',
+  'groupOlderCount', 'groupMore', 'pgOverflow', 'pgStartSession', 'pgViewAll', 'pgViewWorking', 'markNeeds', 'markWorking', 'markNew', 'markFailed',
   'approvalHead', 'approvalAllow', 'approvalDeny', 'approvalDenyWhy', 'approvalReasonPlaceholder', 'approvalSendDeny', 'approvalSubagent', 'settingsApprovals', 'approvalSwitchFailed',
   'pgReady', 'pgUnreadableReply', 'pgUnknownAge', 'pgCopyChoice', 'pgSendChoice', 'pgPasteIn', 'pgSentTo', 'pgCopyAgain', 'pgCancel',
   'showAllQuestions', 'pgCopyFailed', 'pgOffline', 'pgNotSeen', 'pgNoOthers', 'pgNoOthersFor', 'clearFilters', 'pgStateOpen', 'pgWorkingHint', 'pgPasteLater', 'serveRetry', 'serveCopyMessage', 'serveSendBusy', 'pgNoQuestions', 'pgNoQuestionsElsewhere', 'pgOthers', 'pgStopped', 'pgDoneWeek', 'pgChipEmpty', 'pgStartIn', 'pgStartAny', 'pgConnect', 'pgConnected', 'pgTipNeeds', 'pgTipNeedsOne', 'pgTipWorking', 'pgTipOpen', 'pgTipOpenOne', 'pgTipCantRead', 'pgSideFold', 'pgSideOpen', 'sideClose', 'pgDetailRail',
@@ -1359,15 +1377,19 @@ ${sheetCss}
 .route-pill.route-paste{border-color:var(--line-strong);color:var(--muted)}
 .route-pill.route-more{border-color:var(--line);color:var(--muted)}
 .c-line2{display:flex;align-items:center;gap:var(--s2);min-width:0;font-size:var(--text-xs);line-height:1.4;color:var(--muted)}
-.c-line2 .c-meta{flex:1 1 auto;min-width:0;flex-wrap:nowrap;gap:var(--s2);overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
-.c-line2 .c-meta>span:not(.surf-pill):not(.ag){min-width:0;overflow:hidden;text-overflow:ellipsis}
+.c-line2 .c-meta{flex:1 1 auto;min-width:min(56%,12rem);flex-wrap:nowrap;gap:var(--s2);white-space:nowrap}
+.c-line2 .c-meta>span:not(.surf-pill,.ag){min-width:0;overflow:hidden;text-overflow:ellipsis}
+.c-line2 .c-meta>span:not(.surf-pill,.ag,.c-project){flex-shrink:8}
+.c-line2 .c-meta>span.c-project{min-width:min(8em,54%)}
+.card.open .c-project{white-space:normal}
 .c-line2 .answers{margin-left:auto;flex:none;padding-top:0;gap:var(--s1)}
 .c-line2 .answers button{min-height:28px;padding:0 var(--s2);font-size:var(--text-xs)}
 .c-line2 .answers button.quiet{padding:0 var(--s1)}
 .card:not(.open) .c-body:has(>.q-toggle){display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);align-items:center}
 .card:not(.open) .c-body:has(>.q-toggle)>:not(.q-toggle,.c-line2){grid-column:1/-1}
+.card:not(.open) .c-line2>.fx:not(.gone):has(.answer-picks){min-width:0;max-width:100%;margin-left:auto}
 .card:not(.open) .c-line2 .answers{min-width:0;max-width:100%;flex-wrap:nowrap}
-.card:not(.open) .c-line2 .answers button{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.card:not(.open) .c-line2 .answer-picks{flex-wrap:wrap}
 .approval-card .c-body{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;align-items:center;gap:var(--s2)}
 .approval-card .c-meta{min-width:0;flex-wrap:nowrap;white-space:nowrap;overflow:hidden}
 .approval-card .c-meta>span,.approval-card summary{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -1444,9 +1466,7 @@ textarea:focus{border-color:var(--ink);outline:2px solid var(--ink);outline-offs
 .row-btn:focus-visible{outline-offset:-2px}
 div.row-btn{cursor:default}
 .rows>li+li>.fx>.fx-in{border-top:1px solid var(--line)}
-.row-btn{width:100%;display:grid;grid-template-columns:8px 24px minmax(0,1fr) auto 16px;gap:var(--s2);align-items:center;text-align:left;border:0;background:transparent;padding:var(--s1) var(--s2);min-height:var(--hit);cursor:pointer;border-radius:var(--radius-s);color:inherit;transition:background-color var(--dur-fast) var(--ease-out)}
-.row-btn::before{content:"";width:7px;height:7px;border-radius:var(--radius-round);background:var(--muted)}
-.row[data-dot="run"] .row-btn::before{background:var(--alive)}
+.row-btn{width:100%;display:grid;grid-template-columns:12px 24px minmax(0,1fr) auto 16px;gap:var(--s2);align-items:center;text-align:left;border:0;background:transparent;padding:var(--s1) var(--s2);min-height:var(--hit);cursor:pointer;border-radius:var(--radius-s);color:inherit;transition:background-color var(--dur-fast) var(--ease-out)}
 .row.open .row-btn{background:var(--current);border-radius:var(--radius-s) var(--radius-s) 0 0}
 .r-text{min-width:0}
 .r-in{min-width:0;display:flex;flex-direction:column;gap:var(--s1)}
@@ -1571,9 +1591,9 @@ ${ICON_CSS}
 .s-item[aria-pressed="true"]{background:var(--current);font-weight:600}
 .s-item>svg.i{width:18px;height:18px;margin-inline:var(--s1)}
 .s-item .ag{position:relative;width:24px;height:24px;border-radius:var(--radius-s);flex:none}
-.v-needs>svg.i{color:var(--muted)}.v-working>svg.i{color:var(--alive)}
-.v-needs .inbox-dot{fill:var(--waiting);stroke:var(--ground)}
-.inbox-dot[data-waiting="false"]{display:none}
+
+.s-item>.stmk{width:18px;height:18px;margin-inline:var(--s1)}
+.s-item>.stmk[data-mark][data-on]{-webkit-mask-size:14px;mask-size:14px}
 .list-more{margin:var(--s1) var(--s2);align-self:start}
 .s-project::before{content:"";flex:none;width:18px;height:18px;margin-inline:var(--s1);background:var(--muted);-webkit-mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.6' stroke-linejoin='round'%3E%3Cpath d='M2 4.5h4l1.5 1.5H14v6.5H2z'/%3E%3C/svg%3E") center/contain no-repeat;mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.6' stroke-linejoin='round'%3E%3Cpath d='M2 4.5h4l1.5 1.5H14v6.5H2z'/%3E%3C/svg%3E") center/contain no-repeat}
 .s-txt{flex:1 1 auto;min-width:0;overflow-wrap:anywhere}
@@ -1664,7 +1684,7 @@ button.f-chip[aria-expanded="true"]::after{transform:translateY(2px) rotate(-135
 
 @media (max-width:639px){
   .view-tabs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--s1)}
-  .view-tabs .s-item{justify-content:center;min-height:44px}
+  .view-tabs .s-item{justify-content:center;gap:var(--s2);min-height:44px}
   .view-tabs .s-item[aria-selected="true"]{background:var(--current);color:var(--ink)}
   .shell[data-empty="1"] .view-tabs{display:none}
   body:has(.shell[data-sheet="1"]){overflow:hidden}
@@ -1690,7 +1710,7 @@ button.f-chip[aria-expanded="true"]::after{transform:translateY(2px) rotate(-135
   .shell[data-rail="1"] .s-group{align-items:center;width:100%}
   .shell[data-rail="1"] :is(.s-views,.s-views+.s-group){border-top:1px solid var(--line);padding-top:var(--s3)}
   .shell[data-rail="1"] .s-item{width:44px;height:44px;min-height:44px;padding:0;justify-content:center}
-  .shell[data-rail="1"] .s-item>svg.i{margin:0}
+  .shell[data-rail="1"] .s-item>:is(svg.i,.stmk){margin:0}
   .shell[data-rail="1"] .s-txt{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
   .shell[data-rail="1"] .s-agent .surf-wrap{display:none}
   .shell[data-rail="1"] .s-n:not(.hot){display:none}
@@ -1726,6 +1746,8 @@ button.f-chip[aria-expanded="true"]::after{transform:translateY(2px) rotate(-135
 }
 @media (max-width:799px){
   .col{padding-left:max(var(--s4),env(safe-area-inset-left,0px));padding-right:max(var(--s4),env(safe-area-inset-right,0px))}
+  .c-line2{flex-wrap:wrap}
+  .c-line2 .c-meta{min-width:min(100%,11rem)}
   .page{gap:var(--s3);padding-top:var(--s2);padding-bottom:var(--s3)}
   .shell[data-view="all"] #board>:not(.gone)~:not(.gone),.shell[data-view="needs"] #board>[data-sec="needs"]:not(.gone)~[data-sec="needs"]:not(.gone){margin-top:var(--s4)}
   .row-btn{padding:var(--s2)}
@@ -1769,7 +1791,7 @@ button.f-chip[aria-expanded="true"]::after{transform:translateY(2px) rotate(-135
   .agents{top:0}
   #offline:not(:empty){top:0}
   .card{padding:var(--s3)}
-  .c-line2{flex-wrap:wrap}
+  .card:not(.open) .c-body:has(>.q-toggle){grid-template-columns:minmax(0,1fr)}
   .row-open{padding-left:var(--s2)}
   .pfoot{gap:var(--s2)}
 }
@@ -1794,18 +1816,19 @@ button.f-chip[aria-expanded="true"]::after{transform:translateY(2px) rotate(-135
 ${motionCss}
 `
 
-const VIEW_ICONS = {
-  all: '<rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="9" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="2.5" y="9" width="4.5" height="4.5" rx="1"/><rect x="9" y="9" width="4.5" height="4.5" rx="1"/>',
-  needs: '<path d="M2 8 4.5 3.5h7L14 8v5H2zM2 8h3.5l1 2h3l1-2H14"/><circle class="inbox-dot" id="needs-dot" cx="13" cy="3" r="2.5" data-waiting="false"/>',
-  working: '<path d="M5 3.5v9l7-4.5z" fill="currentColor" stroke="none"/>',
-} as const
+const ALL_ICON = '<svg class="i" viewBox="0 0 16 16" aria-hidden="true"><rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="9" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="2.5" y="9" width="4.5" height="4.5" rx="1"/><rect x="9" y="9" width="4.5" height="4.5" rx="1"/></svg>'
+type ViewId = 'needs' | 'working' | 'all'
+// Needs you and In progress lead with their status mark (#2270); All keeps its grid icon.
+const viewMark = (s: Strings, id: ViewId, where: 'side' | 'tab'): string =>
+  id === 'all' ? (where === 'side' ? ALL_ICON : '') : statusMark(id, `${where}-mark-${id}`, esc(id === 'needs' ? s.markNeeds : s.markWorking))
 
 // One view in the sidebar: pressing it selects the matching view. It works without the server.
-const sideView = (id: keyof typeof VIEW_ICONS, label: string, hasCount: boolean): string =>
-  `<button type="button" class="s-item v-${id}" id="view-${id}" data-view="${id}" data-local data-nav title="${esc(label)}" aria-pressed="${id === 'needs'}"><svg class="i" viewBox="0 0 16 16" aria-hidden="true">${VIEW_ICONS[id]}</svg><span class="s-txt">${esc(label)}</span>${hasCount ? `<span class="s-n${id === 'needs' ? ' hot' : ''}" id="count-${id}"></span>` : ''}</button>`
+const sideView = (s: Strings, id: ViewId, label: string): string =>
+  `<button type="button" class="s-item v-${id}" id="view-${id}" data-view="${id}" data-local data-nav title="${esc(label)}" aria-pressed="${id === 'needs'}">${viewMark(s, id, 'side')}<span class="s-txt">${esc(label)}</span>${id === 'all' ? '' : `<span class="s-n${id === 'needs' ? ' hot' : ''}" id="count-${id}"></span>`}</button>`
 
-const viewTab = (id: keyof typeof VIEW_ICONS, label: string): string =>
-  `<button type="button" class="s-item" id="tab-${id}" role="tab" aria-controls="board" aria-selected="${id === 'needs'}" tabindex="${id === 'needs' ? 0 : -1}" data-local data-nav>${esc(label)}</button>`
+// One view in the narrow window's tabs: its mark, its label and, above 0, its count.
+const viewTab = (s: Strings, id: ViewId, label: string): string =>
+  `<button type="button" class="s-item" id="tab-${id}" role="tab" aria-controls="board" aria-selected="${id === 'needs'}" tabindex="${id === 'needs' ? 0 : -1}" data-local data-nav>${viewMark(s, id, 'tab')}<span>${esc(label)}</span>${id === 'all' ? '' : `<span class="s-n" id="tab-count-${id}"></span>`}</button>`
 
 // `isLan`: the page a phone opens on the local network, which closes sooner.
 export const servePage = (s: Strings, nonce: string, isLan = false, idleMs = 0, language: SettingsLang = 'auto', isLangOverridden = false, pageSession = ''): string => `<!doctype html>
@@ -1822,6 +1845,7 @@ ${faviconLink}
 ${pageTokens('56px')}
 ${pageBaseCss}
 ${agentMarkCss()}
+${statusMarkCss}
 ${PAGE_CSS}
 ${settingsCss}
 </style>
@@ -1833,7 +1857,7 @@ ${settingsCss}
 <div class="s-brand"><span class="b-logo">${boardLogo(esc(s.serveLiveHint))}</span><span class="b-icon">${boardIcon(28, esc(s.serveLiveHint))}</span><button type="button" class="s-toggle" id="side-toggle" data-local aria-expanded="true" aria-label="${esc(s.pgSideFold)}" title="${esc(s.pgSideFold)}"><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M6.5 2.5v11"/></svg></button></div>
 <div class="s-search" id="side-search-wrap"><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 14 14"/></svg><input type="search" id="side-search" autocomplete="off" spellcheck="false" placeholder="${esc(s.pgSearchPlaceholder)}" aria-label="${esc(s.pgSearchLabel)}"><kbd class="s-search-key" aria-hidden="true">/</kbd></div>
 <button type="button" class="s-search-retry" id="side-search-retry" hidden>${esc(s.pgSearchNotesFailed)}</button>
-<nav class="s-group s-views" id="side-views" aria-label="${esc(s.pgViews)}">${sideView('needs', s.pgNeeds, true)}${sideView('working', s.pgViewWorking, true)}${sideView('all', s.pgViewAll, false)}</nav>
+<nav class="s-group s-views" id="side-views" aria-label="${esc(s.pgViews)}">${sideView(s, 'needs', s.pgNeeds)}${sideView(s, 'working', s.pgViewWorking)}${sideView(s, 'all', s.pgViewAll)}</nav>
 <div class="s-group s-agents" id="side-agent-group" role="group" aria-labelledby="side-agents-label" hidden><p class="s-label" id="side-agents-label">${esc(s.pgAgents)}</p><div class="s-group" id="side-agents"></div></div>
 <div class="s-group s-projects" id="side-project-group" role="group" aria-labelledby="side-projects-label" hidden><p class="s-label" id="side-projects-label">${esc(s.pgProjects)}</p><div class="s-group" id="side-projects"></div></div>
 <div class="s-foot" id="side-foot"></div>
@@ -1845,7 +1869,7 @@ ${settingsCss}
 <div id="offline" role="status" aria-live="polite"></div>
 <nav class="agents" id="agents" aria-label="${esc(s.pgAgents)}" hidden><div class="col agents-in" id="chips"></div><div class="col agent-note fx gone" id="away-line" role="status" hidden><div class="fx-in" id="away-line-in"></div></div><div class="col agent-note" id="agent-note"></div></nav>
 <main class="col page">
-<div class="view-tabs" role="tablist" aria-label="${esc(s.pgViews)}">${viewTab('needs', s.pgNeeds)}${viewTab('working', s.pgViewWorking)}${viewTab('all', s.pgViewAll)}</div>
+<div class="view-tabs" role="tablist" aria-label="${esc(s.pgViews)}">${viewTab(s, 'needs', s.pgNeeds)}${viewTab(s, 'working', s.pgViewWorking)}${viewTab(s, 'all', s.pgViewAll)}</div>
 <div class="f-row"><div class="f-bar" id="filter-bar" role="region" aria-label="${esc(s.pgFilterBar)}"></div><div class="pulse-bar" id="pulse" role="group" aria-label="${esc(s.pgPulse)}"></div></div>
 <h1 id="view-title" class="view-title">${esc(s.pgNeeds)}</h1>
 <div id="board"></div>
@@ -1882,6 +1906,14 @@ const PAGE_SCRIPT = String.raw`
   var pageSession = sessionEl && sessionEl.textContent ? JSON.parse(sessionEl.textContent) : '';
   if (sessionEl && sessionEl.parentNode) sessionEl.parentNode.removeChild(sessionEl);
   var isOpenPath = /^\/open\//.test(location.pathname || '');
+  // The board's own window carries its one-use code after the # (#2273), so no title shows it: the
+  // page trades it for its session before anything else, and with a code to trade it uses no session
+  // the tab held before, nor one in the address.
+  var hashOpen = /^#o=([\w-]{16,128})(?:&k=([\w-]+))?$/.exec(location.hash || '');
+  var openCode = hashOpen ? hashOpen[1] : '';
+  var redeeming = null;
+  // How long the trade may take (#2273). Set here: the trade starts before the rest of the script runs.
+  var REDEEM_MS = 10000;
   // A one-use link the board did not take (used, expired, unknown) ends the tab's session as well:
   // the screen that follows says to get a fresh link, whatever this tab held before (#1650).
   var isDeadLink = isOpenPath && !pageSession;
@@ -1893,8 +1925,8 @@ const PAGE_SCRIPT = String.raw`
       else storedSession = sessionStorage.getItem('agent_board_session') || '';
     }
   } catch (error) {}
-  var urlToken = isDeadLink ? '' : new URLSearchParams(location.search).get('t') || '';
-  var token = pageSession || urlToken || (isDeadLink ? '' : storedSession) || '';
+  var urlToken = isDeadLink || openCode ? '' : new URLSearchParams(location.search).get('t') || '';
+  var token = openCode ? '' : pageSession || urlToken || (isDeadLink ? '' : storedSession) || '';
   // A token from the page session (not from ?t= in the address) is the one the tab's storage holds: a
   // page the browser shows again from its cache checks that storage again (#1650).
   var isSessionToken = token !== '' && token !== urlToken;
@@ -1903,8 +1935,10 @@ const PAGE_SCRIPT = String.raw`
   // storage, which the browser writes to disk where a program could read it. The key leaves the
   // address. A page opened any other way, or reloaded, shows the requests with no button.
   var approveSecret = '';
-  var pairKey = /^#k=([\w-]+)$/.exec(location.hash || '');
-  if (pairKey || isOpenPath) { try { history.replaceState(null, '', (isOpenPath ? '/' : location.pathname) + (location.search || '')); } catch (error) {} }
+  var pairKey = hashOpen ? (hashOpen[2] ? [hashOpen[0], hashOpen[2]] : null) : /^#k=([\w-]+)$/.exec(location.hash || '');
+  if (pairKey || isOpenPath || hashOpen) { try { history.replaceState(null, '', (isOpenPath ? '/' : location.pathname) + (location.search || '')); } catch (error) {} }
+  // Sent at once: a call made before the answer waits for it (call, refresh).
+  var redeemed = redeemOpen();
   var board = document.getElementById('board');
   var note = document.getElementById('note');
   var offline = document.getElementById('offline');
@@ -2052,6 +2086,7 @@ const PAGE_SCRIPT = String.raw`
   var pressNotes = {};
   // The id of the message each card sent last, so its card can tell that message's receipt from an earlier one (#1579).
   var sentIds = {};
+  var storedIds = {};
   var agentPresence = {};
   var resultSlots = {};
   var lostResults = [];
@@ -2147,6 +2182,11 @@ const PAGE_SCRIPT = String.raw`
     resetTidy(false);
     note.textContent = '';
     note.className = '';
+    if (lockRepair.refusal) {
+      lockRepair.refusal = '';
+      if (!lockRepair.feedback) lockRepair.note = '';
+      paintLockRepair();
+    }
     lostResults.forEach(function (card) { card.remove(); });
     lostResults = [];
     Object.keys(results).forEach(function (key) {
@@ -2224,6 +2264,8 @@ const PAGE_SCRIPT = String.raw`
   var pageId = newPageId();
   // isQuiet: a send that will be tried again does not mark the page offline when one try gets no answer.
   function call(path, body, signal, isNow, isQuiet) {
+    // A call made while the code after the # is being traded waits for the session it brings.
+    if (redeeming) return redeeming.then(function () { return isClosed ? new Promise(function () {}) : call(path, body, signal, isNow, isQuiet); });
     if (isUnreachable && body !== undefined) return Promise.reject();
     var requestPage = pageId;
     var headers = { 'x-board-token': token, 'x-board-page': requestPage, 'x-board-visible': document.hidden ? '0' : '1' };
@@ -2427,6 +2469,7 @@ const PAGE_SCRIPT = String.raw`
       if (data.isSharedLockBlocked) {
         clearResultSlot(key);
         lockRepair.note = data.note || '';
+        lockRepair.refusal = lockRepair.note;
         paintLockRepair();
       } else say(data.note || w(data.ok ? 'pressDone' : 'pressFailed'), data.ok ? 'done' : 'alert', key, undefined, type === 'send' && !data.ok, data.ok && type === 'hide' && unhideKey ? unhideKey : undefined, offerUndo ? key : undefined, offerUndo ? data.undoToken : undefined);
       busyOff(go, data.ok);
@@ -2516,8 +2559,11 @@ const PAGE_SCRIPT = String.raw`
       say(w('statusRetrying'), 'wait', key);
       if (results[key]) results[key].messageId = attempt.id;
     });
+    var hasStoredReceipt = false;
     return attempt.sending.then(function (data) {
       if (attempt.isStopped || !data) { busyOff(go, false); return false; }
+      hasStoredReceipt = !!(data.ok && data.receipt && data.receipt.id === attempt.id);
+      if (data.ok && data.receipt) releaseFinishedAttempt(data.receipt, isClaudeAgent(delivery && delivery.agent), delivery && delivery.agent);
       var receiptStatus = data.receipt && data.receipt.status;
       var tone = !data.ok || receiptStatus === 'rejected'
         ? 'alert'
@@ -2543,13 +2589,13 @@ const PAGE_SCRIPT = String.raw`
         results[key].messageId = attempt.id;
         clearEnqueueResult(key, pg.sources[key] && pg.sources[key].receipt);
       }
-      busyOff(go, data.ok || isUnreachable);
+      busyOff(go, (data.ok && !!messageAttempts[slot]) || isUnreachable);
       return data.ok;
     }, function () {
       // No answer in 30 s, but a read of the board drew this message's receipt: the board has it and answers, so the
       // press went in and the page stays online. The receipt is this message's, so remember its id when it is not a
       // picked answer: the card's reset matches it once the receipt is acknowledged, the same as the POST-reply path (#1579).
-      if (isReceiptShown(key, attempt.id)) { if (!isAnswer) sentIds[key] = attempt.id; busyOff(go, false); return true; }
+      if (isReceiptShown(key, attempt.id)) { storedIds[attempt.id] = true; attempt.isStored = true; if (!isAnswer) sentIds[key] = attempt.id; busyOff(go, false); return true; }
       // No answer in 30 s: the board cannot be reached, the words stay in the box, and the board may still have stored
       // the message, so its receipt replaces this line once the board answers again (owner, #1843 B4).
       say(w('statusUnreachable'), 'alert', key, undefined, true);
@@ -2557,7 +2603,17 @@ const PAGE_SCRIPT = String.raw`
       busyOff(go, false);
       unreachable();
       return false;
-    }).then(function (ok) { refresh(); return ok; });
+    }).then(function (ok) {
+      if (ok && !attempt.isStopped) {
+        attempt.isAnsweredOk = true;
+        if (hasStoredReceipt) {
+          storedIds[attempt.id] = true;
+          if (messageAttempts[slot] === attempt) attempt.isStored = true;
+        }
+      }
+      refresh();
+      return ok;
+    });
   }
   // A draft that was sent is gone from the box on the page now, whatever redraw happened since it was pressed.
   // Only text equal to what was sent goes: words typed after the press, or kept across a new connection, stay (#782).
@@ -2600,14 +2656,16 @@ const PAGE_SCRIPT = String.raw`
   // timeouts or uncertain mid-flight failures preserve the attempt id so Retry returns the existing receipt rather than
   // executing the same request twice; confirmed turn-ended uncertain receipts release it for an explicit new send (#1486).
   var ENDED_UNCERTAIN_ERRORS = ${JSON.stringify(ENDED_UNCERTAIN_ERRORS)};
-  function isEndedUncertainReceipt(receipt) {
-    return !!receipt && receipt.status === 'uncertain' && (receipt.error === 'EXPIRED' || receipt.error === 'DISMISSED' || ENDED_UNCERTAIN_ERRORS.indexOf(receipt.error || '') !== -1);
+  function isEndedUncertainReceipt(receipt, agent) {
+    var isOpenCode = String(agent || '').toLowerCase() === 'opencode' || !!receipt && String(receipt.to || '').indexOf('opencode:') === 0;
+    return !!receipt && receipt.status === 'uncertain' && (receipt.error === 'EXPIRED' || receipt.error === 'DISMISSED' || receipt.error === 'ENDED_UNCERTAIN' || isOpenCode && receipt.error === 'UNCONFIRMED' || ENDED_UNCERTAIN_ERRORS.indexOf(receipt.error || '') !== -1);
   }
-  function releaseFinishedAttempt(receipt, isClaude) {
-    var isDone = receipt.status === 'rejected'
+  function releaseFinishedAttempt(receipt, isClaude, agent) {
+    var isMailbox = !!(receipt && (receipt.isMailbox === true || /^mailbox_[0-9a-f]{24}$/.test(receipt.target || '')));
+    var isDone = !!receipt && (receipt.status === 'rejected'
       || receipt.status === 'acknowledged'
-      || !isClaude && receipt.status === 'accepted' && receipt.isMailbox
-      || isEndedUncertainReceipt(receipt);
+      || isMailbox && receipt.status === 'accepted' && receipt.awaitsAck !== true
+      || isEndedUncertainReceipt(receipt, agent));
     if (isDone) Object.keys(messageAttempts).forEach(function (slot) { if (messageAttempts[slot].id === receipt.id) delete messageAttempts[slot]; });
   }
   // The card's one status line, as the server read it from the stored receipt (hooks/message-status.ts, #1843): the same
@@ -2622,10 +2680,12 @@ const PAGE_SCRIPT = String.raw`
   // The buttons under a message to a Claude session, by what its receipt says (#316).
   function claudeReceipt(receipt, key, canSend) {
     var error = receipt.error || '';
-    var isStopped = receipt.status === 'rejected';
+    var isSurfaceLost = receipt.isSurfaceLost === true;
+    // Whether it failed, and so offers a retry, is the server's to say (hooks/receipt-view.ts, #2150, #2220).
+    var isStopped = !isSurfaceLost && receipt.isFailed === true;
     var isReplied = receipt.status === 'acknowledged';
     // Whatever went nowhere can be sent again, under an id of its own.
-    releaseFinishedAttempt(receipt, true);
+    releaseFinishedAttempt(receipt, true, 'claude');
     var line = shownLine(receipt);
     if (!line) return null;
     var isUnconfirmed = receipt.status === 'uncertain' || receipt.status === 'accepted' && error === 'DISCONNECTED';
@@ -2633,7 +2693,8 @@ const PAGE_SCRIPT = String.raw`
     // The hub lets go of a finished message's words; this page may still hold them.
     var words = receipt.text || (last ? last.text : '');
     var copyIt = words ? button(w('serveCopyMessage'), function () { copy(words, key); }, '', true) : null;
-    var acts = isStopped ? add(el('div', 'acts'), last && canSend ? button(w('serveRetry'), function () { last.again(); }) : null, copyIt)
+    var acts = isSurfaceLost ? add(el('div', 'acts'), copyIt, dismissButton(w('messageTakeBack'), receipt, key))
+      : isStopped ? add(el('div', 'acts'), last && canSend ? button(w('serveRetry'), function () { last.again(); }) : null, copyIt)
       // The hub has already let go of an expired message: nothing is left to dismiss.
       : isUnconfirmed ? add(el('div', 'acts'), copyIt, error === 'EXPIRED' ? null : dismissButton(w('messageDismiss'), receipt, key))
       : isReplied ? null
@@ -2645,7 +2706,7 @@ const PAGE_SCRIPT = String.raw`
     clearEnqueueResult(key, receipt);
     if (isClaudeAgent(agent)) return claudeReceipt(receipt, key, canSend);
     // A mailbox message that was handed over gets no ACK, so its id is done with here: the next send is a new message.
-    releaseFinishedAttempt(receipt, false);
+    releaseFinishedAttempt(receipt, false, agent);
     var lineEl = shownLine(receipt);
     if (!lineEl) return null;
     var isSurfaceLost = receipt.isSurfaceLost === true;
@@ -2880,7 +2941,7 @@ const PAGE_SCRIPT = String.raw`
     }
     return node;
   }
-  var pg = { filter: '', project: '', query: '', filters: { agents: [], projects: [], interfaces: [] }, openMenu: '', view: 'needs', chips: Object.create(null), sideChips: Object.create(null), projectNodes: Object.create(null), openShelf: {}, sentBy: Object.create(null), sentTotal: 0, ids: [], model: null, sources: {}, order: {}, lis: [], groups: [], drafts: {}, shown: {}, nodes: {}, items: {}, mores: [], cardNodes: {}, cardList: null, rowKeys: {}, doneKeys: null };
+  var pg = { filter: '', project: '', query: '', filters: { agents: [], projects: [], interfaces: [] }, openMenu: '', view: 'needs', chips: Object.create(null), sideChips: Object.create(null), projectNodes: Object.create(null), openShelf: {}, sentBy: Object.create(null), sentTotal: 0, ids: [], model: null, sources: {}, order: {}, lis: [], groups: [], drafts: {}, shown: {}, nodes: {}, items: {}, mores: [], cardNodes: {}, cardList: null, rowKeys: {}, doneKeys: null, unseen: Object.create(null) };
   var cardState = {};
   var cardParts = {};
   var cardChoices = Object.create(null);
@@ -3237,6 +3298,7 @@ const PAGE_SCRIPT = String.raw`
     var isAfter = state.mode === 'copied' || state.mode === 'sent' || state.mode === 'queued';
     if (state.mode === 'write' && !hasCardPanel() && parts.openCard) parts.openCard();
     reveal(parts.ask, state.mode === 'ask');
+    reveal(parts.askDetail, state.mode === 'ask');
     if (parts.askMore) reveal(parts.askMore, state.mode === 'ask');
     reveal(parts.reply, state.mode === 'write');
     reveal(parts.routeNote, !isAfter && !parts.hasReceipt);
@@ -3350,13 +3412,16 @@ const PAGE_SCRIPT = String.raw`
       add(card, markOf(ref));
     }
     var body = el('div', 'c-body');
-    var project = clean(ref.repo || ask.project);
+    var project = clean(ref.repo || ask.project, Infinity);
+    var projectName = project ? el('span', 'c-project', project) : null;
+    if (projectName) projectName.title = project;
     var text = clean(isStuck ? ask.title : ask.text);
     var question = el('p', 'q', text);
     question.setAttribute('title', text);
     var qToggle = null;
     var cardFold = null;
     var detailBtn = null;
+    var moveChoicePicker = null;
     if (!isOlder) {
       card.setAttribute('data-rail-item', '1');
       detailBtn = navButton('', function () {
@@ -3375,6 +3440,7 @@ const PAGE_SCRIPT = String.raw`
       if (isOlder) return;
       toggleClass(card, 'open', next);
       if (cardFold) cardFold.inert = !next;
+      if (moveChoicePicker) moveChoicePicker(next);
       opened[cardOpenKey] = next;
       if (qToggle) qToggle.setAttribute('aria-expanded', String(next));
     };
@@ -3417,9 +3483,9 @@ const PAGE_SCRIPT = String.raw`
       var smallMark = agent ? agentMark(agent, agentName(agent)) : null;
       if (smallMark) smallMark.className += ' ag-sm';
       var age = ageOf(ref);
-      meta = add(el('div', 'c-meta'), smallMark, cardSurf, project ? el('span', '', project) : null, age ? el('span', '', age) : null, detailBtn);
+      meta = add(el('div', 'c-meta'), smallMark, cardSurf, projectName, age ? el('span', '', age) : null, detailBtn);
     } else {
-      meta = add(el('div', 'c-meta'), cardSurf, routePill, morePill, project ? el('span', '', project) : null, el('span', '', ageOf(ref)), detailBtn);
+      meta = add(el('div', 'c-meta'), cardSurf, routePill, morePill, projectName, el('span', '', ageOf(ref)), detailBtn);
     }
     var detailIn = el('div', isCardRailSelected ? 'row-open' : 'fold-in');
     var detailHost = isOlder ? body : detailIn;
@@ -3446,9 +3512,11 @@ const PAGE_SCRIPT = String.raw`
     if (!isStuck && ask.mayBeClosed === true) {
       add(detailHost, el('p', 'note', w('windowMayBeClosed')));
     }
-    var choiceArea = answers;
-    var pickerSend = null;
-    var askExtras = [];
+    var detailAnswers = null;
+    var choicePicks = null;
+    var overflowPicks = null;
+    var overflowChoices = [];
+    var extraWrite = null;
     var others = [];
     var canWrite = false;
     var hideBtn = null;
@@ -3483,46 +3551,67 @@ const PAGE_SCRIPT = String.raw`
         var savedChoice = cardChoices[key];
         var selected = savedChoice && savedChoice.identity === identity ? savedChoice.index : -1;
         var choiceNodes = [];
-        choiceArea = el('div', 'answer-picks');
-        add(answers, choiceArea);
-        // A choice shows as it is sent: the prose cleanup would make "Fix #123" and "Fix #456" read the same (#1629).
-        var makeChoice = function (answer, index) {
-          var node = navButton(String(answer), function () {
-            if (pickerSend.dotsNode) return;
-            selected = index;
-            cardChoices[key] = { identity: identity, index: index };
-            choiceNodes.forEach(function (choice, i) { choice.setAttribute('aria-pressed', String(i === selected)); });
-            pickerSend.disabled = sends(mode) && (ask.isSending === true || isUnreachable);
-          });
-          node.className = 'choice';
-          node.setAttribute('aria-pressed', String(index === selected));
-          node.disabled = sends(mode) && ask.isSending === true;
-          choiceNodes.push(node);
-          return node;
-        };
-        options.forEach(function (answer, index) {
-          var choice = makeChoice(answer, index);
-          if (isCardSheetSelected || index < 2) add(choiceArea, choice);
-          else askExtras.push(choice);
-        });
+        var sendNodes = [];
+        var isPickerBusy = false;
         var isCopyMode = !sends(mode);
-        if (isCopyMode) {
-          pickerSend = button('', function () { if (selected >= 0) pressAnswer(ask, key, options[selected], pickerSend); }, 'answer-send', true);
-          var copySvg = cloneIcon('copy-icon');
-          if (copySvg) pickerSend.appendChild(copySvg);
-          pickerSend.appendChild(el('span', 'sr-lbl', w('pgCopyChoice')));
-        } else {
-          pickerSend = button('↑', function () { if (selected >= 0) pressAnswer(ask, key, options[selected], pickerSend); }, 'answer-send', false);
+        // The wide rail and the row answer one question, so they share its selection and pending send.
+        var syncPickers = function () {
+          var isSending = !isCopyMode && (isPickerBusy || ask.isSending === true);
+          choiceNodes.forEach(function (entry) {
+            entry.node.setAttribute('aria-pressed', String(entry.index === selected));
+            entry.node.disabled = isSending;
+          });
+          sendNodes.forEach(function (node) {
+            node.disabled = selected < 0 || isSending || !isCopyMode && isUnreachable;
+          });
+        };
+        var addChoicePicker = function (container, limit, overflow) {
+          var picks = el('div', 'answer-picks');
+          // Keep the exact choice text: cleaning it could make "Fix #123" and "Fix #456" read the same (#1629).
+          (overflow ? options : options.slice(0, limit)).forEach(function (answer, index) {
+            var node = navButton(String(answer), function () {
+              selected = index;
+              cardChoices[key] = { identity: identity, index: index };
+              syncPickers();
+            });
+            node.className = 'choice';
+            choiceNodes.push({ node: node, index: index });
+            if (overflow && index >= 2) overflowChoices.push(node);
+            add(index < limit ? picks : overflow, node);
+          });
+          var send = button(isCopyMode ? '' : '↑', function () {
+            if (selected < 0 || isPickerBusy) return;
+            if (isCopyMode) { pressAnswer(ask, key, options[selected], send); return; }
+            isPickerBusy = true;
+            syncPickers();
+            pressAnswer(ask, key, options[selected], send).finally(function () {
+              isPickerBusy = false;
+              syncPickers();
+            });
+          }, 'answer-send', isCopyMode);
+          var label = w(isCopyMode ? 'pgCopyChoice' : 'pgSendChoice');
+          send.setAttribute('aria-label', label);
+          send.title = label;
+          if (isCopyMode) {
+            send.setAttribute('data-copy', '1');
+            add(send, cloneIcon('copy-icon'), el('span', 'sr-lbl', label));
+          }
+          sendNodes.push(send);
+          add(container, picks, send);
+          return picks;
+        };
+        if (!isCardRailSelected) overflowPicks = el('div', 'acts');
+        choicePicks = addChoicePicker(answers, isCardOpen || isCardSheetSelected ? options.length : 2, overflowPicks);
+        if (isCardRailSelected && !isCardSheetSelected) {
+          detailAnswers = el('div', 'answers');
+          addChoicePicker(detailAnswers, options.length, null);
         }
-        pickerSend.setAttribute('aria-label', w(isCopyMode ? 'pgCopyChoice' : 'pgSendChoice'));
-        pickerSend.title = w(isCopyMode ? 'pgCopyChoice' : 'pgSendChoice');
-        if (isCopyMode) pickerSend.setAttribute('data-copy', '1');
-        pickerSend.disabled = selected < 0 || !isCopyMode && ask.isSending === true;
+        syncPickers();
       }
       var write = navButton(w('pgWriteOwn'), function () { setMode(key, 'write'); });
       write.className = 'quiet';
       if (options.length) {
-        askExtras.push(write);
+        extraWrite = write;
       } else {
         add(answers, write);
       }
@@ -3551,6 +3640,7 @@ const PAGE_SCRIPT = String.raw`
       routeNote: routeNote || null,
       routePill: routePill || null,
       hideBtn: hideBtn || null,
+      askDetail: null,
       askMore: null,
       detailActs: null,
       hasReceipt: false,
@@ -3564,12 +3654,16 @@ const PAGE_SCRIPT = String.raw`
       },
     };
     if (!isOlder) cardParts[key] = parts;
-    if (pickerSend) add(answers, pickerSend);
     parts.ask = fx(answers);
-    add(body, add(el('div', 'c-line2'), meta, isCardSheetSelected ? null : parts.ask));
-    if (isCardSheetSelected) add(detailHost, parts.ask);
-    if (askExtras.length) {
-      parts.askMore = fx(add.apply(null, [el('div', 'acts')].concat(askExtras)), true);
+    var line2 = add(el('div', 'c-line2'), meta);
+    add(body, line2);
+    add(isCardSheetSelected || isCardOpen && choicePicks ? detailHost : line2, parts.ask);
+    if (detailAnswers) {
+      parts.askDetail = fx(detailAnswers);
+      add(detailHost, parts.askDetail);
+    }
+    if (extraWrite) {
+      parts.askMore = fx(add(overflowPicks || el('div', 'acts'), extraWrite), true);
       add(detailHost, parts.askMore);
     }
     if (others.length) {
@@ -3585,6 +3679,19 @@ const PAGE_SCRIPT = String.raw`
         onDone: function (value) { setMode(key, postMode, value); },
       }), false);
     } else parts.reply = fx(el('div'), false);
+    if (choicePicks && overflowPicks && !isOlder) {
+      moveChoicePicker = function (isOpen) {
+        var parent = isOpen ? detailHost : line2;
+        if (parts.ask.parentNode === parent) return;
+        parts.ask.parentNode.removeChild(parts.ask);
+        parent.insertBefore(parts.ask, isOpen ? parts.askMore || parts.reply : null);
+        overflowChoices.forEach(function (choice) {
+          choice.parentNode.removeChild(choice);
+          if (isOpen) choicePicks.appendChild(choice);
+          else overflowPicks.insertBefore(choice, extraWrite);
+        });
+      };
+    }
     var after = el('div', 'state');
     after.setAttribute('role', 'status');
     var afterMk = el('span', 'mk ok', '✓');
@@ -3606,12 +3713,14 @@ const PAGE_SCRIPT = String.raw`
       if (qToggle) pg.mores.push({ openKey: cardOpenKey, key: ref.key, box: card, fold: cardFold, toggle: qToggle });
     }
     add(isCardSheetSelected ? detailHost : body, parts.after);
-    if (ask.receipt && (ask.receipt.error === 'DISMISSED' || ask.receipt.isSurfaceLost === true || !isClaudeAgent(ask.agent) && (ask.receipt.status === 'rejected' || isEndedUncertainReceipt(ask.receipt))) && cardState[key] && (cardState[key].mode === 'sent' || cardState[key].mode === 'queued')) delete cardState[key];
+    if ((ask.isAskReset === true || ask.receipt && (ask.receipt.error === 'DISMISSED' || ask.receipt.isSurfaceLost === true || !isClaudeAgent(ask.agent) && (ask.receipt.status === 'rejected' || isEndedUncertainReceipt(ask.receipt, ask.agent)))) && cardState[key] && (cardState[key].mode === 'sent' || cardState[key].mode === 'queued')) delete cardState[key];
     // Once the session takes a free-text message, its still-open question offers answers again (#1579).
     // A picked answer keeps its receipt and hide control. Only Write your own records sentIds.
-    if (ask.receipt && ask.receipt.status === 'acknowledged' && ask.receipt.id === sentIds[key] && !isSent(ref) && cardState[key] && (cardState[key].mode === 'sent' || cardState[key].mode === 'queued')) {
+    var isOwnSentSettled = sentIds[key] && (ask.receipt && ask.receipt.status === 'acknowledged' && ask.receipt.id === sentIds[key] || storedIds[sentIds[key]] && Array.isArray(pg.model && pg.model.holdingIds) && pg.model.holdingIds.indexOf(sentIds[key]) === -1);
+    if (isOwnSentSettled && !isSent(ref) && cardState[key] && (cardState[key].mode === 'sent' || cardState[key].mode === 'queued')) {
       delete cardState[key];
       delete pressNotes[key];
+      delete sentIds[key];
     }
     var receiptEl = ask.receipt ? receiptLine(ask.receipt, key, ask.agent, !!ask.delivery) : null;
     if (receiptEl) {
@@ -3656,7 +3765,7 @@ const PAGE_SCRIPT = String.raw`
       return sent.then(function (ok) { if (ok) setMode(key, mode === 'connected' || mode === 'mailbox' || ask.line === 'stepEnd' ? 'queued' : 'sent', answer); return ok; });
     };
     sentLast[key] = { text: answer, again: run };
-    run();
+    return run();
   }
   // A task as one row: its mark, title, one line (the step, with the project where no heading stands above it,
   // and a status word only when the section does not already say it) and its age. Pressing it opens its steps and
@@ -3808,9 +3917,12 @@ const PAGE_SCRIPT = String.raw`
     var rightCls = 'r-right' + (dueOf(ref) && source(ref).dueTone === 'alert' ? ' t-alert' : isStaleWorking ? ' t-stale' : '');
     var rightEl = el('span', rightCls, dueOf(ref) || ageOf(ref));
     if (isStaleWorking) rightEl.setAttribute('title', w('pgRowStaleHint'));
-    // The dot is green only for a task the board has heard from lately; every other row's is grey.
-    if (section === 'working' && !isStaleWorking && !isUnsureRow) li.setAttribute('data-dot', 'run');
-    add(head, markOf(ref), add(el('span', 'r-text'), add(el('span', 'r-in'), titleNode, meta)), rightEl, el('span', 'r-chev'));
+    // The row's status mark (#2270): failed or stuck, in progress for a task the board has heard from
+    // lately, new for a Done task that finished while the person was away (only Done rows, as markUnseen repaints
+    // them); an idle or quiet row has none.
+    var markKind = ref.kind === 'stuck' || row.stuck ? 'failed' : section === 'working' && !isStaleWorking && !isUnsureRow ? 'working' : section === 'done' && pg.unseen[ref.key] ? 'fresh' : '';
+    var rowMarkNode = paintRowMark(el('span', 'stmk'), li, markKind);
+    add(head, rowMarkNode, markOf(ref), add(el('span', 'r-text'), add(el('span', 'r-in'), titleNode, meta)), rightEl, el('span', 'r-chev'));
     var block = el('div', 'fx');
     add(block, add(el('div', 'fx-in'), head, isExpandable ? fold : null));
     add(li, block);
@@ -3826,7 +3938,17 @@ const PAGE_SCRIPT = String.raw`
       meta: [railProject, dueOf(ref) || ageOf(ref)].filter(Boolean).join(' · '),
       renderBody: isExpandable ? function () { return inner; } : null,
     };
-    return { li: li, block: block };
+    return { li: li, block: block, mark: rowMarkNode };
+  }
+  var MARK_NAMES = { needs: 'markNeeds', working: 'markWorking', fresh: 'markNew', failed: 'markFailed' };
+  function paintRowMark(mark, li, kind) {
+    li.setAttribute('data-mark', kind);
+    mark.setAttribute('data-mark', kind);
+    mark.setAttribute('data-on', '1');
+    mark.setAttribute('role', 'img');
+    mark.setAttribute('aria-label', kind ? w(MARK_NAMES[kind]) : '');
+    mark.setAttribute('aria-hidden', String(!kind));
+    return mark;
   }
   function setText(node, text) { if (node && node.textContent !== String(text)) node.textContent = String(text); }
   // The pieces of the agent row: one icon button per agent on the board and one for the person's own to-dos.
@@ -4069,7 +4191,20 @@ const PAGE_SCRIPT = String.raw`
     }
     return segs;
   }
+  // The rows that finished while the person was away carry the new mark until the away line goes (#2270).
+  function markUnseen(keys) {
+    pg.unseen = Object.create(null);
+    (keys || []).forEach(function (key) { pg.unseen[key] = true; });
+    pg.lis.forEach(function (one) {
+      if (one.list !== 'done' || !one.li || !one.mark) return;
+      var kind = one.li.getAttribute('data-mark');
+      if (kind === 'failed' || kind === 'working') return;
+      var next = pg.unseen[one.key] ? 'fresh' : '';
+      if (kind !== next) paintRowMark(one.mark, one.li, next);
+    });
+  }
   function clearAwayLine() {
+    markUnseen([]);
     var box = document.getElementById('away-line');
     var inner = document.getElementById('away-line-in');
     if (inner) inner.textContent = '';
@@ -4129,6 +4264,7 @@ const PAGE_SCRIPT = String.raw`
     var hasChange = !!diff && (Object.keys(diff.questions).length > 0 || diff.finished > 0 || (Object.keys(diff.bad).length > 0 && diff.badChanged));
     if (!hasChange) { clearAwayLine(); return; }
     showAway(awayParts(diff, minutes), diff);
+    markUnseen(diff.finishedKeys);
     // New question cards get the arrive glow once.
     if (moving()) diff.newKeys.forEach(function (key) {
       var li = pg.cardNodes[key];
@@ -4513,11 +4649,15 @@ const PAGE_SCRIPT = String.raw`
   // The sidebar's numbers come from the same counts as the headings, so every number on the page agrees.
   function drawSide(count, projects, allProjects) {
     var shown = { needs: count.cards, working: count.working };
-    var dot = document.getElementById('needs-dot');
-    if (dot) dot.setAttribute('data-waiting', String(Boolean(pg.waitingNow || pg.hasEarlierWait)));
+    // Each view's mark is coloured, and named for screen readers, only while it counts something (#2270).
     Object.keys(shown).forEach(function (name) {
-      var node = document.getElementById('count-' + name);
-      if (node) setText(node, shown[name] > 0 ? shown[name] : '');
+      ['count-', 'tab-count-'].forEach(function (prefix) { setText(document.getElementById(prefix + name), shown[name] > 0 ? shown[name] : ''); });
+      ['side-mark-', 'tab-mark-'].forEach(function (prefix) {
+        var mark = document.getElementById(prefix + name);
+        if (!mark) return;
+        mark.setAttribute('data-on', shown[name] > 0 ? '1' : '0');
+        mark.setAttribute('aria-hidden', String(!(shown[name] > 0)));
+      });
     });
     var group = document.getElementById('side-project-group');
     var list = document.getElementById('side-projects');
@@ -5193,15 +5333,26 @@ const PAGE_SCRIPT = String.raw`
     if (drawn.length) setTimeout(function () { confirmDrawn(drawn); }, 0);
     return wrap;
   }
-  var lockRepair = { note: '', isPending: false, button: null, feedback: null };
+  var lockRepair = { note: '', refusal: '', isPending: false, button: null, feedback: null };
+  var lockRefusal = el('div', 'press-result alert gone');
+  lockRefusal.setAttribute('role', 'status');
+  // Beside the board, not in it: a press refused while no banner is drawn shows its note even when the next read is
+  // unchanged and nothing is redrawn, and the hidden note is never the board's first child.
+  board.insertAdjacentElement('beforebegin', lockRefusal);
   function paintLockRepair() {
-    if (lockRepair.feedback) lockRepair.feedback.textContent = lockRepair.note;
+    if (lockRepair.feedback) lockRepair.feedback.textContent = lockRepair.note || lockRepair.refusal;
     if (lockRepair.button) lockRepair.button.disabled = lockRepair.isPending || isUnreachable;
+    // A healthy read can remove the banner while the refused press still needs its answer.
+    var refusal = lockRepair.feedback ? '' : lockRepair.refusal;
+    if (lockRefusal.textContent !== refusal) {
+      lockRefusal.textContent = refusal;
+      toggleClass(lockRefusal, 'gone', !refusal);
+    }
   }
   function sharedLockBanner(isBlocked, canRepair) {
     lockRepair.button = null;
     lockRepair.feedback = null;
-    if (!isBlocked) { lockRepair.note = ''; return null; }
+    if (!isBlocked) { lockRepair.note = ''; paintLockRepair(); return null; }
     var banner = add(el('div', 'notices'), el('p', 't-alert', w('sharedLockBanner')));
     lockRepair.feedback = el('p', 't-alert');
     lockRepair.feedback.setAttribute('role', 'status');
@@ -5210,6 +5361,7 @@ const PAGE_SCRIPT = String.raw`
         if (lockRepair.isPending) return;
         lockRepair.isPending = true;
         lockRepair.note = '';
+        lockRepair.refusal = '';
         paintLockRepair();
         call('/api/repair-lock', {}, undefined, false, true).then(function (data) {
           lockRepair.note = data.note || w('sharedLockRepairFailed');
@@ -5289,6 +5441,7 @@ const PAGE_SCRIPT = String.raw`
     }
     pg.model = model;
     latest = model;
+    if (Array.isArray(model.holdingIds)) model.holdingIds.forEach(function (id) { storedIds[id] = true; });
     view.agents.forEach(function (agent) { if (pg.ids.indexOf(agent.agent) === -1) pg.ids.push(agent.agent); });
     pg.sources = {};
     [].concat(model.asks || [], model.reminder || [], model.older || [], model.idle || [], model.stopped || [], (model.groups || []).flatMap(function (group) { return group.rows; }), model.turns || [], model.recent || [], model.finished || []).forEach(function (item) { if (item.key) pg.sources[item.key] = Object.assign({}, pg.sources[item.key], item); });
@@ -5544,9 +5697,27 @@ const PAGE_SCRIPT = String.raw`
     setTimeout(function () { clearFront(mark); }, 10000);
     if (typeof window.addEventListener === 'function') window.addEventListener('focus', function () { clearFront(''); }, { once: true });
   }
+  function reconcileAttempts(model, isChanged) {
+    if (!model) return;
+    [].concat(model.asks || [], model.reminder || [], model.older || [], model.idle || [], model.stopped || [], (model.groups || []).flatMap(function (group) { return group.rows; }), model.turns || [], model.recent || [], model.finished || []).forEach(function (item) {
+      if (!item || !item.receipt) return;
+      storedIds[item.receipt.id] = true;
+      Object.keys(messageAttempts).forEach(function (slot) { if (messageAttempts[slot].id === item.receipt.id) messageAttempts[slot].isStored = true; });
+      releaseFinishedAttempt(item.receipt, isClaudeAgent(item.agent), item.agent);
+    });
+    if (!Array.isArray(model.holdingIds)) return;
+    model.holdingIds.forEach(function (id) { storedIds[id] = true; });
+    if (isChanged) Object.keys(sentIds).forEach(function (k) { if (sentIds[k]) storedIds[sentIds[k]] = true; });
+    Object.keys(messageAttempts).forEach(function (slot) {
+      var one = messageAttempts[slot];
+      if (model.holdingIds.indexOf(one.id) !== -1) { one.isStored = true; return; }
+      if (isChanged && one.isAnsweredOk) one.isStored = true;
+      if (one.isStored && !one.sending) delete messageAttempts[slot];
+    });
+  }
   // isNow: the answer is wanted at once (a tab coming back), not when the board next changes.
   function refresh(isNow) {
-    if (isClosed) return;
+    if (isClosed || redeeming) return;
     if (!token) { showSessionLost(); return; }
     clearTimeout(timer);
     var pollPage = pageId;
@@ -5559,7 +5730,7 @@ const PAGE_SCRIPT = String.raw`
       if (isClosed || pollPage !== pageId || ask !== boardAsk) return;
       // A newer page took over: this one stops asking and says so, once (#265).
       if (data.moved) { showMoved(data.superseded === true); return; }
-      if (data.unchanged) { reachable(); heardFromBoard(); maybeShowAway(); return; }
+      if (data.unchanged) { reconcileAttempts(latest, false); reachable(); heardFromBoard(); maybeShowAway(); return; }
       if (!data.ok || !data.model) {
         // The board answered, but with no board to show: the rows on the page are as old as the last good read.
         if (data.note) { reachable(); isReadFailing = true; paintFresh(); say(data.note, 'alert'); }
@@ -5575,11 +5746,10 @@ const PAGE_SCRIPT = String.raw`
       latestApprovals = data.approvals || null;
       approvalsSwitchShown(latestApprovals);
       var text = JSON.stringify([data.model, data.messaging && data.messaging.sessions, connections.map(function (one) { return one.agent; }), latestApprovals], function (key, value) { return key === 'now' ? Math.floor(value / 60000) : value; });
+      reconcileAttempts(data.model, text !== last);
       // Under a press this answer is not drawn, and the next poll asks for the whole board again (#1468).
       if (text !== last && isHeld()) {
         boardEtag = '';
-        // Only the bookkeeping render would do: a finished message must not keep its id while nothing is drawn.
-        [].concat(data.model.asks || [], data.model.reminder || [], data.model.older || [], data.model.idle || [], data.model.stopped || [], (data.model.groups || []).flatMap(function (group) { return group.rows; }), data.model.turns || [], data.model.recent || [], data.model.finished || []).forEach(function (item) { if (item.receipt) releaseFinishedAttempt(item.receipt, isClaudeAgent(item.agent)); });
       }
       else if (text !== last) {
         last = text;
@@ -5935,14 +6105,47 @@ const PAGE_SCRIPT = String.raw`
     resetTidy(true);
     say(w('tidyCancelled'), '', 'tidy');
   });
+  // The trade of the code after the # (#2273): one try, as a second would be a replay. A refusal, no
+  // answer, or no answer within REDEEM_MS ends on the session-lost screen, and nothing is paired or
+  // polled; an answer after that is ignored.
+  function redeemOpen() {
+    if (!openCode) return Promise.resolve();
+    var code = openCode;
+    openCode = '';
+    var isSettled = false;
+    var limit = null;
+    function lost() { pairKey = null; endSession(); }
+    redeeming = new Promise(function (done) {
+      function settle(then) {
+        if (isSettled) return;
+        isSettled = true;
+        clearTimeout(limit);
+        then();
+        done();
+      }
+      limit = setTimeout(function () { settle(lost); }, REDEEM_MS);
+      fetch('/api/redeem', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code: code }), cache: 'no-store' }).then(function (res) {
+        return res.json().catch(function () { return {}; }).then(function (data) {
+          settle(function () {
+            if (res.status === 410 && data.moved) { pairKey = null; showMoved(false); return; }
+            if (!res.ok || typeof data.session !== 'string' || !data.session) { lost(); return; }
+            token = data.session;
+            isSessionToken = true;
+            try { if (typeof sessionStorage !== 'undefined') sessionStorage.setItem('agent_board_session', token); } catch (error) {}
+          });
+        });
+      }).catch(function () { settle(lost); });
+    }).then(function () { redeeming = null; });
+    return redeeming;
+  }
   function pairApprovals() {
-    if (!pairKey) return Promise.resolve();
+    if (!pairKey || isClosed) return Promise.resolve();
     return call('/api/approvals/pair', { key: pairKey[1] }).then(function (data) {
       if (!data.ok || typeof data.secret !== 'string') return;
       approveSecret = data.secret;
     }, function () {});
   }
-  pairApprovals().then(function () { refresh(); });
+  redeemed.then(pairApprovals).then(function () { refresh(); });
   // A clock, not a transition: between answers it keeps the line's age current and finds a held request that never
   // came back (a sleeping laptop, a half-open connection), which no failure would report.
   if (typeof setInterval === 'function') setInterval(function () { if (!isClosed) paintFresh(); }, 5000);

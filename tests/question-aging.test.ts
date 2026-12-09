@@ -245,16 +245,16 @@ test('automatic archive never removes an unresolved question even in an ended or
   expect(takeArchivable(done, now, undefined, STRINGS.en, true).entries.length).toBe(1)
 })
 
-test('unexpected source loss keeps unknown clocks prominent while explicit archive remains recoverable in every language', () => {
+test('a lost hand-kept ask keeps its unknown age in Earlier and archived copies remain recoverable', () => {
   const projects = parseProgress(board('- [?] Keep the complete original?') + '\n## Personal\n### Letter\n- [?] Ask Prof Lee?\n')
   for (const observedAt of [0, START + QUESTION_DAY]) {
     const first = observeQuestions(emptyQuestions(), projects, null, [], observedAt, true, 'writer:1').ledger
     const captured = withCaptures(emptyQuestions(), first.records.map(record => ({ version: 1, disposition: 'unresolved', record })))
     for (const s of Object.values(STRINGS)) {
       const lost = buildView([], [], null, START, 0, {}, s, [], {}, captured)
-      expect(lost.waiting.length).toBe(2)
-      expect(lost.waiting.map(item => item.when === s.questionAgeUnknown)).toEqual([false, true])
-      expect(serveModel(lost, [], s).counts.waiting).toBe(2)
+      expect(lost.waiting.map(item => [item.text, item.when === s.questionAgeUnknown])).toEqual([['Keep the complete original?', false]])
+      expect(lost.older?.map(item => [item.text, item.when === s.questionAgeUnknown])).toEqual([['Ask Prof Lee?', true]])
+      expect(serveModel(lost, [], s).counts.waiting).toBe(1)
       const archived = withCaptures(captured, captured.records.map(record => ({ version: 1, disposition: 'archived', record })))
       const recovered = buildView([], [], null, START, 0, {}, s, [], {}, archived)
       expect(recovered.waiting.length).toBe(0)

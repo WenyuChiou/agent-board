@@ -9,11 +9,11 @@ import type { StatusTone } from './message-status'
 import { withoutStamp } from './done-stamp'
 import { inboxOrder, isBoardTurn, isTranscriptPath, readTurn, transcriptTail, turnOrder } from './inbox'
 import { localDay, parseJournal, progressReport } from './journal'
-import { DARK, LIGHT } from './palette'
+import { DARK, LIGHT, MARK_GLYPH } from './palette'
 import { barPieces, barRole, DEFAULT_BAR_STYLE } from './progress-bar'
 import { NEEDS_SHOWN } from './question-aging'
 import type { BarRole, BarStyle } from './progress-bar'
-import type { Tone } from './palette'
+import type { MarkKind, Tone } from './palette'
 import { homeForms, redact } from './redact'
 import { sha256 } from './sha256'
 import { agentLabel } from './strings'
@@ -173,7 +173,7 @@ export const nearest256 = (hex: string): number => {
 
 // Each ink is a role of the page's palette. Secondary text is `muted`, never the terminal's own
 // dim, which turns faint grey on a light background.
-const ROLE = { waiting: 'waiting', accent: 'accent', done: 'done', alert: 'alert', quiet: 'muted', project: 'project', running: 'running', soon: 'soon', frame: 'frame' } as const
+const ROLE = { waiting: 'waiting', accent: 'accent', done: 'done', alert: 'alert', quiet: 'muted', project: 'project', running: 'running', soon: 'soon', frame: 'frame', needs: 'markNeeds', working: 'markWork', fresh: 'markNew', failed: 'markFail' } as const
 type Ink = keyof typeof ROLE | 'bold'
 
 const paint = (o: { isColor: boolean; depth?: ColorDepth; theme?: Theme }) => (ink: Ink, text: string, isBold = false): string => {
@@ -211,7 +211,7 @@ const columns = (char: string): number => (chatColumns(char) === 2 || /[\u{20000
 // Symbols of East Asian ambiguous width the board draws (● ◐ ✓ ⚑ ○ … — · ↑↓): one column in most
 // terminals, two in many set up for Chinese. The Chinese board counts them as two, so its lines
 // never run over; where they are drawn narrow a line only ends a little short.
-const AMBIGUOUS = /[§¨°±·×÷–-‖‘’“”†-•‥-‧‰※←-⇿①-⓿─-◿☀-➿]/
+const AMBIGUOUS = /[§¨°±·×÷–-‖‘’“”†-•‥-‧‰※←-⇿⊗①-⓿─-◿☀-➿]/
 const wideColumns = (char: string): number => (columns(char) === 2 || AMBIGUOUS.test(char) ? 2 : 1)
 const columnsOf = (isWide: boolean): ((char: string) => number) => (isWide ? wideColumns : columns)
 const isWideLang = (s: Strings): boolean => s.lang !== 'en'
@@ -344,7 +344,7 @@ const countLine = (view: View, pending: readonly PendingTurn[], s: Strings, c: R
   // An answer queued for the session's next turn is handled for the person: it leaves the waiting count and shows here.
   const queued = counts.queued > 0 ? `  ${c('quiet', `◌ ${s.boardQueuedCount(counts.queued)}`, true)}` : ''
 
-  return `${c('bold', s.paneTitle)}  ${c('waiting', `● ${waiting} ${s.countWaiting}`, true)}${queued}  ${c('accent', `▸ ${active} ${s.countActive}`, true)}  ${c('alert', `⚑ ${due} ${s.countDue}`, true)}  ${c('done', `✓ ${today} ${s.countToday}`, true)}`
+  return `${c('bold', s.paneTitle)}  ${c('needs', `${MARK_GLYPH.needs} ${waiting} ${s.countWaiting}`, true)}${queued}  ${c('working', `${MARK_GLYPH.working} ${active} ${s.countActive}`, true)}  ${c('alert', `⚑ ${due} ${s.countDue}`, true)}  ${c('done', `✓ ${today} ${s.countToday}`, true)}`
 }
 
 // The rows still live, each once: a row can be both due and in its group, and one on the idle or
@@ -404,7 +404,7 @@ export const boardText = (view: View, pending: readonly PendingTurn[], s: String
     if (asks.length === 0) {
       lines.push(c('done', s.nothingForYou), ...hidden, '')
     } else {
-      lines.push(c('waiting', `● ${s.sectionWaiting}`, true))
+      lines.push(c('needs', `${MARK_GLYPH.needs} ${s.sectionWaiting}`, true))
       for (const ask of capped.asks) {
         lines.push(`  ${c('project', cut(ask.where + (ask.task ? ` › ${ask.task}` : ''), o.width - 4))}`, `    ${cut(ask.text, o.width - 6)}`)
         const message = ask.source === undefined ? null : messageLine(view, ask.source, s, o)
@@ -451,7 +451,7 @@ export const boardText = (view: View, pending: readonly PendingTurn[], s: String
     }
     if (recentList.length > 0) lines.push(c('done', `${s.sectionRecent} (${recentList.length}) · --all`))
     if (news.length > 0) {
-      lines.push(c('accent', `◐ ${s.boardInbox}`))
+      lines.push(c('fresh', `${MARK_GLYPH.fresh} ${s.boardInbox}`))
       for (const turn of news.slice(0, 2)) lines.push(`  ${cut(`${[turn.project, agentLabel(turn.agent, s)].filter(part => part !== '').join(' · ')}: ${turn.text}`, o.width - 4)}`)
       if (news.length > 2) lines.push(`  ${c('quiet', s.groupMore(news.length - 2))}`)
     }
@@ -490,7 +490,7 @@ export const boardText = (view: View, pending: readonly PendingTurn[], s: String
   if (asks.length === 0) {
     lines.push(c('done', s.nothingForYou), ...hidden, '')
   } else {
-    lines.push(c('waiting', `● ${s.sectionWaiting}`, true))
+    lines.push(c('needs', `${MARK_GLYPH.needs} ${s.sectionWaiting}`, true))
     for (const ask of asks) {
       lines.push(`  ${c('project', cut(ask.where + (ask.task ? ` › ${ask.task}` : ''), o.width - 4))}`, `    ${cut(ask.text, o.width - 6)}`)
       const message = ask.source === undefined ? null : messageLine(view, ask.source, s, o)
@@ -536,7 +536,7 @@ export const boardText = (view: View, pending: readonly PendingTurn[], s: String
     lines.push('')
   }
   if (news.length > 0) {
-    lines.push(c('accent', `◐ ${s.boardInbox}`))
+    lines.push(c('fresh', `${MARK_GLYPH.fresh} ${s.boardInbox}`))
     for (const turn of news) lines.push(`  ${cut(`${[turn.project, agentLabel(turn.agent, s)].filter(part => part !== '').join(' · ')}: ${turn.text}`, o.width - 4)}`)
     lines.push('')
   }
@@ -636,7 +636,7 @@ export const chatText = (
   const hidden = view.hidden.length === 0 ? null : s.hiddenCount(view.hidden.length)
   if (asks.length === 0) items.push(`\n${s.nothingForYou}${hidden === null ? '' : `\n${hidden}`}`)
   asks.forEach((ask, index) => {
-    items.push([...(index === 0 ? ['', `● ${s.sectionWaiting}`] : []), line(ask.where + (ask.task ? ` › ${ask.task}` : ''), 2), line(ask.text, 4), ...(ask.mayBeClosed === true ? [line(s.windowMayBeClosed, 4)] : [])].join('\n'))
+    items.push([...(index === 0 ? ['', `${MARK_GLYPH.needs} ${s.sectionWaiting}`] : []), line(ask.where + (ask.task ? ` › ${ask.task}` : ''), 2), line(ask.text, 4), ...(ask.mayBeClosed === true ? [line(s.windowMayBeClosed, 4)] : [])].join('\n'))
   })
   if (asks.length > 0 && hidden !== null) items.push(`  ${hidden}`)
   if ((view.stoppedAsking ?? 0) > 0) items.push(line(s.stoppedAsking(view.stoppedAsking!)))
@@ -644,7 +644,7 @@ export const chatText = (
   news.forEach((turn, index) => {
     const at = turn.sourceAt ?? turn.at
     const when = now !== undefined && Number.isFinite(at) && at > 0 && at <= now ? relativeTime(at, now, s) : ''
-    items.push([...(index === 0 ? ['', `◐ ${s.chatPendingReports}`] : []), line(`${[named(turn.project), turn.agent].filter(part => part !== '').join(' · ')} · ${s.chatReportTime(when)}`, 2), line(turn.hasSummary === false ? s.chatNoSummary : turn.text, 4)].join('\n'))
+    items.push([...(index === 0 ? ['', `${MARK_GLYPH.fresh} ${s.chatPendingReports}`] : []), line(`${[named(turn.project), turn.agent].filter(part => part !== '').join(' · ')} · ${s.chatReportTime(when)}`, 2), line(turn.hasSummary === false ? s.chatNoSummary : turn.text, 4)].join('\n'))
   })
   // The copies of a stopped row's questions (`older::`) are told once below, under their row.
   for (const [title, shelf] of [[s.sectionQuestionReminders, view.reminder ?? []], [s.sectionOlderQuestions, (view.older ?? []).filter(item => !item.key.startsWith('older::'))]] as const) {
@@ -1137,16 +1137,27 @@ export const boardLayout = (view: View, pending: readonly PendingTurn[], state: 
           ...(view.warning ? [c('alert', view.warning)] : []),
           ...(view.details ? [c('quiet', view.details)] : []),
           ...(() => {
+            const stoppedAsking = view.stoppedAsking ?? 0
+            // The counts stay visible longest, and the older questions share one key.
             const folded = [
-              (view.stoppedAsking ?? 0) > 0 ? `${s.stoppedAsking(view.stoppedAsking!)} · ${s.boardKeyOlder}` : '',
-              view.hidden.length > 0 ? `${s.hiddenCount(view.hidden.length)} · ${s.boardKeyShowHidden}` : '',
-              shelfLabels.length > 0 ? [...shelfLabels, s.boardKeyOlder].join(' · ') : '',
+              stoppedAsking > 0 ? s.stoppedAsking(stoppedAsking) : '',
+              ...shelfLabels,
+              view.hidden.length > 0 ? s.hiddenCount(view.hidden.length) : '',
               view.idle.length > 0 ? s.idleCount(view.idle.length) : '',
               view.stopped.length > 0 ? s.stoppedCount(view.stopped.length) : '',
+              stoppedAsking > 0 || shelfLabels.length > 0 ? s.boardKeyOlder : '',
+              view.hidden.length > 0 ? s.boardKeyShowHidden : '',
               view.idle.length + view.stopped.length > 0 ? s.boardKeyIdle : '',
               view.background ?? '',
-            ].filter(part => part !== '')
-            return folded.length > 0 ? [c('quiet', cut(folded.join(' · '), o.width))] : []
+            ].map(plain).filter(part => part !== '')
+            const summary = folded.join(' · ')
+            if (cols(summary) <= o.width) return summary === '' ? [] : [c('quiet', summary)]
+            while (folded.length > 0) {
+              folded.pop()
+              const shortened = [...folded, '…'].join(' · ')
+              if (cols(shortened) <= o.width) return [c('quiet', shortened)]
+            }
+            return []
           })(),
           '',
         ]
@@ -1208,12 +1219,17 @@ export const boardLayout = (view: View, pending: readonly PendingTurn[], state: 
       const isWorking = item.type === 'row' && item.row.auto === 'working' && !shelved.has(item.row.key) && needs === null
       // A question has its own line under Waiting on you, so its row stays with its project.
       const isStuck = needs?.kind === 'stuck'
-      const head =
-        item.shelf === 'handled' ? s.boardQueuedCount(shelves.handled.length) : item.shelf === 'earlier' ? `● ${s.sectionOlderQuestions}` : item.shelf === 'waitingOthers' ? `● ${s.groupWaitOthersCount(shelves.waitingOthers.length)}` : shelves.currentKeys.has(item.key) ? `● ${isStuck ? s.pgNeeds : s.sectionWaiting}` : item.type === 'row' ? (isWorking || compactMode !== 'none' ? `▸ ${s.sectionActive}` : item.row.project) : `◐ ${s.boardInbox}`
+      // Each heading leads with the status mark the page and the pane use (#2270): ⚠ needs you, ⊗ stuck,
+      // ◐ in progress, ● turns not taken in yet; a project heading has none.
+      // Waiting on others is work under way elsewhere, so it takes the in-progress ring; answers already queued take none.
+      const markKind: MarkKind | null = item.shelf === 'handled' ? null : item.shelf === 'earlier' ? 'needs' : item.shelf === 'waitingOthers' ? 'working' : shelves.currentKeys.has(item.key) ? (isStuck ? 'failed' : 'needs') : item.type === 'row' ? (isWorking || compactMode !== 'none' ? 'working' : null) : 'fresh'
+      const words =
+        item.shelf === 'handled' ? s.boardQueuedCount(shelves.handled.length) : item.shelf === 'earlier' ? s.sectionOlderQuestions : item.shelf === 'waitingOthers' ? s.groupWaitOthersCount(shelves.waitingOthers.length) : shelves.currentKeys.has(item.key) ? (isStuck ? s.pgNeeds : s.sectionWaiting) : item.type === 'row' ? (isWorking || compactMode !== 'none' ? s.sectionActive : item.row.project) : s.boardInbox
+      const head = markKind === null ? words : `${MARK_GLYPH[markKind]} ${words}`
       const headKey = item.type === 'row' && !isWorking && !isStuck && compactMode === 'none' ? `project:${head}` : head
       if (headKey !== section) {
         if (section !== '' && compactMode === 'none') lines.push('')
-        lines.push(c(item.type === 'ask' || isStuck ? 'waiting' : item.type === 'row' && !isWorking && compactMode === 'none' ? 'project' : 'accent', cut(head, o.width), true))
+        lines.push(c(markKind ?? (item.shelf === 'handled' ? 'quiet' : 'project'), cut(head, o.width), true))
         section = headKey
       }
       if (item.type === 'ask') {

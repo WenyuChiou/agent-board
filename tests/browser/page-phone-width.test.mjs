@@ -134,7 +134,10 @@ test('below 640 px the three views are tabs', { timeout: 120_000 }, async () => 
     const tabs = tablist.getByRole('tab')
     await tablist.waitFor({ state: 'visible' })
     assert.equal(await tabs.count(), 3)
-    assert.deepEqual(await tabs.allTextContents(), ['Needs you', 'In progress', 'All'])
+    // Each tab keeps its label; Needs you shows its count and a named mark, In progress at 0 neither (#2270).
+    assert.deepEqual(await tabs.allTextContents(), ['Needs you1', 'In progress', 'All'])
+    assert.equal(await tablist.getByRole('img', { name: 'Needs your input' }).count(), 1)
+    assert.equal(await tablist.getByRole('img', { name: 'Working' }).count(), 0)
     const panel = page.getByRole('tabpanel')
     const needs = tablist.getByRole('tab', { name: 'Needs you' })
     assert.equal(await needs.getAttribute('aria-selected'), 'true')

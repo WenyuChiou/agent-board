@@ -206,7 +206,8 @@ export const pageDom = async (source, first, post, { clipboard = true, legacyCop
     }
     removeChild(child) { this.childNodes = this.childNodes.filter(one => one !== child) }
     insertAdjacentElement(position, child) {
-      assert.equal(position, 'afterend')
+      // Beside an element, before or after it: the tests read the page by part, not by order.
+      assert.ok(position === 'afterend' || position === 'beforebegin', position)
       get('main').appendChild(child)
     }
     get firstChild() { return this.childNodes[0] ?? null }

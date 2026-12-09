@@ -82,6 +82,7 @@ import type { QuestionCapture, QuestionLedger, QuestionProofs, QuestionRecord } 
 import { sha256 } from '../hooks/sha256'
 import { currentTidyCandidate, previewTidy, tidySelector, type TidyCandidate, type TidyPreview, type TidySelector } from '../hooks/tidy'
 import { codexSignal, isStrongRun, runLookupId } from '../hooks/runs'
+import { runMarked } from '../hooks/codex'
 import { findSessionFile, readSessionFolder, readSessionMeta } from './codex-history'
 import { CODEX_APP_ORIGINATOR } from './codex-app-receiver'
 import type { CodexAppSession } from './codex-app-receiver'
@@ -235,12 +236,22 @@ let s = wordsNow()
 // press or view that wrote and then failed still says files may have changed.
 let writes = 0
 let isSharedLockBlocked = false
+// The shared lock as a write of this run found it stuck (its time and record). Later writes skip
+// the 2 s wait on that same lock, so a stuck lock costs one wait per run, not one per view (#2293);
+// a lock that changed or went is tried as usual.
+let stuckLock: string | null = null
+const sharedLockMark = (): string | null => {
+  try {
+    const file = sharedLock(path)
+    return `${statSync(file).mtimeMs}:${readFileSync(file, 'utf8')}`
+  } catch { return null }
+}
 
 class BoardFileError extends Error {
   readonly isLocked: boolean
   // Set once a press took back everything it wrote before this failure (#248).
   isUnchanged = false
-  constructor(readonly file: string, readonly code: string, readonly isRead = false) {
+  constructor(readonly file: string, readonly code: string, readonly isRead = false, readonly isLockBusy = false) {
     super(code)
     this.isLocked = isRead && writes === 0 && (code === 'EBUSY' || code === 'EAGAIN')
   }
@@ -601,16 +612,17 @@ const proofFiles = immutableQuestionFiles<{ kind: keyof QuestionProofs; hash: st
 })
 let questionProofCache: { files: { kind: keyof QuestionProofs; hash: string }[]; proofs: QuestionProofs } | null = null
 // Serializes question capture and proof writes with file pruning across processes (#254).
-const withQuestionFilesLock = (action: () => void): void => {
+const withQuestionFilesLock = (action: () => void, bounds: { waitMs?: number } = {}): void => {
   const lockFile = questionFilesLockPath(path)
   try {
     // A page killed while it held this lock left its restart writing no capture for 30 s (#2251). A lock whose
     // complete record names a process that no longer exists is taken back at once; any other keeps the 30 s rule.
-    withLocalLock(lockFile, action, { reclaimGone: true })
+    withLocalLock(lockFile, action, { reclaimGone: true, ...bounds })
   } catch (error) {
     if (error === STALE_READ || error instanceof BoardFileError) throw error
     const isLockBusy = error instanceof Error && error.message === 'LOCK_BUSY'
-    throw fileError(lockFile, isLockBusy ? { code: 'EBUSY' } : error, isLockBusy)
+    if (isLockBusy) throw new BoardFileError(lockFile, 'EBUSY', true, true)
+    throw fileError(lockFile, error)
   }
 }
 const writeQuestionCapture = (record: QuestionRecord, disposition: QuestionCapture['disposition'], text: string, capture: QuestionCapture): void => {
@@ -641,9 +653,9 @@ const writeQuestionCapture = (record: QuestionRecord, disposition: QuestionCaptu
   }
   throw fileError(file, { code: 'EAGAIN' })
 }
-const keepQuestionCapture = (record: QuestionRecord, disposition: QuestionCapture['disposition'], text = captureJson(record, disposition), capture: QuestionCapture = { version: 1, disposition, record }): void => {
+const keepQuestionCapture = (record: QuestionRecord, disposition: QuestionCapture['disposition'], text = captureJson(record, disposition), capture: QuestionCapture = { version: 1, disposition, record }, bounds: { waitMs?: number } = {}): void => {
   notKeptChange()
-  withQuestionFilesLock(() => writeQuestionCapture(record, disposition, text, capture))
+  withQuestionFilesLock(() => writeQuestionCapture(record, disposition, text, capture), bounds)
 }
 const readQuestionProofs = (): QuestionProofs | null => {
   if (pendingQuestionProofs.size > 0) return null
@@ -669,13 +681,31 @@ const pendingQuestionCaptures = new Map<string, QuestionCapture>()
 // per file on Windows under antivirus (the issue's figure), so 5 files are
 // ~2 ms here and ~50 ms there.
 const QUESTION_CAPTURE_FLUSH_PER_TICK = 5
+const QUESTION_CAPTURE_LOCK_RETRY_MS = 100
 let questionCaptureFlushScheduled = false
+let questionCaptureRetryTimer: ReturnType<typeof setTimeout> | null = null
+let loggedCaptureLockBusy = false
+const clearQuestionCaptureRetry = (): void => {
+  if (questionCaptureRetryTimer === null) return
+  clearTimeout(questionCaptureRetryTimer)
+  questionCaptureRetryTimer = null
+}
+const scheduleQuestionCaptureRetry = (): void => {
+  if (questionCaptureRetryTimer !== null || pendingQuestionCaptures.size === 0) return
+  const timer = setTimeout(() => {
+    questionCaptureRetryTimer = null
+    flushQuestionCaptures(QUESTION_CAPTURE_FLUSH_PER_TICK, true)
+  }, QUESTION_CAPTURE_LOCK_RETRY_MS)
+  timer.unref()
+  questionCaptureRetryTimer = timer
+}
 const scheduleQuestionCaptureFlush = (): void => {
-  if (questionCaptureFlushScheduled || pendingQuestionCaptures.size === 0) return
+  if (questionCaptureFlushScheduled || questionCaptureRetryTimer !== null || pendingQuestionCaptures.size === 0) return
   questionCaptureFlushScheduled = true
   setImmediate(() => {
     questionCaptureFlushScheduled = false
-    flushQuestionCaptures(QUESTION_CAPTURE_FLUSH_PER_TICK)
+    if (questionCaptureRetryTimer !== null) return
+    flushQuestionCaptures(QUESTION_CAPTURE_FLUSH_PER_TICK, true)
   })
 }
 const queueQuestionCaptures = (copies: readonly { record: QuestionRecord; disposition: 'unresolved' | 'resolved' }[]): void => {
@@ -691,38 +721,56 @@ const queueQuestionCaptures = (copies: readonly { record: QuestionRecord; dispos
 // `writes` per landed file, so a locked read after a flush still says files
 // may have changed). Every attempt counts toward the budget, failed or not:
 // counting only successes let one tick attempt the whole queue when every
-// write failed (#921 dot P2). A file that cannot be written stays queued and
-// is named on stderr: the record may no longer be in the ledger (a stale
-// replay can drop it while its capture is still pending), so dropping it here
-// would lose the only remaining evidence (#921 dot P1). The empty-copy cache
-// is cleared so the next view looks again instead of trusting the earlier
-// empty decision, and that view restarts the flush while entries remain.
-const flushQuestionCaptures = (budget: number): void => {
+// write failed (#921 dot P2). Background ticks take the lock with `waitMs: 0`
+// and break immediately on LOCK_BUSY so a live writer never stalls the page for
+// 10 s (#2257), backing off onto an `.unref()` retry timer until the lock frees.
+// A file that cannot be written stays queued and is named on stderr: the
+// record may no longer be in the ledger (a stale replay can drop it while its
+// capture is still pending), so dropping it here would lose the only remaining
+// evidence (#921 dot P1). The empty-copy cache is cleared so the next view
+// looks again instead of trusting the earlier empty decision.
+const flushQuestionCaptures = (budget: number, isBackground = true): void => {
   let attempted = 0
   let landed = 0
+  let hitLockBusy = false
+  const bounds = isBackground ? { waitMs: 0 } : {}
   for (const [key, capture] of [...pendingQuestionCaptures]) {
     if (attempted >= budget) break
     attempted += 1
     try {
-      keepQuestionCapture(capture.record, capture.disposition, key, capture)
+      keepQuestionCapture(capture.record, capture.disposition, key, capture, bounds)
     } catch (error) {
       emptyCopyCache = null
-      process.stderr.write(`agent-board: could not write queued question capture ${basename(capturePath(path, sha256(key)))}: ${error instanceof Error ? error.message : String(error)}\n`)
+      const isLockBusy = error instanceof BoardFileError && error.isLockBusy
+      if (!isBackground || !isLockBusy || !loggedCaptureLockBusy) {
+        if (isLockBusy) loggedCaptureLockBusy = true
+        process.stderr.write(`agent-board: could not write queued question capture ${basename(capturePath(path, sha256(key)))}: ${error instanceof Error ? error.message : String(error)}\n`)
+      }
+      if (isLockBusy) {
+        hitLockBusy = true
+        break
+      }
       continue
     }
     pendingQuestionCaptures.delete(key)
     landed += 1
   }
-  // Only keep the chain running while it makes progress: retrying a tick
-  // that landed nothing would spin the setImmediate loop on a failure that
-  // is not going away. A later view restarts the flush while entries remain.
-  if (landed > 0 && pendingQuestionCaptures.size > 0) scheduleQuestionCaptureFlush()
+  if (pendingQuestionCaptures.size === 0) {
+    clearQuestionCaptureRetry()
+    loggedCaptureLockBusy = false
+  } else if (hitLockBusy) {
+    scheduleQuestionCaptureRetry()
+  } else if (landed > 0) {
+    loggedCaptureLockBusy = false
+    scheduleQuestionCaptureFlush()
+  }
 }
 // Drains the whole queued-capture backlog synchronously. Only deliberate acts
 // call this (archive, tidy, sweep): the view never waits for the queue, but a
 // block must not be taken while its durable copy is still pending (#921).
+// Uses default lock wait once so a brief writer can finish, and stops if still busy.
 const drainQuestionCaptures = (): void => {
-  flushQuestionCaptures(Number.POSITIVE_INFINITY)
+  flushQuestionCaptures(Number.POSITIVE_INFINITY, false)
 }
 const keepQuestionProof = (kind: keyof QuestionProofs, hash: string): void => {
   notKeptChange()
@@ -1131,16 +1179,23 @@ const rewrite = (file: string, change: (text: string, isLast: boolean) => string
   // ledgers keeps their existing optimistic writes. Nested journal writes retain it.
   const isSharedFile = file === path || file.startsWith(`${path.replace(/\.md$/i, '')}-journal-`)
   if (!isWriting && isSharedFile) {
+    if (isSharedLockBlocked && stuckLock !== null && stuckLock === sharedLockMark()) throw new BoardFileError(file, 'LOCK_BUSY')
     try {
       return withLocalLock(sharedLock(path), () => {
         isSharedLockBlocked = false
+        stuckLock = null
         isWriting = true
         try { return rewrite(file, change, onReplaced) } finally { isWriting = false }
       })
     } catch (error) {
       if (error instanceof BoardFileError) throw error
       const isLockBusy = error instanceof Error && error.message === 'LOCK_BUSY'
-      if (isLockBusy) isSharedLockBlocked = hasStuckSharedLock()
+      if (isLockBusy) {
+        // Kept only when the lock read the same before and after the check, so a live writer's new lock is never kept as stuck.
+        const mark = sharedLockMark()
+        isSharedLockBlocked = hasStuckSharedLock()
+        stuckLock = isSharedLockBlocked && mark !== null && mark === sharedLockMark() ? mark : null
+      }
       if (isLockBusy && isSharedLockBlocked) throw new BoardFileError(file, 'LOCK_BUSY')
       throw fileError(file, isLockBusy ? { code: 'EBUSY' } : error, isLockBusy)
     }
@@ -1871,6 +1926,8 @@ const tidyCount = (isNow: boolean, isStrict = false, isCleanUp = false, counted?
   // The blocks that ask which a try has archived, by session, with the lines they had then.
   const moved = new Map<string, string>()
   const runCache = new Map<string, boolean>()
+  // The ids among them whose history proves a run that names no parent (#2272).
+  const looseRuns = new Set<string>()
   const codexHome = resolve(flag('--codex-dir') ?? (process.env.CODEX_HOME || join(homedir(), '.codex')))
   const cursorPath = `${path.replace(/\.md$/i, '')}-run-cursor.txt`
   const cursor = read(cursorPath).trim()
@@ -1888,9 +1945,9 @@ const tidyCount = (isNow: boolean, isStrict = false, isCleanUp = false, counted?
       historyDays = historyDaysOf(found.kind === 'ok' ? found.text : '')
     } catch {}
   }
-  const count = archiveOut((text, isLast) => {
+  const count = archiveOut((given, isLast) => {
     closing = []
-    const lines = text.split(/\r?\n/)
+    const lines = given.split(/\r?\n/)
     const spans = scanBlocks(lines)
     const runs = new Set<number>()
     const ids = [...new Set([...spans].sort((a, b) => b.updated - a.updated || b.start - a.start).flatMap(span => {
@@ -1906,10 +1963,27 @@ const tidyCount = (isNow: boolean, isStrict = false, isCleanUp = false, counted?
       if (runCache.size >= 50) break
       const file = findSessionFile(codexHome, id)
       const signal = file === null ? undefined : codexSignal(true, file, readSessionMeta(file, id))
-      runCache.set(id, signal !== undefined && isStrongRun(signal))
+      // Only a run another session started goes at once; a run with no parent stays on the board (#2272).
+      runCache.set(id, signal !== undefined && isStrongRun(signal) && signal.parent !== undefined)
+      if (signal !== undefined && isStrongRun(signal) && signal.parent === undefined) looseRuns.add(id)
       nextCursor = lookupKey(id)
     }
     for (const span of spans) if (span.isClosed && runCache.get(runLookupId(lines[span.start] ?? '') ?? '') === true) runs.add(span.start)
+    // A block its history proves a run with no parent stays, marked as a run, so the board counts it
+    // on the Background runs line instead of drawing it as a person's row (#2272). Only its marker
+    // line changes; every other byte stays.
+    const raw = given.split('\n')
+    let isMarked = false
+    for (const span of spans) {
+      const line = raw[span.start] ?? ''
+      if (!span.isClosed || !looseRuns.has(runLookupId(line) ?? '')) continue
+      const marked = runMarked(line)
+      if (marked !== line) {
+        raw[span.start] = marked
+        isMarked = true
+      }
+    }
+    const text = isMarked ? raw.join('\n') : given
     if (!isNow && counted) counted(countManualDone(parseProgress(text), now, (_key, project, task) => handKeptSeenAt(seen, project, task, now)))
     // A block that still asks goes only when the explicit archive's own check passes for it (#174).
     // A board busy enough to change on every try would skip the whole sweep, so the last try checks
@@ -1934,7 +2008,7 @@ const tidyCount = (isNow: boolean, isStrict = false, isCleanUp = false, counted?
       // Another agent's write during the question check (a new `[?]` step) is read again before
       // anything is archived. One that lands after this read is caught by `rewrite` once the
       // archive is written, and the next try starts again from it.
-      if (asking.length > 0 && read(path) !== text) return AGAIN
+      if (asking.length > 0 && read(path) !== given) return AGAIN
     }
     const blocks = takeArchivable(text, now, undefined, s, isNow, span => kept.has(span.start), span => runs.has(span.start), { staleMs: staleTimeoutMs(), gone: goneBlocksOf(parseProgress(text)) })
     const manual = !isNow && !isCleanUp && !isHandKeptMoveOn
@@ -1944,7 +2018,7 @@ const tidyCount = (isNow: boolean, isStrict = false, isCleanUp = false, counted?
     // and moves the ones dated more than the history days ago (#922).
     const history = isNow || isCleanUp ? null : sweepHistory(manual.text, now, historyDays, s)
     const entries = [...blocks.entries, ...manual.entries, ...(history?.entries ?? [])]
-    if (entries.length === 0) return history === null || history.text === manual.text ? null : { text: history.text, entries: [] }
+    if (entries.length === 0) return history === null || history.text === manual.text ? isMarked ? { text: manual.text, entries: [] } : null : { text: history.text, entries: [] }
     // A verified run goes without keeping its questions, so they close with its block (#511); the
     // ledger would otherwise keep them open with no block left to hide them. A try that does not land
     // (another session's write, a retry) closes none.
@@ -4200,7 +4274,7 @@ const doctor = async (): Promise<void> => {
     process.exitCode = await fixDoctor(context, hasFlag('--json'), text => process.stdout.write(text), test)
     return
   }
-  const output = doctorOutput(await diagnose(context), s, hasFlag('--json'))
+  const output = doctorOutput(await diagnose(context), s, hasFlag('--json'), context.now)
   process.stdout.write(output.text)
   process.exitCode = output.status
 }

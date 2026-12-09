@@ -131,7 +131,7 @@ test('output holds no home path, token or session id', t => {
   for (const args of [[], ['--json']]) {
     const result = f.cli(['doctor', ...args], bin)
     assert.equal(result.status, 1, result.stderr)
-    assert.match(result.stdout, /LOCK_STUCK/)
+    assert.match(result.stdout, args.length === 0 ? /^Shared lock: .* — Next: agent-board doctor --fix$/m : /LOCK_STUCK/)
     for (const secret of [f.home, JSON.stringify(f.home).slice(1, -1), token, session]) {
       assert.ok(!result.stdout.includes(secret) && !result.stderr.includes(secret), 'diagnostics copied a private value')
     }
@@ -287,7 +287,7 @@ syncBuiltinESMExports()
     assert.ok(checks.some(check => check.code === 'SERVER_OLDER' && check.server === '0.24.0'))
     const plain = checkServer()
     assert.equal(plain.status, 1, plain.stderr)
-    assert.equal(plain.stdout.split(/\r?\n/).filter(line => line.includes('SERVER_OLDER')).length, 1)
+    assert.equal(plain.stdout.split(/\r?\n/).filter(line => /^Versions: .*Next: /.test(line)).length, 1)
     assert.equal(existsSync(join(alternate, '.cache')), false)
   } finally {
     lines.close()
@@ -338,7 +338,7 @@ test('doctor localizes its unchecked status, version labels and usage', async t 
   for (const [lang, strings] of [['zh-TW', ZH_TW], ['zh-CN', ZH_CN]]) {
     const result = f.doctor('--lang', lang)
     assert.equal(result.status, 1, result.stderr)
-    assert.ok(result.stdout.includes(strings.doctor.lastHookRun))
+    assert.ok(!result.stdout.includes("#1823"))
     assert.ok(result.stdout.includes(strings.doctor.notChecked))
     for (const label of Object.values(strings.doctor.versions)) assert.ok(result.stdout.includes(`${label} `))
     const usage = f.doctor('--apply', '--lang', lang)
@@ -447,6 +447,32 @@ test('--fix leaves a lock younger than the stale time', t => {
   assert.ok(result.checks.some(check => check.check === 'lock' && check.owner === 'unreadable' && check.ageMs < 30_000))
   assert.deepEqual(result.repairs.planned, [])
   assert.deepEqual(snapshot(f.home), before)
+})
+
+// #2309: a program that ended while it held the lock leaves a record whose process is gone. A report that meets it
+// within the stale time is refused; it must say to wait, and doctor must not call that lock OK meanwhile.
+test('a report that meets a just-ended program\'s lock says to wait, and doctor does not call that lock OK (#2309)', t => {
+  const f = fixture(t)
+  const record = owner(DEAD_PID)
+  writeFileSync(f.lock, record)
+  const report = spawnSync(process.execPath, [f.script, '--report', '--agent', 'codex', '--lang', 'en'], {
+    cwd: f.home, env: { ...f.env, CODEX_THREAD_ID: 'a1b2c3d4-0000-4000-8000-000000002309' }, encoding: 'utf8', timeout: 15_000, windowsHide: true,
+    input: JSON.stringify({ title: 'Synthetic report', state: 'working', steps: ['- [~] Synthetic step'] }),
+  })
+  assert.equal(report.status, 1, report.stderr)
+  assert.match(report.stderr, /\(LOCK_BUSY\): .*Try again in 30 seconds; if it still fails, run agent-board doctor\./)
+  assert.equal(readFileSync(f.progress, 'utf8'), '## synthetic\n')
+  const lock = readChecks(f.doctor('--json'), 1).find(check => check.check === 'lock')
+  assert.equal(lock.owner, 'dead')
+  assert.ok(lock.ageMs < 30_000, `lock age ${lock.ageMs} ms`)
+  assert.equal(lock.status, 'finding')
+  assert.equal(lock.code, 'LOCK_OWNER_GONE')
+  const plain = f.doctor()
+  assert.equal(plain.status, 1, plain.stderr)
+  assert.doesNotMatch(plain.stdout, /^OK Shared lock/m)
+  assert.match(plain.stdout, /^Shared lock: a program that just ended left it behind — .* — Next: run agent-board doctor again in 30 seconds$/m)
+  // Doctor waits like the writers do: a lock this young is never moved, whoever made it.
+  assert.equal(readFileSync(f.lock, 'utf8'), record)
 })
 
 test('--fix does not move a lock whose owner cannot be checked', t => {
@@ -861,4 +887,235 @@ test('--fix output holds no home path, token or session id', t => {
     }
     assert.deepEqual(asideBytes(temp), [Buffer.from('old temporary bytes')])
   }
+})
+
+// Plain doctor output says each problem in words a person reads, and names the one command to run (#2133).
+const hoursAgo = hours => new Date(Date.now() - hours * 3_600_000)
+const agedLock = (f, hours) => {
+  writeFileSync(f.lock, Buffer.alloc(92))
+  utimesSync(f.lock, hoursAgo(hours), hoursAgo(hours))
+}
+const noInternals = text => {
+  assert.doesNotMatch(text, /\b[A-Z]{2,}(?:_[A-Z0-9]+)+\b/, 'a code name reached the plain output')
+  assert.doesNotMatch(text, /#\d{3,}/, 'an issue number reached the plain output')
+  assert.doesNotMatch(text, /\d\s?ms\b/, 'milliseconds reached the plain output')
+  assert.doesNotMatch(text, /\d{4}-\d\d-\d\dT\d\d:/, 'a timestamp reached the plain output')
+}
+
+test('plain doctor names an agent whose hooks file is missing, with its setup command (#2133)', t => {
+  const f = fixture(t, { timeout: 15_000 })
+  installAgent(f, 'cursor')
+  unlinkSync(join(f.home, '.cursor', 'hooks.json'))
+  const result = f.cli(['doctor'], bin)
+  assert.equal(result.status, 1, result.stderr)
+  noInternals(result.stdout)
+  assert.ok(result.stdout.trim().split(/\r?\n/).length <= 12)
+  assert.match(result.stdout, /cursor/)
+  assert.match(result.stdout, /Next: agent-board setup --agent cursor/)
+})
+
+test('plain doctor says how long ago a stuck lock was left and names doctor --fix (#2133)', t => {
+  const f = fixture(t)
+  agedLock(f, 3)
+  const result = f.cli(['doctor'], bin)
+  assert.equal(result.status, 1, result.stderr)
+  noInternals(result.stdout)
+  assert.match(result.stdout, /3 hours ago/)
+  assert.match(result.stdout, /Next: agent-board doctor --fix/)
+  assert.ok(result.stdout.split(/\r?\n/).filter(line => /^Shared lock/.test(line)).every(line => line.split(' — ').length === 3))
+})
+
+test('plain doctor says a stuck lock in Traditional Chinese, with its age and doctor --fix (#2133)', t => {
+  const f = fixture(t)
+  agedLock(f, 3)
+  const result = f.cli(['doctor', '--lang', 'zh-TW'], bin)
+  assert.equal(result.status, 1, result.stderr)
+  noInternals(result.stdout)
+  assert.match(result.stdout, /3 小時前/)
+  assert.match(result.stdout, /下一步：agent-board doctor --fix/)
+})
+
+test('plain doctor counts a recent hook error by agent without its code or timestamp (#2133)', t => {
+  const f = fixture(t)
+  const at = new Date(Date.now() - 20 * 60_000).toISOString()
+  writeFileSync(join(f.data, 'hook-errors.log'), `${at} codex REPORTER_FAILED MISSING_TURN\n`.repeat(5))
+  const result = f.cli(['doctor'], bin)
+  assert.equal(result.status, 1, result.stderr)
+  noInternals(result.stdout)
+  assert.match(result.stdout, /Codex could not report to the board 5 times, last 20 minutes ago/)
+  assert.doesNotMatch(result.stdout, /undefined/)
+  assert.match(result.stdout, /Next: see what failed: agent-board doctor --json/)
+})
+
+test('--json keeps its codes and fields beside the plain wording (#2133)', t => {
+  const f = fixture(t, { timeout: 15_000 })
+  agedLock(f, 3)
+  installAgent(f, 'cursor')
+  unlinkSync(join(f.home, '.cursor', 'hooks.json'))
+  const checks = readChecks(f.cli(['doctor', '--json'], bin), 1)
+  const lock = checks.find(check => check.code === 'LOCK_STUCK')
+  assert.ok(lock && lock.owner === 'unreadable' && lock.ageMs >= 3 * 3_600_000 && /ms/.test(lock.detail))
+  const setup = checks.find(check => check.code === 'SETUP_INCOMPLETE')
+  assert.ok(setup && setup.agent === 'cursor' && setup.lastHookRun === 'not checked yet (#1823)')
+})
+
+// The plain line keeps every agent it found, says which kind of hook failure it was, and names a command that works (#2133).
+const plainDoctor = async (files, setup, extra = {}) => {
+  const [{ diagnose, doctorOutput }, { EN }] = await loadSources('../scripts/doctor.ts', '../hooks/strings-en.ts')
+  const now = Date.now()
+  const checks = await diagnose({
+    home: '/synthetic', data: '/synthetic', progress: '/synthetic/progress.md', claude: '/synthetic/.claude', now,
+    words: EN, owner: () => 'alive', connected: () => [], setup, trustMs: 10, trust: async () => 'unknown',
+    fs: { read: file => files[basename(file)] ?? null, mtime: () => null, list: () => [] },
+    versions: { script: '0.26.0' }, server: async () => ({ state: 'absent' }), ...extra,
+  })
+  return doctorOutput(checks, EN, false, now)
+}
+const minutesAgo = minutes => new Date(Date.now() - minutes * 60_000).toISOString()
+
+test('plain doctor keeps an agent whose hook approval it could not tell on the setup line beside an OK one (#2133)', async () => {
+  const record = '{"files":{}}'
+  const { text } = await plainDoctor({ 'install-codex.json': record, 'install-cursor.json': record }, async () => ({ installed: true }))
+  noInternals(text)
+  const line = text.split('\n').find(one => one.startsWith('OK Agent setup'))
+  assert.ok(line?.includes('Cursor') && line.includes('Codex: hook approval unknown'), text)
+})
+
+test('plain doctor offers remove, not setup, for a retired agent left half set up (#2133)', async () => {
+  const { text, status } = await plainDoctor({ 'install-gemini.json': '{"files":{}}' }, async () => ({ installed: false }))
+  assert.equal(status, 1)
+  noInternals(text)
+  assert.match(text, /Gemini CLI is retired/)
+  assert.match(text, /Next: agent-board remove --agent gemini/)
+  assert.doesNotMatch(text, /setup --agent gemini/)
+})
+
+test('plain doctor tells a message hand-over failure and an older board apart from a failed report (#2133)', async () => {
+  const at = minutesAgo(20)
+  const log = [`${at} codex HOOK_WRITE_FAILED`, `${at} codex HOOK_WRITE_FAILED`, `${at} codex BOARD_OLDER`, ...Array(3).fill(`${at} codex REPORTER_FAILED MISSING_TURN`)].join('\n')
+  const { text } = await plainDoctor({ 'hook-errors.log': `${log}\n` }, async () => ({ installed: true }))
+  noInternals(text)
+  assert.match(text, /Codex may not have received a message 2 times, last 20 minutes ago/)
+  assert.match(text, /the running board is too old to hand Codex its messages/)
+  assert.match(text, /Codex could not report to the board 3 times, last 20 minutes ago/)
+  assert.match(text, /restart the board: agent-board --stop, then agent-board/)
+  assert.match(text, /see what failed: agent-board doctor --json/)
+  assert.doesNotMatch(text, /setup --agent codex/)
+})
+
+test('plain doctor reads a dropped queued report as a failed report, not a lost message (#2133)', async () => {
+  const at = minutesAgo(20)
+  const { text } = await plainDoctor({ 'hook-errors.log': [`${at} codex Stop PENDING_DROPPED_MARK_OUTSIDE_OUTPUT`, `${at} codex Stop PENDING_DROPPED_OVERDUE`].join('\n') + '\n' }, async () => ({ installed: true }))
+  noInternals(text)
+  assert.match(text, /Codex could not report to the board 2 times, last 20 minutes ago/)
+  assert.match(text, /Next: see what failed: agent-board doctor --json/)
+  assert.doesNotMatch(text, /may not have received a message/)
+})
+
+test('plain doctor tells an older open page to stop the running board before opening it again (#2133)', async () => {
+  const { text, status } = await plainDoctor({}, async () => ({ installed: true }), { server: async () => ({ state: 'running', version: '0.25.0' }) })
+  assert.equal(status, 1)
+  noInternals(text)
+  assert.match(text, /^Versions: the open page runs an older version — .* — Next: restart the board: agent-board --stop, then agent-board$/m)
+})
+
+test('plain doctor does not send a logged save failure to doctor --fix (#2133)', async () => {
+  const { text } = await plainDoctor({ 'hook-errors.log': `${minutesAgo(20)} codex REPORTER_FAILED LOCK_BUSY\n` }, async () => ({ installed: true }))
+  noInternals(text)
+  const line = text.split('\n').find(one => one.startsWith('Logged board save failures'))
+  assert.ok(line && !line.includes('doctor --fix') && line.includes('the next report saves again'), text)
+})
+
+test('plain doctor gives old hook files setup, a hook that lost nothing no step, and a Grok hold with no board the open command (#2133)', async () => {
+  const at = minutesAgo(20)
+  const log = [`${at} codex REPORTER_UPGRADE_REQUIRED`, `${at} cursor REPORTER_QUEUED`, `${at} cursor GROK_GONE_GIVEN_BACK`, `${at} grok Stop GROK_HOLD_NO_BOARD`, `${at} unknown UNSUPPORTED_AGENT`].join('\n')
+  const { text } = await plainDoctor({ 'hook-errors.log': `${log}\n` }, async () => ({ installed: true }))
+  noInternals(text)
+  const line = text.split('\n').find(one => one.startsWith('Hook errors'))
+  assert.match(line, /Codex setup is incomplete/)
+  assert.match(line, /agent-board setup --agent codex/)
+  assert.match(line, /Cursor's hooks hit a snag 2 times, last 20 minutes ago/)
+  assert.match(line, /Nothing was lost/)
+  assert.match(line, /nothing to do/)
+  assert.match(line, /Grok Build found no board running once, last 20 minutes ago/)
+  assert.match(line, /run agent-board to open the board again/)
+  assert.match(line, /a hook ran for an agent the board does not know/)
+  assert.match(line, /agent-board setup(?! --agent)/)
+  assert.doesNotMatch(line, /(?:Codex|Cursor|Grok Build) could not report/)
+})
+
+test('plain doctor reads a failed receiver mailbox call as a message that may not have arrived and a failed host lookup as a failed report (#2391)', async () => {
+  const at = minutesAgo(20)
+  const log = [`${at} deepseek MAILBOX_FAILED`, `${at} opencode MAILBOX_FAILED`, `${at} opencode HOST_METADATA_FAILED`].join('\n')
+  const { text } = await plainDoctor({ 'hook-errors.log': `${log}\n` }, async () => ({ installed: true }))
+  noInternals(text)
+  const line = text.split('\n').find(one => one.startsWith('Hook errors'))
+  assert.ok(line, 'the two codes give a hook errors line instead of reading as OK')
+  assert.match(line, /DeepSeek may not have received a message once, last 20 minutes ago/)
+  assert.match(line, /OpenCode may not have received a message once, last 20 minutes ago/)
+  assert.match(line, /send again any message the board shows as not delivered: agent-board/)
+  assert.match(line, /OpenCode could not report to the board once, last 20 minutes ago/)
+  assert.match(line, /agent-board doctor --json/)
+})
+
+test('plain doctor reads a timed-out wait, hold or hand-over hook as a message that may not have arrived, apart from a timed-out report of the same agent (#2392)', async () => {
+  const at = minutesAgo(20)
+  const log = [
+    `${at} antigravity StopWait REPORTER_TIMEOUT`, `${at} antigravity REPORTER_TIMEOUT`,
+    `${at} grok StopHold REPORTER_FAILED`, `${at} codex Deliver REPORTER_TIMEOUT`,
+    // A code with a kind of its own keeps it whatever run wrote it.
+    `${at} cursor StopWait REPORTER_UPGRADE_REQUIRED`,
+  ].join('\n')
+  const { text } = await plainDoctor({ 'hook-errors.log': `${log}\n` }, async () => ({ installed: true }))
+  noInternals(text)
+  const line = text.split('\n').find(one => one.startsWith('Hook errors'))
+  assert.ok(line, text)
+  assert.match(line, /Antigravity may not have received a message once, last 20 minutes ago/)
+  assert.match(line, /Antigravity could not report to the board once, last 20 minutes ago/)
+  assert.match(line, /Grok Build may not have received a message once, last 20 minutes ago/)
+  assert.match(line, /Codex may not have received a message once, last 20 minutes ago/)
+  assert.doesNotMatch(line, /(?:Grok Build|Codex) could not report/)
+  assert.match(line, /send again any message the board shows as not delivered: agent-board/)
+  assert.match(text, /agent-board setup --agent cursor/)
+})
+
+// The codes a hook can write to hook-errors.log have a place in doctor's table, so a new code cannot fall to the wrong step
+// unseen. The scan sees a code written as a literal directly after a log call's opening, every code prefix a writer
+// builds at run time, and a quoted name the reader would take. A code the reader does not take is not seen when it
+// reaches the log through a variable or a condition (`hookError(ok ? 'A' : 'B')`); one code list the helpers check
+// is #2393. A name the scan finds that no hook logs is named here with its reason, as is a logged code or built prefix
+// the reader cannot take yet (#2133).
+test('every code a hook writer logs as a literal right after the log call or builds as a prefix has a kind in doctor\'s table, and every row is still written (#2133)', async () => {
+  const [{ hookCodeKinds, hookCodePrefixes, readsHookCode }, { GROK_HOLD_CODES }] = await loadSources('../scripts/doctor.ts', '../hooks/hook-safety.ts')
+  const notLogged = { HOOK_TIMEOUT: 'an error a hook throws inside itself and logs as REPORTER_TIMEOUT', GROK_SESSION_ID: 'an environment name' }
+  const unread = {}
+  const unreadPrefixes = {}
+  const root = fileURLToPath(new URL('../', import.meta.url))
+  // A writer logs through a helper or appends its own line to hook-errors.log.
+  const writers = ['hooks', 'scripts'].flatMap(dir => readdirSync(join(root, dir), { recursive: true }).map(name => join(dir, String(name)).split(sep).join('/')))
+    .filter(file => /\.(?:ts|mjs)$/.test(file) && !/board-script-\d|doctor\.ts$/.test(file))
+    .map(file => ({ file, source: readFileSync(join(root, file), 'utf8') })).filter(({ source }) => /hookError\(|Write-HookError|log_error |hook-errors\.log/.test(source))
+  for (const file of ['hooks/hook-safety.ts', 'hooks/hook-reporters.ts', 'scripts/codex-local.ts']) assert.ok(writers.some(writer => writer.file === file), `${file} is not read as a hook writer`)
+  const quoted = new Set(GROK_HOLD_CODES)
+  const logged = new Set()
+  const prefixes = new Set()
+  for (const { source } of writers) {
+    for (const [, code] of source.matchAll(/['"`]([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)['"`]/g)) if (readsHookCode(code)) quoted.add(code)
+    // Through a helper, a shell phase, or a log line the writer builds itself (`${at} ${agent} CODE`).
+    for (const [, code] of source.matchAll(/(?:hookError\(|Write-HookError |log_error |fail\(|\bphase=|\} )['"]?([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)\b/g)) logged.add(code)
+    // A code put together at run time (`PENDING_DROPPED_${code}`, 'X_' + code), whether or not the reader takes it.
+    for (const [, prefix] of source.matchAll(/\b([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*_)(?:\$\{|['"`] *\+)/g)) prefixes.add(prefix)
+  }
+  for (const prefix of prefixes) {
+    assert.ok(!(prefix in hookCodePrefixes && prefix in unreadPrefixes), `${prefix} is in both the prefix table and the unread list`)
+    assert.ok(prefix in hookCodePrefixes || prefix in unreadPrefixes || prefix in notLogged, `codes starting ${prefix} are built by a hook writer but have no prefix row, unread entry or notLogged entry`)
+  }
+  for (const prefix of Object.keys(hookCodePrefixes)) assert.ok(prefixes.has(prefix) && readsHookCode(`${prefix}X`), `${prefix} has a kind in doctor's prefix table but no hook builds it, or the reader does not take it`)
+  for (const prefix of Object.keys(unreadPrefixes)) assert.ok(prefixes.has(prefix) && !readsHookCode(`${prefix}X`), `${prefix} is no longer an unread built prefix`)
+  const written = new Set([...quoted, ...logged].filter(code => !(code in notLogged) && !(code in unread)))
+  for (const code of written) assert.ok(code in hookCodeKinds || Object.keys(hookCodePrefixes).some(prefix => code.startsWith(prefix)), `${code} is logged by a hook but has no kind in doctor's table`)
+  for (const code of Object.keys(hookCodeKinds)) assert.ok(written.has(code), `${code} has a kind in doctor's table but no hook writes it`)
+  for (const code of logged) assert.ok(readsHookCode(code) || code in unread, `${code} is logged but the reader does not take it`)
+  for (const code of Object.keys(notLogged)) assert.ok(quoted.has(code) || prefixes.has(code), `${code} is no longer found in a hook writer`)
+  for (const code of Object.keys(unread)) assert.ok(logged.has(code) && !readsHookCode(code), `${code} is no longer an unread logged code`)
 })
