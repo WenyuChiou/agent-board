@@ -1,6 +1,29 @@
 # Codex CLI: a board answer to a session the daemon ended, live check, 2026-12-02
 
-**Repeated on 2026-12-03 on the reviewed code, with the shipped routes: see [the repeat](#repeat-on-2026-12-03-shipped-routes) below.** The first run, at `7b31c00c` with a live-check switch, follows it.
+**Repeated on 2026-12-09 on the final head of #2131, `8547b774`: see [the repeat](#repeat-on-2026-12-09-head-8547b774) below.** The 2026-12-03 repeat on `363e0f1f`, with the shipped routes, and the first run, at `7b31c00c` with a live-check switch, follow it.
+
+## Repeat on 2026-12-09, head 8547b774
+
+Verdict: **PASS for 1 to 3** on Codex CLI 0.172.0 (its daemon 0.172.0 too), local stand-in model, Windows 11, Node 22.23.2. Three board answers were sent through the page's API: each reached the model once and was acknowledged, two by `codex exec resume` and one by the daemon. One more `exec resume` was refused by Codex as archived and sent nothing. Nothing ran twice.
+
+| Item | Value |
+|---|---|
+| Board | #2131 at `8547b774`; its page and hook worker installed by `setup`, hooks trusted by `--codex-trust`; the shipped routes (no `AGENT_BOARD_ROUTES` in the page's process, checked) |
+| Codex program | `AGENT_BOARD_CODEX_BIN` named a test-only pass-through that runs the real CLI with the same arguments and handles and logs each call; armed once for scenario 3, it first ran `codex archive <id>` |
+| Test home | one short temporary folder for every process: Codex's and the board's homes, config, temp and data folders, `CODEX_HOME` and `CODEX_SQLITE_HOME` included, checked before any window opened; deleted afterwards, with no process left running from it |
+| Windows | a console host per window; "closed" means its console host, then its `codex.exe`, then its shell were ended; the daemon kept running |
+
+The `exec resume` count is 3 in the pass-through's log and 3 in the process log. The stand-in had 6 requests in all, 3 of them the board's answers, each once and each with its ACK. Each delivered answer appears once, as one user item, in its session's rollout.
+
+| Scenario | Result | What happened |
+|---|---|---|
+| 1. Window closed, one answer | PASS | The row read ended with the daemon's mark 60.1 s after the close, and the `Codex CLI resume` connection was offered about 2 s later. The answer was claimed 1.3 s after it was sent: one `exec resume`, acknowledged 5.5 s after the claim (surface `Codex CLI resume`, one hop). The row then read waiting, with no mark |
+| 2. Reopened with `codex resume <id>` and a prompt, then an answer | PASS | After the prompt's turn the row read waiting and the daemon's connection was offered. The answer went by the daemon's surface, once, acknowledged 4.2 s after it was sent; no `exec resume`. With the window closed again, the row read ended with the daemon's mark 60.9 s later and the resume connection came back |
+| 3. Clean stop with an answer queued on the resume side, then a restart | PASS | The pass-through ran `codex archive` before the real `exec resume`, which Codex refused with its archived line (exit 1, nothing asked of the model); the answer went back queued with its text. After `codex unarchive`, the board was stopped with `agent-board stop` while the answer was still queued and its connection still registered. With no board running, the store held the answer queued with its text and a leave stamp written 0.5 s into the stop: the goodbye was saved before the store closed. The board started again about 22 s later took the answer over 6.2 s after its start: one `exec resume`, acknowledged, one hop; no other run in the next 20 s |
+
+Also seen: for the answer in scenario 2 the send's reply named the line `afterWait`, and the store read `now` once it was claimed. `codex app-server daemon stop` left one daemon process (`pid-update-loop`) running in the test home; it was ended by hand.
+
+Not covered by this repeat: which of the stop's waits held the goodbye in scenario 3 (the connection was still registered when the stop began, so it may have been the close `kill()` starts rather than a goodbye already under way; the two tests of case row 46 on #2131 cover the latter); the answer's state between the restart and the claim (read from the store between the stop and the restart instead); who ran each hook (no hook capture, the row's daemon mark only); answers pressed on the page (sent through its API); a real model; the close button; Linux, macOS, the editor extension, `--no-daemon`.
 
 ## Repeat on 2026-12-03, shipped routes
 
