@@ -2162,7 +2162,7 @@
     "tests/antigravity-sidecar.test.mjs": 4857,
     "tests/antigravity-stop-route.test.mjs": 105699,
     "tests/antigravity-wake.test.mjs": 16752,
-    "tests/approvals.test.mjs": 46566,
+    "tests/approvals.test.mjs": 44317,
     "tests/background-resume.test.mjs": 3755,
     "tests/backoff-slow-record.test.mjs": 13238,
     "tests/board-dock.test.mjs": 11670,
