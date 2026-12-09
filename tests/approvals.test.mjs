@@ -645,12 +645,13 @@ test('a page in the background makes the hook fall back at once', async () => {
   assert.equal((await page.card('npm run synthetic-hidden')).note, EN.approvalAskedInWindow)
 })
 
-test('a page secret no page asked with past its window is dropped and refused', async t => {
+test('a page secret no page asked with past its window is dropped and refused', async () => {
   assert.equal(APPROVAL_SECRET_MS, 90_000)
-  const board = await startBoard({ secretMs: 600, pressMs: 3_000 })
+  // The first request waits 2.5 s for a press: from its ask to the second request's answer, which must come while it
+  // still waits, took at most 1.15 s on Windows CI (#2402).
+  const board = await startBoard({ secretMs: 600, pressMs: 2_500 })
   const page = await openPage(board)
   assert.equal((await board.call('/api/ping')).body.wantsKeyedPage, false)
-  const askedAt = Date.now() // TEMP-2402 diagnostic
   const waiting = runHook(board, request('npm run synthetic-before-expiry'))
   const card = await page.show('npm run synthetic-before-expiry')
   // The page closes: nothing asks with its secret any more. The waiting request falls back later.
@@ -660,7 +661,6 @@ test('a page secret no page asked with past its window is dropped and refused', 
   assert.ok(late.cards.every(one => one.canPress === false), 'a look with the old secret does not bring it back')
   assert.equal((await board.call('/api/ping')).body.wantsKeyedPage, true)
   const later = await runHook(board, request('npm run synthetic-after-expiry')).done
-  t.diagnostic(`TEMP-2402 secret: ask to the later hook done ${Date.now() - askedAt} ms (later ${later.ms} ms)`)
   assert.equal(later.decision, null)
   assert.ok(later.ms < 2_500, `returned in ${later.ms} ms`)
   assert.equal(waiting.isRunning(), true)
@@ -888,20 +888,19 @@ test('a late poll from a retired page that the server has forgotten never displa
   assert.deepEqual((await askSecond.done).decision, ALLOW)
 })
 
-test('a page paired a moment ago cannot press until the grace window has passed', async t => {
+test('a page paired a moment ago cannot press until the grace window has passed', async () => {
   assert.equal(APPROVAL_GRACE_MS, 10_000)
-  const board = await startBoard({ graceMs: 3_000 })
-  const beforePair = Date.now() // TEMP-2402 diagnostic
+  // 1 s: from before the page pairs to the answer to its early press took at most 140 ms on Windows CI (#2402).
+  const board = await startBoard({ graceMs: 1_000 })
   const page = await openPage(board)
   const paired = Date.now()
   const waiting = runHook(board, request('npm run synthetic-grace'))
   const card = await page.show('npm run synthetic-grace')
   const early = await page.press(card, 'allow', { confirmed: true })
-  t.diagnostic(`TEMP-2402 grace: before pairing to the early press answered ${Date.now() - beforePair} ms`)
   assert.equal(early.status, 425)
   assert.match(early.body.note, /^This page has just opened: press again in [123] seconds\.$/)
   assert.equal(waiting.isRunning(), true)
-  await pause(Math.max(0, paired + 3_200 - Date.now()))
+  await pause(Math.max(0, paired + 1_200 - Date.now()))
   assert.equal((await page.press(card, 'allow', { confirmed: true })).status, 200)
   assert.equal((await waiting.done).decision.hookSpecificOutput.decision.behavior, 'allow')
 })
@@ -995,7 +994,7 @@ test('the card shows every field of the tool input but its description, after th
   assert.equal(cardOf('Bash', { command: 'npm run synthetic-plain', description: 'Synthetic' }).command, 'npm run synthetic-plain')
 })
 
-test('a request the page never draws, or never presses, falls back to the host prompt', async t => {
+test('a request the page never draws, or never presses, falls back to the host prompt', async () => {
   assert.equal(APPROVAL_PRESS_MS, 30_000)
   assert.equal(APPROVAL_DRAW_MS, 5_000)
   // Each request has a board, a home and a page of its own, and its hook passes over the check of who is listening, so the
@@ -1004,19 +1003,15 @@ test('a request the page never draws, or never presses, falls back to the host p
     const board = await startBoard({ drawMs: 800, pressMs: 2_500 })
     await openPage(board)
     const undrawn = await runHook(board, request('npm run synthetic-undrawn')).done
-    t.diagnostic(`TEMP-2402 never-draws: undrawn ${undrawn.ms} ms`)
     assert.equal(undrawn.decision, null)
     assert.ok(undrawn.ms < 2_500, `fell back in ${undrawn.ms} ms`)
   })()
   const unpressedRun = (async () => {
     const board = await startBoard({ drawMs: 800, pressMs: 2_500 })
     const page = await openPage(board)
-    const askedAt = Date.now() // TEMP-2402 diagnostic
     const waiting = runHook(board, request('npm run synthetic-unpressed'))
     const card = await page.show('npm run synthetic-unpressed')
-    const shownMs = Date.now() - askedAt // TEMP-2402 diagnostic
     const unpressed = await waiting.done
-    t.diagnostic(`TEMP-2402 never-draws: ask to shown ${shownMs} ms, unpressed ${unpressed.ms} ms`)
     assert.equal(unpressed.decision, null)
     assert.ok(unpressed.ms >= 2_000, `waited ${unpressed.ms} ms`)
     assert.equal((await page.press(card, 'allow', { confirmed: true })).status, 409)
