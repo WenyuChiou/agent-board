@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -100,15 +100,22 @@ const scene = (f, { programs = ['codex'], isBare = false, holds, isUnmarked = fa
     // What the update of a named Codex runs with, for a test that has to act between the question and the yes.
     spec: extra => ({ file: process.execPath, args: [join(pkg, 'scripts/setup-agent.mjs'), ...where, '--update', '--agent', 'codex', '--lang', 'en', ...extra], options: { cwd, env: { ...f.env, PATH: [...first, f.env.PATH].join(delimiter), ...terminal } } }),
     preview: () => fromProject('scripts/setup-agent.mjs', [...where, '--agent', 'codex', '--lang', 'en'], '', {}),
-    ask: input => fromProject('scripts/setup-agent.mjs', [...where, '--agent', 'codex', '--lang', 'en'], input),
+    ask: (input, extra = []) => fromProject('scripts/setup-agent.mjs', [...where, '--agent', 'codex', '--lang', 'en', ...extra], input),
+    remove: () => fromProject('scripts/setup-agent.mjs', [...where, '--remove', '--agent', 'codex', '--lang', 'en', '--apply'], '', {}),
+    // What setup recorded of the Codex trust it last read (#2212), and the files the record is compared with.
+    record: () => existsSync(join(data, 'install-codex.json')) ? JSON.parse(readFileSync(join(data, 'install-codex.json'), 'utf8')) : null,
+    toml: join(f.env.CODEX_HOME, 'config.toml'),
+    hooks: join(f.env.CODEX_HOME, 'hooks.json'),
+    forget: () => rmSync(starts, { force: true }),
     // The launcher sees a terminal only here; setup has its own test seam.
     open: (input, args = ['--print']) => {
       const preload = join(f.root, 'terminal.cjs')
       save(preload, `if (/[\\\\/]bin[\\\\/]agent-board\\.mjs$/.test(process.argv[1] || '')) { process.stdin.isTTY = true; process.stdout.isTTY = true }\n`)
       return fromProject('bin/agent-board.mjs', ['--data-dir', data, ...args, '--lang', 'en'], input, { ...terminal, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` })
     },
-    // The board script an earlier release wrote and recorded as setup's own, so an update has something to ask about.
-    age: () => {
+    // The board script an earlier release wrote and recorded as setup's own, so an update has something to ask about. That
+    // release kept no record of Codex's trust (#2212), unless the test `keeps` the one a yes wrote.
+    age: (keeps = false) => {
       rmSync(starts, { force: true })
       const script = join(data, 'agent-board.mjs'), record = join(data, 'install-codex.json')
       const text = `${readFileSync(script, 'utf8')}\n// older\n`
@@ -116,6 +123,7 @@ const scene = (f, { programs = ['codex'], isBare = false, holds, isUnmarked = fa
       const owned = JSON.parse(readFileSync(record, 'utf8'))
       for (const file of Object.keys(owned.files)) if (resolve(file) === resolve(script)) owned.files[file] = createHash('sha256').update(text).digest('hex')
       delete owned.version
+      if (!keeps) delete owned.codexTrust
       writeFileSync(record, `${JSON.stringify(owned, null, 2)}\n`)
       writeFileSync(join(pkg, 'hooks/released.ts'), `export const RELEASED = [{ version: '0.0.1', board: ['${createHash('sha256').update(text.slice(text.indexOf('\n') + 1)).digest('hex')}'] }]\n`)
       return text
@@ -250,7 +258,293 @@ test('a codex the person named starts only after the yes, from the data folder',
   answered(s, s.named)
 }))
 
-test('an unchanged install whose receipt matches asks for no approval and starts no codex', { skip: 'needs the receipt of #2212, which is not built here' }, () => {})
+// #2212: the yes that asked Codex records the hook hashes it reported. A later setup compares that record with config.toml's
+// trusted_hash entries, the board's hooks.json and the Codex program, by reading files only: all equal is trusted, anything
+// else is unknown and the question names the Codex its yes asks.
+const trustedOnce = s => {
+  const first = s.ask('y\n')
+  assert.equal(first.status, 0, first.stderr)
+  assert.equal(s.isTrusted(), true, 'the yes asked Codex and approved the hooks')
+  const recorded = s.record().codexTrust
+  assert.ok(recorded && typeof recorded === 'object', `the yes recorded the hashes Codex reported\n${JSON.stringify(s.record(), null, 2)}`)
+  assert.equal(recorded.codex, realpathSync.native(s.system), 'the record names the Codex the yes asked')
+  assert.ok(Object.keys(recorded.hooks).length > 0 && Object.values(recorded.hooks).every(one => /^sha256:[a-f0-9]{64}$/.test(one)), 'one hash per hook')
+  s.forget()
+  s.commands.clear()
+  return recorded
+}
+const asksCodex = (s, why) => {
+  const declined = s.ask('n\n')
+  assert.ok(declined.stdout.includes(`Ask Codex at ${realpathSync.native(s.system)}`), `${why}: the question names the Codex its yes asks\n${declined.stdout}`)
+  assert.deepEqual(s.started(), [], `${why}: no program started before the yes\n${declined.stderr}`)
+  assert.equal(s.ran(), '', declined.stdout)
+}
+
+// npm's Codex as setup finds it (#2212): outside Windows a PATH link to the package's bin/codex.js (the stand-in moved into
+// the package), on Windows the shim setupPrograms writes; beside it the platform package with the native program the launcher
+// runs, which here is never started.
+const npmCodex = s => {
+  const bin = dirname(s.system), system = process.platform === 'android' ? 'linux' : process.platform
+  const root = isWindows ? join(bin, 'node_modules', '@openai', 'codex') : join(bin, 'lib', 'node_modules', '@openai', 'codex')
+  const triple = { 'linux-x64': 'x86_64-unknown-linux-musl', 'linux-arm64': 'aarch64-unknown-linux-musl', 'darwin-x64': 'x86_64-apple-darwin', 'darwin-arm64': 'aarch64-apple-darwin', 'win32-x64': 'x86_64-pc-windows-msvc', 'win32-arm64': 'aarch64-pc-windows-msvc' }[`${system}-${process.arch}`]
+  const platform = join(dirname(root), `codex-${system}-${process.arch}`)
+  const launcher = join(root, 'bin', 'codex.js'), native = join(platform, 'vendor', triple, 'bin', isWindows ? 'codex.exe' : 'codex')
+  if (!isWindows) {
+    save(launcher, readFileSync(s.system, 'utf8'), 0o755)
+    save(join(root, 'package.json'), '{"name":"@openai/codex","version":"0.0.1"}')
+    save(join(platform, 'package.json'), `{"name":"@openai/codex","version":"0.0.1-${system}-${process.arch}"}`)
+    save(native, 'native stand-in, never started\n', 0o755)
+    rmSync(s.system)
+    symlinkSync(launcher, s.system)
+  }
+  const versions = version => {
+    writeFileSync(join(root, 'package.json'), `{"name":"@openai/codex","version":"${version}"}`)
+    writeFileSync(join(platform, 'package.json'), `{"name":"@openai/codex","version":"${version}-${system}-${process.arch}"}`)
+  }
+  return { root, platform, launcher, native, versions }
+}
+
+test('an unchanged install whose record matches asks for no approval and starts no codex', () => fixture((_, f) => {
+  const s = scene(f)
+  trustedOnce(s)
+  const again = s.ask('')
+  assert.equal(again.status, 0, again.stderr)
+  assert.doesNotMatch(again.stdout, /\[Y\/n\]|\[y\/N\]/, `nothing to ask\n${again.stdout}`)
+  assert.doesNotMatch(again.stdout, /--codex-trust|Ask Codex at/, `no trust step\n${again.stdout}`)
+  const preview = s.preview()
+  assert.equal(preview.status, 0, preview.stderr)
+  assert.doesNotMatch(preview.stdout, /--codex-trust/, `the preview has no trust step either\n${preview.stdout}`)
+  const update = s.update('')
+  assert.equal(update.status, 0, update.stderr)
+  assert.doesNotMatch(update.stdout, /\[y\/N\]|Ask Codex at/, `the update asks nothing\n${update.stdout}`)
+  assert.deepEqual(s.started(), [], 'no program started')
+  assert.deepEqual(s.commands.calls(), [], 'no stand-in program was called')
+  assert.equal(s.ran(), '', again.stdout)
+}))
+
+test('a changed hook, a changed Codex, a missing record or an unreadable config.toml is unknown, never trusted', () => fixture((_, f) => {
+  const s = scene(f)
+  trustedOnce(s)
+  const toml = readFileSync(s.toml, 'utf8'), record = readFileSync(join(s.data, 'install-codex.json'), 'utf8'), hooks = readFileSync(s.hooks, 'utf8')
+  writeFileSync(s.toml, toml.replace(/sha256:a{64}/, `sha256:${'b'.repeat(64)}`))
+  asksCodex(s, 'a trusted_hash that differs')
+  writeFileSync(s.toml, toml.replace(/^enabled = .*$/m, '').replace(/(trusted_hash = .*)/, '$1\nenabled = false'))
+  asksCodex(s, 'a hook turned off')
+  writeFileSync(s.toml, toml.replace(/(trusted_hash = .*)/, '$1\n"enabled" = false'))
+  asksCodex(s, 'a hook turned off with a quoted key')
+  rmSync(s.toml)
+  mkdirSync(s.toml)
+  asksCodex(s, 'a config.toml that cannot be read')
+  rmSync(s.toml, { recursive: true })
+  writeFileSync(s.toml, toml)
+  const owned = JSON.parse(record)
+  delete owned.codexTrust
+  writeFileSync(join(s.data, 'install-codex.json'), `${JSON.stringify(owned, null, 2)}\n`)
+  asksCodex(s, 'no record')
+  writeFileSync(join(s.data, 'install-codex.json'), `${JSON.stringify({ ...owned, codexTrust: 'invalid' }, null, 2)}\n`)
+  asksCodex(s, 'a record of another shape')
+  writeFileSync(join(s.data, 'install-codex.json'), record)
+  // Another tool's hook beside the board's: setup keeps it, and Codex hashes what it reads anew.
+  const other = JSON.parse(hooks)
+  other.hooks.SessionStart.push({ hooks: [{ type: 'command', command: 'echo another tool' }] })
+  writeFileSync(s.hooks, JSON.stringify(other, null, 2))
+  asksCodex(s, 'a changed hooks.json')
+  writeFileSync(s.hooks, hooks)
+  // Another Codex behind the same path: on Windows the package behind an unchanged npm shim, which is what the host starts.
+  const started = isWindows ? join(dirname(s.system), 'node_modules', '@openai', 'codex', 'bin', 'codex.js') : realpathSync.native(s.system)
+  const shim = isWindows ? readFileSync(s.system) : null
+  appendFileSync(started, '// changed\n')
+  if (shim) assert.deepEqual(readFileSync(s.system), shim, 'the shim itself is unchanged')
+  asksCodex(s, 'another Codex program at the recorded path')
+}))
+
+test('a record taken with one Codex home or one Codex does not speak for another (#2212 review)', () => fixture((_, f) => {
+  const s = scene(f)
+  trustedOnce(s)
+  // Another Codex named with --codex-bin: the copy of the system one, elsewhere.
+  const other = join(f.root, 'other bin')
+  cpSync(dirname(s.system), other, { recursive: true })
+  const named = join(other, basename(s.system))
+  const declined = s.ask('n\n', ['--codex-bin', named])
+  assert.ok(declined.stdout.includes(`Ask Codex at ${realpathSync.native(named)}`), `another named Codex is asked\n${declined.stdout}`)
+  assert.deepEqual(s.started(), [], declined.stderr)
+  // The Codex home copied, bytes and hashes alike, to a folder setup is pointed at.
+  const moved = join(f.root, 'moved codex')
+  cpSync(f.env.CODEX_HOME, moved, { recursive: true })
+  const again = s.ask('n\n', ['--codex-dir', moved])
+  assert.match(again.stdout, /Ask Codex at /, `a moved home reads as unknown\n${again.stdout}`)
+  assert.deepEqual(s.started(), [], again.stderr)
+}))
+
+test('a record for one Codex does not speak for the one setup falls back to (#2212 review round 2)', () => fixture((_, f) => {
+  const s = scene(f)
+  // The first yes named Codex A, outside PATH; the Codex on PATH is B.
+  const other = join(f.root, 'recorded bin')
+  cpSync(dirname(s.system), other, { recursive: true })
+  const named = join(other, basename(s.system))
+  const first = s.ask('y\n', ['--codex-bin', named])
+  assert.equal(first.status, 0, first.stderr)
+  assert.equal(s.record().codexTrust?.codex, realpathSync.native(named), 'the record names A')
+  s.forget()
+  const kept = s.ask('')
+  assert.doesNotMatch(kept.stdout, /Ask Codex at/, `A, unchanged, is the Codex setup uses, and the record holds for it\n${kept.stdout}`)
+  if (!isWindows) {
+    // A can no longer run, so setup uses B; A's size and time are as recorded, and say nothing of B.
+    chmodSync(named, 0o644)
+    asksCodex(s, 'the recorded Codex lost its execute bit')
+    chmodSync(named, 0o755)
+  }
+  rmSync(other, { recursive: true })
+  asksCodex(s, 'the recorded Codex is gone')
+}))
+
+test('an npm Codex is the native program it runs: another program or version under the same launcher is unknown (#2212 review round 2)', () => fixture((_, f) => {
+  const s = scene(f)
+  const npm = npmCodex(s)
+  // A whole-second time, so the limit below can give a replaced program the same one.
+  utimesSync(npm.native, 1_700_000_000, 1_700_000_000)
+  const recorded = trustedOnce(s)
+  assert.deepEqual(recorded.program?.npm && { root: recorded.program.npm.root, native: recorded.program.npm.native.path, version: recorded.program.npm.version }, { root: realpathSync.native(npm.root), native: realpathSync.native(npm.native), version: '0.0.1' }, 'the record holds the package and the native program its launcher runs')
+  const kept = s.ask('')
+  assert.equal(kept.status, 0, kept.stderr)
+  assert.doesNotMatch(kept.stdout, /\[Y\/n\]|\[y\/N\]|Ask Codex at|--codex-trust/, `the record holds: no trust step\n${kept.stdout}`)
+  assert.deepEqual(s.started(), [], 'no program started')
+  const again = () => {
+    const yes = s.ask('y\n')
+    assert.equal(yes.status, 0, yes.stderr)
+    assert.ok(s.record().codexTrust, `the yes recorded the trust again\n${yes.stdout}`)
+    s.forget()
+  }
+  // The platform package's native program replaced; the launcher's bytes and time as they were.
+  const launcher = readFileSync(npm.launcher), launcherTime = statSync(npm.launcher).mtimeMs
+  appendFileSync(npm.native, 'another build\n')
+  assert.deepEqual([readFileSync(npm.launcher), statSync(npm.launcher).mtimeMs], [launcher, launcherTime], 'the launcher is unchanged')
+  asksCodex(s, 'another native program under the same launcher')
+  again()
+  // The launcher is the same across versions: only the package's version changed.
+  writeFileSync(join(npm.root, 'package.json'), '{"name":"@openai/codex","version":"0.0.2"}')
+  asksCodex(s, 'another package version under the same launcher')
+  again()
+  // Upgraded in place, through the same PATH link or shim: both versions and the native program.
+  npm.versions('0.0.3')
+  writeFileSync(npm.native, 'native 0.0.3\n')
+  utimesSync(npm.native, 1_700_000_000, 1_700_000_000)
+  asksCodex(s, 'Codex upgraded in place')
+  again()
+  // A limit docs/CODEX.md names: the same version's native program replaced by hand with the same size and time is not seen.
+  writeFileSync(npm.native, 'NATIVE 0.0.3\n')
+  utimesSync(npm.native, 1_700_000_000, 1_700_000_000)
+  const limit = s.ask('')
+  assert.doesNotMatch(limit.stdout, /Ask Codex at/, `equal size and time read as the same program\n${limit.stdout}`)
+  // The platform package's package.json gone: unknown, and setup still completes, recording no trust it cannot tie to a program.
+  rmSync(join(npm.platform, 'package.json'))
+  asksCodex(s, 'a platform package that cannot be read')
+  const completed = s.ask('y\n')
+  assert.equal(completed.status, 0, completed.stderr)
+  assert.ok(s.started().length > 0, `this yes started Codex\n${completed.stdout}`)
+  assert.equal(s.record().codexTrust, undefined, 'no record for a Codex setup cannot tell')
+  s.forget()
+  // A bundled install, as bin/codex.js falls back to (Greptile on a40b6153): no platform package, the native program in the
+  // package's own vendor folder, which the package's version covers.
+  rmSync(npm.platform, { recursive: true })
+  const bundled = join(npm.root, relative(npm.platform, npm.native))
+  save(bundled, 'bundled native\n', 0o755)
+  again()
+  assert.equal(s.record().codexTrust.program?.npm?.native?.path, realpathSync.native(bundled), 'the record holds the bundled program')
+  assert.equal(s.record().codexTrust.program.npm.platformVersion, null)
+  const bundledKept = s.ask('')
+  assert.doesNotMatch(bundledKept.stdout, /Ask Codex at/, `an unchanged bundled install needs no question\n${bundledKept.stdout}`)
+  assert.deepEqual(s.started(), [], 'no program started')
+  appendFileSync(bundled, 'another build\n')
+  asksCodex(s, 'another bundled native program')
+}))
+
+test('an update whose plan rewrites hooks.json reads the trust as unknown, though the record holds (#2212 review round 2)', () => fixture((_, f) => {
+  const s = scene(f)
+  trustedOnce(s)
+  // An earlier release's own hook, as hooks.json and the install record hold it, and a record taken with that hooks.json.
+  const older = text => text.replace('\\"--hook-version\\" \\"1\\"', '\\"--hook-version\\" \\"0\\"')
+  const hooksText = older(readFileSync(s.hooks, 'utf8'))
+  assert.notEqual(hooksText, readFileSync(s.hooks, 'utf8'), 'the hook names its version')
+  writeFileSync(s.hooks, hooksText)
+  const owned = s.record()
+  owned.groups = JSON.parse(older(JSON.stringify(owned.groups)))
+  owned.codexTrust.hooksJson = createHash('sha256').update(hooksText).digest('hex')
+  writeFileSync(join(s.data, 'install-codex.json'), `${JSON.stringify(owned, null, 2)}\n`)
+  s.age(true)
+  const update = s.update('n\n')
+  // The commands it changes go to the details file the question names (#2146).
+  assert.match(readFileSync(join(s.data, 'update-details.txt'), 'utf8'), /the SessionStart hook runs another command/, `the update rewrites hooks.json\n${update.stdout}`)
+  assert.ok(update.stdout.includes(`Ask Codex at ${realpathSync.native(s.system)}`), `Codex has not seen the new definitions: unknown\n${update.stdout}`)
+  assert.deepEqual(s.started(), [], update.stderr)
+  // The update's plan, as the board's page reads it, says the same.
+  const json = s.update('', ['--json'])
+  assert.equal(JSON.parse(json.stdout).plans[0].update?.trust, 'unknown', json.stdout)
+}))
+
+test('a Codex upgraded in place while the yes asks it records no trust (#2212 review round 3)', () => fixture((_, f) => {
+  const s = scene(f)
+  // The stand-in rewrites its own program each time it starts while the marker is there, as an upgrade during the read would.
+  const script = isWindows ? join(dirname(s.system), 'node_modules', '@openai', 'codex', 'bin', 'codex.js') : s.system
+  const marker = join(f.root, 'upgrade-while-asked'), text = readFileSync(script, 'utf8'), at = text.startsWith('#!') ? text.indexOf('\n') + 1 : 0
+  const upgrade = `if (require('node:fs').existsSync(${JSON.stringify(marker)})) require('node:fs').appendFileSync(__filename, '// upgraded\\n')\n`
+  writeFileSync(script, `${text.slice(0, at)}${upgrade}${text.slice(at)}`, isWindows ? undefined : { mode: 0o755 })
+  writeFileSync(marker, '')
+  const during = s.ask('y\n')
+  assert.equal(during.status, 0, during.stderr)
+  assert.equal(s.isTrusted(), true, 'the yes asked Codex and approved the hooks')
+  assert.equal(s.record().codexTrust, undefined, `a Codex that changed during the read records nothing\n${during.stdout}`)
+  rmSync(marker)
+  const after = s.ask('y\n')
+  assert.equal(after.status, 0, after.stderr)
+  assert.ok(s.record().codexTrust, 'with no upgrade the yes records the trust')
+}))
+
+test('the record survives an update and is removed with the Codex install', () => fixture((_, f) => {
+  const s = scene(f)
+  const recorded = trustedOnce(s)
+  const aged = s.age(true)
+  const update = s.update('y\n')
+  assert.equal(update.status, 0, update.stderr)
+  // The update wrote its files: the board script an earlier release wrote is replaced, and the record holds the new bytes.
+  const written = readFileSync(s.script)
+  assert.notEqual(written.toString('utf8'), aged, `the update replaced the older board script\n${update.stdout}`)
+  const files = s.record().files, key = Object.keys(files).find(file => resolve(file) === resolve(s.script))
+  assert.equal(files[key], createHash('sha256').update(written).digest('hex'), 'the install record holds the new script\'s hash')
+  assert.deepEqual(s.record().codexTrust, recorded, 'the update kept the record')
+  assert.deepEqual(s.started(), [], `the record let the update start no Codex\n${update.stdout}`)
+  const removed = s.remove()
+  assert.equal(removed.status, 0, removed.stderr)
+  assert.equal(s.record(), null, 'the record went with the install')
+}))
+
+test('a second run with no --codex-bin asks the Codex the first yes used, not one on PATH', () => fixture((_, f) => {
+  const s = scene(f)
+  // A second Codex outside PATH, the copy of the system one, writing its starts to a file of its own.
+  const other = join(f.root, 'recorded bin')
+  cpSync(dirname(s.system), other, { recursive: true })
+  const named = join(other, basename(s.system))
+  const script = isWindows ? join(other, 'node_modules', '@openai', 'codex', 'bin', 'codex.js') : named
+  writeFileSync(script, readFileSync(script, 'utf8').replace('codex-starts.jsonl', 'recorded-starts.jsonl'), isWindows ? undefined : { mode: 0o755 })
+  const first = s.ask('y\n', ['--codex-bin', named])
+  assert.equal(first.status, 0, first.stderr)
+  assert.equal(s.record().codexTrust?.codex, realpathSync.native(named), 'the record names the Codex the person named')
+  // The trust can no longer be read from files, so the next run asks Codex: the one recorded.
+  writeFileSync(s.toml, '')
+  s.forget()
+  rmSync(join(f.root, 'recorded-starts.jsonl'), { force: true })
+  const declined = s.ask('n\n')
+  assert.ok(declined.stdout.includes(`Ask Codex at ${realpathSync.native(named)}`), `the question names the recorded Codex\n${declined.stdout}`)
+  assert.equal(existsSync(join(f.root, 'recorded-starts.jsonl')), false, 'the n started no Codex')
+  const accepted = s.ask('y\n')
+  assert.equal(accepted.status, 0, accepted.stderr)
+  assert.ok(existsSync(join(f.root, 'recorded-starts.jsonl')), 'the yes started the recorded Codex')
+  assert.deepEqual(s.started(), [], 'the Codex on PATH was never started')
+  // A recorded Codex that is gone is passed over for the one on PATH.
+  rmSync(other, { recursive: true })
+  writeFileSync(s.toml, '')
+  asksCodex(s, 'the recorded Codex is gone')
+}))
 
 test('without a matching receipt the question names the Codex it will ask, and asks it only after the yes', () => fixture((_, f) => {
   const s = scene(f)
@@ -323,6 +617,17 @@ const probe = (s, f, text, { cwd = s.project, env = {} } = {}) => {
   assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`)
   return JSON.parse(result.stdout)
 }
+
+test('a recorded Codex that is a Node entry needs no execute bit, and any other recorded file outside Windows does (#2212 review)', { skip: isWindows && 'Windows has no execute bit' }, () => fixture((_, f) => {
+  const s = scene(f)
+  const entry = join(f.root, 'opt', 'codex', 'entry.js'), bare = join(f.root, 'opt', 'codex', 'codex')
+  save(entry, '', 0o644)
+  save(bare, '', 0o644)
+  const find = recorded => url => `import { findProgram } from ${url('scripts/child-start.mjs')}
+console.log(JSON.stringify(findProgram('codex', { recorded: ${JSON.stringify(recorded)}, searches: [] }) ?? null))`
+  assert.equal(probe(s, f, find(entry)), realpathSync.native(entry), 'a readable Node entry is taken')
+  assert.equal(probe(s, f, find(bare)), null, 'a file that cannot run is passed over')
+}))
 
 test('a board started from a project never takes that project\'s codex', () => fixture((_, f) => {
   const s = scene(f)

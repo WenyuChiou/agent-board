@@ -11,6 +11,7 @@ import { isWorkDone } from './lifecycle-steps'
 import { recordStepWords } from './digest'
 import { ciWords, prWords } from './github'
 import { doingTask, fallbackTitle, isAnswered, questionToken, refusesList, waitsOnYou } from './mirror'
+import { MARK_GLYPH } from './palette'
 import type { Tone } from './palette'
 import { countSteps, currentStepIndex, doneKey, FUTURE_SKEW_MS, futureTimeKey, isHereProject, isMarksComplete, isMaybeClosed, isStopped, isTaskComplete, observedTime, parseProgress, RESUME, STALE_MS, validOptions } from './parse'
 import { cellsOf } from './progress-bar'
@@ -1840,7 +1841,7 @@ export const statusLine = (view: View, s: Strings = ZH_TW): string | undefined =
   const current = view.current
   const urgent = view.overview.due
   const parts = [
-    view.overview.waiting > 0 ? `● ${s.statusWaiting(view.overview.waiting)}` : '',
+    view.overview.waiting > 0 ? `${MARK_GLYPH.needs} ${s.statusWaiting(view.overview.waiting)}` : '',
     urgent > 0 ? s.statusDue(urgent) : '',
     (view.overview.queued ?? 0) > 0 ? s.boardQueuedCount(view.overview.queued ?? 0) : '',
     current === null || current.state === 'done' ? '' : currentPart(current),

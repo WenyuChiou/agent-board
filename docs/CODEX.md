@@ -118,12 +118,15 @@ session; another session's file is never opened), at a session's start and at ea
 file is read in pieces of 4 KiB until the one that holds the first line break, so up to 4 KiB
 after the break is read into memory; only the bytes before the break are decoded, and of that
 record they keep four short fields (`originator`, `source`, `thread_source`,
-`parent_thread_id`) and nothing else. Those fields say whether a person started the session:
+`parent_thread_id`, which for a helper may also be the one inside `source`) and nothing else.
+Those fields say whether a person started the session:
 a `codex exec` run, a helper thread, a subagent, a non-user `thread_source`, a
 `parent_thread_id`, or a `codex_exec` / `codex_sdk` / `codex_mcp` originator proves a run.
-It keeps its local session record but writes no block, row, run count or question
-([FORMAT.md](FORMAT.md#runs-an-agent-started)). A weak hint, such as no history path,
-keeps the earlier marked-block behavior; a later strong signal replaces it.
+A run that names its parent keeps its local session record but writes no block, row, run count or question.
+A run that names none writes its block marked `origin=run`, which the board counts on the
+"Background runs" line and draws as no row (#2272; [FORMAT.md](FORMAT.md#runs-an-agent-started)).
+A weak hint, such as no history path, keeps the earlier marked-block behavior; a later strong
+signal replaces it. Tidy archives a run's block at once only when its history names a parent.
 
 A first explicit report without a hook record and the board script's tidy can also find
 the session's own history under `CODEX_HOME/sessions/YYYY/MM/DD/` (or `--codex-dir`,
@@ -212,6 +215,24 @@ and uses `hooks/list` plus `config/batchWrite` to merge only their `hooks.state`
 hashes into the user config. It preserves unrelated settings, disabled state and comments,
 then reads trust back. It starts no model thread, reads no transcript and never uses the
 invocation-wide hook-trust bypass. A changed definition needs a new preview and consent.
+
+After an apply that Codex confirmed, `install-codex.json` keeps `codexTrust`: the Codex asked and what that
+program is, the path and a hash of `hooks.json`, and the hash Codex reported for each hook. What the program is
+comes from files only: for npm's `@openai/codex`, on every system, the launcher, the package's real folder and
+version, the platform package's version and the native program that launcher runs (its real path, size and
+modification time); for any other Codex, its real path, size and modification time. A later setup compares the
+record with the Codex it would use now (`--codex-bin`, else the recorded one while it can still run, else the one
+on PATH) and with the `trusted_hash` entries in `config.toml`, by reading files only. When the program and the
+hashes all match and the plan leaves `hooks.json` as it is, setup leaves out the trust step and starts no program;
+anything missing, unreadable or different counts as unknown, and the question says its yes asks Codex. A moved
+Codex home, another Codex, an upgrade or a new native program reads as unknown; a record from before this shape
+reads as unknown once. The record survives an update and is removed with the Codex install.
+
+The record has two limits. A native program replaced by hand inside the same package version, with the same size
+and modification time, reads as the same program, as does one replaced by hand behind an unchanged wrapper (such
+as pnpm's shell shim). And the Codex that runs the hooks may not be the one setup
+reads: the desktop app, an IDE's copy or another shell's PATH can use another Codex, with trust of its own. To see
+what Codex itself trusts, run the doctor (`--codex-doctor`, under Inspect, repair and remove), which asks Codex.
 
 This was tested against Codex 0.163.0-alpha.10.2 in an isolated child-process home, without
 changing the real CODEX_HOME or credentials. The native test is opt-in via
