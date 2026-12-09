@@ -7277,6 +7277,7 @@ export const LINES = [
 "  \"pgSearchEmpty\",",
 "  \"pgSearchNotesFailed\",",
 "  \"pgNotesLoading\",",
+"  \"pgShelfLoading\",",
 "  \"groupWaitOthersCount\",",
 "  \"groupMore\"",
 "];",
