@@ -108,7 +108,8 @@ const startBoard = async (initialProgress, now = NOW) => {
         'x-board-token': token,
         ...(body === undefined ? {} : { 'content-type': 'application/json' }),
       }
-      const req = request({ host: '127.0.0.1', port, method, path: target, headers: sent, agent: false }, res => {
+      const requestPath = method === 'GET' && target === '/api/board' ? '/api/board?shelves=all' : target
+      const req = request({ host: '127.0.0.1', port, method, path: requestPath, headers: sent, agent: false }, res => {
         let data = ''
         res.setEncoding('utf8')
         res.on('data', chunk => { data += chunk })

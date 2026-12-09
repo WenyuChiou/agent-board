@@ -340,7 +340,7 @@ test('at 1440x900 sending a message from the detail rail clears its draft across
     const md = FIXTURE_MD()
     writeProgress(progress, md)
     await page.setViewportSize({ width: 1440, height: 900 })
-    await page.route('**/api/board', async route => {
+    const allowSend = async route => {
       let response
       try { response = await route.fetch({ maxRetries: 0 }) } catch (error) {
         if (/disposed|closed|aborted/i.test(String(error?.message ?? error))) return
@@ -348,11 +348,13 @@ test('at 1440x900 sending a message from the detail rail clears its draft across
       }
       if (response.status() === 304) { await route.fulfill({ response }).catch(() => undefined); return }
       const body = await response.json()
-      for (const row of [...(body.model?.stopped ?? []), ...(body.model?.idle ?? []), ...(body.model?.groups ?? []).flatMap(group => group.rows)]) {
+      for (const row of [...(body.items ?? []), ...(body.model?.stopped ?? []), ...(body.model?.idle ?? []), ...(body.model?.groups ?? []).flatMap(group => group.rows)]) {
         if (row.title === 'Verify stopped draft persistence') row.send = 'send'
       }
       await route.fulfill({ response, json: body }).catch(() => undefined)
-    })
+    }
+    await page.route('**/api/board', allowSend)
+    await page.route('**/api/item?shelf=stopped', allowSend)
     const sends = []
     await page.route('**/api/act', async route => {
       const payload = route.request().postDataJSON()

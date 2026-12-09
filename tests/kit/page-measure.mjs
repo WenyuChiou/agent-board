@@ -226,7 +226,10 @@ export const readInBrowser = async (url, { executable = browserPath(), limitMs =
       await send('Emulation.setDeviceMetricsOverride', { width: view.width, height: 800, deviceScaleFactor: 1, mobile: false })
       if (view.press && !(await evaluate(`(() => { const node = document.querySelector(${JSON.stringify(view.press)}); node?.click(); return !!node })()`))) throw new Error(`The page has no ${view.press} to press`)
       await pause(pollMs)
-      seen[view.name] = await evaluate(view.read)
+      seen[view.name] = await waitFor(`${view.name} view after shelf loading clears`, async () => {
+        const value = await evaluate(view.read)
+        return value === null ? undefined : value
+      })
       if (seen[view.name] === undefined) throw new Error(`The headless browser gave no read of the ${view.name} view`)
     }
     return { ...read, look, ...(views.length ? { views: seen } : {}) }

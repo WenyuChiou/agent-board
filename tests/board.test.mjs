@@ -1971,7 +1971,8 @@ setTimeout(() => process.stdout.write('Redis it is; wiring it up now.\\n'), 1000
       const sent = { host: `127.0.0.1:${port}`, 'x-board-token': token, ...(body === undefined ? {} : { 'content-type': 'application/json' }), ...headers }
       // A connection of its own for each call: a test that blocks on spawnSync past the server's
       // 5 s keep-alive would otherwise reuse a socket the server already closed (ECONNRESET).
-      const requestPath = method === 'GET' && target === '/api/board' ? '/api/board?shelves=all' : target
+      const requestPath = method === 'GET' && /^\/api\/board(?:\?|$)/.test(target) && !/[?&]shelves=/.test(target)
+        ? `${target}${target.includes('?') ? '&' : '?'}shelves=all` : target
       const req = request({ host: '127.0.0.1', port, method, path: requestPath, headers: sent, agent: false }, res => {
         let data = ''
         res.setEncoding('utf8')
@@ -9818,7 +9819,8 @@ test('a page whose process runs and whose port takes the connection but says not
 const fetchAt = (host, port, method, target, headers = {}, body) =>
   new Promise((done, fail) => {
     const sent = { host: `${host}:${port}`, ...(body === undefined ? {} : { 'content-type': 'application/json' }), ...headers }
-    const req = request({ host, port, method, path: target, headers: sent }, res => {
+    const requestPath = method === 'GET' && target === '/api/board' ? '/api/board?shelves=all' : target
+    const req = request({ host, port, method, path: requestPath, headers: sent }, res => {
       let data = ''
       res.setEncoding('utf8')
       res.on('data', chunk => (data += chunk))
