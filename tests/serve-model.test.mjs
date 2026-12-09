@@ -241,10 +241,13 @@ const shelfPage = async (server, model) => {
     const result = await server.get(request.path)
     return { ok: result.status === 200, json: async () => result.json() }
   }
-  const state = { hold: false, release: null }
+  const state = { hold: false, release: null, fail: null }
   const page = await pageDom(html, model, request => {
     if (!state.hold || !request.path.includes('shelf=')) return answer(request)
-    const held = new Promise(done => { state.release = async () => done(await answer(request)) })
+    const held = new Promise((done, refuse) => {
+      state.release = async () => done(await answer(request))
+      state.fail = () => refuse(new Error('synthetic lost response'))
+    })
     held.isHeld = true
     return held
   })
@@ -431,5 +434,129 @@ test('an open shelf whose only row changed stays on the board while its new row 
     await state.release()
     await page.flush()
     assert.ok(page.visible().includes('Synthetic renamed title'), 'the new row shows once it loads')
+  } finally { await world.close() }
+})
+
+// A row that waits for its shelf's load has no data of its own yet. Its shelf stays where the person already saw it and
+// comes back nowhere else: not under a filter that hid it, not under a search that only an old copy matched (#2291).
+const shelfBoard = node => {
+  for (let one = node; one; one = one.parentNode) if (String(one.className).split(' ').includes('gone') || one.inert === true) return false
+  return true
+}
+const twoAgents = (stamp, codexState, codexTitle, codexStep) => `## Synthetic project
+<!-- auto session=aa001111 agent=codex state=${codexState} updated=${stamp} -->
+### ${codexTitle}
+- [ ] ${codexStep}
+<!-- /auto session=aa001111 -->
+<!-- auto session=cc003333 agent=claude state=working updated=${stamp} -->
+### Synthetic working title
+- [ ] Work-marker
+<!-- /auto session=cc003333 -->
+`
+const isHidden = node => !node || !shelfBoard(node)
+const agentChip = (page, id) => page.buttons(page.node('chips')).find(node => node.getAttribute('data-agent') === id)
+
+test('a loading row does not bring back a folded shelf that a filter hid (#2291)', async () => {
+  const world = makeWorld()
+  try {
+    const stamp = new Date(world.now - 5 * 60_000).toISOString()
+    writeFileSync(world.path, twoAgents(stamp, 'done', 'Synthetic done title', 'Done-marker'))
+    const server = await serve.start(world)
+    const first = (await server.get('/api/board', { first: true })).json().model
+    const { page, state, toggle } = await shelfPage(server, first)
+    openBoardView(page, 'all')
+    toggle('done')?.click()
+    await page.flush()
+    assert.ok(page.visible().includes('Synthetic done title'), 'the open Done shelf shows its row')
+    agentChip(page, 'claude').click()
+    assert.ok(isHidden(toggle('done')), 'under the Claude filter Done hides')
+    writeFileSync(world.path, twoAgents(stamp, 'done', 'Synthetic renamed title', 'Done-marker'))
+    const next = (await server.get('/api/board', { first: true })).json().model
+    assert.notEqual(next.shelves.done, first.shelves.done, 'the done rows changed')
+    state.hold = true
+    await page.redraw(next)
+    assert.ok(isHidden(toggle('done')), 'its loading row does not bring it back')
+    if (state.release) await state.release()
+    await page.flush()
+    assert.ok(isHidden(toggle('done')), 'nor does its loaded row, which the filter leaves out')
+  } finally { await world.close() }
+})
+
+test('a moved row does not reveal a folded shelf under a search its old text matched (#2291)', async () => {
+  const world = makeWorld()
+  try {
+    const stamp = new Date(world.now - 5 * 60_000).toISOString()
+    writeFileSync(world.path, twoAgents(stamp, 'ended', 'Synthetic moving title', 'Stop-marker'))
+    const server = await serve.start(world)
+    const first = (await server.get('/api/board', { first: true })).json().model
+    const { page, state, toggle } = await shelfPage(server, first)
+    openBoardView(page, 'all')
+    toggle('stopped').click()
+    toggle('done')?.click()
+    await page.flush()
+    const input = page.node('side-search')
+    input.value = 'Stop-marker'
+    input.events.input()
+    await page.flush()
+    assert.ok(shelfBoard(toggle('stopped')), 'the search finds the stopped row')
+    assert.ok(isHidden(toggle('done')), 'Done has nothing that matches')
+    writeFileSync(world.path, twoAgents(stamp, 'done', 'Synthetic moving title', 'Other-marker'))
+    const next = (await server.get('/api/board', { first: true })).json().model
+    assert.notEqual(next.shelves.done, first.shelves.done, 'the row moved to Done')
+    state.hold = true
+    await page.redraw(next)
+    assert.ok(isHidden(toggle('done')), 'the moved row, still loading, does not reveal Done')
+    if (state.release) await state.release()
+    await page.flush()
+    assert.ok(isHidden(toggle('done')), 'and its new text does not match the search')
+  } finally { await world.close() }
+})
+
+test('a folded shelf shown under a filter stays while its only row reloads, and says nothing is missing (#2291)', async () => {
+  const world = makeWorld()
+  try {
+    const stamp = new Date(world.now - 5 * 60_000).toISOString()
+    writeFileSync(world.path, twoAgents(stamp, 'ended', 'Synthetic stopped title', 'Stop-marker'))
+    const server = await serve.start(world)
+    const first = (await server.get('/api/board', { first: true })).json().model
+    const { page, state, toggle } = await shelfPage(server, first)
+    openBoardView(page, 'all')
+    agentChip(page, 'codex').click()
+    toggle('stopped').click()
+    await page.flush()
+    assert.ok(page.visible().includes('Synthetic stopped title'), 'the open shelf shows the Codex row')
+    writeFileSync(world.path, twoAgents(stamp, 'ended', 'Synthetic renamed title', 'Stop-marker'))
+    const next = (await server.get('/api/board', { first: true })).json().model
+    state.hold = true
+    await page.redraw(next)
+    assert.ok(shelfBoard(toggle('stopped')), 'the shelf stays under the filter it was seen under')
+    assert.equal(toggle('stopped').getAttribute('aria-expanded'), 'true', 'and stays open')
+    assert.ok(!page.visible().includes('Synthetic stopped title'), 'its old row is not drawn')
+    assert.ok(!page.visible().includes('has no other work'), 'nothing says the agent has no work while its row loads')
+    await state.release()
+    await page.flush()
+    assert.ok(page.visible().includes('Synthetic renamed title'), 'the new row shows once it loads')
+  } finally { await world.close() }
+})
+
+test('an open shelf whose only row is loading shows its retry press when the load fails (#2291)', async () => {
+  const world = makeWorld()
+  try {
+    const stamp = new Date(world.now - 5 * 60_000).toISOString()
+    writeFileSync(world.path, twoAgents(stamp, 'ended', 'Synthetic stopped title', 'Stop-marker'))
+    const server = await serve.start(world)
+    const first = (await server.get('/api/board', { first: true })).json().model
+    const { page, state, toggle } = await shelfPage(server, first)
+    openBoardView(page, 'all')
+    toggle('stopped').click()
+    await page.flush()
+    writeFileSync(world.path, twoAgents(stamp, 'ended', 'Synthetic renamed title', 'Stop-marker'))
+    const next = (await server.get('/api/board', { first: true })).json().model
+    state.hold = true
+    await page.redraw(next)
+    state.fail()
+    await page.flush()
+    const retry = page.buttons(page.node('board')).find(node => String(node.textContent).includes(EN.pressFailed))
+    assert.ok(retry && shelfBoard(retry), 'the failed load leaves a retry press on the board')
   } finally { await world.close() }
 })
