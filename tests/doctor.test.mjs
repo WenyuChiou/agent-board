@@ -1058,6 +1058,27 @@ test('plain doctor reads a failed receiver mailbox call as a message that may no
   assert.match(line, /agent-board doctor --json/)
 })
 
+test('plain doctor reads a timed-out wait, hold or hand-over hook as a message that may not have arrived, apart from a timed-out report of the same agent (#2392)', async () => {
+  const at = minutesAgo(20)
+  const log = [
+    `${at} antigravity StopWait REPORTER_TIMEOUT`, `${at} antigravity REPORTER_TIMEOUT`,
+    `${at} grok StopHold REPORTER_FAILED`, `${at} codex Deliver REPORTER_TIMEOUT`,
+    // A code with a kind of its own keeps it whatever run wrote it.
+    `${at} cursor StopWait REPORTER_UPGRADE_REQUIRED`,
+  ].join('\n')
+  const { text } = await plainDoctor({ 'hook-errors.log': `${log}\n` }, async () => ({ installed: true }))
+  noInternals(text)
+  const line = text.split('\n').find(one => one.startsWith('Hook errors'))
+  assert.ok(line, text)
+  assert.match(line, /Antigravity may not have received a message once, last 20 minutes ago/)
+  assert.match(line, /Antigravity could not report to the board once, last 20 minutes ago/)
+  assert.match(line, /Grok Build may not have received a message once, last 20 minutes ago/)
+  assert.match(line, /Codex may not have received a message once, last 20 minutes ago/)
+  assert.doesNotMatch(line, /(?:Grok Build|Codex) could not report/)
+  assert.match(line, /send again any message the board shows as not delivered: agent-board/)
+  assert.match(text, /agent-board setup --agent cursor/)
+})
+
 // The codes a hook can write to hook-errors.log have a place in doctor's table, so a new code cannot fall to the wrong step
 // unseen. The scan sees a code written as a literal directly after a log call's opening, every code prefix a writer
 // builds at run time, and a quoted name the reader would take. A code the reader does not take is not seen when it
