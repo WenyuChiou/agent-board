@@ -179,17 +179,56 @@ export const settledDraw = () => {
   }
 }
 
+// A headless browser that never started or never gave a connection: no debugging port, no page, or a refused connection.
+// A page that connected and then never drew is not one.
+export class BrowserStartError extends Error {
+  constructor(message, options) { super(message, options); this.name = 'BrowserStartError' }
+}
+
+// Starts the measuring browser once and lets it exit, so its own program files are read from disk before any timed
+// read. A person's browser has started before; a fresh runner's first start of it took 1.6 s where later ones took 0.5 s.
+// The board's own launch stays cold. Best effort: it never throws, and a browser that outlives `limitMs` is closed with
+// its whole process tree, like a measuring read's. Resolves whether the browser ran and exited on its own.
+export const warmBrowser = async ({ executable = browserPath(), limitMs = 60_000 } = {}) => {
+  if (!executable) return false
+  const profile = mkdtempSync(join(tmpdir(), 'agent-board-kit-browser-'))
+  let isClean = false
+  try {
+    const args = ['--headless=new', `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-gpu', '--dump-dom', 'about:blank']
+    if (process.platform === 'linux') args.unshift('--no-sandbox')
+    const child = spawn(executable, args, { stdio: 'ignore', env: browserEnv(profile), detached: process.platform !== 'win32', windowsHide: true })
+    const exited = new Promise(done => { child.once('exit', done); child.once('error', done) })
+    const waited = new AbortController()
+    await Promise.race([exited, pause(limitMs, undefined, { signal: waited.signal }).catch(() => {})])
+    waited.abort()
+    isClean = child.exitCode === 0
+    await closeBrowser(child, exited)
+  } catch {
+    isClean = false
+  } finally {
+    try { rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }) } catch {}
+  }
+  return isClean
+}
+
+// The cold-open total of a `readInBrowser` read made with `since`: from that moment (before the launch) to the browser's
+// start, and from its start through the first drawn frame.
+export const coldOpenMs = ({ beforeLaunchMs = 0, startMs, firstDrawnMs }) => beforeLaunchMs + startMs + firstDrawnMs
+
 // Opens `url` in a headless Chromium with a profile of its own, waits until the drawn page stops changing, reads it and
-// closes the browser. With a `width`, the page is that many CSS px wide and its look is read too. Each of `views`
-// (`{name, width, press?, read}`) then resizes that page, presses an element if asked and evaluates its `read`.
-export const readInBrowser = async (url, { executable = browserPath(), limitMs = 90_000, pollMs = 400, width, views = [] } = {}) => {
+// closes the browser. With a `width`, the page is that many CSS px wide and its look is read too.
+// With `since` (a process.hrtime.bigint() from before the launch) the read also gives `beforeLaunchMs`; `startMs` is the
+// browser's own start, and a browser that never started or connected throws a BrowserStartError.
+// Each of `views` (`{name, width, press?, read}`) then resizes that page, presses an element if asked and evaluates its `read`.
+export const readInBrowser = async (url, { executable = browserPath(), limitMs = 90_000, pollMs = 400, width, views = [], since } = {}) => {
   if (!executable) throw new Error('No Chromium browser found: set AGENT_BOARD_KIT_BROWSER to one')
   const profile = mkdtempSync(join(tmpdir(), 'agent-board-kit-browser-'))
   const args = ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-gpu', '--window-size=1280,800', '--lang=en-US', 'about:blank']
   if (process.platform === 'linux') args.unshift('--no-sandbox')
   // A process group of its own off Windows, so that closing can end every process of it.
+  const spawnedAt = process.hrtime.bigint()
   const child = spawn(executable, args, { stdio: 'ignore', env: browserEnv(profile), detached: process.platform !== 'win32' })
-  let socket, send
+  let socket, send, isConnected = false
   const exited = new Promise(done => { child.once('exit', done); child.once('error', done) })
   const until = Date.now() + limitMs
   const waitFor = async (what, probe) => {
@@ -208,15 +247,19 @@ export const readInBrowser = async (url, { executable = browserPath(), limitMs =
     socket = new WebSocket(target.webSocketDebuggerUrl)
     await new Promise((done, failed) => { socket.onopen = done; socket.onerror = () => failed(new Error('The headless browser refused the connection')) })
     send = devtools(socket, exited)
+    isConnected = true
     if (width) await send('Emulation.setDeviceMetricsOverride', { width, height: 800, deviceScaleFactor: 1, mobile: false })
     const navigated = performance.now()
+    // From `since` to the browser's spawn, and from its spawn to the navigation: the first draw is timed from the navigation.
+    const startMs = Number(process.hrtime.bigint() - spawnedAt) / 1e6
+    const beforeLaunchMs = since === undefined ? 0 : Number(spawnedAt - since) / 1e6
     await send('Page.navigate', { url })
     const settle = settledDraw()
-    const read = await waitFor('drawn page', async () => {
+    const read = { ...await waitFor('drawn page', async () => {
       await pause(pollMs)
       const value = (await send('Runtime.evaluate', { expression: READ_PAGE, returnByValue: true })).result?.result?.value
       return value ? settle(value, Math.round(performance.now() - navigated)) : undefined
-    })
+    }), startMs, beforeLaunchMs }
     if (!width) return read
     const evaluate = async expression => (await send('Runtime.evaluate', { expression, returnByValue: true })).result?.result?.value
     const look = await evaluate(READ_LOOK)
@@ -233,6 +276,9 @@ export const readInBrowser = async (url, { executable = browserPath(), limitMs =
       if (seen[view.name] === undefined) throw new Error(`The headless browser gave no read of the ${view.name} view`)
     }
     return { ...read, look, ...(views.length ? { views: seen } : {}) }
+  } catch (error) {
+    if (isConnected || error instanceof BrowserStartError) throw error
+    throw new BrowserStartError(error.message, { cause: error })
   } finally {
     await closeBrowser(child, exited, send)
     socket?.close()
