@@ -44,7 +44,7 @@ import { reusableQuestionObservation } from './question-observation'
 import { recentInboxFiles } from './inbox-files'
 import { watchedReads } from './watched-reads'
 import { dropServerMemoryEnv, serverMemoryArgs, serverMemoryEnv } from './server-runtime'
-import { defaultMessagesDirectory, isOwnFolder, MESSAGE_FOLDER_ENV, migratePrivateRuntimeFile, privateRuntimeFolder, privateRuntimeFolderAsync, readPrivateRuntimeFile, readPrivateRuntimeFileAsync, RUNTIME_FOLDER_ENV, isAccessRefused, RuntimeFolderDeniedError, RuntimeFolderError, RuntimeFolderTimeoutError, runtimeFolderHandoff, unprotectedRuntimeFolder, writePrivateRuntimeFile } from './runtime-folder'
+import { defaultMessagesDirectory, isOwnFolder, MESSAGE_FOLDER_ENV, migratePrivateRuntimeFile, privateRuntimeFolder, privateRuntimeFolderAsync, readPrivateRuntimeFile, readPrivateRuntimeFileAsync, RUNTIME_FOLDER_ENV, isAccessRefused, isGone, RuntimeFolderDeniedError, RuntimeFolderError, RuntimeFolderTimeoutError, runtimeFolderHandoff, unprotectedRuntimeFolder, writePrivateRuntimeFile } from './runtime-folder'
 import { isTimeout, privateFolder, privateFolderHandoff } from './private-folder'
 import { dockArguments, dockCommand, frontWindowScript, launchInOrder, probeOf, windowsStartScript, windowPath, windowPlaceOf } from '../hooks/board-dock'
 import type { LaunchResult, Rect } from '../hooks/board-dock'
@@ -108,7 +108,7 @@ const BOOL_FLAGS = new Set([
   '--help', '-h', '--hermes-trust', '--hook-recovery-parent', '--hooks-approved', '--html', '--json', '--mcp',
   '--no-color', '--no-open', '--plain', '--plan-event', '--print', '--quiet-board',
   '--read-trust', '--recover-hooks', '--remove', '--report', '--serve', '--serve-child', '--status',
-  '--stop', '--stopped', '--tidy', '--unsent', '--update', '--version', '-v', '--watch',
+  '--stop', '--stop-removed-page', '--stopped', '--tidy', '--unsent', '--update', '--version', '-v', '--watch',
 ])
 const VALUE_FLAGS = new Set([
   '--agent', '--codex-bin', '--codex-dir', '--cwd', '--data-dir', '--deepseek-dir', '--event',
@@ -2473,14 +2473,14 @@ const built = (): string => {
 
 type Running = { pid: number; port: number; url: string; path: string; built: string }
 
-const parseRunning = (text: string, forPath = path): Running | null => {
+const parseRunning = (text: string): Running | null => {
   try {
     const found = JSON.parse(text) as Partial<Running> | null
     if (found === null || typeof found !== 'object') return null
     // A private file can still have been renamed from another board's old shared folder.
     // Its token authorizes requests only after it is bound to the requested progress file.
     return typeof found.pid === 'number' && typeof found.port === 'number' && typeof found.url === 'string' && /^http:\/\/127\.0\.0\.1:\d+\/\?t=[\w-]+$/.test(found.url)
-      && typeof found.path === 'string' && board(found.path) === board(forPath)
+      && typeof found.path === 'string' && board(found.path) === board(path)
       ? { pid: found.pid, port: found.port, url: found.url, path: found.path, built: String(found.built ?? '') }
       : null
   } catch { return null }
@@ -2957,7 +2957,7 @@ const replacementMove = (running: Running): boolean => !hasFlag('--port') || par
 // a reply is on its way (and then stops by itself once idle). Its file goes only when it agreed,
 // and while it still names that page: another `--serve` may have started a new one since.
 const letGo = async (running: Running, file: string, isMoved = false): Promise<boolean> => {
-  const isClosed = await fetch(`http://127.0.0.1:${running.port}/api/close`, { method: 'POST', headers: { 'x-board-token': tokenOf(running.url), 'content-type': 'application/json' }, body: isMoved ? '{"moved":true}' : '{}', signal: AbortSignal.timeout(1500) }).then(
+  const isClosed = await fetch(`http://127.0.0.1:${running.port}/api/close`, { method: 'POST', headers: { 'x-board-token': tokenOf(running.url), 'content-type': 'application/json' }, body: isMoved ? '{"moved":true}' : '{}', redirect: 'error', signal: AbortSignal.timeout(1500) }).then(
     res => res.ok,
     () => false,
   )
@@ -3597,35 +3597,39 @@ const openPageSurface = async (): Promise<void> => {
   if (hasFlag('--lan') && opened.server !== null && !(opened.kind === 'refused' && opened.isBusy)) await showLan(opened.server.url)
 }
 
-// An ended process that no parent has reaped yet (a container whose first process reaps nothing) still takes signal 0, so
-// on Linux its state in /proc says whether it has ended (as scripts/setup-stop.mjs reads it).
-const hasEnded = (pid: number): boolean => {
-  if (!isRunning(pid)) return true
-  // The name in brackets may hold ") Z" itself: the state is the field after the last ")".
-  try { const stat = readFileSync(`/proc/${pid}/stat`, 'utf8'); return /^[ZX]$/.test(stat.slice(stat.lastIndexOf(')') + 2)[0] ?? '') } catch { return false }
-}
-
-// The page that serves `progress`, asked to close as `agent-board stop` asks and as scripts/setup-stop.mjs asks for
-// setup --remove (#2146). It only reads: no folder is made or checked, so a remove never waits on the account checks a page
-// start runs, and a record someone else wrote can at most send `{}` to a port on this computer, never through a redirect.
-// A page that says no (409 while it sends a reply) keeps running, as every page did before this; one that agrees removes
-// its own record as it ends. Nothing here can turn the finished remove into a failure.
-const stopPageOf = async (progress: string): Promise<void> => {
+// `--stop-removed-page`: the page of the board a connector remove just took away, asked to close as `agent-board stop`
+// asks (#2146). A child of the remove runs it after the remove has replied: on Windows its read of the address record checks
+// the account and the access list, which can take longer than the plugin gives the remove. It only reads: no folder is made,
+// and a record that is not one plain file of this account's, bound to this progress file and at most 16 KiB, is left alone.
+// The token goes only to 127.0.0.1 at the record's port, never through a redirect. A page that says no (409 while it sends a
+// reply) keeps running, as every page did before this.
+const stopRemovedPage = async (): Promise<void> => {
   try {
-    const file = join(runtimeAddressFolder(), addressFileName(board(progress)))
+    const file = join(runtimeAddressFolder(), addressFileName(board(path)))
     const found = lstatSync(file)
-    if (!found.isFile() || found.isSymbolicLink() || process.getuid !== undefined && found.uid !== process.getuid()) return
-    const running = parseRunning(readFileSync(file, 'utf8'), progress)
-    if (running === null || hasEnded(running.pid)) return
-    const answer = await fetch(`http://127.0.0.1:${running.port}/api/close`, { method: 'POST', headers: { 'x-board-token': tokenOf(running.url), 'content-type': 'application/json' }, body: '{}', redirect: 'error', signal: AbortSignal.timeout(1500) })
-    if (answer.status !== 200) return
-    for (const until = Date.now() + 3000; Date.now() < until && !hasEnded(running.pid);) await new Promise(done => setTimeout(done, 100))
+    if (!found.isFile() || found.isSymbolicLink() || found.nlink !== 1 || found.size > 16_384) return
+    const running = readRunning(file)
+    if (running !== null && isRunning(running.pid)) await letGo(running, file)
   } catch {}
 }
 
-// Gone only when nothing is there: a folder that can no longer be read says nothing about the file in it.
-const isGone = (file: string): boolean => {
-  try { lstatSync(file); return false } catch (error) { return (error as NodeJS.ErrnoException | null)?.code === 'ENOENT' }
+// The remove hands the stop to a child of its own, so the stop's checks never hold the remove's reply past the plugin's
+// limit (#2146). The child gets this script on its input: the board script is gone, and the plugin's staged copy goes when
+// this worker ends. A child that cannot start, or that did not take the script in time, stops nothing, as before.
+const handOffStop = async (code: string, progress: string): Promise<void> => {
+  try {
+    const child = startHelper(process.execPath, ['--input-type=module', '-', '--progress-file', progress, '--stop-removed-page'], { cwd: dirname(progress), detached: true, stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true })
+    child.on('error', () => undefined)
+    const input = child.stdin
+    if (input !== null) {
+      input.on('error', () => undefined)
+      await new Promise<void>(done => {
+        const timer = setTimeout(() => { input.destroy(); done() }, 3000)
+        input.end(code, () => { clearTimeout(timer); done() })
+      })
+    }
+    child.unref()
+  } catch {}
 }
 
 const stopBoard = async (): Promise<void> => {
@@ -4406,7 +4410,8 @@ const run = async (): Promise<void> => {
   const request = flag('--legacy-connect-request')
   if (request !== undefined) {
     const trusted = (globalThis as { AGENT_BOARD_WORKER_SOURCE?: string }).AGENT_BOARD_WORKER_SOURCE
-    const bundle = (trusted ?? readFileSync(process.argv[1]!, 'utf8')).replace(/^globalThis\.AGENT_BOARD = [^\n]*\n/, '')
+    const source = trusted ?? readFileSync(process.argv[1]!, 'utf8')
+    const bundle = source.replace(/^globalThis\.AGENT_BOARD = [^\n]*\n/, '')
     // /progress connect is the person's own command: it may read Codex's hooks, as the board's server may.
     permitStarts()
     const asked = JSON.parse(request) as { mode?: unknown; progress?: unknown } | null
@@ -4415,8 +4420,12 @@ const run = async (): Promise<void> => {
     const hadBoard = boardFile !== '' && existsSync(boardFile)
     const done = await legacyConnect(asked, bundle)
     // A remove that took the board script stops the page it served, as setup --remove does (#2146).
-    if (hadBoard && progressFile !== undefined && isGone(boardFile)) await stopPageOf(progressFile)
+    if (hadBoard && progressFile !== undefined && isGone(boardFile)) await handOffStop(source, progressFile)
     process.stdout.write(`${JSON.stringify(done)}\n`)
+    return
+  }
+  if (hasFlag('--stop-removed-page')) {
+    await stopRemovedPage()
     return
   }
   if (await runCodexLocal(args, path, s)) return
