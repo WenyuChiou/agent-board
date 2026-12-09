@@ -55,6 +55,9 @@ export const killed = async child => {
   await new Promise(done => child.exitCode !== null || child.signalCode !== null ? done() : child.once('exit', done))
 }
 
+// The built board script, read once for the test file: each fixture writes the same text into its own home (#2402).
+const boardScript = bundleFromDir(new URL('../..', import.meta.url))
+
 export const fixture = async fn => {
   const home = mkdtempSync(join(tmpdir(), 'grok-hold-'))
   const servers = [], children = new Set()
@@ -62,7 +65,7 @@ export const fixture = async fn => {
     const root = join(home, '.agent-board')
     const script = join(root, 'agent-board.mjs')
     mkdirSync(root, { recursive: true })
-    writeFileSync(script, bundleFromDir(new URL('../..', import.meta.url)))
+    writeFileSync(script, boardScript)
     const progress = join(root, 'progress.md')
     writeFileSync(progress, '')
     const env = {
