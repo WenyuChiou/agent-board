@@ -210,8 +210,9 @@ test('codex-cli-ended: a thread archived or deleted after its connection registe
     return { status: response.status, body: await response.json() }
   }
   const registered = async () => (await call('/api/messages/targets', {})).body.connections
+  // The ended thread's row sits on a folded shelf, whose rows the first answer leaves out since #2291: read the whole board.
   const rowOf = async () => {
-    const { model } = (await call('/api/board')).body
+    const { model } = (await call('/api/board?shelves=all')).body
     return [...model.stopped, ...model.idle, ...model.groups.flatMap(one => one.rows)].find(one => one.title === `Task ${THREAD.slice(0, 4)}`)
   }
   try {
