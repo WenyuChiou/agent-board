@@ -1390,23 +1390,17 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
       const isLockedRename = process.platform === 'win32' && failure?.code === 'EPERM' && failure.syscall === 'rename' && typeof failure.dest === 'string' && resolve(failure.dest) === progress && isWritable()
       return failure?.code === 'EBUSY' || failure?.code === 'EAGAIN' || isLockedRename || error instanceof Error && error.message === 'LOCK_BUSY'
     }
-    const withdrawRunBlock = (owner: string): void => {
-      const before = readBytes(progress)
-      if (before === null) return
-      const next = Buffer.from(dropCodexBlock(before.toString('latin1'), owner), 'latin1')
-      if (!next.equals(before)) atomic(progress, next, checkDeadline)
-    }
-    // Other writers (the Claude plugin, the page) do not take this lock: read the file again just
-    // before the replace and after it, and mark the fresh bytes when it moved, so their write survives.
-    // The mark is idempotent, and checkDeadline bounds the retries.
-    const markRunBlock = (owner: string): void => {
+    // Other writers (the Claude plugin, the page, the remote reporter's merge) do not take this lock: read
+    // the file again just before the replace and after it, and change the fresh bytes when it moved, so
+    // their write survives. Marking and withdrawing are idempotent, and checkDeadline bounds the retries.
+    const rewriteRunBlock = (change: (text: string) => string): void => {
       const changed = new Error('PROGRESS_CHANGED')
       let hasRaced = false
       for (;;) {
         checkDeadline()
         const before = readBytes(progress)
         if (before === null) return
-        const next = Buffer.from(markCodexRunBlock(before.toString('latin1'), owner), 'latin1')
+        const next = Buffer.from(change(before.toString('latin1')), 'latin1')
         if (next.equals(before)) return
         // Test-only seam: lands one line from another writer between this read and the replace.
         const racing = process.env.AGENT_BOARD_TEST_PROGRESS_RACE
@@ -1426,6 +1420,8 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
         if ((readBytes(progress) ?? Buffer.alloc(0)).equals(next)) return
       }
     }
+    const withdrawRunBlock = (owner: string): void => rewriteRunBlock(text => dropCodexBlock(text, owner))
+    const markRunBlock = (owner: string): void => rewriteRunBlock(text => markCodexRunBlock(text, owner))
     let isFirstSessionEvent = false
     let reportCut = 0
     let reportDropped = 0

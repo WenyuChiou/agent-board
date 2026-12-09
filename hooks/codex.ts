@@ -628,6 +628,13 @@ export const dropCodexBlock = (text: string, owner: string): string => {
   // raw span so mixed line endings and every other writer's bytes stay intact.
   const last = span.isClosed ? span.end : span.start
   const offset = (index: number): number => lines.slice(0, index).reduce((total, line) => total + line.length + 1, 0)
+  // A block's own title sits right under its marker. A second `###` that a person wrote inside the block
+  // reads as a hand-kept task (docs/FORMAT.md, Body), so it and every line after it up to the close stay;
+  // only the run's marker, title, notes and steps and the close go.
+  const kept = span.isClosed
+    ? parseProgress(text).flatMap(project => project.tasks).map(task => task.line).filter(line => line > span.start + 1 && line < span.end).sort((a, b) => a - b)[0]
+    : undefined
+  if (kept !== undefined) return text.slice(0, offset(span.start)) + text.slice(offset(kept), offset(span.end)) + text.slice(offset(span.end + 1))
   // putCodexBlock opens a section of its own for a new block: when this block is all that section
   // holds, its heading and the blank line before it go too, so nothing of the withdrawn run is left.
   let first = span.start
