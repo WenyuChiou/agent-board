@@ -3597,22 +3597,18 @@ const openPageSurface = async (): Promise<void> => {
   if (hasFlag('--lan') && opened.server !== null && !(opened.kind === 'refused' && opened.isBusy)) await showLan(opened.server.url)
 }
 
-// The page that serves `progress`, stopped (#2146): true once none runs. Its folder is never made here.
-const stopPageOf = async (progress: string): Promise<boolean> => {
-  if (!existsSync(runtimeAddressFolder())) return true
+// The page that serves `progress`, asked to close as `agent-board stop` asks (#2146). Its folder is never made here. A
+// page that says no (409 while it sends a reply) keeps running, as every page did before this.
+const stopPageOf = async (progress: string): Promise<void> => {
+  if (!existsSync(runtimeAddressFolder())) return
   const name = addressFileName(board(progress))
   const file = join(runFolder(name), name)
   const running = readRunning(file, progress)
-  if (running === null || !isRunning(running.pid)) return true
-  if (!await letGo(running, file)) return false
-  // The page answers before it closes: it counts as stopped once its process has ended.
+  if (running === null || !isRunning(running.pid) || !await letGo(running, file)) return
+  // The page answers before it closes: its record goes once its process has ended.
   for (const until = Date.now() + 3000; Date.now() < until; await new Promise(done => setTimeout(done, 100))) {
-    if (!isRunning(running.pid)) {
-      unlinkIf(file, () => readRunning(file, progress)?.pid === running.pid)
-      return true
-    }
+    if (!isRunning(running.pid)) return unlinkIf(file, () => readRunning(file, progress)?.pid === running.pid)
   }
-  return false
 }
 
 const stopBoard = async (): Promise<void> => {
@@ -4396,16 +4392,13 @@ const run = async (): Promise<void> => {
     const bundle = (trusted ?? readFileSync(process.argv[1]!, 'utf8')).replace(/^globalThis\.AGENT_BOARD = [^\n]*\n/, '')
     // /progress connect is the person's own command: it may read Codex's hooks, as the board's server may.
     permitStarts()
-    const asked = JSON.parse(request) as { mode?: unknown; progress?: unknown; lang?: unknown } | null
+    const asked = JSON.parse(request) as { mode?: unknown; progress?: unknown } | null
     const progressFile = asked?.mode === 'remove' && typeof asked.progress === 'string' && isAbsolute(asked.progress) ? asked.progress : undefined
     const boardFile = progressFile === undefined ? '' : join(dirname(progressFile), 'agent-board.mjs')
     const hadBoard = boardFile !== '' && existsSync(boardFile)
     const done = await legacyConnect(asked, bundle)
     // A remove that took the board script stops the page it served, as setup --remove does (#2146).
-    if (hadBoard && progressFile !== undefined && !existsSync(boardFile) && !await stopPageOf(progressFile) && done.result !== null) {
-      const line = STRINGS[langOf(asked?.lang) ?? 'en'].serveNotStopped
-      done.result = { ...done.result, text: `${done.result.text}\n${line}`, lines: [...done.result.lines, line] }
-    }
+    if (hadBoard && progressFile !== undefined && !existsSync(boardFile)) await stopPageOf(progressFile)
     process.stdout.write(`${JSON.stringify(done)}\n`)
     return
   }
