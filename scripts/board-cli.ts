@@ -44,7 +44,7 @@ import { reusableQuestionObservation } from './question-observation'
 import { recentInboxFiles } from './inbox-files'
 import { watchedReads } from './watched-reads'
 import { dropServerMemoryEnv, serverMemoryArgs, serverMemoryEnv } from './server-runtime'
-import { defaultMessagesDirectory, isOwnFolder, MESSAGE_FOLDER_ENV, migratePrivateRuntimeFile, privateRuntimeFolder, privateRuntimeFolderAsync, readPrivateRuntimeFile, readPrivateRuntimeFileAsync, RUNTIME_FOLDER_ENV, isAccessRefused, RuntimeFolderDeniedError, RuntimeFolderError, RuntimeFolderTimeoutError, runtimeFolderHandoff, unprotectedRuntimeFolder, writePrivateRuntimeFile } from './runtime-folder'
+import { defaultMessagesDirectory, isOwnFolder, MESSAGE_FOLDER_ENV, migratePrivateRuntimeFile, privateRuntimeFolder, privateRuntimeFolderAsync, readPrivateRuntimeFile, readPrivateRuntimeFileAsync, RUNTIME_FOLDER_ENV, isAccessRefused, isGone, RuntimeFolderDeniedError, RuntimeFolderError, RuntimeFolderTimeoutError, runtimeFolderHandoff, unprotectedRuntimeFolder, writePrivateRuntimeFile } from './runtime-folder'
 import { isTimeout, privateFolder, privateFolderHandoff } from './private-folder'
 import { dockArguments, dockCommand, frontWindowScript, launchInOrder, probeOf, windowsStartScript, windowPath, windowPlaceOf } from '../hooks/board-dock'
 import type { LaunchResult, Rect } from '../hooks/board-dock'
@@ -108,7 +108,7 @@ const BOOL_FLAGS = new Set([
   '--help', '-h', '--hermes-trust', '--hook-recovery-parent', '--hooks-approved', '--html', '--json', '--mcp',
   '--no-color', '--no-open', '--plain', '--plan-event', '--print', '--quiet-board',
   '--read-trust', '--recover-hooks', '--remove', '--report', '--serve', '--serve-child', '--status',
-  '--stop', '--stopped', '--tidy', '--unsent', '--update', '--version', '-v', '--watch',
+  '--stop', '--stop-removed-page', '--stopped', '--tidy', '--unsent', '--update', '--version', '-v', '--watch',
 ])
 const VALUE_FLAGS = new Set([
   '--agent', '--codex-bin', '--codex-dir', '--cwd', '--data-dir', '--deepseek-dir', '--event',
@@ -3567,6 +3567,46 @@ const openPageSurface = async (): Promise<void> => {
   if (hasFlag('--lan') && opened.server !== null && !(opened.kind === 'refused' && opened.isBusy)) await showLan(opened.server.url)
 }
 
+// `--stop-removed-page`: the page of the board a connector remove just took away, asked to close as `agent-board stop`
+// asks (#2146). A child of the remove runs it after the remove has replied: on Windows its read of the address record checks
+// the account and the access list, which can take longer than the plugin gives the remove. It only reads: no folder is made,
+// and a record that is not one plain file of this account's, bound to this progress file and at most 16 KiB, is left alone.
+// The token goes only to 127.0.0.1 at the record's port, never through a redirect: the close is letGo's, without following
+// one, since the board that wrote the record is gone. A page that agrees has its record removed here too if it left it, as
+// letGo does; one that says no (409 while it sends a reply) keeps running, as every page did before this.
+const stopRemovedPage = async (): Promise<void> => {
+  try {
+    const file = join(runtimeAddressFolder(), addressFileName(board(path)))
+    const found = lstatSync(file)
+    if (!found.isFile() || found.isSymbolicLink() || found.nlink !== 1 || found.size > 16_384) return
+    const running = readRunning(file)
+    if (running === null || !isRunning(running.pid)) return
+    const answer = await fetch(`http://127.0.0.1:${running.port}/api/close`, { method: 'POST', headers: { 'x-board-token': tokenOf(running.url), 'content-type': 'application/json' }, body: '{}', redirect: 'error', signal: AbortSignal.timeout(1500) })
+    if (answer.ok) unlinkIf(file, () => readRunning(file)?.pid === running.pid)
+  } catch {}
+}
+
+// The remove hands the stop to a child of its own, so the stop's checks never hold the remove's reply past the plugin's
+// limit (#2146). The child gets this script on its input: the board script is gone, and the plugin's staged copy goes when
+// this worker ends. A child that cannot start, or that did not take the script in time, stops nothing, as before. The child
+// runs in the temp folder, not beside progress.md: on Windows a process holds its working folder, and the person may
+// delete the project folder right after the remove.
+const handOffStop = async (code: string, progress: string): Promise<void> => {
+  try {
+    const child = startHelper(process.execPath, ['--input-type=module', '-', '--progress-file', progress, '--stop-removed-page'], { cwd: tmpdir(), detached: true, stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true })
+    child.on('error', () => undefined)
+    const input = child.stdin
+    if (input !== null) {
+      input.on('error', () => undefined)
+      await new Promise<void>(done => {
+        const timer = setTimeout(() => { input.destroy(); done() }, 3000)
+        input.end(code, () => { clearTimeout(timer); done() })
+      })
+    }
+    child.unref()
+  } catch {}
+}
+
 const stopBoard = async (): Promise<void> => {
   const found = await runningPage(false, false, undefined, true)
   if (found === null) {
@@ -4345,10 +4385,23 @@ const run = async (): Promise<void> => {
   const request = flag('--legacy-connect-request')
   if (request !== undefined) {
     const trusted = (globalThis as { AGENT_BOARD_WORKER_SOURCE?: string }).AGENT_BOARD_WORKER_SOURCE
-    const bundle = (trusted ?? readFileSync(process.argv[1]!, 'utf8')).replace(/^globalThis\.AGENT_BOARD = [^\n]*\n/, '')
+    const source = trusted ?? readFileSync(process.argv[1]!, 'utf8')
+    const bundle = source.replace(/^globalThis\.AGENT_BOARD = [^\n]*\n/, '')
     // /progress connect is the person's own command: it may read Codex's hooks, as the board's server may.
     permitStarts()
-    process.stdout.write(`${JSON.stringify(await legacyConnect(JSON.parse(request), bundle))}\n`)
+    const asked = JSON.parse(request) as { mode?: unknown; progress?: unknown } | null
+    const progressFile = asked?.mode === 'remove' && typeof asked.progress === 'string' && isAbsolute(asked.progress) ? asked.progress : undefined
+    const boardFile = progressFile === undefined ? '' : join(dirname(progressFile), 'agent-board.mjs')
+    const hadBoard = boardFile !== '' && existsSync(boardFile)
+    const done = await legacyConnect(asked, bundle)
+    // A remove that took the board script stops the page it served, as setup --remove does (#2146). The child looks for the
+    // page's address record itself, so no read of the address folder can hold this reply.
+    if (hadBoard && progressFile !== undefined && isGone(boardFile)) await handOffStop(source, progressFile)
+    process.stdout.write(`${JSON.stringify(done)}\n`)
+    return
+  }
+  if (hasFlag('--stop-removed-page')) {
+    await stopRemovedPage()
     return
   }
   if (await runCodexLocal(args, path, s)) return
