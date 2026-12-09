@@ -385,7 +385,7 @@ export const archiveRefusal = ({ refusals, integrity, isOpsHeld, hold, counted }
 
 // The most the page server's heap, after a full collection, may rise for each request it serves once the
 // archive is done. The tail of a 30-minute run serves about 1,400 requests (the Windows run 48228287992
-// answered 1,400 polls after its archive), so 1 KB for each is 1.4 MB over the tail.
+// answered about 1,400 polls after its archive), so 1 KB for each is about 1.4 MB over the tail.
 export const LEVEL_LIMIT = 1024
 
 // Least squares through the lines `used`: the slope of `bytes` against the count in `along` (messages sent,
@@ -409,7 +409,7 @@ const lineThrough = (used, along) => {
 // few. That gap is the known slowness (`hold`) only while the file-operation check fails and is held.
 // `before` and `after` are the highest resident memory up to the end of the archive and after it. They
 // are told but not judged: resident memory also counts what the collector has yet to free and moves in
-// steps of tens of MB, and the highest line after the archive stood 4 to 27 MB above the one before it in
+// steps of tens of MB, and the highest line after the archive stood up to 27 MB above the one before it in
 // the soak runs of 2026-11-30 to 12-09, which a limit on that rise could not tell from a server that
 // keeps growing. `points` are the lines from `settleSeconds` on, { requests, bytes }: `bytes` is the heap
 // after a full collection and `requests` is how many the server had served when the line was written. A

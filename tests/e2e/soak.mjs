@@ -447,7 +447,7 @@ const soak = async ({ minutes, out }) => {
         firstSize: answered[0]?.size, lastSize: answered.at(-1)?.size,
       }
       report.memory = {
-        serve: samples.serve.map(one => ({ seconds: Math.round(one.t / 1000), bytes: one.rss })),
+        serve: samples.serve.map(one => ({ seconds: Math.round(one.t / 1000), bytes: one.rss, requests: one.requests, heapAfterGcKb: Number.isFinite(one.heapAfterGc) ? Math.round(one.heapAfterGc / 1024) : undefined })),
         watch: samples.watch.map(one => ({ seconds: Math.round(one.t / 1000), bytes: one.rss })),
       }
       report.terminalBoard = { frames: watch.frames, framesAfterArchive: state.watchFramesAtArchive === undefined ? undefined : watch.frames - state.watchFramesAtArchive, alive: watch.child.exitCode === null && watch.child.signalCode === null }
@@ -838,8 +838,7 @@ const soak = async ({ minutes, out }) => {
     }
 
     // Nothing is added once the archive is done, so from SETTLE_MS after it what the server still holds after
-    // a full collection should not keep rising. Resident memory (before, after) rises once after the
-    // archive and holds, and is only told (levelOutcome).
+    // a full collection should not keep rising. Resident memory (before, after) is only told (levelOutcome).
     const settled = state.archiveEndAt === undefined ? [] : serveSamples.filter(one => one.t >= state.archiveEndAt + SETTLE_MS)
     const before = state.archiveEndAt === undefined ? undefined : peakRss(serveSamples, 0, state.archiveEndAt)
     const after = settled.length === 0 ? undefined : Math.max(...settled.map(one => one.rss))
