@@ -62,7 +62,8 @@ export const pageFixture = async (file = '', inbox = {}, state) => {
       } catch (error) { reject(error) }
     })
     const address = new URL(url)
-    const response = await fetch(new URL('/api/board', address), { headers: { 'x-board-token': address.searchParams.get('t') } })
+    // The readers here compare complete snapshots, so they ask for every shelf's rows, as the first answer leaves folded ones out (#2291).
+    const response = await fetch(new URL('/api/board?shelves=all', address), { headers: { 'x-board-token': address.searchParams.get('t') } })
     assert.equal(response.status, 200)
     return (await response.json()).model
   }

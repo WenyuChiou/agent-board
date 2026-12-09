@@ -21,9 +21,12 @@ import type { RowState } from '../hooks/messaging'
 
 // The same receiver serves a Codex terminal session whose window has closed (#2037; owner, 2026-11-29): once the daemon no
 // longer lists its thread, nothing else can reach it, so its next turn runs the same way, on its own surface (`Codex CLI
-// resume`). There a refused writer has no limit while the session has not ended: the claim goes back as a plain `unsent`,
-// which starts no clock, and is tried again `retryMs` later. While the daemon lists the thread, or cannot say (no
-// connection, no listing yet, a listing older than two of its ticks), the daemon receiver has it (`isDaemonsThread`).
+// resume`). There a refused writer has no limit: the claim goes back as a plain `unsent`, which starts no clock, and is tried
+// again `retryMs` later. While the daemon lists the thread, or cannot say (no connection, no listing yet, a listing older than
+// two of its ticks), the daemon receiver has it (`isDaemonsThread`). The daemon's unload also runs the session's SessionEnd, so
+// such a row mostly reads ended: `sessions` (scripts/codex-sessions.ts) lists the ended rows that may be resumed, and on this
+// surface it is read again before each attach and right before a run, so a conversation archived, deleted, removed or ended
+// another way meanwhile gets nothing.
 // The receiver's record is hooks/receivers/codex-app.ts (the board's route table and the messaging matrix read it there).
 // The name the desktop app gives itself in the first record of a conversation's history file (`originator`).
 export const CODEX_APP_ORIGINATOR = 'Codex Desktop'
@@ -47,13 +50,18 @@ const writerLine = (id: string): RegExp => new RegExp(`^(?:(?:Error: )?(?:thread
 // when it was read, and that output's last line is that sentence for this conversation, whole. Anything else (a reply, an
 // ACK, a timeout, any other error or wording, an output too long to read whole or read while a program the run started still
 // held it) may have reached the model and is never read as unsent.
-export const isWriterHeld = (result: ProcessResult, id: string): boolean => {
+const isRefusedWith = (result: ProcessResult, id: string, line: RegExp): boolean => {
   // The last line as Codex printed it: blank lines after it are skipped, and nothing is trimmed from it.
   const last = result.stderr.split(/\r?\n/).filter(line => line.trim() !== '').at(-1) ?? ''
   return result.started && !result.timedOut && result.exitCode !== null && result.exitCode !== 0 && result.hasStdout === false && result.isStderrCut === false
     && result.isOutputOpen === false
-    && result.stdout.trim() === '' && THREAD.test(id) && writerLine(id).test(last)
+    && result.stdout.trim() === '' && THREAD.test(id) && line.test(last)
 }
+export const isWriterHeld = (result: ProcessResult, id: string): boolean => isRefusedWith(result, id, writerLine(id))
+// Codex's own words for an archived conversation, as 0.172.0 printed them (#2037): `exec resume` ended on this line with exit
+// code 1 and nothing on stdout. Read exactly as the writer refusal is: nothing was sent, and asking again would be refused too.
+const archivedLine = (id: string): RegExp => new RegExp(`^Error: thread/resume: thread/resume failed: session ${id} is archived\\. Run \`codex unarchive ${id}\` to unarchive it first\\. \\(code -32600\\)$`)
+export const isArchivedRefusal = (result: ProcessResult, id: string): boolean => isRefusedWith(result, id, archivedLine(id))
 
 // The board's address and token live only in this process, and the app's own name is not passed on: the resumed turn is the
 // board's, not the app's. Everything else, the person's Codex home included, is what their own Codex reads. One mark is
@@ -89,9 +97,10 @@ export const startCodexAppReceiver = ({
   boardUrl: string
   // The desktop app's surface, or a closed Codex terminal window's (#2037).
   surface?: typeof SURFACE_IDS.codexApp | typeof SURFACE_IDS.codexCli
-  // The Codex desktop app conversations the board lists and has not read as ended, each with its own folder.
+  // The Codex desktop app conversations the board lists and has not read as ended, each with its own folder; on the CLI
+  // surface, the terminal sessions that may be resumed, ended ones included.
   sessions: () => readonly CodexAppSession[]
-  // The board's reading of a conversation now; only `idle` takes a message.
+  // The board's reading of a conversation now; only `idle` takes a message, and on the CLI surface `ended` too.
   stateOf: (id: string) => RowState | undefined
   // A conversation the daemon receiver is attached to: that one has it, and two connections would contest the card.
   isTaken?: (id: string) => boolean
@@ -114,15 +123,30 @@ export const startCodexAppReceiver = ({
   const board = client ?? boardClient(boardUrl)
   const attached = new Map<string, Attached>()
   const attaching = new Set<string>()
+  // The attaches still waiting for the board's answer: a board that stops waits for them too, so each says its goodbye (#2037).
+  const pendingAttaches = new Set<Promise<void>>()
+  // The goodbyes of connections this receiver let go of, until each has settled: a board that stops waits for them too (#2037).
+  const leaving = new Set<Promise<unknown>>()
   // Conversations with a run in flight, and when one Codex refused may be tried again.
   const running = new Set<string>()
   const heldUntil = new Map<string, number>()
+  // Conversations Codex said are archived, and when they are looked at again: let go until `sessions` has left them out, they
+  // run again, or the wait is over. One still archived is not in `sessions` by then; one unarchived meanwhile has its route back.
+  const archived = new Map<string, number>()
+  const isCli = surface === SURFACE_IDS.codexCli
   // Connections this receiver let go of (a lost connection, the list, a stopped board) while a delivery's receipt was still on
   // its way: they count for their conversation until it is sent, so a new connection takes nothing meanwhile.
   const draining = new Map<string, Attached[]>()
   let listed = new Map<string, string>(), isClosed = false, isTicking = false
 
-  const isWanted = (id: string): boolean => !isClosed && listed.has(id) && !isTaken(id)
+  const isWanted = (id: string): boolean => !isClosed && listed.has(id) && !archived.has(id) && !isTaken(id)
+  const canTurn = (id: string): boolean => { const state = stateOf(id); return state === 'idle' || isCli && state === 'ended' }
+  const read = (): Map<string, string> => new Map(sessions().filter(one => THREAD.test(one.id) && typeof one.dir === 'string' && one.dir !== '').map(one => [one.id, one.dir]))
+  // Looked up at this moment, not at the last tick (#2037): a list that cannot be read takes nothing.
+  const isStillListed = (id: string): boolean => {
+    if (!isCli) return true
+    try { return read().has(id) } catch (error) { onError(error); return false }
+  }
   // A conversation with a run in flight keeps its connection until the run's receipt is in, whatever the list says meanwhile:
   // closing it would leave the board a claim it lost the connection of (`uncertain`) for a turn that may well have run. The
   // board client counts a delivery as sending until its receipt has been sent, which is after the run is over.
@@ -149,12 +173,12 @@ export const startCodexAppReceiver = ({
       agent: 'codex', session: id, scope: 'session', turn: 'session', surface, unclaimed: true, marksStart: true, pollMs, onError,
       verify: async () => isKept(id),
       // One reply at a time: none while a run lasts, or while the last one's receipt is still on its way.
-      canReceive: async () => !running.has(id) && !isSending(id) && now() >= (heldUntil.get(id) ?? 0) && stateOf(id) === 'idle' && isWanted(id),
+      canReceive: async () => !running.has(id) && !isSending(id) && now() >= (heldUntil.get(id) ?? 0) && canTurn(id) && isWanted(id),
       deliver: async (message: { id: string; nonce?: string; prompt?: string }, _accept: () => Promise<unknown>, begin: () => void, unsent: () => Promise<unknown>, starting: () => Promise<unknown>, held: () => Promise<unknown>) => {
         const dir = listed.get(id)
         // Never mid-turn (limit 3): a conversation the board no longer reads as idle, or one this receiver is running, gets
         // nothing, and the claim goes back to the queue with its text.
-        if (running.has(id) || stateOf(id) !== 'idle' || dir === undefined || !isWanted(id)) return giveBack(unsent)
+        if (running.has(id) || !canTurn(id) || dir === undefined || !isWanted(id)) return giveBack(unsent)
         const args = ['exec', 'resume', '--skip-git-repo-check', id, '-']
         // Default permission mode only (limit 2): the arguments are constants and the conversation's id, never a flag.
         if (disallowedPermissionFlag(args) !== null) throw new Error('PERMISSION_MODE_DISALLOWED')
@@ -166,7 +190,7 @@ export const startCodexAppReceiver = ({
           // Right before Codex is asked for anything: from then on a lost connection leaves the claim in doubt (#1507).
           try { await starting() } catch (error) { onError(error); return await giveBack(unsent) }
           // A turn that began while the board took that receipt, or a conversation it let go of meanwhile, gets nothing.
-          if (stateOf(id) !== 'idle' || !isWanted(id)) return await giveBack(unsent)
+          if (!isStillListed(id) || !canTurn(id) || !isWanted(id)) return await giveBack(unsent)
           const result = await run(programFor(executable, args), { cwd: dir, stdin: prompt, maxWaitMs, env: childEnvironment(env, codexHome) })
           // Nothing ran: the claim is refused with the reason, and nothing reached Codex.
           if (!result.started) throw new Error(result.spawnErrorCode === 'ENOENT' ? 'COMMAND_MISSING' : 'SPAWN_FAILED')
@@ -177,6 +201,8 @@ export const startCodexAppReceiver = ({
             heldUntil.set(id, now() + retryMs)
             return await giveBack(surface === SURFACE_IDS.codexApp ? held : unsent)
           }
+          // An archived conversation: nothing was sent, and the message is left to the board's rule for one nobody holds.
+          if (isCli && isArchivedRefusal(result, id)) { archived.set(id, now() + retryMs); return await giveBack(unsent) }
           // From here the turn may have reached the model: any failure is uncertain, and nothing runs it again.
           begin()
           if (result.timedOut) throw new Error('EXIT_TIMEOUT')
@@ -189,6 +215,13 @@ export const startCodexAppReceiver = ({
         }
       },
     })
+    // The board stopped while it answered: the registration may have taken over a queued answer, so this connection says
+    // goodbye now, as kill() has every attached one say it, and the next board keeps that answer queued (#2037).
+    if (isClosed) {
+      letGo(id, one)
+      await one.close().catch(onError)
+      return
+    }
     attached.set(id, one)
   }
 
@@ -197,15 +230,21 @@ export const startCodexAppReceiver = ({
     isTicking = true
     try {
       try {
-        listed = new Map(sessions().filter(one => THREAD.test(one.id) && typeof one.dir === 'string' && one.dir !== '').map(one => [one.id, one.dir]))
+        listed = read()
       } catch (error) { onError(error); return }
       for (const [id, one] of [...attached]) {
         if (one.isClosed() || !isKept(id)) {
+          const isGoing = one.isClosed()
           attached.delete(id)
           letGo(id, one)
-          if (!one.isClosed()) await one.close().catch(onError)
+          // One the board client closed itself is still saying goodbye: close() returns that goodbye, and sends no second one.
+          const goodbye = one.close().catch(onError)
+          leaving.add(goodbye)
+          void goodbye.then(() => leaving.delete(goodbye))
+          if (!isGoing) await goodbye
         }
       }
+      for (const [id, until] of [...archived]) if (!listed.has(id) || stateOf(id) === 'working' || now() >= until) archived.delete(id)
       for (const id of [...heldUntil.keys()]) if (!listed.has(id)) heldUntil.delete(id)
       for (const [id, left] of [...draining]) {
         const still = left.filter(one => one.isSending?.() === true)
@@ -213,9 +252,11 @@ export const startCodexAppReceiver = ({
         else draining.delete(id)
       }
       for (const id of listed.keys()) {
-        if (attached.has(id) || attaching.has(id) || !isWanted(id)) continue
+        if (attached.has(id) || attaching.has(id) || !isWanted(id) || !isStillListed(id)) continue
         attaching.add(id)
-        try { await attach(id) } catch (error) { if ((error as Error)?.message !== 'HOST_NOT_CONNECTED') onError(error) } finally { attaching.delete(id) }
+        const job = attach(id)
+        pendingAttaches.add(job)
+        try { await job } catch (error) { if ((error as Error)?.message !== 'HOST_NOT_CONNECTED') onError(error) } finally { attaching.delete(id); pendingAttaches.delete(job) }
       }
     } finally { isTicking = false }
   }
@@ -229,18 +270,28 @@ export const startCodexAppReceiver = ({
     // Whether it holds a conversation: attached, attaching, running a turn or still sending a receipt. The daemon receiver
     // attaches none of these (#2037), so two connections never contest one card.
     holds: (id: string): boolean => attached.has(id) || attaching.has(id) || running.has(id) || isSending(id),
+    // Whether it is running a turn of a conversation now, or still sending that turn's receipt.
+    isRunning: (id: string): boolean => running.has(id) || isSending(id),
     // How many background turns it is running now, or still sending the receipt of: the board does not stop for being
     // idle while one does.
     sending: () => new Set([...running, ...[...attached.keys(), ...draining.keys()].filter(isSending)]).size,
-    kill: () => {
-      if (isClosed) return
+    // Resolves once every connection has said goodbye to the board, so a board that stops can save that before its store
+    // closes: a queued message then keeps its text for the next board (#2037).
+    kill: (): Promise<void> => {
+      if (isClosed) return Promise.resolve()
       isClosed = true
       clearInterval(timer)
+      const goodbyes: Promise<unknown>[] = []
       for (const [id, one] of attached) {
         letGo(id, one)
-        void one.close().catch(onError)
+        goodbyes.push(one.close().catch(onError))
       }
       attached.clear()
+      // An attach still waiting closes its connection itself once the board answers (attach above); its error is the tick's.
+      for (const job of pendingAttaches) goodbyes.push(job.catch(() => undefined))
+      // A connection already let go of whose goodbye has not settled yet (#2037).
+      for (const goodbye of leaving) goodbyes.push(goodbye)
+      return Promise.all(goodbyes).then(() => undefined)
     },
   }
 }

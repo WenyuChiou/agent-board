@@ -5,6 +5,16 @@ import { hostname } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { sha256 } from '../hooks/sha256.ts'
 
+// Gone only when nothing is there: a folder that can no longer be read says nothing about the file in it (#2146).
+export const isGone = (file: string): boolean => {
+  try {
+    lstatSync(file)
+    return false
+  } catch (error) {
+    return (error as NodeJS.ErrnoException | null)?.code === 'ENOENT'
+  }
+}
+
 // A folder only this account can use: on a shared one, another account could take the file's
 // name first and keep every page from starting.
 export const isOwnFolder = (dir: string): boolean => {

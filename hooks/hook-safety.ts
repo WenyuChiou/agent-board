@@ -6,10 +6,14 @@ export const HOOK_VERSION = 1
 // The board's own background turn of a Codex desktop app conversation (#557): the board sets this to 1 for that `codex exec`
 // run only, whose SessionEnd ends the run and not the conversation.
 export const BACKGROUND_TURN_ENV = 'AGENT_BOARD_BACKGROUND_TURN'
-// Replayed lifecycle events read only these: GROK_SESSION_ID for Grok, and the background-turn mark above for Codex.
+// Codex's daemon has this in the environment of every hook it runs, and a Codex that runs its own session does not (live on
+// 0.172.0, #2037): a SessionEnd with it is the daemon unloading a thread, which a background resume may still reach. Only that
+// it is there and not empty is kept (the same test the hook read at once makes, scripts/codex-local.ts), never its value.
+export const CODEX_DAEMON_ENV = 'CODEX_DAEMON_SHUTDOWN_SOCKET'
+// Replayed lifecycle events read only these: GROK_SESSION_ID for Grok, and the two marks above for Codex.
 // Other lifecycle identities come from stdin; configuration and credentials stay out.
 export const HOOK_SESSION_ENV: Record<string, string[]> = {
-  codex: [BACKGROUND_TURN_ENV],
+  codex: [BACKGROUND_TURN_ENV, CODEX_DAEMON_ENV],
   grok: ['GROK_SESSION_ID'],
 }
 // In an installed hook the board script's stdout is the hook worker's buffer, which reaches the agent only when the worker
@@ -71,7 +75,10 @@ const HOOK_LOG_SWEEP = `    try {
 // Only fixed diagnostic codes reach this file, the board's own refusal code among them, never a
 // payload, other stderr text, session id or path.
 // Read a bounded tail and replace atomically; a failed log cannot block a host hook.
-export const hookLogSource = (home: string, agent: string, sweep = false): string => `const fs = require('node:fs'), path = require('node:path')
+// `event`, when given, is source for an expression a run evaluates when it logs: the event word that goes between the
+// agent and the code, or a falsy value for none (#2392). Left out, the source is byte for byte what it was before: the
+// compact hook commands embed it, and they must stay under Windows' command limit and match the released commands.
+export const hookLogSource = (home: string, agent: string, sweep = false, event?: string): string => `const fs = require('node:fs'), path = require('node:path')
 const hookError = code => {
   let temporary, owned = false
   try {
@@ -90,7 +97,7 @@ const hookError = code => {
         if (size > length) previous = previous.slice(previous.indexOf('\\n') + 1)
       } finally { fs.closeSync(fd) }
     } catch (error) { if (error.code !== 'ENOENT') throw error }
-    const line = new Date().toISOString() + ' ' + ${JSON.stringify(agent)} + ' ' + code
+    const line = new Date().toISOString() + ' ' + ${JSON.stringify(agent)} + ' ' + ${event === undefined ? '' : `(${event} ? ${event} + ' ' : '') + `}code
     const lines = [...previous.trimEnd().split('\\n').filter(Boolean).slice(-199), line]
     temporary = file + '.' + process.pid + '.tmp'
     const output = fs.openSync(temporary, 'wx', 0o600)
@@ -240,7 +247,10 @@ const agent = value('--agent')
 ${HERMES_PREFIX_SOURCE}
 const policies = ${JSON.stringify(HOOK_TIMEOUTS)}
 const safeAgent = Object.hasOwn(policies, agent) ? agent : 'unknown'
-${hookLogSource(home, '__AGENT__', true).replace(JSON.stringify('__AGENT__'), 'safeAgent')}
+// A wait, hold or deliver-only run names itself on its hook-errors.log lines, so doctor reads its timeout or failure as an
+// answer that may not have reached the agent rather than a failed report (#2392). Other runs write no event, as before.
+const hookLogEvent = () => args.includes('--deliver-only') ? 'Deliver' : ['StopWait', 'StopHold'].includes(value('--hook-event')) ? value('--hook-event') : undefined
+${hookLogSource(home, '__AGENT__', true, 'hookLogEvent()').replace(JSON.stringify('__AGENT__'), 'safeAgent')}
 const isReport = args.includes('--codex-report')
 // The plan mirror (#922) is read as a decision by Codex and Gemini: it never prints and is never queued.
 const isPlan = args.includes('--plan-event')
@@ -388,7 +398,7 @@ const run = async () => {
       }
       // Concurrent workers can pass 64 by a few because the count and write are separate.
       if (fs.readdirSync(pending).filter(name => name.endsWith('.json')).length >= 64) return fail(failure ?? 'REPORTER_TIMEOUT')
-      const env = Object.fromEntries((${JSON.stringify(HOOK_SESSION_ENV)}[agent] ?? []).filter(name => typeof process.env[name] === 'string').map(name => [name, process.env[name]]))
+      const env = Object.fromEntries((${JSON.stringify(HOOK_SESSION_ENV)}[agent] ?? []).filter(name => typeof process.env[name] === 'string' && (name !== ${JSON.stringify(CODEX_DAEMON_ENV)} || Boolean(process.env[name]))).map(name => [name, name === ${JSON.stringify(CODEX_DAEMON_ENV)} ? '1' : process.env[name]]))
       // Replay reads only session_id, sessionId, sessionID, conversationId,
       // conversation_id, generation_id, turn_id, hook_event_name, hookEventName,
       // state, prompt_submitted, cwd, workspaceRoot and the first of workspace_roots (for the

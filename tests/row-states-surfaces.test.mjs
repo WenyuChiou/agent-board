@@ -58,8 +58,8 @@ const statusCounts = status => {
 }
 const terminalCounts = terminal => {
   const line = terminal.split('\n')[0]
-  const needs = /● (\d+) waiting/.exec(line)?.[1]
-  const working = /▸ (\d+) in progress/.exec(line)?.[1]
+  const needs = /⚠ (\d+) waiting/.exec(line)?.[1]
+  const working = /◐ (\d+) in progress/.exec(line)?.[1]
   const queued = /◌ (\d+) queued/.exec(line)?.[1]
   assert.ok(needs !== undefined && working !== undefined, `not a count line: ${line}`)
   return { needs: Number(needs), working: Number(working), queued: Number(queued ?? 0) }

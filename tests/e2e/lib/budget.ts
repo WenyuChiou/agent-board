@@ -70,3 +70,8 @@ export const STARTUP_RUNS = 5
 export const KIT_OWNER_HUGE = { apiBytes: 3_070_000, elements: 23_800, visibleChars: 129_000 }
 export const KIT_TOLERANCE = 0.2
 export const KIT_BASELINE_REF = '1bf341fdc29c2bd7537acbd93b9b1304258d3db4'
+// The board page's first answer on the huge preset (#2291), its middle time over three warm requests, and
+// --json's middle time over three runs.
+export const SERVE_FIRST_BYTES = 200 * 1024
+export const SERVE_LIST_MS = 300
+export const SERVE_JSON_MS = 1000
