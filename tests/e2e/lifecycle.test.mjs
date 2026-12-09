@@ -277,7 +277,8 @@ const steps = [
       const huge = hugePreset ??= heavyProgress('huge', { now: world.now })
       world.write('progress.md', huge)
       const began = performance.now()
-      const response = await server.get('/api/board').catch(error => {
+      // The page's own first request: the compact answer, without the rows of the folded shelves (#2291).
+      const response = await server.get('/api/board', { first: true }).catch(error => {
         if (error.name === 'TimeoutError') assert.fail('first API ms exceeded its request deadline and the 300 ms cap')
         throw error
       })
@@ -287,7 +288,14 @@ const steps = [
       requireCap(failures, 'first API bytes', Buffer.byteLength(response.body), 200000)
       requireCap(failures, 'first API ms', elapsed, 300)
       const { model } = response.json()
-      const items = [...(model.asks ?? []), ...(model.groups ?? []).flatMap(group => group.rows), ...(model.stopped ?? []), ...(model.idle ?? [])]
+      // The folded shelves' rows come from /api/item?shelf=, as the page loads them when a shelf opens.
+      const shelved = []
+      for (const name of ['stopped', 'done', 'waitingOthers', 'older']) {
+        const shelf = await server.get('/api/item?shelf=' + name)
+        if (shelf.status === 200) shelved.push(...(shelf.json().items ?? []))
+        else failures.push('shelf ' + name + ' answered ' + shelf.status)
+      }
+      const items = [...(model.asks ?? []), ...(model.groups ?? []).flatMap(group => group.rows), ...shelved]
       const longest = Math.max(0, ...items.map(item => capsOf(item.contextLine ?? item.context ?? '').chars))
       requireCap(failures, 'list line characters', longest, 160)
       const longNotes = items.find(item => (item.task ?? item.title) === 'Long notes')
@@ -463,7 +471,9 @@ const steps = [
       if (lines(removed) > 2) failures.push('remove lines ' + lines(removed) + ' > 2' + shown(removed))
       if (before !== hash(world.path)) failures.push('progress.md changed')
       // The address file alone can go while the server runs on, so the original process itself must be gone.
-      if (server.isOwned() || isRunning(ownedPid)) failures.push('the owned page server is still running')
+      // The plugin's remove replies first and a child of it stops the page (#2146), so the original process gets 15 s to end.
+      const ended = await seenWithin(() => !server.isOwned() && !isRunning(ownedPid), value => value, 15000).then(() => true, () => false)
+      if (!ended) failures.push('the owned page server is still running')
       if (existsSync(world.script)) failures.push('the installed board script remains')
       assert.ok(!failures.length, failures.join(', '))
     } finally { await page.stop() }
