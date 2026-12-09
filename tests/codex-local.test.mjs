@@ -15767,11 +15767,24 @@ test('a codex exec run with no parent never names the person working in the same
   // A second person working in the project changes nothing either.
   const second = rollout(f, secondSession, { originator: 'codex-tui', source: 'vscode', thread_source: 'user' })
   assert.equal(f.event('UserPromptSubmit', 'turn-2', { session_id: secondSession, cwd, transcript_path: second }).status, 0)
-  // A later Stop of each keeps the run marked and the people's blocks unmarked.
+  const secondBefore = markerOf(f, secondSession)
+  // A fresh run whose first event comes while both people are working names neither as its parent.
+  const fresh = 'fresh-codex-run-654'
+  const freshRun = rollout(f, fresh, { originator: 'codex_exec', source: 'exec', thread_source: 'user' })
+  assert.equal(f.event('UserPromptSubmit', 'turn-f', { session_id: fresh, cwd, transcript_path: freshRun }).status, 0)
+  assert.match(markerOf(f, fresh), / origin=run -->$/)
+  assert.equal(sessionRecord(f, fresh).parent, undefined)
+  assert.equal(personBlock(), before)
+  assert.equal(markerOf(f, secondSession), secondBefore)
+  // A later Stop of each keeps both runs marked and the people's blocks unmarked.
   assert.equal(f.event('Stop', 'turn-1', { cwd, transcript_path: person }).status, 0)
   assert.equal(f.event('Stop', 'turn-e', { session_id: execSession, cwd, transcript_path: run }).status, 0)
-  assert.match(markerOf(f, execSession), / origin=run -->$/)
-  assert.equal(sessionRecord(f, execSession).parent, undefined)
+  assert.equal(f.event('Stop', 'turn-f', { session_id: fresh, cwd, transcript_path: freshRun }).status, 0)
+  assert.equal(f.event('Stop', 'turn-2', { session_id: secondSession, cwd, transcript_path: second }).status, 0)
+  for (const id of [execSession, fresh]) {
+    assert.match(markerOf(f, id), / origin=run -->$/)
+    assert.equal(sessionRecord(f, id).parent, undefined)
+  }
   assert.doesNotMatch(markerOf(f, session), /origin=|parent=/)
   assert.doesNotMatch(markerOf(f, secondSession), /origin=|parent=/)
 }))
@@ -16538,6 +16551,66 @@ test('a late parentless run proof keeps a line another writer adds while it mark
   assert.match(markerOf(f, execSession), / origin=run -->$/)
   assert.equal(sessionRecord(f, execSession).origin, 'run')
 }))
+
+test('a proof that names a parent keeps a line another writer adds while it withdraws the block, in order and older direct or queued', async () => {
+  for (const delivery of ['in order', 'direct', 'queued']) await fixture(async f => {
+    assert.equal(f.install('--apply').status, 0)
+    const cwd = join(f.home, 'demo')
+    const path = rollout(f, execSession, { source: 'exec' })
+    assert.equal(f.event('UserPromptSubmit', 'turn-newer', { session_id: execSession, cwd, transcript_path: path }).status, 0)
+    assert.equal(f.event('Stop', 'turn-newer', { session_id: execSession }).status, 0)
+    assert.match(markerOf(f, execSession), / origin=run -->$/)
+    const before = sessionRecord(f, execSession)
+    assert.equal(rollout(f, execSession, { source: 'exec', parent_thread_id: session }), path)
+    const line = '\n## Synthetic other writer\n- [ ] Added while the block was withdrawn\n'
+    const race = { AGENT_BOARD_TEST_PROGRESS_RACE: line }
+    const turn = delivery === 'in order' ? 'turn-later' : 'turn-older'
+    const payload = { session_id: execSession, hook_event_name: 'UserPromptSubmit', turn_id: turn, cwd, transcript_path: path }
+    const at = before.appliedAt - 1
+    const proven = delivery === 'in order'
+      ? f.event('UserPromptSubmit', turn, { session_id: execSession, cwd, transcript_path: path }, race)
+      : delivery === 'direct'
+        ? f.command(['--codex-event', '--hook-started', String(at)], payload, race)
+        : (f.save(join(f.root, 'pending', '001.raw.json'), JSON.stringify({ version: 1, kind: 'raw', at, argv: ['--codex-event', '--agent', 'codex', '--progress-file', f.progress], env: {}, payload })),
+          f.command(['--recover-hooks'], {}, race))
+    assert.equal(proven.status, 0, `${delivery}: ${proven.stderr}`)
+    // The other writer's line lands between the read and the replace; the withdrawal goes onto the fresh bytes (#2272).
+    assert.ok(readFileSync(f.progress, 'utf8').endsWith(line), delivery)
+    assertNoBlock(f, execSession)
+    assert.equal(sessionRecord(f, execSession).parent, session, delivery)
+  })
+})
+
+test('withdrawing a run block keeps a hand-kept task written inside it', async () => {
+  for (const eol of ['\n', '\r\n']) await fixture(async f => {
+    assert.equal(f.install('--apply').status, 0)
+    const cwd = join(f.home, 'demo')
+    const path = rollout(f, execSession, { source: 'exec' })
+    assert.equal(f.event('UserPromptSubmit', 'turn-r', { session_id: execSession, cwd, transcript_path: path }).status, 0)
+    assert.equal(f.command(['--codex-report', '--session', execSession], { ...reportPayload, title: 'Synthetic scripted work' }).status, 0)
+    const id = createHash('sha256').update(`codex:${execSession}`).digest('hex').slice(0, 8)
+    const close = `<!-- /auto session=${id} -->`
+    // A person wrote a second task inside the run's block; the format reads it as a hand-kept task (docs/FORMAT.md, Body).
+    const kept = ['### Synthetic hand-kept follow-up', '- [ ] Synthetic kept step', '- [x] Synthetic done step'].join(eol) + eol
+    const written = readFileSync(f.progress, 'utf8').replace(/\r?\n/g, eol).replace(close, kept + close)
+    f.save(f.progress, written)
+    const marker = markerOf(f, execSession).replace(/\r$/, '')
+    const start = written.indexOf(marker)
+    const keptAt = written.indexOf(kept)
+    const closeEnd = written.indexOf(close) + close.length + eol.length
+    assert.equal(rollout(f, execSession, { source: 'exec', parent_thread_id: session }), path)
+    const proven = f.event('UserPromptSubmit', 'turn-r2', { session_id: execSession, cwd, transcript_path: path })
+    assert.equal(proven.status, 0, proven.stderr)
+    // The run's own marker, title and steps go; the hand-kept task and its steps stay where they were.
+    assert.equal(readFileSync(f.progress, 'utf8'), written.slice(0, start) + kept + written.slice(closeEnd))
+    assertNoBlock(f, execSession)
+    assert.equal(sessionRecord(f, execSession).parent, session)
+    const shown = f.command(['--print'])
+    assert.equal(shown.status, 0, shown.stderr)
+    assert.match(shown.stdout, /Synthetic hand-kept follow-up/)
+    assert.doesNotMatch(shown.stdout, /Synthetic scripted work/)
+  })
+})
 
 for (const delivery of ['direct', 'queued']) test(`an older ${delivery} run proof does not undo a newer explicit person statement`, () => fixture(f => {
   assert.equal(f.install('--apply').status, 0)
