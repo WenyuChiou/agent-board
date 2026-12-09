@@ -2,7 +2,7 @@
 // requests, and Claude Code's PermissionRequest hook (scripts/claude-approval.mjs) run as the host
 // would run it, with a synthetic request on its input. No model, no browser.
 import childProcess, { execFileSync, spawn } from 'node:child_process'
-import { createServer, request as httpRequest } from 'node:http'
+import { Agent, createServer, request as httpRequest } from 'node:http'
 import fs, { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
@@ -645,11 +645,12 @@ test('a page in the background makes the hook fall back at once', async () => {
   assert.equal((await page.card('npm run synthetic-hidden')).note, EN.approvalAskedInWindow)
 })
 
-test('a page secret no page asked with past its window is dropped and refused', async () => {
+test('a page secret no page asked with past its window is dropped and refused', async t => {
   assert.equal(APPROVAL_SECRET_MS, 90_000)
   const board = await startBoard({ secretMs: 600, pressMs: 3_000 })
   const page = await openPage(board)
   assert.equal((await board.call('/api/ping')).body.wantsKeyedPage, false)
+  const askedAt = Date.now() // TEMP-2402 diagnostic
   const waiting = runHook(board, request('npm run synthetic-before-expiry'))
   const card = await page.show('npm run synthetic-before-expiry')
   // The page closes: nothing asks with its secret any more. The waiting request falls back later.
@@ -659,6 +660,7 @@ test('a page secret no page asked with past its window is dropped and refused', 
   assert.ok(late.cards.every(one => one.canPress === false), 'a look with the old secret does not bring it back')
   assert.equal((await board.call('/api/ping')).body.wantsKeyedPage, true)
   const later = await runHook(board, request('npm run synthetic-after-expiry')).done
+  t.diagnostic(`TEMP-2402 secret: ask to the later hook done ${Date.now() - askedAt} ms (later ${later.ms} ms)`)
   assert.equal(later.decision, null)
   assert.ok(later.ms < 2_500, `returned in ${later.ms} ms`)
   assert.equal(waiting.isRunning(), true)
@@ -830,6 +832,28 @@ test('a page secret is dropped on page-gone (persisted or not), ignores restore,
   assert.equal((await board.call('/api/board', undefined, restoredHeaders)).body.moved, true)
 })
 
+// `count` pages leave the board, 64 at a time, as `board.call` would send it: the board's token, the page's origin, its page
+// id and an empty body. node:http over kept-alive sockets costs less a request than fetch, and this sends thousands (#2402).
+const retireMany = async (board, prefix, count) => {
+  const agent = new Agent({ keepAlive: true, maxSockets: 64 })
+  const port = Number(new URL(board.origin).port)
+  const leave = id => new Promise((resolve, reject) => {
+    const headers = { 'x-board-token': board.token, 'content-type': 'application/json', 'content-length': 2, origin: board.origin, 'x-board-page': id }
+    const req = httpRequest({ host: '127.0.0.1', port, path: '/api/page-gone', method: 'POST', agent, headers }, res => {
+      res.resume()
+      res.once('end', () => resolve(res.statusCode))
+    })
+    req.once('error', reject)
+    req.end('{}')
+  })
+  try {
+    for (let start = 0; start < count; start += 64) {
+      const statuses = await Promise.all(Array.from({ length: Math.min(64, count - start) }, (_, offset) => leave(`${prefix}${start + offset}`)))
+      assert.ok(statuses.every(status => status === 200), `page-gone answered ${statuses.find(status => status !== 200)}`)
+    }
+  } finally { agent.destroy() }
+}
+
 test('a late poll from a retired page that the server has forgotten never displaces a newer keyed page (#1474)', async () => {
   const board = await startBoard({ secretMs: APPROVAL_SECRET_MS })
 
@@ -837,11 +861,7 @@ test('a late poll from a retired page that the server has forgotten never displa
   const pPlain = { origin: board.origin, 'x-board-page': 'p-plain-retired', 'x-board-visible': '1' }
   assert.equal((await board.call('/api/board', undefined, pPlain)).status, 200)
   assert.equal((await board.call('/api/page-gone', { persisted: true }, { origin: board.origin, 'x-board-page': 'p-plain-retired' })).status, 200)
-  for (let start = 0; start < 4100; start += 64) {
-    const batch = Math.min(64, 4100 - start)
-    await Promise.all(Array.from({ length: batch }, (_, offset) =>
-      board.call('/api/page-gone', {}, { origin: board.origin, 'x-board-page': `r-plain-${start + offset}` })))
-  }
+  await retireMany(board, 'r-plain-', 4100)
   const qFirst = await openPage(board, { pageId: 'q-after-256', pairWithPage: true })
   assert.equal((await board.call('/api/board', undefined, qFirst.headers)).body.moved, undefined)
   assert.equal((await board.call('/api/board', undefined, pPlain)).body.moved, true)
@@ -856,11 +876,7 @@ test('a late poll from a retired page that the server has forgotten never displa
   const pKeyed = await openPage(board, { pageId: 'p-keyed-forgotten', pairWithPage: true })
   assert.equal((await board.call('/api/board', undefined, pKeyed.headers)).status, 200)
   assert.equal((await board.call('/api/page-gone', { persisted: true }, { origin: board.origin, 'x-board-page': 'p-keyed-forgotten' })).status, 200)
-  for (let start = 0; start < 4100; start += 64) {
-    const batch = Math.min(64, 4100 - start)
-    await Promise.all(Array.from({ length: batch }, (_, offset) =>
-      board.call('/api/page-gone', {}, { origin: board.origin, 'x-board-page': `r-keyed-${start + offset}` })))
-  }
+  await retireMany(board, 'r-keyed-', 4100)
   const qSecond = await openPage(board, { pageId: 'q-after-evict', pairWithPage: true })
   assert.equal((await board.call('/api/board', undefined, qSecond.headers)).body.moved, undefined)
   assert.equal((await board.call('/api/board', undefined, pKeyed.headers)).body.moved, true)
@@ -872,14 +888,16 @@ test('a late poll from a retired page that the server has forgotten never displa
   assert.deepEqual((await askSecond.done).decision, ALLOW)
 })
 
-test('a page paired a moment ago cannot press until the grace window has passed', async () => {
+test('a page paired a moment ago cannot press until the grace window has passed', async t => {
   assert.equal(APPROVAL_GRACE_MS, 10_000)
   const board = await startBoard({ graceMs: 3_000 })
+  const beforePair = Date.now() // TEMP-2402 diagnostic
   const page = await openPage(board)
   const paired = Date.now()
   const waiting = runHook(board, request('npm run synthetic-grace'))
   const card = await page.show('npm run synthetic-grace')
   const early = await page.press(card, 'allow', { confirmed: true })
+  t.diagnostic(`TEMP-2402 grace: before pairing to the early press answered ${Date.now() - beforePair} ms`)
   assert.equal(early.status, 425)
   assert.match(early.body.note, /^This page has just opened: press again in [123] seconds\.$/)
   assert.equal(waiting.isRunning(), true)
@@ -977,21 +995,34 @@ test('the card shows every field of the tool input but its description, after th
   assert.equal(cardOf('Bash', { command: 'npm run synthetic-plain', description: 'Synthetic' }).command, 'npm run synthetic-plain')
 })
 
-test('a request the page never draws, or never presses, falls back to the host prompt', async () => {
+test('a request the page never draws, or never presses, falls back to the host prompt', async t => {
   assert.equal(APPROVAL_PRESS_MS, 30_000)
   assert.equal(APPROVAL_DRAW_MS, 5_000)
-  const board = await startBoard({ drawMs: 800, pressMs: 2_500 })
-  const page = await openPage(board)
-  const undrawn = await runHook(board, request('npm run synthetic-undrawn')).done
-  assert.equal(undrawn.decision, null)
-  assert.ok(undrawn.ms < 2_500, `fell back in ${undrawn.ms} ms`)
-  const waiting = runHook(board, request('npm run synthetic-unpressed'))
-  const card = await page.show('npm run synthetic-unpressed')
-  const unpressed = await waiting.done
-  assert.equal(unpressed.decision, null)
-  assert.ok(unpressed.ms >= 2_000, `waited ${unpressed.ms} ms`)
-  assert.equal((await page.press(card, 'allow', { confirmed: true })).status, 409)
-  assert.equal((await page.card('npm run synthetic-unpressed')).note, EN.approvalAskedInWindow)
+  // Each request has a board, a home and a page of its own, and its hook passes over the check of who is listening, so the
+  // two run side by side and neither sees the other's request (#2402).
+  const undrawnRun = (async () => {
+    const board = await startBoard({ drawMs: 800, pressMs: 2_500 })
+    await openPage(board)
+    const undrawn = await runHook(board, request('npm run synthetic-undrawn')).done
+    t.diagnostic(`TEMP-2402 never-draws: undrawn ${undrawn.ms} ms`)
+    assert.equal(undrawn.decision, null)
+    assert.ok(undrawn.ms < 2_500, `fell back in ${undrawn.ms} ms`)
+  })()
+  const unpressedRun = (async () => {
+    const board = await startBoard({ drawMs: 800, pressMs: 2_500 })
+    const page = await openPage(board)
+    const askedAt = Date.now() // TEMP-2402 diagnostic
+    const waiting = runHook(board, request('npm run synthetic-unpressed'))
+    const card = await page.show('npm run synthetic-unpressed')
+    const shownMs = Date.now() - askedAt // TEMP-2402 diagnostic
+    const unpressed = await waiting.done
+    t.diagnostic(`TEMP-2402 never-draws: ask to shown ${shownMs} ms, unpressed ${unpressed.ms} ms`)
+    assert.equal(unpressed.decision, null)
+    assert.ok(unpressed.ms >= 2_000, `waited ${unpressed.ms} ms`)
+    assert.equal((await page.press(card, 'allow', { confirmed: true })).status, 409)
+    assert.equal((await page.card('npm run synthetic-unpressed')).note, EN.approvalAskedInWindow)
+  })()
+  await Promise.all([undrawnRun, unpressedRun])
 })
 
 test('the hook gives up within seconds on a board that hangs, answers wrongly or has stopped', async () => {
