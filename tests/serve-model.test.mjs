@@ -384,3 +384,52 @@ ${block('aa001111', isDone ? 'done' : 'ended', isDone ? 'x' : ' ')}${block('bb00
     assert.ok(page.visible().includes('Synthetic aa001111 title'), 'it shows once the done shelf has its new rows')
   } finally { await world.close() }
 })
+
+// An open shelf whose only row changed has no row to draw until its new rows come. It stays on the board, open, so the
+// person does not lose the place they were looking at and its failed press can show there, but only while the board's
+// filters keep that row: under another agent's filter it hides, as an empty shelf does (#2291).
+test('an open shelf whose only row changed stays on the board while its new row loads, unless a filter leaves that row out (#2291)', async () => {
+  const world = makeWorld()
+  try {
+    const stamp = new Date(world.now - 5 * 60_000).toISOString()
+    const md = title => `## Synthetic project
+<!-- auto session=aa001111 agent=codex state=ended updated=${stamp} -->
+### ${title}
+- [ ] Stop-marker
+<!-- /auto session=aa001111 -->
+<!-- auto session=cc003333 agent=claude state=working updated=${stamp} -->
+### Synthetic working title
+- [ ] Work-marker
+<!-- /auto session=cc003333 -->
+`
+    writeFileSync(world.path, md('Synthetic stopped title'))
+    const server = await serve.start(world)
+    const first = (await server.get('/api/board', { first: true })).json().model
+    const { page, state, toggle } = await shelfPage(server, first)
+    const onBoard = node => {
+      for (let one = node; one; one = one.parentNode) if (String(one.className).split(' ').includes('gone') || one.inert === true) return false
+      return true
+    }
+    openBoardView(page, 'all')
+    toggle('stopped').click()
+    await page.flush()
+    assert.ok(page.visible().includes('Synthetic stopped title'), 'the open shelf shows its row')
+    writeFileSync(world.path, md('Synthetic renamed title'))
+    const next = (await server.get('/api/board', { first: true })).json().model
+    assert.notEqual(next.shelves.stopped, first.shelves.stopped, 'the stopped rows changed')
+    state.hold = true
+    await page.redraw(next)
+    assert.ok(toggle('stopped') && onBoard(toggle('stopped')), 'the shelf stays on the board while its new row loads')
+    assert.equal(toggle('stopped').getAttribute('aria-expanded'), 'true', 'and stays open')
+    assert.ok(!page.visible().includes('Synthetic stopped title'), 'its old row is not drawn')
+    const chip = page.buttons(page.node('chips')).find(node => node.getAttribute('data-agent') === 'claude')
+    assert.ok(chip, 'the other agent has a filter press')
+    chip.click()
+    assert.ok(!onBoard(toggle('stopped')), 'under a filter its waiting row does not match, the shelf hides')
+    chip.click()
+    assert.ok(onBoard(toggle('stopped')), 'and comes back when the filter is cleared')
+    await state.release()
+    await page.flush()
+    assert.ok(page.visible().includes('Synthetic renamed title'), 'the new row shows once it loads')
+  } finally { await world.close() }
+})
