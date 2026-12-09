@@ -524,7 +524,17 @@ const soak = async ({ minutes, out }) => {
         while (isRunning() && !handle.isStopped) {
           // While the soak provokes refusals at this session it takes nothing: a message taken and
           // finished between two of those sends would leave room for the one that must be refused (#2399).
-          if (session.isTakeHeld) { await sleep(50); continue }
+          // It still renews its lease, claiming nothing, as a busy connector does with `receive: false`,
+          // so slow sends cannot let the lease run out and turn an expected refusal into OFFLINE.
+          if (session.isTakeHeld) {
+            if (Date.now() - session.leaseFloor < 2000) { await sleep(50); continue }
+            const started = Date.now()
+            const renewed = await timed('receiver poll', () => hub('poll', { connection: conn.id, secret: conn.secret, turn: session.turn, receive: false }))
+            if (renewed.status !== 200) { unexpected('poll', renewed, session); await sleep(between(300, 800)) }
+            else if ((renewed.json?.messages?.length ?? 0) > 0) unexpected('poll', { status: 200, cause: 'a held poll was given a message' }, session)
+            else { session.leaseFloor = started; session.lastPollEnd = Date.now() }
+            continue
+          }
           const started = Date.now()
           session.isPolling = true
           let answer
