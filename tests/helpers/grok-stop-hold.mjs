@@ -309,13 +309,6 @@ export const untilPolls = async (f, test, timeout = 10000) => {
     await sleep(20)
   }
 }
-// One diagnostic line for a test that changes something between two polls: how long each step took, from the start it waits on
-// (a poll's or a look's) to its change being in place, and how far apart the hold's polls began. CI data for its poll (#2402).
-export const stepTimes = (t, f, steps) => {
-  const at = polls(f).map(one => one.at)
-  const gaps = at.slice(1).map((one, i) => one - at[i])
-  t.diagnostic(`between polls: steps ${steps.map(([from, done]) => done - from).join(', ')} ms; polls ${Math.min(...gaps)}-${Math.max(...gaps)} ms apart`)
-}
 export const claimsFile = f => join(f.root, 'grok-acks', `${f.ownerHash}.json`)
 // The hook log the installed hook worker writes (only fixed codes).
 export const hookLog = f => existsSync(join(f.root, 'hook-errors.log')) ? readFileSync(join(f.root, 'hook-errors.log'), 'utf8') : ''
