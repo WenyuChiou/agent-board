@@ -71,9 +71,10 @@ const HOOK_LOG_SWEEP = `    try {
 // Only fixed diagnostic codes reach this file, the board's own refusal code among them, never a
 // payload, other stderr text, session id or path.
 // Read a bounded tail and replace atomically; a failed log cannot block a host hook.
-// `event` is source for an expression a run evaluates when it logs: the event word that goes between the agent and the
-// code, or undefined for none (#2392).
-export const hookLogSource = (home: string, agent: string, sweep = false, event = 'undefined'): string => `const fs = require('node:fs'), path = require('node:path')
+// `event`, when given, is source for an expression a run evaluates when it logs: the event word that goes between the
+// agent and the code, or a falsy value for none (#2392). Left out, the source is byte for byte what it was before: the
+// compact hook commands embed it, and they must stay under Windows' command limit and match the released commands.
+export const hookLogSource = (home: string, agent: string, sweep = false, event?: string): string => `const fs = require('node:fs'), path = require('node:path')
 const hookError = code => {
   let temporary, owned = false
   try {
@@ -92,8 +93,7 @@ const hookError = code => {
         if (size > length) previous = previous.slice(previous.indexOf('\\n') + 1)
       } finally { fs.closeSync(fd) }
     } catch (error) { if (error.code !== 'ENOENT') throw error }
-    const event = ${event}
-    const line = new Date().toISOString() + ' ' + ${JSON.stringify(agent)} + (event ? ' ' + event : '') + ' ' + code
+    const line = new Date().toISOString() + ' ' + ${JSON.stringify(agent)} + ' ' + ${event === undefined ? '' : `(${event} ? ${event} + ' ' : '') + `}code
     const lines = [...previous.trimEnd().split('\\n').filter(Boolean).slice(-199), line]
     temporary = file + '.' + process.pid + '.tmp'
     const output = fs.openSync(temporary, 'wx', 0o600)
