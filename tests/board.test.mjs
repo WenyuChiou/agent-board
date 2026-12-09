@@ -3984,7 +3984,7 @@ const pageDom = async (html, first, { post, confirm, messaging, copyAllowed = fa
       if (run.name === 'refresh') { scheduled = run; pollMs = delay }
       // A press that gets no answer sets its own timer (#1830); a test fires it by name.
       if (run.name === 'actTimedOut') timedOut.push(run)
-      if (run.name === 'contextTimedOut') notesTimedOut.push(run)
+      if (run.name === 'contextTimedOut' || run.name === 'searchTimedOut') notesTimedOut.push(run)
       if (run.name === 'retrySend') retries.push(run)
       return 1
     },
@@ -16597,6 +16597,37 @@ test('a notes request that does not answer says the notes are loading, then offe
     release()
     await dom.settle()
     assert.equal(wholeOf(clip), context)
+    assert.equal(items().length, 2)
+  } finally { await board.close() }
+})
+
+test('a search whose notes do not answer times out to the retry under the search box, and its press asks again (#2143)', async () => {
+  const { board, dom, answers, items } = await cutNotesPage()
+  try {
+    let release
+    answers.push(new Promise(done => { release = done }))
+    const turns = async () => { for (let n = 0; n < 5; n++) await new Promise(done => setImmediate(done)) }
+    const retry = dom.node('side-search-retry')
+    const search = dom.node('side-search')
+    search.value = 'quokka'
+    search.events.input()
+    await turns()
+    assert.equal(items().length, 1)
+    assert.equal(retry.hidden, true)
+    dom.timeNotes()
+    await turns()
+    assert.equal(retry.hidden, false)
+    // The press asks again while the first request still hangs, and the second answer finds the task.
+    retry.events.click()
+    for (let n = 0; n < 200 && !shownWords(dom.node('board')).includes('Review the plan'); n++) await delay(10)
+    assert.equal(items().length, 2)
+    assert.equal(retry.hidden, true)
+    const shown = shownWords(dom.node('board'))
+    assert.ok(shown.includes('Review the plan') && !shown.includes('Other synthetic work'), shown)
+    // The first answer, when it lands late, changes nothing.
+    release()
+    await dom.settle()
+    assert.equal(retry.hidden, true)
     assert.equal(items().length, 2)
   } finally { await board.close() }
 })
