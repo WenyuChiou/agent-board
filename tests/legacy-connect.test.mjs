@@ -2404,19 +2404,25 @@ test('a connector remove that takes the board script also stops the page that bo
 
 // The page stop that a connector remove hands to its child reads the removed board's address record and asks that port to
 // close. A record past 16 KiB is no record this board wrote and gets no request; the close goes only to the recorded port,
-// never through a redirect. On Windows a record written by hand fails the account and access list check (#2146).
-test('the removed board\'s page stop sends its close only to a record of at most 16 KiB, and never through a redirect (#2146)', { skip: process.platform === 'win32' && 'a hand-written record fails the Windows access list check' }, () => fixture(async f => {
+// never through a redirect; a page that agreed to close but left its record has it removed. On Windows a record written by
+// hand fails the account and access list check (#2146).
+test('the removed board\'s page stop closes only a record of at most 16 KiB, never through a redirect, and removes the record a closed page left (#2146)', { skip: process.platform === 'win32' && 'a hand-written record fails the Windows access list check' }, () => fixture(async f => {
   const env = { ...process.env, HOME: f.home, USERPROFILE: f.home, HERMES_HOME: join(f.home, '.hermes') }
   delete env.XDG_RUNTIME_DIR
   mkdirSync(dirname(f.progress), { recursive: true })
   writeFileSync(f.progress, '## Synthetic project\n### Synthetic task\n- [ ] Synthetic step\n')
-  // The recorded port answers the close with a redirect to a second port; each request either one gets is printed.
+  // The recorded port answers its first close with a redirect to a second port and later ones with 200, leaving the record
+  // in place; each request either one gets is printed.
   const ports = spawn(process.execPath, ['-e', [
     "const { createServer } = require('node:http')",
-    "const other = createServer((req, res) => { process.stdout.write('other ' + req.method + '\n'); res.end('{}') })",
+    "const other = createServer((req, res) => { process.stdout.write('other ' + req.method + '\\n'); res.end('{}') })",
     "other.listen(0, '127.0.0.1', () => {",
-    "  const page = createServer((req, res) => { process.stdout.write('page ' + req.method + ' ' + req.url + '\n'); res.writeHead(307, { location: 'http://127.0.0.1:' + other.address().port + '/api/close' }); res.end() })",
-    "  page.listen(0, '127.0.0.1', () => process.stdout.write('ready ' + page.address().port + '\n'))",
+    "  let closes = 0",
+    "  const page = createServer((req, res) => {",
+    "    process.stdout.write('page ' + req.method + ' ' + req.url + '\\n')",
+    "    if (closes++ === 0) { res.writeHead(307, { location: 'http://127.0.0.1:' + other.address().port + '/api/close' }); res.end() } else res.end('{}')",
+    '  })',
+    "  page.listen(0, '127.0.0.1', () => process.stdout.write('ready ' + page.address().port + '\\n'))",
     '})',
   ].join('\n')], { stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true })
   try {
@@ -2443,6 +2449,11 @@ test('the removed board\'s page stop sends its close only to a record of at most
     assert.match(seen, /page POST \/api\/close/, 'the stop asked the recorded port to close')
     await delay(200)
     assert.doesNotMatch(seen, /other /, 'and did not follow its redirect')
+    assert.ok(existsSync(record), 'a close that was not answered keeps the record')
+    stop()
+    for (const until = Date.now() + 2000; (seen.match(/page POST/g) ?? []).length < 2 && Date.now() < until;) await delay(50)
+    assert.equal((seen.match(/page POST/g) ?? []).length, 2, 'the stop asked again')
+    assert.ok(!existsSync(record), 'a page that agreed to close has the record it left removed')
   } finally {
     ports.kill()
   }
