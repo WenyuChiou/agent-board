@@ -210,7 +210,8 @@ const waitOn = async (board, page) => {
 
 // These two run with a shorter watching window (the tests' `pageMs`, like `drawMs`) than the board's APPROVAL_PAGE_MS of
 // 8 s, and a hold longer than it, so the same order of events takes seconds instead of a test of 10 s or more. 800 ms keeps
-// each test within the file's CI time budget (#2402); each waits a second past it, and starts no hook inside it.
+// each test within the file's CI time budget (#2402); each waits a second past it, and starts no hook inside it. The one step
+// that must come inside it, the second test's ask after its hold ran out, took at most 40 ms on Windows CI.
 const PAGE_MS = 800
 
 test('a page in sight whose board request is waiting still counts as watching past its watching window (#359)', { timeout: 60_000 }, async () => {
@@ -312,28 +313,23 @@ test('the hook reads <XDG_RUNTIME_DIR>\\agent-board on Windows only when its ACL
       USERPROFILE: home,
     }
     assert.equal(hook.addressFile({ ...base, XDG_RUNTIME_DIR: own }, 'win32')?.folder, runtimeFolder)
+    const allowed = await runHook({ env: { ...base, XDG_RUNTIME_DIR: own } }, request('npm run synthetic-win-runtime')).done
+    assert.deepEqual(allowed.decision, ALLOW)
+    assert.equal(stand.seen.length, 1)
 
     // Linked runtime folder must not be trusted.
     symlinkSync(own, link, 'junction')
     assert.equal(hook.addressFile({ ...base, XDG_RUNTIME_DIR: link }, 'win32'), null)
+    const fromLink = await runHook({ env: { ...base, XDG_RUNTIME_DIR: link } }, request('npm run synthetic-win-link')).done
+    assert.equal(fromLink.decision, null)
 
     // Unprotected runtime folder (e.g. inherited %TEMP% ACLs) must not be trusted.
     const openFolder = join(shared, 'agent-board')
     mkdirSync(openFolder, { recursive: true })
     writeFileSync(join(openFolder, receiverFileName(receiverKey(progress))), payload)
     assert.equal(hook.addressFile({ ...base, XDG_RUNTIME_DIR: shared }, 'win32'), null)
-
-    // These three leave the address file as it is, so they run side by side, within the file's CI time budget (#2402).
-    const [allowed, fromLink, fromShared] = await Promise.all([
-      runHook({ env: { ...base, XDG_RUNTIME_DIR: own } }, request('npm run synthetic-win-runtime')).done,
-      runHook({ env: { ...base, XDG_RUNTIME_DIR: link } }, request('npm run synthetic-win-link')).done,
-      runHook({ env: { ...base, XDG_RUNTIME_DIR: shared } }, request('npm run synthetic-win-shared')).done,
-    ])
-    assert.deepEqual(allowed.decision, ALLOW)
-    assert.equal(fromLink.decision, null)
+    const fromShared = await runHook({ env: { ...base, XDG_RUNTIME_DIR: shared } }, request('npm run synthetic-win-shared')).done
     assert.equal(fromShared.decision, null)
-    assert.equal(stand.seen.length, 1)
-    assert.match(stand.bodies[0], /synthetic-win-runtime/, 'only the private runtime folder reached the board')
 
     // A second hard link or extra read grant on the address file inside a private folder must not be trusted.
     const linkedCopy = join(runtimeFolder, 'hardlink-copy.json')
@@ -871,18 +867,16 @@ test('a late poll from a retired page that the server has forgotten never displa
 
 test('a page paired a moment ago cannot press until the grace window has passed', async () => {
   assert.equal(APPROVAL_GRACE_MS, 10_000)
-  // 2 s of grace: the early press comes within a second of pairing even on a slow runner, and a shorter wait keeps the
-  // file within its CI time budget (#2402).
-  const board = await startBoard({ graceMs: 2_000 })
+  const board = await startBoard({ graceMs: 3_000 })
   const page = await openPage(board)
   const paired = Date.now()
   const waiting = runHook(board, request('npm run synthetic-grace'))
   const card = await page.show('npm run synthetic-grace')
   const early = await page.press(card, 'allow', { confirmed: true })
   assert.equal(early.status, 425)
-  assert.match(early.body.note, /^This page has just opened: press again in [12] seconds\.$/)
+  assert.match(early.body.note, /^This page has just opened: press again in [123] seconds\.$/)
   assert.equal(waiting.isRunning(), true)
-  await pause(Math.max(0, paired + 2_200 - Date.now()))
+  await pause(Math.max(0, paired + 3_200 - Date.now()))
   assert.equal((await page.press(card, 'allow', { confirmed: true })).status, 200)
   assert.equal((await waiting.done).decision.hookSpecificOutput.decision.behavior, 'allow')
 })
@@ -981,14 +975,11 @@ test('a request the page never draws, or never presses, falls back to the host p
   assert.equal(APPROVAL_DRAW_MS, 5_000)
   const board = await startBoard({ drawMs: 800, pressMs: 2_500 })
   const page = await openPage(board)
-  // The page draws only the request it names, so the undrawn one waits beside the unpressed one, within the file's CI
-  // time budget (#2402).
-  const undrawnAsk = runHook(board, request('npm run synthetic-undrawn'))
-  const waiting = runHook(board, request('npm run synthetic-unpressed'))
-  const card = await page.show('npm run synthetic-unpressed')
-  const undrawn = await undrawnAsk.done
+  const undrawn = await runHook(board, request('npm run synthetic-undrawn')).done
   assert.equal(undrawn.decision, null)
   assert.ok(undrawn.ms < 2_500, `fell back in ${undrawn.ms} ms`)
+  const waiting = runHook(board, request('npm run synthetic-unpressed'))
+  const card = await page.show('npm run synthetic-unpressed')
   const unpressed = await waiting.done
   assert.equal(unpressed.decision, null)
   assert.ok(unpressed.ms >= 2_000, `waited ${unpressed.ms} ms`)

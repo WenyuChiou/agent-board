@@ -25,9 +25,10 @@ test('grok claim lost to a board restart reads Unsure', () => fixture(async f =>
   assert.deepEqual(restarted, ['uncertain', 'BOARD_RESTARTED'])
   assert.equal(board.one('m-restart').status, 'accepted')
   assert.equal(accepts, 1, 'the acceptance is made once')
-  // Never handed out again. The row still waits, so this Stop holds until 1.3 s before its deadline: 3.5 s, not the default
-  // 6 s, leaves it its first take and a few polls (#2402), and the store's own take below checks the same without a hook.
-  const again = await f.run('StopHold', { lastAssistantMessage: 'No question here.' }, 3500)
+  // Never handed out again. The row still waits, so this Stop holds until 1.3 s before its deadline: 4 s, not the default 6 s,
+  // leaves it 2.7 s, twice the longest a Windows CI run took from a hook's start to its first take (1.27 s), and a few polls
+  // (#2402). The store's own take below checks the same without a hook.
+  const again = await f.run('StopHold', { lastAssistantMessage: 'No question here.' }, 4000)
   assert.equal(again.stdout, '')
   assert.equal(accepts, 1)
   assert.equal(tsMod.takeMailboxMessage(board.store, 'grok', session, 'CLI', Date.now() + 1000, 43_200_000, '222222', 'b1b2c3d4e5f6').message, null)

@@ -662,8 +662,9 @@ test('the hook worker accepts an Antigravity wait hand-over only after it wrote 
 
 test('a wait hook that timed out or failed after printing continue is forwarded to Antigravity and its claim is not accepted', async () => {
   for (const [ending, deadline] of [
-    // Stalls after the print until the worker stops it at its deadline. The print comes within a second of the start, so
-    // 4 s is past it with room to spare, and keeps the file within its CI time budget (#2402).
+    // Stalls after the print until the worker stops it at its deadline. On Windows CI the print came at most 1.45 s after the
+    // start (this test's longest run less its 7 s deadline then), so 4 s leaves more than twice that, and keeps the file
+    // within its CI time budget (#2402).
     [`process.on('exit', () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000))`, 4000],
     // Exits non-zero after the print.
     [`process.on('exit', () => { process.exitCode = 1 })`, undefined],
