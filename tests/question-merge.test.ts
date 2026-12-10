@@ -264,6 +264,19 @@ test('a turn block with no folder of its own folds no capture, even when its twi
   expect(view.waiting).toHaveLength(2)
 })
 
+test('a question an older twin carries folds no capture when the row shows the newer twin\'s folder', () => {
+  // The older block asks in /work/a; the newer twin of the session works in /work/b and the row shows that
+  // folder. A capture in /work/a would be keyed by one folder and the card by the other after one Hide.
+  const older = `## demo\n<!-- auto session=aaaa1111 agent=codex state=waiting updated=${new Date(START).toISOString()} dir=${encodeURIComponent('/work/a')} resume=aaaa1111-synthetic source=turns -->\n### Task aaaa1111\n- [?] Colour pick — ${TURN_WORDS}\n<!-- /auto session=aaaa1111 -->\n`
+  const newer = `## other-folder\n<!-- auto session=aaaa1111 agent=codex state=working updated=${new Date(NOW).toISOString()} dir=${encodeURIComponent('/work/b')} resume=aaaa1111-synthetic source=turns -->\n### Task aaaa1111\n- [~] Keep going\n<!-- /auto session=aaaa1111 -->\n`
+  const text = older + newer
+  const pending: PendingTurn[] = [{ ...capture('aaaa1111', 'codex', 'demo', TURN_WORDS, START + HOUR), dir: '/work/a' }]
+  const ledger = ledgerOf([{ text: older, at: START }, { text, at: START + HOUR, pending }])
+  const view = viewOf(text, ledger, pending)
+  expect(view.waiting.find(item => item.task !== '')?.dir).toBe('/work/b')
+  expect(view.waiting).toHaveLength(2)
+})
+
 test('a turn block and its inbox copy with no folder stay two cards, as copies with no folder do', () => {
   // With no folder no closed copy can cover the other one, so one Hide could not close both.
   const text = turnBlock(`[?] Colour pick — ${TURN_WORDS}`, null)

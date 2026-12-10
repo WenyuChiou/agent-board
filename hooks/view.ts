@@ -1596,9 +1596,10 @@ export const buildView = (
   // block's card has the task and the label, so the capture adds no second card, and the card's Hide
   // acknowledges the newer of the two records, as a merged card's does, so neither comes back once the
   // block moves on. Copies of different sessions merge later, in mergeCopies (#1829).
-  // Only copies whose own records name one folder fold: a closed copy covers the other by agent, folder
-  // and words, read from each record's own source, and with no folder one Hide could not close both, so
-  // those stay two cards, as copies with no folder do. A folder a row takes from a twin does not count.
+  // Only copies in one folder fold: a closed copy covers the other by agent, folder and words, read from
+  // each record's own source, while a card is keyed by its own folder. So the block's card, the block's
+  // record, the capture and its record all name the same folder, or one Hide could not close both, and the
+  // copies stay two cards, as copies with no folder do (a row can take its folder from a twin).
   type Seen = { scope: string; folder: string | null; at: number; rank: number }
   const folderKey = (dir: string | null | undefined): string | null => dir === null || dir === undefined || dir.trim() === '' ? null : folderOf(dir)
   const seenAt = (record: QuestionRecord, rank: number): Seen => ({ scope: record.scope, folder: folderKey(recordFolder(record)), at: record.firstObserved, rank })
@@ -1614,10 +1615,10 @@ export const buildView = (
   for (const [rank, record] of blockIds.size === 0 ? [] : (observed?.ledger.records ?? []).entries()) {
     if (blockIds.has(record.id) && !blockSeen.has(record.id) && record.isUnresolved) blockSeen.set(record.id, seenAt(record, rank))
   }
-  const blockAsking = (seen: Seen, words: readonly string[]): WaitingItem | undefined =>
-    blockSeen.size === 0 || seen.folder === null ? undefined : waiting.find(item => {
+  const blockAsking = (seen: Seen, dir: string | undefined, words: readonly string[]): WaitingItem | undefined =>
+    blockSeen.size === 0 || seen.folder === null || folderKey(dir) !== seen.folder ? undefined : waiting.find(item => {
       const own = item.questionId === undefined ? undefined : blockSeen.get(item.questionId)
-      return own !== undefined && own.scope === seen.scope && own.folder === seen.folder && askWords(item.text, item.note, item.isNoteAsked === true).some(asked => words.includes(asked))
+      return own !== undefined && own.scope === seen.scope && own.folder === seen.folder && folderKey(item.dir) === seen.folder && askWords(item.text, item.note, item.isNoteAsked === true).some(asked => words.includes(asked))
     })
   const shownInBlock = new Set<string>()
   const foldedHide = new Map<string, Seen & { id: string }>()
@@ -1630,7 +1631,7 @@ export const buildView = (
     if (id === undefined || waiting.some(item => item.questionId === id)) return []
     const parts = splitNote(turn.text)
     const seen = seenOf(id)
-    const block = seen === undefined ? undefined : blockAsking(seen, askWords(parts.text, parts.note))
+    const block = seen === undefined ? undefined : blockAsking(seen, turn.dir, askWords(parts.text, parts.note))
     if (block?.questionId !== undefined && seen !== undefined) {
       shownInBlock.add(id)
       const newest = foldedHide.get(block.questionId) ?? blockSeen.get(block.questionId)
