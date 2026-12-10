@@ -177,3 +177,19 @@ test('hermes-plugin: a live record left by a crashed process does not stop the n
 test('hermes-plugin: a session change with a claim or a pending ACK gives the new session nothing of the old one', () => { run(['SessionChange']) })
 
 test('hermes-plugin: CLI exit during a pending delivery ends the mailbox, removes the record and injects nothing', () => { run(['Exit', 'ExitDuringTake']) })
+
+test('hermes-plugin: a CLI with no running flag gets no injection, and the claim goes back', () => { run(['BusyFlag.test_missing']) })
+
+test('hermes-plugin: a running flag whose read raises gets no injection, and the claim goes back', () => { run(['BusyFlag.test_read_raises']) })
+
+test('hermes-plugin: a running flag that is not exactly False (None, 0, an empty string, 1, a string, an object) gets no injection, and the claim goes back', () => { run(['BusyFlag.test_not_exactly_false']) })
+
+test('hermes-plugin: a running flag that goes missing while a take is in flight gets no injection, and the claim goes back', () => { run(['BusyFlag.test_missing_during_take']) })
+
+test('hermes-plugin: an answer given back for an unreadable running flag is injected once after the flag reads False', () => { run(['BusyFlag.test_flag_reads_false_later']) })
+
+test('hermes-plugin: a claim kept after a failed give-back for an unreadable running flag is injected once inside its lease after the flag reads False, with no second take', () => { run(['BusyFlag.test_kept_claim_injected_once']) })
+
+test('hermes-plugin: a kept claim offered again while the running flag is still unreadable is not injected and goes back', () => { run(['BusyFlag.test_kept_claim_goes_back']) })
+
+test('hermes-plugin: an unreadable running flag is logged once over repeated ticks, and a flag that reads True or False logs nothing', () => { run(['BusyFlag.test_logged_once']) })
