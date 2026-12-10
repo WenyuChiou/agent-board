@@ -1,5 +1,23 @@
 # Set up the local board from any agent
 
+With Node.js 22+, run these commands in a terminal:
+
+```sh
+npx @wenyuchiou/agent-board@next setup
+```
+
+Then open a new session of your agent and run:
+
+```sh
+npx @wenyuchiou/agent-board@next
+```
+
+Answer `Set these up? [Y/n]` to install. To update a setup install, run the second command again; it asks only when it needs a choice.
+
+If you installed the Claude Code plugin, update the plugin in Claude Code and reload it, then run `/progress connect`.
+
+## Set up from a checkout
+
 Use Node.js 18+ and a checkout of this repository, or the npm package (Node.js 22+,
 [below](#install-with-npm)). The same entry point previews every
 applicable target before applying any change:
@@ -263,7 +281,7 @@ is from its records (`scripts/install-place.mjs`): the home it was set up for an
 agent, whatever `CODEX_HOME`, `GROK_HOME` and the like name now. It does this only when the records
 name one home, every recorded folder is still there, every recorded file is in that home, the data
 folder or the agent's own folder, and a record's `hostDir` and `config` agree; OpenCode, OpenClaw,
-DeepSeek and Hermes are updated only from the home they were set up in. The home is the one a record
+DeepSeek and Hermes are updated only from the home they were set up in, and only when their own files lie in this home: a folder of one of them under a data folder outside this home keeps the notice (the board's own files in that data folder are fine). The home is the one a record
 names (where its config sits, or the shared skill it recorded); with none named, an agent whose folder
 lies under this home is updated for this home, and any other keeps the notice, whose command still
 names this home's `setup --update`. When setup asks, answer anything but `y` and

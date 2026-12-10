@@ -48,7 +48,10 @@ const TAIL_SLACK_MS = 240000
 // while each answer takes a minute or more.
 const GROWTH_SHARE = 0.5
 const SETTLE_MS = 20000
-const SETTLED_LINES = 3
+// What the levels-off check needs from SETTLE_MS after the archive on: lines to fit a straight line
+// through, and the requests they are spread over (a normal tail serves about 1,400, see LEVEL_LIMIT).
+const SETTLED_LINES = 6
+const SETTLED_REQUESTS = 600
 const ENDED_EVERY = 12
 const POLL_GAP_MS = 500
 const POLL_LIMIT_MS = 15000
@@ -291,6 +294,9 @@ const soak = async ({ minutes, out }) => {
     probeDir = join(world.root, 'probe')
     mkdirSync(probeDir)
     world.env.E2E_SOAK_PROBE_DIR = probeDir
+    // Each memory line of the board processes also holds the heap after a full collection, which the
+    // levels-off check reads in place of resident memory.
+    world.env.E2E_SOAK_PROBE_GC = '1'
     world.env.NODE_OPTIONS += ` --import=${pathToFileURL(fileURLToPath(new URL('./lib/soak-probe.mjs', import.meta.url))).href}`
 
     // Writers go through a rename, as a host's reporter does, so a board read never meets half a file.
@@ -365,7 +371,7 @@ const soak = async ({ minutes, out }) => {
           try {
             const row = JSON.parse(line)
             if (row.pid !== (role === 'serve' ? server.pid : watch.child.pid)) continue
-            next[role].push({ t: row.at - epoch0, rss: row.rss, heapUsed: row.heapUsed, ops: Object.values(row.ops).reduce((sum, value) => sum + value, 0), requests: row.requests })
+            next[role].push({ t: row.at - epoch0, rss: row.rss, heapUsed: row.heapUsed, heapAfterGc: row.heapAfterGc, ops: Object.values(row.ops).reduce((sum, value) => sum + value, 0), requests: row.requests })
           } catch {}
         }
       }
@@ -441,7 +447,7 @@ const soak = async ({ minutes, out }) => {
         firstSize: answered[0]?.size, lastSize: answered.at(-1)?.size,
       }
       report.memory = {
-        serve: samples.serve.map(one => ({ seconds: Math.round(one.t / 1000), bytes: one.rss })),
+        serve: samples.serve.map(one => ({ seconds: Math.round(one.t / 1000), bytes: one.rss, requests: one.requests, heapAfterGcKb: Number.isFinite(one.heapAfterGc) ? Math.round(one.heapAfterGc / 1024) : undefined })),
         watch: samples.watch.map(one => ({ seconds: Math.round(one.t / 1000), bytes: one.rss })),
       }
       report.terminalBoard = { frames: watch.frames, framesAfterArchive: state.watchFramesAtArchive === undefined ? undefined : watch.frames - state.watchFramesAtArchive, alive: watch.child.exitCode === null && watch.child.signalCode === null }
@@ -638,7 +644,7 @@ const soak = async ({ minutes, out }) => {
       }
       // One look at the board gives every stopped card's key and fingerprint; none of them changes meanwhile.
       let look = { status: 0, json: {} }
-      for (let attempt = 1; attempt <= 3 && isRunning() && look.json.model === undefined; attempt += 1) look = await call('/api/board')
+      for (let attempt = 1; attempt <= 3 && isRunning() && look.json.model === undefined; attempt += 1) look = await call('/api/board?shelves=all')
       const rows = look.json.model === undefined ? [] : [...look.json.model.groups.flatMap(group => group.rows), ...look.json.model.stopped, ...look.json.model.idle]
       for (const [at, number] of ended.entries()) {
         if (!isRunning()) break
@@ -701,9 +707,10 @@ const soak = async ({ minutes, out }) => {
       state.watchFramesAtArchive = watch.frames
       setPhase('tail')
       // The tail lasts the planned time, and then until the preservation check has its polls and the
-      // levels-off check its memory lines, but never past the slack.
-      const settledLines = () => samples.serve.filter(one => one.t >= state.archiveEndAt + SETTLE_MS).length
-      const isTailDone = () => since() >= total + TAIL_SLACK_MS || (since() >= total && tailPolls().length >= TAIL_POLLS && settledLines() >= SETTLED_LINES)
+      // levels-off check its memory lines and the requests they span, but never past the slack.
+      const settledRows = () => samples.serve.filter(one => one.t >= state.archiveEndAt + SETTLE_MS)
+      const settledRequests = () => { const rows = settledRows(); return rows.length < 2 ? 0 : rows.at(-1).requests - rows[0].requests }
+      const isTailDone = () => since() >= total + TAIL_SLACK_MS || (since() >= total && tailPolls().length >= TAIL_POLLS && settledRows().length >= SETTLED_LINES && settledRequests() >= SETTLED_REQUESTS)
       while (isRunning() && !isTailDone()) await sleep(250)
     }
 
@@ -830,13 +837,14 @@ const soak = async ({ minutes, out }) => {
       outcomes.watch = { ok: isWatchAlive && after >= 1 && watch.headed >= 1, line: `The terminal board is ${isWatchAlive ? 'still running' : 'gone'} and drew ${after} screens after the archive phase (${watch.frames} in all).${watch.errors ? ` It said: ${watch.errors.trim().split('\n').at(-1)}` : ''}` }
     }
 
-    // Nothing grows once the archive is done, so from SETTLE_MS after it the server should set no new high.
+    // Nothing is added once the archive is done, so from SETTLE_MS after it what the server still holds after
+    // a full collection should not keep rising. Resident memory (before, after) is only told (levelOutcome).
     const settled = state.archiveEndAt === undefined ? [] : serveSamples.filter(one => one.t >= state.archiveEndAt + SETTLE_MS)
     const before = state.archiveEndAt === undefined ? undefined : peakRss(serveSamples, 0, state.archiveEndAt)
     const after = settled.length === 0 ? undefined : Math.max(...settled.map(one => one.rss))
     if (isProbeSilent) outcomes.level = silentProbe
     else if (state.archiveEndAt === undefined) outcomes.level = { skipped: 'The run ended before the archive phase was done.' }
-    else outcomes.level = levelOutcome({ before, after, settled: settled.length, needed: SETTLED_LINES, settleSeconds: SETTLE_MS / 1000, archiveMinutes: Math.round((state.archiveEndAt - state.archiveStartAt) / 6000) / 10, isOpsHeld, hold: HOLDS.ops })
+    else outcomes.level = levelOutcome({ before, after, settled: settled.length, points: settled.map(one => ({ requests: one.requests, bytes: one.heapAfterGc })), needed: SETTLED_LINES, fewestRequests: SETTLED_REQUESTS, settleSeconds: SETTLE_MS / 1000, archiveMinutes: Math.round((state.archiveEndAt - state.archiveStartAt) / 6000) / 10, isOpsHeld, hold: HOLDS.ops })
 
     report.checks = await classifySoakChecks({ outcomes, titles: TITLES, holds: HOLDS, minutes, knownFailure })
   } catch (error) {

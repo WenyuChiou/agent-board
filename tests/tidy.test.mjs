@@ -141,8 +141,9 @@ const startCliServe = async (world, extraEnv = {}) => {
   const port = Number(url.port)
   const token = url.searchParams.get('t')
   const call = (method, target, body) => new Promise((resolveReq, rejectReq) => {
+    const requestPath = method === 'GET' && target === '/api/board' ? '/api/board?shelves=all' : target
     const req = request({
-      host: '127.0.0.1', port, method, path: target, agent: false,
+      host: '127.0.0.1', port, method, path: requestPath, agent: false,
       headers: { host: `127.0.0.1:${port}`, 'x-board-token': token, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
     }, res => {
       let data = ''

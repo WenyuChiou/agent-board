@@ -92,9 +92,9 @@ test('--status, the terminal board and --json count the queued answer as the pag
   assert.equal(boardStatus(source, now, EN), EN.boardStatusLine(2, 0))
 
   const terminal = boardText(view(), [], EN, { width: 100, isColor: false, messaging }).split('\n')[0]
-  assert.match(terminal, new RegExp(`● 1 ${EN.countWaiting}`))
+  assert.match(terminal, new RegExp(`⚠ 1 ${EN.countWaiting}`))
   assert.ok(terminal.includes(`◌ ${EN.boardQueuedCount(1)}`), terminal)
-  assert.match(boardText(view(), [], EN, { width: 100, isColor: false }).split('\n')[0], new RegExp(`● 2 ${EN.countWaiting}`))
+  assert.match(boardText(view(), [], EN, { width: 100, isColor: false }).split('\n')[0], new RegExp(`⚠ 2 ${EN.countWaiting}`))
 
   const document = boardDocument(view(), [], [], EN, '/synthetic-home', false, now, group, undefined, messaging)
   assert.equal(document.counts.needs, 1)
@@ -132,7 +132,7 @@ test('one file fed to the CLI gives the same count on --status, --json and the t
     assert.equal(json.counts.queued, 1)
     assert.equal(json.queued.length, 1)
     const terminal = run(['--print']).stdout.split('\n')[0]
-    assert.match(terminal, new RegExp(`● 1 ${EN.countWaiting}`))
+    assert.match(terminal, new RegExp(`⚠ 1 ${EN.countWaiting}`))
     assert.ok(terminal.includes(EN.boardQueuedCount(1)), terminal)
     // The three tables carry the new line in the same place.
     assert.equal(ZH_TW.boardQueuedCount(2), '2 項排隊中')
@@ -170,7 +170,7 @@ test('one queued answer hands over its own question only: 1 needs you, 1 queued,
   const counts = boardCounts(twoView(), [], EN, now, messaging)
   assert.deepEqual({ needs: counts.needs, queued: counts.queued }, { needs: 1, queued: 1 })
   const terminal = boardText(twoView(), [], EN, { width: 100, isColor: false, messaging }).split('\n')[0]
-  assert.match(terminal, new RegExp(`● 1 ${EN.countWaiting}`))
+  assert.match(terminal, new RegExp(`⚠ 1 ${EN.countWaiting}`))
   assert.ok(terminal.includes(`◌ ${EN.boardQueuedCount(1)}`), terminal)
   const document = boardDocument(twoView(), [], [], EN, '/synthetic-home', false, now, group, undefined, messaging)
   assert.deepEqual([document.counts.needs, document.counts.queued, document.queued.length, document.needs.length], [1, 1, 1, 1])
@@ -436,7 +436,7 @@ test('a queued answer on a folded waiting-on-others item agrees across boardCoun
   assert.equal(boardStatus(waitSource, now, EN, undefined, '', '', [], messaging), EN.boardStatusLine(1, 0))
 
   const terminal = boardText(waitView, [], EN, { width: 100, isColor: false, messaging }).split('\n')[0]
-  assert.match(terminal, /● 1 waiting/)
+  assert.match(terminal, /⚠ 1 waiting/)
   assert.ok(!terminal.includes('queued'), terminal)
 
   const doc = boardDocument(waitView, [], [], EN, '/synthetic-home', false, now, group, undefined, messaging)

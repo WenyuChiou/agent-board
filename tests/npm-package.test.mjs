@@ -857,7 +857,7 @@ test('every board option is classified as a view or not, and the view list is pi
     '--agent', '--codex-bin', '--codex-dir', '--data-dir', '--deepseek-dir', '--event', '--grok-dir', '--hermes-dir', '--hook-deadline',
     '--hook-event', '--hook-started', '--id', '--legacy-connect-request', '--mailbox', '--messages-dir', '--nonce', '--older', '--openclaw-dir',
     '--opencode-dir', '--progress-file', '--ready-file', '--recovery-owner-created', '--recovery-owner-pid', '--recovery-owner-token',
-    '--recovery-previous-token', '--ref', '--removing', '--session', '--setup-version', '--state', '--summary-b64', '--surface',
+    '--recovery-previous-token', '--ref', '--removing', '--session', '--setup-version', '--state', '--stop-removed-page', '--summary-b64', '--surface',
   ]
   const allViews = new Set([...views, ...valueViews])
   assert.deepEqual(notViews.filter(option => allViews.has(option)), [], 'views and notViews do not overlap')
@@ -1080,6 +1080,23 @@ ${preview.stderr}`)
   assert.equal(preview.stdout.includes(join(f.home, '.config', 'opencode')), false, preview.stdout)
   assert.doesNotMatch(preview.stdout, /conflict/i, preview.stdout)
   assert.equal(readFileSync(install.script, 'utf8'), install.text, 'a declined update writes nothing')
+}))
+
+// #2227: a host that updates only from this home keeps the notice when its folder lies under a data folder outside this home.
+test('an OpenCode folder under a data folder outside this home keeps the notice, and the launcher starts no setup', () => fixture(f => {
+  const root = join(f.box, 'outside data'), opencode = join(root, 'opencode folder')
+  const install = agedInstall(f, [{ agents: 'opencode', args: ['--opencode-dir', opencode] }], { root })
+  const result = openOlder(f, install)
+  assertNotice(install, result)
+  // The launcher prints this line only when it starts setup: a setup that exits before asking or writing still fails here.
+  assert.equal(result.stdout.includes('Checking update'), false, result.stdout)
+  assert.equal(resolve(valueOf(argvOf(f, noticeCommands(result.stderr)[0]), '--opencode-dir') ?? ''), resolve(opencode), result.stderr)
+}))
+
+test('an OpenCode folder in this home updates without asking, whatever data folder outside this home holds it', () => fixture(f => {
+  const root = join(f.box, 'outside data')
+  const install = agedInstall(f, [{ agents: 'opencode' }], { root })
+  assertUpdated(install, openOlder(f, install))
 }))
 
 test('records made for two homes in one data folder keep the notice, and the launcher starts no setup', () => fixture(f => {
