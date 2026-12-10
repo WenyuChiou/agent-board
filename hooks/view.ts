@@ -1699,7 +1699,11 @@ export const buildView = (
   }
   const aged = (item: WaitingItem): WaitingItem => {
     const record = recordOf.get(item.questionId ?? '')
-    const at = record === undefined ? questionTime(item.askedAt ?? item.at) : questionTime(item.askedAt !== undefined && item.askedAt <= now ? item.askedAt : undefined, askedAt(record))
+    const own = record === undefined ? questionTime(item.askedAt ?? item.at) : questionTime(item.askedAt !== undefined && item.askedAt <= now ? item.askedAt : undefined, askedAt(record))
+    // A folded card is the question as last asked: a newer copy gives it its time, so words asked again today are not
+    // filed under Older by the block's first ask (#1829).
+    const capture = item.hideKey !== '' && foldedIds.has(item.hideKey) ? recordOf.get(item.hideKey) : undefined
+    const at = capture === undefined ? own : Math.max(own, askedAt(capture))
     const age = questionAge(at, now)
     // Waiting on others has its own shelf in the shared board model.
     return { ...item, askedAt: at, ageStage: item.kind === 'wait' ? 'pending' : age.stage, when: age.age === null ? s.questionAgeUnknown : relativeTime(at, now, s), ...(item.at === undefined && record !== undefined ? { at: record.firstObserved } : {}), dir: item.dir ?? recordFolder(record) ?? null }

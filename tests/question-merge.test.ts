@@ -286,6 +286,16 @@ test('a stopped capture that has left the inbox stays its own card under Older a
   expect([...view.waiting, ...(view.reminder ?? []), ...(view.older ?? [])].map(item => item.questionId)).toContain(stopped)
 })
 
+test('a question asked again today folds into its older block card with today\'s age, not the first ask\'s', () => {
+  const asked = turnBlock(`[?] Colour pick — ${TURN_WORDS}`)
+  const pending = [capture('aaaa1111', 'codex', 'demo', TURN_WORDS, NOW)]
+  // The block has asked these words for six days; the session asks them again now.
+  const ledger = ledgerOf([{ text: asked, at: NOW - 6 * 24 * HOUR }, { text: asked, at: NOW, pending }])
+  const view = viewOf(asked, ledger, pending)
+  expect(view.waiting.map(item => item.task)).toEqual(['Task aaaa1111'])
+  expect([...(view.reminder ?? []), ...(view.older ?? [])]).toHaveLength(0)
+})
+
 test('a turn block with no folder of its own folds no capture, even when its twin gives the row a folder', () => {
   // An older twin of the same session has the folder; the asking block has none of its own, so its record has
   // no folder and no closed copy could cover the capture after one Hide.
