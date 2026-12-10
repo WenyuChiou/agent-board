@@ -252,6 +252,18 @@ test('hiding the one card of a turn block and its inbox copy keeps both closed a
   expect([...left.waiting, ...(left.reminder ?? []), ...(left.older ?? [])]).toHaveLength(0)
 })
 
+test('a capture that has left the inbox while its block still asks stays folded into the block\'s card', () => {
+  const asked = turnBlock(`[?] Colour pick — ${TURN_WORDS}`)
+  const pending = [capture('aaaa1111', 'codex', 'demo', TURN_WORDS, START + HOUR)]
+  const ledger = ledgerOf([{ text: asked, at: START }, { text: asked, at: START + HOUR, pending }])
+  // The capture is gone from the inbox; its record is still open, and so is the block's.
+  const view = viewOf(asked, ledger, [])
+  const cards = [...view.waiting, ...(view.reminder ?? []), ...(view.older ?? [])]
+  expect(cards.map(item => item.task)).toEqual(['Task aaaa1111'])
+  const hidden = viewOf(asked, ledger, [], [cards[0]?.hideKey ?? ''])
+  expect([...hidden.waiting, ...(hidden.reminder ?? []), ...(hidden.older ?? [])]).toHaveLength(0)
+})
+
 test('a turn block with no folder of its own folds no capture, even when its twin gives the row a folder', () => {
   // An older twin of the same session has the folder; the asking block has none of its own, so its record has
   // no folder and no closed copy could cover the capture after one Hide.

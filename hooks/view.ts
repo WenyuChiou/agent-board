@@ -1622,20 +1622,25 @@ export const buildView = (
     })
   const shownInBlock = new Set<string>()
   const foldedHide = new Map<string, Seen & { id: string }>()
+  const inboxIds = new Set<string>()
+  const foldInto = (block: WaitingItem, seen: Seen, id: string): void => {
+    shownInBlock.add(id)
+    const newest = foldedHide.get(block.questionId ?? '') ?? blockSeen.get(block.questionId ?? '')
+    if (block.questionId !== undefined && newest !== undefined && isNewer(seen, newest)) foldedHide.set(block.questionId, { ...seen, id })
+  }
   const inbox = pending.filter(turn => turn.isQuestion && turn.id !== undefined && !(turn.replied !== undefined && turn.replied > turn.at)).flatMap(turn => {
     if (replyFor(turn.agent, turn.id!, turn.session, turn.sourceAt ?? turn.at) !== undefined) return []
     const updated = inactiveScopes.get(questionScope(turn.project, turn.agent, turn.id ?? ''))
     if (updated !== undefined && turn.at <= updated) return []
     const scope = questionScope(turn.project, turn.agent, turn.id ?? '')
     const id = observed?.keys[pendingQuestionSlot(scope, turn.text)] ?? observed?.ledger.records.find(record => record.scope === scope && record.isUnresolved && record.producerSources?.includes(JSON.stringify(turn)))?.id
+    if (id !== undefined) inboxIds.add(id)
     if (id === undefined || waiting.some(item => item.questionId === id)) return []
     const parts = splitNote(turn.text)
     const seen = seenOf(id)
     const block = seen === undefined ? undefined : blockAsking(seen, turn.dir, askWords(parts.text, parts.note))
     if (block?.questionId !== undefined && seen !== undefined) {
-      shownInBlock.add(id)
-      const newest = foldedHide.get(block.questionId) ?? blockSeen.get(block.questionId)
-      if (newest !== undefined && isNewer(seen, newest)) foldedHide.set(block.questionId, { ...seen, id })
+      foldInto(block, seen, id)
       return []
     }
     // The list or refusal its block gave stays with the question after the block is gone (#1630).
@@ -1645,6 +1650,18 @@ export const buildView = (
     const kept = keptRecord?.options
     return [{ key: `inbox::${id}`, questionId: id, dir: turn.dir ?? null, project: turn.project, task: '', context: '', ...parts, when: '', at: turn.at, askedAt: turn.sourceAt ?? turn.at, ...(turn.isClosed === true ? { auto: 'ended' as const } : {}), ...askOf(parts.text, parts.note, kept === undefined ? { guessed: keptRecord?.guessed } : { options: optionsGiven(validOptions(kept)) }), where: 'other' as const, agent: turn.agent, session: turn.id ?? '', sessionId: null, resumeVia: null, reopen: null, hideKey: id, step: null, target: null }]
   })
+  // A capture that has left the inbox keeps its open record, which the block's card still shows: it folds
+  // as the live capture did, or the record would come back under Older as a second card.
+  const checked = new Set<string>()
+  for (const [rank, record] of blockSeen.size === 0 ? [] : (observed?.ledger.records ?? []).entries()) {
+    if (checked.has(record.id)) continue
+    checked.add(record.id)
+    if (!record.isUnresolved || record.source?.kind !== 'inbox' || inboxIds.has(record.id) || blockSeen.has(record.id)) continue
+    const parts = splitNote(record.source.text)
+    const seen = seenAt(record, rank)
+    const block = blockAsking(seen, recordFolder(record) ?? undefined, askWords(parts.text, parts.note))
+    if (block !== undefined) foldInto(block, seen, record.id)
+  }
   const isRepliedMine = mine !== null && mine.replied !== undefined && Number.isFinite(mine.replied) && (mine.updated === null || mine.replied >= (mine.updated ?? 0))
   const own = mine === null || mine.isRun === true ? [] : ownWaiting(mine, observed?.keys, scopeOf(mine.project, mine.agent || 'claude', shortId(mine.sessionId), mine.resume ?? (mine.sessionId.length > 8 ? mine.sessionId : null))).flatMap(item => {
     if (!isRepliedMine || item.native !== undefined) return [{ ...item, questionId: item.hideKey }]
