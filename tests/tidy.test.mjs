@@ -418,6 +418,40 @@ const lockFile = ${JSON.stringify(lockFile)}
 const delay = ms => new Promise(done => setTimeout(done, ms))
 const landed = () => readdirSync(workDir).filter(name => name.includes('-questions-source-') && name.endsWith('.json'))
 const writeLiveLock = () => writeFileSync(lockFile, JSON.stringify({ version: 1, pid: process.pid, started: Date.now(), token: '1'.repeat(32) }))
+const holdRetryTimers = () => {
+  const realSetTimeout = globalThis.setTimeout
+  const realClearTimeout = globalThis.clearTimeout
+  const held = []
+  globalThis.setTimeout = (fn, ms = 0, ...args) => {
+    if (Number(ms) >= 50) {
+      const token = {
+        cleared: false,
+        unref() { return token },
+        fire() { if (!token.cleared) fn(...args) },
+      }
+      held.push(token)
+      return token
+    }
+    return realSetTimeout(fn, ms, ...args)
+  }
+  globalThis.clearTimeout = handle => {
+    if (handle && typeof handle === 'object' && 'cleared' in handle) {
+      handle.cleared = true
+      return
+    }
+    return realClearTimeout(handle)
+  }
+  return {
+    held,
+    restore() {
+      globalThis.setTimeout = realSetTimeout
+      globalThis.clearTimeout = realClearTimeout
+    },
+    releaseAll() {
+      for (const token of held.splice(0)) token.fire()
+    },
+  }
+}
 const countCaptureBusyLines = fn => {
   let count = 0
   const real = process.stderr.write.bind(process.stderr)
@@ -503,6 +537,7 @@ test('a background capture flush backs off on a busy question lock without spinn
         if (String(chunk).includes('could not write queued question capture')) stderrCount += 1
         return realWrite(chunk, ...rest)
       }
+      const timers = holdRetryTimers()
       try {
         const started = performance.now()
         const firstView = runtime.view()
@@ -514,6 +549,7 @@ test('a background capture flush backs off on a busy question lock without spinn
         assert.equal(runtime.pendingQuestionCaptures.size, 6)
         assert.equal(landed().length, 0)
         assert.equal(stderrCount, 1, 'only one LOCK_BUSY failure per busy period before backoff, got ' + stderrCount)
+        assert.equal(timers.held.length, 1, 'retry timer must be armed while lock is busy')
         assert.equal(JSON.stringify(firstView).includes('Backoff ask 1'), true)
 
         // Calling view() while the retry timer is armed must not call setImmediate or attempt another flush.
@@ -549,9 +585,11 @@ test('a background capture flush backs off on a busy question lock without spinn
         assert.equal(runtime.pendingQuestionCaptures.size, 6)
         assert.equal(stderrCount, 1, 'repeated view while backed off must not spin flush attempts, got ' + stderrCount)
       } finally {
+        timers.restore()
         process.stderr.write = realWrite
         try { unlinkSync(lockFile) } catch {}
       }
+      timers.releaseAll()
       const deadline = Date.now() + 5_000
       while (Date.now() < deadline && (runtime.pendingQuestionCaptures.size > 0 || landed().length < 6)) await delay(25)
       assert.equal(runtime.pendingQuestionCaptures.size, 0, 'retry timer must drain all queued captures after lock release')
@@ -594,45 +632,50 @@ test('a background capture flush backs off on a busy question lock without spinn
           },
         })
       }
+      const timers = holdRetryTimers()
       let stderrCount = 0
       const started = performance.now()
       try {
-        stderrCount = countCaptureBusyLines(() => runtime.flushQuestionCaptures(5))
-      } finally {
-        delete secondCapture.disposition
-        secondCapture.disposition = realDisposition
-        for (const entry of laterSpies) {
-          delete entry.cap.disposition
-          entry.cap.disposition = entry.real
+        try {
+          stderrCount = countCaptureBusyLines(() => runtime.flushQuestionCaptures(5))
+        } finally {
+          delete secondCapture.disposition
+          secondCapture.disposition = realDisposition
+          for (const entry of laterSpies) {
+            delete entry.cap.disposition
+            entry.cap.disposition = entry.real
+          }
         }
-      }
-      const elapsedMs = performance.now() - started
-      assert.ok(elapsedMs < 500, 'mid-tick flush contention waited ' + elapsedMs + ' ms')
-      assert.equal(landed().length, 1, 'only item 1 should land before LOCK_BUSY breaks loop')
-      assert.equal(runtime.pendingQuestionCaptures.size, 4, 'items 2-5 remain queued')
-      assert.equal(reachedAfterBusy, 0, 'items 3-5 must not be reached after item 2 hits LOCK_BUSY')
-      assert.equal(stderrCount, 1, 'only one busy error before stopping tick')
+        const elapsedMs = performance.now() - started
+        assert.ok(elapsedMs < 500, 'mid-tick flush contention waited ' + elapsedMs + ' ms')
+        assert.equal(landed().length, 1, 'only item 1 should land before LOCK_BUSY breaks loop')
+        assert.equal(runtime.pendingQuestionCaptures.size, 4, 'items 2-5 remain queued')
+        assert.equal(reachedAfterBusy, 0, 'items 3-5 must not be reached after item 2 hits LOCK_BUSY')
+        assert.equal(stderrCount, 1, 'only one busy error before stopping tick')
+        assert.equal(timers.held.length, 1, 'mid-tick LOCK_BUSY must arm one retry timer')
 
-      // Verify the setImmediate already queued by runtime.view() skips flushing while retry timer is armed.
-      let staleImmediateReads = 0
-      Object.defineProperty(secondCapture, 'disposition', {
-        configurable: true,
-        get() {
-          staleImmediateReads += 1
-          return realDisposition
-        },
-      })
-      try {
-        await new Promise(done => setImmediate(done))
-        await new Promise(done => setImmediate(done))
+        // Verify the setImmediate already queued by runtime.view() skips flushing while retry timer is armed.
+        let staleImmediateReads = 0
+        Object.defineProperty(secondCapture, 'disposition', {
+          configurable: true,
+          get() {
+            staleImmediateReads += 1
+            return realDisposition
+          },
+        })
+        try {
+          await new Promise(done => setImmediate(done))
+          await new Promise(done => setImmediate(done))
+        } finally {
+          delete secondCapture.disposition
+          secondCapture.disposition = realDisposition
+        }
+        assert.equal(staleImmediateReads, 0, 'already-queued setImmediate callback must skip flushing while retry timer is armed')
       } finally {
-        delete secondCapture.disposition
-        secondCapture.disposition = realDisposition
+        timers.restore()
+        try { unlinkSync(lockFile) } catch {}
       }
-      assert.equal(staleImmediateReads, 0, 'already-queued setImmediate callback must skip flushing while retry timer is armed')
-
-      // Unlock with no extra view(): armed retry timer must land remaining 4 captures.
-      try { unlinkSync(lockFile) } catch {}
+      timers.releaseAll()
       const deadline = Date.now() + 5_000
       while (Date.now() < deadline && (runtime.pendingQuestionCaptures.size > 0 || landed().length < 5)) await delay(25)
       assert.equal(runtime.pendingQuestionCaptures.size, 0, 'retry timer must finish draining items 2-5')
