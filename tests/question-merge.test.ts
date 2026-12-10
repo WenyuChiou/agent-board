@@ -277,6 +277,23 @@ test('a question an older twin carries folds no capture when the row shows the n
   expect(view.waiting).toHaveLength(2)
 })
 
+test('hiding a folded card closes its capture when another session asked the same words in between', () => {
+  // Block (session A), then the same words in session B, then A's capture: the folded card is A's newest
+  // ask, so it is the card the merge keeps and its Hide acknowledges the capture, the newest record.
+  const asked = turnBlock(`[?] Colour pick — ${TURN_WORDS}`)
+  const quiet = turnBlock('[~] Keep going')
+  const other = block('bbbb2222', 'codex', 'demo', TURN_WORDS)
+  const pending = [capture('aaaa1111', 'codex', 'demo', TURN_WORDS, START + 2 * HOUR)]
+  const passes = [{ text: asked, at: START }, { text: asked + other, at: START + HOUR }, { text: asked + other, at: START + 2 * HOUR, pending }]
+  const ledger = ledgerOf(passes)
+  const cards = viewOf(asked + other, ledger, pending).waiting
+  expect(cards).toHaveLength(1)
+  const key = cards[0]?.hideKey ?? ''
+  const moved = ledgerOf([...passes, { text: quiet + other, at: START + 3 * HOUR, pending }])
+  const after = viewOf(quiet + other, moved, pending, [key])
+  expect([...after.waiting, ...(after.reminder ?? []), ...(after.older ?? [])]).toHaveLength(0)
+})
+
 test('a turn block and its inbox copy with no folder stay two cards, as copies with no folder do', () => {
   // With no folder no closed copy can cover the other one, so one Hide could not close both.
   const text = turnBlock(`[?] Colour pick — ${TURN_WORDS}`, null)

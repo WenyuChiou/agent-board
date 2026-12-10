@@ -1663,9 +1663,13 @@ export const buildView = (
     rankOf.set(record.id, index)
   }
   const isResolved = (item: WaitingItem): boolean => recordOf.get(item.questionId ?? '')?.isUnresolved === false
-  const firstSeen = (item: WaitingItem): number => recordOf.get(item.questionId ?? '')?.firstObserved ?? 0
   const recordScopeOf = (item: WaitingItem): string => recordOf.get(item.questionId ?? '')?.scope ?? ''
-  const seenAs = (item: WaitingItem) => ({ at: firstSeen(item), rank: rankOf.get(item.questionId ?? '') ?? -1, scope: recordScopeOf(item) })
+  // A folded card is its session's newest ask: the merge with other sessions reads the capture's record.
+  const foldedIds = new Set([...foldedHide.values()].map(fold => fold.id))
+  const seenAs = (item: WaitingItem) => {
+    const id = item.hideKey !== '' && foldedIds.has(item.hideKey) ? item.hideKey : item.questionId ?? ''
+    return { at: recordOf.get(id)?.firstObserved ?? 0, rank: rankOf.get(id) ?? -1, scope: recordScopeOf(item) }
+  }
   const aged = (item: WaitingItem): WaitingItem => {
     const record = recordOf.get(item.questionId ?? '')
     const at = record === undefined ? questionTime(item.askedAt ?? item.at) : questionTime(item.askedAt !== undefined && item.askedAt <= now ? item.askedAt : undefined, askedAt(record))
