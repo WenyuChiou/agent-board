@@ -9536,6 +9536,8 @@ export const LINES = [
 "`);",
 "          return false;",
 "        }",
+"        if (isAbsolute15(script) && isGone(script))",
+"          return false;",
 "        const ready = flag(\"--ready-file\");",
 "        if (process.platform === \"win32\" && ready !== undefined) {",
 "          if (dirname17(resolve19(ready)) !== dirname17(file) || !/^\\.agent-board-ready-[0-9a-f-]+\\.tmp$/i.test(basename13(ready)) || !isRegularFile(ready))",

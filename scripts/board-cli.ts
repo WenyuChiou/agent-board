@@ -2868,6 +2868,12 @@ const serveChild = (): void => {
           if ((error as NodeJS.ErrnoException).code !== 'EEXIST') serveChildError(`${error instanceof RuntimeFolderTimeoutError || isTimeout(error) ? s.serveRuntimeCheckTimeout : isDenied ? s.serveRuntimeDenied : s.serveRuntimePrivate}\n`)
           return false
         }
+        // A connector remove that takes this page's board script hands the stop to a child that looks for this record once
+        // (#2146). A page still starting writes its record after that look, so it looks for its own script now, after the record
+        // is out, and does not start when the script is gone: the remove takes the script before its child looks, so either the
+        // child finds this record or this look finds the script gone (#2415). Only a missing script counts, as for the remove; the
+        // record goes with the stop, before any address is announced.
+        if (isAbsolute(script) && isGone(script)) return false
         const ready = flag('--ready-file')
         if (process.platform === 'win32' && ready !== undefined) {
           // Only a pre-created file in this board's private folder may carry the token. A launcher
