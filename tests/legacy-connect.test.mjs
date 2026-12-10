@@ -2526,3 +2526,142 @@ test('the removed board\'s page stop closes only a record of at most 16 KiB, nev
     ports.kill()
   }
 }))
+
+// A connector remove that takes the board script hands the page's stop to a child that looks for the page's address record
+// once (#2146). A page that is still starting writes its record after that look, so the page looks for its own board script
+// right after its record is out, and a page whose script is gone stops there (#2415). A preload in the page's own process
+// (`--serve-child`) acts once Node has read the page's script and before any board code runs: `unlink` deletes that script,
+// as the remove does, and `lock` makes its folder unreadable. So the script is gone, or unreadable, before the page writes its
+// record, however long the rest of the start takes.
+const afterScriptLoads = home => {
+  const file = join(home, 'after-script-loads.mjs')
+  writeFileSync(file, [
+    "import { registerHooks } from 'node:module'",
+    "import { chmodSync, realpathSync, unlinkSync } from 'node:fs'",
+    "import { dirname } from 'node:path'",
+    "import { fileURLToPath } from 'node:url'",
+    "if (process.argv.includes('--serve-child')) {",
+    '  const script = realpathSync.native(process.argv[1])',
+    '  const action = process.env.SYNTHETIC_AFTER_SCRIPT_LOADS',
+    '  const hooks = registerHooks({ load(url, context, next) {',
+    '    const loaded = next(url, context)',
+    "    if (url.startsWith('file:') && realpathSync.native(fileURLToPath(url)) === script) {",
+    '      hooks.deregister()',
+    "      if (action === 'unlink') unlinkSync(script)",
+    "      if (action === 'lock') chmodSync(dirname(script), 0o000)",
+    '    }',
+    '    return loaded',
+    '  } })',
+    '}',
+  ].join('\n'))
+  return pathToFileURL(file).href
+}
+
+// The page prints its address once it has written its record, and exits at once when it does not start: whichever comes
+// first settles the start.
+const pageStart = (f, script, env) => {
+  const page = spawn(process.execPath, ['--import', afterScriptLoads(f.home), script, '--progress-file', f.progress, '--serve-child'], { cwd: f.home, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+  let out = ''
+  let err = ''
+  page.stderr.setEncoding('utf8').on('data', text => { err += text })
+  const settled = new Promise(done => {
+    page.stdout.setEncoding('utf8').on('data', text => {
+      out += text
+      const url = /http:\/\/127\.0\.0\.1:\d+\/\?t=[\w-]+/.exec(out)?.[0]
+      if (url !== undefined) done({ url })
+    })
+    page.once('exit', code => done({ code, out, err }))
+  })
+  return { page, settled }
+}
+
+const pageRecords = f => {
+  const folder = join(f.home, '.cache', 'agent-board')
+  return existsSync(folder) ? readdirSync(folder).filter(name => /^agent-board-[0-9a-f]{16}\.json$/.test(name)).map(name => join(folder, name)) : []
+}
+
+test('a page stops itself when its own board script is gone as it writes its address record, and only then (#2415)', () => fixture(async f => {
+  const env = { ...process.env, HOME: f.home, USERPROFILE: f.home, HERMES_HOME: join(f.home, '.hermes'), AGENT_BOARD_TEST_PID: String(process.pid) }
+  delete env.XDG_RUNTIME_DIR
+  delete env.NODE_OPTIONS
+  mkdirSync(dirname(f.progress), { recursive: true })
+  writeFileSync(f.progress, '## Synthetic project\n### Synthetic task\n- [ ] Synthetic step\n')
+  const connected = f.command(f.request('connect'), { env })
+  assert.equal(connected.status, 0, connected.stderr + connected.stdout)
+  const board = join(dirname(f.progress), 'agent-board.mjs')
+  assert.ok(existsSync(board), 'connect wrote the board script')
+  const progress = readFileSync(f.progress, 'utf8')
+  // Another install's board script for the same progress.md, in a folder of its own.
+  const other = join(f.home, 'other')
+  mkdirSync(other)
+  copyFileSync(board, join(other, 'agent-board.mjs'))
+  const pages = []
+  const stopPage = async page => {
+    if (page.exitCode === null && page.signalCode === null) {
+      page.kill()
+      await once(page, 'exit')
+    }
+    for (const record of pageRecords(f)) rmSync(record, { force: true })
+  }
+  try {
+    // The page's own board script is taken before it writes its record: it announces nothing, leaves no record and ends.
+    const gone = pageStart(f, board, { ...env, SYNTHETIC_AFTER_SCRIPT_LOADS: 'unlink' })
+    pages.push(gone.page)
+    const goneStart = await gone.settled
+    assert.ok(!existsSync(board), 'the page\'s board script was taken while it started')
+    assert.equal(goneStart.url, undefined, `the page announced no address: ${goneStart.url}`)
+    assert.equal(goneStart.code, 0, `the page ended by itself: ${goneStart.err}`)
+    assert.deepEqual(pageRecords(f), [], 'and left no address record')
+    assert.equal(readFileSync(f.progress, 'utf8'), progress, 'progress.md stays as it was')
+    // A page whose own script is elsewhere serves, though agent-board.mjs beside progress.md is gone.
+    const elsewhere = pageStart(f, join(other, 'agent-board.mjs'), env)
+    pages.push(elsewhere.page)
+    const elsewhereStart = await elsewhere.settled
+    assert.ok(elsewhereStart.url, `a page whose script is elsewhere announced its address: ${elsewhereStart.err}`)
+    const [record] = pageRecords(f)
+    assert.ok(record, 'and wrote its record')
+    assert.equal(JSON.parse(readFileSync(record, 'utf8')).pid, elsewhere.page.pid, 'its record names it')
+    assert.equal(elsewhere.page.exitCode, null, 'and it keeps running')
+    await stopPage(elsewhere.page)
+    // A page whose script is still there but cannot be read is not counted as gone (POSIX; root reads any folder).
+    if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+      const locked = pageStart(f, join(other, 'agent-board.mjs'), { ...env, SYNTHETIC_AFTER_SCRIPT_LOADS: 'lock' })
+      pages.push(locked.page)
+      try {
+        const lockedStart = await locked.settled
+        assert.ok(lockedStart.url, `a page whose script cannot be read announced its address: ${lockedStart.err}`)
+        assert.equal(locked.page.exitCode, null, 'and it keeps running')
+      } finally {
+        chmodSync(other, 0o700)
+      }
+      await stopPage(locked.page)
+    }
+  } finally {
+    try { chmodSync(other, 0o700) } catch {}
+    for (const page of pages) await stopPage(page)
+  }
+}))
+
+test('a --serve whose page loses its board script before the page writes its address record prints no link and fails (#2415)', () => fixture(async f => {
+  const env = { ...process.env, HOME: f.home, USERPROFILE: f.home, HERMES_HOME: join(f.home, '.hermes'), AGENT_BOARD_TEST_PID: String(process.pid) }
+  delete env.XDG_RUNTIME_DIR
+  delete env.NODE_OPTIONS
+  mkdirSync(dirname(f.progress), { recursive: true })
+  writeFileSync(f.progress, '## Synthetic project\n### Synthetic task\n- [ ] Synthetic step\n')
+  const connected = f.command(f.request('connect'), { env })
+  assert.equal(connected.status, 0, connected.stderr + connected.stdout)
+  const board = join(dirname(f.progress), 'agent-board.mjs')
+  assert.ok(existsSync(board), 'connect wrote the board script')
+  // The launcher hands NODE_OPTIONS to the page it starts, so the preload acts in the page's process only.
+  const started = spawnSync(process.execPath, [board, '--progress-file', f.progress, '--serve', '--no-open'], { cwd: f.home, env: { ...env, NODE_OPTIONS: `--import=${afterScriptLoads(f.home)}`, SYNTHETIC_AFTER_SCRIPT_LOADS: 'unlink' }, encoding: 'utf8', windowsHide: true, timeout: 30000 })
+  try {
+    assert.ok(!existsSync(board), 'the page\'s board script was taken while it started')
+    assert.doesNotMatch(started.stdout, /http:\/\/127\.0\.0\.1:\d+\//, `no link to a page that is gone: ${started.stdout}`)
+    assert.equal(started.status, 1, `the command says the page did not start: ${started.stdout}${started.stderr}`)
+    assert.deepEqual(pageRecords(f), [], 'no address record is left')
+  } finally {
+    for (const record of pageRecords(f)) {
+      try { process.kill(JSON.parse(readFileSync(record, 'utf8')).pid) } catch {}
+    }
+  }
+}))
