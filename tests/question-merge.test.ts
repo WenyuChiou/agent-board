@@ -252,6 +252,18 @@ test('hiding the one card of a turn block and its inbox copy keeps both closed a
   expect([...left.waiting, ...(left.reminder ?? []), ...(left.older ?? [])]).toHaveLength(0)
 })
 
+test('a turn block with no folder of its own folds no capture, even when its twin gives the row a folder', () => {
+  // An older twin of the same session has the folder; the asking block has none of its own, so its record has
+  // no folder and no closed copy could cover the capture after one Hide.
+  const twin = `## other-folder\n<!-- auto session=aaaa1111 agent=codex state=working updated=${new Date(START).toISOString()} dir=${encodeURIComponent('/work/demo')} resume=aaaa1111-synthetic source=turns -->\n### Task aaaa1111\n- [~] Keep going\n<!-- /auto session=aaaa1111 -->\n`
+  const text = turnBlock(`[?] Colour pick — ${TURN_WORDS}`, null).replace(' source=turns', ' resume=aaaa1111-synthetic source=turns') + twin
+  const pending = [capture('aaaa1111', 'codex', 'demo', TURN_WORDS, START)]
+  const ledger = ledgerOf([{ text: twin, at: START, pending }, { text, at: START + HOUR, pending }])
+  const view = viewOf(text, ledger, pending)
+  expect(view.waiting.find(item => item.task !== '')?.dir).toBe('/work/demo')
+  expect(view.waiting).toHaveLength(2)
+})
+
 test('a turn block and its inbox copy with no folder stay two cards, as copies with no folder do', () => {
   // With no folder no closed copy can cover the other one, so one Hide could not close both.
   const text = turnBlock(`[?] Colour pick — ${TURN_WORDS}`, null)

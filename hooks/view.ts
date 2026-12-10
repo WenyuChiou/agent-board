@@ -1596,26 +1596,29 @@ export const buildView = (
   // block's card has the task and the label, so the capture adds no second card, and the card's Hide
   // acknowledges the newer of the two records, as a merged card's does, so neither comes back once the
   // block moves on. Copies of different sessions merge later, in mergeCopies (#1829).
-  type Seen = { scope: string; at: number; rank: number }
+  // Only copies whose own records name one folder fold: a closed copy covers the other by agent, folder
+  // and words, read from each record's own source, and with no folder one Hide could not close both, so
+  // those stay two cards, as copies with no folder do. A folder a row takes from a twin does not count.
+  type Seen = { scope: string; folder: string | null; at: number; rank: number }
+  const folderKey = (dir: string | null | undefined): string | null => dir === null || dir === undefined || dir.trim() === '' ? null : folderOf(dir)
+  const seenAt = (record: QuestionRecord, rank: number): Seen => ({ scope: record.scope, folder: folderKey(recordFolder(record)), at: record.firstObserved, rank })
   const seenOf = (id: string): Seen | undefined => {
     const records = observed?.ledger.records ?? []
     const rank = records.findIndex(record => record.id === id)
     const record = records[rank]
-    return record === undefined ? undefined : { scope: record.scope, at: record.firstObserved, rank }
+    return record === undefined ? undefined : seenAt(record, rank)
   }
   const isNewer = (a: Seen, b: Seen): boolean => a.at > b.at || (a.at === b.at && a.rank > b.rank)
   const blockIds = new Set(waiting.flatMap(item => item.where === 'other' && item.questionId !== undefined ? [item.questionId] : []))
   const blockSeen = new Map<string, Seen>()
   for (const [rank, record] of blockIds.size === 0 ? [] : (observed?.ledger.records ?? []).entries()) {
-    if (blockIds.has(record.id) && !blockSeen.has(record.id) && record.isUnresolved) blockSeen.set(record.id, { scope: record.scope, at: record.firstObserved, rank })
+    if (blockIds.has(record.id) && !blockSeen.has(record.id) && record.isUnresolved) blockSeen.set(record.id, seenAt(record, rank))
   }
-  // Only copies in one folder fold: a closed copy covers the other by agent, folder and words, and with
-  // no folder one Hide could not close both, so those stay two cards, as copies with no folder do.
-  const folderKey = (dir: string | null | undefined): string | null => dir === null || dir === undefined || dir.trim() === '' ? null : folderOf(dir)
-  const blockAsking = (scope: string, dir: string | undefined, words: readonly string[]): WaitingItem | undefined => {
-    const folder = folderKey(dir)
-    return blockSeen.size === 0 || folder === null ? undefined : waiting.find(item => item.questionId !== undefined && blockSeen.get(item.questionId)?.scope === scope && folderKey(item.dir) === folder && askWords(item.text, item.note, item.isNoteAsked === true).some(asked => words.includes(asked)))
-  }
+  const blockAsking = (seen: Seen, words: readonly string[]): WaitingItem | undefined =>
+    blockSeen.size === 0 || seen.folder === null ? undefined : waiting.find(item => {
+      const own = item.questionId === undefined ? undefined : blockSeen.get(item.questionId)
+      return own !== undefined && own.scope === seen.scope && own.folder === seen.folder && askWords(item.text, item.note, item.isNoteAsked === true).some(asked => words.includes(asked))
+    })
   const shownInBlock = new Set<string>()
   const foldedHide = new Map<string, Seen & { id: string }>()
   const inbox = pending.filter(turn => turn.isQuestion && turn.id !== undefined && !(turn.replied !== undefined && turn.replied > turn.at)).flatMap(turn => {
@@ -1626,12 +1629,12 @@ export const buildView = (
     const id = observed?.keys[pendingQuestionSlot(scope, turn.text)] ?? observed?.ledger.records.find(record => record.scope === scope && record.isUnresolved && record.producerSources?.includes(JSON.stringify(turn)))?.id
     if (id === undefined || waiting.some(item => item.questionId === id)) return []
     const parts = splitNote(turn.text)
-    const block = blockAsking(scope, turn.dir, askWords(parts.text, parts.note))
-    if (block?.questionId !== undefined) {
+    const seen = seenOf(id)
+    const block = seen === undefined ? undefined : blockAsking(seen, askWords(parts.text, parts.note))
+    if (block?.questionId !== undefined && seen !== undefined) {
       shownInBlock.add(id)
-      const seen = seenOf(id)
       const newest = foldedHide.get(block.questionId) ?? blockSeen.get(block.questionId)
-      if (seen !== undefined && newest !== undefined && isNewer(seen, newest)) foldedHide.set(block.questionId, { ...seen, id })
+      if (newest !== undefined && isNewer(seen, newest)) foldedHide.set(block.questionId, { ...seen, id })
       return []
     }
     // The list or refusal its block gave stays with the question after the block is gone (#1630).
