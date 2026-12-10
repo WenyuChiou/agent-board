@@ -116,7 +116,8 @@ give-back that fails keeps the claim for the next idle, and only while the board
 Hermes Agent's plugin (#233, `hooks/receivers/hermes-plugin/`) runs in the classic CLI and takes the same way: only while the
 session is idle, with a named claim, giving back a claim whose take lands after a turn started. It hands the message to Hermes
 with `ctx.inject_message`, which an idle classic CLI runs as its next input; while a turn runs it calls nothing, since Hermes
-would put the text in the CLI's interrupt queue. It accepts with `--awaits-ack`, and the `ACK <nonce>` line of the injected
+would put the text in the CLI's interrupt queue. It also reads the CLI's own running flag and injects only when that flag is
+exactly `False`: with a flag it cannot read, the claim goes back. It accepts with `--awaits-ack`, and the `ACK <nonce>` line of the injected
 turn's reply settles the card (`--mailbox ack`). It keeps a live record, `live/<process id>.json` in its own folder, from the
 CLI's start to its exit. Setup does not enable it yet, and its route has no live note, so the card keeps Copy.
 
