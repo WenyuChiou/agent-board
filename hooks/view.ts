@@ -1592,6 +1592,14 @@ export const buildView = (
     }
   }
 
+  // A turn block's question and its own session's inbox capture of it are one question: the block's
+  // card has the task and the label, so the capture adds no second card. Copies of different
+  // sessions merge later, in mergeCopies, which keeps the newest (#1829).
+  const blockIds = new Set(waiting.flatMap(item => item.where === 'other' && item.questionId !== undefined ? [item.questionId] : []))
+  const blockScopes = new Map(blockIds.size === 0 ? [] : (observed?.ledger.records ?? []).flatMap(record => blockIds.has(record.id) ? [[record.id, record.scope] as const] : []))
+  const isAskedInBlock = (scope: string, words: readonly string[]): boolean =>
+    blockScopes.size > 0 && waiting.some(item => item.questionId !== undefined && blockScopes.get(item.questionId) === scope && askWords(item.text, item.note, item.isNoteAsked === true).some(asked => words.includes(asked)))
+  const shownInBlock = new Set<string>()
   const inbox = pending.filter(turn => turn.isQuestion && turn.id !== undefined && !(turn.replied !== undefined && turn.replied > turn.at)).flatMap(turn => {
     if (replyFor(turn.agent, turn.id!, turn.session, turn.sourceAt ?? turn.at) !== undefined) return []
     const updated = inactiveScopes.get(questionScope(turn.project, turn.agent, turn.id ?? ''))
@@ -1600,6 +1608,10 @@ export const buildView = (
     const id = observed?.keys[pendingQuestionSlot(scope, turn.text)] ?? observed?.ledger.records.find(record => record.scope === scope && record.isUnresolved && record.producerSources?.includes(JSON.stringify(turn)))?.id
     if (id === undefined || waiting.some(item => item.questionId === id)) return []
     const parts = splitNote(turn.text)
+    if (isAskedInBlock(scope, askWords(parts.text, parts.note))) {
+      shownInBlock.add(id)
+      return []
+    }
     // The list or refusal its block gave stays with the question after the block is gone (#1630).
     // Without one, only a guessed binding the ledger holds for these exact words offers buttons;
     // a first-seen inbox turn gets the reply box (#1500).
@@ -1647,7 +1659,8 @@ export const buildView = (
   }
   for (const item of shownRecent) item.questions = item.questions?.filter(question => question.questionId === undefined || !liveQuestions.has(question.questionId))
   const onShelf = new Set([...stopped.flatMap(({ row }) => row.questions ?? []), ...shownRecent.flatMap(item => item.questions ?? [])].flatMap(item => item.questionId === undefined ? [] : [item.questionId]))
-  const shownQuestions = new Set([...all, ...hidden].flatMap(item => item.questionId === undefined ? [] : [item.questionId]))
+  // A capture its block's card shows is shown, so it is not listed again under Older.
+  const shownQuestions = new Set([...shownInBlock, ...[...all, ...hidden].flatMap(item => item.questionId === undefined ? [] : [item.questionId])])
   const retained: WaitingItem[] = []
   const stoppedQuestions = new Set<string>()
   const keptSessions = new Set([...keptTasks].flatMap(task => task.auto === null ? [] : [sessionIdentity(task.auto)]).filter(identity => identity !== null))
