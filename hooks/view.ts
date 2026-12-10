@@ -951,6 +951,9 @@ export const buildView = (
   // keys built by blockKey(auto), worked out per read by the shell and passed
   // in as data.
   gone: ReadonlySet<string> = new Set(),
+  // Block questions a Hide on their folded card acknowledged (#1829): read as hidden, as if the block's own
+  // card had been hidden. Only buildView's second pass passes these.
+  alsoHidden: ReadonlySet<string> = new Set(),
 ): View => {
   // A run an agent started for itself is no row and asks no one (#399); the older block of a twin
   // pair is no second row. What is left is what the rows, the questions and the counts read.
@@ -1009,7 +1012,7 @@ export const buildView = (
     const known = questionTime(written ?? sourceAt, record.firstObserved)
     return record.firstObserved > 0 ? Math.min(known, record.firstObserved) : known
   }
-  const marked = new Set(proofs === null ? [] : observed?.marked ?? answered)
+  const marked = new Set([...(proofs === null ? [] : observed?.marked ?? answered), ...alsoHidden])
   const records = observed?.ledger.records ?? []
   const recordsById = new Map(records.map(record => [record.id, record]))
   // Bindings only: with no saved ledger, one more pass over an empty one supplies the guessed
@@ -1622,7 +1625,14 @@ export const buildView = (
     })
   const shownInBlock = new Set<string>()
   const foldedHide = new Map<string, Seen & { id: string }>()
-  const inboxIds = new Set<string>()
+  const pendingIdOf = (turn: PendingTurn): string | undefined => {
+    const scope = questionScope(turn.project, turn.agent, turn.id ?? '')
+    return observed?.keys[pendingQuestionSlot(scope, turn.text)] ?? observed?.ledger.records.find(record => record.scope === scope && record.isUnresolved && record.producerSources?.includes(JSON.stringify(turn)))?.id
+  }
+  // Every pending question's record, read once: one the inbox loop skips as replied or superseded is still the
+  // inbox's, so the pass for captures that have left the inbox leaves it alone.
+  const pendingIds = new Map(pending.flatMap(turn => turn.isQuestion && turn.id !== undefined ? [[turn, pendingIdOf(turn)] as const] : []))
+  const inboxIds = new Set([...pendingIds.values()].filter(id => id !== undefined))
   const foldInto = (block: WaitingItem, seen: Seen, id: string): void => {
     shownInBlock.add(id)
     const newest = foldedHide.get(block.questionId ?? '') ?? blockSeen.get(block.questionId ?? '')
@@ -1632,9 +1642,7 @@ export const buildView = (
     if (replyFor(turn.agent, turn.id!, turn.session, turn.sourceAt ?? turn.at) !== undefined) return []
     const updated = inactiveScopes.get(questionScope(turn.project, turn.agent, turn.id ?? ''))
     if (updated !== undefined && turn.at <= updated) return []
-    const scope = questionScope(turn.project, turn.agent, turn.id ?? '')
-    const id = observed?.keys[pendingQuestionSlot(scope, turn.text)] ?? observed?.ledger.records.find(record => record.scope === scope && record.isUnresolved && record.producerSources?.includes(JSON.stringify(turn)))?.id
-    if (id !== undefined) inboxIds.add(id)
+    const id = pendingIds.get(turn)
     if (id === undefined || waiting.some(item => item.questionId === id)) return []
     const parts = splitNote(turn.text)
     const seen = seenOf(id)
@@ -1657,6 +1665,8 @@ export const buildView = (
     if (checked.has(record.id)) continue
     checked.add(record.id)
     if (!record.isUnresolved || record.source?.kind !== 'inbox' || inboxIds.has(record.id) || blockSeen.has(record.id)) continue
+    // A stopped capture is listed as stopped under Older; folded, it would lend its time to a live card.
+    if (record.isArchived === true || inactiveScopes.has(record.scope) || isClosedInboxQuestion(record.source)) continue
     const parts = splitNote(record.source.text)
     const seen = seenAt(record, rank)
     const block = blockAsking(seen, recordFolder(record) ?? undefined, askWords(parts.text, parts.note))
@@ -1847,6 +1857,10 @@ export const buildView = (
     const record = recordsById.get(item.questionId ?? '')
     return record?.isUnresolved === true && record.source !== undefined
   })
+  // A Hide on a folded card marks the capture's record, the newer copy. The block's own question is hidden too,
+  // so the task's row comes back as on a Hide of the block alone: read the board again with it hidden.
+  const acked = [...foldedHide].flatMap(([block, fold]) => marked.has(fold.id) && !marked.has(block) ? [block] : [])
+  if (acked.length > 0) return buildView(projects, here, mine, now, today, doneSeen, s, answered, seen, questions, proofs, pending, frozen, observe, staleMs, counts, gone, new Set([...alsoHidden, ...acked]))
   return {
     now,
     current,

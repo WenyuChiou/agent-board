@@ -264,6 +264,28 @@ test('a capture that has left the inbox while its block still asks stays folded 
   expect([...hidden.waiting, ...(hidden.reminder ?? []), ...(hidden.older ?? [])]).toHaveLength(0)
 })
 
+test('hiding a folded card brings its still-waiting task back as a row, as hiding the block alone does', () => {
+  const asked = turnBlock(`[?] Colour pick — ${TURN_WORDS}`)
+  const pending = [capture('aaaa1111', 'codex', 'demo', TURN_WORDS, START + HOUR)]
+  const ledger = ledgerOf([{ text: asked, at: START }, { text: asked, at: START + HOUR, pending }])
+  const key = viewOf(asked, ledger, pending).waiting[0]?.hideKey ?? ''
+  const hidden = viewOf(asked, ledger, pending, [key])
+  expect([...hidden.waiting, ...(hidden.reminder ?? []), ...(hidden.older ?? [])]).toHaveLength(0)
+  const row = hidden.groups.flatMap(group => group.rows).find(item => item.title === 'Task aaaa1111')
+  expect(row?.status).toBe(EN.answeredWaiting)
+})
+
+test('a stopped capture that has left the inbox stays its own card under Older and lends no time to the block\'s card', () => {
+  const asked = turnBlock(`[?] Colour pick — ${TURN_WORDS}`)
+  const pending = [{ ...capture('aaaa1111', 'codex', 'demo', TURN_WORDS, START + HOUR), isClosed: true }]
+  const ledger = ledgerOf([{ text: asked, at: START }, { text: asked, at: START + HOUR, pending }])
+  const view = viewOf(asked, ledger, [])
+  const stopped = ledger.records.find(record => record.source?.kind === 'inbox')?.id
+  expect(stopped).toBeDefined()
+  expect(view.waiting.map(item => item.hideKey)).not.toContain(stopped)
+  expect([...view.waiting, ...(view.reminder ?? []), ...(view.older ?? [])].map(item => item.questionId)).toContain(stopped)
+})
+
 test('a turn block with no folder of its own folds no capture, even when its twin gives the row a folder', () => {
   // An older twin of the same session has the folder; the asking block has none of its own, so its record has
   // no folder and no closed copy could cover the capture after one Hide.
