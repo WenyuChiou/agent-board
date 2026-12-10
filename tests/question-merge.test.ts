@@ -208,6 +208,26 @@ test('the same question in a block and in an inbox capture shows as one card', (
   expect(ledger.records.filter(record => record.isUnresolved)).toHaveLength(2)
 })
 
+test('an inbox turn whose question a same-session turn block already asks adds no second card', () => {
+  // Codex app: its hooks write the turn as "label — question" in a block of its session, and its
+  // report writes the same question alone to the inbox. Both copies have one session's scope.
+  const words = 'Blue or green?'
+  const text = `## demo\n<!-- auto session=aaaa1111 agent=codex state=waiting updated=${new Date(NOW).toISOString()} dir=${encodeURIComponent('/work/demo')} source=turns -->\n### Task aaaa1111\n- [?] Colour pick — ${words}\n<!-- /auto session=aaaa1111 -->\n`
+  const pending = [capture('aaaa1111', 'codex', 'demo', words, START + HOUR)]
+  const ledger = ledgerOf([{ text, at: START + HOUR, pending }])
+  expect(ledger.records.filter(record => record.isUnresolved)).toHaveLength(2)
+  const view = viewOf(text, ledger, pending)
+  // One card, the block's: it has the task and the label; the capture has neither.
+  expect(view.waiting).toHaveLength(1)
+  expect(view.waiting[0]?.key.startsWith('inbox::')).toBe(false)
+  expect(view.waiting[0]?.task).toBe('Task aaaa1111')
+  expect(serveModel(view, pending, EN).asks).toHaveLength(1)
+  // Another question of the same session still gets its own card.
+  const other = [capture('aaaa1111', 'codex', 'demo', 'Ship it now?', START + 2 * HOUR)]
+  const both = ledgerOf([{ text, at: START + HOUR, pending: other }])
+  expect(viewOf(text, both, other).waiting).toHaveLength(2)
+})
+
 test('the same question in two blocks of one agent and folder shows as one card with the newest ask\'s time', () => {
   const files = [
     block('aaaa1111', 'codex', 'demo', QUESTION) + block('bbbb2222', 'codex', 'demo', `  Ship the   synthetic plan,  OK? `),
