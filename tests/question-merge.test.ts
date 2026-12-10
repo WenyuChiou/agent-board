@@ -208,11 +208,15 @@ test('the same question in a block and in an inbox capture shows as one card', (
   expect(ledger.records.filter(record => record.isUnresolved)).toHaveLength(2)
 })
 
+// A Codex app turn block: its hooks write the turn's question as "label — question" in a block of its
+// session, and its report writes the same question alone to the inbox. Both copies have one session's scope.
+const TURN_WORDS = 'Blue or green?'
+const turnBlock = (line: string): string =>
+  `## demo\n<!-- auto session=aaaa1111 agent=codex state=waiting updated=${new Date(NOW).toISOString()} dir=${encodeURIComponent('/work/demo')} source=turns -->\n### Task aaaa1111\n- ${line}\n<!-- /auto session=aaaa1111 -->\n`
+
 test('an inbox turn whose question a same-session turn block already asks adds no second card', () => {
-  // Codex app: its hooks write the turn as "label — question" in a block of its session, and its
-  // report writes the same question alone to the inbox. Both copies have one session's scope.
-  const words = 'Blue or green?'
-  const text = `## demo\n<!-- auto session=aaaa1111 agent=codex state=waiting updated=${new Date(NOW).toISOString()} dir=${encodeURIComponent('/work/demo')} source=turns -->\n### Task aaaa1111\n- [?] Colour pick — ${words}\n<!-- /auto session=aaaa1111 -->\n`
+  const words = TURN_WORDS
+  const text = turnBlock(`[?] Colour pick — ${words}`)
   const pending = [capture('aaaa1111', 'codex', 'demo', words, START + HOUR)]
   const ledger = ledgerOf([{ text, at: START + HOUR, pending }])
   expect(ledger.records.filter(record => record.isUnresolved)).toHaveLength(2)
@@ -226,6 +230,34 @@ test('an inbox turn whose question a same-session turn block already asks adds n
   const other = [capture('aaaa1111', 'codex', 'demo', 'Ship it now?', START + 2 * HOUR)]
   const both = ledgerOf([{ text, at: START + HOUR, pending: other }])
   expect(viewOf(text, both, other).waiting).toHaveLength(2)
+})
+
+test('hiding the one card of a turn block and its inbox copy keeps both closed after the block moves on', () => {
+  const asked = turnBlock(`[?] Colour pick — ${TURN_WORDS}`)
+  const quiet = turnBlock('[~] Keep going')
+  const pending = [capture('aaaa1111', 'codex', 'demo', TURN_WORDS, START + HOUR)]
+  // The block's record first, the capture's an hour later: Hide acknowledges the newer one.
+  const passes = [{ text: asked, at: START }, { text: asked, at: START + HOUR, pending }]
+  const ledger = ledgerOf(passes)
+  const cards = viewOf(asked, ledger, pending).waiting
+  expect(cards).toHaveLength(1)
+  const key = cards[0]?.hideKey ?? ''
+  expect(viewOf(asked, ledger, pending, [key]).waiting).toHaveLength(0)
+  // The turn ends with no question in its block while the capture is still in the inbox.
+  const moved = ledgerOf([...passes, { text: quiet, at: START + 2 * HOUR, pending }])
+  const after = viewOf(quiet, moved, pending, [key])
+  expect([...after.waiting, ...(after.reminder ?? []), ...(after.older ?? [])]).toHaveLength(0)
+})
+
+test('an inbox copy asked after its turn block\'s record closed is a card of its own', () => {
+  const text = turnBlock(`[?] Colour pick — ${TURN_WORDS}`)
+  const first = ledgerOf([{ text, at: START }])
+  const blockId = first.records.find(record => record.isUnresolved)?.id ?? ''
+  // The block's record closes, then the session asks the same words again while its old line is still there.
+  const closed = resolveQuestion(first, blockId, START + HOUR / 2)
+  const pending = [capture('aaaa1111', 'codex', 'demo', TURN_WORDS, START + HOUR)]
+  const ledger = observeQuestions(closed, parseProgress(text), null, [], START + HOUR, true, 'writer:1', undefined, pending).ledger
+  expect(viewOf(text, ledger, pending).waiting.map(item => item.key)).toEqual([expect.stringContaining('inbox::')])
 })
 
 test('the same question in two blocks of one agent and folder shows as one card with the newest ask\'s time', () => {

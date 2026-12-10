@@ -1592,14 +1592,27 @@ export const buildView = (
     }
   }
 
-  // A turn block's question and its own session's inbox capture of it are one question: the block's
-  // card has the task and the label, so the capture adds no second card. Copies of different
-  // sessions merge later, in mergeCopies, which keeps the newest (#1829).
+  // A turn block's open question and its own session's inbox capture of it are one question: the
+  // block's card has the task and the label, so the capture adds no second card, and the card's Hide
+  // acknowledges the newer of the two records, as a merged card's does, so neither comes back once the
+  // block moves on. Copies of different sessions merge later, in mergeCopies (#1829).
+  type Seen = { scope: string; at: number; rank: number }
+  const seenOf = (id: string): Seen | undefined => {
+    const records = observed?.ledger.records ?? []
+    const rank = records.findIndex(record => record.id === id)
+    const record = records[rank]
+    return record === undefined ? undefined : { scope: record.scope, at: record.firstObserved, rank }
+  }
+  const isNewer = (a: Seen, b: Seen): boolean => a.at > b.at || (a.at === b.at && a.rank > b.rank)
   const blockIds = new Set(waiting.flatMap(item => item.where === 'other' && item.questionId !== undefined ? [item.questionId] : []))
-  const blockScopes = new Map(blockIds.size === 0 ? [] : (observed?.ledger.records ?? []).flatMap(record => blockIds.has(record.id) ? [[record.id, record.scope] as const] : []))
-  const isAskedInBlock = (scope: string, words: readonly string[]): boolean =>
-    blockScopes.size > 0 && waiting.some(item => item.questionId !== undefined && blockScopes.get(item.questionId) === scope && askWords(item.text, item.note, item.isNoteAsked === true).some(asked => words.includes(asked)))
+  const blockSeen = new Map<string, Seen>()
+  for (const [rank, record] of blockIds.size === 0 ? [] : (observed?.ledger.records ?? []).entries()) {
+    if (blockIds.has(record.id) && !blockSeen.has(record.id) && record.isUnresolved) blockSeen.set(record.id, { scope: record.scope, at: record.firstObserved, rank })
+  }
+  const blockAsking = (scope: string, words: readonly string[]): WaitingItem | undefined =>
+    blockSeen.size === 0 ? undefined : waiting.find(item => item.questionId !== undefined && blockSeen.get(item.questionId)?.scope === scope && askWords(item.text, item.note, item.isNoteAsked === true).some(asked => words.includes(asked)))
   const shownInBlock = new Set<string>()
+  const foldedHide = new Map<string, Seen & { id: string }>()
   const inbox = pending.filter(turn => turn.isQuestion && turn.id !== undefined && !(turn.replied !== undefined && turn.replied > turn.at)).flatMap(turn => {
     if (replyFor(turn.agent, turn.id!, turn.session, turn.sourceAt ?? turn.at) !== undefined) return []
     const updated = inactiveScopes.get(questionScope(turn.project, turn.agent, turn.id ?? ''))
@@ -1608,8 +1621,12 @@ export const buildView = (
     const id = observed?.keys[pendingQuestionSlot(scope, turn.text)] ?? observed?.ledger.records.find(record => record.scope === scope && record.isUnresolved && record.producerSources?.includes(JSON.stringify(turn)))?.id
     if (id === undefined || waiting.some(item => item.questionId === id)) return []
     const parts = splitNote(turn.text)
-    if (isAskedInBlock(scope, askWords(parts.text, parts.note))) {
+    const block = blockAsking(scope, askWords(parts.text, parts.note))
+    if (block?.questionId !== undefined) {
       shownInBlock.add(id)
+      const seen = seenOf(id)
+      const newest = foldedHide.get(block.questionId) ?? blockSeen.get(block.questionId)
+      if (seen !== undefined && newest !== undefined && isNewer(seen, newest)) foldedHide.set(block.questionId, { ...seen, id })
       return []
     }
     // The list or refusal its block gave stays with the question after the block is gone (#1630).
@@ -1647,7 +1664,11 @@ export const buildView = (
     // Waiting on others has its own shelf in the shared board model.
     return { ...item, askedAt: at, ageStage: item.kind === 'wait' ? 'pending' : age.stage, when: age.age === null ? s.questionAgeUnknown : relativeTime(at, now, s), ...(item.at === undefined && record !== undefined ? { at: record.firstObserved } : {}), dir: item.dir ?? recordFolder(record) ?? null }
   }
-  const all = [...own, ...waiting, ...inbox].filter(item => !isResolved(item)).map(aged).sort(
+  const blockCards = waiting.map(item => {
+    const hideKey = foldedHide.get(item.questionId ?? '')?.id
+    return hideKey === undefined ? item : { ...item, hideKey }
+  })
+  const all = [...own, ...blockCards, ...inbox].filter(item => !isResolved(item)).map(aged).sort(
     (a, b) => whereRank(a) - whereRank(b) || askRank(a.kind) - askRank(b.kind),
   )
   const isMarked = (item: WaitingItem): boolean => item.hideKey !== '' && marked.has(item.hideKey)
