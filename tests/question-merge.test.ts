@@ -211,8 +211,8 @@ test('the same question in a block and in an inbox capture shows as one card', (
 // A Codex app turn block: its hooks write the turn's question as "label — question" in a block of its
 // session, and its report writes the same question alone to the inbox. Both copies have one session's scope.
 const TURN_WORDS = 'Blue or green?'
-const turnBlock = (line: string): string =>
-  `## demo\n<!-- auto session=aaaa1111 agent=codex state=waiting updated=${new Date(NOW).toISOString()} dir=${encodeURIComponent('/work/demo')} source=turns -->\n### Task aaaa1111\n- ${line}\n<!-- /auto session=aaaa1111 -->\n`
+const turnBlock = (line: string, dir: string | null = '/work/demo'): string =>
+  `## demo\n<!-- auto session=aaaa1111 agent=codex state=waiting updated=${new Date(NOW).toISOString()}${dir === null ? '' : ` dir=${encodeURIComponent(dir)}`} source=turns -->\n### Task aaaa1111\n- ${line}\n<!-- /auto session=aaaa1111 -->\n`
 
 test('an inbox turn whose question a same-session turn block already asks adds no second card', () => {
   const words = TURN_WORDS
@@ -247,6 +247,18 @@ test('hiding the one card of a turn block and its inbox copy keeps both closed a
   const moved = ledgerOf([...passes, { text: quiet, at: START + 2 * HOUR, pending }])
   const after = viewOf(quiet, moved, pending, [key])
   expect([...after.waiting, ...(after.reminder ?? []), ...(after.older ?? [])]).toHaveLength(0)
+  // Or the capture leaves the inbox while the block still asks.
+  const left = viewOf(asked, ledgerOf([...passes, { text: asked, at: START + 2 * HOUR }]), [], [key])
+  expect([...left.waiting, ...(left.reminder ?? []), ...(left.older ?? [])]).toHaveLength(0)
+})
+
+test('a turn block and its inbox copy with no folder stay two cards, as copies with no folder do', () => {
+  // With no folder no closed copy can cover the other one, so one Hide could not close both.
+  const text = turnBlock(`[?] Colour pick — ${TURN_WORDS}`, null)
+  const { dir: _dir, ...bare } = capture('aaaa1111', 'codex', 'demo', TURN_WORDS, START + HOUR)
+  const pending: PendingTurn[] = [bare]
+  const ledger = ledgerOf([{ text, at: START }, { text, at: START + HOUR, pending }])
+  expect(viewOf(text, ledger, pending).waiting).toHaveLength(2)
 })
 
 test('an inbox copy asked after its turn block\'s record closed is a card of its own', () => {

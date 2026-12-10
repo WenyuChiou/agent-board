@@ -24,7 +24,7 @@ import { questionAge, questionTime } from './question-aging'
 import { identity, isSilenceTask, isWorkingTask } from './grouping'
 import { deriveRowState, livenessOf } from './row-state'
 import type { RowState } from './row-state'
-import { askWords, closedCopies, mergeCopies, recordFolder, recordWords } from './question-merge'
+import { askWords, closedCopies, folderOf, mergeCopies, recordFolder, recordWords } from './question-merge'
 import { foldRuns, mergeGroups, sessionIdentity, startersOf } from './runs'
 import type { RunGroup } from './runs'
 import type { PendingTurn } from './board'
@@ -1609,8 +1609,13 @@ export const buildView = (
   for (const [rank, record] of blockIds.size === 0 ? [] : (observed?.ledger.records ?? []).entries()) {
     if (blockIds.has(record.id) && !blockSeen.has(record.id) && record.isUnresolved) blockSeen.set(record.id, { scope: record.scope, at: record.firstObserved, rank })
   }
-  const blockAsking = (scope: string, words: readonly string[]): WaitingItem | undefined =>
-    blockSeen.size === 0 ? undefined : waiting.find(item => item.questionId !== undefined && blockSeen.get(item.questionId)?.scope === scope && askWords(item.text, item.note, item.isNoteAsked === true).some(asked => words.includes(asked)))
+  // Only copies in one folder fold: a closed copy covers the other by agent, folder and words, and with
+  // no folder one Hide could not close both, so those stay two cards, as copies with no folder do.
+  const folderKey = (dir: string | null | undefined): string | null => dir === null || dir === undefined || dir.trim() === '' ? null : folderOf(dir)
+  const blockAsking = (scope: string, dir: string | undefined, words: readonly string[]): WaitingItem | undefined => {
+    const folder = folderKey(dir)
+    return blockSeen.size === 0 || folder === null ? undefined : waiting.find(item => item.questionId !== undefined && blockSeen.get(item.questionId)?.scope === scope && folderKey(item.dir) === folder && askWords(item.text, item.note, item.isNoteAsked === true).some(asked => words.includes(asked)))
+  }
   const shownInBlock = new Set<string>()
   const foldedHide = new Map<string, Seen & { id: string }>()
   const inbox = pending.filter(turn => turn.isQuestion && turn.id !== undefined && !(turn.replied !== undefined && turn.replied > turn.at)).flatMap(turn => {
@@ -1621,7 +1626,7 @@ export const buildView = (
     const id = observed?.keys[pendingQuestionSlot(scope, turn.text)] ?? observed?.ledger.records.find(record => record.scope === scope && record.isUnresolved && record.producerSources?.includes(JSON.stringify(turn)))?.id
     if (id === undefined || waiting.some(item => item.questionId === id)) return []
     const parts = splitNote(turn.text)
-    const block = blockAsking(scope, askWords(parts.text, parts.note))
+    const block = blockAsking(scope, turn.dir, askWords(parts.text, parts.note))
     if (block?.questionId !== undefined) {
       shownInBlock.add(id)
       const seen = seenOf(id)
