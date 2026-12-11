@@ -214,23 +214,26 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
   // an older board on a page of its own. A copy a release wrote as it is takes this build, in the form setup writes it, and is
   // never recorded as ours: a remove leaves it to setup. One the person edited, or a newer one, stays and is named.
   // Setup's removal takes only the bytes its record names, so each of setup's records that names the bytes read here takes
-  // the new bytes first; a run stopped between the two finds those records already moved and writes the script.
+  // the new bytes first; a run stopped between the two finds those records already moved and writes the script. When a
+  // write fails, the records already moved get their own bytes back, so setup's removal still takes the old script.
   if (!remove) for (const file of setupBoards) {
     if (connectPath(file, isWin) === connectPath(board, isWin) || !existsSync(file)) continue
     let isReading = true
     let current = file
+    const moved: [string, string][] = []
     try {
       const before = readLocal(file)
       const folder = file.slice(0, file.lastIndexOf(sep))
       const after = setupBoardUpdate(before, folder, bundle, isWin)
       const records = after === null || after === before ? [] : localAgents.map(agent => [folder, `install-${agent}.json`].join(sep)).filter(record => existsSync(record)).map(record => {
         current = record
-        return [record, setupRecordUpdate(readLocal(record), file, sha256(before), sha256(after), isWin)] as const
+        const text = readLocal(record)
+        return [record, text, setupRecordUpdate(text, file, sha256(before), sha256(after), isWin)] as const
       })
       isReading = false
-      if (after === null) warn(`setupBoardKept:${file}`, { message: 'connectSetupBoardKept', args: [file] })
+      if (after === null || records.some(([, , update]) => update === null)) warn(`setupBoardKept:${file}`, { message: 'connectSetupBoardKept', args: [file] })
       else if (after !== before) {
-        for (const [record, text] of records) if (text !== undefined) { current = record; writeFile(record, text) }
+        for (const [record, text, update] of records) if (update !== undefined) { current = record; writeFile(record, update); moved.push([record, text]) }
         current = file
         writeFile(file, after)
       }
@@ -238,6 +241,10 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
       if (error instanceof Error && error.message === 'RECOVERY_CONFLICT') throw error
       if (isReading) warn(`unreadable:${current}`, { message: 'connectBoardReadFailed', args: [current] })
       else warn(`writeFailed:${current}`, { message: 'connectBoardFailed', args: [current] })
+      for (const [record, text] of moved.reverse()) try { writeFile(record, text) } catch (undo) {
+        if (undo instanceof Error && undo.message === 'RECOVERY_CONFLICT') throw undo
+        warn(`writeFailed:${record}`, { message: 'connectBoardFailed', args: [record] })
+      }
     }
   }
   // A file with none of ours is left as it is: taking nothing out could still reformat it.

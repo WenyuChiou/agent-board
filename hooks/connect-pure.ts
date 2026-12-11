@@ -1205,19 +1205,27 @@ export const setupBoardUpdate = (text: string, root: string, code: string, isWin
   return `${prefix}${JSON.stringify({ hookVersion: HOOK_VERSION, path, codexRoot, lang })}\n${code}`
 }
 
-// Setup's install record `text` with the board script's entry moved from `before` (the SHA-256 of the bytes a connect read)
-// to `after` (of the bytes it writes), in the form setup writes a record, so setup's removal, which takes only the recorded
-// bytes, still takes the script (#2432). The record is setup's own file, which setup reads with JSON.parse, so writing it
-// in that form keeps everything it held. undefined when it names the script with other bytes, or not at all: it stays.
-export const setupRecordUpdate = (text: string, script: string, before: string, after: string, isWindows: boolean): string | undefined => {
+// Setup's install record `text` with the board script's hash moved from `before` (the SHA-256 of the bytes a connect read)
+// to `after` (of the bytes it writes), so setup's removal, which takes only the bytes recorded under the exact path, still
+// takes the script (#2432). Only that hash text changes: every other byte stays, as setup or the person wrote it.
+// undefined when the record does not name the script, or names other bytes: it stays, and so does setup's removal of the
+// script. null when it names the script under another spelling, or its entry is not `"<path>": "<hash>"` written once:
+// then neither the record nor the script changes.
+export const setupRecordUpdate = (text: string, script: string, before: string, after: string, isWindows: boolean): string | null | undefined => {
   let record: unknown
   try { record = JSON.parse(text) } catch { return undefined }
-  if (record === null || typeof record !== 'object' || Array.isArray(record)) return undefined
-  const files = (record as { files?: unknown }).files
+  const files = record !== null && typeof record === 'object' && !Array.isArray(record) ? (record as { files?: unknown }).files : undefined
   if (files === null || typeof files !== 'object' || Array.isArray(files)) return undefined
-  const entry = Object.keys(files).find(file => connectPath(file, isWindows) === connectPath(script, isWindows))
-  if (entry === undefined || (files as Record<string, unknown>)[entry] !== before) return undefined
-  return `${JSON.stringify({ ...record, files: { ...files, [entry]: after } }, null, 2)}\n`
+  const names = Object.keys(files).filter(file => connectPath(file, isWindows) === connectPath(script, isWindows))
+  if (names.length === 0) return undefined
+  if (names.length > 1 || names[0] !== script) return null
+  const recorded = (files as Record<string, unknown>)[script]
+  if (recorded !== before) return undefined
+  const entry = `${JSON.stringify(script)}: ${JSON.stringify(before)}`
+  const parts = text.split(entry)
+  if (parts.length !== 2) return null
+  const updated = parts.join(`${JSON.stringify(script)}: ${JSON.stringify(after)}`)
+  try { return (JSON.parse(updated) as { files: Record<string, unknown> }).files[script] === after ? updated : null } catch { return null }
 }
 
 // The board script needs this Node.js or newer (the README says so): its commands run it, and

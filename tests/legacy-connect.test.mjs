@@ -1588,13 +1588,91 @@ syncBuiltinESMExports()
     assert.equal(output.result.text.split('\n').filter(line => line.includes(script)).length, 1, `${failure}: one line names it`)
     assert.equal(output.state.pending, undefined, `${failure}: no step is left for a later run to recover`)
     assert.deepEqual(readdirSync(join(f.home, '.agent-board')).filter(name => name.endsWith('.tmp')), [], `${failure}: no temporary file is left`)
-    // Setup's record takes the new bytes before the script does, so a write that fails after it leaves the record moved.
-    assert.equal(readFileSync(recordFile, 'utf8'), recorded(failure === 'read' ? old : current), `${failure}: setup's record`)
+    // Setup's record takes the new bytes before the script does, and gets its own bytes back when the script's write fails.
+    assert.equal(readFileSync(recordFile, 'utf8'), recorded(old), `${failure}: setup's record names the old script again`)
     const next = run('connect')
     assert.equal(digest(readFileSync(script, 'utf8')), digest(current), `${failure}: the next connect brings the script to the current build`)
     assert.equal(readFileSync(recordFile, 'utf8'), recorded(current), `${failure}: setup's record names it`)
     assert.equal(next.result.problems.some(problem => problem.args?.includes(script)), false, failure)
   }
+}))
+
+// A preload that refuses the rename over `refused`, or writes `text` into `changed` right after the connect's first read of it.
+const recordIntercept = (f, name, { refused, changed, text }) => {
+  const file = join(f.home, `intercept-${name}.mjs`)
+  writeFileSync(file, `
+import fs from 'node:fs'
+import { resolve } from 'node:path'
+import { syncBuiltinESMExports } from 'node:module'
+const options = ${JSON.stringify({ refused, changed, text })}
+const same = (file, other) => typeof file === 'string' && typeof other === 'string' && resolve(file).toLowerCase() === resolve(other).toLowerCase()
+const read = fs.readFileSync, rename = fs.renameSync
+let held = false
+fs.readFileSync = function (file, ...rest) {
+  const result = read.call(this, file, ...rest)
+  if (!held && same(file, options.changed)) { held = true; fs.writeFileSync(options.changed, options.text) }
+  return result
+}
+fs.renameSync = function (from, to) {
+  if (same(to, options.refused)) throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' })
+  return rename.call(this, from, to)
+}
+syncBuiltinESMExports()
+`)
+  return `--import=${pathToFileURL(file).href}`
+}
+
+test("a connect whose write of setup's record or script fails leaves setup's record as it was, so setup's removal still takes the old script", () => withSetup('codex', ({ f, env, setup, recordFile }) => {
+  const { script, head } = setupBoard(f)
+  const old = head + taggedBoard(...SETUP_0_25_1)
+  const record = JSON.parse(readFileSync(recordFile, 'utf8'))
+  const saved = `${JSON.stringify({ ...record, files: { ...record.files, [script]: digest(old) } }, null, 2)}\n`
+  const another = `${JSON.stringify({ ...record, files: { ...record.files, [script]: digest(old) }, note: 'another writer' }, null, 2)}\n`
+  const cases = [
+    ['the record write fails', { refused: recordFile }, recordFile, saved],
+    ['another writer changes the record after the connect read it', { changed: recordFile, text: another }, recordFile, another],
+    ['the script write fails', { refused: script }, script, saved],
+  ]
+  for (const [name, options, failed, expected] of cases) {
+    writeFileSync(script, old)
+    writeFileSync(recordFile, saved)
+    const result = f.command(f.request('connect', { lang: 'en', openclawVersion: '2026.10.1' }), { cwd: f.home, env: { ...env, NODE_OPTIONS: recordIntercept(f, name.replace(/\W+/g, '-'), options) } })
+    assert.equal(result.status, 0, result.stderr + result.stdout)
+    const output = JSON.parse(result.stdout)
+    assert.equal(digest(readFileSync(script, 'utf8')), digest(old), `${name}: the script stays as it was`)
+    assert.equal(readFileSync(recordFile, 'utf8'), expected, `${name}: setup's record holds its bytes as they were`)
+    const named = output.result.problems.filter(problem => problem.args?.some(arg => arg === script || arg === recordFile))
+    assert.deepEqual(named.map(problem => [problem.key, problem.message]), [[`writeFailed:${failed}`, 'connectBoardFailed']], name)
+    assert.equal(output.state.pending, undefined, `${name}: no step is left for a later run to recover`)
+  }
+  setup('remove')
+  assert.equal(existsSync(script), false, "setup's removal takes the old script")
+}))
+
+test("a connect changes only the script's hash in setup's record, and changes nothing when the record names the script under another spelling", () => withSetup('codex', ({ f, run, recordFile }) => {
+  const { script, current, head } = setupBoard(f)
+  const old = head + taggedBoard(...SETUP_0_25_1)
+  const record = JSON.parse(readFileSync(recordFile, 'utf8'))
+  const entry = (key, text) => `${JSON.stringify(key)}: ${JSON.stringify(digest(text))}`
+  const written = `${JSON.stringify({ ...record, files: { ...record.files, [script]: digest(old) } }, null, 2)}\n`
+  // The person's own spacing and a number above JavaScript's safe range: a parse and a rewrite would change both.
+  const odd = written.replace('{\n', '{   "count" :  12345678901234567890123,\n\n').replace('\n}\n', '\n   }  \n')
+  writeFileSync(script, old)
+  writeFileSync(recordFile, odd)
+  run('connect')
+  assert.equal(digest(readFileSync(script, 'utf8')), digest(current), 'the script takes the current build')
+  assert.equal(readFileSync(recordFile, 'utf8'), odd.replace(entry(script, old), entry(script, current)), "only the script's hash changes")
+  // The same path with a `.` folder in it: setup's removal looks up the exact path, so this entry would not take the script.
+  const other = `${dirname(script)}${script.includes('\\') ? '\\' : '/'}.${script.includes('\\') ? '\\' : '/'}agent-board.mjs`
+  const spelled = written.replace(JSON.stringify(script), JSON.stringify(other))
+  writeFileSync(script, old)
+  writeFileSync(recordFile, spelled)
+  const output = run('connect')
+  assert.equal(digest(readFileSync(script, 'utf8')), digest(old), 'the script stays as it was')
+  assert.equal(readFileSync(recordFile, 'utf8'), spelled, 'the record stays as it was')
+  const named = output.result.problems.filter(problem => problem.args?.includes(script))
+  assert.deepEqual(named.map(problem => [problem.key, problem.message]), [[`setupBoardKept:${script}`, 'connectSetupBoardKept']])
+  assert.equal(output.result.text.split('\n').filter(line => line.includes(script)).length, 1, 'one line names it')
 }))
 
 const waitFor = async file => {
