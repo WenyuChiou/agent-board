@@ -7183,7 +7183,11 @@ test('a Windows browser that exits with an error at once gives way to the next b
   return result.pid()
 }, t.signal))
 
-test('Windows page startup times out without leaving its child or ready files', { skip: process.platform !== 'win32', timeout: 25_000 }, async t => {
+// #2443: the timeout is the sum of this test's own bounds: the start may take up to 18 s (asserted below) and its command
+// is cut at 20 s (serveFailing), then up to 5 s wait for the child to stop, then up to 10 s of cleanup. Passing runs take
+// about 10.8 s; one run passed the old 25 s (27.3 s). Sized this way with the owner's approval of 2026-12-11 (RULES R6).
+const STARTUP_TEST_TIMEOUT_MS = 20_000 + 5_000 + 10_000
+test('Windows page startup times out without leaving its child or ready files', { skip: process.platform !== 'win32', timeout: STARTUP_TEST_TIMEOUT_MS }, async t => {
   const board = serveIn()
   const preload = join(board.dir, 'stall-child.cjs')
   const marker = join(board.dir, 'stalled.pid')
