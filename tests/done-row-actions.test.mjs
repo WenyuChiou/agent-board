@@ -22,7 +22,7 @@ const { collectFinished } = await import('../hooks/board-json.ts')
 const { parseProgress, STALE_MS } = await import('../hooks/parse.ts')
 const { deriveRowState, livenessOf } = await import('../hooks/row-state.ts')
 const { blockKey, hostHashOf } = await import('../hooks/session-liveness.ts')
-const { serveAction, serveModel, servePage, sessionState } = await import('../hooks/serve.ts')
+const { doneSettle, serveAction, serveModel, servePage, sessionState } = await import('../hooks/serve.ts')
 const { EN } = await import('../hooks/strings-en.ts')
 const { buildView } = await import('../hooks/view.ts')
 
@@ -482,4 +482,81 @@ test('terminal board retains unconfirmed done rows past 7 days and executes d a 
   assert.ok(recentScreen.includes('› ✓ demo › Recent waiting done'))
   assert.equal(boardKey(recentState, 'd', items, EN).action?.type, 'done')
   assert.equal(boardKey(recentState, 'a', items, EN).action?.type, 'archive')
+})
+
+// #2431: a Done row keeps the status of the last message the board sent to its session, as every other row does, on the page,
+// the terminal board and --json alike.
+const DONE_TO = 'antigravity:a4000001'
+const doneMessage = fields => ({
+  id: 'AB-2431', target: `mailbox_${'0'.repeat(24)}`, turn: 'session', from: 'board', to: DONE_TO, text: '', origin: 'local',
+  status: 'rejected', error: 'MOVED_ON', reply: '', hops: 1, claimed: 0, updated: NOW - 4 * MIN, answers: 'question-2431', ...fields,
+})
+const MESSAGE_STATES = [
+  ['queued', { status: 'queued', error: '', text: 'Blue' }, 'queued'],
+  ['moved on', {}, 'notDelivered'],
+  ['handed over before the report', { status: 'accepted', error: '', updated: NOW - 6 * MIN }, 'answered'],
+]
+const messagedModel = (source, message, isLan = false) => {
+  const view = buildView(parseProgress(source), [], null, NOW, 0, {}, EN)
+  const messaging = { connections: [], mailboxes: [], messages: [message] }
+  return { view, messaging, model: serveModel(view, [], EN, new Set(), isLan, isLan ? undefined : messaging, false, GROUP) }
+}
+
+test('a finished row carries the receipt line of the last message to its session and the LAN page carries none', async () => {
+  for (const [name, fields, state] of MESSAGE_STATES) {
+    const { model } = messagedModel(block(), doneMessage(fields))
+    assert.equal(model.finished.length, 1, name)
+    const receipt = model.finished[0].receipt
+    assert.equal(receipt?.id, 'AB-2431', name)
+    assert.equal(receipt.shown.state, state, name)
+    // The recent copy of the same task says the same.
+    assert.deepEqual(model.recent.find(one => one.key === model.finished[0].key)?.receipt, receipt, name)
+    const dom = await pageDom(servePage(EN, 'synthetic'), model)
+    openBoardView(dom, 'all', EN.pgDone)
+    assert.ok(dom.node('board').readText.includes(receipt.shown.line), `${name}: ${dom.node('board').readText}`)
+  }
+  assert.equal(messagedModel(block(), doneMessage({})).model.finished[0].receipt.shown.line, EN.statusNotDelivered(EN.statusWhyMovedOn))
+  // A message to another session is not this row's.
+  assert.equal(messagedModel(block(), doneMessage({ to: 'antigravity:a4009999' })).model.finished[0].receipt, undefined)
+  // The page on the local network shows no receipt, nor the message's words.
+  const lan = messagedModel(block(), doneMessage({ status: 'queued', error: '', text: 'Blue' }), true).model
+  assert.equal(lan.finished[0].receipt, undefined)
+  assert.ok(!JSON.stringify(lan).includes('AB-2431'))
+})
+
+test('a finished block gives a done report only once its turn is over and its stamp is not ahead of the clock', () => {
+  const reportOf = source => doneSettle(buildView(parseProgress(source), [], null, NOW, 0, {}, EN))
+  // A block whose turn ended with its work done: the report is the block's own time.
+  const ended = reportOf(block({ ageMin: 3 }))
+  assert.deepEqual(ended.reports, [{ agent: 'antigravity', session: 'a4000001', at: NOW - 3 * MIN }])
+  // Still at work, with every step ticked: Done on the board, but its turn may still take the answer.
+  const working = buildView(parseProgress(block({ state: 'working', steps: ['- [x] Read the file', '- [x] Count the lines'] })), [], null, NOW, 0, {}, EN)
+  assert.equal(working.finished.length, 1)
+  assert.deepEqual(doneSettle(working).reports, [])
+  // A stamp ahead of the board's clock says nothing of when the turn ended.
+  const ahead = buildView(parseProgress(block({ ageMin: -60 })), [], null, NOW, 0, {}, EN)
+  assert.equal(ahead.finished.length, 1)
+  assert.deepEqual(doneSettle(ahead).reports, [])
+  // A question with a card (Needs you, or a kept shelf, which shows its answer by question id) keeps its answer; one with no
+  // card, or only a hidden one, does not.
+  const view = buildView(parseProgress(block()), [], null, NOW, 0, {}, EN)
+  const carded = doneSettle({ ...view, waiting: [{ questionId: 'question-waiting' }], reminder: [{ questionId: 'question-reminder' }], older: [{ questionId: 'question-older' }], hidden: [{ questionId: 'question-hidden' }] })
+  for (const id of ['question-waiting', 'question-reminder', 'question-older']) assert.equal(carded.isShown(id), true, id)
+  for (const id of ['question-hidden', 'question-not-on-the-board']) assert.equal(carded.isShown(id), false, id)
+})
+
+test('a done recently line on the terminal board shows the same message status as the page', () => {
+  for (const [name, fields] of MESSAGE_STATES) {
+    const { view, model, messaging } = messagedModel(block(), doneMessage(fields))
+    const line = model.finished[0].receipt.shown.line
+    const text = boardText(view, [], EN, { width: 160, isColor: false, messaging })
+    assert.ok(text.includes(`    ${line}`), `${name}: ${text}`)
+    const items = boardItems(view, [], false, false, false)
+    const screen = boardScreen(view, [], pinned({ ...emptyBoardState, selected: 0 }, items), EN, { width: 160, isColor: false, messaging })
+    assert.ok(screen.includes(line), `${name}: ${screen}`)
+  }
+  // With no message, the Done line adds nothing.
+  const { view } = messagedModel(block(), doneMessage({ to: 'antigravity:a4009999' }))
+  const quiet = boardText(view, [], EN, { width: 160, isColor: false, messaging: { connections: [], mailboxes: [], messages: [] } })
+  assert.equal(quiet, boardText(view, [], EN, { width: 160, isColor: false }))
 })

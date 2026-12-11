@@ -632,3 +632,18 @@ ${block('d0123456', 'codex', 'waiting', 'Deploy', `- [ ] Waiting for the next in
   const press = serveAction(items, { key: lan.asks[0].key, type: 'archive', text: '', session: '', fp: lan.asks[0].fp }, s, true)
   assert.deepEqual(press, { type: 'archive', ref, title: 'Deploy' })
 })
+
+test('a doneRecently entry in the json output carries the message status of its session', () => {
+  // #2431: an answer a finished task's last turn did not take, refused as moved on, reads the same as on the page's Done row.
+  const source = `## synthetic-api\n${block('a1002431', 'antigravity', 'waiting', 'Pick a colour', '- [ ] Waiting for the next instruction\n- [x] Read the file', NOW - 3 * MINUTE)}`
+  const view = viewOf(source)
+  const message = { id: 'AB-2431', target: `mailbox_${'0'.repeat(24)}`, turn: 'session', from: 'board', to: 'antigravity:a1002431', text: '', origin: 'local', status: 'rejected', error: 'MOVED_ON', reply: '', hops: 1, claimed: 0, updated: NOW - 2 * MINUTE, answers: 'question-2431' }
+  for (const s of Object.values(STRINGS)) {
+    const document = boardDocument(viewOf(source, s), [], [], s, '/synthetic-home', false, NOW, groupOptions(), undefined, { connections: [], mailboxes: [], messages: [message] })
+    assert.equal(document.doneRecently.length, 1)
+    assert.deepEqual(document.doneRecently[0].message, { state: 'notDelivered', line: s.statusNotDelivered(s.statusWhyMovedOn), updatedAt: new Date(NOW - 2 * MINUTE).toISOString() }, s.lang)
+  }
+  // No message to its session: no field.
+  const quiet = boardDocument(view, [], [], STRINGS.en, '/synthetic-home', false, NOW, groupOptions(), undefined, { connections: [], mailboxes: [], messages: [{ ...message, to: 'antigravity:a1009999' }] })
+  assert.equal('message' in quiet.doneRecently[0], false)
+})
