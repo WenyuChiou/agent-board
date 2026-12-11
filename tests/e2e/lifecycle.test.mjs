@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { cpSync, existsSync, readFileSync, rmdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { dirname, join } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -517,8 +518,35 @@ test('the setup guide and README show the same setup, open and update on their f
 
 // On Linux the measuring browser starts once before any timed open: a fresh Ubuntu runner's first start of it took
 // 2.1 to 21.5 s in three runs without this and 0.3-0.4 s in two with it, while each world's launch, browser start and
-// first draw are still timed in full. Windows skips it: its first start was 1.6 s without it, and with it the first draws were slower.
-before(async () => { if (process.platform !== 'win32') await warmBrowser() })
+// first draw are still timed in full.
+// Windows (#2443): the first world of a run was the slow one in every journeys job log read (ten runs, ids in the pull
+// request): browser start 0.9-2.4 s and first draw 2.4-15.4 s, against 0.3-0.7 s and 1.8-2.9 s in the three worlds after
+// it, whose whole cold draw was 3.2-4.8 s. The warm-up above (a headless start on about:blank) never drew a page and
+// was judged slower on Windows. This one starts the measuring browser as a timed read does and draws a one-element board
+// page from a local server, so the browser's first start and first drawn frame are paid here, untimed and reported. The
+// board's own launch and page stay cold in every timed world, and the 4,000 ms limit off CI is unchanged.
+const warmPageDraw = async () => {
+  const page = createServer((_, answer) => {
+    answer.setHeader('content-type', 'text/html')
+    answer.end('<!doctype html><title>warm-up</title><div id="shell"><div id="board"><p>warm-up</p></div></div>')
+  })
+  await new Promise(done => page.listen(0, '127.0.0.1', done))
+  const began = performance.now()
+  try {
+    await readInBrowser('http://127.0.0.1:' + page.address().port + '/', { limitMs: 60_000, pollMs: 40 })
+    return Math.round(performance.now() - began) + ' ms'
+  } catch (error) {
+    // Best effort: a browser that cannot start here fails the timed read below with its own message.
+    return 'failed after ' + Math.round(performance.now() - began) + ' ms (' + error.name + ')'
+  } finally {
+    page.closeAllConnections()
+    await new Promise(done => page.close(done))
+  }
+}
+before(async t => {
+  if (process.platform !== 'win32') return void await warmBrowser()
+  t.diagnostic('browser warm-up draw: ' + await warmPageDraw())
+})
 
 for (const shape of ['setup', 'plugin']) {
   for (const start of ['fresh', '0.25.1']) {
