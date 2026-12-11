@@ -1,8 +1,8 @@
 # Board JSON, schema version 1
 
-Run `agent-board --json` to read the board as one JSON document followed by a newline. It reads the selected progress file, its existing sidecars, inbox and today's journal. Pass `--days N` (1–90, default 7) to include what finished in the last N days, and optionally `--project <name>` to narrow to a single project. It writes no file, starts no server and opens no browser, including when combined with `--serve`, `--watch`, `--tidy` or `--keys`. Setup subcommands retain their separate `--json` protocol. The hook modes `--codex-report`, `--codex-event` and `--agent-status` do not: beside `--json`, the board read runs and the hook mode does not. No hook that setup writes passes `--json`.
+Run `agent-board --json` to read the board as one JSON document followed by a newline. It reads the selected progress file, its existing sidecars, inbox and today's journal. Pass `--days N` (1–90, default 7) to include what finished in the last N days, and optionally `--project <name>` to narrow to a single project. It starts no server and opens no browser, including when combined with `--serve`, `--watch`, `--tidy` or `--keys`, and writes no file but one: like every read of the board on this computer, it first refuses an answer a turn of its session ended without taking, in the message store (through the running board, or under the store's claim when none runs), so it shows that answer as the page does ([Messaging](MESSAGING.md), #2431). With no such answer it writes nothing. Setup subcommands retain their separate `--json` protocol. The hook modes `--codex-report`, `--codex-event` and `--agent-status` do not: beside `--json`, the board read runs and the hook mode does not. No hook that setup writes passes `--json`.
 
-MCP's `board_status` returns this same document, built by the same code ([MESSAGING.md](MESSAGING.md#stdio-mcp)).
+MCP's `board_status` returns this same document, built by the same code, and on each call first marks an answer a finished turn did not take as not delivered, as `--json` does ([MESSAGING.md](MESSAGING.md#stdio-mcp)).
 
 The pure `boardDocument` function in `hooks/board-json.ts` builds the document from the page's `serveModel`. The CLI supplies the page's group options: the read time, read-only worktree repository lookup, board/package versions and unreadable agent list. Needs-you cards have the page's order and count. Working, waiting, stopped and done rows follow its unfiltered groups; `waiting` means the page's other open work, including hand-kept tasks. A task represented by a Needs-you card is not repeated among those open rows. Done recently follows the page's Done shelf, which covers the last seven days, including finished tasks no longer in its short recent list.
 
@@ -83,6 +83,7 @@ Keys are English camelCase; values use the board's selected language. Every stri
 | `title` | Finished task title. |
 | `agent` | The agent identifier, or an empty string when hand-kept or not reported. |
 | `age` | The page's relative age wording, or its localized unknown-time label. |
+| `message` | Optional. The status of the last message the board sent to the finished task's session, in the same form as on working, waiting and stopped rows. An answer the task's last turn did not take reads `notDelivered` once the running board has refused it ([MESSAGING.md](MESSAGING.md)). Absent for hand-kept work, with no messages file, no such message, or one taken back after it was handed out. |
 
 ## Finished tasks (`--days N`)
 

@@ -13,6 +13,7 @@ import { ciWords, prWords } from './github'
 import { doingTask, fallbackTitle, isAnswered, questionToken, refusesList, waitsOnYou } from './mirror'
 import { MARK_GLYPH } from './palette'
 import type { Tone } from './palette'
+import { DONE_RECENT_MS } from './messaging'
 import { countSteps, currentStepIndex, doneKey, FUTURE_SKEW_MS, futureTimeKey, isHereProject, isMarksComplete, isMaybeClosed, isStopped, isTaskComplete, observedTime, parseProgress, RESUME, STALE_MS, validOptions } from './parse'
 import { cellsOf } from './progress-bar'
 import type { Cell } from './progress-bar'
@@ -309,6 +310,10 @@ export type View = {
   recentAsking?: TaskRow[]
   doneRows?: TaskRow[]
   finished?: Array<DoneItem & { at: number; agent: string; isOwn?: true; dir: string | null; sessionId?: string }>
+  // Each agent session whose block last said its turn was over (not at work, or its process found gone), Done or not, with that
+  // time by the writer's own clock; none for a stamp ahead of the board's. The board refuses an answer queued before it, that
+  // no turn took, as moved on (#2431, settleDone in hooks/messaging.ts).
+  turnEnds?: Array<{ agent: string; session: string; at: number }>
   unreadable?: string[]
   health?: string[]
 }
@@ -1038,7 +1043,8 @@ export const buildView = (
   const due: Array<TaskRow & { days: number }> = []
   const active: Array<TaskRow & { rank: number; order: number }> = []
   const recent: Array<DoneItem & { at: number }> = []
-  const finished: Array<DoneItem & { at: number; agent: string; isOwn?: true; dir: string | null; sessionId?: string }> = []
+  const finished: NonNullable<View['finished']> = []
+  const turnEnds: NonNullable<View['turnEnds']> = []
   const doneRows: TaskRow[] = []
   const idle: TaskRow[] = []
   const stopped: Array<{ row: TaskRow; updated: number }> = []
@@ -1134,6 +1140,11 @@ export const buildView = (
       // counts without it (#1839). Ended, stale, and process-gone blocks whose work is finished also move to Done
       // rather than Stopped, where Done offers Archive, Confirm done, and resume. One at work keeps its row.
       const isGone = isStopped(task.auto, now, updated, staleMs, gone)
+      // A block at work counts only when the board found its process gone: one quiet past the stale time may still be
+      // running its turn, which can still take the answer (#2431).
+      if (task.auto !== null && (task.auto.state !== 'working' || livenessOf(task.auto, gone) === 'dead') && !clock.isFuture && Number.isFinite(updated) && updated > 0) {
+        turnEnds.push({ agent: agentOf(task), session: task.auto.resume ?? task.auto.session, at: updated })
+      }
       const isWorkFinished = task.auto !== null && (task.auto.state === 'waiting' || task.auto.state === 'ended') && isWorkDone(task.steps)
       const isComplete = isTaskComplete(task) || task.auto?.state === 'done' || isWorkFinished
       const isManual = task.auto === null
@@ -1391,7 +1402,7 @@ export const buildView = (
       if (isComplete) {
         const doneAt = doneSeen[doneKey(name, title)]
         const seen = isManual ? doneAt === null ? null : doneAt ?? now : updated
-        if (seen !== null && (now - seen < 7 * DAY || isUnconfirmedDone)) {
+        if (seen !== null && (now - seen < DONE_RECENT_MS || isUnconfirmedDone)) {
           inFinished = true
           finished.push({
             key,
@@ -1890,6 +1901,7 @@ export const buildView = (
     recentAsking: shownRecent.flatMap(recent => completed.filter(item => item.recent === recent && item.row.archive !== null)).map(item => ({ ...item.row, confirm: null })),
     ...(doneRows.length === 0 ? {} : { doneRows }),
     finished,
+    ...(turnEnds.length === 0 ? {} : { turnEnds }),
     ...(unreadable.size === 0 ? {} : { unreadable: [...unreadable] }),
   }
 }
