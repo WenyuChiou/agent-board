@@ -147,3 +147,18 @@ child.on('close', () => {})`
     assert.equal(applied.length, 2, 'both agents were applied after the reader had gone')
   })
 })
+
+test('a setup --apply of one agent opens with the singular line and calls that agent done once, in every language (#2372)', () => {
+  // Each language gets its own new world, so no case relies on files another one leaves behind.
+  for (const [index, lang] of locales.entries()) fixture((setup, f) => {
+    const out = setup('--agent', 'codex', '--lang', lang, '--apply')
+    const first = bootstrap[index].applyStartOne
+    const done = bootstrap[index].applyAgentDone.replace('{host}', 'Codex')
+    assert.ok(first && first !== bootstrap[index].applyStart, 'the singular line is its own string')
+    const lines = out.split(/\r?\n/)
+    assert.equal(lines[0], first, `the first line is the singular start line\n${out}`)
+    assert.equal(lines.filter(line => line === done).length, 1, `one completion line\n${out}`)
+    assert.equal(lines[1], done, `the completion follows the start line\n${out}`)
+    assert.ok(lines.slice(2).join('\n').trim().length > 0, `the summary follows\n${out}`)
+  })
+})

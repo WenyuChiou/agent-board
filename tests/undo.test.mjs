@@ -77,7 +77,7 @@ const startBoard = async (initialProgress, now = NOW) => {
       req.end(body === undefined ? undefined : JSON.stringify(body))
     })
   const rows = async () => {
-    const model = (await call('GET', '/api/board')).json().model
+    const model = (await call('GET', '/api/board?shelves=all')).json().model
     return [...model.groups.flatMap(group => group.rows), ...model.stopped]
   }
   const rowOf = async title => (await rows()).find(row => row.title === title)

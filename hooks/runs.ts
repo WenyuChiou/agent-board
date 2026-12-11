@@ -2,9 +2,9 @@ import type { ProgressAuto, ProgressMirror, ProgressProject, ProgressTask } from
 import { isStale, isTaskComplete, observedTime, parseAttrs, RESUME, STALE_MS } from './parse'
 import { blockKey } from './session-liveness'
 
-// Only a conversation a person started is a row (#501). Strong host signals suppress new run
-// blocks; legacy blocks and weak hints still fold into the row of the session that started
-// them, or the "Background runs" line when no session is known.
+// Only a conversation a person started is a row (#501). A strong host signal that names a parent
+// suppresses the run's block; a run with no parent (#2272), legacy blocks and weak hints still fold
+// into the row of the session that started them, or the "Background runs" line when none is known.
 // Everything here is pure: the writers decide what a host's signals mean, the readers fold.
 
 export type RunGroup = { count: number; agents: string[]; last: number }
@@ -382,7 +382,8 @@ export const withSignal = (kept: Origin | null | undefined, seen: RunSignal | un
     ...(kept?.isWeak === true ? { isWeak: true as const } : {}),
   }
   if (seen === undefined || seen.isWeak === true && kept?.origin !== undefined && kept.isWeak !== true) return before
-  const parent = seen.origin === 'run' ? seen.parent ?? (kept?.origin === 'run' ? kept.parent : undefined) : undefined
+  // A hint's parent was only a guess (pickParent): a host's statement that names none does not keep it (#2272).
+  const parent = seen.origin === 'run' ? seen.parent ?? (kept?.origin === 'run' && (kept.isWeak !== true || seen.isWeak === true) ? kept.parent : undefined) : undefined
 
   return { origin: seen.origin, ...(parent === undefined ? {} : { parent }), ...(seen.isWeak === true ? { isWeak: true as const } : {}) }
 }

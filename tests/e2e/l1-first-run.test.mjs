@@ -185,7 +185,7 @@ describe('L1 first run', () => {
       const observing = (async () => {
         while (isObserving) {
           try {
-            const response = await fetch(new URL('/api/board', address), { headers: { 'x-board-token': token, 'x-board-page': 'p-l1-latency', 'x-board-visible': '1', ...(etag === undefined ? {} : { 'if-none-match': etag, 'x-board-wait': '1' }) }, signal: AbortSignal.any([AbortSignal.timeout(30_000), observerEnd.signal]) })
+            const response = await fetch(new URL('/api/board?shelves=all', address), { headers: { 'x-board-token': token, 'x-board-page': 'p-l1-latency', 'x-board-visible': '1', ...(etag === undefined ? {} : { 'if-none-match': etag, 'x-board-wait': '1' }) }, signal: AbortSignal.any([AbortSignal.timeout(30_000), observerEnd.signal]) })
             answers += 1
             if (response.status !== 200) { await response.arrayBuffer(); continue }
             etag = response.headers.get('etag') ?? undefined

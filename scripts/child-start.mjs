@@ -43,11 +43,21 @@ export const isRefused = file => {
   return [realOf(file), ...shipped.map(realOf)].some(real => folders.some(folder => isInside(real, folder)))
 }
 
-// The only finder. A file the person named (--codex-bin) is used as named, link-resolved. Otherwise each search runs with
-// `isRefused` as its last argument: `[function, ...arguments]`, or 'path' for a plain PATH scan, which looks only for a file
-// and never starts one. The result is link-resolved too. `onRefused` hears each file this same scan refused.
-export const findProgram = (name, { named, extensions = ['.exe', '.cmd', '.ps1'], searches = ['path'], onRefused } = {}) => {
+// The only finder. A file the person named (--codex-bin) is used as named, link-resolved. Next, the one an earlier yes used
+// (`recorded`, #2212), while it is still a file and not refused. Otherwise each search runs with `isRefused` as its last
+// argument: `[function, ...arguments]`, or 'path' for a plain PATH scan, which looks only for a file and never starts one.
+// The result is link-resolved too. `onRefused` hears each file this same scan refused.
+// Outside Windows the recorded file must still be one this user may run, as a PATH scan would require; a .js or .mjs entry
+// needs only to be readable, since prepare() runs it through Node.
+const isFile = file => {
+  try {
+    if (process.platform !== 'win32') accessSync(file, /\.m?js$/i.test(file) ? constants.R_OK : constants.X_OK)
+    return statSync(file).isFile()
+  } catch { return false }
+}
+export const findProgram = (name, { named, recorded, extensions = ['.exe', '.cmd', '.ps1'], searches = ['path'], onRefused } = {}) => {
   if (named) return linked(named)
+  if (typeof recorded === 'string' && isAbsolute(recorded) && isFile(recorded) && !isRefused(recorded)) return linked(recorded)
   const refuse = onRefused === undefined ? isRefused : file => {
     const isOut = isRefused(file)
     if (isOut) onRefused(file)
@@ -60,6 +70,11 @@ export const findProgram = (name, { named, extensions = ['.exe', '.cmd', '.ps1']
   return undefined
 }
 
+
+// The Codex setup uses now (#2212): the one named with --codex-bin, else the one an earlier yes asked while it is still a file
+// this user may run, else PATH's. setup-agent.mjs starts this one, and the trust record speaks only for it
+// (recordedTrust in scripts/codex-local.ts), so the two can never pick different programs.
+export const selectCodex = ({ named, recorded, onRefused } = {}) => findProgram('codex', { named, recorded, onRefused })
 const systemRoot = env => env.SystemRoot || process.env.SystemRoot || 'C:\\Windows'
 // The program, arguments and options a start hands to spawn; exported for its test (row 25).
 export const prepare = (file, args, { tools = [], ...options } = {}) => {

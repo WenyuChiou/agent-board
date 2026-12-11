@@ -383,16 +383,53 @@ export const archiveRefusal = ({ refusals, integrity, isOpsHeld, hold, counted }
   return { ok: false, isUnheld: true, line: `The archive did not finish (${causes}); ${why}. At the end, ${counted}.` }
 }
 
-// The levels-off check. Memory after the archive is measured only with `needed` lines from
-// `settleSeconds` after it; a long archive can leave too few. That gap is the known slowness
-// (`hold`) only while the file-operation check fails and is held; a measured rise always fails.
-export const levelOutcome = ({ before, after, settled, needed, settleSeconds, archiveMinutes, isOpsHeld, hold }) => {
+// The most the page server's heap, after a full collection, may rise for each request it serves once the
+// archive is done. The tail of a 30-minute run serves about 1,400 requests (the Windows run 48228287992
+// answered about 1,400 polls after its archive), so 1 KB for each is about 1.4 MB over the tail.
+export const LEVEL_LIMIT = 1024
+
+// Least squares through the lines `used`: the slope of `bytes` against the count in `along` (messages sent,
+// requests served), and the farthest any line lies from the fitted line.
+const lineThrough = (used, along) => {
+  const lines = used.length
+  const meanAlong = used.reduce((sum, one) => sum + one[along], 0) / lines
+  const meanBytes = used.reduce((sum, one) => sum + one.bytes, 0) / lines
+  let covariance = 0
+  let spread = 0
+  for (const one of used) {
+    covariance += (one[along] - meanAlong) * (one.bytes - meanBytes)
+    spread += (one[along] - meanAlong) ** 2
+  }
+  const slope = covariance / spread
+  return { slope, scatter: Math.max(...used.map(one => Math.abs(one.bytes - meanBytes - slope * (one[along] - meanAlong)))) }
+}
+
+// The levels-off check of the page server. Memory after the archive is measured only with `needed` lines
+// from `settleSeconds` after it, spread over `fewestRequests` requests; a long archive can leave too
+// few. That gap is the known slowness (`hold`) only while the file-operation check fails and is held.
+// `before` and `after` are the highest resident memory up to the end of the archive and after it. They
+// are told but not judged: resident memory also counts what the collector has yet to free and moves in
+// steps of tens of MB, and the highest line after the archive stood up to 27 MB above the one before it in
+// the soak runs of 2026-11-30 to 12-09, which a limit on that rise could not tell from a server that
+// keeps growing. `points` are the lines from `settleSeconds` on, { requests, bytes }: `bytes` is the heap
+// after a full collection and `requests` is how many the server had served when the line was written. A
+// straight line through them may rise no more than `limit` bytes per request, so a server that rose once
+// and holds passes, and one that keeps growing fails however low its memory stays.
+export const levelOutcome = ({ before, after, settled, points = [], needed, fewestRequests, limit = LEVEL_LIMIT, settleSeconds, archiveMinutes, isOpsHeld, hold }) => {
   if (before === undefined || settled < needed) {
     if (isOpsHeld) return { ok: false, hold, line: `Not measured: the archive ran ${archiveMinutes} min, so ${settled} memory lines came after it and ${needed} are needed; the page server's known slowness explains it, since the file-operation check fails.` }
     return { skipped: `Only ${settled} memory lines came from ${settleSeconds} s after the archive on, ${needed} are needed.` }
   }
-  const limit = 1.1 * before + 10 * 1048576
-  return { ok: after <= limit, line: `The page server's highest memory was ${megabytes(before)} MB up to the end of the archive and ${megabytes(after)} MB after it (limit ${megabytes(limit)} MB).` }
+  const used = points.filter(one => Number.isFinite(one.requests) && Number.isFinite(one.bytes))
+  // The probe asks for a full collection before each line, so a line without one is the soak's own failure.
+  if (used.length < settled) return { ok: false, isUnheld: true, line: `${settled - used.length} of the ${settled} memory lines after the archive had no reading after a full collection, so this could not be measured.` }
+  const requests = Math.max(...used.map(one => one.requests)) - Math.min(...used.map(one => one.requests))
+  if (requests < fewestRequests) {
+    if (isOpsHeld) return { ok: false, hold, line: `Not measured: the archive ran ${archiveMinutes} min, so only ${count(requests)} requests were served between the first and last of the ${used.length} memory lines after it and ${count(fewestRequests)} are needed; the page server's known slowness explains it, since the file-operation check fails.` }
+    return { skipped: `Only ${count(requests)} requests were served between the first and last of ${used.length} memory lines from ${settleSeconds} s after the archive on, ${count(fewestRequests)} are needed.` }
+  }
+  const { slope, scatter } = lineThrough(used, 'requests')
+  return { ok: slope <= limit, line: `The page server's highest memory was ${megabytes(before)} MB up to the end of the archive and ${megabytes(after)} MB after it; from ${settleSeconds} s after the archive on, a straight line through ${used.length} memory lines over ${count(requests)} requests, each taken after a full collection, rose ${count(Math.round(slope) || 0)} bytes per request (limit ${count(limit)}); the lines lay within ${kilobytes(scatter)} KB of it.` }
 }
 
 // The messaging soak's levels-off check. `points` are the hub's live memory at each memory line from
@@ -410,15 +447,7 @@ export const liveMemoryLevel = (points, { fewestLines = 4, fewestMessages = 2000
   if (lines < fewestLines) return { skipped: `Only ${lines} memory lines came while the store was full, ${fewestLines} are needed.` }
   const messages = Math.max(...used.map(one => one.sent)) - Math.min(...used.map(one => one.sent))
   if (messages < fewestMessages) return { skipped: `Only ${count(messages)} messages were sent between the first and last of ${lines} memory lines while the store was full, ${count(fewestMessages)} are needed.` }
-  const meanSent = used.reduce((sum, one) => sum + one.sent, 0) / lines
-  const meanBytes = used.reduce((sum, one) => sum + one.bytes, 0) / lines
-  let along = 0
-  let spread = 0
-  for (const one of used) {
-    along += (one.sent - meanSent) * (one.bytes - meanBytes)
-    spread += (one.sent - meanSent) ** 2
-  }
-  const bytesPerMessage = along / spread
+  const bytesPerMessage = lineThrough(used, 'sent').slope
   return { ok: bytesPerMessage <= limit, bytesPerMessage, messages, lines, limit }
 }
 
