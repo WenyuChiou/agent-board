@@ -549,12 +549,12 @@ test('a block gives a turn-end report only once its turn is over and its stamp i
   // A resumed session reports under the id its messages are sent to; hand-kept work reports nothing.
   assert.deepEqual(reportOf(block({ agent: 'codex', resume: '019a0000-0000-7000-8000-000000002431' })).reports, [{ agent: 'codex', session: '019a0000-0000-7000-8000-000000002431', at: NOW - 5 * MIN }])
   assert.deepEqual(reportOf('## demo\n\n### Hand-kept\n- [x] Read the file\n').reports, [])
-  // A question with a card (Needs you, or a kept shelf, which shows its answer by question id) keeps its answer; one with no
-  // card, or only a hidden one, does not.
+  // A question with a card (Needs you, or a kept shelf, which shows its answer by question id) keeps its answer, and so does
+  // one whose card was hidden, which still asks (#2445); one with no card does not.
   const view = buildView(parseProgress(block()), [], null, NOW, 0, {}, EN)
   const carded = doneSettle({ ...view, waiting: [{ questionId: 'question-waiting' }], reminder: [{ questionId: 'question-reminder' }], older: [{ questionId: 'question-older' }], hidden: [{ questionId: 'question-hidden' }] })
-  for (const id of ['question-waiting', 'question-reminder', 'question-older']) assert.equal(carded.isShown(id), true, id)
-  for (const id of ['question-hidden', 'question-not-on-the-board']) assert.equal(carded.isShown(id), false, id)
+  for (const id of ['question-waiting', 'question-reminder', 'question-older', 'question-hidden']) assert.equal(carded.isShown(id), true, id)
+  assert.equal(carded.isShown('question-not-on-the-board'), false)
 })
 
 test('a Done row offers Copy of an answer that was not delivered, also on a page opened later, and no Send again', async () => {
