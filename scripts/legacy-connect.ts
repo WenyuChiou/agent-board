@@ -1,4 +1,4 @@
-import { CODEX_RECORD_LIMIT, reporterPs1, reporterSh, agentHooks, codexWorkerCommands, setupOwnership, boardLangOf, boardScriptFor, connectDataRoots, connectPath, COLLISION, DELETE, generatedFile, hasAntigravityHook, hasInstallerAntigravityHook, hasOurHook, HOOK_WORKER, isInstallerSkill, isNodeSupported, isReleased, isReleasedBoard, NODE_MIN, OPENCLAW_MIN, openclawSavedBy, openclawTooOld, setupAgents, setupLines, setupProblemText, worseHook } from '../hooks/connect-pure'
+import { CODEX_RECORD_LIMIT, reporterPs1, reporterSh, agentHooks, codexWorkerCommands, setupOwnership, setupBoardUpdate, setupRecordUpdate, boardLangOf, boardScriptFor, connectDataRoots, connectPath, COLLISION, DELETE, generatedFile, hasAntigravityHook, hasInstallerAntigravityHook, hasOurHook, HOOK_WORKER, isInstallerSkill, isNodeSupported, isReleased, isReleasedBoard, NODE_MIN, OPENCLAW_MIN, openclawSavedBy, openclawTooOld, setupAgents, setupLines, setupProblemText, worseHook } from '../hooks/connect-pure'
 import type { AgentSetup, ConnectContext, HookState, SetupNotice, SetupProblem, SetupState } from '../hooks/connect-pure'
 import { langOf, STRINGS } from '../hooks/strings'
 import type { ConnectTransaction, LegacyConnectRequest } from './connect-transaction'
@@ -8,7 +8,7 @@ import { codexFallbackCommand, managedFallback } from '../hooks/codex-fallback'
 import { hermesHome as defaultHermesHome } from '../hooks/hermes-home'
 import { sha256 } from '../hooks/sha256'
 import { hookWorker } from '../hooks/hook-safety'
-import { encodedCommandText } from '../hooks/local-agents'
+import { encodedCommandText, localAgents } from '../hooks/local-agents'
 import { boardPromptHelper, boardRequestWords, deliveryRequestWords } from '../hooks/board-commands'
 
 const stringsIn = (value: unknown, into = new Set<string>()): Set<string> => {
@@ -209,7 +209,48 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
   }
   const hooks = agentHooks(hookContext)
   let hasCodexLanded = false
-  const { managed: setupManaged, skillOnly: setupSkillOnly, held: setupHeld } = setupOwnership(hooks, home, sep, existsSync, readMaybe)
+  const { managed: setupManaged, skillOnly: setupSkillOnly, held: setupHeld, boards: setupBoards } = setupOwnership(hooks, home, sep, existsSync, readMaybe)
+  // Setup's skill and hooks run setup's own board script, not this one (#2432), so after the plugin updates they would start
+  // an older board on a page of its own. A copy a release wrote as it is takes this build, in the form setup writes it, and is
+  // never recorded as ours: a remove leaves it to setup. One the person edited, or a newer one, stays and is named.
+  // Setup's removal takes only the bytes its record names, so each of setup's records that names the bytes read here takes
+  // the new bytes first; a run stopped between the two finds those records already moved and writes the script. When a
+  // write fails, the records already moved get their own bytes back, so setup's removal still takes the old script.
+  if (!remove) for (const file of setupBoards) {
+    if (connectPath(file, isWin) === connectPath(board, isWin) || !existsSync(file)) continue
+    let isReading = true
+    let current = file
+    const moved: [string, string][] = []
+    let landing: string | null = null
+    try {
+      const before = readLocal(file)
+      const folder = file.slice(0, file.lastIndexOf(sep))
+      const after = setupBoardUpdate(before, folder, bundle, isWin)
+      const records = after === null || after === before ? [] : localAgents.map(agent => [folder, `install-${agent}.json`].join(sep)).filter(record => existsSync(record)).map(record => {
+        current = record
+        const text = readLocal(record)
+        return [record, text, setupRecordUpdate(text, file, sha256(before), sha256(after), isWin)] as const
+      })
+      isReading = false
+      if (after === null || records.some(([, , update]) => update === null)) warn(`setupBoardKept:${file}`, { message: 'connectSetupBoardKept', args: [file] })
+      else if (after !== before) {
+        for (const [record, text, update] of records) if (update !== undefined) { current = record; writeFile(record, update); moved.push([record, text]) }
+        current = file
+        landing = after
+        writeFile(file, after)
+      }
+    } catch (error) {
+      if (error instanceof Error && error.message === 'RECOVERY_CONFLICT') throw error
+      if (isReading) warn(`unreadable:${current}`, { message: 'connectBoardReadFailed', args: [current] })
+      else warn(`writeFailed:${current}`, { message: 'connectBoardFailed', args: [current] })
+      // A script write that landed before the error (saving the connect state after it failed) keeps the records on its
+      // bytes; a script that cannot be read is taken as not landed (#2442).
+      if (landing === null || readMaybe(file) !== landing) for (const [record, text] of moved.reverse()) try { writeFile(record, text) } catch (undo) {
+        if (undo instanceof Error && undo.message === 'RECOVERY_CONFLICT') throw undo
+        warn(`writeFailed:${record}`, { message: 'connectBoardFailed', args: [record] })
+      }
+    }
+  }
   // A file with none of ours is left as it is: taking nothing out could still reformat it.
   // OpenClaw's config names our plugin, not the reporter, and its edit checks for that itself;
   // Antigravity's hook runs the worker, and is looked for as text so a config that can't be
