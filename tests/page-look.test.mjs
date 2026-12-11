@@ -1787,6 +1787,14 @@ test('a long title is cut and still leaves the count and the step on the line', 
   }
 })
 
+// One-line rows measure 35.99997 or 36 px depending on the run; a wrapped row is a full line taller.
+const sameHeight = (a, b) => Math.abs(a - b) <= 0.5
+
+test('one-line row heights match within half a pixel and a full-pixel gap does not', () => {
+  assert.ok(sameHeight(35.99997, 36))
+  assert.ok(!sameHeight(36, 37))
+})
+
 test('a row too narrow for one line keeps two, with its project and mark; a wider one has one line', { skip: noBrowser }, async () => {
   const views = await rowViews()
   const height = (load, name) => rowsOf(views, load, [name])[0].row.height
@@ -1796,12 +1804,12 @@ test('a row too narrow for one line keeps two, with its project and mark; a wide
   }
   assert.ok(rowsOf(views, 'side', ['R1'])[0].project, 'a row with no step keeps its project')
   for (const load of ['wide', 'rail']) for (const row of rowsOf(views, load, PLANNED)) assert.ok(row.project && row.mark, `${load} ${row.name}: there is room for both`)
-  for (const name of ROW_NAMES) assert.equal(height('wide', name), height('rail', name), `${name}: one line at 1280 px and at 800 px with the sidebar folded`)
+  for (const name of ROW_NAMES) assert.ok(sameHeight(height('wide', name), height('rail', name)), `${name}: one line at 1280 px and at 800 px with the sidebar folded`)
 })
 
 test('at 800 px with the sidebar shown every folded row has the same height', { skip: noBrowser }, async () => {
   const heights = (await rowViews()).side.rows.map(row => row.row.height)
-  assert.deepEqual(heights, heights.map(() => heights[0]))
+  assert.ok(heights.every(h => sameHeight(h, heights[0])), `folded rows differ in height: ${heights.join(', ')}`)
 })
 
 test('a folded row never makes the page scroll sideways at 800 px and wider', { skip: noBrowser }, async () => {
