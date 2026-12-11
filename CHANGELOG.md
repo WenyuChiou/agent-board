@@ -2,7 +2,7 @@
 
 What changed for the person using Agent Board, one line per change, newest version first. How a change was built and tested is in its pull request. Entries up to 0.24.0 were shortened to this form on 2026-11-02; their full text is in `git show ddbef2a:CHANGELOG.md`.
 
-## 0.26.0 — 2026-12-06
+## 0.26.0 — 2026-12-12
 
 Not working in this pre-release (copy your answer from the board and paste it into the app instead):
 
@@ -57,6 +57,8 @@ Not working in this pre-release (copy your answer from the board and paste it in
 - An option before the command, as in --lang zh-CN doctor, runs the command (#2321).
 
 - An unchanged Codex install skips the trust step again, and setup starts no program before your yes (#2230).
+
+- Settings shows Codex hooks that still wait for your approval as waiting, not On the board (#2438).
 
 - A missing Codex is said once in one short line, and setup --apply says what it is doing before a slow step (#2336).
 
@@ -377,6 +379,7 @@ Maintenance (no change you will notice):
 - Tests: the messaging soak's receivers register on a recorded route and its provoked sends hold the target's receiver, and the page server's memory check tells a server that keeps growing after the archive (#2394, #2400, #2404).
 - Tests: a one-target apply opens with the singular line in every language, the ended-thread board test reads the whole board, and the capture backoff and first-busy exit assertions are tighter (#2413, #2419, #2354).
 - Tests: one life-cycle rehearsal walks setup to removal for setup and plugin installs (#2253).
+- Tests: the Windows first-open journey starts the runner's browser once before its timed runs, and the Windows page startup test waits as long as its own steps may take (#2444).
 - CI: the Windows board set runs in fifteen parts and the Ubuntu set in four (#2264, #2403).
 - The start guard refuses a start call split across two lines (#2342).
 - The CHANGELOG fold names a squash merge that has no type before its number (#2073).
