@@ -8,7 +8,7 @@ Not working in this pre-release (copy your answer from the board and paste it in
 
 - The Claude desktop app's Code tab (#1842, #286): an answer sent from the board is refused, the card says "Not delivered", and the session gets nothing, so use Copy message and paste it into the tab. The board pane does not show there either; the plugin's board tool opens the board page in a browser window.
 - The Antigravity desktop app (#1838): an answer sent from the board shows "Queued · at its next turn", but the next turn did not receive it, so type or paste your answer into the app's window.
-- The Codex desktop app (#1840): the reply route did not pass a live run on this version, and the card says the answer is sent once the app is fully quit, so while the app is open, paste your answer into the thread.
+- The Codex desktop app (#1840): the reply route was not tested in a live run on this version, and the card says the answer is sent once the app is fully quit, so while the app is open, paste your answer into the thread.
 
 - A board answer reaches a Codex CLI session that Codex's background service ended, by resuming it in the background (#2131).
 
