@@ -30,6 +30,10 @@ npx @wenyuchiou/agent-board@next
 - 在新對話裡輸入 `/agent-board`（Codex 是 `$agent-board`；Hermes 請它執行 Agent Board skill），或執行第二個指令（Cursor 沒有這種指令）。
 - 各 agent 的步驟、語言、選項和其他安裝方式：[安裝指南](docs/SETUP.md#after-setup-per-agent)（英文）。
 
+回答 `要設定這些嗎？[Y/n]` 即可安裝。用 setup 安裝的，要更新時再執行一次第二個指令；只有需要你選擇時才會問。
+
+如果你安裝的是 Claude Code 外掛，請在 Claude Code 裡更新外掛並重新載入，再執行 `/progress connect`。
+
 ## 你會得到什麼
 
 - **問題排最前面。** 不管是哪個 agent 問的，在等你回答的問題都會排到最上面；每個選項一顆按鈕：選項來自 agent 交給看板的選項，或一個簡短的「A 還是 B？」問題的兩邊（`24 小時還是 7 天？`）。回覆裡的編號或列點清單不會變成按鈕。你隨時都可以自己輸入回答。

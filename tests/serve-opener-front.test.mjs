@@ -722,7 +722,7 @@ test('a hidden page that cannot answer approvals has the board open one keyed pa
     // One launch, by the board, of a page with a one-time key; none by the command.
     const launches = board.launches()
     assert.deepEqual(launches.map(one => one.who), ['board'])
-    assert.match(launches[0].target, /#k=[\w-]+$/, 'the board opened a keyed page')
+    assert.match(launches[0].target, /\/#o=[\w-]+&k=[\w-]+$/, 'the board opened a keyed page, its code after the #')
     // The hidden page still counts as open: no "No browser found", and it was not brought forward,
     // since a page that can answer approvals is what is wanted.
     const printed = readPrintedLink(result, { wordings: [EN.boardPageAlreadyOpenLink] }).link

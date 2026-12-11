@@ -50,8 +50,8 @@ test('check-caps --print and --watch stay within 40 and 24 lines on huge and mat
     assert.equal(verdict.isPassing, true, verdict.line)
     assert.ok(capsOf(text).lines <= max)
     const firstLine = text.split('\n')[0] ?? ''
-    assert.equal(Number(/●\s*(\d+)/.exec(firstLine)?.[1] ?? -1), expectedNeeds)
-    assert.equal(Number(/▸\s*(\d+)/.exec(firstLine)?.[1] ?? -1), expectedWorking)
+    assert.equal(Number(/⚠\s*(\d+)/.exec(firstLine)?.[1] ?? -1), expectedNeeds)
+    assert.equal(Number(/◐\s*(\d+)/.exec(firstLine)?.[1] ?? -1), expectedWorking)
   }
 })
 

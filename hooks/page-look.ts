@@ -27,7 +27,7 @@ export const pageTokens = (headHeight = '54px'): string => {
     's1': '4px', 's2': '8px', 's3': '12px', 's4': '16px', 's5': '24px', 's6': '32px', 's7': '48px', 'hit': '36px',
     // Motion: hover and press 120ms, small things appearing or leaving 200ms, expanding, collapsing and moving
     // 260ms, a task that just arrived fades its highlight over 1.6s, the sending dots loop in 1.2s, a theme
-    // pick fades colours only. Entering eases out; leaving eases in and is quicker.
+    // pick fades colours only; an in-progress mark turns once per dots loop (#2270). Entering eases out; leaving eases in and is quicker.
     'dur-fast': '120ms', 'dur-base': '200ms', 'dur-layout': '260ms', 'dur-glow': '1.6s', 'dur-dots': '1.2s', 'dur-theme': '.28s',
     'ease-out': 'cubic-bezier(.2,0,0,1)', 'ease-in': 'cubic-bezier(.4,0,1,1)',
     // Hover, the open row and a press are the ink at 5%, 8% and 12% over whatever is underneath.
@@ -184,6 +184,37 @@ export const agentMark = (agent: string, isOwn = false): string => {
   const file = Object.prototype.hasOwnProperty.call(AGENT_ALIASES, first) ? AGENT_ALIASES[first] : undefined
   return `<span class="ag ag-${file ?? (first ? 'other' : 'own')}" aria-hidden="true">${file ? '' : esc((Array.from(first)[0] ?? '').toUpperCase())}</span>`
 }
+
+// The status marks (#2270), one set with the terminal board and the pane (palette.ts MARK_GLYPH): needs you is
+// a triangle with !, in progress an open ¾ ring that turns (still under reduced motion), new or unread a solid
+// dot, failed or stuck a circle with ×. Each is a mask in its colour, so its shape reads without the colour. A
+// view's mark at 0 is a muted outline; an idle or quiet row has no mark (`data-mark=""`).
+const markMask = (body: string): string => `url("data:image/svg+xml,${encodeURIComponent(`<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'>${body}</svg>`).replace(/%20/g, ' ').replace(/%3D/g, '=').replace(/%2F/g, '/').replace(/%3A/g, ':').replace(/%2C/g, ',')}")`
+const MARK_SHAPES = {
+  needs: `<path fill-rule='evenodd' d='M8 1.2 15.4 14.4H.6ZM7.1 5.4h1.8v4.8H7.1Zm0 6h1.8v1.8H7.1Z'/>`,
+  needsZero: `<path fill='none' stroke='black' stroke-width='1.5' stroke-linejoin='round' d='M8 2.2 14.2 13.6H1.8Z'/>`,
+  working: `<path fill='none' stroke='black' stroke-width='2.4' stroke-linecap='round' d='M8 2.2a5.8 5.8 0 1 1-5.8 5.8'/>`,
+  workingZero: `<circle cx='8' cy='8' r='5.6' fill='none' stroke='black' stroke-width='1.5'/>`,
+  fresh: `<circle cx='8' cy='8' r='4.6'/>`,
+  failed: `<g fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round'><circle cx='8' cy='8' r='6.2'/><path d='m5.6 5.6 4.8 4.8m0-4.8-4.8 4.8'/></g>`,
+}
+const maskRule = (shape: string): string => `-webkit-mask:${markMask(shape)} center/contain no-repeat;mask:${markMask(shape)} center/contain no-repeat`
+export const statusMarkCss = `
+.stmk{flex:none;display:inline-block;width:12px;height:12px;background:var(--muted)}
+.stmk[data-mark=""]{visibility:hidden}
+.stmk[data-mark="needs"]{${maskRule(MARK_SHAPES.needsZero)}}
+.stmk[data-mark="working"]{${maskRule(MARK_SHAPES.workingZero)}}
+.stmk[data-mark="needs"][data-on="1"]{${maskRule(MARK_SHAPES.needs)};background:var(--mark-needs)}
+.stmk[data-mark="working"][data-on="1"]{${maskRule(MARK_SHAPES.working)};background:var(--mark-work);animation:mk-turn var(--dur-dots) linear infinite}
+.stmk[data-mark="fresh"][data-on="1"]{${maskRule(MARK_SHAPES.fresh)};background:var(--mark-new)}
+.stmk[data-mark="failed"][data-on="1"]{${maskRule(MARK_SHAPES.failed)};background:var(--mark-fail)}
+@keyframes mk-turn{to{transform:rotate(360deg)}}
+`
+
+// A view's mark in the page's markup: off (a muted outline, hidden from screen readers) until the page's
+// script finds something to count. Its name is the state's, for screen readers; the view's label stays.
+export const statusMark = (kind: 'needs' | 'working', id: string, name: string): string =>
+  `<span class="stmk" id="${id}" data-mark="${kind}" data-on="0" role="img" aria-hidden="true" aria-label="${name}"></span>`
 
 // The one motion primitive: a block opens and closes by its grid row track (1fr to 0fr) and opacity, so
 // the blocks beside it follow its height. `.fx` is a block that can leave (`.gone`); `.fold` is one

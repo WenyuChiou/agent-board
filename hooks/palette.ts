@@ -26,6 +26,13 @@ export type Palette = {
   muted: string
   // Project names: 錆浅葱 / 鉄
   project: string
+  // The status marks beside a view, a count or a row (#2270), one set on every surface: needs you
+  // (a triangle with !), in progress (an open ring), new or unread (a solid dot), failed or stuck
+  // (a circle with ×). Each is at least 4.5:1 on its ground, above the 3:1 a mark needs.
+  markNeeds: string
+  markWork: string
+  markNew: string
+  markFail: string
 }
 
 export const DARK: Palette = {
@@ -38,6 +45,10 @@ export const DARK: Palette = {
   frame: '#6E7268',
   muted: '#AFAFB0',
   project: '#5C9291',
+  markNeeds: '#ED6D3D',
+  markWork: '#D4A373',
+  markNew: '#60A5FA',
+  markFail: '#EE5E75',
 }
 
 export const LIGHT: Palette = {
@@ -50,6 +61,10 @@ export const LIGHT: Palette = {
   frame: '#9EA19A',
   muted: '#595857',
   project: '#005243',
+  markNeeds: '#B84A14',
+  markWork: '#8A5A2B',
+  markNew: '#1D4ED8',
+  markFail: '#B0252B',
 }
 
 // The person's /config theme: `light`, `light-daltonized`, `light-ansi` take the light set;
@@ -93,6 +108,12 @@ export const stepRole = (status: ProgressStepStatus): Role => {
   return 'muted'
 }
 
+// The four status marks (#2270). An idle or quiet thing has no mark. The terminal board and the
+// pane draw the glyph; the page draws the same shape as a mask, in the same colour.
+export type MarkKind = 'needs' | 'working' | 'fresh' | 'failed'
+export const MARK_ROLE: Record<MarkKind, Role> = { needs: 'markNeeds', working: 'markWork', fresh: 'markNew', failed: 'markFail' }
+export const MARK_GLYPH: Record<MarkKind, string> = { needs: '⚠', working: '◐', fresh: '●', failed: '⊗' }
+
 export const toneColor = (palette: Palette, tone: Tone): string => palette[toneRole(tone)]
 export const askColor = (palette: Palette, kind: AskKind): string => palette[askRole(kind)]
 export const stepColor = (palette: Palette, status: ProgressStepStatus): string => palette[stepRole(status)]
@@ -109,6 +130,8 @@ export const PAGE_LIGHT = {
   'receipt-wait': '#664D00', 'receipt-wait-bg': '#FBF3DC', 'receipt-wait-line': '#DFC98A',
   'receipt-done': '#006636', 'receipt-done-bg': '#EDF7F1', 'receipt-done-line': '#A5D4B8',
   'receipt-fail': '#A82026', 'receipt-fail-bg': '#FCEEEF', 'receipt-fail-line': '#E8B5B8',
+  // The status marks (#2270), the terminal's own colours.
+  'mark-needs': LIGHT.markNeeds, 'mark-work': LIGHT.markWork, 'mark-new': LIGHT.markNew, 'mark-fail': LIGHT.markFail,
   // The logo's one colour: the dark waiting amber, deepened here so it keeps 3:1 on a light tab bar too.
   brand: '#B36A00',
   scrim: 'rgba(10,12,13,.38)',
@@ -125,6 +148,7 @@ export const PAGE_DARK = {
   'receipt-wait': '#F8B500', 'receipt-wait-bg': '#2E281B', 'receipt-wait-line': '#66501B',
   'receipt-done': '#68BE8D', 'receipt-done-bg': '#1B2B22', 'receipt-done-line': '#2F5E43',
   'receipt-fail': '#F27286', 'receipt-fail-bg': '#331F23', 'receipt-fail-line': '#733842',
+  'mark-needs': DARK.markNeeds, 'mark-work': DARK.markWork, 'mark-new': DARK.markNew, 'mark-fail': DARK.markFail,
   brand: '#F8B500',
   scrim: 'rgba(10,12,13,.6)',
   shadow: '0 1px 2px rgba(0,0,0,.2),0 2px 8px -4px rgba(0,0,0,.4)',

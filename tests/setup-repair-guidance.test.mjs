@@ -10,19 +10,6 @@ import { setupPrograms } from './helpers/setup-programs.mjs'
 const boardCheck = (f, args) => spawnSync(process.execPath, [join(f.root, 'data', 'agent-board.mjs'), '--home', f.env.HOME, '--data-dir', join(f.root, 'data'), '--progress-file', f.env.CLAUDE_PROGRESS_FILE, ...args], { env: f.env, encoding: 'utf8', windowsHide: true, timeout: 30_000 })
 const codexPaths = ['<full path to codex>', '<Codex 的完整路徑>', '<Codex 的完整路径>']
 
-test('setup prints the whole missing-Codex trust command in every language (#1272)', () => {
-  for (const [index, lang] of locales.entries()) fixture((setup, f) => {
-    f.env.PATH = ''
-    f.env.AGENT_BOARD_SETUP_COMMAND = 'npx @wenyuchiou/agent-board setup'
-    setup('--agent', 'codex', '--lang', lang, '--apply')
-    const said = setup('--agent', 'codex', '--lang', lang)
-    assert.match(said, /npx @wenyuchiou\/agent-board .*--codex-trust --codex-bin /)
-    const command = said.split(/\r?\n/).find(line => line.includes('--codex-trust')) ?? ''
-    assert.ok(command.endsWith(`--codex-bin '${codexPaths[index]}'`), 'the nonempty translated placeholder has quotes and no copied trailing punctuation')
-    assert.ok(said.includes(join(f.root, 'data')), 'the command keeps this install data folder')
-  })
-})
-
 test('the installed doctor prints a full trust command without Codex on PATH in every language (#1272)', () => {
   for (const [index, lang] of locales.entries()) fixture((setup, f) => {
     f.env.PATH = ''

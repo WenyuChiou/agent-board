@@ -101,6 +101,18 @@ class Receiver:
     def cli(self):
         return getattr(getattr(self.ctx, '_manager', None), '_cli_ref', None)
 
+    def says_idle(self, cli):
+        """Whether Hermes's own running flag says no turn runs: only the value False itself does. The flag is not a public
+        part of Hermes, so a later release may rename it; one that is missing, raises or is no bool stops the injection as
+        True does, and is logged once (#233)."""
+        try:
+            running = cli._agent_running
+        except Exception:
+            running = None
+        if not isinstance(running, bool):
+            self.once('BUSY_FLAG_UNREADABLE')
+        return running is False
+
     def switch(self, session):
         """Called with the lock held. A new session drops the old one's pending ACK; its claim goes back in deliver."""
         if isinstance(session, str) and session and session != self.session:
@@ -250,7 +262,7 @@ class Receiver:
             cli = self.cli()
             # The CLI's own flag too: a turn the person started this instant has not reached the hooks yet.
             ready = not self.closed and self.session == session and not self.running and self.pending is None \
-                and cli is not None and not getattr(cli, '_agent_running', False)
+                and cli is not None and self.says_idle(cli)
             injected = ready and self.ctx.inject_message(message['text'], role='user') is True
             if injected:
                 self.pending = {'id': message['id'], 'nonce': message['nonce'], 'session': session, 'started': False, 'at': self.clock()}

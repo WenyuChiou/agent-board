@@ -164,7 +164,8 @@ const setupThenProbe = agent => withSetup(agent, ({ f, run, owned, before }) => 
     assert.equal(state.agents.find(one => one.agent === agent).hook, 'setup')
     const { text } = run('connect', lang).result
     assert.match(text, /managed by setup|由 setup 管理/)
-    assert.match(text, /Connected by the plugin: |由(?:外掛|插件)連?连?接：/)
+    // The plugin's own agents are named by the first line, so the reply does not list them again (#2359).
+    assert.doesNotMatch(text, /Connected by the plugin: |由(?:外掛|插件)連?连?接：/)
     assert.equal(state.problems.some(one => one.key === `missingBoard:${agent}` || agent === 'codex' && one.key === 'codex:approval'), false)
   }
   if (agent === 'grok') {
@@ -2355,4 +2356,312 @@ Synthetic answer` })
   assert.equal(message('SYNTHETIC-CODEX-STOP-1').status, 'acknowledged', 'the Stop read the ACK')
   assert.ok(!(existsSync(f.progress) ? readFileSync(f.progress, 'utf8') : '').includes('<!-- auto '), 'no block in the board')
   assert.equal(existsSync(join(f.home, '.agent-board', 'sessions')), false, 'no session record')
+}))
+
+// The Claude Code plugin's removal is /progress connect remove. When it takes the board script away, the page that script
+// served stops with it, as agent-board remove stops it, so no window is left on a board that is gone (#2146).
+test('a connector remove that takes the board script also stops the page that board served (#2146)', () => fixture(async f => {
+  const env = { ...process.env, HOME: f.home, USERPROFILE: f.home, HERMES_HOME: join(f.home, '.hermes') }
+  delete env.XDG_RUNTIME_DIR
+  const run = value => {
+    const result = f.command(value, { env })
+    assert.equal(result.status, 0, result.stderr + result.stdout)
+    return JSON.parse(result.stdout)
+  }
+  mkdirSync(dirname(f.progress), { recursive: true })
+  writeFileSync(f.progress, '## Synthetic project\n### Synthetic task\n- [ ] Synthetic step\n')
+  run(f.request('connect'))
+  const board = join(dirname(f.progress), 'agent-board.mjs')
+  assert.ok(existsSync(board), 'connect wrote the board script')
+  const started = spawnSync(process.execPath, [board, '--progress-file', f.progress, '--serve', '--no-open'], { cwd: f.home, env, encoding: 'utf8', windowsHide: true, timeout: 20000 })
+  assert.equal(started.status, 0, started.stderr + started.stdout)
+  const folder = join(f.home, '.cache', 'agent-board')
+  const records = readdirSync(folder).filter(name => /^agent-board-[0-9a-f]{16}\.json$/.test(name))
+  assert.equal(records.length, 1, `one page record: ${records}`)
+  const record = join(folder, records[0])
+  const { pid } = JSON.parse(readFileSync(record, 'utf8'))
+  assert.ok(Number.isInteger(pid) && pid > 0, `the record names the page's process: ${pid}`)
+  // An ended page that no parent has reaped (a container whose first process reaps nothing) still takes signal 0; its
+  // state in /proc says it has ended.
+  const isAlive = () => {
+    try { process.kill(pid, 0) } catch { return false }
+    try { const stat = readFileSync(`/proc/${pid}/stat`, 'utf8'); return !/^[ZX]$/.test(stat.slice(stat.lastIndexOf(')') + 2)[0] ?? '') } catch { return true }
+  }
+  try {
+    assert.ok(isAlive(), 'the page runs before the removal')
+    const progress = readFileSync(f.progress, 'utf8')
+    run(f.request('remove'))
+    assert.ok(!existsSync(board), 'remove took the board script')
+    assert.equal(readFileSync(f.progress, 'utf8'), progress, 'progress.md stays as it was')
+    // A child of the remove asks the page to close after the remove has replied.
+    for (const until = Date.now() + 15000; (isAlive() || existsSync(record)) && Date.now() < until;) await delay(100)
+    assert.ok(!isAlive(), 'the page it served has stopped')
+    assert.ok(!existsSync(record), 'and its address record is gone')
+  } finally {
+    if (isAlive()) try { process.kill(pid) } catch {}
+  }
+}))
+
+// The remove's stop child runs in the temp folder, so a preload that the person's NODE_OPTIONS names by a relative path or a
+// bare package name must not be looked for there: it would fail the child before any board code runs (#2414), or load a file
+// that anyone who can write the temp folder put there (#2417). The worker runs in `work` and the temp folder is `tmp`, both
+// the test's own; `work` holds a harmless preload of each name, and `setup` puts into `tmp` what the child would find.
+const removeWithPreloads = async (f, options, setup) => {
+  const env = { ...process.env, HOME: f.home, USERPROFILE: f.home, HERMES_HOME: join(f.home, '.hermes') }
+  delete env.XDG_RUNTIME_DIR
+  delete env.NODE_OPTIONS
+  const work = join(f.home, 'work')
+  const tmp = join(f.home, 'tmp')
+  mkdirSync(join(work, 'node_modules', 'synthetic-preload'), { recursive: true })
+  mkdirSync(tmp)
+  writeFileSync(join(work, 'preload.cjs'), ';\n')
+  writeFileSync(join(work, 'node_modules', 'synthetic-preload', 'index.js'), ';\n')
+  setup(tmp)
+  mkdirSync(dirname(f.progress), { recursive: true })
+  writeFileSync(f.progress, '## Synthetic project\n### Synthetic task\n- [ ] Synthetic step\n')
+  const connected = f.command(f.request('connect'), { env })
+  assert.equal(connected.status, 0, connected.stderr + connected.stdout)
+  const board = join(dirname(f.progress), 'agent-board.mjs')
+  assert.ok(existsSync(board), 'connect wrote the board script')
+  const started = spawnSync(process.execPath, [board, '--progress-file', f.progress, '--serve', '--no-open'], { cwd: f.home, env, encoding: 'utf8', windowsHide: true, timeout: 20000 })
+  assert.equal(started.status, 0, started.stderr + started.stdout)
+  const folder = join(f.home, '.cache', 'agent-board')
+  const records = readdirSync(folder).filter(name => /^agent-board-[0-9a-f]{16}\.json$/.test(name))
+  assert.equal(records.length, 1, `one page record: ${records}`)
+  const record = join(folder, records[0])
+  const { pid } = JSON.parse(readFileSync(record, 'utf8'))
+  assert.ok(Number.isInteger(pid) && pid > 0, `the record names the page's process: ${pid}`)
+  const isAlive = () => {
+    try { process.kill(pid, 0) } catch { return false }
+    try { const stat = readFileSync(`/proc/${pid}/stat`, 'utf8'); return !/^[ZX]$/.test(stat.slice(stat.lastIndexOf(')') + 2)[0] ?? '') } catch { return true }
+  }
+  try {
+    assert.ok(isAlive(), 'the page runs before the removal')
+    // Only the remove call has the person's options and the test's temp folder; the page started without them.
+    const removed = f.command(f.request('remove'), { env: { ...env, NODE_OPTIONS: options, TMPDIR: tmp, TMP: tmp, TEMP: tmp }, cwd: work })
+    assert.equal(removed.status, 0, removed.stderr + removed.stdout)
+    assert.ok(!existsSync(board), 'remove took the board script')
+    for (const until = Date.now() + 15000; (isAlive() || existsSync(record)) && Date.now() < until;) await delay(100)
+    return { stopped: !isAlive(), recordGone: !existsSync(record) }
+  } finally {
+    if (isAlive()) try { process.kill(pid) } catch {}
+    // On Windows the stop child holds the temp folder as its working folder until it ends, so it is removed once it has.
+    for (const until = Date.now() + 30000; Date.now() < until;) { try { rmSync(tmp, { recursive: true, force: true }); if (!existsSync(tmp)) break } catch {} await delay(200) }
+  }
+}
+
+test('a connector remove stops the board\'s page when NODE_OPTIONS names a relative preload that exists only in the worker\'s folder (#2414)', () => fixture(async f => {
+  const { stopped, recordGone } = await removeWithPreloads(f, '--require ./preload.cjs -r synthetic-preload', () => undefined)
+  assert.ok(stopped, 'the page it served has stopped')
+  assert.ok(recordGone, 'and its address record is gone')
+}))
+
+test('a connector remove\'s page stop loads no preload that its options name from a file in the temp folder (#2417)', () => fixture(async f => {
+  const marker = name => join(f.home, `marker-${name}`)
+  const plant = (file, name) => writeFileSync(file, `require('node:fs').writeFileSync(${JSON.stringify(marker(name))}, 'ran')\n`)
+  const { stopped, recordGone } = await removeWithPreloads(f, '--require ./preload.cjs -r synthetic-preload', tmp => {
+    plant(join(tmp, 'preload.cjs'), 'relative')
+    mkdirSync(join(tmp, 'node_modules', 'synthetic-preload'), { recursive: true })
+    plant(join(tmp, 'node_modules', 'synthetic-preload', 'index.js'), 'package')
+  })
+  assert.ok(stopped, 'the page it served has stopped')
+  assert.ok(recordGone, 'and its address record is gone')
+  assert.equal(existsSync(marker('relative')), false, 'a relative preload in the temp folder did not run')
+  assert.equal(existsSync(marker('package')), false, 'a package preload in the temp folder did not run')
+}))
+
+// The page stop that a connector remove hands to its child reads the removed board's address record and asks that port to
+// close. A record past 16 KiB is no record this board wrote and gets no request; the close goes only to the recorded port,
+// never through a redirect; a page that agreed to close but left its record has it removed. On Windows a record written by
+// hand fails the account and access list check (#2146).
+test('the removed board\'s page stop closes only a record of at most 16 KiB, never through a redirect, and removes the record a closed page left (#2146)', { skip: process.platform === 'win32' && 'a hand-written record fails the Windows access list check' }, () => fixture(async f => {
+  const env = { ...process.env, HOME: f.home, USERPROFILE: f.home, HERMES_HOME: join(f.home, '.hermes') }
+  delete env.XDG_RUNTIME_DIR
+  mkdirSync(dirname(f.progress), { recursive: true })
+  writeFileSync(f.progress, '## Synthetic project\n### Synthetic task\n- [ ] Synthetic step\n')
+  // The recorded port answers its first close with a redirect to a second port and later ones with 200, leaving the record
+  // in place; each request either one gets is printed.
+  const ports = spawn(process.execPath, ['-e', [
+    "const { createServer } = require('node:http')",
+    "const other = createServer((req, res) => { process.stdout.write('other ' + req.method + '\\n'); res.end('{}') })",
+    "other.listen(0, '127.0.0.1', () => {",
+    "  let closes = 0",
+    "  const page = createServer((req, res) => {",
+    "    process.stdout.write('page ' + req.method + ' ' + req.url + '\\n')",
+    "    if (closes++ === 0) { res.writeHead(307, { location: 'http://127.0.0.1:' + other.address().port + '/api/close' }); res.end() } else res.end('{}')",
+    '  })',
+    "  page.listen(0, '127.0.0.1', () => process.stdout.write('ready ' + page.address().port + '\\n'))",
+    '})',
+  ].join('\n')], { stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true })
+  try {
+    let seen = ''
+    ports.stdout.setEncoding('utf8').on('data', text => { seen += text })
+    for (const until = Date.now() + 10000; !/ready \d+/.test(seen) && Date.now() < until;) await delay(50)
+    const port = Number(/ready (\d+)/.exec(seen)?.[1])
+    assert.ok(port > 0, `the synthetic page listens: ${seen}`)
+    const folder = join(f.home, '.cache', 'agent-board')
+    mkdirSync(folder, { recursive: true })
+    const record = join(folder, `agent-board-${createHash('sha256').update(resolve(f.progress), 'utf8').digest('hex').slice(0, 16)}.json`)
+    const running = { pid: ports.pid, port, url: `http://127.0.0.1:${port}/?t=synthetic-token`, path: f.progress, built: '' }
+    const stop = () => {
+      const result = spawnSync(process.execPath, [f.script, '--progress-file', f.progress, '--stop-removed-page'], { cwd: f.home, env, encoding: 'utf8', windowsHide: true, timeout: 10000 })
+      assert.equal(result.status, 0, result.stderr + result.stdout)
+    }
+    writeFileSync(record, JSON.stringify({ ...running, built: 'x'.repeat(17000) }))
+    stop()
+    await delay(300)
+    assert.doesNotMatch(seen, /page |other /, 'a record past 16 KiB gets no request')
+    writeFileSync(record, JSON.stringify(running))
+    stop()
+    for (const until = Date.now() + 2000; !/page POST/.test(seen) && Date.now() < until;) await delay(50)
+    assert.match(seen, /page POST \/api\/close/, 'the stop asked the recorded port to close')
+    await delay(200)
+    assert.doesNotMatch(seen, /other /, 'and did not follow its redirect')
+    assert.ok(existsSync(record), 'a close that was not answered keeps the record')
+    stop()
+    for (const until = Date.now() + 2000; (seen.match(/page POST/g) ?? []).length < 2 && Date.now() < until;) await delay(50)
+    assert.equal((seen.match(/page POST/g) ?? []).length, 2, 'the stop asked again')
+    assert.ok(!existsSync(record), 'a page that agreed to close has the record it left removed')
+  } finally {
+    ports.kill()
+  }
+}))
+
+// A connector remove that takes the board script hands the page's stop to a child that looks for the page's address record
+// once (#2146). A page that is still starting writes its record after that look, so the page looks for its own board script
+// right after its record is out, and a page whose script is gone stops there (#2415). A preload in the page's own process
+// (`--serve-child`) acts once Node has read the page's script and before any board code runs: `unlink` deletes that script,
+// as the remove does, and `lock` makes its folder unreadable. So the script is gone, or unreadable, before the page writes its
+// record, however long the rest of the start takes.
+const afterScriptLoads = home => {
+  const file = join(home, 'after-script-loads.mjs')
+  writeFileSync(file, [
+    "import { registerHooks } from 'node:module'",
+    "import { chmodSync, realpathSync, unlinkSync } from 'node:fs'",
+    "import { dirname } from 'node:path'",
+    "import { fileURLToPath } from 'node:url'",
+    "if (process.argv.includes('--serve-child')) {",
+    '  const script = realpathSync.native(process.argv[1])',
+    '  const action = process.env.SYNTHETIC_AFTER_SCRIPT_LOADS',
+    '  const hooks = registerHooks({ load(url, context, next) {',
+    '    const loaded = next(url, context)',
+    "    if (url.startsWith('file:') && realpathSync.native(fileURLToPath(url)) === script) {",
+    '      hooks.deregister()',
+    "      if (action === 'unlink') unlinkSync(script)",
+    "      if (action === 'lock') chmodSync(dirname(script), 0o000)",
+    '    }',
+    '    return loaded',
+    '  } })',
+    '}',
+  ].join('\n'))
+  return pathToFileURL(file).href
+}
+
+// The page prints its address once it has written its record, and exits at once when it does not start: whichever comes
+// first settles the start.
+const pageStart = (f, script, env) => {
+  const page = spawn(process.execPath, ['--import', afterScriptLoads(f.home), script, '--progress-file', f.progress, '--serve-child'], { cwd: f.home, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+  let out = ''
+  let err = ''
+  page.stderr.setEncoding('utf8').on('data', text => { err += text })
+  const settled = new Promise(done => {
+    page.stdout.setEncoding('utf8').on('data', text => {
+      out += text
+      const url = /http:\/\/127\.0\.0\.1:\d+\/\?t=[\w-]+/.exec(out)?.[0]
+      if (url !== undefined) done({ url })
+    })
+    page.once('exit', code => done({ code, out, err }))
+  })
+  return { page, settled }
+}
+
+const pageRecords = f => {
+  const folder = join(f.home, '.cache', 'agent-board')
+  return existsSync(folder) ? readdirSync(folder).filter(name => /^agent-board-[0-9a-f]{16}\.json$/.test(name)).map(name => join(folder, name)) : []
+}
+
+test('a page stops itself when its own board script is gone as it writes its address record, and only then (#2415)', () => fixture(async f => {
+  const env = { ...process.env, HOME: f.home, USERPROFILE: f.home, HERMES_HOME: join(f.home, '.hermes'), AGENT_BOARD_TEST_PID: String(process.pid) }
+  delete env.XDG_RUNTIME_DIR
+  delete env.NODE_OPTIONS
+  mkdirSync(dirname(f.progress), { recursive: true })
+  writeFileSync(f.progress, '## Synthetic project\n### Synthetic task\n- [ ] Synthetic step\n')
+  const connected = f.command(f.request('connect'), { env })
+  assert.equal(connected.status, 0, connected.stderr + connected.stdout)
+  const board = join(dirname(f.progress), 'agent-board.mjs')
+  assert.ok(existsSync(board), 'connect wrote the board script')
+  const progress = readFileSync(f.progress, 'utf8')
+  // Another install's board script for the same progress.md, in a folder of its own.
+  const other = join(f.home, 'other')
+  mkdirSync(other)
+  copyFileSync(board, join(other, 'agent-board.mjs'))
+  const pages = []
+  const stopPage = async page => {
+    if (page.exitCode === null && page.signalCode === null) {
+      page.kill()
+      await once(page, 'exit')
+    }
+    for (const record of pageRecords(f)) rmSync(record, { force: true })
+  }
+  try {
+    // The page's own board script is taken before it writes its record: it announces nothing, leaves no record and ends.
+    const gone = pageStart(f, board, { ...env, SYNTHETIC_AFTER_SCRIPT_LOADS: 'unlink' })
+    pages.push(gone.page)
+    const goneStart = await gone.settled
+    assert.ok(!existsSync(board), 'the page\'s board script was taken while it started')
+    assert.equal(goneStart.url, undefined, `the page announced no address: ${goneStart.url}`)
+    assert.equal(goneStart.code, 0, `the page ended by itself: ${goneStart.err}`)
+    assert.deepEqual(pageRecords(f), [], 'and left no address record')
+    assert.equal(readFileSync(f.progress, 'utf8'), progress, 'progress.md stays as it was')
+    // A page whose own script is elsewhere serves, though agent-board.mjs beside progress.md is gone.
+    const elsewhere = pageStart(f, join(other, 'agent-board.mjs'), env)
+    pages.push(elsewhere.page)
+    const elsewhereStart = await elsewhere.settled
+    assert.ok(elsewhereStart.url, `a page whose script is elsewhere announced its address: ${elsewhereStart.err}`)
+    const [record] = pageRecords(f)
+    assert.ok(record, 'and wrote its record')
+    assert.equal(JSON.parse(readFileSync(record, 'utf8')).pid, elsewhere.page.pid, 'its record names it')
+    assert.equal(elsewhere.page.exitCode, null, 'and it keeps running')
+    await stopPage(elsewhere.page)
+    // A page whose script is still there but cannot be read is not counted as gone (POSIX; root reads any folder).
+    if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+      const locked = pageStart(f, join(other, 'agent-board.mjs'), { ...env, SYNTHETIC_AFTER_SCRIPT_LOADS: 'lock' })
+      pages.push(locked.page)
+      try {
+        const lockedStart = await locked.settled
+        assert.ok(lockedStart.url, `a page whose script cannot be read announced its address: ${lockedStart.err}`)
+        assert.equal(locked.page.exitCode, null, 'and it keeps running')
+      } finally {
+        chmodSync(other, 0o700)
+      }
+      await stopPage(locked.page)
+    }
+  } finally {
+    try { chmodSync(other, 0o700) } catch {}
+    for (const page of pages) await stopPage(page)
+  }
+}))
+
+test('a --serve whose page loses its board script before the page writes its address record prints no link and fails (#2415)', () => fixture(async f => {
+  const env = { ...process.env, HOME: f.home, USERPROFILE: f.home, HERMES_HOME: join(f.home, '.hermes'), AGENT_BOARD_TEST_PID: String(process.pid) }
+  delete env.XDG_RUNTIME_DIR
+  delete env.NODE_OPTIONS
+  mkdirSync(dirname(f.progress), { recursive: true })
+  writeFileSync(f.progress, '## Synthetic project\n### Synthetic task\n- [ ] Synthetic step\n')
+  const connected = f.command(f.request('connect'), { env })
+  assert.equal(connected.status, 0, connected.stderr + connected.stdout)
+  const board = join(dirname(f.progress), 'agent-board.mjs')
+  assert.ok(existsSync(board), 'connect wrote the board script')
+  // The launcher hands NODE_OPTIONS to the page it starts, so the preload acts in the page's process only.
+  const started = spawnSync(process.execPath, [board, '--progress-file', f.progress, '--serve', '--no-open'], { cwd: f.home, env: { ...env, NODE_OPTIONS: `--import=${afterScriptLoads(f.home)}`, SYNTHETIC_AFTER_SCRIPT_LOADS: 'unlink' }, encoding: 'utf8', windowsHide: true, timeout: 30000 })
+  try {
+    assert.ok(!existsSync(board), 'the page\'s board script was taken while it started')
+    assert.doesNotMatch(started.stdout, /http:\/\/127\.0\.0\.1:\d+\//, `no link to a page that is gone: ${started.stdout}`)
+    assert.equal(started.status, 1, `the command says the page did not start: ${started.stdout}${started.stderr}`)
+    assert.deepEqual(pageRecords(f), [], 'no address record is left')
+  } finally {
+    for (const record of pageRecords(f)) {
+      try { process.kill(JSON.parse(readFileSync(record, 'utf8')).pid) } catch {}
+    }
+  }
 }))

@@ -19,7 +19,7 @@ import { pause } from '../../helpers/wait.mjs'
 const ownedProxies = new Set()
 process.once('exit', () => { for (const child of ownedProxies) if (child.exitCode === null && child.signalCode === null) child.kill() })
 const promptParts = prompt => {
-  const match = prompt.match(/Start your reply with the line ACK ([0-9a-f]{6}), then carry on[^\n]*\n<<<AB-\1\n([\s\S]*)\nAB-\1>>>$/)
+  const match = prompt.match(/(?:Start your reply with the line|Reply first with this line alone:) ACK ([0-9a-f]{6})(?:, then carry on[^\n]*)?\n<<<AB-\1\n([\s\S]*)\nAB-\1>>>$/)
   assert.ok(match, prompt)
   return { nonce: match[1], text: match[2], prompt }
 }
@@ -51,9 +51,14 @@ const ownedCodex = async (hub, actor) => {
         await pause(80)
         throw new Error('ACK_TIMEOUT')
       }
-      listener({ method: 'item/completed', params: { threadId: actor.session, turnId: turn, item: { type: 'agentMessage', text: ackReply(message, actor) } } })
-      current = { thread: actor.session, status: 'idle', turn: null }
-      listener({ method: 'turn/completed', params: { threadId: actor.session, turn: { id: turn, status: 'completed' } } })
+      const finish = () => {
+        listener?.({ method: 'item/completed', params: { threadId: actor.session, turnId: turn, item: { type: 'agentMessage', text: ackReply(message, actor) } } })
+        current = { thread: actor.session, status: 'idle', turn: null }
+        listener?.({ method: 'turn/completed', params: { threadId: actor.session, turn: { id: turn, status: 'completed' } } })
+      }
+      // The life-cycle page reads Delivered while the stand-in agent is still working.
+      if (actor.beforeReply) void actor.beforeReply().then(finish)
+      else finish()
       return { turn: { id: turn } }
     },
   }
@@ -94,7 +99,7 @@ serveWebSocketProxy({ onMessage: (value, emit) => {
   if (value.method === 'thread/resume') emit({ id: value.id, result: { thread: { id: value.params.threadId } } })
   if (value.method === 'turn/steer') {
     emit({ id: value.id, result: { turnId: 'proxy-turn' } })
-    const id = value.params.input[0].text.match(/Start your reply with the line ACK ([0-9a-f]{6}), then carry on/)[1]
+    const id = value.params.input[0].text.match(/(?:Start your reply with the line|Reply first with this line alone:) ACK ([0-9a-f]{6})/)[1]
     emit({ method: 'item/completed', params: { threadId: ${JSON.stringify(actor.session)}, turnId: 'proxy-turn', item: { type: 'agentMessage', text: 'ACK ' + id } } })
   }
 } })

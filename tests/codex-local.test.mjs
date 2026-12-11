@@ -1690,6 +1690,215 @@ test('an ACK the board could not take is read again at the next Stop', async () 
   assert.deepEqual(stopClaimFiles(f), [])
 }))
 
+test('a Codex Stop whose progress write is queued still records a first-line ACK and retains no assistant text', async () => stopFixture(async f => {
+  assert.ok(handedOver(await stepEndOrDeferred(f)))
+  const { nonce } = stopMessage(f)
+  const lock = `${f.progress}.agent-board-lock`
+  f.save(lock, 'held by another process')
+  try {
+    const busy = f.call('codex', 'Stop', { stop_hook_active: true, last_assistant_message: `ACK ${nonce} SyntheticPrivateBusyWord one.\nSyntheticPrivateBusyWord two.` }, ['--hook-deadline', String(Date.now() + 4000)])
+    assert.equal(busy.status, 0, busy.stderr)
+    assert.equal(busy.stdout, '')
+  } finally { unlinkSync(lock) }
+  // Replay the queued progress event on the next Stop with no ACK line; the message stays acknowledged and codex-acks stays gone.
+  const next = stopReply(f, 'Synthetic follow-up reply with no acknowledgement line.')
+  assert.equal(next.status, 0, next.stderr)
+  assert.deepEqual([stopMessage(f).status, stopMessage(f).reply], ['acknowledged', `ACK ${nonce}`])
+  assert.deepEqual(stopClaimFiles(f), [])
+  const kept = readdirSync(f.home, { recursive: true }).map(name => join(f.home, String(name))).filter(file => statSync(file).isFile() && statSync(file).size < 4_000_000)
+  for (const file of kept) assert.ok(!readFileSync(file, 'utf8').includes('SyntheticPrivateBusyWord'), file)
+}))
+
+test('a Codex Stop whose progress write and message store are both busy keeps the matched ACK for the next Stop', async () => stopFixture(async f => {
+  const { claimMessageStore } = await importTs('../scripts/message-store-claim.ts')
+  assert.ok(handedOver(await stepEndOrDeferred(f)))
+  const { nonce } = stopMessage(f)
+  const lock = `${f.progress}.agent-board-lock`
+  f.save(lock, 'held by another process')
+  const claim = claimMessageStore(f.directory)
+  const pendingNonce = 'e'.repeat(32)
+  const pending = join(f.directory, `.message-pending-${process.pid}-${pendingNonce}.json`)
+  f.save(pending, JSON.stringify({ version: 1, pid: process.pid, nonce: pendingNonce }) + '\n')
+  try {
+    const busy = f.call('codex', 'Stop', { stop_hook_active: true, last_assistant_message: `ACK ${nonce} SyntheticPrivateDualBusy.` }, ['--hook-deadline', String(Date.now() + 4000)])
+    assert.equal(busy.status, 0, busy.stderr)
+    assert.doesNotMatch(busy.stderr, /ACK_CLAIM_UNSAVED/)
+    assert.equal(stopMessage(f).status, 'accepted')
+    assert.equal(stopClaimFiles(f).length, 1)
+    assert.equal(JSON.parse(readFileSync(stopClaimFiles(f)[0], 'utf8')).claims[0].matched, true)
+  } finally {
+    claim.release()
+    try { unlinkSync(pending) } catch {}
+    try { unlinkSync(lock) } catch {}
+  }
+  const kept = readdirSync(f.home, { recursive: true }).map(name => join(f.home, String(name))).filter(file => statSync(file).isFile() && statSync(file).size < 4_000_000)
+  for (const file of kept) assert.ok(!readFileSync(file, 'utf8').includes('SyntheticPrivateDualBusy'), file)
+  const next = stopReply(f, 'Synthetic next reply without code.')
+  assert.equal(next.status, 0, next.stderr)
+  assert.deepEqual([stopMessage(f).status, stopMessage(f).reply], ['acknowledged', `ACK ${nonce}`])
+  assert.deepEqual(stopClaimFiles(f), [])
+}))
+
+test('a Codex Stop whose progress write is queued with under 300 ms left persists the matched ACK without calling the store', async () => stopFixture(async f => {
+  const { createServer } = await import('node:http')
+  assert.ok(handedOver(await stepEndOrDeferred(f)))
+  const { nonce } = stopMessage(f)
+  const calls = []
+  const server = createServer((req, res) => {
+    calls.push(req.url)
+    res.setHeader('content-type', 'application/json')
+    res.end(JSON.stringify({ ok: true }))
+  })
+  await new Promise(done => server.listen(0, '127.0.0.1', done))
+  const lock = `${f.progress}.agent-board-lock`
+  const serverLock = join(f.directory, 'server.lock')
+  const serverOwner = join(f.directory, 'server.owner')
+  try {
+    writeFileSync(serverLock, String(process.pid))
+    writeFileSync(serverOwner, JSON.stringify({ pid: process.pid, url: `http://127.0.0.1:${server.address().port}/?t=synthetic-token` }))
+    f.save(lock, 'held by another process')
+    const busy = f.call('codex', 'Stop', { stop_hook_active: true, last_assistant_message: `ACK ${nonce}` }, ['--hook-deadline', String(Date.now() + 1200)])
+    assert.equal(busy.status, 0, busy.stderr)
+    assert.doesNotMatch(busy.stderr, /ACK_CLAIM_UNSAVED/)
+    assert.equal(calls.length, 0)
+    assert.equal(stopMessage(f).status, 'accepted')
+    assert.equal(stopClaimFiles(f).length, 1)
+    assert.equal(JSON.parse(readFileSync(stopClaimFiles(f)[0], 'utf8')).claims[0].matched, true)
+  } finally {
+    try { unlinkSync(lock) } catch {}
+    try { unlinkSync(serverOwner) } catch {}
+    try { unlinkSync(serverLock) } catch {}
+    await new Promise(done => server.close(done))
+  }
+  const next = stopReply(f, 'Later reply with no code.')
+  assert.equal(next.status, 0, next.stderr)
+  assert.deepEqual([stopMessage(f).status, stopMessage(f).reply], ['acknowledged', `ACK ${nonce}`])
+  assert.deepEqual(stopClaimFiles(f), [])
+}))
+
+test('a Codex Stop whose progress write is queued records its ACK without claiming a second queued message', async () => stopFixture(async f => {
+  assert.ok(handedOver(await stepEndOrDeferred(f)))
+  const { nonce } = stopMessage(f)
+  await queueStop(f, 'hook-mailbox-second')
+  const lock = `${f.progress}.agent-board-lock`
+  f.save(lock, 'held by another process')
+  try {
+    const busy = stepEnd(f, { last_assistant_message: `ACK ${nonce}` }, ['--hook-deadline', String(Date.now() + 4500)])
+    assert.equal(busy.status, 0, busy.stderr)
+    assert.equal(handedOver(busy), null, busy.stdout)
+    assert.equal(stopMessage(f).status, 'acknowledged')
+    assert.equal(stopMessage(f, 'hook-mailbox-second').status, 'queued')
+    assert.deepEqual(stopClaimFiles(f), [])
+  } finally { unlinkSync(lock) }
+  assert.ok(handedOver(await stepEndOrDeferred(f))?.includes('Synthetic hook-mailbox-second'))
+}))
+
+test('a Codex Stop whose progress write is queued spends an unmatched claim before the deadline and leaves it untouched at the deadline', async () => stopFixture(async f => {
+  const { deliverTurnEvent } = await importTs('../scripts/hook-delivery.ts')
+  const { STRINGS } = await importTs('../hooks/strings.ts')
+  const { sha256 } = await importTs('../hooks/sha256.ts')
+  assert.ok(handedOver(await stepEndOrDeferred(f)))
+  const { nonce } = stopMessage(f)
+  assert.equal(stopClaimFiles(f).length, 1)
+  // At or past the write deadline, deliverTurnEvent leaves codex-acks untouched.
+  const handled = await deliverTurnEvent({
+    mode: '--codex-event', agent: 'codex', event: 'Stop', session, report: undefined,
+    raw: { stop_hook_active: true, last_assistant_message: 'No code here.' },
+    folder: '', base: null, progress: f.progress, home: f.home, root: f.root, hookDeadline: Date.now() - 1,
+    s: STRINGS.en, hash: text => sha256(text), readLocal: file => { try { return readFileSync(file, 'utf8') } catch { return null } },
+    atomic: (file, text) => f.save(file, text), checkDeadline: () => { throw new Error('HOOK_TIMEOUT') }, hereNames: () => [],
+  })
+  assert.equal(handled, false)
+  assert.equal(stopClaimFiles(f).length, 1)
+  // Before the deadline under a busy progress lock, an unmatched Stop spends and deletes the claim so a later Stop cannot ACK it.
+  const lock = `${f.progress}.agent-board-lock`
+  f.save(lock, 'held by another process')
+  try {
+    const busy = f.call('codex', 'Stop', { stop_hook_active: true, last_assistant_message: 'No acknowledgement code on this turn.' }, ['--hook-deadline', String(Date.now() + 4000)])
+    assert.equal(busy.status, 0, busy.stderr)
+    assert.equal(stopMessage(f).status, 'accepted')
+    assert.deepEqual(stopClaimFiles(f), [])
+  } finally { unlinkSync(lock) }
+  const later = stopReply(f, `ACK ${nonce}`)
+  assert.equal(later.status, 0, later.stderr)
+  assert.equal(stopMessage(f).status, 'accepted')
+}))
+
+test('a Codex Stop whose store ACK outlives the hook deadline still keeps the matched ACK saved before the store call', async () => stopFixture(async f => {
+  const { claimMessageStore } = await importTs('../scripts/message-store-claim.ts')
+  const { STRINGS } = await importTs('../hooks/strings.ts')
+  const { sha256 } = await importTs('../hooks/sha256.ts')
+  const deliveryUrl = new URL('../scripts/hook-delivery.ts?ack-past-deadline=1', import.meta.url)
+  const messagingUrl = new URL('../scripts/board-messaging.ts', import.meta.url)
+  const injected = 'data:text/javascript,' + encodeURIComponent(`import { hookMailbox as original } from ${JSON.stringify(messagingUrl.href)}
+export const hookMailbox = (...openArgs) => {
+  const box = original(...openArgs)
+  return new Proxy(box, {
+    get: (target, prop) => prop === 'ack'
+      ? async (...args) => { try { return await target.ack(...args) } finally { globalThis.syntheticAfterAck?.() } }
+      : Reflect.get(target, prop, target),
+  })
+}`)
+  const resolver = registerHooks({ resolve(specifier, context, next) {
+    return next((specifier === './board-messaging.ts' || specifier === './board-messaging') && context.parentURL === deliveryUrl.href ? injected : specifier, context)
+  } })
+  const { deliverTurnEvent } = await (async () => { try { return await importTs(deliveryUrl.href) } finally { resolver.deregister() } })()
+  assert.ok(handedOver(await stepEndOrDeferred(f)))
+  const { nonce } = stopMessage(f)
+  const claim = claimMessageStore(f.directory)
+  const pendingNonce = 'f'.repeat(32)
+  const pending = join(f.directory, `.message-pending-${process.pid}-${pendingNonce}.json`)
+  f.save(pending, JSON.stringify({ version: 1, pid: process.pid, nonce: pendingNonce }) + '\n')
+  const realNow = Date.now
+  let currentNow = realNow()
+  const deadline = currentNow + 350
+  let afterAckCalls = 0
+  let stderr = ''
+  const originalWrite = process.stderr.write.bind(process.stderr)
+  const priorRuntime = process.env.XDG_RUNTIME_DIR
+  try {
+    process.env.XDG_RUNTIME_DIR = f.env.XDG_RUNTIME_DIR
+    Date.now = () => currentNow
+    globalThis.syntheticAfterAck = () => {
+      afterAckCalls += 1
+      currentNow = deadline + 50
+    }
+    process.stderr.write = (chunk, ...rest) => {
+      stderr += String(chunk)
+      const cb = rest.find(arg => typeof arg === 'function')
+      cb?.()
+      return true
+    }
+    const checkDeadline = () => { if (Date.now() >= deadline) throw new Error('HOOK_TIMEOUT') }
+    const handled = await deliverTurnEvent({
+      mode: '--codex-event', agent: 'codex', event: 'Stop', session, report: undefined,
+      raw: { stop_hook_active: true, last_assistant_message: `ACK ${nonce}` },
+      folder: '', base: null, progress: f.progress, home: f.home, root: f.root, hookDeadline: deadline,
+      s: STRINGS.en, hash: text => sha256(text), readLocal: file => { try { return readFileSync(file, 'utf8') } catch { return null } },
+      atomic: (file, text, current) => { current?.(); f.save(file, text) }, checkDeadline, hereNames: () => [],
+    })
+    assert.equal(handled, false)
+    assert.equal(afterAckCalls, 1)
+    assert.match(stderr, /mailbox deferred/)
+    assert.doesNotMatch(stderr, /ACK_CLAIM_UNSAVED/)
+    assert.equal(stopMessage(f).status, 'accepted')
+    assert.equal(stopClaimFiles(f).length, 1)
+    assert.equal(JSON.parse(readFileSync(stopClaimFiles(f)[0], 'utf8')).claims[0].matched, true)
+  } finally {
+    Date.now = realNow
+    delete globalThis.syntheticAfterAck
+    process.stderr.write = originalWrite
+    if (priorRuntime === undefined) delete process.env.XDG_RUNTIME_DIR
+    else process.env.XDG_RUNTIME_DIR = priorRuntime
+    claim.release()
+    try { unlinkSync(pending) } catch {}
+  }
+  const next = stopReply(f, 'Later reply without code.')
+  assert.equal(next.status, 0, next.stderr)
+  assert.deepEqual([stopMessage(f).status, stopMessage(f).reply], ['acknowledged', `ACK ${nonce}`])
+  assert.deepEqual(stopClaimFiles(f), [])
+}))
+
 test('a message that answers no question is handed over at a later turn\'s step end', async () => mailboxFixture(async f => {
   const { claimMessageStore } = await importTs('../scripts/message-store-claim.ts')
   // The first turn starts with the mailbox open, and the message is queued while it runs.
@@ -2532,8 +2741,8 @@ test('setup prints a plain summary with each agent and the next steps, and --jso
 
   const noCodex = setupAgent(f, '--lang', 'en', '--agent', 'codex')
   assert.equal(noCodex.status, 0, noCodex.stderr)
-  assert.match(noCodex.stdout, /where\.exe codex.*command -v codex/)
-  assert.match(noCodex.stdout, /--codex-trust --codex-bin ['"]<full path to codex>['"]/, 'missing Codex names the complete preview with an editable path')
+  assert.match(noCodex.stdout, /Codex's program was not found\. Install Codex, then run .* again\./)
+  assert.doesNotMatch(noCodex.stdout, /--codex-bin|<full path to codex>/, 'missing Codex leaves no path to edit')
   const bin = join(f.home, 'synthetic bin')
   mkdirSync(bin)
   const codex = join(bin, process.platform === 'win32' ? 'codex.cmd' : 'codex')
@@ -5181,7 +5390,7 @@ test('a report stopped by the lock names agent-board doctor', () => fixture(f =>
   const report = { session_id: session, title: 'Synthetic report', state: 'working', steps: ['- [~] Synthetic step'] }
   const direct = f.command(['--codex-report', '--lang', 'en'], report)
   assert.equal(direct.status, 1, direct.stderr)
-  assert.match(direct.stderr, /\(LOCK_BUSY\); run agent-board doctor to find out why\./)
+  assert.match(direct.stderr, /\(LOCK_BUSY\): .*Try again in 30 seconds; if it still fails, run agent-board doctor\./)
   const worker = join(f.root, 'agent-board-hook.mjs')
   const hooked = startOwn(worker, ['--hook-version', '1', '--codex-report', '--agent', 'codex'], {
     env: f.env, input: JSON.stringify(report), encoding: 'utf8', windowsHide: true, timeout: 10000,
@@ -9431,6 +9640,30 @@ test('a queued SessionEnd keeps the board\'s background-turn mark when it is rep
   assert.equal(f.event('UserPromptSubmit', 'other-turn-2', { session_id: 'other-codex-session-557' }).status, 0)
   assert.deepEqual(pendingFiles(f), [])
   assert.equal(sessionRecord(f, session).state, 'ended')
+}))
+
+test('a SessionEnd that Codex\'s daemon ran marks the ended row, live and replayed, and any other SessionEnd does not (#2037)', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const marker = () => readFileSync(f.progress, 'utf8').split('\n').find(line => line.startsWith('<!-- auto ')) ?? ''
+  const daemon = { CODEX_DAEMON_SHUTDOWN_SOCKET: 'synthetic-place' }, own = { CODEX_DAEMON_SHUTDOWN_SOCKET: '' }
+  assert.equal(f.event('UserPromptSubmit', 'turn-1', {}, daemon).status, 0)
+  assert.equal(f.event('Stop', 'turn-1', {}, daemon).status, 0)
+  assert.doesNotMatch(marker(), /endedby=/)
+  assert.equal(f.event('SessionEnd', 'turn-1', { turn_id: undefined }, daemon).status, 0)
+  assert.match(marker(), / state=ended .* endedby=daemon/)
+  // Opened again: the mark goes, and an in-process end brings none back.
+  assert.equal(f.event('SessionStart', 'turn-2', { turn_id: undefined }, daemon).status, 0)
+  assert.doesNotMatch(marker(), /endedby=/)
+  assert.equal(f.event('SessionEnd', 'turn-2', { turn_id: undefined }, own).status, 0)
+  assert.match(marker(), / state=ended /)
+  assert.doesNotMatch(marker(), /endedby=/)
+  // A queued one keeps its mark when it is replayed by another conversation's event.
+  assert.equal(f.event('UserPromptSubmit', 'turn-3', {}, own).status, 0)
+  f.save(join(f.root, 'pending', 'daemon.raw.json'), JSON.stringify({ version: 1, kind: 'raw', at: Date.now(), argv: ['--codex-event', '--agent', 'codex', '--hook-event', 'SessionEnd', '--progress-file', f.progress], env: { CODEX_DAEMON_SHUTDOWN_SOCKET: '1' }, payload: { session_id: session, hook_event_name: 'SessionEnd' } }))
+  assert.equal(f.event('UserPromptSubmit', 'other-turn', { session_id: 'other-codex-session-2037' }, own).status, 0)
+  assert.deepEqual(pendingFiles(f), [])
+  assert.doesNotMatch(hookLog(f), /PENDING_DROPPED/)
+  assert.match(marker(), / state=ended .* endedby=daemon/)
 }))
 
 test('a native Codex chat reply keeps the durable question open until the next work report', () => fixture(f => {
@@ -15537,21 +15770,47 @@ test('a Codex helper thread writes no block, and the person\'s own session carri
   assert.ok(!readFileSync(f.progress, 'utf8').includes('Archimedes'))
 }))
 
-test('a codex exec run with no parent named writes nothing beside the person working in the same project', () => fixture(f => {
+test('a codex exec run with no parent never names the person working in the same project as its parent', () => fixture(f => {
   f.install('--apply')
   const cwd = join(f.home, 'demo')
   const person = rollout(f, session, { originator: 'codex-tui', source: 'vscode', thread_source: 'user' })
   const run = rollout(f, execSession, { originator: 'codex_exec', source: 'exec', thread_source: 'user' })
   assert.equal(f.event('UserPromptSubmit', 'turn-1', { cwd, transcript_path: person }).status, 0)
+  const personBlock = () => {
+    const text = readFileSync(f.progress, 'utf8')
+    const marker = markerOf(f, session)
+    const id = marker.match(/session=(\S+)/)[1]
+    return text.slice(text.indexOf(marker), text.indexOf(`<!-- /auto session=${id} -->`))
+  }
+  const before = personBlock()
   assert.equal(f.event('UserPromptSubmit', 'turn-e', { session_id: execSession, cwd, transcript_path: run }).status, 0)
-  assertNoBlock(f, execSession)
+  // The run shows with the background runs (#2272): its block is marked a run and names no parent.
+  assert.match(markerOf(f, execSession), / origin=run -->$/)
   assert.equal(sessionRecord(f, execSession).parent, undefined)
-  // A later Stop keeps the run suppressed after the person's session has stopped.
+  assert.equal(personBlock(), before)
+  // A second person working in the project changes nothing either.
+  const second = rollout(f, secondSession, { originator: 'codex-tui', source: 'vscode', thread_source: 'user' })
+  assert.equal(f.event('UserPromptSubmit', 'turn-2', { session_id: secondSession, cwd, transcript_path: second }).status, 0)
+  const secondBefore = markerOf(f, secondSession)
+  // A fresh run whose first event comes while both people are working names neither as its parent.
+  const fresh = 'fresh-codex-run-654'
+  const freshRun = rollout(f, fresh, { originator: 'codex_exec', source: 'exec', thread_source: 'user' })
+  assert.equal(f.event('UserPromptSubmit', 'turn-f', { session_id: fresh, cwd, transcript_path: freshRun }).status, 0)
+  assert.match(markerOf(f, fresh), / origin=run -->$/)
+  assert.equal(sessionRecord(f, fresh).parent, undefined)
+  assert.equal(personBlock(), before)
+  assert.equal(markerOf(f, secondSession), secondBefore)
+  // A later Stop of each keeps both runs marked and the people's blocks unmarked.
   assert.equal(f.event('Stop', 'turn-1', { cwd, transcript_path: person }).status, 0)
   assert.equal(f.event('Stop', 'turn-e', { session_id: execSession, cwd, transcript_path: run }).status, 0)
-  assertNoBlock(f, execSession)
-  assert.equal(sessionRecord(f, execSession).parent, undefined)
-  assert.doesNotMatch(markerOf(f, session), /origin=/)
+  assert.equal(f.event('Stop', 'turn-f', { session_id: fresh, cwd, transcript_path: freshRun }).status, 0)
+  assert.equal(f.event('Stop', 'turn-2', { session_id: secondSession, cwd, transcript_path: second }).status, 0)
+  for (const id of [execSession, fresh]) {
+    assert.match(markerOf(f, id), / origin=run -->$/)
+    assert.equal(sessionRecord(f, id).parent, undefined)
+  }
+  assert.doesNotMatch(markerOf(f, session), /origin=|parent=/)
+  assert.doesNotMatch(markerOf(f, secondSession), /origin=|parent=/)
 }))
 
 test('a Codex session with no history file is only a hint, and its first prompt with one takes the mark back', () => fixture(f => {
@@ -15594,22 +15853,8 @@ test('a hook that names the history file of another session gets no signal from 
   assert.equal(f.event('UserPromptSubmit', 'turn-t', { session_id: 'codex-session-789', cwd, transcript_path: other }).status, 0)
   assert.doesNotMatch(markerOf(f, 'codex-session-789'), /origin=/)
   assert.equal(f.event('UserPromptSubmit', 'turn-e', { session_id: execSession, cwd, transcript_path: other }).status, 0)
-  assertNoBlock(f, execSession)
-}))
-
-test('a codex exec run writes nothing when two person sessions are working in its project', () => fixture(f => {
-  f.install('--apply')
-  const cwd = join(f.home, 'demo')
-  const first = rollout(f, session, { originator: 'codex-tui', source: 'vscode', thread_source: 'user' })
-  const second = rollout(f, secondSession, { originator: 'codex-tui', source: 'vscode', thread_source: 'user' })
-  const run = rollout(f, execSession, { originator: 'codex_exec', source: 'exec', thread_source: 'user' })
-  assert.equal(f.event('UserPromptSubmit', 'turn-1', { cwd, transcript_path: first }).status, 0)
-  assert.equal(f.event('UserPromptSubmit', 'turn-2', { session_id: secondSession, cwd, transcript_path: second }).status, 0)
-  assert.equal(f.event('UserPromptSubmit', 'turn-e', { session_id: execSession, cwd, transcript_path: run }).status, 0)
-  assertNoBlock(f, execSession)
-  assert.equal(sessionRecord(f, execSession).parent, undefined)
-  assert.doesNotMatch(markerOf(f, session), /origin=/)
-  assert.doesNotMatch(markerOf(f, secondSession), /origin=/)
+  // Its own session reads it: a run with no parent, so its block is marked a run (#2272).
+  assert.match(markerOf(f, execSession), / origin=run -->$/)
 }))
 
 test('agents that give no signal keep their sessions as rows', () => fixture(f => {
@@ -15747,8 +15992,8 @@ const oldBlock = (id, title, mark = '') => {
 `
 }
 
-test('a block written from a weak hint is withdrawn when the session proves to be a run', async () => {
-  for (const hint of ['missing', 'null', 'replay']) await fixture(async f => {
+test('a block written from a weak hint is marked a run when the proof names no parent and withdrawn when it names one', async () => {
+  for (const named of [true, false]) for (const hint of ['missing', 'null', 'replay']) await fixture(async f => {
     f.install('--apply')
     const cwd = join(f.home, 'demo')
     const person = rollout(f, session, { originator: 'Codex Desktop', source: 'vscode', thread_source: 'user' })
@@ -15770,9 +16015,37 @@ test('a block written from a weak hint is withdrawn when the session proves to b
     const close = Buffer.from(`<!-- /auto session=${id} -->`)
     const end = before.indexOf(close, start) + close.length
     const afterLine = before[end] === 13 ? end + 2 : end + 1
-    assert.equal(rollout(f, execSession, { source: 'exec' }), path)
+    assert.equal(rollout(f, execSession, { source: 'exec', ...(named ? { parent_thread_id: session } : {}) }), path)
     const proven = f.event('UserPromptSubmit', 'turn-run', { session_id: execSession, cwd, transcript_path: path })
     assert.equal(proven.status, 0, proven.stderr)
+    if (!named) {
+      // A run with no parent keeps its one block, marked a run, and drops the parent a hint only guessed (#2272).
+      assert.match(markerOf(f, execSession), / origin=run -->\r?$/)
+      assert.equal(sessionRecord(f, execSession).origin, 'run')
+      assert.equal(sessionRecord(f, execSession).isWeak, undefined)
+      assert.equal(sessionRecord(f, execSession).parent, undefined)
+      const after = readFileSync(f.progress)
+      assert.ok(after.subarray(0, 24).equals(expected.subarray(0, 24)))
+      assert.ok(after.includes(personBytes))
+      assert.ok(after.includes(Buffer.from([0xff, 0xc3, 0x0a])))
+      assert.equal(f.event('Stop', 'turn-run', { session_id: execSession }).status, 0)
+      const report = f.command(['--codex-report', '--session', execSession], reportPayload)
+      assert.equal(report.status, 0, report.stderr)
+      assert.match(markerOf(f, execSession), / origin=run -->\r?$/)
+      assert.match(readFileSync(f.progress, 'utf8'), /### Synthetic work/)
+      assert.equal(readFileSync(f.progress, 'utf8').split(createHash('sha256').update(`codex:${execSession}`).digest('hex')).length, 2)
+      const { markCodexRunBlock } = await sourceModules()
+      const owner = createHash('sha256').update(`codex:${execSession}`).digest('hex')
+      const block = before.subarray(start, afterLine).toString('latin1')
+      for (const text of [
+        block + block,
+        block.replace(`owner=${owner}`, `owner=${owner.slice(0, 63)}0`),
+        block.replace('agent=codex', 'agent=cursor'),
+        `\x60\x60\x60markdown\n${block}\x60\x60\x60\n`,
+        '## No matching block\r\nKeep these bytes.\n',
+      ]) assert.equal(markCodexRunBlock(text, owner), text)
+      return
+    }
     assertNoBlock(f, execSession)
     assert.deepEqual(readFileSync(f.progress), expected)
     assert.ok(readFileSync(f.progress).includes(personBytes))
@@ -15803,21 +16076,22 @@ test('a block written from a weak hint is withdrawn when the session proves to b
 test('a codex exec run that another agent started writes nothing to progress.md', () => fixture(f => {
   f.install('--apply')
   unlinkSync(f.progress)
+  // Each names the session that started it; one with no parent shows as a background run (#2272).
   const signals = [
-    { source: 'exec' },
-    { originator: 'codex_exec', thread_source: 'user' },
+    { source: 'exec', parent_thread_id: session },
+    { originator: 'codex_exec', thread_source: 'user', parent_thread_id: session },
     { source: { subagent: { thread_spawn: { parent_thread_id: session } } } },
     { originator: 'Codex Desktop', parent_thread_id: session },
-    { thread_source: 'agent_created_thread' },
-    { originator: 'codex_sdk' },
-    { originator: 'codex_mcp' },
+    { thread_source: 'agent_created_thread', parent_thread_id: session },
+    { originator: 'codex_sdk', parent_thread_id: session },
+    { originator: 'codex_mcp', parent_thread_id: session },
   ]
   for (const [index, meta] of signals.entries()) {
     const id = `synthetic-run-${index}`
     const path = rollout(f, id, meta)
     const event = f.event('UserPromptSubmit', 'turn-r', { session_id: id, cwd: join(f.home, 'demo'), transcript_path: path })
     assert.equal(event.status, 0, event.stderr)
-    assert.equal(existsSync(f.progress), false)
+    assert.equal(existsSync(f.progress), false, JSON.stringify(meta))
     assert.equal(sessionRecord(f, id).origin, 'run')
     assert.equal(sessionRecord(f, id).isWeak, undefined)
     const report = f.command(['--codex-report', '--session', id], reportPayload)
@@ -15832,6 +16106,100 @@ test('a codex exec run that another agent started writes nothing to progress.md'
   assert.equal(f.command(['--codex-report', '--session', 'synthetic-run-0'], reportPayload).status, 0)
   assert.deepEqual(readFileSync(f.progress), before)
   assert.equal(statSync(f.progress).mtimeMs, stamp)
+}))
+
+test('a codex exec run with no parent writes its block marked as a run', () => fixture(f => {
+  f.install('--apply')
+  unlinkSync(f.progress)
+  const signals = [
+    { source: 'exec' },
+    { originator: 'codex_exec', thread_source: 'user' },
+    { thread_source: 'agent_created_thread' },
+    { originator: 'codex_sdk' },
+    { originator: 'codex_mcp' },
+  ]
+  for (const [index, meta] of signals.entries()) {
+    const id = `synthetic-run-${index}`
+    const path = rollout(f, id, meta)
+    const event = f.event('UserPromptSubmit', 'turn-r', { session_id: id, cwd: join(f.home, 'demo'), transcript_path: path })
+    assert.equal(event.status, 0, event.stderr)
+    // A scripted or delegated turn shows on the board (#2272), as a background run and not as a row.
+    assert.match(markerOf(f, id), / origin=run -->$/)
+    assert.equal(sessionRecord(f, id).origin, 'run')
+    assert.equal(sessionRecord(f, id).isWeak, undefined)
+    assert.equal(sessionRecord(f, id).parent, undefined)
+  }
+  // A run that names the session that started it still writes nothing, its parent named only inside its source too.
+  for (const meta of [{ source: 'exec', parent_thread_id: session }, { source: { subagent: { thread_spawn: { parent_thread_id: session } } } }]) {
+    const id = `synthetic-child-${typeof meta.source}`
+    const event = f.event('UserPromptSubmit', 'turn-c', { session_id: id, cwd: join(f.home, 'demo'), transcript_path: rollout(f, id, meta) })
+    assert.equal(event.status, 0, event.stderr)
+    assertNoBlock(f, id)
+    assert.equal(sessionRecord(f, id).parent, session)
+  }
+  const shown = f.command(['--keys', 'j'])
+  assert.equal(shown.status, 0, shown.stderr)
+  assert.match(shown.stdout, /Background runs: 5/)
+  assert.doesNotMatch(shown.stdout, /\bdemo\b/)
+}))
+
+test("a parentless run's Stop and report update its one block and keep the run mark", () => fixture(f => {
+  f.install('--apply')
+  const cwd = join(f.home, 'demo')
+  const path = rollout(f, execSession, { originator: 'codex_exec', source: 'exec' })
+  assert.equal(f.event('UserPromptSubmit', 'turn-r', { session_id: execSession, cwd, transcript_path: path }).status, 0)
+  assert.match(markerOf(f, execSession), / state=working .* origin=run -->$/)
+  const report = f.command(['--codex-report', '--session', execSession], { ...reportPayload, title: 'Synthetic scripted work' })
+  assert.equal(report.status, 0, report.stderr)
+  // The same report sent again keeps the one block and its mark.
+  const again = f.command(['--codex-report', '--session', execSession], { ...reportPayload, title: 'Synthetic scripted work' })
+  assert.equal(again.status, 0, again.stderr)
+  assert.match(markerOf(f, execSession), / origin=run -->$/)
+  assert.equal(f.event('Stop', 'turn-r', { session_id: execSession, last_assistant_message: 'Finished.' }).status, 0)
+  const marker = markerOf(f, execSession)
+  assert.match(marker, / origin=run -->$/)
+  assert.doesNotMatch(marker, /parent=/)
+  const text = readFileSync(f.progress, 'utf8')
+  const owner = createHash('sha256').update(`codex:${execSession}`).digest('hex')
+  assert.equal(text.split(`owner=${owner}`).length, 2)
+  assert.match(text, /### Synthetic scripted work/)
+  const shown = f.command(['--keys', 'j'])
+  assert.equal(shown.status, 0, shown.stderr)
+  assert.match(shown.stdout, /Background runs: 1/)
+  assert.doesNotMatch(shown.stdout, /Synthetic scripted work/)
+}))
+
+test('a parentless run block is withdrawn when a later event names its parent, and a parent once named stays', () => fixture(f => {
+  f.install('--apply')
+  const cwd = join(f.home, 'demo')
+  const path = rollout(f, execSession, { source: 'exec' })
+  assert.equal(f.event('UserPromptSubmit', 'turn-r', { session_id: execSession, cwd, transcript_path: path }).status, 0)
+  assert.match(markerOf(f, execSession), / origin=run -->$/)
+  assert.equal(rollout(f, execSession, { source: 'exec', parent_thread_id: session }), path)
+  assert.equal(f.event('UserPromptSubmit', 'turn-r2', { session_id: execSession, cwd, transcript_path: path }).status, 0)
+  assertNoBlock(f, execSession)
+  assert.equal(sessionRecord(f, execSession).parent, session)
+  // A later signal that names no parent keeps the one the host named, and writes nothing.
+  assert.equal(rollout(f, execSession, { source: 'exec' }), path)
+  assert.equal(f.event('UserPromptSubmit', 'turn-r3', { session_id: execSession, cwd, transcript_path: path }).status, 0)
+  assert.equal(f.event('Stop', 'turn-r3', { session_id: execSession }).status, 0)
+  assert.equal(f.command(['--codex-report', '--session', execSession], reportPayload).status, 0)
+  assertNoBlock(f, execSession)
+  assert.equal(sessionRecord(f, execSession).parent, session)
+}))
+
+test('a parentless run block loses its mark when the host later says a person started it', () => fixture(f => {
+  f.install('--apply')
+  const cwd = join(f.home, 'demo')
+  const path = rollout(f, execSession, { source: 'exec' })
+  assert.equal(f.event('UserPromptSubmit', 'turn-r', { session_id: execSession, cwd, transcript_path: path }).status, 0)
+  assert.match(markerOf(f, execSession), / origin=run -->$/)
+  assert.equal(rollout(f, execSession, { originator: 'Codex Desktop', source: 'vscode', thread_source: 'user' }), path)
+  assert.equal(f.event('UserPromptSubmit', 'turn-p', { session_id: execSession, cwd, transcript_path: path }).status, 0)
+  assert.doesNotMatch(markerOf(f, execSession), /origin=/)
+  // A later hint does not bring the mark back.
+  assert.equal(f.event('UserPromptSubmit', 'turn-h', { session_id: execSession, cwd, transcript_path: null }).status, 0)
+  assert.doesNotMatch(markerOf(f, execSession), /origin=/)
 }))
 
 test('a Codex App session a person started is written and shows as a row', () => fixture(f => {
@@ -15889,33 +16257,37 @@ test("a report from a folder with the same name as a person's session in another
   assert.equal(JSON.parse(bound.stdout).session, session)
 }))
 
-test("a run's last line that reads like a question is not listed under Waiting on you", () => fixture(f => {
+test("a parentless run's last line that reads like a question is not listed under Waiting on you", () => fixture(f => {
   f.install('--apply')
   const path = rollout(f, execSession, { source: 'exec' })
   assert.equal(f.event('UserPromptSubmit', 'turn-r', { session_id: execSession, transcript_path: path }).status, 0)
   assert.equal(f.command(['--codex-report', '--session', execSession], { ...reportPayload, state: 'waiting', steps: ['- [?] REQUEST CHANGES: ship it, OK?'] }).status, 0)
   assert.equal(f.event('Stop', 'turn-r', { session_id: execSession, last_assistant_message: 'Ship it, OK?' }).status, 0)
-  assert.equal(readFileSync(f.progress, 'utf8'), '')
+  // Its block is on the board, marked a run (#2272), and is counted, not drawn as a row or a card.
+  assert.match(markerOf(f, execSession), / origin=run -->$/)
   const shown = f.command(['--keys', 'j'])
   assert.equal(shown.status, 0, shown.stderr)
-  assert.doesNotMatch(shown.stdout, /REQUEST CHANGES|ship it|Synthetic work|Background runs/)
-  const ledgerFile = f.progress.replace(/\.md$/, '-questions.json')
-  assert.deepEqual(existsSync(ledgerFile) ? JSON.parse(readFileSync(ledgerFile, 'utf8')).records : [], [])
+  assert.match(shown.stdout, /Background runs: 1/)
+  assert.doesNotMatch(shown.stdout, /REQUEST CHANGES|ship it|Synthetic work/)
 }))
 
-test("an old block of an agent's run is archived once and a person's block is kept", () => fixture(f => {
+test("an old block of a run with a parent is archived once, and a parentless run's and a person's blocks are kept", () => fixture(f => {
   f.install('--apply')
-  rollout(f, execSession, { originator: 'codex_exec' })
-  rollout(f, helperSession, { source: { subagent: true } })
+  rollout(f, execSession, { originator: 'codex_exec', parent_thread_id: session })
+  rollout(f, helperSession, { source: { subagent: { thread_spawn: { parent_thread_id: session } } } })
   rollout(f, session, { originator: 'Codex Desktop', source: 'vscode', thread_source: 'user' })
   rollout(f, secondSession, { originator: 'codex-tui', thread_source: 'user' })
-  f.save(f.progress, '## demo\n' + oldBlock(execSession, 'Old unmarked run') + oldBlock(helperSession, 'Old marked run', ' origin=run') + oldBlock(session, 'Keep App person') + oldBlock(secondSession, 'Keep terminal person with an old hint', ' origin=run'))
+  const loose = 'synthetic-parentless-run'
+  rollout(f, loose, { originator: 'codex_exec', source: 'exec' })
+  f.save(f.progress, '## demo\n' + oldBlock(execSession, 'Old unmarked run') + oldBlock(helperSession, 'Old marked run', ' origin=run') + oldBlock(session, 'Keep App person') + oldBlock(secondSession, 'Keep terminal person with an old hint', ' origin=run') + oldBlock(loose, 'Keep parentless run', ' origin=run'))
   const tidy = f.command(['--tidy'])
   assert.equal(tidy.status, 0, tidy.stderr)
   const text = readFileSync(f.progress, 'utf8')
   assert.doesNotMatch(text, /Old unmarked run|Old marked run/)
   assert.match(text, /Keep App person/)
   assert.match(text, /Keep terminal person/)
+  // A run no session started stays until the age rules archive it, as any block does (#2272).
+  assert.match(text, /Keep parentless run/)
   const archives = everyFile(f.root).filter(file => /progress-archive-.*\.md$/.test(file))
   assert.equal(archives.length, 1)
   const before = readFileSync(archives[0], 'utf8')
@@ -15929,7 +16301,7 @@ test("an old block of an agent's run is archived once and a person's block is ke
 
 test("a tidied run's question does not come back as a card", () => fixture(f => {
   f.install('--apply')
-  rollout(f, execSession, { source: 'exec' })
+  rollout(f, execSession, { source: 'exec', parent_thread_id: session })
   rollout(f, session, { originator: 'Codex Desktop', source: 'vscode', thread_source: 'user' })
   f.save(f.progress, '## demo\n' + oldBlock(execSession, 'Verified run') + oldBlock(session, 'Person session'))
   // A board that has seen both blocks keeps a record for each question, with the same words.
@@ -15947,9 +16319,70 @@ test("a tidied run's question does not come back as a card", () => fixture(f => 
   assert.deepEqual(open(), ['Person session'])
 }))
 
+test('tidy keeps a parentless run block until the age rules archive it', () => fixture(f => {
+  f.install('--apply')
+  const ids = ['synthetic-loose-working', 'synthetic-loose-waiting', 'synthetic-loose-done', 'synthetic-loose-old-done']
+  for (const id of ids) rollout(f, id, { originator: 'codex_exec', source: 'exec' })
+  const owned = (id, block) => block.replace('agent=codex', `agent=codex source=codex-local owner=${createHash('sha256').update(`codex:${id}`).digest('hex')}`)
+  const at = state => block => block.replace('state=waiting', `state=${state}`).replace(/- \[\?\] Review it, OK\?/, state === 'waiting' ? '- [?] Review it, OK?' : state === 'done' ? '- [x] Done it' : '- [~] Doing it')
+  const old = new Date(Date.now() - 13 * 3600000).toISOString()
+  const blocks = [
+    at('working')(owned(ids[0], oldBlock(ids[0], 'Loose working run', ' origin=run'))),
+    at('waiting')(oldBlock(ids[1], 'Loose waiting run', ' origin=run')),
+    at('done')(oldBlock(ids[2], 'Loose done run', ' origin=run')),
+    at('done')(oldBlock(ids[3], 'Loose old done run', ' origin=run')).replace(/updated=\S+/, `updated=${old}`),
+  ]
+  f.save(f.progress, '## demo\n' + blocks.join(''))
+  const tidy = f.command(['--tidy'])
+  assert.equal(tidy.status, 0, tidy.stderr)
+  const text = readFileSync(f.progress, 'utf8')
+  for (const title of ['Loose working run', 'Loose waiting run', 'Loose done run']) assert.match(text, new RegExp(title))
+  assert.doesNotMatch(text, /Loose old done run/)
+  // The next event of the working run updates the same block.
+  const path = rollout(f, ids[0], { originator: 'codex_exec', source: 'exec' })
+  { const next = f.event('UserPromptSubmit', 'turn-l', { session_id: ids[0], transcript_path: path }); assert.equal(next.status, 0, next.stderr) }
+  assert.match(markerOf(f, ids[0]), / origin=run -->$/)
+  assert.equal(readFileSync(f.progress, 'utf8').split(createHash('sha256').update(`codex:${ids[0]}`).digest('hex')).length, 2)
+  // Counted with the background runs, and no question card for the waiting one.
+  const shown = f.command(['--keys', 'j'])
+  assert.equal(shown.status, 0, shown.stderr)
+  assert.match(shown.stdout, /Background runs: 3/)
+  assert.doesNotMatch(shown.stdout, /Review it/)
+}))
+
+test('tidy marks an unmarked block whose history proves a run with no parent, and the board counts it as a background run', () => fixture(f => {
+  f.install('--apply')
+  const loose = 'synthetic-unmarked-loose-run'
+  rollout(f, loose, { originator: 'codex_exec', source: 'exec' })
+  rollout(f, session, { originator: 'Codex Desktop', source: 'vscode', thread_source: 'user' })
+  const person = oldBlock(session, 'Keep the person row')
+  const block = oldBlock(loose, 'Unmarked loose run')
+  // A marker may close right after its last value; its parent is one an older writer guessed.
+  const compactId = 'synthetic-compact-loose-run'
+  rollout(f, compactId, { originator: 'codex_exec', source: 'exec' })
+  const compact = oldBlock(compactId, 'Compact loose run', ` origin=run parent=${session}`).replace(/ -->\n/, '-->\n')
+  f.save(f.progress, '## demo\r\n' + block.replace(/\n/g, '\r\n') + person + compact)
+  const tidy = f.command(['--tidy'])
+  assert.equal(tidy.status, 0, tidy.stderr)
+  // Only the marker lines change (#2272): each gains the run mark with no parent and keeps its close, and every other byte stays.
+  const marker = block.split('\n')[0]
+  const compactMarker = compact.split('\n')[0]
+  assert.match(compactMarker, /parent=\S+-->$/)
+  assert.equal(readFileSync(f.progress, 'utf8'), '## demo\r\n' + block.replace(/\n/g, '\r\n').replace(marker, marker.replace(/ -->$/, ' origin=run -->')) + person + compact.replace(compactMarker, compactMarker.replace(` origin=run parent=${session}-->`, ' origin=run-->')))
+  const shown = f.command(['--keys', 'j'])
+  assert.equal(shown.status, 0, shown.stderr)
+  assert.match(shown.stdout, /Background runs: 2/)
+  assert.doesNotMatch(shown.stdout, /Unmarked loose run|Compact loose run/)
+  assert.match(shown.stdout, /Keep the person row/)
+  // A second tidy changes nothing.
+  const bytes = readFileSync(f.progress)
+  assert.equal(f.command(['--tidy']).status, 0)
+  assert.deepEqual(readFileSync(f.progress), bytes)
+}))
+
 test('a block whose session record cannot be read is kept', () => fixture(f => {
   f.install('--apply')
-  rollout(f, execSession, { source: 'exec' })
+  rollout(f, execSession, { source: 'exec', parent_thread_id: session })
   const unreadable = join(f.home, '.codex', 'sessions', '2026', '10', '27', `rollout-2026-10-27T12-00-00-${helperSession}.jsonl`)
   mkdirSync(unreadable, { recursive: true })
   const odd = rollout(f, secondSession, {})
@@ -16012,13 +16445,22 @@ test('the Codex instructions never tell the person that CODEX_THREAD_ID is missi
   assert.match(STRINGS.en.codexFallbackInstructions('board'), /carry on with the work and say nothing/)
 })
 
-test('a report without a session record checks its own history before it can write', () => fixture(f => {
+test('a report without a session record writes a run block only when its history names no parent', () => fixture(f => {
   f.install('--apply')
-  rollout(f, execSession, { originator: 'codex_sdk' })
+  rollout(f, execSession, { originator: 'codex_sdk', parent_thread_id: session })
   const result = f.command(['--codex-report', '--session', execSession], reportPayload)
   assert.equal(result.status, 0, result.stderr)
   assert.equal(readFileSync(f.progress, 'utf8'), '')
   assert.equal(sessionRecord(f, execSession).origin, 'run')
+  assert.equal(sessionRecord(f, execSession).parent, session)
+  // A run that names no parent writes its report into a block marked a run (#2272).
+  const sdk = 'synthetic-sdk-run'
+  rollout(f, sdk, { originator: 'codex_sdk' })
+  const own = f.command(['--codex-report', '--session', sdk], { ...reportPayload, title: 'Synthetic sdk work' })
+  assert.equal(own.status, 0, own.stderr)
+  assert.match(markerOf(f, sdk), / origin=run -->$/)
+  assert.match(readFileSync(f.progress, 'utf8'), /### Synthetic sdk work\n- \[~\] Verify the change/)
+  assert.equal(sessionRecord(f, sdk).parent, undefined)
   const person = f.command(['--codex-report', '--session', session], reportPayload)
   assert.equal(person.status, 0, person.stderr)
   assert.notEqual(markerOf(f, session), '')
@@ -16070,6 +16512,129 @@ for (const delivery of ['direct', 'queued']) test(`an older ${delivery} event st
   assert.equal(report.status, 0, report.stderr)
   assertNoBlock(f, execSession)
 }))
+
+for (const delivery of ['direct', 'queued']) test(`an older ${delivery} parentless run proof marks the block a run without changing newer lifecycle fields`, () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const cwd = join(f.home, 'demo')
+  const path = join(f.home, '.codex', 'sessions', '2026', '10', '27', `rollout-2026-10-27T12-00-00-${execSession}.jsonl`)
+  assert.equal(f.event('UserPromptSubmit', 'turn-newer', { session_id: execSession, cwd, transcript_path: path }).status, 0)
+  assert.equal(sessionRecord(f, execSession).isWeak, true)
+  assert.equal(f.event('Stop', 'turn-newer', { session_id: execSession }).status, 0)
+  const before = sessionRecord(f, execSession)
+  assert.equal(before.state, 'waiting')
+  const marker = markerOf(f, execSession)
+  assert.doesNotMatch(marker, /origin=/)
+  const at = before.appliedAt - 1
+  const payload = { session_id: execSession, hook_event_name: 'UserPromptSubmit', turn_id: 'turn-older', cwd, transcript_path: path }
+  const pending = join(f.root, 'pending', '001.raw.json')
+  const deliver = () => delivery === 'direct'
+    ? f.command(['--codex-event', '--hook-started', String(at)], payload)
+    : (f.save(pending, JSON.stringify({ version: 1, kind: 'raw', at, argv: ['--codex-event', '--agent', 'codex', '--progress-file', f.progress], env: {}, payload })),
+      f.command(['--recover-hooks'], {}))
+  const unchanged = readFileSync(f.progress, 'latin1')
+  assert.equal(rollout(f, execSession, { source: 'exec' }), path)
+  const proven = deliver()
+  assert.equal(proven.status, 0, proven.stderr)
+  // Only the marker gains the mark: the newer state, turn and steps stay (#2272).
+  const marked = markerOf(f, execSession)
+  assert.equal(marked, marker.replace(/ -->$/, ' origin=run -->'))
+  assert.equal(readFileSync(f.progress, 'latin1'), unchanged.replace(marker, marked))
+  const { isWeak, ...lifecycle } = before
+  assert.deepEqual(sessionRecord(f, execSession), { ...lifecycle, origin: 'run' })
+  assert.deepEqual(pendingFiles(f), [])
+  const bytes = readFileSync(f.progress)
+  const again = deliver()
+  assert.equal(again.status, 0, again.stderr)
+  assert.deepEqual(readFileSync(f.progress), bytes)
+  assert.deepEqual(sessionRecord(f, execSession), { ...lifecycle, origin: 'run' })
+  // An older proof that names a parent then withdraws the block and keeps the newer lifecycle.
+  assert.equal(rollout(f, execSession, { source: 'exec', parent_thread_id: session }), path)
+  const parented = deliver()
+  assert.equal(parented.status, 0, parented.stderr)
+  assertNoBlock(f, execSession)
+  assert.deepEqual(sessionRecord(f, execSession), { ...lifecycle, origin: 'run', parent: session })
+  assert.deepEqual(pendingFiles(f), [])
+}))
+
+test('a late parentless run proof keeps a line another writer adds while it marks the block', () => fixture(f => {
+  assert.equal(f.install('--apply').status, 0)
+  const cwd = join(f.home, 'demo')
+  const path = join(f.home, '.codex', 'sessions', '2026', '10', '27', `rollout-2026-10-27T12-00-00-${execSession}.jsonl`)
+  assert.equal(f.event('UserPromptSubmit', 'turn-newer', { session_id: execSession, cwd, transcript_path: path }).status, 0)
+  assert.equal(f.event('Stop', 'turn-newer', { session_id: execSession }).status, 0)
+  const before = sessionRecord(f, execSession)
+  assert.doesNotMatch(markerOf(f, execSession), /origin=/)
+  assert.equal(rollout(f, execSession, { source: 'exec' }), path)
+  const line = '\n## Synthetic other writer\n- [ ] Added while the mark was written\n'
+  const payload = { session_id: execSession, hook_event_name: 'UserPromptSubmit', turn_id: 'turn-older', cwd, transcript_path: path }
+  const proven = f.command(['--codex-event', '--hook-started', String(before.appliedAt - 1)], payload, { AGENT_BOARD_TEST_PROGRESS_RACE: line })
+  assert.equal(proven.status, 0, proven.stderr)
+  // The other writer's line lands between the read and the replace; the mark goes onto the fresh bytes (#2272).
+  const text = readFileSync(f.progress, 'utf8')
+  assert.ok(text.endsWith(line))
+  assert.match(markerOf(f, execSession), / origin=run -->$/)
+  assert.equal(sessionRecord(f, execSession).origin, 'run')
+}))
+
+test('a proof that names a parent keeps a line another writer adds while it withdraws the block, in order and older direct or queued', async () => {
+  for (const delivery of ['in order', 'direct', 'queued']) await fixture(async f => {
+    assert.equal(f.install('--apply').status, 0)
+    const cwd = join(f.home, 'demo')
+    const path = rollout(f, execSession, { source: 'exec' })
+    assert.equal(f.event('UserPromptSubmit', 'turn-newer', { session_id: execSession, cwd, transcript_path: path }).status, 0)
+    assert.equal(f.event('Stop', 'turn-newer', { session_id: execSession }).status, 0)
+    assert.match(markerOf(f, execSession), / origin=run -->$/)
+    const before = sessionRecord(f, execSession)
+    assert.equal(rollout(f, execSession, { source: 'exec', parent_thread_id: session }), path)
+    const line = '\n## Synthetic other writer\n- [ ] Added while the block was withdrawn\n'
+    const race = { AGENT_BOARD_TEST_PROGRESS_RACE: line }
+    const turn = delivery === 'in order' ? 'turn-later' : 'turn-older'
+    const payload = { session_id: execSession, hook_event_name: 'UserPromptSubmit', turn_id: turn, cwd, transcript_path: path }
+    const at = before.appliedAt - 1
+    const proven = delivery === 'in order'
+      ? f.event('UserPromptSubmit', turn, { session_id: execSession, cwd, transcript_path: path }, race)
+      : delivery === 'direct'
+        ? f.command(['--codex-event', '--hook-started', String(at)], payload, race)
+        : (f.save(join(f.root, 'pending', '001.raw.json'), JSON.stringify({ version: 1, kind: 'raw', at, argv: ['--codex-event', '--agent', 'codex', '--progress-file', f.progress], env: {}, payload })),
+          f.command(['--recover-hooks'], {}, race))
+    assert.equal(proven.status, 0, `${delivery}: ${proven.stderr}`)
+    // The other writer's line lands between the read and the replace; the withdrawal goes onto the fresh bytes (#2272).
+    assert.ok(readFileSync(f.progress, 'utf8').endsWith(line), delivery)
+    assertNoBlock(f, execSession)
+    assert.equal(sessionRecord(f, execSession).parent, session, delivery)
+  })
+})
+
+test('withdrawing a run block keeps a hand-kept task written inside it', async () => {
+  for (const eol of ['\n', '\r\n']) await fixture(async f => {
+    assert.equal(f.install('--apply').status, 0)
+    const cwd = join(f.home, 'demo')
+    const path = rollout(f, execSession, { source: 'exec' })
+    assert.equal(f.event('UserPromptSubmit', 'turn-r', { session_id: execSession, cwd, transcript_path: path }).status, 0)
+    assert.equal(f.command(['--codex-report', '--session', execSession], { ...reportPayload, title: 'Synthetic scripted work' }).status, 0)
+    const id = createHash('sha256').update(`codex:${execSession}`).digest('hex').slice(0, 8)
+    const close = `<!-- /auto session=${id} -->`
+    // A person wrote a second task inside the run's block; the format reads it as a hand-kept task (docs/FORMAT.md, Body).
+    const kept = ['### Synthetic hand-kept follow-up', '- [ ] Synthetic kept step', '- [x] Synthetic done step'].join(eol) + eol
+    const written = readFileSync(f.progress, 'utf8').replace(/\r?\n/g, eol).replace(close, kept + close)
+    f.save(f.progress, written)
+    const marker = markerOf(f, execSession).replace(/\r$/, '')
+    const start = written.indexOf(marker)
+    const keptAt = written.indexOf(kept)
+    const closeEnd = written.indexOf(close) + close.length + eol.length
+    assert.equal(rollout(f, execSession, { source: 'exec', parent_thread_id: session }), path)
+    const proven = f.event('UserPromptSubmit', 'turn-r2', { session_id: execSession, cwd, transcript_path: path })
+    assert.equal(proven.status, 0, proven.stderr)
+    // The run's own marker, title and steps go; the hand-kept task and its steps stay where they were.
+    assert.equal(readFileSync(f.progress, 'utf8'), written.slice(0, start) + kept + written.slice(closeEnd))
+    assertNoBlock(f, execSession)
+    assert.equal(sessionRecord(f, execSession).parent, session)
+    const shown = f.command(['--print'])
+    assert.equal(shown.status, 0, shown.stderr)
+    assert.match(shown.stdout, /Synthetic hand-kept follow-up/)
+    assert.doesNotMatch(shown.stdout, /Synthetic scripted work/)
+  })
+})
 
 for (const delivery of ['direct', 'queued']) test(`an older ${delivery} run proof does not undo a newer explicit person statement`, () => fixture(f => {
   assert.equal(f.install('--apply').status, 0)
@@ -16174,7 +16739,7 @@ test('history lookup is bounded, validates ids and date folders, and keeps only 
 test('a tidy checks at most fifty session histories and the next tidy archives the remainder', () => fixture(f => {
   f.install('--apply')
   const ids = Array.from({ length: 52 }, (_, index) => `synthetic-bounded-run-${String(index).padStart(2, '0')}`)
-  for (const id of ids) rollout(f, id, { source: 'exec' })
+  for (const id of ids) rollout(f, id, { source: 'exec', parent_thread_id: session })
   f.save(f.progress, '## demo\n' + ids.map(id => oldBlock(id, id).replace(/updated=\S+/, 'updated=2026-10-27T12:00:00Z')).join(''))
   const first = f.command(['--tidy'])
   assert.equal(first.status, 0, first.stderr)
@@ -16188,7 +16753,7 @@ test('a tidy checks at most fifty session histories and the next tidy archives t
 
 test('an older run behind fifty retained blocks is archived by a later tidy', () => fixture(f => {
   assert.equal(f.install('--apply').status, 0)
-  rollout(f, execSession, { source: 'exec' })
+  rollout(f, execSession, { source: 'exec', parent_thread_id: session })
   const ids = Array.from({ length: 50 }, (_, index) => `synthetic-retained-session-${String(index).padStart(2, '0')}`)
   for (const [index, id] of ids.entries()) {
     if (index % 2 === 0) rollout(f, id, { source: 'vscode', thread_source: 'user' })
@@ -16218,8 +16783,8 @@ test('an older run behind fifty retained blocks is archived by a later tidy', ()
 
 test('tidy keeps an explicit person origin and uses the home history when CODEX_HOME is empty', () => fixture(f => {
   f.install('--apply')
-  rollout(f, execSession, { source: 'exec' })
-  rollout(f, helperSession, { source: 'exec' })
+  rollout(f, execSession, { source: 'exec', parent_thread_id: session })
+  rollout(f, helperSession, { source: 'exec', parent_thread_id: session })
   const kept = oldBlock(helperSession, 'Explicit person origin', ' origin=person')
   f.save(f.progress, '## demo\n' + oldBlock(execSession, 'Verified run') + kept)
   const result = spawnSync(process.execPath, [f.script, '--tidy'], { env: { ...f.env, CODEX_HOME: '' }, encoding: 'utf8', windowsHide: true, timeout: 15000 })

@@ -24,7 +24,11 @@ function standInBrowser(target, done, asApp) {
   line('launch')
   if (fails) return void setImmediate(() => done(false))
   line('window')
-  fetch(String(target)).then(answer => answer.arrayBuffer()).catch(() => {}).finally(() => done(true))
+  // The board's own window carries its code after the # (#2273): the page trades it by POST, as here.
+  const at = new URL(String(target))
+  const code = /^#o=([\\w-]+)/.exec(at.hash)?.[1]
+  const load = code ? fetch(new URL('/api/redeem', at.origin), { method: 'POST', headers: { origin: at.origin, 'content-type': 'application/json' }, body: JSON.stringify({ code }) }) : fetch(String(target))
+  load.then(answer => answer.arrayBuffer()).catch(() => {}).finally(() => done(true))
 }
 `
 

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { describe, test } from 'node:test'
@@ -302,14 +302,18 @@ describe('setup --remove', { concurrency: 4 }, () => {
       // process still holds the data folder it watches (#2280). The home goes only once each board the test served has
       // ended; one still running is named, and its home kept, rather than ended here (its number may be another
       // process's by then).
-      const left = await boardsLeft(startedBoards.get(home) ?? [])
+      const boards = startedBoards.get(home) ?? []
+      const left = await boardsLeft(boards)
+      // A waiter still running watches a board that did not end: the waiter goes, and the board is left as it is.
+      for (const board of boards) board.drop()
       startedBoards.delete(home)
       const isUnconfirmed = unconfirmedHomes.delete(home)
       if (left.length === 0 && !isUnconfirmed) rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
       if (isPassed) assert.deepEqual(left, [], `every board the test served ended within 10 s of its stop; ${home} is kept`)
     }
   }
-  // The boards each test home served (serveBoard), by home, and the homes with a board whose process could not be read.
+  // The boards each test home served (serveBoard), by home, each with its process number and its own check that it has
+  // ended, and the homes with a board whose process could not be read.
   const startedBoards = new Map()
   const unconfirmedHomes = new Set()
   // EPERM: the number now belongs to another account's process, so the board itself has ended. Any other answer is
@@ -319,10 +323,10 @@ describe('setup --remove', { concurrency: 4 }, () => {
     // A Linux process that ended and is not yet reaped still answers the signal.
     try { const stat = readFileSync(`/proc/${pid}/stat`, 'utf8'); return /^[ZX]$/.test(stat.slice(stat.lastIndexOf(')') + 2)[0] ?? '') } catch { return false }
   }
-  // Waits up to 10 s for these processes to end and returns those still running.
-  const boardsLeft = async pids => {
-    for (const until = Date.now() + 10_000; Date.now() < until && !pids.every(hasEnded);) await new Promise(done => setTimeout(done, 100))
-    return pids.filter(pid => !hasEnded(pid))
+  // Waits up to 10 s for these boards to end and returns the process numbers of those still running.
+  const boardsLeft = async boards => {
+    for (const until = Date.now() + 10_000; Date.now() < until && !boards.every(board => board.isEnded());) await new Promise(done => setTimeout(done, 100))
+    return boards.filter(board => !board.isEnded()).map(board => board.pid)
   }
   const succeededRun = result => {
     assert.equal(result.status, 0, result.stderr)
@@ -416,6 +420,89 @@ describe('setup --remove', { concurrency: 4 }, () => {
     assert.ok(!apply.includes('notes.txt'), apply)
   }))
 
+  test('the kept list after a remove names the lock file doctor moved aside (#2311)', () => removeHome('setup-remove-2311-aside-', async ({ home, run }) => {
+    const aside = 'progress.md.agent-board-lock.doctor-20261201T120000000Z.aside'
+    writeFileSync(join(home, '.agent-board', aside), 'previous lock contents\n')
+    writeFileSync(join(home, '.agent-board', 'other.aside'), 'not the board\'s\n')
+    const preview = succeededRun(await run('--remove'))
+    const apply = succeededRun(await run('--remove', '--apply'))
+    for (const output of [preview, apply]) {
+      assert.ok(output.includes(aside), `${aside}: ${output}`)
+      assert.ok(!output.includes('other.aside'), output)
+    }
+    assert.ok(existsSync(join(home, '.agent-board', aside)), 'remove keeps the file it names')
+  }))
+
+  // #2311: the terminal path ends with the same sentence as --apply: the direct node command stops working. The Linux terminal
+  // run of 0.26.0 lacked it because only the --apply path said it.
+  test('a remove in a terminal ends with the line that the direct node command stops working (#2311)', async () => {
+    const closings = {
+      en: ['Remove now? [y/N]', 'The direct node command stops working; use npx @wenyuchiou/agent-board instead.'],
+      'zh-TW': ['現在移除嗎？[y/N]', '直接執行的 node 指令已無法使用；請改用 npx @wenyuchiou/agent-board。'],
+      'zh-CN': ['现在移除吗？[y/N]', '直接运行的 node 命令已无法使用；请改用 npx @wenyuchiou/agent-board。'],
+    }
+    for (const [lang, [question, sentence]] of Object.entries(closings)) {
+      await removeHome(`setup-remove-2311-${lang}-`, async ({ home }) => {
+        const result = await answered(installer, ['--home', home, '--lang', lang, '--remove'], { cwd: home, env: { ...makeEnv(home), ...TTY }, input: 'y\n' })
+        assert.equal(result.status, 0, result.stderr + result.stdout)
+        const [, after] = splitAt(result, question)
+        assert.ok(after.includes(sentence), `${lang}: ${result.stdout}`)
+        assert.ok(after.length <= 2, `${lang}: two lines after the question\n${result.stdout}`)
+        assert.ok(!existsSync(join(home, '.agent-board', 'agent-board.mjs')), 'the board script is gone')
+      })
+    }
+  })
+
+  test('a single remove in a terminal names the lock file doctor moved aside and the direct-command sentence (#2311)', () => removeHome('setup-remove-2311-terminal-aside-', async ({ home }) => {
+    const aside = 'progress.md.agent-board-lock.doctor-20261201T120000000Z.aside'
+    const second = 'progress.md.agent-board-lock.doctor-20261201T120000000Z-2.aside'
+    const manual = 'progress.md.agent-board-lock.doctor-manual.aside'
+    for (const name of [aside, second, manual]) writeFileSync(join(home, '.agent-board', name), 'previous lock contents\n')
+    const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env: { ...makeEnv(home), ...TTY }, input: 'y\n' })
+    assert.equal(result.status, 0, result.stderr + result.stdout)
+    const [, after] = splitAt(result)
+    const text = after.join(' ')
+    assert.ok(text.includes('The direct node command stops working'), result.stdout)
+    assert.ok(text.includes(aside) && text.includes(second), result.stdout)
+    // Both facts fit the two lines the life cycle allows after the question (#2359): the aside files are said in the removal line.
+    assert.ok(after.length <= 2, `two lines after the question\n${result.stdout}`)
+    assert.ok(!result.stdout.includes('doctor-manual'), 'a hand-named .aside is not named')
+    for (const name of [aside, second, manual]) assert.ok(existsSync(join(home, '.agent-board', name)), `${name} stays`)
+  }))
+
+  test('a remove in a terminal names the doctor lock files of the board it removes, not those CLAUDE_PROGRESS_FILE names (#2311)', () => removeHome('setup-remove-2311-aside-other-', async ({ home }) => {
+    const own = 'progress.md.agent-board-lock.doctor-20261201T120000000Z.aside'
+    const others = 'progress.md.agent-board-lock.doctor-20261202T120000000Z.aside'
+    const other = join(home, 'other', 'progress.md')
+    mkdirSync(dirname(other), { recursive: true })
+    writeFileSync(other, '## Other\n')
+    writeFileSync(join(home, '.agent-board', own), 'previous lock contents\n')
+    writeFileSync(join(dirname(other), others), 'previous lock contents\n')
+    const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env: { ...makeEnv(home), ...TTY, CLAUDE_PROGRESS_FILE: other }, input: 'y\n' })
+    assert.equal(result.status, 0, result.stderr + result.stdout)
+    const text = splitAt(result)[1].join(' ')
+    assert.ok(text.includes(own), result.stdout)
+    assert.ok(!text.includes(others), `the other board's lock file is not named\n${result.stdout}`)
+  }))
+
+  // A data folder setup made, named like the script: removing the empty folder is not removing the board script (#2311).
+  test('a terminal remove whose board script was already gone says nothing about the direct command when its data folder shares the script\'s name (#2311)', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'setup-remove-2311-folder-name-'))
+    try {
+      const data = join(home, 'boards', 'agent-board.mjs')
+      const place = ['--home', home, '--lang', 'en', '--data-dir', data, '--progress-file', join(home, 'notes', 'progress.md')]
+      const install = await runNode(installer, [...place, '--agent', 'codex', '--apply'], { cwd: home, env: makeEnv(home) })
+      assert.equal(install.status, 0, install.stderr)
+      rmSync(join(data, 'agent-board.mjs'))
+      const result = await answered(installer, [...place, '--remove'], { cwd: home, env: { ...makeEnv(home), ...TTY }, input: 'y\n' })
+      assert.equal(result.status, 0, result.stderr + result.stdout)
+      assert.ok(!existsSync(data), `the empty data folder goes\n${result.stdout}`)
+      assert.ok(!result.stdout.includes('The direct node command stops working'), result.stdout)
+    } finally {
+      rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
+    }
+  })
+
   test('with a progress file of another name, the kept list still names progress-inbox, the page state and its own run cursor', async () => {
     const home = mkdtempSync(join(tmpdir(), 'setup-remove-1244-custom-'))
     try {
@@ -443,14 +530,17 @@ describe('setup --remove', { concurrency: 4 }, () => {
     child.stdout.on('data', chunk => { stdout += chunk })
     child.stderr.on('data', chunk => { stderr += chunk })
     child.on('error', error => { clearTimeout(timer); rejectRun(error) })
-    child.on('close', status => { clearTimeout(timer); resolveRun({ status, stdout, stderr }) })
+    // A run with EXIT_LOG set (editAtQuestion) also brings back every Node process of it that failed, since setup's own stderr
+    // only says to run again with --json (#2329).
+    child.on('close', status => { clearTimeout(timer); resolveRun({ status, stdout, stderr, exits: env.EXIT_LOG && existsSync(env.EXIT_LOG) ? readFileSync(env.EXIT_LOG, 'utf8') : '' }) })
     if (input === null) child.stdin.end()
     else child.stdin.end(input)
   })
   const nonEmpty = text => text.split(/\r?\n/).filter(line => line.trim() !== '')
-  const splitAt = (stdout, question = 'Remove now? [y/N]') => {
+  // Takes the whole run, so a remove that ends before its question shows why: its stderr goes in the message (#2329).
+  const splitAt = ({ stdout, stderr, exits = '' }, question = 'Remove now? [y/N]') => {
     const at = stdout.indexOf(question)
-    assert.ok(at >= 0, stdout)
+    assert.ok(at >= 0, `no question in stdout:\n${stdout}\nstderr:\n${stderr}${exits ? `\nfailed processes:\n${exits}` : ''}`)
     return [nonEmpty(stdout.slice(0, at + question.length)), nonEmpty(stdout.slice(at + question.length))]
   }
   const setupFiles = home => ['agent-board.mjs', 'agent-board-hook.mjs', 'install-codex.json', 'install-cursor.json'].map(name => join(home, '.agent-board', name))
@@ -468,23 +558,66 @@ describe('setup --remove', { concurrency: 4 }, () => {
     const walk = folder => { try { return readdirSync(folder, { withFileTypes: true }).flatMap(entry => entry.isDirectory() ? walk(join(folder, entry.name)) : [join(folder, entry.name)]) } catch { return [] } }
     return () => Object.fromEntries(['.agent-board', '.codex', '.cursor', '.agents'].flatMap(name => walk(join(home, name))).sort().map(file => [file, readFileSync(file, 'utf8')]))
   }
+  // Windows reads a process as ended by signal 0 once its exit code is set, a few milliseconds before it closes the
+  // process's handles, its current folder among them; the board runs in its data folder, so a home removed in that gap
+  // fails with EBUSY (#2387). There a waiter that holds the board's process handle tells the end instead: it ends only once
+  // Windows signals the process, after its handles are closed. It starts outside the home before the board does and takes
+  // the board's number when it is known, so PowerShell's slow start overlaps the board's. Elsewhere signal 0 is enough.
+  const endWaiter = () => {
+    if (process.platform !== 'win32') return { watch: async pid => () => hasEnded(pid), drop: () => {} }
+    const powershell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    const command = "$ErrorActionPreference = 'Stop'; $id = [Console]::In.ReadLine(); if (-not $id) { exit 2 }; $board = Get-Process -Id ([int]$id); $null = $board.Handle; [Console]::Out.WriteLine('watching'); $board.WaitForExit()"
+    const waiter = spawn(powershell, ['-NoProfile', '-NonInteractive', '-Command', command], { cwd: tmpdir(), stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true })
+    waiter.stdin.on('error', () => {})
+    let isWatching = false, isEnded = false
+    const watching = new Promise(done => {
+      let out = ''
+      waiter.stdout.on('data', chunk => { out += chunk; if (!isWatching && out.includes('watching')) { isWatching = true; done(true) } })
+      // 'close' comes after the waiter's last output, so an end after 'watching' is the board's process signalled.
+      waiter.once('close', code => { isEnded = isWatching && code === 0; done(false) })
+      waiter.once('error', () => done(false))
+    })
+    const drop = () => { try { waiter.kill() } catch {} }
+    return {
+      // The board's end check, or null when nothing watches its process within 30 s.
+      watch: async pid => {
+        waiter.stdin.end(`${pid}\n`)
+        let timer
+        const isWatched = await Promise.race([watching, new Promise(done => { timer = setTimeout(() => done(false), 30_000) })])
+        clearTimeout(timer)
+        return isWatched ? () => isEnded : null
+      },
+      drop,
+    }
+  }
   // A board served for a data folder (the home's own unless named), and whether its address still answers. Its process is
   // kept for the home's removal, which waits for it to end (#2280).
   const serveBoard = async (home, env, script = join(home, '.agent-board', 'agent-board.mjs'), progress = join(home, '.agent-board', 'progress.md')) => {
-    const started = await runNode(script, ['--home', home, '--serve', '--no-open'], { cwd: home, env })
-    const address = started.stdout.match(/http:\/\/127\.0\.0\.1:\d+\/\S*/)?.[0]
-    assert.ok(address, `${started.stdout}${started.stderr}`)
-    let pid
-    try { pid = JSON.parse(readFileSync(recordOf(home, progress), 'utf8')).pid } catch {}
-    if (!Number.isInteger(pid) || pid <= 0) {
-      // The board runs but cannot be waited for. `stop` is tried, though it reads the same record and may not reach the
-      // board (the printed address is a one-use link that carries no close token), so the home is kept and the test fails.
+    const waiter = endWaiter()
+    let isKept = false
+    // The board runs but cannot be waited for. `stop` is tried, though it reads the same record and may not reach the
+    // board (the printed address is a one-use link that carries no close token), so the home is kept and the test fails.
+    const keepHome = async reason => {
       unconfirmedHomes.add(home)
       await runNode(script, ['--home', home, 'stop'], { cwd: home, env }).catch(() => {})
-      assert.fail(`the board's address record names no process: ${pid}; it may still run, and ${home} is kept`)
+      assert.fail(`${reason}; it may still run, and ${home} is kept`)
     }
-    startedBoards.set(home, [...startedBoards.get(home) ?? [], pid])
-    return address
+    try {
+      const started = await runNode(script, ['--home', home, '--serve', '--no-open'], { cwd: home, env })
+      const address = started.stdout.match(/http:\/\/127\.0\.0\.1:\d+\/\S*/)?.[0]
+      assert.ok(address, `${started.stdout}${started.stderr}`)
+      let pid
+      try { pid = JSON.parse(readFileSync(recordOf(home, progress), 'utf8')).pid } catch {}
+      if (!Number.isInteger(pid) || pid <= 0) await keepHome(`the board's address record names no process: ${pid}`)
+      const isEnded = await waiter.watch(pid)
+      if (isEnded === null) await keepHome(`nothing could watch the board's process ${pid} to its end`)
+      startedBoards.set(home, [...startedBoards.get(home) ?? [], { pid, isEnded, drop: waiter.drop }])
+      isKept = true
+      return address
+    } finally {
+      // A waiter for no board, or for one the home's removal will not wait for, goes now: it would keep this file running.
+      if (!isKept) waiter.drop()
+    }
   }
   // Any answer from the board's port counts: the printed address is a one-use link, so a second visit is refused but answered.
   const answers = async address => { try { await fetch(new URL('/', address), { signal: AbortSignal.timeout(3000) }); return true } catch { return false } }
@@ -497,7 +630,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
     for (const input of ['n\n', '\n', null]) {
       const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env, input })
       assert.equal(result.status, 0, result.stderr + result.stdout)
-      const [preview, after] = splitAt(result.stdout)
+      const [preview, after] = splitAt(result)
       assert.ok(preview.length <= 5, `${preview.length} lines\n${result.stdout}`)
       assert.equal(result.stdout.split('[y/N]').length - 1, 1, result.stdout)
       assert.match(preview.join('\n'), /Codex, Cursor/, result.stdout)
@@ -516,7 +649,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
     const before = read()
     const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env, input: 'y\n' })
     assert.equal(result.status, 0, result.stderr + result.stdout)
-    const [, after] = splitAt(result.stdout)
+    const [, after] = splitAt(result)
     assert.ok(after.length <= 2, `${after.length} lines\n${result.stdout}`)
     assert.equal(result.stdout.split('[y/N]').length - 1, 1, result.stdout)
     assert.match(after.join('\n'), /Removed from: Codex, Cursor\./, result.stdout)
@@ -528,7 +661,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
     const env = { ...makeEnv(home), ...TTY }
     const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove', '--verbose'], { cwd: home, env, input: 'n\n' })
     assert.equal(result.status, 0, result.stderr + result.stdout)
-    const [preview] = splitAt(result.stdout)
+    const [preview] = splitAt(result)
     assert.ok(preview.some(line => line.trim() === join('~', '.codex', 'hooks.json')), result.stdout)
     assert.equal(result.stdout.split('[y/N]').length - 1, 1, result.stdout)
   }))
@@ -556,7 +689,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
       assert.equal(await answers(address), true, 'the board answers before the remove')
       const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env, input: 'y\n' })
       assert.equal(result.status, 0, result.stderr + result.stdout)
-      const [, after] = splitAt(result.stdout)
+      const [, after] = splitAt(result)
       assert.ok(after.length <= 2, result.stdout)
       assert.equal(await answers(address), false, `no page is left on the board's address\n${result.stdout}`)
       assert.equal(existsSync(marker), false, `no board script ran: ${existsSync(marker) ? readFileSync(marker, 'utf8') : ''}`)
@@ -611,7 +744,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
   const stoppedNothing = (home, result, read, before) => {
     for (const host of ['.codex', '.cursor']) assert.ok(Object.keys(before).includes(join(home, host, 'hooks.json')), `${host} hooks are among the files checked`)
     assert.equal(result.status, 1, result.stderr + result.stdout)
-    const [, after] = splitAt(result.stdout)
+    const [, after] = splitAt(result)
     assert.equal(after.length, 1, result.stdout)
     assert.match(after[0], /^The board could not be stopped, so nothing was removed\. Stop it with npx @wenyuchiou\/agent-board stop, then run remove again\.$/, result.stdout)
     for (const file of setupFiles(home)) assert.ok(existsSync(file), file)
@@ -644,7 +777,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
     writeFileSync(recordOf(home), JSON.stringify({ pid: ended.pid, port: 9, url: 'http://127.0.0.1:9/?t=gone', path: join(home, '.agent-board', 'progress.md'), built: '' }))
     const result = await removeYes(home)
     assert.equal(result.status, 0, result.stderr + result.stdout)
-    assert.match(splitAt(result.stdout)[1].join('\n'), /^Removed from: Codex, Cursor\./m, result.stdout)
+    assert.match(splitAt(result)[1].join('\n'), /^Removed from: Codex, Cursor\./m, result.stdout)
     for (const file of setupFiles(home)) assert.ok(!existsSync(file), file)
   }))
 
@@ -654,7 +787,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
       const result = await removeYes(home)
       assert.equal(result.status, 0, result.stderr + result.stdout)
       assert.deepEqual(board.requests(), ['POST /api/close'])
-      assert.match(splitAt(result.stdout)[1].join('\n'), /^Removed from: Codex, Cursor\./m, result.stdout)
+      assert.match(splitAt(result)[1].join('\n'), /^Removed from: Codex, Cursor\./m, result.stdout)
       for (const file of setupFiles(home)) assert.ok(!existsSync(file), file)
     } finally { board.stop() }
   }))
@@ -665,7 +798,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
       const result = await removeYes(home)
       assert.equal(result.status, 0, result.stderr + result.stdout)
       assert.deepEqual(board.requests(), ['POST /api/close'])
-      assert.match(splitAt(result.stdout)[1].join('\n'), /^Removed from: Codex, Cursor\./m, result.stdout)
+      assert.match(splitAt(result)[1].join('\n'), /^Removed from: Codex, Cursor\./m, result.stdout)
       for (const file of setupFiles(home)) assert.ok(!existsSync(file), file)
     } finally { board.stop() }
   }))
@@ -716,7 +849,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
     try {
       const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove', '--agent', 'codex'], { cwd: home, env, input: 'y\n' })
       assert.equal(result.status, 0, result.stderr + result.stdout)
-      const [, after] = splitAt(result.stdout)
+      const [, after] = splitAt(result)
       assert.ok(after.length <= 2, result.stdout)
       assert.equal(await answers(address), true, `the board Cursor still uses keeps running\n${result.stdout}`)
       assert.ok(!existsSync(join(home, '.agent-board', 'install-codex.json')))
@@ -725,17 +858,21 @@ describe('setup --remove', { concurrency: 4 }, () => {
   }))
 
   // A hook the person edits while remove waits at its question: a preload changes its timeout at the first read of the typed answer.
+  // It also logs every Node process of the run that fails, for a run that ends before its question (#2329).
   const editAtQuestion = (home, file) => {
     const preload = join(home, 'edit-at-question.cjs')
     writeFileSync(preload, [
       "const fs = require('node:fs'); const { syncBuiltinESMExports } = require('node:module')",
+      "const log = process.env.EXIT_LOG; const name = process.argv.slice(1).map(arg => require('node:path').basename(arg)).join(' ').slice(0, 200)",
+      "const say = line => { try { fs.appendFileSync(log, String(line).split(require('node:os').tmpdir()).join('<tmp>') + '\\n') } catch {} }",
+      "process.on('uncaughtExceptionMonitor', error => say(`${name} threw ${error?.stack ?? error}`)); process.on('exit', code => { if (code) say(`${name} exit ${code}`) })",
       "const a = process.argv; if ((a[1] || '').endsWith('setup-agent.mjs') && !a.includes('--apply')) {",
       "  const read = fs.readSync; let isDone = false",
       "  fs.readSync = (fd, ...rest) => { if (fd === 0 && !isDone) { isDone = true; const file = process.env.EDIT_AT_QUESTION; fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('\"timeout\": 3', '\"timeout\": 4')) } return read(fd, ...rest) }",
       "  syncBuiltinESMExports()",
       "}",
     ].join('\n'))
-    return { ...makeEnv(home), ...TTY, EDIT_AT_QUESTION: file, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
+    return { ...makeEnv(home), ...TTY, EDIT_AT_QUESTION: file, EXIT_LOG: join(home, 'failed-processes.log'), NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
   }
 
   test('terminal remove leaves the board running when an agent gains an edited file during the question and its board script stays', () => removeHome('setup-remove-2146-gain-', async ({ home }) => {
@@ -743,7 +880,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
     const address = await serveBoard(home, makeEnv(home))
     try {
       const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env: editAtQuestion(home, hooks), input: 'y\n' })
-      const [, after] = splitAt(result.stdout)
+      const [, after] = splitAt(result)
       assert.match(after.join('\n'), /Removed from: Cursor\./, result.stdout)
       assert.match(after.join('\n'), /^Codex: skipped/m, result.stdout)
       assert.ok(existsSync(join(home, '.agent-board', 'agent-board.mjs')), `the board script stays for Codex\n${result.stdout}`)
@@ -755,7 +892,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
     const hooks = join(home, '.cursor', 'hooks.json')
     const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove', '--agent', 'cursor'], { cwd: home, env: editAtQuestion(home, hooks), input: 'y\n' })
     assert.equal(result.status, 1, result.stderr + result.stdout)
-    const [, after] = splitAt(result.stdout)
+    const [, after] = splitAt(result)
     assert.match(after.join('\n'), /^Cursor: skipped/m, result.stdout)
     assert.match(after.join('\n'), /hooks\.json/, result.stdout)
     assert.match(after.join('\n'), /^Retry .*--agent cursor .*--apply$/m, result.stdout)
@@ -775,7 +912,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
     const env = { ...makeEnv(home), ...TTY, INSTALL_HOME: home, NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
     const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env, input: 'y\n' })
     assert.equal(result.status, 0, result.stderr + result.stdout)
-    const [preview, after] = splitAt(result.stdout)
+    const [preview, after] = splitAt(result)
     assert.match(preview.join('\n'), /from: Codex\.$/m, result.stdout)
     assert.match(after.join('\n'), /^Removed from: Codex\./m, result.stdout)
     assert.ok(existsSync(join(home, '.agent-board', 'install-cursor.json')) && existsSync(join(home, '.agent-board', 'agent-board.mjs')), `Cursor's new setup stays\n${result.stdout}`)
@@ -796,7 +933,7 @@ describe('setup --remove', { concurrency: 4 }, () => {
     assert.ok(!existsSync(join(home, '.agent-board', 'install-cursor.json')))
     const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove', '--agent', 'codex,cursor'], { cwd: home, env, input: 'y\n' })
     assert.equal(result.status, 0, result.stderr + result.stdout)
-    const [preview, after] = splitAt(result.stdout)
+    const [preview, after] = splitAt(result)
     assert.match(preview.join('\n'), /from: Codex\.$/m, result.stdout)
     assert.match(after.join('\n'), /^Removed from: Codex\./m, result.stdout)
     assert.ok(existsSync(join(home, '.agent-board', 'install-cursor.json')) && existsSync(join(home, '.agent-board', 'agent-board.mjs')), `Cursor's new setup stays\n${result.stdout}`)
@@ -845,13 +982,33 @@ describe('setup --remove', { concurrency: 4 }, () => {
     }
   }))
 
+  // #2387: the board runs in its data folder. Windows reads a process as ended once its exit code is set, a few
+  // milliseconds before it closes the process's handles, its current folder among them, and a home removed in that gap
+  // fails with EBUSY. Asked as often as the event loop turns, the cleanup's end check must not count the board as ended
+  // while it still holds the folder.
+  test('a served board counts as ended for the cleanup only once it has let go of its data folder (#2387)', { skip: process.platform !== 'win32' && 'only Windows keeps a folder a process runs in from being removed' }, () => removeHome('setup-remove-2387-ended-', async ({ home }) => {
+    const address = await serveBoard(home, makeEnv(home))
+    const board = startedBoards.get(home).at(-1)
+    const token = new URL(JSON.parse(readFileSync(recordOf(home), 'utf8')).url).searchParams.get('t')
+    const closed = await fetch(new URL('/api/close', address), { method: 'POST', headers: { 'x-board-token': token, 'content-type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(3000) })
+    assert.equal(closed.status, 200, 'the board agrees to close')
+    for (const until = Date.now() + 10_000; Date.now() < until && !board.isEnded();) await new Promise(done => setImmediate(done))
+    assert.ok(board.isEnded(), 'the board ended within 10 s of its close')
+    // Moving the folder needs what removing it needs: no process may hold it open as its current folder.
+    const folder = join(home, '.agent-board')
+    let held = null
+    try { renameSync(folder, `${folder}-moved`) } catch (error) { held = error.code }
+    if (held === null) renameSync(`${folder}-moved`, folder)
+    assert.equal(held, null, 'the data folder is free when the board counts as ended')
+  }))
+
   test('zh-TW and zh-CN terminal remove keep the English line counts', () => removeHome('setup-remove-2146-lang-', async ({ home }) => {
     const env = { ...makeEnv(home), ...TTY }
     const counts = {}
     for (const [lang, question] of [['en', 'Remove now? [y/N]'], ['zh-TW', '現在移除嗎？[y/N]'], ['zh-CN', '现在移除吗？[y/N]']]) {
       const result = await answered(installer, ['--home', home, '--lang', lang, '--remove'], { cwd: home, env, input: 'n\n' })
       assert.equal(result.status, 0, result.stderr + result.stdout)
-      counts[lang] = splitAt(result.stdout, question)[0].length
+      counts[lang] = splitAt(result, question)[0].length
     }
     assert.deepEqual([counts['zh-TW'], counts['zh-CN']], [counts.en, counts.en], JSON.stringify(counts))
   }))

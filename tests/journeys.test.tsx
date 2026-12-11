@@ -63,7 +63,7 @@ describe('L1 first run', () => {
       await clock.advance(2000)
       const text = visiblePaneText(await ui.drawn())
       expect(text).toContain('Publish gateway routes, OK?')
-      expect(text).toContain('● 1')
+      expect(text).toContain('⚠ 1')
       expect(clock.now() - started).toBeLessThanOrEqual(PANE_MS)
       await noPaneMachineIds(text, world)
     } finally { await ui.unmount() }
@@ -136,7 +136,7 @@ describe('L2 a busy board', () => {
     // sessions may be closed and their questions belong in Earlier (#2269 rule 2).
     expect(world.files.get(ARCHIVE)?.match(/^## /gm)?.length).toBe(board.archivable)
     expect(board.waitingNow).toBe(23)
-    expect(statuses).toContain(`● ${EN.statusWaiting(16)}`)
+    expect(statuses).toContain(`⚠ ${EN.statusWaiting(16)}`)
     expect(within(longest, BUDGET_MS, at)).toBe('within')
   })
 
@@ -186,7 +186,7 @@ describe('L2 a working day', () => {
 
     const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
     const before = world.files.get(FILE) ?? ''
-    expect(await ui.find({ type: 'Text', text: '● 1' })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: '⚠ 1' })).toBeDefined()
     expect(await ui.find({ type: 'Button', key: 'mine::1::Canary' })).toBeDefined()
     noMachineIds(visiblePaneText(await ui.drawn()), world)
     const started = clock.now()
@@ -200,7 +200,7 @@ describe('L2 a working day', () => {
     expect(submitted.at(-1)).toBe('About "Choose rollout": Canary')
     expect(after).not.toBe(before)
     expect(after).toContain('- [ ] Choose rollout — answered, waiting on Claude')
-    expect(await ui.find({ type: 'Text', text: '● 0' })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: '⚠ 0' })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: '✓ Nothing needs you right now' })).toBeDefined()
     await noPaneMachineIds(visiblePaneText(await ui.drawn()), world)
     await ui.unmount()
@@ -229,7 +229,7 @@ describe('L3 across agents and sessions', () => {
     await $.session.start({ cwd: '/work/persona_framework', surface: 'desktop', isInteractive: true })
     const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
 
-    expect(await ui.find({ type: 'Text', text: '● 1' })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: '⚠ 1' })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: '3 or 5 attempts?' })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /Reply in the "Set the retry limit" session/ })).toBeDefined()
 
@@ -258,7 +258,7 @@ describe('L3 across agents and sessions', () => {
     expect(answered).toContain('- [?] Retry limit — 3 or 5 attempts?')
     expect(answered).toContain(`replied=${new Date(at + 1000).toISOString()}`)
     expect(records()?.find(record => record.id === id)?.isUnresolved).toBe(true)
-    expect(await ui.find({ type: 'Text', text: '● 0' })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: '⚠ 0' })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: '✓ Nothing needs you right now' })).toBeDefined()
     await noPaneMachineIds(visiblePaneText(await ui.drawn()), world)
 
@@ -319,7 +319,7 @@ describe('L3 across agents and sessions', () => {
     const ui = await $.ui.mount({ ...PANE, surface: 'desktop', props: PROPS })
     try {
       expect(await ui.find({ type: 'Text', text: 'Cache for 5 minutes, OK?' })).toBeDefined()
-      expect(await ui.find({ type: 'Text', text: '● 1' })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: '⚠ 1' })).toBeDefined()
 
       // Session A handles the question through the same durable identity file a pane press writes.
       const started = clock.now()

@@ -1,6 +1,8 @@
 import type { QuestionRecord } from '../types'
-import { partsKey2, partsKey3, questionWords, sourceSnapshot } from './questions'
+import { askWords, partsKey2, partsKey3, questionWords, recordWords, sourceSnapshot } from './questions'
 import type { WaitingItem } from './view'
+
+export { askWords, recordWords }
 
 // One question asked in several places shows once (#463). Two copies are the same question when
 // they have the same agent, the same project folder and the same words once trimmed and with
@@ -24,18 +26,7 @@ export const folderOf = (project: string): string => {
 // (`source=turns`), where the agent's own report and an inbox capture write the question alone. So a
 // turn block's question reads as its whole line and as its note, and a copy with either words is the
 // same question: the two copies of one turn's question are one card (#1829).
-export const askWords = (text: string, note: string, isNoteAsked = false): string[] => {
-  const whole = questionWords(note === '' ? text : `${text} — ${note}`)
-  const asked = isNoteAsked && note !== '' ? questionWords(note) : whole
-  return asked === whole ? [whole] : [whole, asked]
-}
-
-export const recordWords = (record: QuestionRecord): string[] => {
-  const text = record.source?.text ?? ''
-  const at = text.indexOf(' — ')
-  const isTurns = record.source?.kind === 'block' && sourceSnapshot(record.source.data)?.auto?.source === 'turns'
-  return at < 0 || !isTurns ? [record.words] : [record.words, ...askWords(text.slice(0, at).trim(), text.slice(at + 3).trim(), true).slice(1)]
-}
+// Turned question lines match both the whole text and the note clause (defined in `./questions`).
 
 const copyKey = (agent: string, dir: string | null | undefined, words: string): string | null =>
   dir === null || dir === undefined || dir.trim() === '' ? null : partsKey3(agent === '' ? 'claude' : agent.toLowerCase(), folderOf(dir), words)

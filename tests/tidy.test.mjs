@@ -141,8 +141,9 @@ const startCliServe = async (world, extraEnv = {}) => {
   const port = Number(url.port)
   const token = url.searchParams.get('t')
   const call = (method, target, body) => new Promise((resolveReq, rejectReq) => {
+    const requestPath = method === 'GET' && target === '/api/board' ? '/api/board?shelves=all' : target
     const req = request({
-      host: '127.0.0.1', port, method, path: target, agent: false,
+      host: '127.0.0.1', port, method, path: requestPath, agent: false,
       headers: { host: `127.0.0.1:${port}`, 'x-board-token': token, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
     }, res => {
       let data = ''
@@ -382,6 +383,461 @@ test('a restarted page writes its missing capture at once when the page that hel
   } finally {
     await server?.stop().catch(() => undefined)
     w.cleanup()
+  }
+})
+
+const writeCliFlushWorker = (world, source) => {
+  writeFileSync(world.path, source)
+  const raw = readFileSync(BOARD_CLI, 'utf8')
+  const entryAt = raw.lastIndexOf('\ntry {\n  await run()\n}')
+  const altEntryAt = entryAt !== -1 ? entryAt : raw.lastIndexOf('\r\ntry {\r\n  await run()\r\n}')
+  assert.notEqual(altEntryAt, -1, 'board-cli entry point must be stripped before importing in flush worker')
+  const stripped = raw.slice(0, altEntryAt).replace(/from '(\.\.?\/[^']+)'/g, (_, rel) => {
+    const resolved = join(dirname(BOARD_CLI), rel)
+    const target = existsSync(resolved) ? resolved : `${resolved}.ts`
+    return `from ${JSON.stringify(pathToFileURL(target).href)}`
+  })
+  const worker = join(world.dir, 'flush-worker.ts')
+  writeFileSync(worker, `globalThis.AGENT_BOARD = ${JSON.stringify({ path: world.path, lang: 'en' })}\n${stripped}\nexport { view, path, flushQuestionCaptures, drainQuestionCaptures, pendingQuestionCaptures };\n`)
+  return worker
+}
+
+const runCliFlushScript = (world, worker, lockFile, scriptBody) => {
+  const driver = join(world.dir, 'run-flush-driver.mjs')
+  writeFileSync(driver, `
+import assert from 'node:assert/strict'
+import { spawn, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+const workerUrl = ${JSON.stringify(pathToFileURL(worker).href)}
+const progressPath = ${JSON.stringify(world.path)}
+const workDir = ${JSON.stringify(world.dir)}
+const lockFile = ${JSON.stringify(lockFile)}
+const delay = ms => new Promise(done => setTimeout(done, ms))
+const landed = () => readdirSync(workDir).filter(name => name.includes('-questions-source-') && name.endsWith('.json'))
+const writeLiveLock = () => writeFileSync(lockFile, JSON.stringify({ version: 1, pid: process.pid, started: Date.now(), token: '1'.repeat(32) }))
+const holdRetryTimers = () => {
+  const realSetTimeout = globalThis.setTimeout
+  const realClearTimeout = globalThis.clearTimeout
+  const held = []
+  globalThis.setTimeout = (fn, ms = 0, ...args) => {
+    if (Number(ms) >= 50) {
+      const token = {
+        cleared: false,
+        unref() { return token },
+        fire() { if (!token.cleared) fn(...args) },
+      }
+      held.push(token)
+      return token
+    }
+    return realSetTimeout(fn, ms, ...args)
+  }
+  globalThis.clearTimeout = handle => {
+    if (handle && typeof handle === 'object' && 'cleared' in handle) {
+      handle.cleared = true
+      return
+    }
+    return realClearTimeout(handle)
+  }
+  return {
+    held,
+    restore() {
+      globalThis.setTimeout = realSetTimeout
+      globalThis.clearTimeout = realClearTimeout
+    },
+    releaseAll() {
+      for (const token of held.splice(0)) token.fire()
+    },
+  }
+}
+const countCaptureBusyLines = fn => {
+  let count = 0
+  const real = process.stderr.write.bind(process.stderr)
+  process.stderr.write = (chunk, ...rest) => {
+    if (String(chunk).includes('could not write queued question capture')) count += 1
+    return real(chunk, ...rest)
+  }
+  try { fn() } finally { process.stderr.write = real }
+  return count
+}
+
+process.argv = [process.execPath, driverUrlPlaceholder(), '--keys', 'q']
+function driverUrlPlaceholder() { return ${JSON.stringify(driver)} }
+const runtime = await import(workerUrl)
+${scriptBody}
+`)
+  const result = spawnSync(process.execPath, ['--experimental-transform-types', '--import', pathToFileURL(world.loader).href, driver], {
+    env: world.env,
+    encoding: 'utf8',
+    timeout: 25_000,
+  })
+  assert.equal(result.status, 0, `flush worker failed (status=${result.status}, error=${result.error?.message}):\nSTDOUT:\n${result.stdout}\nSTDERR:\n${result.stderr}`)
+}
+
+// #2257: a live writer holding the question-file lock must not make background capture flush ticks block /api/board for 10 s.
+test('a busy question lock does not stall the page during a capture flush and captures land once the lock clears (#2257)', async () => {
+  const { questionFilesLockPath } = await import('../scripts/question-prune.ts')
+  const w = makeTempWorld('ab-capture-busy-lock-')
+  let server
+  const lock = questionFilesLockPath(w.path)
+  try {
+    const asks = Array.from({ length: 6 }, (_, i) => `- [?] Busy lock ask ${i + 1}, OK?`).join('\n')
+    const board = '## Synthetic project\n' + block('busy0001', 'codex', 'waiting', isoAgo(HOUR), `### Busy task\n${asks}`)
+    writeFileSync(w.path, board)
+    const ledger = observeQuestions(emptyQuestions(), parseProgress(board), null, [], Date.now() - 60_000, true, 'seed').ledger
+    assert.equal(ledger.records.length, 6)
+    writeFileSync(questionsPath(w.path), questionsJson(ledger))
+    const expected = ledger.records.map(record => {
+      const text = captureJson(record, 'unresolved')
+      return { file: capturePath(w.path, sha256(text)), text }
+    })
+    server = await startCliServe(w)
+    writeFileSync(lock, JSON.stringify({ version: 1, pid: process.pid, started: Date.now(), token: '1'.repeat(32) }))
+
+    const first = await server.call('GET', '/api/board')
+    assert.equal(first.status, 200, first.body)
+    assert.equal(expected.every((_, i) => first.body.includes(`Busy lock ask ${i + 1}`)), true)
+
+    await new Promise(done => setTimeout(done, 50))
+    const started = performance.now()
+    const second = await server.call('GET', '/api/board')
+    const elapsedMs = performance.now() - started
+    assert.equal(second.status, 200, second.body)
+    assert.ok(elapsedMs < 500, `expected /api/board within 500 ms while lock held, took ${elapsedMs.toFixed(1)} ms`)
+    assert.equal(listCaptures(w.dir, w.path).length, 0, 'no capture writes while lock is held')
+
+    // Release the lock without sending another request: the retry timer must drain all captures automatically.
+    try { rmSync(lock, { force: true }) } catch {}
+    const deadline = Date.now() + 5_000
+    while (Date.now() < deadline && listCaptures(w.dir, w.path).length < 6) await new Promise(done => setTimeout(done, 25))
+    assert.equal(listCaptures(w.dir, w.path).length, 6, 'all 6 queued captures must land once lock clears')
+    for (const item of expected) {
+      assert.equal(existsSync(item.file) ? readFileSync(item.file, 'utf8') : null, item.text)
+    }
+  } finally {
+    try { rmSync(lock, { force: true }) } catch {}
+    await server?.stop().catch(() => undefined)
+    w.cleanup()
+  }
+})
+
+test('a background capture flush backs off on a busy question lock without spinning on views or mid-tick contention (#2257)', async () => {
+  const { questionFilesLockPath } = await import('../scripts/question-prune.ts')
+  const source6 = `# Progress\n\n## Synthetic\n${block('backoff1', 'codex', 'waiting', isoAgo(HOUR), `### Six questions\n${Array.from({ length: 6 }, (_, i) => `- [?] Backoff ask ${i + 1}, OK?`).join('\n')}`)}`
+  const w1 = makeTempWorld('ab-capture-backoff-')
+  try {
+    const worker1 = writeCliFlushWorker(w1, source6)
+    runCliFlushScript(w1, worker1, questionFilesLockPath(w1.path), `
+      writeLiveLock()
+      let stderrCount = 0
+      const realWrite = process.stderr.write.bind(process.stderr)
+      process.stderr.write = (chunk, ...rest) => {
+        if (String(chunk).includes('could not write queued question capture')) stderrCount += 1
+        return realWrite(chunk, ...rest)
+      }
+      const timers = holdRetryTimers()
+      try {
+        const started = performance.now()
+        const firstView = runtime.view()
+        while (stderrCount < 1 && performance.now() - started < 500) {
+          await new Promise(done => setImmediate(done))
+        }
+        const elapsedMs = performance.now() - started
+        assert.ok(elapsedMs < 500, 'background flush took ' + elapsedMs + ' ms')
+        assert.equal(runtime.pendingQuestionCaptures.size, 6)
+        assert.equal(landed().length, 0)
+        assert.equal(stderrCount, 1, 'only one LOCK_BUSY failure per busy period before backoff, got ' + stderrCount)
+        assert.equal(timers.held.length, 1, 'retry timer must be armed while lock is busy')
+        assert.equal(JSON.stringify(firstView).includes('Backoff ask 1'), true)
+
+        // Calling view() while the retry timer is armed must not call setImmediate or attempt another flush.
+        let scheduledDuringView = 0
+        const realSetImmediate = globalThis.setImmediate
+        globalThis.setImmediate = (...args) => {
+          scheduledDuringView += 1
+          return realSetImmediate(...args)
+        }
+        let secondView
+        let flushReadsAfterView = 0
+        const firstQueued = [...runtime.pendingQuestionCaptures.values()][0]
+        const realFirstDisposition = firstQueued.disposition
+        try {
+          secondView = runtime.view()
+          Object.defineProperty(firstQueued, 'disposition', {
+            configurable: true,
+            get() {
+              flushReadsAfterView += 1
+              return realFirstDisposition
+            },
+          })
+          await new Promise(done => realSetImmediate(done))
+          await new Promise(done => realSetImmediate(done))
+        } finally {
+          globalThis.setImmediate = realSetImmediate
+          delete firstQueued.disposition
+          firstQueued.disposition = realFirstDisposition
+        }
+        assert.equal(scheduledDuringView, 0, 'repeated view while retry timer is armed must not call setImmediate')
+        assert.equal(flushReadsAfterView, 0, 'repeated view while retry timer is armed must not run any capture flush attempt')
+        assert.equal(JSON.stringify(secondView).includes('Backoff ask 6'), true)
+        assert.equal(runtime.pendingQuestionCaptures.size, 6)
+        assert.equal(stderrCount, 1, 'repeated view while backed off must not spin flush attempts, got ' + stderrCount)
+      } finally {
+        timers.restore()
+        process.stderr.write = realWrite
+        try { unlinkSync(lockFile) } catch {}
+      }
+      timers.releaseAll()
+      const deadline = Date.now() + 5_000
+      while (Date.now() < deadline && (runtime.pendingQuestionCaptures.size > 0 || landed().length < 6)) await delay(25)
+      assert.equal(runtime.pendingQuestionCaptures.size, 0, 'retry timer must drain all queued captures after lock release')
+      assert.equal(landed().length, 6)
+    `)
+  } finally {
+    w1.cleanup()
+  }
+
+  const source5 = `# Progress\n\n## Synthetic\n${block('backoff2', 'codex', 'waiting', isoAgo(HOUR), `### Five questions\n${Array.from({ length: 5 }, (_, i) => `- [?] Mid-tick ask ${i + 1}, OK?`).join('\n')}`)}`
+  const w2 = makeTempWorld('ab-capture-midtick-')
+  try {
+    const worker2 = writeCliFlushWorker(w2, source5)
+    runCliFlushScript(w2, worker2, questionFilesLockPath(w2.path), `
+      // Enqueue synchronously without yielding so neither setImmediate nor a retry timer has run yet.
+      runtime.view()
+      const entries = [...runtime.pendingQuestionCaptures.entries()]
+      assert.equal(entries.length, 5)
+      const [, secondCapture] = entries[1]
+      const realDisposition = secondCapture.disposition
+      let lockedMidTick = false
+      Object.defineProperty(secondCapture, 'disposition', {
+        configurable: true,
+        get() {
+          if (!lockedMidTick) {
+            lockedMidTick = true
+            writeLiveLock()
+          }
+          return realDisposition
+        },
+      })
+      const laterSpies = entries.slice(2).map(([, cap]) => ({ cap, real: cap.disposition }))
+      let reachedAfterBusy = 0
+      for (const entry of laterSpies) {
+        Object.defineProperty(entry.cap, 'disposition', {
+          configurable: true,
+          get() {
+            reachedAfterBusy += 1
+            return entry.real
+          },
+        })
+      }
+      const timers = holdRetryTimers()
+      let stderrCount = 0
+      const started = performance.now()
+      try {
+        try {
+          stderrCount = countCaptureBusyLines(() => runtime.flushQuestionCaptures(5))
+        } finally {
+          delete secondCapture.disposition
+          secondCapture.disposition = realDisposition
+          for (const entry of laterSpies) {
+            delete entry.cap.disposition
+            entry.cap.disposition = entry.real
+          }
+        }
+        const elapsedMs = performance.now() - started
+        assert.ok(elapsedMs < 500, 'mid-tick flush contention waited ' + elapsedMs + ' ms')
+        assert.equal(landed().length, 1, 'only item 1 should land before LOCK_BUSY breaks loop')
+        assert.equal(runtime.pendingQuestionCaptures.size, 4, 'items 2-5 remain queued')
+        assert.equal(reachedAfterBusy, 0, 'items 3-5 must not be reached after item 2 hits LOCK_BUSY')
+        assert.equal(stderrCount, 1, 'only one busy error before stopping tick')
+        assert.equal(timers.held.length, 1, 'mid-tick LOCK_BUSY must arm one retry timer')
+
+        // Verify the setImmediate already queued by runtime.view() skips flushing while retry timer is armed.
+        let staleImmediateReads = 0
+        Object.defineProperty(secondCapture, 'disposition', {
+          configurable: true,
+          get() {
+            staleImmediateReads += 1
+            return realDisposition
+          },
+        })
+        try {
+          await new Promise(done => setImmediate(done))
+          await new Promise(done => setImmediate(done))
+        } finally {
+          delete secondCapture.disposition
+          secondCapture.disposition = realDisposition
+        }
+        assert.equal(staleImmediateReads, 0, 'already-queued setImmediate callback must skip flushing while retry timer is armed')
+      } finally {
+        timers.restore()
+        try { unlinkSync(lockFile) } catch {}
+      }
+      timers.releaseAll()
+      const deadline = Date.now() + 5_000
+      while (Date.now() < deadline && (runtime.pendingQuestionCaptures.size > 0 || landed().length < 5)) await delay(25)
+      assert.equal(runtime.pendingQuestionCaptures.size, 0, 'retry timer must finish draining items 2-5')
+      assert.equal(landed().length, 5)
+    `)
+  } finally {
+    w2.cleanup()
+  }
+
+  // Row 1: lock free, 6 queued -> 5 land in first tick, setImmediate drains 6th.
+  const w3 = makeTempWorld('ab-capture-free-')
+  try {
+    const worker3 = writeCliFlushWorker(w3, source6)
+    runCliFlushScript(w3, worker3, questionFilesLockPath(w3.path), `
+      runtime.view()
+      runtime.flushQuestionCaptures(5)
+      assert.equal(landed().length, 5, 'free lock lands budget (5) in same tick')
+      assert.equal(runtime.pendingQuestionCaptures.size, 1, '6th remains queued for next setImmediate tick')
+      const deadline = Date.now() + 5_000
+      while (Date.now() < deadline && (runtime.pendingQuestionCaptures.size > 0 || landed().length < 6)) await delay(25)
+      assert.equal(runtime.pendingQuestionCaptures.size, 0)
+      assert.equal(landed().length, 6)
+    `)
+  } finally {
+    w3.cleanup()
+  }
+
+  // Row 2: exited-pid lock reclaimed immediately under waitMs: 0.
+  const w4 = makeTempWorld('ab-capture-dead-')
+  try {
+    const worker4 = writeCliFlushWorker(w4, source5)
+    runCliFlushScript(w4, worker4, questionFilesLockPath(w4.path), `
+      const exited = spawnSync(process.execPath, ['-e', ''])
+      assert.equal(exited.status, 0)
+      writeFileSync(lockFile, JSON.stringify({ version: 1, pid: exited.pid, started: Date.now(), token: '0'.repeat(32) }))
+      runtime.view()
+      const failures = countCaptureBusyLines(() => runtime.flushQuestionCaptures(5))
+      assert.equal(failures, 0, 'exited lock must be reclaimed under waitMs: 0')
+      assert.equal(existsSync(lockFile), false, 'stale lock must be removed')
+      assert.equal(runtime.pendingQuestionCaptures.size, 0)
+      assert.equal(landed().length, 5)
+    `)
+  } finally {
+    w4.cleanup()
+  }
+
+  // Row 9: non-lock-busy error (EISDIR) counts 5 attempts, stops without arming retry timer, and drains on next view.
+  const w5 = makeTempWorld('ab-capture-eisdir-')
+  try {
+    const worker5 = writeCliFlushWorker(w5, source5)
+    runCliFlushScript(w5, worker5, questionFilesLockPath(w5.path), `
+      runtime.view()
+      const blocked = []
+      try {
+        for (const key of runtime.pendingQuestionCaptures.keys()) {
+          const dir = join(workDir, 'progress-questions-source-' + createHash('sha256').update(key).digest('hex') + '.json')
+          mkdirSync(dir)
+          blocked.push(dir)
+        }
+        let tickFailures = 0
+        const realWriteTick = process.stderr.write.bind(process.stderr)
+        process.stderr.write = (chunk, ...rest) => {
+          if (String(chunk).includes('could not write queued question capture')) tickFailures += 1
+          return realWriteTick(chunk, ...rest)
+        }
+        try {
+          await delay(50)
+        } finally {
+          process.stderr.write = realWriteTick
+        }
+        assert.equal(tickFailures, 5, 'non-busy errors count toward full budget of 5')
+        assert.equal(runtime.pendingQuestionCaptures.size, 5)
+
+        let extraStderr = 0
+        const realWrite = process.stderr.write.bind(process.stderr)
+        process.stderr.write = (chunk, ...rest) => {
+          if (String(chunk).includes('could not write queued question capture')) extraStderr += 1
+          return realWrite(chunk, ...rest)
+        }
+        try {
+          await delay(200)
+        } finally {
+          process.stderr.write = realWrite
+        }
+        assert.equal(extraStderr, 0, 'non-busy errors must not arm retry timer or spin setImmediate')
+      } finally {
+        for (const dir of blocked) try { rmdirSync(dir) } catch {}
+      }
+      runtime.view()
+      const deadline = Date.now() + 5_000
+      while (Date.now() < deadline && (runtime.pendingQuestionCaptures.size > 0 || landed().length < 5)) await delay(25)
+      assert.equal(runtime.pendingQuestionCaptures.size, 0)
+      assert.equal(landed().length, 5)
+    `)
+  } finally {
+    w5.cleanup()
+  }
+})
+
+test('drainQuestionCaptures waits once for a brief writer and stops immediately when the question lock stays busy (#2257)', async () => {
+  const { questionFilesLockPath } = await import('../scripts/question-prune.ts')
+  const source = `# Progress\n\n## Synthetic\n${block('drain001', 'codex', 'waiting', isoAgo(HOUR), `### Five questions\n${Array.from({ length: 5 }, (_, i) => `- [?] Drain ask ${i + 1}, OK?`).join('\n')}`)}`
+
+  // Subcase A: brief writer (< 2 s) finishes and first drain waits once and lands all 5 captures.
+  const wBrief = makeTempWorld('ab-capture-drain-brief-')
+  try {
+    const workerBrief = writeCliFlushWorker(wBrief, source)
+    runCliFlushScript(wBrief, workerBrief, questionFilesLockPath(wBrief.path), `
+      const childCode = \`
+        const { writeFileSync, unlinkSync } = require('node:fs');
+        writeFileSync(\${JSON.stringify(lockFile)}, JSON.stringify({ version: 1, pid: process.pid, started: Date.now(), token: '2'.repeat(32) }));
+        process.stdout.write('LOCKED\\\\n');
+        setTimeout(() => { try { unlinkSync(\${JSON.stringify(lockFile)}); } catch {} process.exit(0); }, 250);
+      \`
+      const holder = spawn(process.execPath, ['-e', childCode], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+      try {
+        await new Promise((resolveReady, rejectReady) => {
+          let out = ''
+          const timer = setTimeout(() => rejectReady(new Error('holder did not print LOCKED')), 5_000)
+          holder.stdout.setEncoding('utf8').on('data', chunk => {
+            out += chunk
+            if (out.includes('LOCKED')) { clearTimeout(timer); resolveReady() }
+          })
+          holder.once('error', err => { clearTimeout(timer); rejectReady(err) })
+        })
+        runtime.view()
+        runtime.drainQuestionCaptures()
+        assert.equal(runtime.pendingQuestionCaptures.size, 0, 'drainQuestionCaptures must wait for brief writer and drain all captures')
+        assert.equal(landed().length, 5)
+      } finally {
+        if (holder.exitCode === null) try { holder.kill() } catch {}
+        holder.stdout?.destroy()
+        holder.stderr?.destroy()
+        try { unlinkSync(lockFile) } catch {}
+      }
+    `)
+  } finally {
+    wBrief.cleanup()
+  }
+
+  // Subcase B: persistent live writer (> 2 s) waits once (~2 s) and breaks instead of 5 x 2 s.
+  const wBusy = makeTempWorld('ab-capture-drain-busy-')
+  try {
+    const workerBusy = writeCliFlushWorker(wBusy, source)
+    runCliFlushScript(wBusy, workerBusy, questionFilesLockPath(wBusy.path), `
+      writeLiveLock()
+      runtime.view()
+      const started = performance.now()
+      let failures = 0
+      try {
+        failures = countCaptureBusyLines(() => runtime.drainQuestionCaptures())
+      } finally {
+        try { unlinkSync(lockFile) } catch {}
+      }
+      const elapsedMs = performance.now() - started
+      assert.equal(failures, 1, 'drainQuestionCaptures must stop after first LOCK_BUSY instead of 5 attempts, got ' + failures)
+      assert.ok(elapsedMs < 5_000, 'drainQuestionCaptures waited too long: ' + elapsedMs + ' ms')
+      assert.equal(runtime.pendingQuestionCaptures.size, 5)
+    `)
+  } finally {
+    wBusy.cleanup()
   }
 })
 

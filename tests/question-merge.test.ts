@@ -208,6 +208,156 @@ test('the same question in a block and in an inbox capture shows as one card', (
   expect(ledger.records.filter(record => record.isUnresolved)).toHaveLength(2)
 })
 
+// A Codex app turn block: its hooks write the turn's question as "label — question" in a block of its
+// session, and its report writes the same question alone to the inbox. Both copies have one session's scope.
+const TURN_WORDS = 'Blue or green?'
+const turnBlock = (line: string, dir: string | null = '/work/demo'): string =>
+  `## demo\n<!-- auto session=aaaa1111 agent=codex state=waiting updated=${new Date(NOW).toISOString()}${dir === null ? '' : ` dir=${encodeURIComponent(dir)}`} source=turns -->\n### Task aaaa1111\n- ${line}\n<!-- /auto session=aaaa1111 -->\n`
+
+test('an inbox turn whose question a same-session turn block already asks adds no second card', () => {
+  const words = TURN_WORDS
+  const text = turnBlock(`[?] Colour pick — ${words}`)
+  const pending = [capture('aaaa1111', 'codex', 'demo', words, START + HOUR)]
+  const ledger = ledgerOf([{ text, at: START + HOUR, pending }])
+  expect(ledger.records.filter(record => record.isUnresolved)).toHaveLength(2)
+  const view = viewOf(text, ledger, pending)
+  // One card, the block's: it has the task and the label; the capture has neither.
+  expect(view.waiting).toHaveLength(1)
+  expect(view.waiting[0]?.key.startsWith('inbox::')).toBe(false)
+  expect(view.waiting[0]?.task).toBe('Task aaaa1111')
+  expect(serveModel(view, pending, EN).asks).toHaveLength(1)
+  // Another question of the same session still gets its own card.
+  const other = [capture('aaaa1111', 'codex', 'demo', 'Ship it now?', START + 2 * HOUR)]
+  const both = ledgerOf([{ text, at: START + HOUR, pending: other }])
+  expect(viewOf(text, both, other).waiting).toHaveLength(2)
+})
+
+test('hiding the one card of a turn block and its inbox copy keeps both closed after the block moves on', () => {
+  const asked = turnBlock(`[?] Colour pick — ${TURN_WORDS}`)
+  const quiet = turnBlock('[~] Keep going')
+  const pending = [capture('aaaa1111', 'codex', 'demo', TURN_WORDS, START + HOUR)]
+  // The block's record first, the capture's an hour later: Hide acknowledges the newer one.
+  const passes = [{ text: asked, at: START }, { text: asked, at: START + HOUR, pending }]
+  const ledger = ledgerOf(passes)
+  const cards = viewOf(asked, ledger, pending).waiting
+  expect(cards).toHaveLength(1)
+  const key = cards[0]?.hideKey ?? ''
+  expect(viewOf(asked, ledger, pending, [key]).waiting).toHaveLength(0)
+  // The turn ends with no question in its block while the capture is still in the inbox.
+  const moved = ledgerOf([...passes, { text: quiet, at: START + 2 * HOUR, pending }])
+  const after = viewOf(quiet, moved, pending, [key])
+  expect([...after.waiting, ...(after.reminder ?? []), ...(after.older ?? [])]).toHaveLength(0)
+  // Or the capture leaves the inbox while the block still asks.
+  const left = viewOf(asked, ledgerOf([...passes, { text: asked, at: START + 2 * HOUR }]), [], [key])
+  expect([...left.waiting, ...(left.reminder ?? []), ...(left.older ?? [])]).toHaveLength(0)
+})
+
+test('a capture that has left the inbox while its block still asks stays folded into the block\'s card', () => {
+  const asked = turnBlock(`[?] Colour pick — ${TURN_WORDS}`)
+  const pending = [capture('aaaa1111', 'codex', 'demo', TURN_WORDS, START + HOUR)]
+  const ledger = ledgerOf([{ text: asked, at: START }, { text: asked, at: START + HOUR, pending }])
+  // The capture is gone from the inbox; its record is still open, and so is the block's.
+  const view = viewOf(asked, ledger, [])
+  const cards = [...view.waiting, ...(view.reminder ?? []), ...(view.older ?? [])]
+  expect(cards.map(item => item.task)).toEqual(['Task aaaa1111'])
+  const hidden = viewOf(asked, ledger, [], [cards[0]?.hideKey ?? ''])
+  expect([...hidden.waiting, ...(hidden.reminder ?? []), ...(hidden.older ?? [])]).toHaveLength(0)
+})
+
+test('hiding a folded card brings its still-waiting task back as a row, as hiding the block alone does', () => {
+  const asked = turnBlock(`[?] Colour pick — ${TURN_WORDS}`)
+  const pending = [capture('aaaa1111', 'codex', 'demo', TURN_WORDS, START + HOUR)]
+  const ledger = ledgerOf([{ text: asked, at: START }, { text: asked, at: START + HOUR, pending }])
+  const key = viewOf(asked, ledger, pending).waiting[0]?.hideKey ?? ''
+  const hidden = viewOf(asked, ledger, pending, [key])
+  expect([...hidden.waiting, ...(hidden.reminder ?? []), ...(hidden.older ?? [])]).toHaveLength(0)
+  const row = hidden.groups.flatMap(group => group.rows).find(item => item.title === 'Task aaaa1111')
+  expect(row?.status).toBe(EN.answeredWaiting)
+})
+
+test('a stopped capture that has left the inbox stays its own card under Older and lends no time to the block\'s card', () => {
+  const asked = turnBlock(`[?] Colour pick — ${TURN_WORDS}`)
+  const pending = [{ ...capture('aaaa1111', 'codex', 'demo', TURN_WORDS, START + HOUR), isClosed: true }]
+  const ledger = ledgerOf([{ text: asked, at: START }, { text: asked, at: START + HOUR, pending }])
+  const view = viewOf(asked, ledger, [])
+  const stopped = ledger.records.find(record => record.source?.kind === 'inbox')?.id
+  expect(stopped).toBeDefined()
+  expect(view.waiting.map(item => item.hideKey)).not.toContain(stopped)
+  expect([...view.waiting, ...(view.reminder ?? []), ...(view.older ?? [])].map(item => item.questionId)).toContain(stopped)
+})
+
+test('a question asked again today folds into its older block card with today\'s age, not the first ask\'s', () => {
+  const asked = turnBlock(`[?] Colour pick — ${TURN_WORDS}`)
+  const pending = [capture('aaaa1111', 'codex', 'demo', TURN_WORDS, NOW)]
+  // The block has asked these words for six days; the session asks them again now.
+  const ledger = ledgerOf([{ text: asked, at: NOW - 6 * 24 * HOUR }, { text: asked, at: NOW, pending }])
+  const view = viewOf(asked, ledger, pending)
+  expect(view.waiting.map(item => item.task)).toEqual(['Task aaaa1111'])
+  expect([...(view.reminder ?? []), ...(view.older ?? [])]).toHaveLength(0)
+})
+
+test('a turn block with no folder of its own folds no capture, even when its twin gives the row a folder', () => {
+  // An older twin of the same session has the folder; the asking block has none of its own, so its record has
+  // no folder and no closed copy could cover the capture after one Hide.
+  const twin = `## other-folder\n<!-- auto session=aaaa1111 agent=codex state=working updated=${new Date(START).toISOString()} dir=${encodeURIComponent('/work/demo')} resume=aaaa1111-synthetic source=turns -->\n### Task aaaa1111\n- [~] Keep going\n<!-- /auto session=aaaa1111 -->\n`
+  const text = turnBlock(`[?] Colour pick — ${TURN_WORDS}`, null).replace(' source=turns', ' resume=aaaa1111-synthetic source=turns') + twin
+  const pending = [capture('aaaa1111', 'codex', 'demo', TURN_WORDS, START)]
+  const ledger = ledgerOf([{ text: twin, at: START, pending }, { text, at: START + HOUR, pending }])
+  const view = viewOf(text, ledger, pending)
+  expect(view.waiting.find(item => item.task !== '')?.dir).toBe('/work/demo')
+  expect(view.waiting).toHaveLength(2)
+})
+
+test('a question an older twin carries folds no capture when the row shows the newer twin\'s folder', () => {
+  // The older block asks in /work/a; the newer twin of the session works in /work/b and the row shows that
+  // folder. A capture in /work/a would be keyed by one folder and the card by the other after one Hide.
+  const older = `## demo\n<!-- auto session=aaaa1111 agent=codex state=waiting updated=${new Date(START).toISOString()} dir=${encodeURIComponent('/work/a')} resume=aaaa1111-synthetic source=turns -->\n### Task aaaa1111\n- [?] Colour pick — ${TURN_WORDS}\n<!-- /auto session=aaaa1111 -->\n`
+  const newer = `## other-folder\n<!-- auto session=aaaa1111 agent=codex state=working updated=${new Date(NOW).toISOString()} dir=${encodeURIComponent('/work/b')} resume=aaaa1111-synthetic source=turns -->\n### Task aaaa1111\n- [~] Keep going\n<!-- /auto session=aaaa1111 -->\n`
+  const text = older + newer
+  const pending: PendingTurn[] = [{ ...capture('aaaa1111', 'codex', 'demo', TURN_WORDS, START + HOUR), dir: '/work/a' }]
+  const ledger = ledgerOf([{ text: older, at: START }, { text, at: START + HOUR, pending }])
+  const view = viewOf(text, ledger, pending)
+  expect(view.waiting.find(item => item.task !== '')?.dir).toBe('/work/b')
+  expect(view.waiting).toHaveLength(2)
+})
+
+test('hiding a folded card closes its capture when another session asked the same words in between', () => {
+  // Block (session A), then the same words in session B, then A's capture: the folded card is A's newest
+  // ask, so it is the card the merge keeps and its Hide acknowledges the capture, the newest record.
+  const asked = turnBlock(`[?] Colour pick — ${TURN_WORDS}`)
+  const quiet = turnBlock('[~] Keep going')
+  const other = block('bbbb2222', 'codex', 'demo', TURN_WORDS)
+  const pending = [capture('aaaa1111', 'codex', 'demo', TURN_WORDS, START + 2 * HOUR)]
+  const passes = [{ text: asked, at: START }, { text: asked + other, at: START + HOUR }, { text: asked + other, at: START + 2 * HOUR, pending }]
+  const ledger = ledgerOf(passes)
+  const cards = viewOf(asked + other, ledger, pending).waiting
+  expect(cards).toHaveLength(1)
+  const key = cards[0]?.hideKey ?? ''
+  const moved = ledgerOf([...passes, { text: quiet + other, at: START + 3 * HOUR, pending }])
+  const after = viewOf(quiet + other, moved, pending, [key])
+  expect([...after.waiting, ...(after.reminder ?? []), ...(after.older ?? [])]).toHaveLength(0)
+})
+
+test('a turn block and its inbox copy with no folder stay two cards, as copies with no folder do', () => {
+  // With no folder no closed copy can cover the other one, so one Hide could not close both.
+  const text = turnBlock(`[?] Colour pick — ${TURN_WORDS}`, null)
+  const { dir: _dir, ...bare } = capture('aaaa1111', 'codex', 'demo', TURN_WORDS, START + HOUR)
+  const pending: PendingTurn[] = [bare]
+  const ledger = ledgerOf([{ text, at: START }, { text, at: START + HOUR, pending }])
+  expect(viewOf(text, ledger, pending).waiting).toHaveLength(2)
+})
+
+test('an inbox copy asked after its turn block\'s record closed is a card of its own', () => {
+  const text = turnBlock(`[?] Colour pick — ${TURN_WORDS}`)
+  const first = ledgerOf([{ text, at: START }])
+  const blockId = first.records.find(record => record.isUnresolved)?.id ?? ''
+  // The block's record closes, then the session asks the same words again while its old line is still there.
+  const closed = resolveQuestion(first, blockId, START + HOUR / 2)
+  const pending = [capture('aaaa1111', 'codex', 'demo', TURN_WORDS, START + HOUR)]
+  const ledger = observeQuestions(closed, parseProgress(text), null, [], START + HOUR, true, 'writer:1', undefined, pending).ledger
+  expect(viewOf(text, ledger, pending).waiting.map(item => item.key)).toEqual([expect.stringContaining('inbox::')])
+})
+
 test('the same question in two blocks of one agent and folder shows as one card with the newest ask\'s time', () => {
   const files = [
     block('aaaa1111', 'codex', 'demo', QUESTION) + block('bbbb2222', 'codex', 'demo', `  Ship the   synthetic plan,  OK? `),

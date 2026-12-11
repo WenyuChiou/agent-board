@@ -56,8 +56,9 @@ export const runProcess = (file, args, options) => new Promise((resolve, reject)
   })
   child.stdin.end(input)
 })
-export const run = (world, args = [], { input, code } = {}) => runProcess(process.execPath,
-  code === undefined ? [world.script, ...args] : ['--input-type=module', '-e', code, ...args],
+// `isCommonJs` runs `code` as a CommonJS script, as a host runs the connect worker's bootstrap.
+export const run = (world, args = [], { input, code, isCommonJs = false } = {}) => runProcess(process.execPath,
+  code === undefined ? [world.script, ...args] : [...(isCommonJs ? [] : ['--input-type=module']), '-e', code, ...args],
   { env: world.env, cwd: world.root, input },
 )
 const successful = result => {
@@ -206,7 +207,8 @@ export const pageDom = async (source, first, post, { clipboard = true, legacyCop
     }
     removeChild(child) { this.childNodes = this.childNodes.filter(one => one !== child) }
     insertAdjacentElement(position, child) {
-      assert.equal(position, 'afterend')
+      // Beside an element, before or after it: the tests read the page by part, not by order.
+      assert.ok(position === 'afterend' || position === 'beforebegin', position)
       get('main').appendChild(child)
     }
     get firstChild() { return this.childNodes[0] ?? null }
@@ -312,7 +314,7 @@ export const pageDom = async (source, first, post, { clipboard = true, legacyCop
     fetch: async (target, options) => {
       // The board answers with the approvals beside the model, so a test hands them in with it.
       if (target.startsWith('/api/board')) return { ok: true, json: async () => ({ model, now: 1, ...(model?.approvals && { approvals: model.approvals }) }) }
-      const request = { path: target, body: JSON.parse(options.body) }
+      const request = { path: target, body: options.body === undefined ? undefined : JSON.parse(options.body) }
       requests.push(request)
       const promise = post(request)
       // A request the test holds open (no answer, no close) is not waited for by the flush.
@@ -406,7 +408,7 @@ export const serve = {
   // nobody stopped; idleMinutes: the page's own idle exit. A long run (the soak) raises both. The
   // default is well past the slowest journey on a slow Windows runner, so a healthy server is
   // never lost mid-journey.
-  start: async (world, args = [], { lifetimeMs = 90000, idleMinutes = 5 } = {}) => {
+  start: async (world, args = [], { lifetimeMs = 90000, idleMinutes = 5, launch } = {}) => {
     let pid, timer, url, recordPath, isStopped = false
     // The address file holds a `path` of its own (the progress.md it serves), so the file's own
     // place is kept as `file`, apart from what it holds.
@@ -464,9 +466,10 @@ export const serve = {
     }
     world.cleanups.push(stop)
     try {
-      const started = await run(world, ['--serve', '--no-open', '--idle-minutes', String(idleMinutes), ...args])
+      const started = await (launch ? launch() : run(world, ['--serve', '--no-open', '--idle-minutes', String(idleMinutes), ...args]))
       successful(started)
-      url = new URL(readPrintedLink(started, { wordings: wordingsOf(['serveAt']) }).link)
+      // A successful window launch can consume its link before there is anything to print.
+      if (!launch) url = new URL(readPrintedLink(started, { wordings: wordingsOf(['serveAt']) }).link)
       discover()
       assert.ok(pid && recordPath, 'The isolated runtime owns its server address file')
       timer = setTimeout(() => { void owner.killRecorded().catch(() => {}) }, lifetimeMs)
@@ -475,13 +478,14 @@ export const serve = {
         const text = await response.text()
         return { status: response.status, body: text, json: () => JSON.parse(text) }
       }
-      const get = path => call('GET', path)
+      // Other journeys inspect whole snapshots. The page and size checks request the first-answer representation.
+      const get = (path, { first = false } = {}) => call('GET', path === '/api/board' && !first ? '/api/board?shelves=all' : path)
       const post = (path, body) => call('POST', path, body)
       let dom
       const page = async () => {
-        const model = (await get('/api/board')).json().model
+        const model = (await get('/api/board', { first: true })).json().model
         if (!dom) dom = await pageDom((await get(url.pathname + url.search)).body, model, async request => {
-          const result = await post(request.path, request.body)
+          const result = await (request.body === undefined ? get(request.path) : post(request.path, request.body))
           return { ok: result.status < 400, json: async () => result.json() }
         })
         else await dom.redraw(model)
@@ -521,7 +525,14 @@ export const serve = {
       // does not ask the server, so after a hard crash a leftover file and a reused pid would pass:
       // a caller that ends the server itself first asks it (as killRecorded and the soak do).
       const visible = async () => { await page(); return dom.visible() }
-      const openView = async (view, ...folds) => { await page(); openBoardView(dom, view, ...folds) }
+      const openView = async (view, ...folds) => {
+        await page()
+        openBoardView(dom, view)
+        for (const fold of folds) {
+          openBoardView(dom, view, fold)
+          await dom.flush()
+        }
+      }
       return { url: url.href, get, post, page, visible, openView, press, pressPage, stop, pid, isOwned: () => isRecorded() && alive(), get dom() { return dom }, get pollMs() { return dom?.pollMs } }
     } catch (error) {
       await stop()

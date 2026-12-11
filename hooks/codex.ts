@@ -38,6 +38,9 @@ export type CodexReport = Origin & {
   askedRevision?: string
   askedOptions?: string[]
   updated: string
+  // The session ended as Codex's daemon unloaded its thread (#2037): the board may resume it in the background. Only on an
+  // ended row; the next event of the session drops it.
+  isDaemonEnd?: true
   // ISO timestamp when a prompt replied to a waiting question in chat (#401).
   replied?: string
   // The current turn only looked at the board; its Stop is not a work report.
@@ -273,6 +276,7 @@ export const codexEvent = (previous: CodexReport | null, input: Record<string, u
     ...(askedRevision === undefined ? {} : { askedRevision }),
     ...(askedOptions === undefined ? {} : { askedOptions }),
     updated: now,
+    ...(event === 'SessionEnd' && state === 'ended' && input.daemon_end === true ? { isDaemonEnd: true as const } : {}),
     ...(replied === undefined ? {} : { replied }),
     ...(isBoardTurn ? { isBoardTurn: true } : {}),
     // A replayed event keeps the list as it was, so the replay changes no bytes.
@@ -531,11 +535,12 @@ export const putCodexBlock = (text: string, report: CodexReport, owner: string, 
   // Only a run is marked: a person's session is the default, so its block stays as it was.
   const run = report.origin === 'run' ? ` origin=run${report.parent !== undefined && RESUME.test(report.parent) ? ` parent=${report.parent}` : ''}` : ''
   const replied = report.replied ? ` replied=${report.replied}` : ''
+  const ended = agent === 'codex' && report.state === 'ended' && report.isDaemonEnd === true ? ' endedby=daemon' : ''
   const valid = agent === 'opencode' || agent === 'codex' || agent === 'antigravity' ? agentClaimOf(claim === null ? null : { agentPid: claim.pid, agentStarted: claim.started, host: claim.host }) : null
   const liveness = valid !== null
     ? ` agentpid=${valid.pid}${valid.started === undefined ? '' : ` agentstarted=${valid.started}`} host=${valid.host}`
     : agent === 'antigravity' && hostOnly !== null && HOST_HASH.test(hostOnly) ? ` host=${hostOnly}` : ''
-  const marker = `<!-- auto session=${id} agent=${agent} source=${agent}-local owner=${owner} state=${report.state} updated=${report.updated}${replied}${resume}${run}${liveness} -->`
+  const marker = `<!-- auto session=${id} agent=${agent} source=${agent}-local owner=${owner} state=${report.state} updated=${report.updated}${replied}${resume}${run}${ended}${liveness} -->`
   const eol = text.includes('\r\n') ? '\r\n' : '\n'
   const note = contextLine ?? (report.context === undefined ? undefined : STRINGS['zh-TW'].contextNote(report.context))
   const block = [marker, `### ${report.title}`, ...(note === undefined ? [] : [note]), ...stepLines(report, owner, true, report.approval, encode), `<!-- /auto session=${id} -->`].join(eol)
@@ -587,6 +592,35 @@ export const putCodexBlock = (text: string, report: CodexReport, owner: string, 
   return next
 }
 
+// A late proof that the session is a run with no parent (#2272): its block stays where it is and
+// only its marker changes, to ` origin=run` with no parent, so the board counts it with the
+// background runs. Every other byte, the block's own lines included, stays as it was.
+export const markCodexRunBlock = (text: string, owner: string): string => {
+  if (!/^[a-f0-9]{64}$/.test(owner)) return text
+  const lines = text.split('\n')
+  const spans = localBlockSpans(lines, owner, 'codex')
+  const span = spans?.[0]
+  if (spans?.length !== 1 || span === undefined) return text
+  const line = lines[span.start] ?? ''
+  const attrs = parseAttrs(line)
+  if (attrs.owner !== owner || attrs.agent !== 'codex') return text
+  const marked = runMarked(line)
+  if (marked === line) return text
+  lines[span.start] = marked
+  return lines.join('\n')
+}
+
+// A block's marker line with ` origin=run` and no parent: the mark goes where putCodexBlock writes
+// it, before the process attributes, else before the close. A line already marked so stays as it is.
+export const runMarked = (line: string): string => {
+  const attrs = parseAttrs(line)
+  if (attrs.origin === 'run' && attrs.parent === undefined) return line
+  // A marker may close right after its last value (`parent=aaaa1111-->`): a value ends before `-->`,
+  // so the close is never taken with it.
+  const bare = line.replace(/ (?:origin|parent)=(?:(?!-->)\S)+/g, '')
+  return bare.replace(/( agentpid=| host=|\s*-->)/, ' origin=run$1')
+}
+
 export const dropCodexBlock = (text: string, owner: string): string => {
   if (!/^[a-f0-9]{64}$/.test(owner)) return text
   const lines = text.split('\n')
@@ -599,6 +633,13 @@ export const dropCodexBlock = (text: string, owner: string): string => {
   // raw span so mixed line endings and every other writer's bytes stay intact.
   const last = span.isClosed ? span.end : span.start
   const offset = (index: number): number => lines.slice(0, index).reduce((total, line) => total + line.length + 1, 0)
+  // A block's own title sits right under its marker. A second `###` that a person wrote inside the block
+  // reads as a hand-kept task (docs/FORMAT.md, Body), so it and every line after it up to the close stay;
+  // only the run's marker, title, notes and steps and the close go.
+  const kept = span.isClosed
+    ? parseProgress(text).flatMap(project => project.tasks).map(task => task.line).filter(line => line > span.start + 1 && line < span.end).sort((a, b) => a - b)[0]
+    : undefined
+  if (kept !== undefined) return text.slice(0, offset(span.start)) + text.slice(offset(kept), offset(span.end)) + text.slice(offset(span.end + 1))
   // putCodexBlock opens a section of its own for a new block: when this block is all that section
   // holds, its heading and the blank line before it go too, so nothing of the withdrawn run is left.
   let first = span.start

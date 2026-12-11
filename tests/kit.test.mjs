@@ -11,11 +11,12 @@ import { EN } from '../hooks/strings-en.ts'
 import { KIT_BASELINE_REF, KIT_OWNER_HUGE, KIT_TOLERANCE } from './e2e/lib/budget.mjs'
 import { run, serve } from './e2e/lib/surfaces.mjs'
 import { makeWorld } from './e2e/lib/world.mjs'
-import { verdictOf } from './kit/check-caps.mjs'
+import { cleanupUpdate, finishWorld, reportUpdate, runUpdateMode, updateOf, verdictOf } from './kit/check-caps.mjs'
 import { heavyProgress } from './kit/heavy-progress.mjs'
 import { home0251, isBoardOf } from './kit/home-0251.mjs'
 import { standIn } from './kit/open-count.mjs'
-import { boardScriptAt, closeBrowser, devtools, measurePage, settledDraw } from './kit/page-measure.mjs'
+import { isReleaseScript, itemFault, itemRoute, workerText } from './kit/lifecycle-checks.mjs'
+import { BrowserStartError, boardScriptAt, closeBrowser, coldOpenMs, devtools, measurePage, readInBrowser, settledDraw } from './kit/page-measure.mjs'
 
 const generator = fileURLToPath(new URL('./kit/heavy-progress.mjs', import.meta.url))
 const execFileAsync = promisify(execFile)
@@ -58,6 +59,68 @@ describe('life-cycle kit', { concurrency: true }, () => {
     // A checkout without the release's tag fails by name; it is not skipped.
     await assert.rejects(home0251({ version: '0.0.0' }), /The tag agent-board--v0\.0\.0 is not here/)
     await assert.rejects(boardScriptAt('0000000000000000000000000000000000000000'), /is not here/)
+  })
+
+  test('an update stops the board it served before its world is closed, and a failed cleanup still prints the verdict', async () => {
+    const calls = []
+    const world = { close: async () => { calls.push('close') } }
+    assert.equal(await finishWorld({ world, stop: async () => { calls.push('stop') } }), undefined)
+    assert.deepEqual(calls, ['stop', 'close'])
+    // A failed stop still closes the world, and a failed close is returned, not thrown.
+    calls.length = 0
+    const busy = new Error("EBUSY: resource busy or locked, rmdir 'home/.claude'")
+    const failing = { close: async () => { calls.push('close'); throw busy } }
+    assert.equal(await finishWorld({ world: failing, stop: async () => { calls.push('stop') } }), busy)
+    assert.deepEqual(calls, ['stop', 'close'])
+    // When both fail, both errors are kept.
+    calls.length = 0
+    const both = await finishWorld({ world: failing, stop: async () => { calls.push('stop'); throw new Error('no stop') } })
+    assert.match(String(both?.message), /stop failed: no stop; close failed: EBUSY/)
+    assert.deepEqual(calls, ['stop', 'close'])
+    const out = [], err = []
+    const passing = { status: 0, text: 'Agent Board 0.25.2', firstMs: 100, openMs: 1000, errors: '', all: '', cleanupError: busy }
+    assert.equal(reportUpdate(passing, { out: text => out.push(text), err: text => err.push(text) }), 1)
+    assert.match(out.join(''), /^PASS update /)
+    assert.match(err.join(''), /Cleanup failed after the verdict: .*EBUSY/)
+    out.length = err.length = 0
+    assert.equal(reportUpdate({ ...passing, cleanupError: undefined }, { out: text => out.push(text), err: text => err.push(text) }), 0)
+    assert.deepEqual(err, [])
+    // The run mode: the verdict line is written before the cleanup error, and a failed cleanup exits 1.
+    const order = []
+    assert.equal(await runUpdateMode({ update: async () => passing, out: text => order.push(['out', text]), err: text => order.push(['err', text]) }), 1)
+    assert.deepEqual(order.map(([kind]) => kind), ['out', 'err'])
+    assert.match(order[0][1], /^PASS update /)
+  })
+
+  test('an update stops the board of its own data folder in its world, and a stop that exits non-zero is a cleanup failure (#2246)', async () => {
+    const calls = []
+    const world = { env: { KIT: '1' }, root: 'world-root', close: async () => { calls.push(['close']) } }
+    const run = status => async (file, args, options) => { calls.push(['run', args, options]); return { status, stdout: '', stderr: status ? 'no board answered' : '' } }
+    assert.equal(await cleanupUpdate({ world, launcher: 'launcher.mjs', dataDir: 'data', run: run(0) }), undefined)
+    assert.deepEqual(calls, [['run', ['launcher.mjs', '--stop', '--data-dir', 'data'], { env: { KIT: '1' }, cwd: 'world-root' }], ['close']])
+    calls.length = 0
+    const failed = await cleanupUpdate({ world, launcher: 'launcher.mjs', dataDir: 'data', run: run(1) })
+    assert.match(String(failed?.message), /--stop exited 1: no board answered/)
+    assert.deepEqual(calls.map(([kind]) => kind), ['run', 'close'], 'a failed stop still closes the world')
+  })
+
+  test('an update cleans up after its launch in the same world and data folder, even when the launch fails, and the command runs through the run mode (#2246)', async () => {
+    const calls = []
+    const world = { root: 'world-root' }
+    const home = async () => ({ world, board: 'data/board.json' })
+    const cleanup = async ({ world: cleaned, launcher, dataDir }) => { calls.push(['cleanup', cleaned, launcher, dataDir]) }
+    const passing = { status: 0, text: 'Agent Board 0.25.2' }
+    const started = async ({ at }) => { at.launcher = 'launcher.mjs'; calls.push(['launch']); return passing }
+    assert.equal(await updateOf({ home, launch: started, cleanup }), passing)
+    assert.deepEqual(calls, [['launch'], ['cleanup', world, 'launcher.mjs', 'data']])
+    calls.length = 0
+    await assert.rejects(updateOf({ home, launch: async ({ at }) => { at.launcher = 'launcher.mjs'; throw new Error('no board') }, cleanup }), /no board/)
+    assert.deepEqual(calls, [['cleanup', world, 'launcher.mjs', 'data']], 'a failed launch is still cleaned up')
+    const busy = new Error('EBUSY')
+    assert.equal((await updateOf({ home, launch: async () => ({ ...passing }), cleanup: async () => busy })).cleanupError, busy)
+    // The command line: `--mode update-0251` sets the exit code from the run mode, nothing else.
+    const source = readFileSync(new URL('./kit/check-caps.mjs', import.meta.url), 'utf8').replace(/\r\n/g, '\n')  // a CRLF checkout reads the same
+    assert.ok(source.includes("argument('--mode') === 'update-0251') {\n  process.exitCode = await runUpdateMode({ out: "), '--mode update-0251 runs through runUpdateMode')
   })
 
   test('the stand-in browser counts launches and windows', async () => {
@@ -136,5 +199,34 @@ describe('life-cycle kit', { concurrency: true }, () => {
     // A first process that already went (it handed over to another) leaves only the request to close.
     await closeBrowser(child(0), Promise.resolve(), send, { platform: 'win32', ...ends })
     assert.deepEqual(done.splice(0), ['Browser.close', 'child'])
+  })
+
+  test('the cold-open total runs from before the browser launch through the first drawn frame', () => {
+    assert.equal(coldOpenMs({ beforeLaunchMs: 1200, startMs: 800, firstDrawnMs: 1500 }), 3500)
+    assert.equal(coldOpenMs({ startMs: 800, firstDrawnMs: 1500 }), 2300)
+  })
+
+  test('only a browser that never started or connected is a start failure', async () => {
+    // Node refuses the browser's flags and exits at once, before any debugging port exists.
+    await assert.rejects(readInBrowser('http://127.0.0.1:1/', { executable: process.execPath, limitMs: 3000, pollMs: 10 }), error => error instanceof BrowserStartError)
+    await assert.rejects(readInBrowser('http://127.0.0.1:1/', { executable: '' }), error => !(error instanceof BrowserStartError))
+  })
+
+  test('the item route is the known missing one only when it answers 404 with an empty object', () => {
+    assert.equal(itemRoute({ status: 200, body: '{}' }), 'served')
+    assert.equal(itemRoute({ status: 404, body: '{}' }), 'absent')
+    for (const fault of [{ status: 500, body: '{}' }, { status: 404, body: 'Not found' }, { status: 400, body: '{}' }, null]) assert.equal(itemRoute(fault), 'error')
+    assert.doesNotMatch(itemFault({ status: 500 }), /first API bytes|first API ms|list line characters|full notes|item open|JSON ms/)
+  })
+
+  test('the plugin worker text is read from result.text and a top-level text is refused', () => {
+    assert.equal(workerText({ state: {}, result: { text: 'done\n' } }), 'done\n')
+    for (const bad of [{ text: 'done' }, { state: {}, result: null }, { state: {}, result: {} }, null]) assert.throws(() => workerText(bad), /result\.text/)
+  })
+
+  test('the installed script is the release bytes below its header line, and not an older release', () => {
+    assert.ok(isReleaseScript('// header\nbody\n', 'body\n'))
+    assert.ok(isReleaseScript('// header\nbody\n', 'globalThis.AGENT_BOARD = {}\nbody\n'))
+    assert.ok(!isReleaseScript('// header\nbody 0.25.1\n', 'body 0.26.0\n'))
   })
 })

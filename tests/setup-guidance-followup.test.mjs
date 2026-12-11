@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, existsSync, rmSync } from 'node:fs'
+import { closeSync, copyFileSync, existsSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 import { bootstrap, locales, fixture, terminal } from './helpers/setup-fixture.mjs'
 import { setupPrograms } from './helpers/setup-programs.mjs'
@@ -56,14 +57,108 @@ test('a terminal repair says already trusted hooks are still trusted without tru
   }, ['codex'])
 })
 
-test('a terminal missing-Codex trust command quotes the translated path placeholder in every language', () => {
+test('a setup with no Codex program says so once, in one line under 160 characters with no path to fill in, in every language', () => {
   for (const [index, lang] of locales.entries()) terminal(f => {
-    const result = f.invoke(['--agent', 'codex', '--lang', lang], 'y\n')
-    assert.equal(result.status, 0, result.stderr)
-    // No Codex program: no approval part is promised (#1801); the line naming the approval's path carries the command.
+    // No Codex program: no approval part is promised (#1801), and the one line says to install Codex and run the same setup
+    // command again (#2310). It copies no command, so explicit folders cannot make it long or point it elsewhere.
     const missing = bootstrap[index].codexMissing
-    const line = result.stdout.split(/\r?\n/).find(one => one.startsWith(missing.slice(0, missing.indexOf('{')))) ?? ''
-    assert.ok(line.includes(`--codex-bin '${bootstrap[index].codexPath}'`), 'the command contains a nonempty localized path protected from shell redirection')
+    const custom = join(f.root, 'custom Codex configuration')
+    // Nos first: a yes writes the files, and a later run would have nothing left to ask.
+    const runs = {
+      'a custom Codex folder': f.invoke(['--agent', 'codex', '--codex-dir', custom, '--lang', lang], 'n\n'),
+      'a no': f.invoke(['--agent', 'codex', '--lang', lang], 'n\n'),
+      'a yes': f.invoke(['--agent', 'codex', '--lang', lang], 'y\n'),
+      'an apply': f.invoke(['--agent', 'codex', '--lang', lang, '--apply']),
+    }
+    for (const [name, result] of Object.entries(runs)) {
+      assert.equal(result.stderr, '', name)
+      const said = result.stdout.split(/\r?\n/).filter(one => one.includes(missing))
+      assert.equal(said.length, 1, `${name} says it once\n${result.stdout}`)
+      assert.ok(said[0].length < 160, `${name}: ${said[0].length} characters`)
+      assert.ok(!result.stdout.includes('--codex-bin') && !result.stdout.includes(bootstrap[index].codexPath), `${name} leaves no placeholder to edit\n${result.stdout}`)
+    }
     assert.equal(f.commands.calls().length, 0, 'no real host is reached')
   }, [])
+})
+
+const installer = fileURLToPath(new URL('../scripts/setup-agent.mjs', import.meta.url))
+const realHelper = fileURLToPath(new URL('../scripts/setup-codex.mjs', import.meta.url))
+
+// A stand-in for the helper setup starts once per agent. Before it applies an agent it copies what setup has printed so far
+// (stdout goes to a file the test owns) and then waits a moment, as a slow apply would; the apply itself is the real one.
+const slowHelper = (f, out, seen) => {
+  const file = join(f.root, 'slow-helper.mjs')
+  writeFileSync(file, `import { appendFileSync, readFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+const args = process.argv.slice(2)
+if (args.includes('--apply')) {
+  appendFileSync(${JSON.stringify(seen)}, JSON.stringify(readFileSync(${JSON.stringify(out)}, 'utf8')) + '\\n')
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300)
+}
+const child = spawnSync(process.execPath, [${JSON.stringify(realHelper)}, ...args], { encoding: 'utf8', windowsHide: true })
+process.stdout.write(child.stdout)
+process.stderr.write(child.stderr)
+process.exitCode = child.status ?? 1
+`)
+  return file
+}
+
+test('setup --apply prints its first line before a slow step ends, then each agent as it finishes, in every language', () => {
+  for (const [index, lang] of locales.entries()) fixture((setup, f) => {
+    const out = join(f.root, 'stdout.txt'), seen = join(f.root, 'seen.jsonl')
+    writeFileSync(out, '')
+    writeFileSync(seen, '')
+    const helper = slowHelper(f, out, seen)
+    const fd = openSync(out, 'a')
+    let result
+    try {
+      result = spawnSync(process.execPath, [installer, '--home', f.env.HOME, '--data-dir', join(f.root, 'data'), '--progress-file', f.env.CLAUDE_PROGRESS_FILE, '--agent', 'codex,hermes', '--lang', lang, '--apply'],
+        { env: { ...f.env, AGENT_BOARD_TEST_PID: String(process.pid), AGENT_BOARD_SETUP_HELPER: helper }, stdio: ['ignore', fd, 'pipe'], encoding: 'utf8', windowsHide: true, timeout: 60_000 })
+    } finally { closeSync(fd) }
+    assert.equal(result.status, 0, result.stderr)
+    const snapshots = readFileSync(seen, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+    assert.equal(snapshots.length, 2, 'the helper applied two agents')
+    const first = bootstrap[index].applyStart.replace('{count}', '2')
+    const done = host => bootstrap[index].applyAgentDone.replace('{host}', host)
+    assert.equal(snapshots[0], `${first}\n`, 'the first line is on screen before the first slow apply')
+    assert.equal(snapshots[1], `${first}\n${done('Codex')}\n`, 'Codex is called done before the second agent applies')
+    const progress = `${first}\n${done('Codex')}\n${done('Hermes Agent')}\n`
+    const final = readFileSync(out, 'utf8')
+    assert.ok(final.startsWith(progress), `the last agent is called done before the result\n${final}`)
+    const rest = final.slice(progress.length)
+    assert.ok(rest.trim().length > 0 && !rest.includes(done('Codex')), 'the result follows, and no agent is called done twice')
+  })
+})
+
+test('setup --apply goes on to every agent when whatever reads its output has gone', () => {
+  fixture((setup, f) => {
+    const out = join(f.root, 'stdout.txt'), seen = join(f.root, 'seen.jsonl')
+    writeFileSync(out, '')
+    writeFileSync(seen, '')
+    const helper = slowHelper(f, out, seen)
+    const args = [installer, '--home', f.env.HOME, '--data-dir', join(f.root, 'data'), '--progress-file', f.env.CLAUDE_PROGRESS_FILE, '--agent', 'codex,hermes', '--lang', 'en', '--apply']
+    // A parent closes its end of setup's output before setup writes a line, as a pipe into a program that has ended would.
+    const parent = `const child = require('node:child_process').spawn(process.execPath, ${JSON.stringify(args)}, { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true })
+child.stdout.destroy()
+child.on('close', () => {})`
+    const result = spawnSync(process.execPath, ['-e', parent], { env: { ...f.env, AGENT_BOARD_TEST_PID: String(process.pid), AGENT_BOARD_SETUP_HELPER: helper }, encoding: 'utf8', windowsHide: true, timeout: 60_000 })
+    assert.equal(result.error, undefined)
+    const applied = readFileSync(seen, 'utf8').trim().split('\n').filter(Boolean)
+    assert.equal(applied.length, 2, 'both agents were applied after the reader had gone')
+  })
+})
+
+test('a setup --apply of one agent opens with the singular line and calls that agent done once, in every language (#2372)', () => {
+  // Each language gets its own new world, so no case relies on files another one leaves behind.
+  for (const [index, lang] of locales.entries()) fixture((setup, f) => {
+    const out = setup('--agent', 'codex', '--lang', lang, '--apply')
+    const first = bootstrap[index].applyStartOne
+    const done = bootstrap[index].applyAgentDone.replace('{host}', 'Codex')
+    assert.ok(first && first !== bootstrap[index].applyStart, 'the singular line is its own string')
+    const lines = out.split(/\r?\n/)
+    assert.equal(lines[0], first, `the first line is the singular start line\n${out}`)
+    assert.equal(lines.filter(line => line === done).length, 1, `one completion line\n${out}`)
+    assert.equal(lines[1], done, `the completion follows the start line\n${out}`)
+    assert.ok(lines.slice(2).join('\n').trim().length > 0, `the summary follows\n${out}`)
+  })
 })

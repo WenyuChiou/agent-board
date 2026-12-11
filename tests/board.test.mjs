@@ -628,10 +628,10 @@ const run = (lang, args = [], beside = {}, source = FILE, code = BOARD_SCRIPT) =
 
 test('the board script prints the board from the file it was written for, in its language', () => {
   const text = run('en')
-  assert.ok(text.startsWith('Progress  ● 1 waiting'), text)
+  assert.ok(text.startsWith('Progress  ⚠ 1 waiting'), text)
   assert.ok(text.includes('api-gateway · Codex › Rate-limit the public endpoints'), text)
   assert.ok(text.includes('docs-site · Gemini CLI: Fixed 12 broken links.'), text)
-  assert.ok(run('zh-TW').startsWith('進度  ● 1 等你'))
+  assert.ok(run('zh-TW').startsWith('進度  ⚠ 1 等你'))
   assert.ok(run('en', ['--lang', 'zh-CN']).startsWith('进度'))
 })
 
@@ -659,7 +659,7 @@ test('a --serve with an invalid --port says why and what to try without mentioni
 test("the board script does not count a stopped session's question", () => {
   for (const lang of ['en', 'zh-TW', 'zh-CN']) for (const source of [FILE.replace(WAITING_AT, ENDED_AT), FILE.replace('state=waiting', 'state=ended'), FILE.replace('state=waiting', 'state=done')]) {
     const text = run(lang, ['--all'], {}, source)
-    assert.ok(text.startsWith(({ en: 'Progress  ● 0 waiting', 'zh-TW': '進度  ● 0 等你', 'zh-CN': '进度  ● 0 等你' })[lang]), text)
+    assert.ok(text.startsWith(({ en: 'Progress  ⚠ 0 waiting', 'zh-TW': '進度  ⚠ 0 等你', 'zh-CN': '进度  ⚠ 0 等你' })[lang]), text)
     if (!source.includes('state=done')) {
       assert.ok(text.includes(({ en: '1 stopped', 'zh-TW': '1 項已停止', 'zh-CN': '1 项已停止' })[lang]), text)
     }
@@ -683,7 +683,7 @@ test("a done session's open question shows on the terminal board", () => {
 test('the board script leaves out a question a pane on this machine marked answered', () => {
   const answered = JSON.stringify({ answered: ['a1b2c3d4 2 Per-key limit — 100 or 300 a minute?'] })
   const text = run('en', [], { 'progress-answered.json': answered })
-  assert.ok(text.startsWith('Progress  ● 0 waiting'), text)
+  assert.ok(text.startsWith('Progress  ⚠ 0 waiting'), text)
   assert.ok(text.includes('Nothing needs you right now\n1 answered, hidden'), text)
   // Its task stays with the work in progress, no longer saying it waits on you.
   assert.ok(text.includes('Rate-limit the public endpoints') && !text.includes('waiting on you'), text)
@@ -1352,8 +1352,8 @@ test('--chat prints the board as plain text and starts nothing: no page, no brow
   for (const args of [['--chat'], ['--chat', '--serve'], ['--serve', '--chat', '--lan'], ['--chat', '--watch'], ['--chat', '--html'], ['--chat', '--keys', 'down x']]) {
     const ran = chatRun(args, { file: CHAT_PROGRESS })
     assert.equal(ran.status, 0, ran.stderr)
-    assert.ok(ran.stdout.startsWith('Progress  ● 1 waiting  ▸ 1 in progress'), ran.stdout)
-    assert.ok(ran.stdout.includes('● Waiting on you\n  api-gateway · codex › Rate-limit the public endpoints\n    [Choose] Per-key limit — 100 or 300 a minute?\n'), ran.stdout)
+    assert.ok(ran.stdout.startsWith('Progress  ⚠ 1 waiting  ◐ 1 in progress'), ran.stdout)
+    assert.ok(ran.stdout.includes('⚠ Waiting on you\n  api-gateway · codex › Rate-limit the public endpoints\n    [Choose] Per-key limit — 100 or 300 a minute?\n'), ran.stdout)
     assert.ok(ran.stdout.includes('\n▸ docs-site › Fix the broken links — next Open ~'), ran.stdout)
     assert.ok(ran.stdout.includes('set OPENAI_API_KEY=••• and check https://ci.example.com/run?page=2'), ran.stdout)
     assert.ok(!/127\.0\.0\.1|localhost|[?]t=|\u001b|board you can click/i.test(ran.stdout), ran.stdout)
@@ -1498,12 +1498,12 @@ test('--chat shows pending metadata without forwarding a raw user prompt', () =>
 test('--chat leaves out a question marked answered, and a damaged answered list drops none', () => {
   const answered = JSON.stringify({ answered: ['a1b2c3d4 2 Per-key limit — 100 or 300 a minute?'] })
   const hidden = chatRun(['--chat'], { file: CHAT_PROGRESS, beside: { 'progress-answered.json': answered } })
-  assert.ok(hidden.stdout.startsWith('Progress  ● 0 waiting'), hidden.stdout)
+  assert.ok(hidden.stdout.startsWith('Progress  ⚠ 0 waiting'), hidden.stdout)
   assert.ok(!hidden.stdout.includes('Per-key limit') && !hidden.stdout.includes('Waiting on you'), hidden.stdout)
   assert.ok(hidden.stdout.includes('✓ Nothing needs you right now\n1 answered, hidden\n'), hidden.stdout)
   for (const broken of ['{', '', 'not json at all', '{"answered": "a1b2c3d4 2 Per-key limit — 100 or 300 a minute?"}', '{"answered": [1, null]}']) {
     const shown = chatRun(['--chat'], { file: CHAT_PROGRESS, beside: { 'progress-answered.json': broken } })
-    assert.ok(shown.stdout.startsWith('Progress  ● 1 waiting'), `${broken}\n${shown.stdout}`)
+    assert.ok(shown.stdout.startsWith('Progress  ⚠ 1 waiting'), `${broken}\n${shown.stdout}`)
     assert.ok(shown.stdout.includes('[Choose] Per-key limit — 100 or 300 a minute?'), `${broken}\n${shown.stdout}`)
     // Reading it did not write over it.
     assert.deepEqual(shown.wrote, [])
@@ -1526,9 +1526,9 @@ test('--chat names what was done today from the journal, and keeps to one messag
   const small = chatRun(['--chat'], { file: CHAT_PROGRESS, beside: { [`progress-journal-${month}.md`]: journal } })
   assert.ok(small.stdout.includes('\n\n  ✓ docs-site · Fix the broken links: Read the list\n'), small.stdout)
   assert.ok(!small.stdout.includes('Old step') && !/more\n$/.test(small.stdout), small.stdout)
-  assert.ok(small.stdout.startsWith('Progress  ● 1 waiting  ▸ 1 in progress  ⚑ 0 due soon  ✓ 1 done today'), small.stdout)
+  assert.ok(small.stdout.startsWith('Progress  ⚠ 1 waiting  ◐ 1 in progress  ⚑ 0 due soon  ✓ 1 done today'), small.stdout)
   // In the language the board script was written for, or --lang.
-  assert.ok(chatRun(['--chat', '--lang', 'zh-CN'], { file: CHAT_PROGRESS }).stdout.startsWith('进度  ● 1 等你'))
+  assert.ok(chatRun(['--chat', '--lang', 'zh-CN'], { file: CHAT_PROGRESS }).stdout.startsWith('进度  ⚠ 1 等你'))
 })
 
 // Only the named filesystem calls fail, injected before the bundled script loads; not a real
@@ -1971,7 +1971,9 @@ setTimeout(() => process.stdout.write('Redis it is; wiring it up now.\\n'), 1000
       const sent = { host: `127.0.0.1:${port}`, 'x-board-token': token, ...(body === undefined ? {} : { 'content-type': 'application/json' }), ...headers }
       // A connection of its own for each call: a test that blocks on spawnSync past the server's
       // 5 s keep-alive would otherwise reuse a socket the server already closed (ECONNRESET).
-      const req = request({ host: '127.0.0.1', port, method, path: target, headers: sent, agent: false }, res => {
+      const requestPath = method === 'GET' && /^\/api\/board(?:\?|$)/.test(target) && !/[?&]shelves=/.test(target)
+        ? `${target}${target.includes('?') ? '&' : '?'}shelves=all` : target
+      const req = request({ host: '127.0.0.1', port, method, path: requestPath, headers: sent, agent: false }, res => {
         let data = ''
         res.setEncoding('utf8')
         res.on('data', chunk => (data += chunk))
@@ -3810,7 +3812,8 @@ const pageDom = async (html, first, { post, confirm, messaging, copyAllowed = fa
       this.childNodes = this.childNodes.filter(one => one !== child)
     }
     insertAdjacentElement(position, child) {
-      assert.equal(position, 'afterend')
+      // Beside an element, before or after it: the tests read the page by part, not by order (#2327).
+      assert.ok(position === 'afterend' || position === 'beforebegin', position)
       get('main').appendChild(child)
     }
     get firstChild() { return this.childNodes[0] ?? null }
@@ -3949,6 +3952,7 @@ const pageDom = async (html, first, { post, confirm, messaging, copyAllowed = fa
   let scheduled, pollMs
   const delays = []
   const timedOut = []
+  const notesTimedOut = []
   // A send to a connected session that gets no answer is tried again every 2 s (#1843); a test fires the next try.
   const retries = []
   const windowEvents = {}
@@ -3982,6 +3986,7 @@ const pageDom = async (html, first, { post, confirm, messaging, copyAllowed = fa
       if (run.name === 'refresh') { scheduled = run; pollMs = delay }
       // A press that gets no answer sets its own timer (#1830); a test fires it by name.
       if (run.name === 'actTimedOut') timedOut.push(run)
+      if (run.name === 'contextTimedOut' || run.name === 'searchTimedOut') notesTimedOut.push(run)
       if (run.name === 'retrySend') retries.push(run)
       return 1
     },
@@ -3994,7 +3999,8 @@ const pageDom = async (html, first, { post, confirm, messaging, copyAllowed = fa
           return { ...answer, json: async () => { const data = await answer.json(); return data.model ? { ...data, model: viewed(data.model) } : data } }
         }
         if (target === '/api/agents') return { ok: true, json: async () => ({ rows: [] }) }
-        requests.push({ path: target, body: JSON.parse(options.body) })
+        // A GET (an item the page opens, #2143) has no body.
+        requests.push({ path: target, body: options.body === undefined ? undefined : JSON.parse(options.body) })
         sent.push({ path: target, headers: options.headers, keepalive: options.keepalive })
         if (post) return post(requests.at(-1))
         return { ok: true, json: async () => ({ note: '' }) }
@@ -4045,6 +4051,7 @@ const pageDom = async (html, first, { post, confirm, messaging, copyAllowed = fa
     title: () => document.title,
     delays,
     timePress: () => { timedOut.splice(0).forEach(run => run()) },
+    timeNotes: () => { notesTimedOut.splice(0).forEach(run => run()) },
     retrySend: () => { retries.splice(0).forEach(run => run()) },
     get pollMs() { return pollMs },
     resize: next => { win.innerWidth = next; windowEvents.resize?.() },
@@ -7111,10 +7118,10 @@ require('node:module').syncBuiltinESMExports()
     const origin = new URL(url).origin
     for (let tries = 0; !existsSync(opened) && tries < 50; tries++) await delay(100)
     // The board opens a one-use link with its one-time approval key after the # (D3, #1318), which it
-    // never prints: the origin matches the server, the path is /open/<code>, and nothing gains backticks.
+    // never prints: the origin matches the server, the code is after the # too (#2273), and nothing gains backticks.
     const recorded = readFileSync(opened, 'utf8').split(/\r?\n/).filter(Boolean)
     assert.equal(recorded.length, 1, `one launch: ${JSON.stringify(recorded)}`)
-    assert.match(recorded[0], new RegExp(`^${origin.replace(/\./g, '\\.')}/open/[\\w-]+#k=[\\w-]{32}$`), `the one-use address must not gain backticks: ${recorded[0]}`)
+    assert.match(recorded[0], new RegExp(`^${origin.replace(/\./g, '\\.')}/#o=[\\w-]+&k=[\\w-]{32}$`), `the one-use address must not gain backticks: ${recorded[0]}`)
   } finally {
     await board.end(url ? [url] : [])
   }
@@ -7528,6 +7535,79 @@ test('agent-board stop with a Send to Codex switch stops this file\'s page whate
     assert.equal((await stopCmd()).trim(), EN.serveNoneRunning)
   } finally {
     await board.end([])
+  }
+})
+
+test('stop against a running board of an older build sends one close request and says it stopped (#2435)', { timeout: 40_000 }, async () => {
+  const board = serveIn()
+  const requests = []
+  const fake = createServer((req, res) => {
+    requests.push([req.method, req.url, req.headers['x-board-token']])
+    if (req.url === '/api/ping') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ path: board.path, built: 'synthetic-earlier-build', allowResume: false }))
+    } else if (req.url === '/api/close') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end('{}')
+    } else {
+      res.writeHead(404)
+      res.end()
+    }
+  })
+  try {
+    await new Promise(done => fake.listen(0, '127.0.0.1', done))
+    const { port } = fake.address()
+    const url = `http://127.0.0.1:${port}/?t=synthetic-older`
+    addressFixture(board.served, JSON.stringify({ pid: process.pid, port, url, path: board.path, built: 'synthetic-earlier-build' }))
+    const result = await new Promise(done => {
+      execFile(process.execPath, [board.script, 'stop'], { env: board.env, encoding: 'utf8', timeout: 20_000 }, (error, stdout, stderr) => {
+        done({ code: error?.code ?? 0, stdout, stderr })
+      })
+    })
+    assert.equal(requests.filter(request => request[1] === '/api/close').length, 1, JSON.stringify(requests))
+    assert.equal(result.code, 0, result.stderr)
+    assert.equal(result.stdout.trim(), EN.serveStopped)
+    assert.ok(!existsSync(board.served), 'the address file went with the page')
+  } finally {
+    if (fake.listening) await new Promise(done => fake.close(done))
+    await fs.promises.rm(board.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  }
+})
+
+test('stop against a running board of an older build that refuses to close says it did not stop and exits 1 (#2435)', { timeout: 40_000 }, async () => {
+  const board = serveIn()
+  const requests = []
+  const fake = createServer((req, res) => {
+    requests.push([req.method, req.url, req.headers['x-board-token']])
+    if (req.url === '/api/ping') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ path: board.path, built: 'synthetic-earlier-build', allowResume: false }))
+    } else if (req.url === '/api/close') {
+      res.writeHead(409)
+      res.end()
+    } else {
+      res.writeHead(404)
+      res.end()
+    }
+  })
+  try {
+    await new Promise(done => fake.listen(0, '127.0.0.1', done))
+    const { port } = fake.address()
+    const url = `http://127.0.0.1:${port}/?t=synthetic-older-busy`
+    const address = JSON.stringify({ pid: process.pid, port, url, path: board.path, built: 'synthetic-earlier-build' })
+    addressFixture(board.served, address)
+    const result = await new Promise(done => {
+      execFile(process.execPath, [board.script, 'stop'], { env: board.env, encoding: 'utf8', timeout: 20_000 }, (error, stdout, stderr) => {
+        done({ code: error?.code ?? 0, stdout, stderr })
+      })
+    })
+    assert.equal(requests.filter(request => request[1] === '/api/close').length, 1, JSON.stringify(requests))
+    assert.equal(result.code, 1, result.stderr)
+    assert.equal(result.stdout.trim(), EN.serveNotStopped)
+    assert.equal(readFileSync(board.served, 'utf8'), address)
+  } finally {
+    if (fake.listening) await new Promise(done => fake.close(done))
+    await fs.promises.rm(board.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
   }
 })
 
@@ -9812,7 +9892,8 @@ test('a page whose process runs and whose port takes the connection but says not
 const fetchAt = (host, port, method, target, headers = {}, body) =>
   new Promise((done, fail) => {
     const sent = { host: `${host}:${port}`, ...(body === undefined ? {} : { 'content-type': 'application/json' }), ...headers }
-    const req = request({ host, port, method, path: target, headers: sent }, res => {
+    const requestPath = method === 'GET' && target === '/api/board' ? '/api/board?shelves=all' : target
+    const req = request({ host, port, method, path: requestPath, headers: sent }, res => {
       let data = ''
       res.setEncoding('utf8')
       res.on('data', chunk => (data += chunk))
@@ -12190,7 +12271,7 @@ test('the board script lists stopped tasks only with --all and names how many', 
     const ran = chatRun(args, fixture)
     assert.equal(ran.status, 0, ran.stderr)
     assert.ok(ran.stdout.includes('1 stopped'), ran.stdout)
-    assert.ok(ran.stdout.includes('▸ 0 in progress'), ran.stdout)
+    assert.ok(ran.stdout.includes('◐ 0 in progress'), ran.stdout)
     assert.equal(ran.stdout.includes('Stopped plan'), args.includes('--all') || args.includes('i'), ran.stdout)
     assert.deepEqual(ran.wrote, [])
     assert.deepEqual(ran.modified, [])
@@ -12202,7 +12283,7 @@ test('the board script leaves idle tasks off the board, names how many, and list
   const closed = idleRun([])
   assert.equal(closed.status, 0, closed.stderr)
   assert.ok(closed.stdout.includes('2 idle 7+ days'), closed.stdout)
-  assert.ok(closed.stdout.includes('● 0 waiting') && closed.stdout.includes('▸ 0 in progress'), closed.stdout)
+  assert.ok(closed.stdout.includes('⚠ 0 waiting') && closed.stdout.includes('◐ 0 in progress'), closed.stdout)
   // --print keeps the older-questions shelf open while idle rows stay folded.
   assert.ok(!closed.stdout.includes('Quiet block') && closed.stdout.includes('Publish, OK?'), closed.stdout)
   assert.deepEqual(closed.wrote, [])
@@ -13615,11 +13696,11 @@ test("a Claude card draws the line the board sends, its buttons follow its messa
   await dom.redraw(withReceipt({ status: 'uncertain', error: 'EXPIRED' }, { state: 'unsure', line: EN.statusUnsure(EN.statusWhyExpired), tone: 'alert' }))
   assert.deepEqual(buttons(), [EN.serveCopyMessage])
   const stopped = { state: 'notDelivered', line: EN.statusNotDelivered(EN.statusWhyStopped), tone: 'alert' }
-  await dom.redraw(withReceipt({ status: 'rejected', error: 'STOPPED' }, stopped))
+  await dom.redraw(withReceipt({ status: 'rejected', error: 'STOPPED', isFailed: true }, stopped))
   assert.equal(receipt().textContent, stopped.line)
   assert.ok(buttons().includes(EN.serveCopyMessage))
   // The hub lets go of a finished message's words: with none to copy, no Copy button.
-  await dom.redraw(withReceipt({ status: 'rejected', error: 'STOPPED', text: '' }, stopped))
+  await dom.redraw(withReceipt({ status: 'rejected', error: 'STOPPED', isFailed: true, text: '' }, stopped))
   assert.ok(!buttons().includes(EN.serveCopyMessage))
   await dom.redraw(withReceipt({ status: 'acknowledged', reply: 'on it' }, { state: 'read', line: EN.statusRead('on it'), tone: 'done' }))
   assert.equal(receipt().textContent, EN.statusRead('on it'))
@@ -14154,6 +14235,48 @@ test('tasks done on the away line opens the Done list', async () => {
   let shelf = row
   while (shelf && !(shelf.tag === 'section' && String(shelf.className).startsWith('shelf'))) shelf = shelf.parentNode
   assert.ok(shelf && String(shelf.className).includes('open'), 'the Done list is open')
+})
+
+test('status marks: a task that finished while away carries the new mark through a refresh until the away line goes', async () => {
+  const base = cardsModel('codex')
+  const later = {
+    ...base,
+    asks: [...base.asks, { ...base.asks[0], key: 'ask-2', task: 'Second plan', text: 'Second, OK?' }],
+    groups: [],
+    recent: [{ ...base.groups[0].rows[0] }],
+  }
+  const dom = await awayAfter(base, later, 42)
+  assert.equal(awayLine(dom), 'Away for 42 min · Codex asked a question · 1 task done')
+  const markOf = () => {
+    const row = dom.query('[data-k="row"]')[0]
+    assert.ok(row, 'the finished row is on the page')
+    const under = node => node ? [node, ...(node.childNodes ?? []).flatMap(under)] : []
+    const mark = under(row).find(node => node.className === 'stmk')
+    return { row: row.getAttribute('data-mark'), mark: mark?.getAttribute('data-mark'), name: mark?.getAttribute('aria-label'), hidden: mark?.getAttribute('aria-hidden') }
+  }
+  dom.node('away-line-in').querySelectorAll('button').find(button => button.className === 'link').click()
+  await dom.settle()
+  assert.deepEqual(markOf(), { row: 'fresh', mark: 'fresh', name: 'New', hidden: 'false' }, 'the row that finished while away is new')
+  // A refresh that redraws the Done list keeps the mark while the away line shows.
+  await dom.redraw({ ...later, asks: later.asks.map(one => one.key === 'ask-2' ? { ...one, text: 'Second, still OK?' } : one) })
+  await dom.settle()
+  assert.equal(markOf().row, 'fresh', 'a refresh keeps the new mark')
+  // The same task back on the board outside Done (now on the stopped shelf) is not new, though the away line still shows.
+  await dom.redraw({ ...later, recent: [], stopped: [{ ...base.groups[0].rows[0] }] })
+  await dom.settle()
+  const shelf = dom.query('[data-shelf="stopped"]')[0]
+  assert.ok(shelf, 'the stopped shelf is on the page')
+  if (shelf.getAttribute('aria-expanded') !== 'true') shelf.click()
+  await dom.settle()
+  assert.notEqual(markOf().row, 'fresh', 'only a Done row carries the new mark')
+  await dom.redraw(later)
+  await dom.settle()
+  assert.equal(markOf().row, 'fresh', 'back in Done while the away line shows, it is new again')
+  // The × folds the line away, and the row is no longer new.
+  dom.node('away-line-in').querySelectorAll('button').find(button => button.className === 'away-x').click()
+  await dom.settle()
+  assert.equal(awayLine(dom), '')
+  assert.deepEqual(markOf(), { row: '', mark: '', name: '', hidden: 'true' }, 'the new mark goes with the away line')
 })
 
 test('new question cards get the arrive glow once', async () => {
@@ -15068,9 +15191,9 @@ test('the page uses ink for actions and amber only for what needs you', async ()
   assert.ok(html.includes('--act:var(--ink)') && html.includes('--on-act:var(--surface)') && html.includes('--btn-line:'))
   const primary = rules.find(([selector]) => selector === 'button.primary')[1]
   assert.ok(primary.includes('var(--act)') && primary.includes('var(--on-act)'), primary)
-  // Amber marks only what needs the person: the dot beside a count that waits, the tab, the waiting words, the Needs you view, a progress-bar cell for a step that waits on the person (#1085),
+  // Amber marks only what needs the person: the dot beside a count that waits, the tab, the waiting words, a progress-bar cell for a step that waits on the person (#1085),
   // and on the first line the dot beside the Needs you count and the stale pill that asks for a refresh (#1023).
-  assert.deepEqual(using('waiting'), ['.badge:not(.bad)::before', '.pbar .c-w', '.pbar.cont u.c-w', '.pulse-bar .p-need::before', '.pulse-bar .sync-btn.is-stale', '.side .badge:not(.bad)::before', '.s-waiting,.k-confirm,.k-choose,.n-waiting', '.v-needs .inbox-dot'].sort())
+  assert.deepEqual(using('waiting'), ['.badge:not(.bad)::before', '.pbar .c-w', '.pbar.cont u.c-w', '.pulse-bar .p-need::before', '.pulse-bar .sync-btn.is-stale', '.side .badge:not(.bad)::before', '.s-waiting,.k-confirm,.k-choose,.n-waiting'].sort())
   // The blue accent is on the live page only when the person picks the Blue progress-bar style (#1085), and on its swatch in the look menu.
   assert.deepEqual(using('accent'), ['[data-bar="blue"] .pbar .c-x,[data-bar="blue"] .pbar .c-c,[data-bar="blue"] .pbar.cont b,[data-bar="blue"] .pbar.cont u.c-c,[data-sw="blue"] .sw .c-x,[data-sw="blue"] .sw .c-c'], 'the blue accent is only the Blue bar style')
   // The question card's send arrow is an action, so it is ink on the page colour, like a primary button (#1107).
@@ -15078,8 +15201,9 @@ test('the page uses ink for actions and amber only for what needs you', async ()
   assert.ok(arrow.includes('var(--act)') && arrow.includes('var(--on-act)'), arrow)
   // Green is for what is alive, red for what is wrong, and a finished task is muted.
   assert.ok(html.includes('--alive:var(--done)'))
-  // A progress-bar cell for a step that runs (CI, handed over) is alive too (#1085).
-  assert.deepEqual(using('alive'), ['.chip.working::after', '.chip[data-presence="open"]::after,.chip[data-presence="connected"]::after', '.pbar .c-r', '.pbar.cont u.c-r', '.row[data-dot="run"] .row-btn::before', '.s-agent.working .ag::after', '.s-agent[data-presence="open"] .ag::after,.s-agent[data-presence="connected"] .ag::after', '.s-running', '.v-working>svg.i'].sort())
+  // A progress-bar cell for a step that runs (CI, handed over) is alive too (#1085). Rows and the Needs you and
+  // In progress views carry the status marks instead, each in its own colour (#2270).
+  assert.deepEqual(using('alive'), ['.chip.working::after', '.chip[data-presence="open"]::after,.chip[data-presence="connected"]::after', '.pbar .c-r', '.pbar.cont u.c-r', '.s-agent.working .ag::after', '.s-agent[data-presence="open"] .ag::after,.s-agent[data-presence="connected"] .ag::after', '.s-running'].sort())
   for (const selector of ['#offline', '.t-alert', '.badge.bad', '.s-blocked']) assert.ok(using('alert').includes(selector), selector)
   assert.ok(rules.some(([selector, body]) => selector.includes('.s-done') && body.includes('var(--muted)')))
 })
@@ -15550,6 +15674,45 @@ test('the terminal board keeps group headings, --all question shelves and the du
       assert.ok(badgeLine?.includes('…'), `the complete due badge stays after the clipped status: ${screen}`)
     }
   }
+})
+
+test('the compact terminal summary shows each key hint once and drops whole parts', async t => {
+  const { boardScreen, emptyBoardState, buildView, parseProgress, BOARD_ACTIVE_SHOWN, emptyQuestions, observeQuestions } = await sourceBoard()
+  const s = EN
+  const now = Date.parse('2026-10-25T12:00:00Z')
+  const blocks = [
+    ['ended', 'Stopped question', '[?] Keep the draft, OK?'],
+    ['ended', 'Stopped work', '[ ] Review the draft'],
+    ['waiting', 'Answered question', '[?] Use the shorter title, OK?'],
+    ...Array.from({ length: BOARD_ACTIVE_SHOWN + 1 }, (_, i) => ['working', `Active task ${i + 1}`, '[~] Compare the totals']),
+  ].map(([state, title, step], i) => {
+    const id = String(38300001 + i)
+    return `<!-- auto session=${id} agent=codex state=${state} updated=2026-10-25T11:59:00Z -->\n### ${title}\n- ${step}\n<!-- /auto session=${id} -->\n`
+  })
+  const projects = parseProgress(`## Synthetic project\n${blocks.join('')}`)
+  const ledger = observeQuestions(emptyQuestions(), projects, null, [], now - 60_000).ledger
+  const initial = buildView(projects, [], null, now, 0, {}, s, [], {}, ledger)
+  assert.equal(initial.waiting.length, 1)
+  const background = s.backgroundRuns(2, 'just now')
+  const view = { ...buildView(projects, [], null, now, 0, {}, s, [initial.waiting[0].hideKey], {}, ledger), background }
+  assert.equal(view.stoppedAsking, 1)
+  assert.equal(view.older.length, 1)
+  assert.equal(view.hidden.length, 1)
+  assert.equal(view.stopped.length, 2)
+
+  const counts = [s.stoppedAsking(1), s.groupOlderCount(2), s.hiddenCount(1), s.stoppedCount(2)]
+  const hints = [s.boardKeyOlder, s.boardKeyShowHidden, s.boardKeyIdle]
+  for (const [width, expected] of [
+    [80, [...counts.slice(0, 3), '…']],
+    [130, [...counts, s.boardKeyOlder, s.boardKeyShowHidden, '…']],
+    [200, [...counts, ...hints, background]],
+  ]) await t.test(`${width} columns`, () => {
+    const screen = boardScreen(view, [], emptyBoardState, s, { width, isColor: false })
+    const summary = screen.split('\n').find(line => line.startsWith(counts[0]))
+    assert.ok(summary, screen)
+    assert.ok(terminalWidth(summary) <= width, summary)
+    assert.deepEqual(summary.split(' · '), expected)
+  })
 })
 
 // One finished task with no questions is still a report: the printed board must not say
@@ -16197,23 +16360,369 @@ test('the agent first page keeps step notes and card notes on one line with thei
   ].join('\n')
   const { board, model, html } = await groupedPage(source)
   try {
-    const dom = await pageDom(html, model)
+    // The page asks for an item's whole notes when they open (#2143); the board answers it.
+    const dom = await pageDom(html, model, { post: async request => {
+      const answer = await board.call('GET', request.path)
+      return { ok: answer.status < 400, json: async () => answer.json() }
+    } })
     openBoardView(dom, 'all')
     const clips = clipsOf(dom)
     const row = model.groups.flatMap(group => group.rows).find(row => row.title === 'Review the plan')
     const fullStep = `${row.steps[0].text} — ${row.steps[0].note}`
-    for (const whole of [note, context, fullStep]) {
-      const clip = clips.find(node => node.childNodes[0].childNodes.some(child => child.className === 'whole' && child.textContent === whole))
-      assert.ok(clip, whole)
+    // The list carries one line of the notes until they open.
+    assert.equal(row.context, undefined)
+    assert.ok(row.isContextCut && Array.from(row.contextLine).length <= 160 && context.startsWith(row.contextLine.slice(0, -1).trimEnd()), row.contextLine)
+    for (const [whole, shown] of [[note, note], [context, row.contextLine], [fullStep, fullStep]]) {
+      const clip = clips.find(node => node.childNodes[0].childNodes.some(child => child.className === 'whole' && child.textContent === shown))
+      assert.ok(clip, shown)
       assert.equal(clip.open, false)
       const short = clip.childNodes[0].childNodes.find(child => child.className === 'short').textContent
       assert.ok(Array.from(short).length <= 400 && !/[\r\n]/.test(short))
       clip.open = true
       clip.events.toggle()
+      await dom.settle()
+      assert.equal(clip.childNodes[0].childNodes.find(child => child.className === 'whole').textContent, whole)
     }
+    assert.deepEqual(dom.requests.map(request => request.path), [`/api/item?key=${encodeURIComponent(row.key)}`])
     assert.ok(html.includes('white-space:nowrap;overflow:hidden;text-overflow:ellipsis'))
     await dom.redraw(model)
     assert.ok(clipsOf(dom).filter(clip => clips.some(old => old.childNodes[0].textContent === clip.childNodes[0].textContent)).every(clip => clip.open))
+  } finally { await board.close() }
+})
+
+// Notes the list cut (#2143): one task's notes, with a word only past the list's line.
+const cutNotesPage = async () => {
+  const context = `${'Background for the synthetic review '.repeat(8).trim()} quokka-checklist ${'and more synthetic words '.repeat(4).trim()}`
+  const source = [
+    groupedBlock('47700931', 'codex', 'working', 'clip-repo', 'Review the plan', [`> Context: ${context}`, '- [~] Read the synthetic plan']),
+    groupedBlock('47700932', 'codex', 'working', 'clip-repo', 'Other synthetic work', ['- [~] Something else']),
+  ].join('\n')
+  const { board, model, html } = await groupedPage(source)
+  const row = model.groups.flatMap(group => group.rows).find(one => one.title === 'Review the plan')
+  assert.ok(row.isContextCut && !row.contextLine.includes('quokka'), row.contextLine)
+  // Each GET the page sends is answered by the board, or held, or refused, as a test says.
+  const answers = []
+  const asked = async request => {
+    const how = answers.shift() ?? 'board'
+    if (how === 'refuse') return { ok: false, json: async () => ({}) }
+    if (how === 'lose') throw new Error('Synthetic lost connection')
+    const answer = await board.call('GET', request.path)
+    if (how !== 'board') await how
+    return { ok: answer.status < 400, json: async () => answer.json() }
+  }
+  const dom = await pageDom(html, model, { post: asked })
+  openBoardView(dom, 'all')
+  const clipOf = () => clipsOf(dom).find(node => node.childNodes[0].childNodes.some(child => child.className === 'short' && child.textContent === row.contextLine))
+  const wholeOf = clip => clip.childNodes[0].childNodes.find(child => child.className === 'whole').textContent
+  const items = () => dom.requests.filter(request => request.path.startsWith('/api/item'))
+  return { board, model, dom, context, row, answers, clipOf, wholeOf, items }
+}
+
+test('notes still loading when the board is drawn again fill the new box, from one request (#2143)', async () => {
+  const { board, model, dom, context, answers, clipOf, wholeOf, items } = await cutNotesPage()
+  try {
+    let answer
+    answers.push(new Promise(done => { answer = done }))
+    const clip = clipOf()
+    clip.open = true
+    clip.events.toggle()
+    // A changed board, as the next poll brings it, is drawn again.
+    await dom.redraw({ ...model, warning: 'Synthetic change' })
+    const drawn = clipOf()
+    assert.notEqual(drawn, clip)
+    assert.equal(drawn.open, true)
+    answer()
+    await dom.settle()
+    assert.equal(wholeOf(clipOf()), context)
+    assert.equal(items().length, 1)
+  } finally { await board.close() }
+})
+
+test('notes that do not load say so in the open box, and its press asks again (#2143)', async () => {
+  const { board, dom, context, answers, clipOf, wholeOf, items } = await cutNotesPage()
+  try {
+    answers.push('refuse')
+    const clip = clipOf()
+    clip.open = true
+    clip.events.toggle()
+    await dom.settle()
+    const retry = clip.childNodes.find(child => child.tag === 'button')
+    assert.ok(retry && !retry.hidden && retry.textContent === EN.pressFailed, JSON.stringify(clip.childNodes.map(child => [child.tag, child.textContent])))
+    assert.notEqual(wholeOf(clip), context)
+    retry.events.click()
+    await dom.settle()
+    assert.equal(wholeOf(clip), context)
+    assert.equal(retry.hidden, true)
+    assert.equal(items().length, 2)
+  } finally { await board.close() }
+})
+
+test('a search finds a word past the line the list sends of a task\'s notes (#2143)', async () => {
+  const { board, dom, items } = await cutNotesPage()
+  try {
+    assert.ok(shownWords(dom.node('board')).includes('Other synthetic work'))
+    const search = dom.node('side-search')
+    search.value = 'quokka'
+    search.events.input()
+    await dom.settle()
+    const shown = shownWords(dom.node('board'))
+    assert.ok(shown.includes('Review the plan') && !shown.includes('Other synthetic work'), shown)
+    assert.equal(items().length, 1)
+  } finally { await board.close() }
+})
+
+test('a search\'s notes that load under a held press draw the board only once the press ends (#2143)', async () => {
+  const { board, dom, items } = await cutNotesPage()
+  try {
+    dom.pointer('pointerdown', { pointerId: 1 })
+    const search = dom.node('side-search')
+    search.value = 'quokka'
+    search.events.input()
+    await dom.settle()
+    // The notes are in, but while the press holds, the board drawn before they came stays: the word past the line finds nothing yet.
+    assert.equal(items().length, 1)
+    assert.ok(!shownWords(dom.node('board')).includes('Review the plan'), shownWords(dom.node('board')))
+    dom.pointer('pointermove', { pointerId: 1, buttons: 0 })
+    await dom.settle()
+    const shown = shownWords(dom.node('board'))
+    assert.ok(shown.includes('Review the plan') && !shown.includes('Other synthetic work'), shown)
+  } finally { await board.close() }
+})
+
+test('a second box of the same notes, drawn before the first one loaded them, opens to the whole notes with no second request (#2143)', async () => {
+  const context = `${'Background for the synthetic choice '.repeat(8).trim()} wombat-ledger ${'and more synthetic words '.repeat(4).trim()}`
+  const source = groupedBlock('47700941', 'codex', 'waiting', 'clip-repo', 'Choose the plan', [`> Context: ${context}`, '- [?] Approve the synthetic plan?', '- [?] Ship it on Friday?'])
+  const { board, model, html } = await groupedPage(source)
+  try {
+    const items = [...model.asks, ...model.groups.flatMap(group => group.rows)].filter(one => (one.task || one.title) === 'Choose the plan')
+    assert.ok(items.length >= 2 && items.every(one => one.isContextCut && one.contextFp === items[0].contextFp), JSON.stringify(items.map(one => one.key)))
+    const row = items[0]
+    const dom = await pageDom(html, model, { post: async request => {
+      const answer = await board.call('GET', request.path)
+      return { ok: answer.status < 400, json: async () => answer.json() }
+    } })
+    openBoardView(dom, 'all')
+    const boxes = clipsOf(dom).filter(node => node.childNodes[0].childNodes.some(child => child.className === 'short' && child.textContent === row.contextLine))
+    assert.ok(boxes.length >= 2, `${boxes.length} boxes of the notes`)
+    const wholeOf = clip => clip.childNodes[0].childNodes.find(child => child.className === 'whole').textContent
+    const asked = () => dom.requests.filter(request => request.path.startsWith('/api/item'))
+    boxes[0].open = true
+    boxes[0].events.toggle()
+    await dom.settle()
+    assert.equal(wholeOf(boxes[0]), context)
+    boxes[1].open = true
+    boxes[1].events.toggle()
+    await dom.settle()
+    assert.equal(wholeOf(boxes[1]), context)
+    assert.equal(asked().length, 1)
+  } finally { await board.close() }
+})
+
+test('a search whose notes are refused, or whose connection is lost, says so under the search box, and its press asks again (#2143)', async () => {
+  const { board, dom, answers, items } = await cutNotesPage()
+  try {
+    const retry = dom.node('side-search-retry')
+    assert.equal(retry.hidden, true)
+    answers.push('refuse')
+    const search = dom.node('side-search')
+    search.value = 'quokka'
+    search.events.input()
+    await dom.settle()
+    assert.equal(items().length, 1)
+    assert.equal(retry.hidden, false)
+    assert.ok(!shownWords(dom.node('board')).includes('Review the plan'))
+    answers.push('lose')
+    retry.events.click()
+    await dom.settle()
+    assert.equal(items().length, 2)
+    assert.equal(retry.hidden, false)
+    retry.events.click()
+    await dom.settle()
+    assert.equal(items().length, 3)
+    assert.equal(retry.hidden, true)
+    const shown = shownWords(dom.node('board'))
+    assert.ok(shown.includes('Review the plan') && !shown.includes('Other synthetic work'), shown)
+  } finally { await board.close() }
+})
+
+// A page whose GETs the board answers, each held until the test lets it go when it asks to.
+const heldNotesPage = async source => {
+  const { board, model, html } = await groupedPage(source)
+  const holds = []
+  const boardReads = []
+  const dom = await pageDom(html, model, {
+    post: async request => {
+      const answer = await board.call('GET', request.path)
+      const hold = holds.shift()
+      if (hold) await hold
+      return { ok: answer.status < 400, json: async () => answer.json() }
+    },
+    // Each board read the page asks for is counted; it answers with the board the page first drew.
+    currentModel: () => { boardReads.push(1); return model },
+  })
+  openBoardView(dom, 'all')
+  const boxesOf = line => clipsOf(dom).filter(node => node.childNodes[0].childNodes.some(child => child.className === 'short' && child.textContent === line))
+  const wholeOf = clip => clip.childNodes[0].childNodes.find(child => child.className === 'whole').textContent
+  const asked = prefix => prefix === '/api/board' ? boardReads : dom.requests.filter(request => request.path.startsWith(prefix))
+  const openBox = box => { box.open = true; box.events.toggle() }
+  // A few turns of the event loop, for while a held request keeps dom.settle() waiting.
+  const turns = async () => { for (let n = 0; n < 5; n++) await new Promise(done => setImmediate(done)) }
+  return { board, model, dom, holds, boxesOf, wholeOf, asked, openBox, turns }
+}
+
+test('notes that changed under one item while another with the same notes waits on its request fill neither box with the wrong notes (#2143)', async () => {
+  const context = `${'Background for the synthetic twins '.repeat(8).trim()} narwhal-index ${'and more synthetic words '.repeat(4).trim()}`
+  const changed = `${'Changed background for the synthetic twin '.repeat(8).trim()} pelican-index`
+  const blocks = notes => [
+    groupedBlock('47700951', 'codex', 'working', 'clip-repo', 'First twin', [`> Context: ${notes}`, '- [~] Read the synthetic plan']),
+    groupedBlock('47700952', 'codex', 'working', 'clip-repo', 'Second twin', [`> Context: ${context}`, '- [~] Read the synthetic plan']),
+  ].join('\n')
+  const { board, model, dom, holds, boxesOf, wholeOf, asked, openBox, turns } = await heldNotesPage(blocks(context))
+  try {
+    const rows = model.groups.flatMap(group => group.rows).filter(one => one.title.endsWith(' twin'))
+    assert.ok(rows.length === 2 && rows.every(one => one.isContextCut && one.contextFp === rows[0].contextFp), JSON.stringify(rows.map(one => one.contextFp)))
+    const boxes = boxesOf(rows[0].contextLine)
+    assert.equal(boxes.length, 2)
+    const first = boxes.find(box => String(box.getAttribute?.('data-k') ?? '').includes('First twin')) ?? boxes[0]
+    const second = boxes.find(box => box !== first)
+    // The first twin's notes change before the page hears of it; its request is held while the second box opens.
+    writeFileSync(board.path, blocks(changed))
+    let release
+    holds.push(new Promise(done => { release = done }))
+    const boardsBefore = asked('/api/board').length
+    openBox(first)
+    await turns()
+    openBox(second)
+    await turns()
+    release()
+    await dom.settle()
+    // The second box asked for its own notes and shows them; the first shows no one's notes and the board is asked again.
+    assert.equal(wholeOf(second), context)
+    assert.notEqual(wholeOf(first), context)
+    assert.notEqual(wholeOf(first), changed)
+    // The first box keeps its line and offers the press.
+    assert.equal(first.childNodes.find(child => child.tag === 'button')?.hidden, false)
+    assert.ok(asked('/api/item').length >= 2)
+    assert.ok(asked('/api/board').length > boardsBefore)
+  } finally { await board.close() }
+})
+
+test('a card opened after its task left, whose key now names a twin, does not show the twin\'s notes (#2143)', async () => {
+  const first = `${'Background for the first synthetic twin '.repeat(8).trim()} walrus-index`
+  const second = `${'Background for the second synthetic twin '.repeat(8).trim()} heron-index`
+  const one = groupedBlock('47700961', 'codex', 'working', 'clip-repo', 'Same title', [`> Context: ${first}`, '- [~] Read the synthetic plan'])
+  const two = groupedBlock('47700962', 'cursor', 'working', 'clip-repo', 'Same title', [`> Context: ${second}`, '- [~] Read the other plan'])
+  const { board, model, dom, boxesOf, wholeOf, asked, openBox } = await heldNotesPage([one, two].join('\n'))
+  try {
+    const rows = model.groups.flatMap(group => group.rows).filter(row => row.title === 'Same title')
+    assert.equal(rows.length, 2)
+    const gone = rows.find(row => row.contextLine.startsWith('Background for the first'))
+    assert.notEqual(gone.key, rows.find(row => row !== gone).key)
+    // The first task leaves the file; its key now names the twin before the page redraws.
+    writeFileSync(board.path, two)
+    // The server now answers the old key with the twin's notes.
+    const answer = (await board.call('GET', `/api/item?key=${encodeURIComponent(gone.key)}`))
+    assert.equal(answer.status, 200, answer.body.slice(0, 200))
+    assert.equal(answer.json().item.context, second)
+    const boardsBefore = asked('/api/board').length
+    const [box] = boxesOf(gone.contextLine)
+    openBox(box)
+    await dom.settle()
+    assert.notEqual(wholeOf(box), second)
+    assert.equal(asked('/api/item').length, 1)
+    assert.ok(asked('/api/board').length > boardsBefore)
+  } finally { await board.close() }
+})
+
+test('a notes request that does not answer says the notes are loading, then offers a press that asks again (#2143)', async () => {
+  const { board, dom, context, answers, clipOf, wholeOf, items } = await cutNotesPage()
+  try {
+    let release
+    answers.push(new Promise(done => { release = done }))
+    const turns = async () => { for (let n = 0; n < 5; n++) await new Promise(done => setImmediate(done)) }
+    const clip = clipOf()
+    const loadingOf = () => clip.childNodes.find(child => child.className === 'context-loading')
+    const retryOf = () => clip.childNodes.find(child => child.tag === 'button')
+    clip.open = true
+    clip.events.toggle()
+    await turns()
+    assert.equal(loadingOf().hidden, false)
+    assert.equal(retryOf(), undefined)
+    // Reopening the box while the request hangs does not look complete either.
+    clip.open = false
+    clip.events.toggle()
+    clip.open = true
+    clip.events.toggle()
+    await turns()
+    assert.equal(loadingOf().hidden, false)
+    assert.notEqual(wholeOf(clip), context)
+    dom.timeNotes()
+    await turns()
+    assert.equal(loadingOf().hidden, true)
+    assert.equal(retryOf().hidden, false)
+    // The press asks again while the first request still hangs, and the second answer fills the box.
+    retryOf().events.click()
+    await turns()
+    assert.equal(items().length, 2)
+    assert.equal(loadingOf().hidden, false)
+    // Settle the second request only; the first is still held.
+    for (let n = 0; n < 200 && wholeOf(clip) !== context; n++) await delay(10)
+    assert.equal(wholeOf(clip), context)
+    assert.equal(loadingOf().hidden, true)
+    assert.equal(retryOf().hidden, true)
+    release()
+    await dom.settle()
+    assert.equal(wholeOf(clip), context)
+    assert.equal(items().length, 2)
+  } finally { await board.close() }
+})
+
+test('a search whose notes do not answer times out to the retry under the search box, and its press asks again (#2143)', async () => {
+  const { board, dom, answers, items } = await cutNotesPage()
+  try {
+    let release
+    answers.push(new Promise(done => { release = done }))
+    const turns = async () => { for (let n = 0; n < 5; n++) await new Promise(done => setImmediate(done)) }
+    const retry = dom.node('side-search-retry')
+    const search = dom.node('side-search')
+    search.value = 'quokka'
+    search.events.input()
+    await turns()
+    assert.equal(items().length, 1)
+    assert.equal(retry.hidden, true)
+    dom.timeNotes()
+    await turns()
+    assert.equal(retry.hidden, false)
+    // The press asks again while the first request still hangs, and the second answer finds the task.
+    retry.events.click()
+    for (let n = 0; n < 200 && !shownWords(dom.node('board')).includes('Review the plan'); n++) await delay(10)
+    assert.equal(items().length, 2)
+    assert.equal(retry.hidden, true)
+    const shown = shownWords(dom.node('board'))
+    assert.ok(shown.includes('Review the plan') && !shown.includes('Other synthetic work'), shown)
+    // The first answer, when it lands late, changes nothing.
+    release()
+    await dom.settle()
+    assert.equal(retry.hidden, true)
+    assert.equal(items().length, 2)
+  } finally { await board.close() }
+})
+
+test('notes the person opened are searched at once, with no second request (#2143)', async () => {
+  const { board, dom, clipOf, items } = await cutNotesPage()
+  try {
+    const clip = clipOf()
+    clip.open = true
+    clip.events.toggle()
+    await dom.settle()
+    assert.equal(items().length, 1)
+    const search = dom.node('side-search')
+    search.value = 'quokka'
+    search.events.input()
+    await dom.settle()
+    const shown = shownWords(dom.node('board'))
+    assert.ok(shown.includes('Review the plan') && !shown.includes('Other synthetic work'), shown)
+    assert.equal(items().length, 1)
   } finally { await board.close() }
 })
 
