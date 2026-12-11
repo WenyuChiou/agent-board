@@ -4,6 +4,86 @@ What changed for the person using Agent Board, one line per change, newest versi
 
 ## 0.26.0 — 2026-12-06
 
+Not working in this pre-release (copy your answer from the board and paste it into the app instead):
+
+- The Claude desktop app's Code tab (#1842, #286): an answer sent from the board is refused, the card says "Not delivered", and the session gets nothing, so use Copy message and paste it into the tab. The board pane does not show there either; the plugin's board tool opens the board page in a browser window.
+- The Antigravity desktop app (#1838): an answer sent from the board shows "Queued · at its next turn", but the next turn did not receive it, so type or paste your answer into the app's window.
+- The Codex desktop app (#1840): the reply route did not pass a live run on this version, and the card says the answer is sent once the app is fully quit, so while the app is open, paste your answer into the thread.
+
+- A board answer reaches a Codex CLI session that Codex's background service ended, by resuming it in the background (#2131).
+
+- The board page loads a task's whole notes only when they open, and answers in about a quarter of the time on a very large board (#2202).
+
+- The board page's first answer is 200 KB or less on a very large board; folded shelves load their rows when you open them (#2333).
+
+- The Needs you and In progress tabs, the sidebar and the rows show one set of four coloured status marks, each its own shape (#2278).
+
+- The Needs you rows show their answer buttons whole at 1280 px (#2319).
+
+- Needs you rows keep the project readable, and an opened card shows every choice (#2328).
+
+- A press that a stuck lock refused shows its note even when the lock clears before the next read (#2330).
+
+- An answer reads Answered only after a report the board can trust, not one stamped ahead of the board's clock (#2331).
+
+- A Claude card offers Send again when its turn ended uncertain (#2340).
+
+- A second Send with the same words after an earlier one settled goes out as a new message (#2344).
+
+- An answered Codex or Cursor question stays gone after its entries leave the progress file (#2341).
+
+- One Codex app question shows as one card, not two (#2429).
+
+- A message from another agent reaches the receiving agent with a neutral note, not the instruction to treat it as a reply you typed (#2338).
+
+- A handoff note is not delivered a second time when a conversation's winning entry changes (#2339).
+
+- A Codex session's Stop keeps its answer receipt when the board's progress file is busy at that moment (#2324).
+
+- The board page keeps answering when another program holds a question file's lock (#2343).
+
+- With a stuck lock, the terminal board waits once per run, not on every key (#2299).
+
+- The terminal board's summary line shows each key hint once and fits the width (#2323).
+
+- A write that meets the lock of a program that just ended says to try again in 30 seconds, and doctor reports that lock instead of OK (#2335).
+
+- Doctor says each problem in plain words and names the command to run (#2388).
+
+- Doctor reports a failed receiver mailbox call and a failed host lookup instead of OK (#2395).
+
+- Doctor reads a timed-out wait, hold or hand-over hook as a message that may not have arrived (#2398).
+
+- An option before the command, as in --lang zh-CN doctor, runs the command (#2321).
+
+- An unchanged Codex install skips the trust step again, and setup starts no program before your yes (#2230).
+
+- A missing Codex is said once in one short line, and setup --apply says what it is doing before a slow step (#2336).
+
+- Setup's update writes that Windows refuses for a moment are retried and land (#2337).
+
+- Remove says the direct command stops working in every terminal and names the moved-aside locks; an update names the AIs whose files it changed (#2332).
+
+- Remove's closing text and the reply after a plugin update are shorter (#2369).
+
+- A host folder under a data folder outside this home keeps its notice and is not updated without asking (#2357).
+
+- /progress connect remove also stops the board page its board script served (#2410).
+
+- The plugin remove's page stop ignores your NODE_OPTIONS preloads, so it stops the page and loads no file from the temp folder (#2421).
+
+- A board page starting during /progress connect remove stops itself instead of running on without its board script (#2422).
+
+- agent-board --stop on a running board of an older build says it stopped (#2437).
+
+- The board's window title no longer shows its one-use code (#2277).
+
+- A headless agy -p run that ends on a question returns within the 30 s hold, not after hours (#2352).
+
+- A codex exec run with no parent session shows on the board's Background runs line (#2279).
+
+- A Hermes whose busy flag cannot be read takes no board message (#2425).
+
 - A question you wrote by hand leaves Needs you once a later step in its task is under way, done or handed over, or once the step itself was rewritten; it stays answerable under Earlier (#2292).
 
 - Needs you shows only current asks: the last 5 days, at most 5 cards, newest first (#2274).
@@ -286,6 +366,15 @@ What changed for the person using Agent Board, one line per change, newest versi
 
 Maintenance (no change you will notice):
 
+- The CLI parity run for each agent on main is recorded, and its parts 5, 6 and 7 add Claude Code and cursor-agent after sign-in, the desktop apps on the owner's install, and the Code tab and Antigravity app (#2423, #2424, #2428, #2430).
+- Tests: Archive now and a row's Archive are checked with the mouse and with Enter (#2326), and one-line row heights are compared within 0.5 px (#2436).
+- Tests: three board tests that failed now and then on CI wait on nothing outside their control (#2294), and four slow board and four slow approvals test files run within their Windows CI time lines again (#2405, #2408).
+- Tests: the terminal remove tests show why they ended early, pass the whole run to the splitter, and remove a home only after Windows has closed the served board's handles (#2351, #2355, #2358, #2389).
+- Tests: the messaging soak's receivers register on a recorded route and its provoked sends hold the target's receiver, and the page server's memory check tells a server that keeps growing after the archive (#2394, #2400, #2404).
+- Tests: a one-target apply opens with the singular line in every language, the ended-thread board test reads the whole board, and the capture backoff and first-busy exit assertions are tighter (#2413, #2419, #2354).
+- Tests: one life-cycle rehearsal walks setup to removal for setup and plugin installs (#2253).
+- CI: the Windows board set runs in fifteen parts and the Ubuntu set in four (#2264, #2403).
+- The start guard refuses a start call split across two lines (#2342).
 - The CHANGELOG fold names a squash merge that has no type before its number (#2073).
 - A time record for the question card test on Windows keeps main's time budget check passing (#2062).
 - A pull request approval counts only when it names the full commit id (#1983).
