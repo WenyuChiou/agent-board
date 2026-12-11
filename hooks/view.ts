@@ -308,7 +308,9 @@ export type View = {
   recent: DoneItem[]
   recentAsking?: TaskRow[]
   doneRows?: TaskRow[]
-  finished?: Array<DoneItem & { at: number; agent: string; isOwn?: true; dir: string | null; sessionId?: string }>
+  // turnEndedAt: when an agent's block last said its turn was over (not at work, or its process gone), by the writer's own
+  // clock; absent for a stamp ahead of the board's. The board refuses an answer queued before it as moved on (#2431).
+  finished?: Array<DoneItem & { at: number; agent: string; isOwn?: true; dir: string | null; sessionId?: string; turnEndedAt?: number }>
   unreadable?: string[]
   health?: string[]
 }
@@ -1038,7 +1040,7 @@ export const buildView = (
   const due: Array<TaskRow & { days: number }> = []
   const active: Array<TaskRow & { rank: number; order: number }> = []
   const recent: Array<DoneItem & { at: number }> = []
-  const finished: Array<DoneItem & { at: number; agent: string; isOwn?: true; dir: string | null; sessionId?: string }> = []
+  const finished: NonNullable<View['finished']> = []
   const doneRows: TaskRow[] = []
   const idle: TaskRow[] = []
   const stopped: Array<{ row: TaskRow; updated: number }> = []
@@ -1402,6 +1404,7 @@ export const buildView = (
             agent: agentOf(task),
             ...(isManual ? { isOwn: true as const } : {}),
             ...(task.auto === null ? {} : { sessionId: task.auto.resume ?? task.auto.session }),
+            ...(task.auto !== null && (task.auto.state !== 'working' || isGone) && !clock.isFuture && Number.isFinite(updated) && updated > 0 ? { turnEndedAt: updated } : {}),
             dir: effectiveDir,
             questions: isInactive ? unresolved : [],
           })

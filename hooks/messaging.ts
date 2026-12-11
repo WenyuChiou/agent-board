@@ -64,7 +64,8 @@ export type Message = {
   leftAt?: number
   // When the hook mailbox this message waits in lapsed with it still queued (#1432): the computer slept or the store could not
   // be written, so the renewal did not land, which is no sign that the session ended. The message stays queued, with no time
-  // limit, until the same session opens its mailbox again (enrollMailbox clears the stamp) or really ends (SessionEnd).
+  // limit, until the same session opens its mailbox again (enrollMailbox clears the stamp) or really ends (SessionEnd). An
+  // answer is refused sooner when the session's task reports Done after it (settleDone, #2431).
   lapsedAt?: number
   // When the Antigravity sidecar started a wake for this message, and what it reported of it (#1396); the first report
   // stays. A field of its own, so OpenCode's `attempted` rules (release, lapse, settle) never read an Antigravity wake.
@@ -524,7 +525,30 @@ export const claimMessages = (state: MessageState, target: Connection, now: numb
   }))
   return { state: { ...current, messages: current.messages.map(one => claimed.find(message => message.id === one.id) ?? one) }, messages: claimed }
 }
-export const messageReceipt = (state: MessageState, target: Connection, input: Record<string, unknown>, now: number): MessageState => {
+// A session whose task the board lists under Done, and when its block last said the session's turn was over (#2431): the
+// writer's own time, from a block not at work and not stamped ahead of the board's clock (hooks/view.ts, `turnEndedAt`).
+export type DoneReport = { agent: string; session: string; at: number }
+// A hook writes its block before it takes a message (#319), within its time limit (the longest that takes, Codex's Stop, is
+// 10 s: hooks/hook-safety.ts). A done report younger than this may be from a turn whose take is still on its way.
+export const DONE_SETTLE_MS = 30_000
+// An answer still queued for a session whose task reported Done after it was queued was not taken by the turn that ended,
+// and a finished task has no turn waiting for it: it is refused as moved on, as a later turn's step end refuses one (#319),
+// so nothing hands it over later and nothing says it waits for ever (#2431). A message that answers no question (a next
+// instruction to a finished task) stays queued, and so does an answer whose question still has a card (`isShown`), which
+// still shows its status; a message something took, or that is finished, is not changed. A message handed back to the queue
+// after the report (`updated` later) waits for the next report.
+export const settleDone = (state: MessageState, done: readonly DoneReport[], isShown: (questionId: string) => boolean, now: number): MessageState => {
+  const isMovedOn = (one: Message): boolean => one.status === 'queued' && one.answers !== undefined && !isAcceptedOnce(one) && !isShown(one.answers)
+    && done.some(report => address(report.agent || 'claude', report.session) === one.to && report.at > one.updated && now - report.at >= DONE_SETTLE_MS)
+  if (!state.messages.some(isMovedOn)) return state
+  return { ...state, messages: state.messages.map(one => {
+    if (!isMovedOn(one)) return one
+    // A stamp that kept a queued message waiting for its session (#318, #1432) says nothing once it is refused.
+    const { leftAt: _leftAt, lapsedAt: _lapsedAt, holdUntil: _holdUntil, ...rest } = one
+    return settled({ ...rest, status: 'rejected' as const, error: MOVED_ON, updated: now })
+  }) }
+}
+export const messageReceipt =(state: MessageState, target: Connection, input: Record<string, unknown>, now: number): MessageState => {
   if (target.contested) throw new Error('CONTESTED')
   messageFields(input, ['id', 'nonce', 'status', 'reply', 'error'])
   const id = messageId(input.id)

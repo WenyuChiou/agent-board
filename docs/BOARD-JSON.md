@@ -83,6 +83,7 @@ Keys are English camelCase; values use the board's selected language. Every stri
 | `title` | Finished task title. |
 | `agent` | The agent identifier, or an empty string when hand-kept or not reported. |
 | `age` | The page's relative age wording, or its localized unknown-time label. |
+| `message` | Optional. The status of the last message the board sent to the finished task's session, in the same form as on working, waiting and stopped rows. An answer the task's last turn did not take reads `notDelivered` once the running board has refused it ([MESSAGING.md](MESSAGING.md)). Absent for hand-kept work, with no messages file, no such message, or one taken back after it was handed out. |
 
 ## Finished tasks (`--days N`)
 
