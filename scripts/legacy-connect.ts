@@ -1,4 +1,4 @@
-import { CODEX_RECORD_LIMIT, reporterPs1, reporterSh, agentHooks, codexWorkerCommands, setupOwnership, setupBoardUpdate, boardLangOf, boardScriptFor, connectDataRoots, connectPath, COLLISION, DELETE, generatedFile, hasAntigravityHook, hasInstallerAntigravityHook, hasOurHook, HOOK_WORKER, isInstallerSkill, isNodeSupported, isReleased, isReleasedBoard, NODE_MIN, OPENCLAW_MIN, openclawSavedBy, openclawTooOld, setupAgents, setupLines, setupProblemText, worseHook } from '../hooks/connect-pure'
+import { CODEX_RECORD_LIMIT, reporterPs1, reporterSh, agentHooks, codexWorkerCommands, setupOwnership, setupBoardUpdate, setupRecordUpdate, boardLangOf, boardScriptFor, connectDataRoots, connectPath, COLLISION, DELETE, generatedFile, hasAntigravityHook, hasInstallerAntigravityHook, hasOurHook, HOOK_WORKER, isInstallerSkill, isNodeSupported, isReleased, isReleasedBoard, NODE_MIN, OPENCLAW_MIN, openclawSavedBy, openclawTooOld, setupAgents, setupLines, setupProblemText, worseHook } from '../hooks/connect-pure'
 import type { AgentSetup, ConnectContext, HookState, SetupNotice, SetupProblem, SetupState } from '../hooks/connect-pure'
 import { langOf, STRINGS } from '../hooks/strings'
 import type { ConnectTransaction, LegacyConnectRequest } from './connect-transaction'
@@ -8,7 +8,7 @@ import { codexFallbackCommand, managedFallback } from '../hooks/codex-fallback'
 import { hermesHome as defaultHermesHome } from '../hooks/hermes-home'
 import { sha256 } from '../hooks/sha256'
 import { hookWorker } from '../hooks/hook-safety'
-import { encodedCommandText } from '../hooks/local-agents'
+import { encodedCommandText, localAgents } from '../hooks/local-agents'
 import { boardPromptHelper, boardRequestWords, deliveryRequestWords } from '../hooks/board-commands'
 
 const stringsIn = (value: unknown, into = new Set<string>()): Set<string> => {
@@ -213,19 +213,31 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
   // Setup's skill and hooks run setup's own board script, not this one (#2432), so after the plugin updates they would start
   // an older board on a page of its own. A copy a release wrote as it is takes this build, in the form setup writes it, and is
   // never recorded as ours: a remove leaves it to setup. One the person edited, or a newer one, stays and is named.
+  // Setup's removal takes only the bytes its record names, so each of setup's records that names the bytes read here takes
+  // the new bytes first; a run stopped between the two finds those records already moved and writes the script.
   if (!remove) for (const file of setupBoards) {
     if (connectPath(file, isWin) === connectPath(board, isWin) || !existsSync(file)) continue
     let isReading = true
+    let current = file
     try {
       const before = readLocal(file)
+      const folder = file.slice(0, file.lastIndexOf(sep))
+      const after = setupBoardUpdate(before, folder, bundle, isWin)
+      const records = after === null || after === before ? [] : localAgents.map(agent => [folder, `install-${agent}.json`].join(sep)).filter(record => existsSync(record)).map(record => {
+        current = record
+        return [record, setupRecordUpdate(readLocal(record), file, sha256(before), sha256(after), isWin)] as const
+      })
       isReading = false
-      const after = setupBoardUpdate(before, file.slice(0, file.lastIndexOf(sep)), bundle, isWin)
       if (after === null) warn(`setupBoardKept:${file}`, { message: 'connectSetupBoardKept', args: [file] })
-      else if (after !== before) writeFile(file, after)
+      else if (after !== before) {
+        for (const [record, text] of records) if (text !== undefined) { current = record; writeFile(record, text) }
+        current = file
+        writeFile(file, after)
+      }
     } catch (error) {
       if (error instanceof Error && error.message === 'RECOVERY_CONFLICT') throw error
-      if (isReading) warn(`unreadable:${file}`, { message: 'connectBoardReadFailed', args: [file] })
-      else warn(`writeFailed:${file}`, { message: 'connectBoardFailed', args: [file] })
+      if (isReading) warn(`unreadable:${current}`, { message: 'connectBoardReadFailed', args: [current] })
+      else warn(`writeFailed:${current}`, { message: 'connectBoardFailed', args: [current] })
     }
   }
   // A file with none of ours is left as it is: taking nothing out could still reformat it.

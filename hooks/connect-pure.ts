@@ -1205,6 +1205,21 @@ export const setupBoardUpdate = (text: string, root: string, code: string, isWin
   return `${prefix}${JSON.stringify({ hookVersion: HOOK_VERSION, path, codexRoot, lang })}\n${code}`
 }
 
+// Setup's install record `text` with the board script's entry moved from `before` (the SHA-256 of the bytes a connect read)
+// to `after` (of the bytes it writes), in the form setup writes a record, so setup's removal, which takes only the recorded
+// bytes, still takes the script (#2432). The record is setup's own file, which setup reads with JSON.parse, so writing it
+// in that form keeps everything it held. undefined when it names the script with other bytes, or not at all: it stays.
+export const setupRecordUpdate = (text: string, script: string, before: string, after: string, isWindows: boolean): string | undefined => {
+  let record: unknown
+  try { record = JSON.parse(text) } catch { return undefined }
+  if (record === null || typeof record !== 'object' || Array.isArray(record)) return undefined
+  const files = (record as { files?: unknown }).files
+  if (files === null || typeof files !== 'object' || Array.isArray(files)) return undefined
+  const entry = Object.keys(files).find(file => connectPath(file, isWindows) === connectPath(script, isWindows))
+  if (entry === undefined || (files as Record<string, unknown>)[entry] !== before) return undefined
+  return `${JSON.stringify({ ...record, files: { ...files, [entry]: after } }, null, 2)}\n`
+}
+
 // The board script needs this Node.js or newer (the README says so): its commands run it, and
 // so does the terminal board. The reporting hooks do not.
 export const NODE_MIN = 18

@@ -1457,6 +1457,32 @@ for (const [agent, skillPath] of [['codex', ['.agents', 'skills']], ['antigravit
   assert.equal(readFileSync(skillFile, 'utf8'), skill)
 }))
 
+test("after setup 0.25.1 and a connect that updates its board script, setup's removal takes the script and nothing of the person's", () => withSetup('codex', ({ f, run, setup, recordFile }) => {
+  const { script, current, head } = setupBoard(f)
+  // Setup 0.25.1's install: its script, and its record naming those bytes, in setup's own form.
+  const old = head + taggedBoard(...SETUP_0_25_1)
+  writeFileSync(script, old)
+  const record = JSON.parse(readFileSync(recordFile, 'utf8'))
+  writeFileSync(recordFile, `${JSON.stringify({ ...record, files: { ...record.files, [script]: digest(old) } }, null, 2)}\n`)
+  const notes = join(f.home, '.agent-board', 'my-notes.txt')
+  writeFileSync(notes, 'the person\'s own file in setup\'s folder\n')
+  const output = run('connect')
+  assert.equal(digest(readFileSync(script, 'utf8')), digest(current), 'the connect updates the script')
+  assert.equal(JSON.parse(readFileSync(recordFile, 'utf8')).files[script], digest(current), "setup's record names the bytes the connect wrote")
+  assert.equal(output.state.owned[script], undefined)
+  // Setup's removal may take the files its record lists and the record, and take its own hooks out of the config it names.
+  const saved = JSON.parse(readFileSync(recordFile, 'utf8'))
+  const key = file => resolve(file).toLowerCase()
+  const setups = new Set([...Object.keys(saved.files), recordFile].map(key))
+  const before = snapshot(f.home)
+  setup('remove')
+  assert.equal(existsSync(script), false, "setup's removal takes the script")
+  const after = snapshot(f.home)
+  assert.deepEqual(Object.keys(before).filter(file => !(file in after) && !setups.has(key(file))), [], "setup's removal takes no file of the person's")
+  assert.deepEqual(Object.keys(before).filter(file => file in after && after[file] !== before[file] && key(file) !== key(saved.config ?? '')), [], "setup's removal changes no other file")
+  assert.equal(readFileSync(notes, 'utf8'), 'the person\'s own file in setup\'s folder\n')
+}))
+
 test("a connect leaves setup's edited board script as it is and names it in one line", () => withSetup('codex', ({ f, run }) => {
   const { script, head } = setupBoard(f)
   const old = taggedBoard(...SETUP_0_25_1)
@@ -1478,19 +1504,23 @@ test("a connect leaves setup's edited board script as it is and names it in one 
   }
 }))
 
-test("a second setup writer that changes setup's board script while a connect updates it keeps its copy, and the next connect updates that copy", () => withSetup('codex', ({ f, env, run }) => {
+test("a second setup writer that changes setup's board script while a connect updates it keeps its copy, and the next connect updates that copy", () => withSetup('codex', ({ f, env, run, recordFile }) => {
   const { script, head, body } = setupBoard(f)
   const old = taggedBoard(...SETUP_0_25_1)
   const settings = JSON.parse(head.slice('globalThis.AGENT_BOARD = '.length))
+  const record = JSON.parse(readFileSync(recordFile, 'utf8'))
+  const recorded = text => `${JSON.stringify({ ...record, files: { ...record.files, [script]: digest(text) } }, null, 2)}\n`
   writeFileSync(script, head + old)
+  writeFileSync(recordFile, recorded(head + old))
   // The second writer: setup 0.25.1 run again in Traditional Chinese, landing right after the connect read the script.
+  // Like setup, it writes the script and then its record.
   const other = `globalThis.AGENT_BOARD = ${JSON.stringify({ ...settings, lang: 'zh-TW' })}\n${old}`
   const intercept = join(f.home, 'intercept-second-setup-writer.mjs')
   writeFileSync(intercept, `
 import fs from 'node:fs'
 import { resolve } from 'node:path'
 import { syncBuiltinESMExports } from 'node:module'
-const options = ${JSON.stringify({ script, other })}
+const options = ${JSON.stringify({ script, other, recordFile, record: recorded(other) })}
 const read = fs.readFileSync
 let held = false
 fs.readFileSync = function (file, ...rest) {
@@ -1498,6 +1528,7 @@ fs.readFileSync = function (file, ...rest) {
   if (!held && typeof file === 'string' && resolve(file).toLowerCase() === resolve(options.script).toLowerCase()) {
     held = true
     fs.writeFileSync(options.script, options.other)
+    fs.writeFileSync(options.recordFile, options.record)
   }
   return text
 }
@@ -1512,17 +1543,23 @@ syncBuiltinESMExports()
   assert.equal(output.result.text.split('\n').filter(line => line.includes(script)).length, 1, 'one line names it')
   assert.equal(output.state.owned[script], undefined)
   assert.equal(output.state.pending, undefined, 'no step is left for a later run to recover')
+  assert.equal(readFileSync(recordFile, 'utf8'), recorded(other), "the second writer's record stays")
   const next = run('connect')
-  assert.equal(digest(readFileSync(script, 'utf8')), digest(`globalThis.AGENT_BOARD = ${JSON.stringify({ ...settings, lang: 'zh-TW' })}\n${body}`), "the next connect brings the second writer's copy to the current build, in its language")
+  const updated = `globalThis.AGENT_BOARD = ${JSON.stringify({ ...settings, lang: 'zh-TW' })}\n${body}`
+  assert.equal(digest(readFileSync(script, 'utf8')), digest(updated), "the next connect brings the second writer's copy to the current build, in its language")
+  assert.equal(readFileSync(recordFile, 'utf8'), recorded(updated), "and setup's record names it")
   assert.equal(next.result.problems.some(problem => problem.args?.includes(script)), false)
 }))
 
-test("a connect that cannot read or write setup's board script names it in one line, and the next connect updates it", () => withSetup('codex', ({ f, env, run }) => {
+test("a connect that cannot read or write setup's board script names it in one line, and the next connect updates it", () => withSetup('codex', ({ f, env, run, recordFile }) => {
   const { script, current, head } = setupBoard(f)
   const old = head + taggedBoard(...SETUP_0_25_1)
+  const record = JSON.parse(readFileSync(recordFile, 'utf8'))
+  const recorded = text => `${JSON.stringify({ ...record, files: { ...record.files, [script]: digest(text) } }, null, 2)}\n`
   // A preload refuses the connect's read of the script, or its write over the script, as a denied disk would.
   for (const [failure, key, message] of [['read', 'unreadable', 'connectBoardReadFailed'], ['write', 'writeFailed', 'connectBoardFailed']]) {
     writeFileSync(script, old)
+    writeFileSync(recordFile, recorded(old))
     const intercept = join(f.home, `intercept-setup-board-${failure}.mjs`)
     writeFileSync(intercept, `
 import fs from 'node:fs'
@@ -1551,8 +1588,11 @@ syncBuiltinESMExports()
     assert.equal(output.result.text.split('\n').filter(line => line.includes(script)).length, 1, `${failure}: one line names it`)
     assert.equal(output.state.pending, undefined, `${failure}: no step is left for a later run to recover`)
     assert.deepEqual(readdirSync(join(f.home, '.agent-board')).filter(name => name.endsWith('.tmp')), [], `${failure}: no temporary file is left`)
+    // Setup's record takes the new bytes before the script does, so a write that fails after it leaves the record moved.
+    assert.equal(readFileSync(recordFile, 'utf8'), recorded(failure === 'read' ? old : current), `${failure}: setup's record`)
     const next = run('connect')
     assert.equal(digest(readFileSync(script, 'utf8')), digest(current), `${failure}: the next connect brings the script to the current build`)
+    assert.equal(readFileSync(recordFile, 'utf8'), recorded(current), `${failure}: setup's record names it`)
     assert.equal(next.result.problems.some(problem => problem.args?.includes(script)), false, failure)
   }
 }))
