@@ -1424,6 +1424,58 @@ test('bundled tagged board adoption: exact seeded prior ownership still updates 
   assert.ok(!result.output.result.problems.some(problem => problem.key === `preserved:${result.board}`))
 }))
 
+// #2432: setup 0.25.1 wrote a board skill and a board script in its data folder for Codex and Antigravity. After the plugin
+// updated, the connect left both, so those agents' board command started the 0.25.1 build on a page of its own beside the
+// plugin's. Setup's skill stays setup's (#285); its unedited script takes the current build, so every copy runs one board.
+const SETUP_0_25_1 = ['0.25.1', '8ccb458bfde41ac5745ed10f3f1dad8e610462c4']
+const digest = text => createHash('sha256').update(text).digest('hex')
+const setupBoard = f => {
+  const script = join(f.home, '.agent-board', 'agent-board.mjs')
+  const current = readFileSync(script, 'utf8')
+  const cut = current.indexOf('\n') + 1
+  return { script, current, head: current.slice(0, cut), body: current.slice(cut) }
+}
+for (const [agent, skillPath] of [['codex', ['.agents', 'skills']], ['antigravity', ['.gemini', 'config', 'skills']]]) test(`after setup 0.25.1, a connect brings setup's board script to the current build, so the ${agent} skill runs it`, () => withSetup(agent, ({ f, run, setup }) => {
+  const { script, current, head, body } = setupBoard(f)
+  assert.equal(digest(body), digest(bundle), 'setup from this tree writes the current build')
+  const skillFile = join(f.home, ...skillPath, 'agent-board', 'SKILL.md')
+  const skill = readFileSync(skillFile, 'utf8')
+  assert.ok(skill.includes(script), "setup's skill runs setup's own script")
+  for (const mode of ['auto', 'connect']) {
+    writeFileSync(script, head + taggedBoard(...SETUP_0_25_1))
+    const output = run(mode)
+    assert.equal(digest(readFileSync(script, 'utf8')), digest(current), `${mode}: setup's script now runs the current build`)
+    assert.equal(readFileSync(skillFile, 'utf8'), skill, `${mode}: setup's skill stays setup's`)
+    assert.equal(output.result.problems.some(problem => problem.args?.includes(script)), false, mode)
+    assert.equal(output.state.owned[script], undefined, `${mode}: the plugin does not take setup's script as its own`)
+  }
+  // Setup's next run reads the script as its own, and the plugin's remove leaves it.
+  setup('apply')
+  assert.equal(digest(readFileSync(script, 'utf8')), digest(current), "setup's next run")
+  run('remove')
+  assert.equal(digest(readFileSync(script, 'utf8')), digest(current), "the plugin's remove")
+  assert.equal(readFileSync(skillFile, 'utf8'), skill)
+}))
+
+test("a connect leaves setup's edited board script as it is and names it in one line", () => withSetup('codex', ({ f, run }) => {
+  const { script, head } = setupBoard(f)
+  const old = taggedBoard(...SETUP_0_25_1)
+  const settings = JSON.parse(head.slice('globalThis.AGENT_BOARD = '.length))
+  const edits = [
+    head + old + '\n// Synthetic personal edit\n',
+    `globalThis.AGENT_BOARD = ${JSON.stringify({ ...settings, port: 4000 })}\n${old}`,
+    `globalThis.AGENT_BOARD = ${JSON.stringify({ ...settings, codexRoot: join(f.home, 'elsewhere') })}\n${old}`,
+  ]
+  for (const edited of edits) {
+    writeFileSync(script, edited)
+    const output = run('connect')
+    assert.equal(digest(readFileSync(script, 'utf8')), digest(edited), 'the edited copy stays')
+    const named = output.result.problems.filter(problem => problem.key === `setupBoardKept:${script}`)
+    assert.deepEqual(named.map(problem => [problem.message, problem.args]), [['connectSetupBoardKept', [script]]])
+    assert.equal(output.result.text.split('\n').filter(line => line.includes(script)).length, 1, 'one line names it')
+  }
+}))
+
 const waitFor = async file => {
   const until = Date.now() + 8000
   while (!existsSync(file)) {
