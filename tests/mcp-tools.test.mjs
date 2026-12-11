@@ -622,7 +622,7 @@ test('board_status stays the same document as agent-board --json on a later call
     const second = await status()
     assert.deepEqual(second, printed())
     assert.ok(!second.needs.some(one => one.text.includes('Use 100 or 300')))
-    // Read-only even beside a flag that would write: the description says it changes nothing.
+    // Beside a flag that would write, it writes none of the board's files: the description says only a not-taken answer changes.
     assert.deepEqual(readdirSync(root).filter(one => /seen|question/i.test(one)), [])
     child.stdin.end()
   } finally {

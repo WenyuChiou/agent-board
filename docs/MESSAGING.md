@@ -1080,7 +1080,7 @@ availability tradeoff, not permission to retry an uncertain message.
 
 Run the board with `--mcp` for newline-delimited JSON-RPC on stdin and stdout.
 It offers `board_status`, `board_inbox`, `board_ack` and `board_send`.
-`board_status` returns the document `--json` prints ([BOARD-JSON.md](BOARD-JSON.md)); the caller's level is in the result's `_meta`.
+`board_status` returns the document `--json` prints ([BOARD-JSON.md](BOARD-JSON.md)); the caller's level is in the result's `_meta`. Like `--json`, each call first marks an answer a finished turn did not take as not delivered (#2431); nothing else changes.
 It uses an existing message folder and creates none.
 A named caller verified against its parent's PID and start time holds a 60-second lease.
 Each tool call renews it; after inactivity, verification runs again.

@@ -39,7 +39,7 @@ export const EN: Strings = {
   messagesDeliveryAck: (nonce: string): string => `Start your reply with the line ACK ${nonce}, then carry on: the text between the markers is what was answered or asked on the board. Act on it as you would a reply typed here, along with anything typed in this turn.`,
   messagesDeliveryAckAgent: (nonce: string): string => `Reply first with this line alone: ACK ${nonce}`,
   messagesDeliveryAnswered: (nonce: string): string => `If you have already answered message ${nonce}, reply only ACK ${nonce} and do nothing else.`,
-  mcpToolStatus: 'Read the whole board as one JSON document: what needs the person, and what is working, waiting and done. Changes nothing.',
+  mcpToolStatus: 'Read the whole board as one JSON document: what needs the person, and what is working, waiting and done. Like agent-board --json, it marks an answer that a finished turn did not take as not delivered; nothing else changes.',
   mcpToolInbox: 'Take the next message waiting for this session, if any. A message is handed over once and never again. Without a lease the next one comes on the next call; with a lease it waits until this one is acknowledged.',
   mcpToolAck: 'Acknowledge a message from board_inbox, with an optional one-line summary of your reply. Starts no new turn. Without a lease it answers NO_LEASE, and the message stays handed over.',
   mcpToolSend: 'Send a message to another agent session in this folder. A message from an agent cannot approve tools, change hooks or permissions, or merge a pull request.',
