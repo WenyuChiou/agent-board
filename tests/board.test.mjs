@@ -7538,6 +7538,79 @@ test('agent-board stop with a Send to Codex switch stops this file\'s page whate
   }
 })
 
+test('stop against a running board of an older build sends one close request and says it stopped (#2435)', { timeout: 40_000 }, async () => {
+  const board = serveIn()
+  const requests = []
+  const fake = createServer((req, res) => {
+    requests.push([req.method, req.url, req.headers['x-board-token']])
+    if (req.url === '/api/ping') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ path: board.path, built: 'synthetic-earlier-build', allowResume: false }))
+    } else if (req.url === '/api/close') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end('{}')
+    } else {
+      res.writeHead(404)
+      res.end()
+    }
+  })
+  try {
+    await new Promise(done => fake.listen(0, '127.0.0.1', done))
+    const { port } = fake.address()
+    const url = `http://127.0.0.1:${port}/?t=synthetic-older`
+    addressFixture(board.served, JSON.stringify({ pid: process.pid, port, url, path: board.path, built: 'synthetic-earlier-build' }))
+    const result = await new Promise(done => {
+      execFile(process.execPath, [board.script, 'stop'], { env: board.env, encoding: 'utf8', timeout: 20_000 }, (error, stdout, stderr) => {
+        done({ code: error?.code ?? 0, stdout, stderr })
+      })
+    })
+    assert.equal(requests.filter(request => request[1] === '/api/close').length, 1, JSON.stringify(requests))
+    assert.equal(result.code, 0, result.stderr)
+    assert.equal(result.stdout.trim(), EN.serveStopped)
+    assert.ok(!existsSync(board.served), 'the address file went with the page')
+  } finally {
+    if (fake.listening) await new Promise(done => fake.close(done))
+    await fs.promises.rm(board.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  }
+})
+
+test('stop against a running board of an older build that refuses to close says it did not stop and exits 1 (#2435)', { timeout: 40_000 }, async () => {
+  const board = serveIn()
+  const requests = []
+  const fake = createServer((req, res) => {
+    requests.push([req.method, req.url, req.headers['x-board-token']])
+    if (req.url === '/api/ping') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ path: board.path, built: 'synthetic-earlier-build', allowResume: false }))
+    } else if (req.url === '/api/close') {
+      res.writeHead(409)
+      res.end()
+    } else {
+      res.writeHead(404)
+      res.end()
+    }
+  })
+  try {
+    await new Promise(done => fake.listen(0, '127.0.0.1', done))
+    const { port } = fake.address()
+    const url = `http://127.0.0.1:${port}/?t=synthetic-older-busy`
+    const address = JSON.stringify({ pid: process.pid, port, url, path: board.path, built: 'synthetic-earlier-build' })
+    addressFixture(board.served, address)
+    const result = await new Promise(done => {
+      execFile(process.execPath, [board.script, 'stop'], { env: board.env, encoding: 'utf8', timeout: 20_000 }, (error, stdout, stderr) => {
+        done({ code: error?.code ?? 0, stdout, stderr })
+      })
+    })
+    assert.equal(requests.filter(request => request[1] === '/api/close').length, 1, JSON.stringify(requests))
+    assert.equal(result.code, 1, result.stderr)
+    assert.equal(result.stdout.trim(), EN.serveNotStopped)
+    assert.equal(readFileSync(board.served, 'utf8'), address)
+  } finally {
+    if (fake.listening) await new Promise(done => fake.close(done))
+    await fs.promises.rm(board.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  }
+})
+
 test('stop says the board page did not stop and exits 1 when the page refuses to close', { timeout: 40_000 }, async () => {
   const board = serveIn()
   const requests = []
