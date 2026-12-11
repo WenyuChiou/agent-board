@@ -537,6 +537,11 @@ test('a block gives a turn-end report only once its turn is over and its stamp i
   const working = buildView(parseProgress(block({ state: 'working', steps: ['- [x] Read the file', '- [x] Count the lines'] })), [], null, NOW, 0, {}, EN)
   assert.equal(working.finished.length, 1)
   assert.deepEqual(doneSettle(working).reports, [])
+  // A block at work and quiet past the stale time may still be running its turn: only a process the board found gone ends it.
+  const quiet = block({ state: 'working', ageMin: 30, steps: ['- [x] Read the file', '- [x] Count the lines'], extraAttrs: `agentPid=42424 agentStarted=${NOW - 60 * MIN} host=${HOST}` })
+  assert.deepEqual(doneSettle(modelOf(quiet, { staleMs: 10 * MIN }).view).reports, [])
+  const gone = new Set([blockKey(parseProgress(quiet)[0].tasks[0].auto)])
+  assert.deepEqual(doneSettle(modelOf(quiet, { staleMs: 10 * MIN, gone }).view).reports, [{ agent: 'antigravity', session: 'a4000001', at: NOW - 30 * MIN }])
   // A stamp ahead of the board's clock says nothing of when the turn ended.
   const ahead = buildView(parseProgress(block({ ageMin: -60 })), [], null, NOW, 0, {}, EN)
   assert.equal(ahead.finished.length, 1)

@@ -309,7 +309,7 @@ export type View = {
   recentAsking?: TaskRow[]
   doneRows?: TaskRow[]
   finished?: Array<DoneItem & { at: number; agent: string; isOwn?: true; dir: string | null; sessionId?: string }>
-  // Each agent session whose block last said its turn was over (not at work, or its process gone), Done or not, with that
+  // Each agent session whose block last said its turn was over (not at work, or its process found gone), Done or not, with that
   // time by the writer's own clock; none for a stamp ahead of the board's. The board refuses an answer queued before it, that
   // no turn took, as moved on (#2431, settleDone in hooks/messaging.ts).
   turnEnds?: Array<{ agent: string; session: string; at: number }>
@@ -1139,7 +1139,9 @@ export const buildView = (
       // counts without it (#1839). Ended, stale, and process-gone blocks whose work is finished also move to Done
       // rather than Stopped, where Done offers Archive, Confirm done, and resume. One at work keeps its row.
       const isGone = isStopped(task.auto, now, updated, staleMs, gone)
-      if (task.auto !== null && (task.auto.state !== 'working' || isGone) && !clock.isFuture && Number.isFinite(updated) && updated > 0) {
+      // A block at work counts only when the board found its process gone: one quiet past the stale time may still be
+      // running its turn, which can still take the answer (#2431).
+      if (task.auto !== null && (task.auto.state !== 'working' || livenessOf(task.auto, gone) === 'dead') && !clock.isFuture && Number.isFinite(updated) && updated > 0) {
         turnEnds.push({ agent: agentOf(task), session: task.auto.resume ?? task.auto.session, at: updated })
       }
       const isWorkFinished = task.auto !== null && (task.auto.state === 'waiting' || task.auto.state === 'ended') && isWorkDone(task.steps)

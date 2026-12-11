@@ -5239,7 +5239,7 @@ export const LINES = [
 "      const updated = clock.updated;",
 "      const when = clock.isFuture ? updated > now ? s.futureTimeUnknown : s.futureTime(relativeTime(updated, now, s)) : relativeTime(updated, now, s);",
 "      const isGone = isStopped(task.auto, now, updated, staleMs, gone);",
-"      if (task.auto !== null && (task.auto.state !== \"working\" || isGone) && !clock.isFuture && Number.isFinite(updated) && updated > 0) {",
+"      if (task.auto !== null && (task.auto.state !== \"working\" || livenessOf(task.auto, gone) === \"dead\") && !clock.isFuture && Number.isFinite(updated) && updated > 0) {",
 "        turnEnds.push({ agent: agentOf(task), session: task.auto.resume ?? task.auto.session, at: updated });",
 "      }",
 "      const isWorkFinished = task.auto !== null && (task.auto.state === \"waiting\" || task.auto.state === \"ended\") && isWorkDone(task.steps);",

@@ -4026,6 +4026,23 @@ test('LAN board JSON never contains message text or receipts', async () => fixtu
   assert.ok(!JSON.stringify(response.body).includes('receipt'))
 }, syntheticLan))
 
+test('a read of the page on the local network refuses no answer a turn did not take; the computer\'s own page does (#2431)', async () => fixture(async (board, dir) => {
+  // A finished Antigravity task whose last turn ended a minute ago, and an answer queued before it that no turn took.
+  const now = Date.now()
+  await board.close()
+  writeFileSync(join(dir, 'progress.md'), `## Synthetic\n<!-- auto session=${DONE_SESSION} agent=antigravity state=waiting updated=${new Date(now - 60_000).toISOString()} -->\n### Pick a colour\n- [ ] Waiting for the next instruction\n- [x] Read the file\n<!-- /auto session=${DONE_SESSION} -->\n`)
+  mkdirSync(join(dir, 'messages'), { recursive: true })
+  writeFileSync(join(dir, 'messages', 'messages.json'), JSON.stringify({ version: 2, ...doneQueue(doneSeed(now - 200_000), 'AB-2431-LAN', now - 120_000) }))
+  Object.assign(board, await start(dir, syntheticLan))
+  const stored = () => JSON.parse(readFileSync(join(dir, 'messages', 'messages.json'), 'utf8')).messages.find(one => one.id === 'AB-2431-LAN')
+  const lan = (await board.call('/api/lan', { address: '192.168.50.2' })).body.url
+  assert.equal((await lanCall(lan, '/api/board')).status, 200)
+  assert.equal(stored().status, 'queued')
+  const local = (await board.call('/api/board')).body.messaging.messages.find(one => one.id === 'AB-2431-LAN')
+  assert.deepEqual([local.status, local.error], ['rejected', 'MOVED_ON'])
+  assert.deepEqual([stored().status, stored().error], ['rejected', 'MOVED_ON'])
+}, syntheticLan))
+
 test('receiver polls do not keep an idle page open', async () => fixture(async board => {
   const one = (await board.call('/api/messages/register', { agent: 'codex', session: 'poller', turn: 'turn1', surface: 'Synthetic' })).body
   let isExited = false
