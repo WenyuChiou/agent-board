@@ -668,6 +668,7 @@ export const ZH_TW = {
   connectRemoveFailed: (path: string): string => `無法確認移除結果；請檢查這個位置，再重試 /progress connect remove：${path}`,
   connectRemoveIncomplete: '清理尚未完成。下方列出已保留或無法確認移除的檔案。',
   connectBoardRetained: (path: string): string => `仍有指令檔未移除，因此保留共用看板程式：${path}`,
+  connectSetupBoardKept: (path: string): string => `已保留 setup 的看板程式，因為它或 setup 對它的記錄被修改過，或它比這個外掛新：${path}。setup 接上的 agent 可能會開到另一個版本的看板；若要更新，請先把它改成別的名稱，再執行一次 setup。`,
   connectAttention: 'Agent Board 設定需要處理',
   connectTooOld: (name: string, version: string, min: string): string => `${name} ${version} 太舊，要 ${min} 以上才接得上，所以沒有接它。更新之後再跑 /progress connect。`,
   autoConnectTitle: 'Agent Board 接上了其他 agent',
