@@ -13,6 +13,7 @@ import { ciWords, prWords } from './github'
 import { doingTask, fallbackTitle, isAnswered, questionToken, refusesList, waitsOnYou } from './mirror'
 import { MARK_GLYPH } from './palette'
 import type { Tone } from './palette'
+import { DONE_RECENT_MS } from './messaging'
 import { countSteps, currentStepIndex, doneKey, FUTURE_SKEW_MS, futureTimeKey, isHereProject, isMarksComplete, isMaybeClosed, isStopped, isTaskComplete, observedTime, parseProgress, RESUME, STALE_MS, validOptions } from './parse'
 import { cellsOf } from './progress-bar'
 import type { Cell } from './progress-bar'
@@ -1401,7 +1402,7 @@ export const buildView = (
       if (isComplete) {
         const doneAt = doneSeen[doneKey(name, title)]
         const seen = isManual ? doneAt === null ? null : doneAt ?? now : updated
-        if (seen !== null && (now - seen < 7 * DAY || isUnconfirmedDone)) {
+        if (seen !== null && (now - seen < DONE_RECENT_MS || isUnconfirmedDone)) {
           inFinished = true
           finished.push({
             key,

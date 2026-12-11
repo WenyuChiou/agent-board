@@ -235,7 +235,7 @@ const doneReport = at => [{ agent: 'antigravity', session: DONE_SESSION, at }]
 const noCard = () => false
 
 test('a queued next-turn answer whose session then reports done without taking it settles as not delivered and stays visible on the finished row', async () => {
-  const { DONE_SETTLE_MS } = await import('../hooks/messaging.ts')
+  const { DONE_RECENT_MS, DONE_SETTLE_MS } = await import('../hooks/messaging.ts')
   const { doneSettle, servePage } = await import('../hooks/serve.ts')
   const { openBoardView, pageDom } = await import('./e2e/lib/surfaces.mjs')
   const dir = mkdtempSync(join(tmpdir(), 'done-settle-'))
@@ -267,7 +267,8 @@ test('a queued next-turn answer whose session then reports done without taking i
     state = hub.snapshot(later, [], doneSettle(read(later)))
     assert.deepEqual([answerOf(state).status, answerOf(state).error], ['rejected', 'MOVED_ON'])
     const saved = JSON.parse(readFileSync(join(dir, 'messages.json'), 'utf8')).messages.find(one => one.id === 'AB-2431-ANSWER')
-    assert.deepEqual([saved.status, saved.error, saved.text], ['rejected', 'MOVED_ON', ''])
+    // It keeps its words until Done recently ends for the turn that did not take it, so its row can still copy them.
+    assert.deepEqual([saved.status, saved.error, saved.text, saved.wordsUntil], ['rejected', 'MOVED_ON', 'AB-2431-ANSWER', reported + DONE_RECENT_MS])
     const model = modelAt(later, state)
     assert.equal(model.finished[0].receipt?.shown?.line, EN.statusNotDelivered(EN.statusWhyMovedOn))
     const dom = await pageDom(servePage(EN, 'synthetic'), model)
@@ -321,6 +322,59 @@ ${steps}
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('an answer the done settle refused keeps its words until Done recently ends for its turn, and a step end\'s refusal keeps none', async () => {
+  const { DONE_RECENT_MS, DONE_SETTLE_MS, settleDone } = await import('../hooks/messaging.ts')
+  const now = Date.now()
+  const reported = now + 1
+  const refused = settleDone(doneQueue(doneSeed(now), 'AB-2431-WORDS', now), doneReport(reported), noCard, reported + DONE_SETTLE_MS)
+  const wordsOf = (state, at) => pruneMessages(state, at).messages.find(one => one.id === 'AB-2431-WORDS')
+  assert.deepEqual([wordsOf(refused, reported + DONE_SETTLE_MS).text, wordsOf(refused, reported + DONE_SETTLE_MS).wordsUntil], ['AB-2431-WORDS', reported + DONE_RECENT_MS])
+  // A saved store keeps them, and a later board reads them back.
+  const saved = parseMessageStore(JSON.stringify({ version: 2, ...refused }), reported + DONE_SETTLE_MS)
+  assert.equal(saved.messages[0].text, 'AB-2431-WORDS')
+  assert.throws(() => parseMessageStore(JSON.stringify({ version: 2, ...refused, messages: [{ ...refused.messages[0], wordsUntil: 'later' }] }), now), /INVALID_MESSAGE_STORE/)
+  // Past the finished keep time they stay, until Done recently ends for that turn; then they go, with the message.
+  assert.equal(wordsOf(refused, reported + DONE_RECENT_MS - 1)?.text, 'AB-2431-WORDS')
+  assert.equal(wordsOf(refused, reported + DONE_RECENT_MS), undefined)
+  // A step end's refusal (#319) keeps no words, as before.
+  const take = (state, at, hostTurn, isStepEnd) => takeMailboxMessage(state, 'codex', 'mailbox-session', 'CLI', at, 43_200_000, 'abcdef', 'a1b2c3d4e5f6', { hostTurn, isStepEnd })
+  const started = take(mailboxSeed(now), now, 'turn-a', false)
+  const answer = queueMessage(started.state, { id: 'AB-2431-STEPEND', target: mailboxId('codex', 'mailbox-session'), turn: 'session', text: 'AB-2431-STEPEND', answers: 'question-2431' }, 'board', started.state.mailboxes[0], now + 1).state
+  const moved = take(answer, now + 2, 'turn-b', true).state.messages.find(one => one.id === 'AB-2431-STEPEND')
+  assert.deepEqual([moved.error, moved.text, moved.wordsUntil], ['MOVED_ON', '', undefined])
+})
+
+test('with no read before the session\'s next turn starts, that turn start takes the answer and its Done row says it was handed over', async () => {
+  const { DONE_SETTLE_MS } = await import('../hooks/messaging.ts')
+  const now = Date.now()
+  // The turn ended a minute after the answer was queued, and nothing read the board since: nothing settled it.
+  const queued = doneQueue(doneSeed(now), 'AB-2431-TAKEN', now)
+  const taken = doneTake(queued, now + 60_000 + DONE_SETTLE_MS)
+  assert.equal(taken.message?.id, 'AB-2431-TAKEN')
+  const accepted = acceptMailboxMessage(taken.state, 'antigravity', DONE_SESSION, 'AB-2431-TAKEN', 'abcdef', now + 60_000 + DONE_SETTLE_MS + 1)
+  const at = now + 60_000 + DONE_SETTLE_MS + 2
+  const file = `## Synthetic\n<!-- auto session=${DONE_SESSION} agent=antigravity state=waiting updated=${new Date(now + 60_000).toISOString()} -->\n### Pick a colour\n- [ ] Waiting for the next instruction\n- [x] Read the file\n<!-- /auto session=${DONE_SESSION} -->\n`
+  const model = serveModel(buildView(parseProgress(file), [], null, at, 0, {}, EN), [], EN, new Set(), false, { connections: [], mailboxes: accepted.mailboxes, messages: accepted.messages }, false, { now: at, repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] })
+  assert.equal(model.finished[0].receipt?.id, 'AB-2431-TAKEN')
+  assert.equal(model.finished[0].receipt.shown.state, 'delivered')
+})
+
+test('a read of the terminal board or --json asks the running board to settle, and the page on the local network cannot (#2431)', async () => fixture(async (board, dir) => {
+  const now = Date.now()
+  await board.close()
+  writeFileSync(join(dir, 'progress.md'), `## Synthetic\n<!-- auto session=${DONE_SESSION} agent=antigravity state=waiting updated=${new Date(now - 60_000).toISOString()} -->\n### Pick a colour\n- [ ] Waiting for the next instruction\n- [x] Read the file\n<!-- /auto session=${DONE_SESSION} -->\n`)
+  mkdirSync(join(dir, 'messages'), { recursive: true })
+  writeFileSync(join(dir, 'messages', 'messages.json'), JSON.stringify({ version: 2, ...doneQueue(doneSeed(now - 200_000), 'AB-2431-ASK', now - 120_000) }))
+  Object.assign(board, await start(dir, syntheticLan))
+  const stored = () => JSON.parse(readFileSync(join(dir, 'messages', 'messages.json'), 'utf8')).messages.find(one => one.id === 'AB-2431-ASK')
+  const lan = (await board.call('/api/lan', { address: '192.168.50.2' })).body.url
+  assert.equal((await lanCall(lan, '/api/messages/settle', {})).status, 403)
+  assert.equal(stored().status, 'queued')
+  const asked = await board.call('/api/messages/settle', {})
+  assert.deepEqual([asked.status, asked.body], [200, { ok: true }])
+  assert.deepEqual([stored().status, stored().error, stored().text], ['rejected', 'MOVED_ON', 'AB-2431-ASK'])
+}, syntheticLan))
 
 test('an answer queued or handed back after the done report stays queued', async () => {
   const { DONE_SETTLE_MS, settleDone } = await import('../hooks/messaging.ts')
@@ -408,7 +462,7 @@ test('a queued answer of a lapsed or left mailbox settles as moved on when its s
   for (const [name, state] of Object.entries({ lapsed, left })) {
     const at = now + 43_200_000 + DONE_SETTLE_MS
     const one = settleDone(state, doneReport(now + 5), noCard, at).messages[0]
-    assert.deepEqual([one.status, one.error, one.text, one.updated, one.lapsedAt, one.leftAt], ['rejected', 'MOVED_ON', '', at, undefined, undefined], name)
+    assert.deepEqual([one.status, one.error, one.text, one.updated, one.lapsedAt, one.leftAt], ['rejected', 'MOVED_ON', 'AB-2431-STAMP', at, undefined, undefined], name)
     // The same session enrolling again is handed nothing.
     assert.equal(doneTake(enrollMailbox(settleDone(state, doneReport(now + 5), noCard, at), 'antigravity', DONE_SESSION, 'IDE', at + 1, 43_200_000), at + 2).message, null, name)
   }

@@ -1037,6 +1037,12 @@ export const startServer = (o: ServeOptions): void => {
       // A browser can send or dismiss a message, but cannot impersonate a receiving host adapter.
       if (!['send', 'dismiss'].includes(action) && (!isClientToken || req.headers.origin !== undefined)) return json(res, 403, {})
       try {
+        // A read on this computer outside the page (the terminal board, --json) settles the answers a turn ended without
+        // taking, with the board's own view and save, as the page's read does (#2431). The page on the network never gets here.
+        if (action === 'settle') {
+          messaging.snapshot(Date.now(), o.reports?.(false), doneSettle(o.view()))
+          return json(res, 200, { ok: true })
+        }
         const heldBefore = action === 'poll' ? messaging.holdReasonOf(payload.connection) : undefined
         const result = messaging.act(action, payload, Date.now(), action === 'expect' || action === 'peer-send' ? o.reports?.() : undefined)
         // A poll that changes why its receiver holds messages changes the card's words, with no store write to wake the page (#1511).

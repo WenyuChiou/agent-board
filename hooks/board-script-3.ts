@@ -5518,7 +5518,7 @@ export const LINES = [
 "      if (isComplete) {",
 "        const doneAt = doneSeen[doneKey(name, title)];",
 "        const seen = isManual ? doneAt === null ? null : doneAt ?? now : updated;",
-"        if (seen !== null && (now - seen < 7 * DAY5 || isUnconfirmedDone)) {",
+"        if (seen !== null && (now - seen < DONE_RECENT_MS || isUnconfirmedDone)) {",
 "          inFinished = true;",
 "          finished.push({",
 "            key,",

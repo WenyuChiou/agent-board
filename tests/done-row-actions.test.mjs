@@ -557,9 +557,11 @@ test('a block gives a turn-end report only once its turn is over and its stamp i
   for (const id of ['question-hidden', 'question-not-on-the-board']) assert.equal(carded.isShown(id), false, id)
 })
 
-test('a Done row offers Copy with the words this page sent when the answer was not delivered, and no Send again', async () => {
+test('a Done row offers Copy of an answer that was not delivered, also on a page opened later, and no Send again', async () => {
   const { enrollMailbox } = await import('../hooks/hook-messages.ts')
-  const mailbox = enrollMailbox({ messages: [] }, 'antigravity', 'a4000001', 'IDE', NOW - 10 * MIN, 43_200_000).mailboxes[0]
+  const { pruneMessages, queueMessage, settleDone } = await import('../hooks/messaging.ts')
+  const enrolled = enrollMailbox({ messages: [] }, 'antigravity', 'a4000001', 'IDE', NOW - 10 * MIN, 43_200_000)
+  const mailbox = enrolled.mailboxes[0]
   const asking = block({ ageMin: 6, steps: ['- [x] Read the file', '- [?] Blue or green?'] })
   const askView = buildView(parseProgress(asking), [], null, NOW, 0, {}, EN)
   const askModel = serveModel(askView, [], EN, new Set(), false, { connections: [], mailboxes: [mailbox], messages: [] }, false, GROUP)
@@ -574,9 +576,14 @@ test('a Done row offers Copy with the words this page sent when the answer was n
   await dom.flush()
   const sent = dom.requests.find(one => one.body?.type === 'message')
   assert.equal(sent?.body.text, 'Blue')
-  // The next turn did not take it and wrote the task done; the board refused the answer as moved on, and let go of its words.
-  const refused = { id: sent.body.id, target: mailbox.id, turn: 'session', from: 'board', to: 'antigravity:a4000001', text: '', origin: 'local', status: 'rejected', error: 'MOVED_ON', reply: '', hops: 1, claimed: 0, updated: NOW - MIN, answers: askView.waiting[0].questionId }
-  const doneModel = serveModel(buildView(parseProgress(block({ ageMin: 2 })), [], null, NOW, 0, {}, EN), [], EN, new Set(), false, { connections: [], mailboxes: [mailbox], messages: [refused] }, false, GROUP)
+  // The next turn did not take it and wrote the task done; the board refused the answer as moved on, and saved it.
+  const doneView = buildView(parseProgress(block({ ageMin: 2 })), [], null, NOW, 0, {}, EN)
+  const queued = queueMessage(enrolled, { id: sent.body.id, target: mailbox.id, turn: 'session', text: 'Blue', answers: 'question-2431' }, 'board', mailbox, NOW - 5 * MIN).state
+  const settle = doneSettle(doneView)
+  const saved = pruneMessages(settleDone(queued, settle.reports, settle.isShown, NOW), NOW)
+  const refused = saved.messages.find(one => one.id === sent.body.id)
+  assert.deepEqual([refused.status, refused.error], ['rejected', 'MOVED_ON'])
+  const doneModel = serveModel(doneView, [], EN, new Set(), false, { connections: [], mailboxes: [mailbox], messages: saved.messages }, false, GROUP)
   await dom.redraw(doneModel)
   openBoardView(dom, 'all', EN.pgDone)
   const board = dom.node('board')
@@ -588,11 +595,21 @@ test('a Done row offers Copy with the words this page sent when the answer was n
   copy.click()
   await dom.flush()
   assert.deepEqual(dom.copied, ['Blue'])
-  // A page that did not send it (opened later) has no words to copy, and shows the line alone.
+  // A page opened later copies the same words, which the store keeps while the row is under Done recently.
   const later = await pageDom(servePage(EN, 'synthetic'), doneModel)
   openBoardView(later, 'all', EN.pgDone)
   assert.ok(later.node('board').readText.includes(EN.statusNotDelivered(EN.statusWhyMovedOn)))
-  assert.equal(later.buttons(later.node('board')).some(one => one.textContent === EN.serveCopyMessage), false)
+  const laterCopy = later.buttons(later.node('board')).find(one => one.textContent === EN.serveCopyMessage)
+  assert.ok(laterCopy, later.buttons(later.node('board')).map(one => one.textContent).join(' | '))
+  laterCopy.click()
+  await later.flush()
+  assert.deepEqual(later.copied, ['Blue'])
+  // A message whose words are gone (another refusal, or past Done recently) shows the line alone on a page that did not send it.
+  const bare = serveModel(doneView, [], EN, new Set(), false, { connections: [], mailboxes: [mailbox], messages: [{ ...refused, text: '' }].map(({ wordsUntil: _wordsUntil, ...one }) => one) }, false, GROUP)
+  const other = await pageDom(servePage(EN, 'synthetic'), bare)
+  openBoardView(other, 'all', EN.pgDone)
+  assert.ok(other.node('board').readText.includes(EN.statusNotDelivered(EN.statusWhyMovedOn)))
+  assert.equal(other.buttons(other.node('board')).some(one => one.textContent === EN.serveCopyMessage), false)
 })
 
 test('a done recently line on the terminal board shows the same message status as the page', () => {

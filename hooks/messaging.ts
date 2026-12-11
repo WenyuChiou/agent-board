@@ -67,6 +67,10 @@ export type Message = {
   // limit, until the same session opens its mailbox again (enrollMailbox clears the stamp) or really ends (SessionEnd). An
   // answer is refused sooner when a turn of the session ends after it without taking it (settleDone, #2431).
   lapsedAt?: number
+  // Until when an answer settleDone refused keeps its words (#2431): the end of Done recently for the turn that did not take
+  // it (DONE_RECENT_MS after that turn's end), so its row can still copy them after the page is opened again. pruneMessages
+  // drops the stamp and the words then, as it drops every finished message's words at once.
+  wordsUntil?: number
   // When the Antigravity sidecar started a wake for this message, and what it reported of it (#1396); the first report
   // stays. A field of its own, so OpenCode's `attempted` rules (release, lapse, settle) never read an Antigravity wake.
   // wakeAfter: the number of the turn whose Stop the wake followed (0 for a pre-folder Stop with no start line, #2116).
@@ -340,8 +344,15 @@ export const dropTurnHolds = (state: MessageState, targets: ReadonlySet<string>)
   state.messages.some(one => targets.has(one.target) && one.holdUntil !== undefined)
     ? { ...state, messages: state.messages.map(one => { if (!targets.has(one.target) || one.holdUntil === undefined) return one; const { holdUntil: _holdUntil, ...rest } = one; return rest }) }
     : state
-// A finished message keeps its hash, not its text, and no more of its reply than an ACK line holds.
-const settled = (one: Message): Message => isFinished(one) && (one.text !== '' || one.reply.length > ACK_MAX) ? { ...one, text: '', reply: one.reply.slice(0, ACK_MAX) } : one
+// A finished message keeps its hash, not its text, and no more of its reply than an ACK line holds; an answer settleDone refused
+// keeps its words until its `wordsUntil` (#2431).
+const settled = (one: Message): Message => isFinished(one) && one.wordsUntil === undefined && (one.text !== '' || one.reply.length > ACK_MAX) ? { ...one, text: '', reply: one.reply.slice(0, ACK_MAX) } : one
+// An answer settleDone refused, past its `wordsUntil`: from then on it is a finished message like any other.
+const wordsKept = (one: Message, now: number): Message => {
+  if (one.wordsUntil === undefined || now < one.wordsUntil) return one
+  const { wordsUntil: _wordsUntil, ...rest } = one
+  return settled(rest)
+}
 export const pruneMessages = (state: MessageState, now: number): MessageState => {
   // A claim an OpenCode plugin made is never expired while it is unsent (it returns to queued) or a wake that was started or
   // accepted (it reads "sent, not confirmed" and keeps its text); every other message follows the open limit.
@@ -349,7 +360,7 @@ export const pruneMessages = (state: MessageState, now: number): MessageState =>
   // handed out (#1407): it reads Unsure with no claim time, so it ages and expires as one does.
   // A hook's named claim past its lease loses its name, and reads HOLDER_LOST unless a receipt wrote an error; its times stay,
   // so the open limit still counts from its claim (#1843).
-  const kept = state.messages.filter(one => !isFinished(one) || now - one.updated <= FINISHED_KEEP_MS).map(saved => {
+  const kept = state.messages.map(one => wordsKept(one, now)).filter(one => !isFinished(one) || now - one.updated <= FINISHED_KEEP_MS || one.wordsUntil !== undefined).map(saved => {
     const marked = saved.status === 'queued' && saved.hasAccepted === true ? { ...saved, status: 'uncertain' as const, error: '', claimed: 0 } : saved
     const { ref: _ref, ...unnamed } = marked
     const one = isLeaseOver(marked, now) ? { ...unnamed, error: unnamed.error || HOLDER_LOST } : marked
@@ -528,6 +539,9 @@ export const claimMessages = (state: MessageState, target: Connection, now: numb
 // An agent session, and when its block last said the session's turn was over (#2431), its task Done or not: the writer's own
 // time, from a block not at work and not stamped ahead of the board's clock (hooks/view.ts, `turnEnds`).
 export type DoneReport = { agent: string; session: string; at: number }
+// How long a finished task stays under Done recently once it is confirmed (hooks/view.ts); an answer settleDone refused keeps
+// its words as long after the turn that did not take it (#2431).
+export const DONE_RECENT_MS = 7 * 24 * 60 * 60 * 1000
 // A hook writes its block before it takes a message (#319), within its time limit (the longest that takes, Codex's Stop, is
 // 10 s: hooks/hook-safety.ts). A turn-end report younger than this may be from a turn whose take is still on its way.
 export const DONE_SETTLE_MS = 30_000
@@ -536,16 +550,19 @@ export const DONE_SETTLE_MS = 30_000
 // not handed to a turn that did not ask it and nothing says it waits for ever, Done task or not (#2431). A message that
 // answers no question (a next instruction) stays queued, and so does an answer whose question still has a card (`isShown`),
 // which still shows its status; a message something took, or that is finished, is not changed. A message handed back to the
-// queue after the report (`updated` later) waits for the next report.
+// queue after the report (`updated` later) waits for the next report. The refused answer keeps its words until Done recently
+// ends for that turn (`wordsUntil`), so its row can copy them.
 export const settleDone = (state: MessageState, done: readonly DoneReport[], isShown: (questionId: string) => boolean, now: number): MessageState => {
-  const isMovedOn = (one: Message): boolean => one.status === 'queued' && one.answers !== undefined && !isAcceptedOnce(one) && !isShown(one.answers)
-    && done.some(report => address(report.agent || 'claude', report.session) === one.to && report.at > one.updated && now - report.at >= DONE_SETTLE_MS)
-  if (!state.messages.some(isMovedOn)) return state
+  const endOf = (one: Message): number | undefined => one.status === 'queued' && one.answers !== undefined && !isAcceptedOnce(one) && !isShown(one.answers)
+    ? done.filter(report => address(report.agent || 'claude', report.session) === one.to && report.at > one.updated && now - report.at >= DONE_SETTLE_MS).reduce<number | undefined>((last, report) => last === undefined || report.at > last ? report.at : last, undefined)
+    : undefined
+  if (!state.messages.some(one => endOf(one) !== undefined)) return state
   return { ...state, messages: state.messages.map(one => {
-    if (!isMovedOn(one)) return one
+    const ended = endOf(one)
+    if (ended === undefined) return one
     // A stamp that kept a queued message waiting for its session (#318, #1432) says nothing once it is refused.
     const { leftAt: _leftAt, lapsedAt: _lapsedAt, holdUntil: _holdUntil, ...rest } = one
-    return settled({ ...rest, status: 'rejected' as const, error: MOVED_ON, updated: now })
+    return settled({ ...rest, status: 'rejected' as const, error: MOVED_ON, updated: now, wordsUntil: ended + DONE_RECENT_MS })
   }) }
 }
 export const messageReceipt = (state: MessageState, target: Connection, input: Record<string, unknown>, now: number): MessageState => {

@@ -633,6 +633,59 @@ ${block('d0123456', 'codex', 'waiting', 'Deploy', `- [ ] Waiting for the next in
   assert.deepEqual(press, { type: 'archive', ref, title: 'Deploy' })
 })
 
+test('--json and the terminal board settle an answer a finished turn did not take, with no board running, as the page does (#2431)', async () => {
+  const loader = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (context.parentURL?.startsWith(new URL('../hooks/', import.meta.url).href) && /^\.\.?\//.test(specifier) && !/\.[a-z]+$/i.test(specifier)) return nextResolve(`${specifier}.ts`, context)
+      return nextResolve(specifier, context)
+    },
+  })
+  let messaging, hookMessages
+  try { [messaging, hookMessages] = await Promise.all([import('../hooks/messaging.ts'), import('../hooks/hook-messages.ts')]) } finally { loader.deregister() }
+  const root = mkdtempSync(join(tmpdir(), 'board-json-settle-'))
+  try {
+    const home = join(root, 'home')
+    const dirs = Object.fromEntries(['.claude', 'local', 'roaming', 'config', 'data', 'state', 'cache', 'run', 'messages'].map(name => [name, join(home, name)]))
+    for (const dir of Object.values(dirs)) mkdirSync(dir, { recursive: true })
+    const now = Date.now()
+    const path = join(dirs['.claude'], 'progress.md')
+    writeFileSync(path, `## synthetic-api\n${block('a1002431', 'antigravity', 'waiting', 'Pick a colour', '- [ ] Waiting for the next instruction\n- [x] Read the file', now - MINUTE)}`)
+    const script = join(dirs['.claude'], 'agent-board.mjs')
+    writeFileSync(script, `globalThis.AGENT_BOARD = ${JSON.stringify({ path, lang: 'en' })}\n${BOARD_SCRIPT}`)
+    const store = join(dirs.messages, 'messages.json')
+    const seed = () => {
+      const enrolled = hookMessages.enrollMailbox({ messages: [] }, 'antigravity', 'a1002431', 'IDE', now - 4 * MINUTE, 43_200_000)
+      const queued = messaging.queueMessage(enrolled, { id: 'AB-2431-CLI', target: enrolled.mailboxes[0].id, turn: 'session', text: 'AB-2431-CLI', answers: 'question-2431' }, 'board', enrolled.mailboxes[0], now - 2 * MINUTE).state
+      writeFileSync(store, JSON.stringify({ version: 2, ...queued }))
+    }
+    const stored = () => JSON.parse(readFileSync(store, 'utf8')).messages.find(one => one.id === 'AB-2431-CLI')
+    const run = args => spawnSync(process.execPath, [script, ...args, '--messages-dir', dirs.messages], {
+      cwd: home, encoding: 'utf8', timeout: 20_000,
+      env: {
+        ...process.env, HOME: home, USERPROFILE: home, LOCALAPPDATA: dirs.local, APPDATA: dirs.roaming,
+        XDG_CONFIG_HOME: dirs.config, XDG_DATA_HOME: dirs.data, XDG_STATE_HOME: dirs.state, XDG_CACHE_HOME: dirs.cache, XDG_RUNTIME_DIR: dirs.run,
+        TMPDIR: dirs.run, TEMP: dirs.run, TMP: dirs.run, CLAUDE_PROGRESS_FILE: '', CLAUDE_CONFIG_DIR: '', NO_COLOR: '1',
+      },
+    })
+    const line = STRINGS.en.statusNotDelivered(STRINGS.en.statusWhyMovedOn)
+    seed()
+    const json = run(['--json'])
+    assert.equal(json.status, 0, json.stderr || json.stdout)
+    assert.equal(JSON.parse(json.stdout).doneRecently[0].message?.line, line, json.stdout)
+    assert.deepEqual([stored().status, stored().error, stored().text], ['rejected', 'MOVED_ON', 'AB-2431-CLI'])
+    // A second read finds nothing to settle and writes nothing.
+    const before = readFileSync(store, 'utf8')
+    assert.equal(run(['--json']).status, 0)
+    assert.equal(readFileSync(store, 'utf8'), before)
+    // The terminal board printed into a pipe does the same.
+    seed()
+    const text = run(['--watch'])
+    assert.equal(text.status, 0, text.stderr || text.stdout)
+    assert.ok(text.stdout.includes(line), text.stdout)
+    assert.deepEqual([stored().status, stored().error], ['rejected', 'MOVED_ON'])
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
 test('a doneRecently entry in the json output carries the message status of its session', () => {
   // #2431: an answer a finished task's last turn did not take, refused as moved on, reads the same as on the page's Done row.
   const source = `## synthetic-api\n${block('a1002431', 'antigravity', 'waiting', 'Pick a colour', '- [ ] Waiting for the next instruction\n- [x] Read the file', NOW - 3 * MINUTE)}`
