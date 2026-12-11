@@ -575,14 +575,35 @@ test('setup does not start or wait on a recorded non-Node script that ignores st
   assert.ok(hookCommands(config).every(command => !command.includes(firstNode) && command.includes(movedNode)), 'hook commands switch to the running Node')
 })
 
-// Preloads a tiny CJS spy into child Node runs and marks whenever targetNode itself is executed.
+// Preloads a CJS spy into child Node runs that marks both child entry as targetNode and any parent-process child_process launch of targetNode (including --version).
 const nodeStartSpy = (f, targetNode, marker) => {
   const spy = join(f.world.root, 'node-start-spy.cjs')
   writeFileSync(spy, [
+    "const cp = require('node:child_process');",
     "const { appendFileSync, realpathSync } = require('node:fs');",
-    'const norm = file => { let real; try { real = realpathSync.native(file) } catch { real = file } return process.platform === "win32" ? real.toLowerCase() : real };',
-    'if (process.env.AGENT_BOARD_SPY_NODE && process.env.AGENT_BOARD_SPY_MARKER && norm(process.execPath) === norm(process.env.AGENT_BOARD_SPY_NODE)) {',
-    '  appendFileSync(process.env.AGENT_BOARD_SPY_MARKER, "started\\n");',
+    "const { syncBuiltinESMExports } = require('node:module');",
+    "const { resolve } = require('node:path');",
+    'const target = process.env.AGENT_BOARD_SPY_NODE;',
+    'const markerFile = process.env.AGENT_BOARD_SPY_MARKER;',
+    'const cmp = text => process.platform === "win32" ? String(text).toLowerCase() : String(text);',
+    'const norm = file => { let real; try { real = realpathSync.native(file) } catch { real = resolve(String(file)) } return cmp(real) };',
+    'const want = target ? norm(target) : "";',
+    'const wantRaw = target ? cmp(target) : "";',
+    'const note = label => { if (markerFile) appendFileSync(markerFile, `${label}\\n`) };',
+    'if (want && norm(process.execPath) === want) note("exec");',
+    'if (want) {',
+    '  const wrap = (name, check) => {',
+    '    const orig = cp[name];',
+    '    cp[name] = function (...args) { if (check(...args)) note(name); return orig.apply(this, args); };',
+    '  };',
+    '  wrap("spawn", file => norm(file) === want);',
+    '  wrap("spawnSync", file => norm(file) === want);',
+    '  wrap("execFile", file => norm(file) === want);',
+    '  wrap("execFileSync", file => norm(file) === want);',
+    '  wrap("exec", cmd => cmp(cmd).includes(want) || cmp(cmd).includes(wantRaw));',
+    '  wrap("execSync", cmd => cmp(cmd).includes(want) || cmp(cmd).includes(wantRaw));',
+    '  wrap("fork", (_mod, _args, opts) => norm((opts && opts.execPath) || process.execPath) === want);',
+    '  syncBuiltinESMExports();',
     '}',
     '',
   ].join('\n'))
@@ -623,9 +644,9 @@ test('setup preview and interactive question start no recorded Node stand-in and
   assert.equal(readFileSync(config, 'utf8'), beforeConfig, 'declined question keeps hooks unchanged')
   assert.equal(readFileSync(manifestPath, 'utf8'), beforeManifest, 'declined question keeps install manifest unchanged')
   assert.equal(readFileSync(skillPath, 'utf8'), beforeSkill, 'declined question keeps shared skill unchanged')
-  const spyProbe = await runWith(f, firstNode, ['-e', ''], { timeoutMs: 30000, env: validSpyEnv })
+  const spyProbe = await runWith(f, movedNode, ['--input-type=module', '-e', `import { spawnSync } from 'node:child_process'; const r = spawnSync(${JSON.stringify(firstNode)}, ['--version'], { stdio: 'ignore' }); if (r.error || r.status !== 0) process.exit(1)`], { timeoutMs: 30000, env: validSpyEnv })
   assert.equal(spyProbe.status, 0, `${spyProbe.stdout}\n${spyProbe.stderr}`)
-  assert.equal(existsSync(validMarker), true, 'NODE_OPTIONS spy must detect starting firstNode')
+  assert.ok(existsSync(validMarker) && readFileSync(validMarker, 'utf8').includes('spawnSync'), 'parent-process spy must detect starting firstNode even with --version')
 
   // Part B: marker-writing stand-in at the recorded Node path must never start before the yes and must be rejected.
   const marker = join(f.world.root, 'stand-in-ran')
@@ -671,9 +692,9 @@ test('doctor checks a recorded Node in another folder from files only without st
   assert.equal(existsSync(validMarker), false, 'doctor must inspect valid recorded Node from files without starting it')
   assert.equal(okCheck?.installed, true, `doctor must inspect valid recorded Node from files as installed: ${JSON.stringify(okCheck)}`)
   assert.notEqual(okCheck?.code, 'NOT_CHECKED', 'doctor must not defer recorded Node check to NOT_CHECKED')
-  const doctorSpyProbe = await runWith(f, firstNode, ['-e', ''], { timeoutMs: 30000, env: validSpyEnv })
+  const doctorSpyProbe = await runWith(f, movedNode, ['--input-type=module', '-e', `import { spawnSync } from 'node:child_process'; const r = spawnSync(${JSON.stringify(firstNode)}, ['--version'], { stdio: 'ignore' }); if (r.error || r.status !== 0) process.exit(1)`], { timeoutMs: 30000, env: validSpyEnv })
   assert.equal(doctorSpyProbe.status, 0, `${doctorSpyProbe.stdout}\n${doctorSpyProbe.stderr}`)
-  assert.equal(existsSync(validMarker), true, 'NODE_OPTIONS spy must detect starting firstNode in doctor test')
+  assert.ok(existsSync(validMarker) && readFileSync(validMarker, 'utf8').includes('spawnSync'), 'parent-process spy must detect starting firstNode even with --version in doctor test')
 
   const marker = join(f.world.root, 'doctor-stand-in-ran')
   const standIn = process.platform === 'win32' ? join(f.world.root, 'first-node', 'doctor-stand-in.cmd') : firstNode
