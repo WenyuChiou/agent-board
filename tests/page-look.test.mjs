@@ -1809,7 +1809,7 @@ test('a row too narrow for one line keeps two, with its project and mark; a wide
 
 test('at 800 px with the sidebar shown every folded row has the same height', { skip: noBrowser }, async () => {
   const heights = (await rowViews()).side.rows.map(row => row.row.height)
-  assert.ok(heights.every(h => sameHeight(h, heights[0])), `folded rows differ in height: ${heights.join(', ')}`)
+  assert.ok(sameHeight(Math.max(...heights), Math.min(...heights)), `folded rows differ in height: ${heights.join(', ')}`)
 })
 
 test('a folded row never makes the page scroll sideways at 800 px and wider', { skip: noBrowser }, async () => {
