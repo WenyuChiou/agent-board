@@ -7183,13 +7183,7 @@ test('a Windows browser that exits with an error at once gives way to the next b
   return result.pid()
 }, t.signal))
 
-// #2443: this test's own bounds add up to more than 25 s: the start may take up to 18 s (asserted below) and its command
-// is cut at 20 s (serveFailing), then up to 5 s wait for the child to stop, then the cleanup. Passing runs took 10.77 to
-// 10.84 s (four runs on main and pull requests, 12-10 and 12-11); one run on a slow runner passed 25 s (27.3 s, run
-// 48849259666, passed on rerun) and its log says only that the timeout fired. The limit is the sum of those bounds. A real
-// slowdown still fails the 18 s assertion, which names the elapsed time.
-const STARTUP_TEST_TIMEOUT_MS = 20_000 + 5_000 + 10_000
-test('Windows page startup times out without leaving its child or ready files', { skip: process.platform !== 'win32', timeout: STARTUP_TEST_TIMEOUT_MS }, async () => {
+test('Windows page startup times out without leaving its child or ready files', { skip: process.platform !== 'win32', timeout: 25_000 }, async t => {
   const board = serveIn()
   const preload = join(board.dir, 'stall-child.cjs')
   const marker = join(board.dir, 'stalled.pid')
@@ -7200,6 +7194,9 @@ test('Windows page startup times out without leaving its child or ready files', 
     const began = performance.now()
     const { status, out } = await board.serveFailing()
     const elapsed = performance.now() - began
+    // #2443: one run passed its 25 s timeout (27.3 s) and its log held no word on where the time went; passing runs take
+    // about 10.8 s. These marks show, in the log of the next such run, whether the start, the stop or the cleanup was slow.
+    t.diagnostic(`startup command ms: ${Math.round(elapsed)}`)
     assert.ok(elapsed >= 9000 && elapsed < 18000, `startup ended after ${elapsed} ms`)
     assert.equal(out.trim(), EN.serveFailed(EN.serveNotStarted))
     assert.equal(status, 1, 'no page started, so the command exits 1 (#1292)')
@@ -7207,6 +7204,7 @@ test('Windows page startup times out without leaving its child or ready files', 
     pid = Number(readFileSync(marker, 'utf8'))
     for (let tries = 0; processAlive(pid) && tries < 50; tries++) await delay(100)
     assert.ok(!processAlive(pid), 'the timed-out child must stop')
+    t.diagnostic(`startup test ms until the child stopped: ${Math.round(performance.now() - began)}`)
     assert.ok(!readdirSync(resolve(board.served, '..')).some(name => name.startsWith('.agent-board-ready-')), 'startup files must be removed')
   } finally {
     if (pid === undefined && existsSync(marker)) pid = Number(readFileSync(marker, 'utf8'))

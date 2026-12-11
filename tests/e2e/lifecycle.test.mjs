@@ -530,9 +530,9 @@ const warmPageDraw = async () => {
     answer.setHeader('content-type', 'text/html')
     answer.end('<!doctype html><title>warm-up</title><div id="shell"><div id="board"><p>warm-up</p></div></div>')
   })
-  await new Promise(done => page.listen(0, '127.0.0.1', done))
   const began = performance.now()
   try {
+    await new Promise((done, failed) => { page.once('error', failed); page.listen(0, '127.0.0.1', done) })
     await readInBrowser('http://127.0.0.1:' + page.address().port + '/', { limitMs: 60_000, pollMs: 40 })
     return Math.round(performance.now() - began) + ' ms'
   } catch (error) {
