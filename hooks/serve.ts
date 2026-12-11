@@ -119,9 +119,10 @@ export const sessionState = (view: View, agent: string, session: string): RowSta
 // What the board's store needs to refuse an answer that a turn ended without taking (#2431, settleDone in
 // hooks/messaging.ts): each agent session, its task Done or not, with the time its block said the turn was over, and whether
 // a question still has a card that shows its answer's status (Needs you, or the kept shelves, which carry it by question id).
+// A hidden card counts too: hiding a card (the page on the local network can) does not stop its question asking (#2445).
 export const doneSettle = (view: View): { reports: DoneReport[]; isShown: (questionId: string) => boolean } => {
   const reports = view.turnEnds ?? []
-  const shown = new Set([...view.waiting, ...(view.reminder ?? []), ...(view.older ?? [])].flatMap(item => item.questionId === undefined ? [] : [item.questionId]))
+  const shown = new Set([...view.waiting, ...view.hidden, ...(view.reminder ?? []), ...(view.older ?? [])].flatMap(item => item.questionId === undefined ? [] : [item.questionId]))
   return { reports, isShown: questionId => shown.has(questionId) }
 }
 const codexResumeHint = (agent: string, state: RowState | undefined, s: Strings): string => agent === 'codex' && state === 'ended' ? s.serveCodexResumePrompt : ''

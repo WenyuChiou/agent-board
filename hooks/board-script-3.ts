@@ -6237,7 +6237,7 @@ export const LINES = [
 "var sessionState = (view, agent, session) => sessionStates(view)(agent, session);",
 "var doneSettle = (view) => {",
 "  const reports = view.turnEnds ?? [];",
-"  const shown = new Set([...view.waiting, ...view.reminder ?? [], ...view.older ?? []].flatMap((item) => item.questionId === undefined ? [] : [item.questionId]));",
+"  const shown = new Set([...view.waiting, ...view.hidden, ...view.reminder ?? [], ...view.older ?? []].flatMap((item) => item.questionId === undefined ? [] : [item.questionId]));",
 "  return { reports, isShown: (questionId) => shown.has(questionId) };",
 "};",
 "var codexResumeHint = (agent, state, s) => agent === \"codex\" && state === \"ended\" ? s.serveCodexResumePrompt : \"\";",

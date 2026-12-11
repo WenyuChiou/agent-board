@@ -323,6 +323,26 @@ ${steps}
   }
 })
 
+test('an answer whose question card was hidden stays queued when a turn ends without taking it, since the question still asks (#2445)', async () => {
+  const { DONE_SETTLE_MS, settleDone } = await import('../hooks/messaging.ts')
+  const { doneSettle } = await import('../hooks/serve.ts')
+  const now = Date.now()
+  const reported = now + 60_000
+  const later = reported + DONE_SETTLE_MS
+  // The turn after the answer ended, and its block still asks the question; the person hid its card.
+  const file = `## Synthetic\n<!-- auto session=${DONE_SESSION} agent=antigravity state=waiting updated=${new Date(reported).toISOString()} -->\n### Pick a colour\n- [x] Read the file\n- [?] Blue or green?\n<!-- /auto session=${DONE_SESSION} -->\n`
+  const read = hidden => buildView(parseProgress(file), [], null, later, 0, {}, EN, [], {}, { version: 1, next: 1, records: [], legacy: {} }, undefined, [], new Set(), undefined, undefined, undefined, new Set(), hidden)
+  const questionId = read(new Set()).waiting[0]?.questionId
+  assert.equal(typeof questionId, 'string')
+  const view = read(new Set([questionId]))
+  assert.deepEqual([view.waiting.length, view.hidden.map(one => one.questionId)], [0, [questionId]])
+  const settle = doneSettle(view)
+  assert.equal(settle.reports.length, 1)
+  const queued = doneQueue(doneSeed(now), 'AB-2445-HIDDEN', now, questionId)
+  const read2 = settleDone(queued, settle.reports, settle.isShown, later)
+  assert.equal(read2.messages.find(one => one.id === 'AB-2445-HIDDEN').status, 'queued')
+})
+
 test('an answer the done settle refused keeps its words until Done recently ends for its turn, and a step end\'s refusal keeps none', async () => {
   const { DONE_RECENT_MS, DONE_SETTLE_MS, settleDone } = await import('../hooks/messaging.ts')
   const now = Date.now()

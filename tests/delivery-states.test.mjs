@@ -70,7 +70,7 @@ const node = (tag, cls, text) => {
 }
 const pageScope = {
   el: node, add: (parent, ...kids) => { parent.children.push(...kids.filter(Boolean)); return parent }, w: key => key, button: () => node('button'),
-  dismissButton: () => node('button'), copy() {}, clearEnqueueResult() {}, isClaudeAgent: agent => agent === 'claude', agentName: agent => agent, sentLast: {}, messageAttempts: {},
+  dismissButton: () => node('button'), copy() {}, clearEnqueueResult() {}, isClaudeAgent: agent => agent === 'claude', agentName: agent => agent, sentLast: {}, messageAttempts: {}, sentText: {},
 }
 runInNewContext(selector, pageScope)
 // The card's receipt element, and its line: the element's text.
