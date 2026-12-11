@@ -1476,6 +1476,45 @@ test("a connect leaves setup's edited board script as it is and names it in one 
   }
 }))
 
+test("a second setup writer that changes setup's board script while a connect updates it keeps its copy, and the next connect updates that copy", () => withSetup('codex', ({ f, env, run }) => {
+  const { script, head, body } = setupBoard(f)
+  const old = taggedBoard(...SETUP_0_25_1)
+  const settings = JSON.parse(head.slice('globalThis.AGENT_BOARD = '.length))
+  writeFileSync(script, head + old)
+  // The second writer: setup 0.25.1 run again in Traditional Chinese, landing right after the connect read the script.
+  const other = `globalThis.AGENT_BOARD = ${JSON.stringify({ ...settings, lang: 'zh-TW' })}\n${old}`
+  const intercept = join(f.home, 'intercept-second-setup-writer.mjs')
+  writeFileSync(intercept, `
+import fs from 'node:fs'
+import { resolve } from 'node:path'
+import { syncBuiltinESMExports } from 'node:module'
+const options = ${JSON.stringify({ script, other })}
+const read = fs.readFileSync
+let held = false
+fs.readFileSync = function (file, ...rest) {
+  const text = read.call(this, file, ...rest)
+  if (!held && typeof file === 'string' && resolve(file).toLowerCase() === resolve(options.script).toLowerCase()) {
+    held = true
+    fs.writeFileSync(options.script, options.other)
+  }
+  return text
+}
+syncBuiltinESMExports()
+`)
+  const raced = f.command(f.request('connect', { lang: 'en', openclawVersion: '2026.10.1' }), { cwd: f.home, env: { ...env, NODE_OPTIONS: `--import=${pathToFileURL(intercept).href}` } })
+  assert.equal(raced.status, 0, raced.stderr + raced.stdout)
+  const output = JSON.parse(raced.stdout)
+  assert.equal(digest(readFileSync(script, 'utf8')), digest(other), "the second writer's copy stays")
+  const named = output.result.problems.filter(problem => problem.args?.includes(script))
+  assert.deepEqual(named.map(problem => [problem.key, problem.message]), [[`writeFailed:${script}`, 'connectBoardFailed']])
+  assert.equal(output.result.text.split('\n').filter(line => line.includes(script)).length, 1, 'one line names it')
+  assert.equal(output.state.owned[script], undefined)
+  assert.equal(output.state.pending, undefined, 'no step is left for a later run to recover')
+  const next = run('connect')
+  assert.equal(digest(readFileSync(script, 'utf8')), digest(`globalThis.AGENT_BOARD = ${JSON.stringify({ ...settings, lang: 'zh-TW' })}\n${body}`), "the next connect brings the second writer's copy to the current build, in its language")
+  assert.equal(next.result.problems.some(problem => problem.args?.includes(script)), false)
+}))
+
 const waitFor = async file => {
   const until = Date.now() + 8000
   while (!existsSync(file)) {
