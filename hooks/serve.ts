@@ -116,11 +116,11 @@ export const sessionStates = (view: View): ((agent: string, session: string) => 
   }
 }
 export const sessionState = (view: View, agent: string, session: string): RowState | undefined => sessionStates(view)(agent, session)
-// What the board's store needs to refuse an answer a finished task's last turn did not take (#2431, settleDone in
-// hooks/messaging.ts): each Done task's session with the time its block said the turn was over, and whether a question
-// still has a card that shows its answer's status (Needs you, or the kept shelves, which carry it by question id).
+// What the board's store needs to refuse an answer that a turn ended without taking (#2431, settleDone in
+// hooks/messaging.ts): each agent session, its task Done or not, with the time its block said the turn was over, and whether
+// a question still has a card that shows its answer's status (Needs you, or the kept shelves, which carry it by question id).
 export const doneSettle = (view: View): { reports: DoneReport[]; isShown: (questionId: string) => boolean } => {
-  const reports = (view.finished ?? []).flatMap(one => one.isOwn || one.sessionId === undefined || one.turnEndedAt === undefined ? [] : [{ agent: one.agent, session: one.sessionId, at: one.turnEndedAt }])
+  const reports = view.turnEnds ?? []
   const shown = new Set([...view.waiting, ...(view.reminder ?? []), ...(view.older ?? [])].flatMap(item => item.questionId === undefined ? [] : [item.questionId]))
   return { reports, isShown: questionId => shown.has(questionId) }
 }
@@ -922,7 +922,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
   const extra = (item: WaitingItem): ServeRetained => ({ ...retained(item), ...(item.at === undefined ? {} : { at: item.at }), dir: item.dir ?? null })
   model.reminder = (view.reminder ?? []).map(extra)
   model.older = (view.older ?? []).map(extra)
-  model.finished = (view.finished ?? []).map(({ sessionId, turnEndedAt: _turnEndedAt, ...item }) => {
+  model.finished = (view.finished ?? []).map(({ sessionId, ...item }) => {
     const doneSurface = item.isOwn ? undefined : surfaceOf(item.agent, sessionId, null)
     return {
       ...item,
@@ -2139,6 +2139,9 @@ const PAGE_SCRIPT = String.raw`
   var offlineButtons = [];
   var since = null;
   var messageAttempts = {};
+  // The words of each message this page sent, by its id, for as long as the page is open: the store lets go of a finished
+  // message's words, and a row other than the one it was sent from (a Done row, #2431) has no sentLast of its own.
+  var sentText = {};
   // A send that gets no answer is tried again every 2 s for 30 s, the first try included (#1843, B3.1).
   var SEND_RETRY_MS = 2000, SEND_TRIES = 15;
   var latest = null;
@@ -2662,6 +2665,7 @@ const PAGE_SCRIPT = String.raw`
       // Other words are another message: a send of the earlier words still trying stops, and its answer says nothing.
       if (attempt) attempt.isStopped = true;
       attempt = messageAttempts[slot] = { id: 'AB-' + crypto.randomUUID(), text: text };
+      sentText[attempt.id] = text;
     }
     // Until the board answers, the card reads Sending, the same word for every route and agent (#1843, B4). The line it
     // leaves names this message, so the message's stored receipt replaces it on the next read of the board.
@@ -2807,7 +2811,7 @@ const PAGE_SCRIPT = String.raw`
     var isUnconfirmed = receipt.status === 'uncertain' || receipt.status === 'accepted' && error === 'DISCONNECTED';
     var last = key && sentLast[key];
     // The hub lets go of a finished message's words; this page may still hold them.
-    var words = receipt.text || (last ? last.text : '');
+    var words = receipt.text || (last ? last.text : '') || sentText[receipt.id] || '';
     var copyIt = words ? button(w('serveCopyMessage'), function () { copy(words, key); }, '', true) : null;
     var acts = isSurfaceLost ? add(el('div', 'acts'), copyIt, dismissButton(w('messageTakeBack'), receipt, key))
       : isStopped ? add(el('div', 'acts'), last && canSend ? button(w('serveRetry'), function () { last.again(); }) : null, copyIt)
@@ -2831,7 +2835,7 @@ const PAGE_SCRIPT = String.raw`
     // A wake the board saw start and nothing confirmed after 30 minutes (OpenCode): it is not sent again, and its words stay to copy.
     var isSentUnconfirmed = receipt.status === 'uncertain' && receipt.error === 'UNCONFIRMED';
     var last = key && sentLast[key];
-    var words = receipt.text || (last ? last.text : '');
+    var words = receipt.text || (last ? last.text : '') || sentText[receipt.id] || '';
     if (isSurfaceLost) {
       var acts = add(el('div', 'acts'), words ? button(w('serveCopyMessage'), function () { copy(words, key); }, '', true) : null, dismissButton(w('messageTakeBack'), receipt, key));
       return add(el('div', 'receipt-box'), lineEl, acts);
@@ -2839,7 +2843,10 @@ const PAGE_SCRIPT = String.raw`
     if (isSentUnconfirmed) {
       return words ? add(el('div', 'receipt-box'), lineEl, add(el('div', 'acts'), button(w('serveCopyMessage'), function () { copy(words, key); }, '', true))) : lineEl;
     }
-    if (!isFailed || !last) return lineEl;
+    if (!isFailed) return lineEl;
+    // A row the message was not sent from, such as the Done row of a task that finished without taking it (#2431), has no
+    // send of its own to repeat; the words this page sent stay to copy.
+    if (!last) return words ? add(el('div', 'receipt-box'), lineEl, add(el('div', 'acts'), button(w('serveCopyMessage'), function () { copy(words, key); }, '', true))) : lineEl;
     return add(el('div', 'receipt-box'), lineEl, add(el('div', 'acts'), button(w('serveRetry'), function () { last.again(); }), button(w('serveCopyMessage'), function () { copy(last.text, key); }, '', true)));
   }
   // The one reply box, on a card and in an open task: send modes go to the session (nativeAct or act), the rest copy.

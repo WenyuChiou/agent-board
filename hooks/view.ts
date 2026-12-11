@@ -308,9 +308,11 @@ export type View = {
   recent: DoneItem[]
   recentAsking?: TaskRow[]
   doneRows?: TaskRow[]
-  // turnEndedAt: when an agent's block last said its turn was over (not at work, or its process gone), by the writer's own
-  // clock; absent for a stamp ahead of the board's. The board refuses an answer queued before it as moved on (#2431).
-  finished?: Array<DoneItem & { at: number; agent: string; isOwn?: true; dir: string | null; sessionId?: string; turnEndedAt?: number }>
+  finished?: Array<DoneItem & { at: number; agent: string; isOwn?: true; dir: string | null; sessionId?: string }>
+  // Each agent session whose block last said its turn was over (not at work, or its process gone), Done or not, with that
+  // time by the writer's own clock; none for a stamp ahead of the board's. The board refuses an answer queued before it, that
+  // no turn took, as moved on (#2431, settleDone in hooks/messaging.ts).
+  turnEnds?: Array<{ agent: string; session: string; at: number }>
   unreadable?: string[]
   health?: string[]
 }
@@ -1041,6 +1043,7 @@ export const buildView = (
   const active: Array<TaskRow & { rank: number; order: number }> = []
   const recent: Array<DoneItem & { at: number }> = []
   const finished: NonNullable<View['finished']> = []
+  const turnEnds: NonNullable<View['turnEnds']> = []
   const doneRows: TaskRow[] = []
   const idle: TaskRow[] = []
   const stopped: Array<{ row: TaskRow; updated: number }> = []
@@ -1136,6 +1139,9 @@ export const buildView = (
       // counts without it (#1839). Ended, stale, and process-gone blocks whose work is finished also move to Done
       // rather than Stopped, where Done offers Archive, Confirm done, and resume. One at work keeps its row.
       const isGone = isStopped(task.auto, now, updated, staleMs, gone)
+      if (task.auto !== null && (task.auto.state !== 'working' || isGone) && !clock.isFuture && Number.isFinite(updated) && updated > 0) {
+        turnEnds.push({ agent: agentOf(task), session: task.auto.resume ?? task.auto.session, at: updated })
+      }
       const isWorkFinished = task.auto !== null && (task.auto.state === 'waiting' || task.auto.state === 'ended') && isWorkDone(task.steps)
       const isComplete = isTaskComplete(task) || task.auto?.state === 'done' || isWorkFinished
       const isManual = task.auto === null
@@ -1404,7 +1410,6 @@ export const buildView = (
             agent: agentOf(task),
             ...(isManual ? { isOwn: true as const } : {}),
             ...(task.auto === null ? {} : { sessionId: task.auto.resume ?? task.auto.session }),
-            ...(task.auto !== null && (task.auto.state !== 'working' || isGone) && !clock.isFuture && Number.isFinite(updated) && updated > 0 ? { turnEndedAt: updated } : {}),
             dir: effectiveDir,
             questions: isInactive ? unresolved : [],
           })
@@ -1893,6 +1898,7 @@ export const buildView = (
     recentAsking: shownRecent.flatMap(recent => completed.filter(item => item.recent === recent && item.row.archive !== null)).map(item => ({ ...item.row, confirm: null })),
     ...(doneRows.length === 0 ? {} : { doneRows }),
     finished,
+    ...(turnEnds.length === 0 ? {} : { turnEnds }),
     ...(unreadable.size === 0 ? {} : { unreadable: [...unreadable] }),
   }
 }

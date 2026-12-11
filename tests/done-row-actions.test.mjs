@@ -524,11 +524,15 @@ test('a finished row carries the receipt line of the last message to its session
   assert.ok(!JSON.stringify(lan).includes('AB-2431'))
 })
 
-test('a finished block gives a done report only once its turn is over and its stamp is not ahead of the clock', () => {
+test('a block gives a turn-end report only once its turn is over and its stamp is not ahead of the clock, Done or not', () => {
   const reportOf = source => doneSettle(buildView(parseProgress(source), [], null, NOW, 0, {}, EN))
   // A block whose turn ended with its work done: the report is the block's own time.
   const ended = reportOf(block({ ageMin: 3 }))
   assert.deepEqual(ended.reports, [{ agent: 'antigravity', session: 'a4000001', at: NOW - 3 * MIN }])
+  // A turn that ended with work still open reports too: its task is not Done, but the turn that could take an answer is over.
+  const open = buildView(parseProgress(block({ ageMin: 3, steps: ['- [x] Read the file', '- [ ] Count the lines'] })), [], null, NOW, 0, {}, EN)
+  assert.equal((open.finished ?? []).length, 0)
+  assert.deepEqual(doneSettle(open).reports, [{ agent: 'antigravity', session: 'a4000001', at: NOW - 3 * MIN }])
   // Still at work, with every step ticked: Done on the board, but its turn may still take the answer.
   const working = buildView(parseProgress(block({ state: 'working', steps: ['- [x] Read the file', '- [x] Count the lines'] })), [], null, NOW, 0, {}, EN)
   assert.equal(working.finished.length, 1)
@@ -537,12 +541,53 @@ test('a finished block gives a done report only once its turn is over and its st
   const ahead = buildView(parseProgress(block({ ageMin: -60 })), [], null, NOW, 0, {}, EN)
   assert.equal(ahead.finished.length, 1)
   assert.deepEqual(doneSettle(ahead).reports, [])
+  // A resumed session reports under the id its messages are sent to; hand-kept work reports nothing.
+  assert.deepEqual(reportOf(block({ agent: 'codex', resume: '019a0000-0000-7000-8000-000000002431' })).reports, [{ agent: 'codex', session: '019a0000-0000-7000-8000-000000002431', at: NOW - 5 * MIN }])
+  assert.deepEqual(reportOf('## demo\n\n### Hand-kept\n- [x] Read the file\n').reports, [])
   // A question with a card (Needs you, or a kept shelf, which shows its answer by question id) keeps its answer; one with no
   // card, or only a hidden one, does not.
   const view = buildView(parseProgress(block()), [], null, NOW, 0, {}, EN)
   const carded = doneSettle({ ...view, waiting: [{ questionId: 'question-waiting' }], reminder: [{ questionId: 'question-reminder' }], older: [{ questionId: 'question-older' }], hidden: [{ questionId: 'question-hidden' }] })
   for (const id of ['question-waiting', 'question-reminder', 'question-older']) assert.equal(carded.isShown(id), true, id)
   for (const id of ['question-hidden', 'question-not-on-the-board']) assert.equal(carded.isShown(id), false, id)
+})
+
+test('a Done row offers Copy with the words this page sent when the answer was not delivered, and no Send again', async () => {
+  const { enrollMailbox } = await import('../hooks/hook-messages.ts')
+  const mailbox = enrollMailbox({ messages: [] }, 'antigravity', 'a4000001', 'IDE', NOW - 10 * MIN, 43_200_000).mailboxes[0]
+  const asking = block({ ageMin: 6, steps: ['- [x] Read the file', '- [?] Blue or green?'] })
+  const askView = buildView(parseProgress(asking), [], null, NOW, 0, {}, EN)
+  const askModel = serveModel(askView, [], EN, new Set(), false, { connections: [], mailboxes: [mailbox], messages: [] }, false, GROUP)
+  assert.equal(askModel.asks[0].send, 'mailbox')
+  const dom = await pageDom(servePage(EN, 'synthetic'), askModel, async () => ({ ok: true, json: async () => ({ ok: true }) }))
+  // The person writes the answer on the card and queues it for the session's next turn.
+  dom.cards().flatMap(card => dom.buttons(card)).find(one => one.textContent === EN.pgWriteOwn).click()
+  dom.cards().flatMap(card => dom.inputs(card))[0].value = 'Blue'
+  const queue = dom.cards().flatMap(card => dom.buttons(card)).find(one => one.textContent === EN.serveQueueNextTurn('Antigravity'))
+  assert.ok(queue, dom.cards().flatMap(card => dom.buttons(card)).map(one => one.textContent).join(' | '))
+  queue.click()
+  await dom.flush()
+  const sent = dom.requests.find(one => one.body?.type === 'message')
+  assert.equal(sent?.body.text, 'Blue')
+  // The next turn did not take it and wrote the task done; the board refused the answer as moved on, and let go of its words.
+  const refused = { id: sent.body.id, target: mailbox.id, turn: 'session', from: 'board', to: 'antigravity:a4000001', text: '', origin: 'local', status: 'rejected', error: 'MOVED_ON', reply: '', hops: 1, claimed: 0, updated: NOW - MIN, answers: askView.waiting[0].questionId }
+  const doneModel = serveModel(buildView(parseProgress(block({ ageMin: 2 })), [], null, NOW, 0, {}, EN), [], EN, new Set(), false, { connections: [], mailboxes: [mailbox], messages: [refused] }, false, GROUP)
+  await dom.redraw(doneModel)
+  openBoardView(dom, 'all', EN.pgDone)
+  const board = dom.node('board')
+  assert.ok(board.readText.includes(EN.statusNotDelivered(EN.statusWhyMovedOn)), board.readText)
+  const labels = dom.buttons(board).map(one => one.textContent)
+  assert.equal(labels.includes(EN.serveRetry), false)
+  const copy = dom.buttons(board).find(one => one.textContent === EN.serveCopyMessage)
+  assert.ok(copy, labels.join(' | '))
+  copy.click()
+  await dom.flush()
+  assert.deepEqual(dom.copied, ['Blue'])
+  // A page that did not send it (opened later) has no words to copy, and shows the line alone.
+  const later = await pageDom(servePage(EN, 'synthetic'), doneModel)
+  openBoardView(later, 'all', EN.pgDone)
+  assert.ok(later.node('board').readText.includes(EN.statusNotDelivered(EN.statusWhyMovedOn)))
+  assert.equal(later.buttons(later.node('board')).some(one => one.textContent === EN.serveCopyMessage), false)
 })
 
 test('a done recently line on the terminal board shows the same message status as the page', () => {

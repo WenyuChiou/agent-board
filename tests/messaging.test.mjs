@@ -282,6 +282,46 @@ test('a queued next-turn answer whose session then reports done without taking i
   }
 })
 
+test('an answer a turn ended without taking settles as not delivered on its open task\'s row, and one whose question still asks stays queued', async () => {
+  const { DONE_SETTLE_MS } = await import('../hooks/messaging.ts')
+  const { doneSettle } = await import('../hooks/serve.ts')
+  const dir = mkdtempSync(join(tmpdir(), 'turn-end-settle-'))
+  let hub
+  try {
+    const now = Date.now()
+    const reported = now + 60_000
+    const fileOf = steps => `## Synthetic
+<!-- auto session=${DONE_SESSION} agent=antigravity state=waiting updated=${new Date(reported).toISOString()} -->
+### Pick a colour
+${steps}
+<!-- /auto session=${DONE_SESSION} -->
+`
+    // With a question ledger, as the board reads it, so a question has the id an answer names.
+    const read = (file, at) => buildView(parseProgress(file), [], null, at, 0, {}, EN, [], {}, { version: 1, next: 1, records: [], legacy: {} })
+    // The turn after the answer ended, and its block still asks the question: the card still shows the answer, which waits.
+    const asking = fileOf('- [x] Read the file\n- [?] Blue or green?')
+    const later = reported + DONE_SETTLE_MS
+    const questionId = read(asking, later).waiting[0]?.questionId
+    assert.equal(typeof questionId, 'string')
+    writeFileSync(join(dir, 'messages.json'), JSON.stringify({ version: 2, ...doneQueue(doneSeed(now), 'AB-2431-OPEN', now, questionId) }))
+    hub = createMessaging(dir)
+    const answerOf = state => state.messages.find(one => one.id === 'AB-2431-OPEN')
+    assert.equal(answerOf(hub.snapshot(later, [], doneSettle(read(asking, later)))).status, 'queued')
+    // The turn ended with the question gone and work still open: the task is not Done, and the answer is refused as moved on.
+    const open = fileOf('- [x] Read the file\n- [ ] Count the lines')
+    const view = read(open, later + 1)
+    assert.equal((view.finished ?? []).length, 0)
+    const state = hub.snapshot(later + 1, [], doneSettle(view))
+    assert.deepEqual([answerOf(state).status, answerOf(state).error], ['rejected', 'MOVED_ON'])
+    const model = serveModel(view, [], EN, new Set(), false, state, false, { now: later + 1, repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] })
+    const row = model.groups.flatMap(group => group.rows).find(one => one.title === 'Pick a colour')
+    assert.equal(row?.receipt?.shown?.line, EN.statusNotDelivered(EN.statusWhyMovedOn))
+  } finally {
+    hub?.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('an answer queued or handed back after the done report stays queued', async () => {
   const { DONE_SETTLE_MS, settleDone } = await import('../hooks/messaging.ts')
   const now = Date.now()
