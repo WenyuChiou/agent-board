@@ -76,6 +76,10 @@ Not working in this pre-release (copy your answer from the board and paste it in
 
 - agent-board --stop on a running board of an older build says it stopped (#2437).
 
+- After a plugin update, Codex and Antigravity open the current board, not setup's older copy beside it (#2440).
+
+- An answer still queued when its task finishes reads Not delivered on the Done row, on the page, the terminal board and in --json (#2441).
+
 - The board's window title no longer shows its one-use code (#2277).
 
 - A headless agy -p run that ends on a question returns within the 30 s hold, not after hours (#2352).
