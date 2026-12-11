@@ -1465,6 +1465,8 @@ test("a connect leaves setup's edited board script as it is and names it in one 
     head + old + '\n// Synthetic personal edit\n',
     `globalThis.AGENT_BOARD = ${JSON.stringify({ ...settings, port: 4000 })}\n${old}`,
     `globalThis.AGENT_BOARD = ${JSON.stringify({ ...settings, codexRoot: join(f.home, 'elsewhere') })}\n${old}`,
+    // A newer setup's hook version: hook workers of this build would refuse its hooks, so the copy is not this build's to take.
+    `globalThis.AGENT_BOARD = ${JSON.stringify({ ...settings, hookVersion: 2 })}\n${old}`,
   ]
   for (const edited of edits) {
     writeFileSync(script, edited)
@@ -1513,6 +1515,46 @@ syncBuiltinESMExports()
   const next = run('connect')
   assert.equal(digest(readFileSync(script, 'utf8')), digest(`globalThis.AGENT_BOARD = ${JSON.stringify({ ...settings, lang: 'zh-TW' })}\n${body}`), "the next connect brings the second writer's copy to the current build, in its language")
   assert.equal(next.result.problems.some(problem => problem.args?.includes(script)), false)
+}))
+
+test("a connect that cannot read or write setup's board script names it in one line, and the next connect updates it", () => withSetup('codex', ({ f, env, run }) => {
+  const { script, current, head } = setupBoard(f)
+  const old = head + taggedBoard(...SETUP_0_25_1)
+  // A preload refuses the connect's read of the script, or its write over the script, as a denied disk would.
+  for (const [failure, key, message] of [['read', 'unreadable', 'connectBoardReadFailed'], ['write', 'writeFailed', 'connectBoardFailed']]) {
+    writeFileSync(script, old)
+    const intercept = join(f.home, `intercept-setup-board-${failure}.mjs`)
+    writeFileSync(intercept, `
+import fs from 'node:fs'
+import { resolve } from 'node:path'
+import { syncBuiltinESMExports } from 'node:module'
+const options = ${JSON.stringify({ script, failure })}
+const isScript = file => typeof file === 'string' && resolve(file).toLowerCase() === resolve(options.script).toLowerCase()
+const denied = () => Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' })
+const read = fs.readFileSync, rename = fs.renameSync
+fs.readFileSync = function (file, ...rest) {
+  if (options.failure === 'read' && isScript(file)) throw denied()
+  return read.call(this, file, ...rest)
+}
+fs.renameSync = function (from, to) {
+  if (options.failure === 'write' && isScript(to)) throw denied()
+  return rename.call(this, from, to)
+}
+syncBuiltinESMExports()
+`)
+    const failed = f.command(f.request('connect', { lang: 'en', openclawVersion: '2026.10.1' }), { cwd: f.home, env: { ...env, NODE_OPTIONS: `--import=${pathToFileURL(intercept).href}` } })
+    assert.equal(failed.status, 0, failed.stderr + failed.stdout)
+    const output = JSON.parse(failed.stdout)
+    assert.equal(digest(readFileSync(script, 'utf8')), digest(old), `${failure}: the script stays as it was`)
+    const named = output.result.problems.filter(problem => problem.args?.includes(script))
+    assert.deepEqual(named.map(problem => [problem.key, problem.message]), [[`${key}:${script}`, message]], failure)
+    assert.equal(output.result.text.split('\n').filter(line => line.includes(script)).length, 1, `${failure}: one line names it`)
+    assert.equal(output.state.pending, undefined, `${failure}: no step is left for a later run to recover`)
+    assert.deepEqual(readdirSync(join(f.home, '.agent-board')).filter(name => name.endsWith('.tmp')), [], `${failure}: no temporary file is left`)
+    const next = run('connect')
+    assert.equal(digest(readFileSync(script, 'utf8')), digest(current), `${failure}: the next connect brings the script to the current build`)
+    assert.equal(next.result.problems.some(problem => problem.args?.includes(script)), false, failure)
+  }
 }))
 
 const waitFor = async file => {
