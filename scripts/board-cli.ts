@@ -4385,7 +4385,11 @@ const run = async (): Promise<void> => {
     return
   }
   if (hasFlag('--mcp')) {
-    await runMcp({ directory: messagesDirectory(), cwd: process.cwd(), version: boardVersion, s, document: () => { try { return boardJson() } catch (error) { return jsonFailureDocument(error) } } })
+    await runMcp({ directory: messagesDirectory(), cwd: process.cwd(), version: boardVersion, s, document: async () => {
+      // Each call settles as --json does (#2431): the server stays up between reads.
+      await settleOnRead()
+      try { return boardJson() } catch (error) { return jsonFailureDocument(error) }
+    } })
     return
   }
   if (hasFlag('--send')) {

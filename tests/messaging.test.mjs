@@ -345,6 +345,24 @@ test('an answer the done settle refused keeps its words until Done recently ends
   assert.deepEqual([moved.error, moved.text, moved.wordsUntil], ['MOVED_ON', '', undefined])
 })
 
+test('an answer the done settle refused keeps its words past the finished count until its Done row leaves the recent list (#2431)', async () => {
+  const { DONE_SETTLE_MS, settleDone } = await import('../hooks/messaging.ts')
+  const now = Date.now()
+  const reported = now + 1
+  const at = reported + DONE_SETTLE_MS
+  const refused = settleDone(doneQueue(doneSeed(now), 'AB-2431-COUNT', now), doneReport(reported), noCard, at)
+  const answer = refused.messages.find(one => one.id === 'AB-2431-COUNT')
+  const { wordsUntil: _wordsUntil, answers: _answers, ...plain } = answer
+  // A full count of newer finished messages to other sessions: past the count the oldest finished go first, but not this one.
+  const newer = Array.from({ length: FINISHED_KEEP_COUNT }, (_, i) => ({ ...plain, id: `AB-2431-F${i}`, to: 'codex:synthetic-other', status: 'acknowledged', error: '', text: '', updated: at + 1 + i }))
+  const pruned = pruneMessages({ ...refused, messages: [...refused.messages, ...newer] }, at + 1 + FINISHED_KEEP_COUNT)
+  const kept = pruned.messages.find(one => one.id === 'AB-2431-COUNT')
+  assert.deepEqual([kept?.status, kept?.error, kept?.text], ['rejected', 'MOVED_ON', 'AB-2431-COUNT'])
+  // The count still holds for the others: the oldest of them went in its place.
+  assert.equal(pruned.messages.length, FINISHED_KEEP_COUNT)
+  assert.equal(pruned.messages.some(one => one.id === 'AB-2431-F0'), false)
+})
+
 test('with no read before the session\'s next turn starts, that turn start takes the answer and its Done row says it was handed over', async () => {
   const { DONE_SETTLE_MS } = await import('../hooks/messaging.ts')
   const now = Date.now()

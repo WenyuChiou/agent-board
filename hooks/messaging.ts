@@ -371,16 +371,17 @@ export const pruneMessages = (state: MessageState, now: number): MessageState =>
     return settled((one.status === 'uncertain' || one.status === 'accepted' && (one.error !== '' || isMailboxTarget(one.target))) && !isFinished(one) && now - one.updated > OPEN_LIMIT_MS
       ? (() => { const { holdUntil: _holdUntil, ...expired } = one; return { ...expired, status: 'uncertain' as const, error: 'EXPIRED', updated: now, ...(one.status === 'accepted' ? { hasAccepted: true } : {}) } })() : one)
   })
-  // Past the count, the oldest finished go first; their ids can then be used again. Two kinds wait for
+  // Past the count, the oldest finished go first; their ids can then be used again. Three kinds wait for
   // the age limit instead: a message handed out and then expired or dismissed, since the page sends its
-  // id again and it may have arrived, and each session's latest delivery, which its next send reads its
-  // hop count from.
+  // id again and it may have arrived, each session's latest delivery, which its next send reads its
+  // hop count from, and an answer settleDone refused, whose words its Done row copies until its
+  // `wordsUntil` (#2431).
   const latest = new Map<string, Message>()
   for (const one of kept) if (one.claimed > 0 && one.claimed >= (latest.get(one.to)?.claimed ?? 0)) latest.set(one.to, one)
   // A message a board start made Unsure may have no claim time; its ACK code says it was handed out (#1407).
   const isInDoubt = (one: Message): boolean => one.status === 'uncertain' && (one.claimed > 0 || one.nonce !== '')
   const finished = kept.filter(isFinished)
-  const spare = finished.filter(one => !isInDoubt(one) && latest.get(one.to) !== one).sort((a, b) => a.updated - b.updated)
+  const spare = finished.filter(one => !isInDoubt(one) && latest.get(one.to) !== one && one.wordsUntil === undefined).sort((a, b) => a.updated - b.updated)
   const dropped = new Set(spare.slice(0, Math.max(0, finished.length - FINISHED_KEEP_COUNT)))
   // Those two kinds can still fill the file. Then the ones older than the open limit go, each
   // session's latest delivery before a message in doubt, so that a send finds room again.

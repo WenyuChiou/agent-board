@@ -33,8 +33,9 @@ export const processStart = (pid: number, signal?: AbortSignal): Promise<string 
 })
 type Options = {
   directory: string; cwd: string; version: string; s: Strings
-  // What agent-board --json prints: the board's document, or its error document when the board cannot be read.
-  document: () => object
+  // What agent-board --json prints: the board's document, or its error document when the board cannot be read. It may first
+  // settle the message store, as every read on this computer does (#2431), so it may take a moment.
+  document: () => object | Promise<object>
   env?: Record<string, string | undefined>; parentPid?: number; processStart?: (pid: number, signal?: AbortSignal) => Promise<string | null> | string | null
 }
 export const createMcpServer = (o: Options) => {
@@ -114,7 +115,7 @@ export const createMcpServer = (o: Options) => {
       try {
         await start(now)
         if (name === 'board_status') {
-          const document = o.document()
+          const document = await o.document()
           // The caller's level is not the board's, so it stays outside the shared document.
           return reply({ ...toolResult(document, 'error' in document), _meta: { level } })
         }

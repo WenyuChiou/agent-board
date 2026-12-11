@@ -206,7 +206,7 @@ export const LINES = [
 "      latest.set(one.to, one);",
 "  const isInDoubt = (one) => one.status === \"uncertain\" && (one.claimed > 0 || one.nonce !== \"\");",
 "  const finished = kept.filter(isFinished);",
-"  const spare = finished.filter((one) => !isInDoubt(one) && latest.get(one.to) !== one).sort((a, b) => a.updated - b.updated);",
+"  const spare = finished.filter((one) => !isInDoubt(one) && latest.get(one.to) !== one && one.wordsUntil === undefined).sort((a, b) => a.updated - b.updated);",
 "  const dropped = new Set(spare.slice(0, Math.max(0, finished.length - FINISHED_KEEP_COUNT)));",
 "  const rest = kept.filter((one) => !dropped.has(one));",
 "  const over = rest.length - (OPEN_CAP + FINISHED_KEEP_COUNT - 1);",
