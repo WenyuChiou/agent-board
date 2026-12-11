@@ -628,6 +628,7 @@ export const EN: Strings = {
   connectRemoveFailed: (path: string): string => `Could not verify removal; inspect this path and retry /progress connect remove: ${path}`,
   connectRemoveIncomplete: 'Cleanup is incomplete. Preserved or unverified files are listed below.',
   connectBoardRetained: (path: string): string => `Kept the shared board script because some command files remain: ${path}`,
+  connectSetupBoardKept: (path: string): string => `Kept setup's board script as it is, since it was edited or is newer than this plugin: ${path}. Agents that setup connected may open a different board version; to update it, rename it and run setup again.`,
   connectAttention: 'Agent Board setup needs attention',
   connectTooOld: (name: string, version: string, min: string): string => `${name} ${version} is too old to hook in (it takes ${min} or newer), so it was left out. Update it, then run /progress connect.`,
   autoConnectTitle: 'Agent Board connected your other agents',

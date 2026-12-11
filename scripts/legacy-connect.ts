@@ -1,4 +1,4 @@
-import { CODEX_RECORD_LIMIT, reporterPs1, reporterSh, agentHooks, codexWorkerCommands, setupOwnership, boardLangOf, boardScriptFor, connectDataRoots, connectPath, COLLISION, DELETE, generatedFile, hasAntigravityHook, hasInstallerAntigravityHook, hasOurHook, HOOK_WORKER, isInstallerSkill, isNodeSupported, isReleased, isReleasedBoard, NODE_MIN, OPENCLAW_MIN, openclawSavedBy, openclawTooOld, setupAgents, setupLines, setupProblemText, worseHook } from '../hooks/connect-pure'
+import { CODEX_RECORD_LIMIT, reporterPs1, reporterSh, agentHooks, codexWorkerCommands, setupOwnership, setupBoardUpdate, boardLangOf, boardScriptFor, connectDataRoots, connectPath, COLLISION, DELETE, generatedFile, hasAntigravityHook, hasInstallerAntigravityHook, hasOurHook, HOOK_WORKER, isInstallerSkill, isNodeSupported, isReleased, isReleasedBoard, NODE_MIN, OPENCLAW_MIN, openclawSavedBy, openclawTooOld, setupAgents, setupLines, setupProblemText, worseHook } from '../hooks/connect-pure'
 import type { AgentSetup, ConnectContext, HookState, SetupNotice, SetupProblem, SetupState } from '../hooks/connect-pure'
 import { langOf, STRINGS } from '../hooks/strings'
 import type { ConnectTransaction, LegacyConnectRequest } from './connect-transaction'
@@ -209,7 +209,25 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
   }
   const hooks = agentHooks(hookContext)
   let hasCodexLanded = false
-  const { managed: setupManaged, skillOnly: setupSkillOnly, held: setupHeld } = setupOwnership(hooks, home, sep, existsSync, readMaybe)
+  const { managed: setupManaged, skillOnly: setupSkillOnly, held: setupHeld, boards: setupBoards } = setupOwnership(hooks, home, sep, existsSync, readMaybe)
+  // Setup's skill and hooks run setup's own board script, not this one (#2432), so after the plugin updates they would start
+  // an older board on a page of its own. A copy a release wrote as it is takes this build, in the form setup writes it, and is
+  // never recorded as ours: a remove leaves it to setup. One the person edited, or a newer one, stays and is named.
+  if (!remove) for (const file of setupBoards) {
+    if (connectPath(file, isWin) === connectPath(board, isWin) || !existsSync(file)) continue
+    let isReading = true
+    try {
+      const before = readLocal(file)
+      isReading = false
+      const after = setupBoardUpdate(before, file.slice(0, file.lastIndexOf(sep)), bundle, isWin)
+      if (after === null) warn(`setupBoardKept:${file}`, { message: 'connectSetupBoardKept', args: [file] })
+      else if (after !== before) writeFile(file, after)
+    } catch (error) {
+      if (error instanceof Error && error.message === 'RECOVERY_CONFLICT') throw error
+      if (isReading) warn(`unreadable:${file}`, { message: 'connectBoardReadFailed', args: [file] })
+      else warn(`writeFailed:${file}`, { message: 'connectBoardFailed', args: [file] })
+    }
+  }
   // A file with none of ours is left as it is: taking nothing out could still reformat it.
   // OpenClaw's config names our plugin, not the reporter, and its edit checks for that itself;
   // Antigravity's hook runs the worker, and is looked for as text so a config that can't be
