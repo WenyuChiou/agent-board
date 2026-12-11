@@ -6015,7 +6015,7 @@ export const LINES = [
 "import { dirname as dirname14, isAbsolute as isAbsolute14, join as join27, relative as relative4, resolve as resolve18, sep as sep4 } from \"node:path\";",
 "",
 "// hooks/settings-agents.ts",
-"var settingsAgentState = (isSetUp, hasBlock, isUntrusted, isFound, s) => isSetUp && hasBlock ? { state: s.settingsAgentOnBoard, button: \"remove\" } : isSetUp && isUntrusted ? { state: s.settingsAgentApproval, button: \"setup\" } : isSetUp ? { state: s.settingsAgentStart, button: \"remove\" } : isFound ? { state: s.settingsAgentNotSetUp, button: \"setup\" } : { state: s.settingsAgentNotInstalled, button: null };",
+"var settingsAgentState = (isSetUp, hasBlock, isUntrusted, isFound, s) => isSetUp && isUntrusted ? { state: s.settingsAgentApproval, button: \"setup\" } : isSetUp && hasBlock ? { state: s.settingsAgentOnBoard, button: \"remove\" } : isSetUp ? { state: s.settingsAgentStart, button: \"remove\" } : isFound ? { state: s.settingsAgentNotSetUp, button: \"setup\" } : { state: s.settingsAgentNotInstalled, button: null };",
 "",
 "// scripts/settings-agents.ts",
 "var createSettingsAgents = (o) => {",
