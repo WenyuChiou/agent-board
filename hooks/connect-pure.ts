@@ -1181,6 +1181,30 @@ export const isReleasedBoard = (text: string, path: string): boolean => {
   return isReleased('board', text.slice(cut + 1))
 }
 
+// Setup's board script in its data folder `root` (#2432). Setup's skill and hooks run this copy, not the plugin's, so after
+// the plugin updates they would start an older board on a page of its own. A copy a release wrote as it is takes the
+// current build `code`: its first line is setup's own settings line and the rest a released bundle. The new line keeps its
+// progress.md, data folder and language, with the current hook version, as setup writes it. The text as it is when it
+// already runs `code`; null for a copy that is not a release's as written (edited, or newer than this build): it stays.
+export const setupBoardUpdate = (text: string, root: string, code: string, isWindows: boolean): string | null => {
+  const prefix = 'globalThis.AGENT_BOARD = '
+  const cut = text.indexOf('\n')
+  if (cut < 0 || !text.startsWith(prefix)) return null
+  const body = text.slice(cut + 1)
+  if (body === code) return text
+  const line = text.slice(prefix.length, cut)
+  let settings: unknown
+  try { settings = JSON.parse(line) } catch { return null }
+  if (settings === null || typeof settings !== 'object' || Array.isArray(settings) || JSON.stringify(settings) !== line) return null
+  const { hookVersion, path, codexRoot, lang, ...rest } = settings as Record<string, unknown>
+  if (Object.keys(rest).length > 0 || typeof path !== 'string' || typeof lang !== 'string' || !(LANGS as readonly string[]).includes(lang)) return null
+  if (hookVersion !== undefined && !(typeof hookVersion === 'number' && Number.isInteger(hookVersion) && hookVersion >= 1 && hookVersion <= HOOK_VERSION)) return null
+  if (codexRoot !== undefined && (typeof codexRoot !== 'string' || connectPath(codexRoot, isWindows) !== connectPath(root, isWindows))) return null
+  if (!isReleased('board', body)) return null
+
+  return `${prefix}${JSON.stringify({ hookVersion: HOOK_VERSION, path, codexRoot, lang })}\n${code}`
+}
+
 // The board script needs this Node.js or newer (the README says so): its commands run it, and
 // so does the terminal board. The reporting hooks do not.
 export const NODE_MIN = 18
@@ -1313,6 +1337,7 @@ export const PROBLEM_ARGS = {
   connectPreserved: ['string'],
   connectRemoveFailed: ['string'],
   connectBoardRetained: ['string'],
+  connectSetupBoardKept: ['string'],
   connectBoardReadFailed: ['string'],
   connectBoardFailed: ['string'],
   connectReporterFailed: ['string'],
@@ -1397,11 +1422,13 @@ const setupHookRoots = (text: string): string[] => {
 // data folder: its remove deletes the record, and its apply puts back a hook taken out by hand, so
 // a hook of setup's that is gone there is not a reason to add ours. A record for another folder says
 // nothing about this one. One that can't be read leaves the agent held: nothing is added or retired.
-export const setupOwnership = (hooks: readonly AgentHook[], home: string, sep: string, exists: (file: string) => boolean, read: (file: string) => string | null): { managed: Set<string>; skillOnly: Set<string>; held: Map<string, string> } => {
+// `boards`: the board script in each data folder whose record lists it, setup's own, for any host folder (#2432).
+export const setupOwnership = (hooks: readonly AgentHook[], home: string, sep: string, exists: (file: string) => boolean, read: (file: string) => string | null): { managed: Set<string>; skillOnly: Set<string>; held: Map<string, string>; boards: Set<string> } => {
   const isWindows = sep === '\\'
   const managed = new Set<string>()
   const skillOnly = new Set<string>()
   const held = new Map<string, string>()
+  const boards = new Set<string>()
   for (const hook of hooks) {
     if (hook.label === '' || !(hook.dirs ?? [hook.dir]).some(exists)) continue
     const roots = [hook.file, ...(hook.setupFile === undefined ? [] : [hook.setupFile])].flatMap(one => setupHookRoots(exists(one) ? read(one) ?? '' : ''))
@@ -1414,12 +1441,15 @@ export const setupOwnership = (hooks: readonly AgentHook[], home: string, sep: s
       if (!exists(file)) continue
       const paths = setupRecordPaths(read(file))
       if (paths === null) { held.set(hook.agent, file); continue }
+      const board = [root, 'agent-board.mjs'].join(sep)
+      const isListed = (one: string): boolean => connectPath(one, isWindows) === connectPath(board, isWindows)
+      if (paths.some(isListed) && ![...boards].some(isListed)) boards.add(board)
       const isHere = paths.some(path => dirs.some(dir => connectPath(path, isWindows).startsWith(`${dir}/`)))
       if (!isHere && !named.includes(connectPath(root, isWindows))) continue
       managed.add(hook.agent)
     }
   }
-  return { managed, skillOnly, held }
+  return { managed, skillOnly, held, boards }
 }
 
 // The agents each board file (`boardCommands`, by its agent) shows the board in.
