@@ -23,7 +23,7 @@ const { MCP_LEASE_MS, MCP_TOOLS } = await import('../hooks/mcp-tools.ts')
 const { sha256 } = await import('../hooks/sha256.ts')
 const { BOARD_JSON_SCHEMA } = await import('../hooks/board-json.ts')
 const { createMessaging, parseMessageStore, mcpMailbox, hookMailbox } = await import('../scripts/board-messaging.ts')
-const { enrollMcp, takeMailboxMessage, mailboxId } = await import('../hooks/hook-messages.ts')
+const { enrollMailbox, enrollMcp, takeMailboxMessage, mailboxId } = await import('../hooks/hook-messages.ts')
 const { queueMessage, deliveryText, shownMessage, SURFACE_IDS } = await import('../hooks/messaging.ts')
 const { folderIdentity } = await import('../scripts/folder-identity.ts')
 const cwdDigest = cwd => { const identity = folderIdentity(cwd); return identity.folderCanonicalDigest ?? identity.folderDigest }
@@ -622,8 +622,48 @@ test('board_status stays the same document as agent-board --json on a later call
     const second = await status()
     assert.deepEqual(second, printed())
     assert.ok(!second.needs.some(one => one.text.includes('Use 100 or 300')))
-    // Read-only even beside a flag that would write: the description says it changes nothing.
+    // Beside a flag that would write, it writes none of the board's files.
     assert.deepEqual(readdirSync(root).filter(one => /seen|question/i.test(one)), [])
+    child.stdin.end()
+  } finally {
+    if (child && child.exitCode === null) { child.kill(); await once(child, 'exit') }
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('board_status settles an answer a turn ended without taking on each call, as agent-board --json does (#2431)', async () => {
+  const root = temp()
+  let child
+  try {
+    mkdirSync(join(root, 'messages'))
+    const now = Date.now()
+    const progress = join(root, 'progress.md')
+    const blockOf = (state, at) => `## synthetic\n<!-- auto session=a1002431 agent=antigravity state=${state} updated=${new Date(at).toISOString()} -->\n### Pick a colour\n- [ ] Waiting for the next instruction\n- [x] Read the file\n<!-- /auto session=a1002431 -->\n`
+    // The turn is still at work: nothing settles on the first call.
+    writeFileSync(progress, blockOf('working', now - 60_000))
+    const enrolled = enrollMailbox({ messages: [] }, 'antigravity', 'a1002431', 'IDE', now - 4 * 60_000, 43_200_000)
+    const queued = queueMessage(enrolled, { id: 'AB-2431-MCP', target: enrolled.mailboxes[0].id, turn: 'session', text: 'AB-2431-MCP', answers: 'question-2431' }, 'board', enrolled.mailboxes[0], now - 2 * 60_000).state
+    writeFileSync(join(root, 'messages', 'messages.json'), JSON.stringify({ version: 2, ...queued }))
+    const stored = () => JSON.parse(readFileSync(join(root, 'messages', 'messages.json'), 'utf8')).messages.find(one => one.id === 'AB-2431-MCP')
+    writeFileSync(join(root, 'loader.mjs'), loader)
+    child = spawn(process.execPath, ['--experimental-transform-types', '--import', pathToFileURL(join(root, 'loader.mjs')).href, cli, '--mcp', '--lang', 'en', '--messages-dir', join(root, 'messages'), '--progress-file', progress], { cwd: root, env: { ...process.env, HOME: root, USERPROFILE: root, CLAUDE_CONFIG_DIR: root, CODEX_HOME: root, XDG_RUNTIME_DIR: root, AGENT_BOARD_AGENT: '', AGENT_BOARD_SESSION_ID: '' }, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true })
+    child.stdout.setEncoding('utf8')
+    const lines = child.stdout[Symbol.asyncIterator]()
+    let held = ''
+    const status = async () => {
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'board_status', arguments: {} } })}\n`)
+      while (!held.includes('\n')) held += (await lines.next()).value
+      const document = JSON.parse(JSON.parse(held).result.content[0].text)
+      held = ''
+      return document
+    }
+    await status()
+    assert.equal(stored().status, 'queued')
+    // The turn ended a minute ago without taking it: the next call, on the same server, refuses it and says so.
+    writeFileSync(progress, blockOf('waiting', now - 60_000))
+    const second = await status()
+    assert.deepEqual([stored().status, stored().error, stored().text], ['rejected', 'MOVED_ON', 'AB-2431-MCP'])
+    assert.equal(second.doneRecently[0].message?.line, EN.statusNotDelivered(EN.statusWhyMovedOn), JSON.stringify(second.doneRecently))
     child.stdin.end()
   } finally {
     if (child && child.exitCode === null) { child.kill(); await once(child, 'exit') }
