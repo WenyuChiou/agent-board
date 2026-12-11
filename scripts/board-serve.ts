@@ -22,7 +22,7 @@ import type { ReceiverRoutes } from '../hooks/messaging'
 import { SURFACE_IDS, address, agentOf, isRecordedRoute } from '../hooks/messaging'
 import type { SendDecision } from '../hooks/messaging'
 import { RECEIVER_ROUTES } from '../hooks/receiver-routes'
-import { cardSendKey, cutNotes, handledOnly, isSame, itemOf, lanAddress, listModel, localHosts, pageListModel, pagePolicy, replyText, requestProblem, routeText, sendKey, sendPlan, serveAction, serveModel, servePage, sessionState, shelfOf, worktreeRepoName } from '../hooks/serve'
+import { cardSendKey, cutNotes, doneSettle, handledOnly, isSame, itemOf, lanAddress, listModel, localHosts, pageListModel, pagePolicy, replyText, requestProblem, routeText, sendKey, sendPlan, serveAction, serveModel, servePage, sessionState, shelfOf, worktreeRepoName } from '../hooks/serve'
 import type { AgentTarget, View } from '../hooks/view'
 import { RELEASED } from '../hooks/released'
 import { checkLiveResumeRecord, isFolder, runSendPlan } from './background-resume'
@@ -1037,6 +1037,12 @@ export const startServer = (o: ServeOptions): void => {
       // A browser can send or dismiss a message, but cannot impersonate a receiving host adapter.
       if (!['send', 'dismiss'].includes(action) && (!isClientToken || req.headers.origin !== undefined)) return json(res, 403, {})
       try {
+        // A read on this computer outside the page (the terminal board, --json) settles the answers a turn ended without
+        // taking, with the board's own view and save, as the page's read does (#2431). The page on the network never gets here.
+        if (action === 'settle') {
+          messaging.snapshot(Date.now(), o.reports?.(false), doneSettle(o.view()))
+          return json(res, 200, { ok: true })
+        }
         const heldBefore = action === 'poll' ? messaging.holdReasonOf(payload.connection) : undefined
         const result = messaging.act(action, payload, Date.now(), action === 'expect' || action === 'peer-send' ? o.reports?.() : undefined)
         // A poll that changes why its receiver holds messages changes the card's words, with no store write to wake the page (#1511).
@@ -1174,7 +1180,9 @@ export const startServer = (o: ServeOptions): void => {
           try {
             const now = Date.now()
             const view = o.view(true)
-            const state = messaging.snapshot(now, o.reports?.(false))
+            // Only the computer's own page settles answers a turn did not take (#2431): the page on the network has no
+            // messaging, and its reads change no message.
+            const state = messaging.snapshot(now, o.reports?.(false), isLan ? undefined : doneSettle(view))
             const group = { now, repoOf, versions: { board: boardVersion, package: packageVersion }, unreadable: view.unreadable ?? [], ...(olderScript === undefined ? {} : { olderScript }) }
             // The page on the network learns only that an approval waits: no command, no button, no off-switch or refusal.
             if (!isLan) refreshApprovalFiles(now)
@@ -1219,7 +1227,7 @@ export const startServer = (o: ServeOptions): void => {
         try {
           const now = Date.now()
           const view = o.view(true)
-          const state = messaging.snapshot(now, o.reports?.(false))
+          const state = messaging.snapshot(now, o.reports?.(false), isLan ? undefined : doneSettle(view))
           const group = { now, repoOf, versions: { board: boardVersion, package: packageVersion }, unreadable: view.unreadable ?? [], ...(olderScript === undefined ? {} : { olderScript }) }
           const model = serveModel(view, o.pending(false), o.s, sending, isLan, isLan ? handledOnly(state) : state, o.allowResume, group, o.routes)
           const shelf = url.searchParams.get('shelf')

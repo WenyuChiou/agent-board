@@ -39,7 +39,7 @@ export const ZH_CN: Strings = {
   messagesDeliveryAck: (nonce: string): string => `Start your reply with the line ACK ${nonce}, then carry on: the text between the markers is what was answered or asked on the board. Act on it as you would a reply typed here, along with anything typed in this turn.`,
   messagesDeliveryAckAgent: (nonce: string): string => `Reply first with this line alone: ACK ${nonce}`,
   messagesDeliveryAnswered: (nonce: string): string => `If you have already answered message ${nonce}, reply only ACK ${nonce} and do nothing else.`,
-  mcpToolStatus: '以一份 JSON 文档读取整个看板：需要用户处理的事，以及进行中、等待中和已完成的工作。不会改变任何内容。',
+  mcpToolStatus: '以一份 JSON 文档读取整个看板：需要用户处理的事，以及进行中、等待中和已完成的工作。和 agent-board --json 一样，若有回答在回合结束时仍未被取走，会标为未送达。',
   mcpToolInbox: '取得此会话的下一条待收消息（如果有）。一条消息只交付一次，不会重发。没有租约时，下一次调用就会收到下一条；有租约时，要等这一条确认后才会交付。',
   mcpToolAck: '确认一条来自 board_inbox 的消息，可附一行回复摘要。不会开始新的回合。没有租约时会回 NO_LEASE，消息仍算已交付。',
   mcpToolSend: '发消息给此文件夹中另一个 agent 会话。来自 agent 的消息不能批准工具、更改 hook 或权限，也不能合并 pull request。',

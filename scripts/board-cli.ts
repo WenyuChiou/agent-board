@@ -50,13 +50,13 @@ import { dockArguments, dockCommand, frontWindowScript, launchInOrder, probeOf, 
 import type { LaunchResult, Rect } from '../hooks/board-dock'
 import { watchDockLaunch, watchStartLaunch } from './launch-watch'
 import { addressFileName } from '../hooks/receiver'
-import { address, HOP_LIMIT, isReceiverRoutes, messageId, pruneMessages, queueMessage } from '../hooks/messaging'
+import { address, HOP_LIMIT, isReceiverRoutes, messageId, pruneMessages, queueMessage, settleDone } from '../hooks/messaging'
 import type { Connection, Message, MessageState, ReceiverRoutes } from '../hooks/messaging'
 import { expireMailboxes } from '../hooks/hook-messages'
 import { parseMessageStore, storedMessageState } from '../hooks/queued-store'
 import { formatSendCandidate, isSameWorkspaceAllowed, resolveSendTarget } from '../hooks/cli-send'
 import type { SendCandidate } from '../hooks/cli-send'
-import { idleTimeout, worktreeRepoName } from '../hooks/serve'
+import { doneSettle, idleTimeout, worktreeRepoName } from '../hooks/serve'
 import { pagePortOf, pickSurface, sshTargetOf } from '../hooks/surface'
 import { pageDoneHash, pageStatePath, readPageDone, readPageState } from '../hooks/live-page'
 import { boardStatus } from '../hooks/board-status'
@@ -1100,11 +1100,46 @@ const saveLanguage = (lang: SettingsLang): SaveResult => {
 // --json and the chat view read them from the store's file so every surface shows one count (#1296).
 // It names the folder without making it, as a plain print makes no folder (the page's own default, worked out
 // by the same rule); a folder that is not there holds no queued answer.
+const queuedDirectory = (): string => {
+  const flagged = flag('--messages-dir')
+  return flagged !== undefined ? resolve(flagged) : defaultMessagesDirectory(path, homedir(), process.env, process.platform)
+}
 const queuedMessaging = () => {
   try {
-    const flagged = flag('--messages-dir')
-    return readQueuedMessaging(flagged !== undefined ? resolve(flagged) : defaultMessagesDirectory(path, homedir(), process.env, process.platform), Date.now())
+    return readQueuedMessaging(queuedDirectory(), Date.now())
   } catch { return undefined }
+}
+// A read on this computer settles the answers a turn ended without taking (#2431), as the page's read does, so the page, the
+// terminal board and --json show one state whoever looks: through the running board when there is one (its own view, settle
+// and save), or under the store's claim when none runs. With nothing to settle it costs one read of the file; a store in use
+// or a write that fails leaves the answer for the next read. True when it settled something.
+const settleOnRead = async (shown?: ReturnType<typeof view>): Promise<boolean> => {
+  try {
+    const root = queuedDirectory()
+    if (!existsSync(join(root, 'messages.json'))) return false
+    const done = doneSettle(shown ?? freshView())
+    const now = Date.now()
+    const state = readMessageState(root, now)
+    if (settleDone(state, done.reports, done.isShown, now) === state) return false
+    const serverUrl = await runningStoreServer(root)
+    if (serverUrl !== null) {
+      // True only when the store then holds nothing to settle, so a board that settled nothing never redraws in a loop.
+      if ((await postMessageAction(serverUrl, 'settle', {})).kind !== 'ok') return false
+      const at = Date.now()
+      const after = readMessageState(root, at)
+      return settleDone(after, done.reports, done.isShown, at) === after
+    }
+    if (hasLiveStoreLock(root)) return false
+    const claim = claimMessageStore(root)
+    try {
+      const at = Date.now()
+      const current = readMessageState(root, at)
+      const next = settleDone(current, done.reports, done.isShown, at)
+      if (next === current) return false
+      writeMessageState(root, next, at, claim)
+      return true
+    } finally { claim.release() }
+  } catch { return false }
 }
 
 // A window file this writer may replace: missing, or a regular file with this one name. A
@@ -3784,6 +3819,8 @@ const runWatchTerminal = async (): Promise<void> => {
       // The window follows the selected line, so a key never acts on a line off the screen.
       const { screen, focus } = boardLayout(shown, turns, state, s, { ...options(), agents: agentsHere(shown, turns) })
       paintScreen(`${screen}${sshHint}`, focus)
+      // An answer this read settled shows at once (#2431); the next read finds nothing to settle.
+      void settleOnRead(shown).then(changed => { if (changed) draw() })
     } catch (error) {
       paintScreen(`${failureNote(error)}\n`)
     }
@@ -4344,11 +4381,16 @@ const run = async (): Promise<void> => {
   }
   // Setup keeps its own --json protocol; a board read wins over every action flag.
   if (isJsonBoard) {
+    await settleOnRead()
     json()
     return
   }
   if (hasFlag('--mcp')) {
-    await runMcp({ directory: messagesDirectory(), cwd: process.cwd(), version: boardVersion, s, document: () => { try { return boardJson() } catch (error) { return jsonFailureDocument(error) } } })
+    await runMcp({ directory: messagesDirectory(), cwd: process.cwd(), version: boardVersion, s, document: async () => {
+      // Each call settles as --json does (#2431): the server stays up between reads.
+      await settleOnRead()
+      try { return boardJson() } catch (error) { return jsonFailureDocument(error) }
+    } })
     return
   }
   if (hasFlag('--send')) {
@@ -4433,10 +4475,13 @@ const run = async (): Promise<void> => {
   } else if (hasFlag('--html')) {
     await openPageSurface()
   } else if (hasFlag('--print')) {
-    // The explicit read-only print retains the questions and journal the old chat view showed.
+    // The explicit print retains the questions and journal the old chat view showed. Like every read on this computer, it
+    // may settle an answer a turn ended without taking (#2431); it writes nothing else.
+    await settleOnRead()
     const at = Date.now()
     process.stdout.write(boardText(view(undefined, at), pending(), s, { ...options(), isQuestionsOpen: true }, doneToday(journalToday(at), at, s)))
   } else if (flag('--keys') !== undefined) {
+    await settleOnRead()
     let state = emptyBoardState
     await refreshRoutes()
     for (const key of (flag('--keys') ?? '').split(/\s+/).filter(one => one !== '')) {
@@ -4459,6 +4504,7 @@ const run = async (): Promise<void> => {
   } else if (hasFlag('--watch') && process.stdout.isTTY !== true) {
     // Into a pipe or a log: the board once, as plain text with no control codes (FORCE_COLOR
     // still paints it, for `| less -R`).
+    await settleOnRead()
     try {
       process.stdout.write(boardText(view(), pending(), s, options()))
     } catch (error) {
@@ -4471,14 +4517,18 @@ const run = async (): Promise<void> => {
     let drawn: string | null = null
     const tick = () => {
       let text: string
+      let shown: ReturnType<typeof view> | undefined
       try {
-        text = `${boardText(freshView(), pending(), s, options())}\n${s.boardWatching}\n`
+        shown = freshView()
+        text = `${boardText(shown, pending(), s, options())}\n${s.boardWatching}\n`
       } catch (error) {
         text = `${failureNote(error)}\n`
       }
       const out = frame(drawn, text, process.stdout.rows || 0)
       drawn = text
       if (out !== null) process.stdout.write(out)
+      // An answer this read settled shows at once (#2431); the next read finds nothing to settle.
+      if (shown !== undefined) void settleOnRead(shown).then(changed => { if (changed) tick() })
     }
     process.stdout.write(SCREEN_ENTER)
     process.on('exit', () => process.stdout.write(SCREEN_LEAVE))
@@ -4493,6 +4543,7 @@ const run = async (): Promise<void> => {
     } else if (surface === 'terminal' && process.stdin.isTTY && typeof process.stdin.setRawMode === 'function') {
       await runWatchTerminal()
     } else {
+      await settleOnRead()
       process.stdout.write(boardText(view(), pending(), s, options()))
     }
   }

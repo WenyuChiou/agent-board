@@ -195,6 +195,8 @@ Codex CLI's `Stop` hook hands over one queued message when a step of a turn ends
 
 An answer to a question waits for the turn that asked it. Each Codex turn start names its turn id on the session's mailbox, and an answer queued while that turn ran carries the id. At a step end, an answer that carries the id of an earlier turn is refused (`rejected`, `MOVED_ON`) and reads Not delivered · the conversation moved on; a message that answers no question goes in at any step end, and a turn start still hands over either. A board started before step-end takes refuses their fields; the `Stop` hook then takes nothing, while a turn start asks such a board again without them. A live run on 2026-11-26 sent a message from the page while a Codex CLI turn ran: it went in at the step end within the same turn, and the next `Stop` recorded its ACK ([docs/validation/2026-11-26-codex-cli-stop-live.md](validation/2026-11-26-codex-cli-stop-live.md)). So a working Codex CLI card offers Send with the step-end line; the desktop app, the editor and the background service keep Copy while working.
 
+An answer still queued after a turn of its session ended was not taken by that turn (#2431). Each time the board is read on this computer (the page, the terminal board, `--json`), it refuses (`rejected`, `MOVED_ON`) an answer queued before the session's block last said its turn was over (any state but `working`, or its process found gone on this computer, by the writer's own clock, not a stamp ahead of the board's), its task Done or not, once that report is 30 seconds old: a hook writes its block before it takes a message, within its time limit, so a younger report may still be followed by the take. The terminal board and `--json` ask the running board to do it (`/api/messages/settle`, the same view, settle and save as the page's read), or, with no board running, do it themselves under the store's claim. A read of the page on the local network refuses nothing. The answer then reads Not delivered · the conversation moved on, and nothing hands it to a later turn. An answer whose question still has a card (Needs you, or a kept question) stays queued, since that card still shows it; a message that answers no question stays queued for the session's next turn; a claimed, accepted or finished message is not changed. With no read on this computer before the session's next turn starts, that turn start takes the answer, as a turn start takes any answer, and its row says it was handed over. The Done row on the page, the terminal board's Done recently line and `doneRecently` in `--json` show the status of the last message to the session, as other rows do. An answer refused this way keeps its words until Done recently ends for the turn that did not take it (seven days from that turn's end, `wordsUntil`), so its row offers Copy, also on a page opened later; then the words go, as every finished message's do at once. Send again stays on the card the answer was sent from.
+
 The separate legacy `--allow-resume` option deliberately allows a local reply to
 start an ended Codex or Grok Build session. It is disabled by default, never enabled by
 setup, and works for closed sessions even with the message hub running. It is not live delivery.
@@ -386,7 +388,8 @@ keeps its permissions; make that folder private yourself.
 `/api/ping` reports the actual `messagesDirectory`.
 
 The directory holds `messages.json` (the text of open messages, a hash of each finished
-one's text, target binding, id and receipts) and a
+one's text, target binding, id and receipts; an answer refused because a turn ended without
+taking it keeps its text until its `wordsUntil`, above) and a
 `server.lock` containing the owning PID. It also holds `server.owner`, the address of the
 hub of the default folder, written once it listens and removed when it stops. A hub that
 takes the lock first removes any `server.owner` left from before, so a hub never starts
@@ -1077,7 +1080,7 @@ availability tradeoff, not permission to retry an uncertain message.
 
 Run the board with `--mcp` for newline-delimited JSON-RPC on stdin and stdout.
 It offers `board_status`, `board_inbox`, `board_ack` and `board_send`.
-`board_status` returns the document `--json` prints ([BOARD-JSON.md](BOARD-JSON.md)); the caller's level is in the result's `_meta`.
+`board_status` returns the document `--json` prints ([BOARD-JSON.md](BOARD-JSON.md)); the caller's level is in the result's `_meta`. Like `--json`, each call first marks an answer a finished turn did not take as not delivered (#2431).
 It uses an existing message folder and creates none.
 A named caller verified against its parent's PID and start time holds a 60-second lease.
 Each tool call renews it; after inactivity, verification runs again.
