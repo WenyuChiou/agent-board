@@ -221,6 +221,7 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
     let isReading = true
     let current = file
     const moved: [string, string][] = []
+    let landing: string | null = null
     try {
       const before = readLocal(file)
       const folder = file.slice(0, file.lastIndexOf(sep))
@@ -235,13 +236,16 @@ export const connectLegacy = (transaction: ConnectTransaction, request: LegacyCo
       else if (after !== before) {
         for (const [record, text, update] of records) if (update !== undefined) { current = record; writeFile(record, update); moved.push([record, text]) }
         current = file
+        landing = after
         writeFile(file, after)
       }
     } catch (error) {
       if (error instanceof Error && error.message === 'RECOVERY_CONFLICT') throw error
       if (isReading) warn(`unreadable:${current}`, { message: 'connectBoardReadFailed', args: [current] })
       else warn(`writeFailed:${current}`, { message: 'connectBoardFailed', args: [current] })
-      for (const [record, text] of moved.reverse()) try { writeFile(record, text) } catch (undo) {
+      // A script write that landed before the error (saving the connect state after it failed) keeps the records on its
+      // bytes; a script that cannot be read is taken as not landed (#2442).
+      if (landing === null || readMaybe(file) !== landing) for (const [record, text] of moved.reverse()) try { writeFile(record, text) } catch (undo) {
         if (undo instanceof Error && undo.message === 'RECOVERY_CONFLICT') throw undo
         warn(`writeFailed:${record}`, { message: 'connectBoardFailed', args: [record] })
       }

@@ -1649,6 +1649,44 @@ test("a connect whose write of setup's record or script fails leaves setup's rec
   assert.equal(existsSync(script), false, "setup's removal takes the old script")
 }))
 
+test("a connect whose script write lands but whose state save then fails keeps setup's record on the new bytes, so setup's removal takes the script", () => withSetup('codex', ({ f, env, setup, recordFile }) => {
+  const { script, current, head } = setupBoard(f)
+  const old = head + taggedBoard(...SETUP_0_25_1)
+  const record = JSON.parse(readFileSync(recordFile, 'utf8'))
+  const recorded = text => `${JSON.stringify({ ...record, files: { ...record.files, [script]: digest(text) } }, null, 2)}\n`
+  writeFileSync(script, old)
+  writeFileSync(recordFile, recorded(old))
+  // The rename over the script lands; the connect's next save of its own state (legacy-connect.json) is refused once.
+  const intercept = join(f.home, 'intercept-save-after-script.mjs')
+  writeFileSync(intercept, `
+import fs from 'node:fs'
+import { basename, resolve } from 'node:path'
+import { syncBuiltinESMExports } from 'node:module'
+const options = ${JSON.stringify({ script })}
+const rename = fs.renameSync
+let isLanded = false, isRefused = false
+fs.renameSync = function (from, to) {
+  if (isLanded && !isRefused && typeof to === 'string' && basename(to) === 'legacy-connect.json') {
+    isRefused = true
+    throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' })
+  }
+  const result = rename.call(this, from, to)
+  if (typeof to === 'string' && resolve(to).toLowerCase() === resolve(options.script).toLowerCase()) isLanded = true
+  return result
+}
+syncBuiltinESMExports()
+`)
+  const result = f.command(f.request('connect', { lang: 'en', openclawVersion: '2026.10.1' }), { cwd: f.home, env: { ...env, NODE_OPTIONS: `--import=${pathToFileURL(intercept).href}` } })
+  assert.equal(result.status, 0, result.stderr + result.stdout)
+  const output = JSON.parse(result.stdout)
+  assert.equal(digest(readFileSync(script, 'utf8')), digest(current), 'the script write landed')
+  assert.equal(readFileSync(recordFile, 'utf8'), recorded(current), "setup's record keeps the new bytes")
+  const named = output.result.problems.filter(problem => problem.args?.some(arg => arg === script || arg === recordFile))
+  assert.deepEqual(named.map(problem => [problem.key, problem.message]), [[`writeFailed:${script}`, 'connectBoardFailed']], 'one line names the failed save')
+  setup('remove')
+  assert.equal(existsSync(script), false, "setup's removal takes the script")
+}))
+
 test("a connect changes only the script's hash in setup's record, and changes nothing when the record names the script under another spelling", () => withSetup('codex', ({ f, run, recordFile }) => {
   const { script, current, head } = setupBoard(f)
   const old = head + taggedBoard(...SETUP_0_25_1)
