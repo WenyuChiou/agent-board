@@ -191,6 +191,10 @@ const OPENING_MS = 30_000
 // After an update moves the board (#2146), how long its open tabs wait for the new board's link: one deadline, for
 // the wait and for the link alike. It covers the new board's start (10 s in board-cli.ts) and its handoff.
 const MOVED_GRACE_MS = 15_000
+// The old board stops giving its tab the link this long before the link ends, so the tab has time to load it (#2146).
+const MOVED_LOAD_MS = 500
+// How long the new board remembers that a tab loaded the link: longer than its launcher keeps asking (board-cli.ts).
+const HANDOFF_KEEP_MS = 30_000
 
 // The new board's link goes only to the board that was asked (#2146): it is sealed with `linkKey`, which that board wrote
 // in its own address file and never sends.
@@ -669,7 +673,8 @@ export const startServer = (o: ServeOptions): void => {
   // Whether the launcher that replaced this board will hand its tab a link; only then is a waiting tab held for it.
   let isHandoffComing = false
   let movedNext = ''
-  // When the new board drops the link it made: a hidden tab, which asks rarely, must not be sent to a link already gone.
+  // The last moment a tab is sent to the link, by the end the new board gave it: a hidden tab, which asks rarely, must not
+  // be sent to a link already gone.
   let movedNextEnds = 0
   const movedWaiting = new Set<string>()
   const movedPolls = new Set<() => void>()
@@ -703,6 +708,7 @@ export const startServer = (o: ServeOptions): void => {
   // /api/open waits on these to learn whether the window it opened loaded its code.
   const redeemWaiters = new Map<string, () => void>()
   const handoffWaits = new Map<string, Promise<boolean>>()
+  const handoffLoaded = new Set<string>()
   const clockNow = o.now ?? Date.now
   // Null when the table is full of codes that may still be wanted: the caller answers busy and opens nothing.
   const mintOpenLink = (now: number, pairKey = ''): string | null => {
@@ -1119,15 +1125,20 @@ export const startServer = (o: ServeOptions): void => {
         if (body === null) return json(res, 400, {})
         if (url.pathname === '/api/moved-to') {
           const next = openSealedLink(o.linkKey, body.sealed)
-          if (!MOVED_LINK.test(next)) return json(res, 400, {})
+          if (!MOVED_LINK.test(next) || typeof body.endsAt !== 'number') return json(res, 400, {})
           const grace = movedDeadline - performance.now()
           if (!isMoved || hasMovedTarget || movedWaiting.size === 0 || grace <= 0) return json(res, 409, {})
+          // Both boards are on this computer, so the end the new board named is read on the same clock. A link that came
+          // too late is refused, and the tab gets the moved notice now: no other link is coming.
+          const left = body.endsAt - Date.now() - MOVED_LOAD_MS
           hasMovedTarget = true
-          movedNext = next
-          movedNextEnds = performance.now() + OPEN_REDEEM_MS
+          if (left > 0) {
+            movedNext = next
+            movedNextEnds = performance.now() + left
+          }
           if (movedTimer !== null) clearTimeout(movedTimer)
           movedTimer = setTimeout(expireMoved, grace)
-          json(res, 200, {})
+          json(res, left > 0 ? 200 : 409, {})
           for (const reply of movedPolls) reply()
           return
         }
@@ -1438,15 +1449,16 @@ export const startServer = (o: ServeOptions): void => {
         }
         // The old board refused the link, so no tab will load it: it goes now, and so does the launch it held, so
         // the window the board script opens instead is not taken for a second one. With '', every handoff link goes: the
-        // answer that carried the link was lost, so the board script has no code to name.
+        // answer that carried the link was lost, so the board script has no code to name. A link a tab loaded already is
+        // no longer there to drop, and the answer says so.
         if (typeof body.dropHandoff === 'string') {
           for (const code of body.dropHandoff === '' ? [...handoffWaits.keys()] : [body.dropHandoff]) {
-            if (!handoffWaits.has(code)) continue
+            if (!handoffWaits.has(code) || handoffLoaded.has(code)) continue
             redeemWaiters.delete(code)
             openLinks.delete(code)
             launching.delete(code)
           }
-          return json(res, 200, {})
+          return json(res, 200, { isRedeemed: handoffLoaded.has(body.dropHandoff) })
         }
         if (o.open === undefined && body.handoff !== true) return json(res, 404, {})
         // A launch under way (#2141): a command that asks starts no second window, and hears that a
@@ -1466,6 +1478,7 @@ export const startServer = (o: ServeOptions): void => {
         }
         if (body.handoff === true) {
           const waitMs = o.openRedeemMs ?? OPEN_REDEEM_MS
+          const endsAt = Date.now() + waitMs
           // The old tab is the window this launch brings: until it loads the link or the link goes, a command that
           // asks starts no second one (#2141).
           launching.set(openCode, Infinity)
@@ -1483,13 +1496,17 @@ export const startServer = (o: ServeOptions): void => {
               redeemWaiters.delete(openCode)
               launching.delete(openCode)
               clearTimeout(timer)
-              // A fast tab can redeem before the launcher asks for the outcome.
-              setTimeout(() => { handoffWaits.delete(openCode) }, waitMs).unref()
+              // A fast tab can redeem before the launcher asks for the outcome, and the answer to its first ask can be lost.
+              handoffLoaded.add(openCode)
+              setTimeout(() => {
+                handoffWaits.delete(openCode)
+                handoffLoaded.delete(openCode)
+              }, HANDOFF_KEEP_MS).unref()
               done(true)
             })
           }))
           // The old tab, on the old board's port, loads this path in place; a handoff link holds no key (above).
-          return json(res, 200, { url: `http://127.0.0.1:${port}/open/${openCode}` })
+          return json(res, 200, { url: `http://127.0.0.1:${port}/open/${openCode}`, endsAt })
         }
         let isRedeemed = false
         const redeemed = new Promise<void>(done => redeemWaiters.set(openCode, () => { isRedeemed = true; done() }))
