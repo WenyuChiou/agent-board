@@ -487,6 +487,8 @@ const BULLET = /^[ \t]*[-*+•◦‣]\s/
 const LIST_ITEM = /^[ \t]*(?:(?:[-*+•◦‣·–—✓✔☑]|\d+[.)])\s|✅|\d+、)/m
 // The longest line either prints: a chat line, where no character takes less than one column.
 const BOARD_COLUMNS = 200
+// The most lines an entry has before its steps: its status, a message, its runs, what it is about, and where to answer.
+const DETAILS_MAX = 5
 
 // What a line of the board is, by itself and by the one above it, or null for a line that is not the board's. `edge`
 // is a blank line or one at the left edge, with nothing of its own below it.
@@ -524,12 +526,17 @@ const boardPart = (lines: readonly string[], at: number, above: BoardPart): Boar
   return task !== null && !DONE_WORDS.test(task[1] ?? '') ? 'task' : null
 }
 
-// The first line after the board that starts below its count line.
+// The first line after the board that starts below its count line. More lines under one entry than the board prints
+// there are a report told under it, from the first of them on.
 const boardEnd = (lines: readonly string[], from: number): number => {
   let above: BoardPart = 'edge'
+  let details = 0
   for (let at = from; at < lines.length; at += 1) {
     const part = boardPart(lines, at, above)
     if (part === null) return at
+    if (part !== 'detail') details = 0
+    else if (!STEP.test(unstyled(lines[at] ?? ''))) details += 1
+    if (details > DETAILS_MAX) return at - DETAILS_MAX
     above = part
   }
 

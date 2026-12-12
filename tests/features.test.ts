@@ -3446,6 +3446,7 @@ test('work told beside a printed board is work, however it is indented, marked o
       'an indented line after a blank one': `${ask}\n\n    deploy: ${long}`,
       'a list item right under the last question': `${ask}\n  - ${short}`,
       'a deeper list item right under the last question': `${ask}\n    - ${short}`,
+      'a report of many short lines under the last question': `${ask}\n${Array.from({ length: 8 }, () => `    ${short}`).join('\n')}`,
       'a list item right under a finished task': `${count}\n\n${s.sectionRecent}\n  docs › Fix the README links\n    - ${short}`,
       'a line of another indent': `${ask}\n      ${long}`,
       'an indented line that names no project': `${waiting}\n  ${long}`,
