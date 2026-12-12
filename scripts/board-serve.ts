@@ -669,6 +669,8 @@ export const startServer = (o: ServeOptions): void => {
   // Whether the launcher that replaced this board will hand its tab a link; only then is a waiting tab held for it.
   let isHandoffComing = false
   let movedNext = ''
+  // When the new board drops the link it made: a hidden tab, which asks rarely, must not be sent to a link already gone.
+  let movedNextEnds = 0
   const movedWaiting = new Set<string>()
   const movedPolls = new Set<() => void>()
   let isFinished = false
@@ -872,7 +874,7 @@ export const startServer = (o: ServeOptions): void => {
     const reply = (): void => {
       movedPolls.delete(reply)
       if (res.destroyed) return
-      const next = movedWaiting.delete(id) ? movedNext : ''
+      const next = movedWaiting.delete(id) && performance.now() < movedNextEnds ? movedNext : ''
       if (next !== '') movedNext = ''
       finishIfMoved(res)
       json(res, 200, next === '' ? { moved: true } : { moved: true, next })
@@ -1122,6 +1124,7 @@ export const startServer = (o: ServeOptions): void => {
           if (!isMoved || hasMovedTarget || movedWaiting.size === 0 || grace <= 0) return json(res, 409, {})
           hasMovedTarget = true
           movedNext = next
+          movedNextEnds = performance.now() + OPEN_REDEEM_MS
           if (movedTimer !== null) clearTimeout(movedTimer)
           movedTimer = setTimeout(expireMoved, grace)
           json(res, 200, {})

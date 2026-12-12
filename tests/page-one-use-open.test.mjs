@@ -2044,6 +2044,22 @@ test('a waiting tab gets a late link, and the old board ends at the same deadlin
   assert.equal(await board.call('/api/board', undefined, page('probe')).then(() => 'answers', () => 'gone'), 'gone')
 })
 
+test('a hidden tab that asks after the link has ended gets the moved notice, not the ended link (#2146)', { timeout: 30_000 }, async t => {
+  for (const [waitedMs, answer] of [[4_000, { moved: true, next: syntheticHandoff }], [5_000, { moved: true }]]) {
+    const board = await startDirectBoard({ movedGraceMs: 600_000 })
+    t.after(() => board.close())
+    const page = { 'x-board-page': 'hidden' }
+    await board.call('/api/board', undefined, page)
+    let now = performance.now()
+    const clock = t.mock.method(performance, 'now', () => now)
+    assert.equal((await board.call('/api/close', { moved: true, handoff: true })).body.waiting, 1)
+    assert.equal((await board.moveTo(syntheticHandoff)).status, 200)
+    now += waitedMs
+    assert.deepEqual((await board.call('/api/board', undefined, page)).body, answer, `${waitedMs} ms after the link came`)
+    clock.mock.restore()
+  }
+})
+
 test('a moved board whose launcher hands off no link answers a waiting tab at once (#2146)', { timeout: 30_000 }, async t => {
   // --no-open, a remote terminal, or an older launcher: no link is coming, so holding the tab would only delay the moved notice.
   // A tab that was held would wait out the grace, which is longer than this test may run.
