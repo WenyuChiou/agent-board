@@ -215,6 +215,16 @@ const importTs = async path => {
 const launchOf = command => Buffer.from(command.split(' ').at(-1), 'base64').toString('utf16le')
 const turnOf = f => JSON.parse(readFileSync(join(f.root, 'sessions', createHash('sha256').update(`codex:${session}`).digest('hex') + '.json'))).turn
 
+// A computer that took longer to start a process than a hook's whole replay may take (2.4 s after its process started, the
+// retry deadline in scripts/codex-local.ts), as a busy runner does (#1827): the environment that starts one so.
+const startedLate = f => {
+  const preload = join(f.home, 'started-late.cjs')
+  f.save(preload, `const { performance } = require('node:perf_hooks')
+const now = performance.now.bind(performance)
+Object.defineProperty(performance, 'now', { configurable: true, value: () => now() + 2500 })
+`)
+  return { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
+}
 const hookLog = f => existsSync(join(f.root, 'hook-errors.log')) ? readFileSync(join(f.root, 'hook-errors.log'), 'utf8') : ''
 
 const hookFailure = result => JSON.stringify({ status: result.status, signal: result.signal, error: result.error && { code: result.error.code, message: result.error.message }, termination: result.termination, stdout: result.stdout, stderr: result.stderr })
@@ -4940,7 +4950,12 @@ test('an Antigravity worker delayed past ten seconds preserves its event time wi
   assert.equal(queued.length, 1, 'the late worker must queue its expired event instead of re-dating it')
   assert.equal(JSON.parse(readFileSync(join(f.root, 'pending', queued[0]), 'utf8')).at, old)
   assert.deepEqual(readFileSync(f.progress), before)
-  assert.equal(report('working', 'PreInvocation', newer).status, 0)
+  // The recovery empties the queue, as it does after a late worker: its time counts from when it gets to work. A hook that
+  // starts late may leave the queue as it is and join it, so a second report here failed on a slow runner (#1827).
+  const recovered = f.command(['--recover-hooks'], undefined, startedLate(f))
+  assert.equal(recovered.status, 0, recovered.stderr)
+  assert.equal(JSON.parse(recovered.stdout).processed, 1, recovered.stdout)
+  assert.match(hookLog(f), /PENDING_DROPPED_OVERDUE/, 'the late Stop is dropped for the newer work, not applied')
   assert.deepEqual(pendingFiles(f), [])
   assert.deepEqual(readFileSync(f.progress), before)
   const owner = createHash('sha256').update(`antigravity:${conversationId}`).digest('hex')
@@ -14371,13 +14386,7 @@ test('a pending event with an unknown version is logged and another board event 
   const foreign = join(f.root, 'pending', '002.json')
   const foreignEntry = JSON.stringify({ ...entry, progress: join(f.home, 'other-progress.md') })
   f.save(foreign, foreignEntry)
-  // A computer that took longer to start this process than the hook's whole replay may take, as a busy runner does (#1827).
-  const slowStart = join(f.home, 'slow-start.cjs')
-  f.save(slowStart, `const { performance } = require('node:perf_hooks')
-const now = performance.now.bind(performance)
-Object.defineProperty(performance, 'now', { configurable: true, value: () => now() + 2500 })
-`)
-  const result = f.event('SessionStart', 'turn-1', {}, { NODE_OPTIONS: `--require ${JSON.stringify(slowStart)}` })
+  const result = f.event('SessionStart', 'turn-1', {}, startedLate(f))
   assert.equal(result.status, 0, result.stderr)
   assert.deepEqual(pendingFiles(f), ['002.json'])
   assert.equal(readFileSync(foreign, 'utf8'), foreignEntry)
