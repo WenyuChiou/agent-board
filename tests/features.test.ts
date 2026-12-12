@@ -3316,13 +3316,294 @@ test('what was done today comes from the journal by the local calendar day, in t
 
 test('a chat board counts as a look at the board in every language, so the chat reply does not make a block of its own', () => {
   for (const words of Object.values(STRINGS)) {
-    const text = chatText(buildView(parseProgress(CHAT_FILE), [], null, CHAT_NOW, 0, {}, words, []), [], ['docs-site · Fix the links: Find them'], words, '/home/jane')
+    const text = chatText(buildView(parseProgress(CHAT_FILE), [], null, CHAT_NOW, 1, {}, words, []), [], ['docs-site · Fix the links: Find them'], words, '/home/jane')
     expect(isBoardAnswer(text)).toBe(true)
     const turn = readTurn('hermes-turn-1-1.json', JSON.stringify({ session_id: 'h', cwd: '/w/app', prompt: 'where do things stand?', last_assistant_message: text }))
     expect(isBoardTurn(turn!)).toBe(true)
   }
   const cut = chatText(chatView(MANY(60)), [], [], STRINGS.en, '/home/jane')
   expect(isBoardAnswer(cut)).toBe(true)
+})
+
+// One made-up row for every section a board can print: a question, a numbered title that is due, a row in work, one
+// finished, one quiet for two weeks, one stopped, and another agent's turn whose last line is a list item.
+const EVERY_SECTION = `# Progress
+
+## api-gateway
+<!-- auto session=a1b2c3d4 agent=codex state=waiting updated=2026-10-17T08:30:00Z -->
+### Rate-limit the public endpoints
+- [x] Added the token bucket middleware
+- [?] Per-key limit — 100 or 300 a minute?
+<!-- /auto session=a1b2c3d4 -->
+
+## acme web
+### 1. Set up the settings page (due: 10-19)
+- [x] Theme tokens
+- [~] Settings page
+
+## data tools
+<!-- auto session=9f8e7d6c agent=claude state=working updated=2026-10-17T08:40:00Z -->
+### 2. Load the survey
+> Context: One row for each answer
+- [x] Read the export
+- [-] Keep the old columns
+- [~] Write the rows
+<!-- /auto session=9f8e7d6c -->
+
+## docs
+<!-- auto session=77aa88bb agent=claude state=done updated=2026-10-17T08:20:00Z -->
+### Fix the README links
+- [x] Links fixed
+<!-- /auto session=77aa88bb -->
+
+## blog
+<!-- auto session=11aa22bb agent=claude state=working updated=2026-10-02T08:20:00Z -->
+### Draft the launch post
+- [~] First draft
+<!-- /auto session=11aa22bb -->
+
+## tools
+<!-- auto session=55ee66ff agent=grok state=working updated=2026-10-16T02:20:00Z -->
+### Upgrade the linter
+- [~] Read the notes
+<!-- /auto session=55ee66ff -->
+`
+
+// The boards `--print`, `--print --all` and `--chat` print for it, the ones cut for their length among them.
+const printedBoards = (s: Strings): Record<string, string> => {
+  const viewOf = (file: string) => ({ ...buildView(parseProgress(file), [], null, CHAT_NOW, 2, {}, s), details: s.canArchive(1) })
+  const pending = peekInbox([{ name: 'gemini-turn-1-1.json', body: JSON.stringify({ session_id: 'g1', cwd: '/w/site', prompt: 'Fix the links', prompt_response: 'Fixed the links:\n- the home page\n- the pricing page' }), at: 1 }], undefined, undefined, s)
+  const done = [`docs · Fix the README links${s.pairSep}Links fixed`, `acme web · Dark mode${s.pairSep}Theme tokens`]
+  const view = viewOf(EVERY_SECTION)
+  const many = viewOf(`${EVERY_SECTION}\n${MANY(60).replace('# Progress\n', '')}`)
+
+  return {
+    print: boardText(view, pending, s, { width: 80, isColor: false, isQuestionsOpen: true }, done),
+    all: boardText(view, pending, s, { width: 80, isColor: false, isIdleOpen: true }, done),
+    capped: boardText(many, pending, s, { width: 80, isColor: false, isQuestionsOpen: true }, done),
+    chat: chatText(view, pending, done, s, '/home/jane', false, undefined, CHAT_NOW),
+    chatCut: chatText(many, pending, done, s, '/home/jane', false, undefined, CHAT_NOW),
+  }
+}
+const sectionsOf = (...names: string[]): string => EVERY_SECTION.split(/^(?=## )/m).filter(part => names.some(name => part.startsWith(`## ${name}\n`))).join('')
+const fenced = (text: string): string => `\`\`\`\n${text.trimEnd()}\n\`\`\``
+
+test('a printed board is a look, bare or in a code block, whichever sections it has and in every language', () => {
+  const wrong: string[] = []
+  for (const s of Object.values(STRINGS)) {
+    const boards = printedBoards(s)
+    // The sections that stopped the reader (#2376, #2377) are in these boards.
+    for (const words of [s.sectionRecent, s.idleCount(1), s.stoppedCount(1), s.canArchive(1)]) expect(boards.print).toContain(words)
+    expect(boards.chatCut.trimEnd().split('\n').at(-1)).toMatch(/^(?:\+\d+ more|還有 \d+ 項|还有 \d+ 项)$/)
+    const address = s.serveAt('http://127.0.0.1:53121/?t=Ab3_-xYz09')
+    for (const [name, board] of Object.entries(boards)) {
+      const forms: Record<string, string> = {
+        bare: board,
+        fenced: fenced(board),
+        'fenced, with a sentence after it': `${fenced(board)}\n\n${s.lang === 'en' ? 'The rate limit question needs you first.' : '先回限流的問題。'}`,
+        'fenced, with the address inside': fenced(`${board}\n${address}`),
+        'the sign followed by U+FE0F': fenced(board.replace(/⚠/g, '⚠\ufe0f')),
+        'a bold title': fenced(board.replace(s.paneTitle, `**${s.paneTitle}**`)),
+        'bold counts': fenced(board.replace(/^.*/, counts => counts.replace(/\d+/g, '**$&**'))),
+        'every line in bold': fenced(board.replace(/^( *)(\S.*)$/gm, '$1**$2**')),
+        'Windows line ends': fenced(board).replace(/\n/g, '\r\n'),
+        'the marks of a board from before #2270': fenced(board.replace(/^● /gm, '◐ ').replace(/⚠/g, '●').replace(/◐ (?=\d)/, '▸ ')),
+      }
+      for (const [form, answer] of Object.entries(forms)) if (!isBoardAnswer(answer)) wrong.push(`${s.lang} ${name}: ${form}`)
+    }
+    // Each section that stopped the reader, with nothing else on the board that could.
+    const plain = (file: string, today = 0) => buildView(parseProgress(file), [], null, CHAT_NOW, today, {}, s)
+    const only: Record<string, string> = {
+      'done recently': boardText(plain(sectionsOf('api-gateway', 'docs')), [], s, { width: 80, isColor: false }),
+      'the idle and stopped counts': boardText(plain(sectionsOf('api-gateway', 'blog', 'tools')), [], s, { width: 80, isColor: false }),
+      'the done today list': boardText(plain(sectionsOf('api-gateway'), 1), [], s, { width: 80, isColor: false }, [`docs · Fix the README links${s.pairSep}Links fixed`]),
+      'the omission line of a chat board': chatText(plain(MANY(60)), [], [], s, '/home/jane'),
+    }
+    for (const [name, board] of Object.entries(only)) if (!isBoardAnswer(fenced(board))) wrong.push(`${s.lang} only ${name}`)
+    const count = boards.print.split('\n')[0] ?? ''
+    if (!isBoardAnswer(count.replace('⚠', '⚠\ufe0f'))) wrong.push(`${s.lang} count line: the sign followed by U+FE0F`)
+    if (!isBoardAnswer(count.replace(s.paneTitle, `**${s.paneTitle}**`))) wrong.push(`${s.lang} count line: a bold title`)
+  }
+  expect(wrong).toEqual([])
+})
+
+test('work told beside a printed board is work, however it is indented, marked or fenced and in every language', () => {
+  const told = {
+    en: { short: 'Deployed the canary', long: 'rolled out api-gateway to staging and promoted the canary; '.repeat(4) },
+    'zh-TW': { short: '部署了金絲雀版本', long: '把 api-gateway 部署到 staging，跑完健康檢查再推上正式環境；'.repeat(5) },
+    'zh-CN': { short: '部署了金丝雀版本', long: '把 api-gateway 部署到 staging，跑完健康检查再推上正式环境；'.repeat(5) },
+  }
+  const wrong: string[] = []
+  for (const s of Object.values(STRINGS)) {
+    const { short, long } = told[s.lang]
+    const boards = printedBoards(s)
+    const count = boards.print.split('\n')[0] ?? ''
+    const waiting = `${count}\n\n⚠ ${s.sectionWaiting}`
+    const ask = `${waiting}\n  api-gateway · Codex › Rate limits\n    ${s.chip(s.ask.choose)}100 or 300 a minute?`
+    const address = 'http://127.0.0.1:47011/?t=abc123'
+    // Lines in the very form of the list of what was done today; the count line says 2 were.
+    const asDone = (n: number): string => Array.from({ length: n }, (_, at) => `✓ api-gateway · Rate limits ${at + 1}${s.pairSep}${long.slice(0, s.lang === 'en' ? 120 : 70)}`).join('\n')
+    expect(count).toMatch(/✓ 2 /)
+    const answers: Record<string, string> = {
+      // Only a line the board prints there is the board's, not any line with an indent.
+      'an indented line under the count line': `${count}\n    deploy: ${long}`,
+      'an indented list item under the count line': `${count}\n  - ${short}`,
+      'an indented line after a blank one': `${ask}\n\n    deploy: ${long}`,
+      'a list item right under the last question': `${ask}\n  - ${short}`,
+      'a deeper list item right under the last question': `${ask}\n    - ${short}`,
+      'a report of many short lines under the last question': `${ask}\n${Array.from({ length: 8 }, () => `    ${short}`).join('\n')}`,
+      'a list item right under a finished task': `${count}\n\n${s.sectionRecent}\n  docs › Fix the README links\n    - ${short}`,
+      'a line of another indent': `${ask}\n      ${long}`,
+      'an indented line that names no project': `${waiting}\n  ${long}`,
+      'a list item in the code block of a whole board': fenced(`${boards.print.trimEnd()}\n  - ${short}`),
+      // The board's marks lead an agent's own lines too.
+      'a line with the working mark': `${count}\n\n◐ ${long}`,
+      'a line with the new mark': `${count}\n\n● ${long}`,
+      'a line with the project mark': `${count}\n\n▸ ${long}`,
+      'a name with the project mark, then what was done': `${count}\n\n▸ api-gateway · ${long}`,
+      'a line with the due mark': `${count}\n\n⚑ ${long}`,
+      'a line with the done mark': `${count}\n\n✓ ${long}`,
+      'a line with the done mark in the board’s code block': fenced(`${count}\n\n✓ ${short}`),
+      // That list is the last of the board, in one piece, and has no more lines than the count line's number.
+      'more lines in the form of the done list than were done today': `${count}\n\n${asDone(3)}`,
+      'lines in the form of the done list with none done today': `${count.replace('✓ 2', '✓ 0')}\n\n${asDone(2)}`,
+      'lines in the form of the done list, then more of the board': fenced(`${count}\n\n${asDone(2)}\n\n${s.sectionRecent}\n  docs › Fix the README links`),
+      'lines in the form of the done list after the list ended': `${boards.print.trimEnd()}\n\n${asDone(2)}`,
+      // Nothing after the line for what was left out is the board's (#2278 round 9).
+      'a list item after the omission line': `${count}\n${s.chatMore(1)}\n  - ${short}`,
+      'a line after the omission line, in the code block': fenced(`${boards.chatCut.trimEnd()}\n${short}`),
+      'a list item after the omission line, in the code block': fenced(`${boards.chatCut.trimEnd()}\n  - ${short}`),
+      'a line after a section’s own omission line': `${ask}\n  ${s.groupMore(1)}\n  ${short} · ${long}`,
+      // A block or a list beside the board is work, and an address on the line changes nothing.
+      'a test log between tildes': `${fenced(count)}\n\n~~~\nok 12 rate limit\n~~~`,
+      'an indented test log under the last question': `${ask}\n    ~~~\n    ok 12 rate limit\n    ~~~`,
+      'a list item with the board’s address': `${count}\n\n- ${short}: ${address}`,
+      'a long line with the board’s address': `${count}\n\n${long} ${address}`,
+      'a report with the board’s address before the board': `${short}: ${address}\n\n${fenced(count)}`,
+    }
+    for (const [name, answer] of Object.entries(answers)) if (isBoardAnswer(answer)) wrong.push(`${s.lang} ${name}`)
+  }
+  expect(wrong).toEqual([])
+})
+
+test('a printed board is a look when its own words read like a list item or a name stands alone, and the same told by the agent is work', () => {
+  const wrong: string[] = []
+  const marks = ['- ', '* ', '+ ', '1. ', '2) ', '1、', '• ', '— ', '✅ ']
+  for (const s of Object.values(STRINGS)) {
+    const told = s.lang === 'en' ? 'Deployed the canary' : s.lang === 'zh-TW' ? '部署 canary 版本' : '部署 canary 版本到线上'
+    const viewOf = (title: string, rest: string) => buildView(parseProgress(`# Progress\n\n## acme web\n### ${title}\n${rest}\n`), [], null, CHAT_NOW, 0, {}, s)
+    const print = (title: string, rest: string): string => boardText(viewOf(title, rest), [], s, { width: 80, isColor: false })
+    const chat = (rest: string): string => chatText(viewOf('acme web', rest), [], [], s, '/home/jane')
+    const looks: Record<string, string> = {
+      // The chat board gives one name to a task called as its project is.
+      'a name of two words with its next step': chat('- [~] Build the settings page'),
+      'a name of two words with only a question open': chat('- [?] Publish now?'),
+    }
+    expect(looks['a name of two words with its next step']).toContain(`\n▸ acme web — ${s.reportNext('Build the settings page')}`)
+    expect(looks['a name of two words with only a question open']).toMatch(/\n▸ acme web\n$/)
+    for (const mark of marks) {
+      looks[`a task about “${mark}”`] = print('Settings page', `> Context: ${mark}Keep the old API\n- [~] Build the form`)
+      looks[`a task named “${mark}”`] = print(`${mark}Keep the old API`, '- [~] Build the form')
+    }
+    for (const [name, board] of Object.entries(looks)) if (!isBoardAnswer(fenced(board))) wrong.push(`${s.lang} look: ${name}`)
+    const lines = print('Settings page', '- [x] Draw the form\n- [~] Build the form').trimEnd().split('\n')
+    const status = lines.findIndex(line => line.startsWith('    '))
+    const within = (at: number, ...work: string[]): string => fenced([...lines.slice(0, at), ...work, ...lines.slice(at)].join('\n'))
+    const works: Record<string, string> = {
+      'a list item under the last task, with no more of the board below': fenced([...lines.slice(0, status + 1), `    - ${told}`].join('\n')),
+      'a list of two items in a task': within(status + 1, `    - ${told}`, `    - ${told}`),
+      'a list item among the steps of a task': within(status + 2, `    - ${told}`),
+      'a list item between a task and its status': within(status, `    - ${told}`),
+      'a line among the steps of a task': within(status + 2, `    ${told}`),
+      'a line after the steps of a task, with more of the board below': fenced([...lines, `    ${told}`, '', s.sectionRecent, '  docs › Fix the README links'].join('\n')),
+      'a list of two items under a finished task, with more of the board below': fenced(`${lines[0]}\n\n${s.sectionRecent}\n  docs › Fix the README links\n    - ${told}\n    - ${told}\n\n${s.stoppedCount(1)}`),
+      'a list item between a task and its steps, with the indent of a title': within(status + 1, `  - ${told}`),
+      'a check mark under a finished task, at the end': fenced(`${lines[0]}\n\n${s.sectionRecent}\n  docs › Fix the README links\n    ✓ ${told}`),
+      'a second line under another agent’s report, with more of the board below': fenced(`${lines[0]}\n\n● ${s.chatPendingReports}\n  site · gemini · ${s.chatReportTime('')}\n    the pricing page\n    ${told}\n\n${s.stoppedCount(1)}`),
+      'a line under a task that is due soon, with more of the board below': fenced(`${lines[0]}\n\n⚑ ${s.sectionDue}\n  acme web › Settings page\n    ${told}\n\n${s.stoppedCount(1)}`),
+      'a project mark before words that end in an ellipsis': fenced(`${lines[0]}\n\n▸ ${told}…`),
+      'a project mark before words no entry has for a name': fenced(`${lines[0]}\n\n▸ ${told}`),
+      'a list item in place of a question that waits, with more of the board below': fenced(`${lines[0]}\n\n⚠ ${s.sectionWaiting}\n  acme web › Settings page\n    - ${told}\n\n${s.sectionRecent}\n  docs › Fix the README links`),
+      'a list item under a question that waits, with more of the board below': fenced(`${lines[0]}\n\n⚠ ${s.sectionWaiting}\n  acme web › Settings page\n    ${s.chip(s.ask.reply)}Publish now?\n    - ${told}\n\n${s.sectionRecent}\n  docs › Fix the README links`),
+      'a list item under the question of a finished task, at the end': fenced(`${lines[0]}\n\n${s.sectionRecent}\n  docs › Fix the README links\n    - ${told}`),
+    }
+    for (const [name, answer] of Object.entries(works)) if (isBoardAnswer(answer)) wrong.push(`${s.lang} work: ${name}`)
+  }
+  expect(wrong).toEqual([])
+})
+
+// What a person or an agent wrote, in every place a board prints it, so each can be written in any style.
+const WRITTEN = {
+  project: 'api-gateway', task: 'Rate limits', context: 'Public endpoints only', step: 'Write the docs', 'step note': 'half of them',
+  question: 'Publish now?', 'question note': 'or later', 'stuck reason': 'No key for staging', 'question of a finished task': 'Keep the old page?',
+  'question of a stopped task': 'Drop Node 18?', 'older question': 'Ship on Friday?', 'question of another agent': 'Which region?', 'last line of another agent': 'the pricing page', 'done today': 'Links fixed',
+}
+const STYLES = {
+  'several words': 'Keep the old API', 'a dash': '- Keep the old API', 'a bullet': '• Keep the old API', 'a number': '1. Keep the old API',
+  'a long dash inside': 'Keep it — the old API', 'an arrow inside': 'Keep › the old API', 'a colon': 'Keep: the old API', 'a check mark': '✓ Keep the old API',
+  'cut to its length': 'Keep the old API as it is '.repeat(12).trim(), Chinese: '保留舊的介面不要動',
+}
+const writtenBoards = (w: typeof WRITTEN, s: Strings): Record<string, string> => {
+  const live = (session: string, agent: string, at: string, state = 'working'): string => `<!-- auto session=${session} agent=${agent} state=${state} updated=2026-10-${at}:00Z -->\n`
+  const rows: ReadonlyArray<readonly [string, string, string]> = [
+    [live('a1b2c3d4', 'codex', '17T08:30', 'waiting'), w.task, `- [x] ${w.step}\n- [?] ${w.question} — ${w['question note']}\n- [~] ${w.step} — ${w['step note']}\n- [ ] ${w.step}`],
+    ['', `${w.task} (due: 10-19)`, `- [~] ${w.step}`],
+    ['', w.task, `- [!] ${w.step} — ${w['stuck reason']}`],
+    [live('c1b2c3d4', 'grok', '16T08:30'), w.task, `- [~] ${w.step}\n- [?] ${w['question of a stopped task']}\n- [?] Which release?`],
+    [live('b1b2c3d4', 'codex', '01T08:30'), w.task, `- [x] ${w.step}\n- [x] ${w.step}\n- [ ] ${w.step}`],
+    [live('d1b2c3d4', 'claude', '17T08:40'), w.task, ''],
+    ['', `${w.project} 7`, `- [~] ${w.step} — ${w['step note']}`],
+    ['', w.task, `- [x] ${w.step}`],
+  ]
+  const file = rows.map(([block, title, steps], at) => `## ${w.project} ${at + 1}\n${block}### ${title}\n> Context: ${w.context}\n${steps}\n`).join('\n')
+  const read = buildView(parseProgress(`# Progress\n\n${file}`), [], null, CHAT_NOW, 1, {}, s)
+  const asked = [...read.waiting, ...(read.reminder ?? []), ...(read.older ?? [])][0]
+  if (asked === undefined) throw new Error('the made-up file asks nothing')
+  const older = { ...asked, key: 'older', project: w.project, task: w.task, text: w['older question'], note: w['question note'] }
+  const view = { ...read, reminder: [{ ...older, key: 'reminder' }], older: [older], recent: read.recent.map(item => ({ ...item, questions: [{ text: 'Which page first?', note: '' }, { text: w['question of a finished task'], note: w['question note'] }] })) } as typeof read
+  const told = peekInbox([{ name: 'gemini-turn-1-1.json', body: JSON.stringify({ session_id: 'g1', cwd: '/w/site', prompt: 'x', prompt_response: `Fixed:\n${w['last line of another agent']}` }), at: 1 }], undefined, undefined, s)
+  const pending = [...told.map(turn => ({ ...turn, id: 'asks', text: w['question of another agent'], isQuestion: true })), ...told]
+  const done = [`${w.project} · ${w.task}${s.pairSep}${w['done today']}`]
+
+  return {
+    print: boardText(view, pending, s, { width: 80, isColor: false, isQuestionsOpen: true }, done),
+    all: boardText(view, pending, s, { width: 80, isColor: false, isIdleOpen: true }, done),
+    capped: boardText(view, pending, s, { width: 80, isColor: false }, done),
+    chat: chatText(view, pending, done, s, '/home/jane', false, undefined, CHAT_NOW),
+    chatCut: chatText(view, pending, done, s, '/home/jane', false, 600, CHAT_NOW),
+  }
+}
+
+for (const s of Object.values(STRINGS)) test(`a printed board is a look whatever is written in it, in every field and style in ${s.lang}`, () => {
+  const wrong: string[] = []
+  const boards = writtenBoards(WRITTEN, s)
+  // Every field and section is on one of the boards, and the cut one is cut.
+  const printed = Object.values(boards).join('\n')
+  for (const words of Object.values(WRITTEN)) expect(printed).toContain(words)
+  for (const words of [s.sectionWaiting, s.sectionDue, s.sectionRecent, s.sectionOlderQuestions, s.sectionQuestionReminders, s.idleCount(1), s.stoppedCount(1), s.boardInbox, s.chatPendingReports]) expect(printed).toContain(words)
+  expect(boards.chatCut).toMatch(/\n(?:\+\d+ more|還有 \d+ 項|还有 \d+ 项)\n$/)
+  for (const field of Object.keys(WRITTEN)) for (const [style, words] of Object.entries(STYLES)) {
+    for (const [name, board] of Object.entries(writtenBoards({ ...WRITTEN, [field]: words }, s))) {
+      if (!isBoardAnswer(board)) wrong.push(`${field}, ${style}: ${name}`)
+      if (!isBoardAnswer(fenced(board))) wrong.push(`${field}, ${style}: ${name} in a code block`)
+    }
+  }
+  expect(wrong).toEqual([])
+})
+
+test('a list beside the board is work, whichever mark it has and whichever marks the board has', () => {
+  const wrong: string[] = []
+  for (const s of Object.values(STRINGS)) {
+    const count = printedBoards(s).print.split('\n')[0] ?? ''
+    const told = s.lang === 'en' ? ['Fixed the retry handler', 'Added regression tests'] : s.lang === 'zh-TW' ? ['修好重試', '加上回歸測試'] : ['修好重试', '加上回归测试']
+    for (const [board, line] of [['today’s marks', count], ['the old marks', count.replace('◐', '▸').replace('⚠', '●')]] as const) {
+      if (!isBoardAnswer(line)) wrong.push(`${s.lang} ${board} alone`)
+      for (const mark of ['- ', '• ', '◦ ', '‣ ', '· ', '– ', '— ', '✅ ', '✓ ', '1. ', '1、']) {
+        if (isBoardAnswer(`${line}\n\n${told.map(words => `${mark}${words}`).join('\n')}`)) wrong.push(`${s.lang} ${board}: ${mark}`)
+      }
+    }
+  }
+  expect(wrong).toEqual([])
 })
 
 test('Hermes reads JSON without opening a page, while the shared skill opens the page and reads JSON when the person asks for status', () => {
