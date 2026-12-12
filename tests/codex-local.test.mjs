@@ -15412,6 +15412,12 @@ const waitForAutomaticRecovery = async (condition, message, limit = 10000) => {
   while (!condition() && Date.now() < until) await new Promise(done => setTimeout(done, 25))
   if (!condition()) assert.fail(typeof message === 'function' ? message() : message)
 }
+// A preload that makes each --recover-hooks pass take 2 s longer to start, as on a loaded computer (#626).
+const slowRecoveryPass = f => {
+  const file = join(f.home, 'slow-recovery-pass.cjs')
+  f.save(file, `if (process.argv.includes('--recover-hooks')) { const until = Date.now() + 2000; while (Date.now() < until) {} }\n`)
+  return file
+}
 const recoverySeen = (f, recovery) => () => `pid file ${existsSync(recovery.pidFile) ? 'written' : 'missing'}, queued ${JSON.stringify(pendingFiles(f))}, hook log ends ${JSON.stringify(hookLog(f).split(/\r?\n/).filter(Boolean).slice(-3))}`
 
 test('automatic hook recovery applies a queued Antigravity Stop after the lock is released', { timeout: 30000 }, () => fixture(async f => {
@@ -15460,8 +15466,7 @@ test('automatic hook recovery applies a queued Antigravity Stop when each recove
   const recovery = automaticRecoveryFixture(f)
   const started = await fireCommand(f, recovery.hooks.PreInvocation[0].command, recovery.payload)
   assert.equal(started.status, 0, hookFailure(started))
-  const slowStart = join(f.home, 'slow-recovery-pass.cjs')
-  f.save(slowStart, `if (process.argv.includes('--recover-hooks')) { const until = Date.now() + 2000; while (Date.now() < until) {} }\n`)
+  const slowStart = slowRecoveryPass(f)
   const locked = lockedProgress(f)
   const env = { ...f.env, NODE_OPTIONS: `${locked.env.NODE_OPTIONS} --require ${JSON.stringify(recovery.preload)} --require ${JSON.stringify(slowStart)}` }
   let recoveryPid
@@ -15484,13 +15489,13 @@ test('automatic hook recovery applies a queued Antigravity Stop when each recove
   }
 }))
 
-test('automatic hook recovery gives up within its deadline while the lock is held and leaves manual recovery possible', { timeout: 30000 }, () => fixture(async f => {
+const heldLockRecovery = async (f, leastAttempts, slowStart) => {
   assert.equal(f.install('--agent', 'antigravity', '--apply').status, 0)
   const recovery = automaticRecoveryFixture(f)
   const started = await fireCommand(f, recovery.hooks.PreInvocation[0].command, recovery.payload)
   assert.equal(started.status, 0, hookFailure(started))
   const locked = lockedProgress(f)
-  const env = { ...f.env, NODE_OPTIONS: `${locked.env.NODE_OPTIONS} --require ${JSON.stringify(recovery.preload)}` }
+  const env = { ...f.env, NODE_OPTIONS: `${locked.env.NODE_OPTIONS} --require ${JSON.stringify(recovery.preload)}${slowStart === undefined ? '' : ` --require ${JSON.stringify(slowStart)}`}` }
   let recoveryPid
   try {
     const stopped = await fireCommand({ ...f, env }, recovery.hooks.Stop[0].command, recovery.payload)
@@ -15503,6 +15508,7 @@ test('automatic hook recovery gives up within its deadline while the lock is hel
     // spend it in two (#1745). The promise is at most three, at least one, and then the manual-recovery log line.
     const attempts = readFileSync(recovery.attemptsFile, 'utf8')
     assert.match(attempts, /^(?:1\n){1,3}$/, `attempts made: ${JSON.stringify(attempts)}`)
+    assert.ok(attempts.length / 2 >= leastAttempts, `attempts made: ${JSON.stringify(attempts)}; ${recoverySeen(f, recovery)()}`)
     assert.match(hookLog(f), /antigravity HOOK_RECOVERY_NEEDED\r?\n$/)
     assert.equal(existsSync(recovery.lease), false)
     assert.equal(pendingFiles(f).length, 1)
@@ -15517,7 +15523,13 @@ test('automatic hook recovery gives up within its deadline while the lock is hel
     rmSync(locked.marker, { force: true })
     if (Number.isInteger(recoveryPid) && isReporterAlive(recoveryPid)) await stopReporter(recoveryPid)
   }
-}))
+}
+
+test('automatic hook recovery gives up within its deadline while the lock is held and leaves manual recovery possible', { timeout: 30000 }, () => fixture(f => heldLockRecovery(f, 1)))
+
+// Before #626 was fixed, the first pass that took 2 s to start timed out before it read the queue, so the recovery gave up
+// after one attempt. Now that pass meets the held lock, the next one tries again, and the job still ends at its 8 s.
+test('automatic hook recovery tries again and still gives up within its deadline when each pass takes 2 s to start and the lock stays held', { timeout: 30000 }, () => fixture(f => heldLockRecovery(f, 2, slowRecoveryPass(f))))
 
 // The board script queues its own copy of an event when the lock is busy. If the worker then stops it at the deadline, that
 // copy is the event's, and the worker must not save a second, raw one: recovery would hold two copies of one Stop (#1781).
