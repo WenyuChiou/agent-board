@@ -3513,6 +3513,15 @@ test('a printed board is a look when its own words read like a list item or a na
       'a list item under the last task, with no more of the board below': fenced([...lines.slice(0, status + 1), `    - ${told}`].join('\n')),
       'a list of two items in a task': within(status + 1, `    - ${told}`, `    - ${told}`),
       'a list item among the steps of a task': within(status + 2, `    - ${told}`),
+      'a list item between a task and its status': within(status, `    - ${told}`),
+      'a line among the steps of a task': within(status + 2, `    ${told}`),
+      'a line after the steps of a task, with more of the board below': fenced([...lines, `    ${told}`, '', s.sectionRecent, '  docs › Fix the README links'].join('\n')),
+      'a list of two items under a finished task, with more of the board below': fenced(`${lines[0]}\n\n${s.sectionRecent}\n  docs › Fix the README links\n    - ${told}\n    - ${told}\n\n${s.stoppedCount(1)}`),
+      'a list item between a task and its steps, with the indent of a title': within(status + 1, `  - ${told}`),
+      'a check mark under a finished task, at the end': fenced(`${lines[0]}\n\n${s.sectionRecent}\n  docs › Fix the README links\n    ✓ ${told}`),
+      'a second line under another agent’s report, with more of the board below': fenced(`${lines[0]}\n\n● ${s.chatPendingReports}\n  site · gemini · ${s.chatReportTime('')}\n    the pricing page\n    ${told}\n\n${s.stoppedCount(1)}`),
+      'a line under a task that is due soon, with more of the board below': fenced(`${lines[0]}\n\n⚑ ${s.sectionDue}\n  acme web › Settings page\n    ${told}\n\n${s.stoppedCount(1)}`),
+      'a project mark before words that end in an ellipsis': fenced(`${lines[0]}\n\n▸ ${told}…`),
       'a project mark before words no entry has for a name': fenced(`${lines[0]}\n\n▸ ${told}`),
       'a list item in place of a question that waits, with more of the board below': fenced(`${lines[0]}\n\n⚠ ${s.sectionWaiting}\n  acme web › Settings page\n    - ${told}\n\n${s.sectionRecent}\n  docs › Fix the README links`),
       'a list item under a question that waits, with more of the board below': fenced(`${lines[0]}\n\n⚠ ${s.sectionWaiting}\n  acme web › Settings page\n    ${s.chip(s.ask.reply)}Publish now?\n    - ${told}\n\n${s.sectionRecent}\n  docs › Fix the README links`),
@@ -3527,7 +3536,7 @@ test('a printed board is a look when its own words read like a list item or a na
 const WRITTEN = {
   project: 'api-gateway', task: 'Rate limits', context: 'Public endpoints only', step: 'Write the docs', 'step note': 'half of them',
   question: 'Publish now?', 'question note': 'or later', 'stuck reason': 'No key for staging', 'question of a finished task': 'Keep the old page?',
-  'question of a stopped task': 'Drop Node 18?', 'older question': 'Ship on Friday?', 'last line of another agent': 'the pricing page', 'done today': 'Links fixed',
+  'question of a stopped task': 'Drop Node 18?', 'older question': 'Ship on Friday?', 'question of another agent': 'Which region?', 'last line of another agent': 'the pricing page', 'done today': 'Links fixed',
 }
 const STYLES = {
   'several words': 'Keep the old API', 'a dash': '- Keep the old API', 'a bullet': '• Keep the old API', 'a number': '1. Keep the old API',
@@ -3540,8 +3549,8 @@ const writtenBoards = (w: typeof WRITTEN, s: Strings): Record<string, string> =>
     [live('a1b2c3d4', 'codex', '17T08:30', 'waiting'), w.task, `- [x] ${w.step}\n- [?] ${w.question} — ${w['question note']}\n- [~] ${w.step} — ${w['step note']}\n- [ ] ${w.step}`],
     ['', `${w.task} (due: 10-19)`, `- [~] ${w.step}`],
     ['', w.task, `- [!] ${w.step} — ${w['stuck reason']}`],
-    [live('c1b2c3d4', 'grok', '16T08:30'), w.task, `- [~] ${w.step}\n- [?] ${w['question of a stopped task']}`],
-    [live('b1b2c3d4', 'codex', '01T08:30'), w.task, `- [ ] ${w.step}`],
+    [live('c1b2c3d4', 'grok', '16T08:30'), w.task, `- [~] ${w.step}\n- [?] ${w['question of a stopped task']}\n- [?] Which release?`],
+    [live('b1b2c3d4', 'codex', '01T08:30'), w.task, `- [x] ${w.step}\n- [x] ${w.step}\n- [ ] ${w.step}`],
     [live('d1b2c3d4', 'claude', '17T08:40'), w.task, ''],
     ['', `${w.project} 7`, `- [~] ${w.step} — ${w['step note']}`],
     ['', w.task, `- [x] ${w.step}`],
@@ -3551,8 +3560,9 @@ const writtenBoards = (w: typeof WRITTEN, s: Strings): Record<string, string> =>
   const asked = [...read.waiting, ...(read.reminder ?? []), ...(read.older ?? [])][0]
   if (asked === undefined) throw new Error('the made-up file asks nothing')
   const older = { ...asked, key: 'older', project: w.project, task: w.task, text: w['older question'], note: w['question note'] }
-  const view = { ...read, reminder: [{ ...older, key: 'reminder' }], older: [older], recent: read.recent.map(item => ({ ...item, questions: [{ text: w['question of a finished task'], note: w['question note'] }] })) } as typeof read
-  const pending = peekInbox([{ name: 'gemini-turn-1-1.json', body: JSON.stringify({ session_id: 'g1', cwd: '/w/site', prompt: 'x', prompt_response: `Fixed:\n${w['last line of another agent']}` }), at: 1 }], undefined, undefined, s)
+  const view = { ...read, reminder: [{ ...older, key: 'reminder' }], older: [older], recent: read.recent.map(item => ({ ...item, questions: [{ text: 'Which page first?', note: '' }, { text: w['question of a finished task'], note: w['question note'] }] })) } as typeof read
+  const told = peekInbox([{ name: 'gemini-turn-1-1.json', body: JSON.stringify({ session_id: 'g1', cwd: '/w/site', prompt: 'x', prompt_response: `Fixed:\n${w['last line of another agent']}` }), at: 1 }], undefined, undefined, s)
+  const pending = [...told.map(turn => ({ ...turn, id: 'asks', text: w['question of another agent'], isQuestion: true })), ...told]
   const done = [`${w.project} · ${w.task}${s.pairSep}${w['done today']}`]
 
   return {
