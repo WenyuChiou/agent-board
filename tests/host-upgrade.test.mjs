@@ -602,7 +602,7 @@ const nodeStartSpy = (f, targetNode, marker) => {
     '  wrap("execFileSync", file => norm(file) === want);',
     '  wrap("exec", cmd => cmp(cmd).includes(want) || cmp(cmd).includes(wantRaw));',
     '  wrap("execSync", cmd => cmp(cmd).includes(want) || cmp(cmd).includes(wantRaw));',
-    '  wrap("fork", (_mod, _args, opts) => norm((opts && opts.execPath) || process.execPath) === want);',
+    '  wrap("fork", (_mod, args, opts) => { const given = Array.isArray(args) || args == null ? opts : args; return norm((given && given.execPath) || process.execPath) === want });',
     '  syncBuiltinESMExports();',
     '}',
     '',
@@ -647,6 +647,13 @@ test('setup preview and interactive question start no recorded Node stand-in and
   const spyProbe = await runWith(f, movedNode, ['--input-type=module', '-e', `import { spawnSync } from 'node:child_process'; const r = spawnSync(${JSON.stringify(firstNode)}, ['--version'], { stdio: 'ignore' }); if (r.error || r.status !== 0) process.exit(1)`], { timeoutMs: 30000, env: validSpyEnv })
   assert.equal(spyProbe.status, 0, `${spyProbe.stdout}\n${spyProbe.stderr}`)
   assert.ok(existsSync(validMarker) && readFileSync(validMarker, 'utf8').includes('spawnSync'), 'parent-process spy must detect starting firstNode even with --version')
+  // The two-argument fork form (options second) with --version exits before any preload, so only the parent's wrapper can see it (#2215).
+  rmSync(validMarker, { force: true })
+  const forkModule = join(f.world.root, 'fork-child.mjs')
+  writeFileSync(forkModule, 'process.exit(0)\n')
+  const forkProbe = await runWith(f, movedNode, ['--input-type=module', '-e', `import { fork } from 'node:child_process'; const child = fork(${JSON.stringify(forkModule)}, { execPath: ${JSON.stringify(firstNode)}, execArgv: ['--version'], stdio: ['ignore', 'ignore', 'ignore', 'ipc'] }); child.on('exit', code => process.exit(code === 0 ? 0 : 1)); child.on('error', () => process.exit(1))`], { timeoutMs: 30000, env: validSpyEnv })
+  assert.equal(forkProbe.status, 0, `${forkProbe.stdout}\n${forkProbe.stderr}`)
+  assert.ok(existsSync(validMarker) && readFileSync(validMarker, 'utf8').split('\n').includes('fork'), 'parent-process spy must detect fork(module, options) of firstNode with --version')
 
   // Part B: marker-writing stand-in at the recorded Node path must never start before the yes and must be rejected.
   const marker = join(f.world.root, 'stand-in-ran')
