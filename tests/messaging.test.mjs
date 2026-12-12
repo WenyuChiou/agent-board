@@ -11813,8 +11813,11 @@ test('route H: a worker whose one read of the history failed hands on the short 
   process.env.XDG_RUNTIME_DIR = runtime
   try {
     // The deadline the worker hands the board script, as ms after the hook's start.
+    // A worker under Codex's daemon or in the board's own background turn never reads the file, so a computer that runs this
+    // test from one of them must not pass that on.
+    const { CODEX_DAEMON_SHUTDOWN_SOCKET: _daemon, AGENT_BOARD_BACKGROUND_TURN: _turn, ...env } = process.env
     const handed = async lostRead => {
-      const out = await runCodexStop({ dir: join(dir, 'runs'), worker, progress, env: process.env, payload: raw, lostRead })
+      const out = await runCodexStop({ dir: join(dir, 'runs'), worker, progress, env, payload: raw, lostRead })
       assert.equal(out.status, 0, JSON.stringify(out))
       return out
     }
@@ -11823,10 +11826,13 @@ test('route H: a worker whose one read of the history failed hands on the short 
     assert.deepEqual([short.isLost, short.deadline], [process.platform === 'win32' ? true : undefined, 9000])
     if (process.platform === 'win32') assert.equal((await handed()).deadline, long)
 
+    // From here to the end the clock stands still. The connection lasts 15 s, and a page has 2 s to draw a card it was
+    // offered, so on a slow computer the one could end and the other could hide a wait that must not open.
+    const still = realNow()
+    Date.now = () => still
     const live = (await w.call('/api/messages/register', { agent: 'codex', session, surface: SURFACE_IDS.codexApp, turn: 'session', scope: 'session' })).body
     const card = async () => (await asPage('/api/board?shelves=all')).body.model.asks.find(one => one.agent === 'codex')
     await card()
-    await pause(5)
     const messages = defaultMessagesDirectory(progress, home, process.env, process.platform)
     mkdirSync(messages, { recursive: true, mode: 0o700 })
     writeFileSync(join(messages, 'server.lock'), String(process.pid))
@@ -11865,9 +11871,6 @@ test('route H: a worker whose one read of the history failed hands on the short 
     assert.deepEqual([sent.status, sent.line], ['queued', 'reopen'])
     assert.equal((await w.remove('AB-SHORT-H')).status, 200)
     // The card's one wait is still there for a Stop that can hold all of it, and its countdown is the wait's whole 600 s.
-    // The page has 2 s to draw the card, so the clock stands still here: a slow computer draws it in time too.
-    const still = realNow()
-    Date.now = () => still
     const whole = deliver(long)
     const offered = await offeredBy(whole)
     assert.ok(offered, 'a Stop with the long limit opens the wait')

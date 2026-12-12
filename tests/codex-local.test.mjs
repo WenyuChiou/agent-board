@@ -127,8 +127,9 @@ const isolatedEnv = (home, pathValue) => {
   for (const key of Object.keys(env)) {
     // Read from Codex 0.167's source, not seen in a live run: the Codex app, the editor and Codex's
     // background service on Windows mark the Codex they start. With such a mark left in the
-    // environment, no hook in these tests would read as the terminal.
-    if (key.toLowerCase() === 'path' || ['CODEX_INTERNAL_ORIGINATOR_OVERRIDE', 'CODEX_DAEMON_SHUTDOWN_SOCKET'].includes(key.toUpperCase())) delete env[key]
+    // environment, no hook in these tests would read as the terminal. A background turn the board started
+    // marks its own too, and a hook under it takes the board's route.
+    if (key.toLowerCase() === 'path' || ['CODEX_INTERNAL_ORIGINATOR_OVERRIDE', 'CODEX_DAEMON_SHUTDOWN_SOCKET', 'AGENT_BOARD_BACKGROUND_TURN'].includes(key.toUpperCase())) delete env[key]
   }
   env[pathKey] = cleanPath
   return env

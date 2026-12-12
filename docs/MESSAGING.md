@@ -217,11 +217,14 @@ The app holds text you type during the wait. If you also answer on the board, th
 message follows the board's answer in the same turn. The hook checks the end of that session's
 history and tells Codex to follow your typed message if it has yet to act on the board's
 answer. Updating the 610-second `Stop` definition requires trusting that definition once. A
-Codex `Stop` whose board script hangs is stopped within 10 seconds, and its event is queued, unless,
-on Windows, the session's history says the app started it. Such a `Stop` may take the 610 seconds
-even when no wait opens, so a board script that hangs can hold the turn that long. That covers a CLI
-resuming a conversation the app created, and an app session on an earlier build, under a parent
-thread, or whose turn does not end with a question.
+Codex `Stop` whose board script hangs is stopped within 10 seconds, unless, on Windows, the session's
+history says the app started it. Such a `Stop` may take the 610 seconds even when no wait opens, so a
+board script that hangs can hold the turn that long. That covers a CLI resuming a conversation the app
+created, and an app session on an earlier build, under a parent thread, or whose turn does not end
+with a question. Codex's own background service, a background turn the board started and a `Stop`
+that a hook already continued keep the 10 seconds. With the hooks `agent-board setup` writes, the
+stopped event is queued and handled later. The hooks `/progress connect` writes queue nothing here:
+their other hook for the same `Stop` reports the session's progress.
 
 The hook prints the answer only after the board has saved, and confirmed, that it is about to.
 An answer claimed into the wait without that mark never reached the app: when its 30-second
