@@ -299,6 +299,124 @@ syncBuiltinESMExports()
   assert.deepEqual(readFileSync(address), addressContents)
 })
 
+// A stand-in board page in a process of its own, so it can answer while the test waits on doctor's synchronous run. It
+// answers every request with `answer` after `delay` ms, or never when `delay` is null, and its address file names it.
+const standInPage = async (t, f, { delay, answer }) => {
+  const source = `const http = require('node:http')
+const delay = ${delay === null ? -1 : delay}, body = ${JSON.stringify(JSON.stringify(answer))}
+const server = http.createServer((req, res) => {
+  if (delay < 0) return
+  setTimeout(() => { res.setHeader('content-type', 'application/json'); res.end(body) }, delay)
+})
+server.listen(0, '127.0.0.1', () => process.stdout.write(server.address().port + '\\n'))`
+  const page = spawn(process.execPath, ['-e', source], { stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true })
+  const closed = once(page, 'close')
+  t.after(async () => {
+    if (page.exitCode === null && page.signalCode === null) page.kill()
+    await closed
+  })
+  const lines = createInterface({ input: page.stdout })
+  const [port] = await Promise.race([
+    once(lines, 'line', { signal: AbortSignal.timeout(20_000) }),
+    closed.then(([code]) => { throw new Error(`the stand-in page exited with ${code}`) }),
+  ])
+  lines.close()
+  const [{ addressFileName }] = await loadSources('../hooks/receiver.ts')
+  const folder = join(f.home, '.cache', 'agent-board')
+  mkdirSync(folder, { recursive: true, mode: 0o700 })
+  writeFileSync(join(folder, addressFileName(f.progress)), JSON.stringify({ pid: page.pid, port: Number(port), url: `http://127.0.0.1:${port}/?t=${token}`, path: f.progress, built: '' }), { mode: 0o600 })
+}
+const versionsLine = text => text.split(/\r?\n/).filter(line => /^(?:OK )?Versions\b/.test(line))
+
+test('doctor waits for an open page that answers late and names its version (#2453)', async t => {
+  const f = fixture(t, { timeout: 30_000 })
+  await standInPage(t, f, { delay: 900, answer: { path: f.progress, version: '99.0.0' } })
+  const result = f.doctor()
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+  assert.deepEqual(versionsLine(result.stdout).map(line => /server 99\.0\.0\)$/.test(line)), [true], result.stdout)
+})
+
+test("doctor's own slow checks do not make the open page's answer late (#2453)", async t => {
+  const f = fixture(t, { timeout: 30_000 })
+  // Doctor's first look in the inbox folder takes a second, as a slow disk can; the page answers at once.
+  const slowDisk = join(f.home, 'slow-disk.mjs')
+  writeFileSync(slowDisk, `import fs from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+const readdirSync = fs.readdirSync
+let isSlowed = false
+fs.readdirSync = (dir, ...rest) => {
+  if (!isSlowed && String(dir).endsWith('progress-inbox')) {
+    isSlowed = true
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000)
+  }
+  return readdirSync(dir, ...rest)
+}
+syncBuiltinESMExports()
+`)
+  await standInPage(t, f, { delay: 0, answer: { path: f.progress, version: '99.0.0' } })
+  const result = f.cli(['--doctor'], f.script, ['--import', pathToFileURL(slowDisk).href])
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+  assert.deepEqual(versionsLine(result.stdout).map(line => /server 99\.0\.0\)$/.test(line)), [true], result.stdout)
+})
+
+test('an open page that does not answer is named once, with how long to wait (#2453)', async t => {
+  const f = fixture(t, { timeout: 30_000 })
+  await standInPage(t, f, { delay: null, answer: {} })
+  const result = f.doctor()
+  assert.equal(result.status, 2, result.stdout + result.stderr)
+  assert.deepEqual(versionsLine(result.stdout).map(line => /^Versions: the open page did not answer in time; it may be starting or busy — .+ — Next: run agent-board doctor again in 30 seconds$/.test(line)), [true], result.stdout)
+  assert.doesNotMatch(result.stdout, /could not finish/i)
+  assert.ok(readChecks(f.doctor('--json'), 2).some(check => check.check === 'versions' && check.code === 'SERVER_BUSY' && check.status === 'unavailable'))
+})
+
+test('a page started by a release that names no version is named as older, to restart (#2453)', async t => {
+  const f = fixture(t, { timeout: 30_000 })
+  // Pages before 0.26.0 answer with the script's modified time and no version.
+  await standInPage(t, f, { delay: 0, answer: { path: f.progress, built: '1797040142322.9163' } })
+  const result = f.doctor()
+  assert.equal(result.status, 1, result.stdout + result.stderr)
+  assert.deepEqual(versionsLine(result.stdout).map(line => /^Versions: the open page runs an older version — .+ — Next: restart the board: agent-board --stop, then agent-board$/.test(line)), [true], result.stdout)
+})
+
+test('a page that stops between doctor finding its address and reading it counts as no page (#2453)', async t => {
+  const f = fixture(t, { timeout: 30_000 })
+  const [{ addressFileName }] = await loadSources('../hooks/receiver.ts')
+  const name = addressFileName(f.progress)
+  const folder = join(f.home, '.cache', 'agent-board')
+  mkdirSync(folder, { recursive: true, mode: 0o700 })
+  writeFileSync(join(folder, name), JSON.stringify({ pid: process.pid, port: 9, url: `http://127.0.0.1:9/?t=${token}`, path: f.progress, built: '' }), { mode: 0o600 })
+  // The page removes its address file just as doctor reads it.
+  const stopping = join(f.home, 'stopping-page.mjs')
+  writeFileSync(stopping, `import fs from 'node:fs'
+import { basename } from 'node:path'
+import { syncBuiltinESMExports } from 'node:module'
+const readFileSync = fs.readFileSync
+fs.readFileSync = (file, ...rest) => {
+  if (typeof file === 'string' && basename(file) === ${JSON.stringify(name)}) fs.unlinkSync(file)
+  return readFileSync(file, ...rest)
+}
+syncBuiltinESMExports()
+`)
+  const result = f.cli(['--doctor'], f.script, ['--import', pathToFileURL(stopping).href])
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+  assert.deepEqual(versionsLine(result.stdout).map(line => /^OK Versions \(.*server —\)$/.test(line)), [true], result.stdout)
+})
+
+test('a versions check that could not finish says so once, in each language (#2453)', async () => {
+  const [{ diagnose, doctorOutput }, { EN }, { ZH_TW }, { ZH_CN }] = await loadSources('../scripts/doctor.ts', '../hooks/strings-en.ts', '../hooks/i18n.ts', '../hooks/strings-zh-cn.ts')
+  for (const [words, phrase] of [[EN, /could not finish/gi], [ZH_TW, /完成/g], [ZH_CN, /完成/g]]) {
+    const now = Date.now()
+    const checks = await diagnose({
+      home: '/synthetic', data: '/synthetic', progress: '/synthetic/progress.md', claude: '/synthetic/.claude', now,
+      words, owner: () => 'alive', connected: () => [], setup: async () => ({ installed: true }), trustMs: 10, trust: async () => 'unknown',
+      fs: { read: () => null, mtime: () => null, list: () => [] },
+      versions: { script: '0.26.0' }, server: async () => ({ state: 'unknown' }),
+    })
+    const [line] = doctorOutput(checks, words, false, now).text.split('\n').filter(text => text.startsWith(words.doctor.checks.versions))
+    assert.equal(line?.match(phrase)?.length, 1, line)
+  }
+})
+
 test('a burst of hook errors is counted by agent and code', t => {
   const f = fixture(t)
   const log = join(f.data, 'hook-errors.log')
