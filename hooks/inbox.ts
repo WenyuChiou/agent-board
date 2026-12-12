@@ -545,7 +545,7 @@ const boardPart = (lines: readonly string[], at: number, above: BoardPart, names
 // The first line after the board that starts below its count line.
 const boardEnd = (lines: readonly string[], from: number): number => {
   // The count line counts steps and the list of what was done today has one line for a task, so it has no more lines.
-  const today = Number(/✓\s*(\d+)/.exec(lines[from - 1] ?? '')?.[1] ?? 0)
+  const today = Number(/✓\s*(\d+)/.exec(unstyled(lines[from - 1] ?? ''))?.[1] ?? 0)
   const names = new Set<string>()
   let above: BoardPart = 'edge'
   let isRows = false
@@ -627,7 +627,7 @@ const readsAsBoard = (answer: string): boolean => {
   // inside it are the board's.
   if (/^\s*```/.test(lines[open] ?? '')) {
     // A chat board cut to its length ends with how much it left out, and no line after that one is the board's (#2377).
-    if (CHAT_MORE.has(anyNumber((lines[end] ?? '').trimEnd()))) {
+    if (CHAT_MORE.has(anyNumber(unstyled(lines[end] ?? '').trimEnd()))) {
       end += 1
       while (end < lines.length && (lines[end] ?? '').trim() === '') end += 1
     }

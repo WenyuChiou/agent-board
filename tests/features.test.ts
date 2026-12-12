@@ -3404,6 +3404,8 @@ test('a printed board is a look, bare or in a code block, whichever sections it 
         'fenced, with the address inside': fenced(`${board}\n${address}`),
         'the sign followed by U+FE0F': fenced(board.replace(/⚠/g, '⚠\ufe0f')),
         'a bold title': fenced(board.replace(s.paneTitle, `**${s.paneTitle}**`)),
+        'bold counts': fenced(board.replace(/^.*/, counts => counts.replace(/\d+/g, '**$&**'))),
+        'every line in bold': fenced(board.replace(/^( *)(\S.*)$/gm, '$1**$2**')),
         'Windows line ends': fenced(board).replace(/\n/g, '\r\n'),
         'the marks of a board from before #2270': fenced(board.replace(/^● /gm, '◐ ').replace(/⚠/g, '●').replace(/◐ (?=\d)/, '▸ ')),
       }
