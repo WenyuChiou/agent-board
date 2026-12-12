@@ -468,8 +468,8 @@ describe('setup --remove', { concurrency: 4 }, () => {
         const [, after] = splitAt(result, question)
         assert.equal(after.length, 2, `${lang}: exactly two non-empty lines after the question\n${result.stdout}`)
         const [removal, direct] = after
-        assert.ok(removal.startsWith(start), `${lang}: removal line starts with the removed agents\n${removal}`)
-        assert.ok(removal.includes('progress.md'), `${lang}: ${removal}`)
+        // The aside names start with progress.md too, so the board file is looked for at its own place: right after the agents.
+        assert.ok(removal.startsWith(start + join('~', '.agent-board', 'progress.md')), `${lang}: the line starts with the removed agents, then the board file\n${removal}`)
         assert.ok(removal.includes(history), `${lang}: the history stays\n${removal}`)
         for (const name of asides) assert.ok(removal.includes(name), `${lang}: ${name}\n${removal}`)
         assert.ok(!result.stdout.includes('doctor-manual'), `${lang}: a hand-named .aside is not named`)
