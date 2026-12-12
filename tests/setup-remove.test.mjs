@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { endWaiter } from './helpers/end-waiter.mjs'
 
 const installer = fileURLToPath(new URL('../scripts/setup-agent.mjs', import.meta.url))
 const launcher = fileURLToPath(new URL('../bin/agent-board.mjs', import.meta.url))
@@ -309,20 +310,15 @@ describe('setup --remove', { concurrency: 4 }, () => {
       startedBoards.delete(home)
       const isUnconfirmed = unconfirmedHomes.delete(home)
       if (left.length === 0 && !isUnconfirmed) rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
-      if (isPassed) assert.deepEqual(left, [], `every board the test served ended within 10 s of its stop; ${home} is kept`)
+      const stopNote = stopNotes.get(home) ?? 'no stop ran'
+      stopNotes.delete(home)
+      if (isPassed) assert.deepEqual(left, [], `every board the test served ended within 10 s of its stop; ${home} is kept; ${stopNote}`)
     }
   }
   // The boards each test home served (serveBoard), by home, each with its process number and its own check that it has
   // ended, and the homes with a board whose process could not be read.
   const startedBoards = new Map()
   const unconfirmedHomes = new Set()
-  // EPERM: the number now belongs to another account's process, so the board itself has ended. Any other answer is
-  // read as still running, and the wait goes on.
-  const hasEnded = pid => {
-    try { process.kill(pid, 0) } catch (error) { return error.code === 'ESRCH' || error.code === 'EPERM' }
-    // A Linux process that ended and is not yet reaped still answers the signal.
-    try { const stat = readFileSync(`/proc/${pid}/stat`, 'utf8'); return /^[ZX]$/.test(stat.slice(stat.lastIndexOf(')') + 2)[0] ?? '') } catch { return false }
-  }
   // Waits up to 10 s for these boards to end and returns the process numbers of those still running.
   const boardsLeft = async boards => {
     for (const until = Date.now() + 10_000; Date.now() < until && !boards.every(board => board.isEnded());) await new Promise(done => setTimeout(done, 100))
@@ -558,38 +554,6 @@ describe('setup --remove', { concurrency: 4 }, () => {
     const walk = folder => { try { return readdirSync(folder, { withFileTypes: true }).flatMap(entry => entry.isDirectory() ? walk(join(folder, entry.name)) : [join(folder, entry.name)]) } catch { return [] } }
     return () => Object.fromEntries(['.agent-board', '.codex', '.cursor', '.agents'].flatMap(name => walk(join(home, name))).sort().map(file => [file, readFileSync(file, 'utf8')]))
   }
-  // Windows reads a process as ended by signal 0 once its exit code is set, a few milliseconds before it closes the
-  // process's handles, its current folder among them; the board runs in its data folder, so a home removed in that gap
-  // fails with EBUSY (#2387). There a waiter that holds the board's process handle tells the end instead: it ends only once
-  // Windows signals the process, after its handles are closed. It starts outside the home before the board does and takes
-  // the board's number when it is known, so PowerShell's slow start overlaps the board's. Elsewhere signal 0 is enough.
-  const endWaiter = () => {
-    if (process.platform !== 'win32') return { watch: async pid => () => hasEnded(pid), drop: () => {} }
-    const powershell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-    const command = "$ErrorActionPreference = 'Stop'; $id = [Console]::In.ReadLine(); if (-not $id) { exit 2 }; $board = Get-Process -Id ([int]$id); $null = $board.Handle; [Console]::Out.WriteLine('watching'); $board.WaitForExit()"
-    const waiter = spawn(powershell, ['-NoProfile', '-NonInteractive', '-Command', command], { cwd: tmpdir(), stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true })
-    waiter.stdin.on('error', () => {})
-    let isWatching = false, isEnded = false
-    const watching = new Promise(done => {
-      let out = ''
-      waiter.stdout.on('data', chunk => { out += chunk; if (!isWatching && out.includes('watching')) { isWatching = true; done(true) } })
-      // 'close' comes after the waiter's last output, so an end after 'watching' is the board's process signalled.
-      waiter.once('close', code => { isEnded = isWatching && code === 0; done(false) })
-      waiter.once('error', () => done(false))
-    })
-    const drop = () => { try { waiter.kill() } catch {} }
-    return {
-      // The board's end check, or null when nothing watches its process within 30 s.
-      watch: async pid => {
-        waiter.stdin.end(`${pid}\n`)
-        let timer
-        const isWatched = await Promise.race([watching, new Promise(done => { timer = setTimeout(() => done(false), 30_000) })])
-        clearTimeout(timer)
-        return isWatched ? () => isEnded : null
-      },
-      drop,
-    }
-  }
   // A board served for a data folder (the home's own unless named), and whether its address still answers. Its process is
   // kept for the home's removal, which waits for it to end (#2280).
   const serveBoard = async (home, env, script = join(home, '.agent-board', 'agent-board.mjs'), progress = join(home, '.agent-board', 'progress.md')) => {
@@ -621,7 +585,14 @@ describe('setup --remove', { concurrency: 4 }, () => {
   }
   // Any answer from the board's port counts: the printed address is a one-use link, so a second visit is refused but answered.
   const answers = async address => { try { await fetch(new URL('/', address), { signal: AbortSignal.timeout(3000) }); return true } catch { return false } }
-  const stopBoard = (home, env) => runNode(launcher, ['--home', home, 'stop'], { cwd: home, env }).catch(() => {})
+  // What each home's last `stop` did, so a board that does not end says whether its stop reached it (#2406).
+  const stopNotes = new Map()
+  const stopBoard = async (home, env) => {
+    const began = Date.now()
+    const done = await runNode(launcher, ['--home', home, 'stop'], { cwd: home, env }).catch(error => ({ status: 'error', stdout: '', stderr: String(error?.message ?? error) }))
+    stopNotes.set(home, `stop took ${Date.now() - began} ms, exit ${done.status}, said ${JSON.stringify(`${done.stdout}${done.stderr}`.trim().slice(0, 200))}`)
+    return done
+  }
 
   test('terminal remove previews in 5 lines or less, asks once, and a no, Enter or closed input removes nothing', () => removeHome('setup-remove-2146-no-', async ({ home }) => {
     const env = { ...makeEnv(home), ...TTY }
@@ -772,9 +743,11 @@ describe('setup --remove', { concurrency: 4 }, () => {
   }))
 
   test('terminal remove counts a record whose process has ended as no board and removes the files', () => removeHome('setup-remove-2146-dead-', async ({ home }) => {
-    const ended = spawn(process.execPath, ['-e', ''], { windowsHide: true })
-    await new Promise(done => ended.once('exit', done))
-    writeFileSync(recordOf(home), JSON.stringify({ pid: ended.pid, port: 9, url: 'http://127.0.0.1:9/?t=gone', path: join(home, '.agent-board', 'progress.md'), built: '' }))
+    // A number no process has, as board.test.mjs's stand-in records use. The number of a process that has just ended can
+    // already be another's on a busy Windows runner, and then the record names a running process (#1827).
+    const pid = 9999999
+    assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' })
+    writeFileSync(recordOf(home), JSON.stringify({ pid, port: 9, url: 'http://127.0.0.1:9/?t=gone', path: join(home, '.agent-board', 'progress.md'), built: '' }))
     const result = await removeYes(home)
     assert.equal(result.status, 0, result.stderr + result.stdout)
     assert.match(splitAt(result)[1].join('\n'), /^Removed from: Codex, Cursor\./m, result.stdout)

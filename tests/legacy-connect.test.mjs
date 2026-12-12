@@ -13,6 +13,7 @@ import { RELEASE_0_20_5 } from './fixtures/released.ts'
 import { bundleFromDir, bundleFromRef } from '../scripts/bundle-text.mjs'
 import { generatedHookCommand } from './fixtures/generated-hook-command.mjs'
 import { partTest } from '../scripts/ci-impact.mjs'
+import { endWaiter } from './helpers/end-waiter.mjs'
 
 // CI's board jobs run this file in parts, each part its share of the tests: whole, it took 101-179 s on Windows and
 // sat in one part beside that part's share of codex-local, which then ran over its 480 s (#1741).
@@ -2647,6 +2648,37 @@ Synthetic answer` })
   assert.equal(existsSync(join(f.home, '.agent-board', 'sessions')), false, 'no session record')
 }))
 
+// The page a board script serves, its address record, whether its process still runs, and `end`, which a test calls last.
+// The page runs in the folder of progress.md, and on Windows a process that signal 0 already calls ended may hold that
+// folder for a moment more, so a home removed right then fails its test (#1827). endWaiter tells the end only after that.
+const servePage = async (f, board, env) => {
+  const waiter = endWaiter()
+  let pid
+  try {
+    const started = spawnSync(process.execPath, [board, '--progress-file', f.progress, '--serve', '--no-open'], { cwd: f.home, env, encoding: 'utf8', windowsHide: true, timeout: 20000 })
+    assert.equal(started.status, 0, started.stderr + started.stdout)
+    const folder = join(f.home, '.cache', 'agent-board')
+    const records = readdirSync(folder).filter(name => /^agent-board-[0-9a-f]{16}\.json$/.test(name))
+    assert.equal(records.length, 1, `one page record: ${records}`)
+    const record = join(folder, records[0])
+    pid = JSON.parse(readFileSync(record, 'utf8')).pid
+    assert.ok(Number.isInteger(pid) && pid > 0, `the record names the page's process: ${pid}`)
+    const isEnded = await waiter.watch(pid)
+    assert.ok(isEnded !== null, `nothing could watch the page's process ${pid} to its end`)
+    const isAlive = () => !isEnded()
+    const end = async () => {
+      if (isAlive()) try { process.kill(pid) } catch {}
+      for (const until = Date.now() + 10000; isAlive() && Date.now() < until;) await delay(100)
+      waiter.drop()
+    }
+    return { record, isAlive, end }
+  } catch (error) {
+    waiter.drop()
+    if (Number.isInteger(pid) && pid > 0) try { process.kill(pid) } catch {}
+    throw error
+  }
+}
+
 // The Claude Code plugin's removal is /progress connect remove. When it takes the board script away, the page that script
 // served stops with it, as agent-board remove stops it, so no window is left on a board that is gone (#2146).
 test('a connector remove that takes the board script also stops the page that board served (#2146)', () => fixture(async f => {
@@ -2662,20 +2694,7 @@ test('a connector remove that takes the board script also stops the page that bo
   run(f.request('connect'))
   const board = join(dirname(f.progress), 'agent-board.mjs')
   assert.ok(existsSync(board), 'connect wrote the board script')
-  const started = spawnSync(process.execPath, [board, '--progress-file', f.progress, '--serve', '--no-open'], { cwd: f.home, env, encoding: 'utf8', windowsHide: true, timeout: 20000 })
-  assert.equal(started.status, 0, started.stderr + started.stdout)
-  const folder = join(f.home, '.cache', 'agent-board')
-  const records = readdirSync(folder).filter(name => /^agent-board-[0-9a-f]{16}\.json$/.test(name))
-  assert.equal(records.length, 1, `one page record: ${records}`)
-  const record = join(folder, records[0])
-  const { pid } = JSON.parse(readFileSync(record, 'utf8'))
-  assert.ok(Number.isInteger(pid) && pid > 0, `the record names the page's process: ${pid}`)
-  // An ended page that no parent has reaped (a container whose first process reaps nothing) still takes signal 0; its
-  // state in /proc says it has ended.
-  const isAlive = () => {
-    try { process.kill(pid, 0) } catch { return false }
-    try { const stat = readFileSync(`/proc/${pid}/stat`, 'utf8'); return !/^[ZX]$/.test(stat.slice(stat.lastIndexOf(')') + 2)[0] ?? '') } catch { return true }
-  }
+  const { record, isAlive, end } = await servePage(f, board, env)
   try {
     assert.ok(isAlive(), 'the page runs before the removal')
     const progress = readFileSync(f.progress, 'utf8')
@@ -2687,7 +2706,7 @@ test('a connector remove that takes the board script also stops the page that bo
     assert.ok(!isAlive(), 'the page it served has stopped')
     assert.ok(!existsSync(record), 'and its address record is gone')
   } finally {
-    if (isAlive()) try { process.kill(pid) } catch {}
+    await end()
   }
 }))
 
@@ -2712,18 +2731,7 @@ const removeWithPreloads = async (f, options, setup) => {
   assert.equal(connected.status, 0, connected.stderr + connected.stdout)
   const board = join(dirname(f.progress), 'agent-board.mjs')
   assert.ok(existsSync(board), 'connect wrote the board script')
-  const started = spawnSync(process.execPath, [board, '--progress-file', f.progress, '--serve', '--no-open'], { cwd: f.home, env, encoding: 'utf8', windowsHide: true, timeout: 20000 })
-  assert.equal(started.status, 0, started.stderr + started.stdout)
-  const folder = join(f.home, '.cache', 'agent-board')
-  const records = readdirSync(folder).filter(name => /^agent-board-[0-9a-f]{16}\.json$/.test(name))
-  assert.equal(records.length, 1, `one page record: ${records}`)
-  const record = join(folder, records[0])
-  const { pid } = JSON.parse(readFileSync(record, 'utf8'))
-  assert.ok(Number.isInteger(pid) && pid > 0, `the record names the page's process: ${pid}`)
-  const isAlive = () => {
-    try { process.kill(pid, 0) } catch { return false }
-    try { const stat = readFileSync(`/proc/${pid}/stat`, 'utf8'); return !/^[ZX]$/.test(stat.slice(stat.lastIndexOf(')') + 2)[0] ?? '') } catch { return true }
-  }
+  const { record, isAlive, end } = await servePage(f, board, env)
   try {
     assert.ok(isAlive(), 'the page runs before the removal')
     // Only the remove call has the person's options and the test's temp folder; the page started without them.
@@ -2733,7 +2741,7 @@ const removeWithPreloads = async (f, options, setup) => {
     for (const until = Date.now() + 15000; (isAlive() || existsSync(record)) && Date.now() < until;) await delay(100)
     return { stopped: !isAlive(), recordGone: !existsSync(record) }
   } finally {
-    if (isAlive()) try { process.kill(pid) } catch {}
+    await end()
     // On Windows the stop child holds the temp folder as its working folder until it ends, so it is removed once it has.
     for (const until = Date.now() + 30000; Date.now() < until;) { try { rmSync(tmp, { recursive: true, force: true }); if (!existsSync(tmp)) break } catch {} await delay(200) }
   }
