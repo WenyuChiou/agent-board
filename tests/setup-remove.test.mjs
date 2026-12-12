@@ -449,22 +449,36 @@ describe('setup --remove', { concurrency: 4 }, () => {
     }
   })
 
-  test('a single remove in a terminal names the lock file doctor moved aside and the direct-command sentence (#2311)', () => removeHome('setup-remove-2311-terminal-aside-', async ({ home }) => {
-    const aside = 'progress.md.agent-board-lock.doctor-20261201T120000000Z.aside'
-    const second = 'progress.md.agent-board-lock.doctor-20261201T120000000Z-2.aside'
+  // #2378: when something is removed and doctor moved lock files aside, the closing text is exactly two lines: the removal line
+  // names the agents, progress.md, the history and both .aside files (#2359), and the second line is the direct-command sentence.
+  // The expected words are literals in each language, not read from setup's string table, so a table that drifts fails here.
+  test('a single remove in a terminal ends with two lines in each language: the removal line naming the aside files, then the direct-command sentence (#2378)', async () => {
+    const asides = ['progress.md.agent-board-lock.doctor-20261201T120000000Z.aside', 'progress.md.agent-board-lock.doctor-20261201T120000000Z-2.aside']
     const manual = 'progress.md.agent-board-lock.doctor-manual.aside'
-    for (const name of [aside, second, manual]) writeFileSync(join(home, '.agent-board', name), 'previous lock contents\n')
-    const result = await answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env: { ...makeEnv(home), ...TTY }, input: 'y\n' })
-    assert.equal(result.status, 0, result.stderr + result.stdout)
-    const [, after] = splitAt(result)
-    const text = after.join(' ')
-    assert.ok(text.includes('The direct node command stops working'), result.stdout)
-    assert.ok(text.includes(aside) && text.includes(second), result.stdout)
-    // Both facts fit the two lines the life cycle allows after the question (#2359): the aside files are said in the removal line.
-    assert.ok(after.length <= 2, `two lines after the question\n${result.stdout}`)
-    assert.ok(!result.stdout.includes('doctor-manual'), 'a hand-named .aside is not named')
-    for (const name of [aside, second, manual]) assert.ok(existsSync(join(home, '.agent-board', name)), `${name} stays`)
-  }))
+    const closings = {
+      en: { question: 'Remove now? [y/N]', start: 'Removed from: Codex, Cursor. ', history: 'its history', sentence: 'The direct node command stops working; use npx @wenyuchiou/agent-board instead.' },
+      'zh-TW': { question: '現在移除嗎？[y/N]', start: '已從這些 AI 移除：Codex、Cursor。', history: '歷史紀錄', sentence: '直接執行的 node 指令已無法使用；請改用 npx @wenyuchiou/agent-board。' },
+      'zh-CN': { question: '现在移除吗？[y/N]', start: '已从这些 AI 移除：Codex、Cursor。', history: '历史记录', sentence: '直接运行的 node 命令已无法使用；请改用 npx @wenyuchiou/agent-board。' },
+    }
+    for (const [lang, { question, start, history, sentence }] of Object.entries(closings)) {
+      await removeHome(`setup-remove-2378-${lang}-`, async ({ home }) => {
+        for (const name of [...asides, manual]) writeFileSync(join(home, '.agent-board', name), 'previous lock contents\n')
+        const result = await answered(installer, ['--home', home, '--lang', lang, '--remove'], { cwd: home, env: { ...makeEnv(home), ...TTY }, input: 'y\n' })
+        assert.equal(result.status, 0, result.stderr + result.stdout)
+        const [, after] = splitAt(result, question)
+        assert.equal(after.length, 2, `${lang}: exactly two non-empty lines after the question\n${result.stdout}`)
+        const [removal, direct] = after
+        assert.ok(removal.startsWith(start), `${lang}: removal line starts with the removed agents\n${removal}`)
+        assert.ok(removal.includes('progress.md'), `${lang}: ${removal}`)
+        assert.ok(removal.includes(history), `${lang}: the history stays\n${removal}`)
+        for (const name of asides) assert.ok(removal.includes(name), `${lang}: ${name}\n${removal}`)
+        assert.ok(!result.stdout.includes('doctor-manual'), `${lang}: a hand-named .aside is not named`)
+        assert.equal(direct, sentence, `${lang}: the second line is the direct-command sentence`)
+        assert.ok(!existsSync(join(home, '.agent-board', 'agent-board.mjs')), `${lang}: the board script is gone`)
+        for (const name of [...asides, manual]) assert.ok(existsSync(join(home, '.agent-board', name)), `${lang}: ${name} stays`)
+      })
+    }
+  })
 
   test('a remove in a terminal names the doctor lock files of the board it removes, not those CLAUDE_PROGRESS_FILE names (#2311)', () => removeHome('setup-remove-2311-aside-other-', async ({ home }) => {
     const own = 'progress.md.agent-board-lock.doctor-20261201T120000000Z.aside'
