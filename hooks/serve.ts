@@ -1494,12 +1494,12 @@ ${sheetCss}
 .route-pill.route-paste{border-color:var(--line-strong);color:var(--muted)}
 .route-pill.route-more{border-color:var(--line);color:var(--muted)}
 .c-line2{display:flex;align-items:center;gap:var(--s2);min-width:0;font-size:var(--text-xs);line-height:1.4;color:var(--muted)}
-.c-line2 .c-meta{flex:1 1 auto;min-width:min(56%,12rem);flex-wrap:nowrap;gap:var(--s2);white-space:nowrap}
+.c-line2 .c-meta{flex:1 1 auto;min-width:min(56%,12rem);gap:0 var(--s2);white-space:nowrap}
 .c-line2 .c-meta>span:not(.surf-pill,.ag){min-width:0;overflow:hidden;text-overflow:ellipsis}
 .c-line2 .c-meta>.route-pill,.c-line2 .c-meta>span:not(.surf-pill,.ag,.c-project,.route-pill){flex:none;overflow:visible}
 .card:not(.open) .c-line2:has(.route-pill){flex-wrap:wrap}
 .card:not(.open) .c-line2:has(.route-pill) .c-meta{min-width:min(100%,12rem)}
-.c-line2 .c-meta>span.c-project{min-width:min(8em,54%)}
+.c-line2 .c-meta>span.c-project{flex:1 1 min(8em,54%);min-width:min(8em,54%);max-width:max-content}
 .card.open .c-project{white-space:normal}
 .c-line2 .answers{margin-left:auto;flex:none;padding-top:0;gap:var(--s1)}
 .c-line2 .answers button{min-height:28px;padding:0 var(--s2);font-size:var(--text-xs)}

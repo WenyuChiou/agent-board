@@ -156,7 +156,7 @@ test('folded Needs you rows show whole answer buttons at 1280 and 375 px in all 
   assert.deepEqual(clipped, [], 'answer text fits its button and each button fits its row')
 })
 
-test('a Needs you row with answer buttons shows its Paste needed pill and its age whole at 375, 1280 and 1600 px (#2452)', { timeout: 90_000 }, async () => {
+test('a Needs you row with answer buttons shows its Paste needed pill and its age whole, inside the card, from 320 to 1600 px (#2452)', { timeout: 90_000 }, async () => {
   const source = ['## Synthetic rainfall forecast and validation', [
     '<!-- auto session=abcd1234 agent=codex state=waiting updated=2026-10-30T11:54:00Z -->',
     '### Review the forecast',
@@ -179,7 +179,7 @@ test('a Needs you row with answer buttons shows its Paste needed pill and its ag
           else if (path === '/') await route.fulfill({ contentType: 'text/html', body: servePage(s, 'synthetic') })
           else await route.fulfill({ status: 404, body: '' })
         })
-        for (const width of [375, 1280, 1600]) {
+        for (const width of [320, 375, 560, 800, 1280, 1600]) {
           await page.setViewportSize({ width, height: 800 })
           await page.goto('https://agent-board.example.test/?t=synthetic')
           const row = page.locator('#needs article.card:not(.open)').first()
@@ -187,11 +187,11 @@ test('a Needs you row with answer buttons shows its Paste needed pill and its ag
           await page.evaluate(() => document.fonts.ready)
           const measured = await row.evaluate(card => [...card.querySelectorAll('.c-line2 .c-meta > .route-pill, .c-line2 .c-meta > span:not(.surf-pill, .ag, .c-project, .route-pill)')]
             .filter(node => node.textContent.trim() !== '')
-            .map(node => ({ text: node.textContent.trim(), isPill: node.classList.contains('route-pill'), scrollWidth: node.scrollWidth, clientWidth: node.clientWidth })))
+            .map(node => ({ text: node.textContent.trim(), isPill: node.classList.contains('route-pill'), scrollWidth: node.scrollWidth, clientWidth: node.clientWidth, past: Math.round(node.getBoundingClientRect().right - card.getBoundingClientRect().right) })))
           seen.push({ lang, width, measured })
           if (!measured.some(one => one.isPill)) clipped.push({ lang, width, missing: 'pill' })
           if (measured.length < 2) clipped.push({ lang, width, missing: 'age' })
-          for (const one of measured) if (one.clientWidth === 0 || one.scrollWidth > one.clientWidth) clipped.push({ lang, width, ...one })
+          for (const one of measured) if (one.clientWidth === 0 || one.scrollWidth > one.clientWidth || one.past > 0) clipped.push({ lang, width, ...one })
         }
       } finally { await page.close() }
     }
