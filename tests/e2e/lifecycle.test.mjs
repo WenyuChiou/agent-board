@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { cpSync, existsSync, readFileSync, rmdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
-import { createServer } from 'node:http'
 import { dirname, join } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -16,8 +15,8 @@ import { hidePage } from '../kit/hidden-page.mjs'
 import { home0251, isBoardOf } from '../kit/home-0251.mjs'
 import { standIn } from '../kit/open-count.mjs'
 import { isReleaseScript, itemFault, itemRoute, workerText } from '../kit/lifecycle-checks.mjs'
-import { boardScriptAt, BrowserStartError, coldOpenMs, readInBrowser, warmBrowser } from '../kit/page-measure.mjs'
-import { COLD_DRAW_CI_MS, SERVE_FIRST_BYTES, SERVE_LIST_MS } from './lib/budget.mjs'
+import { boardScriptAt, BrowserStartError, openWithoutBrowserStall, readBarePage, readInBrowser, warmBrowser } from '../kit/page-measure.mjs'
+import { BROWSER_USUAL_CI_MS, COLD_DRAW_CI_MS, SERVE_FIRST_BYTES, SERVE_LIST_MS } from './lib/budget.mjs'
 import { seenWithin } from './lib/expect.mjs'
 import { NATIVE_RECEIVERS } from './lib/hub.mjs'
 import { spawnIsolated } from './lib/spawn.mjs'
@@ -206,14 +205,24 @@ const steps = [
     const launchMs = Number(BigInt(records.find(one => one.kind === 'launch').at) - began) / 1e6
     // The limit covers a cold browser start too (slow on Linux runners). The browser reports the time from `began`,
     // before the board's launch, to its own start, so the total below runs from before the launch through the first drawn frame.
-    const page = await readInBrowser(state.server.url, { limitMs: 30_000, pollMs: 40, since: began })
+    // On a shared runner a second browser draws a page with no board at the same moment. A runner's browser can take ten
+    // seconds and more for any page (run 48915829735: 15.2 s for a page with one line, then 18.7 s for the board's first
+    // draw, while the board's own answers kept their pace): what the bare page lost over its usual time is the browser's,
+    // and only that is taken off. A slow board beside a usual bare page keeps all its time and fails (#1827).
+    const reading = readInBrowser(state.server.url, { limitMs: 30_000, pollMs: 40, since: began })
+    const [read, beside] = await Promise.allSettled([reading, process.env.CI ? readBarePage({ limitMs: 30_000, pollMs: 40 }) : null])
+    if (beside.status === 'rejected') t.diagnostic('the page with no board could not be read: ' + beside.reason.name)
+    if (read.status === 'rejected') throw read.reason
+    const page = read.value
+    const bare = beside.value
     const failures = []
-    const coldMs = coldOpenMs(page)
+    const { totalMs, stallMs, judgedMs } = openWithoutBrowserStall(page, bare, BROWSER_USUAL_CI_MS)
     // The parts are printed too, so a stall shows whether it was in the launch, the browser start or the first draw.
-    t.diagnostic(`cold draw ms: ${Math.round(coldMs)} (launch ${Math.round(launchMs)}, browser start ${Math.round(page.startMs)}, first draw ${Math.round(page.firstDrawnMs)})`)
+    t.diagnostic(`cold draw ms: ${Math.round(totalMs)} (launch ${Math.round(launchMs)}, browser start ${Math.round(page.startMs)}, first draw ${Math.round(page.firstDrawnMs)}: ${page.times})`)
+    if (bare) t.diagnostic(`a page with no board beside it ms: browser start ${Math.round(bare.startMs)}, first draw ${Math.round(bare.firstDrawnMs)}: ${bare.times}; browser stall ${Math.round(stallMs)}, cold draw without it ${Math.round(judgedMs)}`)
     // G3 (#2190) is 4,000 ms on the owner's computer. A shared CI runner gets COLD_DRAW_CI_MS (budget.ts): this total holds
     // the launch and a real browser's start and first draw, more than the page-open time the start-up journey takes.
-    requireCap(failures, 'cold draw ms', coldMs, process.env.CI ? COLD_DRAW_CI_MS : 4000)
+    requireCap(failures, 'cold draw ms', judgedMs, process.env.CI ? COLD_DRAW_CI_MS : 4000)
     if (!page.defaultView.some(view => view.startsWith(ZH_TW.pgNeeds))) failures.push('the active first view is not 需要你')
     assert.ok(!failures.length, failures.join(', '))
   }),
@@ -494,25 +503,17 @@ test('the setup guide and README show the same setup, open and update on their f
 // Windows (#2443): the first world of a run was the slow one in every journeys job log read (ten runs, ids in the pull
 // request): browser start 0.9-2.4 s and first draw 2.4-15.4 s, against 0.3-0.7 s and 1.8-2.9 s in the three worlds after
 // it, whose whole cold draw was 3.2-4.8 s. The warm-up above (a headless start on about:blank) never drew a page and
-// was judged slower on Windows. This one starts the measuring browser as a timed read does and draws a one-element board
-// page from a local server, so the browser's first start and first drawn frame are paid here, untimed and reported. The
+// was judged slower on Windows. This one starts the measuring browser as a timed read does and draws a page with
+// no board (readBarePage), so the browser's first start and first drawn frame are paid here, untimed and reported. The
 // board's own launch and page stay cold in every timed world, and the 4,000 ms limit off CI is unchanged.
 const warmPageDraw = async () => {
-  const page = createServer((_, answer) => {
-    answer.setHeader('content-type', 'text/html')
-    answer.end('<!doctype html><title>warm-up</title><div id="shell"><div id="board"><p>warm-up</p></div></div>')
-  })
   const began = performance.now()
   try {
-    await new Promise((done, failed) => { page.once('error', failed); page.listen(0, '127.0.0.1', done) })
-    await readInBrowser('http://127.0.0.1:' + page.address().port + '/', { limitMs: 60_000, pollMs: 40 })
-    return Math.round(performance.now() - began) + ' ms'
+    const page = await readBarePage({ limitMs: 60_000, pollMs: 40 })
+    return Math.round(performance.now() - began) + ' ms (browser start ' + Math.round(page.startMs) + ', first draw ' + Math.round(page.firstDrawnMs) + ': ' + page.times + ')'
   } catch (error) {
     // Best effort: a browser that cannot start here fails the timed read below with its own message.
     return 'failed after ' + Math.round(performance.now() - began) + ' ms (' + error.name + ')'
-  } finally {
-    page.closeAllConnections()
-    await new Promise(done => page.close(done))
   }
 }
 before(async t => {

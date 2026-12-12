@@ -4,6 +4,7 @@
 //   node tests/kit/page-measure.mjs --preset huge [--ref <commit>] [--look]
 // With --look it prints one line for each of LOOK_WIDTHS instead: radii=N sizes=N overflow_px=N (#2144).
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { createServer } from 'node:http'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -215,6 +216,46 @@ export const warmBrowser = async ({ executable = browserPath(), limitMs = 60_000
 // start, and from its start through the first drawn frame.
 export const coldOpenMs = ({ beforeLaunchMs = 0, startMs, firstDrawnMs }) => beforeLaunchMs + startMs + firstDrawnMs
 
+// The page's own clock, in ms from the navigation: when its address was asked for and answered, and the same for the
+// board's data. A slow board shows in the answers; a slow browser shows in the gaps around them.
+const READ_TIMES = `(() => {
+  const page = performance.getEntriesByType('navigation')[0]
+  const data = performance.getEntriesByType('resource').find(one => new URL(one.name).pathname === '/api/board')
+  return { origin: performance.timeOrigin, asked: page?.requestStart, answered: page?.responseEnd, dataAsked: data?.requestStart, dataAnswered: data?.responseEnd }
+})()`
+export const pageTimes = (times, navigatedAt) => {
+  const at = value => Number.isFinite(value) ? Math.round(times.origin + value - navigatedAt) : '?'
+  return 'page asked at ' + at(times?.asked) + ', answered ' + at(times?.answered) + ', data asked ' + at(times?.dataAsked) + ', answered ' + at(times?.dataAnswered)
+}
+
+// A page with no board on it: what any page here needs of the browser (a style, both scripts of text, a script, one
+// request for data), so its time is the browser's and the computer's alone.
+const BARE_PAGE = '<!doctype html><meta charset="utf-8"><title>no board</title><style>body{font:16px system-ui,sans-serif}</style><div id="shell"><div id="board"></div></div>'
+  + '<script>fetch("/api/board").then(answer => answer.text()).then(text => { const line = document.createElement("p"); line.textContent = text; document.getElementById("board").append(line) })</script>'
+export const readBarePage = async (options = {}) => {
+  const page = createServer((request, answer) => {
+    const isData = request.url === '/api/board'
+    answer.setHeader('content-type', isData ? 'text/plain; charset=utf-8' : 'text/html; charset=utf-8')
+    answer.end(isData ? 'No board here 這裡沒有看板' : BARE_PAGE)
+  })
+  try {
+    await new Promise((done, failed) => { page.once('error', failed); page.listen(0, '127.0.0.1', done) })
+    return await readInBrowser('http://127.0.0.1:' + page.address().port + '/', options)
+  } finally {
+    page.closeAllConnections()
+    await new Promise(done => page.close(done))
+  }
+}
+
+// What the cold open took, without the time this computer's browser lost at that moment for any page. `bare` is the read
+// of a page with no board, made beside the board's: what it took over `usualMs` is the browser's. It never takes off more
+// than the board's own read spent in the browser, and a board that is slow beside a usual bare page keeps all its time.
+export const openWithoutBrowserStall = (page, bare, usualMs) => {
+  const totalMs = coldOpenMs(page)
+  const stallMs = bare ? Math.max(0, bare.startMs + bare.firstDrawnMs - usualMs) : 0
+  return { totalMs, stallMs, judgedMs: totalMs - Math.min(stallMs, page.startMs + page.firstDrawnMs) }
+}
+
 // Opens `url` in a headless Chromium with a profile of its own, waits until the drawn page stops changing, reads it and
 // closes the browser. With a `width`, the page is that many CSS px wide and its look is read too.
 // With `since` (a process.hrtime.bigint() from before the launch) the read also gives `beforeLaunchMs`; `startMs` is the
@@ -250,6 +291,7 @@ export const readInBrowser = async (url, { executable = browserPath(), limitMs =
     isConnected = true
     if (width) await send('Emulation.setDeviceMetricsOverride', { width, height: 800, deviceScaleFactor: 1, mobile: false })
     const navigated = performance.now()
+    const navigatedAt = performance.timeOrigin + navigated
     // From `since` to the browser's spawn, and from its spawn to the navigation: the first draw is timed from the navigation.
     const startMs = Number(process.hrtime.bigint() - spawnedAt) / 1e6
     const beforeLaunchMs = since === undefined ? 0 : Number(spawnedAt - since) / 1e6
@@ -260,8 +302,9 @@ export const readInBrowser = async (url, { executable = browserPath(), limitMs =
       const value = (await send('Runtime.evaluate', { expression: READ_PAGE, returnByValue: true })).result?.result?.value
       return value ? settle(value, Math.round(performance.now() - navigated)) : undefined
     }), startMs, beforeLaunchMs }
-    if (!width) return read
     const evaluate = async expression => (await send('Runtime.evaluate', { expression, returnByValue: true })).result?.result?.value
+    read.times = pageTimes(await evaluate(READ_TIMES), navigatedAt)
+    if (!width) return read
     const look = await evaluate(READ_LOOK)
     if (!look) throw new Error('The headless browser gave no look of the page')
     const seen = {}

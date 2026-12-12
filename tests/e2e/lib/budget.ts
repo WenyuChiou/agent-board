@@ -70,6 +70,9 @@ export const PAGE_OPEN_MS = 5000
 // and the others 3.2 to 4.8 s, so the limit stays at 8,000 ms and the one-time cost moved out of the timed draw.
 // The owner's computer keeps G3's 4,000 ms (#2190).
 export const COLD_DRAW_CI_MS = 8000
+// What a shared runner's browser usually takes to start and draw a page with no board. What it takes over this, at the
+// moment of a cold open, is the browser's own stall and not the board's (openWithoutBrowserStall in tests/kit/page-measure.mjs).
+export const BROWSER_USUAL_CI_MS = 2000
 export const STARTUP_RUNS = 5
 // #2140: what the owner's computer showed on 2026-12-02 with a 1.46 MB progress file. tests/kit.test.mjs holds the
 // synthetic huge preset, read by the board of the commit below, within this share of each size. The 1.6 to 3.1 s per
