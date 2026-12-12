@@ -489,6 +489,8 @@ const withHub = async fn => {
     }
     const send = (conn, id) => messaging.act('send', { id, target: conn.id, turn: 'session', text: 'Synthetic answer for a closed window' }, Date.now())
     const messageOf = id => snapshot().messages.find(one => one.id === id)
+    // The connection the board has now. Its receiver may let go of it and register another while a test waits (a listing older
+    // than two ticks, #2297), so a send after any wait looks it up again and goes out before anything else can run.
     const connectionOn = surface => waitFor(() => snapshot().connections.find(one => one.session === THREAD && one.surface === surface), 10_000, `${surface} connection`)
     await fn({ dir, snapshot, daemon: (name, config) => mockDaemon(dir, name, config), startDaemon, startResume, send, messageOf, connectionOn, receivers: () => ({ daemon: daemonReceiver, resume: resumeReceiver }) })
   } finally {
@@ -522,7 +524,7 @@ const twoAnswers = async (f, { between = async () => undefined, ...daemon } = {}
   assert.throws(() => f.send(conn, 'AB-CLI-CLOSED-2'), /PAIR_BUSY/)
   await waitFor(() => f.messageOf('AB-CLI-CLOSED-1')?.status === 'acknowledged', 15_000, 'the first answer acknowledged')
   await between(resume, conn)
-  f.send(conn, 'AB-CLI-CLOSED-2')
+  f.send(await f.connectionOn(CLI), 'AB-CLI-CLOSED-2')
   await waitFor(() => f.messageOf('AB-CLI-CLOSED-2')?.status === 'acknowledged', 15_000, 'the second answer acknowledged')
   // One run per answer, one at a time, and nothing again on later ticks; the daemon started no turn.
   await new Promise(done => setTimeout(done, 600))
