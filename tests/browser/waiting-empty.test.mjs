@@ -156,6 +156,50 @@ test('folded Needs you rows show whole answer buttons at 1280 and 375 px in all 
   assert.deepEqual(clipped, [], 'answer text fits its button and each button fits its row')
 })
 
+test('a Needs you row with answer buttons shows its Paste needed pill and its age whole at 375, 1280 and 1600 px (#2452)', { timeout: 90_000 }, async () => {
+  const source = ['## Synthetic rainfall forecast and validation', [
+    '<!-- auto session=abcd1234 agent=codex state=waiting updated=2026-10-30T11:54:00Z -->',
+    '### Review the forecast',
+    '- [?] Apply the synthetic forecast change?',
+    '<!-- options=["Yes, go ahead","No, hold off"] -->',
+    '<!-- /auto session=abcd1234 -->',
+  ].join('\n'), ''].join('\n')
+  const clipped = []
+  const seen = []
+  const browser = await chromium.launch({ headless: true })
+  try {
+    for (const lang of ['en', 'zh-TW', 'zh-CN']) {
+      const s = STRINGS[lang]
+      const model = modelOf(source, s)
+      const page = await browser.newPage({ reducedMotion: 'reduce' })
+      try {
+        await page.route('**/*', async route => {
+          const path = new URL(route.request().url()).pathname
+          if (path === '/api/board') await route.fulfill({ json: { model } })
+          else if (path === '/') await route.fulfill({ contentType: 'text/html', body: servePage(s, 'synthetic') })
+          else await route.fulfill({ status: 404, body: '' })
+        })
+        for (const width of [375, 1280, 1600]) {
+          await page.setViewportSize({ width, height: 800 })
+          await page.goto('https://agent-board.example.test/?t=synthetic')
+          const row = page.locator('#needs article.card:not(.open)').first()
+          await row.locator('.c-line2 .answers button:visible').first().waitFor()
+          await page.evaluate(() => document.fonts.ready)
+          const measured = await row.evaluate(card => [...card.querySelectorAll('.c-line2 .c-meta > .route-pill, .c-line2 .c-meta > span:not(.surf-pill, .ag, .c-project, .route-pill)')]
+            .filter(node => node.textContent.trim() !== '')
+            .map(node => ({ text: node.textContent.trim(), isPill: node.classList.contains('route-pill'), scrollWidth: node.scrollWidth, clientWidth: node.clientWidth })))
+          seen.push({ lang, width, measured })
+          if (!measured.some(one => one.isPill)) clipped.push({ lang, width, missing: 'pill' })
+          if (measured.length < 2) clipped.push({ lang, width, missing: 'age' })
+          for (const one of measured) if (one.clientWidth === 0 || one.scrollWidth > one.clientWidth) clipped.push({ lang, width, ...one })
+        }
+      } finally { await page.close() }
+    }
+  } finally { await browser.close() }
+  if (process.env.AB_SHOW) console.log(JSON.stringify(seen))
+  assert.deepEqual(clipped, [], 'the pill and the age text fit their boxes')
+})
+
 const historyQuestion = '24 hours or 7 days of history?'
 const historyChoices = ['24 hours', '7 days']
 const waitingProjects = [
@@ -261,4 +305,42 @@ test('opened Needs you cards show every choice and send the same answer as the r
     }
     assert.deepEqual(missing, [], 'the opened card has one button per choice')
   })
+})
+
+test('each agent row in the sidebar carries the agent name as a tooltip and accessible name at 1280 px in all three languages (#2454)', { timeout: 60_000 }, async () => {
+  const agents = [['codex', 'Codex'], ['antigravity', 'Antigravity'], ['opencode', 'OpenCode'], ['claude', 'Claude Code'], ['cursor', 'Cursor']]
+  const source = ['## Synthetic rainfall forecast and validation', ...agents.map(([agent], index) => [
+    `<!-- auto session=abcd123${index} agent=${agent} state=working updated=2026-10-30T11:59:00Z -->`,
+    `### Synthetic task ${index}`,
+    '- [~] Run the synthetic check',
+    `<!-- /auto session=abcd123${index} -->`,
+  ].join('\n')), ''].join('\n')
+  const missing = []
+  const browser = await chromium.launch({ headless: true })
+  try {
+    for (const lang of ['en', 'zh-TW', 'zh-CN']) {
+      const s = STRINGS[lang]
+      const model = modelOf(source, s)
+      const page = await browser.newPage({ reducedMotion: 'reduce' })
+      try {
+        await page.route('**/*', async route => {
+          const path = new URL(route.request().url()).pathname
+          if (path === '/api/board') await route.fulfill({ json: { model } })
+          else if (path === '/') await route.fulfill({ contentType: 'text/html', body: servePage(s, 'synthetic') })
+          else await route.fulfill({ status: 404, body: '' })
+        })
+        await page.setViewportSize({ width: 1280, height: 800 })
+        await page.goto('https://agent-board.example.test/?t=synthetic')
+        await page.locator('#side-agents .s-agent').first().waitFor()
+        const rows = await page.locator('#side-agents .s-agent').evaluateAll(nodes => nodes.map(node => ({
+          id: node.getAttribute('data-agent'), title: node.getAttribute('title') ?? '', label: node.getAttribute('aria-label') ?? '', text: node.textContent ?? '',
+        })))
+        for (const [id, name] of agents) {
+          const row = rows.find(one => one.id === id)
+          if (!row || !row.title.startsWith(name) || !row.label.startsWith(name) || !row.text.includes(name)) missing.push({ lang, id, name, row })
+        }
+      } finally { await page.close() }
+    }
+  } finally { await browser.close() }
+  assert.deepEqual(missing, [], 'every agent row names its agent in its tooltip and its accessible name')
 })
