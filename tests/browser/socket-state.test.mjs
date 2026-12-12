@@ -37,6 +37,11 @@ test('the netstat summary counts loopback sockets by state and owner (#1810)', (
   assert.equal(parseDynamicPorts('nothing here'), null)
 })
 
+test('the dynamic port range is read whatever language Windows prints it in (#2448)', () => {
+  assert.deepEqual(parseDynamicPorts('\r\n通訊協定 tcp 動態連接埠範圍\r\n---------------------------------\r\n啟始連接埠         : 49152\r\n連接埠數目        : 16384\r\n\r\n'), { start: 49152, count: 16384 })
+  assert.equal(parseDynamicPorts('啟始連接埠         : 49152\r\n'), null)
+})
+
 test('socket state is recorded only for a socket-limit failure on Windows (#1810)', () => {
   const evidence = mkdtempSync(join(tmpdir(), 'agent-board-socket-state-'))
   try {
