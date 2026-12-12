@@ -3485,10 +3485,12 @@ const handOffPage = async (from: MovedFrom, to: string): Promise<boolean> => {
   const drop = (code: string): Promise<boolean> => post(to, '/api/open', { dropHandoff: code }, 1500).then(isRedeemed).catch(() => false)
   const { url, endsAt } = await post(to, '/api/open', { handoff: true }, 1500).then(async answer => (await answer.json()) as { url?: unknown; endsAt?: unknown }).catch((): { url?: unknown; endsAt?: unknown } => ({}))
   // No link, or the answer with it was lost: whatever link the new board made goes, so a window opens now.
-  if (typeof url !== 'string' || !MOVED_LINK.test(url)) {
+  if (typeof url !== 'string' || !MOVED_LINK.test(url) || typeof endsAt !== 'number') {
     await drop('')
     return false
   }
+  const endsHere = performance.now() + endsAt - Date.now()
+  const leftOf = (): number => Math.ceil(endsHere - performance.now())
   const code = new URL(url).pathname.slice('/open/'.length)
   const published = await post(from.url, '/api/moved-to', { sealed: sealLink(from.linkKey, url), endsAt }, 1500).catch(() => null)
   await published?.arrayBuffer().catch(() => undefined)
@@ -3498,12 +3500,14 @@ const handOffPage = async (from: MovedFrom, to: string): Promise<boolean> => {
     await drop(code)
     return false
   }
-  const isLoaded = (ms: number): Promise<boolean> => post(to, '/api/open', { waitHandoff: code }, ms).then(isRedeemed)
-  // Asked once more when the answer is lost: the tab may have loaded the link, and a window would be a second one. An
-  // answer cut off early leaves the second ask the rest of the link's time.
-  const askedAt = performance.now()
-  if (await isLoaded(7000).catch(() => isLoaded(Math.max(1500, 7000 - Math.round(performance.now() - askedAt)))).catch(() => false)) return true
-  // Neither answer came, or no tab loaded it: the new board settles it, and either the tab is the window or the link is gone.
+  // The new board answers once a tab has loaded the link or the link has ended. Asked again when an answer is lost, for as
+  // long as the link lasts: until then the old board may still give it to a tab, and a window would be a second one.
+  for (let left = leftOf(); left > 0; left = leftOf()) {
+    const isLoaded = await post(to, '/api/open', { waitHandoff: code }, left + 2000).then(isRedeemed).catch(() => null)
+    if (isLoaded !== null) return isLoaded
+    await new Promise(done => setTimeout(done, 250))
+  }
+  // No answer came: the new board settles it, and either the tab is the window or the link is gone.
   return drop(code)
 }
 

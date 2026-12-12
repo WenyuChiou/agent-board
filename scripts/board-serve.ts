@@ -20,6 +20,7 @@ import type { Strings } from '../hooks/i18n'
 import { agentLabel } from '../hooks/strings'
 import type { ReceiverRoutes } from '../hooks/messaging'
 import { SURFACE_IDS, address, agentOf, isRecordedRoute } from '../hooks/messaging'
+import { isFailedReceipt } from '../hooks/receipt-view'
 import type { SendDecision } from '../hooks/messaging'
 import { RECEIVER_ROUTES } from '../hooks/receiver-routes'
 import { cardSendKey, cutNotes, doneSettle, handledOnly, isSame, itemOf, lanAddress, listModel, localHosts, MOVED_LINK, pageListModel, pagePolicy, replyText, requestProblem, routeText, sendKey, sendPlan, serveAction, serveModel, servePage, sessionState, shelfOf, worktreeRepoName } from '../hooks/serve'
@@ -1670,7 +1671,10 @@ export const startServer = (o: ServeOptions): void => {
         const sendMessage = (input: Record<string, unknown>, agent: string) => {
           try {
             const receipt = messaging.act('send', input, Date.now())
-            return json(res, 200, { note: statusNote(receipt), receipt })
+            // The page reads a failure by one rule, here and in the board's receipts (#2146).
+            const isSurfaceLost = state?.messages.find(one => one.id === input.id)?.isSurfaceLost === true
+            const isFailed = 'status' in receipt && isFailedReceipt({ ...receipt, isSurfaceLost })
+            return json(res, 200, { note: statusNote(receipt), receipt: isFailed ? { ...receipt, isFailed } : receipt })
           } catch (error) {
             // A second answer to a question whose first is still open says another answer went first, with that one's
             // status line (#1843, B3.2, B4).
