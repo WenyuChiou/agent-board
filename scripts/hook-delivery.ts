@@ -687,12 +687,17 @@ const hasWaitingQuestion = (progress: string, session: string, readLocal: (file:
 // `isLong` (`StopHold`, #2045): the owner's rule that an answer must reach a stopped session, however late it comes. The hold
 // then waits until its hook's time (hours) runs out, while the board runs, visible page or not, so an answer given long after
 // the turn ended still goes in. It ends as the short hold does, and also at once when the person types anything into agy or
-// quits it (agy's log), so the person is never left waiting on it.
+// quits it (agy's log), so the person is never left waiting on it. A headless run (`agy -p`, #2322) has no window to type into
+// and a script may wait on it, so it gets the 30 s hold instead: agy's command line, read as the long hold starts, says so.
 export const deliverAntigravityStopWait = async (
   delivery: Omit<TurnDelivery, 'mode' | 'agent' | 'event' | 'report' | 'folder' | 'base' | 'hereNames'>,
-  isLong = false,
+  isLongAsked = false,
 ): Promise<boolean> => {
-  const { session, raw, progress, home, root, hookDeadline, s, workerAccepts, hash, readLocal, atomic, checkDeadline } = delivery
+  // Turned off before the hold starts when the run turns out headless; read at each use, below.
+  let isLong = isLongAsked
+  const { session, raw, progress, home, root, hookStarted, s, workerAccepts, hash, readLocal, atomic, checkDeadline } = delivery
+  // Brought forward to StopWait's own end when a headless run gets the 30 s hold (#2322); read at each use, below.
+  let { hookDeadline } = delivery
   if (antigravitySurface(raw.transcriptPath, raw.artifactDirectoryPath) !== SURFACE_IDS.antigravityTui) return false
   const termination = raw.terminationReason
   if (termination !== undefined && termination !== '' && termination !== 'NO_TOOL_CALL') return false
@@ -813,8 +818,21 @@ export const deliverAntigravityStopWait = async (
     if (antigravityLogHasQueuedInput(raw.transcriptPath, home, session) !== false) return false
     // agy's processes, read only here: a turn that does not end on a question never waits for them (seconds on Windows), and
     // when they cannot be read the hold does not start. A key pressed while they were read ends it too (isTurnGone).
-    agyPids = agyProcesses()
-    if (agyPids === null || isTurnGone()) return false
+    // StopWait's own end, counted from the hook's start as the hook worker counts it (its timeout less a second): the reads
+    // end by it, and a headless run's hold ends by it (below).
+    const shortEnd = (hookStarted ?? Date.now()) + hookTimeout('antigravity', 'StopWait') - 1000
+    const run = agyProcesses(shortEnd)
+    if (run === null) return false
+    agyPids = run.pids
+    if (isTurnGone()) return false
+    // A headless run (#2322) is held as StopWait holds: up to its cap, and only while a page was seen. What the long hold
+    // read to start stays as it is: the settled mark is a mark the 30 s hold compares as well, and agy's log watch, which also
+    // ends the hold when agy reads typed text or quits, reads only what agy logs from now on.
+    // Its end is StopWait's, so the reads before the hold do not lengthen it.
+    if (run.isPrint) {
+      isLong = false
+      hookDeadline = Math.min(hookDeadline, shortEnd)
+    }
   }
   // The hold tells the board it is looking (#2045) only once a page was seen, so a hold that is about to end never makes the board read `now`.
   const holdId = mailboxId('antigravity', session)
@@ -914,19 +932,79 @@ const isAlive = (pid: number): boolean => {
   try { process.kill(pid, 0); return true } catch (error) { return (error as NodeJS.ErrnoException).code === 'EPERM' }
 }
 
+// A command line's words as a Windows program reads its own (CommandLineToArgvW, Windows' CommandLine and a test's table; Linux
+// gives the words themselves): white space splits them outside double quotes; 2n backslashes before a quote are n and the
+// quote opens or closes, 2n+1 are n and a quote that is text; `""` inside quotes is a quote that is text; other backslashes
+// are text.
+export const commandWords = (line: string): string[] => {
+  const words: string[] = []
+  let word: string | null = null
+  let isQuoted = false
+  for (let at = 0; at < line.length; at += 1) {
+    const char = line[at] as string
+    if (char === '\\') {
+      let count = 0
+      while (line[at + count] === '\\') count += 1
+      if (line[at + count] !== '"') { word = (word ?? '') + '\\'.repeat(count); at += count - 1; continue }
+      word = (word ?? '') + '\\'.repeat(Math.floor(count / 2))
+      at += count
+      if (count % 2 === 1) word += '"'
+      else isQuoted = !isQuoted
+      continue
+    }
+    if (char === '"') {
+      if (isQuoted && line[at + 1] === '"') { word = (word ?? '') + '"'; at += 1; continue }
+      isQuoted = !isQuoted
+      word ??= ''
+      continue
+    }
+    if (!isQuoted && /\s/.test(char)) { if (word !== null) words.push(word); word = null; continue }
+    word = (word ?? '') + char
+  }
+  if (word !== null) words.push(word)
+  return words
+}
+
+// Whether a command line is a headless agy run (#2322): agy itself (`agy`, `agy.exe`, any folder) with its print flag (`-p`,
+// `--print`, `--prompt`, alone or with `=`) before any `--`. Such a run has no window to type into, and a script may wait on it.
+// A line whose words lost their bounds (`spaced`: ps's line, macOS) may hold a prompt's or a folder's words as flags, so there
+// it reads as a print run only when a print flag comes before any `--` and no `-i` / `--prompt-interactive` does: agy takes its
+// prompt only as a flag's value, so any other word is a flag or a value, documented or not (`--effort low -p hi` is a print run),
+// while a line that holds both (`--add-dir "/tmp/a -p b" -i hi`, or a print prompt that names `-i`) keeps the long hold, as on main.
+export const isAgyPrintRun = (command: string | readonly string[] | { spaced: string } | null | undefined): boolean => {
+  const isSpaced = typeof command === 'object' && command !== null && 'spaced' in command
+  const words = isSpaced ? command.spaced.trim().split(/\s+/) : typeof command === 'string' ? commandWords(command) : command ?? []
+  const program = (words[0] ?? '').split(/[\\/]/).pop()?.toLowerCase()
+  if (program !== 'agy' && program !== 'agy.exe') return false
+  let isPrint = false
+  for (let at = 1; at < words.length; at += 1) {
+    const word = words[at] as string
+    if (word === '--') break
+    if (/^(?:-p|--print|--prompt)(?:=|$)/.test(word)) {
+      if (!isSpaced) return true
+      isPrint = true
+    }
+    if (isSpaced && /^(?:-i|--prompt-interactive)(?:=|$)/.test(word)) return false
+  }
+  return isPrint
+}
+
 // agy's processes for its long hold (#2045): the one the hook worker names (AGENT_BOARD_HOOK_PARENT) and that one's parent
 // (shellRow). Returned as soon as either has ended, so the hold reads agy as gone; else only when the parent started no later
-// (not a reused pid). null when the worker names none, or a row or start cannot be read.
-const agyProcesses = (): number[] | null => {
+// (not a reused pid). null when the worker names none, or a row or start cannot be read. `isPrint` (#2322): either process is
+// a headless agy run (isAgyPrintRun); a command line that cannot be read says no, as before. Every read ends by `readBy`
+// (shellRow), so a slow read cannot carry a headless run past StopWait's own end before it is known to be one.
+const agyProcesses = (readBy: number): { pids: number[]; isPrint: boolean } | null => {
   const parent = Number(process.env.AGENT_BOARD_HOOK_PARENT)
   if (!Number.isSafeInteger(parent) || parent <= 1) return null
   // A process the worker names that has already ended is agy gone, even when its row is gone too.
-  if (!isAlive(parent)) return [parent]
-  const row = shellRow(parent)
+  if (!isAlive(parent)) return { pids: [parent], isPrint: false }
+  const row = shellRow(parent, true, readBy)
   if (row === null || !(row.ppid > 1)) return null
   const pids = [parent, row.ppid]
-  if (!pids.every(isAlive)) return pids
-  return row.started === null || row.parentStarted === null || row.parentStarted > row.started ? null : pids
+  if (!pids.every(isAlive)) return { pids, isPrint: false }
+  if (row.started === null || row.parentStarted === null || row.parentStarted > row.started) return null
+  return { pids, isPrint: isAgyPrintRun(row.command) || isAgyPrintRun(row.parentCommand) }
 }
 
 // Grok runs each hook through a shell (powershell.exe on Windows, live #1404) and the board's hook worker starts this script, so
@@ -956,16 +1034,39 @@ const grokWindows = (session: string, home: string, readLocal: (file: string) =>
   } catch { return null }
 }
 
+// The Windows CIM read's rows (shellRow): `pid ppid [filetime] [c:<command line, UTF-8 in base64>]` on each line. A row that
+// is not one, or a command that does not decode, reads as nothing, so no text inside a command line can make a row of its own.
+export const cimRows = (out: string): { pid: number; ppid: number; started: number | null; command: string | null }[] => {
+  const rows: { pid: number; ppid: number; started: number | null; command: string | null }[] = []
+  for (const line of out.split(/\r?\n/)) {
+    const found = /^\s*(\d+) (\d+) (\d*)(?: c:([A-Za-z0-9+/]*={0,2}))?\s*$/.exec(line)
+    if (found === null) continue
+    const [, pid, ppid, filetime, encoded] = found as unknown as [string, string, string, string, string | undefined]
+    const command = encoded === undefined ? null : Buffer.from(encoded, 'base64').toString('utf8') || null
+    rows.push({ pid: Number(pid), ppid: Number(ppid), started: filetime === '' ? null : Number(BigInt(filetime) / 10000n - 11644473600000n), command })
+  }
+  return rows
+}
+
 // The shell Grok started this hook in (the hook worker names it): its parent, and the start of both, from the shell's row and
 // its parent's (Windows: two CIM rows by pid; elsewhere `ps -p`); null when the shell's row could not be read, and a start of
 // null where one could not. A test process may give a file of `pid ppid startMs` lines instead, so a test pays no system read.
-type ShellRow = { ppid: number; started: number | null; parentStarted: number | null }
-const shellRow = (shellPid: number): ShellRow | null => {
-  const rows = new Map<number, { ppid: number; started: number | null }>()
-  const add = (pid: number, ppid: number, started: number | null): void => {
-    if (Number.isSafeInteger(pid) && pid > 0 && Number.isSafeInteger(ppid) && ppid >= 0) rows.set(pid, { ppid, started })
+// `isCommandRead` (#2322) also reads both command lines (null when one cannot be read). Each read waits at most until `readBy`,
+// and none starts after it: the row is then null, as for a read that failed, and so is a command line read that ends after it.
+type Command = string | string[] | { spaced: string } | null
+type ShellRow = { ppid: number; started: number | null; parentStarted: number | null; command: Command; parentCommand: Command }
+const shellRow = (shellPid: number, isCommandRead = false, readBy = Infinity): ShellRow | null => {
+  const rows = new Map<number, { ppid: number; started: number | null; command: Command }>()
+  const add = (pid: number, ppid: number, started: number | null, command: Command = null): void => {
+    if (Number.isSafeInteger(pid) && pid > 0 && Number.isSafeInteger(ppid) && ppid >= 0) rows.set(pid, { ppid, started, command })
   }
-  const options = { encoding: 'utf8' as const, timeout: GROK_ROW_TIMEOUT_MS, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] as ['ignore', 'pipe', 'ignore'] }
+  const left = (): number => {
+    const ms = Math.min(GROK_ROW_TIMEOUT_MS, readBy - Date.now())
+    if (!(ms > 0)) throw new Error('PROCESS_READ_TIMEOUT')
+    return ms
+  }
+  const options = (): { encoding: 'utf8', timeout: number, windowsHide: boolean, stdio: ['ignore', 'pipe', 'ignore'] } =>
+    ({ encoding: 'utf8', timeout: left(), windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] })
   try {
     const seam = process.env.AGENT_BOARD_TEST_PID ? process.env.AGENT_BOARD_TEST_PROCESS_TABLE : undefined
     if (seam) {
@@ -973,37 +1074,63 @@ const shellRow = (shellPid: number): ShellRow | null => {
       const gate = process.env.AGENT_BOARD_TEST_PROCESS_GATE
       if (gate) {
         writeFileSync(`${gate}.waiting`, '')
-        const until = Date.now() + 5000
+        const until = Math.min(Date.now() + 5000, readBy)
         while (!existsSync(gate) && Date.now() < until) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20)
+        left()
       }
+      // And may hold only the command line reads, last, as a slow `ps -o args=` on macOS.
+      const commandGate = isCommandRead ? process.env.AGENT_BOARD_TEST_COMMAND_GATE : undefined
+      if (commandGate) {
+        const until = Math.min(Date.now() + 5000, readBy)
+        while (!existsSync(commandGate) && Date.now() < until) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20)
+      }
+      // A gate still shut is a read that ran out of time: its own (5 s here), or StopWait's end.
+      if (commandGate && !existsSync(commandGate)) throw new Error('PROCESS_READ_TIMEOUT')
       for (const line of readFileSync(seam, 'utf8').split(/\r?\n/)) {
         const [pid, ppid, started] = line.trim().split(/\s+/).map(Number)
-        add(pid, ppid, Number.isFinite(started) ? started : null)
+        const command = /^\s*\S+\s+\S+\s+\S+\s+(.+)$/.exec(line)?.[1] ?? null
+        add(pid, ppid, Number.isFinite(started) ? started : null, command)
       }
     } else if (process.platform === 'win32') {
       const shell = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+      // A command line may hold any character, a line break included, so it comes as UTF-8 in base64 (cimRows).
       const out = execFileSync(shell, ['-NoProfile', '-NonInteractive', '-Command',
-        `$s = Get-CimInstance Win32_Process -Filter "ProcessId=${shellPid}" -ErrorAction Stop; if ($s) { $p = Get-CimInstance Win32_Process -Filter "ProcessId=$($s.ParentProcessId)" -ErrorAction Stop; foreach ($r in @($s, $p)) { if ($r) { "$($r.ProcessId) $($r.ParentProcessId) $(if ($r.CreationDate) { $r.CreationDate.ToFileTimeUtc() })" } } }`], options)
-      for (const line of out.split(/\r?\n/)) {
-        const [pid, ppid, filetime = ''] = line.trim().split(/\s+/)
-        add(Number(pid), Number(ppid), /^\d+$/.test(filetime) ? Number(BigInt(filetime) / 10000n - 11644473600000n) : null)
-      }
+        `$s = Get-CimInstance Win32_Process -Filter "ProcessId=${shellPid}" -ErrorAction Stop; if ($s) { $p = Get-CimInstance Win32_Process -Filter "ProcessId=$($s.ParentProcessId)" -ErrorAction Stop; foreach ($r in @($s, $p)) { if ($r) { "$($r.ProcessId) $($r.ParentProcessId) $(if ($r.CreationDate) { $r.CreationDate.ToFileTimeUtc() })${isCommandRead ? ' $(if ($r.CommandLine) { \'c:\' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($r.CommandLine)) })' : ''}" } } }`], options())
+      for (const row of cimRows(out)) add(row.pid, row.ppid, row.started, row.command)
     } else {
       // Whole seconds since each start, so a start is taken a second early; both rows lose the same second.
       const now = Date.now()
       const read = (pid: number): void => {
-        const [ppid, etime = ''] = execFileSync('/bin/ps', ['-o', 'ppid=,etime=', '-p', String(pid)], { ...options, env: { ...process.env, LC_ALL: 'C' } }).trim().split(/\s+/)
+        const [ppid, etime = ''] = execFileSync('/bin/ps', ['-o', 'ppid=,etime=', '-p', String(pid)], { ...options(), env: { ...process.env, LC_ALL: 'C' } }).trim().split(/\s+/)
         const at = /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/.exec(etime)
-        add(pid, Number(ppid), at ? now - (((Number(at[1] ?? 0) * 24 + Number(at[2] ?? 0)) * 60 + Number(at[3])) * 60 + Number(at[4]) + 1) * 1000 : null)
+        add(pid, Number(ppid), at ? now - (((Number(at[1] ?? 0) * 24 + Number(at[2] ?? 0)) * 60 + Number(at[3])) * 60 + Number(at[4]) + 1) * 1000 : null, isCommandRead ? commandOf(pid, left()) : null)
       }
       read(shellPid)
       const parent = rows.get(shellPid)?.ppid
       if (parent !== undefined && parent > 1) read(parent)
     }
+    // A command line read that fails or runs out of its own time throws (commandOf); reads that end past StopWait's end give
+    // no row either, as for a read that failed, so no hold starts on a command line that came too late to count.
+    if (isCommandRead) left()
   } catch { return null }
   const shell = rows.get(shellPid)
   if (shell === undefined) return null
-  return { ppid: shell.ppid, started: shell.started, parentStarted: rows.get(shell.ppid)?.started ?? null }
+  const parentRow = rows.get(shell.ppid)
+  return { ppid: shell.ppid, started: shell.started, parentStarted: parentRow?.started ?? null, command: shell.command, parentCommand: parentRow?.command ?? null }
+}
+
+// A process's command line off Windows: Linux's own words (/proc), else ps's line (macOS), whose words lose their bounds
+// (`spaced`, read only in part by isAgyPrintRun); null when ps gives an empty line, and a throw when ps fails or runs out of time.
+const commandOf = (pid: number, timeout: number): Command => {
+  try {
+    const words = readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0')
+    if (words.at(-1) === '') words.pop()
+    if (words.length > 0) return words
+  } catch {}
+  // A ps read that fails or runs out of its time (its own, before StopWait's end) throws, so shellRow gives no row: a command
+  // line it could not read must not read as a window and start the long hold on a headless run.
+  const line = execFileSync('/bin/ps', ['-o', 'args=', '-p', String(pid)], { encoding: 'utf8', timeout, stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, LC_ALL: 'C' } }).trim()
+  return line === '' ? null : { spaced: line }
 }
 
 // Who may take for this Stop, decided before anything touches the mailbox (#1404). Every Grok on a session has the same session

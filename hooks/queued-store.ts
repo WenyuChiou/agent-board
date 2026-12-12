@@ -43,6 +43,7 @@ export const parseMessageStore = (text: string, now: number): MessageState => {
     if (one.ref !== undefined && !isClaimRef(one.ref) || one.redelivered !== undefined && !(Number.isInteger(one.redelivered) && one.redelivered >= 1 && one.redelivered <= MAILBOX_REDELIVERIES)) throw new Error('INVALID_MESSAGE_STORE')
     if (one.answers !== undefined && !isAnswersId(one.answers) || one.boundTurn !== undefined && !isHostTurn(one.boundTurn)) throw new Error('INVALID_MESSAGE_STORE')
     if (one.hasAccepted !== undefined && typeof one.hasAccepted !== 'boolean' || one.awaitsStart !== undefined && one.awaitsStart !== true) throw new Error('INVALID_MESSAGE_STORE')
+    if (one.wordsUntil !== undefined && !(Number.isFinite(one.wordsUntil) && one.wordsUntil > 0)) throw new Error('INVALID_MESSAGE_STORE')
     if (one.leftAt !== undefined && !Number.isFinite(one.leftAt) || one.lapsedAt !== undefined && !Number.isFinite(one.lapsedAt) || one.heldSince !== undefined && !Number.isFinite(one.heldSince) || one.holdUntil !== undefined && !(Number.isFinite(one.holdUntil) && one.holdUntil > 0)) throw new Error('INVALID_MESSAGE_STORE')
     if (one.line !== undefined && !ROUTE_LINES.includes(one.line) || one.wake !== undefined && one.wake !== 'sent' && one.wake !== 'failed') throw new Error('INVALID_MESSAGE_STORE')
     if (one.wakeError !== undefined && (one.wake !== 'failed' || typeof one.wakeError !== 'string')) throw new Error('INVALID_MESSAGE_STORE')

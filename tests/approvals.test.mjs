@@ -2,7 +2,7 @@
 // requests, and Claude Code's PermissionRequest hook (scripts/claude-approval.mjs) run as the host
 // would run it, with a synthetic request on its input. No model, no browser.
 import childProcess, { execFileSync, spawn } from 'node:child_process'
-import { createServer, request as httpRequest } from 'node:http'
+import { Agent, createServer, request as httpRequest } from 'node:http'
 import fs, { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
@@ -193,9 +193,15 @@ const runHook = (place, input, args = PAST_THE_CHECK) => {
 
 // The board's etag counts minutes, so a minute turning is a change that answers a waiting request. These tests check
 // which board answers one, so they start at least their own length before the next minute (the server shares this clock).
-const clearOfMinute = async ms => {
-  const left = 60_000 - (Date.now() % 60_000)
-  if (left < ms) await pause(left + 100)
+// With less than that left, the clock this process reads moves on by what is left, as the wait for the minute did, without
+// the wait (#2402; tests/serve-watch.test.mjs moves it the same way, #2168). It moves before the board starts, which keeps
+// the clock it was given (`o.now ?? Date.now`), and moves back when the test ends.
+const clearOfMinute = (t, ms) => {
+  const realNow = Date.now
+  const left = 60_000 - (realNow.call(Date) % 60_000)
+  if (left >= ms) return
+  Date.now = () => realNow.call(Date) + left + 100
+  t.after(() => { Date.now = realNow })
 }
 
 // The page's board request, holding the board it drew (its etag) and waiting on it, as the shipped page asks (#359).
@@ -209,13 +215,16 @@ const waitOn = async (board, page) => {
 }
 
 // These two run with a shorter watching window (the tests' `pageMs`, like `drawMs`) than the board's APPROVAL_PAGE_MS of
-// 8 s, and a hold longer than it, so the same order of events takes seconds instead of a test of 10 s or more.
-const PAGE_MS = 1500
+// 8 s, and a hold longer than it, so the same order of events takes seconds instead of a test of 10 s or more. 800 ms keeps
+// each test within the file's CI time budget (#2402); each waits a second past it, and starts no hook inside it. The one step
+// that must come inside it, the second test's ask after its hold ran out, took at most 40 ms on Windows CI.
+const PAGE_MS = 800
 
-test('a page in sight whose board request is waiting still counts as watching past its watching window (#359)', { timeout: 60_000 }, async () => {
+test('a page in sight whose board request is waiting still counts as watching past its watching window (#359)', { timeout: 60_000 }, async t => {
+  // 10 s: the test's 5 s, and the board and page starting first.
+  clearOfMinute(t, 10_000)
   const board = await startBoard({ drawMs: 5_000, pressMs: 30_000, pageMs: PAGE_MS, holdMs: 30_000, isWatched: true })
   const page = await openPage(board)
-  await clearOfMinute(5_000)
   const { waiting, isOpen } = await waitOn(board, page)
   // Longer than the window a page's last request counts as watching: on main the page asked every 2 s, inside it.
   await pause(PAGE_MS + 1000)
@@ -232,12 +241,12 @@ test('a page in sight whose board request is waiting still counts as watching pa
   assert.equal((await hook.done).decision?.hookSpecificOutput?.decision?.behavior, 'deny')
 })
 
-test('a page whose board request has just run out still counts as watching until it asks again (#359)', { timeout: 60_000 }, async () => {
+test('a page whose board request has just run out still counts as watching until it asks again (#359)', { timeout: 60_000 }, async t => {
   // The hold runs out past the watching window; the approval then arrives before the page asks again. It is the hook's
   // own request, sent here directly: starting a hook process can take longer than the window on a slow runner.
+  clearOfMinute(t, 10_000)
   const board = await startBoard({ drawMs: 5_000, pressMs: 30_000, pageMs: PAGE_MS, holdMs: PAGE_MS + 1000, isWatched: true })
   const page = await openPage(board)
-  await clearOfMinute(5_000)
   const { waiting } = await waitOn(board, page)
   const ended = await waiting
   assert.equal(ended.status, 304, 'the hold ran out with nothing changed')
@@ -638,7 +647,9 @@ test('a page in the background makes the hook fall back at once', async () => {
 
 test('a page secret no page asked with past its window is dropped and refused', async () => {
   assert.equal(APPROVAL_SECRET_MS, 90_000)
-  const board = await startBoard({ secretMs: 600, pressMs: 3_000 })
+  // The first request waits 2.5 s for a press: from its ask to the second request's answer, which must come while it
+  // still waits, took at most 1.15 s on Windows CI (#2402).
+  const board = await startBoard({ secretMs: 600, pressMs: 2_500 })
   const page = await openPage(board)
   assert.equal((await board.call('/api/ping')).body.wantsKeyedPage, false)
   const waiting = runHook(board, request('npm run synthetic-before-expiry'))
@@ -821,6 +832,28 @@ test('a page secret is dropped on page-gone (persisted or not), ignores restore,
   assert.equal((await board.call('/api/board', undefined, restoredHeaders)).body.moved, true)
 })
 
+// `count` pages leave the board, 64 at a time, as `board.call` would send it: the board's token, the page's origin, its page
+// id and an empty body. node:http over kept-alive sockets costs less a request than fetch, and this sends thousands (#2402).
+const retireMany = async (board, prefix, count) => {
+  const agent = new Agent({ keepAlive: true, maxSockets: 64 })
+  const port = Number(new URL(board.origin).port)
+  const leave = id => new Promise((resolve, reject) => {
+    const headers = { 'x-board-token': board.token, 'content-type': 'application/json', 'content-length': 2, origin: board.origin, 'x-board-page': id }
+    const req = httpRequest({ host: '127.0.0.1', port, path: '/api/page-gone', method: 'POST', agent, headers }, res => {
+      res.resume()
+      res.once('end', () => resolve(res.statusCode))
+    })
+    req.once('error', reject)
+    req.end('{}')
+  })
+  try {
+    for (let start = 0; start < count; start += 64) {
+      const statuses = await Promise.all(Array.from({ length: Math.min(64, count - start) }, (_, offset) => leave(`${prefix}${start + offset}`)))
+      assert.ok(statuses.every(status => status === 200), `page-gone answered ${statuses.find(status => status !== 200)}`)
+    }
+  } finally { agent.destroy() }
+}
+
 test('a late poll from a retired page that the server has forgotten never displaces a newer keyed page (#1474)', async () => {
   const board = await startBoard({ secretMs: APPROVAL_SECRET_MS })
 
@@ -828,11 +861,7 @@ test('a late poll from a retired page that the server has forgotten never displa
   const pPlain = { origin: board.origin, 'x-board-page': 'p-plain-retired', 'x-board-visible': '1' }
   assert.equal((await board.call('/api/board', undefined, pPlain)).status, 200)
   assert.equal((await board.call('/api/page-gone', { persisted: true }, { origin: board.origin, 'x-board-page': 'p-plain-retired' })).status, 200)
-  for (let start = 0; start < 4100; start += 64) {
-    const batch = Math.min(64, 4100 - start)
-    await Promise.all(Array.from({ length: batch }, (_, offset) =>
-      board.call('/api/page-gone', {}, { origin: board.origin, 'x-board-page': `r-plain-${start + offset}` })))
-  }
+  await retireMany(board, 'r-plain-', 4100)
   const qFirst = await openPage(board, { pageId: 'q-after-256', pairWithPage: true })
   assert.equal((await board.call('/api/board', undefined, qFirst.headers)).body.moved, undefined)
   assert.equal((await board.call('/api/board', undefined, pPlain)).body.moved, true)
@@ -847,11 +876,7 @@ test('a late poll from a retired page that the server has forgotten never displa
   const pKeyed = await openPage(board, { pageId: 'p-keyed-forgotten', pairWithPage: true })
   assert.equal((await board.call('/api/board', undefined, pKeyed.headers)).status, 200)
   assert.equal((await board.call('/api/page-gone', { persisted: true }, { origin: board.origin, 'x-board-page': 'p-keyed-forgotten' })).status, 200)
-  for (let start = 0; start < 4100; start += 64) {
-    const batch = Math.min(64, 4100 - start)
-    await Promise.all(Array.from({ length: batch }, (_, offset) =>
-      board.call('/api/page-gone', {}, { origin: board.origin, 'x-board-page': `r-keyed-${start + offset}` })))
-  }
+  await retireMany(board, 'r-keyed-', 4100)
   const qSecond = await openPage(board, { pageId: 'q-after-evict', pairWithPage: true })
   assert.equal((await board.call('/api/board', undefined, qSecond.headers)).body.moved, undefined)
   assert.equal((await board.call('/api/board', undefined, pKeyed.headers)).body.moved, true)
@@ -865,7 +890,8 @@ test('a late poll from a retired page that the server has forgotten never displa
 
 test('a page paired a moment ago cannot press until the grace window has passed', async () => {
   assert.equal(APPROVAL_GRACE_MS, 10_000)
-  const board = await startBoard({ graceMs: 3_000 })
+  // 1 s: from before the page pairs to the answer to its early press took at most 140 ms on Windows CI (#2402).
+  const board = await startBoard({ graceMs: 1_000 })
   const page = await openPage(board)
   const paired = Date.now()
   const waiting = runHook(board, request('npm run synthetic-grace'))
@@ -874,7 +900,7 @@ test('a page paired a moment ago cannot press until the grace window has passed'
   assert.equal(early.status, 425)
   assert.match(early.body.note, /^This page has just opened: press again in [123] seconds\.$/)
   assert.equal(waiting.isRunning(), true)
-  await pause(Math.max(0, paired + 3_200 - Date.now()))
+  await pause(Math.max(0, paired + 1_200 - Date.now()))
   assert.equal((await page.press(card, 'allow', { confirmed: true })).status, 200)
   assert.equal((await waiting.done).decision.hookSpecificOutput.decision.behavior, 'allow')
 })
@@ -971,18 +997,27 @@ test('the card shows every field of the tool input but its description, after th
 test('a request the page never draws, or never presses, falls back to the host prompt', async () => {
   assert.equal(APPROVAL_PRESS_MS, 30_000)
   assert.equal(APPROVAL_DRAW_MS, 5_000)
-  const board = await startBoard({ drawMs: 800, pressMs: 2_500 })
-  const page = await openPage(board)
-  const undrawn = await runHook(board, request('npm run synthetic-undrawn')).done
-  assert.equal(undrawn.decision, null)
-  assert.ok(undrawn.ms < 2_500, `fell back in ${undrawn.ms} ms`)
-  const waiting = runHook(board, request('npm run synthetic-unpressed'))
-  const card = await page.show('npm run synthetic-unpressed')
-  const unpressed = await waiting.done
-  assert.equal(unpressed.decision, null)
-  assert.ok(unpressed.ms >= 2_000, `waited ${unpressed.ms} ms`)
-  assert.equal((await page.press(card, 'allow', { confirmed: true })).status, 409)
-  assert.equal((await page.card('npm run synthetic-unpressed')).note, EN.approvalAskedInWindow)
+  // Each request has a board, a home and a page of its own, and its hook passes over the check of who is listening, so the
+  // two run side by side and neither sees the other's request (#2402).
+  const undrawnRun = (async () => {
+    const board = await startBoard({ drawMs: 800, pressMs: 2_500 })
+    await openPage(board)
+    const undrawn = await runHook(board, request('npm run synthetic-undrawn')).done
+    assert.equal(undrawn.decision, null)
+    assert.ok(undrawn.ms < 2_500, `fell back in ${undrawn.ms} ms`)
+  })()
+  const unpressedRun = (async () => {
+    const board = await startBoard({ drawMs: 800, pressMs: 2_500 })
+    const page = await openPage(board)
+    const waiting = runHook(board, request('npm run synthetic-unpressed'))
+    const card = await page.show('npm run synthetic-unpressed')
+    const unpressed = await waiting.done
+    assert.equal(unpressed.decision, null)
+    assert.ok(unpressed.ms >= 2_000, `waited ${unpressed.ms} ms`)
+    assert.equal((await page.press(card, 'allow', { confirmed: true })).status, 409)
+    assert.equal((await page.card('npm run synthetic-unpressed')).note, EN.approvalAskedInWindow)
+  })()
+  await Promise.all([undrawnRun, unpressedRun])
 })
 
 test('the hook gives up within seconds on a board that hangs, answers wrongly or has stopped', async () => {
@@ -2758,16 +2793,16 @@ const approvalPageDom = async ({ html, approvals, post, boardAnswer }) => {
 const plainPage = (board, id) => ({ origin: board.origin, 'x-board-page': id, 'x-board-visible': '1' })
 const NO_SUCH_CARD = { id: 'synthetic-no-card', turn: 't', state: 'shown' }
 
-test('a superseded tab closes itself', { timeout: 60_000 }, async () => {
+test('a superseded tab closes itself', { timeout: 60_000 }, async t => {
   // The page markup: the browser offers no translation of the board, so its words stay its own.
   for (const isLan of [false, true]) {
     const html = servePage(EN, 'synthetic', isLan)
     assert.match(html, /<html\b[^>]*\btranslate="no"/, 'the html element says translate="no"')
     assert.ok(html.includes('<meta name="google" content="notranslate">'), 'the notranslate meta is in the head')
   }
+  clearOfMinute(t, 10_000)
   const board = await startBoard({ holdMs: 30_000, isWatched: true })
   assert.equal((await board.call('/api/board', undefined, plainPage(board, 'p-older'))).status, 200)
-  await clearOfMinute(5_000)
   // The older page's request is waiting when a newer page asks: it is told at once that it was superseded.
   const { waiting } = await waitOn(board, { headers: plainPage(board, 'p-older') })
   assert.equal((await board.call('/api/board', undefined, plainPage(board, 'p-newer'))).body.moved, undefined)

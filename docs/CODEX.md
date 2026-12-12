@@ -118,12 +118,15 @@ session; another session's file is never opened), at a session's start and at ea
 file is read in pieces of 4 KiB until the one that holds the first line break, so up to 4 KiB
 after the break is read into memory; only the bytes before the break are decoded, and of that
 record they keep four short fields (`originator`, `source`, `thread_source`,
-`parent_thread_id`) and nothing else. Those fields say whether a person started the session:
+`parent_thread_id`, which for a helper may also be the one inside `source`) and nothing else.
+Those fields say whether a person started the session:
 a `codex exec` run, a helper thread, a subagent, a non-user `thread_source`, a
 `parent_thread_id`, or a `codex_exec` / `codex_sdk` / `codex_mcp` originator proves a run.
-It keeps its local session record but writes no block, row, run count or question
-([FORMAT.md](FORMAT.md#runs-an-agent-started)). A weak hint, such as no history path,
-keeps the earlier marked-block behavior; a later strong signal replaces it.
+A run that names its parent keeps its local session record but writes no block, row, run count or question.
+A run that names none writes its block marked `origin=run`, which the board counts on the
+"Background runs" line and draws as no row (#2272; [FORMAT.md](FORMAT.md#runs-an-agent-started)).
+A weak hint, such as no history path, keeps the earlier marked-block behavior; a later strong
+signal replaces it. Tidy archives a run's block at once only when its history names a parent.
 
 A first explicit report without a hook record and the board script's tidy can also find
 the session's own history under `CODEX_HOME/sessions/YYYY/MM/DD/` (or `--codex-dir`,

@@ -294,6 +294,148 @@ class TakeInFlight(Base):
         self.assertEqual(len(self.ctx.injected), 1)
 
 
+class RaisingCli:
+    """A CLI whose running flag cannot be read: the read raises."""
+
+    def __init__(self, error):
+        self.error = error
+
+    @property
+    def _agent_running(self):
+        raise self.error('synthetic unreadable flag')
+
+
+class BusyFlag(Base):
+    """The CLI's own running flag: only the value False itself says no turn runs."""
+
+    def idle_session(self):
+        """Session s1 after one finished turn, with the calls of that turn forgotten."""
+        self.turn('s1')
+        self.board.calls.clear()
+
+    def with_cli(self, cli):
+        self.ctx.cli = self.ctx._manager._cli_ref = cli
+
+    def assert_given_back(self, one):
+        self.assertEqual(self.ctx.injected, [])
+        self.assertEqual(self.board.actions('accept'), [])
+        self.assertEqual(len(self.board.actions('release')), 1)
+        self.assertEqual(self.board.status(one), 'queued')
+
+    def assert_injected_once(self, one):
+        for _ in range(3):
+            self.receiver.deliver()
+            self.receiver.poll()
+        self.assertEqual(len(self.ctx.injected), 1)
+        self.assertIn('ACK %s' % one['nonce'], self.ctx.injected[0][0])
+        self.assertEqual(len(self.board.actions('accept')), 1)
+        self.assertEqual(self.board.status(one), 'accepted')
+
+    def test_missing(self):
+        self.idle_session()
+        del self.ctx.cli._agent_running
+        one = self.board.queue('s1', 'Synthetic board answer')
+        self.receiver.deliver()
+        self.assert_given_back(one)
+
+    def test_read_raises(self):
+        for error in (RuntimeError, AttributeError):
+            with self.subTest(error=error.__name__):
+                self.setUp()
+                self.idle_session()
+                self.with_cli(RaisingCli(error))
+                one = self.board.queue('s1', 'Synthetic board answer')
+                self.receiver.deliver()
+                self.assert_given_back(one)
+
+    def test_not_exactly_false(self):
+        for flag in (None, 0, '', 1, 'running', object()):
+            with self.subTest(flag=repr(flag)):
+                self.setUp()
+                self.idle_session()
+                self.ctx.cli._agent_running = flag
+                one = self.board.queue('s1', 'Synthetic board answer')
+                self.receiver.deliver()
+                self.assert_given_back(one)
+
+    def test_missing_during_take(self):
+        self.idle_session()
+        one = self.board.queue('s1', 'Synthetic board answer')
+        self.board.during['take'] = lambda: delattr(self.ctx.cli, '_agent_running')
+        self.receiver.deliver()
+        self.assert_given_back(one)
+
+    def test_flag_reads_false_later(self):
+        self.idle_session()
+        del self.ctx.cli._agent_running
+        one = self.board.queue('s1', 'Synthetic board answer')
+        self.receiver.deliver()
+        self.assert_given_back(one)
+        self.ctx.cli._agent_running = False
+        self.assert_injected_once(one)
+
+    def test_kept_claim_injected_once(self):
+        self.idle_session()
+        del self.ctx.cli._agent_running
+        self.board.fail.add('release')
+        one = self.board.queue('s1', 'Synthetic board answer')
+        self.receiver.deliver()
+        self.assertEqual(self.ctx.injected, [])
+        self.board.fail.discard('release')
+        self.clock.now += 10
+        self.ctx.cli._agent_running = False
+        self.assert_injected_once(one)
+        self.assertEqual(len(self.board.actions('take')), 1)
+
+    def test_kept_claim_goes_back(self):
+        self.idle_session()
+        del self.ctx.cli._agent_running
+        self.board.fail.add('release')
+        one = self.board.queue('s1', 'Synthetic board answer')
+        self.receiver.deliver()
+        self.assertEqual(self.ctx.injected, [])
+        self.board.fail.discard('release')
+        self.clock.now += 10
+        self.receiver.deliver()
+        self.assertEqual(self.ctx.injected, [])
+        self.assertEqual(len(self.board.actions('take')), 1)
+        self.assertEqual(len(self.board.actions('release')), 2)
+        self.assertEqual(self.board.status(one), 'queued')
+        self.ctx.cli._agent_running = False
+        self.assert_injected_once(one)
+
+    def test_logged_once(self):
+        lines = lambda: [line for line in self.logged if 'BUSY_FLAG_UNREADABLE' in line]
+        # A turn the flag reports (True) and an idle CLI (False) are both readable: nothing is said about the flag.
+        self.idle_session()
+        self.board.queue('s1', 'Synthetic board answer')
+        self.board.during['take'] = lambda: setattr(self.ctx.cli, '_agent_running', True)
+        self.receiver.deliver()
+        self.ctx.cli._agent_running = False
+        self.receiver.deliver()
+        self.assertEqual(len(self.ctx.injected), 1)
+        self.assertEqual(lines(), [])
+        unreadable = {
+            'missing': lambda: delattr(self.ctx.cli, '_agent_running'),
+            'raising': lambda: self.with_cli(RaisingCli(RuntimeError)),
+            'not a bool': lambda: setattr(self.ctx.cli, '_agent_running', None),
+        }
+        for name, break_flag in unreadable.items():
+            with self.subTest(flag=name):
+                self.setUp()
+                self.idle_session()
+                break_flag()
+                one = self.board.queue('s1', 'Synthetic board answer')
+                for _ in range(3):
+                    self.receiver.deliver()
+                    self.clock.now += 61
+                    self.receiver.poll()
+                self.assertEqual(self.ctx.injected, [])
+                self.assertEqual(self.board.actions('accept'), [])
+                self.assertEqual(self.board.status(one), 'queued')
+                self.assertEqual(len(lines()), 1, self.logged)
+
+
 class Kept(Base):
     def test_kept_inside_lease(self):
         self.turn('s1')

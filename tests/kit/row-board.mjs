@@ -56,6 +56,7 @@ export const SHOW_ROWS = `
   if (document.getElementById('shell').getAttribute('data-view') !== 'all') document.getElementById('view-all').click()
   document.querySelector('#working-now .list-more:not([hidden])')?.click()
   document.querySelectorAll('.shelf-head[aria-expanded="false"]').forEach(head => head.click())
+  if (document.querySelector('.shelf-head[aria-expanded="true"] + .fold > .fold-in > p.t-quiet[role="status"]')) return null
 `
 
 // Evaluated in the page: each row's boxes (null for a part with no box), every direct child of its meta line, and how far

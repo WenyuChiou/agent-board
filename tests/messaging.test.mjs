@@ -455,6 +455,298 @@ test('a receiver cannot report MOVED_ON, which only the board writes', () => {
   }
 })
 
+// #2431: an answer still queued when its session's task goes to Done. The turn that ended did not take it, and a finished task
+// has no later turn waiting for it, so the board refuses it as moved on (settleDone) once the done report is older than a
+// hook's take, instead of leaving it queued for ever with no card to say so.
+const DONE_SESSION = 'a4002431'
+const doneSeed = now => enrollMailbox({ messages: [] }, 'antigravity', DONE_SESSION, 'IDE', now, 43_200_000)
+const doneQueue = (state, id, now, answers = 'question-2431') => queueMessage(state, { id, target: mailboxId('antigravity', DONE_SESSION), turn: 'session', text: id, ...(answers === null ? {} : { answers }) }, 'board', state.mailboxes[0], now).state
+const doneTake = (state, at) => takeMailboxMessage(state, 'antigravity', DONE_SESSION, 'IDE', at, 43_200_000, 'abcdef', 'a1b2c3d4e5f6')
+const doneReport = at => [{ agent: 'antigravity', session: DONE_SESSION, at }]
+const noCard = () => false
+
+test('a queued next-turn answer whose session then reports done without taking it settles as not delivered and stays visible on the finished row', async () => {
+  const { DONE_RECENT_MS, DONE_SETTLE_MS } = await import('../hooks/messaging.ts')
+  const { doneSettle, servePage } = await import('../hooks/serve.ts')
+  const { openBoardView, pageDom } = await import('./e2e/lib/surfaces.mjs')
+  const dir = mkdtempSync(join(tmpdir(), 'done-settle-'))
+  let hub
+  try {
+    const now = Date.now()
+    writeFileSync(join(dir, 'messages.json'), JSON.stringify({ version: 2, ...doneQueue(doneSeed(now), 'AB-2431-ANSWER', now) }))
+    hub = createMessaging(dir)
+    // The next turn did not take it, and its end wrote the task's last step done (state=waiting, the hook's placeholder open).
+    const reported = now + 60_000
+    const file = `## Synthetic
+<!-- auto session=${DONE_SESSION} agent=antigravity state=waiting updated=${new Date(reported).toISOString()} -->
+### Pick a colour
+- [ ] Waiting for the next instruction
+- [x] Read the file
+- [x] Count the lines
+<!-- /auto session=${DONE_SESSION} -->
+`
+    const read = at => buildView(parseProgress(file), [], null, at, 0, {}, EN)
+    const modelAt = (at, state) => serveModel(read(at), [], EN, new Set(), false, state, false, { now: at, repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] })
+    const answerOf = state => state.messages.find(one => one.id === 'AB-2431-ANSWER')
+    // Right after the report, the take that follows a hook's write may still come: the answer waits, and the Done row says so.
+    const early = reported + 1_000
+    let state = hub.snapshot(early, [], doneSettle(read(early)))
+    assert.equal(answerOf(state).status, 'queued')
+    assert.equal(modelAt(early, state).finished[0].receipt?.shown?.state, 'queued')
+    // Once the report is older than that, the answer is refused as moved on and saved, and the Done row reads Not delivered.
+    const later = reported + DONE_SETTLE_MS
+    state = hub.snapshot(later, [], doneSettle(read(later)))
+    assert.deepEqual([answerOf(state).status, answerOf(state).error], ['rejected', 'MOVED_ON'])
+    const saved = JSON.parse(readFileSync(join(dir, 'messages.json'), 'utf8')).messages.find(one => one.id === 'AB-2431-ANSWER')
+    // It keeps its words until Done recently ends for the turn that did not take it, so its row can still copy them.
+    assert.deepEqual([saved.status, saved.error, saved.text, saved.wordsUntil], ['rejected', 'MOVED_ON', 'AB-2431-ANSWER', reported + DONE_RECENT_MS])
+    const model = modelAt(later, state)
+    assert.equal(model.finished[0].receipt?.shown?.line, EN.statusNotDelivered(EN.statusWhyMovedOn))
+    const dom = await pageDom(servePage(EN, 'synthetic'), model)
+    openBoardView(dom, 'all', EN.pgDone)
+    assert.ok(dom.node('board').readText.includes(EN.statusNotDelivered(EN.statusWhyMovedOn)), dom.node('board').readText)
+    // Nothing hands it over later, and a second read changes nothing.
+    assert.equal(hub.act('mailbox-turn', { agent: 'antigravity', session: DONE_SESSION, surface: 'IDE' }, later + 1).message, null)
+    assert.deepEqual(answerOf(hub.snapshot(later + 2, [], doneSettle(read(later + 2)))), answerOf(state))
+  } finally {
+    hub?.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('an answer a turn ended without taking settles as not delivered on its open task\'s row, and one whose question still asks stays queued', async () => {
+  const { DONE_SETTLE_MS } = await import('../hooks/messaging.ts')
+  const { doneSettle } = await import('../hooks/serve.ts')
+  const dir = mkdtempSync(join(tmpdir(), 'turn-end-settle-'))
+  let hub
+  try {
+    const now = Date.now()
+    const reported = now + 60_000
+    const fileOf = steps => `## Synthetic
+<!-- auto session=${DONE_SESSION} agent=antigravity state=waiting updated=${new Date(reported).toISOString()} -->
+### Pick a colour
+${steps}
+<!-- /auto session=${DONE_SESSION} -->
+`
+    // With a question ledger, as the board reads it, so a question has the id an answer names.
+    const read = (file, at) => buildView(parseProgress(file), [], null, at, 0, {}, EN, [], {}, { version: 1, next: 1, records: [], legacy: {} })
+    // The turn after the answer ended, and its block still asks the question: the card still shows the answer, which waits.
+    const asking = fileOf('- [x] Read the file\n- [?] Blue or green?')
+    const later = reported + DONE_SETTLE_MS
+    const questionId = read(asking, later).waiting[0]?.questionId
+    assert.equal(typeof questionId, 'string')
+    writeFileSync(join(dir, 'messages.json'), JSON.stringify({ version: 2, ...doneQueue(doneSeed(now), 'AB-2431-OPEN', now, questionId) }))
+    hub = createMessaging(dir)
+    const answerOf = state => state.messages.find(one => one.id === 'AB-2431-OPEN')
+    assert.equal(answerOf(hub.snapshot(later, [], doneSettle(read(asking, later)))).status, 'queued')
+    // The turn ended with the question gone and work still open: the task is not Done, and the answer is refused as moved on.
+    const open = fileOf('- [x] Read the file\n- [ ] Count the lines')
+    const view = read(open, later + 1)
+    assert.equal((view.finished ?? []).length, 0)
+    const state = hub.snapshot(later + 1, [], doneSettle(view))
+    assert.deepEqual([answerOf(state).status, answerOf(state).error], ['rejected', 'MOVED_ON'])
+    const model = serveModel(view, [], EN, new Set(), false, state, false, { now: later + 1, repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] })
+    const row = model.groups.flatMap(group => group.rows).find(one => one.title === 'Pick a colour')
+    assert.equal(row?.receipt?.shown?.line, EN.statusNotDelivered(EN.statusWhyMovedOn))
+  } finally {
+    hub?.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('an answer whose question card was hidden stays queued when a turn ends without taking it, since the question still asks (#2445)', async () => {
+  const { DONE_SETTLE_MS, settleDone } = await import('../hooks/messaging.ts')
+  const { doneSettle } = await import('../hooks/serve.ts')
+  const now = Date.now()
+  const reported = now + 60_000
+  const later = reported + DONE_SETTLE_MS
+  // The turn after the answer ended, and its block still asks the question; the person hid its card.
+  const file = `## Synthetic\n<!-- auto session=${DONE_SESSION} agent=antigravity state=waiting updated=${new Date(reported).toISOString()} -->\n### Pick a colour\n- [x] Read the file\n- [?] Blue or green?\n<!-- /auto session=${DONE_SESSION} -->\n`
+  const read = hidden => buildView(parseProgress(file), [], null, later, 0, {}, EN, [], {}, { version: 1, next: 1, records: [], legacy: {} }, undefined, [], new Set(), undefined, undefined, undefined, new Set(), hidden)
+  const questionId = read(new Set()).waiting[0]?.questionId
+  assert.equal(typeof questionId, 'string')
+  const view = read(new Set([questionId]))
+  assert.deepEqual([view.waiting.length, view.hidden.map(one => one.questionId)], [0, [questionId]])
+  const settle = doneSettle(view)
+  assert.equal(settle.reports.length, 1)
+  const queued = doneQueue(doneSeed(now), 'AB-2445-HIDDEN', now, questionId)
+  const read2 = settleDone(queued, settle.reports, settle.isShown, later)
+  assert.equal(read2.messages.find(one => one.id === 'AB-2445-HIDDEN').status, 'queued')
+})
+
+test('an answer the done settle refused keeps its words until Done recently ends for its turn, and a step end\'s refusal keeps none', async () => {
+  const { DONE_RECENT_MS, DONE_SETTLE_MS, settleDone } = await import('../hooks/messaging.ts')
+  const now = Date.now()
+  const reported = now + 1
+  const refused = settleDone(doneQueue(doneSeed(now), 'AB-2431-WORDS', now), doneReport(reported), noCard, reported + DONE_SETTLE_MS)
+  const wordsOf = (state, at) => pruneMessages(state, at).messages.find(one => one.id === 'AB-2431-WORDS')
+  assert.deepEqual([wordsOf(refused, reported + DONE_SETTLE_MS).text, wordsOf(refused, reported + DONE_SETTLE_MS).wordsUntil], ['AB-2431-WORDS', reported + DONE_RECENT_MS])
+  // A saved store keeps them, and a later board reads them back.
+  const saved = parseMessageStore(JSON.stringify({ version: 2, ...refused }), reported + DONE_SETTLE_MS)
+  assert.equal(saved.messages[0].text, 'AB-2431-WORDS')
+  assert.throws(() => parseMessageStore(JSON.stringify({ version: 2, ...refused, messages: [{ ...refused.messages[0], wordsUntil: 'later' }] }), now), /INVALID_MESSAGE_STORE/)
+  // Past the finished keep time they stay, until Done recently ends for that turn; then they go, with the message.
+  assert.equal(wordsOf(refused, reported + DONE_RECENT_MS - 1)?.text, 'AB-2431-WORDS')
+  assert.equal(wordsOf(refused, reported + DONE_RECENT_MS), undefined)
+  // A step end's refusal (#319) keeps no words, as before.
+  const take = (state, at, hostTurn, isStepEnd) => takeMailboxMessage(state, 'codex', 'mailbox-session', 'CLI', at, 43_200_000, 'abcdef', 'a1b2c3d4e5f6', { hostTurn, isStepEnd })
+  const started = take(mailboxSeed(now), now, 'turn-a', false)
+  const answer = queueMessage(started.state, { id: 'AB-2431-STEPEND', target: mailboxId('codex', 'mailbox-session'), turn: 'session', text: 'AB-2431-STEPEND', answers: 'question-2431' }, 'board', started.state.mailboxes[0], now + 1).state
+  const moved = take(answer, now + 2, 'turn-b', true).state.messages.find(one => one.id === 'AB-2431-STEPEND')
+  assert.deepEqual([moved.error, moved.text, moved.wordsUntil], ['MOVED_ON', '', undefined])
+})
+
+test('an answer the done settle refused keeps its words past the finished count until its Done row leaves the recent list (#2431)', async () => {
+  const { DONE_SETTLE_MS, settleDone } = await import('../hooks/messaging.ts')
+  const now = Date.now()
+  const reported = now + 1
+  const at = reported + DONE_SETTLE_MS
+  const refused = settleDone(doneQueue(doneSeed(now), 'AB-2431-COUNT', now), doneReport(reported), noCard, at)
+  const answer = refused.messages.find(one => one.id === 'AB-2431-COUNT')
+  const { wordsUntil: _wordsUntil, answers: _answers, ...plain } = answer
+  // A full count of newer finished messages to other sessions: past the count the oldest finished go first, but not this one.
+  const newer = Array.from({ length: FINISHED_KEEP_COUNT }, (_, i) => ({ ...plain, id: `AB-2431-F${i}`, to: 'codex:synthetic-other', status: 'acknowledged', error: '', text: '', updated: at + 1 + i }))
+  const pruned = pruneMessages({ ...refused, messages: [...refused.messages, ...newer] }, at + 1 + FINISHED_KEEP_COUNT)
+  const kept = pruned.messages.find(one => one.id === 'AB-2431-COUNT')
+  assert.deepEqual([kept?.status, kept?.error, kept?.text], ['rejected', 'MOVED_ON', 'AB-2431-COUNT'])
+  // The count still holds for the others: the oldest of them went in its place.
+  assert.equal(pruned.messages.length, FINISHED_KEEP_COUNT)
+  assert.equal(pruned.messages.some(one => one.id === 'AB-2431-F0'), false)
+})
+
+test('with no read before the session\'s next turn starts, that turn start takes the answer and its Done row says it was handed over', async () => {
+  const { DONE_SETTLE_MS } = await import('../hooks/messaging.ts')
+  const now = Date.now()
+  // The turn ended a minute after the answer was queued, and nothing read the board since: nothing settled it.
+  const queued = doneQueue(doneSeed(now), 'AB-2431-TAKEN', now)
+  const taken = doneTake(queued, now + 60_000 + DONE_SETTLE_MS)
+  assert.equal(taken.message?.id, 'AB-2431-TAKEN')
+  const accepted = acceptMailboxMessage(taken.state, 'antigravity', DONE_SESSION, 'AB-2431-TAKEN', 'abcdef', now + 60_000 + DONE_SETTLE_MS + 1)
+  const at = now + 60_000 + DONE_SETTLE_MS + 2
+  const file = `## Synthetic\n<!-- auto session=${DONE_SESSION} agent=antigravity state=waiting updated=${new Date(now + 60_000).toISOString()} -->\n### Pick a colour\n- [ ] Waiting for the next instruction\n- [x] Read the file\n<!-- /auto session=${DONE_SESSION} -->\n`
+  const model = serveModel(buildView(parseProgress(file), [], null, at, 0, {}, EN), [], EN, new Set(), false, { connections: [], mailboxes: accepted.mailboxes, messages: accepted.messages }, false, { now: at, repoOf: () => null, versions: { board: 'synthetic', package: null }, unreadable: [] })
+  assert.equal(model.finished[0].receipt?.id, 'AB-2431-TAKEN')
+  assert.equal(model.finished[0].receipt.shown.state, 'delivered')
+})
+
+test('a read of the terminal board or --json asks the running board to settle, and the page on the local network cannot (#2431)', async () => fixture(async (board, dir) => {
+  const now = Date.now()
+  await board.close()
+  writeFileSync(join(dir, 'progress.md'), `## Synthetic\n<!-- auto session=${DONE_SESSION} agent=antigravity state=waiting updated=${new Date(now - 60_000).toISOString()} -->\n### Pick a colour\n- [ ] Waiting for the next instruction\n- [x] Read the file\n<!-- /auto session=${DONE_SESSION} -->\n`)
+  mkdirSync(join(dir, 'messages'), { recursive: true })
+  writeFileSync(join(dir, 'messages', 'messages.json'), JSON.stringify({ version: 2, ...doneQueue(doneSeed(now - 200_000), 'AB-2431-ASK', now - 120_000) }))
+  Object.assign(board, await start(dir, syntheticLan))
+  const stored = () => JSON.parse(readFileSync(join(dir, 'messages', 'messages.json'), 'utf8')).messages.find(one => one.id === 'AB-2431-ASK')
+  const lan = (await board.call('/api/lan', { address: '192.168.50.2' })).body.url
+  assert.equal((await lanCall(lan, '/api/messages/settle', {})).status, 403)
+  assert.equal(stored().status, 'queued')
+  const asked = await board.call('/api/messages/settle', {})
+  assert.deepEqual([asked.status, asked.body], [200, { ok: true }])
+  assert.deepEqual([stored().status, stored().error, stored().text], ['rejected', 'MOVED_ON', 'AB-2431-ASK'])
+}, syntheticLan))
+
+test('an answer queued or handed back after the done report stays queued', async () => {
+  const { DONE_SETTLE_MS, settleDone } = await import('../hooks/messaging.ts')
+  const now = Date.now()
+  const due = now + 10 * DONE_SETTLE_MS
+  // Queued after the report: the turn that reported never had it.
+  const after = doneQueue(doneSeed(now), 'AB-2431-AFTER', now + 1)
+  assert.equal(settleDone(after, doneReport(now), noCard, due), after)
+  // Taken by a turn after the report, then handed back unsent: it waits for the next report.
+  const taken = doneTake(doneQueue(doneSeed(now), 'AB-2431-BACK', now), now + 2)
+  assert.equal(taken.message?.id, 'AB-2431-BACK')
+  const back = releaseMailboxMessage(taken.state, 'antigravity', DONE_SESSION, 'a1b2c3d4e5f6', now + 3, true)
+  assert.equal(back.messages[0].status, 'queued')
+  assert.equal(settleDone(back, doneReport(now + 1), noCard, due), back)
+  // The same answer, queued before the report, is refused.
+  assert.equal(settleDone(doneQueue(doneSeed(now), 'AB-2431-BEFORE', now), doneReport(now + 1), noCard, due).messages[0].error, 'MOVED_ON')
+})
+
+test('a turn start take and the done settle give one result in either order', async () => {
+  const { DONE_SETTLE_MS, settleDone } = await import('../hooks/messaging.ts')
+  const now = Date.now()
+  const queued = doneQueue(doneSeed(now), 'AB-2431-ORDER', now)
+  const due = now + 1 + DONE_SETTLE_MS
+  // The take first: the turn has it, and the settle leaves the claim alone.
+  const taken = doneTake(queued, due)
+  assert.equal(taken.message?.id, 'AB-2431-ORDER')
+  assert.equal(settleDone(taken.state, doneReport(now + 1), noCard, due), taken.state)
+  // The settle first: it is refused, and the take hands nothing out.
+  const refused = settleDone(queued, doneReport(now + 1), noCard, due)
+  assert.deepEqual([refused.messages[0].status, refused.messages[0].error], ['rejected', 'MOVED_ON'])
+  assert.equal(doneTake(refused, due).message, null)
+})
+
+test('a done report younger than a hook\'s take settles nothing, so the step end after the Stop hook\'s write still hands the answer over', async () => {
+  const { DONE_SETTLE_MS, settleDone } = await import('../hooks/messaging.ts')
+  const now = Date.now()
+  const take = (state, at, hostTurn, isStepEnd) => takeMailboxMessage(state, 'codex', 'mailbox-session', 'CLI', at, 43_200_000, 'abcdef', 'a1b2c3d4e5f6', { hostTurn, isStepEnd })
+  const started = take(mailboxSeed(now), now, 'turn-a', false)
+  const answer = queueMessage(started.state, { id: 'AB-2431-STEP', target: mailboxId('codex', 'mailbox-session'), turn: 'session', text: 'AB-2431-STEP', answers: 'question-2431' }, 'board', started.state.mailboxes[0], now + 1).state
+  // Turn A's Stop hook writes its block (all work done) and then takes, within its time limit.
+  const report = [{ agent: 'codex', session: 'mailbox-session', at: now + 2 }]
+  const checked = settleDone(answer, report, noCard, now + 3)
+  assert.equal(checked, answer)
+  assert.equal(take(checked, now + 4, 'turn-a', true).message?.id, 'AB-2431-STEP')
+  assert.equal(settleDone(answer, report, noCard, now + 2 + DONE_SETTLE_MS - 1), answer)
+  assert.equal(settleDone(answer, report, noCard, now + 2 + DONE_SETTLE_MS).messages.find(one => one.id === 'AB-2431-STEP').error, 'MOVED_ON')
+})
+
+test('a queued answer whose question card is still shown stays queued when its session reports done', async () => {
+  const { DONE_SETTLE_MS, settleDone } = await import('../hooks/messaging.ts')
+  const now = Date.now()
+  const queued = doneQueue(doneSeed(now), 'AB-2431-CARD', now)
+  const due = now + 1 + DONE_SETTLE_MS
+  assert.equal(settleDone(queued, doneReport(now + 1), id => id === 'question-2431', due), queued)
+  // A card for another question does not keep it.
+  assert.equal(settleDone(queued, doneReport(now + 1), id => id === 'question-other', due).messages[0].error, 'MOVED_ON')
+})
+
+test('the done settle leaves a next instruction and every taken or finished message as it is', async () => {
+  const { DONE_SETTLE_MS, settleDone } = await import('../hooks/messaging.ts')
+  const now = Date.now()
+  const due = now + 2 + DONE_SETTLE_MS
+  const report = doneReport(now + 2)
+  const queued = doneQueue(doneSeed(now), 'AB-2431-KEEP', now)
+  const taken = doneTake(queued, now + 1).state
+  const states = {
+    // A message that answers no question is a next instruction to a finished task: it waits for the next turn.
+    instruction: doneQueue(doneSeed(now), 'AB-2431-NEXT', now, null),
+    claimed: taken,
+    accepted: acceptMailboxMessage(taken, 'antigravity', DONE_SESSION, 'AB-2431-KEEP', 'abcdef', now + 1),
+    dismissed: dismissMessage(queued, 'AB-2431-KEEP', now + 1),
+    acceptedBefore: { ...queued, messages: queued.messages.map(one => ({ ...one, hasAccepted: true })) },
+  }
+  for (const [name, state] of Object.entries(states)) assert.equal(settleDone(state, report, noCard, due), state, name)
+})
+
+test('a queued answer of a lapsed or left mailbox settles as moved on when its session reported done', async () => {
+  const { DONE_SETTLE_MS, settleDone } = await import('../hooks/messaging.ts')
+  const now = Date.now()
+  const queued = doneQueue(doneSeed(now), 'AB-2431-STAMP', now)
+  const lapsed = expireMailboxes(queued, now + 43_200_000)
+  assert.equal(lapsed.messages[0].lapsedAt, now + 43_200_000)
+  const left = disconnectMessages(queued, mailboxId('antigravity', DONE_SESSION), now + 1, true)
+  assert.equal(left.messages[0].leftAt, now + 1)
+  for (const [name, state] of Object.entries({ lapsed, left })) {
+    const at = now + 43_200_000 + DONE_SETTLE_MS
+    const one = settleDone(state, doneReport(now + 5), noCard, at).messages[0]
+    assert.deepEqual([one.status, one.error, one.text, one.updated, one.lapsedAt, one.leftAt], ['rejected', 'MOVED_ON', 'AB-2431-STAMP', at, undefined, undefined], name)
+    // The same session enrolling again is handed nothing.
+    assert.equal(doneTake(enrollMailbox(settleDone(state, doneReport(now + 5), noCard, at), 'antigravity', DONE_SESSION, 'IDE', at + 1, 43_200_000), at + 2).message, null, name)
+  }
+})
+
+test('a done report settles only answers to its own session', async () => {
+  const { DONE_SETTLE_MS, settleDone } = await import('../hooks/messaging.ts')
+  const now = Date.now()
+  const queued = doneQueue(doneSeed(now), 'AB-2431-OWN', now)
+  const due = now + 1 + DONE_SETTLE_MS
+  for (const report of [[{ agent: 'antigravity', session: 'a4009999', at: now + 1 }], [{ agent: 'codex', session: DONE_SESSION, at: now + 1 }], []]) {
+    assert.equal(settleDone(queued, report, noCard, due), queued, JSON.stringify(report))
+  }
+})
+
 test('a store whose bound turn or mailbox turn is not a turn id is refused', () => {
   const now = Date.now()
   const state = mailboxQueue(mailboxSeed(now), 'AB-319-STORE', 'board', now)
@@ -2581,7 +2873,8 @@ const start = async (dir, fault = '', args = ['--messages-dir', join(dir, 'messa
   }
   const call = async (path, body, headers = {}) => {
     let response
-    try { response = await fetch(new URL(path, url), { method: body === undefined ? 'GET' : 'POST', headers: { 'x-board-token': url.searchParams.get('t'), 'content-type': 'application/json', ...headers }, body: body === undefined ? undefined : JSON.stringify(body) }) }
+    const requestPath = body === undefined && path === '/api/board' ? '/api/board?shelves=all' : path
+    try { response = await fetch(new URL(requestPath, url), { method: body === undefined ? 'GET' : 'POST', headers: { 'x-board-token': url.searchParams.get('t'), 'content-type': 'application/json', ...headers }, body: body === undefined ? undefined : JSON.stringify(body) }) }
     catch (error) { throw new Error(`${error.message}${error.cause?.code ? ' (' + error.cause.code + ')' : ''} on ${path}; ${await childReport()}`, { cause: error }) }
     return { status: response.status, body: await response.json() }
   }
@@ -4054,6 +4347,23 @@ test('LAN board JSON never contains message text or receipts', async () => fixtu
   assert.equal('messaging' in response.body, false)
   assert.ok(!JSON.stringify(response.body).includes('PRIVATE MESSAGE TEXT'))
   assert.ok(!JSON.stringify(response.body).includes('receipt'))
+}, syntheticLan))
+
+test('a read of the page on the local network refuses no answer a turn did not take; the computer\'s own page does (#2431)', async () => fixture(async (board, dir) => {
+  // A finished Antigravity task whose last turn ended a minute ago, and an answer queued before it that no turn took.
+  const now = Date.now()
+  await board.close()
+  writeFileSync(join(dir, 'progress.md'), `## Synthetic\n<!-- auto session=${DONE_SESSION} agent=antigravity state=waiting updated=${new Date(now - 60_000).toISOString()} -->\n### Pick a colour\n- [ ] Waiting for the next instruction\n- [x] Read the file\n<!-- /auto session=${DONE_SESSION} -->\n`)
+  mkdirSync(join(dir, 'messages'), { recursive: true })
+  writeFileSync(join(dir, 'messages', 'messages.json'), JSON.stringify({ version: 2, ...doneQueue(doneSeed(now - 200_000), 'AB-2431-LAN', now - 120_000) }))
+  Object.assign(board, await start(dir, syntheticLan))
+  const stored = () => JSON.parse(readFileSync(join(dir, 'messages', 'messages.json'), 'utf8')).messages.find(one => one.id === 'AB-2431-LAN')
+  const lan = (await board.call('/api/lan', { address: '192.168.50.2' })).body.url
+  assert.equal((await lanCall(lan, '/api/board')).status, 200)
+  assert.equal(stored().status, 'queued')
+  const local = (await board.call('/api/board')).body.messaging.messages.find(one => one.id === 'AB-2431-LAN')
+  assert.deepEqual([local.status, local.error], ['rejected', 'MOVED_ON'])
+  assert.deepEqual([stored().status, stored().error], ['rejected', 'MOVED_ON'])
 }, syntheticLan))
 
 test('receiver polls do not keep an idle page open', async () => fixture(async board => {
@@ -10797,7 +11107,7 @@ test('every receiver record against idle, working and ended shows its line, with
     if (!canSend && state !== 'ended') assert.ok(labels.includes(s.pgCopyAnswer), label + ' ' + labels.join(' | '))
     if (!isGone) {
       const isCodexCopy = record.agent === 'codex' && line === 'nextTurn' && !canSend
-      const words = { now: record.agent === 'claude' ? s.claudeSendNow : state === 'working' ? s.serveLineNowWorking : s.serveLineNow, afterWait: s.serveLineSoon, stepEnd: record.agent === 'claude' ? s.claudeSendWorking : s.serveLineStepEnd, nextTurn: isCodexCopy ? s.serveCodexCopyHint : s.serveNextTurnHint, chatOpen: s.serveNextOpenHint, reopen: record.agent === 'openclaw' ? s.serveLineReopenOpenClaw : s.serveLineReopen, none: record.agent === 'codex' && state === 'ended' ? s.serveCodexResumePrompt : s.serveLineNone }[line]
+      const words = { now: record.agent === 'claude' ? s.claudeSendNow : state === 'working' ? s.serveLineNowWorking : s.serveLineNow, afterWait: s.serveLineSoon, stepEnd: record.agent === 'claude' ? s.claudeSendWorking : s.serveLineStepEnd, nextTurn: isCodexCopy ? s.serveCodexCopyHint : s.serveNextTurnHint, chatOpen: s.serveNextOpenHint, reopen: surface === SURFACE_IDS.codexCli ? (state === 'ended' ? s.serveLineReopenCodexEnded : s.serveLineReopenCodexCli) : record.agent === 'openclaw' ? s.serveLineReopenOpenClaw : s.serveLineReopen, none: record.agent === 'codex' && state === 'ended' ? s.serveCodexResumePrompt : s.serveLineNone }[line]
       assert.ok(page.text().includes(words), label + ' ' + words)
       assert.equal(page.text().includes(s.serveLineUnrecorded), !canSend && line !== 'none' && !isCodexCopy, label)
     }
@@ -11254,7 +11564,8 @@ const shapeStart = async () => {
   const call = async (path, body) => {
     // A long synchronous test can leave Undici's idle socket timer behind the server's.
     const headers = { 'x-board-token': url.searchParams.get('t'), 'content-type': 'application/json', connection: 'close' }
-    const response = await fetch(new URL(path, url), { method: body === undefined ? 'GET' : 'POST', headers, body: body === undefined ? undefined : JSON.stringify(body) })
+    const requestPath = body === undefined && path === '/api/board' ? '/api/board?shelves=all' : path
+    const response = await fetch(new URL(requestPath, url), { method: body === undefined ? 'GET' : 'POST', headers, body: body === undefined ? undefined : JSON.stringify(body) })
     return { status: response.status, body: await response.json() }
   }
   shapeServer = { dir, messages, call, stoppedPromise }
@@ -11496,12 +11807,13 @@ test('shape 23: every recorded surface and state agrees with the card in three l
     const model = realServeModel(view, [], s, new Set(), false, target, false, group, RECEIVER_ROUTES)
     const card = model.asks[0] ?? [...model.idle, ...model.stopped, ...model.groups.flatMap(one => one.rows)].find(one => one.title === 'Route table')
     const line = routeLine(route, surface.id)
-    const canSend = state !== 'ended' && line !== 'none' && isNote(routeRecord(route, surface.id)) && route.surfaces.includes(surface.id)
+    // Of the ended routes only the Codex CLI resume surface sends (#2037).
+    const canSend = (state !== 'ended' || surface.id === SURFACE_IDS.codexCli) && line !== 'none' && isNote(routeRecord(route, surface.id)) && route.surfaces.includes(surface.id)
     assert.equal(card.delivery !== undefined, canSend, `${record.source}/${surface.id}/${state}`)
     if (!(record.kind === 'mailbox' && state === 'ended')) {
       const name = record.agent === 'claude' ? 'Claude' : agentLabel(record.agent, s)
       const isCodexCopy = record.agent === 'codex' && line === 'nextTurn' && !canSend
-      const words = { now: record.agent === 'claude' ? s.claudeSendNow : state === 'working' ? s.serveLineNowWorking : s.serveLineNow, afterWait: s.serveLineSoon, stepEnd: record.agent === 'claude' ? s.claudeSendWorking : s.serveLineStepEnd, nextTurn: isCodexCopy ? s.serveCodexCopyHint : s.serveNextTurnHint, chatOpen: s.serveNextOpenHint, reopen: surface.id === SURFACE_IDS.codexApp ? s.serveLineReopenCodexApp : record.agent === 'openclaw' ? s.serveLineReopenOpenClaw : s.serveLineReopen, none: record.agent === 'codex' && state === 'ended' ? s.serveCodexResumePrompt : s.serveLineNone }[line]
+      const words = { now: record.agent === 'claude' ? s.claudeSendNow : state === 'working' ? s.serveLineNowWorking : s.serveLineNow, afterWait: s.serveLineSoon, stepEnd: record.agent === 'claude' ? s.claudeSendWorking : s.serveLineStepEnd, nextTurn: isCodexCopy ? s.serveCodexCopyHint : s.serveNextTurnHint, chatOpen: s.serveNextOpenHint, reopen: surface.id === SURFACE_IDS.codexApp ? s.serveLineReopenCodexApp : surface.id === SURFACE_IDS.codexCli ? (state === 'ended' ? s.serveLineReopenCodexEnded : s.serveLineReopenCodexCli) : record.agent === 'openclaw' ? s.serveLineReopenOpenClaw : s.serveLineReopen, none: record.agent === 'codex' && state === 'ended' ? s.serveCodexResumePrompt : s.serveLineNone }[line]
       assert.equal(card.line, line, `${record.source}/${surface.id}/${state}`)
       assert.ok(card.lineText.includes(words), `${record.source}/${surface.id}/${state}: ${card.lineText}`)
     }
@@ -11515,7 +11827,7 @@ test('shape 23: every recorded surface and state agrees with the card in three l
 const ROUTE_LINE_KEYS = [
   'serveNextTurnHint', 'serveQueuingNextTurn', 'serveQueuedNextTurn', 'serveQueueNextOpen', 'serveNextOpenHint', 'serveQueuingNextOpen', 'serveQueuedNextOpen',
   'serveLineNow', 'serveLineSoon', 'serveHoldWatching', 'serveHoldCannotTell', 'serveHoldBusy', 'serveHoldMayJoin', 'serveLineNowWorking', 'serveLineStepEnd',
-  'serveLineReopen', 'serveLineReopenCodexApp', 'serveLineReopenOpenClaw', 'serveLineReopenCodexCli', 'serveReopenRunning', 'serveReopenWaitingCodexApp', 'serveReopenDone', 'serveLineNone',
+  'serveLineReopen', 'serveLineReopenCodexApp', 'serveLineReopenOpenClaw', 'serveLineReopenCodexCli', 'serveLineReopenCodexEnded', 'serveReopenRunning', 'serveReopenWaitingCodexApp', 'serveReopenDone', 'serveLineNone',
   'serveCodexCopyHint', 'serveCodexResumePrompt', 'serveSendBusy', 'claudeSendNow', 'claudeSendWorking', 'agyMayJoin', 'agyHoldWaiting',
 ]
 const aiNames = () => {
@@ -11541,7 +11853,7 @@ test('route lines take no agent name, name no AI and are one sentence each, in t
       assert.equal(sentenceCount(text), 1, `${s.pgCopyAnswer} ${key} is one sentence: ${text}`)
     }
     // A line a card shows before anything is sent says what will happen, never that a message is already queued (#2051 review).
-    for (const key of ['serveLineSoon', 'serveHoldWatching', 'serveHoldCannotTell', 'serveHoldBusy', 'serveLineNow', 'serveNextTurnHint', 'serveLineReopen', 'serveLineReopenCodexApp', 'serveLineReopenOpenClaw', 'serveLineReopenCodexCli']) {
+    for (const key of ['serveLineSoon', 'serveHoldWatching', 'serveHoldCannotTell', 'serveHoldBusy', 'serveLineNow', 'serveNextTurnHint', 'serveLineReopen', 'serveLineReopenCodexApp', 'serveLineReopenOpenClaw', 'serveLineReopenCodexCli', 'serveLineReopenCodexEnded']) {
       assert.doesNotMatch(s[key], /^(Queued|已排入|先在看板|this stays|This waits|這則會在這裡等|这条会在这里等)|\bthis stays queued\b/, `${s.pgCopyAnswer} ${key}: ${s[key]}`)
     }
     // What a card shows: every route line, for every receiver's agent, state, surface, refusal and hold.

@@ -77,12 +77,16 @@ export const boardClient = address => {
       let isContested = false, isClosed = false, isPolling = false, isPollDue = false, isRetried = false, inFlight = 0, leaseUntil = registered.expires
       let saysReason = true
       // ended: the caller read its session as ended. Only then does an automatic receiver's queued message go back refused.
-      const close = async ({ ended = false } = {}) => {
-        if (isClosed) return
+      // Every call returns the first call's goodbye, so no caller hears the connection is closed before the board has it: a
+      // poll's own close can come first, and a receiver that stops then waits for it (#2037). A later call's `ended` is not
+      // sent, since the board ends the connection on the first goodbye and refuses a second; what an automatic receiver left
+      // queued is then refused at the leave limit instead of at once (#318).
+      let closing
+      const close = ({ ended = false } = {}) => closing ??= (async () => {
         isClosed = true
         clearInterval(timer)
         await call('disconnect', { ...credentials, turn, ...(ended === true ? { ended: true } : {}) }).catch(() => undefined)
-      }
+      })()
       const receipt = (message, status, reply, error) => call('receipt', { ...credentials, id: message.id, nonce: message.nonce, status, ...(reply === undefined ? {} : { reply }), ...(error === undefined ? {} : { error }) })
       const processMessage = async message => {
         let hasStarted = false

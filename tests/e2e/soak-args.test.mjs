@@ -364,20 +364,21 @@ describe('L6 soak arguments', () => {
     }
   })
 
-  test('L6 soak arguments: memory after a long archive that was not measured is the known slowness only while file operations fail, and a measured rise still fails', () => {
+  test('L6 soak arguments: memory after a long archive that was not measured is the known slowness only while file operations fail, and a measured climb still fails', () => {
     const megabyte = 1048576
-    const unmeasured = { before: 390 * megabyte, after: undefined, settled: 1, needed: 3, settleSeconds: 20, archiveMinutes: 15.5, hold }
+    const unmeasured = { before: 390 * megabyte, after: undefined, settled: 1, needed: 3, fewestRequests: 600, settleSeconds: 20, archiveMinutes: 15.5, hold }
     const known = levelOutcome({ ...unmeasured, isOpsHeld: true })
     assert.equal(known.ok, false)
     assert.equal(known.hold, hold)
     assert.match(known.line, /^Not measured: the archive ran 15\.5 min, so 1 memory lines came after it and 3 are needed; the page server's known slowness explains it, since the file-operation check fails\.$/)
     assert.deepEqual(levelOutcome({ ...unmeasured, isOpsHeld: false }), { skipped: 'Only 1 memory lines came from 20 s after the archive on, 3 are needed.' })
-    // Measured: a rise past the limit fails whatever the file-operation check says, and a level line passes.
-    const rise = levelOutcome({ ...unmeasured, after: 500 * megabyte, settled: 3, isOpsHeld: true })
-    assert.equal(rise.ok, false)
-    assert.equal(rise.hold, undefined)
-    assert.match(rise.line, /^The page server's highest memory was 390 MB up to the end of the archive and 500 MB after it \(limit 439 MB\)\.$/)
-    assert.equal(levelOutcome({ ...unmeasured, after: 379 * megabyte, settled: 3, isOpsHeld: true }).ok, true)
+    // Measured: a climb past the limit fails whatever the file-operation check says, and a level line passes.
+    const line = bytesPerRequest => Array.from({ length: 3 }, (_, one) => ({ requests: 5000 + one * 500, bytes: 300 * megabyte + bytesPerRequest * one * 500 }))
+    const climb = levelOutcome({ ...unmeasured, after: 500 * megabyte, settled: 3, points: line(8192), isOpsHeld: true })
+    assert.equal(climb.ok, false)
+    assert.equal(climb.hold, undefined)
+    assert.match(climb.line, /^The page server's highest memory was 390 MB up to the end of the archive and 500 MB after it; from 20 s after the archive on, a straight line through 3 memory lines over 1,000 requests, each taken after a full collection, rose 8,192 bytes per request \(limit 1,024\); the lines lay within 0\.0 KB of it\.$/)
+    assert.equal(levelOutcome({ ...unmeasured, after: 500 * megabyte, settled: 3, points: line(0), isOpsHeld: true }).ok, true)
   })
 
   // Eleven memory lines, 300 messages apart from the 2,000th to the 5,000th, around 20 MB with noise
@@ -424,6 +425,56 @@ describe('L6 soak arguments', () => {
     assert.equal(liveMemoryLevel(cleanLine(0, 5)).skipped, undefined)
     assert.match(liveMemoryLevel(cleanLine(0, 4)).skipped, /^Only 1,500 messages were sent between the first and last of 4 memory lines/)
   })
+  // The page server's memory lines from 20 s after the archive on, as the soak hands them over: its requests
+  // so far and the heap it still held after a full collection. Twelve lines 120 requests apart, around 40 MB,
+  // with up to 0.3 MB of noise from one line to the next.
+  const serveNoise = [0.2, -0.3, 0.1, -0.2, 0.3, -0.1, 0.25, -0.25, 0.05, -0.15, 0.3, -0.2].map(mb => mb * megabyte)
+  const serveLines = (bytesPerRequest, { apart = 120 } = {}) => serveNoise.map((spread, line) => ({ requests: 4000 + line * apart, bytes: 40 * megabyte + spread + bytesPerRequest * line * apart }))
+  const serveRun = { before: 140 * megabyte, settled: 12, needed: 6, fewestRequests: 600, settleSeconds: 20, archiveMinutes: 2.5, isOpsHeld: false, hold }
+
+  test('L6 soak arguments: server memory that rose once after the archive and then holds passes, and one that keeps climbing fails even when it stays under the old limit', () => {
+    // Resident memory went up 30 MB once, past the old limit (1.1 * 140 + 10 = 164 MB), while what the server
+    // still holds after a full collection stays level: the page server rose once and holds.
+    const rose = levelOutcome({ ...serveRun, after: 170 * megabyte, points: serveLines(0) })
+    assert.equal(rose.ok, true, rose.line)
+    assert.match(rose.line, /^The page server's highest memory was 140 MB up to the end of the archive and 170 MB after it; from 20 s after the archive on, a straight line through 12 memory lines over 1,320 requests, each taken after a full collection, rose -24 bytes per request \(limit 1,024\); the lines lay within \d+ KB of it\.$/)
+    // 3 KB kept for each request is 4 MB over the 1,320 requests. Resident memory ends at 150 MB, under the
+    // old limit, so the old rule passed it; the fitted line rises about 3,000 bytes per request and fails.
+    const climb = levelOutcome({ ...serveRun, after: 150 * megabyte, points: serveLines(3072) })
+    assert.equal(climb.ok, false, climb.line)
+    assert.equal(climb.hold, undefined)
+    assert.equal(climb.isUnheld, undefined)
+    assert.match(climb.line, /rose 3,0\d\d bytes per request \(limit 1,024\)/)
+    // A climb fails whatever the file-operation check says, since the slowness it holds does not explain it.
+    assert.equal(levelOutcome({ ...serveRun, after: 150 * megabyte, points: serveLines(3072), isOpsHeld: true }).hold, undefined)
+  })
+
+  test('L6 soak arguments: the page server may keep up to 1,000 bytes for each request after the archive, and memory that falls is level', () => {
+    // No noise, ten lines 100 requests apart: the slope is exact and the limit sits between 1,000 and 1,100.
+    const exact = bytesPerRequest => Array.from({ length: 10 }, (_, line) => ({ requests: 4000 + line * 100, bytes: 40 * megabyte + bytesPerRequest * line * 100 }))
+    const run = { ...serveRun, settled: 10, after: 150 * megabyte }
+    assert.equal(levelOutcome({ ...run, points: exact(1000) }).ok, true)
+    assert.equal(levelOutcome({ ...run, points: exact(1100) }).ok, false)
+    assert.equal(levelOutcome({ ...run, points: exact(-20000) }).ok, true)
+  })
+
+  test('L6 soak arguments: page server memory over too few requests is not measured, and lines with no reading after a full collection are the soak\'s own failure', () => {
+    // Twelve lines, but only 440 requests between the first and last of them where 600 are needed.
+    const short = serveLines(3072, { apart: 40 })
+    assert.deepEqual(levelOutcome({ ...serveRun, after: 150 * megabyte, points: short }), { skipped: 'Only 440 requests were served between the first and last of 12 memory lines from 20 s after the archive on, 600 are needed.' })
+    // While the file-operation check fails and is held, that gap is the known slowness.
+    const held = levelOutcome({ ...serveRun, after: 150 * megabyte, points: short, isOpsHeld: true })
+    assert.equal(held.ok, false)
+    assert.equal(held.hold, hold)
+    assert.match(held.line, /^Not measured: the archive ran 2\.5 min, so only 440 requests were served between the first and last of the 12 memory lines after it and 600 are needed; the page server's known slowness explains it, since the file-operation check fails\.$/)
+    // A line the probe wrote without a reading after a full collection is not a line, and no known slowness explains that.
+    const blind = levelOutcome({ ...serveRun, after: 150 * megabyte, points: serveLines(0).map(one => ({ ...one, bytes: Number.NaN })), isOpsHeld: true })
+    assert.equal(blind.ok, false)
+    assert.equal(blind.isUnheld, true)
+    assert.equal(blind.hold, undefined)
+    assert.match(blind.line, /^12 of the 12 memory lines after the archive had no reading after a full collection, so this could not be measured\.$/)
+  })
+
   test('L6 soak arguments: a leftover process of the hook load is one the run started, found by its parent chain or by the world folder in its command line, never the run, its lister or another world', () => {
     const world = String.raw`C:\Users\RUNNER~1\AppData\Local\Temp\agent-board-e2e-AbC123`
     const list = [

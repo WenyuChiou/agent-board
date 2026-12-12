@@ -1,8 +1,10 @@
 // The Codex desktop app receiver (#557): a board reply to an idle Codex app conversation runs that conversation's next
 // turn in the background with Codex's own resume command, once the app no longer holds it. Synthetic data only: a stand-in
-// board client and a stand-in run, so no Codex program, Codex home or board server is touched.
+// board client (or, where its timing matters, the real one against a stand-in board on 127.0.0.1) and a stand-in run, so no
+// Codex program, Codex home or board server is touched.
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
+import { createServer } from 'node:http'
 import { registerHooks } from 'node:module'
 import { test } from 'node:test'
 
@@ -26,6 +28,7 @@ const { routeText } = await import('../hooks/serve.ts')
 const { checkLiveResumeRecord, disallowedPermissionFlag, runBackgroundProcess } = await import('../scripts/background-resume.ts')
 const { CODEX_APP_ORIGINATOR, isWriterHeld, startCodexAppReceiver } = await import('../scripts/codex-app-receiver.ts')
 const { messagingReceiver } = await import('../hooks/receivers/codex-app.ts')
+const { boardClient } = await import('../scripts/message-client.mjs')
 
 const THREAD = '11111111-2222-4333-8444-555555555555'
 const OTHER = '66666666-7777-4888-8999-aaaaaaaaaaaa'
@@ -533,6 +536,50 @@ test('a board that stops during a run lets go of its connections, leaves the Cod
   assert.equal(await reply, `ACK ${NONCE} Blue it is.`)
   assert.equal(app.sending(), 0)
   assert.deepEqual(cb.said, ['starting', 'begin'])
+})
+
+// #2037, Greptile on c8966dd6: a registration can take over a queued answer before board.attach() returns. A board that stops
+// then must still say goodbye on that connection, and its stop waits for that goodbye, so the next board keeps the answer.
+test('a board that stops while a conversation is being attached waits for that attach, and stops only once the board has its goodbye', async () => {
+  // The real board client, since its own first poll is what overlaps the receiver's goodbye (round 3 on #2131): that poll
+  // finds the receiver stopped and closes the connection, so the receiver's close comes second and must wait for the first.
+  const said = []
+  let open, called
+  const gate = new Promise(done => { open = done })
+  const isRegistering = new Promise(done => { called = done })
+  const server = createServer((req, res) => {
+    let raw = ''
+    req.on('data', chunk => { raw += chunk })
+    req.on('end', async () => {
+      const action = new URL(req.url, 'http://127.0.0.1').pathname.split('/').pop()
+      const answer = body => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)) }
+      // The board took the registration; its answer is still on the way when the board stops.
+      if (action === 'register') { called(); await gate; said.push('registered'); return answer({ id: 'conn-app', secret: 'synthetic-secret', expires: Date.now() + 60_000 }) }
+      // The goodbye takes a moment to save, as a store write does.
+      if (action === 'disconnect') { said.push('goodbye asked'); await new Promise(done => setTimeout(done, 200)); said.push('goodbye saved'); return answer({ ok: true }) }
+      if (action === 'poll') return answer({ messages: [], leaseMs: 60_000 })
+      answer({ ok: true })
+    })
+  })
+  await new Promise(done => server.listen(0, '127.0.0.1', done))
+  try {
+    const url = `http://127.0.0.1:${server.address().port}/?t=synthetic`
+    const app = startCodexAppReceiver({
+      boardUrl: url, client: boardClient(url), executable: EXE, tickMs: 60_000, sessions: () => [{ id: THREAD, dir: DIR }], stateOf: () => 'idle', env: {},
+      run: async () => answered,
+    })
+    const ticked = app.tick()
+    await isRegistering
+    const stopped = app.kill().then(() => { said.push('stopped') })
+    open()
+    await stopped
+    await ticked
+    // Once on the board, never twice, and the stop is over only after the board saved it.
+    assert.deepEqual(said, ['registered', 'goodbye asked', 'goodbye saved', 'stopped'])
+  } finally {
+    server.closeAllConnections?.()
+    await new Promise(done => server.close(done))
+  }
 })
 
 test('a conversation that leaves the board\'s list with no run in flight is let go, not read as ended', async () => {

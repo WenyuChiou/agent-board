@@ -249,7 +249,7 @@ const hookLoad = async ({ out, isStdinStop }) => {
       for (const one of expected) if (queued.has(one.id)) one.isQueued = true
     }
     const observerEnd = new AbortController()
-    const board = new URL('/api/board', server.url)
+    const board = new URL('/api/board?shelves=all', server.url)
     const observe = async () => {
       while (!observerEnd.signal.aborted) {
         if (expected.size === 0) { await sleep(OBSERVE_GAP_MS); continue }

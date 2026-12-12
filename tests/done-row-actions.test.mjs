@@ -22,7 +22,7 @@ const { collectFinished } = await import('../hooks/board-json.ts')
 const { parseProgress, STALE_MS } = await import('../hooks/parse.ts')
 const { deriveRowState, livenessOf } = await import('../hooks/row-state.ts')
 const { blockKey, hostHashOf } = await import('../hooks/session-liveness.ts')
-const { serveAction, serveModel, servePage, sessionState } = await import('../hooks/serve.ts')
+const { doneSettle, serveAction, serveModel, servePage, sessionState } = await import('../hooks/serve.ts')
 const { EN } = await import('../hooks/strings-en.ts')
 const { buildView } = await import('../hooks/view.ts')
 
@@ -108,7 +108,8 @@ const startBoard = async (initialProgress, now = NOW) => {
         'x-board-token': token,
         ...(body === undefined ? {} : { 'content-type': 'application/json' }),
       }
-      const req = request({ host: '127.0.0.1', port, method, path: target, headers: sent, agent: false }, res => {
+      const requestPath = method === 'GET' && target === '/api/board' ? '/api/board?shelves=all' : target
+      const req = request({ host: '127.0.0.1', port, method, path: requestPath, headers: sent, agent: false }, res => {
         let data = ''
         res.setEncoding('utf8')
         res.on('data', chunk => { data += chunk })
@@ -481,4 +482,148 @@ test('terminal board retains unconfirmed done rows past 7 days and executes d a 
   assert.ok(recentScreen.includes('› ✓ demo › Recent waiting done'))
   assert.equal(boardKey(recentState, 'd', items, EN).action?.type, 'done')
   assert.equal(boardKey(recentState, 'a', items, EN).action?.type, 'archive')
+})
+
+// #2431: a Done row keeps the status of the last message the board sent to its session, as every other row does, on the page,
+// the terminal board and --json alike.
+const DONE_TO = 'antigravity:a4000001'
+const doneMessage = fields => ({
+  id: 'AB-2431', target: `mailbox_${'0'.repeat(24)}`, turn: 'session', from: 'board', to: DONE_TO, text: '', origin: 'local',
+  status: 'rejected', error: 'MOVED_ON', reply: '', hops: 1, claimed: 0, updated: NOW - 4 * MIN, answers: 'question-2431', ...fields,
+})
+const MESSAGE_STATES = [
+  ['queued', { status: 'queued', error: '', text: 'Blue' }, 'queued'],
+  ['moved on', {}, 'notDelivered'],
+  ['handed over before the report', { status: 'accepted', error: '', updated: NOW - 6 * MIN }, 'answered'],
+]
+const messagedModel = (source, message, isLan = false) => {
+  const view = buildView(parseProgress(source), [], null, NOW, 0, {}, EN)
+  const messaging = { connections: [], mailboxes: [], messages: [message] }
+  return { view, messaging, model: serveModel(view, [], EN, new Set(), isLan, isLan ? undefined : messaging, false, GROUP) }
+}
+
+test('a finished row carries the receipt line of the last message to its session and the LAN page carries none', async () => {
+  for (const [name, fields, state] of MESSAGE_STATES) {
+    const { model } = messagedModel(block(), doneMessage(fields))
+    assert.equal(model.finished.length, 1, name)
+    const receipt = model.finished[0].receipt
+    assert.equal(receipt?.id, 'AB-2431', name)
+    assert.equal(receipt.shown.state, state, name)
+    // The recent copy of the same task says the same.
+    assert.deepEqual(model.recent.find(one => one.key === model.finished[0].key)?.receipt, receipt, name)
+    const dom = await pageDom(servePage(EN, 'synthetic'), model)
+    openBoardView(dom, 'all', EN.pgDone)
+    assert.ok(dom.node('board').readText.includes(receipt.shown.line), `${name}: ${dom.node('board').readText}`)
+  }
+  assert.equal(messagedModel(block(), doneMessage({})).model.finished[0].receipt.shown.line, EN.statusNotDelivered(EN.statusWhyMovedOn))
+  // A message to another session is not this row's.
+  assert.equal(messagedModel(block(), doneMessage({ to: 'antigravity:a4009999' })).model.finished[0].receipt, undefined)
+  // The page on the local network shows no receipt, nor the message's words.
+  const lan = messagedModel(block(), doneMessage({ status: 'queued', error: '', text: 'Blue' }), true).model
+  assert.equal(lan.finished[0].receipt, undefined)
+  assert.ok(!JSON.stringify(lan).includes('AB-2431'))
+})
+
+test('a block gives a turn-end report only once its turn is over and its stamp is not ahead of the clock, Done or not', () => {
+  const reportOf = source => doneSettle(buildView(parseProgress(source), [], null, NOW, 0, {}, EN))
+  // A block whose turn ended with its work done: the report is the block's own time.
+  const ended = reportOf(block({ ageMin: 3 }))
+  assert.deepEqual(ended.reports, [{ agent: 'antigravity', session: 'a4000001', at: NOW - 3 * MIN }])
+  // A turn that ended with work still open reports too: its task is not Done, but the turn that could take an answer is over.
+  const open = buildView(parseProgress(block({ ageMin: 3, steps: ['- [x] Read the file', '- [ ] Count the lines'] })), [], null, NOW, 0, {}, EN)
+  assert.equal((open.finished ?? []).length, 0)
+  assert.deepEqual(doneSettle(open).reports, [{ agent: 'antigravity', session: 'a4000001', at: NOW - 3 * MIN }])
+  // Still at work, with every step ticked: Done on the board, but its turn may still take the answer.
+  const working = buildView(parseProgress(block({ state: 'working', steps: ['- [x] Read the file', '- [x] Count the lines'] })), [], null, NOW, 0, {}, EN)
+  assert.equal(working.finished.length, 1)
+  assert.deepEqual(doneSettle(working).reports, [])
+  // A block at work and quiet past the stale time may still be running its turn: only a process the board found gone ends it.
+  const quiet = block({ state: 'working', ageMin: 30, steps: ['- [x] Read the file', '- [x] Count the lines'], extraAttrs: `agentPid=42424 agentStarted=${NOW - 60 * MIN} host=${HOST}` })
+  assert.deepEqual(doneSettle(modelOf(quiet, { staleMs: 10 * MIN }).view).reports, [])
+  const gone = new Set([blockKey(parseProgress(quiet)[0].tasks[0].auto)])
+  assert.deepEqual(doneSettle(modelOf(quiet, { staleMs: 10 * MIN, gone }).view).reports, [{ agent: 'antigravity', session: 'a4000001', at: NOW - 30 * MIN }])
+  // A stamp ahead of the board's clock says nothing of when the turn ended.
+  const ahead = buildView(parseProgress(block({ ageMin: -60 })), [], null, NOW, 0, {}, EN)
+  assert.equal(ahead.finished.length, 1)
+  assert.deepEqual(doneSettle(ahead).reports, [])
+  // A resumed session reports under the id its messages are sent to; hand-kept work reports nothing.
+  assert.deepEqual(reportOf(block({ agent: 'codex', resume: '019a0000-0000-7000-8000-000000002431' })).reports, [{ agent: 'codex', session: '019a0000-0000-7000-8000-000000002431', at: NOW - 5 * MIN }])
+  assert.deepEqual(reportOf('## demo\n\n### Hand-kept\n- [x] Read the file\n').reports, [])
+  // A question with a card (Needs you, or a kept shelf, which shows its answer by question id) keeps its answer, and so does
+  // one whose card was hidden, which still asks (#2445); one with no card does not.
+  const view = buildView(parseProgress(block()), [], null, NOW, 0, {}, EN)
+  const carded = doneSettle({ ...view, waiting: [{ questionId: 'question-waiting' }], reminder: [{ questionId: 'question-reminder' }], older: [{ questionId: 'question-older' }], hidden: [{ questionId: 'question-hidden' }] })
+  for (const id of ['question-waiting', 'question-reminder', 'question-older', 'question-hidden']) assert.equal(carded.isShown(id), true, id)
+  assert.equal(carded.isShown('question-not-on-the-board'), false)
+})
+
+test('a Done row offers Copy of an answer that was not delivered, also on a page opened later, and no Send again', async () => {
+  const { enrollMailbox } = await import('../hooks/hook-messages.ts')
+  const { pruneMessages, queueMessage, settleDone } = await import('../hooks/messaging.ts')
+  const enrolled = enrollMailbox({ messages: [] }, 'antigravity', 'a4000001', 'IDE', NOW - 10 * MIN, 43_200_000)
+  const mailbox = enrolled.mailboxes[0]
+  const asking = block({ ageMin: 6, steps: ['- [x] Read the file', '- [?] Blue or green?'] })
+  const askView = buildView(parseProgress(asking), [], null, NOW, 0, {}, EN)
+  const askModel = serveModel(askView, [], EN, new Set(), false, { connections: [], mailboxes: [mailbox], messages: [] }, false, GROUP)
+  assert.equal(askModel.asks[0].send, 'mailbox')
+  const dom = await pageDom(servePage(EN, 'synthetic'), askModel, async () => ({ ok: true, json: async () => ({ ok: true }) }))
+  // The person writes the answer on the card and queues it for the session's next turn.
+  dom.cards().flatMap(card => dom.buttons(card)).find(one => one.textContent === EN.pgWriteOwn).click()
+  dom.cards().flatMap(card => dom.inputs(card))[0].value = 'Blue'
+  const queue = dom.cards().flatMap(card => dom.buttons(card)).find(one => one.textContent === EN.serveQueueNextTurn('Antigravity'))
+  assert.ok(queue, dom.cards().flatMap(card => dom.buttons(card)).map(one => one.textContent).join(' | '))
+  queue.click()
+  await dom.flush()
+  const sent = dom.requests.find(one => one.body?.type === 'message')
+  assert.equal(sent?.body.text, 'Blue')
+  // The next turn did not take it and wrote the task done; the board refused the answer as moved on, and saved it.
+  const doneView = buildView(parseProgress(block({ ageMin: 2 })), [], null, NOW, 0, {}, EN)
+  const queued = queueMessage(enrolled, { id: sent.body.id, target: mailbox.id, turn: 'session', text: 'Blue', answers: 'question-2431' }, 'board', mailbox, NOW - 5 * MIN).state
+  const settle = doneSettle(doneView)
+  const saved = pruneMessages(settleDone(queued, settle.reports, settle.isShown, NOW), NOW)
+  const refused = saved.messages.find(one => one.id === sent.body.id)
+  assert.deepEqual([refused.status, refused.error], ['rejected', 'MOVED_ON'])
+  const doneModel = serveModel(doneView, [], EN, new Set(), false, { connections: [], mailboxes: [mailbox], messages: saved.messages }, false, GROUP)
+  await dom.redraw(doneModel)
+  openBoardView(dom, 'all', EN.pgDone)
+  const board = dom.node('board')
+  assert.ok(board.readText.includes(EN.statusNotDelivered(EN.statusWhyMovedOn)), board.readText)
+  const labels = dom.buttons(board).map(one => one.textContent)
+  assert.equal(labels.includes(EN.serveRetry), false)
+  const copy = dom.buttons(board).find(one => one.textContent === EN.serveCopyMessage)
+  assert.ok(copy, labels.join(' | '))
+  copy.click()
+  await dom.flush()
+  assert.deepEqual(dom.copied, ['Blue'])
+  // A page opened later copies the same words, which the store keeps while the row is under Done recently.
+  const later = await pageDom(servePage(EN, 'synthetic'), doneModel)
+  openBoardView(later, 'all', EN.pgDone)
+  assert.ok(later.node('board').readText.includes(EN.statusNotDelivered(EN.statusWhyMovedOn)))
+  const laterCopy = later.buttons(later.node('board')).find(one => one.textContent === EN.serveCopyMessage)
+  assert.ok(laterCopy, later.buttons(later.node('board')).map(one => one.textContent).join(' | '))
+  laterCopy.click()
+  await later.flush()
+  assert.deepEqual(later.copied, ['Blue'])
+  // A message whose words are gone (another refusal, or past Done recently) shows the line alone on a page that did not send it.
+  const bare = serveModel(doneView, [], EN, new Set(), false, { connections: [], mailboxes: [mailbox], messages: [{ ...refused, text: '' }].map(({ wordsUntil: _wordsUntil, ...one }) => one) }, false, GROUP)
+  const other = await pageDom(servePage(EN, 'synthetic'), bare)
+  openBoardView(other, 'all', EN.pgDone)
+  assert.ok(other.node('board').readText.includes(EN.statusNotDelivered(EN.statusWhyMovedOn)))
+  assert.equal(other.buttons(other.node('board')).some(one => one.textContent === EN.serveCopyMessage), false)
+})
+
+test('a done recently line on the terminal board shows the same message status as the page', () => {
+  for (const [name, fields] of MESSAGE_STATES) {
+    const { view, model, messaging } = messagedModel(block(), doneMessage(fields))
+    const line = model.finished[0].receipt.shown.line
+    const text = boardText(view, [], EN, { width: 160, isColor: false, messaging })
+    assert.ok(text.includes(`    ${line}`), `${name}: ${text}`)
+    const items = boardItems(view, [], false, false, false)
+    const screen = boardScreen(view, [], pinned({ ...emptyBoardState, selected: 0 }, items), EN, { width: 160, isColor: false, messaging })
+    assert.ok(screen.includes(line), `${name}: ${screen}`)
+  }
+  // With no message, the Done line adds nothing.
+  const { view } = messagedModel(block(), doneMessage({ to: 'antigravity:a4009999' }))
+  const quiet = boardText(view, [], EN, { width: 160, isColor: false, messaging: { connections: [], mailboxes: [], messages: [] } })
+  assert.equal(quiet, boardText(view, [], EN, { width: 160, isColor: false }))
 })

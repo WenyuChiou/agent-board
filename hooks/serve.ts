@@ -1,7 +1,7 @@
 import type { AskKind } from './ask'
 import { answersOf, boardItems, fingerprint, guardStep, olderKey, remainingInbox } from './board'
 import type { BoardItem, PendingTurn } from './board'
-import { clipLine, LABEL_ROOM, LINE_ROOM } from './clip'
+import { clipLine, LABEL_ROOM, LINE_ROOM, LIST_ROOM } from './clip'
 import { groupBoard } from './grouping'
 import { NEEDS_SHOWN } from './question-aging'
 import type { Bucket, Card, GroupedQuestion, GroupedTask, Quiet, RepoOf } from './grouping'
@@ -22,7 +22,7 @@ import { RESUME } from './parse'
 import { isLiveAsk, PROJECT_SHOWN, relativeTime, replyHint, rowNeedsYou, wayBackText } from './view'
 import type { RowState as DerivedRowState } from './row-state'
 import type { AgentTarget, StepRef, TaskRef, View, WaitingItem } from './view'
-import type { Connection, HoldReason, Message, ReceiverRoutes, RouteLine, RowState, SendDecision } from './messaging'
+import type { Connection, DoneReport, HoldReason, Message, ReceiverRoutes, RouteLine, RowState, SendDecision } from './messaging'
 import { deliveryTargets } from './hook-messages'
 import { address, CODEX_LEAST_VERSION, ENDED_UNCERTAIN_ERRORS, holdRoutes, isEndedUncertain, isMailboxSurfaceLost, isMailboxTarget, isOpen, isRecordedRoute, sendDecision, sidecarRoutes, SURFACE_IDS, UNCONFIRMED } from './messaging'
 import { RECEIVER_ROUTES } from './receiver-routes'
@@ -98,13 +98,32 @@ const sessionRows = (value: unknown, found: Record<string, unknown>[] = [], seen
   return found
 }
 // Conflicting rows cannot establish a session's state, even if one happens to appear first.
-export const sessionState = (view: View, agent: string, session: string): RowState | undefined => {
-  const name = agent || 'claude'
-  const states = sessionRows(view)
-    .filter(one => ((one.agent as string | undefined) || 'claude') === name && one.nativeSession === session)
-    // A task row has steps; a question has only the state its session was in when it asked.
-    .map(one => 'steps' in one ? rowState(one as Parameters<typeof rowState>[0]) : stateOf(one.auto as Parameters<typeof stateOf>[0], (one.target as AgentTarget | null | undefined)?.isClosed === true))
-  return states.length > 0 && states.every(state => state === states[0]) ? states[0] : undefined
+// The view is walked once, and each session's rows are kept under its agent and id (#2143): walking the
+// whole view for every row made a board of a few hundred rows spend most of an answer here.
+export const sessionStates = (view: View): ((agent: string, session: string) => RowState | undefined) => {
+  const bySession = new Map<string, Record<string, unknown>[]>()
+  for (const one of sessionRows(view)) {
+    const id = `${(one.agent as string | undefined) || 'claude'}\n${one.nativeSession as string}`
+    const held = bySession.get(id)
+    if (held === undefined) bySession.set(id, [one])
+    else held.push(one)
+  }
+  return (agent, session) => {
+    const states = (bySession.get(`${agent || 'claude'}\n${session}`) ?? [])
+      // A task row has steps; a question has only the state its session was in when it asked.
+      .map(one => 'steps' in one ? rowState(one as Parameters<typeof rowState>[0]) : stateOf(one.auto as Parameters<typeof stateOf>[0], (one.target as AgentTarget | null | undefined)?.isClosed === true))
+    return states.length > 0 && states.every(state => state === states[0]) ? states[0] : undefined
+  }
+}
+export const sessionState = (view: View, agent: string, session: string): RowState | undefined => sessionStates(view)(agent, session)
+// What the board's store needs to refuse an answer that a turn ended without taking (#2431, settleDone in
+// hooks/messaging.ts): each agent session, its task Done or not, with the time its block said the turn was over, and whether
+// a question still has a card that shows its answer's status (Needs you, or the kept shelves, which carry it by question id).
+// A hidden card counts too: hiding a card (the page on the local network can) does not stop its question asking (#2445).
+export const doneSettle = (view: View): { reports: DoneReport[]; isShown: (questionId: string) => boolean } => {
+  const reports = view.turnEnds ?? []
+  const shown = new Set([...view.waiting, ...view.hidden, ...(view.reminder ?? []), ...(view.older ?? [])].flatMap(item => item.questionId === undefined ? [] : [item.questionId]))
+  return { reports, isShown: questionId => shown.has(questionId) }
 }
 const codexResumeHint = (agent: string, state: RowState | undefined, s: Strings): string => agent === 'codex' && state === 'ended' ? s.serveCodexResumePrompt : ''
 // Enrollment can lag the board opening; Copy-only active Codex cards explain the same next-turn limit either way.
@@ -139,7 +158,8 @@ export const routeText = (line: RouteLine, canSend: boolean, agent: string, s: S
     // The Codex desktop app receiver runs the turn only once the app has let go of the conversation (#557): its card says so.
     // An OpenClaw chat that is open does not show a background turn until it is opened again (#2039).
     // A Codex terminal session whose window closed is resumed the same way, and its reply waits while Codex holds it (#2037).
-    : line === 'reopen' ? (agent === 'codex' && surface === SURFACE_IDS.codexApp ? s.serveLineReopenCodexApp : agent === 'codex' && surface === SURFACE_IDS.codexCli ? s.serveLineReopenCodexCli : agent === 'openclaw' ? s.serveLineReopenOpenClaw : s.serveLineReopen)
+    // One the daemon ended says what Send does, not that its window is closed, which the board cannot know.
+    : line === 'reopen' ? (agent === 'codex' && surface === SURFACE_IDS.codexApp ? s.serveLineReopenCodexApp : agent === 'codex' && surface === SURFACE_IDS.codexCli ? (state === 'ended' ? s.serveLineReopenCodexEnded : s.serveLineReopenCodexCli) : agent === 'openclaw' ? s.serveLineReopenOpenClaw : s.serveLineReopen)
     : s.serveLineNone
   return canSend || line === 'none' ? text : `${text} ${s.serveLineUnrecorded}`
 }
@@ -357,7 +377,7 @@ export type ServeRetained = { key: string; canHide: boolean; unhideKey?: string;
 export type ServeTurn = { key: string; project: string; agent: string; text: string; isQuestion: boolean; info: string; at?: number; isClosed?: true }
 
 export type GroupOptions = { now: number; repoOf: RepoOf; versions: { board: string; package: string | null }; unreadable: readonly string[]; sendable?: ReadonlySet<string>; olderScript?: { update: 'setup' | 'plugin'; command?: string; lanCommand?: string } }
-type ServeDone = { project: string; title: string; line?: string; when: string; questions?: string[]; key?: string; agent?: string; isOwn?: true; surface?: string; dir?: string | null; at?: number; canArchive?: boolean; canConfirm?: boolean; resume?: string | null; fp?: string }
+type ServeDone = { project: string; title: string; line?: string; when: string; questions?: string[]; key?: string; agent?: string; isOwn?: true; surface?: string; dir?: string | null; at?: number; canArchive?: boolean; canConfirm?: boolean; resume?: string | null; fp?: string; receipt?: Receipt }
 type PageRef = { key: string; kind: 'question' | 'stuck' | 'task'; agent: string; project: string; repo: string; at: number; sourceKey?: string; waitsOnOthers?: true; isAnswerableEarlier?: true }
 type PageBucket = { counts: Bucket['counts']; cards: PageRef[]; open: PageRef[]; stopped: PageRef[]; done: PageRef[]; older: PageRef[]; olderLabel: string; waitingOthers: PageRef[]; waitingOthersLabel: string }
 type PageView = {
@@ -590,7 +610,7 @@ export const codexWaitLine = (until: number, now: number, s: Strings) => ({ line
 
 export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strings = ZH_TW, sending: ReadonlySet<string> = new Set(), isLan = false, messaging?: Messaging, allowResume = false, group?: GroupOptions, routes: readonly ReceiverRoutes[] = RECEIVER_ROUTES): ServeModel => {
   const isSending = (target: AgentTarget | null): boolean => target !== null && sending.has(sendKey(target))
-  const stateOfSession = (agent: string, session: string): RowState | undefined => sessionState(view, agent, session)
+  const stateOfSession = sessionStates(view)
   // A live connection hides its session's mailbox only on a route its record shows for the session's state now (#318).
   const offered = sidecarRoutes(routes, messaging?.sidecar === true)
   // A hold's route belongs to its own session, so it is left out here and added back for the one target that holds (decisionFor).
@@ -680,7 +700,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
       const baseMode = isManual ? 'none' : sendMode(ask.agent, ask.target)
       // The receiver's record picks the line; a route it has not shown live keeps the card on Copy, and the
       // delivery is left off it so the page has nothing to send to.
-      const askState = sessionState(view, ask.agent, ask.nativeSession ?? '')
+      const askState = stateOfSession(ask.agent, ask.nativeSession ?? '')
       const route = found === undefined ? undefined : decisionFor(found)
       const connection = route?.canSend === true ? found : undefined
       const mode = connection ? (connection.scope === 'mailbox' ? 'mailbox' : 'connected') : found ? 'none' : isContested || !allowResume && baseMode === 'send' ? 'open' : baseMode
@@ -760,7 +780,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
       const found = isLan ? undefined : reachable(row.agent, row.nativeSession, row.target, targets)
       const isContested = !isLan && found === undefined && (messaging?.connections.some(one => one.agent === (row.agent || 'claude') && one.session === row.nativeSession) ?? false)
       const baseMode = row.target === null ? (row.auto === null ? 'none' : row.agent === '' ? 'claude' : 'none') : sendMode(row.agent, row.target)
-      const state = sessionState(view, row.agent, row.nativeSession ?? '')
+      const state = stateOfSession(row.agent, row.nativeSession ?? '')
       const route = found === undefined ? undefined : decisionFor(found)
       const connection = route?.canSend === true ? found : undefined
       const mode = connection ? (connection.scope === 'mailbox' ? 'mailbox' : 'connected') : found ? 'none' : isContested || !allowResume && baseMode === 'send' ? 'open' : baseMode
@@ -919,6 +939,9 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
       ...item,
       key: `row:${item.key}`,
       ...(doneSurface === undefined ? {} : { surface: doneSurface }),
+      // A Done row keeps the status of the last message to its session, as every other row does (#2431): an answer its
+      // last turn did not take reads Not delivered here once the board refuses it, instead of leaving with its card.
+      ...(isLan || item.isOwn ? {} : rowReceipt(item.agent, sessionId, messaging?.messages ?? [], group?.now ?? 0, s, undefined, isMessageSurfaceLost, messaging?.connections, item.at)),
       questions: item.questions?.map(question => [question.text, question.note].filter(Boolean).join(' — ')),
       ...doneFields(item.key),
     }
@@ -926,7 +949,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
   const finishedByKey = new Map((model.finished ?? []).map(one => [one.key, one]))
   model.recent = view.recent.map((item, index) => {
     const finished = finishedByKey.get(`row:${item.key}`)
-    return { ...model.recent[index]!, key: `row:${item.key}`, ...(finished === undefined ? {} : { agent: finished.agent, ...(finished.isOwn ? { isOwn: true as const } : {}), ...(finished.surface === undefined ? {} : { surface: finished.surface }), dir: finished.dir, at: finished.at }), ...doneFields(item.key) }
+    return { ...model.recent[index]!, key: `row:${item.key}`, ...(finished === undefined ? {} : { agent: finished.agent, ...(finished.isOwn ? { isOwn: true as const } : {}), ...(finished.surface === undefined ? {} : { surface: finished.surface }), ...(finished.receipt === undefined ? {} : { receipt: finished.receipt }), dir: finished.dir, at: finished.at }), ...doneFields(item.key) }
   })
   model.agents = [...new Set(group.unreadable)].map(agent => ({ agent, unreadable: true }))
   const grouped = groupBoard(model, group.now, group.repoOf, s, group.sendable)
@@ -1011,6 +1034,169 @@ const lanApprovals = (value: unknown): void => {
     else if (isApproval && (name === 'command' || name === 'link')) record[name] = null
     else record[name] = lanWords(one, LAN_KEYS.has(name))
   }
+}
+
+// The items of a model, in every list the page reads: each list once, a project's rows by group.
+const modelItems = (model: ServeModel): Record<string, unknown>[] =>
+  [...model.asks, ...model.hidden, ...model.reminder, ...model.older, ...model.idle, ...model.stopped, ...model.groups.flatMap(one => one.rows), ...model.turns, ...model.recent, ...(model.finished ?? [])] as unknown as Record<string, unknown>[]
+
+// A quick fingerprint of a text (two FNV-1a hashes of its UTF-16 units), by which the page tells changed notes from
+// the ones it holds. It decides no action, so it need not be SHA-256, which took tens of milliseconds an answer.
+const textFp = (text: string): string => {
+  let first = 0x811c9dc5
+  let second = 0x01000193 ^ text.length
+  for (let at = 0; at < text.length; at++) {
+    const unit = text.charCodeAt(at)
+    first = Math.imul(first ^ unit, 0x01000193)
+    second = Math.imul(second ^ unit, 0x5bd1e995)
+  }
+  return (first >>> 0).toString(16).padStart(8, '0') + (second >>> 0).toString(16).padStart(8, '0')
+}
+
+// The board's list as the page gets it (#2143): an item's notes are one line of LIST_ROOM characters, and the whole
+// notes come from /api/item when the item opens. `contextFp` changes with the notes, so the page asks again only then;
+// `isContextCut` says the line is not all of them. A task's notes can be hundreds of kilobytes, and one task's notes
+// were sent with each of its questions and its row on every answer.
+export const listModel = (model: ServeModel): ServeModel => {
+  const list: ServeModel = { ...model, asks: model.asks.map(one => ({ ...one })), hidden: model.hidden.map(one => ({ ...one })), reminder: model.reminder.map(one => ({ ...one })), older: model.older.map(one => ({ ...one })), idle: model.idle.map(one => ({ ...one })), stopped: model.stopped.map(one => ({ ...one })), groups: model.groups.map(group => ({ ...group, rows: group.rows.map(one => ({ ...one })) })), turns: model.turns.map(one => ({ ...one })), recent: model.recent.map(one => ({ ...one })), ...(model.finished === undefined ? {} : { finished: model.finished.map(one => ({ ...one })) }) }
+  for (const item of modelItems(list)) {
+    if (!('context' in item)) continue
+    const context = typeof item.context === 'string' ? item.context : ''
+    delete item.context
+    delete item.contextLine
+    if (context === '') continue
+    const { line } = clipLine(context, LIST_ROOM)
+    item.contextLine = line
+    if (line !== context) {
+      item.isContextCut = true
+      item.contextFp = textFp(context)
+    }
+  }
+  return list
+}
+
+const SHELF_NAMES = ['stopped', 'done', 'waitingOthers', 'older'] as const
+type ShelfName = typeof SHELF_NAMES[number]
+
+const shelfNameOf = (name: string): ShelfName | undefined => SHELF_NAMES.find(one => one === name)
+const sourceKeyOf = (ref: PageRef): string => ref.sourceKey ?? ref.key.replace(/^stuck:/, '')
+
+// Membership comes from the same refs the page draws. A source shared with a visible row stays in the list.
+const splitShelves = (model: ServeModel) => {
+  const view = model.view!
+  const visible = new Set([...view.needs.cards, ...view.all.open.filter(ref => !ref.waitsOnOthers)].map(sourceKeyOf))
+  const refs = {
+    stopped: view.all.stopped,
+    done: view.all.done,
+    waitingOthers: [...view.needs.waitingOthers, ...view.all.open.filter(ref => ref.waitsOnOthers)],
+    older: view.needs.older,
+  }
+  const memberships = new Map<string, ShelfName[]>()
+  for (const name of SHELF_NAMES) for (const ref of refs[name]) {
+    const key = sourceKeyOf(ref)
+    if (!visible.has(key)) memberships.set(key, [...(memberships.get(key) ?? []), name])
+  }
+  // Keep the page's source precedence, including a finished row that also has a recent entry.
+  const items = new Map<string, Record<string, unknown>>()
+  for (const item of modelItems(model)) if (typeof item.key === 'string' && memberships.has(item.key)) items.set(item.key, { ...items.get(item.key), ...item })
+  const shelves: Record<ShelfName, Record<string, unknown>[]> = { stopped: [], done: [], waitingOthers: [], older: [] }
+  for (const [key, item] of items) for (const name of new Set(memberships.get(key))) shelves[name].push(item)
+  return { shelves, items }
+}
+
+const shelfRevision = (items: Record<string, unknown>[]): string => textFp(JSON.stringify(items))
+
+export const shelfOf = (model: ServeModel, name: string) => {
+  const shelf = shelfNameOf(name)
+  if (shelf === undefined || model.view === undefined) return null
+  const items = splitShelves(listModel(model)).shelves[shelf]
+  return { items, revision: shelfRevision(items) }
+}
+
+export const pageListModel = (model: ServeModel) => {
+  const list = listModel(model)
+  const { view } = list
+  if (!view) return list
+  const { shelves, items } = splitShelves(list)
+  const keep = (item: { key?: string }): boolean => item.key === undefined || !items.has(item.key)
+  const revisions = Object.fromEntries(SHELF_NAMES.filter(name => shelves[name].length > 0).map(name => [name, shelfRevision(shelves[name])]))
+  const { all, agents, working, unsure, ...rest } = view
+  const workingKeys = new Set(working.map(ref => ref.key))
+  const waitKeys = new Set([...view.needs.waitingOthers, ...all.open.filter(ref => ref.waitsOnOthers)].map(sourceKeyOf))
+  const waitSources = new Map<string, Record<string, unknown>>()
+  for (const item of modelItems(list)) if (typeof item.key === 'string' && waitKeys.has(item.key)) waitSources.set(item.key, { ...waitSources.get(item.key), ...item })
+  // The page still needs enough information to count and filter a folded shelf without its rows.
+  const presence: Record<string, { closed?: number; isOpen?: true }> = Object.create(null)
+  for (const item of items.values()) {
+    if (item.isOwn) continue
+    const agent = String(item.agent || 'claude').toLowerCase()
+    const state = presence[agent] ??= {}
+    if (item.isClosed === true || item.state === 'ended') state.closed = Math.max(state.closed ?? 0, Number(item.at) || 0)
+    else if (item.send === 'open' || item.send === 'claude' || item.send === 'connected' || item.send === 'mailbox') state.isOpen = true
+  }
+  const hint = (ref: PageRef) => {
+    const key = sourceKeyOf(ref)
+    const item = items.get(key)
+    const wait = waitSources.get(key)
+    if (!item && !wait) return ref
+    const session = wait?.session || wait?.sessionId
+    const waitMatch = wait === undefined ? undefined : [textFp(JSON.stringify([wait.project, wait.task || wait.title])), session ? textFp(String(session)) : '']
+    if (!item) return { ...ref, waitMatch }
+    const receipt = item.receipt as Receipt | undefined
+    const isAnswered = receipt?.status === 'accepted' || receipt?.status === 'acknowledged' || receipt?.status === 'uncertain' && receipt.hasAccepted === true
+    return {
+      ...ref,
+      ...(item.isOwn ? { isOwn: true } : {}),
+      ...(item.surface ? { surface: item.surface } : {}),
+      ...((item.delivery as { isAfterAppQuit?: boolean } | undefined)?.isAfterAppQuit ? { isAppDelivery: true } : {}),
+      ...(isAnswered ? { isAnswered: true } : {}),
+      ...(waitMatch === undefined ? {} : { waitMatch }),
+    }
+  }
+  return {
+    ...list,
+    // Every question stays: the terminal board reads its answer routes from these asks (board-cli.ts updateRoutes),
+    // and the page keeps a card's choice drafts by them, folded shelf or not.
+    asks: list.asks,
+    reminder: list.reminder.filter(keep),
+    older: list.older.filter(keep),
+    idle: list.idle.filter(keep),
+    stopped: list.stopped.filter(keep),
+    groups: list.groups.map(group => ({ ...group, rows: group.rows.filter(keep) })).filter(group => group.rows.length > 0),
+    turns: list.turns.filter(keep),
+    recent: list.recent.filter(keep),
+    ...(list.finished === undefined ? {} : { finished: list.finished.filter(keep) }),
+    shelves: revisions,
+    shelfPresence: presence,
+    view: {
+      ...rest,
+      agents: agents.map(({ agent, counts, name, icon, last, isUnreadable }) => ({ agent, counts, name, icon, last, isUnreadable })),
+      working,
+      unsure: unsure.map(ref => ref.key),
+      needs: { ...view.needs, older: view.needs.older.map(hint), waitingOthers: view.needs.waitingOthers.map(hint) },
+      all: { counts: all.counts, isHidden: all.isHidden, open: all.open.filter(ref => !workingKeys.has(ref.key)).map(hint), stopped: all.stopped.map(hint), done: all.done.map(hint) },
+    },
+  }
+}
+
+// Every note the list cuts, by its fingerprint, for a search on the page (/api/item?notes=cut): one build of the board
+// answers them all, where one request per item would build it again for each.
+export const cutNotes = (model: ServeModel): Record<string, string> => {
+  const notes: Record<string, string> = {}
+  for (const item of modelItems(model)) {
+    const context = typeof item.context === 'string' ? item.context : ''
+    if (context !== '' && clipLine(context, LIST_ROOM).line !== context) notes[textFp(context)] = context
+  }
+  return notes
+}
+
+// One item of the model by its key, whole, for /api/item: null when no item has that key.
+// One item whole, with its notes' fingerprint as the list would send it now, so the page can tell notes that changed since
+// its list from the ones its fingerprint names (#2143).
+export const itemOf = (model: ServeModel, key: string): Record<string, unknown> | null => {
+  const item = modelItems(model).find(one => one.key === key)
+  if (!item) return null
+  return typeof item.context === 'string' && item.context ? { ...item, contextFp: textFp(item.context) } : item
 }
 
 // `asked`: with a reply, the question the page showed it under ('' for none). `fp`: the line's
@@ -1234,7 +1420,7 @@ const PAGE_WORDS = [
   'approvalHead', 'approvalAllow', 'approvalDeny', 'approvalDenyWhy', 'approvalReasonPlaceholder', 'approvalSendDeny', 'approvalSubagent', 'settingsApprovals', 'approvalSwitchFailed',
   'pgReady', 'pgUnreadableReply', 'pgUnknownAge', 'pgCopyChoice', 'pgSendChoice', 'pgPasteIn', 'pgSentTo', 'pgCopyAgain', 'pgCancel',
   'showAllQuestions', 'pgCopyFailed', 'pgOffline', 'pgNotSeen', 'pgNoOthers', 'pgNoOthersFor', 'clearFilters', 'pgStateOpen', 'pgWorkingHint', 'pgPasteLater', 'serveRetry', 'serveCopyMessage', 'serveSendBusy', 'pgNoQuestions', 'pgNoQuestionsElsewhere', 'pgOthers', 'pgStopped', 'pgDoneWeek', 'pgChipEmpty', 'pgStartIn', 'pgStartAny', 'pgConnect', 'pgConnected', 'pgTipNeeds', 'pgTipNeedsOne', 'pgTipWorking', 'pgTipOpen', 'pgTipOpenOne', 'pgTipCantRead', 'pgSideFold', 'pgSideOpen', 'sideClose', 'pgDetailRail',
-  'pgSearchPlaceholder', 'pgSearchLabel', 'pgFilterBar', 'pgFilterAgent', 'pgFilterProject', 'pgFilterInterface', 'pgInterfaceCli', 'pgInterfaceApp', 'pgFilterClear', 'pgSearchEmpty', 'groupWaitOthersCount', 'groupMore',
+  'pgSearchPlaceholder', 'pgSearchLabel', 'pgFilterBar', 'pgFilterAgent', 'pgFilterProject', 'pgFilterInterface', 'pgInterfaceCli', 'pgInterfaceApp', 'pgFilterClear', 'pgSearchEmpty', 'pgSearchNotesFailed', 'pgNotesLoading', 'pgShelfLoading', 'groupWaitOthersCount', 'groupMore',
 ] as const satisfies ReadonlyArray<keyof Strings>
 
 export const pageWords = (s: Strings): Record<string, string> => ({
@@ -1557,6 +1743,10 @@ ${ICON_CSS}
 .shell[data-empty="1"] :is(.s-views,.s-projects,.s-search,.f-bar,.pulse-bar,.hud-filter-btn){display:none}
 .hud-filter-btn{margin-left:auto}
 .hud-filter-btn[data-active="1"],.hud-filter-btn[aria-expanded="true"]{background:var(--current);color:var(--ink)}
+.context-loading{margin:var(--s1) 0 0;color:var(--muted);font-size:var(--text-xs)}
+.context-loading[hidden]{display:none}
+.s-search-retry{align-self:flex-start;padding:0 var(--s2);border:0;background:none;color:var(--muted);font:inherit;font-size:var(--text-xs);text-align:left;text-decoration:underline;cursor:pointer}
+.s-search-retry[hidden]{display:none}
 .s-search{position:relative;display:flex;align-items:center;gap:var(--s2);min-height:var(--hit);padding:0 var(--s2);border:1px solid var(--line-strong);border-radius:var(--radius-m);background:var(--inset)}
 .s-search:focus-within{border-color:var(--ink);outline:2px solid var(--ink);outline-offset:-1px}
 .s-search svg.i{flex:none;width:16px;height:16px;color:var(--muted)}
@@ -1795,6 +1985,7 @@ ${settingsCss}
 <button type="button" class="s-item drawer-close" id="drawer-close" data-local><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg><span class="s-txt">${esc(s.sideClose)}</span></button>
 <div class="s-brand"><span class="b-logo">${boardLogo(esc(s.serveLiveHint))}</span><span class="b-icon">${boardIcon(28, esc(s.serveLiveHint))}</span><button type="button" class="s-toggle" id="side-toggle" data-local aria-expanded="true" aria-label="${esc(s.pgSideFold)}" title="${esc(s.pgSideFold)}"><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M6.5 2.5v11"/></svg></button></div>
 <div class="s-search" id="side-search-wrap"><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 14 14"/></svg><input type="search" id="side-search" autocomplete="off" spellcheck="false" placeholder="${esc(s.pgSearchPlaceholder)}" aria-label="${esc(s.pgSearchLabel)}"><kbd class="s-search-key" aria-hidden="true">/</kbd></div>
+<button type="button" class="s-search-retry" id="side-search-retry" hidden>${esc(s.pgSearchNotesFailed)}</button>
 <nav class="s-group s-views" id="side-views" aria-label="${esc(s.pgViews)}">${sideView(s, 'needs', s.pgNeeds)}${sideView(s, 'working', s.pgViewWorking)}${sideView(s, 'all', s.pgViewAll)}</nav>
 <div class="s-group s-agents" id="side-agent-group" role="group" aria-labelledby="side-agents-label" hidden><p class="s-label" id="side-agents-label">${esc(s.pgAgents)}</p><div class="s-group" id="side-agents"></div></div>
 <div class="s-group s-projects" id="side-project-group" role="group" aria-labelledby="side-projects-label" hidden><p class="s-label" id="side-projects-label">${esc(s.pgProjects)}</p><div class="s-group" id="side-projects"></div></div>
@@ -1895,7 +2086,13 @@ const PAGE_SCRIPT = String.raw`
   // A lost-results rebuild skipped under a press waits here until the hold ends (#1473). The flush keeps the
   // copy focus like the other rebuild paths, so a selected copy field survives it.
   var lostResultsStale = false;
-  function drawLostResultsIfStale() { if (!isHeld() && lostResultsStale) { lostResultsStale = false; keepCopyFocus(drawLostResults); } }
+  // A search's redraw once its notes loaded (#2143) waits for the hold to end the same way.
+  var searchStale = false;
+  function drawLostResultsIfStale() {
+    if (isHeld()) return;
+    if (searchStale) { searchStale = false; if (pg.model) keepCopyFocus(function () { draw(pg.model); }); }
+    if (lostResultsStale) { lostResultsStale = false; keepCopyFocus(drawLostResults); }
+  }
   function pointerReleased(event) {
     var id = String(event && event.pointerId);
     var press = heldPointers[id];
@@ -1955,6 +2152,9 @@ const PAGE_SCRIPT = String.raw`
   var offlineButtons = [];
   var since = null;
   var messageAttempts = {};
+  // The words of each message this page sent, by its id, for as long as the page is open: the store lets go of a finished
+  // message's words, and a row other than the one it was sent from (a Done row, #2431) has no sentLast of its own.
+  var sentText = {};
   // A send that gets no answer is tried again every 2 s for 30 s, the first try included (#1843, B3.1).
   var SEND_RETRY_MS = 2000, SEND_TRIES = 15;
   var latest = null;
@@ -2496,6 +2696,7 @@ const PAGE_SCRIPT = String.raw`
       // Other words are another message: a send of the earlier words still trying stops, and its answer says nothing.
       if (attempt) attempt.isStopped = true;
       attempt = messageAttempts[slot] = { id: 'AB-' + crypto.randomUUID(), text: text };
+      sentText[attempt.id] = text;
     }
     // Until the board answers, the card reads Sending, the same word for every route and agent (#1843, B4). The line it
     // leaves names this message, so the message's stored receipt replaces it on the next read of the board.
@@ -2642,7 +2843,7 @@ const PAGE_SCRIPT = String.raw`
     var isUnconfirmed = receipt.status === 'uncertain' || receipt.status === 'accepted' && error === 'DISCONNECTED';
     var last = key && sentLast[key];
     // The hub lets go of a finished message's words; this page may still hold them.
-    var words = receipt.text || (last ? last.text : '');
+    var words = receipt.text || (last ? last.text : '') || sentText[receipt.id] || '';
     var copyIt = words ? button(w('serveCopyMessage'), function () { copy(words, key); }, '', true) : null;
     var acts = isSurfaceLost ? add(el('div', 'acts'), copyIt, dismissButton(w('messageTakeBack'), receipt, key))
       : isStopped ? add(el('div', 'acts'), last && canSend ? button(w('serveRetry'), function () { last.again(); }) : null, copyIt)
@@ -2666,7 +2867,7 @@ const PAGE_SCRIPT = String.raw`
     // A wake the board saw start and nothing confirmed after 30 minutes (OpenCode): it is not sent again, and its words stay to copy.
     var isSentUnconfirmed = receipt.status === 'uncertain' && receipt.error === 'UNCONFIRMED';
     var last = key && sentLast[key];
-    var words = receipt.text || (last ? last.text : '');
+    var words = receipt.text || (last ? last.text : '') || sentText[receipt.id] || '';
     if (isSurfaceLost) {
       var acts = add(el('div', 'acts'), words ? button(w('serveCopyMessage'), function () { copy(words, key); }, '', true) : null, dismissButton(w('messageTakeBack'), receipt, key));
       return add(el('div', 'receipt-box'), lineEl, acts);
@@ -2674,7 +2875,10 @@ const PAGE_SCRIPT = String.raw`
     if (isSentUnconfirmed) {
       return words ? add(el('div', 'receipt-box'), lineEl, add(el('div', 'acts'), button(w('serveCopyMessage'), function () { copy(words, key); }, '', true))) : lineEl;
     }
-    if (!isFailed || !last) return lineEl;
+    if (!isFailed) return lineEl;
+    // A row the message was not sent from, such as the Done row of a task that finished without taking it (#2431), has no
+    // send of its own to repeat; the words this page sent stay to copy.
+    if (!last) return words ? add(el('div', 'receipt-box'), lineEl, add(el('div', 'acts'), button(w('serveCopyMessage'), function () { copy(words, key); }, '', true))) : lineEl;
     return add(el('div', 'receipt-box'), lineEl, add(el('div', 'acts'), button(w('serveRetry'), function () { last.again(); }), button(w('serveCopyMessage'), function () { copy(last.text, key); }, '', true)));
   }
   // The one reply box, on a card and in an open task: send modes go to the session (nativeAct or act), the rest copy.
@@ -2738,6 +2942,227 @@ const PAGE_SCRIPT = String.raw`
     var box = detailsBox(ref, 'clip ' + cls);
     add(box, add(el('summary'), el('span', 'short', short || whole), el('span', 'whole', whole)));
     return box;
+  }
+  // An item's notes (#2143): the board's list carries one line of them. The whole notes come from /api/item the first
+  // time a box of them opens, or when a search needs them, once for each fingerprint (contextFp): items that share
+  // notes share one request, and every box that waits on it is filled when it answers.
+  var contexts = Object.create(null);
+  function wholeContext(item) {
+    var kept = item.contextFp ? contexts[item.contextFp] : null;
+    return item.context || (kept && kept.text) || item.contextLine || '';
+  }
+  // A notes request that has not answered in this long counts as failed, so the open box offers its press again.
+  var CONTEXT_WAIT_MS = 15000;
+  // The answer is the item's notes as the board holds them now, with their fingerprint: a box shows them only when that
+  // fingerprint is its own. Notes kept under a fingerprint are always the notes it names.
+  function loadContext(item) {
+    var fp = item.contextFp;
+    var kept = contexts[fp];
+    if (kept) return kept.pending || Promise.resolve({ text: kept.text, fp: fp, key: item.key });
+    var abort = typeof AbortController === 'function' ? new AbortController() : null;
+    var timer = 0;
+    var asked = call('/api/item?key=' + encodeURIComponent(item.key), undefined, abort ? abort.signal : undefined, false, true).then(function (data) {
+      var text = data && data.ok && data.item && typeof data.item.context === 'string' ? data.item.context : '';
+      if (!text) throw new Error('no notes');
+      var answered = typeof data.item.contextFp === 'string' ? data.item.contextFp : '';
+      if (answered === fp) {
+        contexts[fp] = { text: text };
+        contextsLoaded += 1;
+      }
+      return { text: text, fp: answered, key: item.key };
+    });
+    var waited = new Promise(function (resolve, reject) {
+      timer = setTimeout(function contextTimedOut() {
+        if (abort) abort.abort();
+        reject(new Error('notes took too long'));
+      }, CONTEXT_WAIT_MS);
+    });
+    var pending = Promise.race([asked, waited]);
+    pending.then(function () { clearTimeout(timer); }, function () { clearTimeout(timer); });
+    asked.catch(function () {});
+    contexts[fp] = { pending: pending };
+    // A failed, slow or changed answer is forgotten, so the next open or search asks again.
+    pending.then(function () {
+      if (contexts[fp] && contexts[fp].pending === pending) delete contexts[fp];
+    }, function () {
+      if (contexts[fp] && contexts[fp].pending === pending) delete contexts[fp];
+    });
+    return pending;
+  }
+  function contextBox(item, ref) {
+    var box = detailsBox(ref, 'clip context');
+    var whole = el('span', 'whole', wholeContext(item));
+    add(box, add(el('summary'), el('span', 'short', clean(item.contextLine || item.context)), whole));
+    if (item.context || !item.isContextCut) return box;
+    // While the whole notes are on their way the open box says so; notes that did not come, or came changed, say so
+    // too, with a press that asks again.
+    var loading = el('p', 'context-loading', w('pgNotesLoading'));
+    loading.hidden = true;
+    add(box, loading);
+    var retry = null;
+    var failed = function () {
+      loading.hidden = true;
+      if (!retry) {
+        retry = button(w('pressFailed'), function () { load(); }, 'context', false, true);
+        add(box, retry);
+      }
+      retry.hidden = false;
+    };
+    var load = function (isAgain) {
+      var kept = contexts[item.contextFp];
+      if (box.open !== true) return;
+      // Notes another box of the same fingerprint loaded since this one was drawn fill it from the cache.
+      if (kept && kept.text) { setText(whole, kept.text); loading.hidden = true; if (retry) retry.hidden = true; return; }
+      if (retry) retry.hidden = true;
+      loading.hidden = false;
+      loadContext(item).then(function (answer) {
+        if (answer.fp !== item.contextFp && answer.key !== item.key && isAgain !== true) {
+          // Another item's request, with the same fingerprint, answered with notes that changed: this box asks for its own.
+          load(true);
+          return;
+        }
+        if (answer.fp !== item.contextFp) {
+          // The notes changed, or the key now names another item: this box was drawn from an older board. It keeps its
+          // line, and the board is asked again so the box comes back with the notes it names.
+          failed();
+          refresh(true);
+          return;
+        }
+        loading.hidden = true;
+        setText(whole, answer.text);
+      }, failed);
+    };
+    box.addEventListener('toggle', function () { load(); });
+    load();
+    return box;
+  }
+  // A search reads the whole notes (#2143): while one is typed, the notes the list cut come in one request, and the
+  // board is drawn again once they are in, or once the hold on a button ends. Notes that loaded since the board was last
+  // drawn (one the person opened) are searched too: the board is drawn again for them.
+  var contextsLoaded = 0;
+  var contextsDrawn = 0;
+  var searchLoad = null;
+  var shelfLoads = Object.create(null);
+  // The rows each shelf last loaded. A shelf whose rows changed on a tick keeps drawing them until its new rows
+  // come, so an open shelf does not empty, close the side panel on its row and drop the keyboard focus (#2291).
+  var shelfLast = Object.create(null);
+  // Which shelf's last rows gave a row its data in this draw, when the answer did not: a row that moved to another
+  // shelf is not drawn there from its old copy (#2291).
+  var shelfCached = Object.create(null);
+  // The search and filters each folded shelf was last on the board under, so a shelf whose rows all wait for their load
+  // stays only where the person already saw it (#2291).
+  var shelfSeen = Object.create(null);
+  function filterKey() { return JSON.stringify([queryTokens(), pg.filters.agents, pg.filters.projects, pg.filters.interfaces]); }
+  function shelfRevision(name) { return pg.model && pg.model.shelves && pg.model.shelves[name]; }
+  function shelfLoad(name) {
+    var revision = shelfRevision(name);
+    var load = shelfLoads[name];
+    return revision && load && load.revision === revision ? load : null;
+  }
+  function shelfItems(name) { var load = shelfLoad(name); return load && load.items || shelfLast[name] || null; }
+  function shelfReady(name) { return !shelfRevision(name) || !!shelfItems(name); }
+  // A row of an open shelf that came after the rows the shelf still draws waits, hidden, for the shelf's new rows: the
+  // answer did not bring its data, or only another shelf's old rows did. A closed shelf hides none: its rows are not on
+  // screen, and its count keeps counting them until it opens and loads them.
+  function shelfWaits(one) {
+    var load = shelfLoad(one.list);
+    if (opened['shelf:' + one.list] !== true || !shelfRevision(one.list) || !shelfLast[one.list] || load && load.items) return false;
+    return [one.ref.sourceKey || one.ref.key, one.ref.key.replace(/^stuck:/, '')].every(function (key) {
+      return !pg.sources[key] || shelfCached[key] !== undefined && shelfCached[key] !== one.list;
+    });
+  }
+  function loadShelf(name, retry) {
+    var revision = shelfRevision(name);
+    var prior = shelfLoad(name);
+    if (!revision || prior && !(retry && prior.failed)) return;
+    var load = { revision: revision };
+    shelfLoads[name] = load;
+    var failed = function () {
+      if (shelfLoad(name) !== load) return;
+      load.failed = true;
+      drawForSearch();
+    };
+    call('/api/item?shelf=' + encodeURIComponent(name), undefined, undefined, false, true).then(function (data) {
+      if (shelfLoad(name) !== load) return;
+      if (!data.ok || !Array.isArray(data.items)) { failed(); return; }
+      if (data.revision !== revision) { failed(); refresh(true); return; }
+      load.items = data.items;
+      shelfLast[name] = data.items;
+      drawForSearch();
+    }, failed);
+  }
+  function searchShelves(retry) {
+    if (!pg.query.trim()) return;
+    Object.keys(pg.model && pg.model.shelves || {}).forEach(function (name) { loadShelf(name, retry); });
+  }
+  function shelfStatus(name) {
+    var load = shelfLoad(name);
+    // A failed load says so above the rows the shelf still draws, with a press that asks again.
+    if (load && load.failed) return button(w('pressFailed'), function () { loadShelf(name, true); drawForSearch(); }, 'link', false, true);
+    if (shelfReady(name)) return null;
+    var status = el('p', 't-quiet', w('pgShelfLoading'));
+    status.setAttribute('role', 'status');
+    return status;
+  }
+  // A search whose notes did not come says so under the search box, with a press that asks again.
+  var searchFailed = false;
+  function showSearchFailed(isFailed) {
+    searchFailed = isFailed;
+    var node = document.getElementById('side-search-retry');
+    var shelfFailed = Object.keys(pg.model && pg.model.shelves || {}).some(function (name) { var load = shelfLoad(name); return load && load.failed; });
+    if (node) {
+      setText(node, w(shelfFailed ? 'pressFailed' : 'pgSearchNotesFailed'));
+      node.hidden = !((isFailed || shelfFailed) && pg.query.trim());
+    }
+  }
+  function drawForSearch() {
+    if (isHeld()) { searchStale = true; return; }
+    if (pg.model) keepCopyFocus(function () { draw(pg.model); });
+  }
+  function searchTyped() {
+    searchShelves(false);
+    if (pg.query.trim() && contextsDrawn !== contextsLoaded) drawForSearch();
+    else layout();
+    showSearchFailed(searchFailed);
+    loadSearchContexts();
+  }
+  function loadSearchContexts() {
+    if (!pg.query.trim() || searchLoad) return;
+    var isMissing = Object.keys(pg.sources).some(function (key) {
+      var one = pg.sources[key];
+      return one && !one.context && one.isContextCut && one.contextFp && !(contexts[one.contextFp] && contexts[one.contextFp].text);
+    });
+    if (!isMissing) return;
+    // A search's notes that do not answer in time count as failed too, so a later search can ask again (#2143).
+    var abort = typeof AbortController === 'function' ? new AbortController() : null;
+    var timer = 0;
+    var load = null;
+    var failed = function () {
+      clearTimeout(timer);
+      if (searchLoad !== load) return;
+      searchLoad = null;
+      showSearchFailed(true);
+    };
+    load = call('/api/item?notes=cut', undefined, abort ? abort.signal : undefined, false, true).then(function (data) {
+      if (searchLoad !== load) return;
+      if (!data || !data.ok || !data.notes || typeof data.notes !== 'object') { failed(); return; }
+      clearTimeout(timer);
+      searchLoad = null;
+      showSearchFailed(false);
+      var notes = data.notes;
+      var count = 0;
+      Object.keys(notes).forEach(function (fp) {
+        if (typeof notes[fp] !== 'string' || contexts[fp] && contexts[fp].text) return;
+        contexts[fp] = { text: notes[fp] };
+        count += 1;
+      });
+      if (count) { contextsLoaded += 1; drawForSearch(); }
+    }, failed);
+    searchLoad = load;
+    timer = setTimeout(function searchTimedOut() {
+      if (abort) abort.abort();
+      failed();
+    }, CONTEXT_WAIT_MS);
   }
   function agentMark(agent, label) {
     var first = String(agent || '').toLowerCase().split(/\s+/)[0];
@@ -2981,13 +3406,13 @@ const PAGE_SCRIPT = String.raw`
   }
   function nameOf(id) { return agentName(id); }
   // The project a card or a row belongs to, as the page names it.
-  function projectOf(ref) { return clean(ref.repo || source(ref).project || ''); }
+  function projectOf(ref) { return clean(ref.repo || source(ref).project || ref.project || ''); }
   // Interface classification: app/IDE/web vs CLI/TUI. Cursor shares 'IDE (Composer)' between its IDE and
   // cursor-agent CLI, so shared/unqualified Cursor surfaces stay unclassified ('') rather than misreporting CLI work as App.
   function interfaceOf(ref) {
     var one = source(ref);
-    if (one.delivery && one.delivery.isAfterAppQuit) return 'app';
-    var surface = String(one.surface || '');
+    if (ref.isAppDelivery || one.delivery && one.delivery.isAfterAppQuit) return 'app';
+    var surface = String(one.surface || ref.surface || '');
     if (surface === 'IDE (Composer)') return '';
     if (surface === 'Codex desktop app' || surface === 'Claude Desktop Code' || surface === 'IDE' || surface === 'Web') return 'app';
     if (surface && surface !== 'unknown') return 'cli';
@@ -3050,7 +3475,7 @@ const PAGE_SCRIPT = String.raw`
   }
   function searchHaystack(ref) {
     var one = source(ref);
-    var chunks = [projectOf(ref), ref.project, one.project, one.title, one.task, one.text, one.note, one.context];
+    var chunks = [projectOf(ref), ref.project, one.project, one.title, one.task, one.text, one.note, wholeContext(one)];
     if (Array.isArray(one.steps)) one.steps.forEach(function (step) { chunks.push(step.text, step.note); });
     if (Array.isArray(one.questions)) one.questions.forEach(function (q) { chunks.push(q); });
     return foldSearchText(chunks.filter(Boolean).join(' '));
@@ -3081,7 +3506,7 @@ const PAGE_SCRIPT = String.raw`
   }
   function hasOlderAnswer(ref) {
     var receipt = source(ref).receipt;
-    return ref.isAnswerableEarlier !== true && !!receipt && (receipt.status === 'accepted' || receipt.status === 'acknowledged' || receipt.status === 'uncertain' && receipt.hasAccepted === true);
+    return ref.isAnswerableEarlier !== true && (ref.isAnswered || !!receipt && (receipt.status === 'accepted' || receipt.status === 'acknowledged' || receipt.status === 'uncertain' && receipt.hasAccepted === true));
   }
   function byTime(a, b) { return (b.at || 0) - (a.at || 0); }
   function keepCopyFocus(redraw) {
@@ -3317,7 +3742,7 @@ const PAGE_SCRIPT = String.raw`
     else {
       if (ask.note) add(detailHost, clipped(clean(ask.noteLine || ask.note), ask.note, 'note', 'note:' + key));
       var askTask = clean(String(ask.task || ''));
-      if (ask.context && (!ask.note || askTask && (pg.titleCounts && pg.titleCounts[askTask] || 0) > 1)) add(detailHost, clipped(clean(ask.contextLine || ask.context), ask.context, 'context', 'context:' + key));
+      if ((ask.context || ask.contextLine) && (!ask.note || askTask && (pg.titleCounts && pg.titleCounts[askTask] || 0) > 1)) add(detailHost, contextBox(ask, 'context:' + key));
     }
     if ((!isStuck || isCardRailSelected) && !isOlder && Array.isArray(ask.steps) && ask.steps.length) {
       add(detailHost, stepList(ask.steps, isCardRailSelected ? { key: ask.stepKey || key, steps: ask.steps, isOwn: ask.isOwn, nextFileLine: ask.nextFileLine, next: ask.next, tickFp: ask.stepTickFp || ask.tickFp } : { key: ask.stepKey || key, steps: ask.steps, isOwn: false, nextFileLine: null, next: null, tickFp: ask.stepTickFp || ask.tickFp }));
@@ -3642,7 +4067,7 @@ const PAGE_SCRIPT = String.raw`
     var isOpen = !isRailSelected && opened[ref.key] === true;
     var acts = el('div', 'acts');
     if (isTask) {
-      if (row.context) add(inner, clipped(clean(row.contextLine || row.context), row.context, 'context', 'context:' + key));
+      if (row.context || row.contextLine) add(inner, contextBox(row, 'context:' + key));
       if (row.pr) add(inner, el('p', 'context', row.pr));
       var completed = steps.filter(function (one) { return one.status === 'done' || one.status === 'cancelled'; });
       if (completed.length) add(inner, folded(plural('pgDoneSteps', completed.length), stepList(completed, row), 'done:' + key));
@@ -3679,6 +4104,8 @@ const PAGE_SCRIPT = String.raw`
       if (row.canArchive || row.archiveNote) add(acts, button(w('serveArchive'), function () { act(key, 'archive', '', '', '', '', row.fp); }));
       if (row.canConfirm) add(acts, button(w('confirmDone'), function () { act(key, 'done', '', '', '', '', row.fp); }));
       if (acts.firstChild) add(inner, acts);
+      // A Done row keeps the status of the last message to its session, as a task row does (#2431).
+      if (row.receipt) add(inner, receiptLine(row.receipt, key, row.agent, false));
     }
     var isExpandable = inner.childNodes.length > 0;
     if (isExpandable) resultSlot(inner, key, row.fp, row.title || row.task);
@@ -3788,9 +4215,10 @@ const PAGE_SCRIPT = String.raw`
       var group = view.agents.filter(function (one) { return one.agent === id; })[0];
       var isWorking = view.working.some(function (ref) { return agentOf(ref) === id; });
       var isRecent = !!group && group.last > 0 && view.now - group.last <= 30 * 60 * 1000;
-      var isOpen = isWorking;
-      var isClosed = false;
-      var closedAt = 0;
+      var shelf = pg.model.shelfPresence && pg.model.shelfPresence[id] || {};
+      var isOpen = isWorking || shelf.isOpen;
+      var isClosed = shelf.closed !== undefined;
+      var closedAt = shelf.closed || 0;
       Object.keys(pg.sources).forEach(function (key) {
         var one = pg.sources[key];
         if (!one || one.isOwn || String(one.agent || 'claude').toLowerCase() !== id) return;
@@ -4285,13 +4713,18 @@ const PAGE_SCRIPT = String.raw`
   // lines and headings follow what is left, so every number on the page agrees with what is shown.
   function layout() {
     var count = { cards: 0, shown: 0, older: 0, waitingOthers: 0, working: 0, others: 0, stopped: 0, done: 0 };
+    var waiting = Object.create(null);
     var olderAnswered = 0;
     var projects = [];
     var byProject = Object.create(null);
     var allProjects = Object.create(null);
     var tokens = queryTokens();
     pg.lis.forEach(function (one) {
-      one.show = matches(one.id, one.project, one.iface, one.hay, tokens);
+      // A row that waits for its shelf's load has no data of its own yet, so it is neither a match nor a non-match: its
+      // shelf's place on the board is decided below from what the person already saw, never from an old copy (#2291).
+      var waits = shelfWaits(one);
+      if (waits) waiting[one.list] = true;
+      one.show = !waits && matches(one.id, one.project, one.iface, one.hay, shelfReady(one.list) ? tokens : []);
       if (one.show) {
         // cards: the number that waits for the person leaves out an answer already sent; shown counts every card on the sheet
         if (one.list === 'cards') count.shown += 1;
@@ -4317,6 +4750,17 @@ const PAGE_SCRIPT = String.raw`
       pg.nodes.needsOnWay.hidden = onWay <= 0;
     }
     var isFiltered = hasActiveFilters();
+    // A folded shelf whose rows all wait for their load (#2291): with no filter it stays, since no filter can leave its rows
+    // out; under a search or filter it stays only if it was on the board at the last layout under the same ones, so a row's
+    // old copy never brings back a shelf the filter hid. While any row the view counts waits, nothing says it is empty.
+    var seenKey = filterKey();
+    var kept = Object.create(null);
+    var pending = false;
+    ['older', 'waitingOthers', 'stopped', 'done'].forEach(function (name) {
+      kept[name] = count[name] === 0 && waiting[name] === true && (!isFiltered || shelfSeen[name] === seenKey);
+      if (waiting[name] === true && pg.view !== 'working' && (pg.view !== 'needs' || name === 'older' || name === 'waitingOthers')) pending = true;
+      shelfSeen[name] = count[name] > 0 || kept[name] ? seenKey : undefined;
+    });
     // A filter that hides every question must not read as "nothing needs you" while some wait elsewhere (#1144).
     var scope = pg.filters.agents.length
       ? pg.filters.agents.map(nameOf).join(', ')
@@ -4328,7 +4772,7 @@ const PAGE_SCRIPT = String.raw`
     var hasNeedsMatch = count.shown + count.older + count.waitingOthers > 0;
     var hasBoardMatch = hasNeedsMatch || count.working + count.others + count.stopped + count.done > 0;
     var hasViewMatch = pg.view === 'needs' ? hasNeedsMatch : pg.view === 'working' ? count.working > 0 : hasBoardMatch;
-    var filterIsEmpty = isFiltered && !hasViewMatch;
+    var filterIsEmpty = isFiltered && !hasViewMatch && !pending;
     var emptyText = filterIsEmpty ? (searchOnly ? w('pgSearchEmpty', pg.query.trim()) : w('pgNoOthersFor', scope)) : '';
     var showNeedsEmpty = pg.view !== 'working' && !!pg.nodes.needsEmpty;
     var showFilterEmpty = filterIsEmpty && !showNeedsEmpty;
@@ -4355,12 +4799,12 @@ const PAGE_SCRIPT = String.raw`
       var waitingOlder = count.older - olderAnswered;
       setText(pg.nodes.olderToggle, !olderAnswered ? w('groupOlderCount', waitingOlder) : waitingOlder ? plural('pgOlder', count.older - olderAnswered) : plural('pgOlderAnswered', olderAnswered));
     }
-    reveal(pg.nodes.olderBlock, count.older > 0);
+    reveal(pg.nodes.olderBlock, count.older > 0 || kept.older === true);
     if (pg.nodes.waitingOthersToggle) setText(pg.nodes.waitingOthersToggle, w('groupWaitOthersCount', count.waitingOthers));
-    reveal(pg.nodes.waitingOthersBlock, count.waitingOthers > 0);
+    reveal(pg.nodes.waitingOthersBlock, count.waitingOthers > 0 || kept.waitingOthers === true);
     Object.keys(pg.nodes.counts).forEach(function (name) { setText(pg.nodes.counts[name], name === 'done' ? w('pgDoneWeek', count.done) : count[name]); });
     pg.sections.forEach(function (section) {
-      reveal(section.block, count[section.list] > 0 || section.list === 'working' && !isFiltered);
+      reveal(section.block, count[section.list] > 0 || kept[section.list] === true || section.list === 'working' && !isFiltered);
     });
     drawSide(Object.assign({}, count, { cards: needsCount }), projects, allProjects);
     drawFilterBar(tokens);
@@ -4788,16 +5232,17 @@ const PAGE_SCRIPT = String.raw`
       toggleClass(wrap, 'open', opened[key]);
       toggle.setAttribute('aria-expanded', String(opened[key]));
       fold.inert = !opened[key];
+      if (opened[key]) loadShelf(name, true);
       layoutFold();
     });
     toggle.className = 'link';
     toggle.setAttribute('data-shelf', name);
     toggle.setAttribute('aria-expanded', String(opened[key] === true));
     var isOpen = function () { return opened[key] === true; };
-    listGroup(list, refs, name, function (ref) { return cardItem(ref, isOlder && ref.isAnswerableEarlier !== true); }, { sec: 'needs', isOpen: isOpen });
+    listGroup(list, refs, name, function (ref) { return cardItem(ref, isOlder && ref.isAnswerableEarlier !== true); }, { sec: 'needs', isOpen: function () { return isOpen() && shelfReady(name); } });
     pg.nodes[name + 'Toggle'] = toggle;
     fold.inert = !isOpen();
-    var block = fx(add(wrap, add(el('div', 'older-line'), toggle), add(fold, add(el('div', 'fold-in'), list, extra))));
+    var block = fx(add(wrap, add(el('div', 'older-line'), toggle), add(fold, add(el('div', 'fold-in'), shelfStatus(name), list, extra))));
     pg.nodes[name + 'Block'] = block;
     return block;
   }
@@ -4850,6 +5295,7 @@ const PAGE_SCRIPT = String.raw`
     });
     var matchesWaitRow = function (askRef, rowRef) {
       if ((askRef.agent || '') !== (rowRef.agent || '')) return false;
+      if (askRef.waitMatch && rowRef.waitMatch) return askRef.waitMatch[0] === rowRef.waitMatch[0] && (!askRef.waitMatch[1] || !rowRef.waitMatch[1] || askRef.waitMatch[1] === rowRef.waitMatch[1]);
       var askSrc = source(askRef);
       var rowSrc = source(rowRef);
       if (askSrc.project !== rowSrc.project || askSrc.task !== rowSrc.title) return false;
@@ -4909,6 +5355,7 @@ const PAGE_SCRIPT = String.raw`
       toggleClass(box, 'open', now);
       head.setAttribute('aria-expanded', String(now));
       fold.inert = !now;
+      if (now) loadShelf(name, true);
       layoutFold();
     };
     var head = navButton('', function () { setOpen(!isOpen()); });
@@ -4918,7 +5365,7 @@ const PAGE_SCRIPT = String.raw`
     head.setAttribute('aria-expanded', String(isOpen()));
     add(head, el('span', 'chev'), el('span', '', title), count);
     head.firstChild.setAttribute('aria-hidden', 'true');
-    var body = el('div', 'fold-in');
+    var body = add(el('div', 'fold-in'), shelfStatus(name));
     var groups = new Map();
     refs.forEach(function (ref) {
       var project = byProject ? clean(ref.repo || source(ref).project || '') : '';
@@ -4928,7 +5375,7 @@ const PAGE_SCRIPT = String.raw`
     groups.forEach(function (rows, project) {
       var list = el('ul', 'rows');
       var heading = project ? fx(el('p', 'proj', project)) : null;
-      var options = { sec: 'all', isOpen: isOpen, heading: heading };
+      var options = { sec: 'all', isOpen: function () { return isOpen() && shelfReady(name); }, heading: heading };
       if (byProject && rows.length > ${PROJECT_SHOWN}) {
         options.foldKey = 'more:project:' + project;
         options.more = capButton(options.foldKey, false);
@@ -5212,6 +5659,7 @@ const PAGE_SCRIPT = String.raw`
       if (rootEl) rootEl.querySelectorAll('textarea[data-key]').forEach(function (box) { pg.drafts[box.getAttribute('data-key')] = box.value; });
     });
     var active = document.activeElement;
+    var shelfFocus = active && active.getAttribute && active.getAttribute('data-shelf');
     var focused = active && active.getAttribute && active.getAttribute('data-key');
     var railFocus = null;
     var boardTriggerFocus = null;
@@ -5269,6 +5717,20 @@ const PAGE_SCRIPT = String.raw`
     view.agents.forEach(function (agent) { if (pg.ids.indexOf(agent.agent) === -1) pg.ids.push(agent.agent); });
     pg.sources = {};
     [].concat(model.asks || [], model.reminder || [], model.older || [], model.idle || [], model.stopped || [], (model.groups || []).flatMap(function (group) { return group.rows; }), model.turns || [], model.recent || [], model.finished || []).forEach(function (item) { if (item.key) pg.sources[item.key] = Object.assign({}, pg.sources[item.key], item); });
+    shelfCached = Object.create(null);
+    Object.keys(model.shelves || {}).forEach(function (name) {
+      var load = shelfLoad(name);
+      if (load && load.items) load.items.forEach(function (item) { pg.sources[item.key] = item; delete shelfCached[item.key]; });
+      else {
+        // The rows it last loaded fill in only what this answer left out: a row that moved off the shelf keeps its new copy.
+        if (shelfLast[name]) shelfLast[name].forEach(function (item) { if (!pg.sources[item.key]) { pg.sources[item.key] = item; shelfCached[item.key] = name; } });
+        if (opened['shelf:' + name]) loadShelf(name, false);
+      }
+    });
+    searchShelves(false);
+    showSearchFailed(searchFailed);
+    contextsDrawn = contextsLoaded;
+    loadSearchContexts();
     var questionKeys = Object.create(null);
     (model.asks || []).forEach(function (ask) { questionKeys[ask.key] = true; });
     Object.keys(cardChoices).forEach(function (key) { if (!questionKeys[key]) delete cardChoices[key]; });
@@ -5356,6 +5818,7 @@ const PAGE_SCRIPT = String.raw`
         });
         if (justFinishedAi) opened['shelf:done'] = true;
       }
+      if (opened['shelf:done']) loadShelf('done', false);
       var done = shelf('done', w('pgDone'), finished, 'done', finished.length ? doneExtra() : null);
       if (done) parts.push(sectionBlock(done, 'done'));
       var hidden = hiddenShelf(model);
@@ -5409,7 +5872,7 @@ const PAGE_SCRIPT = String.raw`
       delete hideWaiting[key];
       if (!resultSlots[key] && results[key] && (results[key].pending || results[key].text === w('pressTimedOut'))) delete results[key];
     });
-    if (selectedKey && !railItems[selectedKey]) selectedKey = '';
+    if (selectedKey && !railItems[selectedKey] && !pg.lis.some(function (one) { return one.key === selectedKey && !shelfReady(one.list); })) selectedKey = '';
     renderDetailRail();
     drawLostResults();
     // A folded or filtered row can lack a slot while its card still exists. Keep the result
@@ -5440,6 +5903,10 @@ const PAGE_SCRIPT = String.raw`
       if (nextRailTarget && typeof nextRailTarget.focus === 'function') nextRailTarget.focus({ preventScroll: true });
     }
     if (cleanFocus && cleanButton) cleanButton.focus({ preventScroll: true });
+    if (shelfFocus) {
+      var shelfHead = board.querySelector('button[data-shelf="' + shelfFocus + '"]');
+      if (shelfHead) shelfHead.focus({ preventScroll: true });
+    }
     if (boardTriggerFocus && !railFocus && railItems[boardTriggerFocus.key] && railItems[boardTriggerFocus.key].node) {
       var trgBtns = railItems[boardTriggerFocus.key].node.querySelectorAll('button');
       for (var ti = 0; ti < trgBtns.length; ti++) {
@@ -5664,10 +6131,14 @@ const PAGE_SCRIPT = String.raw`
     importBlock(text, true);
   });
   var sideSearchInput = document.getElementById('side-search');
+  var sideSearchRetry = document.getElementById('side-search-retry');
+  if (sideSearchRetry && typeof sideSearchRetry.addEventListener === 'function') {
+    sideSearchRetry.addEventListener('click', function () { searchShelves(true); showSearchFailed(false); loadSearchContexts(); });
+  }
   if (sideSearchInput && typeof sideSearchInput.addEventListener === 'function') {
     sideSearchInput.addEventListener('input', function () {
       pg.query = sideSearchInput.value || '';
-      layout();
+      searchTyped();
     });
     sideSearchInput.addEventListener('keydown', function (e) {
       if (e.key !== 'Escape') return;
@@ -5677,6 +6148,7 @@ const PAGE_SCRIPT = String.raw`
         sideSearchInput.value = '';
         pg.query = '';
         layout();
+        showSearchFailed(searchFailed);
       } else {
         sideSearchInput.blur();
       }

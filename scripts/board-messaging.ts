@@ -4,10 +4,10 @@ import { request } from 'node:http'
 import { dirname, join, resolve } from 'node:path'
 import { acceptMailboxMessage, attemptMailboxMessage, endMailbox, enrollMailbox, enrollMcp, expireMailboxes, heldWakes, HOLD_ALIVE_MS, MAILBOX_CAP, mailboxId, markBusy, markBusyUnknown, releaseMailboxMessage, resolveBusyUnknown, shownWake, SIDECAR_ALIVE_MS, startOrdinal, takeMailboxMessage, turnsOfLog, wakeAction, type TurnLog, type TurnsOfSession, idleOfStop, sightOfStop, type StopSight } from '../hooks/hook-messages'
 import { HOOK_TIMEOUTS } from '../hooks/hook-safety'
-import { address, claimMessages, deliveryText, disconnectMessages, dismissMessage, dropTurnHolds, FINISHED_KEEP_COUNT, HOLD_REASONS, holdRoutes, HOP_LIMIT, isAnswersId, isFinished, isHostTurn, isMailboxSurfaceLost, isMailboxTarget, MAILBOX_REDELIVERIES, messageFields, messageId, messageReceipt, messageText, observeSession, OPEN_CAP, openAnswer, originOf, pruneMessages, queueMessage, rebindMessages, renewTurnHolds, restartMessages, ROUTE_LINES, sendDecision, shownMessage, sidecarRoutes, SURFACE_IDS, textHash } from '../hooks/messaging'
+import { address, claimMessages, deliveryText, disconnectMessages, dismissMessage, dropTurnHolds, FINISHED_KEEP_COUNT, HOLD_REASONS, holdRoutes, HOP_LIMIT, isAnswersId, isFinished, isHostTurn, isMailboxSurfaceLost, isMailboxTarget, MAILBOX_REDELIVERIES, messageFields, messageId, messageReceipt, messageText, observeSession, OPEN_CAP, openAnswer, originOf, pruneMessages, queueMessage, rebindMessages, renewTurnHolds, restartMessages, ROUTE_LINES, sendDecision, settleDone, shownMessage, sidecarRoutes, SURFACE_IDS, textHash } from '../hooks/messaging'
 import type { TakeTurn } from '../hooks/hook-messages'
 import type { ReceiverRoutes, RouteLine, RowState } from '../hooks/messaging'
-import type { Connection, HoldReason, Message, MessageState, ProgressBinding, SessionExpectation } from '../hooks/messaging'
+import type { Connection, DoneReport, HoldReason, Message, MessageState, ProgressBinding, SessionExpectation } from '../hooks/messaging'
 import { STALE_MS } from '../hooks/parse'
 import { isClaimRef, isTurnNumber, parseMessageStore, queuedMessagingOf, shownMessages, storedMessageState } from '../hooks/queued-store'
 import { isTimeout, privateFolder, takePrivateFolderHandoff } from './private-folder'
@@ -169,7 +169,10 @@ export const moveLockAside = (lock: string, recorded: string, claim: MessageStor
 // turnsOfSession: an Antigravity conversation's turn log, read fresh at each wake call; none holds every wake.
 // clock: the monotonic milliseconds the wake's idle wait runs on (#1890), this process's own unless a test passes one.
 // reportedAt: when the session last reported, -1 for never (one answer per question, #1843).
-export type MessageGate = { routes: readonly ReceiverRoutes[]; stateOfSession: (agent: string, session: string) => RowState | undefined; turnsOfSession?: TurnsOfSession; clock?: () => number; reportedAt?: (agent: string, session: string) => number; codexWaitChanged?: () => void }
+// isOffered: whether the receiver behind a connection can still take a message now, looked up at the moment of asking (#2037: a
+// closed Codex terminal window archived or deleted since its receiver last looked). A connection it says no to is not offered to
+// a card, a send view or a send, and still holds its session against a second receiver until that receiver lets it go.
+export type MessageGate = { routes: readonly ReceiverRoutes[]; stateOfSession: (agent: string, session: string) => RowState | undefined; turnsOfSession?: TurnsOfSession; clock?: () => number; reportedAt?: (agent: string, session: string) => number; isOffered?: (connection: { agent: string; session: string; surface: string }) => boolean; codexWaitChanged?: () => void }
 
 const openMessaging = (directory: string, isDefault = false, gate?: MessageGate) => {
   const root = resolve(directory)
@@ -288,6 +291,7 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
   }
   let state: MessageState = { messages: [] }
   const connections = new Map<string, Live>()
+  const offered = (): Live[] => [...connections.values()].filter(one => gate?.isOffered === undefined || gate.isOffered(one))
   // Whether what this connection leaves queued stays queued: only an automatic receiver's, unless its session ended.
   const keepsLeft = (one: Live, isEnded = false): boolean => one.keepsQueued === true && !isEnded
   const expectations = new Map<string, SessionExpectation>()
@@ -426,6 +430,14 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
     save(expireMailboxes(next, now), now)
     for (const one of gone) connections.delete(one.id)
   }
+  // A closed Codex terminal window's resume connection takes an agent's message only when the card would send it (#2037): the
+  // same decision the board's own send makes, so a row at work, or ended another way, is refused. Other connections keep their
+  // own rules.
+  const checkCliResume = (target: { id: string; agent: string; surface?: string }, now: number): void => {
+    if (!('surface' in target) || target.agent !== 'codex' || target.surface !== SURFACE_IDS.codexCli) return
+    const decision = sendDecision(target.id, offered(), state.mailboxes ?? [], gate?.stateOfSession ?? (() => undefined), gate?.routes ?? [], now)
+    if (!decision.canSend) throw Object.assign(new Error(decision.reason === 'CONTESTED' ? 'CONTESTED' : decision.reason === 'OFFLINE' || decision.reason === 'NO_TARGET' ? 'OFFLINE' : 'NO_RECORDED_ROUTE'), { decision })
+  }
   const authenticated = (id: unknown, secret: unknown, now: number): Live => {
     const one = connections.get(messageId(id))
     if (!one || typeof secret !== 'string' || !same(one.secret, secret) || one.expires <= now) throw new Error('CONNECTOR_NOT_CONNECTED')
@@ -491,11 +503,15 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
         }
       }
     },
-    snapshot: (now: number, reports: readonly ProgressBinding[] = []) => {
+    // done: what the board reads of its Done tasks (doneSettle in hooks/serve.ts), given by a caller that has just read the
+    // board, so a hook's take never waits on a read of the board file (#2431). An answer a finished task's last turn did not
+    // take is refused here, saved as every other change is.
+    snapshot: (now: number, reports: readonly ProgressBinding[] = [], done?: { reports: readonly DoneReport[]; isShown: (questionId: string) => boolean }) => {
       expire(now)
+      if (done !== undefined) save(settleDone(state, done.reports, done.isShown, now), now)
       for (const [id, one] of expectations) expectations.set(id, observeSession(one, reports, now))
       return {
-        enabled: true, mailboxes: state.mailboxes ?? [], connections: [...connections.values()].map(({ secret: _secret, keepsQueued: _keepsQueued, marksStart: _marksStart, ...one }) => one), messages: shownMessages(state, isSidecarOn(now), isSidecarOn(now) && gate?.turnsOfSession !== undefined ? heldWakes(state, now, gate.turnsOfSession) : undefined), sidecar: isSidecarOn(now), holds: holdsOn(now), longHolds: holdsOn(now).filter(id => newestHold(id)?.isLong === true),
+        enabled: true, mailboxes: state.mailboxes ?? [], connections: offered().map(({ secret: _secret, keepsQueued: _keepsQueued, marksStart: _marksStart, ...one }) => one), messages: shownMessages(state, isSidecarOn(now), isSidecarOn(now) && gate?.turnsOfSession !== undefined ? heldWakes(state, now, gate.turnsOfSession) : undefined), sidecar: isSidecarOn(now), holds: holdsOn(now), longHolds: holdsOn(now).filter(id => newestHold(id)?.isLong === true),
         sessions: [
           ...[...expectations.values()].map(one => ({
             id: one.id, agent: one.agent, session: one.session, surface: one.surface,
@@ -522,7 +538,7 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
       if (action === 'targets') {
         messageFields(body, [])
         return {
-          connections: [...connections.values()].map(({ secret: _secret, keepsQueued: _keepsQueued, marksStart: _marksStart, ...one }) => one),
+          connections: offered().map(({ secret: _secret, keepsQueued: _keepsQueued, marksStart: _marksStart, ...one }) => one),
           mailboxes: state.mailboxes ?? [],
         }
       }
@@ -530,12 +546,14 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
         messageFields(body, ['agent', 'session', 'text', 'id', 'from', 'folderDigest', 'crossProject'])
         const agent = messageId(body.agent), session = messageId(body.session)
         if (body.crossProject !== undefined && typeof body.crossProject !== 'boolean') throw new Error('INVALID_CROSS_PROJECT')
-        const live = [...connections.values()].filter(one => one.agent === agent && one.session === session && one.expires > now)
+        const live = offered().filter(one => one.agent === agent && one.session === session && one.expires > now)
         const mailbox = state.mailboxes?.find(one => one.agent === agent && one.session === session)
         const named = peerSender(body.from)
         const target = live.length > 1 ? { ...live[0]!, contested: true } : live[0] ?? mailbox
         const existing = state.messages.find(one => one.id === body.id)
         if (existing && existing.to !== address(agent, session)) throw new Error('ID_CONFLICT')
+        // A closed Codex terminal window's resume connection: the card's decision (#2037).
+        if (!existing && target !== undefined) checkCliResume(target, now)
         // Nothing here proves who a sender is: every caller holds the same token, so `from` is a claim. A name is kept only where main
         // kept it (#1776): to an MCP mailbox whose own folder digest the caller names, with no live connection to the session and no
         // `crossProject`. A digest taken from a report may let the message in, never a name.
@@ -611,7 +629,7 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
         let target = connections.get(String(input.target)) ?? state.mailboxes?.find(one => one.id === input.target)
         let line: RouteLine | undefined, surface: string | undefined
         if (from === 'board' && !state.messages.some(one => one.id === input.id)) {
-          const decision = sendDecision(String(input.target), [...connections.values()], state.mailboxes ?? [], gate?.stateOfSession ?? (() => undefined), holdRoutes(sidecarRoutes(gate?.routes ?? [], isSidecarOn(now)), holdsOn(now).includes(String(input.target))), now)
+          const decision = sendDecision(String(input.target), offered(), state.mailboxes ?? [], gate?.stateOfSession ?? (() => undefined), holdRoutes(sidecarRoutes(gate?.routes ?? [], isSidecarOn(now)), holdsOn(now).includes(String(input.target))), now)
           if (!decision.canSend) {
             const code = decision.reason === 'CONTESTED' ? 'CONTESTED' : decision.reason === 'OFFLINE' || decision.reason === 'NO_TARGET' ? 'OFFLINE' : 'NO_RECORDED_ROUTE'
             throw Object.assign(new Error(code), { decision })
@@ -626,6 +644,8 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
             if (first !== undefined) throw Object.assign(new Error('ANSWER_OPEN'), { receipt: shownMessage(first) })
           }
         }
+        // An agent's send made with its own connection meets the same check (#2037).
+        else if (from !== 'board' && target !== undefined && !state.messages.some(one => one.id === input.id)) checkCliResume(target, now)
         const queued = queueMessage(state, input, from, target, now, sender?.origin ?? 'local', undefined, line, surface)
         if (from === 'board' && target?.agent === 'codex' && target.surface === SURFACE_IDS.codexApp && input.answers !== undefined && hostTurn !== undefined && queued.state !== state) {
           const box = codexBox(target.session)
@@ -646,8 +666,9 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
           }
         }
         save(queued.state, now)
-        // The nonce is the receiver's alone; a retried send never learns it.
-        return shownMessage(queued.message)
+        // The nonce is the receiver's alone; a retried send never learns it. A message to a closed Codex terminal session says so
+        // here too, as the board's snapshot does, so the press note reads the background turn's words (#2037).
+        return { ...shownMessage(queued.message), ...(queued.message.surface === SURFACE_IDS.codexCli ? { isCliResume: true as const } : {}) }
       }
       if (action === 'dismiss') {
         messageFields(body, ['id'])

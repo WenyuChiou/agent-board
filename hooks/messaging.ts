@@ -64,8 +64,13 @@ export type Message = {
   leftAt?: number
   // When the hook mailbox this message waits in lapsed with it still queued (#1432): the computer slept or the store could not
   // be written, so the renewal did not land, which is no sign that the session ended. The message stays queued, with no time
-  // limit, until the same session opens its mailbox again (enrollMailbox clears the stamp) or really ends (SessionEnd).
+  // limit, until the same session opens its mailbox again (enrollMailbox clears the stamp) or really ends (SessionEnd). An
+  // answer is refused sooner when a turn of the session ends after it without taking it (settleDone, #2431).
   lapsedAt?: number
+  // Until when an answer settleDone refused keeps its words (#2431): the end of Done recently for the turn that did not take
+  // it (DONE_RECENT_MS after that turn's end), so its row can still copy them after the page is opened again. pruneMessages
+  // drops the stamp and the words then, as it drops every finished message's words at once.
+  wordsUntil?: number
   // When the Antigravity sidecar started a wake for this message, and what it reported of it (#1396); the first report
   // stays. A field of its own, so OpenCode's `attempted` rules (release, lapse, settle) never read an Antigravity wake.
   // wakeAfter: the number of the turn whose Stop the wake followed (0 for a pre-folder Stop with no start line, #2116).
@@ -339,8 +344,15 @@ export const dropTurnHolds = (state: MessageState, targets: ReadonlySet<string>)
   state.messages.some(one => targets.has(one.target) && one.holdUntil !== undefined)
     ? { ...state, messages: state.messages.map(one => { if (!targets.has(one.target) || one.holdUntil === undefined) return one; const { holdUntil: _holdUntil, ...rest } = one; return rest }) }
     : state
-// A finished message keeps its hash, not its text, and no more of its reply than an ACK line holds.
-const settled = (one: Message): Message => isFinished(one) && (one.text !== '' || one.reply.length > ACK_MAX) ? { ...one, text: '', reply: one.reply.slice(0, ACK_MAX) } : one
+// A finished message keeps its hash, not its text, and no more of its reply than an ACK line holds; an answer settleDone refused
+// keeps its words until its `wordsUntil` (#2431).
+const settled = (one: Message): Message => isFinished(one) && one.wordsUntil === undefined && (one.text !== '' || one.reply.length > ACK_MAX) ? { ...one, text: '', reply: one.reply.slice(0, ACK_MAX) } : one
+// An answer settleDone refused, past its `wordsUntil`: from then on it is a finished message like any other.
+const wordsKept = (one: Message, now: number): Message => {
+  if (one.wordsUntil === undefined || now < one.wordsUntil) return one
+  const { wordsUntil: _wordsUntil, ...rest } = one
+  return settled(rest)
+}
 export const pruneMessages = (state: MessageState, now: number): MessageState => {
   // A claim an OpenCode plugin made is never expired while it is unsent (it returns to queued) or a wake that was started or
   // accepted (it reads "sent, not confirmed" and keeps its text); every other message follows the open limit.
@@ -348,7 +360,7 @@ export const pruneMessages = (state: MessageState, now: number): MessageState =>
   // handed out (#1407): it reads Unsure with no claim time, so it ages and expires as one does.
   // A hook's named claim past its lease loses its name, and reads HOLDER_LOST unless a receipt wrote an error; its times stay,
   // so the open limit still counts from its claim (#1843).
-  const kept = state.messages.filter(one => !isFinished(one) || now - one.updated <= FINISHED_KEEP_MS).map(saved => {
+  const kept = state.messages.map(one => wordsKept(one, now)).filter(one => !isFinished(one) || now - one.updated <= FINISHED_KEEP_MS || one.wordsUntil !== undefined).map(saved => {
     const marked = saved.status === 'queued' && saved.hasAccepted === true ? { ...saved, status: 'uncertain' as const, error: '', claimed: 0 } : saved
     const { ref: _ref, ...unnamed } = marked
     const one = isLeaseOver(marked, now) ? { ...unnamed, error: unnamed.error || HOLDER_LOST } : marked
@@ -359,16 +371,17 @@ export const pruneMessages = (state: MessageState, now: number): MessageState =>
     return settled((one.status === 'uncertain' || one.status === 'accepted' && (one.error !== '' || isMailboxTarget(one.target))) && !isFinished(one) && now - one.updated > OPEN_LIMIT_MS
       ? (() => { const { holdUntil: _holdUntil, ...expired } = one; return { ...expired, status: 'uncertain' as const, error: 'EXPIRED', updated: now, ...(one.status === 'accepted' ? { hasAccepted: true } : {}) } })() : one)
   })
-  // Past the count, the oldest finished go first; their ids can then be used again. Two kinds wait for
+  // Past the count, the oldest finished go first; their ids can then be used again. Three kinds wait for
   // the age limit instead: a message handed out and then expired or dismissed, since the page sends its
-  // id again and it may have arrived, and each session's latest delivery, which its next send reads its
-  // hop count from.
+  // id again and it may have arrived, each session's latest delivery, which its next send reads its
+  // hop count from, and an answer settleDone refused, whose words its Done row copies until its
+  // `wordsUntil` (#2431).
   const latest = new Map<string, Message>()
   for (const one of kept) if (one.claimed > 0 && one.claimed >= (latest.get(one.to)?.claimed ?? 0)) latest.set(one.to, one)
   // A message a board start made Unsure may have no claim time; its ACK code says it was handed out (#1407).
   const isInDoubt = (one: Message): boolean => one.status === 'uncertain' && (one.claimed > 0 || one.nonce !== '')
   const finished = kept.filter(isFinished)
-  const spare = finished.filter(one => !isInDoubt(one) && latest.get(one.to) !== one).sort((a, b) => a.updated - b.updated)
+  const spare = finished.filter(one => !isInDoubt(one) && latest.get(one.to) !== one && one.wordsUntil === undefined).sort((a, b) => a.updated - b.updated)
   const dropped = new Set(spare.slice(0, Math.max(0, finished.length - FINISHED_KEEP_COUNT)))
   // Those two kinds can still fill the file. Then the ones older than the open limit go, each
   // session's latest delivery before a message in doubt, so that a send finds room again.
@@ -523,6 +536,35 @@ export const claimMessages = (state: MessageState, target: Connection, now: numb
     ...(marksStart ? { awaitsStart: true as const } : !isMailboxTarget(target.id) && isBackgroundTurnMessage(one) && Number.isFinite(target.expires) && target.expires > 0 ? { holdUntil: target.expires } : {}),
   }))
   return { state: { ...current, messages: current.messages.map(one => claimed.find(message => message.id === one.id) ?? one) }, messages: claimed }
+}
+// An agent session, and when its block last said the session's turn was over (#2431), its task Done or not: the writer's own
+// time, from a block not at work and not stamped ahead of the board's clock (hooks/view.ts, `turnEnds`).
+export type DoneReport = { agent: string; session: string; at: number }
+// How long a finished task stays under Done recently once it is confirmed (hooks/view.ts); an answer settleDone refused keeps
+// its words as long after the turn that did not take it (#2431).
+export const DONE_RECENT_MS = 7 * 24 * 60 * 60 * 1000
+// A hook writes its block before it takes a message (#319), within its time limit (the longest that takes, Codex's Stop, is
+// 10 s: hooks/hook-safety.ts). A turn-end report younger than this may be from a turn whose take is still on its way.
+export const DONE_SETTLE_MS = 30_000
+// An answer still queued for a session whose block said a turn was over after the answer was queued was not taken by that
+// turn, and its question no longer asks: it is refused as moved on, as a later turn's step end refuses one (#319), so it is
+// not handed to a turn that did not ask it and nothing says it waits for ever, Done task or not (#2431). A message that
+// answers no question (a next instruction) stays queued, and so does an answer whose question still has a card (`isShown`),
+// which still shows its status; a message something took, or that is finished, is not changed. A message handed back to the
+// queue after the report (`updated` later) waits for the next report. The refused answer keeps its words until Done recently
+// ends for that turn (`wordsUntil`), so its row can copy them.
+export const settleDone = (state: MessageState, done: readonly DoneReport[], isShown: (questionId: string) => boolean, now: number): MessageState => {
+  const endOf = (one: Message): number | undefined => one.status === 'queued' && one.answers !== undefined && !isAcceptedOnce(one) && !isShown(one.answers)
+    ? done.filter(report => address(report.agent || 'claude', report.session) === one.to && report.at > one.updated && now - report.at >= DONE_SETTLE_MS).reduce<number | undefined>((last, report) => last === undefined || report.at > last ? report.at : last, undefined)
+    : undefined
+  if (!state.messages.some(one => endOf(one) !== undefined)) return state
+  return { ...state, messages: state.messages.map(one => {
+    const ended = endOf(one)
+    if (ended === undefined) return one
+    // A stamp that kept a queued message waiting for its session (#318, #1432) says nothing once it is refused.
+    const { leftAt: _leftAt, lapsedAt: _lapsedAt, holdUntil: _holdUntil, ...rest } = one
+    return settled({ ...rest, status: 'rejected' as const, error: MOVED_ON, updated: now, wordsUntil: ended + DONE_RECENT_MS })
+  }) }
 }
 export const messageReceipt = (state: MessageState, target: Connection, input: Record<string, unknown>, now: number): MessageState => {
   if (target.contested) throw new Error('CONTESTED')
