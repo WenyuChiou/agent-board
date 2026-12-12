@@ -180,6 +180,10 @@ const summaries = [
     "updateDetails": "Details: {file}",
     "updateDetailsFailed": "Details could not be saved to {file}.",
     "updateKept": "Setup kept files you edited. Details: {file}",
+    "updateDone": "Agent Board {version} was updated. What was done:",
+    "updateHookDone": "{host}: the {event} hook command was replaced by the {version} one.",
+    "updateLoadedDone": "Files your agents run were changed: {files}",
+    "keptTextDone": "{file} (you edited it, so setup kept your copy; the new version was written to {beside})",
     "setUpDone": "Set up: {parts}.",
     "removeWill": "Removes the board's setup files from: {agents}.",
     "removeKeeps": "Stops the board if it is running. Your progress.md and its history stay: {progress}",
@@ -290,6 +294,10 @@ const summaries = [
     "updateDetails": "詳細資料：{file}",
     "updateDetailsFailed": "詳細資料無法存到 {file}。",
     "updateKept": "setup 保留了你改過的檔案。詳細資料：{file}",
+    "updateDone": "Agent Board {version} 已更新。做了這些事：",
+    "updateHookDone": "{host}：{event} hook 的命令已換成 {version} 的版本。",
+    "updateLoadedDone": "agent 會執行的檔案已更新：{files}",
+    "keptTextDone": "{file}（你改過這個檔案，所以 setup 保留了你的版本，新版已寫在 {beside}）",
     "setUpDone": "已設定：{parts}。",
     "removeWill": "從這些 AI 移除看板的設定檔：{agents}。",
     "removeKeeps": "看板若在執行會先停止。你的 progress.md 與歷史紀錄會保留：{progress}",
@@ -400,6 +408,10 @@ const summaries = [
     "updateDetails": "详细信息：{file}",
     "updateDetailsFailed": "详细信息无法保存到 {file}。",
     "updateKept": "setup 保留了你改过的文件。详细信息：{file}",
+    "updateDone": "Agent Board {version} 已更新。做了这些事：",
+    "updateHookDone": "{host}：{event} hook 的命令已换成 {version} 的版本。",
+    "updateLoadedDone": "agent 会运行的文件已更新：{files}",
+    "keptTextDone": "{file}（你改过这个文件，所以 setup 保留了你的版本，新版已写在 {beside}）",
     "setUpDone": "已设置：{parts}。",
     "removeWill": "从这些 AI 移除看板的设置文件：{agents}。",
     "removeKeeps": "看板若在运行会先停止。你的 progress.md 与历史记录会保留：{progress}",
@@ -885,8 +897,8 @@ const main = () => {
   })
   lines.push(...agentLines)
   // A file the person edited is named once, even when several agents share it (#1302).
-  const keptLines = list => [...new Set(list.filter(plan => !plan.conflicts.length).flatMap(plan => [
-    ...(plan.keptText ?? []).map(one => `  ${words('keptText', { file: shortPath(one.file), beside: shortPath(one.beside) })}`),
+  const keptLines = (list, isDone = false) => [...new Set(list.filter(plan => !plan.conflicts.length).flatMap(plan => [
+    ...(plan.keptText ?? []).map(one => `  ${words(isDone ? 'keptTextDone' : 'keptText', { file: shortPath(one.file), beside: shortPath(one.beside) })}`),
     ...(plan.keptCode ?? []).map(file => `  ${words('keptCode', { file: shortPath(file) })}`),
     ...(plan.keptHeld ?? []).map(one => `  ${words('keptHeld', { file: shortPath(one.file), by: one.by })}`),
   ]))]
@@ -1020,6 +1032,13 @@ const main = () => {
       ...(uses.length ? [words('updateUses', { uses: uses.map(one => words(one.use)).join(' ') })] : []),
     ]
     const kept = keptLines(own.map(planOf))
+    // The file an update that asked nothing leaves says what was done, in the past tense: a replaced hook command is one
+    // short line, never the command itself (#2455).
+    const doneDetails = [
+      ...hooks.map(hook => words('updateHookDone', { host: names[hook.agent], event: hook.event, version: setupVersion })),
+      ...(files.length ? [words('updateLoadedDone', { files: files.map(shortPath).join(', ') })] : []),
+      ...keptLines(own.map(planOf), true),
+    ]
     const details = [
       ...hooks.map(hook => words('updateHook', { host: names[hook.agent], event: hook.event, before: hook.before.join(' ; ') || '-', after: hook.after.join(' ; ') || '-' })),
       ...(files.length ? [words('updateLoaded', { files: files.map(shortPath).join(', ') })] : []),
@@ -1031,7 +1050,7 @@ const main = () => {
     // does is kept, and the details are not saved. The new text goes in beside it, the old file is read again, and only
     // when it is unchanged is the new one renamed over it and read back.
     const saveDetails = key => {
-      const text = `${[words('updateAsk', { version: setupVersion }), ...details].join('\n')}\n`
+      const text = `${(key === 'updateKept' ? [words('updateDone', { version: setupVersion }), ...doneDetails] : [words('updateAsk', { version: setupVersion }), ...details]).join('\n')}\n`
       const temporary = `${detailsFile}.${process.pid}.tmp`
       try {
         const current = () => {
@@ -1112,7 +1131,7 @@ const main = () => {
     // One line naming the AIs whose files this update wrote, and none when it wrote none (#2317): the update still asks nothing.
     const changedNames = changed.map(agent => names[agent])
     const changedList = changedNames.length > 1 ? changedNames.slice(0, -1).join(message(', ', '、', '、')) + message(' and ', ' 和 ', ' 和 ') + changedNames.at(-1) : changedNames.join('')
-    const lines = [...(failed.size || !own.length ? [] : [words(changed.length || approvals.length ? 'updated' : 'updateCurrent', { version: setupVersion }), ...(changed.length ? [words('updatedFiles', { agents: changedList })] : [])]), ...out, ...revokedLines, ...(asks.length || !kept.length ? [] : [saveDetails('updateKept')]), ...skipped.map(agent => agentLines[selected.indexOf(agent)])]
+    const lines = [...(failed.size || !own.length ? [] : [words(changed.length || approvals.length ? 'updated' : 'updateCurrent', { version: setupVersion }), ...(changed.length ? [words('updatedFiles', { agents: changedList })] : [])]), ...out, ...revokedLines, ...(asks.length || !kept.length || failed.size ? [] : [saveDetails('updateKept')]), ...skipped.map(agent => agentLines[selected.indexOf(agent)])]
     if (skipped.length) lines.push(words('retry', { command: setupCommand(['--agent', skipped.join(','), '--update']) }))
     // Only an Antigravity left alone above: there is nothing of setup's here to update.
     if (!own.length && !skipped.length) lines.push(words('updateNone', { command: setupCommand([]) }))
