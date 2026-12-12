@@ -112,6 +112,8 @@ if ($Mode -eq 'run') {
   # One sample is two direct reads and no new process: one call lists every process with its CPU time,
   # bytes and threads, one per disk gives its queue and idle time. A few milliseconds in all, where
   # Get-Counter or Get-CimInstance takes hundreds. The first call only sets where the next one counts from.
+  # The process list's layout is not promised by Windows, so each read is checked against documented calls
+  # for this very process; a part that fails, or does not agree, is null in the sample, never 0.
   $samples = New-Object System.Collections.Generic.List[string]
   $canSample = $false
   try {
@@ -122,13 +124,24 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace AgentBoardSampler {
   public static class Machine {
     [DllImport("ntdll.dll")] static extern int NtQuerySystemInformation(int kind, IntPtr buffer, int size, out int needed);
     [DllImport("kernel32.dll")] static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
+    [DllImport("kernel32.dll")] static extern bool GetProcessTimes(IntPtr process, out long created, out long ended, out long kernel, out long user);
+    [DllImport("kernel32.dll")] static extern bool GetProcessIoCounters(IntPtr process, [Out] long[] counters);
+    [DllImport("kernel32.dll")] static extern int GetCurrentProcessId();
+    [DllImport("kernel32.dll")] static extern int GetCurrentThreadId();
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
     [DllImport("kernel32.dll")] static extern bool DeviceIoControl(IntPtr handle, uint code, IntPtr input, int inputSize, byte[] output, int outputSize, out int returned, IntPtr overlapped);
+
+    // Where each field is, in bytes: SYSTEM_PROCESS_INFORMATION and the SYSTEM_THREAD_INFORMATION rows after it, 64-bit Windows.
+    const int ThreadCount = 4, Created = 32, UserTime = 40, KernelTime = 48, NameLength = 56, NamePointer = 64, ProcessId = 80,
+      ReadOps = 208, WriteOps = 216, OtherOps = 224, ReadBytes = 232, WriteBytes = 240, FirstThread = 256,
+      ThreadSize = 80, ThreadCreated = 16, ThreadProcess = 40, ThreadId = 48, ThreadState = 68, WaitReason = 72;
+    const uint DiskPerformance = 0x70020;
 
     // KTHREAD_STATE and KWAIT_REASON, as in the Windows driver kit's wdm.h.
     enum State { Initialized, Ready, Running, Standby, Terminated, Waiting, Transition, DeferredReady, GateWait, WaitingForProcessInSwap }
@@ -139,66 +152,96 @@ namespace AgentBoardSampler {
       WrDispatchInt, WrPreempted, WrYieldExecution, WrFastMutex, WrGuardedMutex, WrRundown, WrAlertByThreadId, WrDeferredPreempt, WrPhysicalFault
     }
 
-    class Totals { public string Name; public long Id, Created, Cpu, Read, Written, Operations; public string Threads; }
-    class Disk { public int Number; public IntPtr Handle; public long Read, Written, Idle; }
+    class Totals { public string Name, Threads; public long Id, Created, Cpu, Read, Written, Operations; }
+    class Disk { public int Number; public IntPtr Handle; public long[] Before; }
 
-    static IntPtr buffer = IntPtr.Zero;
-    static int bufferSize = 0;
+    // The list is read into this array, which never moves: a name is a pointer into it. Every read of it is checked against its end.
+    static byte[] data = new byte[0];
+    static GCHandle pin = GCHandle.Alloc(data, GCHandleType.Pinned);
     static List<Disk> disks;
-    static Dictionary<long, Totals> before;
-    static long beforeBusy, beforeIdle;
+    static Dictionary<long, Totals> processesBefore;
+    static long[] systemBefore;
     static readonly Stopwatch clock = Stopwatch.StartNew();
-    static double beforeMs;
+    static double beforeMs = -1;
 
-    // SYSTEM_PROCESS_INFORMATION and its SYSTEM_THREAD_INFORMATION rows, 64-bit Windows.
+    static long Long(int at) { return BitConverter.ToInt64(data, at); }
+    static int Int(int at) { return BitConverter.ToInt32(data, at); }
+    static string Text(string value) { return "\"" + value.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\""; }
+
+    // This process's own counts, from documented calls.
+    static Totals ReadOwn() {
+      long created, ended, kernel, user;
+      var io = new long[6];
+      if (!GetProcessTimes(new IntPtr(-1), out created, out ended, out kernel, out user) || !GetProcessIoCounters(new IntPtr(-1), io)) throw new InvalidOperationException("own counts");
+      return new Totals { Created = created, Cpu = kernel + user, Operations = io[0] + io[1] + io[2], Read = io[3], Written = io[4] };
+    }
+
     static Dictionary<long, Totals> ReadProcesses() {
       if (IntPtr.Size != 8) throw new NotSupportedException("64-bit only");
       int needed, status;
-      while ((status = NtQuerySystemInformation(5, buffer, bufferSize, out needed)) == unchecked((int)0xC0000004)) {
-        if (buffer != IntPtr.Zero) Marshal.FreeHGlobal(buffer);
-        buffer = IntPtr.Zero;
-        bufferSize = needed + (256 << 10);
-        buffer = Marshal.AllocHGlobal(bufferSize);
+      var low = ReadOwn();
+      while ((status = NtQuerySystemInformation(5, pin.AddrOfPinnedObject(), data.Length, out needed)) == unchecked((int)0xC0000004)) {
+        pin.Free();
+        data = new byte[needed + (256 << 10)];
+        pin = GCHandle.Alloc(data, GCHandleType.Pinned);
       }
-      if (status != 0) throw new InvalidOperationException("the process list could not be read");
+      if (status != 0) throw new InvalidOperationException("process list");
+      var high = ReadOwn();
       var all = new Dictionary<long, Totals>();
-      for (var row = buffer; ; row = new IntPtr(row.ToInt64() + Marshal.ReadInt32(row))) {
-        var one = new Totals { Id = Marshal.ReadInt64(row, 80), Created = Marshal.ReadInt64(row, 32) };
+      bool same = false;
+      for (int at = 0, next = -1; next != 0; at += next) {
+        next = Int(at);
+        if (next < 0) throw new InvalidOperationException("layout");
+        var one = new Totals { Id = Long(at + ProcessId), Created = Long(at + Created), Cpu = Long(at + UserTime) + Long(at + KernelTime),
+          Operations = Long(at + ReadOps) + Long(at + WriteOps) + Long(at + OtherOps), Read = Long(at + ReadBytes), Written = Long(at + WriteBytes) };
         // Process 0 is the idle time, not a process.
-        if (one.Id != 0) {
-          one.Name = Marshal.PtrToStringUni(Marshal.ReadIntPtr(row, 64), Marshal.ReadInt16(row, 56) / 2) ?? "";
-          if (one.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) one.Name = one.Name.Substring(0, one.Name.Length - 4);
-          one.Cpu = Marshal.ReadInt64(row, 40) + Marshal.ReadInt64(row, 48);
-          one.Operations = Marshal.ReadInt64(row, 208) + Marshal.ReadInt64(row, 216) + Marshal.ReadInt64(row, 224);
-          one.Read = Marshal.ReadInt64(row, 232);
-          one.Written = Marshal.ReadInt64(row, 240);
-          if (one.Name == "claude") one.Threads = ReadThreads(row);
-          all[one.Id] = one;
+        if (one.Id == 0) continue;
+        int length = BitConverter.ToUInt16(data, at + NameLength);
+        one.Name = length == 0 ? "" : Encoding.Unicode.GetString(data, (int)(Long(at + NamePointer) - pin.AddrOfPinnedObject().ToInt64()), length);
+        if (one.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) one.Name = one.Name.Substring(0, one.Name.Length - 4);
+        if (one.Name == "claude") one.Threads = ReadThreads(at, one.Id, 0);
+        if (one.Id == GetCurrentProcessId()) {
+          // Counts only grow, so this row must lie between the two documented readings; and the thread that asked was running.
+          same = one.Created == low.Created && low.Cpu <= one.Cpu && one.Cpu <= high.Cpu && low.Operations <= one.Operations && one.Operations <= high.Operations
+            && low.Read <= one.Read && one.Read <= high.Read && low.Written <= one.Written && one.Written <= high.Written;
+          ReadThreads(at, one.Id, GetCurrentThreadId());
         }
-        if (Marshal.ReadInt32(row) == 0) return all;
+        all[one.Id] = one;
       }
+      if (!same) throw new InvalidOperationException("layout");
+      return all;
     }
 
     // What the first-made thread does, and how many threads do each thing: a wait reason, or a state that is not a wait.
-    static string ReadThreads(IntPtr row) {
+    static string ReadThreads(int process, long id, long running) {
       var counts = new SortedDictionary<string, int>(StringComparer.Ordinal);
       string main = "";
       long first = long.MaxValue;
-      for (int i = 0; i < Marshal.ReadInt32(row, 4); i++) {
-        int at = 256 + 80 * i;
-        var state = (State)Marshal.ReadInt32(row, at + 68);
-        var what = state == State.Waiting ? ((Wait)Marshal.ReadInt32(row, at + 72)).ToString() : state.ToString();
+      bool found = running == 0;
+      for (int i = 0, at = process + FirstThread; i < Int(process + ThreadCount); i++, at += ThreadSize) {
+        var state = (State)Int(at + ThreadState);
+        if (Long(at + ThreadProcess) != id) throw new InvalidOperationException("layout");
+        if (Long(at + ThreadId) == running && state == State.Running) found = true;
+        var what = state == State.Waiting ? ((Wait)Int(at + WaitReason)).ToString() : state.ToString();
         counts[what] = counts.ContainsKey(what) ? counts[what] + 1 : 1;
-        long created = Marshal.ReadInt64(row, at + 16);
-        if (created < first) { first = created; main = what; }
+        if (Long(at + ThreadCreated) < first) { first = Long(at + ThreadCreated); main = what; }
       }
+      if (!found) throw new InvalidOperationException("layout");
       return ",\"main\":" + Text(main) + ",\"threads\":{" + string.Join(",", counts.Select(one => Text(one.Key) + ":" + one.Value)) + "}";
     }
 
-    static string Text(string value) { return "\"" + value.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\""; }
+    static string SystemPart() {
+      var was = systemBefore;
+      systemBefore = null;
+      long idle, kernel, user;
+      if (!GetSystemTimes(out idle, out kernel, out user)) return null;
+      // Kernel time includes idle time.
+      systemBefore = new[] { kernel + user - idle, idle };
+      return was == null ? null : "\"busyMs\":" + (systemBefore[0] - was[0]) / 10000 + ",\"idleMs\":" + (systemBefore[1] - was[1]) / 10000;
+    }
 
-    // DISK_PERFORMANCE of each physical disk since the last call. The handles ask for no access and stay open.
-    static string ReadDisks(double ms) {
+    // DISK_PERFORMANCE of each physical disk. The handles ask for no access and stay open.
+    static string DiskPart(double ms) {
       if (disks == null) {
         disks = new List<Disk>();
         for (int i = 0; i < 8; i++) {
@@ -207,51 +250,58 @@ namespace AgentBoardSampler {
         }
       }
       var rows = new List<string>();
-      var data = new byte[88];
-      int returned;
+      var one = new byte[88];
       foreach (var disk in disks) {
-        if (!DeviceIoControl(disk.Handle, 0x70020, IntPtr.Zero, 0, data, data.Length, out returned, IntPtr.Zero)) continue;
-        long read = BitConverter.ToInt64(data, 0), written = BitConverter.ToInt64(data, 8), idle = BitConverter.ToInt64(data, 32);
-        long busyPct = (long)(100 - (idle - disk.Idle) / 100 / ms);
-        rows.Add("{\"id\":" + disk.Number + ",\"queue\":" + BitConverter.ToInt32(data, 48) + ",\"busyPct\":" + Math.Max(0, Math.Min(100, busyPct))
-          + ",\"readKB\":" + (read - disk.Read) / 1024 + ",\"writeKB\":" + (written - disk.Written) / 1024 + "}");
-        disk.Read = read; disk.Written = written; disk.Idle = idle;
+        var was = disk.Before;
+        int returned;
+        bool known = DeviceIoControl(disk.Handle, DiskPerformance, IntPtr.Zero, 0, one, one.Length, out returned, IntPtr.Zero) && returned == one.Length;
+        disk.Before = known ? new[] { BitConverter.ToInt64(one, 0), BitConverter.ToInt64(one, 8), BitConverter.ToInt64(one, 32) } : null;
+        string part = ",\"busyPct\":null,\"readKB\":null,\"writeKB\":null}";
+        if (known && was != null) {
+          long busyPct = (long)(100 - (disk.Before[2] - was[2]) / 100 / ms);
+          part = ",\"busyPct\":" + Math.Max(0, Math.Min(100, busyPct)) + ",\"readKB\":" + (disk.Before[0] - was[0]) / 1024 + ",\"writeKB\":" + (disk.Before[1] - was[1]) / 1024 + "}";
+        }
+        rows.Add("{\"id\":" + disk.Number + ",\"queue\":" + (known ? BitConverter.ToInt32(one, 48).ToString() : "null") + part);
       }
-      return string.Join(",", rows);
+      return rows.Count == 0 ? null : "\"disks\":[" + string.Join(",", rows) + "]";
     }
 
-    // One line for the time since the last call, or null when there was none. Times are in ms, from counters of 100 ns.
-    public static string Sample() {
-      double started = clock.Elapsed.TotalMilliseconds;
-      long idle, kernel, user;
-      if (!GetSystemTimes(out idle, out kernel, out user)) throw new InvalidOperationException("the system times could not be read");
-      long busy = kernel + user - idle;
-      var at = DateTime.UtcNow;
-      double ms = Math.Max(1, started - beforeMs);
-      var diskRows = ReadDisks(ms);
-      var processes = ReadProcesses();
-      string line = null;
-      if (before != null) {
-        var gains = new List<Totals>();
-        foreach (var one in processes.Values) {
-          Totals was;
-          if (!before.TryGetValue(one.Id, out was) || was.Created != one.Created) was = new Totals();
-          gains.Add(new Totals { Name = one.Name, Id = one.Id, Threads = one.Threads, Cpu = one.Cpu - was.Cpu, Read = one.Read - was.Read, Written = one.Written - was.Written, Operations = one.Operations - was.Operations });
-        }
-        var claude = gains.Where(one => one.Name == "claude").ToList();
-        // Every claude process, then the three others that used the most CPU and the three that moved the most bytes.
-        var others = gains.Where(one => one.Name != "claude").ToList();
-        var shown = claude.Concat(others.Where(one => one.Cpu > 0).OrderByDescending(one => one.Cpu).Take(3)
-          .Union(others.Where(one => one.Read + one.Written > 0).OrderByDescending(one => one.Read + one.Written).Take(3)));
-        line = "{\"at\":\"" + at.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture) + "\",\"ms\":" + (long)ms
-          + ",\"busyMs\":" + (busy - beforeBusy) / 10000 + ",\"idleMs\":" + (idle - beforeIdle) / 10000
-          + ",\"disks\":[" + diskRows + "],\"claude\":" + claude.Count + ",\"claudeCpuMs\":" + claude.Sum(one => one.Cpu) / 10000
-          + ",\"processes\":[" + string.Join(",", shown.Select(one => "{\"name\":" + Text(one.Name) + ",\"id\":" + one.Id + ",\"cpuMs\":" + one.Cpu / 10000
-            + ",\"readKB\":" + one.Read / 1024 + ",\"writeKB\":" + one.Written / 1024 + ",\"ops\":" + one.Operations + one.Threads + "}"))
-          + "],\"readMs\":" + (clock.Elapsed.TotalMilliseconds - started).ToString("0.0", CultureInfo.InvariantCulture) + "}";
+    static string ProcessPart() {
+      var before = processesBefore;
+      processesBefore = null;
+      processesBefore = ReadProcesses();
+      if (before == null) return null;
+      var gains = new List<Totals>();
+      foreach (var one in processesBefore.Values) {
+        Totals was;
+        if (!before.TryGetValue(one.Id, out was) || was.Created != one.Created) was = new Totals();
+        gains.Add(new Totals { Name = one.Name, Id = one.Id, Threads = one.Threads, Cpu = one.Cpu - was.Cpu, Read = one.Read - was.Read, Written = one.Written - was.Written, Operations = one.Operations - was.Operations });
       }
-      before = processes; beforeBusy = busy; beforeIdle = idle; beforeMs = started;
-      return line;
+      var claude = gains.Where(one => one.Name == "claude").ToList();
+      // Every claude process, then the three others that used the most CPU and the three that moved the most bytes.
+      var others = gains.Where(one => one.Name != "claude").ToList();
+      var shown = claude.Concat(others.Where(one => one.Cpu > 0).OrderByDescending(one => one.Cpu).Take(3)
+        .Union(others.Where(one => one.Read + one.Written > 0).OrderByDescending(one => one.Read + one.Written).Take(3)));
+      return "\"claude\":" + claude.Count + ",\"claudeCpuMs\":" + claude.Sum(one => one.Cpu) / 10000
+        + ",\"processes\":[" + string.Join(",", shown.Select(one => "{\"name\":" + Text(one.Name) + ",\"id\":" + one.Id + ",\"cpuMs\":" + one.Cpu / 10000
+          + ",\"readKB\":" + one.Read / 1024 + ",\"writeKB\":" + one.Written / 1024 + ",\"ops\":" + one.Operations + one.Threads + "}")) + "]";
+    }
+
+    // A part that cannot be read, or has no reading before it to count from, is unknown and leaves the other parts as they are.
+    static string Known(Func<string> part, string unknown) {
+      try { return part() ?? unknown; } catch (Exception) { return unknown; }
+    }
+
+    // One line for the time since the last call, or null when there was none. The counters are in units of 100 ns.
+    public static string Sample() {
+      double started = clock.Elapsed.TotalMilliseconds, ms = Math.Max(1, started - beforeMs);
+      bool first = beforeMs < 0;
+      beforeMs = started;
+      var at = DateTime.UtcNow;
+      string parts = Known(SystemPart, "\"busyMs\":null,\"idleMs\":null") + "," + Known(() => DiskPart(ms), "\"disks\":null")
+        + "," + Known(ProcessPart, "\"claude\":null,\"claudeCpuMs\":null,\"processes\":null");
+      return first ? null : "{\"at\":\"" + at.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture) + "\",\"ms\":" + (long)ms + "," + parts
+        + ",\"readMs\":" + (clock.Elapsed.TotalMilliseconds - started).ToString("0.0", CultureInfo.InvariantCulture) + "}";
     }
   }
 }
@@ -416,8 +466,16 @@ if (Test-Path -LiteralPath $sampleFile -PathType Leaf) {
     try {
       $one = $line | ConvertFrom-Json -ErrorAction Stop
       if ($line -notmatch '"at":"(\d{4}-\d\d-\d\dT\d\d:\d\d):(\d\d)[^"]*"') { throw 'no time' }
+      # The longest queue and the busiest share among the disks that could be read.
+      $queue = $null; $busy = $null
+      foreach ($disk in @($one.disks)) {
+        if ($null -ne $disk.queue -and ($null -eq $queue -or $disk.queue -gt $queue)) { $queue = $disk.queue }
+        if ($null -ne $disk.busyPct -and ($null -eq $busy -or $disk.busyPct -gt $busy)) { $busy = $disk.busyPct }
+      }
       [pscustomobject]@{ line = $line; at = $Matches[0].Substring(6, $Matches[0].Length - 7); minute = $Matches[1]; second = [int]$Matches[2]
-        ms = [double]$one.ms; readMs = [double]$one.readMs; pair = [int]$one.claude -ge 2; cpuMs = [double]$one.claudeCpuMs }
+        ms = [double]$one.ms; readMs = [double]$one.readMs; cpuMs = [double]$one.claudeCpuMs
+        pair = $null -ne $one.claude -and $one.claude -ge 2; unknown = $null -eq $one.claude
+        disk = $(if ($null -eq $queue -or $null -eq $busy) { '?' } else { "$queue/$busy" }) }
     } catch { $unreadable++ }
   })
 }
@@ -428,7 +486,9 @@ if (-not $samples.Count) {
 $reads = @($samples | ForEach-Object { $_.readMs } | Sort-Object)
 $summary = "windows samples: $($samples.Count), read in $($reads[[int][math]::Floor($reads.Count / 2)]) ms (median), $($reads[-1]) ms at most"
 if ($unreadable) { $summary += ", $unreadable unreadable lines in samples.jsonl" }
-if (-not @($samples | Where-Object { $_.pair }).Count) {
+$unknown = @($samples | Where-Object { $_.unknown }).Count
+if ($unknown) { $summary += ", the claude processes unknown in $unknown of them" }
+if (-not @($samples | Where-Object { $_.pair -or $_.unknown }).Count) {
   Write-Output "$summary; two claude processes never ran at once, so none is shown"
   exit 0
 }
@@ -455,10 +515,17 @@ foreach ($stretch in @($stretches | Sort-Object share, first)) {
   if ($printed.Count -eq 3) { break }
 }
 
-# The same share for every second, so that any other time in the log can be looked up.
-foreach ($minute in @($samples | Where-Object { $_.pair } | Group-Object minute)) {
-  $seconds = @('.') * 60
-  foreach ($one in $minute.Group) { $seconds[$one.second] = Get-CpuShare $one.cpuMs $one.ms }
-  Write-Output "claude CPU $($minute.Name)Z, % of one core by the second a sample ended in, :00 to :59 (. is no sample of two processes): $($seconds -join ' ')"
+# The same share, and the disks, for every second: the stall may be in none of the three stretches.
+foreach ($minute in @($samples | Group-Object minute)) {
+  if (-not @($minute.Group | Where-Object { $_.pair -or $_.unknown }).Count) { continue }
+  $cpu = @('.') * 60
+  $disk = @('.') * 60
+  foreach ($one in $minute.Group) {
+    if ($one.pair) { $cpu[$one.second] = Get-CpuShare $one.cpuMs $one.ms } elseif ($one.unknown) { $cpu[$one.second] = '?' }
+    $disk[$one.second] = $one.disk
+  }
+  $by = 'by the second a sample ended in, :00 to :59 (? is unknown'
+  Write-Output "claude CPU $($minute.Name)Z, % of one core $by, . is no sample of two processes): $($cpu -join ' ')"
+  Write-Output "disk $($minute.Name)Z, longest queue/busiest % $by, . is no sample): $($disk -join ' ')"
 }
 exit 0
