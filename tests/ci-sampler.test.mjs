@@ -29,8 +29,8 @@ const gapLines = dir => { try { return readFileSync(join(dir, 'gaps.jsonl'), 'ut
 const stop = dir => spawnSync(shell, ['-NoProfile', '-File', script, 'stop', dir], { encoding: 'utf8', timeout: 20000 })
 // The loop, run as this test's own child. Its stop file ends it once the test has what it waits
 // for, and `finally` ends it if it is still running.
-const runLoop = async (dir, args, ready) => {
-  const child = spawn(shell, ['-NoProfile', '-File', script, 'run', dir, ...args], { stdio: 'ignore', windowsHide: true })
+const runLoop = async (dir, args, ready, file = script) => {
+  const child = spawn(shell, ['-NoProfile', '-File', file, 'run', dir, ...args], { stdio: 'ignore', windowsHide: true })
   const exited = new Promise(done => child.on('exit', done))
   try {
     // A slow shell start must not let the stop file come before the first tick.
@@ -198,6 +198,8 @@ const writeSamples = (dir, samples) => {
   writeFileSync(join(dir, 'alive.json'), JSON.stringify(ended))
   writeFileSync(join(dir, 'samples.jsonl'), samples.map(one => `${typeof one === 'string' ? one : JSON.stringify(one)}\n`).join(''))
 }
+// The numbers of the line a minute has for `what`, one for each second.
+const seconds = (stdout, what, minute) => stdout.split(/\r?\n/).find(line => line.startsWith(`${what} ${minute}Z, `))?.split(': ')[1].split(' ')
 const printedSamples = stdout => stdout.split(/\r?\n/).filter(line => line.startsWith('sample ')).map(line => JSON.parse(line.slice(7)))
 
 test('#1786: a silence of the claude processes is printed at stop with its wall-clock times, and the samples around it', { skip }, () => {
@@ -216,10 +218,32 @@ test('#1786: a silence of the claude processes is printed at stop with its wall-
     assert.ok(stretch > 0, stopped.stdout)
     // The quietest stretch comes first: its three samples, the two before and the two after, each line as it was written.
     assert.deepEqual(lines.slice(stretch + 1, stretch + 8), samples.slice(15, 22).map(one => `sample ${JSON.stringify(one)}`))
-    // Every other second can be looked up too: one line a minute, one number a second.
-    const minute = lines.find(line => line.startsWith('claude CPU 2026-01-31T05:39Z, '))?.split(': ')[1].split(' ')
-    assert.equal(minute?.length, 60, stopped.stdout)
-    assert.deepEqual(minute.slice(18, 44), ['.', '.', ...samples.slice(0, 24).map(one => String(Math.round(one.claudeCpuMs / 10)))])
+    // Every other second can be looked up too: two lines a minute, one entry a second.
+    const cpu = seconds(stopped.stdout, 'claude CPU', '2026-01-31T05:39')
+    const disk = seconds(stopped.stdout, 'disk', '2026-01-31T05:39')
+    assert.deepEqual([cpu?.length, disk?.length], [60, 60], stopped.stdout)
+    assert.deepEqual(cpu.slice(18, 44), ['.', '.', ...samples.slice(0, 24).map(one => String(Math.round(one.claudeCpuMs / 10)))])
+    assert.deepEqual(disk.slice(18, 44), ['.', '.', ...samples.slice(0, 24).map((_, i) => quiet(i) ? '9/100' : '0/1')])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('#1786: a stall outside the three quietest stretches is still found by its time, with its CPU and its disk', { skip }, () => {
+  const dir = scratch()
+  try {
+    // The three quietest stretches are the start, a change of test file and the end. In the stall, 05:40:00 to 05:40:04,
+    // the claude processes still used some CPU, and the second of two disks had the queue.
+    const idle = i => i < 3 || (i >= 25 && i < 28) || i >= 97
+    const stalled = i => i >= 40 && i < 45
+    const disks = [{ id: 0, queue: 0, busyPct: 2, readKB: 0, writeKB: 4 }, { id: 1, queue: 7, busyPct: 100, readKB: 0, writeKB: 0 }]
+    writeSamples(dir, Array.from({ length: 100 }, (_, i) => stalled(i) ? sample(i, 400, { disks }) : sample(i, idle(i) ? 0 : 1500)))
+    const stopped = stop(dir)
+    assert.equal(stopped.status, 0, stopped.stderr)
+    assert.equal(stopped.stdout.match(/^quiet stretch: claude processes at 0% /gm)?.length, 3, stopped.stdout)
+    assert.ok(printedSamples(stopped.stdout).every(one => one.claudeCpuMs !== 400), 'the stall is in none of the three stretches')
+    assert.deepEqual(seconds(stopped.stdout, 'claude CPU', '2026-01-31T05:40').slice(0, 6), ['40', '40', '40', '40', '40', '150'])
+    assert.deepEqual(seconds(stopped.stdout, 'disk', '2026-01-31T05:40').slice(0, 6), ['7/100', '7/100', '7/100', '7/100', '7/100', '0/1'])
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -257,6 +281,40 @@ test('#1786: a sample that cannot be saved adds no gap and does not stop the loo
     const stopped = stop(dir)
     assert.equal(stopped.status, 0, stopped.stderr)
     assert.match(stopped.stdout, /^windows sampler: \d+ ticks, 0 gaps over 60000 ms\r?\nwindows samples: none\r?$/m)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('#1786: what Windows does not give, or gives in another layout, is recorded as unknown, not as 0, and adds no gap', { skip }, async () => {
+  const dir = scratch()
+  try {
+    // A copy of the sampler that looks for one process field where another is, and asks the disks a request they do not
+    // know: to it, this Windows has another layout and no disk counters.
+    const text = readFileSync(script, 'utf8')
+    const other = text.replace('ReadBytes = 232', 'ReadBytes = 224').replace('DiskPerformance = 0x70020', 'DiskPerformance = 0')
+    assert.equal(other.length, text.length - 6, 'both were changed')
+    const copy = join(dir, 'ci-sampler.ps1')
+    writeFileSync(copy, other)
+    const code = await runLoop(dir, ['-GapMs', '60000', '-SampleMs', '0'], () => aliveOf(dir)?.ticks >= 1, copy)
+    assert.equal(code, 0)
+    const samples = readFileSync(join(dir, 'samples.jsonl'), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line))
+    assert.ok(samples.length >= 1)
+    for (const one of samples) {
+      assert.deepEqual([one.claude, one.claudeCpuMs, one.processes], [null, null, null])
+      for (const disk of one.disks ?? []) assert.deepEqual([disk.queue, disk.busyPct, disk.readKB, disk.writeKB], [null, null, null, null])
+      // What can still be read is there.
+      for (const field of ['ms', 'busyMs', 'idleMs', 'readMs']) assert.equal(typeof one[field], 'number', field)
+    }
+    const stopped = stop(dir)
+    assert.equal(stopped.status, 0, stopped.stderr)
+    assert.match(stopped.stdout, /^windows sampler: \d+ ticks, 0 gaps over 60000 ms\r?$/m)
+    assert.match(stopped.stdout, new RegExp(`^windows samples: ${samples.length}, .*, the claude processes unknown in ${samples.length} of them\\r?$`, 'm'))
+    assert.doesNotMatch(stopped.stdout, /^quiet stretch/m)
+    for (const what of ['claude CPU', 'disk']) {
+      const shown = new Set(seconds(stopped.stdout, what, samples[0].at.slice(0, 16)))
+      assert.ok(shown.delete('?') && shown.delete('.') && shown.size === 0, `${what}: unknown where there is a sample, nothing elsewhere: ${stopped.stdout}`)
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
