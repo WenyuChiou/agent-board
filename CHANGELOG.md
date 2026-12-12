@@ -380,7 +380,7 @@ Maintenance (no change you will notice):
 - Tests: a one-target apply opens with the singular line in every language, the ended-thread board test reads the whole board, and the capture backoff and first-busy exit assertions are tighter (#2413, #2419, #2354).
 - Tests: one life-cycle rehearsal walks setup to removal for setup and plugin installs (#2253).
 - Tests: the Windows first-open journey starts the runner's browser once before its timed runs, and the Windows page startup test waits as long as its own steps may take (#2444).
-- Tests: five Windows tests no longer fail when a minute turns or the runner is slow, and a first open over its limit prints how long an empty page took (#2461).
+- Tests: five Windows tests no longer fail when a minute turns or the runner is slow, and on CI a first open over its limit prints how long an empty page took (#2461).
 - Tests: a Windows socket test accepts a slow netsh start and reads its numbers in any language, and a removal test says what the stop command answered (#2460).
 - CI: the Windows board set runs in fifteen parts and the Ubuntu set in four (#2264, #2403).
 - The start guard refuses a start call split across two lines (#2342).
