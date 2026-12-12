@@ -73,7 +73,7 @@ export type BoardDocument = {
   working: BoardRow[]
   waiting: BoardRow[]
   stopped: BoardRow[]
-  doneRecently: Array<{ project: string; title: string; agent: string; age: string }>
+  doneRecently: Array<{ project: string; title: string; agent: string; age: string; message?: BoardMessage }>
   doneToday: string[]
   notices: string[]
   finished?: FinishedTask[]
@@ -373,12 +373,18 @@ export const boardDocument = (
   const working = page.working.map(row)
   const waiting = page.all.open.filter(ref => !workingKeys.has(ref.key)).sort(byTime).map(row)
   const stopped = page.all.stopped.slice().sort(byTime).map(row)
-  const doneRecently = page.all.done.slice().sort(byTime).map(ref => ({
-    project: named(ref.repo || source(ref).project || ref.project),
-    title: clean(source(ref).title || ''),
-    agent: clean(ref.agent),
-    age: age(ref),
-  }))
+  // A Done task's session keeps the status of the last message the board sent it, as the page's Done row does (#2431).
+  const finishedByKey = new Map((view.finished ?? []).map(one => [`row:${one.key}`, one]))
+  const doneRecently = page.all.done.slice().sort(byTime).map(ref => {
+    const done = finishedByKey.get(ref.sourceKey ?? ref.key)
+    return {
+      project: named(ref.repo || source(ref).project || ref.project),
+      title: clean(source(ref).title || ''),
+      agent: clean(ref.agent),
+      age: age(ref),
+      ...(done === undefined || done.isOwn === true || done.sessionId === undefined ? {} : messageOf(done.agent, done.sessionId, done.at)),
+    }
+  })
 
   return {
     schemaVersion: BOARD_JSON_SCHEMA,
