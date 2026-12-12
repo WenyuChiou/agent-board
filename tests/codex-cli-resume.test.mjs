@@ -508,11 +508,12 @@ const ackRun = (runs, before = async () => answered) => async (program, options)
   return { ...answered, stdout: `ACK ${nonce}\nok\n`, stdoutHead: `ACK ${nonce}\nok\n` }
 }
 
-test('codex-cli-resume: a closed window\'s answer runs Codex\'s own resume command once, and its ACK is the receipt', { timeout: 30_000 }, () => withHub(async f => {
+// A closed window's two answers, one after the other, each with one background run. `between` runs once the first has its receipt.
+const twoAnswers = async (f, { between = async () => undefined, ...daemon } = {}) => {
   // The window is closed: the stand-in daemon has the thread unloaded (no person, nobody subscribed), so it lists nothing.
   const d = f.daemon('closed', { loaded: [THREAD], person: join(f.dir, 'person-closed') })
   const runs = []
-  f.startDaemon(d)
+  f.startDaemon(d, daemon)
   const resume = f.startResume(ackRun(runs))
   const conn = await f.connectionOn(CLI)
   assert.equal(f.snapshot().connections.some(one => one.session === THREAD && one.surface === SURFACE_IDS.codexDaemon), false)
@@ -520,6 +521,7 @@ test('codex-cli-resume: a closed window\'s answer runs Codex\'s own resume comma
   // One open answer per session at a time: the board refuses a second until the first is settled.
   assert.throws(() => f.send(conn, 'AB-CLI-CLOSED-2'), /PAIR_BUSY/)
   await waitFor(() => f.messageOf('AB-CLI-CLOSED-1')?.status === 'acknowledged', 15_000, 'the first answer acknowledged')
+  await between(resume, conn)
   f.send(conn, 'AB-CLI-CLOSED-2')
   await waitFor(() => f.messageOf('AB-CLI-CLOSED-2')?.status === 'acknowledged', 15_000, 'the second answer acknowledged')
   // One run per answer, one at a time, and nothing again on later ticks; the daemon started no turn.
@@ -530,6 +532,23 @@ test('codex-cli-resume: a closed window\'s answer runs Codex\'s own resume comma
   assert.equal(runs[0].options.cwd, DIR)
   assert.equal(d.starts(), 0)
   assert.equal(resume.sending(), 0)
+}
+
+test('codex-cli-resume: a closed window\'s answer runs Codex\'s own resume command once, and its ACK is the receipt', { timeout: 30_000 }, () => withHub(f => twoAnswers(f)))
+
+test('codex-cli-resume: a listing gone stale between two answers ends the connection, and the second answer runs once on the next one', { timeout: 30_000 }, () => withHub(async f => {
+  // The daemon receiver's clock is put ahead, so its last listing is older than two of its ticks and no longer says that the
+  // window is closed (#2297: a slow runner does the same). The resume receiver lets go at its next look, and registers again
+  // once the daemon has listed.
+  let ahead = 0
+  await twoAnswers(f, {
+    now: () => performance.now() + ahead,
+    between: (resume, conn) => waitFor(async () => {
+      ahead += 201
+      await resume.tick()
+      return !f.snapshot().connections.some(one => one.id === conn.id)
+    }, 10_000, 'the first connection let go'),
+  })
 }))
 
 test('codex-cli-resume: an open window keeps the daemon route and nothing is resumed', { timeout: 30_000 }, () => withHub(async f => {
