@@ -26,11 +26,11 @@ export const summarizeNetstat = text => {
   return { total, byState, loopback, topOwners }
 }
 
-// `netsh int ipv4 show dynamicport tcp`: the first port and how many there are.
+// `netsh int ipv4 show dynamicport tcp`: the first port and how many there are. Windows prints the two labels in its own
+// language, so the two `: <number>` lines are read by their order.
 export const parseDynamicPorts = text => {
-  const start = Number(text.match(/Start Port\s*:\s*(\d+)/i)?.[1])
-  const count = Number(text.match(/Number of Ports\s*:\s*(\d+)/i)?.[1])
-  return Number.isInteger(start) && Number.isInteger(count) ? { start, count } : null
+  const numbers = [...text.matchAll(/:[ \t]*(\d+)[ \t]*\r?$/gm)].map(one => Number(one[1]))
+  return numbers.length === 2 ? { start: numbers[0], count: numbers[1] } : null
 }
 
 // Writes socket-state.json into a failed test's evidence when the failure is a socket limit on Windows. It only
