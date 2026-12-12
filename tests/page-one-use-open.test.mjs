@@ -2154,14 +2154,17 @@ test('a moved board ends only once the answers it gave have gone out, and waits 
   const [realEnd, realSet] = [ServerResponse.prototype.end, globalThis.setTimeout]
   const asksAgain = async (board, late) => assert.deepEqual((await board.call('/api/board', undefined, page('retired'))).body, { moved: true, superseded: true })
   const closesAgain = async (board, late) => assert.deepEqual(await late.finish(), { status: 200, body: { waiting: 0 } })
-  // Each: the answer that is slow to go out, the close still arriving as the board moves, what happens meanwhile, and whether the deadline passes.
-  for (const [what, slow, meanwhile, lateClose = { moved: true }, end = 'sent'] of [
+  // Each: the answer that is slow to go out, the close still arriving as the board moves, what happens meanwhile, whether the
+  // deadline passes, and how late the board hears of it.
+  for (const [what, slow, meanwhile, lateClose = { moved: true }, end = 'sent', lateMs = 0] of [
     ['a tab taken over earlier asks', syntheticHandoff, asksAgain],
     ['a late close moves the board again', syntheticHandoff, closesAgain],
     ['a late close moves the board again, and announces a link', syntheticHandoff, closesAgain, { moved: true, handoff: true }],
     ['the launcher still reads the answer to its close', '"waiting":1', asksAgain],
     ['the deadline passes, and the answer goes out in the second after it', syntheticHandoff, asksAgain, undefined, 'sent late'],
     ['the deadline passes, and the answer never goes out', syntheticHandoff, asksAgain, undefined, 'cut off'],
+    ['the board hears of the deadline 400 ms late, and the answer never goes out', syntheticHandoff, asksAgain, undefined, 'cut off', 400],
+    ['the board hears of the deadline after its last second, and the answer never goes out', syntheticHandoff, asksAgain, undefined, 'cut off', 1600],
   ]) {
     const board = await startDirectBoard({ movedGraceMs: graceMs })
     t.after(() => board.close())
@@ -2169,14 +2172,16 @@ test('a moved board ends only once the answers it gave have gone out, and waits 
     let give
     const given = new Promise(done => { give = done })
     const timers = []
+    let clock = 1_000_000, isPast = false
     const mocks = [
+      t.mock.method(performance, 'now', () => clock),
       t.mock.method(ServerResponse.prototype, 'end', function (...args) {
         if (!String(args[0]).includes(slow)) return realEnd.apply(this, args)
         give(() => realEnd.apply(this, args))
         return this
       }),
       t.mock.method(globalThis, 'setTimeout', (run, ms, ...rest) => {
-        if (!/board-serve\.ts/.test(String(new Error().stack)) || ms !== 1000 && ms < graceMs / 2) return realSet(run, ms, ...rest)
+        if (!/board-serve\.ts/.test(String(new Error().stack)) || !isPast && ms < graceMs / 2) return realSet(run, ms, ...rest)
         timers.push({ run, ms })
         return realSet(() => {}, 2 ** 30).unref()
       }),
@@ -2195,8 +2200,10 @@ test('a moved board ends only once the answers it gave have gone out, and waits 
     // A board that ended now would do so in its next turns.
     await delay(50)
     if (end !== 'sent') {
+      clock += graceMs + lateMs
+      isPast = true
       timers.at(-1).run()
-      assert.equal(timers.at(-1).ms, 1000, `${what}: one second more`)
+      assert.equal(timers.at(-1).ms, Math.max(0, 1000 - lateMs), `${what}: until one second past the deadline`)
     }
     if (end === 'cut off') timers.at(-1).run()
     else goOut()
@@ -2924,7 +2931,15 @@ const whenHeld = (t, holdMs) => new Promise(done => {
 
 test('a moved board says in its last answer which messages were taken, and the next board still has those (#2146)', { timeout: 30_000 }, async t => {
   const holdMs = 23_456
-  const board = await startDirectBoard({ routes: RECEIVER_ROUTES, boardTimes: { holdMs } })
+  // The messages' clock stands still, so no receiver here loses its place on a slow computer.
+  const clock = Date.now()
+  t.mock.method(Date, 'now', () => clock)
+  // With a Codex receiver, a moved board keeps its messages open until that has said goodbye: here until the test lets it.
+  const board = await startDirectBoard({ routes: RECEIVER_ROUTES, boardTimes: { holdMs }, codex: { executable: process.execPath, threads: () => [] } })
+  let letGo
+  const goodbye = new Promise(done => { letGo = done })
+  const realRace = Promise.race
+  const race = t.mock.method(Promise, 'race', all => /board-serve\.ts/.test(String(new Error().stack)) ? goodbye : realRace.call(Promise, all))
   const isHeld = whenHeld(t, holdMs)
   const stored = join(board.root, 'messages')
   try {
@@ -2971,10 +2986,13 @@ test('a moved board says in its last answer which messages were taken, and the n
     assert.deepEqual(await held, { ...last, superseded: true }, 'taken over while it waited')
     await ask('open-before-update')
     assert.deepEqual(await ask('second'), { ...last, superseded: true }, 'taken over before it asked')
-    // A send on its way as the board moves is refused like any later one, so the next board does not have it too.
-    const sending = await startRequest(board, '/api/messages/send', { id: 'AB-LATE', text: 'Synthetic AB-LATE', target: stays.id, turn: 'session' })
+    // A send on its way as the board moves is refused like any later one, so the next board does not have it too. Its receiver
+    // is free and the messages are still open, so nothing else refuses it.
+    const sending = await startRequest(board, '/api/messages/send', { id: 'AB-LATE', text: 'Synthetic AB-LATE', target: took.id, turn: 'session' })
     assert.equal((await board.call('/api/close', { moved: true, handoff: true })).body.waiting, 1)
+    assert.equal(race.mock.callCount() > 0, true, 'the messages stay open for the goodbye')
     assert.deepEqual(await sending.finish(), { status: 410, body: { moved: true } })
+    letGo()
     assert.deepEqual(await ask('second'), { ...last, superseded: true }, 'taken over before the board moved')
     assert.equal((await board.moveTo(syntheticHandoff)).status, 200)
     assert.deepEqual(await ask('open-before-update'), { ...last, next: syntheticHandoff }, 'the last answer of the moved board')
@@ -2984,11 +3002,13 @@ test('a moved board says in its last answer which messages were taken, and the n
       const has = new Map(next.snapshot(Date.now()).messages.map(one => [one.id, one.status]))
       assert.deepEqual([...has], [['AB-WAITING', 'rejected'], ['AB-LEFT', 'queued'], ['AB-TAKEN', 'acknowledged'], ['AB-ENDED', 'uncertain'], ['AB-ACCEPTED', 'accepted']], 'the next board, opened on the same store')
     } finally { next.close() }
-  } finally { await board.close() }
+  } finally { letGo(); await board.close() }
 })
 
 test('a phone page that waits on a board as it moves hears that it moved, and nothing of the messages (#2146)', { timeout: 30_000 }, async t => {
   const holdMs = 23_456
+  const clock = Date.now()
+  t.mock.method(Date, 'now', () => clock)
   const board = await startDirectBoard({ routes: RECEIVER_ROUTES, boardTimes: { holdMs } })
   const isHeld = whenHeld(t, holdMs)
   t.after(() => board.close())

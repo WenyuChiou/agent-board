@@ -907,8 +907,8 @@ export const startServer = (o: ServeOptions): void => {
   const expireMoved = (): void => {
     movedWaiting.clear()
     for (const reply of movedPolls) reply()
-    // An answer still going out gets one second more.
-    setTimeout(finish, movedSending === 0 ? 0 : 1000)
+    // An answer still going out gets until one second past the deadline, also when this runs late.
+    setTimeout(finish, movedSending === 0 ? 0 : Math.max(0, movedDeadline + 1000 - performance.now()))
   }
 
   const stop = (moved = false): void => {

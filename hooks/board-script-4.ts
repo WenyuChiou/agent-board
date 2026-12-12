@@ -3096,7 +3096,7 @@ export const LINES = [
 "    movedWaiting.clear();",
 "    for (const reply of movedPolls)",
 "      reply();",
-"    setTimeout(finish, movedSending === 0 ? 0 : 1000);",
+"    setTimeout(finish, movedSending === 0 ? 0 : Math.max(0, movedDeadline + 1000 - performance.now()));",
 "  };",
 "  const stop = (moved = false) => {",
 "    if (isStopping) {",
