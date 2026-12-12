@@ -1140,7 +1140,8 @@ const runServedPageInOrigin = async (html, pageUrl, originStores, { throwStorage
   const replacements = []
   // Window events the page listens for (pageshow, pagehide); the test fires them, as the browser would.
   const windowListeners = {}
-  const windowObject = { addEventListener: (type, fn) => { (windowListeners[type] ??= []).push(fn) }, close() {} }
+  let closes = 0
+  const windowObject = { addEventListener: (type, fn) => { (windowListeners[type] ??= []).push(fn) }, close() { closes += 1 } }
   // A window width, for the wide-window detail panel (1440 and over); the test can resize it.
   if (innerWidth !== undefined) windowObject.innerWidth = innerWidth
   let boardPollResolve
@@ -1230,6 +1231,7 @@ const runServedPageInOrigin = async (html, pageUrl, originStores, { throwStorage
     press: id => { for (const fn of get(id).listeners.click ?? []) fn({ preventDefault() {} }) },
     currentPath: () => currentPath,
     replacements: () => [...replacements],
+    closeCount: () => closes,
     delays: () => [...delays],
     answers: () => [...answers],
     offlineText: () => textOf(get('offline')),
@@ -2224,14 +2226,23 @@ test('replacing an older board with no waiting tab opens a window as before (#21
   assert.equal(updated.opened.length, 1)
 }))
 
-test('a board from before this change shows its open tab the moved notice at once, and the launcher opens one window (#2146)', { timeout: 60_000 }, () => withReplacedBoard({ movedGraceMs: 600_000 }, async ({ old, updated, launch }) => {
-  const tab = await waitingTab(old)
-  // Its address file has no key to seal a link with. A tab held for a link would still wait when the launcher is done.
-  const launched = launch({ record: { linkKey: undefined } })
-  assert.deepEqual(await Promise.race([tab.answer, launched.then(() => 'held')]), { moved: true })
-  assertPageOpened(await launched)
-  assert.equal(updated.opened.length, 1)
-}))
+test('only a board that has this change hands its tab the link: an older one shows the moved notice at once, and one window opens (#2146)', { timeout: 90_000 }, async () => {
+  await withReplacedBoard(KEPT_LINK, async ({ old, updated, launch }) => {
+    const tab = await waitingTab(old)
+    const launched = launch()
+    assert.equal(await loadLink((await tab.answer).next), 200, 'a board that has it')
+    assertPageOpened(await launched)
+    assert.equal(updated.opened.length, 0)
+  })
+  await withReplacedBoard({ movedGraceMs: 600_000 }, async ({ old, updated, launch }) => {
+    const tab = await waitingTab(old)
+    // An older board's address file has no key to seal a link with. A tab held for a link would still wait when the launcher is done.
+    const launched = launch({ record: { linkKey: undefined } })
+    assert.deepEqual(await Promise.race([tab.answer, launched.then(() => 'held')]), { moved: true })
+    assertPageOpened(await launched)
+    assert.equal(updated.opened.length, 1)
+  })
+})
 
 test('when the old board has a waiting tab but refuses the new link, the launcher drops the link and opens one window (#2146)', { timeout: 60_000 }, () => withReplacedBoard({ ...KEPT_LINK, movedGraceMs: 1500 }, async ({ old, updated, launch }) => {
   // It refuses the new board's link, as a board past its moment would.
@@ -2257,7 +2268,7 @@ test('when the old board has a waiting tab but refuses the new link, the launche
 }))
 
 test('the new board\'s link goes only to the board that was asked, and otherwise one window opens (#2146)', { timeout: 60_000 }, () => withReplacedBoard({}, async ({ old, updated, launch }) => {
-  // What answers at the old board's address says a tab waits, but it is not the board that wrote the address file.
+  // Another server stands at the old board's address.
   const offered = []
   const elsewhere = []
   const second = createHttpServer((req, res) => { elsewhere.push(req.url); req.resume(); res.writeHead(200, { 'content-type': 'application/json' }); res.end('{}') })
@@ -2341,6 +2352,25 @@ test('a tab with words typed and not sent keeps them under the moved notice, and
   assert.deepEqual(page.mainBoxes(), ['Take the second route'], 'the words stay readable')
   assert.equal(updated.opened.length, 1, 'the window opens once')
 }))
+
+test('a tab a newer page took over stays open while it holds words not yet sent, and closes when it holds none (#2146)', { timeout: 60_000 }, async () => {
+  const board = await startDirectBoard()
+  try {
+    writeFileSync(board.progress, QUESTION)
+    const shown = (await board.call('/api/board')).body
+    for (const typed of ['Take the second route', '']) {
+      let answerBoard = shown
+      const link = (await board.call('/api/open-link', {})).body.url
+      const page = await runServedPageInOrigin(await (await fetch(link)).text(), link, new Map(), { boardAnswer: () => answerBoard })
+      await waitUntil(() => page.replyBoxes().length === 1, 'the board draws the question')
+      page.replyBoxes()[0].value = typed
+      answerBoard = { moved: true, superseded: true }
+      await waitUntil(() => { page.runTimers(); return page.mainText().includes(EN.serveMoved) }, 'the tab shows the moved notice')
+      assert.equal(page.closeCount(), typed === '' ? 1 : 0, `typed: ${JSON.stringify(typed)}`)
+      assert.deepEqual(page.mainBoxes(), typed === '' ? [] : [typed])
+    }
+  } finally { await board.close() }
+})
 
 test('a tab whose send is under way, was refused or failed later keeps its words, and one whose send the board took reloads (#2146)', { timeout: 60_000 }, async () => {
   const board = await startDirectBoard()
