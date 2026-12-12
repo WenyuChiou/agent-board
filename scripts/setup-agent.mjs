@@ -1131,7 +1131,7 @@ const main = () => {
     // One line naming the AIs whose files this update wrote, and none when it wrote none (#2317): the update still asks nothing.
     const changedNames = changed.map(agent => names[agent])
     const changedList = changedNames.length > 1 ? changedNames.slice(0, -1).join(message(', ', '、', '、')) + message(' and ', ' 和 ', ' 和 ') + changedNames.at(-1) : changedNames.join('')
-    const lines = [...(failed.size || !own.length ? [] : [words(changed.length || approvals.length ? 'updated' : 'updateCurrent', { version: setupVersion }), ...(changed.length ? [words('updatedFiles', { agents: changedList })] : [])]), ...out, ...revokedLines, ...(asks.length || !kept.length ? [] : [saveDetails('updateKept')]), ...skipped.map(agent => agentLines[selected.indexOf(agent)])]
+    const lines = [...(failed.size || !own.length ? [] : [words(changed.length || approvals.length ? 'updated' : 'updateCurrent', { version: setupVersion }), ...(changed.length ? [words('updatedFiles', { agents: changedList })] : [])]), ...out, ...revokedLines, ...(asks.length || !kept.length || failed.size ? [] : [saveDetails('updateKept')]), ...skipped.map(agent => agentLines[selected.indexOf(agent)])]
     if (skipped.length) lines.push(words('retry', { command: setupCommand(['--agent', skipped.join(','), '--update']) }))
     // Only an Antigravity left alone above: there is nothing of setup's here to update.
     if (!own.length && !skipped.length) lines.push(words('updateNone', { command: setupCommand([]) }))
