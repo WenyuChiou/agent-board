@@ -3316,7 +3316,7 @@ test('what was done today comes from the journal by the local calendar day, in t
 
 test('a chat board counts as a look at the board in every language, so the chat reply does not make a block of its own', () => {
   for (const words of Object.values(STRINGS)) {
-    const text = chatText(buildView(parseProgress(CHAT_FILE), [], null, CHAT_NOW, 0, {}, words, []), [], ['docs-site · Fix the links: Find them'], words, '/home/jane')
+    const text = chatText(buildView(parseProgress(CHAT_FILE), [], null, CHAT_NOW, 1, {}, words, []), [], ['docs-site · Fix the links: Find them'], words, '/home/jane')
     expect(isBoardAnswer(text)).toBe(true)
     const turn = readTurn('hermes-turn-1-1.json', JSON.stringify({ session_id: 'h', cwd: '/w/app', prompt: 'where do things stand?', last_assistant_message: text }))
     expect(isBoardTurn(turn!)).toBe(true)
@@ -3410,11 +3410,11 @@ test('a printed board is a look, bare or in a code block, whichever sections it 
       for (const [form, answer] of Object.entries(forms)) if (!isBoardAnswer(answer)) wrong.push(`${s.lang} ${name}: ${form}`)
     }
     // Each section that stopped the reader, with nothing else on the board that could.
-    const plain = (file: string) => buildView(parseProgress(file), [], null, CHAT_NOW, 0, {}, s)
+    const plain = (file: string, today = 0) => buildView(parseProgress(file), [], null, CHAT_NOW, today, {}, s)
     const only: Record<string, string> = {
       'done recently': boardText(plain(sectionsOf('api-gateway', 'docs')), [], s, { width: 80, isColor: false }),
       'the idle and stopped counts': boardText(plain(sectionsOf('api-gateway', 'blog', 'tools')), [], s, { width: 80, isColor: false }),
-      'the done today list': boardText(plain(sectionsOf('api-gateway')), [], s, { width: 80, isColor: false }, [`docs · Fix the README links${s.pairSep}Links fixed`]),
+      'the done today list': boardText(plain(sectionsOf('api-gateway'), 1), [], s, { width: 80, isColor: false }, [`docs · Fix the README links${s.pairSep}Links fixed`]),
       'the omission line of a chat board': chatText(plain(MANY(60)), [], [], s, '/home/jane'),
     }
     for (const [name, board] of Object.entries(only)) if (!isBoardAnswer(fenced(board))) wrong.push(`${s.lang} only ${name}`)
@@ -3439,6 +3439,9 @@ test('work told beside a printed board is work, however it is indented, marked o
     const waiting = `${count}\n\n⚠ ${s.sectionWaiting}`
     const ask = `${waiting}\n  api-gateway · Codex › Rate limits\n    ${s.chip(s.ask.choose)}100 or 300 a minute?`
     const address = 'http://127.0.0.1:47011/?t=abc123'
+    // Lines in the very form of the list of what was done today; the count line says 2 were.
+    const asDone = (n: number): string => Array.from({ length: n }, (_, at) => `✓ api-gateway · Rate limits ${at + 1}${s.pairSep}${long.slice(0, s.lang === 'en' ? 120 : 70)}`).join('\n')
+    expect(count).toMatch(/✓ 2 /)
     const answers: Record<string, string> = {
       // Only a line the board prints there is the board's, not any line with an indent.
       'an indented line under the count line': `${count}\n    deploy: ${long}`,
@@ -3459,6 +3462,11 @@ test('work told beside a printed board is work, however it is indented, marked o
       'a line with the due mark': `${count}\n\n⚑ ${long}`,
       'a line with the done mark': `${count}\n\n✓ ${long}`,
       'a line with the done mark in the board’s code block': fenced(`${count}\n\n✓ ${short}`),
+      // That list is the last of the board, in one piece, and has no more lines than the count line's number.
+      'more lines in the form of the done list than were done today': `${count}\n\n${asDone(3)}`,
+      'lines in the form of the done list with none done today': `${count.replace('✓ 2', '✓ 0')}\n\n${asDone(2)}`,
+      'lines in the form of the done list, then more of the board': fenced(`${count}\n\n${asDone(2)}\n\n${s.sectionRecent}\n  docs › Fix the README links`),
+      'lines in the form of the done list after the list ended': `${boards.print.trimEnd()}\n\n${asDone(2)}`,
       // Nothing after the line for what was left out is the board's (#2278 round 9).
       'a list item after the omission line': `${count}\n${s.chatMore(1)}\n  - ${short}`,
       'a line after the omission line, in the code block': fenced(`${boards.chatCut.trimEnd()}\n${short}`),

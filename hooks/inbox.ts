@@ -471,7 +471,8 @@ const BOARD_HEADS = wordsOf(s => [
 // How many entries a section left out, the last of its lines; and how many the whole chat board did, the last line it prints.
 const SECTION_COUNTS = wordsOf(s => [s.groupMore(2), s.hiddenCount(2)])
 const CHAT_MORE = wordsOf(s => [s.chatMore(2)])
-// A task done today, in the weekly report's words: `✓ <project> · <task>: <steps>`, or cut before the colon.
+// A task done today, in the weekly report's words: `✓ <project> · <task>: <steps>`, or cut before the colon. An agent
+// tells its own work with ✓ too, so these are the board's only as its last lines, in one piece.
 const DONE_LINE = /^✓ \S.* · .*(?:: \S|：\S|…$)/
 const anyOf = (words: (s: Strings) => string[]): string => Object.values(STRINGS).flatMap(words).map(one => escapeWords(anyNumber(one))).join('|')
 // A task of the chat board, its numbers read as one sign: `▸ <project> › <task> …`, or one name when the task is called
@@ -491,12 +492,13 @@ const BOARD_COLUMNS = 200
 const DETAILS_MAX = 5
 
 // What a line of the board is, by itself and by the one above it, or null for a line that is not the board's. `edge`
-// is a blank line or one at the left edge, with nothing of its own below it.
-type BoardPart = 'edge' | 'head' | 'task' | 'entry' | 'detail' | 'count'
+// is a blank line or one at the left edge, with nothing of its own below it; `over` is a blank one after the last part.
+type BoardPart = 'edge' | 'head' | 'task' | 'entry' | 'detail' | 'count' | 'done' | 'over'
 const boardPart = (lines: readonly string[], at: number, above: BoardPart): BoardPart | null => {
   const line = unstyled(lines[at] ?? '').trimEnd()
-  if (line === '') return 'edge'
-  if ([...line].length > BOARD_COLUMNS || /^\s*(?:```|~~~)/.test(line)) return null
+  if (line === '') return above === 'done' || above === 'over' ? 'over' : 'edge'
+  if ([...line].length > BOARD_COLUMNS || /^\s*(?:```|~~~)/.test(line) || above === 'over') return null
+  if (above === 'done') return DONE_LINE.test(line.trim()) ? 'done' : null
   if (DETAIL.test(line)) {
     if (above !== 'entry' && above !== 'detail' && above !== 'task') return null
     const isList = !STEP.test(line) && (LIST_ITEM.test(line) || BULLET.test(line))
@@ -507,8 +509,8 @@ const boardPart = (lines: readonly string[], at: number, above: BoardPart): Boar
   const isTitleBelow = ENTRY.test(below) && DETAIL.test(lines[at + 2] ?? '')
   if (ENTRY.test(line)) {
     const words = line.trim()
-    // The chat board's list of what was done today has no heading.
-    if (above === 'edge') return DONE_LINE.test(words) ? 'edge' : null
+    // The chat board's list of what was done today has no heading, only a blank line above it.
+    if (above === 'edge') return DONE_LINE.test(words) && (lines[at - 1] ?? '').trim() === '' ? 'done' : null
     if (above === 'task') return null
     if (SECTION_COUNTS.has(anyNumber(words))) return 'count'
     // A task's own title can start with a number, never with a bullet.
@@ -519,7 +521,8 @@ const boardPart = (lines: readonly string[], at: number, above: BoardPart): Boar
     return DETAIL.test(below) || isTitleBelow || isNamed ? 'entry' : null
   }
   if (/^\s/.test(line)) return null
-  if (BOARD_LINES.has(anyNumber(line)) || DONE_LINE.test(line)) return 'edge'
+  if (DONE_LINE.test(line)) return 'done'
+  if (BOARD_LINES.has(anyNumber(line))) return 'edge'
   if (BOARD_HEADS.has(anyNumber(line)) || line.startsWith('▸ ') && isTitleBelow) return 'head'
   const task = CHAT_TASK.exec(anyNumber(line))
 
@@ -527,16 +530,21 @@ const boardPart = (lines: readonly string[], at: number, above: BoardPart): Boar
 }
 
 // The first line after the board that starts below its count line. More lines under one entry than the board prints
-// there are a report told under it, from the first of them on.
+// there are a report told under it, from the first of them on. So are more done today than the count line counts: its
+// number is of steps, and the list has one line for a task.
 const boardEnd = (lines: readonly string[], from: number): number => {
   let above: BoardPart = 'edge'
   let details = 0
+  let listed = 0
+  const today = Number(/✓\s*(\d+)/.exec(lines[from - 1] ?? '')?.[1] ?? 0)
   for (let at = from; at < lines.length; at += 1) {
     const part = boardPart(lines, at, above)
     if (part === null) return at
     if (part !== 'detail') details = 0
     else if (!STEP.test(unstyled(lines[at] ?? ''))) details += 1
     if (details > DETAILS_MAX) return at - DETAILS_MAX
+    if (part === 'done') listed += 1
+    if (listed > today) return at - listed + 1
     above = part
   }
 
