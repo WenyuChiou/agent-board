@@ -891,13 +891,12 @@ export const startServer = (o: ServeOptions): void => {
   }
 
   const replyMoved = (res: ServerResponse, id: string): void => {
-    if (isRetiredPage(id)) return sendMoved(res, movedAnswer(id, SUPERSEDED))
     const reply = (): void => {
       movedPolls.delete(reply)
       if (res.destroyed) return
       const next = movedWaiting.delete(id) && performance.now() < movedNextEnds ? movedNext : ''
       if (next !== '') movedNext = ''
-      sendMoved(res, movedAnswer(id, next === '' ? {} : { next }))
+      sendMoved(res, movedAnswer(id, isRetiredPage(id) ? SUPERSEDED : next === '' ? {} : { next }))
     }
     // A live tab may already be polling when the newer server starts. When a link is coming, hold its answer for it or the grace deadline.
     if (isHandoffComing && !hasMovedTarget && movedWaiting.has(id)) {
@@ -1161,8 +1160,9 @@ export const startServer = (o: ServeOptions): void => {
           return sendMoved(res, {})
         }
         if (url.pathname === '/api/close') {
-          if (body.moved !== true) res.once('finish', () => setImmediate(() => stop(false)))
-          return json(res, 200, body.moved === true ? { waiting: movedWaiting.size } : {})
+          if (body.moved === true) return sendMoved(res, { waiting: movedWaiting.size })
+          res.once('finish', () => setImmediate(() => stop(false)))
+          return json(res, 200, {})
         }
         // Before closeNonServer() closes messaging, let codexReceiver disconnect and any in-flight receipt finish cleanly (#1335).
         if (!isLan && !movedReleased && url.pathname.startsWith('/api/messages/')) {
@@ -1388,7 +1388,9 @@ export const startServer = (o: ServeOptions): void => {
         dropPageSecrets(gone)
       }
       loadedAt = 0
-      return json(res, 200, {})
+      // A move that began while this was still arriving waits for the tab no longer, and gives it no link (#2146).
+      movedWaiting.delete(gone)
+      return isMoved ? sendMoved(res, {}) : json(res, 200, {})
     }
     if (url.pathname === '/api/open' || url.pathname === '/api/approvals/ask' || url.pathname === '/api/approvals/pair' || url.pathname === '/api/approvals/switch' || url.pathname === '/api/approvals/drawn' || url.pathname === '/api/approvals/press') {
       // Never from the page on the network.
@@ -1816,17 +1818,21 @@ export const startServer = (o: ServeOptions): void => {
       // Closing would cut a reply off halfway: on Windows the agent goes with the server.
       if (isBusySending()) return json(res, 409, { note: o.s.serveCloseBusy })
       const moved = body.moved === true
-      if (moved) {
+      // Only ever turned on: a close whose body was still arriving when another launcher announced a link must not cancel it.
+      if (moved && body.handoff === true) isHandoffComing = true
+      if (moved && !isMoved) {
         const now = Date.now()
         movedDeadline = performance.now() + (o.movedGraceMs ?? MOVED_GRACE_MS)
-        // Only ever turned on: a close whose body was still arriving when another launcher announced a link must not cancel it.
-        if (body.handoff === true) isHandoffComing = true
         touchWaiting(now)
         for (const [id, one] of pages) if (now - one.at < PAGE_STALE_MS) movedWaiting.add(id)
       }
-      json(res, 200, moved ? { waiting: movedWaiting.size } : {})
-      if (moved && movedWaiting.size > 0) stop(true)
-      else setImmediate(() => stop())
+      // A second moving close changes nothing: the board ends once the answers of the first have gone out.
+      if (moved && (isMoved || movedWaiting.size > 0)) {
+        sendMoved(res, { waiting: movedWaiting.size })
+        return stop(true)
+      }
+      json(res, 200, moved ? { waiting: 0 } : {})
+      setImmediate(() => stop())
       return
     }
     if (url.pathname === '/api/moved-to') return json(res, 409, {})

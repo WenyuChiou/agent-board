@@ -5971,7 +5971,7 @@ export const LINES = [
 "// hooks/receipt-view.ts",
 "var isUncertainEnded = (one) => isEndedUncertain(one) || one.status === \"uncertain\" && one.error === \"ENDED_UNCERTAIN\";",
 "var isFailedReceipt = (receipt) => receipt !== undefined && (receipt.isSurfaceLost === true || receipt.status === \"rejected\" || isUncertainEnded(receipt) || receipt.status === \"uncertain\" && receipt.hasAccepted !== true && /TIMEOUT/.test(receipt.error));",
-"var isTaken2 = (one) => isAcceptedOnce(one) && !isFailedReceipt(one);",
+"var isTaken2 = (one) => one.status === \"acknowledged\" || isMailboxTarget(one.target) && one.ref !== undefined && one.awaitsAck !== true && !one.to.startsWith(\"opencode:\") && isAcceptedOnce(one);",
 "var isBackgroundTurn = (one) => one.isAfterAppQuit === true || one.isCliResume === true || one.line === \"reopen\" && one.to !== undefined && agentOf(one.to) === \"openclaw\";",
 "var isAppTurnRunning = (one, now) => isBackgroundTurn(one) && one.status === \"uncertain\" && one.error === \"\" && one.hasAccepted !== true && one.reply === \"\" && one.claimed > 0 && one.awaitsStart !== true && one.holdUntil !== undefined && one.holdUntil > now;",
 "var viewedStatus = (one, now) => isAppTurnRunning(one, now) ? \"accepted\" : one.status;",

@@ -1,7 +1,7 @@
 import type { Strings } from './i18n'
 import { messageStatus } from './message-status'
 import type { MessageStatus, StatusMessage } from './message-status'
-import { address, agentOf, isAcceptedOnce, isEndedUncertain } from './messaging'
+import { address, agentOf, isAcceptedOnce, isEndedUncertain, isMailboxTarget } from './messaging'
 import type { Message } from './messaging'
 
 // How a message the board sent reads, by the same rules on every surface that shows it (#2150): the page, the terminal
@@ -16,8 +16,11 @@ export const isUncertainEnded = (one: Pick<Message, 'status' | 'error'>): boolea
   isEndedUncertain(one) || one.status === 'uncertain' && one.error === 'ENDED_UNCERTAIN'
 export const isFailedReceipt = (receipt: Failable | undefined): boolean =>
   receipt !== undefined && (receipt.isSurfaceLost === true || receipt.status === 'rejected' || isUncertainEnded(receipt) || receipt.status === 'uncertain' && receipt.hasAccepted !== true && /TIMEOUT/.test(receipt.error))
-// Whether its agent took the words, so the page that sent them need not keep them (#2146).
-export const isTaken = (one: Failable): boolean => isAcceptedOnce(one) && !isFailedReceipt(one)
+// Whether the agent has the words for certain, so the page that sent them need not keep them (#2146): it answered, or its hook,
+// which names its claim, printed them into its turn. A live receiver or OpenCode accepts with the turn still to come, and
+// nobody knows who read a board_inbox pull, which names none.
+export const isTaken = (one: Pick<Message, 'status' | 'hasAccepted' | 'target' | 'to' | 'awaitsAck' | 'ref'>): boolean =>
+  one.status === 'acknowledged' || isMailboxTarget(one.target) && one.ref !== undefined && one.awaitsAck !== true && !one.to.startsWith('opencode:') && isAcceptedOnce(one)
 
 // b. A Codex desktop app turn (#557), a closed Codex terminal session's resume (#2037), or an OpenClaw session turn (#2039):
 // the receiver said `starting`, the turn runs in the background for as long as the model takes, and while it does the

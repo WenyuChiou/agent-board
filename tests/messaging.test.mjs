@@ -9508,7 +9508,8 @@ test('a page that stops, is replaced, or exits idle while a Codex delivery turn 
         const tabHeaders = { 'x-board-page': 'tab-1', 'x-board-visible': '1' }
         assert.equal((await board.call('/api/board', undefined, tabHeaders)).status, 200)
         assert.equal((await board.call('/api/close', { moved: true })).status, 200)
-        assert.deepEqual((await board.call('/api/board', undefined, tabHeaders)), { status: 200, body: { moved: true, messaging: { messages: [{ id: codexId('AB-CX-001'), isTaken: true }] } } })
+        // Codex took the message, but its turn waits on the approval and ends unsure below: the old tab must not count the words as given.
+        assert.deepEqual((await board.call('/api/board', undefined, tabHeaders)), { status: 200, body: { moved: true, messaging: { messages: [{ id: codexId('AB-CX-001'), isTaken: false }] } } })
       } else if (mode === 'stop') {
         assert.equal((await board.call('/api/close', {})).status, 200)
       }

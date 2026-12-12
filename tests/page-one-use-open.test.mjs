@@ -292,7 +292,7 @@ const withLegacyBoard = async ({ openResult = false, recordOpen = false, lan = f
   }
 }
 
-const startDirectBoard = async ({ now, openLinkMs, open, openRedeemMs = 200, openLinkMax, movedGraceMs, boardPath, isOlder = false, routes = [] } = {}) => {
+const startDirectBoard = async ({ now, openLinkMs, open, openRedeemMs = 200, openLinkMax, movedGraceMs, boardPath, isOlder = false, routes = [], boardTimes } = {}) => {
   const root = mkdtempSync(join(tmpdir(), 'board-one-use-srv-'))
   const progress = join(root, 'progress.md')
   const messages = join(root, 'messages')
@@ -310,6 +310,7 @@ const startDirectBoard = async ({ now, openLinkMs, open, openRedeemMs = 200, ope
       port: 0,
       messagesDirectory: messages,
       routes,
+      boardTimes,
       s: EN,
       ping: { ok: true, ...(isOlder ? { built: '0', path: boardPath } : {}) },
       addressFile,
@@ -2126,54 +2127,107 @@ test('a moved board whose launcher hands off no link answers a waiting tab at on
   assert.deepEqual((await board.call('/api/board', undefined, page)).body, { moved: true })
 })
 
+// A request whose headers are in and whose body is not: the server says 100 Continue as it hands it to the board, so from here
+// on it is past the board's look at whether it is moving, and a read of the board is waiting. `finish` sends the rest.
+const startRequest = async (board, path, body, headers = {}) => {
+  const text = body === undefined ? '' : JSON.stringify(body)
+  let request
+  const answer = new Promise((done, fail) => {
+    request = httpRequest(new URL(path, board.origin), {
+      method: body === undefined ? 'GET' : 'POST', agent: false,
+      headers: { 'x-board-token': board.token, ...(body === undefined ? {} : { 'content-type': 'application/json', 'content-length': Buffer.byteLength(text) }), expect: '100-continue', ...headers },
+    }, async res => {
+      let said = ''
+      for await (const chunk of res) said += chunk
+      done({ status: res.statusCode, body: JSON.parse(said) })
+    })
+    request.on('error', fail)
+  })
+  await Promise.race([new Promise(done => request.once('continue', done)), answer])
+  if (text !== '') request.write(text.slice(0, 1))
+  return { finish: () => { request.end(text.slice(1)); return answer } }
+}
+
 test('a moved board ends only once the answers it gave have gone out, and waits a second past its deadline at most (#2146)', { timeout: 30_000 }, async t => {
   const page = id => ({ 'x-board-page': id })
-  const realEnd = ServerResponse.prototype.end
-  for (const [what, movedGraceMs, holdMs, isCut = false] of [
-    ['while another tab is answered', 600_000, 300],
-    ['past the deadline', 200, 600],
-    ['an answer that never goes out', 200, 60_000, true],
+  const graceMs = 600_000
+  const [realEnd, realSet] = [ServerResponse.prototype.end, globalThis.setTimeout]
+  const asksAgain = async (board, late) => assert.deepEqual((await board.call('/api/board', undefined, page('retired'))).body, { moved: true, superseded: true })
+  const closesAgain = async (board, late) => assert.deepEqual(await late.finish(), { status: 200, body: { waiting: 0 } })
+  // Each: the answer that is slow to go out, the close still arriving as the board moves, what happens meanwhile, and whether the deadline passes.
+  for (const [what, slow, meanwhile, lateClose = { moved: true }, end = 'sent'] of [
+    ['a tab taken over earlier asks', syntheticHandoff, asksAgain],
+    ['a late close moves the board again', syntheticHandoff, closesAgain],
+    ['a late close moves the board again, and announces a link', syntheticHandoff, closesAgain, { moved: true, handoff: true }],
+    ['the launcher still reads the answer to its close', '"waiting":1', asksAgain],
+    ['the deadline passes, and the answer goes out in the second after it', syntheticHandoff, asksAgain, undefined, 'sent late'],
+    ['the deadline passes, and the answer never goes out', syntheticHandoff, asksAgain, undefined, 'cut off'],
   ]) {
-    const board = await startDirectBoard({ movedGraceMs })
+    const board = await startDirectBoard({ movedGraceMs: graceMs })
     t.after(() => board.close())
-    // The answer with the link goes out `holdMs` after the board gave it.
+    // The slow answer goes out when this test says so, and so do the board's deadline and its last second.
     let give
-    const isGiven = new Promise(done => { give = done })
-    const end = t.mock.method(ServerResponse.prototype, 'end', function (...args) {
-      if (!String(args[0]).includes(syntheticHandoff)) return realEnd.apply(this, args)
-      give()
-      setTimeout(() => realEnd.apply(this, args), holdMs).unref()
-      return this
-    })
+    const given = new Promise(done => { give = done })
+    const timers = []
+    const mocks = [
+      t.mock.method(ServerResponse.prototype, 'end', function (...args) {
+        if (!String(args[0]).includes(slow)) return realEnd.apply(this, args)
+        give(() => realEnd.apply(this, args))
+        return this
+      }),
+      t.mock.method(globalThis, 'setTimeout', (run, ms, ...rest) => {
+        if (!/board-serve\.ts/.test(String(new Error().stack)) || ms !== 1000 && ms < graceMs / 2) return realSet(run, ms, ...rest)
+        timers.push({ run, ms })
+        return realSet(() => {}, 2 ** 30).unref()
+      }),
+    ]
     await board.call('/api/board', undefined, page('retired'))
     await board.call('/api/page-gone', {}, page('retired'))
     await board.call('/api/board', undefined, page('live'))
-    assert.equal((await board.call('/api/close', { moved: true, handoff: true })).body.waiting, 1)
-    const asked = board.call('/api/board', undefined, page('live')).then(one => one.body, () => 'cut off')
-    assert.equal((await board.moveTo(syntheticHandoff)).status, 200)
-    await isGiven
-    if (movedGraceMs > holdMs) assert.deepEqual((await board.call('/api/board', undefined, page('retired'))).body, { moved: true, superseded: true }, what)
-    assert.deepEqual(await asked, isCut ? 'cut off' : { moved: true, next: syntheticHandoff }, what)
+    const late = await startRequest(board, '/api/close', lateClose)
+    const said = request => request.then(one => one.body, () => 'cut off')
+    const closing = said(board.call('/api/close', { moved: true, handoff: true }))
+    const letOut = slow === syntheticHandoff ? (assert.deepEqual(await closing, { waiting: 1 }), undefined) : await given
+    const asked = said(board.call('/api/board', undefined, page('live')))
+    assert.equal((await board.moveTo(syntheticHandoff)).status, 200, what)
+    const goOut = letOut ?? await given
+    await meanwhile(board, late)
+    // A board that ended now would do so in its next turns.
+    await delay(50)
+    if (end !== 'sent') {
+      timers.at(-1).run()
+      assert.equal(timers.at(-1).ms, 1000, `${what}: one second more`)
+    }
+    if (end === 'cut off') timers.at(-1).run()
+    else goOut()
+    assert.deepEqual(await asked, end === 'cut off' ? 'cut off' : { moved: true, next: syntheticHandoff }, what)
+    assert.deepEqual(await closing, { waiting: 1 }, what)
     await board.isStopped
-    end.mock.restore()
+    for (const mock of mocks) mock.mock.restore()
   }
 })
 
-// A close whose headers are in and whose body is not: the board let it past its moved check before it heard of any other close.
-// `finish` sends the rest and gives the status.
-// The server says 100 Continue as it hands the request to the board, which then waits for the body: from here on, the close is
-// past the board's look at whether it is moving.
-const startClose = async (board, body) => {
-  const text = JSON.stringify(body)
-  let request
-  const status = new Promise((done, fail) => {
-    request = httpRequest(new URL('/api/close', board.origin), { method: 'POST', agent: false, headers: { 'x-board-token': board.token, 'content-type': 'application/json', 'content-length': Buffer.byteLength(text), expect: '100-continue' } }, res => { res.resume(); done(res.statusCode) })
-    request.on('error', fail)
-  })
-  await Promise.race([new Promise(done => request.once('continue', done)), status])
-  request.write(text.slice(0, 1))
-  return { finish: () => { request.end(text.slice(1)); return status } }
-}
+test('a tab that leaves as the board moves does not use up the link another tab waits for (#2146)', { timeout: 30_000 }, async t => {
+  const page = id => ({ 'x-board-page': id })
+  // The tab that leaves has a read of the board waiting, has none, or is the last one the board waits for.
+  for (const how of ['asking', 'silent', 'last']) {
+    const board = await startDirectBoard({ movedGraceMs: 600_000 })
+    t.after(() => board.close())
+    await board.call('/api/board', undefined, page('leaves'))
+    await board.call('/api/board', undefined, page('stays'))
+    // The tab says it goes, and the board moves before that has arrived whole.
+    const leaves = await startRequest(board, '/api/page-gone', {}, page('leaves'))
+    assert.equal((await board.call('/api/close', { moved: true, handoff: true })).body.waiting, 2)
+    const asked = how === 'asking' ? await startRequest(board, '/api/board', undefined, page('leaves')) : undefined
+    if (how !== 'last') assert.equal((await leaves.finish()).status, 200)
+    assert.equal((await board.moveTo(syntheticHandoff)).status, 200)
+    if (asked !== undefined) assert.deepEqual((await asked.finish()).body, { moved: true, superseded: true })
+    assert.deepEqual((await board.call('/api/board', undefined, page('stays'))).body, { moved: true, next: syntheticHandoff }, how)
+    if (how === 'last') assert.equal((await leaves.finish()).status, 200)
+    // No tab is left to wait for, long before the deadline.
+    await board.isStopped
+  }
+})
 
 test('a close still arriving when another launcher announced a link does not cancel the hand-off (#2146)', async () => {
   const board = await startDirectBoard({ movedGraceMs: 5000 })
@@ -2181,9 +2235,9 @@ test('a close still arriving when another launcher announced a link does not can
   try {
     await board.call('/api/board', undefined, page)
     // A --no-open launcher's close.
-    const late = await startClose(board, { moved: true })
+    const late = await startRequest(board, '/api/close', { moved: true })
     assert.equal((await board.call('/api/close', { moved: true, handoff: true })).body.waiting, 1)
-    assert.equal(await late.finish(), 200)
+    assert.equal((await late.finish()).status, 200)
     const held = board.call('/api/board', undefined, page)
     const first = await Promise.race([held.then(() => 'answered'), delay(400).then(() => 'held')])
     assert.equal(first, 'held', 'the tab still waits for the announced link')
@@ -2197,9 +2251,9 @@ test('a board told to close for good ends, also when that close was still arrivi
   const page = { 'x-board-page': 'open-tab' }
   try {
     await board.call('/api/board', undefined, page)
-    const late = await startClose(board, {})
+    const late = await startRequest(board, '/api/close', {})
     assert.equal((await board.call('/api/close', { moved: true, handoff: true })).body.waiting, 1)
-    assert.equal(await late.finish(), 200)
+    assert.equal((await late.finish()).status, 200)
     const gone = async () => {
       for (;;) await board.call('/api/board', undefined, page)
     }
@@ -2578,8 +2632,10 @@ const movedBoard = (messages, more = { next: syntheticHandoff }) => ({ moved: tr
 const messageAs = (status, more = {}) => id => ({ id, status, to: 'codex:abcdef01', shown: { line: status, tone: more.isFailed === true ? 'alert' : 'wait' }, ...more })
 const queued = messageAs('queued'), handed = messageAs('uncertain'), accepted = messageAs('accepted'), read = messageAs('acknowledged')
 const rejected = messageAs('rejected', { isFailed: true }), ended = messageAs('uncertain', { error: 'TURN_ABORTED', isFailed: true })
-// An answer a hook handed to its session more than 30 minutes ago: no word of it is expected back.
-const handedByHook = messageAs('uncertain', { error: 'EXPIRED', hasAccepted: true })
+const expired = messageAs('uncertain', { error: 'EXPIRED', hasAccepted: true })
+// A hook printed these into its session's turn, the second more than 30 minutes ago: no word of them is expected back.
+const onHook = { target: `mailbox_${'0'.repeat(24)}`, ref: '0123456789ab' }
+const handedByHook = messageAs('accepted', onHook), expiredOnHook = messageAs('uncertain', { error: 'EXPIRED', hasAccepted: true, ...onHook })
 
 test('a tab keeps the words of a send unless the board last said that its agent took them (#2146)', { timeout: 60_000 }, async () => {
   const board = await startDirectBoard()
@@ -2596,9 +2652,12 @@ test('a tab keeps the words of a send unless the board last said that its agent 
       ['refused by the moving board', refused, undefined, undefined, true],
       ['stored, and then rejected', id => ok(queued(id)), rejected, rejected, true],
       ['stored, and read', id => ok(queued(id)), undefined, read, false],
-      ['stored, and accepted', id => ok(queued(id)), undefined, accepted, false],
-      ['stored, and handed to its session by a hook, half an hour ago', id => ok(queued(id)), undefined, handedByHook, false],
+      ['stored, and handed to its session by a hook', id => ok(queued(id)), undefined, handedByHook, false],
+      ['stored, and handed to its session by a hook, half an hour ago', id => ok(queued(id)), undefined, expiredOnHook, false],
       ['under way, and the board has it as read', undefined, undefined, read, false],
+      // A live receiver says accepted before it hands the words over, and a turn that failed reads the same after half an hour.
+      ['stored, and accepted by a live receiver', id => ok(queued(id)), undefined, accepted, true],
+      ['stored, accepted, and expired', id => ok(queued(id)), undefined, expired, true],
       // In doubt the tab stays: the next board may still refuse these two, and their words would go with them.
       ['stored, and still waiting', id => ok(queued(id)), undefined, queued, true],
       ['stored, and handed over with no word since', id => ok(queued(id)), undefined, handed, true],
@@ -2675,6 +2734,7 @@ test('the answers to a tab\'s sends, in whatever order they come, never make it 
       // The store forgets old finished messages: what a read said of one stays true.
       ['read, and no longer in the store', async ({ send, says, answer }) => { const id = await send('South'); await answer(id, queued(id)); await says([read(id)]); return [] }, []],
       ['accepted, and its turn failed after that', async ({ send, says, answer }) => { const id = await send('South'); await answer(id, queued(id)); await says([accepted(id)]); return [ended(id)] }, ['South']],
+      ['accepted, failed, and expired half an hour later', async ({ send, says, answer }) => { const id = await send('South'); await answer(id, queued(id)); await says([accepted(id)]); await says([ended(id)]); return [expired(id)] }, ['South']],
       ['failed, and no longer in the store', async ({ send, says, answer }) => { const id = await send('South'); await answer(id, queued(id)); await says([rejected(id)]); return [] }, ['South']],
       // The next turn draws the box anew, so other words can go while the first ones still have no answer.
       ['typed and not answered, and other words from the same card were read', async ({ send, says, answer }) => { await send(typed); await says([], { turn: 2 }); const other = await send(newer); await answer(other, queued(other)); return [read(other)] }, [typed], true],
@@ -2805,8 +2865,16 @@ test('a tab keeps the words of a reply the board runs itself until the board say
   } finally { await board.close() }
 })
 
-test('a moved board says in its last answer which messages were taken, and the next board still has those (#2146)', { timeout: 30_000 }, async () => {
-  const board = await startDirectBoard({ routes: RECEIVER_ROUTES })
+// Told when the board lets a read wait, by the timer it sets for that: from then on the read is waiting.
+const whenHeld = (t, holdMs) => new Promise(done => {
+  const realSetTimeout = globalThis.setTimeout
+  t.mock.method(globalThis, 'setTimeout', (run, ms, ...rest) => { if (ms === holdMs) done(); return realSetTimeout(run, ms, ...rest) })
+})
+
+test('a moved board says in its last answer which messages were taken, and the next board still has those (#2146)', { timeout: 30_000 }, async t => {
+  const holdMs = 23_456
+  const board = await startDirectBoard({ routes: RECEIVER_ROUTES, boardTimes: { holdMs } })
+  const isHeld = whenHeld(t, holdMs)
   const stored = join(board.root, 'messages')
   try {
     const session = n => `11111111-2222-4333-8444-55555555555${n}`
@@ -2842,12 +2910,12 @@ test('a moved board says in its last answer which messages were taken, and the n
     const tab = id => ({ 'x-board-page': id })
     const ask = (id, more = {}) => board.call('/api/board', undefined, { ...tab(id), ...more }).then(one => one.body)
     const takenOf = answer => answer.messaging.messages.map(one => [one.id, one.isTaken === true])
-    const taken = [['AB-WAITING', false], ['AB-LEFT', false], ['AB-TAKEN', true], ['AB-ENDED', false], ['AB-ACCEPTED', true]]
+    const taken = [['AB-WAITING', false], ['AB-LEFT', false], ['AB-TAKEN', true], ['AB-ENDED', false], ['AB-ACCEPTED', false]]
     const last = { moved: true, messaging: { messages: taken.map(([id, isTaken]) => ({ id, isTaken })) } }
     assert.deepEqual(takenOf(await ask('first')), taken, 'a read of the board')
     // A newer page takes a tab over: while its request waits, or before its next one. That is its last answer too.
     const held = ask('first', { 'x-board-wait': '1', 'if-none-match': '*' })
-    await delay(100)
+    await isHeld
     await ask('second')
     assert.deepEqual(await held, { ...last, superseded: true }, 'taken over while it waited')
     await ask('open-before-update')
@@ -2866,7 +2934,9 @@ test('a moved board says in its last answer which messages were taken, and the n
 })
 
 test('a phone page that waits on a board as it moves hears that it moved, and nothing of the messages (#2146)', { timeout: 30_000 }, async t => {
-  const board = await startDirectBoard({ routes: RECEIVER_ROUTES })
+  const holdMs = 23_456
+  const board = await startDirectBoard({ routes: RECEIVER_ROUTES, boardTimes: { holdMs } })
+  const isHeld = whenHeld(t, holdMs)
   t.after(() => board.close())
   const session = '11111111-2222-4333-8444-555555555555'
   writeFileSync(board.progress, QUESTION.replace('agent=codex', `agent=codex resume=${session}`))
@@ -2878,9 +2948,7 @@ test('a phone page that waits on a board as it moves hears that it moved, and no
   const ask = headers => fetch(new URL('/api/board', phone), { headers: { 'x-board-token': phone.searchParams.get('t'), ...headers } }).then(res => res.json())
   await board.call('/api/board', undefined, { 'x-board-page': 'open-before-update' })
   const held = ask({ 'x-board-wait': '1', 'if-none-match': '*' })
-  // The phone asks again on a second connection, so its first request is waiting by the time the board is told to move.
-  assert.ok((await ask({})).model)
-  await delay(200)
+  await isHeld
   assert.equal((await board.call('/api/close', { moved: true })).body.waiting, 1)
   assert.deepEqual(await held, { moved: true })
   assert.deepEqual((await board.call('/api/board', undefined, { 'x-board-page': 'open-before-update' })).body, { moved: true, messaging: { messages: [{ id: 'AB-WAITING', isTaken: false }] } }, 'the tab hears of it')
