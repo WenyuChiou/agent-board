@@ -25,6 +25,11 @@ registerHooks({
   },
 })
 
+// A board drops a connection that was idle for 5 s, also one the next call is already on: after a pause that call would
+// fail. So every call in this file, the stand-in servers' and the helpers' too, has a connection of its own.
+const pooledFetch = globalThis.fetch
+globalThis.fetch = (address, init = {}) => pooledFetch(address, { ...init, headers: { ...Object.fromEntries(new Headers(init.headers)), connection: 'close' } })
+
 const { BOARD_SCRIPT } = await import('../hooks/board-script.ts')
 const { liveBoardArgv, liveBoardNote, liveBoardPage } = await import('../hooks/live-page.ts')
 const { deepseekLocalPlugin } = await import('../hooks/portable-agents.ts')
@@ -347,8 +352,6 @@ const startDirectBoard = async ({ now, openLinkMs, open, openRedeemMs = 200, ope
       method: body === undefined ? 'GET' : 'POST',
       headers: {
         'x-board-token': token,
-        // A board drops a connection that was idle for 5 s, also one the next call is already on: each call has its own.
-        connection: 'close',
         ...(body === undefined ? {} : { 'content-type': 'application/json' }),
         ...headers,
       },
@@ -3017,6 +3020,7 @@ test('a moved board says in its last answer which messages were taken, and the n
     assert.equal((await board.call('/api/close', { moved: true, handoff: true })).body.waiting, 1)
     assert.ok(goodbye.isAwaited(), 'the messages stay open for the goodbye')
     assert.deepEqual(await sending.finish(), { status: 410, body: { moved: true } })
+    assert.equal((await board.call('/api/messages/disconnect', { ...own(took), turn: 'session' })).status, 200, 'that receiver can still say goodbye: the messages are open')
     goodbye.letGo()
     assert.deepEqual(await ask('second'), { ...last, superseded: true }, 'taken over before the board moved')
     assert.equal((await board.moveTo(syntheticHandoff)).status, 200)
