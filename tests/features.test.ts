@@ -3475,6 +3475,21 @@ test('work told beside a printed board is work, however it is indented, marked o
   expect(wrong).toEqual([])
 })
 
+test('a list beside the board is work, whichever mark it has and whichever marks the board has', () => {
+  const wrong: string[] = []
+  for (const s of Object.values(STRINGS)) {
+    const count = printedBoards(s).print.split('\n')[0] ?? ''
+    const told = s.lang === 'en' ? ['Fixed the retry handler', 'Added regression tests'] : s.lang === 'zh-TW' ? ['修好重試', '加上回歸測試'] : ['修好重试', '加上回归测试']
+    for (const [board, line] of [['today’s marks', count], ['the old marks', count.replace('◐', '▸').replace('⚠', '●')]] as const) {
+      if (!isBoardAnswer(line)) wrong.push(`${s.lang} ${board} alone`)
+      for (const mark of ['- ', '• ', '◦ ', '‣ ', '· ', '– ', '— ', '✅ ', '✓ ', '1. ', '1、']) {
+        if (isBoardAnswer(`${line}\n\n${told.map(words => `${mark}${words}`).join('\n')}`)) wrong.push(`${s.lang} ${board}: ${mark}`)
+      }
+    }
+  }
+  expect(wrong).toEqual([])
+})
+
 test('Hermes reads JSON without opening a page, while the shared skill opens the page and reads JSON when the person asks for status', () => {
   const ctx = { home: '/h', sep: '/', isWindows: false, script: '/h/.claude/progress-report.sh', inbox: '/h/.claude/progress-inbox', codexHome: '/h/.codex', grokHome: '/h/.grok', hermesHome: '/h/.hermes', openclawHome: '/h/.openclaw', board: '/h/.claude/agent-board.mjs' }
   const run = 'node "/h/.claude/agent-board.mjs"'

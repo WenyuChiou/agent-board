@@ -483,7 +483,8 @@ const ENTRY = /^ {2}\S/
 const DETAIL = /^ {4}\S/
 const STEP = /^ {4}[✓▸○●◐!–] /
 const BULLET = /^[ \t]*[-*+•◦‣]\s/
-const LIST_ITEM = /^[ \t]*(?:[-*+]|\d+[.)])\s/m
+// Every mark agents write a list with, the check marks and the Chinese `1、` among them (#2471).
+const LIST_ITEM = /^[ \t]*(?:(?:[-*+•◦‣·–—✓✔☑]|\d+[.)])\s|✅|\d+、)/m
 // The longest line either prints: a chat line, where no character takes less than one column.
 const BOARD_COLUMNS = 200
 

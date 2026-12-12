@@ -5584,7 +5584,7 @@ export const LINES = [
 "var DETAIL = /^ {4}\\S/;",
 "var STEP2 = /^ {4}[✓▸○●◐!–] /;",
 "var BULLET = /^[ \\t]*[-*+•◦‣]\\s/;",
-"var LIST_ITEM = /^[ \\t]*(?:[-*+]|\\d+[.)])\\s/m;",
+"var LIST_ITEM = /^[ \\t]*(?:(?:[-*+•◦‣·–—✓✔☑]|\\d+[.)])\\s|✅|\\d+、)/m;",
 "var BOARD_COLUMNS = 200;",
 "var boardPart = (lines, at, above) => {",
 "  const line = unstyled(lines[at] ?? \"\").trimEnd();",
