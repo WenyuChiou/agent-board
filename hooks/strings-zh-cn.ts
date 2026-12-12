@@ -403,6 +403,7 @@ export const ZH_CN: Strings = {
   statusWaiting: (n: number): string => `${n} 件等你`,
   statusDue: (n: number): string => `${n} 件快到期`,
   statusBoardPage: '/agent-board 打开看板',
+  statusOpenBoard: '打开 Agent Board',
 
   // Pull requests
   ciPass: 'CI 通过',

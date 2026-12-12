@@ -1668,6 +1668,25 @@ const openBoard = async ($: EngineInterface): Promise<{ text: string }> => {
   return showBoardPage($, progress, s, s.boardPageOpened, true)
 }
 
+// What /progress and the Code tab's button run: the pane where one can be placed, else the board page. A press
+// (isPress) also opens the page's window, as /agent-board does.
+const openPaneOrPage = async ($: EngineInterface, s: Strings, isPress: boolean): Promise<{ isPlaced: boolean; text: string }> => {
+  await poll($)
+  await $.store.delete('closedByPerson')
+  const opened = await $.ui.open({ id: PANE, title: s.paneTitle, focus: true })
+  isPaneOpen = opened.isPlaced
+  hasNoPaneSurface = hasNoPaneSurfaceIn(opened)
+  hasPaneOpenAnswer = isPlacementAnswer(opened)
+  await refreshStatus($)
+  const { path } = await read($, snapshot)
+
+  if (opened.isPlaced) return { isPlaced: true, text: s.paneOpened }
+  // This open's own answer decides; the footer's flag may already follow a newer roster.
+  if (!hasNoPaneSurfaceIn(opened)) return { isPlaced: false, text: s.paneNotOpened(opened.reason) }
+  const progress = path || (await progressPath($))
+  return { isPlaced: false, ...(await showBoardPage($, progress, s, s.livePageOpened, isPress)) }
+}
+
 // A refused registration must not hide the entry (a name clash did, silently), nor stop the plugin
 // starting: it goes to the debug log, where the host's own refusal text says why. The call is made
 // inside the try, so a host without the API (an older Claude Code has no $.tool) is logged too.
@@ -1800,8 +1819,11 @@ const refreshStatus = async ($: EngineInterface): Promise<void> => {
   }
   if (!isPaneOpen && hasNoPaneSurface) text = [text, startingPages > 0 ? s.livePageStarting : s.statusBoardPage].filter(Boolean).join(' · ')
   if (text === lastStatus) return
+  const hadLine = lastStatus !== undefined
   lastStatus = text
   $.ui.status(text)
+  // The Code tab's button above the input box is drawn only while the line shows (#286).
+  if (hasDesktopSurface && hadLine !== (text !== undefined)) $.ui.invalidate('ui.render')
 }
 
 // A file that is not there reads as empty; one that is there and cannot be read (too big,
@@ -4762,20 +4784,7 @@ export const register: Register = (on, options) => {
         return { text: isOn ? s.notifyOn : s.notifyOff }
       } catch { return { text: s.settingSaveFailed } }
     }
-    await poll($)
-    await $.store.delete('closedByPerson')
-    const opened = await $.ui.open({ id: PANE, title: s.paneTitle, focus: true })
-    isPaneOpen = opened.isPlaced
-    hasNoPaneSurface = hasNoPaneSurfaceIn(opened)
-    hasPaneOpenAnswer = isPlacementAnswer(opened)
-    await refreshStatus($)
-    const { path } = await read($, snapshot)
-
-    if (opened.isPlaced) return { text: s.paneOpened }
-    // This open's own answer decides; the footer's flag may already follow a newer roster.
-    if (!hasNoPaneSurfaceIn(opened)) return { text: s.paneNotOpened(opened.reason) }
-    const progress = path || (await progressPath($))
-    return showBoardPage($, progress, s, s.livePageOpened)
+    return { text: (await openPaneOrPage($, s, false)).text }
   })
 
   on('command.run', { command: 'agent-board' }, async $ => openBoard($))
@@ -5115,6 +5124,28 @@ export const register: Register = (on, options) => {
     }
 
     return closed
+  })
+
+  // The desktop app draws the footer status as plain text, which cannot be pressed, so the Code tab gets one button
+  // above the input box while that line shows (#286).
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    if (e.surface !== 'desktop' || e.props.hasSurvey || lastStatus === undefined) return next(e)
+    const { Box, Button } = $.ui.resolve(e)
+    const s = await wordsOf($)
+
+    return (
+      <Box>
+        <Button
+          key="agent-board::open"
+          onPress={async () => {
+            const opened = await openPaneOrPage($, s, true)
+            // A press has no reply of its own: what stopped the pane, or where the page is, goes to the transcript.
+            if (!opened.isPlaced) await $.ui.log(opened.text)
+          }}>
+          {s.statusOpenBoard}
+        </Button>
+      </Box>
+    )
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {

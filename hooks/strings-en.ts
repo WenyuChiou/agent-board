@@ -403,6 +403,7 @@ export const EN: Strings = {
   statusWaiting: (n: number): string => `${n} waiting on you`,
   statusDue: (n: number): string => `${n} due soon`,
   statusBoardPage: '/agent-board opens the board',
+  statusOpenBoard: 'Open Agent Board',
 
   // Pull requests
   ciPass: 'CI passed',

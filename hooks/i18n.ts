@@ -444,6 +444,7 @@ export const ZH_TW = {
   statusWaiting: (n: number): string => `${n} 件等你`,
   statusDue: (n: number): string => `${n} 件快到期`,
   statusBoardPage: '/agent-board 開啟看板',
+  statusOpenBoard: '開啟 Agent Board',
 
   // Pull requests
   ciPass: 'CI 通過',
