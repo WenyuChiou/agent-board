@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -249,6 +249,21 @@ test('#1786: a stall outside the three quietest stretches is still found by its 
   }
 })
 
+test('#1786: a silence comes before earlier stretches whose CPU share only rounds to 0%', { skip }, () => {
+  const dir = scratch()
+  try {
+    const samples = Array.from({ length: 40 }, (_, i) => sample(i, i % 10 < 2 || i % 10 > 4 ? 1500 : i < 30 ? 4 : 0))
+    writeSamples(dir, samples)
+    const stopped = stop(dir)
+    assert.equal(stopped.status, 0, stopped.stderr)
+    const found = stopped.stdout.split(/\r?\n/).filter(line => line.startsWith('quiet stretch: '))
+    assert.equal(found.length, 3, stopped.stdout)
+    assert.equal(found[0], `quiet stretch: claude processes at 0% of one core, samples ${samples[32].at} to ${samples[34].at}`)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('#1786: stop prints at most three stretches, none without two claude processes, and skips a broken line', { skip }, () => {
   const dir = scratch()
   try {
@@ -280,7 +295,30 @@ test('#1786: a sample that cannot be saved adds no gap and does not stop the loo
     assert.equal(code, 0)
     const stopped = stop(dir)
     assert.equal(stopped.status, 0, stopped.stderr)
-    assert.match(stopped.stdout, /^windows sampler: \d+ ticks, 0 gaps over 60000 ms\r?\nwindows samples: none\r?$/m)
+    assert.match(stopped.stdout, /^windows sampler: \d+ ticks, 0 gaps over 60000 ms\r?\nwindows samples: none, [1-9]\d* not saved \(the record is incomplete\)\r?$/m)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('#1786: when the last samples cannot be saved after earlier ones were, stop says the record is incomplete', { skip }, async () => {
+  const dir = scratch()
+  const file = join(dir, 'samples.jsonl')
+  try {
+    // The first tick's sample is in the file; then it is read-only, so the samples of the way out are not added.
+    const code = await runLoop(dir, ['-GapMs', '60000', '-SampleMs', '0'], () => {
+      if (!(aliveOf(dir)?.ticks >= 1)) return false
+      chmodSync(file, 0o444)
+      return true
+    })
+    assert.equal(code, 0)
+    chmodSync(file, 0o666)
+    const saved = readFileSync(file, 'utf8').split('\n').filter(Boolean).length
+    assert.ok(saved >= 1)
+    const stopped = stop(dir)
+    assert.equal(stopped.status, 0, stopped.stderr)
+    assert.match(stopped.stdout, /^windows sampler: \d+ ticks, 0 gaps over 60000 ms\r?$/m)
+    assert.match(stopped.stdout, new RegExp(`^windows samples: ${saved}, read in .*, [1-9]\\d* not saved \\(the record is incomplete\\)`, 'm'))
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

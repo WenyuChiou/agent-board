@@ -105,7 +105,7 @@ if ($Mode -eq 'run') {
     # Kernel time includes idle time; the values are in 100 ns units.
     return @{ busy = ($kernel + $user - $idle) / 10000; idle = $idle / 10000 }
   }
-  $state = [ordered]@{ ticks = 0; gaps = 0; saved = 0; gapMs = $GapMs; maxGapMs = 0; ended = $false }
+  $state = [ordered]@{ ticks = 0; gaps = 0; saved = 0; gapMs = $GapMs; maxGapMs = 0; samples = 0; samplesSaved = 0; ended = $false }
   function Write-Alive {
     try { [System.IO.File]::WriteAllText($aliveFile, ($state | ConvertTo-Json -Compress) + "`n", $noBom) } catch { }
   }
@@ -311,12 +311,16 @@ namespace AgentBoardSampler {
   } catch { }
   function Add-Sample {
     if (-not $canSample) { return }
-    try { $samples.Add([AgentBoardSampler.Machine]::Sample()) } catch { }
+    try { $samples.Add([AgentBoardSampler.Machine]::Sample()); $state.samples++ } catch { }
   }
   # Samples wait in memory and go to the file when alive.json does, so a slow disk holds up no sample in between.
   function Write-Samples {
     if (-not $samples.Count) { return }
-    try { [System.IO.File]::AppendAllText($sampleFile, ($samples -join "`n") + "`n", $noBom); $samples.Clear() } catch { }
+    try {
+      [System.IO.File]::AppendAllText($sampleFile, ($samples -join "`n") + "`n", $noBom)
+      $state.samplesSaved += $samples.Count
+      $samples.Clear()
+    } catch { }
   }
   $cores = [Environment]::ProcessorCount
   $clock = [System.Diagnostics.Stopwatch]::StartNew()
@@ -479,12 +483,14 @@ if (Test-Path -LiteralPath $sampleFile -PathType Leaf) {
     } catch { $unreadable++ }
   })
 }
+$unsaved = ''
+if ($alive -and $alive.samples -gt $alive.samplesSaved) { $unsaved = ", $($alive.samples - $alive.samplesSaved) not saved (the record is incomplete)" }
 if (-not $samples.Count) {
-  Write-Output 'windows samples: none'
+  Write-Output "windows samples: none$unsaved"
   exit 0
 }
 $reads = @($samples | ForEach-Object { $_.readMs } | Sort-Object)
-$summary = "windows samples: $($samples.Count), read in $($reads[[int][math]::Floor($reads.Count / 2)]) ms (median), $($reads[-1]) ms at most"
+$summary = "windows samples: $($samples.Count), read in $($reads[[int][math]::Floor($reads.Count / 2)]) ms (median), $($reads[-1]) ms at most$unsaved"
 if ($unreadable) { $summary += ", $unreadable unreadable lines in samples.jsonl" }
 $unknown = @($samples | Where-Object { $_.unknown }).Count
 if ($unknown) { $summary += ", the claude processes unknown in $unknown of them" }
@@ -493,7 +499,8 @@ if (-not @($samples | Where-Object { $_.pair -or $_.unknown }).Count) {
   exit 0
 }
 Write-Output $summary
-function Get-CpuShare($cpuMs, $ms) { return [math]::Round(100 * $cpuMs / [math]::Max(1, $ms), [MidpointRounding]::AwayFromZero) }
+function Get-CpuShare($cpuMs, $ms) { return 100 * $cpuMs / [math]::Max(1, $ms) }
+function Format-Share($share) { return [math]::Round($share, [MidpointRounding]::AwayFromZero) }
 
 # Three samples in a row with two claude processes or more, the least CPU of those processes first. No limit says what a
 # silence is: the times say whether a stretch is the one in a test's own `#1786 pane timing` line.
@@ -510,7 +517,7 @@ foreach ($stretch in @($stretches | Sort-Object share, first)) {
   $to = [math]::Min($samples.Count - 1, $stretch.first + 4)
   if (@($printed | Where-Object { $from -le $_.to -and $to -ge $_.from }).Count) { continue }
   $printed += [pscustomobject]@{ from = $from; to = $to }
-  Write-Output "quiet stretch: claude processes at $($stretch.share)% of one core, samples $($samples[$stretch.first].at) to $($samples[$stretch.first + 2].at)"
+  Write-Output "quiet stretch: claude processes at $(Format-Share $stretch.share)% of one core, samples $($samples[$stretch.first].at) to $($samples[$stretch.first + 2].at)"
   foreach ($one in $samples[$from..$to]) { Write-Output "sample $($one.line)" }
   if ($printed.Count -eq 3) { break }
 }
@@ -521,7 +528,7 @@ foreach ($minute in @($samples | Group-Object minute)) {
   $cpu = @('.') * 60
   $disk = @('.') * 60
   foreach ($one in $minute.Group) {
-    if ($one.pair) { $cpu[$one.second] = Get-CpuShare $one.cpuMs $one.ms } elseif ($one.unknown) { $cpu[$one.second] = '?' }
+    if ($one.pair) { $cpu[$one.second] = Format-Share (Get-CpuShare $one.cpuMs $one.ms) } elseif ($one.unknown) { $cpu[$one.second] = '?' }
     $disk[$one.second] = $one.disk
   }
   $by = 'by the second a sample ended in, :00 to :59 (? is unknown'
