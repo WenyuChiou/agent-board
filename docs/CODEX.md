@@ -151,7 +151,7 @@ permission error, it stays in `pending/` and every hook on that board fails with
 until it is fixed; to drop that event instead, remove the oldest file in `pending/` that
 names this board's file (as `progress`, or after `--progress-file` in a `.raw.json` entry).
 
-On the supported Windows Codex app build, a turn that ends with a question can take an
+On Windows, from Codex app build 26.1120.6357.0 on, a turn that ends with a question can take an
 answer from a visible board page in the same turn. The card shows a countdown and
 **Let go**. The wait ends 30 seconds after the page is hidden, after at most 600 seconds,
 or when you press **Stop** in the app. If the wait ends without an answer, the card queues

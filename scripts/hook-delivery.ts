@@ -17,11 +17,10 @@ import type { GrokHoldCode } from '../hooks/hook-safety.ts'
 import { hookMailbox } from './board-messaging.ts'
 import { antigravityConversationMark, antigravityInputIsIn, antigravityLogHasQueuedInput, antigravityLogWatch, antigravityReplyFirstLines, antigravityTranscriptSize } from './antigravity-meta.ts'
 import { readSessionMeta, readSessionTail } from './codex-history.ts'
-import { CODEX_APP_ORIGINATOR } from './codex-app-receiver.ts'
 import { CODEX_APP_WAIT_MS } from './codex-app-wait.ts'
 import { waitForCodexAnswer } from './board-messaging.ts'
 import { lastQuestion } from '../hooks/digest.ts'
-import { BACKGROUND_TURN_ENV } from '../hooks/hook-safety.ts'
+import { BACKGROUND_TURN_ENV, CODEX_APP_ORIGINATOR } from '../hooks/hook-safety.ts'
 import { defaultMessagesDirectory } from './runtime-folder.ts'
 
 type Json = Record<string, unknown>
@@ -99,11 +98,18 @@ const CODEX_DAEMON_VARIABLE = 'CODEX_DAEMON_SHUTDOWN_SOCKET'
 export const codexSurface = (meta: CodexMeta | null, client: string | undefined, daemon: string | undefined): string =>
   meta?.originator === 'codex-tui' && (client === undefined || client === 'codex-tui') && daemon === undefined ? SURFACE_IDS.cli : SURFACE_IDS.unknown
 
-// S3 measured this Store build. Shared-daemon metadata and a CLI resuming an app-created thread cannot establish
-// the current client, so the hook also checks which packaged server started it.
-const CODEX_APP_WAIT_BUILD = '26.1120.6357.0'
+// S3 measured the wait on this Store build. A later build waits too, so the app's own update does not turn the route off; an
+// earlier one, or a version that cannot be read, does not wait. Shared-daemon metadata and a CLI resuming an app-created thread
+// cannot establish the current client, so the hook also checks which packaged server started it.
+const CODEX_APP_LEAST_BUILD = [26, 1120, 6357, 0]
+const isCodexAppWaitBuild = (build: string | undefined): boolean => {
+  if (build === undefined || !/^\d{1,9}(?:\.\d{1,9}){3}$/.test(build)) return false
+  const parts = build.split('.').map(Number)
+  const at = parts.findIndex((part, i) => part !== CODEX_APP_LEAST_BUILD[i])
+  return at < 0 || parts[at]! > CODEX_APP_LEAST_BUILD[at]!
+}
 export const codexAppStopSurface = (path: unknown, session: string, build: string | undefined): string => {
-  const meta = build === CODEX_APP_WAIT_BUILD && typeof path === 'string' ? readSessionMeta(path, session) : null
+  const meta = isCodexAppWaitBuild(build) && typeof path === 'string' ? readSessionMeta(path, session) : null
   return meta?.originator === CODEX_APP_ORIGINATOR && meta.source === 'vscode' && !meta.parent_thread_id
     && (meta.thread_source === undefined || meta.thread_source === 'user') ? SURFACE_IDS.codexApp : SURFACE_IDS.unknown
 }

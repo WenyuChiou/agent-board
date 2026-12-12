@@ -552,9 +552,9 @@ export type DoneReport = { agent: string; session: string; at: number }
 // How long a finished task stays under Done recently once it is confirmed (hooks/view.ts); an answer settleDone refused keeps
 // its words as long after the turn that did not take it (#2431).
 export const DONE_RECENT_MS = 7 * 24 * 60 * 60 * 1000
-// A hook writes its block before it takes a message (#319), within its time limit of 10 s or less (hooks/hook-safety.ts). Codex's
-// Stop may run longer only to wait for a Codex app card's answer (#1840), and the board itself claims that answer. A turn-end
-// report younger than this may be from a turn whose take is still on its way.
+// A hook writes its block before it takes a message (#319), within its time limit (the longest that takes, Codex's Stop, is
+// 10 s: CODEX_STOP_TIMEOUT in hooks/hook-safety.ts). Only a Codex app's Stop runs longer, to wait for its card's answer, and the
+// board itself claims that answer (#1840). A turn-end report younger than this may be from a turn whose take is still on its way.
 export const DONE_SETTLE_MS = 30_000
 // An answer still queued for a session whose block said a turn was over after the answer was queued was not taken by that
 // turn, and its question no longer asks: it is refused as moved on, as a later turn's step end refuses one (#319), so it is

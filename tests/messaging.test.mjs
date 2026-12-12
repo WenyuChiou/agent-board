@@ -73,7 +73,7 @@ const nonceOf = prompt => prompt.match(/(?:Start your reply with the line|Reply 
 
 // #1840. The stand-in keeps the Stop connection open until it receives a claim or is released.
 // Move the board's clock directly at the boundaries rather than sleeping through either cap.
-const appWaitCase = async (run, { visible = true, drawnInitially = true, originator = 'Codex Desktop' } = {}) => {
+const appWaitCase = async (run, { visible = true, drawnInitially = true, originator = 'Codex Desktop', build = '26.1120.6357.0' } = {}) => {
   const dir = mkdtempSync(join(tmpdir(), 'codex-app-stop-'))
   const session = '11111111-2222-4333-8444-100000000001', hostTurn = 'fixture-turn', question = 'fixture-question'
   const transcript = join(dir, `rollout-2026-12-02T00-00-00-${session}.jsonl`)
@@ -86,7 +86,7 @@ const appWaitCase = async (run, { visible = true, drawnInitially = true, origina
     const deliveries = [], releases = []
     const page = (isVisible, at, drawnQuestion = question) => hub.codexWait?.page('fixture-page', isVisible, drawnQuestion === null ? [] : [{ session, hostTurn, question: drawnQuestion }], at)
     const open = at => {
-      const surface = modes.codexAppStopSurface?.(transcript, session, '26.1120.6357.0')
+      const surface = modes.codexAppStopSurface?.(transcript, session, build)
       if (surface !== SURFACE_IDS.codexApp) return null
       return hub.codexWait?.open({ session, hostTurn, started: at }, at, { deliver: one => deliveries.push(one), release: () => releases.push(true) }) ?? null
     }
@@ -168,6 +168,21 @@ test('route H: a host killed after the printed mark leaves Unsure and never hand
 test('route H: a CLI session never waits even on the measured app build', async () => {
   await appWaitCase(c => assert.ok(c.waiter))
   await appWaitCase(c => assert.equal(c.waiter, null), { originator: 'codex-tui' })
+})
+
+test('route H: the measured Codex app build and every later one wait; an earlier build and an unreadable version do not', async () => {
+  // Each number is compared as a number: as text, 10000 sorts before 6357 and 922 after 1120.
+  for (const build of ['26.1120.6357.0', '26.1120.6357.1', '26.1120.10000.0', '26.1209.2770.0', '27.101.1.0', '100.0.0.0']) {
+    await appWaitCase(c => assert.ok(c.waiter, build), { build })
+  }
+  for (const build of ['26.1120.6356.9999', '26.922.9999.0', '9.9999.9999.0', '26.1209.2770', '26.1209.2770.0.1', '26.1209..0', '26.1209.x.0', '26.1209.2770.0 ', '', undefined]) {
+    await appWaitCase(c => {
+      const { transcript, session } = c
+      assert.equal(c.modes.codexAppStopSurface(transcript, session, build), SURFACE_IDS.unknown, String(build))
+    })
+  }
+  // The other checks still hold on a later build: the CLI's own session does not wait there.
+  await appWaitCase(c => assert.equal(c.waiter, null), { build: '26.1209.2770.0', originator: 'codex-tui' })
 })
 
 test('route H: the card line is 40 characters or less and shows the countdown and release control', () => appWaitCase(async c => {

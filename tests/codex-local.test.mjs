@@ -5148,6 +5148,87 @@ test('a report hook whose reporter runs past its deadline is never queued', () =
   }
 }))
 
+// The installed worker alone, with a stand-in board script. `ago` puts the hook's start in the past, so a limit passes without a real 10 s.
+const stopWorker = (f, body) => {
+  const worker = join(f.root, 'agent-board-hook.mjs'), history = join(f.home, 'codex-history')
+  mkdirSync(history, { recursive: true })
+  holdAutomaticRecovery(f)
+  f.save(f.script, `globalThis.AGENT_BOARD = {"hookVersion":1,}\n${body}\n`)
+  f.save(worker, hookWorker(f.home, f.script, 'const isBoardRequest = () => false'))
+  const transcript = (originator, id = session) => {
+    const file = join(history, `rollout-2026-12-11T00-00-00-${id}.jsonl`)
+    writeFileSync(file, JSON.stringify({ type: 'session_meta', payload: { id, originator, source: 'vscode' } }) + '\n')
+    return file
+  }
+  const stop = (extra, { ago = 0, env = {}, input } = {}) => {
+    const started = Date.now() - ago
+    const child = spawn(process.execPath, [worker, '--hook-version', '1', '--hook-event', 'Stop', '--codex-event', '--agent', 'codex', '--progress-file', f.progress, '--hook-started', String(started)], { env: { ...f.env, ...env }, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })
+    let stdout = '', timer
+    child.stdout.on('data', chunk => { stdout += chunk })
+    child.stdin.on('error', () => {})
+    if (input !== null) child.stdin.end(JSON.stringify({ session_id: session, hook_event_name: 'Stop', turn_id: 'stop-limit-turn', stop_hook_active: false, last_assistant_message: 'Blue or green?', ...extra }))
+    return Promise.race([
+      new Promise((done, reject) => { child.once('error', reject); child.once('close', status => done({ status, stdout, started, took: Date.now() - started })) }),
+      // A worker that keeps the host's 610 s is stopped here, so the test fails instead of waiting for it.
+      new Promise(done => { timer = setTimeout(() => { child.kill('SIGKILL'); done({ status: 'still running', stdout, started, took: Date.now() - started }) }, 12_000 - Math.min(ago, 8_000)) }),
+    ]).finally(() => clearTimeout(timer))
+  }
+  return { stop, transcript }
+}
+
+test('a hung Codex CLI Stop is stopped and queued within 10 s of its start, and a Codex app Stop is still waited for after that (#1840)', () => fixture(async f => {
+  const pidFile = join(f.root, 'hung-stop.pid')
+  const { stop, transcript } = stopWorker(f, `import { writeFileSync } from 'node:fs'\nwriteFileSync(${JSON.stringify(pidFile)}, String(process.pid))\nsetInterval(() => {}, 1000)`)
+  try {
+    const out = await stop({ transcript_path: transcript('codex-tui') }, { ago: 6000 })
+    assert.equal(out.status, 0, JSON.stringify(out))
+    assert.ok(existsSync(pidFile), 'the board script must have started')
+    assert.ok(out.took < 10_000, `${out.took} ms`)
+    const files = pendingFiles(f)
+    assert.equal(files.length, 1)
+    assert.equal(JSON.parse(readFileSync(join(f.root, 'pending', files[0]), 'utf8')).payload.turn_id, 'stop-limit-turn')
+    assert.match(hookLog(f), /codex REPORTER_QUEUED/)
+  } finally { if (existsSync(pidFile)) await stopReporter(Number(readFileSync(pidFile, 'utf8'))) }
+  // The Codex app waits on Windows only.
+  if (process.platform !== 'win32') return
+  const answer = JSON.stringify({ decision: 'block', reason: 'Synthetic board answer' })
+  const app = stopWorker(f, `setTimeout(() => process.stdout.write(${JSON.stringify(answer)}), 3000)`)
+  const waited = await app.stop({ transcript_path: app.transcript('Codex Desktop') }, { ago: 8000 })
+  assert.equal(waited.status, 0, JSON.stringify(waited))
+  assert.ok(waited.took > 10_000, `${waited.took} ms`)
+  assert.equal(waited.stdout, answer)
+  assert.equal(pendingFiles(f).length, 1, 'the app Stop is not queued')
+}))
+
+test('only a Codex Stop that can be a Codex app wait keeps the 610 s limit; every other Codex Stop, and one whose input never comes, keeps 10 s (#1840)', () => fixture(async f => {
+  // The stand-in script answers with the deadline the worker handed it.
+  const { stop, transcript } = stopWorker(f, "process.stdout.write(process.argv[process.argv.indexOf('--hook-deadline') + 1])")
+  const limit = async (extra, env) => {
+    const out = await stop(extra, { env })
+    assert.equal(out.status, 0, JSON.stringify(out))
+    return Number(out.stdout) - out.started + 1000
+  }
+  const app = transcript('Codex Desktop'), isWindows = process.platform === 'win32'
+  assert.equal(await limit({ transcript_path: app }), isWindows ? 610_000 : 10_000)
+  // Codex's own background service, the board's own background turn and a Stop a hook already continued never wait.
+  assert.equal(await limit({ transcript_path: app }, { CODEX_DAEMON_SHUTDOWN_SOCKET: 'synthetic' }), 10_000)
+  assert.equal(await limit({ transcript_path: app }, { AGENT_BOARD_BACKGROUND_TURN: '1' }), 10_000)
+  assert.equal(await limit({ transcript_path: app, stop_hook_active: true }), 10_000)
+  // No history file, another session's, a first line that names no app, is not whole, or is longer than the read's bound.
+  const other = transcript('Codex Desktop', 'another-codex-session')
+  const cli = transcript('codex-tui')
+  for (const path of [undefined, 7, join(f.home, 'missing.jsonl'), other, cli]) assert.equal(await limit({ transcript_path: path }), 10_000, String(path))
+  writeFileSync(cli, '{"type":"session_meta","payload":{"originator":"Codex Desktop"')
+  assert.equal(await limit({ transcript_path: cli }), 10_000)
+  writeFileSync(cli, JSON.stringify({ type: 'session_meta', payload: { originator: 'Codex Desktop', instructions: 'x'.repeat(300_000) } }) + '\n')
+  assert.equal(await limit({ transcript_path: cli }), 10_000)
+  // Only the input can show that a Stop may wait, so a worker whose input never comes gives up at the short limit.
+  const silent = await stop({}, { ago: 8000, input: null })
+  assert.equal(silent.status, 0, JSON.stringify(silent))
+  assert.ok(silent.took < 11_000, `${silent.took} ms`)
+  assert.match(hookLog(f), /codex INPUT_TIMEOUT/)
+}))
+
 test('a hook worker that starts just before its deadline still queues an event whose input arrives after it', () => fixture(async f => {
   assert.equal(f.install('--agent', 'gemini', '--apply').status, 0)
   holdAutomaticRecovery(f)

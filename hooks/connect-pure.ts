@@ -1,5 +1,5 @@
 import { boardPromptHelper, boardRequestWords, boardRun, deliveryRequestWords, geminiBoardCommand, inboxTurnKeySource, normalizeCommandPath, opencodeBoardCommand } from './board-commands'
-import { CODEX_STOP_STATUS, HOOK_VERSION, hookGuardSource, hostHookTimeout } from './hook-safety'
+import { CODEX_STOP_STATUS, CODEX_STOP_TIMEOUT, HOOK_VERSION, hookGuardSource, hostHookTimeout } from './hook-safety'
 import { INBOX_DROPPED_COPY, INBOX_DROPPED_FILE, INBOX_DROPPED_FOLD_BYTES, INBOX_DROPPED_KEEP_DAYS, INBOX_DROPPED_STALE_MINUTES, INBOX_MAX_BYTES, INBOX_MAX_FILES } from './hook-reporters'
 import { antigravityCommand, antigravityHooks, directHookArgs, encodedCommandText, hookCommandArgs, planEvents, windowsHookCommand } from './local-agents'
 import { legacyOpenClawPlugin, legacyOpenCodePlugin } from './legacy-hook-plugins'
@@ -707,7 +707,7 @@ const codexHooks = (ctx: ConnectContext): Pick<AgentHook, 'edit' | 'has'> => {
   const turn = reportCommand(ctx.script, 'codex', 'turn', ctx.isWindows)
   const end = reportCommand(ctx.script, 'codex', 'end', ctx.isWindows)
   const prompt = reportCommand(ctx.script, 'codex', 'prompt', ctx.isWindows)
-  const timeout = (event: string): Json => ({ timeout: event === 'Stop' ? 10 : hostHookTimeout('codex', event) })
+  const timeout = (event: string): Json => ({ timeout: event === 'Stop' ? CODEX_STOP_TIMEOUT / 1000 : hostHookTimeout('codex', event) })
   return {
     // With the board script beside it, the worker runs first on each event so a turn start hands a queued board
     // message over (#1838), and the reporter still runs after it on its three events; without one, the reporter alone.
