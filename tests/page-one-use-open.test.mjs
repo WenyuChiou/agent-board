@@ -297,7 +297,7 @@ const withLegacyBoard = async ({ openResult = false, recordOpen = false, lan = f
 }
 
 // A moved board's deadline is far off unless the test is about it, so a slow computer never ends the board under a test.
-const startDirectBoard = async ({ now, openLinkMs, open, openRedeemMs = 200, openLinkMax, movedGraceMs = 600_000, boardPath, isOlder = false, routes = [], boardTimes, codex } = {}) => {
+const startDirectBoard = async ({ now, openLinkMs, open, openRedeemMs = 200, openLinkMax, movedGraceMs = 600_000, boardPath, isOlder = false, routes = [], boardTimes, codex, allowResume } = {}) => {
   const root = mkdtempSync(join(tmpdir(), 'board-one-use-srv-'))
   const progress = join(root, 'progress.md')
   const messages = join(root, 'messages')
@@ -317,6 +317,7 @@ const startDirectBoard = async ({ now, openLinkMs, open, openRedeemMs = 200, ope
       routes,
       boardTimes,
       codex,
+      allowResume,
       s: EN,
       ping: { ok: true, ...(isOlder ? { built: '0', path: boardPath } : {}) },
       addressFile,
@@ -2890,7 +2891,7 @@ test('a tab keeps the words of a reply the board runs itself until the board say
     const [ask] = shown.model.asks
     const typed = 'Take the second route', newer = 'And then the first one'
     const failed = { ok: false, note: 'Synthetic failure' }, done = { ok: true, note: 'Synthetic result' }
-    // Each case says what the board answers, in order: the start of a run, or its result in a read. `of` is which press.
+    // Each case says what the board answers, in order: the start of a run, or its result in a read or in the last answer.
     for (const [what, steps, kept, isPicked = false] of [
       ['started, then failed', async ({ send, starts, says }) => { await send(typed); await starts(); await says(failed) }, [typed]],
       ['failed before the late answer that it started, and read once more', async ({ send, starts, says }) => { await send(typed); await says(failed); await starts(); await says(failed) }, [typed]],
@@ -2900,11 +2901,13 @@ test('a tab keeps the words of a reply the board runs itself until the board say
       ['failed, then other words from the card done', async ({ send, starts, says }) => { await send(typed); await starts(); await says(failed); await send(newer); await starts(); await says(done) }, [typed]],
       ['done, then its result gone with the next reply to the session, which fails', async ({ send, starts, says }) => { await send(typed); await starts(); await says(done); await send(newer); await starts(); await says(failed) }, [newer]],
       ['failed, then sent again and done', async ({ send, starts, says }) => { await send(typed); await starts(); await says(failed); await send(typed); await starts(); await says(done) }, []],
+      ['done, and only the last answer says so', async ({ send, starts, last }) => { await send(typed); await starts(); last(done) }, []],
+      ['failed, and only the last answer says so', async ({ send, starts, last }) => { await send(typed); await starts(); last(failed) }, [typed]],
       ['not answered, and other words typed', async ({ send, box }) => { await send(typed); box().value = newer }, [newer, typed]],
       ['refused, since an earlier reply still ran, which is then done', async ({ send, starts, says }) => { await send('South'); await starts(409); await says(done, 'another press') }, ['South'], true],
     ]) {
       const asked = { ...shown, model: { ...shown.model, asks: [{ ...ask, send: 'send', line: 'reopen', ...(isPicked ? { answers: ['North', 'South'] } : {}) }] } }
-      let answerBoard = asked
+      let answerBoard = asked, ran = {}
       const sends = []
       const link = (await board.call('/api/open-link', {})).body.url
       const page = await runServedPageInOrigin(await (await fetch(link)).text(), link, new Map(), {
@@ -2940,8 +2943,9 @@ test('a tab keeps the words of a reply the board runs itself until the board say
           answerBoard = { ...asked, replies: [{ ...result, at: Date.now() + 1, key: ask.key, press }] }
           await reads()
         },
+        last: ({ ok }) => { ran = { replies: [{ press: sends.at(-1).sent.press, ok }] } },
       })
-      answerBoard = movedBoard([])
+      answerBoard = { ...movedBoard([]), ...ran }
       await waitUntil(() => { page.runTimers(); return page.replacements().length > 0 || page.mainText().includes(EN.serveMoved) }, `${what}: the page handles the moved reply`)
       assert.deepEqual(page.mainBoxes(), kept, what)
       assert.deepEqual(page.replacements(), kept.length === 0 ? [syntheticHandoff] : [], what)
@@ -3032,6 +3036,42 @@ test('a moved board says in its last answer which messages were taken, and the n
       assert.deepEqual([...has], [['AB-WAITING', 'rejected'], ['AB-LEFT', 'queued'], ['AB-TAKEN', 'acknowledged'], ['AB-ENDED', 'uncertain'], ['AB-ACCEPTED', 'accepted']], 'the next board, opened on the same store')
     } finally { next.close() }
   } finally { goodbye.letGo(); await board.close() }
+})
+
+test('a moved board says in its last answer how the replies it ran itself ended, and tells a page without an id nothing of them (#2146)', { timeout: 60_000 }, async t => {
+  const board = await startDirectBoard({ allowResume: true })
+  t.after(() => board.close())
+  // Stands in for the agent: it takes the reply, and ends well unless the reply says to fail.
+  const agent = join(board.root, 'codex-stand-in.mjs')
+  writeFileSync(agent, "let said = ''\nfor await (const part of process.stdin) said += part\nprocess.exitCode = said.includes('fail') ? 1 : 0\n")
+  const before = process.env.AGENT_BOARD_CODEX
+  process.env.AGENT_BOARD_CODEX = agent
+  t.after(() => { if (before === undefined) delete process.env.AGENT_BOARD_CODEX; else process.env.AGENT_BOARD_CODEX = before })
+  const at = new Date().toISOString()
+  writeFileSync(board.progress, ['## Demo', ...[1, 2].flatMap(n => [
+    `<!-- auto session=abcdef0${n} agent=codex state=ended updated=${at} resume=11111111-2222-4333-8444-55555555555${n} dir=${encodeURIComponent(board.root)} -->`,
+    `### Synthetic task ${n}`,
+    `- [?] Which route, ${n}?`,
+    `<!-- /auto session=abcdef0${n} -->`,
+  ])].join('\n') + '\n')
+  const tab = { 'x-board-page': 'open-before-update' }
+  const { stopped } = (await board.call('/api/board?shelves=all', undefined, tab)).body.model
+  for (const [n, press, words] of [[1, 'press-well', 'Synthetic words'], [2, 'press-badly', 'Synthetic words that fail']]) {
+    const row = stopped.find(one => one.title === `Synthetic task ${n}`)
+    assert.equal(row?.send, 'send')
+    const sent = await board.call('/api/act', { key: row.key, type: 'send', text: words, session: `abcdef0${n}`, asked: `Which route, ${n}?`, fp: row.fp, press }, tab)
+    assert.equal(sent.status, 202, sent.text)
+  }
+  // Both runs end while no tab reads the board, so only the last answer can say how.
+  while ((await board.call('/api/ping')).body.sending !== 0) await delay(20)
+  assert.equal((await board.call('/api/close', { moved: true, handoff: true })).body.waiting, 1)
+  assert.deepEqual((await board.call('/api/board')).body, { moved: true }, 'a page without an id')
+  assert.equal((await board.moveTo(syntheticHandoff)).status, 200)
+  const last = (await board.call('/api/board', undefined, tab)).body
+  assert.deepEqual({ ...last, replies: last.replies?.toSorted((a, b) => a.press.localeCompare(b.press)) }, {
+    moved: true, next: syntheticHandoff, replies: [{ press: 'press-badly', ok: false }, { press: 'press-well', ok: true }],
+  })
+  await board.isStopped
 })
 
 test('a phone page that waits on a board as it moves hears that it moved, and nothing of the messages (#2146)', { timeout: 30_000 }, async t => {

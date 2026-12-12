@@ -882,11 +882,13 @@ export const startServer = (o: ServeOptions): void => {
     json(res, status, body)
   }
 
-  // The last answer a tab gets says how each message stands, so the tab knows the words it may be the only one to have
-  // (#2146). The phone's page and the terminal board name no page: they keep no words, and hear only that the board moved.
+  // The last answer a tab gets says how each message stands, and how each reply the board ran itself ended, so the tab knows
+  // the words it may be the only one to have (#2146). The phone's page and the terminal board name no page: they keep no
+  // words, and hear only that the board moved.
   const movedAnswer = (id: string, more: object): object => {
     const messages = id === '' ? [] : messaging.shown().map(one => ({ id: one.id, status: one.status }))
-    return { moved: true, ...more, ...(messages.length === 0 ? {} : { messaging: { messages } }) }
+    const ran = id === '' ? [] : [...replies.values()].map(one => ({ press: one.press, ok: one.ok }))
+    return { moved: true, ...more, ...(messages.length === 0 ? {} : { messaging: { messages } }), ...(ran.length === 0 ? {} : { replies: ran }) }
   }
 
   const replyMoved = (res: ServerResponse, id: string): void => {
