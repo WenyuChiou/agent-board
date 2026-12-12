@@ -1489,8 +1489,6 @@ export const startServer = (o: ServeOptions): void => {
               redeemWaiters.delete(openCode)
               openLinks.delete(openCode)
               launching.delete(openCode)
-              if (pairKeys.get(key)?.secret) turnApprovalsOff()
-              pairKeys.delete(key)
               done(false)
             }, waitMs).unref()
             redeemWaiters.set(openCode, () => {
@@ -1818,20 +1816,18 @@ export const startServer = (o: ServeOptions): void => {
     if (url.pathname === '/api/close') {
       // Closing would cut a reply off halfway: on Windows the agent goes with the server.
       if (isBusySending()) return json(res, 409, { note: o.s.serveCloseBusy })
-      if (body.moved === true) {
+      const moved = body.moved === true
+      if (moved) {
         const now = Date.now()
         movedDeadline = performance.now() + (o.movedGraceMs ?? MOVED_GRACE_MS)
         // Only ever turned on: a close whose body was still arriving when another launcher announced a link must not cancel it.
         if (body.handoff === true) isHandoffComing = true
         touchWaiting(now)
         for (const [id, one] of pages) if (now - one.at < PAGE_STALE_MS) movedWaiting.add(id)
-        json(res, 200, { waiting: movedWaiting.size })
-        if (movedWaiting.size > 0) stop(true)
-        else setImmediate(() => stop())
-      } else {
-        json(res, 200, {})
-        setImmediate(() => stop())
       }
+      json(res, 200, moved ? { waiting: movedWaiting.size } : {})
+      if (movedWaiting.size > 0) stop(true)
+      else setImmediate(() => stop())
       return
     }
     // A link for a board that is not moving: no tab waits for one.
