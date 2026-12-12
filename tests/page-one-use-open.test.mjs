@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer as createHttpServer, request as httpRequest } from 'node:http'
 import { createServer as createNetServer } from 'node:net'
@@ -33,7 +33,7 @@ const { EN } = await import('../hooks/strings-en.ts')
 const { ZH_TW } = await import('../hooks/i18n.ts')
 const { ZH_CN } = await import('../hooks/strings-zh-cn.ts')
 const { buildView } = await import('../hooks/view.ts')
-const { startServer } = await import('../scripts/board-serve.ts')
+const { sealLink, startServer } = await import('../scripts/board-serve.ts')
 const { addressFileName, addressKey } = await import('../hooks/receiver.ts')
 const { privateRuntimeFolder, writePrivateRuntimeFile } = await import('../scripts/runtime-folder.ts')
 
@@ -298,6 +298,7 @@ const startDirectBoard = async ({ now, openLinkMs, open, openRedeemMs = 200, ope
   writeFileSync(progress, '# Progress\n## Demo\n### Synthetic task\n- [ ] Task 1\n')
   const addressFile = join(runtimeDir, addressFileName(addressKey(progress)))
   const opened = []
+  const linkKey = randomBytes(32).toString('base64url')
   let stopped
   const isStopped = new Promise(done => { stopped = done })
   const address = await new Promise((resolve, reject) => {
@@ -308,6 +309,7 @@ const startDirectBoard = async ({ now, openLinkMs, open, openRedeemMs = 200, ope
       s: EN,
       ping: { ok: true, ...(isOlder ? { built: '0', path: boardPath } : {}) },
       addressFile,
+      linkKey,
       view: () => buildView(parseProgress(readFileSync(progress, 'utf8')), [], null, Date.now(), 0, {}, EN),
       pending: () => [],
       act: () => '',
@@ -330,7 +332,7 @@ const startDirectBoard = async ({ now, openLinkMs, open, openRedeemMs = 200, ope
       onStop: () => stopped(),
     })
   })
-  writeFileSync(addressFile, JSON.stringify({ pid: process.pid, port: Number(new URL(address).port), url: address, path: progress, built: '' }))
+  writeFileSync(addressFile, JSON.stringify({ pid: process.pid, port: Number(new URL(address).port), url: address, path: progress, built: '', linkKey }))
   const parsed = new URL(address)
   const token = parsed.searchParams.get('t')
   const origin = parsed.origin
@@ -354,7 +356,9 @@ const startDirectBoard = async ({ now, openLinkMs, open, openRedeemMs = 200, ope
     await isStopped
     rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
   }
-  return { root, origin, token, addressFile, opened, call, close }
+  // The new board's link, given to this board as its launcher gives it: sealed with the key in this board's address file.
+  const moveTo = (url, headers, key = linkKey) => call('/api/moved-to', { sealed: sealLink(key, url) }, headers)
+  return { root, progress, origin, token, linkKey, addressFile, opened, call, moveTo, isStopped, close }
 }
 
 const sessionFromHtml = html => {
@@ -1079,7 +1083,7 @@ test('replaying a keyed one-use open link after attacker pairs #k revokes the at
 
 // Runs the page's own script against a fake document. Timers wait until the test runs them, so the
 // test drives the page's poll; listeners are kept so the test can press a button.
-const runServedPageInOrigin = async (html, pageUrl, originStores, { throwStorage = false, innerWidth, boardAnswer } = {}) => {
+const runServedPageInOrigin = async (html, pageUrl, originStores, { throwStorage = false, innerWidth, boardAnswer, answer } = {}) => {
   const nodes = new Map()
   const makeEl = tag => ({
     tag,
@@ -1105,7 +1109,8 @@ const runServedPageInOrigin = async (html, pageUrl, originStores, { throwStorage
     getAttribute(k) { return this.attributes[k] ?? null },
     removeAttribute(k) { delete this.attributes[k] },
     addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn) },
-    querySelectorAll() { return [] },
+    // Only the reply boxes are found, by the selector the page keeps its drafts with.
+    querySelectorAll(selector) { return selector === 'textarea[data-key]' ? this.childNodes.flatMap(one => [...(one.tag === 'textarea' && one.getAttribute('data-key') !== null ? [one] : []), ...one.querySelectorAll(selector)]) : [] },
     querySelector() { return makeEl('div') },
   })
   const mainEl = makeEl('main')
@@ -1171,8 +1176,10 @@ const runServedPageInOrigin = async (html, pageUrl, originStores, { throwStorage
       fetched.push(String(target))
       if (String(target).startsWith('/api/board') && boardAnswer !== undefined) {
         boardPollResolve({ status: 200 })
-        return Response.json(boardAnswer)
+        return Response.json(typeof boardAnswer === 'function' ? boardAnswer() : boardAnswer)
       }
+      const stood = answer?.(String(target), init)
+      if (stood !== undefined) return stood
       const res = await fetch(new URL(target, url.origin), {
         ...init,
         headers: { ...(init.headers ?? {}), origin: url.origin },
@@ -1227,6 +1234,9 @@ const runServedPageInOrigin = async (html, pageUrl, originStores, { throwStorage
     answers: () => [...answers],
     offlineText: () => textOf(get('offline')),
     mainText: () => textOf(mainEl),
+    // The text boxes in the page's main part, such as the words a moved page keeps.
+    mainBoxes: () => { const walk = node => node.childNodes.flatMap(one => [...(one.tag === 'textarea' ? [one.value] : []), ...walk(one)]); return walk(mainEl) },
+    replyBoxes: () => [...new Set([...nodes.values()].flatMap(node => node.querySelectorAll('textarea[data-key]')))],
   }
 }
 
@@ -1935,7 +1945,7 @@ test('a moved server hands the new link to only the first waiting page (#2146)',
     await board.call('/api/board', undefined, page('waiting-other'))
     await board.call('/api/board', undefined, page('waiting-first'))
     const closed = await board.call('/api/close', { moved: true })
-    const moved = await board.call('/api/moved-to', { url: syntheticHandoff })
+    const moved = await board.moveTo(syntheticHandoff)
     assert.equal(closed.status, 200)
     assert.equal(closed.body.waiting, 2)
     assert.equal(moved.status, 200)
@@ -1952,11 +1962,11 @@ test('the moved-to route rejects invalid links, browser callers and LAN (#2146)'
     const localPage = { 'x-board-page': 'waiting' }
     await board.call('/api/board', undefined, localPage)
     // A board that is not moving has no tab to hand a link to.
-    assert.equal((await board.call('/api/moved-to', { url: syntheticHandoff })).status, 409)
+    assert.equal((await board.moveTo(syntheticHandoff)).status, 409)
     const lanMovedTo = address => fetch(new URL('/api/moved-to', address), {
       method: 'POST',
       headers: { 'x-board-token': address.searchParams.get('t'), 'content-type': 'application/json' },
-      body: JSON.stringify({ url: syntheticHandoff }),
+      body: JSON.stringify({ sealed: sealLink(board.linkKey, syntheticHandoff) }),
     })
     const lan = await board.call('/api/lan', {})
     await t.test('the LAN listener rejects moved-to (#2146)', async t => {
@@ -1968,12 +1978,16 @@ test('the moved-to route rejects invalid links, browser callers and LAN (#2146)'
     // Moving closes the LAN listener: from there, nothing answers at all.
     if (lan.status === 200) assert.equal(await lanMovedTo(new URL(lan.body.url)).then(res => res.status, () => 'closed'), 'closed')
     for (const url of ['http://localhost:12345/open/synthetic-next-page', `${syntheticHandoff}?other=1`, `${syntheticHandoff}\n`, 123]) {
-      assert.equal((await board.call('/api/moved-to', { url })).status, 400)
+      assert.equal((await board.moveTo(String(url))).status, 400)
     }
-    assert.equal((await board.call('/api/moved-to', { url: syntheticHandoff }, { origin: board.origin })).status, 403)
-    assert.equal((await board.call('/api/moved-to', { url: syntheticHandoff }, { 'x-board-token': 'wrong' })).status, 403)
+    // A link in the open, one sealed for another board, and no seal at all.
+    for (const body of [{ url: syntheticHandoff }, { sealed: sealLink(randomBytes(32).toString('base64url'), syntheticHandoff) }, { sealed: syntheticHandoff }, { sealed: '' }, { sealed: 123 }, {}]) {
+      assert.equal((await board.call('/api/moved-to', body)).status, 400, JSON.stringify(Object.keys(body)))
+    }
+    assert.equal((await board.moveTo(syntheticHandoff, { origin: board.origin })).status, 403)
+    assert.equal((await board.moveTo(syntheticHandoff, { 'x-board-token': 'wrong' })).status, 403)
     // No refused link was kept: the board still takes one, and the waiting tab gets exactly that one.
-    assert.equal((await board.call('/api/moved-to', { url: syntheticHandoff })).status, 200)
+    assert.equal((await board.moveTo(syntheticHandoff)).status, 200)
     assert.deepEqual((await board.call('/api/board', undefined, localPage)).body, { moved: true, next: syntheticHandoff })
   } finally { await board.close() }
 })
@@ -1995,37 +2009,49 @@ test('a handoff link carries no pair key, opens no window, and is dropped when n
   } finally { await board.close() }
 })
 
-test('a waiting tab gets a late link, and the old board ends at the same deadline (#2146)', async () => {
-  const graceMs = 800
+test('a waiting tab gets a late link, and the old board ends at the same deadline (#2146)', { timeout: 30_000 }, async t => {
+  const graceMs = 600_000
   const board = await startDirectBoard({ movedGraceMs: graceMs })
   const page = id => ({ 'x-board-page': id })
-  try {
-    await board.call('/api/board', undefined, page('first'))
-    await board.call('/api/board', undefined, page('other'))
-    const closedAt = performance.now()
-    assert.equal((await board.call('/api/close', { moved: true, handoff: true })).body.waiting, 2)
-    const held = board.call('/api/board', undefined, page('first'))
-    // The new board starts slowly: its link comes well after the close, inside the deadline.
-    await new Promise(done => setTimeout(done, 300))
-    assert.equal((await board.call('/api/moved-to', { url: syntheticHandoff })).status, 200)
-    assert.deepEqual((await held).body, { moved: true, next: syntheticHandoff })
-    // The other tab never asks again. The link does not start a new wait: the old board ends at the deadline it took the link by.
-    await new Promise(done => setTimeout(done, Math.max(0, graceMs + 400 - (performance.now() - closedAt))))
-    assert.equal(await board.call('/api/board', undefined, page('probe')).then(() => 'answers', () => 'gone'), 'gone')
-  } finally { await board.close() }
+  // A hook, since it runs after a timeout too.
+  t.after(() => board.close())
+  await board.call('/api/board', undefined, page('first'))
+  await board.call('/api/board', undefined, page('other'))
+  // The test moves the board's clock, and reads each deadline from the timer the board sets: no wait is measured.
+  const closedAt = performance.now()
+  let now = closedAt
+  t.mock.method(performance, 'now', () => now)
+  const realSetTimeout = globalThis.setTimeout
+  const deadlines = []
+  t.mock.method(globalThis, 'setTimeout', (run, ms, ...rest) => {
+    const timer = realSetTimeout(run, ms, ...rest)
+    if (ms > graceMs / 2) deadlines.push({ endsAfter: now + ms - closedAt, run })
+    return timer
+  })
+  assert.equal((await board.call('/api/close', { moved: true, handoff: true })).body.waiting, 2)
+  const held = board.call('/api/board', undefined, page('first'))
+  // The new board starts slowly: its link comes well after the close, inside the deadline.
+  now += 240_000
+  assert.equal((await board.moveTo(syntheticHandoff)).status, 200)
+  assert.deepEqual((await held).body, { moved: true, next: syntheticHandoff })
+  // The link does not start a new wait: the old board ends at the deadline it took the link by.
+  assert.deepEqual(deadlines.map(one => Math.round(one.endsAfter)), [graceMs, graceMs])
+  // The other tab never asks again, and at the deadline the old board is gone.
+  deadlines.at(-1).run()
+  await board.isStopped
+  assert.equal(await board.call('/api/board', undefined, page('probe')).then(() => 'answers', () => 'gone'), 'gone')
 })
 
-test('a moved board whose launcher hands off no link answers a waiting tab at once (#2146)', async () => {
+test('a moved board whose launcher hands off no link answers a waiting tab at once (#2146)', { timeout: 30_000 }, async t => {
   // --no-open, a remote terminal, or an older launcher: no link is coming, so holding the tab would only delay the moved notice.
-  const board = await startDirectBoard({ movedGraceMs: 10_000 })
+  // A tab that was held would wait out the grace, which is longer than this test may run.
+  const board = await startDirectBoard({ movedGraceMs: 600_000 })
   const page = { 'x-board-page': 'open-tab' }
-  try {
-    await board.call('/api/board', undefined, page)
-    assert.equal((await board.call('/api/close', { moved: true })).body.waiting, 1)
-    const askedAt = performance.now()
-    assert.deepEqual((await board.call('/api/board', undefined, page)).body, { moved: true })
-    assert.ok(performance.now() - askedAt < 2000, 'the tab is not held for the grace deadline')
-  } finally { await board.close() }
+  // A hook, since it runs after a timeout too.
+  t.after(() => board.close())
+  await board.call('/api/board', undefined, page)
+  assert.equal((await board.call('/api/close', { moved: true })).body.waiting, 1)
+  assert.deepEqual((await board.call('/api/board', undefined, page)).body, { moved: true })
 })
 
 test('a close still arriving when another launcher announced a link does not cancel the hand-off (#2146)', async () => {
@@ -2048,7 +2074,7 @@ test('a close still arriving when another launcher announced a link does not can
     const held = board.call('/api/board', undefined, page)
     const first = await Promise.race([held.then(() => 'answered'), delay(400).then(() => 'held')])
     assert.equal(first, 'held', 'the tab still waits for the announced link')
-    assert.equal((await board.call('/api/moved-to', { url: syntheticHandoff })).status, 200)
+    assert.equal((await board.moveTo(syntheticHandoff)).status, 200)
     assert.deepEqual((await held).body, { moved: true, next: syntheticHandoff })
   } finally { await board.close() }
 })
@@ -2119,32 +2145,39 @@ const loadAsPage = async target => {
   return loaded.ok
 }
 
-const replaceOlderBoard = isWaiting => async () => {
+// A server in front of a board: every call passes through, except one that `stand` answers itself (true: it has).
+// `lose` names the calls whose answer is cut off after the board has handled them.
+const inFrontOf = async (origin, { stand, lose = () => false } = {}) => {
+  const front = createHttpServer(async (req, res) => {
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    const body = Buffer.concat(chunks).toString()
+    if (stand?.(req, res, body) === true) return
+    const headers = Object.fromEntries(Object.entries(req.headers).filter(([name]) => name !== 'host' && name !== 'content-length' && name !== 'connection'))
+    const answer = await fetch(new URL(req.url, origin), { method: req.method, headers, body: chunks.length ? body : undefined }).catch(() => null)
+    if (answer === null) { res.writeHead(502); res.end(); return }
+    const bytes = Buffer.from(await answer.arrayBuffer())
+    if (lose(req, body)) { res.destroy(); return }
+    res.writeHead(answer.status, { 'content-type': answer.headers.get('content-type') ?? 'application/json' })
+    res.end(bytes)
+  })
+  await new Promise(done => front.listen(0, '127.0.0.1', done))
+  return { port: front.address().port, close: () => new Promise(done => { front.close(done); front.closeAllConnections() }) }
+}
+
+// An older board and the new one that replaces it, with the launcher run from source. The address file names the old board
+// at `port`, with the key it wrote there; `record` changes that file, `toUpdated` where the launcher finds the new board.
+const withReplacedBoard = async ({ openRedeemMs, movedGraceMs } = {}, runTest) => {
   await withCliFixture({}, async ({ run, env, progress, script }) => {
     writeFileSync(script, handoffLauncher(progress))
-    const old = await startDirectBoard({ isOlder: true, boardPath: progress })
-    const updated = await startDirectBoard({ open: loadAsPage })
+    const old = await startDirectBoard({ isOlder: true, boardPath: progress, movedGraceMs })
+    const updated = await startDirectBoard({ open: loadAsPage, openRedeemMs })
+    const launch = ({ port = Number(new URL(old.origin).port), record = {}, toUpdated = updated.origin } = {}) => {
+      writeAddressFile(run, progress, JSON.stringify({ pid: process.pid, port, url: `http://127.0.0.1:${port}/?t=${old.token}`, path: progress, built: '0', linkKey: old.linkKey, ...record }))
+      return runCli(script, ['--serve'], { ...env, AB_TEST_READY: `${toUpdated}/?t=${updated.token}` })
+    }
     try {
-      const port = Number(new URL(old.origin).port)
-      writeAddressFile(run, progress, JSON.stringify({ pid: process.pid, port, url: `${old.origin}/?t=${old.token}`, path: progress, built: '0' }))
-      const page = { 'x-board-page': 'open-before-update' }
-      const first = isWaiting ? await old.call('/api/board', undefined, page) : null
-      const asked = first === null ? null : old.call('/api/board', undefined, { ...page, 'x-board-wait': '1', 'if-none-match': '*' })
-      const launched = runCli(script, ['--serve'], { ...env, AB_TEST_READY: `${updated.origin}/?t=${updated.token}` })
-      const moved = asked === null ? null : (await asked).body
-      const loaded = typeof moved?.next === 'string' && HANDOFF_LINK_RE.test(moved.next) ? await fetch(moved.next) : null
-      if (loaded !== null) await loaded.text()
-      const result = await launched
-      assert.equal(result.status, 0, 'the launcher completed')
-      assert.ok(result.stdout.trim().endsWith(EN.boardPageWindowOpened), 'the launcher reports the page opened')
-      assert.equal(OPEN_LINK_RE.test(result.stdout), false, 'opening the page prints no link')
-      if (isWaiting) {
-        assert.equal(moved.moved, true)
-        assert.equal(loaded?.status, 200, 'the old tab received and redeemed the new link')
-        assert.equal(updated.opened.length, 0)
-      } else {
-        assert.equal(updated.opened.length, 1)
-      }
+      await runTest({ old, updated, launch })
     } finally {
       await old.close()
       await updated.close()
@@ -2152,54 +2185,211 @@ const replaceOlderBoard = isWaiting => async () => {
   })
 }
 
-test('replacing an older board gives its waiting tab the link and opens no new window (#2146)', { timeout: 30_000 }, replaceOlderBoard(true))
-test('replacing an older board with no waiting tab opens a window as before (#2146)', { timeout: 30_000 }, replaceOlderBoard(false))
+// The old board's open tab: it has asked once, and now waits on its next poll, whose answer is `answer`.
+const waitingTab = async old => {
+  const page = { 'x-board-page': 'open-before-update' }
+  await old.call('/api/board', undefined, page)
+  // Caught here, so a failed assertion is what the test reports, not the cut poll of a board closed early.
+  return { answer: old.call('/api/board', undefined, { ...page, 'x-board-wait': '1', 'if-none-match': '*' }).then(res => res.body, error => ({ error: String(error) })) }
+}
 
-test('when the old board has a waiting tab but refuses the new link, the launcher drops the link and opens one window (#2146)', { timeout: 30_000 }, async () => {
-  await withCliFixture({}, async ({ run, env, progress, script }) => {
-    writeFileSync(script, handoffLauncher(progress))
-    const old = await startDirectBoard({ isOlder: true, boardPath: progress, movedGraceMs: 1500 })
-    const updated = await startDirectBoard({ open: loadAsPage })
-    // In front of the old board: every call passes through, except that it refuses the new board's link, as a board past its moment would.
-    const refused = []
-    const front = createHttpServer(async (req, res) => {
-      const chunks = []
-      for await (const chunk of req) chunks.push(chunk)
-      if (req.url === '/api/moved-to') {
-        refused.push(req.method)
-        res.writeHead(409, { 'content-type': 'application/json' })
-        res.end('{}')
-        return
-      }
-      const headers = Object.fromEntries(Object.entries(req.headers).filter(([name]) => name !== 'host' && name !== 'content-length' && name !== 'connection'))
-      const answer = await fetch(new URL(req.url, old.origin), { method: req.method, headers, body: chunks.length ? Buffer.concat(chunks) : undefined }).catch(() => null)
-      if (answer === null) { res.writeHead(502); res.end(); return }
-      res.writeHead(answer.status, { 'content-type': answer.headers.get('content-type') ?? 'application/json' })
-      res.end(Buffer.from(await answer.arrayBuffer()))
-    })
-    await new Promise(done => front.listen(0, '127.0.0.1', done))
-    try {
-      const port = front.address().port
-      writeAddressFile(run, progress, JSON.stringify({ pid: process.pid, port, url: `http://127.0.0.1:${port}/?t=${old.token}`, path: progress, built: '0' }))
-      const page = { 'x-board-page': 'open-before-update' }
-      await old.call('/api/board', undefined, page)
-      // Caught here, so a failed assertion below is what the test reports, not the cut poll of a board closed early.
-      const asked = old.call('/api/board', undefined, { ...page, 'x-board-wait': '1', 'if-none-match': '*' }).catch(error => ({ status: 0, body: { error: String(error) } }))
-      const result = await runCli(script, ['--serve'], { ...env, AB_TEST_READY: `${updated.origin}/?t=${updated.token}` })
-      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`)
-      assert.deepEqual(refused, ['POST'], 'the launcher offered the link to the old board once')
-      assert.equal(updated.opened.length, 1, 'the refused handoff did not hold back the window')
-      assert.ok(result.stdout.trim().endsWith(EN.boardPageWindowOpened), result.stdout)
-      assert.equal(OPEN_LINK_RE.test(result.stdout), false, 'opening the page prints no link')
-      const moved = (await asked).body
-      assert.equal(moved.moved, true)
-      assert.equal(moved.next, undefined, 'the old tab never got a link the old board refused')
-    } finally {
-      await new Promise(done => front.close(done))
-      await old.close()
-      await updated.close()
-    }
+const assertPageOpened = result => {
+  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`)
+  assert.ok(result.stdout.trim().endsWith(EN.boardPageWindowOpened), `the launcher reports the page opened: ${result.stdout}`)
+  assert.equal(OPEN_LINK_RE.test(result.stdout), false, 'opening the page prints no link')
+}
+
+// A link a tab does load is kept far longer than the test runs; one no tab loads goes after 200 ms.
+const KEPT_LINK = { openRedeemMs: 120_000 }
+
+const loadLink = async link => {
+  assert.match(String(link), HANDOFF_LINK_RE)
+  const loaded = await fetch(link)
+  await loaded.text()
+  return loaded.status
+}
+
+test('replacing an older board gives its waiting tab the link and opens no new window (#2146)', { timeout: 60_000 }, () => withReplacedBoard(KEPT_LINK, async ({ old, updated, launch }) => {
+  const tab = await waitingTab(old)
+  const launched = launch()
+  const moved = await tab.answer
+  assert.equal(moved.moved, true)
+  assert.equal(await loadLink(moved.next), 200, 'the old tab received and redeemed the new link')
+  assertPageOpened(await launched)
+  assert.equal(updated.opened.length, 0)
+}))
+
+test('replacing an older board with no waiting tab opens a window as before (#2146)', { timeout: 60_000 }, () => withReplacedBoard({}, async ({ updated, launch }) => {
+  assertPageOpened(await launch())
+  assert.equal(updated.opened.length, 1)
+}))
+
+test('a board from before this change shows its open tab the moved notice at once, and the launcher opens one window (#2146)', { timeout: 60_000 }, () => withReplacedBoard({ movedGraceMs: 600_000 }, async ({ old, updated, launch }) => {
+  const tab = await waitingTab(old)
+  // Its address file has no key to seal a link with. A tab held for a link would still wait when the launcher is done.
+  const launched = launch({ record: { linkKey: undefined } })
+  assert.deepEqual(await Promise.race([tab.answer, launched.then(() => 'held')]), { moved: true })
+  assertPageOpened(await launched)
+  assert.equal(updated.opened.length, 1)
+}))
+
+test('when the old board has a waiting tab but refuses the new link, the launcher drops the link and opens one window (#2146)', { timeout: 60_000 }, () => withReplacedBoard({ ...KEPT_LINK, movedGraceMs: 1500 }, async ({ old, updated, launch }) => {
+  // It refuses the new board's link, as a board past its moment would.
+  const refused = []
+  const front = await inFrontOf(old.origin, {
+    stand: (req, res) => {
+      if (req.url !== '/api/moved-to') return false
+      refused.push(req.method)
+      res.writeHead(409, { 'content-type': 'application/json' })
+      res.end('{}')
+      return true
+    },
   })
+  try {
+    const tab = await waitingTab(old)
+    assertPageOpened(await launch({ port: front.port }))
+    assert.deepEqual(refused, ['POST'], 'the launcher offered the link to the old board once')
+    assert.equal(updated.opened.length, 1, 'the refused handoff did not hold back the window')
+    const moved = await tab.answer
+    assert.equal(moved.moved, true)
+    assert.equal(moved.next, undefined, 'the old tab never got a link the old board refused')
+  } finally { await front.close() }
+}))
+
+test('the new board\'s link goes only to the board that was asked, and otherwise one window opens (#2146)', { timeout: 60_000 }, () => withReplacedBoard({}, async ({ old, updated, launch }) => {
+  // What answers at the old board's address says a tab waits, but it is not the board that wrote the address file.
+  const offered = []
+  const elsewhere = []
+  const second = createHttpServer((req, res) => { elsewhere.push(req.url); req.resume(); res.writeHead(200, { 'content-type': 'application/json' }); res.end('{}') })
+  await new Promise(done => second.listen(0, '127.0.0.1', done))
+  const front = await inFrontOf(old.origin, {
+    stand: (req, res, body) => {
+      if (req.url === '/api/close') { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"waiting":1}'); return true }
+      if (req.url !== '/api/moved-to') return false
+      offered.push(body)
+      res.writeHead(307, { location: `http://127.0.0.1:${second.address().port}/api/moved-to` })
+      res.end()
+      return true
+    },
+  })
+  try {
+    assertPageOpened(await launch({ port: front.port }))
+    assert.equal(offered.length, 1)
+    assert.deepEqual(Object.keys(JSON.parse(offered[0])), ['sealed'])
+    assert.doesNotMatch(offered[0] + Buffer.from(JSON.parse(offered[0]).sealed, 'base64url').toString('latin1'), /open|127\.0\.0\.1/, 'what is sent shows no link')
+    // Only the key in the address file reads it, and the board that wrote that file takes it.
+    await old.call('/api/board', undefined, { 'x-board-page': 'open-tab' })
+    assert.equal((await old.call('/api/close', { moved: true, handoff: true })).body.waiting, 1)
+    assert.equal((await old.call('/api/moved-to', JSON.parse(offered[0]))).status, 200)
+    assert.match((await old.call('/api/board', undefined, { 'x-board-page': 'open-tab' })).body.next, HANDOFF_LINK_RE)
+    assert.deepEqual(elsewhere, [], 'a redirect is not followed')
+    assert.equal(updated.opened.length, 1)
+  } finally {
+    await front.close()
+    await new Promise(done => { second.close(done); second.closeAllConnections() })
+  }
+}))
+
+test('when the answer that the tab loaded the link is lost, the launcher asks again and opens no second window (#2146)', { timeout: 60_000 }, () => withReplacedBoard(KEPT_LINK, async ({ old, updated, launch }) => {
+  let lost = 0
+  const front = await inFrontOf(updated.origin, { lose: (req, body) => req.url === '/api/open' && body.includes('waitHandoff') && ++lost === 1 })
+  try {
+    const tab = await waitingTab(old)
+    const launched = launch({ toUpdated: `http://127.0.0.1:${front.port}` })
+    assert.equal(await loadLink((await tab.answer).next), 200)
+    assertPageOpened(await launched)
+    assert.equal(lost, 2, 'asked once more')
+    assert.equal(updated.opened.length, 0, 'the tab is the one window')
+  } finally { await front.close() }
+}))
+
+test('when the answer with the new link is lost, the link is dropped and one window opens (#2146)', { timeout: 60_000 }, () => withReplacedBoard({ ...KEPT_LINK, movedGraceMs: 1500 }, async ({ old, updated, launch }) => {
+  let lost = 0
+  const front = await inFrontOf(updated.origin, { lose: (req, body) => req.url === '/api/open' && body.includes('"handoff"') && ++lost === 1 })
+  try {
+    const tab = await waitingTab(old)
+    assertPageOpened(await launch({ toUpdated: `http://127.0.0.1:${front.port}` }))
+    assert.equal(lost, 1)
+    assert.equal(updated.opened.length, 1, 'the lost link holds back no window')
+    assert.deepEqual(await tab.answer, { moved: true })
+  } finally { await front.close() }
+}))
+
+const QUESTION = [
+  '## Demo',
+  `<!-- auto session=abcdef01 agent=codex state=waiting updated=${new Date().toISOString()} -->`,
+  '### Synthetic task',
+  '- [?] Check the routes?',
+  '<!-- /auto session=abcdef01 -->',
+].join('\n') + '\n'
+
+test('a tab with words typed and not sent keeps them under the moved notice, and the launcher opens one window (#2146)', { timeout: 60_000 }, () => withReplacedBoard({}, async ({ old, updated, launch }) => {
+  writeFileSync(old.progress, QUESTION)
+  const link = (await old.call('/api/open-link', {})).body.url
+  const page = await runServedPageInOrigin(await (await fetch(link)).text(), link, new Map())
+  assert.equal((await page.firstBoardPoll).status, 200)
+  await waitUntil(() => page.replyBoxes().length === 1, 'the board draws the question')
+  // Typed after the page last drew, while its next poll is under way.
+  page.replyBoxes()[0].value = '  Take the second route\n'
+  let isDone = false
+  const launched = launch().finally(() => { isDone = true })
+  while (!isDone) { page.runTimers(); await delay(20) }
+  assertPageOpened(await launched)
+  await waitUntil(() => page.mainText().includes(EN.serveMoved), 'the tab shows the moved notice')
+  assert.deepEqual(page.replacements(), [], 'the tab does not load the new board')
+  assert.ok(page.mainText().includes(EN.serveMovedUnsent), page.mainText())
+  assert.deepEqual(page.mainBoxes(), ['Take the second route'], 'the words stay readable')
+  assert.equal(updated.opened.length, 1, 'the window opens once')
+}))
+
+test('a tab whose send is under way, was refused or failed later keeps its words, and one whose send the board took reloads (#2146)', { timeout: 60_000 }, async () => {
+  const board = await startDirectBoard()
+  try {
+    writeFileSync(board.progress, QUESTION)
+    const shown = (await board.call('/api/board')).body
+    const ask = shown.model.asks[0]
+    assert.equal(ask.text, 'Check the routes?')
+    // The question of a connected session, with two answers to pick from: a picked answer is in no reply box.
+    const model = receipt => ({ ...shown, model: { ...shown.model, asks: [{ ...ask, send: 'connected', line: 'now', answers: ['North', 'South'], delivery: { id: 'synthetic-connection', turn: 1, agent: 'codex' }, ...(receipt === undefined ? {} : { receipt }) }] } })
+    const stored = id => ({ id, status: 'queued', to: 'codex:abcdef01', shown: { line: 'Waiting', tone: 'wait' } })
+    for (const [what, answerSend, later, isKept] of [
+      ['under way', () => new Promise(() => {}), undefined, true],
+      ['refused by the moving board', () => Response.json({ moved: true }, { status: 410 }), undefined, true],
+      ['taken, and then failed', id => Response.json({ ok: true, receipt: stored(id) }), id => ({ ...stored(id), status: 'rejected', isFailed: true, shown: { line: 'Not delivered', tone: 'alert' } }), true],
+      ['taken', id => Response.json({ ok: true, receipt: stored(id) }), undefined, false],
+    ]) {
+      let answerBoard = model()
+      let sentId = ''
+      const link = (await board.call('/api/open-link', {})).body.url
+      const page = await runServedPageInOrigin(await (await fetch(link)).text(), link, new Map(), {
+        boardAnswer: () => answerBoard,
+        answer: (path, init) => {
+          if (path !== '/api/act') return undefined
+          sentId = JSON.parse(init.body).id
+          return Promise.resolve(answerSend(sentId))
+        },
+      })
+      await page.firstBoardPoll
+      await waitUntil(() => page.findByClass('choice').length >= 2, `${what}: the board draws the answers`)
+      page.click(page.findByClass('choice').find(node => node.textContent === 'South'))
+      const polls = page.pollCount()
+      const moved = { moved: true, next: syntheticHandoff }
+      // With nothing to show in between, the first read after the send's answer is the moved one.
+      if (later === undefined) answerBoard = moved
+      page.click(page.findByClass('answer-send')[0])
+      await waitUntil(() => sentId !== '', `${what}: the answer is sent`)
+      if (what !== 'under way') await waitUntil(() => page.pollCount() > polls, `${what}: the page has its answer and reads the board`)
+      if (later !== undefined) {
+        answerBoard = model(later(sentId))
+        await waitUntil(() => { page.runTimers(); return page.findByClass('t-alert').length > 0 }, `${what}: the card says so`)
+      }
+      answerBoard = moved
+      await waitUntil(() => { page.runTimers(); return page.replacements().length > 0 || page.mainText().includes(EN.serveMoved) }, `${what}: the page handles the moved reply`)
+      assert.deepEqual(page.replacements(), isKept ? [] : [syntheticHandoff], what)
+      assert.deepEqual(page.mainBoxes(), isKept ? ['South'] : [], `${what}: the words stay readable`)
+      assert.equal(page.mainText().includes(EN.serveMovedUnsent), isKept, what)
+    }
+  } finally { await board.close() }
 })
 
 // #2273: the board's own window opens at `/#o=<code>` (with `&k=<key>`), so no title shows the code,

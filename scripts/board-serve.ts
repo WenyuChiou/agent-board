@@ -3,7 +3,7 @@
 // token of its own, for a phone), and the agents' commands a reply from the page starts. What the page shows and
 // what a press does are worked out in hooks/serve.ts; the writes are the terminal board's own
 // (board-cli.ts passes them in), so the page changes progress.md the way the pane does.
-import { createHash, randomBytes } from 'node:crypto'
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto'
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, readdirSync, unlinkSync, watch as fsWatch, writeSync } from 'node:fs'
 import type { FSWatcher } from 'node:fs'
 import { createServer } from 'node:http'
@@ -126,6 +126,8 @@ export type ServeOptions = {
   approvalTimes?: { drawMs: number; pressMs: number; secretMs?: number; graceMs?: number; pageMs?: number }
   // How long a replaced server keeps HTTP open after dropping locks/receivers so an open tab can read `{ moved: true }` (#1335).
   movedGraceMs?: number
+  // What a newer board's launcher seals its link with (#2146); absent: this board takes no such link.
+  linkKey?: string
   // progress.md and its inbox folder, watched so an open board request is answered as soon as either changes (#359).
   // `fs` is the tests' stand-in for fs.watch. Absent: no watch, and waiting requests are checked on the timer.
   watch?: { progress: string; inbox: string; fs?: WatchFn; isOwn?: (name: string) => boolean }
@@ -189,6 +191,24 @@ const OPENING_MS = 30_000
 // After an update moves the board (#2146), how long its open tabs wait for the new board's link: one deadline, for
 // the wait and for the link alike. It covers the new board's start (10 s in board-cli.ts) and its handoff.
 const MOVED_GRACE_MS = 15_000
+
+// The new board's link goes only to the board that was asked (#2146): it is sealed with `linkKey`, which that board wrote
+// in its own address file and never sends.
+export const sealLink = (linkKey: string, link: string): string => {
+  const iv = randomBytes(12)
+  const cipher = createCipheriv('aes-256-gcm', Buffer.from(linkKey, 'base64url'), iv, { authTagLength: 16 })
+  return Buffer.concat([iv, cipher.update(link, 'utf8'), cipher.final(), cipher.getAuthTag()]).toString('base64url')
+}
+
+const openSealedLink = (linkKey: string | undefined, sealed: unknown): string => {
+  if (linkKey === undefined || typeof sealed !== 'string') return ''
+  try {
+    const bytes = Buffer.from(sealed, 'base64url')
+    const decipher = createDecipheriv('aes-256-gcm', Buffer.from(linkKey, 'base64url'), bytes.subarray(0, 12), { authTagLength: 16 })
+    decipher.setAuthTag(bytes.subarray(-16))
+    return decipher.update(bytes.subarray(12, -16), undefined, 'utf8') + decipher.final('utf8')
+  } catch { return '' }
+}
 // How long the pages are handed the mark that brings their window forward (#2141, /api/front).
 const FRONT_MARK_MS = 10_000
 
@@ -1096,11 +1116,12 @@ export const startServer = (o: ServeOptions): void => {
         const body = await readBody(req)
         if (body === null) return json(res, 400, {})
         if (url.pathname === '/api/moved-to') {
-          if (typeof body.url !== 'string' || !MOVED_LINK.test(body.url)) return json(res, 400, {})
+          const next = openSealedLink(o.linkKey, body.sealed)
+          if (!MOVED_LINK.test(next)) return json(res, 400, {})
           const grace = movedDeadline - performance.now()
           if (!isMoved || hasMovedTarget || movedWaiting.size === 0 || grace <= 0) return json(res, 409, {})
           hasMovedTarget = true
-          movedNext = body.url
+          movedNext = next
           if (movedTimer !== null) clearTimeout(movedTimer)
           movedTimer = setTimeout(expireMoved, grace)
           json(res, 200, {})
@@ -1409,15 +1430,15 @@ export const startServer = (o: ServeOptions): void => {
         // Only the board script on the computer asks the board to open its page.
         if (!isClientToken || req.headers.origin !== undefined) return json(res, 403, {})
         if (typeof body.waitHandoff === 'string') {
-          const isRedeemed = await (handoffWaits.get(body.waitHandoff) ?? false)
-          handoffWaits.delete(body.waitHandoff)
-          return json(res, 200, { isRedeemed })
+          // The outcome stays known for a moment, so a launcher that lost this answer can ask again.
+          return json(res, 200, { isRedeemed: await (handoffWaits.get(body.waitHandoff) ?? false) })
         }
         // The old board refused the link, so no tab will load it: it goes now, and so does the launch it held, so
-        // the window the board script opens instead is not taken for a second one.
+        // the window the board script opens instead is not taken for a second one. With '', every handoff link goes: the
+        // answer that carried the link was lost, so the board script has no code to name.
         if (typeof body.dropHandoff === 'string') {
-          const code = body.dropHandoff
-          if (handoffWaits.has(code)) {
+          for (const code of body.dropHandoff === '' ? [...handoffWaits.keys()] : [body.dropHandoff]) {
+            if (!handoffWaits.has(code)) continue
             redeemWaiters.delete(code)
             openLinks.delete(code)
             launching.delete(code)

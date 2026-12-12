@@ -31,7 +31,7 @@ import type { BlockSpan, ConfirmedTask } from '../hooks/blocks'
 import { applyArchiveUndo, applyUndo, recordUndo } from '../hooks/undo'
 import type { UndoRecord } from '../hooks/undo'
 import type { ProgressProject } from '../types'
-import { boardVersion, startServer } from './board-serve'
+import { boardVersion, sealLink, startServer } from './board-serve'
 import { moveLockAside, readQueuedMessaging } from './board-messaging'
 import { explicitCodexExecutable, resolveCodexExecutable, testClients, testUnloadMs } from './codex-receiver.mjs'
 import { findProgram, permitStarts, startedIn, startHelper, startHelperSync, startOwnAsync, systemProgram, useDataFolder } from './child-start.mjs'
@@ -2506,7 +2506,8 @@ const built = (): string => {
   }
 }
 
-type Running = { pid: number; port: number; url: string; path: string; built: string }
+// `linkKey` seals the link a newer board hands this one's open tab (#2146); a board from before that writes none.
+type Running = { pid: number; port: number; url: string; path: string; built: string; linkKey?: string | undefined }
 
 const parseRunning = (text: string): Running | null => {
   try {
@@ -2516,7 +2517,7 @@ const parseRunning = (text: string): Running | null => {
     // Its token authorizes requests only after it is bound to the requested progress file.
     return typeof found.pid === 'number' && typeof found.port === 'number' && typeof found.url === 'string' && /^http:\/\/127\.0\.0\.1:\d+\/\?t=[\w-]+$/.test(found.url)
       && typeof found.path === 'string' && board(found.path) === board(path)
-      ? { pid: found.pid, port: found.port, url: found.url, path: found.path, built: String(found.built ?? '') }
+      ? { pid: found.pid, port: found.port, url: found.url, path: found.path, built: String(found.built ?? ''), ...(typeof found.linkKey === 'string' && /^[\w-]{43}$/.test(found.linkKey) ? { linkKey: found.linkKey } : {}) }
       : null
   } catch { return null }
 }
@@ -2808,9 +2809,11 @@ const serveChild = (): void => {
       }
     }, 2000).unref()
   }
+  const linkKey = randomBytes(32).toString('base64url')
   try {
     startServer({
       addressFile: file,
+      linkKey,
       allowResume: hasFlag('--allow-resume'),
       routes: routesStandIn(),
       messagesDirectory: messagesDirectory(),
@@ -2891,7 +2894,7 @@ const serveChild = (): void => {
         // more; so it does not start at all. Nor when the file is there already: another
         // `--serve` started a page at the same moment and wrote first, and that one is the page.
         try {
-          const text = JSON.stringify({ pid: process.pid, port, url, path, built: built() })
+          const text = JSON.stringify({ pid: process.pid, port, url, path, built: built(), linkKey })
           if (process.platform === 'win32') writePrivateRuntimeFile(file, text)
           else writeFileSync(file, text, { mode: 0o600, flag: 'wx' })
         } catch (error) {
@@ -2964,18 +2967,22 @@ const routesStandIn = (): ReceiverRoutes[] | undefined => {
 // Whether replacing this running server will listen on a different port, so the old page may stay open briefly to report the move (#1335).
 const replacementMove = (running: Running): boolean => !hasFlag('--port') || parseServePort(flag('--port')) !== running.port
 
+// The old board whose open tab waits for the new board's link, and what that link is sealed with.
+type MovedFrom = { url: string; linkKey: string }
+
 // `mayHandOff`: this launch may open a window, so it hands an open tab a link instead, and the old board holds that tab for it.
-type ReplacedPage = { isCodexSendOff: boolean; mayHandOff?: boolean; movedFrom?: string | undefined }
+type ReplacedPage = { isCodexSendOff: boolean; mayHandOff?: boolean; movedFrom?: MovedFrom | undefined }
 
 // The page at that address is asked to close, and whether it agreed is answered. It refuses while
 // a reply is on its way (and then stops by itself once idle). Its file goes only when it agreed,
 // and while it still names that page: another `--serve` may have started a new one since.
 const letGo = async (running: Running, file: string, isMoved = false, replaced?: ReplacedPage): Promise<boolean> => {
-  const isClosed = await fetch(`http://127.0.0.1:${running.port}/api/close`, { method: 'POST', headers: { 'x-board-token': tokenOf(running.url), 'content-type': 'application/json' }, body: !isMoved ? '{}' : replaced?.mayHandOff === true ? '{"moved":true,"handoff":true}' : '{"moved":true}', signal: AbortSignal.timeout(1500) }).then(
+  const linkKey = isMoved && replaced?.mayHandOff === true ? running.linkKey : undefined
+  const isClosed = await fetch(`http://127.0.0.1:${running.port}/api/close`, { method: 'POST', headers: { 'x-board-token': tokenOf(running.url), 'content-type': 'application/json' }, body: !isMoved ? '{}' : linkKey !== undefined ? '{"moved":true,"handoff":true}' : '{"moved":true}', signal: AbortSignal.timeout(1500) }).then(
     async res => {
-      if (res.ok && isMoved && replaced !== undefined) {
+      if (res.ok && replaced !== undefined && linkKey !== undefined) {
         const reply = await res.json().catch(() => null) as { waiting?: unknown } | null
-        if (typeof reply?.waiting === 'number' && reply.waiting > 0) replaced.movedFrom = running.url
+        if (typeof reply?.waiting === 'number' && reply.waiting > 0) replaced.movedFrom = { url: running.url, linkKey }
       }
       return res.ok
     },
@@ -3090,7 +3097,7 @@ interface RunningServer {
   isKept: boolean
   isNew: boolean
   idleMs?: number | undefined
-  movedFrom?: string | undefined
+  movedFrom?: MovedFrom | undefined
 }
 
 type ServeFailure = { invalidPort?: string; portError?: { code: 'EADDRINUSE' | 'EACCES'; port: number }; storeCode?: string; storeHolder?: { pid: number; isBoard: boolean }; isJobLocked?: boolean; isChildCheckTimeout?: boolean; isChildCheckDenied?: boolean; isChildCheckPrivate?: boolean }
@@ -3462,31 +3469,36 @@ const isSshHere = (): boolean => Boolean(process.env.SSH_CONNECTION || process.e
 // SSH a window would open on the other computer, not in front of the person.
 const mayLaunchHere = (): boolean => !hasFlag('--no-open') && !isSshHere()
 
-const handOffPage = async (from: string, to: string): Promise<boolean> => {
+// Hands the old board's waiting tab the new board's link, and says whether the tab loaded it. Until then no window opens.
+const handOffPage = async (from: MovedFrom, to: string): Promise<boolean> => {
+  // A redirect is an answer like any other refusal, never followed.
   const post = (address: string, route: string, body: object, ms: number): Promise<Response> => fetch(`http://127.0.0.1:${new URL(address).port}${route}`, {
     method: 'POST',
+    redirect: 'manual',
     headers: { 'x-board-token': tokenOf(address), 'content-type': 'application/json' },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(ms),
   })
-  try {
-    const minted = await post(to, '/api/open', { handoff: true }, 1500)
-    if (!minted.ok) return false
-    const { url } = await minted.json() as { url?: unknown }
-    if (typeof url !== 'string' || !MOVED_LINK.test(url)) return false
-    // The old board refused the link (no tab waiting, too late): open a window now. If its answer was lost,
-    // the tab might still have the link, so wait for redemption or expiry before falling back.
-    const code = new URL(url).pathname.slice('/open/'.length)
-    const published = await post(from, '/api/moved-to', { url }, 1500).catch(() => null)
-    await published?.arrayBuffer().catch(() => undefined)
-    if (published !== null && !published.ok) {
-      // The new board holds the link as a launch under way: let it go, so the window opened next is not refused as a second one.
-      await post(to, '/api/open', { dropHandoff: code }, 1500).then(answer => answer.arrayBuffer()).catch(() => undefined)
-      return false
-    }
-    const waited = await post(to, '/api/open', { waitHandoff: code }, 7000)
-    return waited.ok && ((await waited.json()) as { isRedeemed?: unknown }).isRedeemed === true
-  } catch { return false }
+  // The new board holds a link as a launch under way: let it go, so the window opened next is not refused as a second one.
+  const drop = (code: string): Promise<unknown> => post(to, '/api/open', { dropHandoff: code }, 1500).then(answer => answer.arrayBuffer()).catch(() => undefined)
+  const url = await post(to, '/api/open', { handoff: true }, 1500).then(async answer => ((await answer.json()) as { url?: unknown }).url).catch(() => undefined)
+  // No link, or the answer with it was lost: whatever link the new board made goes, so a window opens now.
+  if (typeof url !== 'string' || !MOVED_LINK.test(url)) {
+    await drop('')
+    return false
+  }
+  const code = new URL(url).pathname.slice('/open/'.length)
+  const published = await post(from.url, '/api/moved-to', { sealed: sealLink(from.linkKey, url) }, 1500).catch(() => null)
+  await published?.arrayBuffer().catch(() => undefined)
+  // The old board refused the link (no tab waiting, too late): open a window now. If its answer was lost,
+  // the tab might still have the link, so wait for redemption or expiry before falling back.
+  if (published !== null && !published.ok) {
+    await drop(code)
+    return false
+  }
+  const isLoaded = (ms: number): Promise<boolean> => post(to, '/api/open', { waitHandoff: code }, ms).then(async answer => ((await answer.json()) as { isRedeemed?: unknown }).isRedeemed === true)
+  // Asked once more when the answer is lost: the tab may have loaded the link, and a window would be a second one.
+  return isLoaded(7000).catch(() => isLoaded(1500)).catch(() => false)
 }
 
 const openBoard = async (mayLaunch: boolean): Promise<OpenResult> => {

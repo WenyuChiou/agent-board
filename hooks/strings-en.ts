@@ -950,6 +950,7 @@ export const EN: Strings = {
   serveClose: 'Close the board',
   serveClosed: 'The board is closed; you can close this tab. To open it again, run agent-board in a terminal or /agent-board in an agent\'s chat.',
   serveMoved: 'The board moved to a newer tab, so this tab stopped updating; you can close it. To open the board again, run /agent-board in an agent\'s chat or agent-board in a terminal.',
+  serveMovedUnsent: 'The words below may not have been sent. Copy them before you close this tab.',
   serveCloseBusy: 'A message is still on its way to an agent; close the board once it replies.',
   serveNotStarted: 'its server did not start.',
   serveInvalidPort: (port: string): string => port === ''

@@ -989,6 +989,7 @@ export const ZH_TW = {
   serveClose: '關閉看板',
   serveClosed: '看板已關閉，這個分頁可以關了。要再開，可在終端機執行 agent-board 或在 agent 對話中輸入 /agent-board。',
   serveMoved: '看板已移到較新的分頁，這個分頁不再更新，可以關了。要再開看板，可在 agent 對話中輸入 /agent-board 或在終端機執行 agent-board。',
+  serveMovedUnsent: '下面的文字可能還沒送出，關掉這個分頁前請先複製。',
   serveCloseBusy: '還有一句正在傳給 agent，等它回完再關閉看板。',
   serveNotStarted: '伺服器沒有啟動。',
   serveInvalidPort: (port: string): string => port === ''
