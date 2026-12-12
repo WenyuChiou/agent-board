@@ -2145,13 +2145,13 @@ const PAGE_SCRIPT = String.raw`
   // The words of each message this page sent, by its id, for as long as the page is open: the store lets go of a finished
   // message's words, and a row other than the one it was sent from (a Done row, #2431) has no sentLast of its own.
   var sentText = {};
-  // Each send of this page, in order, and whether its agent took the words (#2146), which only a read of the board says: of
-  // a message by its id, and of a reply the board ran itself by its press. The answers to the sends come late, twice or
-  // never, so they do not say it, and until a read does, the words may be only here.
+  // Each send of this page, in order, and whether its agent has the words for certain (#2146), which only a read of the board
+  // says: a message by its id, once its agent answered it, and a reply the board ran itself by its press, once the run ended
+  // well. The answers to the sends come late, twice or never, so they do not say it.
   var ownSends = [];
   function readSends(data) {
     var said = {};
-    (data.messaging && data.messaging.messages || []).forEach(function (one) { said[one.id] = one.isTaken === true; });
+    (data.messaging && data.messaging.messages || []).forEach(function (one) { said[one.id] = one.status === 'acknowledged'; });
     (data.replies || []).forEach(function (one) { said[one.press] = one.ok; });
     ownSends.forEach(function (one) { if (one.id in said) one.isTaken = said[one.id]; });
   }

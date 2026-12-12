@@ -27,7 +27,7 @@ try {
     import('../hooks/view.ts'), import('../hooks/parse.ts'), import('../hooks/strings.ts'), import('../hooks/serve.ts'),
   ])
 } finally { loader.deregister() }
-const { DELIVERY_EVENTS, SAMPLE_NOW, applyEvent, sampleOf, stateOf } = delivery
+const { SAMPLE_NOW, sampleOf } = delivery
 const { SURFACE_IDS } = messaging
 const { createMessaging } = boardMessaging
 const { parseMessageStore, shownMessages, queuedMessagingOf } = store
@@ -188,42 +188,6 @@ test('a Claude card offers Send again when its turn ended uncertain, keeps rejec
   const unconfirmed = claudeReceiptOf('disconnected')
   assert.equal('isFailed' in unconfirmed, false)
   assert.deepEqual(pageButtons(unconfirmed, 'claude', true), ['serveCopyMessage', 'messageDismiss'])
-})
-
-test('a message counts as taken only once its agent answered it or a hook gave it to the agent, whatever the board writes later (#2146)', () => {
-  // From a message just queued for a live receiver, a hook or OpenCode's plugin, each event the board can meet, again and
-  // again, until nothing new comes of it. `isGiven` follows the events alone: an answer, or the accept of a claim a hook made.
-  const events = [...DELIVERY_EVENTS, 'acceptAwaitsAck']
-  const seen = new Set(), takenIn = new Set()
-  const queue = ['queued', 'queuedForHook', 'queuedForWake'].map(name => ({ path: [name], ...sampleOf(name), isGiven: false, isHooks: false }))
-  for (let one = queue.shift(); one !== undefined; one = queue.shift()) {
-    const { message, path, isGiven, isHooks } = one
-    const isMailbox = message.target.startsWith('mailbox_')
-    const key = JSON.stringify([path[0], stateOf(message), message.error, message.hasAccepted, message.awaitsAck, isMailbox, message.ref === undefined, message.attempted === undefined, isGiven, isHooks])
-    if (seen.has(key)) continue
-    seen.add(key)
-    const isTaken = receiptView.isTaken?.(message)
-    assert.ok(isTaken === false || isTaken === true && isGiven, `taken without being given: ${path.join(', then ')}`)
-    if (isTaken) takenIn.add(stateOf(message))
-    for (const event of events) {
-      // Only a live receiver reports how its delivery went.
-      if (isMailbox && ['reject', 'fail', 'timeout', 'unsure'].includes(event)) continue
-      // Whoever takes a message accepts it in one way.
-      if (event === 'acceptAwaitsAck' && message.status === 'accepted') continue
-      let state, sent
-      try { ({ state, sent } = applyEvent(one.state, message, one.binding, event === 'acceptAwaitsAck' ? 'accept' : event)) } catch { continue }
-      const after = state.messages.map(next => event === 'acceptAwaitsAck' ? { ...next, awaitsAck: true } : next)[0]
-      if (after === undefined) continue
-      queue.push({
-        path: [...path, event], message: after, state: { ...state, messages: [after] }, binding: one.binding,
-        isHooks: sent.length === 0 ? isHooks : event !== 'pull' && path[0] === 'queuedForHook',
-        isGiven: isGiven || after.status === 'acknowledged' || event === 'accept' && isHooks,
-      })
-    }
-  }
-  for (const state of ['accepted', 'acceptedLost', 'acceptedAwaitsAck', 'wakeAccepted', 'wakeExpired', 'turnEnded']) assert.ok([...seen].some(key => JSON.parse(key)[1] === state), `${state} was walked`)
-  // What a hook gave stays given, once its session has gone, half an hour later, and when the person dismisses it.
-  assert.deepEqual([...takenIn].sort(), ['acknowledged', 'dismissed', 'expired', 'handed', 'handedLost'])
 })
 
 test('a message held for a running app turn reads accepted in the terminal board, the pane and --json', () => {

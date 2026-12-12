@@ -20,7 +20,6 @@ import type { Strings } from '../hooks/i18n'
 import { agentLabel } from '../hooks/strings'
 import type { ReceiverRoutes } from '../hooks/messaging'
 import { SURFACE_IDS, address, agentOf, isRecordedRoute } from '../hooks/messaging'
-import { isTaken } from '../hooks/receipt-view'
 import type { SendDecision } from '../hooks/messaging'
 import { RECEIVER_ROUTES } from '../hooks/receiver-routes'
 import { cardSendKey, cutNotes, doneSettle, handledOnly, isSame, itemOf, lanAddress, listModel, localHosts, MOVED_LINK, pageListModel, pagePolicy, replyText, requestProblem, routeText, sendKey, sendPlan, serveAction, serveModel, servePage, sessionState, shelfOf, worktreeRepoName } from '../hooks/serve'
@@ -883,10 +882,10 @@ export const startServer = (o: ServeOptions): void => {
     json(res, status, body)
   }
 
-  // The last answer a tab gets says which messages were taken, so the tab knows the words it may be the only one to have
+  // The last answer a tab gets says how each message stands, so the tab knows the words it may be the only one to have
   // (#2146). The phone's page and the terminal board name no page: they keep no words, and hear only that the board moved.
   const movedAnswer = (id: string, more: object): object => {
-    const messages = id === '' ? [] : messaging.shown().map(one => ({ id: one.id, isTaken: isTaken(one) }))
+    const messages = id === '' ? [] : messaging.shown().map(one => ({ id: one.id, status: one.status }))
     return { moved: true, ...more, ...(messages.length === 0 ? {} : { messaging: { messages } }) }
   }
 
@@ -921,7 +920,7 @@ export const startServer = (o: ServeOptions): void => {
       return
     }
     isStopping = true
-    isMoved = moved && movedWaiting.size > 0
+    isMoved = moved
     // The Codex desktop app receiver lets go of its board connections; a turn it already started runs on in Codex.
     codexAppReceiver?.kill()
     // A closed Codex terminal window's receiver says goodbye before the store closes (#2037): a queued answer of a connection
@@ -1131,18 +1130,20 @@ export const startServer = (o: ServeOptions): void => {
         return json(res, 409, { error: error instanceof Error ? error.message : 'MESSAGE_FAILED' })
       }
     }
+    // Read before the board is asked whether it moved: a request that came before the move and arrived whole after it is answered
+    // like any later one (#2146).
+    const body = req.method === 'POST' ? await readBody(req) : null
     if (isMoved) {
       if (!isLan && req.method === 'GET' && url.pathname === '/api/board') {
         return replyMoved(res, pageIdOf(req.headers))
       }
       if (req.method === 'POST') {
-        const body = await readBody(req)
         if (body === null) return json(res, 400, {})
         if (url.pathname === '/api/moved-to') {
           const next = openSealedLink(o.linkKey, body.sealed)
-          if (!MOVED_LINK.test(next) || typeof body.endsAt !== 'number') return json(res, 400, {})
+          if (!MOVED_LINK.test(next) || typeof body.endsAt !== 'number') return sendMoved(res, {}, 400)
           const grace = movedDeadline - performance.now()
-          if (!isMoved || hasMovedTarget || movedWaiting.size === 0 || grace <= 0) return json(res, 409, {})
+          if (!isMoved || hasMovedTarget || movedWaiting.size === 0 || grace <= 0) return sendMoved(res, {}, 409)
           // Both boards read the same clock. A link that came too late is refused, and the tab gets the moved notice now.
           const left = body.endsAt - Date.now() - MOVED_LOAD_MS
           hasMovedTarget = true
@@ -1160,7 +1161,11 @@ export const startServer = (o: ServeOptions): void => {
           return sendMoved(res, {})
         }
         if (url.pathname === '/api/close') {
-          if (body.moved === true) return sendMoved(res, { waiting: movedWaiting.size })
+          if (body.moved === true) {
+            // Only ever turned on: a launcher with no link must not cancel another one's.
+            if (body.handoff === true) isHandoffComing = true
+            return sendMoved(res, { waiting: movedWaiting.size })
+          }
           res.once('finish', () => setImmediate(() => stop(false)))
           return json(res, 200, {})
         }
@@ -1172,7 +1177,7 @@ export const startServer = (o: ServeOptions): void => {
           }
         }
       }
-      return json(res, 410, { moved: true })
+      return sendMoved(res, { moved: true }, 410)
     }
     if (!isLan && isPage) loadedAt = Date.now()
     let isReplaced = false
@@ -1275,7 +1280,7 @@ export const startServer = (o: ServeOptions): void => {
             if (!isLan) refreshApprovalFiles(now)
             const refusal = !isLan ? formatRefusal(rawRefusal, lastPassedAskAt, o.s) : undefined
             const approvalsShown = approvalsPayload([...approvals.values()].map(one => one.item), view, isLan, !isLan && secretOf(req.headers, now) !== '', o.s, { isLockdown: isApprovalOff, isOff: !isLan && isUserOff, refusal })
-            const payload = { model: projectModel(serveModel(view, o.pending(false), o.s, sending, isLan, isLan ? handledOnly(state) : state, o.allowResume, group, o.routes)), replies: [...replies.values()], messaging: isLan ? undefined : { ...state, messages: state.messages.map(one => isTaken(one) ? { ...one, isTaken: true } : one) }, barStyle: o.barStyle?.() ?? 'ink', lang: o.language?.() ?? 'auto', now, ...(approvalsShown === undefined ? {} : { approvals: approvalsShown }), ...(!isLan && front !== null && now < front.until ? { front: front.mark } : {}) }
+            const payload = { model: projectModel(serveModel(view, o.pending(false), o.s, sending, isLan, isLan ? handledOnly(state) : state, o.allowResume, group, o.routes)), replies: [...replies.values()], messaging: isLan ? undefined : state, barStyle: o.barStyle?.() ?? 'ink', lang: o.language?.() ?? 'auto', now, ...(approvalsShown === undefined ? {} : { approvals: approvalsShown }), ...(!isLan && front !== null && now < front.until ? { front: front.mark } : {}) }
             // The page already compares its clock at minute precision. Keep that refresh boundary
             // without treating each millisecond as changed content; replies and receipts stay exact.
             const fingerprint = JSON.stringify(payload, (key, value) => key === 'now' ? Math.floor(value / 60000) : value)
@@ -1362,7 +1367,6 @@ export const startServer = (o: ServeOptions): void => {
       }
       return json(res, 404, {})
     }
-    const body = await readBody(req)
     if (body === null) return json(res, 400, {})
     if (url.pathname === '/api/open-link') {
       if (isLan || !isClientToken || req.headers.origin !== undefined) return json(res, 403, {})
@@ -1388,9 +1392,7 @@ export const startServer = (o: ServeOptions): void => {
         dropPageSecrets(gone)
       }
       loadedAt = 0
-      // A move that began while this was still arriving waits for the tab no longer, and gives it no link (#2146).
-      movedWaiting.delete(gone)
-      return isMoved ? sendMoved(res, {}) : json(res, 200, {})
+      return json(res, 200, {})
     }
     if (url.pathname === '/api/open' || url.pathname === '/api/approvals/ask' || url.pathname === '/api/approvals/pair' || url.pathname === '/api/approvals/switch' || url.pathname === '/api/approvals/drawn' || url.pathname === '/api/approvals/press') {
       // Never from the page on the network.
@@ -1817,23 +1819,19 @@ export const startServer = (o: ServeOptions): void => {
     if (url.pathname === '/api/close') {
       // Closing would cut a reply off halfway: on Windows the agent goes with the server.
       if (isBusySending()) return json(res, 409, { note: o.s.serveCloseBusy })
-      const moved = body.moved === true
-      // Only ever turned on: a close whose body was still arriving when another launcher announced a link must not cancel it.
-      if (moved && body.handoff === true) isHandoffComing = true
-      if (moved && !isMoved) {
-        const now = Date.now()
-        movedDeadline = performance.now() + (o.movedGraceMs ?? MOVED_GRACE_MS)
-        touchWaiting(now)
-        for (const [id, one] of pages) if (now - one.at < PAGE_STALE_MS) movedWaiting.add(id)
+      // A board that is already closing for good has no tab to hand over.
+      if (body.moved !== true || isStopping) {
+        json(res, 200, {})
+        setImmediate(() => stop())
+        return
       }
-      // A second moving close changes nothing: the board ends once the answers of the first have gone out.
-      if (moved && (isMoved || movedWaiting.size > 0)) {
-        sendMoved(res, { waiting: movedWaiting.size })
-        return stop(true)
-      }
-      json(res, 200, moved ? { waiting: 0 } : {})
-      setImmediate(() => stop())
-      return
+      const now = Date.now()
+      movedDeadline = performance.now() + (o.movedGraceMs ?? MOVED_GRACE_MS)
+      isHandoffComing = body.handoff === true
+      touchWaiting(now)
+      for (const [id, one] of pages) if (now - one.at < PAGE_STALE_MS) movedWaiting.add(id)
+      sendMoved(res, { waiting: movedWaiting.size })
+      return stop(true)
     }
     if (url.pathname === '/api/moved-to') return json(res, 409, {})
     return json(res, 404, {})
