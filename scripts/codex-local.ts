@@ -2443,11 +2443,12 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
   const manifestText = (approval: { approved?: boolean }): string => `${JSON.stringify({ files: Object.fromEntries([...Object.entries(files).flatMap(([file, text]) => !keptFiles.has(file) ? [[file, hash(text)]] : manifest.files[file] === undefined ? [] : [[file, manifest.files[file]]]), ...keptBoards.flatMap(file => manifest.files[file] === undefined ? [] : [[file, manifest.files[file]]])]), groups, foreignGroups, progress, ...(config === '' ? {} : { config }), ...(hostDir === undefined ? {} : { hostDir }), ...(createdConfig ? { createdConfig: true } : {}), ...(createdDirs.size ? { createdDirs: [...createdDirs].sort() } : {}), ...(setupVersion === undefined ? {} : { version: setupVersion }), ...approval, ...(agent === 'codex' && loaded.codexTrust !== undefined ? { codexTrust: loaded.codexTrust } : {}) }, null, 2)}\n`
   // Whether the host trusts the board's hooks now, as an update reads it (#1314): Hermes from its trust file, Codex from
   // Codex itself after the person's yes, or before it from the record an earlier yes left (#2212). Else 'unknown', never trusted.
-  const hermesTrust = (): boolean | 'unknown' => {
+  // `hooks`: the commands asked about, the recorded ones unless said otherwise.
+  const hermesTrust = (hooks: Json = object(manifest.groups.hooks ?? {})): boolean | 'unknown' => {
     const approvals = readAllowlist(initial(allowlistFile), isUnreadable(allowlistFile))
     // An entry the person removed is not asked about, as for Codex; with every entry removed there is nothing left to approve.
-    const recordedHooks = Object.entries(object(manifest.groups.hooks ?? {})), wanted = recordedHooks.filter(([event]) => !removedByPerson.has(event))
-    return approvals === null ? 'unknown' : recordedHooks.length > 0 && wanted.every(([event, command]) => approvals.list.some(entry => entry.event === event && entry.command === command))
+    const asked = Object.entries(hooks), wanted = asked.filter(([event]) => !removedByPerson.has(event))
+    return approvals === null ? 'unknown' : asked.length > 0 && wanted.every(([event, command]) => approvals.list.some(entry => entry.event === event && entry.command === command))
   }
   // Codex's trust as the files show it, before any program starts (#2212): the hashes Codex reported to the last yes that asked
   // it, recorded with the Codex it asked, the bytes of hooks.json and what that program is (codexIdentity). All still as
@@ -2559,9 +2560,10 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     loaded: changes.filter(change => change.action !== 'remove' && Object.hasOwn(files, change.file) && !isTextFile(change.file) && !change.file.endsWith('.new')).map(change => change.file),
   }
   // A plain setup's preview (#1799, #2212): the trust holds after the apply when isTrustKept says so, as for an update.
-  // Hermes's is read for a preview only (#2215); an apply asks the board it wrote.
+  // Hermes's is read for a preview only (#2215), for the commands this plan writes: a setup that stopped between config.yaml
+  // and its record leaves the record with older ones. An apply asks the installed board.
   const isHermesTrustKept = (): boolean => {
-    try { return hermesTrust() === true && !changes.some(change => change.file === nativeConfig) } catch { return false }
+    try { return hermesTrust(object(groups.hooks ?? {})) === true && !changes.some(change => change.file === nativeConfig) } catch { return false }
   }
   const isPreviewed = !remove && !isUpdate && mode === '--codex-setup' && (agent === 'codex' || agent === 'hermes' && !args.includes('--apply'))
   const previewTrust = !isPreviewed ? undefined : (agent === 'codex' ? isTrustKept() : isHermesTrustKept()) ? 'kept' : 'unknown'

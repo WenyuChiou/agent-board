@@ -716,6 +716,24 @@ test('an upgrade from 0.25.1 for Hermes starts no recorded Node in its preview o
   assert.ok(existsSync(marker), 'the installed 0.25.1 board starts the recorded Node when it is asked')
 })
 
+// A setup stopped after config.yaml and before its record: the record names the old commands, which Hermes approved, and the
+// file holds the new ones, which it did not.
+test('a Hermes setup stopped before its record was written keeps the trust step when it runs again (#2215)', async () => {
+  const f = fixture(['.hermes'])
+  const setupArgs = progress => [join(repoRoot, 'scripts', 'setup-agent.mjs'), ...isolatedArgs(f), '--agent', 'hermes', '--lang', 'en', '--progress-file', progress]
+  const run = async (args, label, options = {}) => checked(await runWith(f, process.execPath, args, { timeoutMs: 120000, ...options }), label)
+  const first = join(f.home, 'first', 'progress.md'), second = join(f.home, 'second', 'progress.md')
+  await run([...setupArgs(first), '--apply', '--json'], 'setup with the first progress file')
+  await run([f.script, ...isolatedArgs(f), '--agent', 'hermes', '--progress-file', first, '--hermes-trust', '--apply', '--json'], 'the board approves its Hermes hooks')
+  assert.doesNotMatch(await run(setupArgs(first), 'the preview after the approval'), /--hermes-trust/, 'approved hooks need no trust step')
+  const record = join(dirname(f.script), 'install-hermes.json')
+  const old = readFileSync(record)
+  await run([...setupArgs(second), '--apply', '--json'], 'setup with the second progress file')
+  assert.notDeepEqual(readFileSync(record), old, 'the second setup wrote its record')
+  writeFileSync(record, old)
+  assert.match(await run(setupArgs(second), 'the preview after the stop'), /--hermes-trust/, 'the new commands are not approved, so the trust step shows')
+})
+
 test('doctor checks a recorded Node in another folder from its file and never starts that Node (#2215)', async () => {
   const f = fixture(['.codex'])
   const firstNode = copyNode(f, 'first-node')

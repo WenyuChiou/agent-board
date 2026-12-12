@@ -948,8 +948,9 @@ const makeMachO64 = ({ filetype = 2, symstr = '\0', dylib = '', segmentEnd = 0 }
   if (segmentEnd) {
     buf.writeUInt32LE(0x19, cmdOff)
     buf.writeUInt32LE(72, cmdOff + 4)
-    buf.writeBigUInt64LE(0x800n, cmdOff + 40)
-    buf.writeBigUInt64LE(BigInt(segmentEnd - 0x800), cmdOff + 48)
+    buf.writeBigUInt64LE(0x100000000n, cmdOff + 24)
+    buf.writeBigUInt64LE(BigInt(segmentEnd), cmdOff + 32)
+    buf.writeBigUInt64LE(BigInt(segmentEnd), cmdOff + 48)
     cmdOff += 72
     ncmds += 1
   }
@@ -994,12 +995,23 @@ test('isNodeExecutable rejects a Node file cut short, whichever part is missing 
 
     const elf = Buffer.concat([makeElf64({ type: 3, stripped: true, dynstr: '\0node_module_register\0_ZN4node5StartEiPPc\0' }), Buffer.alloc(4096)])
     elf.writeBigUInt64LE(0x2000n, 64 + 32)
+    elf.writeBigUInt64LE(0x2000n, 64 + 40)
     assert.equal(check('whole-elf', elf, 'linux'), true, 'the whole ELF file is accepted')
     assert.equal(check('cut-elf', elf.subarray(0, elf.length - 1), 'linux'), false, 'an ELF file cut inside a loaded segment is rejected')
+    // A third segment that is memory only: no file bytes, at an offset past the end.
+    elf.writeUInt16LE(3, 56)
+    elf.writeUInt32LE(1, 64 + 112)
+    elf.writeBigUInt64LE(0x10000n, 64 + 112 + 8)
+    elf.writeBigUInt64LE(0x410000n, 64 + 112 + 16)
+    elf.writeBigUInt64LE(0x1000n, 64 + 112 + 40)
+    assert.equal(check('memory-elf', elf, 'linux'), true, 'an ELF segment with no file bytes is not a missing part')
 
     const macho = Buffer.concat([makeMachO64({ symstr: '\0_node_module_register\0__ZN4node5StartEiPPc\0', segmentEnd: 8192 }), Buffer.alloc(4096)])
     assert.equal(check('whole-macho', macho, 'darwin'), true, 'the whole Mach-O file is accepted')
     assert.equal(check('cut-macho', macho.subarray(0, macho.length - 1), 'darwin'), false, 'a Mach-O file cut inside a segment is rejected')
+    const fat = makeFatMachO([macho, macho])
+    assert.equal(check('whole-fat', fat, 'darwin'), true, 'the whole universal file is accepted')
+    assert.equal(check('cut-fat', fat.subarray(0, fat.length - 1), 'darwin'), false, 'a universal file cut in its second Node slice is rejected')
 
     // This computer's own Node, cut in half: a Linux build may end in symbols that no start needs.
     const size = statSync(process.execPath).size

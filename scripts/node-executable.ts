@@ -73,9 +73,10 @@ const isNodePe = (fd: number, fileSize: number): boolean => {
     const va = peHdr.readUInt32LE(o + 12)
     const rawSize = peHdr.readUInt32LE(o + 16)
     const rawPtr = peHdr.readUInt32LE(o + 20)
+    if (rawSize === 0 || rawPtr === 0) continue
     // A file cut short does not start, whichever section is missing.
-    if (rawSize > 0 && rawPtr + rawSize > fileSize) return false
-    if (rawSize > 0 && rawPtr > 0) sections.push({ name, va, vsize, rawPtr, rawSize })
+    if (rawPtr + rawSize > fileSize) return false
+    sections.push({ name, va, vsize, rawPtr, rawSize })
   }
   const rvaToOff = (rva: number): number => {
     for (const s of sections) {
@@ -195,8 +196,8 @@ const isNodeElf = (fd: number, fileSize: number): boolean => {
       else if (pType === 2 && dynOff < 0) { dynOff = Number(pOffset); dynSz = Number(pFilesz) }
     }
   }
-  // A file cut short does not start, whichever part the loader maps is missing.
-  if (loads.some(load => load.off + load.filesz > BigInt(fileSize))) return false
+  // A file cut short does not start, whichever part the loader maps is missing. A part with no file bytes is memory only.
+  if (loads.some(load => load.filesz > 0n && load.off + load.filesz > BigInt(fileSize))) return false
   const minSh = is64 ? 64 : 40
   if (shoff > 0 && shnum > 0 && shnum <= 4096 && shentsize >= minSh && shentsize <= 128 && shnum * shentsize <= 1024 * 1024) {
     const shbuf = readAt(fd, fileSize, shoff, shnum * shentsize)
@@ -304,13 +305,15 @@ const isNodeMachO = (fd: number, fileSize: number): boolean => {
     const entrySize = fatMagic === 0xcafebabf ? 32 : 20
     const table = readAt(fd, fileSize, 8, nfat * entrySize)
     if (table === null) return false
-    for (let i = 0; i < nfat; i += 1) {
+    const slices = Array.from({ length: nfat }, (_, i) => {
       const o = i * entrySize
-      const offset = fatMagic === 0xcafebabf ? Number(table.readBigUInt64BE(o + 8)) : table.readUInt32BE(o + 8)
-      const size = fatMagic === 0xcafebabf ? Number(table.readBigUInt64BE(o + 16)) : table.readUInt32BE(o + 12)
-      if (offset > 0 && size >= 28 && offset + size <= fileSize && isMachOSlice(fd, fileSize, offset, size)) return true
-    }
-    return false
+      return fatMagic === 0xcafebabf
+        ? { offset: Number(table.readBigUInt64BE(o + 8)), size: Number(table.readBigUInt64BE(o + 16)) }
+        : { offset: table.readUInt32BE(o + 8), size: table.readUInt32BE(o + 12) }
+    })
+    // A file cut short is refused whole, so every slice is checked before one is read.
+    if (slices.some(({ offset, size }) => offset + size > fileSize)) return false
+    return slices.some(({ offset, size }) => offset > 0 && size >= 28 && isMachOSlice(fd, fileSize, offset, size))
   }
   return isMachOSlice(fd, fileSize, 0, fileSize)
 }
