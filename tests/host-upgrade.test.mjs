@@ -1460,6 +1460,31 @@ test('a no-question update puts the kept-file lines in the details file and name
   assert.ok(readFileSync(skill, 'utf8').includes('My own note.'), 'the edited file is kept')
 })
 
+// #2455: an update that asked nothing leaves a details file that says what was done, in the past tense, with no question
+// text and no raw hook command.
+test('the details file of an update that asked nothing is in the past tense, in each language (#2455)', async () => {
+  const wants = {
+    en: { done: 'was updated. What was done:', ask: 'Before it updates', kept: 'the new version was written to' },
+    'zh-TW': { done: '已更新。做了這些事：', ask: '需要你同意', kept: '新版已寫在' },
+    'zh-CN': { done: '已更新。做了这些事：', ask: '需要你同意', kept: '新版已写在' },
+  }
+  for (const [lang, want] of Object.entries(wants)) {
+    const f = fixture(['.cursor', '.config/opencode'])
+    await apply(f, ['cursor', 'opencode'])
+    olderScript(f)
+    const skill = sharedSkill(f)
+    writeFileSync(skill, `${readFileSync(skill, 'utf8')}\nMy own note.\n`)
+    const result = await run(f, [join(nextBuild(), 'scripts', 'setup-agent.mjs'), ...isolatedArgs(f), '--lang', lang, '--update'], { input: '', timeoutMs: 180000, env: { AGENT_BOARD_SETUP_TTY: '1' } })
+    checked(result, `setup --update in ${lang}`)
+    const details = readFileSync(detailsFile(f), 'utf8')
+    assert.ok(details.startsWith('Agent Board '), details)
+    assert.ok(details.includes(want.done), `${lang}: says what was done\n${details}`)
+    assert.ok(details.includes(want.kept) && details.includes('SKILL.md.new'), `${lang}: names where the new text went\n${details}`)
+    assert.equal(details.includes(want.ask), false, `${lang}: no question text\n${details}`)
+    assert.equal(details.includes('Buffer.from('), false, `${lang}: no raw command\n${details}`)
+  }
+})
+
 // #2317: the update asks nothing (#2242) and still says which AIs' files it wrote, on one line after the version line.
 test("an update names the AIs whose files it changed on one line, in each language (#2317)", async () => {
   const lines = {
