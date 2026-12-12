@@ -2082,24 +2082,32 @@ test('a hidden tab that asks after the link has ended gets the moved notice, not
 })
 
 test('the new board knows that a tab loaded its link for as long as the launcher may ask (#2146)', { timeout: 30_000 }, async t => {
-  const board = await startDirectBoard({ openRedeemMs: 5_000 })
+  // The launcher's last wait ends within 2 s of the link; 250 ms later it asks once more, for up to 1.5 s.
+  const linkMs = 5_000
+  const lastAskMs = linkMs + 2_000 + 250 + 1_500
+  const board = await startDirectBoard({ openRedeemMs: linkMs })
   t.after(() => board.close())
+  // From before the link is made, a timer the board sets runs only when this test says its time has come, and one it clears
+  // never does. The test's own calls set some too: those run as usual.
+  const [realSet, realClear] = [globalThis.setTimeout, globalThis.clearTimeout]
+  const held = new Map()
+  const clocks = [
+    t.mock.method(globalThis, 'setTimeout', (run, ms, ...rest) => {
+      if (!/\/(?:scripts|hooks)\/[^/]+\.ts/.test(String(new Error().stack))) return realSet(run, ms, ...rest)
+      const timer = realSet(() => {}, 2 ** 30).unref()
+      held.set(timer, { run, ms })
+      return timer
+    }),
+    t.mock.method(globalThis, 'clearTimeout', timer => { held.delete(timer); realClear(timer) }),
+  ]
   const handoff = await board.call('/api/open', { handoff: true })
+  assert.ok([...held.values()].some(one => one.ms === linkMs), 'the board set the time the link ends')
   const code = new URL(handoff.body.url).pathname.split('/').at(-1)
-  // Every timer the board sets while the tab loads the link runs only when this test says its time has come, however short
-  // it is. The test's own fetch sets some too, each with an argument, which the board's have not.
-  const realSetTimeout = globalThis.setTimeout
-  const held = []
-  const clock = t.mock.method(globalThis, 'setTimeout', (run, ms, ...rest) => {
-    if (rest.length > 0) return realSetTimeout(run, ms, ...rest)
-    held.push({ run, ms })
-    return realSetTimeout(() => {}, 2 ** 30).unref()
-  })
   assert.equal((await fetch(handoff.body.url)).status, 200, 'the tab loads the link')
-  clock.mock.restore()
-  assert.ok(held.length > 0, 'the board set the time it remembers the link for')
-  // The launcher's last ask ends 2 s after the link at the latest, and what it asks then may take 1.5 s.
-  for (const one of held) if (one.ms <= 8_500) one.run()
+  for (const clock of clocks) clock.mock.restore()
+  assert.ok(held.size > 0, 'the board set the time it remembers the link for')
+  // The tab can load the link the moment it is made, so each time left counts from there.
+  for (const one of held.values()) if (one.ms <= lastAskMs) one.run()
   assert.deepEqual((await board.call('/api/open', { waitHandoff: code })).body, { isRedeemed: true })
   assert.deepEqual((await board.call('/api/open', { dropHandoff: code })).body, { isRedeemed: true }, 'a loaded link is not dropped')
 })
@@ -2208,7 +2216,7 @@ const loadAsPage = async target => {
 }
 
 // A server in front of a board: every call passes through, except one that `stand` answers itself (true: it has).
-// `lose` names the calls whose answer is cut off after the board has handled them.
+// `lose` names the calls whose answer is cut off after the board has handled them; it is given that answer too.
 const inFrontOf = async (origin, { stand, lose = () => false } = {}) => {
   const front = createHttpServer(async (req, res) => {
     const chunks = []
@@ -2219,7 +2227,7 @@ const inFrontOf = async (origin, { stand, lose = () => false } = {}) => {
     const answer = await fetch(new URL(req.url, origin), { method: req.method, headers, body: chunks.length ? body : undefined }).catch(() => null)
     if (answer === null) { res.writeHead(502); res.end(); return }
     const bytes = Buffer.from(await answer.arrayBuffer())
-    if (lose(req, body)) { res.destroy(); return }
+    if (lose(req, body, bytes.toString())) { res.destroy(); return }
     res.writeHead(answer.status, { 'content-type': answer.headers.get('content-type') ?? 'application/json' })
     res.end(bytes)
   })
@@ -2386,20 +2394,30 @@ test('when the answer that the tab loaded the link is lost, the launcher asks ag
 
 test('when no answer says whether the tab loaded the link, the new board settles it: the tab is the window, or one opens (#2146)', { timeout: 120_000 }, async () => {
   for (const tabDoes of ['loads the link', 'never loads it', 'asks for it once the launcher has asked twice']) {
-    await withReplacedBoard({ openRedeemMs: 8_000 }, async ({ old, updated, launch }) => {
+    const isHidden = tabDoes.startsWith('asks')
+    await withReplacedBoard(isHidden ? KEPT_LINK : { openRedeemMs: 8_000 }, async ({ old, updated, launch }) => {
       let asks = 0
+      let endsAt = 0
+      let droppedAt = 0
+      let isHeard = false
       let loaded = Promise.resolve()
       const front = await inFrontOf(updated.origin, {
-        // Each ask is cut off: at once, or once the tab has loaded the link.
+        // Each ask is cut off: at once, or once the tab has loaded the link. The hidden tab's launcher hears the answer in
+        // the end, so its link can last far longer than the test runs.
         stand: (req, res, body) => {
-          if (req.url !== '/api/open' || !body.includes('waitHandoff')) return false
+          if (req.url !== '/api/open') return false
+          if (body.includes('dropHandoff')) droppedAt = Date.now()
+          if (!body.includes('waitHandoff') || isHeard) return false
           asks += 1
           void loaded.then(() => res.destroy())
           return true
         },
+        lose: (req, body, answer) => {
+          if (req.url === '/api/open' && body.includes('"handoff"')) endsAt = JSON.parse(answer).endsAt
+          return false
+        },
       })
       try {
-        const isHidden = tabDoes.startsWith('asks')
         const page = { 'x-board-page': 'open-before-update' }
         if (isHidden) await old.call('/api/board', undefined, page)
         const tab = isHidden ? null : await waitingTab(old)
@@ -2407,14 +2425,16 @@ test('when no answer says whether the tab loaded the link, the new board settles
         const launched = launch({ toUpdated: `http://127.0.0.1:${front.port}` })
         if (isHidden) {
           await waitUntil(() => asks >= 2, 'the launcher asks again when an answer is lost', 60_000)
-          // Long enough for a launcher that gave up after two asks to drop the link.
-          await delay(500)
           assert.equal(await loadLink((await old.call('/api/board', undefined, page)).body.next), 200, 'the link still works while the old board gives it')
+          isHeard = true
         }
         assertPageOpened(await launched)
         if (tabDoes === 'loads the link') assert.equal(await loaded, 200)
         if (tabDoes === 'never loads it') assert.equal((await fetch((await tab.answer).next)).status, 403, 'the link the tab never loaded is gone')
         assert.equal(updated.opened.length, tabDoes === 'never loads it' ? 1 : 0, `the tab ${tabDoes}`)
+        // The old board gives the link to a tab until 500 ms before it ends, so the launcher lets go of it no sooner.
+        if (isHidden) assert.equal(droppedAt, 0, 'the launcher heard that the tab loaded the link')
+        else assert.ok(endsAt > 0 && droppedAt > endsAt - 500, `the tab ${tabDoes}: the launcher let go ${endsAt - droppedAt} ms before the link ended`)
       } finally { await front.close() }
     })
   }
@@ -2478,6 +2498,15 @@ test('a tab a newer page took over stays open while it holds words not yet sent,
   } finally { await board.close() }
 })
 
+// The board as it answers the page: one question of a connected session, the messages its store holds, the last of them on
+// the card, and the time it says so.
+const askedBoard = (shown, messages, { at = Date.now(), answers = ['North', 'South'], hasCard = true, turn = 1 } = {}) => ({
+  ...shown,
+  now: at,
+  messaging: { ...shown.messaging, messages },
+  model: { ...shown.model, asks: !hasCard ? [] : [{ ...shown.model.asks[0], send: 'connected', line: 'now', ...(answers.length === 0 ? {} : { answers }), delivery: { id: 'synthetic-connection', turn, agent: 'codex' }, ...(messages.length === 0 ? {} : { receipt: messages.at(-1) }) }] },
+})
+
 test('a tab whose send is under way, was refused or failed later keeps its words, and one whose send the board took reloads (#2146)', { timeout: 60_000 }, async () => {
   const board = await startDirectBoard()
   try {
@@ -2486,17 +2515,18 @@ test('a tab whose send is under way, was refused or failed later keeps its words
     const ask = shown.model.asks[0]
     assert.equal(ask.text, 'Check the routes?')
     // The question of a connected session, with two answers to pick from: a picked answer is in no reply box.
-    const model = receipt => ({ ...shown, model: { ...shown.model, asks: [{ ...ask, send: 'connected', line: 'now', answers: ['North', 'South'], delivery: { id: 'synthetic-connection', turn: 1, agent: 'codex' }, ...(receipt === undefined ? {} : { receipt }) }] } })
+    const model = receipt => askedBoard(shown, receipt === undefined ? [] : [receipt])
     const stored = id => ({ id, status: 'queued', to: 'codex:abcdef01', shown: { line: 'Waiting', tone: 'wait' } })
+    const answered = receipt => Response.json({ ok: true, receipt, now: Date.now() })
     for (const [what, answerSend, later, isKept, moved = { moved: true, next: syntheticHandoff }] of [
       ['under way', () => new Promise(() => {}), undefined, true],
       ['refused by the moving board', () => Response.json({ moved: true }, { status: 410 }), undefined, true],
-      ['taken, and then failed', id => Response.json({ ok: true, receipt: stored(id) }), id => ({ ...stored(id), status: 'rejected', isFailed: true, shown: { line: 'Not delivered', tone: 'alert' } }), true],
-      ['taken', id => Response.json({ ok: true, receipt: stored(id) }), undefined, false],
+      ['taken, and then failed', id => answered(stored(id)), id => ({ ...stored(id), status: 'rejected', isFailed: true, shown: { line: 'Not delivered', tone: 'alert' } }), true],
+      ['taken', id => answered(stored(id)), undefined, false],
       // A send asked again: the board had stored the first one, and its receiver has gone since.
-      ['stored already, and rejected', id => Response.json({ ok: true, receipt: { ...stored(id), status: 'rejected', isFailed: true } }), undefined, true],
-      ['stored already, and rejected, in a tab a newer page took over', id => Response.json({ ok: true, receipt: { ...stored(id), status: 'rejected', isFailed: true } }), undefined, true, { moved: true, superseded: true }],
-      ['stored already, and ended with its turn', id => Response.json({ ok: true, receipt: { ...stored(id), status: 'uncertain', error: 'TURN_ABORTED', isFailed: true } }), undefined, true],
+      ['stored already, and rejected', id => answered({ ...stored(id), status: 'rejected', isFailed: true }), undefined, true],
+      ['stored already, and rejected, in a tab a newer page took over', id => answered({ ...stored(id), status: 'rejected', isFailed: true }), undefined, true, { moved: true, superseded: true }],
+      ['stored already, and ended with its turn', id => answered({ ...stored(id), status: 'uncertain', error: 'TURN_ABORTED', isFailed: true }), undefined, true],
     ]) {
       let answerBoard = model()
       let sentId = ''
@@ -2532,50 +2562,82 @@ test('a tab whose send is under way, was refused or failed later keeps its words
   } finally { await board.close() }
 })
 
+const buttonIn = (node, label) => {
+  for (const one of node.childNodes) {
+    const found = one.tag === 'button' && one.textContent === label ? one : buttonIn(one, label)
+    if (found !== undefined) return found
+  }
+  return undefined
+}
+
 test('a failed answer stays in the tab and a delivered one does not, whether the send\'s answer or the board says it last (#2146)', { timeout: 60_000 }, async () => {
   const board = await startDirectBoard()
   try {
     writeFileSync(board.progress, QUESTION)
     const shown = (await board.call('/api/board')).body
-    const model = receipt => ({ ...shown, model: { ...shown.model, asks: [{ ...shown.model.asks[0], send: 'connected', line: 'now', answers: ['North', 'South'], delivery: { id: 'synthetic-connection', turn: 1, agent: 'codex' }, ...(receipt === undefined ? {} : { receipt }) }] } })
     const queued = id => ({ id, status: 'queued', to: 'codex:abcdef01', shown: { line: 'Waiting', tone: 'wait' } })
     const rejected = id => ({ ...queued(id), status: 'rejected', isFailed: true, shown: { line: 'Not delivered', tone: 'alert' } })
+    const timedOut = id => ({ ...queued(id), status: 'uncertain', error: 'OWNER_TIMEOUT', isFailed: true, shown: { line: 'Not delivered', tone: 'alert' } })
     const read = id => ({ ...queued(id), status: 'acknowledged', shown: { line: 'Read', tone: 'done' } })
-    const moved = { moved: true, next: syntheticHandoff }
-    for (const isSentAgain of [false, true]) {
-      const what = isSentAgain ? 'sent again, and only the board says it was read' : 'the answer to the send comes after the board said it failed'
-      let answerBoard = model()
-      const sent = []
+    const typed = 'Take the second route', newer = 'And then the first one'
+    // Each time is when the board said so, whatever order the page hears it in. The last step's answer, if it has one,
+    // comes as the board moves.
+    for (const [what, steps, kept, isTyped = false] of [
+      ['the send is answered after the board said it failed', async ({ send, says, answer }) => { const id = await send('South'); await says([rejected(id)], 20); return () => answer(id, queued(id), 10) }, ['South']],
+      ['the send is answered as failed after the board said it was read', async ({ send, says, answer }) => { const id = await send('South'); await says([read(id)], 20); return () => answer(id, timedOut(id), 10) }, []],
+      ['it failed and was sent again, and only the board says it was read', async ({ send, says, answer, again }) => { const id = await send('South'); await answer(id, queued(id), 10); await says([rejected(id)], 20); await says([rejected(id), read(await again(id))], 30) }, []],
+      ['it failed, and other words from the same card were read', async ({ send, says, answer }) => { const id = await send('South'); await answer(id, queued(id), 10); await says([rejected(id)], 20); const other = await send('North'); await answer(other, queued(other), 25); await says([rejected(id), read(other)], 30) }, ['South']],
+      // The next turn draws the box anew, so other words can go while the first ones still have no answer.
+      ['it got no answer, and other words from the same card were read', async ({ send, says, answer }) => { await send(typed); await says([], 5, { turn: 2 }); const other = await send(newer); await answer(other, queued(other), 10); await says([read(other)], 20, { turn: 2 }) }, [typed], true],
+      ['it was refused, and other words were read in its place', async ({ send, says, answer }) => { await answer(await send('South'), undefined); const other = await send('North'); await answer(other, queued(other), 10); await says([read(other)], 20) }, []],
+      ['it failed once its card had gone', async ({ send, says, answer }) => { const id = await send('South'); await answer(id, queued(id), 10); await says([rejected(id)], 20, { hasCard: false }) }, ['South']],
+      ['it got no answer, and was read once its card had gone', async ({ send, says }) => { const id = await send('South'); await says([read(id)], 20, { hasCard: false }) }, []],
+      ['typed, and only the board says it has it', async ({ send, says, page }) => { const id = await send(typed); await says([queued(id)], 20); assert.deepEqual(page.replyBoxes().map(one => one.value), [''], 'the box is empty') }, [], true],
+      ['typed, and the same words typed once more after the board said it has the first ones', async ({ send, says, page }) => { const id = await send(typed); await says([queued(id)], 20); page.replyBoxes()[0].value = typed; await says([read(id)], 30) }, [typed], true],
+      ['typed, then other words typed, and only the board says it has the first', async ({ send, says, page }) => { const id = await send(typed); page.replyBoxes()[0].value = newer; await says([queued(id)], 20) }, [newer], true],
+    ]) {
+      const options = { answers: isTyped ? [] : ['North', 'South'] }
+      let answerBoard = askedBoard(shown, [], { ...options, at: 1 })
+      const sends = []
       const link = (await board.call('/api/open-link', {})).body.url
       const page = await runServedPageInOrigin(await (await fetch(link)).text(), link, new Map(), {
         boardAnswer: () => answerBoard,
         // No send is answered until the test says so; the page asks again under the same id meanwhile.
-        answer: (path, init) => path === '/api/act' ? new Promise(done => { sent.push({ id: JSON.parse(init.body).id, done }) }) : undefined,
+        answer: (path, init) => path === '/api/act' ? new Promise(done => { sends.push({ id: JSON.parse(init.body).id, done }) }) : undefined,
       })
-      const draws = (cls, why) => waitUntil(() => { page.runTimers(); return page.findByClass(cls).length > 0 }, `${what}: ${why}`)
-      await waitUntil(() => page.findByClass('choice').length >= 2, `${what}: the board draws the answers`)
-      page.click(page.findByClass('choice').find(node => node.textContent === 'South'))
-      page.click(page.findByClass('answer-send')[0])
-      await waitUntil(() => sent.length > 0, `${what}: the answer is sent`)
-      const first = sent[0].id
-      if (isSentAgain) sent[0].done(Response.json({ ok: true, receipt: queued(first) }))
-      answerBoard = model(rejected(first))
-      await draws('t-alert', 'the card says it failed')
-      if (isSentAgain) {
-        page.click(page.findByClass('receipt-box')[0].childNodes[1].childNodes.find(node => node.textContent === EN.serveRetry))
-        await waitUntil(() => sent.at(-1).id !== first, `${what}: it is sent again`)
-        answerBoard = model(read(sent.at(-1).id))
-        await draws('t-done', 'the card says it was read')
-        answerBoard = moved
-      } else {
-        answerBoard = moved
-        const polls = page.pollCount()
-        sent[0].done(Response.json({ ok: true, receipt: queued(first) }))
-        await waitUntil(() => page.pollCount() > polls, `${what}: the page has its answer and reads the board`)
+      const polled = async (count, why) => { const polls = page.pollCount(); await waitUntil(() => { page.runTimers(); return page.pollCount() > polls + count }, `${what}: ${why}`) }
+      const sentAfter = async (press, why) => {
+        const before = new Set(sends.map(one => one.id))
+        press()
+        await waitUntil(() => !before.has(sends.at(-1)?.id) && sends.length > 0, `${what}: ${why}`)
+        return sends.at(-1).id
       }
+      const does = {
+        page,
+        send: words => sentAfter(() => {
+          if (isTyped) page.replyBoxes()[0].value = words
+          else page.click(page.findByClass('choice').find(node => node.textContent === words))
+          const go = isTyped ? buttonIn(page.findByClass('composer')[0], EN.serveSend('Codex')) : page.findByClass('answer-send')[0]
+          assert.notEqual(go.disabled, true, `${what}: ${words} can be sent`)
+          page.click(go)
+        }, `${words} is sent`),
+        again: () => sentAfter(() => page.click(buttonIn(page.findByClass('receipt-box')[0], EN.serveRetry)), 'it is sent again'),
+        // Without a receipt, the board refuses the send.
+        answer: async (id, receipt, at) => {
+          const polls = page.pollCount()
+          for (const one of sends) if (one.id === id) one.done(receipt === undefined ? Response.json({ ok: false, note: 'Synthetic note' }, { status: 409 }) : Response.json({ ok: true, receipt, now: at }))
+          await waitUntil(() => page.pollCount() > polls, `${what}: the page has its answer and reads the board`)
+        },
+        // The second read starts once the page has handled the first.
+        says: async (messages, at, more = {}) => { answerBoard = askedBoard(shown, messages, { ...options, ...more, at }); await polled(1, `the page reads the board at ${at}`) },
+      }
+      await waitUntil(() => isTyped ? page.replyBoxes().length === 1 : page.findByClass('choice').length >= 2, `${what}: the board draws the question`)
+      const last = await steps(does)
+      answerBoard = { moved: true, next: syntheticHandoff }
+      await last?.()
       await waitUntil(() => { page.runTimers(); return page.replacements().length > 0 || page.mainText().includes(EN.serveMoved) }, `${what}: the page handles the moved reply`)
-      assert.deepEqual(page.mainBoxes(), isSentAgain ? [] : ['South'], what)
-      assert.deepEqual(page.replacements(), isSentAgain ? [syntheticHandoff] : [], what)
+      assert.deepEqual(page.mainBoxes(), kept, what)
+      assert.deepEqual(page.replacements(), kept.length === 0 ? [syntheticHandoff] : [], what)
     }
   } finally { await board.close() }
 })
@@ -2593,10 +2655,13 @@ test('a send asked again is answered as failed by the same rule as the card it i
   assert.deepEqual([taken.status, taken.body.receipt?.status, taken.body.receipt?.isFailed], [200, 'queued', undefined])
   const claimed = (await board.call('/api/messages/poll', { ...receiver, turn: 'session', receive: true })).body.messages[0]
   assert.equal((await board.call('/api/messages/receipt', { ...receiver, id: claimed.id, nonce: claimed.nonce, status: 'uncertain', error: 'TURN_ABORTED' })).status, 200)
-  const onCard = (await board.call('/api/board')).body.model.asks[0].receipt
+  const read = (await board.call('/api/board')).body
+  const onCard = read.model.asks[0].receipt
   assert.deepEqual([onCard.status, onCard.isFailed], ['uncertain', true], 'the card says it failed')
+  assert.deepEqual(read.messaging.messages.map(one => [one.id, one.status, one.isFailed]), [['AB-ENDED-1', 'uncertain', true]], 'the message says so too, for when its card is gone')
   const again = await send()
   assert.deepEqual([again.status, again.body.receipt?.status, again.body.receipt?.isFailed], [200, 'uncertain', true], 'and so does the answer to the same send')
+  assert.ok(taken.body.now <= read.now && read.now <= again.body.now, 'each says when, so the page knows the newer one')
 })
 
 test('a reason sent with a denial is no longer unsent words, and one that was not sent is (#2146)', { timeout: 60_000 }, async () => {
@@ -2628,7 +2693,8 @@ test('a reason sent with a denial is no longer unsent words, and one that was no
       let polls = 0
       for (const [i, answer] of answers.entries()) {
         await waitUntil(() => presses.length > i, `${what}: press ${i + 1} is sent`)
-        if (typedAfter !== '') page.replyBoxes()[0].value = typedAfter
+        // Typed once, before the first answer: nothing puts the words back if the page loses them.
+        if (typedAfter !== '' && i === 0) page.replyBoxes()[0].value = typedAfter
         polls = page.pollCount()
         answerBoard = { moved: true, next: syntheticHandoff }
         presses[i].done(Response.json(answer))

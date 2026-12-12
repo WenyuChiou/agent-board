@@ -21,7 +21,7 @@ import { agentLabel } from '../hooks/strings'
 import type { ReceiverRoutes } from '../hooks/messaging'
 import { SURFACE_IDS, address, agentOf, isRecordedRoute } from '../hooks/messaging'
 import { isFailedReceipt } from '../hooks/receipt-view'
-import type { SendDecision } from '../hooks/messaging'
+import type { Message, SendDecision } from '../hooks/messaging'
 import { RECEIVER_ROUTES } from '../hooks/receiver-routes'
 import { cardSendKey, cutNotes, doneSettle, handledOnly, isSame, itemOf, lanAddress, listModel, localHosts, MOVED_LINK, pageListModel, pagePolicy, replyText, requestProblem, routeText, sendKey, sendPlan, serveAction, serveModel, servePage, sessionState, shelfOf, worktreeRepoName } from '../hooks/serve'
 import type { AgentTarget, View } from '../hooks/view'
@@ -1264,7 +1264,7 @@ export const startServer = (o: ServeOptions): void => {
             if (!isLan) refreshApprovalFiles(now)
             const refusal = !isLan ? formatRefusal(rawRefusal, lastPassedAskAt, o.s) : undefined
             const approvalsShown = approvalsPayload([...approvals.values()].map(one => one.item), view, isLan, !isLan && secretOf(req.headers, now) !== '', o.s, { isLockdown: isApprovalOff, isOff: !isLan && isUserOff, refusal })
-            const payload = { model: projectModel(serveModel(view, o.pending(false), o.s, sending, isLan, isLan ? handledOnly(state) : state, o.allowResume, group, o.routes)), replies: [...replies.values()], messaging: isLan ? undefined : state, barStyle: o.barStyle?.() ?? 'ink', lang: o.language?.() ?? 'auto', now, ...(approvalsShown === undefined ? {} : { approvals: approvalsShown }), ...(!isLan && front !== null && now < front.until ? { front: front.mark } : {}) }
+            const payload = { model: projectModel(serveModel(view, o.pending(false), o.s, sending, isLan, isLan ? handledOnly(state) : state, o.allowResume, group, o.routes)), replies: [...replies.values()], messaging: isLan ? undefined : { ...state, messages: state.messages.map(one => isFailedReceipt(one) ? { ...one, isFailed: true } : one) }, barStyle: o.barStyle?.() ?? 'ink', lang: o.language?.() ?? 'auto', now, ...(approvalsShown === undefined ? {} : { approvals: approvalsShown }), ...(!isLan && front !== null && now < front.until ? { front: front.mark } : {}) }
             // The page already compares its clock at minute precision. Keep that refresh boundary
             // without treating each millisecond as changed content; replies and receipts stay exact.
             const fingerprint = JSON.stringify(payload, (key, value) => key === 'now' ? Math.floor(value / 60000) : value)
@@ -1668,18 +1668,21 @@ export const startServer = (o: ServeOptions): void => {
         // receipt, the same words for every agent and route (#1843, B4).
         const statusNote = (receipt: ReturnType<typeof messaging.act>): string =>
           'status' in receipt ? messageStatus(receipt as Parameters<typeof messageStatus>[0], Date.now(), o.s)?.line ?? '' : o.s.messagesFailed
+        // The page reads a failure by one rule, here and in the board's messages, and `now` says which answer is the newer (#2146).
+        const receiptAnswer = (receipt: ReturnType<typeof messaging.act>) => {
+          const message = receipt as Message
+          const isSurfaceLost = state?.messages.find(one => one.id === message.id)?.isSurfaceLost === true
+          return { receipt: isFailedReceipt({ ...message, isSurfaceLost }) ? { ...message, isFailed: true } : message, now: Date.now() }
+        }
         const sendMessage = (input: Record<string, unknown>, agent: string) => {
           try {
             const receipt = messaging.act('send', input, Date.now())
-            // The page reads a failure by one rule, here and in the board's receipts (#2146).
-            const isSurfaceLost = state?.messages.find(one => one.id === input.id)?.isSurfaceLost === true
-            const isFailed = 'status' in receipt && isFailedReceipt({ ...receipt, isSurfaceLost })
-            return json(res, 200, { note: statusNote(receipt), receipt: isFailed ? { ...receipt, isFailed } : receipt })
+            return json(res, 200, { note: statusNote(receipt), ...receiptAnswer(receipt) })
           } catch (error) {
             // A second answer to a question whose first is still open says another answer went first, with that one's
             // status line (#1843, B3.2, B4).
             const first = (error as { receipt?: ReturnType<typeof messaging.act> } | null)?.receipt
-            if (error instanceof Error && error.message === 'ANSWER_OPEN' && first !== undefined) return json(res, 409, { note: o.s.statusAnswerOpen(statusNote(first)), receipt: first })
+            if (error instanceof Error && error.message === 'ANSWER_OPEN' && first !== undefined) return json(res, 409, { note: o.s.statusAnswerOpen(statusNote(first)), ...receiptAnswer(first) })
             const code = (error as { code?: unknown } | null)?.code
             if (['EPERM', 'EBUSY', 'EAGAIN'].includes(String(code))) return json(res, 503, { error: 'MESSAGE_STORE_BUSY' })
             const decision = (error as { decision?: SendDecision } | null)?.decision
