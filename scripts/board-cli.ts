@@ -3022,6 +3022,10 @@ const runningPage = async (isStarting = false, isReplacing = false, replaced?: {
   // as gone and a second one starts.
   const first = await ping(running)
   const answer = first !== null && first !== 'silent' ? first : isRunning(running.pid) ? await ping(running, 5000) : first
+  // `stop` asks a running page to close itself once, in `stopBoard`. A page that is slow to
+  // answer is taken as it is here: `stays` would ask it to close, and `stopBoard` would ask a
+  // second time and then report the wrong outcome (#2470).
+  if (isStopping && answer === 'silent' && isRunning(running.pid)) return { page: running, isKept: true }
   // An idle preference must not close a page that may hold an unsent reply.
   const requestedStale = staleTimeoutMs()
   // A run that cannot read its own script cannot tell its build from the board's (#2141): an empty digest is never the
@@ -3660,6 +3664,11 @@ const stopBoard = async (): Promise<void> => {
     return
   }
   if (await letGo(found.page, serveFile())) {
+    process.stdout.write(`${s.serveStopped}\n`)
+  } else if (!isRunning(found.page.pid)) {
+    // The page answered and then exited by itself before the close request reached it, so
+    // there is nothing left to stop (#2470).
+    unlinkIf(serveFile(), () => readRunning(serveFile())?.pid === found.page.pid)
     process.stdout.write(`${s.serveStopped}\n`)
   } else {
     process.stdout.write(`${s.serveNotStopped}\n`)

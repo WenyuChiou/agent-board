@@ -17954,3 +17954,97 @@ test('a page poll writes no question proof from its kept board while another wri
   const unguarded = await run(false)
   assert.ok(unguarded.added.length > 0, `the unguarded poll retired nothing, so this test no longer meets the race: ${unguarded.ledger}`)
 })
+
+test('stop closes a running board that is slow to answer once and says it stopped (#2470)', { timeout: 40_000 }, async () => {
+  const board = serveIn()
+  const requests = []
+  // Answers no ping, like a board on a busy disk: the request is never written to.
+  const fake = createServer((req, res) => {
+    requests.push([req.method, req.url])
+    if (req.url === '/api/close') res.end('{"ok":true}')
+  })
+  try {
+    await new Promise(done => fake.listen(0, '127.0.0.1', done))
+    const { port } = fake.address()
+    const url = `http://127.0.0.1:${port}/?t=synthetic-slow`
+    addressFixture(board.served, JSON.stringify({ pid: process.pid, port, url, path: board.path, built: 'synthetic-earlier-build' }))
+    const result = await new Promise(done => {
+      execFile(process.execPath, [board.script, 'stop'], { env: board.env, encoding: 'utf8', timeout: 20_000 }, (error, stdout, stderr) => {
+        done({ code: error?.code ?? 0, stdout, stderr })
+      })
+    })
+    assert.equal(requests.filter(request => request[1] === '/api/close').length, 1, JSON.stringify(requests))
+    assert.equal(result.code, 0, result.stderr)
+    assert.equal(result.stdout.trim(), EN.serveStopped)
+  } finally {
+    fake.closeAllConnections()
+    await new Promise(done => fake.close(done))
+    await fs.promises.rm(board.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  }
+})
+
+test('stop asks a board that is slow to answer once, then says it did not stop and exits 1 (#2470)', { timeout: 40_000 }, async () => {
+  const board = serveIn()
+  const requests = []
+  // Answers no ping, and refuses to close: a reply is on its way.
+  const fake = createServer((req, res) => {
+    requests.push([req.method, req.url])
+    if (req.url === '/api/close') {
+      res.writeHead(409)
+      res.end()
+    }
+  })
+  try {
+    await new Promise(done => fake.listen(0, '127.0.0.1', done))
+    const { port } = fake.address()
+    const url = `http://127.0.0.1:${port}/?t=synthetic-slow-busy`
+    const address = JSON.stringify({ pid: process.pid, port, url, path: board.path, built: 'synthetic-earlier-build' })
+    addressFixture(board.served, address)
+    const result = await new Promise(done => {
+      execFile(process.execPath, [board.script, 'stop'], { env: board.env, encoding: 'utf8', timeout: 20_000 }, (error, stdout, stderr) => {
+        done({ code: error?.code ?? 0, stdout, stderr })
+      })
+    })
+    assert.equal(requests.filter(request => request[1] === '/api/close').length, 1, JSON.stringify(requests))
+    assert.equal(result.code, 1, result.stderr)
+    assert.equal(result.stdout.trim(), EN.serveNotStopped)
+    assert.equal(readFileSync(board.served, 'utf8'), address)
+  } finally {
+    fake.closeAllConnections()
+    await new Promise(done => fake.close(done))
+    await fs.promises.rm(board.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  }
+})
+
+test('stop says it stopped when the page exits by itself before the close request (#2470)', { timeout: 40_000 }, async () => {
+  const board = serveIn()
+  const gone = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' })
+  const gonePid = gone.pid
+  await new Promise(done => gone.on('exit', done))
+  const fake = createServer((req, res) => {
+    if (req.url === '/api/ping') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ path: board.path, built: 'synthetic-earlier-build', allowResume: false }))
+    } else if (req.url === '/api/close') {
+      // The page is already gone: no connection is there to take the close.
+      req.socket.destroy()
+    }
+  })
+  try {
+    await new Promise(done => fake.listen(0, '127.0.0.1', done))
+    const { port } = fake.address()
+    const url = `http://127.0.0.1:${port}/?t=synthetic-gone`
+    addressFixture(board.served, JSON.stringify({ pid: gonePid, port, url, path: board.path, built: 'synthetic-earlier-build' }))
+    const result = await new Promise(done => {
+      execFile(process.execPath, [board.script, 'stop'], { env: board.env, encoding: 'utf8', timeout: 20_000 }, (error, stdout, stderr) => {
+        done({ code: error?.code ?? 0, stdout, stderr })
+      })
+    })
+    assert.equal(result.code, 0, result.stderr)
+    assert.equal(result.stdout.trim(), EN.serveStopped)
+  } finally {
+    fake.closeAllConnections()
+    await new Promise(done => fake.close(done))
+    await fs.promises.rm(board.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  }
+})
