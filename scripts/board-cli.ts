@@ -4263,6 +4263,10 @@ const doctorLockContext = (test?: DoctorTest): LockRepairContext => {
   } }
 }
 
+// How long doctor waits for the open page's answer. The page answers at once when idle; a page that is starting, or
+// busy with a save that waits for the shared lock, can take a second or two, mostly on Windows (#2453).
+const DOCTOR_PING_MS = 2_000
+
 const hasStuckSharedLock = (): boolean => {
   try {
     const state = lockState(doctorLockContext(), sharedLock(path))
@@ -4315,16 +4319,26 @@ const doctor = async (): Promise<void> => {
     server: async () => {
       const file = [join(runtimeAddressFolder(), addressFileName(board(path))), oldServeFile].find(file => optionalDoctorFile(() => lstatSync(file)) !== null)
       if (file === undefined) return { state: 'absent' }
-      const stamp = lstatSync(file)
+      // A page that is stopping removes its address file; one gone since the look above is no page.
+      const stamp = optionalDoctorFile(() => lstatSync(file))
+      if (stamp === null) return { state: 'absent' }
       // Doctor only pings loopback and must do so without starting an ownership or ACL probe.
       if (!stamp.isFile() || stamp.isSymbolicLink() || stamp.nlink !== 1 || stamp.size > 16_384 || (process.getuid !== undefined && stamp.uid !== process.getuid())) return { state: 'unknown' }
-      const running = parseRunning(read(file))
+      const text = optionalDoctorFile(() => read(file))
+      if (text === null) return { state: 'absent' }
+      const running = parseRunning(text)
       if (running === null || new URL(running.url).port !== String(running.port)) return { state: 'unknown' }
-      const answer = await ping(running, 500)
-      if (answer === 'silent') return { state: lockContext.owner(running.pid) === 'dead' ? 'gone' : 'unknown' }
+      const answer = await ping(running, DOCTOR_PING_MS)
+      if (answer === 'silent') {
+        const owner = lockContext.owner(running.pid)
+        return { state: owner === 'dead' ? 'gone' : owner === 'alive' ? 'busy' : 'unknown' }
+      }
       if (answer === null || typeof answer.path !== 'string' || board(answer.path) !== board(path)) return { state: 'gone' }
       const version = typeof answer.version === 'string' ? answer.version : answer.built === built() ? boardVersion
         : RELEASED.find(entry => entry.board.some(hash => hash === answer.built))?.version
+      // A page has named its version since 0.26.0 (#2238); one that names none was started by an earlier release, whose
+      // ping carried the script's modified time where later ones carry its hash, so no release table can name it (#2453).
+      if (version === undefined && answer.version === undefined) return { state: 'older' }
       return { state: 'running', version }
     },
   }

@@ -19,7 +19,9 @@ export type Context = {
   setup: (agent: string, connector: boolean) => Promise<Setup>
   trust: ReadTrust
   trustMs?: number
-  server: () => Promise<{ state: 'absent' | 'gone' | 'running' | 'unknown'; version?: string }>
+  // older: a page of this board that names no version, so a release from before pages named theirs started it.
+  // busy: the page's program is alive but did not answer in time.
+  server: () => Promise<{ state: 'absent' | 'gone' | 'running' | 'older' | 'busy' | 'unknown'; version?: string }>
   versions: Versions
 }
 export type RepairCode = 'LOCK_STUCK' | 'RECOVERY_GATE_STUCK' | 'SETTINGS_LOCK_STALE' | 'TEMP_LEFTOVER'
@@ -66,7 +68,7 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
   const checks: Check[] = []
   const group = async (check: keyof typeof d.checks, run: (add: (data: Record<string, unknown>, problem?: readonly [string, string], code?: string, detail?: string) => void) => void | Promise<void>) => {
     const add = (data: Record<string, unknown>, problem?: readonly [string, string], code?: string, detail?: string) => checks.push({
-      ...data, check, status: code === 'NOT_CHECKED' ? 'not-checked' : problem === undefined ? 'ok' : code === 'CHECK_UNAVAILABLE' ? 'unavailable' : 'finding',
+      ...data, check, status: code === 'NOT_CHECKED' ? 'not-checked' : problem === undefined ? 'ok' : code === 'CHECK_UNAVAILABLE' || code === 'SERVER_BUSY' ? 'unavailable' : 'finding',
       ...(code === undefined ? {} : { code }), ...(detail === undefined ? {} : { detail }),
       ...(problem === undefined ? {} : { breaks: problem[0], fix: problem[1] }),
     })
@@ -124,8 +126,6 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
 
   let progressText: string | null | undefined
   const readProgress = () => progressText === undefined ? (progressText = fs.read(progress)) : progressText
-  // The server and Codex reads can wait independently within doctor's time budget.
-  const serverCheck = Promise.resolve().then(c.server).catch(() => ({ state: 'unknown' as const, version: undefined }))
   let plugin: string | undefined
   await group('setup', async add => {
     const lastHookRun = d.lastHookRun
@@ -213,12 +213,16 @@ export const diagnose = async (c: Context, targets?: RepairTarget[]): Promise<Ch
     } else if (state.exists) add(state, undefined, undefined, d.owners[state.owner])
   })
   await group('versions', async add => {
-    const { state, version } = await serverCheck
+    // The page is asked last, once doctor's own checks are done: asked beside them, its answer waited behind their
+    // synchronous work and timed out though the page had answered at once (#2453).
+    const { state, version } = await Promise.resolve().then(c.server).catch(() => ({ state: 'unknown' as const, version: undefined }))
     const installed = versionOf(c.versions.script)
     const server = versionOf(version)
     const versions = { plugin: plugin ?? null, script: installed ?? null, launcher: versionOf(c.versions.launcher) ?? null, server: server ?? null }
     const detail = (Object.keys(versions) as (keyof typeof versions)[]).map(name => `${d.versions[name]} ${versions[name] ?? '—'}`).join(', ')
     if (state === 'gone') add(versions, d.address, 'STALE_ADDRESS', detail)
+    else if (state === 'busy') add(versions, d.serverBusy, 'SERVER_BUSY', detail)
+    else if (state === 'older') add(versions, d.server, 'SERVER_OLDER', detail)
     else if (state === 'unknown' || state === 'running' && server === undefined) add(versions, d.unavailable, 'CHECK_UNAVAILABLE', detail)
     else if (server !== undefined && installed !== undefined && versionNumber(server) < versionNumber(installed)) add(versions, d.server, 'SERVER_OLDER', detail)
     else add(versions, undefined, undefined, detail)
@@ -293,7 +297,9 @@ const plainProblems = (problems: Check[], s: Strings, now: number): Found => {
     const agent = typeof check.agent === 'string' ? check.agent : ''
     const code = check.code ?? ''
     breaks = check.breaks
-    if (check.status === 'unavailable' || code === 'CHECK_UNAVAILABLE') add(p.unavailable, p.steps.recheck)
+    // A page that is starting or busy answers again soon, so the line names the wait instead of a bare retry.
+    if (code === 'SERVER_BUSY') add(p.serverBusy, p.steps.wait)
+    else if (check.status === 'unavailable' || code === 'CHECK_UNAVAILABLE') add(p.unavailable, p.steps.recheck)
     else if (code === 'LOCK_STUCK') add(p.lockStuck(plainAge(s, Number(check.ageMs))), fixStep)
     else if (code === 'LOCK_OWNER_GONE') add(p.lockAging, p.steps.wait)
     else if (code === 'SETUP_INCOMPLETE') add(retiredAgents.includes(agent) ? p.retired(named(agent)) : p.setup(named(agent)), setupStep(agent))
