@@ -9,12 +9,14 @@
 # Plugin tests also stall with no such gap: two test processes fall silent together for about 5 s
 # while the machine keeps running (#1786). So the loop also keeps one line a second of the system's
 # CPU, each disk, and what the claude processes used and wait for, and stop prints the stretches in
-# which those used the least CPU.
+# which those used the least CPU, and their CPU and the disks for every second.
 #
 #   ci-sampler.ps1 start <dir>   start the loop in the background and return at once
 #   ci-sampler.ps1 run <dir> [-TickMs 250] [-GapMs 1000] [-SnapshotMs 2000] [-SampleMs 1000]   the loop itself
 #   ci-sampler.ps1 stop <dir>    ask the loop to stop and wait up to 3 s (it never ends it), then
-#                                print a summary, at most 20 gap lines, and at most 21 samples
+#                                print a summary, at most 20 gap lines, and, when two claude
+#                                processes ran at once, at most 21 samples and two lines a minute
+#                                (the two lines also when the process list is unknown)
 #
 # Files in <dir>: gaps.jsonl (one line per gap), samples.jsonl (one line per sample), alive.json (the
 # counts, at the first tick, every 10 s and on the way out, as the samples are), stop.
@@ -109,11 +111,12 @@ if ($Mode -eq 'run') {
   function Write-Alive {
     try { [System.IO.File]::WriteAllText($aliveFile, ($state | ConvertTo-Json -Compress) + "`n", $noBom) } catch { }
   }
-  # One sample is two direct reads and no new process: one call lists every process with its CPU time,
-  # bytes and threads, one per disk gives its queue and idle time. A few milliseconds in all, where
-  # Get-Counter or Get-CimInstance takes hundreds. The first call only sets where the next one counts from.
-  # The process list's layout is not promised by Windows, so each read is checked against documented calls
-  # for this very process; a part that fails, or does not agree, is null in the sample, never 0.
+  # One sample is a few direct calls and no new process: one lists every process with its CPU time, bytes
+  # and threads, one per disk gives its queue and idle time, one gives the system's CPU time. A few
+  # milliseconds in all, where Get-Counter or Get-CimInstance takes hundreds. The first sample only sets where
+  # the next one counts from. The process list's layout is not promised by Windows, so each read is checked
+  # against documented calls for this very process, made just before and just after; a part that fails, or does
+  # not agree, is null in the sample, never 0.
   $samples = New-Object System.Collections.Generic.List[string]
   $canSample = $false
   try {
@@ -134,7 +137,7 @@ namespace AgentBoardSampler {
     [DllImport("kernel32.dll")] static extern bool GetProcessIoCounters(IntPtr process, [Out] long[] counters);
     [DllImport("kernel32.dll")] static extern int GetCurrentProcessId();
     [DllImport("kernel32.dll")] static extern int GetCurrentThreadId();
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
     [DllImport("kernel32.dll")] static extern bool DeviceIoControl(IntPtr handle, uint code, IntPtr input, int inputSize, byte[] output, int outputSize, out int returned, IntPtr overlapped);
 
     // Where each field is, in bytes: SYSTEM_PROCESS_INFORMATION and the SYSTEM_THREAD_INFORMATION rows after it, 64-bit Windows.
@@ -161,6 +164,7 @@ namespace AgentBoardSampler {
     static List<Disk> disks;
     static Dictionary<long, Totals> processesBefore;
     static long[] systemBefore;
+    static readonly string ownName = Process.GetCurrentProcess().ProcessName;
     static readonly Stopwatch clock = Stopwatch.StartNew();
     static double beforeMs = -1;
 
@@ -201,8 +205,9 @@ namespace AgentBoardSampler {
         if (one.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) one.Name = one.Name.Substring(0, one.Name.Length - 4);
         if (one.Name == "claude") one.Threads = ReadThreads(at, one.Id, 0);
         if (one.Id == GetCurrentProcessId()) {
-          // Counts only grow, so this row must lie between the two documented readings; and the thread that asked was running.
-          same = one.Created == low.Created && low.Cpu <= one.Cpu && one.Cpu <= high.Cpu && low.Operations <= one.Operations && one.Operations <= high.Operations
+          // The name must read right, or no process would be a claude process. Counts only grow, so this row must lie between
+          // the two documented readings; and the thread that asked was running.
+          same = string.Equals(one.Name, ownName, StringComparison.OrdinalIgnoreCase) && one.Created == low.Created && low.Cpu <= one.Cpu && one.Cpu <= high.Cpu && low.Operations <= one.Operations && one.Operations <= high.Operations
             && low.Read <= one.Read && one.Read <= high.Read && low.Written <= one.Written && one.Written <= high.Written;
           ReadThreads(at, one.Id, GetCurrentThreadId());
         }
@@ -246,7 +251,8 @@ namespace AgentBoardSampler {
         disks = new List<Disk>();
         for (int i = 0; i < 8; i++) {
           var handle = CreateFileW(@"\\.\PhysicalDrive" + i, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
-          if (handle != new IntPtr(-1)) disks.Add(new Disk { Number = i, Handle = handle });
+          // Error 2 is no such disk. One that is there but cannot be opened stays in the list, and every read of it is unknown.
+          if (handle != new IntPtr(-1) || Marshal.GetLastWin32Error() != 2) disks.Add(new Disk { Number = i, Handle = handle });
         }
       }
       var rows = new List<string>();
@@ -470,16 +476,17 @@ if (Test-Path -LiteralPath $sampleFile -PathType Leaf) {
     try {
       $one = $line | ConvertFrom-Json -ErrorAction Stop
       if ($line -notmatch '"at":"(\d{4}-\d\d-\d\dT\d\d:\d\d):(\d\d)[^"]*"') { throw 'no time' }
-      # The longest queue and the busiest share among the disks that could be read.
-      $queue = $null; $busy = $null
+      # The longest queue and the busiest share among the disks that have both. A ? after them says that another disk has not.
+      $queue = $null; $busy = $null; $mark = ''
       foreach ($disk in @($one.disks)) {
-        if ($null -ne $disk.queue -and ($null -eq $queue -or $disk.queue -gt $queue)) { $queue = $disk.queue }
-        if ($null -ne $disk.busyPct -and ($null -eq $busy -or $disk.busyPct -gt $busy)) { $busy = $disk.busyPct }
+        if ($null -eq $disk.queue -or $null -eq $disk.busyPct) { $mark = '?'; continue }
+        if ($null -eq $queue -or $disk.queue -gt $queue) { $queue = $disk.queue }
+        if ($null -eq $busy -or $disk.busyPct -gt $busy) { $busy = $disk.busyPct }
       }
       [pscustomobject]@{ line = $line; at = $Matches[0].Substring(6, $Matches[0].Length - 7); minute = $Matches[1]; second = [int]$Matches[2]
         ms = [double]$one.ms; readMs = [double]$one.readMs; cpuMs = [double]$one.claudeCpuMs
         pair = $null -ne $one.claude -and $one.claude -ge 2; unknown = $null -eq $one.claude
-        disk = $(if ($null -eq $queue -or $null -eq $busy) { '?' } else { "$queue/$busy" }) }
+        disk = $(if ($null -eq $queue) { '?' } else { "$queue/$busy$mark" }) }
     } catch { $unreadable++ }
   })
 }
@@ -533,6 +540,6 @@ foreach ($minute in @($samples | Group-Object minute)) {
   }
   $by = 'by the second a sample ended in, :00 to :59 (? is unknown'
   Write-Output "claude CPU $($minute.Name)Z, % of one core $by, . is no sample of two processes): $($cpu -join ' ')"
-  Write-Output "disk $($minute.Name)Z, longest queue/busiest % $by, . is no sample): $($disk -join ' ')"
+  Write-Output "disk $($minute.Name)Z, longest queue/busiest % $by, ? after the numbers is another disk unknown, . is no sample): $($disk -join ' ')"
 }
 exit 0
