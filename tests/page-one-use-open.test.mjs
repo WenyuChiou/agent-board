@@ -291,7 +291,8 @@ const withLegacyBoard = async ({ openResult = false, recordOpen = false, lan = f
   }
 }
 
-const startDirectBoard = async ({ now, openLinkMs, open, openRedeemMs = 200, openLinkMax, movedGraceMs, boardPath, isOlder = false, routes = [], boardTimes, codex } = {}) => {
+// A moved board's deadline is far off unless the test is about it, so a slow computer never ends the board under a test.
+const startDirectBoard = async ({ now, openLinkMs, open, openRedeemMs = 200, openLinkMax, movedGraceMs = 600_000, boardPath, isOlder = false, routes = [], boardTimes, codex } = {}) => {
   const root = mkdtempSync(join(tmpdir(), 'board-one-use-srv-'))
   const progress = join(root, 'progress.md')
   const messages = join(root, 'messages')
@@ -326,7 +327,7 @@ const startDirectBoard = async ({ now, openLinkMs, open, openRedeemMs = 200, ope
       failure: () => null,
       idleMs: 0,
       openRedeemMs,
-      ...(movedGraceMs === undefined ? {} : { movedGraceMs }),
+      movedGraceMs,
       ...(now === undefined ? {} : { now }),
       ...(openLinkMs === undefined ? {} : { openLinkMs }),
       ...(openLinkMax === undefined ? {} : { openLinkMax }),
@@ -346,6 +347,8 @@ const startDirectBoard = async ({ now, openLinkMs, open, openRedeemMs = 200, ope
       method: body === undefined ? 'GET' : 'POST',
       headers: {
         'x-board-token': token,
+        // A board drops a connection that was idle for 5 s, also one the next call is already on: each call has its own.
+        connection: 'close',
         ...(body === undefined ? {} : { 'content-type': 'application/json' }),
         ...headers,
       },
@@ -1158,7 +1161,7 @@ const runServedPageInOrigin = async (html, pageUrl, originStores, { throwStorage
   let timerSeq = 0
   // Each delay the page asked for, in order.
   const delays = []
-  // Each answer the page got: its path, status and the token the call sent.
+  // Each answer the page got: its path, status, the token the call sent, and the new board's link if it holds one.
   const answers = []
   const document = {
     body: get('body'),
@@ -1194,7 +1197,9 @@ const runServedPageInOrigin = async (html, pageUrl, originStores, { throwStorage
         headers: { ...(init.headers ?? {}), origin: url.origin },
       })
       if (String(target).startsWith('/api/board')) boardPollResolve({ status: res.status, tokenSent: init.headers?.['x-board-token'] ?? '' })
-      answers.push({ path: String(target), status: res.status, token: init.headers?.['x-board-token'] ?? '' })
+      const got = { path: String(target), status: res.status, token: init.headers?.['x-board-token'] ?? '' }
+      answers.push(got)
+      if (got.path.startsWith('/api/board')) got.next = (await res.clone().json().catch(() => null))?.next
       return res
     },
   }
@@ -1250,9 +1255,9 @@ const runServedPageInOrigin = async (html, pageUrl, originStores, { throwStorage
   }
 }
 
+// Counts looks, not time: after the whole process stood still, what it waits for still gets its turns.
 const waitUntil = async (isDone, what, waitMs = 3_000) => {
-  const deadline = Date.now() + waitMs
-  while (Date.now() < deadline && !isDone()) await delay(20)
+  for (let looks = 0; looks < waitMs / 20 && !isDone(); looks += 1) await delay(20)
   assert.ok(isDone(), what)
 }
 
@@ -1943,6 +1948,18 @@ for (const reason of ['session is lost', 'page is moved']) test(`the phone leave
   }
 })
 
+// A moved board answers this at once. One that ended in the meantime refuses it, and the test fails.
+const isStillThere = async board => { for (let asks = 0; asks < 3; asks += 1) await board.call('/api/ping') }
+
+// A closing board waits for its receivers' goodbye: here until `letGo()`. `isAwaited()`: the board does wait for it.
+const holdGoodbye = t => {
+  let letGo
+  const goodbye = new Promise(done => { letGo = done })
+  const realRace = Promise.race
+  const race = t.mock.method(Promise, 'race', all => /board-serve\.ts/.test(String(new Error().stack)) ? goodbye : realRace.call(Promise, all))
+  return { letGo, isAwaited: () => race.mock.calls.some(call => call.result === goodbye) }
+}
+
 const HANDOFF_LINK_RE = /^http:\/\/127\.0\.0\.1:\d{1,5}\/open\/[A-Za-z0-9_-]{16,}$/
 const syntheticHandoff = 'http://127.0.0.1:12345/open/synthetic-next-page'
 
@@ -2197,8 +2214,7 @@ test('a moved board ends only once the answers it gave have gone out, and waits 
     assert.equal((await board.moveTo(syntheticHandoff)).status, 200, what)
     const goOut = letOut ?? await given
     await meanwhile(board, late)
-    // A board that ended now would do so in its next turns.
-    await delay(50)
+    await isStillThere(board)
     if (end !== 'sent') {
       clock += graceMs + lateMs
       isPast = true
@@ -2282,11 +2298,10 @@ test('a board no tab waits on ends only once its answer to the launcher has gone
   const sendGiven = whenGiven('/api/act')
   const refused = lateSend.finish().catch(() => 'cut off')
   const letRefusal = await sendGiven
-  // A board that ended now would do so in its next turns.
-  await delay(50)
+  await isStillThere(board)
   letClose()
   assert.deepEqual(await closing, { waiting: 0 })
-  await delay(50)
+  await isStillThere(board)
   letRefusal()
   assert.deepEqual(await refused, { status: 410, body: { moved: true } })
   await board.isStopped
@@ -2295,16 +2310,13 @@ test('a board no tab waits on ends only once its answer to the launcher has gone
 test('a board already closing for good tells a launcher of no tab to hand over (#2146)', { timeout: 30_000 }, async t => {
   // With a Codex receiver, the board waits for its goodbye before it ends: here until the test lets it.
   const board = await startDirectBoard({ codex: { executable: process.execPath, threads: () => [] } })
-  let letGo
-  const goodbye = new Promise(done => { letGo = done })
-  t.after(() => { letGo(); return board.close() })
+  const goodbye = holdGoodbye(t)
+  t.after(() => { goodbye.letGo(); return board.close() })
   await board.call('/api/board', undefined, { 'x-board-page': 'open-tab' })
-  const realRace = Promise.race
-  const race = t.mock.method(Promise, 'race', all => /board-serve\.ts/.test(String(new Error().stack)) ? goodbye : realRace.call(Promise, all))
   assert.deepEqual((await board.call('/api/close', {})).body, {})
   assert.deepEqual((await board.call('/api/close', { moved: true, handoff: true })).body, {})
-  assert.equal(race.mock.callCount() > 0, true, 'the board waits for the goodbye')
-  letGo()
+  assert.ok(goodbye.isAwaited(), 'the board waits for the goodbye')
+  goodbye.letGo()
   await board.isStopped
 })
 
@@ -2316,16 +2328,15 @@ test('a board told to close for good ends, also when that close was still arrivi
     const late = await startRequest(board, '/api/close', {})
     assert.equal((await board.call('/api/close', { moved: true, handoff: true })).body.waiting, 1)
     assert.equal((await late.finish()).status, 200)
-    const gone = async () => {
-      for (;;) await board.call('/api/board', undefined, page)
-    }
-    const end = await Promise.race([gone().catch(() => 'gone'), delay(10_000).then(() => 'still there')])
-    assert.equal(end, 'gone', 'the board ends long before its tab would stop waiting for the link')
+    // Each of these is answered at once: a board that ends is gone within a few.
+    let asks = 0
+    while (asks < 50 && await board.call('/api/ping').then(() => true, () => false)) asks += 1
+    assert.ok(asks < 50, 'the board ends long before its tab would stop waiting for the link')
   } finally { await board.close() }
 })
 
 test('while a handoff link waits, a command that asks opens no second window, and once the link is dropped it opens one (#2146)', async () => {
-  const board = await startDirectBoard({ openRedeemMs: 5000 })
+  const board = await startDirectBoard({ ...KEPT_LINK, open: loadAsPage })
   try {
     const handoff = await board.call('/api/open', { handoff: true })
     const code = new URL(handoff.body.url).pathname.split('/').at(-1)
@@ -2365,6 +2376,11 @@ import { registerHooks, stripTypeScriptTypes } from 'node:module'
 import { existsSync, readFileSync } from 'node:fs'
 const clock = process.env.AB_TEST_CLOCK, realNow = performance.now.bind(performance)
 performance.now = () => realNow() + (existsSync(clock) ? Number(readFileSync(clock, 'utf8')) : 0)
+// The boards answer from the test's process. When that stands still for a while, they are slow, not gone.
+const realTimeout = AbortSignal.timeout, realFetch = globalThis.fetch, startedAt = Date.now() - realNow()
+AbortSignal.timeout = ms => realTimeout.call(AbortSignal, ms + 600_000)
+// Each call has its own connection, for the same reason, and says what time it is for the launcher.
+globalThis.fetch = (address, init = {}) => realFetch(address, { ...init, headers: { ...init.headers, connection: 'close', 'x-launcher-clock': String(startedAt + performance.now()) } })
 const root = ${JSON.stringify(new URL('../', import.meta.url).href)}
 const cli = new URL('scripts/board-cli.ts', root).href
 globalThis.AGENT_BOARD = ${JSON.stringify({ path: progress, lang: 'en' })}
@@ -2585,7 +2601,7 @@ test('when no answer says whether the tab loaded the link, the new board settles
         // Each ask is cut off: at once, or once the tab has loaded the link. The hidden tab's launcher hears the answer in the end.
         stand: (req, res, body) => {
           if (req.url !== '/api/open') return false
-          if (body.includes('dropHandoff')) drops.push(performance.now())
+          if (body.includes('dropHandoff')) drops.push(Number(req.headers['x-launcher-clock']))
           if (!body.includes('waitHandoff') || isHeard) return false
           asks += 1
           void loaded.then(() => res.destroy())
@@ -2611,10 +2627,9 @@ test('when no answer says whether the tab loaded the link, the new board settles
         } else {
           // The link lasts longer than the test runs. Only the launcher's clock goes on, to 2 s before the link ends. The old
           // board gives the link to a tab until 500 ms before that end, so the launcher lets go of it no sooner.
-          const skippedAt = performance.now()
           skipAhead(endsAt - Date.now() - 2000)
           assertPageOpened(await launched)
-          assert.equal(drops.length > 0 && drops[0] > skippedAt + 1500, true, `the tab ${tabDoes}: the launcher let go ${drops.map(at => Math.round(at - skippedAt))} ms after its clock reached 2 s before the end`)
+          assert.equal(drops.length > 0 && drops[0] >= endsAt - 500, true, `the tab ${tabDoes}: the launcher let go ${drops.map(at => Math.round(endsAt - at))} ms before the end of the link`)
           if (tabDoes === 'loads the link') assert.equal(await loaded, 200)
           else assert.equal((await fetch((await tab.answer).next)).status, 403, 'the link the tab never loaded is gone')
         }
@@ -2644,7 +2659,7 @@ const QUESTION = [
   '<!-- /auto session=abcdef01 -->',
 ].join('\n') + '\n'
 
-test('a tab with words typed and not sent keeps them under the moved notice, and the launcher opens one window (#2146)', { timeout: 60_000 }, () => withReplacedBoard({ openRedeemMs: 2_000 }, async ({ old, updated, launch }) => {
+test('a tab with words typed and not sent keeps them under the moved notice, and the launcher opens one window (#2146)', { timeout: 60_000 }, t => withReplacedBoard(KEPT_LINK, async ({ old, updated, launch }) => {
   writeFileSync(old.progress, QUESTION)
   const link = (await old.call('/api/open-link', {})).body.url
   const page = await runServedPageInOrigin(await (await fetch(link)).text(), link, new Map())
@@ -2652,12 +2667,20 @@ test('a tab with words typed and not sent keeps them under the moved notice, and
   await waitUntil(() => page.replyBoxes().length === 1, 'the board draws the question')
   // Typed after the page last drew, while its next poll is under way.
   page.replyBoxes()[0].value = '  Take the second route\n'
-  let isDone = false
-  const launched = launch().finally(() => { isDone = true })
-  while (!isDone) { page.runTimers(); await delay(20) }
-  assertPageOpened(await launched)
-  await waitUntil(() => page.mainText().includes(EN.serveMoved), 'the tab shows the moved notice')
+  // The link ends when this test says so: after the tab was told of it.
+  const linkEnds = []
+  const realSet = globalThis.setTimeout
+  t.mock.method(globalThis, 'setTimeout', (run, ms, ...rest) => {
+    if (ms !== KEPT_LINK.openRedeemMs) return realSet(run, ms, ...rest)
+    linkEnds.push(run)
+    return realSet(() => {}, 2 ** 30).unref()
+  })
+  const launched = launch()
+  await waitUntil(() => { page.runTimers(); return page.replacements().length > 0 || page.mainText().includes(EN.serveMoved) }, 'the tab hears that the board moved', 30_000)
+  assert.match(String(page.answers().at(-1).next), HANDOFF_LINK_RE, 'the board gave the tab its link')
   assert.deepEqual(page.replacements(), [], 'the tab does not load the new board')
+  linkEnds[0]()
+  assertPageOpened(await launched)
   assert.ok(page.mainText().includes(EN.serveMovedUnsent), page.mainText())
   assert.deepEqual(page.mainBoxes(), ['  Take the second route\n'], 'the words stay readable, as they were typed')
   assert.equal(updated.opened.length, 1, 'the window opens once')
@@ -2923,10 +2946,15 @@ test('a tab keeps the words of a reply the board runs itself until the board say
   } finally { await board.close() }
 })
 
-// Told when the board lets a read wait, by the timer it sets for that: from then on the read is waiting.
+// Told when the board lets a read wait, by the timer it sets for that: from then on the read is waiting. That timer never
+// comes: only what the test does ends the wait.
 const whenHeld = (t, holdMs) => new Promise(done => {
   const realSetTimeout = globalThis.setTimeout
-  t.mock.method(globalThis, 'setTimeout', (run, ms, ...rest) => { if (ms === holdMs) done(); return realSetTimeout(run, ms, ...rest) })
+  t.mock.method(globalThis, 'setTimeout', (run, ms, ...rest) => {
+    if (ms !== holdMs) return realSetTimeout(run, ms, ...rest)
+    done()
+    return realSetTimeout(() => {}, 2 ** 30).unref()
+  })
 })
 
 test('a moved board says in its last answer which messages were taken, and the next board still has those (#2146)', { timeout: 30_000 }, async t => {
@@ -2936,10 +2964,7 @@ test('a moved board says in its last answer which messages were taken, and the n
   t.mock.method(Date, 'now', () => clock)
   // With a Codex receiver, a moved board keeps its messages open until that has said goodbye: here until the test lets it.
   const board = await startDirectBoard({ routes: RECEIVER_ROUTES, boardTimes: { holdMs }, codex: { executable: process.execPath, threads: () => [] } })
-  let letGo
-  const goodbye = new Promise(done => { letGo = done })
-  const realRace = Promise.race
-  const race = t.mock.method(Promise, 'race', all => /board-serve\.ts/.test(String(new Error().stack)) ? goodbye : realRace.call(Promise, all))
+  const goodbye = holdGoodbye(t)
   const isHeld = whenHeld(t, holdMs)
   const stored = join(board.root, 'messages')
   try {
@@ -2990,9 +3015,9 @@ test('a moved board says in its last answer which messages were taken, and the n
     // is free and the messages are still open, so nothing else refuses it.
     const sending = await startRequest(board, '/api/messages/send', { id: 'AB-LATE', text: 'Synthetic AB-LATE', target: took.id, turn: 'session' })
     assert.equal((await board.call('/api/close', { moved: true, handoff: true })).body.waiting, 1)
-    assert.equal(race.mock.callCount() > 0, true, 'the messages stay open for the goodbye')
+    assert.ok(goodbye.isAwaited(), 'the messages stay open for the goodbye')
     assert.deepEqual(await sending.finish(), { status: 410, body: { moved: true } })
-    letGo()
+    goodbye.letGo()
     assert.deepEqual(await ask('second'), { ...last, superseded: true }, 'taken over before the board moved')
     assert.equal((await board.moveTo(syntheticHandoff)).status, 200)
     assert.deepEqual(await ask('open-before-update'), { ...last, next: syntheticHandoff }, 'the last answer of the moved board')
@@ -3002,7 +3027,7 @@ test('a moved board says in its last answer which messages were taken, and the n
       const has = new Map(next.snapshot(Date.now()).messages.map(one => [one.id, one.status]))
       assert.deepEqual([...has], [['AB-WAITING', 'rejected'], ['AB-LEFT', 'queued'], ['AB-TAKEN', 'acknowledged'], ['AB-ENDED', 'uncertain'], ['AB-ACCEPTED', 'accepted']], 'the next board, opened on the same store')
     } finally { next.close() }
-  } finally { letGo(); await board.close() }
+  } finally { goodbye.letGo(); await board.close() }
 })
 
 test('a phone page that waits on a board as it moves hears that it moved, and nothing of the messages (#2146)', { timeout: 30_000 }, async t => {
