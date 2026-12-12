@@ -3471,7 +3471,6 @@ const mayLaunchHere = (): boolean => !hasFlag('--no-open') && !isSshHere()
 
 // Hands the old board's waiting tab the new board's link, and says whether the tab loaded it. Until then no window opens.
 const handOffPage = async (from: MovedFrom, to: string): Promise<boolean> => {
-  // A redirect is an answer like any other refusal, never followed.
   const post = (address: string, route: string, body: object, ms: number): Promise<Response> => fetch(`http://127.0.0.1:${new URL(address).port}${route}`, {
     method: 'POST',
     redirect: 'manual',
@@ -3480,26 +3479,18 @@ const handOffPage = async (from: MovedFrom, to: string): Promise<boolean> => {
     signal: AbortSignal.timeout(ms),
   })
   const isRedeemed = async (answer: Response): Promise<boolean> => ((await answer.json()) as { isRedeemed?: unknown }).isRedeemed === true
-  // The new board holds a link as a launch under way: let it go, so the window opened next is not refused as a second one.
-  // True: too late, a tab has loaded it.
+  // Lets go of the link, which counts as a launch under way, so a window can open. True: too late, a tab has loaded it.
   const drop = (code: string): Promise<boolean> => post(to, '/api/open', { dropHandoff: code }, 1500).then(isRedeemed).catch(() => false)
   const { url, endsAt } = await post(to, '/api/open', { handoff: true }, 1500).then(async answer => (await answer.json()) as { url?: unknown; endsAt?: unknown }).catch((): { url?: unknown; endsAt?: unknown } => ({}))
   // No link, or the answer with it was lost: whatever link the new board made goes, so a window opens now.
-  if (typeof url !== 'string' || !MOVED_LINK.test(url) || typeof endsAt !== 'number') {
-    await drop('')
-    return false
-  }
+  if (typeof url !== 'string' || !MOVED_LINK.test(url) || typeof endsAt !== 'number') return drop('')
   const endsHere = performance.now() + endsAt - Date.now()
   const leftOf = (): number => Math.ceil(endsHere - performance.now())
   const code = new URL(url).pathname.slice('/open/'.length)
   const published = await post(from.url, '/api/moved-to', { sealed: sealLink(from.linkKey, url), endsAt }, 1500).catch(() => null)
   await published?.arrayBuffer().catch(() => undefined)
-  // The old board refused the link (no tab waiting, too late): open a window now. If its answer was lost,
-  // the tab might still have the link, so wait for redemption or expiry before falling back.
-  if (published !== null && !published.ok) {
-    await drop(code)
-    return false
-  }
+  // The old board refused the link: open a window now. If its answer was lost, the tab may still have the link, so wait.
+  if (published !== null && !published.ok) return drop(code)
   // The new board answers once a tab has loaded the link or the link has ended. Asked again when an answer is lost, for as
   // long as the link lasts: until then the old board may still give it to a tab, and a window would be a second one.
   for (let left = leftOf(); left > 0; left = leftOf()) {

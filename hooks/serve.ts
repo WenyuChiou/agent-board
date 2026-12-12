@@ -2145,29 +2145,21 @@ const PAGE_SCRIPT = String.raw`
   // The words of each message this page sent, by its id, for as long as the page is open: the store lets go of a finished
   // message's words, and a row other than the one it was sent from (a Done row, #2431) has no sentLast of its own.
   var sentText = {};
-  // What came of each message this page sent, by its id, in the order they were sent (#2146): '' until the board says,
-  // then 'taken', 'failed' or 'refused'. Its card may already say something else, or be gone.
-  var sentOutcomes = {};
-  // The answer to a send and the reads of the board can arrive in any order: the newest one (at, the board's clock) counts.
-  function noteSendOutcome(message, at) {
-    var one = message && sentOutcomes[message.id];
-    if (!one || !(at >= one.at)) return;
-    one.at = at;
-    one.outcome = message.isFailed === true ? 'failed' : 'taken';
-    dropSentDraft(one);
+  // Each message this page sent, by its id, in the order they were sent (#2146). isFailed is what the last answer to a read
+  // of the board said of it. The answers to the sends come in any order, late or never, so they do not say what the board has.
+  var ownSends = {};
+  // By a reply box's data-key, the send whose words it keeps until that send is answered.
+  var boxSends = {};
+  function noteSends(messages) {
+    messages.forEach(function (one) { if (ownSends[one.id]) ownSends[one.id].isFailed = one.isFailed === true; });
   }
-  // The board has the message, so its words leave the reply box, once for each press.
-  function dropSentDraft(one) {
-    if (one.draftKey !== undefined) clearDraft(one.draftKey, one.text);
-    one.draftKey = undefined;
-  }
-  // The messages whose words only this page may still have: one the board never answered, refused or failed. The same
-  // words taken later from that card stand for it. A refusal was said at once, so other words sent after it took its place.
+  // The messages whose words only this page may still have: one that failed, or that the board never named. The same words
+  // taken later from that card stand for it. A refusal was said at once, so other words sent after it took its place.
   function unsentSends() {
-    var all = Object.keys(sentOutcomes).map(function (id) { return sentOutcomes[id]; });
+    var all = Object.keys(ownSends).map(function (id) { return ownSends[id]; });
     return all.filter(function (one, i) {
-      if (one.outcome === 'taken' || one.outcome === 'refused' && one.attempt.isStopped) return false;
-      return !all.slice(i + 1).some(function (later) { return later.key === one.key && later.text === one.text && later.outcome === 'taken'; });
+      if (one.isFailed === false || one.isFailed === undefined && one.isRefused && one.attempt.isStopped) return false;
+      return !all.slice(i + 1).some(function (later) { return later.key === one.key && later.text === one.text && later.isFailed === false; });
     });
   }
   // A send that gets no answer is tried again every 2 s for 30 s, the first try included (#1843, B3.1).
@@ -2483,13 +2475,15 @@ const PAGE_SCRIPT = String.raw`
       var text = String(value || '');
       if (text.trim() && !found.some(function (one) { return one.trim() === text.trim(); })) found.push(text);
     }
+    // A box still shows the words of a send the board took when the answer to that send was lost.
+    Object.keys(boxSends).forEach(function (key) { if (boxSends[key].isFailed === false) clearDraft(key, boxSends[key].text); });
     keepDrafts(keep);
     Object.keys(pg.drafts).forEach(function (key) { keep(pg.drafts[key]); });
     unsentSends().forEach(function (one) { keep(one.text); });
     // A reply the board runs itself has no message: one that offers Send again, or is still running.
     Object.keys(sentLast).forEach(function (key) {
       var result = results[key];
-      if (result && !result.messageId && (result.canRetry || result.pending)) keep(sentLast[key].text);
+      if (result && !sentLast[key].isMessage && (result.canRetry || result.pending)) keep(sentLast[key].text);
     });
     return found;
   }
@@ -2518,7 +2512,8 @@ const PAGE_SCRIPT = String.raw`
     document.getElementById('side').hidden = true;
     clearClosedDetail();
     // Only a tab a newer page took over closes itself (#2141); a tab of a replaced server stays, as #2146 reloads it.
-    // A browser that refuses (a tab with history, Firefox) leaves the line above. A tab with words listed stays open, or they would go with it.
+    // A browser that refuses (a tab with history, Firefox) leaves the line above.
+    // A tab with words listed stays open, or they would go with it.
     if (isSuperseded && !unsent.length) { try { window.close(); } catch (error) {} }
   }
   function endSession() {
@@ -2736,11 +2731,12 @@ const PAGE_SCRIPT = String.raw`
       if (attempt) attempt.isStopped = true;
       attempt = messageAttempts[slot] = { id: 'AB-' + crypto.randomUUID(), text: text };
       sentText[attempt.id] = text;
-      sentOutcomes[attempt.id] = { key: key, text: text, attempt: attempt, at: 0, outcome: '' };
+      ownSends[attempt.id] = { key: key, text: text, attempt: attempt };
     }
-    var sent = sentOutcomes[attempt.id];
-    sent.draftKey = draftKey;
-    if (sent.outcome === 'refused') sent.outcome = '';
+    var sent = ownSends[attempt.id];
+    sent.isRefused = false;
+    if (draftKey !== undefined) boxSends[draftKey] = sent;
+    if (sentLast[key]) sentLast[key].isMessage = true;
     // Until the board answers, the card reads Sending, the same word for every route and agent (#1843, B4). The line it
     // leaves names this message, so the message's stored receipt replaces it on the next read of the board.
     busyOn(go);
@@ -2755,10 +2751,8 @@ const PAGE_SCRIPT = String.raw`
     });
     var hasStoredReceipt = false;
     return attempt.sending.then(function (data) {
-      if (data && data.receipt) noteSendOutcome(data.receipt, data.now);
       if (attempt.isStopped || !data) { busyOff(go, false); return false; }
-      if (data.ok) dropSentDraft(sent);
-      else if (!sent.outcome) sent.outcome = 'refused';
+      sent.isRefused = !data.ok;
       hasStoredReceipt = !!(data.ok && data.receipt && data.receipt.id === attempt.id);
       if (data.ok && data.receipt) releaseFinishedAttempt(data.receipt, isClaudeAgent(delivery && delivery.agent), delivery && delivery.agent);
       var receiptStatus = data.receipt && data.receipt.status;
@@ -2817,6 +2811,7 @@ const PAGE_SCRIPT = String.raw`
   // A card can be drawn in the board and in the detail rail: when one of its boxes keeps newer words, the other
   // boxes take those words instead of being emptied, so the next draw cannot copy an empty box over them (#1906).
   function clearDraft(draftKey, sentText) {
+    delete boxSends[draftKey];
     var detailRailEl = document.getElementById('detail-rail');
     var boxes = [];
     [board, detailRailEl].forEach(function (rootEl) {
@@ -2952,8 +2947,8 @@ const PAGE_SCRIPT = String.raw`
         if (!text) { say(w('pressEmpty'), 'alert', key); return; }
         // The same text goes again through the same path; the box keeps it until it was sent.
         var run = function () {
-          var sent = mode === 'connected' || mode === 'mailbox' ? nativeAct(key, text, delivery, session, asked, fp, go, line, false, draftKey) : act(key, 'send', text, w('serveSending', agentName(agent)), session, asked, fp, go).then(function (ok) { if (ok) clearDraft(draftKey, text); return ok; });
-          return sent.then(function (ok) { if (ok && done) done(text); return ok; });
+          var sent = mode === 'connected' || mode === 'mailbox' ? nativeAct(key, text, delivery, session, asked, fp, go, line, false, draftKey) : act(key, 'send', text, w('serveSending', agentName(agent)), session, asked, fp, go);
+          return sent.then(function (ok) { if (ok) { clearDraft(draftKey, text); if (done) done(text); } return ok; });
         };
         sentLast[key] = { text: text, again: run };
         run();
@@ -6051,6 +6046,7 @@ const PAGE_SCRIPT = String.raw`
     boardAbort = typeof AbortController === 'function' ? new AbortController() : null;
     call('/api/board', undefined, boardAbort ? boardAbort.signal : undefined, isNow === true).then(function (data) {
       if (isClosed || pollPage !== pageId || ask !== boardAsk) return;
+      noteSends(data.messaging && data.messaging.messages || []);
       // Words only this page has keep it here, with the moved notice; the link then expires, and the launcher opens a window.
       var isNextHere = data.moved && data.superseded !== true && typeof data.next === 'string' && ${MOVED_LINK}.test(data.next);
       if (isNextHere && !unsentWords().length) { isClosed = true; location.replace(data.next); return; }
@@ -6069,7 +6065,6 @@ const PAGE_SCRIPT = String.raw`
       if (data.lang && !settingsLanguage.disabled) { languageKept = data.lang; settingsLanguage.value = data.lang; }
       notifyWaiting(data.model);
       connections = data.messaging && data.messaging.connections || [];
-      (data.messaging && data.messaging.messages || []).forEach(function (one) { noteSendOutcome(one, data.now); });
       latestApprovals = data.approvals || null;
       approvalsSwitchShown(latestApprovals);
       var text = JSON.stringify([data.model, data.messaging && data.messaging.sessions, connections.map(function (one) { return one.agent; }), latestApprovals], function (key, value) { return key === 'now' ? Math.floor(value / 60000) : value; });

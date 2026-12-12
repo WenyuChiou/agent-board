@@ -21,7 +21,7 @@ import { agentLabel } from '../hooks/strings'
 import type { ReceiverRoutes } from '../hooks/messaging'
 import { SURFACE_IDS, address, agentOf, isRecordedRoute } from '../hooks/messaging'
 import { isFailedReceipt } from '../hooks/receipt-view'
-import type { Message, SendDecision } from '../hooks/messaging'
+import type { SendDecision } from '../hooks/messaging'
 import { RECEIVER_ROUTES } from '../hooks/receiver-routes'
 import { cardSendKey, cutNotes, doneSettle, handledOnly, isSame, itemOf, lanAddress, listModel, localHosts, MOVED_LINK, pageListModel, pagePolicy, replyText, requestProblem, routeText, sendKey, sendPlan, serveAction, serveModel, servePage, sessionState, shelfOf, worktreeRepoName } from '../hooks/serve'
 import type { AgentTarget, View } from '../hooks/view'
@@ -189,8 +189,7 @@ const OPEN_REDEEM_MS = 5000
 // A launcher that said yes or could not tell (#2141): until its window loads its link, or this long
 // after, the launch is under way and a command that asks starts no second window.
 const OPENING_MS = 30_000
-// After an update moves the board (#2146), how long its open tabs wait for the new board's link: one deadline, for
-// the wait and for the link alike. It covers the new board's start (10 s in board-cli.ts) and its handoff.
+// After an update moves the board (#2146), how long its tabs wait for the new board's link: its start (10 s, board-cli.ts) and handoff.
 const MOVED_GRACE_MS = 15_000
 // The old board stops giving its tab the link this long before the link ends, so the tab has time to load it (#2146).
 const MOVED_LOAD_MS = 500
@@ -570,7 +569,7 @@ export const startServer = (o: ServeOptions): void => {
           dropPageSecrets(id)
         }
         if (isMoved) replyMoved(res, id)
-        else if (isSuperseded) json(res, 200, SUPERSEDED)
+        else if (isSuperseded) json(res, 200, movedAnswer(SUPERSEDED))
         else isAnswered = answer()
       } catch {
         if (!res.headersSent) json(res, 500, {})
@@ -674,8 +673,7 @@ export const startServer = (o: ServeOptions): void => {
   // Whether the launcher that replaced this board will hand its tab a link; only then is a waiting tab held for it.
   let isHandoffComing = false
   let movedNext = ''
-  // The last moment a tab is sent to the link, by the end the new board gave it: a hidden tab, which asks rarely, must not
-  // be sent to a link already gone.
+  // The last moment a tab is sent to the link: a hidden tab, which asks rarely, must not be sent to one already gone.
   let movedNextEnds = 0
   const movedWaiting = new Set<string>()
   const movedPolls = new Set<() => void>()
@@ -876,27 +874,37 @@ export const startServer = (o: ServeOptions): void => {
     res.once('finish', () => { if (movedWaiting.size === 0 && movedReleased) setImmediate(finish) })
   }
 
+  // The last answer a tab gets says what the board has of each message, so the tab knows the words only it still has (#2146):
+  // once this board has let go of the store, what the next board will make of it.
+  const movedAnswer = (more: object): object => {
+    const messages = messaging.messages(Date.now(), movedReleased).map(one => ({ id: one.id, isFailed: isFailedReceipt(one) }))
+    return { moved: true, ...more, ...(messages.length === 0 ? {} : { messaging: { messages } }) }
+  }
+
   const replyMoved = (res: ServerResponse, id: string): void => {
-    if (isRetiredPage(id)) return json(res, 200, SUPERSEDED)
+    finishIfMoved(res)
+    // The phone's page and the terminal board name no page: they hold no words, and the phone's listener closes first.
+    if (id === '') return json(res, 200, { moved: true })
     const reply = (): void => {
+      // A live tab may already be polling when the newer server starts. Its answer waits until this board has let go of the
+      // store, since the receivers' goodbyes still change messages, and, when a link is coming, for the link or the grace deadline.
+      if (!movedReleased || isHandoffComing && !hasMovedTarget && movedWaiting.has(id)) return
       movedPolls.delete(reply)
       if (res.destroyed) return
+      if (isRetiredPage(id)) return json(res, 200, movedAnswer(SUPERSEDED))
       const next = movedWaiting.delete(id) && performance.now() < movedNextEnds ? movedNext : ''
       if (next !== '') movedNext = ''
-      finishIfMoved(res)
-      json(res, 200, next === '' ? { moved: true } : { moved: true, next })
+      json(res, 200, movedAnswer(next === '' ? {} : { next }))
     }
-    // A live tab may already be polling when the newer server starts. When a link is coming, hold its answer for it or the grace deadline.
-    if (isHandoffComing && !hasMovedTarget && movedWaiting.has(id)) {
-      movedPolls.add(reply)
-      res.once('close', () => { movedPolls.delete(reply) })
-    } else reply()
+    movedPolls.add(reply)
+    res.once('close', () => { movedPolls.delete(reply) })
+    reply()
   }
 
   const expireMoved = (): void => {
     movedWaiting.clear()
     for (const reply of movedPolls) reply()
-    setImmediate(finish)
+    if (movedReleased) setImmediate(finish)
   }
 
   const stop = (moved = false): void => {
@@ -927,7 +935,9 @@ export const startServer = (o: ServeOptions): void => {
       const released = (): void => {
         movedReleased = true
         closeNonServer()
-        if (!isMoved || movedWaiting.size === 0) finish()
+        // A tab answered now ends the server once its answer is sent (finishIfMoved).
+        if (!isMoved || movedWaiting.size === 0 && movedPolls.size === 0) finish()
+        else for (const reply of movedPolls) reply()
       }
       if (!hasGoodbyes) released()
       else void goodbyes().then(released)
@@ -1129,14 +1139,11 @@ export const startServer = (o: ServeOptions): void => {
           if (!MOVED_LINK.test(next) || typeof body.endsAt !== 'number') return json(res, 400, {})
           const grace = movedDeadline - performance.now()
           if (!isMoved || hasMovedTarget || movedWaiting.size === 0 || grace <= 0) return json(res, 409, {})
-          // Both boards are on this computer, so the end the new board named is read on the same clock. A link that came
-          // too late is refused, and the tab gets the moved notice now: no other link is coming.
+          // Both boards read the same clock. A link that came too late is refused, and the tab gets the moved notice now.
           const left = body.endsAt - Date.now() - MOVED_LOAD_MS
           hasMovedTarget = true
-          if (left > 0) {
-            movedNext = next
-            movedNextEnds = performance.now() + left
-          }
+          movedNext = next
+          movedNextEnds = performance.now() + left
           if (movedTimer !== null) clearTimeout(movedTimer)
           movedTimer = setTimeout(expireMoved, grace)
           json(res, left > 0 ? 200 : 409, {})
@@ -1244,7 +1251,7 @@ export const startServer = (o: ServeOptions): void => {
       }
       if (url.pathname === '/api/board') {
         // An older page stops asking: it shows one line that the board moved to the newer page (#265).
-        if (isReplaced) return json(res, 200, SUPERSEDED)
+        if (isReplaced) return json(res, 200, movedAnswer(SUPERSEDED))
         // A file the board cannot read is named on the page, which would otherwise say it is offline. The page
         // is always the grouped one; the old ?group=agent address asks for what every address gets now.
         const ifNoneMatch = req.headers['if-none-match']
@@ -1444,14 +1451,10 @@ export const startServer = (o: ServeOptions): void => {
       if (url.pathname === '/api/open') {
         // Only the board script on the computer asks the board to open its page.
         if (!isClientToken || req.headers.origin !== undefined) return json(res, 403, {})
-        if (typeof body.waitHandoff === 'string') {
-          // The outcome stays known for a moment, so a launcher that lost this answer can ask again.
-          return json(res, 200, { isRedeemed: await (handoffWaits.get(body.waitHandoff) ?? false) })
-        }
-        // The old board refused the link, so no tab will load it: it goes now, and so does the launch it held, so
-        // the window the board script opens instead is not taken for a second one. With '', every handoff link goes: the
-        // answer that carried the link was lost, so the board script has no code to name. A link a tab loaded already is
-        // no longer there to drop, and the answer says so.
+        // The outcome stays known for a moment, so a launcher that lost this answer can ask again.
+        if (typeof body.waitHandoff === 'string') return json(res, 200, { isRedeemed: await (handoffWaits.get(body.waitHandoff) ?? false) })
+        // No tab will load the link: it goes, and the launch it held, so the window opened instead is not taken for a second
+        // one. With '', every handoff link goes: the answer with the code was lost. The answer says if a tab had loaded it.
         if (typeof body.dropHandoff === 'string') {
           for (const code of body.dropHandoff === '' ? [...handoffWaits.keys()] : [body.dropHandoff]) {
             if (!handoffWaits.has(code) || handoffLoaded.has(code)) continue
@@ -1467,9 +1470,8 @@ export const startServer = (o: ServeOptions): void => {
         if (body.skipIfLaunching === true && isLaunching(Date.now())) return json(res, 200, { isOpen: true, hasTried: true, isRedeemed: false })
         for (const [key, one] of pairKeys) if (one.until < now) pairKeys.delete(key)
         // A used key stays known until it expires, so it is never pushed out early; past this many
-        // in two minutes, or with approvals off, the page opens with no key. A handoff link goes back in
-        // the reply to whoever holds the token, so it never carries one (#2146): the key only ever goes to
-        // the window the board opens itself.
+        // in two minutes, or with approvals off, the page opens with no key.
+        // A handoff link goes to whoever holds the token, so it carries none (#2146): only a window the board opens does.
         const key = body.handoff === true || isApprovalOff || pairKeys.size >= 16 ? '' : randomBytes(24).toString('base64url')
         if (key !== '') pairKeys.set(key, { until: now + APPROVAL_KEY_MS, secret: '' })
         const openCode = mintOpenLink(clockNow(), key)
@@ -1504,7 +1506,6 @@ export const startServer = (o: ServeOptions): void => {
               done(true)
             })
           }))
-          // The old tab, on the old board's port, loads this path in place; a handoff link holds no key (above).
           return json(res, 200, { url: `http://127.0.0.1:${port}/open/${openCode}`, endsAt })
         }
         let isRedeemed = false
@@ -1666,21 +1667,15 @@ export const startServer = (o: ServeOptions): void => {
         // receipt, the same words for every agent and route (#1843, B4).
         const statusNote = (receipt: ReturnType<typeof messaging.act>): string =>
           'status' in receipt ? messageStatus(receipt as Parameters<typeof messageStatus>[0], Date.now(), o.s)?.line ?? '' : o.s.messagesFailed
-        // The page reads a failure by one rule, here and in the board's messages, and `now` says which answer is the newer (#2146).
-        const receiptAnswer = (receipt: ReturnType<typeof messaging.act>) => {
-          const message = receipt as Message
-          const isSurfaceLost = state?.messages.find(one => one.id === message.id)?.isSurfaceLost === true
-          return { receipt: isFailedReceipt({ ...message, isSurfaceLost }) ? { ...message, isFailed: true } : message, now: Date.now() }
-        }
         const sendMessage = (input: Record<string, unknown>, agent: string) => {
           try {
             const receipt = messaging.act('send', input, Date.now())
-            return json(res, 200, { note: statusNote(receipt), ...receiptAnswer(receipt) })
+            return json(res, 200, { note: statusNote(receipt), receipt })
           } catch (error) {
             // A second answer to a question whose first is still open says another answer went first, with that one's
             // status line (#1843, B3.2, B4).
             const first = (error as { receipt?: ReturnType<typeof messaging.act> } | null)?.receipt
-            if (error instanceof Error && error.message === 'ANSWER_OPEN' && first !== undefined) return json(res, 409, { note: o.s.statusAnswerOpen(statusNote(first)), ...receiptAnswer(first) })
+            if (error instanceof Error && error.message === 'ANSWER_OPEN' && first !== undefined) return json(res, 409, { note: o.s.statusAnswerOpen(statusNote(first)), receipt: first })
             const code = (error as { code?: unknown } | null)?.code
             if (['EPERM', 'EBUSY', 'EAGAIN'].includes(String(code))) return json(res, 503, { error: 'MESSAGE_STORE_BUSY' })
             const decision = (error as { decision?: SendDecision } | null)?.decision
@@ -1826,11 +1821,10 @@ export const startServer = (o: ServeOptions): void => {
         for (const [id, one] of pages) if (now - one.at < PAGE_STALE_MS) movedWaiting.add(id)
       }
       json(res, 200, moved ? { waiting: movedWaiting.size } : {})
-      if (movedWaiting.size > 0) stop(true)
+      if (moved && movedWaiting.size > 0) stop(true)
       else setImmediate(() => stop())
       return
     }
-    // A link for a board that is not moving: no tab waits for one.
     if (url.pathname === '/api/moved-to') return json(res, 409, {})
     return json(res, 404, {})
   }

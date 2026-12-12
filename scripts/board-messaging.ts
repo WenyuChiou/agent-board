@@ -226,6 +226,19 @@ export const checkStoreFile = (directory: string, now: number): { mark: string |
   return { mark: createHash('sha256').update(found.text, 'utf8').digest('hex') }
 }
 
+// What a board makes of the stored messages as it opens the store. The board before it tells its tab the same (#2146).
+const messagesAtStart = (saved: MessageState, now: number): MessageState => {
+  // Before a mailbox that ran out refuses what it held: a message a hook was handed reads Unsure, not undelivered (#1407).
+  let state = expireMailboxes(restartMessages(saved, now), now)
+  // A message an automatic receiver left queued keeps its stamp across a restart of the hub; expire() refuses it on time.
+  // A lapsed mailbox's queued message stays queued for its session's return, with no time limit (#1432).
+  for (const id of new Set(state.messages.map(one => one.target))) {
+    const isLapsed = isMailboxTarget(id) && state.messages.some(one => one.target === id && one.status === 'queued' && one.lapsedAt !== undefined)
+    if (!state.mailboxes?.some(one => one.id === id)) state = disconnectMessages(state, id, now, isLapsed ? 'lapsed' : state.messages.some(one => one.target === id && one.status === 'queued' && one.leftAt !== undefined))
+  }
+  return state
+}
+
 const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDefault = false, gate?: MessageGate) => {
   let isClosed = false
   let isPublished = false
@@ -354,16 +367,7 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
     }
     if (existsSync(file)) {
       if (!lstatSync(file).isFile() || lstatSync(file).isSymbolicLink()) throw new Error('UNSAFE_MESSAGE_FILE')
-      state = parseStored(readFileSync(file, 'utf8'), Date.now())
-      // Before a mailbox that ran out refuses what it held: a message a hook was handed reads Unsure, not undelivered (#1407).
-      state = restartMessages(state, Date.now())
-      state = expireMailboxes(state, Date.now())
-      // A message an automatic receiver left queued keeps its stamp across a restart of the hub; expire() refuses it on time.
-      // A lapsed mailbox's queued message stays queued for its session's return, with no time limit (#1432).
-      for (const id of new Set(state.messages.map(one => one.target))) {
-        const isLapsed = isMailboxTarget(id) && state.messages.some(one => one.target === id && one.status === 'queued' && one.lapsedAt !== undefined)
-        if (!state.mailboxes?.some(one => one.id === id)) state = disconnectMessages(state, id, Date.now(), isLapsed ? 'lapsed' : state.messages.some(one => one.target === id && one.status === 'queued' && one.leftAt !== undefined))
-      }
+      state = messagesAtStart(parseStored(readFileSync(file, 'utf8'), Date.now()), Date.now())
       // Persist reconciliation even if a server closes before a browser polls it again.
       const next = state
       state = { messages: [] }
@@ -454,6 +458,8 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
         }
       }
     },
+    // The messages as this board has them or, with isNext, as the next one will (#2146): from memory, so also once closed.
+    messages: (now: number, isNext: boolean) => shownMessages(isNext ? messagesAtStart(state, now) : state),
     // done: what the board reads of its Done tasks (doneSettle in hooks/serve.ts), given by a caller that has just read the
     // board, so a hook's take never waits on a read of the board file (#2431). An answer a finished task's last turn did not
     // take is refused here, saved as every other change is.
