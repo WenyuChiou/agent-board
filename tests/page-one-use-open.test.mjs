@@ -2081,7 +2081,8 @@ test('until its code is traded, a page shown again, a tab coming back and a pres
     const origin = `http://127.0.0.1:${holding.address().port}`
     const served = await (await fetch(new URL('/', board.origin))).text()
     // The runner keeps no listeners for the document and runs every timer whatever its delay. So, for this page: a
-    // window event fires its visibilitychange listeners, and a timer as long as the trade's limit never runs.
+    // window event fires its visibilitychange listeners, and no timer of 10 s or more ever runs in this test. 10 s is
+    // the trade's limit, REDEEM_MS in the page script (hooks/serve.ts).
     assert.equal(served.split("'use strict';").length, 2, 'one place to add them')
     const html = served.replace("'use strict';", `'use strict';
       var tabListeners = [];
@@ -2325,7 +2326,13 @@ test('the network page cannot trade the code of the board\'s window, which this 
       const refused = await redeem(new URL(opened.body.url).origin, code)
       assert.equal(refused.status, 403)
       assert.deepEqual(await refused.json(), {})
-    } else t.diagnostic('No private network address: the network listener is untested.')
+    } else {
+      // Only the board's own "no network address" answer may leave the listener untested: one that failed to start
+      // is refused with the same status and another note.
+      assert.equal(opened.status, 409)
+      assert.equal(opened.body.note, EN.serveLanNone)
+      t.diagnostic('No private network address: the network listener is untested.')
+    }
     const traded = await redeem(origin, code)
     assert.equal(traded.status, 200)
     assert.equal(typeof (await traded.json()).session, 'string')
