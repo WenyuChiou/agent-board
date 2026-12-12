@@ -200,6 +200,21 @@ const writeSamples = (dir, samples) => {
 }
 // The numbers of the line a minute has for `what`, one for each second.
 const seconds = (stdout, what, minute) => stdout.split(/\r?\n/).find(line => line.startsWith(`${what} ${minute}Z, `))?.split(': ')[1].split(' ')
+// The real loop, run from a copy of the script with each [from, to] in `changes` made: to that copy, this Windows is another one.
+const samplesOfChanged = async (dir, changes) => {
+  let text = readFileSync(script, 'utf8')
+  for (const [from, to] of changes) {
+    assert.equal(text.split(from).length, 2, `${from} is in the script once`)
+    text = text.replace(from, () => to)
+  }
+  const copy = join(dir, 'ci-sampler.ps1')
+  writeFileSync(copy, text)
+  const code = await runLoop(dir, ['-GapMs', '60000', '-SampleMs', '0'], () => aliveOf(dir)?.ticks >= 1, copy)
+  assert.equal(code, 0)
+  const samples = readFileSync(join(dir, 'samples.jsonl'), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line))
+  assert.ok(samples.length >= 1)
+  return samples
+}
 const printedSamples = stdout => stdout.split(/\r?\n/).filter(line => line.startsWith('sample ')).map(line => JSON.parse(line.slice(7)))
 
 test('#1786: a silence of the claude processes is printed at stop with its wall-clock times, and the samples around it', { skip }, () => {
@@ -327,17 +342,8 @@ test('#1786: when the last samples cannot be saved after earlier ones were, stop
 test('#1786: what Windows does not give, or gives in another layout, is recorded as unknown, not as 0, and adds no gap', { skip }, async () => {
   const dir = scratch()
   try {
-    // A copy of the sampler that looks for one process field where another is, and asks the disks a request they do not
-    // know: to it, this Windows has another layout and no disk counters.
-    const text = readFileSync(script, 'utf8')
-    const other = text.replace('ReadBytes = 232', 'ReadBytes = 224').replace('DiskPerformance = 0x70020', 'DiskPerformance = 0')
-    assert.equal(other.length, text.length - 6, 'both were changed')
-    const copy = join(dir, 'ci-sampler.ps1')
-    writeFileSync(copy, other)
-    const code = await runLoop(dir, ['-GapMs', '60000', '-SampleMs', '0'], () => aliveOf(dir)?.ticks >= 1, copy)
-    assert.equal(code, 0)
-    const samples = readFileSync(join(dir, 'samples.jsonl'), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line))
-    assert.ok(samples.length >= 1)
+    // One process field is looked for where another is, and the disks get a request they do not know.
+    const samples = await samplesOfChanged(dir, [['ReadBytes = 232', 'ReadBytes = 224'], ['DiskPerformance = 0x70020', 'DiskPerformance = 0']])
     for (const one of samples) {
       assert.deepEqual([one.claude, one.claudeCpuMs, one.processes], [null, null, null])
       for (const disk of one.disks ?? []) assert.deepEqual([disk.queue, disk.busyPct, disk.readKB, disk.writeKB], [null, null, null, null])
@@ -353,6 +359,50 @@ test('#1786: what Windows does not give, or gives in another layout, is recorded
       const shown = new Set(seconds(stopped.stdout, what, samples[0].at.slice(0, 16)))
       assert.ok(shown.delete('?') && shown.delete('.') && shown.size === 0, `${what}: unknown where there is a sample, nothing elsewhere: ${stopped.stdout}`)
     }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('#1786: a process list whose names do not read right is unknown, not one without claude processes', { skip }, async () => {
+  const dir = scratch()
+  try {
+    // The length of a name's buffer, with its closing zero, instead of the length of the name.
+    for (const one of await samplesOfChanged(dir, [['NameLength = 56', 'NameLength = 58']])) assert.deepEqual([one.claude, one.claudeCpuMs, one.processes], [null, null, null])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('#1786: a disk that cannot be opened is in every sample as unknown, beside the disks that can', { skip }, async () => {
+  const dir = scratch()
+  try {
+    // The second disk is a folder, which Windows refuses to open as one. The process list is unknown too, so that the lines a minute are printed.
+    const samples = await samplesOfChanged(dir, [['@"\\\\.\\PhysicalDrive" + i', `i == 1 ? @"${process.env.SystemRoot}" : @"\\\\.\\PhysicalDrive" + i`], ['ReadBytes = 232', 'ReadBytes = 224']])
+    for (const one of samples) {
+      const [first, second] = [0, 1].map(id => one.disks.find(disk => disk.id === id))
+      for (const field of ['queue', 'busyPct', 'readKB', 'writeKB']) assert.equal(typeof first?.[field], 'number', `${field} of the disk that can be read`)
+      assert.deepEqual(second, { id: 1, queue: null, busyPct: null, readKB: null, writeKB: null })
+    }
+    const real = stop(dir)
+    assert.equal(real.status, 0, real.stderr)
+    const shown = seconds(real.stdout, 'disk', samples[0].at.slice(0, 16)).filter(one => one !== '.')
+    assert.ok(shown.length >= 1 && shown.every(one => /^\d+\/\d+\?$/.test(one)), real.stdout)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('#1786: the disk line marks a second in which one disk is unknown, and mixes no numbers of it with another disk', { skip }, () => {
+  const dir = scratch()
+  try {
+    // Disk 1 fails for a second. In the next its queue is known again, but not its busy share, which counts from the second before.
+    const disk = (id, queue, busyPct) => ({ id, queue, busyPct, readKB: 0, writeKB: 0 })
+    const second = [[disk(0, 0, 1), disk(1, 7, 90)], [disk(0, 0, 1), disk(1, null, null)], [disk(0, 0, 1), disk(1, 7, null)], [disk(0, 0, 1), disk(1, 6, 80)], [disk(0, null, null), disk(1, null, null)], null]
+    writeSamples(dir, second.map((disks, i) => sample(i, 1500, { disks })))
+    const stopped = stop(dir)
+    assert.equal(stopped.status, 0, stopped.stderr)
+    assert.deepEqual(seconds(stopped.stdout, 'disk', '2026-01-31T05:39').slice(20, 27), ['7/90', '0/1?', '0/1?', '6/80', '?', '?', '.'])
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -374,7 +424,7 @@ test('#1786: the loop samples the system, each disk, and what the claude process
         fs.writeFileSync(folder + '/written', Buffer.alloc(8 << 20))
         require('node:crypto').pbkdf2Sync('a', 'b', 200000, 64, 'sha512')
         fs.writeFileSync(folder + '/worked', '')
-      }, 50)
+      }, 50).unref()
     }`
   const children = ['worker', ''].map(role => spawn(program, ['-e', work, dir, role], { stdio: ['pipe', 'ignore', 'inherit'], windowsHide: true }))
   const exits = children.map(child => new Promise(done => child.on('exit', done)))
