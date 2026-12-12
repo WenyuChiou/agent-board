@@ -217,6 +217,12 @@ message follows the board's answer in the same turn. The hook checks the end of 
 history and tells Codex to follow your typed message if it has yet to act on the board's
 answer. Updating the 610-second `Stop` definition requires trusting that definition once.
 
+The hook prints the answer only after the board has saved, and confirmed, that it is about to.
+An answer claimed into the wait without that mark never reached the app: when its 30-second
+lease ends, the hook gives it back, or the board restarts, it is queued again for app quit.
+With the mark it may have reached the app, so it reads Unsure (`HOLDER_LOST` or
+`BOARD_RESTARTED`) and is never handed out again.
+
 ## Background resume
 
 For CLIs that have no external wake transport into an already-open session, a board message

@@ -302,6 +302,69 @@ test('route H: the app-quit receiver takes nothing while a Codex app wait can st
   assert.deepEqual(c.deliveries.map(one => [one.id, one.ref]), [['AB-APP-H', c.waiter.ref]])
 }, { drawnInitially: false }))
 
+// A board that stops without a word: a new one opens on the message file as it was at that moment.
+const afterCrash = async (c, run) => {
+  const dir = mkdtempSync(join(tmpdir(), 'codex-app-crash-'))
+  fs.copyFileSync(join(c.dir, 'messages.json'), join(dir, 'messages.json'))
+  const hub = openTestMessaging(dir, false, { routes: RECEIVER_ROUTES, stateOfSession: () => 'idle' })
+  try {
+    const at = Date.now()
+    const message = () => hub.snapshot(at).messages.find(one => one.id === 'AB-APP-H')
+    const take = () => {
+      const receiver = hub.act('register', { agent: 'codex', session: c.session, surface: SURFACE_IDS.codexApp, turn: 'session', scope: 'session' }, at)
+      const texts = hub.act('poll', { connection: receiver.id, secret: receiver.secret, turn: receiver.turn }, at).messages.map(one => one.text)
+      hub.act('disconnect', { connection: receiver.id, secret: receiver.secret, turn: receiver.turn }, at)
+      return texts
+    }
+    await run({ hub, at, message, take })
+  } finally { hub.close(); rmSync(dir, { recursive: true, force: true }) }
+}
+
+test('route H: a board that stops before the printed mark leaves the answer queued for app quit, and one that stops after it leaves Unsure', async () => {
+  // Claimed into the wait, not marked: the hook prints only after a confirmed mark, so the host never got the answer.
+  await appWaitCase(async c => {
+    c.press(c.now + 2)
+    const [one] = c.deliveries
+    await afterCrash(c, ({ hub, at, message, take }) => {
+      const back = message()
+      assert.deepEqual([back.status, back.error, back.line, back.ref, back.awaitsStart], ['queued', '', 'reopen', undefined, undefined])
+      // The old hook's late mark is refused, so it prints nothing; the app-quit receiver gets the answer once.
+      assert.throws(() => hub.act('mailbox-printed', { agent: 'codex', session: c.session, id: one.id, nonce: one.nonce, ref: one.ref }, at), /CLAIM_LOST/)
+      assert.deepEqual([take(), take()], [['Use blue.'], []])
+    })
+  })
+  // Marked: the output may have reached the host, so nothing hands the answer out again.
+  await appWaitCase(async c => {
+    c.press(c.now + 2)
+    c.mark(c.deliveries[0], c.now + 3)
+    await afterCrash(c, ({ message, take }) => {
+      assert.deepEqual([message().status, message().error], ['uncertain', 'BOARD_RESTARTED'])
+      assert.deepEqual(take(), [])
+    })
+  })
+})
+
+test('route H: an answer given back unprinted stays queued for app quit across a board restart', () => appWaitCase(async c => {
+  c.press(c.now + 2)
+  c.close(c.now + 3)
+  assert.equal(c.message(c.now + 3).status, 'queued')
+  await afterCrash(c, ({ message, take }) => {
+    assert.deepEqual([message().status, message().error, message().line], ['queued', '', 'reopen'])
+    assert.deepEqual([take(), take()], [['Use blue.'], []])
+  })
+}))
+
+test('route H: a claim never marked printed goes back to the queue when its lease ends, and its late mark is refused', () => appWaitCase(c => {
+  c.press(c.now + 2)
+  const [one] = c.deliveries
+  const at = c.now + 2 + MAILBOX_LEASE_MS
+  assert.equal(c.message(at - 1).status, 'uncertain')
+  assert.deepEqual([c.message(at).status, c.message(at).error, c.message(at).line], ['queued', '', 'reopen'])
+  assert.throws(() => c.mark(one, at + 1), /CLAIM_LOST/)
+  c.close(at + 2)
+  assert.deepEqual([c.message(at + 2).status, c.deliveries.length], ['queued', 1])
+}))
+
 test('repeated page messaging snapshots check the store without starting Windows ACL commands', t => {
   const dir = mkdtempSync(join(tmpdir(), 'message-snapshot-acl-'))
   let hub
@@ -11561,14 +11624,14 @@ const shapeStart = async () => {
     } catch (error) { reject(error) }
   })
   const url = new URL(address)
-  const call = async (path, body) => {
+  const call = async (path, body, extra = {}) => {
     // A long synchronous test can leave Undici's idle socket timer behind the server's.
-    const headers = { 'x-board-token': url.searchParams.get('t'), 'content-type': 'application/json', connection: 'close' }
+    const headers = { 'x-board-token': url.searchParams.get('t'), 'content-type': 'application/json', connection: 'close', ...extra }
     const requestPath = body === undefined && path === '/api/board' ? '/api/board?shelves=all' : path
     const response = await fetch(new URL(requestPath, url), { method: body === undefined ? 'GET' : 'POST', headers, body: body === undefined ? undefined : JSON.stringify(body) })
     return { status: response.status, body: await response.json() }
   }
-  shapeServer = { dir, messages, call, stoppedPromise }
+  shapeServer = { dir, messages, address, call, stoppedPromise }
   return shapeServer
 }
 after(async () => {
@@ -11675,6 +11738,40 @@ test('shape 08: stale turn is refused on the card and direct API', async () => {
   assert.equal((await w.press('shape-stale-card', { ...w.target, turn: 'old-turn' })).status, 409)
   const result = await w.direct('shape-stale-api', { turn: 'old-turn' })
   assert.deepEqual([result.status, result.body.error], [409, 'STALE_TURN'])
+})
+test('route H: the page binds a wait over HTTP, every answer about its card names the wait, and the press reaches the hook', async () => {
+  const w = await shapeCase(), realFile = shapeFile, session = shapeSession(), hostTurn = 'http-turn', questionToken = `${'a'.repeat(64)}:1`
+  const { waitForCodexAnswer } = await import('../scripts/board-messaging.ts')
+  const owner = join(w.messages, 'server.owner')
+  const asPage = (path, body) => w.call(path, body, { 'x-board-page': 'codex-wait-page', 'x-board-visible': '1' })
+  shapeRoutes.splice(0, shapeRoutes.length, ...RECEIVER_ROUTES)
+  shapeFile = `## Synthetic\n<!-- auto session=abcdef09 agent=codex resume=${session} state=waiting updated=${new Date().toISOString()} -->\n### Codex app card\n- [?] Blue or green?\n<!-- question=${questionToken} -->\n<!-- /auto session=abcdef09 -->\n`
+  shapeViewTransform = view => ({ ...view, waiting: view.waiting.map(one => ({ ...one, questionId: 'http-question' })) })
+  try {
+    const live = (await w.call('/api/messages/register', { agent: 'codex', session, surface: SURFACE_IDS.codexApp, turn: 'session', scope: 'session' })).body
+    const card = async () => (await asPage('/api/board?shelves=all')).body.model.asks.find(one => one.agent === 'codex')
+    const before = await card()
+    assert.equal(before.delivery.hostTurn, undefined)
+    await pause(5)
+    // The record of the running board that `--serve` writes and the hook reads its address from.
+    writeFileSync(owner, JSON.stringify({ pid: process.pid, url: w.address }))
+    const answer = waitForCodexAnswer(w.messages, { session, hostTurn, started: Date.now(), questionToken }, Date.now() + 10_000)
+    const offered = await waitFor(async () => { const one = await card(); return one.delivery.hostTurn === undefined ? undefined : one })
+    assert.equal(offered.codexWaitUntil, undefined)
+    assert.equal((await asPage('/api/codex-wait-page', { drawn: [{ session, hostTurn, question: offered.questionId }] })).status, 200)
+    const bound = await card()
+    assert.ok(bound.codexWaitUntil > Date.now())
+    // The same card asked for alone names the same wait as the list does.
+    const alone = (await w.call(`/api/item?key=${encodeURIComponent(bound.key)}`)).body.item
+    assert.deepEqual([alone.delivery, alone.codexWaitUntil], [bound.delivery, bound.codexWaitUntil])
+    const sent = await w.call('/api/act', { type: 'message', id: 'AB-HTTP-H', key: bound.key, fp: bound.fp, session, connection: live.id, turn: 'session', hostTurn, asked: bound.text, text: 'Blue.' })
+    assert.equal(sent.status, 200)
+    const handed = await answer
+    assert.equal(handed.message.text, 'Blue.')
+    handed.close()
+    await waitFor(async () => (await w.call('/api/board')).body.messaging.messages.find(one => one.id === 'AB-HTTP-H').status === 'queued')
+    assert.equal((await w.remove('AB-HTTP-H')).status, 200)
+  } finally { shapeFile = realFile; shapeViewTransform = view => view; rmSync(owner, { force: true }) }
 })
 test('shape 09: a mailbox without a board row or question is Copy', async () => {
   const w = await shapeCase({ agent: 'deepseek', kind: 'mailbox', surface: 'Web', rows: false })

@@ -361,14 +361,15 @@ const openClaimedMessaging = (root: string, claim: MessageStoreClaim, isFreshDef
     }
   }
   const codexBox = (session: string) => state.mailboxes?.find(one => one.id === mailboxId('codex', session))
-  // A Codex app wait's claim goes back to the queue for app quit, without the mark that it was never printed.
+  // A Codex app wait's claim goes back to the queue for app quit, without the mark that it was never printed, and without its
+  // ACK code: no host saw it, and a board start reads a queued hook message with a code as one a host may have (#1407).
   const giveBackCodex = (session: string, ref: string, now: number, isUnsent = false): void => {
     const released = releaseMailboxMessage(state, 'codex', session, ref, now, isUnsent)
     if (released === state) return
     save({ ...released, messages: released.messages.map((message, index) => {
       if (message === state.messages[index]) return message
       const { awaitsStart: _unprinted, ...queued } = message
-      return queued
+      return { ...queued, nonce: '' }
     }) }, now)
   }
   const codexWait = createCodexAppWait((one, question, now) => {
