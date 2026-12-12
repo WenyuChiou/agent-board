@@ -2667,34 +2667,43 @@ describe('agy give-back when the hook ends with it unanswered (#2084)', { concur
   }))
 })
 
-test("agy hold gives back an answer queued before the turn ended when agy logs more than one look reads as the hook claims it", () => fixture('antigravity-cli', async f => {
-  f.say('Blue or green?')
-  f.writeWaitingBlock()
-  let isBusy = false
-  const srv = await f.startStandInServer(100, {
-    // agy's log grows by more than 16 MiB while the hook's first look waits for the board's answer: more than one look reads. It
-    // grows once the board took the look, and by setting its size, not by writing 17 MiB, so the board still answers within the
-    // look's 150 ms: a write of that size took up to 359 ms on a loaded machine, and the look then timed out (#2183).
-    onApplied: action => {
-      if (action === 'mailbox-turn' && !isBusy) {
-        isBusy = true
-        truncateSync(f.agyLog, statSync(f.agyLog).size + 17 * 1_048_576)
-      }
-      return null
-    },
-  })
-  srv.queueReply('msg-before-busy-log', 'Blue before a busy log')
-  const res = await f.spawnAsync('StopWait', {}, { deadlineMs: 9000 })
-  assert.equal(res.status, 0, res.stderr)
-  assert.ok(isBusy)
-  assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
-  assert.ok(srv.mailboxTurnCalls[0]?.hasMessage, 'the first look claimed the answer')
-  // The hook read that claim, so it was the hold's give-back, not the look's own hand-back of a claim it stopped waiting for
-  // (#990), that put the answer back.
-  assert.doesNotMatch(res.stderr, /mailbox deferred/, 'the first look\'s answer reached the hook')
-  assert.equal(srv.storeState().messages.find(one => one.id === 'msg-before-busy-log').status, 'queued')
-  assert.equal(srv.pingCount, 0)
-}))
+test("agy hold gives back an answer queued before the turn ended when agy logs more than one look reads as the hook claims it", async () => {
+  // The look waits 150 ms for the board, and here the board runs in the test process: when that process does not get to run for
+  // so long (#2205), the hook stops waiting and the look hands the claim back itself (#990), so the hold's own give-back is
+  // never reached. Such a try says nothing about it, and another one is made in a new world.
+  let isReached = false
+  for (let tries = 0; tries < 5 && !isReached; tries += 1) {
+    await fixture('antigravity-cli', async f => {
+      f.say('Blue or green?')
+      f.writeWaitingBlock()
+      let isBusy = false
+      const srv = await f.startStandInServer(100, {
+        // agy's log grows by more than 16 MiB while the hook's first look waits for the board's answer: more than one look reads. It
+        // grows once the board took the look, and by setting its size, not by writing 17 MiB, so the board still answers within the
+        // look's 150 ms: a write of that size took up to 359 ms on a loaded machine, and the look then timed out (#2183).
+        onApplied: action => {
+          if (action === 'mailbox-turn' && !isBusy) {
+            isBusy = true
+            truncateSync(f.agyLog, statSync(f.agyLog).size + 17 * 1_048_576)
+          }
+          return null
+        },
+      })
+      srv.queueReply('msg-before-busy-log', 'Blue before a busy log')
+      const res = await f.spawnAsync('StopWait', {}, { deadlineMs: 9000 })
+      assert.equal(res.status, 0, res.stderr)
+      // Said only by a look that stopped waiting; from here on the hook read the claim, so the give-back is the hold's.
+      if (/mailbox deferred/.test(res.stderr)) return
+      isReached = true
+      assert.ok(isBusy)
+      assert.deepEqual(JSON.parse(res.stdout.trim() || '{}'), {})
+      assert.ok(srv.mailboxTurnCalls[0]?.hasMessage, 'the first look claimed the answer')
+      assert.equal(srv.storeState().messages.find(one => one.id === 'msg-before-busy-log').status, 'queued')
+      assert.equal(srv.pingCount, 0)
+    })
+  }
+  assert.ok(isReached, 'the first look\'s answer reached the hook')
+})
 
 test("agy hold gives back an answer queued before the turn ended when agy's log can no longer be read as the hook claims it", () => fixture('antigravity-cli', async f => {
   f.say('Blue or green?')
