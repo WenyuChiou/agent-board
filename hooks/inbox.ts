@@ -468,14 +468,23 @@ const BOARD_HEADS = wordsOf(s => [
   `● ${s.mostNeeded}`, ...[s.boardInbox, s.chatPendingReports].flatMap(words => [`● ${words}`, `◐ ${words}`]),
   ...['', s.justNow, s.yesterday, s.minutesAgo(2), s.hoursAgo(2), s.daysAgo(1), s.daysAgo(2)].map(when => s.backgroundRuns(2, when)),
 ])
-// The shelves whose entries are tasks, when they are open.
-const ROW_SHELVES = wordsOf(s => [s.idleCount(2), s.stoppedCount(2)])
+// What is below an entry: nothing, one line of a report, a question after the kind of answer it wants, a task's status
+// and then its steps, or questions as they were asked.
+type BoardBelow = 'nothing' | 'report' | 'ask' | 'task' | 'questions'
+// What is below the entries of each heading. An open shelf has a task's status on the board and its questions in a chat.
+const HEADS_BELOW: ReadonlyArray<readonly [ReadonlySet<string>, BoardBelow | 'shelf']> = [
+  [wordsOf(s => [`⚑ ${s.sectionDue}`]), 'nothing'],
+  [wordsOf(s => [s.boardInbox, s.chatPendingReports].flatMap(words => [`● ${words}`, `◐ ${words}`])), 'report'],
+  [wordsOf(s => [s.idleCount(2), s.stoppedCount(2)]), 'shelf'],
+  [wordsOf(s => [s.sectionRecent, `${s.sectionQuestionReminders} (2)`, `${s.sectionOlderQuestions} (2)`]), 'questions'],
+]
 // How many entries a section left out, the last of its lines; and how many the whole chat board did, the last line it prints.
 const SECTION_COUNTS = wordsOf(s => [s.groupMore(2), s.hiddenCount(2)])
 const CHAT_MORE = wordsOf(s => [s.chatMore(2)])
 // A task done today, in the weekly report's words: `✓ <project> · <task>: <steps>`, or cut before the colon. An agent
 // tells its own work with ✓ too, so these are the board's only as its last lines, in one piece.
 const DONE_LINE = /^✓ \S.* · .*(?:: \S|：\S|…$)/
+const isDoneLine = (line: string): boolean => DONE_LINE.test(line) || line.startsWith('✓ ') && isCut(line)
 const anyOf = (words: (s: Strings) => string[]): string => Object.values(STRINGS).flatMap(words).map(one => escapeWords(anyNumber(one))).join('|')
 // A task of the chat board, its numbers read as one sign: `▸ <project> › <task> …`, or one name when the task is called
 // as its project is, then when it is due, that it was answered, its next step and its runs.
@@ -491,48 +500,59 @@ const STEP = /^ {4}[✓▸○●◐!–] /
 const BULLET = /^[ \t]*[-*+•◦‣]\s/
 // Every mark agents write a list with, the check marks and the Chinese `1、` among them (#2471).
 const LIST_ITEM = /^[ \t]*(?:(?:[-*+•◦‣·–—✓✔☑]|\d+[.)])\s|✅|\d+、)/m
-const isListDetail = (line: string): boolean => !STEP.test(line) && (LIST_ITEM.test(line) || BULLET.test(line))
+const isListed = (line: string): boolean => LIST_ITEM.test(line) || BULLET.test(line)
+// A line cut to the board's width, which is 80 columns for an agent's tool, where a name can end before what follows it.
+const isCut = (line: string): boolean => line.endsWith('…') && weight(line) >= 70
 // The longest line either prints: a chat line, where no character takes less than one column.
 const BOARD_COLUMNS = 200
-// The most lines an entry has before its steps: its status, a message, its runs, what it is about, and where to answer.
+// The most lines a task has before its steps: its status, its messages, its runs and what it is about. A task's open
+// questions have no such limit on the board, but past this many lines a report told under it is the likelier reading.
 const DETAILS_MAX = 5
 
 // What a line of the board is, by itself and by the one above it, or null for a line that is not the board's. `edge`
 // is a blank line or one at the left edge, with nothing of its own below it; `over` is a blank one after the last part.
 type BoardPart = 'edge' | 'head' | 'task' | 'entry' | 'detail' | 'count' | 'done' | 'over'
-const boardPart = (lines: readonly string[], at: number, above: BoardPart, names: ReadonlySet<string>): BoardPart | null => {
+const belowHead = (head: string): BoardBelow | 'shelf' => (head.startsWith('▸ ') ? 'task' : HEADS_BELOW.find(([heads]) => heads.has(anyNumber(head)))?.[1] ?? 'ask')
+// What is below one entry. A question that another agent asked in its turn has no task, and is in its own words; and on
+// an open shelf the board has the project and the task on two lines, a chat on one.
+const belowEntry = (entry: string, section: BoardBelow | 'shelf', above: BoardPart): BoardBelow => {
+  const hasTask = entry.includes(' › ')
+  if (section === 'shelf') return hasTask && above !== 'entry' ? 'questions' : 'task'
+  if (section === 'report') return CHAT_REPORT.test(entry) ? 'report' : 'nothing'
+
+  return section === 'ask' && !hasTask ? 'questions' : section
+}
+
+const boardPart = (lines: readonly string[], at: number, above: BoardPart, section: BoardBelow | 'shelf', names: ReadonlySet<string>): BoardPart | null => {
   const line = unstyled(lines[at] ?? '').trimEnd()
   if (line === '') return above === 'done' || above === 'over' ? 'over' : 'edge'
   if ([...line].length > BOARD_COLUMNS || /^\s*(?:```|~~~)/.test(line) || above === 'over') return null
-  if (above === 'done') return DONE_LINE.test(line.trim()) ? 'done' : null
+  if (above === 'done') return isDoneLine(line.trim()) ? 'done' : null
   if (DETAIL.test(line)) {
-    if (above !== 'entry' && above !== 'detail' && above !== 'task') return null
-    if (!isListDetail(line)) return 'detail'
-    const over = unstyled(lines[at - 1] ?? '')
-
-    // Like a list item reads the last line of another agent's report, right under it, or what a task is about, which
-    // comes after its status and before its steps.
-    return above === 'entry' && CHAT_REPORT.test(over) || above === 'detail' && !STEP.test(over) ? 'detail' : null
+    return above === 'entry' || above === 'detail' || above === 'task' ? 'detail' : null
   }
   const below = lines[at + 1] ?? ''
   const isTitleBelow = ENTRY.test(below) && DETAIL.test(lines[at + 2] ?? '')
   if (ENTRY.test(line)) {
     const words = line.trim()
     // The chat board's list of what was done today has no heading, only a blank line above it.
-    if (above === 'edge') return DONE_LINE.test(words) && (lines[at - 1] ?? '').trim() === '' ? 'done' : null
+    if (above === 'edge') return isDoneLine(words) && (lines[at - 1] ?? '').trim() === '' ? 'done' : null
     if (above === 'task') return null
     if (SECTION_COUNTS.has(anyNumber(words))) return 'count'
     if (above === 'count') return null
-    const isNamed = / › | · [^:]*: |…$/.test(words) && !LIST_ITEM.test(line)
+    // An entry names its project, or is a project over its first task on an open shelf, or has its details below it: a
+    // task's status comes before its steps, and another agent's report can read like one.
+    const isNamed = / › | · [^:]*: /.test(words) || isCut(line)
 
-    // An entry has its details below it, or is a project over its first task on an open shelf, or names its project (a
-    // long name is cut before the task's).
-    return DETAIL.test(below) || isTitleBelow || isNamed ? 'entry' : null
+    const isTask = section === 'task' || section === 'shelf'
+
+    return isNamed || isTask && isTitleBelow || DETAIL.test(below) && !(isTask && STEP.test(below)) ? 'entry' : null
   }
   if (/^\s/.test(line)) return null
-  if (DONE_LINE.test(line)) return 'done'
+  if (isDoneLine(line)) return 'done'
   if (BOARD_LINES.has(anyNumber(line))) return 'edge'
   if (BOARD_HEADS.has(anyNumber(line)) || line.startsWith('▸ ') && isTitleBelow) return 'head'
+  if (/^[▸⚑] /.test(line) && isCut(line)) return 'task'
   const words = anyNumber(line)
   const task = CHAT_TASK.exec(words)
   if (task === null) return null
@@ -548,28 +568,43 @@ const boardEnd = (lines: readonly string[], from: number): number => {
   const today = Number(/✓\s*(\d+)/.exec(unstyled(lines[from - 1] ?? ''))?.[1] ?? 0)
   const names = new Set<string>()
   let above: BoardPart = 'edge'
-  let isRows = false
+  let section: BoardBelow | 'shelf' = 'ask'
+  let under: BoardBelow = 'ask'
   let details = 0
   let done = 0
-  // A task's title, or the line that says what it is about, can read like a list item, and an agent's own list can stand
-  // in its place. Such a line is the board's only in a project's rows, alone, and with more of the board below it.
+  // A name, a question as it was asked and what a task is about are the words of a person or an agent, so the board can
+  // print a line there that reads like a list item. An agent's own list can stand there too: it is the board's only
+  // alone, with more of the board below it. `unsure` is the first such line with nothing sure since, `listed` the last.
   let unsure = -1
   let listed = -1
   let at = from
   for (; at < lines.length; at += 1) {
     const line = unstyled(lines[at] ?? '').trimEnd()
-    const part = boardPart(lines, at, above, names)
-    if (part === null) break
-    if (part === 'head') isRows = line.startsWith('▸ ') || ROW_SHELVES.has(anyNumber(line))
-    if (part === 'task') isRows = false
-    if (part === 'entry') names.add(anyNumber(line).trim().split(/ [·›] /)[0] ?? '')
-    if (part === 'entry' ? BULLET.test(line) : part === 'detail' && above === 'detail' && isListDetail(line)) {
-      if (!isRows || listed === at - 1) break
+    const part = boardPart(lines, at, above, section, names)
+    if (part === null) {
+      if (CHAT_MORE.has(anyNumber(line))) unsure = -1
+      break
+    }
+    if (part === 'head') section = belowHead(line)
+    if (part === 'task') section = under = 'ask'
+    if (part === 'entry') {
+      under = belowEntry(line, section, above)
+      names.add(anyNumber(line).trim().split(/ [·›] /)[0] ?? '')
+    }
+    const isStep = part === 'detail' && under === 'task' && STEP.test(line)
+    // A report is one line, and nothing but steps follows a step.
+    const isAfterStep = under === 'task' && STEP.test(unstyled(lines[at - 1] ?? ''))
+    if (part === 'detail' && (under === 'nothing' || under === 'report' && above !== 'entry' || isAfterStep && !isStep)) break
+    // A report's last line is a list item as often as not, and a task's title can start with a number.
+    const isOwn = part === 'detail' ? isStep || under === 'report' : part !== 'entry' || !BULLET.test(line) && DETAIL.test(lines[at + 1] ?? '')
+    if (!isOwn && isListed(line)) {
+      const canBeListed = part === 'entry' || under === 'questions' || under === 'task' && above === 'detail'
+      if (!canBeListed || listed === at - 1) break
       listed = at
       if (unsure < 0) unsure = at
-    } else if (part === 'detail' ? STEP.test(line) : part !== 'entry' && line !== '') unsure = -1
+    } else if (isStep || part !== 'detail' && part !== 'entry' && line !== '') unsure = -1
     // More lines under one entry than the board prints there are a report told under it, from the first of them on.
-    details = part === 'detail' ? details + (STEP.test(line) ? 0 : 1) : 0
+    details = part === 'detail' ? details + (isStep ? 0 : 1) : 0
     if (details > DETAILS_MAX) {
       at -= DETAILS_MAX
       break
