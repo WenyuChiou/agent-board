@@ -22,7 +22,7 @@ import { RESUME } from './parse'
 import { isLiveAsk, PROJECT_SHOWN, relativeTime, replyHint, rowNeedsYou, wayBackText } from './view'
 import type { RowState as DerivedRowState } from './row-state'
 import type { AgentTarget, StepRef, TaskRef, View, WaitingItem } from './view'
-import type { Connection, HoldReason, Message, ReceiverRoutes, RouteLine, RowState, SendDecision } from './messaging'
+import type { Connection, DoneReport, HoldReason, Message, ReceiverRoutes, RouteLine, RowState, SendDecision } from './messaging'
 import { deliveryTargets } from './hook-messages'
 import { address, CODEX_LEAST_VERSION, ENDED_UNCERTAIN_ERRORS, holdRoutes, isEndedUncertain, isMailboxSurfaceLost, isMailboxTarget, isOpen, isRecordedRoute, sendDecision, sidecarRoutes, SURFACE_IDS, UNCONFIRMED } from './messaging'
 import { RECEIVER_ROUTES } from './receiver-routes'
@@ -116,6 +116,15 @@ export const sessionStates = (view: View): ((agent: string, session: string) => 
   }
 }
 export const sessionState = (view: View, agent: string, session: string): RowState | undefined => sessionStates(view)(agent, session)
+// What the board's store needs to refuse an answer that a turn ended without taking (#2431, settleDone in
+// hooks/messaging.ts): each agent session, its task Done or not, with the time its block said the turn was over, and whether
+// a question still has a card that shows its answer's status (Needs you, or the kept shelves, which carry it by question id).
+// A hidden card counts too: hiding a card (the page on the local network can) does not stop its question asking (#2445).
+export const doneSettle = (view: View): { reports: DoneReport[]; isShown: (questionId: string) => boolean } => {
+  const reports = view.turnEnds ?? []
+  const shown = new Set([...view.waiting, ...view.hidden, ...(view.reminder ?? []), ...(view.older ?? [])].flatMap(item => item.questionId === undefined ? [] : [item.questionId]))
+  return { reports, isShown: questionId => shown.has(questionId) }
+}
 const codexResumeHint = (agent: string, state: RowState | undefined, s: Strings): string => agent === 'codex' && state === 'ended' ? s.serveCodexResumePrompt : ''
 // Enrollment can lag the board opening; Copy-only active Codex cards explain the same next-turn limit either way.
 const codexCopyHint = (agent: string, state: RowState | undefined, s: Strings): string => agent === 'codex' && (state === 'idle' || state === 'working') ? s.serveCodexCopyHint : ''
@@ -367,7 +376,7 @@ export type ServeRetained = { key: string; canHide: boolean; unhideKey?: string;
 export type ServeTurn = { key: string; project: string; agent: string; text: string; isQuestion: boolean; info: string; at?: number; isClosed?: true }
 
 export type GroupOptions = { now: number; repoOf: RepoOf; versions: { board: string; package: string | null }; unreadable: readonly string[]; sendable?: ReadonlySet<string>; olderScript?: { update: 'setup' | 'plugin'; command?: string; lanCommand?: string } }
-type ServeDone = { project: string; title: string; line?: string; when: string; questions?: string[]; key?: string; agent?: string; isOwn?: true; surface?: string; dir?: string | null; at?: number; canArchive?: boolean; canConfirm?: boolean; resume?: string | null; fp?: string }
+type ServeDone = { project: string; title: string; line?: string; when: string; questions?: string[]; key?: string; agent?: string; isOwn?: true; surface?: string; dir?: string | null; at?: number; canArchive?: boolean; canConfirm?: boolean; resume?: string | null; fp?: string; receipt?: Receipt }
 type PageRef = { key: string; kind: 'question' | 'stuck' | 'task'; agent: string; project: string; repo: string; at: number; sourceKey?: string; waitsOnOthers?: true; isAnswerableEarlier?: true }
 type PageBucket = { counts: Bucket['counts']; cards: PageRef[]; open: PageRef[]; stopped: PageRef[]; done: PageRef[]; older: PageRef[]; olderLabel: string; waitingOthers: PageRef[]; waitingOthersLabel: string }
 type PageView = {
@@ -920,6 +929,9 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
       ...item,
       key: `row:${item.key}`,
       ...(doneSurface === undefined ? {} : { surface: doneSurface }),
+      // A Done row keeps the status of the last message to its session, as every other row does (#2431): an answer its
+      // last turn did not take reads Not delivered here once the board refuses it, instead of leaving with its card.
+      ...(isLan || item.isOwn ? {} : rowReceipt(item.agent, sessionId, messaging?.messages ?? [], group?.now ?? 0, s, undefined, isMessageSurfaceLost, messaging?.connections, item.at)),
       questions: item.questions?.map(question => [question.text, question.note].filter(Boolean).join(' — ')),
       ...doneFields(item.key),
     }
@@ -927,7 +939,7 @@ export const serveModel = (view: View, pending: readonly PendingTurn[], s: Strin
   const finishedByKey = new Map((model.finished ?? []).map(one => [one.key, one]))
   model.recent = view.recent.map((item, index) => {
     const finished = finishedByKey.get(`row:${item.key}`)
-    return { ...model.recent[index]!, key: `row:${item.key}`, ...(finished === undefined ? {} : { agent: finished.agent, ...(finished.isOwn ? { isOwn: true as const } : {}), ...(finished.surface === undefined ? {} : { surface: finished.surface }), dir: finished.dir, at: finished.at }), ...doneFields(item.key) }
+    return { ...model.recent[index]!, key: `row:${item.key}`, ...(finished === undefined ? {} : { agent: finished.agent, ...(finished.isOwn ? { isOwn: true as const } : {}), ...(finished.surface === undefined ? {} : { surface: finished.surface }), ...(finished.receipt === undefined ? {} : { receipt: finished.receipt }), dir: finished.dir, at: finished.at }), ...doneFields(item.key) }
   })
   model.agents = [...new Set(group.unreadable)].map(agent => ({ agent, unreadable: true }))
   const grouped = groupBoard(model, group.now, group.repoOf, s, group.sendable)
@@ -2130,6 +2142,9 @@ const PAGE_SCRIPT = String.raw`
   var offlineButtons = [];
   var since = null;
   var messageAttempts = {};
+  // The words of each message this page sent, by its id, for as long as the page is open: the store lets go of a finished
+  // message's words, and a row other than the one it was sent from (a Done row, #2431) has no sentLast of its own.
+  var sentText = {};
   // A send that gets no answer is tried again every 2 s for 30 s, the first try included (#1843, B3.1).
   var SEND_RETRY_MS = 2000, SEND_TRIES = 15;
   var latest = null;
@@ -2653,6 +2668,7 @@ const PAGE_SCRIPT = String.raw`
       // Other words are another message: a send of the earlier words still trying stops, and its answer says nothing.
       if (attempt) attempt.isStopped = true;
       attempt = messageAttempts[slot] = { id: 'AB-' + crypto.randomUUID(), text: text };
+      sentText[attempt.id] = text;
     }
     // Until the board answers, the card reads Sending, the same word for every route and agent (#1843, B4). The line it
     // leaves names this message, so the message's stored receipt replaces it on the next read of the board.
@@ -2798,7 +2814,7 @@ const PAGE_SCRIPT = String.raw`
     var isUnconfirmed = receipt.status === 'uncertain' || receipt.status === 'accepted' && error === 'DISCONNECTED';
     var last = key && sentLast[key];
     // The hub lets go of a finished message's words; this page may still hold them.
-    var words = receipt.text || (last ? last.text : '');
+    var words = receipt.text || (last ? last.text : '') || sentText[receipt.id] || '';
     var copyIt = words ? button(w('serveCopyMessage'), function () { copy(words, key); }, '', true) : null;
     var acts = isSurfaceLost ? add(el('div', 'acts'), copyIt, dismissButton(w('messageTakeBack'), receipt, key))
       : isStopped ? add(el('div', 'acts'), last && canSend ? button(w('serveRetry'), function () { last.again(); }) : null, copyIt)
@@ -2822,7 +2838,7 @@ const PAGE_SCRIPT = String.raw`
     // A wake the board saw start and nothing confirmed after 30 minutes (OpenCode): it is not sent again, and its words stay to copy.
     var isSentUnconfirmed = receipt.status === 'uncertain' && receipt.error === 'UNCONFIRMED';
     var last = key && sentLast[key];
-    var words = receipt.text || (last ? last.text : '');
+    var words = receipt.text || (last ? last.text : '') || sentText[receipt.id] || '';
     if (isSurfaceLost) {
       var acts = add(el('div', 'acts'), words ? button(w('serveCopyMessage'), function () { copy(words, key); }, '', true) : null, dismissButton(w('messageTakeBack'), receipt, key));
       return add(el('div', 'receipt-box'), lineEl, acts);
@@ -2830,7 +2846,10 @@ const PAGE_SCRIPT = String.raw`
     if (isSentUnconfirmed) {
       return words ? add(el('div', 'receipt-box'), lineEl, add(el('div', 'acts'), button(w('serveCopyMessage'), function () { copy(words, key); }, '', true))) : lineEl;
     }
-    if (!isFailed || !last) return lineEl;
+    if (!isFailed) return lineEl;
+    // A row the message was not sent from, such as the Done row of a task that finished without taking it (#2431), has no
+    // send of its own to repeat; the words this page sent stay to copy.
+    if (!last) return words ? add(el('div', 'receipt-box'), lineEl, add(el('div', 'acts'), button(w('serveCopyMessage'), function () { copy(words, key); }, '', true))) : lineEl;
     return add(el('div', 'receipt-box'), lineEl, add(el('div', 'acts'), button(w('serveRetry'), function () { last.again(); }), button(w('serveCopyMessage'), function () { copy(last.text, key); }, '', true)));
   }
   // The one reply box, on a card and in an open task: send modes go to the session (nativeAct or act), the rest copy.
@@ -4045,6 +4064,8 @@ const PAGE_SCRIPT = String.raw`
       if (row.canArchive || row.archiveNote) add(acts, button(w('serveArchive'), function () { act(key, 'archive', '', '', '', '', row.fp); }));
       if (row.canConfirm) add(acts, button(w('confirmDone'), function () { act(key, 'done', '', '', '', '', row.fp); }));
       if (acts.firstChild) add(inner, acts);
+      // A Done row keeps the status of the last message to its session, as a task row does (#2431).
+      if (row.receipt) add(inner, receiptLine(row.receipt, key, row.agent, false));
     }
     var isExpandable = inner.childNodes.length > 0;
     if (isExpandable) resultSlot(inner, key, row.fp, row.title || row.task);

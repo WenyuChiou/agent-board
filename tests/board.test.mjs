@@ -7183,7 +7183,11 @@ test('a Windows browser that exits with an error at once gives way to the next b
   return result.pid()
 }, t.signal))
 
-test('Windows page startup times out without leaving its child or ready files', { skip: process.platform !== 'win32', timeout: 25_000 }, async () => {
+// #2443: the timeout is the sum of this test's own bounds: the start may take up to 18 s (asserted below) and its command
+// is cut at 20 s (serveFailing), then up to 5 s wait for the child to stop, then up to 10 s of cleanup. Passing runs take
+// about 10.8 s; one run passed the old 25 s (27.3 s). Sized this way with the owner's approval of 2026-12-11 (RULES R6).
+const STARTUP_TEST_TIMEOUT_MS = 20_000 + 5_000 + 10_000
+test('Windows page startup times out without leaving its child or ready files', { skip: process.platform !== 'win32', timeout: STARTUP_TEST_TIMEOUT_MS }, async t => {
   const board = serveIn()
   const preload = join(board.dir, 'stall-child.cjs')
   const marker = join(board.dir, 'stalled.pid')
@@ -7194,6 +7198,9 @@ test('Windows page startup times out without leaving its child or ready files', 
     const began = performance.now()
     const { status, out } = await board.serveFailing()
     const elapsed = performance.now() - began
+    // #2443: one run passed its 25 s timeout (27.3 s) and its log held no word on where the time went; passing runs take
+    // about 10.8 s. These marks show, in the log of the next such run, whether the start, the stop or the cleanup was slow.
+    t.diagnostic(`startup command ms: ${Math.round(elapsed)}`)
     assert.ok(elapsed >= 9000 && elapsed < 18000, `startup ended after ${elapsed} ms`)
     assert.equal(out.trim(), EN.serveFailed(EN.serveNotStarted))
     assert.equal(status, 1, 'no page started, so the command exits 1 (#1292)')
@@ -7201,6 +7208,7 @@ test('Windows page startup times out without leaving its child or ready files', 
     pid = Number(readFileSync(marker, 'utf8'))
     for (let tries = 0; processAlive(pid) && tries < 50; tries++) await delay(100)
     assert.ok(!processAlive(pid), 'the timed-out child must stop')
+    t.diagnostic(`startup test ms until the child stopped: ${Math.round(performance.now() - began)}`)
     assert.ok(!readdirSync(resolve(board.served, '..')).some(name => name.startsWith('.agent-board-ready-')), 'startup files must be removed')
   } finally {
     if (pid === undefined && existsSync(marker)) pid = Number(readFileSync(marker, 'utf8'))
@@ -7535,6 +7543,79 @@ test('agent-board stop with a Send to Codex switch stops this file\'s page whate
     assert.equal((await stopCmd()).trim(), EN.serveNoneRunning)
   } finally {
     await board.end([])
+  }
+})
+
+test('stop against a running board of an older build sends one close request and says it stopped (#2435)', { timeout: 40_000 }, async () => {
+  const board = serveIn()
+  const requests = []
+  const fake = createServer((req, res) => {
+    requests.push([req.method, req.url, req.headers['x-board-token']])
+    if (req.url === '/api/ping') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ path: board.path, built: 'synthetic-earlier-build', allowResume: false }))
+    } else if (req.url === '/api/close') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end('{}')
+    } else {
+      res.writeHead(404)
+      res.end()
+    }
+  })
+  try {
+    await new Promise(done => fake.listen(0, '127.0.0.1', done))
+    const { port } = fake.address()
+    const url = `http://127.0.0.1:${port}/?t=synthetic-older`
+    addressFixture(board.served, JSON.stringify({ pid: process.pid, port, url, path: board.path, built: 'synthetic-earlier-build' }))
+    const result = await new Promise(done => {
+      execFile(process.execPath, [board.script, 'stop'], { env: board.env, encoding: 'utf8', timeout: 20_000 }, (error, stdout, stderr) => {
+        done({ code: error?.code ?? 0, stdout, stderr })
+      })
+    })
+    assert.equal(requests.filter(request => request[1] === '/api/close').length, 1, JSON.stringify(requests))
+    assert.equal(result.code, 0, result.stderr)
+    assert.equal(result.stdout.trim(), EN.serveStopped)
+    assert.ok(!existsSync(board.served), 'the address file went with the page')
+  } finally {
+    if (fake.listening) await new Promise(done => fake.close(done))
+    await fs.promises.rm(board.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  }
+})
+
+test('stop against a running board of an older build that refuses to close says it did not stop and exits 1 (#2435)', { timeout: 40_000 }, async () => {
+  const board = serveIn()
+  const requests = []
+  const fake = createServer((req, res) => {
+    requests.push([req.method, req.url, req.headers['x-board-token']])
+    if (req.url === '/api/ping') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ path: board.path, built: 'synthetic-earlier-build', allowResume: false }))
+    } else if (req.url === '/api/close') {
+      res.writeHead(409)
+      res.end()
+    } else {
+      res.writeHead(404)
+      res.end()
+    }
+  })
+  try {
+    await new Promise(done => fake.listen(0, '127.0.0.1', done))
+    const { port } = fake.address()
+    const url = `http://127.0.0.1:${port}/?t=synthetic-older-busy`
+    const address = JSON.stringify({ pid: process.pid, port, url, path: board.path, built: 'synthetic-earlier-build' })
+    addressFixture(board.served, address)
+    const result = await new Promise(done => {
+      execFile(process.execPath, [board.script, 'stop'], { env: board.env, encoding: 'utf8', timeout: 20_000 }, (error, stdout, stderr) => {
+        done({ code: error?.code ?? 0, stdout, stderr })
+      })
+    })
+    assert.equal(requests.filter(request => request[1] === '/api/close').length, 1, JSON.stringify(requests))
+    assert.equal(result.code, 1, result.stderr)
+    assert.equal(result.stdout.trim(), EN.serveNotStopped)
+    assert.equal(readFileSync(board.served, 'utf8'), address)
+  } finally {
+    if (fake.listening) await new Promise(done => fake.close(done))
+    await fs.promises.rm(board.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
   }
 })
 

@@ -157,7 +157,9 @@ const claudePlugin = (f, { installed, enabled }) => {
 
 test('Settings agent states follow their order in all three languages', () => {
   for (const words of [EN, ZH_TW, ZH_CN]) {
-    assert.deepEqual(settingsAgentState(true, true, true, true, words), { state: words.settingsAgentOnBoard, button: 'remove' })
+    // Hooks Codex has not approved wait for approval even when an old Codex card is in progress.md (#2433).
+    assert.deepEqual(settingsAgentState(true, true, true, true, words), { state: words.settingsAgentApproval, button: 'setup' })
+    assert.deepEqual(settingsAgentState(true, true, false, true, words), { state: words.settingsAgentOnBoard, button: 'remove' })
     assert.deepEqual(settingsAgentState(true, false, true, true, words), { state: words.settingsAgentApproval, button: 'setup' })
     assert.deepEqual(settingsAgentState(true, false, false, false, words), { state: words.settingsAgentStart, button: 'remove' })
     assert.deepEqual(settingsAgentState(false, true, false, true, words), { state: words.settingsAgentNotSetUp, button: 'setup' })
@@ -369,7 +371,7 @@ test('Settings detects real synthetic installs once, trusts Codex and Hermes, re
     assert.equal(before, 0)
     await getRows()
     writeFileSync(f.progress, readFileSync(f.progress, 'utf8') + block('codex', 'b2c3d4e5'))
-    assert.equal(row(await getRows(), 'codex').state, EN.settingsAgentOnBoard, 'an old block wins over untrusted hooks without waiting for detection')
+    assert.equal(row(await getRows(), 'codex').state, EN.settingsAgentApproval, 'untrusted hooks wait for approval even with an old Codex block, without waiting for detection (#2433)')
     assert.equal(checks(), before, 'polling does not query Codex')
     writeFileSync(f.progress, '# Progress\n\n## Synthetic project\n' + block('opencode'))
     const setup = board.call('POST', '/api/agents/setup', { agent: 'codex' })

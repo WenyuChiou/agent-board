@@ -297,6 +297,16 @@ const messageLine = (view: View, item: Messaged, s: Strings, o: BoardOptions): s
   return status === null ? null : `    ${paint(o)(TONE_INK[status.tone], fit(status.line, o.width - 6, isWideLang(s)))}`
 }
 
+// A Done task's session, for the status of the last message the board sent it, as the page's Done row shows it (#2431).
+const doneMessaged = (view: View, key: string): Messaged | undefined => {
+  const one = view.finished?.find(item => item.key === key)
+  return one === undefined || one.isOwn === true || one.sessionId === undefined ? undefined : { agent: one.agent, nativeSession: one.sessionId, at: one.at }
+}
+const doneMessageLine = (view: View, key: string, s: Strings, o: BoardOptions): string | null => {
+  const done = doneMessaged(view, key)
+  return done === undefined ? null : messageLine(view, done, s, o)
+}
+
 const fallbackMessageLine = (view: View, row: TaskRow, s: Strings, o: BoardOptions): string | null => {
   if (o.messaging === undefined) return null
   const shown = receiptMessage(o.messaging.messages, row.agent, row.nativeSession)
@@ -531,6 +541,8 @@ export const boardText = (view: View, pending: readonly PendingTurn[], s: String
     lines.push(c('done', s.sectionRecent))
     for (const item of recentList) {
       lines.push(`  ${cut(`${item.project} › ${item.title}${item.when ? ` · ${item.when}` : ''}`, o.width - 4)}`)
+      const message = doneMessageLine(view, item.key, s, o)
+      if (message !== null) lines.push(message)
       for (const question of item.questions ?? []) lines.push(`    ${cut(`${question.text}${question.note ? ` — ${question.note}` : ''}`, o.width - 6)}`)
     }
     lines.push('')
@@ -1334,6 +1346,8 @@ export const boardLayout = (view: View, pending: readonly PendingTurn[], state: 
       const from = lines.length
       lines.push(`${isHere ? c('accent', '›', true) : ' '} ${c('done', '✓')} ${titled(4, `${item.project} › ${item.title}`, item.when, isHere, 'quiet')}`)
       if (selectable !== undefined && (result?.key === selectable.key || host === selectable.key)) resultLines('    ')
+      const message = doneMessageLine(view, item.key, s, o)
+      if (message !== null) lines.push(message)
       // Open, its steps say the question themselves.
       if (selectable?.type === 'row' && state.open === selectable.key) rowDetails({ ...selectable.row, question: null })
       else for (const question of item.questions ?? []) lines.push(`    ${cut(`${question.text}${question.note ? ` — ${question.note}` : ''}`, o.width - 6)}`)
