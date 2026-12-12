@@ -12,6 +12,7 @@ import { ZH_TW } from '../../hooks/i18n.ts'
 import { setupPrograms } from '../helpers/setup-programs.mjs'
 import { capsOf } from '../kit/check-caps.mjs'
 import { heavyProgress } from '../kit/heavy-progress.mjs'
+import { hidePage } from '../kit/hidden-page.mjs'
 import { home0251, isBoardOf } from '../kit/home-0251.mjs'
 import { standIn } from '../kit/open-count.mjs'
 import { isReleaseScript, itemFault, itemRoute, workerText } from '../kit/lifecycle-checks.mjs'
@@ -138,36 +139,6 @@ const foregroundBoard = world => {
   })
 }
 
-const askPage = async (server, headers, signal = AbortSignal.timeout(5000)) => {
-  const url = new URL(server.url)
-  return fetch(new URL('/api/board', url), {
-    headers: { 'x-board-token': url.searchParams.get('t'), ...headers }, signal,
-  })
-}
-
-// Each hidden page needs its own id: the server retires a page id once a newer page replaces it, and answers a
-// retired id's poll with { moved: true } and no ETag.
-let hiddenPages = 0
-const hidePage = async server => {
-  const headers = { 'x-board-page': 'p-lifecycle-hidden-' + ++hiddenPages, 'x-board-visible': '0' }
-  const first = await askPage(server, headers)
-  assert.equal(first.status, 200, 'Hidden page got its first board')
-  await first.arrayBuffer()
-  const etag = first.headers.get('etag')
-  assert.ok(etag, 'Hidden page board ETag')
-  const abort = new AbortController()
-  const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(4000)])
-  const held = askPage(server, { ...headers, 'if-none-match': etag, 'x-board-wait': '1' }, signal)
-    .then(async response => {
-      if (response.status === 200) return { ...await response.json(), receivedAt: performance.now() }
-      await response.arrayBuffer()
-      return null
-    })
-    .catch(() => null)
-  // The first request already registered this exact page as hidden. The held request models its next poll.
-  return { held, stop: async () => { abort.abort(); await held } }
-}
-
 const snapshot = async server => (await server.get('/api/board')).json()
 const waitForReceipt = (server, id, wanted) => seenWithin(
   async () => (await snapshot(server)).messaging.messages.find(message => message.id === id)?.status,
@@ -263,7 +234,8 @@ const steps = [
         if (!existsSync(marker)) failures.push('the hidden window was not brought forward')
         else {
           const focused = await page.held
-          assert.ok(focused?.front === readFileSync(marker, 'utf8'), 'The existing window heard the front mark')
+          const mark = readFileSync(marker, 'utf8')
+          assert.ok(focused?.front === mark, 'The existing window heard the front mark (mark ' + mark + '; page answers: ' + page.answers.join('; ') + ')')
           const frontMs = focused.receivedAt - began
           t.diagnostic('window front ms: ' + Math.round(frontMs))
           requireCap(failures, 'window front ms', frontMs, 1500)

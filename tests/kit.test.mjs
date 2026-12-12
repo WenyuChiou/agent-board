@@ -9,10 +9,13 @@ import { promisify } from 'node:util'
 import { parseProgress } from '../hooks/parse.ts'
 import { EN } from '../hooks/strings-en.ts'
 import { KIT_BASELINE_REF, KIT_OWNER_HUGE, KIT_TOLERANCE } from './e2e/lib/budget.mjs'
+import { seenWithin } from './e2e/lib/expect.mjs'
 import { run, serve } from './e2e/lib/surfaces.mjs'
 import { makeWorld } from './e2e/lib/world.mjs'
+import { block } from './e2e/lib/writers.mjs'
 import { cleanupUpdate, finishWorld, reportUpdate, runUpdateMode, updateOf, verdictOf } from './kit/check-caps.mjs'
 import { heavyProgress } from './kit/heavy-progress.mjs'
+import { hidePage } from './kit/hidden-page.mjs'
 import { home0251, isBoardOf } from './kit/home-0251.mjs'
 import { standIn } from './kit/open-count.mjs'
 import { isReleaseScript, itemFault, itemRoute, workerText } from './kit/lifecycle-checks.mjs'
@@ -210,6 +213,30 @@ describe('life-cycle kit', { concurrency: true }, () => {
     // Node refuses the browser's flags and exits at once, before any debugging port exists.
     await assert.rejects(readInBrowser('http://127.0.0.1:1/', { executable: process.execPath, limitMs: 3000, pollMs: 10 }), error => error instanceof BrowserStartError)
     await assert.rejects(readInBrowser('http://127.0.0.1:1/', { executable: '' }), error => !(error instanceof BrowserStartError))
+  })
+
+  // The board answers a waiting page when the clock's minute turns, and the open command's first request is what wakes the
+  // page, just before the mark is made (#2426: both failed runs had a minute's end inside the step).
+  test('a minimized page still hears the front mark when the minute turns just before it', async () => {
+    const world = makeWorld()
+    try {
+      block(world, { agent: 'codex', resume: '60300000-2222-4333-8444-555555555555', dir: world.root, title: 'Synthetic gateway', steps: ['- [~] Check the routes'] })
+      const server = await serve.start(world)
+      const minute = async () => Math.floor((await server.get('/api/board')).json().now / 60_000)
+      const before = await minute()
+      const page = await hidePage(server, { limitMs: 20_000 })
+      try {
+        world.jump('1m')
+        // The board's process reads the moved clock a moment later.
+        await seenWithin(minute, value => value > before, 5000)
+        assert.equal((await server.post('/api/open-link', {})).status, 200)
+        await seenWithin(() => page.answers.length, count => count > 0, 5000)
+        assert.equal(page.answers[0], '200 no mark', 'the waiting request was answered for the new minute')
+        const { mark } = (await server.post('/api/front', {})).json()
+        assert.match(mark, /^[0-9a-f]{12}$/)
+        assert.equal((await page.held)?.front, mark, 'page answers: ' + page.answers.join('; '))
+      } finally { await page.stop() }
+    } finally { await world.close() }
   })
 
   test('the item route is the known missing one only when it answers 404 with an empty object', () => {
