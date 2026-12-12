@@ -11814,8 +11814,8 @@ test('route H: a worker whose one read of the history failed hands on the short 
   try {
     // The deadline the worker hands the board script, as ms after the hook's start.
     // A worker under Codex's daemon or in the board's own background turn never reads the file, so a computer that runs this
-    // test from one of them must not pass that on.
-    const { CODEX_DAEMON_SHUTDOWN_SOCKET: _daemon, AGENT_BOARD_BACKGROUND_TURN: _turn, ...env } = process.env
+    // test from one of them must not pass that on. Windows reads a name in any letter case (#2463).
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !['CODEX_DAEMON_SHUTDOWN_SOCKET', 'AGENT_BOARD_BACKGROUND_TURN'].includes(key.toUpperCase())))
     const handed = async lostRead => {
       const out = await runCodexStop({ dir: join(dir, 'runs'), worker, progress, env, payload: raw, lostRead })
       assert.equal(out.status, 0, JSON.stringify(out))
