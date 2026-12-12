@@ -369,8 +369,12 @@ export const deliverTurnEvent = async (delivery: TurnDelivery): Promise<boolean>
       const turnId = raw.turn_id
       const owner = hash(`${agent}:${session}`)
       const started = hookStarted ?? Date.now()
-      const waited = isAppQuestionWritten && workerAccepts && isHostTurn(turnId) && report?.askedRevision !== undefined
-        ? await waitForCodexAnswer(messages, { session, hostTurn: turnId, started, questionToken: `${hash(`${owner}:asked`)}:${report.askedRevision}` }, Math.min(started + CODEX_APP_WAIT_MS, hookDeadline - 2000)) : null
+      // The worker decides how long this Stop may take, and the wait opens only when that holds all of it, so the card's
+      // countdown is true. Any shorter limit, as when the worker's one read of the history file failed, opens none: the card's
+      // one wait is not spent and its answer takes the app-quit route.
+      const canHoldWait = hookDeadline - 2000 >= started + CODEX_APP_WAIT_MS
+      const waited = canHoldWait && isAppQuestionWritten && workerAccepts && isHostTurn(turnId) && report?.askedRevision !== undefined
+        ? await waitForCodexAnswer(messages, { session, hostTurn: turnId, started, questionToken: `${hash(`${owner}:asked`)}:${report.askedRevision}` }, started + CODEX_APP_WAIT_MS) : null
       if (surface !== SURFACE_IDS.cli && waited === null) return false
       const message = waited?.message ?? await mailbox.turn(agent, session, surface, Date.now(), undefined, { ...(isHostTurn(turnId) ? { hostTurn: turnId } : {}), isStepEnd: true })
       if (mailbox.hasDeferred) process.stderr.write(`${s.localAgentMailboxDeferred}\n`)

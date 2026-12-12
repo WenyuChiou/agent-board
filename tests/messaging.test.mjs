@@ -10,6 +10,7 @@ import assert from 'node:assert/strict'
 import { BOARD_SCRIPT } from '../hooks/board-script.ts'
 import { partTest } from '../scripts/ci-impact.mjs'
 import { turnOrDeferred } from './helpers/deferred-turn.mjs'
+import { runCodexStop } from './helpers/codex-stop-worker.mjs'
 import { ACK_MAX, FINISHED_KEEP_COUNT, FINISHED_KEEP_MS, MAILBOX_LEASE_MS, MAILBOX_REDELIVERIES, OPEN_CAP, OPEN_LIMIT_MS, address, agentOf, claimMessages, deliveryText, disconnectMessages, dismissMessage, messageReceipt, pruneMessages, queueMessage, rebindMessages } from '../hooks/messaging.ts'
 import { boardClient, connectionPrompt, deliveryPrompt } from '../scripts/message-client.mjs'
 import { isNote, observeSession, routeLine, routeRecord } from '../hooks/messaging.ts'
@@ -11787,6 +11788,101 @@ test('route H: the page binds a wait over HTTP, every answer about its card name
     await waitFor(async () => (await w.call('/api/board')).body.messaging.messages.find(one => one.id === 'AB-HTTP-H').status === 'queued')
     assert.equal((await w.remove('AB-HTTP-H')).status, 200)
   } finally { shapeFile = realFile; shapeViewTransform = view => view; rmSync(owner, { force: true }) }
+})
+test('route H: a worker whose one read of the history failed hands on the short limit, and that Stop opens no wait and spends none, though the board script reads the file', async () => {
+  const w = await shapeCase(), realFile = shapeFile, session = shapeSession(), hostTurn = 'short-limit-turn'
+  const { HOOK_TIMEOUTS, hookWorker } = await import('../hooks/hook-safety.ts')
+  const { codexAppStopSurface, deliverTurnEvent } = await import('../scripts/hook-delivery.ts')
+  const { defaultMessagesDirectory } = await import('../scripts/runtime-folder.ts')
+  const dir = mkdtempSync(join(tmpdir(), 'codex-short-limit-')), home = join(dir, 'home'), root = join(home, '.agent-board')
+  const progress = join(root, 'progress.md'), script = join(root, 'agent-board.mjs'), worker = join(root, 'agent-board-hook.mjs')
+  const transcript = join(dir, `rollout-2026-12-12T00-00-00-${session}.jsonl`), runtime = join(dir, 'runtime'), realRuntime = process.env.XDG_RUNTIME_DIR
+  for (const folder of [root, runtime]) mkdirSync(folder, { recursive: true, mode: 0o700 })
+  writeFileSync(progress, '')
+  writeFileSync(script, 'globalThis.AGENT_BOARD = {"hookVersion":1,}\n')
+  writeFileSync(worker, hookWorker(home, script, 'const isBoardRequest = () => false'))
+  writeFileSync(transcript, JSON.stringify({ type: 'session_meta', payload: { id: session, originator: 'Codex Desktop', source: 'vscode' } }) + '\n')
+  const raw = { session_id: session, hook_event_name: 'Stop', turn_id: hostTurn, stop_hook_active: false, transcript_path: transcript, last_assistant_message: 'Blue or green?' }
+  const hash = text => createHash('sha256').update(text).digest('hex')
+  const questionToken = `${hash(`${hash(`codex:${session}`)}:asked`)}:1`
+  const asPage = (path, body) => w.call(path, body, { 'x-board-page': 'short-limit-page', 'x-board-visible': '1' })
+  shapeRoutes.splice(0, shapeRoutes.length, ...RECEIVER_ROUTES)
+  shapeFile = `## Synthetic\n<!-- auto session=abcdef10 agent=codex resume=${session} state=waiting updated=${new Date().toISOString()} -->\n### Codex app card\n- [?] Blue or green?\n<!-- question=${questionToken} -->\n<!-- /auto session=abcdef10 -->\n`
+  shapeViewTransform = view => ({ ...view, waiting: view.waiting.map(one => ({ ...one, questionId: 'short-limit-question' })) })
+  const realNow = Date.now
+  process.env.XDG_RUNTIME_DIR = runtime
+  try {
+    // The deadline the worker hands the board script, as ms after the hook's start.
+    const handed = async lostRead => {
+      const out = await runCodexStop({ dir: join(dir, 'runs'), worker, progress, env: process.env, payload: raw, lostRead })
+      assert.equal(out.status, 0, JSON.stringify(out))
+      return out
+    }
+    const short = await handed(transcript), long = HOOK_TIMEOUTS.codex.events.Stop - 1000
+    // Only Windows has the app's wait, so only there does the worker read the file at all.
+    assert.deepEqual([short.isLost, short.deadline], [process.platform === 'win32' ? true : undefined, 9000])
+    if (process.platform === 'win32') assert.equal((await handed()).deadline, long)
+
+    const live = (await w.call('/api/messages/register', { agent: 'codex', session, surface: SURFACE_IDS.codexApp, turn: 'session', scope: 'session' })).body
+    const card = async () => (await asPage('/api/board?shelves=all')).body.model.asks.find(one => one.agent === 'codex')
+    await card()
+    await pause(5)
+    const messages = defaultMessagesDirectory(progress, home, process.env, process.platform)
+    mkdirSync(messages, { recursive: true, mode: 0o700 })
+    writeFileSync(join(messages, 'server.lock'), String(process.pid))
+    writeFileSync(join(messages, 'server.owner'), JSON.stringify({ pid: process.pid, url: w.address }))
+    // The board script's half of the Stop, with that deadline: its own read of the history file works.
+    const deliver = deadline => {
+      const hookStarted = Date.now()
+      const isAppQuestionWritten = codexAppStopSurface(transcript, session, '26.1209.2770.0') === SURFACE_IDS.codexApp
+      assert.equal(isAppQuestionWritten, true)
+      return { hookStarted, done: deliverTurnEvent({
+        mode: '--codex-event', agent: 'codex', event: 'Stop', session, raw, folder: '', base: null, progress, home, root, hookDeadline: hookStarted + deadline, hookStarted,
+        report: { agent: 'codex', turn: hostTurn, state: 'waiting', title: 'Codex app card', project: 'Synthetic', steps: [], asked: 'Blue or green?', askedRevision: 1 },
+        s: EN, workerAccepts: true, isAppQuestionWritten, hash, readLocal: file => { try { return readFileSync(file, 'utf8') } catch { return null } },
+        atomic: (file, text) => writeFileSync(file, text), checkDeadline: () => {}, hereNames: () => [],
+      }) }
+    }
+    // The card once a wait is offered for it, or undefined when that Stop ended without one.
+    const offeredBy = async stop => {
+      let isOver = false
+      stop.done.finally(() => { isOver = true }).catch(() => {})
+      for (;;) {
+        const isLast = isOver, one = await card()
+        if (one.delivery.hostTurn !== undefined) return one
+        if (isLast) return undefined
+        await pause(10)
+      }
+    }
+    const cut = deliver(short.deadline)
+    assert.equal(await offeredBy(cut), undefined, 'a Stop with the short limit must open no wait')
+    assert.equal(await cut.done, false)
+    // Its answer takes the route it has today: queued until the app is quit.
+    const plain = await card()
+    assert.deepEqual([plain.delivery.hostTurn, plain.codexWaitUntil], [undefined, undefined])
+    assert.equal((await w.call('/api/act', { type: 'message', id: 'AB-SHORT-H', key: plain.key, fp: plain.fp, session, connection: live.id, turn: 'session', asked: plain.text, text: 'Blue.' })).status, 200)
+    const sent = (await w.call('/api/board')).body.messaging.messages.find(one => one.id === 'AB-SHORT-H')
+    assert.deepEqual([sent.status, sent.line], ['queued', 'reopen'])
+    assert.equal((await w.remove('AB-SHORT-H')).status, 200)
+    // The card's one wait is still there for a Stop that can hold all of it, and its countdown is the wait's whole 600 s.
+    // The page has 2 s to draw the card, so the clock stands still here: a slow computer draws it in time too.
+    const still = realNow()
+    Date.now = () => still
+    const whole = deliver(long)
+    const offered = await offeredBy(whole)
+    assert.ok(offered, 'a Stop with the long limit opens the wait')
+    assert.equal((await asPage('/api/codex-wait-page', { drawn: [{ session, hostTurn, question: offered.questionId }] })).status, 200)
+    assert.equal((await card()).codexWaitUntil, whole.hookStarted + 600_000)
+    assert.equal((await asPage('/api/codex-wait-release', { question: offered.questionId, hostTurn })).body.ok, true)
+    assert.equal(await whole.done, false)
+  } finally {
+    Date.now = realNow
+    shapeFile = realFile
+    shapeViewTransform = view => view
+    if (realRuntime === undefined) delete process.env.XDG_RUNTIME_DIR
+    else process.env.XDG_RUNTIME_DIR = realRuntime
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 test('shape 09: a mailbox without a board row or question is Copy', async () => {
   const w = await shapeCase({ agent: 'deepseek', kind: 'mailbox', surface: 'Web', rows: false })

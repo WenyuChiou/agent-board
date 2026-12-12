@@ -39,8 +39,8 @@ export const HOOK_LATE_INPUT_GRACE = 500
 // Keep the trusted Codex definition fixed while the app's wait policy evolves.
 export const CODEX_STOP_STATUS = EN.codexStopStatus
 // How long a Codex Stop may take when it waits for nothing. The host's own limit adds the 600 s a Codex app's Stop may wait
-// for its card's answer (#1840); the hook worker keeps this limit for every other Codex Stop, and for reading any Stop's
-// input, so a board script that hangs is stopped and its event queued within it.
+// for its card's answer (#1840); the hook worker keeps this limit for every Codex Stop that cannot be that wait (canWaitForApp
+// below), and for reading any Stop's input, so a board script that hangs is stopped and its event queued within it.
 export const CODEX_STOP_TIMEOUT = 10000
 export const HOOK_TIMEOUTS: Record<string, { timeout: number; events?: Record<string, number> }> = {
   // The plan hooks fire only on a plan update and take ~240 ms warm, but a cold Windows start can pass 3 s and would drop that update.

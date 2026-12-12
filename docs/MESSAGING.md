@@ -216,9 +216,12 @@ queued until you fully quit the app. The CLI keeps its existing routes.
 The app holds text you type during the wait. If you also answer on the board, the typed
 message follows the board's answer in the same turn. The hook checks the end of that session's
 history and tells Codex to follow your typed message if it has yet to act on the board's
-answer. Updating the 610-second `Stop` definition requires trusting that definition once. Only a
-`Stop` that can be this wait may use the 610 seconds: every other Codex `Stop`, the CLI's too, is
-still stopped within 10 seconds when the board script hangs, and its event is queued.
+answer. Updating the 610-second `Stop` definition requires trusting that definition once. A
+Codex `Stop` whose board script hangs is stopped within 10 seconds, and its event is queued, unless,
+on Windows, the session's history says the app started it. Such a `Stop` may take the 610 seconds
+even when no wait opens, so a board script that hangs can hold the turn that long. That covers a CLI
+resuming a conversation the app created, and an app session on an earlier build, under a parent
+thread, or whose turn does not end with a question.
 
 The hook prints the answer only after the board has saved, and confirmed, that it is about to.
 An answer claimed into the wait without that mark never reached the app: when its 30-second
