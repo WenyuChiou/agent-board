@@ -15,6 +15,9 @@ const LIST_LINE = 160
 
 // The middle of a timed run: the first request of a server or a process also compiles the board, which a person pays once.
 const median = times => times.slice().sort((a, b) => a - b)[Math.floor(times.length / 2)]
+// A server's next few requests are still slower, while Node compiles the code that now runs often: 188, 127, 114, then 73
+// to 86 ms each on one PC. So the first four are not timed.
+const WARM_UP_REQUESTS = 4
 
 // Every value under `key` anywhere in a JSON value.
 const valuesOf = (value, key, found = []) => {
@@ -52,14 +55,14 @@ describe('the board page on the huge preset (#2143)', () => {
   test('the first /api/board on huge is 200 KB or less and warm requests take 300 ms or less', async () => {
     const times = []
     let firstBytes
-    for (let n = 0; n < 4; n++) {
+    for (let n = 0; n < WARM_UP_REQUESTS + 3; n++) {
       const began = performance.now()
       const answer = await server.get('/api/board', { first: true })
       times.push(Math.round(performance.now() - began))
       assert.equal(answer.status, 200)
       firstBytes ??= Buffer.byteLength(answer.body, 'utf8')
     }
-    const ms = median(times.slice(1))
+    const ms = median(times.slice(WARM_UP_REQUESTS))
     assert.ok(firstBytes <= SERVE_FIRST_BYTES, `api_bytes=${firstBytes} (budget ${SERVE_FIRST_BYTES})`)
     assert.ok(ms <= SERVE_LIST_MS, `api_ms=${ms} of ${times.join(', ')} (budget ${SERVE_LIST_MS})`)
   })

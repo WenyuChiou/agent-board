@@ -63,9 +63,9 @@ If you installed the Claude Code plugin, update the plugin in Claude Code and re
 
 | | Agent | Open the board | Your reply reaches it |
 |:-:|---|---|---|
-| <img src="docs/images/agents/claude-code.svg" width="28" alt="Claude Code"> | Claude Code | `/agent-board` (board page) | Sent when it is free |
-| <img src="docs/images/agents/codex.svg" width="28" alt="Codex"> | Codex | Board page | Runs in the background once the Codex app is fully quit (closing its window is not enough); a reply waits up to 30 minutes for that. Checked in a live run |
-| <img src="docs/images/agents/antigravity.svg" width="28" alt="Antigravity"> | Antigravity | Board page | Sent during a turn, it waits for the session's next turn; between turns, the board starts a new turn when its sidecar is switched on in Antigravity's Automations page, and otherwise holds it for the next turn. Desktop app: the hold checked in a live run, the new turn not yet; IDE: no run of its own, and it is treated like the app when its hook reports it as the app's surface; [when it is handed over](docs/MESSAGING.md#agent-and-surface-support) |
+| <img src="docs/images/agents/claude-code.svg" width="28" alt="Claude Code"> | Claude Code | `/agent-board` (board page) | Sent when it is free. In the desktop app's Code tab, the reply route did not pass a live run for 0.26.0, so copy your answer and paste it there ([#1842](https://github.com/WenyuChiou/agent-board/issues/1842), [#286](https://github.com/WenyuChiou/agent-board/issues/286)) |
+| <img src="docs/images/agents/codex.svg" width="28" alt="Codex"> | Codex | Board page | Runs in the background once the Codex app is fully quit (closing its window is not enough); a reply waits up to 30 minutes for that. Checked in an earlier live run, but the reply route did not pass a live run for 0.26.0, so copy your answer and paste it into the app ([#1840](https://github.com/WenyuChiou/agent-board/issues/1840)) |
+| <img src="docs/images/agents/antigravity.svg" width="28" alt="Antigravity"> | Antigravity | Board page | Sent during a turn, it waits for the session's next turn; between turns, the board starts a new turn when its sidecar is switched on in Antigravity's Automations page, and otherwise holds it for the next turn. Desktop app: the hold checked in a live run, the new turn not yet; IDE: no run of its own, and it is treated like the app when its hook reports it as the app's surface; [when it is handed over](docs/MESSAGING.md#agent-and-surface-support). Desktop app, 0.26.0: the answer route did not pass a live run, so copy your answer and paste it into the app ([#1838](https://github.com/WenyuChiou/agent-board/issues/1838)) |
 | <img src="docs/images/agents/cursor.svg" width="28" alt="Cursor"> | Cursor | Board page | Not tested yet |
 | <img src="docs/images/agents/opencode.svg" width="28" alt="OpenCode"> | OpenCode | Board page | Sent when it is free. No run of its own; its plugin reports it as the terminal, so it is treated the same |
 
@@ -136,4 +136,4 @@ To check Claude Code's setup, run `claude plugin list` and `/progress connect st
 
 [MIT](LICENSE). Agent logos are from [Simple Icons](https://simpleicons.org) (CC0) and [Lobe Icons](https://github.com/lobehub/lobe-icons) (MIT) and belong to their owners; an agent without a logo is shown by its initial.
 
-<p align="center"><a href="CHANGELOG.md"><img alt="Source version 0.25.1" src="https://img.shields.io/badge/source-0.25.1-blue"></a><br><sub>Latest stable version: 0.25.1 · <a href="CHANGELOG.md">Changelog</a>.</sub></p>
+<p align="center"><a href="CHANGELOG.md"><img alt="Source version 0.26.0" src="https://img.shields.io/badge/source-0.26.0-blue"></a><br><sub>Latest stable version: 0.25.1 · <a href="CHANGELOG.md">Changelog</a>.</sub></p>

@@ -63,9 +63,9 @@ npx @wenyuchiou/agent-board@next
 
 | | Agent | 開看板 | 你的回答怎麼送到 |
 |:-:|---|---|---|
-| <img src="docs/images/agents/claude-code.svg" width="28" alt="Claude Code"> | Claude Code | `/agent-board`（看板網頁） | 它空下來就送出 |
-| <img src="docs/images/agents/codex.svg" width="28" alt="Codex"> | Codex | 看板網頁 | Codex app 完全結束後（只關視窗不算），在背景執行；回覆最多等 30 分鐘。實際跑過 |
-| <img src="docs/images/agents/antigravity.svg" width="28" alt="Antigravity"> | Antigravity | 看板網頁 | 在回合進行中送出的訊息會等它的下一輪；兩輪之間，在 Antigravity 的 Automations 頁面開著它的 sidecar 時，看板會替它開始新的一輪，沒開則留到下一輪。桌面 app：排入實際跑過，開始新的一輪還沒跑過；IDE：沒有單獨跑過，它的 hook 把它回報成 app 的介面時，跟 app 一樣處理；[什麼時候交給它](docs/MESSAGING.md#agent-and-surface-support)（英文） |
+| <img src="docs/images/agents/claude-code.svg" width="28" alt="Claude Code"> | Claude Code | `/agent-board`（看板網頁） | 它空下來就送出。0.26.0 的桌面 app Code 分頁還不能用：回覆這條路沒有通過實機測試，請複製你的回答貼過去（[#1842](https://github.com/WenyuChiou/agent-board/issues/1842)、[#286](https://github.com/WenyuChiou/agent-board/issues/286)） |
+| <img src="docs/images/agents/codex.svg" width="28" alt="Codex"> | Codex | 看板網頁 | Codex app 完全結束後（只關視窗不算），在背景執行；回覆最多等 30 分鐘。這條路徑跑過，但 0.26.0 沒有通過實機測試，請複製你的回答貼到 app 裡（[#1840](https://github.com/WenyuChiou/agent-board/issues/1840)） |
+| <img src="docs/images/agents/antigravity.svg" width="28" alt="Antigravity"> | Antigravity | 看板網頁 | 在回合進行中送出的訊息會等它的下一輪；兩輪之間，在 Antigravity 的 Automations 頁面開著它的 sidecar 時，看板會替它開始新的一輪，沒開則留到下一輪。桌面 app：排入實際跑過，開始新的一輪還沒跑過；IDE：沒有單獨跑過，它的 hook 把它回報成 app 的介面時，跟 app 一樣處理；[什麼時候交給它](docs/MESSAGING.md#agent-and-surface-support)（英文）。桌面 app 在 0.26.0：回答這條路沒有通過實機測試，請複製你的回答貼到 app 裡（[#1838](https://github.com/WenyuChiou/agent-board/issues/1838)） |
 | <img src="docs/images/agents/cursor.svg" width="28" alt="Cursor"> | Cursor | 看板網頁 | 尚未測試 |
 | <img src="docs/images/agents/opencode.svg" width="28" alt="OpenCode"> | OpenCode | 看板網頁 | 它空下來就送出。沒有單獨跑過；它的外掛把它回報成終端機，所以跟終端機一樣處理 |
 
@@ -136,4 +136,4 @@ npx @wenyuchiou/agent-board@next remove --apply
 
 [MIT](LICENSE)。agent 的圖示來自 [Simple Icons](https://simpleicons.org)（CC0）和 [Lobe Icons](https://github.com/lobehub/lobe-icons)（MIT），這些圖示屬於各自的擁有者；沒有圖示的 agent 以名字的第一個字母表示。
 
-<p align="center"><a href="CHANGELOG.md"><img alt="原始碼版本 0.25.1" src="https://img.shields.io/badge/source-0.25.1-blue"></a><br><sub>最新穩定版本 0.25.1 · <a href="CHANGELOG.md">更新紀錄</a></sub></p>
+<p align="center"><a href="CHANGELOG.md"><img alt="原始碼版本 0.26.0" src="https://img.shields.io/badge/source-0.26.0-blue"></a><br><sub>最新穩定版本 0.25.1 · <a href="CHANGELOG.md">更新紀錄</a></sub></p>

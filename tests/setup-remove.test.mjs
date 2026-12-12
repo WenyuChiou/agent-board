@@ -707,9 +707,15 @@ describe('setup --remove', { concurrency: 4 }, () => {
       : spawn(node, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] })
     await new Promise((done, fail) => { child.stdout.once('data', done); child.once('exit', () => fail(new Error('the stand-in board ended before it was ready'))) })
     const requests = () => existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : []
-    // The stand-in itself too: under a shell it is not the child, and one left running would keep the test file open.
+    // Stopped by its handle, never by its number: most stand-ins have ended by then, and Windows may have given the number
+    // to another test's installer, which then ends with exit 1 and no words (#2329). Only under a shell, where it is not the
+    // child, is the stand-in itself ended by number: ended or not, it keeps that number while the shell lives.
     const pid = JSON.parse(readFileSync(file, 'utf8')).pid
-    return { child, requests, stop: () => { for (const one of [pid, child.pid]) { try { process.kill(one) } catch {} } } }
+    const stop = () => {
+      if (isUnreaped && child.exitCode === null && child.signalCode === null) { try { process.kill(pid) } catch {} }
+      child.kill()
+    }
+    return { child, requests, stop }
   }
   const removeYes = (home, env = {}) => answered(installer, ['--home', home, '--lang', 'en', '--remove'], { cwd: home, env: { ...makeEnv(home), ...TTY, ...env }, input: 'y\n' })
   const stoppedNothing = (home, result, read, before) => {
