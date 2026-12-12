@@ -20,7 +20,7 @@ import type { Strings } from '../hooks/i18n'
 import { agentLabel } from '../hooks/strings'
 import type { ReceiverRoutes } from '../hooks/messaging'
 import { SURFACE_IDS, address, agentOf, isRecordedRoute } from '../hooks/messaging'
-import { isFailedReceipt } from '../hooks/receipt-view'
+import { isTaken } from '../hooks/receipt-view'
 import type { SendDecision } from '../hooks/messaging'
 import { RECEIVER_ROUTES } from '../hooks/receiver-routes'
 import { cardSendKey, cutNotes, doneSettle, handledOnly, isSame, itemOf, lanAddress, listModel, localHosts, MOVED_LINK, pageListModel, pagePolicy, replyText, requestProblem, routeText, sendKey, sendPlan, serveAction, serveModel, servePage, sessionState, shelfOf, worktreeRepoName } from '../hooks/serve'
@@ -448,7 +448,7 @@ export const startServer = (o: ServeOptions): void => {
   const repoOf = repoLookup(worktreeRepoName)
   // The last answer of each session the page sent to, until the next send to that session. One
   // entry per session at most; the page shows those that came after it loaded.
-  const replies = new Map<string, Result & { at: number; key: string }>()
+  const replies = new Map<string, Result & { at: number; key: string; press: string }>()
   let port = 0
   let lastSeen = Date.now()
   // Open board requests (#359). A page that already has the board sends its etag and x-board-wait: 1; when
@@ -569,7 +569,7 @@ export const startServer = (o: ServeOptions): void => {
           dropPageSecrets(id)
         }
         if (isMoved) replyMoved(res, id)
-        else if (isSuperseded) json(res, 200, movedAnswer(SUPERSEDED))
+        else if (isSuperseded) json(res, 200, movedAnswer(id, SUPERSEDED))
         else isAnswered = answer()
       } catch {
         if (!res.headersSent) json(res, 500, {})
@@ -677,6 +677,7 @@ export const startServer = (o: ServeOptions): void => {
   let movedNextEnds = 0
   const movedWaiting = new Set<string>()
   const movedPolls = new Set<() => void>()
+  let movedSending = 0
   let isFinished = false
   // The page on the local network: its own server, address and token, so the computer's token
   // never crosses the network.
@@ -870,41 +871,46 @@ export const startServer = (o: ServeOptions): void => {
     o.onStop()
   }
 
-  const finishIfMoved = (res: ServerResponse): void => {
-    res.once('finish', () => { if (movedWaiting.size === 0 && movedReleased) setImmediate(finish) })
+  // A moved board ends once no tab waits for the link and each answer it gave has gone out, so none is cut off.
+  const endMoved = (): void => { if (movedWaiting.size === 0 && movedSending === 0 && movedReleased) finish() }
+  const sendMoved = (res: ServerResponse, body: object, status = 200): void => {
+    if (res.destroyed) return void setImmediate(endMoved)
+    movedSending += 1
+    res.once('close', () => {
+      movedSending -= 1
+      setImmediate(endMoved)
+    })
+    json(res, status, body)
   }
 
-  // The last answer a tab gets says what the board has of each message, so the tab knows the words only it still has (#2146):
-  // once this board has let go of the store, what the next board will make of it.
-  const movedAnswer = (more: object): object => {
-    const messages = messaging.messages(Date.now(), movedReleased).map(one => ({ id: one.id, isFailed: isFailedReceipt(one) }))
+  // The last answer a tab gets says which messages were taken, so the tab knows the words it may be the only one to have
+  // (#2146). The phone's page and the terminal board name no page: they keep no words, and hear only that the board moved.
+  const movedAnswer = (id: string, more: object): object => {
+    const messages = id === '' ? [] : messaging.shown().map(one => ({ id: one.id, isTaken: isTaken(one) }))
     return { moved: true, ...more, ...(messages.length === 0 ? {} : { messaging: { messages } }) }
   }
 
   const replyMoved = (res: ServerResponse, id: string): void => {
-    finishIfMoved(res)
-    // The phone's page and the terminal board name no page: they hold no words, and the phone's listener closes first.
-    if (id === '') return json(res, 200, { moved: true })
+    if (isRetiredPage(id)) return sendMoved(res, movedAnswer(id, SUPERSEDED))
     const reply = (): void => {
-      // A live tab may already be polling when the newer server starts. Its answer waits until this board has let go of the
-      // store, since the receivers' goodbyes still change messages, and, when a link is coming, for the link or the grace deadline.
-      if (!movedReleased || isHandoffComing && !hasMovedTarget && movedWaiting.has(id)) return
       movedPolls.delete(reply)
       if (res.destroyed) return
-      if (isRetiredPage(id)) return json(res, 200, movedAnswer(SUPERSEDED))
       const next = movedWaiting.delete(id) && performance.now() < movedNextEnds ? movedNext : ''
       if (next !== '') movedNext = ''
-      json(res, 200, movedAnswer(next === '' ? {} : { next }))
+      sendMoved(res, movedAnswer(id, next === '' ? {} : { next }))
     }
-    movedPolls.add(reply)
-    res.once('close', () => { movedPolls.delete(reply) })
-    reply()
+    // A live tab may already be polling when the newer server starts. When a link is coming, hold its answer for it or the grace deadline.
+    if (isHandoffComing && !hasMovedTarget && movedWaiting.has(id)) {
+      movedPolls.add(reply)
+      res.once('close', () => { movedPolls.delete(reply) })
+    } else reply()
   }
 
   const expireMoved = (): void => {
     movedWaiting.clear()
     for (const reply of movedPolls) reply()
-    if (movedReleased) setImmediate(finish)
+    // An answer still going out gets one second more.
+    setTimeout(finish, movedSending === 0 ? 0 : 1000)
   }
 
   const stop = (moved = false): void => {
@@ -935,9 +941,8 @@ export const startServer = (o: ServeOptions): void => {
       const released = (): void => {
         movedReleased = true
         closeNonServer()
-        // A tab answered now ends the server once its answer is sent (finishIfMoved).
-        if (!isMoved || movedWaiting.size === 0 && movedPolls.size === 0) finish()
-        else for (const reply of movedPolls) reply()
+        if (isMoved) endMoved()
+        else finish()
       }
       if (!hasGoodbyes) released()
       else void goodbyes().then(released)
@@ -998,7 +1003,7 @@ export const startServer = (o: ServeOptions): void => {
 
   // One reply at a time per session, in the background: the page asks for the board every 3
   // seconds and the answer comes with it, however long the agent takes.
-  const send = (target: AgentTarget, reply: string, title: string, cardKey: string): { status: number; note: string } => {
+  const send = (target: AgentTarget, reply: string, title: string, cardKey: string, press: string): { status: number; note: string } => {
     const plan = sendPlan(target, reply, process.platform === 'win32')
     if (plan === null) return { status: 409, note: o.s.serveSendNone(agentLabel(target.agent, o.s)) }
     const label = `${agentLabel(target.agent, o.s)} · ${title}`
@@ -1009,8 +1014,8 @@ export const startServer = (o: ServeOptions): void => {
     sending.add(cardSendKey(cardKey))
     replies.delete(key)
     runSendPlan(plan, o.s, label)
-      .then(result => replies.set(key, { ...result, at: Date.now(), key: cardKey }))
-      .catch((error: unknown) => replies.set(key, { ok: false, note: o.s.serveSendFailed(label, String(error)), at: Date.now(), key: cardKey }))
+      .then(result => replies.set(key, { ...result, at: Date.now(), key: cardKey, press }))
+      .catch((error: unknown) => replies.set(key, { ok: false, note: o.s.serveSendFailed(label, String(error)), at: Date.now(), key: cardKey, press }))
       .finally(() => { sending.delete(key); sending.delete(cardSendKey(cardKey)); wakeAll() })
     return { status: 202, note: o.s.serveQueued(label) }
   }
@@ -1146,15 +1151,14 @@ export const startServer = (o: ServeOptions): void => {
           movedNextEnds = performance.now() + left
           if (movedTimer !== null) clearTimeout(movedTimer)
           movedTimer = setTimeout(expireMoved, grace)
-          json(res, left > 0 ? 200 : 409, {})
+          sendMoved(res, {}, left > 0 ? 200 : 409)
           for (const reply of movedPolls) reply()
           return
         }
         if (!isLan && url.pathname === '/api/page-gone') {
           const id = pageIdOf(req.headers)
           if (id !== '') movedWaiting.delete(id)
-          finishIfMoved(res)
-          return json(res, 200, {})
+          return sendMoved(res, {})
         }
         if (url.pathname === '/api/close') {
           if (body.moved !== true) res.once('finish', () => setImmediate(() => stop(false)))
@@ -1251,7 +1255,7 @@ export const startServer = (o: ServeOptions): void => {
       }
       if (url.pathname === '/api/board') {
         // An older page stops asking: it shows one line that the board moved to the newer page (#265).
-        if (isReplaced) return json(res, 200, movedAnswer(SUPERSEDED))
+        if (isReplaced) return json(res, 200, movedAnswer(pageIdOf(req.headers), SUPERSEDED))
         // A file the board cannot read is named on the page, which would otherwise say it is offline. The page
         // is always the grouped one; the old ?group=agent address asks for what every address gets now.
         const ifNoneMatch = req.headers['if-none-match']
@@ -1271,7 +1275,7 @@ export const startServer = (o: ServeOptions): void => {
             if (!isLan) refreshApprovalFiles(now)
             const refusal = !isLan ? formatRefusal(rawRefusal, lastPassedAskAt, o.s) : undefined
             const approvalsShown = approvalsPayload([...approvals.values()].map(one => one.item), view, isLan, !isLan && secretOf(req.headers, now) !== '', o.s, { isLockdown: isApprovalOff, isOff: !isLan && isUserOff, refusal })
-            const payload = { model: projectModel(serveModel(view, o.pending(false), o.s, sending, isLan, isLan ? handledOnly(state) : state, o.allowResume, group, o.routes)), replies: [...replies.values()], messaging: isLan ? undefined : { ...state, messages: state.messages.map(one => isFailedReceipt(one) ? { ...one, isFailed: true } : one) }, barStyle: o.barStyle?.() ?? 'ink', lang: o.language?.() ?? 'auto', now, ...(approvalsShown === undefined ? {} : { approvals: approvalsShown }), ...(!isLan && front !== null && now < front.until ? { front: front.mark } : {}) }
+            const payload = { model: projectModel(serveModel(view, o.pending(false), o.s, sending, isLan, isLan ? handledOnly(state) : state, o.allowResume, group, o.routes)), replies: [...replies.values()], messaging: isLan ? undefined : { ...state, messages: state.messages.map(one => isTaken(one) ? { ...one, isTaken: true } : one) }, barStyle: o.barStyle?.() ?? 'ink', lang: o.language?.() ?? 'auto', now, ...(approvalsShown === undefined ? {} : { approvals: approvalsShown }), ...(!isLan && front !== null && now < front.until ? { front: front.mark } : {}) }
             // The page already compares its clock at minute precision. Keep that refresh boundary
             // without treating each millisecond as changed content; replies and receipts stay exact.
             const fingerprint = JSON.stringify(payload, (key, value) => key === 'now' ? Math.floor(value / 60000) : value)
@@ -1718,7 +1722,7 @@ export const startServer = (o: ServeOptions): void => {
         }
         if (action.type === 'send') {
           o.dropUndo?.()
-          const sent = send(action.target, action.text, action.title, text(body.key))
+          const sent = send(action.target, action.text, action.title, text(body.key), text(body.press))
           return json(res, sent.status, { note: sent.note })
         }
         const note = o.act(action) || o.s.pressNothing

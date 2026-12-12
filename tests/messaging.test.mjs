@@ -9453,10 +9453,7 @@ test('a moved server lets codexReceiver disconnect before closing messaging so q
     const tabHeaders = { 'x-board-page': 'tab-1', 'x-board-visible': '1' }
     assert.equal((await board.call('/api/board', undefined, tabHeaders)).status, 200)
     assert.equal((await board.call('/api/close', { moved: true })).status, 200)
-    // The tab is answered once the receiver has said its goodbye and the store is let go, so it hears what the next board
-    // will make of its message: kept, not refused (#2146).
-    assert.deepEqual((await board.call('/api/board', undefined, tabHeaders)), { status: 200, body: { moved: true, messaging: { messages: [{ id: codexId('AB-CX-001'), isFailed: false }] } } })
-    assert.equal(existsSync(join(messagesDir, 'server.lock')), false, 'the store is let go before the tab is answered')
+    assert.deepEqual((await board.call('/api/board', undefined, tabHeaders)), { status: 200, body: { moved: true, messaging: { messages: [{ id: codexId('AB-CX-001'), isTaken: false }] } } })
     await board.exited
     board = undefined
     const persisted = JSON.parse(readFileSync(join(messagesDir, 'messages.json'), 'utf8')).messages.find(one => one.id === codexId('AB-CX-001'))
@@ -9511,7 +9508,7 @@ test('a page that stops, is replaced, or exits idle while a Codex delivery turn 
         const tabHeaders = { 'x-board-page': 'tab-1', 'x-board-visible': '1' }
         assert.equal((await board.call('/api/board', undefined, tabHeaders)).status, 200)
         assert.equal((await board.call('/api/close', { moved: true })).status, 200)
-        assert.deepEqual((await board.call('/api/board', undefined, tabHeaders)), { status: 200, body: { moved: true, messaging: { messages: [{ id: codexId('AB-CX-001'), isFailed: false }] } } })
+        assert.deepEqual((await board.call('/api/board', undefined, tabHeaders)), { status: 200, body: { moved: true, messaging: { messages: [{ id: codexId('AB-CX-001'), isTaken: true }] } } })
       } else if (mode === 'stop') {
         assert.equal((await board.call('/api/close', {})).status, 200)
       }

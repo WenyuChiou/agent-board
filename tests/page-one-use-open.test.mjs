@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { createServer as createHttpServer, request as httpRequest } from 'node:http'
+import { ServerResponse, createServer as createHttpServer, request as httpRequest } from 'node:http'
 import { createServer as createNetServer } from 'node:net'
 import { registerHooks } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -37,8 +37,8 @@ const { sealLink, startServer } = await import('../scripts/board-serve.ts')
 const { addressFileName, addressKey } = await import('../hooks/receiver.ts')
 const { SURFACE_IDS } = await import('../hooks/messaging.ts')
 const { RECEIVER_ROUTES } = await import('../hooks/receiver-routes.ts')
-const { isFailedReceipt } = await import('../hooks/receipt-view.ts')
 const { createMessaging } = await import('../scripts/board-messaging.ts')
+const { isTaken } = await import('../hooks/receipt-view.ts')
 const { privateRuntimeFolder, writePrivateRuntimeFile } = await import('../scripts/runtime-folder.ts')
 
 const MACHINE_ENV_KEYS = ['PATH', 'Path', 'PATHEXT', 'SystemRoot', 'SystemDrive', 'windir', 'ComSpec']
@@ -1904,7 +1904,7 @@ test('the session-lost screen closes the wide-window detail panel and a resize d
 })
 
 for (const reason of ['session is lost', 'page is moved']) test(`the phone leaves its question sheet when the ${reason}`, { timeout: 30_000 }, async () => {
-  const board = await startDirectBoard({ movedGraceMs: 200 })
+  const board = await startDirectBoard()
   try {
     writeFileSync(join(board.root, 'progress.md'), [
       '## Demo',
@@ -2126,17 +2126,52 @@ test('a moved board whose launcher hands off no link answers a waiting tab at on
   assert.deepEqual((await board.call('/api/board', undefined, page)).body, { moved: true })
 })
 
+test('a moved board ends only once the answers it gave have gone out, and waits a second past its deadline at most (#2146)', { timeout: 30_000 }, async t => {
+  const page = id => ({ 'x-board-page': id })
+  const realEnd = ServerResponse.prototype.end
+  for (const [what, movedGraceMs, holdMs, isCut = false] of [
+    ['while another tab is answered', 600_000, 300],
+    ['past the deadline', 200, 600],
+    ['an answer that never goes out', 200, 60_000, true],
+  ]) {
+    const board = await startDirectBoard({ movedGraceMs })
+    t.after(() => board.close())
+    // The answer with the link goes out `holdMs` after the board gave it.
+    let give
+    const isGiven = new Promise(done => { give = done })
+    const end = t.mock.method(ServerResponse.prototype, 'end', function (...args) {
+      if (!String(args[0]).includes(syntheticHandoff)) return realEnd.apply(this, args)
+      give()
+      setTimeout(() => realEnd.apply(this, args), holdMs).unref()
+      return this
+    })
+    await board.call('/api/board', undefined, page('retired'))
+    await board.call('/api/page-gone', {}, page('retired'))
+    await board.call('/api/board', undefined, page('live'))
+    assert.equal((await board.call('/api/close', { moved: true, handoff: true })).body.waiting, 1)
+    const asked = board.call('/api/board', undefined, page('live')).then(one => one.body, () => 'cut off')
+    assert.equal((await board.moveTo(syntheticHandoff)).status, 200)
+    await isGiven
+    if (movedGraceMs > holdMs) assert.deepEqual((await board.call('/api/board', undefined, page('retired'))).body, { moved: true, superseded: true }, what)
+    assert.deepEqual(await asked, isCut ? 'cut off' : { moved: true, next: syntheticHandoff }, what)
+    await board.isStopped
+    end.mock.restore()
+  }
+})
+
 // A close whose headers are in and whose body is not: the board let it past its moved check before it heard of any other close.
 // `finish` sends the rest and gives the status.
+// The server says 100 Continue as it hands the request to the board, which then waits for the body: from here on, the close is
+// past the board's look at whether it is moving.
 const startClose = async (board, body) => {
   const text = JSON.stringify(body)
   let request
   const status = new Promise((done, fail) => {
-    request = httpRequest(new URL('/api/close', board.origin), { method: 'POST', agent: false, headers: { 'x-board-token': board.token, 'content-type': 'application/json', 'content-length': Buffer.byteLength(text) } }, res => { res.resume(); res.on('end', () => done(res.statusCode)) })
+    request = httpRequest(new URL('/api/close', board.origin), { method: 'POST', agent: false, headers: { 'x-board-token': board.token, 'content-type': 'application/json', 'content-length': Buffer.byteLength(text), expect: '100-continue' } }, res => { res.resume(); done(res.statusCode) })
     request.on('error', fail)
   })
+  await Promise.race([new Promise(done => request.once('continue', done)), status])
   request.write(text.slice(0, 1))
-  await delay(150)
   return { finish: () => { request.end(text.slice(1)); return status } }
 }
 
@@ -2535,16 +2570,18 @@ test('a tab a newer page took over stays open while it holds words not yet sent,
 const askedBoard = (shown, messages, { answers = ['North', 'South'], hasCard = true, turn = 1 } = {}) => ({
   ...shown,
   now: Date.now(),
-  messaging: { ...shown.messaging, messages },
+  messaging: { ...shown.messaging, messages: messages.map(one => isTaken(one) ? { ...one, isTaken: true } : one) },
   model: { ...shown.model, asks: !hasCard ? [] : [{ ...shown.model.asks[0], send: 'connected', line: 'now', ...(answers.length === 0 ? {} : { answers }), delivery: { id: 'synthetic-connection', turn, agent: 'codex' }, ...(messages.length === 0 ? {} : { receipt: messages.at(-1) }) }] },
 })
-// The last answer of a board that moved, or whose newer page took over: what it has of each message, as the board says it.
-const movedBoard = (messages, more = { next: syntheticHandoff }) => ({ moved: true, ...more, ...(messages.length === 0 ? {} : { messaging: { messages: messages.map(one => ({ id: one.id, isFailed: one.isFailed === true })) } }) })
+// The last answer of a board that moved, or whose newer page took over: which messages were taken, as the board says it.
+const movedBoard = (messages, more = { next: syntheticHandoff }) => ({ moved: true, ...more, ...(messages.length === 0 ? {} : { messaging: { messages: messages.map(one => ({ id: one.id, isTaken: isTaken(one) })) } }) })
 const messageAs = (status, more = {}) => id => ({ id, status, to: 'codex:abcdef01', shown: { line: status, tone: more.isFailed === true ? 'alert' : 'wait' }, ...more })
-const queued = messageAs('queued'), read = messageAs('acknowledged')
-const rejected = messageAs('rejected', { isFailed: true }), timedOut = messageAs('uncertain', { error: 'OWNER_TIMEOUT', isFailed: true })
+const queued = messageAs('queued'), handed = messageAs('uncertain'), accepted = messageAs('accepted'), read = messageAs('acknowledged')
+const rejected = messageAs('rejected', { isFailed: true }), ended = messageAs('uncertain', { error: 'TURN_ABORTED', isFailed: true })
+// An answer a hook handed to its session more than 30 minutes ago: no word of it is expected back.
+const handedByHook = messageAs('uncertain', { error: 'EXPIRED', hasAccepted: true })
 
-test('a tab whose send is under way, was refused or failed later keeps its words, and one whose send the board took reloads (#2146)', { timeout: 60_000 }, async () => {
+test('a tab keeps the words of a send unless the board last said that its agent took them (#2146)', { timeout: 60_000 }, async () => {
   const board = await startDirectBoard()
   try {
     writeFileSync(board.progress, QUESTION)
@@ -2557,15 +2594,19 @@ test('a tab whose send is under way, was refused or failed later keeps its words
     for (const [what, answerSend, later, last, isKept, isSuperseded = false] of [
       ['under way', undefined, undefined, undefined, true],
       ['refused by the moving board', refused, undefined, undefined, true],
-      ['taken, and then failed', id => ok(queued(id)), rejected, rejected, true],
-      ['taken', id => ok(queued(id)), undefined, queued, false],
-      ['taken, and the next board will refuse it', id => ok(queued(id)), undefined, rejected, true],
-      ['under way, and the board has it', undefined, undefined, queued, false],
+      ['stored, and then rejected', id => ok(queued(id)), rejected, rejected, true],
+      ['stored, and read', id => ok(queued(id)), undefined, read, false],
+      ['stored, and accepted', id => ok(queued(id)), undefined, accepted, false],
+      ['stored, and handed to its session by a hook, half an hour ago', id => ok(queued(id)), undefined, handedByHook, false],
+      ['under way, and the board has it as read', undefined, undefined, read, false],
+      // In doubt the tab stays: the next board may still refuse these two, and their words would go with them.
+      ['stored, and still waiting', id => ok(queued(id)), undefined, queued, true],
+      ['stored, and handed over with no word since', id => ok(queued(id)), undefined, handed, true],
       // A send asked again: the board had stored the first one, and its receiver has gone since.
       ['stored already, and rejected', id => ok(rejected(id)), undefined, rejected, true],
-      ['stored already, and ended with its turn', id => ok(messageAs('uncertain', { error: 'TURN_ABORTED' })(id)), undefined, timedOut, true],
+      ['stored already, and ended with its turn', id => ok(ended(id)), undefined, ended, true],
       ['stored already, and rejected, in a tab a newer page took over', id => ok(rejected(id)), undefined, rejected, true, true],
-      ['taken, in a tab a newer page took over', id => ok(queued(id)), undefined, queued, false, true],
+      ['read, in a tab a newer page took over', id => ok(queued(id)), undefined, read, false, true],
     ]) {
       let answerBoard = askedBoard(shown, [])
       let sentId = ''
@@ -2609,7 +2650,7 @@ const buttonIn = (node, label) => {
   return undefined
 }
 
-test('the board\'s own list says which words only the tab has, in whatever order the answers to its sends come (#2146)', { timeout: 120_000 }, async () => {
+test('the answers to a tab\'s sends, in whatever order they come, never make it leave with words the board has not called taken (#2146)', { timeout: 120_000 }, async () => {
   const board = await startDirectBoard()
   try {
     writeFileSync(board.progress, QUESTION)
@@ -2619,26 +2660,30 @@ test('the board\'s own list says which words only the tab has, in whatever order
     for (const [what, steps, kept, isTyped = false] of [
       ['answered as stored, after a read said it failed', async ({ send, says, answer }) => { const id = await send('South'); await says([rejected(id)]); await answer(id, queued(id)); return [rejected(id)] }, ['South']],
       // The answer to the send is the last thing the page hears before the board's last answer, which names the message no more.
-      ['answered as stored while the board moves, after a read said it failed', async ({ send, says, answer }) => { const id = await send('South'); await says([rejected(id)]); return { list: [], after: () => answer(id, queued(id)) } }, ['South']],
-      ['answered as failed, after a read said it was read', async ({ send, says, answer }) => { const id = await send('South'); await says([read(id)]); await answer(id, timedOut(id)); return [read(id)] }, []],
-      ['two answers to one message, the refusal last', async ({ send, answer, tryAgain }) => { const id = await send('South'); await tryAgain(id); await answer(id, queued(id), 1); await answer(id, undefined, 0); return [queued(id)] }, []],
-      ['two answers to one message, the refusal first', async ({ send, answer, tryAgain }) => { const id = await send('South'); await tryAgain(id); await answer(id, undefined, 1); await answer(id, queued(id), 0); return [queued(id)] }, []],
-      ['refused, though the board had stored it, and it failed later', async ({ send, says, answer, tryAgain }) => { const id = await send('South'); await tryAgain(id); await answer(id, undefined, 1); const other = await send('North'); await answer(other, queued(other)); return [rejected(id), read(other)] }, ['South']],
+      ['answered as read while the board moves, after a read said it failed', async ({ send, says, answer }) => { const id = await send('South'); await says([rejected(id)]); return { list: [], after: () => answer(id, read(id)) } }, ['South']],
+      ['answered as failed, after a read said it was read', async ({ send, says, answer }) => { const id = await send('South'); await says([read(id)]); await answer(id, ended(id)); return [read(id)] }, []],
+      ['answered as read, and the board never named it', async ({ send, answer }) => { const id = await send('South'); await answer(id, read(id)); return [] }, ['South']],
+      ['two answers to one message, the refusal last', async ({ send, answer, tryAgain }) => { const id = await send('South'); await tryAgain(id); await answer(id, queued(id), 1); await answer(id, undefined, 0); return [read(id)] }, []],
+      ['two answers to one message, the refusal first', async ({ send, answer, tryAgain }) => { const id = await send('South'); await tryAgain(id); await answer(id, undefined, 1); await answer(id, queued(id), 0); return [read(id)] }, []],
+      ['refused, though the board had stored it, and it failed later', async ({ send, answer, tryAgain }) => { const id = await send('South'); await tryAgain(id); await answer(id, undefined, 1); const other = await send('North'); await answer(other, queued(other)); return [rejected(id), read(other)] }, ['South']],
       ['failed and sent again, and only the board says it was read', async ({ send, says, answer, again }) => { const id = await send('South'); await answer(id, queued(id)); await says([rejected(id)]); const next = await again(id); return [rejected(id), read(next)] }, []],
+      ['failed and sent again, and that one waits', async ({ send, says, answer, again }) => { const id = await send('South'); await answer(id, queued(id)); await says([rejected(id)]); const next = await again(id); return [rejected(id), queued(next)] }, ['South']],
       ['failed, and other words from the same card were read', async ({ send, says, answer }) => { const id = await send('South'); await answer(id, queued(id)); await says([rejected(id)]); const other = await send('North'); await answer(other, queued(other)); return [rejected(id), read(other)] }, ['South']],
-      ['refused, and other words were read in its place', async ({ send, answer }) => { await answer(await send('South'), undefined); const other = await send('North'); await answer(other, queued(other)); return [read(other)] }, []],
+      ['refused, and other words were read in its place', async ({ send, answer }) => { await answer(await send('South'), undefined); const other = await send('North'); await answer(other, queued(other)); return [read(other)] }, ['South']],
       ['failed once its card had gone', async ({ send, says, answer }) => { const id = await send('South'); await answer(id, queued(id)); await says([rejected(id)], { hasCard: false }); return [rejected(id)] }, ['South']],
       ['not answered, and read once its card had gone', async ({ send, says }) => { const id = await send('South'); await says([read(id)], { hasCard: false }); return [read(id)] }, []],
       // The store forgets old finished messages: what a read said of one stays true.
       ['read, and no longer in the store', async ({ send, says, answer }) => { const id = await send('South'); await answer(id, queued(id)); await says([read(id)]); return [] }, []],
+      ['accepted, and its turn failed after that', async ({ send, says, answer }) => { const id = await send('South'); await answer(id, queued(id)); await says([accepted(id)]); return [ended(id)] }, ['South']],
       ['failed, and no longer in the store', async ({ send, says, answer }) => { const id = await send('South'); await answer(id, queued(id)); await says([rejected(id)]); return [] }, ['South']],
       // The next turn draws the box anew, so other words can go while the first ones still have no answer.
       ['typed and not answered, and other words from the same card were read', async ({ send, says, answer }) => { await send(typed); await says([], { turn: 2 }); const other = await send(newer); await answer(other, queued(other)); return [read(other)] }, [typed], true],
-      ['typed, and only the board says it has it', async ({ send, says, box }) => { const id = await send(typed); await says([queued(id)]); assert.equal(box().value, typed, 'the box keeps the words until the send is answered'); return [queued(id)] }, [], true],
+      // Only the answer to the send empties the box: until it comes, the page cannot tell these words from the same ones typed again.
+      ['typed, and only the board says it was read', async ({ send, says, box }) => { const id = await send(typed); await says([read(id)]); assert.equal(box().value, typed, 'the box keeps the words until the send is answered'); return [read(id)] }, [typed], true],
+      ['typed, read with no answer to the send, the box emptied and the same words typed again', async ({ send, says, box }) => { const id = await send(typed); box().value = ''; await says([read(id)], { turn: 2 }); box().value = typed; return [read(id)] }, [typed], true],
       ['typed, taken, and the same words typed once more', async ({ send, answer, box }) => { const id = await send(typed); await answer(id, queued(id)); assert.equal(box().value, '', 'the box is empty'); box().value = typed; return [read(id)] }, [typed], true],
-      ['typed, then other words typed, and only the board says it has the first', async ({ send, says, box }) => { const id = await send(typed); box().value = newer; await says([queued(id)]); return [queued(id)] }, [newer], true],
-      ['typed and refused, then sent again and taken', async ({ send, answer, box }) => { const id = await send(typed); await answer(id, undefined); assert.equal(box().value, typed, 'a refusal leaves the words in the box'); assert.equal(await send(typed), id, 'the same words are the same message'); await answer(id, queued(id)); return [queued(id)] }, [], true],
-      ['typed and refused, though the board had stored it', async ({ send, answer, tryAgain }) => { const id = await send(typed); await tryAgain(id); await answer(id, undefined, 1); return [queued(id)] }, [], true],
+      ['typed, then other words typed, and only the board says the first were read', async ({ send, says, box }) => { const id = await send(typed); box().value = newer; await says([read(id)]); return [read(id)] }, [newer], true],
+      ['typed and refused, then sent again and read', async ({ send, answer, box }) => { const id = await send(typed); await answer(id, undefined); assert.equal(box().value, typed, 'a refusal leaves the words in the box'); assert.equal(await send(typed), id, 'the same words are the same message'); await answer(id, queued(id)); return [read(id)] }, [], true],
       ['typed and refused, then sent again and not answered, and other words were read', async ({ send, says, answer }) => { const id = await send(typed); await answer(id, undefined); await send(typed); await says([], { turn: 2 }); const other = await send(newer); await answer(other, queued(other)); return [read(other)] }, [typed], true],
       ['typed and refused', async ({ send, answer }) => { await answer(await send(`  ${typed}\n`), undefined); return [] }, [`  ${typed}\n`], true],
     ]) {
@@ -2693,41 +2738,65 @@ test('the board\'s own list says which words only the tab has, in whatever order
   } finally { await board.close() }
 })
 
-test('a reply the board runs itself stays in the tab while it has no answer or has failed (#2146)', { timeout: 60_000 }, async () => {
+test('a tab keeps the words of a reply the board runs itself until the board says that run ended well (#2146)', { timeout: 60_000 }, async () => {
   const board = await startDirectBoard()
   try {
     writeFileSync(board.progress, QUESTION)
     const shown = (await board.call('/api/board')).body
     const [ask] = shown.model.asks
     const typed = 'Take the second route', newer = 'And then the first one'
-    for (const [what, isAnswered, reply, typedAfter, kept] of [
-      ['failed', true, { ok: false, note: 'Synthetic failure' }, '', [typed]],
-      ['done', true, { ok: true, note: 'Synthetic result' }, '', []],
-      ['not answered, and other words typed', false, undefined, newer, [newer, typed]],
+    const failed = { ok: false, note: 'Synthetic failure' }, done = { ok: true, note: 'Synthetic result' }
+    // Each case says what the board answers, in order: the start of a run, or its result in a read. `of` is which press.
+    for (const [what, steps, kept, isPicked = false] of [
+      ['started, then failed', async ({ send, starts, says }) => { await send(typed); await starts(); await says(failed) }, [typed]],
+      ['failed before the late answer that it started, and read once more', async ({ send, starts, says }) => { await send(typed); await says(failed); await starts(); await says(failed) }, [typed]],
+      ['started, then done', async ({ send, starts, says }) => { await send(typed); await starts(); await says(done) }, []],
+      ['done before the late answer that it started', async ({ send, starts, says }) => { await send(typed); await says(done); await starts() }, []],
+      ['started, and only a reply from another tab is done', async ({ send, starts, says }) => { await send(typed); await starts(); await says(done, 'another press') }, [typed]],
+      ['failed, then other words from the card done', async ({ send, starts, says }) => { await send(typed); await starts(); await says(failed); await send(newer); await starts(); await says(done) }, [typed]],
+      ['done, then its result gone with the next reply to the session, which fails', async ({ send, starts, says }) => { await send(typed); await starts(); await says(done); await send(newer); await starts(); await says(failed) }, [newer]],
+      ['failed, then sent again and done', async ({ send, starts, says }) => { await send(typed); await starts(); await says(failed); await send(typed); await starts(); await says(done) }, []],
+      ['not answered, and other words typed', async ({ send, box }) => { await send(typed); box().value = newer }, [newer, typed]],
+      ['refused, since an earlier reply still ran, which is then done', async ({ send, starts, says }) => { await send('South'); await starts(409); await says(done, 'another press') }, ['South'], true],
     ]) {
-      const asked = { ...shown, model: { ...shown.model, asks: [{ ...ask, send: 'send', line: 'reopen' }] } }
+      const asked = { ...shown, model: { ...shown.model, asks: [{ ...ask, send: 'send', line: 'reopen', ...(isPicked ? { answers: ['North', 'South'] } : {}) }] } }
       let answerBoard = asked
-      let sent
+      const sends = []
       const link = (await board.call('/api/open-link', {})).body.url
       const page = await runServedPageInOrigin(await (await fetch(link)).text(), link, new Map(), {
         boardAnswer: () => answerBoard,
-        answer: (path, init) => {
-          if (path !== '/api/act') return undefined
-          sent = JSON.parse(init.body)
-          return isAnswered ? Promise.resolve(Response.json({ ok: true, note: 'Synthetic start' })) : new Promise(() => {})
+        answer: (path, init) => path === '/api/act' ? new Promise(answer => { sends.push({ sent: JSON.parse(init.body), answer }) }) : undefined,
+      })
+      const reads = async () => {
+        const polls = page.pollCount()
+        await waitUntil(() => { page.runTimers(); return page.pollCount() > polls + 1 }, `${what}: the page reads the board`)
+      }
+      await waitUntil(() => isPicked ? page.findByClass('choice').length >= 2 : page.replyBoxes().length === 1, `${what}: the board draws the question`)
+      await steps({
+        box: () => page.replyBoxes()[0],
+        send: async words => {
+          const count = sends.length
+          if (isPicked) {
+            page.click(page.findByClass('choice').find(node => node.textContent === words))
+            page.click(page.findByClass('answer-send')[0])
+          } else {
+            page.replyBoxes()[0].value = words
+            page.click(buttonIn(page.findByClass('composer')[0], EN.serveSend('Codex')))
+          }
+          await waitUntil(() => sends.length > count, `${what}: the reply is sent`)
+          assert.deepEqual([sends.at(-1).sent.type, sends.at(-1).sent.text], ['send', words], what)
+        },
+        // As the board answers a reply it runs itself: 202 once it started, 409 when it did not.
+        starts: async (status = 202) => {
+          sends.at(-1).answer(Response.json({ note: 'Synthetic start' }, { status }))
+          await delay(50)
+          await reads()
+        },
+        says: async (result, press = sends.at(-1).sent.press) => {
+          answerBoard = { ...asked, replies: [{ ...result, at: Date.now() + 1, key: ask.key, press }] }
+          await reads()
         },
       })
-      await waitUntil(() => page.replyBoxes().length === 1, `${what}: the board draws the question`)
-      page.replyBoxes()[0].value = typed
-      page.click(buttonIn(page.findByClass('composer')[0], EN.serveSend('Codex')))
-      await waitUntil(() => sent !== undefined, `${what}: the reply is sent`)
-      assert.deepEqual([sent.type, sent.text], ['send', typed], what)
-      if (typedAfter !== '') page.replyBoxes()[0].value = typedAfter
-      if (reply !== undefined) {
-        await waitUntil(() => page.replyBoxes()[0].value === '', `${what}: the box is empty once the reply runs`)
-        answerBoard = { ...asked, replies: [{ ...reply, at: shown.now + 60_000, key: ask.key }] }
-        await waitUntil(() => { page.runTimers(); return page.findByClass('press-result').some(one => one.textContent === reply.note) }, `${what}: the card says so`)
-      }
       answerBoard = movedBoard([])
       await waitUntil(() => { page.runTimers(); return page.replacements().length > 0 || page.mainText().includes(EN.serveMoved) }, `${what}: the page handles the moved reply`)
       assert.deepEqual(page.mainBoxes(), kept, what)
@@ -2736,12 +2805,12 @@ test('a reply the board runs itself stays in the tab while it has no answer or h
   } finally { await board.close() }
 })
 
-test('the last answer of a moved board says of each message what the next board makes of it (#2146)', { timeout: 30_000 }, async () => {
+test('a moved board says in its last answer which messages were taken, and the next board still has those (#2146)', { timeout: 30_000 }, async () => {
   const board = await startDirectBoard({ routes: RECEIVER_ROUTES })
   const stored = join(board.root, 'messages')
   try {
     const session = n => `11111111-2222-4333-8444-55555555555${n}`
-    writeFileSync(board.progress, ['## Demo', ...[1, 2, 3, 4].flatMap(n => [
+    writeFileSync(board.progress, ['## Demo', ...[1, 2, 3, 4, 5].flatMap(n => [
       `<!-- auto session=abcdef0${n} agent=codex resume=${session(n)} state=waiting updated=${new Date().toISOString()} -->`,
       `### Synthetic task ${n}`,
       '- [~] Synthetic step',
@@ -2752,7 +2821,7 @@ test('the last answer of a moved board says of each message what the next board 
       const sent = await board.call('/api/messages/send', { id, text: `Synthetic ${id}`, target: target.id, turn: 'session' })
       assert.equal(sent.body.status, 'queued', `${id}: ${sent.text}`)
     }
-    const [stays, left, took, ended] = [await register(1), await register(2, { unclaimed: true }), await register(3), await register(4)]
+    const [stays, left, took, stopped, works] = [await register(1), await register(2, { unclaimed: true }), await register(3), await register(4), await register(5)]
     const own = one => ({ connection: one.id, secret: one.secret })
     const report = async (one, status, error) => {
       const [claimed] = (await board.call('/api/messages/poll', { ...own(one), turn: 'session', receive: true })).body.messages
@@ -2766,17 +2835,33 @@ test('the last answer of a moved board says of each message what the next board 
     assert.equal((await board.call('/api/messages/disconnect', { ...own(left), turn: 'session' })).status, 200)
     await send('AB-TAKEN', took)
     await report(took, 'acknowledged')
-    await send('AB-ENDED', ended)
-    await report(ended, 'uncertain', 'TURN_ABORTED')
-    const tab = { 'x-board-page': 'open-before-update' }
-    const last = (await board.call('/api/board', undefined, tab)).body.messaging.messages
-    assert.deepEqual(last.map(one => [one.id, one.status, one.isFailed === true]), [['AB-WAITING', 'queued', false], ['AB-LEFT', 'queued', false], ['AB-TAKEN', 'acknowledged', false], ['AB-ENDED', 'uncertain', true]])
-    assert.equal((await board.call('/api/close', { moved: true })).body.waiting, 1)
-    const told = (await board.call('/api/board', undefined, tab)).body
-    assert.deepEqual(told, { moved: true, messaging: { messages: [['AB-WAITING', true], ['AB-LEFT', false], ['AB-TAKEN', false], ['AB-ENDED', true]].map(([id, isFailed]) => ({ id, isFailed })) } })
+    await send('AB-ENDED', stopped)
+    await report(stopped, 'uncertain', 'TURN_ABORTED')
+    await send('AB-ACCEPTED', works)
+    await report(works, 'accepted')
+    const tab = id => ({ 'x-board-page': id })
+    const ask = (id, more = {}) => board.call('/api/board', undefined, { ...tab(id), ...more }).then(one => one.body)
+    const takenOf = answer => answer.messaging.messages.map(one => [one.id, one.isTaken === true])
+    const taken = [['AB-WAITING', false], ['AB-LEFT', false], ['AB-TAKEN', true], ['AB-ENDED', false], ['AB-ACCEPTED', true]]
+    const last = { moved: true, messaging: { messages: taken.map(([id, isTaken]) => ({ id, isTaken })) } }
+    assert.deepEqual(takenOf(await ask('first')), taken, 'a read of the board')
+    // A newer page takes a tab over: while its request waits, or before its next one. That is its last answer too.
+    const held = ask('first', { 'x-board-wait': '1', 'if-none-match': '*' })
+    await delay(100)
+    await ask('second')
+    assert.deepEqual(await held, { ...last, superseded: true }, 'taken over while it waited')
+    await ask('open-before-update')
+    assert.deepEqual(await ask('second'), { ...last, superseded: true }, 'taken over before it asked')
+    assert.equal((await board.call('/api/close', { moved: true, handoff: true })).body.waiting, 1)
+    assert.deepEqual(await ask('second'), { ...last, superseded: true }, 'taken over before the board moved')
+    assert.equal((await board.moveTo(syntheticHandoff)).status, 200)
+    assert.deepEqual(await ask('open-before-update'), { ...last, next: syntheticHandoff }, 'the last answer of the moved board')
     await board.isStopped
     const next = createMessaging(stored)
-    try { assert.deepEqual(next.snapshot(Date.now()).messages.map(one => ({ id: one.id, isFailed: isFailedReceipt(one) })), told.messaging.messages, 'the next board, opened on the same store, says the same') } finally { next.close() }
+    try {
+      const has = new Map(next.snapshot(Date.now()).messages.map(one => [one.id, one.status]))
+      assert.deepEqual([...has], [['AB-WAITING', 'rejected'], ['AB-LEFT', 'queued'], ['AB-TAKEN', 'acknowledged'], ['AB-ENDED', 'uncertain'], ['AB-ACCEPTED', 'accepted']], 'the next board, opened on the same store')
+    } finally { next.close() }
   } finally { await board.close() }
 })
 
@@ -2798,7 +2883,7 @@ test('a phone page that waits on a board as it moves hears that it moved, and no
   await delay(200)
   assert.equal((await board.call('/api/close', { moved: true })).body.waiting, 1)
   assert.deepEqual(await held, { moved: true })
-  assert.deepEqual((await board.call('/api/board', undefined, { 'x-board-page': 'open-before-update' })).body, { moved: true, messaging: { messages: [{ id: 'AB-WAITING', isFailed: true }] } }, 'the tab hears of it')
+  assert.deepEqual((await board.call('/api/board', undefined, { 'x-board-page': 'open-before-update' })).body, { moved: true, messaging: { messages: [{ id: 'AB-WAITING', isTaken: false }] } }, 'the tab hears of it')
 })
 
 test('a reason sent with a denial is no longer unsent words, and one that was not sent is (#2146)', { timeout: 60_000 }, async () => {

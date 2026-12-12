@@ -190,6 +190,16 @@ test('a Claude card offers Send again when its turn ended uncertain, keeps rejec
   assert.deepEqual(pageButtons(unconfirmed, 'claude', true), ['serveCopyMessage', 'messageDismiss'])
 })
 
+test('a message counts as taken from the moment its agent had it, unless it failed after that (#2146)', () => {
+  for (const [isTaken, status, error = '', hasAccepted] of [
+    [false, 'queued'], [false, 'uncertain'], [false, 'rejected', 'DISCONNECTED'], [false, 'uncertain', 'OWNER_TIMEOUT'],
+    [true, 'accepted'], [true, 'acknowledged'], [true, 'accepted', 'DISCONNECTED', true],
+    // Handed to its session by a hook or a wake, with no answer since.
+    [true, 'uncertain', 'EXPIRED', true], [true, 'uncertain', 'UNCONFIRMED', true], [true, 'uncertain', 'APPROVAL_TIMEOUT', true],
+    [false, 'uncertain', 'TURN_ABORTED', true], [false, 'rejected', 'TURN_FAILED', true],
+  ]) assert.equal(receiptView.isTaken?.({ status, error, ...(hasAccepted === undefined ? {} : { hasAccepted }) }), isTaken, `${status} ${error} ${hasAccepted === true ? 'accepted before' : ''}`)
+})
+
 test('a message held for a running app turn reads accepted in the terminal board, the pane and --json', () => {
   const now = NOW + MINUTE
   const v = viewAt(now, WORKING)
