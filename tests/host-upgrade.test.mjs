@@ -1485,6 +1485,30 @@ test('the details file of an update that asked nothing is in the past tense, in 
   }
 })
 
+// #2455 review: an update whose file write failed does not leave a details file that says the files were written.
+test('an update whose write failed writes no "was updated" details file (#2455)', async () => {
+  const f = fixture(['.cursor', '.config/opencode'])
+  await apply(f, ['cursor', 'opencode'])
+  olderScript(f)
+  const skill = sharedSkill(f)
+  writeFileSync(skill, `${readFileSync(skill, 'utf8')}\nMy own note.\n`)
+  writeFileSync(detailsFile(f), 'Agent Board 0.0.1 is ready.\n')
+  const preload = join(f.home, 'failing-write.cjs')
+  writeFileSync(preload, `const fs = require('node:fs')
+for (const name of ['linkSync', 'renameSync']) {
+  const real = fs[name]
+  fs[name] = function (from, to, ...rest) {
+    if (String(to).endsWith('.new')) throw new Error('disk full')
+    return real.call(this, from, to, ...rest)
+  }
+}
+require('node:module').syncBuiltinESMExports()
+`)
+  const result = await update(f, [], { env: { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` } })
+  assert.notEqual(result.status, 0, `the update reports the failure\n${result.stdout}\n${result.stderr}`)
+  assert.equal(readFileSync(detailsFile(f), 'utf8'), 'Agent Board 0.0.1 is ready.\n', `no details file claims a write that failed\n${result.stdout}`)
+})
+
 // #2317: the update asks nothing (#2242) and still says which AIs' files it wrote, on one line after the version line.
 test("an update names the AIs whose files it changed on one line, in each language (#2317)", async () => {
   const lines = {
