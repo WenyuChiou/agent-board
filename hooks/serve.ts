@@ -1394,7 +1394,7 @@ const PAGE_WORDS = [
   'questionReviewOnly', 'hiddenCount', 'showAgain', 'answeredHide', 'answeredWaiting', 'rowUnsure', 'windowMayBeClosed',
   'archiveNow', 'cleanUp', 'stoppedCount',
   'tidyBulk', 'tidyStopped', 'tidyAgent', 'tidyOlder', 'tidyValue', 'tidyPreviewButton', 'tidyConfirmButton', 'tidyCancelButton', 'tidyCancelled', 'tidyExpired', 'tidyInvalid', 'tidyNeedsTerminal', 'tidyConfirmPrompt', 'tidyConfirmKey', 'tidyPreviewCount', 'tidyResult', 'tidyPartial',
-  'serveClosed', 'serveMoved', 'serveClose', 'serveOffline', 'serveSessionLost', 'serveTickNext', 'serveArchive', 'confirmDone', 'serveUndo', 'serveCopyResume', 'serveCopyCommand',
+  'serveClosed', 'serveMoved', 'serveMovedUnsent', 'serveClose', 'serveOffline', 'serveSessionLost', 'serveTickNext', 'serveArchive', 'confirmDone', 'serveUndo', 'serveCopyResume', 'serveCopyCommand',
   'serveOpenLink', 'serveMore', 'serveReplyPlaceholder', 'serveMessagePlaceholder', 'serveSend', 'serveSending',
   'copied', 'pressDone', 'pressFailed', 'pressTimedOut', 'pressEmpty', 'pressPending', 'boardCopyFailedBelow',
   'pgNeeds', 'pgAgents', 'pgDone', 'pgTabTitle', 'pgWorking', 'pgNoWorking', 'pgQuietAsking', 'pgQuietStopped', 'pgNothing', 'pgNothingHint',
@@ -2015,6 +2015,8 @@ ${pageSession === '' ? '' : `<script type="application/json" id="page-session">$
 </html>
 `
 
+export const MOVED_LINK = /^http:\/\/127\.0\.0\.1:\d{1,5}\/open\/[A-Za-z0-9_-]{16,}$/
+
 const PAGE_SCRIPT = String.raw`
 (function () {
   'use strict';
@@ -2438,7 +2440,36 @@ const PAGE_SCRIPT = String.raw`
       }, function () { barStyleShown(before); settingsSay(w('pressFailed'), true); }).finally(function () { node.disabled = false; });
     });
   });
+  // Keeps what is typed in each reply box, on the board and in the detail rail, before the page under it changes.
+  function keepDrafts(onText) {
+    [board, document.getElementById('detail-rail')].forEach(function (rootEl) {
+      if (rootEl) rootEl.querySelectorAll('textarea[data-key]').forEach(function (box) {
+        pg.drafts[box.getAttribute('data-key')] = box.value;
+        if (onText) onText(box.value);
+      });
+    });
+  }
+  // The person's words only this page still has (#2146): typed and not sent, in a send the board has not answered, or in
+  // one that failed. Drafts and tries live in this page, so the new board's page would not have them.
+  function unsentWords() {
+    var found = [];
+    function keep(text) { text = String(text || '').trim(); if (text && found.indexOf(text) < 0) found.push(text); }
+    keepDrafts(keep);
+    Object.keys(pg.drafts).forEach(function (key) { keep(pg.drafts[key]); });
+    Object.keys(messageAttempts).forEach(function (slot) {
+      var one = messageAttempts[slot];
+      if (!one.isStored && (one.sending || !one.isAnsweredOk)) keep(one.text);
+    });
+    Object.keys(sentLast).forEach(function (key) {
+      var result = results[key];
+      var receipt = pg.sources && pg.sources[key] && pg.sources[key].receipt;
+      // A send that offers Send again, one the board took and refused, or one still running; or a message that failed later.
+      if (result && (result.canRetry || (result.messageId ? result.tone === 'alert' : result.pending)) || receipt && receipt.isFailed === true) keep(sentLast[key].text);
+    });
+    return found;
+  }
   function showMoved(isSuperseded) {
+    var unsent = unsentWords();
     isClosed = true;
     approveSecret = '';
     clearTimeout(timer);
@@ -2447,11 +2478,23 @@ const PAGE_SCRIPT = String.raw`
     var movedMain = document.querySelector('main');
     movedMain.textContent = '';
     add(movedMain, el('p', '', w('serveMoved')));
+    if (unsent.length) {
+      // The note line says whether a copy worked.
+      note.textContent = '';
+      note.className = '';
+      add(movedMain, el('p', '', w('serveMovedUnsent')), note);
+      unsent.forEach(function (text) {
+        var area = el('textarea');
+        area.value = text;
+        area.setAttribute('readonly', '');
+        add(movedMain, area, add(el('div', 'acts'), button(w('serveCopyMessage'), function () { copy(text); }, '', true, true)));
+      });
+    }
     document.getElementById('side').hidden = true;
     clearClosedDetail();
     // Only a tab a newer page took over closes itself (#2141); a tab of a replaced server stays, as #2146 reloads it.
-    // A browser that refuses (a tab with history, Firefox) leaves the line above.
-    if (isSuperseded) { try { window.close(); } catch (error) {} }
+    // A browser that refuses (a tab with history, Firefox) leaves the line above. A tab with words listed stays open, or they would go with it.
+    if (isSuperseded && !unsent.length) { try { window.close(); } catch (error) {} }
   }
   function endSession() {
     token = '';
@@ -5613,9 +5656,7 @@ const PAGE_SCRIPT = String.raw`
     syncDetails();
     var view = model.view;
     var detailRailEl = document.getElementById('detail-rail');
-    [board, detailRailEl].forEach(function (rootEl) {
-      if (rootEl) rootEl.querySelectorAll('textarea[data-key]').forEach(function (box) { pg.drafts[box.getAttribute('data-key')] = box.value; });
-    });
+    keepDrafts();
     var active = document.activeElement;
     var shelfFocus = active && active.getAttribute && active.getAttribute('data-shelf');
     var focused = active && active.getAttribute && active.getAttribute('data-key');
@@ -5976,7 +6017,14 @@ const PAGE_SCRIPT = String.raw`
     call('/api/board', undefined, boardAbort ? boardAbort.signal : undefined, isNow === true).then(function (data) {
       if (isClosed || pollPage !== pageId || ask !== boardAsk) return;
       // A newer page took over: this one stops asking and says so, once (#265).
-      if (data.moved) { showMoved(data.superseded === true); return; }
+      if (data.moved) {
+        // Words only this page has keep it here, with the moved notice; the link then expires, and the launcher opens a window.
+        if (data.superseded !== true && typeof data.next === 'string' && ${MOVED_LINK}.test(data.next) && !unsentWords().length) {
+          isClosed = true;
+          location.replace(data.next);
+        } else showMoved(data.superseded === true);
+        return;
+      }
       if (data.unchanged) { reconcileAttempts(latest, false); reachable(); heardFromBoard(); maybeShowAway(); return; }
       if (!data.ok || !data.model) {
         // The board answered, but with no board to show: the rows on the page are as old as the last good read.

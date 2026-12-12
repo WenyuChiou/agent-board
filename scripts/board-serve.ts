@@ -3,7 +3,7 @@
 // token of its own, for a phone), and the agents' commands a reply from the page starts. What the page shows and
 // what a press does are worked out in hooks/serve.ts; the writes are the terminal board's own
 // (board-cli.ts passes them in), so the page changes progress.md the way the pane does.
-import { createHash, randomBytes } from 'node:crypto'
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto'
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, readdirSync, unlinkSync, watch as fsWatch, writeSync } from 'node:fs'
 import type { FSWatcher } from 'node:fs'
 import { createServer } from 'node:http'
@@ -22,7 +22,7 @@ import type { ReceiverRoutes } from '../hooks/messaging'
 import { SURFACE_IDS, address, agentOf, isRecordedRoute } from '../hooks/messaging'
 import type { SendDecision } from '../hooks/messaging'
 import { RECEIVER_ROUTES } from '../hooks/receiver-routes'
-import { cardSendKey, cutNotes, doneSettle, handledOnly, isSame, itemOf, lanAddress, listModel, localHosts, pageListModel, pagePolicy, replyText, requestProblem, routeText, sendKey, sendPlan, serveAction, serveModel, servePage, sessionState, shelfOf, worktreeRepoName } from '../hooks/serve'
+import { cardSendKey, cutNotes, doneSettle, handledOnly, isSame, itemOf, lanAddress, listModel, localHosts, MOVED_LINK, pageListModel, pagePolicy, replyText, requestProblem, routeText, sendKey, sendPlan, serveAction, serveModel, servePage, sessionState, shelfOf, worktreeRepoName } from '../hooks/serve'
 import type { AgentTarget, View } from '../hooks/view'
 import { RELEASED } from '../hooks/released'
 import { checkLiveResumeRecord, isFolder, runSendPlan } from './background-resume'
@@ -126,6 +126,8 @@ export type ServeOptions = {
   approvalTimes?: { drawMs: number; pressMs: number; secretMs?: number; graceMs?: number; pageMs?: number }
   // How long a replaced server keeps HTTP open after dropping locks/receivers so an open tab can read `{ moved: true }` (#1335).
   movedGraceMs?: number
+  // What a newer board's launcher seals its link with (#2146); absent: this board takes no such link.
+  linkKey?: string
   // progress.md and its inbox folder, watched so an open board request is answered as soon as either changes (#359).
   // `fs` is the tests' stand-in for fs.watch. Absent: no watch, and waiting requests are checked on the timer.
   watch?: { progress: string; inbox: string; fs?: WatchFn; isOwn?: (name: string) => boolean }
@@ -186,6 +188,27 @@ const OPEN_REDEEM_MS = 5000
 // A launcher that said yes or could not tell (#2141): until its window loads its link, or this long
 // after, the launch is under way and a command that asks starts no second window.
 const OPENING_MS = 30_000
+// After an update moves the board (#2146), how long its open tabs wait for the new board's link: one deadline, for
+// the wait and for the link alike. It covers the new board's start (10 s in board-cli.ts) and its handoff.
+const MOVED_GRACE_MS = 15_000
+
+// The new board's link goes only to the board that was asked (#2146): it is sealed with `linkKey`, which that board wrote
+// in its own address file and never sends.
+export const sealLink = (linkKey: string, link: string): string => {
+  const iv = randomBytes(12)
+  const cipher = createCipheriv('aes-256-gcm', Buffer.from(linkKey, 'base64url'), iv, { authTagLength: 16 })
+  return Buffer.concat([iv, cipher.update(link, 'utf8'), cipher.final(), cipher.getAuthTag()]).toString('base64url')
+}
+
+const openSealedLink = (linkKey: string | undefined, sealed: unknown): string => {
+  if (linkKey === undefined || typeof sealed !== 'string') return ''
+  try {
+    const bytes = Buffer.from(sealed, 'base64url')
+    const decipher = createDecipheriv('aes-256-gcm', Buffer.from(linkKey, 'base64url'), bytes.subarray(0, 12), { authTagLength: 16 })
+    decipher.setAuthTag(bytes.subarray(-16))
+    return decipher.update(bytes.subarray(12, -16), undefined, 'utf8') + decipher.final('utf8')
+  } catch { return '' }
+}
 // How long the pages are handed the mark that brings their window forward (#2141, /api/front).
 const FRONT_MARK_MS = 10_000
 
@@ -541,11 +564,9 @@ export const startServer = (o: ServeOptions): void => {
           retirePage(id)
           dropPageSecrets(id)
         }
-        if (isMoved || isSuperseded) {
-          if (isMoved && id !== '') movedWaiting.delete(id)
-          if (isMoved) res.once('finish', () => { if (movedWaiting.size === 0 && movedReleased) setImmediate(finish) })
-          json(res, 200, isSuperseded ? SUPERSEDED : { moved: true })
-        } else isAnswered = answer()
+        if (isMoved) replyMoved(res, id)
+        else if (isSuperseded) json(res, 200, SUPERSEDED)
+        else isAnswered = answer()
       } catch {
         if (!res.headersSent) json(res, 500, {})
       }
@@ -643,7 +664,13 @@ export const startServer = (o: ServeOptions): void => {
   let isMoved = false
   let movedReleased = false
   let movedTimer: ReturnType<typeof setTimeout> | null = null
+  let movedDeadline = 0
+  let hasMovedTarget = false
+  // Whether the launcher that replaced this board will hand its tab a link; only then is a waiting tab held for it.
+  let isHandoffComing = false
+  let movedNext = ''
   const movedWaiting = new Set<string>()
+  const movedPolls = new Set<() => void>()
   let isFinished = false
   // The page on the local network: its own server, address and token, so the computer's token
   // never crosses the network.
@@ -673,6 +700,7 @@ export const startServer = (o: ServeOptions): void => {
   const pageSessions = new Map<string, number>()
   // /api/open waits on these to learn whether the window it opened loaded its code.
   const redeemWaiters = new Map<string, () => void>()
+  const handoffWaits = new Map<string, Promise<boolean>>()
   const clockNow = o.now ?? Date.now
   // Null when the table is full of codes that may still be wanted: the caller answers busy and opens nothing.
   const mintOpenLink = (now: number, pairKey = ''): string | null => {
@@ -835,6 +863,33 @@ export const startServer = (o: ServeOptions): void => {
     o.onStop()
   }
 
+  const finishIfMoved = (res: ServerResponse): void => {
+    res.once('finish', () => { if (movedWaiting.size === 0 && movedReleased) setImmediate(finish) })
+  }
+
+  const replyMoved = (res: ServerResponse, id: string): void => {
+    if (isRetiredPage(id)) return json(res, 200, SUPERSEDED)
+    const reply = (): void => {
+      movedPolls.delete(reply)
+      if (res.destroyed) return
+      const next = movedWaiting.delete(id) ? movedNext : ''
+      if (next !== '') movedNext = ''
+      finishIfMoved(res)
+      json(res, 200, next === '' ? { moved: true } : { moved: true, next })
+    }
+    // A live tab may already be polling when the newer server starts. When a link is coming, hold its answer for it or the grace deadline.
+    if (isHandoffComing && !hasMovedTarget && movedWaiting.has(id)) {
+      movedPolls.add(reply)
+      res.once('close', () => { movedPolls.delete(reply) })
+    } else reply()
+  }
+
+  const expireMoved = (): void => {
+    movedWaiting.clear()
+    for (const reply of movedPolls) reply()
+    setImmediate(finish)
+  }
+
   const stop = (moved = false): void => {
     if (isStopping) {
       if (!moved && isMoved) {
@@ -844,6 +899,7 @@ export const startServer = (o: ServeOptions): void => {
       return
     }
     isStopping = true
+    isMoved = moved && movedWaiting.size > 0
     // The Codex desktop app receiver lets go of its board connections; a turn it already started runs on in Codex.
     codexAppReceiver?.kill()
     // A closed Codex terminal window's receiver says goodbye before the store closes (#2037): a queued answer of a connection
@@ -855,16 +911,10 @@ export const startServer = (o: ServeOptions): void => {
     for (const id of [...approvals.keys()]) settleApproval(id, null)
     for (const one of approvals.values()) one.timers.forEach(clearTimeout)
     approvals.clear()
-    if (moved) {
-      const now = Date.now()
-      for (const [id, one] of pages) if (now - one.at < PAGE_STALE_MS) movedWaiting.add(id)
+    if (isMoved) {
       pages.clear()
-    }
-    if (moved && movedWaiting.size > 0) {
-      isMoved = true
-      // Pages waiting on the board hear at once that it moved.
       for (const one of [...waiters]) one.wake()
-      movedTimer = setTimeout(finish, o.movedGraceMs ?? 5_000)
+      movedTimer = setTimeout(expireMoved, Math.max(0, movedDeadline - performance.now()))
       const released = (): void => {
         movedReleased = true
         closeNonServer()
@@ -1030,6 +1080,7 @@ export const startServer = (o: ServeOptions): void => {
       side === null ? token : side.token,
     )
     if (problem !== null) return json(res, problem, {})
+    if (req.method === 'POST' && url.pathname === '/api/moved-to' && (!isClientToken || req.headers.origin !== undefined)) return json(res, 403, {})
     // A press, a send, a message or a tidy can change the board: an open board request looks again once it is answered.
     // A connector's poll comes every 2 s per connector; only one that hands out a message, or changes its hold reason, wakes it (replyMessage).
     if (req.method !== 'GET' && url.pathname !== '/api/messages/poll') res.once('finish', wakeAll)
@@ -1059,23 +1110,33 @@ export const startServer = (o: ServeOptions): void => {
     }
     if (isMoved) {
       if (!isLan && req.method === 'GET' && url.pathname === '/api/board') {
-        const id = pageIdOf(req.headers)
-        if (id !== '') movedWaiting.delete(id)
-        res.once('finish', () => { if (movedWaiting.size === 0 && movedReleased) setImmediate(finish) })
-        return json(res, 200, { moved: true })
+        return replyMoved(res, pageIdOf(req.headers))
       }
       if (req.method === 'POST') {
         const body = await readBody(req)
         if (body === null) return json(res, 400, {})
+        if (url.pathname === '/api/moved-to') {
+          const next = openSealedLink(o.linkKey, body.sealed)
+          if (!MOVED_LINK.test(next)) return json(res, 400, {})
+          const grace = movedDeadline - performance.now()
+          if (!isMoved || hasMovedTarget || movedWaiting.size === 0 || grace <= 0) return json(res, 409, {})
+          hasMovedTarget = true
+          movedNext = next
+          if (movedTimer !== null) clearTimeout(movedTimer)
+          movedTimer = setTimeout(expireMoved, grace)
+          json(res, 200, {})
+          for (const reply of movedPolls) reply()
+          return
+        }
         if (!isLan && url.pathname === '/api/page-gone') {
           const id = pageIdOf(req.headers)
           if (id !== '') movedWaiting.delete(id)
-          res.once('finish', () => { if (movedWaiting.size === 0 && movedReleased) setImmediate(finish) })
+          finishIfMoved(res)
           return json(res, 200, {})
         }
         if (url.pathname === '/api/close') {
           if (body.moved !== true) res.once('finish', () => setImmediate(() => stop(false)))
-          return json(res, 200, {})
+          return json(res, 200, body.moved === true ? { waiting: movedWaiting.size } : {})
         }
         // Before closeNonServer() closes messaging, let codexReceiver disconnect and any in-flight receipt finish cleanly (#1335).
         if (!isLan && !movedReleased && url.pathname.startsWith('/api/messages/')) {
@@ -1367,25 +1428,70 @@ export const startServer = (o: ServeOptions): void => {
       }
       if (url.pathname === '/api/open') {
         // Only the board script on the computer asks the board to open its page.
-        if (o.open === undefined) return json(res, 404, {})
         if (!isClientToken || req.headers.origin !== undefined) return json(res, 403, {})
+        if (typeof body.waitHandoff === 'string') {
+          // The outcome stays known for a moment, so a launcher that lost this answer can ask again.
+          return json(res, 200, { isRedeemed: await (handoffWaits.get(body.waitHandoff) ?? false) })
+        }
+        // The old board refused the link, so no tab will load it: it goes now, and so does the launch it held, so
+        // the window the board script opens instead is not taken for a second one. With '', every handoff link goes: the
+        // answer that carried the link was lost, so the board script has no code to name.
+        if (typeof body.dropHandoff === 'string') {
+          for (const code of body.dropHandoff === '' ? [...handoffWaits.keys()] : [body.dropHandoff]) {
+            if (!handoffWaits.has(code)) continue
+            redeemWaiters.delete(code)
+            openLinks.delete(code)
+            launching.delete(code)
+          }
+          return json(res, 200, {})
+        }
+        if (o.open === undefined && body.handoff !== true) return json(res, 404, {})
         // A launch under way (#2141): a command that asks starts no second window, and hears that a
         // window was started.
         if (body.skipIfLaunching === true && isLaunching(Date.now())) return json(res, 200, { isOpen: true, hasTried: true, isRedeemed: false })
         for (const [key, one] of pairKeys) if (one.until < now) pairKeys.delete(key)
         // A used key stays known until it expires, so it is never pushed out early; past this many
-        // in two minutes, or with approvals off, the page opens with no key.
-        const key = isApprovalOff || pairKeys.size >= 16 ? '' : randomBytes(24).toString('base64url')
+        // in two minutes, or with approvals off, the page opens with no key. A handoff link goes back in
+        // the reply to whoever holds the token, so it never carries one (#2146): the key only ever goes to
+        // the window the board opens itself.
+        const key = body.handoff === true || isApprovalOff || pairKeys.size >= 16 ? '' : randomBytes(24).toString('base64url')
         if (key !== '') pairKeys.set(key, { until: now + APPROVAL_KEY_MS, secret: '' })
         const openCode = mintOpenLink(clockNow(), key)
         if (openCode === null) {
           pairKeys.delete(key)
           return json(res, 503, { error: 'busy' })
         }
+        if (body.handoff === true) {
+          const waitMs = o.openRedeemMs ?? OPEN_REDEEM_MS
+          // The old tab is the window this launch brings: until it loads the link or the link goes, a command that
+          // asks starts no second one (#2141).
+          launching.set(openCode, Infinity)
+          handoffWaits.set(openCode, new Promise<boolean>(done => {
+            const timer = setTimeout(() => {
+              handoffWaits.delete(openCode)
+              redeemWaiters.delete(openCode)
+              openLinks.delete(openCode)
+              launching.delete(openCode)
+              if (pairKeys.get(key)?.secret) turnApprovalsOff()
+              pairKeys.delete(key)
+              done(false)
+            }, waitMs).unref()
+            redeemWaiters.set(openCode, () => {
+              redeemWaiters.delete(openCode)
+              launching.delete(openCode)
+              clearTimeout(timer)
+              // A fast tab can redeem before the launcher asks for the outcome.
+              setTimeout(() => { handoffWaits.delete(openCode) }, waitMs).unref()
+              done(true)
+            })
+          }))
+          // The old tab, on the old board's port, loads this path in place; a handoff link holds no key (above).
+          return json(res, 200, { url: `http://127.0.0.1:${port}/open/${openCode}` })
+        }
         let isRedeemed = false
         const redeemed = new Promise<void>(done => redeemWaiters.set(openCode, () => { isRedeemed = true; done() }))
         launching.set(openCode, Infinity)
-        const tried = await o.open(`http://127.0.0.1:${port}/#o=${openCode}${key === '' ? '' : `&k=${key}`}`, body.asApp === true).catch(() => false)
+        const tried = await o.open?.(`http://127.0.0.1:${port}/#o=${openCode}${key === '' ? '' : `&k=${key}`}`, body.asApp === true).catch(() => false)
         // An 'unknown' launch may still bring a window: like 'started', its link and key are kept
         // until the window loads them or they expire (OPEN_LINK_MS, APPROVAL_KEY_MS), and the caller
         // launches no second window (#2141).
@@ -1685,11 +1791,24 @@ export const startServer = (o: ServeOptions): void => {
     if (url.pathname === '/api/close') {
       // Closing would cut a reply off halfway: on Windows the agent goes with the server.
       if (isBusySending()) return json(res, 409, { note: o.s.serveCloseBusy })
-      const moved = body.moved === true
-      json(res, 200, {})
-      setImmediate(() => stop(moved))
+      if (body.moved === true) {
+        const now = Date.now()
+        movedDeadline = performance.now() + (o.movedGraceMs ?? MOVED_GRACE_MS)
+        // Only ever turned on: a close whose body was still arriving when another launcher announced a link must not cancel it.
+        if (body.handoff === true) isHandoffComing = true
+        touchWaiting(now)
+        for (const [id, one] of pages) if (now - one.at < PAGE_STALE_MS) movedWaiting.add(id)
+        json(res, 200, { waiting: movedWaiting.size })
+        if (movedWaiting.size > 0) stop(true)
+        else setImmediate(() => stop())
+      } else {
+        json(res, 200, {})
+        setImmediate(() => stop())
+      }
       return
     }
+    // A link for a board that is not moving: no tab waits for one.
+    if (url.pathname === '/api/moved-to') return json(res, 409, {})
     return json(res, 404, {})
   }
 
