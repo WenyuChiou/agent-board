@@ -1,5 +1,5 @@
 import { boardPromptHelper, boardRequestWords, boardRun, deliveryRequestWords, geminiBoardCommand, inboxTurnKeySource, normalizeCommandPath, opencodeBoardCommand } from './board-commands'
-import { HOOK_VERSION, hookGuardSource, hostHookTimeout } from './hook-safety'
+import { CODEX_STOP_STATUS, CODEX_STOP_TIMEOUT, HOOK_VERSION, hookGuardSource, hostHookTimeout } from './hook-safety'
 import { INBOX_DROPPED_COPY, INBOX_DROPPED_FILE, INBOX_DROPPED_FOLD_BYTES, INBOX_DROPPED_KEEP_DAYS, INBOX_DROPPED_STALE_MINUTES, INBOX_MAX_BYTES, INBOX_MAX_FILES } from './hook-reporters'
 import { antigravityCommand, antigravityHooks, directHookArgs, encodedCommandText, hookCommandArgs, planEvents, windowsHookCommand } from './local-agents'
 import { legacyOpenClawPlugin, legacyOpenCodePlugin } from './legacy-hook-plugins'
@@ -130,10 +130,13 @@ const commandOf = (entry: unknown): string => {
 // command }] }`. Ours, one command or several run in their order, replaces every earlier one of ours, in
 // the place of the first; everything else stays. What is ours is the reporter's name unless the caller says
 // otherwise (`owns`, Codex's, #1838).
-export const withGroupedHook = (config: Json, event: string, command: string | readonly string[], extra: Json = {}, owns: (command: string) => boolean = isOurs): Json => {
+export const withGroupedHook = (config: Json, event: string, command: string | readonly string[], extra: Json | ((command: string) => Json) = {}, owns: (command: string) => boolean = isOurs): Json => {
   const hooks = isRecord(config.hooks) ? config.hooks : {}
   const groups = Array.isArray(hooks[event]) ? (hooks[event] as unknown[]) : []
-  const ours = { hooks: (typeof command === 'string' ? [command] : command).map(one => ({ ...(typeof extra.name === 'string' ? { name: extra.name } : {}), type: 'command', command: one, ...extra })) }
+  const ours = { hooks: (typeof command === 'string' ? [command] : command).map(one => {
+    const fields = typeof extra === 'function' ? extra(one) : extra
+    return { ...(typeof fields.name === 'string' ? { name: fields.name } : {}), type: 'command', command: one, ...fields }
+  }) }
   let placed = false
   const kept = groups.flatMap(group => {
     if (!isRecord(group) || !Array.isArray(group.hooks)) return [group]
@@ -704,7 +707,7 @@ const codexHooks = (ctx: ConnectContext): Pick<AgentHook, 'edit' | 'has'> => {
   const turn = reportCommand(ctx.script, 'codex', 'turn', ctx.isWindows)
   const end = reportCommand(ctx.script, 'codex', 'end', ctx.isWindows)
   const prompt = reportCommand(ctx.script, 'codex', 'prompt', ctx.isWindows)
-  const timeout = (event: string): Json => ({ timeout: hostHookTimeout('codex', event) })
+  const timeout = (event: string): Json => ({ timeout: event === 'Stop' ? CODEX_STOP_TIMEOUT / 1000 : hostHookTimeout('codex', event) })
   return {
     // With the board script beside it, the worker runs first on each event so a turn start hands a queued board
     // message over (#1838), and the reporter still runs after it on its three events; without one, the reporter alone.
@@ -714,7 +717,8 @@ const codexHooks = (ctx: ConnectContext): Pick<AgentHook, 'edit' | 'has'> => {
       const owns = codexOwns(ctx)
       const add = (): Json => ctx.board === undefined
         ? withGroupedHook(withGroupedHook(withGroupedHook(config, 'Stop', turn, timeout('Stop')), 'SessionEnd', end, timeout('SessionEnd')), 'UserPromptSubmit', prompt, timeout('UserPromptSubmit'))
-        : codexWired(ctx).reduce((next, one) => withGroupedHook(next, one.event, one.commands, timeout(one.event), owns), config)
+        : codexWired(ctx).reduce((next, one) => withGroupedHook(next, one.event, one.commands, command =>
+          one.event === 'Stop' && command === one.worker ? { timeout: hostHookTimeout('codex', 'Stop'), statusMessage: CODEX_STOP_STATUS } : timeout(one.event), owns), config)
       return writeChanged(text, config, remove ? withoutOurHooks(config, owns) : add())
     },
     // Read as data: a config that is not JSON falls back to the reporter's name in its text, or, with workers recorded

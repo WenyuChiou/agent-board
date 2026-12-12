@@ -15,7 +15,7 @@ export const HOLD_REASONS = ['watching', 'cannot-tell', 'busy', 'needs-update'] 
 // The oldest Codex whose daemon the receiver delivers to (MIN_DAEMON in scripts/codex-receiver.mjs; a test pins the two together).
 export const CODEX_LEAST_VERSION = '0.169.0'
 export type HoldReason = typeof HOLD_REASONS[number]
-export type Connection = { id: string; agent: string; session: string; surface: string; turn: string; scope?: 'turn' | 'session' | 'mailbox'; expires: number; contested?: boolean; origin?: Origin; folderDigest?: string; mcpOwner?: string; mcpLeaseUntil?: number; hostTurn?: string; busySeq?: number; isBusyUnknown?: true; reason?: HoldReason }
+export type Connection = { id: string; agent: string; session: string; surface: string; turn: string; scope?: 'turn' | 'session' | 'mailbox'; expires: number; contested?: boolean; origin?: Origin; folderDigest?: string; mcpOwner?: string; mcpLeaseUntil?: number; hostTurn?: string; waitedQuestion?: string; busySeq?: number; isBusyUnknown?: true; reason?: HoldReason }
 export type Message = {
   id: string
   target: string
@@ -243,6 +243,15 @@ const isLapsed = (one: Message, now: number): boolean => isLeasePassed(one, now)
 // An OpenCode claim nobody marked: its plugin lost the answer to the take, or gave up before the attempt. The plugin's next take
 // from the same mailbox gets it at once instead of waiting out the lease; the old ref then answers CLAIM_LOST to an attempt.
 const isUnmarked = (one: Message): boolean => isAtMostOnce(one) && one.status === 'uncertain' && one.error === '' && one.attempted === undefined && !isAcceptedOnce(one) && isMailboxTarget(one.target)
+// A claim of a Codex app wait with no printed mark (#1840): its Stop hook prints only after the board has saved that mark and
+// answered it, so this is the one named claim the board knows never reached its host. It waits for app quit again instead of
+// reading Unsure. The name goes with the claim, so a mark that comes later is refused and that hook prints nothing.
+const isUnprinted = (one: Message): boolean => one.status === 'uncertain' && one.error === '' && one.ref !== undefined && one.awaitsStart === true && one.attempted === undefined
+  && one.surface === SURFACE_IDS.codexApp && one.to.startsWith('codex:') && isMailboxTarget(one.target) && !isAcceptedOnce(one)
+const unclaimed = (one: Message, now: number): Message => {
+  const { ref: _ref, awaitsStart: _awaitsStart, ...rest } = one
+  return { ...rest, status: 'queued', claimed: 0, nonce: '', updated: now }
+}
 // What the pruning does to an OpenCode claim: the lapsed one returns to queued; a started wake, and one the host took with
 // a 204 answer that the model never acknowledged, become "sent, not confirmed" at the open limit and keep their text. Undefined
 // for any other message.
@@ -359,11 +368,11 @@ export const pruneMessages = (state: MessageState, now: number): MessageState =>
   // A queued message that carries an acceptance mark, as an earlier board saved a hand-back of an accepted message, is never
   // handed out (#1407): it reads Unsure with no claim time, so it ages and expires as one does.
   // A hook's named claim past its lease loses its name, and reads HOLDER_LOST unless a receipt wrote an error; its times stay,
-  // so the open limit still counts from its claim (#1843).
+  // so the open limit still counts from its claim (#1843). A Codex app wait's claim never marked printed is queued again (#1840).
   const kept = state.messages.map(one => wordsKept(one, now)).filter(one => !isFinished(one) || now - one.updated <= FINISHED_KEEP_MS || one.wordsUntil !== undefined).map(saved => {
     const marked = saved.status === 'queued' && saved.hasAccepted === true ? { ...saved, status: 'uncertain' as const, error: '', claimed: 0 } : saved
     const { ref: _ref, ...unnamed } = marked
-    const one = isLeaseOver(marked, now) ? { ...unnamed, error: unnamed.error || HOLDER_LOST } : marked
+    const one = !isLeaseOver(marked, now) ? marked : isUnprinted(marked) ? unclaimed(marked, now) : { ...unnamed, error: unnamed.error || HOLDER_LOST }
     const wake = settleWake(one, now)
     if (wake !== undefined) return wake
     // A reply the Codex desktop app held for the whole open limit is refused as not sent, with no receiver to ask (#557).
@@ -544,7 +553,8 @@ export type DoneReport = { agent: string; session: string; at: number }
 // its words as long after the turn that did not take it (#2431).
 export const DONE_RECENT_MS = 7 * 24 * 60 * 60 * 1000
 // A hook writes its block before it takes a message (#319), within its time limit (the longest that takes, Codex's Stop, is
-// 10 s: hooks/hook-safety.ts). A turn-end report younger than this may be from a turn whose take is still on its way.
+// 10 s: CODEX_STOP_TIMEOUT in hooks/hook-safety.ts). Only a Codex app's Stop runs longer, to wait for its card's answer, and the
+// board itself claims that answer (#1840). A turn-end report younger than this may be from a turn whose take is still on its way.
 export const DONE_SETTLE_MS = 30_000
 // An answer still queued for a session whose block said a turn was over after the answer was queued was not taken by that
 // turn, and its question no longer asks: it is refused as moved on, as a later turn's step end refuses one (#319), so it is
@@ -658,7 +668,8 @@ export const disconnectMessages = (state: MessageState, target: string, now: num
 // that clears an error included, makes it a claim to hand out again. A claim keeps its times, so its age limit is not extended;
 // a handed-back message, which had no claim time, is stamped with the start, so its text is kept for the open limit.
 // OpenCode's messages keep their own rules (#724, #1366), and the start's disconnect settles a live receiver's (#318, #557,
-// #1507, #1578). A second start finds nothing to change.
+// #1507, #1578). A Codex app wait's claim never marked printed goes back to the queue (`isUnprinted`, #1840). A second start
+// finds nothing to change.
 export const restartMessages = (state: MessageState, now: number): MessageState => {
   const isHook = (one: Message): boolean => isMailboxTarget(one.target) && !one.to.startsWith('opencode:')
   const isNamed = (one: Message): boolean => isHook(one) && one.status === 'uncertain' && one.ref !== undefined
@@ -667,6 +678,7 @@ export const restartMessages = (state: MessageState, now: number): MessageState 
   return { ...state, messages: state.messages.map(one => {
     if (isHandedBack(one)) return { ...one, status: 'uncertain' as const, error: BOARD_RESTARTED, claimed: 0, updated: now }
     if (!isNamed(one)) return one
+    if (isUnprinted(one)) return unclaimed(one, now)
     const { ref: _ref, ...rest } = one
     return one.error === '' ? { ...rest, error: BOARD_RESTARTED } : rest
   }) }

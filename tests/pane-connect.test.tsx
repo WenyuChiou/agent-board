@@ -996,7 +996,8 @@ test('a changed hook of ours in Codex is still announced, since Codex asks to ap
   const seen = outside(on, world)
   await $.session.start({ cwd: '/work/persona_framework', surface: 'terminal', isInteractive: true })
   await settledSetup($, world)
-  expect(JSON.parse(world.files.get(ours) ?? '{}').hooks.Stop[0].hooks[0].timeout).toBe(10)
+  // 610 s since #1840: the Codex app's Stop may wait 600 s for the board's answer.
+  expect(JSON.parse(world.files.get(ours) ?? '{}').hooks.Stop[0].hooks[0].timeout).toBe(610)
   expect(seen.notified).toHaveLength(1)
   expect(seen.notified[0]).toContain('已自動接上：Codex。重開它們之後，每個回合都會出現在這裡。')
   expect(seen.notified[0]).toContain('尚未確認目前 Codex hook 的核准狀態。請檢查 /hooks；已有的受管理回報指示會保留。')

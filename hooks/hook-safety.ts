@@ -1,4 +1,5 @@
 import { hookRecoverySource } from './hook-recovery.ts'
+import { EN } from './strings-en.ts'
 
 // Milliseconds internally; Gemini stores milliseconds, the other command hosts seconds.
 // Keep the existing per-event host floors until the host descriptors own this table.
@@ -10,6 +11,8 @@ export const BACKGROUND_TURN_ENV = 'AGENT_BOARD_BACKGROUND_TURN'
 // 0.172.0, #2037): a SessionEnd with it is the daemon unloading a thread, which a background resume may still reach. Only that
 // it is there and not empty is kept (the same test the hook read at once makes, scripts/codex-local.ts), never its value.
 export const CODEX_DAEMON_ENV = 'CODEX_DAEMON_SHUTDOWN_SOCKET'
+// The name the Codex desktop app gives itself in the first record of a conversation's history file (`originator`).
+export const CODEX_APP_ORIGINATOR = 'Codex Desktop'
 // Replayed lifecycle events read only these: GROK_SESSION_ID for Grok, and the two marks above for Codex.
 // Other lifecycle identities come from stdin; configuration and credentials stay out.
 export const HOOK_SESSION_ENV: Record<string, string[]> = {
@@ -33,9 +36,15 @@ export type GrokHoldCode = typeof GROK_HOLD_CODES[number]
 export const HOOK_WORKER_GRACE = 500
 // A worker that starts after its host's stop line still reads its input this long, then queues it.
 export const HOOK_LATE_INPUT_GRACE = 500
+// Keep the trusted Codex definition fixed while the app's wait policy evolves.
+export const CODEX_STOP_STATUS = EN.codexStopStatus
+// How long a Codex Stop may take when it waits for nothing. The host's own limit adds the 600 s a Codex app's Stop may wait
+// for its card's answer (#1840); the hook worker keeps this limit for every Codex Stop that cannot be that wait (canWaitForApp
+// below), and for reading any Stop's input, so a board script that hangs is stopped and its event queued within it.
+export const CODEX_STOP_TIMEOUT = 10000
 export const HOOK_TIMEOUTS: Record<string, { timeout: number; events?: Record<string, number> }> = {
   // The plan hooks fire only on a plan update and take ~240 ms warm, but a cold Windows start can pass 3 s and would drop that update.
-  codex: { timeout: 3000, events: { Stop: 10000, UserPromptSubmit: 10000, PostToolUse: 10000 } },
+  codex: { timeout: 3000, events: { Stop: CODEX_STOP_TIMEOUT + 600000, UserPromptSubmit: 10000, PostToolUse: 10000 } },
   cursor: { timeout: 3000 },
   gemini: { timeout: 5000, events: { AfterTool: 10000 } },
   // StopHold (#1404) keeps a turn that ended on a question open until the person answers: hours, and Grok honours it (live, 3600 s).
@@ -339,6 +348,31 @@ const markTurn = (payload, sizes) => {
   endTurn = () => append(() => endMarkLine(size, own))
   return isAppended ? { file, mark, token: own } : { file, mark, size, id: own }
 }
+// Whether this Codex Stop can be a Codex app card's wait (#1840): on Windows, not the board's own background turn, not under
+// Codex's daemon, not a Stop a hook already continued, and the app started the session by the first line of its own history
+// file. The file must be named for this session, and at most 256 KB of it is read, as the board script reads it (firstPayload
+// in scripts/codex-history.ts). Anything else, a file that cannot be read too, keeps the short limit.
+const canWaitForApp = payload => {
+  if (process.platform !== 'win32' || payload.stop_hook_active !== false || process.env.${BACKGROUND_TURN_ENV} === '1' || process.env.${CODEX_DAEMON_ENV} !== undefined) return false
+  const file = payload.transcript_path, session = payload.session_id, time = /^rollout-\\d{4}-\\d{2}-\\d{2}T\\d{2}-\\d{2}-\\d{2}-/
+  if (typeof file !== 'string' || typeof session !== 'string' || !time.test(path.basename(file)) || path.basename(file).replace(time, '') !== session + '.jsonl') return false
+  let fd
+  try {
+    fd = fs.openSync(file, 'r')
+    if (!fs.fstatSync(fd).isFile()) return false
+    const bytes = Buffer.alloc(262144)
+    let length = 0, end = -1
+    while (end < 0 && length < bytes.length) {
+      const got = fs.readSync(fd, bytes, length, Math.min(4096, bytes.length - length), length)
+      if (got === 0) { end = length; break }
+      end = bytes.subarray(0, length + got).indexOf(10, length)
+      length += got
+    }
+    if (end < 0) return false
+    const first = JSON.parse(bytes.subarray(0, end).toString('utf8'))
+    return first?.type === 'session_meta' && first.payload?.originator === ${JSON.stringify(CODEX_APP_ORIGINATOR)}
+  } catch { return false } finally { if (fd !== undefined) try { fs.closeSync(fd) } catch {} }
+}
 const run = async () => {
   const sizes = readTurnSizes()
   const now = Date.now(), supplied = Number(value('--hook-started'))
@@ -356,13 +390,16 @@ const run = async () => {
   const inherited = value('--hook-deadline')
   if (inherited !== undefined && !Number.isSafeInteger(Number(inherited))) return fail('REPORTER_FAILED')
   const hostTimeout = policy.events?.[value('--hook-event')] ?? policy.timeout
-  const deadline = Math.min(started + hostTimeout - 1000, inherited === undefined ? Infinity : Number(inherited))
+  const latest = inherited === undefined ? Infinity : Number(inherited)
+  // Codex's Stop starts on the limit of a Stop that waits for nothing; only its input can show that it may wait (below).
+  const workTimeout = agent === 'codex' && value('--hook-event') === 'Stop' ? ${CODEX_STOP_TIMEOUT} : hostTimeout
+  let deadline = Math.min(started + workTimeout - 1000, latest)
   // Input may arrive until 300 ms before the host's limit, whether the worker starts before or
   // after its deadline: one starting just before it must not give up sooner. A worker that starts
   // even later, after a slow Windows PowerShell start (#241), still reads its input for a short
   // grace and queues the event, unless the host stops it first.
   // A report is never queued, so it waits only until its deadline.
-  const budget = isReport || isPlan || isWait ? deadline - Date.now() : Math.max(started + hostTimeout - 300 - Date.now(), ${HOOK_LATE_INPUT_GRACE})
+  const budget = isReport || isPlan || isWait ? deadline - Date.now() : Math.max(started + workTimeout - 300 - Date.now(), ${HOOK_LATE_INPUT_GRACE})
   if (budget <= 0) return fail('REPORTER_TIMEOUT')
   let text = '', timer, isCut = false
   process.stdin.setEncoding('utf8')
@@ -376,6 +413,7 @@ const run = async () => {
   let payload
   try { payload = isCut ? hermesPrefix(text) : JSON.parse(text.replace(/^\\uFEFF/, '')); if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw Error() }
   catch { return fail('INCOMPLETE_INPUT') }
+  if (workTimeout !== hostTimeout && canWaitForApp(payload)) deadline = Math.min(started + hostTimeout - 1000, latest)
   const turn = markTurn(payload, sizes)
   const internal = ['--hook-version', '--hook-event', '--hook-deadline', '--hook-started', '--home']
   const reporterArgs = args.filter((arg, index) => !internal.includes(arg) && !internal.includes(args[index - 1]))

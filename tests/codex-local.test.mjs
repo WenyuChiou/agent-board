@@ -20,6 +20,7 @@ import { EN } from '../hooks/strings-en.ts'
 import { ZH_TW } from '../hooks/i18n.ts'
 import { ZH_CN } from '../hooks/strings-zh-cn.ts'
 import { HOOK_INPUT_TIMEOUT, REPORT_TOOL_REPLY, hookBootstrap, hookGuardSource, hookWorker } from '../hooks/hook-safety.ts'
+import { runCodexStop } from './helpers/codex-stop-worker.mjs'
 import { classifierDiagnostic, observeClassifier } from './fixtures/classifier-diagnostic.mjs'
 import { RELEASE_0_20_5 } from './fixtures/released.ts'
 import { assertNativeProbeReturned, nativeProbeDiagnostic } from './fixtures/native-probe-diagnostic.mjs'
@@ -126,8 +127,9 @@ const isolatedEnv = (home, pathValue) => {
   for (const key of Object.keys(env)) {
     // Read from Codex 0.167's source, not seen in a live run: the Codex app, the editor and Codex's
     // background service on Windows mark the Codex they start. With such a mark left in the
-    // environment, no hook in these tests would read as the terminal.
-    if (key.toLowerCase() === 'path' || ['CODEX_INTERNAL_ORIGINATOR_OVERRIDE', 'CODEX_DAEMON_SHUTDOWN_SOCKET'].includes(key.toUpperCase())) delete env[key]
+    // environment, no hook in these tests would read as the terminal. A background turn the board started
+    // marks its own too, and a hook under it takes the board's route.
+    if (key.toLowerCase() === 'path' || ['CODEX_INTERNAL_ORIGINATOR_OVERRIDE', 'CODEX_DAEMON_SHUTDOWN_SOCKET', 'AGENT_BOARD_BACKGROUND_TURN'].includes(key.toUpperCase())) delete env[key]
   }
   env[pathKey] = cleanPath
   return env
@@ -1842,6 +1844,7 @@ test('a Codex Stop whose store ACK outlives the hook deadline still keeps the ma
   const deliveryUrl = new URL('../scripts/hook-delivery.ts?ack-past-deadline=1', import.meta.url)
   const messagingUrl = new URL('../scripts/board-messaging.ts', import.meta.url)
   const injected = 'data:text/javascript,' + encodeURIComponent(`import { hookMailbox as original } from ${JSON.stringify(messagingUrl.href)}
+export * from ${JSON.stringify(messagingUrl.href)}
 export const hookMailbox = (...openArgs) => {
   const box = original(...openArgs)
   return new Proxy(box, {
@@ -5159,6 +5162,75 @@ test('a report hook whose reporter runs past its deadline is never queued', () =
       process.stderr.write(`report-deadline child not stopped: ${error}\n`)
     }
   }
+}))
+
+// The installed worker alone, with a stand-in board script. Its clock stands still (runCodexStop), `at` ms after the hook's
+// start, so each check reads the limit the worker handed over, never the time a process took.
+const stopWorker = (f, body = '') => {
+  const worker = join(f.root, 'agent-board-hook.mjs'), history = join(f.home, 'codex-history')
+  mkdirSync(history, { recursive: true })
+  holdAutomaticRecovery(f)
+  f.save(f.script, `globalThis.AGENT_BOARD = {"hookVersion":1,}\n${body}\n`)
+  f.save(worker, hookWorker(f.home, f.script, 'const isBoardRequest = () => false'))
+  const transcript = (originator, id = session) => {
+    const file = join(history, `rollout-2026-12-11T00-00-00-${id}.jsonl`)
+    writeFileSync(file, JSON.stringify({ type: 'session_meta', payload: { id, originator, source: 'vscode' } }) + '\n')
+    return file
+  }
+  const stop = async (extra, { env = {}, ...how } = {}) => {
+    const out = await runCodexStop({ dir: join(f.home, 'stop-runs'), worker, progress: f.progress, env: { ...f.env, ...env }, ...how,
+      payload: { session_id: session, hook_event_name: 'Stop', turn_id: 'stop-limit-turn', stop_hook_active: false, last_assistant_message: 'Blue or green?', ...extra } })
+    assert.equal(out.status, 0, JSON.stringify(out))
+    return out
+  }
+  return { stop, transcript }
+}
+
+test('a hung Codex CLI Stop is stopped and queued within 10 s of its start, and a Codex app Stop is still waited for after that (#1840)', () => fixture(async f => {
+  const { stop, transcript } = stopWorker(f, 'setInterval(() => {}, 1000)')
+  // 8 s after its start the hook has 1 s left to hand its board script, which really runs and is cut by that limit.
+  const hung = await stop({ transcript_path: transcript('codex-tui') }, { at: 8000, cutAfter: 5000 })
+  try {
+    assert.deepEqual([hung.deadline, hung.startedOff, hung.limit], [9000, 0, 1000])
+    assert.ok(hung.pid > 0, 'the board script must have started')
+    assert.equal(hung.error, 'ETIMEDOUT')
+    assert.equal(isReporterAlive(hung.pid), false, 'the hung board script must be stopped before the hook returns')
+    const files = pendingFiles(f)
+    assert.equal(files.length, 1)
+    assert.equal(JSON.parse(readFileSync(join(f.root, 'pending', files[0]), 'utf8')).payload.turn_id, 'stop-limit-turn')
+    assert.match(hookLog(f), /codex REPORTER_QUEUED/)
+  } finally { if (hung.pid > 0) await stopReporter(hung.pid) }
+  // The Codex app waits on Windows only.
+  if (process.platform !== 'win32') return
+  const answer = JSON.stringify({ decision: 'block', reason: 'Synthetic board answer' })
+  const waited = await stop({ transcript_path: transcript('Codex Desktop') }, { at: 8000, endsAt: 11_000, answer })
+  assert.deepEqual([waited.deadline, waited.startedOff, waited.limit], [609_000, 0, 601_000])
+  assert.equal(waited.stdout, answer)
+  assert.equal(pendingFiles(f).length, 1, 'the app Stop is not queued')
+}))
+
+test('only a Codex Stop that can be a Codex app wait keeps the 610 s limit; every other Codex Stop, and one whose input never comes, keeps 10 s (#1840)', () => fixture(async f => {
+  const { stop, transcript } = stopWorker(f)
+  const limit = async (extra, how) => (await stop(extra, how)).deadline + 1000
+  const app = transcript('Codex Desktop'), isWindows = process.platform === 'win32'
+  assert.equal(await limit({ transcript_path: app }), isWindows ? 610_000 : 10_000)
+  // Codex's own background service, the board's own background turn and a Stop a hook already continued never wait.
+  assert.equal(await limit({ transcript_path: app }, { env: { CODEX_DAEMON_SHUTDOWN_SOCKET: 'synthetic' } }), 10_000)
+  assert.equal(await limit({ transcript_path: app }, { env: { AGENT_BOARD_BACKGROUND_TURN: '1' } }), 10_000)
+  assert.equal(await limit({ transcript_path: app, stop_hook_active: true }), 10_000)
+  // No history file, another session's, a first line that names no app, is not whole, or is longer than the read's bound.
+  const other = transcript('Codex Desktop', 'another-codex-session')
+  const cli = transcript('codex-tui')
+  for (const path of [undefined, 7, join(f.home, 'missing.jsonl'), other, cli]) assert.equal(await limit({ transcript_path: path }), 10_000, String(path))
+  writeFileSync(cli, '{"type":"session_meta","payload":{"originator":"Codex Desktop"')
+  assert.equal(await limit({ transcript_path: cli }), 10_000)
+  writeFileSync(cli, JSON.stringify({ type: 'session_meta', payload: { originator: 'Codex Desktop', instructions: 'x'.repeat(300_000) } }) + '\n')
+  assert.equal(await limit({ transcript_path: cli }), 10_000)
+  // Only the input can show that a Stop may wait, so a worker whose input never comes gives up at the short limit, less the
+  // 300 ms it keeps to write its log line.
+  const silent = await stop({}, { at: 8000, isSilent: true })
+  assert.deepEqual([silent.inputLimit, silent.deadline], [10_000 - 300 - 8000, undefined])
+  assert.match(hookLog(f), /codex INPUT_TIMEOUT/)
 }))
 
 test('a hook worker that starts just before its deadline still queues an event whose input arrives after it', () => fixture(async f => {
