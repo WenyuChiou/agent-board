@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -189,6 +189,127 @@ test('a memory read that fails without stopping is recorded as unknown, not as n
       await Promise.race([exited, sleep(5000)])
     }
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+// One line of samples.jsonl: the second that ended at 05:39:20 plus `i`, with two claude processes that used `claudeCpuMs` together.
+const sample = (i, claudeCpuMs, extra = {}) => ({ at: new Date(Date.UTC(2026, 0, 31, 5, 39, 20 + i)).toISOString(), ms: 1000, busyMs: claudeCpuMs + 100, idleMs: 3900 - claudeCpuMs, disks: [{ id: 0, queue: 0, busyPct: 1, readKB: 0, writeKB: 4 }], claude: 2, claudeCpuMs, processes: [], readMs: 2, ...extra })
+const writeSamples = (dir, samples) => {
+  writeFileSync(join(dir, 'alive.json'), JSON.stringify(ended))
+  writeFileSync(join(dir, 'samples.jsonl'), samples.map(one => `${typeof one === 'string' ? one : JSON.stringify(one)}\n`).join(''))
+}
+const printedSamples = stdout => stdout.split(/\r?\n/).filter(line => line.startsWith('sample ')).map(line => JSON.parse(line.slice(7)))
+
+test('#1786: a silence of the claude processes is printed at stop with its wall-clock times, and the samples around it', { skip }, () => {
+  const dir = scratch()
+  try {
+    // 60 busy seconds, except five from 05:39:36 in which the two processes did nothing while the disk queued.
+    const quiet = i => i >= 17 && i <= 21
+    const samples = Array.from({ length: 60 }, (_, i) => quiet(i) ? sample(i, 0, { disks: [{ id: 0, queue: 9, busyPct: 100, readKB: 0, writeKB: 0 }] }) : sample(i, 1500 + i))
+    writeSamples(dir, samples)
+    const stopped = stop(dir)
+    assert.equal(stopped.status, 0, stopped.stderr)
+    const lines = stopped.stdout.split(/\r?\n/)
+    assert.equal(lines[0], 'windows sampler: 40 ticks, 0 gaps over 1000 ms', 'the first line stays as it was')
+    assert.equal(lines[1], 'windows samples: 60, read in 2 ms (median), 2 ms at most')
+    const stretch = lines.indexOf('quiet stretch: claude processes at 0% of one core, samples 2026-01-31T05:39:37.000Z to 2026-01-31T05:39:39.000Z')
+    assert.ok(stretch > 0, stopped.stdout)
+    // The quietest stretch comes first: its three samples, the two before and the two after, each line as it was written.
+    assert.deepEqual(lines.slice(stretch + 1, stretch + 8), samples.slice(15, 22).map(one => `sample ${JSON.stringify(one)}`))
+    // Every other second can be looked up too: one line a minute, one number a second.
+    const minute = lines.find(line => line.startsWith('claude CPU 2026-01-31T05:39Z, '))?.split(': ')[1].split(' ')
+    assert.equal(minute?.length, 60, stopped.stdout)
+    assert.deepEqual(minute.slice(18, 44), ['.', '.', ...samples.slice(0, 24).map(one => String(Math.round(one.claudeCpuMs / 10)))])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('#1786: stop prints at most three stretches, none without two claude processes, and skips a broken line', { skip }, () => {
+  const dir = scratch()
+  try {
+    writeSamples(dir, Array.from({ length: 200 }, (_, i) => sample(i, i % 10 > 5 ? 0 : 1500)))
+    const many = stop(dir)
+    assert.equal(many.status, 0, many.stderr)
+    assert.equal(many.stdout.match(/^quiet stretch: /gm)?.length, 3, many.stdout)
+    const shown = printedSamples(many.stdout).map(one => one.at)
+    assert.equal(shown.length, 21)
+    assert.equal(new Set(shown).size, 21, 'no sample is printed twice')
+
+    writeSamples(dir, [...Array.from({ length: 20 }, (_, i) => sample(i, 0, { claude: i % 2 })), '{"at":'])
+    const other = stop(dir)
+    assert.equal(other.status, 0, other.stderr)
+    assert.match(other.stdout, /^windows samples: 20, read in 2 ms \(median\), 2 ms at most, 1 unreadable lines in samples\.jsonl; two claude processes never ran at once, so none is shown\r?$/m)
+    assert.deepEqual(printedSamples(other.stdout), [])
+    assert.doesNotMatch(other.stdout, /^(?:quiet stretch|claude CPU)/m)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('#1786: a sample that cannot be saved adds no gap and does not stop the loop', { skip }, async () => {
+  const dir = scratch()
+  try {
+    // A folder where the samples should go, so every write of them fails.
+    mkdirSync(join(dir, 'samples.jsonl'))
+    const code = await runLoop(dir, ['-GapMs', '60000', '-SampleMs', '0'], () => aliveOf(dir)?.ticks >= 1)
+    assert.equal(code, 0)
+    const stopped = stop(dir)
+    assert.equal(stopped.status, 0, stopped.stderr)
+    assert.match(stopped.stdout, /^windows sampler: \d+ ticks, 0 gaps over 60000 ms\r?\nwindows samples: none\r?$/m)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('#1786: the loop samples the system, each disk, and what the claude processes computed, wrote and wait for', { skip }, async () => {
+  const dir = scratch()
+  // Two real processes named claude: copies of Node that do nothing until the loop has ticked. Then one writes 8 MB and
+  // computes a few hash rounds, and both go back to waiting for their input, as two silent test processes do.
+  const program = join(dir, 'claude.exe')
+  copyFileSync(process.execPath, program)
+  const work = `
+    const fs = require('node:fs'), [folder, worker] = process.argv.slice(1)
+    process.stdin.resume()
+    if (worker) {
+      const timer = setInterval(() => {
+        if (!fs.existsSync(folder + '/alive.json')) return
+        clearInterval(timer)
+        fs.writeFileSync(folder + '/written', Buffer.alloc(8 << 20))
+        require('node:crypto').pbkdf2Sync('a', 'b', 200000, 64, 'sha512')
+        fs.writeFileSync(folder + '/worked', '')
+      }, 50)
+    }`
+  const children = ['worker', ''].map(role => spawn(program, ['-e', work, dir, role], { stdio: ['pipe', 'ignore', 'inherit'], windowsHide: true }))
+  const exits = children.map(child => new Promise(done => child.on('exit', done)))
+  try {
+    const code = await runLoop(dir, ['-SampleMs', '0'], () => aliveOf(dir)?.ticks >= 1 && existsSync(join(dir, 'worked')))
+    assert.equal(code, 0)
+    const samples = readFileSync(join(dir, 'samples.jsonl'), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line))
+    for (const one of samples) {
+      assert.ok(Math.abs(Date.now() - Date.parse(one.at)) < 600000, `at is the wall clock: ${one.at}`)
+      for (const field of ['ms', 'busyMs', 'idleMs', 'claude', 'claudeCpuMs', 'readMs']) assert.equal(typeof one[field], 'number', field)
+      assert.ok(one.claude >= 2, 'both processes are counted')
+      assert.ok(one.disks.length >= 1, 'at least one disk')
+      for (const disk of one.disks) for (const field of ['id', 'queue', 'busyPct', 'readKB', 'writeKB']) assert.equal(typeof disk[field], 'number', `disks.${field}`)
+      for (const child of children) {
+        const row = one.processes.find(process => process.id === child.pid)
+        assert.equal(row?.name, 'claude')
+        assert.equal(typeof row.main, 'string')
+        assert.ok(Object.values(row.threads).reduce((sum, count) => sum + count, 0) >= 1, 'its threads are counted by state')
+      }
+    }
+    const total = (child, field) => samples.reduce((sum, one) => sum + one.processes.find(process => process.id === child.pid)[field], 0)
+    assert.ok(total(children[0], 'writeKB') >= 8192, `the worker's 8 MB: ${total(children[0], 'writeKB')} KB`)
+    assert.ok(total(children[0], 'cpuMs') >= 30, `the worker's hash rounds: ${total(children[0], 'cpuMs')} ms`)
+    assert.ok(total(children[1], 'writeKB') < 8192, 'the other process did not write them')
+    const stopped = stop(dir)
+    assert.equal(stopped.status, 0, stopped.stderr)
+    assert.match(stopped.stdout, new RegExp(`^windows samples: ${samples.length}, read in [\\d.]+ ms \\(median\\), [\\d.]+ ms at most\\r?$`, 'm'))
+  } finally {
+    for (const child of children) child.kill()
+    await Promise.race([Promise.all(exits), sleep(5000)])
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
   }
 })
 
