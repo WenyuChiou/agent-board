@@ -15381,6 +15381,8 @@ test('manual hook recovery drops stale metadata and leaves other boards and mess
 const automaticRecoveryFixture = f => {
   const pidFile = join(f.home, 'automatic-recovery.pid')
   const attemptsFile = join(f.home, 'automatic-recovery-attempts')
+  // How long after the job's creation each pass was told to stop, one number a line.
+  const deadlinesFile = join(f.home, 'automatic-recovery-deadlines')
   const preload = join(f.home, 'observe-automatic-recovery.cjs')
   f.save(preload, `const child = require('node:child_process')
 const fs = require('node:fs')
@@ -15392,7 +15394,11 @@ child.spawn = (executable, args, options) => {
   return result
 }
 child.spawnSync = (executable, args, options) => {
-  if (Array.isArray(args) && args.includes('--recover-hooks')) fs.appendFileSync(${JSON.stringify(attemptsFile)}, '1\\n')
+  if (Array.isArray(args) && args.includes('--recover-hooks')) {
+    fs.appendFileSync(${JSON.stringify(attemptsFile)}, '1\\n')
+    const number = name => Number(args[args.indexOf(name) + 1])
+    fs.appendFileSync(${JSON.stringify(deadlinesFile)}, (number('--hook-deadline') - number('--recovery-owner-created')) + '\\n')
+  }
   return spawnSync(executable, args, options)
 }
 require('node:module').syncBuiltinESMExports()
@@ -15403,7 +15409,7 @@ require('node:module').syncBuiltinESMExports()
   const conversationId = 'synthetic-automatic-recovery-session'
   const payload = JSON.stringify({ conversationId, invocationNum: 0, prompt: 'PRIVATE_PROMPT', approval: 'PRIVATE_APPROVAL' })
   const record = join(f.root, 'sessions', createHash('sha256').update(`antigravity:${conversationId}`).digest('hex') + '.json')
-  return { pidFile, attemptsFile, preload, lease, hooks, conversationId, payload, record }
+  return { pidFile, attemptsFile, deadlinesFile, preload, lease, hooks, conversationId, payload, record }
 }
 
 // A message may be a function, so a failed wait can say what it saw when it gave up (#1781).
@@ -15489,7 +15495,7 @@ test('automatic hook recovery applies a queued Antigravity Stop when each recove
   }
 }))
 
-const heldLockRecovery = async (f, leastAttempts, slowStart) => {
+const heldLockRecovery = async (f, slowStart) => {
   assert.equal(f.install('--agent', 'antigravity', '--apply').status, 0)
   const recovery = automaticRecoveryFixture(f)
   const started = await fireCommand(f, recovery.hooks.PreInvocation[0].command, recovery.payload)
@@ -15508,7 +15514,8 @@ const heldLockRecovery = async (f, leastAttempts, slowStart) => {
     // spend it in two (#1745). The promise is at most three, at least one, and then the manual-recovery log line.
     const attempts = readFileSync(recovery.attemptsFile, 'utf8')
     assert.match(attempts, /^(?:1\n){1,3}$/, `attempts made: ${JSON.stringify(attempts)}`)
-    assert.ok(attempts.length / 2 >= leastAttempts, `attempts made: ${JSON.stringify(attempts)}; ${recoverySeen(f, recovery)()}`)
+    // Every pass is told to stop 200 ms before the job's own 8 s end, whenever it starts. How many fit depends on the computer (#626).
+    assert.deepEqual([...new Set(readFileSync(recovery.deadlinesFile, 'utf8').trim().split('\n'))], ['7800'])
     assert.match(hookLog(f), /antigravity HOOK_RECOVERY_NEEDED\r?\n$/)
     assert.equal(existsSync(recovery.lease), false)
     assert.equal(pendingFiles(f).length, 1)
@@ -15525,11 +15532,10 @@ const heldLockRecovery = async (f, leastAttempts, slowStart) => {
   }
 }
 
-test('automatic hook recovery gives up within its deadline while the lock is held and leaves manual recovery possible', { timeout: 30000 }, () => fixture(f => heldLockRecovery(f, 1)))
+test('automatic hook recovery gives up within its deadline while the lock is held and leaves manual recovery possible', { timeout: 30000 }, () => fixture(f => heldLockRecovery(f)))
 
-// Before #626 was fixed, the first pass that took 2 s to start timed out before it read the queue, so the recovery gave up
-// after one attempt. Now that pass meets the held lock, the next one tries again, and the job still ends at its 8 s.
-test('automatic hook recovery tries again and still gives up within its deadline when each pass takes 2 s to start and the lock stays held', { timeout: 30000 }, () => fixture(f => heldLockRecovery(f, 2, slowRecoveryPass(f))))
+// Before #626 was fixed, a pass was told to stop 1.8 s after the helper spawned it, so one that took 2 s to start never read the queue.
+test('automatic hook recovery gives each pass that takes 2 s to start the whole 8 s job, and still gives up within it while the lock is held', { timeout: 30000 }, () => fixture(f => heldLockRecovery(f, slowRecoveryPass(f))))
 
 // The board script queues its own copy of an event when the lock is busy. If the worker then stops it at the deadline, that
 // copy is the event's, and the worker must not save a second, raw one: recovery would hold two copies of one Stop (#1781).
