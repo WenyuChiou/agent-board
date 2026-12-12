@@ -720,8 +720,10 @@ test('an upgrade from 0.25.1 for Hermes starts no recorded Node in its preview o
 // file holds the new ones, which it did not.
 test('a Hermes setup stopped before its record was written keeps the trust step when it runs again (#2215)', async () => {
   const f = fixture(['.hermes'])
+  const firstNode = copyNode(f, 'first-node'), movedNode = copyNode(f, 'moved-node')
+  const marker = join(f.world.root, 'hermes-node-ran')
   const setupArgs = progress => [join(repoRoot, 'scripts', 'setup-agent.mjs'), ...isolatedArgs(f), '--agent', 'hermes', '--lang', 'en', '--progress-file', progress]
-  const run = async (args, label, options = {}) => checked(await runWith(f, process.execPath, args, { timeoutMs: 120000, ...options }), label)
+  const run = async (args, label, node = firstNode, options = {}) => checked(await runWith(f, node, args, { timeoutMs: 120000, ...options }), label)
   const first = join(f.home, 'first', 'progress.md'), second = join(f.home, 'second', 'progress.md')
   await run([...setupArgs(first), '--apply', '--json'], 'setup with the first progress file')
   await run([f.script, ...isolatedArgs(f), '--agent', 'hermes', '--progress-file', first, '--hermes-trust', '--apply', '--json'], 'the board approves its Hermes hooks')
@@ -731,7 +733,9 @@ test('a Hermes setup stopped before its record was written keeps the trust step 
   await run([...setupArgs(second), '--apply', '--json'], 'setup with the second progress file')
   assert.notDeepEqual(readFileSync(record), old, 'the second setup wrote its record')
   writeFileSync(record, old)
-  assert.match(await run(setupArgs(second), 'the preview after the stop'), /--hermes-trust/, 'the new commands are not approved, so the trust step shows')
+  const again = await run(setupArgs(second), 'the preview after the stop', movedNode, { env: nodeStartSpy(f, firstNode, marker) })
+  assert.match(again, /--hermes-trust/, 'the new commands are not approved, so the trust step shows')
+  assert.equal(existsSync(marker), false, 'the preview starts no recorded Node')
 })
 
 test('doctor checks a recorded Node in another folder from its file and never starts that Node (#2215)', async () => {

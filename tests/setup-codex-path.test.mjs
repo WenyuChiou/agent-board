@@ -969,7 +969,9 @@ const makeFatMachO = slices => {
   let offset = headerSize
   for (let i = 0; i < slices.length; i += 1) {
     const entry = 8 + i * 20
-    buf.writeUInt32BE(0x01000007, entry)
+    // Each entry names its slice's own CPU type and subtype.
+    buf.writeUInt32BE(slices[i].readUInt32LE(4), entry)
+    buf.writeUInt32BE(slices[i].readUInt32LE(8), entry + 4)
     buf.writeUInt32BE(offset, entry + 8)
     buf.writeUInt32BE(slices[i].length, entry + 12)
     slices[i].copy(buf, offset)
@@ -992,6 +994,10 @@ test('isNodeExecutable rejects a Node file cut short, whichever part is missing 
     pe.writeUInt32LE(0x1800, 0x80 + 24 + 240 + 40 + 16)
     assert.equal(check('whole.exe', pe, 'win32'), true, 'the whole PE file is accepted')
     assert.equal(check('cut.exe', pe.subarray(0, pe.length - 1), 'win32'), false, 'a PE file cut inside a section is rejected')
+    // Its first section is memory only: a size, and no place in the file.
+    pe.writeUInt32LE(0x10000, 0x80 + 24 + 240 + 16)
+    pe.writeUInt32LE(0, 0x80 + 24 + 240 + 20)
+    assert.equal(check('memory.exe', pe, 'win32'), true, 'a PE section with no place in the file is not a missing part')
 
     const elf = Buffer.concat([makeElf64({ type: 3, stripped: true, dynstr: '\0node_module_register\0_ZN4node5StartEiPPc\0' }), Buffer.alloc(4096)])
     elf.writeBigUInt64LE(0x2000n, 64 + 32)
@@ -1009,7 +1015,10 @@ test('isNodeExecutable rejects a Node file cut short, whichever part is missing 
     const macho = Buffer.concat([makeMachO64({ symstr: '\0_node_module_register\0__ZN4node5StartEiPPc\0', segmentEnd: 8192 }), Buffer.alloc(4096)])
     assert.equal(check('whole-macho', macho, 'darwin'), true, 'the whole Mach-O file is accepted')
     assert.equal(check('cut-macho', macho.subarray(0, macho.length - 1), 'darwin'), false, 'a Mach-O file cut inside a segment is rejected')
-    const fat = makeFatMachO([macho, macho])
+    // x86_64 and x86_64h: macOS refuses a file with the same CPU twice.
+    const haswell = Buffer.from(macho)
+    haswell.writeUInt32LE(8, 8)
+    const fat = makeFatMachO([macho, haswell])
     assert.equal(check('whole-fat', fat, 'darwin'), true, 'the whole universal file is accepted')
     assert.equal(check('cut-fat', fat.subarray(0, fat.length - 1), 'darwin'), false, 'a universal file cut in its second Node slice is rejected')
 
