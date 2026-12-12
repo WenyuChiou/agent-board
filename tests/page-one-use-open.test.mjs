@@ -2065,6 +2065,71 @@ test('a page whose code is refused or whose redeem fails ends on the session-los
   }
 })
 
+test('until its code is traded, a page shown again, a tab coming back and a press send nothing; the new session then carries the press and the first poll, and a refusal sends neither', { timeout: 30_000 }, async () => {
+  const board = await startDirectBoard()
+  // A board that keeps each trade until the test answers it, and answers every other call with a note.
+  const held = []
+  const holding = createHttpServer((req, res) => {
+    req.resume()
+    if (req.url === '/api/redeem') { held.push(res); return }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ note: 'synthetic' }))
+  })
+  let failed = false
+  try {
+    await new Promise(done => holding.listen(0, '127.0.0.1', done))
+    const origin = `http://127.0.0.1:${holding.address().port}`
+    const served = await (await fetch(new URL('/', board.origin))).text()
+    // The runner keeps no listeners for the document and runs every timer whatever its delay. So, for this page: a
+    // window event fires its visibilitychange listeners, and a timer as long as the trade's limit never runs.
+    assert.equal(served.split("'use strict';").length, 2, 'one place to add them')
+    const html = served.replace("'use strict';", `'use strict';
+      var tabListeners = [];
+      document.addEventListener = function (type, fn) { if (type === 'visibilitychange') tabListeners.push(fn); };
+      window.addEventListener('test-tab-back', function () { tabListeners.forEach(function (fn) { fn(); }); });
+      var runnerTimeout = setTimeout;
+      setTimeout = function (fn, ms) { return ms >= 10000 ? 0 : runnerTimeout(fn, ms); };`)
+    // A window opened with a code: a tidy preview is pressed before the trade is answered, then the page is shown
+    // again from the cache and the tab comes back.
+    const startTrade = async () => {
+      const store = new Map()
+      const page = await runServedPageInOrigin(html, `${origin}/#o=${'c'.repeat(32)}`, new Map([[origin, store]]))
+      await waitUntil(() => held.length === 1, 'the trade reaches the board')
+      page.press('tidy-preview')
+      for (const [label, wake] of [['shown again', () => page.fireWindow('pageshow', { persisted: true })], ['tab back', () => page.fireWindow('test-tab-back')]]) {
+        wake()
+        for (let round = 0; round < 5; round += 1) { page.runTimers(); await delay(20) }
+        assert.equal(page.mainText().includes(EN.serveSessionLost), false, `${label}: still waiting, not lost`)
+        assert.deepEqual(page.fetched(), ['/api/redeem'], `${label}: only the trade is sent while it waits`)
+      }
+      return { page, store, answer: held.shift() }
+    }
+
+    const given = await startTrade()
+    const session = 'n'.repeat(32)
+    given.answer.writeHead(200, { 'content-type': 'application/json' })
+    given.answer.end(JSON.stringify({ session }))
+    await waitUntil(() => given.page.answers().length === 3, 'the trade, the press and the first poll are answered')
+    assert.deepEqual(given.page.answers().map(one => [one.path, one.token]).sort(), [['/api/board', session], ['/api/redeem', ''], ['/api/tidy-bulk', session]], 'the press and the poll carry the new session')
+    assert.equal(given.store.get('agent_board_session'), session)
+
+    const refused = await startTrade()
+    refused.answer.writeHead(403, { 'content-type': 'application/json' })
+    refused.answer.end('{}')
+    await waitUntil(() => refused.page.mainText().includes(EN.serveSessionLost), 'a refused trade ends the page')
+    for (let round = 0; round < 5; round += 1) { refused.page.runTimers(); await delay(20) }
+    assertSessionLostScreen(refused.page, refused.store, 'a refused trade')
+    assert.deepEqual(refused.page.fetched(), ['/api/redeem'], 'the press is never sent')
+  } catch (error) {
+    failed = true
+    throw error
+  } finally {
+    holding.closeAllConnections()
+    await new Promise(done => holding.close(done))
+    try { await board.close() } catch (cleanupError) { if (!failed) throw cleanupError }
+  }
+})
+
 test('concurrent, repeated and mixed GET and POST uses of one code give one session', { timeout: 30_000 }, async () => {
   const board = await startDirectBoard()
   const other = await startDirectBoard()
@@ -2245,6 +2310,60 @@ test('a redeem the board refuses for its method, host, origin, content type or a
   } finally {
     try { await board.close() } catch (cleanupError) { if (!failed) throw cleanupError }
     try { await moving.close() } catch {}
+  }
+})
+
+test('the network page cannot trade the code of the board\'s window, which this computer can still trade', { timeout: 30_000 }, async t => {
+  const board = await startDirectBoard()
+  let failed = false
+  try {
+    await board.call('/api/open', { asApp: true })
+    const { origin, code } = openParts(board.opened[0])
+    const opened = await board.call('/api/lan', {})
+    if (opened.status === 200) {
+      // The network page's own Host and Origin, so only the side the request came to can refuse it.
+      const refused = await redeem(new URL(opened.body.url).origin, code)
+      assert.equal(refused.status, 403)
+      assert.deepEqual(await refused.json(), {})
+    } else t.diagnostic('No private network address: the network listener is untested.')
+    const traded = await redeem(origin, code)
+    assert.equal(traded.status, 200)
+    assert.equal(typeof (await traded.json()).session, 'string')
+    assert.equal(await isLockedDown(board), false, 'the refusal was no use of the code')
+  } catch (error) {
+    failed = true
+    throw error
+  } finally {
+    try { await board.close() } catch (cleanupError) { if (!failed) throw cleanupError }
+  }
+})
+
+test('a redeem body that is not a JSON object gets 400 and uses no code, and application/json is taken with a parameter and in capitals', { timeout: 30_000 }, async () => {
+  const board = await startDirectBoard()
+  let failed = false
+  try {
+    await board.call('/api/open', { asApp: true })
+    const { origin, code } = openParts(board.opened[0])
+    for (const [label, body] of [['not JSON', '{"code":'], ['a JSON array', JSON.stringify([code])]]) {
+      const res = await fetch(new URL('/api/redeem', origin), { method: 'POST', headers: { origin, 'content-type': 'application/json' }, body })
+      assert.equal(res.status, 400, label)
+      assert.deepEqual(await res.json(), {}, label)
+    }
+    const traded = await redeem(origin, code, { origin, 'content-type': 'application/json; charset=utf-8' })
+    assert.equal(traded.status, 200, 'with a parameter')
+    assert.equal(typeof (await traded.json()).session, 'string')
+
+    await board.call('/api/open', { asApp: true })
+    const next = openParts(board.opened.at(-1))
+    const capitals = await redeem(next.origin, next.code, { origin: next.origin, 'content-type': 'Application/JSON' })
+    assert.equal(capitals.status, 200, 'in capitals')
+    assert.equal(typeof (await capitals.json()).session, 'string')
+    assert.equal(await isLockedDown(board), false, 'each code was used once')
+  } catch (error) {
+    failed = true
+    throw error
+  } finally {
+    try { await board.close() } catch (cleanupError) { if (!failed) throw cleanupError }
   }
 })
 
