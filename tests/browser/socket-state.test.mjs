@@ -37,6 +37,11 @@ test('the netstat summary counts loopback sockets by state and owner (#1810)', (
   assert.equal(parseDynamicPorts('nothing here'), null)
 })
 
+test('the dynamic port range is read whatever language Windows prints it in (#2448)', () => {
+  assert.deepEqual(parseDynamicPorts('\r\n通訊協定 tcp 動態連接埠範圍\r\n---------------------------------\r\n啟始連接埠         : 49152\r\n連接埠數目        : 16384\r\n\r\n'), { start: 49152, count: 16384 })
+  assert.equal(parseDynamicPorts('啟始連接埠         : 49152\r\n'), null)
+})
+
 test('socket state is recorded only for a socket-limit failure on Windows (#1810)', () => {
   const evidence = mkdtempSync(join(tmpdir(), 'agent-board-socket-state-'))
   try {
@@ -48,8 +53,11 @@ test('socket state is recorded only for a socket-limit failure on Windows (#1810
       return
     }
     assert.equal(record.error, 'net::ERR_NO_BUFFER_SPACE')
-    assert.ok(record.sockets && record.sockets.total > 0, JSON.stringify(record))
-    assert.ok(record.dynamicPorts && record.dynamicPorts.count > 0, JSON.stringify(record))
+    // A cold runner can take over 10 s to start netsh or netstat (#2448). What that program would have said is then missing, and
+    // the record has to name it and the timeout; any other gap fails.
+    const isTimedOut = program => record.errors.some(one => one.includes(program) && one.includes('ETIMEDOUT'))
+    assert.ok(record.sockets?.total > 0 || isTimedOut('netstat.exe'), JSON.stringify(record))
+    assert.ok(record.dynamicPorts?.count > 0 || isTimedOut('netsh.exe'), JSON.stringify(record))
     assert.deepEqual(readdirSync(evidence), ['socket-state.json'])
   } finally {
     rmSync(evidence, { recursive: true, force: true })

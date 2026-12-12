@@ -310,7 +310,9 @@ describe('setup --remove', { concurrency: 4 }, () => {
       startedBoards.delete(home)
       const isUnconfirmed = unconfirmedHomes.delete(home)
       if (left.length === 0 && !isUnconfirmed) rmSync(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 })
-      if (isPassed) assert.deepEqual(left, [], `every board the test served ended within 10 s of its stop; ${home} is kept`)
+      const stopNote = stopNotes.get(home) ?? 'no stop ran'
+      stopNotes.delete(home)
+      if (isPassed) assert.deepEqual(left, [], `every board the test served ended within 10 s of its stop; ${home} is kept; ${stopNote}`)
     }
   }
   // The boards each test home served (serveBoard), by home, each with its process number and its own check that it has
@@ -583,7 +585,14 @@ describe('setup --remove', { concurrency: 4 }, () => {
   }
   // Any answer from the board's port counts: the printed address is a one-use link, so a second visit is refused but answered.
   const answers = async address => { try { await fetch(new URL('/', address), { signal: AbortSignal.timeout(3000) }); return true } catch { return false } }
-  const stopBoard = (home, env) => runNode(launcher, ['--home', home, 'stop'], { cwd: home, env }).catch(() => {})
+  // What each home's last `stop` did, so a board that does not end says whether its stop reached it (#2406).
+  const stopNotes = new Map()
+  const stopBoard = async (home, env) => {
+    const began = Date.now()
+    const done = await runNode(launcher, ['--home', home, 'stop'], { cwd: home, env }).catch(error => ({ status: 'error', stdout: '', stderr: String(error?.message ?? error) }))
+    stopNotes.set(home, `stop took ${Date.now() - began} ms, exit ${done.status}, said ${JSON.stringify(`${done.stdout}${done.stderr}`.trim().slice(0, 200))}`)
+    return done
+  }
 
   test('terminal remove previews in 5 lines or less, asks once, and a no, Enter or closed input removes nothing', () => removeHome('setup-remove-2146-no-', async ({ home }) => {
     const env = { ...makeEnv(home), ...TTY }
