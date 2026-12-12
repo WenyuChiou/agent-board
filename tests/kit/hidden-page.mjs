@@ -36,12 +36,18 @@ export const hidePage = async (server, { limitMs = 4000 } = {}) => {
         answers.push('304')
         continue
       }
+      // Refused or failed: whatever it carries is no board, and the real page asks later.
+      if (response.status !== 200) {
+        await response.arrayBuffer()
+        answers.push(String(response.status))
+        return null
+      }
       const body = await response.json()
       const next = response.headers.get('etag')
-      answers.push(response.status + (body.front ? ' mark ' + body.front : body.moved ? ' moved' : ' no mark'))
+      answers.push('200 ' + (body.front ? 'mark ' + body.front : body.moved ? 'moved' : 'no mark'))
       if (body.front) return { ...body, receivedAt: performance.now() }
-      // Replaced, closing or refused: the real page stops asking, or asks later.
-      if (response.status !== 200 || !next) return null
+      // Replaced by a newer page: the real page stops asking.
+      if (!next) return null
       etag = next
     }
   }

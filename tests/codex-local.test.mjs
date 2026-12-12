@@ -215,13 +215,14 @@ const importTs = async path => {
 const launchOf = command => Buffer.from(command.split(' ').at(-1), 'base64').toString('utf16le')
 const turnOf = f => JSON.parse(readFileSync(join(f.root, 'sessions', createHash('sha256').update(`codex:${session}`).digest('hex') + '.json'))).turn
 
-// A computer that took longer to start a process than a hook's whole replay may take (2.4 s after its process started, the
-// retry deadline in scripts/codex-local.ts), as a busy runner does (#1827): the environment that starts one so.
-const startedLate = f => {
-  const preload = join(f.home, 'started-late.cjs')
+// The environment that starts a process with another clock for the limit on a hook's replay: 2.4 s after its process
+// started (the retry deadline in scripts/codex-local.ts), which a busy runner can use up before the hook gets to work (#1827).
+// `0` stands still; `now() + 2500` is a process that started past the limit.
+const replayClock = (f, now) => {
+  const preload = join(f.home, 'replay-clock.cjs')
   f.save(preload, `const { performance } = require('node:perf_hooks')
 const now = performance.now.bind(performance)
-Object.defineProperty(performance, 'now', { configurable: true, value: () => now() + 2500 })
+Object.defineProperty(performance, 'now', { configurable: true, value: () => ${now} })
 `)
   return { NODE_OPTIONS: `--require ${JSON.stringify(preload)}` }
 }
@@ -4939,7 +4940,7 @@ test('an Antigravity worker delayed past ten seconds preserves its event time wi
   holdAutomaticRecovery(f)
   const conversationId = 'synthetic-delayed-antigravity-241'
   const old = Date.now() - 11000, newer = Date.now() - 1000
-  const report = (state, event, at) => f.command(['--agent-status', '--agent', 'antigravity', '--state', state, '--event', event, '--hook-started', String(at)], { conversationId })
+  const report = (state, event, at, extraEnv) => f.command(['--agent-status', '--agent', 'antigravity', '--state', state, '--event', event, '--hook-started', String(at)], { conversationId }, extraEnv)
   assert.equal(report('working', 'PreInvocation', newer).status, 0)
   const before = readFileSync(f.progress)
   const result = spawnSync(process.execPath, [join(f.root, 'agent-board-hook.mjs'), '--hook-version', '1', '--hook-event', 'Stop', '--agent-status', '--agent', 'antigravity', '--state', 'waiting', '--event', 'Stop', '--progress-file', f.progress, '--hook-started', String(old)], {
@@ -4950,11 +4951,9 @@ test('an Antigravity worker delayed past ten seconds preserves its event time wi
   assert.equal(queued.length, 1, 'the late worker must queue its expired event instead of re-dating it')
   assert.equal(JSON.parse(readFileSync(join(f.root, 'pending', queued[0]), 'utf8')).at, old)
   assert.deepEqual(readFileSync(f.progress), before)
-  // The recovery empties the queue, as it does after a late worker: its time counts from when it gets to work. A hook that
-  // starts late may leave the queue as it is and join it, so a second report here failed on a slow runner (#1827).
-  const recovered = f.command(['--recover-hooks'], undefined, startedLate(f))
-  assert.equal(recovered.status, 0, recovered.stderr)
-  assert.equal(JSON.parse(recovered.stdout).processed, 1, recovered.stdout)
+  // The next report empties the queue. One that starts past the replay limit joins the queue instead, as it should, and that
+  // failed this test on a slow runner (#1827): the limit is not what it tests, so this report's clock stands still.
+  assert.equal(report('working', 'PreInvocation', newer, replayClock(f, '0')).status, 0)
   assert.match(hookLog(f), /PENDING_DROPPED_OVERDUE/, 'the late Stop is dropped for the newer work, not applied')
   assert.deepEqual(pendingFiles(f), [])
   assert.deepEqual(readFileSync(f.progress), before)
@@ -14386,7 +14385,7 @@ test('a pending event with an unknown version is logged and another board event 
   const foreign = join(f.root, 'pending', '002.json')
   const foreignEntry = JSON.stringify({ ...entry, progress: join(f.home, 'other-progress.md') })
   f.save(foreign, foreignEntry)
-  const result = f.event('SessionStart', 'turn-1', {}, startedLate(f))
+  const result = f.event('SessionStart', 'turn-1', {}, replayClock(f, 'now() + 2500'))
   assert.equal(result.status, 0, result.stderr)
   assert.deepEqual(pendingFiles(f), ['002.json'])
   assert.equal(readFileSync(foreign, 'utf8'), foreignEntry)

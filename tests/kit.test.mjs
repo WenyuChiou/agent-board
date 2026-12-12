@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { readFileSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { dirname, join } from 'node:path'
 import { describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -243,6 +244,23 @@ describe('life-cycle kit', { concurrency: true }, () => {
         assert.equal((await page.held)?.front, mark, 'page answers: ' + page.answers.join('; '))
       } finally { await page.stop() }
     } finally { await world.close() }
+  })
+
+  test('a minimized page takes no front mark from an answer that is not 200', async () => {
+    let asked = 0
+    const board = createServer((_, answer) => {
+      answer.writeHead(++asked === 1 ? 200 : 500, { etag: '"synthetic"', 'content-type': 'application/json' })
+      answer.end(JSON.stringify({ front: 'synthetic-mark' }))
+    })
+    await new Promise(done => board.listen(0, '127.0.0.1', done))
+    try {
+      const page = await hidePage({ url: 'http://127.0.0.1:' + board.address().port + '/?t=synthetic' })
+      assert.equal(await page.held, null)
+      assert.deepEqual(page.answers, ['500'])
+    } finally {
+      board.closeAllConnections()
+      await new Promise(done => board.close(done))
+    }
   })
 
   test('the item route is the known missing one only when it answers 404 with an empty object', () => {
