@@ -3484,6 +3484,40 @@ test('work told beside a printed board is work, however it is indented, marked o
   expect(wrong).toEqual([])
 })
 
+test('a printed board is a look when its own words read like a list item or a name stands alone, and the same told by the agent is work', () => {
+  const wrong: string[] = []
+  const marks = ['- ', '* ', '+ ', '1. ', '2) ', '1、', '• ', '— ', '✅ ']
+  for (const s of Object.values(STRINGS)) {
+    const told = s.lang === 'en' ? 'Deployed the canary' : s.lang === 'zh-TW' ? '部署 canary 版本' : '部署 canary 版本到线上'
+    const viewOf = (title: string, rest: string) => buildView(parseProgress(`# Progress\n\n## acme web\n### ${title}\n${rest}\n`), [], null, CHAT_NOW, 0, {}, s)
+    const print = (title: string, rest: string): string => boardText(viewOf(title, rest), [], s, { width: 80, isColor: false })
+    const chat = (rest: string): string => chatText(viewOf('acme web', rest), [], [], s, '/home/jane')
+    const looks: Record<string, string> = {
+      // The chat board gives one name to a task called as its project is.
+      'a name of two words with its next step': chat('- [~] Build the settings page'),
+      'a name of two words with only a question open': chat('- [?] Publish now?'),
+    }
+    expect(looks['a name of two words with its next step']).toContain(`\n▸ acme web — ${s.reportNext('Build the settings page')}`)
+    expect(looks['a name of two words with only a question open']).toMatch(/\n▸ acme web\n$/)
+    for (const mark of marks) {
+      looks[`a task about “${mark}”`] = print('Settings page', `> Context: ${mark}Keep the old API\n- [~] Build the form`)
+      looks[`a task named “${mark}”`] = print(`${mark}Keep the old API`, '- [~] Build the form')
+    }
+    for (const [name, board] of Object.entries(looks)) if (!isBoardAnswer(fenced(board))) wrong.push(`${s.lang} look: ${name}`)
+    const lines = print('Settings page', '- [x] Draw the form\n- [~] Build the form').trimEnd().split('\n')
+    const status = lines.findIndex(line => line.startsWith('    '))
+    const within = (at: number, ...work: string[]): string => fenced([...lines.slice(0, at), ...work, ...lines.slice(at)].join('\n'))
+    const works: Record<string, string> = {
+      'a list item under the last task, with no more of the board below': fenced([...lines.slice(0, status + 1), `    - ${told}`].join('\n')),
+      'a list of two items in a task': within(status + 1, `    - ${told}`, `    - ${told}`),
+      'a list item among the steps of a task': within(status + 2, `    - ${told}`),
+      'a project mark before words no entry has for a name': fenced(`${lines[0]}\n\n▸ ${told}`),
+    }
+    for (const [name, answer] of Object.entries(works)) if (isBoardAnswer(answer)) wrong.push(`${s.lang} work: ${name}`)
+  }
+  expect(wrong).toEqual([])
+})
+
 test('a list beside the board is work, whichever mark it has and whichever marks the board has', () => {
   const wrong: string[] = []
   for (const s of Object.values(STRINGS)) {
