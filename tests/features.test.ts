@@ -3652,6 +3652,42 @@ test('the reply to a hand-run connect keeps only what the person must act on, in
   }
 })
 
+// #2379: the agents that still need something share one line, joined by that language's own separators, and Codex's approval is the line after it.
+// The separators are literals here, not read from setupAgentsBrief, so a separator changed to a line break fails this test.
+for (const s of Object.values(STRINGS)) test(`the reply to a hand-run connect is four lines: the agents with something to do share one, then Codex's approval, in ${s.lang}`, () => {
+  const path = 'C:\\Users\\runneradmin\\AppData\\Local\\Temp\\agent-board-e2e-AbCdEf\\home\\.claude\\agent-board.mjs'
+  const state = {
+    agents: [
+      { agent: 'codex', label: 'Codex', hook: 'configured' as const, board: 'ready' as const },
+      { agent: 'cursor', label: 'Cursor', hook: 'setup' as const, board: 'none' as const },
+      { agent: 'hermes', label: 'Hermes Agent', hook: 'configured' as const, board: 'ready' as const },
+      { agent: 'openclaw', label: 'OpenClaw', hook: 'configured' as const, board: 'ready' as const },
+    ],
+    problems: [{ key: 'codex:approval', message: 'setupCodexApproval' as const, args: [] as [] }],
+    node: 'v24.1.0',
+  }
+  const separators = { en: { label: ': ', agents: '. ', list: ', ' }, 'zh-TW': { label: '：', agents: '。', list: '、' }, 'zh-CN': { label: '：', agents: '。', list: '、' } }
+  const mark = separators[s.lang]
+  const lines = [s.connectDone(['Codex', 'Hermes Agent', 'OpenClaw'].join(mark.list)), s.boardEverywhere(path), ...setupLines(state, s, true, true)].join('\n').split('\n')
+  expect(lines).toHaveLength(4)
+  expect(lines[2]).toBe([`Cursor${mark.label}${s.setupManaged}`, `Hermes Agent${mark.label}${s.setupHermesTrust}`, `OpenClaw${mark.label}${s.setupOpenclawRestart}`].join(mark.agents))
+  expect(lines[3]).toBe(s.setupCodexApproval())
+})
+
+// #2380: Codex alone, set up, with its approval listed as a problem: the one line is that problem. Its own details line would be empty
+// (an empty line) or say the approval again, so neither is there.
+test('with only Codex connected and its approval listed, the setup lines are the approval problem and nothing else, in each language', () => {
+  const state = {
+    agents: [{ agent: 'codex', label: 'Codex', hook: 'configured' as const, board: 'ready' as const }],
+    problems: [{ key: 'codex:approval', message: 'setupCodexApproval' as const, args: [] as [] }],
+    node: 'v24.1.0',
+  }
+  for (const s of Object.values(STRINGS)) {
+    expect(setupLines(state, s, true, true), s.lang).toEqual([s.setupCodexApproval()])
+    expect(setupLines(state, s, true, true).every(line => line !== ''), s.lang).toBe(true)
+  }
+})
+
 test('a stored setup state is checked before it is shown, so an older or damaged record is not', () => {
   expect(isSetupState({ agents: [{ agent: 'codex', label: 'Codex', hook: 'configured', board: 'ready' }], problems: [{ key: 'node:missing', text: 'x' }], node: null })).toBe(true)
   expect(isSetupState({ agents: [], problems: [{ key: 'node:missing', message: 'setupNodeMissing', args: [NODE_MIN] }], node: null })).toBe(true)
