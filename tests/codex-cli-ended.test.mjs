@@ -222,7 +222,8 @@ test('codex-cli-ended: an ended row\'s answer runs Codex\'s resume command once,
   assert.throws(() => f.send(conn, 'AB-END-B'), /PAIR_BUSY/)
   release()
   await waitFor(() => f.messageOf('AB-END-A')?.status === 'acknowledged', 15_000, 'the first answer acknowledged')
-  f.send(conn, 'AB-END-B')
+  // Looked up again: while the test waited, a listing older than two ticks may have ended the first connection (#2297).
+  f.send(await f.connectionOn(CLI), 'AB-END-B')
   await waitFor(() => f.messageOf('AB-END-B')?.status === 'acknowledged', 15_000, 'the second answer acknowledged')
   await pause(600)
   assert.equal(runs.length, 2, 'later ticks run nothing')
