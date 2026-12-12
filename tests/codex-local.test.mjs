@@ -14284,8 +14284,12 @@ test('queued hook events stop at 64 and the next one fails in one plain line', (
 }))
 
 // Exercise the current TypeScript source without changing the checked-in board bundle.
+// The hook gives up its replay 2.4 s after its process started (the retry deadline in scripts/codex-local.ts) and keeps
+// its event queued, as it should. Loading the sources spends that time here and no bundle does, so on a slow runner
+// the tests below found the events they replay still queued (#1827). None of them is about that limit: the clock it reads stands still.
 const useSourceForPendingReplay = f => {
-  f.save(f.script, `import { registerHooks } from 'node:module'
+  f.save(f.script, `import { performance } from 'node:perf_hooks'
+import { registerHooks } from 'node:module'
 import { extname } from 'node:path'
 registerHooks({ resolve(specifier, context, nextResolve) {
   if ((specifier.startsWith('./') || specifier.startsWith('../')) && !extname(specifier)) specifier += '.ts'
@@ -14293,6 +14297,7 @@ registerHooks({ resolve(specifier, context, nextResolve) {
 } })
 const { runCodexLocal } = await import(${JSON.stringify(pathToFileURL(resolve('scripts/codex-local.ts')).href)})
 const { STRINGS } = await import(${JSON.stringify(pathToFileURL(resolve('hooks/strings.ts')).href)})
+Object.defineProperty(performance, 'now', { value: () => 0 })
 try { await runCodexLocal(process.argv.slice(2), ${JSON.stringify(f.progress)}, STRINGS.en) }
 catch (error) { process.stderr.write(String(error.stack || error) + '\\n'); process.exitCode = 1 }
 `)
@@ -14366,7 +14371,13 @@ test('a pending event with an unknown version is logged and another board event 
   const foreign = join(f.root, 'pending', '002.json')
   const foreignEntry = JSON.stringify({ ...entry, progress: join(f.home, 'other-progress.md') })
   f.save(foreign, foreignEntry)
-  const result = f.event('SessionStart')
+  // A computer that took longer to start this process than the hook's whole replay may take, as a busy runner does (#1827).
+  const slowStart = join(f.home, 'slow-start.cjs')
+  f.save(slowStart, `const { performance } = require('node:perf_hooks')
+const now = performance.now.bind(performance)
+Object.defineProperty(performance, 'now', { configurable: true, value: () => now() + 2500 })
+`)
+  const result = f.event('SessionStart', 'turn-1', {}, { NODE_OPTIONS: `--require ${JSON.stringify(slowStart)}` })
   assert.equal(result.status, 0, result.stderr)
   assert.deepEqual(pendingFiles(f), ['002.json'])
   assert.equal(readFileSync(foreign, 'utf8'), foreignEntry)
