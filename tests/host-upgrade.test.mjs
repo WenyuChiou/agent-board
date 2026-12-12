@@ -683,7 +683,40 @@ test('setup preview and interactive question start no recorded Node stand-in and
   assert.equal(readFileSync(skillPath, 'utf8'), standInSkill, 'declined replacement keeps shared skill byte-identical')
 })
 
-test('doctor checks a recorded Node in another folder from files only without starting any program (#2215)', async () => {
+// An installed 0.25.1 board starts the Node its install recorded to check it. Before the yes setup reads Hermes's approvals
+// itself, so neither a preview nor a no reaches that board.
+test('an upgrade from 0.25.1 for Hermes starts no recorded Node in its preview or when the person says no (#2215)', async t => {
+  const old = sharedRelease(t, 'agent-board--v0.25.1', '0.25.1')
+  if (!old) return
+  const f = fixture(['.hermes'])
+  const firstNode = copyNode(f, 'first-node'), movedNode = copyNode(f, 'moved-node')
+  const oldSetup = await runWith(f, firstNode, [join(old, 'scripts', 'setup-agent.mjs'), ...isolatedArgs(f), '--agent', 'hermes', '--lang', 'en', '--apply', '--json'], { timeoutMs: 120000 })
+  checked(oldSetup, 'setup by 0.25.1')
+  const config = join(f.home, '.hermes', 'config.yaml'), allowlist = join(f.home, '.hermes', 'shell-hooks-allowlist.json')
+  const before = readFileSync(config, 'utf8')
+  const marker = join(f.world.root, 'hermes-node-ran')
+  const spyEnv = nodeStartSpy(f, firstNode, marker)
+  const setupArgs = [join(repoRoot, 'scripts', 'setup-agent.mjs'), ...isolatedArgs(f), '--agent', 'hermes', '--lang', 'en']
+  const preview = async () => {
+    const shown = checked(await runWith(f, movedNode, setupArgs, { timeoutMs: 120000, env: spyEnv }), 'the plain preview')
+    assert.equal(existsSync(marker), false, 'the preview starts no recorded Node')
+    return shown
+  }
+  assert.match(await preview(), /--hermes-trust/, 'hooks Hermes does not trust keep their trust step')
+  checked(await runWith(f, firstNode, [f.script, ...isolatedArgs(f), '--agent', 'hermes', '--hermes-trust', '--apply', '--json'], { timeoutMs: 60000 }), '0.25.1 approves its Hermes hooks')
+  const trust = readFileSync(allowlist, 'utf8')
+  assert.doesNotMatch(await preview(), /--hermes-trust/, 'hooks Hermes trusts, and this upgrade leaves as they are, need no trust step')
+
+  const declined = checked(await runWith(f, movedNode, setupArgs, { input: 'n\n', timeoutMs: 120000, env: { ...spyEnv, AGENT_BOARD_SETUP_TTY: '1' } }), 'a no at the question')
+  assert.ok(declined.includes('Set these up? [Y/n]'), `setup asks first:\n${declined}`)
+  assert.equal(existsSync(marker), false, 'a no starts no recorded Node')
+  assert.deepEqual([readFileSync(config, 'utf8'), readFileSync(allowlist, 'utf8')], [before, trust], 'a no writes nothing')
+  // The spy sees the old board's own check, so a marker that stays away means no start.
+  await runWith(f, movedNode, [f.script, ...isolatedArgs(f), '--agent', 'hermes', '--codex-doctor', '--json'], { timeoutMs: 60000, env: spyEnv })
+  assert.ok(existsSync(marker), 'the installed 0.25.1 board starts the recorded Node when it is asked')
+})
+
+test('doctor checks a recorded Node in another folder from its file and never starts that Node (#2215)', async () => {
   const f = fixture(['.codex'])
   const firstNode = copyNode(f, 'first-node')
   await setupFrom(f, firstNode, ['--apply', '--json'])

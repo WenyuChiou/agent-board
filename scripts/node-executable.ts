@@ -73,7 +73,9 @@ const isNodePe = (fd: number, fileSize: number): boolean => {
     const va = peHdr.readUInt32LE(o + 12)
     const rawSize = peHdr.readUInt32LE(o + 16)
     const rawPtr = peHdr.readUInt32LE(o + 20)
-    if (rawSize > 0 && rawPtr > 0 && rawPtr < fileSize) sections.push({ name, va, vsize, rawPtr, rawSize })
+    // A file cut short does not start, whichever section is missing.
+    if (rawSize > 0 && rawPtr + rawSize > fileSize) return false
+    if (rawSize > 0 && rawPtr > 0) sections.push({ name, va, vsize, rawPtr, rawSize })
   }
   const rvaToOff = (rva: number): number => {
     for (const s of sections) {
@@ -177,6 +179,24 @@ const isNodeElf = (fd: number, fileSize: number): boolean => {
     const hits = chunkScan(fd, fileSize, off, sz, ['\0_ZN4node', '_ZN4node5Start', '\0node_module_register\0', '\0libnode.so\0', '\0libnode.so.'])
     return (hits.has(0) || hits.has(1)) && (hits.has(2) || hits.has(3) || hits.has(4))
   }
+  const minPh = is64 ? 56 : 32
+  const phbuf = phoff > 0 && phnum > 0 && phnum <= 128 && phentsize >= minPh && phentsize <= 128 ? readAt(fd, fileSize, phoff, phnum * phentsize) : null
+  const loads: { off: bigint; vaddr: bigint; filesz: bigint }[] = []
+  let dynOff = -1
+  let dynSz = 0
+  if (phbuf !== null) {
+    for (let i = 0; i < phnum; i += 1) {
+      const o = i * phentsize
+      const pType = u32(phbuf, o)
+      const pOffset = is64 ? u64(phbuf, o + 8) : BigInt(u32(phbuf, o + 4))
+      const pVaddr = is64 ? u64(phbuf, o + 16) : BigInt(u32(phbuf, o + 8))
+      const pFilesz = is64 ? u64(phbuf, o + 32) : BigInt(u32(phbuf, o + 16))
+      if (pType === 1) loads.push({ off: pOffset, vaddr: pVaddr, filesz: pFilesz })
+      else if (pType === 2 && dynOff < 0) { dynOff = Number(pOffset); dynSz = Number(pFilesz) }
+    }
+  }
+  // A file cut short does not start, whichever part the loader maps is missing.
+  if (loads.some(load => load.off + load.filesz > BigInt(fileSize))) return false
   const minSh = is64 ? 64 : 40
   if (shoff > 0 && shnum > 0 && shnum <= 4096 && shentsize >= minSh && shentsize <= 128 && shnum * shentsize <= 1024 * 1024) {
     const shbuf = readAt(fd, fileSize, shoff, shnum * shentsize)
@@ -199,40 +219,22 @@ const isNodeElf = (fd: number, fileSize: number): boolean => {
       }
     }
   }
-  const minPh = is64 ? 56 : 32
-  if (phoff > 0 && phnum > 0 && phnum <= 128 && phentsize >= minPh && phentsize <= 128) {
-    const phbuf = readAt(fd, fileSize, phoff, phnum * phentsize)
-    if (phbuf !== null) {
-      const loads: { off: bigint; vaddr: bigint; filesz: bigint }[] = []
-      let dynOff = -1
-      let dynSz = 0
-      for (let i = 0; i < phnum; i += 1) {
-        const o = i * phentsize
-        const pType = u32(phbuf, o)
-        const pOffset = is64 ? u64(phbuf, o + 8) : BigInt(u32(phbuf, o + 4))
-        const pVaddr = is64 ? u64(phbuf, o + 16) : BigInt(u32(phbuf, o + 8))
-        const pFilesz = is64 ? u64(phbuf, o + 32) : BigInt(u32(phbuf, o + 16))
-        if (pType === 1) loads.push({ off: pOffset, vaddr: pVaddr, filesz: pFilesz })
-        else if (pType === 2 && dynOff < 0) { dynOff = Number(pOffset); dynSz = Number(pFilesz) }
+  if (dynOff >= 0 && dynSz > 0) {
+    const dynEntry = is64 ? 16 : 8
+    const dynBuf = readAt(fd, fileSize, dynOff, Math.min(dynSz, 4096 * dynEntry, fileSize - dynOff))
+    if (dynBuf !== null) {
+      let strTabVa = 0n
+      let strTabSz = 0
+      for (let i = 0; i + dynEntry <= dynBuf.length; i += dynEntry) {
+        const tag = is64 ? u64(dynBuf, i) : BigInt(u32(dynBuf, i))
+        const val = is64 ? u64(dynBuf, i + (is64 ? 8 : 4)) : BigInt(u32(dynBuf, i + 4))
+        if (tag === 0n) break
+        if (tag === 5n) strTabVa = val
+        else if (tag === 10n) strTabSz = Number(val)
       }
-      if (dynOff >= 0 && dynSz > 0) {
-        const dynEntry = is64 ? 16 : 8
-        const dynBuf = readAt(fd, fileSize, dynOff, Math.min(dynSz, 4096 * dynEntry, fileSize - dynOff))
-        if (dynBuf !== null) {
-          let strTabVa = 0n
-          let strTabSz = 0
-          for (let i = 0; i + dynEntry <= dynBuf.length; i += dynEntry) {
-            const tag = is64 ? u64(dynBuf, i) : BigInt(u32(dynBuf, i))
-            const val = is64 ? u64(dynBuf, i + (is64 ? 8 : 4)) : BigInt(u32(dynBuf, i + 4))
-            if (tag === 0n) break
-            if (tag === 5n) strTabVa = val
-            else if (tag === 10n) strTabSz = Number(val)
-          }
-          if (strTabSz > 0) {
-            const seg = loads.find(l => strTabVa >= l.vaddr && strTabVa < l.vaddr + l.filesz)
-            if (seg !== undefined && matchesDynstr(Number(seg.off + (strTabVa - seg.vaddr)), strTabSz)) return true
-          }
-        }
+      if (strTabSz > 0) {
+        const seg = loads.find(l => strTabVa >= l.vaddr && strTabVa < l.vaddr + l.filesz)
+        if (seg !== undefined && matchesDynstr(Number(seg.off + (strTabVa - seg.vaddr)), strTabSz)) return true
       }
     }
   }
@@ -250,6 +252,7 @@ const isMachOSlice = (fd: number, fileSize: number, base: number, sliceSize: num
   else if (beMagic === 0xfeedfacf || beMagic === 0xfeedface) { isLe = false; is64 = beMagic === 0xfeedfacf }
   else return false
   const u32 = (b: Buffer, o: number): number => (isLe ? b.readUInt32LE(o) : b.readUInt32BE(o))
+  const u64 = (b: Buffer, o: number): bigint => (isLe ? b.readBigUInt64LE(o) : b.readBigUInt64BE(o))
   const hdrSize = is64 ? 32 : 28
   if (probe.length < hdrSize) return false
   const filetype = u32(probe, 12)
@@ -269,7 +272,14 @@ const isMachOSlice = (fd: number, fileSize: number, base: number, sliceSize: num
     if (cmd === 0x2 && cmdsize >= 24) {
       const stroff = u32(cmds, off + 16)
       const strsize = u32(cmds, off + 20)
-      if (strsize > 0 && stroff < sliceSize) { symStrOff = base + stroff; symStrSize = Math.min(strsize, sliceSize - stroff) }
+      if (stroff + strsize > sliceSize) return false
+      if (strsize > 0) { symStrOff = base + stroff; symStrSize = strsize }
+    } else if (cmd === 0x19 && cmdsize >= 72 || cmd === 0x1 && cmdsize >= 56) {
+      // A file cut short does not start, whichever segment is missing.
+      const is64Segment = cmd === 0x19
+      const fileoff = is64Segment ? u64(cmds, off + 40) : BigInt(u32(cmds, off + 32))
+      const filesize = is64Segment ? u64(cmds, off + 48) : BigInt(u32(cmds, off + 36))
+      if (fileoff + filesize > BigInt(sliceSize)) return false
     } else if ((cmd === 0xc || cmd === 0x80000018 || cmd === 0x8000001f) && cmdsize >= 16) {
       const nameOff = u32(cmds, off + 8)
       if (nameOff >= 12 && nameOff < cmdsize) {

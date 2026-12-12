@@ -2559,7 +2559,12 @@ export const runCodexLocal = async (args: string[], boardPath: string, s: String
     loaded: changes.filter(change => change.action !== 'remove' && Object.hasOwn(files, change.file) && !isTextFile(change.file) && !change.file.endsWith('.new')).map(change => change.file),
   }
   // A plain setup's preview (#1799, #2212): the trust holds after the apply when isTrustKept says so, as for an update.
-  const previewTrust = agent !== 'codex' || remove || isUpdate || mode !== '--codex-setup' ? undefined : isTrustKept() ? 'kept' : 'unknown'
+  // Hermes's is read for a preview only (#2215); an apply asks the board it wrote.
+  const isHermesTrustKept = (): boolean => {
+    try { return hermesTrust() === true && !changes.some(change => change.file === nativeConfig) } catch { return false }
+  }
+  const isPreviewed = !remove && !isUpdate && mode === '--codex-setup' && (agent === 'codex' || agent === 'hermes' && !args.includes('--apply'))
+  const previewTrust = !isPreviewed ? undefined : (agent === 'codex' ? isTrustKept() : isHermesTrustKept()) ? 'kept' : 'unknown'
   // The Codex the last yes asked, which setup takes after --codex-bin and before PATH (#2212).
   // A record of another shape names no Codex: it only makes the trust unknown (recordedTrust), never stops setup.
   const trustRecord = loaded.codexTrust !== null && typeof loaded.codexTrust === 'object' && !Array.isArray(loaded.codexTrust) ? loaded.codexTrust as Json : {}

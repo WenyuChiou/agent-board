@@ -965,8 +965,11 @@ const main = () => {
   // Whether Codex trusts the hooks as this plan leaves them, read from files only: what an earlier yes recorded (#2212).
   const isKept = (plan, agent) => agent === 'codex' && plan.previewTrust === 'kept'
   // Whether the host trusts the hooks, read before any yes: only Hermes's, which is a file. Codex's is asked after the yes (#2195).
+  // Before the yes this setup's own plan reads that file. The installed board may be an older release, which starts the Node it
+  // recorded to check it (#2215), so it is asked only after an --apply, which has written this release over it.
   const isTrusted = (plan, agent) => {
     if (agent !== 'hermes') return false
+    if (!apply) return plan.previewTrust === 'kept'
     const doctor = boardRun(plan, agent, ['--codex-doctor', '--json'])
     try { return doctor.status === 0 && JSON.parse(doctor.stdout).hooksTrusted === true } catch { return false }
   }

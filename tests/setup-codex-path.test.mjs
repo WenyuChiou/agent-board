@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { appendFileSync, chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { test } from 'node:test'
@@ -916,7 +916,7 @@ const makeElf64 = ({ type = 3, entry = 0x1000n, stripped = false, dynstr = '\0' 
   return buf
 }
 
-const makeMachO64 = ({ filetype = 2, symstr = '\0', dylib = '' } = {}) => {
+const makeMachO64 = ({ filetype = 2, symstr = '\0', dylib = '', segmentEnd = 0 } = {}) => {
   const buf = Buffer.alloc(4096)
   buf.writeUInt32LE(0xfeedfacf, 0)
   buf.writeUInt32LE(0x01000007, 4)
@@ -945,6 +945,14 @@ const makeMachO64 = ({ filetype = 2, symstr = '\0', dylib = '' } = {}) => {
     cmdOff += cmdSize
     ncmds += 1
   }
+  if (segmentEnd) {
+    buf.writeUInt32LE(0x19, cmdOff)
+    buf.writeUInt32LE(72, cmdOff + 4)
+    buf.writeBigUInt64LE(0x800n, cmdOff + 40)
+    buf.writeBigUInt64LE(BigInt(segmentEnd - 0x800), cmdOff + 48)
+    cmdOff += 72
+    ncmds += 1
+  }
   buf.writeUInt32LE(ncmds, 16)
   buf.writeUInt32LE(cmdOff - 32, 20)
   return buf
@@ -968,6 +976,42 @@ const makeFatMachO = slices => {
   }
   return buf
 }
+
+test('isNodeExecutable rejects a Node file cut short, whichever part is missing (#2215)', async () => {
+  const { isNodeExecutable } = await import('../scripts/node-executable.ts')
+  const dir = mkdtempSync(join(tmpdir(), 'node-exec-cut-'))
+  try {
+    const check = (name, buf, platform) => {
+      const file = join(dir, name)
+      writeFileSync(file, buf, { mode: 0o755 })
+      return isNodeExecutable(file, { platform })
+    }
+    // Each file still holds everything the check looks for; only bytes the system maps at the end are gone.
+    const pe = Buffer.concat([makePe({ rsrcText: 'Node.js JavaScript Runtime' }), Buffer.alloc(4096)])
+    pe.writeUInt32LE(0x1800, 0x80 + 24 + 240 + 40 + 16)
+    assert.equal(check('whole.exe', pe, 'win32'), true, 'the whole PE file is accepted')
+    assert.equal(check('cut.exe', pe.subarray(0, pe.length - 1), 'win32'), false, 'a PE file cut inside a section is rejected')
+
+    const elf = Buffer.concat([makeElf64({ type: 3, stripped: true, dynstr: '\0node_module_register\0_ZN4node5StartEiPPc\0' }), Buffer.alloc(4096)])
+    elf.writeBigUInt64LE(0x2000n, 64 + 32)
+    assert.equal(check('whole-elf', elf, 'linux'), true, 'the whole ELF file is accepted')
+    assert.equal(check('cut-elf', elf.subarray(0, elf.length - 1), 'linux'), false, 'an ELF file cut inside a loaded segment is rejected')
+
+    const macho = Buffer.concat([makeMachO64({ symstr: '\0_node_module_register\0__ZN4node5StartEiPPc\0', segmentEnd: 8192 }), Buffer.alloc(4096)])
+    assert.equal(check('whole-macho', macho, 'darwin'), true, 'the whole Mach-O file is accepted')
+    assert.equal(check('cut-macho', macho.subarray(0, macho.length - 1), 'darwin'), false, 'a Mach-O file cut inside a segment is rejected')
+
+    // This computer's own Node, cut in half: a Linux build may end in symbols that no start needs.
+    const size = statSync(process.execPath).size
+    const own = join(dir, isWindows ? 'own-cut.exe' : 'own-cut')
+    copyFileSync(process.execPath, own)
+    truncateSync(own, Math.floor(size / 2))
+    if (!isWindows) chmodSync(own, 0o755)
+    assert.equal(isNodeExecutable(own), false, 'the running Node cut short is rejected')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
 
 test('isNodeExecutable identifies Node binaries across PE, ELF, and Mach-O formats without starting them (#2215)', async () => {
   const { isNodeExecutable } = await import('../scripts/node-executable.ts')
